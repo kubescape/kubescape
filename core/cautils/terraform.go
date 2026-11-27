@@ -153,7 +153,7 @@ func NewTerraformDirectory(path string, workspaceOpt ...string) *TerraformDirect
 // through a local module call, the values the call passes are evaluated —
 // deliberately not a full Terraform evaluator (see LoadResourcesFromTerraform doc).
 func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadinterface.IMetadata, []error) {
-	td.sourceLocations = nil
+	td.sourceLocations = make(map[string]SourceLocation)
 	td.moduleCalls = nil
 	path = filepath.Clean(path)
 	entries, err := os.ReadDir(path)
@@ -239,7 +239,12 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 		}
 		for j, manifest := range manifests {
 			workloadPath := terraformWorkloadPath(src, offset+j)
-			td.recordSourceLocation(workloadPath, manifest.source)
+			// List items share the enclosing manifest's workload path.
+			location := manifest.source.SourceLocation
+			if _, list, _ := listEnvelopeKind(manifest.object); !list {
+				location.tree = manifest.source
+			}
+			td.sourceLocations[workloadPath] = location
 			data, err := json.Marshal(manifest.object)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: manifest %d: %w", src, j, err))
@@ -386,7 +391,9 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 				errs = append(errs, fmt.Errorf("resource %q: manifest is not an object", block.Labels[1]))
 				continue
 			}
-			converted = append(converted, terraformManifest{object: m, source: block.DefRange})
+			source := newTerraformLocation(block.DefRange)
+			source.expression(attr.Expr, instanceCtx)
+			converted = append(converted, terraformManifest{object: m, source: source})
 		}
 		if !unresolved {
 			manifests = append(manifests, converted...)
