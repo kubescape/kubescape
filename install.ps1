@@ -70,6 +70,7 @@ if (-not $version) {
 
 # Remove 'v' prefix if present for the filename
 $versionNum = $version -replace '^v', ''
+$version = "v$versionNum"
 
 # Create installation directory if needed
 New-Item -Path $BASE_DIR -ItemType "directory" -ErrorAction SilentlyContinue | Out-Null

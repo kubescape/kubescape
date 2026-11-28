@@ -157,8 +157,9 @@ if [ -z "${VERSION}" ]; then
     echo -e "\033[0;36mLatest version: $VERSION"
 fi
 
-# Remove 'v' prefix if present for the filename
+# Release tags are v-prefixed and asset names are not; accept either form
 VERSION_NUM="${VERSION#v}"
+VERSION="v${VERSION_NUM}"
 
 mkdir -p "$BASE_DIR"
 
