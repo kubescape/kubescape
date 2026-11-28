@@ -843,7 +843,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if err != nil {
 			return mcpToolError(ErrCodeInvalidArgument, err.Error(), map[string]any{"argument": "namespace"}), nil
 		}
-		filters, toolErr := parseScanFilterArgs(arguments, namespace)
+		filters, toolErr := ksServer.parseScanFilters(arguments, namespace)
 		if toolErr != nil {
 			return toolErr, nil
 		}
@@ -867,7 +867,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if toolErr != nil {
 			return toolErr, nil
 		}
-		filters, toolErr := parseLocalIaCFilterArgs(arguments)
+		filters, toolErr := ksServer.parseLocalIaCFilters(arguments)
 		if toolErr != nil {
 			return toolErr, nil
 		}
@@ -893,7 +893,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if toolErr != nil {
 			return toolErr, nil
 		}
-		filters, toolErr := parseLocalIaCFilterArgs(arguments)
+		filters, toolErr := ksServer.parseLocalIaCFilters(arguments)
 		if toolErr != nil {
 			return toolErr, nil
 		}
@@ -933,7 +933,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 				return toolErr, nil
 			}
 		}
-		filters, toolErr := parseLocalIaCFilterArgs(arguments)
+		filters, toolErr := ksServer.parseLocalIaCFilters(arguments)
 		if toolErr != nil {
 			return toolErr, nil
 		}
@@ -988,7 +988,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if err != nil {
 			return mcpToolError(ErrCodeInvalidArgument, err.Error(), map[string]any{"argument": "namespace"}), nil
 		}
-		filters, toolErr := parseScanFilterArgs(arguments, namespace)
+		filters, toolErr := ksServer.parseScanFilters(arguments, namespace)
 		if toolErr != nil {
 			return toolErr, nil
 		}
@@ -1148,7 +1148,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if toolErr != nil {
 			return toolErr, nil
 		}
-		filters, toolErr := parseScanFilterArgs(arguments, namespace)
+		filters, toolErr := ksServer.parseScanFilters(arguments, namespace)
 		if toolErr != nil {
 			return toolErr, nil
 		}
@@ -1168,7 +1168,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if err != nil {
 			return mcpToolError(ErrCodeInvalidArgument, err.Error(), map[string]any{"argument": "namespace"}), nil
 		}
-		filters, toolErr := parseScanFilterArgs(arguments, namespace)
+		filters, toolErr := ksServer.parseScanFilters(arguments, namespace)
 		if toolErr != nil {
 			return toolErr, nil
 		}
@@ -1219,7 +1219,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if toolErr != nil {
 			return toolErr, nil
 		}
-		filters, toolErr := parseScanFilterArgs(arguments, namespace)
+		filters, toolErr := ksServer.parseScanFilters(arguments, namespace)
 		if toolErr != nil {
 			return toolErr, nil
 		}

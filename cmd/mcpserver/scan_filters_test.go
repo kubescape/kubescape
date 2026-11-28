@@ -2,6 +2,8 @@ package mcpserver
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -371,5 +373,115 @@ func TestCallTool_ScanFilters_ForwardedAndValidated(t *testing.T) {
 			errPayload := toolResultText(t, res)
 			assert.Contains(t, errPayload, string(ErrCodeInvalidArgument))
 		}
+	})
+}
+
+func TestScanFilterArgs_Exceptions(t *testing.T) {
+	t.Run("parses honor_inline_exceptions and exceptions", func(t *testing.T) {
+		filters, errResult := parseScanFilterArgs(map[string]any{
+			"honor_inline_exceptions": true,
+			"exceptions":              "  /tmp/exceptions.json  ",
+		}, "")
+		require.Nil(t, errResult)
+		assert.True(t, filters.honorInlineExceptions)
+		assert.Equal(t, "/tmp/exceptions.json", filters.exceptions)
+		assert.Contains(t, filters.keySuffix(), "honorInline=true")
+		assert.Contains(t, filters.keySuffix(), "exceptions=")
+
+		var req scanRequest
+		filters.applyToRequest(&req)
+		assert.True(t, req.honorInlineExceptions)
+		assert.Equal(t, "/tmp/exceptions.json", req.exceptionsPath)
+
+		info := buildScanInfo(req)
+		assert.True(t, info.HonorInlineExceptions.GetBool())
+		assert.Equal(t, "/tmp/exceptions.json", info.UseExceptions)
+	})
+
+	t.Run("rejects invalid honor_inline_exceptions type", func(t *testing.T) {
+		_, errResult := parseScanFilterArgs(map[string]any{
+			"honor_inline_exceptions": "yes",
+		}, "")
+		require.NotNil(t, errResult)
+		assert.True(t, errResult.IsError)
+		assert.Contains(t, toolResultText(t, errResult), string(ErrCodeInvalidArgument))
+	})
+
+	t.Run("resolveExceptionFilters enforces workspace containment and regular file", func(t *testing.T) {
+		workspace := t.TempDir()
+		outsideDir := t.TempDir()
+		validFile := filepath.Join(workspace, "exceptions.json")
+		require.NoError(t, os.WriteFile(validFile, []byte("[]"), 0o600))
+		outsideFile := filepath.Join(outsideDir, "outside.json")
+		require.NoError(t, os.WriteFile(outsideFile, []byte("[]"), 0o600))
+
+		ksServer := &KubescapeMcpserver{workspaceDir: workspace}
+
+		// Relative path inside workspace resolves cleanly.
+		filters := scanFilterArgs{exceptions: "exceptions.json"}
+		require.Nil(t, ksServer.resolveExceptionFilters(&filters))
+		assert.Equal(t, validFile, filters.exceptions)
+
+		// Escape outside workspace is rejected.
+		escapeFilters := scanFilterArgs{exceptions: outsideFile}
+		errRes := ksServer.resolveExceptionFilters(&escapeFilters)
+		require.NotNil(t, errRes)
+		assert.True(t, errRes.IsError)
+		assert.Contains(t, toolResultText(t, errRes), string(ErrCodeInvalidArgument))
+
+		// Directory path is rejected.
+		dirFilters := scanFilterArgs{exceptions: workspace}
+		errRes = ksServer.resolveExceptionFilters(&dirFilters)
+		require.NotNil(t, errRes)
+		assert.True(t, errRes.IsError)
+		assert.Contains(t, toolResultText(t, errRes), "regular file")
+
+		// Missing file is rejected.
+		missingFilters := scanFilterArgs{exceptions: filepath.Join(workspace, "missing.json")}
+		errRes = ksServer.resolveExceptionFilters(&missingFilters)
+		require.NotNil(t, errRes)
+		assert.True(t, errRes.IsError)
+		assert.Contains(t, toolResultText(t, errRes), string(ErrCodeInvalidArgument))
+	})
+
+	t.Run("loadExceptionsFile reads through workspace root and rejects malformed JSON", func(t *testing.T) {
+		workspace := t.TempDir()
+		validFile := filepath.Join(workspace, "valid.json")
+		require.NoError(t, os.WriteFile(validFile, []byte(`[{"name":"allow-test"}]`), 0o600))
+
+		badFile := filepath.Join(workspace, "bad.json")
+		require.NoError(t, os.WriteFile(badFile, []byte(`{not-valid-json`), 0o600))
+
+		ksServer := &KubescapeMcpserver{workspaceDir: workspace}
+
+		g, err := ksServer.loadExceptionsFile(validFile)
+		require.NoError(t, err)
+		got, err := g.GetExceptions(context.Background(), "")
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, "allow-test", got[0].Name)
+
+		_, err = ksServer.loadExceptionsFile(badFile)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), badFile)
+
+		// UTF-8 BOM is stripped cleanly.
+		utf8BOMFile := filepath.Join(workspace, "utf8-bom.json")
+		require.NoError(t, os.WriteFile(utf8BOMFile, append([]byte("\xef\xbb\xbf"), []byte(`[{"name":"utf8-bom-exc"}]`)...), 0o600))
+		g, err = ksServer.loadExceptionsFile(utf8BOMFile)
+		require.NoError(t, err)
+		got, err = g.GetExceptions(context.Background(), "")
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, "utf8-bom-exc", got[0].Name)
+
+		// No-workspace mode uses bounded ReadPolicyFile and supports UTF-8 BOM.
+		unconstrained := &KubescapeMcpserver{}
+		g, err = unconstrained.loadExceptionsFile(utf8BOMFile)
+		require.NoError(t, err)
+		got, err = g.GetExceptions(context.Background(), "")
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, "utf8-bom-exc", got[0].Name)
 	})
 }

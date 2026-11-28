@@ -417,3 +417,103 @@ func TestManifestScan_CallTool_WithoutControlIDs(t *testing.T) {
 		assert.Less(t, critResp.TotalControls, highResp.TotalControls)
 	})
 }
+
+func TestManifestScan_ExceptionsApplied(t *testing.T) {
+	manifestRule := reporthandling.PolicyRule{
+		PortalBase:   armotypes.PortalBase{Name: "pod-owner-label"},
+		RuleLanguage: reporthandling.RegoLanguage,
+		Match:        []reporthandling.RuleMatchObjects{{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"}}},
+		Rule: `package armo_builtins
+deny contains alert if {
+    pod := input[_]
+    not pod.metadata.labels.owner
+    alert := {"alertMessage": "Missing owner label", "alertObject": {"k8sApiObjects": [pod]}}
+}`,
+	}
+	framework := reporthandling.Framework{
+		PortalBase: armotypes.PortalBase{Name: "exceptions-e2e-test"},
+		Controls: []reporthandling.Control{
+			{ControlID: "C-0001", BaseScore: 7, Rules: []reporthandling.PolicyRule{manifestRule}},
+		},
+	}
+
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "framework.json")
+	require.NoError(t, getter.SaveInFile(framework, policyPath))
+
+	exceptionsJSON := `[{
+		"name": "allow-sample-web",
+		"policyType": "postureExceptionPolicy",
+		"actions": ["disable"],
+		"resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod", "name": "sample-web", "namespace": "default"}}],
+		"posturePolicies": [{"controlID": "C-0001"}]
+	}]`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "exceptions.json"), []byte(exceptionsJSON), 0o600))
+
+	ksServer := &KubescapeMcpserver{
+		policyGetter: getter.NewLoadPolicy([]string{policyPath}),
+		workspaceDir: dir,
+	}
+
+	annotatedPod := `apiVersion: v1
+kind: Pod
+metadata:
+  name: sample-web
+  namespace: default
+  annotations:
+    kubescape.io/skip-controls: "C-0001"
+spec:
+  containers:
+  - name: web
+    image: nginx:1.27
+`
+	plainPod := `apiVersion: v1
+kind: Pod
+metadata:
+  name: sample-web
+  namespace: default
+spec:
+  containers:
+  - name: web
+    image: nginx:1.27
+`
+
+	runScanTool := func(args map[string]any) scanResponse {
+		t.Helper()
+		res, err := ksServer.CallTool(context.Background(), "scan_manifest", args)
+		require.NoError(t, err)
+		text := toolResultText(t, res)
+		require.False(t, res.IsError, text)
+		var resp scanResponse
+		require.NoError(t, json.Unmarshal([]byte(text), &resp))
+		return resp
+	}
+
+	// 1. Inline exception annotation is ignored by default, honored when opted in.
+	withoutInline := runScanTool(map[string]any{
+		"manifest":  annotatedPod,
+		"framework": framework.Name,
+	})
+	assert.Equal(t, 1, withoutInline.TotalFailed)
+
+	withInline := runScanTool(map[string]any{
+		"manifest":                annotatedPod,
+		"framework":               framework.Name,
+		"honor_inline_exceptions": true,
+	})
+	assert.Equal(t, 0, withInline.TotalFailed)
+
+	// 2. Custom exceptions file in workspace suppresses matching control failures.
+	withoutFile := runScanTool(map[string]any{
+		"manifest":  plainPod,
+		"framework": framework.Name,
+	})
+	assert.Equal(t, 1, withoutFile.TotalFailed)
+
+	withFile := runScanTool(map[string]any{
+		"manifest":   plainPod,
+		"framework":  framework.Name,
+		"exceptions": "exceptions.json",
+	})
+	assert.Equal(t, 0, withFile.TotalFailed)
+}
