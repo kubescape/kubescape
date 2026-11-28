@@ -81,7 +81,10 @@ func readBoundedHelmValueSource(source string, stdin io.Reader, client *http.Cli
 
 	u, err := url.Parse(source)
 	if err != nil {
-		return nil, sanitizeHelmURLError(err)
+		// The parser's message can quote part of the password (for example
+		// `invalid port ":s3cr" after host` when the password holds a raw
+		// '#', '?' or '/'), so report the redacted source on its own.
+		return nil, fmt.Errorf("invalid Helm values URL %q", redactUnparsableHelmURL(source))
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "http", "https":
@@ -231,7 +234,26 @@ func sanitizeHelmValueSource(source string) string {
 		}
 		return sanitizeHelmValueURL(u)
 	}
-	return sanitizeHelmErrorMessage(source)
+	return redactUnparsableHelmURL(source)
+}
+
+// redactUnparsableHelmURL removes the userinfo from a URL that url.Parse
+// rejects. A password with a raw '#', '?' or '/' ends the authority early for
+// the parser, so everything up to the last '@' after "//" is treated as
+// userinfo rather than stopping at the first of those characters.
+func redactUnparsableHelmURL(source string) string {
+	prefix := helmURLSchemePrefixPattern.FindString(source)
+	if prefix == "" {
+		if !strings.HasPrefix(source, "//") {
+			return sanitizeHelmErrorMessage(source)
+		}
+		prefix = "//"
+	}
+	rest := source[len(prefix):]
+	if at := strings.LastIndex(rest, "@"); at >= 0 {
+		return prefix + rest[at+1:]
+	}
+	return source
 }
 
 func sanitizeHelmErrorMessage(msg string) string {

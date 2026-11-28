@@ -303,6 +303,29 @@ func TestHelmValueOptions_MergeValues_RedactsURLCredentialsAndBlocksUnsafeRedire
 		assert.Contains(t, err.Error(), "unsupported scheme")
 	})
 
+	t.Run("redacts passwords that contain a raw '#', '?' or '/'", func(t *testing.T) {
+		const host = "charts.example.com"
+		for _, sep := range []string{"#", "?", "/"} {
+			pass := "ci-fixture" + sep + "pass-123"
+			for _, prefix := range []string{"https://", "//"} {
+				source := prefix + secretUser + ":" + pass + "@" + host + "/values.yaml"
+				t.Run(sep+" "+prefix, func(t *testing.T) {
+					assert.Equal(t, prefix+host+"/values.yaml", sanitizeHelmValueSource(source))
+					for _, opts := range []HelmValueOptions{
+						{ValueFiles: []string{source}},
+						{FileValues: []string{"k=" + source}},
+					} {
+						_, err := opts.MergeValues()
+						require.Error(t, err)
+						assert.NotContains(t, err.Error(), secretUser)
+						assert.NotContains(t, err.Error(), "ci-fixture")
+						assert.NotContains(t, err.Error(), "pass-123")
+					}
+				})
+			}
+		}
+	})
+
 	t.Run("redacts scheme-relative URL userinfo in url.Error.URL and sanitizeHelmValueSource", func(t *testing.T) {
 		assert.Equal(t, "//other.example/values.yaml", sanitizeHelmValueSource("//"+secretUser+":"+secretPass+"@other.example/values.yaml"))
 		assert.Equal(t, "/tmp/user@org/values.yaml", sanitizeHelmValueSource("/tmp/user@org/values.yaml"))
