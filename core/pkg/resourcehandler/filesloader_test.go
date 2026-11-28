@@ -1092,6 +1092,26 @@ func writeTerraformFixture(t *testing.T, dir, contents string) string {
 	return path
 }
 
+func TestGetResourcesFromPathReportsUnreadableFolder(t *testing.T) {
+	dir := t.TempDir()
+	writeTerraformFixture(t, dir, terraformPodFixture)
+	unreadable := filepath.Join(dir, "cache")
+	require.NoError(t, os.Mkdir(unreadable, 0o700))
+	require.NoError(t, os.Chmod(unreadable, 0))
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
+	if _, err := os.ReadDir(unreadable); err == nil {
+		t.Skip("filesystem permissions are not enforced for the test user")
+	}
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1, "the Terraform pod next to the folder is still scanned")
+	require.Len(t, skips, 1, "the folder lowers scan coverage")
+	assert.Equal(t, unreadable, skips[0].Path)
+	assert.Contains(t, skips[0].Reason, cautils.ErrUnreadableDirectory.Error())
+}
+
 func TestGetResourcesFromPathLoadsTerraformOnlyDirectory(t *testing.T) {
 	dir := t.TempDir()
 	path := writeTerraformFixture(t, dir, terraformPodFixture)

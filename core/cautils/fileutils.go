@@ -52,6 +52,10 @@ var (
 	// found but could not be read or parsed.
 	ErrManifestsNotLoaded = errors.New("failed to load one or more manifests")
 
+	// ErrUnreadableDirectory is wrapped by the error for a folder below the
+	// scan root that could not be read; it is skipped and the walk goes on.
+	ErrUnreadableDirectory = errors.New("folder could not be read")
+
 	// unrenderedHelmTemplateReason marks a chart template skipped because its chart was not rendered.
 	unrenderedHelmTemplateReason = "unrendered Helm template: its chart was not rendered"
 
@@ -1289,18 +1293,23 @@ func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string,
 	}
 
 	files, errs := listFiles(input, filter)
+	// Folders that could not be read were skipped by the walk. They are reported
+	// so they count against scan coverage instead of only showing up in the log.
+	dirSkips, onlyDirs := unreadableDirectorySkips(errs)
 	if len(errs) > 0 {
 		discoveryErr := fmt.Errorf("failed to discover all manifest files for %q: %w", input, errors.Join(errs...))
-		if len(files) == 0 {
+		// With no manifest files in the rest of the tree, the other loaders
+		// (Helm, Terraform, ...) still get to look at it.
+		if len(files) == 0 && !onlyDirs {
 			return nil, nil, discoveryErr
 		}
-		logger.L().Ctx(ctx).Warning("Continuing with manifest files found before a discovery error", helpers.Error(discoveryErr))
+		logger.L().Ctx(ctx).Warning("Continuing without the paths that could not be read", helpers.Error(discoveryErr))
 	}
 	if len(files) == 0 {
 		if filter != nil {
-			return nil, nil, fmt.Errorf("%w for input %q; path exclusions are in effect", ErrNoManifestFiles, input)
+			return nil, dirSkips, fmt.Errorf("%w for input %q; path exclusions are in effect", ErrNoManifestFiles, input)
 		}
-		return nil, nil, fmt.Errorf("%w for input %q", ErrNoManifestFiles, input)
+		return nil, dirSkips, fmt.Errorf("%w for input %q", ErrNoManifestFiles, input)
 	}
 
 	// skip the plain-YAML glob for the templates of charts the helm render already covered.
@@ -1311,7 +1320,7 @@ func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string,
 	// flagged as skipped manifests.
 	files = excludeHelmChartMetadataFiles(files)
 
-	var skips []SkippedManifest
+	skips := dirSkips
 	if workspaceDir != "" {
 		containedFiles := make([]string, 0, len(files))
 		for _, f := range files {
@@ -1516,6 +1525,48 @@ func ReadFile(fileContent []byte, fileFormat FileFormat) ([]workloadinterface.IM
 	default:
 		return nil, nil
 	}
+}
+
+// unreadableDirectoryError is the read error of a folder the walk skipped.
+type unreadableDirectoryError struct {
+	path string
+	err  error
+}
+
+func (e unreadableDirectoryError) Error() string {
+	return ErrUnreadableDirectory.Error() + ": " + e.err.Error()
+}
+func (e unreadableDirectoryError) Unwrap() error        { return e.err }
+func (e unreadableDirectoryError) Is(target error) bool { return target == ErrUnreadableDirectory }
+
+// unreadableDirectorySkips returns a SkippedManifest for each skipped
+// unreadable folder in errs, including the errors joined inside it, and
+// whether those were the only errors.
+func unreadableDirectorySkips(errs []error) ([]SkippedManifest, bool) {
+	var skips []SkippedManifest
+	only := true
+	for _, err := range errs {
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			inner, innerOnly := unreadableDirectorySkips(joined.Unwrap())
+			skips = append(skips, inner...)
+			only = only && innerOnly
+			continue
+		}
+		var dirErr unreadableDirectoryError
+		if !errors.As(err, &dirErr) {
+			only = false
+			continue
+		}
+		// The reason leaves out the path: it is already in Path, which --hide
+		// anonymizes, and a *fs.PathError would repeat it.
+		reason := dirErr.err
+		var pathErr *os.PathError
+		if errors.As(reason, &pathErr) {
+			reason = pathErr.Err
+		}
+		skips = append(skips, SkippedManifest{Path: dirErr.path, Reason: ErrUnreadableDirectory.Error() + ": " + reason.Error()})
+	}
+	return skips, only
 }
 
 // listFiles returns the absolute file paths and discovery errors for a scan input.
@@ -2285,6 +2336,10 @@ func glob(root, pattern string, kind globPathKind, filter *PathFilter) ([]string
 		}
 	}
 
+	// A folder below root that can't be read is skipped and the walk goes on,
+	// so one unreadable folder doesn't hide everything after it. Its error is
+	// still returned for the caller to report.
+	var readErrs []error
 	err := filepath.WalkDir(walkRoot, func(path string, entry os.DirEntry, err error) error {
 		if walkRoot != root {
 			if rel, relErr := filepath.Rel(walkRoot, path); relErr == nil {
@@ -2292,6 +2347,10 @@ func glob(root, pattern string, kind globPathKind, filter *PathFilter) ([]string
 			}
 		}
 		if err != nil {
+			if entry != nil && entry.IsDir() && filepath.Clean(path) != filepath.Clean(root) {
+				readErrs = append(readErrs, unreadableDirectoryError{path: path, err: err})
+				return filepath.SkipDir
+			}
 			return err
 		}
 
@@ -2353,7 +2412,7 @@ func glob(root, pattern string, kind globPathKind, filter *PathFilter) ([]string
 		}
 		return next
 	})
-	return append(matches, rendererDirs...), err
+	return append(matches, rendererDirs...), errors.Join(append(readErrs, err)...)
 }
 
 // globFilesThroughSymlink keeps the bounded directory-symlink matches of filepath.Glob.

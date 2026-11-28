@@ -140,6 +140,94 @@ func TestLoadResourcesFromFilesKeepsFilesFoundBeforeDirectoryReadError(t *testin
 	assert.Len(t, workloads[valid], 1)
 }
 
+// makeUnreadableDir creates dir and makes it unreadable, skipping the test
+// where the filesystem doesn't enforce that for the test user.
+func makeUnreadableDir(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.Chmod(dir, 0))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := os.ReadDir(dir); err == nil {
+		t.Skip("filesystem permissions are not enforced for the test user")
+	}
+}
+
+// assertUnreadableDirectorySkip checks that the skipped folder is reported, so
+// it counts against scan coverage instead of only showing up in the log.
+func assertUnreadableDirectorySkip(t *testing.T, skips []SkippedManifest, dir string) {
+	t.Helper()
+	require.Len(t, skips, 1)
+	assert.Equal(t, dir, skips[0].Path)
+	assert.Contains(t, skips[0].Reason, ErrUnreadableDirectory.Error())
+	assert.NotContains(t, skips[0].Reason, filepath.Base(dir), "the reason must not repeat the path, it is hidden separately under --hide")
+}
+
+func TestLoadResourcesFromFilesKeepsFilesAfterDirectoryReadError(t *testing.T) {
+	dir := t.TempDir()
+	before := writeManifestFixture(t, dir, "a-valid.yaml", validPodManifest)
+	unreadable := filepath.Join(dir, "m-unreadable")
+	makeUnreadableDir(t, unreadable)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "z-dir"), 0o755))
+	after := writeManifestFixture(t, filepath.Join(dir, "z-dir"), "valid.yaml", validPodManifest)
+
+	files, errs := listFiles(dir, nil)
+	assert.ElementsMatch(t, []string{before, after}, files, "the walk goes on past the unreadable folder")
+	require.Len(t, errs, 1, "the read error is still reported")
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.NoError(t, err)
+	assert.Contains(t, workloads, before)
+	assert.Contains(t, workloads, after)
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestLoadResourcesFromFilesWithUnreadableDirectoryFirst(t *testing.T) {
+	dir := t.TempDir()
+	unreadable := filepath.Join(dir, ".data")
+	makeUnreadableDir(t, unreadable)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "deploy"), 0o755))
+	valid := writeManifestFixture(t, filepath.Join(dir, "deploy"), "pod.yaml", validPodManifest)
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.NoError(t, err, "an unreadable folder that sorts first doesn't fail the whole scan")
+	assert.Contains(t, workloads, valid)
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestLoadResourcesFromFilesWithOnlyAnUnreadableDirectoryFindsNoManifests(t *testing.T) {
+	dir := t.TempDir()
+	unreadable := filepath.Join(dir, "cache")
+	makeUnreadableDir(t, unreadable)
+
+	_, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.ErrorIs(t, err, ErrNoManifestFiles, "the other loaders (Terraform, Helm) still get to scan the input")
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestLoadResourcesFromTerraformAfterDirectoryReadError(t *testing.T) {
+	dir := resolvedTempDir(t)
+	makeUnreadableDir(t, filepath.Join(dir, "cache"))
+	tfDir := filepath.Join(dir, "infra")
+	require.NoError(t, os.MkdirAll(tfDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(tfDir, "main.tf"), []byte(`
+resource "kubernetes_pod_v1" "app" {
+  metadata {
+    name = "app"
+  }
+  spec {
+    container {
+      name  = "app"
+      image = "nginx:1.27.0"
+    }
+  }
+}
+`), 0o600))
+
+	workloads, err := LoadResourcesFromTerraform(context.Background(), dir)
+	require.NoError(t, err)
+	assert.Contains(t, workloads, filepath.Join(tfDir, "main.tf"))
+}
+
 func TestListHelmChartDirsReportsMetadataIOErrorsAndKeepsValidCharts(t *testing.T) {
 	dir := t.TempDir()
 	validChart := filepath.Join(dir, "a-valid")
