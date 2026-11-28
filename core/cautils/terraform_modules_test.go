@@ -98,6 +98,48 @@ module "app" {
 		"the module is scanned with the values its caller passes, not on its own with its defaults")
 }
 
+func TestTerraformModuleCallFromASingleFileInput(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf": `
+module "app" {
+  source     = "./modules/app"
+  name       = "web"
+  privileged = true
+}
+`,
+		"modules/app/main.tf": moduleAppTerraform,
+		"examples/main.tf":    strings.Replace(moduleAppTerraform, `default = "app"`, `default = "example"`, 1),
+	})
+
+	workloads, _, locations, err := LoadResourcesFromTerraformWithLocations(context.Background(), filepath.Join(dir, "main.tf"), nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]interface{}{"web": true}, privilegedByDeployment(t, workloads),
+		"scanning main.tf renders its module calls like scanning its directory does, and leaves out directories it doesn't call")
+	moduleFile := filepath.Join(dir, "modules", "app", "main.tf")
+	require.Contains(t, workloads, moduleFile)
+	assert.Equal(t, 12, locations[moduleFile+":0"].Line, "the object points at the resource block in the module file")
+}
+
+func TestTerraformModuleCallWithARelativeInputPath(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"infra/main.tf": `
+module "app" {
+  source     = "./modules/app"
+  name       = "web"
+  privileged = true
+}
+`,
+		"infra/modules/app/main.tf": moduleAppTerraform,
+	})
+	t.Chdir(dir)
+
+	for _, input := range []string{"infra", filepath.Join("infra", "main.tf")} {
+		workloads, err := LoadResourcesFromTerraform(context.Background(), input)
+		require.NoError(t, err, input)
+		assert.Equal(t, map[string]interface{}{"web": true}, privilegedByDeployment(t, workloads), input)
+	}
+}
+
 func TestTerraformModuleCallValuesFromRootVariablesAndLocals(t *testing.T) {
 	dir := writeTerraformTree(t, map[string]string{
 		"main.tf": `
@@ -235,11 +277,27 @@ module "app" {
 `,
 	})
 
-	workloads, err := LoadResourcesFromTerraform(context.Background(), dir)
-	require.NoError(t, err)
-	assert.Equal(t, map[string]interface{}{"app": false}, privilegedByDeployment(t, workloads),
-		"the directory the scan starts on is scanned as before, not through an example below it")
-	assert.Equal(t, 1, deploymentCount(workloads))
+	t.Chdir(dir)
+	for _, input := range []string{dir, "."} {
+		workloads, err := LoadResourcesFromTerraform(context.Background(), input)
+		require.NoError(t, err, input)
+		assert.Equal(t, map[string]interface{}{"app": false}, privilegedByDeployment(t, workloads),
+			"the directory the scan starts on is scanned as before, not through an example below it (input %q)", input)
+		assert.Equal(t, 1, deploymentCount(workloads), input)
+	}
+}
+
+func TestTerraformScanRootThatFailsToRenderFailsWithARelativePath(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf":             `resource "kubernetes_deployment_v1" "broken" {`,
+		"modules/app/main.tf": moduleAppTerraform,
+	})
+
+	t.Chdir(dir)
+	for _, input := range []string{dir, "."} {
+		_, err := LoadResourcesFromTerraform(context.Background(), input)
+		require.Error(t, err, "the directory the scan starts on fails the scan when it can't be rendered (input %q)", input)
+	}
 }
 
 func TestTerraformModuleFallbackWaitsForItsCaller(t *testing.T) {

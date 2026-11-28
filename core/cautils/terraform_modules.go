@@ -260,7 +260,6 @@ func newTerraformModuleLoad(ctx context.Context, dirs []string, root, workspaceD
 		ctx:          ctx,
 		workspaceDir: workspaceDir,
 		dirs:         make(map[string]bool, len(dirs)),
-		callers:      terraformModuleCallers(dirs, workspaceDir),
 		rendered:     map[string]bool{},
 		done:         map[string]bool{},
 		locations:    locations,
@@ -269,7 +268,6 @@ func newTerraformModuleLoad(ctx context.Context, dirs []string, root, workspaceD
 	}
 	if root != "" {
 		l.root = filepath.Clean(root)
-		delete(l.callers, l.root)
 	}
 	for _, dir := range dirs {
 		l.dirs[filepath.Clean(dir)] = true
@@ -284,6 +282,8 @@ func newTerraformModuleLoad(ctx context.Context, dirs []string, root, workspaceD
 // have been tried, so a module is never scanned both on its own and through
 // a call.
 func (l *terraformModuleLoad) run(dirs []string) error {
+	l.callers = terraformModuleCallers(dirs, l.workspaceDir)
+	delete(l.callers, l.root)
 	var pending []string
 	for _, dir := range dirs {
 		if len(l.callers[filepath.Clean(dir)]) > 0 {

@@ -1149,8 +1149,9 @@ func LoadResourcesFromNestedKustomizeDirectories(ctx context.Context, basePath s
 }
 
 // LoadResourcesFromTerraform loads Kubernetes resources embedded in Terraform files under
-// basePath. Unlike the Helm and Kustomize loaders, an explicit .tf file is scanned on its own
-// (Terraform files are not self-contained the way a chart or kustomization is), but a directory
+// basePath. Unlike the Helm and Kustomize loaders, an explicit .tf file is scanned with the
+// rest of its directory and the local modules that directory calls (Terraform files are not
+// self-contained the way a chart or kustomization is), but a directory
 // input is discovered recursively: every directory under basePath that contains .tf files is
 // scanned, so a module nested below the scan root (e.g. modules/<name>/) is not silently skipped.
 // A directory that another one calls through a module block with a local source is scanned
@@ -1192,17 +1193,22 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, basePath) {
 			return nil, nil, nil, fmt.Errorf("%w: Terraform file %q outside workspace root", pathcontainment.ErrPathEscapesWorkspace, basePath)
 		}
-		dir := filepath.Dir(basePath)
-		td := NewTerraformDirectory(dir, workspaceDir)
-		wls, errs := td.GetWorkloads(dir)
-		if resources, ok := onlyTerraformResourceErrors(errs); ok {
-			logTerraformUnresolvedResources(ctx, dir, resources, errs)
-			return wls, []SkippedManifest{terraformUnresolvedResourcesSkip(dir, resources)}, td.SourceLocations(), nil
+		// The file is rendered with the rest of its directory, and the local
+		// modules it calls are rendered through those calls, the same as when
+		// the directory is the input. Directories it doesn't call are left out.
+		// The directories found are absolute, so the root must be too for
+		// module calls to match them.
+		dir, err := filepath.Abs(filepath.Dir(basePath))
+		if err != nil {
+			return nil, nil, nil, err
 		}
-		if len(errs) > 0 {
-			return wls, nil, td.SourceLocations(), fmt.Errorf("failed to render Terraform resources from %q: %w", dir, errors.Join(errs...))
+		dirs, discoveryErrs := listTerraformDirs(dir, filter)
+		for _, err := range discoveryErrs {
+			logger.L().Ctx(ctx).Warning("Skipping path while discovering Terraform directories", helpers.Error(err))
 		}
-		return wls, nil, td.SourceLocations(), nil
+		load := newTerraformModuleLoad(ctx, dirs, dir, workspaceDir, locations)
+		err = load.renderRoot(dir, true)
+		return load.workloads, load.skips, locations, err
 	}
 
 	dirs, discoveryErrs := listTerraformDirs(basePath, filter)
@@ -1215,7 +1221,13 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 
 	root := ""
 	if isTerraformDirectory(basePath) {
-		root = basePath
+		// Absolute, like the directories found, so a relative input such as
+		// "." still matches its own entry.
+		abs, err := filepath.Abs(basePath)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		root = abs
 	}
 	load := newTerraformModuleLoad(ctx, dirs, root, workspaceDir, locations)
 	if err := load.run(dirs); err != nil {
