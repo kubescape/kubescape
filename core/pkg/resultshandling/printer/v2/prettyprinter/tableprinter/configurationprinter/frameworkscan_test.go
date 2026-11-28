@@ -1,6 +1,7 @@
 package configurationprinter
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"testing"
@@ -63,17 +64,22 @@ func TestGetVerboseMode(t *testing.T) {
 }
 
 func TestFrameworkPrinter_NilSafety(t *testing.T) {
+	var buf bytes.Buffer
+	nonNilSummary := &reportsummary.SummaryDetails{}
+
 	var nilFP *FrameworkPrinter
 	assert.NotPanics(t, func() {
 		assert.False(t, nilFP.getVerboseMode())
-		nilFP.PrintSummaryTable(nil, nil, nil)
-		nilFP.PrintCategoriesTables(nil, nil, nil)
+		nilFP.PrintSummaryTable(&buf, nonNilSummary, nil)
+		assert.Empty(t, buf.String())
+		nilFP.PrintCategoriesTables(&buf, nonNilSummary, nil)
+		assert.Empty(t, buf.String())
 	})
 
 	fp := NewFrameworkPrinter(false)
 	assert.NotPanics(t, func() {
-		fp.PrintSummaryTable(nil, nil, nil)
-		fp.PrintCategoriesTables(nil, nil, nil)
+		fp.PrintSummaryTable(nil, nonNilSummary, nil)
+		fp.PrintCategoriesTables(nil, nonNilSummary, nil)
 	})
 }
 

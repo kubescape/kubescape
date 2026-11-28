@@ -182,27 +182,37 @@ func equalStrings(a, b []string) bool {
 func TestCategoryPrintersAndHelpers_NilSafety(t *testing.T) {
 	var buf bytes.Buffer
 
-	// Category table printers with nil summaryDetails
+	// Category table printers: test each nil guard independently (summaryDetails, writer, receiver)
+	nonNilSummary := &reportsummary.SummaryDetails{}
 	assert.NotPanics(t, func() {
 		NewClusterPrinter().PrintCategoriesTables(&buf, nil, nil)
-		NewClusterPrinter().PrintCategoriesTables(nil, nil, nil)
+		assert.Empty(t, buf.String())
+		NewClusterPrinter().PrintCategoriesTables(nil, nonNilSummary, nil)
 		var cp *ClusterPrinter
-		cp.PrintCategoriesTables(nil, nil, nil)
-		cp.PrintSummaryTable(nil, nil, nil)
+		cp.PrintCategoriesTables(&buf, nonNilSummary, nil)
+		assert.Empty(t, buf.String())
+		cp.PrintSummaryTable(&buf, nonNilSummary, nil)
+		assert.Empty(t, buf.String())
 	})
 	assert.NotPanics(t, func() {
 		NewRepoPrinter(nil).PrintCategoriesTables(&buf, nil, nil)
-		NewRepoPrinter(nil).PrintCategoriesTables(nil, nil, nil)
+		assert.Empty(t, buf.String())
+		NewRepoPrinter(nil).PrintCategoriesTables(nil, nonNilSummary, nil)
 		var rp *RepoPrinter
-		rp.PrintCategoriesTables(nil, nil, nil)
-		rp.PrintSummaryTable(nil, nil, nil)
+		rp.PrintCategoriesTables(&buf, nonNilSummary, nil)
+		assert.Empty(t, buf.String())
+		rp.PrintSummaryTable(&buf, nonNilSummary, nil)
+		assert.Empty(t, buf.String())
 	})
 	assert.NotPanics(t, func() {
 		NewWorkloadPrinter().PrintCategoriesTables(&buf, nil, nil)
-		NewWorkloadPrinter().PrintCategoriesTables(nil, nil, nil)
+		assert.Empty(t, buf.String())
+		NewWorkloadPrinter().PrintCategoriesTables(nil, nonNilSummary, nil)
 		var wp *WorkloadPrinter
-		wp.PrintCategoriesTables(nil, nil, nil)
-		wp.PrintSummaryTable(nil, nil, nil)
+		wp.PrintCategoriesTables(&buf, nonNilSummary, nil)
+		assert.Empty(t, buf.String())
+		wp.PrintSummaryTable(&buf, nonNilSummary, nil)
+		assert.Empty(t, buf.String())
 	})
 
 	// Helpers with nil controlSummary
