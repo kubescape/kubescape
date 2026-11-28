@@ -168,8 +168,8 @@ func TestRegistry_SweepNilSafety(t *testing.T) {
 
 	assert.NotPanics(t, func() {
 		reg.mu.Lock()
+		defer reg.mu.Unlock()
 		reg.sweepLocked(time.Now(), time.Minute)
-		reg.mu.Unlock()
 	})
 	assert.Equal(t, 1, reg.size(), "nil-handler entry should be evicted while nil entry is safely skipped")
 }
