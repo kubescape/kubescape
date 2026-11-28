@@ -278,9 +278,9 @@ func newTerraformModuleLoad(ctx context.Context, dirs []string, root, workspaceD
 // run renders every root module and the local modules it calls. A called
 // module that no call rendered (its callers failed to render, every call
 // failed to render, or a call's count or for_each could not be resolved or
-// was empty) is still scanned on its own, as before, once all its callers
-// have been tried, so a module is never scanned both on its own and through
-// a call.
+// was empty) is still scanned on its own, as before, once everything that
+// calls it, directly or through other modules, has been tried, so a module is
+// never scanned both on its own and through a call.
 func (l *terraformModuleLoad) run(dirs []string) error {
 	l.callers = terraformModuleCallers(dirs, l.workspaceDir)
 	delete(l.callers, l.root)
@@ -303,14 +303,7 @@ func (l *terraformModuleLoad) run(dirs []string) error {
 				progress = true
 				continue
 			}
-			ready := true
-			for _, caller := range l.callers[clean] {
-				if !l.done[caller] {
-					ready = false
-					break
-				}
-			}
-			if !ready {
+			if !l.callersDone(clean) {
 				next = append(next, dir)
 				continue
 			}
@@ -329,6 +322,28 @@ func (l *terraformModuleLoad) run(dirs []string) error {
 		pending = next
 	}
 	return nil
+}
+
+// callersDone reports whether every directory that calls dir, directly or
+// through other modules, has been rendered or tried. A direct caller being
+// done is not enough: it can be rendered again later through another caller
+// that is still pending, and that render may call dir.
+func (l *terraformModuleLoad) callersDone(dir string) bool {
+	seen := map[string]bool{dir: true}
+	queue := slices.Clone(l.callers[dir])
+	for len(queue) > 0 {
+		caller := queue[0]
+		queue = queue[1:]
+		if seen[caller] {
+			continue
+		}
+		seen[caller] = true
+		if !l.done[caller] {
+			return false
+		}
+		queue = append(queue, l.callers[caller]...)
+	}
+	return true
 }
 
 func (l *terraformModuleLoad) addWorkloads(wls map[string][]workloadinterface.IMetadata) {

@@ -330,6 +330,50 @@ module "a" {
 	assert.Equal(t, 1, deploymentCount(workloads))
 }
 
+func TestTerraformModuleFallbackWaitsForEveryCallerChain(t *testing.T) {
+	// x is only called by a, and a is rendered through the root's call
+	// first (with x turned off). z has count = 0, so it's scanned on its own
+	// later and renders a again, this time with x on. x must wait for z too,
+	// or it's scanned on its own as well as through that call.
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf": `
+module "a" {
+  source   = "./modules/a"
+  enable_x = false
+}
+
+module "z" {
+  count  = 0
+  source = "./modules/z"
+}
+`,
+		"modules/a/main.tf": `
+variable "enable_x" {
+  type    = bool
+  default = false
+}
+
+module "x" {
+  count  = var.enable_x ? 1 : 0
+  source = "../x"
+  name   = "x-via-a"
+}
+`,
+		"modules/z/main.tf": `
+module "a" {
+  source   = "../a"
+  enable_x = true
+}
+`,
+		"modules/x/main.tf": moduleAppTerraform,
+	})
+
+	workloads, err := LoadResourcesFromTerraform(context.Background(), dir)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]interface{}{"x-via-a": false}, privilegedByDeployment(t, workloads))
+	assert.Equal(t, 1, deploymentCount(workloads), "x is not also scanned on its own with its defaults")
+}
+
 func TestTerraformModuleCalledFromTwoRoots(t *testing.T) {
 	dir := writeTerraformTree(t, map[string]string{
 		"prod/main.tf": `
