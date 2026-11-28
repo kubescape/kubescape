@@ -314,6 +314,56 @@ module "app" {
 	assert.Equal(t, map[string]interface{}{"web-0": false, "web-1": true}, privilegedByDeployment(t, workloads))
 }
 
+func TestTerraformModuleCallWithUnresolvedCountOrForEachIsReported(t *testing.T) {
+	cases := map[string]string{
+		"count from a variable without a value": `
+variable "replicas" {
+  type = number
+}
+
+module "app" {
+  count      = var.replicas
+  source     = "./modules/app"
+  privileged = true
+}
+`,
+		"for_each from a variable without a value": `
+variable "apps" {
+  type = map(string)
+}
+
+module "app" {
+  for_each   = var.apps
+  source     = "./modules/app"
+  name       = each.key
+  privileged = true
+}
+`,
+		"count and for_each together": `
+module "app" {
+  count      = 1
+  for_each   = { web = true }
+  source     = "./modules/app"
+  privileged = true
+}
+`,
+	}
+	for name, mainTF := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := writeTerraformTree(t, map[string]string{
+				"main.tf":             mainTF,
+				"modules/app/main.tf": moduleAppTerraform,
+			})
+			workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, nil)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]interface{}{"app": false}, privilegedByDeployment(t, workloads),
+				"the module is scanned on its own with its defaults, as when its call fails to render")
+			require.Len(t, skips, 1, "the call that wasn't rendered must be reported, not only logged")
+			assert.Equal(t, filepath.Join(dir, "modules", "app"), skips[0].Path)
+		})
+	}
+}
+
 func TestTerraformNestedModuleCallsPassValuesDown(t *testing.T) {
 	dir := writeTerraformTree(t, map[string]string{
 		"main.tf": `

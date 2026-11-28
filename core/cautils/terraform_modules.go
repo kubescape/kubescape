@@ -54,6 +54,9 @@ type terraformModuleCall struct {
 	name   string
 	dir    string
 	inputs terraformModuleInputs
+	// err is set when the call's count or for_each can't be resolved, so the
+	// call has no instances to render.
+	err error
 }
 
 // terraformLocalModuleDir returns the directory a module source points to
@@ -74,7 +77,7 @@ func terraformLocalModuleDir(callerDir string, source cty.Value) (string, bool) 
 // collectTerraformModuleCalls returns the module blocks with a local source in
 // files, with the value of each argument evaluated in the caller's context,
 // once per count or for_each instance. A module block whose count or for_each
-// can't be resolved is left out with a warning.
+// can't be resolved is returned once, with the error.
 func collectTerraformModuleCalls(files []*hcl.File, dir string, evalCtx *hcl.EvalContext, references terraformReferenceChecker) []terraformModuleCall {
 	schema := &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{{Type: "module", LabelNames: []string{"name"}}}}
 	var calls []terraformModuleCall
@@ -108,8 +111,7 @@ func collectTerraformModuleCalls(files []*hcl.File, dir string, evalCtx *hcl.Eva
 			sourceSize := references.sourceSize(body, body.SrcRange.End.Byte-body.SrcRange.Start.Byte)
 			instances, err := terraformResourceInstances(count, forEach, evalCtx, references, name, sourceSize)
 			if err != nil {
-				logger.L().Warning("Skipping Terraform module call with unresolved count or for_each",
-					helpers.String("module", name), helpers.String("path", dir), helpers.Error(err))
+				calls = append(calls, terraformModuleCall{name: name, dir: moduleDir, err: err})
 				continue
 			}
 			for _, instanceCtx := range instances {
@@ -400,6 +402,14 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 		if !l.dirs[call.dir] || call.dir == l.root {
 			// Not found under the scan root, excluded from the scan, or the
 			// scan root itself, which is scanned on its own.
+			continue
+		}
+		if call.err != nil {
+			// Like a call that fails to render, the module is scanned on its
+			// own instead once its callers are done.
+			logger.L().Ctx(l.ctx).Warning("Terraform module call has a count or for_each that can't be resolved; the module is scanned with its own defaults instead",
+				helpers.String("module", call.name), helpers.String("path", call.dir), helpers.Error(call.err))
+			l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: "failed to render Terraform module call; see scan logs for details"})
 			continue
 		}
 		if slices.Contains(stack, call.dir) {
