@@ -38,3 +38,4 @@ results.html
 results.pdf
 customFilename.txt
 *_dump.txt
+core/pkg/opaprocessor/testdata/allResourcesMock.json
