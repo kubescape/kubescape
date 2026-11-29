@@ -550,6 +550,63 @@ func BenchmarkScanResultParallelPageReads(b *testing.B) {
 	})
 }
 
+func TestScanResultStoreFirstPageConcurrent(t *testing.T) {
+	var store scanResultStore
+	now := time.Now()
+	doc, data := resultTestDocument(t)
+
+	const callers = 8
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			owner := fmt.Sprintf("owner-%d", i)
+			first, err := store.firstPage(owner, doc, len(data), now)
+			require.NoError(t, err)
+			firstDoc := decodeResultPage(t, first)
+			require.Len(t, firstDoc.Resources, maxFailedResources)
+			require.NotEmpty(t, firstDoc.ScanID)
+			require.NotNil(t, firstDoc.NextOffset)
+
+			next, err := store.page(owner, firstDoc.ScanID, *firstDoc.NextOffset, maxFailedResources, now)
+			require.NoError(t, err)
+			nextDoc := decodeResultPage(t, next)
+			require.Len(t, nextDoc.Resources, 20)
+		}(i)
+	}
+	wg.Wait()
+}
+
+func BenchmarkScanResultParallelFirstPage(b *testing.B) {
+	const resourceCount = 2 * maxFailedResources
+	now := time.Now()
+	payload := json.RawMessage(`{"detail":"` + strings.Repeat("x", 4096) + `"}`)
+	doc := scanResultDocument{
+		scanResponse: scanResponse{TotalFailed: resourceCount},
+		Resources:    make([]json.RawMessage, resourceCount),
+	}
+	for i := range doc.Resources {
+		doc.Resources[i] = payload
+	}
+	encoded, err := json.Marshal(doc)
+	require.NoError(b, err)
+	var store scanResultStore
+	var seq atomic.Int64
+	b.SetBytes(int64(len(encoded) / 2))
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			owner := fmt.Sprintf("owner-%d", seq.Add(1)%scanResultsMaxSnapshots)
+			if _, err := store.firstPage(owner, doc, len(encoded), now); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
 func BenchmarkScanResultOversizedDecoding(b *testing.B) {
 	ks := &KubescapeMcpserver{}
 	data := oversizedResourceArrayPayload(2000)

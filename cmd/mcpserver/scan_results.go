@@ -153,7 +153,6 @@ func (s *scanResultStore) firstPage(owner string, doc scanResultDocument, size i
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.expireLocked(now)
 	if s.entries == nil {
 		s.entries = make(map[string]scanResultSnapshot)
@@ -170,6 +169,9 @@ func (s *scanResultStore) firstPage(owner string, doc scanResultDocument, size i
 	}
 	s.entries[id] = scanResultSnapshot{owner: owner, expires: expires, document: doc, size: size}
 	s.bytes += size
+	s.mu.Unlock()
+
+	// Encode outside the lock; doc's decoded JSON is immutable once stored.
 	return marshalScanPage(doc, 0, limit)
 }
 
