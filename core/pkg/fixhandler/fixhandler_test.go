@@ -106,11 +106,6 @@ func getTestCases() []indentationTestCase {
 			`select(di==0).spec.containers += {"name": "redis", "image": "redis"}`,
 			"inserts/tc-10-01-expected.yaml",
 		},
-		{
-			"inserts/tc-11-00-input-list-insert-new-mapping-crlf-newlines.yaml",
-			`select(di==0).spec.containers += {"name": "redis", "image": "redis"}`,
-			"inserts/tc-11-01-expected.yaml",
-		},
 
 		// Starts with ---
 		{
@@ -241,6 +236,27 @@ func TestApplyFixKeepsFormatting(t *testing.T) {
 		)
 
 	}
+}
+
+func TestApplyFixKeepsCRLFNewlines(t *testing.T) {
+	toCRLF := func(b []byte) string {
+		normalized := strings.ReplaceAll(string(b), "\r\n", "\n")
+		return strings.ReplaceAll(normalized, "\n", "\r\n")
+	}
+
+	inputRaw, err := os.ReadFile(filepath.Join(testutils.CurrentDir(), "testdata/inserts/tc-10-00-input-list-insert-new-mapping.yaml"))
+	require.NoError(t, err)
+	wantRaw, err := os.ReadFile(filepath.Join(testutils.CurrentDir(), "testdata/inserts/tc-10-01-expected.yaml"))
+	require.NoError(t, err)
+
+	input := toCRLF(inputRaw)
+	want := toCRLF(wantRaw)
+	require.Contains(t, input, "\r\n")
+	require.Contains(t, want, "\r\n")
+
+	got, err := ApplyFixToContent(t.Context(), input, `select(di==0).spec.containers += {"name": "redis", "image": "redis"}`)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
 }
 
 // TestApplyFixToContent_EmptyLeadingDocument guards the regression from issue
