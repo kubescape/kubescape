@@ -1348,4 +1348,17 @@ func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 		assert.NotContains(t, logs, "dbCredValue99")
 		assert.NotContains(t, logs, "alice")
 	})
+
+	t.Run("parser error cause fragments with credentials are not exposed", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		_, _, _, err := NewDefaultDBConfig("https://alice:dbCredValue99?@mirror.example.com/listing.json", false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "dbCredValue99")
+		assert.NotContains(t, err.Error(), "alice")
+		assert.Nil(t, errors.Unwrap(err))
+
+		logs := readLogs()
+		assert.NotContains(t, logs, "dbCredValue99")
+		assert.NotContains(t, logs, "alice")
+	})
 }

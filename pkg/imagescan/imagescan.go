@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -41,11 +40,8 @@ const (
 	defaultDBDirName       = "grypedb"
 )
 
-var (
-	// ErrRegistryAuthorityMissing is returned when workload image credentials omit a registry authority.
-	ErrRegistryAuthorityMissing = errors.New("registry credentials for --scan-images require registry authority")
-	dbURLUserInfoPattern        = regexp.MustCompile(`(^|[\s"'(\[]|[a-zA-Z][a-zA-Z0-9+.-]*:)//[^\s/?#"<>\\]*@`)
-)
+// ErrRegistryAuthorityMissing is returned when workload image credentials omit a registry authority.
+var ErrRegistryAuthorityMissing = errors.New("registry credentials for --scan-images require registry authority")
 
 // RedactDBURLCredentials strips embedded userinfo from a custom database URL
 // and conservatively masks opaque or unparseable inputs so credentials are never
@@ -71,69 +67,6 @@ func RedactDBURLCredentials(rawURL string) string {
 		return cloned.String()
 	}
 	return "<redacted>"
-}
-
-type sanitizedDBURLError struct {
-	cause error
-	msg   string
-}
-
-func (e *sanitizedDBURLError) Error() string { return e.msg }
-func (e *sanitizedDBURLError) Unwrap() error { return e.cause }
-
-func sanitizeDBURLError(err error) error {
-	sanitized, _ := sanitizeDBURLErrorState(err)
-	return sanitized
-}
-
-func sanitizeDBURLErrorState(err error) (error, bool) {
-	if err == nil {
-		return nil, false
-	}
-	if urlErr, ok := err.(*url.Error); ok {
-		safeURL := RedactDBURLCredentials(urlErr.URL)
-		safeInner, innerChanged := sanitizeDBURLErrorState(urlErr.Err)
-		if safeURL == urlErr.URL && !innerChanged {
-			return err, false
-		}
-		sanitized := *urlErr
-		sanitized.URL = safeURL
-		sanitized.Err = safeInner
-		return &sanitized, true
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		orig := joined.Unwrap()
-		children := make([]error, len(orig))
-		anyChanged := false
-		for i, child := range orig {
-			sc, changed := sanitizeDBURLErrorState(child)
-			children[i] = sc
-			if changed {
-				anyChanged = true
-			}
-		}
-		msg := dbURLUserInfoPattern.ReplaceAllString(err.Error(), "${1}//")
-		if !anyChanged {
-			if msg == err.Error() {
-				return err, false
-			}
-			return &sanitizedDBURLError{cause: errors.Join(children...), msg: msg}, true
-		}
-		return errors.Join(children...), true
-	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		safeInner, innerChanged := sanitizeDBURLErrorState(wrapped.Unwrap())
-		msg := dbURLUserInfoPattern.ReplaceAllString(err.Error(), "${1}//")
-		if !innerChanged && msg == err.Error() {
-			return err, false
-		}
-		return &sanitizedDBURLError{cause: safeInner, msg: msg}, true
-	}
-	msg := dbURLUserInfoPattern.ReplaceAllString(err.Error(), "${1}//")
-	if msg == err.Error() {
-		return err, false
-	}
-	return errors.New(msg), true
 }
 
 type RegistryCredentials struct {
@@ -183,7 +116,7 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (d
 
 		parsed, err := url.ParseRequestURI(cleanedGrypeURL)
 		if err != nil {
-			return distribution.Config{}, installation.Config{}, false, sanitizeDBURLError(err)
+			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL %q: malformed URL", safeURL)
 		}
 
 		if parsed.Host == "" {

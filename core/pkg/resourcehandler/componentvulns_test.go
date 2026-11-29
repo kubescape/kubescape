@@ -367,6 +367,7 @@ func TestLoadComponentVulnSources_RedactsListingURLCredentials(t *testing.T) {
 		"http://alice:dbCredValue99@mirror.example.com/listing.json",
 		"https://alice:dbCredValue99@mirror.example.com/%zz",
 		"https://alice:db Secret99@mirror.example.com/listing.json",
+		"https://alice:dbCredValue99?@mirror.example.com/listing.json",
 		"https:alice:dbCredValue99@mirror.example.com/listing.json",
 	} {
 		_, err := loadComponentVulnSources(context.Background(), &cautils.ScanInfo{ListingURL: rawURL})
