@@ -275,3 +275,7 @@ func restrictOCIExportFile(f *os.File) error {
 	}
 	return nil
 }
+
+func isSymlinkPrivilegeError(err error) bool {
+	return errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD)
+}

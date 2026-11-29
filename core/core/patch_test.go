@@ -675,15 +675,17 @@ func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
 	})
 
 	t.Run("rejects live symlink without modifying target", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("symlink creation requires elevated privileges on Windows")
-		}
 		dir := t.TempDir()
 		sentinel := filepath.Join(dir, "sentinel.txt")
 		require.NoError(t, os.WriteFile(sentinel, []byte("preserve-me"), 0o600))
 
 		linkPath := filepath.Join(dir, "out.tar")
-		require.NoError(t, os.Symlink(sentinel, linkPath))
+		if err := os.Symlink(sentinel, linkPath); err != nil {
+			if isSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation not permitted on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
 
 		entry, _, err := buildPatchExport("oci", linkPath, "nginx:1.23-patched")
 		require.NoError(t, err)
@@ -699,13 +701,15 @@ func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
 	})
 
 	t.Run("rejects dangling symlink without creating target", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("symlink creation requires elevated privileges on Windows")
-		}
 		dir := t.TempDir()
 		target := filepath.Join(dir, "should-not-exist.txt")
 		linkPath := filepath.Join(dir, "dangling.tar")
-		require.NoError(t, os.Symlink(target, linkPath))
+		if err := os.Symlink(target, linkPath); err != nil {
+			if isSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation not permitted on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
 
 		entry, _, err := buildPatchExport("oci", linkPath, "nginx:1.23-patched")
 		require.NoError(t, err)
@@ -717,6 +721,30 @@ func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
 
 		_, statErr := os.Lstat(target)
 		assert.True(t, errors.Is(statErr, os.ErrNotExist), "dangling symlink target must not be created")
+	})
+
+	t.Run("openExistingOCIExportNoFollow rejects symlink directly", func(t *testing.T) {
+		dir := t.TempDir()
+		sentinel := filepath.Join(dir, "sentinel.txt")
+		require.NoError(t, os.WriteFile(sentinel, []byte("preserve-me"), 0o600))
+
+		linkPath := filepath.Join(dir, "out.tar")
+		if err := os.Symlink(sentinel, linkPath); err != nil {
+			if isSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation not permitted on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
+
+		f, err := openExistingOCIExportNoFollow(linkPath)
+		if f != nil {
+			_ = f.Close()
+		}
+		require.Error(t, err)
+
+		got, readErr := os.ReadFile(sentinel)
+		require.NoError(t, readErr)
+		assert.Equal(t, "preserve-me", string(got), "symlink target must remain untouched")
 	})
 
 	t.Run("rejects directory path", func(t *testing.T) {
@@ -759,8 +787,8 @@ func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
 			_ = w.Close()
 		}
 		require.NoError(t, renameErr)
-		if symlinkErr != nil && runtime.GOOS == "windows" {
-			t.Skipf("symlink creation not permitted on this Windows host: %v", symlinkErr)
+		if symlinkErr != nil && isSymlinkPrivilegeError(symlinkErr) {
+			t.Skipf("symlink creation not permitted on this host: %v", symlinkErr)
 		}
 		require.NoError(t, symlinkErr)
 		require.Error(t, openErr)

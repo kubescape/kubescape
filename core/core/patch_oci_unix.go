@@ -66,3 +66,7 @@ func openExistingOCIExportNoFollow(path string) (*os.File, error) {
 func restrictOCIExportFile(f *os.File) error {
 	return f.Chmod(ociExportFilePerm)
 }
+
+func isSymlinkPrivilegeError(error) bool {
+	return false
+}
