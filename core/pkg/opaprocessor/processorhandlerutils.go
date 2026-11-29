@@ -54,6 +54,12 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 	if opap.HonorInlineExceptions {
 		opap.Exceptions = append(opap.Exceptions, opap.gatherInlineExceptions()...)
 	}
+	// The audit traces matches back to loaded exceptions through a source index that
+	// is removed again once the audit is built.
+	originalExceptions := opap.Exceptions
+	if opap.AuditExceptions {
+		opap.Exceptions = tagExceptionAuditSources(opap.Exceptions)
+	}
 	loadedExceptions := append([]armotypes.PostureExceptionPolicy(nil), opap.Exceptions...)
 
 	// filter expired exceptions before applying them
@@ -110,6 +116,25 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 
 	if opap.AuditExceptions {
 		opap.ExceptionAudit = buildExceptionAudit(loadedExceptions, opap.Exceptions, opap.ResourcesResult, opap.GetCatalog(), opap.AllPolicies, processor, manualControlMatches, &opap.Report.SummaryDetails)
+		opap.untagExceptionAuditSources(originalExceptions)
+	}
+}
+
+// untagExceptionAuditSources restores the original attributes on the active
+// exceptions and on every copy attached to a rule result.
+func (opap *OPAProcessor) untagExceptionAuditSources(originals []armotypes.PostureExceptionPolicy) {
+	for i := range opap.Exceptions {
+		untagExceptionAuditSource(&opap.Exceptions[i], originals)
+	}
+	for _, result := range opap.ResourcesResult {
+		for ci := range result.AssociatedControls {
+			rules := result.AssociatedControls[ci].ResourceAssociatedRules
+			for ri := range rules {
+				for ei := range rules[ri].Exception {
+					untagExceptionAuditSource(&rules[ri].Exception[ei], originals)
+				}
+			}
+		}
 	}
 }
 
@@ -169,18 +194,7 @@ func applyExceptionsToManualControls(
 		}
 	}
 
-	// A partial framework match is still an audit match, but the same exception
-	// applied through multiple frameworks counts only once for each control.
-	seen := make(map[struct{ exception, control string }]bool)
-	unique := matches[:0]
-	for _, match := range matches {
-		key := struct{ exception, control string }{exceptionAuditKey(match.exception), match.controlID}
-		if !seen[key] {
-			seen[key] = true
-			unique = append(unique, match)
-		}
-	}
-	return unique
+	return matches
 }
 
 // applyExceptionsToControlSummaries updates manual controls in a single ControlSummaries map.
