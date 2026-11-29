@@ -544,6 +544,11 @@ func buildPatchExport(outputMode, outputPath, patchedImageName string) (client.E
 
 const ociExportFilePerm = os.FileMode(0o600)
 
+// beforeExistingOCIExportOpen is an internal test seam invoked between pre-open
+// Lstat validation and openExistingOCIExportNoFollow so tests can reproduce a
+// concurrent symlink swap on the final path component.
+var beforeExistingOCIExportOpen = func(string) {}
+
 func inspectExistingOCIExportTarget(path string) (os.FileInfo, bool, error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -599,8 +604,9 @@ func openOCIExportFile(outputPath string) (*os.File, error) {
 		}
 	}
 
-	// #nosec G304 -- cleanPath is the caller-supplied OCI export destination verified via O_NOFOLLOW (where supported), Lstat, and SameFile
-	f, err := os.OpenFile(cleanPath, ociExistingOpenFlags, ociExportFilePerm)
+	beforeExistingOCIExportOpen(cleanPath)
+
+	f, err := openExistingOCIExportNoFollow(cleanPath)
 	if err != nil {
 		return nil, err
 	}

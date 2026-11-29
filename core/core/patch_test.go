@@ -727,4 +727,40 @@ func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
 		}
 		require.Error(t, err)
 	})
+
+	t.Run("rejects transient symlink swap between pre-open Lstat and open", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		dir := t.TempDir()
+		exportPath := filepath.Join(dir, "out.tar")
+		savedPath := filepath.Join(dir, "saved.tar")
+		require.NoError(t, os.WriteFile(exportPath, []byte("keep-original"), 0o644))
+		require.NoError(t, os.Chmod(exportPath, 0o644))
+
+		origHook := beforeExistingOCIExportOpen
+		beforeExistingOCIExportOpen = func(p string) {
+			if p == exportPath {
+				_ = os.Rename(exportPath, savedPath)
+				_ = os.Symlink(savedPath, exportPath)
+			}
+		}
+		t.Cleanup(func() { beforeExistingOCIExportOpen = origHook })
+
+		entry, _, err := buildPatchExport("oci", exportPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, err := entry.Output(nil)
+		if w != nil {
+			_ = w.Close()
+		}
+		require.Error(t, err)
+
+		got, readErr := os.ReadFile(savedPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep-original", string(got), "renamed target file must not be truncated via swapped symlink")
+
+		info, statErr := os.Lstat(savedPath)
+		require.NoError(t, statErr)
+		assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(), "renamed target permissions must remain untouched")
+	})
 }
