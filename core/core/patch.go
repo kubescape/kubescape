@@ -67,7 +67,7 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 	_, maxDBAge := imagescan.ResolveDBAgeGate(false, true, scanInfo.MaxDBAge, scanInfo.MaxDBAgeSet)
 	distCfg, installCfg, shouldUpdate, err := imagescan.NewDefaultDBConfig(scanInfo.ListingURL, false, false)
 	if err != nil {
-		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", scanInfo.ListingURL, err))
+		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", imagescan.RedactDBURLCredentials(scanInfo.ListingURL), err))
 		return false, err
 	}
 	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, scanInfo.UseDefaultMatchers, nil, shouldUpdate)

@@ -21,6 +21,7 @@ import (
 	"github.com/anchore/grype/grype/vulnerability/mock"
 	"github.com/anchore/stereoscope/pkg/image"
 	syftpkg "github.com/anchore/syft/syft/pkg"
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1245,4 +1246,82 @@ func TestMatchPackagesNilProvider(t *testing.T) {
 	require.Error(t, err)
 	assert.Zero(t, matches.Count())
 	assert.Empty(t, ignored)
+}
+
+func captureImagescanLogs(t *testing.T) func() string {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "imagescan-log-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Close() })
+
+	prev := logger.L().GetWriter()
+	logger.L().SetWriter(f)
+	t.Cleanup(func() { logger.L().SetWriter(prev) })
+
+	return func() string {
+		require.NoError(t, f.Sync())
+		b, err := os.ReadFile(f.Name())
+		require.NoError(t, err)
+		return string(b)
+	}
+}
+
+func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
+	t.Run("https URL with userinfo keeps fetch URL functional and redacts logs", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		distCfg, _, _, err := NewDefaultDBConfig("https://alice:dbCredValue99@mirror.example.com/custom-db/listing.json", false, false)
+		require.NoError(t, err)
+		assert.Equal(t, "https://alice:dbCredValue99@mirror.example.com/custom-db/listing.json", distCfg.LatestURL)
+
+		logs := readLogs()
+		assert.Contains(t, logs, "https://mirror.example.com/custom-db/listing.json")
+		assert.NotContains(t, logs, "dbCredValue99")
+		assert.NotContains(t, logs, "alice")
+	})
+
+	t.Run("https URL with single bearer-style username redacts logs", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		_, _, _, err := NewDefaultDBConfig("https://bearerValueOnly88@mirror.example.com/custom-db/listing.json", false, false)
+		require.NoError(t, err)
+
+		logs := readLogs()
+		assert.Contains(t, logs, "https://mirror.example.com/custom-db/listing.json")
+		assert.NotContains(t, logs, "bearerValueOnly88")
+	})
+
+	t.Run("http URL with embedded credentials is rejected without leaking credentials", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		_, _, _, err := NewDefaultDBConfig("http://alice:dbCredValue99@mirror.example.com/custom-db/listing.json", false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "dbCredValue99")
+		assert.NotContains(t, err.Error(), "alice")
+
+		logs := readLogs()
+		assert.NotContains(t, logs, "dbCredValue99")
+		assert.NotContains(t, logs, "alice")
+	})
+
+	t.Run("malformed credentialed URL does not leak credentials in error or logs", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		_, _, _, err := NewDefaultDBConfig("https://alice:a'bCred77@mirror.example.com/%zz", false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "a'bCred77")
+		assert.NotContains(t, err.Error(), "alice")
+
+		logs := readLogs()
+		assert.NotContains(t, logs, "a'bCred77")
+		assert.NotContains(t, logs, "alice")
+	})
+
+	t.Run("unsupported scheme with credentials does not leak credentials", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		_, _, _, err := NewDefaultDBConfig("ftp://alice:dbCredValue99@mirror.example.com/listing.json", false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "dbCredValue99")
+		assert.NotContains(t, err.Error(), "alice")
+
+		logs := readLogs()
+		assert.NotContains(t, logs, "dbCredValue99")
+		assert.NotContains(t, logs, "alice")
+	})
 }

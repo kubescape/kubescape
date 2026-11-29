@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -40,7 +41,45 @@ const (
 	defaultDBDirName       = "grypedb"
 )
 
-var ErrRegistryAuthorityMissing = errors.New("registry credentials for --scan-images require registry authority")
+var (
+	// ErrRegistryAuthorityMissing is returned when workload image credentials omit a registry authority.
+	ErrRegistryAuthorityMissing = errors.New("registry credentials for --scan-images require registry authority")
+	dbURLUserInfoPattern        = regexp.MustCompile(`(^|[\s"'(\[]|[a-zA-Z][a-zA-Z0-9+.-]*:)//[^\s/?#"<>\\]*@`)
+)
+
+// RedactDBURLCredentials strips embedded userinfo from a custom database URL
+// (including malformed URLs) so credentials are never emitted to logs or errors.
+func RedactDBURLCredentials(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	if u, err := url.Parse(trimmed); err == nil {
+		if u.Scheme != "" || strings.HasPrefix(trimmed, "//") {
+			cloned := *u
+			cloned.User = nil
+			return cloned.String()
+		}
+	}
+	return dbURLUserInfoPattern.ReplaceAllString(trimmed, "${1}//")
+}
+
+func sanitizeDBURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if urlErr, ok := err.(*url.Error); ok {
+		sanitized := *urlErr
+		sanitized.URL = RedactDBURLCredentials(urlErr.URL)
+		sanitized.Err = sanitizeDBURLError(urlErr.Err)
+		return &sanitized
+	}
+	msg := dbURLUserInfoPattern.ReplaceAllString(err.Error(), "${1}//")
+	if msg == err.Error() {
+		return err
+	}
+	return errors.New(msg)
+}
 
 type RegistryCredentials struct {
 	Authority string
@@ -84,11 +123,12 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (d
 	cleanedGrypeURL := strings.TrimSpace(grypeURL)
 
 	if cleanedGrypeURL != "" {
-		logger.L().Info(fmt.Sprintf("Using custom Grype database URL: %s", cleanedGrypeURL))
+		safeURL := RedactDBURLCredentials(cleanedGrypeURL)
+		logger.L().Info("Using custom Grype database URL", helpers.String("url", safeURL))
 
 		parsed, err := url.ParseRequestURI(cleanedGrypeURL)
 		if err != nil {
-			return distribution.Config{}, installation.Config{}, false, err
+			return distribution.Config{}, installation.Config{}, false, sanitizeDBURLError(err)
 		}
 
 		if parsed.Host == "" {
@@ -97,6 +137,10 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (d
 
 		if parsed.Scheme != "https" && parsed.Scheme != "http" {
 			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid scheme: %s", parsed.Scheme)
+		}
+
+		if strings.EqualFold(parsed.Scheme, "http") && parsed.User != nil {
+			return distribution.Config{}, installation.Config{}, false, errors.New("refusing to send Grype database URL credentials over plain http; use https instead")
 		}
 
 		finalURL = cleanedGrypeURL
