@@ -48,7 +48,20 @@ Full configuration scan manifests need continuous scanning enabled on the operat
 
 ## Plugin MCP config
 
-`.mcp.json` runs:
+`.mcp.json` launches the bundled Node wrapper `${CLAUDE_PLUGIN_ROOT}/scripts/run-mcp.mjs`, which spawns `kubescape mcpserver`:
+
+```json
+{
+  "mcpServers": {
+    "kubescape": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/run-mcp.mjs"]
+    }
+  }
+}
+```
+
+`.codex-plugin/mcp.json` invokes `kubescape mcpserver` directly:
 
 ```json
 {
