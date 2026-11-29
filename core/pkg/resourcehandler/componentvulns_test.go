@@ -366,10 +366,13 @@ func TestLoadComponentVulnSources_RedactsListingURLCredentials(t *testing.T) {
 	for _, rawURL := range []string{
 		"http://alice:dbCredValue99@mirror.example.com/listing.json",
 		"https://alice:dbCredValue99@mirror.example.com/%zz",
+		"https://alice:db Secret99@mirror.example.com/listing.json",
+		"https:alice:dbCredValue99@mirror.example.com/listing.json",
 	} {
 		_, err := loadComponentVulnSources(context.Background(), &cautils.ScanInfo{ListingURL: rawURL})
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "dbCredValue99")
+		assert.NotContains(t, err.Error(), "Secret99")
 		assert.NotContains(t, err.Error(), "alice")
 	}
 }

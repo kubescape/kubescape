@@ -48,37 +48,92 @@ var (
 )
 
 // RedactDBURLCredentials strips embedded userinfo from a custom database URL
-// (including malformed URLs) so credentials are never emitted to logs or errors.
+// and conservatively masks opaque or unparseable inputs so credentials are never
+// emitted to logs or error messages.
 func RedactDBURLCredentials(rawURL string) string {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return ""
 	}
-	if u, err := url.Parse(trimmed); err == nil {
-		if u.Scheme != "" || strings.HasPrefix(trimmed, "//") {
-			cloned := *u
-			cloned.User = nil
-			return cloned.String()
-		}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "<redacted>"
 	}
-	return dbURLUserInfoPattern.ReplaceAllString(trimmed, "${1}//")
+	if u.Opaque != "" {
+		if u.Scheme != "" {
+			return u.Scheme + ":<redacted>"
+		}
+		return "<redacted>"
+	}
+	if u.Scheme != "" || strings.HasPrefix(trimmed, "//") {
+		cloned := *u
+		cloned.User = nil
+		return cloned.String()
+	}
+	return "<redacted>"
 }
 
+type sanitizedDBURLError struct {
+	cause error
+	msg   string
+}
+
+func (e *sanitizedDBURLError) Error() string { return e.msg }
+func (e *sanitizedDBURLError) Unwrap() error { return e.cause }
+
 func sanitizeDBURLError(err error) error {
+	sanitized, _ := sanitizeDBURLErrorState(err)
+	return sanitized
+}
+
+func sanitizeDBURLErrorState(err error) (error, bool) {
 	if err == nil {
-		return nil
+		return nil, false
 	}
 	if urlErr, ok := err.(*url.Error); ok {
+		safeURL := RedactDBURLCredentials(urlErr.URL)
+		safeInner, innerChanged := sanitizeDBURLErrorState(urlErr.Err)
+		if safeURL == urlErr.URL && !innerChanged {
+			return err, false
+		}
 		sanitized := *urlErr
-		sanitized.URL = RedactDBURLCredentials(urlErr.URL)
-		sanitized.Err = sanitizeDBURLError(urlErr.Err)
-		return &sanitized
+		sanitized.URL = safeURL
+		sanitized.Err = safeInner
+		return &sanitized, true
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		orig := joined.Unwrap()
+		children := make([]error, len(orig))
+		anyChanged := false
+		for i, child := range orig {
+			sc, changed := sanitizeDBURLErrorState(child)
+			children[i] = sc
+			if changed {
+				anyChanged = true
+			}
+		}
+		msg := dbURLUserInfoPattern.ReplaceAllString(err.Error(), "${1}//")
+		if !anyChanged {
+			if msg == err.Error() {
+				return err, false
+			}
+			return &sanitizedDBURLError{cause: errors.Join(children...), msg: msg}, true
+		}
+		return errors.Join(children...), true
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		safeInner, innerChanged := sanitizeDBURLErrorState(wrapped.Unwrap())
+		msg := dbURLUserInfoPattern.ReplaceAllString(err.Error(), "${1}//")
+		if !innerChanged && msg == err.Error() {
+			return err, false
+		}
+		return &sanitizedDBURLError{cause: safeInner, msg: msg}, true
 	}
 	msg := dbURLUserInfoPattern.ReplaceAllString(err.Error(), "${1}//")
 	if msg == err.Error() {
-		return err
+		return err, false
 	}
-	return errors.New(msg)
+	return errors.New(msg), true
 }
 
 type RegistryCredentials struct {
