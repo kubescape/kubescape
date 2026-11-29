@@ -140,6 +140,33 @@ func TestLoadResourcesFromFilesKeepsFilesFoundBeforeDirectoryReadError(t *testin
 	assert.Len(t, workloads[valid], 1)
 }
 
+// TestLoadResourcesFromFilesSkipsUnreadableDirectoryInMiddle reproduces the bug
+// reported in https://github.com/kubescape/kubescape/issues/5908.
+func TestLoadResourcesFromFilesSkipsUnreadableDirectoryInMiddle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 0 is not enforced on Windows; use icacls to restrict access")
+	}
+
+	dir := t.TempDir()
+	before := writeManifestFixture(t, dir, "a-pod.yaml", validPodManifest)
+	unreadable := filepath.Join(dir, "b-unreadable")
+	require.NoError(t, os.Mkdir(unreadable, 0o700))
+	writeManifestFixture(t, unreadable, "hidden.yaml", validPodManifest)
+	require.NoError(t, os.Chmod(unreadable, 0))
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
+	if _, err := os.ReadDir(unreadable); err == nil {
+		t.Skip("filesystem permissions are not enforced for the test user")
+	}
+	after := writeManifestFixture(t, dir, "c-pod.yaml", validPodManifest)
+
+	workloads, _, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+
+	require.NoError(t, err, "an unreadable sub-directory must not fail the scan")
+	assert.Contains(t, workloads, before)
+	assert.Contains(t, workloads, after)
+	assert.NotContains(t, workloads, filepath.Join(unreadable, "hidden.yaml"))
+}
+
 func TestListHelmChartDirsReportsMetadataIOErrorsAndKeepsValidCharts(t *testing.T) {
 	dir := t.TempDir()
 	validChart := filepath.Join(dir, "a-valid")

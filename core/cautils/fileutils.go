@@ -2265,6 +2265,16 @@ func glob(root, pattern string, kind globPathKind, filter *PathFilter) ([]string
 			}
 		}
 		if err != nil {
+			// A directory that cannot be read must not stop a scan walk; skip it
+			// so every reachable file is still reported. The output collision
+			// check is the exception: it has to fail closed, because it cannot
+			// prove a destination is not a manifest it failed to read. Propagate
+			// other errors, such as a file that disappeared mid-walk.
+			if entry != nil && entry.IsDir() && kind != globOutputPaths {
+				logger.L().Warning("Skipping unreadable directory during scan",
+					helpers.String("path", path), helpers.Error(err))
+				return filepath.SkipDir
+			}
 			return err
 		}
 
