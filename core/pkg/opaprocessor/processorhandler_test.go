@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"reflect"
 	"runtime"
 	"sync"
@@ -50,61 +49,33 @@ var (
 	resourcesMock2 []byte
 )
 
-func unzipAllResourcesTestDataAndSetVar(zipFilePath, destFilePath string) error {
+func unzipAllResourcesTestDataAndSetVar(zipFilePath string) error {
 	archive, err := zip.OpenReader(zipFilePath)
 	if err != nil {
 		return err
 	}
 	defer archive.Close()
 
-	os.RemoveAll(destFilePath)
-
 	if len(archive.File) == 0 {
 		return fmt.Errorf("archive contains no files")
 	}
 
-	f := archive.File[0]
-
-	fileInArchive, err := f.Open()
+	fileInArchive, err := archive.File[0].Open()
 	if err != nil {
 		return err
 	}
+	defer fileInArchive.Close()
 
-	dstFile, err := os.OpenFile(
-		destFilePath,
-		os.O_WRONLY|os.O_CREATE|os.O_TRUNC,
-		f.Mode(),
-	)
-	if err != nil {
-		fileInArchive.Close()
-		return err
-	}
-	defer dstFile.Close()
 	const maxUncompressedTestDataSize = 500 * 1024 * 1024 // 500 MB
-
-	limitedReader := io.LimitReader(fileInArchive, maxUncompressedTestDataSize+1)
-
-	written, err := io.Copy(dstFile, limitedReader)
+	data, err := io.ReadAll(io.LimitReader(fileInArchive, maxUncompressedTestDataSize+1))
 	if err != nil {
 		return err
 	}
-
-	if written > maxUncompressedTestDataSize {
+	if len(data) > maxUncompressedTestDataSize {
 		return fmt.Errorf("test archive exceeds maximum allowed size")
 	}
-	fileInArchive.Close()
 
-	file, err := os.Open(destFilePath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	allResourcesMockData, err = io.ReadAll(file)
-	if err != nil {
-		return err
-	}
-
+	allResourcesMockData = data
 	return nil
 }
 
@@ -250,7 +221,7 @@ func BenchmarkProcess(b *testing.B) {
 	b.SetParallelism(1)
 
 	// since all resources JSON is a large file, we need to unzip it and set the variable before running the benchmark
-	unzipAllResourcesTestDataAndSetVar("testdata/allResourcesMock.json.zip", "testdata/allResourcesMock.json")
+	require.NoError(b, unzipAllResourcesTestDataAndSetVar("testdata/allResourcesMock.json.zip"))
 
 	maxGoRoutinesArr := []int{1, 4, 8, 16}
 	for _, maxGoRoutines := range maxGoRoutinesArr {
@@ -537,7 +508,7 @@ func TestProcessRule(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		// since all resources JSON is a large file, we need to unzip it and set the variable before running the benchmark
-		unzipAllResourcesTestDataAndSetVar("testdata/allResourcesMock.json.zip", "testdata/allResourcesMock.json")
+		require.NoError(t, unzipAllResourcesTestDataAndSetVar("testdata/allResourcesMock.json.zip"))
 		opap := NewOPAProcessorMock(tc.opaSessionObjMock, tc.resourcesMock)
 		resources, err := opap.processRule(context.Background(), &tc.rule, nil, evaluationScope{}, &reporthandling.Control{})
 		assert.NoError(t, err)
