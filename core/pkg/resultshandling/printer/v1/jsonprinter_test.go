@@ -167,3 +167,44 @@ func TestJsonPrinterCloseWriter(t *testing.T) {
 		assert.NoError(t, err, "os.Stdout should remain usable")
 	})
 }
+
+func TestJsonPrinter_NilReceiverSafety(t *testing.T) {
+	var nilPrinter *JsonPrinter
+
+	assert.NotPanics(t, func() {
+		err := nilPrinter.SetWriter(context.Background(), "")
+		assert.EqualError(t, err, "failed to set writer: printer is nil")
+
+		err = nilPrinter.ActionPrint(context.Background(), &cautils.OPASessionObj{}, nil)
+		assert.EqualError(t, err, "failed to write json results: printer is nil")
+
+		err = nilPrinter.CloseWriter()
+		assert.NoError(t, err)
+
+		r, w, pipeErr := os.Pipe()
+		require.NoError(t, pipeErr)
+		defer r.Close()
+		defer w.Close()
+
+		oldStderr := os.Stderr
+		os.Stderr = w
+		defer func() { os.Stderr = oldStderr }()
+
+		nilPrinter.Score(85)
+		nilPrinter.PrintNextSteps()
+
+		require.NoError(t, w.Close())
+		got, readErr := io.ReadAll(r)
+		require.NoError(t, readErr)
+		assert.Empty(t, string(got))
+	})
+
+	t.Run("non-nil printer with nil writer returns error on ActionPrint and no-ops CloseWriter", func(t *testing.T) {
+		jp := NewJsonPrinter()
+		assert.NotPanics(t, func() {
+			err := jp.ActionPrint(context.Background(), nil, nil)
+			assert.EqualError(t, err, "failed to write output: output writer is nil")
+			assert.NoError(t, jp.CloseWriter())
+		})
+	})
+}
