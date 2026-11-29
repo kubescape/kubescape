@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/anchore/clio"
@@ -600,8 +599,8 @@ func openOCIExportFile(outputPath string) (*os.File, error) {
 		}
 	}
 
-	// #nosec G304 -- cleanPath is the caller-supplied OCI export destination verified via Lstat and SameFile below
-	f, err := os.OpenFile(cleanPath, os.O_WRONLY|syscall.O_NONBLOCK, ociExportFilePerm)
+	// #nosec G304 -- cleanPath is the caller-supplied OCI export destination verified via O_NOFOLLOW (where supported), Lstat, and SameFile
+	f, err := os.OpenFile(cleanPath, ociExistingOpenFlags, ociExportFilePerm)
 	if err != nil {
 		return nil, err
 	}
@@ -614,7 +613,12 @@ func openOCIExportFile(outputPath string) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("refusing to write OCI archive to non-regular file %q", cleanPath)
 	}
-	if !os.SameFile(linfo, finfo) {
+	postInfo, postExists, postErr := inspectExistingOCIExportTarget(cleanPath)
+	if postErr != nil {
+		_ = f.Close()
+		return nil, postErr
+	}
+	if !postExists || !os.SameFile(linfo, finfo) || !os.SameFile(postInfo, finfo) {
 		_ = f.Close()
 		return nil, fmt.Errorf("refusing to write OCI archive to changed path %q", cleanPath)
 	}
