@@ -10,7 +10,7 @@ metadata:
 
 # Kubescape MCP server
 
-This repository ships `kubescape mcpserver` (see `cmd/mcpserver` and `docs/mcp-server.md`). The plugin bundles it via `.mcp.json` as a stdio MCP server running `kubescape mcpserver`.
+This repository ships `kubescape mcpserver` (see `cmd/mcpserver` and `docs/mcp-server.md`), a local stdio/SSE MCP server.
 
 ## Start the server
 
@@ -46,22 +46,15 @@ Full configuration scan manifests need continuous scanning enabled on the operat
 4. If operator CRs are missing, say so clearly and fall back to CLI `kubescape scan` / `kubescape fix` skills for offline manifest work.
 5. Do not invent tool names — discover tools from the live MCP session and match `docs/mcp-server.md`.
 
-## Plugin MCP config
+## Client MCP config
 
-`.mcp.json` launches the bundled Node wrapper `${CLAUDE_PLUGIN_ROOT}/scripts/run-mcp.mjs`, which spawns `kubescape mcpserver`:
+Register the local stdio server in Claude Code:
 
-```json
-{
-  "mcpServers": {
-    "kubescape": {
-      "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/run-mcp.mjs"]
-    }
-  }
-}
+```bash
+claude mcp add kubescape -- kubescape mcpserver
 ```
 
-`.codex-plugin/mcp.json` invokes `kubescape mcpserver` directly:
+Or configure an MCP client directly (also bundled for Codex in `.codex-plugin/mcp.json`):
 
 ```json
 {

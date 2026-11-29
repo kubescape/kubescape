@@ -17,6 +17,5 @@
     "vulnerability",
     "mcp"
   ],
-  "skills": "./skills/",
-  "mcpServers": "./.mcp.json"
+  "skills": "./skills/"
 }
