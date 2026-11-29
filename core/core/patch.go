@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/anchore/clio"
@@ -512,12 +513,7 @@ func buildPatchExport(outputMode, outputPath, patchedImageName string) (client.E
 				"name": patchedImageName,
 			},
 			Output: func(_ map[string]string) (io.WriteCloser, error) {
-				if dir := filepath.Dir(outputPath); dir != "." {
-					if err := os.MkdirAll(dir, 0o750); err != nil {
-						return nil, fmt.Errorf("failed to create parent directory for output-path %q: %w", outputPath, err)
-					}
-				}
-				return os.Create(filepath.Clean(outputPath))
+				return openOCIExportFile(outputPath)
 			},
 		}, nil, nil
 	case "local":
@@ -545,6 +541,92 @@ func buildPatchExport(outputMode, outputPath, patchedImageName string) (client.E
 			},
 		}, pipeR, nil
 	}
+}
+
+const ociExportFilePerm = os.FileMode(0o600)
+
+func inspectExistingOCIExportTarget(path string) (os.FileInfo, bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("inspect OCI export path %q: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, false, fmt.Errorf("refusing to write OCI archive to symlink %q", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("refusing to write OCI archive to non-regular file %q", path)
+	}
+	return info, true, nil
+}
+
+// openOCIExportFile opens clean(outputPath) for writing an OCI tarball with
+// owner-only permissions (0600), refusing symbolic links and non-regular files.
+func openOCIExportFile(outputPath string) (*os.File, error) {
+	cleanPath := filepath.Clean(outputPath)
+	if dir := filepath.Dir(cleanPath); dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, fmt.Errorf("failed to create parent directory for output-path %q: %w", outputPath, err)
+		}
+	}
+
+	linfo, exists, err := inspectExistingOCIExportTarget(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if !exists {
+		// #nosec G304 -- cleanPath is the caller-supplied OCI export destination validated against symlinks and non-regular files
+		f, openErr := os.OpenFile(cleanPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, ociExportFilePerm)
+		if openErr == nil {
+			if chmodErr := f.Chmod(ociExportFilePerm); chmodErr != nil {
+				_ = f.Close()
+				_ = os.Remove(cleanPath)
+				return nil, fmt.Errorf("restrict OCI export file permissions: %w", chmodErr)
+			}
+			return f, nil
+		}
+		if !errors.Is(openErr, os.ErrExist) {
+			return nil, openErr
+		}
+		linfo, exists, err = inspectExistingOCIExportTarget(cleanPath)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, fmt.Errorf("inspect existing OCI export path %q: %w", cleanPath, os.ErrNotExist)
+		}
+	}
+
+	// #nosec G304 -- cleanPath is the caller-supplied OCI export destination verified via Lstat and SameFile below
+	f, err := os.OpenFile(cleanPath, os.O_WRONLY|syscall.O_NONBLOCK, ociExportFilePerm)
+	if err != nil {
+		return nil, err
+	}
+	finfo, serr := f.Stat()
+	if serr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat OCI export file %q: %w", cleanPath, serr)
+	}
+	if !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("refusing to write OCI archive to non-regular file %q", cleanPath)
+	}
+	if !os.SameFile(linfo, finfo) {
+		_ = f.Close()
+		return nil, fmt.Errorf("refusing to write OCI archive to changed path %q", cleanPath)
+	}
+	if chmodErr := f.Chmod(ociExportFilePerm); chmodErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("restrict OCI export file permissions: %w", chmodErr)
+	}
+	if truncErr := f.Truncate(0); truncErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("truncate OCI export file %q: %w", cleanPath, truncErr)
+	}
+	return f, nil
 }
 
 // dockerLoad streams an OCI tarball from r into `docker load`. Used for the
