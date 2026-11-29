@@ -104,6 +104,8 @@ var pluralOverrides = map[string]string{
 	"init_container":             "initContainers",
 	"volume":                     "volumes",
 	"volume_mount":               "volumeMounts",
+	"volume_device":              "volumeDevices",
+	"volume_devices":             "volumeDevices",
 	"env_from":                   "envFrom",
 	"port":                       "ports",
 	"toleration":                 "tolerations",
@@ -142,6 +144,10 @@ var pluralOverrides = map[string]string{
 	"condition":                  "conditions",
 	"readiness_gate":             "readinessGates",
 	"topology_spread_constraint": "topologySpreadConstraints",
+	"option":                     "options",
+	"options":                    "options",
+	"on_pod_condition":           "onPodConditions",
+	"on_pod_conditions":          "onPodConditions",
 }
 
 // repeatableBlocks lists HCL block labels that always encode as a JSON array,
@@ -149,6 +155,7 @@ var pluralOverrides = map[string]string{
 // but the K8s field underneath (e.g. spec.containers) is always a list.
 var repeatableBlocks = map[string]bool{
 	"container": true, "init_container": true, "volume": true, "volume_mount": true,
+	"volume_device": true, "volume_devices": true,
 	"env": true, "env_from": true, "port": true, "ports": true, "toleration": true,
 	"host_alias": true, "host_aliases": true, "rule": true, "subject": true,
 	"image_pull_secret": true, "image_pull_secrets": true,
@@ -169,6 +176,8 @@ var repeatableBlocks = map[string]bool{
 	"items": true, "sources": true,
 	"preferred_during_scheduling_ignored_during_execution": true,
 	"cluster_role_selectors":                               true,
+	"option":                                               true, "options": true,
+	"on_pod_condition": true, "on_pod_conditions": true,
 }
 
 // resourceMetaAttributes are Terraform meta-argument attributes valid on any
@@ -205,6 +214,10 @@ var providerControlAttributes = map[string]bool{
 	"wait_for_default_service_account": true, // namespaces
 	"wait_for_service_account_token":   true, // secrets
 	"wait_until_bound":                 true, // persistent volume claims
+	"auto_approve":                     true, // certificate signing requests
+	"target_state":                     true, // pods
+	"data_wo_revision":                 true, // secrets
+	"binary_data_wo_revision":          true, // secrets
 }
 
 // providerControlBlocks are the provider's top-level control blocks, stripped
@@ -280,8 +293,18 @@ var rbdAttributeNames = map[string]string{
 // attributeKeyFor is attributeNameFor for an attribute of the block at path,
 // for the attributes whose Kubernetes name depends on the block they are in.
 func attributeKeyFor(path, name string) string {
-	if name == "data" && isSecretResource(path) {
-		return "stringData"
+	if isSecretResource(path) {
+		// The provider sends data and the write-only data_wo as the Secret's
+		// stringData, and binary_data and binary_data_wo, already base64, as
+		// its data. A Secret has no binaryData field. The write-only values
+		// are kept even without their *_revision argument, which only tells
+		// the provider when to send them; they are masked like the rest.
+		switch name {
+		case "data", "data_wo":
+			return "stringData"
+		case "binary_data", "binary_data_wo":
+			return "data"
+		}
 	}
 	if strings.HasSuffix(path, ".rbd") {
 		if key, ok := rbdAttributeNames[name]; ok {
@@ -455,6 +478,18 @@ func isNestedHPAMetricBlock(path, blockType string) bool {
 		return false
 	}
 	return strings.HasSuffix(path, ".external") || strings.HasSuffix(path, ".pods") || strings.HasSuffix(path, ".object")
+}
+
+// isEphemeralVolumeClaimTemplateBlock reports whether blockType is the
+// volume_claim_template of an ephemeral volume source. The provider reuses the
+// name from StatefulSet, but in an EphemeralVolumeSource it is a single object
+// named volumeClaimTemplate, not the list of volumeClaimTemplates a StatefulSet
+// takes.
+func isEphemeralVolumeClaimTemplateBlock(path, blockType string) bool {
+	if blockType != "volume_claim_template" {
+		return false
+	}
+	return strings.HasSuffix(path, ".ephemeral")
 }
 
 // isServiceTargetPortField reports whether name is a Service port's
@@ -721,6 +756,10 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 			field = "metric"
 			isRepeatable = false
 		}
+		if isEphemeralVolumeClaimTemplateBlock(path, blockType) {
+			field = "volumeClaimTemplate"
+			isRepeatable = false
+		}
 		if isPodAffinityRequiredBlock(path, blockType) {
 			isRepeatable = true
 		}
@@ -850,18 +889,31 @@ func (e *terraformResourceError) Unwrap() error {
 // so the rest of the configuration can still be scanned. ok is false when errs
 // is empty or holds any other error.
 func onlyTerraformResourceErrors(errs []error) (resources []string, ok bool) {
+	resources, _, others := splitTerraformResourceErrors(errs)
+	if len(errs) == 0 || len(others) > 0 {
+		return nil, false
+	}
+	return resources, true
+}
+
+// splitTerraformResourceErrors splits errs into the resources that were left
+// out, in order and without repeats, with the *terraformResourceError values
+// that name them, and every other error.
+func splitTerraformResourceErrors(errs []error) (resources []string, resourceErrs, others []error) {
 	seen := map[string]bool{}
 	for _, err := range errs {
 		var resourceErr *terraformResourceError
 		if !errors.As(err, &resourceErr) {
-			return nil, false
+			others = append(others, err)
+			continue
 		}
+		resourceErrs = append(resourceErrs, err)
 		if !seen[resourceErr.resource] {
 			seen[resourceErr.resource] = true
 			resources = append(resources, resourceErr.resource)
 		}
 	}
-	return resources, len(errs) > 0
+	return resources, resourceErrs, others
 }
 
 // terraformUnresolvedResourcesSkip records that some resources of the
