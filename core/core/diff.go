@@ -39,6 +39,9 @@ func (ks *Kubescape) Diff(diffInfo *metav1.DiffInfo) (newFailures int, err error
 	if kind == diff.VulnerabilityReport {
 		return writeVulnerabilityDiff(diffInfo, vulnerabilityChangeSet)
 	}
+	if diffInfo.Format == printer.GitLabContainerScanningFormat {
+		return 0, fmt.Errorf("format %q is only supported for image vulnerability reports", diffInfo.Format)
+	}
 
 	// A normalized stdout sink writes through the descriptor the process
 	// already has; only a file this function opens itself is closed here.
@@ -144,9 +147,13 @@ func writeVulnerabilityDiff(diffInfo *metav1.DiffInfo, cs *diff.VulnerabilityCha
 		write = func(w io.Writer) error {
 			return diff.PrintVulnerabilityCSV(w, cs, diffInfo.SeverityThreshold)
 		}
+	case printer.GitLabContainerScanningFormat:
+		write = func(w io.Writer) error {
+			return diff.PrintVulnerabilityGitLabContainerScanning(w, cs, diffInfo.SeverityThreshold)
+		}
 	default:
 		return 0, fmt.Errorf("format %q is not supported for image vulnerability reports, supported formats: %s",
-			diffInfo.Format, strings.Join([]string{printer.PrettyFormat, printer.JsonFormat, printer.YamlFormat, printer.MarkdownFormat, printer.JunitResultFormat, printer.SARIFFormat, diff.SummaryJSONFormat, diff.SummaryYAMLFormat, diff.SummaryCSVFormat, printer.GitHubActionsFormat, printer.CsvFormat}, ", "))
+			diffInfo.Format, strings.Join([]string{printer.PrettyFormat, printer.JsonFormat, printer.YamlFormat, printer.MarkdownFormat, printer.JunitResultFormat, printer.SARIFFormat, diff.SummaryJSONFormat, diff.SummaryYAMLFormat, diff.SummaryCSVFormat, printer.GitHubActionsFormat, printer.CsvFormat, printer.GitLabContainerScanningFormat}, ", "))
 	}
 
 	var w io.Writer = os.Stdout
