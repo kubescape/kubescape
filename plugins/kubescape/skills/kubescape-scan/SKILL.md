@@ -78,8 +78,8 @@ kubescape scan image nginx:1.27
 kubescape scan image nginx:1.27 redis:7 --platform linux/amd64
 
 # Private registry: prefer env vars so the password is not on argv
-export KUBESCAPE_REGISTRY_USERNAME="$USER"
-export KUBESCAPE_REGISTRY_PASSWORD="$PASS"
+export KUBESCAPE_REGISTRY_USERNAME="YOUR_REGISTRY_USERNAME"
+export KUBESCAPE_REGISTRY_PASSWORD="YOUR_REGISTRY_PASSWORD"
 kubescape scan image myregistry.io/app:tag
 
 # Posture scan that also analyzes workload images

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Scan Kubernetes clusters, manifests, and Helm charts for misconfigurations and image vulnerabilities; fix findings; query posture through the Kubescape MCP server.",
   "skills": "./skills/",
-  "mcpServers": "./.mcp.json",
+  "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "Kubescape",
     "shortDescription": "Kubernetes security scanning, fixes, and MCP tools",
