@@ -109,6 +109,114 @@ func verifyOpenedOCIExportTarget(f *os.File, path string, expected ociExportTarg
 	return nil
 }
 
+const (
+	windowsPathBufLen uint32 = 32768
+	winVolumeNameDOS  uint32 = 0x0
+	winFileNameOpened uint32 = 0x8
+)
+
+func windowsFinalPathByHandle(h windows.Handle) (string, error) {
+	buf := make([]uint16, windowsPathBufLen)
+	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], windowsPathBufLen, winVolumeNameDOS|winFileNameOpened)
+	if err != nil {
+		return "", err
+	}
+	if n == 0 || n >= windowsPathBufLen {
+		return "", windows.ERROR_INSUFFICIENT_BUFFER
+	}
+	return windows.UTF16ToString(buf[:n]), nil
+}
+
+func normalizeWindowsPathForVolumeQuery(path string) string {
+	switch {
+	case strings.HasPrefix(path, `\\?\UNC\`):
+		return `\\` + strings.TrimPrefix(path, `\\?\UNC\`)
+	case strings.HasPrefix(path, `\\?\`) && len(path) >= 6 && path[5] == ':':
+		return strings.TrimPrefix(path, `\\?\`)
+	default:
+		return path
+	}
+}
+
+func ensureTrailingBackslash(path string) string {
+	if path == "" || strings.HasSuffix(path, `\`) {
+		return path
+	}
+	return path + `\`
+}
+
+func windowsVolumeRootCandidates(path string) []string {
+	var candidates []string
+	add := func(root string) {
+		root = ensureTrailingBackslash(root)
+		if root == "" {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == root {
+				return
+			}
+		}
+		candidates = append(candidates, root)
+	}
+
+	normalized := normalizeWindowsPathForVolumeQuery(path)
+	for _, candidate := range []string{normalized, path} {
+		if candidate == "" {
+			continue
+		}
+		if p16, err := windows.UTF16PtrFromString(candidate); err == nil {
+			volBuf := make([]uint16, windowsPathBufLen)
+			if err := windows.GetVolumePathName(p16, &volBuf[0], windowsPathBufLen); err == nil {
+				volRoot := windows.UTF16ToString(volBuf[:])
+				add(normalizeWindowsPathForVolumeQuery(volRoot))
+				add(volRoot)
+			}
+		}
+		if vol := filepath.VolumeName(candidate); vol != "" {
+			add(normalizeWindowsPathForVolumeQuery(vol))
+			add(vol)
+		}
+	}
+	return candidates
+}
+
+func queryWindowsVolumeFlags(h windows.Handle, dir string) (uint32, error) {
+	var fsFlags uint32
+	handleErr := windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, &fsFlags, nil, 0)
+	if handleErr == nil {
+		return fsFlags, nil
+	}
+	return queryWindowsVolumeFlagsByPath(h, dir, handleErr)
+}
+
+func queryWindowsVolumeFlagsByPath(h windows.Handle, dir string, handleErr error) (uint32, error) {
+	var fsFlags uint32
+	targetPath, err := windowsFinalPathByHandle(h)
+	if err != nil {
+		absDir, absErr := filepath.Abs(dir)
+		if absErr != nil {
+			return 0, handleErr
+		}
+		targetPath = absDir
+	}
+
+	lastErr := handleErr
+	for _, root := range windowsVolumeRootCandidates(targetPath) {
+		rootPtr, ptrErr := windows.UTF16PtrFromString(root)
+		if ptrErr != nil {
+			lastErr = ptrErr
+			continue
+		}
+		err = windows.GetVolumeInformation(rootPtr, nil, 0, nil, nil, &fsFlags, nil, 0)
+		if err == nil {
+			return fsFlags, nil
+		}
+		lastErr = err
+	}
+	return 0, lastErr
+}
+
 func ensureWindowsACLSupported(path string) error {
 	dir := filepath.Dir(path)
 	longDir, err := windowsLongPath(dir)
@@ -133,8 +241,8 @@ func ensureWindowsACLSupported(path string) error {
 	}
 	defer func() { _ = windows.CloseHandle(h) }()
 
-	var fsFlags uint32
-	if err := windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, &fsFlags, nil, 0); err != nil {
+	fsFlags, err := queryWindowsVolumeFlags(h, dir)
+	if err != nil {
 		return fmt.Errorf("inspect OCI export volume capabilities for %q: %w", dir, err)
 	}
 	if fsFlags&windows.FILE_PERSISTENT_ACLS == 0 {
