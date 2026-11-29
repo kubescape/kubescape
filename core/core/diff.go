@@ -102,6 +102,10 @@ func (ks *Kubescape) Diff(diffInfo *metav1.DiffInfo) (newFailures int, err error
 		if err := diff.PrintGitHubActions(w, cs, diffInfo.SeverityThreshold); err != nil {
 			return 0, fmt.Errorf("writing GitHub Actions diff: %w", err)
 		}
+	case printer.CsvFormat:
+		if err := diff.PrintCSV(w, cs, diffInfo.SeverityThreshold); err != nil {
+			return 0, fmt.Errorf("writing CSV diff: %w", err)
+		}
 	default:
 		if err := diff.PrintPretty(w, cs); err != nil {
 			return 0, fmt.Errorf("writing pretty diff: %w", err)
@@ -136,9 +140,13 @@ func writeVulnerabilityDiff(diffInfo *metav1.DiffInfo, cs *diff.VulnerabilityCha
 		write = func(w io.Writer) error {
 			return diff.PrintVulnerabilityGitHubActions(w, cs, diffInfo.SeverityThreshold)
 		}
+	case printer.CsvFormat:
+		write = func(w io.Writer) error {
+			return diff.PrintVulnerabilityCSV(w, cs, diffInfo.SeverityThreshold)
+		}
 	default:
 		return 0, fmt.Errorf("format %q is not supported for image vulnerability reports, supported formats: %s",
-			diffInfo.Format, strings.Join([]string{printer.PrettyFormat, printer.JsonFormat, printer.YamlFormat, printer.MarkdownFormat, printer.JunitResultFormat, printer.SARIFFormat, diff.SummaryJSONFormat, diff.SummaryYAMLFormat, diff.SummaryCSVFormat, printer.GitHubActionsFormat}, ", "))
+			diffInfo.Format, strings.Join([]string{printer.PrettyFormat, printer.JsonFormat, printer.YamlFormat, printer.MarkdownFormat, printer.JunitResultFormat, printer.SARIFFormat, diff.SummaryJSONFormat, diff.SummaryYAMLFormat, diff.SummaryCSVFormat, printer.GitHubActionsFormat, printer.CsvFormat}, ", "))
 	}
 
 	var w io.Writer = os.Stdout
