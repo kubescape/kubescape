@@ -36,7 +36,7 @@ func TestListFiles(t *testing.T) {
 
 func TestListFilesNestedGlob(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "manifests[old]")
-	for _, name := range []string{"deploy.yaml", "app/deploy.yaml", "app/deep/deploy.yaml", "app/service.json", "app/main.tf", "app/{literal}.tf", "app/{draft.tf", "app/deep/{nested.tf", "app/deep/{draft.yaml", "app/upper.TF", "other/notes.txt"} {
+	for _, name := range []string{"deploy.yaml", "app/deploy.yaml", "app/deep/deploy.yaml", "app/service.json", "app/x}y.json", "app/main.tf", "app/{literal}.tf", "app/{draft.tf", "app/deep/{nested.tf", "app/deep/{draft.yaml", "app/upper.TF", "other/notes.txt"} {
 		path := filepath.Join(root, filepath.FromSlash(name))
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
 		require.NoError(t, os.WriteFile(path, nil, 0o600))
@@ -47,6 +47,8 @@ func TestListFilesNestedGlob(t *testing.T) {
 		want    []string
 	}{
 		{"*/deploy.yaml", []string{"app/deploy.yaml"}},
+		{"*/x}y.json", []string{"app/x}y.json"}},
+		{"**/x}y.json", []string{"app/x}y.json"}},
 		{"**/*.yaml", []string{"deploy.yaml", "app/deploy.yaml", "app/deep/deploy.yaml", "app/deep/{draft.yaml"}},
 		{"**/{draft.yaml", []string{"app/deep/{draft.yaml"}},
 		{"**/{draft.{yaml,json}", []string{"app/deep/{draft.yaml"}},
@@ -108,7 +110,7 @@ func TestListFilesNestedGlob(t *testing.T) {
 
 func TestScanGlobRejectsMalformedPatternsWithoutCandidates(t *testing.T) {
 	root := t.TempDir()
-	for _, pattern := range []string{"**/[draft.yaml", "**/{draft[.yaml", "**/[!]/deploy.yaml"} {
+	for _, pattern := range []string{"deploy*[.yaml", "**/[draft.yaml", "**/{draft[.yaml", "**/[!]/deploy.yaml"} {
 		t.Run(pattern, func(t *testing.T) {
 			input := filepath.Join(root, filepath.FromSlash(pattern))
 			for _, scan := range []func(string, *PathFilter) ([]string, []error){ScanGlobPaths, ScanGlobCollisionPaths} {

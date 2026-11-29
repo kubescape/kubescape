@@ -2245,12 +2245,14 @@ func glob(root, pattern string, kind globPathKind, filter *PathFilter) ([]string
 	if matchRelativePath {
 		match = doublestar.PathMatch
 		if !doublestar.ValidatePathPattern(matchPattern) {
-			matchPattern = literalizeUnclosedGlobBraces(pattern)
+			matchPattern = literalizeUnmatchedGlobBraces(pattern)
 			if !doublestar.ValidatePathPattern(matchPattern) {
 				return nil, filepath.ErrBadPattern
 			}
 		}
-	} else if _, err := filepath.Match(pattern, ""); err != nil {
+	} else if _, err := filepath.Match(strings.ReplaceAll(pattern, "*", "?"), ""); err != nil {
+		// Validate in a single filepath.Match chunk. A star can otherwise make
+		// Match stop before checking a later malformed character class.
 		return nil, err
 	}
 
@@ -2329,10 +2331,10 @@ func glob(root, pattern string, kind globPathKind, filter *PathFilter) ([]string
 	return append(matches, rendererDirs...), err
 }
 
-// literalizeUnclosedGlobBraces quotes unmatched opening braces without changing
+// literalizeUnmatchedGlobBraces quotes unmatched braces without changing
 // brace alternatives. A character class quotes the brace on every platform.
-func literalizeUnclosedGlobBraces(pattern string) string {
-	var opens []int
+func literalizeUnmatchedGlobBraces(pattern string) string {
+	var opens, unmatched []int
 	inClass := false
 	for i := 0; i < len(pattern); i++ {
 		ch := pattern[i]
@@ -2351,20 +2353,24 @@ func literalizeUnclosedGlobBraces(pattern string) string {
 			opens = append(opens, i)
 		case '}':
 			if len(opens) == 0 {
-				return pattern
+				unmatched = append(unmatched, i)
+				continue
 			}
 			opens = opens[:len(opens)-1]
 		}
 	}
-	if len(opens) == 0 {
+	unmatched = append(unmatched, opens...)
+	if len(unmatched) == 0 {
 		return pattern
 	}
 
 	var quoted strings.Builder
 	start := 0
-	for _, i := range opens {
+	for _, i := range unmatched {
 		quoted.WriteString(pattern[start:i])
-		quoted.WriteString("[{]")
+		quoted.WriteByte('[')
+		quoted.WriteByte(pattern[i])
+		quoted.WriteByte(']')
 		start = i + 1
 	}
 	quoted.WriteString(pattern[start:])
