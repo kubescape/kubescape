@@ -729,38 +729,47 @@ func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
 	})
 
 	t.Run("rejects transient symlink swap between pre-open Lstat and open", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("symlink creation requires elevated privileges on Windows")
-		}
 		dir := t.TempDir()
 		exportPath := filepath.Join(dir, "out.tar")
 		savedPath := filepath.Join(dir, "saved.tar")
 		require.NoError(t, os.WriteFile(exportPath, []byte("keep-original"), 0o644))
-		require.NoError(t, os.Chmod(exportPath, 0o644))
+		if runtime.GOOS != "windows" {
+			require.NoError(t, os.Chmod(exportPath, 0o644))
+		}
 
+		var renameErr, symlinkErr error
 		origHook := beforeExistingOCIExportOpen
 		beforeExistingOCIExportOpen = func(p string) {
 			if p == exportPath {
-				_ = os.Rename(exportPath, savedPath)
-				_ = os.Symlink(savedPath, exportPath)
+				renameErr = os.Rename(exportPath, savedPath)
+				if renameErr == nil {
+					symlinkErr = os.Symlink(savedPath, exportPath)
+				}
 			}
 		}
 		t.Cleanup(func() { beforeExistingOCIExportOpen = origHook })
 
 		entry, _, err := buildPatchExport("oci", exportPath, "nginx:1.23-patched")
 		require.NoError(t, err)
-		w, err := entry.Output(nil)
+		w, openErr := entry.Output(nil)
 		if w != nil {
 			_ = w.Close()
 		}
-		require.Error(t, err)
+		require.NoError(t, renameErr)
+		if symlinkErr != nil && runtime.GOOS == "windows" {
+			t.Skipf("symlink creation not permitted on this Windows host: %v", symlinkErr)
+		}
+		require.NoError(t, symlinkErr)
+		require.Error(t, openErr)
 
 		got, readErr := os.ReadFile(savedPath)
 		require.NoError(t, readErr)
 		assert.Equal(t, "keep-original", string(got), "renamed target file must not be truncated via swapped symlink")
 
-		info, statErr := os.Lstat(savedPath)
-		require.NoError(t, statErr)
-		assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(), "renamed target permissions must remain untouched")
+		if runtime.GOOS != "windows" {
+			info, statErr := os.Lstat(savedPath)
+			require.NoError(t, statErr)
+			assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(), "renamed target permissions must remain untouched")
+		}
 	})
 }

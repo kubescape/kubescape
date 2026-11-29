@@ -582,14 +582,8 @@ func openOCIExportFile(outputPath string) (*os.File, error) {
 	}
 
 	if !exists {
-		// #nosec G304 -- cleanPath is the caller-supplied OCI export destination validated against symlinks and non-regular files
-		f, openErr := os.OpenFile(cleanPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, ociExportFilePerm)
+		f, openErr := openNewOCIExportFile(cleanPath)
 		if openErr == nil {
-			if chmodErr := f.Chmod(ociExportFilePerm); chmodErr != nil {
-				_ = f.Close()
-				_ = os.Remove(cleanPath)
-				return nil, fmt.Errorf("restrict OCI export file permissions: %w", chmodErr)
-			}
 			return f, nil
 		}
 		if !errors.Is(openErr, os.ErrExist) {
@@ -628,7 +622,7 @@ func openOCIExportFile(outputPath string) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("refusing to write OCI archive to changed path %q", cleanPath)
 	}
-	if chmodErr := f.Chmod(ociExportFilePerm); chmodErr != nil {
+	if chmodErr := restrictOCIExportFile(f); chmodErr != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("restrict OCI export file permissions: %w", chmodErr)
 	}
