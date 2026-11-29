@@ -89,8 +89,11 @@ func (ks *Kubescape) Download(downloadInfo *metav1.DownloadInfo) (*metav1.Downlo
 	if err := os.MkdirAll(downloadInfo.Path, downloadDirPerm); err != nil {
 		return nil, fmt.Errorf("failed to create download directory %q: %w", downloadInfo.Path, err)
 	}
+	// A bulk framework download writes one JSON file per framework and ignores
+	// any file name. Warn whenever a name was supplied, not only when it ends
+	// in .json: setPathAndFilename also keeps names such as frameworks.json.bak.
 	if downloadInfo.Target == TargetFramework && downloadInfo.Identifier == "" &&
-		strings.EqualFold(filepath.Ext(downloadInfo.FileName), ".json") {
+		downloadInfo.FileName != "" {
 		logger.L().Ctx(ks.Context()).Warning(
 			"Ignoring output filename because bulk framework downloads write individual JSON files. Specify a framework name to write a single JSON file",
 			helpers.String("filename", downloadInfo.FileName),
