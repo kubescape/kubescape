@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "kubescape": {
-      "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/run-mcp.mjs"]
-    }
-  }
-}
