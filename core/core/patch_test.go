@@ -647,13 +647,13 @@ func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("pre-existing permissive regular file is tightened to 0600 and truncated", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("POSIX permission bits not enforced on Windows")
-		}
+	t.Run("pre-existing regular file is tightened and truncated", func(t *testing.T) {
 		outputPath := filepath.Join(t.TempDir(), "existing.tar")
-		require.NoError(t, os.WriteFile(outputPath, []byte("stale-content"), 0o644))
-		require.NoError(t, os.Chmod(outputPath, 0o644))
+		require.NoError(t, os.WriteFile(outputPath, []byte("stale-content"), 0o600))
+		if runtime.GOOS != "windows" {
+			// #nosec G302 -- test fixture intentionally sets 0644 to verify permission tightening
+			require.NoError(t, os.Chmod(outputPath, 0o644))
+		}
 
 		entry, _, err := buildPatchExport("oci", outputPath, "nginx:1.23-patched")
 		require.NoError(t, err)
@@ -665,7 +665,9 @@ func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
 
 		info, err := os.Lstat(outputPath)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "existing OCI export file must be tightened to 0600")
+		if runtime.GOOS != "windows" {
+			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "existing OCI export file must be tightened to 0600")
+		}
 
 		data, err := os.ReadFile(outputPath)
 		require.NoError(t, err)
@@ -732,8 +734,9 @@ func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
 		dir := t.TempDir()
 		exportPath := filepath.Join(dir, "out.tar")
 		savedPath := filepath.Join(dir, "saved.tar")
-		require.NoError(t, os.WriteFile(exportPath, []byte("keep-original"), 0o644))
+		require.NoError(t, os.WriteFile(exportPath, []byte("keep-original"), 0o600))
 		if runtime.GOOS != "windows" {
+			// #nosec G302 -- test fixture intentionally sets 0644 to verify preservation
 			require.NoError(t, os.Chmod(exportPath, 0o644))
 		}
 
@@ -771,5 +774,35 @@ func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
 			require.NoError(t, statErr)
 			assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(), "renamed target permissions must remain untouched")
 		}
+	})
+
+	t.Run("rejects transient regular-file replacement between pre-open inspection and open", func(t *testing.T) {
+		dir := t.TempDir()
+		exportPath := filepath.Join(dir, "out.tar")
+		replacementPath := filepath.Join(dir, "replacement.tar")
+		require.NoError(t, os.WriteFile(exportPath, []byte("original-content"), 0o600))
+		require.NoError(t, os.WriteFile(replacementPath, []byte("replacement-content"), 0o600))
+
+		var replaceErr error
+		origHook := beforeExistingOCIExportOpen
+		beforeExistingOCIExportOpen = func(p string) {
+			if p == exportPath {
+				replaceErr = os.Rename(replacementPath, exportPath)
+			}
+		}
+		t.Cleanup(func() { beforeExistingOCIExportOpen = origHook })
+
+		entry, _, err := buildPatchExport("oci", exportPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, openErr := entry.Output(nil)
+		if w != nil {
+			_ = w.Close()
+		}
+		require.NoError(t, replaceErr)
+		require.Error(t, openErr)
+
+		got, readErr := os.ReadFile(exportPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, "replacement-content", string(got), "replaced target file must not be truncated")
 	})
 }

@@ -549,25 +549,9 @@ const ociExportFilePerm = os.FileMode(0o600)
 // concurrent symlink swap on the final path component.
 var beforeExistingOCIExportOpen = func(string) {}
 
-func inspectExistingOCIExportTarget(path string) (os.FileInfo, bool, error) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, fmt.Errorf("inspect OCI export path %q: %w", path, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, false, fmt.Errorf("refusing to write OCI archive to symlink %q", path)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, false, fmt.Errorf("refusing to write OCI archive to non-regular file %q", path)
-	}
-	return info, true, nil
-}
-
 // openOCIExportFile opens clean(outputPath) for writing an OCI tarball with
-// owner-only permissions (0600), refusing symbolic links and non-regular files.
+// owner-only permissions (0600 on Unix / protected owner-only DACL on Windows),
+// refusing symbolic links and non-regular files.
 func openOCIExportFile(outputPath string) (*os.File, error) {
 	cleanPath := filepath.Clean(outputPath)
 	if dir := filepath.Dir(cleanPath); dir != "." {
@@ -576,7 +560,7 @@ func openOCIExportFile(outputPath string) (*os.File, error) {
 		}
 	}
 
-	linfo, exists, err := inspectExistingOCIExportTarget(cleanPath)
+	target, exists, err := captureOCIExportTarget(cleanPath)
 	if err != nil {
 		return nil, err
 	}
@@ -589,7 +573,7 @@ func openOCIExportFile(outputPath string) (*os.File, error) {
 		if !errors.Is(openErr, os.ErrExist) {
 			return nil, openErr
 		}
-		linfo, exists, err = inspectExistingOCIExportTarget(cleanPath)
+		target, exists, err = captureOCIExportTarget(cleanPath)
 		if err != nil {
 			return nil, err
 		}
@@ -604,23 +588,9 @@ func openOCIExportFile(outputPath string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	finfo, serr := f.Stat()
-	if serr != nil {
+	if err := verifyOpenedOCIExportTarget(f, cleanPath, target); err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("stat OCI export file %q: %w", cleanPath, serr)
-	}
-	if !finfo.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, fmt.Errorf("refusing to write OCI archive to non-regular file %q", cleanPath)
-	}
-	postInfo, postExists, postErr := inspectExistingOCIExportTarget(cleanPath)
-	if postErr != nil {
-		_ = f.Close()
-		return nil, postErr
-	}
-	if !postExists || !os.SameFile(linfo, finfo) || !os.SameFile(postInfo, finfo) {
-		_ = f.Close()
-		return nil, fmt.Errorf("refusing to write OCI archive to changed path %q", cleanPath)
+		return nil, err
 	}
 	if chmodErr := restrictOCIExportFile(f); chmodErr != nil {
 		_ = f.Close()

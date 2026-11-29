@@ -3,10 +3,46 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"syscall"
 )
+
+type ociExportTarget struct {
+	info os.FileInfo
+}
+
+func captureOCIExportTarget(path string) (ociExportTarget, bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return ociExportTarget{}, false, nil
+	}
+	if err != nil {
+		return ociExportTarget{}, false, fmt.Errorf("inspect OCI export path %q: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ociExportTarget{}, false, fmt.Errorf("refusing to write OCI archive to symlink %q", path)
+	}
+	if !info.Mode().IsRegular() {
+		return ociExportTarget{}, false, fmt.Errorf("refusing to write OCI archive to non-regular file %q", path)
+	}
+	return ociExportTarget{info: info}, true, nil
+}
+
+func verifyOpenedOCIExportTarget(f *os.File, path string, expected ociExportTarget) error {
+	finfo, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat OCI export file %q: %w", path, err)
+	}
+	if !finfo.Mode().IsRegular() {
+		return fmt.Errorf("refusing to write OCI archive to non-regular file %q", path)
+	}
+	if !os.SameFile(expected.info, finfo) {
+		return fmt.Errorf("refusing to write OCI archive to changed path %q", path)
+	}
+	return nil
+}
 
 func openNewOCIExportFile(path string) (*os.File, error) {
 	// #nosec G304 -- path is the caller-supplied OCI export destination validated against symlinks and non-regular files

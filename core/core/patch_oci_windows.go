@@ -6,11 +6,142 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+type ociExportTarget struct {
+	volumeSerial uint32
+	fileIndexHi  uint32
+	fileIndexLo  uint32
+}
+
+// windowsLongPath converts unprefixed paths approaching MAX_PATH to extended-length
+// Windows form before passing them directly to Win32 CreateFile calls.
+func windowsLongPath(path string) (string, error) {
+	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\??\`) {
+		return path, nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if len(abs) < 248 {
+		return abs, nil
+	}
+	if strings.HasPrefix(abs, `\\`) {
+		return `\\?\UNC\` + abs[2:], nil
+	}
+	return `\\?\` + abs, nil
+}
+
+func readHandleIdentityAndValidate(h windows.Handle, path string) (ociExportTarget, error) {
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return ociExportTarget{}, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return ociExportTarget{}, fmt.Errorf("refusing to write OCI archive to symlink %q", path)
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		return ociExportTarget{}, fmt.Errorf("refusing to write OCI archive to non-regular file %q", path)
+	}
+	fileType, err := windows.GetFileType(h)
+	if err != nil {
+		return ociExportTarget{}, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if fileType != windows.FILE_TYPE_DISK {
+		return ociExportTarget{}, fmt.Errorf("refusing to write OCI archive to non-regular file %q", path)
+	}
+	return ociExportTarget{
+		volumeSerial: fi.VolumeSerialNumber,
+		fileIndexHi:  fi.FileIndexHigh,
+		fileIndexLo:  fi.FileIndexLow,
+	}, nil
+}
+
+func captureOCIExportTarget(path string) (ociExportTarget, bool, error) {
+	longPath, err := windowsLongPath(path)
+	if err != nil {
+		return ociExportTarget{}, false, fmt.Errorf("inspect OCI export path %q: %w", path, err)
+	}
+	p16, err := windows.UTF16PtrFromString(longPath)
+	if err != nil {
+		return ociExportTarget{}, false, err
+	}
+	h, err := windows.CreateFile(
+		p16,
+		windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return ociExportTarget{}, false, nil
+		}
+		return ociExportTarget{}, false, fmt.Errorf("inspect OCI export path %q: %w", path, &os.PathError{Op: "open", Path: path, Err: err})
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+
+	id, err := readHandleIdentityAndValidate(h, path)
+	if err != nil {
+		return ociExportTarget{}, false, err
+	}
+	return id, true, nil
+}
+
+func verifyOpenedOCIExportTarget(f *os.File, path string, expected ociExportTarget) error {
+	actual, err := readHandleIdentityAndValidate(windows.Handle(f.Fd()), path)
+	runtime.KeepAlive(f)
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return fmt.Errorf("refusing to write OCI archive to changed path %q", path)
+	}
+	return nil
+}
+
+func ensureWindowsACLSupported(path string) error {
+	dir := filepath.Dir(path)
+	longDir, err := windowsLongPath(dir)
+	if err != nil {
+		return fmt.Errorf("resolve OCI export parent directory %q: %w", dir, err)
+	}
+	p16, err := windows.UTF16PtrFromString(longDir)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(
+		p16,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: dir, Err: err}
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+
+	var fsFlags uint32
+	if err := windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, &fsFlags, nil, 0); err != nil {
+		return fmt.Errorf("inspect OCI export volume capabilities for %q: %w", dir, err)
+	}
+	if fsFlags&windows.FILE_PERSISTENT_ACLS == 0 {
+		return fmt.Errorf("refusing to create OCI archive on volume without persistent ACL support: %q", dir)
+	}
+	return nil
+}
 
 func ownerOnlyDACL() (*windows.ACL, error) {
 	tokenUser, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -41,6 +172,13 @@ func ownerOnlyDACL() (*windows.ACL, error) {
 }
 
 func openNewOCIExportFile(path string) (*os.File, error) {
+	if err := ensureWindowsACLSupported(path); err != nil {
+		return nil, err
+	}
+	longPath, err := windowsLongPath(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve OCI export path %q: %w", path, err)
+	}
 	dacl, err := ownerOnlyDACL()
 	if err != nil {
 		return nil, err
@@ -56,7 +194,7 @@ func openNewOCIExportFile(path string) (*os.File, error) {
 		return nil, fmt.Errorf("protect Windows DACL inheritance: %w", err)
 	}
 
-	p16, err := windows.UTF16PtrFromString(path)
+	p16, err := windows.UTF16PtrFromString(longPath)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +223,14 @@ func openNewOCIExportFile(path string) (*os.File, error) {
 }
 
 func openExistingOCIExportNoFollow(path string) (*os.File, error) {
-	p16, err := windows.UTF16PtrFromString(path)
+	if err := ensureWindowsACLSupported(path); err != nil {
+		return nil, err
+	}
+	longPath, err := windowsLongPath(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve OCI export path %q: %w", path, err)
+	}
+	p16, err := windows.UTF16PtrFromString(longPath)
 	if err != nil {
 		return nil, err
 	}
@@ -102,29 +247,10 @@ func openExistingOCIExportNoFollow(path string) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 
-	var fi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+	if _, err := readHandleIdentityAndValidate(h, path); err != nil {
 		_ = windows.CloseHandle(h)
-		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+		return nil, err
 	}
-	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		_ = windows.CloseHandle(h)
-		return nil, fmt.Errorf("refusing to write OCI archive to symlink %q", path)
-	}
-	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
-		_ = windows.CloseHandle(h)
-		return nil, fmt.Errorf("refusing to write OCI archive to non-regular file %q", path)
-	}
-	fileType, err := windows.GetFileType(h)
-	if err != nil {
-		_ = windows.CloseHandle(h)
-		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
-	}
-	if fileType != windows.FILE_TYPE_DISK {
-		_ = windows.CloseHandle(h)
-		return nil, fmt.Errorf("refusing to write OCI archive to non-regular file %q", path)
-	}
-
 	return os.NewFile(uintptr(h), path), nil
 }
 
