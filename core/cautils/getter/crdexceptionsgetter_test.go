@@ -193,6 +193,27 @@ func TestCRDExceptionsGetter_NamespaceSelectorCacheIsPerInvocation(t *testing.T)
 	assert.Equal(t, 2, k8sClient.namespaceListCalls, "each GetExceptions invocation should perform a fresh lookup")
 }
 
+func TestNamespaceSelectorCacheResolveReturnsCancellationOnCacheHit(t *testing.T) {
+	k8sClient := newNamespaceSelectorCountingClient(t, nil)
+	cache := namespaceSelectorCache{
+		client: k8sClient,
+		values: make(map[string][]string),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	selector := metav1.LabelSelector{MatchLabels: map[string]string{"env": "staging"}}
+
+	names, err := cache.resolve(ctx, selector)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"staging"}, names)
+	assert.Equal(t, 1, k8sClient.namespaceListCalls)
+
+	cancel()
+	names, err = cache.resolve(ctx, selector)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, names)
+	assert.Equal(t, 1, k8sClient.namespaceListCalls, "a cancelled cache hit should not issue another namespace list")
+}
+
 func TestCRDExceptionsGetter_RetriesFailedNamespaceSelectorLookup(t *testing.T) {
 	selector := map[string]any{"matchLabels": map[string]any{"env": "staging"}}
 	dynamicClient := namespaceSelectorDynamicClient(

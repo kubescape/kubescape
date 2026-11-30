@@ -443,6 +443,9 @@ func (c *namespaceSelectorCache) resolve(ctx context.Context, selector metav1.La
 	}
 	key := parsedSelector.String()
 	if names, ok := c.values[key]; ok {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return names, nil
 	}
 	names, err := listNamespacesMatchingSelector(ctx, parsedSelector, c.client)
