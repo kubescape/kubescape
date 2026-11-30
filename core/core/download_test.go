@@ -455,6 +455,7 @@ func TestDownload_BulkFrameworkOutputWarning(t *testing.T) {
 		{name: "bare filename", output: "frameworks.json", directory: ".", warn: true},
 		{name: "relative uppercase filename", output: filepath.Join("exports", "frameworks.JSON"), directory: "exports", warn: true, preSplit: true},
 		{name: "absolute filename", output: filepath.Join(t.TempDir(), "frameworks.json"), warn: true},
+		{name: "json bak filename", output: filepath.Join("exports", "frameworks.json.bak"), directory: "exports", warn: true},
 		{name: "directory", output: "exports", directory: "exports"},
 		{name: "default directory"},
 		{name: "named framework", output: "frameworks.json", directory: ".", identifier: "nsa"},
