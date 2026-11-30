@@ -35,7 +35,7 @@ var policyCmdExamples = fmt.Sprintf(`
 func GetPolicyCmd() *cobra.Command {
 	policyCmd := &cobra.Command{
 		Use:     "policy",
-		Short:   "Scaffold Rego controls and test Rego or CEL policies",
+		Short:   "Scaffold and test Rego or CEL policies",
 		Long:    ``,
 		Example: policyCmdExamples,
 	}

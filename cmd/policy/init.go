@@ -15,10 +15,12 @@ func getPolicyInitCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "init <path>",
-		Short: "Scaffold a custom Rego control with runnable test fixtures",
-		Long: fmt.Sprintf(`Creates a rule directory at <path> holding raw.rego, rule.metadata.json and two test cases (%s and %s), then records each case's evaluator output in its expected.json so 'policy test' passes straight away.
+		Short: "Scaffold a Rego or CEL rule with runnable test fixtures",
+		Long: fmt.Sprintf(`Creates a rule directory at <path> with a Rego or CEL rule and two test cases (%s and %s), then records each case's evaluator output in its expected.json so 'policy test' passes straight away.
 
-The directory name becomes the rule name, and 'scan --custom-rules' picks it up from the parent directory.`,
+Rego is the default and writes raw.rego and rule.metadata.json. Use --language cel
+to write a standalone ValidatingAdmissionPolicy in policy.yaml. Pass that file
+to 'scan --custom-rules' to use the CEL policy in a scan.`,
 			"flagged", "clean"),
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -30,9 +32,10 @@ The directory name becomes the rule name, and 'scan --custom-rules' picks it up 
 		},
 	}
 
+	cmd.Flags().StringVar(&opts.Language, "language", "rego", "Rule language (rego or cel)")
 	cmd.Flags().StringVar(&opts.Kind, "kind", "Deployment", fmt.Sprintf("Kubernetes kind the generated rule matches. Supported: %s", strings.Join(policytest.SupportedKinds(), ", ")))
-	cmd.Flags().StringVar(&opts.Description, "description", "", "Rule description recorded in rule.metadata.json")
-	cmd.Flags().StringVar(&opts.Remediation, "remediation", "", "Remediation text recorded in rule.metadata.json")
+	cmd.Flags().StringVar(&opts.Description, "description", "", "Rule description recorded in rule metadata")
+	cmd.Flags().StringVar(&opts.Remediation, "remediation", "", "Remediation text recorded in rule metadata")
 	cmd.Flags().BoolVar(&opts.Force, "force", false, "Overwrite an existing rule directory")
 
 	return cmd
