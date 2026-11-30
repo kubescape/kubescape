@@ -51,14 +51,15 @@ func generateVAP(arguments map[string]any) *mcp.CallToolResult {
 		return mcpToolError(ErrCodeInvalidArgument, err.Error(), nil)
 	}
 
-	payload, err := jsonMarshal(generateVAPResponse{
+	resp := generateVAPResponse{
 		PolicyName:  result.PolicyName,
 		ControlID:   result.ControlID,
 		Manifest:    result.Manifest,
 		TakesParams: result.TakesParams,
-	})
+	}
+	payload, err := jsonMarshal(resp)
 	if err != nil {
 		return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to marshal policy manifest result: %v", err), nil)
 	}
-	return mcp.NewToolResultText(string(payload))
+	return mcp.NewToolResultStructured(resp, string(payload))
 }

@@ -48,6 +48,14 @@ func TestRegisteredToolSchemasHonourContract(t *testing.T) {
 	require.NotEmpty(t, list.Result.Tools, "registerTools registered no tools")
 
 	assert.Empty(t, toolSchemaViolations(list.Result.Tools))
+
+	for _, tool := range list.Result.Tools {
+		name, _ := tool["name"].(string)
+		ann, ok := tool["annotations"].(map[string]any)
+		require.True(t, ok, "tool %q missing annotations", name)
+		assert.Equal(t, true, ann["readOnlyHint"], "tool %q should have readOnlyHint: true", name)
+		assert.Equal(t, false, ann["destructiveHint"], "tool %q should have destructiveHint: false", name)
+	}
 }
 
 func TestToolSchemaViolations(t *testing.T) {

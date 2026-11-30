@@ -270,6 +270,8 @@ func createRemediationTools(ksServer *KubescapeMcpserver) {
 	applyRemediationTool := mcp.NewTool(
 		"apply_remediation",
 		mcp.WithDescription("Compute the exact, deterministic YAML patch for failed controls, from either local IaC (path) or an existing posture report JSON (report_path), which may be a live-cluster report. Derives Kubescape's official yq-based fixes and returns the patched YAML as a string; a cluster resource's patched manifest is returned in rendered_manifests, a file's in files. DOES NOT modify any file on disk and DOES NOT change the cluster — the caller decides whether to write or apply the returned content. items lists every failed (resource, control) pair with a classification and the fixer's own reason; controls with no automatic fix are also listed in unfixed_controls and must not be fixed by guesswork. Use list_controls to discover valid IDs."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("path",
 			mcp.Description("Absolute or relative path to the local YAML file or directory to scan and remediate (e.g., /path/to/manifest.yaml). Exactly one of path or report_path is required."),
 		),
