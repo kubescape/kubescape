@@ -59,6 +59,12 @@ var (
 	// unrenderedHelmTemplateReason marks a chart template skipped because its chart was not rendered.
 	unrenderedHelmTemplateReason = "unrendered Helm template: its chart was not rendered"
 
+	// Reasons for a nested Kustomize configuration left out of a broad scan.
+	// The error itself stays in the log: it can hold file names and resource
+	// names that report anonymization can't identify.
+	kustomizeNotRenderedReason      = "failed to render Kustomize configuration; see scan logs for details"
+	kustomizeOutsideWorkspaceReason = "Kustomize configuration references files outside workspace root; see scan logs for details"
+
 	// ErrHelmLoadFailed is returned when a discovered Helm chart cannot be loaded.
 	ErrHelmLoadFailed = errors.New("failed to load Helm chart")
 
@@ -831,6 +837,10 @@ type KustomizeRenderResult struct {
 	ownedSourcePathSet        dirSet
 	ownedHelmChartSet         dirSet
 	ownedHelmCRDSet           dirSet
+	// Skipped lists the nested Kustomize configurations that were left out of
+	// a broad scan, so they count against scan coverage instead of only
+	// showing up in the log. Their files stay in the plain-manifest fallback.
+	Skipped []SkippedManifest
 }
 
 // OwnsPlainFile reports whether a successfully rendered Kustomize input already
@@ -969,6 +979,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 					return KustomizeRenderResult{}, fmt.Errorf("failed to inspect Kustomization references in %q: %w", input, err)
 				}
 				logger.L().Ctx(ctx).Warning("Skipping nested Kustomize configuration with unresolvable references", helpers.String("path", directory), helpers.Error(err))
+				result.Skipped = append(result.Skipped, SkippedManifest{Path: directory, Reason: kustomizeNotRenderedReason})
 				continue
 			}
 			escaped := false
@@ -979,6 +990,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 						return KustomizeRenderResult{}, containErr
 					}
 					logger.L().Ctx(ctx).Warning("Skipping nested Kustomize configuration referencing files outside workspace", helpers.String("path", directory), helpers.Error(containErr))
+					result.Skipped = append(result.Skipped, SkippedManifest{Path: directory, Reason: kustomizeOutsideWorkspaceReason})
 					escaped = true
 					break
 				}
@@ -992,6 +1004,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 						return KustomizeRenderResult{}, err
 					}
 					logger.L().Ctx(ctx).Warning("Skipping nested Kustomize configuration referencing Helm chart outside workspace", helpers.String("path", directory), helpers.Error(err))
+					result.Skipped = append(result.Skipped, SkippedManifest{Path: directory, Reason: kustomizeOutsideWorkspaceReason})
 					escaped = true
 					break
 				}
@@ -1005,6 +1018,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 						return KustomizeRenderResult{}, err
 					}
 					logger.L().Ctx(ctx).Warning("Skipping nested Kustomize configuration referencing Helm CRD outside workspace", helpers.String("path", directory), helpers.Error(err))
+					result.Skipped = append(result.Skipped, SkippedManifest{Path: directory, Reason: kustomizeOutsideWorkspaceReason})
 					escaped = true
 					break
 				}
@@ -1020,6 +1034,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 				return KustomizeRenderResult{}, err
 			}
 			logger.L().Ctx(ctx).Warning("Skipping nested Kustomize configuration that failed to render", helpers.String("path", directory), helpers.Error(err))
+			result.Skipped = append(result.Skipped, SkippedManifest{Path: directory, Reason: kustomizeNotRenderedReason})
 			continue
 		}
 
@@ -1031,6 +1046,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 				return KustomizeRenderResult{}, err
 			}
 			logger.L().Ctx(ctx).Warning("Skipping nested Kustomize configuration with unresolved inputs", helpers.String("path", directory), helpers.Error(err))
+			result.Skipped = append(result.Skipped, SkippedManifest{Path: directory, Reason: kustomizeNotRenderedReason})
 			continue
 		}
 
@@ -1042,6 +1058,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 						return KustomizeRenderResult{}, err
 					}
 					logger.L().Ctx(ctx).Warning("Skipping nested Kustomize configuration with Helm chart outside workspace", helpers.String("path", directory), helpers.Error(err))
+					result.Skipped = append(result.Skipped, SkippedManifest{Path: directory, Reason: kustomizeOutsideWorkspaceReason})
 					escaped = true
 					break
 				}
@@ -1055,6 +1072,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 						return KustomizeRenderResult{}, err
 					}
 					logger.L().Ctx(ctx).Warning("Skipping nested Kustomize configuration with Helm CRD outside workspace", helpers.String("path", directory), helpers.Error(err))
+					result.Skipped = append(result.Skipped, SkippedManifest{Path: directory, Reason: kustomizeOutsideWorkspaceReason})
 					escaped = true
 					break
 				}
@@ -1078,6 +1096,14 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 	result.ownedSourcePathSet = newDirSet(pathAliasesForPaths(result.OwnedSourcePaths))
 	result.ownedHelmChartSet = newDirSet(pathAliasesForPaths(result.OwnedHelmChartDirectories))
 	result.ownedHelmCRDSet = newDirSet(pathAliasesForPaths(result.OwnedHelmCRDDirectories))
+
+	// A configuration can fail on its own and still be scanned as part of a
+	// build that includes it, e.g. a Component whose patches target the
+	// overlay's base. Only report the ones no successful build covers.
+	result.Skipped = slices.DeleteFunc(result.Skipped, func(skip SkippedManifest) bool {
+		kustomization := selectedKustomizationFile(skip.Path)
+		return kustomization != "" && result.OwnsPlainFile(kustomization)
+	})
 
 	return result, nil
 }
