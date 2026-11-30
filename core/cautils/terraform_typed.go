@@ -1935,9 +1935,13 @@ func terraformFunctionAvailable(name string, ctx *hcl.EvalContext) bool {
 	return false
 }
 
-func hasUnavailableTerraformFunctions(expr hclsyntax.Expression, ctx *hcl.EvalContext) bool {
+func hasUnavailableTerraformFunctions(expr hcl.Expression, ctx *hcl.EvalContext) bool {
+	synNode, ok := expr.(hclsyntax.Node)
+	if !ok {
+		return false
+	}
 	unavailable := false
-	hclsyntax.VisitAll(expr, func(node hclsyntax.Node) hcl.Diagnostics {
+	hclsyntax.VisitAll(synNode, func(node hclsyntax.Node) hcl.Diagnostics {
 		if call, ok := node.(*hclsyntax.FunctionCallExpr); ok && !terraformFunctionAvailable(call.Name, ctx) {
 			unavailable = true
 		}

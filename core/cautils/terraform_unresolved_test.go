@@ -251,6 +251,83 @@ resource "kubernetes_manifest" "indexed" {
 	assert.Equal(t, []string{"kubernetes_manifest.indexed"}, skips[0].Resources)
 }
 
+// Regression test for #5895: a kubernetes_manifest whose value uses
+// try(var.x, "fallback") or try(local.x, "fallback") evaluates to the fallback
+// when var.x has no value, but must be treated as unresolved and reported in
+// skippedManifests rather than scanned with unknown real values.
+func TestLoadResourcesFromTerraform_KubernetesManifestTryFallbackHidingUnresolvedVariableIsReported(t *testing.T) {
+	dir := resolvedTempDir(t)
+	writeTerraformFiles(t, dir, map[string]string{"main.tf": `
+variable "declared_unset" {
+  type = string
+}
+
+variable "declared_with_default" {
+  type    = string
+  default = "actual-value"
+}
+
+locals {
+  local_with_unset = try(var.declared_unset, "local-fallback")
+}
+
+resource "kubernetes_manifest" "plain" {
+  manifest = {
+    apiVersion = "v1"
+    kind       = "ConfigMap"
+    metadata   = { name = "plain", namespace = "default" }
+  }
+}
+
+resource "kubernetes_manifest" "with_defined_try" {
+  manifest = {
+    apiVersion = "v1"
+    kind       = "ConfigMap"
+    metadata   = { name = try(var.declared_with_default, "default-fallback"), namespace = "default" }
+  }
+}
+
+resource "kubernetes_manifest" "try_unset_var" {
+  manifest = {
+    apiVersion = "v1"
+    kind       = "Pod"
+    metadata   = { name = "try-unset-var", namespace = "default" }
+    spec       = { containers = [{ name = "c", image = try(var.declared_unset, "nginx:fallback") }] }
+  }
+}
+
+resource "kubernetes_manifest" "try_unset_local" {
+  manifest = {
+    apiVersion = "v1"
+    kind       = "Pod"
+    metadata   = { name = "try-unset-local", namespace = "default" }
+    spec       = { containers = [{ name = "c", image = try(local.local_with_unset, "nginx:fallback") }] }
+  }
+}
+
+resource "kubernetes_manifest" "can_unset_var" {
+  manifest = {
+    apiVersion = "v1"
+    kind       = "Pod"
+    metadata   = { name = "can-unset-var", namespace = "default" }
+    spec       = { containers = [{ name = "c", image = can(var.declared_unset) ? "nginx:a" : "nginx:b" }] }
+  }
+}
+`})
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"actual-value", "plain"}, sortedNames(workloadsByName(t, workloads)))
+	require.Len(t, skips, 1)
+	assert.Equal(t, dir, skips[0].Path)
+	assert.ElementsMatch(t, []string{
+		"kubernetes_manifest.try_unset_var",
+		"kubernetes_manifest.try_unset_local",
+		"kubernetes_manifest.can_unset_var",
+	}, skips[0].Resources)
+	assert.Contains(t, skips[0].Reason, "3 Terraform resource(s) not scanned")
+}
+
 // A configuration error that isn't about one resource, such as a malformed
 // tfvars file, still fails the configuration as before.
 func TestLoadResourcesFromTerraform_ConfigurationErrorStillFails(t *testing.T) {

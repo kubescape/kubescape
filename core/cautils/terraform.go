@@ -380,8 +380,13 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 		unresolved := false
 		for _, instanceCtx := range instances {
 			val, diags := attr.Expr.Value(instanceCtx)
-			if diags.HasErrors() {
-				errs = append(errs, &terraformResourceError{resource: path, err: diags})
+			checkReferences := len(attr.Expr.Variables()) > 0 || hasUnavailableTerraformFunctions(attr.Expr, instanceCtx)
+			if diags.HasErrors() || !val.IsWhollyKnown() || (checkReferences && reference.hasUnresolvableVariables(attr.Expr, instanceCtx)) {
+				var err error = diags
+				if !diags.HasErrors() {
+					err = fmt.Errorf("manifest contains unresolved references")
+				}
+				errs = append(errs, &terraformResourceError{resource: path, err: err})
 				unresolved = true
 				continue
 			}
