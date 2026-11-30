@@ -81,7 +81,10 @@ func readBoundedHelmValueSource(source string, stdin io.Reader, client *http.Cli
 
 	u, err := url.Parse(source)
 	if err != nil {
-		return nil, sanitizeHelmURLError(err)
+		// The parser's message can quote part of the password (for example
+		// `invalid port ":s3cr" after host` when the password holds a raw
+		// '#', '?' or '/'), so report the redacted source on its own.
+		return nil, fmt.Errorf("invalid Helm values URL %q", redactUnparsableHelmURL(source))
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "http", "https":
@@ -129,6 +132,10 @@ func fetchBoundedHelmValueURL(rawURL string, client *http.Client, limit int64) (
 	safeURL := sanitizeHelmValueSource(rawURL)
 	resp, err := helmValuesHTTPClient(client).Get(rawURL)
 	if err != nil {
+		if u, parseErr := url.Parse(rawURL); parseErr == nil && hasHiddenHelmUserinfo(rawURL, u) {
+			// The user name became the host, so the dial error names it.
+			return nil, fmt.Errorf("failed to fetch %s: its user info ends early at a raw '#', '?' or '/'; percent-encode them in the password", safeURL)
+		}
 		return nil, sanitizeHelmURLError(err)
 	}
 	defer resp.Body.Close()
@@ -216,6 +223,9 @@ func sanitizeHelmURLString(rawURL string) string {
 		return ""
 	}
 	if u, err := url.Parse(rawURL); err == nil {
+		if hasHiddenHelmUserinfo(rawURL, u) {
+			return redactUnparsableHelmURL(rawURL)
+		}
 		return sanitizeHelmValueURL(u)
 	}
 	return sanitizeHelmErrorMessage(rawURL)
@@ -229,9 +239,53 @@ func sanitizeHelmValueSource(source string) string {
 		if (u.Scheme == "" && !strings.HasPrefix(source, "//")) || isWindowsDriveScheme(u.Scheme) {
 			return source
 		}
+		if hasHiddenHelmUserinfo(source, u) {
+			return redactUnparsableHelmURL(source)
+		}
 		return sanitizeHelmValueURL(u)
 	}
-	return sanitizeHelmErrorMessage(source)
+	return redactUnparsableHelmURL(source)
+}
+
+// hasHiddenHelmUserinfo reports whether u parsed without userinfo although an
+// '@' follows "//". A raw '#', '?' or '/' in a password ends the authority
+// early, and when the text before it still parses as a host (a numeric
+// password start such as alice:123, an empty password, or no password) the
+// user name becomes the host and the rest of the password moves into the
+// path, query or fragment. Such a source is redacted like an unparsable one;
+// this also hides an '@' that is really part of the path, which only shortens
+// the URL shown in a message.
+func hasHiddenHelmUserinfo(source string, u *url.URL) bool {
+	if u == nil || u.User != nil {
+		return false
+	}
+	prefix := helmURLSchemePrefixPattern.FindString(source)
+	if prefix == "" {
+		if !strings.HasPrefix(source, "//") {
+			return false
+		}
+		prefix = "//"
+	}
+	return strings.Contains(source[len(prefix):], "@")
+}
+
+// redactUnparsableHelmURL removes the userinfo from a URL that url.Parse
+// rejects. A password with a raw '#', '?' or '/' ends the authority early for
+// the parser, so everything up to the last '@' after "//" is treated as
+// userinfo rather than stopping at the first of those characters.
+func redactUnparsableHelmURL(source string) string {
+	prefix := helmURLSchemePrefixPattern.FindString(source)
+	if prefix == "" {
+		if !strings.HasPrefix(source, "//") {
+			return sanitizeHelmErrorMessage(source)
+		}
+		prefix = "//"
+	}
+	rest := source[len(prefix):]
+	if at := strings.LastIndex(rest, "@"); at >= 0 {
+		return prefix + rest[at+1:]
+	}
+	return source
 }
 
 func sanitizeHelmErrorMessage(msg string) string {
