@@ -571,3 +571,103 @@ module "a" {
 	assert.Equal(t, map[string]interface{}{"b": false}, privilegedByDeployment(t, workloads))
 	assert.Equal(t, 1, deploymentCount(workloads))
 }
+
+func TestTerraformModuleLoopFallbackScansEachModuleOnce(t *testing.T) {
+	// b, c and d call each other in a loop, and the root turns c off. a sorts
+	// first but is only called by c, so the loop must be broken at c or d,
+	// not at a, and the module scanned on its own must not be rendered again
+	// through the loop.
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf": `
+module "b" {
+  source   = "./modules/b"
+  enable_c = false
+}
+`,
+		"modules/a/main.tf": moduleAppTerraform,
+		"modules/b/main.tf": `
+variable "enable_c" {
+  type    = bool
+  default = true
+}
+
+module "c" {
+  source = "../c"
+  count  = var.enable_c ? 1 : 0
+}
+`,
+		"modules/c/main.tf": `
+module "a" {
+  source     = "../a"
+  name       = "from-c"
+  privileged = true
+}
+
+module "d" {
+  source = "../d"
+  count  = 0
+}
+`,
+		"modules/d/main.tf": `
+module "b" {
+  source   = "../b"
+  enable_c = true
+}
+`,
+	})
+
+	workloads, err := LoadResourcesFromTerraform(context.Background(), dir)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]interface{}{"from-c": true}, privilegedByDeployment(t, workloads))
+	assert.Equal(t, 1, deploymentCount(workloads))
+}
+
+func TestTerraformModuleLoopFallbackThatFailsOnItsOwnIsStillRenderedThroughACall(t *testing.T) {
+	// Same loop, but c's own terraform.tfvars is broken. It's only read when
+	// c is scanned on its own, so that fails, and c must still be rendered
+	// later through d's call instead of being left out.
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf": `
+module "b" {
+  source   = "./modules/b"
+  enable_c = false
+}
+`,
+		"modules/a/main.tf": moduleAppTerraform,
+		"modules/b/main.tf": `
+variable "enable_c" {
+  type    = bool
+  default = true
+}
+
+module "c" {
+  source = "../c"
+  count  = var.enable_c ? 1 : 0
+}
+`,
+		"modules/c/main.tf": `
+module "a" {
+  source     = "../a"
+  name       = "from-c"
+  privileged = true
+}
+
+module "d" {
+  source = "../d"
+  count  = 0
+}
+`,
+		"modules/c/terraform.tfvars": `x = `,
+		"modules/d/main.tf": `
+module "b" {
+  source   = "../b"
+  enable_c = true
+}
+`,
+	})
+
+	workloads, _, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]interface{}{"from-c": true}, privilegedByDeployment(t, workloads))
+	assert.Equal(t, 1, deploymentCount(workloads))
+}

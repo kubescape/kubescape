@@ -247,6 +247,7 @@ type terraformModuleLoad struct {
 	callers      map[string][]string // directories another directory calls as a local module, with their callers
 	rendered     map[string]bool     // called directories rendered through at least one call
 	done         map[string]bool     // directories rendered, or tried, as a root or through a call
+	scannedAlone map[string]bool     // directories rendered as a root module, on their own
 	calls        int
 	limitWarned  bool
 	locations    map[string]SourceLocation
@@ -262,6 +263,7 @@ func newTerraformModuleLoad(ctx context.Context, dirs []string, root, workspaceD
 		dirs:         make(map[string]bool, len(dirs)),
 		rendered:     map[string]bool{},
 		done:         map[string]bool{},
+		scannedAlone: map[string]bool{},
 		locations:    locations,
 		workloads:    map[string][]workloadinterface.IMetadata{},
 		indexOffsets: map[string]int{},
@@ -313,23 +315,44 @@ func (l *terraformModuleLoad) run(dirs []string) error {
 			}
 		}
 		if !progress {
-			// Modules that only call each other: scan the first on its own.
-			if err := l.renderRoot(next[0], false); err != nil {
+			// Modules that only call each other: scan one on its own. It is
+			// taken from a loop that nothing outside the loop can still call,
+			// so a module the loop calls isn't scanned on its own first.
+			i := l.loopFallback(next)
+			if err := l.renderRoot(next[i], false); err != nil {
 				return err
 			}
-			next = next[1:]
+			next = slices.Delete(next, i, i+1)
 		}
 		pending = next
 	}
 	return nil
 }
 
-// callersDone reports whether every directory that calls dir, directly or
-// through other modules, has been rendered or tried. A direct caller being
-// done is not enough: it can be rendered again later through another caller
-// that is still pending, and that render may call dir.
-func (l *terraformModuleLoad) callersDone(dir string) bool {
-	seen := map[string]bool{dir: true}
+// loopFallback returns the index of the first directory in pending whose
+// callers that aren't done are all in a loop with it, so no caller outside
+// that loop can still render it.
+func (l *terraformModuleLoad) loopFallback(pending []string) int {
+	for i, dir := range pending {
+		clean := filepath.Clean(dir)
+		inLoop := true
+		for caller := range l.transitiveCallers(clean) {
+			if !l.done[caller] && !l.transitiveCallers(caller)[clean] {
+				inLoop = false
+				break
+			}
+		}
+		if inLoop {
+			return i
+		}
+	}
+	return 0
+}
+
+// transitiveCallers returns the directories that call dir, directly or
+// through other modules.
+func (l *terraformModuleLoad) transitiveCallers(dir string) map[string]bool {
+	seen := map[string]bool{}
 	queue := slices.Clone(l.callers[dir])
 	for len(queue) > 0 {
 		caller := queue[0]
@@ -338,10 +361,20 @@ func (l *terraformModuleLoad) callersDone(dir string) bool {
 			continue
 		}
 		seen[caller] = true
-		if !l.done[caller] {
+		queue = append(queue, l.callers[caller]...)
+	}
+	return seen
+}
+
+// callersDone reports whether every directory that calls dir, directly or
+// through other modules, has been rendered or tried. A direct caller being
+// done is not enough: it can be rendered again later through another caller
+// that is still pending, and that render may call dir.
+func (l *terraformModuleLoad) callersDone(dir string) bool {
+	for caller := range l.transitiveCallers(dir) {
+		if caller != dir && !l.done[caller] {
 			return false
 		}
-		queue = append(queue, l.callers[caller]...)
 	}
 	return true
 }
@@ -404,6 +437,7 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 			l.skips = append(l.skips, terraformUnresolvedResourcesSkip(dir, resources))
 		}
 	}
+	l.scannedAlone[filepath.Clean(dir)] = true
 	l.addWorkloads(wls)
 	l.renderModuleCalls(td.moduleCalls, []string{filepath.Clean(dir)})
 	return nil
@@ -429,6 +463,12 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 		}
 		if slices.Contains(stack, call.dir) {
 			logger.L().Ctx(l.ctx).Warning("Skipping Terraform module call that calls a module already being rendered", helpers.String("module", call.name), helpers.String("path", call.dir))
+			continue
+		}
+		if l.scannedAlone[call.dir] {
+			// Only a loop of module calls reaches a module after it was
+			// rendered on its own; rendering it again would scan it twice.
+			logger.L().Ctx(l.ctx).Warning("Skipping Terraform module call to a module already scanned on its own", helpers.String("module", call.name), helpers.String("path", call.dir))
 			continue
 		}
 		if len(stack) > maxTerraformModuleDepth || l.calls >= maxTerraformModuleCalls {
