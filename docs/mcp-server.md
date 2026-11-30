@@ -759,12 +759,14 @@ The scan is scoped to one control, so it may not collect every workload kind. Th
 - `status` is `complete` only when `validating_source`, `mutating_source` and `workloads_complete` are all complete; otherwise it is `incomplete`. A `complete` status does not mean every verdict is definite.
 - `validating_source` and `mutating_source` say whether each kind of configuration could be read (`available`, `complete`, `error`, `error_kind` of `unsupported`, `forbidden` or `other`, and any `decode_errors`). When one is unavailable, no result mentions that kind, which says nothing about whether such webhooks exist. The other kind's results are still returned.
 - `workloads_complete` is `false` when the scan did not list every analyzable workload kind across the whole cluster. A workload missing from `workloads` may exist.
-- `namespace_labels_known` is `false` for a workload whose namespace labels were not collected; a `namespaceSelector` on such a namespace is `Indeterminate`, not evaluated against empty labels.
+- `namespace_labels_known` is `false` for a workload whose namespace labels were not collected. They are read from `Namespace` objects in the scan, and the control-scoped scan this tool runs does not collect them, so expect `false` on every workload. A `namespaceSelector` is then decided only where the namespace name is enough: Kubernetes sets `kubernetes.io/metadata.name` on every namespace, so a selector on that label alone is still evaluated. A selector that needs any other label is never matched against empty labels. It rejects the request if a requirement on the name already fails; otherwise it stays undecided and reports `NamespaceLabelsUnknown`, unless another filter rejects the request.
 - `skipped` counts collected resources that were not analyzed, by kind and reason.
 - `configuration_issues` lists malformed parts of webhook configurations.
 - `truncated` is `true` when `workloads` was cut to `limit`; `total_workloads` is the full count.
 
 If the scan finishes without an analysis (for example the webhook configurations could not be collected at all), the tool returns an `ANALYSIS_UNAVAILABLE` error rather than an empty result. Scan failures use the same error codes as the other scan tools.
+
+`ANALYSIS_UNAVAILABLE` is not returned when only one kind of configuration can't be read. If, say, the caller may list `ValidatingWebhookConfiguration` but not `MutatingWebhookConfiguration`, the tool returns a normal `incomplete` result: `mutating_source` has `available: false` and `error_kind: forbidden`, and the validating results are still there.
 
 **Example Response:**
 ```json
@@ -788,7 +790,7 @@ If the scan finishes without an analysis (for example the webhook configurations
       "kind": "Deployment",
       "namespace": "prod",
       "name": "web",
-      "namespace_labels_known": true,
+      "namespace_labels_known": false,
       "results": [
         {"type": "Validating", "configuration": "policy-webhook", "webhook": "validate.example.com", "verdict": "Matched", "reasons": []}
       ]
