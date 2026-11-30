@@ -790,7 +790,7 @@ If the scan finishes without an analysis (for example the webhook configurations
       "kind": "Deployment",
       "namespace": "prod",
       "name": "web",
-      "namespace_labels_known": true,
+      "namespace_labels_known": false,
       "results": [
         {"type": "Validating", "configuration": "policy-webhook", "webhook": "validate.example.com", "verdict": "Matched", "reasons": []}
       ]
