@@ -1,8 +1,11 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -50,6 +53,42 @@ func EnforceBaseline(ctx context.Context, results *resultshandling.ResultsHandle
 	failing = append(failing, cs.Incomparable...)
 
 	return len(diff.FilterBySeverity(failing, scanInfo.BaselineSeverityThreshold)), nil
+}
+
+func enforceImageBaseline(results *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, allImagesScanned bool, w io.Writer) error {
+	if scanInfo.Baseline == "" {
+		return nil
+	}
+	if !allImagesScanned {
+		return errors.New("baseline comparison skipped: not every image was scanned, so its vulnerabilities would be reported as resolved")
+	}
+
+	var head bytes.Buffer
+	if err := printerv2.WriteImageScanJSON(&head, results.ImageScanData); err != nil {
+		return fmt.Errorf("preparing image scan results for baseline comparison: %w", err)
+	}
+
+	cs, err := diff.ComputeVulnerabilitiesAgainstJSON(scanInfo.Baseline, head.Bytes())
+	if err != nil {
+		return fmt.Errorf("comparing against baseline %q: %w", scanInfo.Baseline, err)
+	}
+
+	fmt.Fprintln(w, "\nBaseline vulnerability drift:")
+	if err := diff.PrintVulnerabilityPretty(w, cs); err != nil {
+		return fmt.Errorf("writing baseline vulnerability drift: %w", err)
+	}
+
+	if !scanInfo.BaselineFailOnNew {
+		return nil
+	}
+	if count := diff.NewVulnerabilitiesAtOrAbove(cs, scanInfo.BaselineSeverityThreshold); count > 0 {
+		threshold := scanInfo.BaselineSeverityThreshold
+		if threshold == "" {
+			threshold = "all"
+		}
+		return fmt.Errorf("baseline drift: found %d new vulnerability(ies) at or above baseline severity threshold %q", count, threshold)
+	}
+	return nil
 }
 
 // printBaselineChangeSet prints a plain summary of the baseline diff to

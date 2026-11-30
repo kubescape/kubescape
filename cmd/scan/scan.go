@@ -683,7 +683,10 @@ func validateBaselineFlags(cmd *cobra.Command, scanInfo *cautils.ScanInfo) error
 	if cmd != nil && cmd.Name() == "image" {
 		return nil
 	}
+	return validateBaselineInputs(cmd, scanInfo)
+}
 
+func validateBaselineInputs(cmd *cobra.Command, scanInfo *cautils.ScanInfo) error {
 	if commandFlagChanged(cmd, "baseline") && strings.TrimSpace(scanInfo.Baseline) == "" {
 		return fmt.Errorf("--baseline cannot be empty")
 	}

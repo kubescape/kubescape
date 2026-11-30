@@ -91,7 +91,7 @@ func (jp *JsonPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.O
 	if hasReport {
 		err = printConfigurationsScanning(opaSessionObj, imageScanData, jp)
 	} else if len(imageScanData) > 0 {
-		err = printImageScanning(imageScanData, jp)
+		err = WriteImageScanJSON(jp.writer, imageScanData)
 	}
 
 	if err != nil {
@@ -103,17 +103,17 @@ func (jp *JsonPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.O
 	return nil
 }
 
-// printImageScanning keeps grype's bare document shape for a single image and
+// WriteImageScanJSON keeps grype's bare document shape for a single image and
 // wraps several in an array, as the CycloneDX and SPDX printers already do.
-func printImageScanning(imageScanData []cautils.ImageScanData, jp *JsonPrinter) error {
+func WriteImageScanJSON(w io.Writer, imageScanData []cautils.ImageScanData) error {
 	if len(imageScanData) == 0 {
 		return fmt.Errorf("no data provided for JSON output")
 	}
-	if jp == nil || jp.writer == nil {
+	if w == nil {
 		return fmt.Errorf("failed to write json results: output writer is nil")
 	}
 	if len(imageScanData) == 1 {
-		return presentImageScan(imageScanData[0], jp.writer)
+		return presentImageScan(imageScanData[0], w)
 	}
 
 	documents := make([]json.RawMessage, 0, len(imageScanData))
@@ -129,7 +129,7 @@ func printImageScanning(imageScanData []cautils.ImageScanData, jp *JsonPrinter) 
 	if err != nil {
 		return fmt.Errorf("failed to marshal multi-image json output: %w", err)
 	}
-	_, err = jp.writer.Write(append(encoded, '\n'))
+	_, err = w.Write(append(encoded, '\n'))
 	return err
 }
 

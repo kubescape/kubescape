@@ -652,30 +652,51 @@ func TestGetScanCommand_BaselineFlagValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("scan image preserves dedicated error messages", func(t *testing.T) {
+	t.Run("scan image validates baseline flags before scanning", func(t *testing.T) {
+		dir := t.TempDir()
+		imageReport := filepath.Join(dir, "image.json")
+		require.NoError(t, os.WriteFile(imageReport, []byte(`{"matches":[]}`), 0600))
+		postureReport := filepath.Join(dir, "posture.json")
+		require.NoError(t, os.WriteFile(postureReport, []byte(`{"summaryDetails":{}}`), 0600))
+
 		tests := []struct {
 			name      string
 			args      []string
 			wantError string
 		}{
 			{
-				name:      "scan image rejects --baseline",
-				args:      []string{"image", "nginx:latest", "--baseline=base.json"},
-				wantError: "--baseline is not supported for image scans",
+				name:      "missing baseline report",
+				args:      []string{"image", "nginx:latest", "--baseline=" + filepath.Join(dir, "missing.json")},
+				wantError: "is not a readable image scan report",
 			},
 			{
-				name:      "scan image rejects --baseline-fail-on-new",
+				name:      "posture baseline report",
+				args:      []string{"image", "nginx:latest", "--baseline=" + postureReport},
+				wantError: "is a posture report",
+			},
+			{
+				name:      "empty baseline",
+				args:      []string{"image", "nginx:latest", "--baseline="},
+				wantError: "--baseline cannot be empty",
+			},
+			{
+				name:      "fail-on-new without baseline",
 				args:      []string{"image", "nginx:latest", "--baseline-fail-on-new"},
-				wantError: "--baseline-fail-on-new is not supported for image scans",
+				wantError: "--baseline-fail-on-new requires --baseline",
 			},
 			{
-				name:      "scan image rejects --baseline-severity-threshold",
+				name:      "severity threshold without baseline",
 				args:      []string{"image", "nginx:latest", "--baseline-severity-threshold=high"},
-				wantError: "--baseline-severity-threshold is not supported for image scans",
+				wantError: "--baseline-severity-threshold requires --baseline",
 			},
 			{
-				name:      "scan image rejects --baseline-granularity",
-				args:      []string{"image", "nginx:latest", "--baseline-granularity=control"},
+				name:      "unknown severity threshold",
+				args:      []string{"image", "nginx:latest", "--baseline=" + imageReport, "--baseline-severity-threshold=urgent"},
+				wantError: shared.ErrUnknownSeverity.Error(),
+			},
+			{
+				name:      "granularity",
+				args:      []string{"image", "nginx:latest", "--baseline=" + imageReport, "--baseline-granularity=control"},
 				wantError: "--baseline-granularity is not supported for image scans",
 			},
 		}

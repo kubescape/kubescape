@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/meta"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
+	resultsdiff "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
 	"github.com/spf13/cobra"
 )
 
@@ -37,6 +38,9 @@ var (
 
   # Scan the linux/amd64 variant from a multi-architecture image index
   %[1]s scan image "nginx" --platform linux/amd64
+
+  # Fail only on High or Critical vulnerabilities that are new since a saved report
+  %[1]s scan image "app:pr-42" --baseline app-main.json --baseline-fail-on-new --baseline-severity-threshold high
 
 `, cautils.ExecName())
 )
@@ -85,17 +89,8 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			if scanInfo.ControlsVersion != "" || commandFlagChanged(cmd, "controls-version") {
 				return fmt.Errorf("--controls-version is not supported for image scans: an image scan evaluates vulnerabilities, not posture controls")
 			}
-			if scanInfo.Baseline != "" || commandFlagChanged(cmd, "baseline") {
-				return fmt.Errorf("--baseline is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)")
-			}
-			if scanInfo.BaselineFailOnNew || commandFlagChanged(cmd, "baseline-fail-on-new") {
-				return fmt.Errorf("--baseline-fail-on-new is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)")
-			}
-			if scanInfo.BaselineSeverityThreshold != "" || commandFlagChanged(cmd, "baseline-severity-threshold") {
-				return fmt.Errorf("--baseline-severity-threshold is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)")
-			}
 			if (scanInfo.BaselineGranularity != "" && scanInfo.BaselineGranularity != "evidence") || commandFlagChanged(cmd, "baseline-granularity") {
-				return fmt.Errorf("--baseline-granularity is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)")
+				return fmt.Errorf("--baseline-granularity is not supported for image scans: an image baseline is compared by vulnerability, package and package type")
 			}
 			if scanInfo.ComplianceThreshold != 0 || commandFlagChanged(cmd, "compliance-threshold") {
 				return fmt.Errorf("--compliance-threshold is not supported for image scans: an image scan evaluates vulnerabilities, not posture compliance scores (use --severity-threshold instead)")
@@ -205,6 +200,12 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			if err := shared.ValidateImageScanAnonymization(scanInfo); err != nil {
 				return err
 			}
+			if err := validateBaselineInputs(cmd, scanInfo); err != nil {
+				return err
+			}
+			if err := validateImageBaselineReport(scanInfo.Baseline); err != nil {
+				return err
+			}
 			if err := shared.ValidateImageScanInfo(scanInfo); err != nil {
 				return err
 			}
@@ -294,4 +295,18 @@ func localArchiveReference(image string) string {
 		return image
 	}
 	return "docker-archive:" + image
+}
+
+func validateImageBaselineReport(path string) error {
+	if path == "" {
+		return nil
+	}
+	switch resultsdiff.ReportKindOf(path) {
+	case resultsdiff.VulnerabilityReport:
+		return nil
+	case resultsdiff.PostureReport:
+		return fmt.Errorf("--baseline %q is a posture report: an image scan is compared against a report from %q", path, cautils.ExecName()+" scan image --format json")
+	default:
+		return fmt.Errorf("--baseline %q is not a readable image scan report: create one with %q", path, cautils.ExecName()+" scan image --format json")
+	}
 }
