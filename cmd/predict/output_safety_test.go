@@ -189,6 +189,11 @@ func TestPSSExplicitInputIsProtectedRegardlessOfExtension(t *testing.T) {
 			require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
 			cwd, err := os.Getwd()
 			require.NoError(t, err)
+			// Resolve symlinks: the kernel walks ".." from the real directory,
+			// so a path relative to a symlinked working directory would point
+			// elsewhere.
+			cwd, err = filepath.EvalSymlinks(cwd)
+			require.NoError(t, err)
 			relative, err := filepath.Rel(cwd, input)
 			require.NoError(t, err)
 			// The extension filter only applies to directory entries. An
