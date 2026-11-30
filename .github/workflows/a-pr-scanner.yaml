@@ -114,6 +114,9 @@ jobs:
       - name: Test Windows policy getter
         run: go test -v -count=1 ./core/cautils/getter
 
+      - name: Test Windows Terraform module source case
+        run: go test -v -count=1 ./core/cautils -run '^TestTerraformModuleCallWithSourceInOtherCase$'
+
       - name: Test Windows fixhandler locks
         run: go test -v -count=1 ./core/pkg/fixhandler -run '^TestWindowsLock_'
 
