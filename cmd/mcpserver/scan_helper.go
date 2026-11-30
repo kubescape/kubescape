@@ -1,12 +1,15 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -16,6 +19,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/policyhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
@@ -84,14 +88,16 @@ type scanRequest struct {
 	workspaceDir string
 
 	// Optional CLI filter fields
-	includeKinds       string
-	excludeKinds       string
-	labelSelector      string
-	excludeControls    []string
-	minSeverity        string
-	maxSeverity        string
-	excludedNamespaces string
-	limit              int
+	includeKinds          string
+	excludeKinds          string
+	labelSelector         string
+	excludeControls       []string
+	minSeverity           string
+	maxSeverity           string
+	excludedNamespaces    string
+	limit                 int
+	honorInlineExceptions bool
+	exceptionsPath        string
 }
 
 func runControlScan(ctx context.Context, ksServer *KubescapeMcpserver, namespace string, controlIDs []string, label string, filters ...scanFilterArgs) ([]byte, error) {
@@ -151,6 +157,17 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	if atg, ok := policyGetter.(getter.IAttackTracksGetter); ok {
 		getters.AttackTracksGetter = atg
 	}
+	if req.exceptionsPath != "" {
+		// Read and parse the requested exceptions file upfront through the
+		// workspace root (when configured) so symlink escapes and malformed
+		// JSON fail immediately instead of silently degrading.
+		// Matches CLI --exceptions semantics (loads only the given file).
+		fileGetter, err := ksServer.loadExceptionsFile(req.exceptionsPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		getters.ExceptionsGetter = fileGetter
+	}
 	if req.customGetters != nil {
 		getters = *req.customGetters
 	}
@@ -163,6 +180,13 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	scanData, err := policyHandler.CollectPolicies(scanCtx, req.policyIdentifiers, scanInfo, &getters)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to collect %s policies: %w", req.label, err)
+	}
+	if req.exceptionsPath != "" && scanData != nil {
+		for _, deg := range scanData.ScanCoverage.PolicyDegradations {
+			if deg.Component == "exceptions" {
+				return nil, nil, fmt.Errorf("failed to load exceptions file %q: %s", req.exceptionsPath, deg.Reason)
+			}
+		}
 	}
 
 	if rsrcHandler == nil {
@@ -178,6 +202,7 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	}
 	deps := resources.NewRegoDependenciesData(k8sConfig, "")
 	opap := opaprocessor.NewOPAProcessor(scanData, deps, "", scanInfo.ExcludedNamespaces, scanInfo.IncludeNamespaces, false, nil)
+	opap.HonorInlineExceptions = req.honorInlineExceptions
 	if req.wantComplianceScore {
 		opap.ControlTimeout = scanInfo.ScanTimeout / 4
 	}
@@ -188,6 +213,41 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	}
 
 	return scanData, processErr, nil
+}
+
+type staticExceptionsGetter struct {
+	exceptions []armotypes.PostureExceptionPolicy
+}
+
+func (g *staticExceptionsGetter) GetExceptions(_ context.Context, _ string) ([]armotypes.PostureExceptionPolicy, error) {
+	return slices.Clone(g.exceptions), nil
+}
+
+func (ksServer *KubescapeMcpserver) loadExceptionsFile(path string) (getter.IExceptionsGetter, error) {
+	var data []byte
+	var err error
+	if ksServer.workspaceDir != "" {
+		root, cleanup, openErr := ksServer.openWorkspaceRoot()
+		if openErr != nil {
+			return nil, fmt.Errorf("failed to open workspace root for exceptions file %q: %w", path, openErr)
+		}
+		defer cleanup()
+		data, err = readFileUnderRoot(root, path, maxManifestBytes)
+	} else {
+		data, err = getter.ReadPolicyFile(path)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read exceptions file %q: %w", path, err)
+	}
+	text, err := textencoding.DecodeUTF16(data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode exceptions file %q: %w", path, err)
+	}
+	var parsed []armotypes.PostureExceptionPolicy
+	if err := json.Unmarshal(bytes.TrimPrefix(text, []byte("\xef\xbb\xbf")), &parsed); err != nil {
+		return nil, fmt.Errorf("failed to parse exceptions file %q: %w", path, err)
+	}
+	return &staticExceptionsGetter{exceptions: parsed}, nil
 }
 
 func runScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequest) ([]byte, error) {
@@ -307,7 +367,7 @@ func buildScanInfo(req scanRequest) *cautils.ScanInfo {
 	if namespace == "*" {
 		namespace = ""
 	}
-	return &cautils.ScanInfo{
+	scanInfo := &cautils.ScanInfo{
 		ScanAll:            false,
 		IncludeNamespaces:  namespace,
 		ExcludedNamespaces: req.excludedNamespaces,
@@ -320,7 +380,10 @@ func buildScanInfo(req scanRequest) *cautils.ScanInfo {
 		ExcludeKinds:       req.excludeKinds,
 		LabelSelector:      req.labelSelector,
 		ExcludeControls:    req.excludeControls,
+		UseExceptions:      req.exceptionsPath,
 	}
+	scanInfo.HonorInlineExceptions.SetBool(req.honorInlineExceptions)
+	return scanInfo
 }
 
 func resourceMaxSeverityRank(summary *reportsummary.SummaryDetails, result *resourcesresults.Result) int {

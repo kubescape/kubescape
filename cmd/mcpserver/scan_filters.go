@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"fmt"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 
@@ -17,18 +18,20 @@ const (
 )
 
 type scanFilterArgs struct {
-	includeKinds       string
-	excludeKinds       string
-	labelSelector      string
-	excludeControls    []string
-	minSeverity        string
-	maxSeverity        string
-	excludedNamespaces string
-	limit              int
+	includeKinds          string
+	excludeKinds          string
+	labelSelector         string
+	excludeControls       []string
+	minSeverity           string
+	maxSeverity           string
+	excludedNamespaces    string
+	limit                 int
+	honorInlineExceptions bool
+	exceptions            string
 }
 
 func (f scanFilterArgs) keySuffix() string {
-	parts := make([]string, 0, 7)
+	parts := make([]string, 0, 9)
 	if f.minSeverity != "" {
 		parts = append(parts, "minSev="+url.QueryEscape(f.minSeverity))
 	}
@@ -52,6 +55,12 @@ func (f scanFilterArgs) keySuffix() string {
 		sort.Strings(sortedControls)
 		parts = append(parts, "excludeControls="+url.QueryEscape(strings.Join(sortedControls, ",")))
 	}
+	if f.honorInlineExceptions {
+		parts = append(parts, "honorInline=true")
+	}
+	if f.exceptions != "" {
+		parts = append(parts, "exceptions="+url.QueryEscape(f.exceptions))
+	}
 	if len(parts) == 0 {
 		return ""
 	}
@@ -67,6 +76,8 @@ func (f scanFilterArgs) applyToRequest(req *scanRequest) {
 	req.maxSeverity = f.maxSeverity
 	req.excludedNamespaces = f.excludedNamespaces
 	req.limit = f.limit
+	req.honorInlineExceptions = f.honorInlineExceptions
+	req.exceptionsPath = f.exceptions
 }
 
 func withOptionalExcludeControlsProperty(desc string) mcp.ToolOption {
@@ -85,8 +96,19 @@ func withOptionalExcludeControlsProperty(desc string) mcp.ToolOption {
 	}
 }
 
-func scanFilterOptions() []mcp.ToolOption {
+func commonExceptionOptions() []mcp.ToolOption {
 	return []mcp.ToolOption{
+		mcp.WithBoolean("honor_inline_exceptions",
+			mcp.Description("Honor kubescape.io/skip-* annotations on resources as inline exception policies (optional, default false)"),
+		),
+		mcp.WithString("exceptions",
+			mcp.Description("Path to a Kubescape exceptions JSON file to apply during the scan (optional)"),
+		),
+	}
+}
+
+func scanFilterOptions() []mcp.ToolOption {
+	opts := []mcp.ToolOption{
 		mcp.WithString("min_severity",
 			mcp.Description("Minimum control severity to include in the scan results: Critical, High, Medium, Low (optional, case-insensitive)"),
 		),
@@ -110,10 +132,11 @@ func scanFilterOptions() []mcp.ToolOption {
 			mcp.Description("Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100)"),
 		),
 	}
+	return append(opts, commonExceptionOptions()...)
 }
 
 func iacScanFilterOptions() []mcp.ToolOption {
-	return []mcp.ToolOption{
+	opts := []mcp.ToolOption{
 		mcp.WithString("min_severity",
 			mcp.Description("Minimum control severity to include in the scan results: Critical, High, Medium, Low (optional, case-insensitive)"),
 		),
@@ -131,10 +154,11 @@ func iacScanFilterOptions() []mcp.ToolOption {
 			mcp.Description("Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100)"),
 		),
 	}
+	return append(opts, commonExceptionOptions()...)
 }
 
 func workloadScanFilterOptions() []mcp.ToolOption {
-	return []mcp.ToolOption{
+	opts := []mcp.ToolOption{
 		mcp.WithString("min_severity",
 			mcp.Description("Minimum control severity to include in the scan results: Critical, High, Medium, Low (optional, case-insensitive)"),
 		),
@@ -146,6 +170,7 @@ func workloadScanFilterOptions() []mcp.ToolOption {
 			mcp.Description("Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100)"),
 		),
 	}
+	return append(opts, commonExceptionOptions()...)
 }
 
 func parseSeverityValue(arguments map[string]any, argName string) (string, *mcp.CallToolResult) {
@@ -275,7 +300,44 @@ func parseScanFilterArgs(arguments map[string]any, activeNamespace string) (scan
 	}
 	filters.limit = limit
 
+	honorInline, toolErr := mcpBoolArg(arguments, "honor_inline_exceptions")
+	if toolErr != nil {
+		return filters, toolErr
+	}
+	filters.honorInlineExceptions = honorInline
+
+	exceptionsPath, toolErr := mcpStringArg(arguments, "exceptions")
+	if toolErr != nil {
+		return filters, toolErr
+	}
+	filters.exceptions = exceptionsPath
+
 	return filters, nil
+}
+
+// resolveExceptionFilters validates and confines filters.exceptions to the
+// server's workspace root when --workspace is configured.
+func (ksServer *KubescapeMcpserver) resolveExceptionFilters(filters *scanFilterArgs) *mcp.CallToolResult {
+	if filters.exceptions == "" {
+		return nil
+	}
+	resolved, toolErr := ksServer.containToWorkspace("exceptions", filters.exceptions)
+	if toolErr != nil {
+		return toolErr
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return mcpToolError(ErrCodeInvalidArgument,
+			fmt.Sprintf("exceptions file %q is not accessible: %v", filters.exceptions, err),
+			map[string]any{"argument": "exceptions"})
+	}
+	if !info.Mode().IsRegular() {
+		return mcpToolError(ErrCodeInvalidArgument,
+			fmt.Sprintf("exceptions path %q must be a regular file", filters.exceptions),
+			map[string]any{"argument": "exceptions"})
+	}
+	filters.exceptions = resolved
+	return nil
 }
 
 // unsetControlList reports whether an optional control-ID list argument was sent
@@ -292,6 +354,28 @@ func unsetControlList(raw any) bool {
 		return len(v) == 0
 	}
 	return false
+}
+
+func (ksServer *KubescapeMcpserver) parseScanFilters(arguments map[string]any, activeNamespace string) (scanFilterArgs, *mcp.CallToolResult) {
+	filters, toolErr := parseScanFilterArgs(arguments, activeNamespace)
+	if toolErr != nil {
+		return filters, toolErr
+	}
+	if toolErr := ksServer.resolveExceptionFilters(&filters); toolErr != nil {
+		return scanFilterArgs{}, toolErr
+	}
+	return filters, nil
+}
+
+func (ksServer *KubescapeMcpserver) parseLocalIaCFilters(arguments map[string]any) (scanFilterArgs, *mcp.CallToolResult) {
+	filters, toolErr := parseLocalIaCFilterArgs(arguments)
+	if toolErr != nil {
+		return filters, toolErr
+	}
+	if toolErr := ksServer.resolveExceptionFilters(&filters); toolErr != nil {
+		return scanFilterArgs{}, toolErr
+	}
+	return filters, nil
 }
 
 func parseLocalIaCFilterArgs(arguments map[string]any) (scanFilterArgs, *mcp.CallToolResult) {
