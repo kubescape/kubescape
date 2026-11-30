@@ -3,6 +3,7 @@ package getter
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -168,6 +169,163 @@ func TestMergedExceptionsGetter_IncludesClusterExceptions(t *testing.T) {
 
 	var unset *MergedExceptionsGetter
 	assert.False(t, unset.IncludesClusterExceptions())
+}
+
+func TestCoveredPostureScopesDeduplicatesAndPreservesOrder(t *testing.T) {
+	globalA := armotypes.PosturePolicy{FrameworkName: "global", ControlID: "C-0001"}
+	globalB := armotypes.PosturePolicy{FrameworkName: "global", ControlID: "C-0002"}
+	policyA := armotypes.PosturePolicy{FrameworkName: "cis", ControlID: "C-0003", RuleName: "rule-a"}
+	policyB := armotypes.PosturePolicy{FrameworkName: "cis", ControlID: "C-0004", RuleName: "rule-b"}
+	nginxResource := identifiers.PortalDesignator{DesignatorType: identifiers.DesignatorAttributes, Attributes: nginx("production")}
+	redisResource := identifiers.PortalDesignator{DesignatorType: identifiers.DesignatorAttributes, Attributes: redis("production")}
+
+	exceptions := []armotypes.PostureExceptionPolicy{
+		{PosturePolicies: []armotypes.PosturePolicy{globalA, globalB}},
+		{PosturePolicies: []armotypes.PosturePolicy{globalA}},
+		{Resources: []identifiers.PortalDesignator{nginxResource}, PosturePolicies: []armotypes.PosturePolicy{globalA, policyA, policyB, policyA}},
+		{Resources: []identifiers.PortalDesignator{nginxResource}, PosturePolicies: []armotypes.PosturePolicy{policyB}},
+		{Resources: []identifiers.PortalDesignator{redisResource}, PosturePolicies: []armotypes.PosturePolicy{policyA}},
+	}
+
+	covered, global := coveredPostureScopes(exceptions)
+
+	assert.Equal(t, []armotypes.PosturePolicy{globalA, globalB}, global)
+	assert.Equal(t, []armotypes.PosturePolicy{globalA, policyA, policyB}, covered[designatorDedupKey(nginxResource)])
+	assert.Equal(t, []armotypes.PosturePolicy{policyA}, covered[designatorDedupKey(redisResource)])
+	assert.Len(t, covered, 2)
+}
+
+func TestCoveredPostureScopesEmptyAndMissingScopes(t *testing.T) {
+	covered, global := coveredPostureScopes(nil)
+	assert.NotNil(t, covered)
+	assert.Empty(t, covered)
+	assert.Nil(t, global)
+
+	nilResourcesPolicy := armotypes.PosturePolicy{ControlID: "C-0001"}
+	emptyResourcesPolicy := armotypes.PosturePolicy{ControlID: "C-0002"}
+	resource := identifiers.PortalDesignator{DesignatorType: identifiers.DesignatorAttributes, Attributes: nginx("production")}
+	covered, global = coveredPostureScopes([]armotypes.PostureExceptionPolicy{
+		{PosturePolicies: []armotypes.PosturePolicy{nilResourcesPolicy}},
+		{Resources: []identifiers.PortalDesignator{}, PosturePolicies: []armotypes.PosturePolicy{emptyResourcesPolicy}},
+		{Resources: []identifiers.PortalDesignator{resource}, PosturePolicies: []armotypes.PosturePolicy{{}}},
+	})
+	assert.Empty(t, covered, "a resource with no eligible policy should not create a scope")
+	assert.Equal(t, []armotypes.PosturePolicy{nilResourcesPolicy, emptyResourcesPolicy}, global, "nil and empty resource slices both use the global scope")
+}
+
+var coveredPostureScopesBenchmarkSink struct {
+	covered map[string][]armotypes.PosturePolicy
+	global  []armotypes.PosturePolicy
+}
+
+func TestCoveredPostureScopesMatchesLinearBaseline(t *testing.T) {
+	for _, input := range coveredPostureScopesBenchmarkInputs() {
+		t.Run(input.name, func(t *testing.T) {
+			wantCovered, wantGlobal := coveredPostureScopesLinear(input.exceptions)
+			gotCovered, gotGlobal := coveredPostureScopes(input.exceptions)
+			assert.Equal(t, wantCovered, gotCovered)
+			assert.Equal(t, wantGlobal, gotGlobal)
+		})
+	}
+}
+
+func BenchmarkCoveredPostureScopes(b *testing.B) {
+	for _, input := range coveredPostureScopesBenchmarkInputs() {
+		input := input
+		b.Run(input.name, func(b *testing.B) {
+			b.Run("linear", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					coveredPostureScopesBenchmarkSink.covered, coveredPostureScopesBenchmarkSink.global = coveredPostureScopesLinear(input.exceptions)
+				}
+			})
+			b.Run("map", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					coveredPostureScopesBenchmarkSink.covered, coveredPostureScopesBenchmarkSink.global = coveredPostureScopes(input.exceptions)
+				}
+			})
+		})
+	}
+}
+
+type coveredPostureScopesBenchmarkInput struct {
+	name       string
+	exceptions []armotypes.PostureExceptionPolicy
+}
+
+func coveredPostureScopesBenchmarkInputs() []coveredPostureScopesBenchmarkInput {
+	policies := make([]armotypes.PosturePolicy, 512)
+	for i := range policies {
+		policies[i] = armotypes.PosturePolicy{
+			FrameworkName: fmt.Sprintf("framework-%02d", i%8),
+			ControlID:     fmt.Sprintf("C-%04d", i),
+			RuleName:      fmt.Sprintf("rule-%04d", i),
+			SeverityScore: i,
+		}
+	}
+	makeResource := func(index int) identifiers.PortalDesignator {
+		return identifiers.PortalDesignator{
+			DesignatorType: identifiers.DesignatorAttributes,
+			Attributes: map[string]string{
+				identifiers.AttributeNamespace: fmt.Sprintf("namespace-%02d", index),
+				identifiers.AttributeKind:      "Deployment",
+				identifiers.AttributeName:      fmt.Sprintf("workload-%02d", index),
+			},
+		}
+	}
+	makeException := func(resource identifiers.PortalDesignator, count int) armotypes.PostureExceptionPolicy {
+		return armotypes.PostureExceptionPolicy{
+			Resources:       []identifiers.PortalDesignator{resource},
+			PosturePolicies: append([]armotypes.PosturePolicy(nil), policies[:count]...),
+		}
+	}
+
+	repeated := make([]armotypes.PostureExceptionPolicy, 0, 64)
+	for i := 0; i < 64; i++ {
+		repeated = append(repeated, makeException(makeResource(0), 64))
+	}
+	distinct := []armotypes.PostureExceptionPolicy{makeException(makeResource(0), len(policies))}
+	multiDesignator := make([]armotypes.PostureExceptionPolicy, 0, 256)
+	for designator := 0; designator < 32; designator++ {
+		for repetition := 0; repetition < 8; repetition++ {
+			multiDesignator = append(multiDesignator, makeException(makeResource(designator), 128))
+		}
+	}
+	return []coveredPostureScopesBenchmarkInput{
+		{name: "repeated_policies_one_designator", exceptions: repeated},
+		{name: "distinct_policies_one_designator", exceptions: distinct},
+		{name: "repeated_policies_many_designators", exceptions: multiDesignator},
+	}
+}
+
+// coveredPostureScopesLinear preserves the pre-optimization algorithm as a
+// benchmark baseline so both implementations run over identical input values.
+func coveredPostureScopesLinear(exceptions []armotypes.PostureExceptionPolicy) (covered map[string][]armotypes.PosturePolicy, global []armotypes.PosturePolicy) {
+	covered = make(map[string][]armotypes.PosturePolicy, len(exceptions))
+	for _, exception := range exceptions {
+		if exception.ObjectSelector != nil || exception.ExpirationDate != nil {
+			continue
+		}
+		for _, policy := range exception.PosturePolicies {
+			if policy.ControlID == "" {
+				continue
+			}
+			if len(exception.Resources) == 0 {
+				if !slices.Contains(global, policy) {
+					global = append(global, policy)
+				}
+				continue
+			}
+			for _, resource := range exception.Resources {
+				key := designatorDedupKey(resource)
+				if !slices.Contains(covered[key], policy) {
+					covered[key] = append(covered[key], policy)
+				}
+			}
+		}
+	}
+	return covered, global
 }
 
 func TestMergedExceptionsGetter_Deduplication(t *testing.T) {
