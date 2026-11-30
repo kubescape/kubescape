@@ -43,18 +43,51 @@ func (e YAMLTreeEditor) ApplyFixes(ctx context.Context, source string, fixes []R
 }
 
 func (YAMLTreeEditor) apply(ctx context.Context, source, expression string, fixes []ResourceFixInfo) (string, error) {
+	return PrepareYAML(source).apply(ctx, expression, fixes)
+}
+
+// PreparedYAML is a YAML source with its documents decoded once, so that many
+// expressions can be applied to the same source without decoding it again.
+// Apply edits a copy of the source and never changes the decoded documents, so
+// one PreparedYAML can serve many expressions. It is not safe for concurrent use.
+type PreparedYAML struct {
+	source     string
+	docs       []yaml.Node
+	docsErr    error
+	targets    []manifestDocument
+	targetsErr error
+	targetsSet bool
+}
+
+// PrepareYAML decodes source for later calls to Apply.
+func PrepareYAML(source string) *PreparedYAML {
+	docs, err := decodeDocumentRoots(source)
+	return &PreparedYAML{source: source, docs: docs, docsErr: err}
+}
+
+// Apply is YAMLTreeEditor.Apply on the prepared source.
+func (p *PreparedYAML) Apply(ctx context.Context, expression string) (string, error) {
+	return p.apply(ctx, expression, nil)
+}
+
+func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []ResourceFixInfo) (string, error) {
+	source := p.source
 	ops, err := parseYAMLOperations(expression)
 	if err != nil {
 		return "", err
 	}
-	docs, err := decodeDocumentRoots(source)
-	if err != nil {
-		return "", err
+	if p.docsErr != nil {
+		return "", p.docsErr
 	}
+	docs := p.docs
 	if len(ops) == 0 {
 		return source, nil
 	}
-	targets, err := yamlWorkloadDocuments(docs)
+	if !p.targetsSet {
+		p.targets, p.targetsErr = yamlWorkloadDocuments(docs)
+		p.targetsSet = true
+	}
+	targets, err := p.targets, p.targetsErr
 	if err != nil {
 		return "", err
 	}
