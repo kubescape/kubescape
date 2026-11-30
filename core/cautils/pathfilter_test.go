@@ -1,6 +1,7 @@
 package cautils
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -11,6 +12,8 @@ import (
 	giturl "github.com/kubescape/go-git-url"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
 
 func TestPathFilterExcluded(t *testing.T) {
@@ -330,6 +333,38 @@ func TestNewScanPathFilterIgnoreFileWithBOM(t *testing.T) {
 			assert.True(t, filter.Excluded(filepath.Join(root, "a.yaml"), false))
 			assert.False(t, filter.Excluded(filepath.Join(root, "c.yaml"), false))
 		})
+	}
+}
+
+func TestLoadIgnoreFilePatternsUTF16(t *testing.T) {
+	encode := func(t *testing.T, content string, bigEndian bool) []byte {
+		t.Helper()
+		endianness := unicode.LittleEndian
+		if bigEndian {
+			endianness = unicode.BigEndian
+		}
+		var buf bytes.Buffer
+		writer := transform.NewWriter(&buf, unicode.UTF16(endianness, unicode.UseBOM).NewEncoder())
+		_, err := writer.Write([]byte(content))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		return buf.Bytes()
+	}
+
+	for _, bigEndian := range []bool{false, true} {
+		root := t.TempDir()
+		content := encode(t, "secrets/\n*.tmp\n", bigEndian)
+		require.NotEmpty(t, content)
+		require.NoError(t, os.WriteFile(filepath.Join(root, IgnoreFileName), content, 0o600))
+
+		filter, err := NewScanPathFilter(root, nil, true)
+		require.NoError(t, err)
+		require.NotNil(t, filter)
+
+		assert.Equal(t, []string{"secrets/", "*.tmp"}, filter.Patterns())
+		assert.True(t, filter.Excluded(filepath.Join(root, "secrets", "token.yaml"), false))
+		assert.True(t, filter.Excluded(filepath.Join(root, "build.tmp"), false))
+		assert.False(t, filter.Excluded(filepath.Join(root, "deploy.yaml"), false))
 	}
 }
 

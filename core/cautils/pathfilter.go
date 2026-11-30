@@ -12,6 +12,8 @@ import (
 	"syscall"
 
 	"github.com/bmatcuk/doublestar/v4"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
 
 // IgnoreFileName is the optional file, read from the scan root, listing paths to
@@ -225,9 +227,10 @@ func LoadIgnoreFilePatterns(root string) ([]string, error) {
 		return nil, fmt.Errorf("failed to read %s: %w", path, err)
 	}
 
-	// Editors such as Windows Notepad may prefix the file with a UTF-8 byte order mark,
-	// which would otherwise become part of the first pattern.
-	content = bytes.TrimPrefix(content, []byte("\xef\xbb\xbf"))
+	content, err = decodeIgnoreFile(content)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode %s: %w", path, err)
+	}
 
 	var patterns []string
 	scanner := bufio.NewScanner(bytes.NewReader(content))
@@ -239,6 +242,23 @@ func LoadIgnoreFilePatterns(root string) ([]string, error) {
 	}
 
 	return patterns, nil
+}
+
+// decodeIgnoreFile normalises the encodings editors commonly write on Windows.
+// A UTF-8 BOM is dropped, and a UTF-16 file carrying a BOM is decoded to UTF-8
+// so that its patterns do not keep the NUL bytes of the original encoding.
+func decodeIgnoreFile(content []byte) ([]byte, error) {
+	if bytes.HasPrefix(content, []byte("\xef\xbb\xbf")) {
+		return content[len("\xef\xbb\xbf"):], nil
+	}
+	if bytes.HasPrefix(content, []byte("\xff\xfe")) || bytes.HasPrefix(content, []byte("\xfe\xff")) {
+		decoded, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder(), content)
+		if err != nil {
+			return nil, err
+		}
+		return decoded, nil
+	}
+	return content, nil
 }
 
 // Excluded reports whether path is kept out of the scan. Paths outside the filter root
