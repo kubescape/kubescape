@@ -1265,9 +1265,12 @@ func LoadResourcesFromFiles(ctx context.Context, input, rootPath string, rendere
 // files whose symlink targets resolve outside the workspace are skipped while preserving
 // processing for contained files.
 func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
-	// skip the plain-YAML glob for a kustomize directory; the kustomize render handles it
+	// skip the plain-YAML glob for a kustomize directory; the kustomize render handles it.
+	// Still walk directories so unreadable subfolders are reported in skippedManifests.
 	if isKustomizeDirectory(input) {
-		return nil, nil, nil
+		_, errs := listDirs(input, filter)
+		dirSkips, _ := unreadableDirectorySkips(errs)
+		return nil, dirSkips, nil
 	}
 
 	var workspaceDir string

@@ -162,6 +162,36 @@ func assertUnreadableDirectorySkip(t *testing.T, skips []SkippedManifest, dir st
 	assert.NotContains(t, skips[0].Reason, filepath.Base(dir), "the reason must not repeat the path, it is hidden separately under --hide")
 }
 
+func TestLoadResourcesFromFilesKustomizeDirectoryReportsUnreadableSubfolder(t *testing.T) {
+	dir := t.TempDir()
+	writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - pod.yaml\n")
+	writeManifestFixture(t, dir, "pod.yaml", validPodManifest)
+	unreadable := filepath.Join(dir, "cache")
+	makeUnreadableDir(t, unreadable)
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+
+	require.NoError(t, err)
+	assert.Empty(t, workloads, "plain-YAML loader skips files inside a Kustomize directory")
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestLoadResourcesFromFilesKustomizeDirectoryRespectsPathFilterForUnreadableSubfolder(t *testing.T) {
+	dir := t.TempDir()
+	writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - pod.yaml\n")
+	writeManifestFixture(t, dir, "pod.yaml", validPodManifest)
+	unreadable := filepath.Join(dir, "cache")
+	makeUnreadableDir(t, unreadable)
+
+	filter, err := NewPathFilter(dir, []string{"cache/"})
+	require.NoError(t, err)
+
+	_, skips, err := LoadResourcesFromFilesFiltered(context.Background(), dir, dir, nil, filter)
+
+	require.NoError(t, err)
+	assert.Empty(t, skips, "excluded unreadable subfolder should not be reported as skipped")
+}
+
 func TestLoadResourcesFromFilesKeepsFilesAfterDirectoryReadError(t *testing.T) {
 	dir := t.TempDir()
 	before := writeManifestFixture(t, dir, "a-valid.yaml", validPodManifest)

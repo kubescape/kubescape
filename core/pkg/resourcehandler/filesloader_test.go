@@ -1112,6 +1112,29 @@ func TestGetResourcesFromPathReportsUnreadableFolder(t *testing.T) {
 	assert.Contains(t, skips[0].Reason, cautils.ErrUnreadableDirectory.Error())
 }
 
+func TestGetResourcesFromPathKustomizeDirectoryReportsUnreadableSubfolder(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "kustomization.yaml"), []byte("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - pod.yaml\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: kust-pod\nspec:\n  containers:\n    - name: app\n      image: nginx:1.27.0\n"), 0o600))
+	unreadable := filepath.Join(dir, "cache")
+	require.NoError(t, os.Mkdir(unreadable, 0o700))
+	require.NoError(t, os.Chmod(unreadable, 0))
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
+	if _, err := os.ReadDir(unreadable); err == nil {
+		t.Skip("filesystem permissions are not enforced for the test user")
+	}
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1, "Kustomize pod must still be scanned")
+	assert.Equal(t, "kust-pod", workloads[0].GetName())
+	require.Len(t, skips, 1, "unreadable subfolder must be reported in skippedManifests")
+	assert.Equal(t, unreadable, skips[0].Path)
+	assert.Contains(t, skips[0].Reason, cautils.ErrUnreadableDirectory.Error())
+	assert.NotContains(t, skips[0].Reason, filepath.Base(unreadable))
+}
+
 func TestGetResourcesFromPathLoadsTerraformOnlyDirectory(t *testing.T) {
 	dir := t.TempDir()
 	path := writeTerraformFixture(t, dir, terraformPodFixture)
