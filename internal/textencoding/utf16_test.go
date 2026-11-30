@@ -47,3 +47,30 @@ func TestDecodeUTF16Invalid(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeBOM(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		in   []byte
+		want []byte
+	}{
+		{name: "UTF-8 byte order mark", in: []byte("\xef\xbb\xbf{\"a\":1}"), want: []byte(`{"a":1}`)},
+		{name: "UTF-16LE", in: []byte{0xFF, 0xFE, '{', 0, '}', 0}, want: []byte("{}")},
+		{name: "UTF-16BE", in: []byte{0xFE, 0xFF, 0, '{', 0, '}'}, want: []byte("{}")},
+		{name: "plain UTF-8", in: []byte(`{"a":"é"}`), want: []byte(`{"a":"é"}`)},
+		{name: "only the leading UTF-8 mark is dropped", in: []byte("\xef\xbb\xbf\xef\xbb\xbfa"), want: []byte("\xef\xbb\xbfa")},
+		{name: "UTF-8 mark only", in: []byte("\xef\xbb\xbf"), want: []byte{}},
+		{name: "empty", in: nil, want: nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DecodeBOM(tt.in)
+			require.NoError(t, err)
+			assert.Equal(t, string(tt.want), string(got))
+		})
+	}
+}
+
+func TestDecodeBOMInvalidUTF16(t *testing.T) {
+	_, err := DecodeBOM([]byte{0xFF, 0xFE, '{', 0, '}'})
+	assert.ErrorIs(t, err, ErrInvalidUTF16)
+}

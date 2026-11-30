@@ -26,6 +26,7 @@ import (
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -92,6 +93,12 @@ func readReportFile(path string) ([]byte, error) {
 	if len(data) > maxReportSize {
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", errReportTooLarge, path, int64(maxReportSize))
 	}
+	// A report saved from Windows PowerShell 5.1 can carry a UTF-8 or UTF-16
+	// byte order mark, which encoding/json rejects at the first byte.
+	data, err = textencoding.DecodeBOM(data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read report file %q: %w", path, err)
+	}
 	return data, nil
 }
 
@@ -116,8 +123,7 @@ func NewFixHandlerWithRoot(fixInfo *metav1.FixInfo, root *os.Root) (*FixHandler,
 	if err = json.Unmarshal(byteValue, &reportObj); err != nil {
 		// Heuristic: if the file looks like YAML rather than JSON, give the
 		// user a clearer message than the raw json decoder error.
-		trimmed := strings.TrimPrefix(string(byteValue), "\ufeff")
-		trimmed = strings.TrimLeft(trimmed, " \t\r\n")
+		trimmed := strings.TrimLeft(string(byteValue), " \t\r\n")
 		if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
 			return nil, fmt.Errorf("%q does not look like a kubescape JSON scan report. Run `kubescape scan --format json --output <file>` first and pass that file to `kubescape fix`", fixInfo.ReportFile)
 		}
