@@ -61,14 +61,22 @@ is_same_namespace(role, rolebinding) if {
 # role being written. An entry narrowed with resourceNames still lets the
 # subject put any rule into each role it names, so if the subject, or a
 # workload it controls, is bound to that role, it can grant itself anything.
-# resourceNames is matched literally, so "" names no role and "*" is not a
-# wildcard. An entry narrowed to those two alone is treated as naming none, as
-# the other rules here do.
+# resourceNames is matched literally, so "*" is not a wildcard and an entry
+# narrowed to it alone is treated as naming none, as the other rules here do.
+# A create is authorized with an empty request name, so "" matches the role
+# being created: with create among the verbs, the subject can escalate the
+# role it creates and still grant itself anything.
 names_a_role(rule) if count(resource_names(rule)) == 0
 
 names_a_role(rule) if {
 	some name in resource_names(rule)
 	not name in {"", "*"}
+}
+
+names_a_role(rule) if {
+	some name in resource_names(rule)
+	name == ""
+	"create" in rule.verbs
 }
 
 # A manifest meant for "kubectl apply -n" may leave out the namespace, and the
