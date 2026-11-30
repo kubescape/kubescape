@@ -625,3 +625,212 @@ func TestPatch_NilParametersReturnsError(t *testing.T) {
 	assert.EqualError(t, err, "uninitialized patch parameters")
 	assert.False(t, patched)
 }
+
+func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
+	t.Run("new file created with 0600 permissions", func(t *testing.T) {
+		outputPath := filepath.Join(t.TempDir(), "nested", "out.tar")
+		entry, pipeR, err := buildPatchExport("oci", outputPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		assert.Nil(t, pipeR)
+		require.NotNil(t, entry.Output)
+
+		w, err := entry.Output(nil)
+		require.NoError(t, err)
+		_, err = io.WriteString(w, "oci-tar-bytes")
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+
+		info, err := os.Lstat(outputPath)
+		require.NoError(t, err)
+		if runtime.GOOS != "windows" {
+			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "OCI export file must be owner-only 0600")
+		}
+	})
+
+	t.Run("pre-existing regular file is tightened and truncated", func(t *testing.T) {
+		outputPath := filepath.Join(t.TempDir(), "existing.tar")
+		require.NoError(t, os.WriteFile(outputPath, []byte("stale-content"), 0o600))
+		if runtime.GOOS != "windows" {
+			// #nosec G302 -- test fixture intentionally sets 0644 to verify permission tightening
+			require.NoError(t, os.Chmod(outputPath, 0o644))
+		}
+
+		entry, _, err := buildPatchExport("oci", outputPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, err := entry.Output(nil)
+		require.NoError(t, err)
+		_, err = io.WriteString(w, "new")
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+
+		info, err := os.Lstat(outputPath)
+		require.NoError(t, err)
+		if runtime.GOOS != "windows" {
+			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "existing OCI export file must be tightened to 0600")
+		}
+
+		data, err := os.ReadFile(outputPath)
+		require.NoError(t, err)
+		assert.Equal(t, "new", string(data))
+	})
+
+	t.Run("rejects live symlink without modifying target", func(t *testing.T) {
+		dir := t.TempDir()
+		sentinel := filepath.Join(dir, "sentinel.txt")
+		require.NoError(t, os.WriteFile(sentinel, []byte("preserve-me"), 0o600))
+
+		linkPath := filepath.Join(dir, "out.tar")
+		if err := os.Symlink(sentinel, linkPath); err != nil {
+			if isSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation not permitted on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
+
+		entry, _, err := buildPatchExport("oci", linkPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, err := entry.Output(nil)
+		if w != nil {
+			_ = w.Close()
+		}
+		require.Error(t, err)
+
+		got, readErr := os.ReadFile(sentinel)
+		require.NoError(t, readErr)
+		assert.Equal(t, "preserve-me", string(got), "symlink target must remain untouched")
+	})
+
+	t.Run("rejects dangling symlink without creating target", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "should-not-exist.txt")
+		linkPath := filepath.Join(dir, "dangling.tar")
+		if err := os.Symlink(target, linkPath); err != nil {
+			if isSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation not permitted on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
+
+		entry, _, err := buildPatchExport("oci", linkPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, err := entry.Output(nil)
+		if w != nil {
+			_ = w.Close()
+		}
+		require.Error(t, err)
+
+		_, statErr := os.Lstat(target)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist), "dangling symlink target must not be created")
+	})
+
+	t.Run("openExistingOCIExportNoFollow rejects symlink directly", func(t *testing.T) {
+		dir := t.TempDir()
+		sentinel := filepath.Join(dir, "sentinel.txt")
+		require.NoError(t, os.WriteFile(sentinel, []byte("preserve-me"), 0o600))
+
+		linkPath := filepath.Join(dir, "out.tar")
+		if err := os.Symlink(sentinel, linkPath); err != nil {
+			if isSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation not permitted on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
+
+		f, err := openExistingOCIExportNoFollow(linkPath)
+		if f != nil {
+			_ = f.Close()
+		}
+		require.Error(t, err)
+
+		got, readErr := os.ReadFile(sentinel)
+		require.NoError(t, readErr)
+		assert.Equal(t, "preserve-me", string(got), "symlink target must remain untouched")
+	})
+
+	t.Run("rejects directory path", func(t *testing.T) {
+		dirPath := t.TempDir()
+		entry, _, err := buildPatchExport("oci", dirPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, err := entry.Output(nil)
+		if w != nil {
+			_ = w.Close()
+		}
+		require.Error(t, err)
+	})
+
+	t.Run("rejects transient symlink swap between pre-open Lstat and open", func(t *testing.T) {
+		dir := t.TempDir()
+		exportPath := filepath.Join(dir, "out.tar")
+		savedPath := filepath.Join(dir, "saved.tar")
+		require.NoError(t, os.WriteFile(exportPath, []byte("keep-original"), 0o600))
+		if runtime.GOOS != "windows" {
+			// #nosec G302 -- test fixture intentionally sets 0644 to verify preservation
+			require.NoError(t, os.Chmod(exportPath, 0o644))
+		}
+
+		var renameErr, symlinkErr error
+		origHook := beforeExistingOCIExportOpen
+		beforeExistingOCIExportOpen = func(p string) {
+			if p == exportPath {
+				renameErr = os.Rename(exportPath, savedPath)
+				if renameErr == nil {
+					symlinkErr = os.Symlink(savedPath, exportPath)
+				}
+			}
+		}
+		t.Cleanup(func() { beforeExistingOCIExportOpen = origHook })
+
+		entry, _, err := buildPatchExport("oci", exportPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, openErr := entry.Output(nil)
+		if w != nil {
+			_ = w.Close()
+		}
+		require.NoError(t, renameErr)
+		if symlinkErr != nil && isSymlinkPrivilegeError(symlinkErr) {
+			t.Skipf("symlink creation not permitted on this host: %v", symlinkErr)
+		}
+		require.NoError(t, symlinkErr)
+		require.Error(t, openErr)
+
+		got, readErr := os.ReadFile(savedPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep-original", string(got), "renamed target file must not be truncated via swapped symlink")
+
+		if runtime.GOOS != "windows" {
+			info, statErr := os.Lstat(savedPath)
+			require.NoError(t, statErr)
+			assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(), "renamed target permissions must remain untouched")
+		}
+	})
+
+	t.Run("rejects transient regular-file replacement between pre-open inspection and open", func(t *testing.T) {
+		dir := t.TempDir()
+		exportPath := filepath.Join(dir, "out.tar")
+		replacementPath := filepath.Join(dir, "replacement.tar")
+		require.NoError(t, os.WriteFile(exportPath, []byte("original-content"), 0o600))
+		require.NoError(t, os.WriteFile(replacementPath, []byte("replacement-content"), 0o600))
+
+		var replaceErr error
+		origHook := beforeExistingOCIExportOpen
+		beforeExistingOCIExportOpen = func(p string) {
+			if p == exportPath {
+				replaceErr = os.Rename(replacementPath, exportPath)
+			}
+		}
+		t.Cleanup(func() { beforeExistingOCIExportOpen = origHook })
+
+		entry, _, err := buildPatchExport("oci", exportPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, openErr := entry.Output(nil)
+		if w != nil {
+			_ = w.Close()
+		}
+		require.NoError(t, replaceErr)
+		require.Error(t, openErr)
+
+		got, readErr := os.ReadFile(exportPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, "replacement-content", string(got), "replaced target file must not be truncated")
+	})
+}

@@ -512,12 +512,7 @@ func buildPatchExport(outputMode, outputPath, patchedImageName string) (client.E
 				"name": patchedImageName,
 			},
 			Output: func(_ map[string]string) (io.WriteCloser, error) {
-				if dir := filepath.Dir(outputPath); dir != "." {
-					if err := os.MkdirAll(dir, 0o750); err != nil {
-						return nil, fmt.Errorf("failed to create parent directory for output-path %q: %w", outputPath, err)
-					}
-				}
-				return os.Create(filepath.Clean(outputPath))
+				return openOCIExportFile(outputPath)
 			},
 		}, nil, nil
 	case "local":
@@ -545,6 +540,67 @@ func buildPatchExport(outputMode, outputPath, patchedImageName string) (client.E
 			},
 		}, pipeR, nil
 	}
+}
+
+const ociExportFilePerm = os.FileMode(0o600)
+
+// beforeExistingOCIExportOpen is an internal test seam invoked between pre-open
+// Lstat validation and openExistingOCIExportNoFollow so tests can reproduce a
+// concurrent symlink swap on the final path component.
+var beforeExistingOCIExportOpen = func(string) {}
+
+// openOCIExportFile opens clean(outputPath) for writing an OCI tarball with
+// owner-only permissions (0600 on Unix / protected owner-only DACL on Windows),
+// refusing symbolic links and non-regular files.
+func openOCIExportFile(outputPath string) (*os.File, error) {
+	cleanPath := filepath.Clean(outputPath)
+	if dir := filepath.Dir(cleanPath); dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, fmt.Errorf("failed to create parent directory for output-path %q: %w", outputPath, err)
+		}
+	}
+
+	target, exists, err := captureOCIExportTarget(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if !exists {
+		f, openErr := openNewOCIExportFile(cleanPath)
+		if openErr == nil {
+			return f, nil
+		}
+		if !errors.Is(openErr, os.ErrExist) {
+			return nil, openErr
+		}
+		target, exists, err = captureOCIExportTarget(cleanPath)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, fmt.Errorf("inspect existing OCI export path %q: %w", cleanPath, os.ErrNotExist)
+		}
+	}
+
+	beforeExistingOCIExportOpen(cleanPath)
+
+	f, err := openExistingOCIExportNoFollow(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyOpenedOCIExportTarget(f, cleanPath, target); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if chmodErr := restrictOCIExportFile(f); chmodErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("restrict OCI export file permissions: %w", chmodErr)
+	}
+	if truncErr := f.Truncate(0); truncErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("truncate OCI export file %q: %w", cleanPath, truncErr)
+	}
+	return f, nil
 }
 
 // dockerLoad streams an OCI tarball from r into `docker load`. Used for the
