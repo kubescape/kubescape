@@ -134,7 +134,7 @@ spec:
     kind: ControlConfiguration
   validations:
   - expression: |
-      variables.containers.all(container, !has(container.securityContext) || !has(container.securityContext.capabilities) || !has(container.securityContext.capabilities.add) || (container.securityContext.capabilities.add.all(capability, capability.upperAscii() != 'ALL') && params.settings.insecureCapabilities.all(insecureCapability, container.securityContext.capabilities.add.all(capability, capability.upperAscii() != insecureCapability.upperAscii()))) )
+      variables.containers.all(container, !has(container.securityContext) || !has(container.securityContext.capabilities) || !has(container.securityContext.capabilities.add) || (container.securityContext.capabilities.add.all(capability, capability.upperAscii() != 'ALL') && params.settings.insecureCapabilities.all(insecureCapability, container.securityContext.capabilities.add.all(capability, capability.upperAscii() != insecureCapability.upperAscii() && capability.upperAscii() != 'CAP_' + insecureCapability.upperAscii()))) )
     messageExpression: |
       object.kind + '/' + object.metadata.name + ' has a container with an insecure capability. (see more at https://kubescape.io/docs/controls/c-0046/)'
   variables:
@@ -186,6 +186,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/ephemeralcontainers
     - apiGroups:
       - apps
       apiVersions:
@@ -210,29 +211,24 @@ spec:
       - cronjobs
   validations:
   - expression: |
-      object.kind != 'Pod' || object.spec.containers.all(container, !(has(container.securityContext)) || (
+      variables.containers.all(container, !(has(container.securityContext)) || (
 
         (!(has(container.securityContext.privileged)) || container.securityContext.privileged != true) &&
         (!(has(container.securityContext.capabilities)) || !(has(container.securityContext.capabilities.add)) ||
-        container.securityContext.capabilities.add.all(cap, cap.upperAscii() != 'SYS_ADMIN' && cap.upperAscii() != 'ALL')))
+        container.securityContext.capabilities.add.all(cap, cap.upperAscii() != 'SYS_ADMIN' && cap.upperAscii() != 'CAP_SYS_ADMIN' && cap.upperAscii() != 'ALL')))
       )
-    message: Pod has one or more privileged container.(see more at https://kubescape.io/docs/controls/c-0057/)
+    messageExpression: |
+      object.kind + '/' + object.metadata.name + ' has one or more privileged container.(see more at https://kubescape.io/docs/controls/c-0057/)'
+  variables:
   - expression: |
-      ['Deployment','ReplicaSet','DaemonSet','StatefulSet', 'Job'].all(kind, object.kind != kind) || object.spec.template.spec.containers.all(container, !(has(container.securityContext)) || (
-
-        (!(has(container.securityContext.privileged)) || container.securityContext.privileged != true) &&
-        (!(has(container.securityContext.capabilities)) || !(has(container.securityContext.capabilities.add)) ||
-        container.securityContext.capabilities.add.all(cap, cap.upperAscii() != 'SYS_ADMIN' && cap.upperAscii() != 'ALL')))
-      )
-    message: Workloads has one or more privileged container.(see more at https://kubescape.io/docs/controls/c-0057/)
-  - expression: |
-      object.kind != 'CronJob' || object.spec.jobTemplate.spec.template.spec.containers.all(container, !(has(container.securityContext)) || (
-
-        (!(has(container.securityContext.privileged)) || container.securityContext.privileged != true) &&
-        (!(has(container.securityContext.capabilities)) || !(has(container.securityContext.capabilities.add)) ||
-        container.securityContext.capabilities.add.all(cap, cap.upperAscii() != 'SYS_ADMIN' && cap.upperAscii() != 'ALL')))
-      )
-    message: CronJob has one or more privileged container.(see more at https://kubescape.io/docs/controls/c-0057/)
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : []) + (has(object.spec.template.spec.ephemeralContainers) ? object.spec.template.spec.ephemeralContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
+            : []
+    name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -255,6 +251,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/ephemeralcontainers
     - apiGroups:
       - apps
       apiVersions:
@@ -284,22 +281,25 @@ spec:
   - expression: |
       variables.containers.all(container, params.settings.untrustedRegistries.all(registry, !(
 
-        ((registry in ['docker.io', 'docker.io/', 'index.docker.io', 'index.docker.io/', 'registry-1.docker.io', 'registry-1.docker.io/']) &&
+        ((registry.lowerAscii() in ['docker.io', 'docker.io/', 'index.docker.io', 'index.docker.io/', 'registry-1.docker.io', 'registry-1.docker.io/']) &&
           (!container.image.contains('/') ||
             (!container.image.split('/')[0].contains('.') &&
              !container.image.split('/')[0].contains(':') &&
-             container.image.split('/')[0] != 'localhost') ||
-            container.image.split('/')[0] in ['docker.io', 'index.docker.io', 'registry-1.docker.io'])) ||
-        container.image.startsWith(registry.endsWith('/') ? registry : registry + '/')
+             container.image.split('/')[0].lowerAscii() != 'localhost') ||
+            container.image.split('/')[0].lowerAscii() in ['docker.io', 'index.docker.io', 'registry-1.docker.io'])) ||
+        container.image.lowerAscii().startsWith(registry.lowerAscii().endsWith('/') ? registry.lowerAscii() : registry.lowerAscii() + '/')
       )))
     messageExpression: object.kind + "/" + object.metadata.name + " uses an image
       from a forbidden registry! (see more at https://kubescape.io/docs/controls/c-0001/)"
   variables:
   - expression: |
-      object.kind == 'Pod' ? object.spec.containers
-      : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'] ? object.spec.template.spec.containers
-      : object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec.containers
-      : []
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : []) + (has(object.spec.template.spec.ephemeralContainers) ? object.spec.template.spec.ephemeralContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
+            : []
     name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -323,6 +323,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/resize
     - apiGroups:
       - apps
       apiVersions:
@@ -361,10 +362,13 @@ spec:
       at https://kubescape.io/docs/controls/c-0004/)"
   variables:
   - expression: |
-      object.kind == 'Pod' ? object.spec.containers
-      : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'] ? object.spec.template.spec.containers
-      : object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec.containers
-      : []
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : [])
+            : []
     name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -388,6 +392,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/resize
     - apiGroups:
       - apps
       apiVersions:
@@ -415,17 +420,19 @@ spec:
     kind: ControlConfiguration
   validations:
   - expression: |
-      object.kind != 'Pod' || object.spec.containers.all(container, has(container.resources) && has(container.resources.limits) && has(container.resources.limits.memory) && has(container.resources.limits.cpu))
-    message: Pods contains container/s with memory limit and/or cpu limit not set!
-      (see more at https://kubescape.io/docs/controls/c-0009/)
+      variables.containers.all(container, has(container.resources) && has(container.resources.limits) && has(container.resources.limits.memory) && has(container.resources.limits.cpu))
+    messageExpression: object.kind + "/" + object.metadata.name + " contains container/s
+      with memory limit and/or cpu limit not set! (see more at https://kubescape.io/docs/controls/c-0009/)"
+  variables:
   - expression: |
-      ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'].all(kind, object.kind != kind) || object.spec.template.spec.containers.all(container, has(container.resources) && has(container.resources.limits) && has(container.resources.limits.memory) && has(container.resources.limits.cpu))
-    message: Workloads contains container/s with memory limit and/or cpu limit not
-      set! (see more at https://kubescape.io/docs/controls/c-0009/)
-  - expression: |
-      object.kind != 'CronJob' || object.spec.jobTemplate.spec.template.spec.containers.all(container, has(container.resources) && has(container.resources.limits) && has(container.resources.limits.memory) && has(container.resources.limits.cpu))
-    message: CronJob contains container/s with memory limit and/or cpu limit not set!
-      (see more at https://kubescape.io/docs/controls/c-0009/)
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : [])
+            : []
+    name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -448,6 +455,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/ephemeralcontainers
     - apiGroups:
       - apps
       apiVersions:
@@ -504,7 +512,7 @@ spec:
 
         (
           !params.settings.sensitiveKeyNames.exists(sensitiveKey, key.lowerAscii().contains(sensitiveKey)) &&
-          !params.settings.sensitiveValues.exists(sensitiveVal, key.lowerAscii().matches(sensitiveVal))
+          !params.settings.sensitiveValues.exists(sensitiveVal, variables.configMapData[key].matches(sensitiveVal))
         ) ||
         variables.configMapData[key] == "" ||
         variables.configMapData[key] in params.settings.sensitiveValuesAllowed ||
@@ -514,10 +522,13 @@ spec:
       information in its data! (see more at https://kubescape.io/docs/controls/c-0012/)"
   variables:
   - expression: |
-      object.kind == 'Pod' ? object.spec.containers
-      : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'] ? object.spec.template.spec.containers
-      : object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec.containers
-      : []
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : []) + (has(object.spec.template.spec.ephemeralContainers) ? object.spec.template.spec.ephemeralContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
+            : []
     name: containers
   - expression: |
       object.kind == 'ConfigMap' ?
@@ -550,6 +561,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/ephemeralcontainers
     - apiGroups:
       - apps
       apiVersions:
@@ -577,6 +589,7 @@ spec:
       variables.containers.all(container,
 
         (
+          variables.podSpec.?os.?name.orValue('') == 'windows' ||
           has(container.securityContext) &&
           has(container.securityContext.allowPrivilegeEscalation) &&
           container.securityContext.allowPrivilegeEscalation == false
@@ -622,15 +635,27 @@ spec:
       which have the capability to run as root! (see more at https://kubescape.io/docs/controls/c-0013/)"
   variables:
   - expression: |
-      object.kind == 'Pod' ? object.spec.containers
-      : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'] ? object.spec.template.spec.containers
-      : object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec.containers
-      : []
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : []) + (has(object.spec.template.spec.ephemeralContainers) ? object.spec.template.spec.ephemeralContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
+            : []
     name: containers
   - expression: |
-      object.kind == 'Pod' ? object.spec.securityContext
-      : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'] ? object.spec.template.spec.securityContext
-      : object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec.securityContext
+      object.kind == 'Pod'
+        ? object.spec
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec
+            : {}
+    name: podSpec
+  - expression: |
+      object.kind == 'Pod' ? object.spec.?securityContext.orValue({})
+      : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'] ? object.spec.template.spec.?securityContext.orValue({})
+      : object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec.?securityContext.orValue({})
       : {}
     name: podSecurityContext
 ---
@@ -680,7 +705,7 @@ spec:
       - cronjobs
   validations:
   - expression: |
-      variables.containers.all(container,
+      variables.podSpec.?os.?name.orValue('') == 'windows' || variables.containers.all(container,
 
         has(container.securityContext) &&
         has(container.securityContext.allowPrivilegeEscalation) &&
@@ -698,6 +723,15 @@ spec:
             ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
             : []
     name: containers
+  - expression: |
+      object.kind == 'Pod'
+        ? object.spec
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec
+            : {}
+    name: podSpec
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -720,6 +754,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/ephemeralcontainers
     - apiGroups:
       - apps
       apiVersions:
@@ -743,22 +778,30 @@ spec:
       - jobs
       - cronjobs
   validations:
-  - expression: object.kind != 'Pod' || object.spec.containers.all(container, has(container.securityContext)
-      && has(container.securityContext.readOnlyRootFilesystem) &&  container.securityContext.readOnlyRootFilesystem
-      == true)
-    message: Pods having containers with mutable filesystem not allowed! (see more
-      at https://kubescape.io/docs/controls/c-0017/)
-  - expression: '[''Deployment'',''ReplicaSet'',''DaemonSet'',''StatefulSet'',''Job''].all(kind,
-      object.kind != kind) || object.spec.template.spec.containers.all(container,
-      has(container.securityContext) && has(container.securityContext.readOnlyRootFilesystem)
-      &&  container.securityContext.readOnlyRootFilesystem == true)'
-    message: Workloads having containers with mutable filesystem not allowed! (see
-      more at https://kubescape.io/docs/controls/c-0017/)
-  - expression: object.kind != 'CronJob' || object.spec.jobTemplate.spec.template.spec.containers.all(container,
+  - expression: variables.podSpec.?os.?name.orValue('') == 'windows' || variables.containers.all(container,
       has(container.securityContext) && has(container.securityContext.readOnlyRootFilesystem)
       &&  container.securityContext.readOnlyRootFilesystem == true)
-    message: CronJob having containers with mutable filesystem not allowed! (see more
-      at https://kubescape.io/docs/controls/c-0017/)
+    messageExpression: |
+      object.kind + '/' + object.metadata.name + ' has one or more containers with a mutable root filesystem! (see more at https://kubescape.io/docs/controls/c-0017/)'
+  variables:
+  - expression: |
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : []) + (has(object.spec.template.spec.ephemeralContainers) ? object.spec.template.spec.ephemeralContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
+            : []
+    name: containers
+  - expression: |
+      object.kind == 'Pod'
+        ? object.spec
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec
+            : {}
+    name: podSpec
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -1253,7 +1296,7 @@ spec:
       - cronjobs
   validations:
   - expression: |
-      object.kind != 'Service' || object.spec.ports.all(currentPort, currentPort.port != 22 && currentPort.port != 2222 && currentPort.targetPort != 22 && currentPort.targetPort != 2222)
+      object.kind != 'Service' || !has(object.spec.ports) || object.spec.ports.all(currentPort, currentPort.port != 22 && currentPort.port != 2222 && (!has(currentPort.targetPort) || (currentPort.targetPort != 22 && currentPort.targetPort != 2222)))
     message: Services with ssh server(Port 22 and 2222) are denied! (see more at https://kubescape.io/docs/controls/c-0042/)
   - expression: |
       object.kind != 'Pod' || object.spec.containers.all(container, !has(container.ports) || container.ports.all(port, (( !has(port.containerPort) || (
@@ -1336,16 +1379,32 @@ spec:
       - jobs
       - cronjobs
   validations:
-  - expression: object.kind != 'Pod' || !object.spec.containers.exists(container,
-      has(container.ports) && container.ports.exists(port, has(port.hostPort)))
-    message: One or more containers in the Pod has Host-port! (see more at https://kubescape.io/docs/controls/c-0044/)
-  - expression: '[''Deployment'',''ReplicaSet'',''DaemonSet'',''StatefulSet'',''Job''].all(kind,
-      object.kind != kind) || !object.spec.template.spec.containers.exists(container,
-      has(container.ports) && container.ports.exists(port, has(port.hostPort)))'
-    message: One or more containers in the Workload has Host-port! (see more at https://kubescape.io/docs/controls/c-0044/)
-  - expression: object.kind != 'CronJob' || !object.spec.jobTemplate.spec.template.spec.containers.exists(container,
-      has(container.ports) && container.ports.exists(port, has(port.hostPort)))
-    message: One or more containers in the CronJob has Host-port! (see more at https://kubescape.io/docs/controls/c-0044/)
+  - expression: |
+      !variables.containers.exists(container,
+
+        has(container.ports) &&
+        container.ports.exists(port,
+          (has(port.hostPort) && port.hostPort != 0) ||
+          (object.kind == 'Pod' &&
+           has(object.spec.hostNetwork) &&
+           object.spec.hostNetwork == true &&
+           has(port.containerPort) &&
+           port.containerPort != 0 &&
+           (!has(port.hostPort) || port.hostPort == 0))
+        )
+      )
+    messageExpression: |
+      object.kind + '/' + object.metadata.name + ' has one or more containers with a host port! (see more at https://kubescape.io/docs/controls/c-0044/)'
+  variables:
+  - expression: |
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : [])
+            : []
+    name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -1368,6 +1427,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/ephemeralcontainers
     - apiGroups:
       - apps
       apiVersions:
@@ -1392,7 +1452,7 @@ spec:
       - cronjobs
   validations:
   - expression: |
-      object.kind != 'Pod' || (!has(object.spec.volumes)) || object.spec.volumes.all(vol, !(has(vol.hostPath)) || object.spec.containers.all(container, !(has(container.volumeMounts)) || container.volumeMounts.all(
+      object.kind != 'Pod' || (!has(object.spec.volumes)) || object.spec.volumes.all(vol, !(has(vol.hostPath)) || variables.containers.all(container, !(has(container.volumeMounts)) || container.volumeMounts.all(
 
         containerVol, containerVol.name != vol.name ||
         (has(containerVol.readOnly) && containerVol.readOnly == true)
@@ -1400,7 +1460,7 @@ spec:
     message: One or more hostPath Volumes in the Pod has readOnly not set to false!
       (see more at https://kubescape.io/docs/controls/c-0045/)
   - expression: |
-      ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'].all(kind, object.kind != kind) || (!has(object.spec.template.spec.volumes)) || object.spec.template.spec.volumes.all(vol, !(has(vol.hostPath)) || object.spec.template.spec.containers.all(container, !(has(container.volumeMounts)) || container.volumeMounts.all(
+      ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'].all(kind, object.kind != kind) || (!has(object.spec.template.spec.volumes)) || object.spec.template.spec.volumes.all(vol, !(has(vol.hostPath)) || variables.containers.all(container, !(has(container.volumeMounts)) || container.volumeMounts.all(
 
         containerVol, containerVol.name != vol.name ||
         (has(containerVol.readOnly) && containerVol.readOnly == true)
@@ -1408,13 +1468,23 @@ spec:
     message: One or more hostPath Volumes in the Workload has readOnly not set to
       false! (see more at https://kubescape.io/docs/controls/c-0045/)
   - expression: |
-      object.kind != 'CronJob' || (!has(object.spec.jobTemplate.spec.template.spec.volumes)) || object.spec.jobTemplate.spec.template.spec.volumes.all(vol, !(has(vol.hostPath)) || object.spec.jobTemplate.spec.template.spec.containers.all(container, !(has(container.volumeMounts)) || container.volumeMounts.all(
+      object.kind != 'CronJob' || (!has(object.spec.jobTemplate.spec.template.spec.volumes)) || object.spec.jobTemplate.spec.template.spec.volumes.all(vol, !(has(vol.hostPath)) || variables.containers.all(container, !(has(container.volumeMounts)) || container.volumeMounts.all(
 
         containerVol, containerVol.name != vol.name ||
         (has(containerVol.readOnly) && containerVol.readOnly == true)
       )))
     message: One or more hostPath Volumes in the CronJob has readOnly not set to false!
       (see more at https://kubescape.io/docs/controls/c-0045/)
+  variables:
+  - expression: |
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : []) + (has(object.spec.template.spec.ephemeralContainers) ? object.spec.template.spec.ephemeralContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
+            : []
+    name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -1465,7 +1535,7 @@ spec:
     kind: ControlConfiguration
   validations:
   - expression: |
-      variables.containers.all(container, !has(container.securityContext) || !has(container.securityContext.capabilities) || !has(container.securityContext.capabilities.add) || (container.securityContext.capabilities.add.all(capability, capability.upperAscii() != 'ALL') && params.settings.insecureCapabilities.all(insecureCapability, container.securityContext.capabilities.add.all(capability, capability.upperAscii() != insecureCapability.upperAscii()))) )
+      variables.containers.all(container, !has(container.securityContext) || !has(container.securityContext.capabilities) || !has(container.securityContext.capabilities.add) || (container.securityContext.capabilities.add.all(capability, capability.upperAscii() != 'ALL') && params.settings.insecureCapabilities.all(insecureCapability, container.securityContext.capabilities.add.all(capability, capability.upperAscii() != insecureCapability.upperAscii() && capability.upperAscii() != 'CAP_' + insecureCapability.upperAscii()))) )
     messageExpression: |
       object.kind + '/' + object.metadata.name + ' has a container with an insecure capability. (see more at https://kubescape.io/docs/controls/c-0046/)'
   variables:
@@ -1555,6 +1625,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/resize
     - apiGroups:
       - apps
       apiVersions:
@@ -1582,17 +1653,20 @@ spec:
     kind: ControlConfiguration
   validations:
   - expression: |
-      object.kind != 'Pod' || object.spec.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.requests)) || !(has(container.resources.requests.cpu))) && quantity(string(params.settings.cpuRequestMin)).compareTo(quantity(string(container.resources.requests.cpu))) != 1 && quantity(string(params.settings.cpuRequestMax)).compareTo(quantity(string(container.resources.requests.cpu))) != -1) && (!(!(has(container.resources.limits)) || !(has(container.resources.limits.cpu))) && quantity(string(params.settings.cpuLimitMin)).compareTo(quantity(string(container.resources.limits.cpu))) != 1 && quantity(string(params.settings.cpuLimitMax)).compareTo(quantity(string(container.resources.limits.cpu))) != -1))
-    message: Pods contains container/s with cpu limit or request not set or they are
-      not in the specified range! (see more at https://kubescape.io/docs/controls/c-0050/)
+      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.requests)) || !(has(container.resources.requests.cpu))) && quantity(string(params.settings.cpuRequestMin)).compareTo(quantity(string(container.resources.requests.cpu))) != 1 && quantity(string(params.settings.cpuRequestMax)).compareTo(quantity(string(container.resources.requests.cpu))) != -1) && (!(!(has(container.resources.limits)) || !(has(container.resources.limits.cpu))) && quantity(string(params.settings.cpuLimitMin)).compareTo(quantity(string(container.resources.limits.cpu))) != 1 && quantity(string(params.settings.cpuLimitMax)).compareTo(quantity(string(container.resources.limits.cpu))) != -1))
+    messageExpression: object.kind + "/" + object.metadata.name + " contains container/s
+      with cpu limit or request not set or they are not in the specified range! (see
+      more at https://kubescape.io/docs/controls/c-0050/)"
+  variables:
   - expression: |
-      ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'].all(kind, object.kind != kind) || object.spec.template.spec.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.requests)) || !(has(container.resources.requests.cpu))) && quantity(string(params.settings.cpuRequestMin)).compareTo(quantity(string(container.resources.requests.cpu))) != 1 && quantity(string(params.settings.cpuRequestMax)).compareTo(quantity(string(container.resources.requests.cpu))) != -1) && (!(!(has(container.resources.limits)) || !(has(container.resources.limits.cpu))) && quantity(string(params.settings.cpuLimitMin)).compareTo(quantity(string(container.resources.limits.cpu))) != 1 && quantity(string(params.settings.cpuLimitMax)).compareTo(quantity(string(container.resources.limits.cpu))) != -1))
-    message: Workloads contains container/s with cpu limit or request not set or they
-      are not in the specified range! (see more at https://kubescape.io/docs/controls/c-0050/)
-  - expression: |
-      object.kind != 'CronJob' || object.spec.jobTemplate.spec.template.spec.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.requests)) || !(has(container.resources.requests.cpu))) && quantity(string(params.settings.cpuRequestMin)).compareTo(quantity(string(container.resources.requests.cpu))) != 1 && quantity(string(params.settings.cpuRequestMax)).compareTo(quantity(string(container.resources.requests.cpu))) != -1) && (!(!(has(container.resources.limits)) || !(has(container.resources.limits.cpu))) && quantity(string(params.settings.cpuLimitMin)).compareTo(quantity(string(container.resources.limits.cpu))) != 1 && quantity(string(params.settings.cpuLimitMax)).compareTo(quantity(string(container.resources.limits.cpu))) != -1))
-    message: CronJob contains container/s with cpu limit or request not set or they
-      are not in the specified range! (see more at https://kubescape.io/docs/controls/c-0050/)
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : [])
+            : []
+    name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -1615,6 +1689,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/ephemeralcontainers
     - apiGroups:
       - apps
       apiVersions:
@@ -1638,15 +1713,66 @@ spec:
       - jobs
       - cronjobs
   validations:
-  - expression: |
-      object.kind != 'Pod' || (has(object.metadata.annotations) && object.metadata.annotations.exists(annotation, annotation.startsWith("container.apparmor.security.beta.kubernetes.io"))) || (has(object.spec.securityContext) && (has(object.spec.securityContext.seccompProfile) || has(object.spec.securityContext.seLinuxOptions))) || object.spec.containers.all(container, has(container.securityContext) && (has(container.securityContext.seccompProfile) || has(container.securityContext.seLinuxOptions) || (has(container.securityContext.capabilities) && has(container.securityContext.capabilities.drop))))
+  - expression: object.kind != 'Pod' || variables.allContainersHardened
     message: Pods could have more security hardening! (see more at https://kubescape.io/docs/controls/c-0055/)
-  - expression: |
-      ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'].all(kind, object.kind != kind) || (has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations) && object.spec.template.metadata.annotations.exists(annotation, annotation.startsWith("container.apparmor.security.beta.kubernetes.io"))) || (has(object.spec.template.spec.securityContext) && (has(object.spec.template.spec.securityContext.seccompProfile) || has(object.spec.template.spec.securityContext.seLinuxOptions))) || object.spec.template.spec.containers.all(container, has(container.securityContext) && (has(container.securityContext.seccompProfile) || has(container.securityContext.seLinuxOptions) || (has(container.securityContext.capabilities) && has(container.securityContext.capabilities.drop))))
+  - expression: '[''Deployment'',''ReplicaSet'',''DaemonSet'',''StatefulSet'',''Job''].all(kind,
+      object.kind != kind) || variables.allContainersHardened'
     message: Workloads could have more security hardening! (see more at https://kubescape.io/docs/controls/c-0055/)
-  - expression: |
-      object.kind != 'CronJob' || (has(object.spec.jobTemplate.metadata) && has(object.spec.jobTemplate.metadata.annotations) && object.spec.jobTemplate.metadata.annotations.exists(annotation, annotation.startsWith("container.apparmor.security.beta.kubernetes.io"))) || (has(object.spec.jobTemplate.spec.template.spec.securityContext) && (has(object.spec.jobTemplate.spec.template.spec.securityContext.seccompProfile) || has(object.spec.jobTemplate.spec.template.spec.securityContext.seLinuxOptions))) || object.spec.jobTemplate.spec.template.spec.containers.all(container, has(container.securityContext) && (has(container.securityContext.seccompProfile) || has(container.securityContext.seLinuxOptions) || (has(container.securityContext.capabilities) && has(container.securityContext.capabilities.drop))))
+  - expression: object.kind != 'CronJob' || variables.allContainersHardened
     message: CronJob could have more security hardening! (see more at https://kubescape.io/docs/controls/c-0055/)
+  variables:
+  - expression: |
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : []) + (has(object.spec.template.spec.ephemeralContainers) ? object.spec.template.spec.ephemeralContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
+            : []
+    name: containers
+  - expression: |
+      object.kind == 'Pod'
+        ? object.spec
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec
+            : {}
+    name: podSpec
+  - expression: |
+      object.kind == 'Pod'
+        ? (has(object.spec.securityContext) ? object.spec.securityContext : {})
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? (has(object.spec.template.spec.securityContext) ? object.spec.template.spec.securityContext : {})
+          : object.kind == 'CronJob'
+            ? (has(object.spec.jobTemplate.spec.template.spec.securityContext) ? object.spec.jobTemplate.spec.template.spec.securityContext : {})
+            : {}
+    name: podSecurityContext
+  - expression: |
+      object.kind == 'Pod'
+        ? (has(object.metadata.annotations) ? object.metadata.annotations : {})
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? (has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations) ? object.spec.template.metadata.annotations : {})
+          : object.kind == 'CronJob'
+            ? (has(object.spec.jobTemplate.spec.template.metadata) && has(object.spec.jobTemplate.spec.template.metadata.annotations) ? object.spec.jobTemplate.spec.template.metadata.annotations : {})
+            : {}
+    name: podAnnotations
+  - expression: |
+      variables.podSpec.?os.?name.orValue('') == 'windows' ||
+      variables.containers.all(container,
+        (has(container.securityContext) && has(container.securityContext.seccompProfile)
+          ? container.securityContext.seccompProfile.type != 'Unconfined'
+          : has(variables.podSecurityContext.seccompProfile) && variables.podSecurityContext.seccompProfile.type != 'Unconfined') ||
+        (has(container.securityContext) && has(container.securityContext.seLinuxOptions)) ||
+        has(variables.podSecurityContext.seLinuxOptions) ||
+        (has(container.securityContext) && has(container.securityContext.appArmorProfile)
+          ? container.securityContext.appArmorProfile.type != 'Unconfined'
+          : variables.podAnnotations[?('container.apparmor.security.beta.kubernetes.io/' + container.name)].orValue('') != ''
+            ? variables.podAnnotations['container.apparmor.security.beta.kubernetes.io/' + container.name] != 'unconfined'
+            : has(variables.podSecurityContext.appArmorProfile) && variables.podSecurityContext.appArmorProfile.type != 'Unconfined') ||
+        (has(container.securityContext) && has(container.securityContext.capabilities) && has(container.securityContext.capabilities.drop))
+      )
+    name: allContainersHardened
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -1752,7 +1878,7 @@ spec:
 
         (!(has(container.securityContext.privileged)) || container.securityContext.privileged != true) &&
         (!(has(container.securityContext.capabilities)) || !(has(container.securityContext.capabilities.add)) ||
-        container.securityContext.capabilities.add.all(cap, cap.upperAscii() != 'SYS_ADMIN' && cap.upperAscii() != 'ALL')))
+        container.securityContext.capabilities.add.all(cap, cap.upperAscii() != 'SYS_ADMIN' && cap.upperAscii() != 'CAP_SYS_ADMIN' && cap.upperAscii() != 'ALL')))
       )
     messageExpression: |
       object.kind + '/' + object.metadata.name + ' has one or more privileged container.(see more at https://kubescape.io/docs/controls/c-0057/)'
@@ -1837,6 +1963,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/ephemeralcontainers
     - apiGroups:
       - apps
       apiVersions:
@@ -1860,16 +1987,20 @@ spec:
       - jobs
       - cronjobs
   validations:
-  - expression: object.kind != 'Pod' || object.spec.containers.all(container, !(has(container.command))
-      || container.command.all(cmd, cmd != 'sudo'))
-    message: Pod has a container/s having sudo in entrypoint! (see more at https://kubescape.io/docs/controls/c-0062/)
-  - expression: '[''Deployment'',''ReplicaSet'',''DaemonSet'',''StatefulSet'',''Job''].all(kind,
-      object.kind != kind) || object.spec.template.spec.containers.all(container,
-      !(has(container.command)) || container.command.all(cmd, cmd != ''sudo''))'
-    message: Workload has a container/s having sudo in entrypoint! (see more at https://kubescape.io/docs/controls/c-0062/)
-  - expression: object.kind != 'CronJob' || object.spec.jobTemplate.spec.template.spec.containers.all(container,
-      !(has(container.command)) || container.command.all(cmd, cmd != 'sudo'))
-    message: CronJob has a container/s having sudo in entrypoint! (see more at https://kubescape.io/docs/controls/c-0062/)
+  - expression: variables.containers.all(container, !(has(container.command)) || container.command.all(cmd,
+      !cmd.contains('sudo')))
+    messageExpression: |
+      object.kind + '/' + object.metadata.name + ' has one or more containers with sudo in the entrypoint! (see more at https://kubescape.io/docs/controls/c-0062/)'
+  variables:
+  - expression: |
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : []) + (has(object.spec.template.spec.ephemeralContainers) ? object.spec.template.spec.ephemeralContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
+            : []
+    name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -1941,26 +2072,29 @@ spec:
       - cronjobs
   validations:
   - expression: |
-      object.kind != 'Pod' || !(has(object.spec.volumes)) || object.spec.volumes.all(vol, !(has(vol.hostPath)) || !(has(vol.hostPath.path)) || (
+      object.kind != 'Pod' || !(has(object.spec.volumes)) || object.spec.volumes.all(vol, !(has(vol.hostPath)) || !(has(vol.hostPath.path)) || !(vol.hostPath.path in [
 
-        vol.hostPath.path != '/var/run/docker.sock' &&
-        vol.hostPath.path != '/var/run/docker'
-      ))
+        '/var/run/docker.sock', '/run/docker.sock', '/var/run/docker',
+        '/run/containerd/containerd.sock', '/var/run/containerd/containerd.sock',
+        '/var/run/crio/crio.sock', '/run/crio/crio.sock'
+      ]))
     message: Pod has one or more containers mounting Docker socket! (see more at https://kubescape.io/docs/controls/c-0074/)
   - expression: |
-      ['Deployment','ReplicaSet','DaemonSet','StatefulSet', 'Job'].all(kind, object.kind != kind) || !(has(object.spec.template.spec.volumes)) || object.spec.template.spec.volumes.all(vol, !(has(vol.hostPath)) || !(has(vol.hostPath.path)) || (
+      ['Deployment','ReplicaSet','DaemonSet','StatefulSet', 'Job'].all(kind, object.kind != kind) || !(has(object.spec.template.spec.volumes)) || object.spec.template.spec.volumes.all(vol, !(has(vol.hostPath)) || !(has(vol.hostPath.path)) || !(vol.hostPath.path in [
 
-        vol.hostPath.path != '/var/run/docker.sock' &&
-        vol.hostPath.path != '/var/run/docker'
-      ))
+        '/var/run/docker.sock', '/run/docker.sock', '/var/run/docker',
+        '/run/containerd/containerd.sock', '/var/run/containerd/containerd.sock',
+        '/var/run/crio/crio.sock', '/run/crio/crio.sock'
+      ]))
     message: Workload has one or more containers mounting Docker socket! (see more
       at https://kubescape.io/docs/controls/c-0074/)
   - expression: |
-      object.kind != 'CronJob' || !(has(object.spec.jobTemplate.spec.template.spec.volumes)) || object.spec.jobTemplate.spec.template.spec.volumes.all(vol, !(has(vol.hostPath)) || !(has(vol.hostPath.path)) || (
+      object.kind != 'CronJob' || !(has(object.spec.jobTemplate.spec.template.spec.volumes)) || object.spec.jobTemplate.spec.template.spec.volumes.all(vol, !(has(vol.hostPath)) || !(has(vol.hostPath.path)) || !(vol.hostPath.path in [
 
-        vol.hostPath.path != '/var/run/docker.sock' &&
-        vol.hostPath.path != '/var/run/docker'
-      ))
+        '/var/run/docker.sock', '/run/docker.sock', '/var/run/docker',
+        '/run/containerd/containerd.sock', '/var/run/containerd/containerd.sock',
+        '/var/run/crio/crio.sock', '/run/crio/crio.sock'
+      ]))
     message: CronJob has one or more containers mounting Docker socket! (see more
       at https://kubescape.io/docs/controls/c-0074/)
 ---
@@ -1985,6 +2119,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/ephemeralcontainers
     - apiGroups:
       - apps
       apiVersions:
@@ -2009,7 +2144,7 @@ spec:
       - cronjobs
   validations:
   - expression: |
-      object.kind != 'Pod' || object.spec.containers.all(container, !(
+      variables.containers.all(container, !(
 
         container.image.findAll(":[\\w][\\w.-]{0,127}(\\/)?").all(substring, substring.endsWith("/")) ||
         container.image.findAll(":[\\w][\\w.-]{0,127}(\\/)?").exists(substring, substring == ":latest" || substring.matches("^:[a-zA-Z]{1,127}$"))
@@ -2017,30 +2152,18 @@ spec:
 
         has(container.imagePullPolicy) && container.imagePullPolicy == 'Always'
       ))
-    message: Pods contains container/s image with latest tag and imagePullPolicy not
-      set to Always! (see more at https://kubescape.io/docs/controls/c-0075/)
+    messageExpression: |
+      object.kind + '/' + object.metadata.name + ' has one or more containers with an image with latest tag and imagePullPolicy not set to Always! (see more at https://kubescape.io/docs/controls/c-0075/)'
+  variables:
   - expression: |
-      ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'].all(kind, object.kind != kind) || object.spec.template.spec.containers.all(container, !(
-
-        container.image.findAll(":[\\w][\\w.-]{0,127}(\\/)?").all(substring, substring.endsWith("/")) ||
-        container.image.findAll(":[\\w][\\w.-]{0,127}(\\/)?").exists(substring, substring == ":latest" || substring.matches("^:[a-zA-Z]{1,127}$"))
-      ) || (
-
-        has(container.imagePullPolicy) && container.imagePullPolicy == 'Always'
-      ))
-    message: Workloads contains container/s image with latest tag and imagePullPolicy
-      not set to Always! (see more at https://kubescape.io/docs/controls/c-0075/)
-  - expression: |
-      object.kind != 'CronJob' || object.spec.jobTemplate.spec.template.spec.containers.all(container, !(
-
-        container.image.findAll(":[\\w][\\w.-]{0,127}(\\/)?").all(substring, substring.endsWith("/")) ||
-        container.image.findAll(":[\\w][\\w.-]{0,127}(\\/)?").exists(substring, substring == ":latest" || substring.matches("^:[a-zA-Z]{1,127}$"))
-      ) || (
-
-        has(container.imagePullPolicy) && container.imagePullPolicy == 'Always'
-      ))
-    message: CronJob contains container/s image with latest tag and imagePullPolicy
-      not set to Always! (see more at https://kubescape.io/docs/controls/c-0075/)
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : []) + (has(object.spec.template.spec.ephemeralContainers) ? object.spec.template.spec.ephemeralContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
+            : []
+    name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -2238,6 +2361,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/ephemeralcontainers
     - apiGroups:
       - apps
       apiVersions:
@@ -2265,29 +2389,23 @@ spec:
     kind: ControlConfiguration
   validations:
   - expression: |
-      object.kind != 'Pod' || object.spec.containers.all(container, params.settings.imageRepositoryAllowList.exists(registry, (
+      variables.containers.all(container, params.settings.imageRepositoryAllowList.exists(registry, (
 
         (registry == 'docker.io' && (!container.image.contains('/') || (!container.image.split('/')[0].contains('.') && !container.image.split('/')[0].contains(':') && container.image.split('/')[0] != 'localhost'))) ||
         (container.image.startsWith(registry + '/'))
       )))
-    message: Pods uses an image from a registry that is not in the allow list! (see
-      more at https://kubescape.io/docs/controls/c-0078/)
+    messageExpression: |
+      object.kind + '/' + object.metadata.name + ' has one or more containers using an image from a registry that is not in the allow list! (see more at https://kubescape.io/docs/controls/c-0078/)'
+  variables:
   - expression: |
-      ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'].all(kind, object.kind != kind) || object.spec.template.spec.containers.all(container, params.settings.imageRepositoryAllowList.exists(registry, (
-
-        (registry == 'docker.io' && (!container.image.contains('/') || (!container.image.split('/')[0].contains('.') && !container.image.split('/')[0].contains(':') && container.image.split('/')[0] != 'localhost'))) ||
-        (container.image.startsWith(registry + '/'))
-      )))
-    message: Workloads uses an image from a registry that is not in the allow list!
-      (see more at https://kubescape.io/docs/controls/c-0078/)
-  - expression: |
-      object.kind != 'CronJob' || object.spec.jobTemplate.spec.template.spec.containers.all(container, params.settings.imageRepositoryAllowList.exists(registry, (
-
-        (registry == 'docker.io' && (!container.image.contains('/') || (!container.image.split('/')[0].contains('.') && !container.image.split('/')[0].contains(':') && container.image.split('/')[0] != 'localhost'))) ||
-        (container.image.startsWith(registry + '/'))
-      )))
-    message: CronJob uses an image from a registry that is not in the allow list!
-      (see more at https://kubescape.io/docs/controls/c-0078/)
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : []) + (has(object.spec.template.spec.ephemeralContainers) ? object.spec.template.spec.ephemeralContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
+            : []
+    name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -2562,7 +2680,7 @@ spec:
       - cronjobs
   validations:
   - expression: |
-      variables.containers.all(container,
+      variables.podSpec.?os.?name.orValue('') == 'windows' || variables.containers.all(container,
 
         has(container.securityContext) &&
         has(container.securityContext.allowPrivilegeEscalation) &&
@@ -2580,6 +2698,15 @@ spec:
             ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
             : []
     name: containers
+  - expression: |
+      object.kind == 'Pod'
+        ? object.spec
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec
+            : {}
+    name: podSpec
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -2703,34 +2830,37 @@ spec:
       - jobs
       - cronjobs
   validations:
-  - expression: 'object.kind != ''Pod'' || (object.spec.containers + (has(object.spec.initContainers)
-      ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ?
-      object.spec.ephemeralContainers : [])).all(container, has(container.securityContext)
-      && has(container.securityContext.capabilities) && has(container.securityContext.capabilities.drop)
-      && container.securityContext.capabilities.drop.exists(c, c == ''NET_RAW'' ||
-      c == ''ALL'') && (!has(container.securityContext.capabilities.add) || container.securityContext.capabilities.add.all(cap,
-      cap != ''NET_RAW'' && cap != ''ALL'')))'
+  - expression: 'object.kind != ''Pod'' || object.spec.?os.?name.orValue('''') ==
+      ''windows'' || (object.spec.containers + (has(object.spec.initContainers) ?
+      object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers
+      : [])).all(container, has(container.securityContext) && has(container.securityContext.capabilities)
+      && has(container.securityContext.capabilities.drop) && container.securityContext.capabilities.drop.exists(c,
+      c.upperAscii() == ''NET_RAW'' || c.upperAscii() == ''ALL'') && (!has(container.securityContext.capabilities.add)
+      || container.securityContext.capabilities.add.all(cap, cap.upperAscii() != ''NET_RAW''
+      && cap.upperAscii() != ''CAP_NET_RAW'' && cap.upperAscii() != ''ALL'')))'
     message: Container must drop the NET_RAW capability (or all capabilities) and
       must not add NET_RAW back! (see more at https://kubescape.io/docs/controls/c-0199/)
   - expression: '[''Deployment'',''ReplicaSet'',''DaemonSet'',''StatefulSet'',''Job''].all(kind,
-      object.kind != kind) || (object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers)
+      object.kind != kind) || object.spec.template.spec.?os.?name.orValue('''') ==
+      ''windows'' || (object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers)
       ? object.spec.template.spec.initContainers : []) + (has(object.spec.template.spec.ephemeralContainers)
       ? object.spec.template.spec.ephemeralContainers : [])).all(container, has(container.securityContext)
       && has(container.securityContext.capabilities) && has(container.securityContext.capabilities.drop)
-      && container.securityContext.capabilities.drop.exists(c, c == ''NET_RAW'' ||
-      c == ''ALL'') && (!has(container.securityContext.capabilities.add) || container.securityContext.capabilities.add.all(cap,
-      cap != ''NET_RAW'' && cap != ''ALL'')))'
+      && container.securityContext.capabilities.drop.exists(c, c.upperAscii() == ''NET_RAW''
+      || c.upperAscii() == ''ALL'') && (!has(container.securityContext.capabilities.add)
+      || container.securityContext.capabilities.add.all(cap, cap.upperAscii() != ''NET_RAW''
+      && cap.upperAscii() != ''CAP_NET_RAW'' && cap.upperAscii() != ''ALL'')))'
     message: Workload has a container that must drop the NET_RAW capability (or all
       capabilities) and must not add NET_RAW back! (see more at https://kubescape.io/docs/controls/c-0199/)
-  - expression: 'object.kind != ''CronJob'' || (object.spec.jobTemplate.spec.template.spec.containers
-      + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers
-      : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers)
+  - expression: 'object.kind != ''CronJob'' || object.spec.jobTemplate.spec.template.spec.?os.?name.orValue('''')
+      == ''windows'' || (object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers)
+      ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers)
       ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])).all(container,
       has(container.securityContext) && has(container.securityContext.capabilities)
       && has(container.securityContext.capabilities.drop) && container.securityContext.capabilities.drop.exists(c,
-      c == ''NET_RAW'' || c == ''ALL'') && (!has(container.securityContext.capabilities.add)
-      || container.securityContext.capabilities.add.all(cap, cap != ''NET_RAW'' &&
-      cap != ''ALL'')))'
+      c.upperAscii() == ''NET_RAW'' || c.upperAscii() == ''ALL'') && (!has(container.securityContext.capabilities.add)
+      || container.securityContext.capabilities.add.all(cap, cap.upperAscii() != ''NET_RAW''
+      && cap.upperAscii() != ''CAP_NET_RAW'' && cap.upperAscii() != ''ALL'')))'
     message: CronJob has a container that must drop the NET_RAW capability (or all
       capabilities) and must not add NET_RAW back! (see more at https://kubescape.io/docs/controls/c-0199/)
 ---
@@ -2849,16 +2979,18 @@ spec:
       - jobs
       - cronjobs
   validations:
-  - expression: 'object.kind != ''Pod'' || (object.spec.containers + (has(object.spec.initContainers)
-      ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ?
-      object.spec.ephemeralContainers : [])).all(container, has(container.securityContext)
-      && has(container.securityContext.capabilities) && has(container.securityContext.capabilities.drop)
-      && container.securityContext.capabilities.drop.exists(d, d == ''ALL'') && (!has(container.securityContext.capabilities.add)
-      || size(container.securityContext.capabilities.add) == 0))'
+  - expression: 'object.kind != ''Pod'' || object.spec.?os.?name.orValue('''') ==
+      ''windows'' || (object.spec.containers + (has(object.spec.initContainers) ?
+      object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers
+      : [])).all(container, has(container.securityContext) && has(container.securityContext.capabilities)
+      && has(container.securityContext.capabilities.drop) && container.securityContext.capabilities.drop.exists(d,
+      d == ''ALL'') && (!has(container.securityContext.capabilities.add) || size(container.securityContext.capabilities.add)
+      == 0))'
     message: Container must drop all capabilities and must not have any capabilities
       added! (see more at https://kubescape.io/docs/controls/c-0201/)
   - expression: '[''Deployment'',''ReplicaSet'',''DaemonSet'',''StatefulSet'',''Job''].all(kind,
-      object.kind != kind) || (object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers)
+      object.kind != kind) || object.spec.template.spec.?os.?name.orValue('''') ==
+      ''windows'' || (object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers)
       ? object.spec.template.spec.initContainers : []) + (has(object.spec.template.spec.ephemeralContainers)
       ? object.spec.template.spec.ephemeralContainers : [])).all(container, has(container.securityContext)
       && has(container.securityContext.capabilities) && has(container.securityContext.capabilities.drop)
@@ -2866,9 +2998,9 @@ spec:
       || size(container.securityContext.capabilities.add) == 0))'
     message: Workload must not have containers with capabilities assigned without
       dropping all! (see more at https://kubescape.io/docs/controls/c-0201/)
-  - expression: 'object.kind != ''CronJob'' || (object.spec.jobTemplate.spec.template.spec.containers
-      + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers
-      : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers)
+  - expression: 'object.kind != ''CronJob'' || object.spec.jobTemplate.spec.template.spec.?os.?name.orValue('''')
+      == ''windows'' || (object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers)
+      ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers)
       ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])).all(container,
       has(container.securityContext) && has(container.securityContext.capabilities)
       && has(container.securityContext.capabilities.drop) && container.securityContext.capabilities.drop.exists(d,
@@ -3066,6 +3198,19 @@ spec:
       )
     messageExpression: |
       object.kind + '/' + object.metadata.name + ' has a container claiming a hostPort, which binds a port on the node itself. (see more at https://kubescape.io/docs/controls/c-0204/)'
+  - expression: |
+      object.kind != 'Pod' || !has(object.spec.hostNetwork) || object.spec.hostNetwork == false || ((has(object.spec.containers) ? object.spec.containers : []) +
+
+       (has(object.spec.initContainers) ? object.spec.initContainers : [])).all(container,
+        !has(container.ports) ||
+        container.ports.all(port,
+          !has(port.containerPort) ||
+          port.containerPort == 0 ||
+          (has(port.hostPort) && port.hostPort != 0)
+        )
+      )
+    messageExpression: |
+      object.kind + '/' + object.metadata.name + ' has a container claiming a hostPort, which binds a port on the node itself. (see more at https://kubescape.io/docs/controls/c-0204/)'
   variables:
   - expression: |
       object.kind == 'Pod'
@@ -3125,9 +3270,12 @@ spec:
   - expression: |
       variables.containers.all(container,
 
-        !has(container.env) || container.env.all(env,
+        (!has(container.env) || container.env.all(env,
           !has(env.valueFrom) || !has(env.valueFrom.secretKeyRef)
-        )
+        )) &&
+        (!has(container.envFrom) || container.envFrom.all(source,
+          !has(source.secretRef)
+        ))
       )
     messageExpression: |
       object.kind + '/' + object.metadata.name + ' injects a Secret into a container through an environment variable, mount it as a file instead. (see more at https://kubescape.io/docs/controls/c-0207/)'
@@ -3188,7 +3336,7 @@ spec:
       - cronjobs
   validations:
   - expression: |
-      variables.containers.all(container,
+      variables.podSpec.?os.?name.orValue('') == 'windows' || variables.containers.all(container,
 
         (has(container.securityContext) && has(container.securityContext.seccompProfile) && has(container.securityContext.seccompProfile.type)
           ? container.securityContext.seccompProfile.type
@@ -3209,6 +3357,15 @@ spec:
             ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : []) + (has(object.spec.jobTemplate.spec.template.spec.ephemeralContainers) ? object.spec.jobTemplate.spec.template.spec.ephemeralContainers : [])
             : []
     name: containers
+  - expression: |
+      object.kind == 'Pod'
+        ? object.spec
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec
+            : {}
+    name: podSpec
   - expression: |
       object.kind == 'Pod'
         ? (has(object.spec.securityContext) ? object.spec.securityContext : {})
@@ -3336,7 +3493,10 @@ spec:
       resources:
       - csistoragecapacities
   validations:
-  - expression: has(object.metadata.namespace) && object.metadata.namespace != 'default'
+  - expression: |
+      (has(object.metadata.namespace) && object.metadata.namespace != 'default') || (has(object.metadata.namespace) && has(object.metadata.name) &&
+
+        object.metadata.name == 'kubernetes' && object.kind in ['Service', 'Endpoints', 'EndpointSlice'])
     messageExpression: |
       object.kind + '/' + object.metadata.name + ' is in the default namespace, which has no RBAC, quota or network boundary of its own. (see more at https://kubescape.io/docs/controls/c-0212/)'
 ---
@@ -3384,7 +3544,8 @@ spec:
         object.metadata.labels['kubernetes.io/bootstrapping'] == 'rbac-defaults'
       ) || object.subjects.all(subject,
 
-        subject.kind != 'ServiceAccount' || subject.name != 'default'
+        (subject.kind != 'ServiceAccount' || subject.name != 'default') &&
+        (subject.kind != 'User' || !subject.name.matches('^system:serviceaccount:[^:]+:default$'))
       )
     messageExpression: |
       object.kind + '/' + object.metadata.name + ' grants permissions to the default ServiceAccount, which every pod in the namespace gets by default. Bind a dedicated ServiceAccount instead. (see more at https://kubescape.io/docs/controls/c-0225/)'
@@ -3575,6 +3736,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/resize
     - apiGroups:
       - apps
       apiVersions:
@@ -3608,10 +3770,13 @@ spec:
       https://kubescape.io/docs/controls/c-0268/)"
   variables:
   - expression: |
-      object.kind == 'Pod' ? object.spec.containers
-      : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'] ? object.spec.template.spec.containers
-      : object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec.containers
-      : []
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : [])
+            : []
     name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -3635,6 +3800,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/resize
     - apiGroups:
       - apps
       apiVersions:
@@ -3668,10 +3834,13 @@ spec:
       at https://kubescape.io/docs/controls/c-0269/)"
   variables:
   - expression: |
-      object.kind == 'Pod' ? object.spec.containers
-      : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'] ? object.spec.template.spec.containers
-      : object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec.containers
-      : []
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : [])
+            : []
     name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -3695,6 +3864,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/resize
     - apiGroups:
       - apps
       apiVersions:
@@ -3728,10 +3898,13 @@ spec:
       https://kubescape.io/docs/controls/c-0270/)"
   variables:
   - expression: |
-      object.kind == 'Pod' ? object.spec.containers
-      : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'] ? object.spec.template.spec.containers
-      : object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec.containers
-      : []
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : [])
+            : []
     name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -3755,6 +3928,7 @@ spec:
       - UPDATE
       resources:
       - pods
+      - pods/resize
     - apiGroups:
       - apps
       apiVersions:
@@ -3788,10 +3962,13 @@ spec:
       at https://kubescape.io/docs/controls/c-0271/)"
   variables:
   - expression: |
-      object.kind == 'Pod' ? object.spec.containers
-      : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job'] ? object.spec.template.spec.containers
-      : object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec.containers
-      : []
+      object.kind == 'Pod'
+        ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        : object.kind in ['Deployment','ReplicaSet','DaemonSet','StatefulSet','Job']
+          ? object.spec.template.spec.containers + (has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : [])
+          : object.kind == 'CronJob'
+            ? object.spec.jobTemplate.spec.template.spec.containers + (has(object.spec.jobTemplate.spec.template.spec.initContainers) ? object.spec.jobTemplate.spec.template.spec.initContainers : [])
+            : []
     name: containers
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -3934,13 +4111,13 @@ spec:
       - clusterroles
   validations:
   - expression: |
-      ['Role', 'ClusterRole'].all(kind, object.kind != kind) || !has(object.rules) || object.rules.all(rule,
+      ['Role', 'ClusterRole'].all(kind, object.kind != kind) || !has(object.rules) || object.rules == null || object.rules.all(rule,
 
         !(
           has(rule.resources) && (
             rule.resources.exists(r, r == "certificatesigningrequests/approval" || r == "certificatesigningrequests/*")
             ||
-            (rule.resources.exists(r, r == "*" || r == "*/*") && has(rule.apiGroups) && rule.apiGroups.exists(g, g == "certificates.k8s.io" || g == "*"))
+            (rule.resources.exists(r, r == "*" || r == "*/*" || r == "*/approval") && has(rule.apiGroups) && rule.apiGroups.exists(g, g == "certificates.k8s.io" || g == "*"))
           )
           &&
           has(rule.verbs) && rule.verbs.exists(v, v == "update" || v == "patch" || v == "*")

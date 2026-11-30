@@ -39,6 +39,8 @@ func captureCELWarnings(t *testing.T) func() string {
 
 // Issue #4336: both Services fail C-0042, but only web encounters an
 // expression error. Users must see that error without enabling debug logging.
+// web's port entry has no port, which the policy reads unguarded; the API
+// server would reject it, but a manifest scanned from disk can carry it.
 func TestCELValidationErrorWarningPreservesScanVerdicts(t *testing.T) {
 	readWarnings := captureCELWarnings(t)
 	service := func(name string, port map[string]any) map[string]any {
@@ -49,7 +51,7 @@ func TestCELValidationErrorWarningPreservesScanVerdicts(t *testing.T) {
 		}
 	}
 	objects := []map[string]any{
-		service("web", map[string]any{"port": int64(80)}),
+		service("web", map[string]any{"targetPort": int64(8080)}),
 		service("ssh", map[string]any{"port": int64(22)}),
 		service("safe", map[string]any{"port": int64(80), "targetPort": int64(8080)}),
 	}
@@ -80,7 +82,7 @@ func TestCELValidationErrorWarningPreservesScanVerdicts(t *testing.T) {
 	assert.Contains(t, warnings, "C-0042")
 	assert.Contains(t, warnings, rule.Name)
 	assert.Contains(t, warnings, "/v1/default/Service/web")
-	assert.Contains(t, warnings, "no such key: targetPort")
+	assert.Contains(t, warnings, "no such key: port")
 	assert.Equal(t, 1, strings.Count(warnings, "CEL evaluation error"), "one warning per errored resource")
 	assert.NotContains(t, warnings, "/v1/default/Service/ssh")
 	assert.NotContains(t, warnings, "/v1/default/Service/safe")

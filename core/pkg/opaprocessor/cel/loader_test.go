@@ -19,10 +19,13 @@ func TestLoadVAPParamlessControl(t *testing.T) {
 	assert.Contains(t, vap.PolicyName, "c-0017")
 	assert.Nil(t, vap.paramKind, "C-0017 declares no paramKind")
 
-	// The C-0017 bundle policy has three validations (Pod, workload, CronJob).
-	require.Len(t, vap.Validations, 3)
+	// Since cel-admission-library v0.16 the C-0017 policy checks every kind in
+	// one validation, through its containers and podSpec variables.
+	require.Len(t, vap.Validations, 1)
 	assert.Contains(t, vap.Validations[0].Expression, "readOnlyRootFilesystem")
-	assert.NotEmpty(t, vap.Validations[0].Message)
+	// The message is a messageExpression, which resolveMessage tries before the
+	// static message.
+	assert.Contains(t, vap.Validations[0].MessageExpression, "mutable root filesystem")
 
 	// A paramless policy resolves to nil params, matching a live binding with no
 	// ParamRef.
