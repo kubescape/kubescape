@@ -64,8 +64,11 @@ resource "kubernetes_job_v1" "j" {
       rule {
         action = "FailJob"
         on_pod_condition {
-          type   = "DisruptionTarget"
-          status = "True"
+          type = "DisruptionTarget"
+        }
+        on_pod_condition {
+          type   = "Ready"
+          status = "False"
         }
       }
     }
@@ -92,6 +95,15 @@ resource "kubernetes_cron_job_v1" "cj" {
       metadata {}
       spec {
         ttl_seconds_after_finished = "30"
+        pod_failure_policy {
+          rule {
+            action = "FailJob"
+            on_pod_condition {
+              type   = "DisruptionTarget"
+              status = null
+            }
+          }
+        }
         template {
           metadata {}
           spec {
@@ -202,13 +214,19 @@ resource "kubernetes_pod_v1" "p" {
 	require.NotNil(t, job.Spec.PodFailurePolicy)
 	require.Len(t, job.Spec.PodFailurePolicy.Rules, 1)
 	assert.Equal(t, batchv1.PodFailurePolicyActionFailJob, job.Spec.PodFailurePolicy.Rules[0].Action)
-	require.Len(t, job.Spec.PodFailurePolicy.Rules[0].OnPodConditions, 1)
-	assert.Equal(t, corev1.PodConditionType("DisruptionTarget"), job.Spec.PodFailurePolicy.Rules[0].OnPodConditions[0].Type)
-	assert.Equal(t, corev1.ConditionTrue, job.Spec.PodFailurePolicy.Rules[0].OnPodConditions[0].Status)
+	assert.Equal(t, []batchv1.PodFailurePolicyOnPodConditionsPattern{
+		{Type: "DisruptionTarget", Status: corev1.ConditionTrue},
+		{Type: corev1.PodReady, Status: corev1.ConditionFalse},
+	}, job.Spec.PodFailurePolicy.Rules[0].OnPodConditions)
 
 	cronJob := targets["CronJob"].(*batchv1.CronJob)
 	require.NotNil(t, cronJob.Spec.JobTemplate.Spec.TTLSecondsAfterFinished)
 	assert.Equal(t, int32(30), *cronJob.Spec.JobTemplate.Spec.TTLSecondsAfterFinished)
+	require.NotNil(t, cronJob.Spec.JobTemplate.Spec.PodFailurePolicy)
+	require.Len(t, cronJob.Spec.JobTemplate.Spec.PodFailurePolicy.Rules, 1)
+	assert.Equal(t, []batchv1.PodFailurePolicyOnPodConditionsPattern{
+		{Type: "DisruptionTarget", Status: corev1.ConditionTrue},
+	}, cronJob.Spec.JobTemplate.Spec.PodFailurePolicy.Rules[0].OnPodConditions)
 
 	pod := targets["Pod"].(*corev1.Pod)
 	require.Len(t, pod.Spec.Containers[0].VolumeDevices, 1)

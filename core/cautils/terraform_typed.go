@@ -711,6 +711,9 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 	if takesProviderNamespaceDefault(path) || isPersistentVolumeClaimRefBlock(path) {
 		applyProviderDefaults(body, evalCtx, out, providerNamespaceDefault)
 	}
+	if isJobPodFailurePolicyConditionBlock(path) {
+		applyProviderDefaults(body, evalCtx, out, providerPodFailurePolicyConditionDefaults)
+	}
 
 	grouped := map[string][]terraformBlock{}
 	var order []string
@@ -1009,6 +1012,26 @@ func isPodSpecBlockPath(path string) bool {
 	want := podSpecBlockPath(kind)
 	return want != "" && blocks == want
 }
+
+// isJobPodFailurePolicyConditionBlock reports whether path is a condition
+// pattern in the pod failure policy of a Job or a CronJob's job template.
+func isJobPodFailurePolicyConditionBlock(path string) bool {
+	kind, blocks, ok := typedBlockPath(path)
+	if !ok {
+		return false
+	}
+	const jobConditionPath = "spec.pod_failure_policy.rule.on_pod_condition"
+	switch kind {
+	case "Job":
+		return blocks == jobConditionPath
+	case "CronJob":
+		return blocks == "spec.job_template."+jobConditionPath
+	}
+	return false
+}
+
+// The provider's on_pod_condition schema defaults status to "True".
+var providerPodFailurePolicyConditionDefaults = map[string]interface{}{"status": "True"}
 
 // clusterScopedTypedKinds are the typed resource kinds that live in no
 // namespace. The provider gives their metadata no namespace field.
