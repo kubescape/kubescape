@@ -1,0 +1,131 @@
+package predict
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestWriteOutput_RejectsSymlinkAndNonRegularTargets(t *testing.T) {
+	res := sampleResult()
+
+	t.Run("rejects existing live symlink and preserves target content and permissions", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		target := filepath.Join(tmpDir, "victim.txt")
+		require.NoError(t, os.WriteFile(target, []byte("keep me"), 0o644))
+		if runtime.GOOS != "windows" {
+			require.NoError(t, os.Chmod(target, 0o644))
+		}
+
+		linkPath := filepath.Join(tmpDir, "out.json")
+		if err := os.Symlink(target, linkPath); err != nil {
+			if isPredictSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
+
+		err := writeOutput(res, "json", linkPath, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symlink")
+
+		data, readErr := os.ReadFile(target)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep me", string(data))
+
+		if runtime.GOOS != "windows" {
+			info, statErr := os.Stat(target)
+			require.NoError(t, statErr)
+			assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+		}
+	})
+
+	t.Run("rejects dangling symlink without creating target", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		missingTarget := filepath.Join(tmpDir, "never-created.json")
+		linkPath := filepath.Join(tmpDir, "dangling.json")
+		if err := os.Symlink(missingTarget, linkPath); err != nil {
+			if isPredictSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
+
+		err := writeOutput(res, "json", linkPath, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symlink")
+
+		_, statErr := os.Lstat(missingTarget)
+		assert.True(t, os.IsNotExist(statErr), "dangling symlink target must not be created")
+	})
+
+	t.Run("rejects existing directory as non-regular file", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		dirTarget := filepath.Join(tmpDir, "outdir")
+		require.NoError(t, os.MkdirAll(dirTarget, 0o750))
+
+		err := writeOutput(res, "json", dirTarget, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "non-regular")
+	})
+
+	t.Run("rejects transient symlink swap before existing target open", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		outputPath := filepath.Join(tmpDir, "report.json")
+		require.NoError(t, os.WriteFile(outputPath, []byte("initial"), 0o600))
+
+		victim := filepath.Join(tmpDir, "victim.txt")
+		require.NoError(t, os.WriteFile(victim, []byte("untouched"), 0o644))
+		if runtime.GOOS != "windows" {
+			require.NoError(t, os.Chmod(victim, 0o644))
+		}
+
+		prevHook := beforeExistingPredictOutputOpen
+		t.Cleanup(func() { beforeExistingPredictOutputOpen = prevHook })
+		beforeExistingPredictOutputOpen = func(p string) {
+			_ = os.Remove(p)
+			_ = os.Symlink(victim, p)
+		}
+
+		err := writeOutput(res, "json", outputPath, false)
+		require.Error(t, err)
+
+		data, readErr := os.ReadFile(victim)
+		require.NoError(t, readErr)
+		assert.Equal(t, "untouched", string(data))
+
+		if runtime.GOOS != "windows" {
+			info, statErr := os.Stat(victim)
+			require.NoError(t, statErr)
+			assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+		}
+	})
+
+	t.Run("rejects transient file replacement before existing target open", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		outputPath := filepath.Join(tmpDir, "report.json")
+		require.NoError(t, os.WriteFile(outputPath, []byte("initial"), 0o600))
+
+		replacement := filepath.Join(tmpDir, "replacement.json")
+		require.NoError(t, os.WriteFile(replacement, []byte("keep-replacement"), 0o600))
+
+		prevHook := beforeExistingPredictOutputOpen
+		t.Cleanup(func() { beforeExistingPredictOutputOpen = prevHook })
+		beforeExistingPredictOutputOpen = func(p string) {
+			_ = os.Remove(p)
+			_ = os.Rename(replacement, p)
+		}
+
+		err := writeOutput(res, "json", outputPath, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "changed path")
+
+		data, readErr := os.ReadFile(outputPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep-replacement", string(data))
+	})
+}
