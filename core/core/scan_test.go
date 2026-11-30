@@ -2874,3 +2874,37 @@ func TestScanContext_NilScanInfoReturnsError(t *testing.T) {
 	assert.EqualError(t, err, "uninitialized scan parameters")
 	assert.Nil(t, res)
 }
+
+func TestCheckDirectoryCollision_SymlinkedRootRespectsExclusions(t *testing.T) {
+	baseDir := t.TempDir()
+	targetDir := filepath.Join(baseDir, "real-manifests")
+	excludedDir := filepath.Join(targetDir, "excluded")
+	require.NoError(t, os.MkdirAll(excludedDir, 0o700))
+
+	manifest := filepath.Join(excludedDir, "pod.yaml")
+	require.NoError(t, os.WriteFile(manifest, []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: test\n"), 0o600))
+
+	linkDir := filepath.Join(baseDir, "link-manifests")
+	if err := os.Symlink(targetDir, linkDir); err != nil {
+		t.Skipf("symlinks not supported: %v", err)
+	}
+
+	destInfo, err := os.Stat(manifest)
+	require.NoError(t, err)
+
+	t.Run("exclude-path excludes files under symlinked scan root", func(t *testing.T) {
+		scanInfo := &cautils.ScanInfo{
+			ExcludePaths: []string{"excluded/"},
+			NoIgnoreFile: true,
+		}
+		err := checkDirectoryCollision(linkDir, scanInfo, destInfo, manifest, nil, false)
+		assert.NoError(t, err)
+	})
+
+	t.Run(".kubescapeignore excludes files under symlinked scan root", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(targetDir, cautils.IgnoreFileName), []byte("excluded/\n"), 0o600))
+		scanInfo := &cautils.ScanInfo{}
+		err := checkDirectoryCollision(linkDir, scanInfo, destInfo, manifest, nil, false)
+		assert.NoError(t, err)
+	})
+}

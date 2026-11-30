@@ -574,7 +574,7 @@ func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInf
 
 	var pathFilter *cautils.PathFilter
 	if !rendererInput {
-		pathFilter, _ = cautils.NewScanPathFilter(dirPath, scanInfo.ExcludePaths, !scanInfo.NoIgnoreFile)
+		pathFilter, _ = cautils.NewScanPathFilter(resolvedDir, scanInfo.ExcludePaths, !scanInfo.NoIgnoreFile)
 	}
 
 	var collisionErr error
