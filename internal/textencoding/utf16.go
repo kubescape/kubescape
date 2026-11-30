@@ -61,3 +61,19 @@ func wellFormed(data []byte, order binary.ByteOrder) bool {
 	}
 	return true
 }
+
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+// DecodeBOM returns data as UTF-8 without a leading byte order mark. Text that
+// starts with a UTF-16 mark is decoded as DecodeUTF16 does, and a UTF-8 mark is
+// dropped. Windows PowerShell 5.1 writes the former with ">" and Out-File, and
+// the latter with Out-File -Encoding utf8; neither mark is part of the text,
+// and encoding/json rejects both at the first byte. Any other input, including
+// UTF-16 without a mark, is returned unchanged.
+func DecodeBOM(data []byte) ([]byte, error) {
+	data, err := DecodeUTF16(data)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.TrimPrefix(data, utf8BOM), nil
+}

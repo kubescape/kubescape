@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/exceptions"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	helpersv1 "github.com/kubescape/opa-utils/reporthandling/helpers/v1"
@@ -224,6 +225,10 @@ func loadReport(path string) (*scanReport, error) {
 // the shared tail of loadReport and ComputeFromJSON, so a report held in memory
 // is held to exactly the checks a report file is.
 func parseReport(data []byte) (*scanReport, error) {
+	data, err := textencoding.DecodeBOM(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid report: %w", err)
+	}
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, fmt.Errorf("invalid report: expected a JSON object")
