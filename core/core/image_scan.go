@@ -33,6 +33,7 @@ import (
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 )
 
@@ -195,10 +196,14 @@ func GetImageExceptionsFromFile(filePath string) ([]VulnerabilitiesIgnorePolicy,
 		return nil, fmt.Errorf("error reading exceptions file: %w", err)
 	}
 
-	// A UTF-8 byte order mark is not part of the JSON text. Windows editors and
-	// PowerShell's Out-File -Encoding utf8 write one, and the decoder would
-	// reject the whole file at the first byte.
-	jsonFile = bytes.TrimPrefix(jsonFile, []byte("\xef\xbb\xbf"))
+	// A byte order mark is not part of the JSON text, and the decoder would
+	// reject the whole file at the first byte. Windows editors and PowerShell's
+	// Out-File -Encoding utf8 write a UTF-8 one; Windows PowerShell 5.1's ">"
+	// and Out-File write UTF-16LE with one.
+	jsonFile, err = textencoding.DecodeBOM(jsonFile)
+	if err != nil {
+		return nil, fmt.Errorf("error decoding exceptions file: %w", err)
+	}
 
 	// Decode with DisallowUnknownFields so misspelled keys are caught
 	// instead of silently falling through to zero-value (empty) patterns,
