@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -276,6 +277,43 @@ func TestApplyFixToContent_EmptyLeadingDocument(t *testing.T) {
 		FixPathToValidYamlExpression("spec.template.spec.containers[0].image", "nginx:1.28", 1))
 	require.Error(t, err)
 	require.Empty(t, got)
+}
+
+// TestPreparedYAMLMatchesApplyFixToContent applies many expressions to one
+// PreparedYAML, in two orders, and expects the result of a fresh
+// ApplyFixToContent for each one. A change to the decoded documents would make
+// a later expression see a different source.
+func TestPreparedYAMLMatchesApplyFixToContent(t *testing.T) {
+	var expressions []string
+	for _, tc := range getTestCases() {
+		expressions = append(expressions, tc.yamlExpression)
+	}
+	expressions = append(expressions, `select(di==1).spec.x |= 1`, `not an expression ((`, "")
+
+	inputs, err := filepath.Glob(filepath.Join(testutils.CurrentDir(), "testdata", "*", "*-input*.yaml"))
+	require.NoError(t, err)
+	require.NotEmpty(t, inputs)
+	var all strings.Builder
+	for _, input := range inputs {
+		content, err := os.ReadFile(input)
+		require.NoError(t, err)
+		all.Write(content)
+		all.WriteString("\n---\n")
+	}
+
+	reversed := slices.Clone(expressions)
+	slices.Reverse(reversed)
+	for _, source := range []string{all.String(), "", "a: [1, 2\n"} {
+		prepared := PrepareYAML(source)
+		for _, order := range [][]string{expressions, reversed} {
+			for _, expression := range order {
+				want, wantErr := ApplyFixToContent(t.Context(), source, expression)
+				got, gotErr := prepared.Apply(t.Context(), expression)
+				assert.Equal(t, want, got, expression)
+				assert.Equal(t, wantErr, gotErr, expression)
+			}
+		}
+	}
 }
 
 // TestApplyFixToContent_TopLevelFlowSequence covers a flow collection that is not nested
