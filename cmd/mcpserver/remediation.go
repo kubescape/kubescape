@@ -20,6 +20,7 @@ import (
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/remediationverify"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
@@ -491,7 +492,7 @@ func readRemediationReportWithRoot(reportPath string, root *os.Root) ([]byte, er
 		if len(raw) > maxRemediationReportLen {
 			return nil, newRemediationInputError("report_path %q is larger than the %d byte limit", reportPath, int64(maxRemediationReportLen))
 		}
-		return raw, nil
+		return decodeRemediationReport(reportPath, raw)
 	}
 	abs, err := filepath.Abs(reportPath)
 	if err != nil {
@@ -534,7 +535,18 @@ func readRemediationReportWithRoot(reportPath string, root *os.Root) ([]byte, er
 	if len(raw) > maxRemediationReportLen {
 		return nil, newRemediationInputError("report_path %q is larger than the %d byte limit", reportPath, int64(maxRemediationReportLen))
 	}
-	return raw, nil
+	return decodeRemediationReport(reportPath, raw)
+}
+
+// decodeRemediationReport drops a byte order mark from a report read from
+// disk. A report saved from Windows PowerShell 5.1 can carry a UTF-8 or UTF-16
+// one, which encoding/json rejects at the first byte.
+func decodeRemediationReport(reportPath string, raw []byte) ([]byte, error) {
+	data, err := textencoding.DecodeBOM(raw)
+	if err != nil {
+		return nil, newRemediationInputError("report_path %q cannot be decoded: %v", reportPath, err)
+	}
+	return data, nil
 }
 
 // resolveRemediationBasePath returns base_path as an absolute, symlink-free
