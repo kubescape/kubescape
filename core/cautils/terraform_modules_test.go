@@ -569,4 +569,5 @@ module "a" {
 	workloads, err := LoadResourcesFromTerraform(context.Background(), dir)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]interface{}{"b": false}, privilegedByDeployment(t, workloads))
+	assert.Equal(t, 1, deploymentCount(workloads))
 }
