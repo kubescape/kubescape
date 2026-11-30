@@ -141,6 +141,17 @@ The `KUBESCAPE_REGISTRY_USERNAME` and `KUBESCAPE_REGISTRY_PASSWORD` variables le
 
 When the same image is scanned for several platforms, each finding names its platform in the operating system field and in its description. GitLab's vulnerability report, though, tracks a container finding by the image name and the package, with the tag left out unless it is a version, and does not look at the operating system, so it merges the same vulnerability found in the `linux/amd64` and `linux/arm64` variants of one image into a single entry. Writing each platform to its own report keeps the per-platform results in the report files, but GitLab still shows them as one vulnerability.
 
+### Using Differential Reports (`kubescape diff`) Safely
+
+`kubescape diff` reports (such as `gitlab-sast` for posture diffs) include **only new and incomparable regressions** relative to the base scan—unchanged existing findings are omitted. Note that `kubescape diff --format gitlab-sast` also sets `location.file` to the resource ID rather than a manifest path.
+
+GitLab's merge request security widget compares the MR pipeline's report against the target branch's report, and default-branch ingestion tracks findings across full scans. If you upload a differential report as a GitLab `artifacts:reports` security artifact:
+
+- On **merge request pipelines**, omitted unchanged findings appear as fixed in the MR security comparison even though they are still present.
+- On **default-branch pipelines** (`main`), omitted existing findings are marked as no longer detected until the next full scan.
+
+To avoid inaccurate security widget diffs or prematurely cleared findings, publish **full** `kubescape scan` or `kubescape scan image` reports on both merge request and target-branch pipelines for GitLab's security ingestion, and keep `kubescape diff` separate for regression gating (for example, with `--fail-on-new`) or standalone job artifacts.
+
 Troubleshooting
 
 kubescape: command not found
