@@ -1266,6 +1266,36 @@ func captureImagescanLogs(t *testing.T) func() string {
 	}
 }
 
+func TestNewDefaultDBConfig_UserinfoEndedByRawSeparator(t *testing.T) {
+	// A raw '/', '?' or '#' in the user info ends the authority. Where the text
+	// before it still parses as a host, url.Parse reports no user info at all.
+	for _, raw := range []string{
+		"https://abc/def+ghiSECRET@mirror.example.com/listing.json",
+		"https://alice:123?pwSECRET@mirror.example.com/listing.json",
+		"https://alice:123/pwSECRET@mirror.example.com/listing.json",
+		"https://tokSECRET#rest@mirror.example.com/listing.json",
+		"https://alice:123#pwSECRET@mirror.example.com/listing.json",
+		"https://alice:/pwSECRET@mirror.example.com/listing.json",
+		"http://alice:123?pwSECRET@mirror.example.com/listing.json",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			assert.Equal(t, strings.SplitN(raw, "//", 2)[0]+"//mirror.example.com/listing.json", RedactDBURLCredentials(raw))
+
+			readLogs := captureImagescanLogs(t)
+			_, _, _, err := NewDefaultDBConfig(raw, true, false)
+			require.Error(t, err, "the database would be fetched from the wrong host")
+			assert.NotContains(t, err.Error(), "SECRET")
+			assert.NotContains(t, err.Error(), "alice")
+			assert.NotContains(t, err.Error(), "abc")
+
+			logs := readLogs()
+			assert.NotContains(t, logs, "SECRET")
+			assert.NotContains(t, logs, "alice")
+			assert.NotContains(t, logs, "abc")
+		})
+	}
+}
+
 func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 	t.Run("https URL with userinfo keeps fetch URL functional and redacts logs", func(t *testing.T) {
 		readLogs := captureImagescanLogs(t)
