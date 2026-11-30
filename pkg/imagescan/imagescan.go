@@ -40,7 +40,34 @@ const (
 	defaultDBDirName       = "grypedb"
 )
 
+// ErrRegistryAuthorityMissing is returned when workload image credentials omit a registry authority.
 var ErrRegistryAuthorityMissing = errors.New("registry credentials for --scan-images require registry authority")
+
+// RedactDBURLCredentials strips embedded userinfo from a custom database URL
+// and conservatively masks opaque or unparseable inputs so credentials are never
+// emitted to logs or error messages.
+func RedactDBURLCredentials(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "<redacted>"
+	}
+	if u.Opaque != "" {
+		if u.Scheme != "" {
+			return u.Scheme + ":<redacted>"
+		}
+		return "<redacted>"
+	}
+	if u.Scheme != "" || strings.HasPrefix(trimmed, "//") {
+		cloned := *u
+		cloned.User = nil
+		return cloned.String()
+	}
+	return "<redacted>"
+}
 
 type RegistryCredentials struct {
 	Authority string
@@ -84,11 +111,12 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (d
 	cleanedGrypeURL := strings.TrimSpace(grypeURL)
 
 	if cleanedGrypeURL != "" {
-		logger.L().Info(fmt.Sprintf("Using custom Grype database URL: %s", cleanedGrypeURL))
+		safeURL := RedactDBURLCredentials(cleanedGrypeURL)
+		logger.L().Info("Using custom Grype database URL", helpers.String("url", safeURL))
 
 		parsed, err := url.ParseRequestURI(cleanedGrypeURL)
 		if err != nil {
-			return distribution.Config{}, installation.Config{}, false, err
+			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL %q: malformed URL", safeURL)
 		}
 
 		if parsed.Host == "" {
@@ -97,6 +125,10 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (d
 
 		if parsed.Scheme != "https" && parsed.Scheme != "http" {
 			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid scheme: %s", parsed.Scheme)
+		}
+
+		if strings.EqualFold(parsed.Scheme, "http") && parsed.User != nil {
+			return distribution.Config{}, installation.Config{}, false, errors.New("refusing to send Grype database URL credentials over plain http; use https instead")
 		}
 
 		finalURL = cleanedGrypeURL
