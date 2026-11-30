@@ -10,6 +10,7 @@ import (
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/opa-utils/reporthandling"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 )
 
 // FixHandler is a struct that holds the information of the report to be fixed
@@ -21,6 +22,9 @@ type FixHandler struct {
 	// directory descriptor instead of reopening report-supplied paths by name.
 	sourceRoot *os.Root
 	controls   controlSelector
+	// containerProfile is the --container-profile loaded by the constructor, or
+	// nil when none was given or a control selection disables drift remediation.
+	containerProfile *storagev1beta1.ContainerProfile
 
 	// unfixedControls is populated by PrepareResourcesToFix with every failed
 	// (resource, control) tuple that the fixer cannot or will not auto-remediate.

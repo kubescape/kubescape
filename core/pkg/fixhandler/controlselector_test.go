@@ -264,6 +264,9 @@ spec:
 			h := newHandlerForResources(dir, results, nil, false)
 			h.fixInfo.ContainerProfilePath = profilePath
 			h.controls = newControlSelector(tt.include, nil)
+			profile, err := loadContainerProfile(profilePath, h.controls)
+			require.NoError(t, err)
+			h.containerProfile = profile
 
 			rtf := h.PrepareResourcesToFix(context.Background())
 

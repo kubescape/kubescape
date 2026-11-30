@@ -186,6 +186,8 @@ spec:
 
 			h := newHandlerForResources(dir, results, nil, false)
 			h.fixInfo.ContainerProfilePath = profilePath
+			h.containerProfile, err = loadContainerProfile(profilePath, h.controls)
+			require.NoError(t, err)
 			rtf := h.PrepareResourcesToFix(context.Background())
 
 			require.Len(t, rtf, 1, "the control fix is still planned")

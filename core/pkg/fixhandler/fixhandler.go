@@ -178,15 +178,49 @@ func NewFixHandlerWithRoot(fixInfo *metav1.FixInfo, root *os.Root) (*FixHandler,
 		}
 	}
 
+	controls := newControlSelector(fixInfo.IncludeControls, fixInfo.SkipControls)
+	containerProfile, err := loadContainerProfile(fixInfo.ContainerProfilePath, controls)
+	if err != nil {
+		return nil, err
+	}
+
 	yqlib.GetLogger().SetLevel(slog.LevelError)
 
 	return &FixHandler{
-		fixInfo:       fixInfo,
-		reportObj:     &reportObj,
-		localBasePath: localPath,
-		sourceRoot:    root,
-		controls:      newControlSelector(fixInfo.IncludeControls, fixInfo.SkipControls),
+		fixInfo:          fixInfo,
+		reportObj:        &reportObj,
+		localBasePath:    localPath,
+		sourceRoot:       root,
+		controls:         controls,
+		containerProfile: containerProfile,
 	}, nil
+}
+
+// loadContainerProfile reads and parses the --container-profile at path. It
+// runs while the handler is built, before any fix is planned or written, so a
+// profile that cannot be used stops the run with the manifests untouched
+// instead of being dropped with a warning. A control selection disables drift
+// remediation, since profile fixes belong to no control and cannot be
+// selected: the file is then not read, and one warning says so. It returns nil
+// when path is empty.
+func loadContainerProfile(path string, controls controlSelector) (*storagev1beta1.ContainerProfile, error) {
+	if path == "" {
+		return nil, nil
+	}
+	if controls.active() {
+		logger.L().Warning(fmt.Sprintf("--container-profile %q is not read: %s disables drift remediation, because profile fixes belong to no control and cannot be selected; only the selected controls are fixed",
+			path, controls.describe()))
+		return nil, nil
+	}
+	data, err := readManifestFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read --container-profile %q: %w", path, err)
+	}
+	var profile storagev1beta1.ContainerProfile
+	if err := json.Unmarshal(data, &profile); err != nil {
+		return nil, fmt.Errorf("failed to parse --container-profile %q as a ContainerProfile JSON document: %w", path, err)
+	}
+	return &profile, nil
 }
 
 func statPathWithRoot(root *os.Root, path string) (os.FileInfo, error) {
@@ -914,27 +948,14 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 	h.fixedControlsCount = 0
 	h.fixedControls = h.fixedControls[:0]
 
-	var containerProfile *storagev1beta1.ContainerProfile
-	if h.fixInfo != nil && h.fixInfo.ContainerProfilePath != "" {
-		profileData, err := readManifestFile(h.fixInfo.ContainerProfilePath)
-		if err == nil {
-			var cp storagev1beta1.ContainerProfile
-			if err := json.Unmarshal(profileData, &cp); err == nil {
-				containerProfile = &cp
-			} else {
-				logger.L().Ctx(ctx).Warning("Failed to unmarshal container profile: " + sanitizeForLog(err.Error()))
-			}
-		} else {
-			logger.L().Ctx(ctx).Warning("Failed to read container profile: " + sanitizeForLog(err.Error()))
-		}
-	}
-
-	// Profile drift fixes are derived from observed runtime behaviour, not from
-	// a control, so nothing attributes them to a selected one. Applying them
-	// under a selection would edit the manifest for controls the user excluded.
-	if containerProfile != nil && h.controls.active() {
-		logger.L().Ctx(ctx).Warning(fmt.Sprintf("--container-profile drift remediation is skipped while %s is set: profile fixes belong to no control and cannot be selected",
-			h.controls.describe()))
+	// The profile was loaded, or refused with an error, when the handler was
+	// built (see loadContainerProfile). Profile drift fixes are derived from
+	// observed runtime behaviour, not from a control, so nothing attributes them
+	// to a selected one: applying them under a selection would edit the manifest
+	// for controls the user excluded. The loader already skips the profile and
+	// warns under a selection; this keeps that true for a selection set later.
+	containerProfile := h.containerProfile
+	if h.controls.active() {
 		containerProfile = nil
 	}
 
