@@ -971,10 +971,9 @@ func TestPrintConfigurationsScanning_NilWriterReturnsError(t *testing.T) {
 	})
 }
 
-func TestPrintImageScanning_NilWriterReturnsError(t *testing.T) {
-	jp := NewJsonPrinter()
+func TestWriteImageScanJSON_NilWriterReturnsError(t *testing.T) {
 	require.NotPanics(t, func() {
-		err := printImageScanning([]cautils.ImageScanData{buildSeverityExceptionImageScanData()}, jp)
+		err := WriteImageScanJSON(nil, []cautils.ImageScanData{buildSeverityExceptionImageScanData()})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "output writer is nil")
 	})

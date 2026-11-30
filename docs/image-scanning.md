@@ -163,6 +163,33 @@ database fails the scan instead of gating on old scores:
 kubescape scan image "nginx:1.17.0" --epss-threshold 0.1 --max-db-age 48h --fail-on-stale-db
 ```
 
+### Failing Only on New Vulnerabilities
+
+`--baseline` compares the scan with an earlier image report and prints which
+vulnerabilities are new, resolved or unchanged. Add `--baseline-fail-on-new` to
+fail only when the image gained vulnerabilities, so known ones in a base image
+do not block every build:
+
+```bash
+# On the main branch, save the report of the released image
+kubescape scan image "registry.example.com/app:main" --format json --output app-main.json
+
+# In a pull request, fail only on new High or Critical vulnerabilities
+kubescape scan image "registry.example.com/app:pr-42" --baseline app-main.json \
+  --baseline-fail-on-new --baseline-severity-threshold high
+```
+
+The baseline must be a report from `kubescape scan image --format json`, saved
+without `--min-severity` or `--max-severity`: a filtered baseline leaves
+vulnerabilities out, and they then show up as new. The
+comparison is the one `kubescape diff` uses: a vulnerability is matched by its
+ID, package and package type, so upgrading a package that keeps the same CVE
+is not new. A new vulnerability whose severity is unknown counts toward
+`--baseline-severity-threshold`, as it does for `--severity-threshold`. The
+drift report goes to stderr, so it never mixes with `--format json` on stdout,
+and it is written after the scan results, so a failed gate keeps the report.
+`--baseline-granularity` applies to posture scans only.
+
 ### Multi-Architecture Images
 
 When scanning multi-architecture images, you can specify the target platform (e.g., `linux/amd64`, `linux/arm64/v8`) using the `--platform` flag:

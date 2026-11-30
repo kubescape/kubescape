@@ -1715,7 +1715,10 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	riskGates := imagescan.RiskGates{FailOnKEV: scanInfo.FailOnKEV, EPSSThreshold: scanInfo.EPSSThreshold}
 	riskErr := imagescan.CheckRiskGates(riskGates, resultsHandler.ImageScanData, scanInfo.OnlyFixable)
 
-	return exceedsSeverityThreshold, errors.Join(scanErr, staleDBErr, riskErr, resultsHandler.HandleResults(ctx, scanInfo))
+	handleErr := resultsHandler.HandleResults(ctx, scanInfo)
+	baselineErr := enforceImageBaseline(resultsHandler, scanInfo, scanErr == nil, os.Stderr)
+
+	return exceedsSeverityThreshold, errors.Join(scanErr, staleDBErr, riskErr, handleErr, baselineErr)
 }
 
 // buildImageScanJobs converts imgScanInfo.Images into per-image scan jobs.

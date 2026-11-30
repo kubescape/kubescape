@@ -51,9 +51,9 @@ kubescape scan [target] [flags]
 | `--exceptions <path>` | Path to exceptions file | - |
 | `--honor-inline-exceptions` | Honor `kubescape.io/skip-*` annotations as inline exception policies | on for local manifest files, off for live-cluster scans |
 | `--audit-exceptions` | Include exception usage details in supported scan outputs | `false` |
-| `--baseline <path>` | Path to a saved JSON scan report to diff the fresh scan against. Not supported with `--encrypt` | - |
+| `--baseline <path>` | Path to a saved JSON scan report to diff the fresh scan against. With `scan image`, a report from `scan image --format json` — see [failing only on new vulnerabilities](image-scanning.md#failing-only-on-new-vulnerabilities). Not supported with `--encrypt` | - |
 | `--baseline-fail-on-new` | With `--baseline`, exit with code `1` when new or incomparable failures are found compared with the baseline. A failure is incomparable when a change in scan scope or coverage means it cannot be classified safely | `false` |
-| `--baseline-granularity <unit>` | With `--baseline`, the comparison unit: `evidence` or `control` | `evidence` |
+| `--baseline-granularity <unit>` | With `--baseline`, the comparison unit: `evidence` or `control`. Posture scans only | `evidence` |
 | `--baseline-severity-threshold <sev>` | With `--baseline` and `--baseline-fail-on-new`, count only new or incomparable failures at or above this severity | - |
 | `--fail-coverage-below <float>` | Fail if the scan coverage score is below threshold (`0` disables). Applies in every view — see [score thresholds](#score-thresholds). | `0` |
 | `--fail-on-degraded-config` | Fail the scan (exit code `1`) if control configurations or exceptions could not be loaded from their configured source and bundled defaults were used instead | `false` |
