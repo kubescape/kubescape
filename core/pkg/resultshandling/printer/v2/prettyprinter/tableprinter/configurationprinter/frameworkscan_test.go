@@ -1,6 +1,7 @@
 package configurationprinter
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"testing"
@@ -56,6 +57,30 @@ func TestGetVerboseMode(t *testing.T) {
 	// Test case 2: Setting verbose mode to true
 	frameworkPrinter = NewFrameworkPrinter(true)
 	assert.Equal(t, true, frameworkPrinter.getVerboseMode())
+
+	// Test case 3: Nil receiver
+	var nilFP *FrameworkPrinter
+	assert.Equal(t, false, nilFP.getVerboseMode())
+}
+
+func TestFrameworkPrinter_NilSafety(t *testing.T) {
+	var buf bytes.Buffer
+	nonNilSummary := &reportsummary.SummaryDetails{}
+
+	var nilFP *FrameworkPrinter
+	assert.NotPanics(t, func() {
+		assert.False(t, nilFP.getVerboseMode())
+		nilFP.PrintSummaryTable(&buf, nonNilSummary, nil)
+		assert.Empty(t, buf.String())
+		nilFP.PrintCategoriesTables(&buf, nonNilSummary, nil)
+		assert.Empty(t, buf.String())
+	})
+
+	fp := NewFrameworkPrinter(false)
+	assert.NotPanics(t, func() {
+		fp.PrintSummaryTable(nil, nonNilSummary, nil)
+		fp.PrintCategoriesTables(nil, nonNilSummary, nil)
+	})
 }
 
 func TestShortRowFormat(t *testing.T) {

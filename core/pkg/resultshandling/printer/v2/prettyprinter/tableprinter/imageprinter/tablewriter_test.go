@@ -1,6 +1,7 @@
 package imageprinter
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"testing"
@@ -110,4 +111,31 @@ func TestNewTableWriter(t *testing.T) {
 	tw := NewTableWriter()
 	assert.NotNil(t, tw)
 	assert.Empty(t, tw)
+}
+
+func TestTableWriter_NilSafety(t *testing.T) {
+	var buf bytes.Buffer
+	nonEmptySummary := ImageScanSummary{
+		CVEs: []CVE{
+			{
+				ID:         "CVE-2020-0001",
+				Severity:   "High",
+				Package:    "pkg",
+				Version:    "1.0.0",
+				FixedState: string(v5.NotFixedState),
+				Image:      "nginx:latest",
+			},
+		},
+	}
+
+	var nilTW *TableWriter
+	assert.NotPanics(t, func() {
+		nilTW.PrintImageScanningTable(&buf, nonEmptySummary)
+		assert.Empty(t, buf.String())
+	})
+
+	tw := NewTableWriter()
+	assert.NotPanics(t, func() {
+		tw.PrintImageScanningTable(nil, nonEmptySummary)
+	})
 }
