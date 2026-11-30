@@ -152,3 +152,43 @@ func TestValidateVersionEnvelope(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateContractControlsVersion(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+
+	valid := []string{"v2.0.307", "  v2.0.307  ", "v1.2.3-rc1", "v1.2.3+build.5", "release_2024"}
+	for _, version := range valid {
+		t.Run("valid/"+version, func(t *testing.T) {
+			contract := Contract{Policy: &Policy{ControlsVersion: strPtr(version)}}
+			require.NoError(t, validateContract("ci", contract, LoadOptions{}))
+		})
+	}
+
+	invalid := []struct {
+		name        string
+		version     string
+		errContains string
+	}{
+		{name: "empty", version: "", errContains: "cannot be empty"},
+		{name: "whitespace", version: "   ", errContains: "cannot be empty"},
+		{name: "dot", version: ".", errContains: "invalid release tag"},
+		{name: "dot dot", version: "..", errContains: "invalid release tag"},
+		{name: "embedded dot dot", version: "v2.0..1", errContains: "invalid release tag"},
+		{name: "slash", version: "v2.0.307/evil", errContains: "invalid release tag"},
+		{name: "backslash", version: `..\evil`, errContains: "invalid release tag"},
+		{name: "query", version: "v2.0.307?foo=bar", errContains: "invalid release tag"},
+		{name: "fragment", version: "v2.0.307#frag", errContains: "invalid release tag"},
+		{name: "percent encoded", version: "v2.0.307%2F..", errContains: "invalid release tag"},
+		{name: "whitespace inside", version: "v2.0.307 evil", errContains: "invalid release tag"},
+		{name: "newline", version: "v2.0.307\nevil", errContains: "invalid release tag"},
+		{name: "leading hyphen", version: "-v2.0.307", errContains: "invalid release tag"},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			contract := Contract{Policy: &Policy{ControlsVersion: strPtr(tc.version)}}
+			err := validateContract("ci", contract, LoadOptions{})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.errContains)
+		})
+	}
+}

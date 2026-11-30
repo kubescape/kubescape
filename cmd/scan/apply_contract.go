@@ -166,7 +166,7 @@ func validateContractRunnerConflicts(selected *contractv1alpha1.SelectedContract
 
 func applyContractOrdinarySettings(cmd *cobra.Command, scanInfo *cautils.ScanInfo, contract contractv1alpha1.Contract) {
 	if contract.Policy != nil && contract.Policy.ControlsVersion != nil && !commandFlagChanged(cmd, "controls-version") {
-		scanInfo.ControlsVersion = *contract.Policy.ControlsVersion
+		scanInfo.ControlsVersion = strings.TrimSpace(*contract.Policy.ControlsVersion)
 	}
 	if contract.Scope != nil {
 		includeChanged := commandFlagChanged(cmd, "include-namespaces")

@@ -375,3 +375,15 @@ func TestReleasedPolicyStoreFor(t *testing.T) {
 		assert.NotSame(t, pinned, releasedPolicyStoreFor(&cautils.ScanInfo{ReleasedPolicyStore: pinned, ControlsVersion: "v2.0.302"}))
 	})
 }
+
+func TestNewLocalScannerRejectsInvalidControlsVersion(t *testing.T) {
+	ks := NewKubescape(context.Background())
+	for _, bad := range []string{"..", "../evil", `..\evil`, "v2.0.301?foo=bar", "v2.0.301#frag", "   "} {
+		t.Run(bad, func(t *testing.T) {
+			scanner, err := ks.NewLocalScanner(&cautils.ScanInfo{ControlsVersion: bad}, nil)
+			require.Error(t, err)
+			require.Nil(t, scanner)
+			assert.Contains(t, err.Error(), "invalid release tag")
+		})
+	}
+}
