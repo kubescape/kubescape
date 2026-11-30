@@ -1216,7 +1216,7 @@ func TestTerraformDynamicReferenceEvaluationScopes(t *testing.T) {
 func TestTerraformDirectoryDynamicChecksPreserveStaticLocals(t *testing.T) {
 	dir := t.TempDir()
 	writeTerraformFiles(t, dir, map[string]string{"main.tf": `
-locals { privileged = try(var.missing, true) }
+locals { privileged = try({}.missing, true) }
 resource "kubernetes_pod_v1" "demo" {
   spec {
     container {
