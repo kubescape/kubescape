@@ -43,6 +43,38 @@ func TestPolicyInit_ScaffoldsRuleThatPassesTest(t *testing.T) {
 	assert.Contains(t, out, "2/2 cases passed")
 }
 
+func TestPolicyInit_ScaffoldsCELPolicyWithFindings(t *testing.T) {
+	for _, kind := range []string{"Deployment", "Pod", "CronJob", "DaemonSet", "StatefulSet", "Job"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "no-privileged-containers")
+			out, err := runCmd(t, "policy", "init", dir, "--language", "CEL", "--kind", kind)
+			require.NoError(t, err)
+			assert.Contains(t, out, "policy.yaml")
+			assert.NoFileExists(t, filepath.Join(dir, "raw.rego"))
+
+			flagged, err := os.ReadFile(filepath.Join(dir, "test", "flagged", "expected.json"))
+			require.NoError(t, err)
+			assert.Contains(t, string(flagged), "Containers must not run as privileged")
+			clean, err := os.ReadFile(filepath.Join(dir, "test", "clean", "expected.json"))
+			require.NoError(t, err)
+			assert.JSONEq(t, "[]", string(clean))
+
+			out, err = runCmd(t, "policy", "test", dir)
+			require.NoError(t, err)
+			assert.Contains(t, out, "2/2 cases passed")
+		})
+	}
+}
+
+func TestPolicyInit_RejectsChangingRuleLanguage(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "no-privileged-containers")
+	_, err := runCmd(t, "policy", "init", dir, "--language", "cel")
+	require.NoError(t, err)
+	_, err = runCmd(t, "policy", "init", dir, "--force")
+	require.ErrorContains(t, err, "different rule language")
+	assert.NoFileExists(t, filepath.Join(dir, "raw.rego"))
+}
+
 func TestPolicyInit_HonoursKindFlag(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "no-privileged-pods")
 

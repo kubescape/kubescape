@@ -439,6 +439,17 @@ too. It cannot be combined with `--update`:
 kubescape policy test ./myrules --junit-report policy-test.xml
 ```
 
+To scaffold the same privileged-container check as a CEL policy, run:
+
+```sh
+kubescape policy init ./myrules/no-privileged-pods --language cel --kind Pod
+kubescape policy test ./myrules/no-privileged-pods
+```
+
+The command writes `policy.yaml` and a flagged and clean fixture with their
+expected findings. Rego remains the default. Use a separate directory for each
+language.
+
 For a CEL rule, place a single standalone `ValidatingAdmissionPolicy` without
 `spec.paramKind` in `policy.yaml` beside the same `test/` directory. Use
 `policy test --update` to generate the case's `expected.json`, then review the
