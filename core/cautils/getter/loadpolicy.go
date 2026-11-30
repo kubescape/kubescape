@@ -305,6 +305,9 @@ func (lp *LoadPolicy) GetFrameworks() ([]reporthandling.Framework, error) {
 			// ignore invalid framework files
 			continue
 		}
+		if framework.Name == "" {
+			continue
+		}
 
 		// dedupe
 		_, alreadyLoaded := seenFws[framework.Name]

@@ -1365,3 +1365,34 @@ func TestAppendPolicyIdentifiers_TrimmingAndDeduplication(t *testing.T) {
 		assert.Equal(t, want, got)
 	})
 }
+
+func TestSetUseArtifactsFrom_IgnoresNonFrameworkArtifacts(t *testing.T) {
+	t.Run("excludes controls-inputs, attack-tracks, exceptions, and unrelated JSON objects from UseFrom", func(t *testing.T) {
+		dir := t.TempDir()
+		nsaPath := filepath.Join(dir, "nsa.json")
+		require.NoError(t, os.WriteFile(nsaPath, []byte(`{"name":"nsa","controls":[]}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalControlInputsFilename), []byte(`{"allowedRegistries":["docker.io"]}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalAttackTracksFilename), []byte(`{"apiVersion":"kubescape.io/v1alpha1","kind":"AttackTrack"}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalExceptionsFilename), []byte(`[]`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "unrelated.json"), []byte(`{"foo":"bar"}`), 0o600))
+
+		scanInfo := &ScanInfo{UseArtifactsFrom: dir}
+		require.NoError(t, scanInfo.setUseArtifactsFrom(context.Background()))
+
+		assert.Equal(t, []string{nsaPath}, scanInfo.UseFrom)
+		assert.Equal(t, filepath.Join(dir, LocalControlInputsFilename), scanInfo.ControlsInputs)
+		assert.Equal(t, filepath.Join(dir, LocalExceptionsFilename), scanInfo.UseExceptions)
+		assert.Equal(t, filepath.Join(dir, LocalAttackTracksFilename), scanInfo.AttackTracks)
+	})
+
+	t.Run("directory with only config/attack-track artifacts leaves UseFrom empty", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalControlInputsFilename), []byte(`{"allowedRegistries":["docker.io"]}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalAttackTracksFilename), []byte(`{"kind":"AttackTrack"}`), 0o600))
+
+		scanInfo := &ScanInfo{UseArtifactsFrom: dir}
+		require.NoError(t, scanInfo.setUseArtifactsFrom(context.Background()))
+
+		assert.Empty(t, scanInfo.UseFrom)
+	})
+}
