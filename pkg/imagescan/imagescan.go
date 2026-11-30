@@ -62,11 +62,29 @@ func RedactDBURLCredentials(rawURL string) string {
 		return "<redacted>"
 	}
 	if u.Scheme != "" || strings.HasPrefix(trimmed, "//") {
+		if hasHiddenDBURLUserinfo(trimmed, u) {
+			// Drop everything from "//" through the last '@'.
+			prefix, rest, _ := strings.Cut(trimmed, "//")
+			return prefix + "//" + rest[strings.LastIndex(rest, "@")+1:]
+		}
 		cloned := *u
 		cloned.User = nil
 		return cloned.String()
 	}
 	return "<redacted>"
+}
+
+// hasHiddenDBURLUserinfo reports whether u parsed without userinfo although an
+// '@' follows "//". A raw '/', '?' or '#' in a token or password ends the
+// authority early; when the text before it still parses as a host (a token
+// part such as abc, or alice:123), the user name becomes the host and the
+// rest of the secret moves into the path, query or fragment.
+func hasHiddenDBURLUserinfo(rawURL string, u *url.URL) bool {
+	if u == nil || u.User != nil {
+		return false
+	}
+	_, rest, found := strings.Cut(rawURL, "//")
+	return found && strings.Contains(rest, "@")
 }
 
 type RegistryCredentials struct {
@@ -113,6 +131,12 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (d
 	if cleanedGrypeURL != "" {
 		safeURL := RedactDBURLCredentials(cleanedGrypeURL)
 		logger.L().Info("Using custom Grype database URL", helpers.String("url", safeURL))
+
+		if u, err := url.Parse(cleanedGrypeURL); err == nil && hasHiddenDBURLUserinfo(cleanedGrypeURL, u) {
+			// The database would be fetched from the wrong host, with the
+			// rest of the secret in its path, query or fragment.
+			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL %q: '@' after the host; percent-encode '/', '?', '#' and '@' in its user info and path", safeURL)
+		}
 
 		parsed, err := url.ParseRequestURI(cleanedGrypeURL)
 		if err != nil {
