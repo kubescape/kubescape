@@ -189,5 +189,6 @@ func diffFormats() []string {
 		printer.MarkdownFormat,
 		printer.GitHubActionsFormat,
 		printer.GitLabCodeQualityFormat,
+		printer.CsvFormat,
 	}
 }

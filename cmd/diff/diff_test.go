@@ -51,6 +51,7 @@ func TestGetDiffCmd_FormatValidation(t *testing.T) {
 		{name: "gitlab-codequality", format: "gitlab-codequality", wantFormat: "gitlab-codequality"},
 		{name: "markdown", format: "markdown", wantFormat: "markdown"},
 		{name: "github-actions", format: "github-actions", wantFormat: "github-actions"},
+		{name: "csv", format: "csv", wantFormat: "csv"},
 		{name: "uppercase format is normalized", format: "JSON", wantFormat: "json"},
 		{name: "padded format is normalized", format: "  yaml  ", wantFormat: "yaml"},
 		{name: "empty format is rejected", format: "", wantError: true, expectedErr: "format cannot be empty, supported formats:"},
@@ -580,7 +581,7 @@ func TestGetDiffCmd_FlagCompletions(t *testing.T) {
 		{
 			name:     "format lists diff formats and excludes scan-only html",
 			args:     []string{"__complete", "diff", "--format", ""},
-			expected: []string{"pretty-printer", "summary-json", "summary-yaml", "summary-csv", "json", "yaml", "sarif", "junit", "gitlab-sast", "markdown", "github-actions", "gitlab-codequality"},
+			expected: []string{"pretty-printer", "summary-json", "summary-yaml", "summary-csv", "json", "yaml", "sarif", "junit", "gitlab-sast", "markdown", "github-actions", "gitlab-codequality", "csv"},
 			excluded: []string{"html", "pdf"},
 		},
 		{
