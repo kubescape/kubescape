@@ -129,6 +129,36 @@ If you want to ignore certain vulnerabilities based on an exceptions file, use t
 kubescape scan image "nginx" --exceptions exceptions.json
 ```
 
+The file is a JSON array of policies. Each policy waives the listed
+vulnerability IDs, or every vulnerability of the listed severities, in the
+images its targets match. Target attributes are regular expressions, and an
+empty attribute matches anything.
+
+```json
+[
+  {
+    "metadata": { "name": "openssl-awaiting-upstream-fix" },
+    "kind": "VulnerabilitiesIgnorePolicy",
+    "targets": [
+      {
+        "designatorType": "Attributes",
+        "attributes": { "registry": "docker.io", "imageName": "nginx" }
+      }
+    ],
+    "vulnerabilities": ["CVE-2024-6119"],
+    "severities": [],
+    "expirationDate": "2026-12-31"
+  }
+]
+```
+
+`expirationDate` is optional. Use it when a vulnerability is accepted only
+until a fix ships. It takes an RFC 3339 timestamp (`2026-12-31T18:00:00Z`) or a
+date (`2026-12-31`). A date keeps the policy in force until the end of that day
+in UTC. Once a policy expires, the scan warns and stops applying it, so its
+vulnerabilities are reported and counted by the failure gates again. A policy
+without `expirationDate` never expires.
+
 ### Failing on Exploitable Vulnerabilities
 
 `--severity-threshold` fails a scan by severity alone. Two further gates fail

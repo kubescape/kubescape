@@ -13,6 +13,7 @@ import (
 	"sort"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/anchore/grype/grype/match"
 	"github.com/anchore/grype/grype/pkg"
@@ -1485,4 +1486,81 @@ func TestScanImageContext_NilParametersReturnsError(t *testing.T) {
 	assert.Error(t, err)
 	assert.EqualError(t, err, "uninitialized image scan parameters")
 	assert.False(t, exceeds)
+}
+
+func TestGetImageExceptionsFromFileExpirationDate(t *testing.T) {
+	tests := []struct {
+		name       string
+		expiration string
+		wantErr    string
+	}{
+		{name: "no expiration"},
+		{name: "rfc3339 timestamp", expiration: "2026-12-31T18:00:00+05:30"},
+		{name: "date only", expiration: "2026-12-31"},
+		{name: "unsupported layout", expiration: "31/12/2026", wantErr: `image exception policy "temporary": expirationDate "31/12/2026" is neither an RFC 3339 timestamp`},
+		{name: "impossible date", expiration: "2026-02-30", wantErr: `expirationDate "2026-02-30"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := json.Marshal([]VulnerabilitiesIgnorePolicy{{
+				Metadata:        Metadata{Name: "temporary"},
+				Kind:            "VulnerabilitiesIgnorePolicy",
+				Targets:         []Target{{DesignatorType: "Attributes", Attributes: Attributes{ImageName: "nginx"}}},
+				Vulnerabilities: []string{"CVE-2024-0001"},
+				ExpirationDate:  tt.expiration,
+			}})
+			require.NoError(t, err)
+			path := filepath.Join(t.TempDir(), "exceptions.json")
+			require.NoError(t, os.WriteFile(path, data, 0o600))
+
+			got, err := GetImageExceptionsFromFile(path)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.expiration, got[0].ExpirationDate)
+		})
+	}
+}
+
+func TestSplitExpiredImageExceptions(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	policies := []VulnerabilitiesIgnorePolicy{
+		{Metadata: Metadata{Name: "permanent"}, Vulnerabilities: []string{"CVE-2024-0001"}},
+		{Metadata: Metadata{Name: "expired-timestamp"}, Vulnerabilities: []string{"CVE-2024-0002"}, ExpirationDate: "2026-06-15T11:59:59Z"},
+		{Metadata: Metadata{Name: "expires-now"}, Vulnerabilities: []string{"CVE-2024-0003"}, ExpirationDate: "2026-06-15T12:00:00Z"},
+		{Metadata: Metadata{Name: "last-day"}, Vulnerabilities: []string{"CVE-2024-0004"}, ExpirationDate: "2026-06-15"},
+		{Metadata: Metadata{Name: "expired-day"}, Vulnerabilities: []string{"CVE-2024-0005"}, ExpirationDate: "2026-06-14"},
+		{Vulnerabilities: []string{"CVE-2024-0006"}, ExpirationDate: "2026-01-01"},
+		{Metadata: Metadata{Name: "future-offset"}, Vulnerabilities: []string{"CVE-2024-0007"}, ExpirationDate: "2026-06-15T17:01:00+05:00"},
+	}
+
+	active, expired := splitExpiredImageExceptions(policies, now)
+
+	names := make([]string, 0, len(active))
+	for _, p := range active {
+		names = append(names, p.Metadata.Name)
+	}
+	assert.Equal(t, []string{"permanent", "last-day", "future-offset"}, names)
+	assert.Equal(t, []string{"expired-timestamp", "expires-now", "expired-day", "#5"}, expired)
+}
+
+func TestExpiredImageExceptionNoLongerWaivesVulnerability(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	target := []Target{{DesignatorType: "Attributes", Attributes: Attributes{Registry: "docker.io", ImageName: "nginx"}}}
+	policies := []VulnerabilitiesIgnorePolicy{
+		{Metadata: Metadata{Name: "expired"}, Targets: target, Vulnerabilities: []string{"CVE-2024-0001"}, Severities: []string{"low"}, ExpirationDate: "2026-06-01"},
+		{Metadata: Metadata{Name: "active"}, Targets: target, Vulnerabilities: []string{"CVE-2024-0002"}, ExpirationDate: "2026-07-01"},
+	}
+
+	active, _ := splitExpiredImageExceptions(policies, now)
+	vulns, severities, err := getUniqueVulnerabilitiesAndSeverities(active, "nginx:1.27", true)
+
+	require.NoError(t, err)
+	assert.Contains(t, vulns, "CVE-2024-0002")
+	assert.NotContains(t, vulns, "CVE-2024-0001")
+	assert.Empty(t, severities)
 }

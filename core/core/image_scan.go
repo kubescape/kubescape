@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/anchore/go-homedir"
 	stereoscopeimage "github.com/anchore/stereoscope/pkg/image"
@@ -29,6 +30,7 @@ import (
 	"github.com/sylabs/sif/v2/pkg/sif"
 
 	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
@@ -63,6 +65,41 @@ type VulnerabilitiesIgnorePolicy struct {
 	Targets         []Target `json:"targets"`
 	Vulnerabilities []string `json:"vulnerabilities"`
 	Severities      []string `json:"severities"`
+	ExpirationDate  string   `json:"expirationDate,omitempty"`
+}
+
+func (p *VulnerabilitiesIgnorePolicy) expiresAt() (time.Time, bool, error) {
+	value := strings.TrimSpace(p.ExpirationDate)
+	if value == "" {
+		return time.Time{}, false, nil
+	}
+	if t, err := time.Parse(time.RFC3339, value); err == nil {
+		return t, true, nil
+	}
+	day, err := time.Parse(time.DateOnly, value)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("expirationDate %q is neither an RFC 3339 timestamp (2026-12-31T18:00:00Z) nor a date (2026-12-31)", p.ExpirationDate)
+	}
+	return day.AddDate(0, 0, 1), true, nil
+}
+
+func imageExceptionPolicyName(policies []VulnerabilitiesIgnorePolicy, index int) string {
+	if name := policies[index].Metadata.Name; name != "" {
+		return name
+	}
+	return fmt.Sprintf("#%d", index)
+}
+
+func splitExpiredImageExceptions(policies []VulnerabilitiesIgnorePolicy, now time.Time) (active []VulnerabilitiesIgnorePolicy, expired []string) {
+	active = make([]VulnerabilitiesIgnorePolicy, 0, len(policies))
+	for i := range policies {
+		if expiry, ok, _ := policies[i].expiresAt(); ok && !expiry.After(now) {
+			expired = append(expired, imageExceptionPolicyName(policies, i))
+			continue
+		}
+		active = append(active, policies[i])
+	}
+	return active, expired
 }
 
 // maxImageExceptionsBytes is the maximum allowed size for image exception files (32 MiB),
@@ -220,16 +257,18 @@ func GetImageExceptionsFromFile(filePath string) ([]VulnerabilitiesIgnorePolicy,
 	if err := validateImageExceptionTargetRegexes(policies); err != nil {
 		return nil, fmt.Errorf("error validating exceptions file: %w", err)
 	}
+	for i := range policies {
+		if _, _, err := policies[i].expiresAt(); err != nil {
+			return nil, fmt.Errorf("error validating exceptions file: image exception policy %q: %w", imageExceptionPolicyName(policies, i), err)
+		}
+	}
 
 	return policies, nil
 }
 
 func validateImageExceptionTargetRegexes(policies []VulnerabilitiesIgnorePolicy) error {
 	for policyIndex := range policies {
-		policyName := policies[policyIndex].Metadata.Name
-		if policyName == "" {
-			policyName = fmt.Sprintf("#%d", policyIndex)
-		}
+		policyName := imageExceptionPolicyName(policies, policyIndex)
 		for targetIndex := range policies[policyIndex].Targets {
 			attributes := policies[policyIndex].Targets[targetIndex].Attributes
 			fields := []struct {
@@ -1596,6 +1635,11 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 		if err != nil {
 			logger.L().StopError(fmt.Sprintf("Failed to load exceptions from file: %s", imgScanInfo.Exceptions))
 			return false, err
+		}
+		var expired []string
+		exceptionPolicies, expired = splitExpiredImageExceptions(exceptionPolicies, time.Now())
+		for _, name := range expired {
+			logger.L().Warning("image exception policy has expired; its vulnerabilities are reported again", helpers.String("policy", name), helpers.String("exceptions", imgScanInfo.Exceptions))
 		}
 	}
 
