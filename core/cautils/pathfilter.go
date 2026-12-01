@@ -3,6 +3,7 @@ package cautils
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"unicode/utf8"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"golang.org/x/text/encoding/unicode"
@@ -264,19 +264,36 @@ func decodeIgnoreFile(content []byte) ([]byte, error) {
 }
 
 // decodeUTF16 converts a BOM-prefixed UTF-16 document to UTF-8 and refuses input
-// the decoder would silently paper over, so a typo cannot turn into a pattern
-// that excludes the wrong paths.
+// with truncated code units or unpaired surrogates, so a typo cannot turn into a
+// pattern that excludes the wrong paths.
 func decodeUTF16(content []byte) ([]byte, error) {
-	if len(content)%2 != 0 {
+	if len(content) < 2 || len(content)%2 != 0 {
 		return nil, errors.New("invalid UTF-16 input: truncated code unit")
+	}
+	var order binary.ByteOrder = binary.LittleEndian
+	if content[0] == 0xfe && content[1] == 0xff {
+		order = binary.BigEndian
+	}
+	// Validate surrogate pairs directly on the code units instead of scanning the
+	// decoded output for U+FFFD, so a valid UTF-16 file containing a literal
+	// replacement character is accepted.
+	for i := 2; i < len(content); i += 2 {
+		u := order.Uint16(content[i : i+2])
+		if u < 0xD800 || u > 0xDFFF {
+			continue
+		}
+		if u > 0xDBFF || i+2 >= len(content) {
+			return nil, errors.New("invalid UTF-16 input: undecodable code unit")
+		}
+		low := order.Uint16(content[i+2 : i+4])
+		if low < 0xDC00 || low > 0xDFFF {
+			return nil, errors.New("invalid UTF-16 input: undecodable code unit")
+		}
+		i += 2
 	}
 	decoded, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder(), content)
 	if err != nil {
 		return nil, fmt.Errorf("invalid UTF-16 input: %w", err)
-	}
-	// The decoder substitutes U+FFFD for unpaired surrogates instead of failing.
-	if bytes.ContainsRune(decoded, utf8.RuneError) {
-		return nil, errors.New("invalid UTF-16 input: undecodable code unit")
 	}
 	return decoded, nil
 }
