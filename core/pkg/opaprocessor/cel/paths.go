@@ -170,6 +170,45 @@ var scopeGuardFields = map[string]bool{
 	"apiVersion": true,
 }
 
+// readsPodOS reports whether a select only supplies the pod spec whose os.name
+// a validation reads with optional selects, as the bundle's Windows exemption
+// does since cel-admission-library v0.16:
+//
+//	object.spec.template.spec.?os.?name.orValue('') == 'windows' || ...
+//	variables.podSpec.?os.?name.orValue('') == 'windows' || ...
+//
+// The second form inlines to a kind-dispatch ternary, so the select may be one
+// of its arms. Like a scope guard, the pod's OS only decides whether the check
+// applies; it is never a value to write to satisfy the policy, so it is not a
+// hint and a disjunct reading it is not an alternative to the fix.
+func readsPodOS(node celast.NavigableExpr) bool {
+	for {
+		parent, ok := node.Parent()
+		if !ok || parent.Kind() != celast.CallKind {
+			return false
+		}
+		call := parent.AsCall()
+		if call.FunctionName() == operators.Conditional && len(call.Args()) == 3 && call.Args()[0].ID() != node.ID() {
+			node = parent
+			continue
+		}
+		if !isOptSelectOf(call, node, "os") {
+			return false
+		}
+		grandparent, ok := parent.Parent()
+		return ok && grandparent.Kind() == celast.CallKind && isOptSelectOf(grandparent.AsCall(), parent, "name")
+	}
+}
+
+// isOptSelectOf reports whether call is the optional select operand.?field.
+func isOptSelectOf(call celast.CallExpr, operand celast.Expr, field string) bool {
+	if call.FunctionName() != operators.OptSelect || len(call.Args()) != 2 || call.Args()[0].ID() != operand.ID() {
+		return false
+	}
+	name, ok := literalString(call.Args()[1].AsLiteral())
+	return ok && name == field
+}
+
 // inlineVariables textually expands every `variables.<name>` reference in expr
 // with that variable's own expression, parenthesized so it composes safely
 // with whatever follows it (a field access, a comprehension, ...). Newer bundle
@@ -413,6 +452,9 @@ func fieldsAndAlternativesRootedAt(native *celast.AST, root celast.NavigableExpr
 		// A select whose parent is a select is the operand of a longer chain;
 		// the outermost one carries the full path.
 		if parent, ok := node.Parent(); ok && parent.Kind() == celast.SelectKind {
+			continue
+		}
+		if readsPodOS(node) {
 			continue
 		}
 		paths, bases, ok := selectPathAlternatives(node, ident)
@@ -929,6 +971,9 @@ func siblingHasObjectAlternative(native *celast.AST, branch celast.Expr) bool {
 		}
 		if node.AsSelect().IsTestOnly() {
 			continue // presence test: not a value to write
+		}
+		if readsPodOS(node) {
+			continue // the pod's OS: decides whether the check applies
 		}
 		path, ok := selectPath(node, "object")
 		if !ok || scopeGuardFields[path] {

@@ -158,14 +158,6 @@ var regoCELParityControls = []regoCELControl{
 	{controlID: "C-0207", rules: []string{"rule-secrets-in-env-var"}},
 	{
 		controlID: "C-0212",
-		gap:       true,
-		divergence: "the Rego exempts the kubernetes Service and Endpoints the apiserver creates in the " +
-			"default namespace, which CIS 5.7.4 excludes (regolibrary#644); the CEL policy has no such " +
-			"exemption, so it fails two resources every cluster has",
-		expect: []string{
-			"endpoints-in-default-namespace/kubernetes-default-allowed /v1/default/Endpoints/kubernetes: rego=passed cel=failed",
-			"service-in-default-namespace/kubernetes-default-allowed /v1/default/Service/kubernetes: rego=passed cel=failed",
-		},
 		rules: []string{
 			// One control fanning out to seventeen rules, one per kind that must not
 			// live in the default namespace. Its verdict is the OR over all of them.
