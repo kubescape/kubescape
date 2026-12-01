@@ -387,10 +387,32 @@ func TestLoadIgnoreFilePatternsUTF32Rejected(t *testing.T) {
 	}
 }
 
+func TestLoadIgnoreFilePatternsUTF16LiteralReplacementCharacter(t *testing.T) {
+	// U+FFFD is a valid character, so a file that holds one is not malformed.
+	for _, endianness := range []unicode.Endianness{unicode.LittleEndian, unicode.BigEndian} {
+		var buf bytes.Buffer
+		writer := transform.NewWriter(&buf, unicode.UTF16(endianness, unicode.UseBOM).NewEncoder())
+		_, err := writer.Write([]byte("# copied from a log with a � in it\nsecrets/\n"))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+
+		root := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, IgnoreFileName), buf.Bytes(), 0o600))
+
+		filter, err := NewScanPathFilter(root, nil, true)
+		require.NoError(t, err)
+		require.NotNil(t, filter)
+		assert.Equal(t, []string{"secrets/"}, filter.Patterns())
+	}
+}
+
 func TestLoadIgnoreFilePatternsMalformedUTF16Rejected(t *testing.T) {
 	for name, content := range map[string][]byte{
-		"truncated code unit": []byte("\xff\xfes\x00e"),
-		"unpaired surrogate":  []byte("\xff\xfe\x00\xd8s\x00"),
+		"truncated code unit":           []byte("\xff\xfes\x00e"),
+		"unpaired surrogate":            []byte("\xff\xfe\x00\xd8s\x00"),
+		"lone low surrogate":            []byte("\xff\xfe\x00\xdcs\x00"),
+		"high surrogate at the end":     []byte("\xff\xfes\x00\x00\xd8"),
+		"big endian unpaired surrogate": []byte("\xfe\xff\xd8\x00\x00s"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
