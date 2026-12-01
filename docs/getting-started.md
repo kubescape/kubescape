@@ -259,6 +259,20 @@ To include dependencies, review their sources and explicitly prepare the chart
 with Helm before scanning, for example `helm dependency build /path/to/chart/`.
 That Helm command can access the network and modify the chart directory.
 
+Every regular file in a scanned Helm chart directory that is not excluded by
+`.helmignore`—including non-template assets and packaged `.tgz` dependencies—must
+be within `KUBESCAPE_MAX_FILE_SIZE` (default 32 MiB). Top-level `.tgz` chart
+archives and their entries are also limited only by `KUBESCAPE_MAX_FILE_SIZE`.
+However, Helm rejects any non-ignored loose file in a chart directory or any
+individual entry inside a packaged `charts/*.tgz` dependency larger than 5 MiB
+regardless of `KUBESCAPE_MAX_FILE_SIZE`, so raising the environment variable
+above 5 MiB does not allow oversized loose files or oversized `charts/*.tgz`
+dependency entries; `KUBESCAPE_MAX_FILE_SIZE` only tightens those limits below
+5 MiB or bounds top-level `.tgz` archives and their entries. Use `.helmignore`
+to exclude large non-chart assets or whole dependencies; root `.helmignore` rules
+do not exclude individual entries inside `charts/*.tgz` archives, so repackage a
+dependency without the oversized entry when a scan fails for that reason.
+
 #### Scan a Kustomize directory
 
 Kubescape automatically detects a Kustomize directory by the 
