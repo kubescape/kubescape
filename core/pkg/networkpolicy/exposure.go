@@ -79,6 +79,10 @@ type Exposure struct {
 	// traffic (such as an isolating policy with no ingress/egress rules, or an
 	// ipBlock rule whose except ranges completely cover the CIDR).
 	AdmitsNothing bool
+	// Uncertainty is non-zero when unsupported policy could change this
+	// classification (see WithUnsupportedPolicies). Level and Reason describe
+	// NetworkPolicy rules only and must then not be read as definitive.
+	Uncertainty Uncertainty
 }
 
 // AdmitsTraffic reports whether an Exposure represents actual traffic admission
@@ -99,6 +103,10 @@ func (e Exposure) AdmitsTraffic() bool {
 // materially different risk than the same CVE on an ExposureRestricted pod.
 // If idx is nil, the endpoint is not isolated and ExposureOpen is returned.
 func (idx *Index) IngressExposure(ep Endpoint) Exposure {
+	return idx.applyExposureUncertainty(idx.ingressExposure(ep), ep)
+}
+
+func (idx *Index) ingressExposure(ep Endpoint) Exposure {
 	if idx == nil || !idx.IsIsolated(ep, Ingress) {
 		return Exposure{Level: ExposureOpen, Reason: "no NetworkPolicy selects this endpoint for ingress; default allow"}
 	}
