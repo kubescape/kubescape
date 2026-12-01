@@ -339,6 +339,34 @@ func TestHelmValueOptions_MergeValues_RedactsURLCredentialsAndBlocksUnsafeRedire
 		}
 	})
 
+	t.Run("redacts passwords with a raw '@' before a raw '#', '?' or '/'", func(t *testing.T) {
+		const host = "charts.example.com"
+		offline := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("dial tcp: lookup " + req.URL.Hostname() + ": no such host")
+		})}
+		for _, sep := range []string{"#", "?", "/"} {
+			for _, prefix := range []string{"https://", "//", "ftp://"} {
+				// url.Parse takes "ci" as the password and "fixture" as the
+				// host, and the rest of the password lands in the path, query
+				// or fragment.
+				source := prefix + secretUser + ":ci@fixture" + sep + "pass-123@" + host + "/values.yaml"
+				t.Run(source, func(t *testing.T) {
+					assert.Equal(t, prefix+host+"/values.yaml", sanitizeHelmValueSource(source))
+					for _, opts := range []HelmValueOptions{
+						{ValueFiles: []string{source}},
+						{FileValues: []string{"k=" + source}},
+					} {
+						_, err := mergeBoundedHelmValuesWithClient(opts, nil, offline)
+						require.Error(t, err)
+						assert.NotContains(t, err.Error(), secretUser)
+						assert.NotContains(t, err.Error(), "fixture")
+						assert.NotContains(t, err.Error(), "pass-123")
+					}
+				})
+			}
+		}
+	})
+
 	t.Run("redacts scheme-relative URL userinfo in url.Error.URL and sanitizeHelmValueSource", func(t *testing.T) {
 		assert.Equal(t, "//other.example/values.yaml", sanitizeHelmValueSource("//"+secretUser+":"+secretPass+"@other.example/values.yaml"))
 		assert.Equal(t, "/tmp/user@org/values.yaml", sanitizeHelmValueSource("/tmp/user@org/values.yaml"))
