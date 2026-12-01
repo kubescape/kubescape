@@ -69,6 +69,9 @@ var (
 	// input but is not part of its build, so it was not scanned.
 	kustomizeNotInBuildReason = "not part of the scanned Kustomize build; scan this path on its own to include it"
 
+	// workspaceEscapeReason marks a file or symlink whose resolved target falls outside the workspace root.
+	workspaceEscapeReason = "file or symlink target escapes workspace root"
+
 	// ErrHelmLoadFailed is returned when a discovered Helm chart cannot be loaded.
 	ErrHelmLoadFailed = errors.New("failed to load Helm chart")
 
@@ -1165,10 +1168,9 @@ func (result KustomizeRenderResult) NotInBuildSkips(input string, scannedCharts 
 	}
 	charts := newDirSet(pathAliasesForPaths(scannedCharts))
 
-	// Unreadable folders are left to the plain-manifest pass, which reports them.
 	var skips []SkippedManifest
 	var leftOutDirs []string
-	directories, _ := listKustomizeDirs(input, filter)
+	directories, dirErrs := listKustomizeDirs(input, filter)
 	for _, directory := range directories {
 		if charts.containsAnyAlias(directory) || IsUnderAnyDir(directory, leftOutDirs) {
 			continue
@@ -1180,7 +1182,9 @@ func (result KustomizeRenderResult) NotInBuildSkips(input string, scannedCharts 
 		skips = append(skips, SkippedManifest{Path: directory, Reason: kustomizeNotInBuildReason})
 	}
 
-	files, _ := listFiles(input, filter)
+	files, fileErrs := listFiles(input, filter)
+	dirSkips, _ := unreadableDirectorySkips(append(dirErrs, fileErrs...))
+	skips = append(skips, dirSkips...)
 	files = excludeHelmChartMetadataFiles(excludeHelmTemplateFiles(files, scannedCharts))
 	leftOut := newDirSet(pathAliasesForPaths(leftOutDirs))
 	candidates := make([]string, 0, len(files))
@@ -1189,6 +1193,7 @@ func (result KustomizeRenderResult) NotInBuildSkips(input string, scannedCharts 
 			continue
 		}
 		if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, file) {
+			skips = append(skips, SkippedManifest{Path: file, Reason: workspaceEscapeReason})
 			continue
 		}
 		candidates = append(candidates, file)
@@ -1209,7 +1214,29 @@ func (result KustomizeRenderResult) NotInBuildSkips(input string, scannedCharts 
 			skips = append(skips, SkippedManifest{Path: file, Reason: kustomizeNotInBuildReason})
 		}
 	}
-	return skips
+	return DeduplicateSkippedManifests(skips)
+}
+
+// DeduplicateSkippedManifests returns skips with duplicate Path+Reason entries removed, preserving order.
+func DeduplicateSkippedManifests(skips []SkippedManifest) []SkippedManifest {
+	if len(skips) < 2 {
+		return skips
+	}
+	type skipKey struct {
+		path   string
+		reason string
+	}
+	seen := make(map[skipKey]struct{}, len(skips))
+	deduped := make([]SkippedManifest, 0, len(skips))
+	for _, s := range skips {
+		key := skipKey{path: s.Path, reason: s.Reason}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		deduped = append(deduped, s)
+	}
+	return deduped
 }
 
 // LoadResourcesFromNestedKustomizeDirectories preserves the existing nested-rendering API.
@@ -1397,7 +1424,7 @@ func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string,
 		for _, f := range files {
 			if !pathcontainment.IsPathContained(workspaceDir, f) {
 				logger.L().Ctx(ctx).Warning("Skipping file outside workspace root", helpers.String("path", f), helpers.String("workspace", workspaceDir))
-				skips = append(skips, SkippedManifest{Path: f, Reason: "file or symlink target escapes workspace root"})
+				skips = append(skips, SkippedManifest{Path: f, Reason: workspaceEscapeReason})
 				continue
 			}
 			containedFiles = append(containedFiles, f)
