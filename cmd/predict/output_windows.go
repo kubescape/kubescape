@@ -15,9 +15,13 @@ import (
 )
 
 type predictOutputTarget struct {
-	volumeSerial uint32
-	fileIndexHi  uint32
-	fileIndexLo  uint32
+	volumeSerial uint64
+	fileID       [16]byte
+}
+
+type winPredictFileIDInfo struct {
+	VolumeSerialNumber uint64
+	FileID             [16]byte
 }
 
 const (
@@ -26,16 +30,120 @@ const (
 	winPredictFileNameOpened uint32 = 0x8
 )
 
-// windowsPredictLongPath converts unprefixed paths approaching MAX_PATH to extended-length
-// Windows form before passing them directly to Win32 CreateFile calls.
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func skipWindowsUNCRoot(rest string) string {
+	idx := strings.IndexAny(rest, `/\`)
+	if idx < 0 {
+		return ""
+	}
+	rest = strings.TrimLeft(rest[idx+1:], `/\`)
+	idx = strings.IndexAny(rest, `/\`)
+	if idx < 0 {
+		return ""
+	}
+	return rest[idx:]
+}
+
+// windowsPathAfterVolume returns the portion of a Windows path that follows its
+// drive, UNC, or Win32/NT device namespace prefix without collapsing traversal
+// segments or rejecting extended-length forms.
+func windowsPathAfterVolume(path string) string {
+	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) || strings.HasPrefix(path, `\??\`) {
+		rest := path[4:]
+		if len(rest) >= 4 && strings.EqualFold(rest[:3], "UNC") && (rest[3] == '\\' || rest[3] == '/') {
+			return skipWindowsUNCRoot(rest[4:])
+		}
+		if len(rest) >= 2 && isASCIIAlpha(rest[0]) && rest[1] == ':' {
+			return rest[2:]
+		}
+		if idx := strings.IndexAny(rest, `/\`); idx >= 0 {
+			return rest[idx:]
+		}
+		return ""
+	}
+	if strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, `//`) {
+		return skipWindowsUNCRoot(strings.TrimLeft(path, `/\`))
+	}
+	if len(path) >= 2 && isASCIIAlpha(path[0]) && path[1] == ':' {
+		return path[2:]
+	}
+	return path
+}
+
+// rejectWindowsNamedStream rejects Windows Alternate Data Stream paths such as
+// "file.txt:stream" (including drive-relative and \\?\ / \??\ prefixed forms)
+// while preserving valid drive-qualified and UNC paths.
+func rejectWindowsNamedStream(path string) error {
+	afterVol := windowsPathAfterVolume(path)
+	base := afterVol
+	if idx := strings.LastIndexAny(afterVol, `/\`); idx >= 0 {
+		base = afterVol[idx+1:]
+	}
+	if strings.ContainsRune(base, ':') {
+		return fmt.Errorf("refusing to write output to Windows named stream %q", path)
+	}
+	return nil
+}
+
+// windowsPredictLongPath validates against named-stream paths, resolves
+// intermediate symlinked parent directories before collapsing "..", and converts
+// unprefixed paths approaching MAX_PATH to extended-length Windows form.
 func windowsPredictLongPath(path string) (string, error) {
+	if err := rejectWindowsNamedStream(path); err != nil {
+		return "", err
+	}
 	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\??\`) {
 		return path, nil
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+
+	var rawParent, base string
+	if idx := strings.LastIndexAny(path, `/\`); idx >= 0 {
+		rawParent = path[:idx+1]
+		base = path[idx+1:]
+	} else if len(path) >= 2 && isASCIIAlpha(path[0]) && path[1] == ':' {
+		rawParent = path[:2]
+		base = path[2:]
+	} else {
+		rawParent = "."
+		base = path
 	}
+
+	var abs string
+	if base == "" || base == "." || base == ".." {
+		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+			abs, err = filepath.Abs(resolved)
+			if err != nil {
+				return "", err
+			}
+		} else {
+			var absErr error
+			abs, absErr = filepath.Abs(path)
+			if absErr != nil {
+				return "", absErr
+			}
+		}
+	} else {
+		resolvedParent, err := filepath.EvalSymlinks(rawParent)
+		if err == nil {
+			absParent, absErr := filepath.Abs(resolvedParent)
+			if absErr != nil {
+				return "", absErr
+			}
+			abs = filepath.Join(absParent, base)
+		} else if errors.Is(err, os.ErrNotExist) {
+			var absErr error
+			abs, absErr = filepath.Abs(path)
+			if absErr != nil {
+				return "", absErr
+			}
+		} else {
+			return "", err
+		}
+	}
+
 	if len(abs) < 248 {
 		return abs, nil
 	}
@@ -63,14 +171,26 @@ func readPredictHandleIdentity(h windows.Handle, path string) (predictOutputTarg
 	if fileType != windows.FILE_TYPE_DISK {
 		return predictOutputTarget{}, fmt.Errorf("refusing to write output to non-regular file %q", path)
 	}
+
+	var fileIDInfo winPredictFileIDInfo
+	if err := windows.GetFileInformationByHandleEx(
+		h,
+		windows.FileIdInfo,
+		(*byte)(unsafe.Pointer(&fileIDInfo)),
+		uint32(unsafe.Sizeof(fileIDInfo)),
+	); err != nil {
+		return predictOutputTarget{}, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
 	return predictOutputTarget{
-		volumeSerial: fi.VolumeSerialNumber,
-		fileIndexHi:  fi.FileIndexHigh,
-		fileIndexLo:  fi.FileIndexLow,
+		volumeSerial: fileIDInfo.VolumeSerialNumber,
+		fileID:       fileIDInfo.FileID,
 	}, nil
 }
 
 func capturePredictOutputTarget(path string) (predictOutputTarget, bool, error) {
+	if err := rejectWindowsNamedStream(path); err != nil {
+		return predictOutputTarget{}, false, err
+	}
 	longPath, err := windowsPredictLongPath(path)
 	if err != nil {
 		return predictOutputTarget{}, false, fmt.Errorf("cannot inspect output path %q: %w", path, err)
@@ -213,8 +333,19 @@ func queryPredictWindowsVolumeFlags(h windows.Handle, dir string) (uint32, error
 	return 0, lastErr
 }
 
-func ensurePredictWindowsACLSupported(path string) error {
-	dir := filepath.Dir(path)
+func ensurePredictWindowsHandleACLSupported(h windows.Handle, dir string) error {
+	fsFlags, err := queryPredictWindowsVolumeFlags(h, dir)
+	if err != nil {
+		return fmt.Errorf("inspect output volume capabilities for %q: %w", dir, err)
+	}
+	if fsFlags&windows.FILE_PERSISTENT_ACLS == 0 {
+		return fmt.Errorf("refusing to write output file on volume without persistent ACL support: %q", dir)
+	}
+	return nil
+}
+
+func ensurePredictWindowsACLSupported(resolvedFilePath string) error {
+	dir := filepath.Dir(resolvedFilePath)
 	longDir, err := windowsPredictLongPath(dir)
 	if err != nil {
 		return fmt.Errorf("resolve output parent directory %q: %w", dir, err)
@@ -237,24 +368,13 @@ func ensurePredictWindowsACLSupported(path string) error {
 	}
 	defer func() { _ = windows.CloseHandle(h) }()
 
-	fsFlags, err := queryPredictWindowsVolumeFlags(h, dir)
-	if err != nil {
-		return fmt.Errorf("inspect output volume capabilities for %q: %w", dir, err)
-	}
-	if fsFlags&windows.FILE_PERSISTENT_ACLS == 0 {
-		return fmt.Errorf("refusing to create output file on volume without persistent ACL support: %q", dir)
-	}
-	return nil
+	return ensurePredictWindowsHandleACLSupported(h, dir)
 }
 
-func predictOwnerOnlyDACL() (*windows.ACL, error) {
-	tokenUser, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return nil, fmt.Errorf("resolve current Windows user SID: %w", err)
-	}
+func predictOwnerOnlyDACLForSID(sid *windows.SID) (*windows.ACL, error) {
 	var pinner runtime.Pinner
 	defer pinner.Unpin()
-	pinner.Pin(tokenUser.User.Sid)
+	pinner.Pin(sid)
 
 	entries := []windows.EXPLICIT_ACCESS{
 		{
@@ -264,7 +384,7 @@ func predictOwnerOnlyDACL() (*windows.ACL, error) {
 			Trustee: windows.TRUSTEE{
 				TrusteeForm:  windows.TRUSTEE_IS_SID,
 				TrusteeType:  windows.TRUSTEE_IS_USER,
-				TrusteeValue: windows.TrusteeValueFromSID(tokenUser.User.Sid),
+				TrusteeValue: windows.TrusteeValueFromSID(sid),
 			},
 		},
 	}
@@ -275,27 +395,66 @@ func predictOwnerOnlyDACL() (*windows.ACL, error) {
 	return dacl, nil
 }
 
+func predictOwnerOnlyDACL() (*windows.ACL, error) {
+	tokenUser, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, fmt.Errorf("resolve current Windows user SID: %w", err)
+	}
+	return predictOwnerOnlyDACLForSID(tokenUser.User.Sid)
+}
+
+func predictOwnerOnlySecurityDescriptor(pinner *runtime.Pinner) (*windows.SECURITY_DESCRIPTOR, *windows.ACL, *windows.Tokenuser, error) {
+	tokenUser, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("resolve current Windows user SID: %w", err)
+	}
+	pinner.Pin(tokenUser.User.Sid)
+	dacl, err := predictOwnerOnlyDACLForSID(tokenUser.User.Sid)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	sd, err := windows.NewSecurityDescriptor()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create Windows security descriptor: %w", err)
+	}
+	if err := sd.SetOwner(tokenUser.User.Sid, false); err != nil {
+		return nil, nil, nil, fmt.Errorf("set owner on Windows security descriptor: %w", err)
+	}
+	if err := sd.SetDACL(dacl, true, false); err != nil {
+		return nil, nil, nil, fmt.Errorf("set owner-only Windows DACL: %w", err)
+	}
+	if err := sd.SetControl(windows.SE_DACL_PROTECTED, windows.SE_DACL_PROTECTED); err != nil {
+		return nil, nil, nil, fmt.Errorf("protect Windows DACL inheritance: %w", err)
+	}
+	return sd, dacl, tokenUser, nil
+}
+
+func markPredictHandleForDelete(h windows.Handle) {
+	deleteFile := byte(1)
+	_ = windows.SetFileInformationByHandle(
+		h,
+		windows.FileDispositionInfo,
+		&deleteFile,
+		uint32(unsafe.Sizeof(deleteFile)),
+	)
+}
+
 func openNewPredictOutputFile(path string) (*os.File, error) {
-	if err := ensurePredictWindowsACLSupported(path); err != nil {
+	if err := rejectWindowsNamedStream(path); err != nil {
 		return nil, err
 	}
 	longPath, err := windowsPredictLongPath(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve output path %q: %w", path, err)
 	}
-	dacl, err := predictOwnerOnlyDACL()
-	if err != nil {
+	if err := ensurePredictWindowsACLSupported(longPath); err != nil {
 		return nil, err
 	}
-	sd, err := windows.NewSecurityDescriptor()
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	sd, dacl, tokenUser, err := predictOwnerOnlySecurityDescriptor(&pinner)
 	if err != nil {
-		return nil, fmt.Errorf("create Windows security descriptor: %w", err)
-	}
-	if err := sd.SetDACL(dacl, true, false); err != nil {
-		return nil, fmt.Errorf("set owner-only Windows DACL: %w", err)
-	}
-	if err := sd.SetControl(windows.SE_DACL_PROTECTED, windows.SE_DACL_PROTECTED); err != nil {
-		return nil, fmt.Errorf("protect Windows DACL inheritance: %w", err)
+		return nil, err
 	}
 
 	p16, err := windows.UTF16PtrFromString(longPath)
@@ -308,7 +467,7 @@ func openNewPredictOutputFile(path string) (*os.File, error) {
 	}
 	h, err := windows.CreateFile(
 		p16,
-		windows.GENERIC_WRITE|windows.WRITE_DAC,
+		windows.GENERIC_WRITE|windows.WRITE_DAC|windows.DELETE,
 		0,
 		&sa,
 		windows.CREATE_NEW,
@@ -317,22 +476,32 @@ func openNewPredictOutputFile(path string) (*os.File, error) {
 	)
 	runtime.KeepAlive(sd)
 	runtime.KeepAlive(dacl)
+	runtime.KeepAlive(tokenUser)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_FILE_EXISTS) || errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 			return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrExist}
 		}
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
+
+	if err := ensurePredictWindowsHandleACLSupported(h, filepath.Dir(longPath)); err != nil {
+		markPredictHandleForDelete(h)
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
 	return os.NewFile(uintptr(h), path), nil
 }
 
 func openExistingPredictOutputNoFollow(path string) (*os.File, error) {
-	if err := ensurePredictWindowsACLSupported(path); err != nil {
+	if err := rejectWindowsNamedStream(path); err != nil {
 		return nil, err
 	}
 	longPath, err := windowsPredictLongPath(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve output path %q: %w", path, err)
+	}
+	if err := ensurePredictWindowsACLSupported(longPath); err != nil {
+		return nil, err
 	}
 	p16, err := windows.UTF16PtrFromString(longPath)
 	if err != nil {
@@ -352,6 +521,10 @@ func openExistingPredictOutputNoFollow(path string) (*os.File, error) {
 	}
 
 	if _, err := readPredictHandleIdentity(h, path); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	if err := ensurePredictWindowsHandleACLSupported(h, filepath.Dir(longPath)); err != nil {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}

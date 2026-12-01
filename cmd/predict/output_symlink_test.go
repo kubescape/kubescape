@@ -84,15 +84,25 @@ func TestWriteOutput_RejectsSymlinkAndNonRegularTargets(t *testing.T) {
 			require.NoError(t, os.Chmod(victim, 0o644))
 		}
 
+		var removeErr, symlinkErr error
 		prevHook := beforeExistingPredictOutputOpen
 		t.Cleanup(func() { beforeExistingPredictOutputOpen = prevHook })
 		beforeExistingPredictOutputOpen = func(p string) {
-			_ = os.Remove(p)
-			_ = os.Symlink(victim, p)
+			removeErr = os.Remove(p)
+			if removeErr != nil {
+				return
+			}
+			symlinkErr = os.Symlink(victim, p)
 		}
 
 		err := writeOutput(res, "json", outputPath, false)
-		require.Error(t, err)
+		if isPredictSymlinkPrivilegeError(symlinkErr) {
+			t.Skipf("symlink creation requires elevated privilege on this host: %v", symlinkErr)
+		}
+		require.NoError(t, removeErr)
+		require.NoError(t, symlinkErr)
+		assert.NotErrorIs(t, err, os.ErrNotExist)
+		assertPredictSymlinkOpenRejected(t, err)
 
 		data, readErr := os.ReadFile(victim)
 		require.NoError(t, readErr)
@@ -113,14 +123,20 @@ func TestWriteOutput_RejectsSymlinkAndNonRegularTargets(t *testing.T) {
 		replacement := filepath.Join(tmpDir, "replacement.json")
 		require.NoError(t, os.WriteFile(replacement, []byte("keep-replacement"), 0o600))
 
+		var removeErr, renameErr error
 		prevHook := beforeExistingPredictOutputOpen
 		t.Cleanup(func() { beforeExistingPredictOutputOpen = prevHook })
 		beforeExistingPredictOutputOpen = func(p string) {
-			_ = os.Remove(p)
-			_ = os.Rename(replacement, p)
+			removeErr = os.Remove(p)
+			if removeErr != nil {
+				return
+			}
+			renameErr = os.Rename(replacement, p)
 		}
 
 		err := writeOutput(res, "json", outputPath, false)
+		require.NoError(t, removeErr)
+		require.NoError(t, renameErr)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "changed path")
 

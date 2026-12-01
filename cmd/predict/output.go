@@ -58,19 +58,19 @@ func openPredictOutputFile(outputFile string) (*os.File, error) {
 		return nil, err
 	}
 	if !existed {
-		f, err := openNewPredictOutputFile(outputFile)
-		if err == nil {
+		f, createErr := openNewPredictOutputFile(outputFile)
+		if createErr == nil {
 			return f, nil
 		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("cannot create output file %q: %w", outputFile, err)
+		if !errors.Is(createErr, os.ErrExist) {
+			return nil, fmt.Errorf("cannot create output file %q: %w", outputFile, createErr)
 		}
 		target, existed, err = capturePredictOutputTarget(outputFile)
 		if err != nil {
 			return nil, err
 		}
 		if !existed {
-			return nil, fmt.Errorf("cannot create output file %q: %w", outputFile, err)
+			return nil, fmt.Errorf("cannot create output file %q: %w", outputFile, createErr)
 		}
 	}
 	return openExistingPredictOutputForWrite(outputFile, target)
