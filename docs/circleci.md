@@ -67,7 +67,7 @@ Add a step to scan all Kubernetes manifests in the repository:
 
 Kubescape exits with code `1` if the compliance score is below the threshold, marking the CircleCI job as failed.
 
-> **Note:** `--compliance-threshold` only applies to `scan framework`, `scan control`, and `--view resource|control`. Using `kubescape scan .` without a framework does not enforce the compliance threshold.
+> **Note:** `--compliance-threshold` applies to `scan framework`, `scan control`, `scan workload`, and `--view resource` or `--view control`. It also applies when `--scan-contract` selects a policy, unless you explicitly pass `--view security`. A default `kubescape scan .` without a policy-selecting contract ignores the threshold.
 
 To scan a specific directory instead of the entire repository, pass the path explicitly:
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/anchore/grype/grype/vulnerability"
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
@@ -277,6 +278,9 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 
 				if watchMode {
 					return watchSecurityScan(cmd, ks, &scanInfo, policyIdentifiers)
+				}
+				if selectedContract == nil && commandFlagChanged(cmd, "compliance-threshold") {
+					logger.L().Warning("The security view ignores --compliance-threshold. Use 'kubescape scan framework all' or '--view resource' to enforce it.")
 				}
 				if err := securityScan(scanInfo, ks, policyIdentifiers); err != nil {
 					return err

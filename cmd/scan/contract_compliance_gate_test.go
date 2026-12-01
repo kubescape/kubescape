@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/prettylogger"
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/mocks"
@@ -363,15 +365,62 @@ func TestContractAllowWithoutFailureAppliesNoContractFloor(t *testing.T) {
 	assert.Nil(t, ks.scanned.ScanContract.GateResolution)
 }
 
-// TestScanWithoutContractKeepsSecurityViewExemption pins the documented
-// behavior this fix leaves alone: without a contract, the security view does
-// not enforce --compliance-threshold, and the resource view does.
-func TestScanWithoutContractKeepsSecurityViewExemption(t *testing.T) {
-	ks := &contractGateKubescape{complianceScore: 50}
-	require.NoError(t, runScanCommand(ks, ".", "--compliance-threshold", "80"))
+func TestScanComplianceThresholdWarning(t *testing.T) {
+	originalLogger := logger.L()
+	logger.InitLogger(prettylogger.LoggerName)
+	t.Cleanup(func() {
+		logger.InitLogger(originalLogger.LoggerName())
+		_ = logger.L().SetLevel(originalLogger.GetLevel())
+		logger.L().SetWriter(originalLogger.GetWriter())
+	})
+	require.NoError(t, logger.L().SetLevel("info"))
 
-	ks = &contractGateKubescape{complianceScore: 50}
-	require.EqualError(t, runScanCommand(ks, ".", "--view", "resource", "--compliance-threshold", "80"), complianceBreach("50.00", "80.00"))
+	tests := []struct {
+		name     string
+		args     []string
+		contract string
+		wantWarn bool
+		wantGate bool
+	}{
+		{name: "default security view", args: []string{".", "--compliance-threshold=80"}, wantWarn: true},
+		{name: "explicit security view", args: []string{".", "--view=Security", "--compliance-threshold=80"}, wantWarn: true},
+		{name: "threshold omitted", args: []string{"."}},
+		{name: "resource view", args: []string{".", "--view=resource", "--compliance-threshold=80"}, wantGate: true},
+		{name: "framework scan", args: []string{"framework", "nsa", ".", "--compliance-threshold=80"}, wantGate: true},
+		{name: "contract selects a policy", args: []string{".", "--compliance-threshold=80"}, contract: contractPolicyNSA, wantGate: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logFile, err := os.CreateTemp(t.TempDir(), "scan-log-*")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = logFile.Close() })
+			originalWriter := logger.L().GetWriter()
+			logger.L().SetWriter(logFile)
+			t.Cleanup(func() { logger.L().SetWriter(originalWriter) })
+
+			ks := &contractGateKubescape{complianceScore: 50}
+			args := tt.args
+			if tt.contract != "" {
+				args = append(args, "--scan-contract", writeScanContract(t, tt.contract))
+			}
+			err = runScanCommand(ks, args...)
+			if tt.wantGate {
+				require.EqualError(t, err, complianceBreach("50.00", "80.00"))
+			} else {
+				require.NoError(t, err)
+			}
+			require.NotNil(t, ks.scanned)
+
+			output, err := os.ReadFile(logFile.Name())
+			require.NoError(t, err)
+			const warning = "The security view ignores --compliance-threshold"
+			if tt.wantWarn {
+				assert.Equal(t, 1, strings.Count(string(output), warning), "%s", output)
+			} else {
+				assert.NotContains(t, string(output), warning)
+			}
+		})
+	}
 }
 
 // TestContractFleetScanEnforcesComplianceGatePerContext pins that the runner a
