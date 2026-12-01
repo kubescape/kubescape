@@ -485,6 +485,42 @@ func TestEncryptedRBACRelatedObjectsWithNamespaceAndSourcePathRoundTrip(t *testi
 	assert.Equal(t, "viewer-role", rb["roleRef"].(map[string]any)["name"])
 }
 
+// Some rules, such as the SSH exposure one (C-0042), attach a single object
+// rather than a list as relatedObjects.
+func TestEncryptedSingleRelatedObjectRoundTrip(t *testing.T) {
+	sourcePath := "/home/alice/acme-payroll-repo/deploy/ssh.yaml:12"
+	subject := objectsenvelopes.NewRegoResponseVectorObject(map[string]any{
+		"kind":      "Pod",
+		"name":      "bastion",
+		"namespace": "acme-sec",
+		"relatedObjects": map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Service",
+			"sourcePath": sourcePath,
+			"metadata":   map[string]any{"name": "payroll-ssh", "namespace": "acme-sec"},
+		},
+	})
+	originalID := subject.GetID()
+
+	encryptedJSON := encryptedReport(t, subject)
+	for _, secret := range []string{"bastion", "payroll-ssh", "acme-sec", "acme-payroll-repo", "ssh.yaml"} {
+		assert.NotContains(t, resourceSections(t, encryptedJSON), secret)
+	}
+
+	decryptedJSON, err := reportcrypto.DecryptReport(encryptedJSON, []byte(exceptionTestMasterKey))
+	require.NoError(t, err)
+	assert.NotContains(t, resourceSections(t, decryptedJSON), "ENC[")
+
+	decryptedID, object, _ := soleResource(t, decryptedJSON)
+	assert.Equal(t, originalID, decryptedID)
+	related, ok := object["relatedObjects"].(map[string]any)
+	require.True(t, ok, "a single related object stays a single object")
+	assert.Equal(t, sourcePath, related["sourcePath"])
+	meta := related["metadata"].(map[string]any)
+	assert.Equal(t, "payroll-ssh", meta["name"])
+	assert.Equal(t, "acme-sec", meta["namespace"])
+}
+
 func TestEncryptedTopLevelRoleBindingRoundTrip(t *testing.T) {
 	binding := workloadinterface.NewWorkloadObj(map[string]any{
 		"apiVersion": "rbac.authorization.k8s.io/v1",

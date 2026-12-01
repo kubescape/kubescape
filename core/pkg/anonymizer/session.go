@@ -1261,7 +1261,14 @@ func transformRegoRelatedObjects(
 		return m, nil
 	}
 
+	// Rules attach either one object or a list of them.
 	switch relatedList := rawRelated.(type) {
+	case map[string]any:
+		updated, err := transformEntry(relatedList)
+		if err != nil {
+			return err
+		}
+		regoObj.GetObject()[objectsenvelopes.RelatedObjectsKey] = updated
 	case []map[string]any:
 		for i, item := range relatedList {
 			updated, err := transformEntry(item)
