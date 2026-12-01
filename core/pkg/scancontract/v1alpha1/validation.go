@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"golang.org/x/mod/semver"
 	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 )
@@ -71,8 +72,8 @@ func validateContract(name string, contract Contract, options LoadOptions) error
 			if value == "" {
 				return fmt.Errorf("%s.policy.controlsVersion cannot be empty", prefix)
 			}
-			if strings.Contains(value, "/") {
-				return fmt.Errorf("%s.policy.controlsVersion %q cannot contain '/'", prefix, value)
+			if err := getter.ValidateReleaseTag(value); err != nil {
+				return fmt.Errorf("%s.policy.controlsVersion %q is invalid: %w", prefix, value, err)
 			}
 		}
 	}

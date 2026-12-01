@@ -301,3 +301,92 @@ func TestSetRegoObjectsWithFallbackChecksumVerificationFailure(t *testing.T) {
 
 	require.Equal(t, int32(2), signatureRequests.Load())
 }
+
+func TestValidateReleaseTag(t *testing.T) {
+	t.Parallel()
+
+	for _, valid := range []string{"v2.0.301", "v0.11", "1.2.3", "v1.2.3-rc1", "v1.2.3+build.5", "release_2024", "v10"} {
+		t.Run("valid/"+valid, func(t *testing.T) {
+			t.Parallel()
+			require.NoError(t, ValidateReleaseTag(valid))
+		})
+	}
+
+	invalid := []struct {
+		name string
+		tag  string
+	}{
+		{name: "empty", tag: ""},
+		{name: "whitespace only", tag: "   "},
+		{name: "dot", tag: "."},
+		{name: "dot dot", tag: ".."},
+		{name: "embedded dot dot", tag: "v2.0..1"},
+		{name: "leading dot", tag: ".v2.0.301"},
+		{name: "leading hyphen", tag: "-v2.0.301"},
+		{name: "forward slash", tag: "v2.0.301/evil"},
+		{name: "backslash", tag: `v2.0.301\evil`},
+		{name: "question mark", tag: "v2.0.301?foo=bar"},
+		{name: "hash", tag: "v2.0.301#frag"},
+		{name: "percent encoded", tag: "v2.0.301%2F.."},
+		{name: "space", tag: "v2.0.301 bar"},
+		{name: "at sign", tag: "v2.0.301@host"},
+		{name: "colon", tag: "https:"},
+		{name: "newline", tag: "v2.0.301\nbar"},
+	}
+
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateReleaseTag(tc.tag)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "invalid release tag")
+		})
+	}
+}
+
+func TestNewDownloadReleasedPolicyWithVersionRejectsInvalidTags(t *testing.T) {
+	t.Parallel()
+
+	for _, bad := range []string{"..", "v2.0..1", "../other/repo", `..\evil`, "v2.0.301?foo=bar", "v2.0.301#frag", "v2.0.301 bar"} {
+		t.Run(bad, func(t *testing.T) {
+			t.Parallel()
+
+			p := NewDownloadReleasedPolicyWithVersion(bad)
+			require.NotNil(t, p)
+			require.Empty(t, p.gs.URL, "invalid tag must not construct a download URL")
+
+			err := p.SetRegoObjects()
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "invalid release tag")
+
+			fallback, fbErr := p.SetRegoObjectsWithFallback()
+			require.False(t, fallback)
+			require.Error(t, fbErr)
+			require.Contains(t, fbErr.Error(), "invalid release tag")
+
+			_, ctrlErr := p.GetControl("C-0001")
+			require.ErrorContains(t, ctrlErr, "invalid release tag")
+
+			_, fwErr := p.GetFramework("nsa")
+			require.ErrorContains(t, fwErr, "invalid release tag")
+
+			_, fwsErr := p.GetFrameworks()
+			require.ErrorContains(t, fwsErr, "invalid release tag")
+
+			_, listFwErr := p.ListFrameworks()
+			require.ErrorContains(t, listFwErr, "invalid release tag")
+
+			_, listCtrlErr := p.ListControls()
+			require.ErrorContains(t, listCtrlErr, "invalid release tag")
+
+			_, ciErr := p.GetControlsInputs(context.Background(), "cluster")
+			require.ErrorContains(t, ciErr, "invalid release tag")
+
+			_, atErr := p.GetAttackTracks()
+			require.ErrorContains(t, atErr, "invalid release tag")
+
+			_, exErr := p.GetExceptions(context.Background(), "cluster")
+			require.ErrorContains(t, exErr, "invalid release tag")
+		})
+	}
+}

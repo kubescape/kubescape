@@ -157,11 +157,13 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 			if strings.TrimSpace(scanInfo.IncludeNamespaces) != "" && strings.TrimSpace(scanInfo.ExcludedNamespaces) != "" {
 				return fmt.Errorf("invalid arguments: --include-namespaces and --exclude-namespaces cannot be used together")
 			}
-			if strings.Contains(scanInfo.ControlsVersion, "/") {
-				return fmt.Errorf(
-					"invalid --controls-version %q: must be a regolibrary release tag and cannot contain '/'",
-					scanInfo.ControlsVersion,
-				)
+			if trimmedControlsVersion := strings.TrimSpace(scanInfo.ControlsVersion); trimmedControlsVersion != "" {
+				if err := getter.ValidateReleaseTag(trimmedControlsVersion); err != nil {
+					return fmt.Errorf("invalid --controls-version %q: %w", scanInfo.ControlsVersion, err)
+				}
+				scanInfo.ControlsVersion = trimmedControlsVersion
+			} else if scanInfo.ControlsVersion != "" {
+				return fmt.Errorf("invalid --controls-version %q: %w", scanInfo.ControlsVersion, getter.ValidateReleaseTag(scanInfo.ControlsVersion))
 			}
 			if err := validateBaselineFlags(cmd, &scanInfo); err != nil {
 				return err
