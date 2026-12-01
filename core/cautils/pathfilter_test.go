@@ -368,6 +368,42 @@ func TestLoadIgnoreFilePatternsUTF16(t *testing.T) {
 	}
 }
 
+func TestLoadIgnoreFilePatternsUTF32Rejected(t *testing.T) {
+	// UTF-32LE starts with the UTF-16LE byte order mark, so it would be decoded
+	// as UTF-16 and yield garbage patterns unless it is rejected first.
+	for name, content := range map[string][]byte{
+		"little endian": []byte("\xff\xfe\x00\x00s\x00\x00\x00e\x00\x00\x00"),
+		"big endian":    []byte("\x00\x00\xfe\xff\x00\x00\x00s\x00\x00\x00e"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(root, IgnoreFileName), content, 0o600))
+
+			filter, err := NewScanPathFilter(root, nil, true)
+			require.Error(t, err)
+			assert.Nil(t, filter)
+			assert.Contains(t, err.Error(), "UTF-32")
+		})
+	}
+}
+
+func TestLoadIgnoreFilePatternsMalformedUTF16Rejected(t *testing.T) {
+	for name, content := range map[string][]byte{
+		"truncated code unit": []byte("\xff\xfes\x00e"),
+		"unpaired surrogate":  []byte("\xff\xfe\x00\xd8s\x00"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(root, IgnoreFileName), content, 0o600))
+
+			filter, err := NewScanPathFilter(root, nil, true)
+			require.Error(t, err)
+			assert.Nil(t, filter)
+			assert.Contains(t, err.Error(), "invalid UTF-16")
+		})
+	}
+}
+
 func TestLoadIgnoreFilePatternsBOMOnlyFile(t *testing.T) {
 	root := t.TempDir()
 	writeIgnoreFile(t, root, "\xef\xbb\xbf")

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"golang.org/x/text/encoding/unicode"
@@ -247,18 +248,37 @@ func LoadIgnoreFilePatterns(root string) ([]string, error) {
 // decodeIgnoreFile normalises the encodings editors commonly write on Windows.
 // A UTF-8 BOM is dropped, and a UTF-16 file carrying a BOM is decoded to UTF-8
 // so that its patterns do not keep the NUL bytes of the original encoding.
+// UTF-32 is rejected rather than guessed at, since its byte order marks overlap
+// the UTF-16 ones and decoding it as UTF-16 would produce garbage patterns.
 func decodeIgnoreFile(content []byte) ([]byte, error) {
-	if bytes.HasPrefix(content, []byte("\xef\xbb\xbf")) {
+	switch {
+	case bytes.HasPrefix(content, []byte("\xef\xbb\xbf")):
 		return content[len("\xef\xbb\xbf"):], nil
-	}
-	if bytes.HasPrefix(content, []byte("\xff\xfe")) || bytes.HasPrefix(content, []byte("\xfe\xff")) {
-		decoded, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder(), content)
-		if err != nil {
-			return nil, err
-		}
-		return decoded, nil
+	case bytes.HasPrefix(content, []byte("\xff\xfe\x00\x00")), bytes.HasPrefix(content, []byte("\x00\x00\xfe\xff")):
+		// UTF-32 marks are checked first: UTF-32LE starts with the UTF-16LE mark.
+		return nil, errors.New("unsupported UTF-32 encoding, save the file as UTF-8 or UTF-16")
+	case bytes.HasPrefix(content, []byte("\xff\xfe")), bytes.HasPrefix(content, []byte("\xfe\xff")):
+		return decodeUTF16(content)
 	}
 	return content, nil
+}
+
+// decodeUTF16 converts a BOM-prefixed UTF-16 document to UTF-8 and refuses input
+// the decoder would silently paper over, so a typo cannot turn into a pattern
+// that excludes the wrong paths.
+func decodeUTF16(content []byte) ([]byte, error) {
+	if len(content)%2 != 0 {
+		return nil, errors.New("invalid UTF-16 input: truncated code unit")
+	}
+	decoded, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder(), content)
+	if err != nil {
+		return nil, fmt.Errorf("invalid UTF-16 input: %w", err)
+	}
+	// The decoder substitutes U+FFFD for unpaired surrogates instead of failing.
+	if bytes.ContainsRune(decoded, utf8.RuneError) {
+		return nil, errors.New("invalid UTF-16 input: undecodable code unit")
+	}
+	return decoded, nil
 }
 
 // Excluded reports whether path is kept out of the scan. Paths outside the filter root
