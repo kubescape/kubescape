@@ -435,8 +435,6 @@ var libraryReleaseFiles = []string{
 	"kubescape-validating-admission-policies.yaml",
 }
 
-// releaseTagPattern is the shape a cel-admission-library release tag may take.
-// It is deliberately an allowlist: the tag is interpolated into the release
 // validateReleaseTag rejects a tag that would change the shape of the release
 // URL rather than just name a release within it.
 func validateReleaseTag(tag string) error {

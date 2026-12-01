@@ -78,13 +78,21 @@ type releaseLoad struct {
 	err error
 }
 
+// releaseTagPattern is the shape a GitHub release tag may take. It is
+// deliberately an allowlist: the tag is interpolated into the release download
+// URL, so any character that carries meaning in a URL path has to stay out.
+// Requiring an alphanumeric first character also rules out "." and ".." on its
+// own. Real tags ("v2.0.301", "v0.11") and the usual semver decorations
+// ("v1.2.3-rc1", "v1.2.3+build.5") all satisfy it.
 var releaseTagPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
 
-// ValidateReleaseTag validates a GitHub release tag (e.g. "v2.0.301", "v0.11")
-// used in release download URL paths. It requires an alphanumeric first character,
-// restricts characters to [A-Za-z0-9._+-], and rejects ".." segments so the tag
-// cannot traverse path segments or inject query, fragment, or control characters
-// into release URLs.
+// ValidateReleaseTag rejects a tag that would change the shape of a GitHub
+// release URL rather than just name a release within it. Without this, a tag
+// can walk out of the kubescape release path entirely ("../../../../owner/repo/..."):
+// Go's HTTP client forwards "../" segments verbatim and GitHub resolves them
+// server-side, so assets can be served from an unrelated repository while logs
+// still name the requested release. Characters such as "?" or "#" are the same
+// class of bug without an attacker—they truncate or alter the URL path.
 func ValidateReleaseTag(tag string) error {
 	if strings.Contains(tag, "..") || !releaseTagPattern.MatchString(tag) {
 		return fmt.Errorf("invalid release tag %q: expected a release tag such as v2.0.301", tag)
