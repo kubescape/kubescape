@@ -1208,6 +1208,43 @@ func TestGetResourcesFromPathKeepsNoManifestErrorForUnsupportedTerraformOnlyDire
 	assert.Empty(t, skips)
 }
 
+// A folder whose only Terraform resources are all left out is not a folder
+// without manifests. The error says nothing could be scanned, and why.
+func TestGetResourcesFromPathExplainsTerraformOnlyDirectoryWithEveryResourceLeftOut(t *testing.T) {
+	for name, contents := range map[string]string{
+		"variable without a value": `variable "img" {}
+
+resource "kubernetes_pod_v1" "p" {
+  metadata { name = "p" }
+  spec {
+    container {
+      name  = "c"
+      image = var.img
+    }
+  }
+}
+`,
+		"yamldecode manifest": `resource "kubernetes_manifest" "m" {
+  manifest = yamldecode("{apiVersion: v1, kind: Pod, metadata: {name: decoded}}")
+}
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeTerraformFixture(t, dir, contents)
+
+			_, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+
+			require.Error(t, err)
+			assert.Nil(t, workloads)
+			require.Len(t, skips, 1)
+			assert.ErrorIs(t, err, ErrNoScannableResources)
+			assert.NotErrorIs(t, err, cautils.ErrNoManifestFiles)
+			assert.Contains(t, err.Error(), skips[0].Reason)
+		})
+	}
+}
+
 func TestGetResourcesFromPathLoadsMixedYamlAndTerraformDirectory(t *testing.T) {
 	dir := t.TempDir()
 	writeTerraformFixture(t, dir, terraformPodFixture)
