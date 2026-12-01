@@ -172,7 +172,11 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 		finalizedReport.ReportGenerationTime = time.Now().UTC()
 	}
 	if finalizedReport.ClusterName == "" {
-		finalizedReport.ClusterName = cautils.AdoptClusterName(scanContextName(opaSessionObj))
+		name := scanContextName(opaSessionObj)
+		if !strings.HasPrefix(name, "ENC[AES256_GCM,") {
+			name = cautils.AdoptClusterName(name)
+		}
+		finalizedReport.ClusterName = name
 	}
 	if finalizedReport.ReportID == "" {
 		finalizedReport.ReportID = opaSessionObj.SessionID

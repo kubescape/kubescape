@@ -1795,3 +1795,63 @@ func TestTransformSession_MarksSourcePathsAnonymized(t *testing.T) {
 		assert.NotEqual(t, "deploy.yaml", source.RelativePath, "path should be a pseudonym")
 	}
 }
+
+func TestTransformSession_ReportClusterName(t *testing.T) {
+	const rawContext = "arn:aws:eks:us-east-1:123456789012:cluster/payments-prod"
+
+	t.Run("hide adopts and pseudonymizes context name", func(t *testing.T) {
+		session := cautils.NewOPASessionObjMock()
+		session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Cluster
+		session.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{
+			ContextName: rawContext,
+		}
+
+		require.NoError(t, transformSession(session, NewMapping(), NewMappingTransformer()))
+		assert.True(t, strings.HasPrefix(session.Report.ClusterName, "cluster-"), "got %q", session.Report.ClusterName)
+		assert.NotContains(t, session.Report.ClusterName, "payments-prod")
+	})
+
+	t.Run("encrypt adopts context name before encrypting", func(t *testing.T) {
+		dek, err := reportcrypto.GenerateDEK()
+		require.NoError(t, err)
+		reportKey := reportcrypto.UnboundReportKey(dek)
+
+		session := cautils.NewOPASessionObjMock()
+		session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Cluster
+		session.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{
+			ContextName: rawContext,
+		}
+
+		require.NoError(t, transformSession(session, NewMapping(), NewEncryptionTransformer(reportKey)))
+		assert.True(t, strings.HasPrefix(session.Report.ClusterName, "ENC[AES256_GCM,"), "got %q", session.Report.ClusterName)
+		decrypted, err := reportKey.DecryptString(session.Report.ClusterName)
+		require.NoError(t, err)
+		assert.Equal(t, cautils.AdoptClusterName(rawContext), decrypted)
+	})
+
+	t.Run("encrypts pre-populated Report.ClusterName", func(t *testing.T) {
+		dek, err := reportcrypto.GenerateDEK()
+		require.NoError(t, err)
+		reportKey := reportcrypto.UnboundReportKey(dek)
+
+		session := cautils.NewOPASessionObjMock()
+		session.Report.ClusterName = "custom-cluster"
+
+		require.NoError(t, transformSession(session, NewMapping(), NewEncryptionTransformer(reportKey)))
+		decrypted, err := reportKey.DecryptString(session.Report.ClusterName)
+		require.NoError(t, err)
+		assert.Equal(t, "custom-cluster", decrypted)
+	})
+
+	t.Run("leaves empty on non-cluster scan without cluster metadata", func(t *testing.T) {
+		dek, err := reportcrypto.GenerateDEK()
+		require.NoError(t, err)
+		reportKey := reportcrypto.UnboundReportKey(dek)
+
+		session := cautils.NewOPASessionObjMock()
+		session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.File
+
+		require.NoError(t, transformSession(session, NewMapping(), NewEncryptionTransformer(reportKey)))
+		assert.Empty(t, session.Report.ClusterName)
+	})
+}

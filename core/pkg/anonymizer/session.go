@@ -12,6 +12,7 @@ import (
 
 	"github.com/kubescape/k8s-interface/cloudsupport"
 	cloudsupportv1 "github.com/kubescape/k8s-interface/cloudsupport/v1"
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
@@ -637,6 +638,23 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		session.PreservedEvidenceValues = newPreserved
 	}
 
+	// Populate and read the unencrypted clusterName before transformClusterMetadata
+	// replaces ClusterContextMetadata.ContextName, so FinalizeResults and
+	// JsonPrinter do not run AdoptClusterName on ciphertext or an ambient context.
+	var clusterName string
+	if session.Report != nil {
+		clusterName = session.Report.ClusterName
+		if clusterName == "" {
+			if session.Metadata != nil && session.Metadata.ContextMetadata.ClusterContextMetadata != nil && session.Metadata.ContextMetadata.ClusterContextMetadata.ContextName != "" {
+				clusterName = cautils.AdoptClusterName(session.Metadata.ContextMetadata.ClusterContextMetadata.ContextName)
+			} else if session.Report.Metadata.ContextMetadata.ClusterContextMetadata != nil && session.Report.Metadata.ContextMetadata.ClusterContextMetadata.ContextName != "" {
+				clusterName = cautils.AdoptClusterName(session.Report.Metadata.ContextMetadata.ClusterContextMetadata.ContextName)
+			} else if session.Metadata != nil && session.Metadata.ScanMetadata.ScanningTarget == reporthandlingv2.Cluster {
+				clusterName = cautils.AdoptClusterName(k8sinterface.GetContextName())
+			}
+		}
+	}
+
 	if session.Metadata != nil {
 		if err := transformRepoContextMetadata(session.Metadata.ContextMetadata.RepoContextMetadata, transformer); err != nil {
 			return err
@@ -675,6 +693,14 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 
 		if err := transformClusterMetadata(&session.Report.Metadata.ClusterMetadata, transformer); err != nil {
 			return err
+		}
+
+		if clusterName != "" {
+			transformedClusterName, err := transformValue(transformer, "cluster", clusterName)
+			if err != nil {
+				return err
+			}
+			session.Report.ClusterName = transformedClusterName
 		}
 
 		if err := remapControlResourceIDs(session.Report.SummaryDetails.Controls, transformer, idMapping); err != nil {

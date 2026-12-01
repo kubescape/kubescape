@@ -63,6 +63,10 @@ func DecryptReport(data, masterKey []byte) ([]byte, error) {
 		return nil, err
 	}
 
+	if err := decryptor.decryptStringField(decryptor.report, "clusterName", "clusterName", decryptIfEncrypted); err != nil {
+		return nil, err
+	}
+
 	if err := decryptor.decryptResources(); err != nil {
 		return nil, err
 	}
