@@ -78,3 +78,23 @@ func TestPrintVulnerabilityGitLabContainerScanning_MultiImageProvenanceAndGHSA(t
 	require.Len(t, v.Identifiers, 1)
 	assert.Equal(t, "ghsa", v.Identifiers[0].Type)
 }
+
+func TestPrintVulnerabilityGitLabContainerScanning_BackfillsDuplicateImage(t *testing.T) {
+	base := writeJSONReport(t, imageDocument("nginx:1.26"))
+	finding := testMatch{"CVE-TEST", "High", "curl", "1.0", "apk", nil}
+	head := writeJSONReport(t, []any{
+		imageDocument("nginx:1.27"),
+		imageDocument("", finding),
+		imageDocument("redis:7.2", finding),
+		imageDocument("redis:7.4", finding),
+	})
+	cs, err := ComputeVulnerabilities(base, head)
+	require.NoError(t, err)
+
+	var out bytes.Buffer
+	require.NoError(t, PrintVulnerabilityGitLabContainerScanning(&out, cs, ""))
+	var report diffGitLabContainerScanningReport
+	require.NoError(t, json.Unmarshal(out.Bytes(), &report))
+	require.Len(t, report.Vulnerabilities, 1)
+	assert.Equal(t, "redis:7.2", report.Vulnerabilities[0].Location.Image)
+}
