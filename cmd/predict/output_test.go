@@ -105,6 +105,167 @@ func TestWriteTable(t *testing.T) {
 	assert.Contains(t, outVerbose, "passing-app")
 }
 
+func TestWriteMarkdown(t *testing.T) {
+	res := sampleResult()
+
+	t.Run("non-verbose shows only failing workloads and violation details", func(t *testing.T) {
+		var buf bytes.Buffer
+		err := writeMarkdown(&buf, res, false)
+		require.NoError(t, err)
+		out := buf.String()
+
+		assert.Contains(t, out, "# Kubescape PSS Prediction Report")
+		assert.Contains(t, out, "| Namespace | test-ns |")
+		assert.Contains(t, out, "| Target Level | Restricted |")
+		assert.Contains(t, out, "| Passing | 1 |")
+		assert.Contains(t, out, "| Failing | 1 |")
+		assert.Contains(t, out, "| test-ns | Deployment/failing-app | FAIL | Baseline | 1 |")
+		assert.NotContains(t, out, "passing-app")
+		assert.Contains(t, out, "## Violation Details")
+		assert.Contains(t, out, "| test-ns/Deployment/failing-app | Capabilities | main | Restricted | container 'main' must drop ALL capabilities |")
+	})
+
+	t.Run("verbose includes passing workloads", func(t *testing.T) {
+		var buf bytes.Buffer
+		err := writeMarkdown(&buf, res, true)
+		require.NoError(t, err)
+		out := buf.String()
+
+		assert.Contains(t, out, "| test-ns | Deployment/failing-app | FAIL | Baseline | 1 |")
+		assert.Contains(t, out, "| test-ns | Pod/passing-app | PASS | Restricted | 0 |")
+	})
+
+	t.Run("all passing non-verbose renders clean pass summary", func(t *testing.T) {
+		passing := pss.NamespaceResult{
+			Namespace:             "prod",
+			TargetLevel:           pss.Restricted,
+			TotalWorkloads:        1,
+			PassingWorkloads:      1,
+			CurrentEffectiveLevel: pss.Restricted,
+			Results: []pss.WorkloadResult{
+				{Kind: "Pod", Name: "safe", PassesAt: pss.Restricted},
+			},
+		}
+		var buf bytes.Buffer
+		err := writeMarkdown(&buf, passing, false)
+		require.NoError(t, err)
+		assert.Contains(t, buf.String(), "All 1 workload(s) pass at **Restricted**.")
+	})
+
+	t.Run("all undecodable workloads reports incomplete evaluation instead of all passing", func(t *testing.T) {
+		undecodable := pss.NamespaceResult{
+			Namespace:             "prod",
+			TargetLevel:           pss.Restricted,
+			TotalWorkloads:        2,
+			PassingWorkloads:      0,
+			FailingWorkloads:      0,
+			UnevaluatedWorkloads:  2,
+			CurrentEffectiveLevel: pss.Privileged,
+			DecodeWarnings:        []string{"bad1.yaml: invalid YAML", "bad2.yaml: invalid YAML"},
+		}
+		var buf bytes.Buffer
+		err := writeMarkdown(&buf, undecodable, false)
+		require.NoError(t, err)
+		out := buf.String()
+		assert.Contains(t, out, "Evaluation incomplete: 2 workload(s) could not be evaluated; no workloads passed.")
+		assert.NotContains(t, out, "All 0 workload(s) pass")
+	})
+
+	t.Run("mixed passing and unevaluated workloads reports incomplete evaluation in non-verbose mode", func(t *testing.T) {
+		mixed := pss.NamespaceResult{
+			Namespace:             "prod",
+			TargetLevel:           pss.Restricted,
+			TotalWorkloads:        2,
+			PassingWorkloads:      1,
+			FailingWorkloads:      0,
+			UnevaluatedWorkloads:  1,
+			CurrentEffectiveLevel: pss.Restricted,
+			DecodeWarnings:        []string{"bad.yaml: invalid YAML"},
+			Results: []pss.WorkloadResult{
+				{Kind: "Pod", Name: "safe", PassesAt: pss.Restricted},
+			},
+		}
+		var buf bytes.Buffer
+		err := writeMarkdown(&buf, mixed, false)
+		require.NoError(t, err)
+		out := buf.String()
+		assert.Contains(t, out, "Evaluation incomplete: 1 evaluated workload(s) pass at **Restricted**, but 1 workload(s) could not be evaluated.")
+		assert.NotContains(t, out, "All 1 workload(s) pass")
+	})
+
+	t.Run("distinguishes same-named workloads across namespaces in violation details", func(t *testing.T) {
+		multiNS := pss.NamespaceResult{
+			TargetLevel:           pss.Restricted,
+			TotalWorkloads:        2,
+			FailingWorkloads:      2,
+			CurrentEffectiveLevel: pss.Baseline,
+			Results: []pss.WorkloadResult{
+				{
+					Namespace: "team-a",
+					Kind:      "Deployment",
+					Name:      "api",
+					PassesAt:  pss.Baseline,
+					Violations: []pss.Violation{
+						{Check: "Capabilities", Container: "app", Level: pss.Restricted, Description: "must drop ALL"},
+					},
+				},
+				{
+					Namespace: "team-b",
+					Kind:      "Deployment",
+					Name:      "api",
+					PassesAt:  pss.Baseline,
+					Violations: []pss.Violation{
+						{Check: "RunAsNonRoot", Container: "app", Level: pss.Restricted, Description: "must set runAsNonRoot"},
+					},
+				},
+			},
+		}
+		var buf bytes.Buffer
+		err := writeMarkdown(&buf, multiNS, false)
+		require.NoError(t, err)
+		out := buf.String()
+		assert.Contains(t, out, "| team-a/Deployment/api | Capabilities |")
+		assert.Contains(t, out, "| team-b/Deployment/api | RunAsNonRoot |")
+	})
+
+	t.Run("escapes table delimiters, HTML tags, and newlines", func(t *testing.T) {
+		adversarial := pss.NamespaceResult{
+			Namespace:             "ns|1",
+			TargetLevel:           pss.Restricted,
+			TotalWorkloads:        1,
+			FailingWorkloads:      1,
+			UnevaluatedWorkloads:  1,
+			CurrentEffectiveLevel: pss.Baseline,
+			DecodeWarnings:        []string{"bad|manifest\n<script>alert(1)</script>"},
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Pod",
+					Name:     "app|1",
+					PassesAt: pss.Baseline,
+					Violations: []pss.Violation{
+						{
+							Check:       "Check|Name",
+							Level:       pss.Restricted,
+							Description: "line1\nline2|<img src=x>",
+						},
+					},
+				},
+			},
+		}
+		var buf bytes.Buffer
+		err := writeMarkdown(&buf, adversarial, false)
+		require.NoError(t, err)
+		out := buf.String()
+		assert.Contains(t, out, `ns\|1`)
+		assert.Contains(t, out, `app\|1`)
+		assert.Contains(t, out, `Check\|Name`)
+		assert.Contains(t, out, `line1 line2\|&lt;img src=x&gt;`)
+		assert.Contains(t, out, `bad\|manifest &lt;script&gt;alert(1)&lt;/script&gt;`)
+		assert.Contains(t, out, "Baseline (incomplete; see decode warnings)")
+		assert.Contains(t, out, "| Unevaluated | 1 |")
+	})
+}
+
 // TestWriteTable_WithDecodeWarnings verifies that unevaluated workloads and
 // decode warnings are displayed in the summary table before the summary line.
 func TestWriteTable_WithDecodeWarnings(t *testing.T) {
@@ -519,7 +680,7 @@ func TestWriteOutput_NestedDirectoryAndPermissions(t *testing.T) {
 	})
 
 	t.Run("supports all valid formats when writing to file", func(t *testing.T) {
-		formats := []string{"json", "table", "sarif", "junit", "pretty-printer"}
+		formats := []string{"json", "table", "sarif", "junit", "pretty-printer", "markdown"}
 		for _, fmtName := range formats {
 			outPath := filepath.Join(tmpDir, fmtName+"-report.out")
 			err := writeOutput(res, fmtName, outPath, true)

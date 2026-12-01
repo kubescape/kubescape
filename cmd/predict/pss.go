@@ -63,6 +63,9 @@ var pssCmdExamples = fmt.Sprintf(`
 
   # Scan and output SARIF for GitHub Code Scanning
   %[1]s predict pss ./manifests/ -f sarif -o pss.sarif
+
+  # Scan and output Markdown for pull request comments or CI job summaries
+  %[1]s predict pss ./manifests/ -f markdown -o pss-report.md
 `, cautils.ExecName())
 
 func getPSSCmd() *cobra.Command {
@@ -100,7 +103,7 @@ this namespace?" — without touching the cluster's admission configuration.`,
 	pssCmd.Flags().StringVarP(&flags.namespace, "namespace", "n", "", "Namespace to evaluate (cluster mode; required when no paths are given)")
 	pssCmd.Flags().StringVar(&flags.level, "level", "Restricted", "Target PSS level: Privileged, Baseline, or Restricted")
 	pssCmd.Flags().StringVar(&flags.workload, "workload", "", "Filter to a specific workload (Kind/Name or bare Name)")
-	pssCmd.Flags().StringVarP(&flags.format, "format", "f", "pretty-printer", `Output format: "pretty-printer", "json", "table", "sarif", "junit"`)
+	pssCmd.Flags().StringVarP(&flags.format, "format", "f", "pretty-printer", `Output format: "pretty-printer", "json", "table", "sarif", "junit", "markdown"`)
 	pssCmd.Flags().StringVarP(&flags.output, "output", "o", "", "Output file path (default: stdout)")
 	pssCmd.Flags().BoolVarP(&flags.verbose, "verbose", "v", false, "Show passing workloads in addition to failing ones")
 
@@ -108,7 +111,7 @@ this namespace?" — without touching the cluster's admission configuration.`,
 }
 
 // pssFormats lists supported output formats for the predict pss command.
-var pssFormats = []string{"pretty-printer", "json", "table", "sarif", "junit"}
+var pssFormats = []string{"pretty-printer", "json", "table", "sarif", "junit", "markdown"}
 
 func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 	// Validate level
