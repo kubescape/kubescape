@@ -683,13 +683,12 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 		if generated && !c.reserve(terraformValueSize(val, c.remaining)+len(name), path) {
 			continue
 		}
-		// A successful evaluation can still hide an unresolved reference through try or can.
-		if resource || generated {
-			checkReferences := len(attr.Expr.Variables()) > 0 || hasUnavailableTerraformFunctions(attr.Expr, evalCtx)
-			if !val.IsWhollyKnown() || (checkReferences && c.references.hasUnresolvableVariables(attr.Expr, evalCtx)) {
-				*c.errs = append(*c.errs, fmt.Errorf("%s: attribute %q contains unresolved references", path, name))
-				continue
-			}
+		// A successful evaluation can still hide an unresolved reference through try or can,
+		// in nested blocks as much as at the top of the resource.
+		checkReferences := len(attr.Expr.Variables()) > 0 || hasUnavailableTerraformFunctions(attr.Expr, evalCtx)
+		if !val.IsWhollyKnown() || (checkReferences && c.references.hasUnresolvableVariables(attr.Expr, evalCtx)) {
+			*c.errs = append(*c.errs, fmt.Errorf("%s: attribute %q contains unresolved references", path, name))
+			continue
 		}
 		value := attributeValueFor(path, name, ctyToGo(val))
 		if value == nil {

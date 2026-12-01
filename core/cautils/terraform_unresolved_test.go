@@ -401,3 +401,68 @@ resource "kubernetes_config_map_v1" "optional" {
 	assert.Equal(t, dir, skips[0].Path)
 	assert.ElementsMatch(t, []string{"kubernetes_config_map_v1.unresolved-try", "kubernetes_config_map_v1.unresolved-can"}, skips[0].Resources)
 }
+
+func TestLoadResourcesFromTerraform_TypedNestedTryAndCan(t *testing.T) {
+	pod := func(name, securityContext string) string {
+		return `
+resource "kubernetes_pod_v1" "` + name + `" {
+  spec {
+    container {
+      name  = "app"
+      image = "nginx:1.27.0"
+      security_context {
+        ` + securityContext + `
+      }
+    }
+  }
+}
+`
+	}
+	dir := writeTerraformTree(t, map[string]string{"main.tf": `
+variable "unset" {
+  type = bool
+}
+
+variable "settings" {
+  default = { privileged = true }
+}
+` +
+		pod("unresolved-try", "privileged = try(var.unset, false)") +
+		pod("unresolved-can", "privileged = can(var.unset)") +
+		pod("resolved", "privileged = try(var.settings.privileged, false)") +
+		pod("optional", "privileged = try(var.settings.missing, false)") +
+		`
+module "app" {
+  source     = "./app"
+  privileged = var.unset
+}
+`,
+		"app/main.tf": `
+variable "privileged" {}
+` + pod("from-module", "privileged = try(var.privileged, false)"),
+	})
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, nil)
+	require.NoError(t, err)
+	byName := workloadsByName(t, workloads)
+	assert.Equal(t, []string{"optional", "resolved"}, sortedNames(byName))
+	privileged := func(name string) interface{} {
+		require.Contains(t, byName, name)
+		spec := byName[name].GetObject()["spec"].(map[string]interface{})
+		container := spec["containers"].([]interface{})[0].(map[string]interface{})
+		return container["securityContext"].(map[string]interface{})["privileged"]
+	}
+	assert.Equal(t, true, privileged("resolved"))
+	assert.Equal(t, false, privileged("optional"))
+
+	require.NotEmpty(t, skips)
+	var resources []string
+	for _, skip := range skips {
+		resources = append(resources, skip.Resources...)
+	}
+	assert.ElementsMatch(t, []string{
+		"kubernetes_pod_v1.unresolved-try",
+		"kubernetes_pod_v1.unresolved-can",
+		"kubernetes_pod_v1.from-module",
+	}, resources)
+}

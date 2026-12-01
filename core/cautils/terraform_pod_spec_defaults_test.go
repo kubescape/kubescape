@@ -483,7 +483,14 @@ resource "kubernetes_pod_v1" "coalesce_unresolvable_try" {
 		Functions: terraformFunctions,
 	}
 	manifests, errs := extractTypedResources(parseTypedHCL(t, src), evalCtx)
-	require.Empty(t, errs, "try(...) suppresses diagnostics so no eval errors are returned")
+	resources, ok := onlyTerraformResourceErrors(errs)
+	require.True(t, ok, "a try(...) hiding an unresolvable reference leaves out only its resource: %v", errs)
+	assert.Equal(t, []string{
+		"kubernetes_pod_v1.unresolvable_try",
+		"kubernetes_pod_v1.resolvable_fallback",
+		"kubernetes_pod_v1.parenthesized_unresolvable_try",
+		"kubernetes_pod_v1.coalesce_unresolvable_try",
+	}, resources)
 	require.Len(t, manifests, 13)
 
 	byName := map[string]map[string]interface{}{}
@@ -494,8 +501,8 @@ resource "kubernetes_pod_v1" "coalesce_unresolvable_try" {
 	assert.NotContains(t, podSpecAt(t, byName["unresolvable_try"], "spec"), "automountServiceAccountToken",
 		"try(...) hiding an unresolvable reference must not apply provider default automountServiceAccountToken")
 
-	assert.Equal(t, false, podSpecAt(t, byName["resolvable_fallback"], "spec")["automountServiceAccountToken"],
-		"fallback value in try(...) must be preserved")
+	assert.NotContains(t, podSpecAt(t, byName["resolvable_fallback"], "spec"), "automountServiceAccountToken",
+		"fallback in try(...) hiding an unresolvable reference must not be used")
 
 	assert.Equal(t, true, podSpecAt(t, byName["resolvable_null"], "spec")["automountServiceAccountToken"],
 		"explicitly resolvable null in try(...) must take provider default")
@@ -741,7 +748,13 @@ resource "kubernetes_pod_v1" "coalesce_unresolvable" {
 `), 0o600))
 
 	workloads, errs := NewTerraformDirectory(dir).GetWorkloads(dir)
-	require.Empty(t, errs)
+	resources, ok := onlyTerraformResourceErrors(errs)
+	require.True(t, ok, "a try(...) hiding an unresolvable reference leaves out only its resource: %v", errs)
+	assert.ElementsMatch(t, []string{
+		"kubernetes_pod_v1.unresolvable_try",
+		"kubernetes_pod_v1.parenthesized_unresolvable",
+		"kubernetes_pod_v1.coalesce_unresolvable",
+	}, resources)
 
 	byName := map[string]map[string]interface{}{}
 	for _, list := range workloads {
@@ -758,12 +771,12 @@ resource "kubernetes_pod_v1" "coalesce_unresolvable" {
 		"local carrying null from declared variable must take provider default automountServiceAccountToken")
 	assert.Equal(t, true, podSpecAt(t, byName["pod-unused-fallback"], "spec")["automountServiceAccountToken"],
 		"local with unused fallback referencing missing variable must take provider default automountServiceAccountToken")
-	assert.NotContains(t, podSpecAt(t, byName["pod-unresolvable-try"], "spec"), "automountServiceAccountToken",
-		"local hiding an unresolvable reference in try(...) must not take provider default automountServiceAccountToken")
+	assert.NotContains(t, byName, "pod-unresolvable-try",
+		"local hiding an unresolvable reference in try(...) leaves the pod out")
 	assert.Equal(t, true, podSpecAt(t, byName["pod-parenthesized-unused-fallback"], "spec")["automountServiceAccountToken"],
 		"local with parenthesized unused fallback must take provider default automountServiceAccountToken")
-	assert.NotContains(t, podSpecAt(t, byName["pod-parenthesized-unresolvable"], "spec"), "automountServiceAccountToken",
-		"local with parenthesized unresolvable try(...) must not take provider default automountServiceAccountToken")
+	assert.NotContains(t, byName, "pod-parenthesized-unresolvable",
+		"local with parenthesized unresolvable try(...) leaves the pod out")
 	assert.Equal(t, true, podSpecAt(t, byName["pod-string-cond-true"], "spec")["automountServiceAccountToken"],
 		"local with string condition 'true' must take provider default automountServiceAccountToken")
 	assert.Equal(t, true, podSpecAt(t, byName["pod-string-cond-false"], "spec")["automountServiceAccountToken"],
@@ -774,8 +787,8 @@ resource "kubernetes_pod_v1" "coalesce_unresolvable" {
 		"local with coalesce unused fallback must preserve resolved boolean true")
 	assert.Equal(t, false, podSpecAt(t, byName["pod-coalesce-explicit-false"], "spec")["automountServiceAccountToken"],
 		"local with coalesce unused fallback must preserve resolved boolean false")
-	assert.NotContains(t, podSpecAt(t, byName["pod-coalesce-unresolvable"], "spec"), "automountServiceAccountToken",
-		"local with unresolvable coalesce inside try(...) must not take provider default automountServiceAccountToken")
+	assert.NotContains(t, byName, "pod-coalesce-unresolvable",
+		"local with unresolvable coalesce inside try(...) leaves the pod out")
 }
 
 // An attribute missing from a known value is an error that try() catches, as in

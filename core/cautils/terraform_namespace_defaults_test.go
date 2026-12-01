@@ -457,7 +457,15 @@ resource "kubernetes_service_account_v1" "template_wrap_try_unresolvable" {
 		Functions: terraformFunctions,
 	}
 	manifests, errs := extractTypedResources(parseTypedHCL(t, src), evalCtx)
-	require.Empty(t, errs, "try(...) suppresses diagnostics so no eval errors are returned")
+	resources, ok := onlyTerraformResourceErrors(errs)
+	require.True(t, ok, "a try(...) hiding an unresolvable reference leaves out only its resource: %v", errs)
+	assert.Equal(t, []string{
+		"kubernetes_service_account_v1.ci",
+		"kubernetes_role_binding_v1.reader",
+		"kubernetes_service_account_v1.parenthesized_unresolvable_try",
+		"kubernetes_service_account_v1.coalesce_unresolvable_try",
+		"kubernetes_service_account_v1.template_wrap_try_unresolvable",
+	}, resources)
 	require.Len(t, manifests, 14)
 
 	byName := map[string]map[string]interface{}{}
@@ -514,8 +522,8 @@ resource "kubernetes_service_account_v1" "template_wrap_try_unresolvable" {
 
 	s1 := subjects[1].(map[string]interface{})
 	assert.Equal(t, "deployer", s1["name"])
-	assert.Equal(t, "fallback-ns", s1["namespace"],
-		"fallback value in try(...) must be preserved")
+	assert.NotContains(t, s1, "namespace",
+		"fallback in try(...) hiding an unresolvable reference must not be used")
 
 	s2 := subjects[2].(map[string]interface{})
 	assert.Equal(t, "admin", s2["name"])
@@ -699,7 +707,14 @@ resource "kubernetes_service_account_v1" "template_wrap_unresolvable" {
 `), 0o600))
 
 	workloads, errs := NewTerraformDirectory(dir).GetWorkloads(dir)
-	require.Empty(t, errs)
+	resources, ok := onlyTerraformResourceErrors(errs)
+	require.True(t, ok, "a try(...) hiding an unresolvable reference leaves out only its resource: %v", errs)
+	assert.ElementsMatch(t, []string{
+		"kubernetes_service_account_v1.unresolvable_try",
+		"kubernetes_service_account_v1.parenthesized_unresolvable",
+		"kubernetes_service_account_v1.coalesce_unresolvable",
+		"kubernetes_service_account_v1.template_wrap_unresolvable",
+	}, resources)
 
 	byName := map[string]map[string]interface{}{}
 	for _, list := range workloads {
@@ -716,12 +731,12 @@ resource "kubernetes_service_account_v1" "template_wrap_unresolvable" {
 		"local carrying null from declared variable must take provider default namespace")
 	assert.Equal(t, "default", byName["unused-fallback"]["namespace"],
 		"local with unused fallback referencing missing variable must take provider default namespace")
-	assert.NotContains(t, byName["unresolvable-try"], "namespace",
-		"local hiding an unresolvable reference in try(...) must not take provider default namespace")
+	assert.NotContains(t, byName, "unresolvable-try",
+		"local hiding an unresolvable reference in try(...) leaves the service account out")
 	assert.Equal(t, "default", byName["parenthesized-unused-fallback"]["namespace"],
 		"local with parenthesized unused fallback must take provider default namespace")
-	assert.NotContains(t, byName["parenthesized-unresolvable"], "namespace",
-		"local with parenthesized unresolvable try(...) must not take provider default namespace")
+	assert.NotContains(t, byName, "parenthesized-unresolvable",
+		"local with parenthesized unresolvable try(...) leaves the service account out")
 	assert.Equal(t, "default", byName["string-cond-true"]["namespace"],
 		"local with string-valued condition 'true' must take provider default namespace")
 	assert.Equal(t, "default", byName["string-cond-false"]["namespace"],
@@ -730,14 +745,14 @@ resource "kubernetes_service_account_v1" "template_wrap_unresolvable" {
 		"local with caught evaluation diagnostic in try(...) falling back to null must take provider default namespace")
 	assert.Equal(t, "default", byName["coalesce-unused-fallback"]["namespace"],
 		"local with coalesce unused fallback must preserve resolved value")
-	assert.NotContains(t, byName["coalesce-unresolvable"], "namespace",
-		"local with unresolvable coalesce inside try(...) must not take provider default namespace")
+	assert.NotContains(t, byName, "coalesce-unresolvable",
+		"local with unresolvable coalesce inside try(...) leaves the service account out")
 	assert.Equal(t, "123", byName["coalesce-mixed-type"]["namespace"],
 		"local with mixed-type coalesce must resolve to string")
 	assert.Equal(t, "default", byName["template-wrap-try-null"]["namespace"],
 		"local with interpolation-wrapped try(...) falling back cleanly to null must take provider default namespace")
-	assert.NotContains(t, byName["template-wrap-unresolvable"], "namespace",
-		"local with interpolation-wrapped try(...) hiding unresolvable reference must not take provider default namespace")
+	assert.NotContains(t, byName, "template-wrap-unresolvable",
+		"local with interpolation-wrapped try(...) hiding unresolvable reference leaves the service account out")
 }
 
 // A key or attribute missing from a known value is an error that try() catches,
