@@ -24,11 +24,13 @@ type winPredictFileIDInfo struct {
 	FileID             [16]byte
 }
 
-const (
-	windowsPredictPathBufLen uint32 = 32768
-	winPredictVolumeNameDOS  uint32 = 0x0
-	winPredictFileNameOpened uint32 = 0x8
-)
+var queryPredictHandleVolumeFlags = func(h windows.Handle) (uint32, error) {
+	var fsFlags uint32
+	if err := windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, &fsFlags, nil, 0); err != nil {
+		return 0, err
+	}
+	return fsFlags, nil
+}
 
 func isASCIIAlpha(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
@@ -88,6 +90,16 @@ func rejectWindowsNamedStream(path string) error {
 	return nil
 }
 
+func toWindowsExtendedLength(abs string) string {
+	if strings.HasPrefix(abs, `\\?\`) || strings.HasPrefix(abs, `\??\`) || len(abs) < 248 {
+		return abs
+	}
+	if strings.HasPrefix(abs, `\\`) {
+		return `\\?\UNC\` + abs[2:]
+	}
+	return `\\?\` + abs
+}
+
 // windowsPredictLongPath validates against named-stream paths, resolves
 // intermediate symlinked parent directories before collapsing "..", and converts
 // unprefixed paths approaching MAX_PATH to extended-length Windows form.
@@ -111,46 +123,19 @@ func windowsPredictLongPath(path string) (string, error) {
 		base = path
 	}
 
-	var abs string
 	if base == "" || base == "." || base == ".." {
-		if resolved, err := filepath.EvalSymlinks(path); err == nil {
-			abs, err = filepath.Abs(resolved)
-			if err != nil {
-				return "", err
-			}
-		} else {
-			var absErr error
-			abs, absErr = filepath.Abs(path)
-			if absErr != nil {
-				return "", absErr
-			}
-		}
-	} else {
-		resolvedParent, err := filepath.EvalSymlinks(rawParent)
-		if err == nil {
-			absParent, absErr := filepath.Abs(resolvedParent)
-			if absErr != nil {
-				return "", absErr
-			}
-			abs = filepath.Join(absParent, base)
-		} else if errors.Is(err, os.ErrNotExist) {
-			var absErr error
-			abs, absErr = filepath.Abs(path)
-			if absErr != nil {
-				return "", absErr
-			}
-		} else {
-			return "", err
-		}
+		return "", fmt.Errorf("refusing to write output to non-regular file %q", path)
 	}
 
-	if len(abs) < 248 {
-		return abs, nil
+	resolvedParent, err := filepath.EvalSymlinks(rawParent)
+	if err != nil {
+		return "", err
 	}
-	if strings.HasPrefix(abs, `\\`) {
-		return `\\?\UNC\` + abs[2:], nil
+	absParent, err := filepath.Abs(resolvedParent)
+	if err != nil {
+		return "", err
 	}
-	return `\\?\` + abs, nil
+	return toWindowsExtendedLength(filepath.Join(absParent, base)), nil
 }
 
 func readPredictHandleIdentity(h windows.Handle, path string) (predictOutputTarget, error) {
@@ -193,6 +178,9 @@ func capturePredictOutputTarget(path string) (predictOutputTarget, bool, error) 
 	}
 	longPath, err := windowsPredictLongPath(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return predictOutputTarget{}, false, nil
+		}
 		return predictOutputTarget{}, false, fmt.Errorf("cannot inspect output path %q: %w", path, err)
 	}
 	p16, err := windows.UTF16PtrFromString(longPath)
@@ -235,18 +223,6 @@ func verifyOpenedPredictOutputTarget(f *os.File, path string, expected predictOu
 	return nil
 }
 
-func windowsPredictFinalPathByHandle(h windows.Handle) (string, error) {
-	buf := make([]uint16, windowsPredictPathBufLen)
-	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], windowsPredictPathBufLen, winPredictVolumeNameDOS|winPredictFileNameOpened)
-	if err != nil {
-		return "", err
-	}
-	if n == 0 || n >= windowsPredictPathBufLen {
-		return "", windows.ERROR_INSUFFICIENT_BUFFER
-	}
-	return windows.UTF16ToString(buf[:n]), nil
-}
-
 func normalizePredictWinPathForVolume(path string) string {
 	switch {
 	case strings.HasPrefix(path, `\\?\UNC\`):
@@ -258,98 +234,20 @@ func normalizePredictWinPathForVolume(path string) string {
 	}
 }
 
-func ensurePredictTrailingBackslash(path string) string {
-	if path == "" || strings.HasSuffix(path, `\`) {
-		return path
-	}
-	return path + `\`
-}
-
-func windowsPredictVolumeRootCandidates(path string) []string {
-	var candidates []string
-	add := func(root string) {
-		root = ensurePredictTrailingBackslash(root)
-		if root == "" {
-			return
-		}
-		for _, existing := range candidates {
-			if existing == root {
-				return
-			}
-		}
-		candidates = append(candidates, root)
-	}
-
-	normalized := normalizePredictWinPathForVolume(path)
-	for _, candidate := range []string{normalized, path} {
-		if candidate == "" {
-			continue
-		}
-		if p16, err := windows.UTF16PtrFromString(candidate); err == nil {
-			volBuf := make([]uint16, windowsPredictPathBufLen)
-			if err := windows.GetVolumePathName(p16, &volBuf[0], windowsPredictPathBufLen); err == nil {
-				volRoot := windows.UTF16ToString(volBuf[:])
-				add(normalizePredictWinPathForVolume(volRoot))
-				add(volRoot)
-			}
-		}
-		if vol := filepath.VolumeName(candidate); vol != "" {
-			add(normalizePredictWinPathForVolume(vol))
-			add(vol)
-		}
-	}
-	return candidates
-}
-
-func queryPredictWindowsVolumeFlags(h windows.Handle, dir string) (uint32, error) {
-	var fsFlags uint32
-	handleErr := windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, &fsFlags, nil, 0)
-	if handleErr == nil {
-		return fsFlags, nil
-	}
-
-	targetPath, err := windowsPredictFinalPathByHandle(h)
+func ensurePredictWindowsHandleACLSupported(h windows.Handle, target string) error {
+	fsFlags, err := queryPredictHandleVolumeFlags(h)
 	if err != nil {
-		absDir, absErr := filepath.Abs(dir)
-		if absErr != nil {
-			return 0, handleErr
-		}
-		targetPath = absDir
-	}
-
-	lastErr := handleErr
-	for _, root := range windowsPredictVolumeRootCandidates(targetPath) {
-		rootPtr, ptrErr := windows.UTF16PtrFromString(root)
-		if ptrErr != nil {
-			lastErr = ptrErr
-			continue
-		}
-		err = windows.GetVolumeInformation(rootPtr, nil, 0, nil, nil, &fsFlags, nil, 0)
-		if err == nil {
-			return fsFlags, nil
-		}
-		lastErr = err
-	}
-	return 0, lastErr
-}
-
-func ensurePredictWindowsHandleACLSupported(h windows.Handle, dir string) error {
-	fsFlags, err := queryPredictWindowsVolumeFlags(h, dir)
-	if err != nil {
-		return fmt.Errorf("inspect output volume capabilities for %q: %w", dir, err)
+		return fmt.Errorf("inspect output volume capabilities for %q: %w", target, err)
 	}
 	if fsFlags&windows.FILE_PERSISTENT_ACLS == 0 {
-		return fmt.Errorf("refusing to write output file on volume without persistent ACL support: %q", dir)
+		return fmt.Errorf("refusing to write output file on volume without persistent ACL support: %q", target)
 	}
 	return nil
 }
 
 func ensurePredictWindowsACLSupported(resolvedFilePath string) error {
 	dir := filepath.Dir(resolvedFilePath)
-	longDir, err := windowsPredictLongPath(dir)
-	if err != nil {
-		return fmt.Errorf("resolve output parent directory %q: %w", dir, err)
-	}
+	longDir := toWindowsExtendedLength(dir)
 	p16, err := windows.UTF16PtrFromString(longDir)
 	if err != nil {
 		return err
@@ -429,9 +327,9 @@ func predictOwnerOnlySecurityDescriptor(pinner *runtime.Pinner) (*windows.SECURI
 	return sd, dacl, tokenUser, nil
 }
 
-func markPredictHandleForDelete(h windows.Handle) {
+func markPredictHandleForDelete(h windows.Handle) error {
 	deleteFile := byte(1)
-	_ = windows.SetFileInformationByHandle(
+	return windows.SetFileInformationByHandle(
 		h,
 		windows.FileDispositionInfo,
 		&deleteFile,
@@ -484,8 +382,11 @@ func openNewPredictOutputFile(path string) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 
-	if err := ensurePredictWindowsHandleACLSupported(h, filepath.Dir(longPath)); err != nil {
-		markPredictHandleForDelete(h)
+	if err := ensurePredictWindowsHandleACLSupported(h, path); err != nil {
+		if delErr := markPredictHandleForDelete(h); delErr != nil {
+			_ = windows.CloseHandle(h)
+			return nil, fmt.Errorf("%w (additionally failed to delete rejected output file %q: %v)", err, path, delErr)
+		}
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}
@@ -524,7 +425,7 @@ func openExistingPredictOutputNoFollow(path string) (*os.File, error) {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}
-	if err := ensurePredictWindowsHandleACLSupported(h, filepath.Dir(longPath)); err != nil {
+	if err := ensurePredictWindowsHandleACLSupported(h, path); err != nil {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}

@@ -4,6 +4,7 @@ package predict
 
 import (
 	"errors"
+	"runtime"
 	"syscall"
 	"testing"
 
@@ -14,5 +15,9 @@ import (
 func assertPredictSymlinkOpenRejected(t *testing.T, err error) {
 	t.Helper()
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, syscall.ELOOP), "expected ELOOP from O_NOFOLLOW symlink open, got: %v", err)
+	expectedErrno := syscall.ELOOP
+	if runtime.GOOS == "freebsd" {
+		expectedErrno = syscall.EMLINK
+	}
+	assert.True(t, errors.Is(err, expectedErrno), "expected %v from O_NOFOLLOW symlink open on %s, got: %v", expectedErrno, runtime.GOOS, err)
 }
