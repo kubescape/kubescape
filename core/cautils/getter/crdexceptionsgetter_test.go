@@ -2,6 +2,7 @@ package getter
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -124,6 +125,155 @@ func TestCRDExceptionsGetter_GetExceptionsResolvesClusterNamespaceSelector(t *te
 	require.Len(t, exceptions[0].Resources, 1)
 	assert.Equal(t, "staging", exceptions[0].Resources[0].Attributes[identifiers.AttributeNamespace])
 	assert.Equal(t, "ClusterSecurityException", exceptions[0].Attributes["securityExceptionKind"])
+}
+
+func TestCRDExceptionsGetter_CachesIdenticalNamespaceSelectors(t *testing.T) {
+	selector := map[string]any{"matchLabels": map[string]any{"env": "staging"}}
+	dynamicClient := namespaceSelectorDynamicClient(
+		clusterNamespaceException("cse-a", "C-0003", selector),
+		clusterNamespaceException("cse-b", "C-0004", selector),
+	)
+	k8sClient := newNamespaceSelectorCountingClient(t, nil)
+	getter := &CRDExceptionsGetter{client: dynamicClient, k8sClient: k8sClient}
+
+	exceptions, err := getter.GetExceptions(context.Background(), "cluster-a")
+	require.NoError(t, err)
+	require.Len(t, exceptions, 2)
+	for _, exception := range exceptions {
+		require.Len(t, exception.Resources, 1)
+		assert.Equal(t, "staging", exception.Resources[0].Attributes[identifiers.AttributeNamespace])
+	}
+	assert.Equal(t, 1, k8sClient.namespaceListCalls, "identical selectors should share one namespace list")
+}
+
+func TestCRDExceptionsGetter_CachesCanonicalEquivalentNamespaceSelectors(t *testing.T) {
+	selector := map[string]any{"matchExpressions": []any{
+		map[string]any{"key": "env", "operator": "In", "values": []any{"staging"}},
+		map[string]any{"key": "team", "operator": "In", "values": []any{"blue"}},
+	}}
+	selectorWithReorderedRequirements := map[string]any{"matchExpressions": []any{
+		map[string]any{"key": "team", "operator": "In", "values": []any{"blue"}},
+		map[string]any{"key": "env", "operator": "In", "values": []any{"staging"}},
+	}}
+	dynamicClient := namespaceSelectorDynamicClient(
+		clusterNamespaceException("cse-a", "C-0003", selector),
+		clusterNamespaceException("cse-b", "C-0004", selectorWithReorderedRequirements),
+	)
+	k8sClient := newNamespaceSelectorCountingClient(t, nil)
+	getter := &CRDExceptionsGetter{client: dynamicClient, k8sClient: k8sClient}
+
+	exceptions, err := getter.GetExceptions(context.Background(), "cluster-a")
+	require.NoError(t, err)
+	require.Len(t, exceptions, 2)
+	for _, exception := range exceptions {
+		require.Len(t, exception.Resources, 1)
+		assert.Equal(t, "staging", exception.Resources[0].Attributes[identifiers.AttributeNamespace])
+	}
+	assert.Equal(t, 1, k8sClient.namespaceListCalls, "equivalent selectors with reordered requirements should share one namespace list")
+}
+
+func TestCRDExceptionsGetter_NamespaceSelectorCacheIsPerInvocation(t *testing.T) {
+	selector := map[string]any{"matchLabels": map[string]any{"env": "staging"}}
+	dynamicClient := namespaceSelectorDynamicClient(
+		clusterNamespaceException("cse-a", "C-0003", selector),
+		clusterNamespaceException("cse-b", "C-0004", selector),
+	)
+	k8sClient := newNamespaceSelectorCountingClient(t, nil)
+	getter := &CRDExceptionsGetter{client: dynamicClient, k8sClient: k8sClient}
+
+	for invocation := 0; invocation < 2; invocation++ {
+		exceptions, err := getter.GetExceptions(context.Background(), "cluster-a")
+		require.NoError(t, err)
+		require.Len(t, exceptions, 2)
+		for _, exception := range exceptions {
+			require.Len(t, exception.Resources, 1)
+			assert.Equal(t, "staging", exception.Resources[0].Attributes[identifiers.AttributeNamespace])
+		}
+	}
+	assert.Equal(t, 2, k8sClient.namespaceListCalls, "each GetExceptions invocation should perform a fresh lookup")
+}
+
+func TestNamespaceSelectorCacheResolveReturnsCancellationOnCacheHit(t *testing.T) {
+	k8sClient := newNamespaceSelectorCountingClient(t, nil)
+	cache := namespaceSelectorCache{
+		client: k8sClient,
+		values: make(map[string][]string),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	selector := metav1.LabelSelector{MatchLabels: map[string]string{"env": "staging"}}
+
+	names, err := cache.resolve(ctx, selector)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"staging"}, names)
+	assert.Equal(t, 1, k8sClient.namespaceListCalls)
+
+	cancel()
+	names, err = cache.resolve(ctx, selector)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, names)
+	assert.Equal(t, 1, k8sClient.namespaceListCalls, "a cancelled cache hit should not issue another namespace list")
+}
+
+func TestCRDExceptionsGetter_RetriesFailedNamespaceSelectorLookup(t *testing.T) {
+	selector := map[string]any{"matchLabels": map[string]any{"env": "staging"}}
+	dynamicClient := namespaceSelectorDynamicClient(
+		clusterNamespaceException("cse-fails", "C-0003", selector),
+		clusterNamespaceException("cse-retries", "C-0004", selector),
+	)
+	k8sClient := newNamespaceSelectorCountingClient(t, []error{errors.New("temporary namespace list failure")})
+	getter := &CRDExceptionsGetter{client: dynamicClient, k8sClient: k8sClient}
+
+	exceptions, err := getter.GetExceptions(context.Background(), "cluster-a")
+	require.NoError(t, err, "a failed CRD conversion is skipped while later CRDs continue")
+	require.Len(t, exceptions, 1)
+	assert.Contains(t, []string{"C-0003", "C-0004"}, exceptions[0].PosturePolicies[0].ControlID)
+	assert.Equal(t, 2, k8sClient.namespaceListCalls, "a failed namespace lookup must not populate the cache")
+}
+
+func namespaceSelectorDynamicClient(objects ...runtime.Object) dynamic.Interface {
+	listKinds := map[schema.GroupVersionResource]string{
+		securityExceptionGVR:        "SecurityExceptionList",
+		clusterSecurityExceptionGVR: "ClusterSecurityExceptionList",
+	}
+	return fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, objects...)
+}
+
+func clusterNamespaceException(name, controlID string, selector map[string]any) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubescape.io/v1beta1",
+		"kind":       "ClusterSecurityException",
+		"metadata":   map[string]any{"name": name},
+		"spec": map[string]any{
+			"match":   map[string]any{"namespaceSelector": selector},
+			"posture": []any{map[string]any{"controlID": controlID, "action": "alert_only"}},
+		},
+	}}
+}
+
+type namespaceSelectorCountingClient struct {
+	client.Client
+	namespaceListCalls int
+	listErrors         []error
+}
+
+func newNamespaceSelectorCountingClient(t *testing.T, listErrors []error) *namespaceSelectorCountingClient {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	base := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "staging", Labels: map[string]string{"env": "staging", "team": "blue"}}},
+	).Build()
+	return &namespaceSelectorCountingClient{Client: base, listErrors: listErrors}
+}
+
+func (c *namespaceSelectorCountingClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*corev1.NamespaceList); ok {
+		c.namespaceListCalls++
+		if c.namespaceListCalls <= len(c.listErrors) && c.listErrors[c.namespaceListCalls-1] != nil {
+			return c.listErrors[c.namespaceListCalls-1]
+		}
+	}
+	return c.Client.List(ctx, list, opts...)
 }
 
 type mockDynamicClient struct {
