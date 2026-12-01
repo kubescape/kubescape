@@ -429,8 +429,10 @@ func TestHelmValueOptions_MergeValues_RedactsURLCredentialsAndBlocksUnsafeRedire
 		const host = "charts.example.com"
 		for _, sep := range []string{"#", "?", "/"} {
 			// "123" parses with the user name as the host; "ci-secret" doesn't
-			// parse at all, so the client fails on the Location header itself.
-			for _, password := range []string{"123", "ci-secret"} {
+			// parse at all, so the client fails on the Location header itself;
+			// "ci@ci-secret" parses with part of the password as userinfo and
+			// the rest as the host.
+			for _, password := range []string{"123", "ci-secret", "ci@ci-secret"} {
 				location := "https://" + secretUser + ":" + password + sep + "pass-123@other.example/values.yaml"
 				t.Run(location, func(t *testing.T) {
 					// The source itself has no credentials, and any other host fails
