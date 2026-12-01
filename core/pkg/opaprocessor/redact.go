@@ -11,7 +11,9 @@ import (
 const redactedValue = "XXXXXX"
 
 var (
-	secretNamePattern = regexp.MustCompile(`password|passwd|secret|token|api[-_.]?key|access[-_.]?key|private[-_.]?key|credential`)
+	// Short names like pass, pwd, auth and bearer count only as the last part
+	// of a name, so --db-pass is a secret but --bypass and --auth-mode are not.
+	secretNamePattern = regexp.MustCompile(`password|passwd|passphrase|secret|token|api[-_.]?key|access[-_.]?key|private[-_.]?key|credential|connection[-_.]?string|(^|[-_.])(pass|pwd|auth|bearer)$`)
 
 	// Names like --token-auth-file or --tls-secret-name carry a path, a
 	// setting or a reference, not the secret itself.
@@ -20,6 +22,10 @@ var (
 	// The password in scheme://user:password@host. The password may itself
 	// contain '@', so it runs to the last '@' before the path, query or fragment.
 	urlPasswordPattern = regexp.MustCompile(`(://[^/?#\s:@]*:)[^/?#\s]*@`)
+
+	// A lone user info in an http(s) URL, as in https://TOKEN@github.com, is
+	// almost always a token.
+	urlTokenPattern = regexp.MustCompile(`(?i)(https?://)[^/?#\s:@]+@`)
 
 	assignmentNamePattern = regexp.MustCompile(`^-{0,2}[A-Za-z_][A-Za-z0-9_.-]*$`)
 	headerPattern         = regexp.MustCompile(`^([A-Za-z0-9_-]+):\s*\S`)
@@ -80,7 +86,65 @@ func redactURLPasswords(s string) string {
 	if !strings.Contains(s, "://") {
 		return s
 	}
-	return urlPasswordPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
+	s = urlPasswordPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
+	return urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
+}
+
+// Clients that take the password in an attached short flag, as in
+// mysql -uroot -pSECRET.
+var attachedPasswordTools = map[string]struct{}{
+	"mysql":      {},
+	"mariadb":    {},
+	"mysqldump":  {},
+	"mysqladmin": {},
+}
+
+// argState is what the words of a command line seen so far say about the
+// next one: the client being run, and whether the next word is a secret flag
+// value, a script for sh -c, or a curl user:password.
+type argState struct {
+	tool                                      string
+	pendingSecret, pendingScript, pendingUser bool
+}
+
+func (s *argState) next(word string) {
+	switch name := word[strings.LastIndex(word, "/")+1:]; name {
+	case "redis-cli", "curl":
+		s.tool = name
+	default:
+		if _, ok := attachedPasswordTools[name]; ok {
+			s.tool = name
+		}
+	}
+	s.pendingSecret = isSecretFlag(word) || s.tool == "redis-cli" && word == "-a"
+	s.pendingScript = isScriptFlag(word)
+	s.pendingUser = s.tool == "curl" && (word == "-u" || word == "--user")
+}
+
+// redactToolArg masks the password flags of a few common clients, mysql
+// -pSECRET and curl -uuser:SECRET or --user=user:SECRET, and otherwise
+// redacts word like any other argument.
+func redactToolArg(tool, word string) string {
+	if _, ok := attachedPasswordTools[tool]; ok && len(word) > 2 && strings.HasPrefix(word, "-p") {
+		return "-p" + redactedValue
+	}
+	if tool == "curl" {
+		if value, ok := strings.CutPrefix(word, "--user="); ok {
+			return "--user=" + redactUserPassword(value)
+		}
+		if len(word) > 2 && strings.HasPrefix(word, "-u") {
+			return "-u" + redactUserPassword(word[2:])
+		}
+	}
+	return redactArg(word)
+}
+
+// redactUserPassword masks the password of a user:password pair.
+func redactUserPassword(value string) string {
+	if user, password, ok := strings.Cut(value, ":"); ok && password != "" {
+		return user + ":" + redactedValue
+	}
+	return value
 }
 
 // isQuoted reports whether a raw shell word starts with a quote, which makes
@@ -112,19 +176,25 @@ func redactShell(script string) string {
 	script = redactURLPasswords(script)
 	var b strings.Builder
 	last := 0
-	pendingSecret, pendingScript := false, false
+	var state argState
 	for _, span := range shellWords(script) {
+		// A new command in a list or pipeline runs another client.
+		if strings.ContainsAny(script[last:span[0]], ";&|\n") {
+			state.tool = ""
+		}
 		raw := script[span[0]:span[1]]
 		word := shellUnquote(raw)
 		redacted := raw
 		var masked string
 		switch {
-		case pendingSecret && (isFlagValue(word) || isQuoted(raw) && !isBool(word)):
+		case state.pendingSecret && (isFlagValue(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
-		case pendingScript:
+		case state.pendingScript:
 			masked = redactShell(word)
+		case state.pendingUser && isFlagValue(word):
+			masked = redactUserPassword(word)
 		default:
-			masked = redactArg(word)
+			masked = redactToolArg(state.tool, word)
 		}
 		if masked != word {
 			redacted = masked
@@ -132,7 +202,7 @@ func redactShell(script string) string {
 				redacted = raw[:1] + masked + raw[:1]
 			}
 		}
-		pendingSecret, pendingScript = isSecretFlag(word), isScriptFlag(word)
+		state.next(word)
 		b.WriteString(script[last:span[0]])
 		b.WriteString(redacted)
 		last = span[1]
@@ -220,18 +290,20 @@ func shellUnquote(word string) string {
 // redactCommandLine masks secrets across parts as one argv, so a flag at the
 // end of command still applies to the value that starts args.
 func redactCommandLine(parts ...[]string) {
-	pendingSecret, pendingScript := false, false
+	var state argState
 	for _, argv := range parts {
 		for i, arg := range argv {
 			switch {
-			case pendingSecret && isFlagValue(arg):
+			case state.pendingSecret && isFlagValue(arg):
 				argv[i] = redactedValue
-			case pendingScript:
+			case state.pendingScript:
 				argv[i] = redactShell(arg)
+			case state.pendingUser && isFlagValue(arg):
+				argv[i] = redactUserPassword(arg)
 			default:
-				argv[i] = redactArg(arg)
+				argv[i] = redactToolArg(state.tool, arg)
 			}
-			pendingSecret, pendingScript = isSecretFlag(arg), isScriptFlag(arg)
+			state.next(arg)
 		}
 	}
 }
