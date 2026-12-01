@@ -404,6 +404,25 @@ func TestLoadIgnoreFilePatternsMalformedUTF16Rejected(t *testing.T) {
 	}
 }
 
+func TestLoadIgnoreFilePatternsUTF16LiteralReplacementChar(t *testing.T) {
+	// U+FFFD is a valid character, so a file containing one, for example in a
+	// comment, must still load instead of being rejected as malformed.
+	var buf bytes.Buffer
+	writer := transform.NewWriter(&buf, unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewEncoder())
+	_, err := writer.Write([]byte("# \uFFFD\nsecrets/\n"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, IgnoreFileName), buf.Bytes(), 0o600))
+
+	filter, err := NewScanPathFilter(root, nil, true)
+	require.NoError(t, err)
+	require.NotNil(t, filter)
+	assert.True(t, filter.Excluded(filepath.Join(root, "secrets", "token.yaml"), false))
+	assert.False(t, filter.Excluded(filepath.Join(root, "deploy.yaml"), false))
+}
+
 func TestLoadIgnoreFilePatternsBOMOnlyFile(t *testing.T) {
 	root := t.TempDir()
 	writeIgnoreFile(t, root, "\xef\xbb\xbf")

@@ -3,6 +3,7 @@ package cautils
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"unicode/utf8"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"golang.org/x/text/encoding/unicode"
@@ -270,15 +270,41 @@ func decodeUTF16(content []byte) ([]byte, error) {
 	if len(content)%2 != 0 {
 		return nil, errors.New("invalid UTF-16 input: truncated code unit")
 	}
+	if err := validateSurrogates(content); err != nil {
+		return nil, err
+	}
 	decoded, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder(), content)
 	if err != nil {
 		return nil, fmt.Errorf("invalid UTF-16 input: %w", err)
 	}
-	// The decoder substitutes U+FFFD for unpaired surrogates instead of failing.
-	if bytes.ContainsRune(decoded, utf8.RuneError) {
-		return nil, errors.New("invalid UTF-16 input: undecodable code unit")
-	}
 	return decoded, nil
+}
+
+// validateSurrogates rejects a document whose code units form an unpaired
+// surrogate, which the decoder would replace with U+FFFD. It looks at the code
+// units rather than the decoded text so that a literal U+FFFD, which is a valid
+// character, still loads.
+func validateSurrogates(content []byte) error {
+	order := binary.ByteOrder(binary.LittleEndian)
+	if bytes.HasPrefix(content, []byte("\xfe\xff")) {
+		order = binary.BigEndian
+	}
+	units := content[2:]
+	for i := 0; i+1 < len(units); i += 2 {
+		switch unit := order.Uint16(units[i:]); {
+		case unit >= 0xd800 && unit <= 0xdbff:
+			if i+3 >= len(units) {
+				return errors.New("invalid UTF-16 input: unpaired high surrogate")
+			}
+			if low := order.Uint16(units[i+2:]); low < 0xdc00 || low > 0xdfff {
+				return errors.New("invalid UTF-16 input: unpaired high surrogate")
+			}
+			i += 2
+		case unit >= 0xdc00 && unit <= 0xdfff:
+			return errors.New("invalid UTF-16 input: unpaired low surrogate")
+		}
+	}
+	return nil
 }
 
 // Excluded reports whether path is kept out of the scan. Paths outside the filter root
