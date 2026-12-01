@@ -140,6 +140,29 @@ module "app" {
 	}
 }
 
+func TestTerraformModuleCallWithSourceInOtherCase(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf": `
+module "app" {
+  source     = "./Modules/App"
+  name       = "web"
+  privileged = true
+}
+`,
+		"modules/app/main.tf": moduleAppTerraform,
+	})
+	if _, err := os.Stat(filepath.Join(dir, "Modules", "App")); err != nil {
+		t.Skip("file system is case-sensitive, so ./Modules/App is not modules/app")
+	}
+
+	for _, input := range []string{dir, filepath.Join(dir, "main.tf")} {
+		workloads, err := LoadResourcesFromTerraform(context.Background(), input)
+		require.NoError(t, err, input)
+		assert.Equal(t, map[string]interface{}{"web": true}, privilegedByDeployment(t, workloads),
+			"%s: the source names the module folder in other case, which this file system treats as the same folder", input)
+	}
+}
+
 func TestTerraformModuleCallValuesFromRootVariablesAndLocals(t *testing.T) {
 	dir := writeTerraformTree(t, map[string]string{
 		"main.tf": `

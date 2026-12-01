@@ -74,6 +74,29 @@ func terraformLocalModuleDir(callerDir string, source cty.Value) (string, bool) 
 	return filepath.Clean(filepath.Join(callerDir, filepath.FromSlash(s))), true
 }
 
+// terraformFoundModuleDir returns the directory in dirs that a module source
+// points to. On a file system that ignores case, "./Modules/App" opens the
+// folder "modules/app", so a directory that differs only in case is a match
+// when it is the same folder on disk.
+func terraformFoundModuleDir(moduleDir string, dirs map[string]bool) (string, bool) {
+	if dirs[moduleDir] {
+		return moduleDir, true
+	}
+	info, err := os.Stat(moduleDir)
+	if err != nil {
+		return "", false
+	}
+	for dir := range dirs {
+		if !strings.EqualFold(dir, moduleDir) {
+			continue
+		}
+		if dirInfo, err := os.Stat(dir); err == nil && os.SameFile(info, dirInfo) {
+			return dir, true
+		}
+	}
+	return "", false
+}
+
 // collectTerraformModuleCalls returns the module blocks with a local source in
 // files, with the value of each argument evaluated in the caller's context,
 // once per count or for_each instance. A module block whose count or for_each
@@ -224,7 +247,11 @@ func terraformModuleCallers(dirs []string, workspaceDir string) map[string][]str
 					continue
 				}
 				moduleDir, ok := terraformLocalModuleDir(dir, val)
-				if ok && moduleDir != dir && inDirs[moduleDir] && !slices.Contains(callers[moduleDir], dir) {
+				if !ok {
+					continue
+				}
+				moduleDir, ok = terraformFoundModuleDir(moduleDir, inDirs)
+				if ok && moduleDir != dir && !slices.Contains(callers[moduleDir], dir) {
 					callers[moduleDir] = append(callers[moduleDir], dir)
 				}
 			}
@@ -448,7 +475,11 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 // the root, to stop a module that calls itself.
 func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, stack []string) {
 	for _, call := range calls {
-		if !l.dirs[call.dir] || call.dir == l.root {
+		dir, found := terraformFoundModuleDir(call.dir, l.dirs)
+		if found {
+			call.dir = dir
+		}
+		if !found || call.dir == l.root {
 			// Not found under the scan root, excluded from the scan, or the
 			// scan root itself, which is scanned on its own.
 			continue
