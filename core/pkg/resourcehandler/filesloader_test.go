@@ -1353,6 +1353,50 @@ metadata:
 	assert.Equal(t, 1, counts["ConfigMap/standalone"], "a manifest outside the Kustomize directory must still be scanned")
 }
 
+func TestGetResourcesFromPath_KustomizeInputReportsWhatItsBuildLeavesOut(t *testing.T) {
+	dir := t.TempDir()
+	write := func(path, contents string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(path))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o750))
+		require.NoError(t, os.WriteFile(full, []byte(contents), 0o600))
+	}
+	pod := func(name string) string {
+		return "apiVersion: v1\nkind: Pod\nmetadata:\n  name: " + name + "\nspec:\n  containers:\n  - name: c\n    image: nginx:1.27.0\n"
+	}
+	write("kustomization.yaml", "resources:\n- base\ncomponents:\n- components/used\n")
+	write("base/kustomization.yaml", "resources:\n- pod.yaml\n")
+	write("base/pod.yaml", pod("web"))
+	write("base/unused.yaml", pod("unused"))
+	write("components/used/kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\nlabels:\n- pairs:\n    team: a\n")
+	write("overlays/prod/kustomization.yaml", "resources:\n- ../../base\nnameSuffix: -prod\n")
+	write("overlays/prod/extra.yaml", pod("prod-extra"))
+	write("extra/loose.yaml", pod("loose"))
+	write("extra/notes.yaml", "owner: someone\n")
+	write("extra/broken.yaml", "apiVersion: v1\nkind: Pod\nmetadata: [\n")
+	write("chart/Chart.yaml", "apiVersion: v2\nname: chart\nversion: 0.1.0\n")
+	write("chart/templates/pod.yaml", pod("from-chart"))
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+	require.NoError(t, err)
+
+	var names []string
+	for _, workload := range workloads {
+		names = append(names, workload.GetName())
+	}
+	assert.ElementsMatch(t, []string{"web", "from-chart"}, names, "only the selected build and the chart below it are scanned")
+
+	var skipped []string
+	for _, skip := range skips {
+		rel, err := filepath.Rel(dir, skip.Path)
+		require.NoError(t, err)
+		skipped = append(skipped, filepath.ToSlash(rel))
+		assert.NotEmpty(t, skip.Reason)
+	}
+	assert.ElementsMatch(t, []string{"base/unused.yaml", "overlays/prod", "extra/loose.yaml", "extra/broken.yaml"}, skipped,
+		"what the selected build leaves out is listed, once per other Kustomize folder")
+}
+
 // TestExcludeFilesUnderDirectories asserts that only sources inside the given
 // directories are dropped: siblings that merely share an ancestor, or unrelated
 // files, survive. The containment check is directory-aware, so a root located
