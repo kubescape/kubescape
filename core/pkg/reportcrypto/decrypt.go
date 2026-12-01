@@ -574,7 +574,8 @@ func DecryptResourceMetadata(
 }
 
 // decryptRegoRelatedObjects applies decryptFn to each related object of a
-// RegoResponseVectorObject and writes any updated object map back to the slice.
+// RegoResponseVectorObject, whether the rule attached one object or a list of
+// them, and writes any updated object map back.
 func decryptRegoRelatedObjects(
 	resource workloadinterface.IMetadata,
 	decryptFn func(workloadinterface.IMetadata) error,
@@ -604,6 +605,12 @@ func decryptRegoRelatedObjects(
 	}
 
 	switch relatedList := rawRelated.(type) {
+	case map[string]any:
+		updated, err := decryptEntry(relatedList)
+		if err != nil {
+			return err
+		}
+		regoObj.GetObject()[objectsenvelopes.RelatedObjectsKey] = updated
 	case []map[string]any:
 		for i, item := range relatedList {
 			updated, err := decryptEntry(item)
