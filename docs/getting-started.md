@@ -262,8 +262,10 @@ That Helm command can access the network and modify the chart directory.
 Every regular file in a scanned Helm chart directory that is not excluded by
 `.helmignore`—including non-template assets and packaged `.tgz` dependencies—must
 be within `KUBESCAPE_MAX_FILE_SIZE` (default 32 MiB). Top-level `.tgz` chart
-archives and their entries are also limited only by `KUBESCAPE_MAX_FILE_SIZE`.
-However, Helm rejects any non-ignored loose file in a chart directory or any
+archives and each of their entries must also fit within this limit. Helm also
+enforces a separate 100 MiB limit on the total decompressed chart size. A chart
+can exceed that limit even if every entry fits within `KUBESCAPE_MAX_FILE_SIZE`.
+Helm rejects any non-ignored loose file in a chart directory or any
 individual entry inside a packaged `charts/*.tgz` dependency larger than 5 MiB
 regardless of `KUBESCAPE_MAX_FILE_SIZE`, so raising the environment variable
 above 5 MiB does not allow oversized loose files or oversized `charts/*.tgz`
