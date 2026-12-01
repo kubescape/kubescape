@@ -204,6 +204,19 @@ func TestLoadResourcesFromFilesWithOnlyAnUnreadableDirectoryFindsNoManifests(t *
 	assertUnreadableDirectorySkip(t, skips, unreadable)
 }
 
+func TestLoadResourcesFromFilesReportsUnreadableFolderInKustomizeInput(t *testing.T) {
+	dir := t.TempDir()
+	writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n- pod.yaml\n")
+	writeManifestFixture(t, dir, "pod.yaml", validPodManifest)
+	unreadable := filepath.Join(dir, "cache")
+	makeUnreadableDir(t, unreadable)
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.NoError(t, err)
+	assert.Empty(t, workloads, "the kustomize render loads the folder, not the plain-YAML loader")
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
 func TestLoadResourcesFromTerraformAfterDirectoryReadError(t *testing.T) {
 	dir := resolvedTempDir(t)
 	makeUnreadableDir(t, filepath.Join(dir, "cache"))
