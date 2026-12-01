@@ -499,3 +499,15 @@ func TestPrintFleetReportShowsRetries(t *testing.T) {
 	assert.Contains(t, out, "scanned (2 attempts)", "a cluster that answered on a retry still shows it needed one")
 	assert.NotContains(t, out, "(1 attempts)")
 }
+
+func TestPrintFleetReport_NilSafety(t *testing.T) {
+	var buf bytes.Buffer
+	assert.NotPanics(t, func() {
+		PrintFleetReport(nil, nil)
+		PrintFleetReport(nil, &fleet.FleetReport{
+			Clusters: []fleet.ClusterResult{{ClusterID: "prod", Status: fleet.ClusterScanned}},
+		})
+		PrintFleetReport(&buf, nil)
+	})
+	assert.Empty(t, buf.String())
+}
