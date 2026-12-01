@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -215,6 +216,41 @@ func TestLoadResourcesFromFilesReportsUnreadableFolderInKustomizeInput(t *testin
 	require.NoError(t, err)
 	assert.Empty(t, workloads, "the kustomize render loads the folder, not the plain-YAML loader")
 	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestLoadResourcesFromFilesReportsUnreadableKustomizeRoot(t *testing.T) {
+	dir := t.TempDir()
+	kustomization := writeManifestFixture(t, dir, "kustomization.yaml", "resources: []\n")
+
+	// Allow direct lookups in the root while denying directory listings.
+	if runtime.GOOS == "windows" {
+		currentUser, err := user.Current()
+		require.NoError(t, err)
+		sid := "*" + currentUser.Uid
+		output, err := exec.Command("icacls", dir, "/deny", sid+":(RD)").CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		t.Cleanup(func() {
+			output, err := exec.Command("icacls", dir, "/remove:d", sid).CombinedOutput()
+			assert.NoError(t, err, "%s", output)
+		})
+	} else {
+		require.NoError(t, os.Chmod(dir, 0o111))
+		t.Cleanup(func() { assert.NoError(t, os.Chmod(dir, 0o700)) })
+	}
+	if _, err := os.ReadDir(dir); err == nil {
+		t.Skip("directory listing is allowed for the test user")
+	} else {
+		require.ErrorIs(t, err, os.ErrPermission)
+	}
+	_, err := os.Stat(kustomization)
+	require.NoError(t, err)
+	require.True(t, isKustomizeDirectory(dir))
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.ErrorIs(t, err, os.ErrPermission)
+	assert.ErrorContains(t, err, "failed to discover all manifest files")
+	assert.Empty(t, workloads)
+	assert.Empty(t, skips)
 }
 
 func TestLoadResourcesFromTerraformAfterDirectoryReadError(t *testing.T) {
