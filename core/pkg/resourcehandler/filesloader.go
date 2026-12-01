@@ -878,6 +878,16 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// Successful renderers already exclude their owned raw inputs. Preserve all
 	// remaining sources, even when their Kubernetes identities match.
 	if len(workloads) == 0 {
+		// Something was found but all of it was left out, such as Terraform
+		// resources with values that can't be resolved. Say that and why,
+		// instead of reporting that there were no manifest files at all.
+		if len(allSkips) > 0 && (filesErr == nil || errors.Is(filesErr, cautils.ErrNoManifestFiles)) {
+			reason := allSkips[0].Reason
+			if len(allSkips) > 1 {
+				reason = fmt.Sprintf("%s (and %d more skipped)", reason, len(allSkips)-1)
+			}
+			return "", nil, nil, allSkips, fmt.Errorf("%w for input %q: %s", ErrNoScannableResources, path, reason)
+		}
 		if filesErr != nil {
 			return "", nil, nil, allSkips, filesErr
 		}
