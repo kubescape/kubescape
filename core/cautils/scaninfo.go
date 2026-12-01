@@ -404,16 +404,20 @@ func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to read files from directory %q: %w", scanInfo.UseArtifactsFrom, err)
 	}
-	framework := &reporthandling.Framework{}
 	for _, f := range files {
 		if f.IsDir() {
+			continue
+		}
+		switch f.Name() {
+		case LocalControlInputsFilename, LocalExceptionsFilename, LocalAttackTracksFilename:
 			continue
 		}
 		filePath := filepath.Join(scanInfo.UseArtifactsFrom, f.Name())
 		file, err := readArtifactFile(filePath)
 		if err == nil {
-			if err := json.Unmarshal(file, framework); err == nil {
-				scanInfo.UseFrom = append(scanInfo.UseFrom, filepath.Join(scanInfo.UseArtifactsFrom, f.Name()))
+			var framework reporthandling.Framework
+			if err := json.Unmarshal(file, &framework); err == nil && framework.Name != "" {
+				scanInfo.UseFrom = append(scanInfo.UseFrom, filePath)
 			}
 		}
 	}

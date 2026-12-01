@@ -456,6 +456,20 @@ func TestLoadPolicyMultiPathFallback(t *testing.T) {
 		require.Equal(t, "MyFramework", fws[0].Name)
 	})
 
+	t.Run("GetFrameworks skips non-framework JSON objects with empty name", func(t *testing.T) {
+		t.Parallel()
+
+		tmpDir := t.TempDir()
+		controlsInputsPath := writeFile(t, tmpDir, "controls-inputs.json", `{"allowedRegistries": ["docker.io"]}`)
+		validPath := writeFile(t, tmpDir, "nsa.json", `{"name": "nsa", "controls": []}`)
+
+		p := NewLoadPolicy([]string{controlsInputsPath, validPath})
+		fws, err := p.GetFrameworks()
+		require.NoError(t, err)
+		require.Len(t, fws, 1)
+		require.Equal(t, "nsa", fws[0].Name)
+	})
+
 	t.Run("ListFrameworks skips missing file and returns names from valid files", func(t *testing.T) {
 		t.Parallel()
 
