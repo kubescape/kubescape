@@ -205,7 +205,7 @@ This means the compliance score is below the `--compliance-threshold` value. Rev
 Kubescape scans the current directory by default. If your manifests are in a subdirectory, pass the path explicitly:
 
 ```bash
-kubescape scan ./manifests/ --compliance-threshold 80
+kubescape scan framework all ./manifests/ --compliance-threshold 80
 ```
 
 ### Artifact not published when scan fails

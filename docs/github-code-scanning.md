@@ -145,12 +145,14 @@ To fail the workflow when the compliance score falls below a threshold, use `--c
 
 - name: Enforce compliance threshold
   run: |
-    kubescape scan . \
+    kubescape scan framework all . \
       --compliance-threshold 80 \
       --format pretty-printer
 ```
 
 > **Note:** Running Kubescape twice (once for SARIF, once for threshold enforcement) is intentional. The first run always produces the SARIF file; the second run applies the threshold and fails the job if the score is too low.
+
+> **Note:** `--compliance-threshold` only applies to `scan framework`, `scan control`, and `--view resource|control`. Using `kubescape scan .` without a framework does not enforce the compliance threshold.
 
 ## Using the Official Kubescape GitHub Action
 

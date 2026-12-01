@@ -62,15 +62,17 @@ Add a step to scan all Kubernetes manifests in the repository:
 ```yaml
 - run:
     name: Scan Kubernetes manifests
-    command: kubescape scan . --compliance-threshold 80
+    command: kubescape scan framework all . --compliance-threshold 80
 ```
 
 Kubescape exits with code `1` if the compliance score is below the threshold, marking the CircleCI job as failed.
 
+> **Note:** `--compliance-threshold` only applies to `scan framework`, `scan control`, and `--view resource|control`. Using `kubescape scan .` without a framework does not enforce the compliance threshold.
+
 To scan a specific directory instead of the entire repository, pass the path explicitly:
 
 ```bash
-kubescape scan ./manifests/ --compliance-threshold 80
+kubescape scan framework all ./manifests/ --compliance-threshold 80
 ```
 
 ### Step 4 — Scan with a Specific Framework
@@ -116,7 +118,7 @@ The `|| true` prevents the step from failing before the artifact is stored. Add 
 ```yaml
 - run:
     name: Enforce compliance threshold
-    command: kubescape scan . --compliance-threshold 80
+    command: kubescape scan framework all . --compliance-threshold 80
 ```
 
 ## Full Example
@@ -147,7 +149,7 @@ jobs:
           destination: kubescape-results
       - run:
           name: Enforce compliance threshold
-          command: kubescape scan . --compliance-threshold 80
+          command: kubescape scan framework all . --compliance-threshold 80
 
 workflows:
   security-scan:
@@ -208,7 +210,7 @@ A Docker daemon is only needed if scanning a locally built image that has not be
 Kubescape scans the current directory by default. If your manifests are in a subdirectory, pass the path explicitly:
 
 ```bash
-kubescape scan ./manifests/ --compliance-threshold 80
+kubescape scan framework all ./manifests/ --compliance-threshold 80
 ```
 
 ## Further Reading
