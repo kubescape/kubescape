@@ -579,6 +579,21 @@ func TestEvaluate_FullyCompliantRestrictedPod(t *testing.T) {
 	}
 }
 
+// A volume with only a name is an emptyDir: the API server fills that in
+// before admission. Upstream's restrictedvolumes0 fixture passes Restricted
+// with one.
+func TestEvaluate_RestrictedAllowsVolumeWithoutSource(t *testing.T) {
+	ps := compliantRestrictedPod()
+	ps.Volumes = []corev1.Volume{{Name: "scratch"}}
+
+	if violations := Evaluate(ps, Restricted); len(violations) != 0 {
+		t.Errorf("expected 0 violations for a volume without a source, got: %+v", violations)
+	}
+	if pass := PassesAt(ps); pass != Restricted {
+		t.Errorf("PassesAt = %v, want %v", pass, Restricted)
+	}
+}
+
 func TestEvaluate_RestrictedAllowsNetBindService(t *testing.T) {
 	ps := compliantRestrictedPod()
 	// Adding NET_BIND_SERVICE is explicitly allowed by PSS Restricted

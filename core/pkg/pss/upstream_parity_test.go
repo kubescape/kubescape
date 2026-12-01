@@ -653,6 +653,20 @@ func parityContainerKindCases() []parityCase {
 	return cases
 }
 
+// parityAPIServerDefaults applies the API server defaults that change a
+// Pod Security verdict, since admission only ever sees a defaulted pod. A
+// volume with no source becomes an emptyDir (SetDefaults_Volume), which is why
+// upstream's restrictedvolumes0 fixture passes Restricted.
+func parityAPIServerDefaults(spec corev1.PodSpec) corev1.PodSpec {
+	spec.Volumes = append([]corev1.Volume(nil), spec.Volumes...)
+	for i := range spec.Volumes {
+		if spec.Volumes[i].VolumeSource == (corev1.VolumeSource{}) {
+			spec.Volumes[i].VolumeSource.EmptyDir = &corev1.EmptyDirVolumeSource{}
+		}
+	}
+	return spec
+}
+
 func TestParityWithPodSecurityAdmission(t *testing.T) {
 	evaluator, err := policy.NewEvaluator(policy.DefaultChecks(), nil)
 	if err != nil {
@@ -669,7 +683,8 @@ func TestParityWithPodSecurityAdmission(t *testing.T) {
 
 	upstreamVerdict := func(pod *corev1.Pod, level psaapi.Level) policy.AggregateCheckResult {
 		lv := psaapi.LevelVersion{Level: level, Version: psaapi.LatestVersion()}
-		return policy.AggregateCheckResults(evaluator.EvaluatePod(lv, &pod.ObjectMeta, &pod.Spec))
+		spec := parityAPIServerDefaults(pod.Spec)
+		return policy.AggregateCheckResults(evaluator.EvaluatePod(lv, &pod.ObjectMeta, &spec))
 	}
 
 	for _, tc := range parityCases() {
