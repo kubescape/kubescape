@@ -201,3 +201,64 @@ func TestRemoveEphemeralContainersData_RedactsArgs(t *testing.T) {
 	removeEphemeralContainersData(containers)
 	assert.Equal(t, []string{"--password=XXXXXX"}, containers[0].Args)
 }
+
+func TestRedactArg_CommonCredentialForms(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"git clone https://ghp_" + fake + "@github.com/org/repo.git", "git clone https://XXXXXX@github.com/org/repo.git"},
+		{"https://" + fake + "@github.com/org/repo.git", "https://XXXXXX@github.com/org/repo.git"},
+		{"mysql -uroot -p" + fake + " app", "mysql -uroot -pXXXXXX app"},
+		{"sh -c 'mysql -uroot -p" + fake + " app'", "sh -c 'mysql -uroot -pXXXXXX app'"},
+		{"mysqldump -p" + fake + " app > /backup/app.sql", "mysqldump -pXXXXXX app > /backup/app.sql"},
+		{"redis-cli -a " + fake + " ping", "redis-cli -a XXXXXX ping"},
+		{"curl -u admin:" + fake + " http://x", "curl -u admin:XXXXXX http://x"},
+		{"curl --user=admin:" + fake + " http://x", "curl --user=admin:XXXXXX http://x"},
+		{"--pass=" + fake, "--pass=XXXXXX"},
+		{"--pwd=" + fake, "--pwd=XXXXXX"},
+		{"--passphrase=" + fake, "--passphrase=XXXXXX"},
+		{"--auth=" + fake, "--auth=XXXXXX"},
+		{"--bearer=" + fake, "--bearer=XXXXXX"},
+		{"server --db-pass " + fake, "server --db-pass XXXXXX"},
+		{"--header=X-Vault-Token: " + fake, "--header=X-Vault-Token: XXXXXX"},
+		// Look-alikes that are not secrets stay as they are.
+		{"--bypass=on", "--bypass=on"},
+		{"--passthrough=yes", "--passthrough=yes"},
+		{"--author=me", "--author=me"},
+		{"--authorization-mode=Node,RBAC", "--authorization-mode=Node,RBAC"},
+		{"https://github.com/org/repo.git", "https://github.com/org/repo.git"},
+		{"ssh://git@github.com/org/repo.git", "ssh://git@github.com/org/repo.git"},
+		{"ssh -p 2222 host", "ssh -p 2222 host"},
+		{"mysql -uroot -p -P3306 app", "mysql -uroot -p -P3306 app"},
+		{"grep -a pattern file", "grep -a pattern file"},
+		{"curl -u admin http://x", "curl -u admin http://x"},
+		{"echo ok; ls -pfoo", "echo ok; ls -pfoo"},
+		{"mysql -uroot app; ls -pfoo", "mysql -uroot app; ls -pfoo"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
+func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
+	mysql := []string{"mysql", "-uroot", "-p" + fake, "app"}
+	redis := []string{"/usr/local/bin/redis-cli", "-a", fake, "ping"}
+	curl := []string{"curl", "-u", "admin:" + fake, "http://x"}
+	redactCommandLine(mysql)
+	redactCommandLine(redis)
+	redactCommandLine(curl)
+	assert.Equal(t, []string{"mysql", "-uroot", "-pXXXXXX", "app"}, mysql)
+	assert.Equal(t, []string{"/usr/local/bin/redis-cli", "-a", "XXXXXX", "ping"}, redis)
+	assert.Equal(t, []string{"curl", "-u", "admin:XXXXXX", "http://x"}, curl)
+}
+
+func TestIsSecretName_AnnotationNames(t *testing.T) {
+	for _, name := range []string{"db-pass", "pwd", "auth", "connection-string", "passphrase"} {
+		assert.True(t, isSecretName(name), name)
+	}
+	for _, name := range []string{"bypass", "author", "passthrough", "auth-mode", "owner"} {
+		assert.False(t, isSecretName(name), name)
+	}
+}
