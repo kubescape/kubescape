@@ -12,6 +12,8 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/kubescape/kubescape/v4/core/pkg/ruledir"
 	"github.com/kubescape/opa-utils/reporthandling"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/yaml"
 )
 
 const customControlPrefix = "custom-"
@@ -287,7 +289,11 @@ func controlsFromYAMLFile(file string) ([]reporthandling.Control, error) {
 			}
 			return nil, fmt.Errorf("custom rule %q: %w", file, err)
 		}
-		controls = append(controls, controlFromVAP(file, document, baseScore))
+		var metadata metav1.PartialObjectMetadata
+		if err := yaml.Unmarshal(document.Raw, &metadata); err != nil {
+			return nil, fmt.Errorf("custom rule %q, document %d: %w", file, i+1, err)
+		}
+		controls = append(controls, controlFromVAP(file, document, baseScore, metadata.Annotations))
 	}
 	return controls, nil
 }
@@ -295,16 +301,21 @@ func controlsFromYAMLFile(file string) ([]reporthandling.Control, error) {
 // controlFromVAP builds the control for one document out of a custom rules
 // file. ParseVAPDocuments guarantees the policy has a name, so the control ID
 // is stable and meaningful in the report.
-func controlFromVAP(file string, document cel.VAPDocument, baseScore float32) reporthandling.Control {
+func controlFromVAP(file string, document cel.VAPDocument, baseScore float32, annotations map[string]string) reporthandling.Control {
 	name := document.VAP.PolicyName
 	controlID := customControlPrefix + name
-	description := fmt.Sprintf("User-authored custom CEL rule from %s", file)
+	description := annotations["kubescape.io/description"]
+	if description == "" {
+		description = fmt.Sprintf("User-authored custom CEL rule from %s", file)
+	}
+	remediation := annotations["kubescape.io/remediation"]
 
 	rule := reporthandling.PolicyRule{
 		Rule:         string(document.Raw),
 		Match:        matchAllKinds(),
 		RuleLanguage: reporthandling.CELLanguage,
 		Description:  description,
+		Remediation:  remediation,
 		PortalBase: armotypes.PortalBase{
 			Name: name,
 		},
@@ -313,6 +324,7 @@ func controlFromVAP(file string, document cel.VAPDocument, baseScore float32) re
 	return reporthandling.Control{
 		ControlID:   controlID,
 		Description: description,
+		Remediation: remediation,
 		Rules:       []reporthandling.PolicyRule{rule},
 		BaseScore:   baseScore,
 		PortalBase: armotypes.PortalBase{

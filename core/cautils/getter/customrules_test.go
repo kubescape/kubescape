@@ -432,6 +432,32 @@ spec:
 	assert.Contains(t, control.Rules[0].Rule, "disallow-host-ipc")
 }
 
+func TestLoadCustomRules_FromSingleYAMLFile_WithMetadata(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "check.yaml")
+	content := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check
+  annotations:
+    kubescape.io/description: "Containers must not run as privileged"
+    kubescape.io/remediation: "Set securityContext.privileged to false"
+spec:
+  validations:
+    - expression: "true"
+`
+	require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+	fw, err := LoadCustomRules(f)
+	require.NoError(t, err)
+	require.Len(t, fw.Controls, 1)
+	control := fw.Controls[0]
+	assert.Equal(t, "Containers must not run as privileged", control.Description)
+	assert.Equal(t, "Set securityContext.privileged to false", control.Remediation)
+	require.Len(t, control.Rules, 1)
+	assert.Equal(t, control.Description, control.Rules[0].Description)
+	assert.Equal(t, control.Remediation, control.Rules[0].Remediation)
+}
+
 func TestLoadCustomRules_FromSingleYAMLFile_WithBaseScore(t *testing.T) {
 	f := filepath.Join(t.TempDir(), "check.yaml")
 	content := `# @baseScore 8.5
