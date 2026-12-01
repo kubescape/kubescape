@@ -1693,6 +1693,20 @@ func (k8sHandler *K8sResourceHandler) countNamespaces(ctx context.Context, scanI
 
 	include := splitNamespaces(scanInfo.IncludeNamespaces)
 	exclude := splitNamespaces(scanInfo.ExcludedNamespaces)
+	var includeSet map[string]struct{}
+	if len(include) > 0 {
+		includeSet = make(map[string]struct{}, len(include))
+		for _, namespace := range include {
+			includeSet[namespace] = struct{}{}
+		}
+	}
+	var excludeSet map[string]struct{}
+	if len(include) == 0 && len(exclude) > 0 {
+		excludeSet = make(map[string]struct{}, len(exclude))
+		for _, namespace := range exclude {
+			excludeSet[namespace] = struct{}{}
+		}
+	}
 	count := 0
 
 	if err := getter.ListWithPagination(ctx, func(opts metav1.ListOptions) (string, error) {
@@ -1702,10 +1716,10 @@ func (k8sHandler *K8sResourceHandler) countNamespaces(ctx context.Context, scanI
 		}
 		for _, ns := range chunk.Items {
 			if len(include) > 0 {
-				if !slices.Contains(include, ns.Name) {
+				if _, included := includeSet[ns.Name]; !included {
 					continue
 				}
-			} else if slices.Contains(exclude, ns.Name) {
+			} else if _, excluded := excludeSet[ns.Name]; excluded {
 				continue
 			}
 			count++
