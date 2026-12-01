@@ -271,6 +271,14 @@ func TestRedactArg_ClientEdgeCases(t *testing.T) {
 		{"env -i mysql -p" + fake + " app", "env -i mysql -pXXXXXX app"},
 		{"kubectl exec pod -- mysql -p" + fake + " app", "kubectl exec pod -- mysql -pXXXXXX app"},
 		{"if mysql -p" + fake + " app; then echo ok; fi", "if mysql -pXXXXXX app; then echo ok; fi"},
+		{"exec -c mysql -p" + fake + " app", "exec -c mysql -pXXXXXX app"},
+		{"nice -n 10 mysql -p" + fake + " app", "nice -n 10 mysql -pXXXXXX app"},
+		{"xargs mysql -p" + fake, "xargs mysql -pXXXXXX"},
+		// A client name given as a wrapper's option value does not hide the
+		// client that runs after it.
+		{"sudo -u mysql curl -u admin:" + fake + " http://x", "sudo -u mysql curl -u admin:XXXXXX http://x"},
+		{"sudo -u curl mysql -p" + fake + " app", "sudo -u curl mysql -pXXXXXX app"},
+		{"kubectl exec pod -c curl -- mysql -p" + fake + " app", "kubectl exec pod -c curl -- mysql -pXXXXXX app"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.in, func(t *testing.T) {
@@ -287,6 +295,8 @@ func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
 		{[]string{"mysql", "-pdb-pass", "app"}, []string{"mysql", "-pXXXXXX", "app"}},
 		{[]string{"curl", "-u", "-alice:" + fake, "http://x"}, []string{"curl", "-u", "-alice:XXXXXX", "http://x"}},
 		{[]string{"redis-cli", "-a", "-" + fake, "ping"}, []string{"redis-cli", "-a", "XXXXXX", "ping"}},
+		{[]string{"sudo", "-u", "mysql", "curl", "-u", "admin:" + fake, "http://x"}, []string{"sudo", "-u", "mysql", "curl", "-u", "admin:XXXXXX", "http://x"}},
+		{[]string{"sudo", "-u", "curl", "mysql", "-p" + fake, "app"}, []string{"sudo", "-u", "curl", "mysql", "-pXXXXXX", "app"}},
 	}
 	for _, tc := range tests {
 		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {

@@ -107,13 +107,14 @@ var attachedPasswordTools = map[string]struct{}{
 type argState struct {
 	tool                                      string
 	pendingSecret, pendingScript, pendingUser bool
-	pendingClientValue                        bool
+	pendingClientValue, afterFlag             bool
 }
 
 func (s *argState) next(word string) {
-	// The first client named in a command is the one being run, so an option
-	// value such as the host in mysql -h curl does not switch it.
-	if s.tool == "" {
+	// A client name right after an option flag is usually that option's
+	// value, as the host in mysql -h curl, so it only sets the client when
+	// none is known yet. That keeps sudo -u mysql curl on curl.
+	if s.tool == "" || !s.afterFlag {
 		switch name := word[strings.LastIndex(word, "/")+1:]; name {
 		case "redis-cli", "curl":
 			s.tool = name
@@ -127,6 +128,7 @@ func (s *argState) next(word string) {
 	s.pendingScript = isScriptFlag(word)
 	s.pendingUser = s.tool == "curl" && (word == "-u" || word == "--user")
 	s.pendingClientValue = s.tool == "redis-cli" && word == "-a" || s.pendingUser
+	s.afterFlag = strings.HasPrefix(word, "-") && word != "--" && !strings.Contains(word, "=")
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
