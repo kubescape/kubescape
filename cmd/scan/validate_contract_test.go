@@ -143,6 +143,10 @@ func TestValidateContractCommandRejectsOutputOverwritingInput(t *testing.T) {
 						// Keep input and output in different path forms without changing the working directory.
 						workingDirectory, err := os.Getwd()
 						require.NoError(t, err)
+						// The kernel walks ".." from the real directory, so relate the
+						// path to the working directory with its symlinks resolved.
+						workingDirectory, err = filepath.EvalSymlinks(workingDirectory)
+						require.NoError(t, err)
 						outputPath, err = filepath.Rel(workingDirectory, inputPath)
 						require.NoError(t, err)
 					case "output symlink":
