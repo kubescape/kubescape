@@ -33,14 +33,16 @@ const (
 )
 
 // LoadCustomRules builds a synthetic framework from user-authored rules under
-// path. Two layouts are accepted and may be mixed in one directory:
+// path. These layouts may be mixed in one directory:
 //
 //   - a rule directory holding raw.rego next to rule.metadata.json, the layout
 //     used by this repository's rules/ tree and by `kubescape policy test`
 //   - a bare .rego file, whose rule is matched against every resource kind
+//   - a ValidatingAdmissionPolicy YAML file, either directly under the path or
+//     named policy.yaml in an immediate child rule directory
 //
-// Either layout may declare the rule's severity with a "# @baseScore <1-10>"
-// comment in its Rego source; without one the rule is Medium.
+// A rule may declare its severity with a "# @baseScore <1-10>" comment in its
+// source. The default is Medium.
 //
 // An empty path is not an error and returns a nil framework.
 func LoadCustomRules(path string) (*reporthandling.Framework, error) {
@@ -126,8 +128,8 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 	}
 
 	if len(controls) == 0 {
-		return nil, fmt.Errorf("no custom rules found in %q: expected .rego or .yaml/.yml files, or rule directories containing %s and %s",
-			path, ruledir.RegoFileName, ruledir.MetadataFileName)
+		return nil, fmt.Errorf("no custom rules found in %q: expected .rego or .yaml/.yml files, or rule directories containing %s or the pair %s and %s",
+			path, ruledir.CELPolicyFileName, ruledir.RegoFileName, ruledir.MetadataFileName)
 	}
 	if err := rejectDuplicateControls(controls); err != nil {
 		return nil, err
@@ -172,7 +174,8 @@ func regoFilesIn(dir string) ([]string, error) {
 	return files, nil
 }
 
-// yamlFilesIn lists the bare .yaml and .yml files directly under dir.
+// yamlFilesIn lists YAML files directly under dir and policy.yaml in its
+// immediate child rule directories.
 func yamlFilesIn(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -182,6 +185,17 @@ func yamlFilesIn(dir string) ([]string, error) {
 	var files []string
 	for _, entry := range entries {
 		if entry.IsDir() {
+			ruleDir := filepath.Join(dir, entry.Name())
+			policyPath := filepath.Join(ruleDir, ruledir.CELPolicyFileName)
+			if _, err := os.Stat(policyPath); os.IsNotExist(err) {
+				continue
+			} else if err != nil {
+				return nil, fmt.Errorf("inspect custom rule %q: %w", policyPath, err)
+			}
+			// As in policy test, a Rego rule directory takes precedence.
+			if !ruledir.Is(ruleDir) {
+				files = append(files, policyPath)
+			}
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(entry.Name()))

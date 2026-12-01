@@ -357,7 +357,8 @@ posture formats, where image references are pseudonymized.
 ### Custom rules
 
 `--custom-rules` loads user-authored rules alongside the downloaded framework.
-Two on-disk layouts are accepted, and they can be mixed in one directory.
+Rego and CEL rule directories and standalone rule files can be mixed in one
+directory.
 
 A **rule directory** holds `raw.rego` next to `rule.metadata.json`. This is the
 layout of this repository's `rules/` tree and the one `kubescape policy test`
@@ -369,8 +370,7 @@ myrules/
     raw.rego
     rule.metadata.json
   no-host-network/
-    raw.rego
-    rule.metadata.json
+    policy.yaml
 ```
 
 ```bash
@@ -459,8 +459,12 @@ findings before committing the fixture. To evaluate expressions that read
 
 ```sh
 kubescape policy test ./myrules/require-team-label
-kubescape scan ./manifests --custom-rules ./myrules/require-team-label/policy.yaml
+kubescape scan ./manifests --custom-rules ./myrules/require-team-label
 ```
+
+To scan with all the rules in a collection, pass its parent directory. The scan
+loads `policy.yaml` from immediate child rule directories and skips their test
+fixtures.
 
 For Rego, `policy test` gives a rule that reads
 [control configuration](#control-configuration) its inputs from an optional
