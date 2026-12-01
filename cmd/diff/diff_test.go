@@ -49,6 +49,7 @@ func TestGetDiffCmd_FormatValidation(t *testing.T) {
 		{name: "junit", format: "junit", wantFormat: "junit"},
 		{name: "gitlab-sast", format: "gitlab-sast", wantFormat: "gitlab-sast"},
 		{name: "gitlab-codequality", format: "gitlab-codequality", wantFormat: "gitlab-codequality"},
+		{name: "gitlab-container-scanning", format: "gitlab-container-scanning", wantFormat: "gitlab-container-scanning"},
 		{name: "markdown", format: "markdown", wantFormat: "markdown"},
 		{name: "github-actions", format: "github-actions", wantFormat: "github-actions"},
 		{name: "csv", format: "csv", wantFormat: "csv"},
@@ -581,7 +582,7 @@ func TestGetDiffCmd_FlagCompletions(t *testing.T) {
 		{
 			name:     "format lists diff formats and excludes scan-only html",
 			args:     []string{"__complete", "diff", "--format", ""},
-			expected: []string{"pretty-printer", "summary-json", "summary-yaml", "summary-csv", "json", "yaml", "sarif", "junit", "gitlab-sast", "markdown", "github-actions", "gitlab-codequality", "csv"},
+			expected: []string{"pretty-printer", "summary-json", "summary-yaml", "summary-csv", "json", "yaml", "sarif", "junit", "gitlab-sast", "markdown", "github-actions", "gitlab-codequality", "csv", "gitlab-container-scanning"},
 			excluded: []string{"html", "pdf"},
 		},
 		{
