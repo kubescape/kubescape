@@ -3,6 +3,7 @@ package predict
 import (
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -19,7 +20,61 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 )
 
-const outputDirPerm = 0o750
+const (
+	outputDirPerm  = 0o750
+	outputFilePerm = 0o600
+)
+
+var beforeExistingPredictOutputOpen func(string)
+
+func openExistingPredictOutputForWrite(outputFile string, target predictOutputTarget) (*os.File, error) {
+	if beforeExistingPredictOutputOpen != nil {
+		beforeExistingPredictOutputOpen(outputFile)
+	}
+	f, err := openExistingPredictOutputNoFollow(outputFile)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open output file %q: %w", outputFile, err)
+	}
+	if err := verifyOpenedPredictOutputTarget(f, outputFile, target); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := restrictPredictOutputFile(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("cannot set permissions on output file %q: %w", outputFile, err)
+	}
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("cannot truncate output file %q: %w", outputFile, err)
+	}
+	return f, nil
+}
+
+// openPredictOutputFile opens outputFile for writing without following a symlink
+// at the final path component and ensures owner-only 0600 permissions before writing.
+func openPredictOutputFile(outputFile string) (*os.File, error) {
+	target, existed, err := capturePredictOutputTarget(outputFile)
+	if err != nil {
+		return nil, err
+	}
+	if !existed {
+		f, createErr := openNewPredictOutputFile(outputFile)
+		if createErr == nil {
+			return f, nil
+		}
+		if !errors.Is(createErr, os.ErrExist) {
+			return nil, fmt.Errorf("cannot create output file %q: %w", outputFile, createErr)
+		}
+		target, existed, err = capturePredictOutputTarget(outputFile)
+		if err != nil {
+			return nil, err
+		}
+		if !existed {
+			return nil, fmt.Errorf("cannot create output file %q: %w", outputFile, createErr)
+		}
+	}
+	return openExistingPredictOutputForWrite(outputFile, target)
+}
 
 // writeOutput dispatches to the appropriate formatter based on format string.
 func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose bool, out ...io.Writer) (retErr error) {
@@ -34,24 +89,9 @@ func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose 
 		}
 
 		var err error
-		f, err = os.OpenFile(outputFile, os.O_WRONLY|os.O_CREATE, 0o600)
+		f, err = openPredictOutputFile(outputFile)
 		if err != nil {
-			return fmt.Errorf("cannot create output file %q: %w", outputFile, err)
-		}
-		info, err := f.Stat()
-		if err != nil {
-			_ = f.Close()
-			return fmt.Errorf("cannot stat output file %q: %w", outputFile, err)
-		}
-		if info.Mode().IsRegular() {
-			if err := f.Chmod(0o600); err != nil {
-				_ = f.Close()
-				return fmt.Errorf("cannot set permissions on output file %q: %w", outputFile, err)
-			}
-			if err := f.Truncate(0); err != nil {
-				_ = f.Close()
-				return fmt.Errorf("cannot truncate output file %q: %w", outputFile, err)
-			}
+			return err
 		}
 		defer func() {
 			if f != nil {
