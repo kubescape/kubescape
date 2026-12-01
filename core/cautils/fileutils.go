@@ -1277,11 +1277,17 @@ func LoadResourcesFromFiles(ctx context.Context, input, rootPath string, rendere
 // files whose symlink targets resolve outside the workspace are skipped while preserving
 // processing for contained files.
 func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
-	// skip the plain-YAML glob for a kustomize directory; the kustomize render handles it.
-	// The folder is still walked so unreadable folders in it are reported.
+	// Kustomize renders these manifests. Walk the directory to report discovery errors.
 	if isKustomizeDirectory(input) {
-		_, errs := listFiles(input, filter)
-		dirSkips, _ := unreadableDirectorySkips(errs)
+		files, errs := listFiles(input, filter)
+		dirSkips, onlyDirs := unreadableDirectorySkips(errs)
+		if !onlyDirs {
+			discoveryErr := fmt.Errorf("failed to discover all manifest files for %q: %w", input, errors.Join(errs...))
+			if len(files) == 0 {
+				return nil, dirSkips, discoveryErr
+			}
+			logger.L().Ctx(ctx).Warning("Continuing without the paths that could not be read", helpers.Error(discoveryErr))
+		}
 		return nil, dirSkips, nil
 	}
 
