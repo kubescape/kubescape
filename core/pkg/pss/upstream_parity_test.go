@@ -661,7 +661,7 @@ func parityAPIServerDefaults(spec corev1.PodSpec) corev1.PodSpec {
 	spec.Volumes = append([]corev1.Volume(nil), spec.Volumes...)
 	for i := range spec.Volumes {
 		if spec.Volumes[i].VolumeSource == (corev1.VolumeSource{}) {
-			spec.Volumes[i].VolumeSource.EmptyDir = &corev1.EmptyDirVolumeSource{}
+			spec.Volumes[i].EmptyDir = &corev1.EmptyDirVolumeSource{}
 		}
 	}
 	return spec
