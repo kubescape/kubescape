@@ -16,7 +16,7 @@ func TestWriteOutput_RejectsSymlinkAndNonRegularTargets(t *testing.T) {
 	t.Run("rejects existing live symlink and preserves target content and permissions", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		target := filepath.Join(tmpDir, "victim.txt")
-		require.NoError(t, os.WriteFile(target, []byte("keep me"), 0o644))
+		require.NoError(t, os.WriteFile(target, []byte("keep me"), 0o600))
 		if runtime.GOOS != "windows" {
 			require.NoError(t, os.Chmod(target, 0o644))
 		}
@@ -79,7 +79,7 @@ func TestWriteOutput_RejectsSymlinkAndNonRegularTargets(t *testing.T) {
 		require.NoError(t, os.WriteFile(outputPath, []byte("initial"), 0o600))
 
 		victim := filepath.Join(tmpDir, "victim.txt")
-		require.NoError(t, os.WriteFile(victim, []byte("untouched"), 0o644))
+		require.NoError(t, os.WriteFile(victim, []byte("untouched"), 0o600))
 		if runtime.GOOS != "windows" {
 			require.NoError(t, os.Chmod(victim, 0o644))
 		}
