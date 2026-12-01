@@ -1,6 +1,7 @@
 package opaprocessor
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -252,6 +253,47 @@ func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
 	assert.Equal(t, []string{"mysql", "-uroot", "-pXXXXXX", "app"}, mysql)
 	assert.Equal(t, []string{"/usr/local/bin/redis-cli", "-a", "XXXXXX", "ping"}, redis)
 	assert.Equal(t, []string{"curl", "-u", "admin:XXXXXX", "http://x"}, curl)
+}
+
+func TestRedactArg_ClientEdgeCases(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		// A client name given as an option value does not switch the client.
+		{"mysql -h curl -p" + fake + " app", "mysql -h curl -pXXXXXX app"},
+		// An attached password ending in "pass" is not a flag that takes the next word.
+		{"mysql -pdb-pass app", "mysql -pXXXXXX app"},
+		// Values that start with '-' are still the value of -u and -a.
+		{"curl -u -alice:" + fake + " http://x", "curl -u -alice:XXXXXX http://x"},
+		{"redis-cli -a -" + fake + " ping", "redis-cli -a XXXXXX ping"},
+		// The client is still found behind wrappers and shell keywords.
+		{"sudo -u root mysql -p" + fake + " app", "sudo -u root mysql -pXXXXXX app"},
+		{"env -i mysql -p" + fake + " app", "env -i mysql -pXXXXXX app"},
+		{"kubectl exec pod -- mysql -p" + fake + " app", "kubectl exec pod -- mysql -pXXXXXX app"},
+		{"if mysql -p" + fake + " app; then echo ok; fi", "if mysql -pXXXXXX app; then echo ok; fi"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
+func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
+	tests := []struct {
+		in, want []string
+	}{
+		{[]string{"mysql", "-h", "curl", "-p" + fake, "app"}, []string{"mysql", "-h", "curl", "-pXXXXXX", "app"}},
+		{[]string{"mysql", "-pdb-pass", "app"}, []string{"mysql", "-pXXXXXX", "app"}},
+		{[]string{"curl", "-u", "-alice:" + fake, "http://x"}, []string{"curl", "-u", "-alice:XXXXXX", "http://x"}},
+		{[]string{"redis-cli", "-a", "-" + fake, "ping"}, []string{"redis-cli", "-a", "XXXXXX", "ping"}},
+	}
+	for _, tc := range tests {
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
 }
 
 func TestIsSecretName_AnnotationNames(t *testing.T) {

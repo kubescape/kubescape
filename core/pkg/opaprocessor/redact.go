@@ -101,31 +101,46 @@ var attachedPasswordTools = map[string]struct{}{
 
 // argState is what the words of a command line seen so far say about the
 // next one: the client being run, and whether the next word is a secret flag
-// value, a script for sh -c, or a curl user:password.
+// value, a script for sh -c, or a curl user:password. A client flag that
+// always takes a value (redis-cli -a, curl -u) sets pendingClientValue, so the
+// next word is its value even when it starts with '-'.
 type argState struct {
 	tool                                      string
 	pendingSecret, pendingScript, pendingUser bool
+	pendingClientValue                        bool
 }
 
 func (s *argState) next(word string) {
-	switch name := word[strings.LastIndex(word, "/")+1:]; name {
-	case "redis-cli", "curl":
-		s.tool = name
-	default:
-		if _, ok := attachedPasswordTools[name]; ok {
+	// The first client named in a command is the one being run, so an option
+	// value such as the host in mysql -h curl does not switch it.
+	if s.tool == "" {
+		switch name := word[strings.LastIndex(word, "/")+1:]; name {
+		case "redis-cli", "curl":
 			s.tool = name
+		default:
+			if _, ok := attachedPasswordTools[name]; ok {
+				s.tool = name
+			}
 		}
 	}
-	s.pendingSecret = isSecretFlag(word) || s.tool == "redis-cli" && word == "-a"
+	s.pendingSecret = isSecretFlag(word) && !isAttachedPassword(s.tool, word) || s.tool == "redis-cli" && word == "-a"
 	s.pendingScript = isScriptFlag(word)
 	s.pendingUser = s.tool == "curl" && (word == "-u" || word == "--user")
+	s.pendingClientValue = s.tool == "redis-cli" && word == "-a" || s.pendingUser
+}
+
+// isAttachedPassword reports whether word is a password attached to its flag,
+// as in mysql -pSECRET.
+func isAttachedPassword(tool, word string) bool {
+	_, ok := attachedPasswordTools[tool]
+	return ok && len(word) > 2 && strings.HasPrefix(word, "-p")
 }
 
 // redactToolArg masks the password flags of a few common clients, mysql
 // -pSECRET and curl -uuser:SECRET or --user=user:SECRET, and otherwise
 // redacts word like any other argument.
 func redactToolArg(tool, word string) string {
-	if _, ok := attachedPasswordTools[tool]; ok && len(word) > 2 && strings.HasPrefix(word, "-p") {
+	if isAttachedPassword(tool, word) {
 		return "-p" + redactedValue
 	}
 	if tool == "curl" {
@@ -187,11 +202,11 @@ func redactShell(script string) string {
 		redacted := raw
 		var masked string
 		switch {
-		case state.pendingSecret && (isFlagValue(word) || isQuoted(raw) && !isBool(word)):
+		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingScript:
 			masked = redactShell(word)
-		case state.pendingUser && isFlagValue(word):
+		case state.pendingUser:
 			masked = redactUserPassword(word)
 		default:
 			masked = redactToolArg(state.tool, word)
@@ -294,11 +309,11 @@ func redactCommandLine(parts ...[]string) {
 	for _, argv := range parts {
 		for i, arg := range argv {
 			switch {
-			case state.pendingSecret && isFlagValue(arg):
+			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg)):
 				argv[i] = redactedValue
 			case state.pendingScript:
 				argv[i] = redactShell(arg)
-			case state.pendingUser && isFlagValue(arg):
+			case state.pendingUser:
 				argv[i] = redactUserPassword(arg)
 			default:
 				argv[i] = redactToolArg(state.tool, arg)
