@@ -315,6 +315,15 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 		return nil, false
 	}
 	if urlErr, ok := err.(*url.Error); ok {
+		if u, parseErr := url.Parse(urlErr.URL); parseErr == nil && hasHiddenHelmUserinfo(urlErr.URL, u) {
+			// The user name became the host, so the inner dial error names it.
+			// This also covers a redirect destination, which the source check
+			// in fetchBoundedHelmValueURL never sees.
+			sanitized := *urlErr
+			sanitized.URL = redactUnparsableHelmURL(urlErr.URL)
+			sanitized.Err = &sanitizedHelmURLError{cause: urlErr.Err, msg: "its user info ends early at a raw '#', '?' or '/'"}
+			return &sanitized, true
+		}
 		safeURL := sanitizeHelmURLString(urlErr.URL)
 		safeInner, innerChanged := sanitizeHelmURLErrorState(urlErr.Err)
 		if safeURL == urlErr.URL && !innerChanged {
