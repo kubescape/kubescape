@@ -48,7 +48,17 @@ func TestEncryptedReportProducerConsumerRoundTrip(t *testing.T) {
 						"name": "checkout-api",
 						"image": "registry.example.com/checkout:v2",
 						"env": [{"name": "TOKEN", "value": "sensitive-value"}]
-					}]
+					}],
+					"volumes": [
+						{"name": "cfg", "configMap": {"name": "app-config"}},
+						{"name": "creds", "secret": {"secretName": "db-secret"}},
+						{"name": "data", "persistentVolumeClaim": {"claimName": "app-pvc"}},
+						{"name": "csi-vol", "csi": {"driver": "secrets-store.csi.k8s.io", "nodePublishSecretRef": {"name": "csi-secret"}}},
+						{"name": "proj", "projected": {"sources": [
+							{"secret": {"name": "proj-secret"}},
+							{"configMap": {"name": "proj-config"}}
+						]}}
+					]
 				}
 			}
 		}
@@ -131,6 +141,14 @@ func TestEncryptedReportProducerConsumerRoundTrip(t *testing.T) {
 	encryptedName := encryptedObject["metadata"].(map[string]any)["name"].(string)
 	assert.NotEqual(t, "checkout", encryptedName)
 	assert.Contains(t, encryptedName, "ENC[AES256_GCM,")
+	encryptedVolumes := encryptedObject["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["volumes"].([]any)
+	assert.Contains(t, encryptedVolumes[0].(map[string]any)["configMap"].(map[string]any)["name"], "ENC[AES256_GCM,")
+	assert.Contains(t, encryptedVolumes[1].(map[string]any)["secret"].(map[string]any)["secretName"], "ENC[AES256_GCM,")
+	assert.Contains(t, encryptedVolumes[2].(map[string]any)["persistentVolumeClaim"].(map[string]any)["claimName"], "ENC[AES256_GCM,")
+	assert.Contains(t, encryptedVolumes[3].(map[string]any)["csi"].(map[string]any)["nodePublishSecretRef"].(map[string]any)["name"], "ENC[AES256_GCM,")
+	encryptedProj := encryptedVolumes[4].(map[string]any)["projected"].(map[string]any)["sources"].([]any)
+	assert.Contains(t, encryptedProj[0].(map[string]any)["secret"].(map[string]any)["name"], "ENC[AES256_GCM,")
+	assert.Contains(t, encryptedProj[1].(map[string]any)["configMap"].(map[string]any)["name"], "ENC[AES256_GCM,")
 
 	decryptedJSON, err := reportcrypto.DecryptReport(encryptedJSON, []byte(masterKey))
 	require.NoError(t, err)
@@ -146,6 +164,14 @@ func TestEncryptedReportProducerConsumerRoundTrip(t *testing.T) {
 	assert.Equal(t, "checkout", objectMetadata["name"])
 	assert.Equal(t, "production", objectMetadata["namespace"])
 	assert.Equal(t, "/workspace/manifests/checkout.yaml:18", object["sourcePath"])
+	decryptedVolumes := object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["volumes"].([]any)
+	assert.Equal(t, "app-config", decryptedVolumes[0].(map[string]any)["configMap"].(map[string]any)["name"])
+	assert.Equal(t, "db-secret", decryptedVolumes[1].(map[string]any)["secret"].(map[string]any)["secretName"])
+	assert.Equal(t, "app-pvc", decryptedVolumes[2].(map[string]any)["persistentVolumeClaim"].(map[string]any)["claimName"])
+	assert.Equal(t, "csi-secret", decryptedVolumes[3].(map[string]any)["csi"].(map[string]any)["nodePublishSecretRef"].(map[string]any)["name"])
+	decryptedProj := decryptedVolumes[4].(map[string]any)["projected"].(map[string]any)["sources"].([]any)
+	assert.Equal(t, "proj-secret", decryptedProj[0].(map[string]any)["secret"].(map[string]any)["name"])
+	assert.Equal(t, "proj-config", decryptedProj[1].(map[string]any)["configMap"].(map[string]any)["name"])
 
 	results := report["results"].([]any)
 	require.Len(t, results, 1)

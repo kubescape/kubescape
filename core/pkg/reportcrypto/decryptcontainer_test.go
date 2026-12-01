@@ -60,6 +60,23 @@ func TestDecryptContainerMetadataUnstructured(t *testing.T) {
 					"ephemeralContainers": []any{
 						map[string]any{"name": enc("debugger"), "image": enc("busybox:1.36")},
 					},
+					"volumes": []any{
+						map[string]any{"name": "cfg", "configMap": map[string]any{"name": enc("vol-config")}},
+						map[string]any{"name": "creds", "secret": map[string]any{"secretName": enc("vol-secret")}},
+						map[string]any{"name": "data", "persistentVolumeClaim": map[string]any{"claimName": enc("vol-pvc")}},
+						map[string]any{"name": "csi-vol", "csi": map[string]any{
+							"driver":               "csi.example.com",
+							"nodePublishSecretRef": map[string]any{"name": enc("vol-csi-secret")},
+						}},
+						map[string]any{"name": "proj", "projected": map[string]any{
+							"sources": []any{
+								map[string]any{"secret": map[string]any{"name": enc("vol-proj-secret")}},
+								map[string]any{"configMap": map[string]any{"name": enc("vol-proj-config")}},
+								"malformed-source",
+							},
+						}},
+						"malformed-volume",
+					},
 				},
 			},
 		},
@@ -85,6 +102,15 @@ func TestDecryptContainerMetadataUnstructured(t *testing.T) {
 	assert.Equal(t, "env-config", envFrom[1].(map[string]any)["configMapRef"].(map[string]any)["name"])
 	assert.Equal(t, "migrate", podSpec["initContainers"].([]any)[0].(map[string]any)["name"])
 	assert.Equal(t, "debugger", podSpec["ephemeralContainers"].([]any)[0].(map[string]any)["name"])
+
+	volumes := podSpec["volumes"].([]any)
+	assert.Equal(t, "vol-config", volumes[0].(map[string]any)["configMap"].(map[string]any)["name"])
+	assert.Equal(t, "vol-secret", volumes[1].(map[string]any)["secret"].(map[string]any)["secretName"])
+	assert.Equal(t, "vol-pvc", volumes[2].(map[string]any)["persistentVolumeClaim"].(map[string]any)["claimName"])
+	assert.Equal(t, "vol-csi-secret", volumes[3].(map[string]any)["csi"].(map[string]any)["nodePublishSecretRef"].(map[string]any)["name"])
+	projSources := volumes[4].(map[string]any)["projected"].(map[string]any)["sources"].([]any)
+	assert.Equal(t, "vol-proj-secret", projSources[0].(map[string]any)["secret"].(map[string]any)["name"])
+	assert.Equal(t, "vol-proj-config", projSources[1].(map[string]any)["configMap"].(map[string]any)["name"])
 }
 
 func TestDecryptContainerMetadataTyped(t *testing.T) {
@@ -114,6 +140,40 @@ func TestDecryptContainerMetadataTyped(t *testing.T) {
 			},
 		}},
 		"imagePullSecrets": []corev1.LocalObjectReference{{Name: enc("pull-secret")}},
+		"volumes": []corev1.Volume{
+			{
+				Name:         "creds",
+				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: enc("typed-vol-secret")}},
+			},
+			{
+				Name:         "cfg",
+				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: enc("typed-vol-config")}}},
+			},
+			{
+				Name:         "data",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: enc("typed-vol-pvc")}},
+			},
+			{
+				Name: "csi-vol",
+				VolumeSource: corev1.VolumeSource{CSI: &corev1.CSIVolumeSource{
+					Driver:               "csi.example.com",
+					NodePublishSecretRef: &corev1.LocalObjectReference{Name: enc("typed-vol-csi")},
+				}},
+			},
+			{
+				Name: "proj",
+				VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+					Sources: []corev1.VolumeProjection{
+						{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: enc("typed-proj-secret")}}},
+						{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: enc("typed-proj-config")}}},
+					},
+				}},
+			},
+			{
+				Name:         "scratch",
+				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			},
+		},
 	}
 	resource := workloadinterface.NewWorkloadObj(map[string]any{"spec": podSpec})
 
@@ -132,6 +192,14 @@ func TestDecryptContainerMetadataTyped(t *testing.T) {
 	assert.Equal(t, "debugger", ephemeral[0].Name)
 	assert.Equal(t, "debug-token", ephemeral[0].Env[0].Value)
 	assert.Equal(t, "pull-secret", podSpec["imagePullSecrets"].([]corev1.LocalObjectReference)[0].Name)
+
+	volumes := podSpec["volumes"].([]corev1.Volume)
+	assert.Equal(t, "typed-vol-secret", volumes[0].Secret.SecretName)
+	assert.Equal(t, "typed-vol-config", volumes[1].ConfigMap.Name)
+	assert.Equal(t, "typed-vol-pvc", volumes[2].PersistentVolumeClaim.ClaimName)
+	assert.Equal(t, "typed-vol-csi", volumes[3].CSI.NodePublishSecretRef.Name)
+	assert.Equal(t, "typed-proj-secret", volumes[4].Projected.Sources[0].Secret.Name)
+	assert.Equal(t, "typed-proj-config", volumes[4].Projected.Sources[1].ConfigMap.Name)
 }
 
 func TestDecryptContainerMetadataHandlesNilPlaintextAndErrors(t *testing.T) {
@@ -143,16 +211,32 @@ func TestDecryptContainerMetadataHandlesNilPlaintextAndErrors(t *testing.T) {
 	resource = workloadinterface.NewWorkloadObj(map[string]any{
 		"spec": map[string]any{
 			"containers": []any{map[string]any{"name": "plaintext", "image": "nginx:latest"}},
+			"volumes": []any{
+				map[string]any{"name": "cfg", "configMap": map[string]any{"name": "plaintext-cm"}},
+			},
 		},
 	})
 	require.NoError(t, DecryptContainerMetadata(resource, UnboundReportKey(make([]byte, 32))))
 
+	const invalidPayload = "ENC[AES256_GCM,invalid]"
+
 	resource = workloadinterface.NewWorkloadObj(map[string]any{
 		"spec": map[string]any{
-			"containers": []any{map[string]any{"name": "ENC[AES256_GCM,invalid]"}},
+			"containers": []any{map[string]any{"name": invalidPayload}},
 		},
 	})
 	err := DecryptContainerMetadata(resource, UnboundReportKey(make([]byte, 32)))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid ciphertext payload")
+
+	resource = workloadinterface.NewWorkloadObj(map[string]any{
+		"spec": map[string]any{
+			"volumes": []any{
+				map[string]any{"name": "cfg", "configMap": map[string]any{"name": invalidPayload}},
+			},
+		},
+	})
+	err = DecryptContainerMetadata(resource, UnboundReportKey(make([]byte, 32)))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid ciphertext payload")
 }
