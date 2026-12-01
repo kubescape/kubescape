@@ -65,6 +65,10 @@ var (
 	kustomizeNotRenderedReason      = "failed to render Kustomize configuration; see scan logs for details"
 	kustomizeOutsideWorkspaceReason = "Kustomize configuration references files outside workspace root; see scan logs for details"
 
+	// kustomizeNotInBuildReason marks what sits below a Kustomize directory
+	// input but is not part of its build, so it was not scanned.
+	kustomizeNotInBuildReason = "not part of the scanned Kustomize build; scan this path on its own to include it"
+
 	// ErrHelmLoadFailed is returned when a discovered Helm chart cannot be loaded.
 	ErrHelmLoadFailed = errors.New("failed to load Helm chart")
 
@@ -1143,6 +1147,69 @@ func listKustomizeInputs(basePath string, filter *PathFilter) ([]string, []error
 		}
 	}
 	return kustomizeDirectories, errs
+}
+
+// NotInBuildSkips lists what sits below a Kustomize directory input but is not
+// part of its build: other Kustomize configurations, once per folder, and
+// manifest files the build did not read. The input renders only its own build
+// and the plain-manifest pass does not run for it, so without this they would
+// be left out of the scan without a trace. scannedCharts are the chart
+// directories already covered by the Helm pass. Other inputs return nil.
+func (result KustomizeRenderResult) NotInBuildSkips(input string, scannedCharts []string, filter *PathFilter, workspaceOpt ...string) []SkippedManifest {
+	if !isKustomizeDirectory(input) {
+		return nil
+	}
+	var workspaceDir string
+	if len(workspaceOpt) > 0 {
+		workspaceDir = workspaceOpt[0]
+	}
+	charts := newDirSet(pathAliasesForPaths(scannedCharts))
+
+	// Unreadable folders are left to the plain-manifest pass, which reports them.
+	var skips []SkippedManifest
+	var leftOutDirs []string
+	directories, _ := listKustomizeDirs(input, filter)
+	for _, directory := range directories {
+		if charts.containsAnyAlias(directory) || IsUnderAnyDir(directory, leftOutDirs) {
+			continue
+		}
+		if kustomization := selectedKustomizationFile(directory); kustomization == "" || result.OwnsPlainFile(kustomization) {
+			continue
+		}
+		leftOutDirs = append(leftOutDirs, directory)
+		skips = append(skips, SkippedManifest{Path: directory, Reason: kustomizeNotInBuildReason})
+	}
+
+	files, _ := listFiles(input, filter)
+	files = excludeHelmChartMetadataFiles(excludeHelmTemplateFiles(files, scannedCharts))
+	leftOut := newDirSet(pathAliasesForPaths(leftOutDirs))
+	candidates := make([]string, 0, len(files))
+	for _, file := range files {
+		if result.OwnsPlainFile(file) || leftOut.containsAnyAlias(file) {
+			continue
+		}
+		if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, file) {
+			continue
+		}
+		candidates = append(candidates, file)
+	}
+	// Only files that hold Kubernetes resources would have been scanned. Files
+	// that can't be read or parsed are reported as the plain-manifest pass would.
+	workloads, loadSkips, _ := loadFiles(input, candidates)
+	skips = append(skips, loadSkips...)
+	reported := make(map[string]struct{}, len(loadSkips))
+	for _, skip := range loadSkips {
+		reported[skip.Path] = struct{}{}
+	}
+	for _, file := range candidates {
+		if _, ok := reported[file]; ok {
+			continue
+		}
+		if len(workloads[file]) > 0 {
+			skips = append(skips, SkippedManifest{Path: file, Reason: kustomizeNotInBuildReason})
+		}
+	}
+	return skips
 }
 
 // LoadResourcesFromNestedKustomizeDirectories preserves the existing nested-rendering API.
