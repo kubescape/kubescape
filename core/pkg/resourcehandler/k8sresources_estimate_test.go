@@ -199,24 +199,33 @@ func TestCountNamespaces_AppliesNamespaceFilters(t *testing.T) {
 		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
 	}
 
-	client := fakeclientset.NewSimpleClientset(ns("default"), ns("kube-system"), ns("prod-a"), ns("prod-b"))
-	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{KubernetesClient: client}}
+	tests := []struct {
+		name    string
+		include string
+		exclude string
+		want    int
+	}{
+		{name: "no filters", want: 4},
+		{name: "include only", include: "prod-a,prod-b", want: 2},
+		{name: "exclude only", exclude: "kube-system,default", want: 2},
+		{name: "include takes precedence over exclude", include: "prod-a", exclude: "prod-a", want: 1},
+		{name: "include takes precedence when both filters contain namespaces", include: "default,prod-a", exclude: "default,kube-system", want: 2},
+		{name: "duplicate include entries", include: "prod-a,prod-a,prod-b", want: 2},
+		{name: "duplicate exclude entries", exclude: "default,default", want: 3},
+		{name: "empty include entries mean no include filter", include: " , , ", want: 4},
+		{name: "whitespace and empty include entries", include: " , prod-a ,, prod-a , ", want: 1},
+		{name: "whitespace and empty exclude entries", exclude: " , default ,, default , ", want: 3},
+	}
 
-	t.Run("no filters counts all namespaces", func(t *testing.T) {
-		assert.Equal(t, 4, handler.countNamespaces(context.Background(), &cautils.ScanInfo{}))
-	})
-	t.Run("include filter keeps only included", func(t *testing.T) {
-		scanInfo := &cautils.ScanInfo{IncludeNamespaces: " prod-a , prod-b "}
-		assert.Equal(t, 2, handler.countNamespaces(context.Background(), scanInfo))
-	})
-	t.Run("exclude filter drops excluded", func(t *testing.T) {
-		scanInfo := &cautils.ScanInfo{ExcludedNamespaces: "kube-system,default"}
-		assert.Equal(t, 2, handler.countNamespaces(context.Background(), scanInfo))
-	})
-	t.Run("include takes precedence over exclude", func(t *testing.T) {
-		scanInfo := &cautils.ScanInfo{IncludeNamespaces: "prod-a", ExcludedNamespaces: "prod-a"}
-		assert.Equal(t, 1, handler.countNamespaces(context.Background(), scanInfo))
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := fakeclientset.NewSimpleClientset(ns("default"), ns("kube-system"), ns("prod-a"), ns("prod-b"))
+			handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{KubernetesClient: client}}
+			scanInfo := &cautils.ScanInfo{IncludeNamespaces: tt.include, ExcludedNamespaces: tt.exclude}
+
+			assert.Equal(t, tt.want, handler.countNamespaces(context.Background(), scanInfo))
+		})
+	}
 }
 
 func TestEstimateClusterSize_NilRemainingItemCount(t *testing.T) {
