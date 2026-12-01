@@ -1,6 +1,7 @@
 package anonymizer
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -1796,6 +1797,7 @@ func TestTransformSession_MarksSourcePathsAnonymized(t *testing.T) {
 	}
 }
 
+<<<<<<< HEAD
 func TestTransformSession_ReportClusterName(t *testing.T) {
 	const rawContext = "arn:aws:eks:us-east-1:123456789012:cluster/payments-prod"
 
@@ -1867,4 +1869,49 @@ func TestTransformSession_ReportClusterName(t *testing.T) {
 		require.NoError(t, transformSession(session, NewMapping(), NewEncryptionTransformer(reportKey)))
 		assert.Empty(t, session.Report.ClusterName)
 	})
+=======
+func TestTransformSession_ScanCoverageDoesNotExposeOriginalResourceIdentities(t *testing.T) {
+	pod := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "my-secret-pod",
+			"namespace": "my-secret-ns",
+		},
+	})
+
+	oldID := pod.GetID()
+
+	session := &cautils.OPASessionObj{
+		AllResources:         map[string]workloadinterface.IMetadata{oldID: pod},
+		ResourcesResult:      make(map[string]resourcesresults.Result),
+		ResourceSource:       make(map[string]reporthandling.Source),
+		ResourcesPrioritized: make(map[string]prioritization.PrioritizedResource),
+		ResourceAttackTracks: make(map[string][]v1alpha1.IAttackTrack),
+	}
+
+	session.ScanCoverage.PartialGVRPulls = []cautils.PartialGVRPull{
+		{
+			GVR:      "v1/pods",
+			Selector: "metadata.name=my-secret-pod,metadata.namespace=my-secret-ns",
+			Error:    "failed to collect my-secret-pod from namespace my-secret-ns",
+		},
+	}
+
+	session.ScanCoverage.FailedGVRPulls = []cautils.FailedGVRPull{
+		{
+			GVR:   "v1/pods",
+			Error: "unable to collect my-secret-pod from namespace my-secret-ns",
+		},
+	}
+
+	err := transformSession(session, NewMapping(), NewMappingTransformer())
+	require.NoError(t, err)
+
+	output, err := json.Marshal(session)
+	require.NoError(t, err)
+
+	assert.NotContains(t, string(output), "my-secret-pod")
+	assert.NotContains(t, string(output), "my-secret-ns")
+>>>>>>> e78c9e58 (fix(anonymizer): protect ScanCoverage diagnostic identities)
 }
