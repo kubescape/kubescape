@@ -410,6 +410,8 @@ func createSecretExposureTools(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool(
 		"detect_secret_exposure",
 		mcp.WithDescription("Detect potential secret exposure in Kubernetes workloads and ConfigMaps within a namespace. Analyzes container env configurations, envFrom references, and ConfigMap data for exposed plain-text credentials and high-confidence secret patterns."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace", mcp.Required(), mcp.Description("Namespace to analyze")),
 		mcp.WithString("resource_kind", mcp.Description("Filter by resource kind: Deployment, DaemonSet, StatefulSet, ReplicaSet, Job, CronJob, Pod, ConfigMap (optional)")),
 		mcp.WithString("resource_name", mcp.Description("Filter by resource name (optional)")),
@@ -419,6 +421,8 @@ func createSecretExposureTools(ksServer *KubescapeMcpserver) {
 	aliasTool := mcp.NewTool(
 		"analyze_secret_exposure",
 		mcp.WithDescription("Analyze potential secret exposure in Kubernetes workloads and ConfigMaps within a namespace (alias for detect_secret_exposure)."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace", mcp.Required(), mcp.Description("Namespace to analyze")),
 		mcp.WithString("resource_kind", mcp.Description("Filter by resource kind: Deployment, DaemonSet, StatefulSet, ReplicaSet, Job, CronJob, Pod, ConfigMap (optional)")),
 		mcp.WithString("resource_name", mcp.Description("Filter by resource name (optional)")),

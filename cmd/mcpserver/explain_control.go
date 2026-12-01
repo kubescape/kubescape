@@ -290,7 +290,7 @@ func (ksServer *KubescapeMcpserver) ExplainControl(ctx context.Context, argument
 	if err != nil {
 		return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to marshal explain_control response: %v", err), nil), nil
 	}
-	return mcp.NewToolResultText(string(responseJSON)), nil
+	return mcp.NewToolResultStructured(response, string(responseJSON)), nil
 }
 
 var explainFreshScanSeq uint64

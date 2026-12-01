@@ -42,6 +42,8 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 	scanResourceSliceTool := mcp.NewTool(
 		"scan_resource_slice",
 		mcp.WithDescription("Scan a slice of resources to support granular, token-budgeted chunks. Returns simplified objects with name, namespace, labels, annotations, creationTimestamp, ownerReferences, and spec. Used to avoid overloading context windows for large clusters."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("resource_kind", mcp.Required(), mcp.Description("Kind of resource (e.g. pods, deployments)")),
 		mcp.WithString("namespace", mcp.Description("Namespace (optional, defaults to all)")),
 		mcp.WithNumber("limit", mcp.Description("Number of resources to fetch in this slice (default 10)")),
@@ -190,13 +192,15 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 		if err != nil {
 			return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to marshal result: %v", err), nil), nil
 		}
-		return mcp.NewToolResultText(string(resBytes)), nil
+		return mcp.NewToolResultStructured(result, string(resBytes)), nil
 	})
 
 	// Tool 2: evaluate_cel_rule
 	evaluateCelRuleTool := mcp.NewTool(
 		"evaluate_cel_rule",
 		mcp.WithDescription("Evaluate a CEL (Common Expression Language) rule against a JSON resource object."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("cel_expression", mcp.Required(), mcp.Description("The CEL expression to evaluate (e.g. 'object.metadata.name == \"test\"')")),
 		mcp.WithString("resource_json", mcp.Required(), mcp.Description("The JSON representation of the resource to evaluate against")),
 	)
@@ -260,6 +264,8 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 	dryRunRemediationTool := mcp.NewTool(
 		"dry_run_remediation",
 		mcp.WithDescription("Propose and dry-run a YAML/JSON patch against a cluster resource. Includes strict validation barriers."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("resource_kind", mcp.Required(), mcp.Description("Kind of resource to patch (e.g. pods)")),
 		mcp.WithString("namespace", mcp.Description("Namespace of the resource (optional for cluster-scoped)")),
 		mcp.WithString("resource_name", mcp.Required(), mcp.Description("Name of the resource to patch")),
@@ -371,6 +377,6 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 		if err != nil {
 			return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to marshal result: %v", err), nil), nil
 		}
-		return mcp.NewToolResultText(string(resBytes)), nil
+		return mcp.NewToolResultStructured(patchedObj.Object, string(resBytes)), nil
 	})
 }

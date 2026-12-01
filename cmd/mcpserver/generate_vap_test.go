@@ -46,9 +46,16 @@ func generateVAPToolError(t *testing.T, result *mcp.CallToolResult) ToolError {
 }
 
 func TestGenerateVAP_ByControlID(t *testing.T) {
-	got := decodeGenerateVAPResponse(t, callGenerateVAP(t, map[string]any{
+	raw := callGenerateVAP(t, map[string]any{
 		"control_id": "c-0016",
-	}))
+	})
+	require.NotNil(t, raw.StructuredContent)
+	structured, ok := raw.StructuredContent.(generateVAPResponse)
+	require.True(t, ok)
+	assert.Equal(t, generateTestC0016Policy, structured.PolicyName)
+	assert.Equal(t, "C-0016", structured.ControlID)
+
+	got := decodeGenerateVAPResponse(t, raw)
 	assert.Equal(t, generateTestC0016Policy, got["policy_name"])
 	assert.Equal(t, "C-0016", got["control_id"])
 	assert.Equal(t, false, got["takes_params"])

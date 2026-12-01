@@ -470,6 +470,8 @@ func createRuntimeToolsAndResources(ksServer *KubescapeMcpserver) {
 	getConfigurationDriftTool := mcp.NewTool(
 		"get_configuration_drift",
 		mcp.WithDescription("Get configuration drift patches (e.g. readOnlyRootFilesystem, drop capabilities) by comparing a workload's runtime ContainerProfile against its static manifest. Useful for suggesting security posture hardening."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace",
 			mcp.Description("Namespace of the profile/workload (optional, defaults to 'default')"),
 		),
@@ -1463,6 +1465,8 @@ func mcpServerEntrypoint(ctx context.Context, transport string, port int, worksp
 func createRBACScanningTools(ksServer *KubescapeMcpserver) {
 	opts := []mcp.ToolOption{
 		mcp.WithDescription("Run an on-demand, live RBAC security scan (evaluating only over-permissive cluster bindings) and return the failed resources."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace",
 			mcp.Description("Namespace to scope the RBAC scan (optional, defaults to cluster-wide if omitted)"),
 		),
@@ -1475,6 +1479,8 @@ func createRBACScanningTools(ksServer *KubescapeMcpserver) {
 func createNetworkScanningTools(ksServer *KubescapeMcpserver) {
 	opts := []mcp.ToolOption{
 		mcp.WithDescription("Run an on-demand, live Network security scan (evaluating only ingress and egress block policies) and return the failed resources."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace",
 			mcp.Description("Namespace to scope the Network scan (optional, defaults to cluster-wide if omitted)"),
 		),
@@ -1487,6 +1493,8 @@ func createNetworkScanningTools(ksServer *KubescapeMcpserver) {
 func createFrameworkScanningTools(ksServer *KubescapeMcpserver) {
 	opts := []mcp.ToolOption{
 		mcp.WithDescription("Run an on-demand, live Framework security scan (e.g. nsa, mitre) and return the failed resources along with the compliance score."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace",
 			mcp.Description("Namespace to scope the Framework scan (optional, defaults to cluster-wide if omitted)"),
 		),
@@ -1503,6 +1511,8 @@ func createFrameworkScanningTools(ksServer *KubescapeMcpserver) {
 func createIaCScanningTools(ksServer *KubescapeMcpserver) {
 	opts := []mcp.ToolOption{
 		mcp.WithDescription("Scan local Infrastructure-as-Code (Helm charts, Kustomize, YAML) for security misconfigurations"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("path",
 			mcp.Required(),
 			mcp.Description("Absolute or relative path to the local directory or file (e.g., /path/to/helm-chart or /path/to/manifest.yaml)"),
@@ -1519,6 +1529,8 @@ func createIaCScanningTools(ksServer *KubescapeMcpserver) {
 func createIaCControlScanningTool(ksServer *KubescapeMcpserver) {
 	opts := []mcp.ToolOption{
 		mcp.WithDescription("Scan local Infrastructure-as-Code (Helm charts, Kustomize, YAML) for specific controls by control ID. Use list_controls to discover valid IDs. Prefer scan_local_iac when you want full framework coverage."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("path",
 			mcp.Required(),
 			mcp.Description("Absolute or relative path to the local directory or file (e.g., /path/to/helm-chart or /path/to/manifest.yaml)"),
@@ -1533,6 +1545,8 @@ func createIaCControlScanningTool(ksServer *KubescapeMcpserver) {
 func createManifestScanningTool(ksServer *KubescapeMcpserver) {
 	opts := []mcp.ToolOption{
 		mcp.WithDescription("Scan a Kubernetes YAML or JSON manifest string in memory for security misconfigurations, without requiring a file path. Supports multi-document YAML manifests."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("manifest",
 			mcp.Required(),
 			mcp.Description("Raw YAML or JSON Kubernetes manifest content (can contain multiple documents separated by '---')"),
@@ -1550,6 +1564,8 @@ func createManifestScanningTool(ksServer *KubescapeMcpserver) {
 func createControlScanningTools(ksServer *KubescapeMcpserver) {
 	opts := []mcp.ToolOption{
 		mcp.WithDescription("Run an on-demand, live security scan restricted to a given set of controls by control ID (e.g. C-0012, C-0017) and return the failed resources. Use list_controls to discover valid IDs first."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		withControlIDsProperty("Control IDs to scan: a comma-separated string (e.g. \"C-0012,C-0017\") or an array of strings (e.g. [\"C-0012\",\"C-0017\"]). At least one ID is required."),
 		mcp.WithString("namespace",
 			mcp.Description("Namespace to scope the scan (optional, defaults to cluster-wide if omitted)"),
@@ -1565,6 +1581,7 @@ func createPolicyListingTools(ksServer *KubescapeMcpserver) {
 		"list_frameworks",
 		mcp.WithDescription("List the names of all security frameworks available for scanning (e.g. nsa, mitre, cis-v1.23-t1.0.1). Use a returned name as the framework_name argument to run_framework_security_scan."),
 		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("search",
 			mcp.Description("Optional substring to filter framework names case-insensitively (e.g. \"cis\")"),
 		),
@@ -1573,6 +1590,7 @@ func createPolicyListingTools(ksServer *KubescapeMcpserver) {
 		"list_controls",
 		mcp.WithDescription("List the available security controls with their IDs, names, and the frameworks they belong to. Returns total, returned, truncated, and controls; pass framework or search to filter and use next_offset to request the next page. Use a returned ID as a control_ids value in scan_controls."),
 		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("framework",
 			mcp.Description("Only return the controls of this framework, e.g. \"NSA\" (optional, case-insensitive; see list_frameworks)"),
 		),
@@ -1590,6 +1608,7 @@ func createPolicyListingTools(ksServer *KubescapeMcpserver) {
 		"list_controls_config",
 		mcp.WithDescription("List configurable control parameters, their resolved values, descriptions, and the security controls that consume them. Pass control_id to inspect parameters affecting a specific control, or search to filter by keyword."),
 		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("control_id",
 			mcp.Description("Optional control ID (e.g. \"C-0016\") to only list configuration inputs read by that control"),
 		),
@@ -1601,6 +1620,7 @@ func createPolicyListingTools(ksServer *KubescapeMcpserver) {
 		"list_admission_policies",
 		mcp.WithDescription("List the ValidatingAdmissionPolicies in the CEL admission policy library embedded in Kubescape, with the Kubescape control each one implements (controlID), whether it reads parameters (takesParams), its failurePolicy and the resources it matches. Read-only: it does not create, bind or apply any policy. Kubescape's ValidatingAdmissionPolicy support is experimental."),
 		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 	)
 	createAdmissionPolicyBindingTool := mcp.NewTool(
 		"create_admission_policy_binding",
@@ -1614,6 +1634,7 @@ func createPolicyListingTools(ksServer *KubescapeMcpserver) {
 		mcp.WithArray("labels", mcp.WithStringItems(), mcp.Description("Object label selector entries as key=value or key==value")),
 		mcp.WithArray("resource_rules", mcp.WithStringItems(), mcp.Description("Restrict the binding to group/version/resource entries the policy already matches (e.g. apps/v1/deployments, /v1/pods). Omit to bind everything the policy matches")),
 		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 	)
 	generateVAPTool := mcp.NewTool(
 		"generate_vap",
@@ -1621,12 +1642,14 @@ func createPolicyListingTools(ksServer *KubescapeMcpserver) {
 		mcp.WithString("control_id", mcp.Description("Kubescape control ID whose policy to generate (e.g. C-0016). Exactly one of control_id or policy_name is required")),
 		mcp.WithString("policy_name", mcp.Description("Name of the ValidatingAdmissionPolicy to generate (see list_admission_policies). Exactly one of control_id or policy_name is required")),
 		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 	)
 	validateScanSelectionTool := mcp.NewTool(
 		"validate_scan_selection",
 		mcp.WithDescription("Check, without running a scan, whether control identifiers resolve against the policy catalog the way scan_controls resolves them. Each identifier is a control ID (e.g. C-0286) or a framework section number (e.g. CIS-3.1.1), case-insensitive. Reports which identifiers resolve to which control, which are unknown, which section numbers are ambiguous, and which name a control already named by an earlier identifier. Read-only: it needs no cluster access. If the policy bundle is still loading or cannot be read it returns an error rather than reporting identifiers as unknown."),
 		withControlIDsProperty("Control identifiers to check: a comma-separated string (e.g. \"C-0012,CIS-3.1.1\") or an array of strings. At least one is required."),
 		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 	)
 	ksServer.s.AddTool(listFrameworksTool, ksServer.toolHandler(listFrameworksTool.Name))
 	ksServer.s.AddTool(listControlsTool, ksServer.toolHandler(listControlsTool.Name))

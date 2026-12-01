@@ -47,10 +47,17 @@ func bindingToolError(t *testing.T, result *mcp.CallToolResult) ToolError {
 }
 
 func TestCreateAdmissionPolicyBinding_ByControlID(t *testing.T) {
-	got := decodeBindingResponse(t, callCreateBinding(t, map[string]any{
+	raw := callCreateBinding(t, map[string]any{
 		"binding_name": "my-binding",
 		"control_id":   "c-0016",
-	}))
+	})
+	require.NotNil(t, raw.StructuredContent)
+	structured, ok := raw.StructuredContent.(createAdmissionPolicyBindingResponse)
+	require.True(t, ok)
+	assert.Equal(t, bindingTestC0016Policy, structured.Policy)
+	assert.Equal(t, "C-0016", structured.ControlID)
+
+	got := decodeBindingResponse(t, raw)
 	assert.Equal(t, bindingTestC0016Policy, got["policy"])
 	assert.Equal(t, "C-0016", got["controlID"])
 	assert.Equal(t, []any{}, got["warnings"], "warnings must be an empty array, not null")

@@ -218,6 +218,10 @@ func TestExplainControl_WithoutScanContext(t *testing.T) {
 		res, err := ks.CallTool(context.Background(), "explain_control", map[string]any{"control_id": "c-0017"})
 		require.NoError(t, err)
 		assert.False(t, res.IsError, toolResultText(t, res))
+		require.NotNil(t, res.StructuredContent)
+		structured, ok := res.StructuredContent.(explainControlResponse)
+		require.True(t, ok)
+		assert.Equal(t, "C-0017", structured.ControlID)
 
 		var resp explainControlResponse
 		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &resp))
