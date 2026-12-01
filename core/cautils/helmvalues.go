@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +22,11 @@ const helmValuesHTTPTimeout = 15 * time.Second
 var helmURLUserInfoPattern = regexp.MustCompile(`(^|[\s"'(\[]|[a-zA-Z][a-zA-Z0-9+.-]*:)//[^\s/?#"<>\\]*@`)
 
 var helmURLSchemePrefixPattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
+
+// helmLocationParseErrorPattern matches the error net/http returns when a
+// redirect Location header doesn't parse. It quotes the header in full, and
+// the parser detail after it repeats parts of it.
+var helmLocationParseErrorPattern = regexp.MustCompile(`failed to parse Location header ("(?:[^"\\]|\\.)*").*`)
 
 func mergeBoundedHelmValues(o HelmValueOptions, stdin io.Reader) (map[string]any, error) {
 	return mergeBoundedHelmValuesWithClient(o, stdin, helmValuesHTTPClient(nil))
@@ -289,7 +295,41 @@ func redactUnparsableHelmURL(source string) string {
 }
 
 func sanitizeHelmErrorMessage(msg string) string {
+	msg = sanitizeHelmLocationParseError(msg)
 	return helmURLUserInfoPattern.ReplaceAllString(msg, "${1}//")
+}
+
+// sanitizeHelmLocationParseError redacts a redirect Location that failed to
+// parse because its password holds a raw '#', '?' or '/'. The pattern in
+// sanitizeHelmErrorMessage stops at those characters, so the header is cut at
+// its last '@' like an unparsable source, and the parser detail, which only
+// repeats the header, is left out.
+func sanitizeHelmLocationParseError(msg string) string {
+	m := helmLocationParseErrorPattern.FindStringSubmatchIndex(msg)
+	if m == nil {
+		return msg
+	}
+	location, err := strconv.Unquote(msg[m[2]:m[3]])
+	if err != nil || !hasRawSeparatorInHelmUserinfo(location) {
+		return msg
+	}
+	return msg[:m[0]] + fmt.Sprintf("failed to parse Location header %q: its user info ends early at a raw '#', '?' or '/'",
+		redactUnparsableHelmURL(location))
+}
+
+// hasRawSeparatorInHelmUserinfo reports whether the text between "//" and the
+// last '@' of source holds a raw '#', '?' or '/'.
+func hasRawSeparatorInHelmUserinfo(source string) bool {
+	prefix := helmURLSchemePrefixPattern.FindString(source)
+	if prefix == "" {
+		if !strings.HasPrefix(source, "//") {
+			return false
+		}
+		prefix = "//"
+	}
+	rest := source[len(prefix):]
+	at := strings.LastIndex(rest, "@")
+	return at >= 0 && strings.ContainsAny(rest[:at], "#?/")
 }
 
 type sanitizedHelmURLError struct {
