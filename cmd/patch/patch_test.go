@@ -1,6 +1,8 @@
 package patch
 
 import (
+	"bytes"
+	"io"
 	"strings"
 	"testing"
 
@@ -756,4 +758,57 @@ func TestPatchCmd_OutputFlagValidation(t *testing.T) {
 		require.NotNil(t, mock.capturedScanInfo)
 		assert.Equal(t, "", mock.capturedScanInfo.Output)
 	})
+}
+
+func TestGetPatchCmd_FlagCompletions(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		expected []string
+		excluded []string
+	}{
+		{
+			name:     "format lists image scan formats",
+			args:     []string{"__complete", "patch", "--format", ""},
+			expected: []string{"pretty-printer", "json", "junit", "sarif", "cyclonedx-json", "spdx-json"},
+			excluded: []string{"gitlab-codequality", "exceptions"},
+		},
+		{
+			name:     "severity-threshold lists severities",
+			args:     []string{"__complete", "patch", "--severity-threshold", ""},
+			expected: []string{"low", "medium", "high", "critical"},
+		},
+		{
+			name:     "severity-threshold preserves uppercase prefix",
+			args:     []string{"__complete", "patch", "--severity-threshold", "H"},
+			expected: []string{"High"},
+			excluded: []string{"low", "medium", "critical"},
+		},
+		{
+			name:     "output-mode lists supported modes",
+			args:     []string{"__complete", "patch", "--output-mode", ""},
+			expected: []string{"docker", "image", "oci", "local"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := &cobra.Command{Use: "kubescape"}
+			root.AddCommand(GetPatchCmd(&mocks.MockIKubescape{}))
+
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(io.Discard)
+			root.SetArgs(tt.args)
+			require.NoError(t, root.Execute())
+
+			lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+			for _, exp := range tt.expected {
+				assert.Contains(t, lines, exp)
+			}
+			for _, exc := range tt.excluded {
+				assert.NotContains(t, lines, exc)
+			}
+		})
+	}
 }
