@@ -673,6 +673,11 @@ func isAllowedLegacyAppArmorValue(profile string) bool {
 // volumeTypeName returns the name of the active volume source field.
 func volumeTypeName(vol corev1.Volume) string {
 	vs := vol.VolumeSource
+	// A volume with no source is stored as an emptyDir: the API server
+	// defaults it that way (SetDefaults_Volume) before admission runs.
+	if vs == (corev1.VolumeSource{}) {
+		return "emptyDir"
+	}
 	switch {
 	case vs.HostPath != nil:
 		return "hostPath"
