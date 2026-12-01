@@ -1,6 +1,7 @@
 package cautils
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -11,6 +12,8 @@ import (
 	giturl "github.com/kubescape/go-git-url"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
 
 func TestPathFilterExcluded(t *testing.T) {
@@ -329,6 +332,74 @@ func TestNewScanPathFilterIgnoreFileWithBOM(t *testing.T) {
 			assert.Equal(t, tc.patterns, filter.Patterns())
 			assert.True(t, filter.Excluded(filepath.Join(root, "a.yaml"), false))
 			assert.False(t, filter.Excluded(filepath.Join(root, "c.yaml"), false))
+		})
+	}
+}
+
+func TestLoadIgnoreFilePatternsUTF16(t *testing.T) {
+	encode := func(t *testing.T, content string, bigEndian bool) []byte {
+		t.Helper()
+		endianness := unicode.LittleEndian
+		if bigEndian {
+			endianness = unicode.BigEndian
+		}
+		var buf bytes.Buffer
+		writer := transform.NewWriter(&buf, unicode.UTF16(endianness, unicode.UseBOM).NewEncoder())
+		_, err := writer.Write([]byte(content))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		return buf.Bytes()
+	}
+
+	for _, bigEndian := range []bool{false, true} {
+		root := t.TempDir()
+		content := encode(t, "secrets/\n*.tmp\n", bigEndian)
+		require.NotEmpty(t, content)
+		require.NoError(t, os.WriteFile(filepath.Join(root, IgnoreFileName), content, 0o600))
+
+		filter, err := NewScanPathFilter(root, nil, true)
+		require.NoError(t, err)
+		require.NotNil(t, filter)
+
+		assert.Equal(t, []string{"secrets/", "*.tmp"}, filter.Patterns())
+		assert.True(t, filter.Excluded(filepath.Join(root, "secrets", "token.yaml"), false))
+		assert.True(t, filter.Excluded(filepath.Join(root, "build.tmp"), false))
+		assert.False(t, filter.Excluded(filepath.Join(root, "deploy.yaml"), false))
+	}
+}
+
+func TestLoadIgnoreFilePatternsUTF32Rejected(t *testing.T) {
+	// UTF-32LE starts with the UTF-16LE byte order mark, so it would be decoded
+	// as UTF-16 and yield garbage patterns unless it is rejected first.
+	for name, content := range map[string][]byte{
+		"little endian": []byte("\xff\xfe\x00\x00s\x00\x00\x00e\x00\x00\x00"),
+		"big endian":    []byte("\x00\x00\xfe\xff\x00\x00\x00s\x00\x00\x00e"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(root, IgnoreFileName), content, 0o600))
+
+			filter, err := NewScanPathFilter(root, nil, true)
+			require.Error(t, err)
+			assert.Nil(t, filter)
+			assert.Contains(t, err.Error(), "UTF-32")
+		})
+	}
+}
+
+func TestLoadIgnoreFilePatternsMalformedUTF16Rejected(t *testing.T) {
+	for name, content := range map[string][]byte{
+		"truncated code unit": []byte("\xff\xfes\x00e"),
+		"unpaired surrogate":  []byte("\xff\xfe\x00\xd8s\x00"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(root, IgnoreFileName), content, 0o600))
+
+			filter, err := NewScanPathFilter(root, nil, true)
+			require.Error(t, err)
+			assert.Nil(t, filter)
+			assert.Contains(t, err.Error(), "invalid UTF-16")
 		})
 	}
 }
