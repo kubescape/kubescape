@@ -1799,7 +1799,7 @@ func TestTransformSession_MarksSourcePathsAnonymized(t *testing.T) {
 func TestTransformSession_ReportClusterName(t *testing.T) {
 	const rawContext = "arn:aws:eks:us-east-1:123456789012:cluster/payments-prod"
 
-	t.Run("hide adopts and pseudonymizes context name", func(t *testing.T) {
+	t.Run("hide preserves raw context pseudonym across report and metadata", func(t *testing.T) {
 		session := cautils.NewOPASessionObjMock()
 		session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Cluster
 		session.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{
@@ -1809,6 +1809,19 @@ func TestTransformSession_ReportClusterName(t *testing.T) {
 		require.NoError(t, transformSession(session, NewMapping(), NewMappingTransformer()))
 		assert.True(t, strings.HasPrefix(session.Report.ClusterName, "cluster-"), "got %q", session.Report.ClusterName)
 		assert.NotContains(t, session.Report.ClusterName, "payments-prod")
+		assert.Equal(t, session.Metadata.ContextMetadata.ClusterContextMetadata.ContextName, session.Report.ClusterName)
+	})
+
+	t.Run("hide preserves raw context pseudonym when metadata lives only on report", func(t *testing.T) {
+		session := cautils.NewOPASessionObjMock()
+		session.Metadata = nil
+		session.Report.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{
+			ContextName: rawContext,
+		}
+
+		require.NoError(t, transformSession(session, NewMapping(), NewMappingTransformer()))
+		assert.True(t, strings.HasPrefix(session.Report.ClusterName, "cluster-"), "got %q", session.Report.ClusterName)
+		assert.Equal(t, session.Report.Metadata.ContextMetadata.ClusterContextMetadata.ContextName, session.Report.ClusterName)
 	})
 
 	t.Run("encrypt adopts context name before encrypting", func(t *testing.T) {

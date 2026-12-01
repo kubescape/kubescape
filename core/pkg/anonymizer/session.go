@@ -639,18 +639,23 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 	}
 
 	// Populate and read the unencrypted clusterName before transformClusterMetadata
-	// replaces ClusterContextMetadata.ContextName, so FinalizeResults and
-	// JsonPrinter do not run AdoptClusterName on ciphertext or an ambient context.
+	// replaces ClusterContextMetadata.ContextName. Under --encrypt, adopt the name
+	// before encrypting so DecryptReport restores the adopted clusterName without
+	// mangling the ciphertext envelope in FinalizeResults or JsonPrinter; under
+	// --hide, keep the raw context name so the pseudonym matches metadata.
 	var clusterName string
 	if session.Report != nil {
 		clusterName = session.Report.ClusterName
 		if clusterName == "" {
 			if session.Metadata != nil && session.Metadata.ContextMetadata.ClusterContextMetadata != nil && session.Metadata.ContextMetadata.ClusterContextMetadata.ContextName != "" {
-				clusterName = cautils.AdoptClusterName(session.Metadata.ContextMetadata.ClusterContextMetadata.ContextName)
+				clusterName = session.Metadata.ContextMetadata.ClusterContextMetadata.ContextName
 			} else if session.Report.Metadata.ContextMetadata.ClusterContextMetadata != nil && session.Report.Metadata.ContextMetadata.ClusterContextMetadata.ContextName != "" {
-				clusterName = cautils.AdoptClusterName(session.Report.Metadata.ContextMetadata.ClusterContextMetadata.ContextName)
+				clusterName = session.Report.Metadata.ContextMetadata.ClusterContextMetadata.ContextName
 			} else if session.Metadata != nil && session.Metadata.ScanMetadata.ScanningTarget == reporthandlingv2.Cluster {
-				clusterName = cautils.AdoptClusterName(k8sinterface.GetContextName())
+				clusterName = k8sinterface.GetContextName()
+			}
+			if _, ok := transformer.(*EncryptionTransformer); ok && clusterName != "" {
+				clusterName = cautils.AdoptClusterName(clusterName)
 			}
 		}
 	}
