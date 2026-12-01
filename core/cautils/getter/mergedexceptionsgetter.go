@@ -221,27 +221,61 @@ func deduplicateExceptions(
 // suppresses one.
 func coveredPostureScopes(exceptions []armotypes.PostureExceptionPolicy) (covered map[string][]armotypes.PosturePolicy, global []armotypes.PosturePolicy) {
 	covered = make(map[string][]armotypes.PosturePolicy, len(exceptions))
+	var coveredSeen map[string]map[armotypes.PosturePolicy]struct{}
+	var globalSeen map[armotypes.PosturePolicy]struct{}
 	for _, exception := range exceptions {
 		// These constraints must be evaluated at scan time. Removing a CRD here
 		// could discard its scope outside the selector or after primary expiry.
 		if exception.ObjectSelector != nil || exception.ExpirationDate != nil {
 			continue
 		}
-		for _, policy := range exception.PosturePolicies {
-			if policy.ControlID == "" {
-				continue
-			}
-			if len(exception.Resources) == 0 {
-				if !slices.Contains(global, policy) {
+		if len(exception.Resources) == 0 {
+			for _, policy := range exception.PosturePolicies {
+				if policy.ControlID == "" {
+					continue
+				}
+				if globalSeen == nil {
+					globalSeen = make(map[armotypes.PosturePolicy]struct{}, len(exception.PosturePolicies))
+				}
+				if _, exists := globalSeen[policy]; !exists {
+					globalSeen[policy] = struct{}{}
 					global = append(global, policy)
 				}
-				continue
 			}
-			for _, resource := range exception.Resources {
-				key := designatorDedupKey(resource)
-				if !slices.Contains(covered[key], policy) {
-					covered[key] = append(covered[key], policy)
+			continue
+		}
+
+		// Compute each designator key once per exception instead of serializing it
+		// once for every policy attached to the exception.
+		hasEligiblePolicy := false
+		for _, policy := range exception.PosturePolicies {
+			if policy.ControlID != "" {
+				hasEligiblePolicy = true
+				break
+			}
+		}
+		if !hasEligiblePolicy {
+			continue
+		}
+		for _, resource := range exception.Resources {
+			key := designatorDedupKey(resource)
+			seen := coveredSeen[key]
+			if seen == nil {
+				if coveredSeen == nil {
+					coveredSeen = make(map[string]map[armotypes.PosturePolicy]struct{}, len(exceptions))
 				}
+				seen = make(map[armotypes.PosturePolicy]struct{}, len(exception.PosturePolicies))
+				coveredSeen[key] = seen
+			}
+			for _, policy := range exception.PosturePolicies {
+				if policy.ControlID == "" {
+					continue
+				}
+				if _, exists := seen[policy]; exists {
+					continue
+				}
+				seen[policy] = struct{}{}
+				covered[key] = append(covered[key], policy)
 			}
 		}
 	}
