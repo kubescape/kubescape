@@ -262,3 +262,222 @@ func TestIsSecretName_AnnotationNames(t *testing.T) {
 		assert.False(t, isSecretName(name), name)
 	}
 }
+
+func TestRedact_ClientEdgeCases(t *testing.T) {
+	shellCases := []struct {
+		in, want string
+	}{
+		// Client is chosen only at the command position, not from option values or arguments.
+		{"mysql -h curl -p" + fake + " app", "mysql -h curl -pXXXXXX app"},
+		{"exec mysql -h curl -p" + fake + " app", "exec mysql -h curl -pXXXXXX app"},
+		{"sh -c 'DB_HOST=curl mysql -p" + fake + " app'", "sh -c 'DB_HOST=curl mysql -pXXXXXX app'"},
+		{"env DB_HOST=curl mysql -p" + fake + " app", "env DB_HOST=curl mysql -pXXXXXX app"},
+		{"env -i mysql -p" + fake + " app", "env -i mysql -pXXXXXX app"},
+		{"env -u FOO mysql -p" + fake + " app", "env -u FOO mysql -pXXXXXX app"},
+		{"exec -a mysql-client mysql -h curl -p" + fake + " app", "exec -a mysql-client mysql -h curl -pXXXXXX app"},
+		{"exec -c mysql -p" + fake + " app", "exec -c mysql -pXXXXXX app"},
+		{"timeout 5 mysql -p" + fake + " app", "timeout 5 mysql -pXXXXXX app"},
+		{"timeout -s KILL 5 mysql -p" + fake + " app", "timeout -s KILL 5 mysql -pXXXXXX app"},
+		{"sudo mysql -p" + fake + " app", "sudo mysql -pXXXXXX app"},
+		{"doas mysql -p" + fake + " app", "doas mysql -pXXXXXX app"},
+		{"nice -n 10 mysql -p" + fake + " app", "nice -n 10 mysql -pXXXXXX app"},
+		{"ionice -c 3 mysql -p" + fake + " app", "ionice -c 3 mysql -pXXXXXX app"},
+		{"xargs mysql -p" + fake, "xargs mysql -pXXXXXX"},
+		{"stdbuf -oL mysql -p" + fake, "stdbuf -oL mysql -pXXXXXX"},
+		{"setsid mysql -p" + fake, "setsid mysql -pXXXXXX"},
+		{"chroot /newroot mysql -p" + fake, "chroot /newroot mysql -pXXXXXX"},
+		{"kubectl exec pod -- mysql -p" + fake, "kubectl exec pod -- mysql -pXXXXXX"},
+		{"sh -c 'kubectl exec pod -- mysql -p" + fake + "'", "sh -c 'kubectl exec pod -- mysql -pXXXXXX'"},
+		{"if mysql -p" + fake + " app; then echo ok; fi", "if mysql -pXXXXXX app; then echo ok; fi"},
+		{"while ! mysql -p" + fake + " app; do sleep 1; done", "while ! mysql -pXXXXXX app; do sleep 1; done"},
+		{"DB_HOST=db mysql -p" + fake + " app", "DB_HOST=db mysql -pXXXXXX app"},
+		{"DB_HOST=curl mysql -p" + fake + " app", "DB_HOST=curl mysql -pXXXXXX app"},
+		{"( mysql -p" + fake + " app )", "( mysql -pXXXXXX app )"},
+		{"sh -c '( mysql -p" + fake + " app )'", "sh -c '( mysql -pXXXXXX app )'"},
+		{"(mysql -p" + fake + " app)", "(mysql -pXXXXXX app)"},
+		{"sh -c '(mysql -p" + fake + " app)'", "sh -c '(mysql -pXXXXXX app)'"},
+		{"env -S mysql -p" + fake, "env -S mysql -pXXXXXX"},
+		{`env -S "-i mysql -p` + fake + ` app"`, `env -S "-i mysql -pXXXXXX app"`},
+		{"env --split-string=mysql -p" + fake, "env --split-string=mysql -pXXXXXX"},
+		{"docker exec db mysql -p" + fake + " app", "docker exec db mysql -pXXXXXX app"},
+		{"docker exec curl mysql -p" + fake + " app", "docker exec curl mysql -pXXXXXX app"},
+		{"ssh host mysql -p" + fake, "ssh host mysql -pXXXXXX"},
+		{"chroot /srv/env mysql -p" + fake, "chroot /srv/env mysql -pXXXXXX"},
+		{"tini -- mysql -p" + fake + " app", "tini -- mysql -pXXXXXX app"},
+		{"gosu app mysql -p" + fake + " app", "gosu app mysql -pXXXXXX app"},
+		{"dumb-init redis-cli -a " + fake + " ping", "dumb-init redis-cli -a XXXXXX ping"},
+		{"echo -- mysql -pfoo", "echo -- mysql -pfoo"},
+		{"echo mysql -pfoo", "echo mysql -pfoo"},
+		{"echo ok; mysql -h curl -p" + fake + " app", "echo ok; mysql -h curl -pXXXXXX app"},
+		// Attached tool credentials that end in a secret-like word do not consume the following argument.
+		{"mysql -pdb-pass app", "mysql -pXXXXXX app"},
+		{"mysql -psecret app", "mysql -pXXXXXX app"},
+		{"curl -uadmin:db-pass http://x", "curl -uadmin:XXXXXX http://x"},
+		// Operands starting with '-' are still redacted for curl -u and redis-cli -a.
+		{"curl -u -alice:" + fake + " http://x", "curl -u -alice:XXXXXX http://x"},
+		{`curl -u "-alice:` + fake + `" http://x`, `curl -u "-alice:XXXXXX" http://x`},
+		{"curl -u -alice:db-pass http://x", "curl -u -alice:XXXXXX http://x"},
+		{"curl -u -u http://x", "curl -u -u http://x"},
+		{"redis-cli -a -" + fake + " ping", "redis-cli -a XXXXXX ping"},
+		{"redis-cli -a -a ping", "redis-cli -a XXXXXX ping"},
+		{"redis-cli -a --password ping", "redis-cli -a XXXXXX ping"},
+		{"redis-cli -c -a " + fake + " ping", "redis-cli -c -a XXXXXX ping"},
+		{"env -S 'curl -u admin:foo;bar http://x'", "env -S 'curl -u admin:XXXXXX http://x'"},
+		{"docker exec -e FOO=x db mysql -p" + fake + " app", "docker exec -e FOO=x db mysql -pXXXXXX app"},
+		{"docker exec -u root db mysql -p" + fake + " app", "docker exec -u root db mysql -pXXXXXX app"},
+		{"docker container exec db mysql -p" + fake + " app", "docker container exec db mysql -pXXXXXX app"},
+		{"docker container exec curl mysql -p" + fake + " app", "docker container exec curl mysql -pXXXXXX app"},
+		{"ssh -p 22 host mysql -p" + fake, "ssh -p 22 host mysql -pXXXXXX"},
+		{"kubectl exec -n ns pod -- mysql -p" + fake, "kubectl exec -n ns pod -- mysql -pXXXXXX"},
+		{"kubectl --" + "token " + fake + " get pods", "kubectl --" + "token XXXXXX get pods"},
+	}
+	for _, tc := range shellCases {
+		t.Run("shell/"+tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+
+	argvCases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{
+			name: "mysql option value named curl",
+			in:   []string{"mysql", "-h", "curl", "-p" + fake, "app"},
+			want: []string{"mysql", "-h", "curl", "-pXXXXXX", "app"},
+		},
+		{
+			name: "env with options before mysql",
+			in:   []string{"env", "-i", "-u", "FOO", "mysql", "-p" + fake, "app"},
+			want: []string{"env", "-i", "-u", "FOO", "mysql", "-pXXXXXX", "app"},
+		},
+		{
+			name: "timeout with duration before mysql",
+			in:   []string{"timeout", "5", "mysql", "-p" + fake, "app"},
+			want: []string{"timeout", "5", "mysql", "-pXXXXXX", "app"},
+		},
+		{
+			name: "exec -c before mysql",
+			in:   []string{"exec", "-c", "mysql", "-p" + fake, "app"},
+			want: []string{"exec", "-c", "mysql", "-pXXXXXX", "app"},
+		},
+		{
+			name: "sudo before mysql",
+			in:   []string{"sudo", "mysql", "-p" + fake, "app"},
+			want: []string{"sudo", "mysql", "-pXXXXXX", "app"},
+		},
+		{
+			name: "nice -n 10 before mysql",
+			in:   []string{"nice", "-n", "10", "mysql", "-p" + fake, "app"},
+			want: []string{"nice", "-n", "10", "mysql", "-pXXXXXX", "app"},
+		},
+		{
+			name: "stdbuf -oL before mysql",
+			in:   []string{"stdbuf", "-oL", "mysql", "-p" + fake},
+			want: []string{"stdbuf", "-oL", "mysql", "-pXXXXXX"},
+		},
+		{
+			name: "gosu before redis-cli",
+			in:   []string{"gosu", "app", "redis-cli", "-a", fake, "ping"},
+			want: []string{"gosu", "app", "redis-cli", "-a", "XXXXXX", "ping"},
+		},
+		{
+			name: "env -S before mysql",
+			in:   []string{"env", "-S", "mysql", "-p" + fake},
+			want: []string{"env", "-S", "mysql", "-pXXXXXX"},
+		},
+		{
+			name: "chroot /srv/env before mysql",
+			in:   []string{"chroot", "/srv/env", "mysql", "-p" + fake},
+			want: []string{"chroot", "/srv/env", "mysql", "-pXXXXXX"},
+		},
+		{
+			name: "env with MYSQL_CMD assignment",
+			in:   []string{"env", "MYSQL_CMD=mysql -p" + fake + " app", "sh", "-c", "$MYSQL_CMD"},
+			want: []string{"env", "MYSQL_CMD=mysql -pXXXXXX app", "sh", "-c", "$MYSQL_CMD"},
+		},
+		{
+			name: "kubectl exec -- before mysql",
+			in:   []string{"kubectl", "exec", "pod", "--", "mysql", "-p" + fake},
+			want: []string{"kubectl", "exec", "pod", "--", "mysql", "-pXXXXXX"},
+		},
+		{
+			name: "docker exec without -- before mysql",
+			in:   []string{"docker", "exec", "db", "mysql", "-p" + fake, "app"},
+			want: []string{"docker", "exec", "db", "mysql", "-pXXXXXX", "app"},
+		},
+		{
+			name: "docker exec container named curl before mysql",
+			in:   []string{"docker", "exec", "curl", "mysql", "-p" + fake, "app"},
+			want: []string{"docker", "exec", "curl", "mysql", "-pXXXXXX", "app"},
+		},
+		{
+			name: "ssh without -- before mysql",
+			in:   []string{"ssh", "host", "mysql", "-p" + fake},
+			want: []string{"ssh", "host", "mysql", "-pXXXXXX"},
+		},
+		{
+			name: "mysql attached password ending in pass",
+			in:   []string{"mysql", "-pdb-pass", "app"},
+			want: []string{"mysql", "-pXXXXXX", "app"},
+		},
+		{
+			name: "curl user starting with dash",
+			in:   []string{"curl", "-u", "-alice:" + fake, "http://x"},
+			want: []string{"curl", "-u", "-alice:XXXXXX", "http://x"},
+		},
+		{
+			name: "redis-cli -c -a before password",
+			in:   []string{"redis-cli", "-c", "-a", fake, "ping"},
+			want: []string{"redis-cli", "-c", "-a", "XXXXXX", "ping"},
+		},
+		{
+			name: "docker exec -e FOO=x db before mysql",
+			in:   []string{"docker", "exec", "-e", "FOO=x", "db", "mysql", "-p" + fake, "app"},
+			want: []string{"docker", "exec", "-e", "FOO=x", "db", "mysql", "-pXXXXXX", "app"},
+		},
+		{
+			name: "docker exec -u root db before mysql",
+			in:   []string{"docker", "exec", "-u", "root", "db", "mysql", "-p" + fake, "app"},
+			want: []string{"docker", "exec", "-u", "root", "db", "mysql", "-pXXXXXX", "app"},
+		},
+		{
+			name: "docker container exec db before mysql",
+			in:   []string{"docker", "container", "exec", "db", "mysql", "-p" + fake, "app"},
+			want: []string{"docker", "container", "exec", "db", "mysql", "-pXXXXXX", "app"},
+		},
+		{
+			name: "docker container exec curl before mysql",
+			in:   []string{"docker", "container", "exec", "curl", "mysql", "-p" + fake, "app"},
+			want: []string{"docker", "container", "exec", "curl", "mysql", "-pXXXXXX", "app"},
+		},
+		{
+			name: "kubectl token flag before get pods",
+			in:   []string{"kubectl", "--" + "token", fake, "get", "pods"},
+			want: []string{"kubectl", "--" + "token", "XXXXXX", "get", "pods"},
+		},
+		{
+			name: "ssh -p 22 host before mysql",
+			in:   []string{"ssh", "-p", "22", "host", "mysql", "-p" + fake},
+			want: []string{"ssh", "-p", "22", "host", "mysql", "-pXXXXXX"},
+		},
+		{
+			name: "kubectl exec -n ns pod -- before mysql",
+			in:   []string{"kubectl", "exec", "-n", "ns", "pod", "--", "mysql", "-p" + fake},
+			want: []string{"kubectl", "exec", "-n", "ns", "pod", "--", "mysql", "-pXXXXXX"},
+		},
+		{
+			name: "redis-cli password starting with dash",
+			in:   []string{"redis-cli", "-a", "-" + fake, "ping"},
+			want: []string{"redis-cli", "-a", "XXXXXX", "ping"},
+		},
+	}
+	for _, tc := range argvCases {
+		t.Run("argv/"+tc.name, func(t *testing.T) {
+			got := append([]string(nil), tc.in...)
+			redactCommandLine(got)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
