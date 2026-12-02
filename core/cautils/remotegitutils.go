@@ -21,7 +21,6 @@ import (
 	giturl "github.com/kubescape/go-git-url"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -35,12 +34,21 @@ const (
 var (
 	tmpDirPaths       = make(map[string]string)
 	tmpDirRefs        = make(map[string]int)
+	inflightClones    = make(map[string]*inflightClone)
 	tmpDirPathsMu     sync.Mutex
-	cloneGroup        singleflight.Group
 	plainCloneContext = git.PlainCloneContext
 	gitTransportOnce  sync.Once
 	hexShaRegex       = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 )
+
+type inflightClone struct {
+	done      chan struct{}
+	path      string
+	err       error
+	waiters   int
+	cancelled bool
+	cancel    context.CancelFunc
+}
 
 // isCommitSHA checks whether a string is a 40-character hexadecimal Git commit SHA.
 func isCommitSHA(s string) bool {
@@ -114,32 +122,56 @@ func getDirPathByKey(key string) string {
 	return path
 }
 
-// reserveWorkspace increments the reference count for an existing workspace or reserves a pending slot.
-func reserveWorkspace(key string) string {
+// releaseWorkspaceByKey decrements the reference count for key and removes the
+// workspace if no owners remain.
+func releaseWorkspaceByKey(key string) {
 	tmpDirPathsMu.Lock()
-	defer tmpDirPathsMu.Unlock()
-	path := tmpDirPaths[key]
-	if path != "" {
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
-			tmpDirRefs[key]++
-			return path
-		}
-		delete(tmpDirPaths, key)
-		delete(tmpDirRefs, key)
-	}
-	tmpDirRefs[key]++
-	return ""
-}
-
-// cancelWorkspaceReservation decrements or releases a pending workspace reservation when clone fails.
-func cancelWorkspaceReservation(key string) {
-	tmpDirPathsMu.Lock()
-	defer tmpDirPathsMu.Unlock()
-	if tmpDirRefs[key] <= 1 {
-		delete(tmpDirRefs, key)
+	if tmpDirRefs[key] > 1 {
+		tmpDirRefs[key]--
+		tmpDirPathsMu.Unlock()
 		return
 	}
-	tmpDirRefs[key]--
+	delete(tmpDirRefs, key)
+	workspace := tmpDirPaths[key]
+	delete(tmpDirPaths, key)
+	tmpDirPathsMu.Unlock()
+
+	if workspace != "" {
+		_ = os.RemoveAll(workspace)
+	}
+}
+
+// releaseCancelledWaiter detaches a cancelled caller from an in-flight clone,
+// cancelling the shared operation only when no waiters remain and cleaning up
+// any workspace published right as the last waiter left.
+func releaseCancelledWaiter(key string, flight *inflightClone) {
+	tmpDirPathsMu.Lock()
+	flight.waiters--
+	shouldCancel := flight.waiters == 0
+	if shouldCancel {
+		flight.cancelled = true
+		if inflightClones[key] == flight {
+			delete(inflightClones, key)
+		}
+	}
+	var orphanWorkspace string
+	if tmpDirRefs[key] <= 1 {
+		delete(tmpDirRefs, key)
+		if p := tmpDirPaths[key]; p != "" {
+			orphanWorkspace = p
+			delete(tmpDirPaths, key)
+		}
+	} else {
+		tmpDirRefs[key]--
+	}
+	tmpDirPathsMu.Unlock()
+
+	if shouldCancel {
+		flight.cancel()
+	}
+	if orphanWorkspace != "" {
+		_ = os.RemoveAll(orphanWorkspace)
+	}
 }
 
 // createTempDir creates an unregistered workspace. A path is published only
@@ -154,11 +186,23 @@ func createTempDir() (string, error) {
 }
 
 // isGitRepoPublic checks if the repository is publicly accessible without authentication.
-func isGitRepoPublic(u string) bool {
-	client := &nethttp.Client{Timeout: gitVisibilityCheckTimeout}
-	resp, err := client.Get(u)
+// Cancellation and deadline errors from ctx are returned so callers do not misreport
+// a cancelled probe as a missing provider token.
+func isGitRepoPublic(ctx context.Context, u string) (bool, error) {
+	req, err := nethttp.NewRequestWithContext(ctx, nethttp.MethodGet, u, nil)
 	if err != nil {
-		return false
+		return false, nil
+	}
+	client := &nethttp.Client{Timeout: gitVisibilityCheckTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return false, err
+		}
+		return false, nil
 	}
 	defer func() {
 		_ = resp.Body.Close()
@@ -166,7 +210,7 @@ func isGitRepoPublic(u string) bool {
 
 	// if the status code is 200, our get request is successful.
 	// It only happens when the repository is public.
-	return resp.StatusCode == nethttp.StatusOK
+	return resp.StatusCode == nethttp.StatusOK, nil
 }
 
 // isGitTokenPresent checks if an authentication token is configured for the git URL.
@@ -192,9 +236,105 @@ func getProviderError(gitURL giturl.IGitAPI) error {
 	return fmt.Errorf("%w", errors.New("unable to find the host name"))
 }
 
+// executeClone performs the actual git clone, optional commit-SHA fallback fetch,
+// and checkout into a new temporary directory using ctx.
+func executeClone(ctx context.Context, gitURL giturl.IGitAPI, cloneURL, commitSHA string, effectiveDepth int) (string, error) {
+	tmpDir, err := createTempDir()
+	if err != nil {
+		return "", err
+	}
+	keepWorkspace := false
+	defer func() {
+		if !keepWorkspace {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+
+	// Declare the authentication variable required for cloneOptions
+	var auth transport.AuthMethod
+	if isGitTokenPresent(gitURL) {
+		auth = &http.BasicAuth{
+			Username: "x-token-auth",
+			Password: gitURL.GetToken(),
+		}
+	} else {
+		// If the repository is public, no authentication is needed
+		public, err := isGitRepoPublic(ctx, cloneURL)
+		if err != nil {
+			return "", err
+		}
+		if !public {
+			return "", getProviderError(gitURL)
+		}
+	}
+
+	// Clone option
+	cloneOpts := git.CloneOptions{URL: cloneURL, Auth: auth}
+	if commitSHA != "" {
+		// Raw commit SHAs cannot be fetched via branch references (refs/heads/<sha>).
+		// Fall back to a full clone (Depth = 0) and check out the commit SHA in the worktree.
+		cloneOpts.Depth = 0
+	} else {
+		cloneOpts.Depth = effectiveDepth
+		if cloneOpts.Depth > 0 {
+			cloneOpts.SingleBranch = true
+		}
+		if gitURL.GetBranchName() != "" {
+			cloneOpts.ReferenceName = plumbing.NewBranchReferenceName(gitURL.GetBranchName())
+			cloneOpts.SingleBranch = true
+		}
+	}
+
+	// Actual clone
+	repo, err := plainCloneContext(ctx, tmpDir, false, &cloneOpts)
+	if err != nil {
+		return "", fmt.Errorf("failed to clone %s: %w", gitURL.GetRepoName(), err)
+	}
+	// go-git v5.19.3 applies context only to transport operations, so PlainCloneContext
+	// can return nil error even when ctx was cancelled during checkout.
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("failed to clone %s: %w", gitURL.GetRepoName(), err)
+	}
+
+	if commitSHA != "" && repo != nil {
+		hash := plumbing.NewHash(commitSHA)
+		if _, err := repo.CommitObject(hash); err != nil {
+			rem, remErr := repo.Remote("origin")
+			if remErr != nil {
+				return "", fmt.Errorf("failed to get origin remote for %s: %w", gitURL.GetRepoName(), remErr)
+			}
+			fetchErr := rem.FetchContext(ctx, &git.FetchOptions{
+				Auth:     auth,
+				RefSpecs: []config.RefSpec{config.RefSpec(fmt.Sprintf("%s:%s", commitSHA, commitSHA))},
+			})
+			if fetchErr != nil && !errors.Is(fetchErr, git.NoErrAlreadyUpToDate) {
+				return "", fmt.Errorf("failed to fetch commit %s in %s: %w", commitSHA, gitURL.GetRepoName(), fetchErr)
+			}
+		}
+
+		wt, err := repo.Worktree()
+		if err != nil {
+			return "", fmt.Errorf("failed to get worktree for %s: %w", gitURL.GetRepoName(), err)
+		}
+		if err := wt.Checkout(&git.CheckoutOptions{Hash: hash}); err != nil {
+			return "", fmt.Errorf("failed to checkout commit %s in %s: %w", commitSHA, gitURL.GetRepoName(), err)
+		}
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("failed to checkout commit %s in %s: %w", commitSHA, gitURL.GetRepoName(), err)
+		}
+	}
+
+	keepWorkspace = true
+	return tmpDir, nil
+}
+
 // cloneRepo clones a repository to a local temporary directory and returns the directory.
 // depthOpt optionally specifies the clone depth (defaults to DefaultGitCloneDepth = 0 for full history; set > 0 e.g. 1 for shallow tip-only clones).
 func cloneRepo(ctx context.Context, gitURL giturl.IGitAPI, depthOpt ...int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
 	depth := DefaultGitCloneDepth
 	if len(depthOpt) > 0 {
 		depth = depthOpt[0]
@@ -218,105 +358,80 @@ func cloneRepo(ctx context.Context, gitURL giturl.IGitAPI, depthOpt ...int) (str
 	}
 
 	key := repoWorkspaceKey(gitURL, effectiveDepth)
-	if path := reserveWorkspace(key); path != "" {
-		return path, nil
-	}
 
-	value, err, _ := cloneGroup.Do(key, func() (interface{}, error) {
-		if path := getDirPathByKey(key); path != "" {
+	tmpDirPathsMu.Lock()
+	if path := tmpDirPaths[key]; path != "" {
+		if info, err := os.Stat(path); err == nil && info.IsDir() {
+			tmpDirRefs[key]++
+			tmpDirPathsMu.Unlock()
 			return path, nil
 		}
-
-		tmpDir, err := createTempDir()
-		if err != nil {
-			return "", err
-		}
-		keepWorkspace := false
-		defer func() {
-			if !keepWorkspace {
-				_ = os.RemoveAll(tmpDir)
-			}
-		}()
-
-		isGitTokenPresent := isGitTokenPresent(gitURL)
-
-		// Declare the authentication variable required for cloneOptions
-		var auth transport.AuthMethod
-
-		if isGitTokenPresent {
-			auth = &http.BasicAuth{
-				Username: "x-token-auth",
-				Password: gitURL.GetToken(),
-			}
-		} else {
-			// If the repository is public, no authentication is needed
-			if isGitRepoPublic(cloneURL) {
-				auth = nil
-			} else {
-				return "", getProviderError(gitURL)
-			}
-		}
-
-		// Clone option
-		cloneOpts := git.CloneOptions{URL: cloneURL, Auth: auth}
-		if commitSHA != "" {
-			// Raw commit SHAs cannot be fetched via branch references (refs/heads/<sha>).
-			// Fall back to a full clone (Depth = 0) and check out the commit SHA in the worktree.
-			cloneOpts.Depth = 0
-		} else {
-			cloneOpts.Depth = effectiveDepth
-			if cloneOpts.Depth > 0 {
-				cloneOpts.SingleBranch = true
-			}
-			if gitURL.GetBranchName() != "" {
-				cloneOpts.ReferenceName = plumbing.NewBranchReferenceName(gitURL.GetBranchName())
-				cloneOpts.SingleBranch = true
-			}
-		}
-
-		// Actual clone
-		repo, err := plainCloneContext(ctx, tmpDir, false, &cloneOpts)
-		if err != nil {
-			return "", fmt.Errorf("failed to clone %s: %w", gitURL.GetRepoName(), err)
-		}
-
-		if commitSHA != "" && repo != nil {
-			hash := plumbing.NewHash(commitSHA)
-			if _, err := repo.CommitObject(hash); err != nil {
-				rem, remErr := repo.Remote("origin")
-				if remErr != nil {
-					return "", fmt.Errorf("failed to get origin remote for %s: %w", gitURL.GetRepoName(), remErr)
-				}
-				fetchErr := rem.Fetch(&git.FetchOptions{
-					Auth:     auth,
-					RefSpecs: []config.RefSpec{config.RefSpec(fmt.Sprintf("%s:%s", commitSHA, commitSHA))},
-				})
-				if fetchErr != nil && !errors.Is(fetchErr, git.NoErrAlreadyUpToDate) {
-					return "", fmt.Errorf("failed to fetch commit %s in %s: %w", commitSHA, gitURL.GetRepoName(), fetchErr)
-				}
-			}
-
-			wt, err := repo.Worktree()
-			if err != nil {
-				return "", fmt.Errorf("failed to get worktree for %s: %w", gitURL.GetRepoName(), err)
-			}
-			if err := wt.Checkout(&git.CheckoutOptions{Hash: hash}); err != nil {
-				return "", fmt.Errorf("failed to checkout commit %s in %s: %w", commitSHA, gitURL.GetRepoName(), err)
-			}
-		}
-
-		tmpDirPathsMu.Lock()
-		tmpDirPaths[key] = tmpDir
-		tmpDirPathsMu.Unlock()
-		keepWorkspace = true
-		return tmpDir, nil
-	})
-	if err != nil {
-		cancelWorkspaceReservation(key)
-		return "", err
+		delete(tmpDirPaths, key)
+		delete(tmpDirRefs, key)
 	}
 
-	return value.(string), nil
+	flight := inflightClones[key]
+	startClone := false
+	var cloneCtx context.Context
+	var flightCancel context.CancelFunc
+	if flight == nil {
+		cloneCtx, flightCancel = context.WithCancel(context.Background())
+		flight = &inflightClone{
+			done:    make(chan struct{}),
+			waiters: 1,
+			cancel:  flightCancel,
+		}
+		inflightClones[key] = flight
+		startClone = true
+	} else {
+		flight.waiters++
+	}
+	tmpDirRefs[key]++
+	tmpDirPathsMu.Unlock()
+
+	if startClone {
+		go func() {
+			defer flightCancel()
+			tmpDir, err := executeClone(cloneCtx, gitURL, cloneURL, commitSHA, effectiveDepth)
+
+			publish := false
+			tmpDirPathsMu.Lock()
+			if inflightClones[key] == flight {
+				delete(inflightClones, key)
+			}
+			if err != nil {
+				flight.err = err
+			} else if flight.cancelled || flight.waiters == 0 || tmpDirRefs[key] == 0 {
+				flight.err = context.Canceled
+			} else {
+				tmpDirPaths[key] = tmpDir
+				flight.path = tmpDir
+				publish = true
+			}
+			tmpDirPathsMu.Unlock()
+
+			if !publish && tmpDir != "" {
+				_ = os.RemoveAll(tmpDir)
+			}
+			close(flight.done)
+		}()
+	}
+
+	select {
+	case <-flight.done:
+		if flight.err != nil {
+			releaseWorkspaceByKey(key)
+			return "", flight.err
+		}
+		if err := ctx.Err(); err != nil {
+			releaseWorkspaceByKey(key)
+			return "", err
+		}
+		return flight.path, nil
+	case <-ctx.Done():
+		releaseCancelledWaiter(key, flight)
+		return "", ctx.Err()
+	}
 }
 
 // ReleaseClonedRepo releases one scan's ownership of a cloned repository. The

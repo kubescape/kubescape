@@ -17,7 +17,6 @@ import (
 	giturl "github.com/kubescape/go-git-url"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/singleflight"
 )
 
 func resetRepoWorkspaceState(t *testing.T) {
@@ -29,8 +28,8 @@ func resetRepoWorkspaceState(t *testing.T) {
 	}
 	tmpDirPaths = make(map[string]string)
 	tmpDirRefs = make(map[string]int)
+	inflightClones = make(map[string]*inflightClone)
 	tmpDirPathsMu.Unlock()
-	cloneGroup = singleflight.Group{}
 	for _, path := range paths {
 		require.NoError(t, os.RemoveAll(path))
 	}
@@ -372,7 +371,10 @@ func TestCloneRepoContextCancellationCleansWorkspace(t *testing.T) {
 	err := <-errCh
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.Canceled)
-	assert.NoDirExists(t, attemptedPath)
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(attemptedPath)
+		return os.IsNotExist(statErr)
+	}, 2*time.Second, 5*time.Millisecond)
 	assert.Empty(t, GetClonedPath(repoURL))
 }
 
@@ -408,7 +410,10 @@ func TestMaterializeRemoteInputsMidCloneCancellation(t *testing.T) {
 	err := <-errCh
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.Canceled)
-	assert.NoDirExists(t, attemptedPath)
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(attemptedPath)
+		return os.IsNotExist(statErr)
+	}, 2*time.Second, 5*time.Millisecond)
 	assert.Empty(t, GetClonedPath(remoteURL))
 }
 
@@ -525,4 +530,209 @@ func TestMaterializeRemoteInputsConcurrentDifferentDepths(t *testing.T) {
 	scan2.Cleanup()
 	assert.NoDirExists(t, dir2)
 	assert.Empty(t, GetClonedPath(remoteURL, 0))
+}
+
+func TestCloneRepoSharedCancellationDoesNotAbortActiveWaiter(t *testing.T) {
+	resetRepoWorkspaceState(t)
+	cloneStarted := make(chan struct{})
+	releaseClone := make(chan struct{})
+	var startOnce sync.Once
+	var cloneCalls atomic.Int32
+
+	useFakeCloneContext(t, func(ctx context.Context, path string, _ bool, options *git.CloneOptions) (*git.Repository, error) {
+		cloneCalls.Add(1)
+		startOnce.Do(func() { close(cloneStarted) })
+		select {
+		case <-releaseClone:
+			return initializeCloneWorkspace(path, options)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	repoURL := "https://github.com/example/shared-cancel"
+	ctxA, cancelA := context.WithCancel(context.Background())
+	ctxB := context.Background()
+
+	type result struct {
+		path string
+		err  error
+	}
+	resA := make(chan result, 1)
+	resB := make(chan result, 1)
+
+	go func() {
+		p, err := cloneRepo(ctxA, authenticatedGitURL(t, repoURL))
+		resA <- result{path: p, err: err}
+	}()
+	<-cloneStarted
+
+	go func() {
+		p, err := cloneRepo(ctxB, authenticatedGitURL(t, repoURL))
+		resB <- result{path: p, err: err}
+	}()
+
+	// Wait until caller B has joined the in-flight clone.
+	require.Eventually(t, func() bool {
+		tmpDirPathsMu.Lock()
+		defer tmpDirPathsMu.Unlock()
+		for _, flight := range inflightClones {
+			if flight.waiters == 2 {
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Cancelling caller A must unblock A immediately without cancelling the shared clone for B.
+	cancelA()
+	gotA := <-resA
+	require.ErrorIs(t, gotA.err, context.Canceled)
+	assert.Empty(t, gotA.path)
+
+	close(releaseClone)
+	gotB := <-resB
+	require.NoError(t, gotB.err)
+	require.NotEmpty(t, gotB.path)
+	assert.DirExists(t, gotB.path)
+	assert.Equal(t, int32(1), cloneCalls.Load())
+
+	// Releasing B's single remaining reference must delete the workspace.
+	require.NoError(t, ReleaseClonedRepo(repoURL))
+	assert.NoDirExists(t, gotB.path)
+	assert.Empty(t, GetClonedPath(repoURL))
+}
+
+func TestCloneRepoSharedAllWaitersCancelledCleansUp(t *testing.T) {
+	resetRepoWorkspaceState(t)
+	cloneStarted := make(chan struct{})
+	cloneCancelled := make(chan struct{})
+	var attemptedPath string
+
+	useFakeCloneContext(t, func(ctx context.Context, path string, _ bool, _ *git.CloneOptions) (*git.Repository, error) {
+		attemptedPath = path
+		close(cloneStarted)
+		<-ctx.Done()
+		close(cloneCancelled)
+		return nil, ctx.Err()
+	})
+
+	repoURL := "https://github.com/example/shared-all-cancel"
+	ctxA, cancelA := context.WithCancel(context.Background())
+	ctxB, cancelB := context.WithCancel(context.Background())
+
+	errA := make(chan error, 1)
+	errB := make(chan error, 1)
+
+	go func() {
+		_, err := cloneRepo(ctxA, authenticatedGitURL(t, repoURL))
+		errA <- err
+	}()
+	<-cloneStarted
+
+	go func() {
+		_, err := cloneRepo(ctxB, authenticatedGitURL(t, repoURL))
+		errB <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		tmpDirPathsMu.Lock()
+		defer tmpDirPathsMu.Unlock()
+		for _, flight := range inflightClones {
+			if flight.waiters == 2 {
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 5*time.Millisecond)
+
+	cancelA()
+	require.ErrorIs(t, <-errA, context.Canceled)
+
+	select {
+	case <-cloneCancelled:
+		t.Fatal("shared clone should not be cancelled while caller B is still waiting")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	cancelB()
+	require.ErrorIs(t, <-errB, context.Canceled)
+	<-cloneCancelled
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(attemptedPath)
+		return os.IsNotExist(err)
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Empty(t, GetClonedPath(repoURL))
+
+	tmpDirPathsMu.Lock()
+	defer tmpDirPathsMu.Unlock()
+	assert.Empty(t, tmpDirPaths)
+	assert.Empty(t, tmpDirRefs)
+	assert.Empty(t, inflightClones)
+}
+
+func TestCloneRepoNilReturnWithCancelledContextDoesNotPublish(t *testing.T) {
+	resetRepoWorkspaceState(t)
+	cloneStarted := make(chan struct{})
+	proceedReturn := make(chan struct{})
+	var attemptedPath string
+
+	useFakeCloneContext(t, func(_ context.Context, path string, _ bool, options *git.CloneOptions) (*git.Repository, error) {
+		attemptedPath = path
+		close(cloneStarted)
+		<-proceedReturn
+		// Simulate go-git v5.19.3 returning nil error when cancelled during checkout.
+		return initializeCloneWorkspace(path, options)
+	})
+
+	repoURL := "https://github.com/example/nil-return-cancel"
+	ctx, cancel := context.WithCancel(context.Background())
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := cloneRepo(ctx, authenticatedGitURL(t, repoURL))
+		errCh <- err
+	}()
+
+	<-cloneStarted
+	cancel()
+	require.ErrorIs(t, <-errCh, context.Canceled)
+	close(proceedReturn)
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(attemptedPath)
+		return os.IsNotExist(err)
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Empty(t, GetClonedPath(repoURL))
+
+	tmpDirPathsMu.Lock()
+	defer tmpDirPathsMu.Unlock()
+	assert.Empty(t, tmpDirPaths)
+	assert.Empty(t, tmpDirRefs)
+}
+
+func TestMaterializeRemoteInputsNilReturnCancellation(t *testing.T) {
+	resetRepoWorkspaceState(t)
+	t.Setenv("GITHUB_TOKEN", "test-token")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var attemptedPath string
+	useFakeCloneContext(t, func(_ context.Context, path string, _ bool, options *git.CloneOptions) (*git.Repository, error) {
+		attemptedPath = path
+		repo, err := initializeCloneWorkspace(path, options)
+		if err != nil {
+			return nil, err
+		}
+		// Cancel during checkout while PlainCloneContext returns nil error.
+		cancel()
+		return repo, nil
+	})
+
+	remoteURL := "https://github.com/example/checkout-cancel"
+	scanInfo := &ScanInfo{InputPatterns: []string{remoteURL}}
+	err := scanInfo.MaterializeRemoteInputs(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NoDirExists(t, attemptedPath)
+	assert.Empty(t, GetClonedPath(remoteURL))
 }

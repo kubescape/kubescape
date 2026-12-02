@@ -947,19 +947,26 @@ func (scanInfo *ScanInfo) MaterializeRemoteInputs(ctx context.Context) error {
 			return fmt.Errorf("failed to clone remote git repository %q: %w", originalInput, err)
 		}
 
-		if _, err := NewLocalGitRepository(clonedDir); err != nil {
-			if releaseErr := ReleaseClonedRepo(originalInput, depth); releaseErr != nil {
-				logger.L().Warning("failed to clean up invalid cloned repository", helpers.String("url", originalInput), helpers.Error(releaseErr))
-			}
-			scanInfo.Cleanup()
-			return fmt.Errorf("cloned repository %q is not a valid git repository: %w", originalInput, err)
-		}
-
 		scanInfo.AddCleanup(func() {
 			if err := ReleaseClonedRepo(originalInput, depth); err != nil {
 				logger.L().Warning("failed to clean up cloned repository", helpers.String("url", originalInput), helpers.Error(err))
 			}
 		})
+
+		if err := ctx.Err(); err != nil {
+			scanInfo.Cleanup()
+			return err
+		}
+
+		if _, err := NewLocalGitRepository(clonedDir); err != nil {
+			scanInfo.Cleanup()
+			return fmt.Errorf("cloned repository %q is not a valid git repository: %w", originalInput, err)
+		}
+
+		if err := ctx.Err(); err != nil {
+			scanInfo.Cleanup()
+			return err
+		}
 	}
 	return nil
 }
