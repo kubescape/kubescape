@@ -2228,20 +2228,12 @@ func controlIsCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociatedContr
 				continue
 			}
 			sawActionablePath = true
-			expected, hasExpected := expectedValueSuffix(raw)
 			covered := false
 			for _, planned := range plannedPaths {
-				if !yamlPathCovers(planned.Path, loc) {
-					continue
+				if plannedFixCoversPath(planned, loc, raw) {
+					covered = true
+					break
 				}
-				if planned.Path == loc && hasExpected && !yamlValuesEqual(planned.Value, expected) {
-					// Same field, but this planned fix writes a value the
-					// failed check did not expect: overlap alone does not
-					// prove the check would now pass.
-					continue
-				}
-				covered = true
-				break
 			}
 			if !covered {
 				return false
@@ -2249,6 +2241,22 @@ func controlIsCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociatedContr
 		}
 	}
 	return sawActionablePath
+}
+
+// plannedFixCoversPath reports whether a planned edit satisfies the failed
+// location loc (raw is the same entry before its "=<expected>" suffix was
+// stripped): the edit is at loc or above it, and an edit at loc itself writes
+// the value the failed check expected, when it recorded one. Same field with a
+// different value is overlap, not proof that the check would now pass.
+func plannedFixCoversPath(planned plannedFix, loc, raw string) bool {
+	if !yamlPathCovers(planned.Path, loc) {
+		return false
+	}
+	expected, hasExpected := expectedValueSuffix(raw)
+	if planned.Path == loc && hasExpected && !yamlValuesEqual(planned.Value, expected) {
+		return false
+	}
+	return true
 }
 
 // addYamlExpressionsFromResourceAssociatedControl appends one yaml expression
