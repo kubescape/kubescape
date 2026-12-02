@@ -512,6 +512,43 @@ func TestHelmValueOptions_MergeValues_RedactsURLCredentialsAndBlocksUnsafeRedire
 		}
 	})
 
+	t.Run("keeps password fragments out of the error chain", func(t *testing.T) {
+		for _, sep := range []string{"/", "?", "#"} {
+			source := "https://" + secretUser + ":ci@fixture" + sep + "pass-123@charts.example/values.yaml"
+			for _, tc := range []struct {
+				name   string
+				cause  error
+				reason string
+			}{
+				{
+					name:   "hostname in a DNS error",
+					cause:  &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "fixture", IsNotFound: true}},
+					reason: "no such host",
+				},
+				{
+					name:   "full URL in the message",
+					cause:  errors.New("transport failed for " + source),
+					reason: "transport failed",
+				},
+			} {
+				t.Run(tc.name+" with "+sep, func(t *testing.T) {
+					client := &http.Client{Transport: helmValuesRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+						return nil, tc.cause
+					})}
+					_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{source}}, nil, client)
+					require.ErrorIs(t, err, tc.cause)
+					assert.Contains(t, err.Error(), tc.reason)
+					var urlErr *url.Error
+					require.ErrorAs(t, err, &urlErr)
+					for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+						assert.NotContains(t, cause.Error(), "fixture")
+						assert.NotContains(t, cause.Error(), "pass-123")
+					}
+				})
+			}
+		}
+	})
+
 	t.Run("redacts the ASCII hostname from DNS errors", func(t *testing.T) {
 		const unicodeHost = "bücher.invalid"
 		const asciiHost = "xn--bcher-kva.invalid"

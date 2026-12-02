@@ -357,17 +357,17 @@ func (e *sanitizedHelmURLError) Unwrap() error {
 	return e.cause
 }
 
-// redactedHelmLeafError supports matching without exposing the original message through Unwrap.
-type redactedHelmLeafError struct {
+// redactedHelmError supports matching without exposing the original message through Unwrap.
+type redactedHelmError struct {
 	msg     string
 	matches func(error) bool
 }
 
-func (e *redactedHelmLeafError) Error() string {
+func (e *redactedHelmError) Error() string {
 	return e.msg
 }
 
-func (e *redactedHelmLeafError) Is(target error) bool {
+func (e *redactedHelmError) Is(target error) bool {
 	return e.matches(target)
 }
 
@@ -397,7 +397,10 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 		if hiddenUserinfo && u.Hostname() != "" && safeInner != nil {
 			// The parsed host can contain part of the password even when userinfo is present.
 			hostname := u.Hostname()
-			replacements := []string{u.Host, "[redacted]", hostname, "[redacted]"}
+			_, rest, _ := strings.Cut(urlErr.URL, "//")
+			// The rest of the password may sit between the parsed host and the last '@'.
+			hidden := rest[strings.IndexAny(rest, "/?#") : strings.LastIndex(rest, "@")+1]
+			replacements := []string{u.Host, "[redacted]", hostname, "[redacted]", hidden, "[redacted]@"}
 			if strings.IndexFunc(hostname, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
 				// net/http converts Unicode hostnames to ASCII before dialing.
 				if asciiHost, err := idna.Lookup.ToASCII(hostname); err == nil && asciiHost != "" {
@@ -407,7 +410,11 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 			msg := safeInner.Error()
 			redacted := strings.NewReplacer(replacements...).Replace(msg)
 			if redacted != msg {
-				safeInner = &sanitizedHelmURLError{cause: safeInner, msg: redacted}
+				cause := safeInner
+				safeInner = &redactedHelmError{
+					msg:     redacted,
+					matches: func(target error) bool { return errors.Is(cause, target) },
+				}
 				innerChanged = true
 			}
 		}
@@ -451,7 +458,7 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 	if msg == err.Error() {
 		return err, false
 	}
-	return &redactedHelmLeafError{
+	return &redactedHelmError{
 		msg:     msg,
 		matches: func(target error) bool { return errors.Is(err, target) },
 	}, true
