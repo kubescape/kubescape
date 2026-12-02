@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net/url"
 	"sort"
 	"strings"
 	"unicode"
@@ -474,9 +475,17 @@ func sarifResults(findings []ciFinding) []diffSARIFResult {
 
 func sarifArtifactURI(change ControlChange) string {
 	if repoPath, ok := normalizeRepoRelativePath(change.SourcePath); ok {
-		return repoPath
+		return encodeRelativeURI(repoPath)
 	}
 	return change.ResourceID
+}
+
+func encodeRelativeURI(repoPath string) string {
+	segments := strings.Split(repoPath, "/")
+	for i, seg := range segments {
+		segments[i] = url.PathEscape(seg)
+	}
+	return strings.Join(segments, "/")
 }
 
 // PrintGitLabSAST writes a GitLab SAST-compatible report containing only new
