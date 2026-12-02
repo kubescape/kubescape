@@ -1,12 +1,17 @@
 package opaprocessor
 
 import (
+	"context"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
+	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+	resources "github.com/kubescape/opa-utils/resources"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func makeContextTestResource(kind, name string) workloadinterface.IMetadata {
@@ -63,4 +68,31 @@ func TestDropKindFilterContextNoOpWithoutContext(t *testing.T) {
 
 	assert.Contains(t, session.AllResources, deploy.GetID())
 	assert.Contains(t, session.ResourcesResult, deploy.GetID())
+}
+
+// A streaming scan that collected nothing but evaluation context has no scan
+// targets and must fail like the eager path instead of writing an empty report.
+func TestProcessWithStreamingRejectsOnlyKindFilterContext(t *testing.T) {
+	ctx := context.Background()
+	session := cautils.NewOPASessionObj(ctx, []reporthandling.Framework{{}}, nil, &cautils.ScanInfo{}, nil)
+	session.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{}
+
+	sa := makeContextTestResource("ServiceAccount", "web")
+	session.SetResource(sa)
+
+	batch := cautils.NewResourceBatch(cautils.ClusterScope)
+	batch.AllResources[sa.GetID()] = sa
+	batch.K8SResources["v1/serviceaccounts"] = []string{sa.GetID()}
+	batch.KindFilterContext = map[string]struct{}{sa.GetID(): {}}
+
+	batchChan := make(chan *cautils.ResourceBatch, 1)
+	batchChan <- batch
+	close(batchChan)
+	errChan := make(chan error)
+	close(errChan)
+
+	opap := NewOPAProcessor(session, resources.NewRegoDependenciesDataMock(), "test-cluster", "", "", false, nil)
+	err := opap.ProcessWithStreaming(ctx, batchChan, errChan, nil, 0)
+
+	require.ErrorContains(t, err, "no resources found to scan")
 }
