@@ -223,7 +223,7 @@ func (report *ReportEventReceiver) setResultsFromCatalog(ctx context.Context, re
 			sourcePath = source.RelativePath
 		}
 
-		r, err := json.Marshal(v)
+		encodedSize, err := encodedJSONSize(v)
 		if err != nil {
 			logger.L().Error("failed to marshal resource to JSON - skipping",
 				helpers.Error(err),
@@ -232,7 +232,7 @@ func (report *ReportEventReceiver) setResultsFromCatalog(ctx context.Context, re
 			continue
 		}
 
-		if *counter+len(r) >= MAX_REPORT_SIZE && (len(reportObj.Results) > 0 || len(reportObj.Resources) > 0) {
+		if *counter+encodedSize >= MAX_REPORT_SIZE && (len(reportObj.Results) > 0 || len(reportObj.Resources) > 0) {
 
 			// send report
 			if err := report.sendReport(ctx, reportObj, *reportCounter, false); err != nil {
@@ -248,7 +248,7 @@ func (report *ReportEventReceiver) setResultsFromCatalog(ctx context.Context, re
 			*counter = 0
 		}
 
-		*counter += len(r)
+		*counter += encodedSize
 		reportObj.Results = append(reportObj.Results, v)
 	}
 	return nil
@@ -288,7 +288,7 @@ func (report *ReportEventReceiver) setResourcesFromCatalog(ctx context.Context, 
 		if source := resource.GetSource(); source != nil {
 			sourcePath = source.RelativePath
 		}
-		r, err := json.Marshal(resource)
+		encodedSize, err := encodedJSONSize(resource)
 		if err != nil {
 			logger.L().Error("failed to marshal resource to JSON - skipping",
 				helpers.Error(err),
@@ -297,7 +297,7 @@ func (report *ReportEventReceiver) setResourcesFromCatalog(ctx context.Context, 
 			continue
 		}
 
-		if *counter+len(r) >= MAX_REPORT_SIZE && len(reportObj.Resources) > 0 {
+		if *counter+encodedSize >= MAX_REPORT_SIZE && len(reportObj.Resources) > 0 {
 
 			// send report
 			if err := report.sendReport(ctx, reportObj, *reportCounter, false); err != nil {
@@ -313,10 +313,28 @@ func (report *ReportEventReceiver) setResourcesFromCatalog(ctx context.Context, 
 			*counter = 0
 		}
 
-		*counter += len(r)
+		*counter += encodedSize
 		reportObj.Resources = append(reportObj.Resources, *resource)
 	}
 	return nil
+}
+
+// countingWriter counts bytes written without retaining or allocating an output buffer.
+type countingWriter int
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	*c += countingWriter(len(p))
+	return len(p), nil
+}
+
+// encodedJSONSize returns the exact byte length json.Marshal(v) would produce
+// without allocating and discarding a serialized []byte slice per item.
+func encodedJSONSize(v any) (int, error) {
+	var cw countingWriter
+	if err := json.NewEncoder(&cw).Encode(v); err != nil {
+		return 0, err
+	}
+	return int(cw) - 1, nil
 }
 
 func (report *ReportEventReceiver) sendReport(ctx context.Context, postureReport *reporthandlingv2.PostureReport, counter int, isLastReport bool) error {
