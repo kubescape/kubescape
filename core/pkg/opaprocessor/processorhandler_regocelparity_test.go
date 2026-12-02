@@ -302,6 +302,9 @@ func TestRegoCELParity(t *testing.T) {
 						"divergence is resolved and its entry should go; more or different lines mean something "+
 						"else has changed and needs its own explanation.",
 					control.controlID, control.divergence)
+				for _, line := range disagreements {
+					t.Logf("known gap %s: %s", control.controlID, line)
+				}
 				return
 			}
 

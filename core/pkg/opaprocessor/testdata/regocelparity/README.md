@@ -83,6 +83,11 @@ find rules -name expected.json -delete
 find rules -name data.json -delete
 ```
 
+A refresh puts back whatever the edits above changed, so re-apply them; a `git diff`
+against the previous copy shows each one. For the three `workload_passed` cases that
+means moving `deployment1.yaml` into `input/` again and deleting the root-level copy
+that `cp -r` re-creates, since a manifest left beside `input/` is stale and never read.
+
 Then update the tag at the top of this file and `regoCELParityLibraryVersion` in
 the test, and run the harness. A control whose verdicts stop agreeing after a
 refresh is the point of the exercise: either the Rego moved and the CEL policy
