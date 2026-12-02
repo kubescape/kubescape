@@ -125,14 +125,19 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 }
 
 func registerPatchFlagCompletions(cmd *cobra.Command) {
-	completions := map[string][]string{
-		"format":             shared.ImageScanFormats,
-		"severity-threshold": shared.SeverityLevels,
-		"output-mode":        {"docker", "image", "oci", "local"},
+	completions := map[string]cobra.CompletionFunc{
+		"format":             shared.CompleteCommaSeparated(shared.ImageScanFormats),
+		"severity-threshold": shared.CompleteValues(shared.SeverityLevels),
+		"output-mode": func(currentCmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			if push, err := currentCmd.Flags().GetBool("push"); err == nil && push {
+				return shared.CompleteValues([]string{"docker", "image"})(currentCmd, args, toComplete)
+			}
+			return shared.CompleteValues([]string{"docker", "image", "oci", "local"})(currentCmd, args, toComplete)
+		},
 	}
 
-	for flagName, values := range completions {
-		if err := cmd.RegisterFlagCompletionFunc(flagName, shared.CompleteValues(values)); err != nil {
+	for flagName, fn := range completions {
+		if err := cmd.RegisterFlagCompletionFunc(flagName, fn); err != nil {
 			panic(err)
 		}
 	}

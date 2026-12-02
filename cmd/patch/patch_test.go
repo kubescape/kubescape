@@ -774,6 +774,12 @@ func TestGetPatchCmd_FlagCompletions(t *testing.T) {
 			excluded: []string{"gitlab-codequality", "exceptions"},
 		},
 		{
+			name:     "format completes comma-separated segment without repeating selected",
+			args:     []string{"__complete", "patch", "--format", "json,s"},
+			expected: []string{"json,sarif", "json,spdx-json"},
+			excluded: []string{"json,json", "sarif", "spdx-json"},
+		},
+		{
 			name:     "severity-threshold lists severities",
 			args:     []string{"__complete", "patch", "--severity-threshold", ""},
 			expected: []string{"low", "medium", "high", "critical"},
@@ -788,6 +794,12 @@ func TestGetPatchCmd_FlagCompletions(t *testing.T) {
 			name:     "output-mode lists supported modes",
 			args:     []string{"__complete", "patch", "--output-mode", ""},
 			expected: []string{"docker", "image", "oci", "local"},
+		},
+		{
+			name:     "output-mode excludes oci and local when push is set",
+			args:     []string{"__complete", "patch", "--push", "--output-mode", ""},
+			expected: []string{"docker", "image"},
+			excluded: []string{"oci", "local"},
 		},
 	}
 
