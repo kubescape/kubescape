@@ -425,6 +425,35 @@ func TestHelmValueOptions_MergeValues_RedactsURLCredentialsAndBlocksUnsafeRedire
 		}
 	})
 
+	t.Run("redacts a redirect destination whose password holds a raw '#', '?' or '/'", func(t *testing.T) {
+		const host = "charts.example.com"
+		for _, sep := range []string{"#", "?", "/"} {
+			// "123" parses with the user name as the host; "ci-secret" doesn't
+			// parse at all, so the client fails on the Location header itself;
+			// "ci@ci-secret" parses with part of the password as userinfo and
+			// the rest as the host.
+			for _, password := range []string{"123", "ci-secret", "ci@ci-secret"} {
+				location := "https://" + secretUser + ":" + password + sep + "pass-123@other.example/values.yaml"
+				t.Run(location, func(t *testing.T) {
+					// The source itself has no credentials, and any other host fails
+					// like a DNS lookup without using the network.
+					offline := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+						if req.URL.Hostname() == host {
+							return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {location}},
+								Body: http.NoBody, Request: req}, nil
+						}
+						return nil, errors.New("dial tcp: lookup " + req.URL.Hostname() + ": no such host")
+					})}
+					_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{"https://" + host + "/values.yaml"}}, nil, offline)
+					require.Error(t, err)
+					assert.NotContains(t, err.Error(), secretUser)
+					assert.NotContains(t, err.Error(), "ci-secret")
+					assert.NotContains(t, err.Error(), "pass-123")
+				})
+			}
+		}
+	})
+
 	t.Run("preserves outer error wrappers and errors.Is markers during sanitization", func(t *testing.T) {
 		marker := errors.New("custom transport marker")
 		client := &http.Client{
