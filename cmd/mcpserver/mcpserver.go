@@ -36,7 +36,9 @@ import (
 // real connection attempt, while production always goes through this same
 // value instead of a per-call fallback.
 var newKsClient = func() (spdxv1beta1.SpdxV1beta1Interface, error) {
-	return CreateKsObjectConnection("default", 10*time.Second)
+	// The context the scan tools use (--kube-context), so storage reads come
+	// from the same cluster.
+	return CreateKsObjectConnection("default", 10*time.Second, k8sinterface.GetContextName())
 }
 
 var loadK8sConfig = k8sinterface.LoadK8sConfig
