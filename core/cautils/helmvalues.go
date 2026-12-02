@@ -252,11 +252,13 @@ func sanitizeHelmValueSource(source string) string {
 // early, and when the text before it still parses as a host (a numeric
 // password start such as alice:123, an empty password, or no password) the
 // user name becomes the host and the rest of the password moves into the
-// path, query or fragment. Such a source is redacted like an unparsable one;
-// this also hides an '@' that is really part of the path, which only shortens
-// the URL shown in a message.
+// path, query or fragment. When the password also holds a raw '@' before that
+// character, the parser does find userinfo, but only its first part, and the
+// rest of the password still lands after the host. Such a source is redacted
+// like an unparsable one; this also hides an '@' that is really part of the
+// path, which only shortens the URL shown in a message.
 func hasHiddenHelmUserinfo(source string, u *url.URL) bool {
-	if u == nil || u.User != nil {
+	if u == nil {
 		return false
 	}
 	prefix := helmURLSchemePrefixPattern.FindString(source)
@@ -266,7 +268,12 @@ func hasHiddenHelmUserinfo(source string, u *url.URL) bool {
 		}
 		prefix = "//"
 	}
-	return strings.Contains(source[len(prefix):], "@")
+	rest := source[len(prefix):]
+	if u.User == nil {
+		return strings.Contains(rest, "@")
+	}
+	end := strings.IndexAny(rest, "/?#")
+	return end >= 0 && strings.Contains(rest[end:], "@")
 }
 
 // redactUnparsableHelmURL removes the userinfo from a URL that url.Parse
