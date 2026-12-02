@@ -97,6 +97,12 @@ func (t *recordingTransformer) replaceKnownIdentities(value string) string {
 
 		hasLeftBoundary := start == 0 || !isIdentityByte(value[start-1])
 		hasRightBoundary := end == len(value) || !isIdentityByte(value[end])
+		// A trailing period ends an identity, but a period followed by
+		// another identity character remains part of a dotted identifier.
+		if !hasRightBoundary && value[end] == '.' {
+			hasRightBoundary = end+1 == len(value) ||
+				!isIdentityByte(value[end+1])
+		}
 
 		if !hasLeftBoundary || !hasRightBoundary {
 			continue

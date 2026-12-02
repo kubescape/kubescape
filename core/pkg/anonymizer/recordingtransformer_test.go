@@ -168,3 +168,26 @@ func TestTransformScanCoverage_RegistersAllSelectorsBeforeDiagnostics(t *testing
 	require.NotContains(t, coverage.PartialGVRPulls[1].Selector, "private-ns")
 	require.Contains(t, coverage.PartialGVRPulls[1].Selector, "masked-ns")
 }
+
+func TestReplaceKnownIdentities_TrailingPeriodBoundary(t *testing.T) {
+	transformer := &recordingTransformer{
+		byPrefix: map[string]map[string]string{
+			"res": {
+				"foo": "masked-foo",
+			},
+			"ns": {
+				"private-ns": "masked-ns",
+			},
+		},
+	}
+
+	// A sentence-ending period must not prevent identity replacement.
+	got := transformer.replaceKnownIdentities(
+		"failed to list private-ns.",
+	)
+	require.Equal(t, "failed to list masked-ns.", got)
+
+	// A period followed by an identity character is part of a dotted name.
+	got = transformer.replaceKnownIdentities("failed to inspect foo.bar")
+	require.Equal(t, "failed to inspect foo.bar", got)
+}
