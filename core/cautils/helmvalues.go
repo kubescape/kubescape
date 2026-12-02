@@ -10,7 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
+	"golang.org/x/net/idna"
 	"helm.sh/helm/v3/pkg/strvals"
 	sigsyaml "sigs.k8s.io/yaml"
 )
@@ -380,8 +382,16 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 		safeInner, innerChanged := sanitizeHelmURLErrorState(urlErr.Err)
 		if hiddenUserinfo && u.Hostname() != "" && safeInner != nil {
 			// The parsed host can contain part of the password even when userinfo is present.
+			hostname := u.Hostname()
+			replacements := []string{u.Host, "[redacted]", hostname, "[redacted]"}
+			if strings.IndexFunc(hostname, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
+				// net/http converts Unicode hostnames to ASCII before dialing.
+				if asciiHost, err := idna.Lookup.ToASCII(hostname); err == nil && asciiHost != "" {
+					replacements = append(replacements, asciiHost, "[redacted]")
+				}
+			}
 			msg := safeInner.Error()
-			redacted := strings.NewReplacer(u.Host, "[redacted]", u.Hostname(), "[redacted]").Replace(msg)
+			redacted := strings.NewReplacer(replacements...).Replace(msg)
 			if redacted != msg {
 				safeInner = &sanitizedHelmURLError{cause: safeInner, msg: redacted}
 				innerChanged = true

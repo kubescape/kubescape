@@ -1,7 +1,9 @@
 package cautils
 
 import (
+	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -489,6 +491,27 @@ func TestHelmValueOptions_MergeValues_RedactsURLCredentialsAndBlocksUnsafeRedire
 				assertRedacted(t, urlErr)
 			})
 		}
+	})
+
+	t.Run("redacts the ASCII hostname from DNS errors", func(t *testing.T) {
+		const unicodeHost = "bücher.invalid"
+		const asciiHost = "xn--bcher-kva.invalid"
+		dnsErr := &net.DNSError{Err: "no such host", Name: asciiHost, IsNotFound: true}
+		transport := &http.Transport{
+			DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+				assert.Equal(t, net.JoinHostPort(asciiHost, "443"), addr)
+				return nil, dnsErr
+			},
+		}
+		t.Cleanup(transport.CloseIdleConnections)
+		source := "https://" + secretUser + ":" + secretPass + "@" + unicodeHost + "/rest@charts.example/values.yaml"
+		client := &http.Client{Transport: transport}
+		_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{source}}, nil, client)
+		assertRedacted(t, err)
+		assert.Contains(t, err.Error(), "no such host")
+		assert.NotContains(t, err.Error(), unicodeHost)
+		assert.NotContains(t, err.Error(), asciiHost)
+		assert.ErrorIs(t, err, dnsErr)
 	})
 
 	t.Run("redacts ambiguous URL parts in redirect refusals", func(t *testing.T) {
