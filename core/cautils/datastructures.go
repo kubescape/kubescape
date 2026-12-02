@@ -198,6 +198,9 @@ type OPASessionObj struct {
 }
 
 func NewOPASessionObj(ctx context.Context, frameworks []reporthandling.Framework, k8sResources K8SResources, scanInfo *ScanInfo, policyIdentifiers []PolicyIdentifier) *OPASessionObj {
+	if scanInfo == nil {
+		scanInfo = &ScanInfo{}
+	}
 	// Inline annotation exceptions are off by default for live-cluster scans and on by
 	// default when scanning local manifests, unless the CLI explicitly sets the flag.
 	if scanInfo.HonorInlineExceptions.Get() == nil {
