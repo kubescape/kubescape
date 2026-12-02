@@ -415,6 +415,7 @@ haveResident:
 	}
 	opap.ExternalResources = residentBatch.ExternalResources
 	opap.GetCatalog().AddAll(residentBatch.AllResources)
+	opap.addKindFilterContext(residentBatch.KindFilterContext)
 
 	// Index scanned and supplemental Namespace objects before evaluating, while
 	// keeping the supplemental objects out of the report catalog.
@@ -468,6 +469,7 @@ haveResident:
 			// downstream stages (exception matching, printers, image scanning,
 			// prioritisation) can access them.
 			opap.GetCatalog().AddAll(batch.AllResources)
+			opap.addKindFilterContext(batch.KindFilterContext)
 			for gvr, ids := range batch.K8SResources {
 				opap.K8SResources[gvr] = append(opap.K8SResources[gvr], ids...)
 			}
@@ -513,6 +515,14 @@ done:
 			return err
 		}
 	default:
+	}
+
+	// A scan that collected only objects kept as kind-filter context has no
+	// scan targets. The eager path rejects the same input instead of writing an
+	// empty report, so keep the two paths consistent. A scan that collected
+	// nothing at all is left alone: it still reports the failed pulls.
+	if len(opap.KindFilterContext) > 0 && len(opap.AllResources) == len(opap.KindFilterContext) {
+		return fmt.Errorf("no resources found to scan")
 	}
 
 	// Every namespace batch has been merged into the session resource maps, so

@@ -159,9 +159,11 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	// save input resource in resource maps
 	addSingleResourceToResourceMaps(k8sResources, allResources, selected, offlineResolver)
 
-	if err := applyKindFilter(k8sResources, allResources, scanInfo, sessionObj.SingleResourceScan); err != nil {
+	context, err := applyKindFilter(k8sResources, allResources, scanInfo, sessionObj.SingleResourceScan)
+	if err != nil {
 		return nil, nil, nil, nil, err
 	}
+	sessionObj.KindFilterContext = context
 
 	return k8sResources, allResources, externalResources, excludedRulesMap, nil
 }

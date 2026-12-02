@@ -110,8 +110,12 @@ type OPASessionObj struct {
 	catalog             ResourceCatalog                        // accessor abstraction over scan resources; access via GetCatalog/SetCatalog
 	AllResources        map[string]workloadinterface.IMetadata // all scanned resources, map[<resource ID>]<resource>
 	CELNamespaceContext map[string]workloadinterface.IMetadata // supplemental Namespaces for CEL; not scanned resources
-	ResourcesResult     map[string]resourcesresults.Result     // resources scan results, map[<resource ID>]<resource result>
-	ResourceSource      map[string]reporthandling.Source       // resources sources, map[<resource ID>]<resource result>
+	// KindFilterContext holds the IDs of resources kept only so kind-filtered
+	// scans can still evaluate the objects a control joins on (ServiceAccounts,
+	// roles and bindings). They are never reported or counted.
+	KindFilterContext map[string]struct{}
+	ResourcesResult   map[string]resourcesresults.Result // resources scan results, map[<resource ID>]<resource result>
+	ResourceSource    map[string]reporthandling.Source   // resources sources, map[<resource ID>]<resource result>
 	// TerraformSourceLocations maps each resource ID to its Terraform block
 	// and the source positions of fields written in that file. It is
 	// per scan, so scans in one process don't share or overwrite locations.

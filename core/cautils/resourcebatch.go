@@ -71,6 +71,10 @@ type ResourceBatch struct {
 	// CELNamespaceContext supplies Namespace objects for CEL evaluation without
 	// adding them to the scan targets or report catalog.
 	CELNamespaceContext map[string]workloadinterface.IMetadata
+	// KindFilterContext is the IDs of objects kept only as evaluation context
+	// after the kind filter ran (see resourcehandler.applyKindFilter). They are
+	// dropped from the session before the report is built.
+	KindFilterContext map[string]struct{}
 }
 
 // NewResourceBatch returns an empty batch for the given scope.
