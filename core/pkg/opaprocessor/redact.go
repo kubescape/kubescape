@@ -117,19 +117,22 @@ type argState struct {
 }
 
 func (s *argState) next(word string) {
-	name := word[strings.LastIndex(word, "/")+1:]
-	switch name {
-	case "redis-cli":
-		s.redis = true
-	case "curl":
-		s.curl = true
-	default:
-		if _, ok := attachedPasswordTools[name]; ok {
-			s.mysql = true
-			s.mysqlFirst = s.mysqlFirst || !s.started
+	assignment := isAssignment(word)
+	if !assignment {
+		name := word[strings.LastIndex(word, "/")+1:]
+		switch name {
+		case "redis-cli":
+			s.redis = true
+		case "curl":
+			s.curl = true
+		default:
+			if _, ok := attachedPasswordTools[name]; ok {
+				s.mysql = true
+				s.mysqlFirst = s.mysqlFirst || !s.started
+			}
 		}
 	}
-	s.started = s.started || strings.HasPrefix(word, "-") || !isAssignment(word)
+	s.started = s.started || strings.HasPrefix(word, "-") || !assignment
 	redisPassword := s.redis && word == "-a"
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
@@ -173,9 +176,7 @@ func (s *argState) redactToolArg(word string) string {
 // another program's -u can also be a secret assignment such as TOKEN=SECRET.
 func redactUserPassword(value string) string {
 	if isAssignment(value) {
-		if masked := redactArg(value); masked != value {
-			return masked
-		}
+		value = redactArg(value)
 	}
 	if user, password, ok := strings.Cut(value, ":"); ok && password != "" {
 		return user + ":" + redactedValue

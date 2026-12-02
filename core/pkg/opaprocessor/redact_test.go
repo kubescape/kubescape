@@ -292,6 +292,7 @@ func TestRedactArg_ClientEdgeCases(t *testing.T) {
 		{"sudo -u curl app -upstream-password=" + fake, "sudo -u curl app -upstream-password=XXXXXX"},
 		{"curl -u foo=bar:" + fake + " http://x", "curl -u foo=bar:XXXXXX http://x"},
 		{"sh -c 'MYSQL_HOST=h mysql -pdb-pass app'", "sh -c 'MYSQL_HOST=h mysql -pXXXXXX app'"},
+		{"sh -c 'MYSQL_CLIENT=/usr/bin/mysql app -password " + fake + "'", "sh -c 'MYSQL_CLIENT=/usr/bin/mysql app -password XXXXXX'"},
 		{"mysql app; sudo mysql app -password " + fake, "mysql app; sudo mysql app -pXXXXXX XXXXXX"},
 		{"curl http://x; ls -ualice:b", "curl http://x; ls -ualice:b"},
 		{"curl -d $( sudo mysql -p" + fake + " app ) http://x", "curl -d $( sudo mysql -pXXXXXX app ) http://x"},
@@ -323,6 +324,8 @@ func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
 		{[]string{"sudo", "-g", "mysql", "app", "-password", fake}, []string{"sudo", "-g", "mysql", "app", "-pXXXXXX", "XXXXXX"}},
 		{[]string{"sudo", "-u", "curl", "app", "-u", "--password=" + fake}, []string{"sudo", "-u", "curl", "app", "-u", "--password=XXXXXX"}},
 		{[]string{"sudo", "-u", "curl", "app", "-upstream-password=" + fake}, []string{"sudo", "-u", "curl", "app", "-upstream-password=XXXXXX"}},
+		{[]string{"MYSQL_CLIENT=/usr/bin/mysql", "app", "-password", fake}, []string{"MYSQL_CLIENT=/usr/bin/mysql", "app", "-password", "XXXXXX"}},
+		{[]string{"curl", "-u", "endpoint=http://user:" + fake + "@host:outer", "http://x"}, []string{"curl", "-u", "endpoint=http:XXXXXX", "http://x"}},
 	}
 	for _, tc := range tests {
 		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
