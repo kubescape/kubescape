@@ -682,7 +682,7 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		return err
 	}
 	resident.KindFilterContext = residentContext
-	residentK8sCount := len(resident.AllResources)
+	residentK8sCount := len(resident.AllResources) - len(residentContext)
 	if committedSingleResourceInStore && sessionObj.SingleResourceScan != nil {
 		if _, inResident := resident.AllResources[sessionObj.SingleResourceScan.GetID()]; inResident {
 			residentK8sCount--
@@ -748,6 +748,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 	residentCountedIDs := make(map[string]struct{})
 	for resourceID, resource := range allResources {
 		if committedSingleResourceInStore && sessionObj.SingleResourceScan != nil && resourceID == sessionObj.SingleResourceScan.GetID() {
+			continue
+		}
+		// Objects kept only as kind-filter context are not scan targets.
+		if _, contextOnly := residentContext[resourceID]; contextOnly {
 			continue
 		}
 		if obj := workloadinterface.NewWorkloadObj(resource.GetObject()); obj != nil {
@@ -827,8 +831,8 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		}
 		batch.KindFilterContext = batchContext
 
-		addNamespaceResourceCounts(ctx, batch.AllResources, mapNamespaceToNumberOfResources, residentCountedIDs)
-		deduplicatedStoredResources += len(batch.AllResources)
+		addNamespaceResourceCounts(ctx, batch.AllResources, mapNamespaceToNumberOfResources, residentCountedIDs, batchContext)
+		deduplicatedStoredResources += len(batch.AllResources) - len(batchContext)
 
 		select {
 		case batchChan <- batch:
@@ -1112,18 +1116,24 @@ func (k8sHandler *K8sResourceHandler) GetClusterAPIServerInfo(ctx context.Contex
 // set  namespaceToNumOfResources map in report
 func setMapNamespaceToNumOfResources(ctx context.Context, allResources map[string]workloadinterface.IMetadata, sessionObj *cautils.OPASessionObj) {
 	mapNamespaceToNumberOfResources := make(map[string]int)
-	addNamespaceResourceCounts(ctx, allResources, mapNamespaceToNumberOfResources, nil)
+	addNamespaceResourceCounts(ctx, allResources, mapNamespaceToNumberOfResources, nil, sessionObj.KindFilterContext)
 	sessionObj.SetMapNamespaceToNumberOfResources(mapNamespaceToNumberOfResources)
 }
 
 // addNamespaceResourceCounts accumulates reportable top-level resources into
 // mapNamespaceToNumberOfResources (workloads without ownerReferences, excluding
 // Jobs). If alreadyCounted is non-nil, a resource whose ID is present in alreadyCounted
-// is skipped; callers with unique maps can pass nil.
-func addNamespaceResourceCounts(ctx context.Context, allResources map[string]workloadinterface.IMetadata, mapNamespaceToNumberOfResources map[string]int, alreadyCounted map[string]struct{}) {
+// is skipped; callers with unique maps can pass nil. skip holds IDs that are not
+// scan targets (kind-filter evaluation context) and is skipped as well.
+func addNamespaceResourceCounts(ctx context.Context, allResources map[string]workloadinterface.IMetadata, mapNamespaceToNumberOfResources map[string]int, alreadyCounted, skip map[string]struct{}) {
 	for resourceID, resource := range allResources {
 		if alreadyCounted != nil {
 			if _, counted := alreadyCounted[resourceID]; counted {
+				continue
+			}
+		}
+		if skip != nil {
+			if _, contextOnly := skip[resourceID]; contextOnly {
 				continue
 			}
 		}

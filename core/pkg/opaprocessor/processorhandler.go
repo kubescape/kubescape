@@ -517,6 +517,14 @@ done:
 	default:
 	}
 
+	// A scan that collected only objects kept as kind-filter context has no
+	// scan targets. The eager path rejects the same input instead of writing an
+	// empty report, so keep the two paths consistent. A scan that collected
+	// nothing at all is left alone: it still reports the failed pulls.
+	if len(opap.KindFilterContext) > 0 && len(opap.AllResources) == len(opap.KindFilterContext) {
+		return fmt.Errorf("no resources found to scan")
+	}
+
 	// Every namespace batch has been merged into the session resource maps, so
 	// the whole-cluster controls can now be evaluated once against the full
 	// input. Doing this after the merge (rather than per namespace) keeps their
