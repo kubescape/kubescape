@@ -251,6 +251,9 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 				run := runSecurityScanWithCompliance
 				if !scanCommandEnforcesComplianceGate(cmd, scanInfo.View, selectedContract) {
 					run = runSecurityScan
+					if commandFlagChanged(cmd, "compliance-threshold") {
+						warnIgnoredComplianceThreshold()
+					}
 				}
 				return securityScanWith(scanInfo, ks, policyIdentifiers, run)
 			}
@@ -279,8 +282,8 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 				if watchMode {
 					return watchSecurityScan(cmd, ks, &scanInfo, policyIdentifiers)
 				}
-				if selectedContract == nil && commandFlagChanged(cmd, "compliance-threshold") {
-					logger.L().Warning("The security view ignores --compliance-threshold. Use 'kubescape scan framework all' or '--view resource' to enforce it.")
+				if commandFlagChanged(cmd, "compliance-threshold") {
+					warnIgnoredComplianceThreshold()
 				}
 				if err := securityScan(scanInfo, ks, policyIdentifiers); err != nil {
 					return err
@@ -574,6 +577,12 @@ func securityScanWith(scanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdent
 // not enforce the compliance gate.
 func runSecurityScan(ctx context.Context, scanInfo *cautils.ScanInfo, ks meta.IKubescape, policyIdentifiers []cautils.PolicyIdentifier) (*resultshandling.ResultsHandler, error) {
 	return runSecurityScanGates(ctx, scanInfo, ks, policyIdentifiers, false)
+}
+
+// warnIgnoredComplianceThreshold warns when --compliance-threshold is set on a
+// scan that runs the security view without enforcing the compliance gate.
+func warnIgnoredComplianceThreshold() {
+	logger.L().Warning("The security view ignores --compliance-threshold. Use 'kubescape scan framework all' or '--view resource' to enforce it.")
 }
 
 // runSecurityScanWithCompliance is runSecurityScan plus the compliance gate. A
