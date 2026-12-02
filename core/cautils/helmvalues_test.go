@@ -454,6 +454,86 @@ func TestHelmValueOptions_MergeValues_RedactsURLCredentialsAndBlocksUnsafeRedire
 		}
 	})
 
+	t.Run("preserves transport errors for credentialed URLs with an @ in the path", func(t *testing.T) {
+		const sourceURL = "https://source.example/values.yaml"
+		credURL := "https://" + secretUser + ":" + secretPass + "@charts.example/a@b/values.yaml"
+		marker := errors.New("custom transport failure")
+		client := &http.Client{Transport: helmValuesRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == sourceURL {
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": {credURL}},
+					Body:       http.NoBody,
+					Request:    req,
+				}, nil
+			}
+			return nil, marker
+		})}
+
+		for _, tc := range []struct {
+			name   string
+			source string
+		}{
+			{name: "direct source", source: credURL},
+			{name: "redirect destination", source: sourceURL},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{tc.source}}, nil, client)
+				assertRedacted(t, err)
+				assert.Contains(t, err.Error(), marker.Error())
+				assert.NotContains(t, err.Error(), "its user info ends early")
+				assert.ErrorIs(t, err, marker)
+
+				var urlErr *url.Error
+				require.ErrorAs(t, err, &urlErr)
+				assertRedacted(t, urlErr)
+			})
+		}
+	})
+
+	t.Run("redacts ambiguous URL parts in redirect refusals", func(t *testing.T) {
+		const sourceURL = "https://source.example/values.yaml"
+		credentials := secretUser + ":" + secretPass + "@"
+		for _, tc := range []struct {
+			name        string
+			source      string
+			destination string
+			reason      string
+			hidden      string
+		}{
+			{
+				name:        "cross-origin redirect",
+				source:      "https://" + credentials + "source.example/a@b/values.yaml",
+				destination: "https://charts.example/values.yaml",
+				reason:      "credentials cannot leave origin",
+				hidden:      "source.example",
+			},
+			{
+				name:        "scheme downgrade",
+				source:      sourceURL,
+				destination: "http://" + credentials + "charts.example/private@b/values.yaml",
+				reason:      "scheme downgrade from https",
+				hidden:      "private",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := &http.Client{Transport: helmValuesRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					require.Equal(t, tc.source, req.URL.String())
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {tc.destination}},
+						Body:       http.NoBody,
+						Request:    req,
+					}, nil
+				})}
+				_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{tc.source}}, nil, client)
+				assertRedacted(t, err)
+				assert.Contains(t, err.Error(), tc.reason)
+				assert.NotContains(t, err.Error(), tc.hidden)
+			})
+		}
+	})
+
 	t.Run("preserves outer error wrappers and errors.Is markers during sanitization", func(t *testing.T) {
 		marker := errors.New("custom transport marker")
 		client := &http.Client{

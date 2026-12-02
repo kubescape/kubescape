@@ -138,7 +138,7 @@ func fetchBoundedHelmValueURL(rawURL string, client *http.Client, limit int64) (
 	safeURL := sanitizeHelmValueSource(rawURL)
 	resp, err := helmValuesHTTPClient(client).Get(rawURL)
 	if err != nil {
-		if u, parseErr := url.Parse(rawURL); parseErr == nil && hasHiddenHelmUserinfo(rawURL, u) {
+		if u, parseErr := url.Parse(rawURL); parseErr == nil && u.User == nil && hasHiddenHelmUserinfo(rawURL, u) {
 			// The user name became the host, so the dial error names it.
 			return nil, fmt.Errorf("failed to fetch %s: its user info ends early at a raw '#', '?' or '/'; percent-encode them in the password", safeURL)
 		}
@@ -175,10 +175,13 @@ func helmValuesHTTPClient(base *http.Client) *http.Client {
 					continue
 				}
 				if strings.EqualFold(previous.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
-					return fmt.Errorf("refusing redirect to %s: scheme downgrade from https", sanitizeHelmValueURL(req.URL))
+					return fmt.Errorf("refusing redirect to %s: scheme downgrade from https", sanitizeHelmURLString(req.URL.String()))
 				}
 				if (previous.Header.Get("Authorization") != "" || previous.URL.User != nil) &&
 					!sameHelmHTTPOrigin(previous.URL, req.URL) {
+					if hasHiddenHelmUserinfo(previous.URL.String(), previous.URL) || hasHiddenHelmUserinfo(req.URL.String(), req.URL) {
+						return errors.New("refusing redirect: credentials cannot leave origin")
+					}
 					return fmt.Errorf("refusing redirect: credentials cannot leave origin %s for %s", previous.URL.Host, req.URL.Host)
 				}
 			}
@@ -253,8 +256,8 @@ func sanitizeHelmValueSource(source string) string {
 	return redactUnparsableHelmURL(source)
 }
 
-// hasHiddenHelmUserinfo reports whether u parsed without userinfo although an
-// '@' follows "//". A raw '#', '?' or '/' in a password ends the authority
+// hasHiddenHelmUserinfo reports whether part of the userinfo may have been
+// parsed outside the authority. A raw '#', '?' or '/' in a password ends it
 // early, and when the text before it still parses as a host (a numeric
 // password start such as alice:123, an empty password, or no password) the
 // user name becomes the host and the rest of the password moves into the
@@ -362,7 +365,9 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 		return nil, false
 	}
 	if urlErr, ok := err.(*url.Error); ok {
-		if u, parseErr := url.Parse(urlErr.URL); parseErr == nil && hasHiddenHelmUserinfo(urlErr.URL, u) {
+		u, parseErr := url.Parse(urlErr.URL)
+		hiddenUserinfo := parseErr == nil && hasHiddenHelmUserinfo(urlErr.URL, u)
+		if hiddenUserinfo && u.User == nil {
 			// The user name became the host, so the inner dial error names it.
 			// This also covers a redirect destination, which the source check
 			// in fetchBoundedHelmValueURL never sees.
@@ -373,6 +378,15 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 		}
 		safeURL := sanitizeHelmURLString(urlErr.URL)
 		safeInner, innerChanged := sanitizeHelmURLErrorState(urlErr.Err)
+		if hiddenUserinfo && u.Hostname() != "" && safeInner != nil {
+			// The parsed host can contain part of the password even when userinfo is present.
+			msg := safeInner.Error()
+			redacted := strings.NewReplacer(u.Host, "[redacted]", u.Hostname(), "[redacted]").Replace(msg)
+			if redacted != msg {
+				safeInner = &sanitizedHelmURLError{cause: safeInner, msg: redacted}
+				innerChanged = true
+			}
+		}
 		if safeURL == urlErr.URL && !innerChanged {
 			return err, false
 		}
