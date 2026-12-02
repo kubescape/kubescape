@@ -62,23 +62,15 @@ func NewCsvPrinter(showSecrets bool) *CsvPrinter {
 	return &CsvPrinter{showSecrets: showSecrets}
 }
 
-// CSVSafeCell neutralizes a cell against spreadsheet formula injection (CWE-1236)
+// csvSafeCell neutralizes a cell against spreadsheet formula injection (CWE-1236)
 // by delegating to csvsafe.SafeCell.
-func CSVSafeCell(cell string) string {
+func csvSafeCell(cell string) string {
 	return csvsafe.SafeCell(cell)
 }
 
-func csvSafeCell(cell string) string {
-	return CSVSafeCell(cell)
-}
-
-// CSVSafeRow applies CSVSafeCell to every cell of a data row.
-func CSVSafeRow(row []string) []string {
-	return csvsafe.SafeRow(row)
-}
-
+// csvSafeRow applies csvSafeCell to every cell of a data row.
 func csvSafeRow(row []string) []string {
-	return CSVSafeRow(row)
+	return csvsafe.SafeRow(row)
 }
 
 func (cp *CsvPrinter) SetWriter(ctx context.Context, outputFile string) error {
