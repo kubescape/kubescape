@@ -39,15 +39,6 @@ func (t *recordingTransformer) Transform(prefix, value string) (string, error) {
 	return transformed, nil
 }
 
-func (t *recordingTransformer) replacement(prefix, value string) string {
-	if replacements, ok := t.byPrefix[prefix]; ok {
-		if replacement, exists := replacements[value]; exists {
-			return replacement
-		}
-	}
-	return value
-}
-
 // replaceKnownIdentities replaces complete identity tokens only. This avoids
 // corrupting unrelated diagnostic words when a resource has a short name.
 func (t *recordingTransformer) replaceKnownIdentities(value string) string {
@@ -205,6 +196,43 @@ func (t *recordingTransformer) replaceSelectorIdentities(
 	return strings.Join(parts, ","), nil
 }
 
+// replaceDiagnosticIdentities transforms resource and namespace identities
+// embedded in the fieldSelector portion of a resource-pull diagnostic.
+func (t *recordingTransformer) replaceDiagnosticIdentities(
+	diagnostic string,
+) (string, error) {
+	const fieldSelectorMarker = "fieldSelector: "
+	const reasonMarker = ", reason: "
+
+	markerIndex := strings.Index(diagnostic, fieldSelectorMarker)
+	if markerIndex < 0 {
+		return diagnostic, nil
+	}
+
+	valueStart := markerIndex + len(fieldSelectorMarker)
+	reasonIndex := strings.Index(diagnostic[valueStart:], reasonMarker)
+	if reasonIndex < 0 {
+		return diagnostic, nil
+	}
+
+	valueEnd := valueStart + reasonIndex
+	selector := diagnostic[valueStart:valueEnd]
+
+	if strings.TrimSpace(selector) == "" {
+		return diagnostic, nil
+	}
+
+	transformed, err := t.replaceSelectorIdentities(selector)
+	if err != nil {
+		return "", fmt.Errorf(
+			"failed to transform diagnostic field selector: %w",
+			err,
+		)
+	}
+
+	return diagnostic[:valueStart] + transformed + diagnostic[valueEnd:], nil
+}
+
 func transformScanCoverage(
 	coverage *cautils.ScanCoverage,
 	transformer *recordingTransformer,
@@ -213,11 +241,7 @@ func transformScanCoverage(
 		return nil
 	}
 
-	for i := range coverage.FailedGVRPulls {
-		coverage.FailedGVRPulls[i].Error =
-			transformer.replaceKnownIdentities(coverage.FailedGVRPulls[i].Error)
-	}
-
+	// First register identities from every partial-pull selector.
 	for i := range coverage.PartialGVRPulls {
 		selector, err := transformer.replaceSelectorIdentities(
 			coverage.PartialGVRPulls[i].Selector,
@@ -229,11 +253,45 @@ func transformScanCoverage(
 				err,
 			)
 		}
-
 		coverage.PartialGVRPulls[i].Selector = selector
+	}
 
-		// Selector transformation registers previously unknown identities.
-		// The diagnostic error now reuses the same recorded mapping.
+	// Then register identities embedded in every diagnostic field selector.
+	for i := range coverage.FailedGVRPulls {
+		diagnostic, err := transformer.replaceDiagnosticIdentities(
+			coverage.FailedGVRPulls[i].Error,
+		)
+		if err != nil {
+			return fmt.Errorf(
+				"failed to transform scanCoverage.failedGVRPulls[%d].error: %w",
+				i,
+				err,
+			)
+		}
+		coverage.FailedGVRPulls[i].Error = diagnostic
+	}
+
+	for i := range coverage.PartialGVRPulls {
+		diagnostic, err := transformer.replaceDiagnosticIdentities(
+			coverage.PartialGVRPulls[i].Error,
+		)
+		if err != nil {
+			return fmt.Errorf(
+				"failed to transform scanCoverage.partialGVRPulls[%d].error: %w",
+				i,
+				err,
+			)
+		}
+		coverage.PartialGVRPulls[i].Error = diagnostic
+	}
+
+	// Finally rewrite diagnostics using the complete mapping.
+	for i := range coverage.FailedGVRPulls {
+		coverage.FailedGVRPulls[i].Error =
+			transformer.replaceKnownIdentities(coverage.FailedGVRPulls[i].Error)
+	}
+
+	for i := range coverage.PartialGVRPulls {
 		coverage.PartialGVRPulls[i].Error =
 			transformer.replaceKnownIdentities(coverage.PartialGVRPulls[i].Error)
 	}

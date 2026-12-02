@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/kubescape/kubescape/v4/core/cautils"
 )
 
 func TestReplaceKnownIdentities_SinglePassAndAdjacentIdentities(t *testing.T) {
@@ -91,4 +93,78 @@ func TestReplaceSelectorIdentities_TransformationError(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err, "test transformation failure")
 	require.Empty(t, transformer.byPrefix["res"])
+}
+
+func TestTransformScanCoverage_AnonymizesEmbeddedFieldSelectors(t *testing.T) {
+	transformer := newRecordingTransformer(
+		&recordingTransformerTestDelegate{},
+	)
+
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls: []cautils.FailedGVRPull{
+			{
+				Error: "failed to get resource: pods, labelSelector: , " +
+					"fieldSelector: metadata.name==secret-pod, reason: forbidden",
+			},
+		},
+		PartialGVRPulls: []cautils.PartialGVRPull{
+			{
+				Selector: "metadata.name==another-pod",
+				Error: "failed to get resource: pods, labelSelector: , " +
+					"fieldSelector: metadata.name==secret-pod, reason: forbidden",
+			},
+		},
+	}
+
+	err := transformScanCoverage(coverage, transformer)
+	require.NoError(t, err)
+
+	require.NotContains(t, coverage.FailedGVRPulls[0].Error, "secret-pod")
+	require.Contains(t, coverage.FailedGVRPulls[0].Error, "masked-res")
+
+	require.NotContains(t, coverage.PartialGVRPulls[0].Selector, "another-pod")
+	require.Contains(t, coverage.PartialGVRPulls[0].Selector, "masked-res")
+
+	require.NotContains(t, coverage.PartialGVRPulls[0].Error, "secret-pod")
+	require.Contains(t, coverage.PartialGVRPulls[0].Error, "masked-res")
+}
+
+func TestReplaceDiagnosticIdentities_LeavesUnrelatedErrorsUnchanged(t *testing.T) {
+	transformer := newRecordingTransformer(
+		&recordingTransformerTestDelegate{},
+	)
+
+	diagnostic := "discovery failed: forbidden"
+	got, err := transformer.replaceDiagnosticIdentities(diagnostic)
+
+	require.NoError(t, err)
+	require.Equal(t, diagnostic, got)
+}
+
+func TestTransformScanCoverage_RegistersAllSelectorsBeforeDiagnostics(t *testing.T) {
+	transformer := newRecordingTransformer(
+		&recordingTransformerTestDelegate{},
+	)
+
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls: []cautils.FailedGVRPull{
+			{Error: "failed to collect private-ns"},
+		},
+		PartialGVRPulls: []cautils.PartialGVRPull{
+			{Error: "failed to list private-ns"},
+			{Selector: "metadata.namespace==private-ns"},
+		},
+	}
+
+	err := transformScanCoverage(coverage, transformer)
+	require.NoError(t, err)
+
+	require.NotContains(t, coverage.FailedGVRPulls[0].Error, "private-ns")
+	require.Contains(t, coverage.FailedGVRPulls[0].Error, "masked-ns")
+
+	require.NotContains(t, coverage.PartialGVRPulls[0].Error, "private-ns")
+	require.Contains(t, coverage.PartialGVRPulls[0].Error, "masked-ns")
+
+	require.NotContains(t, coverage.PartialGVRPulls[1].Selector, "private-ns")
+	require.Contains(t, coverage.PartialGVRPulls[1].Selector, "masked-ns")
 }
