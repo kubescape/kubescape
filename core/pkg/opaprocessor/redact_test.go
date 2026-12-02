@@ -281,6 +281,20 @@ func TestRedactArg_ClientEdgeCases(t *testing.T) {
 		{"sudo -u curl -E mysql -p" + fake + " app", "sudo -u curl -E mysql -pXXXXXX app"},
 		{"sudo -u curl -H mysql -p" + fake + " app", "sudo -u curl -H mysql -pXXXXXX app"},
 		{"kubectl exec pod -c curl -- mysql -p" + fake + " app", "kubectl exec pod -c curl -- mysql -pXXXXXX app"},
+		{"env -u curl -i mysql -p" + fake + " app", "env -u curl -i mysql -pXXXXXX app"},
+		{"sudo -g curl -E mysql -p" + fake + " app", "sudo -g curl -E mysql -pXXXXXX app"},
+		{"sudo -g mysql -E curl -u admin:" + fake + " http://x", "sudo -g mysql -E curl -u admin:XXXXXX http://x"},
+		{"sudo -g mysql -E redis-cli -a " + fake + " ping", "sudo -g mysql -E redis-cli -a XXXXXX ping"},
+		{"env -i mysql -h curl -p" + fake + " app", "env -i mysql -h curl -pXXXXXX app"},
+		{"sudo -g mysql app -password " + fake, "sudo -g mysql app -pXXXXXX XXXXXX"},
+		{"mysql -u root curl -p" + fake, "mysql -u root curl -pXXXXXX"},
+		{"sudo -u curl app -u --password=" + fake, "sudo -u curl app -u --password=XXXXXX"},
+		{"sudo -u curl app -upstream-password=" + fake, "sudo -u curl app -upstream-password=XXXXXX"},
+		{"curl -u foo=bar:" + fake + " http://x", "curl -u foo=bar:XXXXXX http://x"},
+		{"sh -c 'MYSQL_HOST=h mysql -pdb-pass app'", "sh -c 'MYSQL_HOST=h mysql -pXXXXXX app'"},
+		{"mysql app; sudo mysql app -password " + fake, "mysql app; sudo mysql app -pXXXXXX XXXXXX"},
+		{"curl http://x; ls -ualice:b", "curl http://x; ls -ualice:b"},
+		{"curl -d $( sudo mysql -p" + fake + " app ) http://x", "curl -d $( sudo mysql -pXXXXXX app ) http://x"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.in, func(t *testing.T) {
@@ -301,6 +315,14 @@ func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
 		{[]string{"sudo", "-u", "curl", "mysql", "-p" + fake, "app"}, []string{"sudo", "-u", "curl", "mysql", "-pXXXXXX", "app"}},
 		{[]string{"sudo", "-u", "curl", "-E", "mysql", "-p" + fake, "app"}, []string{"sudo", "-u", "curl", "-E", "mysql", "-pXXXXXX", "app"}},
 		{[]string{"sudo", "-u", "curl", "-H", "mysql", "-p" + fake, "app"}, []string{"sudo", "-u", "curl", "-H", "mysql", "-pXXXXXX", "app"}},
+		{[]string{"env", "-u", "curl", "-i", "mysql", "-p" + fake, "app"}, []string{"env", "-u", "curl", "-i", "mysql", "-pXXXXXX", "app"}},
+		{[]string{"sudo", "-g", "curl", "-E", "mysql", "-p" + fake, "app"}, []string{"sudo", "-g", "curl", "-E", "mysql", "-pXXXXXX", "app"}},
+		{[]string{"sudo", "-g", "mysql", "-E", "curl", "-u", "admin:" + fake, "http://x"}, []string{"sudo", "-g", "mysql", "-E", "curl", "-u", "admin:XXXXXX", "http://x"}},
+		{[]string{"sudo", "-g", "mysql", "-E", "redis-cli", "-a", fake, "ping"}, []string{"sudo", "-g", "mysql", "-E", "redis-cli", "-a", "XXXXXX", "ping"}},
+		{[]string{"env", "-i", "mysql", "-h", "curl", "-p" + fake, "app"}, []string{"env", "-i", "mysql", "-h", "curl", "-pXXXXXX", "app"}},
+		{[]string{"sudo", "-g", "mysql", "app", "-password", fake}, []string{"sudo", "-g", "mysql", "app", "-pXXXXXX", "XXXXXX"}},
+		{[]string{"sudo", "-u", "curl", "app", "-u", "--password=" + fake}, []string{"sudo", "-u", "curl", "app", "-u", "--password=XXXXXX"}},
+		{[]string{"sudo", "-u", "curl", "app", "-upstream-password=" + fake}, []string{"sudo", "-u", "curl", "app", "-upstream-password=XXXXXX"}},
 	}
 	for _, tc := range tests {
 		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {

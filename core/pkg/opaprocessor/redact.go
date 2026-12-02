@@ -100,72 +100,65 @@ var attachedPasswordTools = map[string]struct{}{
 }
 
 // argState is what the words of a command line seen so far say about the
-// next one: the client being run, and whether the next word is a secret flag
-// value, a script for sh -c, or a curl user:password. A client flag that
-// always takes a value (redis-cli -a, curl -u) sets pendingClientValue, so the
-// next word is its value even when it starts with '-'.
+// next one: the clients it may be running, and whether the next word is a
+// secret flag value, a script for sh -c, or a curl user:password. A client
+// flag that always takes a value (redis-cli -a, curl -u) sets
+// pendingClientValue, so the next word is its value even when it starts with
+// '-'.
+//
+// Behind a wrapper such as sudo or env, a client name can be the client or the
+// value of one of the wrapper's options. Every client named in the command
+// counts, so an option value can't hide the client that really runs.
 type argState struct {
-	tool                                      string
+	mysql, redis, curl                        bool
+	started, mysqlFirst                       bool
 	pendingSecret, pendingScript, pendingUser bool
-	pendingClientValue, afterFlag             bool
-	sudoOptions, pendingSudoUser              bool
+	pendingClientValue                        bool
 }
 
 func (s *argState) next(word string) {
 	name := word[strings.LastIndex(word, "/")+1:]
-	// A client name right after an option flag is usually that option's
-	// value, as the host in mysql -h curl, so it only sets the client when
-	// none is known yet. Skip the user operand of sudo even then.
-	if !s.inSudoPrefix(word, name) && (s.tool == "" || !s.afterFlag) {
-		switch name {
-		case "redis-cli", "curl":
-			s.tool = name
-		default:
-			if _, ok := attachedPasswordTools[name]; ok {
-				s.tool = name
-			}
+	switch name {
+	case "redis-cli":
+		s.redis = true
+	case "curl":
+		s.curl = true
+	default:
+		if _, ok := attachedPasswordTools[name]; ok {
+			s.mysql = true
+			s.mysqlFirst = s.mysqlFirst || !s.started
 		}
 	}
-	s.pendingSecret = isSecretFlag(word) && !isAttachedPassword(s.tool, word) || s.tool == "redis-cli" && word == "-a"
+	s.started = s.started || strings.HasPrefix(word, "-") || !isAssignment(word)
+	redisPassword := s.redis && word == "-a"
+	// -password is an attached password only when the command itself is mysql.
+	// Behind a wrapper it may be the flag of another program.
+	s.pendingSecret = isSecretFlag(word) && !(s.mysqlFirst && s.isAttachedPassword(word)) || redisPassword
 	s.pendingScript = isScriptFlag(word)
-	s.pendingUser = s.tool == "curl" && (word == "-u" || word == "--user")
-	s.pendingClientValue = s.tool == "redis-cli" && word == "-a" || s.pendingUser
-	s.afterFlag = strings.HasPrefix(word, "-") && word != "--" && !strings.Contains(word, "=")
+	s.pendingUser = s.curl && (word == "-u" || word == "--user")
+	s.pendingClientValue = redisPassword || s.pendingUser
 }
 
-// inSudoPrefix keeps sudo's user operand out of client detection while
-// leaving the usual client search in place once the command starts.
-func (s *argState) inSudoPrefix(word, name string) bool {
-	switch {
-	case s.pendingSudoUser:
-		s.pendingSudoUser = false
-		return true
-	case s.sudoOptions && (word == "-u" || word == "--user"):
-		s.pendingSudoUser = true
-		return true
-	case s.sudoOptions && word != "--" && (strings.HasPrefix(word, "-") || isAssignment(word)):
-		return true
-	default:
-		s.sudoOptions = s.tool == "" && name == "sudo"
-		return s.sudoOptions
-	}
+// newCommand forgets the clients of a command that has ended.
+func (s *argState) newCommand() {
+	s.mysql, s.redis, s.curl = false, false, false
+	s.started, s.mysqlFirst = false, false
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
 // as in mysql -pSECRET.
-func isAttachedPassword(tool, word string) bool {
-	_, ok := attachedPasswordTools[tool]
-	return ok && len(word) > 2 && strings.HasPrefix(word, "-p")
+func (s *argState) isAttachedPassword(word string) bool {
+	return s.mysql && len(word) > 2 && strings.HasPrefix(word, "-p")
 }
 
 // redactToolArg masks the password flags of a few common clients, mysql
 // -pSECRET and curl -uuser:SECRET or --user=user:SECRET, and otherwise
 // redacts word like any other argument.
-func redactToolArg(tool, word string) string {
-	if isAttachedPassword(tool, word) {
+func (s *argState) redactToolArg(word string) string {
+	if s.isAttachedPassword(word) {
 		return "-p" + redactedValue
 	}
-	if tool == "curl" {
+	if s.curl {
 		if value, ok := strings.CutPrefix(word, "--user="); ok {
 			return "--user=" + redactUserPassword(value)
 		}
@@ -176,8 +169,14 @@ func redactToolArg(tool, word string) string {
 	return redactArg(word)
 }
 
-// redactUserPassword masks the password of a user:password pair.
+// redactUserPassword masks the password of a user:password pair. The value of
+// another program's -u can also be a secret assignment such as TOKEN=SECRET.
 func redactUserPassword(value string) string {
+	if isAssignment(value) {
+		if masked := redactArg(value); masked != value {
+			return masked
+		}
+	}
 	if user, password, ok := strings.Cut(value, ":"); ok && password != "" {
 		return user + ":" + redactedValue
 	}
@@ -217,9 +216,7 @@ func redactShell(script string) string {
 	for _, span := range shellWords(script) {
 		// A new command in a list or pipeline runs another client.
 		if strings.ContainsAny(script[last:span[0]], ";&|\n") {
-			state.tool = ""
-			state.sudoOptions = false
-			state.pendingSudoUser = false
+			state.newCommand()
 		}
 		raw := script[span[0]:span[1]]
 		word := shellUnquote(raw)
@@ -233,7 +230,7 @@ func redactShell(script string) string {
 		case state.pendingUser:
 			masked = redactUserPassword(word)
 		default:
-			masked = redactToolArg(state.tool, word)
+			masked = state.redactToolArg(word)
 		}
 		if masked != word {
 			redacted = masked
@@ -340,7 +337,7 @@ func redactCommandLine(parts ...[]string) {
 			case state.pendingUser:
 				argv[i] = redactUserPassword(arg)
 			default:
-				argv[i] = redactToolArg(state.tool, arg)
+				argv[i] = state.redactToolArg(arg)
 			}
 			state.next(arg)
 		}
