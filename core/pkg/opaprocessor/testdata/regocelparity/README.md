@@ -45,10 +45,10 @@ rules/<rule-name>/test/<case>/input.yaml  same thing for cases regolibrary wrote
 
 ## What is changed, and why
 
-Three mechanical edits to the fixtures. All are worth raising in regolibrary so a
+Four mechanical edits to the fixtures. All are worth raising in regolibrary so a
 later refresh does not undo them.
 
-- **Removed API versions bumped to the served one.** Seven CronJob fixtures were
+- **Removed API versions bumped to the served one.** Fourteen CronJob fixtures were
   on `batch/v1beta1` and one CSIStorageCapacity on `storage.k8s.io/v1beta1`. A
   VAP's `matchConstraints` name concrete versions where regolibrary's rule match
   uses `apiVersions: ["*"]`, so on the old version the fixture reached the Rego
@@ -65,6 +65,12 @@ later refresh does not undo them.
   a tab used as separation before a comment, so the fixture parsed and the case
   ran either way. Stricter readers reject it, which makes the fixture a hazard
   for anything else that picks it up, so it is spaces now.
+- **Three manifests moved into `input/`.** The `workload_passed` case of
+  `resources-memory-limit-and-request`, `resources-memory-limits` and
+  `resources-memory-requests` keeps its manifest (`deployment1.yaml`) directly in
+  the case directory. The harness reads a case from `input/` or from `input.yaml`,
+  so it skipped these without saying so and they never ran. They are in `input/`
+  now.
 
 ## Refreshing
 
