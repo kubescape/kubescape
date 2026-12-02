@@ -108,14 +108,16 @@ type argState struct {
 	tool                                      string
 	pendingSecret, pendingScript, pendingUser bool
 	pendingClientValue, afterFlag             bool
+	sudoOptions, pendingSudoUser              bool
 }
 
 func (s *argState) next(word string) {
+	name := word[strings.LastIndex(word, "/")+1:]
 	// A client name right after an option flag is usually that option's
 	// value, as the host in mysql -h curl, so it only sets the client when
-	// none is known yet. That keeps sudo -u mysql curl on curl.
-	if s.tool == "" || !s.afterFlag {
-		switch name := word[strings.LastIndex(word, "/")+1:]; name {
+	// none is known yet. Skip the user operand of sudo even then.
+	if !s.inSudoPrefix(word, name) && (s.tool == "" || !s.afterFlag) {
+		switch name {
 		case "redis-cli", "curl":
 			s.tool = name
 		default:
@@ -129,6 +131,24 @@ func (s *argState) next(word string) {
 	s.pendingUser = s.tool == "curl" && (word == "-u" || word == "--user")
 	s.pendingClientValue = s.tool == "redis-cli" && word == "-a" || s.pendingUser
 	s.afterFlag = strings.HasPrefix(word, "-") && word != "--" && !strings.Contains(word, "=")
+}
+
+// inSudoPrefix keeps sudo's user operand out of client detection while
+// leaving the usual client search in place once the command starts.
+func (s *argState) inSudoPrefix(word, name string) bool {
+	switch {
+	case s.pendingSudoUser:
+		s.pendingSudoUser = false
+		return true
+	case s.sudoOptions && (word == "-u" || word == "--user"):
+		s.pendingSudoUser = true
+		return true
+	case s.sudoOptions && word != "--" && (strings.HasPrefix(word, "-") || isAssignment(word)):
+		return true
+	default:
+		s.sudoOptions = s.tool == "" && name == "sudo"
+		return s.sudoOptions
+	}
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
@@ -198,6 +218,8 @@ func redactShell(script string) string {
 		// A new command in a list or pipeline runs another client.
 		if strings.ContainsAny(script[last:span[0]], ";&|\n") {
 			state.tool = ""
+			state.sudoOptions = false
+			state.pendingSudoUser = false
 		}
 		raw := script[span[0]:span[1]]
 		word := shellUnquote(raw)

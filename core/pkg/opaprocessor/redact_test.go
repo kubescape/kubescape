@@ -278,6 +278,8 @@ func TestRedactArg_ClientEdgeCases(t *testing.T) {
 		// client that runs after it.
 		{"sudo -u mysql curl -u admin:" + fake + " http://x", "sudo -u mysql curl -u admin:XXXXXX http://x"},
 		{"sudo -u curl mysql -p" + fake + " app", "sudo -u curl mysql -pXXXXXX app"},
+		{"sudo -u curl -E mysql -p" + fake + " app", "sudo -u curl -E mysql -pXXXXXX app"},
+		{"sudo -u curl -H mysql -p" + fake + " app", "sudo -u curl -H mysql -pXXXXXX app"},
 		{"kubectl exec pod -c curl -- mysql -p" + fake + " app", "kubectl exec pod -c curl -- mysql -pXXXXXX app"},
 	}
 	for _, tc := range tests {
@@ -297,6 +299,8 @@ func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
 		{[]string{"redis-cli", "-a", "-" + fake, "ping"}, []string{"redis-cli", "-a", "XXXXXX", "ping"}},
 		{[]string{"sudo", "-u", "mysql", "curl", "-u", "admin:" + fake, "http://x"}, []string{"sudo", "-u", "mysql", "curl", "-u", "admin:XXXXXX", "http://x"}},
 		{[]string{"sudo", "-u", "curl", "mysql", "-p" + fake, "app"}, []string{"sudo", "-u", "curl", "mysql", "-pXXXXXX", "app"}},
+		{[]string{"sudo", "-u", "curl", "-E", "mysql", "-p" + fake, "app"}, []string{"sudo", "-u", "curl", "-E", "mysql", "-pXXXXXX", "app"}},
+		{[]string{"sudo", "-u", "curl", "-H", "mysql", "-p" + fake, "app"}, []string{"sudo", "-u", "curl", "-H", "mysql", "-pXXXXXX", "app"}},
 	}
 	for _, tc := range tests {
 		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
