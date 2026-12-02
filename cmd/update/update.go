@@ -135,7 +135,7 @@ func isDevelopmentBuild(buildNumber string) bool {
 	if version != "" && !strings.HasPrefix(version, "v") {
 		version = "v" + version
 	}
-	return !semver.IsValid(version) || strings.Contains(buildNumber, "rc")
+	return !semver.IsValid(version) || strings.Contains(semver.Prerelease(version), "rc")
 }
 
 // isLatestVersion reports whether a successful version check found no newer

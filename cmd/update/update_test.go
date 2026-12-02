@@ -165,6 +165,22 @@ func TestGetUpdateCmd_JSON_ReportsAvailableUpdate(t *testing.T) {
 	assert.Contains(t, buf.String(), `"installationLink":"https://kubescape.io/docs/install-cli/"`)
 }
 
+func TestGetUpdateCmd_JSON_ReleaseWithBuildMetadata(t *testing.T) {
+	withVersionCheckHandler(t, &stubVersionCheckHandler{latest: "v4.0.21"})
+	withVersionGlobals(t, "v4.0.20+source", "")
+
+	cmd := GetUpdateCmd(&stubKubescape{ctx: context.Background()})
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	cmd.SetArgs([]string{"--format", "json"})
+	require.NoError(t, cmd.Execute())
+
+	var info UpdateInfo
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &info))
+	assert.Equal(t, "v4.0.21", info.LatestVersion)
+	assert.Empty(t, info.Message)
+}
+
 func TestGetUpdateCmd_JSON_NothingToUpdate(t *testing.T) {
 	withVersionCheckHandler(t, &stubVersionCheckHandler{latest: "v3.0.0"})
 	withVersionGlobals(t, "v3.0.0", "")
