@@ -483,7 +483,13 @@ func sarifArtifactURI(change ControlChange) string {
 func encodeRelativeURI(repoPath string) string {
 	segments := strings.Split(repoPath, "/")
 	for i, seg := range segments {
-		segments[i] = url.PathEscape(seg)
+		escaped := url.PathEscape(seg)
+		if i == 0 {
+			// RFC 3986 section 4.2 disallows an unencoded colon in the first segment
+			// of a relative-path reference because parsers treat it as a URI scheme.
+			escaped = strings.ReplaceAll(escaped, ":", "%3A")
+		}
+		segments[i] = escaped
 	}
 	return strings.Join(segments, "/")
 }

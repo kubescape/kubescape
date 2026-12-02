@@ -306,19 +306,22 @@ func TestPrintSARIF_PrefersRepoRelativeSourcePathForArtifactLocation(t *testing.
 	specialChars := ciChange("C-0021", "apps/v1/default/Deployment/hash", "High")
 	specialChars.SourcePath = "deploy/app#prod.yaml"
 
+	colonInFirstSegment := ciChange("C-0022", "apps/v1/default/Deployment/colon", "High")
+	colonInFirstSegment.SourcePath = "app:prod.yaml"
+
 	unsafePath := ciChange("C-0019", "apps/v1/default/Deployment/outside", "Medium")
 	unsafePath.SourcePath = "../outside/manifest.yaml"
 
 	clusterOnly := ciChange("C-0020", "apps/v1/default/Deployment/cluster", "Low")
 
-	cs := &ChangeSet{New: []ControlChange{manifest, windowsPath, specialChars, unsafePath, clusterOnly}}
+	cs := &ChangeSet{New: []ControlChange{manifest, windowsPath, specialChars, colonInFirstSegment, unsafePath, clusterOnly}}
 
 	var output bytes.Buffer
 	require.NoError(t, PrintSARIF(&output, cs, ""))
 
 	report := decodeJSON[diffSARIFReport](t, output.Bytes())
 	require.Len(t, report.Runs, 1)
-	require.Len(t, report.Runs[0].Results, 5)
+	require.Len(t, report.Runs[0].Results, 6)
 
 	byControl := make(map[string]diffSARIFResult, len(report.Runs[0].Results))
 	for _, res := range report.Runs[0].Results {
@@ -329,6 +332,7 @@ func TestPrintSARIF_PrefersRepoRelativeSourcePathForArtifactLocation(t *testing.
 	assert.Equal(t, "path=3214788757/api=/v1/default/Pod/demo", byControl["C-0017"].Properties["resourceID"])
 	assert.Equal(t, "deploy/web.yaml", byControl["C-0018"].Locations[0].PhysicalLocation.ArtifactLocation.URI)
 	assert.Equal(t, "deploy/app%23prod.yaml", byControl["C-0021"].Locations[0].PhysicalLocation.ArtifactLocation.URI)
+	assert.Equal(t, "app%3Aprod.yaml", byControl["C-0022"].Locations[0].PhysicalLocation.ArtifactLocation.URI)
 	assert.Equal(t, "apps/v1/default/Deployment/outside", byControl["C-0019"].Locations[0].PhysicalLocation.ArtifactLocation.URI)
 	assert.Equal(t, "apps/v1/default/Deployment/cluster", byControl["C-0020"].Locations[0].PhysicalLocation.ArtifactLocation.URI)
 }
