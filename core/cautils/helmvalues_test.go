@@ -602,6 +602,44 @@ func TestHelmValueOptions_MergeValues_RedactsURLCredentialsAndBlocksUnsafeRedire
 		assert.ErrorIs(t, err, dnsErr)
 	})
 
+	t.Run("redacts the IP address a dial error prints", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			host   string
+			dialed string
+			want   string
+		}{
+			{name: "expanded IPv6", host: "[0:0:0:0:0:0:0:1]", dialed: "::1", want: "[[redacted]]:443"},
+			{name: "IPv6 with upper case letters", host: "[2001:DB8::A]", dialed: "2001:db8::a", want: "[[redacted]]:443"},
+			{name: "IPv4 mapped to IPv6", host: "[::ffff:192.0.2.1]", dialed: "192.0.2.1", want: "[redacted]:443"},
+			{name: "IPv6 with a zone", host: "[fe80:0:0:0:0:0:0:1%25eth0]", dialed: "fe80::1%eth0", want: "[[redacted]]:443"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				refused := errors.New("connection refused")
+				var dialed *net.TCPAddr
+				transport := &http.Transport{
+					DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+						var err error
+						dialed, err = net.ResolveTCPAddr(network, addr)
+						if err != nil {
+							return nil, err
+						}
+						return nil, &net.OpError{Op: "dial", Net: network, Addr: dialed, Err: refused}
+					},
+				}
+				t.Cleanup(transport.CloseIdleConnections)
+				source := "https://" + secretUser + ":" + secretPass + "@" + tc.host + "#c@charts.example/values.yaml"
+				client := &http.Client{Transport: transport}
+				_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{source}}, nil, client)
+				assertRedacted(t, err)
+				require.NotNil(t, dialed)
+				require.Equal(t, net.JoinHostPort(tc.dialed, "443"), dialed.String())
+				assert.Contains(t, err.Error(), "dial tcp "+tc.want+": connection refused")
+				assert.ErrorIs(t, err, refused)
+			})
+		}
+	})
+
 	t.Run("redacts ambiguous URL parts in redirect refusals", func(t *testing.T) {
 		const sourceURL = "https://source.example/values.yaml"
 		credentials := secretUser + ":" + secretPass + "@"

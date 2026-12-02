@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -435,6 +436,14 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 				if asciiHost, err := idna.Lookup.ToASCII(hostname); err == nil && asciiHost != "" {
 					hosts = append(hosts, asciiHost)
 				}
+			}
+			if ipText, zone, _ := strings.Cut(hostname, "%"); net.ParseIP(ipText) != nil {
+				// Dial errors print an IP in its canonical form.
+				ip := net.ParseIP(ipText).String()
+				if zone != "" {
+					hosts = append(hosts, ip+"%"+zone)
+				}
+				hosts = append(hosts, ip)
 			}
 			msg := safeInner.Error()
 			redacted := strings.ReplaceAll(msg, hidden, "[redacted]@")
