@@ -357,6 +357,20 @@ func (e *sanitizedHelmURLError) Unwrap() error {
 	return e.cause
 }
 
+// redactedHelmLeafError supports matching without exposing the original message through Unwrap.
+type redactedHelmLeafError struct {
+	msg     string
+	matches func(error) bool
+}
+
+func (e *redactedHelmLeafError) Error() string {
+	return e.msg
+}
+
+func (e *redactedHelmLeafError) Is(target error) bool {
+	return e.matches(target)
+}
+
 func sanitizeHelmURLError(err error) error {
 	sanitized, _ := sanitizeHelmURLErrorState(err)
 	return sanitized
@@ -437,5 +451,8 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 	if msg == err.Error() {
 		return err, false
 	}
-	return errors.New(msg), true
+	return &redactedHelmLeafError{
+		msg:     msg,
+		matches: func(target error) bool { return errors.Is(err, target) },
+	}, true
 }

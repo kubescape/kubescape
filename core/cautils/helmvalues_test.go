@@ -493,6 +493,25 @@ func TestHelmValueOptions_MergeValues_RedactsURLCredentialsAndBlocksUnsafeRedire
 		}
 	})
 
+	t.Run("matches a transport error whose own message needs redaction", func(t *testing.T) {
+		source := "https://" + secretUser + ":" + secretPass + "@charts.example/a@b/values.yaml"
+		marker := errors.New("transport failed for https://" + secretUser + ":" + secretPass + "@inner.example/values.yaml")
+		client := &http.Client{Transport: helmValuesRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return nil, marker
+		})}
+
+		_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{source}}, nil, client)
+		assertRedacted(t, err)
+		assert.ErrorIs(t, err, marker)
+
+		var urlErr *url.Error
+		require.ErrorAs(t, err, &urlErr)
+		assert.Contains(t, urlErr.Err.Error(), "transport failed for https://inner.example/values.yaml")
+		for cause := error(urlErr); cause != nil; cause = errors.Unwrap(cause) {
+			assertRedacted(t, cause)
+		}
+	})
+
 	t.Run("redacts the ASCII hostname from DNS errors", func(t *testing.T) {
 		const unicodeHost = "bücher.invalid"
 		const asciiHost = "xn--bcher-kva.invalid"
