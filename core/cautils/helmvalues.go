@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/net/idna"
 	"helm.sh/helm/v3/pkg/strvals"
@@ -371,6 +372,34 @@ func (e *redactedHelmError) Is(target error) bool {
 	return e.matches(target)
 }
 
+// redactHelmHost replaces host in msg unless it is part of a longer word, so a
+// host such as "a" doesn't change "deadline".
+func redactHelmHost(msg, host string) string {
+	isWordRune := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+	var b strings.Builder
+	for start := 0; ; {
+		i := strings.Index(msg[start:], host)
+		if host == "" || i < 0 {
+			b.WriteString(msg[start:])
+			return b.String()
+		}
+		i += start
+		end := i + len(host)
+		before, _ := utf8.DecodeLastRuneInString(msg[:i])
+		after, _ := utf8.DecodeRuneInString(msg[end:])
+		b.WriteString(msg[start:i])
+		if isWordRune(before) || isWordRune(after) {
+			// Move on by one rune, the next match may overlap this one.
+			_, size := utf8.DecodeRuneInString(host)
+			end = i + size
+			b.WriteString(msg[i:end])
+		} else {
+			b.WriteString("[redacted]")
+		}
+		start = end
+	}
+}
+
 func sanitizeHelmURLError(err error) error {
 	sanitized, _ := sanitizeHelmURLErrorState(err)
 	return sanitized
@@ -400,15 +429,18 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 			_, rest, _ := strings.Cut(urlErr.URL, "//")
 			// The rest of the password may sit between the parsed host and the last '@'.
 			hidden := rest[strings.IndexAny(rest, "/?#") : strings.LastIndex(rest, "@")+1]
-			replacements := []string{u.Host, "[redacted]", hostname, "[redacted]", hidden, "[redacted]@"}
+			hosts := []string{u.Host, hostname}
 			if strings.IndexFunc(hostname, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
 				// net/http converts Unicode hostnames to ASCII before dialing.
 				if asciiHost, err := idna.Lookup.ToASCII(hostname); err == nil && asciiHost != "" {
-					replacements = append(replacements, asciiHost, "[redacted]")
+					hosts = append(hosts, asciiHost)
 				}
 			}
 			msg := safeInner.Error()
-			redacted := strings.NewReplacer(replacements...).Replace(msg)
+			redacted := strings.ReplaceAll(msg, hidden, "[redacted]@")
+			for _, host := range hosts {
+				redacted = redactHelmHost(redacted, host)
+			}
 			if redacted != msg {
 				cause := safeInner
 				safeInner = &redactedHelmError{

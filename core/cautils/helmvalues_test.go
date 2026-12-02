@@ -549,6 +549,38 @@ func TestHelmValueOptions_MergeValues_RedactsURLCredentialsAndBlocksUnsafeRedire
 		}
 	})
 
+	t.Run("redacts a short hostname without touching other words", func(t *testing.T) {
+		// The path repeats the host, so the hidden part has to be redacted as a whole.
+		source := "https://" + secretUser + ":" + secretPass + "@a/a/pass-123@y/values.yaml"
+		for _, tc := range []struct {
+			name  string
+			cause error
+			want  string
+		}{
+			{name: "no hostname", cause: context.DeadlineExceeded, want: "context deadline exceeded"},
+			{name: "DNS error", cause: &net.DNSError{Err: "no such host", Name: "a", IsNotFound: true}, want: "lookup [redacted]: no such host"},
+			{name: "hostname with a port", cause: errors.New("dial tcp: lookup a:443 failed"), want: "lookup [redacted]:443 failed"},
+			{name: "full URL", cause: errors.New("transport failed for " + source), want: "transport failed for https://[redacted][redacted]@y/values.yaml"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := &http.Client{Transport: helmValuesRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+					return nil, tc.cause
+				})}
+				_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{source}}, nil, client)
+				assertRedacted(t, err)
+				assert.ErrorIs(t, err, tc.cause)
+				var urlErr *url.Error
+				require.ErrorAs(t, err, &urlErr)
+				assert.Contains(t, urlErr.Err.Error(), tc.want)
+				assert.NotContains(t, err.Error(), "pass-123")
+			})
+		}
+	})
+
+	t.Run("redacts a hostname that overlaps a longer word", func(t *testing.T) {
+		assert.Equal(t, "lookup xa-[redacted]: no such host", redactHelmHost("lookup xa-a-a: no such host", "a-a"))
+	})
+
 	t.Run("redacts the ASCII hostname from DNS errors", func(t *testing.T) {
 		const unicodeHost = "bücher.invalid"
 		const asciiHost = "xn--bcher-kva.invalid"
