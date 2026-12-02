@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	giturl "github.com/kubescape/go-git-url"
 	"github.com/stretchr/testify/assert"
@@ -451,6 +452,90 @@ func TestCloneRepoCommitSHAFallback(t *testing.T) {
 			require.NoError(t, ReleaseClonedRepo(u))
 		})
 	}
+}
+
+// A GitHub /tree/<ref> URL names a branch or a tag without saying which.
+func TestCloneRepoTagURL(t *testing.T) {
+	originDir := t.TempDir()
+	origin, err := git.PlainInit(originDir, false)
+	require.NoError(t, err)
+	worktree, err := origin.Worktree()
+	require.NoError(t, err)
+	signature := &object.Signature{Name: "test", Email: "test@example.com", When: time.Unix(1, 0)}
+	commit := func(name string) plumbing.Hash {
+		require.NoError(t, os.WriteFile(filepath.Join(originDir, name), []byte("kind: Pod\n"), 0o600))
+		_, err := worktree.Add(name)
+		require.NoError(t, err)
+		hash, err := worktree.Commit("add "+name, &git.CommitOptions{Author: signature, Committer: signature})
+		require.NoError(t, err)
+		return hash
+	}
+
+	released := commit("released.yaml")
+	_, err = origin.CreateTag("v1.0.0", released, nil)
+	require.NoError(t, err)
+	_, err = origin.CreateTag("v1.0.0-annotated", released, &git.CreateTagOptions{Tagger: signature, Message: "release"})
+	require.NoError(t, err)
+	_, err = origin.CreateTag("both", released, nil)
+	require.NoError(t, err)
+	tip := commit("tip.yaml")
+	require.NoError(t, origin.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("both"), tip)))
+
+	tests := []struct {
+		name string
+		ref  string
+		want plumbing.Hash
+	}{
+		{name: "lightweight tag", ref: "v1.0.0", want: released},
+		{name: "annotated tag", ref: "v1.0.0-annotated", want: released},
+		{name: "branch wins over a tag of the same name", ref: "both", want: tip},
+	}
+	for _, tt := range tests {
+		for _, depth := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s, depth %d", tt.name, depth), func(t *testing.T) {
+				resetRepoWorkspaceState(t)
+				useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+					local := *options
+					local.URL, local.Auth = originDir, nil
+					return git.PlainClone(path, isBare, &local)
+				})
+
+				u := "https://github.com/kubescape/kubescape/tree/" + tt.ref
+				clonedDir, err := cloneRepo(context.Background(), authenticatedGitURL(t, u), depth)
+				require.NoError(t, err)
+
+				// the scan reads the files and the commit metadata of the clone
+				assert.FileExists(t, filepath.Join(clonedDir, "released.yaml"))
+				if tt.want == released {
+					assert.NoFileExists(t, filepath.Join(clonedDir, "tip.yaml"))
+				}
+				localRepo, err := NewLocalGitRepository(clonedDir)
+				require.NoError(t, err)
+				lastCommit, err := localRepo.GetLastCommit()
+				require.NoError(t, err)
+				assert.Equal(t, tt.want.String(), lastCommit.SHA)
+
+				require.NoError(t, ReleaseClonedRepo(u, depth))
+				assert.NoDirExists(t, clonedDir)
+			})
+		}
+	}
+
+	t.Run("neither a branch nor a tag", func(t *testing.T) {
+		resetRepoWorkspaceState(t)
+		var workspace string
+		useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+			workspace = path
+			local := *options
+			local.URL, local.Auth = originDir, nil
+			return git.PlainClone(path, isBare, &local)
+		})
+
+		_, err := cloneRepo(context.Background(), authenticatedGitURL(t, "https://github.com/kubescape/kubescape/tree/missing"))
+		require.ErrorIs(t, err, git.NoMatchingRefSpecError{})
+		assert.ErrorContains(t, err, `no branch or tag "missing"`)
+		assert.NoDirExists(t, workspace)
+	})
 }
 
 func TestRepoWorkspaceKeyIsolatesCommitSHAs(t *testing.T) {

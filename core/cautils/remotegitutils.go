@@ -287,6 +287,15 @@ func executeClone(ctx context.Context, gitURL giturl.IGitAPI, cloneURL, commitSH
 
 	// Actual clone
 	repo, err := plainCloneContext(ctx, tmpDir, false, &cloneOpts)
+	if errors.Is(err, git.NoMatchingRefSpecError{}) && cloneOpts.ReferenceName.IsBranch() && ctx.Err() == nil {
+		// A /tree/<ref> URL does not say whether the ref is a branch or a tag.
+		// The failed clone left tmpDir empty, so it can be cloned into again.
+		cloneOpts.ReferenceName = plumbing.NewTagReferenceName(gitURL.GetBranchName())
+		repo, err = plainCloneContext(ctx, tmpDir, false, &cloneOpts)
+		if errors.Is(err, git.NoMatchingRefSpecError{}) {
+			return "", fmt.Errorf("failed to clone %s: no branch or tag %q: %w", gitURL.GetRepoName(), gitURL.GetBranchName(), err)
+		}
+	}
 	if err != nil {
 		return "", fmt.Errorf("failed to clone %s: %w", gitURL.GetRepoName(), err)
 	}
