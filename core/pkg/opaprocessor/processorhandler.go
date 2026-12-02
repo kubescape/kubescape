@@ -415,6 +415,7 @@ haveResident:
 	}
 	opap.ExternalResources = residentBatch.ExternalResources
 	opap.GetCatalog().AddAll(residentBatch.AllResources)
+	opap.addKindFilterContext(residentBatch.KindFilterContext)
 
 	// Index scanned and supplemental Namespace objects before evaluating, while
 	// keeping the supplemental objects out of the report catalog.
@@ -468,6 +469,7 @@ haveResident:
 			// downstream stages (exception matching, printers, image scanning,
 			// prioritisation) can access them.
 			opap.GetCatalog().AddAll(batch.AllResources)
+			opap.addKindFilterContext(batch.KindFilterContext)
 			for gvr, ids := range batch.K8SResources {
 				opap.K8SResources[gvr] = append(opap.K8SResources[gvr], ids...)
 			}

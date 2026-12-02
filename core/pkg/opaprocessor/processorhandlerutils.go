@@ -27,6 +27,57 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
+// addKindFilterContext records the IDs of resources a batch kept only because a
+// control may join on them (see resourcehandler.applyKindFilter), so they can
+// be dropped from the report once evaluation is done.
+func (opap *OPAProcessor) addKindFilterContext(ids map[string]struct{}) {
+	if len(ids) == 0 {
+		return
+	}
+	if opap.KindFilterContext == nil {
+		opap.KindFilterContext = make(map[string]struct{}, len(ids))
+	}
+	for id := range ids {
+		opap.KindFilterContext[id] = struct{}{}
+	}
+}
+
+// dropKindFilterContext removes evaluation-only resources from everything that
+// reaches the report: their results, the catalog and the GVR index. They were
+// kept so a kind-filtered scan still evaluates controls such as C-0272, but
+// their kinds were filtered out, so listing them as scanned resources would
+// contradict the flags and inflate the namespace rollups.
+func (opap *OPAProcessor) dropKindFilterContext() {
+	if len(opap.KindFilterContext) == 0 {
+		return
+	}
+
+	logger.L().Debug("kind filter dropped evaluation-only resources",
+		helpers.Int("count", len(opap.KindFilterContext)))
+
+	catalog := opap.GetCatalog()
+	for id := range opap.KindFilterContext {
+		delete(opap.ResourcesResult, id)
+		delete(opap.AllResources, id)
+		catalog.Remove(id)
+	}
+
+	for gvr, ids := range opap.K8SResources {
+		kept := ids[:0]
+		for _, id := range ids {
+			if _, contextOnly := opap.KindFilterContext[id]; contextOnly {
+				continue
+			}
+			kept = append(kept, id)
+		}
+		if len(kept) == 0 {
+			delete(opap.K8SResources, gvr)
+			continue
+		}
+		opap.K8SResources[gvr] = kept
+	}
+}
+
 // updateResults updates the results objects and report objects. This is a critical function - DO NOT CHANGE
 //
 // The function:
@@ -37,6 +88,11 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 	_, span := otel.Tracer("").Start(ctx, "OPAProcessor.updateResults")
 	defer span.End()
 	defer logger.L().Ctx(ctx).Success("Done aggregating results")
+
+	// Objects the kind filter kept only as evaluation context must not reach
+	// the summary, the catalog or any printer: the flags decide what is scanned
+	// and reported.
+	opap.dropKindFilterContext()
 
 	cautils.StartSpinner()
 	defer cautils.StopSpinner()

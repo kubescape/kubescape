@@ -231,10 +231,12 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	// so that external control-plane data added below is never discarded.
 	// Pass the single-resource-scan target so the filter can fail fast instead
 	// of silently dropping the explicitly requested workload.
-	if err := applyKindFilter(k8sResourcesMap, allResources, scanInfo, sessionObj.SingleResourceScan); err != nil {
+	context, err := applyKindFilter(k8sResourcesMap, allResources, scanInfo, sessionObj.SingleResourceScan)
+	if err != nil {
 		cautils.StopSpinner()
 		return nil, nil, nil, nil, err
 	}
+	sessionObj.KindFilterContext = context
 	metrics.UpdateKubernetesResourcesCount(ctx, int64(len(allResources)))
 	if needsSupplementalCELNamespaces(scanInfo, sessionObj.Policies) {
 		context, err := k8sHandler.collectSupplementalCELNamespaces(ctx, globalFieldSelectors, namespaceContextTargets(allResources))
@@ -675,9 +677,11 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		addSingleResourceToResourceMaps(resident.K8SResources, allResources, sessionObj.SingleResourceScan, resolver)
 	}
 
-	if err := applyKindFilter(resident.K8SResources, resident.AllResources, scanInfo, sessionObj.SingleResourceScan); err != nil {
+	residentContext, err := applyKindFilter(resident.K8SResources, resident.AllResources, scanInfo, sessionObj.SingleResourceScan)
+	if err != nil {
 		return err
 	}
+	resident.KindFilterContext = residentContext
 	residentK8sCount := len(resident.AllResources)
 	if committedSingleResourceInStore && sessionObj.SingleResourceScan != nil {
 		if _, inResident := resident.AllResources[sessionObj.SingleResourceScan.GetID()]; inResident {
@@ -817,9 +821,11 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		}
 
 		dedupeServedVersionAliases(batch.K8SResources, batch.AllResources)
-		if err := applyKindFilter(batch.K8SResources, batch.AllResources, scanInfo, sessionObj.SingleResourceScan); err != nil {
+		batchContext, err := applyKindFilter(batch.K8SResources, batch.AllResources, scanInfo, sessionObj.SingleResourceScan)
+		if err != nil {
 			return err
 		}
+		batch.KindFilterContext = batchContext
 
 		addNamespaceResourceCounts(ctx, batch.AllResources, mapNamespaceToNumberOfResources, residentCountedIDs)
 		deduplicatedStoredResources += len(batch.AllResources)

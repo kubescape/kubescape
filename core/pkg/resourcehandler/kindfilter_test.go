@@ -115,7 +115,8 @@ func TestApplyKindFilter_NoOp(t *testing.T) {
 		"v1/pods":             {"id-pod"},
 	}
 
-	require.NoError(t, applyKindFilter(k8s, allResources, &cautils.ScanInfo{}, nil))
+	_, err := applyKindFilter(k8s, allResources, &cautils.ScanInfo{}, nil)
+	require.NoError(t, err)
 
 	assert.Len(t, allResources, 2)
 	assert.Len(t, k8s["apps/v1/deployments"], 1)
@@ -137,7 +138,8 @@ func TestApplyKindFilter_IncludeOnly(t *testing.T) {
 	}
 
 	scanInfo := &cautils.ScanInfo{IncludeKinds: "Deployment,DaemonSet"}
-	require.NoError(t, applyKindFilter(k8s, allResources, scanInfo, nil))
+	_, err := applyKindFilter(k8s, allResources, scanInfo, nil)
+	require.NoError(t, err)
 
 	require.Len(t, allResources, 2)
 	assert.Contains(t, allResources, "id-deploy")
@@ -164,7 +166,8 @@ func TestApplyKindFilter_ExcludeOnly(t *testing.T) {
 	}
 
 	scanInfo := &cautils.ScanInfo{ExcludeKinds: "Job,CronJob"}
-	require.NoError(t, applyKindFilter(k8s, allResources, scanInfo, nil))
+	_, err := applyKindFilter(k8s, allResources, scanInfo, nil)
+	require.NoError(t, err)
 
 	require.Len(t, allResources, 1)
 	assert.Contains(t, allResources, "id-deploy")
@@ -189,7 +192,8 @@ func TestApplyKindFilter_BothIncludeAndExclude(t *testing.T) {
 		IncludeKinds: "Deployment,DaemonSet",
 		ExcludeKinds: "DaemonSet",
 	}
-	require.NoError(t, applyKindFilter(k8s, allResources, scanInfo, nil))
+	_, err := applyKindFilter(k8s, allResources, scanInfo, nil)
+	require.NoError(t, err)
 
 	require.Len(t, allResources, 1)
 	assert.Contains(t, allResources, "id-deploy")
@@ -208,7 +212,8 @@ func TestApplyKindFilter_CaseInsensitive(t *testing.T) {
 	}
 
 	scanInfo := &cautils.ScanInfo{IncludeKinds: "DEPLOYMENT"}
-	require.NoError(t, applyKindFilter(k8s, allResources, scanInfo, nil))
+	_, err := applyKindFilter(k8s, allResources, scanInfo, nil)
+	require.NoError(t, err)
 
 	assert.Len(t, allResources, 1)
 	assert.Contains(t, allResources, "id-deploy")
@@ -218,7 +223,8 @@ func TestApplyKindFilter_EmptyAllResources(t *testing.T) {
 	allResources := map[string]workloadinterface.IMetadata{}
 	k8s := cautils.K8SResources{}
 	scanInfo := &cautils.ScanInfo{IncludeKinds: "Deployment"}
-	require.NoError(t, applyKindFilter(k8s, allResources, scanInfo, nil))
+	_, err := applyKindFilter(k8s, allResources, scanInfo, nil)
+	require.NoError(t, err)
 	assert.Empty(t, allResources)
 }
 
@@ -234,7 +240,8 @@ func TestApplyKindFilter_MultipleResourcesPerGVR(t *testing.T) {
 	}
 
 	scanInfo := &cautils.ScanInfo{ExcludeKinds: "Pod"}
-	require.NoError(t, applyKindFilter(k8s, allResources, scanInfo, nil))
+	_, err := applyKindFilter(k8s, allResources, scanInfo, nil)
+	require.NoError(t, err)
 
 	assert.Len(t, allResources, 2)
 	assert.Len(t, k8s["apps/v1/deployments"], 2)
@@ -252,7 +259,8 @@ func TestApplyKindFilter_WhitespacePaddedKinds(t *testing.T) {
 	}
 
 	scanInfo := &cautils.ScanInfo{IncludeKinds: "  Deployment  ,  "}
-	require.NoError(t, applyKindFilter(k8s, allResources, scanInfo, nil))
+	_, err := applyKindFilter(k8s, allResources, scanInfo, nil)
+	require.NoError(t, err)
 
 	assert.Len(t, allResources, 1)
 	assert.Contains(t, allResources, "id-deploy")
@@ -268,7 +276,7 @@ func TestApplyKindFilter_SingleScanConflict_IncludeKinds(t *testing.T) {
 	singleScan := makeResource("Pod")
 
 	scanInfo := &cautils.ScanInfo{IncludeKinds: "Deployment"}
-	err := applyKindFilter(k8s, allResources, scanInfo, singleScan)
+	_, err := applyKindFilter(k8s, allResources, scanInfo, singleScan)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "kind filter excludes the explicitly requested scan target")
 	assert.Contains(t, err.Error(), "Pod")
@@ -284,7 +292,7 @@ func TestApplyKindFilter_SingleScanConflict_ExcludeKinds(t *testing.T) {
 	singleScan := makeResource("Deployment")
 
 	scanInfo := &cautils.ScanInfo{ExcludeKinds: "Deployment"}
-	err := applyKindFilter(k8s, allResources, scanInfo, singleScan)
+	_, err := applyKindFilter(k8s, allResources, scanInfo, singleScan)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "kind filter excludes the explicitly requested scan target")
 	assert.Contains(t, err.Error(), "Deployment")
@@ -302,7 +310,8 @@ func TestApplyKindFilter_SingleScanAllowed(t *testing.T) {
 	singleScan := makeResource("Deployment")
 
 	scanInfo := &cautils.ScanInfo{IncludeKinds: "Deployment"}
-	require.NoError(t, applyKindFilter(k8s, allResources, scanInfo, singleScan))
+	_, err := applyKindFilter(k8s, allResources, scanInfo, singleScan)
+	require.NoError(t, err)
 
 	assert.Len(t, allResources, 1)
 	assert.Contains(t, allResources, "id-deploy")
@@ -317,6 +326,68 @@ func TestApplyKindFilter_SingleScanNilNoConflict(t *testing.T) {
 	}
 
 	scanInfo := &cautils.ScanInfo{IncludeKinds: "Deployment"}
-	require.NoError(t, applyKindFilter(k8s, allResources, scanInfo, nil))
+	_, err := applyKindFilter(k8s, allResources, scanInfo, nil)
+	require.NoError(t, err)
 	assert.Empty(t, allResources)
+}
+
+// A scan narrowed to workloads must still hand controls the RBAC objects that
+// grant those workloads permissions (issue #6045). They stay in the resource
+// store and GVR index for evaluation, and are returned as context so the
+// processor can drop them before building the report.
+func TestApplyKindFilter_KeepsRBACContext(t *testing.T) {
+	allResources := map[string]workloadinterface.IMetadata{
+		"id-deploy":    makeResource("Deployment"),
+		"id-sa":        makeResource("ServiceAccount"),
+		"id-role":      makeResource("Role"),
+		"id-cluster":   makeResource("ClusterRole"),
+		"id-rb":        makeResource("RoleBinding"),
+		"id-clusterrb": makeResource("ClusterRoleBinding"),
+		"id-configmap": makeResource("ConfigMap"),
+	}
+	k8s := cautils.K8SResources{
+		"apps/v1/deployments":                              {"id-deploy"},
+		"v1/serviceaccounts":                               {"id-sa"},
+		"rbac.authorization.k8s.io/v1/roles":               {"id-role"},
+		"rbac.authorization.k8s.io/v1/clusterroles":        {"id-cluster"},
+		"rbac.authorization.k8s.io/v1/rolebindings":        {"id-rb"},
+		"rbac.authorization.k8s.io/v1/clusterrolebindings": {"id-clusterrb"},
+		"v1/configmaps":                                    {"id-configmap"},
+	}
+
+	scanInfo := &cautils.ScanInfo{IncludeKinds: "Deployment"}
+	context, err := applyKindFilter(k8s, allResources, scanInfo, nil)
+	require.NoError(t, err)
+
+	// Requested kind and the RBAC join objects survive collection.
+	assert.Contains(t, allResources, "id-deploy")
+	for _, id := range []string{"id-sa", "id-role", "id-cluster", "id-rb", "id-clusterrb"} {
+		assert.Contains(t, allResources, id)
+		assert.Contains(t, context, id)
+	}
+	assert.NotContains(t, allResources, "id-configmap")
+	assert.NotContains(t, k8s, "v1/configmaps")
+
+	// The requested kind is scanned, not evaluation context.
+	assert.NotContains(t, context, "id-deploy")
+}
+
+// When the RBAC kinds pass the filter themselves they are scanned resources,
+// not evaluation context, so they must not be dropped from the report.
+func TestApplyKindFilter_RBACIncludedIsNotContext(t *testing.T) {
+	allResources := map[string]workloadinterface.IMetadata{
+		"id-deploy": makeResource("Deployment"),
+		"id-sa":     makeResource("ServiceAccount"),
+	}
+	k8s := cautils.K8SResources{
+		"apps/v1/deployments": {"id-deploy"},
+		"v1/serviceaccounts":  {"id-sa"},
+	}
+
+	scanInfo := &cautils.ScanInfo{IncludeKinds: "Deployment,ServiceAccount"}
+	context, err := applyKindFilter(k8s, allResources, scanInfo, nil)
+	require.NoError(t, err)
+
+	assert.Empty(t, context)
+	assert.Contains(t, allResources, "id-sa")
 }

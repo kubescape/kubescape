@@ -36,7 +36,10 @@ func CollectResources(ctx context.Context, rsrcHandler IResourceHandler, opaSess
 		return getErr
 	}
 
-	if len(opaSessionObj.K8SResources) == 0 && len(opaSessionObj.ExternalResources) == 0 || len(opaSessionObj.AllResources) == 0 {
+	// Objects kept only as evaluation context are not scan targets: a run that
+	// collected nothing but those still has nothing to report.
+	scannedResources := len(opaSessionObj.AllResources) - len(opaSessionObj.KindFilterContext)
+	if len(opaSessionObj.K8SResources) == 0 && len(opaSessionObj.ExternalResources) == 0 || scannedResources == 0 {
 		if hint := kindFilterHint(scanInfo); hint != "" {
 			return fmt.Errorf("no resources found to scan: the kind filter (%s) left nothing to evaluate", hint)
 		}
