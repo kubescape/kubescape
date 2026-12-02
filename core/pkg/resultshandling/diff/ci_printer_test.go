@@ -296,6 +296,65 @@ func TestPrintSARIF_DeduplicatesRulesByControlID(t *testing.T) {
 	assert.Len(t, report.Runs[0].Results, 2)
 }
 
+func TestPrintSARIF_PrefersRepoRelativeSourcePathForArtifactLocation(t *testing.T) {
+	manifest := ciChange("C-0017", "path=3214788757/api=/v1/default/Pod/demo", "High")
+	manifest.SourcePath = "demo.yaml"
+
+	windowsPath := ciChange("C-0018", "apps/v1/default/Deployment/web", "High")
+	windowsPath.SourcePath = `.\deploy\web.yaml`
+
+	unsafePath := ciChange("C-0019", "apps/v1/default/Deployment/outside", "Medium")
+	unsafePath.SourcePath = "../outside/manifest.yaml"
+
+	clusterOnly := ciChange("C-0020", "apps/v1/default/Deployment/cluster", "Low")
+
+	cs := &ChangeSet{New: []ControlChange{manifest, windowsPath, unsafePath, clusterOnly}}
+
+	var output bytes.Buffer
+	require.NoError(t, PrintSARIF(&output, cs, ""))
+
+	report := decodeJSON[diffSARIFReport](t, output.Bytes())
+	require.Len(t, report.Runs, 1)
+	require.Len(t, report.Runs[0].Results, 4)
+
+	byControl := make(map[string]diffSARIFResult, len(report.Runs[0].Results))
+	for _, res := range report.Runs[0].Results {
+		byControl[res.RuleID] = res
+	}
+
+	assert.Equal(t, "demo.yaml", byControl["C-0017"].Locations[0].PhysicalLocation.ArtifactLocation.URI)
+	assert.Equal(t, "path=3214788757/api=/v1/default/Pod/demo", byControl["C-0017"].Properties["resourceID"])
+	assert.Equal(t, "deploy/web.yaml", byControl["C-0018"].Locations[0].PhysicalLocation.ArtifactLocation.URI)
+	assert.Equal(t, "apps/v1/default/Deployment/outside", byControl["C-0019"].Locations[0].PhysicalLocation.ArtifactLocation.URI)
+	assert.Equal(t, "apps/v1/default/Deployment/cluster", byControl["C-0020"].Locations[0].PhysicalLocation.ArtifactLocation.URI)
+}
+
+func TestPrintSARIF_ComputeFromJSONUsesManifestSourcePath(t *testing.T) {
+	baseJSON := []byte(`{
+		"summaryDetails": {"controls": {"C-0017": {"controlID": "C-0017", "name": "Immutable container filesystem", "scoreFactor": 7.0}}},
+		"resources": [{"resourceID": "path=3214788757/api=/v1/default/Pod/demo", "source": {"relativePath": "demo.yaml"}}],
+		"results": [{"resourceID": "path=3214788757/api=/v1/default/Pod/demo", "controls": [{"controlID": "C-0017", "status": {"status": "passed"}}]}]
+	}`)
+	headJSON := []byte(`{
+		"summaryDetails": {"controls": {"C-0017": {"controlID": "C-0017", "name": "Immutable container filesystem", "scoreFactor": 7.0}}},
+		"resources": [{"resourceID": "path=3214788757/api=/v1/default/Pod/demo", "source": {"relativePath": "demo.yaml"}}],
+		"results": [{"resourceID": "path=3214788757/api=/v1/default/Pod/demo", "controls": [{"controlID": "C-0017", "status": {"status": "failed"}}]}]
+	}`)
+
+	cs, err := ComputeFromJSON(baseJSON, headJSON, Options{Granularity: GranularityControl})
+	require.NoError(t, err)
+
+	var output bytes.Buffer
+	require.NoError(t, PrintSARIF(&output, cs, ""))
+
+	report := decodeJSON[diffSARIFReport](t, output.Bytes())
+	require.Len(t, report.Runs, 1)
+	require.Len(t, report.Runs[0].Results, 1)
+	res := report.Runs[0].Results[0]
+	assert.Equal(t, "demo.yaml", res.Locations[0].PhysicalLocation.ArtifactLocation.URI)
+	assert.Equal(t, "path=3214788757/api=/v1/default/Pod/demo", res.Properties["resourceID"])
+}
+
 func TestPrintSARIF_EmptyReportIsValid(t *testing.T) {
 	var output bytes.Buffer
 	require.NoError(t, PrintSARIF(&output, &ChangeSet{}, ""))

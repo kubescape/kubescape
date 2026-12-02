@@ -446,7 +446,7 @@ func sarifResults(findings []ciFinding) []diffSARIFResult {
 			Message: diffSARIFMessage{Text: findingTitle(finding.Kind, change) + "\n\n" + findingDetails(change)},
 			Locations: []diffSARIFLocation{{
 				PhysicalLocation: diffSARIFPhysicalLocation{
-					ArtifactLocation: diffSARIFArtifactLocation{URI: change.ResourceID},
+					ArtifactLocation: diffSARIFArtifactLocation{URI: sarifArtifactURI(change)},
 					Region:           diffSARIFRegion{StartLine: 1},
 				},
 			}},
@@ -470,6 +470,13 @@ func sarifResults(findings []ciFinding) []diffSARIFResult {
 		})
 	}
 	return results
+}
+
+func sarifArtifactURI(change ControlChange) string {
+	if repoPath, ok := normalizeRepoRelativePath(change.SourcePath); ok {
+		return repoPath
+	}
+	return change.ResourceID
 }
 
 // PrintGitLabSAST writes a GitLab SAST-compatible report containing only new
