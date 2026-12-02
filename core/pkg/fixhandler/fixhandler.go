@@ -2263,12 +2263,14 @@ func controlIsCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociatedContr
 		if !rule.GetStatus(nil).IsFailed() {
 			continue
 		}
+		ruleHasLocation := false
 		for _, p := range rule.Paths {
 			loc, raw := actionableLocation(p)
 			if loc == "" {
 				continue
 			}
 			sawActionablePath = true
+			ruleHasLocation = true
 			covered := false
 			for _, planned := range plannedPaths {
 				if plannedFixCoversPath(planned, loc, raw) {
@@ -2279,6 +2281,11 @@ func controlIsCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociatedContr
 			if !covered {
 				return false
 			}
+		}
+		// A failed rule with nothing to match against still fails after the
+		// planned edits, so it keeps the control out of promotion.
+		if !ruleHasLocation {
+			return false
 		}
 	}
 	return sawActionablePath

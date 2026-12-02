@@ -402,4 +402,32 @@ func TestPrepareResourcesToFix_SelectedControlUsesCoveringFixOfUnselectedControl
 		assert.Empty(t, plannedPaths(rtf))
 		assert.Equal(t, 0, h.FixedControlsCount())
 	})
+
+	t.Run("a failed rule without any path keeps the control unfixed", func(t *testing.T) {
+		pathless := []resourcesresults.Result{{
+			ResourceID:  res.GetID(),
+			RawResource: res,
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				failedControl("C-0057", "Privileged container",
+					resourcesresults.ResourceAssociatedRule{
+						Name:   "rule-privilege-escalation",
+						Status: apis.StatusFailed,
+						Paths:  []armotypes.PosturePaths{{DeletePath: privileged}},
+					},
+					resourcesresults.ResourceAssociatedRule{
+						Name:   "rule-without-paths",
+						Status: apis.StatusFailed,
+					}),
+				securityContextControl(),
+			},
+		}}
+		h := newHandlerForResources(dir, pathless, nil, false)
+		h.controls = newControlSelector([]string{"C-0057"}, nil)
+
+		h.PrepareResourcesToFix(context.Background())
+
+		assert.Equal(t, 0, h.FixedControlsCount())
+		require.Len(t, h.UnfixedControls(), 1)
+		assert.Equal(t, "C-0057", h.UnfixedControls()[0].ControlID)
+	})
 }
