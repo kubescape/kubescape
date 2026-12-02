@@ -101,31 +101,68 @@ var attachedPasswordTools = map[string]struct{}{
 
 // argState is what the words of a command line seen so far say about the
 // next one: the client being run, and whether the next word is a secret flag
-// value, a script for sh -c, or a curl user:password.
+// value, a script for sh -c, or a curl user:password. A client flag that
+// always takes a value (redis-cli -a, curl -u) sets pendingClientValue, so the
+// next word is its value even when it starts with '-'.
 type argState struct {
 	tool                                      string
 	pendingSecret, pendingScript, pendingUser bool
+	pendingClientValue, afterFlag             bool
+	sudoOptions, pendingSudoUser              bool
 }
 
 func (s *argState) next(word string) {
-	switch name := word[strings.LastIndex(word, "/")+1:]; name {
-	case "redis-cli", "curl":
-		s.tool = name
-	default:
-		if _, ok := attachedPasswordTools[name]; ok {
+	name := word[strings.LastIndex(word, "/")+1:]
+	// A client name right after an option flag is usually that option's
+	// value, as the host in mysql -h curl, so it only sets the client when
+	// none is known yet. Skip the user operand of sudo even then.
+	if !s.inSudoPrefix(word, name) && (s.tool == "" || !s.afterFlag) {
+		switch name {
+		case "redis-cli", "curl":
 			s.tool = name
+		default:
+			if _, ok := attachedPasswordTools[name]; ok {
+				s.tool = name
+			}
 		}
 	}
-	s.pendingSecret = isSecretFlag(word) || s.tool == "redis-cli" && word == "-a"
+	s.pendingSecret = isSecretFlag(word) && !isAttachedPassword(s.tool, word) || s.tool == "redis-cli" && word == "-a"
 	s.pendingScript = isScriptFlag(word)
 	s.pendingUser = s.tool == "curl" && (word == "-u" || word == "--user")
+	s.pendingClientValue = s.tool == "redis-cli" && word == "-a" || s.pendingUser
+	s.afterFlag = strings.HasPrefix(word, "-") && word != "--" && !strings.Contains(word, "=")
+}
+
+// inSudoPrefix keeps sudo's user operand out of client detection while
+// leaving the usual client search in place once the command starts.
+func (s *argState) inSudoPrefix(word, name string) bool {
+	switch {
+	case s.pendingSudoUser:
+		s.pendingSudoUser = false
+		return true
+	case s.sudoOptions && (word == "-u" || word == "--user"):
+		s.pendingSudoUser = true
+		return true
+	case s.sudoOptions && word != "--" && (strings.HasPrefix(word, "-") || isAssignment(word)):
+		return true
+	default:
+		s.sudoOptions = s.tool == "" && name == "sudo"
+		return s.sudoOptions
+	}
+}
+
+// isAttachedPassword reports whether word is a password attached to its flag,
+// as in mysql -pSECRET.
+func isAttachedPassword(tool, word string) bool {
+	_, ok := attachedPasswordTools[tool]
+	return ok && len(word) > 2 && strings.HasPrefix(word, "-p")
 }
 
 // redactToolArg masks the password flags of a few common clients, mysql
 // -pSECRET and curl -uuser:SECRET or --user=user:SECRET, and otherwise
 // redacts word like any other argument.
 func redactToolArg(tool, word string) string {
-	if _, ok := attachedPasswordTools[tool]; ok && len(word) > 2 && strings.HasPrefix(word, "-p") {
+	if isAttachedPassword(tool, word) {
 		return "-p" + redactedValue
 	}
 	if tool == "curl" {
@@ -181,17 +218,19 @@ func redactShell(script string) string {
 		// A new command in a list or pipeline runs another client.
 		if strings.ContainsAny(script[last:span[0]], ";&|\n") {
 			state.tool = ""
+			state.sudoOptions = false
+			state.pendingSudoUser = false
 		}
 		raw := script[span[0]:span[1]]
 		word := shellUnquote(raw)
 		redacted := raw
 		var masked string
 		switch {
-		case state.pendingSecret && (isFlagValue(word) || isQuoted(raw) && !isBool(word)):
+		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingScript:
 			masked = redactShell(word)
-		case state.pendingUser && isFlagValue(word):
+		case state.pendingUser:
 			masked = redactUserPassword(word)
 		default:
 			masked = redactToolArg(state.tool, word)
@@ -294,11 +333,11 @@ func redactCommandLine(parts ...[]string) {
 	for _, argv := range parts {
 		for i, arg := range argv {
 			switch {
-			case state.pendingSecret && isFlagValue(arg):
+			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg)):
 				argv[i] = redactedValue
 			case state.pendingScript:
 				argv[i] = redactShell(arg)
-			case state.pendingUser && isFlagValue(arg):
+			case state.pendingUser:
 				argv[i] = redactUserPassword(arg)
 			default:
 				argv[i] = redactToolArg(state.tool, arg)
