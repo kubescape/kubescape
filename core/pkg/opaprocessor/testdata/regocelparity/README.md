@@ -2,7 +2,7 @@
 
 `rules/` is a copy of the matching directories from
 [kubescape/regolibrary](https://github.com/kubescape/regolibrary) at tag
-**v2.0.33**, kept only for the rules behind the controls that also ship as a
+**v2.0.39**, kept only for the rules behind the controls that also ship as a
 ValidatingAdmissionPolicy in the vendored CEL bundle.
 
 The harness that reads it is `processorhandler_regocelparity_test.go`. It runs

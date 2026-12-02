@@ -61,7 +61,7 @@ const (
 	// regoCELParityLibraryVersion is the regolibrary tag testdata/regocelparity
 	// was copied from. Kept next to the harness so a refresh that forgets to
 	// update the README is still recorded somewhere the test reads.
-	regoCELParityLibraryVersion = "v2.0.33"
+	regoCELParityLibraryVersion = "v2.0.39"
 )
 
 // psaNamespaceSubject is the reason the Pod Security Admission controls are not
