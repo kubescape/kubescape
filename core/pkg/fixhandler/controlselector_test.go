@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	armotypes "github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
@@ -288,4 +289,117 @@ spec:
 			assert.Zero(t, drift, "profile drift must not bypass an active control selection")
 		})
 	}
+}
+
+// The bundled C-0057 rule reports the privileged field only as a delete path and
+// never carries a fix path. The remediation a full run credits to C-0057 is the
+// `privileged = false` fix path of C-0016, so selecting C-0057 alone must still
+// apply that one edit.
+func TestPrepareResourcesToFix_SelectedControlUsesCoveringFixOfUnselectedControl(t *testing.T) {
+	const privileged = "spec.containers[0].securityContext.privileged"
+
+	dir := t.TempDir()
+	manifest := writeManifest(t, dir, "deploy.yaml", "apiVersion: apps/v1\nkind: Deployment\n")
+	rel, err := filepath.Rel(dir, manifest)
+	require.NoError(t, err)
+
+	res := buildResource(t, dir, rel, "Deployment", "demo", 0)
+	privilegedControl := func() resourcesresults.ResourceAssociatedControl {
+		return failedControl("C-0057", "Privileged container", resourcesresults.ResourceAssociatedRule{
+			Name:   "rule-privilege-escalation",
+			Status: apis.StatusFailed,
+			Paths:  []armotypes.PosturePaths{{DeletePath: privileged}},
+		})
+	}
+	securityContextControl := func() resourcesresults.ResourceAssociatedControl {
+		return failedControl("C-0016", "Allow privilege escalation",
+			failedRuleWithFix(privileged, "false"),
+			failedRuleWithFix("spec.containers[0].securityContext.allowPrivilegeEscalation", "false"),
+		)
+	}
+	results := []resourcesresults.Result{{
+		ResourceID:  res.GetID(),
+		RawResource: res,
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			privilegedControl(),
+			securityContextControl(),
+			failedControl("C-0017", "Immutable container filesystem",
+				failedRuleWithFix("spec.containers[0].securityContext.readOnlyRootFilesystem", "true")),
+		},
+	}}
+
+	plannedPaths := func(rtf []ResourceFixInfo) []string {
+		var paths []string
+		for _, info := range rtf {
+			for _, fp := range info.YamlExpressions {
+				paths = append(paths, fp.Path)
+			}
+		}
+		return paths
+	}
+
+	t.Run("include applies only the edit that covers the selected control", func(t *testing.T) {
+		h := newHandlerForResources(dir, results, nil, false)
+		h.controls = newControlSelector([]string{"C-0057"}, nil)
+
+		rtf := h.PrepareResourcesToFix(context.Background())
+
+		assert.Equal(t, []string{privileged}, plannedPaths(rtf))
+		assert.Equal(t, 1, h.FixedControlsCount())
+		assert.Empty(t, h.UnfixedControls())
+	})
+
+	t.Run("skipping the covering control keeps it out of the plan", func(t *testing.T) {
+		h := newHandlerForResources(dir, results, nil, false)
+		h.controls = newControlSelector([]string{"C-0057"}, []string{"C-0016"})
+
+		rtf := h.PrepareResourcesToFix(context.Background())
+
+		assert.Empty(t, plannedPaths(rtf))
+		assert.Equal(t, 0, h.FixedControlsCount())
+		require.Len(t, h.UnfixedControls(), 1)
+		assert.Equal(t, "C-0057", h.UnfixedControls()[0].ControlID)
+	})
+
+	t.Run("an unrelated unselected control is not applied", func(t *testing.T) {
+		unrelated := []resourcesresults.Result{{
+			ResourceID:  res.GetID(),
+			RawResource: res,
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				privilegedControl(),
+				failedControl("C-0017", "Immutable container filesystem",
+					failedRuleWithFix("spec.containers[0].securityContext.readOnlyRootFilesystem", "true")),
+			},
+		}}
+		h := newHandlerForResources(dir, unrelated, nil, false)
+		h.controls = newControlSelector([]string{"C-0057"}, nil)
+
+		rtf := h.PrepareResourcesToFix(context.Background())
+
+		assert.Empty(t, plannedPaths(rtf))
+		require.Len(t, h.UnfixedControls(), 1)
+		assert.Equal(t, "C-0057", h.UnfixedControls()[0].ControlID)
+	})
+
+	t.Run("a covering fix that writes a value the control did not expect is not applied", func(t *testing.T) {
+		mismatch := []resourcesresults.Result{{
+			ResourceID:  res.GetID(),
+			RawResource: res,
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				failedControl("C-0057", "Privileged container", resourcesresults.ResourceAssociatedRule{
+					Name:   "rule-expects-false",
+					Status: apis.StatusFailed,
+					Paths:  []armotypes.PosturePaths{{FailedPath: privileged + "=false"}},
+				}),
+				failedControl("C-0016", "Allow privilege escalation", failedRuleWithFix(privileged, "true")),
+			},
+		}}
+		h := newHandlerForResources(dir, mismatch, nil, false)
+		h.controls = newControlSelector([]string{"C-0057"}, nil)
+
+		rtf := h.PrepareResourcesToFix(context.Background())
+
+		assert.Empty(t, plannedPaths(rtf))
+		assert.Equal(t, 0, h.FixedControlsCount())
+	})
 }

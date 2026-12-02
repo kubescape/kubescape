@@ -45,6 +45,13 @@ func (cs controlSelector) selects(controlID string) bool {
 	return included
 }
 
+// skipped reports whether the control was named in the skip list. A skipped
+// control must stay out of the plan entirely, even as the fix of another one.
+func (cs controlSelector) skipped(controlID string) bool {
+	_, skipped := cs.skip[strings.ToLower(strings.TrimSpace(controlID))]
+	return skipped
+}
+
 func (cs controlSelector) active() bool {
 	return cs.include != nil || cs.skip != nil
 }
