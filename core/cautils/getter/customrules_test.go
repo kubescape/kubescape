@@ -545,6 +545,60 @@ spec:
 	})
 }
 
+func TestLoadCustomRules_CELRuleDirectories(t *testing.T) {
+	const policy = `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: no-host-ipc
+spec:
+  validations:
+    - expression: "!has(object.spec.hostIPC) || !object.spec.hostIPC"
+`
+	for _, tc := range []struct {
+		name      string
+		regoName  string
+		policy    string
+		wantError string
+	}{
+		{name: "CEL only", policy: policy},
+		{name: "mixed Rego and CEL", regoName: "approve-csr-v1", policy: policy},
+		{name: "duplicate name", regoName: "no-host-ipc", policy: policy, wantError: `custom rule "no-host-ipc" is defined twice`},
+		{name: "invalid policy", regoName: "approve-csr-v1", policy: "kind: Pod\n", wantError: "expected admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.regoName != "" {
+				writeRuleDir(t, dir, tc.regoName, rbacRuleMetadata)
+			}
+			ruleDir := filepath.Join(dir, "cel-rule")
+			inputDir := filepath.Join(ruleDir, "test", "flagged", "input")
+			require.NoError(t, os.MkdirAll(inputDir, 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(ruleDir, "policy.yaml"), []byte(tc.policy), 0o600))
+			// A fixture manifest must never be loaded as a policy.
+			require.NoError(t, os.WriteFile(filepath.Join(inputDir, "resource.yaml"), []byte("apiVersion: v1\nkind: Pod\n"), 0o600))
+
+			fw, err := LoadCustomRules(dir)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				assert.Nil(t, fw)
+				return
+			}
+			require.NoError(t, err)
+			languages := make(map[string]reporthandling.RuleLanguages)
+			for _, control := range fw.Controls {
+				require.Len(t, control.Rules, 1)
+				languages[control.ControlID] = control.Rules[0].RuleLanguage
+			}
+			want := map[string]reporthandling.RuleLanguages{"custom-no-host-ipc": reporthandling.CELLanguage}
+			if tc.regoName != "" {
+				want["custom-"+tc.regoName] = reporthandling.RegoLanguage
+			}
+			assert.Equal(t, want, languages)
+			assert.Len(t, fw.Controls, len(want))
+		})
+	}
+}
+
 func TestLoadCustomRules_DuplicateNameAcrossRegoAndYAMLIsRejected(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "duplicate-check.rego"), []byte(`package armo_builtins
