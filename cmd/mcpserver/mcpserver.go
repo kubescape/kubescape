@@ -937,7 +937,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 				return toolErr, nil
 			}
 		}
-		filters, toolErr := ksServer.parseLocalIaCFilters(arguments)
+		filters, toolErr := ksServer.parseManifestFilters(arguments)
 		if toolErr != nil {
 			return toolErr, nil
 		}
@@ -1557,6 +1557,9 @@ func createManifestScanningTool(ksServer *KubescapeMcpserver) {
 			mcp.Description("Framework to scan against (optional, defaults to nsa)"),
 		),
 		withOptionalControlIDsProperty("Control IDs to scan against: a comma-separated string (e.g. \"C-0012,C-0017\") or an array of strings (optional). Overrides framework when provided."),
+		mcp.WithString("custom_policy_yaml",
+			mcp.Description("Inline ValidatingAdmissionPolicy YAML content (single or '---'-separated multi-document bundle) to evaluate alongside the manifest in memory without requiring a file on disk (optional; cannot be combined with custom_rules)"),
+		),
 	}
 	opts = append(opts, iacScanFilterOptions()...)
 	manifestScanTool := mcp.NewTool("scan_manifest", opts...)

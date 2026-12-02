@@ -129,6 +129,15 @@ func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyI
 			policies = append(policies, *customFramework)
 		}
 	}
+	if scanInfo != nil && len(scanInfo.CustomRulesYAML) > 0 {
+		customFramework, err := getter.LoadCustomRulesFromVAPYAML(scanInfo.CustomRulesYAML)
+		if err != nil {
+			return opaSessionObj, err
+		}
+		if customFramework != nil {
+			policies = append(policies, *customFramework)
+		}
+	}
 
 	if scanInfo != nil && len(scanInfo.ExcludeControls) > 0 {
 		result, err := excludeControls(policies, scanInfo.ExcludeControls)
