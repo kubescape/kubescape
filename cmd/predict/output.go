@@ -117,6 +117,8 @@ func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose 
 		err = writeSARIF(w, result)
 	case "junit":
 		err = writeJUnit(w, result)
+	case "markdown":
+		err = writeMarkdown(w, result, verbose)
 	case "pretty-printer":
 		err = writePretty(w, result, verbose)
 	default:
@@ -266,6 +268,134 @@ func writeTable(w io.Writer, result pss.NamespaceResult, verbose bool) error {
 	}
 
 	return nil
+}
+
+// escapeMarkdownCell escapes characters that could break Markdown table cells or inject HTML.
+func escapeMarkdownCell(s string) string {
+	r := strings.NewReplacer(
+		`\`, `\\`,
+		`|`, `\|`,
+		`<`, `&lt;`,
+		`>`, `&gt;`,
+		"`", "\\`",
+		"\r\n", " ",
+		"\n", " ",
+		"\r", " ",
+	)
+	return r.Replace(s)
+}
+
+// writeMarkdown formats the prediction results as a GitHub-flavored Markdown report.
+func writeMarkdown(w io.Writer, result pss.NamespaceResult, verbose bool) error {
+	ew := &errorWriter{w: w}
+	ns := result.Namespace
+	if ns == "" {
+		ns = "(local files)"
+	}
+
+	effectiveLevel := result.CurrentEffectiveLevel.String()
+	if result.UnevaluatedWorkloads > 0 {
+		effectiveLevel += " (incomplete; see decode warnings)"
+	}
+
+	ew.println("# Kubescape PSS Prediction Report")
+	ew.println("")
+	ew.println("| Metric | Value |")
+	ew.println("|---|---|")
+	ew.printf("| Namespace | %s |\n", escapeMarkdownCell(ns))
+	ew.printf("| Target Level | %s |\n", escapeMarkdownCell(result.TargetLevel.String()))
+	ew.printf("| Current Effective Level | %s |\n", escapeMarkdownCell(effectiveLevel))
+	ew.printf("| Total Workloads | %d |\n", result.TotalWorkloads)
+	ew.printf("| Passing | %d |\n", result.PassingWorkloads)
+	ew.printf("| Failing | %d |\n", result.FailingWorkloads)
+	if result.UnevaluatedWorkloads > 0 {
+		ew.printf("| Unevaluated | %d |\n", result.UnevaluatedWorkloads)
+	}
+
+	if len(result.DecodeWarnings) > 0 {
+		ew.println("")
+		ew.println("## Decode Warnings")
+		ew.println("")
+		for _, warning := range result.DecodeWarnings {
+			ew.printf("- %s\n", escapeMarkdownCell(warning))
+		}
+	}
+
+	if result.TotalWorkloads == 0 && result.UnevaluatedWorkloads == 0 {
+		ew.println("")
+		ew.println("No workloads found.")
+		return ew.err
+	}
+
+	var shown []pss.WorkloadResult
+	for _, r := range result.Results {
+		if len(r.Violations) > 0 || verbose {
+			shown = append(shown, r)
+		}
+	}
+
+	if len(shown) == 0 {
+		ew.println("")
+		if result.UnevaluatedWorkloads > 0 {
+			if result.PassingWorkloads > 0 {
+				ew.printf("Evaluation incomplete: %d evaluated workload(s) pass at **%s**, but %d workload(s) could not be evaluated.\n",
+					result.PassingWorkloads, escapeMarkdownCell(result.TargetLevel.String()), result.UnevaluatedWorkloads)
+			} else {
+				ew.printf("Evaluation incomplete: %d workload(s) could not be evaluated; no workloads passed.\n",
+					result.UnevaluatedWorkloads)
+			}
+			return ew.err
+		}
+		ew.printf("All %d workload(s) pass at **%s**.\n", result.PassingWorkloads, escapeMarkdownCell(result.TargetLevel.String()))
+		return ew.err
+	}
+
+	ew.println("")
+	ew.println("## Workloads")
+	ew.println("")
+	ew.println("| Namespace | Workload | Status | Passes At | Violations |")
+	ew.println("|---|---|---|---|---:|")
+	for _, r := range shown {
+		status := "PASS"
+		if len(r.Violations) > 0 {
+			status = "FAIL"
+		}
+		ew.printf("| %s | %s/%s | %s | %s | %d |\n",
+			escapeMarkdownCell(resultWorkloadNamespace(result, r)),
+			escapeMarkdownCell(r.Kind),
+			escapeMarkdownCell(r.Name),
+			status,
+			escapeMarkdownCell(r.PassesAt.String()),
+			len(r.Violations),
+		)
+	}
+
+	failing := result.FailingResults()
+	if len(failing) > 0 {
+		ew.println("")
+		ew.println("## Violation Details")
+		ew.println("")
+		ew.println("| Workload | Check | Container | Level | Description |")
+		ew.println("|---|---|---|---|---|")
+		for _, r := range failing {
+			workloadName := resultWorkloadIdentity(result, r)
+			for _, v := range r.Violations {
+				container := v.Container
+				if container == "" {
+					container = "-"
+				}
+				ew.printf("| %s | %s | %s | %s | %s |\n",
+					escapeMarkdownCell(workloadName),
+					escapeMarkdownCell(v.Check),
+					escapeMarkdownCell(container),
+					escapeMarkdownCell(v.Level.String()),
+					escapeMarkdownCell(v.Description),
+				)
+			}
+		}
+	}
+
+	return ew.err
 }
 
 // --- Pretty printer ---
