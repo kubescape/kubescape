@@ -1133,6 +1133,30 @@ func TestGetResourcesFromPathReportsUnreadableFolderInKustomizeInput(t *testing.
 	assert.Contains(t, skips[0].Reason, cautils.ErrUnreadableDirectory.Error())
 }
 
+func TestGetResourcesFromPath_KustomizeFolderReportsWorkspaceEscapingFile(t *testing.T) {
+	workspace := t.TempDir()
+	kustomizeDir := filepath.Join(workspace, "app")
+	require.NoError(t, os.MkdirAll(kustomizeDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(kustomizeDir, "kustomization.yaml"), []byte("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - pod.yaml\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(kustomizeDir, "pod.yaml"), []byte(singlePodManifest), 0o600))
+
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.yaml")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("apiVersion: v1\nmetadata: [unterminated\n"), 0o600))
+	escapingLink := filepath.Join(kustomizeDir, "escape.yaml")
+	if err := os.Symlink(outsideFile, escapingLink); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), kustomizeDir, cautils.HelmValueOptions{}, nil, workspace)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	require.Len(t, skips, 1)
+	assert.Equal(t, escapingLink, skips[0].Path)
+	assert.Equal(t, "file or symlink target escapes workspace root", skips[0].Reason)
+}
+
 func TestGetResourcesFromPathLoadsTerraformOnlyDirectory(t *testing.T) {
 	dir := t.TempDir()
 	path := writeTerraformFixture(t, dir, terraformPodFixture)

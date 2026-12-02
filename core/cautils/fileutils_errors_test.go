@@ -218,6 +218,48 @@ func TestLoadResourcesFromFilesReportsUnreadableFolderInKustomizeInput(t *testin
 	assertUnreadableDirectorySkip(t, skips, unreadable)
 }
 
+func TestNotInBuildSkips_ReportsUnreadableSubfolderOnce(t *testing.T) {
+	dir := t.TempDir()
+	kustomization := writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - pod.yaml\n")
+	pod := writeManifestFixture(t, dir, "pod.yaml", validPodManifest)
+	unreadable := filepath.Join(dir, "cache")
+	makeUnreadableDir(t, unreadable)
+
+	result := KustomizeRenderResult{
+		OriginFiles:        map[string]string{"pod": pod},
+		ownedSourcePathSet: newDirSet(pathAliasesForPaths([]string{kustomization, pod})),
+	}
+
+	skips := result.NotInBuildSkips(dir, nil, nil)
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestNotInBuildSkips_ReportsWorkspaceEscapingSymlinkWithoutReading(t *testing.T) {
+	workspace := resolvedTempDir(t)
+	kustomizeDir := filepath.Join(workspace, "app")
+	require.NoError(t, os.MkdirAll(kustomizeDir, 0o755))
+	kustomization := writeManifestFixture(t, kustomizeDir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - pod.yaml\n")
+	pod := writeManifestFixture(t, kustomizeDir, "pod.yaml", validPodManifest)
+
+	outside := resolvedTempDir(t)
+	// Invalid YAML ensures any read attempt would surface as a parse error instead.
+	outsideFile := writeManifestFixture(t, outside, "secret.yaml", "apiVersion: v1\nmetadata: [unterminated\n")
+	escapingLink := filepath.Join(kustomizeDir, "escape.yaml")
+	if err := os.Symlink(outsideFile, escapingLink); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	result := KustomizeRenderResult{
+		OriginFiles:        map[string]string{"pod": pod},
+		ownedSourcePathSet: newDirSet(pathAliasesForPaths([]string{kustomization, pod})),
+	}
+
+	skips := result.NotInBuildSkips(kustomizeDir, nil, nil, workspace)
+	require.Len(t, skips, 1)
+	assert.Equal(t, escapingLink, skips[0].Path)
+	assert.Equal(t, "file or symlink target escapes workspace root", skips[0].Reason)
+}
+
 func TestLoadResourcesFromFilesReportsUnreadableKustomizeRoot(t *testing.T) {
 	dir := t.TempDir()
 	kustomization := writeManifestFixture(t, dir, "kustomization.yaml", "resources: []\n")

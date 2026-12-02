@@ -657,6 +657,7 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	sourceToWorkloads, fileSkips, filesErr := cautils.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, workspaceDir)
 	allSkips = append(allSkips, fileSkips...)
 	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, workspaceDir)...)
+	allSkips = cautils.DeduplicateSkippedManifests(allSkips)
 	if filesErr != nil && !errors.Is(filesErr, cautils.ErrNoManifestFiles) {
 		if !errors.Is(filesErr, cautils.ErrManifestsNotLoaded) {
 			return "", nil, nil, allSkips, filesErr
