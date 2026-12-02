@@ -98,6 +98,8 @@ type scanRequest struct {
 	limit                 int
 	honorInlineExceptions bool
 	exceptionsPath        string
+	customRules           string
+	customPolicyYAML      string
 }
 
 func runControlScan(ctx context.Context, ksServer *KubescapeMcpserver, namespace string, controlIDs []string, label string, filters ...scanFilterArgs) ([]byte, error) {
@@ -381,6 +383,8 @@ func buildScanInfo(req scanRequest) *cautils.ScanInfo {
 		LabelSelector:      req.labelSelector,
 		ExcludeControls:    req.excludeControls,
 		UseExceptions:      req.exceptionsPath,
+		CustomRules:        req.customRules,
+		CustomRulesYAML:    []byte(req.customPolicyYAML),
 	}
 	scanInfo.HonorInlineExceptions.SetBool(req.honorInlineExceptions)
 	return scanInfo

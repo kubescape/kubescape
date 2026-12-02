@@ -744,3 +744,42 @@ spec:
 	assert.Contains(t, err.Error(), "same-name")
 	assert.Contains(t, err.Error(), "defined twice")
 }
+
+func TestLoadCustomRulesFromVAPYAML(t *testing.T) {
+	yamlBundle := `# @baseScore 9
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: require-app-label
+spec:
+  validations:
+    - expression: "has(object.metadata.labels) && 'app' in object.metadata.labels"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-host-ipc
+spec:
+  validations:
+    - expression: "!has(object.spec.hostIPC) || !object.spec.hostIPC"
+`
+
+	fw, err := LoadCustomRulesFromVAPYAML([]byte(yamlBundle))
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	assert.Equal(t, "custom-rules", fw.Name)
+	require.Len(t, fw.Controls, 2)
+	assert.Equal(t, "custom-require-app-label", fw.Controls[0].ControlID)
+	assert.Equal(t, float32(9.0), fw.Controls[0].BaseScore)
+	assert.Equal(t, reporthandling.CELLanguage, fw.Controls[0].Rules[0].RuleLanguage)
+	assert.Equal(t, "custom-disallow-host-ipc", fw.Controls[1].ControlID)
+	assert.Equal(t, float32(5.0), fw.Controls[1].BaseScore)
+
+	t.Run("rejects empty or invalid YAML", func(t *testing.T) {
+		_, err := LoadCustomRulesFromVAPYAML([]byte("   \n"))
+		require.Error(t, err)
+
+		_, err = LoadCustomRulesFromVAPYAML([]byte("kind: Pod\napiVersion: v1\nmetadata:\n  name: x\n"))
+		require.Error(t, err)
+	})
+}

@@ -273,9 +273,27 @@ func controlsFromYAMLFile(file string) ([]reporthandling.Control, error) {
 		return nil, fmt.Errorf("read custom rule %q: %w", file, err)
 	}
 
+	return controlsFromYAMLBytes(file, raw)
+}
+
+// LoadCustomRulesFromVAPYAML parses inline ValidatingAdmissionPolicy YAML
+// (a single document or a "---"-separated bundle) into a synthetic framework
+// without reading from disk.
+func LoadCustomRulesFromVAPYAML(raw []byte) (*reporthandling.Framework, error) {
+	controls, err := controlsFromYAMLBytes("inline", raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectDuplicateControls(controls); err != nil {
+		return nil, err
+	}
+	return customFramework(controls), nil
+}
+
+func controlsFromYAMLBytes(sourceName string, raw []byte) ([]reporthandling.Control, error) {
 	documents, err := cel.ParseVAPDocuments(raw)
 	if err != nil {
-		return nil, fmt.Errorf("custom rule %q: %w", file, err)
+		return nil, fmt.Errorf("custom rule %q: %w", sourceName, err)
 	}
 
 	controls := make([]reporthandling.Control, 0, len(documents))
@@ -285,15 +303,15 @@ func controlsFromYAMLFile(file string) ([]reporthandling.Control, error) {
 		baseScore, err := baseScoreFromRego(string(document.Raw))
 		if err != nil {
 			if len(documents) > 1 {
-				return nil, fmt.Errorf("custom rule %q, document %d: %w", file, i+1, err)
+				return nil, fmt.Errorf("custom rule %q, document %d: %w", sourceName, i+1, err)
 			}
-			return nil, fmt.Errorf("custom rule %q: %w", file, err)
+			return nil, fmt.Errorf("custom rule %q: %w", sourceName, err)
 		}
 		var metadata metav1.PartialObjectMetadata
 		if err := yaml.Unmarshal(document.Raw, &metadata); err != nil {
-			return nil, fmt.Errorf("custom rule %q, document %d: %w", file, i+1, err)
+			return nil, fmt.Errorf("custom rule %q, document %d: %w", sourceName, i+1, err)
 		}
-		controls = append(controls, controlFromVAP(file, document, baseScore, metadata.Annotations))
+		controls = append(controls, controlFromVAP(sourceName, document, baseScore, metadata.Annotations))
 	}
 	return controls, nil
 }
