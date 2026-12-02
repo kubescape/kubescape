@@ -3,6 +3,7 @@ package cautils
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"unicode/utf8"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"golang.org/x/text/encoding/unicode"
@@ -270,15 +270,41 @@ func decodeUTF16(content []byte) ([]byte, error) {
 	if len(content)%2 != 0 {
 		return nil, errors.New("invalid UTF-16 input: truncated code unit")
 	}
+	// The decoder substitutes U+FFFD for unpaired surrogates instead of failing,
+	// so they are checked on the code units. Checking the decoded text for U+FFFD
+	// would also reject a file that holds the character itself.
+	if !utf16SurrogatesPaired(content) {
+		return nil, errors.New("invalid UTF-16 input: undecodable code unit")
+	}
 	decoded, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder(), content)
 	if err != nil {
 		return nil, fmt.Errorf("invalid UTF-16 input: %w", err)
 	}
-	// The decoder substitutes U+FFFD for unpaired surrogates instead of failing.
-	if bytes.ContainsRune(decoded, utf8.RuneError) {
-		return nil, errors.New("invalid UTF-16 input: undecodable code unit")
-	}
 	return decoded, nil
+}
+
+// utf16SurrogatesPaired reports whether every surrogate in a BOM-prefixed
+// UTF-16 document is part of a high-low pair.
+func utf16SurrogatesPaired(content []byte) bool {
+	var order binary.ByteOrder = binary.LittleEndian
+	if bytes.HasPrefix(content, []byte("\xfe\xff")) {
+		order = binary.BigEndian
+	}
+	for i := 0; i+1 < len(content); i += 2 {
+		switch unit := order.Uint16(content[i:]); {
+		case unit >= 0xd800 && unit <= 0xdbff:
+			if i+3 >= len(content) {
+				return false
+			}
+			if next := order.Uint16(content[i+2:]); next < 0xdc00 || next > 0xdfff {
+				return false
+			}
+			i += 2
+		case unit >= 0xdc00 && unit <= 0xdfff:
+			return false
+		}
+	}
+	return true
 }
 
 // Excluded reports whether path is kept out of the scan. Paths outside the filter root
