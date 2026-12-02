@@ -2,6 +2,7 @@ package reportcrypto_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -288,4 +289,68 @@ func TestEncryptedReportRoundTripWithoutRawResources(t *testing.T) {
 	assert.Equal(t, relatedID, related[0])
 	labels := report["resourceLabels"].(map[string]any)
 	assert.Equal(t, "payments", labels[originalID].(map[string]any)["team"])
+}
+
+func TestEncryptedClusterReportRoundTrip(t *testing.T) {
+	const (
+		masterKey  = "01234567890123456789012345678901"
+		rawContext = "arn:aws:eks:us-east-1:123456789012:cluster/payments-prod"
+	)
+
+	session := cautils.NewOPASessionObjMock()
+	session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Cluster
+	session.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{
+		ContextName: rawContext,
+	}
+	session.Report.Metadata = *session.Metadata
+
+	handler := &resultshandling.ResultsHandler{ScanData: session}
+	dek, err := reportcrypto.GenerateDEK()
+	require.NoError(t, err)
+	require.NoError(t, anonymizer.ApplyEncrypted(handler, dek, []byte(masterKey)))
+
+	encryptedJSON, err := handler.ToJson()
+	require.NoError(t, err)
+	var encryptedReport map[string]any
+	require.NoError(t, json.Unmarshal(encryptedJSON, &encryptedReport))
+
+	encryptedClusterName, _ := encryptedReport["clusterName"].(string)
+	assert.True(t, strings.HasPrefix(encryptedClusterName, "ENC[AES256_GCM,"), "clusterName should keep the encryption envelope, got %q", encryptedClusterName)
+	assert.NotContains(t, string(encryptedJSON), "payments-prod")
+	assert.NotContains(t, string(encryptedJSON), "123456789012")
+
+	decryptedJSON, err := reportcrypto.DecryptReport(encryptedJSON, []byte(masterKey))
+	require.NoError(t, err)
+	var report map[string]any
+	require.NoError(t, json.Unmarshal(decryptedJSON, &report))
+
+	assert.Equal(t, cautils.AdoptClusterName(rawContext), report["clusterName"])
+	target := report["metadata"].(map[string]any)["targetMetadata"].(map[string]any)
+	clusterCtx := target["clusterContextMetadata"].(map[string]any)
+	assert.Equal(t, rawContext, clusterCtx["contextName"])
+}
+
+func TestDecryptReportRejectsCorruptedClusterName(t *testing.T) {
+	const masterKey = "01234567890123456789012345678901"
+
+	session := cautils.NewOPASessionObjMock()
+	session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Cluster
+	session.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{
+		ContextName: "gke_prod_us-central1_payments",
+	}
+	handler := &resultshandling.ResultsHandler{ScanData: session}
+	dek, err := reportcrypto.GenerateDEK()
+	require.NoError(t, err)
+	require.NoError(t, anonymizer.ApplyEncrypted(handler, dek, []byte(masterKey)))
+
+	encryptedJSON, err := handler.ToJson()
+	require.NoError(t, err)
+	var report map[string]any
+	require.NoError(t, json.Unmarshal(encryptedJSON, &report))
+	report["clusterName"] = "ENC[AES256_GCM,invalid]"
+	tampered, err := json.Marshal(report)
+	require.NoError(t, err)
+
+	_, err = reportcrypto.DecryptReport(tampered, []byte(masterKey))
+	require.ErrorContains(t, err, "failed to decrypt clusterName")
 }

@@ -78,3 +78,23 @@ func TestScanContextName_ClusterScan(t *testing.T) {
 		assert.Equal(t, "ambient", scanContextName(session))
 	})
 }
+
+func TestClusterName_PreservesEncryptedEnvelope(t *testing.T) {
+	const encrypted = "ENC[AES256_GCM,bm9uY2U=,Y2lwaGVydGV4dA==]"
+
+	session := cautils.NewOPASessionObjMock()
+	session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Cluster
+	session.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{
+		ContextName: encrypted,
+	}
+
+	var output bytes.Buffer
+	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	var doc PostureReportWithSeverity
+	require.NoError(t, json.Unmarshal(output.Bytes(), &doc))
+	assert.Equal(t, encrypted, doc.ClusterName)
+
+	report := FinalizeResults(session)
+	require.NotNil(t, report)
+	assert.Equal(t, encrypted, report.ClusterName)
+}

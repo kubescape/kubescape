@@ -393,7 +393,11 @@ func FinalizeResults(data *cautils.OPASessionObj) *reporthandlingv2.PostureRepor
 		data.Report.ReportGenerationTime = time.Now().UTC()
 	}
 	if data.Report.ClusterName == "" {
-		data.Report.ClusterName = cautils.AdoptClusterName(scanContextName(data))
+		name := scanContextName(data)
+		if !strings.HasPrefix(name, "ENC[AES256_GCM,") {
+			name = cautils.AdoptClusterName(name)
+		}
+		data.Report.ClusterName = name
 	}
 	if data.Report.ReportID == "" {
 		data.Report.ReportID = data.SessionID
