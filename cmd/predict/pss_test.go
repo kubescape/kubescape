@@ -3,11 +3,13 @@ package predict
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -669,4 +671,58 @@ spec:
 	data, err := os.ReadFile(outputPath)
 	require.NoError(t, err)
 	assert.Contains(t, string(data), `"test-pod"`)
+}
+
+func TestGetPredictCmd_FlagCompletions(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		expected []string
+		excluded []string
+	}{
+		{
+			name:     "format lists pss formats",
+			args:     []string{"__complete", "predict", "pss", "--format", ""},
+			expected: []string{"pretty-printer", "json", "table", "sarif", "junit"},
+			excluded: []string{"html", "pdf"},
+		},
+		{
+			name:     "format prefix j matches json and junit",
+			args:     []string{"__complete", "predict", "pss", "--format", "j"},
+			expected: []string{"json", "junit"},
+			excluded: []string{"sarif", "table"},
+		},
+		{
+			name:     "level lists PSS levels",
+			args:     []string{"__complete", "predict", "pss", "--level", ""},
+			expected: []string{"Privileged", "Baseline", "Restricted"},
+		},
+		{
+			name:     "level preserves lowercase prefix",
+			args:     []string{"__complete", "predict", "pss", "--level", "r"},
+			expected: []string{"restricted"},
+			excluded: []string{"Privileged", "Baseline"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := &cobra.Command{Use: "kubescape"}
+			root.AddCommand(GetPredictCmd())
+
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(io.Discard)
+			root.SetArgs(tt.args)
+			require.NoError(t, root.Execute())
+
+			lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+			for _, exp := range tt.expected {
+				assert.Contains(t, lines, exp)
+			}
+			for _, exc := range tt.excluded {
+				assert.NotContains(t, lines, exc)
+			}
+		})
+	}
 }

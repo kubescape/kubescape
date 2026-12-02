@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/spf13/cobra"
@@ -104,7 +105,26 @@ this namespace?" — without touching the cluster's admission configuration.`,
 	pssCmd.Flags().StringVarP(&flags.output, "output", "o", "", "Output file path (default: stdout)")
 	pssCmd.Flags().BoolVarP(&flags.verbose, "verbose", "v", false, "Show passing workloads in addition to failing ones")
 
+	registerPSSFlagCompletions(pssCmd)
+
 	return pssCmd
+}
+
+func registerPSSFlagCompletions(cmd *cobra.Command) {
+	completions := map[string][]string{
+		"format": pssFormats,
+		"level": {
+			pss.Privileged.String(),
+			pss.Baseline.String(),
+			pss.Restricted.String(),
+		},
+	}
+
+	for flagName, values := range completions {
+		if err := cmd.RegisterFlagCompletionFunc(flagName, shared.CompleteValues(values)); err != nil {
+			panic(err)
+		}
+	}
 }
 
 // pssFormats lists supported output formats for the predict pss command.

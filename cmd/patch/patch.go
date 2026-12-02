@@ -119,7 +119,23 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 	patchCmd.PersistentFlags().BoolVarP(&useDefaultMatchers, "use-default-matchers", "", true, "Use default matchers (true) or CPE matchers (false) for image scanning")
 	patchCmd.PersistentFlags().StringVar(&scanInfo.ListingURL, "grype-db-url", "", "Grype vulnerability database URL")
 
+	registerPatchFlagCompletions(patchCmd)
+
 	return patchCmd
+}
+
+func registerPatchFlagCompletions(cmd *cobra.Command) {
+	completions := map[string][]string{
+		"format":             shared.ImageScanFormats,
+		"severity-threshold": shared.SeverityLevels,
+		"output-mode":        {"docker", "image", "oci", "local"},
+	}
+
+	for flagName, values := range completions {
+		if err := cmd.RegisterFlagCompletionFunc(flagName, shared.CompleteValues(values)); err != nil {
+			panic(err)
+		}
+	}
 }
 
 // applyRegistryCredentialsFromEnv fills the registry credentials from
