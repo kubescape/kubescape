@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -307,19 +306,17 @@ func buildSourcePathMap(r *scanReport) map[string]string {
 }
 
 func normalizeRepoRelativePath(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "\\") {
-		return "", false
-	}
-	if len(trimmed) >= 2 && trimmed[1] == ':' && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) {
-		return "", false
-	}
-	// Convert backslashes unconditionally so Windows-generated scan reports emit
-	// forward-slash repository paths on non-Windows diff runners as well.
-	slash := strings.ReplaceAll(filepath.ToSlash(trimmed), "\\", "/")
+	// Normalize Windows separators on every platform without trimming filenames.
+	slash := strings.ReplaceAll(raw, "\\", "/")
 	cleaned := path.Clean(slash)
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+	if strings.TrimSpace(cleaned) == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
 		return "", false
+	}
+	// Cleaning can remove or expose a drive prefix.
+	for _, candidate := range []string{slash, cleaned} {
+		if len(candidate) >= 2 && candidate[1] == ':' && ((candidate[0] >= 'a' && candidate[0] <= 'z') || (candidate[0] >= 'A' && candidate[0] <= 'Z')) {
+			return "", false
+		}
 	}
 	return cleaned, true
 }

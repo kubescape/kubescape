@@ -295,6 +295,10 @@ func TestPrintSARIF_UsesManifestPath(t *testing.T) {
 		{name: "URI punctuation", sourcePath: "deploy/50% café #1?.yaml", want: "deploy/50%25%20caf%C3%A9%20%231%3F.yaml"},
 		{name: "colon in first segment", sourcePath: "demo:app.yaml", want: "./demo:app.yaml"},
 		{name: "missing path", want: resourceID},
+		{name: "blank path", sourcePath: "./ ", want: resourceID},
+		{name: "absolute slash path", sourcePath: "/deploy/demo.yaml", want: resourceID},
+		{name: "drive exposed by cleaning", sourcePath: "./C:/deploy/demo.yaml", want: resourceID},
+		{name: "drive removed by cleaning", sourcePath: "C:/../demo.yaml", want: resourceID},
 		{name: "absolute path", sourcePath: `C:\deploy\demo.yaml`, want: resourceID},
 		{name: "path outside repository", sourcePath: "../demo.yaml", want: resourceID},
 	}
@@ -313,6 +317,45 @@ func TestPrintSARIF_UsesManifestPath(t *testing.T) {
 			require.Len(t, result.Locations, 1)
 			assert.Equal(t, tt.want, result.Locations[0].PhysicalLocation.ArtifactLocation.URI)
 			assert.Equal(t, resourceID, result.Properties["resourceID"])
+		})
+	}
+}
+
+func TestPrintSARIF_PreservesSourcePathWhitespaceFromReport(t *testing.T) {
+	const resourceID = "v1/default/Pod/demo"
+	for _, tt := range []struct {
+		name    string
+		rawPath string
+		path    string
+		uri     string
+	}{
+		{name: "leading space", rawPath: "./ demo.yaml", path: " demo.yaml", uri: "%20demo.yaml"},
+		{name: "trailing space", rawPath: "./demo.yaml ", path: "demo.yaml ", uri: "demo.yaml%20"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			base := makeReport(makeResult(resourceID, makeControl("C-0017", "Immutable rootfs", "passed")))
+			head := makeReport(makeResult(resourceID, makeControl("C-0017", "Immutable rootfs", "failed")))
+			head.Resources = []resourceEntry{{ResourceID: resourceID, Source: &resourceSourceInfo{RelativePath: tt.rawPath}}}
+
+			cs, err := ComputeFromJSON(marshalReport(t, base), marshalReport(t, head), Options{})
+			require.NoError(t, err)
+			require.Len(t, cs.New, 1)
+			assert.Equal(t, tt.path, cs.New[0].SourcePath)
+
+			var output bytes.Buffer
+			require.NoError(t, PrintSARIF(&output, cs, ""))
+			report := decodeJSON[diffSARIFReport](t, output.Bytes())
+			require.Len(t, report.Runs, 1)
+			require.Len(t, report.Runs[0].Results, 1)
+			locations := report.Runs[0].Results[0].Locations
+			require.Len(t, locations, 1)
+			assert.Equal(t, tt.uri, locations[0].PhysicalLocation.ArtifactLocation.URI)
+
+			output.Reset()
+			require.NoError(t, PrintGitLabCodeQuality(&output, cs, ""))
+			issues := decodeJSON[[]diffCodeQualityIssue](t, output.Bytes())
+			require.Len(t, issues, 1)
+			assert.Equal(t, tt.path, issues[0].Location.Path)
 		})
 	}
 }
