@@ -283,6 +283,40 @@ func TestPrintSARIF_WritesCodeScanningReport(t *testing.T) {
 	assert.NotEmpty(t, first.Fingerprints["kubescapeDiffFingerprint"])
 }
 
+func TestPrintSARIF_UsesManifestPath(t *testing.T) {
+	const resourceID = "path=3214788757/api=/v1/default/Pod/demo.api"
+	tests := []struct {
+		name       string
+		sourcePath string
+		want       string
+	}{
+		{name: "local manifest", sourcePath: "deploy/demo.yaml", want: "deploy/demo.yaml"},
+		{name: "windows separators", sourcePath: `deploy\demo.yaml`, want: "deploy/demo.yaml"},
+		{name: "URI punctuation", sourcePath: "deploy/50% café #1?.yaml", want: "deploy/50%25%20caf%C3%A9%20%231%3F.yaml"},
+		{name: "colon in first segment", sourcePath: "demo:app.yaml", want: "./demo:app.yaml"},
+		{name: "missing path", want: resourceID},
+		{name: "absolute path", sourcePath: `C:\deploy\demo.yaml`, want: resourceID},
+		{name: "path outside repository", sourcePath: "../demo.yaml", want: resourceID},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			change := ciChange("C-0017", resourceID, "High")
+			change.SourcePath = tt.sourcePath
+
+			var output bytes.Buffer
+			require.NoError(t, PrintSARIF(&output, &ChangeSet{New: []ControlChange{change}}, ""))
+
+			report := decodeJSON[diffSARIFReport](t, output.Bytes())
+			require.Len(t, report.Runs, 1)
+			require.Len(t, report.Runs[0].Results, 1)
+			result := report.Runs[0].Results[0]
+			require.Len(t, result.Locations, 1)
+			assert.Equal(t, tt.want, result.Locations[0].PhysicalLocation.ArtifactLocation.URI)
+			assert.Equal(t, resourceID, result.Properties["resourceID"])
+		})
+	}
+}
+
 func TestPrintSARIF_DeduplicatesRulesByControlID(t *testing.T) {
 	first := ciChange("C-DUP", "apps/v1/default/Deployment/a", "High")
 	second := ciChange("C-DUP", "apps/v1/default/Deployment/b", "Medium")
