@@ -1,6 +1,8 @@
 package scan
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +11,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/mocks"
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
@@ -182,4 +185,41 @@ func TestGetFrameworkCmd_NilKubescape(t *testing.T) {
 	require.NotNil(t, cmd)
 	err := cmd.RunE(cmd, []string{"nsa"})
 	require.EqualError(t, err, "uninitialized kubescape interface")
+}
+
+type frameworkSelectionKubescape struct {
+	mocks.MockIKubescape
+	scanAll  bool
+	policies []cautils.PolicyIdentifier
+}
+
+var errFrameworkSelectionCaptured = errors.New("selection captured")
+
+func (m *frameworkSelectionKubescape) Context() context.Context {
+	return context.Background()
+}
+
+func (m *frameworkSelectionKubescape) ScanContext(_ context.Context, scanInfo *cautils.ScanInfo, policies []cautils.PolicyIdentifier) (*resultshandling.ResultsHandler, error) {
+	m.scanAll = scanInfo.ScanAll
+	m.policies = policies
+	return nil, errFrameworkSelectionCaptured
+}
+
+func TestGetFrameworkCmd_AllKeywordIgnoresCase(t *testing.T) {
+	for _, arg := range []string{"all", "ALL", "All", "nsa, aLL"} {
+		t.Run(arg, func(t *testing.T) {
+			ks := &frameworkSelectionKubescape{}
+			cmd := getFrameworkCmd(ks, &cautils.ScanInfo{})
+
+			err := cmd.RunE(cmd, []string{arg})
+
+			require.ErrorIs(t, err, errFrameworkSelectionCaptured)
+			assert.True(t, ks.scanAll)
+			identifiers := make([]string, 0, len(ks.policies))
+			for _, policy := range ks.policies {
+				identifiers = append(identifiers, policy.Identifier)
+			}
+			assert.Equal(t, getter.NativeFrameworks, identifiers)
+		})
+	}
 }

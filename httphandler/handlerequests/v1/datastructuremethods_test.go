@@ -272,6 +272,17 @@ func TestSetTargetInScanInfo(t *testing.T) {
 		assert.Equal(t, 0, len(policyIdentifiers))
 	}
 	{
+		req := &utilsmetav1.PostScanRequest{
+			TargetType:  apisv1.KindFramework,
+			TargetNames: []string{"ALL", "security"},
+		}
+		scanInfo := &cautils.ScanInfo{}
+		policyIdentifiers := setTargetInScanInfo(req, scanInfo)
+		assert.True(t, scanInfo.FrameworkScan)
+		assert.True(t, scanInfo.ScanAll)
+		assert.Equal(t, 1, len(policyIdentifiers))
+	}
+	{
 		req := &utilsmetav1.PostScanRequest{}
 		scanInfo := &cautils.ScanInfo{}
 		policyIdentifiers := setTargetInScanInfo(req, scanInfo)

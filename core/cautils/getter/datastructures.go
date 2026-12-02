@@ -1,7 +1,15 @@
 package getter
 
+import "strings"
+
 // NativeFrameworks identifies all pre-built, native frameworks.
 var NativeFrameworks = []string{"allcontrols", "nsa", "mitre"}
+
+// IsAllFrameworks reports whether name is the "all" keyword that selects every
+// framework. Case is ignored, as it is when framework names are matched.
+func IsAllFrameworks(name string) bool {
+	return strings.EqualFold(name, "all")
+}
 
 // SecurityViewFrameworks identifies the frameworks the default security view of
 // `kubescape scan` evaluates on top of NativeFrameworks: workloadscan for a path
