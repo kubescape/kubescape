@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/rest"
 )
 
 func TestCreateKsObjectConnectionReturnsKubeconfigErrors(t *testing.T) {
@@ -262,5 +263,94 @@ func TestCreateKsObjectConnectionRejectsUnknownContext(t *testing.T) {
 
 		require.Nil(t, got)
 		require.ErrorContains(t, err, "no-such-context")
+	})
+}
+
+// runningInCluster makes restConfig see a working in-cluster configuration.
+func runningInCluster(t *testing.T) {
+	t.Helper()
+	orig := inClusterConfig
+	t.Cleanup(func() { inClusterConfig = orig })
+	inClusterConfig = func() (*rest.Config, error) {
+		return &rest.Config{Host: "https://in-cluster.example:443"}, nil
+	}
+}
+
+// TestCreateKsObjectConnectionInCluster covers which configuration wins when
+// the in-cluster one is available: an explicit KUBECONFIG and a selected
+// context are never silently replaced by the pod's own cluster, while a pod
+// without a kubeconfig keeps using the in-cluster configuration.
+func TestCreateKsObjectConnectionInCluster(t *testing.T) {
+	writeHomeKubeconfig := func(t *testing.T, content string) {
+		t.Helper()
+		home := t.TempDir()
+		if content != "" {
+			require.NoError(t, os.MkdirAll(filepath.Join(home, ".kube"), 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(home, ".kube", "config"), []byte(content), 0600))
+		}
+		t.Setenv("KUBECONFIG", "")
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+	}
+
+	t.Run("KUBECONFIG list whose files are all missing is an error", func(t *testing.T) {
+		runningInCluster(t)
+		dir := t.TempDir()
+		t.Setenv("KUBECONFIG", strings.Join([]string{filepath.Join(dir, "a"), filepath.Join(dir, "b")}, string(os.PathListSeparator)))
+
+		got, err := CreateKsObjectConnection("default", time.Second, "")
+
+		require.Nil(t, got)
+		require.Error(t, err)
+	})
+
+	t.Run("missing single KUBECONFIG file is an error", func(t *testing.T) {
+		runningInCluster(t)
+		t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing-config"))
+
+		got, err := CreateKsObjectConnection("default", time.Second, "")
+
+		require.Nil(t, got)
+		require.ErrorContains(t, err, "missing-config")
+	})
+
+	t.Run("unknown context in the home kubeconfig is an error", func(t *testing.T) {
+		runningInCluster(t)
+		writeHomeKubeconfig(t, twoClusterKubeconfig)
+
+		got, err := CreateKsObjectConnection("default", time.Second, "no-such-context")
+
+		require.Nil(t, got)
+		require.ErrorContains(t, err, "no-such-context")
+	})
+
+	t.Run("no kubeconfig uses the in-cluster configuration", func(t *testing.T) {
+		runningInCluster(t)
+		writeHomeKubeconfig(t, "")
+
+		got, err := CreateKsObjectConnection("default", time.Second, "")
+
+		require.NoError(t, err)
+		require.Equal(t, "in-cluster.example:443", got.RESTClient().Get().URL().Host)
+	})
+
+	t.Run("no kubeconfig uses the in-cluster configuration with a context selected", func(t *testing.T) {
+		runningInCluster(t)
+		writeHomeKubeconfig(t, "")
+
+		got, err := CreateKsObjectConnection("default", time.Second, "ctx-b")
+
+		require.NoError(t, err)
+		require.Equal(t, "in-cluster.example:443", got.RESTClient().Get().URL().Host)
+	})
+
+	t.Run("unusable home kubeconfig without a context uses the in-cluster configuration", func(t *testing.T) {
+		runningInCluster(t)
+		writeHomeKubeconfig(t, "bad: [")
+
+		got, err := CreateKsObjectConnection("default", time.Second, "")
+
+		require.NoError(t, err)
+		require.Equal(t, "in-cluster.example:443", got.RESTClient().Get().URL().Host)
 	})
 }

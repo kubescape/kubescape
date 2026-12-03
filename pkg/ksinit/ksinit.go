@@ -8,6 +8,7 @@ import (
 	spdxv1beta1 "github.com/kubescape/storage/pkg/generated/clientset/versioned/typed/softwarecomposition/v1beta1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
 // CreateKsObjectConnection initializes a KS object connection, shared by mcpserver and httphandler.
@@ -29,6 +30,9 @@ func CreateKsObjectConnection(namespace string, maxElapsedTime time.Duration, ku
 	return spdxv1beta1.NewForConfig(cfg)
 }
 
+// inClusterConfig is rest.InClusterConfig; tests replace it to run as if in a pod.
+var inClusterConfig = rest.InClusterConfig
+
 // restConfig resolves the cluster the storage client talks to the way kubectl
 // and the scanner's own clients do, so storage reads always come from the same
 // cluster as the scans next to them:
@@ -37,11 +41,17 @@ func CreateKsObjectConnection(namespace string, maxElapsedTime time.Duration, ku
 //   - otherwise the kubeconfig under the home directory is used;
 //   - kubeContext, when set, replaces the kubeconfig's current-context.
 //
-// Without KUBECONFIG, a missing or unusable home kubeconfig falls back to the
-// in-cluster configuration. os.UserHomeDir resolves USERPROFILE on Windows
-// (where HOME is normally not set at all) and reports an error when there is no
-// home directory to resolve; the file-based lookup is then skipped entirely
-// rather than resolving ".kube/config" against the current working directory.
+// A KUBECONFIG is never replaced by the in-cluster configuration: its error,
+// including one for listed files that are all missing, is returned. Without
+// KUBECONFIG, the in-cluster configuration is used when there is no home
+// kubeconfig, and when the home kubeconfig is unusable and no kubeContext was
+// selected; a selected kubeContext that the home kubeconfig cannot provide is
+// reported instead of silently using the pod's own cluster.
+//
+// os.UserHomeDir resolves USERPROFILE on Windows (where HOME is normally not
+// set at all) and reports an error when there is no home directory to resolve;
+// the file-based lookup is then skipped entirely rather than resolving
+// ".kube/config" against the current working directory.
 func restConfig(kubeContext string) (*rest.Config, error) {
 	kubeconfig := os.Getenv("KUBECONFIG")
 	rules := &clientcmd.ClientConfigLoadingRules{}
@@ -53,21 +63,24 @@ func restConfig(kubeContext string) (*rest.Config, error) {
 	default:
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return rest.InClusterConfig()
+			return inClusterConfig()
 		}
 		rules.Precedence = []string{filepath.Join(home, ".kube", "config")}
 	}
 
-	overrides := &clientcmd.ConfigOverrides{CurrentContext: kubeContext}
-	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, overrides).ClientConfig()
-	if err != nil && kubeconfig == "" {
-		// Running in a cluster wins over an unusable home kubeconfig. Outside a
-		// cluster, the in-cluster error only explains anything when no
-		// kubeconfig was found at all; otherwise the kubeconfig's own error
-		// (for example an unknown kubeContext) is the one to report.
-		inCluster, inClusterErr := rest.InClusterConfig()
-		if inClusterErr == nil || clientcmd.IsEmptyConfig(err) {
-			return inCluster, inClusterErr
+	// Load and build without clientcmd's deferred loader, which would quietly
+	// substitute the in-cluster configuration for an empty one.
+	raw, err := rules.Load()
+	if err == nil && kubeconfig == "" && clientcmdapi.IsConfigEmpty(raw) {
+		return inClusterConfig()
+	}
+	var cfg *rest.Config
+	if err == nil {
+		cfg, err = clientcmd.NewNonInteractiveClientConfig(*raw, kubeContext, &clientcmd.ConfigOverrides{}, rules).ClientConfig()
+	}
+	if err != nil && kubeconfig == "" && kubeContext == "" {
+		if inCluster, inClusterErr := inClusterConfig(); inClusterErr == nil {
+			return inCluster, nil
 		}
 	}
 	return cfg, err
