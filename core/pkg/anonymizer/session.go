@@ -5,10 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/kubescape/k8s-interface/cloudsupport"
+	cloudsupportv1 "github.com/kubescape/k8s-interface/cloudsupport/v1"
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
+	"github.com/kubescape/opa-utils/objectsenvelopes/hostsensor"
+	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/attacktrack/v1alpha1"
@@ -17,6 +27,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+	rbacv1 "k8s.io/api/rbac/v1"
 	k8sjson "k8s.io/apimachinery/pkg/util/json"
 )
 
@@ -31,14 +42,22 @@ func transformSession(session *cautils.OPASessionObj, _ *Mapping, transformer Tr
 	if transformer == nil {
 		return errors.New("transformer is required")
 	}
-
 	transaction, err := cloneSessionForTransform(session)
 	if err != nil {
 		return err
 	}
-	if err := transformSessionInPlace(transaction.working, transformer); err != nil {
+
+	recordingTransformer := newRecordingTransformer(transformer)
+	if err := transformSessionInPlace(transaction.working, recordingTransformer); err != nil {
 		return err
 	}
+	if err := transformScanCoverage(
+		&transaction.working.ScanCoverage,
+		recordingTransformer,
+	); err != nil {
+		return err
+	}
+
 	return commitTransformedSession(session, transaction)
 }
 
@@ -52,9 +71,11 @@ type sessionTransform struct {
 // synchronization primitives. Read-only configuration is assigned directly.
 func cloneSessionForTransform(session *cautils.OPASessionObj) (*sessionTransform, error) {
 	working := &cautils.OPASessionObj{
-		LabelsToCopy:          append([]string(nil), session.LabelsToCopy...),
-		EnvVarSecretRefs:      session.EnvVarSecretRefs,
-		SourcePathsAnonymized: session.SourcePathsAnonymized,
+		LabelsToCopy:            append([]string(nil), session.LabelsToCopy...),
+		EnvVarSecretRefs:        session.EnvVarSecretRefs,
+		ShowSecrets:             session.ShowSecrets,
+		PreservedEvidenceValues: maps.Clone(session.PreservedEvidenceValues),
+		SourcePathsAnonymized:   session.SourcePathsAnonymized,
 	}
 
 	resourcesResult, err := cloneJSON(session.ResourcesResult)
@@ -100,6 +121,26 @@ func cloneSessionForTransform(session *cautils.OPASessionObj) (*sessionTransform
 	}
 	working.NamespaceSummaries = namespaceSummaries
 
+	exceptionAudit, err := cloneJSON(session.ExceptionAudit)
+	if err != nil {
+		return nil, fmt.Errorf("clone exception audit: %w", err)
+	}
+	working.ExceptionAudit = exceptionAudit
+
+	// Skipped manifests hold only strings, so a copy of the slice is a deep
+	// copy. A JSON round trip would drop IgnoreFile, which the report leaves
+	// out but the transformation needs.
+	working.SkippedManifests = slices.Clone(session.SkippedManifests)
+
+	// ScanCoverage is a value; only its skipped manifests are transformed, so
+	// a copy with its own slice is enough to keep the caller untouched.
+	working.ScanCoverage = session.ScanCoverage
+	working.ScanCoverage.FailedGVRPulls = slices.Clone(session.ScanCoverage.FailedGVRPulls)
+	working.ScanCoverage.PartialGVRPulls = slices.Clone(session.ScanCoverage.PartialGVRPulls)
+	working.ScanCoverage.NotEvaluatedControls = slices.Clone(session.ScanCoverage.NotEvaluatedControls)
+	working.ScanCoverage.PolicyDegradations = slices.Clone(session.ScanCoverage.PolicyDegradations)
+	working.ScanCoverage.SkippedManifests = slices.Clone(session.ScanCoverage.SkippedManifests)
+
 	resources, originalByClone, err := cloneCatalog(session.GetCatalog())
 	if err != nil {
 		return nil, err
@@ -128,12 +169,12 @@ func clonePostureReport(report *reporthandlingv2.PostureReport) (*reporthandling
 	if err != nil || report == nil {
 		return cloned, err
 	}
-	cloneControlResourceIDs(report.SummaryDetails.Controls, cloned.SummaryDetails.Controls)
+	restoreControlSummaryFields(report.SummaryDetails.Controls, cloned.SummaryDetails.Controls)
 	for frameworkIndex, originalFramework := range report.SummaryDetails.Frameworks {
 		if frameworkIndex >= len(cloned.SummaryDetails.Frameworks) {
 			continue
 		}
-		cloneControlResourceIDs(
+		restoreControlSummaryFields(
 			originalFramework.Controls,
 			cloned.SummaryDetails.Frameworks[frameworkIndex].Controls,
 		)
@@ -141,9 +182,13 @@ func clonePostureReport(report *reporthandlingv2.PostureReport) (*reporthandling
 	return cloned, nil
 }
 
-// cloneControlResourceIDs restores AllLists after JSON cloning. AllLists has
-// an unexported backing map, so encoding/json cannot retain its entries.
-func cloneControlResourceIDs(original, cloned reportsummary.ControlSummaries) {
+// restoreControlSummaryFields restores what JSON cloning drops from control
+// summaries. AllLists has an unexported backing map, so encoding/json cannot
+// retain its entries, and Description and Remediation are tagged json:"-".
+// The printers read the last two from the summary, the CSV remediation column
+// and the PolicyReport result message among them. They are control library
+// text, not resource data, so they are kept as they are.
+func restoreControlSummaryFields(original, cloned reportsummary.ControlSummaries) {
 	for controlID, originalControl := range original {
 		clonedControl, ok := cloned[controlID]
 		if !ok {
@@ -155,6 +200,8 @@ func cloneControlResourceIDs(original, cloned reportsummary.ControlSummaries) {
 			resourceIDs.Append(status, resourceID)
 		}
 		clonedControl.ResourceIDs = resourceIDs
+		clonedControl.Description = originalControl.Description
+		clonedControl.Remediation = originalControl.Remediation
 		cloned[controlID] = clonedControl
 	}
 }
@@ -181,7 +228,11 @@ func cloneCatalog(catalog cautils.ResourceCatalog) (map[string]workloadinterface
 			cloneErr = fmt.Errorf("clone resource %q: %w", resourceID, err)
 			return false
 		}
-		cloned := workloadinterface.NewWorkloadObj(clonedObject)
+		cloned, err := cloneResourceEnvelope(resource, clonedObject)
+		if err != nil {
+			cloneErr = fmt.Errorf("clone resource %q: %w", resourceID, err)
+			return false
+		}
 		resources[resourceID] = cloned
 		originalByClone[cloned] = resource
 		return true
@@ -190,6 +241,144 @@ func cloneCatalog(catalog cautils.ResourceCatalog) (map[string]workloadinterface
 		return nil, nil, cloneErr
 	}
 	return resources, originalByClone, nil
+}
+
+// cloneResourceEnvelope wraps a cloned object in the same envelope type as the
+// original, so the clone is transformed the way the resource itself would be.
+// The envelope decides where the name and namespace live and how the resource
+// ID is built: a file-scan LocalWorkload prefixes the ID with its source path
+// hash, host-sensor, cloud-provider and API server data leave out the
+// namespace segment, and an RBAC subject keeps its name at the top level. The
+// transformed clone's ID becomes the resource's key in the results and the
+// committed original is stored under its own ID, so a clone that does not
+// report the original's ID would leave results that resolve to no resource;
+// cloning fails instead.
+func cloneResourceEnvelope(original workloadinterface.IMetadata, object map[string]any) (workloadinterface.IMetadata, error) {
+	var cloned workloadinterface.IMetadata
+	var err error
+	switch original.(type) {
+	case *localworkload.LocalWorkload:
+		if envelope := localworkload.NewLocalWorkload(object); envelope != nil {
+			cloned = envelope
+		}
+	case *objectsenvelopes.RegoResponseVectorObject:
+		cloned = objectsenvelopes.NewRegoResponseVectorObject(object)
+	case *hostsensor.HostSensorDataEnvelope:
+		cloned, err = decodeEnvelope[hostsensor.HostSensorDataEnvelope](object)
+	case *cloudsupportv1.CloudProviderDescribe:
+		cloned, err = decodeEnvelope[cloudsupportv1.CloudProviderDescribe](object)
+	case *cloudsupportv1.CloudProviderDescribeRepositories:
+		cloned, err = decodeEnvelope[cloudsupportv1.CloudProviderDescribeRepositories](object)
+	case *cloudsupportv1.CloudProviderListEntitiesForPolicies:
+		cloned, err = decodeEnvelope[cloudsupportv1.CloudProviderListEntitiesForPolicies](object)
+	case *cloudsupportv1.CloudProviderPolicyVersion:
+		cloned, err = decodeEnvelope[cloudsupportv1.CloudProviderPolicyVersion](object)
+	case *cloudsupport.ApiServerInfo:
+		var decoded workloadinterface.IMetadata
+		if decoded, err = decodeEnvelope[cloudsupport.ApiServerInfo](object); err == nil {
+			cloned = &apiServerInfoClone{ApiServerInfo: decoded.(*cloudsupport.ApiServerInfo)}
+		}
+	default:
+		cloned = workloadinterface.NewWorkloadObj(object)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("rebuild its %T envelope: %w", original, err)
+	}
+	if cloned == nil || cloned.GetID() != original.GetID() {
+		return nil, fmt.Errorf("cannot copy its %T envelope without changing its ID", original)
+	}
+	return cloned, nil
+}
+
+// decodeEnvelope rebuilds an envelope that keeps its object in typed fields.
+// Such an envelope's GetObject is the envelope itself marshaled to JSON, so
+// decoding the object back is the exact inverse; their SetObject is not
+// always (ApiServerInfo stores whatever it is given as its data).
+func decodeEnvelope[T any, P interface {
+	*T
+	workloadinterface.IMetadata
+}](object map[string]any) (workloadinterface.IMetadata, error) {
+	raw, err := json.Marshal(object)
+	if err != nil {
+		return nil, err
+	}
+	envelope := P(new(T))
+	if err := k8sjson.Unmarshal(raw, envelope); err != nil {
+		return nil, err
+	}
+	return envelope, nil
+}
+
+// commitResourceEnvelope returns the write that gives original the transformed
+// clone's content, keeping the original's pointer so every other holder of it
+// sees the anonymized values. It runs nothing itself, so the caller can
+// prepare every write before making any. Envelopes with typed fields take the
+// clone's fields, for the reason decodeEnvelope gives; the others take a copy
+// of its object through SetObject.
+func commitResourceEnvelope(original, transformed workloadinterface.IMetadata) (func(), error) {
+	switch target := original.(type) {
+	case *hostsensor.HostSensorDataEnvelope:
+		return assignEnvelope(target, transformed)
+	case *cloudsupportv1.CloudProviderDescribe:
+		return assignEnvelope(target, transformed)
+	case *cloudsupportv1.CloudProviderDescribeRepositories:
+		return assignEnvelope(target, transformed)
+	case *cloudsupportv1.CloudProviderListEntitiesForPolicies:
+		return assignEnvelope(target, transformed)
+	case *cloudsupportv1.CloudProviderPolicyVersion:
+		return assignEnvelope(target, transformed)
+	case *cloudsupport.ApiServerInfo:
+		source, ok := transformed.(*apiServerInfoClone)
+		if !ok {
+			return nil, fmt.Errorf("transformed resource is a %T, not a %T", transformed, source)
+		}
+		if source.err != nil {
+			return nil, fmt.Errorf("rebuild its %T envelope: %w", original, source.err)
+		}
+		return func() { *target = *source.ApiServerInfo }, nil
+	}
+	object, err := cloneResourceObject(transformed.GetObject())
+	if err != nil {
+		return nil, err
+	}
+	return func() { original.SetObject(object) }, nil
+}
+
+// apiServerInfoClone is the working copy of an ApiServerInfo. Unlike the
+// other typed envelopes, ApiServerInfo.SetObject stores the object it is given
+// as its data, so each transform helper's GetObject/SetObject round trip
+// nested the whole object one level deeper under data, leaving copies of the
+// encrypted name at paths such as data.data.metadata.name that DecryptReport
+// does not restore. SetObject here decodes the object back into the fields
+// instead, so the report keeps the envelope's own layout, with its name at
+// metadata.name. SetObject cannot return an error, so the first one is kept
+// and fails the commit.
+type apiServerInfoClone struct {
+	*cloudsupport.ApiServerInfo
+	err error
+}
+
+func (c *apiServerInfoClone) SetObject(object map[string]any) {
+	if c.err != nil {
+		return
+	}
+	decoded, err := decodeEnvelope[cloudsupport.ApiServerInfo](object)
+	if err != nil {
+		c.err = err
+		return
+	}
+	*c.ApiServerInfo = *decoded.(*cloudsupport.ApiServerInfo)
+}
+
+func assignEnvelope[T any, P interface {
+	*T
+	workloadinterface.IMetadata
+}](original P, transformed workloadinterface.IMetadata) (func(), error) {
+	source, ok := transformed.(P)
+	if !ok {
+		return nil, fmt.Errorf("transformed resource is a %T, not a %T", transformed, original)
+	}
+	return func() { *original = *source }, nil
 }
 
 // cloneResourceObject uses JSON as a representation-safe deep copy. Unlike
@@ -208,7 +397,7 @@ func commitTransformedSession(session *cautils.OPASessionObj, transaction *sessi
 	working := transaction.working
 	type committedResource struct {
 		original workloadinterface.IMetadata
-		object   map[string]any
+		write    func()
 	}
 	updates := make([]committedResource, 0, len(transaction.originalByClone))
 	var commitErr error
@@ -217,12 +406,12 @@ func commitTransformedSession(session *cautils.OPASessionObj, transaction *sessi
 		if !ok {
 			return true
 		}
-		object, err := cloneResourceObject(transformed.GetObject())
+		write, err := commitResourceEnvelope(original, transformed)
 		if err != nil {
 			commitErr = fmt.Errorf("prepare transformed resource for commit: %w", err)
 			return false
 		}
-		updates = append(updates, committedResource{original: original, object: object})
+		updates = append(updates, committedResource{original: original, write: write})
 		return true
 	})
 	if commitErr != nil {
@@ -231,18 +420,22 @@ func commitTransformedSession(session *cautils.OPASessionObj, transaction *sessi
 
 	committedResources := make(map[string]workloadinterface.IMetadata, len(transaction.originalByClone))
 	for _, update := range updates {
-		update.original.SetObject(update.object)
+		update.write()
 		committedResources[update.original.GetID()] = update.original
 	}
 	session.SetCatalog(cautils.NewMapResourceCatalog(committedResources))
 	session.ResourcesResult = working.ResourcesResult
 	session.ResourceSource = working.ResourceSource
 	session.SourcePathsAnonymized = working.SourcePathsAnonymized
+	session.PreservedEvidenceValues = working.PreservedEvidenceValues
 	session.ResourcesPrioritized = working.ResourcesPrioritized
 	session.ResourceAttackTracks = working.ResourceAttackTracks
 	session.Metadata = working.Metadata
 	session.Report = working.Report
 	session.NamespaceSummaries = working.NamespaceSummaries
+	session.ExceptionAudit = working.ExceptionAudit
+	session.SkippedManifests = working.SkippedManifests
+	session.ScanCoverage = working.ScanCoverage
 	return nil
 }
 
@@ -260,6 +453,19 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 			}
 
 			if err := transformResourceMetadata(resource, transformer); err != nil {
+				transformErr = err
+				return false
+			}
+
+			// RegoResponseVectorObject (RBAC subjects) embeds relatedObjects (roles, role bindings, local workloads).
+			// Anonymize their metadata, RBAC references, and sourcePath so neither the report nor GetID() leaks plaintext identifiers.
+			if err := transformRegoRelatedObjects(resource, transformer); err != nil {
+				transformErr = err
+				return false
+			}
+
+			// RBAC RoleBindings and ClusterRoleBindings carry subject and role references outside metadata.
+			if err := transformRBACBindingReferences(resource, transformer); err != nil {
 				transformErr = err
 				return false
 			}
@@ -332,6 +538,12 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 				rule.Exception = anonymizedExceptions
 
 				for pathIndex := range rule.Paths {
+					// An empty ResourceID means the path is on this resource
+					// itself; transforming "" would name a resource that
+					// does not exist.
+					if rule.Paths[pathIndex].ResourceID == "" {
+						continue
+					}
 					mappedID, err := resolveMappedID(
 						transformer,
 						idMapping,
@@ -362,6 +574,10 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		newResourcesResult[newID] = result
 	}
 	session.ResourcesResult = newResourcesResult
+
+	if err := transformExceptionAudit(session.ExceptionAudit, exceptionAnonymizer, transformer, idMapping); err != nil {
+		return err
+	}
 
 	newResourceSource := make(map[string]reporthandling.Source, len(session.ResourceSource))
 
@@ -410,6 +626,52 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 	}
 	session.ResourceAttackTracks = newResourceAttackTracks
 
+	if len(session.PreservedEvidenceValues) > 0 {
+		newPreserved := make(map[string]map[string]string, len(session.PreservedEvidenceValues))
+		for oldID, vals := range session.PreservedEvidenceValues {
+			newID, err := resolveMappedID(transformer, idMapping, oldID, "ref")
+			if err != nil {
+				return err
+			}
+			newVals := make(map[string]string, len(vals))
+			for p, v := range vals {
+				transformedVal, keep, err := transformPreservedEvidenceValue(p, v, transformer)
+				if err != nil {
+					return err
+				}
+				if keep {
+					newVals[p] = transformedVal
+				}
+			}
+			if len(newVals) > 0 {
+				newPreserved[newID] = newVals
+			}
+		}
+		session.PreservedEvidenceValues = newPreserved
+	}
+
+	// Populate and read the unencrypted clusterName before transformClusterMetadata
+	// replaces ClusterContextMetadata.ContextName. Under --encrypt, adopt the name
+	// before encrypting so DecryptReport restores the adopted clusterName without
+	// mangling the ciphertext envelope in FinalizeResults or JsonPrinter; under
+	// --hide, keep the raw context name so the pseudonym matches metadata.
+	var clusterName string
+	if session.Report != nil {
+		clusterName = session.Report.ClusterName
+		if clusterName == "" {
+			if session.Metadata != nil && session.Metadata.ContextMetadata.ClusterContextMetadata != nil && session.Metadata.ContextMetadata.ClusterContextMetadata.ContextName != "" {
+				clusterName = session.Metadata.ContextMetadata.ClusterContextMetadata.ContextName
+			} else if session.Report.Metadata.ContextMetadata.ClusterContextMetadata != nil && session.Report.Metadata.ContextMetadata.ClusterContextMetadata.ContextName != "" {
+				clusterName = session.Report.Metadata.ContextMetadata.ClusterContextMetadata.ContextName
+			} else if session.Metadata != nil && session.Metadata.ScanMetadata.ScanningTarget == reporthandlingv2.Cluster {
+				clusterName = k8sinterface.GetContextName()
+			}
+			if isEncryptionTransformer(transformer) && clusterName != "" {
+				clusterName = cautils.AdoptClusterName(clusterName)
+			}
+		}
+	}
+
 	if session.Metadata != nil {
 		if err := transformRepoContextMetadata(session.Metadata.ContextMetadata.RepoContextMetadata, transformer); err != nil {
 			return err
@@ -450,6 +712,14 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 			return err
 		}
 
+		if clusterName != "" {
+			transformedClusterName, err := transformValue(transformer, "cluster", clusterName)
+			if err != nil {
+				return err
+			}
+			session.Report.ClusterName = transformedClusterName
+		}
+
 		if err := remapControlResourceIDs(session.Report.SummaryDetails.Controls, transformer, idMapping); err != nil {
 			return err
 		}
@@ -464,7 +734,114 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		return err
 	}
 
+	if err := transformSkippedManifests(session.SkippedManifests, transformer); err != nil {
+		return err
+	}
+	if err := transformSkippedManifests(session.ScanCoverage.SkippedManifests, transformer); err != nil {
+		return err
+	}
+
 	return nil
+}
+
+// transformSkippedManifests anonymizes the manifests the scan could not load.
+// Their paths are absolute local paths (home directory, project name), so
+// each gets the "src" pseudonym manifest source paths get: deterministic
+// under --hide, so entries stay distinguishable and a file keeps one name
+// across the report. The loader's reasons embed the same path, raw (an
+// os.PathError) or %q-quoted, so the path is replaced inside the reason too
+// and the rest of the diagnostic is kept.
+//
+// All replacements in a reason are made in one pass, so a pseudonym that was
+// just written is never matched again: the pseudonym "src-<hash>" of an input
+// named "src" contains "src".
+func transformSkippedManifests(skipped []cautils.SkippedManifest, transformer Transformer) error {
+	for i := range skipped {
+		original := skipped[i].Path
+		if original == "" {
+			continue
+		}
+		transformed, err := transformValue(transformer, "src", original)
+		if err != nil {
+			return err
+		}
+		replacements, err := ignoreFileReplacements(skipped[i], transformed, transformer)
+		if err != nil {
+			return err
+		}
+		skipped[i].IgnoreFile = ""
+		// At a position where several match, strings.Replacer uses the
+		// first pair, so the ignore file's longer paths go first.
+		replacements = append(replacements,
+			strconv.Quote(original), strconv.Quote(transformed),
+			original, transformed,
+		)
+		// The Terraform resource addresses are labels from the scanned
+		// configuration. Unlike a path, they can't be found in the reason, so
+		// each is replaced where it is listed.
+		hiddenResources, err := transformTerraformResources(skipped[i].Resources, transformer)
+		if err != nil {
+			return err
+		}
+		skipped[i].Resources = hiddenResources
+		skipped[i].Path = transformed
+		skipped[i].Reason = strings.NewReplacer(replacements...).Replace(skipped[i].Reason)
+	}
+	return nil
+}
+
+// transformTerraformResources returns the Terraform resource addresses of a
+// skipped manifest with each replaced. They are labels from the scanned
+// configuration, which can't be found in the reason the way a path can, so
+// they are replaced where they are listed. The list is rebuilt, not edited,
+// since the caller's copy of the entries shares it.
+func transformTerraformResources(resources []string, transformer Transformer) ([]string, error) {
+	if len(resources) == 0 {
+		return resources, nil
+	}
+	hidden := make([]string, 0, len(resources))
+	for _, resource := range resources {
+		transformed, err := transformValue(transformer, "terraform-resource", resource)
+		if err != nil {
+			return nil, err
+		}
+		hidden = append(hidden, transformed)
+	}
+	return hidden, nil
+}
+
+// ignoreFileReplacements returns the old, new pairs that replace, in the
+// reason of skipped, the path of the ignore file the scan read for its input.
+// A multi-input scan skips an input whose ignore file can't be used, and the
+// error names that file. The loader records which file that was, because it
+// can't always be found again from the input: a repository is cloned with the
+// scan's clone depth, and a directory can be gone by now. Without a recorded
+// path, it is worked out from the input. For a file or a glob input the file
+// is in the input's directory, not under the input path, so the directory gets
+// its own pseudonym and the file keeps its name.
+func ignoreFileReplacements(skipped cautils.SkippedManifest, transformedInput string, transformer Transformer) ([]string, error) {
+	ignoreFile := skipped.IgnoreFile
+	if ignoreFile == "" {
+		ignoreFile = filepath.Join(cautils.IgnoreRoot(skipped.Path), cautils.IgnoreFileName)
+	}
+	root := filepath.Dir(ignoreFile)
+	if root == "." {
+		return nil, nil
+	}
+	quoted := strconv.Quote(ignoreFile)
+	if !strings.Contains(skipped.Reason, ignoreFile) && !strings.Contains(skipped.Reason, quoted) {
+		return nil, nil
+	}
+	transformedRoot := transformedInput
+	if root != filepath.Clean(skipped.Path) {
+		var err error
+		if transformedRoot, err = transformValue(transformer, "src", root); err != nil {
+			return nil, err
+		}
+	}
+	// Not filepath.Join: an encrypted root is base64 and may contain "//".
+	replacement := transformedRoot + string(filepath.Separator) + cautils.IgnoreFileName
+	return []string{quoted, strconv.Quote(replacement), ignoreFile, replacement}, nil
 }
 
 func remapControlResourceIDs(controls reportsummary.ControlSummaries, transformer Transformer, idMapping map[string]string) error {
@@ -488,6 +865,52 @@ func remapControlResourceIDs(controls reportsummary.ControlSummaries, transforme
 	return nil
 }
 
+// transformExceptionAudit anonymizes the --audit-exceptions report. Each item
+// names an exception and lists the resources it matched by ID, namespace and
+// name, which is the identity the rest of the session hides. The exception
+// name goes through the same memoized transformer as the exceptions attached
+// to rules, so an item and the exception it audits keep the same value, and
+// each resource ID is remapped through idMapping so it still points at the
+// resource's result. Status, counts, kinds and control and rule IDs carry no
+// identity and are kept.
+func transformExceptionAudit(audit *cautils.ExceptionAudit, exceptions *exceptionTransformer, transformer Transformer, idMapping map[string]string) error {
+	if audit == nil {
+		return nil
+	}
+	for i := range audit.Items {
+		item := &audit.Items[i]
+		name, err := exceptions.transform("exception", item.Name)
+		if err != nil {
+			return err
+		}
+		item.Name = name
+		for j := range item.MatchedResources {
+			match := &item.MatchedResources[j]
+			if match.ResourceID != "" {
+				if match.ResourceID, err = resolveMappedID(transformer, idMapping, match.ResourceID, "ref"); err != nil {
+					return err
+				}
+			}
+			if match.Namespace != "" {
+				trimmed := strings.TrimSpace(match.Namespace)
+				if trimmed == "" {
+					match.Namespace = ""
+				} else {
+					ns, err := transformValue(transformer, "ns", trimmed)
+					if err != nil {
+						return err
+					}
+					match.Namespace = ns
+				}
+			}
+			if match.Name, err = transformValue(transformer, "res", match.Name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // transformNamespaceSummaries anonymizes the namespace name in each
 // NamespaceSummary in place. It reuses the "ns" prefix transformResourceMetadata
 // uses for a resource's own namespace, so a namespace gets the same pseudonym
@@ -498,7 +921,12 @@ func transformNamespaceSummaries(summaries cautils.NamespaceSummaries, transform
 		if summaries[i].Namespace == cautils.ClusterScopedNamespace {
 			continue
 		}
-		namespace, err := transformValue(transformer, "ns", summaries[i].Namespace)
+		trimmed := strings.TrimSpace(summaries[i].Namespace)
+		if trimmed == "" {
+			summaries[i].Namespace = cautils.ClusterScopedNamespace
+			continue
+		}
+		namespace, err := transformValue(transformer, "ns", trimmed)
 		if err != nil {
 			return err
 		}
@@ -754,6 +1182,46 @@ func transformValue(transformer Transformer, prefix string, value string) (strin
 	return transformer.Transform(prefix, value)
 }
 
+// transformPreservedEvidenceValue ensures that identifier paths rewritten by
+// the anonymizer (such as metadata.name, metadata.namespace, annotations, labels)
+// are transformed rather than leaking plaintext identifiers into preserved evidence.
+// Parent paths resolving to metadata objects are rejected (keep = false) so
+// embedded identifier fields cannot leak through.
+func transformPreservedEvidenceValue(path, val string, transformer Transformer) (string, bool, error) {
+	if !pathparse.IsPayloadPath(path) && pathparse.HasObjectMetaIdentifiers(val) {
+		// Preserved object- or list-valued evidence containing ObjectMeta identifier
+		// fields (e.g. from parent/ancestor paths like spec.template, spec, metadata)
+		// must not expose unredacted identifiers in plaintext when anonymization is active.
+		return "", false, nil
+	}
+
+	if pathparse.IsEnvVarNamePath(path) {
+		transformed, err := transformValue(transformer, "env", val)
+		return transformed, true, err
+	}
+
+	switch pathparse.ClassifyMetadataPath(path) {
+	case pathparse.PathKindResourceName:
+		transformed, err := transformValue(transformer, "res", val)
+		return transformed, true, err
+	case pathparse.PathKindNamespace:
+		transformed, err := transformValue(transformer, "ns", val)
+		return transformed, true, err
+	case pathparse.PathKindLabels:
+		transformed, err := transformValue(transformer, "lbl", val)
+		return transformed, true, err
+	case pathparse.PathKindAnnotations:
+		transformed, err := transformValue(transformer, "ann", val)
+		return transformed, true, err
+	case pathparse.PathKindMetadataParent:
+		// Parent path containing entire metadata object with identifier fields:
+		// Reject the path so plaintext identifiers never leak in output.
+		return "", false, nil
+	default:
+		return val, true, nil
+	}
+}
+
 func transformResourceMetadata(
 	resource workloadinterface.IMetadata,
 	transformer Transformer,
@@ -774,15 +1242,245 @@ func transformResourceMetadata(
 		resource.SetName(name)
 	}
 
-	if namespace := resource.GetNamespace(); namespace != "" {
-		namespace, err = transformValue(transformer, "ns", namespace)
+	if rawNamespace := resource.GetNamespace(); rawNamespace != "" {
+		trimmedNamespace := strings.TrimSpace(rawNamespace)
+		if trimmedNamespace == "" {
+			resource.SetNamespace("")
+		} else {
+			namespace, err := transformValue(transformer, "ns", trimmedNamespace)
+			if err != nil {
+				return err
+			}
+
+			resource.SetNamespace(namespace)
+		}
+	}
+
+	return nil
+}
+
+// transformRegoRelatedObjects traverses the relatedObjects of a RegoResponseVectorObject
+// and transforms their metadata (names, namespaces), RBAC binding references, and sourcePath
+// so they do not leak plaintext identifiers into the serialized report or the composite
+// resource ID generated by GetID().
+func transformRegoRelatedObjects(
+	resource workloadinterface.IMetadata,
+	transformer Transformer,
+) error {
+	if resource == nil {
+		return nil
+	}
+
+	regoObj, ok := resource.(*objectsenvelopes.RegoResponseVectorObject)
+	if !ok {
+		return nil
+	}
+
+	rawRelated, ok := regoObj.GetObject()[objectsenvelopes.RelatedObjectsKey]
+	if !ok || rawRelated == nil {
+		return nil
+	}
+
+	transformEntry := func(m map[string]any) (map[string]any, error) {
+		obj := objectsenvelopes.NewObject(m)
+		if obj == nil {
+			return m, nil
+		}
+		if err := transformResourceMetadata(obj, transformer); err != nil {
+			return nil, err
+		}
+		if err := transformResourceObjectSourcePath(obj, transformer); err != nil {
+			return nil, err
+		}
+		if err := transformRBACBindingReferences(obj, transformer); err != nil {
+			return nil, err
+		}
+		if err := transformRegoRelatedObjects(obj, transformer); err != nil {
+			return nil, err
+		}
+		if updated := obj.GetObject(); updated != nil {
+			return updated, nil
+		}
+		return m, nil
+	}
+
+	// Rules attach either one object or a list of them.
+	switch relatedList := rawRelated.(type) {
+	case map[string]any:
+		updated, err := transformEntry(relatedList)
 		if err != nil {
 			return err
 		}
-
-		resource.SetNamespace(namespace)
+		regoObj.GetObject()[objectsenvelopes.RelatedObjectsKey] = updated
+	case []map[string]any:
+		for i, item := range relatedList {
+			updated, err := transformEntry(item)
+			if err != nil {
+				return err
+			}
+			relatedList[i] = updated
+		}
+	case []any:
+		for i, item := range relatedList {
+			if m, ok := item.(map[string]any); ok {
+				updated, err := transformEntry(m)
+				if err != nil {
+					return err
+				}
+				relatedList[i] = updated
+			}
+		}
 	}
 
+	return nil
+}
+
+// isRBACBindingKind reports whether kind names a Kubernetes RBAC binding resource.
+func isRBACBindingKind(kind string) bool {
+	return kind == "RoleBinding" || kind == "ClusterRoleBinding"
+}
+
+// transformRBACBindingReferences anonymizes subject names/namespaces and roleRef
+// names on RoleBinding and ClusterRoleBinding objects consistently with their
+// corresponding subject ("res"/"ns") and role ("res") metadata.
+func transformRBACBindingReferences(
+	resource workloadinterface.IMetadata,
+	transformer Transformer,
+) error {
+	if resource == nil || !isRBACBindingKind(resource.GetKind()) {
+		return nil
+	}
+
+	obj := resource.GetObject()
+	if obj == nil {
+		return nil
+	}
+
+	if err := transformRBACSubjects(obj, transformer); err != nil {
+		return err
+	}
+	if err := transformRBACRoleRef(obj, transformer); err != nil {
+		return err
+	}
+
+	resource.SetObject(obj)
+	return nil
+}
+
+// transformRBACSubjects applies transformer to each entry's name and namespace in
+// an RBAC binding's subjects list.
+func transformRBACSubjects(obj map[string]any, transformer Transformer) error {
+	rawSubjects, ok := obj["subjects"]
+	if !ok || rawSubjects == nil {
+		return nil
+	}
+
+	switch subjects := rawSubjects.(type) {
+	case []map[string]any:
+		for _, subject := range subjects {
+			if err := transformRBACSubjectMap(subject, transformer); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range subjects {
+			subject, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if err := transformRBACSubjectMap(subject, transformer); err != nil {
+				return err
+			}
+		}
+	case []rbacv1.Subject:
+		for i := range subjects {
+			if err := transformStringField(&subjects[i].Name, "res", transformer); err != nil {
+				return err
+			}
+			if subjects[i].Namespace != "" {
+				trimmed := strings.TrimSpace(subjects[i].Namespace)
+				if trimmed == "" {
+					subjects[i].Namespace = ""
+				} else {
+					subjects[i].Namespace = trimmed
+					if err := transformStringField(&subjects[i].Namespace, "ns", transformer); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		obj["subjects"] = subjects
+	}
+
+	return nil
+}
+
+// transformRBACSubjectMap transforms name and namespace on an unstructured RBAC subject map.
+func transformRBACSubjectMap(subject map[string]any, transformer Transformer) error {
+	if err := transformMapStringField(subject, "name", "res", transformer); err != nil {
+		return err
+	}
+	if raw, ok := subject["namespace"].(string); ok && raw != "" {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			subject["namespace"] = ""
+			return nil
+		}
+		subject["namespace"] = trimmed
+	}
+	return transformMapStringField(subject, "namespace", "ns", transformer)
+}
+
+// transformRBACRoleRef transforms the referenced role name in an RBAC binding's roleRef.
+func transformRBACRoleRef(obj map[string]any, transformer Transformer) error {
+	rawRoleRef, ok := obj["roleRef"]
+	if !ok || rawRoleRef == nil {
+		return nil
+	}
+
+	switch roleRef := rawRoleRef.(type) {
+	case map[string]any:
+		return transformMapStringField(roleRef, "name", "res", transformer)
+	case rbacv1.RoleRef:
+		if err := transformStringField(&roleRef.Name, "res", transformer); err != nil {
+			return err
+		}
+		obj["roleRef"] = roleRef
+	case *rbacv1.RoleRef:
+		if roleRef != nil {
+			return transformStringField(&roleRef.Name, "res", transformer)
+		}
+	}
+
+	return nil
+}
+
+// transformMapStringField transforms a non-empty string value at key in m.
+func transformMapStringField(m map[string]any, key, prefix string, transformer Transformer) error {
+	if m == nil {
+		return nil
+	}
+	val, ok := m[key].(string)
+	if !ok || val == "" {
+		return nil
+	}
+	if err := transformStringField(&val, prefix, transformer); err != nil {
+		return err
+	}
+	m[key] = val
+	return nil
+}
+
+// transformStringField transforms a non-empty *string in place when present.
+func transformStringField(target *string, prefix string, transformer Transformer) error {
+	if target == nil || *target == "" {
+		return nil
+	}
+	transformed, err := transformValue(transformer, prefix, *target)
+	if err != nil {
+		return err
+	}
+	*target = transformed
 	return nil
 }
 
@@ -887,9 +1585,13 @@ func transformClusterMetadata(cluster *reporthandlingv2.ClusterMetadata, transfo
 		namespaceCounts := make(map[string]int, len(clusterCopy.MapNamespaceToNumberOfResources))
 
 		for namespace, count := range clusterCopy.MapNamespaceToNumberOfResources {
-			namespace, err = transformValue(transformer, "ns", namespace)
-			if err != nil {
-				return err
+			if strings.TrimSpace(namespace) == "" {
+				namespace = ""
+			} else {
+				namespace, err = transformValue(transformer, "ns", strings.TrimSpace(namespace))
+				if err != nil {
+					return err
+				}
 			}
 
 			namespaceCounts[namespace] += count

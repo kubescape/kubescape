@@ -40,6 +40,53 @@ const (
 	defaultDBDirName       = "grypedb"
 )
 
+// ErrRegistryAuthorityMissing is returned when workload image credentials omit a registry authority.
+var ErrRegistryAuthorityMissing = errors.New("registry credentials for --scan-images require registry authority")
+
+// RedactDBURLCredentials strips embedded userinfo from a custom database URL
+// and conservatively masks opaque or unparseable inputs so credentials are never
+// emitted to logs or error messages.
+func RedactDBURLCredentials(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "<redacted>"
+	}
+	if u.Opaque != "" {
+		if u.Scheme != "" {
+			return u.Scheme + ":<redacted>"
+		}
+		return "<redacted>"
+	}
+	if u.Scheme != "" || strings.HasPrefix(trimmed, "//") {
+		if hasHiddenDBURLUserinfo(trimmed, u) {
+			// Drop everything from "//" through the last '@'.
+			prefix, rest, _ := strings.Cut(trimmed, "//")
+			return prefix + "//" + rest[strings.LastIndex(rest, "@")+1:]
+		}
+		cloned := *u
+		cloned.User = nil
+		return cloned.String()
+	}
+	return "<redacted>"
+}
+
+// hasHiddenDBURLUserinfo reports whether u parsed without userinfo although an
+// '@' follows "//". A raw '/', '?' or '#' in a token or password ends the
+// authority early; when the text before it still parses as a host (a token
+// part such as abc, or alice:123), the user name becomes the host and the
+// rest of the secret moves into the path, query or fragment.
+func hasHiddenDBURLUserinfo(rawURL string, u *url.URL) bool {
+	if u == nil || u.User != nil {
+		return false
+	}
+	_, rest, found := strings.Cut(rawURL, "//")
+	return found && strings.Contains(rest, "@")
+}
+
 type RegistryCredentials struct {
 	Authority string
 	Username  string
@@ -48,7 +95,25 @@ type RegistryCredentials struct {
 }
 
 func (c RegistryCredentials) hasAuthenticator() bool {
-	return c.Token != "" || (c.Username != "" && c.Password != "")
+	return strings.TrimSpace(c.Token) != "" || (strings.TrimSpace(c.Username) != "" && strings.TrimSpace(c.Password) != "")
+}
+
+// ValidateWorkloadAuthority requires explicit credentials for workload images
+// to be scoped to a registry. Anonymous scans need no authority.
+func (c RegistryCredentials) ValidateWorkloadAuthority() error {
+	if strings.TrimSpace(c.Authority) == "" && c.hasAuthenticator() {
+		return ErrRegistryAuthorityMissing
+	}
+	return nil
+}
+
+func (c RegistryCredentials) Trimmed() RegistryCredentials {
+	return RegistryCredentials{
+		Authority: strings.TrimSpace(c.Authority),
+		Username:  strings.TrimSpace(c.Username),
+		Password:  strings.TrimSpace(c.Password),
+		Token:     strings.TrimSpace(c.Token),
+	}
 }
 
 // NewDefaultDBConfig builds the Grype distribution/installation configs.
@@ -64,11 +129,18 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (d
 	cleanedGrypeURL := strings.TrimSpace(grypeURL)
 
 	if cleanedGrypeURL != "" {
-		logger.L().Info(fmt.Sprintf("Using custom Grype database URL: %s", cleanedGrypeURL))
+		safeURL := RedactDBURLCredentials(cleanedGrypeURL)
+		logger.L().Info("Using custom Grype database URL", helpers.String("url", safeURL))
+
+		if u, err := url.Parse(cleanedGrypeURL); err == nil && hasHiddenDBURLUserinfo(cleanedGrypeURL, u) {
+			// The database would be fetched from the wrong host, with the
+			// rest of the secret in its path, query or fragment.
+			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL %q: '@' after the host; percent-encode '/', '?', '#' and '@' in its user info and path", safeURL)
+		}
 
 		parsed, err := url.ParseRequestURI(cleanedGrypeURL)
 		if err != nil {
-			return distribution.Config{}, installation.Config{}, false, err
+			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL %q: malformed URL", safeURL)
 		}
 
 		if parsed.Host == "" {
@@ -77,6 +149,10 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (d
 
 		if parsed.Scheme != "https" && parsed.Scheme != "http" {
 			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid scheme: %s", parsed.Scheme)
+		}
+
+		if strings.EqualFold(parsed.Scheme, "http") && parsed.User != nil {
+			return distribution.Config{}, installation.Config{}, false, errors.New("refusing to send Grype database URL credentials over plain http; use https instead")
 		}
 
 		finalURL = cleanedGrypeURL
@@ -253,11 +329,12 @@ func EnforceDBAge(svc *Service, shouldUpdate bool, failOnStale bool, maxAge time
 func getProviderConfig(creds RegistryCredentials, sources []string, options ScanOptions, keychain authn.Keychain) pkg.ProviderConfig {
 	var syftCreds []image.RegistryCredentials
 	if creds.hasAuthenticator() {
+		trimmed := creds.Trimmed()
 		syftCreds = append(syftCreds, image.RegistryCredentials{
-			Authority: creds.Authority,
-			Username:  creds.Username,
-			Password:  creds.Password,
-			Token:     creds.Token,
+			Authority: trimmed.Authority,
+			Username:  trimmed.Username,
+			Password:  trimmed.Password,
+			Token:     trimmed.Token,
 		})
 	}
 	regOpts := &image.RegistryOptions{
@@ -311,8 +388,12 @@ func getIgnoredMatches(vulnerabilityExceptions []string, vp vulnerability.Provid
 
 	var ignoreRules []match.IgnoreRule
 	for _, exception := range vulnerabilityExceptions {
+		trimmed := strings.TrimSpace(exception)
+		if trimmed == "" {
+			continue
+		}
 		rule := match.IgnoreRule{
-			Vulnerability: exception,
+			Vulnerability: trimmed,
 		}
 		ignoreRules = append(ignoreRules, rule)
 	}
@@ -342,9 +423,8 @@ func filterMatchesBasedOnSeverity(severityExceptions []string, remainingMatches 
 	filteredMatches := match.NewMatches()
 
 	for m := range remainingMatches.Enumerate() {
-		//nolint:staticcheck // deprecated but replacing it requires refactoring
-		metadata, err := vp.VulnerabilityMetadata(m.Vulnerability.Reference)
-		if err != nil {
+		matchSeverity, isUnknown := MatchSeverity(m, vp)
+		if isUnknown {
 			filteredMatches.Add(m)
 			continue
 		}
@@ -352,7 +432,11 @@ func filterMatchesBasedOnSeverity(severityExceptions []string, remainingMatches 
 		// Skip this match if the severity of this match is present in severityExceptions.
 		excludeSeverity := false
 		for _, sever := range severityExceptions {
-			if strings.EqualFold(metadata.Severity, sever) {
+			trimmed := strings.TrimSpace(sever)
+			if trimmed == "" {
+				continue
+			}
+			if strings.EqualFold(matchSeverity.String(), trimmed) {
 				excludeSeverity = true
 				break
 			}
@@ -458,6 +542,9 @@ func MatchSeverity(m match.Match, vp vulnerability.Provider) (vulnerability.Seve
 		if err != nil {
 			return vulnerability.UnknownSeverity, true
 		}
+	}
+	if metadata == nil {
+		return vulnerability.UnknownSeverity, true
 	}
 	severity := vulnerability.ParseSeverity(metadata.Severity)
 	return severity, severity == vulnerability.UnknownSeverity

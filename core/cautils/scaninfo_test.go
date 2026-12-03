@@ -1,6 +1,7 @@
 package cautils
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -58,6 +59,15 @@ func TestSetContextMetadata(t *testing.T) {
 		assert.Nil(t, ctx.HelmContextMetadata)
 		assert.Nil(t, ctx.RepoContextMetadata)
 	})
+	t.Run("in-memory manifest uses file scope", func(t *testing.T) {
+		scanInfo := &ScanInfo{InMemoryManifest: true}
+		metadata := scanInfoToScanMetadata(context.Background(), scanInfo, nil)
+
+		assert.Equal(t, reporthandlingv2.File, metadata.ScanMetadata.ScanningTarget)
+		assert.Nil(t, metadata.ContextMetadata.ClusterContextMetadata)
+		assert.Nil(t, metadata.ContextMetadata.FileContextMetadata)
+		assert.Nil(t, metadata.ContextMetadata.RepoContextMetadata)
+	})
 	t.Run("git local repository metadata", func(t *testing.T) {
 		// metadataGitLocal only parses the local repo's configured remote URL,
 		// so a local fixture reproduces the remote metadata without any HTTP calls.
@@ -96,6 +106,84 @@ func TestSetContextMetadata(t *testing.T) {
 		assert.Nil(t, ctx.FileContextMetadata)
 		assert.Nil(t, ctx.HelmContextMetadata)
 		assertRepoContextMetadata(t, ctx.RepoContextMetadata, remoteURL, dir)
+	})
+}
+
+// A directory scan outside a committed repository is identified as
+// "path@<directory>". A glob reads the files below its directory, so it must carry
+// that directory's identity, not one built from the pattern itself.
+func TestSetContextMetadataDirectoryRepoIdentity(t *testing.T) {
+	// directoryRepoContext runs setContextMetadata for input, which must resolve
+	// to a local directory scan.
+	directoryRepoContext := func(t *testing.T, input string) *reporthandlingv2.RepoContextMetadata {
+		t.Helper()
+		ctx := reporthandlingv2.ContextMetadata{}
+		scanInfo := &ScanInfo{InputPatterns: []string{input}}
+		scanInfo.setContextMetadata(context.Background(), &ctx)
+		require.Equal(t, ContextDir, scanInfo.GetScanningContext())
+		require.NotNil(t, ctx.DirectoryContextMetadata)
+		require.NotNil(t, ctx.RepoContextMetadata)
+		return ctx.RepoContextMetadata
+	}
+	// manifestsOutsideGit creates <tmp>/k8s with one manifest in it, outside any
+	// git checkout.
+	manifestsOutsideGit := func(t *testing.T) string {
+		t.Helper()
+		root := t.TempDir()
+		if _, err := GetGitRootDir(root); err == nil {
+			t.Skip("the temporary directory is inside a git checkout")
+		}
+		manifests := filepath.Join(root, "k8s")
+		require.NoError(t, os.MkdirAll(manifests, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(manifests, "pod.yaml"), []byte("kind: Pod\n"), 0o600))
+		return manifests
+	}
+
+	t.Run("directory", func(t *testing.T) {
+		manifests := manifestsOutsideGit(t)
+		repo := directoryRepoContext(t, manifests)
+		assert.Equal(t, "path@"+manifests, repo.Repo)
+		assert.Equal(t, manifests, repo.LocalRootPath)
+	})
+
+	t.Run("absolute glob", func(t *testing.T) {
+		manifests := manifestsOutsideGit(t)
+		dir := directoryRepoContext(t, manifests)
+		glob := directoryRepoContext(t, filepath.Join(manifests, "*.yaml"))
+		assert.Equal(t, "path@"+manifests, glob.Repo)
+		assert.Equal(t, manifests, glob.LocalRootPath)
+		assert.Equal(t, dir, glob)
+	})
+
+	t.Run("relative glob", func(t *testing.T) {
+		manifests := manifestsOutsideGit(t)
+		dir := directoryRepoContext(t, manifests)
+		t.Chdir(manifests)
+		glob := directoryRepoContext(t, "*.yaml")
+		assert.Equal(t, "path@"+manifests, glob.Repo)
+		assert.Equal(t, manifests, glob.LocalRootPath)
+		assert.Equal(t, dir, glob)
+	})
+
+	t.Run("directory inside a repository without commits", func(t *testing.T) {
+		// Without a HEAD the scan is a directory scan. Its identity stays the
+		// scanned directory while its root is the repository root, and a glob in
+		// that directory gets the same identity and root. The root is go-git's
+		// worktree root, which resolves symlinks, so the expectation is built from
+		// the resolved temporary directory (on macOS /var is a link to /private/var).
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		manifests := filepath.Join(root, "k8s")
+		require.NoError(t, os.MkdirAll(manifests, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(manifests, "pod.yaml"), []byte("kind: Pod\n"), 0o600))
+		_, err = git.PlainInit(root, false)
+		require.NoError(t, err)
+
+		dir := directoryRepoContext(t, manifests)
+		assert.Equal(t, "path@"+manifests, dir.Repo)
+		assert.Equal(t, root, dir.LocalRootPath)
+		glob := directoryRepoContext(t, filepath.Join(manifests, "*.yaml"))
+		assert.Equal(t, dir, glob)
 	})
 }
 
@@ -1097,4 +1185,214 @@ func TestEvidenceFlagWarnings(t *testing.T) {
 			assert.Equal(t, tc.want, tc.scanInfo.EvidenceFlagWarnings())
 		})
 	}
+}
+
+func TestReadArtifactFile_OversizedFileRejected(t *testing.T) {
+	t.Setenv(MaxFileSizeEnvVar, "") // empty falls back to DefaultMaxFileSize
+
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "oversized.json")
+	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(DefaultMaxFileSize+1))
+	require.NoError(t, f.Close())
+
+	_, err = readArtifactFile(filePath)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrArtifactFileTooLarge)
+}
+
+func TestReadArtifactFile_NonRegularFileRejected(t *testing.T) {
+	if _, err := os.Stat("/dev/null"); err == nil {
+		_, err := readArtifactFile("/dev/null")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrArtifactFileNotRegular)
+	}
+}
+
+func TestReadArtifactFile_DirectoryRejected(t *testing.T) {
+	dir := t.TempDir()
+	_, err := readArtifactFile(dir)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrArtifactFileNotRegular)
+	assert.Contains(t, err.Error(), "is a directory, not a file")
+}
+
+func TestReadArtifactFile_MaxFileSizeEnvVar(t *testing.T) {
+	t.Run("lower override", func(t *testing.T) {
+		t.Setenv(MaxFileSizeEnvVar, "100")
+
+		dir := t.TempDir()
+		overLimitFile := filepath.Join(dir, "over.json")
+		require.NoError(t, os.WriteFile(overLimitFile, make([]byte, 200), 0o600))
+
+		_, err := readArtifactFile(overLimitFile)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrArtifactFileTooLarge)
+
+		underLimitFile := filepath.Join(dir, "under.json")
+		require.NoError(t, os.WriteFile(underLimitFile, make([]byte, 50), 0o600))
+
+		data, err := readArtifactFile(underLimitFile)
+		require.NoError(t, err)
+		assert.Len(t, data, 50)
+	})
+
+	t.Run("higher override", func(t *testing.T) {
+		raisedLimit := DefaultMaxFileSize + 1024
+		t.Setenv(MaxFileSizeEnvVar, fmt.Sprintf("%d", raisedLimit))
+
+		dir := t.TempDir()
+		overDefaultFile := filepath.Join(dir, "over_default.json")
+		f, err := os.OpenFile(overDefaultFile, os.O_CREATE|os.O_WRONLY, 0o600)
+		require.NoError(t, err)
+		require.NoError(t, f.Truncate(DefaultMaxFileSize+100))
+		require.NoError(t, f.Close())
+
+		data, err := readArtifactFile(overDefaultFile)
+		require.NoError(t, err)
+		assert.Len(t, data, int(DefaultMaxFileSize+100))
+	})
+}
+
+func TestSetUseArtifactsFrom_SkipsOversizedAndNonRegularFiles(t *testing.T) {
+	t.Setenv(MaxFileSizeEnvVar, "") // empty falls back to DefaultMaxFileSize
+
+	dir := t.TempDir()
+
+	validFramework := `{"name":"custom-fw","controls":[]}`
+	validFile := filepath.Join(dir, "framework.json")
+	require.NoError(t, os.WriteFile(validFile, []byte(validFramework), 0o600))
+
+	oversizedFramework := `{"name":"oversized-fw","controls":[]}`
+	oversizedFile := filepath.Join(dir, "oversized.json")
+	f, err := os.OpenFile(oversizedFile, os.O_CREATE|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, err = f.WriteString(oversizedFramework)
+	require.NoError(t, err)
+
+	// Write trailing whitespace padding so the file contains syntactically valid JSON
+	// exceeding DefaultMaxFileSize. This ensures it is rejected exclusively by the size
+	// check in readArtifactFile rather than by JSON unmarshaling.
+	padding := DefaultMaxFileSize + 1 - int64(len(oversizedFramework))
+	chunk := bytes.Repeat([]byte(" "), 64*1024)
+	for padding > 0 {
+		toWrite := int64(len(chunk))
+		if toWrite > padding {
+			toWrite = padding
+		}
+		_, err = f.Write(chunk[:toWrite])
+		require.NoError(t, err)
+		padding -= toWrite
+	}
+	require.NoError(t, f.Close())
+
+	subDir := filepath.Join(dir, "nested")
+	require.NoError(t, os.Mkdir(subDir, 0o755))
+
+	var devNullLink string
+	if _, err := os.Stat("/dev/null"); err == nil {
+		devNullLink = filepath.Join(dir, "dev_null.json")
+		require.NoError(t, os.Symlink("/dev/null", devNullLink))
+	}
+
+	scanInfo := &ScanInfo{UseArtifactsFrom: dir}
+	require.NoError(t, scanInfo.setUseArtifactsFrom(context.Background()))
+
+	assert.Contains(t, scanInfo.UseFrom, validFile)
+	assert.NotContains(t, scanInfo.UseFrom, oversizedFile)
+	assert.NotContains(t, scanInfo.UseFrom, subDir)
+	if devNullLink != "" {
+		assert.NotContains(t, scanInfo.UseFrom, devNullLink)
+	}
+
+	// Verify that the oversized file is syntactically valid JSON by verifying it is
+	// loaded when the file size limit is elevated past DefaultMaxFileSize.
+	t.Run("oversized file is valid JSON when size limit is elevated", func(t *testing.T) {
+		t.Setenv(MaxFileSizeEnvVar, fmt.Sprintf("%d", DefaultMaxFileSize+1024*1024))
+		elevatedScanInfo := &ScanInfo{UseArtifactsFrom: dir}
+		require.NoError(t, elevatedScanInfo.setUseArtifactsFrom(context.Background()))
+		assert.Contains(t, elevatedScanInfo.UseFrom, oversizedFile)
+	})
+}
+
+func TestScanInfo_NilReceiverMethods(t *testing.T) {
+	var scanInfo *ScanInfo
+
+	assert.NotPanics(t, func() {
+		assert.Equal(t, ContextCluster, scanInfo.GetScanningContext())
+		assert.Equal(t, "", scanInfo.GetInputFiles())
+		assert.Equal(t, []string{}, scanInfo.Formats())
+		assert.Nil(t, scanInfo.EvidenceFlagWarnings())
+		assert.Equal(t, "", scanInfo.GetKubeconfigPath())
+		assert.Equal(t, k8sinterface.GetContextName(), scanInfo.GetClusterContextName())
+		assert.Equal(t, DefaultGitCloneDepth, scanInfo.EffectiveGitCloneDepth())
+		policy := scanInfo.GetWholeClusterPolicy()
+		assert.NotEmpty(t, policy)
+		scanInfo.Cleanup()
+		scanInfo.AddCleanup(func() {})
+	})
+}
+
+func TestAppendPolicyIdentifiers_TrimmingAndDeduplication(t *testing.T) {
+	t.Run("trims surrounding whitespace and deduplicates case-insensitively", func(t *testing.T) {
+		got := BuildPolicyIdentifiers([]string{"  nsa  ", "NSA", "mitre", "  MITRE  ", "C-0001", " c-0001 "}, apisv1.KindFramework)
+		want := []PolicyIdentifier{
+			{Kind: apisv1.KindFramework, Identifier: "nsa"},
+			{Kind: apisv1.KindFramework, Identifier: "mitre"},
+			{Kind: apisv1.KindFramework, Identifier: "C-0001"},
+		}
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("skips empty and whitespace-only identifiers", func(t *testing.T) {
+		got := BuildPolicyIdentifiers([]string{"", "   ", "nsa", "  ", ""}, apisv1.KindFramework)
+		want := []PolicyIdentifier{
+			{Kind: apisv1.KindFramework, Identifier: "nsa"},
+		}
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("appends to existing identifiers without duplicates", func(t *testing.T) {
+		existing := []PolicyIdentifier{
+			{Kind: apisv1.KindFramework, Identifier: "nsa"},
+		}
+		got := AppendPolicyIdentifiers(existing, []string{"  NSA  ", "mitre"}, apisv1.KindFramework)
+		want := []PolicyIdentifier{
+			{Kind: apisv1.KindFramework, Identifier: "nsa"},
+			{Kind: apisv1.KindFramework, Identifier: "mitre"},
+		}
+		assert.Equal(t, want, got)
+	})
+}
+
+func TestSetUseArtifactsFrom_IgnoresNonFrameworkArtifacts(t *testing.T) {
+	t.Run("excludes controls-inputs, attack-tracks, exceptions, and unrelated JSON objects from UseFrom", func(t *testing.T) {
+		dir := t.TempDir()
+		nsaPath := filepath.Join(dir, "nsa.json")
+		require.NoError(t, os.WriteFile(nsaPath, []byte(`{"name":"nsa","controls":[]}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalControlInputsFilename), []byte(`{"allowedRegistries":["docker.io"]}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalAttackTracksFilename), []byte(`{"apiVersion":"kubescape.io/v1alpha1","kind":"AttackTrack"}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalExceptionsFilename), []byte(`[]`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "unrelated.json"), []byte(`{"foo":"bar"}`), 0o600))
+
+		scanInfo := &ScanInfo{UseArtifactsFrom: dir}
+		require.NoError(t, scanInfo.setUseArtifactsFrom(context.Background()))
+
+		assert.Equal(t, []string{nsaPath}, scanInfo.UseFrom)
+		assert.Equal(t, filepath.Join(dir, LocalControlInputsFilename), scanInfo.ControlsInputs)
+		assert.Equal(t, filepath.Join(dir, LocalExceptionsFilename), scanInfo.UseExceptions)
+		assert.Equal(t, filepath.Join(dir, LocalAttackTracksFilename), scanInfo.AttackTracks)
+	})
+
+	t.Run("directory with only config/attack-track artifacts leaves UseFrom empty", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalControlInputsFilename), []byte(`{"allowedRegistries":["docker.io"]}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalAttackTracksFilename), []byte(`{"kind":"AttackTrack"}`), 0o600))
+
+		scanInfo := &ScanInfo{UseArtifactsFrom: dir}
+		require.NoError(t, scanInfo.setUseArtifactsFrom(context.Background()))
+
+		assert.Empty(t, scanInfo.UseFrom)
+	})
 }

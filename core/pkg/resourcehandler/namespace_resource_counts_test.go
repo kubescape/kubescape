@@ -17,13 +17,26 @@ func TestAddNamespaceResourceCounts_AccumulatesResourceSets(t *testing.T) {
 
 	addNamespaceResourceCounts(context.Background(), map[string]workloadinterface.IMetadata{
 		"deployment-a": newNamespaceCountResource("apps/v1", "Deployment", "deployment-a", "team-a"),
-	}, counts, nil)
+	}, counts, nil, nil)
 	addNamespaceResourceCounts(context.Background(), map[string]workloadinterface.IMetadata{
 		"service-a": newNamespaceCountResource("v1", "Service", "service-a", "team-a"),
 		"service-b": newNamespaceCountResource("v1", "Service", "service-b", "team-b"),
-	}, counts, nil)
+	}, counts, nil, nil)
 
 	assert.Equal(t, map[string]int{"team-a": 2, "team-b": 1}, counts)
+}
+
+// Resources kept only as kind-filter context are not scan targets and must not
+// inflate the per-namespace counts stored in the report metadata.
+func TestAddNamespaceResourceCounts_SkipsKindFilterContext(t *testing.T) {
+	counts := make(map[string]int)
+
+	addNamespaceResourceCounts(context.Background(), map[string]workloadinterface.IMetadata{
+		"deployment-a": newNamespaceCountResource("apps/v1", "Deployment", "deployment-a", "team-a"),
+		"service-a":    newNamespaceCountResource("v1", "ServiceAccount", "service-a", "team-a"),
+	}, counts, nil, map[string]struct{}{"service-a": {}})
+
+	assert.Equal(t, map[string]int{"team-a": 1}, counts)
 }
 
 func TestCollectAndStreamBatches_DeduplicatesSingleResourceNamespaceCount(t *testing.T) {

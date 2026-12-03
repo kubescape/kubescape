@@ -38,7 +38,7 @@ func loadComponentVulnSources(ctx context.Context, scanInfo *cautils.ScanInfo) (
 	failOnStale, maxDBAge := imagescan.ResolveDBAgeGate(scanInfo.FailOnStaleDB, scanInfo.FailOnStaleDBSet, scanInfo.MaxDBAge, scanInfo.MaxDBAgeSet)
 	distCfg, installCfg, shouldUpdate, err := imagescan.NewDefaultDBConfig(scanInfo.ListingURL, scanInfo.SkipDBUpdate, failOnStale)
 	if err != nil {
-		return componentVulnSources{}, fmt.Errorf("invalid Grype database URL %q: %w", scanInfo.ListingURL, err)
+		return componentVulnSources{}, fmt.Errorf("invalid Grype database URL %q: %w", imagescan.RedactDBURLCredentials(scanInfo.ListingURL), err)
 	}
 	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, scanInfo.UseDefaultMatchers, nil, shouldUpdate)
 	if err != nil {

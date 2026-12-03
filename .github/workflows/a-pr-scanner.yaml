@@ -44,7 +44,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         name: Installing go
         with:
           go-version-file: go.mod
@@ -60,7 +60,7 @@ jobs:
       - name: Check MCP structured errors
         run: bash .github/scripts/check_mcp_errors.sh
 
-      - uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         name: Setup Syft
 
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
@@ -87,3 +87,42 @@ jobs:
           version: v2.15.0
           args: --timeout 10m
           only-new-issues: true
+
+  windows-tests:
+    if: ${{ github.actor != 'kubescape' && !inputs.SKIP }}
+    name: Windows core tests
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        name: Installing go
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Test Windows installer upgrade safety
+        run: go test -v -count=1 -timeout 5m ./internal/ghworkflows -run '^TestInstallScriptWindowsUpgradeSafety$'
+        timeout-minutes: 5
+
+      - name: Test Windows core package suite
+        run: go test -v -count=1 ./core/core
+
+      - name: Test Windows policy getter
+        run: go test -v -count=1 ./core/cautils/getter
+
+      - name: Test Windows Terraform module source case
+        run: go test -v -count=1 ./core/cautils -run '^TestTerraformModuleCallWithSourceInOtherCase$'
+
+      - name: Test Windows fixhandler locks
+        run: go test -v -count=1 ./core/pkg/fixhandler -run '^TestWindowsLock_'
+
+      - name: Test Windows partitionstore disk errors
+        run: go test -v -count=1 ./core/pkg/resourcehandler/partitionstore -run '^TestIsDiskFull_WindowsErrors$'
+
+      - name: Test Windows file watcher
+        # A hang fails here with every goroutine's stack, not at the job timeout.
+        run: go test -v -count=1 -timeout 5m ./core/pkg/watch -run '^TestFileWatcher'

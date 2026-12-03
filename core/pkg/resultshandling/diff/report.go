@@ -14,20 +14,42 @@ import (
 	"syscall"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/exceptions"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	helpersv1 "github.com/kubescape/opa-utils/reporthandling/helpers/v1"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 )
 
+// ErrEncryptedReport is returned when attempting to diff an encrypted scan report.
+// Encrypted reports use randomized ciphertexts and data keys on each run, which
+// makes finding identities incomparable without decrypting them first.
+var ErrEncryptedReport = errors.New("cannot diff encrypted report: decrypt first with 'kubescape decrypt'")
+
+type rawEncryptionMetadata struct {
+	EncryptionMetadata *struct {
+		EncryptedDEK string `json:"encryptedDEK"`
+	} `json:"encryptionMetadata,omitempty"`
+}
+
 // These intentionally small report types parse only fields that affect diff
 // identity, severity, scope, and evaluation completeness. Unknown fields from
 // newer Kubescape versions remain forward compatible.
 type scanReport struct {
-	Results        []resultEntry  `json:"results"`
-	SummaryDetails summaryDetails `json:"summaryDetails"`
-	Metadata       reportMetadata `json:"metadata,omitempty"`
-	ScanCoverage   scanCoverage   `json:"scanCoverage,omitempty"`
+	Resources      []resourceEntry `json:"resources,omitempty"`
+	Results        []resultEntry   `json:"results"`
+	SummaryDetails summaryDetails  `json:"summaryDetails"`
+	Metadata       reportMetadata  `json:"metadata,omitempty"`
+	ScanCoverage   scanCoverage    `json:"scanCoverage,omitempty"`
+}
+
+type resourceEntry struct {
+	ResourceID string              `json:"resourceID"`
+	Source     *resourceSourceInfo `json:"source,omitempty"`
+}
+
+type resourceSourceInfo struct {
+	RelativePath string `json:"relativePath,omitempty"`
 }
 
 type resultEntry struct {
@@ -135,8 +157,10 @@ type notEvaluatedControl struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
-// maxReportSize bounds how many bytes of a report file are read.
-const maxReportSize = 64 << 20 // 64 MiB
+// MaxReportSize bounds how many bytes of a report are read.
+const MaxReportSize = 64 << 20 // 64 MiB
+
+const maxReportSize = MaxReportSize
 
 var (
 	errReportNotRegular = errors.New("report is not a regular file")
@@ -187,6 +211,24 @@ func loadReport(path string) (*scanReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	report, err := parseReport(data)
+	if err != nil {
+		if errors.Is(err, ErrEncryptedReport) {
+			return nil, fmt.Errorf("cannot diff encrypted report %q: decrypt first with 'kubescape decrypt': %w", path, ErrEncryptedReport)
+		}
+		return nil, err
+	}
+	return report, nil
+}
+
+// parseReport validates and parses the JSON bytes of one scan report. It is
+// the shared tail of loadReport and ComputeFromJSON, so a report held in memory
+// is held to exactly the checks a report file is.
+func parseReport(data []byte) (*scanReport, error) {
+	data, err := textencoding.DecodeBOM(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid report: %w", err)
+	}
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, fmt.Errorf("invalid report: expected a JSON object")
@@ -200,15 +242,35 @@ func loadReport(path string) (*scanReport, error) {
 		return nil, fmt.Errorf("invalid report: expected a JSON object")
 	}
 
+	if metadataJSON, exists := topLevel["metadata"]; exists && !isJSONNull(metadataJSON) {
+		var encCheck rawEncryptionMetadata
+		if err := json.Unmarshal(metadataJSON, &encCheck); err == nil && encCheck.EncryptionMetadata != nil && strings.TrimSpace(encCheck.EncryptionMetadata.EncryptedDEK) != "" {
+			return nil, ErrEncryptedReport
+		}
+	}
+	if encJSON, exists := topLevel["encryptionMetadata"]; exists && !isJSONNull(encJSON) {
+		var encDek struct {
+			EncryptedDEK string `json:"encryptedDEK"`
+		}
+		if err := json.Unmarshal(encJSON, &encDek); err == nil && strings.TrimSpace(encDek.EncryptedDEK) != "" {
+			return nil, ErrEncryptedReport
+		}
+	}
+
+	summaryJSON, hasSummary := topLevel["summaryDetails"]
 	resultsJSON, exists := topLevel["results"]
 	if !exists {
-		return nil, fmt.Errorf("invalid report: missing required results field; provide JSON output from kubescape scan")
+		if !hasSummary {
+			return nil, fmt.Errorf("invalid report: missing required results field; provide JSON output from kubescape scan")
+		}
+		// A scan in which no control matched any resource has no results, and
+		// its JSON output omits the key rather than writing an empty array.
+		resultsJSON = json.RawMessage("[]")
 	}
 	if isJSONNull(resultsJSON) {
 		return nil, fmt.Errorf("invalid report: results must be an array, not null")
 	}
-	summaryJSON, exists := topLevel["summaryDetails"]
-	if !exists {
+	if !hasSummary {
 		return nil, fmt.Errorf("invalid report: missing required summaryDetails field; provide JSON output from kubescape scan")
 	}
 	if isJSONNull(summaryJSON) {
@@ -225,6 +287,11 @@ func loadReport(path string) (*scanReport, error) {
 	if metadataJSON, exists := topLevel["metadata"]; exists && !isJSONNull(metadataJSON) {
 		if err := json.Unmarshal(metadataJSON, &report.Metadata); err != nil {
 			return nil, fmt.Errorf("invalid report metadata: %w", err)
+		}
+	}
+	if resourcesJSON, exists := topLevel["resources"]; exists && !isJSONNull(resourcesJSON) {
+		if err := json.Unmarshal(resourcesJSON, &report.Resources); err != nil {
+			return nil, fmt.Errorf("invalid report resources: %w", err)
 		}
 	}
 	if coverageJSON, exists := topLevel["scanCoverage"]; exists && !isJSONNull(coverageJSON) {
@@ -275,6 +342,9 @@ func validateReport(report *scanReport) error {
 	for resultIndex, result := range report.Results {
 		if strings.TrimSpace(result.ResourceID) == "" {
 			return fmt.Errorf("invalid report: results[%d].resourceID is empty", resultIndex)
+		}
+		if strings.Contains(result.ResourceID, "ENC[") {
+			return ErrEncryptedReport
 		}
 		for controlIndex, control := range result.AssociatedControls {
 			if strings.TrimSpace(control.ControlID) == "" {
@@ -439,6 +509,17 @@ func controlDefinitelyOutOfScope(report *scanReport, controlID string) bool {
 	return len(report.SummaryDetails.Controls) > 0 && !summaryContainsControl(report, controlID)
 }
 
+// ReasonBaseCoverageDegraded and ReasonHeadCoverageDegraded are the reasons a
+// failure is Incomparable when a gap in the base or the head report's scan
+// coverage could account for it (coverageGapAffects): the head failure may not
+// be new, or the base failure may not be resolved. Which gap it was, a policy
+// fallback or a resource type that was not read in full, the report's
+// scanCoverage says.
+const (
+	ReasonBaseCoverageDegraded = "base report has degraded scan coverage, so the head failure cannot be classified as new"
+	ReasonHeadCoverageDegraded = "head report has degraded scan coverage, so an absent failure is not a conclusive resolution"
+)
+
 func absentNewFailureRisk(report *scanReport, controlID string) string {
 	for _, control := range report.ScanCoverage.NotEvaluatedControls {
 		if control.ControlID == controlID {
@@ -446,7 +527,7 @@ func absentNewFailureRisk(report *scanReport, controlID string) string {
 		}
 	}
 	if coverageGapAffects(report.ScanCoverage, controlID) {
-		return "base report has degraded scan coverage, so the head failure cannot be classified as new"
+		return ReasonBaseCoverageDegraded
 	}
 	return ""
 }
@@ -484,7 +565,7 @@ func absentResolutionRisk(report *scanReport, controlID string) string {
 		}
 	}
 	if coverageGapAffects(report.ScanCoverage, controlID) {
-		return "head report has degraded scan coverage, so an absent failure is not a conclusive resolution"
+		return ReasonHeadCoverageDegraded
 	}
 	return ""
 }

@@ -17,16 +17,21 @@ deny contains msga if {
 
 	rule := role.rules[p]
 
-	# RBAC cannot authorize a top-level create through an entry carrying
-	# resourceNames, since the object has no name at authorization time, so such
-	# an entry grants no pod creation at all. Updating an existing pod is no
-	# substitute: spec.serviceAccountName is immutable once the pod exists.
-	unrestricted_rule(rule)
+	# A top-level create is authorized with the empty name, since the object has
+	# no name at authorization time, so an entry narrowed to other names grants no
+	# plain pod creation. Server-side apply is the exception (see creates_pods).
+	# Updating an existing pod is no substitute: spec.serviceAccountName is
+	# immutable once the pod exists.
+	creates_pods(role, rule)
 
 	subject := rolebinding.subjects[k]
 	is_same_subjects(subjectVector, subject)
 
-	finalpath := matched_paths(rule, i, j, k, p, verbs, api_groups, resources)
+	create_paths := matched_paths(rule, i, j, k, p, verbs, api_groups, resources)
+	finalpath := array.concat(create_paths, [path |
+		some path in apply_patch_paths(role, rule, i)
+		not path in create_paths
+	])
 
 	msga := {
 		"alertMessage": sprintf("Subject: %s-%s can create pods in privileged namespaces and assign them any service account", [subjectVector.kind, subjectVector.name]),
@@ -80,28 +85,132 @@ deny contains msga if {
 	}
 }
 
+# A pod is created either by a plain create, which needs an entry that admits
+# the empty name, or through server-side apply. Apply creates a missing object
+# with a patch request, and the API server authorizes that create with the
+# object's own name, so create and patch on pods reach a named pod even when
+# both are narrowed with resourceNames. The new pod can then name any service
+# account in the namespace. issue-token-secrets-v1, approve-csr-v1 and
+# create-persistentvolumes-v1 accept the same route. Only entries of this role
+# are paired, the same limitation those rules accept.
+creates_pods(_, rule) if grants_unnamed_requests(rule)
+
+creates_pods(role, rule) if {
+	some patch_rule in role.rules
+	pod_patch_rule(patch_rule)
+	names_overlap(rule, patch_rule)
+}
+
+pod_patch_rule(rule) if {
+	rule.apiGroups[_] in {"", "*"}
+	rule.resources[_] in {"pods", "*"}
+	rule.verbs[_] in {"patch", "*"}
+}
+
+# The patch entries that make a narrowed create reachable are evidence too. A
+# plain create needs no patch, so none is reported then.
+apply_patch_paths(role, rule, i) := [] if {
+	grants_unnamed_requests(rule)
+} else := paths if {
+	paths := sort([path |
+		some q
+		patch_rule := role.rules[q]
+		pod_patch_rule(patch_rule)
+		names_overlap(rule, patch_rule)
+		some field, values in {
+			"resources": {"pods", "*"},
+			"verbs": {"patch", "*"},
+			"apiGroups": {"", "*"},
+		}
+		value := patch_rule[field][l]
+		value in values
+		path := sprintf("relatedObjects[%d].rules[%d].%s[%d]", [i, q, field, l])
+	])
+}
+
+# The create and the patch have to reach one common pod name: create on "a" and
+# patch on "b" cannot create either pod. An unrestricted patch reaches whatever
+# valid pod name the create admits. Names are literal, as RBAC has no wildcard
+# form for resourceNames. Candidate names must be valid RFC 1123 DNS subdomains
+# (e.g. not wildcard patterns like "debug-*", empty string, or uppercase), as
+# invalid names can never correspond to a pod created via server-side apply.
+names_overlap(create_rule, patch_rule) if {
+	unrestricted_rule(patch_rule)
+	some name in create_rule.resourceNames
+	is_valid_pod_name(name)
+}
+
+names_overlap(create_rule, patch_rule) if {
+	some name in create_rule.resourceNames
+	is_valid_pod_name(name)
+	name in patch_rule.resourceNames
+}
+
+# A valid Kubernetes pod name must conform to RFC 1123 DNS subdomain format:
+# lower-case alphanumeric characters, '-' or '.', up to 253 characters,
+# and must start and end with an alphanumeric character.
+is_valid_pod_name(name) if {
+	is_string(name)
+	count(name) > 0
+	count(name) <= 253
+	regex.match("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", name)
+}
+
 # Which write verbs on a pod controller are reachable for this rule entry.
 #
 # Narrowing an entry with resourceNames does not protect the named controller:
 # update/patch on it still reach spec.template.spec.serviceAccountName, so the
 # subject can repoint an existing Deployment/DaemonSet/Job at an
-# admin-equivalent SA. Only create drops out, because RBAC cannot authorize a
-# top-level create through an entry carrying resourceNames.
-controller_write_verbs(rule) := ["create", "update", "patch", "*"] if {
-	unrestricted_rule(rule)
+# admin-equivalent SA. create is reachable only when the entry admits the empty
+# name a top-level create is authorized with, and update/patch only when it
+# admits the name of an object, which is never empty.
+controller_write_verbs(rule) := {verb |
+	some verb in ["create", "update", "patch", "*"]
+	controller_verb_reachable(rule, verb)
 }
 
-controller_write_verbs(rule) := ["update", "patch", "*"] if {
-	not unrestricted_rule(rule)
-}
+controller_verb_reachable(rule, "create") if grants_unnamed_requests(rule)
 
-# Kubernetes draws no distinction between an absent resourceNames and an
-# explicitly empty one: ResourceNameMatches returns true as soon as the list is
-# empty, so both mean the rule is not narrowed to named objects. Testing
-# definedness alone (not rule.resourceNames) would treat resourceNames: [] as
-# scoped and skip a subject that in fact holds unrestricted access.
+controller_verb_reachable(rule, "update") if names_any_object(rule)
+
+controller_verb_reachable(rule, "patch") if names_any_object(rule)
+
+controller_verb_reachable(rule, "*") if grants_unnamed_requests(rule)
+
+controller_verb_reachable(rule, "*") if names_any_object(rule)
+
+# Kubernetes draws no distinction between an absent resourceNames, a null one,
+# and an explicitly empty one: ResourceNameMatches returns true as soon as the
+# list is empty or absent, so all mean the rule is not narrowed to named objects.
+# Testing definedness alone (not rule.resourceNames) would treat resourceNames: []
+# as scoped and skip a subject that in fact holds unrestricted access.
+unrestricted_rule(rule) if object.get(rule, "resourceNames", null) == null
+
 unrestricted_rule(rule) if {
-	count(object.get(rule, "resourceNames", [])) == 0
+	names := rule.resourceNames
+	names != null
+	count(names) == 0
+}
+
+# A create, like a list or watch across a collection, is authorized with the
+# empty name, so resourceNames: [""] grants it as an unrestricted entry does.
+grants_unnamed_requests(rule) if unrestricted_rule(rule)
+
+grants_unnamed_requests(rule) if {
+	names := rule.resourceNames
+	names != null
+	"" in names
+}
+
+# Requests on an existing object carry its name, which is never empty and never
+# a wildcard (RBAC does not expand wildcards in resourceNames).
+names_any_object(rule) if unrestricted_rule(rule)
+
+names_any_object(rule) if {
+	names := rule.resourceNames
+	names != null
+	some name in names
+	not name in {"", "*"}
 }
 
 # A ClusterRoleBinding grants the role in every namespace, a RoleBinding only in
@@ -156,6 +265,42 @@ is_same_namespace(role, rolebinding) if {
 	role.metadata.namespace == rolebinding.metadata.namespace
 }
 
+# A manifest meant for "kubectl apply -n" may leave out the namespace, and the
+# subject aggregator pairs it with either side; comparing the fields would drop it.
+is_same_namespace(role, rolebinding) if {
+	role.kind == "Role"
+	not has_namespace(role)
+	not release_namespace(role)
+}
+
+is_same_namespace(role, rolebinding) if {
+	role.kind == "Role"
+	not has_namespace(role)
+	not has_namespace(rolebinding)
+}
+
+is_same_namespace(role, rolebinding) if {
+	role.kind == "Role"
+	not has_namespace(role)
+	rolebinding.metadata.namespace == release_namespace(role)
+}
+
+is_same_namespace(role, rolebinding) if {
+	role.kind == "Role"
+	not has_namespace(rolebinding)
+}
+
+has_namespace(obj) if {
+	is_string(obj.metadata.namespace)
+	obj.metadata.namespace != ""
+}
+
+release_namespace(obj) := ns if {
+	is_string(obj.metadata.annotations["meta.helm.sh/release-namespace"])
+	obj.metadata.annotations["meta.helm.sh/release-namespace"] != ""
+	ns := obj.metadata.annotations["meta.helm.sh/release-namespace"]
+}
+
 is_same_subjects(subjectVector, subject) if {
 	subjectVector.kind == subject.kind
 	subjectVector.name == subject.name
@@ -166,4 +311,17 @@ is_same_subjects(subjectVector, subject) if {
 	subjectVector.kind == subject.kind
 	subjectVector.name == subject.name
 	subjectVector.apiGroup == subject.apiGroup
+}
+
+# A subject can carry neither qualifier. A ServiceAccount subject of a
+# RoleBinding may leave out its namespace, which the authorizer then reads as
+# the binding's own, and its apiGroup is empty, so the API server returns the
+# subject with neither field set. A User or Group manifest may also leave out
+# apiGroup, which the API server defaults. Both clauses above need one of the
+# fields to be present, so read them with a default here instead.
+is_same_subjects(subjectVector, subject) if {
+	subjectVector.kind == subject.kind
+	subjectVector.name == subject.name
+	object.get(subjectVector, "namespace", "") == object.get(subject, "namespace", "")
+	object.get(subjectVector, "apiGroup", "") == object.get(subject, "apiGroup", "")
 }

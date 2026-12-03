@@ -4,17 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
 	gitv5 "github.com/go-git/go-git/v5"
-	"github.com/kubescape/go-logger"
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/internal/testutils"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -24,7 +27,6 @@ import (
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gopkg.in/op/go-logging.v1"
 )
 
 type indentationTestCase struct {
@@ -34,9 +36,7 @@ type indentationTestCase struct {
 }
 
 func NewFixHandlerMock() (*FixHandler, error) {
-	backendLoggerLeveled := logging.AddModuleLevel(logging.NewLogBackend(logger.L().GetWriter(), "", 0))
-	backendLoggerLeveled.SetLevel(logging.ERROR, "")
-	yqlib.GetLogger().SetBackend(backendLoggerLeveled)
+	yqlib.GetLogger().SetLevel(slog.LevelError)
 
 	return &FixHandler{
 		fixInfo:       &metav1.FixInfo{},
@@ -107,17 +107,25 @@ func getTestCases() []indentationTestCase {
 			`select(di==0).spec.containers += {"name": "redis", "image": "redis"}`,
 			"inserts/tc-10-01-expected.yaml",
 		},
-		{
-			"inserts/tc-11-00-input-list-insert-new-mapping-crlf-newlines.yaml",
-			`select(di==0).spec.containers += {"name": "redis", "image": "redis"}`,
-			"inserts/tc-11-01-expected.yaml",
-		},
 
 		// Starts with ---
 		{
 			"inserts/tc-12-00-begin-with-document-separator.yaml",
 			"select(di==0).spec.containers[0].securityContext.allowPrivilegeEscalation |= false",
 			"inserts/tc-12-01-expected.yaml",
+		},
+		// InitContainers Scenario
+		{
+			"inserts/tc-13-00-input-initcontainers-insert.yaml",
+			"select(di==0).spec.initContainers[0].securityContext.allowPrivilegeEscalation |= false",
+			"inserts/tc-13-01-expected.yaml",
+		},
+		// Multi-container Scenario
+		{
+			"inserts/tc-14-00-input-multicontainer-insert.yaml",
+			`select(di==0).spec.containers[0].securityContext.allowPrivilegeEscalation |= false |
+			 select(di==0).spec.containers[1].securityContext.readOnlyRootFilesystem |= true`,
+			"inserts/tc-14-01-expected.yaml",
 		},
 
 		// Removal Scenarios
@@ -231,6 +239,27 @@ func TestApplyFixKeepsFormatting(t *testing.T) {
 	}
 }
 
+func TestApplyFixKeepsCRLFNewlines(t *testing.T) {
+	toCRLF := func(b []byte) string {
+		normalized := strings.ReplaceAll(string(b), "\r\n", "\n")
+		return strings.ReplaceAll(normalized, "\n", "\r\n")
+	}
+
+	inputRaw, err := os.ReadFile(filepath.Join(testutils.CurrentDir(), "testdata/inserts/tc-10-00-input-list-insert-new-mapping.yaml"))
+	require.NoError(t, err)
+	wantRaw, err := os.ReadFile(filepath.Join(testutils.CurrentDir(), "testdata/inserts/tc-10-01-expected.yaml"))
+	require.NoError(t, err)
+
+	input := toCRLF(inputRaw)
+	want := toCRLF(wantRaw)
+	require.Contains(t, input, "\r\n")
+	require.Contains(t, want, "\r\n")
+
+	got, err := ApplyFixToContent(t.Context(), input, `select(di==0).spec.containers += {"name": "redis", "image": "redis"}`)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+}
+
 // TestApplyFixToContent_EmptyLeadingDocument guards the regression from issue
 // #2495: a file whose first document is empty (a comment followed by "---") is
 // decoded inconsistently by go-yaml and yqlib. The source editor must use
@@ -248,6 +277,43 @@ func TestApplyFixToContent_EmptyLeadingDocument(t *testing.T) {
 		FixPathToValidYamlExpression("spec.template.spec.containers[0].image", "nginx:1.28", 1))
 	require.Error(t, err)
 	require.Empty(t, got)
+}
+
+// TestPreparedYAMLMatchesApplyFixToContent applies many expressions to one
+// PreparedYAML, in two orders, and expects the result of a fresh
+// ApplyFixToContent for each one. A change to the decoded documents would make
+// a later expression see a different source.
+func TestPreparedYAMLMatchesApplyFixToContent(t *testing.T) {
+	var expressions []string
+	for _, tc := range getTestCases() {
+		expressions = append(expressions, tc.yamlExpression)
+	}
+	expressions = append(expressions, `select(di==1).spec.x |= 1`, `not an expression ((`, "")
+
+	inputs, err := filepath.Glob(filepath.Join(testutils.CurrentDir(), "testdata", "*", "*-input*.yaml"))
+	require.NoError(t, err)
+	require.NotEmpty(t, inputs)
+	var all strings.Builder
+	for _, input := range inputs {
+		content, err := os.ReadFile(input)
+		require.NoError(t, err)
+		all.Write(content)
+		all.WriteString("\n---\n")
+	}
+
+	reversed := slices.Clone(expressions)
+	slices.Reverse(reversed)
+	for _, source := range []string{all.String(), "", "a: [1, 2\n"} {
+		prepared := PrepareYAML(source)
+		for _, order := range [][]string{expressions, reversed} {
+			for _, expression := range order {
+				want, wantErr := ApplyFixToContent(t.Context(), source, expression)
+				got, gotErr := prepared.Apply(t.Context(), expression)
+				assert.Equal(t, want, got, expression)
+				assert.Equal(t, wantErr, gotErr, expression)
+			}
+		}
+	}
 }
 
 // TestApplyFixToContent_TopLevelFlowSequence covers a flow collection that is not nested
@@ -278,13 +344,112 @@ func Test_fixPathToValidYamlExpression(t *testing.T) {
 		want string
 	}{
 		{
-			name: "fix path with boolean value",
+			name: "fix path with boolean true value",
 			args: args{
 				fixPath:             "spec.template.spec.containers[0].securityContext.privileged",
 				value:               "true",
 				documentIndexInYaml: 2,
 			},
 			want: "select(di==2).spec.template.spec.containers[0].securityContext.privileged |= true",
+		},
+		{
+			name: "fix path with boolean false value",
+			args: args{
+				fixPath:             "spec.template.spec.containers[0].securityContext.privileged",
+				value:               "false",
+				documentIndexInYaml: 0,
+			},
+			want: "select(di==0).spec.template.spec.containers[0].securityContext.privileged |= false",
+		},
+		{
+			name: "fix path with uppercase boolean value",
+			args: args{
+				fixPath:             "spec.template.spec.containers[0].securityContext.privileged",
+				value:               "TRUE",
+				documentIndexInYaml: 0,
+			},
+			want: "select(di==0).spec.template.spec.containers[0].securityContext.privileged |= TRUE",
+		},
+		{
+			name: "fix path with titlecase True boolean value",
+			args: args{
+				fixPath:             "spec.template.spec.containers[0].securityContext.privileged",
+				value:               "True",
+				documentIndexInYaml: 0,
+			},
+			want: "select(di==0).spec.template.spec.containers[0].securityContext.privileged |= True",
+		},
+		{
+			name: "fix path with titlecase False boolean value",
+			args: args{
+				fixPath:             "spec.template.spec.containers[0].securityContext.privileged",
+				value:               "False",
+				documentIndexInYaml: 0,
+			},
+			want: "select(di==0).spec.template.spec.containers[0].securityContext.privileged |= False",
+		},
+		{
+			name: "fix path with uppercase FALSE boolean value",
+			args: args{
+				fixPath:             "spec.template.spec.containers[0].securityContext.privileged",
+				value:               "FALSE",
+				documentIndexInYaml: 0,
+			},
+			want: "select(di==0).spec.template.spec.containers[0].securityContext.privileged |= FALSE",
+		},
+		{
+			name: "fix path with mixed-case tRuE string value",
+			args: args{
+				fixPath:             "metadata.labels.tier",
+				value:               "tRuE",
+				documentIndexInYaml: 0,
+			},
+			want: "select(di==0).metadata.labels.tier |= \"tRuE\"",
+		},
+		{
+			name: "fix path with mixed-case fAlSe string value",
+			args: args{
+				fixPath:             "metadata.labels.tier",
+				value:               "fAlSe",
+				documentIndexInYaml: 0,
+			},
+			want: "select(di==0).metadata.labels.tier |= \"fAlSe\"",
+		},
+		{
+			name: "fix path with single letter t string value",
+			args: args{
+				fixPath:             "metadata.labels.tier",
+				value:               "t",
+				documentIndexInYaml: 0,
+			},
+			want: "select(di==0).metadata.labels.tier |= \"t\"",
+		},
+		{
+			name: "fix path with single letter f string value",
+			args: args{
+				fixPath:             "metadata.labels.tier",
+				value:               "f",
+				documentIndexInYaml: 0,
+			},
+			want: "select(di==0).metadata.labels.tier |= \"f\"",
+		},
+		{
+			name: "fix path with single letter uppercase T string value",
+			args: args{
+				fixPath:             "metadata.labels.tier",
+				value:               "T",
+				documentIndexInYaml: 0,
+			},
+			want: "select(di==0).metadata.labels.tier |= \"T\"",
+		},
+		{
+			name: "fix path with single letter uppercase F string value",
+			args: args{
+				fixPath:             "metadata.labels.tier",
+				value:               "F",
+				documentIndexInYaml: 0,
+			},
+			want: "select(di==0).metadata.labels.tier |= \"F\"",
 		},
 		{
 			name: "fix path with string value",
@@ -545,6 +710,101 @@ spec:
 			}
 		})
 	}
+}
+
+func TestGetFileString_OversizedFileRejected(t *testing.T) {
+	t.Setenv(cautils.MaxFileSizeEnvVar, "") // empty falls back to DefaultMaxFileSize
+
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "manifest.yaml")
+	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(cautils.DefaultMaxFileSize+1))
+	require.NoError(t, f.Close())
+
+	_, err = GetFileString(filePath)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrManifestTooLarge)
+}
+
+func TestGetFileString_NonRegularFileRejected(t *testing.T) {
+	if _, err := os.Stat("/dev/null"); err == nil {
+		_, err := GetFileString("/dev/null")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrManifestNotRegular)
+	}
+}
+
+func TestGetFileString_DirectoryRejected(t *testing.T) {
+	dir := t.TempDir()
+	_, err := GetFileString(dir)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrManifestNotRegular)
+	assert.Contains(t, err.Error(), "is a directory, not a file")
+}
+
+func TestGetFileString_MaxFileSizeEnvVar(t *testing.T) {
+	t.Run("lower override", func(t *testing.T) {
+		t.Setenv(cautils.MaxFileSizeEnvVar, "100")
+
+		dir := t.TempDir()
+		overLimitFile := filepath.Join(dir, "manifest.yaml")
+		require.NoError(t, os.WriteFile(overLimitFile, make([]byte, 200), 0o600))
+
+		_, err := GetFileString(overLimitFile)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrManifestTooLarge)
+
+		underLimitFile := filepath.Join(dir, "valid_manifest.yaml")
+		require.NoError(t, os.WriteFile(underLimitFile, []byte("valid content"), 0o600))
+
+		data, err := GetFileString(underLimitFile)
+		require.NoError(t, err)
+		assert.Equal(t, "valid content", data)
+	})
+
+	t.Run("higher override", func(t *testing.T) {
+		raisedLimit := cautils.DefaultMaxFileSize + 1024
+		t.Setenv(cautils.MaxFileSizeEnvVar, fmt.Sprintf("%d", raisedLimit))
+
+		dir := t.TempDir()
+		overDefaultFile := filepath.Join(dir, "manifest.yaml")
+		f, err := os.OpenFile(overDefaultFile, os.O_CREATE|os.O_WRONLY, 0o600)
+		require.NoError(t, err)
+		require.NoError(t, f.Truncate(cautils.DefaultMaxFileSize+100))
+		require.NoError(t, f.Close())
+
+		data, err := GetFileString(overDefaultFile)
+		require.NoError(t, err)
+		assert.Len(t, data, int(cautils.DefaultMaxFileSize+100))
+	})
+}
+
+func TestGetMaxManifestSize_DefaultsAndFallbacks(t *testing.T) {
+	t.Run("default limit when unset", func(t *testing.T) {
+		require.NoError(t, os.Unsetenv(cautils.MaxFileSizeEnvVar))
+		assert.Equal(t, cautils.DefaultMaxFileSize, getMaxManifestSize())
+	})
+
+	t.Run("valid override", func(t *testing.T) {
+		t.Setenv(cautils.MaxFileSizeEnvVar, "1234567")
+		assert.Equal(t, int64(1234567), getMaxManifestSize())
+	})
+
+	t.Run("invalid value falls back to default", func(t *testing.T) {
+		t.Setenv(cautils.MaxFileSizeEnvVar, "invalid")
+		assert.Equal(t, cautils.DefaultMaxFileSize, getMaxManifestSize())
+	})
+
+	t.Run("negative value falls back to default", func(t *testing.T) {
+		t.Setenv(cautils.MaxFileSizeEnvVar, "-50")
+		assert.Equal(t, cautils.DefaultMaxFileSize, getMaxManifestSize())
+	})
+
+	t.Run("math.MaxInt64 falls back to default", func(t *testing.T) {
+		t.Setenv(cautils.MaxFileSizeEnvVar, "9223372036854775807")
+		assert.Equal(t, cautils.DefaultMaxFileSize, getMaxManifestSize())
+	})
 }
 
 func TestDetermineNewlineSeparator(t *testing.T) {
@@ -986,6 +1246,16 @@ func TestGetFilePathAndIndex(t *testing.T) {
 	}
 }
 
+func TestNewFixHandler_NilFixInfo(t *testing.T) {
+	_, err := NewFixHandler(nil)
+	assert.Error(t, err)
+	assert.Equal(t, "uninitialized fix parameters", err.Error())
+
+	_, err = NewFixHandlerWithRoot(nil, nil)
+	assert.Error(t, err)
+	assert.Equal(t, "uninitialized fix parameters", err.Error())
+}
+
 func TestNewFixHandler_WrongJSON(t *testing.T) {
 	// Regression test: arbitrary JSON must return invalidReportFileErr, not unsupported-target error
 	reportJSON := `{"key":"value"}`
@@ -1409,4 +1679,35 @@ func TestWriteFixesToFile_RejectsChangedManifest(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestNewFixHandler_PaddedBasePath: a valid --base-path with surrounding whitespace is
+// accepted (the CLI trims it, direct callers may not), and the stored value is the
+// trimmed one, so a resource below it keeps its own source path instead of falling
+// back to the report-wide root.
+func TestNewFixHandler_PaddedBasePath(t *testing.T) {
+	trusted, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	report := reporthandlingv2.PostureReport{
+		Metadata: reporthandlingv2.Metadata{
+			ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.Directory},
+			ContextMetadata: reporthandlingv2.ContextMetadata{
+				DirectoryContextMetadata: &reporthandlingv2.DirectoryContextMetadata{BasePath: trusted},
+			},
+		},
+	}
+	raw, err := json.Marshal(report)
+	require.NoError(t, err)
+	reportFile := filepath.Join(trusted, "report.json")
+	require.NoError(t, os.WriteFile(reportFile, raw, 0o600))
+
+	fixInfo := &metav1.FixInfo{ReportFile: reportFile, BasePath: "  " + trusted + "\t"}
+	handler, err := NewFixHandler(fixInfo)
+	require.NoError(t, err)
+	assert.Equal(t, trusted, handler.fixInfo.BasePath)
+
+	sourcePath := filepath.Join(trusted, "deploy.yaml")
+	require.NoError(t, os.WriteFile(sourcePath, []byte("kind: Deployment\n"), 0o600))
+	resource := &reporthandling.Resource{Source: &reporthandling.Source{Path: sourcePath}}
+	assert.Equal(t, sourcePath, handler.resourceBasePath(resource), "a resource below the padded base path must keep its source path")
 }

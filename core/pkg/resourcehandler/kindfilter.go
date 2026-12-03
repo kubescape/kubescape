@@ -73,6 +73,13 @@ func filterQueryableResourcesByKind(queryableResources QueryableResources, scanI
 		if kind == "" || filters.allows(kind) {
 			continue
 		}
+		// RBAC objects are still listed: a control such as C-0272 decides a
+		// workload's verdict from the ServiceAccount and bindings that grant it
+		// permissions. applyKindFilter keeps them as evaluation context and
+		// keeps them out of the report.
+		if _, context := kindFilterContextKinds[strings.ToLower(kind)]; context {
+			continue
+		}
 		skipped[queryableResources[key].GroupVersionResourceTriplet] = struct{}{}
 		delete(queryableResources, key)
 	}
@@ -128,10 +135,29 @@ func kindAllowed(kind string, include, exclude map[string]struct{}) bool {
 	return true
 }
 
+// kindFilterContextKinds lists the kinds a control may join on to decide a
+// verdict about another resource: the ServiceAccount, role and binding objects
+// behind a workload's effective permissions. The kind filters narrow what is
+// scanned and reported, but dropping these objects makes controls such as
+// C-0272 pass a workload that can act as cluster admin. They are kept for
+// evaluation only; their own results are dropped before the report is built.
+var kindFilterContextKinds = map[string]struct{}{
+	"serviceaccount":     {},
+	"role":               {},
+	"clusterrole":        {},
+	"rolebinding":        {},
+	"clusterrolebinding": {},
+}
+
 // applyKindFilter removes resources that do not satisfy the kind filters
 // expressed by scanInfo.IncludeKinds and scanInfo.ExcludeKinds. It modifies
 // both allResources (the full object store) and k8sResources (the GVR→ID
 // index) so that downstream OPA evaluation never sees a filtered-out resource.
+//
+// The returned set holds the IDs of resources kept only as evaluation context
+// (see kindFilterContextKinds). Callers must keep it on the session so the
+// results produced for those resources can be dropped before reporting, and
+// so a kind the user filtered out never shows up as a scanned resource.
 //
 // singleScan is the explicit workload targeted by a single-resource scan
 // (sessionObj.SingleResourceScan). When non-nil and its kind would be excluded
@@ -145,15 +171,15 @@ func applyKindFilter(
 	allResources map[string]workloadinterface.IMetadata,
 	scanInfo *cautils.ScanInfo,
 	singleScan workloadinterface.IMetadata,
-) error {
+) (map[string]struct{}, error) {
 	filters := newKindFilters(scanInfo)
 	if !filters.active() {
-		return nil
+		return nil, nil
 	}
 
 	if singleScan != nil {
 		if !filters.allows(singleScan.GetKind()) {
-			return fmt.Errorf(
+			return nil, fmt.Errorf(
 				"kind filter excludes the explicitly requested scan target %q (kind: %s); "+
 					"adjust --include-kinds / --exclude-kinds or remove the conflicting filter",
 				singleScan.GetName(), singleScan.GetKind(),
@@ -161,16 +187,25 @@ func applyKindFilter(
 		}
 	}
 
+	var context map[string]struct{}
 	removed := make(map[string]struct{})
 	for id, res := range allResources {
-		if !filters.allows(res.GetKind()) {
-			removed[id] = struct{}{}
-			delete(allResources, id)
+		if filters.allows(res.GetKind()) {
+			continue
 		}
+		if _, kept := kindFilterContextKinds[strings.ToLower(res.GetKind())]; kept {
+			if context == nil {
+				context = make(map[string]struct{})
+			}
+			context[id] = struct{}{}
+			continue
+		}
+		removed[id] = struct{}{}
+		delete(allResources, id)
 	}
 
 	if len(removed) == 0 {
-		return nil
+		return context, nil
 	}
 
 	logger.L().Debug("kind filter removed resources",
@@ -192,5 +227,5 @@ func applyKindFilter(
 			k8sResources[gvr] = kept
 		}
 	}
-	return nil
+	return context, nil
 }

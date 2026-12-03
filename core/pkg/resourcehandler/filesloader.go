@@ -9,11 +9,11 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	giturl "github.com/kubescape/go-git-url"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
-	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
@@ -21,6 +21,10 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling"
 	"k8s.io/apimachinery/pkg/version"
 )
+
+// ErrNoScannableResources is wrapped by the error for a local input that has
+// files, but no Kubernetes object in them.
+var ErrNoScannableResources = errors.New("no scannable Kubernetes resources found")
 
 // FileResourceHandler handle resources from files and URLs
 type FileResourceHandler struct{}
@@ -42,25 +46,49 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	// load resources from all input paths
 	mappedResources := map[string][]workloadinterface.IMetadata{}
 	var inputs []loadedInput
+	var inputErrors []error
 	for path := range scanInfo.InputPatterns {
 		var input loadedInput
 		var skipped []cautils.SkippedManifest
+		var ignoreFile string
 		var err error
 
+		cloneDepth := scanInfo.EffectiveGitCloneDepth()
 		helmValueOpts := helmValueOptionsFromScanInfo(scanInfo)
 		if scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
 			// A chart-and-file input names one workload, leaving nothing to narrow.
-			input.sources, input.workloads, err = getWorkloadFromHelmChart(ctx, scanInfo.InputPatterns[path], scanInfo.ChartPath, scanInfo.FilePath, helmValueOpts)
+			input.sources, input.workloads, err = getWorkloadFromHelmChart(ctx, scanInfo.InputPatterns[path], scanInfo.ChartPath, scanInfo.FilePath, helmValueOpts, cloneDepth, scanInfo.WorkspaceDir)
 		} else {
 			pathFilter, filterErr := pathFilterFromScanInfo(ctx, scanInfo.InputPatterns[path], scanInfo)
 			if filterErr != nil {
-				return nil, allResources, nil, nil, filterErr
+				err = filterErr
+				// Record the ignore file the error names. The anonymizer
+				// can't find it again from the input for a repository cloned
+				// with another depth, or a directory gone by then.
+				var ignoreErr *cautils.IgnoreFileError
+				if errors.As(filterErr, &ignoreErr) {
+					ignoreFile = ignoreErr.Path
+				}
+			} else {
+				input.terraformLocations = map[string]cautils.SourceLocation{}
+				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, scanInfo.WorkspaceDir)
+				input.remote = remoteName(scanInfo.InputPatterns[path], cloneDepth)
 			}
-			input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, scanInfo.WorkspaceDir)
-			input.remote = remoteName(scanInfo.InputPatterns[path])
 		}
 		sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, skipped...)
 		if err != nil {
+			if len(scanInfo.InputPatterns) > 1 {
+				logger.L().Ctx(ctx).Warning("failed to load input path, skipping",
+					helpers.String("path", scanInfo.InputPatterns[path]),
+					helpers.Error(err))
+				sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, cautils.SkippedManifest{
+					Path:       scanInfo.InputPatterns[path],
+					Reason:     fmt.Sprintf("failed to load input: %v", err),
+					IgnoreFile: ignoreFile,
+				})
+				inputErrors = append(inputErrors, fmt.Errorf("input %q: %w", scanInfo.InputPatterns[path], err))
+				continue
+			}
 			return nil, allResources, nil, nil, err
 		}
 		if len(input.workloads) == 0 {
@@ -69,22 +97,35 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		inputs = append(inputs, input)
 	}
 
+	if len(inputs) == 0 && len(inputErrors) > 0 {
+		return nil, allResources, nil, nil, errors.Join(inputErrors...)
+	}
+
 	anchorInputs(ctx, inputs)
 	for _, input := range inputs {
 		maps.Copy(sessionObj.ResourceSource, input.sources)
+		if len(input.terraformLocations) > 0 {
+			if sessionObj.TerraformSourceLocations == nil {
+				sessionObj.TerraformSourceLocations = map[string]cautils.SourceLocation{}
+			}
+			maps.Copy(sessionObj.TerraformSourceLocations, input.terraformLocations)
+		}
 
 		// map all resources: map["/apiVersion/version/kind"][]<k8s workloads>
 		addWorkloadsToResourcesMap(mappedResources, input.workloads)
 	}
 
-	// locate input k8s object in the mapped resources - if not found or not a valid resource, return error
-	var err error
-	if sessionObj.SingleResourceScan, err = findScanObjectResource(mappedResources, scanInfo.ScanObject); err != nil {
+	sessionObj.SingleResourceScan = nil
+	selected, err := findScanObjectResource(mappedResources, scanInfo.ScanObject)
+	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-
-	if sessionObj.SingleResourceScan != nil && k8sinterface.WorkloadHasParent(sessionObj.SingleResourceScan) {
-		return nil, nil, nil, nil, fmt.Errorf("resource %s has a parent and cannot be scanned", sessionObj.SingleResourceScan.GetID())
+	if selected != nil {
+		workload := workloadinterface.NewWorkloadObj(selected.GetObject())
+		sessionObj.SingleResourceScan = workload
+		if workloadHasParent(workload.GetObject()) {
+			return nil, nil, nil, nil, fmt.Errorf("resource %s has a parent and cannot be scanned", workload.GetID())
+		}
 	}
 
 	scanningScope := cautils.GetScanningScope(sessionObj.Metadata.ContextMetadata)
@@ -116,11 +157,13 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 
 	logger.L().StopSuccess("Done accessing local objects")
 	// save input resource in resource maps
-	addSingleResourceToResourceMaps(k8sResources, allResources, sessionObj.SingleResourceScan, offlineResolver)
+	addSingleResourceToResourceMaps(k8sResources, allResources, selected, offlineResolver)
 
-	if err := applyKindFilter(k8sResources, allResources, scanInfo, sessionObj.SingleResourceScan); err != nil {
+	context, err := applyKindFilter(k8sResources, allResources, scanInfo, sessionObj.SingleResourceScan)
+	if err != nil {
 		return nil, nil, nil, nil, err
 	}
+	sessionObj.KindFilterContext = context
 
 	return k8sResources, allResources, externalResources, excludedRulesMap, nil
 }
@@ -132,6 +175,9 @@ type loadedInput struct {
 	remote    string // stable name of a cloned remote repository; "" for a local input
 	sources   map[string]reporthandling.Source
 	workloads []workloadinterface.IMetadata
+	// terraformLocations is the Terraform resource block of each resource
+	// converted from a .tf file, by resource ID.
+	terraformLocations map[string]cautils.SourceLocation
 }
 
 // anchorInputs keeps the resources of a scan with several roots apart.
@@ -214,8 +260,8 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 
 // remoteName names a cloned remote repository by host, owner, repository and
 // branch. It returns "" for a local input.
-func remoteName(input string) string {
-	if cautils.GetClonedPath(input) == "" {
+func remoteName(input string, depthOpt ...int) string {
+	if cautils.GetClonedPath(input, depthOpt...) == "" {
 		return ""
 	}
 	gitURL, err := giturl.NewGitAPI(input)
@@ -367,7 +413,7 @@ func pathFilterFromScanInfo(ctx context.Context, input string, scanInfo *cautils
 		return nil, nil
 	}
 
-	filter, err := cautils.NewScanPathFilter(input, scanInfo.ExcludePaths, !scanInfo.NoIgnoreFile)
+	filter, err := cautils.NewScanPathFilter(input, scanInfo.ExcludePaths, !scanInfo.NoIgnoreFile, scanInfo.EffectiveGitCloneDepth())
 	if err != nil {
 		return nil, err
 	}
@@ -381,26 +427,45 @@ func pathFilterFromScanInfo(ctx context.Context, input string, scanInfo *cautils
 	return filter, nil
 }
 
-func getWorkloadFromHelmChart(ctx context.Context, path, helmPath, workloadPath string, helmValueOpts cautils.HelmValueOptions) (map[string]reporthandling.Source, []workloadinterface.IMetadata, error) {
-	clonedRepo := cautils.GetClonedPath(path)
-
+func getWorkloadFromHelmChart(ctx context.Context, path, helmPath, workloadPath string, helmValueOpts cautils.HelmValueOptions, cloneDepth int, workspaceOpt ...string) (map[string]reporthandling.Source, []workloadinterface.IMetadata, error) {
+	clonedRepo := cautils.GetClonedPath(path, cloneDepth)
 	if clonedRepo != "" {
-		// if the repo was cloned, add the workload path to the cloned repo
 		workloadPath = filepath.Join(clonedRepo, workloadPath)
-	} else {
-		// if the repo was not cloned
-		clonedRepo = path
 	}
 
-	// Get repo root
-	repoRoot, gitRepo := extractGitRepo(clonedRepo)
-
-	helmSourceToWorkloads, helmSourceToChart, _, err := cautils.LoadResourcesFromHelmCharts(ctx, helmPath, helmValueOpts)
+	helmSourceToWorkloads, helmSourceToChart, _, err := cautils.LoadResourcesFromHelmChartsFiltered(ctx, helmPath, helmValueOpts, nil, nil, workspaceOpt...)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	wlSource, ok := helmSourceToWorkloads[workloadPath]
+	templatePath := workloadPath
+	if clonedRepo == "" {
+		templatePath, err = filepath.Abs(workloadPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("resolve Helm workload path %q: %w", workloadPath, err)
+		}
+	}
+
+	wlSource, ok := helmSourceToWorkloads[templatePath]
+	if ok && clonedRepo == "" {
+		// filepath.Abs can collapse "link/.." before the filesystem resolves the symlink.
+		requested, statErr := os.Stat(workloadPath)
+		if statErr == nil {
+			template, templateErr := os.Stat(templatePath)
+			ok = templateErr == nil && os.SameFile(requested, template)
+		} else {
+			// A packaged template's path can be missing or have a non-directory component.
+			ok = errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, syscall.ENOTDIR)
+		}
+	}
+	if !ok && clonedRepo == "" {
+		var ambiguous bool
+		templatePath, ambiguous = findLocalHelmTemplateAlias(workloadPath, helmSourceToWorkloads, workspaceOpt...)
+		if ambiguous {
+			return nil, nil, fmt.Errorf("workload %s matches multiple templates in chart %s", workloadPath, helmPath)
+		}
+		wlSource, ok = helmSourceToWorkloads[templatePath]
+	}
 	if !ok {
 		return nil, nil, fmt.Errorf("workload %s not found in chart %s", workloadPath, helmPath)
 	}
@@ -409,12 +474,17 @@ func getWorkloadFromHelmChart(ctx context.Context, path, helmPath, workloadPath 
 		return nil, nil, fmt.Errorf("workload %s found multiple times in chart %s", workloadPath, helmPath)
 	}
 
-	helmChart, ok := helmSourceToChart[workloadPath]
+	helmChart, ok := helmSourceToChart[templatePath]
 	if !ok {
 		return nil, nil, fmt.Errorf("helmChart not found for workload %s", workloadPath)
 	}
 
-	workloadSource := getWorkloadSourceHelmChart(repoRoot, helmPath, gitRepo, helmChart)
+	repoPath := filepath.Dir(templatePath)
+	if clonedRepo != "" {
+		repoPath = clonedRepo
+	}
+	repoRoot, gitRepo := extractGitRepo(repoPath)
+	workloadSource := getWorkloadSourceHelmChart(repoRoot, templatePath, gitRepo, helmChart)
 
 	workloadIDToSource := make(map[string]reporthandling.Source, 1)
 	workloadIDToSource[wlSource[0].GetID()] = workloadSource
@@ -426,8 +496,29 @@ func getWorkloadFromHelmChart(ctx context.Context, path, helmPath, workloadPath 
 
 }
 
+func findLocalHelmTemplateAlias(workloadPath string, templates map[string][]workloadinterface.IMetadata, workspaceOpt ...string) (match string, ambiguous bool) {
+	if len(workspaceOpt) > 0 && workspaceOpt[0] != "" && !pathcontainment.IsPathContained(workspaceOpt[0], workloadPath) {
+		return "", false
+	}
+	requested, err := os.Stat(workloadPath)
+	if err != nil || !requested.Mode().IsRegular() {
+		return "", false
+	}
+	for templatePath := range templates {
+		template, err := os.Stat(templatePath)
+		if err != nil || !os.SameFile(requested, template) {
+			continue
+		}
+		if match != "" {
+			return "", true
+		}
+		match = templatePath
+	}
+	return match, false
+}
+
 func getWorkloadSourceHelmChart(repoRoot string, source string, gitRepo *cautils.LocalGitRepository, helmChart cautils.Chart) reporthandling.Source {
-	relSource, err := filepath.Rel(repoRoot, source)
+	relSource, err := cautils.RelativeToRoot(repoRoot, source)
 	if err == nil {
 		source = relSource
 	}
@@ -494,14 +585,16 @@ func excludeFilesUnderDirectories(sourceToWorkloads map[string][]workloadinterfa
 // source file it came from. When workspace containment is configured via workspaceOpt,
 // external references and symlinks outside the workspace are contained or skipped.
 func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, workspaceOpt ...string) (map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
-	_, workloadIDToSource, workloads, skips, err := getResourcesFromInput(ctx, path, helmValueOpts, pathFilter, workspaceOpt...)
+	_, workloadIDToSource, workloads, skips, err := getResourcesFromInput(ctx, path, helmValueOpts, pathFilter, cautils.DefaultGitCloneDepth, nil, workspaceOpt...)
 	return workloadIDToSource, workloads, skips, err
 }
 
 // getResourcesFromInput loads one scan input. It also returns the local root the
 // input's paths are reported against, or "" for a cloned remote repository, whose
-// temporary checkout must not leak into resource IDs.
-func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
+// temporary checkout must not leak into resource IDs. When terraformLocations
+// is not nil, it is filled with the Terraform resource block of each resource
+// converted from a .tf file, by resource ID.
+func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
 		workspaceDir = workspaceOpt[0]
@@ -511,14 +604,16 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	var workloads []workloadinterface.IMetadata
 	var allSkips []cautils.SkippedManifest
 
-	clonedRepo := cautils.GetClonedPath(path)
+	clonedRepo := cautils.GetClonedPath(path, cloneDepth)
 	if clonedRepo != "" {
 		// if the repo was cloned, add the workload path to the cloned repo
 		path = clonedRepo
 	}
 
-	// Get repo root
-	repoRoot, gitRepo := extractGitRepo(path)
+	// Get repo root. A glob input is not a path on disk: anchor it at the
+	// directory file discovery walks, as the ignore file and --watch already do.
+	rootInput, isGlob := cautils.GlobInputRoot(path)
+	repoRoot, gitRepo := extractGitRepo(rootInput)
 
 	// when scanning a single file, we consider the repository root to be
 	// the directory of the scanned file. This applies to every file type: a
@@ -535,6 +630,7 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
+	allSkips = append(allSkips, kustomizeResult.Skipped...)
 
 	// Charts owned by a successful Kustomize build must not also be rendered as
 	// standalone Helm releases. Unreferenced charts remain in generic discovery.
@@ -558,30 +654,32 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// generic Helm renderer left them alone. CRDs are filtered separately according
 	// to includeCRDs, so an omitted CRD remains available to the raw-file pass.
 	coveredChartDirectories := append(append([]string{}, renderedCharts...), ownedHelmCharts...)
-	sourceToWorkloads, fileSkips, err := cautils.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, workspaceDir)
+	sourceToWorkloads, fileSkips, filesErr := cautils.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, workspaceDir)
 	allSkips = append(allSkips, fileSkips...)
-	filesErr := err
-	if err != nil && !errors.Is(err, cautils.ErrNoManifestFiles) {
-		return "", nil, nil, allSkips, err
+	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, workspaceDir)...)
+	allSkips = cautils.DeduplicateSkippedManifests(allSkips)
+	if filesErr != nil && !errors.Is(filesErr, cautils.ErrNoManifestFiles) {
+		if !errors.Is(filesErr, cautils.ErrManifestsNotLoaded) {
+			return "", nil, nil, allSkips, filesErr
+		}
+		// A directory or glob can still have resources from the other loaders.
+		// A malformed file named as the input must still fail immediately.
+		if !isGlob {
+			info, statErr := os.Stat(path)
+			if statErr != nil || !info.IsDir() {
+				return "", nil, nil, allSkips, filesErr
+			}
+		}
 	}
-	terraformSourceToWorkloads, err := cautils.LoadResourcesFromTerraformFiltered(ctx, path, pathFilter, workspaceDir)
+	terraformSourceToWorkloads, terraformSkips, terraformPathLocations, err := cautils.LoadResourcesFromTerraformWithLocations(ctx, path, pathFilter, workspaceDir)
+	allSkips = append(allSkips, terraformSkips...)
 	if err != nil {
 		return "", nil, nil, allSkips, err
 	}
-	if filesErr != nil {
-		terraformWorkloads := 0
-		for _, ws := range terraformSourceToWorkloads {
-			terraformWorkloads += len(ws)
-		}
-		if terraformWorkloads == 0 {
-			return "", nil, nil, allSkips, filesErr
-		}
-	}
-
 	// merge Terraform-derived workloads, same pattern as the Kustomize block below
 	for source, ws := range terraformSourceToWorkloads {
 		workloads = append(workloads, ws...)
-		relSource, err := filepath.Rel(repoRoot, source)
+		relSource, err := cautils.RelativeToRoot(repoRoot, source)
 		if err == nil {
 			source = relSource
 		}
@@ -618,6 +716,14 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 
 		for i := range ws {
 			workloadIDToSource[ws[i].GetID()] = workloadSource
+			if terraformLocations == nil {
+				continue
+			}
+			if lw, ok := ws[i].(*localworkload.LocalWorkload); ok {
+				if location, ok := terraformPathLocations[lw.GetPath()]; ok {
+					terraformLocations[ws[i].GetID()] = location
+				}
+			}
 		}
 	}
 
@@ -632,7 +738,7 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		}
 		workloads = append(workloads, ws...)
 
-		relSource, err := filepath.Rel(repoRoot, source)
+		relSource, err := cautils.RelativeToRoot(repoRoot, source)
 
 		if err == nil {
 			source = relSource
@@ -720,22 +826,15 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		logger.L().Debug("helm templates found in local storage", helpers.Int("helmTemplates", len(helmSourceToWorkloads)), helpers.Int("workloads", len(workloads)))
 	}
 
-	// update workloads and workloadIDToSource with workloads from Kustomize directories
-	for source, ws := range kustomizeResult.SourceToWorkloads {
-		workloads = append(workloads, ws...)
-		// GetWorkloads keys its result by the rendered Kustomize directory's own path, so source
-		// (before it is rewritten to a repo-relative path below) is that directory's name — the
-		// correct owner for each entry even when several Kustomize directories were rendered.
-		kustomizeDirectoryName := source
-		relSource, err := filepath.Rel(repoRoot, source)
-
-		if err == nil {
-			source = relSource
+	// lastCommitOf looks each file up once: several resources can come from one.
+	commits := map[string]reporthandling.LastCommit{}
+	lastCommitOf := func(file string) reporthandling.LastCommit {
+		if commit, ok := commits[file]; ok {
+			return commit
 		}
-
 		var lastCommit reporthandling.LastCommit
 		if gitRepo != nil {
-			commitInfo, _ := gitRepo.GetFileLastCommit(source)
+			commitInfo, _ := gitRepo.GetFileLastCommit(file)
 			if commitInfo != nil {
 				lastCommit = reporthandling.LastCommit{
 					Hash:           commitInfo.SHA,
@@ -746,6 +845,22 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 				}
 			}
 		}
+		commits[file] = lastCommit
+		return lastCommit
+	}
+
+	// update workloads and workloadIDToSource with workloads from Kustomize directories
+	for source, ws := range kustomizeResult.SourceToWorkloads {
+		workloads = append(workloads, ws...)
+		// GetWorkloads keys its result by the rendered Kustomize directory's own path, so source
+		// (before it is rewritten to a repo-relative path below) is that directory's name — the
+		// correct owner for each entry even when several Kustomize directories were rendered.
+		kustomizeDirectoryName := source
+		relSource, err := cautils.RelativeToRoot(repoRoot, source)
+
+		if err == nil {
+			source = relSource
+		}
 
 		// Path carries the root RelativePath was computed against, so consumers can
 		// resolve the file without guessing at the scan's base
@@ -754,18 +869,35 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 			RelativePath:           source,
 			FileType:               reporthandling.SourceTypeKustomizeDirectory,
 			KustomizeDirectoryName: kustomizeDirectoryName,
-			LastCommit:             lastCommit,
+			LastCommit:             lastCommitOf(source),
 		}
 
 		for i := range ws {
-			workloadIDToSource[ws[i].GetID()] = workloadSource
+			id := ws[i].GetID()
+			workloadIDToSource[id] = kustomizeWorkloadSource(workloadSource, kustomizeResult.OriginFiles[id], repoRoot, lastCommitOf)
 		}
 	}
 
 	// Successful renderers already exclude their owned raw inputs. Preserve all
 	// remaining sources, even when their Kubernetes identities match.
 	if len(workloads) == 0 {
-		return "", nil, nil, allSkips, fmt.Errorf("no scannable Kubernetes resources found for input %q", path)
+		// Something was found but all of it was left out, such as Terraform
+		// resources with values that can't be resolved. Say that and why,
+		// instead of reporting that there were no manifest files at all.
+		if len(allSkips) > 0 && (filesErr == nil || errors.Is(filesErr, cautils.ErrNoManifestFiles)) {
+			reason := allSkips[0].Reason
+			if len(allSkips) > 1 {
+				reason = fmt.Sprintf("%s (and %d more skipped)", reason, len(allSkips)-1)
+			}
+			return "", nil, nil, allSkips, fmt.Errorf("%w for input %q: %s", ErrNoScannableResources, path, reason)
+		}
+		if filesErr != nil {
+			return "", nil, nil, allSkips, filesErr
+		}
+		return "", nil, nil, allSkips, fmt.Errorf("%w for input %q", ErrNoScannableResources, path)
+	}
+	if errors.Is(filesErr, cautils.ErrManifestsNotLoaded) {
+		logger.L().Ctx(ctx).Warning("Skipping invalid manifest files", helpers.Error(filesErr))
 	}
 
 	inputRoot := repoRoot
@@ -773,6 +905,42 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		inputRoot = ""
 	}
 	return inputRoot, workloadIDToSource, workloads, allSkips, nil
+}
+
+// kustomizeWorkloadSource returns the source to report for one resource that a
+// Kustomize directory rendered. The directory is the fallback: it names the
+// build the resource came out of. When Kustomize recorded the file the resource
+// was read from, that file is reported instead, with its own last commit,
+// because it is the file a person would open to change the resource. The line
+// stays unreported on purpose: the rendered resource is the composition of a
+// base and its overlays, so no line in any one file is the line of a field.
+//
+// Only a file inside the scan root is used, after symlinks are resolved. One
+// outside it would make a path that is relative to the root escape it, which
+// printers that refuse such a location would then drop. Kustomize records the
+// file under the path the scan was given, which may reach the repository
+// through a symlink its root does not have, so the two are related the way the
+// other sources are.
+func kustomizeWorkloadSource(directorySource reporthandling.Source, originFile, repoRoot string, lastCommitOf func(string) reporthandling.LastCommit) reporthandling.Source {
+	if originFile == "" || repoRoot == "" {
+		return directorySource
+	}
+	relative, err := cautils.RelativeToRoot(repoRoot, originFile)
+	if err != nil || !filepath.IsLocal(relative) {
+		return directorySource
+	}
+	// IsLocal reads the text of the path only. A symlink inside the root whose
+	// target is outside it passes that test, and Kustomize reads through it, so
+	// the file it names would be one the scan has no business attributing a
+	// resource to. The check that follows symlinks decides; the path reported is
+	// still the one the repository shows.
+	if _, err := pathcontainment.ResolveContainedPath(repoRoot, originFile); err != nil {
+		return directorySource
+	}
+	source := directorySource
+	source.RelativePath = relative
+	source.LastCommit = lastCommitOf(relative)
+	return source
 }
 
 // extractGitRepo returns the root every reported path for this scan is relative to,

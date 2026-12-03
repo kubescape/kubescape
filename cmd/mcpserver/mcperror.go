@@ -10,18 +10,22 @@ import (
 type ErrorCode string
 
 const (
-	ErrCodeMalformedIdentifier ErrorCode = "MALFORMED_IDENTIFIER"
+	ErrCodeScanResultsUnavailable ErrorCode = "SCAN_RESULTS_UNAVAILABLE"
+	ErrCodeMalformedIdentifier    ErrorCode = "MALFORMED_IDENTIFIER"
 	// ErrCodeResourceNotFound indicates the requested target resource could not be found
 	// in the cluster. This applies both during single-resource scan resolution
 	// (via classifyScanError) and admission policy impact lookup (when the target object
 	// does not exist in the cluster). From an LLM agent's perspective, the recovery
 	// action for both cases is identical: verify and correct the resource kind, name,
 	// or namespace.
-	ErrCodeResourceNotFound    ErrorCode = "RESOURCE_NOT_FOUND"
-	ErrCodeAmbiguousResource   ErrorCode = "AMBIGUOUS_RESOURCE"
-	ErrCodeRBACDenied          ErrorCode = "RBAC_DENIED"
-	ErrCodeInvalidArgument     ErrorCode = "INVALID_ARGUMENT"
-	ErrCodeScanFailed          ErrorCode = "SCAN_EXECUTION_FAILED"
+	ErrCodeResourceNotFound  ErrorCode = "RESOURCE_NOT_FOUND"
+	ErrCodeAmbiguousResource ErrorCode = "AMBIGUOUS_RESOURCE"
+	ErrCodeRBACDenied        ErrorCode = "RBAC_DENIED"
+	ErrCodeInvalidArgument   ErrorCode = "INVALID_ARGUMENT"
+	ErrCodeScanFailed        ErrorCode = "SCAN_EXECUTION_FAILED"
+	// ErrCodeAnalysisUnavailable: the scan ran but the analysis it feeds could
+	// not be produced. It is not an empty result.
+	ErrCodeAnalysisUnavailable ErrorCode = "ANALYSIS_UNAVAILABLE"
 	ErrCodeK8sClientError      ErrorCode = "K8S_CLIENT_ERROR"
 	ErrCodeMarshalError        ErrorCode = "MARSHAL_ERROR"
 	ErrCodeTimeout             ErrorCode = "TIMEOUT"

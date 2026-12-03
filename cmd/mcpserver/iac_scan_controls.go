@@ -2,16 +2,15 @@ package mcpserver
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
+	"github.com/kubescape/kubescape/v4/core/pkg/remediationverify"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
-	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 )
 
 // iacControlPolicyIdentifiers validates the tool arguments and builds the
@@ -38,7 +37,7 @@ func iacControlPolicyIdentifiers(path string, controlIDs []string) ([]cautils.Po
 
 // runIaCScanControls scans local IaC at path against the given control IDs and
 // returns the summarized scanResponse JSON used by the MCP scan tools.
-func (ksServer *KubescapeMcpserver) runIaCScanControls(ctx context.Context, path string, controlIDs []string) ([]byte, error) {
+func (ksServer *KubescapeMcpserver) runIaCScanControls(ctx context.Context, path string, controlIDs []string, filters ...scanFilterArgs) ([]byte, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("path is required")
 	}
@@ -53,13 +52,17 @@ func (ksServer *KubescapeMcpserver) runIaCScanControls(ctx context.Context, path
 		return nil, err
 	}
 	fileHandler := resourcehandler.NewFileResourceHandler()
-	return runScan(ctx, ksServer, scanRequest{
+	req := scanRequest{
 		policyIdentifiers: policyIdentifiers,
 		label:             "Local IaC Control",
 		rsrcHandler:       fileHandler,
 		inputPatterns:     []string{path},
 		workspaceDir:      ksServer.workspaceDir,
-	})
+	}
+	if len(filters) > 0 {
+		filters[0].applyToRequest(&req)
+	}
+	return runScan(ctx, ksServer, req)
 }
 
 // iacScanOutcome carries the PostureReport together with the scan's coverage
@@ -98,9 +101,30 @@ func (ksServer *KubescapeMcpserver) runIaCScanControlsReport(ctx context.Context
 	}
 	path = resolvedPath
 
-	policyIdentifiers, err := iacControlPolicyIdentifiers(path, controlIDs)
-	if err != nil {
-		return nil, err
+	var policyIdentifiers []cautils.PolicyIdentifier
+	hasControls := false
+	for _, id := range controlIDs {
+		if strings.TrimSpace(id) != "" {
+			hasControls = true
+			break
+		}
+	}
+	if hasControls {
+		var err error
+		policyIdentifiers, err = iacControlPolicyIdentifiers(path, controlIDs)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// With no control IDs requested, scan the "allcontrols" framework to discover
+		// all fixable issues in the manifest. Unlike a cluster-wide framework scan
+		// (RunFrameworkScan, which rejects "allcontrols" as too heavy because it would
+		// pull resources cluster-wide across every control), local IaC scanning uses
+		// FileResourceHandler bounded strictly to path, so evaluation cost remains
+		// proportional to the local file/directory contents.
+		policyIdentifiers = []cautils.PolicyIdentifier{
+			{Kind: apisv1.KindFramework, Identifier: "allcontrols"},
+		}
 	}
 	fileHandler := resourcehandler.NewFileResourceHandler()
 	scanData, processErr, err := executeScan(ctx, ksServer, scanRequest{
@@ -119,16 +143,10 @@ func (ksServer *KubescapeMcpserver) runIaCScanControlsReport(ctx context.Context
 	// `kubescape scan --format json` writes does carry it: ResultsHandler.ToJson
 	// embeds the PostureReport and adds a top-level scanCoverage key. Mirror that
 	// shape so the coverage gaps travel with the report rather than being
-	// dropped. NewFixHandler unmarshals into reporthandlingv2.PostureReport,
-	// which ignores the extra key.
-	output := struct {
-		*reporthandlingv2.PostureReport
-		ScanCoverage *cautils.ScanCoverage `json:"scanCoverage,omitempty"`
-	}{
-		PostureReport: report,
-		ScanCoverage:  &scanData.ScanCoverage,
-	}
-	reportJSON, err := json.Marshal(&output)
+	// dropped, and always carry it, which ToJson does not when the scan was
+	// clean. NewFixHandler unmarshals into reporthandlingv2.PostureReport, which
+	// ignores the extra key.
+	reportJSON, err := remediationverify.ReportJSON(report, &scanData.ScanCoverage)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal posture report: %w", err)
 	}

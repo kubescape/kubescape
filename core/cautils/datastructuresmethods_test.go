@@ -273,6 +273,13 @@ func TestIsRuleKubescapeVersionCompatible(t *testing.T) {
 	assert.False(t, isRuleKubescapeVersionCompatible("test-rule", rule_v1_0_133.Attributes, buildNumberMock, make(map[string]struct{})))
 	assert.True(t, isRuleKubescapeVersionCompatible("test-rule", rule_v1_0_134.Attributes, buildNumberMock, make(map[string]struct{})))
 
+	// a non-semver build number ("dev" from go build / make build) behaves like a local build
+	buildNumberMock = "dev"
+	assert.False(t, isRuleKubescapeVersionCompatible("test-rule", rule_v1_0_131.Attributes, buildNumberMock, make(map[string]struct{})))
+	assert.False(t, isRuleKubescapeVersionCompatible("test-rule", rule_v1_0_132.Attributes, buildNumberMock, make(map[string]struct{})))
+	assert.False(t, isRuleKubescapeVersionCompatible("test-rule", rule_v1_0_133.Attributes, buildNumberMock, make(map[string]struct{})))
+	assert.True(t, isRuleKubescapeVersionCompatible("test-rule", rule_v1_0_134.Attributes, buildNumberMock, make(map[string]struct{})))
+
 	// should only use rules that version is in range of use
 	buildNumberMock = "v1.0.130"
 	assert.True(t, isRuleKubescapeVersionCompatible("test-rule", rule_v1_0_131.Attributes, buildNumberMock, make(map[string]struct{})))
@@ -477,4 +484,273 @@ func TestIsRuleKubescapeVersionCompatible_UnparseableBuildNumberAndInvalidUntil(
 	// the comparison was skipped; this branch now consistently fail-closes.
 	assert.False(t, isRuleKubescapeVersionCompatible(
 		"r", map[string]any{"useUntilKubescapeVersion": "not-a-version"}, "not-a-version", make(map[string]struct{})))
+}
+
+func TestNormalizeSemVer(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"1.0.0", "v1.0.0"},
+		{"v1.0.0", "v1.0.0"},
+		{"1.2.3-rc.1", "v1.2.3-rc.1"},
+		{"v1.2.3-rc.1", "v1.2.3-rc.1"},
+		{"", ""},
+		{"not-a-version", "not-a-version"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			assert.Equal(t, tt.want, normalizeSemVer(tt.input))
+		})
+	}
+}
+
+func TestIsRuleKubescapeVersionCompatible_WithoutVPrefix(t *testing.T) {
+	tests := []struct {
+		name        string
+		attributes  map[string]interface{}
+		buildNumber string
+		want        bool
+	}{
+		{
+			name:        "useFrom without v prefix is respected when build is older",
+			attributes:  map[string]interface{}{"useFromKubescapeVersion": "1.0.132"},
+			buildNumber: "v1.0.130",
+			want:        false,
+		},
+		{
+			name:        "useFrom without v prefix is respected when build is older without v",
+			attributes:  map[string]interface{}{"useFromKubescapeVersion": "1.0.132"},
+			buildNumber: "1.0.130",
+			want:        false,
+		},
+		{
+			name:        "useFrom without v prefix matches build version",
+			attributes:  map[string]interface{}{"useFromKubescapeVersion": "1.0.132"},
+			buildNumber: "v1.0.132",
+			want:        true,
+		},
+		{
+			name:        "useFrom without v prefix matches build version without v",
+			attributes:  map[string]interface{}{"useFromKubescapeVersion": "1.0.132"},
+			buildNumber: "1.0.132",
+			want:        true,
+		},
+		{
+			name:        "useFrom without v prefix matches newer build",
+			attributes:  map[string]interface{}{"useFromKubescapeVersion": "1.0.132"},
+			buildNumber: "v1.0.135",
+			want:        true,
+		},
+		{
+			name:        "useUntil without v prefix allows older build",
+			attributes:  map[string]interface{}{"useUntilKubescapeVersion": "1.0.134"},
+			buildNumber: "v1.0.130",
+			want:        true,
+		},
+		{
+			name:        "useUntil without v prefix allows older build without v",
+			attributes:  map[string]interface{}{"useUntilKubescapeVersion": "1.0.134"},
+			buildNumber: "1.0.130",
+			want:        true,
+		},
+		{
+			name:        "useUntil without v prefix excludes matching build",
+			attributes:  map[string]interface{}{"useUntilKubescapeVersion": "1.0.134"},
+			buildNumber: "v1.0.134",
+			want:        false,
+		},
+		{
+			name:        "useUntil without v prefix excludes matching build without v",
+			attributes:  map[string]interface{}{"useUntilKubescapeVersion": "1.0.134"},
+			buildNumber: "1.0.134",
+			want:        false,
+		},
+		{
+			name:        "useUntil without v prefix excludes newer build",
+			attributes:  map[string]interface{}{"useUntilKubescapeVersion": "1.0.134"},
+			buildNumber: "v1.0.135",
+			want:        false,
+		},
+		{
+			name:        "useUntil without v prefix excludes empty local build",
+			attributes:  map[string]interface{}{"useUntilKubescapeVersion": "1.0.134"},
+			buildNumber: "",
+			want:        false,
+		},
+		{
+			name: "both bounds without v prefix in range",
+			attributes: map[string]interface{}{
+				"useFromKubescapeVersion":  "1.0.132",
+				"useUntilKubescapeVersion": "1.0.134",
+			},
+			buildNumber: "v1.0.133",
+			want:        true,
+		},
+		{
+			name: "both bounds without v prefix in range with build without v",
+			attributes: map[string]interface{}{
+				"useFromKubescapeVersion":  "1.0.132",
+				"useUntilKubescapeVersion": "1.0.134",
+			},
+			buildNumber: "1.0.133",
+			want:        true,
+		},
+		{
+			name: "both bounds without v prefix below range",
+			attributes: map[string]interface{}{
+				"useFromKubescapeVersion":  "1.0.132",
+				"useUntilKubescapeVersion": "1.0.134",
+			},
+			buildNumber: "v1.0.130",
+			want:        false,
+		},
+		{
+			name: "both bounds without v prefix above range",
+			attributes: map[string]interface{}{
+				"useFromKubescapeVersion":  "1.0.132",
+				"useUntilKubescapeVersion": "1.0.134",
+			},
+			buildNumber: "v1.0.135",
+			want:        false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := isRuleKubescapeVersionCompatible("test-rule", tt.attributes, tt.buildNumber, make(map[string]struct{}))
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestIsRuleKubescapeVersionCompatible_NoWarningForValidSemverWithoutV(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "log"))
+	require.NoError(t, err)
+	defer f.Close()
+	prev := logger.L().GetWriter()
+	logger.L().SetWriter(f)
+	defer logger.L().SetWriter(prev)
+
+	attributes := map[string]any{
+		"useFromKubescapeVersion":  "1.0.130",
+		"useUntilKubescapeVersion": "1.0.135",
+	}
+	assert.True(t, isRuleKubescapeVersionCompatible("valid-rule", attributes, "1.0.132", make(map[string]struct{})))
+
+	require.NoError(t, f.Sync())
+	b, err := os.ReadFile(f.Name())
+	require.NoError(t, err)
+	assert.NotContains(t, string(b), "invalid useFromKubescapeVersion")
+	assert.NotContains(t, string(b), "invalid useUntilKubescapeVersion")
+}
+
+func TestPolicies_Set_NilSafety(t *testing.T) {
+	control := reporthandling.Control{
+		ControlID: "C-0001",
+		Rules: []reporthandling.PolicyRule{
+			{PortalBase: armotypes.PortalBase{Name: "test-rule"}},
+		},
+	}
+	framework := reporthandling.Framework{
+		PortalBase: armotypes.PortalBase{
+			Name: "test-framework",
+		},
+		Controls: []reporthandling.Control{control},
+	}
+
+	// 1. Calling Set on nil policies pointer should not panic.
+	var nilPolicies *Policies
+	assert.NotPanics(t, func() {
+		nilPolicies.Set([]reporthandling.Framework{framework}, nil, reporthandling.ScopeFile)
+	})
+
+	// 2. Calling Set on &Policies{} with nil Controls map should not panic and initialize Controls.
+	emptyPolicies := &Policies{}
+	assert.Nil(t, emptyPolicies.Controls)
+	assert.NotPanics(t, func() {
+		emptyPolicies.Set([]reporthandling.Framework{framework}, nil, reporthandling.ScopeFile)
+	})
+	assert.NotNil(t, emptyPolicies.Controls)
+	assert.Contains(t, emptyPolicies.Controls, "C-0001")
+	assert.Contains(t, emptyPolicies.Frameworks, "test-framework")
+}
+
+func TestPolicies_Set_DeduplicatesFrameworkNames(t *testing.T) {
+	control1 := reporthandling.Control{
+		ControlID: "C-0001",
+		Rules: []reporthandling.PolicyRule{
+			{Name: "rule-1"},
+		},
+	}
+	control2 := reporthandling.Control{
+		ControlID: "C-0002",
+		Rules: []reporthandling.PolicyRule{
+			{Name: "rule-2"},
+		},
+	}
+	frameworkA1 := reporthandling.Framework{
+		Name:     "cis-aks",
+		Controls: []reporthandling.Control{control1},
+	}
+	frameworkA2 := reporthandling.Framework{
+		Name:     "cis-aks",
+		Controls: []reporthandling.Control{control2},
+	}
+	frameworkB := reporthandling.Framework{
+		Name:     "nsa",
+		Controls: []reporthandling.Control{control1},
+	}
+
+	policies := NewPolicies()
+	// Set with duplicate framework names in input slice
+	policies.Set([]reporthandling.Framework{frameworkA1, frameworkA2, frameworkB}, nil, reporthandling.ScopeFile)
+	assert.Equal(t, []string{"cis-aks", "nsa"}, policies.Frameworks)
+
+	// Repeated call to Set should not introduce duplicates into existing Frameworks slice
+	policies.Set([]reporthandling.Framework{frameworkA1, frameworkB}, nil, reporthandling.ScopeFile)
+	assert.Equal(t, []string{"cis-aks", "nsa"}, policies.Frameworks)
+}
+
+func TestShouldSkipRuleWithWarned_NilWarnedMap(t *testing.T) {
+	ruleInvalidUntil := reporthandling.PolicyRule{
+		PortalBase: armotypes.PortalBase{
+			Name: "rule-invalid-until",
+			Attributes: map[string]any{
+				"useUntilKubescapeVersion": "invalid-semver",
+			},
+		},
+	}
+	ruleInvalidFrom := reporthandling.PolicyRule{
+		PortalBase: armotypes.PortalBase{
+			Name: "rule-invalid-from",
+			Attributes: map[string]any{
+				"useFromKubescapeVersion": "invalid-semver",
+			},
+		},
+	}
+	ruleNonStringUntil := reporthandling.PolicyRule{
+		PortalBase: armotypes.PortalBase{
+			Name: "rule-nonstring-until",
+			Attributes: map[string]any{
+				"useUntilKubescapeVersion": 123,
+			},
+		},
+	}
+	ruleNonStringFrom := reporthandling.PolicyRule{
+		PortalBase: armotypes.PortalBase{
+			Name: "rule-nonstring-from",
+			Attributes: map[string]any{
+				"useFromKubescapeVersion": true,
+			},
+		},
+	}
+
+	assert.NotPanics(t, func() {
+		assert.True(t, ShouldSkipRuleWithWarned(reporthandling.Control{}, ruleInvalidUntil, reporthandling.ScopeCluster, nil))
+		assert.False(t, ShouldSkipRuleWithWarned(reporthandling.Control{}, ruleInvalidFrom, reporthandling.ScopeCluster, nil))
+		assert.True(t, ShouldSkipRuleWithWarned(reporthandling.Control{}, ruleNonStringUntil, reporthandling.ScopeCluster, nil))
+		assert.True(t, ShouldSkipRuleWithWarned(reporthandling.Control{}, ruleNonStringFrom, reporthandling.ScopeCluster, nil))
+	})
 }

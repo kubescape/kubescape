@@ -86,16 +86,23 @@ type gitLabVendor struct {
 }
 
 type gitLabVulnerability struct {
-	ID          string             `json:"id"`
-	Category    string             `json:"category,omitempty"`
-	Name        string             `json:"name,omitempty"`
-	Message     string             `json:"message,omitempty"`
-	Description string             `json:"description,omitempty"`
-	Severity    string             `json:"severity,omitempty"`
-	Scanner     gitLabScannerRef   `json:"scanner"`
-	Location    gitLabLocation     `json:"location"`
-	Identifiers []gitLabIdentifier `json:"identifiers"`
-	Solution    string             `json:"solution,omitempty"`
+	ID          string                  `json:"id"`
+	Category    string                  `json:"category,omitempty"`
+	Name        string                  `json:"name,omitempty"`
+	Message     string                  `json:"message,omitempty"`
+	Description string                  `json:"description,omitempty"`
+	Severity    string                  `json:"severity,omitempty"`
+	Scanner     gitLabScannerRef        `json:"scanner"`
+	Location    gitLabLocation          `json:"location"`
+	Identifiers []gitLabIdentifier      `json:"identifiers"`
+	Solution    string                  `json:"solution,omitempty"`
+	Details     map[string]gitLabDetail `json:"details,omitempty"`
+}
+
+type gitLabDetail struct {
+	Name  string `json:"name"`
+	Type  string `json:"type"`
+	Value any    `json:"value"`
 }
 
 type gitLabScannerRef struct {
@@ -140,10 +147,13 @@ func (gp *GitLabSASTPrinter) Score(score float32) {
 
 // SetWriter opens outputFile for writing, defaulting the name and forcing a .json extension
 func (gp *GitLabSASTPrinter) SetWriter(ctx context.Context, outputFile string) error {
+	if gp == nil {
+		return fmt.Errorf("failed to set writer: printer is nil")
+	}
 	outputFile, explicitOutput := printer.ResolveOutputFile(printer.GitLabSASTFormat, outputFile, gitLabSASTOutputFile)
 	if explicitOutput {
 		var err error
-		gp.writer, err = printer.GetWriterNoFallback(outputFile)
+		gp.writer, err = printer.GetPrinterWriterNoFallback(outputFile)
 		return err
 	}
 	gp.writer = printer.GetWriter(ctx, outputFile)
@@ -157,14 +167,23 @@ func (gp *GitLabSASTPrinter) PrintNextSteps() {
 // ActionPrint writes a GitLab SAST report for a configuration scan, or a GitLab Dependency Scanning
 // report for an image scan (#2782)
 func (gp *GitLabSASTPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OPASessionObj, imageScanData []cautils.ImageScanData) error {
+	if gp == nil {
+		return fmt.Errorf("failed to write gitlab-sast results: printer is nil")
+	}
+	if err := printer.PrepareOutput(gp.writer); err != nil {
+		return err
+	}
 	// GitLab expects SAST and dependency scanning in separate artifacts. A
 	// successful SAST report must not silently discard image vulnerabilities.
-	if opaSessionObj != nil && len(imageScanData) > 0 {
+	if opaSessionObj != nil && opaSessionObj.Report != nil && len(imageScanData) > 0 {
 		return fmt.Errorf("gitlab-sast requires separate posture and image scans; use json or sarif for a combined scan")
 	}
-	if opaSessionObj == nil {
+	if opaSessionObj == nil || opaSessionObj.Report == nil {
 		if len(imageScanData) == 0 {
-			return fmt.Errorf("failed to write results in GitLab dependency scanning format: no data provided")
+			return fmt.Errorf("failed to write results in GitLab SAST format: no data provided")
+		}
+		if gp.writer == nil {
+			return fmt.Errorf("failed to write gitlab-sast results: output writer is nil")
 		}
 		if err := gp.printImageScan(imageScanData); err != nil {
 			logger.L().Ctx(ctx).Error("failed to write results in GitLab dependency scanning format", helpers.Error(err))
@@ -172,6 +191,10 @@ func (gp *GitLabSASTPrinter) ActionPrint(ctx context.Context, opaSessionObj *cau
 		}
 		printer.LogOutputFile(gp.writer.Name())
 		return nil
+	}
+
+	if gp.writer == nil {
+		return fmt.Errorf("failed to write gitlab-sast results: output writer is nil")
 	}
 
 	if err := gp.printConfigurationScan(ctx, opaSessionObj); err != nil {
@@ -275,15 +298,53 @@ func toGitLabImageVulnerability(image, platform string, cve imageprinter.CVE) gi
 				Version: cve.Version,
 			},
 		},
-		Identifiers: []gitLabIdentifier{
-			{
-				Type:  gitLabCVEIDType,
-				Name:  cve.ID,
-				Value: cve.ID,
-				URL:   fmt.Sprintf("https://nvd.nist.gov/vuln/detail/%s", cve.ID),
-			},
-		},
+		Identifiers: []gitLabIdentifier{gitLabAdvisoryIdentifier(cve.ID)},
+		Details:     gitLabExploitDetails(cve),
 	}
+}
+
+func gitLabExploitDetails(cve imageprinter.CVE) map[string]gitLabDetail {
+	details := make(map[string]gitLabDetail, 2)
+	if cve.KEVKnown {
+		details["kev"] = gitLabDetail{Name: "Known exploited (CISA KEV)", Type: "value", Value: cve.KEV}
+	}
+	if cve.EPSS != nil {
+		details["epss"] = gitLabDetail{Name: "EPSS exploit probability", Type: "text", Value: imageprinter.FormatEPSS(cve.EPSS)}
+	}
+	if len(details) == 0 {
+		return nil
+	}
+	return details
+}
+
+// gitLabAdvisoryIdentifier types a vulnerability ID by its prefix. Grype reports
+// a GitHub advisory (GHSA-...) or a distro advisory (ALAS-..., ELSA-...) when it
+// has no CVE for a match, and GitLab shows the identifier type and links its URL,
+// so only a CVE ID is typed "cve" and linked to NVD.
+func gitLabAdvisoryIdentifier(id string) gitLabIdentifier {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return gitLabIdentifier{
+			Type:  "advisory",
+			Name:  "unknown",
+			Value: "unknown",
+		}
+	}
+	id = trimmed
+	identifier := gitLabIdentifier{Type: gitLabCVEIDType, Name: id, Value: id}
+	prefix, _, found := strings.Cut(id, "-")
+	switch {
+	case !found || prefix == "":
+		identifier.Type = "advisory"
+	case strings.EqualFold(prefix, "CVE"):
+		identifier.URL = fmt.Sprintf("https://nvd.nist.gov/vuln/detail/%s", id)
+	case strings.EqualFold(prefix, "GHSA"):
+		identifier.Type = "ghsa"
+		identifier.URL = fmt.Sprintf("https://github.com/advisories/%s", id)
+	default:
+		identifier.Type = strings.ToLower(prefix)
+	}
+	return identifier
 }
 
 // gitLabImageVulnerabilityID returns a stable id so GitLab can track a CVE finding across scans for triage and dismissal.
@@ -320,7 +381,7 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 			continue
 		}
 
-		resourceSource := opaSessionObj.ResourceSource[resourceID]
+		resourceSource := reportedSource(opaSessionObj, resourceID)
 		relPath := resourceSource.RelativePath
 
 		// location.file is built from the relative path alone, and GitLab can only anchor a finding to a file inside the repository
@@ -363,7 +424,7 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 			evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
 			location := resolveFixLocation(opaSessionObj, locationResolver, &evidence, resource.resourceID)
 			res, _ := opaSessionObj.GetResource(resource.resourceID)
-			report.Vulnerabilities = append(report.Vulnerabilities, toGitLabVulnerability(ctl, &evidence, res, resource.resourceID, resource.relPath, location, gp.showSecrets))
+			report.Vulnerabilities = append(report.Vulnerabilities, toGitLabVulnerability(ctl, &evidence, res, resource.resourceID, resource.relPath, location, gp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID)))
 		}
 	}
 
@@ -412,14 +473,14 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 // toGitLabVulnerability maps a failed control on a resource to a GitLab SAST vulnerability.
 // ac and resource are used to populate the Solution field with fix paths and current field values,
 // matching what the pretty-printer and HTML printer already emit.
-func toGitLabVulnerability(ctl reportsummary.IControlSummary, ac *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, resourceID, filePath string, location locationresolver.Location, showSecrets bool) gitLabVulnerability {
+func toGitLabVulnerability(ctl reportsummary.IControlSummary, ac *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, resourceID, filePath string, location locationresolver.Location, showSecrets bool, preserved ...map[string]string) gitLabVulnerability {
 	controlID := ctl.GetID()
 	// Kubescape severities (Critical/High/Medium/Low/Unknown) are all valid GitLab severities
 	severity := apis.ControlSeverityToString(ctl.GetScoreFactor())
 
 	var solution string
 	if resource != nil {
-		if paths := AssistedRemediationPathsWithCurrentValuesFiltered(ac, resource, showSecrets); len(paths) > 0 {
+		if paths := AssistedRemediationPathsWithCurrentValuesFiltered(ac, resource, showSecrets, preserved...); len(paths) > 0 {
 			solution = strings.Join(paths, "\n")
 		}
 	}
@@ -479,8 +540,8 @@ func kubescapeVersion() string {
 
 // CloseWriter closes the GitLab SAST output writer, returning any error from flushing or closing.
 func (gp *GitLabSASTPrinter) CloseWriter() error {
-	if gp.writer != nil && gp.writer != os.Stdout {
-		return gp.writer.Close()
+	if gp != nil && gp.writer != nil && gp.writer != os.Stdout {
+		return printer.CloseOutput(gp.writer)
 	}
 	return nil
 }

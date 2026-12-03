@@ -248,9 +248,32 @@ dependency—for example, a library providing a required template helper—can
 prevent the entire chart from rendering, leaving it without rendered workloads
 to scan.
 
+Vendored dependencies are rendered the way `helm template` renders them: a
+dependency that its `condition` or `tags` disable in the values is not rendered
+or scanned, a dependency with an `alias` is rendered under that alias and reads
+the values under the alias's key, and `import-values` are applied. Resources
+rendered for an alias are reported against the dependency's template file in
+`charts/`.
+
 To include dependencies, review their sources and explicitly prepare the chart
 with Helm before scanning, for example `helm dependency build /path/to/chart/`.
 That Helm command can access the network and modify the chart directory.
+
+Every regular file in a scanned Helm chart directory that is not excluded by
+`.helmignore`—including non-template assets and packaged `.tgz` dependencies—must
+be within `KUBESCAPE_MAX_FILE_SIZE` (default 32 MiB). Top-level `.tgz` chart
+archives and each of their entries must also fit within this limit. Helm also
+enforces a separate 100 MiB limit on the total decompressed chart size. A chart
+can exceed that limit even if every entry fits within `KUBESCAPE_MAX_FILE_SIZE`.
+Helm rejects any non-ignored loose file in a chart directory or any
+individual entry inside a packaged `charts/*.tgz` dependency larger than 5 MiB
+regardless of `KUBESCAPE_MAX_FILE_SIZE`, so raising the environment variable
+above 5 MiB does not allow oversized loose files or oversized `charts/*.tgz`
+dependency entries; `KUBESCAPE_MAX_FILE_SIZE` only tightens those limits below
+5 MiB or bounds top-level `.tgz` archives and their entries. Use `.helmignore`
+to exclude large non-chart assets or whole dependencies; root `.helmignore` rules
+do not exclude individual entries inside `charts/*.tgz` archives, so repackage a
+dependency without the oversized entry when a scan fails for that reason.
 
 #### Scan a Kustomize directory
 
@@ -327,7 +350,7 @@ SARIF is a standard format for the output of static analysis tools. It is suppor
 kubescape scan --format sarif --output results.sarif
 ```
 > **Note**
-> SARIF format is supported only when scanning local files or git repositories, but not when scanning a running cluster.
+> A resource read from a running cluster has no source file, so its SARIF location is a virtual resource identifier, `cluster/<namespace>/<kind>/<name>.yaml` (`_cluster` takes the place of the namespace for cluster-scoped resources). These identifiers are not files in your repository, every result points at line 1, and no fixes are included. To get findings on real file locations, with suggested fixes, scan the manifests instead.
 
 #### Markdown
 
@@ -458,8 +481,9 @@ kubescape fix results.json
 |------|-------------|
 | `--dry-run` | Preview changes without applying them |
 | `--no-confirm` | Apply fixes without confirmation prompts |
-| `-i`, `--interactive` | Show each resource's changes and ask before fixing it. With `--dry-run`, `--no-confirm`, `--output-dir` or a cluster scan, the changes are shown without asking |
+| `-i`, `--interactive` | Show each resource's changes and ask before fixing it. With `--dry-run`, `--no-confirm`, `--output-dir`, `--output-patch` or a cluster scan, the changes are shown without asking |
 | `--output-dir` | Write the fixes into this directory instead: fixed copies of the manifest files (originals untouched), or one patched manifest per resource for a cluster scan |
+| `--output-patch` | Write the fixes for manifest files to this file as one unified diff instead of changing them. Apply it with `git apply` from the scanned directory. The manifests are never modified |
 | `--skip-user-values` | Skip changes that require user-defined values (default: true) |
 
 ### Example
@@ -470,6 +494,10 @@ kubescape fix results.json --dry-run
 
 # Apply fixes without prompts (useful for CI/CD)
 kubescape fix results.json --no-confirm
+
+# Export the fixes as a patch to review first, leaving the manifests untouched
+kubescape fix results.json --output-patch remediation.patch
+git apply remediation.patch
 ```
 
 You can also fix a cluster scan. There are no manifests to rewrite in that case,

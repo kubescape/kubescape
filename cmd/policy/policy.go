@@ -8,7 +8,7 @@ import (
 )
 
 var policyCmdExamples = fmt.Sprintf(`
-  policy command can be used for authoring and testing custom Rego controls.
+  Scaffold custom Rego controls and test Rego or CEL policies.
   This is an experimental feature and it might change.
 
   Examples:
@@ -27,12 +27,15 @@ var policyCmdExamples = fmt.Sprintf(`
 
   # Rewrite the fixtures' expected.json from the rule's current output
   %[1]s policy test ./rules/my-custom-rule --update
+
+  # Also write the results as a JUnit XML report for a CI system
+  %[1]s policy test ./rules --junit-report policy-test.xml
 `, cautils.ExecName())
 
 func GetPolicyCmd() *cobra.Command {
 	policyCmd := &cobra.Command{
 		Use:     "policy",
-		Short:   "Author and test custom Rego controls",
+		Short:   "Scaffold and test Rego or CEL policies",
 		Long:    ``,
 		Example: policyCmdExamples,
 	}

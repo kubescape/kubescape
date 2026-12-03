@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -72,6 +73,9 @@ func getWorkloadCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Comma
 			return validateWorkloadArgs(args, scanInfo)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if ks == nil {
+				return errors.New("uninitialized kubescape interface")
+			}
 			if err := validateWorkloadArgs(args, scanInfo); err != nil {
 				return err
 			}
@@ -174,6 +178,11 @@ func runWorkloadScan(ctx context.Context, scanInfo *cautils.ScanInfo, ks meta.IK
 		}
 		return nil, err
 	}
+	if scanInfo.DryRun {
+		// The preflight verdict is already printed and nothing was evaluated:
+		// there is no report to write or submit and no threshold to enforce.
+		return results, nil
+	}
 
 	if err = results.HandleResults(ctx, scanInfo); err != nil {
 		return results, err
@@ -201,11 +210,13 @@ func validateWorkloadArgs(args []string, scanInfo *cautils.ScanInfo) error {
 		return fmt.Errorf("usage: <kind>[.<version>[.<group>]]/<name> [`<glob pattern>`/`-`] [flags]")
 	}
 
-	if scanInfo.ChartPath != "" && scanInfo.FilePath == "" {
+	chartPath := strings.TrimSpace(scanInfo.ChartPath)
+	filePath := strings.TrimSpace(scanInfo.FilePath)
+	if chartPath != "" && filePath == "" {
 		return fmt.Errorf("usage: --chart-path <chart path> --file-path <file path>")
 	}
 
-	if scanInfo.FilePath != "" && len(args) > 1 {
+	if filePath != "" && len(args) > 1 {
 		return fmt.Errorf("usage: use either --file-path or positional input paths, not both")
 	}
 

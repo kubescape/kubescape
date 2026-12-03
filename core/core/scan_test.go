@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
@@ -90,35 +92,45 @@ metadata:
 	return scanInfo, policyIdentifiers, control
 }
 
-func TestScan_ReturnsFinalizedPartialDataOnOPAError(t *testing.T) {
+// requireBrokenControlNotEvaluated checks that a control whose rule could not
+// be evaluated is reported as not evaluated, with the rule's error as the
+// reason, instead of failing the scan.
+func requireBrokenControlNotEvaluated(t *testing.T, results *resultshandling.ResultsHandler, control reporthandling.Control) {
+	t.Helper()
+	require.NotNil(t, results)
+	require.NotNil(t, results.GetData())
+	controlSummary := results.GetData().Report.SummaryDetails.Controls[control.ControlID]
+	assert.Equal(t, apis.StatusSkipped, controlSummary.GetStatus().Status())
+	assert.Equal(t, apis.SubStatusNotEvaluated, controlSummary.GetStatus().GetSubStatus())
+	assert.Contains(t, controlSummary.GetStatus().Info(), "broken-rule")
+	coverage := results.GetData().ScanCoverage
+	require.Len(t, coverage.NotEvaluatedControls, 1)
+	assert.Equal(t, control.ControlID, coverage.NotEvaluatedControls[0].ControlID)
+}
+
+// A rule that cannot be evaluated costs only its own control: the scan
+// still succeeds and returns its report.
+func TestScan_BrokenRuleSkipsControlAndReturnsReport(t *testing.T) {
 	scanInfo, policyIdentifiers, control := buildBrokenRuleScanInfo(t)
 
 	results, err := NewKubescape(context.Background()).Scan(scanInfo, policyIdentifiers)
 
-	require.ErrorContains(t, err, "broken-rule")
-	require.NotNil(t, results)
-	require.NotNil(t, results.GetData(), "the finalized partial session must remain available alongside the scan error")
-	require.Len(t, results.GetData().ResourcesResult, 1)
-	controlSummary := results.GetData().Report.SummaryDetails.Controls[control.ControlID]
-	assert.Equal(t, apis.StatusSkipped, controlSummary.GetStatus().Status())
+	require.NoError(t, err)
+	requireBrokenControlNotEvaluated(t, results, control)
 }
 
-// TestScanContext_ReturnsFinalizedPartialDataOnOPAError exercises the new
+// TestScanContext_BrokenRuleSkipsControlAndReturnsReport exercises the
 // explicit-context entry point directly (#3237), mirroring
-// TestScan_ReturnsFinalizedPartialDataOnOPAError's assertions to confirm
-// ScanContext behaves identically to Scan when called with ks.Context().
-func TestScanContext_ReturnsFinalizedPartialDataOnOPAError(t *testing.T) {
+// TestScan_BrokenRuleSkipsControlAndReturnsReport to confirm ScanContext
+// behaves identically to Scan when called with ks.Context().
+func TestScanContext_BrokenRuleSkipsControlAndReturnsReport(t *testing.T) {
 	scanInfo, policyIdentifiers, control := buildBrokenRuleScanInfo(t)
 	ks := NewKubescape(context.Background())
 
 	results, err := ks.ScanContext(ks.Context(), scanInfo, policyIdentifiers)
 
-	require.ErrorContains(t, err, "broken-rule")
-	require.NotNil(t, results)
-	require.NotNil(t, results.GetData(), "the finalized partial session must remain available alongside the scan error")
-	require.Len(t, results.GetData().ResourcesResult, 1)
-	controlSummary := results.GetData().Report.SummaryDetails.Controls[control.ControlID]
-	assert.Equal(t, apis.StatusSkipped, controlSummary.GetStatus().Status())
+	require.NoError(t, err)
+	requireBrokenControlNotEvaluated(t, results, control)
 }
 
 // TestScanContext_DoesNotMutateSharedKubescapeContext is a regression test
@@ -145,11 +157,8 @@ func TestScanContext_DoesNotMutateSharedKubescapeContext(t *testing.T) {
 
 	results, err := ks.ScanContext(operationCtx, scanInfo, policyIdentifiers)
 
-	require.ErrorContains(t, err, "broken-rule")
-	require.NotNil(t, results)
-	require.NotNil(t, results.GetData())
-	controlSummary := results.GetData().Report.SummaryDetails.Controls[control.ControlID]
-	assert.Equal(t, apis.StatusSkipped, controlSummary.GetStatus().Status())
+	require.NoError(t, err)
+	requireBrokenControlNotEvaluated(t, results, control)
 
 	assert.Equal(t, context.Background(), ks.Context(), "ScanContext must not call SetContext or otherwise mutate ks's own context")
 }
@@ -269,6 +278,83 @@ func TestGetOutputPrinters(t *testing.T) {
 	assert.Equal(t, 3, len(outputPrinters))
 }
 
+func TestGetOutputPrinters_SBOMFormats(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name       string
+		scanType   cautils.ScanTypes
+		format     string
+		scanImages bool
+		wantErr    bool
+		errSubstr  string
+	}{
+		{
+			name:       "cyclonedx-json posture scan without image scanning returns error",
+			scanType:   cautils.ScanTypeCluster,
+			format:     printer.CycloneDXFormat,
+			scanImages: false,
+			wantErr:    true,
+			errSubstr:  "format \"cyclonedx-json\" is only supported for image scanning",
+		},
+		{
+			name:       "spdx-json posture scan without image scanning returns error",
+			scanType:   cautils.ScanTypeCluster,
+			format:     printer.SPDXFormat,
+			scanImages: false,
+			wantErr:    true,
+			errSubstr:  "format \"spdx-json\" is only supported for image scanning",
+		},
+		{
+			name:       "cyclonedx-json posture scan with image scanning succeeds",
+			scanType:   cautils.ScanTypeCluster,
+			format:     printer.CycloneDXFormat,
+			scanImages: true,
+			wantErr:    false,
+		},
+		{
+			name:       "spdx-json posture scan with image scanning succeeds",
+			scanType:   cautils.ScanTypeCluster,
+			format:     printer.SPDXFormat,
+			scanImages: true,
+			wantErr:    false,
+		},
+		{
+			name:       "cyclonedx-json image scan succeeds",
+			scanType:   cautils.ScanTypeImage,
+			format:     printer.CycloneDXFormat,
+			scanImages: false,
+			wantErr:    false,
+		},
+		{
+			name:       "spdx-json image scan succeeds",
+			scanType:   cautils.ScanTypeImage,
+			format:     printer.SPDXFormat,
+			scanImages: false,
+			wantErr:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scanInfo := &cautils.ScanInfo{
+				ScanType:   tt.scanType,
+				Format:     tt.format,
+				ScanImages: tt.scanImages,
+			}
+
+			outputPrinters, err := GetOutputPrinters(scanInfo, ctx, "test-cluster")
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.errSubstr)
+			} else {
+				require.NoError(t, err)
+				assert.NotEmpty(t, outputPrinters)
+			}
+		})
+	}
+}
+
 func TestScanClosesOutputPrinterWhenPolicyLoadingFails(t *testing.T) {
 	if _, err := os.Stat("/proc/self/fd"); err != nil {
 		t.Skip("requires /proc/self/fd")
@@ -324,7 +410,7 @@ func TestGetOutputPrintersReturnsExplicitSetupErrorsForEveryFormat(t *testing.T)
 	for _, format := range printer.AllFormats {
 		t.Run(format, func(t *testing.T) {
 			scanType := cautils.ScanTypeControl
-			if format == printer.CycloneDXFormat || format == printer.SPDXFormat {
+			if format == printer.CycloneDXFormat || format == printer.SPDXFormat || format == printer.GitLabContainerScanningFormat {
 				scanType = cautils.ScanTypeImage
 			}
 			scanInfo := &cautils.ScanInfo{
@@ -356,6 +442,28 @@ func TestGetOutputPrintersCollisionReturnsError(t *testing.T) {
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "output path collision")
+}
+
+func TestValidateAndResolvePrinters_CsvImageCompanionMustNotOverwriteInputs(t *testing.T) {
+	dir := t.TempDir()
+	output := filepath.Join(dir, "results.csv")
+	baseline := filepath.Join(dir, "results-vulnerabilities.csv")
+	require.NoError(t, os.WriteFile(baseline, []byte("{}"), 0o600))
+
+	scanInfo := &cautils.ScanInfo{
+		ScanType:   cautils.ScanTypeFramework,
+		Format:     printer.CsvFormat,
+		Output:     output,
+		Baseline:   baseline,
+		ScanImages: true,
+	}
+	_, err := validateAndResolvePrinters(scanInfo, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "would overwrite baseline report")
+
+	scanInfo.ScanImages = false
+	_, err = validateAndResolvePrinters(scanInfo, false)
+	assert.NoError(t, err)
 }
 
 // A collision must be rejected before any writer is opened: opening an output
@@ -515,6 +623,7 @@ func TestGetOutputPrintersAllowsMarkdownAlongsideTextFormats(t *testing.T) {
 			outputPrinters, err := GetOutputPrinters(scanInfo, context.Background(), "")
 			require.NoError(t, err)
 			assert.Len(t, outputPrinters, 2)
+			_ = closePrinters(outputPrinters...)
 		})
 	}
 }
@@ -893,6 +1002,99 @@ func TestGetOutputPrinters_OutputSafetyRejectsExceptionsAndConfigOverwrite(t *te
 		assert.Equal(t, content, got)
 	})
 
+	t.Run("Helm set-file comma-separated", func(t *testing.T) {
+		dir := t.TempDir()
+		file1 := filepath.Join(dir, "file1.txt")
+		file2 := filepath.Join(dir, "file2.txt")
+		require.NoError(t, os.WriteFile(file1, content, 0o600))
+		require.NoError(t, os.WriteFile(file2, content, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:          cautils.ScanTypeRepo,
+			Format:            printer.PrettyFormat,
+			Output:            file2,
+			HelmSetFileValues: []string{"k1=" + file1 + ",k2=" + file2},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite Helm set-file")
+		assert.Nil(t, printers)
+
+		got, err := os.ReadFile(file2)
+		require.NoError(t, err)
+		assert.Equal(t, content, got)
+	})
+
+	t.Run("Helm set-file escaped comma", func(t *testing.T) {
+		dir := t.TempDir()
+		fileWithComma := filepath.Join(dir, "a,b.txt")
+		require.NoError(t, os.WriteFile(fileWithComma, content, 0o600))
+
+		setFileVal := "custom=" + strings.ReplaceAll(fileWithComma, ",", "\\,")
+		scanInfo := &cautils.ScanInfo{
+			ScanType:          cautils.ScanTypeRepo,
+			Format:            printer.PrettyFormat,
+			Output:            fileWithComma,
+			HelmSetFileValues: []string{setFileVal},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite Helm set-file")
+		assert.Nil(t, printers)
+
+		got, err := os.ReadFile(fileWithComma)
+		require.NoError(t, err)
+		assert.Equal(t, content, got)
+	})
+
+	t.Run("Helm set-file whitespace preservation", func(t *testing.T) {
+		dir := t.TempDir()
+		fileWithSpace := filepath.Join(dir, "val.txt ")
+		require.NoError(t, os.WriteFile(fileWithSpace, content, 0o600))
+		reportFile := filepath.Join(dir, "report.txt")
+		if err := os.Link(fileWithSpace, reportFile); err != nil {
+			t.Skipf("skipping hardlink test: %v", err)
+		}
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:          cautils.ScanTypeRepo,
+			Format:            printer.PrettyFormat,
+			Output:            reportFile,
+			HelmSetFileValues: []string{"custom=" + fileWithSpace},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite Helm set-file")
+		assert.Nil(t, printers)
+
+		got, err := os.ReadFile(fileWithSpace)
+		require.NoError(t, err)
+		assert.Equal(t, content, got)
+	})
+
+	t.Run("Helm set-file parse error is rejected before writer setup", func(t *testing.T) {
+		dir := t.TempDir()
+		safeFile := filepath.Join(dir, "safe.txt")
+		reportFile := filepath.Join(dir, "report.txt")
+		require.NoError(t, os.WriteFile(safeFile, content, 0o600))
+		require.NoError(t, os.WriteFile(reportFile, content, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:          cautils.ScanTypeRepo,
+			Format:            printer.PrettyFormat,
+			Output:            reportFile,
+			HelmSetFileValues: []string{"a.=" + safeFile + ",b=" + reportFile},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "failed parsing --set-file data")
+		assert.Nil(t, printers)
+
+		got, err := os.ReadFile(reportFile)
+		require.NoError(t, err)
+		assert.Equal(t, content, got)
+	})
+
 	t.Run("image archive input collision", func(t *testing.T) {
 		dir := t.TempDir()
 		imgTar := filepath.Join(dir, "image.tar.json")
@@ -985,12 +1187,7 @@ func TestGetOutputPrinters_OutputSafetyAllowsNonCollidingOutputs(t *testing.T) {
 		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
 		require.NoError(t, err)
 		assert.NotEmpty(t, printers)
-		// Clean up writers
-		for _, p := range printers {
-			if closer, ok := p.(interface{ Close() error }); ok {
-				_ = closer.Close()
-			}
-		}
+		_ = closePrinters(printers...)
 	})
 
 	t.Run("distinct existing file from past run", func(t *testing.T) {
@@ -1011,11 +1208,7 @@ func TestGetOutputPrinters_OutputSafetyAllowsNonCollidingOutputs(t *testing.T) {
 		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
 		require.NoError(t, err)
 		assert.NotEmpty(t, printers)
-		for _, p := range printers {
-			if closer, ok := p.(interface{ Close() error }); ok {
-				_ = closer.Close()
-			}
-		}
+		_ = closePrinters(printers...)
 	})
 
 	t.Run("first and repeated scans with output inside scanned directory", func(t *testing.T) {
@@ -1035,11 +1228,7 @@ func TestGetOutputPrinters_OutputSafetyAllowsNonCollidingOutputs(t *testing.T) {
 		printers1, err := GetOutputPrinters(scanInfo1, context.Background(), "test-cluster")
 		require.NoError(t, err, "first scan with output in scanned directory must succeed")
 		assert.NotEmpty(t, printers1)
-		for _, p := range printers1 {
-			if closer, ok := p.(interface{ Close() error }); ok {
-				_ = closer.Close()
-			}
-		}
+		_ = closePrinters(printers1...)
 
 		// Simulate scan output report written on first run
 		reportContent := []byte(`{"type":"postureReport","generationTime":"2026-11-06T00:00:00Z","clusterAPIServerInfo":{}}`)
@@ -1056,11 +1245,7 @@ func TestGetOutputPrinters_OutputSafetyAllowsNonCollidingOutputs(t *testing.T) {
 		printers2, err := GetOutputPrinters(scanInfo2, context.Background(), "test-cluster")
 		require.NoError(t, err, "repeated scan with existing results.json in directory must succeed")
 		assert.NotEmpty(t, printers2)
-		for _, p := range printers2 {
-			if closer, ok := p.(interface{ Close() error }); ok {
-				_ = closer.Close()
-			}
-		}
+		_ = closePrinters(printers2...)
 	})
 
 	t.Run("non-manifest files inside scanned directory are not treated as manifest collisions", func(t *testing.T) {
@@ -1092,11 +1277,7 @@ func TestGetOutputPrinters_OutputSafetyAllowsNonCollidingOutputs(t *testing.T) {
 			printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
 			require.NoError(t, err, "output targeting %s must not fail as a manifest collision", tc.filename)
 			assert.NotEmpty(t, printers)
-			for _, p := range printers {
-				if closer, ok := p.(interface{ Close() error }); ok {
-					_ = closer.Close()
-				}
-			}
+			_ = closePrinters(printers...)
 		}
 	})
 }
@@ -1121,11 +1302,7 @@ func TestGetOutputPrinters_OutputInsideRecursiveScannedDirectory(t *testing.T) {
 		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
 		require.NoError(t, err)
 		assert.NotEmpty(t, printers)
-		for _, p := range printers {
-			if closer, ok := p.(interface{ Close() error }); ok {
-				_ = closer.Close()
-			}
-		}
+		_ = closePrinters(printers...)
 	})
 
 	t.Run("nested genuine manifest is rejected", func(t *testing.T) {
@@ -1240,11 +1417,7 @@ func TestGetOutputPrinters_SymlinkAndHiddenDirectoryDiscovery(t *testing.T) {
 		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
 		require.NoError(t, err)
 		assert.NotEmpty(t, printers)
-		for _, p := range printers {
-			if closer, ok := p.(interface{ Close() error }); ok {
-				_ = closer.Close()
-			}
-		}
+		_ = closePrinters(printers...)
 	})
 }
 
@@ -1268,6 +1441,218 @@ func TestGetOutputPrinters_GlobDiscoveryCollision(t *testing.T) {
 
 		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
 		require.ErrorContains(t, err, "would overwrite input manifest")
+		assert.Nil(t, printers)
+	})
+
+	t.Run("globstar and a literal opening brace reject a deeply nested collision", func(t *testing.T) {
+		baseDir := t.TempDir()
+		subDir := filepath.Join(baseDir, "group", "app")
+		require.NoError(t, os.MkdirAll(subDir, 0o700))
+		manifest := filepath.Join(subDir, "{draft.yaml")
+		require.NoError(t, os.WriteFile(manifest, manifestContent, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.YamlFormat,
+			Output:        manifest,
+			InputPatterns: []string{filepath.Join(baseDir, "**", "{draft.yaml")},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite input manifest")
+		assert.Nil(t, printers)
+		got, err := os.ReadFile(manifest)
+		require.NoError(t, err)
+		assert.Equal(t, manifestContent, got)
+	})
+
+	t.Run("Terraform globs reject hard-linked outputs", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			root    string
+			subdir  string
+			pattern string
+			symlink bool
+		}{
+			{name: "single directory level", root: "modules", subdir: "app", pattern: "*"},
+			{name: "recursive under a literal root", root: "modules[old]", subdir: filepath.Join("group", "app"), pattern: "**"},
+			{name: "through a symlinked directory", root: "modules", subdir: "app", pattern: "*", symlink: true},
+			{name: "through a symlinked directory with globstar", root: "modules", subdir: "app", pattern: "**", symlink: true},
+			{name: "through a symlinked directory and matched child", root: "modules", subdir: filepath.Join("app", "group"), pattern: filepath.Join("*", "group*"), symlink: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				baseDir := t.TempDir()
+				modulesDir := filepath.Join(baseDir, tc.root)
+				moduleDir := filepath.Join(modulesDir, tc.subdir)
+				if tc.symlink {
+					if runtime.GOOS == "windows" {
+						t.Skip("skipping symlink tests on windows")
+					}
+					require.NoError(t, os.MkdirAll(modulesDir, 0o700))
+					link, remaining, _ := strings.Cut(tc.subdir, string(filepath.Separator))
+					target := filepath.Join(baseDir, "linked-module")
+					require.NoError(t, os.MkdirAll(filepath.Join(target, remaining), 0o700))
+					require.NoError(t, os.Symlink(target, filepath.Join(modulesDir, link)))
+				} else {
+					require.NoError(t, os.MkdirAll(moduleDir, 0o700))
+				}
+				manifest := filepath.Join(moduleDir, "main.tf")
+				terraformContent := []byte("locals { example = true }\n")
+				require.NoError(t, os.WriteFile(manifest, terraformContent, 0o600))
+
+				output := filepath.Join(baseDir, "report.yaml")
+				require.NoError(t, os.Link(manifest, output))
+				scanInfo := &cautils.ScanInfo{
+					ScanType:      cautils.ScanTypeControl,
+					Format:        printer.YamlFormat,
+					Output:        output,
+					InputPatterns: []string{filepath.Join(modulesDir, tc.pattern, "main.tf")},
+				}
+
+				printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+				t.Cleanup(func() { _ = closePrinters(printers...) })
+				assert.ErrorContains(t, err, fmt.Sprintf("would overwrite input manifest %q", manifest))
+				assert.Nil(t, printers)
+				got, err := os.ReadFile(manifest)
+				require.NoError(t, err)
+				assert.Equal(t, terraformContent, got)
+
+				scanInfo.ExcludePaths = []string{filepath.ToSlash(tc.subdir) + "/"}
+				assert.NoError(t, ValidateOutputPrinters(scanInfo))
+
+				if tc.symlink {
+					link, _, _ := strings.Cut(filepath.ToSlash(tc.subdir), "/")
+					scanInfo.ExcludePaths = []string{link, "!" + link + "/"}
+					assert.ErrorContains(t, ValidateOutputPrinters(scanInfo), "would overwrite input manifest")
+				}
+			})
+		}
+	})
+
+	t.Run("nested glob honors exclusions for an output manifest", func(t *testing.T) {
+		baseDir := t.TempDir()
+		subDir := filepath.Join(baseDir, "skip")
+		require.NoError(t, os.MkdirAll(subDir, 0o700))
+		manifest := filepath.Join(subDir, "deploy.yaml")
+		require.NoError(t, os.WriteFile(manifest, manifestContent, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.YamlFormat,
+			Output:        manifest,
+			InputPatterns: []string{filepath.Join(baseDir, "*", "deploy.yaml")},
+			ExcludePaths:  []string{"skip/deploy.yaml"},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.NoError(t, err)
+		require.NotEmpty(t, printers)
+		_ = closePrinters(printers...)
+	})
+
+	t.Run("nested glob with literal unclosed brace allows unrelated existing report destination", func(t *testing.T) {
+		baseDir := t.TempDir()
+		manifestsDir := filepath.Join(baseDir, "manifests")
+		subDir := filepath.Join(manifestsDir, "sub")
+		require.NoError(t, os.MkdirAll(subDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(subDir, "{draft.tf"), []byte("locals { example = true }\n"), 0o600))
+		out := filepath.Join(baseDir, "out.json")
+		require.NoError(t, os.WriteFile(out, []byte("{}"), 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.JsonFormat,
+			Output:        out,
+			InputPatterns: []string{filepath.Join(manifestsDir, "*", "{draft.tf")},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.NoError(t, err)
+		require.NotEmpty(t, printers)
+		_ = closePrinters(printers...)
+	})
+
+	t.Run("globstar allows an output under an ordinary matched directory", func(t *testing.T) {
+		baseDir := t.TempDir()
+		subDir := filepath.Join(baseDir, "group", "app")
+		require.NoError(t, os.MkdirAll(subDir, 0o700))
+		manifest := filepath.Join(subDir, "deploy.yaml")
+		require.NoError(t, os.WriteFile(manifest, manifestContent, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.YamlFormat,
+			Output:        manifest,
+			InputPatterns: []string{filepath.Join(baseDir, "**", "app")},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.NoError(t, err)
+		require.NotEmpty(t, printers)
+		_ = closePrinters(printers...)
+	})
+
+	t.Run("globstar fails closed when discovery cannot read a directory", func(t *testing.T) {
+		baseDir := t.TempDir()
+		unreadable := filepath.Join(baseDir, "a")
+		require.NoError(t, os.Mkdir(unreadable, 0o700))
+		require.NoError(t, os.Chmod(unreadable, 0))
+		t.Cleanup(func() { require.NoError(t, os.Chmod(unreadable, 0o700)) })
+		if _, err := os.ReadDir(unreadable); !os.IsPermission(err) {
+			t.Skip("cannot make the directory unreadable")
+		}
+		manifest := filepath.Join(baseDir, "z", "deploy.yaml")
+		require.NoError(t, os.Mkdir(filepath.Dir(manifest), 0o700))
+		require.NoError(t, os.WriteFile(manifest, manifestContent, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.YamlFormat,
+			Output:        manifest,
+			InputPatterns: []string{filepath.Join(baseDir, "**", "*.yaml")},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "failed checking output collision")
+		assert.Nil(t, printers)
+		got, err := os.ReadFile(manifest)
+		require.NoError(t, err)
+		assert.Equal(t, manifestContent, got)
+
+		scanInfo.ExcludePaths = []string{"a/"}
+		printers, err = GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite input manifest")
+		assert.Nil(t, printers)
+	})
+
+	t.Run("globstar rejects collision inside a deeply nested chart", func(t *testing.T) {
+		baseDir := t.TempDir()
+		chartDir := filepath.Join(baseDir, "group", "app", "chart")
+		templateDir := filepath.Join(chartDir, "templates")
+		require.NoError(t, os.MkdirAll(templateDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: test-chart\nversion: 0.1.0\n"), 0o600))
+		manifest := filepath.Join(templateDir, "deploy.yaml")
+		require.NoError(t, os.WriteFile(manifest, manifestContent, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.YamlFormat,
+			Output:        manifest,
+			InputPatterns: []string{filepath.Join(baseDir, "**", "chart")},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite renderer input")
+		assert.Nil(t, printers)
+		got, err := os.ReadFile(manifest)
+		require.NoError(t, err)
+		assert.Equal(t, manifestContent, got)
+
+		scanInfo.ExcludePaths = []string{"group/app/chart/templates/deploy.yaml"}
+		printers, err = GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite renderer input")
 		assert.Nil(t, printers)
 	})
 
@@ -1310,11 +1695,7 @@ func TestGetOutputPrinters_GlobDiscoveryCollision(t *testing.T) {
 		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
 		require.NoError(t, err)
 		assert.NotEmpty(t, printers)
-		for _, p := range printers {
-			if closer, ok := p.(interface{ Close() error }); ok {
-				_ = closer.Close()
-			}
-		}
+		_ = closePrinters(printers...)
 	})
 
 	t.Run("bare relative glob pattern *.yaml detects nested collision", func(t *testing.T) {
@@ -1509,6 +1890,21 @@ func TestHasKubernetesManifestSignatures_MultiDocumentAndIndentation(t *testing.
 			isJson:   true,
 			expected: false,
 		},
+		{
+			name:     "yaml manifest with line exceeding 64KB bufio.Scanner limit before kind",
+			data:     "apiVersion: v1\n# " + strings.Repeat("a", 70*1024) + "\nkind: ConfigMap\n",
+			expected: true,
+		},
+		{
+			name:     "yaml manifest with CRLF, >64KB line, and no trailing newline",
+			data:     "apiVersion: v1\r\n# " + strings.Repeat("a", 70*1024) + "\r\nkind: ConfigMap",
+			expected: true,
+		},
+		{
+			name:     "non-manifest yaml with >64KB line and only indented keys must not match",
+			data:     "type: postureReport\nblob: " + strings.Repeat("a", 70*1024) + "\n  apiVersion: v1\n  kind: Pod\n",
+			expected: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1523,15 +1919,65 @@ func TestIsGenuineManifest_Classification(t *testing.T) {
 
 	tfFile := filepath.Join(dir, "main.tf")
 	require.NoError(t, os.WriteFile(tfFile, []byte(`resource "kubernetes_pod" "test" {}`), 0o600))
-	assert.True(t, isGenuineManifest(tfFile), "terraform file should be recognized as a genuine manifest input")
+	isManifest, err := isGenuineManifest(tfFile)
+	require.NoError(t, err)
+	assert.True(t, isManifest, "terraform file should be recognized as a genuine manifest input")
 
 	emptyFile := filepath.Join(dir, "empty.yaml")
 	require.NoError(t, os.WriteFile(emptyFile, []byte(""), 0o600))
-	assert.False(t, isGenuineManifest(emptyFile), "empty file should not be treated as a genuine manifest")
+	isManifest, err = isGenuineManifest(emptyFile)
+	require.NoError(t, err)
+	assert.False(t, isManifest, "empty file should not be treated as a genuine manifest")
 
 	reportYaml := filepath.Join(dir, "results.yaml")
 	require.NoError(t, os.WriteFile(reportYaml, []byte("type: postureReport\nrawResources:\n  - apiVersion: v1\n"), 0o600))
-	assert.False(t, isGenuineManifest(reportYaml), "yaml posture report should not be treated as a genuine manifest")
+	isManifest, err = isGenuineManifest(reportYaml)
+	require.NoError(t, err)
+	assert.False(t, isManifest, "yaml posture report should not be treated as a genuine manifest")
+}
+
+func TestIsGenuineManifest_RejectsNonRegularAndOversized(t *testing.T) {
+	dir := t.TempDir()
+
+	isManifest, err := isGenuineManifest(dir)
+	require.NoError(t, err)
+	assert.False(t, isManifest, "directory should not be treated as a genuine manifest")
+
+	if runtime.GOOS != "windows" {
+		isManifest, err = isGenuineManifest("/dev/null")
+		require.NoError(t, err)
+		assert.False(t, isManifest, "character device should not be treated as a genuine manifest")
+	}
+
+	oversizedYaml := filepath.Join(dir, "large.yaml")
+	f, err := os.Create(oversizedYaml)
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte("apiVersion: v1\nkind: Pod\n"), cautils.DefaultMaxFileSize+10)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	isManifest, err = isGenuineManifest(oversizedYaml)
+	assert.False(t, isManifest)
+	assert.ErrorIs(t, err, ErrManifestTooLargeToClassify)
+}
+
+func TestValidateScanOutputSafety_RejectsOversizedInputManifestCollision(t *testing.T) {
+	dir := t.TempDir()
+	oversizedManifest := filepath.Join(dir, "large_manifest.yaml")
+	f, err := os.Create(oversizedManifest)
+	require.NoError(t, err)
+	_, err = f.Write([]byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: large-pod\n"))
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(cautils.DefaultMaxFileSize+1024))
+	require.NoError(t, f.Close())
+
+	scanInfo := &cautils.ScanInfo{
+		FilePath: dir,
+	}
+
+	err = validateScanOutputSafety(oversizedManifest, scanInfo, true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "would overwrite input manifest")
 }
 
 func TestIsPrioritizationScanType(t *testing.T) {
@@ -1568,6 +2014,22 @@ func TestIsPrioritizationScanType(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(string(tt.name), func(t *testing.T) {
 			assert.Equal(t, tt.want, isPrioritizationScanType(tt.name))
+		})
+	}
+}
+
+func TestScanContextWorkloadImageCredentialsRequireAuthority(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		info cautils.ScanInfo
+	}{
+		{"token without authority", cautils.ScanInfo{ScanImages: true, RegistryToken: "token"}},
+		{"username and password with blank authority", cautils.ScanInfo{ScanImages: true, RegistryUsername: "user", RegistryPassword: "pass", RegistryAuthority: " \t "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := (&Kubescape{}).ScanContext(context.Background(), &tc.info, nil)
+			require.ErrorIs(t, err, imagescan.ErrRegistryAuthorityMissing)
+			assert.Nil(t, result)
 		})
 	}
 }
@@ -2024,6 +2486,9 @@ func findEndedSpan(sr *tracetest.SpanRecorder, name string) sdktrace.ReadOnlySpa
 func TestScanContext_SpanLifecycle_OPAError(t *testing.T) {
 	sr := setupSpanRecorder(t)
 	scanInfo, policyIdentifiers, _ := buildBrokenRuleScanInfo(t)
+	// A broken rule no longer fails the scan, so fail it at the OPA stage
+	// with a control filter that leaves nothing to scan.
+	scanInfo.IncludeControls = "C-DOES-NOT-EXIST"
 	ks := NewKubescape(context.Background())
 
 	results, err := ks.ScanContext(context.Background(), scanInfo, policyIdentifiers)
@@ -2043,17 +2508,19 @@ func TestScanContext_SpanLifecycle_OPAError(t *testing.T) {
 // TestScanContext_SpanLifecycle_StreamingError is the direct regression test
 // for M-05: "scan.go leaks the spanInit when streaming errors". It forces the
 // streaming branch (EnableStreaming=true) and causes
-// collectAndProcessResourcesWithStreaming to return an error via a broken Rego
-// rule. Before the fix, both spanInit and spanResources were leaked on this
+// collectAndProcessResourcesWithStreaming to return an error via a control
+// filter that leaves nothing to scan (a broken rule no longer fails the
+// scan). Before the fix, both spanInit and spanResources were leaked on this
 // path.
 func TestScanContext_SpanLifecycle_StreamingError(t *testing.T) {
 	sr := setupSpanRecorder(t)
 	scanInfo, policyIdentifiers, _ := buildBrokenRuleScanInfo(t)
 	scanInfo.EnableStreaming = true
+	scanInfo.IncludeControls = "C-DOES-NOT-EXIST"
 	ks := NewKubescape(context.Background())
 
 	results, err := ks.ScanContext(context.Background(), scanInfo, policyIdentifiers)
-	require.Error(t, err, "streaming with a broken rule must return an error")
+	require.Error(t, err, "streaming with a scan-level OPA error must return an error")
 	require.NotNil(t, results)
 
 	assertSpansEnded(t, sr, "initialization", "policies", "resources")
@@ -2178,4 +2645,266 @@ func TestScanContext_SpanLifecycle_SuccessWithPrioritization(t *testing.T) {
 	require.NotNil(t, prioSpan)
 	assert.True(t, !initSpan.EndTime().After(resourcesSpan.StartTime()), "initialization must finish before resource collection starts")
 	assert.True(t, !resourcesSpan.EndTime().After(prioSpan.StartTime()), "resources must finish before prioritization starts")
+}
+
+func TestValidateOutputPrinters_OutputSafetyCollision(t *testing.T) {
+	manifestContent := []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: nginx\n")
+
+	t.Run("validates collision without creating or opening output files", func(t *testing.T) {
+		dir := t.TempDir()
+		manifest := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifest, manifestContent, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.YamlFormat,
+			Output:        manifest,
+			InputPatterns: []string{manifest},
+		}
+
+		err := ValidateOutputPrinters(scanInfo)
+		require.ErrorContains(t, err, "would overwrite input manifest")
+
+		content, err := os.ReadFile(manifest)
+		require.NoError(t, err)
+		assert.Equal(t, manifestContent, content, "input manifest must be preserved byte-for-byte")
+	})
+
+	t.Run("succeeds for safe non-colliding output without creating file", func(t *testing.T) {
+		dir := t.TempDir()
+		manifest := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifest, manifestContent, 0o600))
+		safeOutput := filepath.Join(dir, "results.yaml")
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.YamlFormat,
+			Output:        safeOutput,
+			InputPatterns: []string{manifest},
+		}
+
+		err := ValidateOutputPrinters(scanInfo)
+		require.NoError(t, err)
+
+		// ValidateOutputPrinters must not create the output file
+		assert.NoFileExists(t, safeOutput, "ValidateOutputPrinters must not open or create output files")
+	})
+
+	t.Run("literal manifest named with scheme prefix like file:pod.yaml detects collision", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("literal colon filenames are not supported on Windows")
+		}
+		dir := t.TempDir()
+		t.Chdir(dir)
+		manifest := "file:pod.yaml"
+		require.NoError(t, os.WriteFile(manifest, manifestContent, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.YamlFormat,
+			Output:        manifest,
+			InputPatterns: []string{manifest},
+		}
+
+		err := ValidateOutputPrinters(scanInfo)
+		require.ErrorContains(t, err, "would overwrite input manifest")
+
+		content, err := os.ReadFile(manifest)
+		require.NoError(t, err)
+		assert.Equal(t, manifestContent, content, "input manifest must be preserved byte-for-byte")
+	})
+
+	t.Run("both literal prefixed file and underlying archive exist detects collision", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("literal colon filenames are not supported on Windows")
+		}
+		dir := t.TempDir()
+		t.Chdir(dir)
+		literalPrefixed := "docker-archive:image.tar.json"
+		underlyingArchive := "image.tar.json"
+		archiveContent := []byte("tar-content")
+		require.NoError(t, os.WriteFile(literalPrefixed, []byte("dummy-prefixed-file"), 0o600))
+		require.NoError(t, os.WriteFile(underlyingArchive, archiveContent, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeImage,
+			Format:        printer.JsonFormat,
+			Output:        underlyingArchive,
+			InputPatterns: []string{literalPrefixed},
+		}
+
+		err := ValidateOutputPrinters(scanInfo)
+		require.ErrorContains(t, err, "would overwrite input image")
+
+		content, err := os.ReadFile(underlyingArchive)
+		require.NoError(t, err)
+		assert.Equal(t, archiveContent, content, "underlying archive must be preserved byte-for-byte")
+	})
+}
+
+func TestScanImageContext_EarlyValidationRejectsCollisionBeforeScan(t *testing.T) {
+	var scanServiceInitCalled, scanWorkCalled bool
+	origOnInit := onBeforeImageScanServiceInit
+	origOnJobs := onBeforeImageScanJobs
+	onBeforeImageScanServiceInit = func() {
+		scanServiceInitCalled = true
+	}
+	onBeforeImageScanJobs = func() {
+		scanWorkCalled = true
+	}
+	t.Cleanup(func() {
+		onBeforeImageScanServiceInit = origOnInit
+		onBeforeImageScanJobs = origOnJobs
+	})
+
+	t.Run("docker-archive collision aborts before scanner initialization or scan work", func(t *testing.T) {
+		scanServiceInitCalled = false
+		scanWorkCalled = false
+
+		tmpDir := t.TempDir()
+		archiveFile := filepath.Join(tmpDir, "image.tar.json")
+		archiveContent := []byte("dummy-tar-archive-content")
+		require.NoError(t, os.WriteFile(archiveFile, archiveContent, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			Format: printer.JsonFormat,
+			Output: archiveFile,
+		}
+		imgScanInfo := &ksmetav1.ImageScanInfo{
+			Images: []string{"docker-archive:" + archiveFile},
+		}
+
+		ks := NewKubescape(context.Background())
+		exceeds, err := ks.ScanImageContext(context.Background(), imgScanInfo, scanInfo)
+		assert.False(t, exceeds)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "would overwrite input image")
+
+		// Assert that collision validation precedes scanner initialization and scan work
+		assert.False(t, scanServiceInitCalled, "image scanner initialization must not be invoked for colliding output")
+		assert.False(t, scanWorkCalled, "image scan work must not be invoked for colliding output")
+
+		// Ensure the archive was preserved and not truncated
+		content, readErr := os.ReadFile(archiveFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, archiveContent, content, "colliding archive file must not be modified or truncated")
+	})
+
+	t.Run("singularity selector resolves to underlying file and aborts before scan", func(t *testing.T) {
+		scanServiceInitCalled = false
+		scanWorkCalled = false
+
+		tmpDir := t.TempDir()
+		sifFile := filepath.Join(tmpDir, "image.sif.json")
+		sifContent := []byte("dummy-sif-content")
+		require.NoError(t, os.WriteFile(sifFile, sifContent, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			Format: printer.JsonFormat,
+			Output: sifFile,
+		}
+		imgScanInfo := &ksmetav1.ImageScanInfo{
+			Images: []string{"singularity:" + sifFile},
+		}
+
+		ks := NewKubescape(context.Background())
+		exceeds, err := ks.ScanImageContext(context.Background(), imgScanInfo, scanInfo)
+		assert.False(t, exceeds)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "would overwrite input image")
+
+		assert.False(t, scanServiceInitCalled, "image scanner initialization must not be invoked for colliding output")
+		assert.False(t, scanWorkCalled, "image scan work must not be invoked for colliding output")
+
+		content, readErr := os.ReadFile(sifFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, sifContent, content, "colliding singularity sif file must not be modified or truncated")
+	})
+
+	t.Run("preserves existing non-empty InputPatterns while adding image targets", func(t *testing.T) {
+		scanServiceInitCalled = false
+		scanWorkCalled = false
+
+		tmpDir := t.TempDir()
+		archiveFile := filepath.Join(tmpDir, "image.tar.json")
+		archiveContent := []byte("dummy-tar-archive-content")
+		require.NoError(t, os.WriteFile(archiveFile, archiveContent, 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			Format:        printer.JsonFormat,
+			Output:        archiveFile,
+			InputPatterns: []string{"existing-manifest.yaml"},
+		}
+		imgScanInfo := &ksmetav1.ImageScanInfo{
+			Images: []string{"docker-archive:" + archiveFile},
+		}
+
+		ks := NewKubescape(context.Background())
+		exceeds, err := ks.ScanImageContext(context.Background(), imgScanInfo, scanInfo)
+		assert.False(t, exceeds)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "would overwrite input image")
+
+		assert.False(t, scanServiceInitCalled)
+		assert.False(t, scanWorkCalled)
+
+		// Assert existing patterns were retained
+		assert.Contains(t, scanInfo.InputPatterns, "existing-manifest.yaml", "pre-existing input patterns must be preserved")
+	})
+}
+
+func TestScan_NilScanInfoReturnsError(t *testing.T) {
+	ks := NewKubescape(context.Background())
+	res, err := ks.Scan(nil, nil)
+	assert.Error(t, err)
+	assert.EqualError(t, err, "uninitialized scan parameters")
+	assert.Nil(t, res)
+}
+
+func TestScanContext_NilScanInfoReturnsError(t *testing.T) {
+	ks := NewKubescape(context.Background())
+	res, err := ks.ScanContext(context.Background(), nil, nil)
+	assert.Error(t, err)
+	assert.EqualError(t, err, "uninitialized scan parameters")
+	assert.Nil(t, res)
+
+	var nilKS *Kubescape
+	res, err = nilKS.ScanContext(context.Background(), nil, nil)
+	assert.Error(t, err)
+	assert.EqualError(t, err, "uninitialized scan parameters")
+	assert.Nil(t, res)
+}
+
+func TestCheckDirectoryCollision_SymlinkedRootRespectsExclusions(t *testing.T) {
+	baseDir := t.TempDir()
+	targetDir := filepath.Join(baseDir, "real-manifests")
+	excludedDir := filepath.Join(targetDir, "excluded")
+	require.NoError(t, os.MkdirAll(excludedDir, 0o700))
+
+	manifest := filepath.Join(excludedDir, "pod.yaml")
+	require.NoError(t, os.WriteFile(manifest, []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: test\n"), 0o600))
+
+	linkDir := filepath.Join(baseDir, "link-manifests")
+	if err := os.Symlink(targetDir, linkDir); err != nil {
+		t.Skipf("symlinks not supported: %v", err)
+	}
+
+	destInfo, err := os.Stat(manifest)
+	require.NoError(t, err)
+
+	t.Run("exclude-path excludes files under symlinked scan root", func(t *testing.T) {
+		scanInfo := &cautils.ScanInfo{
+			ExcludePaths: []string{"excluded/"},
+			NoIgnoreFile: true,
+		}
+		err := checkDirectoryCollision(linkDir, scanInfo, destInfo, manifest, nil, false)
+		assert.NoError(t, err)
+	})
+
+	t.Run(".kubescapeignore excludes files under symlinked scan root", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(targetDir, cautils.IgnoreFileName), []byte("excluded/\n"), 0o600))
+		scanInfo := &cautils.ScanInfo{}
+		err := checkDirectoryCollision(linkDir, scanInfo, destInfo, manifest, nil, false)
+		assert.NoError(t, err)
+	})
 }

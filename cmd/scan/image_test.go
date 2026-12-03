@@ -83,6 +83,30 @@ func TestGetImageCmdAcceptsNotify(t *testing.T) {
 	assert.Equal(t, []string{"https://example.com/webhook"}, scanInfo.NotifyURLs)
 }
 
+func TestGetImageCmd_RunE_AcceptsImageBaseline(t *testing.T) {
+	baseline := filepath.Join(t.TempDir(), "base.json")
+	require.NoError(t, os.WriteFile(baseline, []byte(`{"matches":[]}`), 0600))
+	mockKubescape := &imageScanCaptureKubescape{}
+	scanInfo := cautils.ScanInfo{Baseline: baseline, BaselineFailOnNew: true, BaselineSeverityThreshold: " High "}
+
+	cmd := getImageCmd(mockKubescape, &scanInfo)
+	require.NoError(t, cmd.RunE(cmd, []string{"nginx"}))
+
+	require.NotNil(t, mockKubescape.scanInfo)
+	assert.Equal(t, baseline, mockKubescape.scanInfo.Baseline)
+	assert.True(t, mockKubescape.scanInfo.BaselineFailOnNew)
+	assert.Equal(t, "high", mockKubescape.scanInfo.BaselineSeverityThreshold)
+}
+
+func TestGetImageCmd_RunE_BaselineWithEncryptReportsImageAnonymization(t *testing.T) {
+	baseline := filepath.Join(t.TempDir(), "base.json")
+	require.NoError(t, os.WriteFile(baseline, []byte(`{"matches":[]}`), 0600))
+	scanInfo := cautils.ScanInfo{Baseline: baseline, EncryptionEnabled: true}
+
+	cmd := getImageCmd(&mocks.MockIKubescape{}, &scanInfo)
+	require.ErrorIs(t, cmd.RunE(cmd, []string{"nginx"}), shared.ErrImageScanAnonymization)
+}
+
 func TestGetImageCmd_RunE_InvalidSeverity(t *testing.T) {
 	mockKubescape := &mocks.MockIKubescape{}
 	scanInfo := cautils.ScanInfo{FailThresholdSeverity: "unknown"}
@@ -118,7 +142,7 @@ func TestGetImageCmd_RunE_FormatFlagInvalid(t *testing.T) {
 	assert.NoError(t, parent.PersistentFlags().Set("format", "xml"))
 
 	err := cmd.RunE(cmd, []string{"nginx"})
-	assert.EqualError(t, err, `invalid format "xml", supported formats: pretty-printer, json, junit, prometheus, pdf, html, sarif, gitlab-sast, yaml, markdown, cyclonedx-json, spdx-json`)
+	assert.EqualError(t, err, `invalid format "xml", supported formats: pretty-printer, json, junit, prometheus, pdf, html, sarif, gitlab-sast, gitlab-container-scanning, github-actions, yaml, csv, markdown, cyclonedx-json, spdx-json, policyreport`)
 }
 
 func TestGetImageCmd_RunE_Success(t *testing.T) {
@@ -489,6 +513,7 @@ func TestGetImageCmd_RunE_ForwardsMixedTarballAndRegistryImages(t *testing.T) {
 }
 
 func TestGetImageCmd_RunE_RejectsPostureFlags(t *testing.T) {
+	trueVal := true
 	testCases := []struct {
 		name     string
 		scanInfo cautils.ScanInfo
@@ -525,21 +550,6 @@ func TestGetImageCmd_RunE_RejectsPostureFlags(t *testing.T) {
 			wantErr:  "--controls-version is not supported for image scans: an image scan evaluates vulnerabilities, not posture controls",
 		},
 		{
-			name:     "baseline is rejected",
-			scanInfo: cautils.ScanInfo{Baseline: "base.json"},
-			wantErr:  "--baseline is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
-		},
-		{
-			name:     "baseline-fail-on-new is rejected",
-			scanInfo: cautils.ScanInfo{BaselineFailOnNew: true},
-			wantErr:  "--baseline-fail-on-new is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
-		},
-		{
-			name:     "baseline-severity-threshold is rejected",
-			scanInfo: cautils.ScanInfo{BaselineSeverityThreshold: "high"},
-			wantErr:  "--baseline-severity-threshold is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
-		},
-		{
 			name:     "compliance-threshold is rejected",
 			scanInfo: cautils.ScanInfo{ComplianceThreshold: 80},
 			wantErr:  "--compliance-threshold is not supported for image scans: an image scan evaluates vulnerabilities, not posture compliance scores (use --severity-threshold instead)",
@@ -547,7 +557,7 @@ func TestGetImageCmd_RunE_RejectsPostureFlags(t *testing.T) {
 		{
 			name:     "baseline-granularity is rejected",
 			scanInfo: cautils.ScanInfo{BaselineGranularity: "control"},
-			wantErr:  "--baseline-granularity is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
+			wantErr:  "--baseline-granularity is not supported for image scans: an image baseline is compared by vulnerability, package and package type",
 		},
 		{
 			name:     "fail-coverage-below is rejected",
@@ -644,6 +654,46 @@ func TestGetImageCmd_RunE_RejectsPostureFlags(t *testing.T) {
 			scanInfo: cautils.ScanInfo{FilePath: "manifests/app.yaml"},
 			wantErr:  "--file-path is not supported for image scans: an image scan evaluates vulnerabilities, not local manifest files",
 		},
+		{
+			name:     "host-scan is rejected",
+			scanInfo: cautils.ScanInfo{HostSensorEnabled: cautils.NewBoolPtr(&trueVal)},
+			wantErr:  "--host-scan is not supported for image scans: an image scan evaluates vulnerabilities, not cluster host nodes",
+		},
+		{
+			name:     "print-attack-tree is rejected",
+			scanInfo: cautils.ScanInfo{PrintAttackTree: true},
+			wantErr:  "--print-attack-tree is not supported for image scans: an image scan evaluates vulnerabilities, not posture attack paths",
+		},
+		{
+			name:     "enable-rego-prints is rejected",
+			scanInfo: cautils.ScanInfo{EnableRegoPrint: true},
+			wantErr:  "--enable-rego-prints is not supported for image scans: an image scan evaluates vulnerabilities, not Rego rules",
+		},
+		{
+			name:     "enable-streaming is rejected",
+			scanInfo: cautils.ScanInfo{EnableStreaming: true},
+			wantErr:  "--enable-streaming is not supported for image scans: an image scan evaluates vulnerabilities, not cluster resource streaming",
+		},
+		{
+			name:     "cluster-name is rejected",
+			scanInfo: cautils.ScanInfo{CustomClusterName: "my-cluster"},
+			wantErr:  "--cluster-name is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes clusters",
+		},
+		{
+			name:     "labels-to-copy is rejected",
+			scanInfo: cautils.ScanInfo{LabelsToCopy: []string{"app"}},
+			wantErr:  "--labels-to-copy is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes workload labels",
+		},
+		{
+			name:     "fleet-report is rejected",
+			scanInfo: cautils.ScanInfo{FleetReport: "fleet.json"},
+			wantErr:  "--fleet-report is not supported for image scans: an image scan evaluates vulnerabilities, not multi-cluster fleet reports",
+		},
+		{
+			name:     "reference-cluster is rejected",
+			scanInfo: cautils.ScanInfo{ReferenceCluster: "prod"},
+			wantErr:  "--reference-cluster is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes clusters",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -698,21 +748,6 @@ func TestGetScanCommand_RejectsPostureFlagsOnImageScan(t *testing.T) {
 			wantErr: "--controls-version is not supported for image scans: an image scan evaluates vulnerabilities, not posture controls",
 		},
 		{
-			name:    "baseline flag",
-			args:    []string{"image", "--baseline", "base.json", "nginx:1.27"},
-			wantErr: "--baseline is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
-		},
-		{
-			name:    "baseline-fail-on-new flag",
-			args:    []string{"image", "--baseline-fail-on-new", "nginx:1.27"},
-			wantErr: "--baseline-fail-on-new is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
-		},
-		{
-			name:    "baseline-severity-threshold flag",
-			args:    []string{"image", "--baseline-severity-threshold", "high", "nginx:1.27"},
-			wantErr: "--baseline-severity-threshold is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
-		},
-		{
 			name:    "compliance-threshold flag",
 			args:    []string{"image", "--compliance-threshold", "80", "nginx:1.27"},
 			wantErr: "--compliance-threshold is not supported for image scans: an image scan evaluates vulnerabilities, not posture compliance scores (use --severity-threshold instead)",
@@ -720,12 +755,12 @@ func TestGetScanCommand_RejectsPostureFlagsOnImageScan(t *testing.T) {
 		{
 			name:    "baseline-granularity flag",
 			args:    []string{"image", "--baseline-granularity", "control", "nginx:1.27"},
-			wantErr: "--baseline-granularity is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
+			wantErr: "--baseline-granularity is not supported for image scans: an image baseline is compared by vulnerability, package and package type",
 		},
 		{
 			name:    "baseline-granularity flag with default value",
 			args:    []string{"image", "--baseline-granularity", "evidence", "nginx:1.27"},
-			wantErr: "--baseline-granularity is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
+			wantErr: "--baseline-granularity is not supported for image scans: an image baseline is compared by vulnerability, package and package type",
 		},
 		{
 			name:    "fail-coverage-below flag",
@@ -817,6 +852,101 @@ func TestGetScanCommand_RejectsPostureFlagsOnImageScan(t *testing.T) {
 			args:    []string{"image", "--api-versions", "apps/v1", "nginx:1.27"},
 			wantErr: "--api-versions is not supported for image scans: an image scan evaluates vulnerabilities, not Helm charts",
 		},
+		{
+			name:    "host-scan flag",
+			args:    []string{"image", "--host-scan", "nginx:1.27"},
+			wantErr: "--host-scan is not supported for image scans: an image scan evaluates vulnerabilities, not cluster host nodes",
+		},
+		{
+			name:    "host-scan=false flag",
+			args:    []string{"image", "--host-scan=false", "nginx:1.27"},
+			wantErr: "--host-scan is not supported for image scans: an image scan evaluates vulnerabilities, not cluster host nodes",
+		},
+		{
+			name:    "print-attack-tree flag",
+			args:    []string{"image", "--print-attack-tree", "nginx:1.27"},
+			wantErr: "--print-attack-tree is not supported for image scans: an image scan evaluates vulnerabilities, not posture attack paths",
+		},
+		{
+			name:    "enable-rego-prints flag",
+			args:    []string{"image", "--enable-rego-prints", "nginx:1.27"},
+			wantErr: "--enable-rego-prints is not supported for image scans: an image scan evaluates vulnerabilities, not Rego rules",
+		},
+		{
+			name:    "whole-cluster-policy flag",
+			args:    []string{"image", "--whole-cluster-policy", "skip", "nginx:1.27"},
+			wantErr: "--whole-cluster-policy is not supported for image scans: an image scan evaluates vulnerabilities, not whole-cluster controls",
+		},
+		{
+			name:    "whole-cluster-policy flag with default value",
+			args:    []string{"image", "--whole-cluster-policy", "projected", "nginx:1.27"},
+			wantErr: "--whole-cluster-policy is not supported for image scans: an image scan evaluates vulnerabilities, not whole-cluster controls",
+		},
+		{
+			name:    "enable-streaming flag",
+			args:    []string{"image", "--enable-streaming", "nginx:1.27"},
+			wantErr: "--enable-streaming is not supported for image scans: an image scan evaluates vulnerabilities, not cluster resource streaming",
+		},
+		{
+			name:    "cluster-name flag",
+			args:    []string{"image", "--cluster-name", "my-cluster", "nginx:1.27"},
+			wantErr: "--cluster-name is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes clusters",
+		},
+		{
+			name:    "labels-to-copy flag",
+			args:    []string{"image", "--labels-to-copy", "app,team", "nginx:1.27"},
+			wantErr: "--labels-to-copy is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes workload labels",
+		},
+		{
+			name:    "fleet-report flag",
+			args:    []string{"image", "--fleet-report", "fleet.json", "nginx:1.27"},
+			wantErr: "--fleet-report is not supported for image scans: an image scan evaluates vulnerabilities, not multi-cluster fleet reports",
+		},
+		{
+			name:    "reference-cluster flag",
+			args:    []string{"image", "--reference-cluster", "prod", "nginx:1.27"},
+			wantErr: "--reference-cluster is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes clusters",
+		},
+		{
+			name:    "parallel flag",
+			args:    []string{"image", "--parallel", "2", "nginx:1.27"},
+			wantErr: "--parallel is not supported for image scans: an image scan evaluates vulnerabilities, not multi-cluster scans (use --image-scan-concurrency instead)",
+		},
+		{
+			name:    "retries flag",
+			args:    []string{"image", "--retries", "3", "nginx:1.27"},
+			wantErr: "--retries is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes cluster API servers",
+		},
+		{
+			name:    "fleet-config flag",
+			args:    []string{"image", "--fleet-config", "fleet.yaml", "nginx:1.27"},
+			wantErr: "--fleet-config is not supported for image scans: an image scan evaluates vulnerabilities, not multi-cluster fleet configurations",
+		},
+		{
+			name:    "fleet-config flag empty",
+			args:    []string{"image", "--fleet-config", "", "nginx:1.27"},
+			wantErr: "--fleet-config is not supported for image scans: an image scan evaluates vulnerabilities, not multi-cluster fleet configurations",
+		},
+		{
+			name:    "scan-contract flag",
+			args:    []string{"image", "--scan-contract", "contract.yaml", "nginx:1.27"},
+			wantErr: "--scan-contract is supported for posture scans, not image scans",
+		},
+		{
+			name:    "scan-contract flag empty",
+			args:    []string{"image", "--scan-contract", "", "nginx:1.27"},
+			wantErr: "--scan-contract is supported for posture scans, not image scans",
+		},
+		{
+			name:    "contract flag",
+			args:    []string{"image", "--contract", "ci", "nginx:1.27"},
+			wantErr: "--contract is supported for posture scans, not image scans",
+		},
+		{
+			name:    "contract-allow flag",
+			args:    []string{"image", "--contract-allow", "policy", "nginx:1.27"},
+			wantErr: "--contract-allow is supported for posture scans, not image scans",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -848,4 +978,42 @@ func TestGetImageCmd_RunE_RejectsViewFlag(t *testing.T) {
 	err = cmd.RunE(cmd, []string{"nginx:1.27"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--view is not supported for image scans: an image scan evaluates vulnerabilities, not posture views")
+}
+
+func TestGetImageCmd_RunE_RejectsWholeClusterPolicyFlag(t *testing.T) {
+	mockKubescape := &imageScanCaptureKubescape{}
+	scanInfo := cautils.ScanInfo{}
+
+	cmd := getImageCmd(mockKubescape, &scanInfo)
+	parentCmd := &cobra.Command{Use: "scan"}
+	parentCmd.PersistentFlags().StringVarP(&scanInfo.Format, "format", "f", "pretty-printer", "")
+	parentCmd.PersistentFlags().StringVar((*string)(&scanInfo.WholeClusterPolicy), "whole-cluster-policy", string(cautils.WholeClusterPolicyProjected), "")
+	parentCmd.AddCommand(cmd)
+
+	err := parentCmd.ParseFlags([]string{"--whole-cluster-policy", "skip"})
+	require.NoError(t, err)
+
+	err = cmd.RunE(cmd, []string{"nginx:1.27"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--whole-cluster-policy is not supported for image scans: an image scan evaluates vulnerabilities, not whole-cluster controls")
+	assert.Nil(t, mockKubescape.imgScanInfo, "image scanner must not be invoked when --whole-cluster-policy is passed")
+}
+
+func TestGetScanCommand_ImageScanAllowsEnvWholeClusterPolicy(t *testing.T) {
+	t.Setenv("KUBESCAPE_WHOLE_CLUSTER_POLICY", "skip")
+	mockKubescape := &imageScanCaptureKubescape{}
+	cmd := GetScanCommand(mockKubescape)
+	cmd.SetArgs([]string{"image", "nginx:1.27"})
+
+	err := cmd.Execute()
+	require.NoError(t, err)
+	require.NotNil(t, mockKubescape.imgScanInfo, "image scan should proceed when whole-cluster-policy is only configured via environment")
+}
+
+func TestGetImageCmd_NilKubescape(t *testing.T) {
+	scanInfo := cautils.ScanInfo{}
+	cmd := getImageCmd(nil, &scanInfo)
+	require.NotNil(t, cmd)
+	err := cmd.RunE(cmd, []string{"nginx:1.27"})
+	require.EqualError(t, err, "uninitialized kubescape interface")
 }

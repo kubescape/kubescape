@@ -48,6 +48,7 @@ func TestScanResourceSlice_EmptyResultMarshalsAsEmptyArray(t *testing.T) {
 		"resource_kind": "pods",
 	}))
 	require.False(t, result.IsError)
+	require.NotNil(t, result.StructuredContent)
 
 	raw := toolResultText(t, result)
 	require.JSONEq(t, `{"resources":[],"continue":"","count":0}`, raw)

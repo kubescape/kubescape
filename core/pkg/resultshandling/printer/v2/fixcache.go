@@ -7,6 +7,7 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
 	"github.com/sergi/go-diff/diffmatchpatch"
@@ -37,8 +38,9 @@ type readResult struct {
 }
 
 // fixReportCache memoizes the per-file work that report generation would
-// otherwise repeat for every finding: the read, the location resolver, and the
-// regions a fix expression produces. None of it depends on which finding asked,
+// otherwise repeat for every finding: the read, the location resolver, the
+// decoded manifest that fix expressions are applied to, and the regions a fix
+// expression produces. None of it depends on which finding asked,
 // and every pass covers the whole file, so uncached the cost grew with resources
 // times controls times file size. Report generation only reads, so a repeat
 // lookup has the same answer. One cache per report.
@@ -46,6 +48,7 @@ type fixReportCache struct {
 	reads     map[string]readResult
 	resolvers map[string]*locationresolver.PathLocationResolver
 	regions   map[fixCacheKey][]fixRegion
+	prepared  map[string]*fixhandler.PreparedYAML
 }
 
 // scannedResource is one failed resource paired with the manifest it came from.
@@ -57,6 +60,8 @@ type scannedResource struct {
 	relPath string
 	// absPath is the native filesystem path used to read the manifest.
 	absPath string
+	// isVirtual marks resources synthesized without a local manifest file (e.g. cluster scans).
+	isVirtual bool
 }
 
 // groupByManifest orders failed resources so every resource of one manifest is
@@ -97,6 +102,7 @@ func newFixReportCache() *fixReportCache {
 		reads:     make(map[string]readResult),
 		resolvers: make(map[string]*locationresolver.PathLocationResolver),
 		regions:   make(map[fixCacheKey][]fixRegion),
+		prepared:  make(map[string]*fixhandler.PreparedYAML),
 	}
 }
 
@@ -120,11 +126,14 @@ func (c *fixReportCache) fileString(path string) (string, error) {
 // only names the output format in the warning. A failure caches a nil resolver,
 // which resolveFixLocation already reads as "fall back to line 1".
 func (c *fixReportCache) locationResolver(path, format string) *locationresolver.PathLocationResolver {
+	if cautils.IsTerraformFile(path) {
+		return nil
+	}
 	if resolver, ok := c.resolvers[path]; ok {
 		return resolver
 	}
 
-	resolver, err := locationresolver.NewPathLocationResolver(path)
+	resolver, err := locationresolver.NewPathLocationResolver(path, locationresolver.IndexedByWorkload(cautils.WorkloadDocuments))
 	if err != nil {
 		logger.L().Warning("failed to create location resolver, "+format+" locations will default to line 1", helpers.Error(err))
 		resolver = nil
@@ -153,7 +162,12 @@ func (c *fixReportCache) computeFixRegions(ctx context.Context, path, expression
 		return nil
 	}
 
-	fixedYamlString, err := fixhandler.ApplyFixToContent(ctx, fileAsString, expression)
+	prepared, ok := c.prepared[path]
+	if !ok {
+		prepared = fixhandler.PrepareYAML(fileAsString)
+		c.prepared[path] = prepared
+	}
+	fixedYamlString, err := prepared.Apply(ctx, expression)
 	if err != nil {
 		logger.L().Debug("failed to fix "+path+" with "+expression, helpers.Error(err))
 		return nil

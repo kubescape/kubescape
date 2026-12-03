@@ -1,7 +1,11 @@
 package opaprocessor
 
 import (
+	"maps"
+	"reflect"
+	"slices"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -19,6 +23,43 @@ const (
 	exceptionAuditStatusUnused         = "unused"
 )
 
+// exceptionAuditSourceAttribute records a loaded exception's index while
+// updateResults applies exceptions, so every copy the exceptions processor
+// attaches to a rule result can be traced to its source. Content cannot do
+// this: copies are narrowed to the matching posture policies, scope-less ones
+// get a resource designator, and getResourceExceptions repeats a copy once per
+// matching designator.
+const exceptionAuditSourceAttribute = "kubescape.io/exception-audit-source"
+
+// tagExceptionAuditSources returns a copy of exceptionPolicies with each
+// policy's index recorded under exceptionAuditSourceAttribute. Attribute maps
+// are cloned, so caller-owned policies are left intact.
+func tagExceptionAuditSources(exceptionPolicies []armotypes.PostureExceptionPolicy) []armotypes.PostureExceptionPolicy {
+	tagged := slices.Clone(exceptionPolicies)
+	for i := range tagged {
+		attributes := maps.Clone(tagged[i].Attributes)
+		if attributes == nil {
+			attributes = make(map[string]any, 1)
+		}
+		attributes[exceptionAuditSourceAttribute] = i
+		tagged[i].Attributes = attributes
+	}
+	return tagged
+}
+
+// untagExceptionAuditSource gives a tagged policy back the attributes of its
+// source in originals.
+func untagExceptionAuditSource(exception *armotypes.PostureExceptionPolicy, originals []armotypes.PostureExceptionPolicy) {
+	if i, ok := exceptionAuditSource(*exception); ok && i < len(originals) {
+		exception.Attributes = originals[i].Attributes
+	}
+}
+
+func exceptionAuditSource(exception armotypes.PostureExceptionPolicy) (int, bool) {
+	i, ok := exception.Attributes[exceptionAuditSourceAttribute].(int)
+	return i, ok && i >= 0
+}
+
 func buildExceptionAudit(
 	loadedExceptions []armotypes.PostureExceptionPolicy,
 	activeExceptions []armotypes.PostureExceptionPolicy,
@@ -31,15 +72,51 @@ func buildExceptionAudit(
 ) *cautils.ExceptionAudit {
 	items := make(map[string]*cautils.ExceptionAuditItem, len(loadedExceptions))
 	active := make(map[string]struct{}, len(activeExceptions))
-
-	for _, exception := range loadedExceptions {
+	// sourceItems maps each loaded exception, by index, to its audit item. Exceptions
+	// with a GUID share an item per GUID. Exceptions without one (local files,
+	// SecurityException CRDs) are keyed by name, which is not unique, so each distinct
+	// one gets its own item; identical repeats share one.
+	sourceItems := make([]string, len(loadedExceptions))
+	distinct := make(map[string]int, len(loadedExceptions))
+	for i, exception := range loadedExceptions {
 		key := exceptionAuditKey(exception)
-		item := exceptionAuditItem(exception, policies, processor)
-		items[key] = &item
+		id := ""
+		for j := range i {
+			if exceptionAuditKey(loadedExceptions[j]) == key && (exception.GUID != "" || identicalExceptions(loadedExceptions[j], exception)) {
+				id = sourceItems[j]
+				break
+			}
+		}
+		if id == "" {
+			id = key
+			if n := distinct[key]; n > 0 {
+				// "\x00" sorts first, keeping same-named items together.
+				id = key + "\x00" + strconv.Itoa(n)
+			}
+			distinct[key]++
+			item := exceptionAuditItem(exception, policies, processor)
+			items[id] = &item
+		}
+		sourceItems[i] = id
+	}
+
+	// resolve returns the item of the loaded exception that exception came from.
+	// Exceptions without a source index (callers that did not tag them) fall back to
+	// the GUID-or-name key.
+	resolve := func(exception armotypes.PostureExceptionPolicy) string {
+		if i, ok := exceptionAuditSource(exception); ok && i < len(sourceItems) {
+			return sourceItems[i]
+		}
+		key := exceptionAuditKey(exception)
+		if _, ok := items[key]; !ok {
+			item := exceptionAuditItem(exception, policies, processor)
+			items[key] = &item
+		}
+		return key
 	}
 
 	for _, exception := range activeExceptions {
-		active[exceptionAuditKey(exception)] = struct{}{}
+		active[resolve(exception)] = struct{}{}
 	}
 
 	for resourceID, result := range results {
@@ -56,11 +133,7 @@ func buildExceptionAudit(
 					if len(exceptions.FilterExceptionsByFrameworks([]armotypes.PostureExceptionPolicy{exception}, cautils.ControlFilters(summary, controlID).FrameworkNames, controlID, rule.GetName())) == 0 {
 						continue
 					}
-					key := exceptionAuditKey(exception)
-					if _, ok := items[key]; !ok {
-						item := exceptionAuditItem(exception, policies, processor)
-						items[key] = &item
-					}
+					key := resolve(exception)
 					items[key].MatchCount++
 					items[key].MatchedResources = append(items[key].MatchedResources, exceptionAuditMatch(resourceID, controlID, rule.GetName(), resource))
 				}
@@ -71,12 +144,16 @@ func buildExceptionAudit(
 	// Manual controls never appear in results (they have no resourcesresults.Result
 	// entries at all), so without this an exception that only suppresses a manual
 	// control is reported as unused even though it is actively applied.
+	// A partial framework match is still an audit match, but an exception counts
+	// once per manual control, however many frameworks, identical repeats or
+	// policies sharing its GUID matched it.
+	counted := make(map[[2]string]struct{}, len(manualControlMatches))
 	for _, match := range manualControlMatches {
-		key := exceptionAuditKey(match.exception)
-		if _, ok := items[key]; !ok {
-			item := exceptionAuditItem(match.exception, policies, processor)
-			items[key] = &item
+		key := resolve(match.exception)
+		if _, ok := counted[[2]string{key, match.controlID}]; ok {
+			continue
 		}
+		counted[[2]string{key, match.controlID}] = struct{}{}
 		items[key].MatchCount++
 		items[key].MatchedResources = append(items[key].MatchedResources, cautils.ExceptionAuditMatch{ControlID: match.controlID})
 	}
@@ -143,6 +220,25 @@ func exceptionAuditKey(exception armotypes.PostureExceptionPolicy) string {
 		return exception.GUID
 	}
 	return exceptionAuditName(exception)
+}
+
+// identicalExceptions reports whether a and b are the same policy, ignoring the
+// source index recorded by tagExceptionAuditSources.
+func identicalExceptions(a, b armotypes.PostureExceptionPolicy) bool {
+	a.Attributes, b.Attributes = withoutExceptionAuditSource(a.Attributes), withoutExceptionAuditSource(b.Attributes)
+	return reflect.DeepEqual(a, b)
+}
+
+func withoutExceptionAuditSource(attributes map[string]any) map[string]any {
+	if _, ok := attributes[exceptionAuditSourceAttribute]; !ok {
+		return attributes
+	}
+	attributes = maps.Clone(attributes)
+	delete(attributes, exceptionAuditSourceAttribute)
+	if len(attributes) == 0 {
+		return nil
+	}
+	return attributes
 }
 
 func exceptionAuditName(exception armotypes.PostureExceptionPolicy) string {

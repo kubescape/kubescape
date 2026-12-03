@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +18,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
+	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
@@ -569,6 +571,261 @@ func TestFix_OutputDirDryRunWritesNothing(t *testing.T) {
 	assert.NoDirExists(t, outputDir)
 	assert.Equal(t, before, manifestContent(t, dir))
 }
+
+func TestFix_WhitespaceOutputDirRefused(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildFixableReport(t, dir)
+	before := manifestContent(t, dir)
+
+	ks := &Kubescape{Ctx: context.Background()}
+	err := ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputDir: "   "})
+	require.Error(t, err)
+	assert.EqualError(t, err, "--output-dir needs a directory path")
+	assert.Equal(t, before, manifestContent(t, dir), "the scanned manifest must not be modified")
+}
+
+func TestFix_EmptyReportFileRefused(t *testing.T) {
+	ks := &Kubescape{Ctx: context.Background()}
+	err := ks.Fix(&metav1.FixInfo{ReportFile: "   "})
+	require.Error(t, err)
+	assert.EqualError(t, err, "report output file is required")
+
+	err = ks.Fix(nil)
+	require.Error(t, err)
+	assert.EqualError(t, err, "uninitialized fix parameters")
+}
+
+func TestFix_ControlSelectionValidation(t *testing.T) {
+	ks := &Kubescape{Ctx: context.Background()}
+	err := ks.Fix(&metav1.FixInfo{ReportFile: "report.json", IncludeControls: []string{""}})
+	require.Error(t, err)
+	assert.EqualError(t, err, "--include-controls contains an empty control identifier")
+
+	err = ks.Fix(&metav1.FixInfo{ReportFile: "report.json", SkipControls: []string{"   "}})
+	require.Error(t, err)
+	assert.EqualError(t, err, "--skip-controls contains an empty control identifier")
+}
+
+func TestFix_BasePathValidation(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildFixableReport(t, dir)
+	before := manifestContent(t, dir)
+	ks := &Kubescape{Ctx: context.Background()}
+
+	// Whitespace-only BasePath values must be rejected before any fix operation occurs
+	for _, blank := range []string{"   ", "\t", "\n", " \t \n "} {
+		err := ks.Fix(&metav1.FixInfo{ReportFile: reportPath, BasePath: blank, NoConfirm: true})
+		require.Error(t, err)
+		assert.EqualError(t, err, "--base-path needs a directory path")
+		assert.Equal(t, before, manifestContent(t, dir), "no manifest modification must occur when BasePath is invalid")
+	}
+
+	// Genuinely empty BasePath preserves existing behavior
+	err := ks.Fix(&metav1.FixInfo{ReportFile: reportPath, BasePath: "", DryRun: true})
+	require.NoError(t, err, "empty BasePath preserves existing behavior")
+
+	// Valid non-empty BasePath containing the scanned directory succeeds
+	err = ks.Fix(&metav1.FixInfo{ReportFile: reportPath, BasePath: dir, DryRun: true})
+	require.NoError(t, err, "valid containing BasePath succeeds")
+
+	// Valid non-empty BasePath outside the scanned directory is rejected by containment
+	outsideDir := t.TempDir()
+	err = ks.Fix(&metav1.FixInfo{ReportFile: reportPath, BasePath: outsideDir, DryRun: true})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "outside --base-path")
+}
+
+func TestFix_PostRendererDirValidation(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildFixableReport(t, dir)
+	before := manifestContent(t, dir)
+	ks := &Kubescape{Ctx: context.Background()}
+
+	// Whitespace-only PostRendererDir values must be rejected before any fix operation occurs
+	for _, blank := range []string{"   ", "\t", "\n"} {
+		err := ks.Fix(&metav1.FixInfo{
+			ReportFile:      reportPath,
+			PostRendererDir: blank,
+			NoConfirm:       true,
+		})
+		require.Error(t, err)
+		assert.EqualError(t, err, "--output-post-renderer needs a directory path")
+		assert.Equal(t, before, manifestContent(t, dir), "no manifest modification must occur when PostRendererDir is invalid")
+	}
+
+	// Genuinely empty PostRendererDir preserves existing behavior
+	err := ks.Fix(&metav1.FixInfo{
+		ReportFile:      reportPath,
+		PostRendererDir: "",
+		DryRun:          true,
+	})
+	require.NoError(t, err, "empty PostRendererDir preserves existing behavior")
+
+	// Valid PostRendererDir with KustomizeDir succeeds and writes scripts
+	helmDir := t.TempDir()
+	helmReportPath := buildFixableHelmReport(t, helmDir)
+	kustDir := filepath.Join(t.TempDir(), "kust-output")
+	postDir := filepath.Join(t.TempDir(), "post-output")
+	err = ks.Fix(&metav1.FixInfo{
+		ReportFile:      helmReportPath,
+		KustomizeDir:    kustDir,
+		PostRendererDir: postDir,
+		HelmValueOptions: cautils.HelmValueOptions{
+			ValueFiles: []string{filepath.Join(helmDir, "values.yaml")},
+		},
+	})
+	require.NoError(t, err, "valid PostRendererDir succeeds")
+	assert.FileExists(t, filepath.Join(postDir, "renderer.sh"))
+}
+
+func TestFix_ContainerProfilePathValidation(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildFixableReport(t, dir)
+	before := manifestContent(t, dir)
+	ks := &Kubescape{Ctx: context.Background()}
+
+	// Whitespace-only ContainerProfilePath values must be rejected before any fix operation occurs
+	for _, blank := range []string{"   ", "\t", "\n"} {
+		err := ks.Fix(&metav1.FixInfo{
+			ReportFile:           reportPath,
+			ContainerProfilePath: blank,
+			NoConfirm:            true,
+		})
+		require.Error(t, err)
+		assert.EqualError(t, err, "--container-profile needs a file path")
+		assert.Equal(t, before, manifestContent(t, dir), "no manifest modification must occur when ContainerProfilePath is invalid")
+	}
+
+	// Genuinely empty ContainerProfilePath preserves existing behavior
+	err := ks.Fix(&metav1.FixInfo{
+		ReportFile:           reportPath,
+		ContainerProfilePath: "",
+		DryRun:               true,
+	})
+	require.NoError(t, err, "empty ContainerProfilePath preserves existing behavior")
+
+	// Valid ContainerProfilePath with a valid profile file succeeds
+	profileFile := filepath.Join(t.TempDir(), "profile.json")
+	require.NoError(t, os.WriteFile(profileFile, []byte(`{"apiVersion":"spdx.softwarecomposition.kubescape.io/v1beta1","kind":"ContainerProfile"}`), 0o600))
+	err = ks.Fix(&metav1.FixInfo{
+		ReportFile:           reportPath,
+		ContainerProfilePath: profileFile,
+		DryRun:               true,
+	})
+	require.NoError(t, err, "valid ContainerProfilePath succeeds")
+}
+
+// writeProfileFile writes content to a profile file in a fresh directory and
+// returns its path.
+func writeProfileFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "profile.json")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	return path
+}
+
+// With drift remediation enabled, a --container-profile that cannot be read or
+// parsed must stop fix before any manifest is written, with an error naming the
+// profile and the reason, rather than a warning followed by the control fixes
+// (#5943).
+func TestFix_UnusableContainerProfileFailsBeforeWriting(t *testing.T) {
+	tests := []struct {
+		name       string
+		profile    string
+		wantPrefix string
+		wantIs     error
+		wantReason string
+	}{
+		{name: "nonexistent file", profile: filepath.Join(t.TempDir(), "missing-profile.json"), wantPrefix: "failed to read --container-profile", wantIs: fs.ErrNotExist},
+		{name: "directory", profile: t.TempDir(), wantPrefix: "failed to read --container-profile", wantIs: fixhandler.ErrManifestNotRegular},
+		{name: "truncated JSON", profile: writeProfileFile(t, `{"kind":"ContainerProfile",`), wantPrefix: "failed to parse --container-profile", wantReason: "unexpected end of JSON input"},
+		{name: "not a JSON object", profile: writeProfileFile(t, `["not","a","profile"]`), wantPrefix: "failed to parse --container-profile", wantReason: "cannot unmarshal array"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			reportPath := buildFixableReport(t, dir)
+			before := manifestContent(t, dir)
+			ks := &Kubescape{Ctx: context.Background()}
+
+			err := ks.Fix(&metav1.FixInfo{ReportFile: reportPath, ContainerProfilePath: tt.profile, NoConfirm: true})
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantPrefix)
+			assert.Contains(t, err.Error(), fmt.Sprintf("%q", tt.profile), "the error must name the profile path")
+			if tt.wantIs != nil {
+				assert.ErrorIs(t, err, tt.wantIs, "the error must carry why the profile could not be read")
+			}
+			if tt.wantReason != "" {
+				assert.Contains(t, err.Error(), tt.wantReason, "the error must say why the profile could not be parsed")
+			}
+			assert.Equal(t, before, manifestContent(t, dir), "an otherwise fixable manifest must be left byte-for-byte unchanged")
+		})
+	}
+}
+
+// A valid profile with nothing in it is still a profile: it must be accepted,
+// and the control fixes applied as usual (#5943).
+func TestFix_EmptyContainerProfileIsAccepted(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildFixableReport(t, dir)
+	profile := writeProfileFile(t, `{"kind":"ContainerProfile"}`)
+	ks := &Kubescape{Ctx: context.Background()}
+
+	err := ks.Fix(&metav1.FixInfo{ReportFile: reportPath, ContainerProfilePath: profile, NoConfirm: true})
+
+	require.NoError(t, err)
+	after := manifestContent(t, dir)
+	assert.Contains(t, after, "privileged: false")
+	assert.NotContains(t, after, "privileged: true")
+}
+
+// --include-controls and --skip-controls disable drift remediation, so the
+// profile is not read at all: a missing or malformed one is not an error, a
+// single warning says why it was ignored, and the selected control fix is still
+// applied (#5943).
+func TestFix_ControlFilterSkipsContainerProfile(t *testing.T) {
+	tests := []struct {
+		name    string
+		include []string
+		skip    []string
+		profile string
+		flag    string
+	}{
+		{name: "include-controls with a missing profile", include: []string{"C-0057"}, profile: filepath.Join(t.TempDir(), "missing-profile.json"), flag: "--include-controls"},
+		{name: "skip-controls with a malformed profile", skip: []string{"C-9999"}, profile: writeProfileFile(t, `not json`), flag: "--skip-controls"},
+		{name: "both filters with a directory as profile", include: []string{"c-0057"}, skip: []string{"C-0001"}, profile: t.TempDir(), flag: "--include-controls/--skip-controls"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			reportPath := buildFixableReport(t, dir)
+			logs := captureLoggerOutput(t)
+			ks := &Kubescape{Ctx: context.Background()}
+
+			err := ks.Fix(&metav1.FixInfo{
+				ReportFile:           reportPath,
+				ContainerProfilePath: tt.profile,
+				IncludeControls:      tt.include,
+				SkipControls:         tt.skip,
+				NoConfirm:            true,
+			})
+
+			require.NoError(t, err)
+			out := logs()
+			assert.Equal(t, 1, strings.Count(out, "disables drift remediation"), "the filter warning must be emitted exactly once:\n%s", out)
+			assert.Contains(t, out, tt.flag+" disables drift remediation")
+			assert.NotContains(t, out, "Failed to read container profile", "the profile must not be read")
+			assert.NotContains(t, out, "Failed to unmarshal container profile", "the profile must not be parsed")
+			assert.NotContains(t, out, "failed to read --container-profile")
+			assert.NotContains(t, out, "failed to parse --container-profile")
+			after := manifestContent(t, dir)
+			assert.Contains(t, after, "privileged: false", "the selected control fix must still be applied")
+			assert.NotContains(t, after, "privileged: true")
+		})
+	}
+}
+
 func buildMixedFixableReport(t *testing.T, dir string) string {
 	t.Helper()
 

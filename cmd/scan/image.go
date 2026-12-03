@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/meta"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
+	resultsdiff "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
 	"github.com/spf13/cobra"
 )
 
@@ -38,6 +39,9 @@ var (
   # Scan the linux/amd64 variant from a multi-architecture image index
   %[1]s scan image "nginx" --platform linux/amd64
 
+  # Fail only on High or Critical vulnerabilities that are new since a saved report
+  %[1]s scan image "app:pr-42" --baseline app-main.json --baseline-fail-on-new --baseline-severity-threshold high
+
 `, cautils.ExecName())
 )
 
@@ -51,6 +55,10 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			return validateImageArgs(args)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if ks == nil {
+				return errors.New("uninitialized kubescape interface")
+			}
+
 			ctx, cancel := deriveTimeoutContext(scanInfo, ks)
 			defer cancel()
 
@@ -81,17 +89,8 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			if scanInfo.ControlsVersion != "" || commandFlagChanged(cmd, "controls-version") {
 				return fmt.Errorf("--controls-version is not supported for image scans: an image scan evaluates vulnerabilities, not posture controls")
 			}
-			if scanInfo.Baseline != "" || commandFlagChanged(cmd, "baseline") {
-				return fmt.Errorf("--baseline is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)")
-			}
-			if scanInfo.BaselineFailOnNew || commandFlagChanged(cmd, "baseline-fail-on-new") {
-				return fmt.Errorf("--baseline-fail-on-new is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)")
-			}
-			if scanInfo.BaselineSeverityThreshold != "" || commandFlagChanged(cmd, "baseline-severity-threshold") {
-				return fmt.Errorf("--baseline-severity-threshold is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)")
-			}
 			if (scanInfo.BaselineGranularity != "" && scanInfo.BaselineGranularity != "evidence") || commandFlagChanged(cmd, "baseline-granularity") {
-				return fmt.Errorf("--baseline-granularity is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)")
+				return fmt.Errorf("--baseline-granularity is not supported for image scans: an image baseline is compared by vulnerability, package and package type")
 			}
 			if scanInfo.ComplianceThreshold != 0 || commandFlagChanged(cmd, "compliance-threshold") {
 				return fmt.Errorf("--compliance-threshold is not supported for image scans: an image scan evaluates vulnerabilities, not posture compliance scores (use --severity-threshold instead)")
@@ -153,7 +152,58 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			if scanInfo.FilePath != "" || commandFlagChanged(cmd, "file-path") {
 				return fmt.Errorf("--file-path is not supported for image scans: an image scan evaluates vulnerabilities, not local manifest files")
 			}
+			if scanInfo.HostSensorEnabled.Get() != nil || commandFlagChanged(cmd, "host-scan") {
+				return fmt.Errorf("--host-scan is not supported for image scans: an image scan evaluates vulnerabilities, not cluster host nodes")
+			}
+			if scanInfo.PrintAttackTree || commandFlagChanged(cmd, "print-attack-tree") {
+				return fmt.Errorf("--print-attack-tree is not supported for image scans: an image scan evaluates vulnerabilities, not posture attack paths")
+			}
+			if scanInfo.EnableRegoPrint || commandFlagChanged(cmd, "enable-rego-prints") {
+				return fmt.Errorf("--enable-rego-prints is not supported for image scans: an image scan evaluates vulnerabilities, not Rego rules")
+			}
+			if commandFlagChanged(cmd, "whole-cluster-policy") {
+				return fmt.Errorf("--whole-cluster-policy is not supported for image scans: an image scan evaluates vulnerabilities, not whole-cluster controls")
+			}
+			if scanInfo.EnableStreaming || commandFlagChanged(cmd, "enable-streaming") {
+				return fmt.Errorf("--enable-streaming is not supported for image scans: an image scan evaluates vulnerabilities, not cluster resource streaming")
+			}
+			if scanInfo.CustomClusterName != "" || commandFlagChanged(cmd, "cluster-name") {
+				return fmt.Errorf("--cluster-name is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes clusters")
+			}
+			if len(scanInfo.LabelsToCopy) > 0 || commandFlagChanged(cmd, "labels-to-copy") {
+				return fmt.Errorf("--labels-to-copy is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes workload labels")
+			}
+			if scanInfo.FleetReport != "" || commandFlagChanged(cmd, "fleet-report") {
+				return fmt.Errorf("--fleet-report is not supported for image scans: an image scan evaluates vulnerabilities, not multi-cluster fleet reports")
+			}
+			if scanInfo.ReferenceCluster != "" || commandFlagChanged(cmd, "reference-cluster") {
+				return fmt.Errorf("--reference-cluster is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes clusters")
+			}
+			if commandFlagChanged(cmd, "parallel") {
+				return fmt.Errorf("--parallel is not supported for image scans: an image scan evaluates vulnerabilities, not multi-cluster scans (use --image-scan-concurrency instead)")
+			}
+			if commandFlagChanged(cmd, "retries") {
+				return fmt.Errorf("--retries is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes cluster API servers")
+			}
+			if commandFlagChanged(cmd, "fleet-config") {
+				return fmt.Errorf("--fleet-config is not supported for image scans: an image scan evaluates vulnerabilities, not multi-cluster fleet configurations")
+			}
+			if commandFlagChanged(cmd, "scan-contract") {
+				return fmt.Errorf("--scan-contract is supported for posture scans, not image scans")
+			}
+			if commandFlagChanged(cmd, "contract") {
+				return fmt.Errorf("--contract is supported for posture scans, not image scans")
+			}
+			if commandFlagChanged(cmd, "contract-allow") {
+				return fmt.Errorf("--contract-allow is supported for posture scans, not image scans")
+			}
 			if err := shared.ValidateImageScanAnonymization(scanInfo); err != nil {
+				return err
+			}
+			if err := validateBaselineInputs(cmd, scanInfo); err != nil {
+				return err
+			}
+			if err := validateImageBaselineReport(scanInfo.Baseline); err != nil {
 				return err
 			}
 			if err := shared.ValidateImageScanInfo(scanInfo); err != nil {
@@ -164,7 +214,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 				Username:  scanInfo.RegistryUsername,
 				Password:  scanInfo.RegistryPassword,
 				Token:     scanInfo.RegistryToken,
-			}
+			}.Trimmed()
 			if err := shared.ValidateImageCredentials(credentials); err != nil {
 				return err
 			}
@@ -245,4 +295,18 @@ func localArchiveReference(image string) string {
 		return image
 	}
 	return "docker-archive:" + image
+}
+
+func validateImageBaselineReport(path string) error {
+	if path == "" {
+		return nil
+	}
+	switch resultsdiff.ReportKindOf(path) {
+	case resultsdiff.VulnerabilityReport:
+		return nil
+	case resultsdiff.PostureReport:
+		return fmt.Errorf("--baseline %q is a posture report: an image scan is compared against a report from %q", path, cautils.ExecName()+" scan image --format json")
+	default:
+		return fmt.Errorf("--baseline %q is not a readable image scan report: create one with %q", path, cautils.ExecName()+" scan image --format json")
+	}
 }

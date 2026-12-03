@@ -314,9 +314,68 @@ func TestPrometheusActionPrint_CombinedScanEmitsBothPostureAndImageMetrics(t *te
 }
 
 func TestPrometheusActionPrint_MissingDataReturnsError(t *testing.T) {
+	tmpFile, err := os.CreateTemp(t.TempDir(), "prom-*.txt")
+	require.NoError(t, err)
+	defer tmpFile.Close()
+
 	promPrinter := NewPrometheusPrinter(false)
-	err := promPrinter.ActionPrint(context.Background(), nil, nil)
-	assert.Error(t, err)
+	promPrinter.writer = tmpFile
+	err = promPrinter.ActionPrint(context.Background(), nil, nil)
+	assert.EqualError(t, err, "failed to print results, missing data")
+}
+
+func TestPrometheusActionPrint_NilReportFallbackToImageScan(t *testing.T) {
+	session := &cautils.OPASessionObj{}
+	imageData := []cautils.ImageScanData{
+		{
+			Image:    "test-image:latest",
+			Platform: "linux/amd64",
+			Matches: match.NewMatches(match.Match{
+				Package: grypepkg.Package{ID: "pkg-1", Name: "openssl", Version: "3.0.0"},
+				Vulnerability: vulnerability.Vulnerability{
+					Metadata: &vulnerability.Metadata{ID: "CVE-2026-0001", Severity: "High"},
+					Fix:      vulnerability.Fix{Versions: []string{"3.0.1"}, State: "Fixed"},
+				},
+			}),
+		},
+	}
+
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+
+	promPrinter := NewPrometheusPrinter(false)
+	promPrinter.writer = w
+
+	err = promPrinter.ActionPrint(context.Background(), session, imageData)
+	require.NoError(t, err)
+
+	require.NoError(t, w.Close())
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+	output := string(got)
+
+	// Image metrics must be present.
+	assert.Contains(t, output, "kubescape_image_count_cve")
+	assert.Contains(t, output, `image="test-image:latest",platform="linux/amd64",severity="High"`)
+
+	// Posture metrics must not be emitted when posture report/results are absent.
+	assert.NotContains(t, output, "kubescape_cluster_complianceScore")
+	assert.NotContains(t, output, "kubescape_cluster_coverage_score")
+	assert.NotContains(t, output, "kubescape_cluster_count_resources")
+	assert.NotContains(t, output, "kubescape_cluster_count_control")
+}
+
+func TestPrometheusActionPrint_NilReportNoDataReturnsError(t *testing.T) {
+	tmpFile, err := os.CreateTemp(t.TempDir(), "prom-*.txt")
+	require.NoError(t, err)
+	defer tmpFile.Close()
+
+	promPrinter := NewPrometheusPrinter(false)
+	promPrinter.writer = tmpFile
+	session := &cautils.OPASessionObj{}
+	err = promPrinter.ActionPrint(context.Background(), session, nil)
+	assert.EqualError(t, err, "failed to print results, missing data")
 }
 
 func TestSetResourcesCountersFromCatalog_DeterministicOrder(t *testing.T) {
@@ -653,4 +712,118 @@ func TestResourceMetrics_ClusterScanKeepsLabels(t *testing.T) {
 
 	assert.Contains(t, output, `kubescape_resource_count_controls_failed{apiVersion="apps/v1",kind="Deployment",namespace="default",name="web"} 0`+"\n")
 	assert.NotContains(t, output, "path=")
+}
+
+// TestResourceMetrics_SubjectWithSeveralBindingsIsOneSeries pins that an RBAC
+// subject granted roles through several bindings yields one series. The scan
+// keeps one resource per subject, binding and role, but the labels only name the
+// subject, and a cluster scan has no path label to tell them apart. Every
+// Kubernetes cluster has such a subject: system:authenticated is bound by the
+// default system:basic-user and system:discovery ClusterRoleBindings.
+func TestResourceMetrics_SubjectWithSeveralBindingsIsOneSeries(t *testing.T) {
+	const rbacGroup = "rbac.authorization.k8s.io"
+	role := func(name string) workloadinterface.IMetadata {
+		return workloadinterface.NewWorkloadObj(map[string]any{
+			"apiVersion": rbacGroup + "/v1", "kind": "ClusterRole",
+			"metadata": map[string]any{"name": name},
+		})
+	}
+	binding := func(name string) workloadinterface.IMetadata {
+		return workloadinterface.NewWorkloadObj(map[string]any{
+			"apiVersion": rbacGroup + "/v1", "kind": "ClusterRoleBinding",
+			"metadata": map[string]any{"name": name},
+			"roleRef":  map[string]any{"apiGroup": rbacGroup, "kind": "ClusterRole", "name": name},
+			"subjects": []any{map[string]any{"apiGroup": rbacGroup, "kind": "Group", "name": "system:authenticated"}},
+		})
+	}
+	vectors, err := reporthandling.AggregateResourcesBySubjects([]workloadinterface.IMetadata{
+		role("system:basic-user"), binding("system:basic-user"),
+		role("system:discovery"), binding("system:discovery"),
+	})
+	require.NoError(t, err)
+	require.Len(t, vectors, 2)
+	require.NotEqual(t, vectors[0].GetID(), vectors[1].GetID(), "the scan must hold them as two resources")
+
+	control := func(id string, status apis.ScanningStatus) resourcesresults.ResourceAssociatedControl {
+		return resourcesresults.ResourceAssociatedControl{ControlID: id, Status: apis.StatusInfo{InnerStatus: status}}
+	}
+	catalog := cautils.NewMapResourceCatalog(map[string]workloadinterface.IMetadata{
+		vectors[0].GetID(): vectors[0],
+		vectors[1].GetID(): vectors[1],
+	})
+	results := map[string]resourcesresults.Result{
+		vectors[0].GetID(): {ResourceID: vectors[0].GetID(), AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			control("C-0001", apis.StatusFailed), control("C-0002", apis.StatusFailed),
+		}},
+		vectors[1].GetID(): {ResourceID: vectors[1].GetID(), AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			control("C-0001", apis.StatusFailed), control("C-0002", apis.StatusPassed),
+		}},
+	}
+
+	m := &Metrics{}
+	m.setResourcesCountersFromCatalog(catalog, results, &reportsummary.SummaryDetails{}, nil)
+	output := m.String()
+
+	assert.Empty(t, duplicateSeries(output), "output:\n%s", output)
+	labels := `{apiVersion="` + rbacGroup + `",kind="Group",namespace="",name="system:authenticated"}`
+	// C-0001 fails through both bindings and C-0002 through one, so the subject
+	// fails two controls and passes none.
+	assert.Contains(t, output, "kubescape_resource_count_controls_failed"+labels+" 2\n")
+	assert.Contains(t, output, "kubescape_resource_count_controls_passed"+labels+" 0\n")
+}
+
+func TestPrometheusScore_NilWriterDoesNotPanic(t *testing.T) {
+	pp := NewPrometheusPrinter(false)
+	require.Nil(t, pp.writer)
+
+	assert.NotPanics(t, func() {
+		pp.Score(85.0)
+	})
+}
+
+func TestPrometheusActionPrint_NilWriterReturnsError(t *testing.T) {
+	ctx := context.Background()
+	pp := NewPrometheusPrinter(false)
+	require.Nil(t, pp.writer)
+
+	// Missing data with a non-nil writer returns missing data error
+	tmpFile, err := os.CreateTemp(t.TempDir(), "prom-*.txt")
+	require.NoError(t, err)
+	defer tmpFile.Close()
+	pp.writer = tmpFile
+	err = pp.ActionPrint(ctx, nil, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to print results, missing data")
+	pp.writer = nil
+
+	// Posture scan data with nil writer returns descriptive error and does not panic
+	session := cautils.NewOPASessionObjMock()
+	err = pp.ActionPrint(ctx, session, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "output writer is nil")
+
+	// Image scan data with nil writer returns descriptive error and does not panic
+	imageData := []cautils.ImageScanData{{Image: "alpine:latest"}}
+	err = pp.ActionPrint(ctx, nil, imageData)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "output writer is nil")
+}
+
+func TestPrometheusPrinter_NilReceiverSafety(t *testing.T) {
+	var pp *PrometheusPrinter
+	assert.NotPanics(t, func() {
+		err := pp.SetWriter(context.Background(), "")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "printer is nil")
+
+		pp.Score(90.0)
+		pp.PrintNextSteps()
+
+		err = pp.ActionPrint(context.Background(), nil, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "printer is nil")
+
+		err = pp.CloseWriter()
+		assert.NoError(t, err)
+	})
 }

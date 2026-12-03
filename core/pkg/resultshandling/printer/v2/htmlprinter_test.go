@@ -465,6 +465,46 @@ func TestSortHTMLControlsBySeverityName_DeterministicOrdering(t *testing.T) {
 	assert.Equal(t, "C-0004", sorted[4].GetID())
 }
 
+func TestHtmlPrinter_ActionPrint_NilReport(t *testing.T) {
+	ctx := context.Background()
+	out := filepath.Join(t.TempDir(), "report.html")
+
+	hp := NewHtmlPrinter(false)
+	require.NoError(t, hp.SetWriter(ctx, out))
+
+	session := &cautils.OPASessionObj{Report: nil}
+	assert.NotPanics(t, func() {
+		err := hp.ActionPrint(ctx, session, nil)
+		assert.Error(t, err)
+		assert.Equal(t, "failed to print results, missing data", err.Error())
+	})
+}
+
+func TestHtmlPrinter_ActionPrint_NilReport_FallbackToImageScan(t *testing.T) {
+	ctx := context.Background()
+	out := filepath.Join(t.TempDir(), "image-fallback.html")
+
+	hp := NewHtmlPrinter(false)
+	require.NoError(t, hp.SetWriter(ctx, out))
+	t.Cleanup(func() { _ = hp.CloseWriter() })
+
+	session := &cautils.OPASessionObj{Report: nil}
+	imageScanData := []cautils.ImageScanData{buildSeverityExceptionImageScanData()}
+
+	require.NoError(t, hp.ActionPrint(ctx, session, imageScanData))
+	require.NoError(t, hp.CloseWriter())
+
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	htmlContent := string(raw)
+	assert.NotEmpty(t, htmlContent)
+	assert.Contains(t, htmlContent, "Images scanned:")
+	assert.Contains(t, htmlContent, "test-image:latest")
+	assert.Contains(t, htmlContent, "Vulnerabilities:")
+	assert.Contains(t, htmlContent, "CVE-KEPT")
+	assert.NotContains(t, htmlContent, "Summary:")
+}
+
 // TestHtmlPrinter_ActionPrint_ValidHTMLTableStructure ensures that rendered HTML reports
 // have balanced table tags (<tbody> matching </tbody>, <table> matching </table>, <tr> matching </tr>)
 // and contain no duplicate </tr> tags or stray </div> tags.
@@ -536,4 +576,108 @@ func TestHtmlPrinter_ActionPrint_ValidHTMLTableStructure(t *testing.T) {
 
 	// Ensure no stray </div> in failed resources section
 	assert.NotContains(t, htmlContent, "</div>")
+}
+
+func TestHtmlPrinter_ResourceTable_NilSafety(t *testing.T) {
+	assert.NotPanics(t, func() {
+		assert.Nil(t, buildResourceTableView(nil, false))
+	})
+
+	sessionNilReport := &cautils.OPASessionObj{
+		ResourcesResult: map[string]resourcesresults.Result{
+			"res-1": {
+				ResourceID: "res-1",
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					{
+						ControlID: "C-0001",
+						Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+					},
+				},
+			},
+		},
+	}
+	assert.NotPanics(t, func() {
+		tv := buildResourceTableView(sessionNilReport, false)
+		assert.Empty(t, tv)
+	})
+
+	assert.NotPanics(t, func() {
+		ctlResult := buildResourceControlResult(resourcesresults.ResourceAssociatedControl{}, nil, nil, false)
+		assert.Equal(t, "", ctlResult.Severity)
+	})
+
+	assert.NotPanics(t, func() {
+		ctlResults := buildResourceControlResultTable([]resourcesresults.ResourceAssociatedControl{
+			{
+				ControlID: "C-0001",
+				Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			},
+		}, nil, nil, false)
+		assert.Empty(t, ctlResults)
+	})
+
+	assert.NotPanics(t, func() {
+		sorted := sortHTMLResourceTableView([]ResourceResult{
+			{Resource: nil},
+		})
+		assert.Len(t, sorted, 1)
+	})
+}
+
+func TestActionPrint_Html_NilWriterReturnsError(t *testing.T) {
+	hp := NewHtmlPrinter(false)
+
+	// Posture scan path
+	require.NotPanics(t, func() {
+		err := hp.ActionPrint(context.Background(), cautils.NewOPASessionObjMock(), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output writer is nil")
+	})
+
+	// Image scan fallback path
+	require.NotPanics(t, func() {
+		err := hp.ActionPrint(context.Background(), nil, []cautils.ImageScanData{{Image: "nginx:1.23"}})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output writer is nil")
+	})
+
+	// No data path
+	require.NotPanics(t, func() {
+		err := hp.ActionPrint(context.Background(), nil, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output writer is nil")
+	})
+}
+
+func TestSortHTMLControlsBySeverityName_NilDoesNotPanic(t *testing.T) {
+	require.NotPanics(t, func() {
+		sorted := sortHTMLControlsBySeverityName(nil)
+		assert.Nil(t, sorted)
+	})
+}
+
+func TestHtml_NilReceiverSafety(t *testing.T) {
+	var hp *HtmlPrinter
+
+	assert.NotPanics(t, func() {
+		err := hp.ActionPrint(context.Background(), nil, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "printer is nil")
+	})
+
+	assert.NotPanics(t, func() {
+		err := hp.CloseWriter()
+		assert.NoError(t, err)
+	})
+
+	assert.NotPanics(t, func() {
+		err := hp.SetWriter(context.Background(), "")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "printer is nil")
+	})
+
+	assert.NotPanics(t, func() {
+		hp.Score(100)
+		hp.PrintNextSteps()
+	})
 }

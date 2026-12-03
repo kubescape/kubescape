@@ -21,6 +21,7 @@ import (
 	"github.com/anchore/grype/grype/vulnerability/mock"
 	"github.com/anchore/stereoscope/pkg/image"
 	syftpkg "github.com/anchore/syft/syft/pkg"
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -292,6 +293,31 @@ func TestGetProviderConfig(t *testing.T) {
 				Token:     "token",
 			},
 			wantCreds: []image.RegistryCredentials{{Authority: "registry.example.com", Token: "token"}},
+		},
+		{
+			name: "Whitespace-only username and password treated as empty",
+			creds: RegistryCredentials{
+				Username: "   ",
+				Password: "   ",
+			},
+			wantCreds: nil,
+		},
+		{
+			name: "Whitespace-only token treated as empty",
+			creds: RegistryCredentials{
+				Authority: "registry.example.com",
+				Token:     "   ",
+			},
+			wantCreds: nil,
+		},
+		{
+			name: "Whitespace-padded credentials trimmed",
+			creds: RegistryCredentials{
+				Authority: "  registry.example.com  ",
+				Username:  "  user  ",
+				Password:  "  pass  ",
+			},
+			wantCreds: []image.RegistryCredentials{{Authority: "registry.example.com", Username: "user", Password: "pass"}},
 		},
 	}
 	for _, tt := range tests {
@@ -623,6 +649,10 @@ func TestMatchSeverity(t *testing.T) {
 		assert.False(t, unknown)
 		assert.Equal(t, vulnerability.NegligibleSeverity, sev)
 	})
+	t.Run("provider returning nil metadata without error is unknown without panic", func(t *testing.T) {
+		_, unknown := MatchSeverity(makeThresholdTestMatch("CVE-not-found"), provider)
+		assert.True(t, unknown)
+	})
 }
 
 func TestValidateDBLoad(t *testing.T) {
@@ -845,6 +875,33 @@ func TestFilterMatchesBasedOnSeverity(t *testing.T) {
 
 	t.Run("metadata lookup errors preserve matches", func(t *testing.T) {
 		filtered := filterMatchesBasedOnSeverity([]string{"HIGH"}, remainingMatches, provider)
+		assert.ElementsMatch(t, []string{"CVE-medium", "CVE-error"}, matchIDs(filtered))
+	})
+
+	t.Run("embedded severity filters out match with nil provider without panic", func(t *testing.T) {
+		embeddedMatches := match.NewMatches(
+			makeThresholdTestMatchWithMetadata("CVE-high", "High"),
+			makeThresholdTestMatchWithMetadata("CVE-low", "Low"),
+		)
+		filtered := filterMatchesBasedOnSeverity([]string{"High"}, embeddedMatches, nil)
+		assert.ElementsMatch(t, []string{"CVE-low"}, matchIDs(filtered))
+	})
+
+	t.Run("embedded severity preferred when provider errors", func(t *testing.T) {
+		m := makeThresholdTestMatchWithMetadata("CVE-error", "High")
+		matches := match.NewMatches(m)
+		filtered := filterMatchesBasedOnSeverity([]string{"High"}, matches, provider)
+		assert.Empty(t, matchIDs(filtered))
+	})
+
+	t.Run("provider returning nil metadata without error preserves match without panic", func(t *testing.T) {
+		matches := match.NewMatches(makeTestMatch("CVE-not-found"))
+		filtered := filterMatchesBasedOnSeverity([]string{"High"}, matches, provider)
+		assert.ElementsMatch(t, []string{"CVE-not-found"}, matchIDs(filtered))
+	})
+
+	t.Run("whitespace trimmed on severity exceptions", func(t *testing.T) {
+		filtered := filterMatchesBasedOnSeverity([]string{" HIGH ", "  "}, remainingMatches, provider)
 		assert.ElementsMatch(t, []string{"CVE-medium", "CVE-error"}, matchIDs(filtered))
 	})
 }
@@ -1189,4 +1246,149 @@ func TestMatchPackagesNilProvider(t *testing.T) {
 	require.Error(t, err)
 	assert.Zero(t, matches.Count())
 	assert.Empty(t, ignored)
+}
+
+func captureImagescanLogs(t *testing.T) func() string {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "imagescan-log-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Close() })
+
+	prev := logger.L().GetWriter()
+	logger.L().SetWriter(f)
+	t.Cleanup(func() { logger.L().SetWriter(prev) })
+
+	return func() string {
+		require.NoError(t, f.Sync())
+		b, err := os.ReadFile(f.Name())
+		require.NoError(t, err)
+		return string(b)
+	}
+}
+
+func TestNewDefaultDBConfig_UserinfoEndedByRawSeparator(t *testing.T) {
+	// A raw '/', '?' or '#' in the user info ends the authority. Where the text
+	// before it still parses as a host, url.Parse reports no user info at all.
+	for _, raw := range []string{
+		"https://abc/def+ghiSECRET@mirror.example.com/listing.json",
+		"https://alice:123?pwSECRET@mirror.example.com/listing.json",
+		"https://alice:123/pwSECRET@mirror.example.com/listing.json",
+		"https://tokSECRET#rest@mirror.example.com/listing.json",
+		"https://alice:123#pwSECRET@mirror.example.com/listing.json",
+		"https://alice:/pwSECRET@mirror.example.com/listing.json",
+		"http://alice:123?pwSECRET@mirror.example.com/listing.json",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			assert.Equal(t, strings.SplitN(raw, "//", 2)[0]+"//mirror.example.com/listing.json", RedactDBURLCredentials(raw))
+
+			readLogs := captureImagescanLogs(t)
+			_, _, _, err := NewDefaultDBConfig(raw, true, false)
+			require.Error(t, err, "the database would be fetched from the wrong host")
+			assert.NotContains(t, err.Error(), "SECRET")
+			assert.NotContains(t, err.Error(), "alice")
+			assert.NotContains(t, err.Error(), "abc")
+
+			logs := readLogs()
+			assert.NotContains(t, logs, "SECRET")
+			assert.NotContains(t, logs, "alice")
+			assert.NotContains(t, logs, "abc")
+		})
+	}
+}
+
+func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
+	t.Run("https URL with userinfo keeps fetch URL functional and redacts logs", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		distCfg, _, _, err := NewDefaultDBConfig("https://alice:dbCredValue99@mirror.example.com/custom-db/listing.json", false, false)
+		require.NoError(t, err)
+		assert.Equal(t, "https://alice:dbCredValue99@mirror.example.com/custom-db/listing.json", distCfg.LatestURL)
+
+		logs := readLogs()
+		assert.Contains(t, logs, "https://mirror.example.com/custom-db/listing.json")
+		assert.NotContains(t, logs, "dbCredValue99")
+		assert.NotContains(t, logs, "alice")
+	})
+
+	t.Run("https URL with single bearer-style username redacts logs", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		_, _, _, err := NewDefaultDBConfig("https://bearerValueOnly88@mirror.example.com/custom-db/listing.json", false, false)
+		require.NoError(t, err)
+
+		logs := readLogs()
+		assert.Contains(t, logs, "https://mirror.example.com/custom-db/listing.json")
+		assert.NotContains(t, logs, "bearerValueOnly88")
+	})
+
+	t.Run("http URL with embedded credentials is rejected without leaking credentials", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		_, _, _, err := NewDefaultDBConfig("http://alice:dbCredValue99@mirror.example.com/custom-db/listing.json", false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "dbCredValue99")
+		assert.NotContains(t, err.Error(), "alice")
+
+		logs := readLogs()
+		assert.NotContains(t, logs, "dbCredValue99")
+		assert.NotContains(t, logs, "alice")
+	})
+
+	t.Run("malformed credentialed URL does not leak credentials in error or logs", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		_, _, _, err := NewDefaultDBConfig("https://alice:a'bCred77@mirror.example.com/%zz", false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "a'bCred77")
+		assert.NotContains(t, err.Error(), "alice")
+
+		logs := readLogs()
+		assert.NotContains(t, logs, "a'bCred77")
+		assert.NotContains(t, logs, "alice")
+	})
+
+	t.Run("unsupported scheme with credentials does not leak credentials", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		_, _, _, err := NewDefaultDBConfig("ftp://alice:dbCredValue99@mirror.example.com/listing.json", false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "dbCredValue99")
+		assert.NotContains(t, err.Error(), "alice")
+
+		logs := readLogs()
+		assert.NotContains(t, logs, "dbCredValue99")
+		assert.NotContains(t, logs, "alice")
+	})
+
+	t.Run("malformed userinfo containing whitespace uses placeholder in error and logs", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		_, _, _, err := NewDefaultDBConfig("https://alice:db Secret99@mirror.example.com/listing.json", false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "Secret99")
+		assert.NotContains(t, err.Error(), "alice")
+
+		logs := readLogs()
+		assert.NotContains(t, logs, "Secret99")
+		assert.NotContains(t, logs, "alice")
+	})
+
+	t.Run("opaque URL with credentials is masked in error and logs", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		_, _, _, err := NewDefaultDBConfig("https:alice:dbCredValue99@mirror.example.com/listing.json", false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "dbCredValue99")
+		assert.NotContains(t, err.Error(), "alice")
+
+		logs := readLogs()
+		assert.NotContains(t, logs, "dbCredValue99")
+		assert.NotContains(t, logs, "alice")
+	})
+
+	t.Run("parser error cause fragments with credentials are not exposed", func(t *testing.T) {
+		readLogs := captureImagescanLogs(t)
+		_, _, _, err := NewDefaultDBConfig("https://alice:dbCredValue99?@mirror.example.com/listing.json", false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "dbCredValue99")
+		assert.NotContains(t, err.Error(), "alice")
+		assert.Nil(t, errors.Unwrap(err))
+
+		logs := readLogs()
+		assert.NotContains(t, logs, "dbCredValue99")
+		assert.NotContains(t, logs, "alice")
+	})
 }

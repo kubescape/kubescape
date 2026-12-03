@@ -13,6 +13,7 @@ import (
 	"github.com/armosec/armoapi-go/apis"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -100,6 +101,26 @@ func TestWaitForOperatorCommands_CompletesOnStatus(t *testing.T) {
 	}
 
 	require.NoError(t, WaitForOperatorCommands(context.Background(), dyn, "kubescape", names, 5*time.Second))
+}
+
+func TestWaitForOperatorCommandsWithPayloads_DecodesPayload(t *testing.T) {
+	dyn := newFakeOperatorCommandClient(t)
+	names, err := CreateOperatorCommands(context.Background(), dyn, "kubescape",
+		apis.Commands{Commands: []apis.Command{{CommandName: apis.TypeRunKubescape}}})
+	require.NoError(t, err)
+
+	expectedJSON := `{"action":"patch","target":{"kind":"Deployment","name":"api"},"dryRun":true}`
+	b64Payload := base64.StdEncoding.EncodeToString([]byte(expectedJSON))
+	setOperatorCommandStatus(t, dyn, "kubescape", names[0], map[string]interface{}{
+		"started":   true,
+		"completed": true,
+		"payload":   b64Payload,
+	})
+
+	payloads, err := WaitForOperatorCommandsWithPayloads(context.Background(), dyn, "kubescape", names, 5*time.Second)
+	require.NoError(t, err)
+	require.Len(t, payloads, 1)
+	assert.Equal(t, expectedJSON, payloads[names[0]])
 }
 
 func TestWaitForOperatorCommands_ReportsError(t *testing.T) {
@@ -199,4 +220,87 @@ func TestWaitForOperatorCommands_CancelMidWait(t *testing.T) {
 
 	err = WaitForOperatorCommands(ctx, dyn, "kubescape", names, 5*time.Second)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestWaitForOperatorCommands_RetriesTransientGetErrors(t *testing.T) {
+	shortPollInterval(t)
+	dyn := newFakeOperatorCommandClient(t)
+	names, err := CreateOperatorCommands(context.Background(), dyn, "kubescape",
+		apis.Commands{Commands: []apis.Command{{CommandName: apis.TypeRunKubescape}}})
+	require.NoError(t, err)
+	setOperatorCommandStatus(t, dyn, "kubescape", names[0], map[string]interface{}{"started": true, "completed": true})
+
+	// Fail the first two reads with transient errors, then let the real object through.
+	var calls int32
+	dyn.PrependReactor("get", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		switch atomic.AddInt32(&calls, 1) {
+		case 1:
+			return true, nil, apierrors.NewServerTimeout(operatorCommandGVR.GroupResource(), "get", 1)
+		case 2:
+			return true, nil, apierrors.NewTooManyRequests("slow down", 1)
+		}
+		return false, nil, nil
+	})
+
+	require.NoError(t, WaitForOperatorCommands(context.Background(), dyn, "kubescape", names, 5*time.Second))
+	assert.GreaterOrEqual(t, atomic.LoadInt32(&calls), int32(3))
+}
+
+func TestWaitForOperatorCommands_FailsOnNonTransientGetError(t *testing.T) {
+	shortPollInterval(t)
+	dyn := newFakeOperatorCommandClient(t)
+	names, err := CreateOperatorCommands(context.Background(), dyn, "kubescape",
+		apis.Commands{Commands: []apis.Command{{CommandName: apis.TypeRunKubescape}}})
+	require.NoError(t, err)
+
+	dyn.PrependReactor("get", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(operatorCommandGVR.GroupResource(), names[0], fmt.Errorf("no access"))
+	})
+
+	err = WaitForOperatorCommands(context.Background(), dyn, "kubescape", names, 5*time.Second)
+	require.Error(t, err)
+	assert.True(t, apierrors.IsForbidden(err))
+	assert.Contains(t, err.Error(), names[0])
+}
+
+// A read that keeps failing with a transient error until the timeout leaves the
+// command's status unknown: the timeout says what the error was, and doesn't
+// claim that the command never started.
+func TestWaitForOperatorCommands_TimeoutReportsAPersistentTransientError(t *testing.T) {
+	shortPollInterval(t)
+	dyn := newFakeOperatorCommandClient(t)
+	names, err := CreateOperatorCommands(context.Background(), dyn, "kubescape",
+		apis.Commands{Commands: []apis.Command{{CommandName: apis.TypeRunKubescape}}})
+	require.NoError(t, err)
+	setOperatorCommandStatus(t, dyn, "kubescape", names[0], map[string]interface{}{"started": true})
+	dyn.PrependReactor("get", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewServiceUnavailable("etcdserver: leader changed")
+	})
+
+	err = WaitForOperatorCommands(context.Background(), dyn, "kubescape", names, 300*time.Millisecond)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "etcdserver: leader changed")
+	assert.NotContains(t, err.Error(), "none of them started")
+}
+
+// A transient error reading one command doesn't hold up the others: a failure
+// another command reports is still seen.
+func TestWaitForOperatorCommands_TransientErrorDoesNotHideAnotherCommandsFailure(t *testing.T) {
+	shortPollInterval(t)
+	dyn := newFakeOperatorCommandClient(t)
+	names, err := CreateOperatorCommands(context.Background(), dyn, "kubescape",
+		apis.Commands{Commands: []apis.Command{{CommandName: apis.TypeRunKubescape}, {CommandName: apis.TypeScanImages}}})
+	require.NoError(t, err)
+	setOperatorCommandStatus(t, dyn, "kubescape", names[1], map[string]interface{}{
+		"started": true, "completed": true, "error": map[string]interface{}{"message": "scan failed: boom"}})
+	dyn.PrependReactor("get", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if action.(clienttesting.GetAction).GetName() == names[0] {
+			return true, nil, apierrors.NewTooManyRequests("slow down", 1)
+		}
+		return false, nil, nil
+	})
+
+	err = WaitForOperatorCommands(context.Background(), dyn, "kubescape", names, 500*time.Millisecond)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "scan failed: boom")
 }

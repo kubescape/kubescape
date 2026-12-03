@@ -311,6 +311,94 @@ func TestKustomizeBaseDirectory(t *testing.T) {
 	assert.NotEmpty(t, workloads, "should have workloads from base directory")
 }
 
+func TestKustomizeGeneratorFileRestrictions(t *testing.T) {
+	for _, generator := range []string{"configMapGenerator", "secretGenerator"} {
+		t.Run(generator, func(t *testing.T) {
+			for _, location := range []string{"local", "parent", "absolute", "symlink"} {
+				t.Run(location, func(t *testing.T) {
+					parent := resolvedTempDir(t)
+					root := filepath.Join(parent, "scan")
+					require.NoError(t, os.Mkdir(root, 0o700))
+					outside := writeManifestFixture(t, parent, "outside.txt", "outside-root")
+					file := "inside.txt"
+					switch location {
+					case "local":
+						writeManifestFixture(t, root, file, "inside-root")
+					case "parent":
+						file = "../outside.txt"
+					case "absolute":
+						file = filepath.ToSlash(outside)
+					case "symlink":
+						if err := os.Symlink(outside, filepath.Join(root, file)); err != nil {
+							t.Skipf("symlinks are unavailable: %v", err)
+						}
+					}
+					writeManifestFixture(t, root, "kustomization.yaml", fmt.Sprintf(`apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+generatorOptions:
+  disableNameSuffixHash: true
+%s:
+- name: generated
+  files:
+  - %q
+`, generator, "payload="+file))
+
+					workloads, errs := NewKustomizeDirectory(root).GetWorkloads(root)
+					if location != "local" {
+						require.Len(t, errs, 1)
+						assert.Contains(t, errs[0].Error(), "is not in or below")
+						assert.Empty(t, workloads, "a rejected file must not produce workloads")
+						return
+					}
+					require.Empty(t, errs)
+					require.Len(t, workloads[root], 1)
+					wl := workloads[root][0]
+					assert.Equal(t, "generated", wl.GetName())
+					if generator == "secretGenerator" {
+						assert.Equal(t, "Secret", wl.GetKind())
+						assert.Equal(t, map[string]any{"payload": "aW5zaWRlLXJvb3Q="}, wl.GetObject()["data"])
+					} else {
+						assert.Equal(t, "ConfigMap", wl.GetKind())
+						assert.Equal(t, map[string]any{"payload": "inside-root"}, wl.GetObject()["data"])
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestKustomizeOverlayWithBaseGenerator(t *testing.T) {
+	parent := resolvedTempDir(t)
+	base := filepath.Join(parent, "base")
+	overlay := filepath.Join(parent, "overlay")
+	require.NoError(t, os.Mkdir(base, 0o700))
+	require.NoError(t, os.Mkdir(overlay, 0o700))
+	writeManifestFixture(t, base, "settings.txt", "from-base")
+	writeManifestFixture(t, base, "kustomization.yaml", `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+generatorOptions:
+  disableNameSuffixHash: true
+configMapGenerator:
+- name: settings
+  files:
+  - settings.txt
+`)
+	writeManifestFixture(t, overlay, "kustomization.yaml", `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../base
+namePrefix: prod-
+`)
+
+	workloads, errs := NewKustomizeDirectory(overlay).GetWorkloads(overlay)
+	require.Empty(t, errs, "a base directory outside the overlay must retain its own file-loading root")
+	require.Len(t, workloads[overlay], 1)
+	wl := workloads[overlay][0]
+	assert.Equal(t, "ConfigMap", wl.GetKind())
+	assert.Equal(t, "prod-settings", wl.GetName())
+	assert.Equal(t, map[string]any{"settings.txt": "from-base"}, wl.GetObject()["data"])
+}
+
 // TestKustomizeGetWorkloads_PathIsNormalized covers the evidence pointer this
 // deliverable is about: since a Kustomize build composes a base plus its
 // overlays, no single source file matches the output document-for-document
@@ -437,6 +525,7 @@ func installFakeHelmBinary(t *testing.T) {
 			echoLines = append(echoLines, "echo "+line)
 		}
 		script = "@echo off\r\n" +
+			"if defined KUBESCAPE_TEST_HELM_MARKER (echo %1>>\"%KUBESCAPE_TEST_HELM_MARKER%\")\r\n" +
 			"if \"%1\"==\"version\" (\r\n" +
 			"  echo " + fakeHelmVersionOutput + "\r\n" +
 			"  exit /b 0\r\n" +
@@ -445,6 +534,9 @@ func installFakeHelmBinary(t *testing.T) {
 	} else {
 		name = "helm"
 		script = "#!/bin/sh\n" +
+			"if [ -n \"$KUBESCAPE_TEST_HELM_MARKER\" ]; then\n" +
+			"  echo \"$1\" >> \"$KUBESCAPE_TEST_HELM_MARKER\"\n" +
+			"fi\n" +
 			"if [ \"$1\" = \"version\" ]; then\n" +
 			"  echo '" + fakeHelmVersionOutput + "'\n" +
 			"  exit 0\n" +
@@ -565,4 +657,314 @@ metadata:
 	}
 	require.True(t, os.IsNotExist(statErr), statErr)
 	require.NotEmpty(t, errs, "a Kustomization that needs a non-builtin plugin cannot be rendered and must report why")
+}
+
+func TestReadKustomizationFile_OversizedFileRejected(t *testing.T) {
+	t.Setenv(MaxFileSizeEnvVar, "") // empty falls back to DefaultMaxFileSize
+
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "kustomization.yaml")
+	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(DefaultMaxFileSize+1))
+	require.NoError(t, f.Close())
+
+	_, err = readKustomizationFile(filePath)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrKustomizationFileTooLarge)
+}
+
+func TestReadKustomizationFile_NonRegularFileRejected(t *testing.T) {
+	if _, err := os.Stat("/dev/null"); err == nil {
+		_, err := readKustomizationFile("/dev/null")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrKustomizationFileNotRegular)
+	}
+}
+
+func TestReadKustomizationFile_DirectoryRejected(t *testing.T) {
+	dir := t.TempDir()
+	_, err := readKustomizationFile(dir)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrKustomizationFileNotRegular)
+	assert.Contains(t, err.Error(), "is a directory, not a file")
+}
+
+func TestReadKustomizationFile_MaxFileSizeEnvVar(t *testing.T) {
+	t.Run("lower override", func(t *testing.T) {
+		t.Setenv(MaxFileSizeEnvVar, "100")
+
+		dir := t.TempDir()
+		overLimitFile := filepath.Join(dir, "kustomization.yaml")
+		require.NoError(t, os.WriteFile(overLimitFile, make([]byte, 200), 0o600))
+
+		_, err := readKustomizationFile(overLimitFile)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrKustomizationFileTooLarge)
+
+		underLimitFile := filepath.Join(dir, "valid_kustomization.yaml")
+		require.NoError(t, os.WriteFile(underLimitFile, make([]byte, 50), 0o600))
+
+		data, err := readKustomizationFile(underLimitFile)
+		require.NoError(t, err)
+		assert.Len(t, data, 50)
+	})
+
+	t.Run("higher override", func(t *testing.T) {
+		raisedLimit := DefaultMaxFileSize + 1024
+		t.Setenv(MaxFileSizeEnvVar, fmt.Sprintf("%d", raisedLimit))
+
+		dir := t.TempDir()
+		overDefaultFile := filepath.Join(dir, "kustomization.yaml")
+		f, err := os.OpenFile(overDefaultFile, os.O_CREATE|os.O_WRONLY, 0o600)
+		require.NoError(t, err)
+		require.NoError(t, f.Truncate(DefaultMaxFileSize+100))
+		require.NoError(t, f.Close())
+
+		data, err := readKustomizationFile(overDefaultFile)
+		require.NoError(t, err)
+		assert.Len(t, data, int(DefaultMaxFileSize+100))
+	})
+}
+
+func TestKustomizeInputOwnershipForPath_OversizedFileRejected(t *testing.T) {
+	t.Setenv(MaxFileSizeEnvVar, "") // empty falls back to DefaultMaxFileSize
+
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "kustomization.yaml")
+	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(DefaultMaxFileSize+1))
+	require.NoError(t, f.Close())
+
+	_, err = KustomizeInputOwnershipForPath(context.Background(), dir)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrKustomizationFileTooLarge)
+}
+
+func TestKustomizeDirectory_GetWorkloads_OversizedReferencedFileRejected(t *testing.T) {
+	const deploymentYAML = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo
+  template:
+    metadata:
+      labels:
+        app: demo
+    spec:
+      containers:
+        - name: demo
+          image: nginx:1.25
+`
+
+	t.Run("oversized resource file", func(t *testing.T) {
+		t.Setenv(MaxFileSizeEnvVar, "128")
+
+		dir := resolvedTempDir(t)
+		writeManifestFixture(t, dir, "kustomization.yaml", "resources:\n- deploy.yaml\n")
+		writeManifestFixture(t, dir, "deploy.yaml", deploymentYAML)
+
+		kd := NewKustomizeDirectory(dir)
+		workloads, errs := kd.GetWorkloads(dir)
+		assert.Nil(t, workloads)
+		require.NotEmpty(t, errs)
+		assert.ErrorIs(t, errs[0], ErrKustomizationFileTooLarge)
+	})
+
+	t.Run("oversized patch file", func(t *testing.T) {
+		t.Setenv(MaxFileSizeEnvVar, "300")
+
+		dir := resolvedTempDir(t)
+		writeManifestFixture(t, dir, "kustomization.yaml", "resources:\n- deploy.yaml\npatches:\n- path: patch.yaml\n")
+		writeManifestFixture(t, dir, "deploy.yaml", deploymentYAML)
+		writeManifestFixture(t, dir, "patch.yaml", deploymentYAML+strings.Repeat("# pad\n", 40))
+
+		kd := NewKustomizeDirectory(dir)
+		workloads, errs := kd.GetWorkloads(dir)
+		assert.Nil(t, workloads)
+		require.NotEmpty(t, errs)
+		assert.ErrorIs(t, errs[0], ErrKustomizationFileTooLarge)
+	})
+
+	t.Run("within configured limit builds normally", func(t *testing.T) {
+		t.Setenv(MaxFileSizeEnvVar, "4096")
+
+		dir := resolvedTempDir(t)
+		writeManifestFixture(t, dir, "kustomization.yaml", "resources:\n- deploy.yaml\n")
+		writeManifestFixture(t, dir, "deploy.yaml", deploymentYAML)
+
+		kd := NewKustomizeDirectory(dir)
+		workloads, errs := kd.GetWorkloads(dir)
+		require.Empty(t, errs)
+		require.Len(t, workloads[dir], 1)
+	})
+
+	t.Run("oversized sibling kustomization file rejected even when primary succeeds", func(t *testing.T) {
+		t.Setenv(MaxFileSizeEnvVar, "128")
+
+		dir := resolvedTempDir(t)
+		writeManifestFixture(t, dir, "kustomization.yaml", "resources:\n- deploy.yaml\n")
+		writeManifestFixture(t, dir, "kustomization.yml", "resources:\n- deploy.yaml\n"+strings.Repeat("# pad\n", 40))
+		writeManifestFixture(t, dir, "deploy.yaml", "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ok\n")
+
+		kd := NewKustomizeDirectory(dir)
+		workloads, errs := kd.GetWorkloads(dir)
+		assert.Nil(t, workloads)
+		require.NotEmpty(t, errs)
+		assert.ErrorIs(t, errs[0], ErrKustomizationFileTooLarge)
+	})
+
+	t.Run("oversized local helm chart template rejected before invoking helm", func(t *testing.T) {
+		t.Setenv(MaxFileSizeEnvVar, "256")
+		installFakeHelmBinary(t)
+		marker := filepath.Join(t.TempDir(), "helm-invoked")
+		t.Setenv("KUBESCAPE_TEST_HELM_MARKER", marker)
+
+		dir := resolvedTempDir(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "charts", "app", "templates"), 0o750))
+		writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nhelmCharts:\n- name: app\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "Chart.yaml"), "apiVersion: v2\nname: app\nversion: 0.1.0\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "templates", "big.yaml"), deploymentYAML)
+
+		kd := NewKustomizeDirectory(dir)
+		workloads, errs := kd.GetWorkloads(dir)
+		assert.Nil(t, workloads)
+		require.NotEmpty(t, errs)
+		assert.ErrorIs(t, errs[0], ErrKustomizationFileTooLarge)
+
+		_, statErr := os.Stat(marker)
+		assert.True(t, os.IsNotExist(statErr), "helm must not be invoked when chart input validation fails; statErr=%v", statErr)
+	})
+
+	t.Run("helmignore excluded oversized file allows valid chart build", func(t *testing.T) {
+		t.Setenv(MaxFileSizeEnvVar, "256")
+		installFakeHelmBinary(t)
+
+		dir := resolvedTempDir(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "charts", "app", "templates"), 0o750))
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "charts", "app", "fixtures"), 0o750))
+		writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nhelmCharts:\n- name: app\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", ".helmignore"), "fixtures/\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "Chart.yaml"), "apiVersion: v2\nname: app\nversion: 0.1.0\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "values.yaml"), "{}\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "templates", "cm.yaml"), "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: test-config\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "fixtures", "sample.bin"), strings.Repeat("x", 512))
+
+		kd := NewKustomizeDirectory(dir)
+		workloads, errs := kd.GetWorkloads(dir)
+		require.Empty(t, errs)
+		require.Len(t, workloads[dir], 1)
+	})
+
+	t.Run("invalid helmignore parse error rejected even when sibling kustomization succeeds", func(t *testing.T) {
+		installFakeHelmBinary(t)
+
+		dir := resolvedTempDir(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "charts", "app", "templates"), 0o750))
+		writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nhelmCharts:\n- name: app\n")
+		writeManifestFixture(t, dir, "kustomization.yml", "resources:\n- ns.yaml\n")
+		writeManifestFixture(t, dir, "ns.yaml", "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: sibling\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", ".helmignore"), "**\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "Chart.yaml"), "apiVersion: v2\nname: app\nversion: 0.1.0\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "values.yaml"), "{}\n")
+
+		kd := NewKustomizeDirectory(dir)
+		workloads, errs := kd.GetWorkloads(dir)
+		assert.Nil(t, workloads)
+		require.NotEmpty(t, errs)
+		assert.Contains(t, errs[0].Error(), "**")
+	})
+
+	t.Run("symlinked directory in helm chart is rejected before invoking helm", func(t *testing.T) {
+		installFakeHelmBinary(t)
+		marker := filepath.Join(t.TempDir(), "helm-invoked")
+		t.Setenv("KUBESCAPE_TEST_HELM_MARKER", marker)
+
+		dir := resolvedTempDir(t)
+		targetDir := t.TempDir()
+		writeManifestFixture(t, targetDir, "payload.yaml", "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: target-payload\n")
+
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "charts", "app", "templates"), 0o750))
+		symlinkErr := os.Symlink(targetDir, filepath.Join(dir, "charts", "app", "templates", "linked_dir"))
+		if symlinkErr != nil {
+			if runtime.GOOS == "windows" {
+				t.Skip("skipping symlink test on Windows due to privileges")
+			}
+			require.NoError(t, symlinkErr)
+		}
+
+		writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nhelmCharts:\n- name: app\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "Chart.yaml"), "apiVersion: v2\nname: app\nversion: 0.1.0\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "values.yaml"), "{}\n")
+
+		kd := NewKustomizeDirectory(dir)
+		workloads, errs := kd.GetWorkloads(dir)
+		assert.Nil(t, workloads)
+		require.NotEmpty(t, errs)
+		assert.ErrorIs(t, errs[0], ErrKustomizationFileNotRegular)
+		assert.Contains(t, errs[0].Error(), "symlinked directory")
+
+		_, statErr := os.Stat(marker)
+		assert.True(t, os.IsNotExist(statErr), "helm must not be invoked when chart contains a symlinked directory; statErr=%v", statErr)
+	})
+
+	t.Run("symlinked directory excluded by helmignore is allowed", func(t *testing.T) {
+		installFakeHelmBinary(t)
+
+		dir := resolvedTempDir(t)
+		targetDir := t.TempDir()
+		writeManifestFixture(t, targetDir, "payload.yaml", "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: target-payload\n")
+
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "charts", "app", "templates"), 0o750))
+		symlinkErr := os.Symlink(targetDir, filepath.Join(dir, "charts", "app", "ignored_symdir"))
+		if symlinkErr != nil {
+			if runtime.GOOS == "windows" {
+				t.Skip("skipping symlink test on Windows due to privileges")
+			}
+			require.NoError(t, symlinkErr)
+		}
+
+		writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nhelmCharts:\n- name: app\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", ".helmignore"), "ignored_symdir/\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "Chart.yaml"), "apiVersion: v2\nname: app\nversion: 0.1.0\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "values.yaml"), "{}\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "templates", "cm.yaml"), "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: test-config\n")
+
+		kd := NewKustomizeDirectory(dir)
+		workloads, errs := kd.GetWorkloads(dir)
+		require.Empty(t, errs)
+		require.Len(t, workloads[dir], 1)
+	})
+
+	t.Run("symlink to regular file within size limit in helm chart is accepted", func(t *testing.T) {
+		installFakeHelmBinary(t)
+
+		dir := resolvedTempDir(t)
+		targetDir := t.TempDir()
+		targetFile := filepath.Join(targetDir, "cm.yaml")
+		require.NoError(t, os.WriteFile(targetFile, []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: test-config\n"), 0o600))
+
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "charts", "app", "templates"), 0o750))
+		symlinkErr := os.Symlink(targetFile, filepath.Join(dir, "charts", "app", "templates", "cm.yaml"))
+		if symlinkErr != nil {
+			if runtime.GOOS == "windows" {
+				t.Skip("skipping symlink test on Windows due to privileges")
+			}
+			require.NoError(t, symlinkErr)
+		}
+
+		writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nhelmCharts:\n- name: app\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "Chart.yaml"), "apiVersion: v2\nname: app\nversion: 0.1.0\n")
+		writeManifestFixture(t, dir, filepath.Join("charts", "app", "values.yaml"), "{}\n")
+
+		kd := NewKustomizeDirectory(dir)
+		workloads, errs := kd.GetWorkloads(dir)
+		require.Empty(t, errs)
+		require.Len(t, workloads[dir], 1)
+	})
 }

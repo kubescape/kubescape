@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -21,6 +22,10 @@ func isolateCachedConfigTest(t *testing.T) {
 	originalStore := getter.DefaultLocalStore
 	getter.DefaultLocalStore = t.TempDir()
 	t.Cleanup(func() { getter.DefaultLocalStore = originalStore })
+
+	// Never read the host's in-cluster services discovery file, which would
+	// override the URLs under test.
+	t.Cleanup(cautils.SetServicesConfigPath(filepath.Join(t.TempDir(), "services.json")))
 
 	originalConnector := getter.GetKSCloudAPIConnector()
 	getter.SetKSCloudAPIConnector(nil)
@@ -71,11 +76,12 @@ func TestViewCachedConfig_KeyedLookup(t *testing.T) {
 	require.NoError(t, ks.SetCachedConfig(setConfig))
 
 	tests := []struct {
-		name    string
-		key     string
-		format  string
-		want    string
-		wantErr string
+		name         string
+		key          string
+		format       string
+		includeEmpty bool
+		want         string
+		wantErr      string
 	}{
 		{
 			name:   "Found key",
@@ -108,6 +114,20 @@ func TestViewCachedConfig_KeyedLookup(t *testing.T) {
 			wantErr: `key "cloudReportURL" is not set`,
 		},
 		{
+			name:         "Unset key with include-empty text",
+			key:          "cloudReportURL",
+			format:       "text",
+			includeEmpty: true,
+			want:         "\n",
+		},
+		{
+			name:         "Unset key with include-empty json",
+			key:          "cloudReportURL",
+			format:       "json",
+			includeEmpty: true,
+			want:         "{\n  \"cloudReportURL\": \"\"\n}",
+		},
+		{
 			name:   "Format JSON",
 			key:    "accountID",
 			format: "json",
@@ -127,6 +147,7 @@ func TestViewCachedConfig_KeyedLookup(t *testing.T) {
 			viewConfig := &metav1.ViewConfig{
 				Key:          tt.key,
 				OutputFormat: tt.format,
+				IncludeEmpty: tt.includeEmpty,
 				Writer:       &buf,
 			}
 
@@ -178,6 +199,71 @@ func TestSetCachedConfig_EmptyFieldsDoNotOverride(t *testing.T) {
 	after := readPersistedConfig(t)
 
 	assert.Equal(t, before, after)
+}
+
+func TestSetCachedConfig_ClusterName(t *testing.T) {
+	isolateCachedConfigTest(t)
+
+	ks := NewKubescape(context.Background())
+	setConfig := &metav1.SetConfig{
+		Account:     "test-account",
+		ClusterName: "production-cluster",
+	}
+
+	require.NoError(t, ks.SetCachedConfig(setConfig))
+	persisted := readPersistedConfig(t)
+	assert.Equal(t, "test-account", persisted.AccountID)
+	assert.Equal(t, "production-cluster", persisted.ClusterName)
+
+	// Verify reading back from a fresh config instance
+	freshKS := NewKubescape(context.Background())
+	var buf bytes.Buffer
+	require.NoError(t, freshKS.ViewCachedConfig(&metav1.ViewConfig{
+		Key:          "clusterName",
+		OutputFormat: "text",
+		Writer:       &buf,
+	}))
+	assert.Equal(t, "production-cluster\n", buf.String())
+}
+
+func TestSetCachedConfig_ClusterNamePreservesSavedReportURL(t *testing.T) {
+	isolateCachedConfigTest(t)
+	ks := NewKubescape(context.Background())
+	const originalReportURL = "https://original-report.example.test"
+	require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{
+		ClusterName:    "original-cluster",
+		CloudReportURL: originalReportURL,
+	}))
+	require.Equal(t, originalReportURL, readPersistedConfig(t).CloudReportURL)
+
+	t.Setenv("KS_CLOUD_REPORT_URL", "https://temporary-report.example.test")
+	require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{ClusterName: "updated-cluster"}))
+
+	persisted := readPersistedConfig(t)
+	assert.Equal(t, "updated-cluster", persisted.ClusterName)
+	assert.Equal(t, originalReportURL, persisted.CloudReportURL)
+}
+
+func TestSetCachedConfig_ExplicitReportURLWithEnvOverride(t *testing.T) {
+	isolateCachedConfigTest(t)
+	ks := NewKubescape(context.Background())
+	require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{
+		ClusterName:    "original-cluster",
+		CloudReportURL: "https://original-report.example.test",
+	}))
+
+	const temporaryReportURL = "https://temporary-report.example.test"
+	const updatedReportURL = "https://updated-report.example.test"
+	t.Setenv("KS_CLOUD_REPORT_URL", temporaryReportURL)
+	require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{CloudReportURL: updatedReportURL}))
+
+	persisted := readPersistedConfig(t)
+	assert.Equal(t, "original-cluster", persisted.ClusterName)
+	assert.Equal(t, updatedReportURL, persisted.CloudReportURL)
+	assert.Equal(t, temporaryReportURL, cautils.NewLocalConfig("", "", "", "").GetCloudReportURL())
+
+	t.Setenv("KS_CLOUD_REPORT_URL", "")
+	assert.Equal(t, updatedReportURL, cautils.NewLocalConfig("", "", "", "").GetCloudReportURL())
 }
 
 func TestViewCachedConfig_FullJSON(t *testing.T) {
@@ -238,6 +324,26 @@ func TestDeleteCachedConfig_MissingFileIsNonFatal(t *testing.T) {
 
 	ks := NewKubescape(context.Background())
 	require.NoError(t, ks.DeleteCachedConfig(&metav1.DeleteConfig{}))
+}
+
+func TestDeleteCachedConfig_ClusterNamePreservesSavedReportURL(t *testing.T) {
+	isolateCachedConfigTest(t)
+	ks := NewKubescape(context.Background())
+	const originalReportURL = "https://original-report.example.test"
+	require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{
+		ClusterName:    "original-cluster",
+		CloudReportURL: originalReportURL,
+	}))
+	before := readPersistedConfig(t)
+	require.Equal(t, "original-cluster", before.ClusterName)
+	require.Equal(t, originalReportURL, before.CloudReportURL)
+
+	t.Setenv("KS_CLOUD_REPORT_URL", "https://temporary-report.example.test")
+	require.NoError(t, ks.DeleteCachedConfig(&metav1.DeleteConfig{Keys: []string{"clusterName"}}))
+
+	persisted := readPersistedConfig(t)
+	assert.Empty(t, persisted.ClusterName)
+	assert.Equal(t, originalReportURL, persisted.CloudReportURL)
 }
 
 func TestGetNormalizedKey(t *testing.T) {
@@ -559,4 +665,29 @@ func TestDeleteCachedConfig_SelectiveKeyDeletion(t *testing.T) {
 			require.NoError(t, statErr)
 		})
 	}
+}
+
+func TestSetCachedConfig_NilParam(t *testing.T) {
+	ks := NewKubescape(context.Background())
+	err := ks.SetCachedConfig(nil)
+	assert.Error(t, err)
+	assert.Equal(t, "uninitialized set parameters", err.Error())
+}
+
+func TestViewCachedConfig_NilParam(t *testing.T) {
+	isolateCachedConfigTest(t)
+
+	originalConnected := k8sinterface.IsConnectedToCluster()
+	k8sinterface.SetConnectedToCluster(false)
+	t.Cleanup(func() { k8sinterface.SetConnectedToCluster(originalConnected) })
+
+	originalKubernetesAPIFunc := kubernetesAPIFunc
+	kubernetesAPIFunc = func() *k8sinterface.KubernetesApi { return nil }
+	t.Cleanup(func() { kubernetesAPIFunc = originalKubernetesAPIFunc })
+
+	ks := NewKubescape(context.Background())
+	assert.NotPanics(t, func() {
+		err := ks.ViewCachedConfig(nil)
+		assert.NoError(t, err)
+	})
 }

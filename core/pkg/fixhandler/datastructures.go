@@ -1,6 +1,7 @@
 package fixhandler
 
 import (
+	"os"
 	"sort"
 	"strings"
 
@@ -9,6 +10,7 @@ import (
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/opa-utils/reporthandling"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 )
 
 // FixHandler is a struct that holds the information of the report to be fixed
@@ -16,7 +18,13 @@ type FixHandler struct {
 	fixInfo       *metav1.FixInfo
 	reportObj     *reporthandlingv2.PostureReport
 	localBasePath string
-	controls      controlSelector
+	// sourceRoot, when set by an embedded caller, anchors manifest reads to a
+	// directory descriptor instead of reopening report-supplied paths by name.
+	sourceRoot *os.Root
+	controls   controlSelector
+	// containerProfile is the --container-profile loaded by the constructor, or
+	// nil when none was given or a control selection disables drift remediation.
+	containerProfile *storagev1beta1.ContainerProfile
 
 	// unfixedControls is populated by PrepareResourcesToFix with every failed
 	// (resource, control) tuple that the fixer cannot or will not auto-remediate.
@@ -41,6 +49,7 @@ type ResourceFixInfo struct {
 	// relativePath is FilePath as the report recorded it, relative to the
 	// resource's own base path. OutputPaths mirrors it under --output-dir.
 	relativePath string
+	reportedPath string
 
 	// failedControls and fixedCount let a resource be withdrawn after its
 	// controls have already been tallied: the entries are re-reported as
@@ -56,6 +65,12 @@ type ResourceFixInfo struct {
 	// cluster scan. Its fix is rendered from the scanned object by RenderFixes
 	// rather than written back by ApplyChanges, and FilePath is empty.
 	inMemory bool
+
+	// isKustomizeOverlay marks a resource that originates from a Kustomize overlay.
+	// Its fix is written as a surgical patch under <overlay>/patches/ and registered
+	// in <overlay>/kustomization.yaml, preserving the shared base manifest untouched.
+	isKustomizeOverlay  bool
+	kustomizeOverlayDir string
 }
 
 // HelmFixSuggestion describes a fix for a Helm-rendered resource. We do not

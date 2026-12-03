@@ -1,6 +1,8 @@
 package cautils
 
 import (
+	"slices"
+
 	"github.com/kubescape/backend/pkg/versioncheck"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -18,13 +20,21 @@ func NewPolicies() *Policies {
 }
 
 func (policies *Policies) Set(frameworks []reporthandling.Framework, excludedRules map[string]bool, scanningScope reporthandling.ScanningScopeType) {
+	if policies == nil {
+		return
+	}
+	if policies.Controls == nil {
+		policies.Controls = make(map[string]reporthandling.Control)
+	}
 	warned := make(map[string]struct{})
 	for i := range frameworks {
 		if !isFrameworkFitToScanScope(frameworks[i], scanningScope) {
 			continue
 		}
 		if frameworks[i].Name != "" && len(frameworks[i].Controls) > 0 {
-			policies.Frameworks = append(policies.Frameworks, frameworks[i].Name)
+			if !slices.Contains(policies.Frameworks, frameworks[i].Name) {
+				policies.Frameworks = append(policies.Frameworks, frameworks[i].Name)
+			}
 		}
 		for j := range frameworks[i].Controls {
 			// operate on a local copy so we never mutate the caller's backing array -
@@ -86,19 +96,34 @@ func ShouldSkipRuleWithWarned(control reporthandling.Control, rule reporthandlin
 	return false
 }
 
+// normalizeSemVer normalizes a semver string by prefixing "v" if it is valid
+// semver without the "v" prefix (e.g. "1.2.3" -> "v1.2.3"). If the version is
+// already valid semver or cannot be parsed as semver, it is returned as is.
+func normalizeSemVer(v string) string {
+	if v != "" && !semver.IsValid(v) && semver.IsValid("v"+v) {
+		return "v" + v
+	}
+	return v
+}
+
 // Checks that kubescape version is in range of use for this rule
-// In local build (BuildNumber = ""):
+// In local build (BuildNumber = "" or any non-semver value such as "dev"):
 // returns true only if rule doesn't have the "until" attribute
 func isRuleKubescapeVersionCompatible(ruleName string, attributes map[string]any, version string, warned map[string]struct{}) bool {
-	normalizedVersion := version
-	if version != "" && !semver.IsValid(version) {
-		normalizedVersion = "v" + version
+	if warned == nil {
+		warned = make(map[string]struct{})
+	}
+	normalizedVersion := normalizeSemVer(version)
+	if !semver.IsValid(normalizedVersion) {
+		// "dev" would otherwise pass both the "from" and the "until" gate and run legacy and -v1 rules together.
+		normalizedVersion = ""
 	}
 
 	if from, ok := attributes["useFromKubescapeVersion"]; ok && from != nil {
 		switch sfrom := from.(type) {
 		case string:
-			if !semver.IsValid(sfrom) {
+			normalizedFrom := normalizeSemVer(sfrom)
+			if !semver.IsValid(normalizedFrom) {
 				key := ruleName + ":useFromKubescapeVersion:" + sfrom
 				if _, seen := warned[key]; !seen {
 					warned[key] = struct{}{}
@@ -107,7 +132,7 @@ func isRuleKubescapeVersionCompatible(ruleName string, attributes map[string]any
 						helpers.String("rule", ruleName))
 				}
 			}
-			if normalizedVersion != "" && semver.IsValid(normalizedVersion) && semver.Compare(normalizedVersion, sfrom) == -1 {
+			if normalizedVersion != "" && semver.Compare(normalizedVersion, normalizedFrom) == -1 {
 				return false
 			}
 		default:
@@ -124,7 +149,8 @@ func isRuleKubescapeVersionCompatible(ruleName string, attributes map[string]any
 	if until, ok := attributes["useUntilKubescapeVersion"]; ok && until != nil {
 		switch suntil := until.(type) {
 		case string:
-			if !semver.IsValid(suntil) {
+			normalizedUntil := normalizeSemVer(suntil)
+			if !semver.IsValid(normalizedUntil) {
 				key := ruleName + ":useUntilKubescapeVersion:" + suntil
 				if _, seen := warned[key]; !seen {
 					warned[key] = struct{}{}
@@ -134,7 +160,7 @@ func isRuleKubescapeVersionCompatible(ruleName string, attributes map[string]any
 				}
 				return false
 			}
-			if normalizedVersion == "" || semver.Compare(normalizedVersion, suntil) >= 0 {
+			if normalizedVersion == "" || semver.Compare(normalizedVersion, normalizedUntil) >= 0 {
 				return false
 			}
 		default:

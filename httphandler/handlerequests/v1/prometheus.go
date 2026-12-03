@@ -26,8 +26,9 @@ type MetricsQueryParams struct {
 	// If not provided, all available frameworks will be scanned
 	Frameworks string `schema:"frameworks" json:"frameworks"`
 
-	// Do not persist data after scanning
-	// default: false
+	// SkipPersistence is deprecated and ignored: a metrics scrape is always
+	// read-only. It is still decoded so existing scrapers that send it keep
+	// working.
 	SkipPersistence bool `schema:"skipPersistence" json:"skipPersistence"`
 }
 
@@ -67,11 +68,17 @@ func (handler *HTTPHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 	scanInfo, policyIdentifiers := getPrometheusDefaultScanCommand(scanID, resultsFile, metricsQueryParams.Frameworks)
 
 	scanCtx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	// A scrape never persists its results. /v1/metrics is registered without
+	// the token check that guards the other /v1/* routes, so the caller has no
+	// identity that could authorize a write, and a scrape that stores what it
+	// scanned replaces the stored controls of every workload it reported on.
+	// The skipPersistence query param is accepted for compatibility only.
+	skipPersistence := true
 	scanParams := &scanRequestParams{
 		scanQueryParams: &ScanQueryParams{
 			ReturnResults:   true,
 			KeepResults:     false,
-			SkipPersistence: metricsQueryParams.SkipPersistence,
+			SkipPersistence: skipPersistence,
 		},
 		scanInfo:          scanInfo,
 		policyIdentifiers: policyIdentifiers,
@@ -118,7 +125,7 @@ func (handler *HTTPHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 
 	// read prometheus format results file
 	resolvedFile, _ := printer.ResolveOutputFile(printer.PrometheusFormat, resultsFile, "")
-	f, err := os.ReadFile(resolvedFile)
+	f, err := openBoundedResultFile(resolvedFile, cautils.GetMaxFileSize())
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		results.Type = utilsapisv1.ErrorScanResponseType
@@ -137,12 +144,14 @@ func getPrometheusDefaultScanCommand(scanID, resultsFile, frameworksParam string
 	scanInfo.Submit.SetBool(false)                       // deliberate opt-out, not left at the default - never flipped into submit mode by backend auto-detection
 	scanInfo.Local = true                                // do not submit results every scan
 	scanInfo.FrameworkScan = true
-	scanInfo.HostSensorEnabled.SetBool(false)                // disable host scanner
-	scanInfo.ScanID = scanID                                 // scan ID
-	scanInfo.FailThreshold = 100                             // Do not fail scanning
-	scanInfo.ComplianceThreshold = 0                         // Do not fail scanning
-	scanInfo.Output = resultsFile                            // results output
-	scanInfo.Format = envToString("KS_FORMAT", "prometheus") // default output format is prometheus
+	scanInfo.HostSensorEnabled.SetBool(false) // disable host scanner
+	scanInfo.ScanID = scanID                  // scan ID
+	scanInfo.FailThreshold = 100              // Do not fail scanning
+	scanInfo.ComplianceThreshold = 0          // Do not fail scanning
+	scanInfo.Output = resultsFile             // results output
+	// Always Prometheus: Metrics reads the Prometheus results file, and KS_FORMAT
+	// is the default for the other REST endpoints, not for scrape output.
+	scanInfo.Format = printer.PrometheusFormat
 
 	var policyIdentifiers []cautils.PolicyIdentifier
 	// Check if specific frameworks are requested via query parameter

@@ -1,6 +1,9 @@
 package core
 
 import (
+	"archive/tar"
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +13,13 @@ import (
 	"sort"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/anchore/grype/grype/match"
+	"github.com/anchore/grype/grype/pkg"
+	"github.com/anchore/grype/grype/vulnerability"
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -150,6 +159,117 @@ func TestGetImageExceptionsFromFileRejectsInvalidTargetRegex(t *testing.T) {
 			assert.Nil(t, got)
 			assert.ErrorContains(t, err, `policy "invalid-pattern" target 0 field `+tt.name)
 			assert.ErrorContains(t, err, "invalid regular expression")
+		})
+	}
+}
+
+func TestGetImageExceptionsFromFileRejectsUnknownFields(t *testing.T) {
+	tests := []struct {
+		name          string
+		jsonContent   string
+		expectedError string
+	}{
+		{
+			name: "misspelled image_name in attributes",
+			jsonContent: `[
+				{
+					"metadata": {"name": "test-policy"},
+					"kind": "VulnerabilitiesIgnorePolicy",
+					"targets": [
+						{
+							"designatorType": "Attributes",
+							"attributes": {
+								"registry": "docker.io",
+								"image_name": "nginx"
+							}
+						}
+					],
+					"vulnerabilities": ["CVE-2024-0001"],
+					"severities": ["CRITICAL"]
+				}
+			]`,
+			expectedError: `unknown field "image_name"`,
+		},
+		{
+			name: "misspelled attribute instead of attributes",
+			jsonContent: `[
+				{
+					"metadata": {"name": "test-policy"},
+					"kind": "VulnerabilitiesIgnorePolicy",
+					"targets": [
+						{
+							"designatorType": "Attributes",
+							"attribute": {
+								"registry": "docker.io"
+							}
+						}
+					],
+					"vulnerabilities": ["CVE-2024-0001"]
+				}
+			]`,
+			expectedError: `unknown field "attribute"`,
+		},
+		{
+			name: "misspelled vulnerability instead of vulnerabilities",
+			jsonContent: `[
+				{
+					"metadata": {"name": "test-policy"},
+					"kind": "VulnerabilitiesIgnorePolicy",
+					"targets": [
+						{
+							"designatorType": "Attributes",
+							"attributes": {
+								"imageName": "nginx"
+							}
+						}
+					],
+					"vulnerability": ["CVE-2024-0001"]
+				}
+			]`,
+			expectedError: `unknown field "vulnerability"`,
+		},
+		{
+			name: "misspelled severity instead of severities",
+			jsonContent: `[
+				{
+					"metadata": {"name": "test-policy"},
+					"kind": "VulnerabilitiesIgnorePolicy",
+					"targets": [
+						{
+							"designatorType": "Attributes",
+							"attributes": {
+								"imageName": "nginx"
+							}
+						}
+					],
+					"severity": ["CRITICAL"]
+				}
+			]`,
+			expectedError: `unknown field "severity"`,
+		},
+		{
+			name: "unexpected trailing data",
+			jsonContent: `[
+				{
+					"metadata": {"name": "test-policy"},
+					"kind": "VulnerabilitiesIgnorePolicy",
+					"targets": [],
+					"vulnerabilities": []
+				}
+			] trailing data`,
+			expectedError: "unexpected data after JSON array",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "exceptions.json")
+			require.NoError(t, os.WriteFile(path, []byte(tt.jsonContent), 0o600))
+
+			policies, err := GetImageExceptionsFromFile(path)
+			require.Error(t, err)
+			assert.Nil(t, policies)
+			assert.ErrorContains(t, err, tt.expectedError)
 		})
 	}
 }
@@ -683,6 +803,57 @@ func TestGetVulnerabilitiesAndSeverities(t *testing.T) {
 			expectedSeverities:      []string{},
 		},
 		{
+			// An all-uppercase GHSA ID must also produce the canonical
+			// mixed-case form (uppercase prefix, lowercase suffix), which
+			// neither ToUpper nor ToLower yields (issue #5796).
+			policies: []VulnerabilitiesIgnorePolicy{
+				{
+					Metadata: Metadata{
+						Name: "ghsa-uppercase-only",
+					},
+					Kind: "VulnerabilitiesIgnorePolicy",
+					Targets: []Target{
+						{
+							DesignatorType: "Attributes",
+							Attributes: Attributes{
+								Registry: "quay.io",
+							},
+						},
+					},
+					Vulnerabilities: []string{"GHSA-JC7W-C686-C4V9"},
+					Severities:      []string{},
+				},
+			},
+			image:                   "quay.io/kubescape/kubescape-cli:v3.0.0",
+			expectedVulnerabilities: []string{"GHSA-JC7W-C686-C4V9", "GHSA-jc7w-c686-c4v9", "ghsa-jc7w-c686-c4v9"},
+			expectedSeverities:      []string{},
+		},
+		{
+			// An all-lowercase GHSA ID must also produce the canonical
+			// mixed-case form (issue #5796).
+			policies: []VulnerabilitiesIgnorePolicy{
+				{
+					Metadata: Metadata{
+						Name: "ghsa-lowercase-whole-id",
+					},
+					Kind: "VulnerabilitiesIgnorePolicy",
+					Targets: []Target{
+						{
+							DesignatorType: "Attributes",
+							Attributes: Attributes{
+								Registry: "quay.io",
+							},
+						},
+					},
+					Vulnerabilities: []string{"ghsa-jc7w-c686-c4v9"},
+					Severities:      []string{},
+				},
+			},
+			image:                   "quay.io/kubescape/kubescape-cli:v3.0.0",
+			expectedVulnerabilities: []string{"GHSA-JC7W-C686-C4V9", "GHSA-jc7w-c686-c4v9", "ghsa-jc7w-c686-c4v9"},
+			expectedSeverities:      []string{},
+		},
+		{
 			// Empty or whitespace-only entries are skipped so they cannot
 			// produce an empty IgnoreRule that grype would treat as a
 			// match-everything wildcard, and surrounding whitespace from a
@@ -745,6 +916,50 @@ func TestGetVulnerabilitiesAndSeverities(t *testing.T) {
 			sort.Strings(vulnerabilities)
 			assert.Equal(t, tt.expectedVulnerabilities, vulnerabilities)
 			assert.Equal(t, tt.expectedSeverities, severities)
+		})
+	}
+}
+
+// TestGHSAExceptionCasingWaivedByGrype feeds the IDs emitted for a GHSA
+// exception into grype's own case-sensitive IgnoreRule matching, proving the
+// canonical advisory ID is waived whichever single casing the user wrote
+// (kubescape issue #5796), while an unrelated finding is left alone.
+func TestGHSAExceptionCasingWaivedByGrype(t *testing.T) {
+	const canonical = "GHSA-jc7w-c686-c4v9"
+	for _, input := range []string{"GHSA-JC7W-C686-C4V9", "ghsa-jc7w-c686-c4v9", canonical} {
+		t.Run(input, func(t *testing.T) {
+			policies := []VulnerabilitiesIgnorePolicy{{
+				Kind:            "VulnerabilitiesIgnorePolicy",
+				Targets:         []Target{{DesignatorType: "Attributes", Attributes: Attributes{Registry: "quay.io"}}},
+				Vulnerabilities: []string{input},
+			}}
+			ids, _, err := getUniqueVulnerabilitiesAndSeverities(policies, "quay.io/kubescape/kubescape-cli:v3.0.0", true)
+			require.NoError(t, err)
+
+			rules := make([]match.IgnoreRule, 0, len(ids))
+			for _, id := range ids {
+				rules = append(rules, match.IgnoreRule{Vulnerability: id})
+			}
+
+			matches := match.NewMatches(
+				match.Match{
+					Vulnerability: vulnerability.Vulnerability{Reference: vulnerability.Reference{ID: canonical}},
+					Package:       pkg.Package{ID: pkg.ID("advised"), Name: "advised"},
+				},
+				match.Match{
+					Vulnerability: vulnerability.Vulnerability{Reference: vulnerability.Reference{ID: "CVE-2023-42365"}},
+					Package:       pkg.Package{ID: pkg.ID("other"), Name: "other"},
+				},
+			)
+
+			remaining, ignored := match.ApplyIgnoreRules(matches, rules)
+			require.Len(t, ignored, 1)
+			assert.Equal(t, canonical, ignored[0].Vulnerability.ID)
+			remainingIDs := make([]string, 0, remaining.Count())
+			for _, m := range remaining.Sorted() {
+				remainingIDs = append(remainingIDs, m.Vulnerability.ID)
+			}
+			assert.Equal(t, []string{"CVE-2023-42365"}, remainingIDs)
 		})
 	}
 }
@@ -977,4 +1192,375 @@ func TestGetImageExceptionsFromFile_DirectoryRejected(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrImageExceptionsNotRegular)
 	assert.Contains(t, err.Error(), "is a directory, not a file")
+}
+
+func TestOpenLocalRegularFile_DirectoryRejected(t *testing.T) {
+	dir := t.TempDir()
+	f, err := openLocalRegularFile(dir)
+	if f != nil {
+		_ = f.Close()
+	}
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrImageInputNotRegular)
+	assert.Contains(t, err.Error(), "is a directory, not a file")
+}
+
+func TestOpenLocalRegularFile_NonRegularFileRejected(t *testing.T) {
+	if _, err := os.Stat("/dev/null"); err == nil {
+		f, err := openLocalRegularFile("/dev/null")
+		if f != nil {
+			_ = f.Close()
+		}
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrImageInputNotRegular)
+	}
+}
+
+func TestOpenLocalRegularFile_EmptyPath(t *testing.T) {
+	_, err := openLocalRegularFile("   ")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestReadBoundedBlob_OversizedRejected(t *testing.T) {
+	t.Setenv("KUBESCAPE_MAX_FILE_SIZE", "100")
+	dir := t.TempDir()
+	blobPath := filepath.Join(dir, "oversized_blob")
+	require.NoError(t, os.WriteFile(blobPath, bytes.Repeat([]byte("a"), 150), 0o600))
+
+	_, err := readBoundedBlob(blobPath)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrImageBlobTooLarge)
+}
+
+func TestIsRawSBOMInput_DirectoryReturnsFalse(t *testing.T) {
+	dir := t.TempDir()
+	assert.False(t, isRawSBOMInput(dir))
+}
+
+func TestOverlayTarEntryBody_OversizedRejected(t *testing.T) {
+	t.Setenv("KUBESCAPE_MAX_FILE_SIZE", "100")
+	dir := t.TempDir()
+	tarPath := filepath.Join(dir, "oversized.tar")
+
+	f, err := os.Create(tarPath)
+	require.NoError(t, err)
+	tw := tar.NewWriter(f)
+
+	payload := bytes.Repeat([]byte("x"), 150)
+	hdr := &tar.Header{
+		Name: "blobs/layer.tar",
+		Mode: 0o600,
+		Size: int64(len(payload)),
+	}
+	require.NoError(t, tw.WriteHeader(hdr))
+	_, err = tw.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+	require.NoError(t, f.Close())
+
+	_, err = overlayTarEntryBody(tarPath, "blobs/layer.tar")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrImageBlobTooLarge)
+}
+
+func TestValidateLocalImageInput_ValidArchiveLargerThanLimitAccepted(t *testing.T) {
+	// Preserve streaming local-image support: whole archives larger than GetMaxFileSize()
+	// must be accepted so the scanner can stream them.
+	t.Setenv("KUBESCAPE_MAX_FILE_SIZE", "100")
+	dir := t.TempDir()
+	tarPath := filepath.Join(dir, "large.tar")
+	require.NoError(t, os.WriteFile(tarPath, bytes.Repeat([]byte("x"), 200), 0o600))
+
+	assert.NoError(t, validateLocalImageInput("docker-archive:"+tarPath))
+	assert.NoError(t, validateLocalImageInput("oci-archive:"+tarPath))
+	assert.NoError(t, validateLocalImageInput(tarPath))
+
+	info := &ksmetav1.ImageScanInfo{
+		Images: []string{"docker-archive:" + tarPath},
+	}
+	jobs := buildImageScanJobs(info, &cautils.ScanInfo{}, nil)
+	require.Len(t, jobs, 1)
+	assert.NoError(t, jobs[0].InputErr)
+}
+
+func TestScanWithRegistryMapping_ArchiveLargerThanLimitStreamsToScanner(t *testing.T) {
+	// Preserves streaming local-image support: archives exceeding GetMaxFileSize()
+	// must not be rejected prior to scanner dispatch.
+	t.Setenv("KUBESCAPE_MAX_FILE_SIZE", "100")
+	dir := t.TempDir()
+	tarPath := filepath.Join(dir, "large.tar")
+	require.NoError(t, os.WriteFile(tarPath, bytes.Repeat([]byte("x"), 200), 0o600))
+
+	mockSvc := newMockImageScanService(0)
+	_, err := scanWithRegistryMapping(
+		context.Background(),
+		mockSvc,
+		"docker-archive:"+tarPath,
+		nil,
+		nil,
+		nil,
+		nil,
+		"",
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 1, mockSvc.scanCalls, "scanner should be dispatched for valid archive larger than limit")
+}
+
+func TestIsOCILayoutDir_LayerBlobLargerThanLimitAccepted(t *testing.T) {
+	// OCI layout directory with layer blobs larger than GetMaxFileSize() must be accepted
+	// and streamed rather than rejected based on blob size.
+	t.Setenv("KUBESCAPE_MAX_FILE_SIZE", "500")
+	dir := t.TempDir()
+
+	// Create an incompressible layer blob payload whose compressed size exceeds the 500 byte limit
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	payload := make([]byte, 50000)
+	for i := range payload {
+		payload[i] = byte((i*37 + 13) % 256)
+	}
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "large.bin", Mode: 0o600, Size: int64(len(payload))}))
+	_, err := tw.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+	largeLayerCompressed := gzipBytes(t, buf.Bytes())
+	require.Greater(t, len(largeLayerCompressed), 500, "compressed layer blob must exceed limit")
+
+	goodIndex, _, _, _, _, goodBlobs := ociLayoutContentWithLayers(largeLayerCompressed)
+	goodDir := filepath.Join(dir, "goodlayerdir")
+	require.NoError(t, os.MkdirAll(goodDir, 0o755))
+	for digest, body := range goodBlobs {
+		writeBlob(t, goodDir, digest, body)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(goodDir, "index.json"), goodIndex, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(goodDir, "oci-layout"), []byte(`{"imageLayoutVersion":"1.0.0"}`), 0o600))
+
+	assert.True(t, isOCILayoutDir(goodDir), "OCI layout with layer larger than limit must be accepted")
+}
+
+func TestIsOCILayoutTarball_LayerEntryLargerThanLimitAccepted(t *testing.T) {
+	// OCI layout tarball with layer entries larger than GetMaxFileSize() must be accepted
+	// and streamed rather than rejected based on blob size.
+	t.Setenv("KUBESCAPE_MAX_FILE_SIZE", "500")
+	dir := t.TempDir()
+
+	// Create an incompressible layer blob payload whose compressed size exceeds the 500 byte limit
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	payload := make([]byte, 50000)
+	for i := range payload {
+		payload[i] = byte((i*37 + 13) % 256)
+	}
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "large.bin", Mode: 0o600, Size: int64(len(payload))}))
+	_, err := tw.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+	largeLayerCompressed := gzipBytes(t, buf.Bytes())
+	require.Greater(t, len(largeLayerCompressed), 500, "compressed layer blob must exceed limit")
+
+	goodIndex, _, _, _, _, goodBlobs := ociLayoutContentWithLayers(largeLayerCompressed)
+	goodArchive := filepath.Join(dir, "goodlayer.tar")
+	goodMembers := []tarMember{
+		{name: "oci-layout", body: []byte(`{"imageLayoutVersion":"1.0.0"}`)},
+		{name: "index.json", body: goodIndex},
+	}
+	for digest, body := range goodBlobs {
+		goodMembers = append(goodMembers, tarMember{name: blobEntry(digest), body: body})
+	}
+	writeTarOrdered(t, goodArchive, goodMembers)
+
+	assert.True(t, isOCILayoutTarball(goodArchive), "OCI layout tarball with layer entry larger than limit must be accepted")
+}
+
+func TestValidateLocalImageInput_RegistryImageIsAllowed(t *testing.T) {
+	assert.NoError(t, validateLocalImageInput("alpine:latest"))
+	assert.NoError(t, validateLocalImageInput("quay.io/kubescape/kubescape:v3.0.0"))
+	assert.NoError(t, validateLocalImageInput("image:nginx:latest"))
+}
+
+func TestValidateLocalImageInput_DirectoryHandling(t *testing.T) {
+	dir := t.TempDir()
+	// Plain directory without scheme should be recognized as valid dir
+	assert.NoError(t, validateLocalImageInput(dir))
+	// Scheme dir: on actual dir
+	assert.NoError(t, validateLocalImageInput("dir:"+dir))
+
+	// Scheme dir: on a file should fail
+	filePath := filepath.Join(dir, "file.txt")
+	require.NoError(t, os.WriteFile(filePath, []byte("content"), 0o600))
+	err := validateLocalImageInput("dir:" + filePath)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrImageInputNotRegular)
+}
+
+func TestResolveLocalImageTarget_RegistryReferencesWithTarSuffixNotClassifiedAsLocal(t *testing.T) {
+	// Registry references with tags or repo names ending in .tar, .tgz, .tar.gz, .sif
+	// must NOT be classified as local files when they do not exist on disk.
+	tests := []struct {
+		image string
+	}{
+		{"registry.example/team/app:release.tar"},
+		{"registry.example:5000/team/app:release.tar"},
+		{"myregistry.io/org/repo:archive.tgz"},
+		{"myregistry.io/org/repo:model.sif"},
+		{"registry:registry.example/team/app:release.tar"},
+		{"docker:registry.example/team/app:release.tar"},
+		{"image:registry.example/team/app:release.tar"},
+		{"nginx:release.tar"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.image, func(t *testing.T) {
+			path, isLocal := resolveLocalImageTarget(tt.image)
+			assert.False(t, isLocal, "expected %q to not be classified as a local target, got path %q", tt.image, path)
+			assert.Empty(t, path)
+
+			// validateLocalImageInput must return nil for registry references
+			err := validateLocalImageInput(tt.image)
+			assert.NoError(t, err, "expected validateLocalImageInput to succeed for registry reference %q", tt.image)
+		})
+	}
+}
+
+func TestResolveLocalImageTarget_MissingLocalArchivesFailFast(t *testing.T) {
+	// Explicit local selectors and unambiguous filesystem paths MUST be classified as local
+	// targets, and fail with ErrNotExist if the file is missing.
+	tests := []struct {
+		image string
+	}{
+		{"docker-archive:/nonexistent/path/archive.tar"},
+		{"docker-archive:release.tar"},
+		{"oci-archive:/nonexistent/path/archive.tar"},
+		{"/nonexistent/absolute/path/archive.tar"},
+		{"./nonexistent/relative/path/archive.tar"},
+		{"../nonexistent/relative/path/archive.tar"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.image, func(t *testing.T) {
+			path, isLocal := resolveLocalImageTarget(tt.image)
+			assert.True(t, isLocal, "expected %q to be classified as a local target", tt.image)
+			assert.NotEmpty(t, path)
+
+			// validateLocalImageInput must fail with not exist
+			err := validateLocalImageInput(tt.image)
+			require.Error(t, err, "expected validateLocalImageInput to fail for missing local archive %q", tt.image)
+			assert.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+}
+
+func TestScanImage_NilParametersReturnsError(t *testing.T) {
+	ks := NewKubescape(context.Background())
+	exceeds, err := ks.ScanImage(nil, &cautils.ScanInfo{})
+	assert.Error(t, err)
+	assert.EqualError(t, err, "uninitialized image scan parameters")
+	assert.False(t, exceeds)
+
+	exceeds, err = ks.ScanImage(&ksmetav1.ImageScanInfo{}, nil)
+	assert.Error(t, err)
+	assert.EqualError(t, err, "uninitialized scan parameters")
+	assert.False(t, exceeds)
+
+	exceeds, err = ks.ScanImage(nil, nil)
+	assert.Error(t, err)
+	assert.EqualError(t, err, "uninitialized image scan parameters")
+	assert.False(t, exceeds)
+}
+
+func TestScanImageContext_NilParametersReturnsError(t *testing.T) {
+	ks := NewKubescape(context.Background())
+	exceeds, err := ks.ScanImageContext(context.Background(), nil, &cautils.ScanInfo{})
+	assert.Error(t, err)
+	assert.EqualError(t, err, "uninitialized image scan parameters")
+	assert.False(t, exceeds)
+
+	exceeds, err = ks.ScanImageContext(context.Background(), &ksmetav1.ImageScanInfo{}, nil)
+	assert.Error(t, err)
+	assert.EqualError(t, err, "uninitialized scan parameters")
+	assert.False(t, exceeds)
+
+	var nilKS *Kubescape
+	exceeds, err = nilKS.ScanImageContext(context.Background(), nil, nil)
+	assert.Error(t, err)
+	assert.EqualError(t, err, "uninitialized image scan parameters")
+	assert.False(t, exceeds)
+}
+
+func TestGetImageExceptionsFromFileExpirationDate(t *testing.T) {
+	tests := []struct {
+		name       string
+		expiration string
+		wantErr    string
+	}{
+		{name: "no expiration"},
+		{name: "rfc3339 timestamp", expiration: "2026-12-31T18:00:00+05:30"},
+		{name: "date only", expiration: "2026-12-31"},
+		{name: "unsupported layout", expiration: "31/12/2026", wantErr: `image exception policy "temporary": expirationDate "31/12/2026" is neither an RFC 3339 timestamp`},
+		{name: "impossible date", expiration: "2026-02-30", wantErr: `expirationDate "2026-02-30"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := json.Marshal([]VulnerabilitiesIgnorePolicy{{
+				Metadata:        Metadata{Name: "temporary"},
+				Kind:            "VulnerabilitiesIgnorePolicy",
+				Targets:         []Target{{DesignatorType: "Attributes", Attributes: Attributes{ImageName: "nginx"}}},
+				Vulnerabilities: []string{"CVE-2024-0001"},
+				ExpirationDate:  tt.expiration,
+			}})
+			require.NoError(t, err)
+			path := filepath.Join(t.TempDir(), "exceptions.json")
+			require.NoError(t, os.WriteFile(path, data, 0o600))
+
+			got, err := GetImageExceptionsFromFile(path)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.expiration, got[0].ExpirationDate)
+		})
+	}
+}
+
+func TestSplitExpiredImageExceptions(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	policies := []VulnerabilitiesIgnorePolicy{
+		{Metadata: Metadata{Name: "permanent"}, Vulnerabilities: []string{"CVE-2024-0001"}},
+		{Metadata: Metadata{Name: "expired-timestamp"}, Vulnerabilities: []string{"CVE-2024-0002"}, ExpirationDate: "2026-06-15T11:59:59Z"},
+		{Metadata: Metadata{Name: "expires-now"}, Vulnerabilities: []string{"CVE-2024-0003"}, ExpirationDate: "2026-06-15T12:00:00Z"},
+		{Metadata: Metadata{Name: "last-day"}, Vulnerabilities: []string{"CVE-2024-0004"}, ExpirationDate: "2026-06-15"},
+		{Metadata: Metadata{Name: "expired-day"}, Vulnerabilities: []string{"CVE-2024-0005"}, ExpirationDate: "2026-06-14"},
+		{Vulnerabilities: []string{"CVE-2024-0006"}, ExpirationDate: "2026-01-01"},
+		{Metadata: Metadata{Name: "future-offset"}, Vulnerabilities: []string{"CVE-2024-0007"}, ExpirationDate: "2026-06-15T17:01:00+05:00"},
+	}
+
+	active, expired := splitExpiredImageExceptions(policies, now)
+
+	names := make([]string, 0, len(active))
+	for _, p := range active {
+		names = append(names, p.Metadata.Name)
+	}
+	assert.Equal(t, []string{"permanent", "last-day", "future-offset"}, names)
+	assert.Equal(t, []string{"expired-timestamp", "expires-now", "expired-day", "#5"}, expired)
+}
+
+func TestExpiredImageExceptionNoLongerWaivesVulnerability(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	target := []Target{{DesignatorType: "Attributes", Attributes: Attributes{Registry: "docker.io", ImageName: "nginx"}}}
+	policies := []VulnerabilitiesIgnorePolicy{
+		{Metadata: Metadata{Name: "expired"}, Targets: target, Vulnerabilities: []string{"CVE-2024-0001"}, Severities: []string{"low"}, ExpirationDate: "2026-06-01"},
+		{Metadata: Metadata{Name: "active"}, Targets: target, Vulnerabilities: []string{"CVE-2024-0002"}, ExpirationDate: "2026-07-01"},
+	}
+
+	active, _ := splitExpiredImageExceptions(policies, now)
+	vulns, severities, err := getUniqueVulnerabilitiesAndSeverities(active, "nginx:1.27", true)
+
+	require.NoError(t, err)
+	assert.Contains(t, vulns, "CVE-2024-0002")
+	assert.NotContains(t, vulns, "CVE-2024-0001")
+	assert.Empty(t, severities)
 }

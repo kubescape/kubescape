@@ -39,7 +39,7 @@ kubescape scan [target] [flags]
 | `--account <id>` | Kubescape SaaS account ID | from cache |
 | `--access-key <key>` | Kubescape SaaS access key | from cache |
 | `--cluster-name <name>` | Custom name for the cluster in reports. Not the same as `--kube-context` | - |
-| `--compliance-threshold <float>` | Fail if compliance score is below threshold. Applies to `scan framework`, `scan control`, and `--view resource\|control` — see [score thresholds](#score-thresholds). | `0` |
+| `--compliance-threshold <float>` | Fail if compliance score is below threshold. Applies to `scan framework`, `scan control`, `--view resource\|control`, and scans whose `--scan-contract` selects a policy — see [score thresholds](#score-thresholds). | `0` |
 | `--controls-config <path>` | Path to controls configuration file | - |
 | `--controls-version <tag>` | Pin the [regolibrary](https://github.com/kubescape/regolibrary/releases) release tag used to download controls. Has no effect when `--account` is set, because the cloud backend is used instead | latest release |
 | `--custom-rules <path>` | Path to user-authored custom rules — see [custom rules](#custom-rules) | - |
@@ -51,15 +51,15 @@ kubescape scan [target] [flags]
 | `--exceptions <path>` | Path to exceptions file | - |
 | `--honor-inline-exceptions` | Honor `kubescape.io/skip-*` annotations as inline exception policies | on for local manifest files, off for live-cluster scans |
 | `--audit-exceptions` | Include exception usage details in supported scan outputs | `false` |
-| `--baseline <path>` | Path to a saved JSON scan report to diff the fresh scan against | - |
+| `--baseline <path>` | Path to a saved JSON scan report to diff the fresh scan against. With `scan image`, a report from `scan image --format json` — see [failing only on new vulnerabilities](image-scanning.md#failing-only-on-new-vulnerabilities). Not supported with `--encrypt` | - |
 | `--baseline-fail-on-new` | With `--baseline`, exit with code `1` when new or incomparable failures are found compared with the baseline. A failure is incomparable when a change in scan scope or coverage means it cannot be classified safely | `false` |
-| `--baseline-granularity <unit>` | With `--baseline`, the comparison unit: `evidence` or `control` | `evidence` |
+| `--baseline-granularity <unit>` | With `--baseline`, the comparison unit: `evidence` or `control`. Posture scans only | `evidence` |
 | `--baseline-severity-threshold <sev>` | With `--baseline` and `--baseline-fail-on-new`, count only new or incomparable failures at or above this severity | - |
 | `--fail-coverage-below <float>` | Fail if the scan coverage score is below threshold (`0` disables). Applies in every view — see [score thresholds](#score-thresholds). | `0` |
 | `--fail-on-degraded-config` | Fail the scan (exit code `1`) if control configurations or exceptions could not be loaded from their configured source and bundled defaults were used instead | `false` |
 | `--scan-contract <path>` | Path to an explicit repository scan contract. Posture scans only: `scan image` rejects it | - |
 | `--contract <name>` | Named contract to select from the `--scan-contract` file. Requires `--scan-contract` | `spec.defaultContract` |
-| `-f, --format <format>` | Output format: `pretty-printer`, `json`, `junit`, `prometheus`, `pdf`, `html`, `sarif`, `gitlab-sast`, `github-actions`, `yaml`, `csv`, `markdown`, `policyreport`, `exceptions`, `cyclonedx-json`, `spdx-json` — see [generating an exceptions baseline](#generating-an-exceptions-baseline) and [generating an SBOM](#generating-an-sbom). `github-actions` emits failed High/Critical controls as `::error` workflow commands for inline PR annotations; local file scans only, capped at GitHub's 10-annotations-per-step limit | `pretty-printer` |
+| `-f, --format <format>` | Output format: `pretty-printer`, `json`, `junit`, `prometheus`, `pdf`, `html`, `sarif`, `gitlab-sast`, `gitlab-codequality`, `gitlab-container-scanning`, `github-actions`, `yaml`, `csv`, `markdown`, `policyreport`, `exceptions`, `cyclonedx-json`, `spdx-json` — see [generating an exceptions baseline](#generating-an-exceptions-baseline) and [generating an SBOM](#generating-an-sbom). `github-actions` emits failed High/Critical controls as `::error` workflow commands for inline PR annotations; local file scans and `scan image` only, capped at GitHub's 10-annotations-per-step limit. `gitlab-codequality` writes a GitLab Code Quality report for merge request widgets; local file scans only | `pretty-printer` |
 | `--hide` | Replace sensitive report metadata with deterministic pseudonyms. Ignored when `--encrypt` is also specified. | `false` |
 | `--host-scan` | Enable host data collection from cluster nodes for certain controls. When not set, Kubescape auto-detects node-agent CRDs and uses a CRD-based host sensor if available. Use `--host-scan=false` to disable host data collection. See the [Kubescape operator](https://github.com/kubescape/helm-charts/tree/main/charts/kubescape-operator) for a managed alternative. | auto-detect |
 | `--include-namespaces <ns>` | Namespaces to include (comma-separated). Cannot be combined with `--exclude-namespaces` | - |
@@ -77,7 +77,7 @@ kubescape scan [target] [flags]
 | `--reference-cluster <ctx>` | With `--fleet-report`, the context the other clusters are compared against. Must be one of `--kube-contexts`. | - |
 | `--retries <n>` | With `--kube-contexts`, how many more times to try a cluster whose API server never answered, waiting 2s, then 4s, doubling up to 30s. `0` disables retries. | `2` |
 | `--fleet-config <path>` | Read `--kube-contexts`, `--output`, `--fleet-report`, `--reference-cluster` and `--retries` from a `FleetConfig` file. A flag on the command line overrides the file. See [fleet config file](fleet-scanning.md#fleet-config-file). | - |
-| `-o, --output <path>` | Output file path. For `scan validate-contract`, the destination must not refer to the input contract, including through symbolic or hard links | stdout |
+| `-o, --output <path>` | Output file path. An existing file is only replaced once the scan has a report to write, so a scan that fails before the report is written leaves the file's contents intact (its mode may be tightened to 0600) and never leaves an empty file at a new path. For `scan validate-contract`, the destination must not refer to the input contract, including through symbolic or hard links | stdout |
 | `--release-name <name>` | Helm release name made available as `.Release.Name` when rendering a chart | `release-name` |
 | `--release-namespace <ns>` | Helm release namespace made available as `.Release.Namespace` when rendering a chart | `default` |
 | `--kube-version <version>` | Kubernetes version made available as `.Capabilities.KubeVersion` when rendering a chart, as in `helm template`. A chart whose `kubeVersion` constraint rejects it is not rendered | the newest version the chart's `kubeVersion` allows, up to the Kubernetes version Kubescape is built with; `v1.20` (Helm's library default) when the chart declares none or no such version satisfies it |
@@ -413,7 +413,56 @@ kubescape policy test ./myrules --update
 Review the resulting diff before committing it: `--update` records whatever the
 rule currently produces, so it will happily bless a regression.
 
-`policy test` gives a rule that reads
+`--run` narrows a run to the cases whose `<rule>/<case>` name, as printed next to
+each case's result, matches a regular expression. The pattern is not
+anchored, so `--run flagged` selects every case with `flagged` in its name, and
+`^no-privileged-containers/flagged$` selects exactly one. Rules without a
+matching case are left out of the run, and a pattern that matches no case at all
+is an error rather than an empty pass. Combined with `--update`, it rewrites the
+`expected.json` of the selected cases only and leaves the others as they are:
+
+```bash
+kubescape policy test ./myrules --run '^no-privileged-containers/flagged$'
+kubescape policy test ./myrules --run '/flagged$' --update
+```
+
+`--junit-report <file>` also writes the results to `<file>` as a JUnit XML
+report, which CI systems such as GitLab, Jenkins and Azure Pipelines can display
+as test results. Each rule that has test cases is a test suite and each of its
+cases a test case. A case whose output differs from its `expected.json` is a
+failure that carries the diff, and a case that could not be loaded or evaluated
+is an error. The report is written whether or not every case passes, so a
+failing case still fails the command; a report that cannot be written fails it
+too. It cannot be combined with `--update`:
+
+```bash
+kubescape policy test ./myrules --junit-report policy-test.xml
+```
+
+To scaffold the same privileged-container check as a CEL policy, run:
+
+```sh
+kubescape policy init ./myrules/no-privileged-pods --language cel --kind Pod
+kubescape policy test ./myrules/no-privileged-pods
+```
+
+The command writes `policy.yaml` and a flagged and clean fixture with their
+expected findings. Rego remains the default. Use a separate directory for each
+language.
+
+For a CEL rule, place a single standalone `ValidatingAdmissionPolicy` without
+`spec.paramKind` in `policy.yaml` beside the same `test/` directory. Use
+`policy test --update` to generate the case's `expected.json`, then review the
+findings before committing the fixture. To evaluate expressions that read
+`namespaceObject`, include the corresponding Namespace manifest in the case's
+`input/` directory.
+
+```sh
+kubescape policy test ./myrules/require-team-label
+kubescape scan ./manifests --custom-rules ./myrules/require-team-label/policy.yaml
+```
+
+For Rego, `policy test` gives a rule that reads
 [control configuration](#control-configuration) its inputs from an optional
 `data.json` in the test case directory, in the format regolibrary's fixtures
 use:
@@ -448,13 +497,60 @@ kubescape scan ./manifests --custom-rules ./myrules/no-root.rego
 A bare rule is matched against every resource kind, so it must filter input
 itself. Prefer a rule directory when the rule targets specific kinds.
 
+A **ValidatingAdmissionPolicy** YAML file is accepted too, so a guardrail can be
+scanned locally before it is applied to a cluster:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-host-ipc
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "!has(object.spec.hostIPC) || !object.spec.hostIPC"
+      message: "hostIPC is forbidden"
+```
+
+```bash
+kubescape scan ./manifests --custom-rules ./myrules/disallow-host-ipc.yaml
+```
+
+The policy is evaluated only against the resources its `matchConstraints`
+target. Every policy document must declare a `metadata.name` (nameless policies
+are rejected with an error; Kubescape does not derive control IDs from file names).
+A file may hold more than one policy separated by `---`, as in a
+manifest passed to `kubectl apply`; each document becomes its own
+`custom-<metadata.name>` control. Policies that narrow with
+`namespaceSelector` are refused because the offline scan cannot guarantee the
+namespace labels admission uses.
+
+A policy that declares a `paramKind` is not always refused. When the scan has a
+single matching `ValidatingAdmissionPolicyBinding` whose `paramRef` names a
+parameter object it can resolve, and that binding covers the resource matched by
+the policy, that object supplies `params` even when its kind is not the bundled
+`ControlConfiguration`. Conversely, non-bundled kinds are refused when parameter
+resolution falls back to the bundled `ControlConfiguration` — when there is no
+binding, the binding does not cover the matched resource, or the binding names no
+object — because the scan cannot supply the inputs admission uses. (Policies
+matched by multiple bindings that supply parameters, or bindings that select parameters dynamically via
+`spec.paramRef.selector`, are also refused before resolution to preserve
+admission parity. Several bindings that supply no parameters change nothing,
+since a binding steers a scan only through its params.)
+
 Every custom rule becomes a control named `custom-<rule>` in the report.
 
 #### Custom rule severity
 
 A custom rule is **medium** severity (base score `5`) unless it says otherwise.
-Either layout can declare its own severity with a `# @baseScore <1-10>` comment
-anywhere in its Rego source:
+Any layout can declare its own severity with a `# @baseScore <1-10>` comment
+anywhere in its source. In a multi-document VAP file each policy can declare its
+own score; a document without one is medium:
 
 ```rego
 package armo_builtins
@@ -467,14 +563,40 @@ deny[msga] { ... }
 The base score is bucketed the same way as a built-in control — `1-3` low,
 `4-6` medium, `7-8` high, `9-10` critical — so it drives the report's severity
 column, `--min-severity`/`--max-severity` and `--severity-threshold`. A value
-outside `1-10`, a malformed value, or duplicate annotations in the same file
-fail the scan rather than defaulting, because a rule whose severity cannot be
-determined is treated as exceeding every `--severity-threshold`.
+outside `1-10`, a malformed value, or duplicate annotations within a single
+policy document (or rule file) fail the scan rather than defaulting, because a
+rule whose severity cannot be determined is treated as exceeding every
+`--severity-threshold`. Distinct documents in a multi-document bundle may each
+declare their own `@baseScore`.
 
+
+### API group matching in SecurityExceptions
+
+In `SecurityException` and `ClusterSecurityException`, each
+`spec.match.resources[]` entry can constrain the Kubernetes API group:
+
+- `apiGroup: apps` matches the group in `apiVersion: apps/v1`.
+- `apiGroup: ""` matches only the core group, such as `apiVersion: v1` Pods.
+- Omitting `apiGroup` leaves the API group unconstrained.
+
+The group is matched as a regular expression, like other resource designator
+attributes. It is combined with the entry's `kind` and `name`, namespace scope,
+and any `objectSelector`; it is not a Kubernetes label. RBAC subject findings
+use their explicit `apiGroup` even when they have no `apiVersion`.
+
+The same presence rules apply to `resources[].attributes.apiGroup` in posture
+exception JSON files passed through `--exceptions`.
+
+When primary (file/cloud) and CRD exceptions match the same finding with a
+covered control/framework/rule scope, the primary takes precedence, including
+when API groups overlap through an omitted group or regular expression. The
+CRD remains effective for resources outside the primary match. For example, a
+core-only primary with `AlertOnly` keeps a core Pod finding failed while an
+unscoped CRD with `Disable` can still suppress findings in named API groups.
 
 ### Exception Audit
 
-Use `--audit-exceptions --format json` to include an `exceptionAudit` object in scan output. The audit contains:
+Use `--audit-exceptions` with `--format json` or `--format yaml` to include an `exceptionAudit` object in scan output. The audit contains:
 
 | Field | Description |
 |-------|-------------|
@@ -554,11 +676,20 @@ invocations:
 - `kubescape scan framework <name> ...`
 - `kubescape scan control <id> ...`
 - `kubescape scan --view resource ...` or `--view control ...`
+- `kubescape scan --scan-contract <file> ...` when the selected contract has a
+  `policy` section, in every view unless `--view security` is given explicitly.
+  This includes fleet scans with `--kube-contexts`.
 
-The default `kubescape scan [path]` uses `--view security`, which does
-not evaluate against a score threshold. To gate a pipeline on the
-compliance score, use one of the forms above.
+Without such a contract, the default `kubescape scan [path]` uses
+`--view security`, which does not evaluate against a score threshold. To gate
+a pipeline on the compliance score, use one of the forms above.
 `--severity-threshold` and `--fail-coverage-below` apply in every view.
+
+For a contract-driven policy scan the threshold is the stricter of the
+contract's `failure.complianceBelow` and an explicit `--compliance-threshold`.
+Selecting `--view security` explicitly keeps the security view's exemption; the
+report's contract provenance then records the requested floor but no effective
+compliance gate.
 
 `--fail-coverage-below` gates on the **scan coverage score**, not the raw
 ratio of evaluated controls. The score starts from the percentage of controls
@@ -575,6 +706,14 @@ threshold — for example, a single silent failed GVR pull yields a score of 97.
 > meaning may now fail on scans that previously passed. Re-check your threshold
 > if you rely on this flag in CI.
 
+A rule that fails to evaluate (for example a Rego rule that does not compile,
+or a CEL control with no policy in the embedded bundle) does not fail the scan.
+Its control is reported as not evaluated, with the error as the reason, and
+the coverage score drops. To fail the run whenever any control could not be
+evaluated, pass `--fail-coverage-below 100`: the report is still written. This
+is stricter than failing on rule errors alone, since every penalty above and
+every timed-out control also take the score below 100.
+
 ### Scan coverage reporting across output formats
 
 Scan coverage gaps (skipped or unevaluated controls, missing GVR permissions, partial query results, and degraded policy inputs) are consistently surfaced across output formats (#3884):
@@ -584,7 +723,7 @@ Scan coverage gaps (skipped or unevaluated controls, missing GVR permissions, pa
 - **SARIF (`--format sarif`):** Emits unevaluated controls and runtime gaps through tool execution notifications and invocation descriptor properties.
 - **GitHub Actions (`--format github-actions`):** Emits workflow warnings for degraded scan coverage and annotates skipped controls with their failure or skip reasons.
 - **PDF (`--format pdf`):** Displays scan coverage metrics alongside the resource summary and appends a `Skipped controls` section detailing severity, control reference, control name, and skip reasons (omitted on 100% clean scans).
-- **CSV (`--format csv`):** Emits unevaluated and skipped controls as rows with status `skipped`, populating remediation with the diagnostic reason.
+- **CSV (`--format csv`):** Emits unevaluated and skipped controls as rows with status `skipped`, populating remediation with the diagnostic reason. With `--scan-images` and `--output`, image vulnerabilities go to a `<name>-vulnerabilities.csv` file next to the report.
 
 ### OpenTelemetry export
 
@@ -697,11 +836,16 @@ Scan for a specific control.
 kubescape scan control <control-id> [target] [flags]
 ```
 
+A control is named by its ID (`C-0057`), by its name as `kubescape list controls` prints it (`"privileged container"`, case-insensitive) or, for a control that carries one, by its framework section number (`CIS-5.2.1`).
+
 ### Examples
 
 ```bash
 # Scan for privileged containers
 kubescape scan control C-0057 -v
+
+# Scan for privileged containers, naming the control
+kubescape scan control "privileged container" -v
 
 # Scan specific files for a control
 kubescape scan control C-0013 /path/to/deployment.yaml
@@ -709,6 +853,8 @@ kubescape scan control C-0013 /path/to/deployment.yaml
 # Scan a manifest from stdin
 cat ./manifests/deployment.yaml | kubescape scan control C-0013 -
 ```
+
+A manifest read from stdin (`-`) is named `stdin.yaml` in the report.
 
 ---
 
@@ -767,7 +913,7 @@ kubescape scan image <image>:<tag> [<image>:<tag>...] [flags]
 | Flag | Description |
 |------|-------------|
 | `--exceptions <path>` | Path to exceptions file. Targets are matched per image, so one file can carry rules for every image in the run |
-| `-f, --format <format>` | Output format: `pretty-printer`, `json`, `junit`, `prometheus`, `pdf`, `html`, `sarif`, `gitlab-sast`, `yaml`, `markdown`, `cyclonedx-json`, `spdx-json` |
+| `-f, --format <format>` | Output format: `pretty-printer`, `json`, `junit`, `prometheus`, `pdf`, `html`, `sarif`, `gitlab-sast`, `gitlab-container-scanning`, `github-actions`, `yaml`, `csv`, `markdown`, `cyclonedx-json`, `spdx-json`, `policyreport` — see [CSV export](image-scanning.md#csv-export) and [GitHub Actions annotations](image-scanning.md#github-actions-annotations) |
 | `--image-scan-concurrency <n>` | Number of images scanned in parallel (default `1`) |
 | `-p, --password <pass>` | Registry password |
 | `--platform <platform>` | OCI platform to scan, for example `linux/amd64`, `linux/arm64/v8`, or `windows/amd64`. Applies to every image in the run |
@@ -792,8 +938,21 @@ when any single image crosses it. The same holds for `--fail-on-kev` and
 
 Output formats behave as follows for a multi-image run: `json`, `cyclonedx-json`
 and `spdx-json` emit a JSON array with one document per image (a single image
-keeps the bare document shape), while the table, HTML, PDF, markdown, SARIF,
-GitLab SAST, JUnit and Prometheus outputs report every image in one document.
+keeps the bare document shape), while the table, HTML, PDF, markdown, CSV,
+SARIF, GitLab SAST, JUnit and Prometheus outputs report every image in one
+document.
+
+Compare two image JSON reports with `kubescape diff base.json head.json --format junit`.
+JUnit diff testcase names include the package type when known, for example
+`CVE-1 (requests 2.0) [python]`, to distinguish findings in different package
+ecosystems. When the type is missing, the name remains `CVE-1 (requests 2.0)`.
+
+`policyreport` writes one `ClusterPolicyReport` per image, with one result per
+vulnerability. Each report is labeled `kubescape.io/report-type:
+image-vulnerabilities` and annotated with the image reference, so a cluster
+scan with `--scan-images` lists image findings next to its posture reports in
+Policy Reporter. A VEX status of `not_affected` or `fixed` is reported as
+`skip`.
 
 GitLab reports require separate posture and image scans. Combining
 `--scan-images` with `--format gitlab-sast` is rejected because a SAST artifact
@@ -928,7 +1087,7 @@ Two details worth knowing:
 #### What is skipped, and why
 
 A cluster fix is only offered where the emitted manifest would be both correct
-and applyable. Everything else is listed as unfixed with its reason, so nothing
+and applicable. Everything else is listed as unfixed with its reason, so nothing
 disappears silently:
 
 - **Resources whose scan record is redacted.** A scan report is built for
@@ -964,10 +1123,13 @@ a config omits, so the live `envFrom` survives.
 |------|-------------|---------|
 | `--dry-run` | Preview changes without applying | `false` |
 | `--no-confirm` | Apply without confirmation | `false` |
-| `-i`, `--interactive` | Show each resource's changes and ask before fixing it, instead of one prompt for the whole run. Only manifest files fixed in place are asked about: with `--dry-run`, `--no-confirm`, `--output-dir` or a cluster scan, the changes are shown without asking | `false` |
+| `-i`, `--interactive` | Show each resource's changes and ask before fixing it, instead of one prompt for the whole run. Only manifest files fixed in place are asked about: with `--dry-run`, `--no-confirm`, `--output-dir`, `--output-patch` or a cluster scan, the changes are shown without asking | `false` |
 | `--skip-user-values` | Skip changes requiring user values | `true` |
 | `--base-path` | Restrict fixes to this directory: the report's own recorded scan location must resolve inside it | - |
 | `--output-dir` | Write the fixes into this directory instead of their default destination. Manifest files: fixed copies that mirror the scanned tree, originals untouched. Cluster scans: one patched manifest per resource. A non-empty directory is refused unless `--no-confirm` is passed | *(fix in place / print to stdout)* |
+| `--output-patch` | Write the fixes for manifest files to this file as one unified diff instead of changing the manifests. Apply it from the scanned directory with `git apply` or `patch -p1`. The manifests are never modified, and an existing file is replaced only with `--no-confirm`. Not for cluster scans; cannot be combined with `--output-dir`, `--dry-run` or `--verify` | - |
+| `--verify` | After the fixes are applied in place, rescan the scanned directories and report, for each fixed control, whether the finding is `resolved`, `still failing` or `unverified`. Exits with an error unless every fix is resolved. Cannot be combined with `--dry-run`, `--output-dir` or `--output-patch`; not for cluster scans | `false` |
+| `--controls-config` | With `--verify`, the controls-config file the rescan uses instead of the one the report records. `--verify` refuses to run, before anything is changed or written, if the file it would use cannot be read or holds no control inputs. Only applies to `--verify` | - |
 | `--output-kustomize` | Write a `kustomization.yaml` and JSON 6902 patch files for Helm-rendered resources into this directory. A non-empty directory is refused unless `--no-confirm` is passed | - |
 | `-f`, `--values` | Specify Helm values in a YAML file (can specify multiple) | - |
 | `--set` | Set Helm values on the command line (e.g. `key1=val1,key2=val2`) | - |
@@ -1039,6 +1201,11 @@ kubescape fix results.json --no-confirm
 
 # Leave the manifests untouched: write the fixed copies to a directory instead
 kubescape fix results.json --output-dir ./fixed
+
+# Leave the manifests untouched: export the fixes as a patch to review and apply
+kubescape fix results.json --output-patch remediation.patch
+# Apply the fixes, then rescan to check that each one resolved its finding
+kubescape fix results.json --no-confirm --verify
 ```
 
 With `--output-dir` the copies recreate the scanned tree, and a multi-document
@@ -1071,6 +1238,169 @@ place outside it, and to replace a copy it has already written in the same run
 under another name, as two names differing only in case are on a
 case-insensitive filesystem.
 
+### Exporting the fixes as a patch
+
+`--output-patch` writes the fixes as one unified diff instead of changing any
+manifest. Generating the fixes, exporting them and applying them become three
+separate steps, so the changes can be reviewed, committed through your usual
+review process, or applied by someone else:
+
+```bash
+kubescape scan /path/to/manifests --format json --output results.json
+kubescape fix results.json --output-patch remediation.patch
+
+# Review remediation.patch, then from the repository root (inside a git
+# repository) or from the scanned directory (outside one):
+git apply --check remediation.patch   # does it apply cleanly?
+git apply remediation.patch
+# or, without git:
+patch -p1 < remediation.patch
+```
+
+Paths in the patch start where the `--output-dir` layout starts (see the table
+above): the repository root inside git, the scanned directory for a single
+input, and the directory the inputs share for several. Apply the patch from
+that directory. Inside a git repository `git apply` reads the paths from the
+repository root, and skips a patch whose paths are not under the directory it
+runs in while still exiting 0, so use `git apply -v` to see what it did. Some
+`patch` implementations, such as the BSD one that ships with macOS, cannot read
+file names that git has to quote (those with a `"`, a tab or a `\`); use
+`git apply` for those.
+
+The patch holds exactly the edits `kubescape fix` would make in place: the same
+fixer runs on the same manifests, and applying the patch to a clean copy gives
+the same files `--output-dir` writes. Where the other modes write the fixed
+files, this one writes the difference, so the changes show up in a code review
+and a patch for several files is one file to hand over.
+
+**Format.** A standard unified diff, with one `diff --git a/<path> b/<path>`
+section for each manifest that changes, in path order, and three lines of
+context around each change. Paths are relative and laid out as `--output-dir`
+lays out its copies, so a patch made on one machine applies on another, and it
+holds no timestamps, user names or absolute paths. A manifest the fixes leave
+as it is has no section. A file that does not end with a newline is marked as
+`diff` marks it.
+
+**Safety.** No manifest is modified, and there is no confirmation prompt, since
+nothing is edited in place. The patch is written to a temporary file and moved
+into place, so the file is either complete or not there. It is created readable
+by its owner only, because it contains the manifests' content. Before any work
+is done, `--output-patch` refuses a path that:
+
+- is a scanned manifest or the report being fixed, even with `--no-confirm`
+  (including through a hard link or symlink);
+- is a directory, or sits in a directory that does not exist;
+- already exists, unless `--no-confirm` is passed.
+
+**Partial remediation.** A patch is a proposal and not a statement that the
+findings are resolved. The summary says how many files and resources the patch
+changes and how many of the flagged control instances it covers, and lists the
+controls that cannot be fixed automatically, which need manual work as they do
+with every other mode:
+
+```
+Wrote a patch changing 2 file(s) and 3 resource(s) to remediation.patch, covering 5 of 9 flagged control instances. The original files were not modified.
+```
+
+**When there is nothing to export.** If no manifest would change, no file is
+written, and the run says so. An existing patch file is left as it was. If a
+manifest cannot be read or fixed, the whole export fails and no patch is
+written, since a patch that left a file out would read as complete.
+
+**Limitations.**
+
+- A change inside a line replaces the whole line in the patch.
+- YAML is edited in place, so comments, key order and the formatting of the
+  lines that are not fixed are kept. A JSON manifest is re-encoded with standard
+  indentation, as it is when fixed in place, so a manifest formatted another way
+  appears as changed throughout.
+- It is for manifest files. A cluster scan has no manifests to patch; use
+  `--output-dir` to write one patched manifest per resource.
+- It cannot be combined with `--output-dir`, which also leaves the manifests
+  untouched, with `--dry-run`, which writes nothing, or with `--verify`, which
+  rescans manifests that have to have been changed.
+- The patch is made against the manifests as they are on disk when it is
+  written. If they change afterwards, check it with `git apply --check` before
+  applying it, or scan again.
+
+### Verifying the fixes
+
+`--verify` answers the question a fix leaves open: did it work. After the fixes
+are written in place, it rescans the scanned directories and judges every
+control that was fixed, one finding at a time:
+
+```
+Verification: 2 resolved, 1 still failing, 1 unverified
+  Deployment/web: C-0016 resolved (control_passed): the control passed in the fresh scan, which completed
+  Deployment/web: C-0057 still_failing (control_failed): the control is still reported as failed in the fresh scan
+  Deployment/api: C-0057 resolved (control_passed): the control passed in the fresh scan, which completed
+  Pod/db: C-0017 unverified (resource_not_found): the resource_id is not in the fresh scan; ...
+```
+
+Every fixed control gets a line with its verdict and the reason for it, and
+the ones that are not `resolved` are printed as warnings.
+
+| Verdict | Meaning |
+|---------|---------|
+| `resolved` | The resource is in the rescan, exactly one result for the control is `passed` with no sub-status, and the rescan completed with nothing skipped or degraded |
+| `still_failing` | The resource is in the rescan and the control is reported as failed |
+| `unverified` | Anything else, each with a reason: the resource or control is missing or reported twice, the control was not evaluated or passed with an exception, or the rescan was incomplete |
+
+The same rules decide the `verify_remediation` tool of the MCP server. A finding
+is never resolved by absence: a resource ID depends on the file's path under the
+scan root and on the document's position, so a renamed, moved or reordered
+resource, or one that was deleted, is not found and so is `unverified`. A
+rescan that skipped a manifest or did not fully complete resolves nothing.
+
+**Exit status.** The command exits `0` only when every fixed control is
+resolved, and `1` when any is `still failing` or `unverified`, or when the
+rescan itself could not run. A rescan that fails is an error, not a verdict.
+When some fixes could not be applied, verification is skipped and the existing
+failure is reported. A control that has no automatic fix, or a fix that was
+only partial, is not rescanned; it stays in the list of what needs manual
+work. When no fix was applied, there is nothing to verify and the command says
+so without scanning.
+
+**What the rescan covers.** It reads the manifests through the same roots the
+original scan did, which are the scanned directories (the repository root inside
+git, so a scan of one subdirectory of a repository rescans the whole
+repository). It checks only the controls that were fixed.
+
+**The configuration a verdict holds for.** What a control demands depends on the
+controls configuration, so a rescan under another is not a check of the fix: a
+default more lenient than the original would call resolved a finding the
+original configuration still fails. The report records the path of the
+controls-config file of the scan that made it, and the rescan uses that file.
+It is never replaced by the default: if the recorded file can no longer be read,
+or no longer holds a controls configuration (a JSON object with at least one
+control input), `--verify` stops before it changes or writes anything, the
+`--output-kustomize` files included, and asks for the file with
+`--controls-config`, which is also how to point the rescan at a different one.
+A file given with `--controls-config` is checked the same way.
+The output names the configuration used every time, and says when the report was
+made by another Kubescape version, whose policies may judge a control
+differently.
+
+**What the report does not record.** The exceptions the scan used, its controls
+version, where its policies came from, and filters such as `--include-kinds`, so
+the rescan takes the defaults for those, and the command says so each time. A
+verdict holds for that configuration; if your scan used other settings, scan
+again with them to confirm the result. Exceptions are the setting with the least
+reach, which is why there is no `--exceptions` option. An exception attaches to
+a finding that is still there: if the fix worked there is nothing for it to
+attach to and the control is `resolved` as before, and if the finding persists,
+an exception the original scan did not have makes it `still failing` (an
+`alertOnly` exception) or `unverified` (any other), never `resolved`.
+
+**No cluster is contacted.** The rescan reads manifests only. It does not reach
+for the cluster in your kubeconfig, so a kubeconfig whose server is down does not
+stall it.
+
+`--verify` needs the manifests to have been changed, so it cannot be combined
+with `--dry-run`, `--output-dir` or `--output-patch`, and a cluster scan has no
+manifests to rescan. Helm-rendered resources are only suggested, never applied, so they are
+not verified.
+
 Fixing a cluster scan:
 
 ```bash
@@ -1095,7 +1425,8 @@ kubectl apply -f ./fixes
 > `--no-confirm` to apply fixes in non-interactive contexts.
 >
 > The in-place file modification confirmation prompt does not apply to cluster
-> scans or `--output-dir` (which write manifests to stdout or separate files).
+> scans, `--output-dir` or `--output-patch` (which write manifests to stdout,
+> separate files or a patch file).
 > However, with `--output-kustomize`, if the target directory already contains
 > Kustomize files, Kubescape prompts for confirmation before overwriting; in
 > non-interactive contexts, a non-empty directory is refused unless you pass
@@ -1463,7 +1794,7 @@ kubescape operator scan <type> [flags]
 
 ### How it works
 
-The command creates one `OperatorCommand` object (`kubescape.io/v1alpha1`) per scan request in the operator's namespace and waits, for up to 10 minutes, until the operator reports each one completed. It reports an error if the operator marks a command as failed. Your kubeconfig identity needs permission to create and get `operatorcommands.kubescape.io` in that namespace. No port-forward to the operator is used.
+The command has up to 10 minutes to create all `OperatorCommand` objects (`kubescape.io/v1alpha1`), one per scan request in the operator's namespace. Once creation succeeds, it waits up to another 10 minutes for the operator to report that all commands have completed. It reports an error if the operator marks a command as failed. Your kubeconfig identity needs permission to create and get `operatorcommands.kubescape.io` in that namespace. No port-forward to the operator is used.
 
 ### Examples
 
@@ -1667,6 +1998,39 @@ kubescape predict pss ./k8s/ -f sarif -o pss.sarif
 
 ---
 
+## kubescape prerequisites
+
+Check prerequisites for installing the Kubescape Operator in a cluster.
+
+### Synopsis
+
+```bash
+kubescape prerequisites [--kubeconfig <path>]
+```
+
+### Flags
+
+| Flag | Short | Default | Description |
+|---|---|---|---|
+| `--kubeconfig` | - | - | Path to the kubeconfig file. If not set, in-cluster config is used when running inside a cluster; otherwise `$KUBECONFIG`, then `$HOME/.kube/config`. Ignored when running inside a cluster, where in-cluster configuration takes precedence. |
+| `--kube-context` | - | - | Kubernetes context to use (global flag). Honored only outside a cluster; defaults to the context's current-context. |
+
+### Examples
+
+```bash
+# Check prerequisites for installing Kubescape Operator in the current cluster
+# (uses in-cluster config inside a cluster, or $KUBECONFIG / $HOME/.kube/config outside)
+kubescape prerequisites
+
+# Check prerequisites using a specific kubeconfig file
+kubescape prerequisites --kubeconfig /path/to/kubeconfig
+
+# Check prerequisites in another context of the kubeconfig
+kubescape prerequisites --kube-context staging
+```
+
+---
+
 ## kubescape version
 
 Display version information.
@@ -1750,9 +2114,12 @@ Kubescape respects the following environment variables:
 | `KS_SKIP_UPDATE_CHECK` | Set to `true` to skip the version check that `scan` and `version` send to `version-check.ks-services.co` (see [Actors and actions](architecture.md#actors-and-actions) for what it sends). `update` checks regardless, since checking for a release is what it is for. `KUBESCAPE_SKIP_UPDATE_CHECK` is the deprecated name |
 | `KUBECONFIG` | Path to kubeconfig file |
 | `KUBESCAPE_MASTER_KEY` | 32-character master key used to encrypt and decrypt report metadata |
+| `KUBESCAPE_MAX_FILE_SIZE` | Maximum file size in bytes for local manifest, Kustomize, Terraform, cache, and Helm chart reads (default: `33554432` / 32 MiB). In Helm chart directories, it applies to every regular file not excluded by `.helmignore` (including non-template assets and packaged `.tgz` dependencies). It also applies to top-level `.tgz` chart archives and each of their entries. Helm also enforces a separate 100 MiB limit on the total decompressed chart size, even when every entry meets the configured limit. Helm rejects non-ignored loose files in chart directories and entries inside packaged `charts/*.tgz` dependencies over 5 MiB regardless of this setting, so repackage any dependency containing an oversized entry |
 | `HTTPS_PROXY` | HTTPS proxy URL |
 | `HTTP_PROXY` | HTTP proxy URL |
 | `NO_PROXY` | Hosts to exclude from proxy |
+| `KUBESCAPE_PARTITION_STORE` | Partition store backend: `disk` (default) or `memory`. |
+| `KUBESCAPE_SPILL_DIR` | Base directory for the on-disk partition store (spill files). When unset, the OS temporary directory is used. Must be writable; if the disk store cannot be created, Kubescape logs a warning and falls back to an in-memory store, which can OOM on large clusters. See [Resource Streaming Implementation](STREAMING_IMPLEMENTATION.md). |
 
 ---
 
@@ -1773,3 +2140,13 @@ Kubescape respects the following environment variables:
 - [Troubleshooting](troubleshooting.md)
 - [MCP Server Documentation](mcp-server.md)
 - [Pod Security Standards Predictor](pss-predictor.md)
+
+### Live network policy collection
+
+Live cluster scans include `networkPolicySources` in posture JSON. Each
+Cilium or Calico API group and kind has a collection `state` and an
+`observed` count. A checked source was listed completely. An absent source
+was missing from successful discovery. Forbidden, failed and incomplete
+sources may contain additional policies. Both Calico APIs can expose the
+same policy, so counts are per source. Collection identifies policies
+whose semantics Kubescape cannot evaluate.

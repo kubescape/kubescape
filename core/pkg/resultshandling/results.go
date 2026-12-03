@@ -46,11 +46,17 @@ func NewResultsHandler(reporterObj reporter.IReport, printerObjs []printer.IPrin
 
 // GetRiskScore returns the result’s risk score
 func (rh *ResultsHandler) GetRiskScore() float32 {
+	if rh == nil || rh.ScanData == nil || rh.ScanData.Report == nil {
+		return 0
+	}
 	return rh.ScanData.Report.SummaryDetails.Score
 }
 
 // GetComplianceScore returns the result’s compliance score
 func (rh *ResultsHandler) GetComplianceScore() float32 {
+	if rh == nil || rh.ScanData == nil || rh.ScanData.Report == nil {
+		return 0
+	}
 	return rh.ScanData.Report.SummaryDetails.ComplianceScore
 }
 
@@ -58,11 +64,17 @@ func (rh *ResultsHandler) GetComplianceScore() float32 {
 //
 // Call the ToJson() method if you want the JSON representation of the data
 func (rh *ResultsHandler) GetData() *cautils.OPASessionObj {
+	if rh == nil {
+		return nil
+	}
 	return rh.ScanData
 }
 
 // SetData sets the scan/action related data
 func (rh *ResultsHandler) SetData(data *cautils.OPASessionObj) {
+	if rh == nil {
+		return
+	}
 	rh.ScanData = data
 }
 
@@ -70,22 +82,40 @@ func (rh *ResultsHandler) SetData(data *cautils.OPASessionObj) {
 // results have been printed. This lets callers preserve useful scan output
 // without reporting a successful exit status for incomplete results.
 func (rh *ResultsHandler) SetScanError(err error) {
+	if rh == nil {
+		return
+	}
 	rh.scanError = err
 }
 
 // GetPrinters returns all printers
 func (rh *ResultsHandler) GetPrinters() []printer.IPrinter {
+	if rh == nil {
+		return nil
+	}
 	return rh.PrinterObjs
 }
 
 // GetReporter returns the reporter object
 func (rh *ResultsHandler) GetReporter() reporter.IReport {
+	if rh == nil {
+		return nil
+	}
 	return rh.ReporterObj
 }
 
 // WriteJson streams the results in JSON format directly to the given writer
 func (rh *ResultsHandler) WriteJson(w io.Writer) error {
+	if rh == nil {
+		return fmt.Errorf("results handler is nil")
+	}
+	if rh.ScanData == nil {
+		return fmt.Errorf("no data provided for JSON output")
+	}
 	finalizedReport := printerv2.FinalizeResults(rh.ScanData)
+	if finalizedReport == nil {
+		return fmt.Errorf("no data provided for JSON output")
+	}
 	enrichedReport := printerv2.ConvertToPostureReportWithSeverityLabelsAndCoverageFromCatalog(
 		finalizedReport,
 		rh.ScanData.LabelsToCopy,
@@ -140,6 +170,9 @@ func (rh *ResultsHandler) WriteJson(w io.Writer) error {
 
 // ToJson returns the results in the JSON format
 func (rh *ResultsHandler) ToJson() ([]byte, error) {
+	if rh == nil {
+		return nil, fmt.Errorf("results handler is nil")
+	}
 	var buf bytes.Buffer
 	err := rh.WriteJson(&buf)
 	res := buf.Bytes()
@@ -151,6 +184,9 @@ func (rh *ResultsHandler) ToJson() ([]byte, error) {
 
 // GetResults returns the results
 func (rh *ResultsHandler) GetResults() *reporthandlingv2.PostureReport {
+	if rh == nil || rh.ScanData == nil {
+		return nil
+	}
 	return printerv2.FinalizeResults(rh.ScanData)
 }
 
@@ -256,6 +292,9 @@ func restoreReport(sessionObj *cautils.OPASessionObj, snap reportSnapshot) {
 
 // HandleResults handles all necessary actions for the scan results
 func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.ScanInfo) (err error) {
+	if rh == nil {
+		return fmt.Errorf("results handler is nil")
+	}
 	// The reporting span lives here rather than at the call sites so every
 	// entry point that produces output — scan, scan control/framework/workload,
 	// scan image and the patch flow — contributes the same phase to the trace.
@@ -296,6 +335,10 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 		failing := vapreconcile.CollectFailingResourcesByControlFromCatalog(summary, rh.ScanData.ResourcesResult, rh.ScanData.GetCatalog())
 		namespaceLabels := vapreconcile.CollectNamespaceLabelsFromCatalog(rh.ScanData.GetCatalog())
 		rh.ScanData.VAPCoverage = vapreconcile.BuildCoverage(rh.ScanData.VAPPolicies, rh.ScanData.VAPBindings, failing, namespaceLabels)
+	}
+
+	if rh.ScanData != nil {
+		rh.ScanData.WebhookCoverage = buildWebhookCoverage(rh.ScanData, scanInfo)
 	}
 
 	// Snapshot Report.SummaryDetails.Controls, every
@@ -434,6 +477,10 @@ func NewPrinter(ctx context.Context, printFormat string, scanInfo *cautils.ScanI
 		return printerv2.NewSARIFPrinter(scanInfo.ShowSecrets)
 	case printer.GitLabSASTFormat:
 		return printerv2.NewGitLabSASTPrinter(scanInfo.ShowSecrets)
+	case printer.GitLabCodeQualityFormat:
+		return printerv2.NewGitLabCodeQualityPrinter(scanInfo.ShowSecrets)
+	case printer.GitLabContainerScanningFormat:
+		return printerv2.NewGitLabContainerScanningPrinter()
 	case printer.GitHubActionsFormat:
 		return printerv2.NewGitHubActionsPrinter()
 	case printer.CycloneDXFormat:
@@ -448,11 +495,14 @@ func NewPrinter(ctx context.Context, printFormat string, scanInfo *cautils.ScanI
 		if printFormat != printer.PrettyFormat {
 			logger.L().Ctx(ctx).Warning(fmt.Sprintf("Invalid format \"%s\", default format \"pretty-printer\" is applied", printFormat))
 		}
-		return printerv2.NewPrettyPrinter(scanInfo.VerboseMode, scanInfo.FormatVersion, scanInfo.PrintAttackTree, cautils.ViewTypes(scanInfo.View), scanInfo.ScanType, scanInfo.InputPatterns, clusterName, scanInfo.ShowEvidence, scanInfo.ShowSecrets)
+		prettyPrinter := printerv2.NewPrettyPrinter(scanInfo.VerboseMode, scanInfo.FormatVersion, scanInfo.PrintAttackTree, cautils.ViewTypes(scanInfo.View), scanInfo.ScanType, scanInfo.InputPatterns, clusterName, scanInfo.ShowEvidence, scanInfo.ShowSecrets)
+		prettyPrinter.SetAnonymized(scanInfo.Hide || scanInfo.EncryptionEnabled)
+		prettyPrinter.SetKubeconfig(scanInfo.GetKubeconfigPath())
+		return prettyPrinter
 	}
 }
 
-func ValidatePrinter(scanType cautils.ScanTypes, scanContext cautils.ScanningContext, printFormat string) (bool, error) {
+func ValidatePrinter(scanType cautils.ScanTypes, scanContext cautils.ScanningContext, printFormat string, scanImages ...bool) (bool, error) {
 	if scanType == cautils.ScanTypeImage {
 		if printFormat == printer.PrettyFormat {
 			return true, nil
@@ -462,17 +512,24 @@ func ValidatePrinter(scanType cautils.ScanTypes, scanContext cautils.ScanningCon
 		}
 		return false, fmt.Errorf("format \"%s\" is not supported for image scanning", printFormat)
 	}
-	if printFormat == printer.SARIFFormat || printFormat == printer.GitLabSASTFormat || printFormat == printer.GitHubActionsFormat {
-		// SARIF, GitLab SAST and GitHub Actions resolve file locations, so they only apply to local files
-		switch scanContext {
-		case cautils.ContextDir, cautils.ContextFile, cautils.ContextGitLocal, cautils.ContextGitRemote:
+	if printFormat == printer.SARIFFormat || printFormat == printer.GitLabSASTFormat || printFormat == printer.GitLabCodeQualityFormat || printFormat == printer.GitHubActionsFormat {
+		// These formats anchor findings to file locations. SARIF also covers a
+		// live cluster scan, where the printer gives each resource a virtual
+		// cluster/<namespace>/<kind>/<name>.yaml location instead of a file.
+		switch {
+		case scanContext == cautils.ContextDir, scanContext == cautils.ContextFile, scanContext == cautils.ContextGitLocal, scanContext == cautils.ContextGitRemote:
+			return false, nil
+		case scanContext == cautils.ContextCluster && printFormat == printer.SARIFFormat:
 			return false, nil
 		default:
 			return false, fmt.Errorf("format \"%s\" is only supported when scanning local files", printFormat)
 		}
 	}
+	if (printFormat == printer.CycloneDXFormat || printFormat == printer.SPDXFormat || printFormat == printer.GitLabContainerScanningFormat) && (len(scanImages) == 0 || !scanImages[0]) {
+		return false, fmt.Errorf("format \"%s\" is only supported for image scanning", printFormat)
+	}
 	switch printFormat {
-	case printer.JsonFormat, printer.HtmlFormat, printer.JunitResultFormat, printer.PrometheusFormat, printer.PdfFormat, printer.YamlFormat, printer.CsvFormat, printer.MarkdownFormat, printer.PolicyReportFormat, printer.ExceptionsFormat, printer.CycloneDXFormat, printer.SPDXFormat:
+	case printer.JsonFormat, printer.HtmlFormat, printer.JunitResultFormat, printer.PrometheusFormat, printer.PdfFormat, printer.YamlFormat, printer.CsvFormat, printer.MarkdownFormat, printer.PolicyReportFormat, printer.ExceptionsFormat, printer.CycloneDXFormat, printer.SPDXFormat, printer.GitLabContainerScanningFormat:
 		return false, nil
 	default:
 		return true, nil

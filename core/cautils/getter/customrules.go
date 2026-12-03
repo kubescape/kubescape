@@ -9,8 +9,11 @@ import (
 	"strings"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/kubescape/kubescape/v4/core/pkg/ruledir"
 	"github.com/kubescape/opa-utils/reporthandling"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/yaml"
 )
 
 const customControlPrefix = "custom-"
@@ -51,8 +54,19 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 	}
 
 	if !info.IsDir() {
+		ext := strings.ToLower(filepath.Ext(path))
+		if ext == ".yaml" || ext == ".yml" {
+			controls, err := controlsFromYAMLFile(path)
+			if err != nil {
+				return nil, err
+			}
+			if err := rejectDuplicateControls(controls); err != nil {
+				return nil, err
+			}
+			return customFramework(controls), nil
+		}
 		if !strings.HasSuffix(path, ".rego") {
-			return nil, fmt.Errorf("custom rules path %q is not a .rego file or directory", path)
+			return nil, fmt.Errorf("custom rules path %q is not a .rego, .yaml, or .yml file or directory", path)
 		}
 		control, err := controlFromRegoFile(path)
 		if err != nil {
@@ -99,8 +113,20 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 		controls = append(controls, control)
 	}
 
+	yamlFiles, err := yamlFilesIn(path)
+	if err != nil {
+		return nil, err
+	}
+	for _, file := range yamlFiles {
+		fileControls, err := controlsFromYAMLFile(file)
+		if err != nil {
+			return nil, err
+		}
+		controls = append(controls, fileControls...)
+	}
+
 	if len(controls) == 0 {
-		return nil, fmt.Errorf("no custom rules found in %q: expected .rego files, or rule directories containing %s and %s",
+		return nil, fmt.Errorf("no custom rules found in %q: expected .rego or .yaml/.yml files, or rule directories containing %s and %s",
 			path, ruledir.RegoFileName, ruledir.MetadataFileName)
 	}
 	if err := rejectDuplicateControls(controls); err != nil {
@@ -110,17 +136,15 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 	return customFramework(controls), nil
 }
 
-// rejectDuplicateControls guards the one collision the two layouts allow: a
-// rule directory and a .rego file sharing a name resolve to the same control
-// ID, and results are keyed by that ID, so one rule would be dropped from the
-// report without a word.
+// rejectDuplicateControls guards the one collision the layouts allow: multiple
+// rules sharing a name resolve to the same control ID, and results are keyed by
+// that ID, so one rule would be dropped from the report without a word.
 func rejectDuplicateControls(controls []reporthandling.Control) error {
 	seen := make(map[string]struct{}, len(controls))
 	for _, control := range controls {
 		if _, duplicate := seen[control.ControlID]; duplicate {
 			name := strings.TrimPrefix(control.ControlID, customControlPrefix)
-			return fmt.Errorf("custom rule %q is defined twice: as a %s/%s directory and as %s.rego; rename one of them",
-				name, name, ruledir.RegoFileName, name)
+			return fmt.Errorf("custom rule %q is defined twice; rename one of them", name)
 		}
 		seen[control.ControlID] = struct{}{}
 	}
@@ -144,6 +168,29 @@ func regoFilesIn(dir string) ([]string, error) {
 	}
 
 	// ReadDir is unordered; sort for stable control IDs and reports.
+	sort.Strings(files)
+	return files, nil
+}
+
+// yamlFilesIn lists the bare .yaml and .yml files directly under dir.
+func yamlFilesIn(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read custom rules directory %q: %w", dir, err)
+	}
+
+	var files []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(entry.Name()))
+		if ext != ".yaml" && ext != ".yml" {
+			continue
+		}
+		files = append(files, filepath.Join(dir, entry.Name()))
+	}
+
 	sort.Strings(files)
 	return files, nil
 }
@@ -180,7 +227,7 @@ func controlFromRuleDir(rule ruledir.Rule) (reporthandling.Control, error) {
 }
 
 func controlFromRegoFile(file string) (reporthandling.Control, error) {
-	raw, err := os.ReadFile(file)
+	raw, err := ruledir.ReadFile(file)
 	if err != nil {
 		return reporthandling.Control{}, fmt.Errorf("read custom rule %q: %w", file, err)
 	}
@@ -213,6 +260,77 @@ func controlFromRegoFile(file string) (reporthandling.Control, error) {
 			Name: controlID,
 		},
 	}, nil
+}
+
+// controlsFromYAMLFile turns every ValidatingAdmissionPolicy document in one
+// YAML file into its own control. A file holds one policy in the common case,
+// but a bundle separated by `---` is accepted too, so a user can keep the
+// manifest they already apply to a cluster. Each rule keeps only its own
+// document, which the CEL evaluator parses independently at scan time.
+func controlsFromYAMLFile(file string) ([]reporthandling.Control, error) {
+	raw, err := ruledir.ReadFile(file)
+	if err != nil {
+		return nil, fmt.Errorf("read custom rule %q: %w", file, err)
+	}
+
+	documents, err := cel.ParseVAPDocuments(raw)
+	if err != nil {
+		return nil, fmt.Errorf("custom rule %q: %w", file, err)
+	}
+
+	controls := make([]reporthandling.Control, 0, len(documents))
+	for i, document := range documents {
+		// Severity is per document: a bundle can mix a critical guardrail with
+		// a low-severity lint, and each keeps the annotation it declares.
+		baseScore, err := baseScoreFromRego(string(document.Raw))
+		if err != nil {
+			if len(documents) > 1 {
+				return nil, fmt.Errorf("custom rule %q, document %d: %w", file, i+1, err)
+			}
+			return nil, fmt.Errorf("custom rule %q: %w", file, err)
+		}
+		var metadata metav1.PartialObjectMetadata
+		if err := yaml.Unmarshal(document.Raw, &metadata); err != nil {
+			return nil, fmt.Errorf("custom rule %q, document %d: %w", file, i+1, err)
+		}
+		controls = append(controls, controlFromVAP(file, document, baseScore, metadata.Annotations))
+	}
+	return controls, nil
+}
+
+// controlFromVAP builds the control for one document out of a custom rules
+// file. ParseVAPDocuments guarantees the policy has a name, so the control ID
+// is stable and meaningful in the report.
+func controlFromVAP(file string, document cel.VAPDocument, baseScore float32, annotations map[string]string) reporthandling.Control {
+	name := document.VAP.PolicyName
+	controlID := customControlPrefix + name
+	description := annotations["kubescape.io/description"]
+	if description == "" {
+		description = fmt.Sprintf("User-authored custom CEL rule from %s", file)
+	}
+	remediation := annotations["kubescape.io/remediation"]
+
+	rule := reporthandling.PolicyRule{
+		Rule:         string(document.Raw),
+		Match:        matchAllKinds(),
+		RuleLanguage: reporthandling.CELLanguage,
+		Description:  description,
+		Remediation:  remediation,
+		PortalBase: armotypes.PortalBase{
+			Name: name,
+		},
+	}
+
+	return reporthandling.Control{
+		ControlID:   controlID,
+		Description: description,
+		Remediation: remediation,
+		Rules:       []reporthandling.PolicyRule{rule},
+		BaseScore:   baseScore,
+		PortalBase: armotypes.PortalBase{
+			Name: controlID,
+		},
+	}
 }
 
 // baseScoreFromRego reads the "# @baseScore <n>" annotation a rule may use to

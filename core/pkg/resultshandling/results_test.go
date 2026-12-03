@@ -434,6 +434,7 @@ func TestValidatePrinter(t *testing.T) {
 		scanType    cautils.ScanTypes
 		scanContext cautils.ScanningContext
 		format      string
+		scanImages  bool
 		expectErr   error
 	}{
 		{
@@ -518,10 +519,32 @@ func TestValidatePrinter(t *testing.T) {
 			expectErr: nil,
 		},
 		{
-			name:        "sarif format for cluster context should return error",
+			name:        "sarif format for cluster context should not return error",
+			scanType:    cautils.ScanTypeCluster,
 			scanContext: cautils.ContextCluster,
 			format:      printer.SARIFFormat,
-			expectErr:   errors.New("format \"sarif\" is only supported when scanning local files"),
+			expectErr:   nil,
+		},
+		{
+			name:        "sarif format for cluster context with image scanning should not return error",
+			scanType:    cautils.ScanTypeCluster,
+			scanContext: cautils.ContextCluster,
+			format:      printer.SARIFFormat,
+			scanImages:  true,
+			expectErr:   nil,
+		},
+		{
+			name:      "sarif format without a scanning context should return error",
+			scanType:  cautils.ScanTypeCluster,
+			format:    printer.SARIFFormat,
+			expectErr: errors.New("format \"sarif\" is only supported when scanning local files"),
+		},
+		{
+			name:        "github-actions format for cluster context should return error",
+			scanType:    cautils.ScanTypeCluster,
+			scanContext: cautils.ContextCluster,
+			format:      printer.GitHubActionsFormat,
+			expectErr:   errors.New("format \"github-actions\" is only supported when scanning local files"),
 		},
 		{
 			name:        "sarif format for local dir context should not return error",
@@ -566,6 +589,30 @@ func TestValidatePrinter(t *testing.T) {
 			expectErr:   nil,
 		},
 		{
+			name:        "gitlab-codequality format for cluster context should return error",
+			scanContext: cautils.ContextCluster,
+			format:      printer.GitLabCodeQualityFormat,
+			expectErr:   errors.New("format \"gitlab-codequality\" is only supported when scanning local files"),
+		},
+		{
+			name:        "gitlab-codequality format for local dir context should not return error",
+			scanContext: cautils.ContextDir,
+			format:      printer.GitLabCodeQualityFormat,
+			expectErr:   nil,
+		},
+		{
+			name:        "gitlab-codequality format for remote git context should not return error",
+			scanContext: cautils.ContextGitRemote,
+			format:      printer.GitLabCodeQualityFormat,
+			expectErr:   nil,
+		},
+		{
+			name:      "gitlab-codequality format for image scan should return error",
+			scanType:  cautils.ScanTypeImage,
+			format:    printer.GitLabCodeQualityFormat,
+			expectErr: errors.New("format \"gitlab-codequality\" is not supported for image scanning"),
+		},
+		{
 			name:      "gitlab-sast format for image scan should not return error",
 			scanType:  cautils.ScanTypeImage,
 			format:    printer.GitLabSASTFormat,
@@ -578,10 +625,49 @@ func TestValidatePrinter(t *testing.T) {
 			expectErr: nil,
 		},
 		{
-			name:      "csv format for image scan should return error",
+			name:      "csv format for image scan should not return error",
 			scanType:  cautils.ScanTypeImage,
 			format:    printer.CsvFormat,
-			expectErr: errors.New("format \"csv\" is not supported for image scanning"),
+			expectErr: nil,
+		},
+		{
+			name:      "policyreport format for image scan should not return error",
+			scanType:  cautils.ScanTypeImage,
+			format:    printer.PolicyReportFormat,
+			expectErr: nil,
+		},
+		{
+			name:      "gitlab-container-scanning format for image scan should not return error",
+			scanType:  cautils.ScanTypeImage,
+			format:    printer.GitLabContainerScanningFormat,
+			expectErr: nil,
+		},
+		{
+			name:        "gitlab-container-scanning format for posture scan without images should return error",
+			scanType:    cautils.ScanTypeCluster,
+			scanContext: cautils.ContextCluster,
+			format:      printer.GitLabContainerScanningFormat,
+			expectErr:   errors.New("format \"gitlab-container-scanning\" is only supported for image scanning"),
+		},
+		{
+			name:        "gitlab-container-scanning format for posture scan with images should not return error",
+			scanType:    cautils.ScanTypeCluster,
+			scanContext: cautils.ContextCluster,
+			format:      printer.GitLabContainerScanningFormat,
+			scanImages:  true,
+			expectErr:   nil,
+		},
+		{
+			name:      "github-actions format for image scan should not return error",
+			scanType:  cautils.ScanTypeImage,
+			format:    printer.GitHubActionsFormat,
+			expectErr: nil,
+		},
+		{
+			name:      "gitlab-codequality format for image scan should return error",
+			scanType:  cautils.ScanTypeImage,
+			format:    printer.GitLabCodeQualityFormat,
+			expectErr: errors.New("format \"gitlab-codequality\" is not supported for image scanning"),
 		},
 		{
 			name:      "pdf format for cluster scan should not return error",
@@ -602,16 +688,30 @@ func TestValidatePrinter(t *testing.T) {
 			expectErr: nil,
 		},
 		{
-			name:      "cyclonedx-json format for cluster scan should not return error",
+			name:      "cyclonedx-json format for cluster scan without image scanning should return error",
 			scanType:  cautils.ScanTypeCluster,
 			format:    printer.CycloneDXFormat,
-			expectErr: nil,
+			expectErr: errors.New("format \"cyclonedx-json\" is only supported for image scanning"),
 		},
 		{
-			name:      "spdx-json format for cluster scan should not return error",
+			name:      "spdx-json format for cluster scan without image scanning should return error",
 			scanType:  cautils.ScanTypeCluster,
 			format:    printer.SPDXFormat,
-			expectErr: nil,
+			expectErr: errors.New("format \"spdx-json\" is only supported for image scanning"),
+		},
+		{
+			name:       "cyclonedx-json format for cluster scan with image scanning should not return error",
+			scanType:   cautils.ScanTypeCluster,
+			format:     printer.CycloneDXFormat,
+			scanImages: true,
+			expectErr:  nil,
+		},
+		{
+			name:       "spdx-json format for cluster scan with image scanning should not return error",
+			scanType:   cautils.ScanTypeCluster,
+			format:     printer.SPDXFormat,
+			scanImages: true,
+			expectErr:  nil,
 		},
 		{
 			name:      "markdown format for cluster scan should not return error",
@@ -629,7 +729,7 @@ func TestValidatePrinter(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, got := ValidatePrinter(tt.scanType, tt.scanContext, tt.format)
+			_, got := ValidatePrinter(tt.scanType, tt.scanContext, tt.format, tt.scanImages)
 
 			assert.Equal(t, tt.expectErr, got)
 		})
@@ -642,6 +742,14 @@ func TestNewPrinter_MarkdownFormat(t *testing.T) {
 	require.NotNil(t, p)
 	_, ok := p.(*printerv2.MarkdownPrinter)
 	assert.True(t, ok, "NewPrinter(MarkdownFormat) must return a *MarkdownPrinter")
+}
+
+func TestNewPrinter_GitLabCodeQualityFormat(t *testing.T) {
+	scanInfo := &cautils.ScanInfo{Format: printer.GitLabCodeQualityFormat}
+	p := NewPrinter(context.TODO(), printer.GitLabCodeQualityFormat, scanInfo, "")
+	require.NotNil(t, p)
+	_, ok := p.(*printerv2.GitLabCodeQualityPrinter)
+	assert.True(t, ok, "NewPrinter(GitLabCodeQualityFormat) must return a *GitLabCodeQualityPrinter")
 }
 
 func TestNewPrinter(t *testing.T) {
@@ -704,6 +812,12 @@ func TestNewPrinter(t *testing.T) {
 		{
 			name:     "GitLab SAST printer",
 			format:   "gitlab-sast",
+			viewType: "resource",
+			version:  defaultVersion,
+		},
+		{
+			name:     "GitLab Code Quality printer",
+			format:   "gitlab-codequality",
 			viewType: "resource",
 			version:  defaultVersion,
 		},
@@ -993,7 +1107,7 @@ func TestGetComplianceScoreAndRiskScoreAreIndependent(t *testing.T) {
 
 // TestValidatePrinter_ImageFormatsInvariant pins the invariant itself: every
 // format in printer.ImageFormats must be accepted for image scans, and every
-// format in printer.AllFormats that is NOT in printer.ImageFormats (e.g. csv)
+// format in printer.AllFormats that is NOT in printer.ImageFormats (e.g. github-actions)
 // must be rejected. This is what stops a future format from silently
 // inheriting image-scan support just by being added to AllFormats (#2782 review).
 func TestValidatePrinter_ImageFormatsInvariant(t *testing.T) {
@@ -1439,4 +1553,90 @@ func TestResultsHandlerHandleResultsRestoresFrameworkControls(t *testing.T) {
 	assert.Equal(t, apis.StatusFailed, scanData.Report.SummaryDetails.Status)
 	assert.Equal(t, 3, scanData.Report.SummaryDetails.Frameworks[0].StatusCounters.Failed())
 	assert.Equal(t, apis.StatusFailed, scanData.Report.SummaryDetails.Frameworks[0].Status)
+}
+
+func TestGetComplianceScore_NilSafety(t *testing.T) {
+	var nilRH *ResultsHandler
+	assert.Equal(t, float32(0), nilRH.GetComplianceScore())
+
+	rhNoData := NewResultsHandler(nil, nil, nil)
+	assert.Equal(t, float32(0), rhNoData.GetComplianceScore())
+
+	rhNoReport := &ResultsHandler{
+		ScanData: &cautils.OPASessionObj{
+			Report: nil,
+		},
+	}
+	assert.Equal(t, float32(0), rhNoReport.GetComplianceScore())
+}
+
+func TestGetRiskScore_NilSafety(t *testing.T) {
+	var nilRH *ResultsHandler
+	assert.Equal(t, float32(0), nilRH.GetRiskScore())
+
+	rhNoData := NewResultsHandler(nil, nil, nil)
+	assert.Equal(t, float32(0), rhNoData.GetRiskScore())
+
+	rhNoReport := &ResultsHandler{
+		ScanData: &cautils.OPASessionObj{
+			Report: nil,
+		},
+	}
+	assert.Equal(t, float32(0), rhNoReport.GetRiskScore())
+}
+
+func TestGetResults_NilSafety(t *testing.T) {
+	var nilRH *ResultsHandler
+	assert.Nil(t, nilRH.GetResults())
+
+	rhNoData := NewResultsHandler(nil, nil, nil)
+	assert.Nil(t, rhNoData.GetResults())
+
+	rhNoReport := &ResultsHandler{
+		ScanData: &cautils.OPASessionObj{
+			Report: nil,
+		},
+	}
+	assert.Nil(t, rhNoReport.GetResults())
+}
+
+func TestWriteJsonAndToJson_NilReportReturnsError(t *testing.T) {
+	rh := NewResultsHandler(nil, nil, nil)
+	err := rh.WriteJson(io.Discard)
+	assert.Error(t, err)
+	assert.EqualError(t, err, "no data provided for JSON output")
+
+	data, err := rh.ToJson()
+	assert.Error(t, err)
+	assert.EqualError(t, err, "no data provided for JSON output")
+	assert.Nil(t, data)
+}
+
+func TestResultsHandler_NilReceiverSafety(t *testing.T) {
+	var nilRH *ResultsHandler
+
+	assert.NotPanics(t, func() {
+		assert.Equal(t, float32(0), nilRH.GetRiskScore())
+		assert.Equal(t, float32(0), nilRH.GetComplianceScore())
+		assert.Nil(t, nilRH.GetData())
+		assert.Nil(t, nilRH.GetPrinters())
+		assert.Nil(t, nilRH.GetReporter())
+		assert.Nil(t, nilRH.GetResults())
+
+		nilRH.SetData(&cautils.OPASessionObj{})
+		nilRH.SetScanError(errors.New("scan error"))
+
+		err := nilRH.WriteJson(io.Discard)
+		assert.Error(t, err)
+		assert.EqualError(t, err, "results handler is nil")
+
+		jsonBytes, err := nilRH.ToJson()
+		assert.Error(t, err)
+		assert.EqualError(t, err, "results handler is nil")
+		assert.Nil(t, jsonBytes)
+
+		err = nilRH.HandleResults(context.Background(), &cautils.ScanInfo{})
+		assert.Error(t, err)
+		assert.EqualError(t, err, "results handler is nil")
+	})
 }

@@ -1,6 +1,7 @@
 package fixhandler
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,6 +18,8 @@ import (
 	"strings"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
@@ -42,7 +45,8 @@ type KustomizeSkippedResource struct {
 type kustomizePatchOp struct {
 	Op    string      `yaml:"op"`
 	Path  string      `yaml:"path"`
-	Value interface{} `yaml:"value"`
+	From  string      `yaml:"from,omitempty"`
+	Value interface{} `yaml:"value,omitempty"`
 }
 
 // kustomizeTarget identifies which Kubernetes resources a patch applies to.
@@ -1406,15 +1410,15 @@ func validateChartAndValuesContainment(chartPath, allowedBasePath string, valueO
 		}
 	}
 	for _, fv := range valueOpts.FileValues {
-		for _, item := range strings.Split(fv, ",") {
-			parts := strings.SplitN(item, "=", 2)
-			if len(parts) == 2 {
-				filePath := parts[1]
-				resolvedFP, err := filepath.EvalSymlinks(filePath)
-				if err != nil || !isPathContained(allowedBasePath, resolvedFP) {
-					return fmt.Errorf("file-values file %q is outside allowed base path %q", filePath, allowedBasePath)
-				}
+		err := cautils.ParseHelmFileValuePaths(fv, func(filePath string) error {
+			resolvedFP, err := filepath.EvalSymlinks(filePath)
+			if err != nil || !isPathContained(allowedBasePath, resolvedFP) {
+				return fmt.Errorf("file-values file %q is outside allowed base path %q", filePath, allowedBasePath)
 			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1681,11 +1685,12 @@ func extractCRDsFromChartDir(chartPath string, allowedBasePath string) map[crdSc
 					return nil
 				}
 			}
-			data, readErr := crdRoot.ReadFile(path)
+			data, readErr := readRegularFileFromRoot(crdRoot, path, filepath.Join(dir, path))
 			if readErr != nil {
+				logger.L().Warning("skipping CRD file in chart crds directory", helpers.String("path", filepath.Join(dir, path)), helpers.Error(readErr))
 				return nil
 			}
-			decoder := yaml.NewDecoder(strings.NewReader(string(data)))
+			decoder := yaml.NewDecoder(bytes.NewReader(data))
 			for {
 				var obj map[string]interface{}
 				if decErr := decoder.Decode(&obj); decErr != nil {

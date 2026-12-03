@@ -1,6 +1,7 @@
 package getter
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/attacktrack/v1alpha1"
 )
@@ -50,13 +52,26 @@ var (
 )
 
 // openPolicyFile opens path for reading and rejects anything but a regular file.
-// O_NONBLOCK keeps opening a FIFO from waiting for a writer, and the check is
-// made on the opened descriptor so a path swapped afterwards cannot slip past.
+// A pre-open stat check prevents opening device nodes (e.g. tape or character devices).
+// O_NONBLOCK keeps opening a FIFO from waiting for a writer, and descriptor-based
+// validation ensures a path swapped after stat cannot slip past. The original path
+// is passed directly to preserve symlink traversal semantics.
 func openPolicyFile(path string) (*os.File, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, os.ErrNotExist
 	}
-	file, err := os.OpenFile(filepath.Clean(path), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	statInfo, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if statInfo.IsDir() {
+		return nil, fmt.Errorf("%q is a directory, not a file", path)
+	}
+	if !statInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q", ErrPolicyNotRegular, path)
+	}
+
+	file, err := openForRead(path, os.O_RDONLY|syscall.O_NONBLOCK)
 	if err != nil {
 		return nil, err
 	}
@@ -98,6 +113,26 @@ func readPolicyFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrPolicyTooLarge, path, maxPolicyFileBytes)
 	}
 	return data, nil
+}
+
+// unmarshalPolicy decodes the JSON contents of a local policy file, given as
+// UTF-8 or as UTF-16 with a byte order mark (what Windows PowerShell 5.1
+// redirection writes). A leading UTF-8 byte order mark is not part of the JSON
+// text: Windows editors and PowerShell's Out-File -Encoding utf8 write one, and
+// the decoder would reject the whole file at the first byte. Only the decoded
+// text is changed; digests of the file still cover its exact bytes.
+func unmarshalPolicy(buf []byte, v any) error {
+	text, err := textencoding.DecodeUTF16(buf)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(bytes.TrimPrefix(text, []byte("\xef\xbb\xbf")), v)
+}
+
+// ReadPolicyFile returns the contents of the policy file at path, reading at most
+// maxPolicyFileBytes bytes so that reading remains bounded (CWE-400).
+func ReadPolicyFile(path string) ([]byte, error) {
+	return readPolicyFile(path)
 }
 
 // fileDigest streams path into a SHA-256 hash, rejecting non-regular files and
@@ -163,8 +198,8 @@ func (lp *LoadPolicy) ShouldPersistPolicyArtifacts() bool {
 }
 
 // GetControl returns a control from the policy file. The control is named by
-// its control ID or, when it carries one, its framework section number; see
-// controlMatcher.
+// its control ID, its name or, when it carries one, its framework section
+// number; see controlMatcher.
 //
 // A file that cannot be read or decoded is skipped, so a partly damaged cache
 // still answers for the controls in its other files. If no file is usable the
@@ -189,7 +224,7 @@ func (lp *LoadPolicy) GetControl(controlID string) (*reporthandling.Control, err
 
 		// check if the file is a control descriptor: a ControlID field is populated.
 		var control reporthandling.Control
-		if err = json.Unmarshal(buf, &control); err == nil && control.ControlID != "" {
+		if err = unmarshalPolicy(buf, &control); err == nil && control.ControlID != "" {
 			usable = true
 			if matcher.offer(&control) {
 				return &control, nil
@@ -199,7 +234,7 @@ func (lp *LoadPolicy) GetControl(controlID string) (*reporthandling.Control, err
 
 		// check if the file is a framework descriptor
 		var framework reporthandling.Framework
-		if err = json.Unmarshal(buf, &framework); err == nil && len(framework.Controls) > 0 {
+		if err = unmarshalPolicy(buf, &framework); err == nil && len(framework.Controls) > 0 {
 			usable = true
 			for _, toPin := range framework.Controls {
 				ctrl := toPin
@@ -246,7 +281,7 @@ func (lp *LoadPolicy) GetFramework(frameworkName string) (*reporthandling.Framew
 		}
 
 		var framework reporthandling.Framework
-		if err = json.Unmarshal(buf, &framework); err != nil {
+		if err = unmarshalPolicy(buf, &framework); err != nil {
 			logger.L().Debug("skipping unparsable policy file", helpers.String("path", filePath), helpers.Error(err))
 			continue
 		}
@@ -272,8 +307,11 @@ func (lp *LoadPolicy) GetFrameworks() ([]reporthandling.Framework, error) {
 		}
 
 		var framework reporthandling.Framework
-		if err = json.Unmarshal(buf, &framework); err != nil {
+		if err = unmarshalPolicy(buf, &framework); err != nil {
 			// ignore invalid framework files
+			continue
+		}
+		if framework.Name == "" {
 			continue
 		}
 
@@ -302,7 +340,7 @@ func (lp *LoadPolicy) ListFrameworks() ([]string, error) {
 		}
 
 		var framework reporthandling.Framework
-		if err := json.Unmarshal(buf, &framework); err != nil {
+		if err := unmarshalPolicy(buf, &framework); err != nil {
 			continue
 		}
 
@@ -335,7 +373,7 @@ func (lp *LoadPolicy) ListControls() ([]string, error) {
 
 		// check if the file is a control descriptor: a ControlID field is populated.
 		var control reporthandling.Control
-		if err = json.Unmarshal(buf, &control); err == nil && control.ControlID != "" {
+		if err = unmarshalPolicy(buf, &control); err == nil && control.ControlID != "" {
 			info, exists := controlsMap[control.ControlID]
 			if !exists {
 				info = &controlInfo{id: control.ControlID}
@@ -350,7 +388,7 @@ func (lp *LoadPolicy) ListControls() ([]string, error) {
 
 		// check if the file is a framework descriptor
 		var framework reporthandling.Framework
-		if err = json.Unmarshal(buf, &framework); err == nil && framework.Name != "" {
+		if err = unmarshalPolicy(buf, &framework); err == nil && framework.Name != "" {
 			isAllControls := strings.EqualFold(framework.Name, "allcontrols")
 			for _, ctrl := range framework.Controls {
 				info, exists := controlsMap[ctrl.ControlID]
@@ -402,7 +440,7 @@ func (lp *LoadPolicy) GetExceptions(_ context.Context, _ /* clusterName */ strin
 	}
 
 	exception := make([]armotypes.PostureExceptionPolicy, 0, 300)
-	err = json.Unmarshal(buf, &exception)
+	err = unmarshalPolicy(buf, &exception)
 	if err == nil {
 		lp.recordConsumedFile(filePath, buf)
 	}
@@ -428,8 +466,8 @@ func (lp *LoadPolicy) GetControlsInputs(_ context.Context, _ /* clusterName */ s
 		return nil, formattedError
 	}
 
-	controlInputs := make(map[string][]string, 100) // from armotypes.Settings.PostureControlInputs
-	if err = json.Unmarshal(buf, &controlInputs); err != nil {
+	controlInputs, err := decodeControlsInputs(buf)
+	if err != nil {
 		formattedError := fmt.Errorf(
 			`error reading %s file, %v, "controls-config" will be downloaded from ARMO management portal`,
 			fileName, err,
@@ -441,6 +479,27 @@ func (lp *LoadPolicy) GetControlsInputs(_ context.Context, _ /* clusterName */ s
 		lp.recordConsumedFile(filePath, buf)
 	}
 
+	return controlInputs, nil
+}
+
+// ReadControlsInputsFile reads and decodes the controls configuration file at
+// path under the rules GetControlsInputs applies: a regular file within the size
+// limit, holding a JSON object of control inputs. Unlike GetControlsInputs, whose
+// errors are worded for a scan that goes on with another source, it returns the
+// cause, for a caller that has to refuse an unusable file before it acts.
+func ReadControlsInputsFile(path string) (map[string][]string, error) {
+	buf, err := readPolicyFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return decodeControlsInputs(buf)
+}
+
+func decodeControlsInputs(buf []byte) (map[string][]string, error) {
+	controlInputs := make(map[string][]string, 100) // from armotypes.Settings.PostureControlInputs
+	if err := unmarshalPolicy(buf, &controlInputs); err != nil {
+		return nil, err
+	}
 	return controlInputs, nil
 }
 
@@ -477,7 +536,7 @@ func (lp *LoadPolicy) GetAttackTracks() ([]v1alpha1.AttackTrack, error) {
 		return nil, err
 	}
 
-	if err = json.Unmarshal(buf, &attackTracks); err != nil {
+	if err = unmarshalPolicy(buf, &attackTracks); err != nil {
 		return nil, err
 	}
 

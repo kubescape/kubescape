@@ -4,8 +4,10 @@ import (
 	"context"
 	"testing"
 
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/go-logger/iconlogger"
+	"github.com/kubescape/go-logger/structuredlogger"
 	"github.com/kubescape/go-logger/zaplogger"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/spf13/cobra"
@@ -40,6 +42,44 @@ func TestInitLoggerLevel_KSLoggerPrecedence(t *testing.T) {
 		assert.NoError(t, initLoggerLevel(cmd))
 
 		assert.Equal(t, "debug", rootInfo.Logger)
+	})
+
+	t.Run("KS_LOGGER trims surrounding whitespace", func(t *testing.T) {
+		prevLogger := rootInfo.Logger
+		prevLoggerName := rootInfo.LoggerName
+		t.Cleanup(func() {
+			rootInfo.Logger = prevLogger
+			rootInfo.LoggerName = prevLoggerName
+		})
+
+		t.Setenv("KS_LOGGER", "  debug \n")
+		cmd := testCmdWithLoggerFlag(t)
+		assert.NoError(t, cmd.ParseFlags([]string{}))
+		rootInfo.LoggerName = zaplogger.LoggerName
+
+		initLogger()
+		assert.NoError(t, initLoggerLevel(cmd))
+
+		assert.Equal(t, "debug", rootInfo.Logger)
+	})
+
+	t.Run("KS_LOGGER whitespace only falls back to default info", func(t *testing.T) {
+		prevLogger := rootInfo.Logger
+		prevLoggerName := rootInfo.LoggerName
+		t.Cleanup(func() {
+			rootInfo.Logger = prevLogger
+			rootInfo.LoggerName = prevLoggerName
+		})
+
+		t.Setenv("KS_LOGGER", "   ")
+		cmd := testCmdWithLoggerFlag(t)
+		assert.NoError(t, cmd.ParseFlags([]string{}))
+		rootInfo.LoggerName = zaplogger.LoggerName
+
+		initLogger()
+		assert.NoError(t, initLoggerLevel(cmd))
+
+		assert.Equal(t, helpers.InfoLevel.String(), rootInfo.Logger)
 	})
 
 	t.Run("explicit non-default logger level wins over KS_LOGGER", func(t *testing.T) {
@@ -169,6 +209,40 @@ func TestInitCacheDir_KSCacheDirPrecedence(t *testing.T) {
 		assert.Equal(t, "/tmp/ks-env-cache", getter.DefaultLocalStore)
 	})
 
+	t.Run("KS_CACHE_DIR trims surrounding whitespace", func(t *testing.T) {
+		prevStore := getter.DefaultLocalStore
+		prevCacheDir := rootInfo.CacheDir
+		t.Cleanup(func() {
+			getter.DefaultLocalStore = prevStore
+			rootInfo.CacheDir = prevCacheDir
+		})
+
+		t.Setenv("KS_CACHE_DIR", "  /tmp/ks-env-cache \t")
+		cmd := testCmdWithCacheDirFlag(t)
+		assert.NoError(t, cmd.ParseFlags([]string{}))
+
+		initCacheDir(cmd)
+
+		assert.Equal(t, "/tmp/ks-env-cache", getter.DefaultLocalStore)
+	})
+
+	t.Run("KS_CACHE_DIR whitespace only retains default store", func(t *testing.T) {
+		prevStore := getter.DefaultLocalStore
+		prevCacheDir := rootInfo.CacheDir
+		t.Cleanup(func() {
+			getter.DefaultLocalStore = prevStore
+			rootInfo.CacheDir = prevCacheDir
+		})
+
+		t.Setenv("KS_CACHE_DIR", "   ")
+		cmd := testCmdWithCacheDirFlag(t)
+		assert.NoError(t, cmd.ParseFlags([]string{}))
+
+		initCacheDir(cmd)
+
+		assert.Equal(t, prevStore, getter.DefaultLocalStore)
+	})
+
 	t.Run("explicit --cache-dir wins over KS_CACHE_DIR even when value equals default", func(t *testing.T) {
 		prevStore := getter.DefaultLocalStore
 		prevCacheDir := rootInfo.CacheDir
@@ -274,6 +348,37 @@ func TestInitLogger_KSLoggerNameEnv(t *testing.T) {
 		initLogger()
 
 		assert.Equal(t, "custom-logger", rootInfo.LoggerName)
+	})
+
+	t.Run("env with whitespace is trimmed", func(t *testing.T) {
+		prevLoggerName := rootInfo.LoggerName
+		t.Cleanup(func() {
+			rootInfo.LoggerName = prevLoggerName
+		})
+
+		rootInfo.LoggerName = ""
+		t.Setenv("KS_LOGGER_NAME", "  custom-logger \t")
+
+		initLogger()
+
+		assert.Equal(t, "custom-logger", rootInfo.LoggerName)
+	})
+
+	t.Run("whitespace-only env falls back to terminal detection", func(t *testing.T) {
+		prevLoggerName := rootInfo.LoggerName
+		prevIsTerminal := isTerminal
+		t.Cleanup(func() {
+			rootInfo.LoggerName = prevLoggerName
+			isTerminal = prevIsTerminal
+		})
+
+		rootInfo.LoggerName = ""
+		t.Setenv("KS_LOGGER_NAME", "   ")
+		isTerminal = func(uintptr) bool { return false }
+
+		initLogger()
+
+		assert.Equal(t, zaplogger.LoggerName, rootInfo.LoggerName)
 	})
 
 	t.Run("existing logger name wins over env", func(t *testing.T) {
@@ -408,4 +513,75 @@ func TestInitEnvironment(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to create service discovery client")
 	})
+}
+
+// TestInitLoggerLevel_ZapSuccessMappedToInfo verifies that setting 'success' with zap logger
+// maps gracefully to 'info' rather than failing logger initialization.
+func TestInitLoggerLevel_ZapSuccessMappedToInfo(t *testing.T) {
+	prevLogger := rootInfo.Logger
+	prevLoggerName := rootInfo.LoggerName
+	t.Cleanup(func() {
+		rootInfo.Logger = prevLogger
+		rootInfo.LoggerName = prevLoggerName
+	})
+
+	rootInfo.LoggerName = zaplogger.LoggerName
+	initLogger()
+
+	cmd := testCmdWithLoggerFlag(t)
+	rootInfo.Logger = "success"
+	err := initLoggerLevel(cmd)
+	require.NoError(t, err)
+	assert.Equal(t, "info", rootInfo.Logger)
+}
+
+// TestInitLoggerLevel_SlogMixedCaseNormalized verifies that mixed-case levels with slog
+// are normalized to lowercase so they match slog levels instead of falling back to info.
+func TestInitLoggerLevel_SlogMixedCaseNormalized(t *testing.T) {
+	prevLogger := rootInfo.Logger
+	prevLoggerName := rootInfo.LoggerName
+	t.Cleanup(func() {
+		rootInfo.Logger = prevLogger
+		rootInfo.LoggerName = prevLoggerName
+	})
+
+	rootInfo.LoggerName = structuredlogger.LoggerName
+	initLogger()
+
+	t.Run("Warning maps to warning", func(t *testing.T) {
+		cmd := testCmdWithLoggerFlag(t)
+		rootInfo.Logger = "Warning"
+		err := initLoggerLevel(cmd)
+		require.NoError(t, err)
+		assert.Equal(t, "warning", rootInfo.Logger)
+		assert.Equal(t, "warning", logger.L().GetLevel())
+	})
+
+	t.Run("DEBUG maps to debug", func(t *testing.T) {
+		cmd := testCmdWithLoggerFlag(t)
+		rootInfo.Logger = "DEBUG"
+		err := initLoggerLevel(cmd)
+		require.NoError(t, err)
+		assert.Equal(t, "debug", rootInfo.Logger)
+		assert.Equal(t, "debug", logger.L().GetLevel())
+	})
+}
+
+// TestInitLoggerLevel_WhitespaceTrimmed verifies that whitespace around logger level is trimmed.
+func TestInitLoggerLevel_WhitespaceTrimmed(t *testing.T) {
+	prevLogger := rootInfo.Logger
+	prevLoggerName := rootInfo.LoggerName
+	t.Cleanup(func() {
+		rootInfo.Logger = prevLogger
+		rootInfo.LoggerName = prevLoggerName
+	})
+
+	rootInfo.LoggerName = zaplogger.LoggerName
+	initLogger()
+
+	cmd := testCmdWithLoggerFlag(t)
+	rootInfo.Logger = "  warning  "
+	err := initLoggerLevel(cmd)
+	require.NoError(t, err)
+	assert.Equal(t, "warning", rootInfo.Logger)
 }

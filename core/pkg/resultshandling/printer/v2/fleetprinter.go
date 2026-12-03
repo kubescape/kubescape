@@ -33,7 +33,7 @@ const notMeasured = "-"
 // being readable somewhere around five of them, and it is already in the JSON
 // for anyone who wants it.
 func PrintFleetReport(w io.Writer, report *fleet.FleetReport) {
-	if report == nil {
+	if report == nil || w == nil {
 		return
 	}
 

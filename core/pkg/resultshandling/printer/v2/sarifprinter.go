@@ -29,6 +29,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
@@ -93,10 +94,13 @@ func (sp *SARIFPrinter) Score(score float32) {
 }
 
 func (sp *SARIFPrinter) SetWriter(ctx context.Context, outputFile string) error {
+	if sp == nil {
+		return fmt.Errorf("failed to set writer: printer is nil")
+	}
 	outputFile, explicitOutput := printer.ResolveOutputFile(printer.SARIFFormat, outputFile, sarifOutputFile)
 	if explicitOutput {
 		var err error
-		sp.writer, err = printer.GetWriterNoFallback(outputFile)
+		sp.writer, err = printer.GetPrinterWriterNoFallback(outputFile)
 		return err
 	}
 	sp.writer = printer.GetWriter(ctx, outputFile)
@@ -127,10 +131,10 @@ func (sp *SARIFPrinter) addRule(scanRun *sarif.Run, control reportsummary.IContr
 // reviewPathLocations, when non-empty, adds one relatedLocation per resolved ReviewPath so each
 // field that actually caused the failure gets its own precise location in the manifest, distinct
 // from the single primary location (which points at the fix, not necessarily at every failed field).
-func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, filepath string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl, resourceID string, resource workloadinterface.IMetadata, reviewPathLocations map[string]locationresolver.Location, prioritized *prioritization.PrioritizedResource) *sarif.Result {
+func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, filepath string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl, resourceID string, resource workloadinterface.IMetadata, reviewPathLocations map[string]locationresolver.Location, prioritized *prioritization.PrioritizedResource, preserved ...map[string]string) *sarif.Result {
 	msg := ctl.GetDescription()
 	if resource != nil {
-		if paths := AssistedRemediationPathsWithCurrentValuesFiltered(ac, resource, sp.showSecrets); len(paths) > 0 {
+		if paths := AssistedRemediationPathsWithCurrentValuesFiltered(ac, resource, sp.showSecrets, preserved...); len(paths) > 0 {
 			addContainerNameToAssistedRemediation(resource, &paths)
 			msg += "\n\nAffected fields:\n" + strings.Join(paths, "\n")
 		}
@@ -430,12 +434,20 @@ func intPointerValue(value *int) int {
 // (unknown docIndex, or ResolveLocation finding nothing) is omitted rather than defaulted to line
 // 1 - a relatedLocation with a fabricated line number would be worse than no relatedLocation at all.
 func resolveReviewPathLocations(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) map[string]locationresolver.Location {
-	if locationResolver == nil {
+	if opaSessionObj == nil {
 		return nil
 	}
-	docIndex, ok := getDocIndex(opaSessionObj, resourceID)
-	if !ok {
-		return nil
+	tf, terraform := opaSessionObj.TerraformSourceLocations[resourceID]
+	var docIndex int
+	if !terraform {
+		if locationResolver == nil {
+			return nil
+		}
+		var ok bool
+		docIndex, ok = getDocIndex(opaSessionObj, resourceID)
+		if !ok {
+			return nil
+		}
 	}
 
 	var locations map[string]locationresolver.Location
@@ -450,9 +462,19 @@ func resolveReviewPathLocations(opaSessionObj *cautils.OPASessionObj, locationRe
 			if _, seen := locations[p.ReviewPath]; seen {
 				continue
 			}
-			location, err := locationResolver.ResolveLocation(p.ReviewPath, docIndex)
-			if err != nil || location.Line == 0 {
-				continue
+			var location locationresolver.Location
+			if terraform {
+				field, ok := tf.Field(p.ReviewPath)
+				if !ok {
+					continue
+				}
+				location = locationresolver.Location{Line: field.Line, Column: field.Column}
+			} else {
+				var err error
+				location, err = locationResolver.ResolveLocation(p.ReviewPath, docIndex)
+				if err != nil || location.Line == 0 {
+					continue
+				}
 			}
 			if locations == nil {
 				locations = make(map[string]locationresolver.Location)
@@ -555,8 +577,14 @@ func sanitizeImageScanData(scan cautils.ImageScanData) cautils.ImageScanData {
 
 // buildImageScanRuns constructs SARIF runs for the provided container image scan results,
 // applying image source metadata sanitization, VEX status enrichment, Kubescape driver
-// naming, and finding fingerprints.
-func (sp *SARIFPrinter) buildImageScanRuns(scanResults []cautils.ImageScanData) ([]*sarif.Run, error) {
+// naming, and finding fingerprints. When isCombinedScan is true, or when multiple image
+// results are scanned, each image run receives its own automationDetails.id so that
+// its category does not collide with the configuration scan run or sibling image runs.
+func (sp *SARIFPrinter) buildImageScanRuns(scanResults []cautils.ImageScanData, isCombinedScanOpt ...bool) ([]*sarif.Run, error) {
+	isCombinedScan := false
+	if len(isCombinedScanOpt) > 0 {
+		isCombinedScan = isCombinedScanOpt[0]
+	}
 	var runs []*sarif.Run
 	for _, scan := range scanResults {
 		sanitizedScan := sanitizeImageScanData(scan)
@@ -630,10 +658,27 @@ func (sp *SARIFPrinter) buildImageScanRuns(scanResults []cautils.ImageScanData) 
 				run.Tool.Driver.Name = "Kubescape"
 			}
 			addImageSARIFFingerprints(run)
+			// GitHub Code Scanning rejects a file in which two runs share a tool and
+			// a category, and every image run has the same driver name. A lone run
+			// (a standalone scan of exactly one image) keeps no category, so one
+			// given at upload time still applies to it. In a multi-image scan or a
+			// combined posture+image scan, the report contains several runs and each
+			// image run must carry its own category to avoid collisions.
+			if len(scanResults) > 1 || isCombinedScan {
+				run.WithAutomationDetails(sarifImageRunCategory(sanitizedScan))
+			}
 			runs = append(runs, run)
 		}
 	}
 	return runs, nil
+}
+
+// sarifImageRunCategory names a run's category after its image. GitHub reads
+// whatever follows the last slash of the id as a run ID, and an image reference
+// has slashes of its own, so the trailing slash keeps the whole id the category.
+func sarifImageRunCategory(scan cautils.ImageScanData) *sarif.RunAutomationDetails {
+	id := "kubescape-image/" + scan.Target() + "/"
+	return &sarif.RunAutomationDetails{ID: &id}
 }
 
 // printImageScan renders standalone container image vulnerability scan results
@@ -673,9 +718,19 @@ func (sp *SARIFPrinter) PrintNextSteps() {
 // it streams the configuration run and appends any container image vulnerability runs.
 // For standalone image scans, it generates a multi-run vulnerability report.
 func (sp *SARIFPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OPASessionObj, imageScanData []cautils.ImageScanData) error {
-	if opaSessionObj == nil {
+	if sp == nil {
+		return fmt.Errorf("failed to write sarif results: printer is nil")
+	}
+	if err := printer.PrepareOutput(sp.writer); err != nil {
+		return err
+	}
+	if opaSessionObj == nil || opaSessionObj.Report == nil {
 		if len(imageScanData) == 0 {
 			return fmt.Errorf("failed to write results in sarif format: no data provided")
+		}
+
+		if sp.writer == nil {
+			return fmt.Errorf("failed to write sarif results: output writer is nil")
 		}
 
 		// image scan
@@ -684,11 +739,16 @@ func (sp *SARIFPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.
 			return fmt.Errorf("failed to write results in sarif format: %w", err)
 		}
 	} else {
+		if sp.writer == nil {
+			return fmt.Errorf("failed to write sarif results: output writer is nil")
+		}
+
+		// configuration scan, with image scan runs appended when present
 		// configuration scan, with image scan runs appended when present
 		var imageRuns []*sarif.Run
 		if len(imageScanData) > 0 {
 			var err error
-			imageRuns, err = sp.buildImageScanRuns(imageScanData)
+			imageRuns, err = sp.buildImageScanRuns(imageScanData, true)
 			if err != nil {
 				logger.L().Ctx(ctx).Error("failed to write results in sarif format", helpers.Error(err))
 				return fmt.Errorf("failed to write results in sarif format: %w", err)
@@ -722,7 +782,8 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 			prioritized = &pr
 		}
 	}
-	r := sp.createResult(ctl, resource.relPath, location, &ac, resource.resourceID, rsrc, reviewPathLocations, prioritized)
+	r := sp.createResult(ctl, resource.relPath, location, &ac, resource.resourceID, rsrc, reviewPathLocations, prioritized, opaSessionObj.PreservedValuesForResource(resource.resourceID))
+	addRBACSubjectRelatedLocations(r, opaSessionObj, cache, &ac, resource.resourceID)
 	r.WithRuleIndex(ruleIndexes[ctl.GetID()])
 	// kind stays "" when rsrc is nil (the resource lookup missed) --
 	// collectFixes below treats an unresolved kind as sensitive,
@@ -731,7 +792,9 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 	if rsrc != nil {
 		kind = rsrc.GetKind()
 	}
-	collectFixes(ctx, cache, r, ac, opaSessionObj, resource.resourceID, resource.relPath, resource.absPath, kind, sp.showSecrets)
+	if !resource.isVirtual && cache != nil {
+		collectFixes(ctx, cache, r, ac, opaSessionObj, resource.resourceID, resource.relPath, resource.absPath, kind, sp.showSecrets)
+	}
 	return r, true
 }
 
@@ -763,21 +826,53 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 			continue
 		}
 
-		resourceSource := opaSessionObj.ResourceSource[resourceID]
+		resourceSource := reportedSource(opaSessionObj, resourceID)
 		relPath := resourceSource.RelativePath
 
 		// Github Code Scanning considers results not associated to a file path
 		// meaningless and invalid when uploading, and the location written to the
 		// report is the relative path alone, so a base path cannot stand in for a
-		// missing one
+		// missing one. For live cluster scans, synthesize a stable virtual location
+		// so external consumers (DefectDojo, GitLab, etc.) do not drop findings.
+		var isVirtual bool
 		if relPath == "" {
-			continue
+			if isClusterScan(opaSessionObj) {
+				isVirtual = true
+				if rsrc, ok := opaSessionObj.GetResource(resourceID); ok && rsrc != nil {
+					ns := rsrc.GetNamespace()
+					if ns == "" {
+						ns = "_cluster"
+					}
+					kind := strings.ToLower(rsrc.GetKind())
+					if kind == "" {
+						kind = "resource"
+					}
+					name := rsrc.GetName()
+					if name == "" {
+						name = "unnamed"
+					}
+					relPath = fmt.Sprintf("cluster/%s/%s/%s.yaml", url.PathEscape(ns), url.PathEscape(kind), url.PathEscape(name))
+				} else {
+					cleanID := strings.Trim(strings.ReplaceAll(resourceID, "//", "/"), "/")
+					if cleanID == "" {
+						cleanID = "unknown"
+					}
+					parts := strings.Split(cleanID, "/")
+					for i, p := range parts {
+						parts[i] = url.PathEscape(p)
+					}
+					relPath = fmt.Sprintf("cluster/resources/%s.yaml", strings.Join(parts, "/"))
+				}
+			} else {
+				continue
+			}
 		}
 
 		failed = append(failed, scannedResource{
 			resourceID: resourceID,
 			relPath:    filepath.ToSlash(relPath),
 			absPath:    filepath.Join(effectiveBasePath(resourceSource, basePath), relPath),
+			isVirtual:  isVirtual,
 		})
 	}
 
@@ -845,8 +940,12 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 		if stream.err != nil {
 			return fmt.Errorf("failed to write SARIF report: %w", stream.err)
 		}
-		cache := caches.get(resource.absPath)
-		locationResolver := cache.locationResolver(resource.absPath, "SARIF")
+		var cache *fixReportCache
+		var locationResolver *locationresolver.PathLocationResolver
+		if !resource.isVirtual {
+			cache = caches.get(resource.absPath)
+			locationResolver = cache.locationResolver(resource.absPath, "SARIF")
+		}
 
 		for _, toPin := range sortedSARIFControls(opaSessionObj.ResourcesResult[resource.resourceID].AssociatedControls) {
 			if stream.err != nil {
@@ -957,34 +1056,47 @@ func sortedSARIFControls(controls []resourcesresults.ResourceAssociatedControl) 
 
 // resolveFixLocation resolves a failed control's location in the manifest, falling back to line 1. Shared by the SARIF and GitLab SAST printers
 func resolveFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) locationresolver.Location {
-	defaultLocation := locationresolver.Location{Line: 1, Column: 1}
+	if location, ok := lookupFixLocation(opaSessionObj, locationResolver, ac, resourceID); ok {
+		return location
+	}
+	return locationresolver.Location{Line: 1, Column: 1}
+}
+
+func lookupFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) (locationresolver.Location, bool) {
+	if opaSessionObj == nil {
+		return locationresolver.Location{}, false
+	}
+	if tf, ok := opaSessionObj.TerraformSourceLocations[resourceID]; ok {
+		paths := AssistedRemediationPathsToString(ac)
+		if ac != nil {
+			for _, rule := range ac.ResourceAssociatedRules {
+				for _, entry := range rule.Paths {
+					if entry.FailedPath != "" {
+						paths = append(paths, entry.FailedPath)
+					}
+				}
+			}
+		}
+		for _, path := range paths {
+			if field, ok := tf.Field(path); ok {
+				return locationresolver.Location{Line: field.Line, Column: field.Column}, true
+			}
+		}
+		return locationresolver.Location{Line: tf.Line, Column: tf.Column}, true
+	}
 	if locationResolver == nil {
-		return defaultLocation
+		return locationresolver.Location{}, false
 	}
-
 	fixPaths := AssistedRemediationPathsToString(ac)
-	var fixPath string
-	if len(fixPaths) > 0 {
-		fixPath = fixPaths[0]
-	}
-
-	var location locationresolver.Location
-	if fixPath == "" {
-		return defaultLocation
-	}
-
 	docIndex, ok := getDocIndex(opaSessionObj, resourceID)
-
 	if !ok {
-		return defaultLocation
+		docIndex, fixPaths, ok = rbacSubjectPaths(opaSessionObj, resourceID, fixPaths)
 	}
-
-	location, _ = locationResolver.ResolveLocation(fixPath, docIndex)
-	if location.Line == 0 {
-		return defaultLocation
+	if !ok || len(fixPaths) == 0 || fixPaths[0] == "" {
+		return locationresolver.Location{}, false
 	}
-
-	return location
+	location, _ := locationResolver.ResolveLocation(fixPaths[0], docIndex)
+	return location, location.Line > 0
 }
 
 func addFix(result *sarif.Result, filepath string, startLine, startColumn, endLine, endColumn int, text string) {
@@ -1202,6 +1314,144 @@ func getDocIndex(opaSessionObj *cautils.OPASessionObj, resourceID string) (int, 
 	return docIndex, true
 }
 
+// rbacSubjectBinding returns the binding an RBAC subject was built from, and its
+// index in the subject's relatedObjects. A scan builds a subject from a binding and
+// a role, so the subject has no manifest of its own: it is reported where the
+// binding names it.
+func rbacSubjectBinding(resource workloadinterface.IMetadata) (workloadinterface.IMetadata, int, bool) {
+	subject, ok := resource.(*objectsenvelopes.RegoResponseVectorObject)
+	if !ok {
+		return nil, 0, false
+	}
+	for i, related := range subject.GetRelatedObjects() {
+		if strings.HasSuffix(related.GetKind(), "Binding") {
+			return related, i, true
+		}
+	}
+	return nil, 0, false
+}
+
+// reportedSource returns the manifest a failed resource is reported in. An RBAC
+// subject without a source of its own uses its binding's.
+func reportedSource(opaSessionObj *cautils.OPASessionObj, resourceID string) reporthandling.Source {
+	if opaSessionObj == nil || opaSessionObj.ResourceSource == nil {
+		return reporthandling.Source{}
+	}
+	source := opaSessionObj.ResourceSource[resourceID]
+	if source.RelativePath != "" {
+		return source
+	}
+	resource, _ := opaSessionObj.GetResource(resourceID)
+	if binding, _, ok := rbacSubjectBinding(resource); ok {
+		return opaSessionObj.ResourceSource[binding.GetID()]
+	}
+	return source
+}
+
+// rbacSubjectPaths returns the binding's document and the subject's paths inside
+// it. A subject's paths are written as relatedObjects[i].<path>, and only the
+// binding's can be resolved in the binding's document. The subject's own entry
+// comes first whatever order the rule reports, followed by roleRef.name and then
+// any other binding paths; a rule with no binding path falls back to kind.
+func rbacSubjectPaths(opaSessionObj *cautils.OPASessionObj, resourceID string, paths []string) (int, []string, bool) {
+	resource, _ := opaSessionObj.GetResource(resourceID)
+	binding, index, ok := rbacSubjectBinding(resource)
+	if !ok {
+		return 0, nil, false
+	}
+	docIndex, ok := getDocIndex(opaSessionObj, binding.GetID())
+	if !ok {
+		return 0, nil, false
+	}
+	prefix := fmt.Sprintf("relatedObjects[%d].", index)
+	var subjectPaths, roleRefPaths, otherPaths []string
+	for _, path := range paths {
+		rest, found := strings.CutPrefix(path, prefix)
+		switch {
+		case !found:
+		case strings.HasPrefix(rest, "subjects["):
+			subjectPaths = append(subjectPaths, rest)
+		case rest == "roleRef.name":
+			roleRefPaths = append(roleRefPaths, rest)
+		default:
+			otherPaths = append(otherPaths, rest)
+		}
+	}
+	bindingPaths := append(append(subjectPaths, roleRefPaths...), otherPaths...)
+	if len(bindingPaths) == 0 {
+		bindingPaths = []string{"kind"}
+	}
+	return docIndex, bindingPaths, true
+}
+
+// addRBACSubjectRelatedLocations points an RBAC subject's finding at the fields
+// of its binding and role that caused it, each in its own manifest: a role is
+// often in a different file from the binding that grants it. A role's file is
+// decoded into the binding file's cache, so it is dropped with it.
+func addRBACSubjectRelatedLocations(result *sarif.Result, opaSessionObj *cautils.OPASessionObj, cache *fixReportCache, ac *resourcesresults.ResourceAssociatedControl, resourceID string) {
+	resource, _ := opaSessionObj.GetResource(resourceID)
+	if _, _, ok := rbacSubjectBinding(resource); !ok || cache == nil {
+		return
+	}
+	related := resource.(*objectsenvelopes.RegoResponseVectorObject).GetRelatedObjects()
+	basePath := getBasePathFromMetadata(opaSessionObj)
+
+	var paths []string
+	for i := range ac.ResourceAssociatedRules {
+		if !cautils.RuleStatus(&opaSessionObj.Report.SummaryDetails, ac.GetID(), &ac.ResourceAssociatedRules[i]).IsFailed() {
+			continue
+		}
+		for _, p := range ac.ResourceAssociatedRules[i].Paths {
+			if p.ReviewPath != "" && !slices.Contains(paths, p.ReviewPath) {
+				paths = append(paths, p.ReviewPath)
+			}
+		}
+	}
+	sort.Strings(paths)
+
+	for _, path := range paths {
+		inner, found := strings.CutPrefix(path, "relatedObjects[")
+		number, rest, cut := strings.Cut(inner, "].")
+		index, err := strconv.Atoi(number)
+		if !found || !cut || err != nil || index < 0 || index >= len(related) {
+			continue
+		}
+		object := related[index]
+		source := opaSessionObj.ResourceSource[object.GetID()]
+		if source.RelativePath == "" {
+			continue
+		}
+		var location locationresolver.Location
+		if tf, ok := opaSessionObj.TerraformSourceLocations[object.GetID()]; ok {
+			location = locationresolver.Location{Line: tf.Line, Column: tf.Column}
+			if field, ok := tf.Field(rest); ok {
+				location = locationresolver.Location{Line: field.Line, Column: field.Column}
+			}
+		} else {
+			docIndex, found := getDocIndex(opaSessionObj, object.GetID())
+			if !found {
+				continue
+			}
+			resolver := cache.locationResolver(filepath.Join(effectiveBasePath(source, basePath), source.RelativePath), "SARIF")
+			if resolver == nil {
+				continue
+			}
+			if location, err = resolver.ResolveLocation(rest, docIndex); err != nil || location.Line == 0 {
+				continue
+			}
+		}
+		result.AddRelatedLocation(
+			sarif.NewLocation().
+				WithMessage(sarif.NewTextMessage(path)).
+				WithPhysicalLocation(
+					sarif.NewPhysicalLocation().
+						WithArtifactLocation(sarif.NewSimpleArtifactLocation(filepath.ToSlash(source.RelativePath))).
+						WithRegion(sarif.NewRegion().WithStartLine(location.Line).WithStartColumn(location.Column)),
+				),
+		)
+	}
+}
+
 func getBasePathFromMetadata(opaSessionObj *cautils.OPASessionObj) string {
 	if opaSessionObj == nil || opaSessionObj.Metadata == nil {
 		return ""
@@ -1213,7 +1463,10 @@ func getBasePathFromMetadata(opaSessionObj *cautils.OPASessionObj) string {
 		}
 		return ""
 	case v2.Directory:
-		return opaSessionObj.Metadata.ContextMetadata.DirectoryContextMetadata.BasePath
+		if dir := opaSessionObj.Metadata.ContextMetadata.DirectoryContextMetadata; dir != nil {
+			return dir.BasePath
+		}
+		return ""
 	case v2.File:
 		if opaSessionObj.Metadata.ContextMetadata.FileContextMetadata != nil {
 			return cautils.FileScanRootPath(opaSessionObj.Metadata.ContextMetadata.FileContextMetadata.FilePath)
@@ -1247,8 +1500,8 @@ func hashArtifactChange(artifactChange *sarif.ArtifactChange) [32]byte {
 
 // CloseWriter closes the SARIF output writer, returning any error from flushing or closing.
 func (p *SARIFPrinter) CloseWriter() error {
-	if p.writer != nil && p.writer != os.Stdout {
-		return p.writer.Close()
+	if p != nil && p.writer != nil && p.writer != os.Stdout {
+		return printer.CloseOutput(p.writer)
 	}
 	return nil
 }

@@ -19,10 +19,13 @@ func TestLoadVAPParamlessControl(t *testing.T) {
 	assert.Contains(t, vap.PolicyName, "c-0017")
 	assert.Nil(t, vap.paramKind, "C-0017 declares no paramKind")
 
-	// The C-0017 bundle policy has three validations (Pod, workload, CronJob).
-	require.Len(t, vap.Validations, 3)
+	// Since cel-admission-library v0.16 the C-0017 policy checks every kind in
+	// one validation, through its containers and podSpec variables.
+	require.Len(t, vap.Validations, 1)
 	assert.Contains(t, vap.Validations[0].Expression, "readOnlyRootFilesystem")
-	assert.NotEmpty(t, vap.Validations[0].Message)
+	// The message is a messageExpression, which resolveMessage tries before the
+	// static message.
+	assert.Contains(t, vap.Validations[0].MessageExpression, "mutable root filesystem")
 
 	// A paramless policy resolves to nil params, matching a live binding with no
 	// ParamRef.
@@ -537,4 +540,225 @@ func TestResolveParamObjectPrefersResourceNamespace(t *testing.T) {
 	params, err := ResolveParamObject(vap, &admissionregistrationv1.ParamRef{Name: "custom"}, "prod", findParam)
 	require.NoError(t, err)
 	assert.Equal(t, namespaced, params)
+}
+
+func TestParseVAP_Valid(t *testing.T) {
+	doc := []byte(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: test-policy
+spec:
+  failurePolicy: Fail
+  validations:
+    - expression: "true"
+      message: "must be true"
+`)
+	vap, err := ParseVAP(doc)
+	require.NoError(t, err)
+	require.NotNil(t, vap)
+	assert.Equal(t, "test-policy", vap.PolicyName)
+	require.Len(t, vap.Validations, 1)
+	assert.Equal(t, "true", vap.Validations[0].Expression)
+}
+
+func TestParseVAP_TrailingEmptyDocumentsAccepted(t *testing.T) {
+	doc := []byte(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: test-policy
+spec:
+  validations:
+    - expression: "true"
+---
+   
+---
+`)
+	vap, err := ParseVAP(doc)
+	require.NoError(t, err)
+	require.NotNil(t, vap)
+	assert.Equal(t, "test-policy", vap.PolicyName)
+}
+
+func TestParseVAP_RejectsMultipleDocuments(t *testing.T) {
+	doc := []byte(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: test-policy-1
+spec:
+  validations:
+    - expression: "true"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: test-policy-2
+spec:
+  validations:
+    - expression: "false"
+`)
+	vap, err := ParseVAP(doc)
+	require.Error(t, err)
+	assert.Nil(t, vap)
+	assert.Contains(t, err.Error(), "expected exactly one ValidatingAdmissionPolicy document, but found multiple documents")
+}
+
+func TestParseVAP_RejectsDuplicateKeys(t *testing.T) {
+	doc := []byte(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: test-policy
+spec:
+  validations:
+    - expression: "true"
+  validations:
+    - expression: "false"
+`)
+	vap, err := ParseVAP(doc)
+	require.Error(t, err)
+	assert.Nil(t, vap)
+	assert.Contains(t, err.Error(), "already set in map")
+}
+
+func TestParseVAP_RejectsNoValidations(t *testing.T) {
+	doc := []byte(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: empty-policy
+spec:
+  failurePolicy: Fail
+`)
+	vap, err := ParseVAP(doc)
+	require.Error(t, err)
+	assert.Nil(t, vap)
+	assert.Contains(t, err.Error(), "declares no validations")
+}
+
+func TestParseVAP_RejectsWrongKind(t *testing.T) {
+	doc := []byte(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: some-config
+`)
+	vap, err := ParseVAP(doc)
+	require.Error(t, err)
+	assert.Nil(t, vap)
+	assert.Contains(t, err.Error(), "expected admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy")
+}
+
+func TestParseVAP_RejectsNoMetadataName(t *testing.T) {
+	doc := []byte(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+spec:
+  validations:
+    - expression: "true"
+`)
+	vap, err := ParseVAP(doc)
+	require.Error(t, err)
+	assert.Nil(t, vap)
+	assert.Contains(t, err.Error(), "declares no metadata.name")
+}
+
+func TestParseVAPDocuments_MultiplePolicies(t *testing.T) {
+	doc := []byte(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: test-policy-1
+spec:
+  validations:
+    - expression: "true"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: test-policy-2
+spec:
+  validations:
+    - expression: "false"
+`)
+	documents, err := ParseVAPDocuments(doc)
+	require.NoError(t, err)
+	require.Len(t, documents, 2)
+	assert.Equal(t, "test-policy-1", documents[0].VAP.PolicyName)
+	assert.Equal(t, "test-policy-2", documents[1].VAP.PolicyName)
+	assert.Contains(t, string(documents[0].Raw), "test-policy-1")
+	assert.NotContains(t, string(documents[0].Raw), "test-policy-2")
+	assert.Contains(t, string(documents[1].Raw), "test-policy-2")
+}
+
+func TestParseVAPDocuments_ErrorNamesFailingDocument(t *testing.T) {
+	doc := []byte(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: test-policy
+spec:
+  validations:
+    - expression: "true"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: not-a-policy
+`)
+	documents, err := ParseVAPDocuments(doc)
+	require.Error(t, err)
+	assert.Nil(t, documents)
+	assert.Contains(t, err.Error(), "document 2:")
+	assert.Contains(t, err.Error(), "expected admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy")
+}
+
+// A stream may start with `---` (yamllint's document-start rule asks for it).
+// A comment-only preamble or an empty document after it is still not a
+// document, as it isn't without the leading separator.
+func TestParseVAPDocuments_LeadingSeparatorBeforePreambleOrEmptyDocument(t *testing.T) {
+	policy := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: test-policy
+spec:
+  validations:
+    - expression: "true"
+`
+	for name, tc := range map[string]struct {
+		prefix   string
+		preamble []string
+	}{
+		"preamble":                        {prefix: "---\n# @baseScore 9\n---\n", preamble: []string{"# @baseScore 9"}},
+		"empty document":                  {prefix: "---\n---\n"},
+		"separator with a comment":        {prefix: "--- # rules\n# @baseScore 9\n---\n", preamble: []string{"# rules", "# @baseScore 9"}},
+		"preamble between two separators": {prefix: "---\n# one\n---\n# two\n---\n", preamble: []string{"# one", "# two"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			documents, err := ParseVAPDocuments([]byte(tc.prefix + policy))
+			require.NoError(t, err)
+			require.Len(t, documents, 1)
+			assert.Equal(t, "test-policy", documents[0].VAP.PolicyName)
+			for _, comment := range tc.preamble {
+				assert.Contains(t, string(documents[0].Raw), comment)
+			}
+		})
+	}
+}
+
+// A document that starts with `---` is kept byte for byte.
+func TestParseVAPDocuments_KeepsADocumentsLeadingSeparator(t *testing.T) {
+	doc := `---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: test-policy
+spec:
+  validations:
+    - expression: "true"
+`
+	documents, err := ParseVAPDocuments([]byte(doc))
+	require.NoError(t, err)
+	require.Len(t, documents, 1)
+	assert.Equal(t, doc, string(documents[0].Raw))
+}
+
+func TestParseVAPDocuments_EmptyStreamRejected(t *testing.T) {
+	documents, err := ParseVAPDocuments([]byte("\n---\n   \n"))
+	require.Error(t, err)
+	assert.Nil(t, documents)
+	assert.Contains(t, err.Error(), "empty document")
 }

@@ -1,6 +1,7 @@
 package anonymizer
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -204,6 +205,46 @@ func TestTransformSession_NamespaceSummariesRedacted(t *testing.T) {
 	assert.Equal(t, resourceNs, transformedNs, "the namespace summary must carry the same pseudonym as the resource")
 
 	assert.Equal(t, cautils.ClusterScopedNamespace, clusterScoped, "the cluster-scoped marker must not be pseudonymized")
+}
+
+// TestTransformSession_PaddedNamespaceMatchesNamespaceSummary tests that a resource
+// with padded namespace (" prod ") gets the same pseudonym as the trimmed namespace
+// summary ("prod"), preserving the join contract.
+func TestTransformSession_PaddedNamespaceMatchesNamespaceSummary(t *testing.T) {
+	pod := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "padded-pod",
+			"namespace": " prod ",
+		},
+	})
+	oldID := pod.GetID()
+
+	session := &cautils.OPASessionObj{
+		AllResources:         map[string]workloadinterface.IMetadata{oldID: pod},
+		ResourcesResult:      make(map[string]resourcesresults.Result),
+		ResourceSource:       make(map[string]reporthandling.Source),
+		ResourcesPrioritized: make(map[string]prioritization.PrioritizedResource),
+		ResourceAttackTracks: make(map[string][]v1alpha1.IAttackTrack),
+		NamespaceSummaries: cautils.NamespaceSummaries{
+			{Namespace: "prod", ComplianceScore: 80},
+		},
+	}
+
+	err := transformSession(session, NewMapping(), NewMappingTransformer())
+	require.NoError(t, err)
+
+	require.Len(t, session.NamespaceSummaries, 1)
+	summaryNs := session.NamespaceSummaries[0].Namespace
+
+	var resourceNs string
+	for _, resource := range session.AllResources {
+		resourceNs = resource.GetNamespace()
+	}
+
+	assert.Equal(t, summaryNs, resourceNs, "padded resource namespace must produce the same pseudonym as the trimmed summary namespace")
+	assert.Contains(t, summaryNs, "ns-")
 }
 
 // TestTransformSession_CollidingNamesKeepDistinctResources covers what a
@@ -1754,4 +1795,121 @@ func TestTransformSession_MarksSourcePathsAnonymized(t *testing.T) {
 	for _, source := range session.ResourceSource {
 		assert.NotEqual(t, "deploy.yaml", source.RelativePath, "path should be a pseudonym")
 	}
+}
+
+func TestTransformSession_ReportClusterName(t *testing.T) {
+	const rawContext = "arn:aws:eks:us-east-1:123456789012:cluster/payments-prod"
+
+	t.Run("hide preserves raw context pseudonym across report and metadata", func(t *testing.T) {
+		session := cautils.NewOPASessionObjMock()
+		session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Cluster
+		session.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{
+			ContextName: rawContext,
+		}
+
+		require.NoError(t, transformSession(session, NewMapping(), NewMappingTransformer()))
+		assert.True(t, strings.HasPrefix(session.Report.ClusterName, "cluster-"), "got %q", session.Report.ClusterName)
+		assert.NotContains(t, session.Report.ClusterName, "payments-prod")
+		assert.Equal(t, session.Metadata.ContextMetadata.ClusterContextMetadata.ContextName, session.Report.ClusterName)
+	})
+
+	t.Run("hide preserves raw context pseudonym when metadata lives only on report", func(t *testing.T) {
+		session := cautils.NewOPASessionObjMock()
+		session.Metadata = nil
+		session.Report.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{
+			ContextName: rawContext,
+		}
+
+		require.NoError(t, transformSession(session, NewMapping(), NewMappingTransformer()))
+		assert.True(t, strings.HasPrefix(session.Report.ClusterName, "cluster-"), "got %q", session.Report.ClusterName)
+		assert.Equal(t, session.Report.Metadata.ContextMetadata.ClusterContextMetadata.ContextName, session.Report.ClusterName)
+	})
+
+	t.Run("encrypt adopts context name before encrypting", func(t *testing.T) {
+		dek, err := reportcrypto.GenerateDEK()
+		require.NoError(t, err)
+		reportKey := reportcrypto.UnboundReportKey(dek)
+
+		session := cautils.NewOPASessionObjMock()
+		session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Cluster
+		session.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{
+			ContextName: rawContext,
+		}
+
+		require.NoError(t, transformSession(session, NewMapping(), NewEncryptionTransformer(reportKey)))
+		assert.True(t, strings.HasPrefix(session.Report.ClusterName, "ENC[AES256_GCM,"), "got %q", session.Report.ClusterName)
+		decrypted, err := reportKey.DecryptString(session.Report.ClusterName)
+		require.NoError(t, err)
+		assert.Equal(t, cautils.AdoptClusterName(rawContext), decrypted)
+	})
+
+	t.Run("encrypts pre-populated Report.ClusterName", func(t *testing.T) {
+		dek, err := reportcrypto.GenerateDEK()
+		require.NoError(t, err)
+		reportKey := reportcrypto.UnboundReportKey(dek)
+
+		session := cautils.NewOPASessionObjMock()
+		session.Report.ClusterName = "custom-cluster"
+
+		require.NoError(t, transformSession(session, NewMapping(), NewEncryptionTransformer(reportKey)))
+		decrypted, err := reportKey.DecryptString(session.Report.ClusterName)
+		require.NoError(t, err)
+		assert.Equal(t, "custom-cluster", decrypted)
+	})
+
+	t.Run("leaves empty on non-cluster scan without cluster metadata", func(t *testing.T) {
+		dek, err := reportcrypto.GenerateDEK()
+		require.NoError(t, err)
+		reportKey := reportcrypto.UnboundReportKey(dek)
+
+		session := cautils.NewOPASessionObjMock()
+		session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.File
+
+		require.NoError(t, transformSession(session, NewMapping(), NewEncryptionTransformer(reportKey)))
+		assert.Empty(t, session.Report.ClusterName)
+	})
+}
+func TestTransformSession_ScanCoverageDoesNotExposeOriginalResourceIdentities(t *testing.T) {
+	pod := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "my-secret-pod",
+			"namespace": "my-secret-ns",
+		},
+	})
+
+	oldID := pod.GetID()
+
+	session := &cautils.OPASessionObj{
+		AllResources:         map[string]workloadinterface.IMetadata{oldID: pod},
+		ResourcesResult:      make(map[string]resourcesresults.Result),
+		ResourceSource:       make(map[string]reporthandling.Source),
+		ResourcesPrioritized: make(map[string]prioritization.PrioritizedResource),
+		ResourceAttackTracks: make(map[string][]v1alpha1.IAttackTrack),
+	}
+
+	session.ScanCoverage.PartialGVRPulls = []cautils.PartialGVRPull{
+		{
+			GVR:      "v1/pods",
+			Selector: "metadata.name=my-secret-pod,metadata.namespace=my-secret-ns",
+			Error:    "failed to collect my-secret-pod from namespace my-secret-ns",
+		},
+	}
+
+	session.ScanCoverage.FailedGVRPulls = []cautils.FailedGVRPull{
+		{
+			GVR:   "v1/pods",
+			Error: "unable to collect my-secret-pod from namespace my-secret-ns",
+		},
+	}
+
+	err := transformSession(session, NewMapping(), NewMappingTransformer())
+	require.NoError(t, err)
+
+	output, err := json.Marshal(session)
+	require.NoError(t, err)
+
+	assert.NotContains(t, string(output), "my-secret-pod")
+	assert.NotContains(t, string(output), "my-secret-ns")
 }

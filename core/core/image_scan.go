@@ -11,13 +11,13 @@ import (
 	"io"
 	"net"
 	"os"
-	pathpkg "path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/anchore/go-homedir"
 	stereoscopeimage "github.com/anchore/stereoscope/pkg/image"
@@ -30,9 +30,12 @@ import (
 	"github.com/sylabs/sif/v2/pkg/sif"
 
 	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 )
 
@@ -62,6 +65,41 @@ type VulnerabilitiesIgnorePolicy struct {
 	Targets         []Target `json:"targets"`
 	Vulnerabilities []string `json:"vulnerabilities"`
 	Severities      []string `json:"severities"`
+	ExpirationDate  string   `json:"expirationDate,omitempty"`
+}
+
+func (p *VulnerabilitiesIgnorePolicy) expiresAt() (time.Time, bool, error) {
+	value := strings.TrimSpace(p.ExpirationDate)
+	if value == "" {
+		return time.Time{}, false, nil
+	}
+	if t, err := time.Parse(time.RFC3339, value); err == nil {
+		return t, true, nil
+	}
+	day, err := time.Parse(time.DateOnly, value)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("expirationDate %q is neither an RFC 3339 timestamp (2026-12-31T18:00:00Z) nor a date (2026-12-31)", p.ExpirationDate)
+	}
+	return day.AddDate(0, 0, 1), true, nil
+}
+
+func imageExceptionPolicyName(policies []VulnerabilitiesIgnorePolicy, index int) string {
+	if name := policies[index].Metadata.Name; name != "" {
+		return name
+	}
+	return fmt.Sprintf("#%d", index)
+}
+
+func splitExpiredImageExceptions(policies []VulnerabilitiesIgnorePolicy, now time.Time) (active []VulnerabilitiesIgnorePolicy, expired []string) {
+	active = make([]VulnerabilitiesIgnorePolicy, 0, len(policies))
+	for i := range policies {
+		if expiry, ok, _ := policies[i].expiresAt(); ok && !expiry.After(now) {
+			expired = append(expired, imageExceptionPolicyName(policies, i))
+			continue
+		}
+		active = append(active, policies[i])
+	}
+	return active, expired
 }
 
 // maxImageExceptionsBytes is the maximum allowed size for image exception files (32 MiB),
@@ -74,7 +112,63 @@ var (
 	ErrImageExceptionsNotRegular = errors.New("image exceptions file is not a regular file")
 	// ErrImageExceptionsTooLarge is returned when an image exceptions file exceeds the maximum allowed size.
 	ErrImageExceptionsTooLarge = errors.New("image exceptions file exceeds maximum size limit")
+	// ErrImageInputNotRegular is returned when an image input, archive, or blob file is not a regular file.
+	ErrImageInputNotRegular = errors.New("image input file is not a regular file")
+	// ErrImageBlobTooLarge is returned when an image blob or archive entry exceeds the maximum allowed size.
+	ErrImageBlobTooLarge = errors.New("image blob exceeds maximum size limit")
 )
+
+// openLocalRegularFile opens path for reading and rejects anything but a regular file.
+// O_NONBLOCK keeps opening a FIFO from waiting for a writer, and descriptor validation
+// ensures named pipes, character/block devices, and directories are rejected promptly.
+// Path is passed directly to preserve symlink traversal semantics.
+func openLocalRegularFile(path string) (*os.File, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, os.ErrNotExist
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		_ = file.Close()
+		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrImageInputNotRegular)
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, fmt.Errorf("%w: %q", ErrImageInputNotRegular, path)
+	}
+	return file, nil
+}
+
+// readBoundedBlob reads at most filesizelimit.GetMaxFileSize() bytes from blobPath.
+func readBoundedBlob(blobPath string) ([]byte, error) {
+	f, err := openLocalRegularFile(blobPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	limit := filesizelimit.GetMaxFileSize()
+	info, err := f.Stat()
+	if err == nil && info.Size() > limit {
+		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrImageBlobTooLarge, blobPath, limit)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrImageBlobTooLarge, blobPath, limit)
+	}
+	return data, nil
+}
 
 // openImageExceptionsFile opens path for reading and rejects anything but a regular file.
 // O_NONBLOCK keeps opening a FIFO from waiting for a writer, and the check is
@@ -128,6 +222,10 @@ func readImageExceptionsFile(path string) ([]byte, error) {
 }
 
 // Loads exception policies from exceptions json object.
+//
+// Unknown JSON fields are rejected so that typos in key names (e.g.
+// "image_name" instead of "imageName") surface as errors instead of
+// silently widening an exception to match every image.
 func GetImageExceptionsFromFile(filePath string) ([]VulnerabilitiesIgnorePolicy, error) {
 	// Read the JSON file
 	jsonFile, err := readImageExceptionsFile(filePath)
@@ -135,14 +233,34 @@ func GetImageExceptionsFromFile(filePath string) ([]VulnerabilitiesIgnorePolicy,
 		return nil, fmt.Errorf("error reading exceptions file: %w", err)
 	}
 
-	// Unmarshal the JSON data into an array of VulnerabilitiesIgnorePolicy
-	var policies []VulnerabilitiesIgnorePolicy
-	err = json.Unmarshal(jsonFile, &policies)
+	// A byte order mark is not part of the JSON text, and the decoder would
+	// reject the whole file at the first byte. Windows editors and PowerShell's
+	// Out-File -Encoding utf8 write a UTF-8 one; Windows PowerShell 5.1's ">"
+	// and Out-File write UTF-16LE with one.
+	jsonFile, err = textencoding.DecodeBOM(jsonFile)
 	if err != nil {
+		return nil, fmt.Errorf("error decoding exceptions file: %w", err)
+	}
+
+	// Decode with DisallowUnknownFields so misspelled keys are caught
+	// instead of silently falling through to zero-value (empty) patterns,
+	// which the regex matcher treats as "match everything".
+	var policies []VulnerabilitiesIgnorePolicy
+	dec := json.NewDecoder(bytes.NewReader(jsonFile))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&policies); err != nil {
 		return nil, fmt.Errorf("error unmarshaling exceptions file: %w", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("error unmarshaling exceptions file: unexpected data after JSON array")
 	}
 	if err := validateImageExceptionTargetRegexes(policies); err != nil {
 		return nil, fmt.Errorf("error validating exceptions file: %w", err)
+	}
+	for i := range policies {
+		if _, _, err := policies[i].expiresAt(); err != nil {
+			return nil, fmt.Errorf("error validating exceptions file: image exception policy %q: %w", imageExceptionPolicyName(policies, i), err)
+		}
 	}
 
 	return policies, nil
@@ -150,10 +268,7 @@ func GetImageExceptionsFromFile(filePath string) ([]VulnerabilitiesIgnorePolicy,
 
 func validateImageExceptionTargetRegexes(policies []VulnerabilitiesIgnorePolicy) error {
 	for policyIndex := range policies {
-		policyName := policies[policyIndex].Metadata.Name
-		if policyName == "" {
-			policyName = fmt.Sprintf("#%d", policyIndex)
-		}
+		policyName := imageExceptionPolicyName(policies, policyIndex)
 		for targetIndex := range policies[policyIndex].Targets {
 			attributes := policies[policyIndex].Targets[targetIndex].Attributes
 			fields := []struct {
@@ -186,12 +301,12 @@ func isRawSBOMInput(trimmed string) bool {
 	if err != nil {
 		return false
 	}
-	f, err := os.Open(expandedPath)
+	f, err := openLocalRegularFile(expandedPath)
 	if err != nil {
 		return false
 	}
 	defer func() { _ = f.Close() }()
-	mType, err := mimetype.DetectReader(f)
+	mType, err := mimetype.DetectReader(io.LimitReader(f, filesizelimit.GetMaxFileSize()))
 	if err != nil {
 		return false
 	}
@@ -297,6 +412,9 @@ func isImageRemainderLocal(rest string) bool {
 	if info.IsDir() {
 		return isOCILayoutDir(rest)
 	}
+	if !info.Mode().IsRegular() {
+		return false
+	}
 	return isTarballFile(rest) || isSIFFile(rest) || isOCILayoutTarball(rest)
 }
 
@@ -338,7 +456,7 @@ func isOCILayoutDir(path string) bool {
 	if err := json.Unmarshal(raw, &desc); err != nil {
 		return false
 	}
-	configBody, err := os.ReadFile(filepath.Join(path, "blobs", digestPath(desc.Config.Digest)))
+	configBody, err := readBoundedBlob(filepath.Join(path, "blobs", digestPath(desc.Config.Digest)))
 	if err != nil {
 		return false
 	}
@@ -347,7 +465,7 @@ func isOCILayoutDir(path string) bool {
 		return false
 	}
 	for _, layer := range desc.Layers {
-		f, err := os.Open(filepath.Join(path, "blobs", digestPath(layer.Digest)))
+		f, err := openLocalRegularFile(filepath.Join(path, "blobs", digestPath(layer.Digest)))
 		if err != nil {
 			return false
 		}
@@ -541,22 +659,17 @@ func overlayNoTruncate(cur, body []byte) []byte {
 // plain-tar stream — duplicates overlaid with the extractor's no-truncate
 // semantics, so the first entry never wins by position. ok is false when the
 // stream is not a readable tar, an entry would escape the extraction root
-// (the provider hard-fails the whole extraction on those), a regular file
-// lands where no directory was materialized (the extractor opens regular
-// entries without creating parents, so the whole extraction fails), or no
+// (the provider hard-fails the whole extraction on those), or no
 // index.json is present. The index entry is bounded by the archive itself
 // and the provider reads the extracted index.json whole, so no size cap
 // applies here either.
 func walkTarEntries(path string) (indexBody []byte, ok bool) {
-	f, err := os.Open(path)
+	f, err := openLocalRegularFile(path)
 	if err != nil {
 		return nil, false
 	}
 	defer func() { _ = f.Close() }()
-	// Materialized directories in walk order, starting at the extraction
-	// root: the provider creates exactly the listed directories (parents
-	// included, at that point in the stream) and nothing else.
-	dirs := map[string]bool{".": true}
+	limit := filesizelimit.GetMaxFileSize()
 	tr := tar.NewReader(f)
 	for {
 		hdr, err := tr.Next()
@@ -571,35 +684,20 @@ func walkTarEntries(path string) (indexBody []byte, ok bool) {
 			return nil, false
 		}
 		switch hdr.Typeflag {
-		case tar.TypeDir:
-			// MkdirAll: the directory and every ancestor below the root
-			// exist from here on.
-			for dir := rel; ; {
-				dirs[dir] = true
-				parent := pathpkg.Dir(dir)
-				if parent == "." || parent == dir {
-					break
-				}
-				dir = parent
-			}
-			continue
 		case tar.TypeReg:
-			// Only regular files are materialized by the provider's
-			// extraction switch (links are skipped, other types dropped),
-			// and only when their immediate parent was materialized:
-			// OpenFile creates no parents, so a parentless member fails
-			// the whole extraction.
-			if !dirs[pathpkg.Dir(rel)] {
-				return nil, false
-			}
+			// The provider creates parent directories for regular files,
+			// so explicit directory headers are optional.
 		default:
 			continue
 		}
 		if rel != "index.json" {
 			continue
 		}
-		body, err := io.ReadAll(tr)
-		if err != nil {
+		if hdr.Size > limit {
+			return nil, false
+		}
+		body, err := io.ReadAll(io.LimitReader(tr, limit+1))
+		if err != nil || int64(len(body)) > limit {
 			return nil, false
 		}
 		indexBody = overlayNoTruncate(indexBody, body)
@@ -616,10 +714,14 @@ func walkTarEntries(path string) (indexBody []byte, ok bool) {
 func overlayTarEntryBody(path, rel string) ([]byte, error) {
 	var final []byte
 	found := false
+	limit := filesizelimit.GetMaxFileSize()
 	err := streamTarEntryBodies(path, rel, func(body io.Reader) error {
-		chunk, err := io.ReadAll(body)
+		chunk, err := io.ReadAll(io.LimitReader(body, limit+1))
 		if err != nil {
 			return err
+		}
+		if int64(len(chunk)) > limit {
+			return fmt.Errorf("%w: entry %q exceeds the %d byte limit", ErrImageBlobTooLarge, rel, limit)
 		}
 		final = overlayNoTruncate(final, chunk)
 		found = true
@@ -679,7 +781,7 @@ func validateTarLayer(path, rel string) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.Open(tmpName)
+	f, err := openLocalRegularFile(tmpName)
 	if err != nil {
 		return err
 	}
@@ -691,7 +793,7 @@ func validateTarLayer(path, rel string) error {
 // occurrence of rel in order, mirroring the same cleaning and rejection
 // walkTarEntries applies. Bodies stream bounded by their entries.
 func streamTarEntryBodies(path, rel string, fn func(io.Reader) error) error {
-	f, err := os.Open(path)
+	f, err := openLocalRegularFile(path)
 	if err != nil {
 		return err
 	}
@@ -957,9 +1059,9 @@ func matchPolicies(policies []VulnerabilitiesIgnorePolicy, attrs Attributes) ([]
 				// sources do not share a single casing convention: CVE IDs
 				// are uppercase, while GHSA IDs keep a lowercase suffix
 				// (e.g. "GHSA-jc7w-c686-c4v9"). Emit the trimmed original
-				// casing plus the uppercased and lowercased forms so users
-				// can list the ID in any casing without the filter silently
-				// missing the match (kubescape issue #1870).
+				// casing, uppercase and lowercase variants, and the canonical
+				// GHSA form so users can list IDs in any casing without the
+				// filter silently missing a match (kubescape issues #1870, #5796).
 				vulnerability = strings.TrimSpace(vulnerability)
 				if vulnerability == "" {
 					continue
@@ -972,6 +1074,12 @@ func matchPolicies(policies []VulnerabilitiesIgnorePolicy, attrs Attributes) ([]
 				vulnerabilityLowercase := strings.ToLower(vulnerability)
 				if vulnerabilityLowercase != vulnerability && vulnerabilityLowercase != vulnerabilityUppercase {
 					uniqueVulns[vulnerabilityLowercase] = append(uniqueVulns[vulnerabilityLowercase], vulnerability)
+				}
+				// Neither all-upper nor all-lower casing yields the canonical
+				// mixed-case GHSA form, so an ID written entirely in one case
+				// would otherwise never match (kubescape issue #5796).
+				if canonical, ok := canonicalGHSAID(vulnerability); ok && canonical != vulnerability {
+					uniqueVulns[canonical] = append(uniqueVulns[canonical], vulnerability)
 				}
 			}
 			for _, severity := range policy.Severities {
@@ -989,6 +1097,18 @@ func matchPolicies(policies []VulnerabilitiesIgnorePolicy, attrs Attributes) ([]
 		uniqueSeversList = append(uniqueSeversList, sever)
 	}
 	return uniqueVulnsList, uniqueSeversList
+}
+
+// canonicalGHSAID returns the canonical GitHub Security Advisory form of id
+// (uppercase "GHSA-" prefix, lowercase suffix, e.g. "GHSA-jc7w-c686-c4v9")
+// when id carries a GHSA prefix in any casing. It reports false for every
+// other identifier so non-GHSA IDs are left untouched.
+func canonicalGHSAID(id string) (string, bool) {
+	const prefix = "GHSA-"
+	if len(id) <= len(prefix) || !strings.EqualFold(id[:len(prefix)], prefix) {
+		return "", false
+	}
+	return prefix + strings.ToLower(id[len(prefix):]), true
 }
 
 func isNonRegistryForExceptions(img string, stat func(string) bool) bool {
@@ -1214,6 +1334,9 @@ func scanImageForPlatform(
 	vulnExceptions, sevExceptions []string,
 	platform string,
 ) (*cautils.ImageScanData, error) {
+	if err := validateLocalImageInput(img); err != nil {
+		return nil, err
+	}
 	if platform == "" {
 		return svc.Scan(ctx, img, creds, vulnExceptions, sevExceptions)
 	}
@@ -1236,6 +1359,9 @@ func scanWithRegistryMapping(
 	vulnExceptions, sevExceptions []string,
 	platform string,
 ) (*cautils.ImageScanData, error) {
+	if err := validateLocalImageInput(img); err != nil {
+		return nil, err
+	}
 	if len(credsList) == 0 {
 		credsList = []imagescan.RegistryCredentials{{}}
 	}
@@ -1286,10 +1412,175 @@ func (ks *Kubescape) ScanImage(imgScanInfo *ksmetav1.ImageScanInfo, scanInfo *ca
 	return ks.ScanImageContext(ks.Context(), imgScanInfo, scanInfo)
 }
 
-// ScanImageContext scans every image in imgScanInfo.Images bound to the given
-// ctx for its complete execution, rather than re-reading ks.Context() at each
+// onBeforeImageScanServiceInit is an internal test hook invoked right before image scanner service initialization.
+var onBeforeImageScanServiceInit func()
+
+// onBeforeImageScanJobs is an internal test hook invoked right before image scan jobs begin.
+var onBeforeImageScanJobs func()
+
+// isUnambiguousLocalPath reports whether a path is unambiguously a local filesystem path
+// (absolute, dot-relative, parent-relative, or home-relative) which can never be a valid
+// registry reference format.
+func isUnambiguousLocalPath(p string) bool {
+	if filepath.IsAbs(p) || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "\\") {
+		return true
+	}
+	if strings.HasPrefix(p, "./") || strings.HasPrefix(p, ".\\") ||
+		strings.HasPrefix(p, "../") || strings.HasPrefix(p, "..\\") {
+		return true
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") || p == "~" {
+		return true
+	}
+	return false
+}
+
+// resolveLocalImageTarget checks if an image target specifies a local file or directory
+// via a supported local selector (docker-archive:, oci-archive:, oci-dir:, dir:, file:,
+// local-file:, local-directory:, singularity:, snap:, sbom:, purl:), an unambiguous local
+// filesystem path, or an existing file/directory on disk.
+// It returns the underlying filesystem path and true if it identifies a local target.
+// Registry references (including those with tags or repository names ending in .tar, .tgz,
+// .tar.gz, or .sif, or explicit registry selectors like registry: or docker:) return "", false.
+func resolveLocalImageTarget(image string) (string, bool) {
+	trimmed := strings.TrimSpace(image)
+	if trimmed == "" {
+		return "", false
+	}
+
+	// Raw SBOM content (an existing text/plain SBOM file) decodes as a local source.
+	if isRawSBOMInput(trimmed) {
+		expanded, err := homedir.Expand(trimmed)
+		if err == nil {
+			return expanded, true
+		}
+		return trimmed, true
+	}
+
+	// Explicit registry selectors (docker:, podman:, containerd:, oci-registry:, oci-model:,
+	// registry:, daemon:, pull:) always denote registry/daemon sources, never local files.
+	if _, _, ok := stripRegistrySelectorScheme(trimmed); ok {
+		return "", false
+	}
+
+	// Syft's generic "image:" prefix: peel once, then evaluate remainder.
+	if rest, _ := peelGenericImageSelector(trimmed); rest != "" {
+		trimmed = rest
+		if _, _, ok := stripRegistrySelectorScheme(trimmed); ok {
+			return "", false
+		}
+	}
+
+	// Explicit local scheme (docker-archive:, oci-archive:, oci-dir:, dir:, file:, sbom:, etc.)
+	// always indicates an intended local file or directory.
+	if scheme := detectScheme(trimmed); scheme != "" {
+		rawPath := strings.TrimSpace(strings.TrimPrefix(trimmed, scheme+":"))
+		if expanded, err := homedir.Expand(rawPath); err == nil {
+			return expanded, true
+		}
+		return rawPath, true
+	}
+
+	// If the exact path exists on disk, it is a local target.
+	// (Raw input matching an existing path beats registry interpretation).
+	if expanded, err := homedir.Expand(trimmed); err == nil {
+		if _, err := os.Stat(expanded); err == nil {
+			return expanded, true
+		}
+	}
+
+	// If the input does not exist on disk, check whether it is an unambiguous local filesystem path
+	// (starts with '/', './', '../', '~', or Windows drive/backslash).
+	// Unambiguous paths cannot be registry references.
+	if isUnambiguousLocalPath(trimmed) {
+		expanded, err := homedir.Expand(trimmed)
+		if err == nil {
+			return expanded, true
+		}
+		return trimmed, true
+	}
+
+	// Suffix-only references that do not exist on disk:
+	// A reference such as "registry.example/team/app:release.tar" or "nginx:release.tar"
+	// parses as a valid normalized registry reference and must not be classified as a local archive.
+	if _, err := reference.ParseNormalizedNamed(trimmed); err == nil {
+		return "", false
+	}
+
+	lower := strings.ToLower(trimmed)
+	if strings.HasSuffix(lower, ".tar") || strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz") || strings.HasSuffix(lower, ".sif") {
+		if expanded, err := homedir.Expand(trimmed); err == nil {
+			return expanded, true
+		}
+		return trimmed, true
+	}
+
+	return "", false
+}
+
+// validateLocalImageInput verifies that local image inputs (archives, directories, SBOMs,
+// or local files) exist and are regular files (or valid directories for directory schemes).
+// Non-blocking regular-file checks reject special files (FIFOs, devices) without imposing
+// a whole-file size limit on streaming image archives.
+// Returns nil for registry image references.
+func validateLocalImageInput(image string) error {
+	trimmed := strings.TrimSpace(image)
+	if trimmed == "" {
+		return fmt.Errorf("image name cannot be empty")
+	}
+
+	localPath, isLocal := resolveLocalImageTarget(trimmed)
+	if !isLocal || localPath == "" {
+		return nil
+	}
+
+	if rest, _ := peelGenericImageSelector(trimmed); rest != "" {
+		trimmed = rest
+	}
+
+	scheme := strings.ToLower(detectScheme(trimmed))
+	isDirScheme := scheme == "dir" || scheme == "oci-dir" || scheme == "local-directory"
+
+	expanded, err := homedir.Expand(localPath)
+	if err == nil {
+		localPath = expanded
+	}
+
+	if isDirScheme {
+		info, err := os.Stat(localPath)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%q is not a directory: %w", localPath, ErrImageInputNotRegular)
+		}
+		if scheme == "oci-dir" {
+			if !isOCILayoutDir(localPath) {
+				return fmt.Errorf("invalid OCI layout directory: %q", localPath)
+			}
+		}
+		return nil
+	}
+
+	f, err := openLocalRegularFile(localPath)
+	if err != nil {
+		// If an existing directory was passed without an explicit directory scheme, accept valid directories
+		if info, statErr := os.Stat(localPath); statErr == nil && info.IsDir() {
+			return nil
+		}
+		return err
+	}
+	_ = f.Close()
+
+	return nil
+}
+
+// ScanImageContext scans every image in imgScanInfo.Images using the given ctx
+// for scan jobs and output setup, rather than re-reading ks.Context() at each
 // stage as ScanImage's predecessor did (matching Kubescape.Scan's own
-// ScanContext migration, #3237). Callers that need a deadline or cancellation
+// ScanContext migration, #3237). Scanner initialization, including vulnerability
+// database loading, is not bound to ctx and may continue after cancellation.
+// Callers that need a deadline or cancellation
 // should derive ctx themselves and pass it in directly, instead of calling
 // ks.SetContext beforehand: mutating the shared *Kubescape's context is not
 // safe if the instance is reused or another operation could run
@@ -1303,9 +1594,36 @@ func (ks *Kubescape) ScanImage(imgScanInfo *ksmetav1.ImageScanInfo, scanInfo *ca
 // scan, the report covers succeeded images, and the returned error keeps the
 // exit code non-zero. Thresholds are evaluated over succeeded scans only.
 func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1.ImageScanInfo, scanInfo *cautils.ScanInfo) (bool, error) {
+	if imgScanInfo == nil {
+		return false, errors.New("uninitialized image scan parameters")
+	}
+	if scanInfo == nil {
+		return false, errors.New("uninitialized scan parameters")
+	}
+
 	images := imgScanInfo.Images
 	if len(images) == 0 {
 		return false, fmt.Errorf("no image provided to scan")
+	}
+
+	scanInfo.SetScanType(cautils.ScanTypeImage)
+
+	// Ensure scanInfo knows about every image target and underlying local file for output safety checks,
+	// while preserving any existing input patterns.
+	for _, img := range imgScanInfo.Images {
+		if !slices.Contains(scanInfo.InputPatterns, img) {
+			scanInfo.InputPatterns = append(scanInfo.InputPatterns, img)
+		}
+		if localPath, isLocal := resolveLocalImageTarget(img); isLocal && localPath != "" {
+			if !slices.Contains(scanInfo.InputPatterns, localPath) {
+				scanInfo.InputPatterns = append(scanInfo.InputPatterns, localPath)
+			}
+		}
+	}
+
+	// Validate output printer configuration and destination safety upfront before pulls and scans start.
+	if err := ValidateOutputPrinters(scanInfo); err != nil {
+		return false, err
 	}
 
 	logger.L().Start(imageScanStartMessage(images))
@@ -1317,6 +1635,11 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 		if err != nil {
 			logger.L().StopError(fmt.Sprintf("Failed to load exceptions from file: %s", imgScanInfo.Exceptions))
 			return false, err
+		}
+		var expired []string
+		exceptionPolicies, expired = splitExpiredImageExceptions(exceptionPolicies, time.Now())
+		for _, name := range expired {
+			logger.L().Warning("image exception policy has expired; its vulnerabilities are reported again", helpers.String("policy", name), helpers.String("exceptions", imgScanInfo.Exceptions))
 		}
 	}
 
@@ -1355,11 +1678,43 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 		}
 	}
 
+	// Fail fast before scanner initialization and Grype DB download when every
+	// image fails local input validation (e.g. non-regular FIFO, oversized archive, or missing local file).
+	if len(images) > 0 {
+		allLocalInputErr := true
+		var firstLocalErr error
+		for _, image := range images {
+			if err := validateLocalImageInput(image); err != nil {
+				if firstLocalErr == nil {
+					firstLocalErr = err
+				}
+			} else {
+				allLocalInputErr = false
+				break
+			}
+		}
+		if allLocalInputErr && firstLocalErr != nil {
+			errs := make([]error, 0, len(images))
+			for _, image := range images {
+				errs = append(errs, fmt.Errorf("failed to scan image %s: %w", image, validateLocalImageInput(image)))
+			}
+			err := errors.Join(errs...)
+			logger.L().StopError(err.Error())
+			if len(images) == 1 {
+				return false, fmt.Errorf("failed to scan image %s: %w", images[0], firstLocalErr)
+			}
+			return false, err
+		}
+	}
+
 	failOnStale, maxDBAge := imagescan.ResolveDBAgeGate(scanInfo.FailOnStaleDB, scanInfo.FailOnStaleDBSet, scanInfo.MaxDBAge, scanInfo.MaxDBAgeSet)
 	distCfg, installCfg, shouldUpdate, err := imagescan.NewDefaultDBConfig(scanInfo.ListingURL, scanInfo.SkipDBUpdate, failOnStale)
 	if err != nil {
-		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", scanInfo.ListingURL, err))
+		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", imagescan.RedactDBURLCredentials(scanInfo.ListingURL), err))
 		return false, err
+	}
+	if onBeforeImageScanServiceInit != nil {
+		onBeforeImageScanServiceInit()
 	}
 	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, imgScanInfo.UseDefaultMatchers, nil, shouldUpdate)
 	if err != nil {
@@ -1375,6 +1730,9 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	jobs := buildImageScanJobs(imgScanInfo, scanInfo, exceptionPolicies)
 
 	resultsHandler := resultshandling.NewResultsHandler(nil, nil, nil)
+	if onBeforeImageScanJobs != nil {
+		onBeforeImageScanJobs()
+	}
 	scanErr := scanImageJobs(ctx, svc, scanInfo.ImageScanConcurrency, jobs, resultsHandler)
 	scanErr = unwrapSingleImageError(scanErr)
 	if len(resultsHandler.ImageScanData) == 0 {
@@ -1382,13 +1740,6 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 		return false, scanErr
 	}
 	logger.L().StopSuccess(imageScanSuccessMessage(images, resultsHandler.ImageScanData))
-
-	scanInfo.SetScanType(cautils.ScanTypeImage)
-
-	// Ensure scanInfo knows about the image targets for output safety checks
-	if len(scanInfo.InputPatterns) == 0 && len(imgScanInfo.Images) > 0 {
-		scanInfo.InputPatterns = slices.Clone(imgScanInfo.Images)
-	}
 
 	// Printers open their output files on construction, so they are built only
 	// once at least one image has produced results.
@@ -1413,7 +1764,10 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	riskGates := imagescan.RiskGates{FailOnKEV: scanInfo.FailOnKEV, EPSSThreshold: scanInfo.EPSSThreshold}
 	riskErr := imagescan.CheckRiskGates(riskGates, resultsHandler.ImageScanData, scanInfo.OnlyFixable)
 
-	return exceedsSeverityThreshold, errors.Join(scanErr, staleDBErr, riskErr, resultsHandler.HandleResults(ctx, scanInfo))
+	handleErr := resultsHandler.HandleResults(ctx, scanInfo)
+	baselineErr := enforceImageBaseline(resultsHandler, scanInfo, scanErr == nil, os.Stderr)
+
+	return exceedsSeverityThreshold, errors.Join(scanErr, staleDBErr, riskErr, handleErr, baselineErr)
 }
 
 // buildImageScanJobs converts imgScanInfo.Images into per-image scan jobs.
@@ -1444,6 +1798,10 @@ func buildImageScanJobs(imgScanInfo *ksmetav1.ImageScanInfo, scanInfo *cautils.S
 				exceptionErr = fmt.Errorf("%w (exceptions from %q)", exceptionErr, imgScanInfo.Exceptions)
 			}
 		}
+		var inputErr error
+		if err := validateLocalImageInput(image); err != nil {
+			inputErr = err
+		}
 		jobs = append(jobs, ImageScanJob{
 			Image:                   image,
 			Platform:                imgScanInfo.Platform,
@@ -1451,6 +1809,7 @@ func buildImageScanJobs(imgScanInfo *ksmetav1.ImageScanInfo, scanInfo *cautils.S
 			VulnerabilityExceptions: vulnerabilityExceptions,
 			SeverityExceptions:      severityExceptions,
 			RegistryMapping:         scanInfo.RegistryMapping,
+			InputErr:                inputErr,
 			ExceptionErr:            exceptionErr,
 		})
 	}
@@ -1628,6 +1987,18 @@ func (a *ScanErrorAggregator) SingleError() (CategorizedScanError, bool) {
 	return a.Errors[0], true
 }
 
+// Unwrap returns the underlying slice of collected errors, enabling
+// standard errors.Is and errors.As traversal across aggregated scan failures.
+func (a *ScanErrorAggregator) Unwrap() []error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	errs := make([]error, 0, len(a.Errors))
+	for _, e := range a.Errors {
+		errs = append(errs, e.Err)
+	}
+	return errs
+}
+
 // HasErrors indicates whether any scan errors occurred.
 func (a *ScanErrorAggregator) HasErrors() bool {
 	a.mu.Lock()
@@ -1666,6 +2037,9 @@ type ImageScanJob struct {
 	VulnerabilityExceptions []string
 	SeverityExceptions      []string
 	RegistryMapping         map[string]string
+	// InputErr carries a local input validation error (non-regular file,
+	// oversized archive, etc.). Workers surface it without scanner dispatch.
+	InputErr error
 	// ExceptionErr carries a per-image exception-resolution failure (e.g.
 	// exceptions requested for a non-registry input). Workers surface it as
 	// the job result without invoking the scanner.
@@ -1747,6 +2121,21 @@ func (o *ImageScanOrchestrator) ScanImages(ctx context.Context, jobs []ImageScan
 						Image:    job.Image,
 						Platform: job.Platform,
 						Error:    formatExceptionUnsupportedError(job.ExceptionErr),
+					}
+					continue
+				}
+				inputErr := job.InputErr
+				if inputErr == nil {
+					inputErr = validateLocalImageInput(job.Image)
+				}
+				if inputErr != nil {
+					if o.errorAggregator != nil {
+						o.errorAggregator.Add(target, inputErr)
+					}
+					resultChan <- ImageScanResult{
+						Image:    job.Image,
+						Platform: job.Platform,
+						Error:    inputErr,
 					}
 					continue
 				}

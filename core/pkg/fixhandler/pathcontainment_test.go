@@ -230,6 +230,19 @@ func TestNewFixHandler_BasePathFlag_InvalidBasePathErrors(t *testing.T) {
 	assert.ErrorContains(t, err, "invalid --base-path")
 }
 
+func TestNewFixHandler_BasePathFlag_WhitespaceBasePathErrors(t *testing.T) {
+	reportDir := t.TempDir()
+	scannedDir := t.TempDir()
+	reportFile := buildDirectoryReport(t, reportDir, scannedDir)
+
+	for _, blank := range []string{"   ", "\t", "\n"} {
+		h, err := NewFixHandler(&metav1.FixInfo{ReportFile: reportFile, BasePath: blank})
+		require.Error(t, err)
+		assert.Nil(t, h)
+		assert.EqualError(t, err, "--base-path needs a directory path")
+	}
+}
+
 // TestPrepareResourcesToFix_SymlinkEscapeIsSkipped reproduces the second
 // review bypass: a symlink inside the scanned directory pointing outside it.
 // Before the isPathContained fix, this was accepted as "contained" (lexical
@@ -268,4 +281,119 @@ func TestPrepareResourcesToFix_SymlinkEscapeIsSkipped(t *testing.T) {
 	unchanged, err := os.ReadFile(victim)
 	require.NoError(t, err)
 	assert.Equal(t, victimContent, string(unchanged), "file outside the scanned directory must not be modified")
+}
+
+func TestGetFileStringWithRootRejectsPathReplacement(t *testing.T) {
+	skipOnWindowsSymlink(t)
+	workspace := t.TempDir()
+	manifests := filepath.Join(workspace, "manifests")
+	require.NoError(t, os.Mkdir(manifests, 0o700))
+	manifest := filepath.Join(manifests, "deploy.yaml")
+	require.NoError(t, os.WriteFile(manifest, []byte("inside"), 0o600))
+
+	root, err := os.OpenRoot(workspace)
+	require.NoError(t, err)
+	defer root.Close()
+	h := &FixHandler{sourceRoot: root}
+
+	outside := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "deploy.yaml"), []byte("outside-secret"), 0o600))
+	require.NoError(t, os.Rename(manifests, filepath.Join(workspace, "manifests-original")))
+	require.NoError(t, os.Symlink(outside, manifests))
+
+	_, err = h.GetFileString(manifest)
+	require.Error(t, err, "the rooted fixer read must reject an outside symlink installed after path validation")
+}
+
+func TestGetFileStringWithRelativeRootName(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	require.NoError(t, os.Mkdir(workspace, 0o700))
+	manifest := filepath.Join(workspace, "deploy.yaml")
+	require.NoError(t, os.WriteFile(manifest, []byte("inside"), 0o600))
+
+	t.Chdir(base)
+	root, err := os.OpenRoot("workspace")
+	require.NoError(t, err)
+	defer root.Close()
+	h := &FixHandler{sourceRoot: root}
+
+	content, err := h.GetFileString(manifest)
+	require.NoError(t, err)
+	assert.Equal(t, "inside", content)
+}
+
+func TestGetFileStringWithSymlinkedRoot(t *testing.T) {
+	skipOnWindowsSymlink(t)
+
+	base := t.TempDir()
+	workspace := filepath.Join(base, "real-workspace")
+	require.NoError(t, os.Mkdir(workspace, 0o700))
+	manifest := filepath.Join(workspace, "deploy.yaml")
+	require.NoError(t, os.WriteFile(manifest, []byte("inside"), 0o600))
+
+	symlinkRoot := filepath.Join(base, "symlink-workspace")
+	require.NoError(t, os.Symlink(workspace, symlinkRoot))
+
+	outside := t.TempDir()
+	outsideManifest := filepath.Join(outside, "victim.yaml")
+	require.NoError(t, os.WriteFile(outsideManifest, []byte("outside"), 0o600))
+
+	symlinkToOutside := filepath.Join(workspace, "symlink-outside.yaml")
+	require.NoError(t, os.Symlink(outsideManifest, symlinkToOutside))
+
+	t.Run("absolute symlink root", func(t *testing.T) {
+		root, err := os.OpenRoot(symlinkRoot)
+		require.NoError(t, err)
+		defer root.Close()
+		h := &FixHandler{sourceRoot: root}
+
+		// In-root manifest is readable via real path
+		content, err := h.GetFileString(manifest)
+		require.NoError(t, err)
+		assert.Equal(t, "inside", content)
+
+		// In-root manifest is readable via symlink path
+		contentSymlink, err := h.GetFileString(filepath.Join(symlinkRoot, "deploy.yaml"))
+		require.NoError(t, err)
+		assert.Equal(t, "inside", contentSymlink)
+
+		// Access outside root is rejected
+		_, err = h.GetFileString(outsideManifest)
+		require.Error(t, err, "accessing a path outside the opened root must be rejected")
+		assert.Contains(t, err.Error(), "outside the opened source root")
+
+		// In-root symlink pointing outside is rejected
+		_, err = h.GetFileString(symlinkToOutside)
+		require.Error(t, err, "symlink pointing outside the root must be rejected")
+		assert.Contains(t, err.Error(), "outside the opened source root")
+	})
+
+	t.Run("relative symlink root", func(t *testing.T) {
+		t.Chdir(base)
+		root, err := os.OpenRoot("symlink-workspace")
+		require.NoError(t, err)
+		defer root.Close()
+		h := &FixHandler{sourceRoot: root}
+
+		// In-root manifest is readable via real path
+		content, err := h.GetFileString(manifest)
+		require.NoError(t, err)
+		assert.Equal(t, "inside", content)
+
+		// In-root manifest is readable via relative symlink path
+		contentSymlink, err := h.GetFileString(filepath.Join("symlink-workspace", "deploy.yaml"))
+		require.NoError(t, err)
+		assert.Equal(t, "inside", contentSymlink)
+
+		// Access outside root is rejected
+		_, err = h.GetFileString(outsideManifest)
+		require.Error(t, err, "accessing a path outside the opened root must be rejected")
+		assert.Contains(t, err.Error(), "outside the opened source root")
+
+		// In-root symlink pointing outside is rejected
+		_, err = h.GetFileString(symlinkToOutside)
+		require.Error(t, err, "symlink pointing outside the root must be rejected")
+		assert.Contains(t, err.Error(), "outside the opened source root")
+	})
 }

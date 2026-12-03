@@ -71,6 +71,11 @@ grep ruleLanguage C-0016.json         # confirm the edit took
 kubescape scan control C-0016 --use-from C-0016.json
 ```
 
+The downloaded rule still holds its Rego. A CEL rule whose `rule` text is Rego
+(its first statement is a `package` clause) runs the bundled policy for its
+control, the same as an empty `rule`. Any other non-empty text is read as an
+inline `ValidatingAdmissionPolicy`, as `--custom-rules` does.
+
 The `grep` is worth doing. A Rego run of the same control prints an identical
 results table, so a scan that skipped the edit looks exactly like a scan that
 used it.
@@ -261,9 +266,9 @@ The distinction that governs it: a `matchConstraints` knob whose input the scann
 object carries is evaluated; one whose input the scan cannot guarantee to have is
 refused.
 
-Refusal is not free. A load failure makes the whole control error, which marks
-every resource skipped for that control across the scan. So the refusal set is kept
-as small as correctness allows.
+Refusal is not free. A load failure makes the whole control error, so the control
+is reported as not evaluated, with the error as the reason, and the rest of the scan
+carries on. So the refusal set is kept as small as correctness allows.
 
 ## The equivalence guarantee
 
@@ -292,6 +297,14 @@ Several pieces hold this up:
   same rules using the field types from the client-go scheme. Custom resources are
   left as written, since their schema may declare a field nullable, and so are
   fields the Go type does not declare
+- file scans read manifests like kubectl. The loader parses YAML 1.2 (yaml.v3),
+  where a bare `yes`, `no`, `on` or `off` is a string, while kubectl reads YAML 1.1
+  and takes them as booleans. A document that fails the scheme check is parsed a
+  second time with `sigs.k8s.io/yaml` (kubectl's reading) and checked again. If
+  that reading is valid, it is the one scanned, so `privileged: yes` is a
+  privileged container. Documents that already pass the first time are never
+  re-read, and one that is still invalid after the second reading is scanned as
+  before and reported as a skipped manifest
 
 An expression that errors, or returns a non-boolean, sets an error on the result
 rather than passing. An unknown verdict is never reported as a pass.

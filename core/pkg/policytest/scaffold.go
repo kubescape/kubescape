@@ -27,6 +27,7 @@ var ruleNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 
 // ScaffoldOptions configures the rule directory Scaffold writes.
 type ScaffoldOptions struct {
+	Language    string
 	Kind        string
 	Description string
 	Remediation string
@@ -106,7 +107,7 @@ func SupportedKinds() []string {
 	return kinds
 }
 
-// Scaffold writes a rule directory at dir holding raw.rego, rule.metadata.json
+// Scaffold writes a Rego or CEL rule directory at dir
 // and two test cases, then records each case's evaluator output in its
 // expected.json so the rule passes RunRule as generated. A case that cannot be
 // evaluated - one already in the directory with a malformed input, say - does
@@ -118,15 +119,45 @@ func Scaffold(ctx context.Context, dir string, opts ScaffoldOptions) ([]string, 
 		return nil, fmt.Errorf("rule name %q must be lowercase alphanumeric characters or '-', and start and end with an alphanumeric character", name)
 	}
 
-	kind := opts.Kind
+	language := strings.ToLower(strings.TrimSpace(opts.Language))
+	if language == "" {
+		language = "rego"
+	}
+	if language != "rego" && language != "cel" {
+		return nil, fmt.Errorf("unsupported language %q, supported: rego, cel", opts.Language)
+	}
+
+	kind := strings.TrimSpace(opts.Kind)
 	if kind == "" {
 		kind = "Deployment"
 	}
-	template, ok := workloadKinds[kind]
-	if !ok {
-		return nil, fmt.Errorf("unsupported kind %q, supported: %s", kind, strings.Join(SupportedKinds(), ", "))
+	canonicalKind := ""
+	for k := range workloadKinds {
+		if strings.EqualFold(kind, k) {
+			canonicalKind = k
+			break
+		}
 	}
+	if canonicalKind == "" {
+		return nil, fmt.Errorf("unsupported kind %q, supported: %s", opts.Kind, strings.Join(SupportedKinds(), ", "))
+	}
+	kind = canonicalKind
+	template := workloadKinds[kind]
 
+	// Discovery prefers Rego when both layouts are present. Keep --force
+	// scoped to the selected language so it cannot produce a mixed rule.
+	incompatible := []string{celPolicyFile}
+	if language == "cel" {
+		incompatible = []string{ruledir.RegoFileName, ruledir.MetadataFileName}
+	}
+	for _, filename := range incompatible {
+		path := filepath.Join(dir, filename)
+		if _, err := os.Lstat(path); err == nil {
+			return nil, fmt.Errorf("%q belongs to a different rule language; choose another directory", path)
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("inspect %q: %w", path, err)
+		}
+	}
 	if !opts.Force && ruledir.Is(dir) {
 		return nil, fmt.Errorf("%q already holds a rule, use --force to overwrite", dir)
 	}
@@ -140,16 +171,20 @@ func Scaffold(ctx context.Context, dir string, opts ScaffoldOptions) ([]string, 
 		remediation = "Remove securityContext.privileged from the container, or set it to false."
 	}
 
-	metadata, err := marshalMetadata(name, kind, description, remediation)
-	if err != nil {
-		return nil, err
-	}
-
 	files := map[string]string{
-		filepath.Join(dir, ruledir.RegoFileName):                              regoSource(kind, template),
-		filepath.Join(dir, ruledir.MetadataFileName):                          metadata,
 		filepath.Join(dir, "test", flaggedCaseName, "input", "resource.yaml"): template.manifest(name, containersBlock(true)),
 		filepath.Join(dir, "test", cleanCaseName, "input", "resource.yaml"):   template.manifest(name, containersBlock(false)),
+	}
+
+	if language == "cel" {
+		files[filepath.Join(dir, celPolicyFile)] = celSource(name, kind, template, description, remediation)
+	} else {
+		metadata, err := marshalMetadata(name, kind, description, remediation)
+		if err != nil {
+			return nil, err
+		}
+		files[filepath.Join(dir, ruledir.RegoFileName)] = regoSource(kind, template)
+		files[filepath.Join(dir, ruledir.MetadataFileName)] = metadata
 	}
 
 	// ruledir.Is only recognizes a complete rule, so a directory holding some

@@ -133,7 +133,7 @@ func TestGitlabAdaptor_Login(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			adaptor := NewGitlabAdaptor()
+			adaptor := NewGitlabAdaptor(WithGitlabInsecureHTTPCredentials())
 			err := adaptor.Login(context.Background(), tt.registry, tt.credentials)
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -163,6 +163,95 @@ func TestGitlabAPIWrapperRejectsOversizedResponse(t *testing.T) {
 
 	assert.Nil(t, body)
 	assert.ErrorContains(t, err, "exceeds the 8-byte limit")
+}
+
+func TestGitlabAdaptor_Login_SecurityGuards(t *testing.T) {
+	t.Run("refuses credentials over plain http without opt-in and sends no request", func(t *testing.T) {
+		var hits int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":{"currentUser":{"username":"testuser"}}}`))
+		}))
+		defer server.Close()
+
+		adaptor := NewGitlabAdaptor()
+		err := adaptor.Login(context.Background(), server.URL, RegistryCredentials{Token: "secret-token"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refusing to send credentials over plain http")
+		assert.Zero(t, hits)
+	})
+
+	t.Run("rejects mismatched credentials authority before network call", func(t *testing.T) {
+		var hits int
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":{"currentUser":{"username":"testuser"}}}`))
+		}))
+		defer server.Close()
+
+		adaptor := NewGitlabAdaptor()
+		err := adaptor.Login(context.Background(), server.URL, RegistryCredentials{
+			Authority: "other-gitlab.example.com",
+			Token:     "secret-token",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not match registry host")
+		assert.Zero(t, hits)
+	})
+
+	t.Run("refuses uppercase HTTP scheme without opt-in", func(t *testing.T) {
+		adaptor := NewGitlabAdaptor()
+		err := adaptor.Login(context.Background(), "HTTP://127.0.0.1:8080", RegistryCredentials{Token: "secret-token"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refusing to send credentials over plain http")
+	})
+
+	t.Run("accepts matching credentials authority with explicit http opt-in", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":{"currentUser":{"username":"testuser"}}}`))
+		}))
+		defer server.Close()
+
+		hostOnly := strings.TrimPrefix(server.URL, "http://")
+		adaptor := NewGitlabAdaptor(WithGitlabInsecureHTTPCredentials())
+		err := adaptor.Login(context.Background(), server.URL, RegistryCredentials{
+			Authority: "https://" + strings.ToUpper(hostOnly) + "/",
+			Token:     "secret-token",
+		})
+		require.NoError(t, err)
+	})
+
+	t.Run("rejects registry host or authority containing URL userinfo before network call", func(t *testing.T) {
+		var hits int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":{"currentUser":{"username":"testuser"}}}`))
+		}))
+		defer server.Close()
+
+		hostOnly := strings.TrimPrefix(server.URL, "http://")
+		adaptor := NewGitlabAdaptor(WithGitlabInsecureHTTPCredentials())
+		for _, badRegistry := range []string{
+			"http://user:secret@" + hostOnly,
+			"https://user:secret@" + hostOnly,
+		} {
+			err := adaptor.Login(context.Background(), badRegistry, RegistryCredentials{Token: "secret-token"})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "must not contain userinfo")
+		}
+
+		err := adaptor.Login(context.Background(), server.URL, RegistryCredentials{
+			Authority: "https://user:secret@" + hostOnly,
+			Token:     "secret-token",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not match registry host")
+		assert.Zero(t, hits)
+	})
 }
 
 func TestGitlabAdaptor_GetImagesScanStatus(t *testing.T) {
@@ -450,6 +539,60 @@ func TestGitlabAdaptor_GetImagesVulnerabilities(t *testing.T) {
 	assert.Len(t, reportsMixed[0].Vulnerabilities, 2)
 	assert.Empty(t, reportsMixed[1].Status, "cached project results must not mark unmatched digest as scanned")
 	assert.Empty(t, reportsMixed[1].Vulnerabilities)
+}
+
+func TestGitlabAdaptor_GetImagesVulnerabilities_SanitizesLinksAndTitles(t *testing.T) {
+	mockAPI := &mockGitlabAPI{
+		responses: map[string][]byte{
+			"sec-group/app-project": []byte(`{
+				"data": {
+					"project": {
+						"vulnerabilities": {
+							"pageInfo": {
+								"hasNextPage": false
+							},
+							"nodes": [
+								{
+									"title": "  CVE-2024-9999  ",
+									"severity": "High",
+									"description": "Vulnerability with whitespace links",
+									"location": {
+										"image": "registry.gitlab.com/sec-group/app-project/web:v1"
+									},
+									"links": [
+										{"url": " https://example.com/advisory "},
+										{"url": ""},
+										{"url": "   "},
+										{"url": "https://example.com/advisory"},
+										{"url": "https://nvd.nist.gov/vuln/detail/CVE-2024-9999"}
+									]
+								}
+							]
+						}
+					}
+				}
+			}`),
+		},
+	}
+
+	adaptor := NewGitlabAdaptor()
+	adaptor.client = mockAPI
+
+	imageIDs := []ContainerImageIdentifier{
+		{Repository: "sec-group/app-project/web", Tag: "v1"},
+	}
+
+	reports, err := adaptor.GetImagesVulnerabilities(context.Background(), imageIDs)
+	require.NoError(t, err)
+	require.Len(t, reports, 1)
+	require.Len(t, reports[0].Vulnerabilities, 1)
+
+	vuln := reports[0].Vulnerabilities[0]
+	assert.Equal(t, "CVE-2024-9999", vuln.ID)
+	assert.Equal(t, []string{
+		"https://example.com/advisory",
+		"https://nvd.nist.gov/vuln/detail/CVE-2024-9999",
+	}, vuln.Links)
 }
 
 func TestGitlabAdaptor_GetImagesVulnerabilities_RetrievalErrorDoesNotSetScannerFailure(t *testing.T) {

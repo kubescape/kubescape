@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
@@ -27,8 +29,12 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 			return "", fmt.Errorf("expected one document in the JSON manifest; re-scan and use the new report")
 		}
 		var obj map[string]any
-		doc := documents.Front().Value.(*yqlib.CandidateNode).Node
-		if err := doc.Decode(&obj); err != nil {
+		doc := documents.Front().Value.(*yqlib.CandidateNode)
+		docJSON, err := doc.MarshalJSON()
+		if err != nil {
+			return "", fmt.Errorf("expected a single resource in the JSON manifest; re-scan and use the new report")
+		}
+		if err := json.Unmarshal(docJSON, &obj); err != nil {
 			return "", fmt.Errorf("expected a single resource in the JSON manifest; re-scan and use the new report")
 		}
 		if err := verifyFixTargets(fixes, []manifestDocument{{identity: manifestIdentityOf(obj)}}); err != nil {
@@ -46,7 +52,7 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 
 	var fixed bytes.Buffer
 	printer := yqlib.NewPrinter(
-		yqlib.NewJSONEncoder(detectJSONIndent(jsonAsString), false),
+		yqlib.NewJSONEncoder(yqlib.JsonPreferences{Indent: detectJSONIndent(jsonAsString)}),
 		yqlib.NewSinglePrinterWriter(&fixed),
 	)
 	if err := printer.PrintResults(fixedNodes); err != nil {
@@ -95,7 +101,21 @@ func countDocuments(ctx context.Context, filePath string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	return countDocumentsInString(ctx, filePath, content)
+}
 
+func countDocumentsWithRoot(ctx context.Context, filePath string, root *os.Root) (int, error) {
+	if root == nil {
+		return countDocuments(ctx, filePath)
+	}
+	content, err := readManifestFileFromRoot(root, filePath)
+	if err != nil {
+		return 0, fmt.Errorf("error reading file %s: %w", filePath, err)
+	}
+	return countDocumentsInString(ctx, filePath, string(content))
+}
+
+func countDocumentsInString(ctx context.Context, filePath, content string) (int, error) {
 	decoder := yqlib.NewYamlDecoder(yqlib.ConfiguredYamlPreferences)
 	if isJSONSource(filePath) {
 		decoder = yqlib.NewJSONDecoder()

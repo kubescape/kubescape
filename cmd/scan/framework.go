@@ -65,13 +65,16 @@ func getFrameworkCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Comm
 					return fmt.Errorf("requires at least one framework name")
 				}
 			}
-			if scanInfo.FilePath != "" && len(args) > 1 {
+			if strings.TrimSpace(scanInfo.FilePath) != "" && len(args) > 1 {
 				return fmt.Errorf("usage: use either --file-path or positional input paths, not both")
 			}
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if scanInfo.FilePath != "" && len(args) > 1 {
+			if ks == nil {
+				return errors.New("uninitialized kubescape interface")
+			}
+			if strings.TrimSpace(scanInfo.FilePath) != "" && len(args) > 1 {
 				return fmt.Errorf("usage: use either --file-path or positional input paths, not both")
 			}
 			if err := shared.ValidateCommonScanFlags(cmd, scanInfo, shared.ScanFormats); err != nil {
@@ -101,7 +104,7 @@ func getFrameworkCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Comm
 						frameworks = append(frameworks, trimmed)
 					}
 				}
-				if slices.Contains(frameworks, "all") {
+				if slices.ContainsFunc(frameworks, getter.IsAllFrameworks) {
 					scanInfo.ScanAll = true
 					frameworks = getter.NativeFrameworks
 
@@ -158,6 +161,11 @@ func runFrameworkScan(ctx context.Context, scanInfo *cautils.ScanInfo, ks meta.I
 	results, err := ks.ScanContext(ctx, scanInfo, policyIdentifiers)
 	if err != nil {
 		return nil, err
+	}
+	if scanInfo.DryRun {
+		// The preflight verdict is already printed and nothing was evaluated:
+		// there is no report to write or submit and no threshold to enforce.
+		return results, nil
 	}
 
 	if err = results.HandleResults(ctx, scanInfo); err != nil {

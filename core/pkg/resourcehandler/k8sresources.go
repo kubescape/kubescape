@@ -8,9 +8,11 @@ import (
 	"net/http/httptrace"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -23,8 +25,10 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/metrics"
 	"github.com/kubescape/kubescape/v4/core/pkg/hostsensorutils"
+	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler/partitionstore"
 	"github.com/kubescape/kubescape/v4/core/pkg/vapreconcile"
+	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	v1 "k8s.io/api/core/v1"
@@ -79,6 +83,27 @@ type K8sResourceHandler struct {
 	// that returned NotFound, or whose response client-go retried past leaves no
 	// other trace.
 	apiAnswered atomic.Bool
+	// maxParallelResourcePulls limits concurrent queries when pulling resources.
+	maxParallelResourcePulls int
+	// retrySleep overrides the backoff delay during rate-limit retries for testing.
+	retrySleep func(context.Context, time.Duration) error
+}
+
+// SetMaxParallelResourcePulls configures the maximum concurrent resource pulls.
+func (k8sHandler *K8sResourceHandler) SetMaxParallelResourcePulls(limit int) {
+	k8sHandler.maxParallelResourcePulls = limit
+}
+
+func (k8sHandler *K8sResourceHandler) getMaxParallelPulls() int {
+	if k8sHandler.maxParallelResourcePulls > 0 {
+		return k8sHandler.maxParallelResourcePulls
+	}
+	if v := strings.TrimSpace(os.Getenv("KUBESCAPE_MAX_PARALLEL_PULLS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultMaxParallelResourcePulls
 }
 
 // SetStoreFactory overrides the default DiskStore factory for testing or memory-only environments.
@@ -90,7 +115,7 @@ func (k8sHandler *K8sResourceHandler) newStore() (partitionstore.Store, error) {
 	if k8sHandler.storeFactory != nil {
 		return k8sHandler.storeFactory()
 	}
-	if v := os.Getenv("KUBESCAPE_PARTITION_STORE"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("KUBESCAPE_PARTITION_STORE")); v != "" {
 		if strings.EqualFold(v, "memory") {
 			logger.L().Info("using in-memory partition store (configured by KUBESCAPE_PARTITION_STORE)")
 			return partitionstore.NewMemoryStore(), nil
@@ -100,7 +125,7 @@ func (k8sHandler *K8sResourceHandler) newStore() (partitionstore.Store, error) {
 		}
 	}
 	var opts []partitionstore.Option
-	if baseDir := os.Getenv("KUBESCAPE_SPILL_DIR"); baseDir != "" {
+	if baseDir := strings.TrimSpace(os.Getenv("KUBESCAPE_SPILL_DIR")); baseDir != "" {
 		opts = append(opts, partitionstore.WithBaseDir(baseDir))
 	}
 	store, err := partitionstore.NewDiskStore(opts...)
@@ -128,8 +153,12 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	logger.L().Start("Accessing Kubernetes objects...")
 	var err error
 
+	if scanInfo != nil && scanInfo.MaxParallelResourcePulls > 0 {
+		k8sHandler.maxParallelResourcePulls = scanInfo.MaxParallelResourcePulls
+	}
+
 	globalFieldSelectors := getFieldSelectorFromScanInfo(scanInfo)
-	resolver, discoveryFailures, discoveredResources := newDiscoveryResourceResolverWithKinds(k8sHandler.k8s.DiscoveryClient)
+	resolver, discoveryFailures, discoveredResources := k8sHandler.discoverScanResources(ctx, sessionObj, scanInfo)
 	sessionObj.PartialGVRFailures = append(sessionObj.PartialGVRFailures, discoveryFailures...)
 
 	if scanInfo.IsDeletedScanObject {
@@ -203,10 +232,12 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	// so that external control-plane data added below is never discarded.
 	// Pass the single-resource-scan target so the filter can fail fast instead
 	// of silently dropping the explicitly requested workload.
-	if err := applyKindFilter(k8sResourcesMap, allResources, scanInfo, sessionObj.SingleResourceScan); err != nil {
+	context, err := applyKindFilter(k8sResourcesMap, allResources, scanInfo, sessionObj.SingleResourceScan)
+	if err != nil {
 		cautils.StopSpinner()
 		return nil, nil, nil, nil, err
 	}
+	sessionObj.KindFilterContext = context
 	metrics.UpdateKubernetesResourcesCount(ctx, int64(len(allResources)))
 	if needsSupplementalCELNamespaces(scanInfo, sessionObj.Policies) {
 		context, err := k8sHandler.collectSupplementalCELNamespaces(ctx, globalFieldSelectors, namespaceContextTargets(allResources))
@@ -253,7 +284,8 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 		}
 	}
 
-	if err := k8sHandler.collectRbacResources(allResources); err != nil {
+	sessionObj.KindFilterContext, err = k8sHandler.collectRbacResources(allResources, scanInfo, sessionObj.KindFilterContext)
+	if err != nil {
 		logger.L().Ctx(ctx).Warning("failed to collect rbac resources", helpers.Error(err))
 	}
 	cloudResources := cautils.MapCloudResources(ksResourceMap)
@@ -275,9 +307,18 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 
 	if scanInfo.GetScanningContext() == cautils.ContextCluster {
 		k8sHandler.collectVAPResources(ctx, sessionObj)
+		k8sHandler.collectWebhookConfigurations(ctx, sessionObj)
 	}
 
 	return k8sResourcesMap, allResources, ksResourceMap, excludedRulesMap, nil
+}
+
+func (k8sHandler *K8sResourceHandler) discoverScanResources(ctx context.Context, session *cautils.OPASessionObj, info *cautils.ScanInfo) (resourceResolver, []cautils.PartialGVRPull, []discoveredAPIResource) {
+	lists, err := discoverResources(k8sHandler.k8s.DiscoveryClient)
+	if info.GetScanningContext() == cautils.ContextCluster {
+		session.UnsupportedPolicies = networkpolicy.CollectUnsupportedPolicies(ctx, k8sHandler.k8s.DynamicClient, lists, err, "")
+	}
+	return resolverFromDiscovery(lists, err)
 }
 
 // collectVAPResources records the cluster's admission enforcement state on the
@@ -300,7 +341,65 @@ func (k8sHandler *K8sResourceHandler) collectVAPResources(ctx context.Context, s
 	default:
 		sessionObj.VAPPolicies = policies
 		sessionObj.VAPBindings = bindings
+		if bindingsUseParamRef(bindings) {
+			params, err := vapreconcile.CollectControlConfigurations(ctx, k8sHandler.k8s)
+			switch {
+			case errors.Is(err, vapreconcile.ErrUnsupported):
+				logger.L().Debug("skipping ControlConfiguration collection, cluster does not serve the API")
+			case errors.Is(err, vapreconcile.ErrForbidden):
+				logger.L().Ctx(ctx).Warning("credentials may not list controlconfigurations.kubescape.io, so a binding that references one cannot be resolved and its control may fail every resource", helpers.Error(err))
+			case err != nil:
+				logger.L().Ctx(ctx).Warning("failed to collect ControlConfiguration resources", helpers.Error(err))
+			default:
+				sessionObj.VAPParamObjects = params
+			}
+		}
 	}
+}
+
+// collectWebhookConfigurations records the cluster's validating and mutating
+// admission webhook configurations on the session. Like VAP state, they only
+// enrich the report, so a list that cannot be read is logged and the failure is
+// kept on the collection (never as an empty list) for the analysis to report.
+func (k8sHandler *K8sResourceHandler) collectWebhookConfigurations(ctx context.Context, sessionObj *cautils.OPASessionObj) {
+	if k8sHandler.k8s == nil {
+		return
+	}
+	collection, err := webhookcoverage.Collect(ctx, k8sHandler.k8s)
+	if err != nil {
+		logger.L().Debug("skipping admission webhook analysis", helpers.Error(err))
+		return
+	}
+	for _, source := range []struct {
+		kind string
+		webhookcoverage.Source
+	}{{"validating", collection.ValidatingSource}, {"mutating", collection.MutatingSource}} {
+		switch {
+		case errors.Is(source.Err, webhookcoverage.ErrUnsupported), errors.Is(source.Err, webhookcoverage.ErrForbidden):
+			logger.L().Debug("admission webhook analysis is partial: "+source.kind+" webhook configurations unavailable", helpers.Error(source.Err))
+		case source.Err != nil:
+			logger.L().Ctx(ctx).Warning("failed to collect "+source.kind+" admission webhook configurations", helpers.Error(source.Err))
+		}
+		for _, decErr := range source.DecodeErrs {
+			logger.L().Ctx(ctx).Warning("skipping undecodable admission webhook configuration", helpers.Error(decErr))
+		}
+	}
+	sessionObj.WebhookConfigurations = collection
+}
+
+// bindingsUseParamRef reports whether any binding names a parameter object via
+// spec.paramRef.name, the only form that needs the referenced object collected.
+func bindingsUseParamRef(bindings []unstructured.Unstructured) bool {
+	for i := range bindings {
+		if bindings[i].Object == nil {
+			continue
+		}
+		name, _, _ := unstructured.NestedString(bindings[i].Object, "spec", "paramRef", "name")
+		if name != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (k8sHandler *K8sResourceHandler) GetCloudProvider() string {
@@ -326,9 +425,13 @@ func (k8sHandler *K8sResourceHandler) StreamResourcesBatches(ctx context.Context
 	batchChan := make(chan *cautils.ResourceBatch, 2)
 	errChan := make(chan error, 1)
 
+	if scanInfo != nil && scanInfo.MaxParallelResourcePulls > 0 {
+		k8sHandler.maxParallelResourcePulls = scanInfo.MaxParallelResourcePulls
+	}
+
 	// Setup phase: collect metadata and queryable resources
 	globalFieldSelectors := getFieldSelectorFromScanInfo(scanInfo)
-	resolver, discoveryFailures, discoveredResources := newDiscoveryResourceResolverWithKinds(k8sHandler.k8s.DiscoveryClient)
+	resolver, discoveryFailures, discoveredResources := k8sHandler.discoverScanResources(ctx, sessionObj, scanInfo)
 	sessionObj.PartialGVRFailures = append(sessionObj.PartialGVRFailures, discoveryFailures...)
 
 	var setupErr error
@@ -584,10 +687,12 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		addSingleResourceToResourceMaps(resident.K8SResources, allResources, sessionObj.SingleResourceScan, resolver)
 	}
 
-	if err := applyKindFilter(resident.K8SResources, resident.AllResources, scanInfo, sessionObj.SingleResourceScan); err != nil {
+	residentContext, err := applyKindFilter(resident.K8SResources, resident.AllResources, scanInfo, sessionObj.SingleResourceScan)
+	if err != nil {
 		return err
 	}
-	residentK8sCount := len(resident.AllResources)
+	resident.KindFilterContext = residentContext
+	residentK8sCount := len(resident.AllResources) - len(residentContext)
 	if committedSingleResourceInStore && sessionObj.SingleResourceScan != nil {
 		if _, inResident := resident.AllResources[sessionObj.SingleResourceScan.GetID()]; inResident {
 			residentK8sCount--
@@ -640,9 +745,11 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		}
 	}
 
-	if err := k8sHandler.collectRbacResources(allResources); err != nil {
+	residentContext, err = k8sHandler.collectRbacResources(allResources, scanInfo, residentContext)
+	if err != nil {
 		logger.L().Ctx(ctx).Warning("failed to collect rbac resources", helpers.Error(err))
 	}
+	resident.KindFilterContext = residentContext
 
 	cloudResources := cautils.MapCloudResources(ksResourceMap)
 
@@ -653,6 +760,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 	residentCountedIDs := make(map[string]struct{})
 	for resourceID, resource := range allResources {
 		if committedSingleResourceInStore && sessionObj.SingleResourceScan != nil && resourceID == sessionObj.SingleResourceScan.GetID() {
+			continue
+		}
+		// Objects kept only as kind-filter context are not scan targets.
+		if _, contextOnly := residentContext[resourceID]; contextOnly {
 			continue
 		}
 		if obj := workloadinterface.NewWorkloadObj(resource.GetObject()); obj != nil {
@@ -683,6 +794,7 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 
 	if scanInfo.GetScanningContext() == cautils.ContextCluster {
 		k8sHandler.collectVAPResources(ctx, sessionObj)
+		k8sHandler.collectWebhookConfigurations(ctx, sessionObj)
 	}
 
 	for groupResource, ids := range ksResourceMap {
@@ -725,12 +837,14 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		}
 
 		dedupeServedVersionAliases(batch.K8SResources, batch.AllResources)
-		if err := applyKindFilter(batch.K8SResources, batch.AllResources, scanInfo, sessionObj.SingleResourceScan); err != nil {
+		batchContext, err := applyKindFilter(batch.K8SResources, batch.AllResources, scanInfo, sessionObj.SingleResourceScan)
+		if err != nil {
 			return err
 		}
+		batch.KindFilterContext = batchContext
 
-		addNamespaceResourceCounts(ctx, batch.AllResources, mapNamespaceToNumberOfResources, residentCountedIDs)
-		deduplicatedStoredResources += len(batch.AllResources)
+		addNamespaceResourceCounts(ctx, batch.AllResources, mapNamespaceToNumberOfResources, residentCountedIDs, batchContext)
+		deduplicatedStoredResources += len(batch.AllResources) - len(batchContext)
 
 		select {
 		case batchChan <- batch:
@@ -829,7 +943,7 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 					return nil, fmt.Errorf("resource %s was not found: %w", k8sinterface.GetReadableID(resource), ErrResourceNotFound)
 				}
 			}
-			if isTypeWorkload(uObj.Object) && k8sinterface.WorkloadHasParent(workloadinterface.NewWorkloadObj(uObj.Object)) {
+			if isTypeWorkload(uObj.Object) && workloadHasParent(uObj.Object) {
 				// mcpserver-sentinel: ErrResourceHasParent — do not change without updating cmd/mcpserver/mcperror_classify.go
 				return nil, fmt.Errorf("resource %s has a parent and cannot be scanned: %w", k8sinterface.GetReadableID(resource), ErrResourceHasParent)
 			}
@@ -1014,18 +1128,24 @@ func (k8sHandler *K8sResourceHandler) GetClusterAPIServerInfo(ctx context.Contex
 // set  namespaceToNumOfResources map in report
 func setMapNamespaceToNumOfResources(ctx context.Context, allResources map[string]workloadinterface.IMetadata, sessionObj *cautils.OPASessionObj) {
 	mapNamespaceToNumberOfResources := make(map[string]int)
-	addNamespaceResourceCounts(ctx, allResources, mapNamespaceToNumberOfResources, nil)
+	addNamespaceResourceCounts(ctx, allResources, mapNamespaceToNumberOfResources, nil, sessionObj.KindFilterContext)
 	sessionObj.SetMapNamespaceToNumberOfResources(mapNamespaceToNumberOfResources)
 }
 
 // addNamespaceResourceCounts accumulates reportable top-level resources into
 // mapNamespaceToNumberOfResources (workloads without ownerReferences, excluding
 // Jobs). If alreadyCounted is non-nil, a resource whose ID is present in alreadyCounted
-// is skipped; callers with unique maps can pass nil.
-func addNamespaceResourceCounts(ctx context.Context, allResources map[string]workloadinterface.IMetadata, mapNamespaceToNumberOfResources map[string]int, alreadyCounted map[string]struct{}) {
+// is skipped; callers with unique maps can pass nil. skip holds IDs that are not
+// scan targets (kind-filter evaluation context) and is skipped as well.
+func addNamespaceResourceCounts(ctx context.Context, allResources map[string]workloadinterface.IMetadata, mapNamespaceToNumberOfResources map[string]int, alreadyCounted, skip map[string]struct{}) {
 	for resourceID, resource := range allResources {
 		if alreadyCounted != nil {
 			if _, counted := alreadyCounted[resourceID]; counted {
+				continue
+			}
+		}
+		if skip != nil {
+			if _, contextOnly := skip[resourceID]; contextOnly {
 				continue
 			}
 		}
@@ -1132,7 +1252,10 @@ func classifySelectorFailures(gvrTriplet string, selectorErrs []selectorFailure)
 	return failures
 }
 
-const maxParallelResourcePulls = 8
+const (
+	defaultMaxParallelResourcePulls = 8
+	maxParallelResourcePulls        = defaultMaxParallelResourcePulls
+)
 
 func (k8sHandler *K8sResourceHandler) pullResources(ctx context.Context, queryableResources QueryableResources, globalFieldSelectors IFieldSelector, labelSelector string) (cautils.K8SResources, map[string]workloadinterface.IMetadata, map[string]queryFailure) {
 	k8sResources := queryableResources.ToK8sResourceMap()
@@ -1145,7 +1268,7 @@ func (k8sHandler *K8sResourceHandler) pullResources(ctx context.Context, queryab
 		wg sync.WaitGroup
 	)
 
-	sem := make(chan struct{}, maxParallelResourcePulls)
+	sem := make(chan struct{}, k8sHandler.getMaxParallelPulls())
 
 	for key := range queryableResources {
 		qr := queryableResources[key]
@@ -1227,18 +1350,40 @@ func (k8sHandler *K8sResourceHandler) pullResources(ctx context.Context, queryab
 // Every GVR keeps pointing at the surviving object, so a rule declaring either
 // version still matches it.
 func dedupeServedVersionAliases(k8sResources cautils.K8SResources, allResources map[string]workloadinterface.IMetadata) {
+	if len(allResources) < 2 {
+		return
+	}
+
+	// Quick check if any UID collision exists before doing full group-by and sorting.
+	seenUIDs := make(map[string]struct{}, len(allResources))
+	hasCollision := false
+	for _, res := range allResources {
+		if uid := resourceUID(res); uid != "" {
+			if _, exists := seenUIDs[uid]; exists {
+				hasCollision = true
+				break
+			}
+			seenUIDs[uid] = struct{}{}
+		}
+	}
+	if !hasCollision {
+		return
+	}
+
 	byUID := make(map[string][]string, len(allResources))
-	for _, id := range slices.Sorted(maps.Keys(allResources)) {
-		if uid := resourceUID(allResources[id]); uid != "" {
+	for id, res := range allResources {
+		if uid := resourceUID(res); uid != "" {
 			byUID[uid] = append(byUID[uid], id)
 		}
 	}
 
+	// For determinism when selecting survivor among equal-ranked versions, sort the IDs per colliding UID.
 	alias := map[string]string{} // dropped resource ID -> surviving one
 	for _, ids := range byUID {
 		if len(ids) < 2 {
 			continue
 		}
+		slices.Sort(ids)
 		survivor := ids[0]
 		for _, id := range ids[1:] {
 			if preferServedVersion(allResources[id], allResources[survivor]) {
@@ -1398,23 +1543,63 @@ func (k8sHandler *K8sResourceHandler) pullSingleResourceInto(ctx context.Context
 		var sinkErr error
 
 		if err := pager.New(func(pCtx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
-			// Responses are recorded as they arrive rather than read from the
-			// result, because client-go retries a 429 or 5xx and can return only
-			// the error from a later attempt. The result still covers clients
-			// that do not go over HTTP.
-			list, err := clientResource.List(httptrace.WithClientTrace(pCtx, &httptrace.ClientTrace{
-				GotFirstResponseByte: func() { k8sHandler.apiAnswered.Store(true) },
-			}), opts)
-			if apiServerResponded(err) {
-				k8sHandler.apiAnswered.Store(true)
+			const maxRetries = 5
+			backoff := 100 * time.Millisecond
+			for attempt := 0; ; attempt++ {
+				// Responses are recorded as they arrive rather than read from the
+				// result, because client-go retries a 429 or 5xx and can return only
+				// the error from a later attempt. The result still covers clients
+				// that do not go over HTTP.
+				list, err := clientResource.List(httptrace.WithClientTrace(pCtx, &httptrace.ClientTrace{
+					GotFirstResponseByte: func() { k8sHandler.apiAnswered.Store(true) },
+				}), opts)
+				if apiServerResponded(err) {
+					k8sHandler.apiAnswered.Store(true)
+				}
+				if err != nil && apierrors.IsTooManyRequests(err) && attempt < maxRetries {
+					logger.L().Ctx(pCtx).Warning("API server rate limit (429) hit, retrying with backoff",
+						helpers.String("resource", resource.String()),
+						helpers.Int("retry", attempt+1))
+
+					delayDuration := backoff
+					if delay, ok := apierrors.SuggestsClientDelay(err); ok && delay > 0 {
+						delayDuration = time.Duration(delay) * time.Second
+					}
+					const maxRetryDelay = 30 * time.Second
+					if delayDuration > maxRetryDelay {
+						delayDuration = maxRetryDelay
+					}
+
+					sleepFn := k8sHandler.retrySleep
+					if sleepFn == nil {
+						sleepFn = func(ctx context.Context, d time.Duration) error {
+							timer := time.NewTimer(d)
+							select {
+							case <-ctx.Done():
+								timer.Stop()
+								return ctx.Err()
+							case <-timer.C:
+								return nil
+							}
+						}
+					}
+					if sleepErr := sleepFn(pCtx, delayDuration); sleepErr != nil {
+						return nil, sleepErr
+					}
+					backoff *= 2
+					if backoff > 5*time.Second {
+						backoff = 5 * time.Second
+					}
+					continue
+				}
+				return list, err
 			}
-			return list, err
 		}).EachListItem(ctx, listOptions, func(obj runtime.Object) error {
 
 			uObject := obj.(*unstructured.Unstructured)
 
 			if k8sinterface.IsTypeWorkload(uObject.Object) &&
-				k8sinterface.WorkloadHasParent(workloadinterface.NewWorkloadObj(uObject.Object)) {
+				workloadHasParent(uObject.Object) {
 
 				logger.L().Debug(
 					"Skipping resource with parent",
@@ -1505,21 +1690,36 @@ func appendPartialPullsToSession(ctx context.Context, sessionObj *cautils.OPASes
 	}
 }
 
-func (k8sHandler *K8sResourceHandler) collectRbacResources(allResources map[string]workloadinterface.IMetadata) error {
+// collectRbacResources adds the cluster's RBAC objects to allResources. It runs
+// after applyKindFilter, so the objects whose kind the filter rejects are added
+// to kindFilterContext, which is returned: controls can still read them, but
+// they are not counted or reported.
+func (k8sHandler *K8sResourceHandler) collectRbacResources(allResources map[string]workloadinterface.IMetadata, scanInfo *cautils.ScanInfo, kindFilterContext map[string]struct{}) (map[string]struct{}, error) {
 	if k8sHandler.rbacObjectsAPI == nil {
-		return nil
+		return kindFilterContext, nil
 	}
 
 	logger.L().Start("Collecting RBAC resources...")
 	allRbacResources, err := k8sHandler.rbacObjectsAPI.ListAllResources()
 	if err != nil {
-		return err
+		return kindFilterContext, err
 	}
 	maps.Copy(allResources, allRbacResources)
 
+	filters := newKindFilters(scanInfo)
+	for id, resource := range allRbacResources {
+		if filters.allows(resource.GetKind()) {
+			continue
+		}
+		if kindFilterContext == nil {
+			kindFilterContext = make(map[string]struct{})
+		}
+		kindFilterContext[id] = struct{}{}
+	}
+
 	logger.L().StopSuccess("Collected RBAC resources")
 
-	return nil
+	return kindFilterContext, nil
 }
 
 // countNamespaces returns the number of namespaces that can contribute a
@@ -1536,6 +1736,20 @@ func (k8sHandler *K8sResourceHandler) countNamespaces(ctx context.Context, scanI
 
 	include := splitNamespaces(scanInfo.IncludeNamespaces)
 	exclude := splitNamespaces(scanInfo.ExcludedNamespaces)
+	var includeSet map[string]struct{}
+	if len(include) > 0 {
+		includeSet = make(map[string]struct{}, len(include))
+		for _, namespace := range include {
+			includeSet[namespace] = struct{}{}
+		}
+	}
+	var excludeSet map[string]struct{}
+	if len(include) == 0 && len(exclude) > 0 {
+		excludeSet = make(map[string]struct{}, len(exclude))
+		for _, namespace := range exclude {
+			excludeSet[namespace] = struct{}{}
+		}
+	}
 	count := 0
 
 	if err := getter.ListWithPagination(ctx, func(opts metav1.ListOptions) (string, error) {
@@ -1545,10 +1759,10 @@ func (k8sHandler *K8sResourceHandler) countNamespaces(ctx context.Context, scanI
 		}
 		for _, ns := range chunk.Items {
 			if len(include) > 0 {
-				if !slices.Contains(include, ns.Name) {
+				if _, included := includeSet[ns.Name]; !included {
 					continue
 				}
-			} else if slices.Contains(exclude, ns.Name) {
+			} else if _, excluded := excludeSet[ns.Name]; excluded {
 				continue
 			}
 			count++

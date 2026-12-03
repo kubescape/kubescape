@@ -3,11 +3,13 @@ package predict
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -157,6 +159,44 @@ func TestRunPSS_FlagValidation(t *testing.T) {
 		flags := &pssFlags{level: "Restricted", format: "pretty-printer", namespace: ""}
 		err := runPSS(ctx, flags, nil)
 		assert.ErrorContains(t, err, "--namespace (-n) is required")
+	})
+
+	t.Run("cluster mode with whitespace namespace", func(t *testing.T) {
+		flags := &pssFlags{level: "Restricted", format: "pretty-printer", namespace: "   "}
+		err := runPSS(ctx, flags, nil)
+		assert.ErrorContains(t, err, "--namespace (-n) is required")
+	})
+
+	t.Run("whitespace output flag", func(t *testing.T) {
+		flags := &pssFlags{level: "Restricted", format: "pretty-printer", output: "   "}
+		err := runPSS(ctx, flags, []string{"some/file.yaml"})
+		assert.EqualError(t, err, "--output requires a file path")
+	})
+
+	t.Run("whitespace workload flag in local mode is treated as no filter", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		podYAML := filepath.Join(tmpDir, "pod.yaml")
+		require.NoError(t, os.WriteFile(podYAML, []byte(`
+apiVersion: v1
+kind: Pod
+metadata:
+  name: compliant-pod
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: c1
+    image: nginx
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+`), 0600))
+		flags := &pssFlags{level: "Restricted", format: "pretty-printer", workload: "   "}
+		err := runPSS(ctx, flags, []string{podYAML})
+		assert.NoError(t, err)
 	})
 }
 
@@ -482,8 +522,18 @@ func TestFilterWorkloads(t *testing.T) {
 	filtered := filterWorkloads(workloads, "api")
 	assert.Len(t, filtered, 2)
 
+	// Filter by bare name with whitespace padding
+	filtered = filterWorkloads(workloads, "  api  ")
+	assert.Len(t, filtered, 2)
+
 	// Filter by Kind/Name
 	filtered = filterWorkloads(workloads, "Deployment/api")
+	require.Len(t, filtered, 1)
+	assert.Equal(t, "Deployment", filtered[0].GetKind())
+	assert.Equal(t, "api", filtered[0].GetName())
+
+	// Filter by Kind/Name with whitespace padding
+	filtered = filterWorkloads(workloads, "  Deployment  /  api  ")
 	require.Len(t, filtered, 1)
 	assert.Equal(t, "Deployment", filtered[0].GetKind())
 	assert.Equal(t, "api", filtered[0].GetName())
@@ -550,6 +600,129 @@ spec:
 			cmd.SetArgs([]string{manifest, "-f", f})
 			_ = cmd.Execute()
 			assert.NotEmpty(t, buf.String())
+		})
+	}
+}
+
+func TestPSSCmd_RejectsEmptyOrWhitespaceOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		arg  string
+	}{
+		{name: "empty output", arg: ""},
+		{name: "spaces only", arg: "   "},
+		{name: "tab and newline", arg: "\t\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := getPSSCmd()
+			cmd.SilenceErrors = true
+			cmd.SilenceUsage = true
+			cmd.SetArgs([]string{"some/file.yaml", "-o", tc.arg})
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.EqualError(t, err, "--output requires a file path")
+		})
+	}
+}
+
+func TestPSSCmd_RejectsWhitespaceNamespaceInClusterMode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		arg  string
+	}{
+		{name: "empty namespace", arg: ""},
+		{name: "spaces only", arg: "   "},
+		{name: "tab only", arg: "\t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := getPSSCmd()
+			cmd.SilenceErrors = true
+			cmd.SilenceUsage = true
+			cmd.SetArgs([]string{"-n", tc.arg})
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "--namespace (-n) is required when scanning a live cluster")
+		})
+	}
+}
+
+func TestPSSCmd_TrimsWhitespaceAroundOutput(t *testing.T) {
+	tmpDir := t.TempDir()
+	manifest := filepath.Join(tmpDir, "pod.yaml")
+	require.NoError(t, os.WriteFile(manifest, []byte(`
+apiVersion: v1
+kind: Pod
+metadata:
+  name: test-pod
+spec:
+  containers:
+  - name: c1
+    image: nginx
+`), 0o600))
+
+	outputPath := filepath.Join(tmpDir, "output.json")
+	cmd := getPSSCmd()
+	cmd.SilenceErrors = true
+	cmd.SilenceUsage = true
+	cmd.SetArgs([]string{manifest, "-f", "json", "-o", "  " + outputPath + "  "})
+	_ = cmd.Execute()
+
+	assert.FileExists(t, outputPath)
+	data, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"test-pod"`)
+}
+
+func TestGetPredictCmd_FlagCompletions(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		expected []string
+		excluded []string
+	}{
+		{
+			name:     "format lists pss formats",
+			args:     []string{"__complete", "predict", "pss", "--format", ""},
+			expected: []string{"pretty-printer", "json", "table", "sarif", "junit"},
+			excluded: []string{"html", "pdf"},
+		},
+		{
+			name:     "format prefix j matches json and junit",
+			args:     []string{"__complete", "predict", "pss", "--format", "j"},
+			expected: []string{"json", "junit"},
+			excluded: []string{"sarif", "table"},
+		},
+		{
+			name:     "level lists PSS levels",
+			args:     []string{"__complete", "predict", "pss", "--level", ""},
+			expected: []string{"Privileged", "Baseline", "Restricted"},
+		},
+		{
+			name:     "level preserves lowercase prefix",
+			args:     []string{"__complete", "predict", "pss", "--level", "r"},
+			expected: []string{"restricted"},
+			excluded: []string{"Privileged", "Baseline"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := &cobra.Command{Use: "kubescape"}
+			root.AddCommand(GetPredictCmd())
+
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(io.Discard)
+			root.SetArgs(tt.args)
+			require.NoError(t, root.Execute())
+
+			lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+			for _, exp := range tt.expected {
+				assert.Contains(t, lines, exp)
+			}
+			for _, exc := range tt.excluded {
+				assert.NotContains(t, lines, exc)
+			}
 		})
 	}
 }

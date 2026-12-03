@@ -26,7 +26,6 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
-	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/client/llb"
@@ -48,6 +47,12 @@ const (
 )
 
 func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.ScanInfo) (bool, error) {
+	if patchInfo == nil {
+		return false, errors.New("uninitialized patch parameters")
+	}
+	if scanInfo == nil {
+		return false, errors.New("uninitialized scan parameters")
+	}
 
 	// ===================== Scan the image =====================
 	logger.L().Start(fmt.Sprintf("Scanning image: %s", patchInfo.Image))
@@ -62,7 +67,7 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 	_, maxDBAge := imagescan.ResolveDBAgeGate(false, true, scanInfo.MaxDBAge, scanInfo.MaxDBAgeSet)
 	distCfg, installCfg, shouldUpdate, err := imagescan.NewDefaultDBConfig(scanInfo.ListingURL, false, false)
 	if err != nil {
-		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", scanInfo.ListingURL, err))
+		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", imagescan.RedactDBURLCredentials(scanInfo.ListingURL), err))
 		return false, err
 	}
 	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, scanInfo.UseDefaultMatchers, nil, shouldUpdate)
@@ -102,28 +107,29 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 	// Save the scan results to a file in json format
 	pres := grypejson.NewPresenter(models.PresenterConfig{Document: model, SBOM: scanResults.SBOM})
 
-	// The intermediate name must be filesystem-safe on every OS: image
-	// references legally contain ':' (tags, registry ports) and '@'
-	// (digests), which are reserved filename characters on Windows.
-	fileName := fmt.Sprintf("%s.json", sanitizeImageRefForFilename(patchInfo.Image))
-
-	writer, err := printer.GetWriterNoFallback(fileName)
+	// Save the intermediate scan results to a temporary file in JSON format.
+	// Using createIntermediateScanFile ensures the intermediate file is placed
+	// in the OS temp directory with 0600 permissions, preventing working directory
+	// pollution, collisions between concurrent patch operations, failures in
+	// read-only workspaces, and accidental truncation/deletion of user files.
+	tempFile, err := createIntermediateScanFile(patchInfo.Image)
 	if err != nil {
 		return false, fmt.Errorf("creating intermediate scan results file: %w", err)
 	}
+	fileName := tempFile.Name()
 	defer func() {
 		if err := os.Remove(fileName); err != nil && !errors.Is(err, os.ErrNotExist) {
 			logger.L().Warning(fmt.Sprintf("failed to remove residual file: %v", fileName), helpers.Error(err))
 		}
 	}()
 
-	if err = pres.Present(writer); err != nil {
-		if closeErr := writer.Close(); closeErr != nil {
+	if err = pres.Present(tempFile); err != nil {
+		if closeErr := tempFile.Close(); closeErr != nil {
 			return false, errors.Join(err, fmt.Errorf("closing intermediate scan results file: %w", closeErr))
 		}
 		return false, err
 	}
-	if closeErr := writer.Close(); closeErr != nil {
+	if closeErr := tempFile.Close(); closeErr != nil {
 		return false, fmt.Errorf("closing intermediate scan results file: %w", closeErr)
 	}
 	logger.L().StopSuccess(fmt.Sprintf("Successfully scanned image: %s", patchInfo.Image))
@@ -189,6 +195,9 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 // the prefix docker's resolver and grype's docker-provider expect; without it,
 // the patched image is unresolvable locally — see kubescape/kubescape#2189.
 func buildPatchedImageName(image, patchedTag string) (string, error) {
+	if patchedTag == "" {
+		return "", errors.New("patched image tag cannot be empty")
+	}
 	ref, err := reference.ParseNormalizedNamed(image)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse image reference %q: %w", image, err)
@@ -196,13 +205,40 @@ func buildPatchedImageName(image, patchedTag string) (string, error) {
 	return fmt.Sprintf("%s:%s", ref.Name(), patchedTag), nil
 }
 
+// createIntermediateScanFile creates a temporary JSON file in the OS temp directory
+// for storing intermediate Grype scan results for Copacetic.
+// Using os.CreateTemp ensures the file has secure 0600 permissions, does not
+// collide with concurrent patch executions, does not fail in read-only working
+// directories, and never overwrites or deletes pre-existing user files in the
+// current working directory.
+func createIntermediateScanFile(image string) (*os.File, error) {
+	sanitizedImage := sanitizeImageRefForFilename(image)
+	if len(sanitizedImage) > 64 {
+		sanitizedImage = sanitizedImage[:64]
+	}
+	pattern := fmt.Sprintf("kubescape-patch-%s-*.json", sanitizedImage)
+	return os.CreateTemp("", pattern)
+}
+
 // sanitizeImageRefForFilename converts an image reference into a filename
 // component that is safe on every supported OS. Image references legally
 // contain ':' (tag separators, registry ports), '/' (repository paths) and '@'
-// (digests); ':' is a reserved character on Windows, where os.Create on such a
-// name fails outright.
+// (digests); ':', '*', '?', '<', '>', '|', '"', and '\' are reserved filename
+// characters on Windows and other filesystems, where os.Create on such names fails.
 func sanitizeImageRefForFilename(image string) string {
-	replacer := strings.NewReplacer(":", "-", "/", "-", "@", "-", " ", "-")
+	replacer := strings.NewReplacer(
+		":", "-",
+		"/", "-",
+		"@", "-",
+		" ", "-",
+		"*", "-",
+		"\\", "-",
+		"?", "-",
+		"<", "-",
+		">", "-",
+		"|", "-",
+		"\"", "-",
+	)
 	return replacer.Replace(strings.TrimSpace(image))
 }
 
@@ -479,12 +515,7 @@ func buildPatchExport(outputMode, outputPath, patchedImageName string) (client.E
 				"name": patchedImageName,
 			},
 			Output: func(_ map[string]string) (io.WriteCloser, error) {
-				if dir := filepath.Dir(outputPath); dir != "." {
-					if err := os.MkdirAll(dir, 0o750); err != nil {
-						return nil, fmt.Errorf("failed to create parent directory for output-path %q: %w", outputPath, err)
-					}
-				}
-				return os.Create(filepath.Clean(outputPath))
+				return openOCIExportFile(outputPath)
 			},
 		}, nil, nil
 	case "local":
@@ -512,6 +543,67 @@ func buildPatchExport(outputMode, outputPath, patchedImageName string) (client.E
 			},
 		}, pipeR, nil
 	}
+}
+
+const ociExportFilePerm = os.FileMode(0o600)
+
+// beforeExistingOCIExportOpen is an internal test seam invoked between pre-open
+// Lstat validation and openExistingOCIExportNoFollow so tests can reproduce a
+// concurrent symlink swap on the final path component.
+var beforeExistingOCIExportOpen = func(string) {}
+
+// openOCIExportFile opens clean(outputPath) for writing an OCI tarball with
+// owner-only permissions (0600 on Unix / protected owner-only DACL on Windows),
+// refusing symbolic links and non-regular files.
+func openOCIExportFile(outputPath string) (*os.File, error) {
+	cleanPath := filepath.Clean(outputPath)
+	if dir := filepath.Dir(cleanPath); dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, fmt.Errorf("failed to create parent directory for output-path %q: %w", outputPath, err)
+		}
+	}
+
+	target, exists, err := captureOCIExportTarget(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if !exists {
+		f, openErr := openNewOCIExportFile(cleanPath)
+		if openErr == nil {
+			return f, nil
+		}
+		if !errors.Is(openErr, os.ErrExist) {
+			return nil, openErr
+		}
+		target, exists, err = captureOCIExportTarget(cleanPath)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, fmt.Errorf("inspect existing OCI export path %q: %w", cleanPath, os.ErrNotExist)
+		}
+	}
+
+	beforeExistingOCIExportOpen(cleanPath)
+
+	f, err := openExistingOCIExportNoFollow(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyOpenedOCIExportTarget(f, cleanPath, target); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if chmodErr := restrictOCIExportFile(f); chmodErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("restrict OCI export file permissions: %w", chmodErr)
+	}
+	if truncErr := f.Truncate(0); truncErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("truncate OCI export file %q: %w", cleanPath, truncErr)
+	}
+	return f, nil
 }
 
 // dockerLoad streams an OCI tarball from r into `docker load`. Used for the

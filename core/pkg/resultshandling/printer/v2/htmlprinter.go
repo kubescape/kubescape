@@ -89,6 +89,9 @@ func NewHtmlPrinter(showSecrets bool) *HtmlPrinter {
 }
 
 func (hp *HtmlPrinter) SetWriter(ctx context.Context, outputFile string) error {
+	if hp == nil {
+		return fmt.Errorf("failed to set writer: printer is nil")
+	}
 	outputFile, explicitOutput := printer.ResolveOutputFile(printer.HtmlFormat, outputFile, htmlOutputFile)
 	if !explicitOutput {
 		// Raw HTML markup must never fall back to stdout on a TTY.
@@ -98,7 +101,7 @@ func (hp *HtmlPrinter) SetWriter(ctx context.Context, outputFile string) error {
 	}
 	if explicitOutput {
 		var err error
-		hp.writer, err = printer.GetWriterNoFallback(outputFile)
+		hp.writer, err = printer.GetPrinterWriterNoFallback(outputFile)
 		return err
 	}
 	// Preserve the temp-file fallback for the implicit HTML destination.
@@ -119,22 +122,30 @@ func sortHTMLResourceTableView(resourceTableView ResourceTableView) ResourceTabl
 	sort.SliceStable(
 		sortedResourceTableView,
 		func(i, j int) bool {
-			nsI := sortedResourceTableView[i].Resource.GetNamespace()
-			nsJ := sortedResourceTableView[j].Resource.GetNamespace()
+			rI := sortedResourceTableView[i].Resource
+			rJ := sortedResourceTableView[j].Resource
+			if rI == nil {
+				return false
+			}
+			if rJ == nil {
+				return true
+			}
+			nsI := rI.GetNamespace()
+			nsJ := rJ.GetNamespace()
 			if nsI != nsJ {
 				return nsI < nsJ
 			}
-			kindI := sortedResourceTableView[i].Resource.GetKind()
-			kindJ := sortedResourceTableView[j].Resource.GetKind()
+			kindI := rI.GetKind()
+			kindJ := rJ.GetKind()
 			if kindI != kindJ {
 				return kindI < kindJ
 			}
-			nameI := sortedResourceTableView[i].Resource.GetName()
-			nameJ := sortedResourceTableView[j].Resource.GetName()
+			nameI := rI.GetName()
+			nameJ := rJ.GetName()
 			if nameI != nameJ {
 				return nameI < nameJ
 			}
-			return sortedResourceTableView[i].Resource.GetID() < sortedResourceTableView[j].Resource.GetID()
+			return rI.GetID() < rJ.GetID()
 		},
 	)
 	return sortedResourceTableView
@@ -143,6 +154,9 @@ func sortHTMLResourceTableView(resourceTableView ResourceTableView) ResourceTabl
 // sortHTMLControlsBySeverityName sorts control summaries primarily by severity descending,
 // then alphabetically by name ascending, breaking ties by control ID ascending.
 func sortHTMLControlsBySeverityName(controlSummaries map[string]reportsummary.ControlSummary) []reportsummary.ControlSummary {
+	if controlSummaries == nil {
+		return nil
+	}
 	sortedSlice := make([]reportsummary.ControlSummary, 0, len(controlSummaries))
 	for _, val := range controlSummaries {
 		sortedSlice = append(sortedSlice, val)
@@ -167,7 +181,17 @@ func sortHTMLControlsBySeverityName(controlSummaries map[string]reportsummary.Co
 }
 
 func (hp *HtmlPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OPASessionObj, imageScanData []cautils.ImageScanData) error {
-	if opaSessionObj == nil && len(imageScanData) == 0 {
+	if hp == nil {
+		return fmt.Errorf("failed to write HTML results: printer is nil")
+	}
+	if hp.writer == nil {
+		return fmt.Errorf("failed to write HTML results: output writer is nil")
+	}
+	if err := printer.PrepareOutput(hp.writer); err != nil {
+		return err
+	}
+	hasReport := opaSessionObj != nil && opaSessionObj.Report != nil
+	if !hasReport && len(imageScanData) == 0 {
 		return fmt.Errorf("failed to print results, missing data")
 	}
 
@@ -195,7 +219,7 @@ func (hp *HtmlPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.O
 	var resourceTableView ResourceTableView
 	var imageScanSummary *imageprinter.ImageScanSummary
 	var coverageData *HTMLCoverageData
-	if opaSessionObj != nil {
+	if hasReport {
 		resourceTableView = buildResourceTableView(opaSessionObj, hp.showSecrets)
 		coverageData = buildHTMLCoverageData(opaSessionObj)
 	}
@@ -224,16 +248,23 @@ func (hp *HtmlPrinter) Score(score float32) {
 }
 
 func buildResourceTableView(opaSessionObj *cautils.OPASessionObj, showSecrets bool) ResourceTableView {
+	if opaSessionObj == nil {
+		return nil
+	}
 	resourceTableView := make(ResourceTableView, 0)
+	var summary *reportsummary.SummaryDetails
+	if opaSessionObj.Report != nil {
+		summary = &opaSessionObj.Report.SummaryDetails
+	}
 	for resourceID, result := range opaSessionObj.ResourcesResult {
-		if cautils.ResourceStatus(&opaSessionObj.Report.SummaryDetails, &result).IsFailed() {
+		if cautils.ResourceStatus(summary, &result).IsFailed() {
 			resource, ok := opaSessionObj.GetResource(resourceID)
 			if !ok || resource == nil {
 				logger.L().Debug("resource missing from AllResources, skipping",
 					helpers.String("resourceID", resourceID))
 				continue
 			}
-			ctlResults := buildResourceControlResultTable(result.AssociatedControls, &opaSessionObj.Report.SummaryDetails, resource, showSecrets)
+			ctlResults := buildResourceControlResultTable(result.AssociatedControls, summary, resource, showSecrets, opaSessionObj.PreservedValuesForResource(resourceID))
 			resourceTableView = append(resourceTableView, ResourceResult{resource, ctlResults})
 		}
 	}
@@ -241,26 +272,32 @@ func buildResourceTableView(opaSessionObj *cautils.OPASessionObj, showSecrets bo
 	return resourceTableView
 }
 
-func buildResourceControlResult(resourceControl resourcesresults.ResourceAssociatedControl, control reportsummary.IControlSummary, resource workloadinterface.IMetadata, showSecrets bool) ResourceControlResult {
-	ctlSeverity := apis.ControlSeverityToString(control.GetScoreFactor())
+func buildResourceControlResult(resourceControl resourcesresults.ResourceAssociatedControl, control reportsummary.IControlSummary, resource workloadinterface.IMetadata, showSecrets bool, preserved ...map[string]string) ResourceControlResult {
+	ctlSeverity := ""
+	if control != nil {
+		ctlSeverity = apis.ControlSeverityToString(control.GetScoreFactor())
+	}
 	ctlName := resourceControl.GetName()
 	ctlID := resourceControl.GetID()
 	ctlURL := cautils.GetControlLink(resourceControl.GetID())
-	failedPaths := AssistedRemediationPathsWithCurrentValuesFiltered(&resourceControl, resource, showSecrets)
+	failedPaths := AssistedRemediationPathsWithCurrentValuesFiltered(&resourceControl, resource, showSecrets, preserved...)
 	addContainerNameToAssistedRemediation(resource, &failedPaths)
 
 	return ResourceControlResult{ctlSeverity, ctlName, ctlID, ctlURL, failedPaths}
 }
 
-func buildResourceControlResultTable(resourceControls []resourcesresults.ResourceAssociatedControl, summaryDetails *reportsummary.SummaryDetails, resource workloadinterface.IMetadata, showSecrets bool) []ResourceControlResult {
+func buildResourceControlResultTable(resourceControls []resourcesresults.ResourceAssociatedControl, summaryDetails *reportsummary.SummaryDetails, resource workloadinterface.IMetadata, showSecrets bool, preserved ...map[string]string) []ResourceControlResult {
 	var ctlResults []ResourceControlResult
 	for _, resourceControl := range resourceControls {
 		if cautils.ControlStatus(summaryDetails, &resourceControl).IsFailed() {
-			control := summaryDetails.Controls.GetControl(reportsummary.EControlCriteriaID, resourceControl.GetID())
+			var control reportsummary.IControlSummary
+			if summaryDetails != nil && summaryDetails.Controls != nil {
+				control = summaryDetails.Controls.GetControl(reportsummary.EControlCriteriaID, resourceControl.GetID())
+			}
 			if control == nil {
 				continue
 			}
-			ctlResult := buildResourceControlResult(cautils.EvidenceControl(summaryDetails, resourceControl), control, resource, showSecrets)
+			ctlResult := buildResourceControlResult(cautils.EvidenceControl(summaryDetails, resourceControl), control, resource, showSecrets, preserved...)
 
 			ctlResults = append(ctlResults, ctlResult)
 		}
@@ -271,8 +308,8 @@ func buildResourceControlResultTable(resourceControls []resourcesresults.Resourc
 
 // CloseWriter closes the HTML output writer, returning any error from flushing or closing.
 func (p *HtmlPrinter) CloseWriter() error {
-	if p.writer != nil && p.writer != os.Stdout {
-		return p.writer.Close()
+	if p != nil && p.writer != nil && p.writer != os.Stdout {
+		return printer.CloseOutput(p.writer)
 	}
 	return nil
 }

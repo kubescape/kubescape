@@ -81,9 +81,23 @@ func DownloadSupportCommands() []string {
 }
 
 func (ks *Kubescape) Download(downloadInfo *metav1.DownloadInfo) (*metav1.DownloadResult, error) {
+	if downloadInfo == nil {
+		return nil, errors.New("uninitialized download parameters")
+	}
+
 	setPathAndFilename(downloadInfo)
 	if err := os.MkdirAll(downloadInfo.Path, downloadDirPerm); err != nil {
 		return nil, fmt.Errorf("failed to create download directory %q: %w", downloadInfo.Path, err)
+	}
+	// setPathAndFilename also keeps names such as frameworks.json.bak as a
+	// file name, and a bulk download ignores any of them, so warn whenever one
+	// is set.
+	if downloadInfo.Target == TargetFramework && downloadInfo.Identifier == "" &&
+		downloadInfo.FileName != "" {
+		logger.L().Ctx(ks.Context()).Warning(
+			"Ignoring output filename because bulk framework downloads write individual JSON files. Specify a framework name to write a single JSON file",
+			helpers.String("filename", downloadInfo.FileName),
+			helpers.String("directory", downloadInfo.Path))
 	}
 	files, err := downloadArtifact(ks.Context(), downloadInfo, downloadFunc)
 	if err != nil {
@@ -160,9 +174,15 @@ func downloadArtifacts(ctx context.Context, downloadInfo *metav1.DownloadInfo) (
 		TargetFramework:      downloadFramework,
 		TargetAttackTracks:   downloadAttackTracks,
 	}
+	artifactOrder := []string{
+		TargetControlsInputs,
+		TargetExceptions,
+		TargetFramework,
+		TargetAttackTracks,
+	}
 	var files []string
 	var errs []error
-	for artifact := range artifacts {
+	for _, artifact := range artifactOrder {
 		artifactFiles, err := downloadArtifact(ctx, &metav1.DownloadInfo{
 			Target:    artifact,
 			Path:      downloadInfo.Path,
@@ -266,7 +286,7 @@ func downloadFramework(ctx context.Context, downloadInfo *metav1.DownloadInfo) (
 
 	tenant := tenantConfigFunc(ctx, downloadInfo.AccountID, downloadInfo.AccessKey, "", "", kubernetesAPIFunc())
 
-	g, err := policyGetterFunc(ctx, nil, tenant.GetAccountID(), true, nil, false)
+	g, err := policyGetterFunc(ctx, nil, tenant.GetAccountID(), true, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +388,7 @@ func downloadControl(ctx context.Context, downloadInfo *metav1.DownloadInfo) ([]
 
 	tenant := tenantConfigFunc(ctx, downloadInfo.AccountID, downloadInfo.AccessKey, "", "", kubernetesAPIFunc())
 
-	g, err := policyGetterFunc(ctx, nil, tenant.GetAccountID(), false, nil, false)
+	g, err := policyGetterFunc(ctx, nil, tenant.GetAccountID(), false, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -380,20 +400,24 @@ func downloadControl(ctx context.Context, downloadInfo *metav1.DownloadInfo) ([]
 			return nil, err
 		}
 		var files []string
+		var errs []error
 		for _, listEntry := range controls {
 			controlID := strings.Split(listEntry, "|")[0]
 			control, err := g.GetControl(controlID)
 			if err != nil {
 				logger.L().Ctx(ctx).Warning("failed to download control", helpers.String("ID", controlID), helpers.Error(err))
+				errs = append(errs, fmt.Errorf("failed to download control ID %q: %w", controlID, err))
 				continue
 			}
 			if control == nil {
 				logger.L().Ctx(ctx).Warning("failed to download control - received empty objects", helpers.String("ID", controlID))
+				errs = append(errs, fmt.Errorf("failed to download control ID %q - received empty objects", controlID))
 				continue
 			}
 			filename, err := getter.PolicyCacheFilename(controlID)
 			if err != nil {
 				logger.L().Ctx(ctx).Warning("skipping control with invalid ID", helpers.String("ID", controlID), helpers.Error(err))
+				errs = append(errs, fmt.Errorf("failed to derive filename for control ID %q: %w", controlID, err))
 				continue
 			}
 			downloadTo := filepath.Join(downloadInfo.Path, filename)
@@ -404,7 +428,7 @@ func downloadControl(ctx context.Context, downloadInfo *metav1.DownloadInfo) ([]
 			logger.L().Success("Downloaded", helpers.String("artifact", downloadInfo.Target), helpers.String("ID", controlID), helpers.String("path", downloadTo))
 			files = append(files, downloadTo)
 		}
-		return files, nil
+		return files, errors.Join(errs...)
 	}
 	if downloadInfo.FileName == "" {
 		filename, err := getter.PolicyCacheFilename(downloadInfo.Identifier)

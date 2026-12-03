@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/internal/testutils"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -455,6 +456,20 @@ func TestLoadPolicyMultiPathFallback(t *testing.T) {
 		require.Equal(t, "MyFramework", fws[0].Name)
 	})
 
+	t.Run("GetFrameworks skips non-framework JSON objects with empty name", func(t *testing.T) {
+		t.Parallel()
+
+		tmpDir := t.TempDir()
+		controlsInputsPath := writeFile(t, tmpDir, "controls-inputs.json", `{"allowedRegistries": ["docker.io"]}`)
+		validPath := writeFile(t, tmpDir, "nsa.json", `{"name": "nsa", "controls": []}`)
+
+		p := NewLoadPolicy([]string{controlsInputsPath, validPath})
+		fws, err := p.GetFrameworks()
+		require.NoError(t, err)
+		require.Len(t, fws, 1)
+		require.Equal(t, "nsa", fws[0].Name)
+	})
+
 	t.Run("ListFrameworks skips missing file and returns names from valid files", func(t *testing.T) {
 		t.Parallel()
 
@@ -536,6 +551,82 @@ func TestLoadPolicy_DirectoryRejected(t *testing.T) {
 	_, err := p.GetExceptions(context.Background(), "")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "is a directory, not a file")
+}
+
+// TestReadControlsInputsFile: the file is held to the rules GetControlsInputs
+// applies, and every refusal keeps its cause.
+func TestReadControlsInputsFile(t *testing.T) {
+	write := func(t *testing.T, content string) string {
+		path := filepath.Join(t.TempDir(), "controls-inputs.json")
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		return path
+	}
+
+	t.Run("a JSON object of control inputs is decoded", func(t *testing.T) {
+		inputs, err := ReadControlsInputsFile(write(t, `{"key1":["val1","val2"],"key2":[]}`))
+
+		require.NoError(t, err)
+		assert.Equal(t, map[string][]string{"key1": {"val1", "val2"}, "key2": {}}, inputs)
+	})
+	t.Run("an empty object decodes to no inputs", func(t *testing.T) {
+		inputs, err := ReadControlsInputsFile(write(t, `{}`))
+
+		require.NoError(t, err)
+		assert.Empty(t, inputs)
+	})
+	t.Run("a missing file", func(t *testing.T) {
+		_, err := ReadControlsInputsFile(filepath.Join(t.TempDir(), "missing.json"))
+
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+	t.Run("a file that is not a JSON object of control inputs", func(t *testing.T) {
+		_, err := ReadControlsInputsFile(write(t, `["key1"]`))
+
+		require.Error(t, err)
+	})
+	t.Run("a directory", func(t *testing.T) {
+		_, err := ReadControlsInputsFile(t.TempDir())
+
+		require.ErrorContains(t, err, "is a directory, not a file")
+	})
+	t.Run("an oversized file", func(t *testing.T) {
+		path := write(t, "")
+		require.NoError(t, os.Truncate(path, maxPolicyFileBytes+1))
+
+		_, err := ReadControlsInputsFile(path)
+
+		require.ErrorIs(t, err, ErrPolicyTooLarge)
+	})
+}
+
+func TestReadPolicyFile(t *testing.T) {
+	write := func(t *testing.T, body string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "policy.json")
+		require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
+		return p
+	}
+
+	t.Run("a valid file", func(t *testing.T) {
+		content := `{"key1":["val1","val2"]}`
+		data, err := ReadPolicyFile(write(t, content))
+		require.NoError(t, err)
+		assert.Equal(t, []byte(content), data)
+	})
+	t.Run("a missing file", func(t *testing.T) {
+		_, err := ReadPolicyFile(filepath.Join(t.TempDir(), "missing.json"))
+		require.Error(t, err)
+	})
+	t.Run("a directory", func(t *testing.T) {
+		_, err := ReadPolicyFile(t.TempDir())
+		require.ErrorContains(t, err, "is a directory, not a file")
+	})
+	t.Run("an oversized file", func(t *testing.T) {
+		path := write(t, "")
+		require.NoError(t, os.Truncate(path, maxPolicyFileBytes+1))
+		_, err := ReadPolicyFile(path)
+		require.ErrorIs(t, err, ErrPolicyTooLarge)
+	})
 }
 
 func writeTempJSONControlInputs(t testing.TB) (string, map[string][]string) {

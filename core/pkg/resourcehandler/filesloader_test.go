@@ -6,17 +6,22 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	gitv5 "github.com/go-git/go-git/v5"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	helmchart "helm.sh/helm/v3/pkg/chart"
+	helmchartutil "helm.sh/helm/v3/pkg/chartutil"
 )
 
 func drainFileResourceStream(batchChan <-chan *cautils.ResourceBatch, errChan <-chan error, setupErr error) ([]*cautils.ResourceBatch, []error) {
@@ -402,17 +407,74 @@ spec:
 // best-effort and drops the whole chart on any template error, so excluding templates/ unconditionally
 // would make those resources reach neither loader and vanish silently. Regression guard for the #2501
 // review: templates/ is excluded only for charts that rendered without errors.
-func TestGetResourcesFromPath_ScansTemplatesOfChartThatFailedToRender(t *testing.T) {
-	_, workloads, _, err := getResourcesFromPath(context.TODO(), "../../cautils/testdata/helm_chart_broken", cautils.HelmValueOptions{}, nil)
-	require.NoError(t, err)
+func TestGetResourcesFromPath_FailsWhenScannedChartFailsToRender(t *testing.T) {
+	_, _, _, err := getResourcesFromPath(context.TODO(), "../../cautils/testdata/helm_chart_broken/brokenchart", cautils.HelmValueOptions{}, nil)
+	require.ErrorIs(t, err, cautils.ErrHelmRenderFailed)
+	assert.Contains(t, err.Error(), "brokenchart")
+}
 
-	var found bool
+// A chart Helm cannot load is never rendered. When it is the scanned input, the
+// scan fails with the cause rather than as an input with no resources.
+func TestGetResourcesFromPath_FailsWhenScannedChartFailsToLoad(t *testing.T) {
+	chartDir := filepath.Join(t.TempDir(), "chart")
+	require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: unloadable\nversion: 0.1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "values.yaml"), []byte("- a\n- b\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "sa.yaml"), []byte("apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: sa\n"), 0o600))
+
+	_, _, _, err := getResourcesFromPath(context.TODO(), chartDir, cautils.HelmValueOptions{}, nil)
+
+	require.ErrorIs(t, err, cautils.ErrHelmLoadFailed)
+	assert.NotErrorIs(t, err, cautils.ErrNoManifestFiles)
+	assert.Contains(t, err.Error(), "values.yaml", "the cause is in the error, not only in a warning")
+}
+
+func TestGetResourcesFromPath_SkipsTemplatesOfNestedChartThatFailedToLoad(t *testing.T) {
+	dir := t.TempDir()
+	chartDir := filepath.Join(dir, "chart")
+	require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: unloadable\nversion: 0.1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "values.yaml"), []byte("- a\n- b\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "sa.yaml"), []byte("apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: sa\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: plain\nspec:\n  containers:\n    - name: c\n      image: nginx\n"), 0o600))
+
+	_, workloads, skips, err := getResourcesFromPath(context.TODO(), dir, cautils.HelmValueOptions{}, nil)
+	require.NoError(t, err, "a broken chart inside a broader scan must not fail the scan")
+
+	names := make([]string, 0, len(workloads))
 	for _, w := range workloads {
-		if w.GetKind() == "ServiceAccount" && w.GetName() == "important-sa" {
-			found = true
-		}
+		names = append(names, w.GetName())
 	}
-	assert.True(t, found, "a static template of a chart that failed to render must still be scanned")
+	assert.Equal(t, []string{"plain"}, names, "templates of a chart that failed to load must not be scanned as plain YAML")
+	require.Len(t, skips, 1)
+	assert.Equal(t, "unrendered Helm template: its chart was not rendered", skips[0].Reason)
+}
+
+func TestGetResourcesFromPath_SkipsTemplatesOfNestedChartThatFailedToRender(t *testing.T) {
+	dir := t.TempDir()
+	chartDir := filepath.Join(dir, "chart")
+	require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: broken\nversion: 0.1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "sa.yaml"), []byte(`apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ required "name is required" .Values.name }}
+`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "static.yaml"), []byte("apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: static-sa\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: plain\nspec:\n  containers:\n    - name: c\n      image: nginx\n"), 0o600))
+
+	_, workloads, skips, err := getResourcesFromPath(context.TODO(), dir, cautils.HelmValueOptions{}, nil)
+	require.NoError(t, err, "a broken chart inside a broader scan must not fail the scan")
+
+	names := make([]string, 0, len(workloads))
+	for _, w := range workloads {
+		names = append(names, w.GetName())
+	}
+	assert.Equal(t, []string{"plain"}, names, "templates of a chart that failed to render must not be scanned as plain YAML")
+	require.Len(t, skips, 2)
+	for _, skip := range skips {
+		assert.Equal(t, "unrendered Helm template: its chart was not rendered", skip.Reason)
+	}
 }
 
 func createMockGitRepo(t *testing.T, hasOrigin bool) string {
@@ -634,13 +696,23 @@ esac
 func TestGetResourcesFromPath_RendersNestedKustomizeDirectoryWithPreciseOwnership(t *testing.T) {
 	repoRoot := t.TempDir()
 	appDir := filepath.Join(repoRoot, "app")
+	sharedDir := filepath.Join(repoRoot, "shared")
 	require.NoError(t, os.MkdirAll(appDir, 0o750))
+	require.NoError(t, os.MkdirAll(sharedDir, 0o750))
+	// External resources must be referenced through a base directory with its
+	// own Kustomization, rather than loading an individual file outside appDir.
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "kustomization.yaml"), []byte(`apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namePrefix: base-
+resources:
+  - shared.yaml
+`), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(appDir, "kustomization.yaml"), []byte(`apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namePrefix: prod-
 resources:
   - deployment.yaml
-  - ../shared.yaml
+  - ../shared
 `), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(appDir, "deployment.yaml"), []byte(`apiVersion: apps/v1
 kind: Deployment
@@ -659,7 +731,7 @@ spec:
         - name: app
           image: nginx:1.27
 `), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "shared.yaml"), []byte(`apiVersion: v1
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "shared.yaml"), []byte(`apiVersion: v1
 kind: ConfigMap
 metadata:
   name: shared
@@ -679,17 +751,21 @@ metadata:
 	require.NoError(t, err)
 
 	counts := map[string]int{}
-	var renderedDeployment workloadinterface.IMetadata
+	var renderedDeployment, renderedShared workloadinterface.IMetadata
 	for _, workload := range workloads {
 		counts[workload.GetKind()+"/"+workload.GetName()]++
 		if workload.GetKind() == "Deployment" && workload.GetName() == "prod-app" {
 			renderedDeployment = workload
 		}
+		if workload.GetKind() == "ConfigMap" && workload.GetName() == "prod-base-shared" {
+			renderedShared = workload
+		}
 	}
 
 	assert.Equal(t, 1, counts["Deployment/prod-app"], "the nested Kustomize output must be scanned")
 	assert.Zero(t, counts["Deployment/app"], "the untransformed source manifest must not also be scanned")
-	assert.Equal(t, 1, counts["ConfigMap/prod-shared"], "a referenced source outside the Kustomize directory must be owned by the render")
+	assert.Equal(t, 1, counts["ConfigMap/prod-base-shared"], "a referenced base outside the Kustomize directory must be included in the render")
+	assert.Equal(t, 1, counts["ConfigMap/base-shared"], "the sibling base is also independently discovered during a broad scan")
 	assert.Zero(t, counts["ConfigMap/shared"], "the external source must not also be scanned raw")
 	assert.Zero(t, counts["Kustomization/"], "the Kustomization file is build input, not a workload")
 	assert.Equal(t, 1, counts["ConfigMap/unreferenced"], "an unreferenced manifest beside the Kustomization must remain")
@@ -699,8 +775,16 @@ metadata:
 	source, ok := sources[renderedDeployment.GetID()]
 	require.True(t, ok)
 	assert.Equal(t, reporthandling.SourceTypeKustomizeDirectory, source.FileType)
-	assert.Equal(t, "app", filepath.ToSlash(source.RelativePath))
-	assert.Equal(t, appDir, source.KustomizeDirectoryName)
+	assert.Equal(t, "app/deployment.yaml", filepath.ToSlash(source.RelativePath),
+		"a rendered resource is attributed to the file Kustomize read it from, not only to the directory")
+	assert.Equal(t, appDir, source.KustomizeDirectoryName, "the directory is still recorded")
+
+	require.NotNil(t, renderedShared)
+	sharedSource, ok := sources[renderedShared.GetID()]
+	require.True(t, ok)
+	assert.Equal(t, "shared/shared.yaml", filepath.ToSlash(sharedSource.RelativePath),
+		"a source outside the Kustomize directory is attributed to that file")
+	assert.Equal(t, appDir, sharedSource.KustomizeDirectoryName)
 }
 
 func TestGetResourcesFromPath_NestedKustomizeOwnsReferencedHelmChart(t *testing.T) {
@@ -759,7 +843,7 @@ func TestGetResourcesFromPath_NestedKustomizeHelmCRDOwnershipFollowsIncludeCRDs(
 
 			repoRoot := t.TempDir()
 			appDir := filepath.Join(repoRoot, "app")
-			chartDir := filepath.Join(repoRoot, "vendor", "charts", "app")
+			chartDir := filepath.Join(appDir, "vendor", "charts", "app")
 			require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o750))
 			require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "crds"), 0o750))
 			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: app\nversion: 0.1.0\n"), 0o600))
@@ -787,7 +871,7 @@ spec:
 			require.NoError(t, os.WriteFile(filepath.Join(appDir, "kustomization.yaml"), []byte(fmt.Sprintf(`apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 helmGlobals:
-  chartHome: ../vendor/charts
+  chartHome: vendor/charts
 helmCharts:
   - name: app
     releaseName: app
@@ -897,6 +981,95 @@ func TestGetResourcesFromPathRejectsDirectoryWithoutKubernetesResources(t *testi
 	assert.Contains(t, err.Error(), "no scannable Kubernetes resources")
 }
 
+func TestGetResourcesFromPathWithInvalidManifest(t *testing.T) {
+	cases := []struct {
+		name     string
+		prepare  func(t *testing.T, dir string) string
+		manifest string
+		content  string
+		kind     string
+		source   string
+	}{
+		{
+			name: "Helm chart with invalid YAML helper",
+			prepare: func(t *testing.T, dir string) string {
+				return createTestHelmChartHelper(t, dir, "example")
+			},
+			manifest: "helper.yaml",
+			content:  "pattern: \"v?\\d+\"\n",
+			kind:     "Deployment",
+			source:   reporthandling.SourceTypeHelmChart,
+		},
+		{
+			name: "parent directory with Helm chart and invalid JSON helper",
+			prepare: func(t *testing.T, dir string) string {
+				createTestHelmChartHelper(t, dir, "example")
+				return dir
+			},
+			manifest: "helper.json",
+			content:  "{\"title\": \"{{ include \"example\" . }}\"}\n",
+			kind:     "Deployment",
+			source:   reporthandling.SourceTypeHelmChart,
+		},
+		{
+			name: "Terraform directory",
+			prepare: func(t *testing.T, dir string) string {
+				writeTerraformFixture(t, dir, terraformPodFixture)
+				return dir
+			},
+			kind:   "Pod",
+			source: "Terraform",
+		},
+		{
+			name: "directory with generated Kustomize resource",
+			prepare: func(t *testing.T, dir string) string {
+				app := filepath.Join(dir, "app")
+				require.NoError(t, os.Mkdir(app, 0o750))
+				require.NoError(t, os.WriteFile(filepath.Join(app, "kustomization.yaml"), []byte("configMapGenerator:\n  - name: generated\n    literals:\n      - key=value\n"), 0o600))
+				return dir
+			},
+			kind:   "ConfigMap",
+			source: reporthandling.SourceTypeKustomizeDirectory,
+		},
+		{
+			name: "empty Helm chart",
+			prepare: func(t *testing.T, dir string) string {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "Chart.yaml"), []byte("apiVersion: v2\nname: empty\nversion: 0.1.0\n"), 0o600))
+				return dir
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := tc.prepare(t, t.TempDir())
+			name, content := tc.manifest, tc.content
+			if name == "" {
+				name, content = "bad.yaml", "pattern: \"v?\\d+\"\n"
+			}
+			invalid := filepath.Join(dir, name)
+			require.NoError(t, os.WriteFile(invalid, []byte(content), 0o600))
+
+			sources, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+			if tc.kind == "" {
+				require.ErrorIs(t, err, cautils.ErrManifestsNotLoaded)
+				assert.Empty(t, workloads)
+			} else {
+				require.NoError(t, err)
+				require.Len(t, workloads, 1)
+				assert.Equal(t, tc.kind, workloads[0].GetKind())
+				assert.Equal(t, tc.source, sources[workloads[0].GetID()].FileType)
+			}
+			require.Len(t, skips, 1)
+			assert.Equal(t, invalid, skips[0].Path)
+			assert.Contains(t, skips[0].Reason, "parse error")
+
+			_, _, _, err = getResourcesFromPath(context.Background(), invalid, cautils.HelmValueOptions{}, nil)
+			require.ErrorIs(t, err, cautils.ErrManifestsNotLoaded)
+		})
+	}
+}
+
 const terraformPodFixture = `
 resource "kubernetes_pod_v1" "example" {
   metadata {
@@ -917,6 +1090,71 @@ func writeTerraformFixture(t *testing.T, dir, contents string) string {
 	path := filepath.Join(dir, "main.tf")
 	require.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
 	return path
+}
+
+func TestGetResourcesFromPathReportsUnreadableFolder(t *testing.T) {
+	dir := t.TempDir()
+	writeTerraformFixture(t, dir, terraformPodFixture)
+	unreadable := filepath.Join(dir, "cache")
+	require.NoError(t, os.Mkdir(unreadable, 0o700))
+	require.NoError(t, os.Chmod(unreadable, 0))
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
+	if _, err := os.ReadDir(unreadable); err == nil {
+		t.Skip("filesystem permissions are not enforced for the test user")
+	}
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1, "the Terraform pod next to the folder is still scanned")
+	require.Len(t, skips, 1, "the folder lowers scan coverage")
+	assert.Equal(t, unreadable, skips[0].Path)
+	assert.Contains(t, skips[0].Reason, cautils.ErrUnreadableDirectory.Error())
+}
+
+func TestGetResourcesFromPathReportsUnreadableFolderInKustomizeInput(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "kustomization.yaml"), []byte("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n- pod.yaml\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: app\nspec:\n  containers:\n  - name: app\n    image: nginx:1.27.0\n"), 0o600))
+	unreadable := filepath.Join(dir, "cache")
+	require.NoError(t, os.Mkdir(unreadable, 0o700))
+	require.NoError(t, os.Chmod(unreadable, 0))
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
+	if _, err := os.ReadDir(unreadable); err == nil {
+		t.Skip("filesystem permissions are not enforced for the test user")
+	}
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1, "the pod from the Kustomization is still scanned")
+	require.Len(t, skips, 1, "the folder lowers scan coverage")
+	assert.Equal(t, unreadable, skips[0].Path)
+	assert.Contains(t, skips[0].Reason, cautils.ErrUnreadableDirectory.Error())
+}
+
+func TestGetResourcesFromPath_KustomizeFolderReportsWorkspaceEscapingFile(t *testing.T) {
+	workspace := t.TempDir()
+	kustomizeDir := filepath.Join(workspace, "app")
+	require.NoError(t, os.MkdirAll(kustomizeDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(kustomizeDir, "kustomization.yaml"), []byte("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - pod.yaml\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(kustomizeDir, "pod.yaml"), []byte(singlePodManifest), 0o600))
+
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.yaml")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("apiVersion: v1\nmetadata: [unterminated\n"), 0o600))
+	escapingLink := filepath.Join(kustomizeDir, "escape.yaml")
+	if err := os.Symlink(outsideFile, escapingLink); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), kustomizeDir, cautils.HelmValueOptions{}, nil, workspace)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	require.Len(t, skips, 1)
+	assert.Equal(t, escapingLink, skips[0].Path)
+	assert.Equal(t, "file or symlink target escapes workspace root", skips[0].Reason)
 }
 
 func TestGetResourcesFromPathLoadsTerraformOnlyDirectory(t *testing.T) {
@@ -1013,6 +1251,43 @@ func TestGetResourcesFromPathKeepsNoManifestErrorForUnsupportedTerraformOnlyDire
 	assert.Nil(t, sources)
 	assert.Nil(t, workloads)
 	assert.Empty(t, skips)
+}
+
+// A folder whose only Terraform resources are all left out is not a folder
+// without manifests. The error says nothing could be scanned, and why.
+func TestGetResourcesFromPathExplainsTerraformOnlyDirectoryWithEveryResourceLeftOut(t *testing.T) {
+	for name, contents := range map[string]string{
+		"variable without a value": `variable "img" {}
+
+resource "kubernetes_pod_v1" "p" {
+  metadata { name = "p" }
+  spec {
+    container {
+      name  = "c"
+      image = var.img
+    }
+  }
+}
+`,
+		"yamldecode manifest": `resource "kubernetes_manifest" "m" {
+  manifest = yamldecode("{apiVersion: v1, kind: Pod, metadata: {name: decoded}}")
+}
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeTerraformFixture(t, dir, contents)
+
+			_, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+
+			require.Error(t, err)
+			assert.Nil(t, workloads)
+			require.Len(t, skips, 1)
+			assert.ErrorIs(t, err, ErrNoScannableResources)
+			assert.NotErrorIs(t, err, cautils.ErrNoManifestFiles)
+			assert.Contains(t, err.Error(), skips[0].Reason)
+		})
+	}
 }
 
 func TestGetResourcesFromPathLoadsMixedYamlAndTerraformDirectory(t *testing.T) {
@@ -1139,6 +1414,50 @@ metadata:
 	assert.Equal(t, 1, counts["ConfigMap/standalone"], "a manifest outside the Kustomize directory must still be scanned")
 }
 
+func TestGetResourcesFromPath_KustomizeInputReportsWhatItsBuildLeavesOut(t *testing.T) {
+	dir := t.TempDir()
+	write := func(path, contents string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(path))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o750))
+		require.NoError(t, os.WriteFile(full, []byte(contents), 0o600))
+	}
+	pod := func(name string) string {
+		return "apiVersion: v1\nkind: Pod\nmetadata:\n  name: " + name + "\nspec:\n  containers:\n  - name: c\n    image: nginx:1.27.0\n"
+	}
+	write("kustomization.yaml", "resources:\n- base\ncomponents:\n- components/used\n")
+	write("base/kustomization.yaml", "resources:\n- pod.yaml\n")
+	write("base/pod.yaml", pod("web"))
+	write("base/unused.yaml", pod("unused"))
+	write("components/used/kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\nlabels:\n- pairs:\n    team: a\n")
+	write("overlays/prod/kustomization.yaml", "resources:\n- ../../base\nnameSuffix: -prod\n")
+	write("overlays/prod/extra.yaml", pod("prod-extra"))
+	write("extra/loose.yaml", pod("loose"))
+	write("extra/notes.yaml", "owner: someone\n")
+	write("extra/broken.yaml", "apiVersion: v1\nkind: Pod\nmetadata: [\n")
+	write("chart/Chart.yaml", "apiVersion: v2\nname: chart\nversion: 0.1.0\n")
+	write("chart/templates/pod.yaml", pod("from-chart"))
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+	require.NoError(t, err)
+
+	var names []string
+	for _, workload := range workloads {
+		names = append(names, workload.GetName())
+	}
+	assert.ElementsMatch(t, []string{"web", "from-chart"}, names, "only the selected build and the chart below it are scanned")
+
+	var skipped []string
+	for _, skip := range skips {
+		rel, err := filepath.Rel(dir, skip.Path)
+		require.NoError(t, err)
+		skipped = append(skipped, filepath.ToSlash(rel))
+		assert.NotEmpty(t, skip.Reason)
+	}
+	assert.ElementsMatch(t, []string{"base/unused.yaml", "overlays/prod", "extra/loose.yaml", "extra/broken.yaml"}, skipped,
+		"what the selected build leaves out is listed, once per other Kustomize folder")
+}
+
 // TestExcludeFilesUnderDirectories asserts that only sources inside the given
 // directories are dropped: siblings that merely share an ancestor, or unrelated
 // files, survive. The containment check is directory-aware, so a root located
@@ -1204,6 +1523,67 @@ func TestExcludeFilesUnderDirectories_CanonicalizesSymlinkedDirs(t *testing.T) {
 	excludeFilesUnderDirectories(sources, []string{physicalApp})
 
 	assert.NotContains(t, sources, lexicalSource, "the input is under the physical directory, so it must be excluded")
+}
+
+// TestGetResourcesFromPath_RepositoryReachedThroughSymlink verifies that a scan of a
+// repository reached through a symlinked path still reports repository-relative
+// paths. go-git resolves the repository root, while discovered files keep the path
+// the scan was given; on macOS every temporary directory is such a path (/var is a
+// link to /private/var). Comparing the two forms produced "../<link>/..." or a
+// climb to the filesystem root, which SARIF and GitLab then reported as files
+// outside the repository.
+func TestGetResourcesFromPath_RepositoryReachedThroughSymlink(t *testing.T) {
+	const manifest = "k8s/pod.yaml"
+	repoRoot := newRepoWithUnusableGitMetadata(t, manifest)
+
+	link := filepath.Join(t.TempDir(), "linked-repo")
+	if err := os.Symlink(repoRoot, link); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	tests := []struct {
+		name     string
+		scanPath string
+	}{
+		// the link itself is the root: discovery used to list nothing below it
+		{name: "repository root scan", scanPath: link},
+		{name: "directory scan", scanPath: filepath.Join(link, "k8s")},
+		{name: "single file scan", scanPath: filepath.Join(link, filepath.FromSlash(manifest))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workloadIDToSource, workloads, _, err := getResourcesFromPath(context.Background(), tt.scanPath, cautils.HelmValueOptions{}, nil)
+			require.NoError(t, err)
+			require.Len(t, workloads, 1)
+
+			src, ok := workloadIDToSource[workloads[0].GetID()]
+			require.True(t, ok, "the workload must have a source")
+			assert.Equal(t, repoRoot, src.Path)
+			assert.Equal(t, manifest, filepath.ToSlash(src.RelativePath))
+		})
+	}
+}
+
+// TestGetResources_SymlinkedInputOutsideWorkspace pins that following a scan
+// input that is itself a symlink does not read past the workspace: the link is
+// inside it, its target is not.
+func TestGetResources_SymlinkedInputOutsideWorkspace(t *testing.T) {
+	wsDir := t.TempDir()
+	outsideDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "pod.yaml"), []byte(singlePodManifest), 0o600))
+	link := filepath.Join(wsDir, "linked")
+	if err := os.Symlink(outsideDir, link); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}, WorkspaceDir: wsDir}
+	session := cautils.NewOPASessionObj(context.Background(), nil, nil, scanInfo, nil)
+
+	_, workloads, _, _, _ := NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
+	assert.Empty(t, workloads, "a manifest outside the workspace must not be loaded")
+	require.Len(t, session.SkippedManifests, 1)
+	assert.Equal(t, filepath.Join(link, "pod.yaml"), session.SkippedManifests[0].Path)
+	assert.Contains(t, session.SkippedManifests[0].Reason, "escapes workspace root")
 }
 
 func TestHelmValueOptionsFromScanInfo(t *testing.T) {
@@ -1341,6 +1721,405 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			anchorInputs(context.Background(), tc.inputs)
 			assert.Equal(t, tc.want, entries(tc.inputs))
+		})
+	}
+}
+
+func TestGetResources_MultiInputPartialFailureRecoversValidManifests(t *testing.T) {
+	dir := t.TempDir()
+	validYaml := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(validYaml, []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: my-pod\nspec:\n  containers:\n  - name: c\n    image: nginx\n"), 0o600))
+
+	brokenChartDir := filepath.Join(dir, "brokenchart")
+	require.NoError(t, os.MkdirAll(filepath.Join(brokenChartDir, "templates"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(brokenChartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: broken\nversion: 0.1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(brokenChartDir, "templates", "sa.yaml"), []byte("apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: {{ required \"missing\" .Values.nonexistent }}\n"), 0o600))
+
+	match := reporthandling.RuleMatchObjects{
+		APIGroups:   []string{""},
+		APIVersions: []string{"v1"},
+		Resources:   []string{"pods"},
+	}
+	framework := *mockFramework("test-framework", []reporthandling.Control{
+		mockControl("test-control", []reporthandling.PolicyRule{
+			mockRule("test-rule", []reporthandling.RuleMatchObjects{match}, ""),
+		}),
+	})
+
+	// Multi-input scan: one valid manifest, one broken chart
+	scanInfo := &cautils.ScanInfo{
+		InputPatterns: []string{brokenChartDir, validYaml},
+	}
+	session := cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, scanInfo, nil)
+
+	_, allResources, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
+	require.NoError(t, err, "multi-input scan must not fail when at least one input is valid")
+	require.NotEmpty(t, allResources, "valid manifests must be loaded despite broken chart")
+
+	var names []string
+	for _, res := range allResources {
+		names = append(names, res.GetName())
+	}
+	assert.Contains(t, names, "my-pod")
+
+	// Verify broken chart is recorded in SkippedManifests
+	require.NotEmpty(t, session.SkippedManifests)
+	foundSkip := false
+	for _, sk := range session.SkippedManifests {
+		if strings.Contains(sk.Path, "brokenchart") {
+			foundSkip = true
+			break
+		}
+	}
+	assert.True(t, foundSkip, "broken chart must be recorded in SkippedManifests")
+}
+
+func TestGetResources_SingleBrokenInputFailsPromptly(t *testing.T) {
+	dir := t.TempDir()
+	brokenChartDir := filepath.Join(dir, "brokenchart")
+	require.NoError(t, os.MkdirAll(filepath.Join(brokenChartDir, "templates"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(brokenChartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: broken\nversion: 0.1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(brokenChartDir, "templates", "sa.yaml"), []byte("apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: {{ required \"missing\" .Values.nonexistent }}\n"), 0o600))
+
+	// Single input that fails must still return error promptly
+	scanInfo := &cautils.ScanInfo{
+		InputPatterns: []string{brokenChartDir},
+	}
+	session := cautils.NewOPASessionObj(context.Background(), nil, nil, scanInfo, nil)
+
+	_, _, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
+	require.Error(t, err, "single broken input must return error")
+	assert.ErrorIs(t, err, cautils.ErrHelmRenderFailed)
+}
+
+func createTestHelmChartHelper(t *testing.T, baseDir, chartName string) string {
+	chartDir := filepath.Join(baseDir, chartName)
+	require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte(fmt.Sprintf("apiVersion: v2\nname: %s\nversion: 0.1.0\n", chartName)), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "values.yaml"), []byte("replicaCount: 1\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "deployment.yaml"), []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-deploy
+spec:
+  replicas: 1
+  template:
+    metadata:
+      labels:
+        app: demo
+    spec:
+      containers:
+      - name: demo
+        image: nginx:latest
+`), 0o600))
+	return chartDir
+}
+
+func TestGetWorkloadFromHelmChart_WorkspaceContainment(t *testing.T) {
+	wsDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	inWsChart := createTestHelmChartHelper(t, wsDir, "in-ws-chart")
+	outsideChart := createTestHelmChartHelper(t, outsideDir, "outside-chart")
+
+	outsideValFile := filepath.Join(outsideDir, "outside-vals.yaml")
+	require.NoError(t, os.WriteFile(outsideValFile, []byte("replicaCount: 2\n"), 0o600))
+
+	outsideSecretFile := filepath.Join(outsideDir, "secret.txt")
+	require.NoError(t, os.WriteFile(outsideSecretFile, []byte("super-secret\n"), 0o600))
+
+	workloadRelPath := filepath.Join(inWsChart, "templates", "deployment.yaml")
+
+	t.Run("chart outside workspace is rejected", func(t *testing.T) {
+		outsideWlPath := filepath.Join(outsideChart, "templates", "deployment.yaml")
+		_, _, err := getWorkloadFromHelmChart(context.Background(), outsideChart, outsideChart, outsideWlPath, cautils.HelmValueOptions{}, 0, wsDir)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
+	})
+
+	t.Run("values file outside workspace is rejected", func(t *testing.T) {
+		valueOpts := cautils.HelmValueOptions{
+			ValueFiles: []string{outsideValFile},
+		}
+		_, _, err := getWorkloadFromHelmChart(context.Background(), inWsChart, inWsChart, workloadRelPath, valueOpts, 0, wsDir)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
+	})
+
+	t.Run("set-file outside workspace is rejected", func(t *testing.T) {
+		valueOpts := cautils.HelmValueOptions{
+			FileValues: []string{"secret=" + outsideSecretFile},
+		}
+		_, _, err := getWorkloadFromHelmChart(context.Background(), inWsChart, inWsChart, workloadRelPath, valueOpts, 0, wsDir)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
+	})
+
+	t.Run("valid in-workspace chart and files succeed", func(t *testing.T) {
+		inWsValFile := filepath.Join(wsDir, "in-ws-vals.yaml")
+		require.NoError(t, os.WriteFile(inWsValFile, []byte("replicaCount: 3\n"), 0o600))
+
+		valueOpts := cautils.HelmValueOptions{
+			ValueFiles: []string{inWsValFile},
+		}
+		sources, workloads, err := getWorkloadFromHelmChart(context.Background(), inWsChart, inWsChart, workloadRelPath, valueOpts, 0, wsDir)
+		require.NoError(t, err)
+		assert.NotEmpty(t, sources)
+		assert.Len(t, workloads, 1)
+		assert.Equal(t, "demo-deploy", workloads[0].GetName())
+	})
+
+	t.Run("omitted workspace permits outside chart without containment error", func(t *testing.T) {
+		outsideWlPath := filepath.Join(outsideChart, "templates", "deployment.yaml")
+		sources, workloads, err := getWorkloadFromHelmChart(context.Background(), outsideChart, outsideChart, outsideWlPath, cautils.HelmValueOptions{}, 0)
+		require.NoError(t, err)
+		assert.NotEmpty(t, sources)
+		assert.Len(t, workloads, 1)
+	})
+}
+
+func TestGetResources_ChartAndFileRoute_RelativePaths(t *testing.T) {
+	ctx := context.Background()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	chart := createTestHelmChartHelper(t, dir, "chart")
+	templateDir := filepath.Join(chart, "templates")
+	t.Chdir(dir)
+
+	assertScan := func(t *testing.T, filePath, workspaceDir, wantRoot, wantRelativePath string) {
+		t.Helper()
+		filePath = filepath.FromSlash(filePath)
+		scanInfo := &cautils.ScanInfo{
+			InputPatterns: []string{filePath},
+			ChartPath:     filepath.FromSlash("./chart"),
+			FilePath:      filePath,
+			WorkspaceDir:  workspaceDir,
+			ScanObject:    scanObject("apps/v1", "Deployment", "", "demo-deploy"),
+		}
+		session := cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, nil)
+
+		_, workloads, _, _, err := NewFileResourceHandler().GetResources(ctx, session, scanInfo)
+		require.NoError(t, err)
+		require.Len(t, workloads, 1)
+		require.NotNil(t, session.SingleResourceScan)
+		assert.Equal(t, "demo-deploy", session.SingleResourceScan.GetName())
+		for id := range workloads {
+			source, ok := session.ResourceSource[id]
+			require.True(t, ok, "missing source for %s", id)
+			assert.Equal(t, wantRoot, source.Path)
+			assert.Equal(t, wantRelativePath, source.RelativePath)
+			assert.Equal(t, chart, source.HelmPath)
+		}
+	}
+
+	t.Run("direct template path", func(t *testing.T) {
+		assertScan(t, "./chart/templates/deployment.yaml", "", templateDir, "deployment.yaml")
+	})
+	t.Run("template reached through symlink", func(t *testing.T) {
+		if err := os.Symlink(chart, filepath.Join(dir, "alias")); err != nil {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+		assertScan(t, "./alias/templates/deployment.yaml", dir, templateDir, "deployment.yaml")
+	})
+	t.Run("template in Git repository", func(t *testing.T) {
+		_, err := gitv5.PlainInit(dir, false)
+		require.NoError(t, err)
+		assertScan(t, "./chart/templates/deployment.yaml", "", dir, filepath.FromSlash("chart/templates/deployment.yaml"))
+	})
+}
+
+func TestGetResources_ChartAndFileRoute_SymlinkParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves parent path components lexically")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	chart := createTestHelmChartHelper(t, dir, "chart")
+	templates := filepath.Join(chart, "templates")
+	targetDir := filepath.Join(templates, "other")
+	linkTarget := filepath.Join(targetDir, "empty")
+	require.NoError(t, os.MkdirAll(linkTarget, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(targetDir, "deployment.yaml"), []byte("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: linked-deploy\n"), 0o600))
+	if err := os.Symlink(linkTarget, filepath.Join(templates, "link")); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	t.Chdir(dir)
+	filePath := filepath.FromSlash("./chart/templates/link/../deployment.yaml")
+	scanInfo := &cautils.ScanInfo{
+		InputPatterns: []string{filePath},
+		ChartPath:     filepath.FromSlash("./chart"),
+		FilePath:      filePath,
+		WorkspaceDir:  dir,
+		ScanObject:    scanObject("apps/v1", "Deployment", "", "linked-deploy"),
+	}
+	ctx := context.Background()
+	session := cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, nil)
+
+	_, workloads, _, _, err := NewFileResourceHandler().GetResources(ctx, session, scanInfo)
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	for id := range workloads {
+		source := session.ResourceSource[id]
+		assert.Equal(t, targetDir, source.Path)
+		assert.Equal(t, "deployment.yaml", source.RelativePath)
+	}
+}
+
+func TestGetWorkloadFromHelmChart_AmbiguousTemplateAlias(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	chart := createTestHelmChartHelper(t, dir, "chart")
+	templatePath := filepath.Join(chart, "templates", "deployment.yaml")
+	aliasPath := filepath.Join(dir, "alias.yaml")
+	if err := os.Symlink(templatePath, aliasPath); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	require.NoError(t, os.Symlink(templatePath, filepath.Join(chart, "templates", "second.yaml")))
+
+	_, _, err := getWorkloadFromHelmChart(ctx, aliasPath, chart, aliasPath, cautils.HelmValueOptions{}, 0)
+	require.ErrorContains(t, err, "matches multiple templates")
+	_, workloads, err := getWorkloadFromHelmChart(ctx, templatePath, chart, templatePath, cautils.HelmValueOptions{}, 0)
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+}
+
+func TestGetWorkloadFromHelmChart_PackagedDependency(t *testing.T) {
+	chart := createTestHelmChartHelper(t, t.TempDir(), "chart")
+	dependency := &helmchart.Chart{
+		Metadata:  &helmchart.Metadata{APIVersion: "v2", Name: "child", Version: "0.1.0"},
+		Templates: []*helmchart.File{{Name: "templates/pod.yaml", Data: []byte(singlePodManifest)}},
+	}
+	chartsDir := filepath.Join(chart, "charts")
+	_, err := helmchartutil.Save(dependency, chartsDir)
+	require.NoError(t, err)
+	templatePath := filepath.Join(chartsDir, "child", "templates", "pod.yaml")
+
+	assertTemplateMatch := func(t *testing.T) {
+		t.Helper()
+		_, workloads, err := getWorkloadFromHelmChart(context.Background(), templatePath, chart, templatePath, cautils.HelmValueOptions{}, 0)
+		require.NoError(t, err)
+		require.Len(t, workloads, 1)
+		assert.Equal(t, "test-pod", workloads[0].GetName())
+	}
+
+	t.Run("missing dependency directory", func(t *testing.T) {
+		_, err := os.Stat(templatePath)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		assertTemplateMatch(t)
+	})
+	t.Run("ignored file at dependency directory", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(chart, ".helmignore"), []byte("charts/child\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(chartsDir, "child"), []byte("ignored\n"), 0o600))
+		_, err := os.Stat(templatePath)
+		require.Error(t, err)
+		if runtime.GOOS != "windows" {
+			require.ErrorIs(t, err, syscall.ENOTDIR)
+		}
+		assertTemplateMatch(t)
+	})
+}
+
+func TestGetResources_ChartAndFileRoute_EnforcesWorkspaceContainment(t *testing.T) {
+	wsDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	inWsChart := createTestHelmChartHelper(t, wsDir, "ws-chart")
+	outsideChart := createTestHelmChartHelper(t, outsideDir, "outside-chart")
+
+	t.Run("rejects outside chart path when workspace configured", func(t *testing.T) {
+		scanInfo := &cautils.ScanInfo{
+			InputPatterns: []string{outsideChart},
+			ChartPath:     outsideChart,
+			FilePath:      filepath.Join(outsideChart, "templates", "deployment.yaml"),
+			WorkspaceDir:  wsDir,
+		}
+		session := cautils.NewOPASessionObj(context.Background(), nil, nil, scanInfo, nil)
+
+		_, _, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
+	})
+
+	t.Run("rejects outside set-file when workspace configured", func(t *testing.T) {
+		outsideFile := filepath.Join(outsideDir, "stolen.txt")
+		require.NoError(t, os.WriteFile(outsideFile, []byte("payload\n"), 0o600))
+
+		scanInfo := &cautils.ScanInfo{
+			InputPatterns:     []string{inWsChart},
+			ChartPath:         inWsChart,
+			FilePath:          filepath.Join(inWsChart, "templates", "deployment.yaml"),
+			WorkspaceDir:      wsDir,
+			HelmSetFileValues: []string{"custom=" + outsideFile},
+		}
+		session := cautils.NewOPASessionObj(context.Background(), nil, nil, scanInfo, nil)
+
+		_, _, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
+	})
+
+	t.Run("permits in-workspace chart and files", func(t *testing.T) {
+		scanInfo := &cautils.ScanInfo{
+			InputPatterns: []string{inWsChart},
+			ChartPath:     inWsChart,
+			FilePath:      filepath.Join(inWsChart, "templates", "deployment.yaml"),
+			WorkspaceDir:  wsDir,
+		}
+		session := cautils.NewOPASessionObj(context.Background(), nil, nil, scanInfo, nil)
+
+		_, _, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
+		require.NoError(t, err)
+	})
+}
+
+func TestGetResources_IgnoreFileError(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		validFirst   bool
+		includeValid bool
+	}{
+		{name: "single invalid input"},
+		{name: "invalid then valid", includeValid: true},
+		{name: "valid then invalid", includeValid: true, validFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badRoot := t.TempDir()
+			// A directory is rejected portably, even when tests run as root.
+			require.NoError(t, os.Mkdir(filepath.Join(badRoot, cautils.IgnoreFileName), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(badRoot, "bad.yaml"), []byte(singlePodManifest), 0o600))
+			inputs := []string{badRoot}
+			if tc.includeValid {
+				validPath := filepath.Join(t.TempDir(), "pod.yaml")
+				require.NoError(t, os.WriteFile(validPath, []byte(singlePodManifest), 0o600))
+				if tc.validFirst {
+					inputs = append([]string{validPath}, inputs...)
+				} else {
+					inputs = append(inputs, validPath)
+				}
+			}
+			match := reporthandling.RuleMatchObjects{
+				APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"},
+			}
+			framework := *mockFramework("test-framework", []reporthandling.Control{
+				mockControl("test-control", []reporthandling.PolicyRule{
+					mockRule("test-rule", []reporthandling.RuleMatchObjects{match}, ""),
+				}),
+			})
+			scanInfo := &cautils.ScanInfo{InputPatterns: inputs}
+			session := cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, scanInfo, nil)
+			_, resources, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
+			if !tc.includeValid {
+				require.ErrorIs(t, err, cautils.ErrIgnoreFileNotRegular)
+				assert.Empty(t, resources)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, resources, 1, "the valid input must still be scanned")
+			require.Len(t, session.SkippedManifests, 1)
+			assert.Equal(t, badRoot, session.SkippedManifests[0].Path)
+			assert.Contains(t, session.SkippedManifests[0].Reason, cautils.ErrIgnoreFileNotRegular.Error())
+			// The anonymizer hides this path in the reason.
+			assert.Equal(t, filepath.Join(badRoot, cautils.IgnoreFileName), session.SkippedManifests[0].IgnoreFile)
 		})
 	}
 }

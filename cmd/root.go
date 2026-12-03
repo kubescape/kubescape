@@ -3,10 +3,12 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/go-logger/zaplogger"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/cmd/completion"
 	"github.com/kubescape/kubescape/v4/cmd/config"
@@ -15,6 +17,7 @@ import (
 	"github.com/kubescape/kubescape/v4/cmd/download"
 	"github.com/kubescape/kubescape/v4/cmd/fix"
 	"github.com/kubescape/kubescape/v4/cmd/list"
+	"github.com/kubescape/kubescape/v4/cmd/lsp"
 	"github.com/kubescape/kubescape/v4/cmd/mcpserver"
 	"github.com/kubescape/kubescape/v4/cmd/operator"
 	"github.com/kubescape/kubescape/v4/cmd/patch"
@@ -68,12 +71,19 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 		Short:   "Kubescape is a tool for testing Kubernetes security posture. Docs: https://kubescape.io/docs/",
 		Example: ksExamples,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			// First: a command that speaks a protocol on standard output must not
+			// have anything else written there, and the logger is made below.
+			lsp.ClaimStdout(cmd)
 			k8sinterface.SetClusterContextName(rootInfo.KubeContext)
 			initLogger()
 			if err := initLoggerLevel(cmd); err != nil {
 				return err
 			}
-			if err := initEnvironment(ks.Context()); err != nil {
+			ctx := cmd.Context()
+			if ks != nil && ks.Context() != nil {
+				ctx = ks.Context()
+			}
+			if err := initEnvironment(ctx); err != nil {
 				return err
 			}
 			initCacheDir(cmd)
@@ -105,6 +115,46 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 	_ = rootCmd.PersistentFlags().MarkHidden("logger-name") // #nosec G104 -- flag is defined on this command; MarkHidden only errors for an unknown flag
 
 	rootCmd.PersistentFlags().StringVarP(&rootInfo.Logger, "logger", "l", helpers.InfoLevel.String(), fmt.Sprintf("Logger level. Supported: %s [$KS_LOGGER]", strings.Join(helpers.SupportedLevels(), "/")))
+
+	if err := rootCmd.RegisterFlagCompletionFunc(
+		"logger",
+		func(
+			cmd *cobra.Command,
+			args []string,
+			toComplete string,
+		) ([]string, cobra.ShellCompDirective) {
+			var matches []string
+
+			loggerName := rootInfo.LoggerName
+			if cmd != nil {
+				if flag := cmd.Flag("logger-name"); flag != nil && flag.Value.String() != "" {
+					loggerName = flag.Value.String()
+				}
+			}
+			if loggerName == "" {
+				loggerName = strings.TrimSpace(os.Getenv("KS_LOGGER_NAME"))
+			}
+
+			for _, level := range helpers.SupportedLevels() {
+				if strings.EqualFold(loggerName, zaplogger.LoggerName) && strings.EqualFold(level, "success") {
+					continue
+				}
+				if strings.HasPrefix(
+					strings.ToLower(level),
+					strings.ToLower(toComplete),
+				) {
+					if len(toComplete) <= len(level) {
+						matches = append(matches, toComplete+level[len(toComplete):])
+					}
+				}
+			}
+
+			return matches, cobra.ShellCompDirectiveNoFileComp
+		},
+	); err != nil {
+		panic(err)
+	}
+
 	rootCmd.PersistentFlags().StringVar(&rootInfo.CacheDir, "cache-dir", getter.DefaultLocalStore, "Cache directory [$KS_CACHE_DIR]")
 
 	rootCmd.PersistentFlags().StringVarP(&rootInfo.KubeContext, "kube-context", "", "", "Kube context. Default will use the current-context")
@@ -125,6 +175,7 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 	rootCmd.AddCommand(operator.GetOperatorCmd(ks))
 	rootCmd.AddCommand(prerequisites.GetPreReqCmd(ks))
 	rootCmd.AddCommand(mcpserver.GetMCPServerCmd())
+	rootCmd.AddCommand(lsp.GetLSPCmd(ks))
 	rootCmd.AddCommand(predict.GetPredictCmd())
 
 	// deprecated commands

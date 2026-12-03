@@ -68,6 +68,50 @@ kubescape mcpserver --transport sse --port 8080 --workspace /path/to/project
 
 The MCP server exposes the following tools to AI assistants:
 
+### Paging completed scan results
+
+`run_framework_security_scan`, `run_rbac_security_scan`,
+`run_network_security_scan`, `scan_controls`, `scan_workload`,
+`scan_local_iac`, and `scan_local_iac_controls` return at most 100 failed
+resources in their initial response. When more findings exist, the server
+retains the completed result and adds `scan_id`, `next_offset`, and
+`expires_at`. Findings are ordered by highest failed control severity, with resource ID breaking ties.
+
+Call `get_scan_results` in the **same MCP session** to retrieve subsequent
+pages without rescanning:
+
+```json
+{"scan_id": "<scan_id from the initial response>", "offset": 100, "limit": 100}
+```
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `scan_id` | string | Yes | Identifier returned by a scan |
+| `offset` | integer | No | Previous response's `next_offset`; default 0 |
+| `limit` | integer | No | Page size from 1 to 100; default 100 |
+
+Every page preserves the original `total_failed`, compliance score, framework,
+coverage metadata, and workload warnings. `returned_failed` counts entries on
+the current page. `truncated` indicates that the page contains only part of the
+complete scan, including on the final page. Follow `next_offset` until it is
+absent; do not use `truncated` to decide whether another page exists. An offset
+equal to `total_failed` returns an empty page; larger offsets are rejected.
+
+Snapshots expire after 10 minutes. Storage is process-local, limited to 16
+snapshots and 32 MiB of serialized scan JSON across sessions; older snapshots
+can be evicted before expiry. Restarting the server also removes snapshots.
+Expired, evicted, unknown, and other-session IDs all return
+`SCAN_RESULTS_UNAVAILABLE`; run the scan again to obtain a new snapshot.
+
+If a result exceeds the retention budget, or a client session is unavailable,
+the initial response still returns the first 100 failed resources and a
+`pagination_warning`, without continuation fields. Narrow the scan scope in
+that case. Scans with at most 100 failures do not create snapshots.
+
+Retention limits bound stored JSON, not peak scan memory or individual resource
+size. Reading a snapshot does not refresh its expiry. Snapshot results describe
+the completed scan and do not reflect later cluster or manifest changes.
+
 ### Vulnerability Tools
 
 #### `list_vulnerability_manifests`
@@ -157,6 +201,12 @@ Get detailed information about a specific CVE in a manifest, including affected 
 #### `analyze_vulnerability_exposure`
 
 Correlate known image vulnerabilities (from already-scanned `VulnerabilityManifest` objects) with how reachable each workload is: its NetworkPolicy ingress exposure and its external exposure through a Service, Ingress, or Gateway API route. With `include_identity` it also reports the ServiceAccount each vulnerable workload runs as and what the existing RBAC escalation analysis finds for it.
+
+Both `analyze_network_reachability` and `analyze_vulnerability_exposure` discover and list supported Cilium and Calico policy kinds. When an unsupported policy may affect an endpoint, or a policy source could not be fully checked, the affected direction reports `unknown`. The uncertainty contains a reason code and the providers involved. Vulnerability findings retain the Kubernetes NetworkPolicy classification in `network_policy_exposure` or `network_policy_egress_exposure` when the corresponding exposure is uncertain.
+
+StatefulSets with at least one CVE meeting `min_severity` use the labels of live Pods matched by controller UID. Pods in the `Failed` or `Succeeded` phase are excluded; nonterminal Pods with a deletion timestamp remain included during scale-down. If the Pod list contains a different controller UID for the same StatefulSet name and namespace, the response warns that the controller may have changed during analysis and qualifies the finding's exposure reason as unconfirmed for the current controller. Pods with a different controller UID remain excluded. This requires permission to **list Pods** in the requested namespace, or cluster-wide when no namespace is supplied; a failed Pod list returns a tool error. StatefulSets whose CVEs are all below the threshold do not require that read.
+
+If no owned nonterminal Pods are present, analysis uses the pod template and generated identity labels. When NetworkPolicy exposure depends on Pod index generation, it reports the widest result with an uncertainty warning. Fallback external exposure keeps the union of paths with and without index generation and warns if those path sets differ. Observed Pod labels determine Service matches directly, without an index-generation warning.
 
 **Parameters:**
 | Parameter | Type | Required | Description |
@@ -346,16 +396,22 @@ List configuration scan results per resource: the failed controls, most severe f
 
 #### `list_frameworks`
 
-List the names of the frameworks available for scanning (for example `NSA`, `MITRE`, `cis-v1.12.0`).
+List the names of the frameworks available for scanning in natural numerical order (for example `NSA`, `MITRE`, `cis-v1.2.0`, `cis-v1.12.0`).
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `search` | string | No | Optional case-insensitive substring to filter framework names (e.g. `cis`) |
 
 #### `list_controls`
 
-List the security controls with their IDs, names and the frameworks they belong to. Results are paginated to keep responses manageable. Use `framework` to filter to one framework.
+List the security controls with their IDs, names and the frameworks they belong to, naturally sorted by ID. Results are paginated to keep responses manageable. Use `framework` to filter to one framework, or `search` to match keywords across control IDs, names, and frameworks.
 
 **Parameters:**
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `framework` | string | No | Only controls of this framework, case-insensitive (see `list_frameworks`). An unknown name returns an error listing the valid ones |
+| `search` | string | No | Substring to search for in control IDs, names, or frameworks, case-insensitive (e.g. `"privileged"`, `"container"`, `"CIS-1.1"`) |
 | `limit` | number | No | Maximum number of controls per page (default 100, maximum 500) |
 | `offset` | number | No | Number of controls to skip (default 0); use the previous response's `next_offset` to fetch the next page |
 
@@ -368,6 +424,102 @@ List the security controls with their IDs, names and the frameworks they belong 
   "controls": [
     {"id": "C-0002", "name": "Prevent containers from allowing command execution", "frameworks": ["MITRE", "ArmoBest", "NSA", "AllControls", "ClusterScan"]},
     {"id": "C-0005", "name": "API server insecure port is enabled", "frameworks": ["ArmoBest", "NSA", "AllControls", "ClusterScan", "security"]}
+  ]
+}
+```
+
+#### `list_controls_config`
+
+List configurable control parameters, their resolved values (from cluster CRDs or policy defaults), descriptions, and the security controls that consume them. Useful for discovering which settings govern a failed control (e.g. `C-0016`) or inspecting active configuration values.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `control_id` | string | No | Optional control ID (e.g. `C-0016`) to only list configuration inputs read by that control |
+| `search` | string | No | Optional case-insensitive keyword to filter configuration entries by name, title, description, or control ID |
+
+**Response Fields:**
+| Field | Type | Description |
+|-------|------|-------------|
+| `name` | string | Configuration key name (as used in controls-config files and CRDs) |
+| `title` | string | Human-readable label declared by the controls |
+| `description` | string | Description of the configurable parameter and its effect |
+| `values` | array of strings | Current resolved values for the parameter |
+| `controls` | array of strings | Control IDs that evaluate this configuration parameter |
+
+**Example Response** (`control_id: "C-0016"`):
+```json
+[
+  {
+    "name": "imageRepositoryAllowList",
+    "title": "Allowed image repositories",
+    "description": "Repositories images may come from.",
+    "values": ["docker.io", "quay.io"],
+    "controls": ["C-0016", "C-0048"]
+  }
+]
+```
+
+#### `explain_control`
+
+Explain a Kubescape security control by ID, returning its metadata (name, description, severity, remediation guidance, and whether it has an auto-fix available through `kubescape fix`) and optionally including failing resources and specific failed paths from a local manifest (`path`) or an existing posture report JSON (`report_path`).
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `control_id` | string | Yes | The control ID to explain (e.g. `C-0017`) |
+| `path` | string | No | Path to a local YAML manifest file or directory to scan for control failures. Mutually exclusive with `report_path` |
+| `report_path` | string | No | Path to an existing Kubescape posture report JSON file to extract control failures from. Mutually exclusive with `path` |
+| `base_path` | string | No | Optional base directory that files referenced in `report_path` must stay inside |
+
+**Response Fields:**
+| Field | Type | Description |
+|-------|------|-------------|
+| `control_id` | string | Canonical ID of the control |
+| `name` | string | Control name |
+| `severity` | string | Control severity (`Low`, `Medium`, `High`, `Critical`) |
+| `description` | string | Detailed explanation of what the control checks |
+| `remediation` | string | Actionable guidance on how to fix failures |
+| `auto_fix_available` | boolean | Whether Kubescape provides automatic remediation via `kubescape fix` |
+| `failing_resources` | array | Present when scan context is provided (`path` or `report_path`). Lists failing resources and specific failed paths |
+| `degraded` | boolean | Present only when true: indicates the scan did not fully complete or rule processing partially failed |
+| `not_evaluated` | boolean | Present only when true: indicates this control could not be evaluated during the scan or falls outside the report's scope; check `not_evaluated_reason` for details (rerunning the same selection will not help when the control is outside report scope) |
+| `not_evaluated_reason` | string | Diagnostic reason why the control was not evaluated |
+| `excluded_resources` | integer | Present only when positive: count of failing resources excluded because their file paths fall outside `base_path` |
+| `warning` | string | Informational warning message (e.g., when failures were excluded by `base_path`) |
+
+**Example Response** (`control_id: "C-0017"`):
+```json
+{
+  "control_id": "C-0017",
+  "name": "Immutable container filesystem",
+  "severity": "Low",
+  "description": "Mutable container filesystem can be abused to inject malicious code or data into containers. Use immutable (read-only) filesystem to limit potential attacks.",
+  "remediation": "Set the filesystem of the container to read-only when possible (pod securityContext, readOnlyRootFilesystem: true). If containers application needs to write into the filesystem, it is recommended to mount secondary filesystems for specific directories where application require write access.",
+  "auto_fix_available": true
+}
+```
+
+**Example Response with scan context** (`control_id: "C-0017", path: "deployment.yaml"`):
+```json
+{
+  "control_id": "C-0017",
+  "name": "Immutable container filesystem",
+  "severity": "Low",
+  "description": "Mutable container filesystem can be abused to inject malicious code or data into containers. Use immutable (read-only) filesystem to limit potential attacks.",
+  "remediation": "Set the filesystem of the container to read-only when possible (pod securityContext, readOnlyRootFilesystem: true). If containers application needs to write into the filesystem, it is recommended to mount secondary filesystems for specific directories where application require write access.",
+  "auto_fix_available": true,
+  "failing_resources": [
+    {
+      "resource_id": "path=4057414033/api=apps/v1/default/Deployment/nginx",
+      "kind": "Deployment",
+      "name": "nginx",
+      "namespace": "default",
+      "file_path": "deployment.yaml",
+      "failed_paths": [
+        "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem"
+      ]
+    }
   ]
 }
 ```
@@ -421,6 +573,12 @@ Scan local Infrastructure-as-Code (Helm charts, Kustomize directories, YAML mani
 |-----------|------|----------|-------------|
 | `path` | string | Yes | Absolute or relative path to the local directory or file |
 | `framework` | string | No | Security framework to scan against (optional, e.g., `'nsa'` (default) or `'mitre'`) |
+| `min_severity` | string | No | Minimum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `max_severity` | string | No | Maximum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `include_kinds` | string | No | Comma-separated Kubernetes resource kinds to include (optional, case-insensitive; e.g. `"Deployment,DaemonSet"`) |
+| `exclude_kinds` | string | No | Comma-separated Kubernetes resource kinds to exclude (optional, case-insensitive; e.g. `"Job,CronJob"`) |
+| `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional, e.g. `"C-0012,C-0017"`) |
+| `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
 
 #### `scan_local_iac_controls`
 
@@ -432,12 +590,40 @@ Scan local Infrastructure-as-Code files against specific control IDs rather than
 |-----------|------|----------|-------------|
 | `path` | string | Yes | Path to local directory or manifest file |
 | `control_ids` | string or array of strings | Yes | Control IDs to check, as a comma-separated string or an array, e.g. `"C-0012,C-0057"` or `["C-0012", "C-0057"]` |
+| `min_severity` | string | No | Minimum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `max_severity` | string | No | Maximum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `include_kinds` | string | No | Comma-separated Kubernetes resource kinds to include (optional, case-insensitive; e.g. `"Deployment,DaemonSet"`) |
+| `exclude_kinds` | string | No | Comma-separated Kubernetes resource kinds to exclude (optional, case-insensitive; e.g. `"Job,CronJob"`) |
+| `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional, e.g. `"C-0012,C-0017"`) |
+| `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
+
+#### `scan_manifest`
+
+Scan a Kubernetes YAML or JSON manifest string in memory for security misconfigurations, without requiring a file path on disk. Supports multi-document YAML manifests separated by `---`.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `manifest` | string | Yes | Raw YAML or JSON Kubernetes manifest content (capped at 2 MiB) |
+| `framework` | string | No | Security framework to scan against (optional, e.g., `'nsa'` (default) or `'mitre'`) |
+| `control_ids` | string or array of strings | No | Specific control IDs to check, as a comma-separated string or an array (e.g. `"C-0012,C-0057"` or `["C-0012", "C-0057"]`). Overrides `framework` when provided |
+| `min_severity` | string | No | Minimum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `max_severity` | string | No | Maximum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `include_kinds` | string | No | Comma-separated Kubernetes resource kinds to include (optional, case-insensitive; e.g. `"Deployment,DaemonSet"`) |
+| `exclude_kinds` | string | No | Comma-separated Kubernetes resource kinds to exclude (optional, case-insensitive; e.g. `"Job,CronJob"`) |
+| `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional, e.g. `"C-0012,C-0017"`) |
+| `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
 
 ### Live Scanning Tools
 
+The live scanning tools run on-demand scans against the cluster or local files.
+Live scan tools (`run_framework_security_scan`, `scan_controls`, `run_rbac_security_scan`, `run_network_security_scan`) support optional filtering parameters (`min_severity`, `max_severity`, `include_kinds`, `exclude_kinds`, `label_selector`, `exclude_namespaces`, `exclude_controls`), exception parameters (`honor_inline_exceptions`, `exceptions`), and an optional initial page size (`limit`). `scan_workload` supports severity filters (`min_severity`, `max_severity`), `exclude_controls`, exception parameters (`honor_inline_exceptions`, `exceptions`), and `limit` (resource kind, label selector, and namespace exclusion filters are not applicable to single-workload scans). Local scan tools (`scan_local_iac`, `scan_local_iac_controls`, `scan_manifest`) also support `honor_inline_exceptions` and `exceptions` (validated against `--workspace` when configured). Omitting `exclude_controls` or passing `null` leaves all controls eligible for the scan.
+Returned `failed_resources` are prioritized by severity rank descending (`Critical` > `High` > `Medium` > `Low`, with alphabetical resource ID as tie-breaker) before truncation. When more results remain, `truncated` is `true`, and `scan_id` and `next_offset` are returned. Subsequent pages should be fetched using `get_scan_results` with `scan_id` and `offset` set to `next_offset`.
+
 #### `run_framework_security_scan`
 
-Run an on-demand, live Framework security scan (e.g. nsa, mitre) and return the failed resources along with the compliance score. Check the `degraded` flag in the response to ensure the scan fully completed (e.g. no control timeouts). Note that `compliance_score` is optional and may be omitted if the scan produces no framework summary. The `failed_resources` array is truncated at 100 entries; check `truncated`, `total_failed`, and `returned_failed` to understand if the list is partial.
+Run an on-demand, live Framework security scan (e.g. nsa, mitre) and return the failed resources along with the compliance score. Check the `degraded` flag in the response to ensure the scan fully completed (e.g. no control timeouts). Note that `compliance_score` is optional and may be omitted if the scan produces no framework summary. The `failed_resources` array is sorted by severity and capped at `limit` (default 100 entries); check `truncated`, `total_failed`, `returned_failed`, and `next_offset` to understand if the list is partial and use `get_scan_results` to fetch subsequent pages.
 
 **Parameters:**
 
@@ -445,6 +631,14 @@ Run an on-demand, live Framework security scan (e.g. nsa, mitre) and return the 
 |-----------|------|----------|-------------|
 | `framework_name` | string | Yes | Name of the framework to scan (e.g. nsa, mitre, cis-v1.23-t1.0.1) |
 | `namespace` | string | No | Namespace to scope the Framework scan (optional, defaults to cluster-wide if omitted) |
+| `min_severity` | string | No | Minimum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `max_severity` | string | No | Maximum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `include_kinds` | string | No | Comma-separated Kubernetes resource kinds to include (optional, case-insensitive; e.g. `"Deployment,DaemonSet"`) |
+| `exclude_kinds` | string | No | Comma-separated Kubernetes resource kinds to exclude (optional, case-insensitive; e.g. `"Job,CronJob"`) |
+| `label_selector` | string | No | Kubernetes label selector to filter collected resources (optional, e.g. `"app=web,env!=dev"`) |
+| `exclude_namespaces` | string | No | Comma-separated namespaces to exclude from scan (optional; mutually exclusive with `namespace`) |
+| `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional, e.g. `"C-0012,C-0017"`) |
+| `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
 
 **Example Response:**
 ```json
@@ -461,15 +655,42 @@ Run an on-demand, live Framework security scan (e.g. nsa, mitre) and return the 
 }
 ```
 
+#### `scan_controls`
+
+Run an on-demand, live security scan restricted to a given set of controls by control ID (e.g. C-0012, C-0017) and return the failed resources. Use `list_controls` to discover valid IDs first.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `control_ids` | string or array of strings | Yes | Control IDs to scan: comma-separated string (e.g. `"C-0012,C-0017"`) or array of strings |
+| `namespace` | string | No | Namespace to scope the scan (optional, defaults to cluster-wide if omitted) |
+| `min_severity` | string | No | Minimum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `max_severity` | string | No | Maximum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `include_kinds` | string | No | Comma-separated Kubernetes resource kinds to include (optional, case-insensitive; e.g. `"Deployment,DaemonSet"`) |
+| `exclude_kinds` | string | No | Comma-separated Kubernetes resource kinds to exclude (optional, case-insensitive; e.g. `"Job,CronJob"`) |
+| `label_selector` | string | No | Kubernetes label selector to filter collected resources (optional, e.g. `"app=web,env!=dev"`) |
+| `exclude_namespaces` | string | No | Comma-separated namespaces to exclude from scan (optional; mutually exclusive with `namespace`) |
+| `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional) |
+| `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
+
 #### `run_rbac_security_scan`
 
-Run an on-demand, live RBAC security scan (evaluating RBAC-related controls) and return the failed resources. The `failed_resources` array is truncated at 100 entries; check `truncated`, `total_failed`, and `returned_failed` to understand if the list is partial.
+Run an on-demand, live RBAC security scan (evaluating RBAC-related controls) and return the failed resources. The `failed_resources` array is sorted by severity and capped at `limit` (default 100 entries); check `truncated`, `total_failed`, `returned_failed`, and `next_offset` to understand if the list is partial and use `get_scan_results` to paginate.
 
 **Parameters:**
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `namespace` | string | No | Namespace to scope the RBAC scan (optional, defaults to cluster-wide if omitted) |
+| `min_severity` | string | No | Minimum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `max_severity` | string | No | Maximum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `include_kinds` | string | No | Comma-separated Kubernetes resource kinds to include (optional, case-insensitive; e.g. `"ClusterRole,RoleBinding"`) |
+| `exclude_kinds` | string | No | Comma-separated Kubernetes resource kinds to exclude (optional, case-insensitive) |
+| `label_selector` | string | No | Kubernetes label selector to filter collected resources (optional) |
+| `exclude_namespaces` | string | No | Comma-separated namespaces to exclude from scan (optional; mutually exclusive with `namespace`) |
+| `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional) |
+| `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
 
 **Example Response:**
 ```json
@@ -486,13 +707,21 @@ Run an on-demand, live RBAC security scan (evaluating RBAC-related controls) and
 
 #### `run_network_security_scan`
 
-Run an on-demand, live Network security scan (evaluating network-related controls) and return the failed resources. The `failed_resources` array is truncated at 100 entries; check `truncated`, `total_failed`, and `returned_failed` to understand if the list is partial.
+Run an on-demand, live Network security scan (evaluating network-related controls) and return the failed resources. The `failed_resources` array is sorted by severity and capped at `limit` (default 100 entries); check `truncated`, `total_failed`, `returned_failed`, and `next_offset` to understand if the list is partial and use `get_scan_results` to paginate.
 
 **Parameters:**
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `namespace` | string | No | Namespace to scope the Network scan (optional, defaults to cluster-wide if omitted) |
+| `min_severity` | string | No | Minimum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `max_severity` | string | No | Maximum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `include_kinds` | string | No | Comma-separated Kubernetes resource kinds to include (optional, case-insensitive; e.g. `"NetworkPolicy,Pod"`) |
+| `exclude_kinds` | string | No | Comma-separated Kubernetes resource kinds to exclude (optional, case-insensitive) |
+| `label_selector` | string | No | Kubernetes label selector to filter collected resources (optional) |
+| `exclude_namespaces` | string | No | Comma-separated namespaces to exclude from scan (optional; mutually exclusive with `namespace`) |
+| `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional) |
+| `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
 
 **Example Response:**
 ```json
@@ -504,6 +733,73 @@ Run an on-demand, live Network security scan (evaluating network-related control
   "returned_failed": 0,
   "truncated": false,
   "failed_resources": []
+}
+```
+
+#### `analyze_admission_webhook_coverage`
+
+Run an on-demand, live scan and report which validating and mutating admission webhooks would match a synthetic `CREATE` request for each workload the scan collected. Use it to see how webhook matching rules, namespace selectors, object selectors and `matchPolicy` apply to your workloads. It reads the cluster's `ValidatingWebhookConfiguration` and `MutatingWebhookConfiguration` objects, so it needs list permission on both.
+
+Only `CREATE` is analyzed, for `Pod`, `ReplicationController`, `Deployment`, `StatefulSet`, `DaemonSet`, `ReplicaSet`, `Job` and `CronJob`. `UPDATE`, `DELETE` and `CONNECT` are not analyzed, and the tool has no argument for them. The tool reports no findings and does not change any control result.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `limit` | number | No | Maximum number of workloads whose per-webhook results are returned, 1–1000 (optional, default 100). `webhooks` always summarizes every analyzed workload |
+
+**What the verdicts mean:**
+
+- `Matched`: the synthetic request satisfies the webhook's matching criteria. It does not prove the webhook is called, healthy or available, or that it enforces any policy.
+- `NotMatched`: the synthetic request does not satisfy the webhook's matching criteria. It does not prove the workload is unprotected or bypassed: other webhooks, admission policies and built-in admission plugins are not evaluated.
+- `Indeterminate`: the available information could not decide the match. `reasons` says why (for example `MatchConditions`, `NamespaceLabelsUnknown`). It is neither `Matched` nor `NotMatched`.
+
+**Completeness:**
+
+The scan is scoped to one control, so it may not collect every workload kind. The response never presents that as full coverage.
+
+- `status` is `complete` only when `validating_source`, `mutating_source` and `workloads_complete` are all complete; otherwise it is `incomplete`. A `complete` status does not mean every verdict is definite.
+- `validating_source` and `mutating_source` say whether each kind of configuration could be read (`available`, `complete`, `error`, `error_kind` of `unsupported`, `forbidden` or `other`, and any `decode_errors`). When one is unavailable, no result mentions that kind, which says nothing about whether such webhooks exist. The other kind's results are still returned.
+- `workloads_complete` is `false` when the scan did not list every analyzable workload kind across the whole cluster. A workload missing from `workloads` may exist.
+- `namespace_labels_known` is `false` for a workload whose namespace labels were not collected. They are read from `Namespace` objects in the scan, and the control-scoped scan this tool runs does not collect them, so expect `false` on every workload. A `namespaceSelector` is then decided only where the namespace name is enough: Kubernetes sets `kubernetes.io/metadata.name` on every namespace, so a selector on that label alone is still evaluated. A selector that needs any other label is never matched against empty labels. It rejects the request if a requirement on the name already fails; otherwise it stays undecided and reports `NamespaceLabelsUnknown`, unless another filter rejects the request.
+- `skipped` counts collected resources that were not analyzed, by kind and reason.
+- `configuration_issues` lists malformed parts of webhook configurations.
+- `truncated` is `true` when `workloads` was cut to `limit`; `total_workloads` is the full count.
+
+If the scan finishes without an analysis (for example the webhook configurations could not be collected at all), the tool returns an `ANALYSIS_UNAVAILABLE` error rather than an empty result. Scan failures use the same error codes as the other scan tools.
+
+`ANALYSIS_UNAVAILABLE` is not returned when only one kind of configuration can't be read. If, say, the caller may list `ValidatingWebhookConfiguration` but not `MutatingWebhookConfiguration`, the tool returns a normal `incomplete` result: `mutating_source` has `available: false` and `error_kind: forbidden`, and the validating results are still there.
+
+**Example Response:**
+```json
+{
+  "status": "incomplete",
+  "complete": false,
+  "operation": "CREATE",
+  "validating_source": {"available": true, "complete": true, "configurations": 1},
+  "mutating_source": {"available": false, "complete": false, "configurations": 0, "error": "not permitted to list admission webhook configurations", "error_kind": "forbidden"},
+  "workloads_complete": false,
+  "configuration_issues": [],
+  "webhooks": [
+    {"type": "Validating", "configuration": "policy-webhook", "webhook": "validate.example.com", "matched": 1, "not_matched": 0, "indeterminate": 0}
+  ],
+  "total_workloads": 1,
+  "returned_workloads": 1,
+  "truncated": false,
+  "workloads": [
+    {
+      "api_version": "apps/v1",
+      "kind": "Deployment",
+      "namespace": "prod",
+      "name": "web",
+      "namespace_labels_known": false,
+      "results": [
+        {"type": "Validating", "configuration": "policy-webhook", "webhook": "validate.example.com", "verdict": "Matched", "reasons": []}
+      ]
+    }
+  ],
+  "skipped": [],
+  "limitations": ["..."]
 }
 ```
 
@@ -526,6 +822,10 @@ A workload that is owned by another resource — a Pod belonging to a ReplicaSet
 | `namespace` | string | No | Namespace of the workload (optional; defaults to `'default'` for live-cluster scans, or unconstrained when `path` is given). Pass `"*"` to search across all namespaces in a live cluster (requires cluster-wide list permissions). Must not conflict with a namespace prefix in the workload identifier |
 | `path` | string | No | Path to local YAML manifests. When set, the workload is resolved from those files instead of the live cluster (must resolve within `--workspace` if configured) |
 | `framework` | string | No | Framework to scan against (optional, defaults to the full workload control set) |
+| `min_severity` | string | No | Minimum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `max_severity` | string | No | Maximum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
+| `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional) |
+| `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
 
 **Example Response:**
 ```json
@@ -553,6 +853,7 @@ Compare two already-produced Kubescape scan report files (JSON) and return what 
 | `base_report` | string | Yes | Path to the baseline/base Kubescape scan report JSON file |
 | `head_report` | string | Yes | Path to the current/head Kubescape scan report JSON file |
 | `include_unchanged` | boolean | No | Also list the findings that are the same in both reports (default false). `counts` always gives the number of new, resolved, unchanged and incomparable findings |
+| `min_severity` | string | No | Minimum finding severity to include: `Critical`, `High`, `Medium`, `Low` |
 
 **Example use case:** "What changed between these two Kubescape reports?"
 
@@ -749,13 +1050,137 @@ A report file does not carry the `truncated` flag of the `run_framework_security
 
 **Errors:** `INVALID_ARGUMENT` for a missing, conflicting, unreadable, oversized or non-report input, or a report whose recorded scan location is outside `base_path`. A single resource whose manifest resolves outside `base_path` is not an error: it is skipped and reported as `manual`.
 
+#### `verify_remediation`
+
+Check whether the findings listed by `apply_remediation` are fixed, after the caller has applied the changes to local IaC. It scans `path` once, in memory, for the controls in `items`, and returns one verdict per item. It is read-only: it does not apply patches and does not modify any file. Local IaC only; cluster resources are not supported. The verdict rules are shared with `kubescape fix --verify`, which applies them to fixes the CLI writes itself, so the two cannot disagree about what counts as resolved.
+
+**Parameters:**
+
+| Parameter | Type   | Required | Description                                                                                                                     |
+| --------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `path`    | string | Yes      | The same file or directory root that was passed to `apply_remediation`, now holding the applied changes                         |
+| `items`   | array  | Yes      | The `items` array returned by `apply_remediation`, unchanged. Only `resource_id` and `control.id` are read, the rest is ignored |
+
+An item that is not an object, or lacks a string `resource_id` or a non-empty `control.id`, fails the whole call with `INVALID_ARGUMENT` and names the item, so the results always line up with the input. A `not_evaluated` item has an empty `resource_id`; it is accepted and comes back `unverified`. An empty `items` array returns an empty result without scanning.
+
+**Response fields:**
+
+| Field      | Description                                                                                                                         |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `results`  | One entry per input item, in input order: `index`, `resource_id`, `control_id`, `verdict`, `reason`, and `message` for `unverified` |
+| `summary`  | Count of `resolved`, `still_failing` and `unverified` verdicts                                                                      |
+| `degraded` | The fresh scan did not fully complete or carries no coverage information. No item is `resolved` then                                |
+
+**`verdict`:**
+
+| Value           | Meaning                                                                                                                                 |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `resolved`      | The resource is in the fresh scan, exactly one result for the control is reported `passed` with no sub-status, and the scan is complete |
+| `still_failing` | The resource is in the fresh scan and the control is reported `failed`                                                                  |
+| `unverified`    | Neither can be established; `reason` says why                                                                                           |
+
+**`reason`:** `control_passed` and `control_failed` accompany the first two verdicts. For `unverified`:
+
+| Value                        | Meaning                                                                                             |
+| ---------------------------- | --------------------------------------------------------------------------------------------------- |
+| `resource_id_missing`        | The item has no `resource_id`                                                                       |
+| `resource_not_found`         | The `resource_id` is not in the fresh scan                                                          |
+| `ambiguous_resource`         | More than one result has the `resource_id`                                                          |
+| `control_not_found`          | The resource is in the scan but the control was not reported for it                                 |
+| `ambiguous_control`          | The control is reported more than once for the resource                                             |
+| `control_not_evaluated`      | The control was skipped, is marked not evaluated, or is listed in the scan's not-evaluated controls |
+| `control_substatus_present`  | The control passed with a sub-status such as an exception, which is not a conclusive pass           |
+| `control_status_unknown`     | The control has a status other than `passed`, `failed` or `skipped`                                 |
+| `scan_coverage_insufficient` | The scan is degraded, skipped manifests, pulled resources partially, or has no coverage information |
+
+**Example request** (`items` is copied from the `apply_remediation` response; extra fields are ignored):
+
+```json
+{
+  "path": "/workspace/manifests",
+  "items": [
+    {
+      "resource_id": "path=1529290419/api=apps/v1/default/Deployment/nginx",
+      "control": { "id": "C-0057", "name": "Privileged container" },
+      "classification": "patch_available"
+    }
+  ]
+}
+```
+
+**Example response:**
+
+```json
+{
+  "results": [
+    {
+      "index": 0,
+      "resource_id": "path=1529290419/api=apps/v1/default/Deployment/nginx",
+      "control_id": "C-0057",
+      "verdict": "resolved",
+      "reason": "control_passed"
+    }
+  ],
+  "summary": { "resolved": 1, "still_failing": 0, "unverified": 0 },
+  "degraded": false
+}
+```
+
+A `still_failing` entry has `"reason": "control_failed"`. An `unverified` entry adds a `message`:
+
+```json
+{
+  "index": 0,
+  "resource_id": "path=1529290419/api=apps/v1/default/Deployment/nginx",
+  "control_id": "C-0057",
+  "verdict": "unverified",
+  "reason": "resource_not_found",
+  "message": "the resource_id is not in the fresh scan; the resource may have been renamed, moved, reordered or deleted, or path is a different root than the original scan, so this does not show the finding is fixed"
+}
+```
+
+A missing resource, a missing control or the absence of a finding is never treated as a fix. IaC resource IDs include a hash of the file path relative to the scan root and the document's position in its file, so a renamed or moved file, a reordered document, a different `path` root, or an edit to the resource's name, namespace, kind or API version all come back as `resource_not_found`. The tool cannot tell these apart from a deletion, and does not try.
+
+**Errors:** `INVALID_ARGUMENT` for malformed arguments. A failed scan, or a report that cannot be parsed, is a tool error (`SCAN_EXECUTION_FAILED`, `TIMEOUT`, ...), never a list of `unverified` verdicts.
+
 ### Admission Policy Tools
 
-Both tools read only the CEL admission policy library embedded in the Kubescape binary. They make no cluster, file or network access, and neither applies anything to a cluster. Kubescape's ValidatingAdmissionPolicy support is experimental.
+These tools read only the CEL admission policy library embedded in the Kubescape binary. They make no cluster, file or network access, and none applies anything to a cluster. Kubescape's ValidatingAdmissionPolicy support is experimental.
 
 #### `list_admission_policies`
 
 List the ValidatingAdmissionPolicies in the embedded library, with the Kubescape control each one implements (`controlID`), whether it reads parameters (`takesParams`), its `failurePolicy` and the `resources` it matches. It takes no arguments. The output is the same as `kubescape vap list-policies --format json`.
+
+#### `generate_vap`
+
+Generate a `ValidatingAdmissionPolicy` manifest for a control or policy in the embedded library. The tool runs the same validation as `kubescape vap generate-policy` and returns the YAML for you to review; it does **not** apply it to a cluster.
+
+Only controls that already have a CEL/VAP implementation in the embedded library are supported. Requesting a control or policy without a CEL implementation returns an error stating no CEL equivalent exists yet.
+
+**Arguments:**
+
+| Argument | Type | Description |
+|----------|------|-------------|
+| `control_id` | string | Kubescape control ID whose policy to generate, in any casing (e.g. `C-0016`). Exactly one of `control_id` or `policy_name` is required |
+| `policy_name` | string | Name of the ValidatingAdmissionPolicy to generate (see `list_admission_policies`). Exactly one of `control_id` or `policy_name` is required |
+
+**Response:**
+
+```json
+{
+  "policy_name": "kubescape-c-0016-allow-privilege-escalation",
+  "control_id": "C-0016",
+  "manifest": "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\n...",
+  "takes_params": false
+}
+```
+
+- `policy_name` is the resolved ValidatingAdmissionPolicy name.
+- `control_id` is the associated Kubescape control ID (if applicable).
+- `manifest` is the generated ValidatingAdmissionPolicy YAML.
+- `takes_params` indicates whether the policy declares a `spec.paramKind`.
+
+**Errors:** `INVALID_ARGUMENT` if neither or both arguments are specified, or if the requested control/policy has no CEL equivalent yet.
 
 #### `create_admission_policy_binding`
 

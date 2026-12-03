@@ -19,9 +19,7 @@ deny contains msga if {
 
 	rule := role.rules[p]
 
-	# a rule restricted to named pods cannot be pointed at an arbitrary pod's ephemeral containers
-	# (an omitted or explicitly empty resourceNames list is unrestricted)
-	count(object.get(rule, "resourceNames", [])) == 0
+	names_a_pod(rule)
 
 	subject := rolebinding.subjects[k]
 	is_same_subjects(subjectVector, subject)
@@ -67,6 +65,42 @@ is_same_namespace(role, rolebinding) if {
 	role.metadata.namespace == rolebinding.metadata.namespace
 }
 
+# A manifest meant for "kubectl apply -n" may leave out the namespace, and the
+# subject aggregator pairs it with either side; comparing the fields would drop it.
+is_same_namespace(role, rolebinding) if {
+	role.kind == "Role"
+	not has_namespace(role)
+	not release_namespace(role)
+}
+
+is_same_namespace(role, rolebinding) if {
+	role.kind == "Role"
+	not has_namespace(role)
+	not has_namespace(rolebinding)
+}
+
+is_same_namespace(role, rolebinding) if {
+	role.kind == "Role"
+	not has_namespace(role)
+	rolebinding.metadata.namespace == release_namespace(role)
+}
+
+is_same_namespace(role, rolebinding) if {
+	role.kind == "Role"
+	not has_namespace(rolebinding)
+}
+
+has_namespace(obj) if {
+	is_string(obj.metadata.namespace)
+	obj.metadata.namespace != ""
+}
+
+release_namespace(obj) := ns if {
+	is_string(obj.metadata.annotations["meta.helm.sh/release-namespace"])
+	obj.metadata.annotations["meta.helm.sh/release-namespace"] != ""
+	ns := obj.metadata.annotations["meta.helm.sh/release-namespace"]
+}
+
 is_same_subjects(subjectVector, subject) if {
 	subjectVector.kind == subject.kind
 	subjectVector.name == subject.name
@@ -77,4 +111,41 @@ is_same_subjects(subjectVector, subject) if {
 	subjectVector.kind == subject.kind
 	subjectVector.name == subject.name
 	subjectVector.apiGroup == subject.apiGroup
+}
+
+# A subject can carry neither qualifier. A ServiceAccount subject of a
+# RoleBinding may leave out its namespace, which the authorizer then reads as
+# the binding's own, and its apiGroup is empty, so the API server returns the
+# subject with neither field set. A User or Group manifest may also leave out
+# apiGroup, which the API server defaults. Both clauses above need one of the
+# fields to be present, so read them with a default here instead.
+is_same_subjects(subjectVector, subject) if {
+	subjectVector.kind == subject.kind
+	subjectVector.name == subject.name
+	object.get(subjectVector, "namespace", "") == object.get(subject, "namespace", "")
+	object.get(subjectVector, "apiGroup", "") == object.get(subject, "apiGroup", "")
+}
+
+# resource_names is a rule's resourceNames with an absent or null list read as
+# the empty list. Kubernetes treats all three alike: ResourceNameMatches matches
+# as soon as the list is empty, so the rule is not narrowed to named objects.
+# Counting a null list directly is undefined and would drop the rule instead.
+resource_names(rule) := names if {
+	names := object.get(rule, "resourceNames", [])
+	names != null
+} else := []
+
+# Adding an ephemeral container is a request on the pods/ephemeralcontainers
+# subresource, which carries the name of its parent pod, so an entry narrowed to
+# named pods still lets the subject attach a container to each of those pods.
+# The attack needs no arbitrary target: a container in the named pod already
+# runs code with that pod's volumes and service account token. resourceNames is
+# matched literally, so "*" only names a pod called "*", which no pod can be,
+# and "" names no object at all; an entry narrowed to those two alone reaches no
+# pod. An omitted, null or empty list is unrestricted.
+names_a_pod(rule) if count(resource_names(rule)) == 0
+
+names_a_pod(rule) if {
+	some name in resource_names(rule)
+	not name in {"", "*"}
 }

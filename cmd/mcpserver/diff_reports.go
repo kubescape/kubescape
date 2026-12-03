@@ -67,9 +67,12 @@ func createDiffReportsTools(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool(
 		"diff_reports",
 		mcp.WithDescription("Compare two already-produced Kubescape scan report files (JSON) and return what changed, reusing the same comparison engine as \"kubescape diff\"/--baseline. Works for posture reports (kubescape scan --format json), reporting new, resolved, unchanged, and incomparable control failures, and for image vulnerability reports (kubescape scan image --format json), reporting new, resolved, and unchanged CVEs. Unchanged findings are only counted unless include_unchanged is true. Both reports must be the same kind; comparing a posture report against a vulnerability report is rejected rather than silently treated as comparable."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("base_report", mcp.Required(), mcp.Description("Path to the baseline/base Kubescape scan report JSON file")),
 		mcp.WithString("head_report", mcp.Required(), mcp.Description("Path to the current/head Kubescape scan report JSON file")),
 		mcp.WithBoolean("include_unchanged", mcp.Description("Also list the findings that are the same in both reports (default false; counts.unchanged always gives their number)")),
+		mcp.WithString("min_severity", mcp.Description("Minimum finding severity to include: Critical, High, Medium, Low (optional)")),
 	)
 
 	ksServer.s.AddTool(tool, func(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -91,13 +94,51 @@ func createDiffReportsTools(ksServer *KubescapeMcpserver) {
 		if toolErr != nil {
 			return toolErr, nil
 		}
+		minSeverity, toolErr := parseSeverityValue(args, "min_severity")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		workspaceRoot, closeWorkspaceRoot, err := ksServer.openWorkspaceRoot()
+		if err != nil {
+			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("cannot open workspace root: %v", err), nil), nil
+		}
+		defer closeWorkspaceRoot()
 
-		kind, postureChangeSet, vulnerabilityChangeSet, err := diff.CompareReports(baseReport, headReport, diff.Options{})
+		// Both reports are read from disk, so they are confined to the
+		// workspace like every other path a tool reads.
+		baseReportPath, toolErr := ksServer.containToWorkspace("base_report", baseReport)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		headReportPath, toolErr := ksServer.containToWorkspace("head_report", headReport)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+
+		var kind diff.ReportKind
+		var postureChangeSet *diff.ChangeSet
+		var vulnerabilityChangeSet *diff.VulnerabilityChangeSet
+		var baseKind, headKind diff.ReportKind
+		if workspaceRoot != nil {
+			baseJSON, readErr := readFileUnderRoot(workspaceRoot, baseReportPath, diff.MaxReportSize)
+			if readErr != nil {
+				return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("failed to read base_report: %v", readErr), map[string]any{"argument": "base_report"}), nil
+			}
+			headJSON, readErr := readFileUnderRoot(workspaceRoot, headReportPath, diff.MaxReportSize)
+			if readErr != nil {
+				return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("failed to read head_report: %v", readErr), map[string]any{"argument": "head_report"}), nil
+			}
+			baseKind, headKind = diff.ReportKindOfJSON(baseJSON), diff.ReportKindOfJSON(headJSON)
+			kind, postureChangeSet, vulnerabilityChangeSet, err = diff.CompareReportsFromJSON(baseJSON, headJSON, diff.Options{})
+		} else {
+			kind, postureChangeSet, vulnerabilityChangeSet, err = diff.CompareReports(baseReportPath, headReportPath, diff.Options{})
+			baseKind, headKind = diff.ReportKindOf(baseReportPath), diff.ReportKindOf(headReportPath)
+		}
 		if err != nil {
 			if errors.Is(err, diff.ErrMixedReportKinds) {
 				return mcpToolError(ErrCodeInvalidArgument, err.Error(), map[string]any{
-					"base_report_kind": reportKindLabel(diff.ReportKindOf(baseReport)),
-					"head_report_kind": reportKindLabel(diff.ReportKindOf(headReport)),
+					"base_report_kind": reportKindLabel(baseKind),
+					"head_report_kind": reportKindLabel(headKind),
 				}), nil
 			}
 			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("failed to compare reports: %v", err), nil), nil
@@ -109,6 +150,12 @@ func createDiffReportsTools(ksServer *KubescapeMcpserver) {
 			HeadReport: headReport,
 		}
 		if postureChangeSet != nil {
+			if minSeverity != "" {
+				postureChangeSet.New = diff.FilterBySeverity(postureChangeSet.New, minSeverity)
+				postureChangeSet.Resolved = diff.FilterBySeverity(postureChangeSet.Resolved, minSeverity)
+				postureChangeSet.Unchanged = diff.FilterBySeverity(postureChangeSet.Unchanged, minSeverity)
+				postureChangeSet.Incomparable = diff.FilterBySeverity(postureChangeSet.Incomparable, minSeverity)
+			}
 			result.Counts = diffReportsCounts{
 				New:          len(postureChangeSet.New),
 				Resolved:     len(postureChangeSet.Resolved),
@@ -122,6 +169,11 @@ func createDiffReportsTools(ksServer *KubescapeMcpserver) {
 			}
 		}
 		if vulnerabilityChangeSet != nil {
+			if minSeverity != "" {
+				vulnerabilityChangeSet.New = diff.FilterVulnerabilitiesBySeverity(vulnerabilityChangeSet.New, minSeverity)
+				vulnerabilityChangeSet.Resolved = diff.FilterVulnerabilitiesBySeverity(vulnerabilityChangeSet.Resolved, minSeverity)
+				vulnerabilityChangeSet.Unchanged = diff.FilterVulnerabilitiesBySeverity(vulnerabilityChangeSet.Unchanged, minSeverity)
+			}
 			result.Counts = diffReportsCounts{
 				New:       len(vulnerabilityChangeSet.New),
 				Resolved:  len(vulnerabilityChangeSet.Resolved),

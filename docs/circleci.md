@@ -62,15 +62,17 @@ Add a step to scan all Kubernetes manifests in the repository:
 ```yaml
 - run:
     name: Scan Kubernetes manifests
-    command: kubescape scan . --compliance-threshold 80
+    command: kubescape scan framework all . --compliance-threshold 80
 ```
 
 Kubescape exits with code `1` if the compliance score is below the threshold, marking the CircleCI job as failed.
 
+> **Note:** `--compliance-threshold` applies to `scan framework`, `scan control`, `scan workload`, and `--view resource` or `--view control`. It also applies when `--scan-contract` selects a policy, unless you explicitly pass `--view security`. A default `kubescape scan .` without a policy-selecting contract ignores the threshold.
+
 To scan a specific directory instead of the entire repository, pass the path explicitly:
 
 ```bash
-kubescape scan ./manifests/ --compliance-threshold 80
+kubescape scan framework all ./manifests/ --compliance-threshold 80
 ```
 
 ### Step 4 — Scan with a Specific Framework
@@ -95,7 +97,7 @@ To scan a container image for vulnerabilities, add a separate step:
     command: kubescape scan image nginx:latest
 ```
 
-> **Note:** Kubescape pulls images directly from the registry using Syft/Grype and does not require a Docker daemon for registry-hosted images. `--format junit` is not supported for image scans — use `pretty-printer`, `json`, or `sarif` instead.
+> **Note:** Kubescape pulls images directly from the registry using Syft/Grype and does not require a Docker daemon for registry-hosted images. `--format junit` is supported for image scans; CircleCI can collect the resulting XML with [`store_test_results`](https://circleci.com/docs/collect-test-data/).
 
 ### Step 6 — Save Scan Results as Artifacts
 
@@ -116,7 +118,7 @@ The `|| true` prevents the step from failing before the artifact is stored. Add 
 ```yaml
 - run:
     name: Enforce compliance threshold
-    command: kubescape scan . --compliance-threshold 80
+    command: kubescape scan framework all . --compliance-threshold 80
 ```
 
 ## Full Example
@@ -147,7 +149,7 @@ jobs:
           destination: kubescape-results
       - run:
           name: Enforce compliance threshold
-          command: kubescape scan . --compliance-threshold 80
+          command: kubescape scan framework all . --compliance-threshold 80
 
 workflows:
   security-scan:
@@ -162,7 +164,7 @@ Kubescape behaviour is controlled via CLI flags passed to the `kubescape scan` c
 | Flag | Default | Description |
 |---|---|---|
 | `--compliance-threshold` | `0` | Minimum compliance score (0–100). The job fails if the score is below this value. |
-| `--format` | `pretty-printer` | Output format for manifest scans. Accepted values: `pretty-printer`, `json`, `junit`, `sarif`. Image scans support `pretty-printer`, `json`, and `sarif` only (no `junit`). |
+| `--format` | `pretty-printer` | Output format for manifest and image scans. Both accept `pretty-printer`, `json`, `junit`, and `sarif`; see the [CLI reference](cli-reference.md) for more formats. |
 | `--output` | stdout | Path to write the scan results file. |
 | `--severity-threshold` | (unset) | Fail the job if any vulnerability at or above this severity is found. Accepted values: `low`, `medium`, `high`, `critical`. |
 | `--exceptions` | — | Path to an exceptions file to suppress known findings. |
@@ -208,7 +210,7 @@ A Docker daemon is only needed if scanning a locally built image that has not be
 Kubescape scans the current directory by default. If your manifests are in a subdirectory, pass the path explicitly:
 
 ```bash
-kubescape scan ./manifests/ --compliance-threshold 80
+kubescape scan framework all ./manifests/ --compliance-threshold 80
 ```
 
 ## Further Reading

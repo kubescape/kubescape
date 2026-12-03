@@ -2,6 +2,7 @@ package predict
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/spf13/cobra"
@@ -62,6 +64,9 @@ var pssCmdExamples = fmt.Sprintf(`
 
   # Scan and output SARIF for GitHub Code Scanning
   %[1]s predict pss ./manifests/ -f sarif -o pss.sarif
+
+  # Scan and output Markdown for pull request comments or CI job summaries
+  %[1]s predict pss ./manifests/ -f markdown -o pss-report.md
 `, cautils.ExecName())
 
 func getPSSCmd() *cobra.Command {
@@ -85,6 +90,13 @@ this namespace?" — without touching the cluster's admission configuration.`,
 			cmd.SilenceUsage = true
 			flags.stdin = cmd.InOrStdin()
 			flags.stdout = cmd.OutOrStdout()
+			if cmd.Flags().Changed("output") {
+				trimmed := strings.TrimSpace(flags.output)
+				if trimmed == "" {
+					return errors.New("--output requires a file path")
+				}
+				flags.output = trimmed
+			}
 			return runPSS(cmd.Context(), flags, args)
 		},
 	}
@@ -92,15 +104,34 @@ this namespace?" — without touching the cluster's admission configuration.`,
 	pssCmd.Flags().StringVarP(&flags.namespace, "namespace", "n", "", "Namespace to evaluate (cluster mode; required when no paths are given)")
 	pssCmd.Flags().StringVar(&flags.level, "level", "Restricted", "Target PSS level: Privileged, Baseline, or Restricted")
 	pssCmd.Flags().StringVar(&flags.workload, "workload", "", "Filter to a specific workload (Kind/Name or bare Name)")
-	pssCmd.Flags().StringVarP(&flags.format, "format", "f", "pretty-printer", `Output format: "pretty-printer", "json", "table", "sarif", "junit"`)
+	pssCmd.Flags().StringVarP(&flags.format, "format", "f", "pretty-printer", `Output format: "pretty-printer", "json", "table", "sarif", "junit", "markdown"`)
 	pssCmd.Flags().StringVarP(&flags.output, "output", "o", "", "Output file path (default: stdout)")
 	pssCmd.Flags().BoolVarP(&flags.verbose, "verbose", "v", false, "Show passing workloads in addition to failing ones")
+
+	registerPSSFlagCompletions(pssCmd)
 
 	return pssCmd
 }
 
+func registerPSSFlagCompletions(cmd *cobra.Command) {
+	completions := map[string][]string{
+		"format": pssFormats,
+		"level": {
+			pss.Privileged.String(),
+			pss.Baseline.String(),
+			pss.Restricted.String(),
+		},
+	}
+
+	for flagName, values := range completions {
+		if err := cmd.RegisterFlagCompletionFunc(flagName, shared.CompleteValues(values)); err != nil {
+			panic(err)
+		}
+	}
+}
+
 // pssFormats lists supported output formats for the predict pss command.
-var pssFormats = []string{"pretty-printer", "json", "table", "sarif", "junit"}
+var pssFormats = []string{"pretty-printer", "json", "table", "sarif", "junit", "markdown"}
 
 func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 	// Validate level
@@ -126,12 +157,22 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 		return fmt.Errorf("unsupported format %q; supported: %s", flags.format, strings.Join(pssFormats, ", "))
 	}
 
+	if flags.output != "" {
+		trimmed := strings.TrimSpace(flags.output)
+		if trimmed == "" {
+			return errors.New("--output requires a file path")
+		}
+		flags.output = trimmed
+	}
+
 	// Determine mode: cluster vs. local
 	isClusterMode := len(args) == 0
+	flags.workload = strings.TrimSpace(flags.workload)
 
 	var result pss.NamespaceResult
 
 	if isClusterMode {
+		flags.namespace = strings.TrimSpace(flags.namespace)
 		if flags.namespace == "" {
 			return fmt.Errorf("--namespace (-n) is required when scanning a live cluster (no file paths provided)")
 		}
@@ -156,11 +197,19 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 		if err != nil {
 			return err
 		}
+		flags.namespace = strings.TrimSpace(flags.namespace)
 		namespace := flags.namespace // may be empty for local scans
 		if namespace != "" {
+			parsedCount := len(workloads)
 			workloads = slices.DeleteFunc(workloads, func(w pss.LocalWorkload) bool {
 				return w.GetNamespace() != "" && w.GetNamespace() != namespace
 			})
+			// A namespace that matches nothing is most likely a typo; fail
+			// loudly instead of reporting an empty, passing scan. Manifests
+			// that contain no workloads at all keep the existing behavior.
+			if parsedCount > 0 && len(workloads) == 0 {
+				return fmt.Errorf("no workloads found in namespace %q in the provided manifests", namespace)
+			}
 		}
 
 		// Apply workload filter if specified
@@ -273,7 +322,7 @@ func workloadMatches(w *unstructured.Unstructured, filter string) bool {
 		filterKind = strings.TrimSpace(parts[0])
 		filterName = strings.TrimSpace(parts[1])
 	} else {
-		filterName = filter
+		filterName = strings.TrimSpace(filter)
 	}
 
 	nameMatches := w.GetName() == filterName

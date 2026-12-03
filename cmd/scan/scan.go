@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/anchore/grype/grype/vulnerability"
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
@@ -35,6 +36,9 @@ var scanCmdExamples = fmt.Sprintf(`
 
   # Scan manifest files, leaving test fixtures and generated output out of the scan
   %[1]s scan . --exclude-path 'test/**' --exclude-path '*.generated.yaml'
+
+  # Scan kubernetes manifest files again whenever they change
+  %[1]s scan ./manifests --watch
 
   # Scan and save the results in the JSON format
   %[1]s scan --format json --output results.json
@@ -73,8 +77,12 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 	var scanInfo cautils.ScanInfo
 	var scanContractPath string
 	var scanContractName string
+	var scanContractAllow []string
 	var fleetConfigPath string
+	var watchMode bool
 	var selectedContract *contractv1alpha1.SelectedContract
+	var gitCloneDepth = cautils.DefaultGitCloneDepth
+	scanInfo.GitCloneDepth = &gitCloneDepth
 
 	// scanCmd represents the scan command
 	scanCmd := &cobra.Command{
@@ -87,14 +95,38 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 			if cmd.Name() == "validate-contract" {
 				return nil
 			}
-			if cmd.Name() == "image" && scanContractPath != "" {
-				return fmt.Errorf("--scan-contract is supported for posture scans, not image scans")
+			if cmd.Name() == "image" {
+				if scanContractPath != "" || commandFlagChanged(cmd, "scan-contract") {
+					return fmt.Errorf("--scan-contract is supported for posture scans, not image scans")
+				}
+				if scanContractName != "" || commandFlagChanged(cmd, "contract") {
+					return fmt.Errorf("--contract is supported for posture scans, not image scans")
+				}
+				if len(scanContractAllow) > 0 || commandFlagChanged(cmd, "contract-allow") {
+					return fmt.Errorf("--contract-allow is supported for posture scans, not image scans")
+				}
+				if fleetConfigPath != "" || commandFlagChanged(cmd, "fleet-config") {
+					return fmt.Errorf("--fleet-config is not supported for image scans: an image scan evaluates vulnerabilities, not multi-cluster fleet configurations")
+				}
+				if scanInfo.FleetReport != "" || commandFlagChanged(cmd, "fleet-report") {
+					return fmt.Errorf("--fleet-report is not supported for image scans: an image scan evaluates vulnerabilities, not multi-cluster fleet reports")
+				}
+				if scanInfo.ReferenceCluster != "" || commandFlagChanged(cmd, "reference-cluster") {
+					return fmt.Errorf("--reference-cluster is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes clusters")
+				}
+				if commandFlagChanged(cmd, "parallel") {
+					return fmt.Errorf("--parallel is not supported for image scans: an image scan evaluates vulnerabilities, not multi-cluster scans (use --image-scan-concurrency instead)")
+				}
+				if commandFlagChanged(cmd, "retries") {
+					return fmt.Errorf("--retries is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes cluster API servers")
+				}
 			}
 			var err error
-			selectedContract, err = loadAndApplyScanContract(cmd, &scanInfo, scanContractPath, scanContractName)
+			selectedContract, err = loadAndApplyScanContract(cmd, &scanInfo, scanContractPath, scanContractName, scanContractAllow)
 			if err != nil {
 				return err
 			}
+			fleetInvocation = fleetCommandLine{cmd: cmd, args: args}
 			if err := applyFleetConfig(cmd, &scanInfo, fleetConfigPath); err != nil {
 				return err
 			}
@@ -108,6 +140,13 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 			if scanInfo.ControlTimeout < 0 {
 				return fmt.Errorf("invalid --control-timeout %s: must be zero or positive", scanInfo.ControlTimeout)
 			}
+			if scanInfo.MaxParallelResourcePulls < 0 {
+				return fmt.Errorf("invalid --max-parallel-pulls %d: must be zero or positive", scanInfo.MaxParallelResourcePulls)
+			}
+			if gitCloneDepth < 0 {
+				return fmt.Errorf("invalid --git-clone-depth %d: must be zero or positive", gitCloneDepth)
+			}
+			scanInfo.GitCloneDepth = &gitCloneDepth
 			if cmd != nil && cmd.Name() != "image" {
 				if err := validateControlTimeout(&scanInfo); err != nil {
 					return err
@@ -119,11 +158,13 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 			if strings.TrimSpace(scanInfo.IncludeNamespaces) != "" && strings.TrimSpace(scanInfo.ExcludedNamespaces) != "" {
 				return fmt.Errorf("invalid arguments: --include-namespaces and --exclude-namespaces cannot be used together")
 			}
-			if strings.Contains(scanInfo.ControlsVersion, "/") {
-				return fmt.Errorf(
-					"invalid --controls-version %q: must be a regolibrary release tag and cannot contain '/'",
-					scanInfo.ControlsVersion,
-				)
+			if trimmedControlsVersion := strings.TrimSpace(scanInfo.ControlsVersion); trimmedControlsVersion != "" {
+				if err := getter.ValidateReleaseTag(trimmedControlsVersion); err != nil {
+					return fmt.Errorf("invalid --controls-version %q: %w", scanInfo.ControlsVersion, err)
+				}
+				scanInfo.ControlsVersion = trimmedControlsVersion
+			} else if scanInfo.ControlsVersion != "" {
+				return fmt.Errorf("invalid --controls-version %q: %w", scanInfo.ControlsVersion, getter.ValidateReleaseTag(scanInfo.ControlsVersion))
 			}
 			if err := validateBaselineFlags(cmd, &scanInfo); err != nil {
 				return err
@@ -153,6 +194,15 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if ks == nil {
+				return errors.New("uninitialized kubescape interface")
+			}
+
+			if watchMode {
+				if err := validateWatchFlags(cmd, &scanInfo, args); err != nil {
+					return err
+				}
+			}
 			if err := shared.ValidateCommonScanFlags(cmd, &scanInfo, shared.ScanFormats); err != nil {
 				return err
 			}
@@ -195,7 +245,17 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 				// The invocation is valid from this point on. Runtime and result-gate
 				// failures should not print command usage.
 				cmd.SilenceUsage = true
-				return securityScan(scanInfo, ks, policyIdentifiers)
+				if watchMode {
+					return watchSecurityScan(cmd, ks, &scanInfo, policyIdentifiers)
+				}
+				run := runSecurityScanWithCompliance
+				if !scanCommandEnforcesComplianceGate(cmd, scanInfo.View, selectedContract) {
+					run = runSecurityScan
+					if commandFlagChanged(cmd, "compliance-threshold") {
+						warnIgnoredComplianceThreshold()
+					}
+				}
+				return securityScanWith(scanInfo, ks, policyIdentifiers, run)
 			}
 
 			if scanInfo.View == string(cautils.SecurityViewType) {
@@ -219,6 +279,12 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 				// failures should not print command usage.
 				cmd.SilenceUsage = true
 
+				if watchMode {
+					return watchSecurityScan(cmd, ks, &scanInfo, policyIdentifiers)
+				}
+				if commandFlagChanged(cmd, "compliance-threshold") {
+					warnIgnoredComplianceThreshold()
+				}
 				if err := securityScan(scanInfo, ks, policyIdentifiers); err != nil {
 					return err
 				}
@@ -253,6 +319,7 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 
 	scanCmd.PersistentFlags().StringVar(&scanContractPath, "scan-contract", "", "Path to an explicit repository scan contract")
 	scanCmd.PersistentFlags().StringVar(&scanContractName, "contract", "", "Named contract to select; defaults to spec.defaultContract")
+	scanCmd.PersistentFlags().StringArrayVar(&scanContractAllow, "contract-allow", nil, "Comma-separated list of contract sections allowed to take effect: policy, scope, evaluation, failure, output (defaults to all)")
 
 	scanCmd.PersistentFlags().StringVarP(&scanInfo.AccountID, "account", "", "", "Kubescape SaaS account ID. Default will load account ID from cache")
 	scanCmd.PersistentFlags().StringVarP(&scanInfo.AccessKey, "access-key", "", "", "Kubescape SaaS access key. Default will load access key from cache")
@@ -260,12 +327,12 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 	scanCmd.PersistentFlags().StringVar(&scanInfo.UseExceptions, "exceptions", "", "Path to an exceptions obj. If not set will download exceptions from ARMO management portal")
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.AuditExceptions, "audit-exceptions", false, "Include an exception usage audit in supported scan outputs")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.UseArtifactsFrom, "use-artifacts-from", "", "Load artifacts from local directory. If not used will download them")
-	scanCmd.PersistentFlags().StringVar(&scanInfo.CustomRules, "custom-rules", "", "Path to user-authored custom rules: a rule directory holding raw.rego and rule.metadata.json (the layout used by 'kubescape policy test'), a directory of such rule directories, or a directory of bare *.rego files. A rule's declared match selectors are honoured; a bare .rego file is matched against every resource kind. A custom rule is medium severity unless its Rego declares '# @baseScore <1-10>'")
+	scanCmd.PersistentFlags().StringVar(&scanInfo.CustomRules, "custom-rules", "", "Path to user-authored custom rules: one or more ValidatingAdmissionPolicy documents in a .yaml/.yml file (separated by ---), a rule directory holding raw.rego and rule.metadata.json (the layout used by 'kubescape policy test'), a directory of such rule directories, or a directory of bare *.rego and *.yaml/*.yml files. A rule's declared match selectors or matchConstraints are honoured; a bare .rego file is matched against every resource kind. A custom rule is medium severity unless its source declares '# @baseScore <1-10>'")
 	scanCmd.PersistentFlags().StringVarP(&scanInfo.ExcludedNamespaces, "exclude-namespaces", "e", "", "Namespaces to exclude from scanning. e.g: --exclude-namespaces ns-a,ns-b. Cannot be used together with --include-namespaces. Notice, when running with --exclude-namespaces kubescape does not scan cluster-scoped objects.")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.MinSeverity, "min-severity", "", "Only include findings at or above this severity (low, medium, high, critical) in the output. Applies to posture controls and image vulnerabilities. Does not affect exit codes, which are computed on the full unfiltered report")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.MaxSeverity, "max-severity", "", "Only include findings at or below this severity (low, medium, high, critical) in the output. Applies to posture controls and image vulnerabilities. Does not affect exit codes, which are computed on the full unfiltered report")
 
-	scanCmd.PersistentFlags().Float32VarP(&scanInfo.ComplianceThreshold, "compliance-threshold", "", 0, "Compliance threshold is the percent below which the command fails and returns exit code 1. Applies to 'scan framework', 'scan control', 'scan workload', and '--view resource|control'")
+	scanCmd.PersistentFlags().Float32VarP(&scanInfo.ComplianceThreshold, "compliance-threshold", "", 0, "Compliance threshold is the percent below which the command fails and returns exit code 1. Applies to 'scan framework', 'scan control', 'scan workload', '--view resource|control', and scans whose --scan-contract selects a policy unless --view security is given explicitly")
 	scanCmd.PersistentFlags().Float32Var(&scanInfo.FailCoverageThreshold, "fail-coverage-below", 0, "Fail (exit code 1) when the scan coverage score drops below this percentage (0 to disable). The score is the ratio of evaluated controls discounted by 3 points per silent failed GVR pull (a resource type that failed to collect entirely but whose dependent controls still evaluated via other resource types), 2 points per partial GVR pull, and 5 points per degraded policy input, so a scan with every control evaluated can still fail on partial resource collection or fallback policy inputs")
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.FailOnDegradedConfig, "fail-on-degraded-config", false, "Fail the scan (exit code 1) if control configurations or exceptions could not be loaded from their configured source and bundled defaults were used instead")
 
@@ -345,6 +412,7 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.DryRun, "dry-run", false, "Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only.")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.OtelEndpoint, "otel-endpoint", "", fmt.Sprintf("Export scan traces and metrics to an OTLP collector, e.g. --otel-endpoint localhost:4317. Accepts host:port (plaintext) or a http(s):// URL. When unset, the standard %s environment variable is used; when neither is set no telemetry is collected.", telemetry.EnvEndpoint))
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.Incremental, "incremental", false, "Cache the verdict for each resource, keyed by a hash of its spec/metadata plus the controls-config version, and skip re-evaluating unchanged resources on the next scan. Opt-in; scan output is unaffected. Cache automatically invalidates when the controls-config version changes; clear it manually with 'kubescape config delete cache'.")
+	scanCmd.PersistentFlags().IntVar(&gitCloneDepth, "git-clone-depth", cautils.DefaultGitCloneDepth, "Clone depth for remote Git repository scans (default: 0 for full commit history; e.g. 1 for shallow tip-only clone)")
 
 	// Helm value override flags. Mirror `helm install` so users can pass overrides through verbatim
 	// when scanning a Helm chart directory. Note: -f is already taken by --format, so --values is long-only.
@@ -377,16 +445,21 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 
 	scanCmd.PersistentFlags().StringVar(&fleetConfigPath, "fleet-config", "", "Path to a fleet config file (kind FleetConfig) with the contexts to scan and where the reports go: contexts, output, fleetReport, referenceCluster and retries. A flag given on the command line overrides the same setting in the file.")
 
+	scanCmd.PersistentFlags().IntVar(&scanInfo.KubeContextParallel, "parallel", 1, "With --kube-contexts, how many contexts to scan at once. Above 1, each context is scanned in its own kubescape process, since one process can only talk to one cluster at a time.")
+	scanCmd.PersistentFlags().IntVar(&scanInfo.MaxParallelResourcePulls, "max-parallel-pulls", 0, "Maximum number of parallel resource pulls from the Kubernetes API server (defaults to 8, or KUBESCAPE_MAX_PARALLEL_PULLS)")
+	scanCmd.PersistentFlags().StringVar(&scanInfo.FleetChildResult, "fleet-child-result", "", "Internal: where a --parallel child process writes its context's result for the parent.")
+	_ = scanCmd.PersistentFlags().MarkHidden("fleet-child-result") // #nosec G104 -- flag defined on this command; MarkHidden only errors for an unknown flag
 	scanCmd.PersistentFlags().IntVar(&scanInfo.KubeContextRetries, "retries", 2, "With --kube-contexts, how many more times to try a cluster whose API server never answered, waiting 2s, then 4s, doubling up to 30s between attempts. A cluster that answered with an error, or whose scan was cancelled, is not retried. 0 disables retries.")
 
 	scanCmd.PersistentFlags().StringVar(&scanInfo.ReferenceCluster, "reference-cluster", "", "With --fleet-report, the kube context whose findings the other clusters are read against, so the combined report shows what that cluster found on every control they disagree on. Must be one of --kube-contexts. Without it the report simply says where the clusters disagree.")
 
-	scanCmd.PersistentFlags().StringVar(&scanInfo.Baseline, "baseline", "", "Path to a saved JSON scan report to diff the fresh scan against.")
+	scanCmd.PersistentFlags().StringVar(&scanInfo.Baseline, "baseline", "", "Path to a saved JSON scan report to diff the fresh scan against. Not supported with --encrypt.")
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.BaselineFailOnNew, "baseline-fail-on-new", false, "With --baseline, exit with code 1 when new failures are found versus the baseline.")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.BaselineSeverityThreshold, "baseline-severity-threshold", "", "With --baseline, only count new failures at or above this severity when using --baseline-fail-on-new.")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.BaselineGranularity, "baseline-granularity", "evidence", "With --baseline, comparison unit: evidence or control.")
 
 	scanCmd.Flags().StringVar(&scanInfo.FilePath, "file-path", "", "Path to the YAML file.")
+	scanCmd.Flags().BoolVar(&watchMode, "watch", false, "Scan the given files or directories, then scan again whenever they change, and say which findings are new, resolved or unchanged, until interrupted. Local manifests only: not for a cluster, an image scan or a remote repository, and not with --format, --output, --baseline or the threshold flags")
 
 	scanCmd.AddCommand(getControlCmd(ks, &scanInfo))
 	scanCmd.AddCommand(getFrameworkCmd(ks, &scanInfo))
@@ -397,7 +470,7 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 
 	// Wrap after the subcommands are registered so each one is covered.
 	installTelemetry(scanCmd, ks, &scanInfo)
-
+	registerScanFlagCompletions(scanCmd)
 	return scanCmd
 }
 
@@ -424,7 +497,7 @@ func validateCombinedImageScanFlags(scanInfo *cautils.ScanInfo) error {
 		Username:  scanInfo.RegistryUsername,
 		Password:  scanInfo.RegistryPassword,
 		Token:     scanInfo.RegistryToken,
-	})
+	}.Trimmed())
 }
 
 func applyRegistryCredentialsFromEnv(cmd *cobra.Command, scanInfo *cautils.ScanInfo) {
@@ -466,20 +539,33 @@ func setSecurityViewScanInfo(args []string, scanInfo *cautils.ScanInfo) []cautil
 // instead of being stashed on the shared ks, so it can't be observed or
 // clobbered by another operation sharing the same *Kubescape instance.
 func deriveTimeoutContext(scanInfo *cautils.ScanInfo, ks meta.IKubescape) (context.Context, func()) {
-	if scanInfo.ScanTimeout <= 0 {
-		return ks.Context(), func() {}
+	if ks == nil {
+		return context.Background(), func() {}
 	}
-	return context.WithTimeout(ks.Context(), scanInfo.ScanTimeout)
+	ctx := ks.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if scanInfo == nil || scanInfo.ScanTimeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, scanInfo.ScanTimeout)
 }
 
 func securityScan(scanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifiers []cautils.PolicyIdentifier) error {
+	return securityScanWith(scanInfo, ks, policyIdentifiers, runSecurityScan)
+}
+
+// securityScanWith runs the bare scan command's policy selection with run,
+// once for a single context or once per context of a fleet scan.
+func securityScanWith(scanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifiers []cautils.PolicyIdentifier, run fleetRunner) error {
 	if len(scanInfo.KubeContexts) > 0 {
-		return fleetScan(scanInfo, ks, policyIdentifiers, runSecurityScan)
+		return fleetScan(scanInfo, ks, policyIdentifiers, run)
 	}
 
 	ctx, cancel := deriveTimeoutContext(&scanInfo, ks)
 	defer cancel()
-	_, err := runSecurityScan(ctx, &scanInfo, ks, policyIdentifiers)
+	_, err := run(ctx, &scanInfo, ks, policyIdentifiers)
 	return err
 }
 
@@ -487,18 +573,47 @@ func securityScan(scanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifie
 // then every threshold/drift enforcement securityScan performs for the
 // single-context path. It's factored out so fleetScan (cmd/scan/fleetscan.go)
 // can run the exact same per-cluster behavior once per requested context,
-// instead of a parallel, divergent copy of this logic.
+// instead of a parallel, divergent copy of this logic. The security view does
+// not enforce the compliance gate.
 func runSecurityScan(ctx context.Context, scanInfo *cautils.ScanInfo, ks meta.IKubescape, policyIdentifiers []cautils.PolicyIdentifier) (*resultshandling.ResultsHandler, error) {
+	return runSecurityScanGates(ctx, scanInfo, ks, policyIdentifiers, false)
+}
+
+// warnIgnoredComplianceThreshold warns when --compliance-threshold is set on a
+// scan that runs the security view without enforcing the compliance gate.
+func warnIgnoredComplianceThreshold() {
+	logger.L().Warning("The security view ignores --compliance-threshold. Use 'kubescape scan framework all' or '--view resource' to enforce it.")
+}
+
+// runSecurityScanWithCompliance is runSecurityScan plus the compliance gate. A
+// contract-driven policy scan uses it: the contract's failure.complianceBelow
+// and an explicit --compliance-threshold floor are both resolved into
+// scanInfo.ComplianceThreshold and must be enforced, not only reported.
+func runSecurityScanWithCompliance(ctx context.Context, scanInfo *cautils.ScanInfo, ks meta.IKubescape, policyIdentifiers []cautils.PolicyIdentifier) (*resultshandling.ResultsHandler, error) {
+	return runSecurityScanGates(ctx, scanInfo, ks, policyIdentifiers, true)
+}
+
+func runSecurityScanGates(ctx context.Context, scanInfo *cautils.ScanInfo, ks meta.IKubescape, policyIdentifiers []cautils.PolicyIdentifier, enforceCompliance bool) (*resultshandling.ResultsHandler, error) {
 	results, err := ks.ScanContext(ctx, scanInfo, policyIdentifiers)
 	if err != nil {
 		return nil, err
+	}
+	if scanInfo.DryRun {
+		// The preflight verdict is already printed and nothing was evaluated:
+		// there is no report to write or submit and no threshold to enforce.
+		return results, nil
 	}
 
 	if err = results.HandleResults(ctx, scanInfo); err != nil {
 		return results, err
 	}
 
+	var complianceErr error
+	if enforceCompliance {
+		complianceErr = enforceComplianceThreshold(results.GetComplianceScore(), scanInfo)
+	}
 	if err := joinGateErrors(
+		complianceErr,
 		enforceSeverityThresholds(&results.GetData().Report.SummaryDetails, scanInfo),
 		enforceCombinedImageGates(results, scanInfo),
 	); err != nil {
@@ -583,7 +698,10 @@ func validateBaselineFlags(cmd *cobra.Command, scanInfo *cautils.ScanInfo) error
 	if cmd != nil && cmd.Name() == "image" {
 		return nil
 	}
+	return validateBaselineInputs(cmd, scanInfo)
+}
 
+func validateBaselineInputs(cmd *cobra.Command, scanInfo *cautils.ScanInfo) error {
 	if commandFlagChanged(cmd, "baseline") && strings.TrimSpace(scanInfo.Baseline) == "" {
 		return fmt.Errorf("--baseline cannot be empty")
 	}
@@ -599,6 +717,12 @@ func validateBaselineFlags(cmd *cobra.Command, scanInfo *cautils.ScanInfo) error
 			return fmt.Errorf("--baseline-granularity requires --baseline")
 		}
 		return nil
+	}
+
+	// Each encrypted scan uses its own data key, so no finding in the new report
+	// can be matched to the baseline and every one would be reported incomparable.
+	if scanInfo.EncryptionEnabled {
+		return fmt.Errorf("--baseline is not supported with --encrypt: each encrypted scan uses its own key, so its findings cannot be matched against the baseline; use --hide for both the baseline and the new scan instead")
 	}
 
 	if strings.TrimSpace(scanInfo.BaselineSeverityThreshold) != "" {

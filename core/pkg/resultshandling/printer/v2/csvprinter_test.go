@@ -1277,7 +1277,7 @@ func TestActionPrint_Csv_PreserveNotEvaluatedWhenResourceRowSkippedWithInherited
 
 // TestCsvSafeCell covers the spreadsheet formula-injection guard: any cell that
 // begins with a character a spreadsheet reads as the start of a formula must be
-// prefixed with a single quote, and everything else must be left untouched.
+// prefixed with visible text, and everything else must be left untouched.
 func TestCsvSafeCell(t *testing.T) {
 	cases := []struct {
 		name string
@@ -1286,15 +1286,21 @@ func TestCsvSafeCell(t *testing.T) {
 	}{
 		{name: "empty stays empty", in: "", want: ""},
 		{name: "plain text is unchanged", in: "demo", want: "demo"},
-		{name: "equals is neutralized", in: "=1+1", want: "'=1+1"},
-		{name: "plus is neutralized", in: "+1", want: "'+1"},
-		{name: "minus is neutralized", in: "-1", want: "'-1"},
-		{name: "at sign is neutralized", in: "@SUM(A1)", want: "'@SUM(A1)"},
-		{name: "tab is neutralized", in: "\tcmd", want: "'\tcmd"},
-		{name: "carriage return is neutralized", in: "\rcmd", want: "'\rcmd"},
-		{name: "line feed is neutralized", in: "\n=1+1", want: "'\n=1+1"},
-		{name: "dde payload is neutralized", in: "=cmd|' /C calc'!A0", want: "'=cmd|' /C calc'!A0"},
+		{name: "equals is neutralized", in: "=1+1", want: "text: =1+1"},
+		{name: "plus is neutralized", in: "+1", want: "text: +1"},
+		{name: "minus is neutralized", in: "-1", want: "text: -1"},
+		{name: "at sign is neutralized", in: "@SUM(A1)", want: "text: @SUM(A1)"},
+		{name: "tab is neutralized", in: "\tcmd", want: "text: \tcmd"},
+		{name: "carriage return is neutralized", in: "\rcmd", want: "text: \rcmd"},
+		{name: "line feed is neutralized", in: "\n=1+1", want: "text: \n=1+1"},
+		{name: "dde payload is neutralized", in: "=cmd|' /C calc'!A0", want: "text: =cmd|' /C calc'!A0"},
 		{name: "leading pipe is not a formula prefix", in: "|table", want: "|table"},
+		{name: "leading space before equals is neutralized", in: " =1+1", want: "text:  =1+1"},
+		{name: "leading multiple spaces before at is neutralized", in: "   @SUM(A1)", want: "text:    @SUM(A1)"},
+		{name: "leading space before plus is neutralized", in: "  +1", want: "text:   +1"},
+		{name: "leading space before minus is neutralized", in: "  -1", want: "text:   -1"},
+		{name: "spaces only unchanged", in: "   ", want: "   "},
+		{name: "spaces before plain text unchanged", in: "  pod-name", want: "  pod-name"},
 	}
 
 	for _, tc := range cases {
@@ -1384,15 +1390,185 @@ func TestActionPrint_Csv_NeutralizesFormulaInjection(t *testing.T) {
 	for _, row := range records[1:] {
 		if row[1] == testControlID1 {
 			found = true
-			assert.Equal(t, "'"+injectedName, row[4], "resource name must be neutralized")
-			assert.Equal(t, "'"+injectedPath, row[12], "source path must be neutralized")
+			assert.Equal(t, "text: "+injectedName, row[4], "resource name must be neutralized")
+			assert.Equal(t, "text: "+injectedPath, row[12], "source path must be neutralized")
 		}
 		if row[1] == skippedControlID {
 			foundSkipped = true
-			assert.Equal(t, "'"+injectedSkippedName, row[0], "skipped control name must be neutralized")
-			assert.Equal(t, "'"+injectedSkippedReason, row[10], "skipped control reason must be neutralized")
+			assert.Equal(t, "text: "+injectedSkippedName, row[0], "skipped control name must be neutralized")
+			assert.Equal(t, "text: "+injectedSkippedReason, row[10], "skipped control reason must be neutralized")
 		}
 	}
 	require.True(t, found, "expected the injected resource row")
 	require.True(t, foundSkipped, "expected the injected skipped-control row")
+}
+
+// TestActionPrint_Csv_NilReportReturnsError is a regression for a missing
+// posture report. FinalizeResults returns nil, and the printer used to read
+// SummaryDetails from that nil value.
+func TestActionPrint_Csv_NilReportReturnsError(t *testing.T) {
+	tmpCsv, err := os.CreateTemp(t.TempDir(), "csv-nil-report-*.csv")
+	require.NoError(t, err)
+	defer tmpCsv.Close()
+
+	cp := NewCsvPrinter(false)
+	cp.writer = tmpCsv
+
+	err = cp.ActionPrint(context.Background(), nil, nil)
+	require.EqualError(t, err, "no data provided for CSV output")
+
+	err = cp.ActionPrint(context.Background(), &cautils.OPASessionObj{}, nil)
+	require.EqualError(t, err, "no data provided for CSV output")
+}
+
+// TestActionPrint_Csv_EmptyReportStillWritesHeader distinguishes a real scan
+// that found nothing from a missing report. The empty report still has a
+// header row and does not error.
+func TestActionPrint_Csv_EmptyReportStillWritesHeader(t *testing.T) {
+	tmpCsv, err := os.CreateTemp("", "csv-empty-report-*.csv")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Remove(tmpCsv.Name()) })
+
+	cp := NewCsvPrinter(false)
+	cp.writer = tmpCsv
+	require.NoError(t, cp.ActionPrint(context.Background(), cautils.NewOPASessionObjMock(), nil))
+	require.NoError(t, cp.CloseWriter())
+
+	f, err := os.Open(tmpCsv.Name())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Close() })
+
+	records, err := csv.NewReader(f).ReadAll()
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.Equal(t, "Control Name", records[0][0])
+	assert.Equal(t, "Control ID", records[0][1])
+}
+
+func TestActionPrint_Csv_NilWriterReturnsError(t *testing.T) {
+	cp := NewCsvPrinter(false)
+
+	// Posture scan path
+	require.NotPanics(t, func() {
+		err := cp.ActionPrint(context.Background(), cautils.NewOPASessionObjMock(), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output writer is nil")
+	})
+
+	// Image scan fallback path
+	require.NotPanics(t, func() {
+		err := cp.ActionPrint(context.Background(), nil, []cautils.ImageScanData{{Image: "nginx:1.23"}})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output writer is nil")
+	})
+}
+
+func TestWriteImageScanCompanion_NilWriterDoesNotPanic(t *testing.T) {
+	cp := NewCsvPrinter(false)
+	require.NotPanics(t, func() {
+		err := cp.writeImageScanCompanion(context.Background(), []cautils.ImageScanData{{Image: "nginx:1.23"}})
+		assert.NoError(t, err)
+	})
+}
+
+func TestActionPrint_Csv_NilSummaryControlsDoesNotPanic(t *testing.T) {
+	t.Run("empty report does not panic", func(t *testing.T) {
+		tmpCsv, err := os.CreateTemp("", "csv-nil-summary-controls-empty-*.csv")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.Remove(tmpCsv.Name()) })
+
+		session := cautils.NewOPASessionObjMock()
+		session.Report.SummaryDetails.Controls = nil
+
+		cp := NewCsvPrinter(false)
+		cp.writer = tmpCsv
+		require.NotPanics(t, func() {
+			err := cp.ActionPrint(context.Background(), session, nil)
+			require.NoError(t, err)
+		})
+		require.NoError(t, cp.CloseWriter())
+	})
+
+	t.Run("exercises resource-row and skipped-control-row fallbacks", func(t *testing.T) {
+		tmpCsv, err := os.CreateTemp("", "csv-nil-summary-controls-rows-*.csv")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.Remove(tmpCsv.Name()) })
+
+		session := csvSessionFixture()
+		session.Report.SummaryDetails.Controls = nil
+		session.Report.SummaryDetails.Frameworks = []reportsummary.FrameworkSummary{
+			{
+				Name: "nsa",
+				Controls: reportsummary.ControlSummaries{
+					"C-0099": reportsummary.ControlSummary{
+						ControlID:   "C-0099",
+						Name:        "",
+						ScoreFactor: 0,
+						StatusInfo:  apis.StatusInfo{InnerStatus: apis.StatusSkipped, InnerInfo: "cluster not reachable"},
+					},
+				},
+			},
+		}
+
+		cp := NewCsvPrinter(false)
+		cp.writer = tmpCsv
+		require.NotPanics(t, func() {
+			err := cp.ActionPrint(context.Background(), session, nil)
+			require.NoError(t, err)
+		})
+		require.NoError(t, cp.CloseWriter())
+
+		f, err := os.Open(tmpCsv.Name())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = f.Close() })
+
+		records, err := csv.NewReader(f).ReadAll()
+		require.NoError(t, err)
+		require.Greater(t, len(records), 1)
+
+		var foundResourceRow, foundSkippedRow bool
+		for _, row := range records[1:] {
+			require.Len(t, row, 13)
+			if row[1] == testControlID1 && row[4] == "demo" {
+				foundResourceRow = true
+				assert.Equal(t, "failed", row[3], "status should be failed")
+				assert.Equal(t, "", row[10], "remediation fallback should be empty string when controls are nil")
+			}
+			if row[1] == "C-0099" && row[4] == "N/A" {
+				foundSkippedRow = true
+				assert.Equal(t, "C-0099", row[0], "control name fallback should be control ID")
+				assert.Equal(t, "Unknown", row[2], "severity fallback should be Unknown")
+				assert.Equal(t, "skipped", row[3], "status should be skipped")
+				assert.Equal(t, "cluster not reachable", row[10], "skip reason should be preserved")
+			}
+		}
+		assert.True(t, foundResourceRow, "expected resource row for demo with nil summary controls")
+		assert.True(t, foundSkippedRow, "expected skipped control row with nil summary controls")
+	})
+}
+
+func TestCsvPrinter_NilReceiverSafety(t *testing.T) {
+	var cp *CsvPrinter
+
+	assert.NotPanics(t, func() {
+		err := cp.ActionPrint(context.Background(), nil, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "printer is nil")
+	})
+
+	assert.NotPanics(t, func() {
+		err := cp.CloseWriter()
+		assert.NoError(t, err)
+	})
+
+	assert.NotPanics(t, func() {
+		err := cp.SetWriter(context.Background(), "")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "printer is nil")
+	})
+
+	assert.NotPanics(t, func() {
+		cp.Score(100)
+		cp.PrintNextSteps()
+	})
 }

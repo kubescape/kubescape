@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -73,19 +74,28 @@ func (gp *GitHubActionsPrinter) SetWriter(ctx context.Context, outputFile string
 	outputFile, explicitOutput := printer.ResolveOutputFile(printer.GitHubActionsFormat, outputFile, githubActionsOutputFile)
 	if explicitOutput {
 		var err error
-		gp.writer, err = printer.GetWriterNoFallback(outputFile)
+		gp.writer, err = printer.GetPrinterWriterNoFallback(outputFile)
 		return err
 	}
 	gp.writer = printer.GetWriter(ctx, outputFile)
 	return nil
 }
 
-// ActionPrint writes failed High/Critical controls as workflow commands. Only
-// configuration scans are supported: image findings have no manifest location
-// to anchor an annotation to.
+// ActionPrint writes failed High/Critical controls, or High/Critical image
+// vulnerabilities for an image scan, as workflow commands. A combined scan is
+// rejected so neither set of findings is silently dropped.
 func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OPASessionObj, imageScanData []cautils.ImageScanData) error {
-	if opaSessionObj == nil {
-		return fmt.Errorf("github-actions output is only supported for configuration scanning: image findings have no manifest location to annotate")
+	if err := printer.PrepareOutput(gp.writer); err != nil {
+		return err
+	}
+	if opaSessionObj == nil || opaSessionObj.Report == nil {
+		if len(imageScanData) == 0 {
+			return fmt.Errorf("github-actions output requires configuration or image scan results")
+		}
+		return gp.printImageScan(ctx, imageScanData)
+	}
+	if len(imageScanData) > 0 {
+		return fmt.Errorf("github-actions requires separate posture and image scans; use json or sarif for a combined scan with --scan-images")
 	}
 
 	annotations, belowThreshold := gp.collectAnnotations(ctx, opaSessionObj)
@@ -110,11 +120,17 @@ func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *
 		if emitted == githubActionsMaxAnnotations {
 			break
 		}
-		fmt.Fprintf(&output, "::error file=%s,line=%d,title=%s::%s\n",
-			escapeAnnotationProperty(annotation.file),
-			annotation.line,
-			escapeAnnotationProperty(annotation.title),
-			escapeAnnotationData(annotation.message))
+		if annotation.file != "" && stripAnnotationControls(annotation.file) == annotation.file {
+			fmt.Fprintf(&output, "::error file=%s,line=%d,title=%s::%s\n",
+				escapeAnnotationProperty(annotation.file),
+				annotation.line,
+				escapeAnnotationProperty(annotation.title),
+				escapeAnnotationData(annotation.message))
+		} else {
+			fmt.Fprintf(&output, "::error title=%s::%s\n",
+				escapeAnnotationProperty(annotation.title),
+				escapeAnnotationData(annotation.message))
+		}
 		emitted++
 	}
 
@@ -155,7 +171,8 @@ func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *
 	}
 
 	if summaryPath := gp.stepSummaryPath; summaryPath != "" {
-		if err := writeStepSummary(ctx, summaryPath, opaSessionObj); err != nil {
+		render := func(maxBytes int) string { return generateStepSummaryWithBudget(opaSessionObj, maxBytes) }
+		if err := writeStepSummary(ctx, summaryPath, render); err != nil {
 			logger.L().Ctx(ctx).Warning("failed to write GitHub Actions step summary", helpers.Error(err))
 		}
 	}
@@ -215,7 +232,7 @@ func generateStepSummaryWithBudget(opaSessionObj *cautils.OPASessionObj, maxByte
 				reason = "not evaluated"
 			}
 			rows = append(rows, fmt.Sprintf("| %s | %s | %s |\n",
-				sc.controlID,
+				sanitizeMarkdownTableCell(sc.controlID),
 				sanitizeMarkdownTableCell(name),
 				sanitizeMarkdownTableCell(reason)))
 		}
@@ -275,20 +292,24 @@ func generateStepSummaryWithBudget(opaSessionObj *cautils.OPASessionObj, maxByte
 		})
 	}
 
+	return renderSummaryWithBudget(base.String(), sections, maxBytes)
+}
+
+func renderSummaryWithBudget(base string, sections []summarySection, maxBytes int) string {
 	totalEntries := 0
 	for _, sec := range sections {
 		totalEntries += len(sec.rows)
 	}
 
 	if totalEntries == 0 {
-		if base.Len() <= maxBytes {
-			return base.String()
+		if len(base) <= maxBytes {
+			return base
 		}
 		return ""
 	}
 
 	// Fast path: if the entire summary fits within maxBytes, return it un-truncated.
-	totalFullLen := base.Len()
+	totalFullLen := len(base)
 	for _, sec := range sections {
 		totalFullLen += len(sec.header)
 		for _, r := range sec.rows {
@@ -297,7 +318,7 @@ func generateStepSummaryWithBudget(opaSessionObj *cautils.OPASessionObj, maxByte
 	}
 	if totalFullLen <= maxBytes {
 		var sb strings.Builder
-		sb.WriteString(base.String())
+		sb.WriteString(base)
 		for _, sec := range sections {
 			sb.WriteString(sec.header)
 			for _, r := range sec.rows {
@@ -308,7 +329,7 @@ func generateStepSummaryWithBudget(opaSessionObj *cautils.OPASessionObj, maxByte
 	}
 
 	// Truncation required.
-	if base.Len()+len(formatTruncationNotice(totalEntries)) > maxBytes {
+	if len(base)+len(formatTruncationNotice(totalEntries)) > maxBytes {
 		notice := formatTruncationNotice(totalEntries)
 		if len(notice) <= maxBytes {
 			return notice
@@ -317,7 +338,7 @@ func generateStepSummaryWithBudget(opaSessionObj *cautils.OPASessionObj, maxByte
 	}
 
 	var sb strings.Builder
-	sb.WriteString(base.String())
+	sb.WriteString(base)
 
 	emittedEntries := 0
 outerLoop:
@@ -361,16 +382,44 @@ outerLoop:
 	return sb.String()
 }
 
+// Break GFM URL autolinks so Markdown escapes render as literal punctuation.
+var mdTableCellReplacer = strings.NewReplacer(
+	"://", "&#58;//",
+	"www.", "www&#46;",
+	"\\", "\\\\",
+	"|", "\\|",
+	"`", "'",
+	"*", "\\*",
+	"_", "\\_",
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+	"[", "\\[",
+	"]", "\\]",
+	"~", "\\~",
+)
+
 func sanitizeMarkdownTableCell(s string) string {
-	s = strings.ReplaceAll(s, "|", "\\|")
 	s = strings.ReplaceAll(s, "\r\n", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
-	return strings.TrimSpace(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (unicode.IsControl(r) && r != '\t') || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cell := strings.TrimFunc(b.String(), func(r rune) bool {
+		return unicode.IsSpace(r) && r != '\t'
+	})
+	// Stripping controls can bring the characters of a URL prefix together.
+	return mdTableCellReplacer.Replace(cell)
 }
 
-func writeStepSummary(ctx context.Context, summaryPath string, opaSessionObj *cautils.OPASessionObj) error {
-	if summaryPath == "" || opaSessionObj == nil {
+func writeStepSummary(ctx context.Context, summaryPath string, render func(maxBytes int) string) error {
+	if summaryPath == "" || render == nil {
 		return nil
 	}
 
@@ -395,7 +444,7 @@ func writeStepSummary(ctx context.Context, summaryPath string, opaSessionObj *ca
 			helpers.Int("safetyMarginBytes", githubActionsStepSummarySafetyMargin))
 		return nil
 	}
-	content := generateStepSummaryWithBudget(opaSessionObj, remainingBytes)
+	content := render(remainingBytes)
 	if content == "" {
 		logger.L().Ctx(ctx).Warning("GitHub Actions step summary content could not fit within remaining budget, skipping append",
 			helpers.Int("remainingBytes", remainingBytes))
@@ -442,7 +491,7 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 			continue
 		}
 
-		resourceSource := opaSessionObj.ResourceSource[resourceID]
+		resourceSource := reportedSource(opaSessionObj, resourceID)
 		relPath := resourceSource.RelativePath
 
 		if relPath == "" {
@@ -523,9 +572,34 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 	return annotations, belowThreshold
 }
 
+// stripAnnotationControls removes non-printable ASCII control characters (except tab, CR, and LF)
+// and DEL to prevent command truncation or terminal sequence injection (CWE-150).
+func stripAnnotationControls(s string) string {
+	hasControl := false
+	for _, r := range s {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
+			hasControl = true
+			break
+		}
+	}
+	if !hasControl {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 // escapeAnnotationData escapes the message portion of a workflow command,
 // where only %, CR and LF break the command syntax.
 func escapeAnnotationData(s string) string {
+	s = stripAnnotationControls(s)
 	s = strings.ReplaceAll(s, "%", "%25")
 	s = strings.ReplaceAll(s, "\r", "%0D")
 	s = strings.ReplaceAll(s, "\n", "%0A")
@@ -546,7 +620,7 @@ func escapeAnnotationProperty(s string) string {
 // flushing or closing.
 func (gp *GitHubActionsPrinter) CloseWriter() error {
 	if gp.writer != nil && gp.writer != os.Stdout {
-		return gp.writer.Close()
+		return printer.CloseOutput(gp.writer)
 	}
 	return nil
 }

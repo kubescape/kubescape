@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/csvsafe"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/utils"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/maruel/natural"
@@ -52,6 +54,10 @@ func ListSupportFormats() []string {
 }
 
 func (ks *Kubescape) List(listPolicies *metav1.ListPolicies) (*metav1.ListResult, error) {
+	if listPolicies == nil {
+		return nil, errors.New("uninitialized list parameters")
+	}
+
 	if listPolicies.Target == "controls" {
 		entries, err := listControls(ks.Context(), listPolicies)
 		if err != nil {
@@ -162,7 +168,7 @@ func naturalSortControls(entries []metav1.ControlListEntry) []metav1.ControlList
 
 func listFrameworks(ctx context.Context, listPolicies *metav1.ListPolicies) ([]string, error) {
 	tenant := cautils.GetTenantConfig(ctx, listPolicies.AccountID, listPolicies.AccessKey, "", "", getKubernetesApi()) // change k8sinterface
-	policyGetter, err := getPolicyGetter(ctx, nil, tenant.GetAccountID(), true, nil, false)
+	policyGetter, err := getPolicyGetter(ctx, nil, tenant.GetAccountID(), true, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +179,7 @@ func listFrameworks(ctx context.Context, listPolicies *metav1.ListPolicies) ([]s
 func listControls(ctx context.Context, listPolicies *metav1.ListPolicies) ([]metav1.ControlListEntry, error) {
 	tenant := cautils.GetTenantConfig(ctx, listPolicies.AccountID, listPolicies.AccessKey, "", "", getKubernetesApi()) // change k8sinterface
 
-	policyGetter, err := getPolicyGetter(ctx, nil, tenant.GetAccountID(), false, nil, false)
+	policyGetter, err := getPolicyGetter(ctx, nil, tenant.GetAccountID(), false, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -412,32 +418,15 @@ func yamlControlsFormat(entries []metav1.ControlListEntry, writers ...io.Writer)
 	return err
 }
 
-// csvFormulaPrefixes contains the characters spreadsheets treat as the start of
-// an executable formula or command payload if placed at the start of a cell.
-// Leading whitespace is included too, since a cell starting with a newline or
-// carriage return can still execute a formula on its first non-blank line.
-const csvFormulaPrefixes = "=+-@\t\r\n"
-
 // csvSafeCell neutralizes a cell against spreadsheet formula injection (CWE-1236)
-// by prepending a single quote, the standard mitigation: spreadsheets treat a
-// leading apostrophe as literal text and do not execute or display it, while
-// other CSV consumers see an inert string.
+// by delegating to csvsafe.SafeCell.
 func csvSafeCell(cell string) string {
-	if cell == "" {
-		return cell
-	}
-	if strings.ContainsRune(csvFormulaPrefixes, rune(cell[0])) {
-		return "'" + cell
-	}
-	return cell
+	return csvsafe.SafeCell(cell)
 }
 
 // csvSafeRow applies csvSafeCell across every cell of a CSV row.
 func csvSafeRow(row []string) []string {
-	for i := range row {
-		row[i] = csvSafeCell(row[i])
-	}
-	return row
+	return csvsafe.SafeRow(row)
 }
 
 // csvListFormat formats and writes policy names as CSV to the destination writer.
@@ -586,7 +575,7 @@ func listControlsConfig(ctx context.Context, listPolicies *metav1.ListPolicies) 
 	if err != nil {
 		return nil, err
 	}
-	policyGetter, err := getPolicyGetter(ctx, nil, tenant.GetAccountID(), false, downloadReleasedPolicy, false)
+	policyGetter, err := getPolicyGetter(ctx, nil, tenant.GetAccountID(), false, downloadReleasedPolicy, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -611,11 +600,11 @@ func controlsConfigEntries(ctx context.Context, configGetter getter.IControlsInp
 	return buildControlsConfigEntries(values, frameworks), nil
 }
 
-// buildControlsConfigEntries indexes every configurable input declared by a
+// BuildControlsConfigEntries indexes every configurable input declared by a
 // control against the resolved values. Inputs a control declares but the
 // configuration does not set are still listed, with no values, since an unset
 // input is what makes a configurable control fall back to its rule default.
-func buildControlsConfigEntries(values map[string][]string, frameworks []reporthandling.Framework) []metav1.ControlConfigEntry {
+func BuildControlsConfigEntries(values map[string][]string, frameworks []reporthandling.Framework) []metav1.ControlConfigEntry {
 	titles := map[string]string{}
 	descriptions := map[string]string{}
 	controls := map[string]map[string]struct{}{}
@@ -655,7 +644,9 @@ func buildControlsConfigEntries(values map[string][]string, frameworks []reporth
 			names = append(names, name)
 		}
 	}
-	sort.Strings(names)
+	sort.Slice(names, func(i, j int) bool {
+		return natural.Less(names[i], names[j])
+	})
 
 	entries := make([]metav1.ControlConfigEntry, 0, len(names))
 	for _, name := range names {
@@ -668,6 +659,10 @@ func buildControlsConfigEntries(values map[string][]string, frameworks []reporth
 		})
 	}
 	return entries
+}
+
+func buildControlsConfigEntries(values map[string][]string, frameworks []reporthandling.Framework) []metav1.ControlConfigEntry {
+	return BuildControlsConfigEntries(values, frameworks)
 }
 
 // configInputKey returns the controls-config key a declared input reads. The

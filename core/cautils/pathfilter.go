@@ -2,13 +2,19 @@ package cautils
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/bmatcuk/doublestar/v4"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
 
 // IgnoreFileName is the optional file, read from the scan root, listing paths to
@@ -76,17 +82,18 @@ func NewPathFilter(root string, patterns []string) (*PathFilter, error) {
 // NewScanPathFilter builds the filter for a scan of input, combining the ignore file at
 // the scan root with the patterns given on the command line. Command line patterns are
 // applied last so they can re-include what the ignore file excluded.
-func NewScanPathFilter(input string, patterns []string, useIgnoreFile bool) (*PathFilter, error) {
-	root := ignoreRoot(input)
+func NewScanPathFilter(input string, patterns []string, useIgnoreFile bool, depthOpt ...int) (*PathFilter, error) {
+	root := ignoreRoot(input, depthOpt...)
 
 	var combined []string
 	if useIgnoreFile {
+		ignoreFile := filepath.Join(root, IgnoreFileName)
 		filePatterns, err := LoadIgnoreFilePatterns(root)
 		if err != nil {
-			return nil, err
+			return nil, &IgnoreFileError{Path: ignoreFile, Err: err}
 		}
 		if err := ValidateIgnorePatterns(filePatterns); err != nil {
-			return nil, fmt.Errorf("%s: %w", filepath.Join(root, IgnoreFileName), err)
+			return nil, &IgnoreFileError{Path: ignoreFile, Err: fmt.Errorf("%s: %w", ignoreFile, err)}
 		}
 		combined = append(combined, filePatterns...)
 	}
@@ -124,20 +131,110 @@ func ValidateCommandLinePatterns(patterns []string) error {
 	return nil
 }
 
+// IgnoreFileError is the error NewScanPathFilter returns when the ignore file
+// at the scan root can't be read or holds an invalid pattern. Path is the file
+// it read, which the message names; the message is the wrapped error's.
+type IgnoreFileError struct {
+	Path string
+	Err  error
+}
+
+func (e *IgnoreFileError) Error() string { return e.Err.Error() }
+
+func (e *IgnoreFileError) Unwrap() error { return e.Err }
+
+var (
+	// ErrIgnoreFileNotRegular is returned when an ignore file is not a regular file.
+	ErrIgnoreFileNotRegular = errors.New("ignore file is not a regular file")
+	// ErrIgnoreFileTooLarge is returned when an ignore file exceeds the maximum allowed size.
+	ErrIgnoreFileTooLarge = errors.New("ignore file exceeds maximum size limit")
+)
+
+// openIgnoreFile opens path for reading and rejects anything but a regular file.
+// A pre-open stat check prevents opening device nodes (e.g. tape or character devices).
+// O_NONBLOCK keeps opening a FIFO from waiting for a writer, and descriptor-based
+// validation ensures a path swapped after stat cannot slip past.
+func openIgnoreFile(path string) (*os.File, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, os.ErrNotExist
+	}
+	cleaned := filepath.Clean(path)
+	statInfo, err := os.Stat(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if statInfo.IsDir() {
+		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrIgnoreFileNotRegular)
+	}
+	if !statInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q", ErrIgnoreFileNotRegular, path)
+	}
+
+	file, err := os.OpenFile(cleaned, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		file.Close()
+		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrIgnoreFileNotRegular)
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+		return nil, fmt.Errorf("%w: %q", ErrIgnoreFileNotRegular, path)
+	}
+	return file, nil
+}
+
+// readIgnoreFile returns the contents of the ignore file at path, reading at most
+// getMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE, defaulting to
+// DefaultMaxFileSize) so that reading remains bounded.
+func readIgnoreFile(path string) ([]byte, error) {
+	file, err := openIgnoreFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	limit := getMaxFileSize()
+
+	info, err := file.Stat()
+	if err == nil && info.Size() > limit {
+		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrIgnoreFileTooLarge, path, limit)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrIgnoreFileTooLarge, path, limit)
+	}
+	return data, nil
+}
+
 // LoadIgnoreFilePatterns reads the ignore file at root. A missing file is not an error.
 func LoadIgnoreFilePatterns(root string) ([]string, error) {
 	path := filepath.Join(root, IgnoreFileName)
-	file, err := os.Open(path) // #nosec G304 -- the path is the ignore file at the user's own scan root
+	content, err := readIgnoreFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("failed to read %s: %w", path, err)
 	}
-	defer file.Close()
+
+	content, err = decodeIgnoreFile(content)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode %s: %w", path, err)
+	}
 
 	var patterns []string
-	scanner := bufio.NewScanner(file)
+	scanner := bufio.NewScanner(bytes.NewReader(content))
 	for scanner.Scan() {
 		patterns = append(patterns, scanner.Text())
 	}
@@ -146,6 +243,68 @@ func LoadIgnoreFilePatterns(root string) ([]string, error) {
 	}
 
 	return patterns, nil
+}
+
+// decodeIgnoreFile normalises the encodings editors commonly write on Windows.
+// A UTF-8 BOM is dropped, and a UTF-16 file carrying a BOM is decoded to UTF-8
+// so that its patterns do not keep the NUL bytes of the original encoding.
+// UTF-32 is rejected rather than guessed at, since its byte order marks overlap
+// the UTF-16 ones and decoding it as UTF-16 would produce garbage patterns.
+func decodeIgnoreFile(content []byte) ([]byte, error) {
+	switch {
+	case bytes.HasPrefix(content, []byte("\xef\xbb\xbf")):
+		return content[len("\xef\xbb\xbf"):], nil
+	case bytes.HasPrefix(content, []byte("\xff\xfe\x00\x00")), bytes.HasPrefix(content, []byte("\x00\x00\xfe\xff")):
+		// UTF-32 marks are checked first: UTF-32LE starts with the UTF-16LE mark.
+		return nil, errors.New("unsupported UTF-32 encoding, save the file as UTF-8 or UTF-16")
+	case bytes.HasPrefix(content, []byte("\xff\xfe")), bytes.HasPrefix(content, []byte("\xfe\xff")):
+		return decodeUTF16(content)
+	}
+	return content, nil
+}
+
+// decodeUTF16 converts a BOM-prefixed UTF-16 document to UTF-8 and refuses input
+// the decoder would silently paper over, so a typo cannot turn into a pattern
+// that excludes the wrong paths.
+func decodeUTF16(content []byte) ([]byte, error) {
+	if len(content)%2 != 0 {
+		return nil, errors.New("invalid UTF-16 input: truncated code unit")
+	}
+	// The decoder substitutes U+FFFD for unpaired surrogates instead of failing,
+	// so they are checked on the code units. Checking the decoded text for U+FFFD
+	// would also reject a file that holds the character itself.
+	if !utf16SurrogatesPaired(content) {
+		return nil, errors.New("invalid UTF-16 input: undecodable code unit")
+	}
+	decoded, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder(), content)
+	if err != nil {
+		return nil, fmt.Errorf("invalid UTF-16 input: %w", err)
+	}
+	return decoded, nil
+}
+
+// utf16SurrogatesPaired reports whether every surrogate in a BOM-prefixed
+// UTF-16 document is part of a high-low pair.
+func utf16SurrogatesPaired(content []byte) bool {
+	var order binary.ByteOrder = binary.LittleEndian
+	if bytes.HasPrefix(content, []byte("\xfe\xff")) {
+		order = binary.BigEndian
+	}
+	for i := 0; i+1 < len(content); i += 2 {
+		switch unit := order.Uint16(content[i:]); {
+		case unit >= 0xd800 && unit <= 0xdbff:
+			if i+3 >= len(content) {
+				return false
+			}
+			if next := order.Uint16(content[i+2:]); next < 0xdc00 || next > 0xdfff {
+				return false
+			}
+			i += 2
+		case unit >= 0xdc00 && unit <= 0xdfff:
+			return false
+		}
+	}
+	return true
 }
 
 // Excluded reports whether path is kept out of the scan. Paths outside the filter root
@@ -277,7 +436,12 @@ func parseIgnoreRule(line string) (ignoreRule, bool, error) {
 		rule.dirOnly = true
 		pattern = strings.TrimRight(pattern, "/")
 	}
-	pattern = strings.TrimPrefix(pattern, "./")
+	// A leading "./" names the scan root the way a leading "/" does, so it anchors the
+	// pattern even when no other "/" is left in it.
+	if rest, ok := strings.CutPrefix(pattern, "./"); ok {
+		pattern = rest
+		rule.anchored = true
+	}
 	if strings.HasPrefix(pattern, "/") {
 		rule.anchored = true
 		pattern = strings.TrimLeft(pattern, "/")
@@ -314,13 +478,19 @@ func descendantPrefix(rule ignoreRule) string {
 	return prefix
 }
 
+// IgnoreRoot is the directory NewScanPathFilter reads the ignore file from for
+// input.
+func IgnoreRoot(input string) string {
+	return ignoreRoot(input)
+}
+
 // ignoreRoot resolves the directory a scan input is anchored at. A file or a glob is
 // anchored at its parent directory, so patterns stay relative to the same place.
-func ignoreRoot(input string) string {
+func ignoreRoot(input string, depthOpt ...int) string {
 	if input == "" {
 		return "."
 	}
-	if clonedRepo := GetClonedPath(input); clonedRepo != "" {
+	if clonedRepo := GetClonedPath(input, depthOpt...); clonedRepo != "" {
 		input = clonedRepo
 	}
 	if isDir(input) {
@@ -332,6 +502,17 @@ func ignoreRoot(input string) string {
 		return filepath.Dir(input)
 	}
 	return literalDir(input)
+}
+
+// GlobInputRoot returns the directory a glob scan input reads from, and true.
+// For example, "manifests/*.yaml" and "manifests/**/deploy.yaml" both read from
+// "manifests". Existing files and directories and non-glob inputs give false
+// and return the input itself.
+func GlobInputRoot(input string) (string, bool) {
+	if isFile(input) || isDir(input) || !hasGlobMeta(input) {
+		return input, false
+	}
+	return literalDir(input), true
 }
 
 // literalDir returns the deepest ancestor directory of path that exists or carries

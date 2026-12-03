@@ -5,8 +5,10 @@ import (
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+	rbacv1 "k8s.io/api/rbac/v1"
 )
 
 // DEKFromMetadata extracts and unwraps the DEK stored in
@@ -566,6 +568,69 @@ func DecryptResourceMetadata(
 		resource.SetNamespace(namespace)
 	}
 
+	return decryptRegoRelatedObjects(resource, func(obj workloadinterface.IMetadata) error {
+		return DecryptResourceMetadata(obj, dek)
+	})
+}
+
+// decryptRegoRelatedObjects applies decryptFn to each related object of a
+// RegoResponseVectorObject, whether the rule attached one object or a list of
+// them, and writes any updated object map back.
+func decryptRegoRelatedObjects(
+	resource workloadinterface.IMetadata,
+	decryptFn func(workloadinterface.IMetadata) error,
+) error {
+	regoObj, ok := resource.(*objectsenvelopes.RegoResponseVectorObject)
+	if !ok {
+		return nil
+	}
+
+	rawRelated, ok := regoObj.GetObject()[objectsenvelopes.RelatedObjectsKey]
+	if !ok || rawRelated == nil {
+		return nil
+	}
+
+	decryptEntry := func(m map[string]any) (map[string]any, error) {
+		obj := objectsenvelopes.NewObject(m)
+		if obj == nil {
+			return m, nil
+		}
+		if err := decryptFn(obj); err != nil {
+			return nil, err
+		}
+		if updated := obj.GetObject(); updated != nil {
+			return updated, nil
+		}
+		return m, nil
+	}
+
+	switch relatedList := rawRelated.(type) {
+	case map[string]any:
+		updated, err := decryptEntry(relatedList)
+		if err != nil {
+			return err
+		}
+		regoObj.GetObject()[objectsenvelopes.RelatedObjectsKey] = updated
+	case []map[string]any:
+		for i, item := range relatedList {
+			updated, err := decryptEntry(item)
+			if err != nil {
+				return err
+			}
+			relatedList[i] = updated
+		}
+	case []any:
+		for i, item := range relatedList {
+			if m, ok := item.(map[string]any); ok {
+				updated, err := decryptEntry(m)
+				if err != nil {
+					return err
+				}
+				relatedList[i] = updated
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -753,40 +818,34 @@ func decryptAnnotationMap(obj map[string]any, dek *ReportKey) error {
 }
 
 // DecryptResourceObjectSourcePath restores object.sourcePath while
-// preserving trailing line-number context.
+// preserving trailing line-number context, including relatedObjects on
+// RegoResponseVectorObject instances.
 func DecryptResourceObjectSourcePath(resource workloadinterface.IMetadata, dek *ReportKey) error {
 
 	if resource == nil {
 		return nil
 	}
 
-	obj := resource.GetObject()
-	if obj == nil {
-		return nil
+	if obj := resource.GetObject(); obj != nil {
+		if rawSourcePath, ok := obj["sourcePath"]; ok {
+			if sourcePath, ok := rawSourcePath.(string); ok && sourcePath != "" {
+				decryptedPath, err := decryptSourcePath(
+					sourcePath,
+					dek,
+				)
+				if err != nil {
+					return err
+				}
+
+				obj["sourcePath"] = decryptedPath
+				resource.SetObject(obj)
+			}
+		}
 	}
 
-	rawSourcePath, ok := obj["sourcePath"]
-	if !ok {
-		return nil
-	}
-
-	sourcePath, ok := rawSourcePath.(string)
-	if !ok || sourcePath == "" {
-		return nil
-	}
-
-	decryptedPath, err := decryptSourcePath(
-		sourcePath,
-		dek,
-	)
-	if err != nil {
-		return err
-	}
-
-	obj["sourcePath"] = decryptedPath
-	resource.SetObject(obj)
-
-	return nil
+	return decryptRegoRelatedObjects(resource, func(obj workloadinterface.IMetadata) error {
+		return DecryptResourceObjectSourcePath(obj, dek)
+	})
 }
 
 // decryptSourcePath restores the path portion of a sourcePath while
@@ -828,4 +887,137 @@ func decryptSourcePath(sourcePath string, dek *ReportKey) (string, error) {
 	}
 
 	return decryptedPath + linePart, nil
+}
+
+// isRBACBindingKind reports whether kind names a Kubernetes RBAC binding resource.
+func isRBACBindingKind(kind string) bool {
+	return kind == "RoleBinding" || kind == "ClusterRoleBinding"
+}
+
+// DecryptRBACBindingReferences restores encrypted subject names/namespaces and
+// roleRef names on RoleBinding and ClusterRoleBinding objects, including
+// bindings embedded in RegoResponseVectorObject relatedObjects.
+func DecryptRBACBindingReferences(resource workloadinterface.IMetadata, dek *ReportKey) error {
+	if resource == nil {
+		return nil
+	}
+
+	if isRBACBindingKind(resource.GetKind()) {
+		if obj := resource.GetObject(); obj != nil {
+			if err := decryptRBACSubjects(obj, dek); err != nil {
+				return err
+			}
+			if err := decryptRBACRoleRef(obj, dek); err != nil {
+				return err
+			}
+			resource.SetObject(obj)
+		}
+	}
+
+	return decryptRegoRelatedObjects(resource, func(obj workloadinterface.IMetadata) error {
+		return DecryptRBACBindingReferences(obj, dek)
+	})
+}
+
+// decryptRBACSubjects restores encrypted name and namespace fields across
+// unstructured and typed RBAC binding subject slices.
+func decryptRBACSubjects(obj map[string]any, dek *ReportKey) error {
+	rawSubjects, ok := obj["subjects"]
+	if !ok || rawSubjects == nil {
+		return nil
+	}
+
+	switch subjects := rawSubjects.(type) {
+	case []map[string]any:
+		for _, subject := range subjects {
+			if err := decryptRBACSubjectMap(subject, dek); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range subjects {
+			subject, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if err := decryptRBACSubjectMap(subject, dek); err != nil {
+				return err
+			}
+		}
+	case []rbacv1.Subject:
+		for i := range subjects {
+			if err := decryptStringField(&subjects[i].Name, "RBAC subject name", dek); err != nil {
+				return err
+			}
+			if err := decryptStringField(&subjects[i].Namespace, "RBAC subject namespace", dek); err != nil {
+				return err
+			}
+		}
+		obj["subjects"] = subjects
+	}
+
+	return nil
+}
+
+// decryptRBACSubjectMap restores encrypted name and namespace fields on an
+// unstructured RBAC subject map.
+func decryptRBACSubjectMap(subject map[string]any, dek *ReportKey) error {
+	if err := decryptMapStringField(subject, "name", "RBAC subject name", dek); err != nil {
+		return err
+	}
+	return decryptMapStringField(subject, "namespace", "RBAC subject namespace", dek)
+}
+
+// decryptRBACRoleRef restores the encrypted role name on an RBAC binding's
+// roleRef field.
+func decryptRBACRoleRef(obj map[string]any, dek *ReportKey) error {
+	rawRoleRef, ok := obj["roleRef"]
+	if !ok || rawRoleRef == nil {
+		return nil
+	}
+
+	switch roleRef := rawRoleRef.(type) {
+	case map[string]any:
+		return decryptMapStringField(roleRef, "name", "RBAC roleRef name", dek)
+	case rbacv1.RoleRef:
+		if err := decryptStringField(&roleRef.Name, "RBAC roleRef name", dek); err != nil {
+			return err
+		}
+		obj["roleRef"] = roleRef
+	case *rbacv1.RoleRef:
+		if roleRef != nil {
+			return decryptStringField(&roleRef.Name, "RBAC roleRef name", dek)
+		}
+	}
+
+	return nil
+}
+
+// decryptMapStringField restores a non-empty encrypted string field at key in m.
+func decryptMapStringField(m map[string]any, key, fieldDesc string, dek *ReportKey) error {
+	if m == nil {
+		return nil
+	}
+	val, ok := m[key].(string)
+	if !ok || val == "" {
+		return nil
+	}
+	if err := decryptStringField(&val, fieldDesc, dek); err != nil {
+		return err
+	}
+	m[key] = val
+	return nil
+}
+
+// decryptStringField restores a non-empty encrypted *string in place.
+func decryptStringField(target *string, fieldDesc string, dek *ReportKey) error {
+	if target == nil || *target == "" {
+		return nil
+	}
+	decrypted, err := decryptIfEncrypted(*target, dek)
+	if err != nil {
+		return fmt.Errorf("failed to decrypt %s: %w", fieldDesc, err)
+	}
+	*target = decrypted
+	return nil
 }

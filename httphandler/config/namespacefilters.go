@@ -3,9 +3,9 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +13,13 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"k8s.io/apimachinery/pkg/util/validation"
+)
+
+var (
+	// ErrNamespaceFiltersNotRegular is returned when a namespace filters file is not a regular file.
+	ErrNamespaceFiltersNotRegular = errors.New("namespace filters file is not a regular file")
+	// ErrNamespaceFiltersTooLarge is returned when a namespace filters file exceeds 1 MiB.
+	ErrNamespaceFiltersTooLarge = errors.New("namespace filters exceed 1 MiB")
 )
 
 // NamespaceFiltersFileEnv opts the HTTP server into live namespace defaults.
@@ -72,19 +79,12 @@ func GetNamespaceFilters() (NamespaceFilters, bool) {
 }
 
 func readNamespaceFilters(path string) (NamespaceFilters, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return NamespaceFilters{}, err
-	}
-	defer f.Close()
 	// ConfigMaps are limited to 1 MiB; reject oversized standalone files too.
 	const maxBytes = 1 << 20
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+
+	data, err := readBoundedRegularFile(path, maxBytes, ErrNamespaceFiltersNotRegular, ErrNamespaceFiltersTooLarge)
 	if err != nil {
 		return NamespaceFilters{}, err
-	}
-	if len(data) > maxBytes {
-		return NamespaceFilters{}, fmt.Errorf("namespace filters exceed 1 MiB")
 	}
 	var document struct {
 		Include namespaceList `json:"includeNamespaces"`

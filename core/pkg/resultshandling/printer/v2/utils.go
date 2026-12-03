@@ -365,11 +365,20 @@ func extractResourceLabelsForResource(resource workloadinterface.IMetadata, labe
 // process-global k8sinterface.GetContextName() instead would label the report
 // with the ambient context, which differs whenever --kubeconfig or
 // --kube-context points somewhere else. The global remains the fallback for
-// sessions that carry no cluster context metadata.
+// cluster scans that carry no cluster context metadata.
+//
+// File, directory and repository scans never talk to a cluster, so they have
+// no context to report. Falling back to the ambient context there would label
+// the report with whatever cluster the user's kubeconfig happens to select,
+// and that name bypasses --hide and --encrypt, which only transform the
+// cluster metadata a scan recorded.
 func scanContextName(data *cautils.OPASessionObj) string {
 	if data.Metadata != nil {
 		if cluster := data.Metadata.ContextMetadata.ClusterContextMetadata; cluster != nil && cluster.ContextName != "" {
 			return cluster.ContextName
+		}
+		if data.Metadata.ScanMetadata.ScanningTarget != reporthandlingv2.Cluster {
+			return ""
 		}
 	}
 	return k8sinterface.GetContextName()
@@ -377,11 +386,18 @@ func scanContextName(data *cautils.OPASessionObj) string {
 
 // FinalizeResults finalize the results objects by copying data from map to lists
 func FinalizeResults(data *cautils.OPASessionObj) *reporthandlingv2.PostureReport {
+	if data == nil || data.Report == nil {
+		return nil
+	}
 	if data.Report.ReportGenerationTime.IsZero() {
 		data.Report.ReportGenerationTime = time.Now().UTC()
 	}
 	if data.Report.ClusterName == "" {
-		data.Report.ClusterName = cautils.AdoptClusterName(scanContextName(data))
+		name := scanContextName(data)
+		if !strings.HasPrefix(name, "ENC[AES256_GCM,") {
+			name = cautils.AdoptClusterName(name)
+		}
+		data.Report.ClusterName = name
 	}
 	if data.Report.ReportID == "" {
 		data.Report.ReportID = data.SessionID
@@ -455,14 +471,15 @@ func mapInfoToPrintInfo(controls reportsummary.ControlSummaries) []infoStars {
 	starCount := indicator
 	for _, controlID := range controlIDs {
 		control := controls[controlID]
-		if control.GetStatus().IsSkipped() && control.GetStatus().Info() != "" {
-			if _, ok := infoToPrintInfoMap[control.GetStatus().Info()]; !ok {
+		status := control.GetStatus()
+		if status != nil && status.IsSkipped() && status.Info() != "" {
+			if _, ok := infoToPrintInfoMap[status.Info()]; !ok {
 				infoToPrintInfo = append(infoToPrintInfo, infoStars{
-					info:  control.GetStatus().Info(),
+					info:  status.Info(),
 					stars: starCount,
 				})
 				starCount += indicator
-				infoToPrintInfoMap[control.GetStatus().Info()] = nil
+				infoToPrintInfoMap[status.Info()] = nil
 			}
 		}
 	}
@@ -486,16 +503,30 @@ func finalizeResourcesFromCatalog(results []resourcesresults.Result, catalog cau
 	return resources
 }
 
+func canonicalSeverity(severity string) string {
+	trimmed := strings.TrimSpace(severity)
+	for _, canonical := range []string{"Critical", "High", "Medium", "Low", "Negligible", "Unknown"} {
+		if strings.EqualFold(trimmed, canonical) {
+			return canonical
+		}
+	}
+	if trimmed == "" {
+		return "Unknown"
+	}
+	return trimmed
+}
+
 func setSeverityToSummaryMap(cves []imageprinter.CVE, mapSeverityToSummary map[string]*imageprinter.SeveritySummary) {
 	for _, cve := range cves {
-		if _, ok := mapSeverityToSummary[cve.Severity]; !ok {
-			mapSeverityToSummary[cve.Severity] = &imageprinter.SeveritySummary{}
+		sev := canonicalSeverity(cve.Severity)
+		if _, ok := mapSeverityToSummary[sev]; !ok {
+			mapSeverityToSummary[sev] = &imageprinter.SeveritySummary{}
 		}
 
-		mapSeverityToSummary[cve.Severity].NumberOfCVEs += 1
+		mapSeverityToSummary[sev].NumberOfCVEs += 1
 
 		if cve.FixedState == string(v5.FixedState) {
-			mapSeverityToSummary[cve.Severity].NumberOfFixableCVEs = mapSeverityToSummary[cve.Severity].NumberOfFixableCVEs + 1
+			mapSeverityToSummary[sev].NumberOfFixableCVEs = mapSeverityToSummary[sev].NumberOfFixableCVEs + 1
 		}
 	}
 }

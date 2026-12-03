@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
+	"github.com/kubescape/kubescape/v4/core/pkg/ruledir"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -332,5 +335,412 @@ deny[{"alertMessage": msg}] { msg := "from the bare file" }`), 0o600))
 	require.Error(t, err)
 	assert.Nil(t, fw)
 	assert.Contains(t, err.Error(), "no-host-network")
+	assert.Contains(t, err.Error(), "defined twice")
+}
+
+func TestLoadCustomRules_OversizedRegoFileIsRejected(t *testing.T) {
+	size := int64(32*1024*1024 + 1)
+
+	t.Run("bare file", func(t *testing.T) {
+		f := filepath.Join(t.TempDir(), "big.rego")
+		require.NoError(t, os.WriteFile(f, []byte("package armo_builtins"), 0o600))
+		require.NoError(t, os.Truncate(f, size))
+
+		fw, err := LoadCustomRules(f)
+
+		require.ErrorIs(t, err, ruledir.ErrFileTooLarge)
+		assert.Nil(t, fw)
+	})
+
+	t.Run("rule directory", func(t *testing.T) {
+		dir := writeRuleDir(t, t.TempDir(), "big", rbacRuleMetadata)
+		require.NoError(t, os.Truncate(filepath.Join(dir, "raw.rego"), size))
+
+		fw, err := LoadCustomRules(dir)
+
+		require.ErrorIs(t, err, ruledir.ErrFileTooLarge)
+		assert.Nil(t, fw)
+	})
+}
+
+func TestLoadCustomRules_RegoFileAtSizeLimitIsLoaded(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "limit.rego")
+	require.NoError(t, os.WriteFile(f, []byte("package armo_builtins\n"), 0o600))
+	// Padding past the content keeps the file valid Rego, and sparse.
+	require.NoError(t, os.Truncate(f, 32*1024*1024))
+
+	fw, err := LoadCustomRules(f)
+
+	require.NoError(t, err)
+	require.Len(t, fw.Controls, 1)
+	assert.Len(t, fw.Controls[0].Rules[0].Rule, 32*1024*1024)
+}
+
+func TestLoadCustomRules_MissingRegoFile(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "gone.rego")
+
+	// controlFromRegoFile is what a path vanishing after discovery reaches.
+	_, err := controlFromRegoFile(f)
+
+	require.ErrorIs(t, err, os.ErrNotExist)
+	assert.Contains(t, err.Error(), f)
+}
+
+func TestLoadCustomRules_RuleDirWithDirectoryAsRuleFileIsNotARule(t *testing.T) {
+	dir := writeRuleDir(t, t.TempDir(), "odd", rbacRuleMetadata)
+	require.NoError(t, os.Remove(filepath.Join(dir, "raw.rego")))
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "raw.rego"), 0o750))
+
+	fw, err := LoadCustomRules(dir)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no custom rules found")
+	assert.Nil(t, fw)
+}
+
+func TestLoadCustomRules_FromSingleYAMLFile(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "disallow-host-ipc.yaml")
+	content := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-host-ipc
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "!has(object.spec.hostIPC) || !object.spec.hostIPC"
+      message: "hostIPC must not be enabled"
+`
+	require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+	fw, err := LoadCustomRules(f)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	require.Len(t, fw.Controls, 1)
+
+	control := fw.Controls[0]
+	assert.Equal(t, "custom-disallow-host-ipc", control.ControlID)
+	assert.Equal(t, float32(defaultCustomRuleBaseScore), control.BaseScore)
+	require.Len(t, control.Rules, 1)
+	assert.Equal(t, reporthandling.CELLanguage, control.Rules[0].RuleLanguage)
+	assert.Contains(t, control.Rules[0].Rule, "disallow-host-ipc")
+}
+
+func TestLoadCustomRules_FromSingleYAMLFile_WithMetadata(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "check.yaml")
+	content := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check
+  annotations:
+    kubescape.io/description: "Containers must not run as privileged"
+    kubescape.io/remediation: "Set securityContext.privileged to false"
+spec:
+  validations:
+    - expression: "true"
+`
+	require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+	fw, err := LoadCustomRules(f)
+	require.NoError(t, err)
+	require.Len(t, fw.Controls, 1)
+	control := fw.Controls[0]
+	assert.Equal(t, "Containers must not run as privileged", control.Description)
+	assert.Equal(t, "Set securityContext.privileged to false", control.Remediation)
+	require.Len(t, control.Rules, 1)
+	assert.Equal(t, control.Description, control.Rules[0].Description)
+	assert.Equal(t, control.Remediation, control.Rules[0].Remediation)
+}
+
+func TestLoadCustomRules_FromSingleYAMLFile_WithBaseScore(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "check.yaml")
+	content := `# @baseScore 8.5
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: high-sev-check
+spec:
+  validations:
+    - expression: "true"
+`
+	require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+	fw, err := LoadCustomRules(f)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	require.Len(t, fw.Controls, 1)
+	assert.Equal(t, float32(8.5), fw.Controls[0].BaseScore)
+}
+
+func TestLoadCustomRules_FromDirectory_MixedRegoAndYAML(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "no-root.rego"), []byte(`package armo_builtins
+deny[{"alertMessage": msg}] { msg := "root user found" }`), 0o600))
+
+	vapContent := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-host-network
+spec:
+  validations:
+    - expression: "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "host-net.yaml"), []byte(vapContent), 0o600))
+
+	fw, err := LoadCustomRules(dir)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	require.Len(t, fw.Controls, 2)
+
+	languages := map[reporthandling.RuleLanguages]bool{}
+	for _, c := range fw.Controls {
+		require.Len(t, c.Rules, 1)
+		languages[c.Rules[0].RuleLanguage] = true
+	}
+	assert.True(t, languages[reporthandling.RegoLanguage], "should include Rego rule")
+	assert.True(t, languages[reporthandling.CELLanguage], "should include CEL rule")
+}
+
+func TestLoadCustomRules_DuplicateNameAcrossRegoAndYAMLIsRejected(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "duplicate-check.rego"), []byte(`package armo_builtins
+deny[{"alertMessage": msg}] { msg := "from rego" }`), 0o600))
+
+	vapContent := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: duplicate-check
+spec:
+  validations:
+    - expression: "true"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "duplicate-check.yaml"), []byte(vapContent), 0o600))
+
+	fw, err := LoadCustomRules(dir)
+	require.Error(t, err)
+	assert.Nil(t, fw)
+	assert.Contains(t, err.Error(), "duplicate-check")
+	assert.Contains(t, err.Error(), "defined twice")
+}
+
+func TestLoadCustomRules_InvalidVAP_Rejected(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "not-a-vap.yaml")
+	content := `apiVersion: v1
+kind: Pod
+metadata:
+  name: just-a-pod
+`
+	require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+	fw, err := LoadCustomRules(f)
+	require.Error(t, err)
+	assert.Nil(t, fw)
+	assert.Contains(t, err.Error(), "expected admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy")
+}
+
+func TestLoadCustomRules_VAPWithNoValidations_Rejected(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "no-val.yaml")
+	content := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: no-validations
+spec:
+  failurePolicy: Fail
+`
+	require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+	fw, err := LoadCustomRules(f)
+	require.Error(t, err)
+	assert.Nil(t, fw)
+	assert.Contains(t, err.Error(), "declares no validations")
+}
+
+func TestLoadCustomRules_FromMultiDocumentYAMLFile(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "policies.yaml")
+	content := `# @baseScore 9
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: no-host-ipc
+spec:
+  validations:
+    - expression: "!has(object.spec.hostIPC) || !object.spec.hostIPC"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: no-host-network
+spec:
+  validations:
+    - expression: "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+`
+	require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+	fw, err := LoadCustomRules(f)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	require.Len(t, fw.Controls, 2)
+
+	controls := make(map[string]reporthandling.Control, len(fw.Controls))
+	for _, control := range fw.Controls {
+		controls[control.ControlID] = control
+	}
+
+	ipc, ok := controls["custom-no-host-ipc"]
+	require.True(t, ok, "first document must become its own control")
+	assert.Equal(t, float32(9), ipc.BaseScore, "severity must come from this document only")
+	require.Len(t, ipc.Rules, 1)
+	assert.Equal(t, reporthandling.CELLanguage, ipc.Rules[0].RuleLanguage)
+	assert.Contains(t, ipc.Rules[0].Rule, "no-host-ipc")
+	assert.NotContains(t, ipc.Rules[0].Rule, "no-host-network")
+	_, err = cel.ParseVAP([]byte(ipc.Rules[0].Rule))
+	require.NoError(t, err, "each rule must remain a standalone, parseable policy")
+
+	network, ok := controls["custom-no-host-network"]
+	require.True(t, ok, "second document must become its own control")
+	assert.Equal(t, float32(defaultCustomRuleBaseScore), network.BaseScore, "a document without an annotation stays medium")
+	require.Len(t, network.Rules, 1)
+	assert.Equal(t, reporthandling.CELLanguage, network.Rules[0].RuleLanguage)
+	assert.Contains(t, network.Rules[0].Rule, "no-host-network")
+	assert.NotContains(t, network.Rules[0].Rule, "no-host-ipc")
+	_, err = cel.ParseVAP([]byte(network.Rules[0].Rule))
+	require.NoError(t, err, "each rule must remain a standalone, parseable policy")
+}
+
+func TestLoadCustomRules_MultiDocumentYAMLLeadingAnnotationAppliesToFirstDocument(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "policies.yaml")
+	content := `# @baseScore 9
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: first-policy
+spec:
+  validations:
+    - expression: "true"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: second-policy
+spec:
+  validations:
+    - expression: "true"
+`
+	require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+	fw, err := LoadCustomRules(f)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	require.Len(t, fw.Controls, 2)
+
+	scores := make(map[string]float32, len(fw.Controls))
+	for _, control := range fw.Controls {
+		scores[control.ControlID] = control.BaseScore
+	}
+	assert.Equal(t, float32(9), scores["custom-first-policy"])
+	assert.Equal(t, float32(defaultCustomRuleBaseScore), scores["custom-second-policy"])
+}
+
+// The same file with the leading `---` yamllint's document-start rule asks for.
+func TestLoadCustomRules_LeadingSeparatorBeforeAnnotation(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "policies.yaml")
+	content := `---
+# @baseScore 9
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: first-policy
+spec:
+  validations:
+    - expression: "true"
+`
+	require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+	fw, err := LoadCustomRules(f)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	require.Len(t, fw.Controls, 1)
+	assert.Equal(t, "custom-first-policy", fw.Controls[0].ControlID)
+	assert.Equal(t, float32(9), fw.Controls[0].BaseScore)
+}
+
+func TestLoadCustomRules_MultiDocumentYAMLDuplicateNameRejected(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "duplicates.yaml")
+	content := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: same-name
+spec:
+  validations:
+    - expression: "true"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: same-name
+spec:
+  validations:
+    - expression: "false"
+`
+	require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+	fw, err := LoadCustomRules(f)
+	require.Error(t, err)
+	assert.Nil(t, fw)
+	assert.Contains(t, err.Error(), "same-name")
+	assert.Contains(t, err.Error(), "defined twice")
+}
+
+func TestLoadCustomRules_MultiDocumentYAMLInvalidDocumentRejected(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "mixed.yaml")
+	content := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: valid-policy
+spec:
+  validations:
+    - expression: "true"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: not-a-policy
+`
+	require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+	fw, err := LoadCustomRules(f)
+	require.Error(t, err)
+	assert.Nil(t, fw)
+	assert.Contains(t, err.Error(), "document 2:")
+	assert.Contains(t, err.Error(), "expected admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy")
+}
+
+func TestLoadCustomRules_DuplicateNameAcrossYAMLFilesIsRejected(t *testing.T) {
+	dir := t.TempDir()
+	policy := func(expression string) string {
+		return `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: same-name
+spec:
+  validations:
+    - expression: "` + expression + `"
+`
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "first.yaml"), []byte(policy("true")), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "second.yaml"), []byte(policy("false")), 0o600))
+
+	fw, err := LoadCustomRules(dir)
+	require.Error(t, err)
+	assert.Nil(t, fw)
+	assert.Contains(t, err.Error(), "same-name")
 	assert.Contains(t, err.Error(), "defined twice")
 }

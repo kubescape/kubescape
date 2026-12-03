@@ -3,13 +3,16 @@ package cautils
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -132,6 +135,7 @@ type ScanInfo struct {
 	UseDefault                bool                                   // Load framework from cached file (instead of download). Use when running offline
 	UseArtifactsFrom          string                                 // Load artifacts from local path. Use when running offline
 	ControlsVersion           string                                 // Pin the regolibrary release used to download policies (e.g. "v2.0.301"). Empty uses the latest release
+	ReleasedPolicyStore       *getter.DownloadReleasedPolicy         // Optional. A store of the released policies that the caller keeps across a series of scans, so that they, the control configuration, the exceptions and the attack tracks are downloaded once for the series and not once per scan. Used only by a scan of the release ControlsVersion names; any other scan makes its own
 	ScanContract              *reporthandlingv2.ScanContractMetadata // Selected repository scan contract provenance, populated only when --scan-contract is used
 	VerboseMode               bool                                   // Display all the input resources and not only failed resources
 	Hide                      bool                                   // Hide sensitive identifiers (names, namespaces, images) in results
@@ -153,7 +157,9 @@ type ScanInfo struct {
 	Namespace                 string                       // target namespace for workload scans
 	NamespaceDefaulted        bool                         // true when target namespace for workload scans was defaulted to "default"
 	WorkspaceDir              string                       // Workspace root directory for containment enforcement
+	MaxParallelResourcePulls  int                          // Maximum parallel resource pulls from the Kubernetes API (defaults to 8, or KUBESCAPE_MAX_PARALLEL_PULLS)
 	InputPatterns             []string                     // Yaml files input patterns
+	InMemoryManifest          bool                         // Manifest content supplied without a filesystem path
 	Silent                    bool                         // Silent mode - Do not print progress logs
 	FailThreshold             float32                      // DEPRECATED - Failure score threshold
 	ComplianceThreshold       float32                      // Compliance score threshold
@@ -169,6 +175,7 @@ type ScanInfo struct {
 	HostSensorEnabledDefault  *bool                        // Default fallback when HostSensorEnabled is unset (injected via ScanInfo defaults)
 	HostSensorYamlPath        string                       // Path to hostsensor file
 	Local                     bool                         // Do not submit results
+	NoClusterAccess           bool                         // Never contact a cluster, whatever the kubeconfig says. For a scan of local manifests, which a kubeconfig whose server is down would otherwise stall
 	AccountID                 string                       // account ID
 	AccessKey                 string                       // access key
 	FrameworkScan             bool                         // false if scanning control
@@ -233,7 +240,10 @@ type ScanInfo struct {
 	FleetReport               string                      // --fleet-report: with --kube-contexts, also write one combined JSON report across every context to this path
 	ReferenceCluster          string                      // --reference-cluster: with --fleet-report, the kube context whose findings the other clusters are read against
 	KubeContextRetries        int                         // --retries: with --kube-contexts, how many more times to try a cluster whose API server never answered
+	KubeContextParallel       int                         // --parallel: with --kube-contexts, how many contexts to scan at once, each in its own process
+	FleetChildResult          string                      // internal: where a --parallel child writes its context's result for the parent to read back
 	WholeClusterPolicy        WholeClusterExecutionPolicy // Execution policy for whole-cluster controls (projected, fallback, skip, verify)
+	GitCloneDepth             *int                        // Clone depth for remote Git repository scans (default: 0 for full commit history; set > 0 e.g. 1 for shallow tip-only clone; nil defaults to 0)
 }
 
 type WholeClusterExecutionPolicy string
@@ -304,6 +314,21 @@ func (scanInfo *ScanInfo) GetWholeClusterPolicy() WholeClusterExecutionPolicy {
 	return p
 }
 
+// SetGitCloneDepth sets the shallow clone depth for remote Git repository scans.
+func (scanInfo *ScanInfo) SetGitCloneDepth(depth int) {
+	scanInfo.GitCloneDepth = &depth
+}
+
+// EffectiveGitCloneDepth returns the effective clone depth for remote Git repository scans.
+// When GitCloneDepth is nil (omitted by library callers or zero-value ScanInfo), it defaults
+// to DefaultGitCloneDepth (0 for full commit history). Explicit values, including > 0 for shallow clones, are preserved.
+func (scanInfo *ScanInfo) EffectiveGitCloneDepth() int {
+	if scanInfo == nil || scanInfo.GitCloneDepth == nil {
+		return DefaultGitCloneDepth
+	}
+	return *scanInfo.GitCloneDepth
+}
+
 type Getters struct {
 	ExceptionsGetter     getter.IExceptionsGetter
 	ControlsInputsGetter getter.IControlsInputsGetter
@@ -341,6 +366,9 @@ func (scanInfo *ScanInfo) Init(ctx context.Context, policyIdentifiers []PolicyId
 // partial clones, and the outer scan lifecycle (defer scanInfo.Cleanup()) may
 // call it again on return. This method is not safe for concurrent use.
 func (scanInfo *ScanInfo) Cleanup() {
+	if scanInfo == nil {
+		return
+	}
 	cleanups := scanInfo.cleanups
 	scanInfo.cleanups = nil
 	for _, cleanup := range cleanups {
@@ -349,6 +377,9 @@ func (scanInfo *ScanInfo) Cleanup() {
 }
 
 func (scanInfo *ScanInfo) AddCleanup(cleanup func()) {
+	if scanInfo == nil {
+		return
+	}
 	scanInfo.cleanups = append(scanInfo.cleanups, cleanup)
 }
 
@@ -373,13 +404,20 @@ func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to read files from directory %q: %w", scanInfo.UseArtifactsFrom, err)
 	}
-	framework := &reporthandling.Framework{}
 	for _, f := range files {
+		if f.IsDir() {
+			continue
+		}
+		switch f.Name() {
+		case LocalControlInputsFilename, LocalExceptionsFilename, LocalAttackTracksFilename:
+			continue
+		}
 		filePath := filepath.Join(scanInfo.UseArtifactsFrom, f.Name())
-		file, err := os.ReadFile(filepath.Clean(filePath))
+		file, err := readArtifactFile(filePath)
 		if err == nil {
-			if err := json.Unmarshal(file, framework); err == nil {
-				scanInfo.UseFrom = append(scanInfo.UseFrom, filepath.Join(scanInfo.UseArtifactsFrom, f.Name()))
+			var framework reporthandling.Framework
+			if err := json.Unmarshal(file, &framework); err == nil && framework.Name != "" {
+				scanInfo.UseFrom = append(scanInfo.UseFrom, filePath)
 			}
 		}
 	}
@@ -399,6 +437,64 @@ func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {
 	return nil
 }
 
+var (
+	// ErrArtifactFileNotRegular is returned when an artifact file is not a regular file.
+	ErrArtifactFileNotRegular = errors.New("artifact file is not a regular file")
+	// ErrArtifactFileTooLarge is returned when an artifact file exceeds the maximum allowed size.
+	ErrArtifactFileTooLarge = errors.New("artifact file exceeds maximum size limit")
+)
+
+// readArtifactFile opens path with O_NONBLOCK, verifies that it is a regular file,
+// and reads at most getMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE,
+// defaulting to DefaultMaxFileSize) so reading remains bounded.
+func readArtifactFile(path string) ([]byte, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, os.ErrNotExist
+	}
+	cleaned := filepath.Clean(path)
+	statInfo, err := os.Stat(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if statInfo.IsDir() {
+		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrArtifactFileNotRegular)
+	}
+	if !statInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q", ErrArtifactFileNotRegular, path)
+	}
+
+	file, err := os.OpenFile(cleaned, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrArtifactFileNotRegular)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q", ErrArtifactFileNotRegular, path)
+	}
+
+	limit := getMaxFileSize()
+	if info.Size() > limit {
+		return nil, fmt.Errorf("%w: %q exceeds maximum size limit of %d bytes", ErrArtifactFileTooLarge, path, limit)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: %q exceeds maximum size limit of %d bytes", ErrArtifactFileTooLarge, path, limit)
+	}
+	return data, nil
+}
+
 func (scanInfo *ScanInfo) setUseFrom(policyIdentifiers []PolicyIdentifier) {
 	if scanInfo.UseDefault {
 		for _, policy := range policyIdentifiers {
@@ -416,7 +512,7 @@ func (scanInfo *ScanInfo) setUseFrom(policyIdentifiers []PolicyIdentifier) {
 // Empty entries and surrounding whitespace are dropped so that inputs like
 // "json,,pdf" or "json, ,pdf" do not produce blank format strings.
 func (scanInfo *ScanInfo) Formats() []string {
-	if scanInfo.Format == "" {
+	if scanInfo == nil || scanInfo.Format == "" {
 		return []string{}
 	}
 
@@ -455,14 +551,19 @@ func BuildPolicyIdentifiers(policies []string, kind apisv1.NotificationPolicyKin
 }
 
 // AppendPolicyIdentifiers appends the given string identifiers to the existing
-// list, adding any new ones that are not already present.
+// list, trimming surrounding whitespace, skipping empty identifiers, and adding
+// any new ones that are not already present.
 func AppendPolicyIdentifiers(existing []PolicyIdentifier, policies []string, kind apisv1.NotificationPolicyKind) []PolicyIdentifier {
 	result := append([]PolicyIdentifier(nil), existing...)
 	for _, policy := range policies {
-		if !containsIdentifier(result, policy) {
+		trimmed := strings.TrimSpace(policy)
+		if trimmed == "" {
+			continue
+		}
+		if !containsIdentifier(result, trimmed) {
 			result = append(result, PolicyIdentifier{
 				Kind:       kind,
-				Identifier: policy,
+				Identifier: trimmed,
 			})
 		}
 	}
@@ -470,14 +571,16 @@ func AppendPolicyIdentifiers(existing []PolicyIdentifier, policies []string, kin
 }
 
 // containsIdentifier reports whether the named identifier is already present.
-// The comparison is case-insensitive because a cache round-trip changes the casing:
-// the downloader lists regolibrary's lower case "nsa" and writes a file whose name
-// field is "NSA", so LoadPolicy.ListFrameworks reads back a name that no longer matches
-// the lower case getter.NativeFrameworks entry. Matching exactly would leave both in the
+// The comparison is case-insensitive and ignores surrounding whitespace because
+// a cache round-trip changes the casing (the downloader lists regolibrary's lower
+// case "nsa" and writes a file whose name field is "NSA", so LoadPolicy.ListFrameworks
+// reads back a name that no longer matches the lower case getter.NativeFrameworks entry)
+// or user input flags may carry padding. Matching exactly would leave both in the
 // list and make downloadScanPolicies fetch and evaluate the same framework twice.
 func containsIdentifier(identifiers []PolicyIdentifier, name string) bool {
+	trimmedName := strings.TrimSpace(name)
 	for _, policy := range identifiers {
-		if strings.EqualFold(policy.Identifier, name) {
+		if strings.EqualFold(strings.TrimSpace(policy.Identifier), trimmedName) {
 			return true
 		}
 	}
@@ -557,19 +660,29 @@ func scanInfoToScanMetadata(ctx context.Context, scanInfo *ScanInfo, policyIdent
 }
 
 func (scanInfo *ScanInfo) GetInputFiles() string {
-	if len(scanInfo.InputPatterns) > 0 {
-		return scanInfo.InputPatterns[0]
+	if scanInfo == nil || len(scanInfo.InputPatterns) == 0 {
+		return ""
 	}
-	return ""
+	return scanInfo.InputPatterns[0]
 }
 
 func (scanInfo *ScanInfo) GetScanningContext() ScanningContext {
+	if scanInfo == nil {
+		return ContextCluster
+	}
 	if scanInfo.scanningContext == nil {
 		input := scanInfo.GetInputFiles()
 		scanningContext := scanInfo.getScanningContext(input)
 		scanInfo.scanningContext = &scanningContext
 	}
 	return *scanInfo.scanningContext
+}
+
+// ResetScanningContext forgets the scanning context GetScanningContext worked
+// out, so that the next call works it out again from the current inputs. It is
+// for a ScanInfo whose inputs were replaced after it was asked.
+func (scanInfo *ScanInfo) ResetScanningContext() {
+	scanInfo.scanningContext = nil
 }
 
 // SetKubeconfigSelection records the CLI kubeconfig selection without loading
@@ -625,6 +738,7 @@ func (scanInfo *ScanInfo) CloneForContext(kubeContext, output string) *ScanInfo 
 	clone.HostSensorEnabled = scanInfo.HostSensorEnabled.clone()
 	clone.HostSensorEnabledDefault = clonePtr(scanInfo.HostSensorEnabledDefault)
 	clone.ScanContract = cloneScanContractMetadata(scanInfo.ScanContract)
+	clone.GitCloneDepth = clonePtr(scanInfo.GitCloneDepth)
 
 	clone.ScanID = ""
 	clone.cleanups = nil
@@ -755,25 +869,36 @@ func (scanInfo *ScanInfo) ResolveClusterContextName() error {
 	return nil
 }
 
+// GetKubeconfigPath returns the kubeconfig file selected with --kubeconfig, or
+// empty when the scan used the default one.
+func (scanInfo *ScanInfo) GetKubeconfigPath() string {
+	if scanInfo == nil {
+		return ""
+	}
+	return scanInfo.kubeconfigPath
+}
+
 // GetClusterContextName returns the context resolved from the CLI kubeconfig
 // and context selection, falling back to k8s-interface when neither was
 // resolved by this scan.
 func (scanInfo *ScanInfo) GetClusterContextName() string {
-	if scanInfo.contextResolved {
+	if scanInfo != nil && scanInfo.contextResolved {
 		return scanInfo.clusterContextName
 	}
 	return k8sinterface.GetContextName()
 }
 
-// getScanningContext classifies the scan target type from the input string.
+// getScanningContext classifies the scan target from the type of input.
 // Remote URL classification (ContextGitRemote) is purely syntactic and performs
 // no network or disk I/O — in particular, it no longer clones the repository.
 // Local-path classification still inspects the filesystem (os.Getwd,
 // NewLocalGitRepository, isFile) to distinguish directories, files, and local
 // git repositories.
 func (scanInfo *ScanInfo) getScanningContext(input string) ScanningContext {
-	//  cluster
 	if input == "" {
+		if scanInfo.InMemoryManifest {
+			return ContextFile
+		}
 		return ContextCluster
 	}
 
@@ -797,8 +922,10 @@ func (scanInfo *ScanInfo) getScanningContext(input string) ScanningContext {
 		}
 	}
 
-	// local git repo
-	if _, err := NewLocalGitRepository(input); err == nil {
+	// local git repo. A glob is probed through the directory it reads from: on
+	// Windows a path containing '*' cannot be opened, so go-git cannot walk up from it.
+	gitProbe, _ := GlobInputRoot(input)
+	if _, err := NewLocalGitRepository(gitProbe); err == nil {
 		return ContextGitLocal
 	}
 
@@ -815,13 +942,10 @@ func (scanInfo *ScanInfo) getScanningContext(input string) ScanningContext {
 // InputPatterns, registers their cleanup hooks with ScanInfo, and returns
 // an error immediately if cloning fails.
 //
-// The ctx parameter provides pre-clone cancellation: if the context is
-// cancelled or expired, no further clones are attempted and any already-
-// cloned workspaces are cleaned up. Note that CloneGitRepo itself does
-// not accept a context (it delegates to git.PlainClone, not
-// git.PlainCloneContext), so an in-progress clone cannot be interrupted
-// mid-operation. Making the underlying clone context-aware is a possible
-// future improvement outside the scope of this refactor.
+// The ctx parameter provides pre-clone cancellation and propagates to
+// CloneGitRepoContext so that in-progress clones are interrupted if the
+// context is cancelled or expired. Any already-cloned workspaces are
+// cleaned up on error.
 func (scanInfo *ScanInfo) MaterializeRemoteInputs(ctx context.Context) error {
 	for _, candidate := range scanInfo.InputPatterns {
 		if err := ctx.Err(); err != nil {
@@ -833,25 +957,33 @@ func (scanInfo *ScanInfo) MaterializeRemoteInputs(ctx context.Context) error {
 		}
 
 		originalInput := candidate
-		clonedDir, err := CloneGitRepo(&candidate)
+		depth := scanInfo.EffectiveGitCloneDepth()
+		clonedDir, err := CloneGitRepoContext(ctx, &candidate, depth)
 		if err != nil {
 			scanInfo.Cleanup()
 			return fmt.Errorf("failed to clone remote git repository %q: %w", originalInput, err)
 		}
 
-		if _, err := NewLocalGitRepository(clonedDir); err != nil {
-			if releaseErr := ReleaseClonedRepo(originalInput); releaseErr != nil {
-				logger.L().Warning("failed to clean up invalid cloned repository", helpers.String("url", originalInput), helpers.Error(releaseErr))
+		scanInfo.AddCleanup(func() {
+			if err := ReleaseClonedRepo(originalInput, depth); err != nil {
+				logger.L().Warning("failed to clean up cloned repository", helpers.String("url", originalInput), helpers.Error(err))
 			}
+		})
+
+		if err := ctx.Err(); err != nil {
+			scanInfo.Cleanup()
+			return err
+		}
+
+		if _, err := NewLocalGitRepository(clonedDir); err != nil {
 			scanInfo.Cleanup()
 			return fmt.Errorf("cloned repository %q is not a valid git repository: %w", originalInput, err)
 		}
 
-		scanInfo.AddCleanup(func() {
-			if err := ReleaseClonedRepo(originalInput); err != nil {
-				logger.L().Warning("failed to clean up cloned repository", helpers.String("url", originalInput), helpers.Error(err))
-			}
-		})
+		if err := ctx.Err(); err != nil {
+			scanInfo.Cleanup()
+			return err
+		}
 	}
 	return nil
 }
@@ -871,10 +1003,12 @@ func (scanInfo *ScanInfo) setContextMetadata(ctx context.Context, contextMetadat
 			BasePath: basePath,
 			HostName: getHostname(),
 		}
-		// add repo context for submitting
+		// add repo context for submitting. A glob is identified by the directory
+		// it reads from, so it shares the identity of a scan of that directory.
+		repoInput, _ := GlobInputRoot(input)
 		contextMetadata.RepoContextMetadata = &reporthandlingv2.RepoContextMetadata{
 			Provider:      "none",
-			Repo:          fmt.Sprintf("path@%s", getAbsPath(input)),
+			Repo:          fmt.Sprintf("path@%s", getAbsPath(repoInput)),
 			Owner:         getHostname(),
 			Branch:        "none",
 			DefaultBranch: "none",
@@ -882,6 +1016,10 @@ func (scanInfo *ScanInfo) setContextMetadata(ctx context.Context, contextMetadat
 		}
 
 	case ContextFile:
+		if input == "" {
+			// An in-memory manifest has no file path or repository identity.
+			return
+		}
 		contextMetadata.FileContextMetadata = &reporthandlingv2.FileContextMetadata{
 			FilePath: getAbsPath(input),
 			HostName: getHostname(),
@@ -897,14 +1035,15 @@ func (scanInfo *ScanInfo) setContextMetadata(ctx context.Context, contextMetadat
 		}
 	case ContextGitLocal:
 		// local
-		repoContext, err := metadataGitLocal(input)
+		gitInput, _ := GlobInputRoot(input)
+		repoContext, err := metadataGitLocal(gitInput)
 		if err != nil {
 			logger.L().Ctx(ctx).Warning("in setContextMetadata", helpers.Interface("case", ContextGitLocal), helpers.Error(err))
 		}
 		contextMetadata.RepoContextMetadata = repoContext
 	case ContextGitRemote:
 		// remote
-		repoContext, err := metadataGitLocal(GetClonedPath(input))
+		repoContext, err := metadataGitLocal(GetClonedPath(input, scanInfo.EffectiveGitCloneDepth()))
 		if err != nil {
 			logger.L().Ctx(ctx).Warning("in setContextMetadata", helpers.Interface("case", ContextGitRemote), helpers.Error(err))
 		}
@@ -986,7 +1125,7 @@ func isHTTPURL(input string) bool {
 // not happen - a missing line number, or a value printed by one flag that
 // another asked to keep out of the output.
 func (scanInfo *ScanInfo) EvidenceFlagWarnings() []string {
-	if !scanInfo.ShowEvidence {
+	if scanInfo == nil || !scanInfo.ShowEvidence {
 		return nil
 	}
 

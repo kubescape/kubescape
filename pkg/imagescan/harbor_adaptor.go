@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -53,8 +54,26 @@ func (w *harborAPIWrapper) DoRequest(ctx context.Context, method, path string) (
 	return readRegistryAPIResponse(resp.Body, w.maxResponseSize)
 }
 
+// HarborAdaptorConfig configures optional behavior for HarborAdaptor.
+type HarborAdaptorConfig struct {
+	// AllowInsecureHTTPCredentials allows transmitting credentials over plain HTTP.
+	// This should only be used in local test environments.
+	AllowInsecureHTTPCredentials bool
+}
+
+// HarborAdaptorOption configures optional settings on HarborAdaptor.
+type HarborAdaptorOption func(*HarborAdaptorConfig)
+
+// WithHarborInsecureHTTPCredentials allows transmitting credentials over plain HTTP (e.g. for local test environments).
+func WithHarborInsecureHTTPCredentials() HarborAdaptorOption {
+	return func(c *HarborAdaptorConfig) {
+		c.AllowInsecureHTTPCredentials = true
+	}
+}
+
 // HarborAdaptor implements IContainerImageVulnerabilityAdaptor for Harbor Container Registry.
 type HarborAdaptor struct {
+	config HarborAdaptorConfig
 	mu     sync.RWMutex
 	client HarborAPI
 	host   string
@@ -75,8 +94,14 @@ type harborScanOverview struct {
 }
 
 // NewHarborAdaptor creates a new Harbor adaptor instance.
-func NewHarborAdaptor() *HarborAdaptor {
-	return &HarborAdaptor{}
+func NewHarborAdaptor(opts ...HarborAdaptorOption) *HarborAdaptor {
+	var cfg HarborAdaptorConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return &HarborAdaptor{config: cfg}
 }
 
 // Login authenticates with Harbor. The registry string should be the host (e.g. core.harbor.domain).
@@ -88,13 +113,12 @@ func (a *HarborAdaptor) Login(ctx context.Context, registry string, credentials 
 	a.client = nil
 	a.host = ""
 
-	cleanHost := registry
-	scheme := "https"
-	if strings.HasPrefix(cleanHost, "http://") {
-		scheme = "http"
-		cleanHost = strings.TrimPrefix(cleanHost, "http://")
-	} else {
-		cleanHost = strings.TrimPrefix(cleanHost, "https://")
+	scheme, cleanHost, err := parseRegistryHostAndScheme(registry)
+	if err != nil {
+		return err
+	}
+	if err := validateRegistryLoginSecurity(scheme, cleanHost, credentials, a.config.AllowInsecureHTTPCredentials, "WithHarborInsecureHTTPCredentials"); err != nil {
+		return err
 	}
 
 	baseURL := fmt.Sprintf("%s://%s", scheme, cleanHost)
@@ -106,16 +130,17 @@ func (a *HarborAdaptor) Login(ctx context.Context, registry string, credentials 
 	}
 
 	if credentials.hasAuthenticator() {
-		wrapper.username = credentials.Username
-		wrapper.password = credentials.Password
-		wrapper.token = credentials.Token
+		trimmed := credentials.Trimmed()
+		wrapper.username = trimmed.Username
+		wrapper.password = trimmed.Password
+		wrapper.token = trimmed.Token
 	}
 
 	// Ping to verify connectivity. Note: /api/v2.0/systeminfo permits anonymous requests,
 	// so this primarily validates that the Harbor endpoint is reachable and the URL is correct,
 	// rather than strictly verifying the validity of the credentials for all projects.
 	// We rely on actual vulnerability fetch calls to return 401/403 if credentials are invalid.
-	_, err := wrapper.DoRequest(ctx, http.MethodGet, "/api/v2.0/systeminfo")
+	_, err = wrapper.DoRequest(ctx, http.MethodGet, "/api/v2.0/systeminfo")
 	if err != nil {
 		return fmt.Errorf("failed to connect to harbor at %s: %w", baseURL, err)
 	}
@@ -287,7 +312,14 @@ func (a *HarborAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 		}
 
 		var reportErr error
-		for mimeType, mimeTypeData := range harborVulnPayload {
+		mimeTypes := make([]string, 0, len(harborVulnPayload))
+		for m := range harborVulnPayload {
+			mimeTypes = append(mimeTypes, m)
+		}
+		sort.Strings(mimeTypes)
+
+		for _, mimeType := range mimeTypes {
+			mimeTypeData := harborVulnPayload[mimeType]
 			// Harbor emits an explicit empty array for a clean scan. A null
 			// report or missing/null findings is not evidence of completion.
 			if mimeTypeData.Vulnerabilities == nil {

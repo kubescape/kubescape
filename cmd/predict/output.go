@@ -3,6 +3,7 @@ package predict
 import (
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -19,12 +20,67 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 )
 
-const outputDirPerm = 0o750
+const (
+	outputDirPerm  = 0o750
+	outputFilePerm = 0o600
+)
+
+var beforeExistingPredictOutputOpen func(string)
+
+func openExistingPredictOutputForWrite(outputFile string, target predictOutputTarget) (*os.File, error) {
+	if beforeExistingPredictOutputOpen != nil {
+		beforeExistingPredictOutputOpen(outputFile)
+	}
+	f, err := openExistingPredictOutputNoFollow(outputFile)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open output file %q: %w", outputFile, err)
+	}
+	if err := verifyOpenedPredictOutputTarget(f, outputFile, target); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := restrictPredictOutputFile(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("cannot set permissions on output file %q: %w", outputFile, err)
+	}
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("cannot truncate output file %q: %w", outputFile, err)
+	}
+	return f, nil
+}
+
+// openPredictOutputFile opens outputFile for writing without following a symlink
+// at the final path component and ensures owner-only 0600 permissions before writing.
+func openPredictOutputFile(outputFile string) (*os.File, error) {
+	target, existed, err := capturePredictOutputTarget(outputFile)
+	if err != nil {
+		return nil, err
+	}
+	if !existed {
+		f, createErr := openNewPredictOutputFile(outputFile)
+		if createErr == nil {
+			return f, nil
+		}
+		if !errors.Is(createErr, os.ErrExist) {
+			return nil, fmt.Errorf("cannot create output file %q: %w", outputFile, createErr)
+		}
+		target, existed, err = capturePredictOutputTarget(outputFile)
+		if err != nil {
+			return nil, err
+		}
+		if !existed {
+			return nil, fmt.Errorf("cannot create output file %q: %w", outputFile, createErr)
+		}
+	}
+	return openExistingPredictOutputForWrite(outputFile, target)
+}
 
 // writeOutput dispatches to the appropriate formatter based on format string.
 func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose bool, out ...io.Writer) (retErr error) {
 	var w io.Writer
 	var f *os.File
+	outputFile = strings.TrimSpace(outputFile)
 	if outputFile != "" {
 		if dir, _ := filepath.Split(outputFile); dir != "" {
 			if err := os.MkdirAll(dir, outputDirPerm); err != nil {
@@ -33,24 +89,9 @@ func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose 
 		}
 
 		var err error
-		f, err = os.OpenFile(outputFile, os.O_WRONLY|os.O_CREATE, 0o600)
+		f, err = openPredictOutputFile(outputFile)
 		if err != nil {
-			return fmt.Errorf("cannot create output file %q: %w", outputFile, err)
-		}
-		info, err := f.Stat()
-		if err != nil {
-			_ = f.Close()
-			return fmt.Errorf("cannot stat output file %q: %w", outputFile, err)
-		}
-		if info.Mode().IsRegular() {
-			if err := f.Chmod(0o600); err != nil {
-				_ = f.Close()
-				return fmt.Errorf("cannot set permissions on output file %q: %w", outputFile, err)
-			}
-			if err := f.Truncate(0); err != nil {
-				_ = f.Close()
-				return fmt.Errorf("cannot truncate output file %q: %w", outputFile, err)
-			}
+			return err
 		}
 		defer func() {
 			if f != nil {
@@ -76,6 +117,8 @@ func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose 
 		err = writeSARIF(w, result)
 	case "junit":
 		err = writeJUnit(w, result)
+	case "markdown":
+		err = writeMarkdown(w, result, verbose)
 	case "pretty-printer":
 		err = writePretty(w, result, verbose)
 	default:
@@ -225,6 +268,134 @@ func writeTable(w io.Writer, result pss.NamespaceResult, verbose bool) error {
 	}
 
 	return nil
+}
+
+// escapeMarkdownCell escapes characters that could break Markdown table cells or inject HTML.
+func escapeMarkdownCell(s string) string {
+	r := strings.NewReplacer(
+		`\`, `\\`,
+		`|`, `\|`,
+		`<`, `&lt;`,
+		`>`, `&gt;`,
+		"`", "\\`",
+		"\r\n", " ",
+		"\n", " ",
+		"\r", " ",
+	)
+	return r.Replace(s)
+}
+
+// writeMarkdown formats the prediction results as a GitHub-flavored Markdown report.
+func writeMarkdown(w io.Writer, result pss.NamespaceResult, verbose bool) error {
+	ew := &errorWriter{w: w}
+	ns := result.Namespace
+	if ns == "" {
+		ns = "(local files)"
+	}
+
+	effectiveLevel := result.CurrentEffectiveLevel.String()
+	if result.UnevaluatedWorkloads > 0 {
+		effectiveLevel += " (incomplete; see decode warnings)"
+	}
+
+	ew.println("# Kubescape PSS Prediction Report")
+	ew.println("")
+	ew.println("| Metric | Value |")
+	ew.println("|---|---|")
+	ew.printf("| Namespace | %s |\n", escapeMarkdownCell(ns))
+	ew.printf("| Target Level | %s |\n", escapeMarkdownCell(result.TargetLevel.String()))
+	ew.printf("| Current Effective Level | %s |\n", escapeMarkdownCell(effectiveLevel))
+	ew.printf("| Total Workloads | %d |\n", result.TotalWorkloads)
+	ew.printf("| Passing | %d |\n", result.PassingWorkloads)
+	ew.printf("| Failing | %d |\n", result.FailingWorkloads)
+	if result.UnevaluatedWorkloads > 0 {
+		ew.printf("| Unevaluated | %d |\n", result.UnevaluatedWorkloads)
+	}
+
+	if len(result.DecodeWarnings) > 0 {
+		ew.println("")
+		ew.println("## Decode Warnings")
+		ew.println("")
+		for _, warning := range result.DecodeWarnings {
+			ew.printf("- %s\n", escapeMarkdownCell(warning))
+		}
+	}
+
+	if result.TotalWorkloads == 0 && result.UnevaluatedWorkloads == 0 {
+		ew.println("")
+		ew.println("No workloads found.")
+		return ew.err
+	}
+
+	var shown []pss.WorkloadResult
+	for _, r := range result.Results {
+		if len(r.Violations) > 0 || verbose {
+			shown = append(shown, r)
+		}
+	}
+
+	if len(shown) == 0 {
+		ew.println("")
+		if result.UnevaluatedWorkloads > 0 {
+			if result.PassingWorkloads > 0 {
+				ew.printf("Evaluation incomplete: %d evaluated workload(s) pass at **%s**, but %d workload(s) could not be evaluated.\n",
+					result.PassingWorkloads, escapeMarkdownCell(result.TargetLevel.String()), result.UnevaluatedWorkloads)
+			} else {
+				ew.printf("Evaluation incomplete: %d workload(s) could not be evaluated; no workloads passed.\n",
+					result.UnevaluatedWorkloads)
+			}
+			return ew.err
+		}
+		ew.printf("All %d workload(s) pass at **%s**.\n", result.PassingWorkloads, escapeMarkdownCell(result.TargetLevel.String()))
+		return ew.err
+	}
+
+	ew.println("")
+	ew.println("## Workloads")
+	ew.println("")
+	ew.println("| Namespace | Workload | Status | Passes At | Violations |")
+	ew.println("|---|---|---|---|---:|")
+	for _, r := range shown {
+		status := "PASS"
+		if len(r.Violations) > 0 {
+			status = "FAIL"
+		}
+		ew.printf("| %s | %s/%s | %s | %s | %d |\n",
+			escapeMarkdownCell(resultWorkloadNamespace(result, r)),
+			escapeMarkdownCell(r.Kind),
+			escapeMarkdownCell(r.Name),
+			status,
+			escapeMarkdownCell(r.PassesAt.String()),
+			len(r.Violations),
+		)
+	}
+
+	failing := result.FailingResults()
+	if len(failing) > 0 {
+		ew.println("")
+		ew.println("## Violation Details")
+		ew.println("")
+		ew.println("| Workload | Check | Container | Level | Description |")
+		ew.println("|---|---|---|---|---|")
+		for _, r := range failing {
+			workloadName := resultWorkloadIdentity(result, r)
+			for _, v := range r.Violations {
+				container := v.Container
+				if container == "" {
+					container = "-"
+				}
+				ew.printf("| %s | %s | %s | %s | %s |\n",
+					escapeMarkdownCell(workloadName),
+					escapeMarkdownCell(v.Check),
+					escapeMarkdownCell(container),
+					escapeMarkdownCell(v.Level.String()),
+					escapeMarkdownCell(v.Description),
+				)
+			}
+		}
+	}
+
+	return ew.err
 }
 
 // --- Pretty printer ---

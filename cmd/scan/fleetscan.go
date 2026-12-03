@@ -27,6 +27,8 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
 	"github.com/spf13/cobra"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 // validateKubeContextsSupported rejects --kube-contexts up front for any
@@ -61,8 +63,14 @@ func validateKubeContextsSupported(cmd *cobra.Command, scanInfo *cautils.ScanInf
 	if err := validateRetries(cmd, scanInfo); err != nil {
 		return err
 	}
+	if err := validateParallel(cmd, scanInfo); err != nil {
+		return err
+	}
 	if len(scanInfo.KubeContexts) == 0 {
 		return nil
+	}
+	if scanInfo.DryRun {
+		return fmt.Errorf("--dry-run cannot be combined with fleet scanning")
 	}
 	switch cmd.Name() {
 	case "scan":
@@ -99,15 +107,11 @@ func validateKubeContextsSupported(cmd *cobra.Command, scanInfo *cautils.ScanInf
 type fleetRunner func(ctx context.Context, scanInfo *cautils.ScanInfo, ks meta.IKubescape, policyIdentifiers []cautils.PolicyIdentifier) (*resultshandling.ResultsHandler, error)
 
 // fleetScan runs run once for every context in baseScanInfo.KubeContexts,
-// sequentially, writing one report per context. It's the --kube-contexts
+// writing one report per context. It's the --kube-contexts
 // entry point shared by every scan subcommand that supports fleet mode.
 //
-// Contexts are scanned one at a time, not concurrently: k8sinterface's
-// process-global connection state (K8SConfig, clientConfigAPI,
-// clusterContextName) has no locking around it, confirmed by go test -race
-// while working on #3237 — running two contexts' scans concurrently would
-// race on that state regardless of cautils.EnterClusterContext, which only
-// makes *sequential* context switches safe.
+// In one process contexts are scanned one at a time: k8sinterface keeps one current context and API list per process.
+// With --parallel above 1, each context is scanned in its own process instead.
 //
 // One context failing (connection error, threshold breach, degraded policy
 // inputs, etc.) does not stop the remaining contexts from being attempted:
@@ -213,8 +217,8 @@ func validateRetries(cmd *cobra.Command, scanInfo *cautils.ScanInfo) error {
 	return nil
 }
 
-// printerDestinations returns every file the printers will actually write for
-// one context's --output path, one per requested format.
+// printerDestinations returns every file the printers may write for one
+// context's --output path, including the CSV companion when scanning images.
 //
 // This is not the same as the --output path itself. Each printer passes the
 // path through printer.ResolveOutputFile, which appends the format's extension
@@ -223,7 +227,7 @@ func validateRetries(cmd *cobra.Command, scanInfo *cautils.ScanInfo) error {
 // fleet report, agree on a real destination while looking distinct.
 //
 // Formats that print to stdout and the discard sink contribute no destination.
-func printerDestinations(outputPath string, formats []string) []string {
+func printerDestinations(outputPath string, formats []string, scanImages bool) []string {
 	if strings.TrimSpace(outputPath) == os.DevNull {
 		return nil
 	}
@@ -243,6 +247,9 @@ func printerDestinations(outputPath string, formats []string) []string {
 		}
 		seen[resolved] = struct{}{}
 		destinations = append(destinations, resolved)
+		if format == printer.CsvFormat && scanImages {
+			destinations = append(destinations, printer.CsvImageCompanionPath(resolved))
+		}
 	}
 	return destinations
 }
@@ -250,6 +257,9 @@ func printerDestinations(outputPath string, formats []string) []string {
 func validateFleetScanInvocation(scanInfo *cautils.ScanInfo) (map[string]string, error) {
 	if scanInfo.GetScanningContext() != cautils.ContextCluster {
 		return nil, fmt.Errorf("--kube-contexts requires a live-cluster scan: it selects which cluster to connect to, so it can't be combined with scanning local files/directories")
+	}
+	if scanInfo.DryRun {
+		return nil, fmt.Errorf("--dry-run cannot be combined with fleet scanning")
 	}
 	if strings.TrimSpace(scanInfo.Output) == "" {
 		return nil, fmt.Errorf("--kube-contexts requires --output: each context's report is written to its own file, derived from --output, since only one context's results can be printed to stdout at a time")
@@ -269,11 +279,11 @@ func validateFleetScanInvocation(scanInfo *cautils.ScanInfo) (map[string]string,
 	}
 
 	formats := scanInfo.Formats()
-	outputPaths, err := perContextOutputPaths(scanInfo.Output, scanInfo.KubeContexts, formats)
+	outputPaths, err := perContextOutputPaths(scanInfo.Output, scanInfo.KubeContexts, formats, scanInfo.ScanImages)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateFleetReportPath(scanInfo.FleetReport, outputPaths, formats); err != nil {
+	if err := validateFleetReportPath(scanInfo.FleetReport, outputPaths, formats, scanInfo.ScanImages); err != nil {
 		return nil, err
 	}
 	return outputPaths, nil
@@ -287,11 +297,11 @@ func validateFleetScanInvocation(scanInfo *cautils.ScanInfo) (map[string]string,
 //
 // It compares against the destinations the printers resolve to, not the raw
 // --output paths, since those differ whenever a format appends an extension.
-func validateFleetReportPath(fleetReport string, outputPaths map[string]string, formats []string) error {
+func validateFleetReportPath(fleetReport string, outputPaths map[string]string, formats []string, scanImages bool) error {
 	if !fleetReportRequested(fleetReport) {
 		return nil
 	}
-	return fleetReportAliasesPerContextReport(fleetReport, outputPaths, formats)
+	return fleetReportAliasesPerContextReport(fleetReport, outputPaths, formats, scanImages)
 }
 
 // fleetReportAliasesPerContextReport catches aliases that string comparison
@@ -305,7 +315,7 @@ func validateFleetReportPath(fleetReport string, outputPaths map[string]string, 
 // --fleet-report side. File identity via os.SameFile is kept as a second check
 // for what a path walk cannot see, such as a hard link; it only applies when
 // both files exist.
-func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[string]string, formats []string) error {
+func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[string]string, formats []string, scanImages bool) error {
 	target, err := resolvePath(fleetReport)
 	if err != nil {
 		return fmt.Errorf("--fleet-report %q: %w", fleetReport, err)
@@ -313,7 +323,7 @@ func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[stri
 	fleetInfo, fleetExists := existingFileTarget(fleetReport)
 
 	for kubeContext, path := range outputPaths {
-		for _, destination := range printerDestinations(path, formats) {
+		for _, destination := range printerDestinations(path, formats, scanImages) {
 			resolved, err := resolvePath(destination)
 			if err != nil {
 				return fmt.Errorf("--output for %q: %w", kubeContext, err)
@@ -408,15 +418,10 @@ func resolvePath(path string) (string, error) {
 // splitPath breaks path into its components, dropping the leading root and any
 // empty segments left by repeated or trailing separators.
 func splitPath(path string) []string {
-	normalised := strings.ReplaceAll(path, "\\", "/")
-	trimmed := strings.TrimPrefix(normalised, strings.ReplaceAll(rootOf(path), "\\", "/"))
-	components := make([]string, 0, 8)
-	for _, part := range strings.Split(trimmed, "/") {
-		if part != "" {
-			components = append(components, part)
-		}
-	}
-	return components
+	trimmed := strings.TrimPrefix(path, filepath.VolumeName(path))
+	return strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == '/' || r == filepath.Separator
+	})
 }
 
 // rootOf returns the anchor a walk over path starts from: the volume name plus
@@ -475,31 +480,43 @@ func fleetScan(baseScanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifi
 	// A plain --kube-contexts run keeps its memory profile: each context's
 	// results are released as soon as that context is done, exactly as before.
 	wantFleetReport := fleetReportRequested(baseScanInfo.FleetReport)
+	keepClusters := wantFleetReport || baseScanInfo.FleetChildResult != ""
 
 	var failed []string
 	incomplete := false
 	var clusters []fleet.ClusterResult
-	if wantFleetReport {
+	if keepClusters {
 		clusters = make([]fleet.ClusterResult, 0, len(baseScanInfo.KubeContexts))
 	}
-	for _, kubeContext := range baseScanInfo.KubeContexts {
-		outputPath := outputPaths[kubeContext]
+	var outcomes []fleetOutcome
+	if baseScanInfo.KubeContextParallel > 1 {
+		outcomes = scanFleetInProcesses(ks.Context(), &baseScanInfo, outputPaths)
+	}
+	for i, kubeContext := range baseScanInfo.KubeContexts {
+		var outcome fleetOutcome
+		if outcomes != nil {
+			outcome = outcomes[i]
+		} else {
+			outputPath := outputPaths[kubeContext]
+			logger.L().Info("fleet scan: scanning context", helpers.String("context", kubeContext), helpers.String("output", outputPath))
+			results, elapsed, attempts, err := scanFleetContext(kubeContext, outputPath, &baseScanInfo, ks, policyIdentifiers, run)
+			outcome = fleetOutcome{scanned: results != nil, attempts: attempts, err: err}
+			if keepClusters {
+				outcome.cluster = newClusterResult(kubeContext, results, err, elapsed)
+				outcome.cluster.Attempts = attempts
+			}
+		}
+		attempts, err := outcome.attempts, outcome.err
 
-		logger.L().Info("fleet scan: scanning context", helpers.String("context", kubeContext), helpers.String("output", outputPath))
-
-		results, elapsed, attempts, err := scanFleetContext(kubeContext, outputPath, &baseScanInfo, ks, policyIdentifiers, run)
-
-		if wantFleetReport {
-			cluster := newClusterResult(kubeContext, results, err, elapsed)
-			cluster.Attempts = attempts
-			clusters = append(clusters, cluster)
+		if keepClusters {
+			clusters = append(clusters, outcome.cluster)
 		}
 
 		if err != nil {
 			if attempts > 1 {
 				err = fmt.Errorf("%w (after %d attempts)", err, attempts)
 			}
-			if results == nil || !isGateFailure(err) {
+			if !outcome.scanned || !isGateFailure(err) {
 				incomplete = true
 			}
 			failed = append(failed, fmt.Sprintf("%s: %s", kubeContext, err))
@@ -507,6 +524,10 @@ func fleetScan(baseScanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifi
 			continue
 		}
 		logger.L().Success("fleet scan: context completed", helpers.String("context", kubeContext))
+	}
+
+	if baseScanInfo.FleetChildResult != "" {
+		writeFleetChildResult(baseScanInfo.FleetChildResult, clusters)
 	}
 
 	var fleetReportErr error
@@ -528,7 +549,7 @@ func fleetScan(baseScanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifi
 		report.Divergence = fleet.BuildDivergence(report.ControlMatrix, baseScanInfo.ReferenceCluster)
 		// Re-check after the per-context files exist so os.SameFile can detect
 		// hard-link aliases that were not observable before the scans ran.
-		fleetReportErr = fleetReportAliasesPerContextReport(baseScanInfo.FleetReport, outputPaths, baseScanInfo.Formats())
+		fleetReportErr = fleetReportAliasesPerContextReport(baseScanInfo.FleetReport, outputPaths, baseScanInfo.Formats(), baseScanInfo.ScanImages)
 		if fleetReportErr == nil {
 			fleetReportErr = writeFleetReport(baseScanInfo.FleetReport, &report)
 		}
@@ -694,7 +715,7 @@ func newClusterResult(kubeContext string, results *resultshandling.ResultsHandle
 		Duration:  elapsed.String(),
 	}
 
-	if results == nil {
+	if results == nil || results.GetData() == nil || results.GetData().Report == nil {
 		cluster.Status = failureStatus(err)
 		if err != nil {
 			cluster.Error = err.Error()
@@ -820,10 +841,12 @@ func writeFleetReport(path string, report *fleet.FleetReport) error {
 // would ever surface the clobbered report as an error. Failing fast here
 // with the colliding context names named explicitly is far more useful than
 // discovering it later from a report that doesn't match its own context.
-func perContextOutputPaths(output string, kubeContexts, formats []string) (map[string]string, error) {
+func perContextOutputPaths(output string, kubeContexts, formats []string, scanImages bool) (map[string]string, error) {
+	output = fleetOutputFile(output, formats)
 	paths := make(map[string]string, len(kubeContexts))
-	collisions := make(map[string][]string)   // lowered-destination -> contexts that derived it
-	collisionPaths := make(map[string]string) // lowered-destination -> first original spelling
+	collisions := make(map[string][]string)   // comparison key -> contexts that derived it
+	collisionPaths := make(map[string]string) // comparison key -> first original spelling
+	caseFolder := cases.Fold()
 
 	for _, kubeContext := range kubeContexts {
 		path, err := perContextOutputPath(output, kubeContext)
@@ -840,12 +863,11 @@ func perContextOutputPaths(output string, kubeContexts, formats []string) (map[s
 		// --output paths differ only by an extension a format then appends,
 		// such as "report.prod" and "report.prod.json" under --format json,
 		// are still caught.
-		for _, destination := range printerDestinations(path, formats) {
-			// Case-fold so that paths differing only by case - e.g.
-			// report.Prod.json vs report.prod.json - are caught: on
-			// case-insensitive filesystems (macOS APFS, Windows NTFS)
-			// both resolve to the same file.
-			key := strings.ToLower(destination)
+		for _, destination := range printerDestinations(path, formats, scanImages) {
+			// Normalize around case folding so names that differ in case or
+			// Unicode composition share a key.
+			folded := caseFolder.String(norm.NFD.String(destination))
+			key := norm.NFD.String(folded)
 			collisions[key] = append(collisions[key], kubeContext)
 			if _, ok := collisionPaths[key]; !ok {
 				collisionPaths[key] = destination // keep the first spelling for the error message
@@ -867,6 +889,31 @@ func perContextOutputPaths(output string, kubeContexts, formats []string) (map[s
 	}
 
 	return paths, nil
+}
+
+// fleetOutputFile gives an --output that names a directory (a trailing
+// separator, or a last element of "." or "..") the file name a scan of one
+// context writes inside it, as printer.ResolveOutputFile does, so each
+// context's report is named after that file: --output reports/ gives
+// reports/report.<context>.json. Without it the context goes into an empty file
+// name, and every report is a hidden file such as reports/.<context>.json.
+func fleetOutputFile(output string, formats []string) string {
+	trimmed := strings.TrimSpace(output)
+	if trimmed == "" || trimmed == os.DevNull {
+		return output
+	}
+	format := ""
+	if len(formats) > 0 {
+		format = formats[0]
+	}
+	base := printer.DefaultBaseNameForFormat(format)
+	if os.IsPathSeparator(trimmed[len(trimmed)-1]) {
+		return trimmed + base
+	}
+	if last := filepath.Base(trimmed); last == "." || last == ".." {
+		return trimmed + string(filepath.Separator) + base
+	}
+	return output
 }
 
 // perContextOutputPath derives context's own report path from the

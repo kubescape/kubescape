@@ -1,6 +1,7 @@
 package configurationprinter
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"testing"
@@ -56,6 +57,30 @@ func TestGetVerboseMode(t *testing.T) {
 	// Test case 2: Setting verbose mode to true
 	frameworkPrinter = NewFrameworkPrinter(true)
 	assert.Equal(t, true, frameworkPrinter.getVerboseMode())
+
+	// Test case 3: Nil receiver
+	var nilFP *FrameworkPrinter
+	assert.Equal(t, false, nilFP.getVerboseMode())
+}
+
+func TestFrameworkPrinter_NilSafety(t *testing.T) {
+	var buf bytes.Buffer
+	nonNilSummary := &reportsummary.SummaryDetails{}
+
+	var nilFP *FrameworkPrinter
+	assert.NotPanics(t, func() {
+		assert.False(t, nilFP.getVerboseMode())
+		nilFP.PrintSummaryTable(&buf, nonNilSummary, nil)
+		assert.Empty(t, buf.String())
+		nilFP.PrintCategoriesTables(&buf, nonNilSummary, nil)
+		assert.Empty(t, buf.String())
+	})
+
+	fp := NewFrameworkPrinter(false)
+	assert.NotPanics(t, func() {
+		fp.PrintSummaryTable(nil, nonNilSummary, nil)
+		fp.PrintCategoriesTables(nil, nonNilSummary, nil)
+	})
 }
 
 func TestShortRowFormat(t *testing.T) {
@@ -190,4 +215,58 @@ func TestPrintSummaryTable(t *testing.T) {
 			assert.Equal(t, tt.want, string(got))
 		})
 	}
+}
+
+func TestPrintSummaryTable_NilSummaryDetails(t *testing.T) {
+	fp := NewFrameworkPrinter(false)
+	f, err := os.CreateTemp("", "print")
+	assert.NoError(t, err)
+	defer f.Close()
+
+	assert.NotPanics(t, func() {
+		fp.PrintSummaryTable(f, nil, nil)
+	})
+
+	f.Seek(0, 0)
+	got, err := io.ReadAll(f)
+	assert.NoError(t, err)
+	assert.Equal(t, "\nKubescape did not scan any resources. Make sure you are scanning valid manifests (Deployments, Pods, etc.)\n", string(got))
+}
+
+func TestPrintSummaryTable_MissingControlSkippedWithoutPanic(t *testing.T) {
+	fp := NewFrameworkPrinter(true)
+	f, err := os.CreateTemp("", "print")
+	assert.NoError(t, err)
+	defer f.Close()
+
+	summaryDetails := &reportsummary.SummaryDetails{
+		Controls: map[string]reportsummary.ControlSummary{
+			"C-0001": {
+				ControlID: "C-0001",
+				Name:      "Control 1",
+				Status:    "passed",
+			},
+		},
+	}
+
+	assert.NotPanics(t, func() {
+		fp.PrintSummaryTable(f, summaryDetails, [][]string{{"C-0001", "C-MISSING"}})
+	})
+}
+
+func TestRenderSeverityCountersSummary_Nil(t *testing.T) {
+	expected := []table.Row{{"Critical", "0"}, {"High", "0"}, {"Medium", "0"}, {"Low", "0"}}
+	assert.Equal(t, expected, renderSeverityCountersSummary(nil))
+}
+
+func TestPrintSummaryTable_NilCounters(t *testing.T) {
+	fp := NewFrameworkPrinter(true)
+	f, err := os.CreateTemp("", "print")
+	assert.NoError(t, err)
+	defer f.Close()
+
+	// summaryDetails with empty (nil) NumberOfControls
+	assert.NotPanics(t, func() {
+		fp.PrintSummaryTable(f, &reportsummary.SummaryDetails{}, nil)
+	})
 }

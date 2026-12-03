@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -49,18 +50,18 @@ func TestCallToolValidation(t *testing.T) {
 		expectToolError bool
 	}{
 		{name: "unknown tool", server: ksServer, tool: "missing", arguments: map[string]any{}, wantError: "unknown tool", expectToolError: false},
-		{name: "vulnerability namespace type", server: ksServer, tool: "list_vulnerability_manifests", arguments: map[string]any{"namespace": 42}, wantError: "namespace argument must be a string", expectToolError: true},
-		{name: "CVE list requires manifest", server: ksServer, tool: "list_vulnerabilities_in_manifest", arguments: map[string]any{}, wantError: "manifest_name argument is required", expectToolError: true},
-		{name: "CVE list manifest type", server: ksServer, tool: "list_vulnerabilities_in_manifest", arguments: map[string]any{"manifest_name": 42}, wantError: "manifest_name argument must be a string", expectToolError: true},
-		{name: "CVE match requires ID", server: ksServer, tool: "list_vulnerability_matches_for_cve", arguments: map[string]any{"manifest_name": "manifest"}, wantError: "cve_id argument is required", expectToolError: true},
-		{name: "CVE match ID type", server: ksServer, tool: "list_vulnerability_matches_for_cve", arguments: map[string]any{"manifest_name": "manifest", "cve_id": 42}, wantError: "cve_id argument must be a string", expectToolError: true},
-		{name: "configuration namespace type", server: ksServer, tool: "list_configuration_security_scan_manifests", arguments: map[string]any{"namespace": true}, wantError: "namespace argument must be a string", expectToolError: true},
-		{name: "configuration continue type", server: ksServer, tool: "list_configuration_security_scan_manifests", arguments: map[string]any{"continue": true}, wantError: "continue argument must be a string", expectToolError: true},
-		{name: "configuration get requires name", server: ksServer, tool: "get_configuration_security_scan_manifest", arguments: map[string]any{}, wantError: "manifest_name argument is required", expectToolError: true},
-		{name: "profile namespace type", server: ksServer, tool: "list_container_profiles", arguments: map[string]any{"namespace": true}, wantError: "namespace argument must be a string", expectToolError: true},
-		{name: "profile continue type", server: ksServer, tool: "list_container_profiles", arguments: map[string]any{"continue": true}, wantError: "continue argument must be a string", expectToolError: true},
-		{name: "profile get requires name", server: ksServer, tool: "get_container_profile", arguments: map[string]any{}, wantError: "profile_name argument is required", expectToolError: true},
-		{name: "profile name type", server: ksServer, tool: "get_container_profile", arguments: map[string]any{"profile_name": 42}, wantError: "profile_name argument must be a string", expectToolError: true},
+		{name: "vulnerability namespace type", server: ksServer, tool: "list_vulnerability_manifests", arguments: map[string]any{"namespace": 42}, wantError: "namespace must be a string", expectToolError: true},
+		{name: "CVE list requires manifest", server: ksServer, tool: "list_vulnerabilities_in_manifest", arguments: map[string]any{}, wantError: "manifest_name is required", expectToolError: true},
+		{name: "CVE list manifest type", server: ksServer, tool: "list_vulnerabilities_in_manifest", arguments: map[string]any{"manifest_name": 42}, wantError: "manifest_name must be a string", expectToolError: true},
+		{name: "CVE match requires ID", server: ksServer, tool: "list_vulnerability_matches_for_cve", arguments: map[string]any{"manifest_name": "manifest"}, wantError: "cve_id is required", expectToolError: true},
+		{name: "CVE match ID type", server: ksServer, tool: "list_vulnerability_matches_for_cve", arguments: map[string]any{"manifest_name": "manifest", "cve_id": 42}, wantError: "cve_id must be a string", expectToolError: true},
+		{name: "configuration namespace type", server: ksServer, tool: "list_configuration_security_scan_manifests", arguments: map[string]any{"namespace": true}, wantError: "namespace must be a string", expectToolError: true},
+		{name: "configuration continue type", server: ksServer, tool: "list_configuration_security_scan_manifests", arguments: map[string]any{"continue": true}, wantError: "continue must be a string", expectToolError: true},
+		{name: "configuration get requires name", server: ksServer, tool: "get_configuration_security_scan_manifest", arguments: map[string]any{}, wantError: "manifest_name is required", expectToolError: true},
+		{name: "profile namespace type", server: ksServer, tool: "list_container_profiles", arguments: map[string]any{"namespace": true}, wantError: "namespace must be a string", expectToolError: true},
+		{name: "profile continue type", server: ksServer, tool: "list_container_profiles", arguments: map[string]any{"continue": true}, wantError: "continue must be a string", expectToolError: true},
+		{name: "profile get requires name", server: ksServer, tool: "get_container_profile", arguments: map[string]any{}, wantError: "profile_name is required", expectToolError: true},
+		{name: "profile name type", server: ksServer, tool: "get_container_profile", arguments: map[string]any{"profile_name": 42}, wantError: "profile_name must be a string", expectToolError: true},
 
 		{name: "vulnerability list kubernetes error", server: ksErrorServer, tool: "list_vulnerability_manifests", arguments: map[string]any{}, wantError: "simulated list error", expectToolError: false},
 		{name: "configuration list kubernetes error", server: ksErrorServer, tool: "list_configuration_security_scan_manifests", arguments: map[string]any{}, wantError: "simulated list error", expectToolError: false},
@@ -140,7 +141,7 @@ func TestCallToolWithStorageResources(t *testing.T) {
 			name: "filter vulnerability matches", tool: "list_vulnerability_matches_for_cve",
 			arguments: map[string]any{"namespace": "security", "manifest_name": "nginx-manifest", "cve_id": "CVE-2026-0002"},
 			assertJSON: func(t *testing.T, value any) {
-				matches := value.([]any)
+				matches := value.(map[string]any)["matches"].([]any)
 				require.Len(t, matches, 1)
 				assert.Equal(t, "CVE-2026-0002", matches[0].(map[string]any)["vulnerability"].(map[string]any)["id"])
 			},
@@ -233,6 +234,7 @@ func TestReadResourceWithFakeClient(t *testing.T) {
 		{name: "default CVE list", uri: "kubescape://vulnerability-manifests/security/manifest", wantIDs: []string{"CVE-1", "CVE-2"}},
 		{name: "explicit CVE list", uri: "kubescape://vulnerability-manifests/security/manifest/cve_list", wantIDs: []string{"CVE-1", "CVE-2"}},
 		{name: "CVE details", uri: "kubescape://vulnerability-manifests/security/manifest/cve_details/CVE-2", wantIDs: []string{"CVE-2"}, details: true},
+		{name: "missing CVE details", uri: "kubescape://vulnerability-manifests/security/manifest/cve_details/CVE-999", wantIDs: nil, details: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request := mcp.ReadResourceRequest{}
@@ -294,14 +296,33 @@ func TestGetConfigurationDrift_MarshalErrorIsToolError(t *testing.T) {
 	assert.Contains(t, text, "marshal boom")
 }
 
+func TestGetConfigurationDrift_MissingProfileDetails(t *testing.T) {
+	ksServer := &KubescapeMcpserver{ksClient: storagefake.NewClientset().SpdxV1beta1()}
+	result, err := ksServer.CallTool(context.Background(), "get_configuration_drift", map[string]any{
+		"profile_name":  "missing-profile",
+		"workload_name": "nginx",
+		"workload_kind": "pod",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.True(t, result.IsError)
+	var toolErr ToolError
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+	assert.Equal(t, ErrCodeResourceNotFound, toolErr.Code)
+	assert.Equal(t, map[string]any{
+		"resource_type": "ContainerProfile",
+		"namespace":     "default",
+		"name":          "missing-profile",
+	}, toolErr.Details)
+}
+
 func TestGetConfigurationDrift_SupportsAllWorkloadKinds(t *testing.T) {
 	profile := &storagev1beta1.ContainerProfile{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-profile", Namespace: "default"},
 	}
 	ksClient := storagefake.NewClientset(profile)
 
-	// The fake k8s client returns "not found" for all workloads, but that's fine:
-	// we only need to verify the tool doesn't reject the kind as "unsupported".
+	// The empty Kubernetes client returns NotFound for each supported kind.
 	ksServer := &KubescapeMcpserver{
 		ksClient: ksClient.SpdxV1beta1(),
 		k8sClient: &k8sinterface.KubernetesApi{
@@ -314,14 +335,19 @@ func TestGetConfigurationDrift_SupportsAllWorkloadKinds(t *testing.T) {
 			result, err := ksServer.CallTool(context.Background(), "get_configuration_drift", map[string]any{
 				"profile_name":  "test-profile",
 				"workload_name": "test-workload",
-				"workload_kind": kind,
+				"workload_kind": strings.ToUpper(kind),
 			})
 			require.NoError(t, err)
 			require.NotNil(t, result)
-			text := toolResultText(t, result)
-			// The error should be "not found" (workload doesn't exist in the fake client),
-			// NOT "unsupported workload kind" which would mean the kind was rejected.
-			assert.NotContains(t, text, "unsupported workload kind")
+			require.True(t, result.IsError)
+			var toolErr ToolError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+			assert.Equal(t, ErrCodeResourceNotFound, toolErr.Code)
+			assert.Equal(t, map[string]any{
+				"resource_type": kind,
+				"namespace":     "default",
+				"name":          "test-workload",
+			}, toolErr.Details)
 		})
 	}
 }
@@ -359,5 +385,57 @@ func assertConfigurationScanNamespaces(want ...string) func(*testing.T, any) {
 			got = append(got, item.(map[string]any)["namespace"].(string))
 		}
 		assert.ElementsMatch(t, want, got)
+	}
+}
+
+func TestReadResourceEmptyMatches(t *testing.T) {
+	manifest := &storagev1beta1.VulnerabilityManifest{
+		ObjectMeta: metav1.ObjectMeta{Name: "empty-manifest", Namespace: "security"},
+	}
+	client := storagefake.NewClientset(manifest)
+	ksServer := &KubescapeMcpserver{ksClient: client.SpdxV1beta1()}
+
+	req := mcp.ReadResourceRequest{}
+	req.Params.URI = "kubescape://vulnerability-manifests/security/empty-manifest/cve_list"
+	contents, err := ksServer.ReadResource(context.Background(), req)
+	require.NoError(t, err)
+	require.Len(t, contents, 1)
+	text, ok := contents[0].(mcp.TextResourceContents)
+	require.True(t, ok)
+	assert.Equal(t, "null", text.Text)
+}
+
+func BenchmarkReadResource_CVEList(b *testing.B) {
+	for _, count := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprintf("matches_%d", count), func(b *testing.B) {
+			matches := make([]storagev1beta1.Match, count)
+			for i := 0; i < count; i++ {
+				matches[i] = storagev1beta1.Match{
+					Vulnerability: storagev1beta1.Vulnerability{
+						VulnerabilityMetadata: storagev1beta1.VulnerabilityMetadata{
+							ID:       fmt.Sprintf("CVE-2026-%05d", i),
+							Severity: "High",
+						},
+					},
+				}
+			}
+			manifest := &storagev1beta1.VulnerabilityManifest{
+				ObjectMeta: metav1.ObjectMeta{Name: "manifest", Namespace: "security"},
+				Spec:       storagev1beta1.VulnerabilityManifestSpec{Payload: storagev1beta1.GrypeDocument{Matches: matches}},
+			}
+			client := storagefake.NewClientset(manifest)
+			ksServer := &KubescapeMcpserver{ksClient: client.SpdxV1beta1()}
+			req := mcp.ReadResourceRequest{}
+			req.Params.URI = "kubescape://vulnerability-manifests/security/manifest/cve_list"
+			ctx := context.Background()
+
+			b.ResetTimer()
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := ksServer.ReadResource(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

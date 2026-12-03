@@ -3,9 +3,9 @@ package v1alpha1
 import (
 	"fmt"
 	"math"
-	"slices"
 	"strings"
 
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"golang.org/x/mod/semver"
 	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 )
@@ -72,8 +72,8 @@ func validateContract(name string, contract Contract, options LoadOptions) error
 			if value == "" {
 				return fmt.Errorf("%s.policy.controlsVersion cannot be empty", prefix)
 			}
-			if strings.Contains(value, "/") {
-				return fmt.Errorf("%s.policy.controlsVersion %q cannot contain '/'", prefix, value)
+			if err := getter.ValidateReleaseTag(value); err != nil {
+				return fmt.Errorf("%s.policy.controlsVersion %q is invalid: %w", prefix, value, err)
 			}
 		}
 	}
@@ -126,7 +126,8 @@ func validateContract(name string, contract Contract, options LoadOptions) error
 		}
 		if contract.Output.Formats != nil {
 			for _, format := range *contract.Output.Formats {
-				if !slices.Contains(options.SupportedFormats, format) {
+				trimmed := strings.TrimSpace(format)
+				if !containsFold(options.SupportedFormats, trimmed) {
 					return fmt.Errorf("%s.output.formats contains unsupported format %q; supported formats: %s", prefix, format, strings.Join(options.SupportedFormats, ", "))
 				}
 			}

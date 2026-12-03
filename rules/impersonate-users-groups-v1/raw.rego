@@ -16,9 +16,7 @@ deny contains msga if {
 	resources := core_identity_resources(rolebinding)
 	rule := role.rules[p]
 
-	# a rule restricted to named identities cannot be used to impersonate an arbitrary identity
-	# (an omitted or explicitly empty resourceNames list is unrestricted)
-	count(object.get(rule, "resourceNames", [])) == 0
+	names_an_identity(rule)
 
 	subject := rolebinding.subjects[k]
 	is_same_subjects(subjectVector, subject)
@@ -67,9 +65,7 @@ deny contains msga if {
 
 	rule := role.rules[p]
 
-	# a rule restricted to named identities cannot be used to impersonate an arbitrary identity
-	# (an omitted or explicitly empty resourceNames list is unrestricted)
-	count(object.get(rule, "resourceNames", [])) == 0
+	names_an_identity(rule)
 
 	subject := rolebinding.subjects[k]
 	is_same_subjects(subjectVector, subject)
@@ -98,6 +94,21 @@ deny contains msga if {
 			"externalObjects": subjectVector,
 		},
 	}
+}
+
+# Impersonation is authorized with the name of the identity being taken on: the
+# user or group name, the service account name, the uid, or the value of a user
+# extra. An entry narrowed with resourceNames still lets the subject act as each
+# identity it names, and naming one powerful identity is enough, for example
+# resourceNames: ["system:masters"] on groups, whose members bypass RBAC. So a
+# narrowed entry is reported too. resourceNames is matched literally, so "" names
+# no identity and "*" is not a wildcard. An entry narrowed to those two alone is
+# treated as naming none, as the other rules here do.
+names_an_identity(rule) if count(resource_names(rule)) == 0
+
+names_an_identity(rule) if {
+	some name in resource_names(rule)
+	not name in {"", "*"}
 }
 
 # The authorizer only visits RoleBindings for a request that has a namespace.
@@ -135,6 +146,42 @@ is_same_namespace(role, rolebinding) if {
 	role.metadata.namespace == rolebinding.metadata.namespace
 }
 
+# A manifest meant for "kubectl apply -n" may leave out the namespace, and the
+# subject aggregator pairs it with either side; comparing the fields would drop it.
+is_same_namespace(role, rolebinding) if {
+	role.kind == "Role"
+	not has_namespace(role)
+	not release_namespace(role)
+}
+
+is_same_namespace(role, rolebinding) if {
+	role.kind == "Role"
+	not has_namespace(role)
+	not has_namespace(rolebinding)
+}
+
+is_same_namespace(role, rolebinding) if {
+	role.kind == "Role"
+	not has_namespace(role)
+	rolebinding.metadata.namespace == release_namespace(role)
+}
+
+is_same_namespace(role, rolebinding) if {
+	role.kind == "Role"
+	not has_namespace(rolebinding)
+}
+
+has_namespace(obj) if {
+	is_string(obj.metadata.namespace)
+	obj.metadata.namespace != ""
+}
+
+release_namespace(obj) := ns if {
+	is_string(obj.metadata.annotations["meta.helm.sh/release-namespace"])
+	obj.metadata.annotations["meta.helm.sh/release-namespace"] != ""
+	ns := obj.metadata.annotations["meta.helm.sh/release-namespace"]
+}
+
 is_same_subjects(subjectVector, subject) if {
 	subjectVector.kind == subject.kind
 	subjectVector.name == subject.name
@@ -146,3 +193,25 @@ is_same_subjects(subjectVector, subject) if {
 	subjectVector.name == subject.name
 	subjectVector.apiGroup == subject.apiGroup
 }
+
+# A subject can carry neither qualifier. A ServiceAccount subject of a
+# RoleBinding may leave out its namespace, which the authorizer then reads as
+# the binding's own, and its apiGroup is empty, so the API server returns the
+# subject with neither field set. A User or Group manifest may also leave out
+# apiGroup, which the API server defaults. Both clauses above need one of the
+# fields to be present, so read them with a default here instead.
+is_same_subjects(subjectVector, subject) if {
+	subjectVector.kind == subject.kind
+	subjectVector.name == subject.name
+	object.get(subjectVector, "namespace", "") == object.get(subject, "namespace", "")
+	object.get(subjectVector, "apiGroup", "") == object.get(subject, "apiGroup", "")
+}
+
+# resource_names is a rule's resourceNames with an absent or null list read as
+# the empty list. Kubernetes treats all three alike: ResourceNameMatches matches
+# as soon as the list is empty, so the rule is not narrowed to named objects.
+# Counting a null list directly is undefined and would drop the rule instead.
+resource_names(rule) := names if {
+	names := object.get(rule, "resourceNames", [])
+	names != null
+} else := []

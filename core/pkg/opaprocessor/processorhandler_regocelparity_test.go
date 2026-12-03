@@ -61,7 +61,7 @@ const (
 	// regoCELParityLibraryVersion is the regolibrary tag testdata/regocelparity
 	// was copied from. Kept next to the harness so a refresh that forgets to
 	// update the README is still recorded somewhere the test reads.
-	regoCELParityLibraryVersion = "v2.0.33"
+	regoCELParityLibraryVersion = "v2.0.39"
 )
 
 // psaNamespaceSubject is the reason the Pod Security Admission controls are not
@@ -112,6 +112,20 @@ type regoCELControl struct {
 // cases agree", so it belongs in its own change.
 var regoCELParityControls = []regoCELControl{
 	{
+		controlID: "C-0004",
+		rules:     []string{"resources-memory-limit-and-request"},
+		gap:       true,
+		divergence: "regolibrary's default config sets no memory bounds (memory_*_min is 0 and the maxima are empty) " +
+			"while the CEL bundle ships memoryRequestMin 0.125Gi, memoryLimitMin 0.25Gi and 4Gi maxima, so a " +
+			"container whose request is below 128Mi passes the Rego and fails the policy",
+		expect: []string{
+			"resources-memory-limit-and-request/pod_pass /v1//Pod/frontend: rego=passed cel=failed",
+			"resources-memory-limit-and-request/workload-exceeded apps/v1/default/Deployment/test: rego=passed cel=failed",
+			"resources-memory-limit-and-request/workload-milli-suffix apps/v1/default/Deployment/milli: rego=passed cel=failed",
+		},
+	},
+	{controlID: "C-0009", rules: []string{"resource-policies"}},
+	{
 		controlID: "C-0012",
 		rules:     []string{"rule-credentials-in-env-var", "rule-credentials-configmap"},
 		gap:       true,
@@ -135,6 +149,25 @@ var regoCELParityControls = []regoCELControl{
 			"non-root-containers/deployment-pass apps/v1//Deployment/nginx-deployment: rego=passed cel=failed",
 		},
 	},
+	{controlID: "C-0016", rules: []string{"rule-allow-privilege-escalation"}},
+	{controlID: "C-0017", rules: []string{"immutable-container-filesystem"}},
+	{controlID: "C-0038", rules: []string{"host-pid-ipc-privileges"}},
+	{controlID: "C-0041", rules: []string{"host-network-access"}},
+	{controlID: "C-0044", rules: []string{"container-hostPort"}},
+	{controlID: "C-0046", rules: []string{"insecure-capabilities"}},
+	{controlID: "C-0050", rules: []string{"resources-cpu-limit-and-request"}},
+	{
+		controlID: "C-0055",
+		rules:     []string{"linux-hardening"},
+		gap:       true,
+		divergence: "the Rego rule flags a container with no seccomp profile at pod or container level even when it " +
+			"drops capabilities; the CEL policy counts any one of seccomp, SELinux, AppArmor or a capabilities " +
+			"drop as hardening, so such a container fails the Rego and passes the policy",
+		expect: []string{
+			"linux-hardening/issue-container-with-capabilities-no-seccomp /v1//Pod/linkerd-app-pod: rego=failed cel=passed",
+		},
+	},
+	{controlID: "C-0057", rules: []string{"rule-privilege-escalation"}},
 	{controlID: "C-0193", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
 	{controlID: "C-0194", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
 	{controlID: "C-0195", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
@@ -157,15 +190,19 @@ var regoCELParityControls = []regoCELControl{
 	{controlID: "C-0204", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
 	{controlID: "C-0207", rules: []string{"rule-secrets-in-env-var"}},
 	{
-		controlID: "C-0212",
+		controlID: "C-0210",
+		rules:     []string{"set-seccomp-profile-RuntimeDefault"},
 		gap:       true,
-		divergence: "the Rego exempts the kubernetes Service and Endpoints the apiserver creates in the " +
-			"default namespace, which CIS 5.7.4 excludes (regolibrary#644); the CEL policy has no such " +
-			"exemption, so it fails two resources every cluster has",
+		divergence: "the Rego rule requires seccompProfile.type to be RuntimeDefault, so Localhost fails; the CEL " +
+			"policy (deny-seccomp-profile-unconfined) fails only an Unconfined or missing profile, so a " +
+			"container with a Localhost profile passes",
 		expect: []string{
-			"endpoints-in-default-namespace/kubernetes-default-allowed /v1/default/Endpoints/kubernetes: rego=passed cel=failed",
-			"service-in-default-namespace/kubernetes-default-allowed /v1/default/Service/kubernetes: rego=passed cel=failed",
+			"set-seccomp-profile-RuntimeDefault/pod /v1//Pod/audit-pod: rego=failed cel=passed",
+			"set-seccomp-profile-RuntimeDefault/workloads apps/v1//Deployment/my-deployment: rego=failed cel=passed",
 		},
+	},
+	{
+		controlID: "C-0212",
 		rules: []string{
 			// One control fanning out to seventeen rules, one per kind that must not
 			// live in the default namespace. Its verdict is the OR over all of them.
@@ -195,6 +232,30 @@ var regoCELParityControls = []regoCELControl{
 	{controlID: "C-0234", rules: []string{"ensure-external-secrets-storage-is-in-use"}},
 	{controlID: "C-0262", rules: []string{"anonymous-access-enabled"}},
 	{controlID: "C-0263", rules: []string{"ingress-no-tls"}},
+	{controlID: "C-0268", rules: []string{"resources-cpu-requests"}},
+	{
+		controlID: "C-0269",
+		rules:     []string{"resources-memory-requests"},
+		gap:       true,
+		divergence: "the Rego rule only checks that requests.memory is set; the CEL policy also enforces the " +
+			"bundle's memoryRequestMin (0.125Gi) and memoryRequestMax (4Gi), so a 64Mi request passes the " +
+			"Rego and fails the policy",
+		expect: []string{
+			"resources-memory-requests/pod_pass /v1//Pod/frontend: rego=passed cel=failed",
+		},
+	},
+	{controlID: "C-0270", rules: []string{"resources-cpu-limits"}},
+	{
+		controlID: "C-0271",
+		rules:     []string{"resources-memory-limits"},
+		gap:       true,
+		divergence: "the Rego rule only checks that limits.memory is set; the CEL policy also enforces the " +
+			"bundle's memoryLimitMin (0.25Gi) and memoryLimitMax (4Gi), so a 128Mi limit passes the " +
+			"Rego and fails the policy",
+		expect: []string{
+			"resources-memory-limits/pod_pass /v1//Pod/frontend: rego=passed cel=failed",
+		},
+	},
 	{controlID: "C-0275", rules: []string{"host-pid-privileges"}},
 	{controlID: "C-0276", rules: []string{"host-ipc-privileges"}},
 	{controlID: "C-0292", rules: []string{"detect-nginx-ingress-controller-eol"}},
@@ -271,6 +332,9 @@ func TestRegoCELParity(t *testing.T) {
 						"divergence is resolved and its entry should go; more or different lines mean something "+
 						"else has changed and needs its own explanation.",
 					control.controlID, control.divergence)
+				for _, line := range disagreements {
+					t.Logf("known gap %s: %s", control.controlID, line)
+				}
 				return
 			}
 

@@ -1,12 +1,12 @@
 package core
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -47,6 +47,11 @@ import (
 // errors.Is to distinguish an unreachable cluster from other scan failures.
 var ErrClusterConnection = errors.New("failed connecting to Kubernetes cluster")
 
+// ErrManifestTooLargeToClassify is returned when a candidate file exceeds the
+// maximum size limit and cannot be safely loaded into memory to determine if it
+// is a genuine manifest.
+var ErrManifestTooLargeToClassify = errors.New("manifest exceeds maximum size limit for classification")
+
 type componentInterfaces struct {
 	tenantConfig      cautils.ITenantConfig
 	resourceHandler   resourcehandler.IResourceHandler
@@ -74,6 +79,27 @@ func closePrinters(printers ...printer.IPrinter) error {
 	return closeErr
 }
 
+// getKubernetesApiWithContext calls kubernetesAPIFunc in a goroutine and returns
+// promptly if ctx is cancelled or its deadline expires during cluster connection.
+func getKubernetesApiWithContext(ctx context.Context) (*k8sinterface.KubernetesApi, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("scan stopped while connecting to the cluster: %w", err)
+	}
+
+	ch := make(chan *k8sinterface.KubernetesApi, 1)
+	connect := kubernetesAPIFunc
+	go func() {
+		ch <- connect()
+	}()
+
+	select {
+	case k8s := <-ch:
+		return k8s, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("scan stopped while connecting to the cluster: %w", ctx.Err())
+	}
+}
+
 // getInterfaces initializes and returns the component interfaces required for scanning,
 // including Kubernetes API and tenant configuration.
 func getInterfaces(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdentifiers []cautils.PolicyIdentifier) (componentInterfaces, error) {
@@ -84,7 +110,12 @@ func getInterfaces(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdenti
 	var k8s *k8sinterface.KubernetesApi
 	var k8sClient kubernetes.Interface
 	if scanInfo.GetScanningContext() == cautils.ContextCluster {
-		k8s = kubernetesAPIFunc()
+		var err error
+		k8s, err = getKubernetesApiWithContext(ctx)
+		if err != nil {
+			span.RecordError(err)
+			return componentInterfaces{}, err
+		}
 		if k8s == nil {
 			// Return rather than terminate: Scan already propagates this to the
 			// caller, and the command layer still exits non-zero on it.
@@ -94,7 +125,7 @@ func getInterfaces(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdenti
 		}
 		k8sClient = k8s.KubernetesClient
 	}
-	// Connecting takes no context, so a deadline that passed meanwhile stops the scan here.
+	// Connecting takes no context in underlying client-go calls, so check deadline here.
 	if err := ctx.Err(); err != nil {
 		err = fmt.Errorf("scan stopped while connecting to the cluster: %w", err)
 		span.RecordError(err)
@@ -107,10 +138,14 @@ func getInterfaces(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdenti
 		tenantConfig = cautils.GetTenantConfig(ctx, scanInfo.AccountID, scanInfo.AccessKey, scanInfo.GetClusterContextName(), scanInfo.CustomClusterName, k8s)
 	} else {
 		localTenantConfig := cautils.NewLocalConfig(scanInfo.AccountID, scanInfo.AccessKey, scanInfo.GetClusterContextName(), scanInfo.CustomClusterName)
-		if hasResolvedTenantConfig(scanInfo, localTenantConfig) {
+		if scanInfo.NoClusterAccess || hasResolvedTenantConfig(scanInfo, localTenantConfig) {
 			tenantConfig = localTenantConfig
 		} else {
-			k8sForTenant := kubernetesAPIFunc()
+			k8sForTenant, err := getKubernetesApiWithContext(ctx)
+			if err != nil {
+				span.RecordError(err)
+				return componentInterfaces{}, err
+			}
 			tenantConfig = cautils.GetTenantConfig(ctx, scanInfo.AccountID, scanInfo.AccessKey, scanInfo.GetClusterContextName(), scanInfo.CustomClusterName, k8sForTenant)
 		}
 	}
@@ -136,12 +171,15 @@ func getInterfaces(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdenti
 	// ================== version testing ======================================
 	// Skip version check in air-gapped mode (when keep-local flag is set)
 	if !scanInfo.Local {
-		v := versioncheck.NewIVersionCheckHandler(ctx)
-		_ = v.CheckLatestVersion(ctx, versioncheck.NewVersionCheckRequest(scanInfo.AccountID, versioncheck.BuildNumber, policyIdentifierIdentities(policyIdentifiers), "", string(scanInfo.GetScanningContext()), k8sClient))
+		// Copied here so the background check never reads scanInfo while the scan runs.
+		accountID, frameworks, scanningContext := scanInfo.AccountID, policyIdentifierIdentities(policyIdentifiers), string(scanInfo.GetScanningContext())
+		cautils.CheckLatestVersion(ctx, cautils.VersionCheckTimeout, versioncheck.NewIVersionCheckHandler(ctx), func() *versioncheck.VersionCheckRequest {
+			return versioncheck.NewVersionCheckRequest(accountID, versioncheck.BuildNumber, frameworks, "", scanningContext, k8sClient)
+		})
 	}
 
 	// ================== setup host scanner object ======================================
-	// The version check above reads the cluster without the scan's context.
+	// The version check above stops waiting when ctx ends; stop here too.
 	if err := ctx.Err(); err != nil {
 		err = fmt.Errorf("scan stopped while setting up: %w", err)
 		span.RecordError(err)
@@ -165,10 +203,15 @@ func getInterfaces(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdenti
 	// reporting behavior - setup reporter
 	reportHandler := getReporter(ctx, tenantConfig, scanInfo.ScanID, scanInfo.Submit.GetBool(), scanInfo.FrameworkScan, *scanInfo)
 
-	// setup printers
-	outputPrinters, err := GetOutputPrinters(scanInfo, ctx, tenantConfig.GetContextName())
-	if err != nil {
-		return componentInterfaces{}, err
+	// setup printers. A dry run produces no report, so it must not open (and
+	// truncate) the --output file a previous scan left behind.
+	var outputPrinters []printer.IPrinter
+	if !scanInfo.DryRun {
+		var err error
+		outputPrinters, err = GetOutputPrinters(scanInfo, ctx, tenantConfig.GetContextName())
+		if err != nil {
+			return componentInterfaces{}, err
+		}
 	}
 
 	uiPrinter := GetUIPrinter(ctx, scanInfo, tenantConfig.GetContextName())
@@ -231,20 +274,25 @@ func validateSBOMOutput(scanInfo *cautils.ScanInfo, format string) error {
 	return nil
 }
 
-// GetOutputPrinters constructs and validates result printers for each requested format.
-// It verifies printer compatibility, checks for output path collisions across formats,
-// and validates destination path safety against all scan input sources before opening any writers.
-func GetOutputPrinters(scanInfo *cautils.ScanInfo, ctx context.Context, clusterName string) ([]printer.IPrinter, error) {
-	// Validate every format and check every output path before opening any
-	// writer: SetWriter truncates the file it opens, so a collision found after
-	// an earlier format's writer was set up would already have emptied a report
-	// left there by a previous run.
+// ValidateOutputPrinters validates printer compatibility, multi-format path collisions,
+// and destination path safety against all scan input sources without opening any writers.
+// For image scans, recursive directory traversal is deferred to GetOutputPrinters so that
+// large image rootfs directories are traversed only once.
+func ValidateOutputPrinters(scanInfo *cautils.ScanInfo) error {
+	traverseDirs := scanInfo == nil || scanInfo.ScanType != cautils.ScanTypeImage
+	_, err := validateAndResolvePrinters(scanInfo, traverseDirs)
+	return err
+}
+
+// validateAndResolvePrinters checks printer compatibility, resolves output paths,
+// and validates safety against input sources, optionally skipping recursive directory traversal.
+func validateAndResolvePrinters(scanInfo *cautils.ScanInfo, traverseDirs bool) ([]string, error) {
 	requested := scanInfo.Formats()
 	formats := make([]string, 0, len(requested))
 	containPrettyPrinter := false
 	resolvedPaths := make(map[string]string)
 	for _, format := range requested {
-		usesPrettyPrinter, err := resultshandling.ValidatePrinter(scanInfo.ScanType, scanInfo.GetScanningContext(), format)
+		usesPrettyPrinter, err := resultshandling.ValidatePrinter(scanInfo.ScanType, scanInfo.GetScanningContext(), format, scanInfo.ScanImages)
 		if err != nil {
 			return nil, err
 		}
@@ -262,6 +310,9 @@ func GetOutputPrinters(scanInfo *cautils.ScanInfo, ctx context.Context, clusterN
 				return nil, fmt.Errorf("output path collision: formats %q and %q both resolve to %q; specify distinct output paths or use format-specific file extensions", existing, format, path)
 			}
 			resolvedPaths[path] = format
+			if format == printer.CsvFormat && scanInfo.ScanImages {
+				resolvedPaths[printer.CsvImageCompanionPath(path)] = format
+			}
 		}
 
 		if usesPrettyPrinter {
@@ -276,9 +327,21 @@ func GetOutputPrinters(scanInfo *cautils.ScanInfo, ctx context.Context, clusterN
 	}
 	slices.Sort(outputPaths)
 	for _, path := range outputPaths {
-		if err := validateScanOutputSafety(path, scanInfo); err != nil {
+		if err := validateScanOutputSafety(path, scanInfo, traverseDirs); err != nil {
 			return nil, err
 		}
+	}
+
+	return formats, nil
+}
+
+// GetOutputPrinters constructs and validates result printers for each requested format.
+// It verifies printer compatibility, checks for output path collisions across formats,
+// and performs a fresh destination path safety check against all scan input sources before opening any writers.
+func GetOutputPrinters(scanInfo *cautils.ScanInfo, ctx context.Context, clusterName string) ([]printer.IPrinter, error) {
+	formats, err := validateAndResolvePrinters(scanInfo, true)
+	if err != nil {
+		return nil, err
 	}
 
 	outputPrinters := make([]printer.IPrinter, 0, len(formats))
@@ -345,39 +408,61 @@ func fileExtForFormat(format string) string {
 // Non-manifest files such as scan output reports (results.json, results.yaml),
 // build metadata (package.json, tsconfig.json), and empty files are not genuine
 // manifest inputs and therefore do not block output file reuse.
-func isGenuineManifest(filePath string) bool {
-	info, err := os.Stat(filePath)
-	if err != nil || info.IsDir() || info.Size() == 0 {
-		return false
+// If the candidate file exceeds cautils.DefaultMaxFileSize, ErrManifestTooLargeToClassify
+// is returned to prevent memory exhaustion while avoiding treating oversized manifests
+// as safe to overwrite.
+func isGenuineManifest(filePath string) (bool, error) {
+	if strings.TrimSpace(filePath) == "" {
+		return false, nil
+	}
+	format := cautils.OutputCollisionFileFormat(filePath)
+	if format == "" {
+		return false, nil
+	}
+	statInfo, err := os.Stat(filePath)
+	if err != nil || statInfo.IsDir() || !statInfo.Mode().IsRegular() || statInfo.Size() == 0 {
+		return false, nil
 	}
 
-	ext := strings.ToLower(filepath.Ext(filePath))
-	if ext == ".tf" {
-		return true
+	if format == cautils.TerraformFileFormat {
+		return true, nil
 	}
 
-	isYaml := cautils.IsYaml(filePath) || ext == ".yaml" || ext == ".yml"
-	isJson := cautils.IsJson(filePath) || ext == ".json"
-	if !isYaml && !isJson {
-		return false
+	if statInfo.Size() > cautils.DefaultMaxFileSize {
+		return false, fmt.Errorf("%w: %q exceeds %d byte limit", ErrManifestTooLargeToClassify, filePath, cautils.DefaultMaxFileSize)
 	}
 
-	data, err := os.ReadFile(filePath)
-	if err != nil || len(bytes.TrimSpace(data)) == 0 {
-		return false
+	file, err := os.OpenFile(filePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false, nil
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil || info.IsDir() || !info.Mode().IsRegular() || info.Size() == 0 {
+		return false, nil
+	}
+	if info.Size() > cautils.DefaultMaxFileSize {
+		return false, fmt.Errorf("%w: %q exceeds %d byte limit", ErrManifestTooLargeToClassify, filePath, cautils.DefaultMaxFileSize)
 	}
 
-	format := cautils.YAML_FILE_FORMAT
-	if isJson {
-		format = cautils.JSON_FILE_FORMAT
+	data, err := io.ReadAll(io.LimitReader(file, cautils.DefaultMaxFileSize+1))
+	if err != nil {
+		return false, nil
+	}
+	if int64(len(data)) > cautils.DefaultMaxFileSize {
+		return false, fmt.Errorf("%w: %q exceeds %d byte limit", ErrManifestTooLargeToClassify, filePath, cautils.DefaultMaxFileSize)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return false, nil
 	}
 
 	workloads, _ := cautils.ReadFile(data, format)
 	if len(workloads) > 0 {
-		return true
+		return true, nil
 	}
 
-	return hasKubernetesManifestSignatures(data, isJson)
+	return hasKubernetesManifestSignatures(data, format == cautils.JSON_FILE_FORMAT), nil
 }
 
 // hasKubernetesManifestSignatures checks if the data contains document-level Kubernetes
@@ -415,11 +500,23 @@ func hasKubernetesManifestSignatures(data []byte, isJson bool) bool {
 
 	// For YAML: check if document contains document-level (column-zero, unindented)
 	// apiVersion and kind or items keys.
-	scanner := bufio.NewScanner(bytes.NewReader(data))
+	// Iterate lines directly over data instead of bufio.Scanner so lines longer than
+	// bufio.MaxScanTokenSize (64KB) do not prematurely abort manifest detection.
 	hasAPIVersion := false
 	hasKindOrItems := false
-	for scanner.Scan() {
-		rawLine := scanner.Text()
+	for rest := data; len(rest) > 0; {
+		var lineBytes []byte
+		if idx := bytes.IndexByte(rest, '\n'); idx >= 0 {
+			lineBytes = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			lineBytes = rest
+			rest = nil
+		}
+		if len(lineBytes) > 0 && lineBytes[len(lineBytes)-1] == '\r' {
+			lineBytes = lineBytes[:len(lineBytes)-1]
+		}
+		rawLine := string(lineBytes)
 		trimmed := strings.TrimSpace(rawLine)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
@@ -454,8 +551,9 @@ func hasKubernetesManifestSignatures(data []byte, isJson bool) bool {
 // checkDirectoryCollision recursively inspects a directory input to verify that the
 // output destination does not alias any genuine manifest file within the directory.
 // It respects scanner path exclusion filters, prevents symlink cycles, and fails closed
-// if directory traversal encounters an unexpected error.
-func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInfo fs.FileInfo, outputFile string, visitedDirs map[any]bool) error {
+// if directory traversal encounters an unexpected error. A selected renderer can
+// consume any file in its directory, independently of plain-manifest exclusions.
+func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInfo fs.FileInfo, outputFile string, visitedDirs map[any]bool, rendererInput bool) error {
 	resolvedDir, err := filepath.EvalSymlinks(dirPath)
 	if err != nil {
 		resolvedDir = dirPath
@@ -474,7 +572,10 @@ func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInf
 	}
 	visitedDirs[dirInfo] = true
 
-	pathFilter, _ := cautils.NewScanPathFilter(dirPath, scanInfo.ExcludePaths, !scanInfo.NoIgnoreFile)
+	var pathFilter *cautils.PathFilter
+	if !rendererInput {
+		pathFilter, _ = cautils.NewScanPathFilter(resolvedDir, scanInfo.ExcludePaths, !scanInfo.NoIgnoreFile)
+	}
 
 	var collisionErr error
 	walkErr := filepath.WalkDir(resolvedDir, func(source string, d fs.DirEntry, walkErr error) error {
@@ -487,7 +588,7 @@ func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInf
 
 		if d.IsDir() {
 			// Do not skip the walk root itself even if its name begins with a dot (e.g. .manifests)
-			if source != resolvedDir && strings.HasPrefix(d.Name(), ".") {
+			if !rendererInput && source != resolvedDir && strings.HasPrefix(d.Name(), ".") {
 				return filepath.SkipDir
 			}
 			if pathFilter != nil && pathFilter.Excluded(source, true) {
@@ -506,7 +607,7 @@ func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInf
 			if pathFilter != nil && pathFilter.Excluded(source, true) {
 				return nil
 			}
-			if err := checkDirectoryCollision(source, scanInfo, destInfo, outputFile, visitedDirs); err != nil {
+			if err := checkDirectoryCollision(source, scanInfo, destInfo, outputFile, visitedDirs, rendererInput); err != nil {
 				collisionErr = err
 				return fs.SkipAll
 			}
@@ -518,7 +619,13 @@ func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInf
 		}
 
 		if os.SameFile(destInfo, targetInfo) {
-			if isGenuineManifest(source) {
+			if rendererInput {
+				collisionErr = fmt.Errorf("output path %q would overwrite renderer input %q; choose a different output file", outputFile, source)
+				return fs.SkipAll
+			}
+
+			isManifest, manifestErr := isGenuineManifest(source)
+			if isManifest || errors.Is(manifestErr, ErrManifestTooLargeToClassify) {
 				collisionErr = fmt.Errorf("output path %q would overwrite input manifest %q; choose a different output file", outputFile, source)
 				return fs.SkipAll
 			}
@@ -539,25 +646,41 @@ func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInf
 // matched by a glob pattern, checking both directly matched files and nested directories.
 // Bare relative glob patterns without a directory prefix (e.g. "*.yaml") search the
 // current directory recursively while honoring scanner exclusion rules.
-func checkGlobCollision(rawPath string, scanInfo *cautils.ScanInfo, destInfo fs.FileInfo, outputFile string) error {
-	if matches, globErr := filepath.Glob(rawPath); globErr == nil {
-		for _, match := range matches {
-			matchInfo, err := os.Stat(match)
-			if err != nil {
-				continue
+func checkGlobCollision(rawPath, scanRoot string, scanInfo *cautils.ScanInfo, destInfo fs.FileInfo, outputFile string) error {
+	nestedPattern := scanRoot != filepath.Dir(rawPath)
+	var matches []string
+	if nestedPattern {
+		filter, err := cautils.NewScanPathFilter(scanRoot, scanInfo.ExcludePaths, !scanInfo.NoIgnoreFile)
+		if err != nil {
+			return fmt.Errorf("failed preparing output collision check for %q: %w", rawPath, err)
+		}
+		var discoveryErrs []error
+		matches, discoveryErrs = cautils.ScanGlobCollisionPaths(rawPath, filter)
+		if err := errors.Join(discoveryErrs...); err != nil {
+			return fmt.Errorf("failed checking output collision for %q: %w", rawPath, err)
+		}
+	} else {
+		matches, _ = filepath.Glob(rawPath)
+	}
+	for _, match := range matches {
+		matchInfo, err := os.Stat(match)
+		if err != nil {
+			continue
+		}
+		if matchInfo.IsDir() {
+			if err := checkDirectoryCollision(match, scanInfo, destInfo, outputFile, nil, nestedPattern); err != nil {
+				return err
 			}
-			if matchInfo.IsDir() {
-				if err := checkDirectoryCollision(match, scanInfo, destInfo, outputFile, nil); err != nil {
-					return err
-				}
-			} else {
-				if os.SameFile(destInfo, matchInfo) {
-					if isGenuineManifest(match) {
-						return fmt.Errorf("output path %q would overwrite input manifest %q; choose a different output file", outputFile, match)
-					}
-				}
+		} else if os.SameFile(destInfo, matchInfo) {
+			isManifest, manifestErr := isGenuineManifest(match)
+			if isManifest || errors.Is(manifestErr, ErrManifestTooLargeToClassify) {
+				return fmt.Errorf("output path %q would overwrite input manifest %q; choose a different output file", outputFile, match)
 			}
 		}
+	}
+
+	if nestedPattern {
+		return nil
 	}
 
 	root, pattern := filepath.Split(rawPath)
@@ -589,7 +712,8 @@ func checkGlobCollision(rawPath string, scanInfo *cautils.ScanInfo, destInfo fs.
 				}
 				if matched, _ := filepath.Match(pattern, d.Name()); matched {
 					if entryInfo, err := os.Stat(source); err == nil && os.SameFile(destInfo, entryInfo) {
-						if isGenuineManifest(source) {
+						isManifest, manifestErr := isGenuineManifest(source)
+						if isManifest || errors.Is(manifestErr, ErrManifestTooLargeToClassify) {
 							collisionErr = fmt.Errorf("output path %q would overwrite input manifest %q; choose a different output file", outputFile, source)
 							return fs.SkipAll
 						}
@@ -610,10 +734,11 @@ func checkGlobCollision(rawPath string, scanInfo *cautils.ScanInfo, destInfo fs.
 
 // validateScanOutputSafety ensures an output destination does not overwrite an
 // input manifest, baseline report, exceptions file, framework definition, or controls
-// configuration. SetWriter truncates the destination file immediately on open with
-// O_TRUNC, so an alias to any of these input sources would destroy user data before the
-// scan can read or compare it.
-func validateScanOutputSafety(outputFile string, scanInfo *cautils.ScanInfo) error {
+// configuration. The printers truncate the destination file when they write the
+// report, so an alias to any of these input sources would destroy user data.
+// When traverseDirs is false, recursive directory traversal is deferred to
+// GetOutputPrinters.
+func validateScanOutputSafety(outputFile string, scanInfo *cautils.ScanInfo, traverseDirs bool) error {
 	if outputFile == "" || outputFile == os.DevNull || scanInfo == nil {
 		return nil
 	}
@@ -640,7 +765,13 @@ func validateScanOutputSafety(outputFile string, scanInfo *cautils.ScanInfo) err
 			return nil
 		}
 		if info.IsDir() {
-			return checkDirectoryCollision(inputPath, scanInfo, destInfo, outputFile, nil)
+			if os.SameFile(destInfo, info) {
+				return fmt.Errorf("output path %q would overwrite %s %q; choose a different output file", outputFile, label, inputPath)
+			}
+			if traverseDirs {
+				return checkDirectoryCollision(inputPath, scanInfo, destInfo, outputFile, nil, false)
+			}
+			return nil
 		}
 		if os.SameFile(destInfo, info) {
 			return fmt.Errorf("output path %q would overwrite %s %q; choose a different output file", outputFile, label, inputPath)
@@ -686,33 +817,19 @@ func validateScanOutputSafety(outputFile string, scanInfo *cautils.ScanInfo) err
 		}
 	}
 	for _, setFile := range scanInfo.HelmSetFileValues {
-		parts := strings.SplitN(setFile, "=", 2)
-		filePath := setFile
-		if len(parts) == 2 {
-			filePath = parts[1]
-		}
-		if err := checkFile("Helm set-file", filePath); err != nil {
+		err := cautils.ParseHelmFileValuePaths(setFile, func(filePath string) error {
+			return checkFile("Helm set-file", filePath)
+		})
+		if err != nil {
 			return err
 		}
 	}
 
 	for _, pattern := range scanInfo.InputPatterns {
-		if strings.TrimSpace(pattern) == "" {
+		rawPath := strings.TrimSpace(pattern)
+		if rawPath == "" {
 			continue
 		}
-		rawPath := pattern
-		if strings.HasPrefix(rawPath, "docker-archive:") {
-			rawPath = strings.TrimPrefix(rawPath, "docker-archive:")
-		} else if strings.HasPrefix(rawPath, "oci-archive:") {
-			rawPath = strings.TrimPrefix(rawPath, "oci-archive:")
-		} else if strings.HasPrefix(rawPath, "oci-dir:") {
-			rawPath = strings.TrimPrefix(rawPath, "oci-dir:")
-		} else if strings.HasPrefix(rawPath, "dir:") {
-			rawPath = strings.TrimPrefix(rawPath, "dir:")
-		} else if strings.HasPrefix(rawPath, "sbom:") {
-			rawPath = strings.TrimPrefix(rawPath, "sbom:")
-		}
-
 		if rawPath == "-" {
 			if scanInfo.OriginalStdinInfo != nil {
 				if os.SameFile(destInfo, scanInfo.OriginalStdinInfo) {
@@ -728,27 +845,64 @@ func validateScanOutputSafety(outputFile string, scanInfo *cautils.ScanInfo) err
 			continue
 		}
 
-		info, err := os.Stat(rawPath)
-		if err == nil {
-			if !info.IsDir() {
-				if os.SameFile(destInfo, info) {
-					label := "input manifest"
-					if scanInfo.ScanType == cautils.ScanTypeImage {
-						label = "input image"
-					}
-					return fmt.Errorf("output path %q would overwrite %s %q; choose a different output file", outputFile, label, pattern)
-				}
-			} else {
-				if err := checkDirectoryCollision(rawPath, scanInfo, destInfo, outputFile, nil); err != nil {
-					return err
-				}
-			}
-			continue
+		// Check both the literal path (e.g. literal manifest named "file:pod.yaml")
+		// and the selector-resolved path (e.g. "image.tar" from "docker-archive:image.tar")
+		// so neither input source can be truncated if both paths exist on disk.
+		candidates := []string{rawPath}
+		resolved := rawPath
+		if rest, _ := peelGenericImageSelector(resolved); rest != "" {
+			resolved = rest
+		}
+		if scheme := detectScheme(resolved); scheme != "" {
+			resolved = strings.TrimPrefix(resolved, scheme+":")
+		} else if strings.HasPrefix(resolved, "docker-archive:") {
+			resolved = strings.TrimPrefix(resolved, "docker-archive:")
+		} else if strings.HasPrefix(resolved, "oci-archive:") {
+			resolved = strings.TrimPrefix(resolved, "oci-archive:")
+		} else if strings.HasPrefix(resolved, "oci-dir:") {
+			resolved = strings.TrimPrefix(resolved, "oci-dir:")
+		} else if strings.HasPrefix(resolved, "dir:") {
+			resolved = strings.TrimPrefix(resolved, "dir:")
+		} else if strings.HasPrefix(resolved, "sbom:") {
+			resolved = strings.TrimPrefix(resolved, "sbom:")
+		}
+		resolved = strings.TrimSpace(resolved)
+		if resolved != "" && resolved != rawPath {
+			candidates = append(candidates, resolved)
 		}
 
-		if strings.ContainsAny(rawPath, "*?[]") {
-			if err := checkGlobCollision(rawPath, scanInfo, destInfo, outputFile); err != nil {
-				return err
+		for _, candidate := range candidates {
+			info, err := os.Stat(candidate)
+			if err == nil {
+				if !info.IsDir() {
+					if os.SameFile(destInfo, info) {
+						label := "input manifest"
+						if scanInfo.ScanType == cautils.ScanTypeImage {
+							label = "input image"
+						}
+						return fmt.Errorf("output path %q would overwrite %s %q; choose a different output file", outputFile, label, pattern)
+					}
+				} else {
+					if os.SameFile(destInfo, info) {
+						label := "input manifest"
+						if scanInfo.ScanType == cautils.ScanTypeImage {
+							label = "input image"
+						}
+						return fmt.Errorf("output path %q would overwrite %s %q; choose a different output file", outputFile, label, pattern)
+					}
+					if traverseDirs {
+						if err := checkDirectoryCollision(candidate, scanInfo, destInfo, outputFile, nil, false); err != nil {
+							return err
+						}
+					}
+				}
+				continue
+			}
+
+			if scanRoot, isGlob := cautils.GlobInputRoot(candidate); isGlob {
+				if err := checkGlobCollision(candidate, scanRoot, scanInfo, destInfo, outputFile); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -784,6 +938,15 @@ func (ks *Kubescape) Scan(scanInfo *cautils.ScanInfo, policyIdentifiers []cautil
 // mid-operation ks.Context() read could observe a different deadline than
 // the one that started the operation, or an already-restored/canceled one.
 func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdentifiers []cautils.PolicyIdentifier) (scanResult *resultshandling.ResultsHandler, scanErr error) {
+	if scanInfo == nil {
+		return nil, errors.New("uninitialized scan parameters")
+	}
+	if scanInfo.ScanImages {
+		if err := registryCredentialsFromScanInfo(scanInfo).ValidateWorkloadAuthority(); err != nil {
+			return nil, err
+		}
+	}
+
 	var (
 		interfaces             componentInterfaces
 		getters                cautils.Getters
@@ -842,11 +1005,11 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 			// network access
 			downloadReleasedPolicy = nil
 		} else {
-			downloadReleasedPolicy = getter.NewDownloadReleasedPolicyWithVersion(scanInfo.ControlsVersion) // download config inputs from github release
+			downloadReleasedPolicy = releasedPolicyStoreFor(scanInfo) // download config inputs from github release
 		}
 
 		// set policy getter only after setting the customerGUID
-		getters.PolicyGetter, err = getPolicyGetter(ctxInit, scanInfo.UseFrom, interfaces.tenantConfig.GetAccountID(), scanInfo.FrameworkScan, downloadReleasedPolicy, airGapped)
+		getters.PolicyGetter, err = getPolicyGetter(ctxInit, scanInfo.UseFrom, interfaces.tenantConfig.GetAccountID(), scanInfo.FrameworkScan, downloadReleasedPolicy, airGapped, policyIdentifiers)
 		if err != nil {
 			return err
 		}
@@ -925,7 +1088,8 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 		if denied := result.Denied(); len(denied) > 0 {
 			return resultsHandling, fmt.Errorf("dry-run: %d required resource type(s) cannot be listed with the current credentials", len(denied))
 		}
-		printersOwnedByScan = false
+		// Nothing was collected or evaluated, so callers skip HandleResults
+		// for a dry run. Scan keeps ownership of the printers and closes them.
 		return resultsHandling, nil
 	}
 
@@ -974,12 +1138,17 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 			return resultsHandling, err
 		}
 
-		deps := resources.NewRegoDependenciesData(k8sinterface.GetK8sConfig(), interfaces.tenantConfig.GetContextName())
-		exceptionRecorder, shutdownRecorder := newSecurityExceptionEventRecorder(ctxOpa)
+		k8sConfig := k8sinterface.GetK8sConfig()
+		if scanInfo.NoClusterAccess {
+			k8sConfig = nil
+		}
+		deps := resources.NewRegoDependenciesData(k8sConfig, interfaces.tenantConfig.GetContextName())
+		exceptionRecorder, shutdownRecorder := scanExceptionRecorder(ctxOpa, scanInfo)
 		if shutdownRecorder != nil {
 			defer shutdownRecorder()
 		}
 		reportResults := opaprocessor.NewOPAProcessor(scanData, deps, interfaces.tenantConfig.GetContextName(), scanInfo.ExcludedNamespaces, scanInfo.IncludeNamespaces, scanInfo.EnableRegoPrint, exceptionRecorder)
+		reportResults.ShowSecrets = scanInfo.ShowSecrets
 		reportResults.ControlTimeout = scanInfo.ControlTimeout
 		reportResults.SetWholeClusterPolicy(scanInfo.GetWholeClusterPolicy())
 		if cacheStore := loadIncrementalCacheIfEnabled(ctxOpa, scanInfo, scanData); cacheStore != nil {
@@ -1108,8 +1277,9 @@ func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx
 	failOnStale, maxDBAge := imagescan.ResolveDBAgeGate(scanInfo.FailOnStaleDB, scanInfo.FailOnStaleDBSet, scanInfo.MaxDBAge, scanInfo.MaxDBAgeSet)
 	distCfg, installCfg, shouldUpdate, err := imagescan.NewDefaultDBConfig(scanInfo.ListingURL, scanInfo.SkipDBUpdate, failOnStale)
 	if err != nil {
-		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", scanInfo.ListingURL, err))
-		return errors.Join(append(containerErrors, fmt.Errorf("invalid Grype database URL %q: %w", scanInfo.ListingURL, err))...)
+		safeURL := imagescan.RedactDBURLCredentials(scanInfo.ListingURL)
+		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", safeURL, err))
+		return errors.Join(append(containerErrors, fmt.Errorf("invalid Grype database URL %q: %w", safeURL, err))...)
 	}
 	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, scanInfo.UseDefaultMatchers, nil, shouldUpdate)
 	if err != nil {
@@ -1208,7 +1378,10 @@ func collectImageScanTargets(scanType cautils.ScanTypes, scanData *cautils.OPASe
 	imagesToScan := mapset.NewSet[ImageScanTarget]()
 	resolvedCreds := make(map[string][]registryCredential)
 	var containerErrors []error
-	nodePlatforms := buildNodePlatformIndexFromCatalog(scanData.GetCatalog())
+	var nodePlatforms map[string]string
+	if scanData != nil {
+		nodePlatforms = buildNodePlatformIndexFromCatalog(scanData.GetCatalog())
+	}
 	if scanningContext != cautils.ContextCluster {
 		// imagePullSecrets belong to a live cluster target. A manifest or repository
 		// may contain the same Secret name as the current kube context, but that must
@@ -1253,14 +1426,18 @@ func collectImageScanTargets(scanType cautils.ScanTypes, scanData *cautils.OPASe
 	}
 
 	if scanType == cautils.ScanTypeWorkload {
-		collectWorkload(workloadinterface.NewWorkloadObj(scanData.SingleResourceScan.GetObject()))
-	} else if catalog := scanData.GetCatalog(); catalog != nil {
-		catalog.ForEach(func(_ string, workload workloadinterface.IMetadata) bool {
-			if workload != nil {
-				collectWorkload(workloadinterface.NewWorkloadObj(workload.GetObject()))
-			}
-			return true
-		})
+		if scanData != nil && scanData.SingleResourceScan != nil {
+			collectWorkload(workloadinterface.NewWorkloadObj(scanData.SingleResourceScan.GetObject()))
+		}
+	} else if scanData != nil {
+		if catalog := scanData.GetCatalog(); catalog != nil {
+			catalog.ForEach(func(_ string, workload workloadinterface.IMetadata) bool {
+				if workload != nil {
+					collectWorkload(workloadinterface.NewWorkloadObj(workload.GetObject()))
+				}
+				return true
+			})
+		}
 	}
 
 	// Workloads are visited in map order, so the credentials are ordered only
@@ -1420,7 +1597,7 @@ func incrementalCacheVersion(scanInfo *cautils.ScanInfo, scanData *cautils.OPASe
 		regoInputBytes,
 	}
 	if scanInfo.ControlsInputs != "" {
-		localConfig, readErr := os.ReadFile(scanInfo.ControlsInputs)
+		localConfig, readErr := getter.ReadPolicyFile(scanInfo.ControlsInputs)
 		if readErr != nil {
 			return "", fmt.Errorf("read controls inputs for cache version: %w", readErr)
 		}
@@ -1461,12 +1638,17 @@ func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandle
 	// reads of scanData cannot race a producer write regardless of what the
 	// producer does later — the invariant is enforced by ordering rather than by
 	// a comment in the resource handler.
-	deps := resources.NewRegoDependenciesData(k8sinterface.GetK8sConfig(), clusterName)
-	exceptionRecorder, shutdownRecorder := newSecurityExceptionEventRecorder(ctx)
+	k8sConfig := k8sinterface.GetK8sConfig()
+	if scanInfo.NoClusterAccess {
+		k8sConfig = nil
+	}
+	deps := resources.NewRegoDependenciesData(k8sConfig, clusterName)
+	exceptionRecorder, shutdownRecorder := scanExceptionRecorder(ctx, scanInfo)
 	if shutdownRecorder != nil {
 		defer shutdownRecorder()
 	}
 	reportResults := opaprocessor.NewOPAProcessor(scanData, deps, clusterName, excludedNamespaces, includeNamespaces, enableRegoPrint, exceptionRecorder)
+	reportResults.ShowSecrets = scanInfo.ShowSecrets
 	reportResults.ControlTimeout = controlTimeout
 	reportResults.SetWholeClusterPolicy(scanInfo.GetWholeClusterPolicy())
 	if cacheStore := loadIncrementalCacheIfEnabled(ctx, scanInfo, scanData); cacheStore != nil {

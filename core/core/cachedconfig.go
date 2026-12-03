@@ -12,7 +12,10 @@ import (
 var ErrInvalidCachedConfig = errors.New("cached configuration is invalid")
 
 func (ks *Kubescape) SetCachedConfig(setConfig *metav1.SetConfig) error {
-	tenant := cautils.GetTenantConfig(ks.Context(), "", "", "", "", nil)
+	if setConfig == nil {
+		return errors.New("uninitialized set parameters")
+	}
+	tenant := cautils.NewLocalConfigFromCache()
 
 	if setConfig.Account != "" {
 		tenant.GetConfigObj().AccountID = setConfig.Account
@@ -26,6 +29,10 @@ func (ks *Kubescape) SetCachedConfig(setConfig *metav1.SetConfig) error {
 	}
 	if setConfig.CloudReportURL != "" {
 		tenant.GetConfigObj().CloudReportURL = setConfig.CloudReportURL
+	}
+	if setConfig.ClusterName != "" {
+		tenant.GetConfigObj().ClusterName = setConfig.ClusterName
+		tenant.GetConfigObj().ExplicitClusterName = true
 	}
 
 	return tenant.UpdateCachedConfig()
@@ -43,6 +50,9 @@ func getNormalizedKey(key string) string {
 
 // View cached configurations
 func (ks *Kubescape) ViewCachedConfig(viewConfig *metav1.ViewConfig) error {
+	if viewConfig == nil {
+		viewConfig = &metav1.ViewConfig{}
+	}
 	tenant := cautils.GetTenantConfig(ks.Context(), "", "", "", "", kubernetesAPIFunc()) // change k8sinterface
 	configObj := tenant.GetConfigObj()
 
@@ -62,7 +72,7 @@ func (ks *Kubescape) ViewCachedConfig(viewConfig *metav1.ViewConfig) error {
 		if foundField == nil {
 			return fmt.Errorf("key %q is not supported", viewConfig.Key)
 		}
-		if foundField.Value == "" {
+		if foundField.Value == "" && !viewConfig.IncludeEmpty {
 			return fmt.Errorf("key %q is not set", viewConfig.Key)
 		}
 
@@ -127,12 +137,12 @@ func (ks *Kubescape) ValidateCachedConfig(validateConfig *metav1.ValidateConfig)
 }
 
 func (ks *Kubescape) DeleteCachedConfig(deleteConfig *metav1.DeleteConfig) error {
-	tenant := cautils.GetTenantConfig(ks.Context(), "", "", "", "", nil) // change k8sinterface
-
 	if deleteConfig == nil || len(deleteConfig.Keys) == 0 {
+		tenant := cautils.GetTenantConfig(ks.Context(), "", "", "", "", nil)
 		return tenant.DeleteCachedConfig(ks.Context())
 	}
 
+	tenant := cautils.NewLocalConfigFromCache()
 	configObj := tenant.GetConfigObj()
 	for _, key := range deleteConfig.Keys {
 		normalizedKey := getNormalizedKey(key)
@@ -141,6 +151,7 @@ func (ks *Kubescape) DeleteCachedConfig(deleteConfig *metav1.DeleteConfig) error
 			configObj.AccountID = ""
 		case "clustername":
 			configObj.ClusterName = ""
+			configObj.ExplicitClusterName = false
 		case "cloudreporturl":
 			configObj.CloudReportURL = ""
 		case "cloudapiurl":

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/kubescape/go-logger"
@@ -328,7 +329,7 @@ func isScanTypeForSubmission(scanType cautils.ScanTypes) bool {
 }
 
 // setPolicyGetter set the policy getter - local file/github release/Kubescape Cloud API
-func getPolicyGetter(ctx context.Context, loadPoliciesFromFile []string, accountID string, frameworkScope bool, downloadReleasedPolicy *getter.DownloadReleasedPolicy, airGapped bool) (getter.IPolicyGetter, error) {
+func getPolicyGetter(ctx context.Context, loadPoliciesFromFile []string, accountID string, frameworkScope bool, downloadReleasedPolicy *getter.DownloadReleasedPolicy, airGapped bool, policyIdentifiers []cautils.PolicyIdentifier) (getter.IPolicyGetter, error) {
 	if len(loadPoliciesFromFile) > 0 {
 		return getter.NewLoadPolicy(loadPoliciesFromFile), nil
 	}
@@ -348,7 +349,7 @@ func getPolicyGetter(ctx context.Context, loadPoliciesFromFile []string, account
 	if downloadReleasedPolicy == nil {
 		downloadReleasedPolicy = getter.NewDownloadReleasedPolicy()
 	}
-	return getDownloadReleasedPolicy(ctx, downloadReleasedPolicy)
+	return getDownloadReleasedPolicy(ctx, downloadReleasedPolicy, policyIdentifiers)
 
 }
 
@@ -404,7 +405,7 @@ func getConfigInputsGetterForTarget(ctx context.Context, ControlsInputs string, 
 	if downloadReleasedPolicy == nil {
 		downloadReleasedPolicy = getter.NewDownloadReleasedPolicy()
 	}
-	if fallback, err := downloadReleasedPolicy.SetRegoObjectsWithFallback(); err != nil {
+	if fallback, err := downloadReleasedPolicy.SetRegoObjectsWithFallbackContext(ctx); err != nil {
 		// pinned version: hard error, surface it instead of silently degrading
 		return nil, false, err
 	} else if fallback { // if failed to pull config inputs, fallback to cache
@@ -414,15 +415,50 @@ func getConfigInputsGetterForTarget(ctx context.Context, ControlsInputs string, 
 	return downloadReleasedPolicy, false, nil
 }
 
-func getDownloadReleasedPolicy(ctx context.Context, downloadReleasedPolicy *getter.DownloadReleasedPolicy) (getter.IPolicyGetter, error) {
-	if fallback, err := downloadReleasedPolicy.SetRegoObjectsWithFallback(); err != nil {
+// releasedPolicyStoreFor returns the store a scan reads the released policies
+// from. A store the caller kept for a series of scans is used when it reads the
+// release this scan asks for, so the series downloads the release once; the
+// store is safe for scans to share. Without one, or for another release, the
+// scan makes a store of its own as it always did, and nothing is kept between
+// scans.
+func releasedPolicyStoreFor(scanInfo *cautils.ScanInfo) *getter.DownloadReleasedPolicy {
+	own := getter.NewDownloadReleasedPolicyWithVersion(scanInfo.ControlsVersion)
+	if shared := scanInfo.ReleasedPolicyStore; shared != nil && shared.CacheSource() == own.CacheSource() {
+		return shared
+	}
+	return own
+}
+
+func getDownloadReleasedPolicy(ctx context.Context, downloadReleasedPolicy *getter.DownloadReleasedPolicy, policyIdentifiers []cautils.PolicyIdentifier) (getter.IPolicyGetter, error) {
+	if fallback, err := downloadReleasedPolicy.SetRegoObjectsWithFallbackContext(ctx); err != nil {
 		// pinned version: hard error, do not silently serve cached policies
 		return nil, err
 	} else if fallback { // if failed to pull policy, fallback to cache
 		logger.L().Ctx(ctx).Warning("failed to get policies from github release, loading policies from cache")
-		return getter.NewLoadPolicy(getDefaultFrameworksPaths()), nil
+		return getter.NewLoadPolicy(cachedFrameworksPaths(policyIdentifiers)), nil
 	}
 	return downloadReleasedPolicy, nil
+}
+
+// cachedFrameworksPaths returns the NativeFrameworks cache files plus the file
+// each requested framework is cached under by a scan (getter.PolicyCachePath),
+// so the default scan's workloadscan or clusterscan, or any framework scanned
+// before, can still be served from the cache. Without requested frameworks it
+// is just the NativeFrameworks, which also decide what a scan of all
+// frameworks evaluates.
+func cachedFrameworksPaths(policyIdentifiers []cautils.PolicyIdentifier) []string {
+	paths := getDefaultFrameworksPaths()
+	for _, policy := range policyIdentifiers {
+		if policy.Kind != apisv1.KindFramework {
+			continue
+		}
+		path, err := getter.PolicyCachePath(policy.Identifier)
+		if err != nil || slices.Contains(paths, path) {
+			continue
+		}
+		paths = append(paths, path)
+	}
+	return paths
 }
 
 func getDefaultFrameworksPaths() []string {
@@ -479,7 +515,7 @@ func getAttackTracksGetter(ctx context.Context, attackTracks, accountID string, 
 		downloadReleasedPolicy = getter.NewDownloadReleasedPolicy()
 	}
 
-	if fallback, err := downloadReleasedPolicy.SetRegoObjectsWithFallback(); err != nil {
+	if fallback, err := downloadReleasedPolicy.SetRegoObjectsWithFallbackContext(ctx); err != nil {
 		// pinned version: hard error, do not silently serve cached attack tracks
 		return nil, err
 	} else if fallback { // if failed to pull attack tracks, fallback to cache
@@ -495,7 +531,10 @@ func GetUIPrinter(ctx context.Context, scanInfo *cautils.ScanInfo, clusterName s
 	if helpers.ToLevel(logger.L().GetLevel()) >= helpers.WarningLevel || (scanInfo.Format != "" && scanInfo.Output == "") {
 		p = &printerv2.SilentPrinter{}
 	} else {
-		p = printerv2.NewPrettyPrinter(scanInfo.VerboseMode, scanInfo.FormatVersion, scanInfo.PrintAttackTree, cautils.ViewTypes(scanInfo.View), scanInfo.ScanType, scanInfo.InputPatterns, clusterName, scanInfo.ShowEvidence, scanInfo.ShowSecrets)
+		prettyPrinter := printerv2.NewPrettyPrinter(scanInfo.VerboseMode, scanInfo.FormatVersion, scanInfo.PrintAttackTree, cautils.ViewTypes(scanInfo.View), scanInfo.ScanType, scanInfo.InputPatterns, clusterName, scanInfo.ShowEvidence, scanInfo.ShowSecrets)
+		prettyPrinter.SetAnonymized(scanInfo.Hide || scanInfo.EncryptionEnabled)
+		prettyPrinter.SetKubeconfig(scanInfo.GetKubeconfigPath())
+		p = prettyPrinter
 		if err := p.SetWriter(ctx, os.Stdout.Name()); err != nil {
 			logger.L().Ctx(ctx).Warning("failed to configure terminal output", helpers.Error(err))
 			return &printerv2.SilentPrinter{}

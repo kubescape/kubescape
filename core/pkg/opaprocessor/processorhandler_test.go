@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"reflect"
 	"runtime"
 	"sync"
@@ -28,6 +27,7 @@ import (
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/kubescape/opa-utils/resources"
 	"github.com/open-policy-agent/opa/v1/ast"
+	"github.com/open-policy-agent/opa/v1/rego"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -49,61 +49,33 @@ var (
 	resourcesMock2 []byte
 )
 
-func unzipAllResourcesTestDataAndSetVar(zipFilePath, destFilePath string) error {
+func unzipAllResourcesTestDataAndSetVar(zipFilePath string) error {
 	archive, err := zip.OpenReader(zipFilePath)
 	if err != nil {
 		return err
 	}
 	defer archive.Close()
 
-	os.RemoveAll(destFilePath)
-
 	if len(archive.File) == 0 {
 		return fmt.Errorf("archive contains no files")
 	}
 
-	f := archive.File[0]
-
-	fileInArchive, err := f.Open()
+	fileInArchive, err := archive.File[0].Open()
 	if err != nil {
 		return err
 	}
+	defer fileInArchive.Close()
 
-	dstFile, err := os.OpenFile(
-		destFilePath,
-		os.O_WRONLY|os.O_CREATE|os.O_TRUNC,
-		f.Mode(),
-	)
-	if err != nil {
-		fileInArchive.Close()
-		return err
-	}
-	defer dstFile.Close()
 	const maxUncompressedTestDataSize = 500 * 1024 * 1024 // 500 MB
-
-	limitedReader := io.LimitReader(fileInArchive, maxUncompressedTestDataSize+1)
-
-	written, err := io.Copy(dstFile, limitedReader)
+	data, err := io.ReadAll(io.LimitReader(fileInArchive, maxUncompressedTestDataSize+1))
 	if err != nil {
 		return err
 	}
-
-	if written > maxUncompressedTestDataSize {
+	if len(data) > maxUncompressedTestDataSize {
 		return fmt.Errorf("test archive exceeds maximum allowed size")
 	}
-	fileInArchive.Close()
 
-	file, err := os.Open(destFilePath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	allResourcesMockData, err = io.ReadAll(file)
-	if err != nil {
-		return err
-	}
-
+	allResourcesMockData = data
 	return nil
 }
 
@@ -249,7 +221,7 @@ func BenchmarkProcess(b *testing.B) {
 	b.SetParallelism(1)
 
 	// since all resources JSON is a large file, we need to unzip it and set the variable before running the benchmark
-	unzipAllResourcesTestDataAndSetVar("testdata/allResourcesMock.json.zip", "testdata/allResourcesMock.json")
+	require.NoError(b, unzipAllResourcesTestDataAndSetVar("testdata/allResourcesMock.json.zip"))
 
 	maxGoRoutinesArr := []int{1, 4, 8, 16}
 	for _, maxGoRoutines := range maxGoRoutinesArr {
@@ -536,7 +508,7 @@ func TestProcessRule(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		// since all resources JSON is a large file, we need to unzip it and set the variable before running the benchmark
-		unzipAllResourcesTestDataAndSetVar("testdata/allResourcesMock.json.zip", "testdata/allResourcesMock.json")
+		require.NoError(t, unzipAllResourcesTestDataAndSetVar("testdata/allResourcesMock.json.zip"))
 		opap := NewOPAProcessorMock(tc.opaSessionObjMock, tc.resourcesMock)
 		resources, err := opap.processRule(context.Background(), &tc.rule, nil, evaluationScope{}, &reporthandling.Control{})
 		assert.NoError(t, err)
@@ -780,6 +752,46 @@ func TestRunOPAOnSingleRuleDispatch(t *testing.T) {
 		assert.Contains(t, err.Error(), "not supported")
 		assert.Contains(t, err.Error(), "mystery-rule")
 	})
+}
+
+func TestControlRegoRejectsRestrictedBuiltins(t *testing.T) {
+	// These assignments are valid in both Rego versions, so an unrestricted
+	// v0 fallback would incorrectly accept a rule rejected by the v1 compiler.
+	for name, call := range map[string]string{
+		"http.send":          "http.send(input)",
+		"net.lookup_ip_addr": "net.lookup_ip_addr(input)",
+		"net.cidr_contains":  "net.cidr_contains(input, input)",
+		"opa.runtime":        "opa.runtime()",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := compileWithRuleDependencies(t.Context(), "control", "package armo_builtins\nresult := "+call, false)
+			require.ErrorContains(t, err, "undefined function "+name)
+		})
+	}
+}
+
+func TestControlRegoEvaluationCapabilities(t *testing.T) {
+	opap := &OPAProcessor{compiledModules: make(map[string]compiledRule)}
+	// A legacy rule importing a future keyword needs v0-specific capabilities.
+	source := `package armo_builtins
+import future.keywords.in
+allowed { "pod" in ["pod"] }`
+	query, err := opap.getPreparedQuery(t.Context(), "legacy", source, resources.RegoDependenciesData{})
+	require.NoError(t, err)
+	var capabilities *ast.Capabilities
+	results, err := query.Eval(t.Context(), func(ctx *rego.EvalContext) {
+		capabilities = ctx.Capabilities()
+	})
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Equal(t, map[string]any{"allowed": true}, results[0].Expressions[0].Value)
+	require.NotNil(t, capabilities)
+	for _, name := range []string{"http.send", "net.lookup_ip_addr", "net.cidr_contains", "opa.runtime"} {
+		assert.False(t, capabilities.ContainsBuiltin(name), name)
+	}
+	for _, name := range []string{"cosign.verify", "cosign.verify_keyless", "cosign.has_signature", "image.parse_normalized_name"} {
+		assert.True(t, capabilities.ContainsBuiltin(name), name)
+	}
 }
 
 // TestGetCompiledRule_RegoV0Fallback locks in backward compatibility for

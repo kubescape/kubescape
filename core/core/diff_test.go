@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -288,6 +289,17 @@ func TestDiffOutputPath(t *testing.T) {
 // TestDiffOutputPath_DirectoryThroughSymlinkParent: "link/../" must resolve on
 // the filesystem, through the symlink, not be cleaned lexically to the
 // directory that holds the link.
+func TestDiffOutputPath_ExistingDirectoryWithoutTrailingSlash(t *testing.T) {
+	dir := t.TempDir()
+	got, explicit := diffOutputPath("json", dir)
+	require.True(t, explicit)
+	assert.Equal(t, filepath.Join(dir, "diff.json"), got)
+
+	gotYaml, explicitYaml := diffOutputPath("summary-yaml", dir)
+	require.True(t, explicitYaml)
+	assert.Equal(t, filepath.Join(dir, "diff.yaml"), gotYaml)
+}
+
 func TestDiffOutputPath_DirectoryThroughSymlinkParent(t *testing.T) {
 	root := t.TempDir()
 	storage := filepath.Join(root, "storage")
@@ -452,10 +464,66 @@ func TestDiff_ImageReportsCompareVulnerabilities(t *testing.T) {
 		assert.Equal(t, 1, count)
 	})
 
+	t.Run("writes markdown for a pull request comment", func(t *testing.T) {
+		output := filepath.Join(t.TempDir(), "diff.md")
+		count, err := ks.Diff(&metav1.DiffInfo{BaseFile: base, HeadFile: head, Format: "markdown", Output: output, SeverityThreshold: "high"})
+		require.NoError(t, err)
+		assert.Equal(t, 1, count)
+		content, err := os.ReadFile(output)
+		require.NoError(t, err)
+		assert.Contains(t, string(content), "| High | CVE-NEW-HIGH | curl | 1.0 | apk | 2.0 |")
+		assert.NotContains(t, string(content), "CVE-NEW-LOW")
+	})
+
+	t.Run("writes junit with one failure per new vulnerability", func(t *testing.T) {
+		output := filepath.Join(t.TempDir(), "diff.xml")
+		count, err := ks.Diff(&metav1.DiffInfo{BaseFile: base, HeadFile: head, Format: "junit", Output: output})
+		require.NoError(t, err)
+		assert.Equal(t, 2, count)
+		content, err := os.ReadFile(output)
+		require.NoError(t, err)
+		assert.Contains(t, string(content), `tests="2" failures="2"`)
+		assert.Contains(t, string(content), `name="CVE-NEW-HIGH (curl 1.0) [apk]"`)
+	})
+
+	t.Run("writes sarif for code scanning", func(t *testing.T) {
+		output := filepath.Join(t.TempDir(), "diff.sarif")
+		count, err := ks.Diff(&metav1.DiffInfo{BaseFile: base, HeadFile: head, Format: "sarif", Output: output, SeverityThreshold: "high"})
+		require.NoError(t, err)
+		assert.Equal(t, 1, count)
+		content, err := os.ReadFile(output)
+		require.NoError(t, err)
+		assert.Contains(t, string(content), `"ruleId": "CVE-NEW-HIGH"`)
+		assert.NotContains(t, string(content), "CVE-NEW-LOW")
+	})
+
+	t.Run("writes a summary that matches the exit count", func(t *testing.T) {
+		output := filepath.Join(t.TempDir(), "summary.json")
+		count, err := ks.Diff(&metav1.DiffInfo{BaseFile: base, HeadFile: head, Format: "summary-json", Output: output, SeverityThreshold: "high"})
+		require.NoError(t, err)
+		assert.Equal(t, 1, count)
+		content, err := os.ReadFile(output)
+		require.NoError(t, err)
+		var summary diff.VulnerabilitySummary
+		require.NoError(t, json.Unmarshal(content, &summary))
+		assert.Equal(t, count, summary.Regressions)
+		assert.Equal(t, 1, summary.FixableRegressions)
+		assert.Equal(t, diff.VulnerabilityBuckets{New: 1, Resolved: 1}, summary.Total)
+	})
+
+	t.Run("writes a csv summary", func(t *testing.T) {
+		output := filepath.Join(t.TempDir(), "summary.csv")
+		_, err := ks.Diff(&metav1.DiffInfo{BaseFile: base, HeadFile: head, Format: "summary-csv", Output: output})
+		require.NoError(t, err)
+		content, err := os.ReadFile(output)
+		require.NoError(t, err)
+		assert.Contains(t, string(content), "regressions,all,new,,,,2")
+	})
+
 	t.Run("rejects a format the vulnerability diff cannot write", func(t *testing.T) {
-		_, err := ks.Diff(&metav1.DiffInfo{BaseFile: base, HeadFile: head, Format: "sarif"})
+		_, err := ks.Diff(&metav1.DiffInfo{BaseFile: base, HeadFile: head, Format: "gitlab-sast"})
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), `format "sarif" is not supported for image vulnerability reports`)
+		assert.Contains(t, err.Error(), `format "gitlab-sast" is not supported for image vulnerability reports`)
 	})
 }
 
@@ -482,7 +550,7 @@ func TestDiff_UnreadableReportKeepsLoaderError(t *testing.T) {
 		require.Error(t, err)
 		assert.NotErrorIs(t, err, diff.ErrMixedReportKinds)
 		assert.Contains(t, err.Error(), "loading base report")
-		assert.Contains(t, err.Error(), "no such file or directory")
+		assert.ErrorIs(t, err, os.ErrNotExist)
 	})
 
 	t.Run("missing head file", func(t *testing.T) {
@@ -494,7 +562,7 @@ func TestDiff_UnreadableReportKeepsLoaderError(t *testing.T) {
 		require.Error(t, err)
 		assert.NotErrorIs(t, err, diff.ErrMixedReportKinds)
 		assert.Contains(t, err.Error(), "loading head report")
-		assert.Contains(t, err.Error(), "no such file or directory")
+		assert.ErrorIs(t, err, os.ErrNotExist)
 	})
 
 	t.Run("truncated base file", func(t *testing.T) {
@@ -586,6 +654,62 @@ func TestDiff_VulnerabilityDiffHonorsWriter(t *testing.T) {
 	assert.Equal(t, 2, count)
 	assert.NotEmpty(t, buf.String(), "vulnerability diff must be written to DiffInfo.Writer")
 	assert.Contains(t, buf.String(), "CVE-NEW-HIGH")
+}
+
+func TestDiff_VulnerabilityDiffDefaultFormat(t *testing.T) {
+	base := writeReport(t, imageReportBase)
+	head := writeReport(t, imageReportHead)
+
+	ks := NewKubescape(context.Background())
+	var buf bytes.Buffer
+	count, err := ks.Diff(&metav1.DiffInfo{
+		BaseFile: base,
+		HeadFile: head,
+		Writer:   &buf,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, count)
+	assert.Contains(t, buf.String(), "New vulnerabilities")
+	assert.Contains(t, buf.String(), "CVE-NEW-HIGH")
+}
+
+func TestDiff_FormatNormalization(t *testing.T) {
+	t.Run("vulnerability diff normalizes uppercase format", func(t *testing.T) {
+		base := writeReport(t, imageReportBase)
+		head := writeReport(t, imageReportHead)
+
+		ks := NewKubescape(context.Background())
+		var buf bytes.Buffer
+		count, err := ks.Diff(&metav1.DiffInfo{
+			BaseFile: base,
+			HeadFile: head,
+			Format:   "  JSON  ",
+			Writer:   &buf,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 2, count)
+		assert.Contains(t, buf.String(), `"id": "CVE-NEW-HIGH"`)
+	})
+
+	t.Run("posture diff normalizes uppercase format", func(t *testing.T) {
+		base := writeReport(t, `{"results":[],"summaryDetails":{"controls":{}}}`)
+		head := writeReport(t, `{
+			"results":[{"resourceID":"res1","controls":[{"controlID":"C-HIGH","name":"High","status":{"status":"failed"}}]}],
+			"summaryDetails":{"controls":{"C-HIGH":{"scoreFactor":7.0}}}
+		}`)
+
+		ks := NewKubescape(context.Background())
+		var buf bytes.Buffer
+		count, err := ks.Diff(&metav1.DiffInfo{
+			BaseFile: base,
+			HeadFile: head,
+			Format:   " JSON ",
+			Writer:   &buf,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, count)
+		assert.Contains(t, buf.String(), `"controlID": "C-HIGH"`)
+	})
 }
 
 func TestDiff_OutputSafety(t *testing.T) {
@@ -746,4 +870,12 @@ func TestDiff_OutputSafety(t *testing.T) {
 		require.NoError(t, readErr)
 		assert.Equal(t, imageReportHead, string(content))
 	})
+}
+
+func TestDiff_NilDiffInfoReturnsError(t *testing.T) {
+	ks := NewKubescape(context.Background())
+	failures, err := ks.Diff(nil)
+	assert.Error(t, err)
+	assert.EqualError(t, err, "uninitialized diff parameters")
+	assert.Equal(t, 0, failures)
 }

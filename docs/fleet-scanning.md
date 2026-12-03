@@ -9,7 +9,7 @@ clusters disagree on, and which clusters it could not scan and why.
 ```bash
 kubescape scan framework nsa \
   --kube-contexts prod,staging,dr \
-  --output report.json \
+  --output report.json --format json \
   --fleet-report fleet.json
 ```
 
@@ -30,12 +30,14 @@ another, and then:
 | `--reference-cluster <ctx>` | With `--fleet-report`, the context the other clusters are compared against. Must be one of `--kube-contexts`. | - |
 | `--retries <n>` | How many more times to try a cluster whose API server never answered. `0` disables retries. | `2` |
 | `--fleet-config <path>` | Read the fleet settings from a file instead. See [fleet config file](#fleet-config-file). | - |
+| `--parallel <n>` | How many contexts to scan at once. Above `1`, each context is scanned in its own Kubescape process. See [scanning in parallel](#scanning-in-parallel). | `1` |
 | `--fail-coverage-below <float>` | Also used as the coverage floor for the fleet score: a cluster scanned with less coverage is left out of it. | `0` |
 | `--scan-timeout <duration>` | Limits each scan attempt of each cluster. An attempt that runs out of time is `cancelled` and is not retried. | - |
 
 `--kube-contexts` works with `kubescape scan` (security view), `scan framework`,
-`scan control` and `scan workload`. Contexts are scanned one at a time, and one
-cluster failing never stops the others from being scanned.
+`scan control` and `scan workload`. Contexts are scanned one at a time unless
+you set `--parallel`, and one cluster failing never stops the others from being
+scanned.
 
 ## Fleet config file
 
@@ -56,7 +58,7 @@ spec:
 ```
 
 ```bash
-kubescape scan framework nsa --fleet-config fleet.yaml
+kubescape scan framework nsa --format json --fleet-config fleet.yaml
 ```
 
 Each field sets the matching flag: `contexts` is `--kube-contexts`,
@@ -165,15 +167,22 @@ jq '.clusters[] | {clusterID, status, attempts}' fleet.json
 
 [`fleet-report.schema.json`](fleet-report.schema.json) is the JSON schema for
 `fleet.json`. Use the copy from the git tag in `metadata.kubescapeVersion`, so
-it matches the release that wrote your report.
+it matches the release that wrote your report. The schema's `$id` points at
+`master`, but it is only an identifier.
 
 The schema leaves out the contents of `coverage` and of each cluster's
 `report`. That `report` is close to the context's own JSON report but not the
 same. For example, it has no `resources` and its controls have no `severity`.
 
-New fields can be added at any time, so ignore the ones you do not recognise.
-Removing or renaming a field, adding a status or exclusion reason, or changing
-what a value means is treated as a breaking change.
+The report format may still change while fleet scanning is in alpha. New fields
+can be added at any time, so ignore the ones you do not recognise. New cluster
+`status` values can also appear, so treat a status you do not recognise as a
+cluster that was not scanned. A new exclusion `reason` still means the cluster
+was left out of the fleet score, and its `status` in `clusters` says whether it
+was scanned. A control status you do not recognise, in `controlMatrix` or in
+`divergence.controls[].referenceStatus`, counts as `notEvaluated`. Removing or
+renaming a field, or changing what a value means, will be called out in the
+release notes.
 
 ## Exit code
 
@@ -193,8 +202,9 @@ clusters that were scanned.
 
 ## Performance
 
-Clusters are scanned one after another, so a fleet scan takes about as long as
-its clusters' scans added together.
+By default clusters are scanned one after another, so a fleet scan takes about
+as long as its clusters' scans added together. See
+[scanning in parallel](#scanning-in-parallel) to scan several at once.
 
 Memory depends on whether a fleet report is written. Without `--fleet-report`,
 each cluster's results are released once its own report is written, so memory
@@ -224,3 +234,47 @@ To reproduce them, from `cmd/scan`:
 go test -c -o scan.test .
 /usr/bin/time -v ./scan.test -test.run '^$' -test.bench 'BenchmarkFleetScan/report=true/clusters=10$' -test.benchtime 1x
 ```
+
+### Scanning in parallel
+
+`--parallel <n>` scans up to `n` contexts at the same time:
+
+```bash
+kubescape scan framework nsa \
+  --kube-contexts prod,staging,dr \
+  --output report.json --format json \
+  --fleet-report fleet.json \
+  --parallel 3
+```
+
+One Kubescape process can only talk to one cluster at a time, so above `1` each
+context is scanned by its own Kubescape process, started from the same command.
+The reports, the fleet report, the summary and the exit code are the same as
+with `--parallel 1`.
+
+It helps most when the clusters are slow to answer, for example across a
+network. Measured against 10 fake clusters with 200 pods each and 200 ms added
+to every API request:
+
+| `--parallel` | Time   |
+|--------------|--------|
+| 1            | 76.5 s |
+| 4            | 23.8 s |
+| 10           | 8.7 s  |
+
+Without the added latency the same 10 clusters took about 7 seconds one at a
+time and about 5.5 seconds with `--parallel 10`, since a fake cluster on the
+same machine answers at once and the scan is then limited by CPU.
+
+Things to keep in mind:
+
+- each process uses about as much memory as scanning its cluster on its own,
+  so `--parallel n` adds up to `n` of those on top of the main process; in the
+  200 pod test above each one peaked at about 200 MiB, and larger clusters
+  need more
+- each process loads the policies on its own
+- each process's log goes to a temporary file that is deleted when the run
+  ends, but a failed cluster's error is still shown at the end of the run
+- Ctrl-C stops every process, and the clusters not finished are `cancelled`
+- `--parallel` is set on the command line only; the fleet config file has no
+  field for it

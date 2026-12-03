@@ -39,10 +39,55 @@ var (
 )
 
 func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
+	if fixInfo == nil {
+		return errors.New("uninitialized fix parameters")
+	}
+	if strings.TrimSpace(fixInfo.ReportFile) == "" {
+		return errors.New("report output file is required")
+	}
+	if err := fixInfo.ValidateOutputDir(); err != nil {
+		return err
+	}
+	if err := fixInfo.ValidateKustomizeDir(); err != nil {
+		return err
+	}
+	if err := fixInfo.ValidateBasePath(); err != nil {
+		return err
+	}
+	if err := fixInfo.ValidatePostRendererDir(); err != nil {
+		return err
+	}
+	if err := fixInfo.ValidateContainerProfilePath(); err != nil {
+		return err
+	}
+	// Before anything is read: a patch or a verification combined with another
+	// output mode must fail, not quietly do one of the two.
+	if err := fixInfo.ValidateOutputPatch(); err != nil {
+		return err
+	}
+	if err := fixInfo.ValidateVerify(); err != nil {
+		return err
+	}
+	if err := fixInfo.ValidateControlSelection(); err != nil {
+		return err
+	}
+
+	fixInfo.ReportFile = strings.TrimSpace(fixInfo.ReportFile)
+	fixInfo.OutputDir = strings.TrimSpace(fixInfo.OutputDir)
+	fixInfo.OutputPatch = strings.TrimSpace(fixInfo.OutputPatch)
+	fixInfo.KustomizeDir = strings.TrimSpace(fixInfo.KustomizeDir)
+	fixInfo.PostRendererDir = strings.TrimSpace(fixInfo.PostRendererDir)
+	fixInfo.BasePath = strings.TrimSpace(fixInfo.BasePath)
+	fixInfo.ContainerProfilePath = strings.TrimSpace(fixInfo.ContainerProfilePath)
+	fixInfo.ControlsConfig = strings.TrimSpace(fixInfo.ControlsConfig)
+
 	logger.L().Info("Reading report file...")
 	handler, err := fixhandler.NewFixHandler(fixInfo)
 	if err != nil {
 		return err
+	}
+	if fixInfo.Verify && handler.IsClusterReport() {
+		return errors.New("--verify rescans manifest files, and a cluster scan has none; fix the manifests that created the resources and scan them again")
 	}
 
 	resourcesToFix := handler.PrepareResourcesToFix(ks.Context())
@@ -53,12 +98,33 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 		// Without this a report whose resources were all skipped reads as a
 		// clean bill of health rather than a set of findings nothing handled.
 		handler.PrintUnfixedControls(fixhandler.PhasePlanned)
+		skipVerification(fixInfo)
 		return nil
+	}
+
+	// A verification that could not run as the original scan did must say so
+	// before anything is written, not after: before the manifests are changed,
+	// and before the Kustomize output below. Without a fix to apply there is
+	// nothing to verify, so nothing is refused.
+	if fixInfo.Verify && len(resourcesToFix) > 0 {
+		if _, _, err := verificationConfig(handler.RecordedControlsInputs(), fixInfo.ControlsConfig); err != nil {
+			return err
+		}
 	}
 
 	// Helm guidance is print-only — applied to none of the apply/confirm
 	// path below, since we do not auto-edit chart templates or values.yaml.
 	handler.PrintHelmSuggestions(helmSuggestions)
+
+	// A report can hold both manifests and Helm resources, so the Kustomize
+	// output below can be written before writePatch runs. Refuse an unusable
+	// patch destination first, so nothing is written when the export is going
+	// to fail. writePatch checks it again; it does not rely on this.
+	if fixInfo.OutputPatch != "" && len(resourcesToFix) > 0 && !handler.IsClusterReport() {
+		if err := handler.CheckPatchDestination(fixInfo.OutputPatch, resourcesToFix, fixInfo.NoConfirm); err != nil {
+			return err
+		}
+	}
 
 	// Emit Kustomize JSON 6902 patches when --output-kustomize is given.
 	// This is a machine-applicable companion to PrintHelmSuggestions: the
@@ -159,6 +225,7 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 		logger.L().Info(noResourcesToFix)
 		// Even with nothing to auto-fix, surface controls that still need manual remediation.
 		handler.PrintUnfixedControls(fixhandler.PhasePlanned)
+		skipVerification(fixInfo)
 		return nil
 	}
 
@@ -181,6 +248,9 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 	// confirmation prompt, which exists to guard in-place edits that this path
 	// never makes.
 	if handler.IsClusterReport() {
+		if fixInfo.OutputPatch != "" {
+			return errors.New("--output-patch exports changes to manifest files, and a cluster scan has none; use --output-dir to write one patched manifest per resource")
+		}
 		if fixInfo.Interactive {
 			handler.PrintExpectedChanges(resourcesToFix)
 		}
@@ -195,6 +265,15 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 			handler.PrintExpectedChanges(resourcesToFix)
 		}
 		return ks.writeFixedCopies(handler, resourcesToFix, fixInfo)
+	}
+
+	// --output-patch exports the same fixes as one unified diff. It sits before
+	// the confirmation prompt for the same reason: no manifest is edited.
+	if fixInfo.OutputPatch != "" {
+		if fixInfo.Interactive {
+			handler.PrintExpectedChanges(resourcesToFix)
+		}
+		return ks.writePatch(handler, resourcesToFix, fixInfo)
 	}
 
 	if fixInfo.Interactive && !fixInfo.NoConfirm {
@@ -214,6 +293,7 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 		if len(acceptedResources) == 0 {
 			logger.L().Info(noChangesApplied)
 			handler.PrintUnfixedControls(fixhandler.PhasePlanned)
+			skipVerification(fixInfo)
 			return nil
 		}
 		resourcesToFix = acceptedResources
@@ -224,6 +304,7 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 		if !fixInfo.NoConfirm && !userConfirmed() {
 			logger.L().Info(noChangesApplied)
 			handler.PrintUnfixedControls(fixhandler.PhasePlanned)
+			skipVerification(fixInfo)
 			return nil
 		}
 	}
@@ -257,10 +338,23 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 		for _, err := range errors {
 			logger.L().Ctx(ks.Context()).Warning("failed to fix resource", helpers.Error(err))
 		}
+		if fixInfo.Verify {
+			logger.L().Info("Verification skipped: not every fix was applied.")
+		}
 		return fmt.Errorf("failed to fix some resources, check the logs for more details")
 	}
 
+	if fixInfo.Verify {
+		return ks.verifyFixes(handler, fixInfo)
+	}
 	return nil
+}
+
+// skipVerification says why --verify did nothing when no fix was applied.
+func skipVerification(fixInfo *metav1.FixInfo) {
+	if fixInfo.Verify {
+		logger.L().Info(noFixesToVerify)
+	}
 }
 
 // writeFixedCopies fixes a file-based report into --output-dir instead of in
@@ -304,6 +398,43 @@ func (ks *Kubescape) writeFixedCopies(handler *fixhandler.FixHandler, resourcesT
 		return fmt.Errorf("failed to fix some resources, check the logs for more details")
 	}
 
+	return nil
+}
+
+// writePatch exports the fixes of a file-based report to --output-patch as one
+// unified diff, leaving every manifest as it is. The destination is checked
+// before the fixes are computed and again before the write, and nothing is
+// written when no manifest would change or when any one fails to be fixed.
+func (ks *Kubescape) writePatch(handler *fixhandler.FixHandler, resourcesToFix []fixhandler.ResourceFixInfo, fixInfo *metav1.FixInfo) error {
+	if err := handler.CheckPatchDestination(fixInfo.OutputPatch, resourcesToFix, fixInfo.NoConfirm); err != nil {
+		return err
+	}
+
+	result, err := handler.BuildPatch(ks.Context(), resourcesToFix)
+	if err != nil {
+		return fmt.Errorf("no patch was written: %w", err)
+	}
+
+	// PhasePlanned, not PhaseApplied: a patch is a proposal. The manifests are
+	// unchanged, and saying "auto-fixed" would claim otherwise.
+	if result.Patch == "" {
+		logger.L().Info("No manifest would change, so no patch was written.")
+		handler.PrintUnfixedControls(fixhandler.PhasePlanned)
+		return nil
+	}
+
+	if err := handler.CheckPatchDestination(fixInfo.OutputPatch, resourcesToFix, fixInfo.NoConfirm); err != nil {
+		return err
+	}
+	if err := fixhandler.WritePatch(fixInfo.OutputPatch, result.Patch); err != nil {
+		return err
+	}
+
+	plannedControls := handler.FixedControlsCount()
+	totalFailed := plannedControls + len(handler.UnfixedControls())
+	logger.L().Info(fmt.Sprintf("Wrote a patch changing %d file(s) and %d resource(s) to %s, covering %d of %d flagged control instances. The original files were not modified.\n  Review it, then apply it from the scanned directory (the repository root inside git) with: git apply %s",
+		result.Files, result.Resources, fixInfo.OutputPatch, plannedControls, totalFailed, fixInfo.OutputPatch))
+	handler.PrintUnfixedControls(fixhandler.PhasePlanned)
 	return nil
 }
 

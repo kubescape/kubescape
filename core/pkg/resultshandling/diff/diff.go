@@ -1,7 +1,9 @@
 package diff
 
 import (
+	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 
@@ -41,6 +43,7 @@ type ControlChange struct {
 	Path               string `json:"path,omitempty"`
 	EvidenceResourceID string `json:"evidenceResourceID,omitempty"`
 	Reason             string `json:"reason,omitempty"`
+	SourcePath         string `json:"sourcePath,omitempty"`
 }
 
 // ChangeSet groups comparable regressions and explicitly separates results
@@ -74,10 +77,49 @@ func ComputeWithOptions(basePath, headPath string, options Options) (*ChangeSet,
 
 	base, err := loadReport(basePath)
 	if err != nil {
+		if errors.Is(err, ErrEncryptedReport) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("loading base report: %w", err)
 	}
 	head, err := loadReport(headPath)
 	if err != nil {
+		if errors.Is(err, ErrEncryptedReport) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("loading head report: %w", err)
+	}
+
+	return compareReports(base, head, granularity), nil
+}
+
+// ComputeFromJSON compares two scan reports that are already in memory, such as
+// the output of ResultsHandler.ToJson, without writing them to disk. The
+// reports are validated and compared exactly as ComputeWithOptions does for
+// report files.
+func ComputeFromJSON(baseJSON, headJSON []byte, options Options) (*ChangeSet, error) {
+	granularity, err := normalizeGranularity(options.Granularity)
+	if err != nil {
+		return nil, err
+	}
+	for name, data := range map[string][]byte{"base": baseJSON, "head": headJSON} {
+		if len(data) > maxReportSize {
+			return nil, fmt.Errorf("%s report: %w: exceeds the %d byte limit", name, errReportTooLarge, int64(maxReportSize))
+		}
+	}
+
+	base, err := parseReport(baseJSON)
+	if err != nil {
+		if errors.Is(err, ErrEncryptedReport) {
+			return nil, fmt.Errorf("cannot diff encrypted base report: decrypt first with 'kubescape decrypt': %w", ErrEncryptedReport)
+		}
+		return nil, fmt.Errorf("loading base report: %w", err)
+	}
+	head, err := parseReport(headJSON)
+	if err != nil {
+		if errors.Is(err, ErrEncryptedReport) {
+			return nil, fmt.Errorf("cannot diff encrypted head report: decrypt first with 'kubescape decrypt': %w", ErrEncryptedReport)
+		}
 		return nil, fmt.Errorf("loading head report: %w", err)
 	}
 
@@ -107,6 +149,9 @@ func CompareReports(basePath, headPath string, options Options) (ReportKind, *Ch
 	}
 
 	if baseKind == VulnerabilityReport || headKind == VulnerabilityReport {
+		if err := validateVulnerabilityGranularity(options.Granularity); err != nil {
+			return VulnerabilityReport, nil, nil, err
+		}
 		cs, err := ComputeVulnerabilities(basePath, headPath)
 		if err != nil {
 			return VulnerabilityReport, nil, nil, err
@@ -119,6 +164,45 @@ func CompareReports(basePath, headPath string, options Options) (ReportKind, *Ch
 		return PostureReport, nil, nil, err
 	}
 	return PostureReport, cs, nil, nil
+}
+
+// CompareReportsFromJSON compares reports already read by the caller. This is
+// useful when file access must be anchored to a directory descriptor: the
+// comparison consumes the exact bytes that were safely opened, without
+// resolving and reopening their paths.
+func CompareReportsFromJSON(baseJSON, headJSON []byte, options Options) (ReportKind, *ChangeSet, *VulnerabilityChangeSet, error) {
+	baseKind, headKind := ReportKindOfJSON(baseJSON), ReportKindOfJSON(headJSON)
+	if baseKind != UnreadableReport && headKind != UnreadableReport && baseKind != headKind {
+		return UnreadableReport, nil, nil, ErrMixedReportKinds
+	}
+
+	if baseKind == VulnerabilityReport || headKind == VulnerabilityReport {
+		if err := validateVulnerabilityGranularity(options.Granularity); err != nil {
+			return VulnerabilityReport, nil, nil, err
+		}
+		cs, err := ComputeVulnerabilitiesFromJSON(baseJSON, headJSON)
+		if err != nil {
+			return VulnerabilityReport, nil, nil, err
+		}
+		return VulnerabilityReport, nil, cs, nil
+	}
+
+	cs, err := ComputeFromJSON(baseJSON, headJSON, options)
+	if err != nil {
+		return PostureReport, nil, nil, err
+	}
+	return PostureReport, cs, nil, nil
+}
+
+func validateVulnerabilityGranularity(value Granularity) error {
+	granularity, err := normalizeGranularity(value)
+	if err != nil {
+		return err
+	}
+	if granularity == GranularityControl {
+		return fmt.Errorf("granularity %q applies only to posture reports: image vulnerability reports are compared by vulnerability, package and package type", granularity)
+	}
+	return nil
 }
 
 func normalizeGranularity(value Granularity) (Granularity, error) {
@@ -143,7 +227,8 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 
 	if reasons := incompatibleScopeReasons(base, head); len(reasons) > 0 {
 		cs.Warnings = append(cs.Warnings, reasons...)
-		markAllFailuresIncomparable(cs, base, head, granularity, reasons[0])
+		markAllFailuresIncomparable(cs, baseMap, headMap, baseSeverity, headSeverity, granularity, reasons[0])
+		populateSourcePaths(cs, base, head)
 		sortChangeSet(cs)
 		return cs
 	}
@@ -165,8 +250,75 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 		}
 	}
 
+	populateSourcePaths(cs, base, head)
 	sortChangeSet(cs)
 	return cs
+}
+
+func populateSourcePaths(cs *ChangeSet, base, head *scanReport) {
+	basePaths := buildSourcePathMap(base)
+	headPaths := buildSourcePathMap(head)
+	if len(basePaths) == 0 && len(headPaths) == 0 {
+		return
+	}
+	assign := func(changes []ControlChange, preferBase bool) {
+		for i := range changes {
+			id := changes[i].ResourceID
+			if preferBase {
+				if p, ok := basePaths[id]; ok {
+					changes[i].SourcePath = p
+					continue
+				}
+				if p, ok := headPaths[id]; ok {
+					changes[i].SourcePath = p
+				}
+			} else {
+				if p, ok := headPaths[id]; ok {
+					changes[i].SourcePath = p
+					continue
+				}
+				if p, ok := basePaths[id]; ok {
+					changes[i].SourcePath = p
+				}
+			}
+		}
+	}
+	assign(cs.New, false)
+	assign(cs.Unchanged, false)
+	assign(cs.Incomparable, false)
+	assign(cs.Resolved, true)
+}
+
+func buildSourcePathMap(r *scanReport) map[string]string {
+	if r == nil || len(r.Resources) == 0 {
+		return nil
+	}
+	paths := make(map[string]string, len(r.Resources))
+	for _, res := range r.Resources {
+		if res.ResourceID == "" || res.Source == nil {
+			continue
+		}
+		if rel, ok := normalizeRepoRelativePath(res.Source.RelativePath); ok {
+			paths[res.ResourceID] = rel
+		}
+	}
+	return paths
+}
+
+func normalizeRepoRelativePath(raw string) (string, bool) {
+	// Normalize Windows separators on every platform without trimming filenames.
+	slash := strings.ReplaceAll(raw, "\\", "/")
+	cleaned := path.Clean(slash)
+	if strings.TrimSpace(cleaned) == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", false
+	}
+	// Cleaning can remove or expose a drive prefix.
+	for _, candidate := range []string{slash, cleaned} {
+		if len(candidate) >= 2 && candidate[1] == ':' && ((candidate[0] >= 'a' && candidate[0] <= 'z') || (candidate[0] >= 'A' && candidate[0] <= 'Z')) {
+			return "", false
+		}
+	}
+	return cleaned, true
 }
 
 func compareFailedPair(cs *ChangeSet, base, head *scanReport, controlKey key, baseControl, headControl controlEntry, baseSeverity, headSeverity map[string]string, granularity Granularity) {
@@ -309,29 +461,56 @@ func unionKeys(base, head map[key]controlEntry) []key {
 	return keys
 }
 
-func markAllFailuresIncomparable(cs *ChangeSet, base, head *scanReport, granularity Granularity, reason string) {
-	seen := make(map[findingFingerprint]struct{})
-	for _, side := range []struct {
-		report     *scanReport
-		baseStatus string
-		headStatus string
-	}{
-		{base, string(apis.StatusFailed), statusAbsent},
-		{head, statusAbsent, string(apis.StatusFailed)},
-	} {
-		severity := buildSeverityMap(side.report)
-		for controlKey, control := range buildMap(side.report) {
-			if control.Status.InnerStatus != string(apis.StatusFailed) {
-				continue
-			}
-			for _, finding := range findingsForControl(controlKey, control, severity[controlKey.controlID], granularity) {
-				if _, exists := seen[finding.fingerprint]; exists {
-					continue
-				}
-				seen[finding.fingerprint] = struct{}{}
-				cs.Incomparable = append(cs.Incomparable, finding.change(side.baseStatus, side.headStatus, reason))
-			}
+func markAllFailuresIncomparable(cs *ChangeSet, baseMap, headMap map[key]controlEntry, baseSeverity, headSeverity map[string]string, granularity Granularity, reason string) {
+	baseFindings := make(map[findingFingerprint]finding)
+	for controlKey, control := range baseMap {
+		if control.Status.InnerStatus != string(apis.StatusFailed) {
+			continue
 		}
+		for _, f := range findingsForControl(controlKey, control, baseSeverity[controlKey.controlID], granularity) {
+			baseFindings[f.fingerprint] = f
+		}
+	}
+
+	headFindings := make(map[findingFingerprint]finding)
+	for controlKey, control := range headMap {
+		if control.Status.InnerStatus != string(apis.StatusFailed) {
+			continue
+		}
+		for _, f := range findingsForControl(controlKey, control, headSeverity[controlKey.controlID], granularity) {
+			headFindings[f.fingerprint] = f
+		}
+	}
+
+	seen := make(map[findingFingerprint]struct{})
+	for fp, finding := range baseFindings {
+		seen[fp] = struct{}{}
+		baseStatus := string(apis.StatusFailed)
+		var headStatus string
+		if headFinding, existsInHeadFailures := headFindings[fp]; existsInHeadFailures {
+			headStatus = string(apis.StatusFailed)
+			finding = headFinding
+		} else {
+			headControl, inHead := headMap[key{resourceID: fp.resourceID, controlID: fp.controlID}]
+			headStatus = statusOf(headControl, inHead)
+		}
+		cs.Incomparable = append(cs.Incomparable, finding.change(baseStatus, headStatus, reason))
+	}
+
+	for fp, finding := range headFindings {
+		if _, exists := seen[fp]; exists {
+			continue
+		}
+		seen[fp] = struct{}{}
+		headStatus := string(apis.StatusFailed)
+		var baseStatus string
+		if _, existsInBaseFailures := baseFindings[fp]; existsInBaseFailures {
+			baseStatus = string(apis.StatusFailed)
+		} else {
+			baseControl, inBase := baseMap[key{resourceID: fp.resourceID, controlID: fp.controlID}]
+			baseStatus = statusOf(baseControl, inBase)
+		}
+		cs.Incomparable = append(cs.Incomparable, finding.change(baseStatus, headStatus, reason))
 	}
 }
 

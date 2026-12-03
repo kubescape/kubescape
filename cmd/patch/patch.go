@@ -39,7 +39,19 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 		Example: patchCmdExamples,
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if ks == nil {
+				return errors.New("uninitialized kubescape interface")
+			}
+
 			applyRegistryCredentialsFromEnv(cmd, &patchInfo)
+
+			if cmd.Flags().Changed("tag") {
+				trimmed := strings.TrimSpace(patchInfo.PatchedImageTag)
+				if trimmed == "" {
+					return errors.New("--tag cannot be empty or whitespace")
+				}
+				patchInfo.PatchedImageTag = trimmed
+			}
 
 			if f := cmd.Flags().Lookup("format"); f != nil && f.Changed && strings.TrimSpace(scanInfo.Format) == "" {
 				return fmt.Errorf("format cannot be empty, supported formats: %s", strings.Join(shared.ImageScanFormats, ", "))
@@ -49,6 +61,13 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 					return err
 				}
 				scanInfo.Format = shared.NormalizeScanFormats(scanInfo.Format)
+			}
+			if cmd.Flags().Changed("output") {
+				trimmedOutput := strings.TrimSpace(scanInfo.Output)
+				if trimmedOutput == "" {
+					return errors.New("output file path cannot be empty")
+				}
+				scanInfo.Output = trimmedOutput
 			}
 			if err := shared.ValidateImageScanInfo(&scanInfo); err != nil {
 				return err
@@ -79,7 +98,7 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 	}
 
 	patchCmd.PersistentFlags().StringVarP(&patchInfo.Image, "image", "i", "", "Application image name and tag to patch")
-	patchCmd.PersistentFlags().StringVarP(&patchInfo.PatchedImageTag, "tag", "t", "", "Tag for the patched image. Defaults to '<image-tag>-patched' ")
+	patchCmd.PersistentFlags().StringVarP(&patchInfo.PatchedImageTag, "tag", "t", "", "Tag for the patched image. Defaults to '<image-tag>-patched' for tagged images and 'patched' for digest-only images")
 	patchCmd.PersistentFlags().StringVarP(&patchInfo.BuildkitAddress, "address", "a", "", "Address of buildkitd service, defaults to the local docker daemon with fallback to "+buildkit.DefaultAddr)
 	patchCmd.PersistentFlags().DurationVar(&patchInfo.Timeout, "timeout", 5*time.Minute, "Timeout for the operation, defaults to '5m'")
 	patchCmd.PersistentFlags().BoolVar(&patchInfo.IgnoreError, "ignore-errors", false, "Ignore errors and continue patching other images. Default to false")
@@ -100,7 +119,28 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 	patchCmd.PersistentFlags().BoolVarP(&useDefaultMatchers, "use-default-matchers", "", true, "Use default matchers (true) or CPE matchers (false) for image scanning")
 	patchCmd.PersistentFlags().StringVar(&scanInfo.ListingURL, "grype-db-url", "", "Grype vulnerability database URL")
 
+	registerPatchFlagCompletions(patchCmd)
+
 	return patchCmd
+}
+
+func registerPatchFlagCompletions(cmd *cobra.Command) {
+	completions := map[string]cobra.CompletionFunc{
+		"format":             shared.CompleteCommaSeparated(shared.ImageScanFormats),
+		"severity-threshold": shared.CompleteValues(shared.SeverityLevels),
+		"output-mode": func(currentCmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			if push, err := currentCmd.Flags().GetBool("push"); err == nil && push {
+				return shared.CompleteValues([]string{"docker", "image"})(currentCmd, args, toComplete)
+			}
+			return shared.CompleteValues([]string{"docker", "image", "oci", "local"})(currentCmd, args, toComplete)
+		},
+	}
+
+	for flagName, fn := range completions {
+		if err := cmd.RegisterFlagCompletionFunc(flagName, fn); err != nil {
+			panic(err)
+		}
+	}
 }
 
 // applyRegistryCredentialsFromEnv fills the registry credentials from
@@ -130,10 +170,22 @@ func applyRegistryCredentialsFromEnv(cmd *cobra.Command, patchInfo *metav1.Patch
 
 // validateImagePatchInfo validates the image patch info for the `patch` command
 func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
+	if patchInfo == nil {
+		return errors.New("nil patch info")
+	}
 
+	patchInfo.Image = strings.TrimSpace(patchInfo.Image)
 	if patchInfo.Image == "" {
 		return errors.New("image tag is required")
 	}
+
+	// copaPatch derives its context from this value with context.WithTimeout, so a
+	// zero or negative duration would only fail after the full image scan has run.
+	if patchInfo.Timeout <= 0 {
+		return fmt.Errorf("invalid --timeout %v: must be greater than 0", patchInfo.Timeout)
+	}
+
+	patchInfo.OutputMode = strings.ToLower(strings.TrimSpace(patchInfo.OutputMode))
 
 	if patchInfo.Push {
 		if patchInfo.OutputMode != "" && patchInfo.OutputMode != "docker" && patchInfo.OutputMode != "image" {
@@ -147,6 +199,7 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 		return fmt.Errorf("invalid output mode %q, supported modes: docker, image, oci, local", patchInfo.OutputMode)
 	}
 
+	patchInfo.OutputPath = strings.TrimSpace(patchInfo.OutputPath)
 	if (patchInfo.OutputMode == "oci" || patchInfo.OutputMode == "local") && patchInfo.OutputPath == "" {
 		return fmt.Errorf("output-path is required when output-mode is %s", patchInfo.OutputMode)
 	}
@@ -177,33 +230,40 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 		patchInfo.ImageTag = taggedName.Tag()
 	}
 
+	if patchInfo.PatchedImageTag != "" {
+		trimmed := strings.TrimSpace(patchInfo.PatchedImageTag)
+		if trimmed == "" {
+			return errors.New("tag cannot be empty or whitespace")
+		}
+		patchInfo.PatchedImageTag = trimmed
+	}
+
 	// If no patched image tag is provided, default to '<image-tag>-patched'
 	if patchInfo.PatchedImageTag == "" {
-
-		taggedName, ok := named.(reference.Tagged)
-		if !ok {
-			return errors.New("unexpected error while parsing image tag")
-		}
-
-		patchInfo.ImageTag = taggedName.Tag()
-
-		if patchInfo.ImageTag == "" {
+		if taggedName, ok := named.(reference.Tagged); ok {
+			patchInfo.ImageTag = taggedName.Tag()
+			if patchInfo.ImageTag == "" {
+				logger.L().Warning("No tag provided, defaulting to 'patched'")
+				patchInfo.PatchedImageTag = "patched"
+			} else {
+				patchInfo.PatchedImageTag = fmt.Sprintf("%s-%s", patchInfo.ImageTag, "patched")
+			}
+		} else if _, ok := named.(reference.Digested); ok {
 			logger.L().Warning("No tag provided, defaulting to 'patched'")
 			patchInfo.PatchedImageTag = "patched"
 		} else {
-			patchInfo.PatchedImageTag = fmt.Sprintf("%s-%s", patchInfo.ImageTag, "patched")
+			return errors.New("unexpected error while parsing image tag")
 		}
-
 	}
 
 	// Extract the "image" name from the canonical Image URL
 	// If it's an official docker image, we store just the "image-name". Else if a docker repo then we store as "repo/image". Else complete URL
 	ref, _ := reference.ParseNormalizedNamed(patchInfo.Image)
 	imageName := named.Name()
-	if strings.Contains(imageName, "docker.io/library/") {
+	if strings.HasPrefix(imageName, "docker.io/library/") {
 		imageName = reference.Path(ref)
 		imageName = imageName[strings.LastIndex(imageName, "/")+1:]
-	} else if strings.Contains(imageName, "docker.io/") {
+	} else if strings.HasPrefix(imageName, "docker.io/") {
 		imageName = reference.Path(ref)
 	}
 	patchInfo.ImageName = imageName

@@ -37,10 +37,13 @@ func (pp *PrometheusPrinter) PrintNextSteps() {
 }
 
 func (pp *PrometheusPrinter) SetWriter(ctx context.Context, outputFile string) error {
+	if pp == nil {
+		return fmt.Errorf("failed to set writer: printer is nil")
+	}
 	outputFile, explicitOutput := printer.ResolveOutputFile(printer.PrometheusFormat, outputFile, prometheusOutputFile)
 	if explicitOutput {
 		var err error
-		pp.writer, err = printer.GetWriterNoFallback(outputFile)
+		pp.writer, err = printer.GetPrinterWriterNoFallback(outputFile)
 		return err
 	}
 	pp.writer = printer.GetWriter(ctx, outputFile)
@@ -48,6 +51,9 @@ func (pp *PrometheusPrinter) SetWriter(ctx context.Context, outputFile string) e
 }
 
 func (pp *PrometheusPrinter) Score(score float32) {
+	if pp == nil || pp.writer == nil {
+		return
+	}
 	// Handle invalid scores
 	if score > 100 {
 		score = 100
@@ -92,9 +98,20 @@ func (pp *PrometheusPrinter) generateImagePrometheusFormat(imageScanData []cauti
 
 // ActionPrint writes posture scan results and container image vulnerability metrics in Prometheus format.
 func (pp *PrometheusPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OPASessionObj, imageScanData []cautils.ImageScanData) error {
+	if pp == nil {
+		return fmt.Errorf("failed to write prometheus results: printer is nil")
+	}
+	if pp.writer == nil {
+		return fmt.Errorf("failed to write prometheus results: output writer is nil")
+	}
+	if err := printer.PrepareOutput(pp.writer); err != nil {
+		return err
+	}
 	var metrics *Metrics
 
-	if opaSessionObj != nil {
+	hasPosture := opaSessionObj != nil && (opaSessionObj.Report != nil || len(opaSessionObj.ResourcesResult) > 0)
+
+	if hasPosture {
 		var summaryDetails *reportsummary.SummaryDetails
 		if opaSessionObj.Report != nil {
 			summaryDetails = &opaSessionObj.Report.SummaryDetails
@@ -119,8 +136,8 @@ func (pp *PrometheusPrinter) ActionPrint(ctx context.Context, opaSessionObj *cau
 
 // CloseWriter closes the Prometheus output writer, returning any error from flushing or closing.
 func (p *PrometheusPrinter) CloseWriter() error {
-	if p.writer != nil && p.writer != os.Stdout {
-		return p.writer.Close()
+	if p != nil && p.writer != nil && p.writer != os.Stdout {
+		return printer.CloseOutput(p.writer)
 	}
 	return nil
 }

@@ -388,6 +388,22 @@ func TestHasOutputExt(t *testing.T) {
 	}
 }
 
+func TestCsvImageCompanionPath(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"results.csv", "results-vulnerabilities.csv"},
+		{filepath.Join("out", "report.csv"), filepath.Join("out", "report-vulnerabilities.csv")},
+		{filepath.Join("out.d", "report"), filepath.Join("out.d", "report-vulnerabilities.csv")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			assert.Equal(t, tt.want, CsvImageCompanionPath(tt.in))
+		})
+	}
+}
+
 func TestResolveOutputFile(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -507,6 +523,46 @@ func TestResolveOutputFile(t *testing.T) {
 			outputFile:   "out/link/../",
 			defaultBase:  "report",
 			wantFile:     "out/link/../report.json",
+			wantExplicit: true,
+		},
+		{
+			name:         "dot writes default base inside the current directory",
+			format:       JsonFormat,
+			outputFile:   ".",
+			defaultBase:  "report",
+			wantFile:     filepath.FromSlash("./report.json"),
+			wantExplicit: true,
+		},
+		{
+			name:         "dot-dot writes default base inside the parent directory",
+			format:       SARIFFormat,
+			outputFile:   "  ..  ",
+			defaultBase:  "report",
+			wantFile:     filepath.FromSlash("../report.sarif"),
+			wantExplicit: true,
+		},
+		{
+			name:         "path ending in a dot element writes default base inside that directory",
+			format:       JsonFormat,
+			outputFile:   "out/link/..",
+			defaultBase:  "report",
+			wantFile:     filepath.FromSlash("out/link/../report.json"),
+			wantExplicit: true,
+		},
+		{
+			name:         "dot uses the printer's default base",
+			format:       CycloneDXFormat,
+			outputFile:   ".",
+			defaultBase:  "sbom",
+			wantFile:     filepath.FromSlash("./sbom.cdx.json"),
+			wantExplicit: true,
+		},
+		{
+			name:         "names that only start with a dot are still file names",
+			format:       JsonFormat,
+			outputFile:   "out/.scan",
+			defaultBase:  "report",
+			wantFile:     "out/.scan.json",
 			wantExplicit: true,
 		},
 		{
@@ -638,6 +694,7 @@ func TestDefaultBaseNameForFormat(t *testing.T) {
 	assert.Equal(t, "sbom", DefaultBaseNameForFormat(SPDXFormat))
 	assert.Equal(t, "exceptions", DefaultBaseNameForFormat(ExceptionsFormat))
 	assert.Equal(t, "github-actions", DefaultBaseNameForFormat(GitHubActionsFormat))
+	assert.Equal(t, "gl-code-quality-report", DefaultBaseNameForFormat(GitLabCodeQualityFormat))
 	assert.Equal(t, "report", DefaultBaseNameForFormat(JsonFormat))
 	assert.Equal(t, "report", DefaultBaseNameForFormat(PrettyFormat))
 	assert.Equal(t, "report", DefaultBaseNameForFormat("unknown"))

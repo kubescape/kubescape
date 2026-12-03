@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
@@ -14,6 +15,15 @@ import (
 
 // Diff writes the diff between the two scan reports and returns the number of new or incomparable failures at or above the severity threshold; the caller decides whether to exit 1.
 func (ks *Kubescape) Diff(diffInfo *metav1.DiffInfo) (newFailures int, err error) {
+	if diffInfo == nil {
+		return 0, errors.New("uninitialized diff parameters")
+	}
+
+	diffInfo.Format = strings.ToLower(strings.TrimSpace(diffInfo.Format))
+	if diffInfo.Format == "" {
+		diffInfo.Format = printer.PrettyFormat
+	}
+
 	if outputFile, explicit := diffOutputPath(diffInfo.Format, diffInfo.Output); explicit {
 		if err := validateDiffOutputSafety(outputFile, diffInfo.BaseFile, diffInfo.HeadFile); err != nil {
 			return 0, err
@@ -28,6 +38,9 @@ func (ks *Kubescape) Diff(diffInfo *metav1.DiffInfo) (newFailures int, err error
 	}
 	if kind == diff.VulnerabilityReport {
 		return writeVulnerabilityDiff(diffInfo, vulnerabilityChangeSet)
+	}
+	if diffInfo.Format == printer.GitLabContainerScanningFormat {
+		return 0, fmt.Errorf("format %q is only supported for image vulnerability reports", diffInfo.Format)
 	}
 
 	// A normalized stdout sink writes through the descriptor the process
@@ -80,9 +93,21 @@ func (ks *Kubescape) Diff(diffInfo *metav1.DiffInfo) (newFailures int, err error
 		if err := diff.PrintGitLabSAST(w, cs, diffInfo.SeverityThreshold); err != nil {
 			return 0, fmt.Errorf("writing GitLab SAST diff: %w", err)
 		}
+	case printer.GitLabCodeQualityFormat:
+		if err := diff.PrintGitLabCodeQuality(w, cs, diffInfo.SeverityThreshold); err != nil {
+			return 0, fmt.Errorf("writing GitLab Code Quality diff: %w", err)
+		}
 	case printer.MarkdownFormat:
 		if err := diff.PrintMarkdown(w, cs, diffInfo.SeverityThreshold); err != nil {
 			return 0, fmt.Errorf("writing Markdown diff: %w", err)
+		}
+	case printer.GitHubActionsFormat:
+		if err := diff.PrintGitHubActions(w, cs, diffInfo.SeverityThreshold); err != nil {
+			return 0, fmt.Errorf("writing GitHub Actions diff: %w", err)
+		}
+	case printer.CsvFormat:
+		if err := diff.PrintCSV(w, cs, diffInfo.SeverityThreshold); err != nil {
+			return 0, fmt.Errorf("writing CSV diff: %w", err)
 		}
 	default:
 		if err := diff.PrintPretty(w, cs); err != nil {
@@ -94,17 +119,41 @@ func (ks *Kubescape) Diff(diffInfo *metav1.DiffInfo) (newFailures int, err error
 }
 
 func writeVulnerabilityDiff(diffInfo *metav1.DiffInfo, cs *diff.VulnerabilityChangeSet) (newVulnerabilities int, err error) {
-	var write func(io.Writer, *diff.VulnerabilityChangeSet) error
+	var write func(io.Writer) error
 	switch diffInfo.Format {
 	case printer.PrettyFormat:
-		write = diff.PrintVulnerabilityPretty
+		write = func(w io.Writer) error { return diff.PrintVulnerabilityPretty(w, cs) }
 	case printer.JsonFormat:
-		write = diff.PrintVulnerabilityJSON
+		write = func(w io.Writer) error { return diff.PrintVulnerabilityJSON(w, cs) }
 	case printer.YamlFormat:
-		write = diff.PrintVulnerabilityYAML
+		write = func(w io.Writer) error { return diff.PrintVulnerabilityYAML(w, cs) }
+	case printer.MarkdownFormat:
+		write = func(w io.Writer) error { return diff.PrintVulnerabilityMarkdown(w, cs, diffInfo.SeverityThreshold) }
+	case printer.JunitResultFormat:
+		write = func(w io.Writer) error { return diff.PrintVulnerabilityJUnit(w, cs, diffInfo.SeverityThreshold) }
+	case printer.SARIFFormat:
+		write = func(w io.Writer) error { return diff.PrintVulnerabilitySARIF(w, cs, diffInfo.SeverityThreshold) }
+	case diff.SummaryJSONFormat:
+		write = func(w io.Writer) error { return diff.PrintVulnerabilitySummaryJSON(w, cs, diffInfo.SeverityThreshold) }
+	case diff.SummaryYAMLFormat:
+		write = func(w io.Writer) error { return diff.PrintVulnerabilitySummaryYAML(w, cs, diffInfo.SeverityThreshold) }
+	case diff.SummaryCSVFormat:
+		write = func(w io.Writer) error { return diff.PrintVulnerabilitySummaryCSV(w, cs, diffInfo.SeverityThreshold) }
+	case printer.GitHubActionsFormat:
+		write = func(w io.Writer) error {
+			return diff.PrintVulnerabilityGitHubActions(w, cs, diffInfo.SeverityThreshold)
+		}
+	case printer.CsvFormat:
+		write = func(w io.Writer) error {
+			return diff.PrintVulnerabilityCSV(w, cs, diffInfo.SeverityThreshold)
+		}
+	case printer.GitLabContainerScanningFormat:
+		write = func(w io.Writer) error {
+			return diff.PrintVulnerabilityGitLabContainerScanning(w, cs, diffInfo.SeverityThreshold)
+		}
 	default:
-		return 0, fmt.Errorf("format %q is not supported for image vulnerability reports, supported formats: %s, %s, %s",
-			diffInfo.Format, printer.PrettyFormat, printer.JsonFormat, printer.YamlFormat)
+		return 0, fmt.Errorf("format %q is not supported for image vulnerability reports, supported formats: %s",
+			diffInfo.Format, strings.Join([]string{printer.PrettyFormat, printer.JsonFormat, printer.YamlFormat, printer.MarkdownFormat, printer.JunitResultFormat, printer.SARIFFormat, diff.SummaryJSONFormat, diff.SummaryYAMLFormat, diff.SummaryCSVFormat, printer.GitHubActionsFormat, printer.CsvFormat, printer.GitLabContainerScanningFormat}, ", "))
 	}
 
 	var w io.Writer = os.Stdout
@@ -122,7 +171,7 @@ func writeVulnerabilityDiff(diffInfo *metav1.DiffInfo, cs *diff.VulnerabilityCha
 		}()
 	}
 
-	if err := write(w, cs); err != nil {
+	if err := write(w); err != nil {
 		return 0, fmt.Errorf("writing vulnerability diff: %w", err)
 	}
 	return diff.NewVulnerabilitiesAtOrAbove(cs, diffInfo.SeverityThreshold), nil
@@ -163,12 +212,17 @@ func diffOutputPath(format, outputFile string) (string, bool) {
 	if outputFile == os.DevNull {
 		return outputFile, true
 	}
-	// A trailing separator names a directory: write a "diff" file inside it
+	// A trailing separator or existing directory names a directory: write a "diff" file inside it
 	// rather than a hidden file such as "out/.json" (or failing to open "out/").
 	// Append instead of filepath.Join, which would clean "link/../" lexically
 	// and pick a different directory than the filesystem does through a symlink.
-	if os.IsPathSeparator(outputFile[len(outputFile)-1]) {
+	if outputFile == filepath.VolumeName(outputFile) && strings.HasSuffix(outputFile, ":") {
+		// A bare Windows drive is relative to that drive's current directory.
 		outputFile += diffOutputBaseName
+	} else if os.IsPathSeparator(outputFile[len(outputFile)-1]) {
+		outputFile += diffOutputBaseName
+	} else if fi, err := os.Stat(outputFile); err == nil && fi.IsDir() {
+		outputFile += string(filepath.Separator) + diffOutputBaseName
 	}
 	if format == printer.PrettyFormat {
 		return outputFile, true

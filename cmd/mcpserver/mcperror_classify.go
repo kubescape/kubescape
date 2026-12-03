@@ -38,7 +38,8 @@ func classifyScanError(err error) ErrorCode {
 		return ErrCodeAmbiguousResource
 	case errors.Is(err, resourcehandler.ErrResourceHasParent):
 		return ErrCodeResourceHasParent
-	case errors.Is(err, resourcehandler.ErrNotWorkload):
+	case errors.Is(err, resourcehandler.ErrNotWorkload),
+		errors.Is(err, resourcehandler.ErrNoScannableResources):
 		return ErrCodeNotWorkload
 	case errors.Is(err, resourcehandler.ErrSecretScanDenied):
 		return ErrCodeSecretScanDenied
@@ -62,7 +63,9 @@ func classifyScanError(err error) ErrorCode {
 
 	case errors.Is(err, errPolicyNotReady),
 		errors.Is(err, context.DeadlineExceeded),
-		errors.Is(err, context.Canceled):
+		errors.Is(err, context.Canceled),
+		apierrors.IsTimeout(err),
+		apierrors.IsServerTimeout(err):
 		return ErrCodeTimeout
 
 	default:

@@ -29,10 +29,13 @@ func NewYamlPrinter() *YamlPrinter {
 }
 
 func (yp *YamlPrinter) SetWriter(ctx context.Context, outputFile string) error {
+	if yp == nil {
+		return fmt.Errorf("failed to set writer: printer is nil")
+	}
 	outputFile, explicitOutput := printer.ResolveOutputFile(printer.YamlFormat, outputFile, yamlOutputFile)
 	if explicitOutput {
 		var err error
-		yp.writer, err = printer.GetWriterNoFallback(outputFile)
+		yp.writer, err = printer.GetPrinterWriterNoFallback(outputFile)
 		return err
 	}
 	yp.writer = printer.GetWriter(ctx, outputFile)
@@ -51,12 +54,20 @@ func (yp *YamlPrinter) Score(score float32) {
 }
 
 func (yp *YamlPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OPASessionObj, imageScanData []cautils.ImageScanData) error {
+	if yp == nil {
+		return fmt.Errorf("failed to write yaml results: printer is nil")
+	}
+	if err := printer.PrepareOutput(yp.writer); err != nil {
+		return err
+	}
 	var err error
 
-	if opaSessionObj != nil {
+	if opaSessionObj != nil && opaSessionObj.Report != nil {
 		err = printConfigurationsScanningYaml(opaSessionObj, imageScanData, yp)
 	} else if len(imageScanData) > 0 {
 		err = printImageScanningYaml(imageScanData, yp)
+	} else if opaSessionObj != nil {
+		err = printConfigurationsScanningYaml(opaSessionObj, imageScanData, yp)
 	} else {
 		err = fmt.Errorf("no data provided")
 	}
@@ -112,6 +123,9 @@ func printConfigurationsScanningYaml(opaSessionObj *cautils.OPASessionObj, image
 	// shared session here would also change the posture payload submitted after
 	// local output has finished.
 	finalizedReport := FinalizeResults(opaSessionObj)
+	if finalizedReport == nil {
+		return fmt.Errorf("no data provided for YAML output")
+	}
 
 	if imageScanData != nil {
 		imageScanSummary := buildMachineImageScanSummary(imageScanData)
@@ -124,6 +138,10 @@ func printConfigurationsScanningYaml(opaSessionObj *cautils.OPASessionObj, image
 	// Convert to PostureReportWithSeverity to add severity field to controls,
 	// extract specified labels from workloads, and attach scan coverage gaps.
 	reportWithSeverity := ConvertToPostureReportWithSeverityLabelsAndCoverageFromCatalog(finalizedReport, opaSessionObj.LabelsToCopy, opaSessionObj.GetCatalog(), &opaSessionObj.ScanCoverage)
+	// The exception audit and the per-namespace rollup live on the session, not
+	// on the posture report, so copy them in as the JSON report does.
+	reportWithSeverity.ExceptionAudit = opaSessionObj.ExceptionAudit
+	reportWithSeverity.NamespaceSummaries = opaSessionObj.NamespaceSummaries
 
 	r, err := yaml.Marshal(reportWithSeverity)
 	if err != nil {
@@ -140,8 +158,8 @@ func (yp *YamlPrinter) PrintNextSteps() {
 
 // CloseWriter closes the YAML output writer, returning any error from flushing or closing.
 func (yp *YamlPrinter) CloseWriter() error {
-	if yp.writer != nil && yp.writer != os.Stdout {
-		return yp.writer.Close()
+	if yp != nil && yp.writer != nil && yp.writer != os.Stdout {
+		return printer.CloseOutput(yp.writer)
 	}
 	return nil
 }

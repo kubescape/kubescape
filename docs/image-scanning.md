@@ -42,6 +42,50 @@ To see the full vulnerability report, use the `-v` (verbose) flag:
 kubescape scan image "nginx" -v
 ```
 
+### CSV Export
+
+`--format csv` writes one row per vulnerability, ready for a spreadsheet or a
+ticketing import:
+
+```bash
+kubescape scan image nginx:1.27 redis:7 --format csv --output images.csv
+```
+
+The columns are `Image`, `Platform`, `Severity`, `Vulnerability`, `Package`,
+`Version`, `Fix State`, `Fixed In`, `KEV`, `EPSS Score`, `EPSS Percentile`,
+`VEX Status` and `VEX Justification`. Rows are grouped by image and ordered by
+risk within each image. `KEV` is `true` or `false`, and blank when the database
+has no metadata for the match; the EPSS columns are raw values from 0 to 1 and
+blank when there is no score.
+
+A posture scan with `--scan-images --format csv --output results.csv` keeps the
+posture report in `results.csv` and writes the image vulnerabilities to
+`results-vulnerabilities.csv` next to it. When the report goes to stdout or a
+pipe, only the posture report is written and a warning is logged.
+
+### GitHub Actions Annotations
+
+`--format github-actions` writes Critical and High vulnerabilities as `::error`
+workflow commands, so they show up as annotations on the workflow run and the
+pull request checks:
+
+```yaml
+- name: Scan image
+  run: kubescape scan image "ghcr.io/${{ github.repository }}:${{ github.sha }}" --format github-actions --severity-threshold high
+```
+
+Annotations do not fail the step on their own; `--severity-threshold`,
+`--fail-on-kev` or `--epss-threshold` sets the exit code, as described in
+[failing on exploitable vulnerabilities](#failing-on-exploitable-vulnerabilities).
+
+GitHub shows at most 10 error annotations per step, so findings are ordered by
+severity, then by CISA KEV listing, then by EPSS score, and the 10 most urgent
+are annotated. When the job sets `GITHUB_STEP_SUMMARY`, which GitHub Actions
+does by default, Kubescape also adds a per-image severity table and the full
+Critical and High list to the job summary. Vulnerabilities that VEX marks as
+`not_affected` or `fixed` are counted but not annotated. A posture scan with
+`--scan-images` rejects this format; run `kubescape scan image` as its own step.
+
 ### Exploitability: KEV and EPSS
 
 The vulnerability table in the pretty, HTML, Markdown and PDF outputs has two
@@ -85,6 +129,36 @@ If you want to ignore certain vulnerabilities based on an exceptions file, use t
 kubescape scan image "nginx" --exceptions exceptions.json
 ```
 
+The file is a JSON array of policies. Each policy waives the listed
+vulnerability IDs, or every vulnerability of the listed severities, in the
+images its targets match. Target attributes are regular expressions, and an
+empty attribute matches anything.
+
+```json
+[
+  {
+    "metadata": { "name": "openssl-awaiting-upstream-fix" },
+    "kind": "VulnerabilitiesIgnorePolicy",
+    "targets": [
+      {
+        "designatorType": "Attributes",
+        "attributes": { "registry": "docker.io", "imageName": "nginx" }
+      }
+    ],
+    "vulnerabilities": ["CVE-2024-6119"],
+    "severities": [],
+    "expirationDate": "2026-12-31"
+  }
+]
+```
+
+`expirationDate` is optional. Use it when a vulnerability is accepted only
+until a fix ships. It takes an RFC 3339 timestamp (`2026-12-31T18:00:00Z`) or a
+date (`2026-12-31`). A date keeps the policy in force until the end of that day
+in UTC. Once a policy expires, the scan warns and stops applying it, so its
+vulnerabilities are reported and counted by the failure gates again. A policy
+without `expirationDate` never expires.
+
 ### Failing on Exploitable Vulnerabilities
 
 `--severity-threshold` fails a scan by severity alone. Two further gates fail
@@ -118,6 +192,33 @@ database fails the scan instead of gating on old scores:
 ```bash
 kubescape scan image "nginx:1.17.0" --epss-threshold 0.1 --max-db-age 48h --fail-on-stale-db
 ```
+
+### Failing Only on New Vulnerabilities
+
+`--baseline` compares the scan with an earlier image report and prints which
+vulnerabilities are new, resolved or unchanged. Add `--baseline-fail-on-new` to
+fail only when the image gained vulnerabilities, so known ones in a base image
+do not block every build:
+
+```bash
+# On the main branch, save the report of the released image
+kubescape scan image "registry.example.com/app:main" --format json --output app-main.json
+
+# In a pull request, fail only on new High or Critical vulnerabilities
+kubescape scan image "registry.example.com/app:pr-42" --baseline app-main.json \
+  --baseline-fail-on-new --baseline-severity-threshold high
+```
+
+The baseline must be a report from `kubescape scan image --format json`, saved
+without `--min-severity` or `--max-severity`: a filtered baseline leaves
+vulnerabilities out, and they then show up as new. The
+comparison is the one `kubescape diff` uses: a vulnerability is matched by its
+ID, package and package type, so upgrading a package that keeps the same CVE
+is not new. A new vulnerability whose severity is unknown counts toward
+`--baseline-severity-threshold`, as it does for `--severity-threshold`. The
+drift report goes to stderr, so it never mixes with `--format json` on stdout,
+and it is written after the scan results, so a failed gate keeps the report.
+`--baseline-granularity` applies to posture scans only.
 
 ### Multi-Architecture Images
 

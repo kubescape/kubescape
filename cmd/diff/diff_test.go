@@ -3,6 +3,7 @@ package diff
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/core"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/mocks"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -46,7 +48,11 @@ func TestGetDiffCmd_FormatValidation(t *testing.T) {
 		{name: "sarif", format: "sarif", wantFormat: "sarif"},
 		{name: "junit", format: "junit", wantFormat: "junit"},
 		{name: "gitlab-sast", format: "gitlab-sast", wantFormat: "gitlab-sast"},
+		{name: "gitlab-codequality", format: "gitlab-codequality", wantFormat: "gitlab-codequality"},
+		{name: "gitlab-container-scanning", format: "gitlab-container-scanning", wantFormat: "gitlab-container-scanning"},
 		{name: "markdown", format: "markdown", wantFormat: "markdown"},
+		{name: "github-actions", format: "github-actions", wantFormat: "github-actions"},
+		{name: "csv", format: "csv", wantFormat: "csv"},
 		{name: "uppercase format is normalized", format: "JSON", wantFormat: "json"},
 		{name: "padded format is normalized", format: "  yaml  ", wantFormat: "yaml"},
 		{name: "empty format is rejected", format: "", wantError: true, expectedErr: "format cannot be empty, supported formats:"},
@@ -439,4 +445,195 @@ func TestGetDiffCmd_OutputSafety_RejectsOverwrite(t *testing.T) {
 		require.NoError(t, readErr)
 		assert.Contains(t, string(content), "C-HIGH")
 	})
+}
+
+func TestGetDiffCmd_OutputValidation(t *testing.T) {
+	tests := []struct {
+		name        string
+		outputArg   []string
+		wantError   bool
+		expectedErr string
+		wantOutput  string
+	}{
+		{
+			name:       "output not specified defaults to empty",
+			outputArg:  nil,
+			wantOutput: "",
+		},
+		{
+			name:       "valid output path is trimmed",
+			outputArg:  []string{"--output", "  out.json  "},
+			wantOutput: "out.json",
+		},
+		{
+			name:        "empty output flag is rejected",
+			outputArg:   []string{"--output", ""},
+			wantError:   true,
+			expectedErr: "output file path cannot be empty",
+		},
+		{
+			name:        "whitespace-only output flag is rejected",
+			outputArg:   []string{"-o", "   \t\n"},
+			wantError:   true,
+			expectedErr: "output file path cannot be empty",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := &stubKubescape{}
+			cmd := GetDiffCmd(stub)
+			cmd.SilenceErrors = true
+			cmd.SilenceUsage = true
+			args := []string{"base.json", "head.json"}
+			if tt.outputArg != nil {
+				args = append(args, tt.outputArg...)
+			}
+			cmd.SetArgs(args)
+
+			err := cmd.Execute()
+			if tt.wantError {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.expectedErr)
+				assert.Nil(t, stub.received, "validation must fail before invoking core")
+			} else {
+				require.NoError(t, err)
+				if assert.NotNil(t, stub.received) {
+					assert.Equal(t, tt.wantOutput, stub.received.Output)
+				}
+			}
+		})
+	}
+}
+
+func TestGetDiffCmd_FailOnNewNamesVulnerabilitiesForImageReports(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, "base.json")
+	require.NoError(t, os.WriteFile(base, []byte(`{"matches":[],"source":{"target":{"userInput":"app:1.0"}}}`), 0o600))
+
+	diffCmd := GetDiffCmd(&stubKubescape{newFailures: 2})
+	diffCmd.SilenceErrors = true
+	diffCmd.SetArgs([]string{base, filepath.Join(dir, "head.json"), "--fail-on-new", "--severity-threshold", "high"})
+
+	err := diffCmd.Execute()
+	assert.EqualError(t, err, `found 2 new vulnerability(ies) at or above severity threshold "high"`)
+
+	diffCmd = GetDiffCmd(&stubKubescape{newFailures: 1})
+	diffCmd.SilenceErrors = true
+	diffCmd.SetArgs([]string{filepath.Join(dir, "missing.json"), base, "--fail-on-new"})
+	assert.EqualError(t, diffCmd.Execute(), `found 1 new vulnerability(ies) at or above severity threshold "all"`, "an image head report is enough to name vulnerabilities")
+}
+
+func TestGetDiffCmd_RejectsEncryptedReports(t *testing.T) {
+	tempDir := t.TempDir()
+	validContent := `{"results":[],"summaryDetails":{"controls":{}}}`
+	encContent := `{
+		"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+		"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+		"metadata": {
+			"encryptionMetadata": {
+				"version": "v1",
+				"dekAlgorithm": "AES256_GCM",
+				"kekAlgorithm": "ARGON2ID_AES256_GCM",
+				"encryptedDEK": "ENC[ARGON2ID_AES256_GCM,salt,nonce,ciphertext]"
+			}
+		}
+	}`
+
+	validPath := filepath.Join(tempDir, "valid.json")
+	encPath := filepath.Join(tempDir, "enc.json")
+	require.NoError(t, os.WriteFile(validPath, []byte(validContent), 0o600))
+	require.NoError(t, os.WriteFile(encPath, []byte(encContent), 0o600))
+
+	ks := core.NewKubescape(context.Background())
+
+	t.Run("encrypted base report is rejected", func(t *testing.T) {
+		cmd := GetDiffCmd(ks)
+		cmd.SilenceErrors = true
+		cmd.SilenceUsage = true
+		cmd.SetArgs([]string{encPath, validPath})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot diff encrypted report")
+		assert.Contains(t, err.Error(), "decrypt first with 'kubescape decrypt'")
+	})
+
+	t.Run("encrypted head report is rejected", func(t *testing.T) {
+		cmd := GetDiffCmd(ks)
+		cmd.SilenceErrors = true
+		cmd.SilenceUsage = true
+		cmd.SetArgs([]string{validPath, encPath})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot diff encrypted report")
+		assert.Contains(t, err.Error(), "decrypt first with 'kubescape decrypt'")
+	})
+}
+
+func TestGetDiffCmd_FlagCompletions(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		expected []string
+		excluded []string
+	}{
+		{
+			name:     "format lists diff formats and excludes scan-only html",
+			args:     []string{"__complete", "diff", "--format", ""},
+			expected: []string{"pretty-printer", "summary-json", "summary-yaml", "summary-csv", "json", "yaml", "sarif", "junit", "gitlab-sast", "markdown", "github-actions", "gitlab-codequality", "csv", "gitlab-container-scanning"},
+			excluded: []string{"html", "pdf"},
+		},
+		{
+			name:     "format prefix s matches summary and sarif",
+			args:     []string{"__complete", "diff", "--format", "s"},
+			expected: []string{"summary-json", "summary-yaml", "summary-csv", "sarif"},
+			excluded: []string{"json", "markdown"},
+		},
+		{
+			name:     "severity-threshold lists severities",
+			args:     []string{"__complete", "diff", "--severity-threshold", ""},
+			expected: []string{"low", "medium", "high", "critical"},
+		},
+		{
+			name:     "severity-threshold preserves uppercase prefix",
+			args:     []string{"__complete", "diff", "--severity-threshold", "H"},
+			expected: []string{"High"},
+			excluded: []string{"low", "medium", "critical"},
+		},
+		{
+			name:     "granularity lists evidence and control",
+			args:     []string{"__complete", "diff", "--granularity", ""},
+			expected: []string{"evidence", "control"},
+		},
+		{
+			name:     "granularity prefix c matches control",
+			args:     []string{"__complete", "diff", "--granularity", "c"},
+			expected: []string{"control"},
+			excluded: []string{"evidence"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := &cobra.Command{Use: "kubescape"}
+			root.AddCommand(GetDiffCmd(nil))
+
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(io.Discard)
+			root.SetArgs(tt.args)
+
+			require.NoError(t, root.Execute())
+			lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+
+			for _, want := range tt.expected {
+				assert.Contains(t, lines, want)
+			}
+			for _, unwanted := range tt.excluded {
+				assert.NotContains(t, lines, unwanted)
+			}
+		})
+	}
 }

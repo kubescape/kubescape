@@ -6,11 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
@@ -328,8 +333,10 @@ func TestDownload_CreatesOutputDirectoryWithRestrictivePermissions(t *testing.T)
 
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	mode := info.Mode().Perm()
-	assert.Zerof(t, mode&0o077, "directory %s has mode %o, more permissive than 0700", path, mode)
+	if runtime.GOOS != "windows" {
+		mode := info.Mode().Perm()
+		assert.Zerof(t, mode&0o077, "directory %s has mode %o, more permissive than 0700", path, mode)
+	}
 }
 
 func TestDownload_CreatesNestedCustomOutputDirectory(t *testing.T) {
@@ -358,8 +365,10 @@ func TestDownload_CreatesNestedCustomOutputDirectory(t *testing.T) {
 	info, err := os.Stat(nestedTargetDir)
 	require.NoError(t, err)
 	assert.True(t, info.IsDir())
-	mode := info.Mode().Perm()
-	assert.Zerof(t, mode&0o077, "directory %s has mode %o, more permissive than 0700", nestedTargetDir, mode)
+	if runtime.GOOS != "windows" {
+		mode := info.Mode().Perm()
+		assert.Zerof(t, mode&0o077, "directory %s has mode %o, more permissive than 0700", nestedTargetDir, mode)
+	}
 }
 
 func TestDownload_DirectoryCreationErrorWrapped(t *testing.T) {
@@ -408,11 +417,140 @@ func TestDownload_BareJSONOutputPathIsRespected(t *testing.T) {
 	assert.FileExists(t, "nsa.json")
 }
 
+const downloadLoggerChildTest = "KUBESCAPE_DOWNLOAD_LOGGER_TEST"
+
+func downloadTestCommand(t *testing.T, name string) *exec.Cmd {
+	// Go matches slash-separated name components independently.
+	pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(name), "/", "$/^") + "$"
+	return exec.CommandContext(t.Context(), os.Args[0], "-test.run="+pattern, "-test.v") //nolint:gosec // G204: re-executes the running test binary with a literal test selector.
+}
+
+// Run logger-sensitive download tests in a child process because initializing a
+// logger replaces the global backend and the logger API cannot restore it.
+func runInDownloadLoggerProcess(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(downloadLoggerChildTest) == t.Name() {
+		logger.InitLogger("pretty")
+		logger.DisableColor(true)
+		return true
+	}
+	cmd := downloadTestCommand(t, t.Name())
+	cmd.Env = append(os.Environ(), downloadLoggerChildTest+"="+t.Name())
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	t.Logf("%s", output)
+	return false
+}
+
+func TestDownload_BulkFrameworkOutputWarning(t *testing.T) {
+	const diagnostic = "Ignoring output filename because bulk framework downloads write individual JSON files"
+	for _, tt := range []struct {
+		name       string
+		output     string
+		identifier string
+		directory  string
+		warn       bool
+		preSplit   bool
+	}{
+		{name: "bare filename", output: "frameworks.json", directory: ".", warn: true},
+		{name: "relative uppercase filename", output: filepath.Join("exports", "frameworks.JSON"), directory: "exports", warn: true, preSplit: true},
+		{name: "absolute filename", output: filepath.Join(t.TempDir(), "frameworks.json"), warn: true},
+		{name: "json bak filename", output: filepath.Join("exports", "frameworks.json.bak"), directory: "exports", warn: true},
+		{name: "directory", output: "exports", directory: "exports"},
+		{name: "default directory"},
+		{name: "named framework", output: "frameworks.json", directory: ".", identifier: "nsa"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Let Go select the subtest in the parent before starting its child.
+			if !runInDownloadLoggerProcess(t) {
+				return
+			}
+			withTenantConfig(t, &fakeTenantConfig{})
+			framework := reporthandling.Framework{PortalBase: armotypes.PortalBase{Name: "nsa"}}
+			withPolicyGetter(t, &fakePolicyGetter{
+				frameworks: []reporthandling.Framework{framework},
+				framework:  &framework,
+				named:      fakeSecurityViewFrameworks(),
+			}, nil)
+
+			t.Chdir(t.TempDir())
+			originalStore := getter.DefaultLocalStore
+			getter.DefaultLocalStore = t.TempDir()
+			t.Cleanup(func() { getter.DefaultLocalStore = originalStore })
+			readLog := verifyCaptureLog(t)
+
+			directory := tt.directory
+			switch {
+			case tt.output == "":
+				directory = getter.GetDefaultPath("")
+			case filepath.IsAbs(tt.output):
+				directory = filepath.Dir(tt.output)
+			}
+			info := &metav1.DownloadInfo{
+				Target: TargetFramework, Path: tt.output, Identifier: tt.identifier,
+			}
+			if tt.preSplit {
+				info.Path, info.FileName = filepath.Split(tt.output)
+			}
+			result, err := NewKubescape(context.Background()).Download(info)
+			require.NoError(t, err)
+			names := []string{"clusterscan.json", "nsa.json", "workloadscan.json"}
+			if tt.identifier != "" {
+				names = []string{tt.output}
+			}
+			var wantFiles []string
+			for _, name := range names {
+				wantFiles = append(wantFiles, filepath.Join(directory, name))
+			}
+			require.ElementsMatch(t, wantFiles, result.Files)
+			require.Equal(t, names, dirEntryNames(t, directory))
+
+			var diagnostics []string
+			for _, line := range strings.Split(readLog(), "\n") {
+				if strings.Contains(line, diagnostic) {
+					diagnostics = append(diagnostics, strings.TrimSuffix(line, "\r"))
+				}
+			}
+			if !tt.warn {
+				require.Empty(t, diagnostics, "unexpected bulk framework destination diagnostic")
+				return
+			}
+			require.Len(t, diagnostics, 1, "bulk framework destination diagnostic count")
+			want := fmt.Sprintf("[warning] %s. Specify a framework name to write a single JSON file. filename: %s; directory: %s",
+				diagnostic, filepath.Base(tt.output), directory)
+			require.Equal(t, want, diagnostics[0], "bulk framework destination warning severity, message, filename, and directory")
+			t.Log(diagnostics[0])
+		})
+	}
+}
+
+func TestDownload_LoggerSubtestSelection(t *testing.T) {
+	const prefix = "TestDownload_BulkFrameworkOutputWarning/"
+	const selected = prefix + "bare_filename"
+	cmd := downloadTestCommand(t, selected)
+	cmd.Env = append(os.Environ(), downloadLoggerChildTest+"=")
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+
+	var runs []string
+	for _, line := range strings.Split(string(output), "\n") {
+		_, name, found := strings.Cut(line, "=== RUN   "+prefix)
+		if found {
+			runs = append(runs, prefix+strings.TrimSpace(name))
+		}
+	}
+	// The selected subtest runs in the parent and its logger-isolated child.
+	require.Equal(t, []string{selected, selected}, runs, "%s", output)
+}
+
 // TestDownload_ArtifactsJSONOutputWritesToCurrentDirectory pins the behavior
 // for `--output out.json` with the multi-file artifacts target: a single
 // filename cannot hold four artifacts, so they are written to the current
 // directory rather than the default store.
 func TestDownload_ArtifactsJSONOutputWritesToCurrentDirectory(t *testing.T) {
+	if !runInDownloadLoggerProcess(t) {
+		return
+	}
 	withTenantConfig(t, &fakeTenantConfig{})
 	withConfigInputsGetter(t, &fakeControlsInputsGetter{inputs: map[string][]string{"a": {"1"}}}, nil)
 	withExceptionsGetter(t, &fakeExceptionsGetter{exceptions: []armotypes.PostureExceptionPolicy{{}}}, nil)
@@ -426,6 +564,7 @@ func TestDownload_ArtifactsJSONOutputWritesToCurrentDirectory(t *testing.T) {
 	getter.DefaultLocalStore = t.TempDir()
 	t.Cleanup(func() { getter.DefaultLocalStore = origStore })
 	t.Chdir(t.TempDir())
+	readLog := verifyCaptureLog(t)
 
 	ks := NewKubescape(context.Background())
 	_, err := ks.Download(&metav1.DownloadInfo{
@@ -433,6 +572,7 @@ func TestDownload_ArtifactsJSONOutputWritesToCurrentDirectory(t *testing.T) {
 		FileName: "out.json",
 	})
 	require.NoError(t, err)
+	assert.NotContains(t, readLog(), "Ignoring output filename")
 
 	for _, want := range []string{"controls-inputs.json", "exceptions.json", "nsa.json", "attack-tracks.json"} {
 		assert.FileExists(t, want)
@@ -586,7 +726,7 @@ func withAttackTracksGetter(t *testing.T, g getter.IAttackTracksGetter, err erro
 func withPolicyGetter(t *testing.T, g getter.IPolicyGetter, err error) {
 	t.Helper()
 	orig := policyGetterFunc
-	policyGetterFunc = func(context.Context, []string, string, bool, *getter.DownloadReleasedPolicy, bool) (getter.IPolicyGetter, error) {
+	policyGetterFunc = func(context.Context, []string, string, bool, *getter.DownloadReleasedPolicy, bool, []cautils.PolicyIdentifier) (getter.IPolicyGetter, error) {
 		return g, err
 	}
 	t.Cleanup(func() { policyGetterFunc = orig })
@@ -997,6 +1137,66 @@ func TestDownloadControl(t *testing.T) {
 		assert.Equal(t, wantControl.ControlID, got.ControlID)
 	})
 
+	t.Run("returns error when all control downloads fail", func(t *testing.T) {
+		withTenantConfig(t, &fakeTenantConfig{})
+		fetchErr := errors.New("fetch failed")
+		withPolicyGetter(t, &fakePolicyGetter{
+			controlsList: []string{"C-0001", "C-0002"},
+			controlErr:   fetchErr,
+		}, nil)
+
+		files, err := downloadControl(context.Background(), &metav1.DownloadInfo{Target: TargetControl, Path: t.TempDir()})
+		require.ErrorIs(t, err, fetchErr)
+		assert.ErrorContains(t, err, "C-0001")
+		assert.ErrorContains(t, err, "C-0002")
+		assert.Empty(t, files)
+	})
+
+	t.Run("saves successful control and returns error when one download fails", func(t *testing.T) {
+		withTenantConfig(t, &fakeTenantConfig{})
+		wantControl := &reporthandling.Control{ControlID: "C-0002"}
+		withPolicyGetter(t, &fakePolicyGetter{
+			controlsList: []string{"C-0001", "C-0002"},
+			control:      wantControl,
+		}, nil)
+
+		dir := t.TempDir()
+		info := &metav1.DownloadInfo{Target: TargetControl, Path: dir}
+		files, err := downloadControl(context.Background(), info)
+		assert.ErrorContains(t, err, "C-0001")
+		assert.Equal(t, []string{filepath.Join(dir, "c-0002.json")}, files)
+		assert.Equal(t, []string{"c-0002.json"}, dirEntryNames(t, dir))
+
+		var got reporthandling.Control
+		readJSONFile(t, filepath.Join(dir, "c-0002.json"), &got)
+		assert.Equal(t, wantControl.ControlID, got.ControlID)
+	})
+
+	t.Run("returns error when a bulk download receives a nil control", func(t *testing.T) {
+		withTenantConfig(t, &fakeTenantConfig{})
+		withPolicyGetter(t, &fakePolicyGetter{controlsList: []string{"C-0001"}}, nil)
+
+		files, err := downloadControl(context.Background(), &metav1.DownloadInfo{Target: TargetControl, Path: t.TempDir()})
+		require.ErrorContains(t, err, "C-0001")
+		assert.ErrorContains(t, err, "received empty objects")
+		assert.Empty(t, files)
+	})
+
+	t.Run("returns error when a bulk download cannot derive a filename", func(t *testing.T) {
+		withTenantConfig(t, &fakeTenantConfig{})
+		withPolicyGetter(t, &fakePolicyGetter{
+			controlsList: []string{"a/b"},
+			control:      &reporthandling.Control{ControlID: "a/b"},
+		}, nil)
+
+		dir := t.TempDir()
+		files, err := downloadControl(context.Background(), &metav1.DownloadInfo{Target: TargetControl, Path: dir})
+		require.ErrorContains(t, err, "a/b")
+		assert.ErrorContains(t, err, "path separators")
+		assert.Empty(t, files)
+		assert.Empty(t, dirEntryNames(t, dir))
+	})
+
 	t.Run("returns error from PolicyCacheFilename", func(t *testing.T) {
 		withTenantConfig(t, &fakeTenantConfig{})
 		withPolicyGetter(t, &fakePolicyGetter{}, nil)
@@ -1100,6 +1300,42 @@ func TestDownloadArtifacts(t *testing.T) {
 		_, statErr = os.Stat(filepath.Join(dir, "nsa.json"))
 		assert.NoError(t, statErr, "nsa.json should still have been written")
 	})
+
+	t.Run("downloads artifacts in deterministic order", func(t *testing.T) {
+		withTenantConfig(t, &fakeTenantConfig{})
+		withConfigInputsGetter(t, &fakeControlsInputsGetter{inputs: map[string][]string{"a": {"1"}}}, nil)
+		withExceptionsGetter(t, &fakeExceptionsGetter{exceptions: []armotypes.PostureExceptionPolicy{{}}}, nil)
+		withAttackTracksGetter(t, &fakeAttackTracksGetter{tracks: []v1alpha1.AttackTrack{{}}}, nil)
+		withPolicyGetter(t, &fakePolicyGetter{frameworks: []reporthandling.Framework{{PortalBase: armotypes.PortalBase{Name: "nsa"}}}, named: fakeSecurityViewFrameworks()}, nil)
+
+		dir1 := t.TempDir()
+		files1, err1 := downloadArtifacts(context.Background(), &metav1.DownloadInfo{Target: TargetArtifacts, Path: dir1})
+		require.NoError(t, err1)
+
+		dir2 := t.TempDir()
+		files2, err2 := downloadArtifacts(context.Background(), &metav1.DownloadInfo{Target: TargetArtifacts, Path: dir2})
+		require.NoError(t, err2)
+
+		expectedBasenames := []string{
+			"controls-inputs.json",
+			"exceptions.json",
+			"nsa.json",
+			"workloadscan.json",
+			"clusterscan.json",
+			"attack-tracks.json",
+		}
+
+		basenames := func(files []string) []string {
+			names := make([]string, len(files))
+			for i, f := range files {
+				names[i] = filepath.Base(f)
+			}
+			return names
+		}
+
+		assert.Equal(t, expectedBasenames, basenames(files1))
+		assert.Equal(t, expectedBasenames, basenames(files2))
+	})
 }
 
 // readJSONFile reads and unmarshals a JSON file, failing the test on error.
@@ -1108,4 +1344,12 @@ func readJSONFile(t *testing.T, path string, v any) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(data, v))
+}
+
+func TestDownload_NilDownloadInfoReturnsError(t *testing.T) {
+	ks := NewKubescape(context.Background())
+	res, err := ks.Download(nil)
+	assert.Error(t, err)
+	assert.EqualError(t, err, "uninitialized download parameters")
+	assert.Nil(t, res)
 }

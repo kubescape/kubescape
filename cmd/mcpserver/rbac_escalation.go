@@ -40,6 +40,8 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool(
 		"analyze_rbac_escalation_paths",
 		mcp.WithDescription("Determine every privilege-escalation path reachable from a starting RBAC identity (ServiceAccount, User, or Group) via graph analysis of the cluster's Roles/ClusterRoles/RoleBindings/ClusterRoleBindings -- not just a single-object posture check. Detects impersonation, the escalate/bind verb self-escalation-prevention bypasses, gaining a ServiceAccount's token by running a workload as it (creating a Pod, or a controller such as a Deployment or CronJob, or updating an existing controller), and minting a ServiceAccount token directly via the TokenRequest API, chained across multiple hops. Reports every other identity reachable and whether cluster-admin-equivalent power is reachable at all, however indirectly."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("subject_kind", mcp.Required(), mcp.Description("Kind of the starting identity: ServiceAccount, User, or Group")),
 		mcp.WithString("namespace", mcp.Description("Namespace of the starting ServiceAccount (required when subject_kind is ServiceAccount; ignored otherwise)")),
 		mcp.WithString("name", mcp.Required(), mcp.Description("Name of the starting identity")),
@@ -107,6 +109,7 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 				"cluster_admin_equivalent": result.ClusterAdmin,
 				"reached":                  buildReachedSummaries(result.Reached),
 				"unbounded_findings":       buildUnboundedSummaries(result.Unbounded),
+				"grants":                   grantSummaries(result.Granted),
 			}
 			if result.Truncated {
 				out["truncated"] = "the search hit its safety bound before confirming cluster_admin_equivalent one way or the other -- this result may be an incomplete negative, not a confirmed one"

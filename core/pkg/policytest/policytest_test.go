@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -49,6 +50,48 @@ func TestDiscoverPath_DirectoryOfRules(t *testing.T) {
 	assert.Greater(t, len(rules), 1)
 }
 
+func TestFilterCases(t *testing.T) {
+	rules := []RuleUnderTest{
+		{Name: "rule-a", Cases: []Case{{Name: "clean"}, {Name: "flagged"}}},
+		{Name: "rule-b", Cases: []Case{{Name: "flagged"}}},
+		{Name: "rule-c"},
+	}
+
+	names := func(filtered []RuleUnderTest) []string {
+		var out []string
+		for _, r := range filtered {
+			for _, c := range r.Cases {
+				out = append(out, r.Name+"/"+c.Name)
+			}
+		}
+		return out
+	}
+
+	tests := []struct {
+		name    string
+		pattern string
+		want    []string
+	}{
+		{name: "rule name selects all its cases", pattern: "^rule-a/", want: []string{"rule-a/clean", "rule-a/flagged"}},
+		{name: "case name selects across rules", pattern: "/flagged$", want: []string{"rule-a/flagged", "rule-b/flagged"}},
+		{name: "full name selects one case", pattern: "^rule-b/flagged$", want: []string{"rule-b/flagged"}},
+		{name: "unanchored pattern matches a substring", pattern: "lea", want: []string{"rule-a/clean"}},
+		{name: "rule without cases is dropped", pattern: "rule-c", want: nil},
+		{name: "no match", pattern: "missing", want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := FilterCases(rules, regexp.MustCompile(tt.pattern))
+			assert.Equal(t, tt.want, names(got))
+			for _, r := range got {
+				assert.NotEmpty(t, r.Cases, "rule %s: a rule without matching cases must be dropped", r.Name)
+			}
+		})
+	}
+
+	assert.Len(t, rules[0].Cases, 2, "FilterCases must not modify its input")
+}
+
 func TestRunRule_KnownGoodCasePasses(t *testing.T) {
 	dir := filepath.Join(rulesRoot(t), "modify-node-status-v1")
 	rules, err := DiscoverPath(dir)
@@ -83,6 +126,33 @@ func TestCompare_IgnoresPathOrderAndResponseOrder(t *testing.T) {
 	want := []reporthandling.RuleResponse{a, b}
 
 	assert.Empty(t, Compare(got, want), "response order and path order must not affect equality")
+}
+
+// TestCompare_DoesNotReorderCallerSlices guards the shallow copy in normalize:
+// sorting must happen on clones, not on the path lists the caller still owns.
+func TestCompare_DoesNotReorderCallerSlices(t *testing.T) {
+	newResponse := func() reporthandling.RuleResponse {
+		return reporthandling.RuleResponse{
+			AlertMessage: "alert",
+			AssistedRemediation: reporthandling.AssistedRemediation{
+				FailedPaths: []string{"spec.z", "spec.a"},
+				ReviewPaths: []string{"spec.y", "spec.b"},
+				DeletePaths: []string{"spec.x", "spec.c"},
+				FixPaths: []armotypes.FixPath{
+					{Path: "spec.w", Value: "true"},
+					{Path: "spec.d", Value: "false"},
+				},
+			},
+		}
+	}
+	got := []reporthandling.RuleResponse{newResponse()}
+	want := []reporthandling.RuleResponse{newResponse()}
+
+	require.Empty(t, Compare(got, want))
+
+	for name, responses := range map[string][]reporthandling.RuleResponse{"got": got, "want": want} {
+		assert.Equal(t, newResponse(), responses[0], "Compare must leave %s as the caller passed it", name)
+	}
 }
 
 // TestCompare_TreatsNilAndEmptyListsAsEqual covers each list a rule's response

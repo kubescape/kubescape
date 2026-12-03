@@ -2,19 +2,20 @@ package mcpserver
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
-	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
@@ -46,28 +47,46 @@ var newK8sClient = k8sinterface.NewKubernetesApi
 
 // Scan implementations are package-level vars so CallTool tests can observe
 // namespace mapping without running a cluster scan.
-var rbacScanFn = func(s *KubescapeMcpserver, ctx context.Context, namespace string) ([]byte, error) {
-	return s.RunRBACScan(ctx, namespace)
+var rbacScanFn = func(s *KubescapeMcpserver, ctx context.Context, namespace string, filters ...scanFilterArgs) ([]byte, error) {
+	return s.RunRBACScan(ctx, namespace, filters...)
 }
 
-var networkScanFn = func(s *KubescapeMcpserver, ctx context.Context, namespace string) ([]byte, error) {
-	return s.RunNetworkScan(ctx, namespace)
+var networkScanFn = func(s *KubescapeMcpserver, ctx context.Context, namespace string, filters ...scanFilterArgs) ([]byte, error) {
+	return s.RunNetworkScan(ctx, namespace, filters...)
 }
 
-var frameworkScanFn = func(s *KubescapeMcpserver, ctx context.Context, namespace, frameworkName string) ([]byte, error) {
-	return s.RunFrameworkScan(ctx, namespace, frameworkName)
+var frameworkScanFn = func(s *KubescapeMcpserver, ctx context.Context, namespace, frameworkName string, filters ...scanFilterArgs) ([]byte, error) {
+	return s.RunFrameworkScan(ctx, namespace, frameworkName, filters...)
+}
+
+var localIaCScanFn = func(s *KubescapeMcpserver, ctx context.Context, path, framework string, filters ...scanFilterArgs) ([]byte, error) {
+	return s.runIaCScan(ctx, path, framework, filters...)
+}
+
+var localIaCControlsScanFn = func(s *KubescapeMcpserver, ctx context.Context, path string, controlIDs []string, filters ...scanFilterArgs) ([]byte, error) {
+	return s.runIaCScanControls(ctx, path, controlIDs, filters...)
+}
+
+var manifestScanFn = func(s *KubescapeMcpserver, ctx context.Context, manifest, framework string, controlIDs []string, filters ...scanFilterArgs) ([]byte, error) {
+	return s.runManifestScan(ctx, manifest, framework, controlIDs, filters...)
+}
+var controlsScanFn = func(s *KubescapeMcpserver, ctx context.Context, namespace string, controlIDs []string, filters ...scanFilterArgs) ([]byte, error) {
+	return s.ScanControls(ctx, namespace, controlIDs, filters...)
 }
 
 // mcpScanNamespace reads the optional CallTool namespace argument. "*" means
-// cluster-wide, the same as omitting the argument.
+// cluster-wide, the same as omitting the argument. Like mcpStringArg, it
+// treats a JSON null as an omitted argument and trims the value, so the scan
+// tools accept the same spellings of "no namespace" as the tools that read
+// namespace through mcpStringArg.
 func mcpScanNamespace(arguments map[string]any) (string, error) {
 	namespace := ""
-	if ns, ok := arguments["namespace"]; ok {
+	if ns, ok := arguments["namespace"]; ok && ns != nil {
 		nsStr, ok := ns.(string)
 		if !ok {
 			return "", fmt.Errorf("namespace argument must be a string")
 		}
-		namespace = nsStr
+		namespace = strings.TrimSpace(nsStr)
 	}
 	if namespace == "*" {
 		namespace = ""
@@ -118,6 +137,41 @@ func mcpRequiredStringArg(arguments map[string]any, name string) (string, *mcp.C
 	return s, nil
 }
 
+// mcpBoolArg reads an optional boolean tool argument. Like mcpStringArg, a JSON
+// null is treated as absent.
+func mcpBoolArg(arguments map[string]any, name string) (bool, *mcp.CallToolResult) {
+	raw, ok := arguments[name]
+	if !ok || raw == nil {
+		return false, nil
+	}
+	b, ok := raw.(bool)
+	if !ok {
+		return false, mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("%s argument must be a boolean", name), map[string]any{"argument": name})
+	}
+	return b, nil
+}
+
+// mcpIntArg reads an optional integer tool argument (JSON numbers arrive as
+// float64). It reports whether the argument was set; a JSON null is treated as
+// absent.
+func mcpIntArg(arguments map[string]any, name string) (int, bool, *mcp.CallToolResult) {
+	raw, ok := arguments[name]
+	if !ok || raw == nil {
+		return 0, false, nil
+	}
+	switch v := raw.(type) {
+	case float64:
+		if v != float64(int(v)) {
+			return 0, false, mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("%s argument must be an integer", name), map[string]any{"argument": name})
+		}
+		return int(v), true, nil
+	case int:
+		return v, true, nil
+	default:
+		return 0, false, mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("%s argument must be an integer", name), map[string]any{"argument": name})
+	}
+}
+
 // jsonMarshal is a package-level var so tests can inject marshal failures.
 var jsonMarshal = json.Marshal
 
@@ -134,9 +188,10 @@ type scanCtxState struct {
 }
 
 type KubescapeMcpserver struct {
-	s          *server.MCPServer
-	ksClientMu sync.Mutex
-	ksClient   spdxv1beta1.SpdxV1beta1Interface
+	scanResults scanResultStore
+	s           *server.MCPServer
+	ksClientMu  sync.Mutex
+	ksClient    spdxv1beta1.SpdxV1beta1Interface
 	// ksClientInit overrides newKsClient for this server instance; used by
 	// tests. Nil means use newKsClient.
 	ksClientInit   func() (spdxv1beta1.SpdxV1beta1Interface, error)
@@ -148,6 +203,10 @@ type KubescapeMcpserver struct {
 	scanSem        *semaphore.Weighted
 	scanCtxMu      sync.Mutex
 	scanCtxs       map[string]*scanCtxState
+
+	// storageToolList holds storage's read tools; see storageTools.
+	storageToolsOnce sync.Once
+	storageToolList  []server.ServerTool
 
 	// policyReady is closed once the startup policy load has finished. It is
 	// nil for a server that was given its policyGetter directly, which is
@@ -163,7 +222,8 @@ type KubescapeMcpserver struct {
 
 	// workspaceDir is the allowed root directory for local file scans.
 	// Empty means unconstrained mode.
-	workspaceDir string
+	workspaceDir  string
+	workspaceRoot *os.Root
 }
 
 // getPolicyGetter lazily constructs policyGetter on first use, guarded so
@@ -360,109 +420,11 @@ func (ksServer *KubescapeMcpserver) toolHandler(name string) server.ToolHandlerF
 }
 
 func createVulnerabilityToolsAndResources(ksServer *KubescapeMcpserver) {
-	// Tool to list vulnerability manifests
-	listManifestsTool := mcp.NewTool(
-		"list_vulnerability_manifests",
-		mcp.WithDescription("Discover available vulnerability manifests at image and workload levels"),
-		mcp.WithString("namespace",
-			mcp.Description("Filter by namespace (optional)"),
-		),
-		mcp.WithString("level",
-			mcp.Description("Type of vulnerability manifests to list"),
-			mcp.Enum("image", "workload", "both"),
-		),
-		mcp.WithString("continue",
-			mcp.Description("Optional Kubernetes continuation token for pagination"),
-		),
-	)
-
-	ksServer.s.AddTool(listManifestsTool, ksServer.toolHandler(listManifestsTool.Name))
-
-	listVulnerabilitiesTool := mcp.NewTool(
-		"list_vulnerabilities_in_manifest",
-		mcp.WithDescription("List the vulnerabilities in a given manifest, one entry per CVE and affected package, most severe first. Returns a page of results (see limit/offset) with the total count; long text fields are left out unless include_details is true."),
-		mcp.WithString("namespace",
-			mcp.Description("Filter by namespace (optional)"),
-		),
-		mcp.WithString("manifest_name",
-			mcp.Required(),
-			mcp.Description("Name of the manifest to list vulnerabilities from"),
-		),
-		mcp.WithString("min_severity",
-			mcp.Description("Minimum severity to include: Critical, High, Medium, Low, Negligible (optional; by default every severity, including unclassified ones, is returned)"),
-		),
-		mcp.WithBoolean("fixable_only",
-			mcp.Description("Only return vulnerabilities that have a fixed version (optional, default false)"),
-		),
-		mcp.WithBoolean("include_details",
-			mcp.Description("Include description, CVSS, URLs, advisories and data source for each entry (optional, default false; makes the response much larger)"),
-		),
-		mcp.WithNumber("limit",
-			mcp.Description("Maximum number of entries to return (optional, default 100, maximum 500)"),
-		),
-		mcp.WithNumber("offset",
-			mcp.Description("Number of entries to skip; pass the previous response's next_offset to get the next page (optional, default 0)"),
-		),
-	)
-
-	ksServer.s.AddTool(listVulnerabilitiesTool, ksServer.toolHandler(listVulnerabilitiesTool.Name))
-
-	listVulnerabilityMatchesForCVE := mcp.NewTool(
-		"list_vulnerability_matches_for_cve",
-		mcp.WithDescription("List all vulnerability matches for a given CVE in a given manifest"),
-		mcp.WithString("namespace",
-			mcp.Description("Filter by namespace (optional)"),
-		),
-		mcp.WithString("manifest_name",
-			mcp.Required(),
-			mcp.Description("Name of the manifest to list vulnerabilities from"),
-		),
-		mcp.WithString("cve_id",
-			mcp.Required(),
-			mcp.Description("ID of the CVE to list matches for"),
-		),
-	)
-
-	ksServer.s.AddTool(listVulnerabilityMatchesForCVE, ksServer.toolHandler(listVulnerabilityMatchesForCVE.Name))
-
-	listSBOMsTool := mcp.NewTool(
-		"list_sboms",
-		mcp.WithDescription("Discover the image SBOMs stored in the cluster, without their content. Use list_sbom_packages to read the packages of one."),
-		mcp.WithString("namespace",
-			mcp.Description("Filter by namespace (optional, default all namespaces)"),
-		),
-		mcp.WithString("continue",
-			mcp.Description("Optional Kubernetes continuation token for pagination"),
-		),
-	)
-
-	ksServer.s.AddTool(listSBOMsTool, ksServer.toolHandler(listSBOMsTool.Name))
-
-	listSBOMPackagesTool := mcp.NewTool(
-		"list_sbom_packages",
-		mcp.WithDescription("List the packages in an image SBOM (name, version, type, purl, licenses), sorted by name. Returns a page of results (see limit/offset) with the total count. Use name or package_type to look for specific packages."),
-		mcp.WithString("namespace",
-			mcp.Description("Namespace of the SBOM (optional, default kubescape)"),
-		),
-		mcp.WithString("sbom_name",
-			mcp.Required(),
-			mcp.Description("Name of the SBOM, as returned by list_sboms"),
-		),
-		mcp.WithString("name",
-			mcp.Description("Only packages whose name contains this text, case-insensitive (optional)"),
-		),
-		mcp.WithString("package_type",
-			mcp.Description("Only packages of this type, for example deb, rpm, apk, npm, python, go-module, java-archive (optional)"),
-		),
-		mcp.WithNumber("limit",
-			mcp.Description("Maximum number of packages to return (optional, default 100, max 500)"),
-		),
-		mcp.WithNumber("offset",
-			mcp.Description("Number of packages to skip; pass the previous response's next_offset to get the next page (optional, default 0)"),
-		),
-	)
-
-	ksServer.s.AddTool(listSBOMPackagesTool, ksServer.toolHandler(listSBOMPackagesTool.Name))
+	// The read tools on stored data are storage's (storage_tools.go). They
+	// dispatch through toolHandler and CallTool like every other tool.
+	for _, t := range ksServer.storageTools() {
+		ksServer.s.AddTool(t.Tool, ksServer.toolHandler(t.Tool.Name))
+	}
 
 	vulnerabilityManifestTemplate := mcp.NewResourceTemplate(
 		"kubescape://vulnerability-manifests/{namespace}/{manifest_name}",
@@ -476,40 +438,6 @@ func createVulnerabilityToolsAndResources(ksServer *KubescapeMcpserver) {
 }
 
 func createConfigurationsToolsAndResources(ksServer *KubescapeMcpserver) {
-	// Tool to list configuration manifests
-	listConfigsTool := mcp.NewTool(
-		"list_configuration_security_scan_manifests",
-		mcp.WithDescription("Discover available security configuration scan results at workload level (this returns a list of manifests, not the scan results themselves, to get the scan results, use the get_configuration_security_scan_manifest tool)"),
-		mcp.WithString("namespace",
-			mcp.Description("Filter by namespace (optional; all namespaces by default). A workload's scan is stored in the workload's namespace; scans of cluster-scoped resources are in 'kubescape'"),
-		),
-		mcp.WithString("continue",
-			mcp.Description("Optional Kubernetes continuation token for pagination"),
-		),
-	)
-
-	ksServer.s.AddTool(listConfigsTool, ksServer.toolHandler(listConfigsTool.Name))
-
-	getConfigDetailsTool := mcp.NewTool(
-		"get_configuration_security_scan_manifest",
-		mcp.WithDescription("Get details of a specific security configuration scan result. Most controls in a result usually passed; set status to \"failed\" to get only the controls that need fixing."),
-		mcp.WithString("namespace",
-			mcp.Description("Namespace of the manifest, as returned by list_configuration_security_scan_manifests (optional; if omitted, the manifest is looked up by name in every namespace)"),
-		),
-		mcp.WithString("manifest_name",
-			mcp.Required(),
-			mcp.Description("Name of the configuration manifest to get details for (get this from the list_configuration_security_scan_manifests tool)"),
-		),
-		mcp.WithString("status",
-			mcp.Description("Only return controls with these statuses, comma-separated: failed, passed, skipped (optional; by default every control is returned)"),
-		),
-		mcp.WithString("min_severity",
-			mcp.Description("Only return controls at or above this severity: Critical, High, Medium or Low (optional)"),
-		),
-	)
-
-	ksServer.s.AddTool(getConfigDetailsTool, ksServer.toolHandler(getConfigDetailsTool.Name))
-
 	listConfigSummariesTool := mcp.NewTool(
 		"list_configuration_security_scan_summaries",
 		mcp.WithDescription("List configuration scan results per resource: the failed controls (ID and severity) and the number of controls by status. Summaries are stored on every install; the full manifests behind get_configuration_security_scan_manifest are stored only when continuous scanning is enabled. kind, name and workload_namespace identify the scanned resource; for RBAC subjects the exact name is not stored, so name_label gives the name as a label value instead (at most 63 characters, may differ from the real name). Use list_controls for what a control checks."),
@@ -539,37 +467,11 @@ func createConfigurationsToolsAndResources(ksServer *KubescapeMcpserver) {
 }
 
 func createRuntimeToolsAndResources(ksServer *KubescapeMcpserver) {
-	// Tool to list container profiles
-	listContainerProfilesTool := mcp.NewTool(
-		"list_container_profiles",
-		mcp.WithDescription("Discover available container profiles at workload level (this returns a list of profiles, not the profile results themselves, to get the profile results, use the get_container_profile tool)"),
-		mcp.WithString("namespace",
-			mcp.Description("Filter by namespace (optional)"),
-		),
-		mcp.WithString("continue",
-			mcp.Description("Optional Kubernetes continuation token for pagination"),
-		),
-	)
-
-	ksServer.s.AddTool(listContainerProfilesTool, ksServer.toolHandler(listContainerProfilesTool.Name))
-
-	getContainerProfileTool := mcp.NewTool(
-		"get_container_profile",
-		mcp.WithDescription("Get details of a specific container profile"),
-		mcp.WithString("namespace",
-			mcp.Description("Namespace of the profile, as returned by list_container_profiles (optional; if omitted, the profile is looked up by name in every namespace)"),
-		),
-		mcp.WithString("profile_name",
-			mcp.Required(),
-			mcp.Description("Name of the container profile to get details for (get this from the list_container_profiles tool)"),
-		),
-	)
-
-	ksServer.s.AddTool(getContainerProfileTool, ksServer.toolHandler(getContainerProfileTool.Name))
-
 	getConfigurationDriftTool := mcp.NewTool(
 		"get_configuration_drift",
 		mcp.WithDescription("Get configuration drift patches (e.g. readOnlyRootFilesystem, drop capabilities) by comparing a workload's runtime ContainerProfile against its static manifest. Useful for suggesting security posture hardening."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace",
 			mcp.Description("Namespace of the profile/workload (optional, defaults to 'default')"),
 		),
@@ -651,13 +553,12 @@ func parseVulnManifestURI(uri string) (*vulnManifestURI, error) {
 	return parsed, nil
 }
 
-// parseControlIDs extracts a list of trimmed, non-empty control IDs from an
+// parseControlIDsNamed extracts a list of trimmed, non-empty control IDs from an
 // argument value that may be either a comma-separated string or a JSON array
-// of strings. It returns a ToolResultError when the value is absent, has the
-// wrong type, or yields no valid IDs after trimming.
-func parseControlIDs(raw any, present bool) ([]string, *mcp.CallToolResult) {
+// of strings, attributing errors to argName.
+func parseControlIDsNamed(argName string, raw any, present bool) ([]string, *mcp.CallToolResult) {
 	if !present {
-		return nil, mcpToolError(ErrCodeInvalidArgument, "control_ids argument is required", map[string]any{"argument": "control_ids"})
+		return nil, mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("%s argument is required", argName), map[string]any{"argument": argName})
 	}
 	var ids []string
 	switch v := raw.(type) {
@@ -671,19 +572,114 @@ func parseControlIDs(raw any, present bool) ([]string, *mcp.CallToolResult) {
 		for _, item := range v {
 			s, ok := item.(string)
 			if !ok {
-				return nil, mcpToolError(ErrCodeInvalidArgument, "control_ids array elements must be strings", map[string]any{"argument": "control_ids"})
+				return nil, mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("%s array elements must be strings", argName), map[string]any{"argument": argName})
 			}
 			if s = strings.TrimSpace(s); s != "" {
 				ids = append(ids, s)
 			}
 		}
 	default:
-		return nil, mcpToolError(ErrCodeInvalidArgument, "control_ids must be a comma-separated string or array", map[string]any{"argument": "control_ids"})
+		return nil, mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("%s must be a comma-separated string or array", argName), map[string]any{"argument": argName})
 	}
 	if len(ids) == 0 {
-		return nil, mcpToolError(ErrCodeInvalidArgument, "control_ids must contain at least one control ID", map[string]any{"argument": "control_ids"})
+		return nil, mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("%s must contain at least one control ID", argName), map[string]any{"argument": argName})
 	}
 	return ids, nil
+}
+
+// canonicalControlKey formats control IDs into a deterministic, query-escaped,
+// sorted and deduplicated string for tool cache keys.
+func canonicalControlKey(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(ids))
+	sorted := make([]string, 0, len(ids))
+	for _, id := range ids {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		upper := strings.ToUpper(trimmed)
+		if _, ok := seen[upper]; !ok {
+			seen[upper] = struct{}{}
+			sorted = append(sorted, upper)
+		}
+	}
+	sort.Strings(sorted)
+	return url.QueryEscape(strings.Join(sorted, ","))
+}
+
+// canonicalFrameworkName normalizes framework names to lowercase and applies
+// the given default when the framework is omitted or empty.
+func canonicalFrameworkName(framework, defaultName string) string {
+	trimmed := strings.TrimSpace(framework)
+	if trimmed == "" {
+		return strings.ToLower(defaultName)
+	}
+	return strings.ToLower(trimmed)
+}
+
+// scanLocalIaCKey builds the coalescing cache key for scan_local_iac.
+func scanLocalIaCKey(path, framework, suffix string) string {
+	return fmt.Sprintf("scan_local_iac:%s:%s%s", url.QueryEscape(path), url.QueryEscape(canonicalFrameworkName(framework, "nsa")), suffix)
+}
+
+// scanLocalIaCControlsKey builds the coalescing cache key for scan_local_iac_controls.
+func scanLocalIaCControlsKey(path string, controlIDs []string, suffix string) string {
+	return fmt.Sprintf("scan_local_iac_controls:%s:%s%s", url.QueryEscape(path), canonicalControlKey(controlIDs), suffix)
+}
+
+// scanManifestKey builds the coalescing cache key for scan_manifest.
+func scanManifestKey(manifest, framework string, controlIDs []string, suffix string) string {
+	canonicalFramework := ""
+	if len(controlIDs) == 0 {
+		canonicalFramework = canonicalFrameworkName(framework, "nsa")
+	}
+	h := sha256.Sum256([]byte(manifest))
+	return fmt.Sprintf("scan_manifest:%x:%s:%s%s", h[:8], url.QueryEscape(canonicalFramework), canonicalControlKey(controlIDs), suffix)
+}
+
+// scanFrameworkKey builds the coalescing cache key for run_framework_security_scan.
+func scanFrameworkKey(namespace, frameworkName, suffix string) string {
+	if namespace == "*" {
+		namespace = ""
+	}
+	return fmt.Sprintf("framework_scan:%s:%s%s", url.QueryEscape(namespace), url.QueryEscape(strings.ToLower(frameworkName)), suffix)
+}
+
+// scanControlsKey builds the coalescing cache key for scan_controls.
+func scanControlsKey(namespace string, controlIDs []string, suffix string) string {
+	if namespace == "*" {
+		namespace = ""
+	}
+	return fmt.Sprintf("control_scan:%s:%s%s", url.QueryEscape(namespace), canonicalControlKey(controlIDs), suffix)
+}
+
+// scanWorkloadKey builds the coalescing cache key for scan_workload.
+func scanWorkloadKey(workload, namespace, path, framework, suffix string) string {
+	return fmt.Sprintf("workload_scan:%s:%s:%s:%s%s",
+		url.QueryEscape(workload), url.QueryEscape(namespace),
+		url.QueryEscape(path), url.QueryEscape(strings.ToLower(framework)),
+		suffix)
+}
+
+// scanRBACKey builds the coalescing cache key for run_rbac_security_scan.
+func scanRBACKey(namespace, suffix string) string {
+	return fmt.Sprintf("rbac_scan:%s%s", namespace, suffix)
+}
+
+// scanNetworkKey builds the coalescing cache key for run_network_security_scan.
+func scanNetworkKey(namespace, suffix string) string {
+	return fmt.Sprintf("network_scan:%s%s", namespace, suffix)
+}
+
+// parseControlIDs extracts a list of trimmed, non-empty control IDs from an
+// argument value that may be either a comma-separated string or a JSON array
+// of strings. It returns a ToolResultError when the value is absent, has the
+// wrong type, or yields no valid IDs after trimming.
+func parseControlIDs(raw any, present bool) ([]string, *mcp.CallToolResult) {
+	return parseControlIDsNamed("control_ids", raw, present)
 }
 
 // withControlIDsProperty adds control_ids to the tool schema as a required
@@ -701,6 +697,23 @@ func withControlIDsProperty(desc string) mcp.ToolOption {
 			"description": desc,
 		}
 		t.InputSchema.Required = append(t.InputSchema.Required, "control_ids")
+	}
+}
+
+// withOptionalControlIDsProperty adds control_ids to the tool schema as an optional
+// property that accepts either a comma-separated string or an array of strings.
+func withOptionalControlIDsProperty(desc string) mcp.ToolOption {
+	return func(t *mcp.Tool) {
+		t.InputSchema.Properties["control_ids"] = map[string]any{
+			"anyOf": []any{
+				map[string]any{"type": "string"},
+				map[string]any{
+					"type":  "array",
+					"items": map[string]any{"type": "string"},
+				},
+			},
+			"description": desc,
+		}
 	}
 }
 
@@ -726,12 +739,16 @@ func (ksServer *KubescapeMcpserver) ReadResource(ctx context.Context, request mc
 		return nil, fmt.Errorf("failed to get vulnerability manifest: %w", err)
 	}
 
+	matches := manifest.Spec.Payload.Matches
 	var responseJson []byte
 	if cveID == "" {
-		// CVE list
+		// CVE list: pre-allocate exact capacity and index into matches to avoid copying large Match structs.
 		var cveList []v1beta1.Vulnerability
-		for _, match := range manifest.Spec.Payload.Matches {
-			cveList = append(cveList, match.Vulnerability)
+		if len(matches) > 0 {
+			cveList = make([]v1beta1.Vulnerability, len(matches))
+			for i := range matches {
+				cveList[i] = matches[i].Vulnerability
+			}
 		}
 		responseJson, err = json.Marshal(cveList)
 		if err != nil {
@@ -740,9 +757,9 @@ func (ksServer *KubescapeMcpserver) ReadResource(ctx context.Context, request mc
 	} else {
 		// CVE details
 		var match []v1beta1.Match
-		for _, m := range manifest.Spec.Payload.Matches {
-			if m.Vulnerability.ID == cveID {
-				match = append(match, m)
+		for i := range matches {
+			if matches[i].Vulnerability.ID == cveID {
+				match = append(match, matches[i])
 			}
 		}
 		responseJson, err = json.Marshal(match)
@@ -817,16 +834,25 @@ func (ksServer *KubescapeMcpserver) ReadContainerProfileResource(ctx context.Con
 
 // CallTool executes the named MCP tool with the supplied arguments.
 func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, arguments map[string]any) (*mcp.CallToolResult, error) {
+	if res, ok, err := ksServer.callStorageTool(ctx, name, arguments); ok {
+		return res, err
+	}
 	switch name {
+	case "get_scan_results":
+		return ksServer.getScanResults(ctx, arguments)
 	case "run_rbac_security_scan":
 		namespace, err := mcpScanNamespace(arguments)
 		if err != nil {
 			return mcpToolError(ErrCodeInvalidArgument, err.Error(), map[string]any{"argument": "namespace"}), nil
 		}
-		key := fmt.Sprintf("rbac_scan:%s", namespace)
-		v, err := ksServer.doScanChan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
-			return rbacScanFn(ksServer, scanCtx, namespace)
-		})
+		filters, toolErr := ksServer.parseScanFilters(arguments, namespace)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		key := scanRBACKey(namespace, filters.keySuffix())
+		v, err := ksServer.doResultScan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
+			return rbacScanFn(ksServer, scanCtx, namespace, filters)
+		}, filters.limit)
 		if err != nil {
 			code := classifyScanError(err)
 			msg := classifyScanErrorMessage(code, "RBAC", err)
@@ -843,11 +869,15 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if toolErr != nil {
 			return toolErr, nil
 		}
+		filters, toolErr := ksServer.parseLocalIaCFilters(arguments)
+		if toolErr != nil {
+			return toolErr, nil
+		}
 
-		key := fmt.Sprintf("scan_local_iac:%s:%s", url.QueryEscape(path), url.QueryEscape(framework))
-		v, err := ksServer.doScanChan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
-			return ksServer.runIaCScan(scanCtx, path, framework)
-		})
+		key := scanLocalIaCKey(path, framework, filters.keySuffix())
+		v, err := ksServer.doResultScan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
+			return localIaCScanFn(ksServer, scanCtx, path, framework, filters)
+		}, filters.limit)
 		if err != nil {
 			code := classifyScanError(err)
 			msg := classifyScanErrorMessage(code, "IaC", err)
@@ -865,70 +895,109 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if toolErr != nil {
 			return toolErr, nil
 		}
-		key := fmt.Sprintf("scan_local_iac_controls:%s:%s", url.QueryEscape(path), url.QueryEscape(strings.Join(controlIDs, ",")))
-		v, err := ksServer.doScanChan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
-			return ksServer.runIaCScanControls(scanCtx, path, controlIDs)
-		})
+		filters, toolErr := ksServer.parseLocalIaCFilters(arguments)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		key := scanLocalIaCControlsKey(path, controlIDs, filters.keySuffix())
+		v, err := ksServer.doResultScan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
+			return localIaCControlsScanFn(ksServer, scanCtx, path, controlIDs, filters)
+		}, filters.limit)
 		if err != nil {
 			code := classifyScanError(err)
 			msg := classifyScanErrorMessage(code, "IaC control", err)
 			return mcpToolError(code, msg, nil), nil
 		}
 		return mcp.NewToolResultText(string(v.([]byte))), nil
-	case "apply_remediation":
-		path, toolErr := mcpStringArg(arguments, "path")
+	case "scan_manifest":
+		rawManifest, ok := arguments["manifest"]
+		if !ok || rawManifest == nil {
+			return mcpToolError(ErrCodeInvalidArgument, "manifest argument is required and cannot be empty", map[string]any{"argument": "manifest"}), nil
+		}
+		manifest, ok := rawManifest.(string)
+		if !ok {
+			return mcpToolError(ErrCodeInvalidArgument, "manifest argument must be a string", map[string]any{"argument": "manifest"}), nil
+		}
+		if len(strings.TrimSpace(manifest)) == 0 {
+			return mcpToolError(ErrCodeInvalidArgument, "manifest argument cannot be empty", map[string]any{"argument": "manifest"}), nil
+		}
+		if len(manifest) > maxManifestBytes {
+			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("manifest argument exceeds maximum allowed size of %d bytes", maxManifestBytes), map[string]any{"argument": "manifest"}), nil
+		}
+		framework, toolErr := mcpStringArg(arguments, "framework")
 		if toolErr != nil {
 			return toolErr, nil
 		}
-		reportPath, toolErr := mcpStringArg(arguments, "report_path")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		basePath, toolErr := mcpStringArg(arguments, "base_path")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		switch {
-		case path == "" && reportPath == "":
-			return mcpToolError(ErrCodeInvalidArgument, "path argument is required and cannot be empty, unless report_path is supplied instead (exactly one of path or report_path is required)", map[string]any{"argument": "path"}), nil
-		case path != "" && reportPath != "":
-			return mcpToolError(ErrCodeInvalidArgument, "path and report_path are mutually exclusive; supply exactly one", map[string]any{"argument": "report_path"}), nil
-		case path != "" && basePath != "":
-			return mcpToolError(ErrCodeInvalidArgument, "base_path applies only with report_path", map[string]any{"argument": "base_path"}), nil
-		}
-		rawControlIDs, hasControlIDs := arguments["control_ids"]
-		controlIDs, toolErr := parseControlIDs(rawControlIDs, hasControlIDs)
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		// report_path and base_path both change the result, so both belong in
-		// the key: two calls that differ only in either must not share one.
-		key := remediationKey(path, reportPath, basePath, controlIDs)
-		v, err := ksServer.doScanChan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
-			if reportPath != "" {
-				return runApplyRemediationFromReport(scanCtx, reportPath, basePath, controlIDs)
+		var controlIDs []string
+		if rawControlIDs, hasControlIDs := arguments["control_ids"]; hasControlIDs && rawControlIDs != nil {
+			controlIDs, toolErr = parseControlIDs(rawControlIDs, hasControlIDs)
+			if toolErr != nil {
+				return toolErr, nil
 			}
-			return ksServer.runApplyRemediation(scanCtx, path, controlIDs)
-		})
+		}
+		filters, toolErr := ksServer.parseLocalIaCFilters(arguments)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+
+		key := scanManifestKey(manifest, framework, controlIDs, filters.keySuffix())
+		v, err := ksServer.doResultScan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
+			return manifestScanFn(ksServer, scanCtx, manifest, framework, controlIDs, filters)
+		}, filters.limit)
 		if err != nil {
-			var inputErr *remediationInputError
-			if errors.As(err, &inputErr) {
-				return mcpToolError(ErrCodeInvalidArgument, inputErr.Error(), nil), nil
-			}
 			code := classifyScanError(err)
-			msg := fmt.Sprintf("failed to compute remediation: %v", err)
+			msg := classifyScanErrorMessage(code, "manifest", err)
 			return mcpToolError(code, msg, nil), nil
 		}
 		return mcp.NewToolResultText(string(v.([]byte))), nil
+	case "apply_remediation", "suggest_fix":
+		return ksServer.handleRemediationTool(ctx, name, arguments)
+	case "verify_remediation":
+		path, toolErr := mcpRequiredStringArg(arguments, "path")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		items, toolErr := parseVerifyItems(arguments)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		if len(items) == 0 {
+			// Nothing to verify, so there is nothing to scan for.
+			resBytes, err := json.MarshalIndent(verifyResponse{Results: []verifyResult{}}, "", "  ")
+			if err != nil {
+				return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to marshal result: %v", err), nil), nil
+			}
+			return mcp.NewToolResultText(string(resBytes)), nil
+		}
+		controlIDs := verifyControlIDs(items)
+		v, err := ksServer.doScanChan(ctx, verifyScanKey(path, controlIDs), func(scanCtx context.Context) (interface{}, error) {
+			return iacScanReportFn(ksServer, scanCtx, path, controlIDs)
+		})
+		if err != nil {
+			code := classifyScanError(err)
+			msg := fmt.Sprintf("failed to rescan for verification: %v", err)
+			return mcpToolError(code, msg, nil), nil
+		}
+		resBytes, err := verifyRemediationReport(v.(*iacScanOutcome), items)
+		if err != nil {
+			return mcpToolError(ErrCodeScanFailed, err.Error(), nil), nil
+		}
+		return mcp.NewToolResultText(string(resBytes)), nil
+	case webhookCoverageToolName:
+		return ksServer.callWebhookCoverage(ctx, arguments)
 	case "run_network_security_scan":
 		namespace, err := mcpScanNamespace(arguments)
 		if err != nil {
 			return mcpToolError(ErrCodeInvalidArgument, err.Error(), map[string]any{"argument": "namespace"}), nil
 		}
-		key := fmt.Sprintf("network_scan:%s", namespace)
-		v, err := ksServer.doScanChan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
-			return networkScanFn(ksServer, scanCtx, namespace)
-		})
+		filters, toolErr := ksServer.parseScanFilters(arguments, namespace)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		key := scanNetworkKey(namespace, filters.keySuffix())
+		v, err := ksServer.doResultScan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
+			return networkScanFn(ksServer, scanCtx, namespace, filters)
+		}, filters.limit)
 		if err != nil {
 			code := classifyScanError(err)
 			msg := classifyScanErrorMessage(code, "Network", err)
@@ -936,339 +1005,6 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		}
 		responseBytes := v.([]byte)
 		return mcp.NewToolResultText(string(responseBytes)), nil
-	case "list_vulnerability_manifests":
-		namespace, toolErr := mcpStringArg(arguments, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		if namespace == "" {
-			namespace = metav1.NamespaceAll
-		}
-		level, toolErr := mcpStringArg(arguments, "level")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		if level == "" {
-			level = "both"
-		}
-
-		result := map[string]any{
-			"vulnerability_manifests": map[string]any{},
-		}
-
-		// Get workload-level manifests
-		labelSelector := ""
-		switch level {
-		case "workload":
-			labelSelector = "kubescape.io/context=filtered"
-		case "image":
-			labelSelector = "kubescape.io/context=non-filtered"
-		}
-
-		continueToken, toolErr := mcpStringArg(arguments, "continue")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-
-		client, ksErr := ksServer.getKsClient()
-		if ksErr != nil {
-			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", ksErr), nil), nil
-		}
-
-		listOpts := metav1.ListOptions{Limit: 100, Continue: continueToken}
-		if labelSelector != "" {
-			listOpts.LabelSelector = labelSelector
-		}
-		chunk, err := client.VulnerabilityManifests(namespace).List(ctx, listOpts)
-		if err != nil {
-			return nil, err
-		}
-
-		if chunk.GetContinue() != "" {
-			result["continue"] = chunk.GetContinue()
-		}
-
-		var manifests v1beta1.VulnerabilityManifestList
-		manifests.Items = chunk.Items
-
-		logger.L().Info(fmt.Sprintf("Found %d manifests", len(manifests.Items)))
-
-		vulnerabilityManifests := []map[string]any{}
-		for _, manifest := range manifests.Items {
-			isImageLevel := manifest.Annotations[helpersv1.WlidMetadataKey] == ""
-			manifestMap := map[string]any{
-				"type":                    "workload",
-				"namespace":               manifest.Namespace,
-				"manifest_name":           manifest.Name,
-				"image-level":             isImageLevel,
-				"workload-level":          !isImageLevel,
-				"image-id":                manifest.Annotations[helpersv1.ImageIDMetadataKey],
-				"image-tag":               manifest.Annotations[helpersv1.ImageTagMetadataKey],
-				"workload-id":             manifest.Annotations[helpersv1.WlidMetadataKey],
-				"workload-container-name": manifest.Annotations[helpersv1.ContainerNameMetadataKey],
-				"resource_uri": fmt.Sprintf("kubescape://vulnerability-manifests/%s/%s",
-					manifest.Namespace, manifest.Name),
-			}
-			vulnerabilityManifests = append(vulnerabilityManifests, manifestMap)
-		}
-		result["vulnerability_manifests"].(map[string]any)["manifests"] = vulnerabilityManifests
-
-		// Add template information
-		result["available_templates"] = map[string]string{
-			"vulnerability_manifest_cve_list":    "kubescape://vulnerability-manifests/{namespace}/{manifest_name}/cve_list",
-			"vulnerability_manifest_cve_details": "kubescape://vulnerability-manifests/{namespace}/{manifest_name}/cve_details/{cve_id}",
-		}
-
-		content, err := json.Marshal(result)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal result: %w", err)
-		}
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				mcp.TextContent{
-					Type: "text",
-					Text: string(content),
-				},
-			},
-		}, nil
-	case "list_vulnerabilities_in_manifest":
-		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		if namespaceStr == "" {
-			namespaceStr = "kubescape"
-		}
-		manifestNameStr, toolErr := mcpRequiredStringArg(arguments, "manifest_name")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		listOpts, toolErr := parseVulnerabilityListOptions(arguments)
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		client, ksErr := ksServer.getKsClient()
-		if ksErr != nil {
-			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", ksErr), nil), nil
-		}
-		manifest, err := client.VulnerabilityManifests(namespaceStr).Get(ctx, manifestNameStr, metav1.GetOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("failed to get vulnerability manifest: %w", err)
-		}
-		responseJson, err := json.Marshal(listVulnerabilities(manifest.Spec.Payload.Matches, listOpts))
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal cve list: %w", err)
-		}
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				mcp.TextContent{
-					Type: "text",
-					Text: string(responseJson),
-				},
-			},
-		}, nil
-	case "list_vulnerability_matches_for_cve":
-		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		if namespaceStr == "" {
-			namespaceStr = "kubescape"
-		}
-		manifestNameStr, toolErr := mcpRequiredStringArg(arguments, "manifest_name")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		cveIDStr, toolErr := mcpRequiredStringArg(arguments, "cve_id")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		client, ksErr := ksServer.getKsClient()
-		if ksErr != nil {
-			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", ksErr), nil), nil
-		}
-		manifest, err := client.VulnerabilityManifests(namespaceStr).Get(ctx, manifestNameStr, metav1.GetOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("failed to get vulnerability manifest: %w", err)
-		}
-		match := []v1beta1.Match{}
-		for _, m := range manifest.Spec.Payload.Matches {
-			if m.Vulnerability.ID == cveIDStr {
-				match = append(match, m)
-			}
-		}
-		responseJson, err := json.Marshal(match)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal cve details: %w", err)
-		}
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				mcp.TextContent{
-					Type: "text",
-					Text: string(responseJson),
-				},
-			},
-		}, nil
-	case "list_sboms":
-		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		if namespaceStr == "" {
-			namespaceStr = metav1.NamespaceAll
-		}
-		continueToken, toolErr := mcpStringArg(arguments, "continue")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		client, ksErr := ksServer.getKsClient()
-		if ksErr != nil {
-			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", ksErr), nil), nil
-		}
-		chunk, err := client.SBOMSyfts(namespaceStr).List(ctx, metav1.ListOptions{Limit: 100, Continue: continueToken})
-		if err != nil {
-			return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list SBOMs: %v", err), nil), nil
-		}
-		responseJson, err := json.Marshal(sbomListResponse{SBOMs: listSBOMEntries(chunk.Items), Continue: chunk.GetContinue()})
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal SBOM list: %w", err)
-		}
-		return mcp.NewToolResultText(string(responseJson)), nil
-	case "list_sbom_packages":
-		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		if namespaceStr == "" {
-			namespaceStr = "kubescape"
-		}
-		sbomNameStr, toolErr := mcpRequiredStringArg(arguments, "sbom_name")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		listOpts, toolErr := parseSBOMPackageListOptions(arguments)
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		client, ksErr := ksServer.getKsClient()
-		if ksErr != nil {
-			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", ksErr), nil), nil
-		}
-		sbom, err := client.SBOMSyfts(namespaceStr).Get(ctx, sbomNameStr, metav1.GetOptions{})
-		if err != nil {
-			return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to get SBOM: %v", err), nil), nil
-		}
-		responseJson, err := json.Marshal(listSBOMPackages(sbom, listOpts))
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal SBOM packages: %w", err)
-		}
-		return mcp.NewToolResultText(string(responseJson)), nil
-	case "list_configuration_security_scan_manifests":
-		// Scans of namespaced workloads are stored in the workload's own
-		// namespace, so no namespace means every namespace.
-		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		if namespaceStr == "" {
-			namespaceStr = metav1.NamespaceAll
-		}
-		continueToken, toolErr := mcpStringArg(arguments, "continue")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		client, ksErr := ksServer.getKsClient()
-		if ksErr != nil {
-			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", ksErr), nil), nil
-		}
-
-		chunk, err := client.WorkloadConfigurationScans(namespaceStr).List(ctx, metav1.ListOptions{Limit: 100, Continue: continueToken})
-		if err != nil {
-			return nil, err
-		}
-
-		var manifests v1beta1.WorkloadConfigurationScanList
-		manifests.Items = chunk.Items
-		logger.L().Info(fmt.Sprintf("Found %d configuration manifests", len(manifests.Items)))
-		configManifests := []map[string]any{}
-		for _, manifest := range manifests.Items {
-			item := map[string]any{
-				"namespace":     manifest.Namespace,
-				"manifest_name": manifest.Name,
-				"resource_uri":  fmt.Sprintf("kubescape://configuration-manifests/%s/%s", manifest.Namespace, manifest.Name),
-			}
-			configManifests = append(configManifests, item)
-		}
-		result := map[string]any{
-			"configuration_manifests": map[string]any{
-				"manifests": configManifests,
-			},
-			"available_templates": map[string]string{
-				"configuration_manifest_details": "kubescape://configuration-manifests/{namespace}/{manifest_name}",
-			},
-		}
-		if chunk.GetContinue() != "" {
-			result["continue"] = chunk.GetContinue()
-		}
-		content, err := json.Marshal(result)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal result: %w", err)
-		}
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				mcp.TextContent{
-					Type: "text",
-					Text: string(content),
-				},
-			},
-		}, nil
-	case "get_configuration_security_scan_manifest":
-		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		manifestNameStr, toolErr := mcpRequiredStringArg(arguments, "manifest_name")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		controlFilter, toolErr := parseScannedControlFilter(arguments)
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		client, ksErr := ksServer.getKsClient()
-		if ksErr != nil {
-			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", ksErr), nil), nil
-		}
-		if namespaceStr == "" {
-			scans, err := client.WorkloadConfigurationScans(metav1.NamespaceAll).List(ctx, nameSelector(manifestNameStr))
-			if err != nil {
-				return nil, fmt.Errorf("failed to find configuration manifest: %w", err)
-			}
-			found := make([]metav1.ObjectMeta, len(scans.Items))
-			for i := range scans.Items {
-				found[i] = scans.Items[i].ObjectMeta
-			}
-			if namespaceStr, toolErr = pickNamespace("configuration manifest", manifestNameStr, found); toolErr != nil {
-				return toolErr, nil
-			}
-		}
-		manifest, err := client.WorkloadConfigurationScans(namespaceStr).Get(ctx, manifestNameStr, metav1.GetOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("failed to get configuration manifest: %w", err)
-		}
-		manifest.Spec.Controls = filterScannedControls(manifest.Spec.Controls, controlFilter)
-		responseJson, err := json.Marshal(manifest)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal configuration manifest: %w", err)
-		}
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				mcp.TextContent{
-					Type: "text",
-					Text: string(responseJson),
-				},
-			},
-		}, nil
 	case "list_configuration_security_scan_summaries":
 		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
 		if toolErr != nil {
@@ -1299,105 +1035,6 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 			return nil, fmt.Errorf("failed to marshal configuration scan summaries: %w", err)
 		}
 		return mcp.NewToolResultText(string(responseJson)), nil
-	case "list_container_profiles":
-		namespace, toolErr := mcpStringArg(arguments, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		if namespace == "" {
-			namespace = metav1.NamespaceAll
-		}
-		continueToken, toolErr := mcpStringArg(arguments, "continue")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		client, ksErr := ksServer.getKsClient()
-		if ksErr != nil {
-			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", ksErr), nil), nil
-		}
-
-		chunk, err := client.ContainerProfiles(namespace).List(ctx, metav1.ListOptions{Limit: 100, Continue: continueToken})
-		if err != nil {
-			return nil, err
-		}
-
-		var profiles v1beta1.ContainerProfileList
-		profiles.Items = chunk.Items
-		logger.L().Info(fmt.Sprintf("Found %d container profiles", len(profiles.Items)))
-		containerProfilesList := []map[string]any{}
-		for _, profile := range profiles.Items {
-			item := map[string]any{
-				"namespace":    profile.Namespace,
-				"profile_name": profile.Name,
-				"resource_uri": fmt.Sprintf("kubescape://container-profiles/%s/%s", profile.Namespace, profile.Name),
-			}
-			containerProfilesList = append(containerProfilesList, item)
-		}
-		result := map[string]any{
-			"container_profiles": map[string]any{
-				"profiles": containerProfilesList,
-			},
-			"available_templates": map[string]string{
-				"container_profile_details": "kubescape://container-profiles/{namespace}/{profile_name}",
-			},
-		}
-		if chunk.GetContinue() != "" {
-			result["continue"] = chunk.GetContinue()
-		}
-		content, err := json.Marshal(result)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal result: %w", err)
-		}
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				mcp.TextContent{
-					Type: "text",
-					Text: string(content),
-				},
-			},
-		}, nil
-	case "get_container_profile":
-		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		profileNameStr, toolErr := mcpRequiredStringArg(arguments, "profile_name")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		client, ksErr := ksServer.getKsClient()
-		if ksErr != nil {
-			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", ksErr), nil), nil
-		}
-		if namespaceStr == "" {
-			profiles, err := client.ContainerProfiles(metav1.NamespaceAll).List(ctx, nameSelector(profileNameStr))
-			if err != nil {
-				return nil, fmt.Errorf("failed to find container profile: %w", err)
-			}
-			found := make([]metav1.ObjectMeta, len(profiles.Items))
-			for i := range profiles.Items {
-				found[i] = profiles.Items[i].ObjectMeta
-			}
-			if namespaceStr, toolErr = pickNamespace("container profile", profileNameStr, found); toolErr != nil {
-				return toolErr, nil
-			}
-		}
-		profile, err := client.ContainerProfiles(namespaceStr).Get(ctx, profileNameStr, metav1.GetOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("failed to get container profile: %w", err)
-		}
-		responseJson, err := json.Marshal(profile)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal container profile: %w", err)
-		}
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				mcp.TextContent{
-					Type: "text",
-					Text: string(responseJson),
-				},
-			},
-		}, nil
 	case "get_configuration_drift":
 		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
 		if toolErr != nil {
@@ -1425,7 +1062,15 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		}
 		profile, err := ksClient.ContainerProfiles(namespaceStr).Get(ctx, profileNameStr, metav1.GetOptions{})
 		if err != nil {
-			return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to get container profile: %v", err), nil), nil
+			return mcpToolError(
+				classifyScanError(err),
+				fmt.Sprintf("failed to get container profile: %v", err),
+				map[string]any{
+					"resource_type": "ContainerProfile",
+					"namespace":     namespaceStr,
+					"name":          profileNameStr,
+				},
+			), nil
 		}
 
 		var rawManifest []byte
@@ -1454,7 +1099,15 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		}
 
 		if err != nil {
-			return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to get workload manifest: %v", err), nil), nil
+			return mcpToolError(
+				classifyScanError(err),
+				fmt.Sprintf("failed to get workload manifest: %v", err),
+				map[string]any{
+					"resource_type": strings.ToLower(workloadKindStr),
+					"namespace":     namespaceStr,
+					"name":          workloadNameStr,
+				},
+			), nil
 		}
 		rawManifest, err = jsonMarshal(workloadObj)
 		if err != nil {
@@ -1497,13 +1150,14 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if toolErr != nil {
 			return toolErr, nil
 		}
-		if namespace == "*" {
-			namespace = ""
+		filters, toolErr := ksServer.parseScanFilters(arguments, namespace)
+		if toolErr != nil {
+			return toolErr, nil
 		}
-		key := fmt.Sprintf("framework_scan:%s:%s", namespace, url.QueryEscape(frameworkNameStr))
-		v, err := ksServer.doScanChan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
-			return frameworkScanFn(ksServer, scanCtx, namespace, frameworkNameStr)
-		})
+		key := scanFrameworkKey(namespace, frameworkNameStr, filters.keySuffix())
+		v, err := ksServer.doResultScan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
+			return frameworkScanFn(ksServer, scanCtx, namespace, frameworkNameStr, filters)
+		}, filters.limit)
 		if err != nil {
 			code := classifyScanError(err)
 			msg := classifyScanErrorMessage(code, "framework", err)
@@ -1512,22 +1166,23 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		responseBytes := v.([]byte)
 		return mcp.NewToolResultText(string(responseBytes)), nil
 	case "scan_controls":
-		namespace, toolErr := mcpStringArg(arguments, "namespace")
+		namespace, err := mcpScanNamespace(arguments)
+		if err != nil {
+			return mcpToolError(ErrCodeInvalidArgument, err.Error(), map[string]any{"argument": "namespace"}), nil
+		}
+		filters, toolErr := ksServer.parseScanFilters(arguments, namespace)
 		if toolErr != nil {
 			return toolErr, nil
-		}
-		if namespace == "*" {
-			namespace = ""
 		}
 		rawControlIDs, hasControlIDs := arguments["control_ids"]
 		controlIDs, toolErr := parseControlIDs(rawControlIDs, hasControlIDs)
 		if toolErr != nil {
 			return toolErr, nil
 		}
-		key := fmt.Sprintf("control_scan:%s:%s", namespace, url.QueryEscape(strings.Join(controlIDs, ",")))
-		v, err := ksServer.doScanChan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
-			return ksServer.ScanControls(scanCtx, namespace, controlIDs)
-		})
+		key := scanControlsKey(namespace, controlIDs, filters.keySuffix())
+		v, err := ksServer.doResultScan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
+			return controlsScanFn(ksServer, scanCtx, namespace, controlIDs, filters)
+		}, filters.limit)
 		if err != nil {
 			code := classifyScanError(err)
 			msg := classifyScanErrorMessage(code, "control", err)
@@ -1566,15 +1221,17 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if toolErr != nil {
 			return toolErr, nil
 		}
+		filters, toolErr := ksServer.parseScanFilters(arguments, namespace)
+		if toolErr != nil {
+			return toolErr, nil
+		}
 		// Every component here is caller-supplied, so each is escaped: an
 		// unescaped separator in one argument could otherwise collide with a
 		// different request's key and serve it that scan's results.
-		key := fmt.Sprintf("workload_scan:%s:%s:%s:%s",
-			url.QueryEscape(workload), url.QueryEscape(namespace),
-			url.QueryEscape(path), url.QueryEscape(framework))
-		v, err := ksServer.doScanChan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
-			return workloadScanFn(ksServer, scanCtx, workload, namespace, path, framework)
-		})
+		key := scanWorkloadKey(workload, namespace, path, framework, filters.keySuffix())
+		v, err := ksServer.doResultScan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
+			return workloadScanFn(ksServer, scanCtx, workload, namespace, path, framework, filters)
+		}, filters.limit)
 		if err != nil {
 			code := classifyScanError(err)
 			msg := classifyScanErrorMessage(code, "workload", err)
@@ -1588,13 +1245,35 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		}
 		return mcp.NewToolResultText(string(v.([]byte))), nil
 	case "list_frameworks":
-		result, err := ksServer.ListFrameworks(ctx)
+		search, toolErr := mcpStringArg(arguments, "search")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		result, err := ksServer.ListFrameworks(ctx, search)
 		if err != nil {
 			return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list frameworks: %v", err), nil), nil
 		}
 		return mcp.NewToolResultText(string(result)), nil
+	case "list_controls_config":
+		controlID, toolErr := mcpStringArg(arguments, "control_id")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		search, toolErr := mcpStringArg(arguments, "search")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		result, err := ksServer.ListControlsConfig(ctx, search, controlID)
+		if err != nil {
+			return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list controls config: %v", err), nil), nil
+		}
+		return mcp.NewToolResultText(string(result)), nil
 	case "list_controls":
 		framework, toolErr := mcpStringArg(arguments, "framework")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		search, toolErr := mcpStringArg(arguments, "search")
 		if toolErr != nil {
 			return toolErr, nil
 		}
@@ -1616,7 +1295,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if offset < 0 {
 			return mcpToolError(ErrCodeInvalidArgument, "offset must not be negative", map[string]any{"argument": "offset"}), nil
 		}
-		result, err := ksServer.ListControls(ctx, framework, limit, offset)
+		result, err := ksServer.ListControls(ctx, framework, search, limit, offset)
 		var unknown *unknownFrameworkError
 		if errors.As(err, &unknown) {
 			return mcpToolError(ErrCodeInvalidArgument, err.Error(),
@@ -1634,6 +1313,10 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		return mcp.NewToolResultText(string(result)), nil
 	case "create_admission_policy_binding":
 		return ksServer.CreateAdmissionPolicyBinding(ctx, arguments)
+	case "generate_vap":
+		return ksServer.GenerateVAP(ctx, arguments)
+	case "explain_control":
+		return ksServer.ExplainControl(ctx, arguments)
 	default:
 		return nil, fmt.Errorf("unknown tool: %s", name)
 	}
@@ -1643,12 +1326,14 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 // server. It only registers definitions; it starts no transport and contacts
 // no cluster, so tests can use it to enumerate the served tool surface.
 func registerTools(ksServer *KubescapeMcpserver) {
+	createScanResultsTool(ksServer)
 	createVulnerabilityToolsAndResources(ksServer)
 	createConfigurationsToolsAndResources(ksServer)
 	createRuntimeToolsAndResources(ksServer)
 	createRBACScanningTools(ksServer)
 	createNetworkScanningTools(ksServer)
 	createNetworkReachabilityTools(ksServer)
+	createWebhookCoverageTools(ksServer)
 	createMutatingAdmissionPolicyTools(ksServer)
 	createVulnerabilityExposureTools(ksServer)
 	createServiceExposureTools(ksServer)
@@ -1658,12 +1343,16 @@ func registerTools(ksServer *KubescapeMcpserver) {
 	createFrameworkScanningTools(ksServer)
 	createIaCScanningTools(ksServer)
 	createIaCControlScanningTool(ksServer)
+	createManifestScanningTool(ksServer)
 	createRemediationTools(ksServer)
+	createSuggestFixTools(ksServer)
+	createVerifyRemediationTools(ksServer)
 	createControlScanningTools(ksServer)
 	createWorkloadScanningTools(ksServer)
 	createPolicyListingTools(ksServer)
 	createAdvancedTools(ksServer)
 	createSecretExposureTools(ksServer)
+	createExplainControlTools(ksServer)
 }
 
 // validateMCPOptions validates and normalizes the transport and port arguments before
@@ -1689,6 +1378,7 @@ func mcpServerEntrypoint(ctx context.Context, transport string, port int, worksp
 	transport = normTransport
 
 	var workspace string
+	var workspaceRoot *os.Root
 	if len(workspaceOpt) > 0 && strings.TrimSpace(workspaceOpt[0]) != "" {
 		workspace = workspaceOpt[0]
 	} else if envWorkspace := os.Getenv("KUBESCAPE_WORKSPACE_DIR"); strings.TrimSpace(envWorkspace) != "" {
@@ -1700,6 +1390,11 @@ func mcpServerEntrypoint(ctx context.Context, transport string, port int, worksp
 			return fmt.Errorf("failed to resolve workspace directory %q: %w", workspace, err)
 		}
 		workspace = canonWorkspace
+		workspaceRoot, err = os.OpenRoot(workspace)
+		if err != nil {
+			return fmt.Errorf("failed to open workspace directory %q: %w", workspace, err)
+		}
+		defer workspaceRoot.Close()
 		logger.L().Info("Workspace root containment enabled", helpers.String("workspace", workspace))
 	} else {
 		logger.L().Warning("No --workspace configured: local IaC scans will run in unconstrained mode")
@@ -1728,9 +1423,10 @@ func mcpServerEntrypoint(ctx context.Context, transport string, port int, worksp
 	drp := getter.NewDownloadReleasedPolicy()
 
 	ksServer = &KubescapeMcpserver{
-		s:            s,
-		policyGetter: drp,
-		workspaceDir: workspace,
+		s:             s,
+		policyGetter:  drp,
+		workspaceDir:  workspace,
+		workspaceRoot: workspaceRoot,
 	}
 
 	// The policy bundle download can take well over a minute. Load it in the
@@ -1767,33 +1463,38 @@ func mcpServerEntrypoint(ctx context.Context, transport string, port int, worksp
 }
 
 func createRBACScanningTools(ksServer *KubescapeMcpserver) {
-	runRBACScanTool := mcp.NewTool(
-		"run_rbac_security_scan",
+	opts := []mcp.ToolOption{
 		mcp.WithDescription("Run an on-demand, live RBAC security scan (evaluating only over-permissive cluster bindings) and return the failed resources."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace",
 			mcp.Description("Namespace to scope the RBAC scan (optional, defaults to cluster-wide if omitted)"),
 		),
-	)
-
+	}
+	opts = append(opts, scanFilterOptions()...)
+	runRBACScanTool := mcp.NewTool("run_rbac_security_scan", opts...)
 	ksServer.s.AddTool(runRBACScanTool, ksServer.toolHandler(runRBACScanTool.Name))
 }
 
 func createNetworkScanningTools(ksServer *KubescapeMcpserver) {
-	runNetworkScanTool := mcp.NewTool(
-		"run_network_security_scan",
+	opts := []mcp.ToolOption{
 		mcp.WithDescription("Run an on-demand, live Network security scan (evaluating only ingress and egress block policies) and return the failed resources."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace",
 			mcp.Description("Namespace to scope the Network scan (optional, defaults to cluster-wide if omitted)"),
 		),
-	)
-
+	}
+	opts = append(opts, scanFilterOptions()...)
+	runNetworkScanTool := mcp.NewTool("run_network_security_scan", opts...)
 	ksServer.s.AddTool(runNetworkScanTool, ksServer.toolHandler(runNetworkScanTool.Name))
 }
 
 func createFrameworkScanningTools(ksServer *KubescapeMcpserver) {
-	runFrameworkScanTool := mcp.NewTool(
-		"run_framework_security_scan",
+	opts := []mcp.ToolOption{
 		mcp.WithDescription("Run an on-demand, live Framework security scan (e.g. nsa, mitre) and return the failed resources along with the compliance score."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace",
 			mcp.Description("Namespace to scope the Framework scan (optional, defaults to cluster-wide if omitted)"),
 		),
@@ -1801,15 +1502,17 @@ func createFrameworkScanningTools(ksServer *KubescapeMcpserver) {
 			mcp.Required(),
 			mcp.Description("Name of the framework to scan (e.g. nsa, mitre, cis-v1.23-t1.0.1)"),
 		),
-	)
-
+	}
+	opts = append(opts, scanFilterOptions()...)
+	runFrameworkScanTool := mcp.NewTool("run_framework_security_scan", opts...)
 	ksServer.s.AddTool(runFrameworkScanTool, ksServer.toolHandler(runFrameworkScanTool.Name))
 }
 
 func createIaCScanningTools(ksServer *KubescapeMcpserver) {
-	iacScanTool := mcp.NewTool(
-		"scan_local_iac",
+	opts := []mcp.ToolOption{
 		mcp.WithDescription("Scan local Infrastructure-as-Code (Helm charts, Kustomize, YAML) for security misconfigurations"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("path",
 			mcp.Required(),
 			mcp.Description("Absolute or relative path to the local directory or file (e.g., /path/to/helm-chart or /path/to/manifest.yaml)"),
@@ -1817,33 +1520,59 @@ func createIaCScanningTools(ksServer *KubescapeMcpserver) {
 		mcp.WithString("framework",
 			mcp.Description("Framework to scan against (optional, defaults to nsa)"),
 		),
-	)
-
+	}
+	opts = append(opts, iacScanFilterOptions()...)
+	iacScanTool := mcp.NewTool("scan_local_iac", opts...)
 	ksServer.s.AddTool(iacScanTool, ksServer.toolHandler(iacScanTool.Name))
 }
 
 func createIaCControlScanningTool(ksServer *KubescapeMcpserver) {
-	iacControlScanTool := mcp.NewTool(
-		"scan_local_iac_controls",
+	opts := []mcp.ToolOption{
 		mcp.WithDescription("Scan local Infrastructure-as-Code (Helm charts, Kustomize, YAML) for specific controls by control ID. Use list_controls to discover valid IDs. Prefer scan_local_iac when you want full framework coverage."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("path",
 			mcp.Required(),
 			mcp.Description("Absolute or relative path to the local directory or file (e.g., /path/to/helm-chart or /path/to/manifest.yaml)"),
 		),
 		withControlIDsProperty("Control IDs to scan against: a comma-separated string (e.g. \"C-0012,C-0017\") or an array of strings (e.g. [\"C-0012\",\"C-0017\"]). At least one ID is required."),
-	)
+	}
+	opts = append(opts, iacScanFilterOptions()...)
+	iacControlScanTool := mcp.NewTool("scan_local_iac_controls", opts...)
 	ksServer.s.AddTool(iacControlScanTool, ksServer.toolHandler(iacControlScanTool.Name))
 }
 
+func createManifestScanningTool(ksServer *KubescapeMcpserver) {
+	opts := []mcp.ToolOption{
+		mcp.WithDescription("Scan a Kubernetes YAML or JSON manifest string in memory for security misconfigurations, without requiring a file path. Supports multi-document YAML manifests."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithString("manifest",
+			mcp.Required(),
+			mcp.Description("Raw YAML or JSON Kubernetes manifest content (can contain multiple documents separated by '---')"),
+		),
+		mcp.WithString("framework",
+			mcp.Description("Framework to scan against (optional, defaults to nsa)"),
+		),
+		withOptionalControlIDsProperty("Control IDs to scan against: a comma-separated string (e.g. \"C-0012,C-0017\") or an array of strings (optional). Overrides framework when provided."),
+	}
+	opts = append(opts, iacScanFilterOptions()...)
+	manifestScanTool := mcp.NewTool("scan_manifest", opts...)
+	ksServer.s.AddTool(manifestScanTool, ksServer.toolHandler(manifestScanTool.Name))
+}
+
 func createControlScanningTools(ksServer *KubescapeMcpserver) {
-	runControlScanTool := mcp.NewTool(
-		"scan_controls",
+	opts := []mcp.ToolOption{
 		mcp.WithDescription("Run an on-demand, live security scan restricted to a given set of controls by control ID (e.g. C-0012, C-0017) and return the failed resources. Use list_controls to discover valid IDs first."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		withControlIDsProperty("Control IDs to scan: a comma-separated string (e.g. \"C-0012,C-0017\") or an array of strings (e.g. [\"C-0012\",\"C-0017\"]). At least one ID is required."),
 		mcp.WithString("namespace",
 			mcp.Description("Namespace to scope the scan (optional, defaults to cluster-wide if omitted)"),
 		),
-	)
+	}
+	opts = append(opts, scanFilterOptions()...)
+	runControlScanTool := mcp.NewTool("scan_controls", opts...)
 	ksServer.s.AddTool(runControlScanTool, ksServer.toolHandler(runControlScanTool.Name))
 }
 
@@ -1851,12 +1580,22 @@ func createPolicyListingTools(ksServer *KubescapeMcpserver) {
 	listFrameworksTool := mcp.NewTool(
 		"list_frameworks",
 		mcp.WithDescription("List the names of all security frameworks available for scanning (e.g. nsa, mitre, cis-v1.23-t1.0.1). Use a returned name as the framework_name argument to run_framework_security_scan."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithString("search",
+			mcp.Description("Optional substring to filter framework names case-insensitively (e.g. \"cis\")"),
+		),
 	)
 	listControlsTool := mcp.NewTool(
 		"list_controls",
-		mcp.WithDescription("List the available security controls with their IDs, names, and the frameworks they belong to. Returns total, returned, truncated, and controls; pass framework to filter and use next_offset to request the next page. Use a returned ID as a control_ids value in scan_controls."),
+		mcp.WithDescription("List the available security controls with their IDs, names, and the frameworks they belong to. Returns total, returned, truncated, and controls; pass framework or search to filter and use next_offset to request the next page. Use a returned ID as a control_ids value in scan_controls."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("framework",
 			mcp.Description("Only return the controls of this framework, e.g. \"NSA\" (optional, case-insensitive; see list_frameworks)"),
+		),
+		mcp.WithString("search",
+			mcp.Description("Substring to search for in control IDs, names, or frameworks (optional, case-insensitive; e.g. \"privileged\", \"container\", \"CIS-1.1\")"),
 		),
 		mcp.WithNumber("limit",
 			mcp.Description("Maximum number of controls to return (optional, default 100, maximum 500)"),
@@ -1865,10 +1604,23 @@ func createPolicyListingTools(ksServer *KubescapeMcpserver) {
 			mcp.Description("Number of controls to skip; pass the previous response's next_offset to get the next page (optional, default 0)"),
 		),
 	)
+	listControlsConfigTool := mcp.NewTool(
+		"list_controls_config",
+		mcp.WithDescription("List configurable control parameters, their resolved values, descriptions, and the security controls that consume them. Pass control_id to inspect parameters affecting a specific control, or search to filter by keyword."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithString("control_id",
+			mcp.Description("Optional control ID (e.g. \"C-0016\") to only list configuration inputs read by that control"),
+		),
+		mcp.WithString("search",
+			mcp.Description("Optional keyword to filter configuration entries by name, title, description, or control ID case-insensitively"),
+		),
+	)
 	listAdmissionPoliciesTool := mcp.NewTool(
 		"list_admission_policies",
 		mcp.WithDescription("List the ValidatingAdmissionPolicies in the CEL admission policy library embedded in Kubescape, with the Kubescape control each one implements (controlID), whether it reads parameters (takesParams), its failurePolicy and the resources it matches. Read-only: it does not create, bind or apply any policy. Kubescape's ValidatingAdmissionPolicy support is experimental."),
 		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 	)
 	createAdmissionPolicyBindingTool := mcp.NewTool(
 		"create_admission_policy_binding",
@@ -1882,18 +1634,30 @@ func createPolicyListingTools(ksServer *KubescapeMcpserver) {
 		mcp.WithArray("labels", mcp.WithStringItems(), mcp.Description("Object label selector entries as key=value or key==value")),
 		mcp.WithArray("resource_rules", mcp.WithStringItems(), mcp.Description("Restrict the binding to group/version/resource entries the policy already matches (e.g. apps/v1/deployments, /v1/pods). Omit to bind everything the policy matches")),
 		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+	)
+	generateVAPTool := mcp.NewTool(
+		"generate_vap",
+		mcp.WithDescription("Generate a ValidatingAdmissionPolicy manifest for a policy in the embedded CEL admission policy library, validated like `kubescape vap generate-policy`. Name the policy with exactly one of policy_name (see list_admission_policies) or control_id (e.g. C-0016). Only controls that already have a CEL/VAP implementation in the embedded library are supported; for anything else, an error is returned. Read-only: it returns the YAML in manifest and does not create or apply anything in a cluster. Kubescape's ValidatingAdmissionPolicy support is experimental."),
+		mcp.WithString("control_id", mcp.Description("Kubescape control ID whose policy to generate (e.g. C-0016). Exactly one of control_id or policy_name is required")),
+		mcp.WithString("policy_name", mcp.Description("Name of the ValidatingAdmissionPolicy to generate (see list_admission_policies). Exactly one of control_id or policy_name is required")),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 	)
 	validateScanSelectionTool := mcp.NewTool(
 		"validate_scan_selection",
 		mcp.WithDescription("Check, without running a scan, whether control identifiers resolve against the policy catalog the way scan_controls resolves them. Each identifier is a control ID (e.g. C-0286) or a framework section number (e.g. CIS-3.1.1), case-insensitive. Reports which identifiers resolve to which control, which are unknown, which section numbers are ambiguous, and which name a control already named by an earlier identifier. Read-only: it needs no cluster access. If the policy bundle is still loading or cannot be read it returns an error rather than reporting identifiers as unknown."),
 		withControlIDsProperty("Control identifiers to check: a comma-separated string (e.g. \"C-0012,CIS-3.1.1\") or an array of strings. At least one is required."),
 		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 	)
 	ksServer.s.AddTool(listFrameworksTool, ksServer.toolHandler(listFrameworksTool.Name))
 	ksServer.s.AddTool(listControlsTool, ksServer.toolHandler(listControlsTool.Name))
+	ksServer.s.AddTool(listControlsConfigTool, ksServer.toolHandler(listControlsConfigTool.Name))
 	ksServer.s.AddTool(validateScanSelectionTool, ksServer.toolHandler(validateScanSelectionTool.Name))
 	ksServer.s.AddTool(listAdmissionPoliciesTool, ksServer.toolHandler(listAdmissionPoliciesTool.Name))
 	ksServer.s.AddTool(createAdmissionPolicyBindingTool, ksServer.toolHandler(createAdmissionPolicyBindingTool.Name))
+	ksServer.s.AddTool(generateVAPTool, ksServer.toolHandler(generateVAPTool.Name))
 }
 
 func GetMCPServerCmd() *cobra.Command {

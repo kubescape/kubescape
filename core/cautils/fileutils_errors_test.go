@@ -3,7 +3,10 @@ package cautils
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -138,6 +141,184 @@ func TestLoadResourcesFromFilesKeepsFilesFoundBeforeDirectoryReadError(t *testin
 	assert.Len(t, workloads[valid], 1)
 }
 
+// makeUnreadableDir creates dir and makes it unreadable, skipping the test
+// where the filesystem doesn't enforce that for the test user.
+func makeUnreadableDir(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.Chmod(dir, 0))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := os.ReadDir(dir); err == nil {
+		t.Skip("filesystem permissions are not enforced for the test user")
+	}
+}
+
+// assertUnreadableDirectorySkip checks that the skipped folder is reported, so
+// it counts against scan coverage instead of only showing up in the log.
+func assertUnreadableDirectorySkip(t *testing.T, skips []SkippedManifest, dir string) {
+	t.Helper()
+	require.Len(t, skips, 1)
+	assert.Equal(t, dir, skips[0].Path)
+	assert.Contains(t, skips[0].Reason, ErrUnreadableDirectory.Error())
+	assert.NotContains(t, skips[0].Reason, filepath.Base(dir), "the reason must not repeat the path, it is hidden separately under --hide")
+}
+
+func TestLoadResourcesFromFilesKeepsFilesAfterDirectoryReadError(t *testing.T) {
+	dir := t.TempDir()
+	before := writeManifestFixture(t, dir, "a-valid.yaml", validPodManifest)
+	unreadable := filepath.Join(dir, "m-unreadable")
+	makeUnreadableDir(t, unreadable)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "z-dir"), 0o755))
+	after := writeManifestFixture(t, filepath.Join(dir, "z-dir"), "valid.yaml", validPodManifest)
+
+	files, errs := listFiles(dir, nil)
+	assert.ElementsMatch(t, []string{before, after}, files, "the walk goes on past the unreadable folder")
+	require.Len(t, errs, 1, "the read error is still reported")
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.NoError(t, err)
+	assert.Contains(t, workloads, before)
+	assert.Contains(t, workloads, after)
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestLoadResourcesFromFilesWithUnreadableDirectoryFirst(t *testing.T) {
+	dir := t.TempDir()
+	unreadable := filepath.Join(dir, ".data")
+	makeUnreadableDir(t, unreadable)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "deploy"), 0o755))
+	valid := writeManifestFixture(t, filepath.Join(dir, "deploy"), "pod.yaml", validPodManifest)
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.NoError(t, err, "an unreadable folder that sorts first doesn't fail the whole scan")
+	assert.Contains(t, workloads, valid)
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestLoadResourcesFromFilesWithOnlyAnUnreadableDirectoryFindsNoManifests(t *testing.T) {
+	dir := t.TempDir()
+	unreadable := filepath.Join(dir, "cache")
+	makeUnreadableDir(t, unreadable)
+
+	_, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.ErrorIs(t, err, ErrNoManifestFiles, "the other loaders (Terraform, Helm) still get to scan the input")
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestLoadResourcesFromFilesReportsUnreadableFolderInKustomizeInput(t *testing.T) {
+	dir := t.TempDir()
+	writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n- pod.yaml\n")
+	writeManifestFixture(t, dir, "pod.yaml", validPodManifest)
+	unreadable := filepath.Join(dir, "cache")
+	makeUnreadableDir(t, unreadable)
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.NoError(t, err)
+	assert.Empty(t, workloads, "the kustomize render loads the folder, not the plain-YAML loader")
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestNotInBuildSkips_ReportsUnreadableSubfolderOnce(t *testing.T) {
+	dir := t.TempDir()
+	kustomization := writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - pod.yaml\n")
+	pod := writeManifestFixture(t, dir, "pod.yaml", validPodManifest)
+	unreadable := filepath.Join(dir, "cache")
+	makeUnreadableDir(t, unreadable)
+
+	result := KustomizeRenderResult{
+		OriginFiles:        map[string]string{"pod": pod},
+		ownedSourcePathSet: newDirSet(pathAliasesForPaths([]string{kustomization, pod})),
+	}
+
+	skips := result.NotInBuildSkips(dir, nil, nil)
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestNotInBuildSkips_ReportsWorkspaceEscapingSymlinkWithoutReading(t *testing.T) {
+	workspace := resolvedTempDir(t)
+	kustomizeDir := filepath.Join(workspace, "app")
+	require.NoError(t, os.MkdirAll(kustomizeDir, 0o755))
+	kustomization := writeManifestFixture(t, kustomizeDir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - pod.yaml\n")
+	pod := writeManifestFixture(t, kustomizeDir, "pod.yaml", validPodManifest)
+
+	outside := resolvedTempDir(t)
+	// Invalid YAML ensures any read attempt would surface as a parse error instead.
+	outsideFile := writeManifestFixture(t, outside, "secret.yaml", "apiVersion: v1\nmetadata: [unterminated\n")
+	escapingLink := filepath.Join(kustomizeDir, "escape.yaml")
+	if err := os.Symlink(outsideFile, escapingLink); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	result := KustomizeRenderResult{
+		OriginFiles:        map[string]string{"pod": pod},
+		ownedSourcePathSet: newDirSet(pathAliasesForPaths([]string{kustomization, pod})),
+	}
+
+	skips := result.NotInBuildSkips(kustomizeDir, nil, nil, workspace)
+	require.Len(t, skips, 1)
+	assert.Equal(t, escapingLink, skips[0].Path)
+	assert.Equal(t, "file or symlink target escapes workspace root", skips[0].Reason)
+}
+
+func TestLoadResourcesFromFilesReportsUnreadableKustomizeRoot(t *testing.T) {
+	dir := t.TempDir()
+	kustomization := writeManifestFixture(t, dir, "kustomization.yaml", "resources: []\n")
+
+	// Allow direct lookups in the root while denying directory listings.
+	if runtime.GOOS == "windows" {
+		currentUser, err := user.Current()
+		require.NoError(t, err)
+		sid := "*" + currentUser.Uid
+		output, err := exec.Command("icacls", dir, "/deny", sid+":(RD)").CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		t.Cleanup(func() {
+			output, err := exec.Command("icacls", dir, "/remove:d", sid).CombinedOutput()
+			assert.NoError(t, err, "%s", output)
+		})
+	} else {
+		require.NoError(t, os.Chmod(dir, 0o111))
+		t.Cleanup(func() { assert.NoError(t, os.Chmod(dir, 0o700)) })
+	}
+	if _, err := os.ReadDir(dir); err == nil {
+		t.Skip("directory listing is allowed for the test user")
+	} else {
+		require.ErrorIs(t, err, os.ErrPermission)
+	}
+	_, err := os.Stat(kustomization)
+	require.NoError(t, err)
+	require.True(t, isKustomizeDirectory(dir))
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.ErrorIs(t, err, os.ErrPermission)
+	assert.ErrorContains(t, err, "failed to discover all manifest files")
+	assert.Empty(t, workloads)
+	assert.Empty(t, skips)
+}
+
+func TestLoadResourcesFromTerraformAfterDirectoryReadError(t *testing.T) {
+	dir := resolvedTempDir(t)
+	makeUnreadableDir(t, filepath.Join(dir, "cache"))
+	tfDir := filepath.Join(dir, "infra")
+	require.NoError(t, os.MkdirAll(tfDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(tfDir, "main.tf"), []byte(`
+resource "kubernetes_pod_v1" "app" {
+  metadata {
+    name = "app"
+  }
+  spec {
+    container {
+      name  = "app"
+      image = "nginx:1.27.0"
+    }
+  }
+}
+`), 0o600))
+
+	workloads, err := LoadResourcesFromTerraform(context.Background(), dir)
+	require.NoError(t, err)
+	assert.Contains(t, workloads, filepath.Join(tfDir, "main.tf"))
+}
+
 func TestListHelmChartDirsReportsMetadataIOErrorsAndKeepsValidCharts(t *testing.T) {
 	dir := t.TempDir()
 	validChart := filepath.Join(dir, "a-valid")
@@ -158,7 +339,7 @@ func TestListHelmChartDirsReportsMetadataIOErrorsAndKeepsValidCharts(t *testing.
 	assert.Contains(t, errors.Join(errs...).Error(), chartFile)
 }
 
-func TestHelmRenderedYAMLParseFailureMarksChartUnrendered(t *testing.T) {
+func TestHelmRenderedYAMLParseFailureFailsLoad(t *testing.T) {
 	dir := t.TempDir()
 	writeManifestFixture(t, dir, "Chart.yaml", "apiVersion: v2\nname: broken\nversion: 0.1.0\n")
 	templates := filepath.Join(dir, "templates")
@@ -173,12 +354,50 @@ func TestHelmRenderedYAMLParseFailureMarksChartUnrendered(t *testing.T) {
 	require.NotEmpty(t, renderErrs)
 	assert.Contains(t, errors.Join(renderErrs...).Error(), "failed to parse rendered Helm template")
 
-	_, _, renderedCharts, err := LoadResourcesFromHelmCharts(context.Background(), dir, HelmValueOptions{})
-	require.NoError(t, err)
-	assert.Empty(t, renderedCharts, "a chart with invalid rendered YAML must remain available to the plain-file fallback")
+	_, _, _, err = LoadResourcesFromHelmCharts(context.Background(), dir, HelmValueOptions{})
+	require.ErrorIs(t, err, ErrHelmRenderFailed)
+	assert.Contains(t, err.Error(), `chart "broken"`)
+}
+
+// writeUnloadableChart writes a chart under dir whose values.yaml is a YAML list,
+// which Helm refuses to load, so it is never rendered.
+func writeUnloadableChart(t *testing.T, dir string) {
+	t.Helper()
+	writeManifestFixture(t, dir, "Chart.yaml", "apiVersion: v2\nname: unloadable\nversion: 0.1.0\n")
+	writeManifestFixture(t, dir, "values.yaml", "- a\n- b\n")
+	templates := filepath.Join(dir, "templates")
+	require.NoError(t, os.Mkdir(templates, 0o700))
+	writeManifestFixture(t, templates, "sa.yaml", "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: sa\n")
+}
+
+func TestHelmChartLoadFailureFailsLoad(t *testing.T) {
+	dir := t.TempDir()
+	writeUnloadableChart(t, dir)
+	_, loadErr := NewHelmChart(dir)
+	require.Error(t, loadErr)
+
+	_, _, _, err := LoadResourcesFromHelmCharts(context.Background(), dir, HelmValueOptions{})
+
+	require.ErrorIs(t, err, ErrHelmLoadFailed)
+	assert.Contains(t, err.Error(), strconv.Quote(dir), "the error names the chart")
+	assert.Contains(t, err.Error(), loadErr.Error(), "the error carries the cause")
+}
+
+func TestNestedHelmChartLoadFailureIsSkipped(t *testing.T) {
+	dir := t.TempDir()
+	chartDir := filepath.Join(dir, "chart")
+	require.NoError(t, os.Mkdir(chartDir, 0o700))
+	writeUnloadableChart(t, chartDir)
+
+	workloads, _, renderedCharts, err := LoadResourcesFromHelmCharts(context.Background(), dir, HelmValueOptions{})
+
+	require.NoError(t, err, "a broken chart inside a broader scan must not fail the scan")
+	assert.Empty(t, workloads)
+	assert.Empty(t, renderedCharts)
 }
 
 func TestLoadResourcesFromKustomizeDirectoryPropagatesBuildFailure(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	dir := t.TempDir()
 	writeManifestFixture(t, dir, "kustomization.yaml", `apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -193,6 +412,204 @@ resources:
 	assert.Equal(t, dir, name)
 	assert.Contains(t, err.Error(), "failed to render Kustomize resources")
 	assert.Contains(t, err.Error(), "missing-deployment.yaml")
+	assert.ErrorIs(t, err, ErrManifestsNotLoaded)
+}
+
+func TestLoadResourcesFromKustomizeDirectoryMissingHelmIsFatal(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	dir := filepath.Join(kustomizeTestdataPath(), "helm")
+
+	_, _, err := LoadResourcesFromKustomizeDirectory(context.Background(), dir)
+
+	require.Error(t, err)
+	var executableError *exec.Error
+	require.ErrorAs(t, err, &executableError)
+	assert.NotErrorIs(t, err, ErrManifestsNotLoaded)
+}
+
+func TestLoadResourcesFromKustomizeDirectoryUnstartableHelmIsFatal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a missing shebang interpreter is a Unix executable-start failure")
+	}
+	bin := t.TempDir()
+	interpreter := filepath.Join(bin, "missing-interpreter")
+	helmPath := filepath.Join(bin, "helm")
+	require.NoError(t, os.WriteFile(helmPath, []byte("#!"+interpreter+"\n"), 0o600))
+	require.NoError(t, os.Chmod(helmPath, 0o700))
+	t.Setenv("PATH", bin)
+
+	_, _, err := LoadResourcesFromKustomizeDirectory(context.Background(), filepath.Join(kustomizeTestdataPath(), "helm"))
+
+	require.Error(t, err)
+	var pathError *os.PathError
+	require.ErrorAs(t, err, &pathError)
+	assert.Equal(t, "fork/exec", pathError.Op)
+	assert.NotErrorIs(t, err, ErrManifestsNotLoaded)
+}
+
+func TestLoadResourcesFromKustomizeDirectoryHelmErrors(t *testing.T) {
+	for _, layout := range []string{"root", "component", "generator", "component generator", "symlink configuration", "inline generator", "symlink generator", "List generator", "inline List generator", "symlink configuration generator", "directory generator"} {
+		for _, tc := range []struct {
+			name        string
+			version     string
+			versionExit bool
+			missing     bool
+			recoverable bool
+		}{
+			{name: "missing Helm", missing: true},
+			{name: "unsupported Helm", version: "v2.17.0"},
+			{name: "invalid version output", version: "not a version"},
+			{name: "version command failed", versionExit: true},
+			{name: "Helm v3 template error", version: "v3.15.0", recoverable: true},
+			{name: "Helm v4 template error", version: "v4.0.0", recoverable: true},
+		} {
+			t.Run(layout+"/"+tc.name, func(t *testing.T) {
+				bin := t.TempDir()
+				t.Setenv("PATH", bin)
+				if !tc.missing {
+					installHelmFailureCommand(t, bin, tc.version, tc.versionExit)
+				}
+				dir := t.TempDir()
+				chartRoot := dir
+				kind := "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n"
+				if strings.Contains(layout, "component") {
+					writeManifestFixture(t, dir, "kustomization.yaml", kind+"components: [component]\n")
+					chartRoot = filepath.Join(dir, "component")
+					require.NoError(t, os.Mkdir(chartRoot, 0o700))
+					kind = "apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\n"
+				}
+				config := "helmCharts:\n- name: test-chart\n"
+				if strings.Contains(layout, "generator") {
+					generator := "apiVersion: builtin\nkind: HelmChartInflationGenerator\nmetadata:\n  name: chart\nname: test-chart\n"
+					if strings.Contains(layout, "List") {
+						generator = "apiVersion: v1\nkind: List\nitems:\n- " + strings.ReplaceAll(strings.TrimSuffix(generator, "\n"), "\n", "\n  ") + "\n"
+					}
+					if strings.Contains(layout, "inline") {
+						config = "generators:\n- |\n    " + strings.ReplaceAll(strings.TrimSuffix(generator, "\n"), "\n", "\n    ") + "\n"
+					} else if layout == "directory generator" {
+						config = "generators: [generator-dir]\n"
+						genDir := filepath.Join(chartRoot, "generator-dir")
+						require.NoError(t, os.Mkdir(genDir, 0o700))
+						writeManifestFixture(t, genDir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: [helm.yaml]\n")
+						writeManifestFixture(t, genDir, "helm.yaml", generator)
+					} else {
+						config = "generators: [helm.yaml]\n"
+						file := "helm.yaml"
+						if layout == "symlink generator" {
+							file = "actual-generator.yaml"
+							if runtime.GOOS == "windows" {
+								t.Skip("symlink creation requires privileges on Windows")
+							}
+							require.NoError(t, os.Symlink(file, filepath.Join(chartRoot, "helm.yaml")))
+						}
+						writeManifestFixture(t, chartRoot, file, generator)
+					}
+				}
+				file := "kustomization.yaml"
+				if strings.HasPrefix(layout, "symlink configuration") {
+					file = "config.yaml"
+					if strings.Contains(layout, "generator") {
+						// Generators remain relative to chartRoot, not this target directory.
+						require.NoError(t, os.Mkdir(filepath.Join(chartRoot, "configuration"), 0o700))
+						file = filepath.Join("configuration", "config.yaml")
+					}
+					if runtime.GOOS == "windows" {
+						t.Skip("symlink creation requires privileges on Windows")
+					}
+					require.NoError(t, os.Symlink(file, filepath.Join(chartRoot, "kustomization.yaml")))
+				}
+				writeManifestFixture(t, chartRoot, file, kind+config)
+				chart := filepath.Join(chartRoot, "charts", "test-chart")
+				require.NoError(t, os.MkdirAll(chart, 0o700))
+				writeManifestFixture(t, chart, "Chart.yaml", "apiVersion: v2\nname: test-chart\nversion: 0.1.0\n")
+				writeManifestFixture(t, chart, "values.yaml", "{}\n")
+
+				_, _, err := LoadResourcesFromKustomizeDirectory(context.Background(), dir)
+
+				require.Error(t, err)
+				if tc.recoverable {
+					assert.ErrorIs(t, err, ErrManifestsNotLoaded)
+					assert.Contains(t, err.Error(), "invalid chart template")
+				} else {
+					assert.ErrorIs(t, err, ErrKustomizeHelmSetup)
+					assert.NotErrorIs(t, err, ErrManifestsNotLoaded)
+				}
+			})
+		}
+	}
+}
+
+func TestLoadResourcesFromKustomizeDirectoryDoesNotProbeHelmForPlainResource(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	dir := t.TempDir()
+	writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: [helm.yaml, invalid.yaml]\n")
+	writeManifestFixture(t, dir, "helm.yaml", "apiVersion: builtin\nkind: HelmChartInflationGenerator\nmetadata:\n  name: plain-resource\n")
+	writeManifestFixture(t, dir, "invalid.yaml", "kind: [unclosed\n")
+
+	_, _, err := LoadResourcesFromKustomizeDirectory(context.Background(), dir)
+
+	require.ErrorIs(t, err, ErrManifestsNotLoaded)
+	assert.NotErrorIs(t, err, ErrKustomizeHelmSetup)
+}
+
+func TestLoadResourcesFromKustomizeDirectoryNonHelmMissingResourceStaysRecoverable(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	dir := filepath.Join(t.TempDir(), "helm-charts", "app")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: [helm-values.yaml]\n")
+
+	_, _, err := LoadResourcesFromKustomizeDirectory(context.Background(), dir)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrManifestsNotLoaded)
+	assert.NotErrorIs(t, err, ErrKustomizeHelmSetup)
+}
+
+// A missing resource named like the Helm command is still a missing resource:
+// kustomize reports it as a path error on .../helm, which is not Helm failing to
+// run, so the input stays recoverable and Helm isn't blamed.
+func TestLoadResourcesFromKustomizeDirectoryMissingResourceNamedHelmStaysRecoverable(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	for _, resource := range []string{"helm", "../helm"} {
+		t.Run(resource, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "app")
+			require.NoError(t, os.MkdirAll(dir, 0o700))
+			writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: ["+resource+"]\n")
+
+			_, _, err := LoadResourcesFromKustomizeDirectory(context.Background(), dir)
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrManifestsNotLoaded)
+			assert.NotErrorIs(t, err, ErrKustomizeHelmSetup)
+		})
+	}
+}
+
+func TestIsKustomizeHelmErrorOnlyForAFailureToStartHelm(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "helm")
+	assert.False(t, isKustomizeHelmError(fmt.Errorf("accumulating resources: %w", &os.PathError{Op: "lstat", Path: missing, Err: os.ErrNotExist}), "helm"), "a missing path named helm")
+	assert.True(t, isKustomizeHelmError(fmt.Errorf("running helm: %w", &os.PathError{Op: "fork/exec", Path: missing, Err: os.ErrPermission}), missing), "helm that can't be started")
+}
+
+// The version probe can succeed independently of rendering the chart.
+func installHelmFailureCommand(t *testing.T, bin, version string, versionExit bool) {
+	t.Helper()
+	versionCommand := "echo " + version
+	if versionExit {
+		versionCommand = "exit 1"
+	}
+	name := "helm"
+	script := "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then\n  " + versionCommand + "\nelse\n  echo 'invalid chart template' >&2\n  exit 1\nfi\n"
+	if runtime.GOOS == "windows" {
+		name = "helm.bat"
+		if versionExit {
+			versionCommand = "exit /b 1"
+		}
+		script = "@echo off\r\nif \"%1\"==\"version\" (\r\n  " + versionCommand + "\r\n) else (\r\n  echo invalid chart template 1>&2\r\n  exit /b 1\r\n)\r\n"
+	}
+	path := filepath.Join(bin, name)
+	require.NoError(t, os.WriteFile(path, []byte(script), 0o600))
+	require.NoError(t, os.Chmod(path, 0o700))
 }
 
 func TestLoadResourcesFromKustomizeDirectoryNoopsForPlainDirectory(t *testing.T) {
@@ -389,19 +806,19 @@ func TestLoadResourcesFromFilesTreatsTemplateSyntaxOutsideChartsAsCorruption(t *
 	assert.Contains(t, skips[0].Reason, "parse error")
 }
 
-// The plain-file fallback for a chart whose render failed must keep its drops
-// visible: templated templates are recorded as unrendered Helm templates,
-// while static siblings are still scanned.
+// Every template of a chart whose render failed is recorded as skipped, static
+// or not, while plain manifests and CRDs around it are still scanned.
 func TestLoadResourcesFromFilesRecordsUnrenderedChartTemplatesAsSkips(t *testing.T) {
 	testDir := helmChartLayoutPath()
 
 	workloads, skips, err := LoadResourcesFromFiles(context.Background(), testDir, testDir, nil)
 
 	require.NoError(t, err)
-	staticTemplate := filepath.Join(testDir, "mychart", "templates", "serviceaccount.yaml")
-	require.Contains(t, workloads, staticTemplate, "static templates must still be scanned when their chart did not render")
+	assert.Contains(t, workloads, filepath.Join(testDir, "plain-pod.yaml"))
+	assert.Contains(t, workloads, filepath.Join(testDir, "mychart", "crds", "widget.yaml"))
+	assert.NotContains(t, workloads, filepath.Join(testDir, "mychart", "templates", "serviceaccount.yaml"))
 
-	require.Len(t, skips, 2)
+	require.Len(t, skips, 8)
 	for _, skip := range skips {
 		assert.True(t, strings.HasPrefix(skip.Reason, "unrendered Helm template"), "unexpected skip reason %q", skip.Reason)
 		assert.Contains(t, skip.Path, filepath.Join("templates"), "templated files outside templates/ must not be classified as unrendered")

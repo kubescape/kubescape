@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -203,9 +204,11 @@ func TestSaveInFile(t *testing.T) {
 
 		require.EqualValues(t, policy, retrieved)
 
-		info, err := os.Stat(target)
-		require.NoError(t, err)
-		require.Equal(t, savedJSONFileMode, info.Mode().Perm())
+		if runtime.GOOS != "windows" { // Windows has no Unix permission bits
+			info, err := os.Stat(target)
+			require.NoError(t, err)
+			require.Equal(t, savedJSONFileMode, info.Mode().Perm())
+		}
 	})
 
 	t.Run("should save data as JSON (new target folder)", func(t *testing.T) {
@@ -257,6 +260,9 @@ func TestSaveInFilePreservesExistingFileWhenCommitFails(t *testing.T) {
 }
 
 func TestSaveInFilePreservesExistingPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no Unix permission bits")
+	}
 	target := filepath.Join(t.TempDir(), "controls.json")
 	require.NoError(t, os.WriteFile(target, []byte(`{"old":true}`), 0o600))
 
@@ -322,7 +328,7 @@ func TestSaveInFileConcurrentWritersAlwaysPublishCompleteJSON(t *testing.T) {
 	}()
 
 	for {
-		contents, err := os.ReadFile(target)
+		contents, err := readPolicyFile(target)
 		require.NoError(t, err)
 		var published map[string]any
 		require.NoError(t, json.Unmarshal(contents, &published), "readers must never observe a partially written cache entry")
@@ -398,6 +404,72 @@ func TestHttpRespToString_ErrorCodeLessThan200(t *testing.T) {
 	result, err := httpRespToString(resp)
 	assert.EqualError(t, err, "http-error: '', reason: 'test response'")
 	assert.Equal(t, "test response", result)
+}
+
+func TestHttpRespToString_BoundedRead(t *testing.T) {
+	t.Parallel()
+
+	t.Run("excessive ContentLength is rejected before allocation without panic", func(t *testing.T) {
+		t.Parallel()
+		resp := &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: 1 << 60, // Exceeds slice memory allocation limits
+			Body:          io.NopCloser(strings.NewReader("small")),
+		}
+		res, err := httpRespToString(resp)
+		assert.Empty(t, res)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrHTTPResponseBodyTooLarge), "expected ErrHTTPResponseBodyTooLarge, got: %v", err)
+	})
+
+	t.Run("body stream exceeding limit is bounded and errors", func(t *testing.T) {
+		t.Parallel()
+		oversized := io.LimitReader(&repeatingByteReader{b: 'a'}, MaxHTTPResponseBodyBytes+10)
+		resp := &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: -1, // Unknown / chunked length
+			Body:          io.NopCloser(oversized),
+		}
+		res, err := httpRespToString(resp)
+		assert.Empty(t, res)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrHTTPResponseBodyTooLarge), "expected ErrHTTPResponseBodyTooLarge, got: %v", err)
+	})
+
+	t.Run("valid response within size bounds succeeds", func(t *testing.T) {
+		t.Parallel()
+		content := "valid payload response"
+		resp := &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: int64(len(content)),
+			Body:          io.NopCloser(strings.NewReader(content)),
+		}
+		res, err := httpRespToString(resp)
+		require.NoError(t, err)
+		assert.Equal(t, content, res)
+	})
+
+	t.Run("nil response or nil body returns empty string and nil error", func(t *testing.T) {
+		t.Parallel()
+		res, err := httpRespToString(nil)
+		require.NoError(t, err)
+		assert.Empty(t, res)
+
+		res, err = httpRespToString(&http.Response{Body: nil})
+		require.NoError(t, err)
+		assert.Empty(t, res)
+	})
+}
+
+type repeatingByteReader struct {
+	b byte
+}
+
+func (r *repeatingByteReader) Read(p []byte) (n int, err error) {
+	for i := range p {
+		p[i] = r.b
+	}
+	return len(p), nil
 }
 
 func TestSetHeaders(t *testing.T) {

@@ -877,18 +877,20 @@ func TestRunWorkloadScan_LiveClusterPath(t *testing.T) {
 	respBytes, err := ksServer.RunWorkloadScan(context.Background(), "Deployment/nginx", "", "", "nsa")
 	require.NoError(t, err)
 	assert.Contains(t, string(respBytes), `"warning":`)
-	assert.Contains(t, string(respBytes), `"namespace_defaulted": true`)
 
 	var resp struct {
-		FrameworkName   string `json:"framework_name"`
-		TotalControls   int    `json:"total_controls"`
-		TotalFailed     int    `json:"total_failed"`
-		ReturnedFailed  int    `json:"returned_failed"`
-		Truncated       bool   `json:"truncated"`
-		FailedResources []any  `json:"failed_resources"`
+		FrameworkName   string              `json:"framework_name"`
+		TotalControls   int                 `json:"total_controls"`
+		TotalFailed     int                 `json:"total_failed"`
+		ReturnedFailed  int                 `json:"returned_failed"`
+		Truncated       bool                `json:"truncated"`
+		FailedResources []any               `json:"failed_resources"`
+		TargetResource  *TargetResourceInfo `json:"target_resource"`
 	}
 	err = json.Unmarshal(respBytes, &resp)
 	require.NoError(t, err)
+	require.NotNil(t, resp.TargetResource)
+	assert.True(t, resp.TargetResource.NamespaceDefaulted)
 
 	assert.Greater(t, resp.TotalControls, 0)
 	assert.GreaterOrEqual(t, resp.TotalFailed, 0)
@@ -942,7 +944,7 @@ func stubWorkloadScan(t *testing.T) *struct{ workload, namespace, path, framewor
 	got := &struct{ workload, namespace, path, framework string }{}
 	orig := workloadScanFn
 	t.Cleanup(func() { workloadScanFn = orig })
-	workloadScanFn = func(_ *KubescapeMcpserver, _ context.Context, workload, namespace, path, framework string) ([]byte, error) {
+	workloadScanFn = func(_ *KubescapeMcpserver, _ context.Context, workload, namespace, path, framework string, _ ...scanFilterArgs) ([]byte, error) {
 		got.workload, got.namespace, got.path, got.framework = workload, namespace, path, framework
 		return []byte(`{"total_failed":0}`), nil
 	}
@@ -1073,7 +1075,7 @@ func TestCallTool_ScanWorkload_ForwardsArguments(t *testing.T) {
 func TestCallTool_ScanWorkload_ScanFailureIsToolError(t *testing.T) {
 	orig := workloadScanFn
 	t.Cleanup(func() { workloadScanFn = orig })
-	workloadScanFn = func(_ *KubescapeMcpserver, _ context.Context, _, ns, _, _ string) ([]byte, error) {
+	workloadScanFn = func(_ *KubescapeMcpserver, _ context.Context, _, ns, _, _ string, _ ...scanFilterArgs) ([]byte, error) {
 		baseErr := fmt.Errorf("resource nginx was not found: %w", resourcehandler.ErrResourceNotFound)
 		if ns == "" {
 			return nil, &defaultedNamespaceError{err: baseErr, hint: mcpNamespaceDefaultedHint}

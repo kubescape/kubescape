@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -235,22 +236,20 @@ func (handler *HTTPHandler) runQueuedScan(scanReq *scanRequestParams) {
 	}
 	if handler.state.isCancelled(scanReq.scanID) {
 		logger.L().Info("skipping cancelled scan", helpers.String("scanID", scanReq.scanID))
-		if scanReq.resp != nil {
-			select {
-			case scanReq.resp <- &utilsmetav1.Response{
-				ID:       scanReq.scanID,
-				Type:     utilsapisv1.ErrorScanResponseType,
-				Response: fmt.Sprintf("scan '%s' was cancelled", scanReq.scanID),
-			}:
-			default:
-			}
-		}
-		deliverScanCallback(scanReq, callbackStatusFailed, "scan cancelled")
 		// The scan never reaches core.Scan, which would otherwise remove its
 		// exceptions temp file. The worker owns the dequeued request.
+		// Clean up request resources and release server state before unblocking
+		// waiters or firing callbacks (matching executeScan) so callers never
+		// observe isBusy == true or lingering temp files after waking up.
 		scanReq.releaseScanInfo()
 		handler.state.releaseCancel(scanReq.scanID)
 		handler.state.setNotBusy(scanReq.scanID)
+		feedScanResponse(scanReq, &utilsmetav1.Response{
+			ID:       scanReq.scanID,
+			Type:     utilsapisv1.ErrorScanResponseType,
+			Response: fmt.Sprintf("scan '%s' was cancelled", scanReq.scanID),
+		})
+		deliverScanCallback(scanReq, callbackStatusFailed, "scan cancelled")
 		return
 	}
 	handler.executeScan(scanReq)
@@ -388,6 +387,52 @@ func (e *ScanFailedError) Error() string {
 	return e.Message
 }
 
+var errResultFileTooLarge = errors.New("file exceeds maximum allowed size")
+
+// openBoundedResultFile opens path for reading, verifies it is a regular file, and
+// reads up to limit bytes. O_NONBLOCK prevents opening a FIFO from waiting for a
+// writer, and descriptor-based validation ensures a path swapped after stat cannot slip past (CWE-400).
+func openBoundedResultFile(path string, limit int64) ([]byte, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, os.ErrNotExist
+	}
+	cleaned := filepath.Clean(path)
+	statInfo, err := os.Stat(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if !statInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", path)
+	}
+
+	file, err := os.OpenFile(cleaned, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", path)
+	}
+
+	if limit <= 0 {
+		limit = cautils.GetMaxFileSize()
+	}
+
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return data[:limit], fmt.Errorf("%w: %q exceeds maximum allowed size (%d bytes)", errResultFileTooLarge, path, limit)
+	}
+	return data, nil
+}
+
 func readResultsFile(fileID string) (json.RawMessage, error) {
 	parsedUUID, err := uuid.Parse(fileID)
 	if err != nil {
@@ -396,6 +441,7 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 	}
 	cleanID := parsedUUID.String()
 
+	limit := cautils.GetMaxFileSize()
 	extensions := []string{"", ".json"}
 
 	// Failed artifacts win over success artifacts. HandleResults writes the
@@ -404,15 +450,22 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 	// success file is stale data that must not mask the failure.
 	for _, ext := range extensions {
 		path := filepath.Join(FailedOutputDir, cleanID+ext)
-		f, err := os.ReadFile(path)
+		f, err := openBoundedResultFile(path, limit)
 		if err == nil {
 			return nil, &ScanFailedError{Message: string(f)}
+		}
+		if errors.Is(err, errResultFileTooLarge) {
+			msg := string(f)
+			if msg == "" {
+				msg = err.Error()
+			}
+			return nil, &ScanFailedError{Message: msg}
 		}
 	}
 
 	for _, ext := range extensions {
 		path := filepath.Join(OutputDir, cleanID+ext)
-		f, err := os.ReadFile(path)
+		f, err := openBoundedResultFile(path, limit)
 		if err == nil {
 			// Retain the existing structural validation against PostureReport,
 			// then return the original JSON so additive output fields survive.
@@ -526,9 +579,16 @@ func defaultScanInfo() *cautils.ScanInfo {
 	scanInfo.Local = envToBool("KS_KEEP_LOCAL", false)           // do not publish results to Kubescape SaaS
 	scanInfo.EnableRegoPrint = envToBool("KS_REGO_PRINT", false) // print rego rules
 	// Only set HostSensorEnabled when explicitly configured; leaving it nil allows
-	// auto-detection of node-agent CRDs in getHostSensorHandler.
-	if val, ok := os.LookupEnv("KS_ENABLE_HOST_SCANNER"); ok {
-		scanInfo.HostSensorEnabled.SetBool(boolutils.StringToBool(val))
+	// auto-detection of node-agent CRDs in getHostSensorHandler. Like KS_SUBMIT,
+	// an unparsable value must not become an explicit false that silently disables
+	// auto-detection - warn and leave it unset instead. Lower-casing keeps every
+	// casing of "true" that boolutils.StringToBool accepted.
+	if raw, ok := os.LookupEnv("KS_ENABLE_HOST_SCANNER"); ok {
+		if v, err := strconv.ParseBool(strings.ToLower(strings.TrimSpace(raw))); err == nil {
+			scanInfo.HostSensorEnabled.SetBool(v)
+		} else {
+			logger.L().Warning("ignoring unparsable KS_ENABLE_HOST_SCANNER value", helpers.String("value", raw))
+		}
 	}
 	if !envToBool("KS_DOWNLOAD_ARTIFACTS", false) {
 		scanInfo.UseArtifactsFrom = getter.DefaultLocalStore // Load files from cache (this will prevent kubescape fom downloading the artifacts every time)
@@ -539,14 +599,16 @@ func defaultScanInfo() *cautils.ScanInfo {
 
 func envToBool(env string, defaultValue bool) bool {
 	if d, ok := os.LookupEnv(env); ok {
-		return boolutils.StringToBool(d)
+		return boolutils.StringToBool(strings.TrimSpace(d))
 	}
 	return defaultValue
 }
 
 func envToString(env string, defaultValue string) string {
 	if d, ok := os.LookupEnv(env); ok {
-		return d
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
+			return trimmed
+		}
 	}
 	return defaultValue
 }

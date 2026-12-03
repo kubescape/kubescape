@@ -530,6 +530,38 @@ func TestGitLabImageScan_LocationHasFile(t *testing.T) {
 		"a platform-specific finding must not share an id with an unspecified one")
 }
 
+// A match without a CVE carries the GitHub or distro advisory ID instead. GitLab
+// shows the identifier type and links its URL, so those must not be typed "cve"
+// and linked to an NVD page that doesn't exist.
+func TestGitLabImageScan_IdentifierFollowsAdvisoryType(t *testing.T) {
+	withID := func(id string) match.Match {
+		return match.Match{
+			Package: grypepkg.Package{ID: grypepkg.ID("pkg-" + id), Name: "lib-" + id, Version: "1.0.0"},
+			Vulnerability: vulnerability.Vulnerability{
+				Metadata: &vulnerability.Metadata{ID: id, Severity: "High"},
+			},
+		}
+	}
+	imageScanData := []cautils.ImageScanData{{
+		Image:   "nginx:1.25",
+		Matches: match.NewMatches(withID("CVE-2026-0001"), withID("GHSA-abcd-efgh-ijkl"), withID("ALAS-2026-1234")),
+	}}
+
+	report := gitLabImageReportFor(t, imageScanData)
+	require.Len(t, report.Vulnerabilities, 3)
+	got := map[string]gitLabIdentifier{}
+	for _, v := range report.Vulnerabilities {
+		require.Len(t, v.Identifiers, 1)
+		got[v.Identifiers[0].Value] = v.Identifiers[0]
+	}
+
+	assert.Equal(t, gitLabIdentifier{Type: "cve", Name: "CVE-2026-0001", Value: "CVE-2026-0001",
+		URL: "https://nvd.nist.gov/vuln/detail/CVE-2026-0001"}, got["CVE-2026-0001"])
+	assert.Equal(t, gitLabIdentifier{Type: "ghsa", Name: "GHSA-abcd-efgh-ijkl", Value: "GHSA-abcd-efgh-ijkl",
+		URL: "https://github.com/advisories/GHSA-abcd-efgh-ijkl"}, got["GHSA-abcd-efgh-ijkl"])
+	assert.Equal(t, gitLabIdentifier{Type: "alas", Name: "ALAS-2026-1234", Value: "ALAS-2026-1234"}, got["ALAS-2026-1234"])
+}
+
 // TestGitLabImageScan_VersionKeyAlwaysPresent guards against #2782's schema violation:
 // location.dependency.version is required, but omitempty silently drops it when a
 // package has no version string. Emitting "version": "" is valid; omitting the key isn't.
@@ -652,6 +684,25 @@ func TestGitLabSASTPrintConfigurationScan_SolutionFieldPopulated(t *testing.T) {
 	assert.Contains(t, vuln.Solution, "spec.template.spec.containers[0].securityContext.privileged")
 }
 
+func TestGitLabSASTActionPrintNilReport(t *testing.T) {
+	tmp, err := os.CreateTemp("", "gitlab-sast-nil-*.json")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+	})
+
+	gp := NewGitLabSASTPrinter(false)
+	gp.writer = tmp
+
+	session := &cautils.OPASessionObj{Report: nil}
+	assert.NotPanics(t, func() {
+		err := gp.ActionPrint(context.Background(), session, nil)
+		assert.Error(t, err)
+		assert.Equal(t, "failed to write results in GitLab SAST format: no data provided", err.Error())
+	})
+}
+
 // TestGitLabSASTPrintConfigurationScan_NilResourceDoesNotPanic verifies that a resourceID
 // present in ResourcesResult but absent from AllResources degrades gracefully.
 // The vulnerability must still be emitted and the solution key must be absent
@@ -688,4 +739,153 @@ func TestGitLabSASTPrintConfigurationScan_NilResourceDoesNotPanic(t *testing.T) 
 	// solution key must be absent from JSON entirely when resource is missing
 	assert.NotContains(t, string(raw), `"solution"`,
 		"solution key must be omitted from JSON when resource is absent from AllResources")
+}
+
+func TestGitLabImageScan_ExploitDetails(t *testing.T) {
+	exploited := match.Match{
+		Package: grypepkg.Package{ID: "pkg-1", Name: "openssl", Version: "3.0.0"},
+		Vulnerability: vulnerability.Vulnerability{
+			Metadata: &vulnerability.Metadata{
+				ID:             "CVE-2026-0001",
+				Severity:       "Critical",
+				KnownExploited: []vulnerability.KnownExploited{{CVE: "CVE-2026-0001"}},
+				EPSS:           []vulnerability.EPSS{{CVE: "CVE-2026-0001", EPSS: 0.639, Percentile: 0.99}},
+			},
+		},
+	}
+	notExploited := match.Match{
+		Package: grypepkg.Package{ID: "pkg-2", Name: "zlib", Version: "1.3"},
+		Vulnerability: vulnerability.Vulnerability{
+			Metadata: &vulnerability.Metadata{ID: "CVE-2026-0002", Severity: "Low"},
+		},
+	}
+	withoutMetadata := match.Match{
+		Package:       grypepkg.Package{ID: "pkg-3", Name: "musl", Version: "1.2"},
+		Vulnerability: vulnerability.Vulnerability{Reference: vulnerability.Reference{ID: "GHSA-aaaa-bbbb-cccc"}},
+	}
+
+	report := gitLabImageReportFor(t, []cautils.ImageScanData{{
+		Image:   "nginx:1.25",
+		Matches: match.NewMatches(exploited, notExploited, withoutMetadata),
+	}})
+	require.Len(t, report.Vulnerabilities, 3)
+
+	byID := map[string]gitLabVulnerability{}
+	for _, v := range report.Vulnerabilities {
+		byID[v.Identifiers[0].Value] = v
+	}
+
+	assert.Equal(t, map[string]gitLabDetail{
+		"kev":  {Name: "Known exploited (CISA KEV)", Type: "value", Value: true},
+		"epss": {Name: "EPSS exploit probability", Type: "text", Value: "63.9% (99th)"},
+	}, byID["CVE-2026-0001"].Details)
+	assert.Equal(t, map[string]gitLabDetail{
+		"kev": {Name: "Known exploited (CISA KEV)", Type: "value", Value: false},
+	}, byID["CVE-2026-0002"].Details)
+	assert.Nil(t, byID["GHSA-aaaa-bbbb-cccc"].Details, "unknown KEV status must not be reported as false")
+}
+
+func TestGitLabSASTActionPrint_NilWriterReturnsError(t *testing.T) {
+	ctx := context.Background()
+	gp := NewGitLabSASTPrinter(false)
+	require.Nil(t, gp.writer)
+
+	// Posture scan data with nil writer returns descriptive error and does not panic
+	session := gitLabSessionFixture(t, "C-0057", 8.0)
+	err := gp.ActionPrint(ctx, session, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "output writer is nil")
+
+	// Image scan data with nil writer returns descriptive error and does not panic
+	imageData := []cautils.ImageScanData{{Image: "alpine:latest"}}
+	err = gp.ActionPrint(ctx, nil, imageData)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "output writer is nil")
+}
+
+func TestGitLabSAST_NilReceiverSafety(t *testing.T) {
+	var gp *GitLabSASTPrinter
+
+	assert.NotPanics(t, func() {
+		err := gp.ActionPrint(context.Background(), nil, nil)
+		assert.Error(t, err)
+	})
+
+	assert.NotPanics(t, func() {
+		err := gp.CloseWriter()
+		assert.NoError(t, err)
+	})
+
+	assert.NotPanics(t, func() {
+		err := gp.SetWriter(context.Background(), "")
+		assert.Error(t, err)
+	})
+
+	assert.NotPanics(t, func() {
+		gp.Score(100)
+		gp.PrintNextSteps()
+	})
+}
+
+func TestGitLabAdvisoryIdentifier(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		wantType string
+		wantName string
+		wantURL  string
+	}{
+		{
+			name:     "clean CVE ID",
+			input:    "CVE-2024-1234",
+			wantType: "cve",
+			wantName: "CVE-2024-1234",
+			wantURL:  "https://nvd.nist.gov/vuln/detail/CVE-2024-1234",
+		},
+		{
+			name:     "whitespace-padded CVE ID",
+			input:    "  CVE-2024-1234  ",
+			wantType: "cve",
+			wantName: "CVE-2024-1234",
+			wantURL:  "https://nvd.nist.gov/vuln/detail/CVE-2024-1234",
+		},
+		{
+			name:     "whitespace-padded GHSA ID",
+			input:    " GHSA-xxxx-yyyy-zzzz ",
+			wantType: "ghsa",
+			wantName: "GHSA-xxxx-yyyy-zzzz",
+			wantURL:  "https://github.com/advisories/GHSA-xxxx-yyyy-zzzz",
+		},
+		{
+			name:     "whitespace-padded distro advisory ID",
+			input:    " ALAS2-2024-001 ",
+			wantType: "alas2",
+			wantName: "ALAS2-2024-001",
+			wantURL:  "",
+		},
+		{
+			name:     "whitespace-only ID",
+			input:    "   ",
+			wantType: "advisory",
+			wantName: "unknown",
+			wantURL:  "",
+		},
+		{
+			name:     "empty ID",
+			input:    "",
+			wantType: "advisory",
+			wantName: "unknown",
+			wantURL:  "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := gitLabAdvisoryIdentifier(tt.input)
+			assert.Equal(t, tt.wantType, got.Type)
+			assert.Equal(t, tt.wantName, got.Name)
+			assert.Equal(t, tt.wantName, got.Value)
+			assert.Equal(t, tt.wantURL, got.URL)
+		})
+	}
 }

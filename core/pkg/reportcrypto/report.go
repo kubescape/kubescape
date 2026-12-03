@@ -4,9 +4,16 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 
+	"github.com/kubescape/k8s-interface/cloudsupport"
+	"github.com/kubescape/k8s-interface/cloudsupport/apis"
+	cloudsupportv1 "github.com/kubescape/k8s-interface/cloudsupport/v1"
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
+	"github.com/kubescape/opa-utils/objectsenvelopes/hostsensor"
+	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	k8sjson "k8s.io/apimachinery/pkg/util/json"
@@ -56,6 +63,10 @@ func DecryptReport(data, masterKey []byte) ([]byte, error) {
 		return nil, err
 	}
 
+	if err := decryptor.decryptStringField(decryptor.report, "clusterName", "clusterName", decryptIfEncrypted); err != nil {
+		return nil, err
+	}
+
 	if err := decryptor.decryptResources(); err != nil {
 		return nil, err
 	}
@@ -73,6 +84,13 @@ func DecryptReport(data, masterKey []byte) ([]byte, error) {
 	}
 
 	if err := decryptor.decryptNamespaceSummaries(); err != nil {
+		return nil, err
+	}
+
+	if err := decryptor.decryptExceptionAudit(); err != nil {
+		return nil, err
+	}
+	if err := decryptor.decryptScanCoverage(); err != nil {
 		return nil, err
 	}
 	if err := decryptor.validateNoEncryptedValues(); err != nil {
@@ -273,7 +291,7 @@ func (d *reportDecryptor) decryptResource(resource rawObject, context string) (s
 	if err := k8sjson.Unmarshal(objectRaw, &object); err != nil {
 		return "", "", fmt.Errorf("failed to parse %s.object: %w", context, err)
 	}
-	workload := workloadinterface.NewWorkloadObj(object)
+	workload := resourceEnvelope(object)
 
 	if err := DecryptResourceMetadata(workload, d.dek); err != nil {
 		return "", "", fmt.Errorf("failed to decrypt %s metadata: %w", context, err)
@@ -290,12 +308,26 @@ func (d *reportDecryptor) decryptResource(resource rawObject, context string) (s
 	if err := DecryptContainerMetadata(workload, d.dek); err != nil {
 		return "", "", fmt.Errorf("failed to decrypt %s containers: %w", context, err)
 	}
+	if err := DecryptRBACBindingReferences(workload, d.dek); err != nil {
+		return "", "", fmt.Errorf("failed to decrypt %s rbac references: %w", context, err)
+	}
 
 	updatedObject, err := json.Marshal(workload.GetWorkload())
 	if err != nil {
 		return "", "", fmt.Errorf("failed to marshal %s.object: %w", context, err)
 	}
 	resource["object"] = updatedObject
+
+	// An RBAC User or Group subject has no sourcePath of its own: its ID is made
+	// from its related objects', which can start it with "path=".
+	// All other local resources whose ID starts with "path=" must have a valid sourcePath.
+	if strings.HasPrefix(oldID, "path=") && !isRBACSubject(workload) {
+		// File-scan IDs include the restored sourcePath, including its document index.
+		if path, ok := workload.GetObject()[localworkload.PathKey].(string); !ok || path == "" {
+			return "", "", fmt.Errorf("cannot restore %s.resourceID: local resource has no valid sourcePath", context)
+		}
+	}
+
 	if !hasUsableWorkloadID(workload) {
 		if err := d.decryptSource(resource, context); err != nil {
 			return "", "", err
@@ -304,6 +336,14 @@ func (d *reportDecryptor) decryptResource(resource rawObject, context string) (s
 	}
 
 	newID := workload.GetID()
+	// Ordinary file-manifest IDs must be rebuilt as local workload IDs to include
+	// the restored sourcePath and document index. Rego response vectors already
+	// produce their composite IDs via workload.GetID().
+	if strings.HasPrefix(oldID, "path=") {
+		if _, isRego := workload.(*objectsenvelopes.RegoResponseVectorObject); !isRego {
+			newID = localworkload.NewLocalWorkload(workload.GetObject()).GetID()
+		}
+	}
 
 	if oldID != "" || newID != "" {
 		resource["resourceID"], err = json.Marshal(newID)
@@ -317,6 +357,74 @@ func (d *reportDecryptor) decryptResource(resource rawObject, context string) (s
 	}
 
 	return oldID, newID, nil
+}
+
+type apiServerInfoEnvelope struct {
+	*cloudsupport.ApiServerInfo
+}
+
+func newApiServerInfoEnvelope(object map[string]any) (*apiServerInfoEnvelope, error) {
+	raw, err := json.Marshal(object)
+	if err != nil {
+		return nil, err
+	}
+	var info cloudsupport.ApiServerInfo
+	if err := k8sjson.Unmarshal(raw, &info); err != nil {
+		return nil, err
+	}
+	return &apiServerInfoEnvelope{ApiServerInfo: &info}, nil
+}
+
+func (c *apiServerInfoEnvelope) SetObject(object map[string]any) {
+	raw, err := json.Marshal(object)
+	if err != nil {
+		return
+	}
+	_ = k8sjson.Unmarshal(raw, c.ApiServerInfo)
+}
+
+// resourceEnvelope wraps a report resource object in the envelope whose
+// SetName and SetNamespace the anonymizer encrypted it through, so the same
+// fields and exact resource IDs are restored.
+// Typed envelopes (host sensor, cloud provider, API server, and
+// Rego response vector) reconstruct their specific resource ID formats; all other
+// Kubernetes workloads fall back to standard WorkloadObj so their labels,
+// annotations, and containers can be decrypted.
+func resourceEnvelope(object map[string]any) workloadinterface.IMetadata {
+	if objectsenvelopes.IsTypeRegoResponseVector(object) {
+		return objectsenvelopes.NewRegoResponseVectorObject(object)
+	}
+	if hostsensor.IsTypeTypeHostSensor(object) {
+		if env := hostsensor.NewHostSensorDataEnvelope(object); !isNilEnvelope(env) {
+			return env
+		}
+	}
+	if apis.IsTypeDescriptiveInfoFromCloudProvider(object) {
+		if env := cloudsupportv1.NewDescriptiveInfoFromCloudProvider(object); !isNilEnvelope(env) {
+			return env
+		}
+	}
+	if object["kind"] == "APIServerInfo" && object["apiVersion"] == cloudsupport.ApiServerInfoApiVersion {
+		if env, err := newApiServerInfoEnvelope(object); err == nil {
+			return env
+		}
+	}
+	return workloadinterface.NewWorkloadObj(object)
+}
+
+// isNilEnvelope reports whether NewObject returned a nil pointer held in a
+// non-nil interface. The host sensor and cloud provider constructors do that
+// when an object carries their apiVersion but does not decode into their struct.
+func isNilEnvelope(o workloadinterface.IMetadata) bool {
+	if o == nil {
+		return true
+	}
+	switch v := reflect.ValueOf(o); v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
 }
 
 // decryptSource restores a resource source without discarding unknown fields.
@@ -419,6 +527,10 @@ func (d *reportDecryptor) remapResult(result rawObject, resultIndex int) error {
 
 	for controlIndex := range controls {
 		controlContext := fmt.Sprintf("%s.controls[%d]", context, controlIndex)
+		if err := d.decryptControlEvidence(controls[controlIndex], controlContext); err != nil {
+			return err
+		}
+
 		rulesRaw, ok := controls[controlIndex]["rules"]
 		if !ok || isJSONNull(rulesRaw) {
 			continue
@@ -527,6 +639,47 @@ func (d *reportDecryptor) remapRule(rule rawObject, context string) error {
 	return nil
 }
 
+// decryptControlEvidence restores the value of each evidence entry attached to
+// a control. Evidence values are copies of resource fields, so they carry the
+// same ciphertext the anonymizer wrote into the resource.
+func (d *reportDecryptor) decryptControlEvidence(control rawObject, context string) error {
+	evidenceRaw, ok := control["evidence"]
+	if !ok || isJSONNull(evidenceRaw) {
+		return nil
+	}
+
+	evidence, err := decodeObjectArray(evidenceRaw, context+".evidence")
+	if err != nil {
+		return err
+	}
+
+	for i := range evidence {
+		valueContext := fmt.Sprintf("%s.evidence[%d].value", context, i)
+		value, ok, err := optionalString(evidence[i], "value", valueContext)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+
+		restored, err := decryptEmbeddedCiphertexts(value, d.dek)
+		if err != nil {
+			return fmt.Errorf("failed to restore %s: %w", valueContext, err)
+		}
+		evidence[i]["value"], err = json.Marshal(restored)
+		if err != nil {
+			return fmt.Errorf("failed to marshal %s: %w", valueContext, err)
+		}
+	}
+
+	control["evidence"], err = json.Marshal(evidence)
+	if err != nil {
+		return fmt.Errorf("failed to marshal %s.evidence: %w", context, err)
+	}
+	return nil
+}
+
 // decryptRuleExceptions restores the name, GUID and reason of the exceptions
 // attached to a rule, the fields anonymizer's exceptionTransformer encrypts.
 // Other exception fields, including ones unknown to this version, are left as
@@ -565,6 +718,182 @@ func (d *reportDecryptor) decryptRuleExceptions(rule rawObject, context string) 
 	if err != nil {
 		return fmt.Errorf("failed to marshal %s: %w", exceptionsContext, err)
 	}
+	return nil
+}
+
+// decryptExceptionAudit restores the --audit-exceptions report: each item's
+// exception name, and the ID, namespace and name of every resource it
+// matched. Resource IDs go through the report-wide mapping, so an audited
+// resource points at its decrypted result again. Fields unknown to this
+// version are kept at every level.
+func (d *reportDecryptor) decryptExceptionAudit() error {
+	audit, ok, err := optionalObject(d.report, "exceptionAudit", "exceptionAudit")
+	if err != nil || !ok {
+		return err
+	}
+	itemsRaw, ok := audit["items"]
+	if !ok || isJSONNull(itemsRaw) {
+		return nil
+	}
+	items, err := decodeObjectArray(itemsRaw, "exceptionAudit.items")
+	if err != nil {
+		return err
+	}
+
+	for i := range items {
+		itemContext := fmt.Sprintf("exceptionAudit.items[%d]", i)
+		if err := d.decryptStringField(items[i], "name", itemContext+".name", decryptEmbeddedCiphertexts); err != nil {
+			return err
+		}
+
+		matchesRaw, ok := items[i]["matchedResources"]
+		if !ok || isJSONNull(matchesRaw) {
+			continue
+		}
+		matchesContext := itemContext + ".matchedResources"
+		matches, err := decodeObjectArray(matchesRaw, matchesContext)
+		if err != nil {
+			return err
+		}
+		for j := range matches {
+			matchContext := fmt.Sprintf("%s[%d]", matchesContext, j)
+			if err := d.remapStringField(matches[j], "resourceID", matchContext+".resourceID"); err != nil {
+				return err
+			}
+			for _, field := range []string{"namespace", "name"} {
+				if err := d.decryptStringField(matches[j], field, matchContext+"."+field, decryptIfEncrypted); err != nil {
+					return err
+				}
+			}
+		}
+		if items[i]["matchedResources"], err = json.Marshal(matches); err != nil {
+			return fmt.Errorf("failed to marshal %s: %w", matchesContext, err)
+		}
+	}
+
+	if audit["items"], err = json.Marshal(items); err != nil {
+		return fmt.Errorf("failed to marshal exceptionAudit.items: %w", err)
+	}
+	if d.report["exceptionAudit"], err = json.Marshal(audit); err != nil {
+		return fmt.Errorf("failed to marshal exceptionAudit: %w", err)
+	}
+	return nil
+}
+
+// decryptStringField restores one optional string field of object in place
+// with decrypt.
+func (d *reportDecryptor) decryptStringField(object rawObject, field, context string, decrypt func(string, *ReportKey) (string, error)) error {
+	value, ok, err := optionalString(object, field, context)
+	if err != nil || !ok {
+		return err
+	}
+	restored, err := decrypt(value, d.dek)
+	if err != nil {
+		return fmt.Errorf("failed to decrypt %s: %w", context, err)
+	}
+	if object[field], err = json.Marshal(restored); err != nil {
+		return fmt.Errorf("failed to marshal %s: %w", context, err)
+	}
+	return nil
+}
+
+// decryptScanCoverage restores encrypted identities embedded in scan coverage
+// diagnostics while preserving fields unknown to this version.
+func (d *reportDecryptor) decryptScanCoverage() error {
+	coverage, ok, err := optionalObject(d.report, "scanCoverage", "scanCoverage")
+	if err != nil || !ok {
+		return err
+	}
+
+	// Skipped manifests have a standalone encrypted path as well as
+	// ciphertext embedded in their diagnostic reason.
+	skippedRaw, ok := coverage["skippedManifests"]
+	if ok && !isJSONNull(skippedRaw) {
+		skipped, err := decodeObjectArray(skippedRaw, "scanCoverage.skippedManifests")
+		if err != nil {
+			return err
+		}
+
+		for i := range skipped {
+			context := fmt.Sprintf("scanCoverage.skippedManifests[%d]", i)
+
+			if err := d.decryptStringField(
+				skipped[i], "path", context+".path", decryptIfEncrypted,
+			); err != nil {
+				return err
+			}
+
+			if err := d.decryptStringField(
+				skipped[i], "reason", context+".reason", decryptEmbeddedCiphertexts,
+			); err != nil {
+				return err
+			}
+		}
+
+		coverage["skippedManifests"], err = json.Marshal(skipped)
+		if err != nil {
+			return fmt.Errorf("failed to marshal scanCoverage.skippedManifests: %w", err)
+		}
+	}
+
+	coverageArrays := []struct {
+		field  string
+		fields []string
+	}{
+		{field: "failedGVRPulls", fields: []string{"error"}},
+		{field: "partialGVRPulls", fields: []string{"selector", "error"}},
+		{field: "policyDegradations", fields: []string{"reason"}},
+		{field: "notEvaluatedControls", fields: []string{"reason"}},
+	}
+
+	for _, item := range coverageArrays {
+		if err := d.decryptCoverageStringArray(coverage, item.field, item.fields...); err != nil {
+			return err
+		}
+	}
+
+	d.report["scanCoverage"], err = json.Marshal(coverage)
+	if err != nil {
+		return fmt.Errorf("failed to marshal scanCoverage: %w", err)
+	}
+
+	return nil
+}
+
+// decryptCoverageStringArray decrypts embedded ciphertexts in selected string
+// fields of a scan coverage array while retaining unknown fields in each entry.
+func (d *reportDecryptor) decryptCoverageStringArray(
+	coverage rawObject,
+	field string,
+	stringFields ...string,
+) error {
+	raw, ok := coverage[field]
+	if !ok || isJSONNull(raw) {
+		return nil
+	}
+
+	entries, err := decodeObjectArray(raw, "scanCoverage."+field)
+	if err != nil {
+		return err
+	}
+
+	for i := range entries {
+		for _, stringField := range stringFields {
+			context := fmt.Sprintf("scanCoverage.%s[%d].%s", field, i, stringField)
+
+			if err := d.decryptStringField(
+				entries[i], stringField, context, decryptEmbeddedCiphertexts,
+			); err != nil {
+				return err
+			}
+		}
+	}
+
+	coverage[field], err = json.Marshal(entries)
+	if err != nil {
+		return fmt.Errorf("failed to marshal scanCoverage.%s: %w", field, err)
+	}
+
 	return nil
 }
 
@@ -767,12 +1096,38 @@ func isIrreversibleResourceID(id string) bool {
 }
 
 // hasUsableWorkloadID guards against degenerate IDs such as "////" produced by
-// malformed or non-Kubernetes JSON objects.
+// malformed or non-Kubernetes JSON objects. A RegoResponseVectorObject (for
+// example an RBAC User or Group) may omit apiVersion while still identifying
+// itself via kind, name, and relatedObjects.
 func hasUsableWorkloadID(workload workloadinterface.IMetadata) bool {
-	return workload != nil &&
-		strings.TrimSpace(workload.GetApiVersion()) != "" &&
+	if workload == nil {
+		return false
+	}
+	if _, ok := workload.(*objectsenvelopes.RegoResponseVectorObject); ok {
+		return strings.TrimSpace(workload.GetKind()) != "" &&
+			strings.TrimSpace(workload.GetName()) != ""
+	}
+	return strings.TrimSpace(workload.GetApiVersion()) != "" &&
 		strings.TrimSpace(workload.GetKind()) != "" &&
 		strings.TrimSpace(workload.GetName()) != ""
+}
+
+// isRBACSubject reports whether workload represents an RBAC User or Group subject
+// with apiGroup "rbac.authorization.k8s.io".
+func isRBACSubject(workload workloadinterface.IMetadata) bool {
+	rego, ok := workload.(*objectsenvelopes.RegoResponseVectorObject)
+	if !ok {
+		return false
+	}
+	kind := rego.GetKind()
+	if kind != "User" && kind != "Group" {
+		return false
+	}
+	if apiGroup, ok := rego.GetObject()["apiGroup"].(string); ok && apiGroup != "" {
+		return apiGroup == "rbac.authorization.k8s.io"
+	}
+	group, _, _ := strings.Cut(rego.GetApiVersion(), "/")
+	return group == "rbac.authorization.k8s.io"
 }
 
 // validateNoEncryptedValues fails closed if any ciphertext remains outside the

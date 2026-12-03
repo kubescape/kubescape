@@ -9,8 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -76,20 +76,51 @@ func getCacheFilePath(clusterName, resourceName string) (string, error) {
 	return getCacheFilePathForVersion(clusterName, resourceName, hostSensorCacheFormatVersion)
 }
 
+// sanitizeCacheKeyComponent strips path separators and directory traversal elements
+// so the component is safe to use as part of a cache filename without escaping the cache root (CWE-22).
+func sanitizeCacheKeyComponent(component, defaultVal string) string {
+	cleaned := strings.ReplaceAll(component, "/", "_")
+	cleaned = strings.ReplaceAll(cleaned, "\\", "_")
+	cleaned = strings.ReplaceAll(cleaned, ":", "_")
+	for strings.Contains(cleaned, "..") {
+		cleaned = strings.ReplaceAll(cleaned, "..", "_")
+	}
+	for strings.Contains(cleaned, "__") {
+		cleaned = strings.ReplaceAll(cleaned, "__", "_")
+	}
+	cleaned = strings.Trim(cleaned, "_ \t\r\n")
+	if cleaned == "" || cleaned == "." {
+		return defaultVal
+	}
+	return cleaned
+}
+
 func getCacheFilePathForVersion(clusterName, resourceName, version string) (string, error) {
 	dir, err := getCacheDir()
 	if err != nil {
 		return "", err
 	}
 
-	safeClusterName := strings.ReplaceAll(clusterName, "/", "_")
-	safeClusterName = strings.ReplaceAll(safeClusterName, ":", "_")
-	safeClusterName = strings.ReplaceAll(safeClusterName, "\\", "_")
-	if safeClusterName == "" {
-		safeClusterName = "default"
+	safeClusterName := sanitizeCacheKeyComponent(clusterName, "default")
+	safeResourceName := sanitizeCacheKeyComponent(resourceName, "unknown")
+	safeVersion := sanitizeCacheKeyComponent(version, hostSensorCacheFormatVersion)
+
+	filename := fmt.Sprintf("%s-%s-%s-%s.json.gz", safeClusterName, clusterIdentity(), safeResourceName, safeVersion)
+	if filepath.Base(filename) != filename {
+		return "", fmt.Errorf("invalid host-sensor cache filename: %q", filename)
 	}
 
-	return filepath.Join(dir, fmt.Sprintf("%s-%s-%s-%s.json.gz", safeClusterName, clusterIdentity(), resourceName, version)), nil
+	targetPath := filepath.Join(dir, filename)
+
+	// Enforce strict path containment: target path must reside strictly inside cache dir
+	cleanDir := filepath.Clean(dir)
+	cleanPath := filepath.Clean(targetPath)
+	rel, err := filepath.Rel(cleanDir, cleanPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("host-sensor cache path %q traverses outside cache directory %q", targetPath, dir)
+	}
+
+	return cleanPath, nil
 }
 
 // removeLegacyCacheEntry deletes a pre-partial-tracking v1 entry best-effort:
@@ -103,6 +134,42 @@ func removeLegacyCacheEntry(clusterName, resourceName string) {
 	if err := os.Remove(legacyPath); err != nil && !os.IsNotExist(err) {
 		logger.L().Debug("failed to remove legacy host-sensor cache entry", helpers.String("path", legacyPath), helpers.Error(err))
 	}
+}
+
+// openHostSensorCacheFile opens path for reading, verifies it is a regular file,
+// and rejects non-regular files (FIFOs, sockets, device nodes, directories).
+// O_NONBLOCK ensures that opening a FIFO without a writer returns immediately
+// instead of hanging indefinitely (CWE-400), and descriptor-based validation
+// guards against TOCTOU races.
+func openHostSensorCacheFile(path string) (*os.File, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, os.ErrNotExist
+	}
+	cleaned := filepath.Clean(path)
+	statInfo, err := os.Stat(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if !statInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", path)
+	}
+
+	file, err := os.OpenFile(cleaned, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+		return nil, fmt.Errorf("%q is not a regular file", path)
+	}
+
+	return file, nil
 }
 
 func loadFromCache(clusterName, resourceName string) ([]hostsensor.HostSensorDataEnvelope, error) {
@@ -135,21 +202,25 @@ func loadFromCache(clusterName, resourceName string) ([]hostsensor.HostSensorDat
 		return nil, fmt.Errorf("cache expired")
 	}
 
-	f, err := os.Open(filepath.Clean(path))
+	f, err := openHostSensorCacheFile(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 
-	gr, err := gzip.NewReader(f)
+	limit := cautils.GetMaxFileSize()
+	gr, err := gzip.NewReader(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, err
 	}
 	defer gr.Close()
 
-	data, err := io.ReadAll(io.LimitReader(gr, maxHostSensorCachePayloadBytes))
+	data, err := io.ReadAll(io.LimitReader(gr, maxHostSensorCachePayloadBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(data)) > maxHostSensorCachePayloadBytes {
+		return nil, fmt.Errorf("host sensor cache payload exceeds %d bytes limit", maxHostSensorCachePayloadBytes)
 	}
 
 	var envelopes []hostsensor.HostSensorDataEnvelope

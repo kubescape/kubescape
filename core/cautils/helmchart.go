@@ -1,15 +1,21 @@
 package cautils
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	posixpath "path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -20,10 +26,8 @@ import (
 	helmchart "helm.sh/helm/v3/pkg/chart"
 	helmloader "helm.sh/helm/v3/pkg/chart/loader"
 	helmchartutil "helm.sh/helm/v3/pkg/chartutil"
-	"helm.sh/helm/v3/pkg/cli"
-	helmvalues "helm.sh/helm/v3/pkg/cli/values"
 	helmengine "helm.sh/helm/v3/pkg/engine"
-	helmgetter "helm.sh/helm/v3/pkg/getter"
+	helmignore "helm.sh/helm/v3/pkg/ignore"
 	k8sversion "k8s.io/apimachinery/pkg/util/version"
 	componentversion "k8s.io/component-base/version"
 )
@@ -41,7 +45,21 @@ func IsHelmDirectory(path string) (bool, error) {
 // Dependency resolution belongs to an explicit Helm operation, never a scan:
 // downloader.Manager.Build can fetch remote content and write into the chart.
 func NewHelmChart(path string) (*HelmChart, error) {
-	chart, err := helmloader.Load(path)
+	cleaned := filepath.Clean(path)
+	statInfo, err := os.Stat(cleaned)
+	if err != nil {
+		return nil, err
+	}
+
+	var chart *helmchart.Chart
+	if statInfo.IsDir() {
+		if err := validateHelmChartDir(cleaned); err != nil {
+			return nil, err
+		}
+		chart, err = helmloader.Load(cleaned)
+	} else {
+		chart, err = loadBoundedHelmArchiveFile(cleaned)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -139,6 +157,76 @@ func loadedUnpackedDependency(parent *helmchart.Chart, directory string) *helmch
 	return nil
 }
 
+// copyChartTree copies c and its dependencies deeply enough for
+// chartutil.ProcessDependenciesWithMerge to work on the copy. That function
+// replaces each chart's dependency list and Values, and edits the entries of
+// Metadata.Dependencies (Name for an alias, Enabled, ImportValues), so those
+// are copied. Templates, files and the values maps themselves are only read,
+// and stay shared with c.
+func copyChartTree(c *helmchart.Chart) *helmchart.Chart {
+	out := *c
+	if c.Metadata != nil {
+		metadata := *c.Metadata
+		// Keep a nil list nil: Helm skips a chart whose list is nil.
+		if c.Metadata.Dependencies != nil {
+			metadata.Dependencies = make([]*helmchart.Dependency, len(c.Metadata.Dependencies))
+			for i, dependency := range c.Metadata.Dependencies {
+				if dependency != nil {
+					dependencyCopy := *dependency
+					metadata.Dependencies[i] = &dependencyCopy
+				}
+			}
+		}
+		out.Metadata = &metadata
+	}
+	dependencies := make([]*helmchart.Chart, 0, len(c.Dependencies()))
+	for _, dependency := range c.Dependencies() {
+		dependencies = append(dependencies, copyChartTree(dependency))
+	}
+	// SetDependencies also points each copied dependency's parent at out.
+	out.SetDependencies(dependencies...)
+	return &out
+}
+
+// templateSourcePaths maps the engine path of each template in processed, a
+// copy of original that chartutil.ProcessDependenciesWithMerge has worked on,
+// to the engine path of the same template in original. An aliased dependency
+// renders under charts/<alias>, which does not exist on disk; its templates
+// are read from the dependency it was copied from, so the workloads they
+// render keep the source file, provenance and evidence of that dependency.
+// Two aliases of one dependency both map to it.
+func templateSourcePaths(original, processed *helmchart.Chart, out map[string]string) {
+	originalPath, processedPath := original.ChartFullPath(), processed.ChartFullPath()
+	for _, template := range processed.Templates {
+		out[processedPath+"/"+template.Name] = originalPath + "/" + template.Name
+	}
+	for _, dependency := range processed.Dependencies() {
+		if source := sourceDependency(original, dependency); source != nil {
+			templateSourcePaths(source, dependency, out)
+		}
+	}
+}
+
+// sourceDependency returns the dependency of original that processed, a
+// dependency of its processed copy, was copied from. Helm renames an aliased
+// copy, so it is matched on the files it was loaded from, which every copy
+// keeps.
+func sourceDependency(original, processed *helmchart.Chart) *helmchart.Chart {
+	for _, dependency := range original.Dependencies() {
+		if sameFiles(dependency.Raw, processed.Raw) {
+			return dependency
+		}
+	}
+	return nil
+}
+
+// sameFiles reports whether a and b hold the same files in the same order.
+func sameFiles(a, b []*helmchart.File) bool {
+	return slices.EqualFunc(a, b, func(x, y *helmchart.File) bool {
+		return x.Name == y.Name && bytes.Equal(x.Data, y.Data)
+	})
+}
+
 func (hc *HelmChart) GetDefaultValues() map[string]any {
 	return hc.chart.Values
 }
@@ -203,28 +291,47 @@ func (hc *HelmChart) GetWorkloadsWithCapabilities(values map[string]any, release
 	if !releaseOpts.IsInstall && !releaseOpts.IsUpgrade {
 		releaseOpts.IsInstall = true
 	}
-	vals, err := helmchartutil.ToRenderValues(hc.chart, values, releaseOpts, caps)
+	// Like helm template, resolve the dependencies against the values before
+	// rendering: drop subcharts that a condition or tag disables, render each
+	// alias as its own subchart reading the values under its alias, and apply
+	// import-values. Helm does this by editing the chart, so edit a copy:
+	// ownsUnpackedDependency and Provenance need hc.chart to keep matching
+	// the charts/ tree on disk.
+	chart := copyChartTree(hc.chart)
+	if err := helmchartutil.ProcessDependenciesWithMerge(chart, values); err != nil {
+		return nil, []error{err}
+	}
+	vals, err := helmchartutil.ToRenderValues(chart, values, releaseOpts, caps)
 	if err != nil {
 		return nil, []error{err}
 	}
-	sourceToFile, err := helmengine.Render(hc.chart, vals)
+	sourceToFile, err := helmengine.Render(chart, vals)
 	if err != nil {
 		return nil, []error{err}
 	}
+	sourcePaths := make(map[string]string)
+	templateSourcePaths(hc.chart, chart, sourcePaths)
 
 	workloads := make(map[string][]workloadinterface.IMetadata)
 	var errs []error
 
 	for path, renderedYaml := range sourceToFile {
-		if !IsYaml(strings.ToLower(path)) {
+		// Skip NOTES.txt and other text, but keep every extension Helm treats
+		// as a manifest (.yaml, .yml and .json, see chart.hasManifestExtension).
+		// As Helm does, rendered JSON is read with the YAML reader below.
+		if !IsYaml(path) && !IsJson(path) {
 			continue
 		}
 
-		firstPathSeparatorIndex := strings.Index(path, "/")
+		sourcePath := path
+		if source, ok := sourcePaths[path]; ok {
+			sourcePath = source
+		}
+		firstPathSeparatorIndex := strings.Index(sourcePath, "/")
 		if firstPathSeparatorIndex == -1 {
 			continue
 		}
-		absPath := filepath.Join(hc.path, path[firstPathSeparatorIndex:])
+		absPath := filepath.Join(hc.path, sourcePath[firstPathSeparatorIndex:])
 
 		// The resolver (locationresolver.go, via getDocIndex/ResolveLocation)
 		// reads its line numbers from the source *template* file on disk at
@@ -325,7 +432,9 @@ func (hc *HelmChart) GetWorkloadsWithCapabilities(values map[string]any, release
 			continue
 		}
 
-		workloads[absPath] = []workloadinterface.IMetadata{}
+		// Each alias of a dependency renders its templates again, so
+		// several rendered files can share one source file: keep the
+		// workloads of every render.
 		for i := range wls {
 			lw := localworkload.NewLocalWorkload(wls[i].GetObject())
 			// i is the workload ordinal, and indexable[i] is only set where
@@ -418,12 +527,482 @@ func isListEnvelope(doc []byte) bool {
 	if err := yaml.Unmarshal(doc, &decoded); err != nil {
 		return true
 	}
-	obj, ok := convertYamlToJson(decoded).(map[string]any)
+	converted, err := convertYamlToJson(decoded)
+	if err != nil {
+		return true
+	}
+	obj, ok := converted.(map[string]any)
 	if !ok {
 		return false
 	}
 	_, isList, err := listEnvelopeKind(obj)
 	return isList || err != nil
+}
+
+var (
+	// ErrHelmTemplateNotRegular is returned when a Helm template file is not a regular file.
+	ErrHelmTemplateNotRegular = errors.New("helm template file is not a regular file")
+	// ErrHelmTemplateTooLarge is returned when a Helm template file exceeds the maximum allowed size.
+	ErrHelmTemplateTooLarge = errors.New("helm template file exceeds maximum size limit")
+)
+
+// openHelmTemplateFile opens path for reading and rejects anything but a regular file.
+// A pre-open stat check prevents opening device nodes (e.g. tape or character devices).
+// O_NONBLOCK keeps opening a FIFO from waiting for a writer, and descriptor-based
+// validation ensures a path swapped after stat cannot slip past.
+func openHelmTemplateFile(path string) (*os.File, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, os.ErrNotExist
+	}
+	cleaned := filepath.Clean(path)
+	statInfo, err := os.Stat(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if statInfo.IsDir() {
+		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrHelmTemplateNotRegular)
+	}
+	if !statInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q", ErrHelmTemplateNotRegular, path)
+	}
+
+	file, err := os.OpenFile(cleaned, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		file.Close()
+		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrHelmTemplateNotRegular)
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+		return nil, fmt.Errorf("%w: %q", ErrHelmTemplateNotRegular, path)
+	}
+	return file, nil
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// boundedArchiveStreamReader bounds total decompressed bytes read from gzip into tar.Reader,
+// including PAX/GNU metadata records and padding, against a fixed stream budget
+// (helmloader.MaxDecompressedChartSize). On budget exhaustion it returns an error wrapping
+// ErrHelmTemplateTooLarge rather than io.EOF so tar.Reader cannot mistake truncation for end-of-archive.
+type boundedArchiveStreamReader struct {
+	r           io.Reader
+	archiveName string
+	read        int64
+	budget      int64
+}
+
+func (b *boundedArchiveStreamReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.budget < 0 {
+		return 0, fmt.Errorf("%w: decompressed archive stream in %q exceeds the %d byte limit", ErrHelmTemplateTooLarge, b.archiveName, b.budget)
+	}
+	remaining := b.budget - b.read
+	if remaining == 0 {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			b.read++
+			return 0, fmt.Errorf("%w: decompressed archive stream in %q exceeds the %d byte limit", ErrHelmTemplateTooLarge, b.archiveName, b.budget)
+		}
+		return 0, err
+	}
+
+	readBuf := p
+	if int64(len(readBuf))-1 > remaining {
+		readBuf = readBuf[:int(remaining+1)]
+	}
+	n, err := b.r.Read(readBuf)
+	b.read += int64(n)
+	if int64(n) > remaining {
+		return 0, fmt.Errorf("%w: decompressed archive stream in %q exceeds the %d byte limit", ErrHelmTemplateTooLarge, b.archiveName, b.budget)
+	}
+	return n, err
+}
+
+func openBoundedHelmFile(path string) (*os.File, int64, error) {
+	file, err := openHelmTemplateFile(path)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	limit := getMaxFileSize()
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, 0, err
+	}
+	if info.Size() > limit {
+		file.Close()
+		return nil, 0, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrHelmTemplateTooLarge, path, limit)
+	}
+	return file, limit, nil
+}
+
+func validateHelmRegularFile(path string) error {
+	file, _, err := openBoundedHelmFile(path)
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
+// readHelmTemplateFile returns the contents of the Helm template file at path, reading at most
+// getMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE, defaulting to
+// DefaultMaxFileSize) so that reading remains bounded.
+func readHelmTemplateFile(path string) ([]byte, error) {
+	file, limit, err := openBoundedHelmFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrHelmTemplateTooLarge, path, limit)
+	}
+	return data, nil
+}
+
+var helmDrivePathPattern = regexp.MustCompile(`^[a-zA-Z]:/`)
+
+func validateHelmEntrySize(entryName, archiveName string, size, limit int64) error {
+	if size > limit {
+		return fmt.Errorf("%w: archive entry %q in %q exceeds the %d byte limit", ErrHelmTemplateTooLarge, entryName, archiveName, limit)
+	}
+	return nil
+}
+
+// loadBoundedHelmArchiveFiles mirrors helm.sh/helm/v3/pkg/chart/loader.LoadArchiveFiles
+// (verified against helm.sh/helm/v3 v3.21.4) while enforcing per-entry limit bytes
+// before buffering. Re-check tar/path validation parity whenever helm.sh/helm/v3 is upgraded.
+func loadBoundedHelmArchiveFiles(in io.Reader, archiveName string, limit int64) ([]*helmloader.BufferedFile, error) {
+	unzipped, err := gzip.NewReader(in)
+	if err != nil {
+		return nil, err
+	}
+	defer unzipped.Close()
+
+	var files []*helmloader.BufferedFile
+	streamBudget := helmloader.MaxDecompressedChartSize
+	tr := tar.NewReader(&boundedArchiveStreamReader{
+		r:           unzipped,
+		archiveName: archiveName,
+		budget:      streamBudget,
+	})
+	var totalDecompressed int64
+	for {
+		hd, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if hd.Size < 0 {
+			return nil, fmt.Errorf("invalid negative tar entry size %d for %q in %q", hd.Size, hd.Name, archiveName)
+		}
+		if err := validateHelmEntrySize(hd.Name, archiveName, hd.Size, limit); err != nil {
+			return nil, err
+		}
+		if helmloader.MaxDecompressedChartSize < 0 || hd.Size > helmloader.MaxDecompressedChartSize-totalDecompressed {
+			return nil, fmt.Errorf("decompressed chart is larger than the maximum file size %d", helmloader.MaxDecompressedChartSize)
+		}
+		totalDecompressed += hd.Size
+		if hd.FileInfo().IsDir() {
+			continue
+		}
+		switch hd.Typeflag {
+		case tar.TypeXGlobalHeader, tar.TypeXHeader:
+			continue
+		}
+
+		delimiter := "/"
+		if strings.ContainsRune(hd.Name, '\\') {
+			delimiter = "\\"
+		}
+		parts := strings.Split(hd.Name, delimiter)
+		n := strings.Join(parts[1:], delimiter)
+		n = strings.ReplaceAll(n, delimiter, "/")
+
+		if posixpath.IsAbs(n) {
+			return nil, errors.New("chart illegally contains absolute paths")
+		}
+		n = posixpath.Clean(n)
+		if n == "." {
+			return nil, fmt.Errorf("chart illegally contains content outside the base directory: %q", hd.Name)
+		}
+		if strings.HasPrefix(n, "..") {
+			return nil, errors.New("chart illegally references parent directory")
+		}
+		if helmDrivePathPattern.MatchString(n) {
+			return nil, errors.New("chart contains illegally named files")
+		}
+		if parts[0] == "Chart.yaml" {
+			return nil, errors.New("chart yaml not in base directory")
+		}
+
+		data, err := io.ReadAll(io.LimitReader(tr, limit+1))
+		if err != nil {
+			return nil, err
+		}
+		if err := validateHelmEntrySize(hd.Name, archiveName, int64(len(data)), limit); err != nil {
+			return nil, err
+		}
+		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+		files = append(files, &helmloader.BufferedFile{Name: n, Data: data})
+	}
+	if len(files) == 0 {
+		return nil, errors.New("no files in chart archive")
+	}
+	return files, nil
+}
+
+// validateBoundedHelmChartFiles mirrors helm.sh/helm/v3/pkg/chart/loader.LoadFiles
+// subchart discovery (verified against helm.sh/helm/v3 v3.21.4) to enforce limit
+// recursively across unpacked and packaged (.tgz) dependencies before calling
+// helmloader.LoadFiles. Re-check parity whenever helm.sh/helm/v3 is upgraded.
+func validateBoundedHelmChartFiles(files []*helmloader.BufferedFile, archiveName string, limit int64) error {
+	subcharts := make(map[string][]*helmloader.BufferedFile)
+	for _, f := range files {
+		if err := validateHelmEntrySize(f.Name, archiveName, int64(len(f.Data)), limit); err != nil {
+			return err
+		}
+		if !strings.HasPrefix(f.Name, "charts/") {
+			continue
+		}
+		if posixpath.Ext(f.Name) == ".prov" {
+			continue
+		}
+		fname := strings.TrimPrefix(f.Name, "charts/")
+		cname := strings.SplitN(fname, "/", 2)[0]
+		if strings.IndexAny(cname, "_.") == 0 {
+			continue
+		}
+		subcharts[cname] = append(subcharts[cname], &helmloader.BufferedFile{Name: fname, Data: f.Data})
+	}
+
+	for cname, subFiles := range subcharts {
+		if posixpath.Ext(cname) == ".tgz" {
+			file := subFiles[0]
+			if file.Name != cname {
+				return fmt.Errorf("error unpacking subchart tar in %s: expected %s, got %s", archiveName, cname, file.Name)
+			}
+			nestedName := archiveName + ":" + file.Name
+			if int64(len(file.Data)) > limit {
+				return fmt.Errorf("%w: %q exceeds the %d byte limit", ErrHelmTemplateTooLarge, nestedName, limit)
+			}
+			nestedFiles, err := loadBoundedHelmArchiveFiles(bytes.NewReader(file.Data), nestedName, limit)
+			if err != nil {
+				return err
+			}
+			if err := validateBoundedHelmChartFiles(nestedFiles, nestedName, limit); err != nil {
+				return err
+			}
+			continue
+		}
+		unpacked := make([]*helmloader.BufferedFile, 0, len(subFiles))
+		for _, sf := range subFiles {
+			parts := strings.SplitN(sf.Name, "/", 2)
+			if len(parts) < 2 {
+				continue
+			}
+			unpacked = append(unpacked, &helmloader.BufferedFile{Name: parts[1], Data: sf.Data})
+		}
+		if err := validateBoundedHelmChartFiles(unpacked, archiveName+":"+cname, limit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isPackagedHelmDependencyRel(relSlash string) bool {
+	parts := strings.Split(relSlash, "/")
+	if len(parts) < 2 || len(parts)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(parts); i += 2 {
+		if parts[i] != "charts" {
+			return false
+		}
+		name := parts[i+1]
+		if name == "" || strings.IndexAny(name, "_.") == 0 {
+			return false
+		}
+		isLast := i+2 == len(parts)
+		hasTgzExt := posixpath.Ext(name) == ".tgz"
+		if isLast {
+			return hasTgzExt
+		}
+		if hasTgzExt {
+			return false
+		}
+	}
+	return false
+}
+
+func loadBoundedHelmArchiveFile(path string) (*helmchart.Chart, error) {
+	file, limit, err := openBoundedHelmFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	head := make([]byte, 512)
+	n, readErr := file.Read(head)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return nil, fmt.Errorf("file %q cannot be read: %w", path, readErr)
+	}
+	sample := head[:n]
+	if contentType := http.DetectContentType(sample); contentType != "application/x-gzip" && !bytes.HasPrefix(sample, []byte("\x1f\x8b\x08")) {
+		if strings.HasSuffix(path, ".yml") || strings.HasSuffix(path, ".yaml") {
+			return nil, fmt.Errorf("file %q seems to be a YAML file, but expected a gzipped archive", path)
+		}
+		return nil, fmt.Errorf("file %q does not appear to be a gzipped archive; got %q", path, contentType)
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+
+	cr := &countingReader{r: io.LimitReader(file, limit+1)}
+	files, err := loadBoundedHelmArchiveFiles(cr, path, limit)
+	if cr.n > limit {
+		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrHelmTemplateTooLarge, path, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := validateBoundedHelmChartFiles(files, path, limit); err != nil {
+		return nil, err
+	}
+	return helmloader.LoadFiles(files)
+}
+
+func loadHelmChartIgnoreRules(ignorePath string) (*helmignore.Rules, error) {
+	ignoreBytes, err := readHelmTemplateFile(ignorePath)
+	var rules *helmignore.Rules
+	if errors.Is(err, os.ErrNotExist) {
+		rules = helmignore.Empty()
+	} else if err != nil {
+		return nil, err
+	} else {
+		rules, err = helmignore.Parse(bytes.NewReader(ignoreBytes))
+		if err != nil {
+			return nil, err
+		}
+	}
+	rules.AddDefaults()
+	return rules, nil
+}
+
+func validateHelmChartDir(rootDir string) error {
+	rules, err := loadHelmChartIgnoreRules(filepath.Join(rootDir, helmignore.HelmIgnore))
+	if err != nil {
+		return err
+	}
+
+	activeAncestors := make(map[string]bool)
+	var walkDir func(currentDir string) error
+	walkDir = func(currentDir string) error {
+		resolvedDir, err := filepath.EvalSymlinks(currentDir)
+		if err != nil {
+			return err
+		}
+		if activeAncestors[resolvedDir] {
+			return fmt.Errorf("symlink cycle detected in Helm chart directory %q (resolves to %q)", currentDir, resolvedDir)
+		}
+		activeAncestors[resolvedDir] = true
+		defer delete(activeAncestors, resolvedDir)
+
+		entries, err := os.ReadDir(currentDir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			entryPath := filepath.Join(currentDir, entry.Name())
+			rel, relErr := filepath.Rel(rootDir, entryPath)
+			if relErr != nil {
+				return relErr
+			}
+			relSlash := filepath.ToSlash(rel)
+
+			if entry.Type()&os.ModeSymlink != 0 {
+				lstatInfo, lerr := entry.Info()
+				if lerr == nil && rules.Ignore(relSlash, lstatInfo) {
+					continue
+				}
+				targetInfo, statErr := os.Stat(entryPath)
+				if errors.Is(statErr, os.ErrNotExist) {
+					continue
+				}
+				if statErr != nil {
+					return statErr
+				}
+				if rules.Ignore(relSlash, targetInfo) {
+					continue
+				}
+				if targetInfo.IsDir() {
+					if err := walkDir(entryPath); err != nil {
+						return err
+					}
+					continue
+				}
+			} else {
+				info, infoErr := entry.Info()
+				if errors.Is(infoErr, os.ErrNotExist) {
+					continue
+				}
+				if infoErr != nil {
+					return infoErr
+				}
+				if rules.Ignore(relSlash, info) {
+					continue
+				}
+				if info.IsDir() {
+					if err := walkDir(entryPath); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+
+			if err := validateHelmRegularFile(entryPath); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return err
+			}
+			if isPackagedHelmDependencyRel(relSlash) {
+				if _, err := loadBoundedHelmArchiveFile(entryPath); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	return walkDir(rootDir)
 }
 
 // isStaticTemplate reports whether the file at absPath contains no Go template
@@ -436,7 +1015,7 @@ func isListEnvelope(doc []byte) bool {
 // path once evidence is requested, so if that is going to fail, failing safe
 // here is consistent with failing safe there.
 func isStaticTemplate(absPath string) (bool, error) {
-	content, err := os.ReadFile(absPath)
+	content, err := readHelmTemplateFile(absPath)
 	if err != nil {
 		return false, err
 	}
@@ -589,17 +1168,24 @@ func (o HelmValueOptions) CapabilityOptions() HelmCapabilityOptions {
 	}
 }
 
+// protectHelmFileValues applies the same path protection as ParseHelmFileValuePaths
+// so that Helm's strvals parser reads the exact paths validated by containment and collision checks.
+func protectHelmFileValues(values []string) []string {
+	if len(values) == 0 {
+		return values
+	}
+	protected := make([]string, len(values))
+	for i, fv := range values {
+		protected[i] = ProtectHelmPathSeparators(fv)
+	}
+	return protected
+}
+
 // MergeValues parses and merges the user-supplied value overrides using Helm's own
 // merger (the same code path used by `helm install -f ... --set ...`). The resulting
 // map is the final user-supplied values that should be merged over the chart defaults.
 func (o HelmValueOptions) MergeValues() (map[string]any, error) {
-	opts := helmvalues.Options{
-		ValueFiles:   o.ValueFiles,
-		Values:       o.Values,
-		StringValues: o.StringValues,
-		FileValues:   o.FileValues,
-	}
-	return opts.MergeValues(helmgetter.All(cli.New()))
+	return mergeBoundedHelmValues(o, os.Stdin)
 }
 
 // ReleaseOptions returns the Helm ReleaseOptions for use with chartutil.ToRenderValues.

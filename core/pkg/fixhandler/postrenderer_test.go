@@ -28,6 +28,65 @@ func TestPostRenderer_Validation(t *testing.T) {
 	err = EmitPostRenderer(tmp, "")
 	assert.Error(t, err, "Empty outputDir must return error")
 	assert.Contains(t, err.Error(), "output directory cannot be empty")
+
+	unsafePaths := []string{
+		"path\"with\"quotes",
+		"path\nwith\nnewline",
+		"path\rwith\rcarriage_return",
+		"path\x00with\x00null",
+		"path\x1bwith\x1bescape",
+	}
+
+	for _, unsafe := range unsafePaths {
+		err = EmitPostRenderer(unsafe, tmp)
+		assert.Error(t, err, "Unsafe kustomizeDir %q must return error", unsafe)
+		assert.Contains(t, err.Error(), "contains unsafe characters")
+
+		err = EmitPostRenderer(tmp, unsafe)
+		assert.Error(t, err, "Unsafe outputDir %q must return error", unsafe)
+		assert.Contains(t, err.Error(), "contains unsafe characters")
+	}
+}
+
+func TestPostRenderer_Validation_ResolvedPath(t *testing.T) {
+	tempParent := t.TempDir()
+	unsafeDir := filepath.Join(tempParent, "unsafe\"dir")
+	if err := os.Mkdir(unsafeDir, 0755); err != nil {
+		t.Skipf("skipping test: filesystem does not allow directory names with quotes: %v", err)
+	}
+
+	origWd, err := os.Getwd()
+	require.NoError(t, err)
+	defer func() {
+		_ = os.Chdir(origWd)
+	}()
+
+	require.NoError(t, os.Chdir(unsafeDir))
+
+	outDir := filepath.Join(tempParent, "output")
+
+	// 1. Relative kustomizeDir (".") inherits unsafe quote from current working directory
+	err = EmitPostRenderer(".", outDir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "contains unsafe characters")
+	assert.Contains(t, err.Error(), "resolved kustomize directory")
+
+	// Verify output directory was not created
+	_, err = os.Stat(outDir)
+	assert.True(t, os.IsNotExist(err), "output directory must not be created when resolved kustomize path is unsafe")
+
+	// 2. Relative outputDir ("output") inherits unsafe quote from current working directory
+	safeKustDir := filepath.Join(tempParent, "kust")
+	require.NoError(t, os.Mkdir(safeKustDir, 0755))
+
+	err = EmitPostRenderer(safeKustDir, "output")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "contains unsafe characters")
+	assert.Contains(t, err.Error(), "resolved output directory")
+
+	// Verify unsafe resolved directory was not created inside unsafeDir
+	_, err = os.Stat(filepath.Join(unsafeDir, "output"))
+	assert.True(t, os.IsNotExist(err), "relative output directory must not be created when resolved output path is unsafe")
 }
 
 func TestPostRenderer_ScriptGenerationAndPermissions(t *testing.T) {
@@ -407,6 +466,50 @@ spec:
 	output := stdout.String()
 	assert.Contains(t, output, "privileged: false", "Kustomize patch must remediate privileged to false")
 	assert.NotContains(t, output, "stale-all-yaml", "source all.yaml must NOT overwrite Helm stdin")
+}
+
+// renderer.bat runs with delayed expansion, where ! and ^ in a value can be taken
+// as syntax, and passes paths to PowerShell, where [ ] are wildcards. A kustomize
+// directory whose name has any of them, legal on Windows, must still build with
+// its patches. A stand-in kustomize prints the workspace it was given.
+func TestPostRenderer_WindowsSpecialCharacterDirectories(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("renderer.bat runs on Windows only")
+	}
+	bin := t.TempDir()
+	fakeKustomize := "@echo off\r\ntype \"%~2\\kustomization.yaml\"\r\ndir /b \"%~2\"\r\n"
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "kustomize.bat"), []byte(fakeKustomize), 0o600))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, name := range []string{"plain", "with space", "pct%dir", "amp&dir", "bang!dir", "caret^dir", "[br]dir", "mix!^%[x]dir"} {
+		t.Run(name, func(t *testing.T) {
+			// Only the kustomize directory gets the name. t.TempDir would put it in the
+			// path of renderer.bat as well, which cmd cannot start from such a path.
+			base, err := os.MkdirTemp("", "kubescape-renderer")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(base) })
+			kustDir := filepath.Join(base, name)
+			require.NoError(t, os.MkdirAll(kustDir, 0o755))
+			kustomization := "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - base.yaml\npatches:\n  - path: p0.yaml\n"
+			require.NoError(t, os.WriteFile(filepath.Join(kustDir, "kustomization.yaml"), []byte(kustomization), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(kustDir, "p0.yaml"), []byte("x: 1\n"), 0o600))
+			outDir := filepath.Join(filepath.Dir(kustDir), "out")
+			require.NoError(t, EmitPostRenderer(kustDir, outDir))
+
+			batPath := filepath.Join(outDir, "renderer.bat")
+			cmd := exec.Command(batPath)
+			cmd.Stdin = strings.NewReader("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\n")
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", output)
+
+			var copied bool
+			for _, line := range strings.Split(string(output), "\n") {
+				copied = copied || strings.TrimSpace(line) == "p0.yaml"
+			}
+			assert.Contains(t, string(output), "patches:", "the patches were not taken from %s", kustDir)
+			assert.True(t, copied, "p0.yaml was not copied from %s:\n%s", kustDir, output)
+		})
+	}
 }
 
 func TestPostRenderer_WindowsExecution(t *testing.T) {
