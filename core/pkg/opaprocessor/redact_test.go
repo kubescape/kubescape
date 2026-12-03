@@ -263,6 +263,8 @@ func TestRedactArg_ClientEdgeCases(t *testing.T) {
 		{"mysql -h curl -p" + fake + " app", "mysql -h curl -pXXXXXX app"},
 		// An attached password ending in "pass" is not a flag that takes the next word.
 		{"mysql -pdb-pass app", "mysql -pXXXXXX app"},
+		{"sudo mysql -pdb-pass app", "sudo mysql -pXXXXXX app"},
+		{"env mysql -pdb-pass app", "env mysql -pXXXXXX app"},
 		// Values that start with '-' are still the value of -u and -a.
 		{"curl -u -alice:" + fake + " http://x", "curl -u -alice:XXXXXX http://x"},
 		{"redis-cli -a -" + fake + " ping", "redis-cli -a XXXXXX ping"},
@@ -293,7 +295,7 @@ func TestRedactArg_ClientEdgeCases(t *testing.T) {
 		{"curl -u foo=bar:" + fake + " http://x", "curl -u foo=bar:XXXXXX http://x"},
 		{"sh -c 'MYSQL_HOST=h mysql -pdb-pass app'", "sh -c 'MYSQL_HOST=h mysql -pXXXXXX app'"},
 		{"sh -c 'MYSQL_CLIENT=/usr/bin/mysql app -password " + fake + "'", "sh -c 'MYSQL_CLIENT=/usr/bin/mysql app -password XXXXXX'"},
-		{"mysql app; sudo mysql app -password " + fake, "mysql app; sudo mysql app -pXXXXXX XXXXXX"},
+		{"mysql app; sudo -g mysql app -password " + fake, "mysql app; sudo -g mysql app -pXXXXXX XXXXXX"},
 		{"curl http://x; ls -ualice:b", "curl http://x; ls -ualice:b"},
 		{"curl -d $( sudo mysql -p" + fake + " app ) http://x", "curl -d $( sudo mysql -pXXXXXX app ) http://x"},
 	}
@@ -310,6 +312,7 @@ func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
 	}{
 		{[]string{"mysql", "-h", "curl", "-p" + fake, "app"}, []string{"mysql", "-h", "curl", "-pXXXXXX", "app"}},
 		{[]string{"mysql", "-pdb-pass", "app"}, []string{"mysql", "-pXXXXXX", "app"}},
+		{[]string{"sudo", "mysql", "-pdb-pass", "app"}, []string{"sudo", "mysql", "-pXXXXXX", "app"}},
 		{[]string{"curl", "-u", "-alice:" + fake, "http://x"}, []string{"curl", "-u", "-alice:XXXXXX", "http://x"}},
 		{[]string{"redis-cli", "-a", "-" + fake, "ping"}, []string{"redis-cli", "-a", "XXXXXX", "ping"}},
 		{[]string{"sudo", "-u", "mysql", "curl", "-u", "admin:" + fake, "http://x"}, []string{"sudo", "-u", "mysql", "curl", "-u", "admin:XXXXXX", "http://x"}},

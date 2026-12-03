@@ -108,16 +108,29 @@ var attachedPasswordTools = map[string]struct{}{
 //
 // Behind a wrapper such as sudo or env, a client name can be the client or the
 // value of one of the wrapper's options. Every client named in the command
-// counts, so an option value can't hide the client that really runs.
+// counts, so an option value can't hide the client that really runs. A client
+// right after the wrapper name, as in sudo mysql, is the command itself.
 type argState struct {
 	mysql, redis, curl                        bool
-	started, mysqlFirst                       bool
+	started, mysqlFirst, afterWrapper         bool
 	pendingSecret, pendingScript, pendingUser bool
 	pendingClientValue                        bool
 }
 
+// Commands that run the command given after them.
+var wrapperCommands = map[string]struct{}{
+	"sudo":  {},
+	"env":   {},
+	"exec":  {},
+	"nice":  {},
+	"nohup": {},
+	"xargs": {},
+}
+
 func (s *argState) next(word string) {
 	assignment := isAssignment(word)
+	afterWrapper := s.afterWrapper
+	s.afterWrapper = false
 	if !assignment {
 		name := word[strings.LastIndex(word, "/")+1:]
 		switch name {
@@ -128,9 +141,10 @@ func (s *argState) next(word string) {
 		default:
 			if _, ok := attachedPasswordTools[name]; ok {
 				s.mysql = true
-				s.mysqlFirst = s.mysqlFirst || !s.started
+				s.mysqlFirst = s.mysqlFirst || !s.started || afterWrapper
 			}
 		}
+		_, s.afterWrapper = wrapperCommands[name]
 	}
 	s.started = s.started || strings.HasPrefix(word, "-") || !assignment
 	redisPassword := s.redis && word == "-a"
@@ -145,7 +159,7 @@ func (s *argState) next(word string) {
 // newCommand forgets the clients of a command that has ended.
 func (s *argState) newCommand() {
 	s.mysql, s.redis, s.curl = false, false, false
-	s.started, s.mysqlFirst = false, false
+	s.started, s.mysqlFirst, s.afterWrapper = false, false, false
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
