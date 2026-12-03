@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
+	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/kubescape/v4/core/pkg/ruledir"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
@@ -781,5 +782,43 @@ spec:
 
 		_, err = LoadCustomRulesFromVAPYAML([]byte("kind: Pod\napiVersion: v1\nmetadata:\n  name: x\n"))
 		require.Error(t, err)
+	})
+}
+
+func TestLoadCustomRulesUnderRoot(t *testing.T) {
+	workspace := t.TempDir()
+	rulesDir := filepath.Join(workspace, "rules")
+	sharedDir := filepath.Join(workspace, "shared")
+	require.NoError(t, os.MkdirAll(rulesDir, 0o750))
+	require.NoError(t, os.MkdirAll(sharedDir, 0o750))
+
+	require.NoError(t, os.WriteFile(filepath.Join(rulesDir, "bare.rego"), []byte("package armo_builtins\ndeny := []\n"), 0o600))
+	sharedRule := filepath.Join(sharedDir, "shared.rego")
+	require.NoError(t, os.WriteFile(sharedRule, []byte("package armo_builtins\ndeny := []\n"), 0o600))
+	require.NoError(t, os.Symlink(sharedRule, filepath.Join(rulesDir, "linked.rego")))
+
+	outsideDir := t.TempDir()
+	outsideRule := filepath.Join(outsideDir, "outside.rego")
+	require.NoError(t, os.WriteFile(outsideRule, []byte("package armo_builtins\ndeny := []\n"), 0o600))
+
+	root, err := os.OpenRoot(workspace)
+	require.NoError(t, err)
+	defer root.Close()
+
+	t.Run("loads contained rules and contained symlinks", func(t *testing.T) {
+		fw, err := LoadCustomRulesUnderRoot(root, rulesDir)
+		require.NoError(t, err)
+		require.Len(t, fw.Controls, 2)
+	})
+
+	t.Run("rejects paths outside root", func(t *testing.T) {
+		_, err := LoadCustomRulesUnderRoot(root, outsideRule)
+		require.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
+	})
+
+	t.Run("rejects escaping symlink inside rules directory", func(t *testing.T) {
+		require.NoError(t, os.Symlink(outsideRule, filepath.Join(rulesDir, "escaped.rego")))
+		_, err := LoadCustomRulesUnderRoot(root, rulesDir)
+		require.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
 	})
 }

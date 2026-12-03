@@ -22,6 +22,7 @@ import (
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
@@ -98,8 +99,7 @@ type scanRequest struct {
 	limit                 int
 	honorInlineExceptions bool
 	exceptionsPath        string
-	customRules           string
-	customPolicyYAML      string
+	customRulesFramework  *reporthandling.Framework
 }
 
 func runControlScan(ctx context.Context, ksServer *KubescapeMcpserver, namespace string, controlIDs []string, label string, filters ...scanFilterArgs) ([]byte, error) {
@@ -382,9 +382,8 @@ func buildScanInfo(req scanRequest) *cautils.ScanInfo {
 		ExcludeKinds:       req.excludeKinds,
 		LabelSelector:      req.labelSelector,
 		ExcludeControls:    req.excludeControls,
-		UseExceptions:      req.exceptionsPath,
-		CustomRules:        req.customRules,
-		CustomRulesYAML:    []byte(req.customPolicyYAML),
+		UseExceptions:        req.exceptionsPath,
+		CustomRulesFramework: req.customRulesFramework,
 	}
 	scanInfo.HonorInlineExceptions.SetBool(req.honorInlineExceptions)
 	return scanInfo
