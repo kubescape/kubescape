@@ -31,6 +31,28 @@ Welcome to the Kubescape documentation. This directory contains detailed guides 
 | [MCP Server](mcp-server.md) | AI assistant integration via Model Context Protocol |
 | [Providers](providers.md) | Backend services compatible with Kubescape |
 | [Image Scanning](image-scanning.md) | Scan container images for vulnerabilities |
+### CI/CD Integrations
+
+| Document | Description |
+|----------|-------------|
+| [Azure Pipelines](azure-pipelines.md) | Integrate Kubescape with Azure Pipelines |
+| [CircleCI](circleci.md) | Integrate Kubescape with CircleCI pipelines |
+| [GitHub Code Scanning](github-code-scanning.md) | Upload SARIF results to GitHub Code Scanning |
+| [GitLab CI](gitlab-ci.md) | Integrate Kubescape with GitLab CI/CD |
+| [Harbor](harbor.md) | Integrate Kubescape as a Harbor registry scanner |
+| [Jenkins](jenkins.md) | Integrate Kubescape with Jenkins pipelines |
+
+### Output Formats & Analysis
+
+| Document | Description |
+|----------|-------------|
+| [Config Output](config-output.md) | Render configuration output in multiple formats |
+| [Image VEX Output](image-vex-output.md) | Understand VEX status in image scan output |
+| [List CSV Output](list-csv-output.md) | Generate CSV output for the list command |
+| [Namespace Selector Analysis](namespace-selector-analysis.md) | Understand namespace selectors in reachability and exposure analysis |
+| [Path Containment](path-containment.md) | Path containment checks for renderer-owned manifests |
+| [RBAC Impersonation Analysis](rbac-impersonation-analysis.md) | Analyze impersonation targets and effective permissions |
+| [Gateway Mirror Exposure](gateway-mirror-exposure.md) | Analyze RequestMirror exposure |
 
 ### Support
 
