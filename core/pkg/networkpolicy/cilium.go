@@ -61,6 +61,10 @@ type ciliumPolicy struct {
 	selector *ciliumSelector
 	// has[dir] is false only when the policy provably has no rule in dir.
 	has [2]bool
+	// more are the scopes of the parts of the object other than spec that are
+	// not modelled (specs entries, unknown top-level fields). selector and has
+	// describe spec only; the policy may apply wherever any scope does.
+	more []ciliumScope
 	// isolates[dir] is true when selecting an endpoint puts it in default-deny
 	// mode for dir.
 	isolates [2]bool
@@ -68,6 +72,22 @@ type ciliumPolicy struct {
 }
 
 type ciliumRules struct{ allow, deny []ciliumRule }
+
+// ciliumScope is where a rule set may apply: the endpoints its selector selects
+// (nil when unknown, meaning any in the policy's namespace scope) and the
+// directions it has rules in.
+type ciliumScope struct {
+	selector *ciliumSelector
+	has      [2]bool
+}
+
+// unknownScope is a part of a policy nothing is known about.
+var unknownScope = ciliumScope{has: [2]bool{true, true}}
+
+// scopes lists every scope of the policy, spec first.
+func (cp *ciliumPolicy) scopes() []ciliumScope {
+	return append([]ciliumScope{{cp.selector, cp.has}}, cp.more...)
+}
 
 // ciliumRule is one ingress/egress entry in the engine's own terms, so the
 // Kubernetes rule evaluation is reused unchanged: peers are OR-ed, ports are
@@ -126,7 +146,7 @@ func CiliumPoliciesFromResources(resources map[string]workloadinterface.IMetadat
 	for _, cp := range c.policies {
 		if seen[cp.id] > 1 {
 			cp.fail("more than one object has this identity")
-			cp.selector, cp.has = nil, [2]bool{true, true}
+			cp.selector, cp.has, cp.more = nil, [2]bool{true, true}, nil
 		}
 	}
 	return c, errs
@@ -148,16 +168,35 @@ func compileCilium(id UnsupportedPolicy, obj map[string]any) *ciliumPolicy {
 	if !id.Source.ClusterScoped && id.Namespace == "" {
 		cp.fail("namespaced policy without a namespace")
 	}
-	for k := range obj {
+	// Cilium reads rules from spec and from every entry of specs, each with its
+	// own selector. Only spec is modelled; the rest is kept as scopes so that it
+	// still decides whether the policy may apply.
+	for _, k := range slices.Sorted(maps.Keys(obj)) {
 		switch k {
 		case "apiVersion", "kind", "metadata", "status", "spec":
+		case "specs":
+			cp.fail("specs is not modelled")
+			list, ok := obj[k].([]any)
+			if !ok {
+				cp.more = append(cp.more, unknownScope)
+			}
+			for _, entry := range list {
+				cp.more = append(cp.more, specScope(id, entry))
+			}
 		default:
 			cp.fail("unsupported top-level field " + k)
+			cp.more = append(cp.more, unknownScope)
 		}
 	}
-	spec, ok := obj["spec"].(map[string]any)
+	rawSpec, hasSpec := obj["spec"]
+	if !hasSpec && cp.more != nil {
+		// Nothing but specs: spec contributes no rules.
+		cp.has = [2]bool{}
+		return cp
+	}
+	spec, ok := rawSpec.(map[string]any)
 	if !ok {
-		cp.fail("no spec object (specs is not modelled)")
+		cp.fail("no spec object")
 		return cp
 	}
 
@@ -238,6 +277,15 @@ func compileCilium(id UnsupportedPolicy, obj map[string]any) *ciliumPolicy {
 		cp.has[dir] = hasRules[dir] || listed[dir] || edd[dir] != nil || !cp.partialFieldsKnown(spec)
 	}
 	return cp
+}
+
+// specScope returns the scope of one entry of specs.
+func specScope(id UnsupportedPolicy, entry any) ciliumScope {
+	if _, ok := entry.(map[string]any); !ok {
+		return unknownScope
+	}
+	sub := compileCilium(id, map[string]any{"spec": entry})
+	return ciliumScope{sub.selector, sub.has}
 }
 
 // partialFieldsKnown reports whether spec holds only fields whose effect on
@@ -478,18 +526,18 @@ func ciliumPodLabelUsable(key string) bool {
 
 // selects reports whether the policy's endpointSelector selects ep, applying
 // the policy's own scope. determinable is false when ep's namespace labels
-// are needed and unknown. The selector must be non-nil.
-func (cp *ciliumPolicy) selects(idx *Index, ep Endpoint) (selected, determinable bool) {
+// are needed and unknown. sel must be non-nil.
+func (cp *ciliumPolicy) selects(idx *Index, sel *ciliumSelector, ep Endpoint) (selected, determinable bool) {
 	if !cp.id.Source.ClusterScoped && ep.Namespace != cp.id.Namespace {
 		return false, true
 	}
-	if !cp.selector.podSel.Matches(labels.Set(ep.Labels)) {
+	if !sel.podSel.Matches(labels.Set(ep.Labels)) {
 		return false, true
 	}
-	if cp.selector.nsSel == nil {
+	if sel.nsSel == nil {
 		return true, true
 	}
-	return idx.namespaceSelectorMatches(cp.selector.nsSel, ep.Namespace)
+	return idx.namespaceSelectorMatches(sel.nsSel, ep.Namespace)
 }
 
 // parseCiliumPorts parses a toPorts list into Kubernetes port entries. Only

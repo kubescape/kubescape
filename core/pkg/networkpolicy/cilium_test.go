@@ -749,3 +749,198 @@ func TestCilium_IsSafeForConcurrentUse(t *testing.T) {
 		<-done
 	}
 }
+
+// ---- specs and other parts of the object that are not modelled ----
+
+func ciliumRaw(ns, name string, top m) workloadinterface.IMetadata {
+	obj := m{"apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy", "metadata": m{"name": name, "namespace": ns}}
+	for k, v := range top {
+		obj[k] = v
+	}
+	return workloadinterface.NewWorkloadObj(obj)
+}
+
+func ingressEntry(app string, rule m) m {
+	return m{"endpointSelector": matchLabels("app", app), "ingress": l{rule}}
+}
+
+func egressEntry(app string, rule m) m {
+	return m{"endpointSelector": matchLabels("app", app), "egress": l{rule}}
+}
+
+func TestCilium_SpecsCannotHideAnApplicablePolicy(t *testing.T) {
+	world := m{"fromEntities": l{"world"}}
+	fromWeb := m{"fromEndpoints": l{matchLabels("app", "web")}}
+	cache := Endpoint{Namespace: "prod", Name: "cache", Labels: map[string]string{"app": "cache"}}
+
+	tests := []struct {
+		name string
+		top  m
+		// the queries: direction, endpoint the policy would select, and the result.
+		ingressTo  Endpoint
+		wantIngres Verdict
+		egressFrom Endpoint
+		wantEgress Verdict
+	}{
+		{
+			name: "spec selects cache for egress; specs holds an ingress rule for db",
+			top: m{
+				"spec":  m{"endpointSelector": matchLabels("app", "cache"), "egress": l{m{}}},
+				"specs": l{ingressEntry("db", world)},
+			},
+			ingressTo: db, wantIngres: Unknown,
+			egressFrom: db, wantEgress: Allowed, // the db entry has no egress rule
+		},
+		{
+			name: "several specs entries with different selectors and directions",
+			top: m{
+				"specs": l{ingressEntry("db", world), egressEntry("mon", m{"toEntities": l{"world"}})},
+			},
+			ingressTo: db, wantIngres: Unknown,
+			egressFrom: mon, wantEgress: Unknown,
+		},
+		{
+			name: "an entry that would be modelled on its own is still not evaluated",
+			top: m{
+				"spec":  m{"endpointSelector": matchLabels("app", "cache"), "ingress": l{m{}}},
+				"specs": l{ingressEntry("db", fromWeb)},
+			},
+			ingressTo: db, wantIngres: Unknown,
+			egressFrom: web, wantEgress: Allowed,
+		},
+		{
+			name: "specs that select nothing relevant leave the answer precise",
+			top: m{
+				"spec":  m{"endpointSelector": matchLabels("app", "cache"), "ingress": l{m{}}},
+				"specs": l{ingressEntry("cache", world), egressEntry("cache", m{"toEntities": l{"world"}})},
+			},
+			ingressTo: db, wantIngres: Allowed,
+			egressFrom: web, wantEgress: Allowed,
+		},
+		{
+			name: "specs that is not a list could be anything",
+			top: m{
+				"spec":  m{"endpointSelector": matchLabels("app", "cache"), "ingress": l{m{}}},
+				"specs": "oops",
+			},
+			ingressTo: db, wantIngres: Unknown,
+			egressFrom: web, wantEgress: Unknown,
+		},
+		{
+			name: "a specs entry that is not an object could be anything",
+			top: m{
+				"spec":  m{"endpointSelector": matchLabels("app", "cache"), "ingress": l{m{}}},
+				"specs": l{"oops"},
+			},
+			ingressTo: db, wantIngres: Unknown,
+			egressFrom: web, wantEgress: Unknown,
+		},
+		{
+			name: "an unknown top-level field could be anything",
+			top: m{
+				"spec":         m{"endpointSelector": matchLabels("app", "cache"), "ingress": l{m{}}},
+				"somethingNew": m{"ingress": l{m{}}},
+			},
+			ingressTo: db, wantIngres: Unknown,
+			egressFrom: web, wantEgress: Unknown,
+		},
+		{
+			name: "an unmodelled spec is scoped by spec as before",
+			top: m{
+				"spec": m{"endpointSelector": matchLabels("app", "cache"), "ingress": l{world}},
+			},
+			ingressTo: db, wantIngres: Allowed,
+			egressFrom: cache, wantEgress: Allowed,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			idx := buildCilium(t, nil, nil, ciliumRaw("prod", "p", tt.top))
+			ing := idx.AllowsIngress(web, tt.ingressTo, tcp(80))
+			eg := idx.AllowsEgress(tt.egressFrom, mon, tcp(80))
+			for _, c := range []struct {
+				dir  string
+				got  Decision
+				want Verdict
+			}{{"ingress", ing, tt.wantIngres}, {"egress", eg, tt.wantEgress}} {
+				if c.got.Verdict != c.want {
+					t.Fatalf("%s = %s, want %s: %+v", c.dir, c.got.Verdict, c.want, c.got)
+				}
+				if c.want == Unknown {
+					if c.got.Uncertainty != (Uncertainty{Code: UncertaintyUnsupportedPolicy, Providers: "cilium"}) {
+						t.Errorf("%s uncertainty = %+v", c.dir, c.got.Uncertainty)
+					}
+					if !strings.Contains(c.got.Reason, "cilium.io/CiliumNetworkPolicy prod/p") {
+						t.Errorf("%s reason does not name the policy: %q", c.dir, c.got.Reason)
+					}
+				} else if c.got.Uncertainty != (Uncertainty{}) {
+					t.Errorf("%s: unexpected uncertainty %+v", c.dir, c.got.Uncertainty)
+				}
+			}
+		})
+	}
+}
+
+func TestCilium_SpecsPolicyAlongsideASupportedOne(t *testing.T) {
+	idx := buildCilium(t, nil, nil,
+		cnp("prod", "supported", ingressFromWeb80),
+		ciliumRaw("prod", "mixed", m{"specs": l{ingressEntry("db", m{"fromEntities": l{"world"}})}}),
+	)
+	// The supported policy would allow this, but the other one may deny it.
+	for _, p := range []*PortSpec{tcp(80), nil} {
+		_, ing := wantVerdict(t, idx, web, db, p, Unknown)
+		if !strings.Contains(ing.Reason, "prod/mixed") || strings.Contains(ing.Reason, "prod/supported") {
+			t.Errorf("reason = %q", ing.Reason)
+		}
+	}
+}
+
+// ---- hostNetwork ----
+
+func TestCilium_DenyWithHostNetworkIsUnknown(t *testing.T) {
+	policy := cnp("prod", "deny80", m{
+		"endpointSelector":  matchLabels("app", "db"),
+		"enableDefaultDeny": m{"ingress": false, "egress": false},
+		"ingressDeny":       l{m{"toPorts": ports("TCP", "80")}},
+	})
+	egressPolicy := cnp("prod", "deny-egress", m{
+		"endpointSelector":  matchLabels("app", "web"),
+		"enableDefaultDeny": m{"egress": false},
+		"egressDeny":        l{m{"toPorts": ports("TCP", "80")}},
+	})
+	host := func(e Endpoint) Endpoint { e.HostNetwork = true; return e }
+	idx := buildCilium(t, nil, nil, policy, egressPolicy)
+
+	t.Run("control: ordinary pods are denied", func(t *testing.T) {
+		wantVerdict(t, idx, bad, db, tcp(80), Denied)
+	})
+	t.Run("hostNetwork source", func(t *testing.T) {
+		_, ing := wantVerdict(t, idx, host(bad), db, tcp(80), Unknown)
+		if !strings.Contains(ing.Reason, "allow-localhost") {
+			t.Errorf("reason = %q", ing.Reason)
+		}
+	})
+	t.Run("hostNetwork destination of an ingress deny", func(t *testing.T) {
+		// The policy selects the pod, which Cilium does not treat as an endpoint.
+		_, ing := wantVerdict(t, idx, bad, host(db), tcp(80), Unknown)
+		if ing.Uncertainty.Code != UncertaintyUnsupportedPolicy {
+			t.Errorf("uncertainty = %+v", ing.Uncertainty)
+		}
+	})
+	t.Run("both hostNetwork", func(t *testing.T) {
+		wantVerdict(t, idx, host(bad), host(db), tcp(80), Unknown)
+	})
+	t.Run("egress deny towards a hostNetwork destination", func(t *testing.T) {
+		wantVerdict(t, idx, web, db, tcp(80), Denied)
+		wantVerdict(t, idx, web, host(db), tcp(80), Unknown)
+	})
+	t.Run("egress deny from a hostNetwork source", func(t *testing.T) {
+		wantVerdict(t, idx, host(web), db, tcp(80), Unknown)
+	})
+	t.Run("a deny that does not match stays precise for a hostNetwork source", func(t *testing.T) {
+		// Only the ingress policy: no Cilium policy has egress rules to apply to
+		// the hostNetwork source, and the deny is for another port.
+		ingressOnly := buildCilium(t, nil, nil, policy)
+		wantVerdict(t, ingressOnly, host(bad), db, tcp(81), Allowed)
+	})
+}

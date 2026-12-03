@@ -84,26 +84,37 @@ func (c *ciliumIndex) unresolved(idx *Index, ep Endpoint, dir Direction) ciliumR
 		return r
 	}
 	for _, cp := range c.policies {
-		if !cp.has[dir] {
-			continue
-		}
 		namespaced := !cp.id.Source.ClusterScoped
 		if namespaced && cp.id.Namespace != "" && ep.Namespace != "" && ep.Namespace != cp.id.Namespace {
 			continue
 		}
-		if namespaced && cp.id.Namespace == "" || ep.Namespace == "" || ep.HostNetwork || cp.selector == nil {
-			r.maybe = append(r.maybe, cp.id)
-			continue
+		// The policy applies where any of its scopes may: spec decides whether
+		// it is evaluated, every other scope can only leave the answer open.
+		active, maybe := false, false
+		for i, sc := range cp.scopes() {
+			if !sc.has[dir] {
+				continue
+			}
+			if namespaced && cp.id.Namespace == "" || ep.Namespace == "" || ep.HostNetwork || sc.selector == nil {
+				maybe = true
+				continue
+			}
+			selected, determinable := cp.selects(idx, sc.selector, ep)
+			switch {
+			case !determinable:
+				maybe = true
+			case !selected:
+			case i == 0 && cp.modelled:
+				active = true
+			default:
+				maybe = true
+			}
 		}
-		selected, determinable := cp.selects(idx, ep)
 		switch {
-		case !determinable:
+		case maybe:
 			r.maybe = append(r.maybe, cp.id)
-		case !selected:
-		case cp.modelled:
+		case active:
 			r.active = append(r.active, cp)
-		default:
-			r.maybe = append(r.maybe, cp.id)
 		}
 	}
 	return r

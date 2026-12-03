@@ -6,6 +6,17 @@ anything outside the subset below keeps the verdict `Unknown`, through the same
 unsupported-policy uncertainty used for every CNI policy the model does not
 evaluate (`unsupported-policy-may-apply`, `unsupported-policy-source-not-verified`).
 
+## Current state
+
+This is engine-level support only. `networkpolicy.Index.WithCiliumPolicies`
+evaluates the subset below, and `attackpath.Inputs` has a `CiliumPolicies`
+field filled from the resources of a scan. **No production caller attaches
+it:** the scanner (`core/pkg/resourcehandler`) and the MCP server
+(`cmd/mcpserver`) still collect Cilium policies by identity only
+(`CollectUnsupportedPolicies`), so in them every Cilium policy that may apply
+still gives `Unknown`. Live collection of Cilium policy objects is not
+implemented here, and there is no live scanner or MCP Cilium semantic support.
+
 ## Recognised kinds
 
 `CiliumNetworkPolicy` and `CiliumClusterwideNetworkPolicy` in the `cilium.io`
@@ -14,8 +25,7 @@ policy applies in every namespace.
 
 ## Evaluated
 
-Only `spec` is read (not `specs`). A policy is evaluated when everything in it
-is one of:
+Only `spec` is evaluated. A policy is evaluated when everything in it is one of:
 
 - `endpointSelector`, with `matchLabels` and `matchExpressions` (`In`, `NotIn`,
   `Exists`, `DoesNotExist`) on pod labels, on the pod's namespace
@@ -54,11 +64,29 @@ protocol or field, and duplicate objects with one identity. It is reported as
 an unsupported policy wherever it may apply, with the Kubernetes NetworkPolicy
 outcome kept in the reason.
 
+`specs` (and any other unknown top-level field) is never evaluated. Cilium
+reads rules from `spec` and from every `specs` entry, each with its own
+selector, so each `specs` entry is scoped by its own `endpointSelector` and
+directions, and the policy may apply wherever `spec` or any entry does. A
+`specs` value or entry that cannot be read, or an unknown top-level field,
+may apply to any endpoint in the policy's namespace scope.
+
+## hostNetwork
+
+A hostNetwork pod's traffic carries its node's identity. A Cilium policy is
+never taken to select a hostNetwork pod (`Unknown` instead). A Cilium **deny**
+rule that matches traffic to or from a hostNetwork pod is also `Unknown`:
+Cilium inserts an allow for local-host ingress at the highest precedence when
+`allow-localhost` resolves to `always` (`pkg/policy/mapstate.go`,
+`pkg/option/config.go`), and a scan cannot see that setting.
+
 It is left out only when it provably does not apply: it has no rule in the
 queried direction, it is namespaced elsewhere, or its `endpointSelector`
 decidably does not select the endpoint. Missing information (an endpoint with
 no namespace, namespace labels that were not collected, a hostNetwork pod)
-makes a policy possibly applicable, never non-applicable.
+makes a policy possibly applicable, never non-applicable. The one exception
+is an endpoint's labels: `Endpoint` cannot express "labels unknown", so an
+endpoint with no labels is taken to have none, as for Kubernetes policies.
 
 `IngressExposure` and `EgressExposure` do not model Cilium; for an endpoint a
 Cilium policy may select they keep their NetworkPolicy classification and set
@@ -73,7 +101,7 @@ idx = idx.WithUnsupportedPolicies(u).WithCiliumPolicies(c) // either order
 
 A Cilium policy given to both calls is evaluated or scoped by
 `WithCiliumPolicies` and not widened by namespace alone. `attackpath.CollectInputs`
-returns both in `Inputs`.
+returns both in `Inputs`; nothing in the product consumes them yet.
 
 ## Assumptions a scan cannot check
 

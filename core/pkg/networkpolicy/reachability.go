@@ -97,6 +97,12 @@ func (idx *Index) ciliumDenied(policies []*ciliumPolicy, dir Direction, selected
 	if policy == "" {
 		return Decision{}, false
 	}
+	if selected.HostNetwork || counterpart.HostNetwork {
+		// A hostNetwork pod's traffic carries its node's identity, and whether a
+		// deny rule overrides Cilium's allowance of local-host traffic depends on
+		// its allow-localhost setting, which a scan cannot see.
+		return unknown("a " + dir.String() + " deny rule of " + policy + " matches, but a pod uses the host network (hostNetwork: true) and whether Cilium applies the deny to the node's traffic depends on its allow-localhost setting"), true
+	}
 	return deny("denied by a " + dir.String() + " deny rule of " + policy + " (" + reason + "); a Cilium deny rule overrides every allow"), true
 }
 
