@@ -245,11 +245,26 @@ func resolveComponentsPreservingSymlinks(canonicalBase, target string) (string, 
 		}
 	}
 
+	cur = canonicalSpelling(cur)
 	if len(missingTail) > 0 {
 		all := append([]string{cur}, missingTail...)
 		return filepath.Join(all...), nil
 	}
 	return cur, nil
+}
+
+// canonicalSpelling returns the existing path p spelled the way
+// filepath.EvalSymlinks spells it, which is how the base directory is spelled.
+// The links in p are already resolved, but on Windows a name in it may still be
+// a short (8.3) name, such as RUNNER~1, or differ in case, and a path compared
+// with the base in that form looks like it is outside it. p is returned as it is
+// when it cannot be resolved.
+func canonicalSpelling(p string) string {
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return p
+	}
+	return resolved
 }
 
 // IsPathContained reports whether target resolves to a path inside base,
