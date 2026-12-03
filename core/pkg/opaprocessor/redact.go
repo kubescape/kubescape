@@ -136,7 +136,7 @@ func (s *argState) next(word string) {
 	redisPassword := s.redis && word == "-a"
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
-	s.pendingSecret = isSecretFlag(word) && !(s.mysqlFirst && s.isAttachedPassword(word)) || redisPassword
+	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || redisPassword
 	s.pendingScript = isScriptFlag(word)
 	s.pendingUser = s.curl && (word == "-u" || word == "--user")
 	s.pendingClientValue = redisPassword || s.pendingUser
