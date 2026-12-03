@@ -212,8 +212,12 @@ func getKustomizeDirectoryName(path string) string {
 // rendered with includeCRDs, so callers can retain raw CRDs when Kustomize omits
 // them. SourcePaths contains exact local build inputs rather than the whole
 // Kustomization directory, preserving unrelated manifests beside a build.
+// KustomizationFiles lists only the Kustomization files the build renders,
+// while SourcePaths also holds files it reads as data, such as generator
+// files and patches.
 type KustomizeInputOwnership struct {
 	SourcePaths          []string
+	KustomizationFiles   []string
 	HelmChartDirectories []string
 	HelmCRDDirectories   []string
 }
@@ -273,6 +277,7 @@ func collectKustomizeInputOwnership(
 		return nil
 	}
 	seenKustomizations[absKustomizationPath] = struct{}{}
+	ownership.KustomizationFiles = append(ownership.KustomizationFiles, absKustomizationPath)
 	appendUniquePath(absKustomizationPath, seenSourcePaths, &ownership.SourcePaths)
 
 	contents, err := readKustomizationFile(absKustomizationPath)
