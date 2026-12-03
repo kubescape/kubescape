@@ -75,6 +75,25 @@ spec:
 	assert.True(t, result.OwnsPlainFile(filepath.Join(component, "priv.yaml")))
 }
 
+func TestLoadResourcesFromKustomizeDirectories_GeneratorDataDoesNotCoverNestedFailure(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	writeKustomizeFixture(t, app, "deployment.yaml", kustomizeSkipDeployment)
+	// The generator reads the nested kustomization file as plain data. The
+	// app build never renders that folder, so its own failure must be reported.
+	writeKustomizeFixture(t, app, "kustomization.yaml", "resources:\n- deployment.yaml\nconfigMapGenerator:\n- name: data\n  files:\n  - nested/kustomization.yaml\n")
+	nested := filepath.Join(app, "nested")
+	writeKustomizeFixture(t, nested, "kustomization.yaml", "resources:\n- missing.yaml\n")
+
+	result, err := LoadResourcesFromKustomizeDirectories(context.Background(), root)
+	require.NoError(t, err)
+
+	require.Len(t, result.Skipped, 1)
+	assert.Equal(t, nested, result.Skipped[0].Path)
+	assert.Equal(t, kustomizeNotRenderedReason, result.Skipped[0].Reason)
+	assert.True(t, result.OwnsPlainFile(filepath.Join(nested, "kustomization.yaml")), "the generator still owns the file it reads")
+}
+
 func TestLoadResourcesFromKustomizeDirectories_ExplicitInputStillFails(t *testing.T) {
 	dir := t.TempDir()
 	writeKustomizeFixture(t, dir, "kustomization.yaml", "resources:\n- missing.yaml\n")
