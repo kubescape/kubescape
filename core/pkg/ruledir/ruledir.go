@@ -24,6 +24,8 @@ const (
 	// (CWE-400). It is not imported from cautils to keep this package free of
 	// that dependency.
 	maxRuleFileBytes int64 = 32 * 1024 * 1024
+	// MaxRuleFileBytes is the maximum size allowed for a custom rule file.
+	MaxRuleFileBytes int64 = maxRuleFileBytes
 )
 
 var (
@@ -105,20 +107,43 @@ func ReadFile(path string) ([]byte, error) {
 // Load reads dir as a rule directory. ok is false, with no error, when dir is
 // not one.
 func Load(dir string) (Rule, bool, error) {
-	if !Is(dir) {
-		return Rule{}, false, nil
+	return LoadFrom(dir, ReadFile)
+}
+
+// LoadFrom reads dir as a rule directory using readRegular for each file, so
+// callers can bind reads to an *os.Root without following symlinks outside it.
+// ok is false with nil error when either rule file is missing or non-regular.
+func LoadFrom(dir string, readRegular func(string) ([]byte, error)) (Rule, bool, error) {
+	metaRaw, err := readRegular(filepath.Join(dir, MetadataFileName))
+	if err != nil {
+		if isMissingOrNonRegular(err) {
+			return Rule{}, false, nil
+		}
+		return Rule{}, false, fmt.Errorf("read %s: %w", MetadataFileName, err)
+	}
+	regoRaw, err := readRegular(filepath.Join(dir, RegoFileName))
+	if err != nil {
+		if isMissingOrNonRegular(err) {
+			return Rule{}, false, nil
+		}
+		return Rule{}, false, fmt.Errorf("read %s: %w", RegoFileName, err)
 	}
 
-	rule, err := loadPolicyRule(dir)
-	if err != nil {
-		return Rule{}, false, err
+	var rule reporthandling.PolicyRule
+	if err := json.Unmarshal(metaRaw, &rule); err != nil {
+		return Rule{}, false, fmt.Errorf("parse %s: %w", MetadataFileName, err)
 	}
+	rule.Rule = string(regoRaw)
 
 	return Rule{
 		Name: filepath.Base(dir),
 		Dir:  dir,
 		Rule: rule,
 	}, true, nil
+}
+
+func isMissingOrNonRegular(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrNotRegularFile) || errors.Is(err, syscall.ENOTDIR)
 }
 
 // Discover returns the rule directories among root's immediate children,
@@ -156,24 +181,4 @@ func DiscoverPath(path string) ([]Rule, error) {
 		return []Rule{rule}, nil
 	}
 	return Discover(path)
-}
-
-func loadPolicyRule(dir string) (reporthandling.PolicyRule, error) {
-	var rule reporthandling.PolicyRule
-
-	metaRaw, err := ReadFile(filepath.Join(dir, MetadataFileName))
-	if err != nil {
-		return rule, fmt.Errorf("read %s: %w", MetadataFileName, err)
-	}
-	if err := json.Unmarshal(metaRaw, &rule); err != nil {
-		return rule, fmt.Errorf("parse %s: %w", MetadataFileName, err)
-	}
-
-	regoRaw, err := ReadFile(filepath.Join(dir, RegoFileName))
-	if err != nil {
-		return rule, fmt.Errorf("read %s: %w", RegoFileName, err)
-	}
-	rule.Rule = string(regoRaw)
-
-	return rule, nil
 }
