@@ -84,12 +84,18 @@ later refresh does not undo them.
   `rules/rule-privileged-container`. The harness requires the directory name to
   equal the rule's name, so it is vendored as `rules/rule-privilege-escalation`.
 
-One case is added rather than copied: `container-hostPort/test/hostport-zero`, a Pod
-whose port sets `hostPort: 0`. regolibrary's cases only use non-zero host ports, so
-the harness could not see how the two sides treat 0. The Rego rule tests `hostPort`
-for truthiness and 0 is truthy in Rego, so it reports the port; Kubernetes treats 0
-as unset and the CEL policy does not. It is recorded as a divergence on C-0044. A
-refresh does not remove it, because `cp -r` only adds to the directory.
+Two cases are added rather than copied. A refresh does not remove them, because
+`cp -r` only adds to the directory.
+
+- `container-hostPort/test/hostport-zero`, a Pod whose port sets `hostPort: 0`.
+  regolibrary's cases only use non-zero host ports, so the harness could not see how
+  the two sides treat 0. The Rego rule tests `hostPort` for truthiness and 0 is truthy
+  in Rego, so it reports the port; Kubernetes treats 0 as unset and the CEL policy does
+  not. It is recorded as a divergence on C-0044.
+- `container-image-repository/test/gcr-io-image`, a Pod using a `gcr.io` image. The
+  Rego default leaves `imageRepositoryAllowList` empty and the CEL bundle allows
+  `gcr.io`, but every vendored case uses another registry, which fails on both sides,
+  so the harness could not see the difference. It is recorded as a gap on C-0078.
 
 ## Refreshing
 

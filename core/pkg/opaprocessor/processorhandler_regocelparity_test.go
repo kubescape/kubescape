@@ -207,7 +207,17 @@ var regoCELParityControls = []regoCELControl{
 	},
 	{controlID: "C-0076", rules: []string{"label-usage-for-resources"}},
 	{controlID: "C-0077", rules: []string{"k8s-common-labels-usage"}},
-	{controlID: "C-0078", rules: []string{"container-image-repository", "container-image-repository-v1"}},
+	{
+		controlID: "C-0078",
+		rules:     []string{"container-image-repository", "container-image-repository-v1"},
+		gap:       true,
+		divergence: "regolibrary's default config leaves imageRepositoryAllowList empty, so the Rego treats every " +
+			"image as untrusted; the CEL bundle allows gcr.io, so a gcr.io image fails the Rego and passes the " +
+			"policy. The vendored cases all use other registries, which fail on both sides",
+		expect: []string{
+			"container-image-repository/gcr-io-image /v1//Pod/gcr-io-image: rego=failed cel=passed",
+		},
+	},
 	{controlID: "C-0193", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
 	{controlID: "C-0194", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
 	{controlID: "C-0195", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},

@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gcr-io-image
+spec:
+  containers:
+    - name: command-demo-container
+      image: gcr.io/example/app:1 # Allowed by the bundle's allow-list, empty in the Rego default
