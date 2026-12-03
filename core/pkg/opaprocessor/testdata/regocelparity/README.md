@@ -48,7 +48,7 @@ rules/<rule-name>/test/<case>/input.yaml  same thing for cases regolibrary wrote
 Six mechanical edits to the fixtures. All are worth raising in regolibrary so a
 later refresh does not undo them.
 
-- **Removed API versions bumped to the served one.** Twenty-eight CronJob fixtures were
+- **Removed API versions bumped to the served one.** Thirty-four CronJob fixtures were
   on `batch/v1beta1` and one CSIStorageCapacity on `storage.k8s.io/v1beta1`. A
   VAP's `matchConstraints` name concrete versions where regolibrary's rule match
   uses `apiVersions: ["*"]`, so on the old version the fixture reached the Rego
@@ -83,6 +83,13 @@ later refresh does not undo them.
   `rule-privilege-escalation` in `rulesNames`, but regolibrary keeps it under
   `rules/rule-privileged-container`. The harness requires the directory name to
   equal the rule's name, so it is vendored as `rules/rule-privilege-escalation`.
+
+One case is added rather than copied: `container-hostPort/test/hostport-zero`, a Pod
+whose port sets `hostPort: 0`. regolibrary's cases only use non-zero host ports, so
+the harness could not see how the two sides treat 0. The Rego rule tests `hostPort`
+for truthiness and 0 is truthy in Rego, so it reports the port; Kubernetes treats 0
+as unset and the CEL policy does not. It is recorded as a divergence on C-0044. A
+refresh does not remove it, because `cp -r` only adds to the directory.
 
 ## Refreshing
 
