@@ -179,6 +179,12 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 		return errors.New("image tag is required")
 	}
 
+	// copaPatch derives its context from this value with context.WithTimeout, so a
+	// zero or negative duration would only fail after the full image scan has run.
+	if patchInfo.Timeout <= 0 {
+		return fmt.Errorf("invalid --timeout %v: must be greater than 0", patchInfo.Timeout)
+	}
+
 	patchInfo.OutputMode = strings.ToLower(strings.TrimSpace(patchInfo.OutputMode))
 
 	if patchInfo.Push {
