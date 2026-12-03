@@ -614,6 +614,31 @@ func TestValidateContractCommandOutputValidationAndSafety(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "is a directory, not a file")
 	})
+
+	t.Run("rejects output with missing parent segment cleaning to input contract", func(t *testing.T) {
+		dir := t.TempDir()
+		inputPath := filepath.Join(dir, "contract.yaml")
+		require.NoError(t, os.WriteFile(inputPath, []byte(commandContract), 0o600))
+
+		missingDir := filepath.Join(dir, "missing")
+		require.NoDirExists(t, missingDir)
+		// Construct with string concatenation rather than filepath.Join, which cleans "..".
+		outputPath := missingDir + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "contract.yaml"
+
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", inputPath, "--output", outputPath})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "would overwrite input contract")
+
+		contents, readErr := os.ReadFile(inputPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, commandContract, string(contents))
+		assert.NoDirExists(t, missingDir)
+	})
 }
 
 func TestValidateContractCommandOutputEdgeCases(t *testing.T) {

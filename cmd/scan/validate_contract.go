@@ -131,32 +131,40 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 	return cmd
 }
 
+func cleanContractOutputPath(rawOutput string) (string, error) {
+	trimmed := strings.TrimSpace(rawOutput)
+	if trimmed == "" {
+		return "", errors.New("output file path cannot be empty")
+	}
+	return filepath.Clean(trimmed), nil
+}
+
 // validateContractOutputFlag validates and normalizes the --output flag when set.
 func validateContractOutputFlag(cmd *cobra.Command, rawOutput string) (string, error) {
 	if !commandFlagChanged(cmd, "output") && rawOutput == "" {
 		return "", nil
 	}
-	trimmed := strings.TrimSpace(rawOutput)
-	if trimmed == "" {
-		return "", errors.New("output file path cannot be empty")
-	}
-	return trimmed, nil
+	return cleanContractOutputPath(rawOutput)
 }
 
 func validateContractOutput(input, output string) error {
-	if output == os.DevNull {
+	cleanOutput, err := cleanContractOutputPath(output)
+	if err != nil {
+		return err
+	}
+	if cleanOutput == os.DevNull {
 		return nil
 	}
-	linfo, lerr := os.Lstat(output)
+	linfo, lerr := os.Lstat(cleanOutput)
 	if lerr != nil && !os.IsNotExist(lerr) {
-		return fmt.Errorf("inspect validation output %q: %w", output, lerr)
+		return fmt.Errorf("inspect validation output %q: %w", cleanOutput, lerr)
 	}
-	if destination, statErr := os.Stat(output); statErr == nil {
+	if destination, statErr := os.Stat(cleanOutput); statErr == nil {
 		source, srcErr := os.Stat(input)
 		if srcErr == nil {
 			// Compare file identities so symlinks, hard links, and alternate path spellings are covered.
 			if os.SameFile(source, destination) {
-				return fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+				return fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", cleanOutput, input)
 			}
 		} else if !os.IsNotExist(srcErr) {
 			return fmt.Errorf("inspect input contract %q: %w", input, srcErr)
@@ -164,26 +172,30 @@ func validateContractOutput(input, output string) error {
 	}
 	if lerr == nil {
 		if linfo.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to write validation output to symbolic link %q", output)
+			return fmt.Errorf("refusing to write validation output to symbolic link %q", cleanOutput)
 		}
 		if linfo.IsDir() {
-			return fmt.Errorf("validation output %q is a directory, not a file", output)
+			return fmt.Errorf("validation output %q is a directory, not a file", cleanOutput)
 		}
 		if !linfo.Mode().IsRegular() {
-			return fmt.Errorf("validation output %q is not a regular file", output)
+			return fmt.Errorf("validation output %q is not a regular file", cleanOutput)
 		}
 	}
 	return nil
 }
 
 func writeValidateContractOutput(input, outputPath string, data []byte) error {
-	if err := validateContractOutput(input, outputPath); err != nil {
+	cleanOutput, err := cleanContractOutputPath(outputPath)
+	if err != nil {
 		return err
 	}
-	if outputPath == os.DevNull {
+	if err := validateContractOutput(input, cleanOutput); err != nil {
+		return err
+	}
+	if cleanOutput == os.DevNull {
 		return nil
 	}
-	if err := cautils.WriteFileAtomically(outputPath, data, 0o600); err != nil {
+	if err := cautils.WriteFileAtomically(cleanOutput, data, 0o600); err != nil {
 		return fmt.Errorf("write validation output: %w", err)
 	}
 	return nil
