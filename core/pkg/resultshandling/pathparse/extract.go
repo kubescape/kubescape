@@ -3,30 +3,188 @@ package pathparse
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
+	"math"
 	"reflect"
 	"strconv"
 )
 
+const maxNormalizeDepth = 256
+
 // NormalizeForPathExtraction converts obj into a tree built entirely from
 // encoding/json's generic decoding types (map[string]any, []any, json.Number,
 // string, bool, nil). Earlier processing stages (such as workload.GetContainers())
-// can leave typed Go structs in place of plain maps/slices; round-tripping
-// through JSON once per resource makes the whole tree walkable uniformly.
+// can leave typed Go structs in place of plain maps/slices; normalizing the
+// tree makes it walkable uniformly.
 //
-// Numbers are decoded as json.Number rather than float64 so large integers
-// keep their literal digits when rendered.
+// Numbers are converted to json.Number rather than float64 so large integers
+// keep their literal digits when rendered. When obj already consists solely of
+// generic JSON types, it is returned directly without a JSON marshal/decode
+// round-trip; only non-generic subtrees (such as typed structs or typed slices)
+// fall back to JSON round-tripping.
 func NormalizeForPathExtraction(obj map[string]any) map[string]any {
-	b, err := json.Marshal(obj)
+	if obj == nil || isNormalizedMap(obj, 0) {
+		return obj
+	}
+	norm, _, err := normalizeMap(obj, 0)
 	if err != nil {
 		return obj
 	}
+	return norm
+}
+
+func isNormalizedMap(val map[string]any, depth int) bool {
+	if depth > maxNormalizeDepth {
+		return false
+	}
+	for _, child := range val {
+		if !isNormalizedValue(child, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func isNormalizedValue(v any, depth int) bool {
+	if depth > maxNormalizeDepth {
+		return false
+	}
+	switch val := v.(type) {
+	case nil, bool, string, json.Number:
+		return true
+	case map[string]any:
+		if val == nil {
+			return false
+		}
+		return isNormalizedMap(val, depth)
+	case []any:
+		if val == nil {
+			return false
+		}
+		for _, child := range val {
+			if !isNormalizedValue(child, depth+1) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeMap(val map[string]any, depth int) (map[string]any, bool, error) {
+	var out map[string]any
+	for k, child := range val {
+		normChild, changed, err := normalizeValue(child, depth+1)
+		if err != nil {
+			return nil, false, err
+		}
+		if changed && out == nil {
+			out = make(map[string]any, len(val))
+			maps.Copy(out, val)
+		}
+		if out != nil && changed {
+			out[k] = normChild
+		}
+	}
+	if out != nil {
+		return out, true, nil
+	}
+	return val, false, nil
+}
+
+func normalizeValue(v any, depth int) (any, bool, error) {
+	if depth > maxNormalizeDepth {
+		return jsonRoundTripValue(v)
+	}
+	switch val := v.(type) {
+	case nil, bool, string, json.Number:
+		return val, false, nil
+	case int:
+		return json.Number(strconv.FormatInt(int64(val), 10)), true, nil
+	case int8:
+		return json.Number(strconv.FormatInt(int64(val), 10)), true, nil
+	case int16:
+		return json.Number(strconv.FormatInt(int64(val), 10)), true, nil
+	case int32:
+		return json.Number(strconv.FormatInt(int64(val), 10)), true, nil
+	case int64:
+		return json.Number(strconv.FormatInt(val, 10)), true, nil
+	case uint:
+		return json.Number(strconv.FormatUint(uint64(val), 10)), true, nil
+	case uint8:
+		return json.Number(strconv.FormatUint(uint64(val), 10)), true, nil
+	case uint16:
+		return json.Number(strconv.FormatUint(uint64(val), 10)), true, nil
+	case uint32:
+		return json.Number(strconv.FormatUint(uint64(val), 10)), true, nil
+	case uint64:
+		return json.Number(strconv.FormatUint(val, 10)), true, nil
+	case float32:
+		return normalizeFloat(float64(val), 32)
+	case float64:
+		return normalizeFloat(val, 64)
+	case map[string]any:
+		if val == nil {
+			return nil, true, nil
+		}
+		return normalizeMap(val, depth)
+	case []any:
+		if val == nil {
+			return nil, true, nil
+		}
+		var out []any
+		for i, child := range val {
+			normChild, changed, err := normalizeValue(child, depth+1)
+			if err != nil {
+				return nil, false, err
+			}
+			if changed && out == nil {
+				out = make([]any, len(val))
+				copy(out, val)
+			}
+			if out != nil && changed {
+				out[i] = normChild
+			}
+		}
+		if out != nil {
+			return out, true, nil
+		}
+		return val, false, nil
+	default:
+		return jsonRoundTripValue(v)
+	}
+}
+
+func normalizeFloat(f float64, bitSize int) (any, bool, error) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil, false, &json.UnsupportedValueError{Value: reflect.ValueOf(f), Str: strconv.FormatFloat(f, 'g', -1, bitSize)}
+	}
+	if f == 0 {
+		if math.Signbit(f) {
+			return json.Number("-0"), true, nil
+		}
+		return json.Number("0"), true, nil
+	}
+	abs := math.Abs(f)
+	if abs >= 1e-6 && abs < 1e21 {
+		return json.Number(strconv.FormatFloat(f, 'f', -1, bitSize)), true, nil
+	}
+	return jsonRoundTripValue(f)
+}
+
+func jsonRoundTripValue(v any) (any, bool, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, false, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
-	var normalized map[string]any
+	var normalized any
 	if err := dec.Decode(&normalized); err != nil {
-		return obj
+		return nil, false, err
 	}
-	return normalized
+	return normalized, true, nil
 }
 
 // ResolveSegments walks obj along segments and returns the value found there.
