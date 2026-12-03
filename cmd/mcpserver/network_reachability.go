@@ -26,7 +26,7 @@ func withLiveCNIPolicies(ctx context.Context, idx *networkpolicy.Index, client *
 	var lists []*metav1.APIResourceList
 	var err error
 	if client.DiscoveryClient == nil {
-		err = fmt.Errorf("Kubernetes discovery client unavailable")
+		err = fmt.Errorf("kubernetes discovery client unavailable")
 	} else {
 		_, lists, err = discovery.ToDiscoveryInterfaceWithContext(client.DiscoveryClient).ServerGroupsAndResourcesWithContext(ctx)
 	}
