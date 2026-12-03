@@ -2,6 +2,7 @@ package cautils
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -693,4 +694,54 @@ module "b" {
 	require.NoError(t, err)
 	assert.Equal(t, map[string]interface{}{"from-c": true}, privilegedByDeployment(t, workloads))
 	assert.Equal(t, 1, deploymentCount(workloads))
+}
+
+var terraformModuleLoopFallbackBenchmarkSink int
+
+// BenchmarkTerraformModuleLoopFallbackCountZeroCycle exercises the real
+// Terraform load path on a cycle whose module calls are all disabled.
+func BenchmarkTerraformModuleLoopFallbackCountZeroCycle(b *testing.B) {
+	for _, moduleCount := range []int{50, 100, 200} {
+		b.Run(fmt.Sprintf("modules=%d", moduleCount), func(b *testing.B) {
+			dir := writeTerraformModuleCycleBenchmarkTree(b, moduleCount)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				workloads, err := LoadResourcesFromTerraform(context.Background(), dir)
+				if err != nil {
+					b.Fatal(err)
+				}
+				terraformModuleLoopFallbackBenchmarkSink = len(workloads)
+			}
+		})
+	}
+}
+
+func writeTerraformModuleCycleBenchmarkTree(b *testing.B, moduleCount int) string {
+	b.Helper()
+	dir := b.TempDir()
+	write := func(name, contents string) {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	write("main.tf", `module "entry" {
+  source = "./modules/module-000"
+  count  = 0
+}
+`)
+	for i := 0; i < moduleCount; i++ {
+		next := (i + 1) % moduleCount
+		write(fmt.Sprintf("modules/module-%03d/main.tf", i), fmt.Sprintf(`module "next" {
+  source = "../module-%03d"
+  count  = 0
+}
+`, next))
+	}
+	return dir
 }
