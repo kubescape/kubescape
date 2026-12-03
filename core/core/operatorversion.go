@@ -53,23 +53,16 @@ func CheckOperatorVersionWithClient(ctx context.Context, dyn dynamic.Interface, 
 			return fmt.Errorf("checking operator deployment in namespace %q: %w", namespace, err)
 		}
 		// 2. Try listing deployments by label
-		list, listErr := dyn.Resource(operatorDeploymentGVR).Namespace(namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: "app.kubernetes.io/name=operator",
-		})
-		if listErr != nil && !apierrors.IsNotFound(listErr) {
-			return fmt.Errorf("listing operator deployments in namespace %q: %w", namespace, listErr)
-		}
-		if len(list.Items) > 0 {
-			deploy = &list.Items[0]
-		} else {
-			list2, list2Err := dyn.Resource(operatorDeploymentGVR).Namespace(namespace).List(ctx, metav1.ListOptions{
-				LabelSelector: "app=operator",
+		for _, selector := range []string{"app.kubernetes.io/name=operator", "app=operator"} {
+			list, listErr := dyn.Resource(operatorDeploymentGVR).Namespace(namespace).List(ctx, metav1.ListOptions{
+				LabelSelector: selector,
 			})
-			if list2Err != nil && !apierrors.IsNotFound(list2Err) {
-				return fmt.Errorf("listing operator deployments in namespace %q: %w", namespace, list2Err)
+			if listErr != nil && !apierrors.IsNotFound(listErr) {
+				return fmt.Errorf("listing operator deployments in namespace %q: %w", namespace, listErr)
 			}
-			if len(list2.Items) > 0 {
-				deploy = &list2.Items[0]
+			if list != nil && len(list.Items) > 0 {
+				deploy = &list.Items[0]
+				break
 			}
 		}
 	}

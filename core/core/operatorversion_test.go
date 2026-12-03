@@ -544,4 +544,70 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 		assert.Contains(t, err.Error(), "operator remediate patch requires Kubescape Operator >= v0.2.240")
 		assert.Contains(t, err.Error(), "found v0.2.224 in namespace \"kubescape\"")
 	})
+
+	t.Run("first List returning nil with NotFound falls back to app=operator selector", func(t *testing.T) {
+		dynFake := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			operatorDeploymentGVR: "DeploymentList",
+		})
+		deploy := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata": map[string]interface{}{
+					"name":      "legacy-operator",
+					"namespace": "kubescape",
+					"labels": map[string]interface{}{
+						"app": "operator",
+					},
+				},
+				"spec": map[string]interface{}{
+					"template": map[string]interface{}{
+						"spec": map[string]interface{}{
+							"containers": []interface{}{
+								map[string]interface{}{
+									"name":  "operator",
+									"image": "quay.io/kubescape/operator:v0.2.224",
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		_, err := dynFake.Resource(operatorDeploymentGVR).Namespace("kubescape").Create(ctx, deploy, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		var seenSelectors []string
+		dynFake.PrependReactor("list", "deployments", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			listAction := action.(clienttesting.ListAction)
+			selector := listAction.GetListRestrictions().Labels.String()
+			seenSelectors = append(seenSelectors, selector)
+			if selector == "app.kubernetes.io/name=operator" {
+				return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "deployments"}, "")
+			}
+			return false, nil, nil
+		})
+
+		err = CheckOperatorVersionWithClient(ctx, dynFake, "kubescape", "v0.2.240")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "operator remediate patch requires Kubescape Operator >= v0.2.240")
+		assert.Contains(t, err.Error(), "found v0.2.224 in namespace \"kubescape\"")
+		assert.Equal(t, []string{"app.kubernetes.io/name=operator", "app=operator"}, seenSelectors)
+	})
+
+	t.Run("both List calls returning nil with NotFound reach second selector and return nil", func(t *testing.T) {
+		dynFake := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			operatorDeploymentGVR: "DeploymentList",
+		})
+		var seenSelectors []string
+		dynFake.PrependReactor("list", "deployments", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			listAction := action.(clienttesting.ListAction)
+			seenSelectors = append(seenSelectors, listAction.GetListRestrictions().Labels.String())
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "deployments"}, "")
+		})
+
+		err := CheckOperatorVersionWithClient(ctx, dynFake, "kubescape", "v0.2.240")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"app.kubernetes.io/name=operator", "app=operator"}, seenSelectors)
+	})
 }
