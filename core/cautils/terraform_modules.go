@@ -269,18 +269,19 @@ type terraformModuleLoad struct {
 	// root is the directory the scan was started on when it holds .tf files
 	// itself. It is always scanned as a root module, as before, even when an
 	// example below it calls it.
-	root         string
-	dirs         map[string]bool     // every Terraform directory found under the scan root
-	callers      map[string][]string // directories another directory calls as a local module, with their callers
-	rendered     map[string]bool     // called directories rendered through at least one call
-	done         map[string]bool     // directories rendered, or tried, as a root or through a call
-	scannedAlone map[string]bool     // directories rendered as a root module, on their own
-	calls        int
-	limitWarned  bool
-	locations    map[string]SourceLocation
-	workloads    map[string][]workloadinterface.IMetadata
-	skips        []SkippedManifest
-	indexOffsets map[string]int
+	root                   string
+	dirs                   map[string]bool            // every Terraform directory found under the scan root
+	callers                map[string][]string        // directories another directory calls as a local module, with their callers
+	transitiveCallersCache map[string]map[string]bool // caller reachability by module directory
+	rendered               map[string]bool            // called directories rendered through at least one call
+	done                   map[string]bool            // directories rendered, or tried, as a root or through a call
+	scannedAlone           map[string]bool            // directories rendered as a root module, on their own
+	calls                  int
+	limitWarned            bool
+	locations              map[string]SourceLocation
+	workloads              map[string][]workloadinterface.IMetadata
+	skips                  []SkippedManifest
+	indexOffsets           map[string]int
 }
 
 func newTerraformModuleLoad(ctx context.Context, dirs []string, root, workspaceDir string, locations map[string]SourceLocation) *terraformModuleLoad {
@@ -313,6 +314,7 @@ func newTerraformModuleLoad(ctx context.Context, dirs []string, root, workspaceD
 func (l *terraformModuleLoad) run(dirs []string) error {
 	l.callers = terraformModuleCallers(dirs, l.workspaceDir)
 	delete(l.callers, l.root)
+	l.cacheTransitiveCallers()
 	var pending []string
 	for _, dir := range dirs {
 		if len(l.callers[filepath.Clean(dir)]) > 0 {
@@ -376,9 +378,33 @@ func (l *terraformModuleLoad) loopFallback(pending []string) int {
 	return 0
 }
 
+// cacheTransitiveCallers precomputes caller reachability after the caller graph is built.
+func (l *terraformModuleLoad) cacheTransitiveCallers() {
+	graphDirs := make(map[string]struct{}, len(l.callers))
+	for dir, callers := range l.callers {
+		graphDirs[dir] = struct{}{}
+		for _, caller := range callers {
+			graphDirs[caller] = struct{}{}
+		}
+	}
+
+	l.transitiveCallersCache = make(map[string]map[string]bool, len(graphDirs))
+	for dir := range graphDirs {
+		l.transitiveCallersCache[dir] = l.computeTransitiveCallers(dir)
+	}
+}
+
 // transitiveCallers returns the directories that call dir, directly or
-// through other modules.
+// through other modules. Once the graph is complete, results are reused from
+// the per-load cache.
 func (l *terraformModuleLoad) transitiveCallers(dir string) map[string]bool {
+	if callers, ok := l.transitiveCallersCache[dir]; ok {
+		return callers
+	}
+	return l.computeTransitiveCallers(dir)
+}
+
+func (l *terraformModuleLoad) computeTransitiveCallers(dir string) map[string]bool {
 	seen := map[string]bool{}
 	queue := slices.Clone(l.callers[dir])
 	for len(queue) > 0 {
