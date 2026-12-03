@@ -30,7 +30,8 @@ Welcome to the Kubescape documentation. This directory contains detailed guides 
 |----------|-------------|
 | [MCP Server](mcp-server.md) | AI assistant integration via Model Context Protocol |
 | [Providers](providers.md) | Backend services compatible with Kubescape |
-| [Image Scanning](image-scanning.md) | Scan container images for vulnerabilities |
+| [Image Scanning](image-scanning.md) | Scan container images for vulnerabilities 
+
 ### CI/CD Integrations
 
 | Document | Description |
@@ -39,7 +40,7 @@ Welcome to the Kubescape documentation. This directory contains detailed guides 
 | [CircleCI](circleci.md) | Integrate Kubescape with CircleCI pipelines |
 | [GitHub Code Scanning](github-code-scanning.md) | Upload SARIF results to GitHub Code Scanning |
 | [GitLab CI](gitlab-ci.md) | Integrate Kubescape with GitLab CI/CD |
-| [Harbor](harbor.md) | Integrate Kubescape as a Harbor registry scanner |
+| [Harbor](harbor.md) | Integrate Kubescape as a Harbor registry scanner *(Community / Experimental, not officially supported)* |
 | [Jenkins](jenkins.md) | Integrate Kubescape with Jenkins pipelines |
 
 ### Output Formats & Analysis
