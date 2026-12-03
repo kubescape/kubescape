@@ -200,9 +200,16 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 		flags.namespace = strings.TrimSpace(flags.namespace)
 		namespace := flags.namespace // may be empty for local scans
 		if namespace != "" {
+			parsedCount := len(workloads)
 			workloads = slices.DeleteFunc(workloads, func(w pss.LocalWorkload) bool {
 				return w.GetNamespace() != "" && w.GetNamespace() != namespace
 			})
+			// A namespace that matches nothing is most likely a typo; fail
+			// loudly instead of reporting an empty, passing scan. Manifests
+			// that contain no workloads at all keep the existing behavior.
+			if parsedCount > 0 && len(workloads) == 0 {
+				return fmt.Errorf("no workloads found in namespace %q in the provided manifests", namespace)
+			}
 		}
 
 		// Apply workload filter if specified

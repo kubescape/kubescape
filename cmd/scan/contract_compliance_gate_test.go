@@ -388,6 +388,8 @@ func TestScanComplianceThresholdWarning(t *testing.T) {
 		{name: "resource view", args: []string{".", "--view=resource", "--compliance-threshold=80"}, wantGate: true},
 		{name: "framework scan", args: []string{"framework", "nsa", ".", "--compliance-threshold=80"}, wantGate: true},
 		{name: "contract selects a policy", args: []string{".", "--compliance-threshold=80"}, contract: contractPolicyNSA, wantGate: true},
+		{name: "contract selects a policy with explicit security view", args: []string{".", "--view=security", "--compliance-threshold=80"}, contract: contractPolicyNSA, wantWarn: true},
+		{name: "scope-only contract under default view", args: []string{".", "--compliance-threshold=80"}, contract: "\n      scope:\n        includeNamespaces: [default]", wantWarn: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

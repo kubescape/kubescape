@@ -98,7 +98,7 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 	}
 
 	patchCmd.PersistentFlags().StringVarP(&patchInfo.Image, "image", "i", "", "Application image name and tag to patch")
-	patchCmd.PersistentFlags().StringVarP(&patchInfo.PatchedImageTag, "tag", "t", "", "Tag for the patched image. Defaults to '<image-tag>-patched' ")
+	patchCmd.PersistentFlags().StringVarP(&patchInfo.PatchedImageTag, "tag", "t", "", "Tag for the patched image. Defaults to '<image-tag>-patched' for tagged images and 'patched' for digest-only images")
 	patchCmd.PersistentFlags().StringVarP(&patchInfo.BuildkitAddress, "address", "a", "", "Address of buildkitd service, defaults to the local docker daemon with fallback to "+buildkit.DefaultAddr)
 	patchCmd.PersistentFlags().DurationVar(&patchInfo.Timeout, "timeout", 5*time.Minute, "Timeout for the operation, defaults to '5m'")
 	patchCmd.PersistentFlags().BoolVar(&patchInfo.IgnoreError, "ignore-errors", false, "Ignore errors and continue patching other images. Default to false")
@@ -125,14 +125,19 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 }
 
 func registerPatchFlagCompletions(cmd *cobra.Command) {
-	completions := map[string][]string{
-		"format":             shared.ImageScanFormats,
-		"severity-threshold": shared.SeverityLevels,
-		"output-mode":        {"docker", "image", "oci", "local"},
+	completions := map[string]cobra.CompletionFunc{
+		"format":             shared.CompleteCommaSeparated(shared.ImageScanFormats),
+		"severity-threshold": shared.CompleteValues(shared.SeverityLevels),
+		"output-mode": func(currentCmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			if push, err := currentCmd.Flags().GetBool("push"); err == nil && push {
+				return shared.CompleteValues([]string{"docker", "image"})(currentCmd, args, toComplete)
+			}
+			return shared.CompleteValues([]string{"docker", "image", "oci", "local"})(currentCmd, args, toComplete)
+		},
 	}
 
-	for flagName, values := range completions {
-		if err := cmd.RegisterFlagCompletionFunc(flagName, shared.CompleteValues(values)); err != nil {
+	for flagName, fn := range completions {
+		if err := cmd.RegisterFlagCompletionFunc(flagName, fn); err != nil {
 			panic(err)
 		}
 	}
@@ -172,6 +177,12 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 	patchInfo.Image = strings.TrimSpace(patchInfo.Image)
 	if patchInfo.Image == "" {
 		return errors.New("image tag is required")
+	}
+
+	// copaPatch derives its context from this value with context.WithTimeout, so a
+	// zero or negative duration would only fail after the full image scan has run.
+	if patchInfo.Timeout <= 0 {
+		return fmt.Errorf("invalid --timeout %v: must be greater than 0", patchInfo.Timeout)
 	}
 
 	patchInfo.OutputMode = strings.ToLower(strings.TrimSpace(patchInfo.OutputMode))
@@ -229,34 +240,30 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 
 	// If no patched image tag is provided, default to '<image-tag>-patched'
 	if patchInfo.PatchedImageTag == "" {
-
-		taggedName, ok := named.(reference.Tagged)
-		if !ok {
-			if _, ok := named.(reference.Digested); ok {
-				return errors.New("--tag is required when patching an image referenced by digest")
+		if taggedName, ok := named.(reference.Tagged); ok {
+			patchInfo.ImageTag = taggedName.Tag()
+			if patchInfo.ImageTag == "" {
+				logger.L().Warning("No tag provided, defaulting to 'patched'")
+				patchInfo.PatchedImageTag = "patched"
+			} else {
+				patchInfo.PatchedImageTag = fmt.Sprintf("%s-%s", patchInfo.ImageTag, "patched")
 			}
-			return errors.New("unexpected error while parsing image tag")
-		}
-
-		patchInfo.ImageTag = taggedName.Tag()
-
-		if patchInfo.ImageTag == "" {
+		} else if _, ok := named.(reference.Digested); ok {
 			logger.L().Warning("No tag provided, defaulting to 'patched'")
 			patchInfo.PatchedImageTag = "patched"
 		} else {
-			patchInfo.PatchedImageTag = fmt.Sprintf("%s-%s", patchInfo.ImageTag, "patched")
+			return errors.New("unexpected error while parsing image tag")
 		}
-
 	}
 
 	// Extract the "image" name from the canonical Image URL
 	// If it's an official docker image, we store just the "image-name". Else if a docker repo then we store as "repo/image". Else complete URL
 	ref, _ := reference.ParseNormalizedNamed(patchInfo.Image)
 	imageName := named.Name()
-	if strings.Contains(imageName, "docker.io/library/") {
+	if strings.HasPrefix(imageName, "docker.io/library/") {
 		imageName = reference.Path(ref)
 		imageName = imageName[strings.LastIndex(imageName, "/")+1:]
-	} else if strings.Contains(imageName, "docker.io/") {
+	} else if strings.HasPrefix(imageName, "docker.io/") {
 		imageName = reference.Path(ref)
 	}
 	patchInfo.ImageName = imageName

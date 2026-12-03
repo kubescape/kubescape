@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: audit-pod-selinux
+  labels:
+    app: audit-pod
+spec:
+  securityContext:
+    seLinuxOptions:
+      level: "s0:c123,c456"
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: test-container
+    image: hashicorp/http-echo:0.2.3

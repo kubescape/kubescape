@@ -42,14 +42,22 @@ func transformSession(session *cautils.OPASessionObj, _ *Mapping, transformer Tr
 	if transformer == nil {
 		return errors.New("transformer is required")
 	}
-
 	transaction, err := cloneSessionForTransform(session)
 	if err != nil {
 		return err
 	}
-	if err := transformSessionInPlace(transaction.working, transformer); err != nil {
+
+	recordingTransformer := newRecordingTransformer(transformer)
+	if err := transformSessionInPlace(transaction.working, recordingTransformer); err != nil {
 		return err
 	}
+	if err := transformScanCoverage(
+		&transaction.working.ScanCoverage,
+		recordingTransformer,
+	); err != nil {
+		return err
+	}
+
 	return commitTransformedSession(session, transaction)
 }
 
@@ -127,6 +135,10 @@ func cloneSessionForTransform(session *cautils.OPASessionObj) (*sessionTransform
 	// ScanCoverage is a value; only its skipped manifests are transformed, so
 	// a copy with its own slice is enough to keep the caller untouched.
 	working.ScanCoverage = session.ScanCoverage
+	working.ScanCoverage.FailedGVRPulls = slices.Clone(session.ScanCoverage.FailedGVRPulls)
+	working.ScanCoverage.PartialGVRPulls = slices.Clone(session.ScanCoverage.PartialGVRPulls)
+	working.ScanCoverage.NotEvaluatedControls = slices.Clone(session.ScanCoverage.NotEvaluatedControls)
+	working.ScanCoverage.PolicyDegradations = slices.Clone(session.ScanCoverage.PolicyDegradations)
 	working.ScanCoverage.SkippedManifests = slices.Clone(session.ScanCoverage.SkippedManifests)
 
 	resources, originalByClone, err := cloneCatalog(session.GetCatalog())
@@ -423,7 +435,7 @@ func commitTransformedSession(session *cautils.OPASessionObj, transaction *sessi
 	session.NamespaceSummaries = working.NamespaceSummaries
 	session.ExceptionAudit = working.ExceptionAudit
 	session.SkippedManifests = working.SkippedManifests
-	session.ScanCoverage.SkippedManifests = working.ScanCoverage.SkippedManifests
+	session.ScanCoverage = working.ScanCoverage
 	return nil
 }
 
@@ -654,7 +666,7 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 			} else if session.Metadata != nil && session.Metadata.ScanMetadata.ScanningTarget == reporthandlingv2.Cluster {
 				clusterName = k8sinterface.GetContextName()
 			}
-			if _, ok := transformer.(*EncryptionTransformer); ok && clusterName != "" {
+			if isEncryptionTransformer(transformer) && clusterName != "" {
 				clusterName = cautils.AdoptClusterName(clusterName)
 			}
 		}

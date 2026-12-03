@@ -212,16 +212,27 @@ func newDiscoveryResourceResolver(client discovery.DiscoveryInterface) (resource
 // what the cluster serves against what the policy set actually queried (see
 // computeUnexaminedKinds).
 func newDiscoveryResourceResolverWithKinds(client discovery.DiscoveryInterface) (resourceResolver, []cautils.PartialGVRPull, []discoveredAPIResource) {
-	var discovered []discoveredAPIResource
-	var discoveryFailures []cautils.PartialGVRPull
-	if client != nil {
-		_, resourceLists, err := client.ServerGroupsAndResources()
-		if err != nil {
-			logger.L().Warning("Kubernetes resource discovery was incomplete", helpers.Error(err))
-			discoveryFailures = getDiscoveryFailures(err)
-		}
-		discovered = collectDiscoveredResources(resourceLists)
+	lists, err := discoverResources(client)
+	return resolverFromDiscovery(lists, err)
+}
+
+var errNoDiscoveryClient = errors.New("kubernetes discovery client unavailable")
+
+func discoverResources(client discovery.DiscoveryInterface) ([]*metav1.APIResourceList, error) {
+	if client == nil {
+		return nil, errNoDiscoveryClient
 	}
+	_, lists, err := client.ServerGroupsAndResources()
+	return lists, err
+}
+
+func resolverFromDiscovery(lists []*metav1.APIResourceList, err error) (resourceResolver, []cautils.PartialGVRPull, []discoveredAPIResource) {
+	var discoveryFailures []cautils.PartialGVRPull
+	if err != nil && err != errNoDiscoveryClient {
+		logger.L().Warning("Kubernetes resource discovery was incomplete", helpers.Error(err))
+		discoveryFailures = getDiscoveryFailures(err)
+	}
+	discovered := collectDiscoveredResources(lists)
 
 	logged := map[string]struct{}{}
 	var loggedMu sync.Mutex

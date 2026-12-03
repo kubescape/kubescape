@@ -149,7 +149,25 @@ var regoCELParityControls = []regoCELControl{
 			"non-root-containers/deployment-pass apps/v1//Deployment/nginx-deployment: rego=passed cel=failed",
 		},
 	},
+	{controlID: "C-0016", rules: []string{"rule-allow-privilege-escalation"}},
+	{controlID: "C-0017", rules: []string{"immutable-container-filesystem"}},
+	{controlID: "C-0038", rules: []string{"host-pid-ipc-privileges"}},
+	{controlID: "C-0041", rules: []string{"host-network-access"}},
+	{controlID: "C-0044", rules: []string{"container-hostPort"}},
+	{controlID: "C-0046", rules: []string{"insecure-capabilities"}},
 	{controlID: "C-0050", rules: []string{"resources-cpu-limit-and-request"}},
+	{
+		controlID: "C-0055",
+		rules:     []string{"linux-hardening"},
+		gap:       true,
+		divergence: "the Rego rule flags a container with no seccomp profile at pod or container level even when it " +
+			"drops capabilities; the CEL policy counts any one of seccomp, SELinux, AppArmor or a capabilities " +
+			"drop as hardening, so such a container fails the Rego and passes the policy",
+		expect: []string{
+			"linux-hardening/issue-container-with-capabilities-no-seccomp /v1//Pod/linkerd-app-pod: rego=failed cel=passed",
+		},
+	},
+	{controlID: "C-0057", rules: []string{"rule-privilege-escalation"}},
 	{controlID: "C-0193", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
 	{controlID: "C-0194", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
 	{controlID: "C-0195", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
@@ -171,6 +189,18 @@ var regoCELParityControls = []regoCELControl{
 	{controlID: "C-0203", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
 	{controlID: "C-0204", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
 	{controlID: "C-0207", rules: []string{"rule-secrets-in-env-var"}},
+	{
+		controlID: "C-0210",
+		rules:     []string{"set-seccomp-profile-RuntimeDefault"},
+		gap:       true,
+		divergence: "the Rego rule requires seccompProfile.type to be RuntimeDefault, so Localhost fails; the CEL " +
+			"policy (deny-seccomp-profile-unconfined) fails only an Unconfined or missing profile, so a " +
+			"container with a Localhost profile passes",
+		expect: []string{
+			"set-seccomp-profile-RuntimeDefault/pod /v1//Pod/audit-pod: rego=failed cel=passed",
+			"set-seccomp-profile-RuntimeDefault/workloads apps/v1//Deployment/my-deployment: rego=failed cel=passed",
+		},
+	},
 	{
 		controlID: "C-0212",
 		rules: []string{

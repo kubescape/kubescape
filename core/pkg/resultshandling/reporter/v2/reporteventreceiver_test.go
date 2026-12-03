@@ -2,6 +2,9 @@ package reporter
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"sort"
@@ -15,6 +18,8 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/opa-utils/reporthandling"
+	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
@@ -606,5 +611,99 @@ func TestReportEventReceiver_NilSafety(t *testing.T) {
 			err = receiver.sendReport(context.Background(), nil, 0, true)
 			assert.EqualError(t, err, "failed to send report: report is nil")
 		})
+	})
+}
+
+func TestEncodedJSONSize(t *testing.T) {
+	w := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": map[string]any{
+			"name":        "web",
+			"namespace":   "default",
+			"annotations": map[string]any{"note": "contains <html&chars>\xff"},
+		},
+	})
+	res := reporthandling.NewResourceIMetadata(w)
+	result := resourcesresults.Result{
+		ResourceID:  w.GetID(),
+		RawResource: res,
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			{ControlID: "C-0001", Name: "Privileged container", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
+		},
+	}
+
+	for _, tc := range []struct {
+		name string
+		val  any
+	}{
+		{name: "resource", val: res},
+		{name: "result", val: result},
+		{name: "html_and_invalid_utf8", val: map[string]string{"k": "a<b&c>\xff"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.val)
+			require.NoError(t, err)
+			got, err := encodedJSONSize(tc.val)
+			require.NoError(t, err)
+			assert.Equal(t, len(raw), got)
+		})
+	}
+
+	t.Run("unmarshalable value returns error", func(t *testing.T) {
+		_, err := encodedJSONSize(math.NaN())
+		assert.Error(t, err)
+	})
+}
+
+func BenchmarkEncodedJSONSize(b *testing.B) {
+	const count = 10000
+	resSlice := make([]reporthandling.Resource, count)
+	for i := 0; i < count; i++ {
+		w := workloadinterface.NewWorkloadObj(map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":      fmt.Sprintf("app-%05d", i),
+				"namespace": "default",
+				"labels":    map[string]any{"app": "web"},
+			},
+			"spec": map[string]any{"replicas": 3},
+		})
+		resSlice[i] = *reporthandling.NewResourceIMetadata(w)
+	}
+
+	b.Run("Marshal", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			total := 0
+			for j := range resSlice {
+				raw, err := json.Marshal(&resSlice[j])
+				if err != nil {
+					b.Fatal(err)
+				}
+				total += len(raw)
+			}
+			if total == 0 {
+				b.Fatal("unexpected zero size")
+			}
+		}
+	})
+
+	b.Run("CountingWriter", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			total := 0
+			for j := range resSlice {
+				sz, err := encodedJSONSize(&resSlice[j])
+				if err != nil {
+					b.Fatal(err)
+				}
+				total += sz
+			}
+			if total == 0 {
+				b.Fatal("unexpected zero size")
+			}
+		}
 	})
 }

@@ -717,6 +717,7 @@ func TestMaterializeRemoteInputsNilReturnCancellation(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "test-token")
 
 	ctx, cancel := context.WithCancel(context.Background())
+	returnFromClone := make(chan struct{})
 	var attemptedPath string
 	useFakeCloneContext(t, func(_ context.Context, path string, _ bool, options *git.CloneOptions) (*git.Repository, error) {
 		attemptedPath = path
@@ -726,13 +727,20 @@ func TestMaterializeRemoteInputsNilReturnCancellation(t *testing.T) {
 		}
 		// Cancel during checkout while PlainCloneContext returns nil error.
 		cancel()
+		// Hold the worker until the caller has observed cancellation.
+		<-returnFromClone
 		return repo, nil
 	})
 
 	remoteURL := "https://github.com/example/checkout-cancel"
 	scanInfo := &ScanInfo{InputPatterns: []string{remoteURL}}
 	err := scanInfo.MaterializeRemoteInputs(ctx)
+	close(returnFromClone)
 	require.ErrorIs(t, err, context.Canceled)
-	assert.NoDirExists(t, attemptedPath)
+	require.NotEmpty(t, attemptedPath)
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(attemptedPath)
+		return os.IsNotExist(err)
+	}, 2*time.Second, 5*time.Millisecond)
 	assert.Empty(t, GetClonedPath(remoteURL))
 }

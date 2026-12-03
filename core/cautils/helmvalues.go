@@ -4,13 +4,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"golang.org/x/net/idna"
 	"helm.sh/helm/v3/pkg/strvals"
 	sigsyaml "sigs.k8s.io/yaml"
 )
@@ -138,7 +142,7 @@ func fetchBoundedHelmValueURL(rawURL string, client *http.Client, limit int64) (
 	safeURL := sanitizeHelmValueSource(rawURL)
 	resp, err := helmValuesHTTPClient(client).Get(rawURL)
 	if err != nil {
-		if u, parseErr := url.Parse(rawURL); parseErr == nil && hasHiddenHelmUserinfo(rawURL, u) {
+		if u, parseErr := url.Parse(rawURL); parseErr == nil && u.User == nil && hasHiddenHelmUserinfo(rawURL, u) {
 			// The user name became the host, so the dial error names it.
 			return nil, fmt.Errorf("failed to fetch %s: its user info ends early at a raw '#', '?' or '/'; percent-encode them in the password", safeURL)
 		}
@@ -175,10 +179,13 @@ func helmValuesHTTPClient(base *http.Client) *http.Client {
 					continue
 				}
 				if strings.EqualFold(previous.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
-					return fmt.Errorf("refusing redirect to %s: scheme downgrade from https", sanitizeHelmValueURL(req.URL))
+					return fmt.Errorf("refusing redirect to %s: scheme downgrade from https", sanitizeHelmURLString(req.URL.String()))
 				}
 				if (previous.Header.Get("Authorization") != "" || previous.URL.User != nil) &&
 					!sameHelmHTTPOrigin(previous.URL, req.URL) {
+					if hasHiddenHelmUserinfo(previous.URL.String(), previous.URL) || hasHiddenHelmUserinfo(req.URL.String(), req.URL) {
+						return errors.New("refusing redirect: credentials cannot leave origin")
+					}
 					return fmt.Errorf("refusing redirect: credentials cannot leave origin %s for %s", previous.URL.Host, req.URL.Host)
 				}
 			}
@@ -253,8 +260,8 @@ func sanitizeHelmValueSource(source string) string {
 	return redactUnparsableHelmURL(source)
 }
 
-// hasHiddenHelmUserinfo reports whether u parsed without userinfo although an
-// '@' follows "//". A raw '#', '?' or '/' in a password ends the authority
+// hasHiddenHelmUserinfo reports whether part of the userinfo may have been
+// parsed outside the authority. A raw '#', '?' or '/' in a password ends it
 // early, and when the text before it still parses as a host (a numeric
 // password start such as alice:123, an empty password, or no password) the
 // user name becomes the host and the rest of the password moves into the
@@ -352,6 +359,48 @@ func (e *sanitizedHelmURLError) Unwrap() error {
 	return e.cause
 }
 
+// redactedHelmError supports matching without exposing the original message through Unwrap.
+type redactedHelmError struct {
+	msg     string
+	matches func(error) bool
+}
+
+func (e *redactedHelmError) Error() string {
+	return e.msg
+}
+
+func (e *redactedHelmError) Is(target error) bool {
+	return e.matches(target)
+}
+
+// redactHelmHost replaces host in msg unless it is part of a longer word, so a
+// host such as "a" doesn't change "deadline".
+func redactHelmHost(msg, host string) string {
+	isWordRune := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+	var b strings.Builder
+	for start := 0; ; {
+		i := strings.Index(msg[start:], host)
+		if host == "" || i < 0 {
+			b.WriteString(msg[start:])
+			return b.String()
+		}
+		i += start
+		end := i + len(host)
+		before, _ := utf8.DecodeLastRuneInString(msg[:i])
+		after, _ := utf8.DecodeRuneInString(msg[end:])
+		b.WriteString(msg[start:i])
+		if isWordRune(before) || isWordRune(after) {
+			// Move on by one rune, the next match may overlap this one.
+			_, size := utf8.DecodeRuneInString(host)
+			end = i + size
+			b.WriteString(msg[i:end])
+		} else {
+			b.WriteString("[redacted]")
+		}
+		start = end
+	}
+}
+
 func sanitizeHelmURLError(err error) error {
 	sanitized, _ := sanitizeHelmURLErrorState(err)
 	return sanitized
@@ -362,7 +411,9 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 		return nil, false
 	}
 	if urlErr, ok := err.(*url.Error); ok {
-		if u, parseErr := url.Parse(urlErr.URL); parseErr == nil && hasHiddenHelmUserinfo(urlErr.URL, u) {
+		u, parseErr := url.Parse(urlErr.URL)
+		hiddenUserinfo := parseErr == nil && hasHiddenHelmUserinfo(urlErr.URL, u)
+		if hiddenUserinfo && u.User == nil {
 			// The user name became the host, so the inner dial error names it.
 			// This also covers a redirect destination, which the source check
 			// in fetchBoundedHelmValueURL never sees.
@@ -373,6 +424,41 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 		}
 		safeURL := sanitizeHelmURLString(urlErr.URL)
 		safeInner, innerChanged := sanitizeHelmURLErrorState(urlErr.Err)
+		if hiddenUserinfo && u.Hostname() != "" && safeInner != nil {
+			// The parsed host can contain part of the password even when userinfo is present.
+			hostname := u.Hostname()
+			_, rest, _ := strings.Cut(urlErr.URL, "//")
+			// The rest of the password may sit between the parsed host and the last '@'.
+			hidden := rest[strings.IndexAny(rest, "/?#") : strings.LastIndex(rest, "@")+1]
+			hosts := []string{u.Host, hostname}
+			if strings.IndexFunc(hostname, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
+				// net/http converts Unicode hostnames to ASCII before dialing.
+				if asciiHost, err := idna.Lookup.ToASCII(hostname); err == nil && asciiHost != "" {
+					hosts = append(hosts, asciiHost)
+				}
+			}
+			if ipText, zone, _ := strings.Cut(hostname, "%"); net.ParseIP(ipText) != nil {
+				// Dial errors print an IP in its canonical form.
+				ip := net.ParseIP(ipText).String()
+				if zone != "" {
+					hosts = append(hosts, ip+"%"+zone)
+				}
+				hosts = append(hosts, ip)
+			}
+			msg := safeInner.Error()
+			redacted := strings.ReplaceAll(msg, hidden, "[redacted]@")
+			for _, host := range hosts {
+				redacted = redactHelmHost(redacted, host)
+			}
+			if redacted != msg {
+				cause := safeInner
+				safeInner = &redactedHelmError{
+					msg:     redacted,
+					matches: func(target error) bool { return errors.Is(cause, target) },
+				}
+				innerChanged = true
+			}
+		}
 		if safeURL == urlErr.URL && !innerChanged {
 			return err, false
 		}
@@ -413,5 +499,8 @@ func sanitizeHelmURLErrorState(err error) (error, bool) {
 	if msg == err.Error() {
 		return err, false
 	}
-	return errors.New(msg), true
+	return &redactedHelmError{
+		msg:     msg,
+		matches: func(target error) bool { return errors.Is(err, target) },
+	}, true
 }

@@ -104,7 +104,7 @@ func getFrameworkCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Comm
 						frameworks = append(frameworks, trimmed)
 					}
 				}
-				if slices.Contains(frameworks, "all") {
+				if slices.ContainsFunc(frameworks, getter.IsAllFrameworks) {
 					scanInfo.ScanAll = true
 					frameworks = getter.NativeFrameworks
 
