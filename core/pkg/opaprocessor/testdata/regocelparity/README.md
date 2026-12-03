@@ -91,6 +91,13 @@ for truthiness and 0 is truthy in Rego, so it reports the port; Kubernetes treat
 as unset and the CEL policy does not. It is recorded as a divergence on C-0044. A
 refresh does not remove it, because `cp -r` only adds to the directory.
 
+Six more cases are added the same way, two each for the CPU controls C-0050, C-0268
+and C-0270: `pod-below-minimum` (a 50m request and a 400m limit) and
+`pod-above-maximum` (a 6 CPU request and an 8 CPU limit). regolibrary's CPU cases only
+use values inside the CEL bundle's bounds (0.1 and 0.5 minimums, 5 maximum), so the
+harness could not see that the Rego default config has no bounds. They are recorded as
+gaps, as the memory controls were.
+
 ## Refreshing
 
 ```sh

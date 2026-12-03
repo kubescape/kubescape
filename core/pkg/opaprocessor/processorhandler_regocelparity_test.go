@@ -167,7 +167,18 @@ var regoCELParityControls = []regoCELControl{
 	{controlID: "C-0045", rules: []string{"alert-rw-hostpath"}},
 	{controlID: "C-0046", rules: []string{"insecure-capabilities"}},
 	{controlID: "C-0048", rules: []string{"alert-any-hostpath"}},
-	{controlID: "C-0050", rules: []string{"resources-cpu-limit-and-request"}},
+	{
+		controlID: "C-0050",
+		rules:     []string{"resources-cpu-limit-and-request"},
+		gap:       true,
+		divergence: "the Rego rule only checks that the CPU request and limit are set, and the default config sets " +
+			"no bounds; the CEL policy also enforces the bundle's cpuRequestMin (0.1), cpuLimitMin (0.5) and the " +
+			"cpuRequestMax and cpuLimitMax (5), so a 50m request or a 6 CPU request passes the Rego and fails the policy",
+		expect: []string{
+			"resources-cpu-limit-and-request/pod-above-maximum /v1//Pod/cpu-above-max: rego=passed cel=failed",
+			"resources-cpu-limit-and-request/pod-below-minimum /v1//Pod/cpu-below-min: rego=passed cel=failed",
+		},
+	},
 	{
 		controlID: "C-0055",
 		rules:     []string{"linux-hardening"},
@@ -245,7 +256,17 @@ var regoCELParityControls = []regoCELControl{
 	{controlID: "C-0234", rules: []string{"ensure-external-secrets-storage-is-in-use"}},
 	{controlID: "C-0262", rules: []string{"anonymous-access-enabled"}},
 	{controlID: "C-0263", rules: []string{"ingress-no-tls"}},
-	{controlID: "C-0268", rules: []string{"resources-cpu-requests"}},
+	{
+		controlID: "C-0268",
+		rules:     []string{"resources-cpu-requests"},
+		gap:       true,
+		divergence: "the Rego rule only checks that requests.cpu is set; the CEL policy also enforces the bundle's " +
+			"cpuRequestMin (0.1) and cpuRequestMax (5), so a 50m or a 6 CPU request passes the Rego and fails the policy",
+		expect: []string{
+			"resources-cpu-requests/pod-above-maximum /v1//Pod/cpu-above-max: rego=passed cel=failed",
+			"resources-cpu-requests/pod-below-minimum /v1//Pod/cpu-below-min: rego=passed cel=failed",
+		},
+	},
 	{
 		controlID: "C-0269",
 		rules:     []string{"resources-memory-requests"},
@@ -257,7 +278,17 @@ var regoCELParityControls = []regoCELControl{
 			"resources-memory-requests/pod_pass /v1//Pod/frontend: rego=passed cel=failed",
 		},
 	},
-	{controlID: "C-0270", rules: []string{"resources-cpu-limits"}},
+	{
+		controlID: "C-0270",
+		rules:     []string{"resources-cpu-limits"},
+		gap:       true,
+		divergence: "the Rego rule only checks that limits.cpu is set; the CEL policy also enforces the bundle's " +
+			"cpuLimitMin (0.5) and cpuLimitMax (5), so a 400m or an 8 CPU limit passes the Rego and fails the policy",
+		expect: []string{
+			"resources-cpu-limits/pod-above-maximum /v1//Pod/cpu-above-max: rego=passed cel=failed",
+			"resources-cpu-limits/pod-below-minimum /v1//Pod/cpu-below-min: rego=passed cel=failed",
+		},
+	},
 	{
 		controlID: "C-0271",
 		rules:     []string{"resources-memory-limits"},
