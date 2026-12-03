@@ -289,6 +289,11 @@ func TestRedactArg_ClientEdgeCases(t *testing.T) {
 		{"sudo -g mysql -E redis-cli -a " + fake + " ping", "sudo -g mysql -E redis-cli -a XXXXXX ping"},
 		{"env -i mysql -h curl -p" + fake + " app", "env -i mysql -h curl -pXXXXXX app"},
 		{"sudo -g mysql app -password " + fake, "sudo -g mysql app -pXXXXXX XXXXXX"},
+		// A wrapper name that is only an argument doesn't make mysql the command.
+		{"app sudo mysql -password " + fake, "app sudo mysql -pXXXXXX XXXXXX"},
+		// A -u value without a password is still redacted like any argument.
+		{"sudo -u curl app -u 'run --password " + fake + "'", "sudo -u curl app -u 'run --password XXXXXX'"},
+		{"curl -u 'run --password " + fake + ":x' http://x", "curl -u 'run --password XXXXXX:XXXXXX' http://x"},
 		{"mysql -u root curl -p" + fake, "mysql -u root curl -pXXXXXX"},
 		{"sudo -u curl app -u --password=" + fake, "sudo -u curl app -u --password=XXXXXX"},
 		{"sudo -u curl app -upstream-password=" + fake, "sudo -u curl app -upstream-password=XXXXXX"},
@@ -325,6 +330,8 @@ func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
 		{[]string{"sudo", "-g", "mysql", "-E", "redis-cli", "-a", fake, "ping"}, []string{"sudo", "-g", "mysql", "-E", "redis-cli", "-a", "XXXXXX", "ping"}},
 		{[]string{"env", "-i", "mysql", "-h", "curl", "-p" + fake, "app"}, []string{"env", "-i", "mysql", "-h", "curl", "-pXXXXXX", "app"}},
 		{[]string{"sudo", "-g", "mysql", "app", "-password", fake}, []string{"sudo", "-g", "mysql", "app", "-pXXXXXX", "XXXXXX"}},
+		{[]string{"app", "sudo", "mysql", "-password", fake}, []string{"app", "sudo", "mysql", "-pXXXXXX", "XXXXXX"}},
+		{[]string{"sudo", "-u", "curl", "app", "-u", "run --password " + fake}, []string{"sudo", "-u", "curl", "app", "-u", "run --password XXXXXX"}},
 		{[]string{"sudo", "-u", "curl", "app", "-u", "--password=" + fake}, []string{"sudo", "-u", "curl", "app", "-u", "--password=XXXXXX"}},
 		{[]string{"sudo", "-u", "curl", "app", "-upstream-password=" + fake}, []string{"sudo", "-u", "curl", "app", "-upstream-password=XXXXXX"}},
 		{[]string{"MYSQL_CLIENT=/usr/bin/mysql", "app", "-password", fake}, []string{"MYSQL_CLIENT=/usr/bin/mysql", "app", "-password", "XXXXXX"}},

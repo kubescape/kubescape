@@ -144,7 +144,9 @@ func (s *argState) next(word string) {
 				s.mysqlFirst = s.mysqlFirst || !s.started || afterWrapper
 			}
 		}
-		_, s.afterWrapper = wrapperCommands[name]
+		// Only a wrapper at the command position runs the next word.
+		_, wrapper := wrapperCommands[name]
+		s.afterWrapper = wrapper && (!s.started || afterWrapper)
 	}
 	s.started = s.started || strings.HasPrefix(word, "-") || !assignment
 	redisPassword := s.redis && word == "-a"
@@ -187,19 +189,14 @@ func (s *argState) redactToolArg(word string) string {
 }
 
 // redactUserPassword masks the password of a user:password pair. The value of
-// another program's -u can also be a secret assignment such as TOKEN=SECRET.
+// another program's -u can hold other secrets, such as TOKEN=SECRET, so the
+// rest is redacted like any other argument.
 func redactUserPassword(value string) string {
 	user, password, ok := strings.Cut(value, ":")
 	if !ok || password == "" {
-		if isAssignment(value) {
-			return redactArg(value)
-		}
-		return value
+		return redactArg(value)
 	}
-	if isAssignment(user) {
-		user = redactArg(user)
-	}
-	return user + ":" + redactedValue
+	return redactArg(user) + ":" + redactedValue
 }
 
 // isQuoted reports whether a raw shell word starts with a quote, which makes
