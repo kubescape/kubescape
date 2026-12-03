@@ -44,6 +44,10 @@ func (idx *Index) ruleVerdict(policyNamespace string, peers []networkingv1.Netwo
 // enough to allow the connection) -- this is how multiple NetworkPolicy
 // objects selecting the same pod compose in the real API.
 func (idx *Index) AllowsIngress(src, dst Endpoint, port *PortSpec) Decision {
+	return idx.applyUncertainty(idx.allowsIngress(src, dst, port), dst)
+}
+
+func (idx *Index) allowsIngress(src, dst Endpoint, port *PortSpec) Decision {
 	if idx == nil || !idx.IsIsolated(dst, Ingress) {
 		return allow("destination is not ingress-isolated by any NetworkPolicy (default allow)", "")
 	}
@@ -72,6 +76,10 @@ func (idx *Index) AllowsIngress(src, dst Endpoint, port *PortSpec) Decision {
 
 // AllowsEgress mirrors AllowsIngress for the source's egress policies.
 func (idx *Index) AllowsEgress(src, dst Endpoint, port *PortSpec) Decision {
+	return idx.applyUncertainty(idx.allowsEgress(src, dst, port), src)
+}
+
+func (idx *Index) allowsEgress(src, dst Endpoint, port *PortSpec) Decision {
 	if idx == nil || !idx.IsIsolated(src, Egress) {
 		return allow("source is not egress-isolated by any NetworkPolicy (default allow)", "")
 	}

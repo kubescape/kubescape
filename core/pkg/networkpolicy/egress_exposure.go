@@ -16,6 +16,10 @@ import (
 // policy selecting ep determines the result. A nil Index, or an endpoint
 // that no egress policy isolates, is default-allow and therefore ExposureOpen.
 func (idx *Index) EgressExposure(ep Endpoint) Exposure {
+	return idx.applyExposureUncertainty(idx.egressExposure(ep), ep)
+}
+
+func (idx *Index) egressExposure(ep Endpoint) Exposure {
 	if idx == nil || !idx.IsIsolated(ep, Egress) {
 		return Exposure{
 			Level:  ExposureOpen,
