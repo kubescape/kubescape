@@ -154,7 +154,16 @@ var regoCELParityControls = []regoCELControl{
 	{controlID: "C-0020", rules: []string{"alert-mount-potential-credentials-paths"}},
 	{controlID: "C-0038", rules: []string{"host-pid-ipc-privileges"}},
 	{controlID: "C-0041", rules: []string{"host-network-access"}},
-	{controlID: "C-0044", rules: []string{"container-hostPort"}},
+	{
+		controlID: "C-0044",
+		rules:     []string{"container-hostPort"},
+		divergence: "the Rego rule tests port.hostPort for truthiness, and 0 is truthy in Rego, so a port with " +
+			"hostPort: 0 is reported; Kubernetes treats 0 as unset and the CEL policy only counts a non-zero " +
+			"hostPort, so such a container fails the Rego and passes the policy. The Rego is the side that is off",
+		expect: []string{
+			"container-hostPort/hostport-zero /v1//Pod/hostport-zero: rego=failed cel=passed",
+		},
+	},
 	{controlID: "C-0045", rules: []string{"alert-rw-hostpath"}},
 	{controlID: "C-0046", rules: []string{"insecure-capabilities"}},
 	{controlID: "C-0048", rules: []string{"alert-any-hostpath"}},
