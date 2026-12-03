@@ -175,13 +175,17 @@ func (s *argState) redactToolArg(word string) string {
 // redactUserPassword masks the password of a user:password pair. The value of
 // another program's -u can also be a secret assignment such as TOKEN=SECRET.
 func redactUserPassword(value string) string {
-	if isAssignment(value) {
-		value = redactArg(value)
+	user, password, ok := strings.Cut(value, ":")
+	if !ok || password == "" {
+		if isAssignment(value) {
+			return redactArg(value)
+		}
+		return value
 	}
-	if user, password, ok := strings.Cut(value, ":"); ok && password != "" {
-		return user + ":" + redactedValue
+	if isAssignment(user) {
+		user = redactArg(user)
 	}
-	return value
+	return user + ":" + redactedValue
 }
 
 // isQuoted reports whether a raw shell word starts with a quote, which makes

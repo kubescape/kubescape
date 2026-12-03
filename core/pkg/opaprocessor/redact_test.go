@@ -326,6 +326,10 @@ func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
 		{[]string{"sudo", "-u", "curl", "app", "-upstream-password=" + fake}, []string{"sudo", "-u", "curl", "app", "-upstream-password=XXXXXX"}},
 		{[]string{"MYSQL_CLIENT=/usr/bin/mysql", "app", "-password", fake}, []string{"MYSQL_CLIENT=/usr/bin/mysql", "app", "-password", "XXXXXX"}},
 		{[]string{"curl", "-u", "endpoint=http://user:" + fake + "@host:outer", "http://x"}, []string{"curl", "-u", "endpoint=http:XXXXXX", "http://x"}},
+		// The password is split off before the user part is read as an assignment.
+		{[]string{"curl", "-u", "user=mysql -pignored: " + fake, "http://x"}, []string{"curl", "-u", "user=mysql -pXXXXXX:XXXXXX", "http://x"}},
+		{[]string{"curl", "--user=user=mysql -pignored: " + fake, "http://x"}, []string{"curl", "--user=user=mysql -pXXXXXX:XXXXXX", "http://x"}},
+		{[]string{"curl", "-uuser=mysql -pignored: " + fake, "http://x"}, []string{"curl", "-uuser=mysql -pXXXXXX:XXXXXX", "http://x"}},
 	}
 	for _, tc := range tests {
 		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
