@@ -2116,6 +2116,20 @@ func TestGetScanCommand_MaxParallelPullsValidation(t *testing.T) {
 	require.ErrorContains(t, err, "invalid --max-parallel-pulls -1: must be zero or positive")
 }
 
+func TestGetScanCommand_ImageScanConcurrencyValidation(t *testing.T) {
+	for _, value := range []string{"0", "-1"} {
+		t.Run(value, func(t *testing.T) {
+			mockKubescape := &mocks.MockIKubescape{}
+			cmd := GetScanCommand(mockKubescape)
+			cmd.SilenceUsage = true
+			cmd.SilenceErrors = true
+			cmd.SetArgs([]string{"--image-scan-concurrency=" + value})
+			err := cmd.Execute()
+			require.ErrorContains(t, err, "invalid --image-scan-concurrency "+value+": must be at least 1")
+		})
+	}
+}
+
 func TestGetScanCommand_NilKubescape(t *testing.T) {
 	cmd := GetScanCommand(nil)
 	require.NotNil(t, cmd)

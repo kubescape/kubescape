@@ -143,6 +143,9 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 			if scanInfo.MaxParallelResourcePulls < 0 {
 				return fmt.Errorf("invalid --max-parallel-pulls %d: must be zero or positive", scanInfo.MaxParallelResourcePulls)
 			}
+			if scanInfo.ImageScanConcurrency < 1 {
+				return fmt.Errorf("invalid --image-scan-concurrency %d: must be at least 1", scanInfo.ImageScanConcurrency)
+			}
 			if gitCloneDepth < 0 {
 				return fmt.Errorf("invalid --git-clone-depth %d: must be zero or positive", gitCloneDepth)
 			}
