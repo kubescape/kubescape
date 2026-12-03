@@ -61,7 +61,7 @@ func TestReplaceKnownIdentitiesPreservesUnterminatedEncryptedRemainder(t *testin
 	)
 
 	transformer.byPrefix["res"] = map[string]string{
-		"secret": "anonymized-secret",
+		"secret": "masked-resource",
 	}
 
 	input := "plaintext /secret/ ENC[AES256_GCM,incomplete-secret"
@@ -70,6 +70,6 @@ func TestReplaceKnownIdentitiesPreservesUnterminatedEncryptedRemainder(t *testin
 
 	// The valid plaintext prefix is transformed, but the incomplete
 	// envelope and everything after it are preserved unchanged.
-	expected := "plaintext /anonymized-secret/ ENC[AES256_GCM,incomplete-secret"
+	expected := "plaintext /masked-resource/ ENC[AES256_GCM,incomplete-secret"
 	require.Equal(t, expected, got)
 }
