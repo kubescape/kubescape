@@ -25,6 +25,9 @@ func TestCollectInputs_RecordsUnsupportedCNIPoliciesWithoutDecodingThemAsNetwork
 	if len(inp.UnsupportedPolicies.Policies) != 2 {
 		t.Fatalf("want the Cilium and Calico policies recorded, got %+v", inp.UnsupportedPolicies.Policies)
 	}
+	if inp.CiliumPolicies.Len() != 1 {
+		t.Errorf("want the Cilium policy handed to the evaluator too, got %d", inp.CiliumPolicies.Len())
+	}
 	if len(inp.Policies) != 1 || inp.Policies[0].Name != "n" {
 		t.Errorf("only the Kubernetes NetworkPolicy may be decoded as one, got %v", inp.Policies)
 	}

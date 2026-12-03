@@ -171,6 +171,12 @@ type unsupportedIndex struct {
 	base endpointUncertainty
 	// unknownNamespace applies to an endpoint whose namespace is unknown.
 	unknownNamespace endpointUncertainty
+
+	// The raw inputs, kept so that policies discovered per query (see
+	// forEndpointWith) can be added to them.
+	unverified []PolicySource
+	anyNS      []UnsupportedPolicy
+	perNS      map[string][]UnsupportedPolicy
 }
 
 // applicableToAnyNamespace reports whether a policy can affect endpoints in
@@ -202,6 +208,9 @@ func buildUnsupportedIndex(u UnsupportedPolicies) *unsupportedIndex {
 	idx := &unsupportedIndex{
 		byNamespace: make(map[string]endpointUncertainty, len(perNS)),
 		base:        describeUncertainty(unverified, anyNS),
+		unverified:  unverified,
+		anyNS:       anyNS,
+		perNS:       perNS,
 	}
 	all := slices.Clone(anyNS)
 	for _, ns := range slices.Sorted(maps.Keys(perNS)) {
@@ -275,6 +284,27 @@ func (u *unsupportedIndex) forEndpoint(ep Endpoint) endpointUncertainty {
 	return u.base
 }
 
+// forEndpointWith is forEndpoint with extra policies, found while evaluating
+// this one query, added to the ones recorded for ep. With none it is
+// forEndpoint. The receiver may be nil.
+func (u *unsupportedIndex) forEndpointWith(ep Endpoint, extra []UnsupportedPolicy) endpointUncertainty {
+	if len(extra) == 0 {
+		return u.forEndpoint(ep)
+	}
+	if u == nil {
+		return describeUncertainty(nil, extra)
+	}
+	policies := slices.Clone(u.anyNS)
+	if ep.Namespace == "" {
+		for _, ns := range slices.Sorted(maps.Keys(u.perNS)) {
+			policies = append(policies, u.perNS[ns]...)
+		}
+	} else {
+		policies = append(policies, u.perNS[ep.Namespace]...)
+	}
+	return describeUncertainty(u.unverified, append(policies, extra...))
+}
+
 // WithUnsupportedPolicies returns an Index that also reports Unknown wherever
 // an unsupported policy could change the answer. The receiver is not modified,
 // so an Index already shared between goroutines stays safe to use; a nil
@@ -285,19 +315,38 @@ func (idx *Index) WithUnsupportedPolicies(u UnsupportedPolicies) *Index {
 	if idx != nil {
 		*out = *idx
 	}
-	out.unsupported = buildUnsupportedIndex(u)
+	out.unsupportedIn = u
+	out.rebuildUnsupported()
 	return out
+}
+
+// rebuildUnsupported derives the unsupported-policy index from the policies
+// handed to WithUnsupportedPolicies, minus those WithCiliumPolicies took over:
+// a Cilium policy it knows is evaluated or scoped by it, not widened by
+// namespace alone. The order of the two With calls does not matter.
+func (idx *Index) rebuildUnsupported() {
+	u := idx.unsupportedIn
+	if idx.cilium != nil {
+		kept := make([]UnsupportedPolicy, 0, len(u.Policies))
+		for _, p := range u.Policies {
+			if !idx.cilium.knows(p) {
+				kept = append(kept, p)
+			}
+		}
+		u.Policies = kept
+	}
+	idx.unsupported = buildUnsupportedIndex(u)
 }
 
 // applyUncertainty widens d to Unknown when unsupported policy could affect
 // ep. An already-Unknown decision keeps its own reason and gains the note; an
 // Allowed or Denied one is replaced, with the NetworkPolicy outcome kept in the
 // reason so it is not lost.
-func (idx *Index) applyUncertainty(d Decision, ep Endpoint) Decision {
+func (idx *Index) applyUncertainty(d Decision, ep Endpoint, dir Direction) Decision {
 	if idx == nil {
 		return d
 	}
-	e := idx.unsupported.forEndpoint(ep)
+	e := idx.unsupported.forEndpointWith(ep, idx.cilium.unresolved(idx, ep, dir).maybe)
 	if e.uncertainty.Code == "" {
 		return d
 	}
@@ -315,11 +364,15 @@ func (idx *Index) applyUncertainty(d Decision, ep Endpoint) Decision {
 // applyExposureUncertainty records unsupported-policy uncertainty on x without
 // changing its Level, which is defined by NetworkPolicy rules alone. Consumers
 // must treat an Exposure with a non-zero Uncertainty as possibly misstated.
-func (idx *Index) applyExposureUncertainty(x Exposure, ep Endpoint) Exposure {
+//
+// Exposure does not model Cilium policy at all, so every Cilium policy that
+// may select ep for dir counts here, whether or not Reaches would evaluate it.
+func (idx *Index) applyExposureUncertainty(x Exposure, ep Endpoint, dir Direction) Exposure {
 	if idx == nil {
 		return x
 	}
-	if e := idx.unsupported.forEndpoint(ep); e.uncertainty.Code != "" {
+	rel := idx.cilium.unresolved(idx, ep, dir)
+	if e := idx.unsupported.forEndpointWith(ep, append(rel.identities(), rel.maybe...)); e.uncertainty.Code != "" {
 		x.Uncertainty = e.uncertainty
 		x.Reason += "; " + e.note
 	}
