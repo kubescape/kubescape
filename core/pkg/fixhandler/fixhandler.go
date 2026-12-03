@@ -1100,24 +1100,6 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 		}
 		h.addCoveringFixes(&rfi, src.documentIndex, result.AssociatedControls, uncovered)
 
-		dropShadowedPlaceholders(rfi.YamlExpressions)
-
-		// Reconcile tentative-unfixed entries against the final set of planned
-		// YamlExpressions for this resource: a control's failed paths may be
-		// covered by another control's FixPath (e.g. C-0016's
-		// "privileged = false" also remediates C-0057). Promote those to
-		// fixed instead of misleading the user with "no auto-fix available".
-		plannedPaths := plannedPathsFromExpressions(rfi.YamlExpressions)
-		for _, pu := range tentativeUnfixed {
-			if len(plannedPaths) > 0 && controlIsCoveredByPlannedPaths(h.failingRules(pu.ac), plannedPaths) {
-				h.fixedControlsCount++
-				rfi.fixedCount++
-				rfi.fixedControls = append(rfi.fixedControls, withoutReason(pu.entry))
-				continue
-			}
-			h.unfixedControls = append(h.unfixedControls, pu.entry)
-		}
-
 		if containerProfile != nil {
 			var rawManifest []byte
 			if resourceObj != nil && resourceObj.GetObject() != nil {
@@ -1156,9 +1138,32 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 			if profileMatches {
 				fixes := DetectProfileDrift(rawManifest, containerProfile, workloadKind, containerName, rfi.DocumentIndex)
 				for _, fix := range fixes {
-					rfi.YamlExpressions[fix.YamlExpression] = armotypes.FixPath{Path: fix.YamlExpression, Value: ""}
+					// Keep concrete control-planned fixes (e.g. capabilities.drop: ["ALL"])
+					// rather than letting profile drift overwrite or weaken them.
+					if hasConcretePlannedFix(rfi.YamlExpressions, fix.FixPath.Path) {
+						continue
+					}
+					rfi.YamlExpressions[fix.YamlExpression] = fix.FixPath
 				}
 			}
+		}
+
+		dropShadowedPlaceholders(rfi.YamlExpressions)
+
+		// Reconcile tentative-unfixed entries against the final set of planned
+		// YamlExpressions for this resource: a control's failed paths may be
+		// covered by another control's FixPath (e.g. C-0016's
+		// "privileged = false" also remediates C-0057). Promote those to
+		// fixed instead of misleading the user with "no auto-fix available".
+		plannedPaths := plannedPathsFromExpressions(rfi.YamlExpressions)
+		for _, pu := range tentativeUnfixed {
+			if len(plannedPaths) > 0 && controlIsCoveredByPlannedPaths(h.failingRules(pu.ac), plannedPaths) {
+				h.fixedControlsCount++
+				rfi.fixedCount++
+				rfi.fixedControls = append(rfi.fixedControls, withoutReason(pu.entry))
+				continue
+			}
+			h.unfixedControls = append(h.unfixedControls, pu.entry)
 		}
 
 		// Recorded for every resource, not only those that end up in
@@ -2177,6 +2182,18 @@ func yamlValuesEqual(a, b string) bool {
 //
 // Either way the other fix sets the path the placeholder asked the user to
 // fill in, so dropping the placeholder loses nothing.
+func hasConcretePlannedFix(exprs map[string]armotypes.FixPath, path string) bool {
+	if path == "" {
+		return false
+	}
+	for _, fp := range exprs {
+		if fp.Path == path && fp.Value != "" && !strings.HasPrefix(fp.Value, UserValuePrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func dropShadowedPlaceholders(exprs map[string]armotypes.FixPath) {
 	for expr, fp := range exprs {
 		if !strings.HasPrefix(fp.Value, UserValuePrefix) {
