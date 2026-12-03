@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net/url"
 	"sort"
 	"strings"
 	"unicode"
@@ -440,13 +441,17 @@ func sarifResults(findings []ciFinding) []diffSARIFResult {
 	results := make([]diffSARIFResult, 0, len(findings))
 	for _, finding := range findings {
 		change := finding.Change
+		artifactURI := change.ResourceID
+		if sourcePath, ok := normalizeRepoRelativePath(change.SourcePath); ok {
+			artifactURI = (&url.URL{Path: sourcePath}).String()
+		}
 		results = append(results, diffSARIFResult{
 			RuleID:  change.ControlID,
 			Level:   sarifLevel(change.Severity),
 			Message: diffSARIFMessage{Text: findingTitle(finding.Kind, change) + "\n\n" + findingDetails(change)},
 			Locations: []diffSARIFLocation{{
 				PhysicalLocation: diffSARIFPhysicalLocation{
-					ArtifactLocation: diffSARIFArtifactLocation{URI: change.ResourceID},
+					ArtifactLocation: diffSARIFArtifactLocation{URI: artifactURI},
 					Region:           diffSARIFRegion{StartLine: 1},
 				},
 			}},
