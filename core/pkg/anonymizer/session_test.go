@@ -1797,7 +1797,6 @@ func TestTransformSession_MarksSourcePathsAnonymized(t *testing.T) {
 	}
 }
 
-<<<<<<< HEAD
 func TestTransformSession_ReportClusterName(t *testing.T) {
 	const rawContext = "arn:aws:eks:us-east-1:123456789012:cluster/payments-prod"
 
@@ -1869,7 +1868,7 @@ func TestTransformSession_ReportClusterName(t *testing.T) {
 		require.NoError(t, transformSession(session, NewMapping(), NewEncryptionTransformer(reportKey)))
 		assert.Empty(t, session.Report.ClusterName)
 	})
-=======
+}
 func TestTransformSession_ScanCoverageDoesNotExposeOriginalResourceIdentities(t *testing.T) {
 	pod := workloadinterface.NewWorkloadObj(map[string]any{
 		"apiVersion": "v1",
@@ -1913,5 +1912,4 @@ func TestTransformSession_ScanCoverageDoesNotExposeOriginalResourceIdentities(t 
 
 	assert.NotContains(t, string(output), "my-secret-pod")
 	assert.NotContains(t, string(output), "my-secret-ns")
->>>>>>> e78c9e58 (fix(anonymizer): protect ScanCoverage diagnostic identities)
 }

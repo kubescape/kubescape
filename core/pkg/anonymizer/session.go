@@ -666,7 +666,7 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 			} else if session.Metadata != nil && session.Metadata.ScanMetadata.ScanningTarget == reporthandlingv2.Cluster {
 				clusterName = k8sinterface.GetContextName()
 			}
-			if _, ok := transformer.(*EncryptionTransformer); ok && clusterName != "" {
+			if isEncryptionTransformer(transformer) && clusterName != "" {
 				clusterName = cautils.AdoptClusterName(clusterName)
 			}
 		}

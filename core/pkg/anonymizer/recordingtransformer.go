@@ -24,6 +24,19 @@ func newRecordingTransformer(delegate Transformer) *recordingTransformer {
 	}
 }
 
+// isEncryptionTransformer reports whether the transformer is an encryption
+// transformer, including when it is wrapped by a recordingTransformer.
+func isEncryptionTransformer(transformer Transformer) bool {
+	switch t := transformer.(type) {
+	case *EncryptionTransformer:
+		return true
+	case *recordingTransformer:
+		return isEncryptionTransformer(t.delegate)
+	default:
+		return false
+	}
+}
+
 func (t *recordingTransformer) Transform(prefix, value string) (string, error) {
 	transformed, err := t.delegate.Transform(prefix, value)
 	if err != nil {
