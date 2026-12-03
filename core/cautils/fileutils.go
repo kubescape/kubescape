@@ -971,6 +971,8 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 
 	result := KustomizeRenderResult{SourceToWorkloads: map[string][]workloadinterface.IMetadata{}, OriginFiles: map[string]string{}}
 	seenOwnedSourcePaths := map[string]struct{}{}
+	seenRenderedKustomizations := map[string]struct{}{}
+	var renderedKustomizations []string
 	seenOwnedCharts := map[string]struct{}{}
 	seenOwnedCRDs := map[string]struct{}{}
 	for _, input := range kustomizeInputs {
@@ -1097,6 +1099,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 		maps.Copy(result.SourceToWorkloads, workloads)
 		maps.Copy(result.OriginFiles, originFiles)
 		appendUniquePaths(&result.OwnedSourcePaths, seenOwnedSourcePaths, ownership.SourcePaths...)
+		appendUniquePaths(&renderedKustomizations, seenRenderedKustomizations, ownership.KustomizationFiles...)
 		appendUniquePaths(&result.OwnedHelmChartDirectories, seenOwnedCharts, ownership.HelmChartDirectories...)
 		appendUniquePaths(&result.OwnedHelmCRDDirectories, seenOwnedCRDs, ownership.HelmCRDDirectories...)
 	}
@@ -1106,10 +1109,13 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 
 	// A configuration can fail on its own and still be scanned as part of a
 	// build that includes it, e.g. a Component whose patches target the
-	// overlay's base. Only report the ones no successful build covers.
+	// overlay's base. Only report the ones no successful build covers. A build
+	// covers a configuration only when it renders it: one that merely reads the
+	// file as generator data does not.
+	renderedSet := newDirSet(pathAliasesForPaths(renderedKustomizations))
 	result.Skipped = slices.DeleteFunc(result.Skipped, func(skip SkippedManifest) bool {
 		kustomization := selectedKustomizationFile(skip.Path)
-		return kustomization != "" && result.OwnsPlainFile(kustomization)
+		return kustomization != "" && renderedSet.containsAnyAlias(kustomization)
 	})
 
 	return result, nil

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/kubescape/kubescape/v4/core/pkg/ruledir"
 	"github.com/stretchr/testify/require"
 )
 
@@ -106,7 +107,7 @@ metadata:
 `
 
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, celPolicyFile), []byte(policy), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ruledir.CELPolicyFileName), []byte(policy), 0600))
 	withNamespace := filepath.Join(dir, "test", "with-namespace")
 	withoutNamespace := filepath.Join(dir, "test", "without-namespace")
 	for _, caseDir := range []string{withNamespace, withoutNamespace} {

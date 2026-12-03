@@ -507,6 +507,44 @@ spec:
 	assert.True(t, languages[reporthandling.CELLanguage], "should include CEL rule")
 }
 
+func TestLoadCustomRules_FromDirectory_WithCELRuleDirectories(t *testing.T) {
+	dir := t.TempDir()
+	writeRuleDir(t, dir, "rbac-check", rbacRuleMetadata)
+	policyDir := filepath.Join(dir, "pod-policy")
+	fixtureDir := filepath.Join(policyDir, "test", "clean", "input")
+	require.NoError(t, os.MkdirAll(fixtureDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(fixtureDir, "pod.yaml"), []byte(`apiVersion: v1
+kind: Pod
+metadata:
+  name: fixture
+`), 0o600))
+	policy := []byte(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-host-network
+spec:
+  validations:
+    - expression: "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+`)
+	require.NoError(t, os.WriteFile(filepath.Join(policyDir, "policy.yaml"), policy, 0o600))
+
+	t.Run("loads both rule directories", func(t *testing.T) {
+		fw, err := LoadCustomRules(dir)
+		require.NoError(t, err)
+		var ids []string
+		for _, control := range fw.Controls {
+			ids = append(ids, control.ControlID)
+		}
+		require.ElementsMatch(t, []string{"custom-rbac-check", "custom-disallow-host-network"}, ids)
+	})
+	t.Run("rejects duplicate names across layouts", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "host-net.yaml"), policy, 0o600))
+		fw, err := LoadCustomRules(dir)
+		require.ErrorContains(t, err, `custom rule "disallow-host-network" is defined twice`)
+		require.Nil(t, fw)
+	})
+}
+
 func TestLoadCustomRules_DuplicateNameAcrossRegoAndYAMLIsRejected(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "duplicate-check.rego"), []byte(`package armo_builtins

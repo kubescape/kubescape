@@ -7,6 +7,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	idhelpers "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
@@ -69,6 +70,7 @@ func hasFsMutatingSyscall(profile *storagev1beta1.ContainerProfile) bool {
 // FixSuggestion represents a suggested fix based on drift detection
 type FixSuggestion struct {
 	YamlExpression string
+	FixPath        armotypes.FixPath
 }
 
 // DetectProfileDrift analyzes a ContainerProfile against a manifest and returns a list of fixes
@@ -195,8 +197,12 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 		}
 
 		if !hasWrite {
-			expr := FixPathToValidYamlExpression(baseContextPath+".readOnlyRootFilesystem", "true", documentIndexInYaml)
-			fixes = append(fixes, FixSuggestion{YamlExpression: expr})
+			path := baseContextPath + ".readOnlyRootFilesystem"
+			expr := FixPathToValidYamlExpression(path, "true", documentIndexInYaml)
+			fixes = append(fixes, FixSuggestion{
+				YamlExpression: expr,
+				FixPath:        armotypes.FixPath{Path: path, Value: "true"},
+			})
 		}
 	}
 
@@ -225,8 +231,12 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 			sort.Strings(finalDrops)
 			finalDrops = append(finalDrops, "\"ALL\"")
 			dropsValue := "[" + strings.Join(finalDrops, ",") + "]"
-			expr := FixPathToValidYamlExpression(baseContextPath+".capabilities.drop", dropsValue, documentIndexInYaml)
-			fixes = append(fixes, FixSuggestion{YamlExpression: expr})
+			path := baseContextPath + ".capabilities.drop"
+			expr := FixPathToValidYamlExpression(path, dropsValue, documentIndexInYaml)
+			fixes = append(fixes, FixSuggestion{
+				YamlExpression: expr,
+				FixPath:        armotypes.FixPath{Path: path, Value: dropsValue},
+			})
 		}
 	} else if !existingDrops["ALL"] {
 		// A container that already drops ALL has nothing left to drop:
@@ -254,8 +264,12 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 			}
 			sort.Strings(finalDrops)
 			dropsValue := "[" + strings.Join(finalDrops, ",") + "]"
-			expr := FixPathToValidYamlExpression(baseContextPath+".capabilities.drop", dropsValue, documentIndexInYaml)
-			fixes = append(fixes, FixSuggestion{YamlExpression: expr})
+			path := baseContextPath + ".capabilities.drop"
+			expr := FixPathToValidYamlExpression(path, dropsValue, documentIndexInYaml)
+			fixes = append(fixes, FixSuggestion{
+				YamlExpression: expr,
+				FixPath:        armotypes.FixPath{Path: path, Value: dropsValue},
+			})
 		}
 	}
 

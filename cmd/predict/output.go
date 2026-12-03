@@ -119,6 +119,8 @@ func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose 
 		err = writeJUnit(w, result)
 	case "markdown":
 		err = writeMarkdown(w, result, verbose)
+	case "github-actions":
+		err = writeGitHubActions(w, result)
 	case "pretty-printer":
 		err = writePretty(w, result, verbose)
 	default:
@@ -669,14 +671,7 @@ func writeSARIF(w io.Writer, result pss.NamespaceResult) error {
 // relative to the working directory when it is under it. Any other path
 // becomes a file URI.
 func sarifArtifactURI(path string) string {
-	path = filepath.Clean(path)
-	if abs, err := filepath.Abs(path); err == nil {
-		if rel, err := filepath.Rel(sarifBaseDir(abs), abs); err == nil && filepath.IsLocal(rel) {
-			path = rel
-		} else {
-			path = abs
-		}
-	}
+	path = repoRelativePath(path)
 	uri := url.URL{Path: filepath.ToSlash(path)}
 	if filepath.IsAbs(path) {
 		uri.Scheme = "file"
@@ -686,6 +681,20 @@ func sarifArtifactURI(path string) string {
 		}
 	}
 	return uri.String()
+}
+
+// repoRelativePath normalizes path and makes it relative to the git worktree
+// root (or working directory) when possible.
+func repoRelativePath(path string) string {
+	path = filepath.Clean(path)
+	if abs, err := filepath.Abs(path); err == nil {
+		if rel, err := filepath.Rel(sarifBaseDir(abs), abs); err == nil && filepath.IsLocal(rel) {
+			path = rel
+		} else {
+			path = abs
+		}
+	}
+	return path
 }
 
 // sarifBaseDir returns the directory the artifact URI of the manifest at the

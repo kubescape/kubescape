@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/kubescape/backend/pkg/versioncheck"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
@@ -263,6 +265,152 @@ func TestWriteMarkdown(t *testing.T) {
 		assert.Contains(t, out, `bad\|manifest &lt;script&gt;alert(1)&lt;/script&gt;`)
 		assert.Contains(t, out, "Baseline (incomplete; see decode warnings)")
 		assert.Contains(t, out, "| Unevaluated | 1 |")
+	})
+}
+
+func TestWriteGitHubActions(t *testing.T) {
+	t.Run("emits annotations with source location and escapes workflow characters", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		res := pss.NamespaceResult{
+			Namespace:        "team-a",
+			TargetLevel:      pss.Restricted,
+			TotalWorkloads:   1,
+			FailingWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Deployment",
+					Name:     "api",
+					PassesAt: pss.Baseline,
+					Source:   &pss.Source{File: "manifests/deploy.yaml", Line: 12, Column: 5},
+					Violations: []pss.Violation{
+						{
+							Check:       "Capabilities:cap,check%1",
+							Container:   "app",
+							Level:       pss.Restricted,
+							Description: "100% bad\nline2",
+						},
+					},
+				},
+			},
+		}
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitHubActions(&buf, res))
+		out := buf.String()
+		assert.Contains(t, out, "::error file=manifests/deploy.yaml,line=12,col=5,title=PSS Restricted%3A Capabilities%3Acap%2Ccheck%251::team-a/Deployment/api (container app): 100%25 bad%0Aline2\n")
+	})
+
+	t.Run("caps annotations at 10 and emits overflow and unevaluated warnings", func(t *testing.T) {
+		violations := make([]pss.Violation, 12)
+		for i := range violations {
+			violations[i] = pss.Violation{
+				Check:       "HostPorts",
+				Level:       pss.Baseline,
+				Description: "hostPort forbidden",
+			}
+		}
+		res := pss.NamespaceResult{
+			TargetLevel:          pss.Restricted,
+			TotalWorkloads:       2,
+			FailingWorkloads:     1,
+			UnevaluatedWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{Kind: "Pod", Name: "noisy", PassesAt: pss.Privileged, Violations: violations},
+			},
+		}
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitHubActions(&buf, res))
+		out := buf.String()
+		assert.Equal(t, 10, bytes.Count([]byte(out), []byte("::error ")))
+		assert.Contains(t, out, "::warning title=Kubescape PSS::Showing 10 of 12 PSS violations; rerun with --format table for the full list.")
+		assert.NotContains(t, out, "see the step summary")
+		assert.Contains(t, out, "::warning title=Kubescape PSS::Evaluation incomplete: 1 workload(s) could not be evaluated.")
+	})
+
+	t.Run("preserves spaces in file paths without URL percent-encoding", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		res := pss.NamespaceResult{
+			Namespace:        "team-a",
+			TargetLevel:      pss.Restricted,
+			TotalWorkloads:   1,
+			FailingWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Deployment",
+					Name:     "api",
+					PassesAt: pss.Baseline,
+					Source:   &pss.Source{File: "manifests/my app.yaml", Line: 4},
+					Violations: []pss.Violation{
+						{
+							Check:       "RunAsNonRoot",
+							Level:       pss.Restricted,
+							Description: "must set runAsNonRoot",
+						},
+					},
+				},
+			},
+		}
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitHubActions(&buf, res))
+		out := buf.String()
+		assert.Contains(t, out, "::error file=manifests/my app.yaml,line=4,")
+		assert.NotContains(t, out, "%20")
+		assert.NotContains(t, out, "%2520")
+	})
+
+	t.Run("writes GITHUB_STEP_SUMMARY and rejects symlinks", func(t *testing.T) {
+		dir := t.TempDir()
+		summaryPath := filepath.Join(dir, "summary.md")
+		t.Setenv(githubActionsStepSummaryEnvVar, summaryPath)
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitHubActions(&buf, sampleResult()))
+		data, err := os.ReadFile(summaryPath)
+		require.NoError(t, err)
+		assert.Contains(t, string(data), "## Kubescape PSS Prediction (Restricted)")
+		assert.Contains(t, string(data), "- **Passing:** 1 / 2")
+
+		if runtime.GOOS != "windows" {
+			linkPath := filepath.Join(dir, "link.md")
+			require.NoError(t, os.Symlink(summaryPath, linkPath))
+			t.Setenv(githubActionsStepSummaryEnvVar, linkPath)
+			err = writeGitHubActions(&buf, sampleResult())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "symlink")
+		}
+	})
+
+	t.Run("respects existing GITHUB_STEP_SUMMARY size and truncates on rune boundary", func(t *testing.T) {
+		dir := t.TempDir()
+
+		// Already at limit: nothing should be appended.
+		fullPath := filepath.Join(dir, "full.md")
+		existingFull := bytes.Repeat([]byte("a"), githubActionsMaxStepSummaryBytes)
+		require.NoError(t, os.WriteFile(fullPath, existingFull, 0600))
+		t.Setenv(githubActionsStepSummaryEnvVar, fullPath)
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitHubActions(&buf, sampleResult()))
+		afterFull, err := os.ReadFile(fullPath)
+		require.NoError(t, err)
+		assert.Len(t, afterFull, githubActionsMaxStepSummaryBytes)
+
+		// Near limit with multi-byte UTF-8 namespace: truncates cleanly at rune boundary.
+		partialPath := filepath.Join(dir, "partial.md")
+		existingPartial := bytes.Repeat([]byte("b"), githubActionsMaxStepSummaryBytes-len(githubActionsSummaryTruncatedNote)-30)
+		require.NoError(t, os.WriteFile(partialPath, existingPartial, 0600))
+		t.Setenv(githubActionsStepSummaryEnvVar, partialPath)
+
+		res := sampleResult()
+		res.Namespace = strings.Repeat("é", 40)
+		require.NoError(t, writeGitHubActions(&buf, res))
+		afterPartial, err := os.ReadFile(partialPath)
+		require.NoError(t, err)
+		assert.LessOrEqual(t, len(afterPartial), githubActionsMaxStepSummaryBytes)
+		assert.True(t, utf8.Valid(afterPartial), "truncated summary must remain valid UTF-8")
+		assert.Contains(t, string(afterPartial), githubActionsSummaryTruncatedNote)
 	})
 }
 
@@ -680,7 +828,7 @@ func TestWriteOutput_NestedDirectoryAndPermissions(t *testing.T) {
 	})
 
 	t.Run("supports all valid formats when writing to file", func(t *testing.T) {
-		formats := []string{"json", "table", "sarif", "junit", "pretty-printer", "markdown"}
+		formats := []string{"json", "table", "sarif", "junit", "pretty-printer", "markdown", "github-actions"}
 		for _, fmtName := range formats {
 			outPath := filepath.Join(tmpDir, fmtName+"-report.out")
 			err := writeOutput(res, fmtName, outPath, true)

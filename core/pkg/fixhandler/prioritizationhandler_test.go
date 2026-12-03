@@ -8,7 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	idhelpers "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
+	"github.com/kubescape/opa-utils/reporthandling"
+	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/stretchr/testify/assert"
@@ -204,4 +207,173 @@ spec:
 			}
 		})
 	}
+}
+
+func TestPrepareResourcesToFix_ProfileDriftKustomizeOverlayAndPreview(t *testing.T) {
+	tmpDir := t.TempDir()
+	overlayDir := filepath.Join(tmpDir, "overlay")
+	require.NoError(t, os.MkdirAll(overlayDir, 0o755))
+
+	writeManifest(t, overlayDir, "deploy.yaml", `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: nginx
+`)
+	writeManifest(t, overlayDir, "kustomization.yaml", `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deploy.yaml
+`)
+
+	res := buildWorkloadResource(t, tmpDir, "overlay/deploy.yaml", "demo", "app", 0)
+	res.Source = &reporthandling.Source{
+		FileType:               reporthandling.SourceTypeKustomizeDirectory,
+		KustomizeDirectoryName: overlayDir,
+		Path:                   tmpDir,
+		RelativePath:           "overlay/deploy.yaml",
+	}
+
+	results := []resourcesresults.Result{{
+		ResourceID:  res.GetID(),
+		RawResource: res,
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			// Unfixed control whose failedPath is covered by the profile's readOnlyRootFilesystem drift fix.
+			failedControl("C-0017", "Immutable container filesystem", resourcesresults.ResourceAssociatedRule{
+				Name:   "rule-readonly-rootfs",
+				Status: apis.StatusFailed,
+				Paths: []armotypes.PosturePaths{{
+					FailedPath: "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
+				}},
+			}),
+		},
+	}}
+
+	profile := map[string]any{
+		"metadata": map[string]any{
+			"name": "profile",
+			"annotations": map[string]string{
+				idhelpers.StatusMetadataKey:     idhelpers.Completed,
+				idhelpers.CompletionMetadataKey: idhelpers.Full,
+			},
+			"labels": map[string]string{
+				"kubescape.io/workload-kind":           "Deployment",
+				"kubescape.io/workload-name":           "demo",
+				"kubescape.io/workload-namespace":      "default",
+				"kubescape.io/workload-container-name": "app",
+			},
+		},
+		"spec": map[string]any{},
+	}
+	raw, err := json.Marshal(profile)
+	require.NoError(t, err)
+	profilePath := filepath.Join(tmpDir, "profile.json")
+	require.NoError(t, os.WriteFile(profilePath, raw, 0o600))
+
+	h := newHandlerForResources(tmpDir, results, nil, false)
+	h.fixInfo.ContainerProfilePath = profilePath
+	h.containerProfile, err = loadContainerProfile(profilePath, h.controls)
+	require.NoError(t, err)
+	rtf := h.PrepareResourcesToFix(context.Background())
+	require.Len(t, rtf, 1)
+
+	for expr, fp := range rtf[0].YamlExpressions {
+		assert.NotContains(t, fp.Path, "select(", "FixPath.Path for %q must be a structured YAML path", expr)
+		assert.NotEmpty(t, fp.Value, "FixPath.Value for %q must not be empty", expr)
+	}
+
+	t.Setenv("NO_COLOR", "1")
+	preview := h.formatExpectedChanges(rtf)
+	assert.NotContains(t, preview, "|= true =", "dry-run preview must not render raw yq expression with empty value")
+	assert.Contains(t, preview, "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem = true")
+
+	assert.Equal(t, 1, h.fixedControlsCount, "profile drift fix should reconcile overlapping failed control")
+	assert.Empty(t, h.unfixedControls)
+
+	patchOut, err := h.BuildPatch(context.Background(), rtf)
+	require.NoError(t, err, "BuildPatch on Kustomize overlay with container-profile drift must succeed")
+	assert.Contains(t, patchOut.Patch, "readOnlyRootFilesystem")
+	assert.Contains(t, patchOut.Patch, "ALL")
+}
+
+func TestPrepareResourcesToFix_ProfileDriftDoesNotWeakenPlannedDropAll(t *testing.T) {
+	tmpDir := t.TempDir()
+	overlayDir := filepath.Join(tmpDir, "overlay")
+	require.NoError(t, os.MkdirAll(overlayDir, 0o755))
+
+	writeManifest(t, overlayDir, "deploy.yaml", `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: nginx
+`)
+	writeManifest(t, overlayDir, "kustomization.yaml", `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deploy.yaml
+`)
+
+	res := buildWorkloadResource(t, tmpDir, "overlay/deploy.yaml", "demo", "app", 0)
+	res.Source = &reporthandling.Source{
+		FileType:               reporthandling.SourceTypeKustomizeDirectory,
+		KustomizeDirectoryName: overlayDir,
+		Path:                   tmpDir,
+		RelativePath:           "overlay/deploy.yaml",
+	}
+
+	results := []resourcesresults.Result{{
+		ResourceID:  res.GetID(),
+		RawResource: res,
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			failedControl("C-0046", "Insecure capabilities",
+				failedRuleWithFix("spec.template.spec.containers[0].securityContext.capabilities.drop", `["ALL"]`)),
+		},
+	}}
+
+	profile := map[string]any{
+		"metadata": map[string]any{
+			"name": "profile",
+			"annotations": map[string]string{
+				idhelpers.StatusMetadataKey:     idhelpers.Completed,
+				idhelpers.CompletionMetadataKey: idhelpers.Full,
+			},
+			"labels": map[string]string{
+				"kubescape.io/workload-kind":           "Deployment",
+				"kubescape.io/workload-name":           "demo",
+				"kubescape.io/workload-namespace":      "default",
+				"kubescape.io/workload-container-name": "app",
+			},
+		},
+		"spec": map[string]any{
+			"capabilities": []string{"NET_ADMIN"},
+		},
+	}
+	raw, err := json.Marshal(profile)
+	require.NoError(t, err)
+	profilePath := filepath.Join(tmpDir, "profile.json")
+	require.NoError(t, os.WriteFile(profilePath, raw, 0o600))
+
+	h := newHandlerForResources(tmpDir, results, nil, false)
+	h.fixInfo.ContainerProfilePath = profilePath
+	h.containerProfile, err = loadContainerProfile(profilePath, h.controls)
+	require.NoError(t, err)
+	rtf := h.PrepareResourcesToFix(context.Background())
+	require.Len(t, rtf, 1)
+
+	patchOut, err := h.BuildPatch(context.Background(), rtf)
+	require.NoError(t, err)
+	assert.Contains(t, patchOut.Patch, "ALL")
+	assert.NotContains(t, patchOut.Patch, "SYS_ADMIN", "profile drift must not overwrite planned capabilities.drop: [\"ALL\"]")
 }

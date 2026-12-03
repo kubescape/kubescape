@@ -1,5 +1,4 @@
-// Package ruledir reads the on-disk rule layout shared by the repository's
-// rules/ tree: a directory holding raw.rego next to rule.metadata.json.
+// Package ruledir defines rule directory layouts and reads Rego rule directories.
 package ruledir
 
 import (
@@ -16,8 +15,9 @@ import (
 )
 
 const (
-	RegoFileName     = "raw.rego"
-	MetadataFileName = "rule.metadata.json"
+	RegoFileName      = "raw.rego"
+	MetadataFileName  = "rule.metadata.json"
+	CELPolicyFileName = "policy.yaml"
 
 	// maxRuleFileBytes caps how much of a rule file is read (32 MiB), matching
 	// cautils.DefaultMaxFileSize, so an oversized input cannot exhaust memory

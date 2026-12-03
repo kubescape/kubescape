@@ -324,6 +324,18 @@ func (opap *OPAProcessor) ProcessRulesListener(ctx context.Context, progressList
 	return processErr
 }
 
+// countScanTargets counts the objects in a batch that are scan targets: every
+// collected object except the ones kept only as kind-filter context.
+func countScanTargets(batch *cautils.ResourceBatch) int {
+	n := 0
+	for id := range batch.AllResources {
+		if _, contextOnly := batch.KindFilterContext[id]; !contextOnly {
+			n++
+		}
+	}
+	return n
+}
+
 // ProcessWithStreaming processes OPA policies using streaming resource batches.
 // It processes batches incrementally, keeping the resident (cluster-scoped)
 // batch in memory throughout.
@@ -416,6 +428,7 @@ haveResident:
 	opap.ExternalResources = residentBatch.ExternalResources
 	opap.GetCatalog().AddAll(residentBatch.AllResources)
 	opap.addKindFilterContext(residentBatch.KindFilterContext)
+	scanTargets := countScanTargets(residentBatch)
 
 	// Index scanned and supplemental Namespace objects before evaluating, while
 	// keeping the supplemental objects out of the report catalog.
@@ -470,6 +483,7 @@ haveResident:
 			// prioritisation) can access them.
 			opap.GetCatalog().AddAll(batch.AllResources)
 			opap.addKindFilterContext(batch.KindFilterContext)
+			scanTargets += countScanTargets(batch)
 			for gvr, ids := range batch.K8SResources {
 				opap.K8SResources[gvr] = append(opap.K8SResources[gvr], ids...)
 			}
@@ -519,9 +533,12 @@ done:
 
 	// A scan that collected only objects kept as kind-filter context has no
 	// scan targets. The eager path rejects the same input instead of writing an
-	// empty report, so keep the two paths consistent. A scan that collected
-	// nothing at all is left alone: it still reports the failed pulls.
-	if len(opap.KindFilterContext) > 0 && len(opap.AllResources) == len(opap.KindFilterContext) {
+	// empty report, so keep the two paths consistent. The targets are counted as
+	// the batches arrived: rule evaluation adds aggregated objects to
+	// AllResources, so comparing map sizes here would miss this case. A scan
+	// that collected nothing at all is left alone: it still reports the failed
+	// pulls.
+	if len(opap.KindFilterContext) > 0 && scanTargets == 0 {
 		return fmt.Errorf("no resources found to scan")
 	}
 
