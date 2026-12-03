@@ -1030,3 +1030,22 @@ func TestGitHubActionsPrinter_FilePathWithControls_EmitsWithoutLocation(t *testi
 	assert.NotContains(t, output, "file=deployevil.yaml")
 	assert.NotContains(t, output, "file=deploy\x01evil.yaml")
 }
+
+func TestWriteStepSummary_RefusesSymlink(t *testing.T) {
+	t.Setenv("RUNNER_TEMP", "")
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.md")
+	require.NoError(t, os.WriteFile(target, []byte("keep"), 0o600))
+	link := filepath.Join(dir, "step_summary.md")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("cannot create symlinks here: %v", err)
+	}
+
+	err := writeStepSummary(context.Background(), link, func(int) string { return "summary" })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "symlink")
+
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, "keep", string(got))
+}

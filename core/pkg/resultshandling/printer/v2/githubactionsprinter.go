@@ -13,6 +13,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
+	"github.com/kubescape/kubescape/v4/internal/stepsummary"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 )
@@ -424,9 +425,9 @@ func writeStepSummary(ctx context.Context, summaryPath string, render func(maxBy
 	}
 
 	cleanPath := filepath.Clean(summaryPath)
-	var existingSize int64
-	if stat, err := os.Stat(cleanPath); err == nil {
-		existingSize = stat.Size()
+	existingSize, err := stepsummary.ExistingSize(cleanPath)
+	if err != nil {
+		return fmt.Errorf("failed to check step summary file: %w", err)
 	}
 
 	if existingSize >= githubActionsMaxStepSummaryBytes {
