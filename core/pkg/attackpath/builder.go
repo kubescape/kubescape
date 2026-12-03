@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 
@@ -33,6 +34,13 @@ type BuildOptions struct {
 	// When empty, a backend that no NetworkPolicy isolates is still reachable
 	// (default allow), but a backend that is isolated gets an uncertain hop:
 	// the model cannot prove or refute that the controller is admitted.
+	//
+	// An exposure path does not say which controller serves it, so when several
+	// are listed a hop is certain only if every one of them is admitted, and
+	// confirmed denied only if every one of them is denied; a mixed or partly
+	// unknown answer keeps the edge, uncertain. A listed controller that cannot
+	// be resolved from the snapshot also keeps the hop uncertain. List only the
+	// controllers that serve the exposure you are analysing.
 	IngressControllers []WorkloadRef
 }
 
@@ -277,10 +285,12 @@ func (b *builder) addBackendEdges(sb ServiceBackend, svc *corev1.Service, svcID 
 //     evaluated without wrongly admitting it through an empty namespaceSelector.
 //   - Backend not isolated for ingress: allowed, any source, any port.
 //   - Isolated, ingress controller not identified: uncertain.
-//   - Isolated, controller identified: Reaches is evaluated per Service target
-//     port. Allowed on every port is certain; denied on every port is a
-//     confirmed denial; anything else is uncertain, because the exposure path
-//     does not say which Service port it targets.
+//   - Controller identified: Reaches (controller egress AND backend ingress) is
+//     evaluated per Service target port, for every configured controller.
+//     Allowed on every port by every controller is certain; denied on every
+//     port by every controller is a confirmed denial; anything else is
+//     uncertain, because the exposure path says neither which Service port it
+//     targets nor which controller serves it.
 func (b *builder) networkHop(svc *corev1.Service, ref WorkloadRef, ingressLike bool) (hopVerdict, string) {
 	if !ingressLike {
 		return hopUnknown, "external source (LoadBalancer/NodePort/ExternalIP) is not modelled by NetworkPolicy matching"
@@ -326,29 +336,47 @@ func (b *builder) networkHop(svc *corev1.Service, ref WorkloadRef, ingressLike b
 	switch {
 	case len(ports) == 0:
 		return hopUnknown, "Service declares no ports"
+	case b.controllersPartial:
+		// A configured controller is missing from the snapshot, and it may be
+		// the one serving this exposure: neither an admission nor a denial of
+		// the controllers that did resolve is proof.
+		return hopUnknown, "an ingress controller could not be resolved, so the verdict of the resolved ones is not conclusive"
 	case allowed == len(ports):
-		return hopAllowed, "NetworkPolicy admits the ingress controller on every Service target port"
-	case denied == len(ports) && !b.controllersPartial:
-		return hopDenied, "NetworkPolicy denies the ingress controller on every Service target port"
+		return hopAllowed, "NetworkPolicy admits every configured ingress controller on every Service target port"
+	case denied == len(ports):
+		return hopDenied, "NetworkPolicy denies every configured ingress controller on every Service target port"
 	default:
-		return hopUnknown, "NetworkPolicy verdict for the ingress controller is unknown or differs between Service target ports"
+		return hopUnknown, "NetworkPolicy verdict is unknown or differs between Service target ports or ingress controllers"
 	}
 }
 
-// portVerdict is Allowed if any controller reaches dst on spec, Unknown if none
-// does but at least one verdict is unknown, and Denied otherwise.
+// portVerdict combines the verdicts of every configured controller for one
+// destination port. The exposure path does not say which controller serves it,
+// so one admitted controller proves nothing about another that serves a
+// different Ingress or Gateway: the result is Allowed only if every controller
+// is Allowed, Denied only if every controller is Denied, and Unknown otherwise.
 func (b *builder) portVerdict(controllers []networkpolicy.Endpoint, dst networkpolicy.Endpoint, spec *networkpolicy.PortSpec) networkpolicy.Verdict {
-	verdict := networkpolicy.Denied
+	if len(controllers) == 0 {
+		return networkpolicy.Unknown
+	}
+	var allowed, denied int
 	for _, src := range controllers {
 		v, _, _ := b.npIdx.Reaches(src, dst, spec)
 		switch v {
 		case networkpolicy.Allowed:
-			return networkpolicy.Allowed
-		case networkpolicy.Unknown:
-			verdict = networkpolicy.Unknown
+			allowed++
+		case networkpolicy.Denied:
+			denied++
 		}
 	}
-	return verdict
+	switch {
+	case allowed == len(controllers):
+		return networkpolicy.Allowed
+	case denied == len(controllers):
+		return networkpolicy.Denied
+	default:
+		return networkpolicy.Unknown
+	}
 }
 
 // servicePorts resolves each Service port to the pod port traffic arrives on.
@@ -419,7 +447,7 @@ func (b *builder) namedContainerPort(ref WorkloadRef, name string, proto corev1.
 			if pp != proto {
 				continue
 			}
-			if v, ok := int32FromAny(p["containerPort"]); ok && v > 0 {
+			if v, ok := containerPortFromAny(p["containerPort"]); ok {
 				return v, true
 			}
 		}
@@ -427,18 +455,32 @@ func (b *builder) namedContainerPort(ref WorkloadRef, name string, proto corev1.
 	return 0, false
 }
 
-func int32FromAny(v any) (int32, bool) {
-	switch n := v.(type) {
+// containerPortFromAny reads a decoded containerPort. Collected manifests were
+// not necessarily validated by an API server, and narrowing an out-of-range
+// value to int32 can wrap it into a different, valid-looking port (4294975376
+// becomes 8080) and so turn an unresolvable port into a wrong Denied verdict.
+// Anything outside 1-65535, or not a whole number, is reported as unresolved.
+func containerPortFromAny(v any) (int32, bool) {
+	var n int64
+	switch x := v.(type) {
 	case int:
-		return int32(n), true //nolint:gosec // port numbers are validated by the API server
+		n = int64(x)
 	case int32:
-		return n, true
+		n = int64(x)
 	case int64:
-		return int32(n), true //nolint:gosec // port numbers are validated by the API server
+		n = x
 	case float64:
-		return int32(n), true
+		if x != math.Trunc(x) || x < 1 || x > math.MaxUint16 {
+			return 0, false
+		}
+		n = int64(x)
+	default:
+		return 0, false
 	}
-	return 0, false
+	if n < 1 || n > math.MaxUint16 {
+		return 0, false
+	}
+	return int32(n), true
 }
 
 // endpointFor resolves a workload to its NetworkPolicy endpoint, resolving all
@@ -586,35 +628,59 @@ func (b *builder) workloadNode(ref WorkloadRef) Node {
 	return n
 }
 
-// collectVulnerabilities keeps the CVEs at or above min, one entry per CVE ID
-// (highest severity, fix available if any copy has one), sorted by severity
-// descending then ID.
+// collectVulnerabilities keeps the CVEs at or above minSeverity, one entry per
+// CVE ID (highest severity, fix available if any copy has one), sorted by
+// severity descending, then ID, then fix availability.
+//
+// A CVE ID qualifies when any copy of it is at or above minSeverity, and only
+// qualifying IDs are merged, so a workload dominated by lower-severity
+// findings does not pay for them. A finding with no ID cannot be matched with
+// any other copy, so each one stands alone: merging them would let the fix of
+// one finding mask the missing fix of another.
 func collectVulnerabilities(vulns []storagev1beta1.Vulnerability, minSeverity vulnexposure.Severity) []Vulnerability {
-	// First pass: merge all copies of each CVE across all severity levels so a
-	// lower-severity copy that carries a fix is not discarded before it can set
-	// FixAvailable on a higher-severity copy of the same CVE.
-	merged := make(map[string]Vulnerability)
+	qualifying := make(map[string]bool)
+	for _, v := range vulns {
+		if v.ID != "" && vulnexposure.ParseSeverity(v.Severity) >= minSeverity {
+			qualifying[v.ID] = true
+		}
+	}
+
+	merged := make(map[string]Vulnerability, len(qualifying))
+	var out []Vulnerability
 	for _, v := range vulns {
 		sev := vulnexposure.ParseSeverity(v.Severity)
 		fix := vulnexposure.FixAvailable(v)
+		if v.ID == "" {
+			if sev >= minSeverity {
+				out = append(out, Vulnerability{Severity: sev.String(), FixAvailable: fix})
+			}
+			continue
+		}
+		if !qualifying[v.ID] {
+			continue
+		}
 		if cur, seen := merged[v.ID]; seen {
 			sev = max(sev, vulnexposure.ParseSeverity(cur.Severity))
 			fix = fix || cur.FixAvailable
 		}
 		merged[v.ID] = Vulnerability{ID: v.ID, Severity: sev.String(), FixAvailable: fix}
 	}
-	// Second pass: apply severity threshold.
-	var out []Vulnerability
-	for _, v := range merged {
-		if vulnexposure.ParseSeverity(v.Severity) >= minSeverity {
-			out = append(out, v)
-		}
-	}
+	out = slices.AppendSeq(out, maps.Values(merged))
+
 	slices.SortFunc(out, func(a, c Vulnerability) int {
 		if r := cmp.Compare(vulnexposure.ParseSeverity(c.Severity), vulnexposure.ParseSeverity(a.Severity)); r != 0 {
 			return r
 		}
-		return cmp.Compare(a.ID, c.ID)
+		if r := cmp.Compare(a.ID, c.ID); r != 0 {
+			return r
+		}
+		if a.FixAvailable != c.FixAvailable {
+			if a.FixAvailable {
+				return -1
+			}
+			return 1
+		}
+		return 0
 	})
 	return out
 }

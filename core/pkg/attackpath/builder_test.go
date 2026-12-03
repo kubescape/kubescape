@@ -124,6 +124,59 @@ func fxIngressPolicy(ns, name string, selected, from map[string]any, port int64)
 	})
 }
 
+// fxEgressPolicy isolates the pods labelled selected for egress and admits only
+// port/TCP to the pods labelled to. With a nil to it admits nothing (deny-all).
+func fxEgressPolicy(ns, name string, selected, to map[string]any, port int64) workloadinterface.IMetadata {
+	spec := map[string]any{
+		"podSelector": map[string]any{"matchLabels": selected},
+		"policyTypes": []any{"Egress"},
+	}
+	if to != nil {
+		spec["egress"] = []any{map[string]any{
+			"to":    []any{map[string]any{"podSelector": map[string]any{"matchLabels": to}}},
+			"ports": []any{map[string]any{"protocol": "TCP", "port": port}},
+		}}
+	}
+	return resource(map[string]any{
+		"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+		"metadata": map[string]any{"name": name, "namespace": ns},
+		"spec":     spec,
+	})
+}
+
+// fxHTTPRoute is an HTTPRoute attached to the named parent Gateway, sending
+// all traffic to svc:port.
+func fxHTTPRoute(ns, name, gateway, host, svc string, port int64) workloadinterface.IMetadata {
+	return resource(map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+		"metadata": map[string]any{"name": name, "namespace": ns},
+		"spec": map[string]any{
+			"parentRefs": []any{map[string]any{"name": gateway}},
+			"hostnames":  []any{host},
+			"rules": []any{map[string]any{
+				"backendRefs": []any{map[string]any{"name": svc, "port": port}},
+			}},
+		},
+	})
+}
+
+// fxDeployWithInit is a Deployment with one regular container (no ports) and
+// the given init container.
+func fxDeployWithInit(ns, name, sa string, labels, initContainer map[string]any) workloadinterface.IMetadata {
+	return resource(map[string]any{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]any{"name": name, "namespace": ns},
+		"spec": map[string]any{"template": map[string]any{
+			"metadata": map[string]any{"labels": labels},
+			"spec": map[string]any{
+				"serviceAccountName": sa,
+				"containers":         []any{map[string]any{"name": "app", "image": "img"}},
+				"initContainers":     []any{initContainer},
+			},
+		}},
+	})
+}
+
 func fxVuln(id, severity string, fixed bool) storagev1beta1.Vulnerability {
 	v := storagev1beta1.Vulnerability{
 		VulnerabilityMetadata: storagev1beta1.VulnerabilityMetadata{ID: id, Severity: severity},
@@ -404,6 +457,14 @@ func TestBuildGraph_NetworkHopEvaluatesSourceAndPort(t *testing.T) {
 			controllers: ctrlRef, wantPath: true, wantCertain: false,
 		},
 		{
+			// 4294975376 = 1<<32 + 8080: narrowed to int32 it wraps to 8080, which
+			// the policy denies, and the edge would be wrongly dropped.
+			name:       "out-of-range containerPort does not wrap into a valid port: uncertain, not denied",
+			targetPort: "http", containerPort: []any{map[string]any{"name": "http", "containerPort": int64(4294975376)}},
+			policy:      fxIngressPolicy("shop", "np", web, controller, 9090),
+			controllers: ctrlRef, wantPath: true, wantCertain: false,
+		},
+		{
 			name:       "configured controller missing from the snapshot: a denial is unprovable",
 			targetPort: 8080, policy: fxIngressPolicy("shop", "np", web, controller, 9090),
 			controllers: []WorkloadRef{{Namespace: "shop", Kind: "Deployment", Name: "absent"}}, wantPath: true, wantCertain: false,
@@ -441,6 +502,250 @@ func TestBuildGraph_DeniedIngressHopKeepsEdgeWhenAlsoExposedDirectly(t *testing.
 		if p.Certain {
 			t.Errorf("no path may be certain here: %+v", p.Edges)
 		}
+	}
+}
+
+// Reaches needs the source's egress AND the destination's ingress to allow the
+// connection. Here the backend is not isolated at all, so the ingress side
+// always says yes and only the controller's egress can refuse it.
+func TestBuildGraph_ControllerEgressIsEvaluated(t *testing.T) {
+	controller := map[string]any{"app": "ingress-controller"}
+	web := map[string]any{"app": "web"}
+	ctrlRef := []WorkloadRef{{Namespace: "shop", Kind: "Deployment", Name: "ingress"}}
+
+	cases := []struct {
+		name        string
+		policy      workloadinterface.IMetadata
+		wantPath    bool
+		wantCertain bool
+	}{
+		{
+			name:   "egress deny-all on the controller: confirmed denied, no edge",
+			policy: fxEgressPolicy("shop", "np", controller, nil, 0),
+		},
+		{
+			name:   "egress admits the backend only on another port: confirmed denied, no edge",
+			policy: fxEgressPolicy("shop", "np", controller, web, 9090),
+		},
+		{
+			name:     "egress admits the backend on the target port: certain",
+			policy:   fxEgressPolicy("shop", "np", controller, web, 8080),
+			wantPath: true, wantCertain: true,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			_, r := fxBuild(fxShop(8080, nil, tt.policy), BuildOptions{IngressControllers: ctrlRef})
+			if tt.wantPath != (len(r.Paths) > 0) {
+				t.Fatalf("wantPath=%v, got %d paths (%+v)", tt.wantPath, len(r.Paths), r)
+			}
+			if tt.wantPath && r.Paths[0].Certain != tt.wantCertain {
+				t.Errorf("path Certain = %v, want %v; edges: %+v", r.Paths[0].Certain, tt.wantCertain, r.Paths[0].Edges)
+			}
+		})
+	}
+}
+
+// The exposure engine reports an HTTPRoute whose parent Gateway was not
+// collected as a possible exposure (the Gateway may live outside the snapshot).
+// The path is real enough to report but must not be certain.
+func TestBuildGraph_GatewayRouteWithUncollectedGatewayIsUncertain(t *testing.T) {
+	items := fxShop(8080, nil)
+	items[1] = fxHTTPRoute("shop", "web-route", "missing-gw", "shop.example.com", "web", 80) // replaces the Ingress
+
+	_, r := fxBuild(items, BuildOptions{})
+	if len(r.Paths) != 1 {
+		t.Fatalf("expected 1 path, got %d (%+v)", len(r.Paths), r)
+	}
+	p := r.Paths[0]
+	if p.Certain {
+		t.Errorf("a route attached to an uncollected Gateway must not give a certain path: %+v", p.Edges)
+	}
+	exposes := p.Edges[0]
+	if exposes.Kind != EdgeExposes || exposes.Certain {
+		t.Errorf("the Internet -> Service edge must be an uncertain exposes edge, got %+v", exposes)
+	}
+	if !strings.Contains(exposes.Evidence, "shop/web-route") {
+		t.Errorf("exposure evidence should name the route, got %q", exposes.Evidence)
+	}
+	if r.UncertainEdgeCount == 0 {
+		t.Error("the uncertain exposure edge must be counted")
+	}
+}
+
+// Kubernetes resolves a named targetPort from regular containers and from init
+// containers with restartPolicy=Always (sidecars), never from ordinary init
+// containers, which have exited before the pod serves traffic.
+func TestBuildGraph_OnlyRestartableInitContainersResolveNamedServicePorts(t *testing.T) {
+	controller := map[string]any{"app": "ingress-controller"}
+	web := map[string]any{"app": "web"}
+	ctrlRef := []WorkloadRef{{Namespace: "shop", Kind: "Deployment", Name: "ingress"}}
+	initPort := []any{map[string]any{"name": "http", "containerPort": int64(8080)}}
+
+	cases := []struct {
+		name          string
+		initContainer map[string]any
+		wantCertain   bool
+	}{
+		{
+			name:          "ordinary init container: the name does not resolve, uncertain",
+			initContainer: map[string]any{"name": "setup", "image": "img", "ports": initPort},
+		},
+		{
+			name:          "init container with another restartPolicy is not a sidecar: uncertain",
+			initContainer: map[string]any{"name": "setup", "image": "img", "ports": initPort, "restartPolicy": "OnFailure"},
+		},
+		{
+			name:          "restartable init container (sidecar): the name resolves, certain",
+			initContainer: map[string]any{"name": "proxy", "image": "img", "ports": initPort, "restartPolicy": "Always"},
+			wantCertain:   true,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			items := fxShop("http", nil, fxIngressPolicy("shop", "np", web, controller, 8080))
+			items[2] = fxDeployWithInit("shop", "web", "web-sa", web, tt.initContainer) // replaces the web Deployment
+
+			_, r := fxBuild(items, BuildOptions{IngressControllers: ctrlRef})
+			if len(r.Paths) != 1 {
+				t.Fatalf("expected 1 path (an unresolved name is uncertain, never denied), got %d (%+v)", len(r.Paths), r)
+			}
+			if r.Paths[0].Certain != tt.wantCertain {
+				t.Errorf("path Certain = %v, want %v; edges: %+v", r.Paths[0].Certain, tt.wantCertain, r.Paths[0].Edges)
+			}
+		})
+	}
+}
+
+// The exposure path does not say which controller serves it, so one admitted
+// controller must not make the hop certain for a controller that is denied.
+func TestBuildGraph_MultipleIngressControllersMustAgree(t *testing.T) {
+	controller := map[string]any{"app": "ingress-controller"}
+	web := map[string]any{"app": "web"}
+	ctrlA := WorkloadRef{Namespace: "shop", Kind: "Deployment", Name: "ingress"}
+	ctrlB := WorkloadRef{Namespace: "shop", Kind: "Deployment", Name: "ingress-b"}
+	absent := WorkloadRef{Namespace: "shop", Kind: "Deployment", Name: "absent"}
+
+	cases := []struct {
+		name        string
+		policy      workloadinterface.IMetadata
+		controllers []WorkloadRef
+		wantPath    bool
+		wantCertain bool
+	}{
+		{
+			name:        "both admitted: certain",
+			policy:      fxIngressPolicy("shop", "np", web, nil, 8080),
+			controllers: []WorkloadRef{ctrlA, ctrlB}, wantPath: true, wantCertain: true,
+		},
+		{
+			name:        "one admitted, one denied: edge kept, uncertain",
+			policy:      fxIngressPolicy("shop", "np", web, controller, 8080),
+			controllers: []WorkloadRef{ctrlA, ctrlB}, wantPath: true, wantCertain: false,
+		},
+		{
+			name:        "both denied: confirmed denied, no edge",
+			policy:      fxIngressPolicy("shop", "np", web, nil, 9090),
+			controllers: []WorkloadRef{ctrlA, ctrlB},
+		},
+		{
+			name:        "one admitted, the other missing from the snapshot: uncertain",
+			policy:      fxIngressPolicy("shop", "np", web, controller, 8080),
+			controllers: []WorkloadRef{ctrlA, absent}, wantPath: true, wantCertain: false,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			items := fxShop(8080, nil, tt.policy,
+				fxDeploy("shop", "ingress-b", "ingress-sa", map[string]any{"app": "ingress-b"}))
+			_, r := fxBuild(items, BuildOptions{IngressControllers: tt.controllers})
+			if tt.wantPath != (len(r.Paths) > 0) {
+				t.Fatalf("wantPath=%v, got %d paths (%+v)", tt.wantPath, len(r.Paths), r)
+			}
+			if tt.wantPath && r.Paths[0].Certain != tt.wantCertain {
+				t.Errorf("path Certain = %v, want %v; edges: %+v", r.Paths[0].Certain, tt.wantCertain, r.Paths[0].Edges)
+			}
+		})
+	}
+}
+
+// Findings without an ID cannot be matched with any other copy, so they must
+// not be merged: a fixable Medium must not lend its fix to an unfixed High.
+func TestBuildGraph_FindingsWithoutAnIDAreNotMerged(t *testing.T) {
+	key := vulnexposure.Workload{Namespace: "shop", Kind: "Deployment", Name: "web"}
+
+	t.Run("a below-threshold fixable finding does not make a High fixable", func(t *testing.T) {
+		vulns := map[vulnexposure.Workload][]storagev1beta1.Vulnerability{
+			key: {fxVuln("", "High", false), fxVuln("", "Medium", true)},
+		}
+		g, r := fxBuild(fxShop(8080, nil), BuildOptions{VulnsByWorkload: vulns})
+		got := g.Nodes[workloadNodeID(fxShopWeb)].Vulnerabilities
+		if len(got) != 1 || got[0].Severity != "High" || got[0].FixAvailable {
+			t.Errorf("expected one unfixed High finding on the node, got %+v", got)
+		}
+		if len(r.Paths) != 1 || r.Paths[0].CVESeverity != "High" || r.Paths[0].CVEFixAvailable {
+			t.Errorf("the path must carry an unfixed High, got %+v", r.Paths)
+		}
+	})
+
+	t.Run("two High findings stay two findings", func(t *testing.T) {
+		vulns := map[vulnexposure.Workload][]storagev1beta1.Vulnerability{
+			key: {fxVuln("", "High", false), fxVuln("", "High", true)},
+		}
+		g, _ := fxBuild(fxShop(8080, nil), BuildOptions{VulnsByWorkload: vulns})
+		got := g.Nodes[workloadNodeID(fxShopWeb)].Vulnerabilities
+		if len(got) != 2 || got[0].FixAvailable == got[1].FixAvailable {
+			t.Errorf("expected one fixable and one unfixed High finding, got %+v", got)
+		}
+	})
+}
+
+// Copies of one CVE ID merge across severities: the highest severity wins and a
+// fix on any copy counts, even when that copy is below the threshold.
+func TestBuildGraph_DuplicateCVEIDsMergeAcrossSeverities(t *testing.T) {
+	vulns := map[vulnexposure.Workload][]storagev1beta1.Vulnerability{
+		{Namespace: "shop", Kind: "Deployment", Name: "web"}: {
+			fxVuln("CVE-2026-0100", "Low", true),
+			fxVuln("CVE-2026-0100", "Critical", false),
+			fxVuln("CVE-2026-0200", "Low", true), // never reaches the threshold
+		},
+	}
+	g, _ := fxBuild(fxShop(8080, nil), BuildOptions{VulnsByWorkload: vulns})
+	got := g.Nodes[workloadNodeID(fxShopWeb)].Vulnerabilities
+	want := []Vulnerability{{ID: "CVE-2026-0100", Severity: "Critical", FixAvailable: true}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("vulnerabilities = %+v, want %+v", got, want)
+	}
+}
+
+func TestContainerPortFromAny(t *testing.T) {
+	cases := []struct {
+		name string
+		in   any
+		want int32
+		ok   bool
+	}{
+		{"int", 8080, 8080, true},
+		{"int32", int32(8080), 8080, true},
+		{"int64", int64(8080), 8080, true},
+		{"float64 whole number", float64(8080), 8080, true},
+		{"upper bound", int64(65535), 65535, true},
+		{"zero", int64(0), 0, false},
+		{"negative", int64(-1), 0, false},
+		{"above 65535", int64(65536), 0, false},
+		{"wraps to 8080 when narrowed", int64(4294975376), 0, false},
+		{"fractional float", 8080.5, 0, false},
+		{"float beyond int64", 1e30, 0, false},
+		{"string", "8080", 0, false},
+		{"nil", nil, 0, false},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := containerPortFromAny(tt.in)
+			if got != tt.want || ok != tt.ok {
+				t.Errorf("containerPortFromAny(%v) = (%d, %v), want (%d, %v)", tt.in, got, ok, tt.want, tt.ok)
+			}
+		})
 	}
 }
 
