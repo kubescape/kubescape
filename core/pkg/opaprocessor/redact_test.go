@@ -302,6 +302,13 @@ func TestRedactArg_ClientEdgeCases(t *testing.T) {
 		{"sh -c 'MYSQL_CLIENT=/usr/bin/mysql app -password " + fake + "'", "sh -c 'MYSQL_CLIENT=/usr/bin/mysql app -password XXXXXX'"},
 		{"mysql app; sudo -g mysql app -password " + fake, "mysql app; sudo -g mysql app -pXXXXXX XXXXXX"},
 		{"curl http://x; ls -ualice:b", "curl http://x; ls -ualice:b"},
+		// A flag that ends its command has no value, so the next command stays.
+		{"echo redis-cli -a; echo ready", "echo redis-cli -a; echo ready"},
+		{"redis-cli -a; echo ready", "redis-cli -a; echo ready"},
+		{"mysql -u root --password && ./migrate", "mysql -u root --password && ./migrate"},
+		{"./run --token | tee out.log", "./run --token | tee out.log"},
+		{"./run --password\necho ready", "./run --password\necho ready"},
+		{"./run --password " + fake + "; echo ready", "./run --password XXXXXX; echo ready"},
 		{"curl -d $( sudo mysql -p" + fake + " app ) http://x", "curl -d $( sudo mysql -pXXXXXX app ) http://x"},
 	}
 	for _, tc := range tests {

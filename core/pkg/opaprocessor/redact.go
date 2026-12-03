@@ -158,10 +158,10 @@ func (s *argState) next(word string) {
 	s.pendingClientValue = redisPassword || s.pendingUser
 }
 
-// newCommand forgets the clients of a command that has ended.
+// newCommand forgets everything about a command that has ended. A flag at
+// its end has no value, so it must not mask the first word of the next one.
 func (s *argState) newCommand() {
-	s.mysql, s.redis, s.curl = false, false, false
-	s.started, s.mysqlFirst, s.afterWrapper = false, false, false
+	*s = argState{}
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
