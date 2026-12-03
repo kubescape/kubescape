@@ -529,6 +529,7 @@ func Test_validateImagePatchInfo_DigestOnlyDefaultsPatchedTag(t *testing.T) {
 func Test_validateImagePatchInfo_ThirdPartyRegistryWithDockerPrefix(t *testing.T) {
 	patchInfo := &metav1.PatchInfo{
 		Image:      "quay.io/docker.io/library/app:1.0",
+		Timeout:    testPatchTimeout,
 		OutputMode: "docker",
 	}
 
