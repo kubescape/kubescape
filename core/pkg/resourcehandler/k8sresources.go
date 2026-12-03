@@ -25,6 +25,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/metrics"
 	"github.com/kubescape/kubescape/v4/core/pkg/hostsensorutils"
+	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler/partitionstore"
 	"github.com/kubescape/kubescape/v4/core/pkg/vapreconcile"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
@@ -157,7 +158,7 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	}
 
 	globalFieldSelectors := getFieldSelectorFromScanInfo(scanInfo)
-	resolver, discoveryFailures, discoveredResources := newDiscoveryResourceResolverWithKinds(k8sHandler.k8s.DiscoveryClient)
+	resolver, discoveryFailures, discoveredResources := k8sHandler.discoverScanResources(ctx, sessionObj, scanInfo)
 	sessionObj.PartialGVRFailures = append(sessionObj.PartialGVRFailures, discoveryFailures...)
 
 	if scanInfo.IsDeletedScanObject {
@@ -311,6 +312,14 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	return k8sResourcesMap, allResources, ksResourceMap, excludedRulesMap, nil
 }
 
+func (k8sHandler *K8sResourceHandler) discoverScanResources(ctx context.Context, session *cautils.OPASessionObj, info *cautils.ScanInfo) (resourceResolver, []cautils.PartialGVRPull, []discoveredAPIResource) {
+	lists, err := discoverResources(k8sHandler.k8s.DiscoveryClient)
+	if info.GetScanningContext() == cautils.ContextCluster {
+		session.UnsupportedPolicies = networkpolicy.CollectUnsupportedPolicies(ctx, k8sHandler.k8s.DynamicClient, lists, err, "")
+	}
+	return resolverFromDiscovery(lists, err)
+}
+
 // collectVAPResources records the cluster's admission enforcement state on the
 // session. Clusters that do not serve the VAP API, and credentials that may not
 // read it, are skipped without a warning: enforcement state enriches the report
@@ -421,7 +430,7 @@ func (k8sHandler *K8sResourceHandler) StreamResourcesBatches(ctx context.Context
 
 	// Setup phase: collect metadata and queryable resources
 	globalFieldSelectors := getFieldSelectorFromScanInfo(scanInfo)
-	resolver, discoveryFailures, discoveredResources := newDiscoveryResourceResolverWithKinds(k8sHandler.k8s.DiscoveryClient)
+	resolver, discoveryFailures, discoveredResources := k8sHandler.discoverScanResources(ctx, sessionObj, scanInfo)
 	sessionObj.PartialGVRFailures = append(sessionObj.PartialGVRFailures, discoveryFailures...)
 
 	var setupErr error
