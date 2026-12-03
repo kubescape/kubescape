@@ -186,16 +186,17 @@ func yamlFilesIn(dir string) ([]string, error) {
 	for _, entry := range entries {
 		if entry.IsDir() {
 			ruleDir := filepath.Join(dir, entry.Name())
+			// As in policy test, a Rego rule directory takes precedence.
+			if ruledir.Is(ruleDir) {
+				continue
+			}
 			policyPath := filepath.Join(ruleDir, ruledir.CELPolicyFileName)
 			if _, err := os.Stat(policyPath); os.IsNotExist(err) {
 				continue
 			} else if err != nil {
 				return nil, fmt.Errorf("inspect custom rule %q: %w", policyPath, err)
 			}
-			// As in policy test, a Rego rule directory takes precedence.
-			if !ruledir.Is(ruleDir) {
-				files = append(files, policyPath)
-			}
+			files = append(files, policyPath)
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(entry.Name()))
