@@ -55,6 +55,15 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			outputPath, err := validateContractOutputFlag(cmd, scanInfo.Output)
+			if err != nil {
+				return err
+			}
+			if outputPath != "" {
+				if err := validateContractOutput(args[0], outputPath); err != nil {
+					return err
+				}
+			}
 
 			var validationErr error
 			var selected *contractv1alpha1.SelectedContract
@@ -89,12 +98,9 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 				}
 			}
 
-			if scanInfo.Output != "" {
-				if err := validateContractOutput(args[0], scanInfo.Output); err != nil {
+			if outputPath != "" {
+				if err := writeValidateContractOutput(args[0], outputPath, output); err != nil {
 					return err
-				}
-				if err := os.WriteFile(scanInfo.Output, output, 0o600); err != nil {
-					return fmt.Errorf("write validation output: %w", err)
 				}
 				if normalizedFormat == validateContractFormatSARIF && validationErr != nil {
 					cmd.SilenceUsage = true
@@ -125,25 +131,60 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 	return cmd
 }
 
+// validateContractOutputFlag validates and normalizes the --output flag when set.
+func validateContractOutputFlag(cmd *cobra.Command, rawOutput string) (string, error) {
+	if !commandFlagChanged(cmd, "output") && rawOutput == "" {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(rawOutput)
+	if trimmed == "" {
+		return "", errors.New("output file path cannot be empty")
+	}
+	return trimmed, nil
+}
+
 func validateContractOutput(input, output string) error {
-	destination, err := os.Stat(output)
-	if os.IsNotExist(err) {
+	if output == os.DevNull {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("inspect validation output %q: %w", output, err)
+	linfo, lerr := os.Lstat(output)
+	if lerr != nil && !os.IsNotExist(lerr) {
+		return fmt.Errorf("inspect validation output %q: %w", output, lerr)
 	}
-	source, err := os.Stat(input)
-	if os.IsNotExist(err) {
-		// SARIF can report a missing input file to an existing output file.
+	if destination, statErr := os.Stat(output); statErr == nil {
+		source, srcErr := os.Stat(input)
+		if srcErr == nil {
+			// Compare file identities so symlinks, hard links, and alternate path spellings are covered.
+			if os.SameFile(source, destination) {
+				return fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+			}
+		} else if !os.IsNotExist(srcErr) {
+			return fmt.Errorf("inspect input contract %q: %w", input, srcErr)
+		}
+	}
+	if lerr == nil {
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write validation output to symbolic link %q", output)
+		}
+		if linfo.IsDir() {
+			return fmt.Errorf("validation output %q is a directory, not a file", output)
+		}
+		if !linfo.Mode().IsRegular() {
+			return fmt.Errorf("validation output %q is not a regular file", output)
+		}
+	}
+	return nil
+}
+
+func writeValidateContractOutput(input, outputPath string, data []byte) error {
+	if err := validateContractOutput(input, outputPath); err != nil {
+		return err
+	}
+	if outputPath == os.DevNull {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("inspect input contract %q: %w", input, err)
-	}
-	// Compare file identities so symlinks, hard links, and alternate path spellings are covered.
-	if os.SameFile(source, destination) {
-		return fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+	if err := cautils.WriteFileAtomically(outputPath, data, 0o600); err != nil {
+		return fmt.Errorf("write validation output: %w", err)
 	}
 	return nil
 }

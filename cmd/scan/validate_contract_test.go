@@ -517,6 +517,144 @@ func TestValidateContractCommandRejectsBlankContractSARIF(t *testing.T) {
 	}
 }
 
+func TestValidateContractCommandOutputValidationAndSafety(t *testing.T) {
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	contractPath := filepath.Join(t.TempDir(), "kubescape.yaml")
+	require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+
+	t.Run("rejects empty and whitespace output paths without writing stdout or creating files", func(t *testing.T) {
+		for _, flagVal := range []string{"", "   ", "\t"} {
+			workspace := t.TempDir()
+			t.Chdir(workspace)
+
+			stdout := &bytes.Buffer{}
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SilenceUsage = true
+			cmd.SetOut(stdout)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", contractPath, "--output", flagVal})
+
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "output file path cannot be empty")
+			assert.Empty(t, stdout.String())
+
+			entries, readErr := os.ReadDir(workspace)
+			require.NoError(t, readErr)
+			assert.Empty(t, entries, "must not create literal whitespace files")
+		}
+	})
+
+	t.Run("creates missing parent directories and trims padded output path", func(t *testing.T) {
+		dir := t.TempDir()
+		nestedPath := filepath.Join(dir, "nested", "reports", "contract.json")
+
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", "  " + nestedPath + "  "})
+
+		require.NoError(t, cmd.Execute())
+		contents, err := os.ReadFile(nestedPath)
+		require.NoError(t, err)
+		assert.Contains(t, string(contents), `"contractName": "developer"`)
+	})
+
+	t.Run("rejects symlink output to another existing file without modifying target", func(t *testing.T) {
+		dir := t.TempDir()
+		targetPath := filepath.Join(dir, "victim.txt")
+		const sentinel = "keep untouched"
+		require.NoError(t, os.WriteFile(targetPath, []byte(sentinel), 0o600))
+
+		symlinkPath := filepath.Join(dir, "out.json")
+		require.NoError(t, os.Symlink(targetPath, symlinkPath))
+
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", symlinkPath})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symbolic link")
+
+		got, readErr := os.ReadFile(targetPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, sentinel, string(got))
+	})
+
+	t.Run("rejects dangling symlink output without creating target", func(t *testing.T) {
+		dir := t.TempDir()
+		missingTarget := filepath.Join(dir, "created-via-symlink.json")
+		symlinkPath := filepath.Join(dir, "dangling.json")
+		require.NoError(t, os.Symlink(missingTarget, symlinkPath))
+
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", symlinkPath})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symbolic link")
+		assert.NoFileExists(t, missingTarget)
+	})
+
+	t.Run("rejects directory output path", func(t *testing.T) {
+		outDir := t.TempDir()
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--output", outDir})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is a directory, not a file")
+	})
+}
+
+func TestValidateContractCommandOutputEdgeCases(t *testing.T) {
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	validPath := filepath.Join(t.TempDir(), "kubescape.yaml")
+	require.NoError(t, os.WriteFile(validPath, []byte(commandContract), 0o600))
+	invalidPath := filepath.Join(t.TempDir(), "invalid.yaml")
+	invalid := bytes.Replace([]byte(commandContract), []byte("frameworks"), []byte("frameworkz"), 1)
+	require.NoError(t, os.WriteFile(invalidPath, invalid, 0o600))
+
+	t.Run("rejects empty output upfront with SARIF on invalid contract", func(t *testing.T) {
+		for _, flagVal := range []string{"", "   "} {
+			stdout := &bytes.Buffer{}
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SilenceUsage = true
+			cmd.SetOut(stdout)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", invalidPath, "--format", "sarif", "--output", flagVal})
+
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.EqualError(t, err, "output file path cannot be empty")
+			assert.Empty(t, stdout.String())
+		}
+	})
+
+	t.Run("accepts discard output sink", func(t *testing.T) {
+		stdout := &bytes.Buffer{}
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(stdout)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", validPath, "--format", "json", "--output", os.DevNull})
+
+		require.NoError(t, cmd.Execute())
+		assert.Empty(t, stdout.String())
+	})
+}
+
 func decodeValidateContractSARIF(t *testing.T, data []byte) map[string]any {
 	t.Helper()
 	var report map[string]any
