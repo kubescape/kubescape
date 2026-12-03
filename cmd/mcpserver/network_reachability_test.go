@@ -17,6 +17,7 @@ import (
 func newReachabilityTestServer(objects ...runtime.Object) *KubescapeMcpserver {
 	listKinds := map[schema.GroupVersionResource]string{
 		networkPolicyGVR: "NetworkPolicyList",
+		cniTestGVR:       "CiliumNetworkPolicyList",
 		namespaceGVR:     "NamespaceList",
 		podGVR:           "PodList",
 	}
@@ -29,7 +30,7 @@ func newReachabilityTestServer(objects ...runtime.Object) *KubescapeMcpserver {
 			server.WithToolCapabilities(false),
 			server.WithRecovery(),
 		),
-		k8sClient: &k8sinterface.KubernetesApi{DynamicClient: dyn},
+		k8sClient: &k8sinterface.KubernetesApi{DynamicClient: dyn, DiscoveryClient: cniTestDiscovery()},
 	}
 	createNetworkReachabilityTools(ksServer)
 	return ksServer

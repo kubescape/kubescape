@@ -8,17 +8,42 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
 	"github.com/mark3labs/mcp-go/mcp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 )
 
 var networkPolicyGVR = schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}
 var namespaceGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"}
 var podGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+
+func withLiveCNIPolicies(ctx context.Context, idx *networkpolicy.Index, client *k8sinterface.KubernetesApi, namespace string) *networkpolicy.Index {
+	var lists []*metav1.APIResourceList
+	var err error
+	if client.DiscoveryClient == nil {
+		err = fmt.Errorf("Kubernetes discovery client unavailable")
+	} else {
+		_, lists, err = discovery.ToDiscoveryInterfaceWithContext(client.DiscoveryClient).ServerGroupsAndResourcesWithContext(ctx)
+	}
+	return idx.WithUnsupportedPolicies(networkpolicy.CollectUnsupportedPolicies(ctx, client.DynamicClient, lists, err, namespace))
+}
+
+func decisionSummary(d networkpolicy.Decision) map[string]any {
+	result := map[string]any{"verdict": d.Verdict.String(), "reason": d.Reason, "matched_policy": d.MatchedPolicy}
+	if d.Uncertainty.Code != "" {
+		result["uncertainty"] = uncertaintySummary(d.Uncertainty)
+	}
+	return result
+}
+
+func uncertaintySummary(u networkpolicy.Uncertainty) map[string]any {
+	return map[string]any{"code": u.Code, "providers": strings.Split(u.Providers, ",")}
+}
 
 // createNetworkReachabilityTools registers analyze_network_reachability, a
 // real reachability query (not a policy-existence check) answering whether
@@ -130,6 +155,7 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 			policies, namespaces, decodeErrs := networkpolicy.FromResources(resources)
 
 			idx, indexErrs := networkpolicy.NewIndex(policies, namespaces)
+			idx = withLiveCNIPolicies(ctx, idx, k8sClient, "")
 			decodeErrs = append(decodeErrs, indexErrs...)
 
 			src := networkpolicy.EndpointFromResource(workloadinterface.NewWorkloadObj(srcPodObj.Object))
@@ -147,16 +173,8 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 
 			result := map[string]any{
 				"verdict": verdict.String(),
-				"egress": map[string]any{
-					"verdict":        egress.Verdict.String(),
-					"reason":         egress.Reason,
-					"matched_policy": egress.MatchedPolicy,
-				},
-				"ingress": map[string]any{
-					"verdict":        ingress.Verdict.String(),
-					"reason":         ingress.Reason,
-					"matched_policy": ingress.MatchedPolicy,
-				},
+				"egress":  decisionSummary(egress),
+				"ingress": decisionSummary(ingress),
 			}
 			if len(decodeErrs) > 0 {
 				msgs := make([]string, len(decodeErrs))
