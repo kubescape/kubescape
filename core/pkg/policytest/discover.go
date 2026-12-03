@@ -21,8 +21,6 @@ type Case struct {
 	Dir  string
 }
 
-const celPolicyFile = "policy.yaml"
-
 // RuleUnderTest is a Rego or CEL rule with the cases under its test/ directory.
 type RuleUnderTest struct {
 	Name  string
@@ -76,7 +74,7 @@ func loadRule(dir string) (RuleUnderTest, bool, error) {
 	}
 	rule := regoRule.Rule
 	if !ok {
-		policyPath := filepath.Join(dir, celPolicyFile)
+		policyPath := filepath.Join(dir, ruledir.CELPolicyFileName)
 		info, err := os.Stat(policyPath)
 		if os.IsNotExist(err) {
 			return RuleUnderTest{}, false, nil

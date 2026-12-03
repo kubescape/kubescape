@@ -146,7 +146,7 @@ func Scaffold(ctx context.Context, dir string, opts ScaffoldOptions) ([]string, 
 
 	// Discovery prefers Rego when both layouts are present. Keep --force
 	// scoped to the selected language so it cannot produce a mixed rule.
-	incompatible := []string{celPolicyFile}
+	incompatible := []string{ruledir.CELPolicyFileName}
 	if language == "cel" {
 		incompatible = []string{ruledir.RegoFileName, ruledir.MetadataFileName}
 	}
@@ -177,7 +177,7 @@ func Scaffold(ctx context.Context, dir string, opts ScaffoldOptions) ([]string, 
 	}
 
 	if language == "cel" {
-		files[filepath.Join(dir, celPolicyFile)] = celSource(name, kind, template, description, remediation)
+		files[filepath.Join(dir, ruledir.CELPolicyFileName)] = celSource(name, kind, template, description, remediation)
 	} else {
 		metadata, err := marshalMetadata(name, kind, description, remediation)
 		if err != nil {
