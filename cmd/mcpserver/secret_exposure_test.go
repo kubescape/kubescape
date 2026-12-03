@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/mark3labs/mcp-go/server"
@@ -2503,5 +2504,47 @@ func TestDetectSecretExposure_WorkloadEnvFromConfigMap_OptionalEnvRefOverride(t 
 	if assert.True(t, ok, "an optional secretKeyRef may not resolve, so the imported DB_PASSWORD may stay") {
 		assert.Contains(t, f.Description, "may override")
 		assert.Contains(t, f.Description, "db-"+"secret")
+	}
+}
+
+func TestMaskSecretUTF8(t *testing.T) {
+	tests := []struct {
+		name string
+		val  string
+		want string
+	}{
+		{
+			name: "short CJK secret under 20 runes but over 20 bytes is fully masked",
+			val:  "秘密パスワード", // 7 runes, 21 bytes
+			want: "******",
+		},
+		{
+			name: "19-rune accented secret over 20 bytes is fully masked",
+			val:  "ééééééééééééééééééé", // 19 runes, 38 bytes
+			want: "******",
+		},
+		{
+			name: "20-rune CJK secret slices on rune boundaries",
+			val:  "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸", // 20 runes, 60 bytes
+			want: "一二三四****庚辛壬癸",
+		},
+		{
+			name: "20-rune mixed ASCII and multi-byte UTF-8 preserves valid UTF-8",
+			val:  "abcé012345678901éxyz", // 20 runes, 22 bytes
+			want: "abcé****éxyz",
+		},
+		{
+			name: "20-char ASCII secret keeps existing masking behavior",
+			val:  "abcdefghijklmnopqrst",
+			want: "abcd****qrst",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := maskSecret(tc.val)
+			assert.True(t, utf8.ValidString(got), "masked output must be valid UTF-8, got %q", got)
+			assert.Equal(t, tc.want, got)
+		})
 	}
 }
