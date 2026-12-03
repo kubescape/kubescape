@@ -2140,3 +2140,13 @@ Kubescape respects the following environment variables:
 - [Troubleshooting](troubleshooting.md)
 - [MCP Server Documentation](mcp-server.md)
 - [Pod Security Standards Predictor](pss-predictor.md)
+
+### Live network policy collection
+
+Live cluster scans include `networkPolicySources` in posture JSON. Each
+Cilium or Calico API group and kind has a collection `state` and an
+`observed` count. A checked source was listed completely. An absent source
+was missing from successful discovery. Forbidden, failed and incomplete
+sources may contain additional policies. Both Calico APIs can expose the
+same policy, so counts are per source. Collection identifies policies
+whose semantics Kubescape cannot evaluate.
