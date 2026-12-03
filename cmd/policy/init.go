@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/jwalton/gchalk"
+	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/pkg/policytest"
 	"github.com/spf13/cobra"
 )
@@ -38,7 +39,22 @@ to 'scan --custom-rules' to use the CEL policy in a scan.`,
 	cmd.Flags().StringVar(&opts.Remediation, "remediation", "", "Remediation text recorded in rule metadata")
 	cmd.Flags().BoolVar(&opts.Force, "force", false, "Overwrite an existing rule directory")
 
+	registerPolicyInitFlagCompletions(cmd)
+
 	return cmd
+}
+
+func registerPolicyInitFlagCompletions(cmd *cobra.Command) {
+	completions := map[string][]string{
+		"language": {"rego", "cel"},
+		"kind":     policytest.SupportedKinds(),
+	}
+
+	for flagName, values := range completions {
+		if err := cmd.RegisterFlagCompletionFunc(flagName, shared.CompleteValues(values)); err != nil {
+			panic(err)
+		}
+	}
 }
 
 func runPolicyInit(cmd *cobra.Command, path string, opts policytest.ScaffoldOptions) error {
