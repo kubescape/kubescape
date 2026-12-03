@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -244,6 +245,14 @@ func parseMultiDoc(data []byte, source string) ([]unstructured.Unstructured, err
 // file is the path the data was read from, recorded as each workload's
 // Source, or empty when the data did not come from a file.
 func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
+	// The documents are split on "---" lines in the raw bytes, which UTF-16
+	// text doesn't contain: without decoding it first, everything after the
+	// first document would be dropped with no error.
+	data, err := textencoding.DecodeBOM(data)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", source, err)
+	}
+
 	var results []LocalWorkload
 
 	input := bytes.NewReader(data)
