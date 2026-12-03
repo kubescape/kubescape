@@ -182,19 +182,30 @@ func TestGetUpdateCmd_JSON_ReleaseWithBuildMetadata(t *testing.T) {
 }
 
 func TestGetUpdateCmd_JSON_NothingToUpdate(t *testing.T) {
-	withVersionCheckHandler(t, &stubVersionCheckHandler{latest: "v3.0.0"})
-	withVersionGlobals(t, "v3.0.0", "")
+	for _, tc := range []struct {
+		name  string
+		build string
+	}{
+		{name: "identical", build: "v3.0.0"},
+		{name: "build metadata", build: "v3.0.0+source"},
+		{name: "without v", build: "3.0.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withVersionCheckHandler(t, &stubVersionCheckHandler{latest: "v3.0.0"})
+			withVersionGlobals(t, tc.build, "")
 
-	cmd := GetUpdateCmd(&stubKubescape{ctx: context.Background()})
-	require.NotNil(t, cmd)
+			cmd := GetUpdateCmd(&stubKubescape{ctx: context.Background()})
+			require.NotNil(t, cmd)
 
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetArgs([]string{"--format", "json"})
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			cmd.SetArgs([]string{"--format", "json"})
 
-	assert.NoError(t, cmd.Execute())
-	assert.Equal(t, "v3.0.0", versioncheck.LatestReleaseVersion)
-	assert.Contains(t, buf.String(), `"message":"Nothing to update: you are running the latest version"`)
+			assert.NoError(t, cmd.Execute())
+			assert.Equal(t, "v3.0.0", versioncheck.LatestReleaseVersion)
+			assert.Contains(t, buf.String(), `"message":"Nothing to update: you are running the latest version"`)
+		})
+	}
 }
 
 func TestUpdateCommandDoesNotHonorSkipUpdateCheckEnv(t *testing.T) {

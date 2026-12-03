@@ -131,10 +131,7 @@ func GetUpdateCmd(ks meta.IKubescape) *cobra.Command {
 // "dev" version of a build from source, any other version that is not semver,
 // or a release candidate.
 func isDevelopmentBuild(buildNumber string) bool {
-	version := buildNumber
-	if version != "" && !strings.HasPrefix(version, "v") {
-		version = "v" + version
-	}
+	version := normalizeVersion(buildNumber)
 	return !semver.IsValid(version) || strings.Contains(semver.Prerelease(version), "rc")
 }
 
@@ -143,5 +140,17 @@ func isDevelopmentBuild(buildNumber string) bool {
 // reached, and the service only names a latest release when it is newer than
 // the running version, so no latest release means this one is up to date.
 func isLatestVersion(buildNumber, latest string) bool {
-	return latest == "" || buildNumber == latest
+	if latest == "" || buildNumber == latest {
+		return true
+	}
+
+	current := semver.Canonical(normalizeVersion(buildNumber))
+	return current != "" && current == semver.Canonical(normalizeVersion(latest))
+}
+
+func normalizeVersion(version string) string {
+	if version != "" && !strings.HasPrefix(version, "v") {
+		return "v" + version
+	}
+	return version
 }
