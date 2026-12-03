@@ -10,8 +10,10 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/armoapi-go/identifiers"
 	v1 "github.com/kubescape/backend/pkg/client/v1"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
@@ -1024,4 +1026,119 @@ func TestPolicyHandler_NilReceiverSafety(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "policy handler is nil")
 	assert.Nil(t, session)
+}
+
+func TestCollectPolicies_NilScanInfo(t *testing.T) {
+	handler := NewRequestScopedPolicyHandler("test-cluster-nil-scaninfo")
+	defer handler.Close()
+
+	getters := &cautils.Getters{
+		PolicyGetter:         &DynamicPolicyGetterMock{},
+		ExceptionsGetter:     &countingSourceGetter{},
+		ControlsInputsGetter: &countingSourceGetter{},
+	}
+
+	var session *cautils.OPASessionObj
+	var err error
+	require.NotPanics(t, func() {
+		session, err = handler.CollectPolicies(
+			context.Background(),
+			[]cautils.PolicyIdentifier{{Identifier: "NSA", Kind: "Framework"}},
+			nil,
+			getters,
+		)
+	})
+	require.NoError(t, err)
+	require.NotNil(t, session)
+	assert.Len(t, session.Policies, 1)
+}
+
+func TestPolicyCache_ClonesExceptionsAndControlInputs(t *testing.T) {
+	t.Setenv(PoliciesCacheTtlEnvVar, "5m")
+
+	handler := NewRequestScopedPolicyHandler("test-cluster-clone")
+	defer handler.Close()
+
+	// Ensure the getter returns a slice with spare capacity, matching append/json.Unmarshal.
+	reason := "initial-reason"
+	exp := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	spareCap := make([]armotypes.PostureExceptionPolicy, 1, 4)
+	spareCap[0] = armotypes.PostureExceptionPolicy{
+		PortalBase: armotypes.PortalBase{
+			Name: "cached-ex",
+			Attributes: map[string]any{
+				"origin": "cached",
+				"nested": map[string]any{"owner": "original"},
+				"tags":   []any{"alpha"},
+			},
+		},
+		Reason:         &reason,
+		ExpirationDate: &exp,
+		Resources: []identifiers.PortalDesignator{{
+			DesignatorType: identifiers.DesignatorAttributes,
+			Attributes:     map[string]string{"namespace": "default"},
+		}},
+	}
+
+	exFile := filepath.Join(t.TempDir(), "exceptions.json")
+	rawEx, err := json.Marshal(spareCap)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(exFile, rawEx, 0o600))
+
+	ctrlFile := filepath.Join(t.TempDir(), "controls-inputs.json")
+	require.NoError(t, os.WriteFile(ctrlFile, []byte(`{"k":["v"]}`), 0o600))
+
+	getters := &cautils.Getters{
+		ExceptionsGetter:     getter.NewLoadPolicy([]string{exFile}),
+		ControlsInputsGetter: getter.NewLoadPolicy([]string{ctrlFile}),
+	}
+
+	// Concurrent callers mutating returned slices/maps (e.g. OPAProcessor.updateResults
+	// appending inline exceptions or tagging audit attributes) must neither race nor
+	// contaminate subsequent scans.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ex, gErr := handler.getExceptions(context.Background(), nil, getters)
+			require.NoError(t, gErr)
+			require.Len(t, ex, 1)
+			assert.Equal(t, "cached-ex", ex[0].Name)
+			assert.Equal(t, "cached", ex[0].Attributes["origin"])
+			assert.Equal(t, "default", ex[0].Resources[0].Attributes["namespace"])
+
+			// Mutate returned slice backing array, nested attributes, and pointer fields.
+			ex[0].Attributes["origin"] = fmt.Sprintf("mutated-%d", idx)
+			ex[0].Attributes["nested"].(map[string]any)["owner"] = "mutated"
+			ex[0].Attributes["tags"].([]any)[0] = "mutated"
+			*ex[0].Reason = "mutated-reason"
+			*ex[0].ExpirationDate = exp.Add(time.Hour)
+			ex[0].Resources[0].Attributes["namespace"] = "mutated"
+			_ = append(ex, armotypes.PostureExceptionPolicy{PortalBase: armotypes.PortalBase{Name: "inline-leak"}})
+
+			inputs, iErr := handler.getControlInputs(context.Background(), nil, getters)
+			require.NoError(t, iErr)
+			assert.Equal(t, []string{"v"}, inputs["k"])
+			inputs["k"][0] = "mutated"
+			inputs["extra"] = []string{"leak"}
+		}(i)
+	}
+	wg.Wait()
+
+	finalEx, err := handler.getExceptions(context.Background(), nil, getters)
+	require.NoError(t, err)
+	require.Len(t, finalEx, 1)
+	assert.Equal(t, "cached", finalEx[0].Attributes["origin"])
+	assert.Equal(t, "original", finalEx[0].Attributes["nested"].(map[string]any)["owner"])
+	assert.Equal(t, "alpha", finalEx[0].Attributes["tags"].([]any)[0])
+	require.NotNil(t, finalEx[0].Reason)
+	assert.Equal(t, reason, *finalEx[0].Reason)
+	require.NotNil(t, finalEx[0].ExpirationDate)
+	assert.True(t, exp.Equal(*finalEx[0].ExpirationDate))
+	assert.Equal(t, "default", finalEx[0].Resources[0].Attributes["namespace"])
+
+	finalInputs, err := handler.getControlInputs(context.Background(), nil, getters)
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]string{"k": {"v"}}, finalInputs)
 }
