@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,11 +13,13 @@ import (
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/kubescape/opa-utils/resources"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
 )
 
@@ -99,6 +102,13 @@ type regoCELControl struct {
 	// brings the corrected policy in and this test starts failing for the
 	// opposite reason. Empty of gaps is the goal.
 	gap bool
+	// cloudProviders sets the cluster's cloud provider for the named cases
+	// (test directory names) on both sides: the Rego rule reads it from the
+	// scan report, the CEL policy from its params, which a binding supplies as
+	// it would on a live cluster. A control such as C-0020 does nothing for an
+	// unknown cloud, so without this its fixtures pass on both engines without
+	// exercising the check.
+	cloudProviders map[string]string
 }
 
 // regoCELParityControls covers the controls that ship as both a Rego rule set
@@ -164,7 +174,17 @@ var regoCELParityControls = []regoCELControl{
 	},
 	{controlID: "C-0016", rules: []string{"rule-allow-privilege-escalation"}},
 	{controlID: "C-0017", rules: []string{"immutable-container-filesystem"}},
-	{controlID: "C-0020", rules: []string{"alert-mount-potential-credentials-paths"}},
+	{
+		controlID: "C-0020",
+		rules:     []string{"alert-mount-potential-credentials-paths"},
+		// deployment_no_cloud_provider_pass stays without one: it is the case
+		// where nothing is checked.
+		cloudProviders: map[string]string{
+			"deployment_eks_failed": "eks",
+			"pod_eks_failed":        "eks",
+			"pod_eks_passed":        "eks",
+		},
+	},
 	{controlID: "C-0038", rules: []string{"host-pid-ipc-privileges"}},
 	{controlID: "C-0041", rules: []string{"host-network-access"}},
 	{
@@ -345,6 +365,8 @@ const parityNotEvaluated parityVerdict = "not evaluated"
 type parityCase struct {
 	name    string
 	objects []map[string]any
+	// cloudProvider is set from the control's cloudProviders.
+	cloudProvider string
 }
 
 func TestRegoCELParity(t *testing.T) {
@@ -358,12 +380,25 @@ func TestRegoCELParity(t *testing.T) {
 
 			evaluated := 0
 			var disagreements []string
+			unusedProviders := maps.Clone(control.cloudProviders)
 
 			for _, testCase := range cases {
+				caseDir := filepath.Base(testCase.name)
+				testCase.cloudProvider = control.cloudProviders[caseDir]
+				delete(unusedProviders, caseDir)
+
 				t.Run(testCase.name, func(t *testing.T) {
 					rego := regoVerdicts(t, control, rules, testCase, settings)
 					cel := celVerdicts(t, control, rules, testCase, settings)
 					evaluated += len(cel)
+
+					// A provider-specific "failed" fixture must fail, or the
+					// provider never reached the check and both sides agree
+					// for the emptiest of reasons.
+					if testCase.cloudProvider != "" && strings.HasSuffix(caseDir, "_failed") {
+						require.True(t, anyFailed(rego), "%s: the Rego rule reports no failure with cloud provider %q", testCase.name, testCase.cloudProvider)
+						require.True(t, anyFailed(cel), "%s: the CEL policy reports no failure with cloud provider %q", testCase.name, testCase.cloudProvider)
+					}
 
 					diff := compareVerdicts(rego, cel)
 					disagreements = append(disagreements, prefixEach(testCase.name, diff)...)
@@ -372,6 +407,8 @@ func TestRegoCELParity(t *testing.T) {
 					}
 				})
 			}
+
+			require.Empty(t, unusedProviders, "%s sets a cloud provider for cases that do not exist", control.controlID)
 
 			if control.divergence != "" {
 				require.NotEmpty(t, control.expect,
@@ -438,6 +475,7 @@ func regoVerdicts(t *testing.T, control regoCELControl, rules []reporthandling.P
 	t.Helper()
 
 	scanner := newParityScanner(t, testCase.objects, settings)
+	setParityCloudProvider(t, scanner, control.controlID, testCase.cloudProvider)
 	asControl := reporthandling.Control{ControlID: control.controlID, Rules: rules}
 
 	verdicts := make(map[string]parityVerdict)
@@ -468,6 +506,7 @@ func celVerdicts(t *testing.T, control regoCELControl, rules []reporthandling.Po
 	}
 
 	scanner := newParityScanner(t, testCase.objects, settings)
+	setParityCloudProvider(t, scanner, control.controlID, testCase.cloudProvider)
 	asControl := reporthandling.Control{ControlID: control.controlID, Rules: []reporthandling.PolicyRule{celRule}}
 
 	// An error here is almost always the bundle: a control the policies do not
@@ -566,6 +605,52 @@ func newParityScanner(t *testing.T, objects []map[string]any, settings map[strin
 	}
 
 	return NewOPAProcessor(sessionObj, &resources.RegoDependenciesData{}, "test", "", "", false, nil)
+}
+
+// setParityCloudProvider gives a scanner the cluster's cloud provider. The Rego
+// side reads it from the scan report (makeRegoDeps). The CEL policy reads it
+// from its params, so the bundled ControlConfiguration is copied with
+// cloudProvider set and bound to the control's policy with a paramRef, the way
+// a live cluster's binding supplies it.
+func setParityCloudProvider(t *testing.T, scanner *OPAProcessor, controlID, provider string) {
+	t.Helper()
+	if provider == "" {
+		return
+	}
+	scanner.Report.ClusterCloudProvider = provider
+
+	vap, err := cel.LoadVAP(controlID)
+	require.NoError(t, err)
+
+	raw, err := os.ReadFile(filepath.Join("cel", "vapdata", "basic-control-configuration.yaml"))
+	require.NoError(t, err)
+	params := make(map[string]any)
+	require.NoError(t, yaml.Unmarshal(raw, &params))
+	settings, ok := params["settings"].(map[string]any)
+	require.True(t, ok, "the bundled control configuration has no settings")
+	settings["cloudProvider"] = provider
+	params["metadata"] = map[string]any{"name": "parity-cloud-provider"}
+
+	scanner.VAPParamObjects = append(scanner.VAPParamObjects, unstructured.Unstructured{Object: params})
+	scanner.VAPBindings = append(scanner.VAPBindings, unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "admissionregistration.k8s.io/v1",
+		"kind":       "ValidatingAdmissionPolicyBinding",
+		"metadata":   map[string]any{"name": "parity-cloud-provider"},
+		"spec": map[string]any{
+			"policyName":        vap.PolicyName,
+			"paramRef":          map[string]any{"name": "parity-cloud-provider", "parameterNotFoundAction": "Deny"},
+			"validationActions": []any{"Deny"},
+		},
+	}})
+}
+
+func anyFailed(verdicts map[string]parityVerdict) bool {
+	for _, verdict := range verdicts {
+		if verdict == parityVerdict(apis.StatusFailed) {
+			return true
+		}
+	}
+	return false
 }
 
 // resourceGroupKey spells the collection key a fixture would have been collected
