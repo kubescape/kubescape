@@ -52,9 +52,51 @@ func (t *recordingTransformer) Transform(prefix, value string) (string, error) {
 	return transformed, nil
 }
 
-// replaceKnownIdentities replaces complete identity tokens only. This avoids
-// corrupting unrelated diagnostic words when a resource has a short name.
+// replaceKnownIdentities rewrites complete identity tokens in plaintext
+// diagnostic portions while preserving encrypted envelopes byte-for-byte.
+// This avoids corrupting unrelated diagnostic words or Base64 ciphertext.
 func (t *recordingTransformer) replaceKnownIdentities(value string) string {
+	const envelopePrefix = "ENC[AES256_GCM,"
+	const envelopeSuffix = "]"
+
+	var result strings.Builder
+	remainder := value
+
+	for {
+		start := strings.Index(remainder, envelopePrefix)
+		if start < 0 {
+			result.WriteString(t.replaceKnownIdentitiesInPlaintext(remainder))
+			break
+		}
+
+		// Only run identity matching on the plaintext before this envelope.
+		result.WriteString(
+			t.replaceKnownIdentitiesInPlaintext(remainder[:start]),
+		)
+
+		// Preserve the encrypted envelope exactly as it was produced.
+		remainder = remainder[start:]
+		payloadStart := len(envelopePrefix)
+		endOffset := strings.Index(
+			remainder[payloadStart:],
+			envelopeSuffix,
+		)
+		if endOffset < 0 {
+			// A malformed or incomplete envelope is not safe to rewrite.
+			// Preserve the remainder rather than risk changing ciphertext.
+			result.WriteString(remainder)
+			break
+		}
+
+		end := payloadStart + endOffset + len(envelopeSuffix)
+		result.WriteString(remainder[:end])
+		remainder = remainder[end:]
+	}
+
+	return result.String()
+}
+
+func (t *recordingTransformer) replaceKnownIdentitiesInPlaintext(value string) string {
 	if value == "" {
 		return value
 	}
