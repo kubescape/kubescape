@@ -263,6 +263,8 @@ func TestRedactArg_ClientEdgeCases(t *testing.T) {
 		{"mysql -h curl -p" + fake + " app", "mysql -h curl -pXXXXXX app"},
 		// An attached password ending in "pass" is not a flag that takes the next word.
 		{"mysql -pdb-pass app", "mysql -pXXXXXX app"},
+		{"sudo mysql -pdb-pass app", "sudo mysql -pXXXXXX app"},
+		{"env mysql -pdb-pass app", "env mysql -pXXXXXX app"},
 		// Values that start with '-' are still the value of -u and -a.
 		{"curl -u -alice:" + fake + " http://x", "curl -u -alice:XXXXXX http://x"},
 		{"redis-cli -a -" + fake + " ping", "redis-cli -a XXXXXX ping"},
@@ -281,6 +283,33 @@ func TestRedactArg_ClientEdgeCases(t *testing.T) {
 		{"sudo -u curl -E mysql -p" + fake + " app", "sudo -u curl -E mysql -pXXXXXX app"},
 		{"sudo -u curl -H mysql -p" + fake + " app", "sudo -u curl -H mysql -pXXXXXX app"},
 		{"kubectl exec pod -c curl -- mysql -p" + fake + " app", "kubectl exec pod -c curl -- mysql -pXXXXXX app"},
+		{"env -u curl -i mysql -p" + fake + " app", "env -u curl -i mysql -pXXXXXX app"},
+		{"sudo -g curl -E mysql -p" + fake + " app", "sudo -g curl -E mysql -pXXXXXX app"},
+		{"sudo -g mysql -E curl -u admin:" + fake + " http://x", "sudo -g mysql -E curl -u admin:XXXXXX http://x"},
+		{"sudo -g mysql -E redis-cli -a " + fake + " ping", "sudo -g mysql -E redis-cli -a XXXXXX ping"},
+		{"env -i mysql -h curl -p" + fake + " app", "env -i mysql -h curl -pXXXXXX app"},
+		{"sudo -g mysql app -password " + fake, "sudo -g mysql app -pXXXXXX XXXXXX"},
+		// A wrapper name that is only an argument doesn't make mysql the command.
+		{"app sudo mysql -password " + fake, "app sudo mysql -pXXXXXX XXXXXX"},
+		// A -u value without a password is still redacted like any argument.
+		{"sudo -u curl app -u 'run --password " + fake + "'", "sudo -u curl app -u 'run --password XXXXXX'"},
+		{"curl -u 'run --password " + fake + ":x' http://x", "curl -u 'run --password XXXXXX:XXXXXX' http://x"},
+		{"mysql -u root curl -p" + fake, "mysql -u root curl -pXXXXXX"},
+		{"sudo -u curl app -u --password=" + fake, "sudo -u curl app -u --password=XXXXXX"},
+		{"sudo -u curl app -upstream-password=" + fake, "sudo -u curl app -upstream-password=XXXXXX"},
+		{"curl -u foo=bar:" + fake + " http://x", "curl -u foo=bar:XXXXXX http://x"},
+		{"sh -c 'MYSQL_HOST=h mysql -pdb-pass app'", "sh -c 'MYSQL_HOST=h mysql -pXXXXXX app'"},
+		{"sh -c 'MYSQL_CLIENT=/usr/bin/mysql app -password " + fake + "'", "sh -c 'MYSQL_CLIENT=/usr/bin/mysql app -password XXXXXX'"},
+		{"mysql app; sudo -g mysql app -password " + fake, "mysql app; sudo -g mysql app -pXXXXXX XXXXXX"},
+		{"curl http://x; ls -ualice:b", "curl http://x; ls -ualice:b"},
+		// A flag that ends its command has no value, so the next command stays.
+		{"echo redis-cli -a; echo ready", "echo redis-cli -a; echo ready"},
+		{"redis-cli -a; echo ready", "redis-cli -a; echo ready"},
+		{"mysql -u root --password && ./migrate", "mysql -u root --password && ./migrate"},
+		{"./run --token | tee out.log", "./run --token | tee out.log"},
+		{"./run --password\necho ready", "./run --password\necho ready"},
+		{"./run --password " + fake + "; echo ready", "./run --password XXXXXX; echo ready"},
+		{"curl -d $( sudo mysql -p" + fake + " app ) http://x", "curl -d $( sudo mysql -pXXXXXX app ) http://x"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.in, func(t *testing.T) {
@@ -295,12 +324,29 @@ func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
 	}{
 		{[]string{"mysql", "-h", "curl", "-p" + fake, "app"}, []string{"mysql", "-h", "curl", "-pXXXXXX", "app"}},
 		{[]string{"mysql", "-pdb-pass", "app"}, []string{"mysql", "-pXXXXXX", "app"}},
+		{[]string{"sudo", "mysql", "-pdb-pass", "app"}, []string{"sudo", "mysql", "-pXXXXXX", "app"}},
 		{[]string{"curl", "-u", "-alice:" + fake, "http://x"}, []string{"curl", "-u", "-alice:XXXXXX", "http://x"}},
 		{[]string{"redis-cli", "-a", "-" + fake, "ping"}, []string{"redis-cli", "-a", "XXXXXX", "ping"}},
 		{[]string{"sudo", "-u", "mysql", "curl", "-u", "admin:" + fake, "http://x"}, []string{"sudo", "-u", "mysql", "curl", "-u", "admin:XXXXXX", "http://x"}},
 		{[]string{"sudo", "-u", "curl", "mysql", "-p" + fake, "app"}, []string{"sudo", "-u", "curl", "mysql", "-pXXXXXX", "app"}},
 		{[]string{"sudo", "-u", "curl", "-E", "mysql", "-p" + fake, "app"}, []string{"sudo", "-u", "curl", "-E", "mysql", "-pXXXXXX", "app"}},
 		{[]string{"sudo", "-u", "curl", "-H", "mysql", "-p" + fake, "app"}, []string{"sudo", "-u", "curl", "-H", "mysql", "-pXXXXXX", "app"}},
+		{[]string{"env", "-u", "curl", "-i", "mysql", "-p" + fake, "app"}, []string{"env", "-u", "curl", "-i", "mysql", "-pXXXXXX", "app"}},
+		{[]string{"sudo", "-g", "curl", "-E", "mysql", "-p" + fake, "app"}, []string{"sudo", "-g", "curl", "-E", "mysql", "-pXXXXXX", "app"}},
+		{[]string{"sudo", "-g", "mysql", "-E", "curl", "-u", "admin:" + fake, "http://x"}, []string{"sudo", "-g", "mysql", "-E", "curl", "-u", "admin:XXXXXX", "http://x"}},
+		{[]string{"sudo", "-g", "mysql", "-E", "redis-cli", "-a", fake, "ping"}, []string{"sudo", "-g", "mysql", "-E", "redis-cli", "-a", "XXXXXX", "ping"}},
+		{[]string{"env", "-i", "mysql", "-h", "curl", "-p" + fake, "app"}, []string{"env", "-i", "mysql", "-h", "curl", "-pXXXXXX", "app"}},
+		{[]string{"sudo", "-g", "mysql", "app", "-password", fake}, []string{"sudo", "-g", "mysql", "app", "-pXXXXXX", "XXXXXX"}},
+		{[]string{"app", "sudo", "mysql", "-password", fake}, []string{"app", "sudo", "mysql", "-pXXXXXX", "XXXXXX"}},
+		{[]string{"sudo", "-u", "curl", "app", "-u", "run --password " + fake}, []string{"sudo", "-u", "curl", "app", "-u", "run --password XXXXXX"}},
+		{[]string{"sudo", "-u", "curl", "app", "-u", "--password=" + fake}, []string{"sudo", "-u", "curl", "app", "-u", "--password=XXXXXX"}},
+		{[]string{"sudo", "-u", "curl", "app", "-upstream-password=" + fake}, []string{"sudo", "-u", "curl", "app", "-upstream-password=XXXXXX"}},
+		{[]string{"MYSQL_CLIENT=/usr/bin/mysql", "app", "-password", fake}, []string{"MYSQL_CLIENT=/usr/bin/mysql", "app", "-password", "XXXXXX"}},
+		{[]string{"curl", "-u", "endpoint=http://user:" + fake + "@host:outer", "http://x"}, []string{"curl", "-u", "endpoint=http:XXXXXX", "http://x"}},
+		// The password is split off before the user part is read as an assignment.
+		{[]string{"curl", "-u", "user=mysql -pignored: " + fake, "http://x"}, []string{"curl", "-u", "user=mysql -pXXXXXX:XXXXXX", "http://x"}},
+		{[]string{"curl", "--user=user=mysql -pignored: " + fake, "http://x"}, []string{"curl", "--user=user=mysql -pXXXXXX:XXXXXX", "http://x"}},
+		{[]string{"curl", "-uuser=mysql -pignored: " + fake, "http://x"}, []string{"curl", "-uuser=mysql -pXXXXXX:XXXXXX", "http://x"}},
 	}
 	for _, tc := range tests {
 		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
