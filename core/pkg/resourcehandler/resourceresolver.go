@@ -216,7 +216,7 @@ func newDiscoveryResourceResolverWithKinds(client discovery.DiscoveryInterface) 
 	return resolverFromDiscovery(lists, err)
 }
 
-var errNoDiscoveryClient = errors.New("Kubernetes discovery client unavailable")
+var errNoDiscoveryClient = errors.New("kubernetes discovery client unavailable")
 
 func discoverResources(client discovery.DiscoveryInterface) ([]*metav1.APIResourceList, error) {
 	if client == nil {
