@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -268,17 +269,16 @@ func TestFleetParallelKeepsReportsOnlyForFleetReport(t *testing.T) {
 	}
 }
 
-func TestReadChildCluster_OversizedFileRejected(t *testing.T) {
-	t.Setenv(cautils.MaxFileSizeEnvVar, "50")
-	dir := t.TempDir()
-	path := filepath.Join(dir, "child.json")
-	require.NoError(t, os.WriteFile(path, []byte(`{"clusters":[{"context":"alpha"}]}`), 0o600))
-	require.Greater(t, int64(len(`{"clusters":[{"context":"alpha"}]}`)), int64(30))
-
+// TestReadChildCluster_ReadsAResultOverTheFileSizeLimit pins that a large cluster's result is not cut off by the file size limit.
+func TestReadChildCluster_ReadsAResultOverTheFileSizeLimit(t *testing.T) {
 	t.Setenv(cautils.MaxFileSizeEnvVar, "10")
-	_, err := readChildCluster(path, "alpha")
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, ErrFleetFileTooLarge), "expected ErrFleetFileTooLarge, got %v", err)
+	path := filepath.Join(t.TempDir(), "child.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"clusters":[{"context":"alpha","status":"error"},{"context":"beta","status":"scanned"}]}`), 0o600))
+
+	cluster, err := readChildCluster(path, "beta")
+	require.NoError(t, err)
+	assert.Equal(t, "beta", cluster.Context)
+	assert.Equal(t, fleet.ClusterScanned, cluster.Status)
 }
 
 func TestReadChildCluster_DirectoryRejected(t *testing.T) {
@@ -308,8 +308,8 @@ func TestRunFleetChild_ReportAndLogDiagnostics(t *testing.T) {
 		wantDetail string
 	}{
 		{
-			name: "successful child with an oversized report", report: strings.Repeat(" ", limit+1),
-			logTail: logTail, wantErr: ErrFleetFileTooLarge,
+			name: "successful child with an empty report", report: strings.Repeat(" ", limit+1),
+			logTail: logTail, wantErr: io.EOF,
 			wantDetail: "retry started | retry failed | check credentials",
 		},
 		{

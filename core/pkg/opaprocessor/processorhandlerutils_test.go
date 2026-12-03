@@ -10,6 +10,8 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/opa-utils/exceptions"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
+	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
@@ -1515,59 +1517,10 @@ func TestGatherInlineExceptions(t *testing.T) {
 	assert.Equal(t, "C-0001", got[0].PosturePolicies[0].ControlID)
 }
 
-// Regression for issue-3368: a scope-less exception (no Resources) is documented
-// and implemented as "applies everywhere" for manual controls (see
-// matchingControlExceptions above and #1994), but the vendored opa-utils
-// exceptions.Processor.GetResourceExceptions iterates ruleException.Resources per
-// candidate, so an empty Resources list is zero iterations and therefore never a
-// match for resource-backed findings. resourceScopedExceptions closes that gap by
-// giving each scope-less exception a resource-specific designator right before it
-// reaches that matching code.
-func TestResourceScopedExceptions(t *testing.T) {
-	scoped := armotypes.PostureExceptionPolicy{
-		PortalBase: armotypes.PortalBase{Name: "already-scoped"},
-		Resources: []identifiers.PortalDesignator{
-			{DesignatorType: identifiers.DesignatorAttributes, Attributes: map[string]string{"namespace": "default"}},
-		},
-	}
-	scopeLess := armotypes.PostureExceptionPolicy{
-		PortalBase: armotypes.PortalBase{Name: "scope-less"},
-	}
-
-	t.Run("nil input returned as is", func(t *testing.T) {
-		got := resourceScopedExceptions(nil, "res-1")
-		assert.Nil(t, got)
-	})
-
-	t.Run("all exceptions already scoped are returned unchanged", func(t *testing.T) {
-		in := []armotypes.PostureExceptionPolicy{scoped}
-		got := resourceScopedExceptions(in, "res-1")
-		assert.Equal(t, in, got)
-	})
-
-	t.Run("scope-less exception gets a resourceID designator", func(t *testing.T) {
-		got := resourceScopedExceptions([]armotypes.PostureExceptionPolicy{scopeLess}, "res-1")
-		require.Len(t, got, 1)
-		require.Len(t, got[0].Resources, 1)
-		assert.Equal(t, identifiers.DesignatorAttributes, got[0].Resources[0].DesignatorType)
-		assert.Equal(t, "res-1", got[0].Resources[0].Attributes[identifiers.AttributeResourceID])
-		// the original slice element must not be mutated
-		assert.Empty(t, scopeLess.Resources)
-	})
-
-	t.Run("mixed scoped and scope-less: only the scope-less one is touched", func(t *testing.T) {
-		got := resourceScopedExceptions([]armotypes.PostureExceptionPolicy{scoped, scopeLess}, "res-2")
-		require.Len(t, got, 2)
-		assert.Equal(t, scoped, got[0])
-		require.Len(t, got[1].Resources, 1)
-		assert.Equal(t, "res-2", got[1].Resources[0].Attributes[identifiers.AttributeResourceID])
-	})
-}
-
-// End-to-end regression for issue-3368: runs the real updateResults path against a
-// resource-backed failing control with a scope-less exception targeting it, and
-// checks that the exception actually suppresses the finding - not just that
-// resourceScopedExceptions produces the right shape in isolation.
+// End-to-end regression for issue-3368: runs the real updateResults path against
+// resource-backed failing controls with scope-less exceptions targeting them,
+// including resource IDs with regex metacharacters and RegoResponseVectorObjects
+// with ObjectSelector.
 func TestUpdateResults_ScopeLessExceptionSuppressesResourceBackedFinding(t *testing.T) {
 	resource := workloadinterface.NewWorkloadObj(map[string]any{
 		"apiVersion": "apps/v1",
@@ -1646,6 +1599,128 @@ func TestUpdateResults_ScopeLessExceptionSuppressesResourceBackedFinding(t *test
 		require.Len(t, result.AssociatedControls, 1)
 		assert.True(t, result.AssociatedControls[0].GetStatus(nil).IsFailed(),
 			"an exception for an unrelated control must not suppress this finding")
+	})
+
+	t.Run("scope-less exception suppresses resource whose ID contains regex metacharacters", func(t *testing.T) {
+		localRes := localworkload.NewLocalWorkload(map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "User",
+			"metadata": map[string]any{
+				"name": "alice+dev@example.com",
+			},
+			"sourcePath": "/repo/app(v1)/[prod]/user.yaml",
+		})
+		resID := localRes.GetID()
+
+		session := cautils.NewOPASessionObjMock()
+		session.AllResources[resID] = localRes
+		session.ResourcesResult[resID] = resourcesresults.Result{
+			ResourceID: resID,
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				{
+					ControlID: "C-0001",
+					Name:      "control-1",
+					Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+					ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+						{Name: "rule-a", Status: apis.StatusFailed},
+					},
+				},
+			},
+		}
+		session.Exceptions = []armotypes.PostureExceptionPolicy{{
+			PortalBase: armotypes.PortalBase{Name: "scope-less-local"},
+			PosturePolicies: []armotypes.PosturePolicy{
+				{ControlID: "C-0001"},
+			},
+		}}
+		session.AllPolicies = &cautils.Policies{
+			Controls: map[string]reporthandling.Control{
+				"C-0001": {ControlID: "C-0001"},
+			},
+		}
+		session.Report.SummaryDetails.Controls = reportsummary.ControlSummaries{
+			"C-0001": {ControlID: "C-0001"},
+		}
+
+		opap := &OPAProcessor{OPASessionObj: session}
+		opap.updateResults(context.Background())
+
+		result := opap.ResourcesResult[resID]
+		require.Len(t, result.AssociatedControls, 1)
+		ctrl := result.AssociatedControls[0]
+		assert.True(t, ctrl.GetStatus(nil).IsPassed(),
+			"a scope-less exception must suppress a LocalWorkload even when its ID contains regex metacharacters")
+		assert.Equal(t, apis.SubStatusException, ctrl.GetStatus(nil).GetSubStatus())
+	})
+
+	t.Run("scope-less exception with ObjectSelector applies to RegoResponseVectorObject related workloads", func(t *testing.T) {
+		vector := objectsenvelopes.NewRegoResponseVectorObject(map[string]any{
+			"apiVersion": "result.vulnscan.com/v1",
+			"kind":       "Pod",
+			"name":       "web-pod",
+			"namespace":  "default",
+			"relatedObjects": []any{
+				map[string]any{
+					"apiVersion": "v1",
+					"kind":       "Pod",
+					"metadata": map[string]any{
+						"name":      "web-pod",
+						"namespace": "default",
+						"labels":    map[string]any{"env": "prod"},
+					},
+				},
+			},
+		})
+		resID := vector.GetID()
+
+		newVectorSession := func(selectorLabel string) *cautils.OPASessionObj {
+			session := cautils.NewOPASessionObjMock()
+			session.AllResources[resID] = vector
+			session.ResourcesResult[resID] = resourcesresults.Result{
+				ResourceID: resID,
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					{
+						ControlID: "C-0001",
+						Name:      "control-1",
+						Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+						ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+							{Name: "rule-a", Status: apis.StatusFailed},
+						},
+					},
+				},
+			}
+			session.Exceptions = []armotypes.PostureExceptionPolicy{{
+				PortalBase: armotypes.PortalBase{Name: "scope-less-selector"},
+				PosturePolicies: []armotypes.PosturePolicy{
+					{ControlID: "C-0001"},
+				},
+				ObjectSelector: &armotypes.LabelSelector{
+					MatchLabels: map[string]string{"env": selectorLabel},
+				},
+			}}
+			session.AllPolicies = &cautils.Policies{
+				Controls: map[string]reporthandling.Control{
+					"C-0001": {ControlID: "C-0001"},
+				},
+			}
+			session.Report.SummaryDetails.Controls = reportsummary.ControlSummaries{
+				"C-0001": {ControlID: "C-0001"},
+			}
+			return session
+		}
+
+		opapMatch := &OPAProcessor{OPASessionObj: newVectorSession("prod")}
+		opapMatch.updateResults(context.Background())
+		ctrlMatch := opapMatch.ResourcesResult[resID].AssociatedControls[0]
+		assert.True(t, ctrlMatch.GetStatus(nil).IsPassed(),
+			"a scope-less exception whose ObjectSelector matches a related workload must suppress the RegoResponseVector finding")
+		assert.Equal(t, apis.SubStatusException, ctrlMatch.GetStatus(nil).GetSubStatus())
+
+		opapMiss := &OPAProcessor{OPASessionObj: newVectorSession("staging")}
+		opapMiss.updateResults(context.Background())
+		ctrlMiss := opapMiss.ResourcesResult[resID].AssociatedControls[0]
+		assert.True(t, ctrlMiss.GetStatus(nil).IsFailed(),
+			"a scope-less exception whose ObjectSelector does not match any related workload must not suppress the finding")
 	})
 }
 

@@ -1091,6 +1091,15 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 			})
 		}
 
+		// A selected control can have no fix of its own and be remediated only
+		// by another control's fix path (C-0057, see below). Pull in just those
+		// edits, so --include-controls matches what a full run does for it.
+		uncovered := make([]*resourcesresults.ResourceAssociatedControl, 0, len(tentativeUnfixed))
+		for _, pu := range tentativeUnfixed {
+			uncovered = append(uncovered, pu.ac)
+		}
+		h.addCoveringFixes(&rfi, src.documentIndex, result.AssociatedControls, uncovered)
+
 		dropShadowedPlaceholders(rfi.YamlExpressions)
 
 		// Reconcile tentative-unfixed entries against the final set of planned
@@ -1162,6 +1171,38 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 	}
 
 	return h.dropWrappedResources(ctx, resourcesToFix, resourcesPerFile)
+}
+
+// addCoveringFixes adds to rfi the fix paths of controls the selection left out
+// when one of them writes exactly a field that a selected, still unfixed control
+// failed on. The bundled C-0057 rule only has a delete path for the privileged
+// field, and the edit a full run credits to it is the `privileged = false` fix
+// path of C-0016. Selecting C-0057 alone dropped C-0016 before planning, so the
+// control was reported as having no auto-fix.
+//
+// Only the matching edit is taken, not the unselected control's other fixes, and
+// a control named in --skip-controls is never used: skip always wins.
+func (h *FixHandler) addCoveringFixes(rfi *ResourceFixInfo, documentIndex int, controls []resourcesresults.ResourceAssociatedControl, uncovered []*resourcesresults.ResourceAssociatedControl) {
+	if len(uncovered) == 0 {
+		return
+	}
+	for i := range controls {
+		other := &controls[i]
+		if !cautils.ControlStatus(&h.reportObj.SummaryDetails, other).IsFailed() ||
+			h.controls.selects(other.GetID()) || h.controls.skipped(other.GetID()) {
+			continue
+		}
+		candidate := ResourceFixInfo{YamlExpressions: make(map[string]armotypes.FixPath)}
+		candidate.addYamlExpressionsFromResourceAssociatedControl(documentIndex, h.failingRules(other), h.fixInfo.SkipUserValues)
+		for expr, fp := range candidate.YamlExpressions {
+			for _, ac := range uncovered {
+				if plannedFixWritesFailedPath(plannedFix{Path: fp.Path, Value: fp.Value}, h.failingRules(ac)) {
+					rfi.YamlExpressions[expr] = fp
+					break
+				}
+			}
+		}
+	}
 }
 
 // dropWrappedResources removes resources whose fix paths would not resolve
@@ -2222,33 +2263,67 @@ func controlIsCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociatedContr
 		if !rule.GetStatus(nil).IsFailed() {
 			continue
 		}
+		ruleHasLocation := false
 		for _, p := range rule.Paths {
 			loc, raw := actionableLocation(p)
 			if loc == "" {
 				continue
 			}
 			sawActionablePath = true
-			expected, hasExpected := expectedValueSuffix(raw)
+			ruleHasLocation = true
 			covered := false
 			for _, planned := range plannedPaths {
-				if !yamlPathCovers(planned.Path, loc) {
-					continue
+				if plannedFixCoversPath(planned, loc, raw) {
+					covered = true
+					break
 				}
-				if planned.Path == loc && hasExpected && !yamlValuesEqual(planned.Value, expected) {
-					// Same field, but this planned fix writes a value the
-					// failed check did not expect: overlap alone does not
-					// prove the check would now pass.
-					continue
-				}
-				covered = true
-				break
 			}
 			if !covered {
 				return false
 			}
 		}
+		// A failed rule with nothing to match against still fails after the
+		// planned edits, so it keeps the control out of promotion.
+		if !ruleHasLocation {
+			return false
+		}
 	}
 	return sawActionablePath
+}
+
+// plannedFixCoversPath reports whether a planned edit satisfies the failed
+// location loc (raw is the same entry before its "=<expected>" suffix was
+// stripped): the edit is at loc or above it, and an edit at loc itself writes
+// the value the failed check expected, when it recorded one. Same field with a
+// different value is overlap, not proof that the check would now pass.
+func plannedFixCoversPath(planned plannedFix, loc, raw string) bool {
+	if !yamlPathCovers(planned.Path, loc) {
+		return false
+	}
+	expected, hasExpected := expectedValueSuffix(raw)
+	if planned.Path == loc && hasExpected && !yamlValuesEqual(planned.Value, expected) {
+		return false
+	}
+	return true
+}
+
+// plannedFixWritesFailedPath reports whether the planned edit writes exactly one
+// of the fields the control's failed rules point at, with the value the check
+// expected. An edit above the field is not enough here: it would also rewrite
+// everything else under it, which a control the user did not select must not do.
+func plannedFixWritesFailedPath(planned plannedFix, ac *resourcesresults.ResourceAssociatedControl) bool {
+	for _, rule := range ac.ResourceAssociatedRules {
+		if !rule.GetStatus(nil).IsFailed() {
+			continue
+		}
+		for _, p := range rule.Paths {
+			loc, raw := actionableLocation(p)
+			if loc != "" && planned.Path == loc && plannedFixCoversPath(planned, loc, raw) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // addYamlExpressionsFromResourceAssociatedControl appends one yaml expression

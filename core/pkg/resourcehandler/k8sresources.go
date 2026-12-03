@@ -25,6 +25,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/metrics"
 	"github.com/kubescape/kubescape/v4/core/pkg/hostsensorutils"
+	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler/partitionstore"
 	"github.com/kubescape/kubescape/v4/core/pkg/vapreconcile"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
@@ -157,7 +158,7 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	}
 
 	globalFieldSelectors := getFieldSelectorFromScanInfo(scanInfo)
-	resolver, discoveryFailures, discoveredResources := newDiscoveryResourceResolverWithKinds(k8sHandler.k8s.DiscoveryClient)
+	resolver, discoveryFailures, discoveredResources := k8sHandler.discoverScanResources(ctx, sessionObj, scanInfo)
 	sessionObj.PartialGVRFailures = append(sessionObj.PartialGVRFailures, discoveryFailures...)
 
 	if scanInfo.IsDeletedScanObject {
@@ -283,7 +284,8 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 		}
 	}
 
-	if err := k8sHandler.collectRbacResources(allResources); err != nil {
+	sessionObj.KindFilterContext, err = k8sHandler.collectRbacResources(allResources, scanInfo, sessionObj.KindFilterContext)
+	if err != nil {
 		logger.L().Ctx(ctx).Warning("failed to collect rbac resources", helpers.Error(err))
 	}
 	cloudResources := cautils.MapCloudResources(ksResourceMap)
@@ -309,6 +311,14 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	}
 
 	return k8sResourcesMap, allResources, ksResourceMap, excludedRulesMap, nil
+}
+
+func (k8sHandler *K8sResourceHandler) discoverScanResources(ctx context.Context, session *cautils.OPASessionObj, info *cautils.ScanInfo) (resourceResolver, []cautils.PartialGVRPull, []discoveredAPIResource) {
+	lists, err := discoverResources(k8sHandler.k8s.DiscoveryClient)
+	if info.GetScanningContext() == cautils.ContextCluster {
+		session.UnsupportedPolicies = networkpolicy.CollectUnsupportedPolicies(ctx, k8sHandler.k8s.DynamicClient, lists, err, "")
+	}
+	return resolverFromDiscovery(lists, err)
 }
 
 // collectVAPResources records the cluster's admission enforcement state on the
@@ -421,7 +431,7 @@ func (k8sHandler *K8sResourceHandler) StreamResourcesBatches(ctx context.Context
 
 	// Setup phase: collect metadata and queryable resources
 	globalFieldSelectors := getFieldSelectorFromScanInfo(scanInfo)
-	resolver, discoveryFailures, discoveredResources := newDiscoveryResourceResolverWithKinds(k8sHandler.k8s.DiscoveryClient)
+	resolver, discoveryFailures, discoveredResources := k8sHandler.discoverScanResources(ctx, sessionObj, scanInfo)
 	sessionObj.PartialGVRFailures = append(sessionObj.PartialGVRFailures, discoveryFailures...)
 
 	var setupErr error
@@ -735,9 +745,11 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		}
 	}
 
-	if err := k8sHandler.collectRbacResources(allResources); err != nil {
+	residentContext, err = k8sHandler.collectRbacResources(allResources, scanInfo, residentContext)
+	if err != nil {
 		logger.L().Ctx(ctx).Warning("failed to collect rbac resources", helpers.Error(err))
 	}
+	resident.KindFilterContext = residentContext
 
 	cloudResources := cautils.MapCloudResources(ksResourceMap)
 
@@ -1678,21 +1690,36 @@ func appendPartialPullsToSession(ctx context.Context, sessionObj *cautils.OPASes
 	}
 }
 
-func (k8sHandler *K8sResourceHandler) collectRbacResources(allResources map[string]workloadinterface.IMetadata) error {
+// collectRbacResources adds the cluster's RBAC objects to allResources. It runs
+// after applyKindFilter, so the objects whose kind the filter rejects are added
+// to kindFilterContext, which is returned: controls can still read them, but
+// they are not counted or reported.
+func (k8sHandler *K8sResourceHandler) collectRbacResources(allResources map[string]workloadinterface.IMetadata, scanInfo *cautils.ScanInfo, kindFilterContext map[string]struct{}) (map[string]struct{}, error) {
 	if k8sHandler.rbacObjectsAPI == nil {
-		return nil
+		return kindFilterContext, nil
 	}
 
 	logger.L().Start("Collecting RBAC resources...")
 	allRbacResources, err := k8sHandler.rbacObjectsAPI.ListAllResources()
 	if err != nil {
-		return err
+		return kindFilterContext, err
 	}
 	maps.Copy(allResources, allRbacResources)
 
+	filters := newKindFilters(scanInfo)
+	for id, resource := range allRbacResources {
+		if filters.allows(resource.GetKind()) {
+			continue
+		}
+		if kindFilterContext == nil {
+			kindFilterContext = make(map[string]struct{})
+		}
+		kindFilterContext[id] = struct{}{}
+	}
+
 	logger.L().StopSuccess("Collected RBAC resources")
 
-	return nil
+	return kindFilterContext, nil
 }
 
 // countNamespaces returns the number of namespaces that can contribute a

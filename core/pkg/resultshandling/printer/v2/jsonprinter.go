@@ -208,6 +208,21 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 	if header.ScanCoverage != nil {
 		s.field(&first, "scanCoverage", header.ScanCoverage)
 	}
+	if sources := opaSessionObj.UnsupportedPolicies.Sources; len(sources) > 0 {
+		type sourceCoverage struct {
+			State    string `json:"state"`
+			Observed int    `json:"observed"`
+		}
+		counts := make(map[string]int)
+		for _, p := range opaSessionObj.UnsupportedPolicies.Policies {
+			counts[p.Source.String()]++
+		}
+		states := make(map[string]sourceCoverage, len(sources))
+		for _, status := range sources {
+			states[status.Source.String()] = sourceCoverage{State: status.State.String(), Observed: counts[status.Source.String()]}
+		}
+		s.field(&first, "networkPolicySources", states)
+	}
 	if opaSessionObj.ExceptionAudit != nil {
 		s.field(&first, "exceptionAudit", opaSessionObj.ExceptionAudit)
 	}

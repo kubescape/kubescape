@@ -15,9 +15,26 @@ import (
 )
 
 type ociExportTarget struct {
-	volumeSerial uint32
-	fileIndexHi  uint32
-	fileIndexLo  uint32
+	volumeSerial uint64
+	fileID       [16]byte
+}
+
+type winOCIFileIDInfo struct {
+	VolumeSerialNumber uint64
+	FileID             [16]byte
+}
+
+// queryOCIExportFileID reads the 128-bit file ID. The 64-bit file index is not
+// guaranteed to be unique on ReFS. It is a variable so tests can replace it.
+var queryOCIExportFileID = func(h windows.Handle) (winOCIFileIDInfo, error) {
+	var info winOCIFileIDInfo
+	err := windows.GetFileInformationByHandleEx(
+		h,
+		windows.FileIdInfo,
+		(*byte)(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	)
+	return info, err
 }
 
 // windowsLongPath converts unprefixed paths approaching MAX_PATH to extended-length
@@ -57,10 +74,13 @@ func readHandleIdentityAndValidate(h windows.Handle, path string) (ociExportTarg
 	if fileType != windows.FILE_TYPE_DISK {
 		return ociExportTarget{}, fmt.Errorf("refusing to write OCI archive to non-regular file %q", path)
 	}
+	fileIDInfo, err := queryOCIExportFileID(h)
+	if err != nil {
+		return ociExportTarget{}, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
 	return ociExportTarget{
-		volumeSerial: fi.VolumeSerialNumber,
-		fileIndexHi:  fi.FileIndexHigh,
-		fileIndexLo:  fi.FileIndexLow,
+		volumeSerial: fileIDInfo.VolumeSerialNumber,
+		fileID:       fileIDInfo.FileID,
 	}, nil
 }
 

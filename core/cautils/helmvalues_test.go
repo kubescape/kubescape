@@ -1,7 +1,9 @@
 package cautils
 
 import (
+	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -451,6 +453,233 @@ func TestHelmValueOptions_MergeValues_RedactsURLCredentialsAndBlocksUnsafeRedire
 					assert.NotContains(t, err.Error(), "pass-123")
 				})
 			}
+		}
+	})
+
+	t.Run("preserves transport errors for credentialed URLs with an @ in the path", func(t *testing.T) {
+		const sourceURL = "https://source.example/values.yaml"
+		credURL := "https://" + secretUser + ":" + secretPass + "@charts.example/a@b/values.yaml"
+		marker := errors.New("custom transport failure")
+		client := &http.Client{Transport: helmValuesRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == sourceURL {
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": {credURL}},
+					Body:       http.NoBody,
+					Request:    req,
+				}, nil
+			}
+			return nil, marker
+		})}
+
+		for _, tc := range []struct {
+			name   string
+			source string
+		}{
+			{name: "direct source", source: credURL},
+			{name: "redirect destination", source: sourceURL},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{tc.source}}, nil, client)
+				assertRedacted(t, err)
+				assert.Contains(t, err.Error(), marker.Error())
+				assert.NotContains(t, err.Error(), "its user info ends early")
+				assert.ErrorIs(t, err, marker)
+
+				var urlErr *url.Error
+				require.ErrorAs(t, err, &urlErr)
+				assertRedacted(t, urlErr)
+			})
+		}
+	})
+
+	t.Run("matches a transport error whose own message needs redaction", func(t *testing.T) {
+		source := "https://" + secretUser + ":" + secretPass + "@charts.example/a@b/values.yaml"
+		marker := errors.New("transport failed for https://" + secretUser + ":" + secretPass + "@inner.example/values.yaml")
+		client := &http.Client{Transport: helmValuesRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return nil, marker
+		})}
+
+		_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{source}}, nil, client)
+		assertRedacted(t, err)
+		assert.ErrorIs(t, err, marker)
+
+		var urlErr *url.Error
+		require.ErrorAs(t, err, &urlErr)
+		assert.Contains(t, urlErr.Err.Error(), "transport failed for https://inner.example/values.yaml")
+		for cause := error(urlErr); cause != nil; cause = errors.Unwrap(cause) {
+			assertRedacted(t, cause)
+		}
+	})
+
+	t.Run("keeps password fragments out of the error chain", func(t *testing.T) {
+		for _, sep := range []string{"/", "?", "#"} {
+			source := "https://" + secretUser + ":ci@fixture" + sep + "pass-123@charts.example/values.yaml"
+			for _, tc := range []struct {
+				name   string
+				cause  error
+				reason string
+			}{
+				{
+					name:   "hostname in a DNS error",
+					cause:  &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "fixture", IsNotFound: true}},
+					reason: "no such host",
+				},
+				{
+					name:   "full URL in the message",
+					cause:  errors.New("transport failed for " + source),
+					reason: "transport failed",
+				},
+			} {
+				t.Run(tc.name+" with "+sep, func(t *testing.T) {
+					client := &http.Client{Transport: helmValuesRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+						return nil, tc.cause
+					})}
+					_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{source}}, nil, client)
+					require.ErrorIs(t, err, tc.cause)
+					assert.Contains(t, err.Error(), tc.reason)
+					var urlErr *url.Error
+					require.ErrorAs(t, err, &urlErr)
+					for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+						assert.NotContains(t, cause.Error(), "fixture")
+						assert.NotContains(t, cause.Error(), "pass-123")
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("redacts a short hostname without touching other words", func(t *testing.T) {
+		// The path repeats the host, so the hidden part has to be redacted as a whole.
+		source := "https://" + secretUser + ":" + secretPass + "@a/a/pass-123@y/values.yaml"
+		for _, tc := range []struct {
+			name  string
+			cause error
+			want  string
+		}{
+			{name: "no hostname", cause: context.DeadlineExceeded, want: "context deadline exceeded"},
+			{name: "DNS error", cause: &net.DNSError{Err: "no such host", Name: "a", IsNotFound: true}, want: "lookup [redacted]: no such host"},
+			{name: "hostname with a port", cause: errors.New("dial tcp: lookup a:443 failed"), want: "lookup [redacted]:443 failed"},
+			{name: "full URL", cause: errors.New("transport failed for " + source), want: "transport failed for https://[redacted][redacted]@y/values.yaml"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := &http.Client{Transport: helmValuesRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+					return nil, tc.cause
+				})}
+				_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{source}}, nil, client)
+				assertRedacted(t, err)
+				assert.ErrorIs(t, err, tc.cause)
+				var urlErr *url.Error
+				require.ErrorAs(t, err, &urlErr)
+				assert.Contains(t, urlErr.Err.Error(), tc.want)
+				assert.NotContains(t, err.Error(), "pass-123")
+			})
+		}
+	})
+
+	t.Run("redacts a hostname that overlaps a longer word", func(t *testing.T) {
+		assert.Equal(t, "lookup xa-[redacted]: no such host", redactHelmHost("lookup xa-a-a: no such host", "a-a"))
+	})
+
+	t.Run("redacts the ASCII hostname from DNS errors", func(t *testing.T) {
+		const unicodeHost = "bücher.invalid"
+		const asciiHost = "xn--bcher-kva.invalid"
+		dnsErr := &net.DNSError{Err: "no such host", Name: asciiHost, IsNotFound: true}
+		transport := &http.Transport{
+			DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+				assert.Equal(t, net.JoinHostPort(asciiHost, "443"), addr)
+				return nil, dnsErr
+			},
+		}
+		t.Cleanup(transport.CloseIdleConnections)
+		source := "https://" + secretUser + ":" + secretPass + "@" + unicodeHost + "/rest@charts.example/values.yaml"
+		client := &http.Client{Transport: transport}
+		_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{source}}, nil, client)
+		assertRedacted(t, err)
+		assert.Contains(t, err.Error(), "no such host")
+		assert.NotContains(t, err.Error(), unicodeHost)
+		assert.NotContains(t, err.Error(), asciiHost)
+		assert.ErrorIs(t, err, dnsErr)
+	})
+
+	t.Run("redacts the IP address a dial error prints", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			host   string
+			dialed string
+			want   string
+		}{
+			{name: "expanded IPv6", host: "[0:0:0:0:0:0:0:1]", dialed: "::1", want: "[[redacted]]:443"},
+			{name: "IPv6 with upper case letters", host: "[2001:DB8::A]", dialed: "2001:db8::a", want: "[[redacted]]:443"},
+			{name: "IPv4 mapped to IPv6", host: "[::ffff:192.0.2.1]", dialed: "192.0.2.1", want: "[redacted]:443"},
+			{name: "IPv6 with a zone", host: "[fe80:0:0:0:0:0:0:1%25eth0]", dialed: "fe80::1%eth0", want: "[[redacted]]:443"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				refused := errors.New("connection refused")
+				var dialed *net.TCPAddr
+				transport := &http.Transport{
+					DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+						var err error
+						dialed, err = net.ResolveTCPAddr(network, addr)
+						if err != nil {
+							return nil, err
+						}
+						return nil, &net.OpError{Op: "dial", Net: network, Addr: dialed, Err: refused}
+					},
+				}
+				t.Cleanup(transport.CloseIdleConnections)
+				source := "https://" + secretUser + ":" + secretPass + "@" + tc.host + "#c@charts.example/values.yaml"
+				client := &http.Client{Transport: transport}
+				_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{source}}, nil, client)
+				assertRedacted(t, err)
+				require.NotNil(t, dialed)
+				require.Equal(t, net.JoinHostPort(tc.dialed, "443"), dialed.String())
+				assert.Contains(t, err.Error(), "dial tcp "+tc.want+": connection refused")
+				assert.ErrorIs(t, err, refused)
+			})
+		}
+	})
+
+	t.Run("redacts ambiguous URL parts in redirect refusals", func(t *testing.T) {
+		const sourceURL = "https://source.example/values.yaml"
+		credentials := secretUser + ":" + secretPass + "@"
+		for _, tc := range []struct {
+			name        string
+			source      string
+			destination string
+			reason      string
+			hidden      string
+		}{
+			{
+				name:        "cross-origin redirect",
+				source:      "https://" + credentials + "source.example/a@b/values.yaml",
+				destination: "https://charts.example/values.yaml",
+				reason:      "credentials cannot leave origin",
+				hidden:      "source.example",
+			},
+			{
+				name:        "scheme downgrade",
+				source:      sourceURL,
+				destination: "http://" + credentials + "charts.example/private@b/values.yaml",
+				reason:      "scheme downgrade from https",
+				hidden:      "private",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := &http.Client{Transport: helmValuesRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					require.Equal(t, tc.source, req.URL.String())
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {tc.destination}},
+						Body:       http.NoBody,
+						Request:    req,
+					}, nil
+				})}
+				_, err := mergeBoundedHelmValuesWithClient(HelmValueOptions{ValueFiles: []string{tc.source}}, nil, client)
+				assertRedacted(t, err)
+				assert.Contains(t, err.Error(), tc.reason)
+				assert.NotContains(t, err.Error(), tc.hidden)
+			})
 		}
 	})
 

@@ -1,8 +1,6 @@
 package scan
 
 import (
-	"strings"
-
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/spf13/cobra"
@@ -16,51 +14,7 @@ func completeValues(values []string) cobra.CompletionFunc {
 // completeCommaSeparated completes comma-separated values without
 // suggesting values that have already been selected.
 func completeCommaSeparated(values []string) cobra.CompletionFunc {
-	return func(
-		cmd *cobra.Command,
-		args []string,
-		toComplete string,
-	) ([]string, cobra.ShellCompDirective) {
-		parts := strings.Split(toComplete, ",")
-		prefix := strings.Join(parts[:len(parts)-1], ",")
-		current := parts[len(parts)-1]
-
-		selected := make(map[string]bool)
-
-		for _, part := range parts[:len(parts)-1] {
-			selected[strings.ToLower(strings.TrimSpace(part))] = true
-		}
-
-		var results []string
-
-		for _, value := range values {
-			if selected[strings.ToLower(value)] {
-				continue
-			}
-
-			if !strings.HasPrefix(
-				strings.ToLower(value),
-				strings.ToLower(current),
-			) {
-				continue
-			}
-
-			if len(current) > len(value) {
-				continue
-			}
-
-			candidate := current + value[len(current):]
-
-			if len(parts) == 1 {
-				results = append(results, candidate)
-			} else {
-				results = append(results, prefix+","+candidate)
-			}
-		}
-
-		return results, cobra.ShellCompDirectiveNoSpace |
-			cobra.ShellCompDirectiveNoFileComp
-	}
+	return shared.CompleteCommaSeparated(values)
 }
 
 // registerScanFlagCompletions registers value completion

@@ -202,8 +202,6 @@ func failedOutcome(kubeContext string, err error, elapsed time.Duration) fleetOu
 var (
 	// ErrFleetFileNotRegular is returned when a fleet child file is not a regular file.
 	ErrFleetFileNotRegular = errors.New("fleet child file is not a regular file")
-	// ErrFleetFileTooLarge is returned when a fleet child file exceeds the maximum allowed size.
-	ErrFleetFileTooLarge = errors.New("fleet child file exceeds maximum size limit")
 )
 
 func getMaxFleetChildFileSize() int64 {
@@ -255,38 +253,16 @@ func openFleetChildFile(path string) (*os.File, error) {
 	return file, nil
 }
 
-func readFleetChildFile(path string) ([]byte, error) {
-	file, err := openFleetChildFile(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = file.Close() }()
-
-	limit := getMaxFleetChildFileSize()
-
-	info, err := file.Stat()
-	if err == nil && info.Size() > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrFleetFileTooLarge, path, limit)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrFleetFileTooLarge, path, limit)
-	}
-	return data, nil
-}
-
 // readChildCluster reads the one cluster a child's result holds.
+// It has no size cap: our own child wrote it to our private temp dir, and it grows with the cluster like an in-process report.
 func readChildCluster(path, kubeContext string) (fleet.ClusterResult, error) {
-	contents, err := readFleetChildFile(path)
+	file, err := openFleetChildFile(path)
 	if err != nil {
 		return fleet.ClusterResult{}, err
 	}
+	defer func() { _ = file.Close() }()
 	var report fleet.FleetReport
-	if err := json.Unmarshal(contents, &report); err != nil {
+	if err := json.NewDecoder(file).Decode(&report); err != nil {
 		return fleet.ClusterResult{}, err
 	}
 	for _, cluster := range report.Clusters {

@@ -45,10 +45,10 @@ rules/<rule-name>/test/<case>/input.yaml  same thing for cases regolibrary wrote
 
 ## What is changed, and why
 
-Four mechanical edits to the fixtures. All are worth raising in regolibrary so a
+Six mechanical edits to the fixtures. All are worth raising in regolibrary so a
 later refresh does not undo them.
 
-- **Removed API versions bumped to the served one.** Fourteen CronJob fixtures were
+- **Removed API versions bumped to the served one.** Twenty-eight CronJob fixtures were
   on `batch/v1beta1` and one CSIStorageCapacity on `storage.k8s.io/v1beta1`. A
   VAP's `matchConstraints` name concrete versions where regolibrary's rule match
   uses `apiVersions: ["*"]`, so on the old version the fixture reached the Rego
@@ -71,6 +71,18 @@ later refresh does not undo them.
   the case directory. The harness reads a case from `input/` or from `input.yaml`,
   so it skipped these without saying so and they never ran. They are in `input/`
   now.
+- **Three multi-document manifests split.** `linux-hardening/test/passed/input`
+  held `cronjob.yaml` (five CronJobs), `deployment.yaml` (four Deployments) and
+  `pod.yaml` (four Pods), every document in a file sharing one name. The harness
+  reads one object per file and refuses a multi-document manifest, and objects
+  that share a resource ID would overwrite each other. Each document is now its own
+  file. The first keeps the original file and resource name, and the others take a
+  suffix, in the file name and in `metadata.name`, that says what the variant adds
+  (`-selinux`, `-apparmor`, `-seccomp`, `-container-seccomp`, `-drop-net-raw`).
+- **One rule directory renamed.** C-0057 lists its rule as
+  `rule-privilege-escalation` in `rulesNames`, but regolibrary keeps it under
+  `rules/rule-privileged-container`. The harness requires the directory name to
+  equal the rule's name, so it is vendored as `rules/rule-privilege-escalation`.
 
 ## Refreshing
 
@@ -87,6 +99,8 @@ A refresh puts back whatever the edits above changed, so re-apply them; a `git d
 against the previous copy shows each one. For the three `workload_passed` cases that
 means moving `deployment1.yaml` into `input/` again and deleting the root-level copy
 that `cp -r` re-creates, since a manifest left beside `input/` is stale and never read.
+C-0057's rule is copied from `rules/rule-privileged-container` in regolibrary into
+`rules/rule-privilege-escalation` here.
 
 Then update the tag at the top of this file and `regoCELParityLibraryVersion` in
 the test, and run the harness. A control whose verdicts stop agreeing after a

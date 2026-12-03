@@ -8,6 +8,7 @@ import (
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // FromResources converts kubescape's generically-collected scan resources
@@ -30,6 +31,12 @@ func FromResources(resources map[string]workloadinterface.IMetadata) (policies [
 		}
 		switch resource.GetKind() {
 		case "NetworkPolicy":
+			if !isKubernetesAPIGroup(resource) {
+				// A NetworkPolicy of another API group (Calico, Antrea, ...)
+				// has a different schema; decoding it as networking.k8s.io
+				// would read an unrelated spec as a pod selector.
+				continue
+			}
 			p, err := decodeNetworkPolicy(resource.GetObject())
 			if err != nil {
 				errs = append(errs, fmt.Errorf("resource %s: %w", resource.GetID(), err))
@@ -44,6 +51,22 @@ func FromResources(resources map[string]workloadinterface.IMetadata) (policies [
 		}
 	}
 	return policies, namespaces, errs
+}
+
+// isKubernetesAPIGroup reports whether resource's apiVersion names the group
+// of the Kubernetes NetworkPolicy API (including its historical extensions
+// group). A resource with no apiVersion is given the benefit of the doubt, as
+// before; a different, non-empty group is not a Kubernetes NetworkPolicy.
+func isKubernetesAPIGroup(resource workloadinterface.IMetadata) bool {
+	apiVersion, _ := resource.GetObject()["apiVersion"].(string)
+	if apiVersion == "" {
+		return true
+	}
+	gv, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return true
+	}
+	return gv.Group == "" || gv.Group == "networking.k8s.io" || gv.Group == "extensions"
 }
 
 // decodeNetworkPolicy converts a NetworkPolicy's generic object map into its

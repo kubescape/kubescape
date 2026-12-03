@@ -55,6 +55,12 @@ type Inputs struct {
 	NpNS                     []networkpolicy.NamespaceInfo
 	NetworkPolicyUnavailable bool
 	AmbiguousPolicies        []string // sorted Kind/namespace/name identities
+	// UnsupportedPolicies are the Cilium and Calico policies found in the
+	// resource map, whose semantics are not modelled. Callers should attach
+	// them with networkpolicy.Index.WithUnsupportedPolicies. Collection status
+	// is not known here, so Sources is empty; a caller that listed these APIs
+	// itself records it there.
+	UnsupportedPolicies networkpolicy.UnsupportedPolicies
 
 	// RBAC engine. Callers MUST check RBACUnavailable before evaluation;
 	// conflicting definitions remain present for diagnosis, not authorization.
@@ -76,6 +82,13 @@ type Inputs struct {
 // surfaced as a warning; it never aborts the collection.
 func CollectInputs(resources map[string]workloadinterface.IMetadata) Inputs {
 	var inp Inputs
+	// Unsupported CNI policies are identified before the resource map is
+	// narrowed to the kinds the engines decode.
+	var unsupportedErrs []error
+	inp.UnsupportedPolicies, unsupportedErrs = networkpolicy.UnsupportedPoliciesFromResources(resources)
+	for _, e := range unsupportedErrs {
+		inp.Warnings = append(inp.Warnings, "networkpolicy: "+e.Error())
+	}
 	resources = supportedInputResources(resources)
 	malformedNamespaces := make(map[string]bool)
 	for _, res := range resources {

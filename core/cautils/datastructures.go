@@ -15,6 +15,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
 	"github.com/kubescape/kubescape/v4/core/pkg/vapreconcile"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -102,6 +103,8 @@ const (
 )
 
 type OPASessionObj struct {
+	// UnsupportedPolicies records CNI policy identities and live collection coverage.
+	UnsupportedPolicies networkpolicy.UnsupportedPolicies
 	K8SResources        K8SResources                           // input k8s objects
 	ExternalResources   ExternalResources                      // input non-k8s objects (external resources)
 	AllPolicies         *Policies                              // list of all frameworks

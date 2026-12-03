@@ -90,7 +90,7 @@ func DecryptReport(data, masterKey []byte) ([]byte, error) {
 	if err := decryptor.decryptExceptionAudit(); err != nil {
 		return nil, err
 	}
-	if err := decryptor.decryptSkippedManifests(); err != nil {
+	if err := decryptor.decryptScanCoverage(); err != nil {
 		return nil, err
 	}
 	if err := decryptor.validateNoEncryptedValues(); err != nil {
@@ -797,39 +797,103 @@ func (d *reportDecryptor) decryptStringField(object rawObject, field, context st
 	return nil
 }
 
-// decryptSkippedManifests restores scanCoverage.skippedManifests: each path,
-// and the ciphertext of that path embedded in its reason. Fields unknown to
-// this version are kept in the coverage block and in every entry.
-func (d *reportDecryptor) decryptSkippedManifests() error {
+// decryptScanCoverage restores encrypted identities embedded in scan coverage
+// diagnostics while preserving fields unknown to this version.
+func (d *reportDecryptor) decryptScanCoverage() error {
 	coverage, ok, err := optionalObject(d.report, "scanCoverage", "scanCoverage")
 	if err != nil || !ok {
 		return err
 	}
+
+	// Skipped manifests have a standalone encrypted path as well as
+	// ciphertext embedded in their diagnostic reason.
 	skippedRaw, ok := coverage["skippedManifests"]
-	if !ok || isJSONNull(skippedRaw) {
+	if ok && !isJSONNull(skippedRaw) {
+		skipped, err := decodeObjectArray(skippedRaw, "scanCoverage.skippedManifests")
+		if err != nil {
+			return err
+		}
+
+		for i := range skipped {
+			context := fmt.Sprintf("scanCoverage.skippedManifests[%d]", i)
+
+			if err := d.decryptStringField(
+				skipped[i], "path", context+".path", decryptIfEncrypted,
+			); err != nil {
+				return err
+			}
+
+			if err := d.decryptStringField(
+				skipped[i], "reason", context+".reason", decryptEmbeddedCiphertexts,
+			); err != nil {
+				return err
+			}
+		}
+
+		coverage["skippedManifests"], err = json.Marshal(skipped)
+		if err != nil {
+			return fmt.Errorf("failed to marshal scanCoverage.skippedManifests: %w", err)
+		}
+	}
+
+	coverageArrays := []struct {
+		field  string
+		fields []string
+	}{
+		{field: "failedGVRPulls", fields: []string{"error"}},
+		{field: "partialGVRPulls", fields: []string{"selector", "error"}},
+		{field: "policyDegradations", fields: []string{"reason"}},
+		{field: "notEvaluatedControls", fields: []string{"reason"}},
+	}
+
+	for _, item := range coverageArrays {
+		if err := d.decryptCoverageStringArray(coverage, item.field, item.fields...); err != nil {
+			return err
+		}
+	}
+
+	d.report["scanCoverage"], err = json.Marshal(coverage)
+	if err != nil {
+		return fmt.Errorf("failed to marshal scanCoverage: %w", err)
+	}
+
+	return nil
+}
+
+// decryptCoverageStringArray decrypts embedded ciphertexts in selected string
+// fields of a scan coverage array while retaining unknown fields in each entry.
+func (d *reportDecryptor) decryptCoverageStringArray(
+	coverage rawObject,
+	field string,
+	stringFields ...string,
+) error {
+	raw, ok := coverage[field]
+	if !ok || isJSONNull(raw) {
 		return nil
 	}
-	skipped, err := decodeObjectArray(skippedRaw, "scanCoverage.skippedManifests")
+
+	entries, err := decodeObjectArray(raw, "scanCoverage."+field)
 	if err != nil {
 		return err
 	}
 
-	for i := range skipped {
-		context := fmt.Sprintf("scanCoverage.skippedManifests[%d]", i)
-		if err := d.decryptStringField(skipped[i], "path", context+".path", decryptIfEncrypted); err != nil {
-			return err
-		}
-		if err := d.decryptStringField(skipped[i], "reason", context+".reason", decryptEmbeddedCiphertexts); err != nil {
-			return err
+	for i := range entries {
+		for _, stringField := range stringFields {
+			context := fmt.Sprintf("scanCoverage.%s[%d].%s", field, i, stringField)
+
+			if err := d.decryptStringField(
+				entries[i], stringField, context, decryptEmbeddedCiphertexts,
+			); err != nil {
+				return err
+			}
 		}
 	}
 
-	if coverage["skippedManifests"], err = json.Marshal(skipped); err != nil {
-		return fmt.Errorf("failed to marshal scanCoverage.skippedManifests: %w", err)
+	coverage[field], err = json.Marshal(entries)
+	if err != nil {
+		return fmt.Errorf("failed to marshal scanCoverage.%s: %w", field, err)
 	}
-	if d.report["scanCoverage"], err = json.Marshal(coverage); err != nil {
-		return fmt.Errorf("failed to marshal scanCoverage: %w", err)
-	}
+
 	return nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 
@@ -55,6 +56,56 @@ func TestGetPatchCmdWithNonExistentImage(t *testing.T) {
 	assert.Equal(t, expectedErrorMessage, err.Error())
 }
 
+// testPatchTimeout mirrors the --timeout flag default so tests that build a
+// PatchInfo directly pass the timeout validation.
+const testPatchTimeout = 5 * time.Minute
+
+func Test_validateImagePatchInfo_Timeout(t *testing.T) {
+	tests := []struct {
+		name    string
+		timeout time.Duration
+		wantErr string
+	}{
+		{name: "zero", timeout: 0, wantErr: "invalid --timeout 0s: must be greater than 0"},
+		{name: "negative", timeout: -time.Second, wantErr: "invalid --timeout -1s: must be greater than 0"},
+		{name: "positive", timeout: 5 * time.Minute},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			patchInfo := &metav1.PatchInfo{
+				Image:      "nginx:1.22",
+				OutputMode: "docker",
+				Timeout:    tt.timeout,
+			}
+			err := validateImagePatchInfo(patchInfo)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Equal(t, tt.wantErr, err.Error())
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.timeout, patchInfo.Timeout)
+		})
+	}
+}
+
+// The flag must be rejected at the command layer, before ks.Patch starts the image scan.
+func TestPatchCmd_TimeoutFlagValidation(t *testing.T) {
+	for _, value := range []string{"0", "0s", "-1s"} {
+		t.Run(value, func(t *testing.T) {
+			ks := &mocks.MockIKubescape{}
+			cmd := GetPatchCmd(ks)
+			cmd.SetArgs([]string{"--image", "nginx:1.22", "--timeout", value})
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid --timeout")
+		})
+	}
+}
+
 func Test_validateImagePatchInfo_NilPatchInfo(t *testing.T) {
 	err := validateImagePatchInfo(nil)
 	assert.Error(t, err)
@@ -81,6 +132,7 @@ func Test_validateImagePatchInfo_WhitespaceImage(t *testing.T) {
 func Test_validateImagePatchInfo_Image(t *testing.T) {
 	patchInfo := &metav1.PatchInfo{
 		Image:      "testing",
+		Timeout:    testPatchTimeout,
 		OutputMode: "docker",
 	}
 	err := validateImagePatchInfo(patchInfo)
@@ -130,6 +182,7 @@ func Test_validateImagePatchInfo_OutputModeNormalization(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			patchInfo := &metav1.PatchInfo{
 				Image:      "nginx:1.23",
+				Timeout:    testPatchTimeout,
 				OutputMode: tt.mode,
 				OutputPath: tt.path,
 			}
@@ -149,6 +202,7 @@ func Test_validateImagePatchInfo_PushWithNormalizedOutputMode(t *testing.T) {
 	t.Run("push with padded uppercase docker mode succeeds", func(t *testing.T) {
 		patchInfo := &metav1.PatchInfo{
 			Image:      "nginx:1.23",
+			Timeout:    testPatchTimeout,
 			Push:       true,
 			OutputMode: "  Docker  ",
 		}
@@ -160,6 +214,7 @@ func Test_validateImagePatchInfo_PushWithNormalizedOutputMode(t *testing.T) {
 	t.Run("push with padded incompatible oci mode fails with normalized mode", func(t *testing.T) {
 		patchInfo := &metav1.PatchInfo{
 			Image:      "nginx:1.23",
+			Timeout:    testPatchTimeout,
 			Push:       true,
 			OutputMode: "  OCI  ",
 			OutputPath: "/tmp/out.tar",
@@ -405,6 +460,7 @@ func Test_applyRegistryCredentialsFromEnv(t *testing.T) {
 func Test_validateImagePatchInfo_DefaultsTagAndPatchedTag(t *testing.T) {
 	patchInfo := &metav1.PatchInfo{
 		Image:      "nginx",
+		Timeout:    testPatchTimeout,
 		OutputMode: "docker",
 	}
 
@@ -423,6 +479,7 @@ func Test_validateImagePatchInfo_DefaultsTagAndPatchedTag(t *testing.T) {
 func Test_validateImagePatchInfo_DigestRefWithExplicitTag(t *testing.T) {
 	patchInfo := &metav1.PatchInfo{
 		Image:           "nginx@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		Timeout:         testPatchTimeout,
 		PatchedImageTag: "patched",
 		OutputMode:      "docker",
 	}
@@ -440,6 +497,7 @@ func Test_validateImagePatchInfo_DigestRefWithExplicitTag(t *testing.T) {
 func Test_validateImagePatchInfo_ExplicitTagStillCapturesSourceTag(t *testing.T) {
 	patchInfo := &metav1.PatchInfo{
 		Image:           "nginx:1.22",
+		Timeout:         testPatchTimeout,
 		PatchedImageTag: "my-patched",
 		OutputMode:      "docker",
 	}
@@ -452,21 +510,41 @@ func Test_validateImagePatchInfo_ExplicitTagStillCapturesSourceTag(t *testing.T)
 	assert.Equal(t, "my-patched", patchInfo.PatchedImageTag)
 }
 
-func Test_validateImagePatchInfo_DigestOnlyReturnsError(t *testing.T) {
+func Test_validateImagePatchInfo_DigestOnlyDefaultsPatchedTag(t *testing.T) {
 	patchInfo := &metav1.PatchInfo{
 		Image:      "nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Timeout:    testPatchTimeout,
 		OutputMode: "docker",
 	}
 
 	err := validateImagePatchInfo(patchInfo)
 
-	assert.Error(t, err)
-	assert.Equal(t, "--tag is required when patching an image referenced by digest", err.Error())
+	assert.NoError(t, err)
+	assert.Equal(t, "docker.io/library/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", patchInfo.Image)
+	assert.Empty(t, patchInfo.ImageTag, "digest-pinned reference carries no source tag")
+	assert.Equal(t, "patched", patchInfo.PatchedImageTag)
+	assert.Equal(t, "nginx", patchInfo.ImageName)
+}
+
+func Test_validateImagePatchInfo_ThirdPartyRegistryWithDockerPrefix(t *testing.T) {
+	patchInfo := &metav1.PatchInfo{
+		Image:      "quay.io/docker.io/library/app:1.0",
+		Timeout:    testPatchTimeout,
+		OutputMode: "docker",
+	}
+
+	err := validateImagePatchInfo(patchInfo)
+
+	assert.NoError(t, err)
+	assert.Equal(t, "quay.io/docker.io/library/app", patchInfo.ImageName)
+	assert.Equal(t, "1.0", patchInfo.ImageTag)
+	assert.Equal(t, "1.0-patched", patchInfo.PatchedImageTag)
 }
 
 func Test_validateImagePatchInfo_DigestRefWithWhitespaceTag(t *testing.T) {
 	patchInfo := &metav1.PatchInfo{
 		Image:           "nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Timeout:         testPatchTimeout,
 		PatchedImageTag: "   ",
 		OutputMode:      "docker",
 	}
@@ -480,6 +558,7 @@ func Test_validateImagePatchInfo_DigestRefWithWhitespaceTag(t *testing.T) {
 func Test_validateImagePatchInfo_WhitespaceTag(t *testing.T) {
 	patchInfo := &metav1.PatchInfo{
 		Image:           "nginx:1.22",
+		Timeout:         testPatchTimeout,
 		PatchedImageTag: "   ",
 		OutputMode:      "docker",
 	}
@@ -493,6 +572,7 @@ func Test_validateImagePatchInfo_WhitespaceTag(t *testing.T) {
 func Test_validateImagePatchInfo_PaddedTagTrimmed(t *testing.T) {
 	patchInfo := &metav1.PatchInfo{
 		Image:           "nginx:1.22",
+		Timeout:         testPatchTimeout,
 		PatchedImageTag: "  custom-tag  ",
 		OutputMode:      "docker",
 	}
@@ -507,6 +587,7 @@ func Test_validateImagePatchInfo_OutputModeValidation(t *testing.T) {
 	// Invalid output mode
 	patchInfoInvalid := &metav1.PatchInfo{
 		Image:      "nginx",
+		Timeout:    testPatchTimeout,
 		OutputMode: "invalid-mode",
 	}
 	err := validateImagePatchInfo(patchInfoInvalid)
@@ -516,6 +597,7 @@ func Test_validateImagePatchInfo_OutputModeValidation(t *testing.T) {
 	// Missing output-path for oci
 	patchInfoOciNoPath := &metav1.PatchInfo{
 		Image:      "nginx",
+		Timeout:    testPatchTimeout,
 		OutputMode: "oci",
 	}
 	err = validateImagePatchInfo(patchInfoOciNoPath)
@@ -525,6 +607,7 @@ func Test_validateImagePatchInfo_OutputModeValidation(t *testing.T) {
 	// Whitespace output-path for oci
 	patchInfoOciWhitespacePath := &metav1.PatchInfo{
 		Image:      "nginx",
+		Timeout:    testPatchTimeout,
 		OutputMode: "oci",
 		OutputPath: "   ",
 	}
@@ -535,6 +618,7 @@ func Test_validateImagePatchInfo_OutputModeValidation(t *testing.T) {
 	// Whitespace output-path for local
 	patchInfoLocalWhitespacePath := &metav1.PatchInfo{
 		Image:      "nginx",
+		Timeout:    testPatchTimeout,
 		OutputMode: "local",
 		OutputPath: "   ",
 	}
@@ -545,6 +629,7 @@ func Test_validateImagePatchInfo_OutputModeValidation(t *testing.T) {
 	// Push overrides to image when output-mode is default (docker)
 	patchInfoPush := &metav1.PatchInfo{
 		Image:      "nginx",
+		Timeout:    testPatchTimeout,
 		OutputMode: "docker", // should be overridden
 		Push:       true,
 	}
@@ -555,6 +640,7 @@ func Test_validateImagePatchInfo_OutputModeValidation(t *testing.T) {
 	// Push with explicit non-image output-mode should error
 	patchInfoPushConflict := &metav1.PatchInfo{
 		Image:      "nginx",
+		Timeout:    testPatchTimeout,
 		OutputMode: "oci",
 		Push:       true,
 	}
@@ -619,12 +705,11 @@ func TestGetPatchCmd_WhitespaceFlags(t *testing.T) {
 		assert.Equal(t, "image tag is required", err.Error())
 	})
 
-	t.Run("rejects_digest_without_tag", func(t *testing.T) {
+	t.Run("accepts_digest_without_tag", func(t *testing.T) {
 		cmd := GetPatchCmd(mockKubescape)
 		cmd.SetArgs([]string{"--image", "nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
 		err := cmd.Execute()
-		require.Error(t, err)
-		assert.Equal(t, "--tag is required when patching an image referenced by digest", err.Error())
+		require.NoError(t, err)
 	})
 
 	t.Run("rejects_digest_with_whitespace_tag", func(t *testing.T) {
@@ -774,6 +859,12 @@ func TestGetPatchCmd_FlagCompletions(t *testing.T) {
 			excluded: []string{"gitlab-codequality", "exceptions"},
 		},
 		{
+			name:     "format completes comma-separated segment without repeating selected",
+			args:     []string{"__complete", "patch", "--format", "json,s"},
+			expected: []string{"json,sarif", "json,spdx-json"},
+			excluded: []string{"json,json", "sarif", "spdx-json"},
+		},
+		{
 			name:     "severity-threshold lists severities",
 			args:     []string{"__complete", "patch", "--severity-threshold", ""},
 			expected: []string{"low", "medium", "high", "critical"},
@@ -788,6 +879,12 @@ func TestGetPatchCmd_FlagCompletions(t *testing.T) {
 			name:     "output-mode lists supported modes",
 			args:     []string{"__complete", "patch", "--output-mode", ""},
 			expected: []string{"docker", "image", "oci", "local"},
+		},
+		{
+			name:     "output-mode excludes oci and local when push is set",
+			args:     []string{"__complete", "patch", "--push", "--output-mode", ""},
+			expected: []string{"docker", "image"},
+			excluded: []string{"oci", "local"},
 		},
 	}
 
