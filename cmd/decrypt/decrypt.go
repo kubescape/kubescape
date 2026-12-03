@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/spf13/cobra"
 )
 
@@ -98,7 +99,9 @@ func readReportFile(path string, maxReportSize int64) ([]byte, error) {
 	if int64(len(data)) > maxReportSize {
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", errReportTooLarge, path, maxReportSize)
 	}
-	return data, nil
+	// A report saved from Windows PowerShell 5.1 can carry a UTF-8 or UTF-16
+	// byte order mark, which encoding/json rejects at the first byte.
+	return textencoding.DecodeBOM(data)
 }
 
 var decryptCmdExamples = `

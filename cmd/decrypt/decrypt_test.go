@@ -2,14 +2,17 @@ package decrypt
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -752,4 +755,81 @@ func TestDecryptCommandTrimsWhitespaceAroundPath(t *testing.T) {
 	err = cmd.RunE(cmd, []string{"  " + reportPath + "  "})
 	require.NoError(t, err)
 	assert.NotEmpty(t, out.String())
+}
+
+func encodeReportUTF16(data []byte, order binary.AppendByteOrder, bom []byte) []byte {
+	out := append([]byte{}, bom...)
+	for _, unit := range utf16.Encode([]rune(string(data))) {
+		out = order.AppendUint16(out, unit)
+	}
+	return out
+}
+
+// TestDecryptCommandReadsReportsWithByteOrderMarks covers what Windows
+// PowerShell 5.1 writes: ">" and Out-File produce UTF-16LE with a byte order
+// mark, Out-File -Encoding utf8 produces UTF-8 with one.
+func TestDecryptCommandReadsReportsWithByteOrderMarks(t *testing.T) {
+	dek, err := reportcrypto.GenerateDEK()
+	require.NoError(t, err)
+	key, err := reportcrypto.NewReportKey(dek)
+	require.NoError(t, err)
+	masterKey := []byte("12345678901234567890123456789012")
+	wrappedDEK, err := reportcrypto.WrapReportKey(key, masterKey)
+	require.NoError(t, err)
+	encryptedRepo, err := key.EncryptString("dépôt")
+	require.NoError(t, err)
+
+	report, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"targetMetadata": map[string]any{
+				"gitRepoContextMetadata": map[string]any{"repo": encryptedRepo},
+			},
+			"encryptionMetadata": map[string]any{"encryptedDEK": wrappedDEK},
+		},
+	})
+	require.NoError(t, err)
+	t.Setenv("KUBESCAPE_MASTER_KEY", string(masterKey))
+
+	for _, enc := range []struct {
+		name string
+		data []byte
+	}{
+		{"plain UTF-8", report},
+		{"UTF-8 BOM", append([]byte{0xEF, 0xBB, 0xBF}, report...)},
+		{"UTF-16LE BOM", encodeReportUTF16(report, binary.LittleEndian, []byte{0xFF, 0xFE})},
+		{"UTF-16BE BOM", encodeReportUTF16(report, binary.BigEndian, []byte{0xFE, 0xFF})},
+	} {
+		t.Run(enc.name, func(t *testing.T) {
+			reportPath := filepath.Join(t.TempDir(), "report.json")
+			require.NoError(t, os.WriteFile(reportPath, enc.data, 0o600))
+
+			cmd := GetDecryptCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			require.NoError(t, cmd.RunE(cmd, []string{reportPath}))
+
+			var decrypted struct {
+				Metadata struct {
+					TargetMetadata struct {
+						GitRepoContextMetadata struct {
+							Repo string `json:"repo"`
+						} `json:"gitRepoContextMetadata"`
+					} `json:"targetMetadata"`
+				} `json:"metadata"`
+			}
+			require.NoError(t, json.Unmarshal(out.Bytes(), &decrypted))
+			assert.Equal(t, "dépôt", decrypted.Metadata.TargetMetadata.GitRepoContextMetadata.Repo)
+		})
+	}
+}
+
+func TestDecryptCommandRejectsInvalidUTF16Report(t *testing.T) {
+	data := encodeReportUTF16([]byte(`{"metadata":{}}`), binary.LittleEndian, []byte{0xFF, 0xFE})
+	reportPath := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(reportPath, data[:len(data)-1], 0o600))
+
+	cmd := GetDecryptCommand()
+	err := cmd.RunE(cmd, []string{reportPath})
+	require.ErrorIs(t, err, textencoding.ErrInvalidUTF16)
+	assert.Contains(t, err.Error(), "failed to read report")
 }
