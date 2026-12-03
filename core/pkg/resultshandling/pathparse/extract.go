@@ -7,6 +7,7 @@ import (
 	"math"
 	"reflect"
 	"strconv"
+	"unicode/utf8"
 )
 
 const maxNormalizeDepth = 256
@@ -37,8 +38,8 @@ func isNormalizedMap(val map[string]any, depth int) bool {
 	if depth > maxNormalizeDepth {
 		return false
 	}
-	for _, child := range val {
-		if !isNormalizedValue(child, depth+1) {
+	for k, child := range val {
+		if !utf8.ValidString(k) || !isNormalizedValue(child, depth+1) {
 			return false
 		}
 	}
@@ -50,8 +51,12 @@ func isNormalizedValue(v any, depth int) bool {
 		return false
 	}
 	switch val := v.(type) {
-	case nil, bool, string, json.Number:
+	case nil, bool:
 		return true
+	case string:
+		return utf8.ValidString(val)
+	case json.Number:
+		return isValidJSONNumber(string(val))
 	case map[string]any:
 		if val == nil {
 			return false
@@ -75,15 +80,26 @@ func isNormalizedValue(v any, depth int) bool {
 func normalizeMap(val map[string]any, depth int) (map[string]any, bool, error) {
 	var out map[string]any
 	for k, child := range val {
-		normChild, changed, err := normalizeValue(child, depth+1)
+		if !utf8.ValidString(k) {
+			norm, _, err := jsonRoundTripValue(val)
+			if err != nil {
+				return nil, false, err
+			}
+			m, ok := norm.(map[string]any)
+			if !ok {
+				return nil, false, &json.UnmarshalTypeError{Value: "object", Type: reflect.TypeOf(val)}
+			}
+			return m, true, nil
+		}
+		normChild, childChanged, err := normalizeValue(child, depth+1)
 		if err != nil {
 			return nil, false, err
 		}
-		if changed && out == nil {
+		if childChanged && out == nil {
 			out = make(map[string]any, len(val))
 			maps.Copy(out, val)
 		}
-		if out != nil && changed {
+		if out != nil && childChanged {
 			out[k] = normChild
 		}
 	}
@@ -98,8 +114,21 @@ func normalizeValue(v any, depth int) (any, bool, error) {
 		return jsonRoundTripValue(v)
 	}
 	switch val := v.(type) {
-	case nil, bool, string, json.Number:
+	case nil, bool:
 		return val, false, nil
+	case string:
+		if utf8.ValidString(val) {
+			return val, false, nil
+		}
+		return jsonRoundTripValue(val)
+	case json.Number:
+		if val == "" {
+			return json.Number("0"), true, nil
+		}
+		if isValidJSONNumber(string(val)) {
+			return val, false, nil
+		}
+		return jsonRoundTripValue(val)
 	case int:
 		return json.Number(strconv.FormatInt(int64(val), 10)), true, nil
 	case int8:
@@ -121,9 +150,9 @@ func normalizeValue(v any, depth int) (any, bool, error) {
 	case uint64:
 		return json.Number(strconv.FormatUint(val, 10)), true, nil
 	case float32:
-		return normalizeFloat(float64(val), 32)
+		return normalizeFloat32(val)
 	case float64:
-		return normalizeFloat(val, 64)
+		return normalizeFloat64(val)
 	case map[string]any:
 		if val == nil {
 			return nil, true, nil
@@ -156,9 +185,27 @@ func normalizeValue(v any, depth int) (any, bool, error) {
 	}
 }
 
-func normalizeFloat(f float64, bitSize int) (any, bool, error) {
+func normalizeFloat32(f float32) (any, bool, error) {
+	f64 := float64(f)
+	if math.IsNaN(f64) || math.IsInf(f64, 0) {
+		return nil, false, &json.UnsupportedValueError{Value: reflect.ValueOf(f), Str: strconv.FormatFloat(f64, 'g', -1, 32)}
+	}
+	if f == 0 {
+		if math.Signbit(f64) {
+			return json.Number("-0"), true, nil
+		}
+		return json.Number("0"), true, nil
+	}
+	abs := float32(math.Abs(f64))
+	if abs >= float32(1e-6) && abs < float32(1e21) {
+		return json.Number(strconv.FormatFloat(f64, 'f', -1, 32)), true, nil
+	}
+	return jsonRoundTripValue(f)
+}
+
+func normalizeFloat64(f float64) (any, bool, error) {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return nil, false, &json.UnsupportedValueError{Value: reflect.ValueOf(f), Str: strconv.FormatFloat(f, 'g', -1, bitSize)}
+		return nil, false, &json.UnsupportedValueError{Value: reflect.ValueOf(f), Str: strconv.FormatFloat(f, 'g', -1, 64)}
 	}
 	if f == 0 {
 		if math.Signbit(f) {
@@ -168,9 +215,55 @@ func normalizeFloat(f float64, bitSize int) (any, bool, error) {
 	}
 	abs := math.Abs(f)
 	if abs >= 1e-6 && abs < 1e21 {
-		return json.Number(strconv.FormatFloat(f, 'f', -1, bitSize)), true, nil
+		return json.Number(strconv.FormatFloat(f, 'f', -1, 64)), true, nil
 	}
 	return jsonRoundTripValue(f)
+}
+
+// isValidJSONNumber mirrors encoding/json's RFC 8259 number literal validation.
+func isValidJSONNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '-' {
+		s = s[1:]
+		if s == "" {
+			return false
+		}
+	}
+	switch {
+	case s[0] == '0':
+		s = s[1:]
+	case '1' <= s[0] && s[0] <= '9':
+		s = s[1:]
+		for len(s) > 0 && '0' <= s[0] && s[0] <= '9' {
+			s = s[1:]
+		}
+	default:
+		return false
+	}
+	if len(s) > 0 && s[0] == '.' {
+		s = s[1:]
+		if s == "" || s[0] < '0' || s[0] > '9' {
+			return false
+		}
+		for len(s) > 0 && '0' <= s[0] && s[0] <= '9' {
+			s = s[1:]
+		}
+	}
+	if len(s) > 0 && (s[0] == 'e' || s[0] == 'E') {
+		s = s[1:]
+		if s != "" && (s[0] == '+' || s[0] == '-') {
+			s = s[1:]
+		}
+		if s == "" || s[0] < '0' || s[0] > '9' {
+			return false
+		}
+		for len(s) > 0 && '0' <= s[0] && s[0] <= '9' {
+			s = s[1:]
+		}
+	}
+	return s == ""
 }
 
 func jsonRoundTripValue(v any) (any, bool, error) {

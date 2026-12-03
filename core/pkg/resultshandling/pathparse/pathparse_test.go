@@ -631,6 +631,11 @@ func TestNormalizeForPathExtraction(t *testing.T) {
 			"floatNegZero":  math.Copysign(0, -1),
 			"floatTiny":     1e-8,
 			"floatHuge":     1e25,
+			"float32Tiny":   float32(1e-8),
+			"float32Cutoff": float32(1e-6),
+			"float32Zero":   float32(0),
+			"float32Neg":    float32(math.Copysign(0, -1)),
+			"float32Huge":   float32(1e21),
 			"nestedNumbers": []any{int32(-7), float32(1.5)},
 		}
 
@@ -641,6 +646,30 @@ func TestNormalizeForPathExtraction(t *testing.T) {
 		// Original input must remain untouched.
 		assert.IsType(t, int(0), obj["intVal"])
 		assert.IsType(t, int64(0), obj["int64Large"])
+	})
+
+	t.Run("invalid UTF-8 strings and keys match JSON replacement", func(t *testing.T) {
+		obj := map[string]any{
+			"x":    "\xff",
+			"\xff": "key-val",
+		}
+		got := NormalizeForPathExtraction(obj)
+		want := legacyJSONRoundTrip(t, obj)
+		assert.Equal(t, want, got)
+		assert.Equal(t, "\xff", obj["x"])
+	})
+
+	t.Run("empty and invalid json.Number literals match JSON behavior", func(t *testing.T) {
+		emptyNum := map[string]any{"x": json.Number("")}
+		assert.Equal(t, legacyJSONRoundTrip(t, emptyNum), NormalizeForPathExtraction(emptyNum))
+		assert.Equal(t, json.Number(""), emptyNum["x"])
+
+		for _, bad := range []string{"invalid", "01", "1.", "1e", "1e+"} {
+			invalidNum := map[string]any{"bad": json.Number(bad), "n": int64(7)}
+			got := NormalizeForPathExtraction(invalidNum)
+			assert.IsType(t, int64(0), got["n"], "invalid json.Number %q should fall back to original map", bad)
+			assert.Equal(t, json.Number(bad), got["bad"])
+		}
 	})
 
 	t.Run("typed structs and typed slices convert cleanly", func(t *testing.T) {
