@@ -48,7 +48,7 @@ rules/<rule-name>/test/<case>/input.yaml  same thing for cases regolibrary wrote
 Six mechanical edits to the fixtures. All are worth raising in regolibrary so a
 later refresh does not undo them.
 
-- **Removed API versions bumped to the served one.** Thirty-four CronJob fixtures were
+- **Removed API versions bumped to the served one.** Thirty-seven CronJob fixtures were
   on `batch/v1beta1` and one CSIStorageCapacity on `storage.k8s.io/v1beta1`. A
   VAP's `matchConstraints` name concrete versions where regolibrary's rule match
   uses `apiVersions: ["*"]`, so on the old version the fixture reached the Rego
