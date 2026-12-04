@@ -1,9 +1,11 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
@@ -181,4 +183,46 @@ func TestGetDeleteCacheCmd_RejectsUnexpectedArgs(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `unknown command "unexpected" for "cache"`)
 	})
+}
+
+func TestGetDeleteCmd_Completions(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		expected []string
+		excluded []string
+	}{
+		{
+			name:     "suggests supported config keys",
+			args:     []string{"__complete", "delete", ""},
+			expected: []string{"accessKey", "accountID", "cloudAPIURL", "cloudReportURL", "clusterName"},
+		},
+		{
+			name:     "filters by prefix and excludes already specified keys",
+			args:     []string{"__complete", "delete", "accountID", "a"},
+			expected: []string{"accessKey"},
+			excluded: []string{"accountID", "clusterName"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := &cobra.Command{Use: "config"}
+			root.AddCommand(getDeleteCmd(&mocks.MockIKubescape{}))
+
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(&bytes.Buffer{})
+			root.SetArgs(tt.args)
+			require.NoError(t, root.Execute())
+
+			lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+			for _, exp := range tt.expected {
+				assert.Contains(t, lines, exp)
+			}
+			for _, exc := range tt.excluded {
+				assert.NotContains(t, lines, exc)
+			}
+		})
+	}
 }

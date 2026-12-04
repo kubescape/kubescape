@@ -1,11 +1,13 @@
 package operator
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/go-logger"
@@ -461,4 +463,77 @@ func TestOperatorRemediateCmd_OperatorVersionEnforcement(t *testing.T) {
 
 	err = cmdNonPatch.Execute()
 	require.NoError(t, err)
+}
+
+func TestGetOperatorRemediateCmd_Completions(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		expected []string
+		excluded []string
+	}{
+		{
+			name:     "positional action suggests supported actions",
+			args:     []string{"__complete", "operator", "remediate", ""},
+			expected: []string{"annotate", "patch", "quarantine", "revert"},
+		},
+		{
+			name:     "positional action filters lowercase prefix",
+			args:     []string{"__complete", "operator", "remediate", "p"},
+			expected: []string{"patch"},
+			excluded: []string{"annotate", "quarantine", "revert"},
+		},
+		{
+			name:     "positional action is case-sensitive and excludes uppercase prefix",
+			args:     []string{"__complete", "operator", "remediate", "P"},
+			excluded: []string{"patch", "Patch"},
+		},
+		{
+			name:     "positional action stops suggesting after action is given",
+			args:     []string{"__complete", "operator", "remediate", "patch", ""},
+			excluded: []string{"annotate", "patch", "quarantine", "revert"},
+		},
+		{
+			name:     "kind flag lists supported workload kinds",
+			args:     []string{"__complete", "operator", "remediate", "--kind", ""},
+			expected: []string{"Deployment", "StatefulSet", "DaemonSet", "Pod"},
+		},
+		{
+			name:     "kind flag filters by prefix",
+			args:     []string{"__complete", "operator", "remediate", "--kind", "D"},
+			expected: []string{"DaemonSet", "Deployment"},
+			excluded: []string{"Pod", "StatefulSet"},
+		},
+		{
+			name:     "min-severity flag lists supported severities",
+			args:     []string{"__complete", "operator", "remediate", "--min-severity", ""},
+			expected: []string{"Critical", "High", "Medium", "Low", "Unknown"},
+		},
+		{
+			name:     "patch-type flag lists strategic and merge",
+			args:     []string{"__complete", "operator", "remediate", "--patch-type", ""},
+			expected: []string{"strategic", "merge"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := &cobra.Command{Use: "kubescape"}
+			root.AddCommand(GetOperatorCmd(&mocks.MockIKubescape{}))
+
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(io.Discard)
+			root.SetArgs(tt.args)
+			require.NoError(t, root.Execute())
+
+			lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+			for _, exp := range tt.expected {
+				assert.Contains(t, lines, exp)
+			}
+			for _, exc := range tt.excluded {
+				assert.NotContains(t, lines, exc)
+			}
+		})
+	}
 }
