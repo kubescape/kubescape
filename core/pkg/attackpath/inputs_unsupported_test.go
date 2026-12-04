@@ -115,3 +115,65 @@ func TestCollectInputs_CiliumPoliciesAreEvaluatedByTheIndex(t *testing.T) {
 		})
 	}
 }
+
+func calicoTestPolicy(kind, ns, name string, spec map[string]any) workloadinterface.IMetadata {
+	meta := map[string]any{"name": name}
+	if ns != "" {
+		meta["namespace"] = ns
+	}
+	return workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "projectcalico.org/v3", "kind": kind, "metadata": meta, "spec": spec,
+	})
+}
+
+// The Calico policies CollectInputs returns are what an Index evaluates: a
+// supported rule gives a definite answer, and a policy that cannot be modelled
+// keeps it Unknown.
+func TestCollectInputs_CalicoPoliciesAreEvaluatedByTheIndex(t *testing.T) {
+	supported := calicoTestPolicy("NetworkPolicy", "prod", "db-from-web", map[string]any{
+		"selector": "app == 'db'",
+		"ingress":  []any{map[string]any{"action": "Allow", "source": map[string]any{"selector": "app == 'web'"}}},
+	})
+	unsupported := calicoTestPolicy("GlobalNetworkPolicy", "", "cache-pass", map[string]any{
+		"selector": "app == 'cache'",
+		"ingress":  []any{map[string]any{"action": "Pass"}},
+	})
+	inp := CollectInputs(map[string]workloadinterface.IMetadata{
+		supported.GetID(): supported, unsupported.GetID(): unsupported,
+	})
+	if inp.CalicoPolicies.Len() != 2 {
+		t.Fatalf("want 2 Calico policies, got %d", inp.CalicoPolicies.Len())
+	}
+	if len(inp.Policies) != 0 {
+		t.Fatalf("Calico policies must not be decoded as NetworkPolicy, got %v", inp.Policies)
+	}
+
+	idx, errs := networkpolicy.NewIndex(inp.Policies, inp.NpNS)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	idx = idx.WithUnsupportedPolicies(inp.UnsupportedPolicies).WithCalicoPolicies(inp.CalicoPolicies)
+
+	ep := func(app string) networkpolicy.Endpoint {
+		return networkpolicy.Endpoint{Namespace: "prod", Name: app, Labels: map[string]string{"app": app}}
+	}
+	// The unmodelled global Pass policy may apply anywhere, so even the
+	// supported policy's answer is only the evaluated part of the story.
+	got, _, ing := idx.Reaches(ep("web"), ep("db"), &networkpolicy.PortSpec{Port: 80})
+	if got != networkpolicy.Unknown || ing.Uncertainty.Providers != "calico" {
+		t.Fatalf("got %s, want Unknown with Calico uncertainty: %+v", got, ing)
+	}
+
+	// Without the unmodelled policy the supported one decides.
+	only := CollectInputs(map[string]workloadinterface.IMetadata{supported.GetID(): supported})
+	idx, _ = networkpolicy.NewIndex(only.Policies, only.NpNS)
+	idx = idx.WithUnsupportedPolicies(only.UnsupportedPolicies).WithCalicoPolicies(only.CalicoPolicies)
+	for _, tt := range []struct {
+		src  string
+		want networkpolicy.Verdict
+	}{{"web", networkpolicy.Allowed}, {"other", networkpolicy.Denied}} {
+		if got, _, ing := idx.Reaches(ep(tt.src), ep("db"), &networkpolicy.PortSpec{Port: 80}); got != tt.want {
+			t.Errorf("%s -> db: got %s, want %s: %+v", tt.src, got, tt.want, ing)
+		}
+	}
+}
