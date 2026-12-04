@@ -186,9 +186,10 @@ var regoCELParityControls = []regoCELControl{
 		rules:     []string{"linux-hardening"},
 		gap:       true,
 		divergence: "the Rego rule flags a container with no seccomp profile at pod or container level even when it " +
-			"drops capabilities; the CEL policy counts any one of seccomp, SELinux, AppArmor or a capabilities " +
-			"drop as hardening, so such a container fails the Rego and passes the policy",
+			"drops capabilities or has a valid AppArmor annotation; CEL counts seccomp, SELinux, AppArmor or a " +
+			"capabilities drop as hardening, so these containers fail Rego and pass the policy",
 		expect: []string{
+			"linux-hardening/apparmor-only-no-seccomp /v1//Pod/audit-pod-apparmor-only: rego=failed cel=passed",
 			"linux-hardening/issue-container-with-capabilities-no-seccomp /v1//Pod/linkerd-app-pod: rego=failed cel=passed",
 		},
 	},
