@@ -13,6 +13,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
+	"github.com/kubescape/kubescape/v4/internal/ghactions"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 )
@@ -575,45 +576,20 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 // stripAnnotationControls removes non-printable ASCII control characters (except tab, CR, and LF)
 // and DEL to prevent command truncation or terminal sequence injection (CWE-150).
 func stripAnnotationControls(s string) string {
-	hasControl := false
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			hasControl = true
-			break
-		}
-	}
-	if !hasControl {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
+	return ghactions.StripControlChars(s)
 }
 
 // escapeAnnotationData escapes the message portion of a workflow command,
 // where only %, CR and LF break the command syntax.
 func escapeAnnotationData(s string) string {
-	s = stripAnnotationControls(s)
-	s = strings.ReplaceAll(s, "%", "%25")
-	s = strings.ReplaceAll(s, "\r", "%0D")
-	s = strings.ReplaceAll(s, "\n", "%0A")
-	return s
+	return ghactions.EscapeWorkflowData(s)
 }
 
 // escapeAnnotationProperty escapes a workflow-command property value, which in
 // addition to the data escapes must mask ',' and ':' — the property
 // delimiters.
 func escapeAnnotationProperty(s string) string {
-	s = escapeAnnotationData(s)
-	s = strings.ReplaceAll(s, ",", "%2C")
-	s = strings.ReplaceAll(s, ":", "%3A")
-	return s
+	return ghactions.EscapeWorkflowProperty(s)
 }
 
 // CloseWriter closes the annotations output writer, returning any error from
