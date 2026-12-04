@@ -688,16 +688,7 @@ func parseControlIDs(raw any, present bool) ([]string, *mcp.CallToolResult) {
 // property that accepts either a comma-separated string or an array of strings.
 func withControlIDsProperty(desc string) mcp.ToolOption {
 	return func(t *mcp.Tool) {
-		t.InputSchema.Properties["control_ids"] = map[string]any{
-			"anyOf": []any{
-				map[string]any{"type": "string"},
-				map[string]any{
-					"type":  "array",
-					"items": map[string]any{"type": "string"},
-				},
-			},
-			"description": desc,
-		}
+		withOptionalNamedControlIDsProperty("control_ids", desc)(t)
 		t.InputSchema.Required = append(t.InputSchema.Required, "control_ids")
 	}
 }
@@ -705,8 +696,18 @@ func withControlIDsProperty(desc string) mcp.ToolOption {
 // withOptionalControlIDsProperty adds control_ids to the tool schema as an optional
 // property that accepts either a comma-separated string or an array of strings.
 func withOptionalControlIDsProperty(desc string) mcp.ToolOption {
+	return withOptionalNamedControlIDsProperty("control_ids", desc)
+}
+
+// withOptionalSkipControlIDsProperty adds skip_control_ids to the tool schema as an optional
+// property that accepts either a comma-separated string or an array of strings.
+func withOptionalSkipControlIDsProperty(desc string) mcp.ToolOption {
+	return withOptionalNamedControlIDsProperty("skip_control_ids", desc)
+}
+
+func withOptionalNamedControlIDsProperty(name, desc string) mcp.ToolOption {
 	return func(t *mcp.Tool) {
-		t.InputSchema.Properties["control_ids"] = map[string]any{
+		t.InputSchema.Properties[name] = map[string]any{
 			"anyOf": []any{
 				map[string]any{"type": "string"},
 				map[string]any{
