@@ -18,6 +18,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
+	"github.com/kubescape/kubescape/v4/internal/ghactions"
 )
 
 const (
@@ -274,6 +275,7 @@ func writeTable(w io.Writer, result pss.NamespaceResult, verbose bool) error {
 
 // escapeMarkdownCell escapes characters that could break Markdown table cells or inject HTML.
 func escapeMarkdownCell(s string) string {
+	s = ghactions.StripControlChars(s)
 	r := strings.NewReplacer(
 		`\`, `\\`,
 		`|`, `\|`,

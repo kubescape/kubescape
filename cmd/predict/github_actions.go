@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
+	"github.com/kubescape/kubescape/v4/internal/ghactions"
 )
 
 const (
@@ -69,12 +70,14 @@ func buildGitHubActionsProps(src *pss.Source, title string) string {
 		if file == "" {
 			file = src.File
 		}
-		parts = append(parts, "file="+escapeWorkflowProperty(file))
-		if src.Line > 0 {
-			parts = append(parts, fmt.Sprintf("line=%d", src.Line))
-		}
-		if src.Column > 0 {
-			parts = append(parts, fmt.Sprintf("col=%d", src.Column))
+		if ghactions.StripControlChars(file) == file {
+			parts = append(parts, "file="+escapeWorkflowProperty(file))
+			if src.Line > 0 {
+				parts = append(parts, fmt.Sprintf("line=%d", src.Line))
+			}
+			if src.Column > 0 {
+				parts = append(parts, fmt.Sprintf("col=%d", src.Column))
+			}
 		}
 	}
 	parts = append(parts, "title="+escapeWorkflowProperty(title))
@@ -90,21 +93,11 @@ func buildGitHubActionsMessage(result pss.NamespaceResult, r pss.WorkloadResult,
 }
 
 func escapeWorkflowData(s string) string {
-	return strings.NewReplacer(
-		"%", "%25",
-		"\r", "%0D",
-		"\n", "%0A",
-	).Replace(s)
+	return ghactions.EscapeWorkflowData(s)
 }
 
 func escapeWorkflowProperty(s string) string {
-	return strings.NewReplacer(
-		"%", "%25",
-		"\r", "%0D",
-		"\n", "%0A",
-		":", "%3A",
-		",", "%2C",
-	).Replace(s)
+	return ghactions.EscapeWorkflowProperty(s)
 }
 
 func appendPredictStepSummary(result pss.NamespaceResult) error {
@@ -154,7 +147,7 @@ func appendPredictStepSummary(result pss.NamespaceResult) error {
 
 func buildPredictStepSummary(result pss.NamespaceResult) string {
 	var sb strings.Builder
-	ns := result.Namespace
+	ns := ghactions.StripControlChars(result.Namespace)
 	if ns == "" {
 		ns = "(local files)"
 	}

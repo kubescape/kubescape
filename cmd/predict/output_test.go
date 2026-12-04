@@ -266,6 +266,40 @@ func TestWriteMarkdown(t *testing.T) {
 		assert.Contains(t, out, "Baseline (incomplete; see decode warnings)")
 		assert.Contains(t, out, "| Unevaluated | 1 |")
 	})
+
+	t.Run("strips raw control characters from markdown cells", func(t *testing.T) {
+		unsafe := pss.NamespaceResult{
+			Namespace:             "team-a\x07",
+			TargetLevel:           pss.Restricted,
+			TotalWorkloads:        1,
+			FailingWorkloads:      1,
+			CurrentEffectiveLevel: pss.Baseline,
+			DecodeWarnings:        []string{"warn\x1b[2K\x00"},
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Deployment",
+					Name:     "api\x1b[2K\x00",
+					PassesAt: pss.Baseline,
+					Violations: []pss.Violation{
+						{
+							Check:       "RunAsNonRoot\x7f",
+							Container:   "app\x07",
+							Level:       pss.Restricted,
+							Description: "desc\x1b[31m\x00\x7f",
+						},
+					},
+				},
+			},
+		}
+		var buf bytes.Buffer
+		require.NoError(t, writeMarkdown(&buf, unsafe, false))
+		out := buf.String()
+		assert.Contains(t, out, "team-a/Deployment/api[2K")
+		assert.Contains(t, out, "| app |")
+		for _, bad := range []string{"\x00", "\x07", "\x1b", "\x7f"} {
+			assert.NotContains(t, out, bad)
+		}
+	})
 }
 
 func TestWriteGitHubActions(t *testing.T) {
@@ -298,6 +332,52 @@ func TestWriteGitHubActions(t *testing.T) {
 		require.NoError(t, writeGitHubActions(&buf, res))
 		out := buf.String()
 		assert.Contains(t, out, "::error file=manifests/deploy.yaml,line=12,col=5,title=PSS Restricted%3A Capabilities%3Acap%2Ccheck%251::team-a/Deployment/api (container app): 100%25 bad%0Aline2\n")
+	})
+
+	t.Run("strips raw control characters from properties, messages, and step summary", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		summaryPath := filepath.Join(dir, "summary.md")
+		t.Setenv(githubActionsStepSummaryEnvVar, summaryPath)
+
+		res := pss.NamespaceResult{
+			Namespace:        "team-a\x07",
+			TargetLevel:      pss.Restricted,
+			TotalWorkloads:   1,
+			FailingWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Deployment",
+					Name:     "api\x1b[2K\x00",
+					PassesAt: pss.Baseline,
+					Source:   &pss.Source{File: "manifests/app\x1b[2K\x00.yaml", Line: 4, Column: 2},
+					Violations: []pss.Violation{
+						{
+							Check:       "Capabilities\x7f",
+							Container:   "app\x07",
+							Level:       pss.Restricted,
+							Description: "msg\x00line1\nline2",
+						},
+					},
+				},
+			},
+		}
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitHubActions(&buf, res))
+		out := buf.String()
+		assert.Contains(t, out, "::error title=PSS Restricted%3A Capabilities::team-a/Deployment/api[2K (container app): msgline1%0Aline2\n")
+		assert.NotContains(t, out, "file=")
+		assert.NotContains(t, out, "line=")
+		assert.NotContains(t, out, "col=")
+		for _, bad := range []string{"\x00", "\x07", "\x1b", "\x7f"} {
+			assert.NotContains(t, out, bad)
+		}
+
+		summaryBytes, err := os.ReadFile(summaryPath)
+		require.NoError(t, err)
+		assert.Contains(t, string(summaryBytes), "- **Namespace:** team-a\n")
+		assert.NotContains(t, string(summaryBytes), "\x07")
 	})
 
 	t.Run("caps annotations at 10 and emits overflow and unevaluated warnings", func(t *testing.T) {

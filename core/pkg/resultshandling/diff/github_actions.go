@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/kubescape/kubescape/v4/internal/ghactions"
 )
 
 const (
@@ -213,38 +215,13 @@ func appendStepSummary(render func() (string, error)) error {
 // stripWorkflowControls removes non-printable ASCII control characters (except tab, CR, and LF)
 // and DEL to prevent workflow command truncation or terminal escape injection (CWE-150).
 func stripWorkflowControls(s string) string {
-	hasControl := false
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			hasControl = true
-			break
-		}
-	}
-	if !hasControl {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
+	return ghactions.StripControlChars(s)
 }
 
 func escapeWorkflowData(s string) string {
-	s = stripWorkflowControls(s)
-	s = strings.ReplaceAll(s, "%", "%25")
-	s = strings.ReplaceAll(s, "\r", "%0D")
-	s = strings.ReplaceAll(s, "\n", "%0A")
-	return s
+	return ghactions.EscapeWorkflowData(s)
 }
 
 func escapeWorkflowProperty(s string) string {
-	s = escapeWorkflowData(s)
-	s = strings.ReplaceAll(s, ",", "%2C")
-	s = strings.ReplaceAll(s, ":", "%3A")
-	return s
+	return ghactions.EscapeWorkflowProperty(s)
 }
