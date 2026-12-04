@@ -743,7 +743,7 @@ func TestGitHubActionsActionPrintNilReport(t *testing.T) {
 	assert.NotPanics(t, func() {
 		err := gp.ActionPrint(context.Background(), session, nil)
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "only supported for configuration scanning")
+		assert.Contains(t, err.Error(), "requires configuration or image scan results")
 	})
 }
 
@@ -1057,24 +1057,24 @@ func TestGitHubActionsActionPrint_MissingReportValidationPrecedence(t *testing.T
 	// Nil session returns input-validation error; verifies input error takes precedence over writer error
 	err := gp.ActionPrint(ctx, nil, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "only supported for configuration scanning")
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
 	assert.NotContains(t, err.Error(), "output writer is nil")
 
 	// Nil report in session returns input-validation error; verifies input error takes precedence over writer error
 	sessionWithNilReport := &cautils.OPASessionObj{Report: nil}
 	err = gp.ActionPrint(ctx, sessionWithNilReport, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "only supported for configuration scanning")
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
 	assert.NotContains(t, err.Error(), "output writer is nil")
 
 	// Empty image data when no valid report is provided returns input-validation error
 	err = gp.ActionPrint(ctx, nil, []cautils.ImageScanData{})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "only supported for configuration scanning")
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
 
 	err = gp.ActionPrint(ctx, sessionWithNilReport, []cautils.ImageScanData{})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "only supported for configuration scanning")
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
 }
 
 func TestGitHubActionsActionPrint_PreservesOutputFileOnInvalidInput(t *testing.T) {
@@ -1091,7 +1091,7 @@ func TestGitHubActionsActionPrint_PreservesOutputFileOnInvalidInput(t *testing.T
 	sessionWithNilReport := &cautils.OPASessionObj{Report: nil}
 	err := gp.ActionPrint(context.Background(), sessionWithNilReport, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "only supported for configuration scanning")
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
 
 	// File content must remain completely unchanged
 	contents, err := os.ReadFile(filePath)
@@ -1101,7 +1101,7 @@ func TestGitHubActionsActionPrint_PreservesOutputFileOnInvalidInput(t *testing.T
 	// Also verify with nil session
 	err = gp.ActionPrint(context.Background(), nil, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "only supported for configuration scanning")
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
 
 	contents, err = os.ReadFile(filePath)
 	require.NoError(t, err)
