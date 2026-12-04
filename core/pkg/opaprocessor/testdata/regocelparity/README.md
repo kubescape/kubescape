@@ -53,7 +53,10 @@ later refresh does not undo them.
   VAP's `matchConstraints` name concrete versions where regolibrary's rule match
   uses `apiVersions: ["*"]`, so on the old version the fixture reached the Rego
   side and not the CEL side, and the case compared nothing at all. On `batch/v1`
-  and `storage.k8s.io/v1` they compare, and they agree.
+  and `storage.k8s.io/v1` they compare, and they agree. The Agent Sandbox fixtures
+  are on `agents.x-k8s.io/v1beta1` and `extensions.agents.x-k8s.io/v1beta1`, which
+  are those CRDs' current versions and the ones the policies match, so they are left
+  as they are.
 - **One renamed Service.** In
   `ensure-https-loadbalancers-encrypted-with-tls-aws/test/failed_multiple_loadbalancers`
   both fixtures were `Service/api` with no namespace, so they shared a resource
