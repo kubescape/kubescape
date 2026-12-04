@@ -196,15 +196,21 @@ type KubescapeMcpserver struct {
 	ksClient    spdxv1beta1.SpdxV1beta1Interface
 	// ksClientInit overrides newKsClient for this server instance; used by
 	// tests. Nil means use newKsClient.
-	ksClientInit   func() (spdxv1beta1.SpdxV1beta1Interface, error)
-	k8sClientMu    sync.Mutex
-	k8sClient      *k8sinterface.KubernetesApi
-	policyGetterMu sync.Mutex
-	policyGetter   getter.IPolicyGetter
-	scanSemMu      sync.Mutex
-	scanSem        *semaphore.Weighted
-	scanCtxMu      sync.Mutex
-	scanCtxs       map[string]*scanCtxState
+	ksClientInit       func() (spdxv1beta1.SpdxV1beta1Interface, error)
+	k8sClientMu        sync.Mutex
+	k8sClient          *k8sinterface.KubernetesApi
+	policyGetterMu     sync.Mutex
+	policyGetter       getter.IPolicyGetter
+	scanSemMu          sync.Mutex
+	scanSem            *semaphore.Weighted
+	scanCtxMu          sync.Mutex
+	scanCtxs           map[string]*scanCtxState
+	imageScanMu        sync.Mutex
+	imageScanSvc       imageScanner
+	imageScanInit      func(ctx context.Context) (imageScanner, error)
+	imageScanInitState *imageScanInitState
+	imageScans         imageScanStore
+	imageScanSyncGrace time.Duration
 
 	// storageToolList holds storage's read tools; see storageTools.
 	storageToolsOnce sync.Once
@@ -1319,6 +1325,8 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		return ksServer.GenerateVAP(ctx, arguments)
 	case "explain_control":
 		return ksServer.ExplainControl(ctx, arguments)
+	case "scan_image":
+		return ksServer.callScanImage(ctx, arguments)
 	default:
 		return nil, fmt.Errorf("unknown tool: %s", name)
 	}
@@ -1330,6 +1338,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 func registerTools(ksServer *KubescapeMcpserver) {
 	createScanResultsTool(ksServer)
 	createVulnerabilityToolsAndResources(ksServer)
+	createImageScanningTools(ksServer)
 	createConfigurationsToolsAndResources(ksServer)
 	createRuntimeToolsAndResources(ksServer)
 	createRBACScanningTools(ksServer)
