@@ -909,3 +909,63 @@ func TestGetPatchCmd_FlagCompletions(t *testing.T) {
 		})
 	}
 }
+
+func Test_validateImagePatchInfo_OutputPathMustNotBeDirectoryForOCI(t *testing.T) {
+	dir := t.TempDir()
+	patchInfo := &metav1.PatchInfo{
+		Image:      "nginx:1.22",
+		Timeout:    testPatchTimeout,
+		OutputMode: "oci",
+		OutputPath: dir,
+	}
+	err := validateImagePatchInfo(patchInfo)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is a directory, not a file")
+}
+
+func Test_validateImagePatchInfo_OutputPathAllowsExistingDirectoryForLocal(t *testing.T) {
+	dir := t.TempDir()
+	patchInfo := &metav1.PatchInfo{
+		Image:      "nginx:1.22",
+		Timeout:    testPatchTimeout,
+		OutputMode: "local",
+		OutputPath: dir,
+	}
+	err := validateImagePatchInfo(patchInfo)
+	assert.NoError(t, err)
+}
+
+func Test_validateImagePatchInfo_OutputPathAllowsMissingParentForOCIAndLocal(t *testing.T) {
+	base := t.TempDir()
+
+	ociInfo := &metav1.PatchInfo{
+		Image:      "nginx:1.22",
+		Timeout:    testPatchTimeout,
+		OutputMode: "oci",
+		OutputPath: base + "/missing/out.tar",
+	}
+	assert.NoError(t, validateImagePatchInfo(ociInfo))
+
+	localInfo := &metav1.PatchInfo{
+		Image:      "nginx:1.22",
+		Timeout:    testPatchTimeout,
+		OutputMode: "local",
+		OutputPath: base + "/missing/rootfs",
+	}
+	assert.NoError(t, validateImagePatchInfo(localInfo))
+}
+
+func Test_validateImagePatchInfo_OutputPathIgnoredForDockerAndImageModes(t *testing.T) {
+	base := t.TempDir()
+	missing := base + "/missing/out.tar"
+
+	for _, mode := range []string{"docker", "image"} {
+		patchInfo := &metav1.PatchInfo{
+			Image:      "nginx:1.22",
+			Timeout:    testPatchTimeout,
+			OutputMode: mode,
+			OutputPath: missing,
+		}
+		assert.NoError(t, validateImagePatchInfo(patchInfo), "mode=%s", mode)
+	}
+}
