@@ -533,7 +533,10 @@ func isListEnvelope(doc []byte) bool {
 	}
 	obj, ok := converted.(map[string]any)
 	if !ok {
-		return false
+		// readYamlFile reads each item of a sequence document, and those
+		// items aren't at a document root either.
+		_, isSequence := converted.([]any)
+		return isSequence
 	}
 	_, isList, err := listEnvelopeKind(obj)
 	return isList || err != nil

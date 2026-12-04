@@ -153,6 +153,12 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 			continue
 		}
 		doc := manifestDocument{sourceIndex: i}
+		// The scanner reads every manifest in a sequence document, so the
+		// workload indexes stop matching documents. Refuse it like a List.
+		var items []any
+		if n.Kind == yaml.SequenceNode && n.Decode(&items) == nil && sequenceHoldsManifest(items) {
+			return nil, fmt.Errorf("unsupported YAML edit: resources inside a YAML list")
+		}
 		var obj map[string]any
 		// Valid non-workload YAML may use complex keys. Keep it in nonempty
 		// without blocking workload documents.
@@ -175,6 +181,24 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 		return workloads, nil
 	}
 	return nonempty, nil
+}
+
+// sequenceHoldsManifest reports whether a sequence, or a sequence inside it,
+// holds a Kubernetes object.
+func sequenceHoldsManifest(items []any) bool {
+	for _, item := range items {
+		switch v := item.(type) {
+		case map[string]any:
+			if objectsenvelopes.NewObject(v) != nil {
+				return true
+			}
+		case []any:
+			if sequenceHoldsManifest(v) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func newYAMLSource(text string, docs []yaml.Node) *yamlSource {
