@@ -243,11 +243,26 @@ try {
 }
 
 
-# Update user PATH if needed
-$currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
+# Update user PATH if needed.
+# Read and write HKCU\Environment\Path directly. The user Path is usually
+# REG_EXPAND_SZ with entries such as %USERPROFILE%\AppData\Local\Microsoft\WindowsApps.
+# [Environment]::GetEnvironmentVariable expands those references and
+# SetEnvironmentVariable always writes REG_SZ, so a round trip through them
+# replaces every %VAR% entry with its current value for good.
+$envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+$currentPath = $envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+$pathKind = if ($null -ne $envKey.GetValue('Path')) { $envKey.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
 $normalizedBaseDir = $BASE_DIR.TrimEnd('\')
-$pathList = if ([string]::IsNullOrEmpty($currentPath)) { @() } else {
-    $currentPath -split ';' | Where-Object { $_ } | ForEach-Object { $_.Trim().TrimEnd('\') }
+# Windows expands %VAR% references only in a REG_EXPAND_SZ Path. Expand the
+# whole value before splitting it, as Windows does, so a variable that holds
+# several directories is compared entry by entry.
+$expandedPath = if ($pathKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+    [Environment]::ExpandEnvironmentVariables($currentPath)
+} else {
+    $currentPath
+}
+$pathList = if ([string]::IsNullOrEmpty($expandedPath)) { @() } else {
+    $expandedPath -split ';' | Where-Object { $_ } | ForEach-Object { $_.Trim().TrimEnd('\') }
 }
 
 if ($normalizedBaseDir -notin $pathList) {
@@ -272,7 +287,28 @@ if ($normalizedBaseDir -notin $pathList) {
         } else {
             "$currentPath;$BASE_DIR"
         }
-        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+        $envKey.SetValue('Path', $newPath, $pathKind)
+        # Writing the registry value does not notify running programs. Broadcast
+        # WM_SETTINGCHANGE ("Environment") so new shells started from Explorer
+        # pick up the new Path, without changing any other user setting.
+        # SendMessageTimeout returns zero when it fails or times out.
+        $notified = $false
+        try {
+            if (-not ('KubescapeInstaller.NativeMethods' -as [type])) {
+                Add-Type -Namespace KubescapeInstaller -Name NativeMethods -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+            }
+            $broadcastResult = [UIntPtr]::Zero
+            $sent = [KubescapeInstaller.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 0x2, 5000, [ref]$broadcastResult)
+            $notified = $sent -ne [IntPtr]::Zero
+        } catch {
+            $notified = $false
+        }
+        if (-not $notified) {
+            Write-Host "Could not notify running programs of the PATH change. If a new terminal does not find kubescape, sign out and back in." -ForegroundColor Yellow
+        }
         $env:Path = if ([string]::IsNullOrEmpty($env:Path)) {
             $BASE_DIR
         } else {
@@ -284,6 +320,7 @@ if ($normalizedBaseDir -notin $pathList) {
         Write-Host "Remember to add $BASE_DIR to your PATH manually or rerun with -y" -ForegroundColor Yellow
     }
 }
+$envKey.Dispose()
 
 Write-Host "`nFinished Installation." -ForegroundColor Green
 
