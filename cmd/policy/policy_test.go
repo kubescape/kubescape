@@ -446,3 +446,56 @@ func TestPolicy_ArgumentErrorsPrintUsage(t *testing.T) {
 		})
 	}
 }
+
+func TestGetPolicyCmd_FlagCompletions(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		expected []string
+		excluded []string
+	}{
+		{
+			name:     "init language lists rego and cel",
+			args:     []string{"__complete", "policy", "init", "--language", ""},
+			expected: []string{"rego", "cel"},
+		},
+		{
+			name:     "init language preserves uppercase prefix",
+			args:     []string{"__complete", "policy", "init", "--language", "C"},
+			expected: []string{"Cel"},
+			excluded: []string{"rego"},
+		},
+		{
+			name:     "init kind lists supported kinds",
+			args:     []string{"__complete", "policy", "init", "--kind", ""},
+			expected: []string{"Pod", "Deployment", "DaemonSet", "StatefulSet", "Job", "CronJob"},
+		},
+		{
+			name:     "init kind filters by prefix",
+			args:     []string{"__complete", "policy", "init", "--kind", "D"},
+			expected: []string{"DaemonSet", "Deployment"},
+			excluded: []string{"Pod", "Job"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := &cobra.Command{Use: "kubescape"}
+			root.AddCommand(GetPolicyCmd())
+
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(&bytes.Buffer{})
+			root.SetArgs(tt.args)
+			require.NoError(t, root.Execute())
+
+			lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+			for _, exp := range tt.expected {
+				assert.Contains(t, lines, exp)
+			}
+			for _, exc := range tt.excluded {
+				assert.NotContains(t, lines, exc)
+			}
+		})
+	}
+}
