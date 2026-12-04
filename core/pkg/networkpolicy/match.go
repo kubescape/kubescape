@@ -88,6 +88,11 @@ func (idx *Index) peerMatches(peer networkingv1.NetworkPolicyPeer, policyNamespa
 	case peer.PodSelector != nil:
 		// A podSelector with no namespaceSelector only ever selects pods in
 		// the same namespace as the policy that declares it.
+		if candidate.Namespace == "" {
+			// An endpoint with no namespace is one whose namespace is unknown,
+			// not one in an empty namespace: it may be in the policy's own.
+			return false, false
+		}
 		if candidate.Namespace != policyNamespace {
 			return false, true
 		}

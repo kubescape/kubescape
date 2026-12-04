@@ -243,7 +243,9 @@ func TestCilium_AnyPortQueryUsesTheRulePortBoundaries(t *testing.T) {
 // ---- 7: deny behaviour and precedence ----
 
 func TestCilium_Deny(t *testing.T) {
-	allowAll := m{"endpointSelector": matchLabels("app", "db"), "ingress": l{m{}}}
+	// An entry with no peers and no ports grants nothing in Cilium, so allow
+	// everything in the namespace with an explicit empty peer selector.
+	allowAll := m{"endpointSelector": matchLabels("app", "db"), "ingress": l{m{"fromEndpoints": l{m{}}}}}
 	t.Run("deny overrides an allow in another Cilium policy", func(t *testing.T) {
 		idx := buildCilium(t, nil, nil,
 			cnp("prod", "allow-all", allowAll),
@@ -556,7 +558,7 @@ func TestCilium_WithUnsupportedPolicies(t *testing.T) {
 			if strings.Contains(ing.Reason, "CiliumNetworkPolicy") || !strings.Contains(ing.Reason, "projectcalico.org/NetworkPolicy prod/calico") {
 				t.Errorf("reason = %q", ing.Reason)
 			}
-			if !strings.Contains(ing.Reason, "NetworkPolicy evaluation alone gave allowed") {
+			if !strings.Contains(ing.Reason, "NetworkPolicy and Cilium policy evaluation alone gave allowed") {
 				t.Errorf("the Cilium outcome was lost: %q", ing.Reason)
 			}
 		})
@@ -942,5 +944,269 @@ func TestCilium_DenyWithHostNetworkIsUnknown(t *testing.T) {
 		// the hostNetwork source, and the deny is for another port.
 		ingressOnly := buildCilium(t, nil, nil, policy)
 		wantVerdict(t, ingressOnly, host(bad), db, tcp(81), Allowed)
+	})
+}
+
+// ---- CodeRabbit findings ----
+
+func TestCilium_EmptyRuleEntriesGrantNothing(t *testing.T) {
+	selDB := matchLabels("app", "db")
+	selWeb := matchLabels("app", "web")
+	t.Run("empty ingress allow entry isolates and allows nothing", func(t *testing.T) {
+		idx := buildCilium(t, nil, nil, cnp("prod", "p", m{"endpointSelector": selDB, "ingress": l{m{}}}))
+		wantVerdict(t, idx, web, db, tcp(80), Denied)
+		wantVerdict(t, idx, web, mon, tcp(80), Allowed) // not selected
+	})
+	t.Run("empty egress allow entry isolates and allows nothing", func(t *testing.T) {
+		idx := buildCilium(t, nil, nil, cnp("prod", "p", m{"endpointSelector": selWeb, "egress": l{m{}}}))
+		wantVerdict(t, idx, web, db, tcp(80), Denied)
+		wantVerdict(t, idx, db, web, tcp(80), Allowed)
+	})
+	t.Run("empty deny entries deny nothing", func(t *testing.T) {
+		idx := buildCilium(t, nil, nil, cnp("prod", "p", m{
+			"endpointSelector":  selDB,
+			"enableDefaultDeny": m{"ingress": false, "egress": false},
+			"ingressDeny":       l{m{}},
+			"egressDeny":        l{m{}},
+		}))
+		wantVerdict(t, idx, web, db, tcp(80), Allowed)
+		wantVerdict(t, idx, db, web, tcp(80), Allowed)
+	})
+	t.Run("empty deny entry still isolates by default", func(t *testing.T) {
+		idx := buildCilium(t, nil, nil, cnp("prod", "p", m{"endpointSelector": selDB, "ingressDeny": l{m{}}}))
+		wantVerdict(t, idx, web, db, tcp(80), Denied)
+	})
+	t.Run("an empty entry next to a real one changes nothing", func(t *testing.T) {
+		idx := buildCilium(t, nil, nil, cnp("prod", "p", m{
+			"endpointSelector": selDB,
+			"ingress":          l{m{}, m{"fromEndpoints": l{selWeb}}},
+		}))
+		wantVerdict(t, idx, web, db, tcp(80), Allowed)
+		wantVerdict(t, idx, bad, db, tcp(80), Denied)
+	})
+	t.Run("an explicit empty peer selector still means every pod in the namespace", func(t *testing.T) {
+		idx := buildCilium(t, nil, nil, cnp("prod", "p", m{"endpointSelector": selDB, "ingress": l{m{"fromEndpoints": l{m{}}}}}))
+		wantVerdict(t, idx, bad, db, tcp(80), Allowed)
+		wantVerdict(t, idx, dev, db, tcp(80), Denied)
+	})
+	t.Run("ports alone still allow every peer", func(t *testing.T) {
+		idx := buildCilium(t, nil, nil, cnp("prod", "p", m{"endpointSelector": selDB, "ingress": l{m{"toPorts": ports("TCP", "80")}}}))
+		wantVerdict(t, idx, dev, db, tcp(80), Allowed)
+		wantVerdict(t, idx, dev, db, tcp(81), Denied)
+	})
+}
+
+func TestPeerMatching_UnknownCandidateNamespaceIsIndeterminate(t *testing.T) {
+	noNS := Endpoint{Name: "web", Labels: map[string]string{"app": "web"}}
+	k8s := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "allow-web", Namespace: "prod"},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}},
+			Ingress:     []networkingv1.NetworkPolicyIngressRule{{From: []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}}}}},
+		},
+	}
+	t.Run("kubernetes pod-only peer", func(t *testing.T) {
+		idx := buildCilium(t, []*networkingv1.NetworkPolicy{k8s}, nil)
+		if d := idx.AllowsIngress(web, db, tcp(80)); d.Verdict != Allowed {
+			t.Errorf("known matching namespace: %+v", d)
+		}
+		if d := idx.AllowsIngress(dev, db, tcp(80)); d.Verdict != Denied {
+			t.Errorf("known other namespace: %+v", d)
+		}
+		if d := idx.AllowsIngress(noNS, db, tcp(80)); d.Verdict != Unknown {
+			t.Errorf("unknown namespace must not be a definite mismatch: %+v", d)
+		}
+	})
+	t.Run("cilium fromEndpoints allow", func(t *testing.T) {
+		idx := buildCilium(t, nil, nil, cnp("prod", "p", ingressFromWeb80))
+		if d := idx.AllowsIngress(noNS, db, tcp(80)); d.Verdict != Unknown {
+			t.Errorf("not a false Denied: %+v", d)
+		}
+	})
+	t.Run("cilium fromEndpoints deny", func(t *testing.T) {
+		idx := buildCilium(t, nil, nil, cnp("prod", "deny-web", m{
+			"endpointSelector":  matchLabels("app", "db"),
+			"enableDefaultDeny": m{"ingress": false},
+			"ingressDeny":       l{m{"fromEndpoints": l{matchLabels("app", "web")}}},
+		}))
+		if d := idx.AllowsIngress(web, db, tcp(80)); d.Verdict != Denied {
+			t.Errorf("known matching namespace: %+v", d)
+		}
+		if d := idx.AllowsIngress(dev, db, tcp(80)); d.Verdict != Allowed {
+			t.Errorf("known other namespace: %+v", d)
+		}
+		if d := idx.AllowsIngress(noNS, db, tcp(80)); d.Verdict != Unknown {
+			t.Errorf("the deny may apply, so not a false Allowed: %+v", d)
+		}
+	})
+}
+
+func TestCilium_ConflictingSourceSelectors(t *testing.T) {
+	cache := Endpoint{Namespace: "prod", Name: "cache", Labels: map[string]string{"app": "cache"}}
+	spec := func(ml m) m {
+		return m{"endpointSelector": m{"matchLabels": ml}, "ingress": l{m{"fromEndpoints": l{m{}}}}}
+	}
+	for _, tt := range []struct {
+		name      string
+		labels    m
+		modelled  bool
+		wantForDB Verdict
+	}{
+		{"any: alone", m{"any:app": "db"}, true, Allowed},
+		{"k8s: alone", m{"k8s:app": "db"}, true, Allowed},
+		{"both with the same value", m{"any:app": "db", "k8s:app": "db"}, true, Allowed},
+		{"both with conflicting values", m{"any:app": "db", "k8s:app": "cache"}, false, Unknown},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			obj := cnp("prod", "p", spec(tt.labels))
+			c, _ := CiliumPoliciesFromResources(resourceMap(obj))
+			if c.policies[0].modelled != tt.modelled {
+				t.Fatalf("modelled = %v (%s)", c.policies[0].modelled, c.policies[0].reason)
+			}
+			idx := buildCilium(t, nil, nil, obj)
+			// A pod matching only one of the conflicting values, and one matching neither.
+			for _, dst := range []Endpoint{db, cache} {
+				want := tt.wantForDB
+				if tt.modelled && dst.Name != "db" {
+					want = Allowed // not selected: default allow
+				}
+				wantVerdict(t, idx, web, dst, tcp(80), want)
+			}
+			wantVerdict(t, idx, web, Endpoint{Namespace: "prod", Name: "x", Labels: map[string]string{"app": "other"}}, tcp(80), map[bool]Verdict{true: Allowed, false: Unknown}[tt.modelled])
+		})
+	}
+}
+
+func TestCilium_EndPortZeroIsASinglePort(t *testing.T) {
+	policy := func(port m) workloadinterface.IMetadata {
+		return cnp("prod", "p", m{"endpointSelector": matchLabels("app", "db"),
+			"ingress": l{m{"toPorts": l{m{"ports": l{port}}}}}})
+	}
+	omitted := buildCilium(t, nil, nil, policy(m{"port": "80", "protocol": "TCP"}))
+	zero := buildCilium(t, nil, nil, policy(m{"port": "80", "endPort": float64(0), "protocol": "TCP"}))
+	for _, p := range []int32{79, 80, 81} {
+		a, _, _ := omitted.Reaches(web, db, tcp(p))
+		b, _, _ := zero.Reaches(web, db, tcp(p))
+		want := Denied
+		if p == 80 {
+			want = Allowed
+		}
+		if a != want || b != want {
+			t.Errorf("port %d: omitted=%s endPort0=%s, want %s", p, a, b, want)
+		}
+	}
+	for _, in := range []m{
+		{"port": "80", "endPort": float64(90), "protocol": "TCP"}, // valid range
+	} {
+		if _, err := parseCiliumPort(in); err != nil {
+			t.Errorf("%v: %v", in, err)
+		}
+	}
+	for _, in := range []m{
+		{"port": "90", "endPort": float64(80)}, // reversed
+		{"port": "80", "endPort": float64(-1)},
+		{"port": "70000", "endPort": float64(0)},
+		{"port": "http", "endPort": float64(80)},
+	} {
+		if _, err := parseCiliumPort(in); err == nil {
+			t.Errorf("%v must be rejected", in)
+		}
+	}
+	if got, err := parseCiliumPort(m{"port": "http", "endPort": float64(0)}); err != nil || got[0].Port.StrVal != "http" {
+		t.Errorf("named port with endPort 0: %v %v", got, err)
+	}
+}
+
+func TestWithUnsupportedPolicies_AttachmentIsASnapshot(t *testing.T) {
+	cilium := cnp("prod", "p", ingressFromWeb80)
+	c, _ := CiliumPoliciesFromResources(resourceMap(cilium))
+	build := func(after func(*UnsupportedPolicies)) (*Index, *Index) {
+		u := UnsupportedPolicies{
+			Policies: []UnsupportedPolicy{{calicoNP, "prod", "calico"}},
+			Sources:  []SourceStatus{{ciliumNP, SourceForbidden}},
+		}
+		base, _ := NewIndex(nil, nil)
+		attached := base.WithUnsupportedPolicies(u)
+		after(&u)
+		return attached, attached.WithCiliumPolicies(c)
+	}
+	mutate := func(u *UnsupportedPolicies) {
+		u.Sources[0].State = SourceChecked
+		u.Policies[0].Name = "other"
+		u.Policies = append(u.Policies[:0], UnsupportedPolicy{calicoNP, "prod", "added"})
+	}
+	pristine, pristineThenCilium := build(func(*UnsupportedPolicies) {})
+	mutated, mutatedThenCilium := build(mutate)
+	for _, pair := range [][2]*Index{{pristine, mutated}, {pristineThenCilium, mutatedThenCilium}} {
+		for _, p := range []*PortSpec{tcp(80), nil} {
+			v1, e1, i1 := pair[0].Reaches(web, db, p)
+			v2, e2, i2 := pair[1].Reaches(web, db, p)
+			if v1 != v2 || e1 != e2 || i1 != i2 {
+				t.Fatalf("mutating the caller's input changed the attached index:\n%+v\n%+v", i1, i2)
+			}
+		}
+	}
+	// The attachment-time state is what is kept: the forbidden source still widens.
+	if d := mutatedThenCilium.AllowsIngress(web, db, tcp(80)); d.Uncertainty.Code != UncertaintyUnsupportedPolicy || !strings.Contains(d.Reason, "prod/calico") {
+		t.Errorf("snapshot lost: %+v", d)
+	}
+	// Order of the two calls does not matter.
+	u := UnsupportedPolicies{Sources: []SourceStatus{{ciliumNP, SourceForbidden}}}
+	base, _ := NewIndex(nil, nil)
+	a := base.WithUnsupportedPolicies(u).WithCiliumPolicies(c)
+	b := base.WithCiliumPolicies(c).WithUnsupportedPolicies(u)
+	u.Sources[0].State = SourceChecked
+	_, _, ia := a.Reaches(web, db, tcp(80))
+	_, _, ib := b.Reaches(web, db, tcp(80))
+	if ia != ib || ia.Uncertainty.Code != UncertaintySourceNotVerified {
+		t.Errorf("order dependent or mutated: %+v vs %+v", ia, ib)
+	}
+}
+
+func TestCilium_VerdictAttribution(t *testing.T) {
+	calico := UnsupportedPolicies{Policies: []UnsupportedPolicy{{calicoNP, "prod", "calico"}}}
+	base := func(t *testing.T, k8s []*networkingv1.NetworkPolicy, objs ...workloadinterface.IMetadata) *Index {
+		return buildCilium(t, k8s, nil, objs...).WithUnsupportedPolicies(calico)
+	}
+	denyAllK8s := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "deny", Namespace: "prod"},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+		},
+	}
+	ciliumDeny := cnp("prod", "deny-web", m{
+		"endpointSelector":  matchLabels("app", "db"),
+		"enableDefaultDeny": m{"ingress": false},
+		"ingressDeny":       l{m{"fromEndpoints": l{matchLabels("app", "web")}}},
+	})
+	t.Run("kubernetes denial without Cilium", func(t *testing.T) {
+		if d := buildCilium(t, []*networkingv1.NetworkPolicy{denyAllK8s}, nil).AllowsIngress(web, db, tcp(80)); d.Verdict != Denied {
+			t.Fatalf("%+v", d)
+		}
+		d := base(t, []*networkingv1.NetworkPolicy{denyAllK8s}).AllowsIngress(web, db, tcp(80))
+		if d.Verdict != Unknown || !strings.Contains(d.Reason, "NetworkPolicy evaluation alone gave denied") || strings.Contains(d.Reason, "Cilium policy evaluation") {
+			t.Errorf("%q", d.Reason)
+		}
+	})
+	t.Run("cilium denial without Kubernetes policy, with Calico", func(t *testing.T) {
+		if d := buildCilium(t, nil, nil, ciliumDeny).AllowsIngress(web, db, tcp(80)); d.Verdict != Denied {
+			t.Fatalf("%+v", d)
+		}
+		d := base(t, nil, ciliumDeny).AllowsIngress(web, db, tcp(80))
+		if d.Verdict != Unknown || d.Uncertainty.Providers != "calico" {
+			t.Fatalf("%+v", d)
+		}
+		if !strings.Contains(d.Reason, "NetworkPolicy and Cilium policy evaluation alone gave denied") || strings.Contains(d.Reason, "; NetworkPolicy evaluation alone") {
+			t.Errorf("a Cilium result must not be attributed to NetworkPolicy alone: %q", d.Reason)
+		}
+	})
+	t.Run("a Cilium policy that does not select the endpoint is not credited", func(t *testing.T) {
+		d := base(t, []*networkingv1.NetworkPolicy{denyAllK8s}, cnp("prod", "other", m{
+			"endpointSelector": matchLabels("app", "cache"), "ingress": l{m{"fromEndpoints": l{m{}}}},
+		})).AllowsIngress(web, db, tcp(80))
+		if !strings.Contains(d.Reason, "NetworkPolicy evaluation alone gave denied") || strings.Contains(d.Reason, "Cilium policy evaluation") {
+			t.Errorf("%q", d.Reason)
+		}
 	})
 }

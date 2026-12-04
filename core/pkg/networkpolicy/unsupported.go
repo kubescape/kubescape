@@ -315,7 +315,10 @@ func (idx *Index) WithUnsupportedPolicies(u UnsupportedPolicies) *Index {
 	if idx != nil {
 		*out = *idx
 	}
-	out.unsupportedIn = u
+	// The caller keeps its slices, and rebuildUnsupported reads this copy again
+	// when WithCiliumPolicies runs, so it must be a snapshot. Their elements
+	// are plain values, so a shallow copy is complete.
+	out.unsupportedIn = UnsupportedPolicies{Policies: slices.Clone(u.Policies), Sources: slices.Clone(u.Sources)}
 	out.rebuildUnsupported()
 	return out
 }
@@ -346,7 +349,8 @@ func (idx *Index) applyUncertainty(d Decision, ep Endpoint, dir Direction) Decis
 	if idx == nil {
 		return d
 	}
-	e := idx.unsupported.forEndpointWith(ep, idx.cilium.unresolved(idx, ep, dir).maybe)
+	rel := idx.cilium.unresolved(idx, ep, dir)
+	e := idx.unsupported.forEndpointWith(ep, rel.maybe)
 	if e.uncertainty.Code == "" {
 		return d
 	}
@@ -355,7 +359,13 @@ func (idx *Index) applyUncertainty(d Decision, ep Endpoint, dir Direction) Decis
 		d.Reason += "; " + e.note
 		return d
 	}
-	d.Reason = fmt.Sprintf("%s; NetworkPolicy evaluation alone gave %s: %s", e.note, d.Verdict, d.Reason)
+	// Name what actually produced the outcome: a Cilium policy that was
+	// evaluated for this endpoint took part, so it was not NetworkPolicy alone.
+	evaluated := "NetworkPolicy"
+	if len(rel.active) > 0 {
+		evaluated = "NetworkPolicy and Cilium policy"
+	}
+	d.Reason = fmt.Sprintf("%s; %s evaluation alone gave %s: %s", e.note, evaluated, d.Verdict, d.Reason)
 	d.Verdict = Unknown
 	d.MatchedPolicy = ""
 	return d

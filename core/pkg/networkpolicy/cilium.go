@@ -352,6 +352,14 @@ func (cp *ciliumPolicy) compileRule(raw any, dir Direction, deny bool) error {
 	if firstErr != nil {
 		return firstErr
 	}
+	// An entry with neither peers nor ports adds no filter in Cilium v1.19.5
+	// (pkg/policy/rule.go mergeL4Filter, L385 needs len(L3) > 0 and L394
+	// iterates the empty L4; see docs/cilium-policy-analysis.md, Sources), so
+	// it neither allows nor denies anything. Its effect is only that the
+	// policy has rules in this direction, which the caller has already counted.
+	if len(rule.peers) == 0 && len(rule.ports) == 0 {
+		return nil
+	}
 	r := &cp.rules[dir]
 	if deny {
 		r.deny = append(r.deny, rule)
@@ -424,6 +432,12 @@ func parseCiliumSelector(raw any) (*ciliumSelector, error) {
 				}
 				if to.MatchLabels == nil {
 					to.MatchLabels = map[string]string{}
+				}
+				// any:app and k8s:app are separate requirements in Cilium but
+				// one key here: equal values are one requirement, different
+				// ones cannot be represented and must not overwrite each other.
+				if prev, dup := to.MatchLabels[nk]; dup && prev != val {
+					return nil, fmt.Errorf("label %q has conflicting values under different sources", nk)
 				}
 				to.MatchLabels[nk] = val
 			}
@@ -603,7 +617,11 @@ func parseCiliumPort(pp map[string]any) ([]networkingv1.NetworkPolicyPort, error
 			if !ok {
 				return nil, fmt.Errorf("endPort is not an integer")
 			}
-			end, hasEnd = n, true
+			if n < 0 {
+				return nil, fmt.Errorf("endPort %d out of range", n)
+			}
+			// 0 is how Cilium spells "no range end" (the field is omitempty).
+			end, hasEnd = n, n != 0
 		default:
 			return nil, fmt.Errorf("unsupported port field %s", k)
 		}
