@@ -54,10 +54,10 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 			}
 
 			if f := cmd.Flags().Lookup("format"); f != nil && f.Changed && strings.TrimSpace(scanInfo.Format) == "" {
-				return fmt.Errorf("format cannot be empty, supported formats: %s", strings.Join(shared.ImageScanFormats, ", "))
+				return fmt.Errorf("format cannot be empty, supported formats: %s", strings.Join(shared.PatchFormats, ", "))
 			}
 			if scanInfo.Format != "" {
-				if err := shared.ValidateScanFormat(scanInfo.Format, shared.ImageScanFormats); err != nil {
+				if err := shared.ValidateScanFormat(scanInfo.Format, shared.PatchFormats); err != nil {
 					return err
 				}
 				scanInfo.Format = shared.NormalizeScanFormats(scanInfo.Format)
@@ -110,7 +110,7 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 	patchCmd.PersistentFlags().StringVarP(&patchInfo.Password, "password", "p", "", "Password for registry login. Prefer the environment variable: a flag value is visible in ps and shell history [$"+shared.RegistryPasswordEnvVar+"]")
 
 	patchCmd.PersistentFlags().StringVarP(&scanInfo.Format, "format", "f", "",
-		fmt.Sprintf("Output file format. Supported formats: %s", strings.Join(shared.ImageScanFormats, ", ")))
+		fmt.Sprintf("Output file format. Supported formats: %s", strings.Join(shared.PatchFormats, ", ")))
 	patchCmd.PersistentFlags().StringVarP(&scanInfo.Output, "output", "o", "", "Output file. Print output to file and not stdout")
 	patchCmd.PersistentFlags().BoolVarP(&scanInfo.VerboseMode, "verbose", "v", false, "Display full report. Default to false")
 
@@ -125,7 +125,7 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 
 func registerPatchFlagCompletions(cmd *cobra.Command) {
 	completions := map[string]cobra.CompletionFunc{
-		"format":             shared.CompleteCommaSeparated(shared.ImageScanFormats),
+		"format":             shared.CompleteCommaSeparated(shared.PatchFormats),
 		"severity-threshold": shared.CompleteValues(shared.SeverityLevels),
 		"output-mode": func(currentCmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 			if push, err := currentCmd.Flags().GetBool("push"); err == nil && push {

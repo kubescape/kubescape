@@ -36,6 +36,10 @@ var (
   # "Image Exceptions/Unsupported Input")
   %[1]s scan image "nginx" --exceptions exceptions.json
 
+  # Accept the vulnerabilities an image has today and report only new ones later
+  %[1]s scan image "nginx:1.27" --format exceptions --output nginx
+  %[1]s scan image "nginx:1.27" --exceptions nginx.exceptions.json
+
   # Scan the linux/amd64 variant from a multi-architecture image index
   %[1]s scan image "nginx" --platform linux/amd64
 

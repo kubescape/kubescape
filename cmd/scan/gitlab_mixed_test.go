@@ -90,7 +90,7 @@ func TestWorkloadCommandExceptionsRejectsBeforeScanning(t *testing.T) {
 			parent.AddCommand(getWorkloadCmd(ks, info))
 			parent.SetArgs([]string{"workload", "Deployment/nginx", input, "--format", "exceptions", "--output", output})
 
-			require.ErrorContains(t, parent.Execute(), "exceptions cannot carry image vulnerabilities")
+			require.ErrorContains(t, parent.Execute(), "exceptions requires separate posture and image scans")
 			require.Nil(t, ks.scanInfo, "invalid mixed output must not invoke the scanner")
 			require.Equal(t, len("kind: Deployment\n"), stdin.Len(), "validation must precede stdin preparation")
 			raw, err := os.ReadFile(output)

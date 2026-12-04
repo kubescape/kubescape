@@ -225,13 +225,13 @@ func Test_validateImagePatchInfo_PushWithNormalizedOutputMode(t *testing.T) {
 	})
 }
 
-// TestPatchCmd_FormatFlagValidation verifies --format accepts every format supported for image
-// scans (shared.ImageScanFormats) and rejects formats that are not (e.g. gitlab-codequality, which
+// TestPatchCmd_FormatFlagValidation verifies --format accepts every format patch supports
+// (shared.PatchFormats) and rejects formats that are not (e.g. gitlab-codequality, which
 // anchors posture findings to repository files that patch's image-only results never populate), plus the empty-value case.
 func TestPatchCmd_FormatFlagValidation(t *testing.T) {
 	mockKubescape := &mocks.MockIKubescape{}
 
-	for _, format := range shared.ImageScanFormats {
+	for _, format := range shared.PatchFormats {
 		t.Run("accepts_"+format, func(t *testing.T) {
 			cmd := GetPatchCmd(mockKubescape)
 			cmd.SetArgs([]string{"--image", "nginx:1.23", "--format", format})
@@ -268,6 +268,14 @@ func TestPatchCmd_FormatFlagValidation(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `invalid format "gitlab-codequality"`)
 		assert.Contains(t, err.Error(), "pretty-printer")
+	})
+
+	t.Run("rejects_exceptions", func(t *testing.T) {
+		cmd := GetPatchCmd(mockKubescape)
+		cmd.SetArgs([]string{"--image", "nginx:1.23", "--format", "exceptions"})
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `invalid format "exceptions"`)
 	})
 
 	t.Run("accepts_omitted_format", func(t *testing.T) {
