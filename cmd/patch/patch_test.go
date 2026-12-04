@@ -909,3 +909,29 @@ func TestGetPatchCmd_FlagCompletions(t *testing.T) {
 		})
 	}
 }
+
+func Test_validateImagePatchInfo_OutputPathMustNotBeDirectory(t *testing.T) {
+	dir := t.TempDir()
+	patchInfo := &metav1.PatchInfo{
+		Image:      "nginx:1.22",
+		Timeout:    testPatchTimeout,
+		OutputMode: "oci",
+		OutputPath: dir,
+	}
+	err := validateImagePatchInfo(patchInfo)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is a directory, not a file")
+}
+
+func Test_validateImagePatchInfo_OutputPathParentMustExist(t *testing.T) {
+	dir := t.TempDir()
+	patchInfo := &metav1.PatchInfo{
+		Image:      "nginx:1.22",
+		Timeout:    testPatchTimeout,
+		OutputMode: "local",
+		OutputPath: dir + "/missing/out.tar",
+	}
+	err := validateImagePatchInfo(patchInfo)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not exist")
+}
