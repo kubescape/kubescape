@@ -729,6 +729,13 @@ Scan coverage gaps (skipped or unevaluated controls, missing GVR permissions, pa
 - **PDF (`--format pdf`):** Displays scan coverage metrics alongside the resource summary and appends a `Skipped controls` section detailing severity, control reference, control name, and skip reasons (omitted on 100% clean scans).
 - **CSV (`--format csv`):** Emits unevaluated and skipped controls as rows with status `skipped`, populating remediation with the diagnostic reason. With `--scan-images` and `--output`, image vulnerabilities go to a `<name>-vulnerabilities.csv` file next to the report.
 
+### PolicyReport namespaces
+
+For manifest scans, `--format policyreport` uses `default` for resources that
+the bundled Kubernetes schema identifies as namespaced and whose manifests omit
+`metadata.namespace`. Set `metadata.namespace` in the manifest if the report
+should reference another namespace.
+
 ### OpenTelemetry export
 
 `--otel-endpoint` sends the scan's traces and metrics to any OTLP collector.

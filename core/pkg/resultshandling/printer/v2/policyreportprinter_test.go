@@ -299,6 +299,66 @@ func TestBuildPolicyReports_TimestampMatchesCRDSchema(t *testing.T) {
 	assert.NotContains(t, string(encoded), built.Format(time.RFC3339), "an RFC 3339 string is rejected by the PolicyReport CRD")
 }
 
+func TestBuildPolicyReports_ManifestResourceScope(t *testing.T) {
+	tests := []struct {
+		name          string
+		target        reporthandlingv2.ScanningTarget
+		apiVersion    string
+		kind          string
+		namespace     string
+		wantNamespace string
+	}{
+		{name: "file", target: reporthandlingv2.File, apiVersion: "v1", kind: "Pod", wantNamespace: "default"},
+		{name: "directory", target: reporthandlingv2.Directory, apiVersion: "apps/v1", kind: "Deployment", wantNamespace: "default"},
+		{name: "local repository", target: reporthandlingv2.GitLocal, apiVersion: "v1", kind: "Service", wantNamespace: "default"},
+		{name: "remote repository", target: reporthandlingv2.Repo, apiVersion: "batch/v1", kind: "Job", wantNamespace: "default"},
+		{name: "explicit namespace", target: reporthandlingv2.File, apiVersion: "v1", kind: "Pod", namespace: "team-a", wantNamespace: "team-a"},
+		{name: "cluster-scoped kind", target: reporthandlingv2.File, apiVersion: "v1", kind: "Namespace"},
+		{name: "custom kind distinguished by group", target: reporthandlingv2.File, apiVersion: "example.org/v1", kind: "Pod"},
+		{name: "live cluster", target: reporthandlingv2.Cluster, apiVersion: "v1", kind: "Pod"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			metadata := map[string]any{"name": "demo"}
+			if tt.namespace != "" {
+				metadata["namespace"] = tt.namespace
+			}
+			workload := localworkload.NewLocalWorkload(map[string]any{
+				"apiVersion": tt.apiVersion,
+				"kind":       tt.kind,
+				"metadata":   metadata,
+			})
+			session := cautils.NewOPASessionObjMock()
+			session.Metadata.ScanMetadata.ScanningTarget = tt.target
+			session.AllResources["demo"] = workload
+			session.ResourcesResult["demo"] = resourcesresults.Result{
+				ResourceID: "demo",
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					{ControlID: "C-0017", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
+				},
+			}
+
+			wantKind := clusterPolicyReportKind
+			if tt.wantNamespace != "" {
+				wantKind = policyReportKind
+			}
+			reports := buildPolicyReports(session)
+			require.Len(t, reports, 1)
+			assert.Equal(t, wantKind, reports[0].Kind)
+			assert.Equal(t, tt.wantNamespace, reports[0].Metadata.Namespace)
+			assert.Equal(t, 1, reports[0].Summary.Fail)
+			require.Len(t, reports[0].Results, 1)
+			assert.Equal(t, []policyReportResourceRef{{
+				APIVersion: tt.apiVersion,
+				Kind:       tt.kind,
+				Name:       "demo",
+				Namespace:  tt.wantNamespace,
+			}}, reports[0].Results[0].Resources)
+			assert.Equal(t, tt.namespace, workload.GetNamespace())
+		})
+	}
+}
+
 // TestBuildPolicyReports_SurfacesClusterSkippedControls asserts that cluster-wide skipped controls
 // are collected and emitted as results in ClusterPolicyReport with result: skip, diagnostic skip reasons,
 // and accurate summary counters (#3989).
