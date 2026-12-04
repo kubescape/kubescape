@@ -208,14 +208,17 @@ func skippedManifestDisplayPath(p, basePath string) string {
 // showSecrets it is the loader's text unchanged. Otherwise only the category is
 // kept: the loader prefixes each reason with a fixed label of its own
 // ("parse error: ", "read error: ", ...), the rest is the underlying error and
-// may quote the manifest, so it is dropped rather than filtered. Anything
+// may quote the manifest, so it is dropped rather than filtered. The loader's
+// own fixed reasons quote nothing and are shown as they are. Anything
 // unrecognised gets the generic text. The GitLab SAST and SARIF printers both
 // use it.
 func skippedManifestReason(reason string, showSecrets bool) string {
-	if showSecrets {
+	if showSecrets || cautils.IsFixedSkipReason(reason) {
 		return reason
 	}
 	switch {
+	case strings.HasPrefix(reason, cautils.ErrUnreadableDirectory.Error()):
+		return "it is a folder that could not be read"
 	case strings.HasPrefix(reason, "parse error"):
 		return "it could not be parsed"
 	case strings.HasPrefix(reason, "unrendered Helm template"):
