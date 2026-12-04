@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/kubescape/backend/pkg/versioncheck"
@@ -638,6 +639,157 @@ func TestValidateContractCommandOutputValidationAndSafety(t *testing.T) {
 		require.NoError(t, readErr)
 		assert.Equal(t, commandContract, string(contents))
 		assert.NoDirExists(t, missingDir)
+	})
+
+	t.Run("rejects directory ending in space with trailing separator without overwriting sibling file", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces from directory names")
+		}
+		dir := t.TempDir()
+		spaceDir := filepath.Join(dir, "reports ")
+		require.NoError(t, os.Mkdir(spaceDir, 0o750))
+
+		siblingFile := filepath.Join(dir, "reports")
+		const sentinel = "keep sibling file untouched"
+		require.NoError(t, os.WriteFile(siblingFile, []byte(sentinel), 0o600))
+
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", spaceDir + string(os.PathSeparator)})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is a directory, not a file")
+
+		gotSibling, readErr := os.ReadFile(siblingFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, sentinel, string(gotSibling))
+
+		entries, listErr := os.ReadDir(spaceDir)
+		require.NoError(t, listErr)
+		assert.Empty(t, entries)
+	})
+
+	t.Run("preserves space-ending parent directory when writing output file", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces from directory names")
+		}
+		dir := t.TempDir()
+		spaceDir := filepath.Join(dir, "reports ")
+		siblingDir := filepath.Join(dir, "reports")
+		require.NoError(t, os.Mkdir(spaceDir, 0o750))
+		require.NoError(t, os.Mkdir(siblingDir, 0o750))
+
+		targetFile := filepath.Join(spaceDir, "out.json")
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", targetFile})
+
+		require.NoError(t, cmd.Execute())
+		contents, readErr := os.ReadFile(targetFile)
+		require.NoError(t, readErr)
+		assert.Contains(t, string(contents), `"contractName": "developer"`)
+		assert.NoFileExists(t, filepath.Join(siblingDir, "out.json"))
+	})
+
+	t.Run("preserves symlinked parent directory traversal with dot-dot", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink parent traversal requires elevated privileges and differs on Windows")
+		}
+		dir := t.TempDir()
+		targetDir := filepath.Join(dir, "target")
+		childDir := filepath.Join(targetDir, "child")
+		require.NoError(t, os.MkdirAll(childDir, 0o750))
+
+		symlinkParent := filepath.Join(dir, "link")
+		require.NoError(t, os.Symlink(childDir, symlinkParent))
+
+		lexicalDecoy := filepath.Join(dir, "out.json")
+		const sentinel = "keep lexical decoy untouched"
+		require.NoError(t, os.WriteFile(lexicalDecoy, []byte(sentinel), 0o600))
+
+		outputPath := symlinkParent + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "out.json"
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", outputPath})
+
+		require.NoError(t, cmd.Execute())
+
+		physicalOut := filepath.Join(targetDir, "out.json")
+		contents, readErr := os.ReadFile(physicalOut)
+		require.NoError(t, readErr)
+		assert.Contains(t, string(contents), `"contractName": "developer"`)
+
+		decoyGot, readErr := os.ReadFile(lexicalDecoy)
+		require.NoError(t, readErr)
+		assert.Equal(t, sentinel, string(decoyGot))
+	})
+
+	t.Run("detects input contract overwrite across symlinked parent dot-dot traversal", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink parent traversal requires elevated privileges and differs on Windows")
+		}
+		dir := t.TempDir()
+		targetDir := filepath.Join(dir, "target")
+		childDir := filepath.Join(targetDir, "child")
+		require.NoError(t, os.MkdirAll(childDir, 0o750))
+
+		inputPath := filepath.Join(targetDir, "contract.yaml")
+		require.NoError(t, os.WriteFile(inputPath, []byte(commandContract), 0o600))
+
+		symlinkParent := filepath.Join(dir, "link")
+		require.NoError(t, os.Symlink(childDir, symlinkParent))
+
+		outputPath := symlinkParent + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "contract.yaml"
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", inputPath, "--format", "json", "--output", outputPath})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "would overwrite input contract")
+
+		contents, readErr := os.ReadFile(inputPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, commandContract, string(contents))
+		assert.NoFileExists(t, filepath.Join(dir, "contract.yaml"))
+	})
+
+	t.Run("rejects dangling or non-directory symlink parent with dot-dot safely", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink parent traversal requires elevated privileges and differs on Windows")
+		}
+		dir := t.TempDir()
+		decoyOut := filepath.Join(dir, "out.json")
+		const sentinel = "keep untouched"
+		require.NoError(t, os.WriteFile(decoyOut, []byte(sentinel), 0o600))
+
+		danglingParent := filepath.Join(dir, "broken")
+		require.NoError(t, os.Symlink(filepath.Join(dir, "nonexistent", "child"), danglingParent))
+
+		regularTarget := filepath.Join(dir, "regular")
+		require.NoError(t, os.WriteFile(regularTarget, []byte("data"), 0o600))
+		fileSymlinkParent := filepath.Join(dir, "filelink")
+		require.NoError(t, os.Symlink(regularTarget, fileSymlinkParent))
+
+		for _, parent := range []string{danglingParent, fileSymlinkParent} {
+			outputPath := parent + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "out.json"
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", outputPath})
+
+			err := cmd.Execute()
+			require.Error(t, err)
+
+			got, readErr := os.ReadFile(decoyOut)
+			require.NoError(t, readErr)
+			assert.Equal(t, sentinel, string(got))
+		}
 	})
 }
 
