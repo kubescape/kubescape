@@ -2,16 +2,20 @@ package mcpserver
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func newReachabilityTestServer(objects ...runtime.Object) *KubescapeMcpserver {
@@ -357,6 +361,90 @@ func TestAnalyzeNetworkReachability_MalformedPodSelectorDowngradesVerdictToUnkno
 	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &parsed))
 	require.Equal(t, "unknown", parsed["verdict"], "a dropped, unparseable policy must downgrade the verdict, not silently report a confident allowed")
 	require.NotEmpty(t, parsed["decode_warnings"])
+}
+
+func TestAnalyzeNetworkReachability_NamespaceListForbidden(t *testing.T) {
+	args := map[string]any{
+		"source_namespace": "clients", "source_pod": "web",
+		"destination_namespace": "apps", "destination_pod": "api",
+		"port": float64(8080),
+	}
+	pods := []runtime.Object{unstructuredPod("clients", "web", nil), unstructuredPod("apps", "api", nil)}
+	forbidden := apierrors.NewForbidden(namespaceGVR.GroupResource(), "", errors.New("namespace inventory unavailable"))
+
+	for _, tt := range []struct {
+		name     string
+		selector map[string]any
+		verdict  string
+	}{
+		{name: "no_policy", verdict: "allowed"},
+		{name: "namespace_name_match", selector: map[string]any{"matchLabels": map[string]any{corev1.LabelMetadataName: "clients"}}, verdict: "allowed"},
+		{name: "namespace_name_mismatch", selector: map[string]any{"matchLabels": map[string]any{corev1.LabelMetadataName: "monitoring"}}, verdict: "denied"},
+		{name: "uncollected_custom_label", selector: map[string]any{"matchExpressions": []any{
+			map[string]any{"key": "team", "operator": "DoesNotExist"},
+		}}, verdict: "unknown"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			objects := pods
+			if tt.selector != nil {
+				objects = append(objects, unstructuredNetworkPolicy("apps", "allow-selected-namespaces", map[string]any{
+					"podSelector": map[string]any{},
+					"policyTypes": []any{"Ingress"},
+					"ingress": []any{map[string]any{"from": []any{
+						map[string]any{"namespaceSelector": tt.selector},
+					}}},
+				}))
+			}
+			ks := newReachabilityTestServer(objects...)
+			client := ks.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient)
+			client.PrependReactor("list", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, forbidden
+			})
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ks, "analyze_network_reachability", args))
+			body := toolResultText(t, result)
+			require.False(t, result.IsError, "want %s verdict; got %s", tt.verdict, body)
+			var reply struct {
+				Verdict            string   `json:"verdict"`
+				CollectionWarnings []string `json:"collection_warnings"`
+				DecodeWarnings     []string `json:"decode_warnings"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(body), &reply))
+			require.Equal(t, tt.verdict, reply.Verdict)
+			require.Len(t, reply.CollectionWarnings, 1)
+			require.Contains(t, reply.CollectionWarnings[0], "failed to list Namespace objects")
+			require.Contains(t, reply.CollectionWarnings[0], "namespace inventory unavailable")
+			require.Empty(t, reply.DecodeWarnings)
+		})
+	}
+
+	for _, tt := range []struct {
+		name, verb, resource, namespace string
+		err                             error
+		code                            ErrorCode
+		message                         string
+	}{
+		{"network_policy_list", "list", "networkpolicies", "", apierrors.NewForbidden(networkPolicyGVR.GroupResource(), "", errors.New("policy inventory unavailable")), ErrCodeRBACDenied, "failed to list NetworkPolicy objects"},
+		{"source_pod_get", "get", "pods", "clients", apierrors.NewNotFound(podGVR.GroupResource(), "web"), ErrCodeResourceNotFound, "failed to get source pod clients/web"},
+		{"destination_pod_get", "get", "pods", "apps", apierrors.NewNotFound(podGVR.GroupResource(), "api"), ErrCodeResourceNotFound, "failed to get destination pod apps/api"},
+		{"namespace_list_timeout", "list", "namespaces", "", apierrors.NewTimeoutError("namespace inventory timed out", 0), ErrCodeTimeout, "failed to list Namespace objects"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ks := newReachabilityTestServer(pods...)
+			client := ks.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient)
+			client.PrependReactor(tt.verb, tt.resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetNamespace() == tt.namespace {
+					return true, nil, tt.err
+				}
+				return false, nil, nil
+			})
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ks, "analyze_network_reachability", args))
+			require.True(t, result.IsError)
+			var reply ToolError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &reply))
+			require.Equal(t, tt.code, reply.Code)
+			require.Contains(t, reply.Message, tt.message)
+		})
+	}
 }
 
 func TestAnalyzeNetworkReachability_WhitespaceArgumentsRejected(t *testing.T) {
