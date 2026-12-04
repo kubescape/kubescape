@@ -18,11 +18,17 @@ import (
 // ---- helpers ----
 
 func calicoObj(group, kind, ns, name string, spec m) workloadinterface.IMetadata {
+	return calicoObjVersion(group+"/v3", kind, ns, name, spec)
+}
+
+// calicoObjVersion builds a Calico object with an explicit apiVersion, for the
+// backing CRDs (crd.projectcalico.org/v1), whose names carry the tier prefix.
+func calicoObjVersion(apiVersion, kind, ns, name string, spec m) workloadinterface.IMetadata {
 	meta := m{"name": name}
 	if ns != "" {
 		meta["namespace"] = ns
 	}
-	return workloadinterface.NewWorkloadObj(m{"apiVersion": group + "/v3", "kind": kind, "metadata": meta, "spec": spec})
+	return workloadinterface.NewWorkloadObj(m{"apiVersion": apiVersion, "kind": kind, "metadata": meta, "spec": spec})
 }
 
 func calicoNetPol(ns, name string, spec m) workloadinterface.IMetadata {
@@ -107,7 +113,8 @@ func TestCalico_PolicyScope(t *testing.T) {
 		{"global policy selects every namespace (dev)", calicoGlobalPol("g", dbIngress()), devD, Denied},
 		{"policy that does not select the endpoint", calicoNetPol("prod", "p", m{"selector": "app == 'other'", "ingress": l{}}), db, Allowed},
 		{"allow-all global policy", calicoGlobalPol("g", allowAll), devD, Allowed},
-		{"crd group is read the same", calicoObj("crd.projectcalico.org", "NetworkPolicy", "prod", "p", dbIngress()), db, Denied},
+		{"backing CRD (crd.projectcalico.org/v1) is read the same", calicoObjVersion("crd.projectcalico.org/v1", "NetworkPolicy", "prod", "default.p", dbIngress()), db, Denied},
+		{"backing CRD global policy", calicoObjVersion("crd.projectcalico.org/v1", "GlobalNetworkPolicy", "", "default.g", dbIngress()), devD, Denied},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			idx := buildCalico(t, nil, nil, tc.obj)
@@ -290,9 +297,10 @@ func TestCalico_PolicyOrdering(t *testing.T) {
 			}
 		}
 	})
-	t.Run("a tie between a NetworkPolicy and a GlobalNetworkPolicy is not resolved", func(t *testing.T) {
+	t.Run("a tie between a NetworkPolicy and a GlobalNetworkPolicy is broken by the backend name", func(t *testing.T) {
+		// "default.a" sorts before "prod/default.b" (see TestCalico_EqualOrderUsesBackendPolicyNames).
 		idx := buildCalico(t, nil, nil, calicoGlobalPol("a", order(5, "Deny")), calicoNetPol("prod", "b", order(5, "Allow")))
-		wantDecision(t, ingressOf(t, idx, web, db, tcp(80)), Unknown, "same order")
+		wantDecision(t, ingressOf(t, idx, web, db, tcp(80)), Denied, "GlobalNetworkPolicy a")
 	})
 	t.Run("no tie problem when the orders differ", func(t *testing.T) {
 		idx := buildCalico(t, nil, nil, calicoGlobalPol("a", order(4, "Deny")), calicoNetPol("prod", "b", order(5, "Allow")))
@@ -922,6 +930,7 @@ func TestCalicoSelectorParser(t *testing.T) {
 		{"a == 'b' && has(c) && d not in {'e','f'}", 3, true},
 		{"a=='b'", 1, true},
 		{"a in {'b'}", 1, true},
+		{"a not  in {'b'}", 1, true},
 		{"a == 'b' || c == 'd'", 0, false},
 		{"all() && a == 'b'", 0, false},
 		{"!all()", 0, false},

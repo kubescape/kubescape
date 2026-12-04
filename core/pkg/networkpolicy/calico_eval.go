@@ -46,6 +46,14 @@ func (idx *Index) WithCalicoPolicies(c CalicoPolicies) *Index {
 		out.calico = nil
 	} else {
 		ci := &calicoIndex{policies: slices.Clone(c.policies), ids: make(map[UnsupportedPolicy]bool, len(c.policies))}
+		// Sorted once, in the order Calico applies them; relevance keeps this order
+		// for the policies it selects.
+		slices.SortStableFunc(ci.policies, func(a, b *calicoPolicy) int {
+			if c := cmp.Compare(a.sortOrder(), b.sortOrder()); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.sortKey, b.sortKey)
+		})
 		for _, cp := range c.policies {
 			ci.ids[cp.id] = true
 		}
@@ -94,11 +102,13 @@ func (c *calicoIndex) relevance(ep Endpoint, dir Direction) calicoRelevance {
 		if namespaced && cp.id.Namespace != "" && ep.Namespace != "" && ep.Namespace != cp.id.Namespace {
 			continue
 		}
-		if !cp.modelled || ep.HostNetwork || (namespaced && ep.Namespace == "") {
-			r.maybe = append(r.maybe, cp.id)
+		// A modelled policy knows which directions it applies to; an unmodelled
+		// one may have lost part of them, so it stays possibly applicable.
+		if cp.modelled && !cp.has[dir] {
 			continue
 		}
-		if !cp.has[dir] {
+		if !cp.modelled || ep.HostNetwork || (namespaced && ep.Namespace == "") {
+			r.maybe = append(r.maybe, cp.id)
 			continue
 		}
 		selected, determinable := cp.selects(ep)
@@ -162,24 +172,10 @@ func (idx *Index) calicoDecision(dir Direction, selected, counterpart Endpoint, 
 		return unknown("the other end uses the host network (hostNetwork: true), which Calico does not treat as an ordinary workload endpoint"), true
 	}
 
-	// Calico applies policies of a tier from the lowest order up, equal orders
-	// alphanumerically by name; a policy without an order comes last.
-	ordered := slices.Clone(active)
-	slices.SortStableFunc(ordered, func(a, b *calicoPolicy) int {
-		if c := cmp.Compare(a.sortOrder(), b.sortOrder()); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.id.Name, b.id.Name)
-	})
-	// The documented tie-break is the policy name. Whether a NetworkPolicy and a
-	// GlobalNetworkPolicy of one name sort by name alone is not documented, so a
-	// tie between the two kinds is not resolved.
-	for i := 1; i < len(ordered); i++ {
-		a, b := ordered[i-1], ordered[i]
-		if a.sortOrder() == b.sortOrder() && a.id.Source.Kind != b.id.Source.Kind {
-			return unknown(fmt.Sprintf("%s and %s select this endpoint with the same order, and how Calico breaks a tie between a NetworkPolicy and a GlobalNetworkPolicy is not modelled", a.id, b.id)), true
-		}
-	}
+	// Calico applies the policies of a tier from the lowest order up, equal orders
+	// by backend policy name (felix/calc/policy_sorter.go, PolKVLess). The index
+	// keeps its policies in that order and relevance preserves it.
+	ordered := active
 
 	for _, cp := range ordered {
 		for i, rule := range cp.rules[dir] {
@@ -322,6 +318,11 @@ func (idx *Index) calicoNamespaceMatches(sel *calicoSelector, namespace string) 
 	}
 	info, collected := idx.namespaces[namespace]
 	return sel.match(func(key string) (string, bool, bool) {
+		// Calico labels every namespace with its name, and that value replaces a
+		// collected label of the same key (libcalico-go conversion.go).
+		if key == calicoNameLabel {
+			return namespace, true, true
+		}
 		if v, ok := info.Labels[key]; ok {
 			return v, true, collected
 		}
