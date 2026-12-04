@@ -134,7 +134,7 @@ func parseLocalPath(p string) ([]LocalWorkload, error) {
 	if info.IsDir() {
 		return parseDirectory(p)
 	}
-	return parseFile(p)
+	return parseFile(p, false)
 }
 
 // parseDirectory lists YAML and JSON files in a directory (non-recursive)
@@ -154,7 +154,7 @@ func parseDirectory(dir string) ([]LocalWorkload, error) {
 		if ext != ".yaml" && ext != ".yml" && ext != ".json" {
 			continue
 		}
-		objs, err := parseFile(filepath.Join(dir, entry.Name()))
+		objs, err := parseFile(filepath.Join(dir, entry.Name()), true)
 		if err != nil {
 			return nil, err
 		}
@@ -220,12 +220,49 @@ func readWorkloadFile(path string) ([]byte, error) {
 	return data, nil
 }
 
+// IsJSONReportFile reports whether a file contains only a PSS JSON report.
+func IsJSONReportFile(path string) bool {
+	data, err := readWorkloadFile(path)
+	return err == nil && isJSONReport(data)
+}
+
+func isJSONReport(data []byte) bool {
+	data = bytes.TrimSpace(data)
+	if !bytes.HasPrefix(data, []byte("{")) || !bytes.Contains(data, []byte(`"failing_workloads"`)) {
+		return false
+	}
+	var report struct {
+		Kind       json.RawMessage `json:"kind"`
+		APIVersion json.RawMessage `json:"apiVersion"`
+		Namespace  *string         `json:"namespace"`
+		Level      string          `json:"target_level"`
+		Summary    *struct {
+			TotalWorkloads *int `json:"total_workloads"`
+			Passing        *int `json:"passing"`
+			Failing        *int `json:"failing"`
+		} `json:"summary"`
+		FailingWorkloads []json.RawMessage `json:"failing_workloads"`
+	}
+	// Decode the entire file so a report followed by another document is still
+	// handled by the manifest parser.
+	if err := json.Unmarshal(data, &report); err != nil {
+		return false
+	}
+	_, validLevel := ParseLevel(report.Level)
+	return report.Kind == nil && report.APIVersion == nil && report.Namespace != nil &&
+		validLevel && report.Summary != nil && report.Summary.TotalWorkloads != nil &&
+		report.Summary.Passing != nil && report.Summary.Failing != nil && report.FailingWorkloads != nil
+}
+
 // parseFile reads a single file and extracts all YAML/JSON documents from it,
-// filtering to supported workload kinds.
-func parseFile(path string) ([]LocalWorkload, error) {
+// filtering to supported workload kinds. Directory scans skip saved reports.
+func parseFile(path string, skipJSONReport bool) ([]LocalWorkload, error) {
 	data, err := readWorkloadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read file %q: %w", path, err)
+	}
+	if skipJSONReport && isJSONReport(data) {
+		return nil, nil
 	}
 	return parseDocuments(data, path, path)
 }
