@@ -103,7 +103,7 @@ func (e Exposure) AdmitsTraffic() bool {
 // materially different risk than the same CVE on an ExposureRestricted pod.
 // If idx is nil, the endpoint is not isolated and ExposureOpen is returned.
 func (idx *Index) IngressExposure(ep Endpoint) Exposure {
-	return idx.applyExposureUncertainty(idx.ingressExposure(ep), ep)
+	return idx.applyExposureUncertainty(idx.ingressExposure(ep), ep, Ingress)
 }
 
 func (idx *Index) ingressExposure(ep Endpoint) Exposure {

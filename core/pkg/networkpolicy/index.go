@@ -113,6 +113,10 @@ type Index struct {
 	namespaces  map[string]NamespaceInfo
 	// unsupported is set by WithUnsupportedPolicies; nil when none is known.
 	unsupported *unsupportedIndex
+	// unsupportedIn is what WithUnsupportedPolicies was given.
+	unsupportedIn UnsupportedPolicies
+	// cilium is set by WithCiliumPolicies; nil when none is known.
+	cilium *ciliumIndex
 }
 
 // compiledPolicy pre-parses one NetworkPolicy's selectors once, rather than
