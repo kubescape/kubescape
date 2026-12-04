@@ -510,6 +510,11 @@ func (l *terraformModuleLoad) reportModuleOutsideInput(call terraformModuleCall)
 	if l.input == "" || l.outsideInput[call.dir] {
 		return
 	}
+	if l.workspaceDir != "" && !pathcontainment.IsPathContained(l.workspaceDir, call.dir) {
+		// Outside the workspace root the scan neither reads folders nor
+		// names them, as for the calls it renders.
+		return
+	}
 	if info, err := os.Stat(call.dir); err != nil || !info.IsDir() {
 		return
 	}

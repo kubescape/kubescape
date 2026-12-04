@@ -210,6 +210,43 @@ module "app" {
 	assert.Empty(t, skips, "a module the user excluded is left out on purpose")
 }
 
+func TestTerraformExcludedModuleCallUnderAGlobInputIsNotReported(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"infra/prod/main.tf": `
+module "app" {
+  source     = "../modules/app"
+  privileged = true
+}
+`,
+		"infra/modules/app/main.tf": moduleAppTerraform,
+	})
+	filter, err := NewPathFilter(filepath.Join(dir, "infra"), []string{"modules/"})
+	require.NoError(t, err)
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), filepath.Join(dir, "infra", "*"), filter)
+	require.NoError(t, err)
+	assert.Empty(t, privilegedByDeployment(t, workloads))
+	assert.Empty(t, skips, "the module is under the folder the glob walks, and the user excluded it")
+}
+
+func TestTerraformModuleCallOutsideTheWorkspaceIsNotReported(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"workspace/envs/prod/main.tf": `
+module "app" {
+  source     = "../../../shared/app"
+  privileged = true
+}
+`,
+		"shared/app/main.tf": moduleAppTerraform,
+	})
+	workspace := filepath.Join(dir, "workspace")
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), filepath.Join(workspace, "envs", "prod"), nil, workspace)
+	require.NoError(t, err)
+	assert.Empty(t, privilegedByDeployment(t, workloads))
+	assert.Empty(t, skips, "a folder outside the workspace root is neither read nor named in the report")
+}
+
 func TestTerraformModuleCallValuesFromRootVariablesAndLocals(t *testing.T) {
 	dir := writeTerraformTree(t, map[string]string{
 		"main.tf": `
