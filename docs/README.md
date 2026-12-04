@@ -115,6 +115,20 @@ We welcome contributions to improve our documentation! Please see the [Contribut
 | [image-scanning.md](image-scanning.md) | ✅ Current | Scanning container images for vulnerabilities |
 | [evidence-contract.md](evidence-contract.md) | ✅ Current | Evidence of Finding: path kinds, syntax, resolution and redaction for rule authors |
 | [security/self-assessment.md](security/self-assessment.md) | 🟡 Incomplete | Security self-assessment pending maintainer review |
+| [STREAMING_IMPLEMENTATION.md](STREAMING_IMPLEMENTATION.md) | ✅ Current | Streaming implementation details |
+| [azure-pipelines.md](azure-pipelines.md) | ✅ Current | Azure Pipelines integration |
+| [circleci.md](circleci.md) | ✅ Current | CircleCI integration |
+| [github-code-scanning.md](github-code-scanning.md) | ✅ Current | GitHub Code Scanning integration |
+| [gitlab-ci.md](gitlab-ci.md) | ✅ Current | GitLab CI integration |
+| [harbor.md](harbor.md) | ✅ Current | Experimental Harbor integration |
+| [jenkins.md](jenkins.md) | ✅ Current | Jenkins integration |
+| [config-output.md](config-output.md) | ✅ Current | Configuration output rendering |
+| [image-vex-output.md](image-vex-output.md) | ✅ Current | Image VEX output |
+| [list-csv-output.md](list-csv-output.md) | ✅ Current | CSV output for list commands |
+| [namespace-selector-analysis.md](namespace-selector-analysis.md) | ✅ Current | Namespace selector analysis |
+| [path-containment.md](path-containment.md) | ✅ Current | Path containment checks |
+| [rbac-impersonation-analysis.md](rbac-impersonation-analysis.md) | ✅ Current | RBAC impersonation analysis |
+| [gateway-mirror-exposure.md](gateway-mirror-exposure.md) | ✅ Current | Gateway RequestMirror exposure analysis |
 
 ---
 
