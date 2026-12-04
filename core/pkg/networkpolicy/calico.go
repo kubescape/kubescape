@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,6 +64,12 @@ type calicoPolicy struct {
 	modelled bool
 	reason   string
 
+	// sortKey is the policy's name in Calico's backend, which breaks ties between
+	// equal orders: the policy name carrying its tier prefix ("default.p"), and for
+	// a namespaced policy "<namespace>/" in front of it. The same policy read
+	// through projectcalico.org (v3) and crd.projectcalico.org has the same key.
+	sortKey string
+
 	// order is spec.order; hasOrder is false when it is omitted, which Calico
 	// treats as infinite (applied last).
 	order    float64
@@ -119,6 +126,7 @@ func (e calicoEntity) empty() bool { return e.selector == nil && e.namespaceSele
 // are too generic), as in UnsupportedPoliciesFromResources.
 func CalicoPoliciesFromResources(resources map[string]workloadinterface.IMetadata) (c CalicoPolicies) {
 	seen := make(map[UnsupportedPolicy]int)
+	byKey := make(map[string][]*calicoPolicy)
 	defaultTierPass := false
 	for _, id := range slices.Sorted(maps.Keys(resources)) {
 		resource := resources[id]
@@ -145,10 +153,34 @@ func CalicoPoliciesFromResources(resources map[string]workloadinterface.IMetadat
 		}
 		cp := compileCalico(UnsupportedPolicy{Source: source, Namespace: ns, Name: resource.GetName()}, resource.GetObject())
 		seen[cp.id]++
+		if cp.sortKey != "" {
+			byKey[cp.sortKey] = append(byKey[cp.sortKey], cp)
+		}
 		c.policies = append(c.policies, cp)
+	}
+	// The v3 API and the CRDs behind it can both be in a scan, and then hold two
+	// copies of one policy. Copies that say the same thing are harmless; copies
+	// that do not leave it unknown which one the cluster enforces, so none is
+	// evaluated. Both keep their own identity, which is what the unsupported-policy
+	// uncertainty names.
+	conflicting := make(map[*calicoPolicy]string)
+	for key, group := range byKey {
+		if len(group) < 2 {
+			continue
+		}
+		for _, cp := range group {
+			if seen[cp.id] > 1 || !cp.sameDefinition(group[0]) {
+				for _, g := range group {
+					conflicting[g] = key
+				}
+				break
+			}
+		}
 	}
 	for _, cp := range c.policies {
 		switch {
+		case conflicting[cp] != "":
+			cp.fail("another object defines the Calico policy " + conflicting[cp] + " differently")
 		case seen[cp.id] > 1:
 			// Two objects with one identity cannot both be right, and which one
 			// the cluster holds is unknown.
@@ -158,6 +190,50 @@ func CalicoPoliciesFromResources(resources map[string]workloadinterface.IMetadat
 		}
 	}
 	return c
+}
+
+// sameDefinition reports whether two modelled policies mean the same thing.
+func (cp *calicoPolicy) sameDefinition(o *calicoPolicy) bool {
+	return cp.modelled && o.modelled && cp.order == o.order && cp.hasOrder == o.hasOrder &&
+		cp.has == o.has && reflect.DeepEqual(cp.selector, o.selector) && reflect.DeepEqual(cp.rules, o.rules)
+}
+
+// Calico names a policy in its backend with its tier as a prefix. These follow
+// libcalico-go v3.30.0 lib/names/policy.go (TieredPolicyName, TierFromPolicyName).
+const (
+	calicoDefaultTier       = "default"
+	calicoK8sPolicyPrefix   = "knp.default."
+	calicoK8sAdminPrefix    = "kanp.adminnetworkpolicy."
+	calicoK8sBaselinePrefix = "kbanp.baselineadminnetworkpolicy."
+	calicoOpenStackPrefix   = "ossg."
+)
+
+// calicoBackendName is the name Calico stores a policy under. A policy of the
+// default tier may be named without its "default." prefix in the v3 API.
+func calicoBackendName(name string) string {
+	for _, prefix := range []string{calicoK8sPolicyPrefix, calicoK8sAdminPrefix, calicoK8sBaselinePrefix, calicoOpenStackPrefix} {
+		if strings.HasPrefix(name, prefix) {
+			return name
+		}
+	}
+	if !strings.Contains(name, ".") {
+		return calicoDefaultTier + "." + name
+	}
+	return name
+}
+
+// calicoTierOfBackendName is the tier a backend policy name places the policy in.
+func calicoTierOfBackendName(backend string) string {
+	switch {
+	case strings.HasPrefix(backend, calicoK8sPolicyPrefix), strings.HasPrefix(backend, calicoOpenStackPrefix):
+		return calicoDefaultTier
+	case strings.HasPrefix(backend, calicoK8sAdminPrefix):
+		return "adminnetworkpolicy"
+	case strings.HasPrefix(backend, calicoK8sBaselinePrefix):
+		return "baselineadminnetworkpolicy"
+	}
+	tier, _, _ := strings.Cut(backend, ".")
+	return tier
 }
 
 // tierDefaultActionNotDeny reports whether a Tier object sets a default action
@@ -257,8 +333,25 @@ func compileCalico(id UnsupportedPolicy, obj map[string]any) *calicoPolicy {
 		cp.selector = &calicoSelector{}
 	}
 
-	// spec.types: omitted, Calico derives it from the rules present.
-	if rawTypes == nil {
+	// The tier is also in the name: a policy read from the CRDs may leave
+	// spec.tier empty and be named "security.p", which Calico files in the
+	// "security" tier (clientv3 fills spec.tier in from the name the same way).
+	if id.Name == "" {
+		cp.fail("policy without a name")
+	} else {
+		backend := calicoBackendName(id.Name)
+		if tier := calicoTierOfBackendName(backend); tier != calicoDefaultTier {
+			cp.fail(fmt.Sprintf("the name %q places the policy in tier %q, not the default tier", id.Name, tier))
+		}
+		cp.sortKey = backend
+		if !id.Source.ClusterScoped {
+			cp.sortKey = id.Namespace + "/" + backend
+		}
+	}
+
+	// spec.types: omitted or empty, Calico derives it from the rules present
+	// (clientv3 defaultPolicyTypesField).
+	if len(rawTypes) == 0 {
 		cp.has[Ingress] = len(rawRules[Ingress]) > 0 || len(rawRules[Egress]) == 0
 		cp.has[Egress] = len(rawRules[Egress]) > 0
 	} else {

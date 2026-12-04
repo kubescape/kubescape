@@ -33,12 +33,18 @@ Calico kind is.
 
 A policy is evaluated when everything in its object is one of:
 
-- `spec.tier` empty or `default`, and `spec.order` (a number, or omitted).
+- `spec.tier` empty or `default`, and `spec.order` (a number, or omitted). The
+  tier is also read from the policy name, as Calico does: `security.p` is in the
+  `security` tier whatever `spec.tier` says, so a policy read from the CRDs
+  (`crd.projectcalico.org/v1`, whose names carry the prefix, `default.p`) is only
+  evaluated when its name places it in the default tier.
 - `spec.selector`: `all()`, empty, or terms joined only by `&&`: `has(l)`,
   `!has(l)`, `l == "v"`, `l != "v"`, `l in {"a", "b"}`, `l not in {...}`.
   Selectors read pod labels plus `projectcalico.org/namespace` and
-  `projectcalico.org/orchestrator`.
-- `spec.types`, or its documented default from the rules present.
+  `projectcalico.org/orchestrator`. Whitespace (spaces, tabs) is allowed around
+  the operators, including between `not` and `in`.
+- `spec.types`, or its documented default from the rules present. An empty list
+  is defaulted like an omitted one (ingress, unless there are egress rules).
 - `ingress` and `egress` rules whose `action` is `Allow`, `Deny` or `Log`, and
   whose `protocol` is `TCP`, `UDP`, `SCTP` (or their numbers 6, 17, 132) or
   omitted, with:
@@ -55,7 +61,11 @@ For one endpoint and direction, Calico policies that select it are applied as
 Calico applies the policies of a tier:
 
 1. Policies sort by `order`, lowest first. A policy without an order comes last.
-   Equal orders sort by policy name.
+   Equal orders sort by the policy's backend name: its name with the tier prefix
+   (`p` is `default.p`), and for a namespaced policy `namespace/` in front of
+   that. So at equal order `default.a` (global) comes before `prod/default.b`,
+   and `alpha/default.p` before `default.a`. The index sorts once, when the
+   policies are attached.
 2. Rules run in order, within each policy and then across policies. `Allow` and
    `Deny` end evaluation with that verdict. `Log` never decides: evaluation
    continues with the next rule.
@@ -77,9 +87,11 @@ lacks the label; a `NetworkPolicy` rule selector without a `namespaceSelector`
 only selects endpoints in the policy's own namespace, while `namespaceSelector:
 all()` selects every namespace; in a `GlobalNetworkPolicy` a selector alone spans
 all namespaces; a selector and a `namespaceSelector` in one rule must both match.
-A `namespaceSelector` reads the collected namespace labels. Without them only the
-namespace name label (`kubernetes.io/metadata.name`), which Kubernetes sets, is
-known, and any other label keeps the rule `Unknown`.
+A `namespaceSelector` reads the collected namespace labels, plus the label Calico
+adds itself, `projectcalico.org/name`, which is the namespace name and replaces a
+collected label of that key. Without collected labels only that and the name label
+Kubernetes sets (`kubernetes.io/metadata.name`) are known, and any other label
+keeps the rule `Unknown`.
 
 A `Decision.MatchedPolicy` for an allow by a Calico policy reads
 `projectcalico.org/NetworkPolicy namespace/name` (or `GlobalNetworkPolicy name`,
@@ -89,7 +101,8 @@ or the `crd.projectcalico.org` group when that is what the scan held).
 
 Only the default tier is modelled. Calico documents the default tier as fixed
 at order 1,000,000 and evaluated last, and a tier as skipped entirely when none
-of its policies selects the endpoint. Policies in any other tier are
+of its policies selects the endpoint. Policies in any other tier, by `spec.tier` or
+by the prefix of their name, are
 **unmodelled**, wherever they would be ordered. `Pass` is unmodelled as well: it
 skips to the next tier that applies, and then to profiles, which a scan does not
 see.
@@ -103,9 +116,14 @@ Calico places Kubernetes `NetworkPolicy` objects in the default tier too, and
 orders them together with Calico policies there. This model does not reproduce
 that order, so an endpoint that both a `NetworkPolicy` and a modelled Calico
 policy select for a direction is `Unknown` for it (likewise with a modelled
-Cilium policy). Equal orders between a `NetworkPolicy` and a
-`GlobalNetworkPolicy` are `Unknown` too: the documented tie-break is the policy
-name, and how it applies across the two kinds is not documented.
+Cilium policy).
+
+The same Calico policy can be in a scan twice, through the v3 API and through the
+CRDs behind it. Both copies are recognised by the backend name and namespace. If
+they say the same thing they are one policy; if they differ in anything modelled
+(rules, order, selector, directions, tier), or one of them is not modelled, neither
+is evaluated and both are reported as unsupported policies, each under its own
+identity.
 
 ## Left unknown
 
@@ -116,8 +134,8 @@ in the reason: other tiers, `Pass`, ICMP and ICMPv6 (`protocol`, `icmp`,
 `notPorts`, `services`, `serviceAccounts`, `spec.serviceAccountSelector`, the
 policy-level `namespaceSelector`, `ipVersion`, source ports, a selector on the
 selected endpoint itself, named ports, `||`, parentheses and `!` of anything but
-`has()` in a selector, `global()`, `projectcalico.org/serviceaccount` and `pcns.`
-labels, protocols other than TCP, UDP and SCTP, `preDNAT`, `applyOnForward`,
+`has()` in a selector, `global()`, `projectcalico.org/serviceaccount`, `pcns.` and `pcsa.` (service
+account) labels, `notin` without a space, protocols other than TCP, UDP and SCTP, `preDNAT`, `applyOnForward`,
 `doNotTrack`, rules for a direction missing from `types`, unknown fields, an
 invalid or inverted port range, an object without a `spec`, a namespaced policy
 without a namespace, and duplicate objects with one identity.
@@ -181,6 +199,17 @@ Read statically; Calico was not run.
   namespaceSelector scoping, negated fields, `Action` values `Allow`, `Deny`,
   `Log`, `Pass`), `tier.go` (`DefaultTierOrder`, `TierSpec.DefaultAction`,
   default `Deny`).
+- Project Calico at tag
+  [`v3.30.0`](https://github.com/projectcalico/calico/tree/v3.30.0), the code that
+  applies the policies: `felix/calc/policy_sorter.go` (`PolKVLess`: order, then
+  the backend policy name), `libcalico-go/lib/names/policy.go`
+  (`TieredPolicyName`, `TierFromPolicyName`: the tier prefix of a name),
+  `libcalico-go/lib/backend/syncersv1/updateprocessors/networkpolicyprocessor.go`
+  (a namespaced backend name is `namespace/name`),
+  `libcalico-go/lib/clientv3/globalnetworkpolicy.go` (`defaultPolicyTypesField`),
+  `libcalico-go/lib/backend/k8s/conversion` (`pcns.`/`pcsa.` label prefixes and
+  the namespace name label), `libcalico-go/lib/selector/tokenizer` (whitespace and
+  word boundaries of `not in`).
 - Project Calico documentation (the `latest` pages were read on 2026-12-04, so
   they may move on from the tag above):
   [Network policy](https://docs.tigera.io/calico/latest/reference/resources/networkpolicy)

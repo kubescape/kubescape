@@ -34,14 +34,19 @@ type calicoTerm struct {
 const (
 	calicoNamespaceLabel    = "projectcalico.org/namespace"
 	calicoOrchestratorLabel = "projectcalico.org/orchestrator"
+	calicoNameLabel         = "projectcalico.org/name"
 	calicoReservedPrefix    = "projectcalico.org/"
 	calicoNamespacePrefix   = "pcns."
+	// calicoServiceAccountPrefix is how Calico labels a workload endpoint with the
+	// labels of its service account (libcalico-go conversion.ServiceAccountLabelPrefix).
+	// A pod label set does not show them.
+	calicoServiceAccountPrefix = "pcsa."
 )
 
 // parseCalicoSelector parses s. For an endpoint selector (endpoint true) the
 // labels Calico derives itself and a pod label set cannot show (service
-// account, namespace labels) are rejected; a namespace selector reads plain
-// namespace labels.
+// account labels pcsa., namespace labels pcns.) are rejected; a namespace
+// selector reads plain namespace labels.
 func parseCalicoSelector(s string, endpoint bool) (*calicoSelector, error) {
 	s = strings.TrimSpace(s)
 	sel := &calicoSelector{}
@@ -54,7 +59,7 @@ func parseCalicoSelector(s string, endpoint bool) (*calicoSelector, error) {
 		if err != nil {
 			return nil, err
 		}
-		if endpoint && ((strings.HasPrefix(t.key, calicoReservedPrefix) && t.key != calicoNamespaceLabel && t.key != calicoOrchestratorLabel) || strings.HasPrefix(t.key, calicoNamespacePrefix)) {
+		if endpoint && ((strings.HasPrefix(t.key, calicoReservedPrefix) && t.key != calicoNamespaceLabel && t.key != calicoOrchestratorLabel) || strings.HasPrefix(t.key, calicoNamespacePrefix) || strings.HasPrefix(t.key, calicoServiceAccountPrefix)) {
 			return nil, fmt.Errorf("label %q is not modelled", t.key)
 		}
 		sel.terms = append(sel.terms, t)
@@ -87,6 +92,30 @@ func (p *selParser) eat(tok string) bool {
 		p.i += len(tok)
 		return true
 	}
+	return false
+}
+
+// eatWord consumes the keyword w when it ends at a word boundary, as Calico's
+// tokenizer requires (libcalico-go/lib/selector/tokenizer, cutPrefixCheckBreak).
+func (p *selParser) eatWord(w string) bool {
+	save := p.i
+	if p.eat(w) && (p.eof() || !isLabelChar(p.s[p.i])) {
+		return true
+	}
+	p.i = save
+	return false
+}
+
+// eatNotIn consumes "not in" with any run of spaces or tabs between the words,
+// which Calico's tokenizer skips between the words of a multi-word operator. Only
+// whitespace outside quoted values is touched. "notin", which Calico also
+// accepts, is not modelled and stays an unsupported expression.
+func (p *selParser) eatNotIn() bool {
+	save := p.i
+	if p.eat("not") && !p.eof() && (p.s[p.i] == ' ' || p.s[p.i] == '\t') && p.eatWord("in") {
+		return true
+	}
+	p.i = save
 	return false
 }
 
@@ -150,10 +179,10 @@ func (p *selParser) term() (calicoTerm, error) {
 	case p.eat("!="):
 		v, err := p.str()
 		return calicoTerm{key: key, op: opNe, values: []string{v}}, err
-	case p.eat("not in"):
+	case p.eatNotIn():
 		vs, err := p.set()
 		return calicoTerm{key: key, op: opNotIn, values: vs}, err
-	case p.eat("in"):
+	case p.eatWord("in"):
 		vs, err := p.set()
 		return calicoTerm{key: key, op: opIn, values: vs}, err
 	}
