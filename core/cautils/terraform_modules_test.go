@@ -164,6 +164,52 @@ module "app" {
 	}
 }
 
+func TestTerraformModuleCallOutsideTheScanInputIsReported(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"envs/prod/main.tf": `
+module "app" {
+  for_each   = { api = true, web = false }
+  source     = "../../modules/app"
+  name       = each.key
+  privileged = each.value
+}
+`,
+		"modules/app/main.tf": moduleAppTerraform,
+	})
+
+	for _, input := range []string{
+		filepath.Join(dir, "envs", "prod"),
+		filepath.Join(dir, "envs", "prod", "main.tf"),
+		filepath.Join(dir, "envs"),
+	} {
+		workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), input, nil)
+		require.NoError(t, err, input)
+		assert.Empty(t, privilegedByDeployment(t, workloads), input)
+		require.Len(t, skips, 1, "%s: the module the scan can't reach must be reported once, not left out silently", input)
+		assert.Equal(t, filepath.Join(dir, "modules", "app"), skips[0].Path, input)
+		assert.Equal(t, terraformModuleOutsideInputReason, skips[0].Reason, input)
+	}
+}
+
+func TestTerraformExcludedModuleCallIsNotReported(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf": `
+module "app" {
+  source     = "./modules/app"
+  privileged = true
+}
+`,
+		"modules/app/main.tf": moduleAppTerraform,
+	})
+	filter, err := NewPathFilter(dir, []string{"modules/"})
+	require.NoError(t, err)
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, filter)
+	require.NoError(t, err)
+	assert.Empty(t, privilegedByDeployment(t, workloads))
+	assert.Empty(t, skips, "a module the user excluded is left out on purpose")
+}
+
 func TestTerraformModuleCallValuesFromRootVariablesAndLocals(t *testing.T) {
 	dir := writeTerraformTree(t, map[string]string{
 		"main.tf": `

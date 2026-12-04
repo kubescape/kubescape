@@ -1333,6 +1333,7 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 			logger.L().Ctx(ctx).Warning("Skipping path while discovering Terraform directories", helpers.Error(err))
 		}
 		load := newTerraformModuleLoad(ctx, dirs, dir, workspaceDir, locations)
+		load.input = dir
 		err = load.renderRoot(dir, true)
 		return load.workloads, load.skips, locations, err
 	}
@@ -1345,17 +1346,18 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		return nil, nil, nil, nil
 	}
 
+	// Absolute, like the directories found, so a relative input such as "."
+	// still matches its own entry.
+	input, err := filepath.Abs(basePath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	root := ""
 	if isTerraformDirectory(basePath) {
-		// Absolute, like the directories found, so a relative input such as
-		// "." still matches its own entry.
-		abs, err := filepath.Abs(basePath)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		root = abs
+		root = input
 	}
 	load := newTerraformModuleLoad(ctx, dirs, root, workspaceDir, locations)
+	load.input = input
 	if err := load.run(dirs); err != nil {
 		if errors.Is(err, pathcontainment.ErrPathEscapesWorkspace) {
 			return nil, load.skips, nil, err
