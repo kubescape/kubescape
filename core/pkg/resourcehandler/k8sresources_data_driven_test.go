@@ -57,6 +57,8 @@ func unstructuredResourceWithParent(apiVersion, kind, namespace, name string) *u
 					"apiVersion": "apps/v1",
 					"kind":       "Deployment",
 					"name":       "parent-deploy",
+					"uid":        "parent-deploy-uid",
+					"controller": true,
 				},
 			},
 		},

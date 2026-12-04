@@ -69,6 +69,53 @@ var ownerlessPodCases = []struct {
 	{"pod with several owners led by its ReplicaSet", testPod("multi-owner", hashLabel, ownerRef("apps/v1", "ReplicaSet", "web", true), ownerRef("v1", "ConfigMap", "cfg", false)), true},
 	{"static pod owned by its Node", testPod("static", hashLabel, ownerRef("v1", "Node", "node-1", true)), false},
 	{"pod owned by a custom resource", testPod("crd-owned", hashLabel, ownerRef("argoproj.io/v1alpha1", "Rollout", "web", true)), false},
+	{"pod owned by a StatefulSet", testPod("db-0", nil, ownerRef("apps/v1", "StatefulSet", "db", true)), true},
+	{"pod owned by a DaemonSet", testPod("agent-x7k2p", nil, ownerRef("apps/v1", "DaemonSet", "agent", true)), true},
+	{"pod whose controller is not the first owner", testPod("second-owner", nil, ownerRef("v1", "ConfigMap", "cfg", false), ownerRef("apps/v1", "ReplicaSet", "web", true)), true},
+	// An ownerReference is metadata the pod's creator writes, and the garbage
+	// collector keeps the pod while the named owner exists. Unless the owner is
+	// the controller that stamps the pod from the template the scan evaluates
+	// instead, nothing checks the pod's own spec.
+	{"pod with a non-controller ReplicaSet owner", testPod("rs-not-controller", nil, ownerRef("apps/v1", "ReplicaSet", "web", false)), false},
+	{"pod with a ReplicaSet owner missing the controller field", testPod("rs-no-controller-field", nil, map[string]any{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web", "uid": "web-uid"}), false},
+	{"pod controlled by a Deployment", testPod("deploy-owned", nil, ownerRef("apps/v1", "Deployment", "web", true)), false},
+	{"pod with a non-controller Deployment owner", testPod("deploy-not-controller", nil, ownerRef("apps/v1", "Deployment", "web", false)), false},
+	{"pod controlled by a ControllerRevision", testPod("revision-owned", nil, ownerRef("apps/v1", "ControllerRevision", "web-1", true)), false},
+	{"pod controlled by a CronJob", testPod("cronjob-owned", nil, ownerRef("batch/v1", "CronJob", "nightly", true)), false},
+}
+
+func testWorkload(apiVersion, kind, name string, owners ...any) map[string]any {
+	metadata := map[string]any{"name": name, "namespace": "default"}
+	if len(owners) > 0 {
+		metadata["ownerReferences"] = owners
+	}
+	return map[string]any{"apiVersion": apiVersion, "kind": kind, "metadata": metadata}
+}
+
+// TestWorkloadHasParent_Controllers pins the parent links for the kinds other
+// than Pod that are left to their owner.
+func TestWorkloadHasParent_Controllers(t *testing.T) {
+	cases := []struct {
+		name    string
+		obj     map[string]any
+		skipped bool
+	}{
+		{"ReplicaSet controlled by a Deployment", testWorkload("apps/v1", "ReplicaSet", "web-5d8f7c9b6", ownerRef("apps/v1", "Deployment", "web", true)), true},
+		{"ReplicaSet controlled by a custom resource", testWorkload("apps/v1", "ReplicaSet", "web-5d8f7c9b6", ownerRef("argoproj.io/v1alpha1", "Rollout", "web", true)), false},
+		{"ReplicaSet with a non-controller Deployment owner", testWorkload("apps/v1", "ReplicaSet", "web-5d8f7c9b6", ownerRef("apps/v1", "Deployment", "web", false)), false},
+		{"ReplicaSet controlled by a StatefulSet", testWorkload("apps/v1", "ReplicaSet", "web-5d8f7c9b6", ownerRef("apps/v1", "StatefulSet", "db", true)), false},
+		{"Job controlled by a CronJob", testWorkload("batch/v1", "Job", "nightly-29000000", ownerRef("batch/v1", "CronJob", "nightly", true)), true},
+		{"Job controlled by a CronJob in batch/v1beta1", testWorkload("batch/v1", "Job", "nightly-29000000", ownerRef("batch/v1beta1", "CronJob", "nightly", true)), true},
+		{"Job with a non-controller CronJob owner", testWorkload("batch/v1", "Job", "nightly-29000000", ownerRef("batch/v1", "CronJob", "nightly", false)), false},
+		{"Job controlled by a Deployment", testWorkload("batch/v1", "Job", "migrate", ownerRef("apps/v1", "Deployment", "web", true)), false},
+		{"Deployment with an owner is never left to it", testWorkload("apps/v1", "Deployment", "web", ownerRef("apps/v1", "Deployment", "other", true)), false},
+		{"StatefulSet with an owner is never left to it", testWorkload("apps/v1", "StatefulSet", "db", ownerRef("apps/v1", "StatefulSet", "other", true)), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.skipped, workloadHasParent(tc.obj))
+		})
+	}
 }
 
 func TestWorkloadHasParent_OwnerlessPods(t *testing.T) {
