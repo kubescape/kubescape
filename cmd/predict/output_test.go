@@ -350,7 +350,7 @@ func TestWriteGitHubActions(t *testing.T) {
 					Kind:     "Deployment",
 					Name:     "api\x1b[2K\x00",
 					PassesAt: pss.Baseline,
-					Source:   &pss.Source{File: "manifests/app\x1b[2K\x00.yaml", Line: 4},
+					Source:   &pss.Source{File: "manifests/app\x1b[2K\x00.yaml", Line: 4, Column: 2},
 					Violations: []pss.Violation{
 						{
 							Check:       "Capabilities\x7f",
@@ -366,7 +366,10 @@ func TestWriteGitHubActions(t *testing.T) {
 		var buf bytes.Buffer
 		require.NoError(t, writeGitHubActions(&buf, res))
 		out := buf.String()
-		assert.Contains(t, out, "::error file=manifests/app[2K.yaml,line=4,title=PSS Restricted%3A Capabilities::team-a/Deployment/api[2K (container app): msgline1%0Aline2\n")
+		assert.Contains(t, out, "::error title=PSS Restricted%3A Capabilities::team-a/Deployment/api[2K (container app): msgline1%0Aline2\n")
+		assert.NotContains(t, out, "file=")
+		assert.NotContains(t, out, "line=")
+		assert.NotContains(t, out, "col=")
 		for _, bad := range []string{"\x00", "\x07", "\x1b", "\x7f"} {
 			assert.NotContains(t, out, bad)
 		}

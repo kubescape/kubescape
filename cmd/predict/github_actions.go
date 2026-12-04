@@ -70,12 +70,14 @@ func buildGitHubActionsProps(src *pss.Source, title string) string {
 		if file == "" {
 			file = src.File
 		}
-		parts = append(parts, "file="+escapeWorkflowProperty(file))
-		if src.Line > 0 {
-			parts = append(parts, fmt.Sprintf("line=%d", src.Line))
-		}
-		if src.Column > 0 {
-			parts = append(parts, fmt.Sprintf("col=%d", src.Column))
+		if ghactions.StripControlChars(file) == file {
+			parts = append(parts, "file="+escapeWorkflowProperty(file))
+			if src.Line > 0 {
+				parts = append(parts, fmt.Sprintf("line=%d", src.Line))
+			}
+			if src.Column > 0 {
+				parts = append(parts, fmt.Sprintf("col=%d", src.Column))
+			}
 		}
 	}
 	parts = append(parts, "title="+escapeWorkflowProperty(title))
