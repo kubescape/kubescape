@@ -1007,6 +1007,30 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 				WithLevel(string(sarifSeverityLevelWarning)).
 				WithTextMessage(degradedMsg))
 
+		// Name each manifest file the scan skipped, as the GitLab SAST report does.
+		manifests := append([]cautils.SkippedManifest(nil), opaSessionObj.ScanCoverage.SkippedManifests...)
+		sort.Slice(manifests, func(i, j int) bool {
+			if manifests[i].Path != manifests[j].Path {
+				return manifests[i].Path < manifests[j].Path
+			}
+			return manifests[i].Reason < manifests[j].Reason
+		})
+		for _, m := range manifests {
+			notification := sarif.NewNotification().
+				WithLevel(string(sarifSeverityLevelWarning)).
+				WithTextMessage(fmt.Sprintf("Manifest %s was skipped: %s",
+					skippedManifestDisplayPath(m.Path, basePath), skippedManifestReason(m.Reason, sp.showSecrets)))
+			// Only a path under the scan root is a usable artifact location. One
+			// outside it, or an input pattern kept as typed, stays in the message.
+			if basePath != "" {
+				if rel, err := cautils.RelativeToRoot(basePath, m.Path); err == nil && isRepositoryRelative(rel) {
+					notification.AddLocation(sarif.NewLocationWithPhysicalLocation(
+						sarif.NewPhysicalLocation().WithArtifactLocation(sarif.NewSimpleArtifactLocation(filepath.ToSlash(rel)))))
+				}
+			}
+			inv.ToolExecutionNotifications = append(inv.ToolExecutionNotifications, notification)
+		}
+
 		for _, sc := range skippedControls {
 			msg := fmt.Sprintf("Control %s was not evaluated: %s", sc.controlID, sc.reason)
 			if sc.reason == "" {

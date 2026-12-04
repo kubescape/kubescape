@@ -185,7 +185,8 @@ In SARIF reports (`--format sarif --output results.sarif`), Kubescape records ag
   - `degraded`: Boolean string (`"true"` or `"false"`).
 - **`runs[].invocations[].toolExecutionNotifications`**: Emitted **strictly when `ScanCoverage.Degraded == true`**. When a scan is degraded, Kubescape generates:
   1. A summary warning notification specifying the degraded coverage score and evaluated control ratio.
-  2. Individual warning notifications for each skipped control, detailing the control ID, the diagnostic skip reason (e.g., missing GVR or RBAC rights), and an `associatedRule` reference linking to the rule descriptor in `runs[].tool.driver.rules`.
+  2. Individual warning notifications for each skipped manifest file, with the same text as the GitLab SAST report (`Manifest <path> was skipped: <reason>`). The path is shown relative to the scan root and is also set in the notification's `locations` when the file is inside the scan root. Only the reason's label is kept (for example "it could not be parsed") unless `--show-secrets` is set, because a parse error can quote the file.
+  3. Individual warning notifications for each skipped control, detailing the control ID, the diagnostic skip reason (e.g., missing GVR or RBAC rights), and an `associatedRule` reference linking to the rule descriptor in `runs[].tool.driver.rules`.
 
 ```json
 {
@@ -205,6 +206,21 @@ In SARIF reports (`--format sarif --output results.sarif`), Kubescape records ag
               "level": "warning",
               "message": {
                 "text": "Scan coverage is degraded (85.00%): 17 of 20 controls evaluated"
+              }
+            },
+            {
+              "level": "warning",
+              "locations": [
+                {
+                  "physicalLocation": {
+                    "artifactLocation": {
+                      "uri": "deploy/broken.yaml"
+                    }
+                  }
+                }
+              ],
+              "message": {
+                "text": "Manifest deploy/broken.yaml was skipped: it could not be parsed"
               }
             },
             {
