@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
+	"github.com/kubescape/kubescape/v4/internal/stepsummary"
 )
 
 const (
@@ -112,14 +113,9 @@ func appendPredictStepSummary(result pss.NamespaceResult) error {
 	if summaryPath == "" {
 		return nil
 	}
-	var existingSize int64
-	if info, err := os.Lstat(summaryPath); err == nil { // #nosec G304,G703 -- GITHUB_STEP_SUMMARY is runner-provided
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to write step summary to symlink %q", summaryPath)
-		}
-		existingSize = info.Size()
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("stating %s: %w", githubActionsStepSummaryEnvVar, err)
+	summaryPath, existingSize, err := stepsummary.Check(summaryPath)
+	if err != nil {
+		return fmt.Errorf("checking %s: %w", githubActionsStepSummaryEnvVar, err)
 	}
 
 	remaining := int64(githubActionsMaxStepSummaryBytes) - existingSize

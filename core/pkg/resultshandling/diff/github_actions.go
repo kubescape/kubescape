@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/kubescape/kubescape/v4/internal/stepsummary"
 )
 
 const (
@@ -165,11 +167,9 @@ func appendStepSummary(render func() (string, error)) error {
 	if summaryPath == "" {
 		return nil
 	}
-	var existingSize int64
-	if info, err := os.Stat(summaryPath); err == nil { // #nosec G304,G703 -- GITHUB_STEP_SUMMARY is runner-provided
-		existingSize = info.Size()
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("stating %s: %w", githubActionsStepSummaryEnvVar, err)
+	summaryPath, existingSize, err := stepsummary.Check(summaryPath)
+	if err != nil {
+		return fmt.Errorf("checking %s: %w", githubActionsStepSummaryEnvVar, err)
 	}
 	remaining := int64(githubActionsMaxStepSummaryBytes) - existingSize
 	if remaining <= 0 {
