@@ -2071,3 +2071,12 @@ items:
 	}
 	assert.Equal(t, "apps/v1/prod/Deployment/web-padded", all[0].GetID())
 }
+
+func TestWorkloadDocumentsConsecutiveJSON(t *testing.T) {
+	stream := `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"first"},"spec":{"containers":[{"name":"c","image":"nginx"}]}}
+{"apiVersion":"v1","kind":"Pod","metadata":{"name":"second"},"spec":{"containers":[{"name":"c","image":"nginx"}]}}
+`
+	got, err := WorkloadDocuments([]byte(stream))
+	require.NoError(t, err)
+	assert.Equal(t, []int{0, 1}, got)
+}
