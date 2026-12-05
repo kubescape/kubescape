@@ -1843,7 +1843,7 @@ func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err 
 	}
 
 	docs, splitErr := splitYAMLDocuments(yamlFile)
-	if objects, streamErr := jsonObjectStream(yamlFile); len(objects) > 1 {
+	if objects, streamErr := jsonObjectStream(yamlFile); len(objects) > 1 || (streamErr != nil && len(docs) == 1) {
 		docs, splitErr = objects, streamErr
 	}
 
@@ -1860,6 +1860,11 @@ func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err 
 		if unmarshalErr := yaml.Unmarshal(doc, &t); unmarshalErr != nil {
 			parseErrs = append(parseErrs, fmt.Errorf("document %d: %w", i+1, unmarshalErr))
 			continue
+		}
+		if len(docs) == 1 && splitErr == nil {
+			if trailingErr := trailingYAMLDocumentError(doc); trailingErr != nil {
+				parseErrs = append(parseErrs, fmt.Errorf("document %d: %w", i+1, trailingErr))
+			}
 		}
 		j, conversionErr := convertYamlToJson(t)
 		if conversionErr != nil {
@@ -1949,10 +1954,33 @@ func jsonObjectStream(input []byte) ([][]byte, error) {
 			if len(values) > 1 {
 				return values, fmt.Errorf("JSON stream, after object %d: %w", len(values), err)
 			}
+			if len(values) == 1 && trailingYAMLDocumentError(input) != nil {
+				return values, fmt.Errorf("JSON stream, after object %d: %w", len(values), err)
+			}
 			return nil, nil
 		}
 		values = append(values, value)
 	}
+}
+
+// trailingYAMLDocumentError checks whether a YAML document that yaml.Unmarshal
+// accepted has malformed trailing tokens after its first document (for example,
+// a complete JSON object followed by a truncated second JSON object). Using
+// yaml.NewDecoder preserves every line break (including NEL/LS/PS and lone CR),
+// comment, and document marker that yaml.v3 itself accepts while surfacing
+// trailing syntax errors that yaml.Unmarshal silently stops before reaching.
+func trailingYAMLDocumentError(doc []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(doc))
+	var first yaml.Node
+	if err := dec.Decode(&first); err != nil {
+		return nil
+	}
+	var next yaml.Node
+	err := dec.Decode(&next)
+	if err == nil || errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }
 
 // reparseAsYAML11 reads one document the way kubectl does (sigs.k8s.io/yaml,
