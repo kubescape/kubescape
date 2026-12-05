@@ -55,6 +55,15 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			outputPath, err := normalizeValidateContractOutput(cmd, scanInfo.Output)
+			if err != nil {
+				return err
+			}
+			if outputPath != "" {
+				if err := validateContractOutput(args[0], outputPath); err != nil {
+					return err
+				}
+			}
 
 			var validationErr error
 			var selected *contractv1alpha1.SelectedContract
@@ -89,12 +98,9 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 				}
 			}
 
-			if scanInfo.Output != "" {
-				if err := validateContractOutput(args[0], scanInfo.Output); err != nil {
+			if outputPath != "" {
+				if err := writeValidateContractOutput(args[0], outputPath, output); err != nil {
 					return err
-				}
-				if err := os.WriteFile(scanInfo.Output, output, 0o600); err != nil {
-					return fmt.Errorf("write validation output: %w", err)
 				}
 				if normalizedFormat == validateContractFormatSARIF && validationErr != nil {
 					cmd.SilenceUsage = true
@@ -125,25 +131,202 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 	return cmd
 }
 
+// normalizeValidateContractOutput normalizes the --output flag once and resolves
+// existing parent components (including symlinks) without collapsing parent
+// traversals across symlinks or dereferencing a symlink at the final target.
+func normalizeValidateContractOutput(cmd *cobra.Command, rawOutput string) (string, error) {
+	if !commandFlagChanged(cmd, "output") && rawOutput == "" {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(rawOutput)
+	if trimmed == "" {
+		return "", errors.New("output file path cannot be empty")
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("output file path cannot contain null bytes")
+	}
+	if trimmed == os.DevNull {
+		return os.DevNull, nil
+	}
+	return resolveValidateContractOutputPath(trimmed)
+}
+
+func splitOutputPath(p string) []string {
+	return strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == filepath.Separator
+	})
+}
+
+func isOutputPathSeparator(b byte) bool {
+	return b == '/' || b == filepath.Separator
+}
+
+func resolveValidateContractOutputPath(rawPath string) (string, error) {
+	vol := filepath.VolumeName(rawPath)
+	var cur string
+	if filepath.IsAbs(rawPath) {
+		cur = filepath.Clean(vol + string(filepath.Separator))
+	} else {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("resolve current working directory for validation output: %w", err)
+		}
+		canonWd, err := filepath.EvalSymlinks(wd)
+		if err != nil {
+			return "", fmt.Errorf("resolve working directory symlinks for validation output: %w", err)
+		}
+		cur = canonWd
+	}
+
+	segments := splitOutputPath(rawPath[len(vol):])
+	if len(segments) == 0 {
+		// Root or volume-root path; destination validation rejects it as a directory.
+		return cur, nil
+	}
+
+	endsWithSep := isOutputPathSeparator(rawPath[len(rawPath)-1])
+	lastSeg := segments[len(segments)-1]
+	dirOnlyTarget := endsWithSep || lastSeg == "." || lastSeg == ".."
+
+	parentSegs := segments
+	var leaf string
+	if !dirOnlyTarget {
+		parentSegs = segments[:len(segments)-1]
+		leaf = lastSeg
+	}
+
+	resolvedDir, missingTail, err := resolveOutputParentComponents(cur, parentSegs)
+	if err != nil {
+		return "", err
+	}
+
+	if dirOnlyTarget {
+		if len(missingTail) > 0 {
+			return "", fmt.Errorf("validation output %q is a directory path, not a file", rawPath)
+		}
+		info, statErr := os.Stat(resolvedDir)
+		if statErr != nil {
+			return "", fmt.Errorf("inspect validation output %q: %w", rawPath, statErr)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("validation output %q is not a directory", rawPath)
+		}
+		return resolvedDir, nil
+	}
+
+	parts := make([]string, 0, 1+len(missingTail)+1)
+	parts = append(parts, resolvedDir)
+	parts = append(parts, missingTail...)
+	parts = append(parts, leaf)
+	return filepath.Join(parts...), nil
+}
+
+func resolveOutputParentComponents(cur string, segments []string) (string, []string, error) {
+	var missingTail []string
+	for _, seg := range segments {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(missingTail) > 0 {
+				missingTail = missingTail[:len(missingTail)-1]
+				continue
+			}
+			fi, err := os.Stat(cur)
+			if err != nil {
+				return "", nil, fmt.Errorf("inspect validation output parent %q: %w", cur, err)
+			}
+			if !fi.IsDir() {
+				return "", nil, fmt.Errorf("validation output parent %q is not a directory", cur)
+			}
+			cur = filepath.Dir(cur)
+			continue
+		}
+		if len(missingTail) > 0 {
+			missingTail = append(missingTail, seg)
+			continue
+		}
+
+		next := filepath.Join(cur, seg)
+		fi, err := os.Lstat(next)
+		if os.IsNotExist(err) {
+			missingTail = append(missingTail, seg)
+			continue
+		}
+		if err != nil {
+			return "", nil, fmt.Errorf("inspect validation output parent %q: %w", next, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			resolved, evalErr := filepath.EvalSymlinks(next)
+			if evalErr != nil {
+				return "", nil, fmt.Errorf("resolve symbolic link in validation output parent %q: %w", next, evalErr)
+			}
+			targetInfo, statErr := os.Stat(resolved)
+			if statErr != nil {
+				return "", nil, fmt.Errorf("inspect validation output parent %q: %w", next, statErr)
+			}
+			if !targetInfo.IsDir() {
+				return "", nil, fmt.Errorf("validation output parent %q is not a directory", next)
+			}
+			cur = resolved
+			continue
+		}
+		if !fi.IsDir() {
+			return "", nil, fmt.Errorf("validation output parent %q is not a directory", next)
+		}
+		cur = next
+	}
+	if canonical, err := filepath.EvalSymlinks(cur); err == nil {
+		cur = canonical
+	}
+	return cur, missingTail, nil
+}
+
 func validateContractOutput(input, output string) error {
-	destination, err := os.Stat(output)
-	if os.IsNotExist(err) {
+	if output == "" {
+		return errors.New("output file path cannot be empty")
+	}
+	if output == os.DevNull {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("inspect validation output %q: %w", output, err)
+	linfo, lerr := os.Lstat(output)
+	if lerr != nil && !os.IsNotExist(lerr) {
+		return fmt.Errorf("inspect validation output %q: %w", output, lerr)
 	}
-	source, err := os.Stat(input)
-	if os.IsNotExist(err) {
-		// SARIF can report a missing input file to an existing output file.
+	if destination, statErr := os.Stat(output); statErr == nil {
+		source, srcErr := os.Stat(input)
+		if srcErr == nil {
+			// Compare file identities so symlinks, hard links, and alternate path spellings are covered.
+			if os.SameFile(source, destination) {
+				return fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+			}
+		} else if !os.IsNotExist(srcErr) {
+			return fmt.Errorf("inspect input contract %q: %w", input, srcErr)
+		}
+	}
+	if lerr == nil {
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write validation output to symbolic link %q", output)
+		}
+		if linfo.IsDir() {
+			return fmt.Errorf("validation output %q is a directory, not a file", output)
+		}
+		if !linfo.Mode().IsRegular() {
+			return fmt.Errorf("validation output %q is not a regular file", output)
+		}
+	}
+	return nil
+}
+
+func writeValidateContractOutput(input, outputPath string, data []byte) error {
+	if err := validateContractOutput(input, outputPath); err != nil {
+		return err
+	}
+	if outputPath == os.DevNull {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("inspect input contract %q: %w", input, err)
-	}
-	// Compare file identities so symlinks, hard links, and alternate path spellings are covered.
-	if os.SameFile(source, destination) {
-		return fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+	if err := cautils.WriteFileAtomically(outputPath, data, 0o600); err != nil {
+		return fmt.Errorf("write validation output: %w", err)
 	}
 	return nil
 }
