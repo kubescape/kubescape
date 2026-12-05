@@ -1937,6 +1937,8 @@ func TestWorkloadDocuments(t *testing.T) {
 		{name: "a List", content: list + "---\n" + pod("a"), want: []int{-1, -1, 1}},
 		{name: "a YAML list", content: strings.TrimPrefix(list, "apiVersion: v1\nkind: List\nitems:\n") + "---\n" + pod("a"), want: []int{-1, -1, 1}},
 		{name: "no workloads", content: "a: 1\n---\nb: 2\n", want: nil},
+		{name: "JSON objects one after another", content: streamPod("a") + "\n" + streamPod("b") + "\n", want: []int{0, 1}},
+		{name: "a JSON List among JSON objects", content: streamPod("a") + "\n" + `{"apiVersion":"v1","kind":"List","items":[` + streamPod("x") + "]}\n" + streamPod("b") + "\n", want: []int{0, -1, 2}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

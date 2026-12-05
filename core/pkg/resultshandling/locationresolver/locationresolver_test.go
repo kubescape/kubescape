@@ -1,10 +1,12 @@
 package locationresolver
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
@@ -434,4 +436,69 @@ spec:
 			assert.Equal(t, "  replicas: 1", lines[loc.Line-1])
 		})
 	}
+}
+
+// JSON objects written one after another, as `jq '.items[]'` prints them, are
+// one workload each for the scanner. Each finding must point into its own object.
+func TestResolveLocationInAJSONStream(t *testing.T) {
+	pod := func(name, image string) string {
+		return `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"` + name + `"},"spec":{"containers":[{"name":"c","image":"` + image + `"}]}}`
+	}
+	pretty := func(name, image string) string {
+		return strings.ReplaceAll(pod(name, image), ",", ",\n  ")
+	}
+	// The YAML decoder also breaks lines at U+0085, U+2028 and U+2029, even
+	// inside a string, but they don't start a new line of the file.
+	separators := func(name, image string) string {
+		return strings.Replace(pod(name, image), `"metadata":{`, `"metadata":{"annotations":{"note":"1`+" "+`2`+" "+`3`+"\u0085"+`4"},`, 1)
+	}
+	tests := map[string]string{
+		"one object per line":         pod("a", "a-image") + "\n" + pod("b", "b-image") + "\n",
+		"pretty printed objects":      pretty("a", "a-image") + "\n" + pretty("b", "b-image") + "\n",
+		"objects on the same line":    pod("ä", "a-image") + " " + pod("b", "b-image") + "\n",
+		"CRLF line breaks":            strings.ReplaceAll(pretty("a", "a-image")+"\n"+pretty("b", "b-image")+"\n", "\n", "\r\n"),
+		"leading blank lines and BOM": "\xef\xbb\xbf\n\n" + pod("a", "a-image") + "\n" + pod("b", "b-image") + "\n",
+		"line separators in strings":  separators("a", "a-image") + "\n" + separators("b", "b-image") + "\n",
+		"line separators, pretty":     strings.ReplaceAll(separators("a", "a-image")+"\n"+separators("b", "b-image")+"\n", ",", ",\n  "),
+	}
+	// The scanner also reads a UTF-16 file with a byte order mark, as PowerShell
+	// writes it, so each stream is checked in UTF-16 too.
+	files := map[string]string{}
+	for name, content := range tests {
+		files[name] = content
+		files[name+", UTF-16LE"] = encodeUTF16(content, binary.LittleEndian, "\xff\xfe")
+		files[name+", UTF-16BE"] = encodeUTF16(content, binary.BigEndian, "\xfe\xff")
+	}
+	for name, file := range files {
+		content := tests[strings.TrimSuffix(strings.TrimSuffix(name, ", UTF-16LE"), ", UTF-16BE")]
+		t.Run(name, func(t *testing.T) {
+			resolver := newWorkloadResolverFor(t, file)
+			lines := strings.Split(strings.ReplaceAll(strings.TrimPrefix(content, "\xef\xbb\xbf"), "\r\n", "\n"), "\n")
+			for workload, image := range []string{"a-image", "b-image"} {
+				location, err := resolver.ResolveLocation("spec.containers[0].image", workload)
+				require.NoError(t, err)
+				require.Positive(t, location.Line)
+				require.Positive(t, location.Column)
+				line := []rune(lines[location.Line-1])
+				require.LessOrEqual(t, location.Column, len(line), "line %d", location.Line)
+				assert.True(t, strings.HasPrefix(string(line[location.Column-1:]), `"`+image+`"`),
+					"workload %d resolves to line %d column %d: %q", workload, location.Line, location.Column, string(line))
+			}
+
+			// A fix checks it edits the right object by its kind and name.
+			index, ok := resolver.FindDocumentIndex("Pod", "b", "")
+			require.True(t, ok)
+			assert.Equal(t, 1, index)
+		})
+	}
+}
+
+// encodeUTF16 writes text as UTF-16 with the given byte order mark. A UTF-8
+// byte order mark in text is dropped: the UTF-16 one takes its place.
+func encodeUTF16(text string, order binary.AppendByteOrder, bom string) string {
+	out := []byte(bom)
+	for _, unit := range utf16.Encode([]rune(strings.TrimPrefix(text, "\xef\xbb\xbf"))) {
+		out = order.AppendUint16(out, unit)
+	}
+	return string(out)
 }

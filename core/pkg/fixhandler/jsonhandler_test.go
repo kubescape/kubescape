@@ -196,3 +196,21 @@ func TestApplyFixToFileContentReEncodesAJSONManifestWhenAFixAddsAField(t *testin
 	container := decoded["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
 	assert.Equal(t, map[string]any{"privileged": false}, container["securityContext"])
 }
+
+// The scan reads JSON objects written one after another in a .yaml file as one
+// workload each. The editor can't rewrite such a file yet, and a field added in
+// place would be YAML that neither the scan nor kubectl reads back, so the fix
+// stops before writing anything.
+func TestApplyChangesLeavesAJSONStreamUntouched(t *testing.T) {
+	const stream = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"first"},"spec":{"containers":[{"name":"c","image":"nginx"}]}}
+{"apiVersion":"v1","kind":"Pod","metadata":{"name":"second"},"spec":{"containers":[{"name":"c","image":"nginx"}]}}
+`
+	baseDir := t.TempDir()
+	source := writeManifest(t, baseDir, "stream.yaml", stream)
+
+	count, errs := outputDirHandler(baseDir, "").ApplyChanges(context.Background(), []ResourceFixInfo{imageFix(source, "stream.yaml", 1)})
+
+	require.NotEmpty(t, errs)
+	assert.Zero(t, count)
+	assert.Equal(t, stream, readText(t, source))
+}
