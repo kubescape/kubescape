@@ -7,27 +7,9 @@ import (
 	"strings"
 
 	"github.com/jwalton/gchalk"
-	"github.com/mattn/go-isatty"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"gopkg.in/yaml.v3"
 )
-
-var (
-	isTerminal       = isatty.IsTerminal
-	isCygwinTerminal = isatty.IsCygwinTerminal
-)
-
-func shouldColor() bool {
-	if val, set := os.LookupEnv("NO_COLOR"); set && val != "" {
-		return false
-	}
-	if val, set := os.LookupEnv("FORCE_COLOR"); set {
-		return val != "0"
-	}
-	if gchalk.GetLevel() == gchalk.LevelNone {
-		return false
-	}
-	return isTerminal(os.Stdout.Fd()) || isCygwinTerminal(os.Stdout.Fd())
-}
 
 type ConfigOutputField struct {
 	Name  string
@@ -80,7 +62,7 @@ func formatConfigOutputYAML(cfg *ConfigObj, includeEmpty bool) ([]byte, error) {
 
 func formatConfigOutputText(cfg *ConfigObj, includeEmpty bool) ([]byte, error) {
 	var lines []string
-	colored := shouldColor()
+	colored := termcolor.Enabled(os.Stdout)
 
 	for _, field := range ConfigOutputFields(cfg) {
 		if !includeEmpty && field.Value == "" {

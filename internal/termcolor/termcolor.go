@@ -1,0 +1,98 @@
+// Package termcolor decides whether human-readable output gets ANSI colors, so
+// every command reads NO_COLOR, FORCE_COLOR and TERM the same way.
+package termcolor
+
+import (
+	"errors"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/jwalton/gchalk"
+	"github.com/mattn/go-isatty"
+)
+
+// isTerminal and isCygwinTerminal are vars so tests can stand in for a terminal.
+var (
+	isTerminal       = isatty.IsTerminal
+	isCygwinTerminal = isatty.IsCygwinTerminal
+)
+
+// maxUnwrap bounds how many writer wrappers Enabled looks through.
+const maxUnwrap = 10
+
+// EnvLevel returns the color level that NO_COLOR or FORCE_COLOR sets, and false
+// when neither of them decides.
+//
+// A non-empty NO_COLOR turns color off (https://no-color.org/). FORCE_COLOR
+// turns color off for "0" and "false", turns it on for "true" and for other
+// integers (2 selects 256 colors, 3 or more true color), and turns it off for
+// any other value. Both variables count as unset when they are empty.
+func EnvLevel() (gchalk.ColorLevel, bool) {
+	if val, set := os.LookupEnv("NO_COLOR"); set && val != "" {
+		return gchalk.LevelNone, true
+	}
+
+	val, set := os.LookupEnv("FORCE_COLOR")
+	if !set || val == "" {
+		return gchalk.LevelNone, false
+	}
+	if strings.EqualFold(val, "true") {
+		return gchalk.LevelBasic, true
+	}
+	if strings.EqualFold(val, "false") {
+		return gchalk.LevelNone, true
+	}
+	n, err := strconv.Atoi(val)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return gchalk.LevelNone, true
+	}
+	switch {
+	case n == 0:
+		return gchalk.LevelNone, true
+	case n >= 3:
+		return gchalk.LevelAnsi16m, true
+	case n == 2:
+		return gchalk.LevelAnsi256, true
+	default:
+		return gchalk.LevelBasic, true
+	}
+}
+
+// Enabled reports whether output written to w should be colored.
+//
+// A writer in the chain that reports DisableColor() == true gets no color.
+// Otherwise NO_COLOR and FORCE_COLOR decide (see EnvLevel), then TERM=dumb
+// turns color off, and otherwise only a terminal gets color. Enabled looks
+// through writers that implement Unwrap() io.Writer.
+func Enabled(w io.Writer) bool {
+	for i := 0; i < maxUnwrap && w != nil; i++ {
+		if d, ok := w.(interface{ DisableColor() bool }); ok && d.DisableColor() {
+			return false
+		}
+		u, ok := w.(interface{ Unwrap() io.Writer })
+		if !ok {
+			break
+		}
+		w = u.Unwrap()
+	}
+
+	if level, ok := EnvLevel(); ok {
+		return level != gchalk.LevelNone
+	}
+	if os.Getenv("TERM") == "dumb" {
+		return false
+	}
+	f, ok := w.(*os.File)
+	return ok && IsTerminal(f)
+}
+
+// IsTerminal reports whether f is a terminal, including a Cygwin or MSYS2
+// terminal.
+func IsTerminal(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	return isTerminal(f.Fd()) || isCygwinTerminal(f.Fd())
+}

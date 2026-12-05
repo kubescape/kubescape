@@ -68,6 +68,9 @@ func TestPrintPretty_PrintsEvidenceAndAllBuckets(t *testing.T) {
 }
 
 func TestPrintPretty_ColorFormatting(t *testing.T) {
+	// A bytes.Buffer is not a terminal, so color has to be forced.
+	t.Setenv("FORCE_COLOR", "1")
+	t.Setenv("NO_COLOR", "")
 	origLevel := gchalk.GetLevel()
 	gchalk.SetLevel(gchalk.LevelAnsi256)
 	defer gchalk.SetLevel(origLevel)

@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jwalton/gchalk"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"gopkg.in/yaml.v3"
 )
 
@@ -278,7 +280,7 @@ func configValidationFieldOrder(field string) int {
 }
 
 func formatConfigValidationText(result ConfigValidationResult) []byte {
-	colored := shouldColor()
+	colored := termcolor.Enabled(os.Stdout)
 
 	validStr := fmt.Sprintf("valid: %t", result.Valid)
 	profileStr := fmt.Sprintf("profile: %s", result.Profile)
