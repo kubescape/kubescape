@@ -39,6 +39,56 @@ func driftKinds(fixes []FixSuggestion) (rootfs, drop bool) {
 	return rootfs, drop
 }
 
+func TestDetectProfileDrift_ContainerLookup(t *testing.T) {
+	const podSpec = `{containers: [{name: app, image: busybox}],
+  initContainers: [{name: setup, image: busybox}, {name: sidecar, image: busybox, restartPolicy: Always}]}`
+
+	manifests := map[string]string{
+		"Pod":        "apiVersion: v1\nkind: Pod\nspec: " + podSpec,
+		"Deployment": "apiVersion: apps/v1\nkind: Deployment\nspec: {template: {spec: " + podSpec + "}}",
+		"CronJob":    "apiVersion: batch/v1\nkind: CronJob\nspec: {jobTemplate: {spec: {template: {spec: " + podSpec + "}}}}",
+	}
+	tests := []struct {
+		name      string
+		kind      string
+		container string
+		wantPath  string
+	}{
+		{name: "regular", kind: "Pod", container: "app", wantPath: "spec.containers[0]"},
+		{name: "pod_init", kind: "Pod", container: "setup", wantPath: "spec.initContainers[0]"},
+		{name: "deployment_init", kind: "Deployment", container: "setup", wantPath: "spec.template.spec.initContainers[0]"},
+		{name: "cronjob_init", kind: "CronJob", container: "setup", wantPath: "spec.jobTemplate.spec.template.spec.initContainers[0]"},
+		{name: "native_sidecar_at_index_one", kind: "Pod", container: "sidecar", wantPath: "spec.initContainers[1]"},
+		{name: "unknown", kind: "Pod", container: "unknown"},
+		{name: "unnamed_with_init", kind: "Pod", wantPath: "spec.containers[0]"},
+	}
+	completedFull := map[string]string{idhelpers.StatusMetadataKey: idhelpers.Completed, idhelpers.CompletionMetadataKey: idhelpers.Full}
+	profile := driftProfile(completedFull, nil, []string{"read"})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fixes := DetectProfileDrift([]byte(manifests[tt.kind]), profile, tt.kind, tt.container, 0)
+			if tt.wantPath == "" {
+				require.Empty(t, fixes)
+				return
+			}
+
+			rootFS := tt.wantPath + ".securityContext.readOnlyRootFilesystem"
+			drop := tt.wantPath + ".securityContext.capabilities.drop"
+			require.NotEmpty(t, fixes, "expected suggestions for %s", tt.wantPath)
+			require.Equal(t, []FixSuggestion{
+				{
+					YamlExpression: "select(di==0)." + rootFS + " |= true",
+					FixPath:        armotypes.FixPath{Path: rootFS, Value: "true"},
+				},
+				{
+					YamlExpression: "select(di==0)." + drop + ` |= ["ALL"]`,
+					FixPath:        armotypes.FixPath{Path: drop, Value: `["ALL"]`},
+				},
+			}, fixes)
+		})
+	}
+}
+
 func TestDetectProfileDrift_EvidencePolicy(t *testing.T) {
 	completedFull := map[string]string{idhelpers.StatusMetadataKey: idhelpers.Completed, idhelpers.CompletionMetadataKey: idhelpers.Full}
 	tests := []struct {

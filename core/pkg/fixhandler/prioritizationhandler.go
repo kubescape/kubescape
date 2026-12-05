@@ -86,74 +86,48 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 		return fixes
 	}
 
-	var containersPath string
-	var containersList []interface{}
-
-	specRaw, ok := obj["spec"].(map[string]interface{})
-	if !ok {
-		return fixes
-	}
-
+	var podSpecPath string
 	switch strings.ToLower(workloadKind) {
 	case "pod":
-		containersPath = "spec.containers"
-		if cnts, ok := specRaw["containers"].([]interface{}); ok {
-			containersList = cnts
-		}
+		podSpecPath = "spec"
 	case "cronjob":
-		containersPath = "spec.jobTemplate.spec.template.spec.containers"
-		if jobTemplate, ok := specRaw["jobTemplate"].(map[string]interface{}); ok {
-			if jtspec, ok := jobTemplate["spec"].(map[string]interface{}); ok {
-				if template, ok := jtspec["template"].(map[string]interface{}); ok {
-					if tspec, ok := template["spec"].(map[string]interface{}); ok {
-						if cnts, ok := tspec["containers"].([]interface{}); ok {
-							containersList = cnts
-						}
-					}
-				}
-			}
-		}
+		podSpecPath = "spec.jobTemplate.spec.template.spec"
 	case "deployment", "daemonset", "statefulset", "replicaset", "job":
-		containersPath = "spec.template.spec.containers"
-		if template, ok := specRaw["template"].(map[string]interface{}); ok {
-			if tspec, ok := template["spec"].(map[string]interface{}); ok {
-				if cnts, ok := tspec["containers"].([]interface{}); ok {
-					containersList = cnts
-				}
-			}
-		}
+		podSpecPath = "spec.template.spec"
 	default:
 		return fixes
 	}
 
-	if len(containersList) == 0 {
-		return fixes
-	}
-
-	containerIndex := -1
-	var containerObj map[string]interface{}
-
-	if containerName != "" {
-		for i, c := range containersList {
-			if cmap, ok := c.(map[string]interface{}); ok {
-				if name, ok := cmap["name"].(string); ok && name == containerName {
-					containerIndex = i
-					containerObj = cmap
-					break
-				}
-			}
-		}
-		if containerIndex == -1 {
-			return fixes // containerName was specified but not found
-		}
-	} else {
-		// if containerName is empty and multiple containers exist, return no fixes to avoid silently patching wrong container
-		if len(containersList) > 1 {
+	podSpec := obj
+	for _, key := range strings.Split(podSpecPath, ".") {
+		var ok bool
+		podSpec, ok = podSpec[key].(map[string]interface{})
+		if !ok {
 			return fixes
 		}
-		containerIndex = 0
-		if cmap, ok := containersList[0].(map[string]interface{}); ok {
-			containerObj = cmap
+	}
+
+	containerList := "containers"
+	containerIndex := 0
+	var containerObj map[string]interface{}
+	if containerName == "" {
+		// An unnamed profile can only select the sole regular container.
+		containers, _ := podSpec[containerList].([]interface{})
+		if len(containers) != 1 {
+			return fixes
+		}
+		containerObj, _ = containers[0].(map[string]interface{})
+	} else {
+	findContainer:
+		for _, list := range []string{"containers", "initContainers"} {
+			containers, _ := podSpec[list].([]interface{})
+			for i, raw := range containers {
+				container, _ := raw.(map[string]interface{})
+				if container["name"] == containerName {
+					containerList, containerIndex, containerObj = list, i, container
+					break findContainer
+				}
+			}
 		}
 	}
 
@@ -170,7 +144,7 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 			helpers.String("profile", profile.GetName()))
 	}
 
-	baseContextPath := fmt.Sprintf("%s[%d].securityContext", containersPath, containerIndex)
+	baseContextPath := fmt.Sprintf("%s.%s[%d].securityContext", podSpecPath, containerList, containerIndex)
 
 	// Check if readOnlyRootFilesystem is already set to true in the manifest
 	isReadOnlyManifest := false
