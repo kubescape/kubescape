@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -271,12 +272,20 @@ type VAPDocument struct {
 // An empty stream is still an error, because a custom rule file that declares
 // no policy would otherwise disappear silently.
 func ParseVAPDocuments(data []byte) ([]VAPDocument, error) {
-	documents, err := splitYAMLDocuments(data)
+	chunks, err := splitYAMLDocuments(data)
 	if err != nil {
 		return nil, err
 	}
-	if len(documents) == 0 {
+	if len(chunks) == 0 {
 		return nil, fmt.Errorf("decode ValidatingAdmissionPolicy: empty document")
+	}
+	documents := make([][]byte, 0, len(chunks))
+	for i, chunk := range chunks {
+		values, err := splitJSONStream(chunk)
+		if err != nil {
+			return nil, fmt.Errorf("document %d: %w", i+1, err)
+		}
+		documents = append(documents, values...)
 	}
 
 	parsed := make([]VAPDocument, 0, len(documents))
@@ -346,6 +355,58 @@ func splitYAMLDocuments(data []byte) ([][]byte, error) {
 		documents = append(documents, doc)
 	}
 	return documents, nil
+}
+
+// splitJSONStream returns each value of a document that holds JSON objects one
+// after another, such as `jq -c '.items[]'` output, which the YAML reader hands
+// back as a single document. Like predict pss, it reads through to the end, so
+// neither a later policy nor anything that can't be read after it disappears.
+// A YAML document, flow-style YAML that isn't JSON, or a single JSON value comes
+// back as it is. A comment above the stream stays with the first value, the way
+// a preamble belongs to the document that follows it.
+func splitJSONStream(doc []byte) ([][]byte, error) {
+	start := jsonStreamStart(doc)
+	if start == len(doc) || doc[start] != '{' {
+		return [][]byte{doc}, nil
+	}
+	body := doc[start:]
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	var values [][]byte
+	// A trailing comment is YAML the JSON decoder can't read, but it holds no
+	// policy, so the stream ends there.
+	for !isCommentOnlyYAML(body[decoder.InputOffset():]) {
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			if len(values) == 0 {
+				return [][]byte{doc}, nil
+			}
+			return nil, fmt.Errorf("read JSON value %d: %w", len(values)+1, err)
+		}
+		values = append(values, value)
+	}
+	if len(values) < 2 {
+		return [][]byte{doc}, nil
+	}
+	values[0] = append(append([]byte{}, doc[:start]...), values[0]...)
+	return values, nil
+}
+
+// jsonStreamStart returns the offset of the first character of doc that is not
+// whitespace, a comment line or a leading `---` line.
+func jsonStreamStart(doc []byte) int {
+	offset := 0
+	for first := true; offset < len(doc); first = false {
+		line := doc[offset:]
+		if end := bytes.IndexByte(line, '\n'); end >= 0 {
+			line = line[:end+1]
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 && trimmed[0] != '#' && !(first && bytes.HasPrefix(trimmed, []byte("---"))) {
+			return offset + len(line) - len(bytes.TrimLeft(line, " \t\r"))
+		}
+		offset += len(line)
+	}
+	return offset
 }
 
 // stripLeadingSeparator drops the `---` that starts doc, keeping a comment that
