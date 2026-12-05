@@ -604,12 +604,13 @@ spec:
 	ksServer := &KubescapeMcpserver{s: server.NewMCPServer("kubescape-test", "test"), workspaceDir: tmpDir}
 	registerTools(ksServer)
 
-	// skip_control_ids wins over control_ids and must not report skipped control as unaddressed.
+	// skip_control_ids wins over control_ids (including shortened IDs like "c-13")
+	// and must not report skipped controls as unaddressed.
 	res := callApplyRemediation(t, ksServer, map[string]any{
 		"report_path":      "report.json",
 		"base_path":        tmpDir,
 		"control_ids":      []any{"C-0013", "C-0017"},
-		"skip_control_ids": []any{"c-0013"},
+		"skip_control_ids": []any{"c-13"},
 	})
 	require.False(t, res.IsError)
 
@@ -619,4 +620,27 @@ spec:
 	assert.Contains(t, resp.Files[0].PatchedYAML, "allowPrivilegeEscalation: false")
 	assert.NotContains(t, resp.Files[0].PatchedYAML, "readOnlyRootFilesystem")
 	assert.Empty(t, resp.UnfixedControls)
+
+	// A requested, skipped control absent from the report must not surface in
+	// UnfixedControls or Items.
+	reportOnlyKeep := remediationReport(tmpDir, resObj, ctrlKeep)
+	onlyKeepBytes, err := json.Marshal(reportOnlyKeep)
+	require.NoError(t, err)
+	onlyKeepPath := filepath.Join(tmpDir, "report-only-keep.json")
+	require.NoError(t, os.WriteFile(onlyKeepPath, onlyKeepBytes, 0600))
+
+	resAbsent := callApplyRemediation(t, ksServer, map[string]any{
+		"report_path":      "report-only-keep.json",
+		"base_path":        tmpDir,
+		"control_ids":      []any{"C-0013", "C-0017"},
+		"skip_control_ids": []any{"c-13"},
+	})
+	require.False(t, resAbsent.IsError)
+
+	var respAbsent remediationResponse
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, resAbsent)), &respAbsent))
+	assert.Empty(t, respAbsent.UnfixedControls)
+	for _, item := range respAbsent.Items {
+		assert.NotEqual(t, "C-0013", normalizeControlID(item.Control.ID))
+	}
 }

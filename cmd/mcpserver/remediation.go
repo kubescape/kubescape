@@ -636,7 +636,7 @@ func runRemediation(ctx context.Context, reportBytes []byte, req remediationRequ
 		// generated in-process from the caller's own path is not the untrusted
 		// case BasePath guards against.
 		BasePath:     req.basePath,
-		SkipControls: req.skipControlIDs,
+		SkipControls: normalizeControlIDs(req.skipControlIDs),
 	}
 	if req.selectControls {
 		fixInfo.IncludeControls = req.controlIDs
@@ -1029,6 +1029,17 @@ func remediationEvidence(ac *resourcesresults.ResourceAssociatedControl) ([]reme
 		rules = append(rules, ev)
 	}
 	return rules, truncated
+}
+
+func normalizeControlIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, normalizeControlID(id))
+	}
+	return out
 }
 
 func filterSkippedControlIDs(include, skip []string) []string {

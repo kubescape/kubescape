@@ -326,7 +326,7 @@ spec:
 	res, err := ksServer.CallTool(context.Background(), "suggest_fix", map[string]any{
 		"report_path":      "report.json",
 		"base_path":        tmpDir,
-		"skip_control_ids": "C-0013",
+		"skip_control_ids": "c-13",
 	})
 	require.NoError(t, err)
 	require.False(t, res.IsError)
