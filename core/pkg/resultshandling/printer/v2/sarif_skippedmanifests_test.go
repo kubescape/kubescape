@@ -92,6 +92,23 @@ func TestPrintConfigurationScan_SkippedManifestsInNotifications(t *testing.T) {
 	assert.NotContains(t, string(raw), "hunter2", "a parse error can quote the file, so only its label is kept")
 }
 
+// The location is a URI, so a "#" in the file name must be encoded or it reads
+// as a fragment. The message keeps the path as it is.
+func TestPrintConfigurationScan_SkippedManifestURIIsEncoded(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "repo")
+	s := skippedManifestSARIFSession(t, root)
+	s.ScanCoverage.SkippedManifests = []cautils.SkippedManifest{
+		{Path: filepath.Join(root, "deploy", "broken#prod.yaml"), Reason: "parse error"},
+	}
+	raw := renderSARIF(t, NewSARIFPrinter(false), s)
+	requireValidSARIF(t, raw)
+
+	notifications := skippedManifestNotifications(t, raw)
+	require.Len(t, notifications, 1)
+	assert.Equal(t, "Manifest deploy/broken#prod.yaml was skipped: it could not be parsed", *notifications[0].Message.Text)
+	assert.Equal(t, "deploy/broken%23prod.yaml", notificationURI(notifications[0]))
+}
+
 func TestPrintConfigurationScan_SkippedManifestsShowSecretsKeepsReason(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "repo")
 	raw := renderSARIF(t, NewSARIFPrinter(true), skippedManifestSARIFSession(t, root))
