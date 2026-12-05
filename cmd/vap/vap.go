@@ -162,6 +162,8 @@ func getCreatePolicyBindingCmd() *cobra.Command {
 	createPolicyBindingCmd.Flags().StringVarP(&parameterReference, "parameter-reference", "r", "", "Name of the object the policy reads as params. Required for a policy declaring a paramKind, and rejected for one that declares none")
 	createPolicyBindingCmd.Flags().StringVarP(&outputFile, "output", "o", "", "Write output to file instead of stdout")
 
+	registerVapPolicyBindingCompletions(createPolicyBindingCmd)
+
 	return createPolicyBindingCmd
 }
 
@@ -193,6 +195,8 @@ func getGeneratePolicyCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&policyName, "policy", "p", "", "Name of the ValidatingAdmissionPolicy to generate")
 	cmd.Flags().StringVarP(&controlID, "control", "c", "", "Kubescape control ID to generate a ValidatingAdmissionPolicy for")
 	cmd.Flags().StringVarP(&outputFile, "output", "o", "", "Write output to file instead of stdout")
+
+	registerVapGeneratePolicyCompletions(cmd)
 
 	return cmd
 }

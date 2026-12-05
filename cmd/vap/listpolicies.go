@@ -77,6 +77,8 @@ func getListPoliciesCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&controlsOnly, "controls-only", false, "Only list policies that implement a Kubescape control")
 	cmd.Flags().StringVarP(&outputFile, "output", "o", "", "Write output to file instead of stdout")
 
+	registerVapListPoliciesCompletions(cmd)
+
 	return cmd
 }
 

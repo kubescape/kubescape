@@ -112,6 +112,19 @@ type regoCELControl struct {
 // cases agree", so it belongs in its own change.
 var regoCELParityControls = []regoCELControl{
 	{
+		controlID: "C-0001",
+		rules:     []string{"rule-identify-blocklisted-image-registries", "rule-identify-blocklisted-image-registries-v1"},
+		gap:       true,
+		divergence: "regolibrary's default config leaves untrustedRegistries empty, so the Rego blocks nothing; " +
+			"the CEL bundle ships docker.io, gcr.io, quay.io and registry.hub.docker.com, so a quay.io image " +
+			"passes the Rego and fails the policy",
+		expect: []string{
+			"rule-identify-blocklisted-image-registries/cronjob batch/v1//CronJob/hello: rego=passed cel=failed",
+			"rule-identify-blocklisted-image-registries/pod /v1//Pod/audit-pod: rego=passed cel=failed",
+			"rule-identify-blocklisted-image-registries/workloads apps/v1//Deployment/my-deployment: rego=passed cel=failed",
+		},
+	},
+	{
 		controlID: "C-0004",
 		rules:     []string{"resources-memory-limit-and-request"},
 		gap:       true,
@@ -181,6 +194,30 @@ var regoCELParityControls = []regoCELControl{
 	},
 	{controlID: "C-0057", rules: []string{"rule-privilege-escalation"}},
 	{controlID: "C-0074", rules: []string{"containers-mounting-docker-socket"}},
+	{
+		controlID: "C-0075",
+		rules:     []string{"image-pull-policy-is-not-set-to-always"},
+		gap:       true,
+		divergence: "the Rego rule treats a tag as floating only when it is in floatingImageTags, which the default " +
+			"config leaves empty; the CEL policy treats any tag made only of letters (redis:alpine) as latest, " +
+			"so such an image with imagePullPolicy IfNotPresent passes the Rego and fails the policy",
+		expect: []string{
+			"image-pull-policy-is-not-set-to-always/pod-configured-floating-tag /v1//Pod/floating-tag-test: rego=passed cel=failed",
+		},
+	},
+	{controlID: "C-0076", rules: []string{"label-usage-for-resources"}},
+	{controlID: "C-0077", rules: []string{"k8s-common-labels-usage"}},
+	{
+		controlID: "C-0078",
+		rules:     []string{"container-image-repository", "container-image-repository-v1"},
+		gap:       true,
+		divergence: "regolibrary's default config leaves imageRepositoryAllowList empty, so the Rego treats every " +
+			"image as untrusted; the CEL bundle allows gcr.io, so a gcr.io image fails the Rego and passes the " +
+			"policy. The vendored cases all use other registries, which fail on both sides",
+		expect: []string{
+			"container-image-repository/gcr-io-image /v1//Pod/gcr-io-image: rego=failed cel=passed",
+		},
+	},
 	{controlID: "C-0193", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
 	{controlID: "C-0194", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},
 	{controlID: "C-0195", rules: psaBaselineRules, divergence: psaNamespaceSubject, expect: psaBaselineExpect},

@@ -493,7 +493,7 @@ helm upgrade --install kubescape kubescape/kubescape-operator \
 | **Azure Pipelines** | [Documentation](docs/azure-pipelines.md) |
 | **CircleCI** | [Documentation](docs/circleci.md) |
 | **GitHub Code Scanning** | [Documentation](docs/github-code-scanning.md) |
-| **Harbor** | [Documentation](docs/harbor.md) |
+| **Harbor** | [Documentation](docs/harbor.md) — *(Community / Experimental, not officially supported)* |
 | **MegaLinter** | [Documentation](https://megalinter.io/latest/descriptors/kubernetes_kubescape/) — open-source linters aggregator that embeds Kubescape and runs it when Kubernetes files are detected |
 
 ### IDE Extensions

@@ -90,13 +90,14 @@ func run(ctx context.Context) error {
 		defer flushOtel(ctx, logger.ShutdownOtel)
 	}
 
-	logger.L().Debug("setting cluster context name", helpers.String("context", os.Getenv("KS_CONTEXT")))
-	k8sinterface.SetClusterContextName(os.Getenv("KS_CONTEXT"))
+	kubeContext := os.Getenv("KS_CONTEXT")
+	logger.L().Debug("setting cluster context name", helpers.String("context", kubeContext))
+	k8sinterface.SetClusterContextName(kubeContext)
 
 	initializeLoggerName()
 	initializeLoggerLevel()
 	initializeSaaSEnv()
-	initializeStorage(clusterName, cfg)
+	initializeStorage(clusterName, cfg, kubeContext)
 	// traces will be created by otelmux.Middleware in SetupHTTPListener()
 
 	auth, err := listener.NewAPIAuth(ctx)
@@ -114,12 +115,12 @@ func flushOtel(ctx context.Context, shutdown func(context.Context)) {
 	shutdown(flushCtx)
 }
 
-func initializeStorage(clusterName string, cfg config.Config) {
+func initializeStorage(clusterName string, cfg config.Config, kubeContext string) {
 	namespace := getNamespace(cfg)
 	logger.L().Debug("initializing storage", helpers.String("namespace", namespace))
 
-	// Use shared ksinit logic for storage connection
-	ksClient, err := ksinit.CreateKsObjectConnection(namespace, 0)
+	// Use shared ksinit logic for storage connection, on the same context as the scans
+	ksClient, err := ksinit.CreateKsObjectConnection(namespace, 0, kubeContext)
 	if err != nil {
 		logger.L().Fatal("storage initialization error", helpers.Error(err))
 		return

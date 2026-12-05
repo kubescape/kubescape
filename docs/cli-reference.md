@@ -729,6 +729,13 @@ Scan coverage gaps (skipped or unevaluated controls, missing GVR permissions, pa
 - **PDF (`--format pdf`):** Displays scan coverage metrics alongside the resource summary and appends a `Skipped controls` section detailing severity, control reference, control name, and skip reasons (omitted on 100% clean scans).
 - **CSV (`--format csv`):** Emits unevaluated and skipped controls as rows with status `skipped`, populating remediation with the diagnostic reason. With `--scan-images` and `--output`, image vulnerabilities go to a `<name>-vulnerabilities.csv` file next to the report.
 
+### PolicyReport namespaces
+
+For manifest scans, `--format policyreport` uses `default` for resources that
+the bundled Kubernetes schema identifies as namespaced and whose manifests omit
+`metadata.namespace`. Set `metadata.namespace` in the manifest if the report
+should reference another namespace.
+
 ### OpenTelemetry export
 
 `--otel-endpoint` sends the scan's traces and metrics to any OTLP collector.
@@ -1456,7 +1463,6 @@ kubescape patch [flags]
 | `-t, --tag <tag>` | Output image tag | `<image>-patched` |
 | `-a, --address <address>` | BuildKit daemon address | none (auto-detects local docker daemon, falling back to `unix:///run/buildkit/buildkitd.sock`) |
 | `--timeout <duration>` | Patching timeout | `5m` |
-| `--ignore-errors` | Continue on errors | `false` |
 | `--push` | Push the patched image to the source registry. Sets `--output-mode` to `image`, so it cannot be combined with `--output-mode oci` or `local` | `false` |
 | `--output-mode <mode>` | Output mode for the patched image: `docker`, `image`, `oci` or `local` | `docker` |
 | `--output-path <path>` | Destination path for the `oci` and `local` output modes | - |
