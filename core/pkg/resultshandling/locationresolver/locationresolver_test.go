@@ -445,12 +445,19 @@ func TestResolveLocationInAJSONStream(t *testing.T) {
 	pretty := func(name, image string) string {
 		return strings.ReplaceAll(pod(name, image), ",", ",\n  ")
 	}
+	// The YAML decoder also breaks lines at U+0085, U+2028 and U+2029, even
+	// inside a string, but they don't start a new line of the file.
+	separators := func(name, image string) string {
+		return strings.Replace(pod(name, image), `"metadata":{`, `"metadata":{"annotations":{"note":"1`+" "+`2`+" "+`3`+"\u0085"+`4"},`, 1)
+	}
 	tests := map[string]string{
 		"one object per line":         pod("a", "a-image") + "\n" + pod("b", "b-image") + "\n",
 		"pretty printed objects":      pretty("a", "a-image") + "\n" + pretty("b", "b-image") + "\n",
 		"objects on the same line":    pod("ä", "a-image") + " " + pod("b", "b-image") + "\n",
 		"CRLF line breaks":            strings.ReplaceAll(pretty("a", "a-image")+"\n"+pretty("b", "b-image")+"\n", "\n", "\r\n"),
 		"leading blank lines and BOM": "\xef\xbb\xbf\n\n" + pod("a", "a-image") + "\n" + pod("b", "b-image") + "\n",
+		"line separators in strings":  separators("a", "a-image") + "\n" + separators("b", "b-image") + "\n",
+		"line separators, pretty":     strings.ReplaceAll(separators("a", "a-image")+"\n"+separators("b", "b-image")+"\n", ",", ",\n  "),
 	}
 	for name, content := range tests {
 		t.Run(name, func(t *testing.T) {

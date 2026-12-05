@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
@@ -166,8 +167,9 @@ func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationReso
 			if err != nil {
 				return nil, err
 			}
+			lineStarts := decoderLineStarts(object)
 			for _, node := range nodes {
-				moveNode(node, object.Line-1, object.Column-1)
+				moveNode(node, lineStarts)
 			}
 			yamlNodes = append(yamlNodes, nodes...)
 		}
@@ -207,18 +209,46 @@ func decodeYAMLDocuments(prefs yqlib.YamlPreferences, data []byte) ([]*yqlib.Can
 	}
 }
 
-// moveNode moves the positions of a node decoded from an object on its own to
-// where the object starts in the file: lines down by lines, and what is on the
-// object's first line right by columns.
-func moveNode(node *yqlib.CandidateNode, lines, columns int) {
-	if node.Line == 1 {
-		node.Column += columns
+type filePosition struct{ line, column int }
+
+// decoderLineStarts returns where in the file each line of the object starts,
+// as the YAML decoder counts lines. The decoder also breaks lines at U+0085,
+// U+2028 and U+2029, even inside a string, while a line of the file (for LSP
+// and SARIF) ends only at "\n", "\r\n" or "\r". Every line break of the file
+// is one for the decoder too, so a decoder line never spans two file lines.
+func decoderLineStarts(object jsonstream.Object) []filePosition {
+	line, column := object.Line, object.Column
+	starts := []filePosition{{line, column}}
+	data := object.Data
+	for i := 0; i < len(data); {
+		r, size := utf8.DecodeRune(data[i:])
+		i += size
+		switch r {
+		case '\r', '\n':
+			if r == '\r' && i < len(data) && data[i] == '\n' {
+				i++
+			}
+			line, column = line+1, 1
+			starts = append(starts, filePosition{line, column})
+		case '\u0085', ' ', ' ':
+			column++
+			starts = append(starts, filePosition{line, column})
+		default:
+			column++
+		}
 	}
-	if node.Line > 0 {
-		node.Line += lines
+	return starts
+}
+
+// moveNode moves the positions of a node decoded from an object on its own to
+// where it is in the file.
+func moveNode(node *yqlib.CandidateNode, lineStarts []filePosition) {
+	if node.Line > 0 && node.Line <= len(lineStarts) {
+		start := lineStarts[node.Line-1]
+		node.Line, node.Column = start.line, start.column+node.Column-1
 	}
 	for _, child := range node.Content {
-		moveNode(child, lines, columns)
+		moveNode(child, lineStarts)
 	}
 }
 
