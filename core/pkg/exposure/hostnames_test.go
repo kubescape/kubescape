@@ -35,6 +35,13 @@ func TestListenerRouteHostnameIntersection(t *testing.T) {
 		{"disjoint wildcards", "*.example.com", []string{"*.example.net"}, nil},
 		{"partial intersection", "*.example.com", []string{"a.example.net", "b.example.com", "c.example.com"}, []string{"b.example.com", "c.example.com"}},
 		{"no route hosts with wildcard listener", "*.example.com", nil, []string{"*.example.com"}},
+		{"case-insensitive exact match", "APP.Example.com", []string{"app.example.com"}, []string{"app.example.com"}},
+		{"case-insensitive listener wildcard", "*.Example.COM", []string{"API.example.com"}, []string{"api.example.com"}},
+		{"case-insensitive route wildcard", "App.Example.com", []string{"*.EXAMPLE.COM"}, []string{"app.example.com"}},
+		{"wildcard rejects empty prefix", "*.example.com", []string{".example.com"}, nil},
+		{"route wildcard rejects empty prefix", ".example.com", []string{"*.example.com"}, nil},
+		{"degenerate wildcard pattern rejected", "*.", []string{"."}, nil},
+		{"degenerate wildcard does not match trailing dot", "*.", []string{"app.example.com."}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := listenerRouteHostnames(tt.listener, tt.route); !reflect.DeepEqual(got, tt.want) {
@@ -60,6 +67,8 @@ func TestServiceExposure_GatewayHostnameAdmission(t *testing.T) {
 				{"unrestricted route narrowed", "app.example.com", nil, []string{"app.example.com"}},
 				{"both unrestricted", "", nil, []string{""}},
 				{"wildcard apex excluded", "*.example.com", []string{"example.com"}, nil},
+				{"case-insensitive matching host", "APP.Example.com", []string{"app.example.com"}, []string{"app.example.com"}},
+				{"wildcard empty prefix is not exposure", "*.example.com", []string{".example.com"}, nil},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					route := gatewayRoute{
