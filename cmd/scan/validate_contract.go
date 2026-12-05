@@ -163,22 +163,12 @@ func isOutputPathSeparator(b byte) bool {
 
 func resolveValidateContractOutputPath(rawPath string) (string, error) {
 	vol := filepath.VolumeName(rawPath)
-	var cur string
-	if filepath.IsAbs(rawPath) {
-		cur = filepath.Clean(vol + string(filepath.Separator))
-	} else {
-		wd, err := os.Getwd()
-		if err != nil {
-			return "", fmt.Errorf("resolve current working directory for validation output: %w", err)
-		}
-		canonWd, err := filepath.EvalSymlinks(wd)
-		if err != nil {
-			return "", fmt.Errorf("resolve working directory symlinks for validation output: %w", err)
-		}
-		cur = canonWd
+	cur, rest, err := resolveValidateContractOutputBase(rawPath, vol)
+	if err != nil {
+		return "", err
 	}
 
-	segments := splitOutputPath(rawPath[len(vol):])
+	segments := splitOutputPath(rest)
 	if len(segments) == 0 {
 		// Root or volume-root path; destination validation rejects it as a directory.
 		return cur, nil
