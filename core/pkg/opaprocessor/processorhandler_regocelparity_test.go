@@ -332,6 +332,11 @@ var regoCELParityControls = []regoCELControl{
 	{controlID: "C-0292", rules: []string{"detect-nginx-ingress-controller-eol"}},
 	{controlID: "C-0295", rules: []string{"duplicate-env-var"}},
 	{controlID: "C-0296", rules: []string{"mismatching-selector"}},
+	{controlID: "C-0297", rules: []string{"agent-sandbox-hardened-runtime-class"}},
+	{controlID: "C-0309", rules: []string{"agent-sandbox-service-account-token"}},
+	{controlID: "C-0311", rules: []string{"agent-sandbox-container-limits"}},
+	{controlID: "C-0312", rules: []string{"agent-runtime-image-digests"}},
+	{controlID: "C-0314", rules: []string{"agent-sandbox-managed-networking"}},
 }
 
 // psaBaselineRules is shared by the six baseline PSA controls, which differ in
