@@ -232,7 +232,7 @@ When evaluating static manifests, some controls may be skipped (for example, con
 
 In SARIF output:
 - Kubescape populates aggregate coverage metrics (`coverageScore`, `evaluatedControls`, `totalControls`, and `degraded`) in `runs[].invocations[].properties` whenever controls are evaluated (`totalControls > 0`).
-- When a scan is degraded (`degraded == true`), Kubescape populates `runs[].invocations[].toolExecutionNotifications` with structured warning notifications describing the degraded coverage and identifying each unevaluated control with its diagnostic skip reason and associated rule reference. If the scan is not degraded, these notifications are omitted.
+- When a scan is degraded (`degraded == true`), Kubescape populates `runs[].invocations[].toolExecutionNotifications` with structured warning notifications describing the degraded coverage, naming each skipped manifest file, and identifying each unevaluated control with its diagnostic skip reason and associated rule reference. If the scan is not degraded, these notifications are omitted.
 - Note that GitHub Code Scanning processes security result alerts and ignores invocation metadata. To surface coverage warnings and summaries directly in GitHub Actions pull request checks and run summaries, use the GitHub Actions output format (`--format github-actions`).
 
 For full details on scan coverage behavior and diagnostics, see the [Scan Coverage documentation](scan-coverage.md).

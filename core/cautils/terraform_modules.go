@@ -479,12 +479,12 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 			logger.L().Ctx(l.ctx).Warning("Skipping nested Terraform configuration that failed to render", helpers.String("path", dir), helpers.Error(errors.Join(dirErrs...)))
 			// HCL diagnostics contain source filenames and resource labels that
 			// report anonymization cannot safely identify; keep them in logs.
-			l.skips = append(l.skips, SkippedManifest{Path: dir, Reason: "failed to render Terraform configuration; see scan logs for details"})
+			l.skips = append(l.skips, SkippedManifest{Path: dir, Reason: terraformNotRenderedReason})
 			return nil
 		}
 		logger.L().Ctx(l.ctx).Warning("Nested Terraform configuration has override blocks that could not be applied; scanning the resources it defines without them",
 			helpers.String("path", dir), helpers.Error(errors.Join(others...)))
-		l.skips = append(l.skips, SkippedManifest{Path: dir, Reason: "some Terraform override blocks could not be applied; see scan logs for details"})
+		l.skips = append(l.skips, SkippedManifest{Path: dir, Reason: terraformOverridesNotAppliedReason})
 		if len(resources) > 0 {
 			logTerraformUnresolvedResources(l.ctx, dir, resources, resourceErrs)
 			l.skips = append(l.skips, terraformUnresolvedResourcesSkip(dir, resources))
@@ -515,7 +515,7 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 			// own instead once its callers are done.
 			logger.L().Ctx(l.ctx).Warning("Terraform module call has a count or for_each that can't be resolved; the module is scanned with its own defaults instead",
 				helpers.String("module", call.name), helpers.String("path", call.dir), helpers.Error(call.err))
-			l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: "failed to render Terraform module call; see scan logs for details"})
+			l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: terraformModuleCallNotRenderedReason})
 			continue
 		}
 		if slices.Contains(stack, call.dir) {
@@ -532,7 +532,7 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 			if !l.limitWarned {
 				l.limitWarned = true
 				logger.L().Ctx(l.ctx).Warning("Skipping Terraform module calls: module nesting or call limit reached", helpers.String("module", call.name), helpers.String("path", call.dir))
-				l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: "Terraform module call limit reached; see scan logs for details"})
+				l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: terraformModuleCallLimitReachedReason})
 			}
 			continue
 		}
@@ -559,13 +559,13 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 			// done, unless another call to it renders.
 			logger.L().Ctx(l.ctx).Warning("Terraform module call failed to render; the module is scanned with its own defaults instead",
 				helpers.String("module", call.name), helpers.String("path", call.dir), helpers.Error(errors.Join(errs...)))
-			l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: "failed to render Terraform module call; see scan logs for details"})
+			l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: terraformModuleCallNotRenderedReason})
 			continue
 		}
 		if len(errs) > 0 {
 			logger.L().Ctx(l.ctx).Warning("Terraform module has override blocks that could not be applied; scanning the resources it defines without them",
 				helpers.String("module", call.name), helpers.String("path", call.dir), helpers.Error(errors.Join(others...)))
-			l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: "some Terraform override blocks could not be applied; see scan logs for details"})
+			l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: terraformOverridesNotAppliedReason})
 			if len(resources) > 0 {
 				logTerraformUnresolvedResources(l.ctx, call.dir, resources, resourceErrs)
 				l.skips = append(l.skips, terraformUnresolvedResourcesSkip(call.dir, resources))
