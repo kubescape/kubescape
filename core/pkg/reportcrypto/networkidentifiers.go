@@ -2,8 +2,10 @@ package reportcrypto
 
 import (
 	"fmt"
+	"net/netip"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 )
 
 // Pseudonym namespaces for the network identifiers --hide and --encrypt protect.
@@ -16,29 +18,38 @@ const (
 // IdentifierFunc rewrites one identifying value. prefix names the kind of value.
 type IdentifierFunc func(prefix, value string) (string, error)
 
-// nonIdentifyingNetworkValues name no particular machine or network, and the
-// controls that read these fields depend on telling them apart.
-var nonIdentifyingNetworkValues = map[string]bool{
-	"":          true,
-	"*":         true,
-	"None":      true,
-	"localhost": true,
-	"127.0.0.1": true,
-	"::1":       true,
-	"0.0.0.0":   true,
-	"0.0.0.0/0": true,
-	"::":        true,
-	"::/0":      true,
+// isNonIdentifying reports whether value names no particular machine or network.
+// The controls that read these fields depend on telling such values apart.
+// Addresses and ranges are parsed, so every spelling of one is treated alike.
+func isNonIdentifying(value string) bool {
+	switch value {
+	case "", "*", "None", "localhost":
+		return true
+	}
+	if prefix, err := netip.ParsePrefix(value); err == nil {
+		return prefix.Bits() == 0 && prefix.Addr().IsUnspecified()
+	}
+	addr, err := netip.ParseAddr(value)
+	if err != nil {
+		return false
+	}
+	return addr.IsUnspecified() || addr == netip.IPv6Loopback() || addr == netip.AddrFrom4([4]byte{127, 0, 0, 1})
 }
 
 // RewriteNetworkIdentifiers applies rewrite to the node names, hostnames and
 // addresses written in a Kubernetes object: those of any pod spec it carries,
 // and those of a Service, Ingress or NetworkPolicy.
 //
+// The related objects of a Rego response vector are left to the caller's related
+// object traversal, so that each is rewritten exactly once.
+//
 // Encryption, pseudonymization and decryption all go through this function, so
 // the set of protected fields cannot differ between them.
 func RewriteNetworkIdentifiers(resource workloadinterface.IMetadata, rewrite IdentifierFunc) error {
 	if resource == nil {
+		return nil
+	}
+	if _, isVector := resource.(*objectsenvelopes.RegoResponseVectorObject); isVector {
 		return nil
 	}
 	obj := resource.GetObject()
@@ -178,7 +189,7 @@ func forEachObject(list any, visit func(map[string]any) error) error {
 
 func rewriteString(obj map[string]any, field, prefix string, rewrite IdentifierFunc) error {
 	value, ok := obj[field].(string)
-	if !ok || nonIdentifyingNetworkValues[value] {
+	if !ok || isNonIdentifying(value) {
 		return nil
 	}
 	rewritten, err := rewrite(prefix, value)
@@ -193,7 +204,7 @@ func rewriteStrings(obj map[string]any, field, prefix string, rewrite Identifier
 	items, _ := obj[field].([]any)
 	for i, item := range items {
 		value, ok := item.(string)
-		if !ok || nonIdentifyingNetworkValues[value] {
+		if !ok || isNonIdentifying(value) {
 			continue
 		}
 		rewritten, err := rewrite(prefix, value)

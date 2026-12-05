@@ -107,3 +107,33 @@ func TestRelatedObjectNetworkIdentifiersAreHidden(t *testing.T) {
 	assert.NotContains(t, got, ".corp")
 	assert.NotRegexp(t, `"10\.\d`, got)
 }
+
+// A related Pod must carry the same pseudonym as the same Pod in the catalog, so
+// the traversal of a response vector may rewrite it only once.
+func TestRelatedObjectGetsTheCatalogPseudonym(t *testing.T) {
+	transformer := NewMappingTransformer()
+	vector := objectsenvelopes.NewObject(map[string]any{
+		"apiGroup": "", "kind": "User", "name": "u",
+		"relatedObjects": []any{decodeNetworkObject(t, networkIdentifierObjects["pod"])},
+	})
+	require.NotNil(t, vector)
+	pod := workloadinterface.NewWorkloadObj(decodeNetworkObject(t, networkIdentifierObjects["pod"]))
+
+	for _, resource := range []workloadinterface.IMetadata{pod, vector} {
+		require.NoError(t, reportcrypto.RewriteNetworkIdentifiers(resource, transformer.Transform))
+		require.NoError(t, transformRegoRelatedObjects(resource, transformer))
+	}
+
+	related := vector.GetObject()["relatedObjects"].([]any)[0].(map[string]any)
+	assert.Equal(t, pod.GetObject()["spec"], related["spec"])
+}
+
+func TestHideKeepsOtherSpellingsOfUnrestrictedAddresses(t *testing.T) {
+	const raw = `{"apiVersion":"v1","kind":"Service","metadata":{"name":"s"},"spec":{
+		"externalIPs":["0:0:0:0:0:0:0:0","0:0:0:0:0:0:0:1"],"loadBalancerSourceRanges":["0:0:0:0:0:0:0:0/0"]}}`
+	resource := workloadinterface.NewWorkloadObj(decodeNetworkObject(t, raw))
+
+	require.NoError(t, reportcrypto.RewriteNetworkIdentifiers(resource, NewMappingTransformer().Transform))
+
+	assert.JSONEq(t, raw, encodeNetworkObject(t, resource.GetObject()))
+}
