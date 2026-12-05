@@ -307,6 +307,9 @@ func (s *Store) Flush() error {
 	if err != nil {
 		return err
 	}
+	if limit := getMaxCacheSize(); int64(len(b)) > limit {
+		return fmt.Errorf("%w: cache generation is %d bytes, limit is %d", ErrCacheTooLarge, len(b), limit)
+	}
 	if err := cautils.WriteFileAtomically(s.path, b, 0o600); err != nil {
 		return err
 	}
