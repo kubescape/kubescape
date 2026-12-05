@@ -229,6 +229,7 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 		patchInfo.ImageTag = taggedName.Tag()
 	}
 
+	generatedTag := false
 	if patchInfo.PatchedImageTag != "" {
 		trimmed := strings.TrimSpace(patchInfo.PatchedImageTag)
 		if trimmed == "" {
@@ -239,6 +240,7 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 
 	// If no patched image tag is provided, default to '<image-tag>-patched'
 	if patchInfo.PatchedImageTag == "" {
+		generatedTag = true
 		if taggedName, ok := named.(reference.Tagged); ok {
 			patchInfo.ImageTag = taggedName.Tag()
 			if patchInfo.ImageTag == "" {
@@ -253,6 +255,13 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 		} else {
 			return errors.New("unexpected error while parsing image tag")
 		}
+	}
+
+	if _, err := reference.WithTag(reference.TrimNamed(named), patchInfo.PatchedImageTag); err != nil {
+		if generatedTag {
+			return fmt.Errorf("generated output tag %q is not a valid image tag (max 128 characters): supply a valid explicit --tag", patchInfo.PatchedImageTag)
+		}
+		return fmt.Errorf("tag %q is not a valid image tag", patchInfo.PatchedImageTag)
 	}
 
 	// Extract the "image" name from the canonical Image URL
