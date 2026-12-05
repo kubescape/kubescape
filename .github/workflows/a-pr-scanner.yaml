@@ -115,7 +115,7 @@ jobs:
         run: go test -v -count=1 ./core/cautils/getter
 
       - name: Test Windows path containment
-        run: go test -v -count=1 ./core/pkg/pathcontainment -run '^TestResolveContainedPath(_TableDriven|ShortNames|RejectsShortNamesOutsideTheBase)$'
+        run: go test -v -count=1 ./core/pkg/pathcontainment -run '^TestResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase)$'
 
       - name: Test Windows Terraform module source case
         run: go test -v -count=1 ./core/cautils -run '^TestTerraformModuleCallWithSourceInOtherCase$'
