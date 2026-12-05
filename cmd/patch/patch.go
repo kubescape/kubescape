@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -201,6 +202,15 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 	patchInfo.OutputPath = strings.TrimSpace(patchInfo.OutputPath)
 	if (patchInfo.OutputMode == "oci" || patchInfo.OutputMode == "local") && patchInfo.OutputPath == "" {
 		return fmt.Errorf("output-path is required when output-mode is %s", patchInfo.OutputMode)
+	}
+	if patchInfo.OutputPath != "" {
+		if fi, err := os.Stat(patchInfo.OutputPath); err == nil && fi.IsDir() {
+			return fmt.Errorf("output path %q is a directory, not a file", patchInfo.OutputPath)
+		}
+		parent := filepath.Dir(patchInfo.OutputPath)
+		if fi, err := os.Stat(parent); err != nil || !fi.IsDir() {
+			return fmt.Errorf("output path parent directory %q does not exist", parent)
+		}
 	}
 
 	// Convert image to canonical format (required by copacetic for patching images)
