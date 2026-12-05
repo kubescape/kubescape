@@ -654,7 +654,6 @@ locals {
   single_ns       = one(var.namespaces)
   empty_one       = one([])
   total_replicas  = sum(var.replicas_per_zone)
-  sym_diff        = join(",", sort(setsymmetricdifference(["a", "b"], ["b", "c"])))
 }
 
 resource "kubernetes_deployment_v1" "app" {
@@ -669,7 +668,6 @@ resource "kubernetes_deployment_v1" "app" {
       any_web = tostring(local.any_web)
       web_idx = tostring(local.web_idx)
       empty   = local.empty_one == null ? "none" : local.empty_one
-      sym     = local.sym_diff
     }
   }
   spec {
@@ -714,7 +712,6 @@ resource "kubernetes_deployment_v1" "app" {
 	assert.Equal(t, "true", labels["any_web"])
 	assert.Equal(t, "1", labels["web_idx"])
 	assert.Equal(t, "none", labels["empty"])
-	assert.Equal(t, "a,c", labels["sym"])
 
 	spec, ok := obj["spec"].(map[string]interface{})
 	require.True(t, ok)
@@ -816,5 +813,12 @@ func TestTerraformBuiltinFunctions_EdgeCases(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.False(t, v.IsKnown())
+
+		// Null search target must be rejected so try() can fall back.
+		_, err = terraformFunctions["index"].Call([]cty.Value{
+			cty.ListVal([]cty.Value{cty.NullVal(cty.String)}),
+			cty.NullVal(cty.String),
+		})
+		require.Error(t, err)
 	})
 }

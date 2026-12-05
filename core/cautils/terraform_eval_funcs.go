@@ -146,7 +146,7 @@ var sumFunc = function.New(&function.Spec{
 var listIndexFunc = function.New(&function.Spec{
 	Params: []function.Parameter{
 		{Name: "list", Type: cty.DynamicPseudoType, AllowUnknown: true},
-		{Name: "value", Type: cty.DynamicPseudoType, AllowNull: true, AllowUnknown: true},
+		{Name: "value", Type: cty.DynamicPseudoType, AllowUnknown: true},
 	},
 	Type: func(args []cty.Value) (cty.Type, error) {
 		ty := args[0].Type()
