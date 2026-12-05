@@ -837,6 +837,7 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		}
 
 		dedupeServedVersionAliases(batch.K8SResources, batch.AllResources)
+		dedupeControllerChildren(batch.K8SResources, batch.AllResources)
 		batchContext, err := applyKindFilter(batch.K8SResources, batch.AllResources, scanInfo, sessionObj.SingleResourceScan)
 		if err != nil {
 			return err
@@ -985,6 +986,11 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 			helpers.String("selector", se.selector),
 			helpers.Error(se.err))
 	}
+
+	// Keep the same explicit-target semantics as the direct GET above.
+	result = slices.DeleteFunc(result, func(obj unstructured.Unstructured) bool {
+		return isTypeWorkload(obj.Object) && workloadHasParent(obj.Object)
+	})
 
 	if len(result) == 0 {
 		// mcpserver-sentinel: ErrResourceNotFound — do not change without updating cmd/mcpserver/mcperror_classify.go
@@ -1337,6 +1343,7 @@ func (k8sHandler *K8sResourceHandler) pullResources(ctx context.Context, queryab
 
 	wg.Wait()
 	dedupeServedVersionAliases(k8sResources, allResources)
+	dedupeControllerChildren(k8sResources, allResources)
 	return k8sResources, allResources, failedQueries
 }
 
@@ -1495,7 +1502,7 @@ func (k8sHandler *K8sResourceHandler) pullSingleResource(ctx context.Context, re
 
 // pullSingleResourceInto is the collection core shared by both collectors: it
 // runs one paginated LIST traversal per field selector and hands each object
-// that survives parent filtering to sink as it arrives.
+// to the sink as it arrives.
 //
 // The traversal contract the callers depend on is unchanged from when this
 // function accumulated a slice itself:
@@ -1604,19 +1611,6 @@ func (k8sHandler *K8sResourceHandler) pullSingleResourceInto(ctx context.Context
 		}).EachListItem(ctx, listOptions, func(obj runtime.Object) error {
 
 			uObject := obj.(*unstructured.Unstructured)
-
-			if k8sinterface.IsTypeWorkload(uObject.Object) &&
-				workloadHasParent(uObject.Object) {
-
-				logger.L().Debug(
-					"Skipping resource with parent",
-					helpers.String("resource", resource.String()),
-					helpers.String("namespace", uObject.GetNamespace()),
-					helpers.String("name", uObject.GetName()),
-				)
-
-				return nil
-			}
 
 			if err := sink(uObject); err != nil {
 				sinkErr = err
