@@ -402,7 +402,7 @@ func TestAddResult_AnnotatesInitAndEphemeralContainerNames(t *testing.T) {
 	ac := makeControlWithPaths(privilegedInitAndEphemeralPaths(), nil)
 	ac.ControlID = "C-0057"
 
-	result := sp.createResult(control, "pod.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "apps/v1/Deployment/default/demo", privilegedInitAndEphemeralPod(), nil, nil)
+	result := sp.createResult(control, "pod.yaml", "pod.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "apps/v1/Deployment/default/demo", privilegedInitAndEphemeralPod(), nil, nil)
 	require.NotNil(t, result.Message)
 	require.NotNil(t, result.Message.Text)
 	for _, path := range privilegedInitAndEphemeralNamedPaths() {
@@ -437,7 +437,7 @@ func TestAddResult_RedactsSecretFixPathValueUnlessShowSecrets(t *testing.T) {
 
 	t.Run("redacted by default", func(t *testing.T) {
 		sp := NewSARIFPrinter(false)
-		result := sp.createResult(control, "secret.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "v1/Secret/default/demo", resource, nil, nil)
+		result := sp.createResult(control, "secret.yaml", "secret.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "v1/Secret/default/demo", resource, nil, nil)
 		require.NotNil(t, result.Message.Text)
 		assert.NotContains(t, *result.Message.Text, "s3cr3t-plaintext-password")
 		assert.Contains(t, *result.Message.Text, "[redacted]")
@@ -445,7 +445,7 @@ func TestAddResult_RedactsSecretFixPathValueUnlessShowSecrets(t *testing.T) {
 
 	t.Run("revealed with showSecrets", func(t *testing.T) {
 		sp := NewSARIFPrinter(true)
-		result := sp.createResult(control, "secret.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "v1/Secret/default/demo", resource, nil, nil)
+		result := sp.createResult(control, "secret.yaml", "secret.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "v1/Secret/default/demo", resource, nil, nil)
 		require.NotNil(t, result.Message.Text)
 		assert.Contains(t, *result.Message.Text, "s3cr3t-plaintext-password")
 	})
@@ -474,7 +474,7 @@ func TestSARIFCreateResult_PrioritizedResourceProperties(t *testing.T) {
 			},
 		}
 
-		result := sp.createResult(control, "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, prioritized.ResourceID, resource, nil, prioritized)
+		result := sp.createResult(control, "deploy.yaml", "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, prioritized.ResourceID, resource, nil, prioritized)
 		require.NotNil(t, result)
 		require.NotNil(t, result.Properties)
 		assert.Equal(t, "8.50", result.Properties["priority-score"])
@@ -483,7 +483,7 @@ func TestSARIFCreateResult_PrioritizedResourceProperties(t *testing.T) {
 	})
 
 	t.Run("omits priority properties when prioritized resource is nil", func(t *testing.T) {
-		result := sp.createResult(control, "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "apps/v1/Deployment/default/demo", resource, nil, nil)
+		result := sp.createResult(control, "deploy.yaml", "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "apps/v1/Deployment/default/demo", resource, nil, nil)
 		require.NotNil(t, result)
 		if result.Properties != nil {
 			assert.Nil(t, result.Properties["priority-score"])
@@ -499,7 +499,7 @@ func TestSARIFCreateResult_PrioritizedResourceProperties(t *testing.T) {
 			Severity:   apis.SeverityLow,
 		}
 
-		result := sp.createResult(control, "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, prioritized.ResourceID, resource, nil, prioritized)
+		result := sp.createResult(control, "deploy.yaml", "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, prioritized.ResourceID, resource, nil, prioritized)
 		require.NotNil(t, result)
 		require.NotNil(t, result.Properties)
 		assert.Equal(t, "3.20", result.Properties["priority-score"])
