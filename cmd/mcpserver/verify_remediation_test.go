@@ -778,15 +778,96 @@ func TestVerifyRemediation_RealScanNeverInfersFixFromAbsence(t *testing.T) {
 // entry point: a path outside the workspace is refused before any scan and is
 // reported as a tool error, never as unverified verdicts.
 func TestVerifyRemediation_PathOutsideWorkspaceIsAToolError(t *testing.T) {
-	workspace := t.TempDir()
+	workspace := newWorkspaceTestDir(t)
 	outside := t.TempDir()
 	ksServer := &KubescapeMcpserver{workspaceDir: workspace}
 
-	res, err := ksServer.CallTool(context.Background(), "verify_remediation", map[string]any{
-		"path":  outside,
-		"items": []any{verifyArgItem(verifyResA, "C-0017")},
-	})
+	relEscape, err := filepath.Rel(workspace, outside)
 	require.NoError(t, err)
-	require.True(t, res.IsError, toolResultText(t, res))
-	assert.NotContains(t, toolResultText(t, res), `"verdict"`)
+
+	assertRejected := func(t *testing.T, targetPath string, items []any) {
+		t.Helper()
+		forbidScan(t)
+		res, callErr := ksServer.CallTool(context.Background(), "verify_remediation", map[string]any{
+			"path":  targetPath,
+			"items": items,
+		})
+		require.NoError(t, callErr)
+		require.True(t, res.IsError, toolResultText(t, res))
+		assert.NotContains(t, toolResultText(t, res), `"verdict"`)
+
+		var te ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &te))
+		assert.Equal(t, ErrCodeInvalidArgument, te.Code)
+		assert.Equal(t, "path", te.Details["argument"])
+		assert.Contains(t, te.Message, "outside baseDir")
+	}
+
+	for _, tc := range []struct {
+		name  string
+		path  string
+		items []any
+	}{
+		{"outside absolute path with items", outside, []any{verifyArgItem(verifyResA, "C-0017")}},
+		{"outside absolute path with empty items", outside, []any{}},
+		{"relative traversal with empty items", relEscape, []any{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertRejected(t, tc.path, tc.items)
+		})
+	}
+
+	t.Run("symlink escape with empty items", func(t *testing.T) {
+		symlinkEscape := filepath.Join(workspace, "escape")
+		if err := os.Symlink(outside, symlinkEscape); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+		assertRejected(t, symlinkEscape, []any{})
+	})
+}
+
+func TestVerifyRemediation_WorkspaceRelativePathResolvedAndStructuredOutput(t *testing.T) {
+	workspace := newWorkspaceTestDir(t)
+	sub := filepath.Join(workspace, "manifests")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+
+	ksServer := &KubescapeMcpserver{workspaceDir: workspace}
+
+	t.Run("empty items inside workspace returns structured empty response", func(t *testing.T) {
+		forbidScan(t)
+		res, err := ksServer.CallTool(context.Background(), "verify_remediation", map[string]any{
+			"path":  "manifests",
+			"items": []any{},
+		})
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(t, res))
+		structured, ok := res.StructuredContent.(verifyResponse)
+		require.True(t, ok, "StructuredContent must be verifyResponse, got %T", res.StructuredContent)
+		assert.Empty(t, structured.Results)
+	})
+
+	t.Run("non-empty items resolves relative path against workspace and populates StructuredContent", func(t *testing.T) {
+		var scannedPath string
+		orig := iacScanReportFn
+		iacScanReportFn = func(_ *KubescapeMcpserver, _ context.Context, path string, _ []string) (*iacScanOutcome, error) {
+			scannedPath = path
+			return verifyOutcome(t, []resourcesresults.Result{
+				verifyResourceResult(verifyResA, verifyControl("C-0017", apis.StatusPassed, apis.SubStatusUnknown)),
+			}, cleanCoverage(), false), nil
+		}
+		t.Cleanup(func() { iacScanReportFn = orig })
+
+		res, err := ksServer.CallTool(context.Background(), "verify_remediation", map[string]any{
+			"path":  "manifests",
+			"items": []any{verifyArgItem(verifyResA, "C-0017")},
+		})
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(t, res))
+		assert.Equal(t, sub, scannedPath, "relative path must resolve inside workspaceDir before scanning")
+
+		structured, ok := res.StructuredContent.(verifyResponse)
+		require.True(t, ok, "StructuredContent must be verifyResponse, got %T", res.StructuredContent)
+		require.Len(t, structured.Results, 1)
+		assert.Equal(t, verdictResolved, structured.Results[0].Verdict)
+	})
 }
