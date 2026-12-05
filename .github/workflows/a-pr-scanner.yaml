@@ -119,7 +119,7 @@ jobs:
         run: go test -v -count=1 ./core/cautils/getter
 
       - name: Test Windows path containment
-        run: go test -v -count=1 ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop)|IsPathContainedJunctions)$'
+        run: go test -v -count=1 ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop|MixedLinkChains|BoundsRepeatedJunctionTargets|ReparsePointClassification)|IsPathContainedJunctions)$'
 
       - name: Test Windows Terraform module source case
         run: go test -v -count=1 ./core/cautils -run '^TestTerraformModuleCallWithSourceInOtherCase$'
