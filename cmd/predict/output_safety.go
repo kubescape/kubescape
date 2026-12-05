@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 )
 
 // validatePSSOutput protects every local manifest, not just workloads retained
@@ -75,7 +77,7 @@ func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
 			if err != nil {
 				return fmt.Errorf("cannot inspect PSS input %q: %w", source, err)
 			}
-			if err := check(source, info); err != nil {
+			if err := check(source, info); err != nil && !pss.IsJSONReportFile(source) {
 				return err
 			}
 		}
