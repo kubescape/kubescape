@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -83,6 +84,12 @@ func splitPath(p string) []string {
 // operates on the physical parent of a symlink target rather than lexically collapsing.
 // All components in p must exist on disk.
 func resolveExistingPath(p string) (string, error) {
+	return resolveExistingPathHops(p, 0)
+}
+
+// resolveExistingPathHops is resolveExistingPath for a path reached through
+// hops junctions.
+func resolveExistingPathHops(p string, hops int) (string, error) {
 	if p == "" || strings.ContainsRune(p, 0) {
 		return "", ErrInvalidPath
 	}
@@ -129,15 +136,11 @@ func resolveExistingPath(p string) (string, error) {
 		if lstatErr != nil {
 			return "", fmt.Errorf("failed to stat path %q: %w", p, lstatErr)
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			resolvedSymlink, evalErr := filepath.EvalSymlinks(next)
-			if evalErr != nil {
-				return "", fmt.Errorf("failed to resolve symlink %q: %w", next, evalErr)
-			}
-			cur = resolvedSymlink
-		} else {
-			cur = next
+		resolved, err := resolveLink(next, fi, hops)
+		if err != nil {
+			return "", err
 		}
+		cur = resolved
 	}
 
 	canonicalPath, err := filepath.EvalSymlinks(cur)
@@ -229,15 +232,11 @@ func resolveComponentsPreservingSymlinks(canonicalBase, target string) (string, 
 		next := filepath.Join(cur, seg)
 		fi, lstatErr := os.Lstat(next)
 		if lstatErr == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
-				resolvedSymlink, evalErr := filepath.EvalSymlinks(next)
-				if evalErr != nil {
-					return "", fmt.Errorf("failed to resolve symlink %q: %w", next, evalErr)
-				}
-				cur = resolvedSymlink
-			} else {
-				cur = next
+			resolved, err := resolveLink(next, fi, 0)
+			if err != nil {
+				return "", err
 			}
+			cur = resolved
 		} else if errors.Is(lstatErr, fs.ErrNotExist) || os.IsNotExist(lstatErr) {
 			missingTail = append(missingTail, seg)
 		} else {
@@ -251,6 +250,49 @@ func resolveComponentsPreservingSymlinks(canonicalBase, target string) (string, 
 		return filepath.Join(all...), nil
 	}
 	return cur, nil
+}
+
+// maxJunctionHops bounds the junctions followed to resolve one path, so that
+// junctions pointing at each other cannot loop forever.
+const maxJunctionHops = 255
+
+// resolveLink returns the path the existing entry next leads to. A symlink is
+// resolved with filepath.EvalSymlinks. Since Go 1.23 a Windows directory
+// junction reports os.ModeIrregular rather than os.ModeSymlink, and
+// filepath.EvalSymlinks does not follow it, so its target is read with
+// os.Readlink and resolved in turn. Any other entry is returned as it is.
+func resolveLink(next string, fi os.FileInfo, hops int) (string, error) {
+	if fi.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(next)
+		if err != nil {
+			return "", fmt.Errorf("failed to resolve symlink %q: %w", next, err)
+		}
+		return resolved, nil
+	}
+	if runtime.GOOS != "windows" || fi.Mode()&os.ModeIrregular == 0 {
+		return next, nil
+	}
+	target, err := os.Readlink(next)
+	if err != nil {
+		// Not a junction: other reparse points, such as cloud file
+		// placeholders, also report os.ModeIrregular and are used as they are.
+		return next, nil
+	}
+	if hops >= maxJunctionHops {
+		return "", fmt.Errorf("failed to resolve junction %q: too many junctions", next)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(next), target)
+	}
+	resolved, err := resolveExistingPathHops(target, hops+1)
+	if err != nil {
+		if hops > 0 {
+			// Name only the first junction, not every one in a chain.
+			return "", err
+		}
+		return "", fmt.Errorf("failed to resolve junction %q: %w", next, err)
+	}
+	return resolved, nil
 }
 
 // canonicalSpelling returns the existing path p spelled the way

@@ -4,6 +4,7 @@ package pathcontainment
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -127,4 +128,104 @@ func TestResolveContainedPathRejectsShortNamesOutsideTheBase(t *testing.T) {
 			assert.ErrorIs(t, err, ErrPathEscapesWorkspace)
 		})
 	}
+}
+
+// junction makes link a directory junction to target, as "mklink /J" does
+// without administrator rights.
+func junction(t *testing.T, link, target string) {
+	t.Helper()
+	out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+	require.NoError(t, err, string(out))
+}
+
+// junctionTree makes a workspace with a chart directory, a directory beside
+// the workspace, and a junction in the workspace to each of them.
+func junctionTree(t *testing.T) (workspace, chart, outside string) {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	workspace = filepath.Join(root, "workspace")
+	chart = filepath.Join(workspace, "charts", "app")
+	outside = filepath.Join(root, "outside")
+	for _, file := range []string{filepath.Join(chart, "values.yaml"), filepath.Join(outside, "secret.yaml")} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o700))
+		require.NoError(t, os.WriteFile(file, []byte("x"), 0o600))
+	}
+	junction(t, filepath.Join(workspace, "app-link"), chart)
+	junction(t, filepath.Join(workspace, "outside-link"), outside)
+	return workspace, chart, outside
+}
+
+func TestResolveContainedPathJunctions(t *testing.T) {
+	workspace, chart, _ := junctionTree(t)
+
+	for _, tc := range []struct {
+		name   string
+		target string
+		want   string
+	}{
+		{name: "file behind a junction", target: filepath.Join("app-link", "values.yaml"), want: filepath.Join(chart, "values.yaml")},
+		{name: "the junction itself", target: filepath.Join(workspace, "app-link"), want: chart},
+		{name: "missing file behind a junction", target: filepath.Join("app-link", "new.yaml"), want: filepath.Join(chart, "new.yaml")},
+		// ".." after a junction leaves its target, not the junction.
+		{name: "parent of the junction target", target: `app-link\..\app\values.yaml`, want: filepath.Join(chart, "values.yaml")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveContainedPath(workspace, tc.target)
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestResolveContainedPathRejectsJunctionsOutsideTheBase(t *testing.T) {
+	workspace, _, _ := junctionTree(t)
+
+	for _, tc := range []struct {
+		name   string
+		target string
+	}{
+		{name: "file behind the junction", target: filepath.Join("outside-link", "secret.yaml")},
+		{name: "the junction itself", target: filepath.Join(workspace, "outside-link")},
+		{name: "missing file behind the junction", target: filepath.Join("outside-link", "new.yaml")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ResolveContainedPath(workspace, tc.target)
+
+			assert.ErrorIs(t, err, ErrPathEscapesWorkspace)
+		})
+	}
+}
+
+func TestIsPathContainedJunctions(t *testing.T) {
+	workspace, _, _ := junctionTree(t)
+
+	assert.True(t, IsPathContained(workspace, filepath.Join(workspace, "app-link", "values.yaml")))
+	assert.True(t, IsPathContained(workspace, filepath.Join(workspace, "app-link")))
+	assert.False(t, IsPathContained(workspace, filepath.Join(workspace, "outside-link", "secret.yaml")))
+	assert.False(t, IsPathContained(workspace, filepath.Join(workspace, "outside-link")))
+}
+
+func TestResolveContainedPathBaseBehindAJunction(t *testing.T) {
+	workspace, chart, _ := junctionTree(t)
+	base := filepath.Join(workspace, "app-link")
+
+	got, err := ResolveContainedPath(base, "values.yaml")
+
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(chart, "values.yaml"), got)
+}
+
+func TestResolveContainedPathJunctionLoop(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	first, second := filepath.Join(root, "first"), filepath.Join(root, "second")
+	junction(t, first, second)
+	junction(t, second, first)
+
+	_, err = ResolveContainedPath(root, filepath.Join("first", "file.yaml"))
+
+	require.ErrorContains(t, err, "too many junctions")
+	assert.Less(t, len(err.Error()), 1024)
 }
