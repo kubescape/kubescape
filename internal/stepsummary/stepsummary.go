@@ -9,9 +9,14 @@ import (
 	"strings"
 )
 
-// ExistingSize returns the size of the step summary file at path, or 0 when it
-// does not exist yet, after checking that an append would not be redirected
-// through a symlink.
+// Check returns the path to append the step summary to and the size the file
+// already has (0 when it does not exist yet), after checking that an append
+// would not be redirected through a symlink.
+//
+// The returned path is path cleaned, and it is the one that was checked, so
+// callers must open it instead of path. The two can name different files:
+// filepath.Clean drops "hop/.." without looking at the disk, while opening the
+// original path follows hop first when it is a symlink.
 //
 // It refuses a symlink at the file itself and at any directory between
 // RUNNER_TEMP and the file. The runner creates those for each job (the file
@@ -19,22 +24,22 @@ import (
 // place by an earlier step. RUNNER_TEMP and the directories above it come from
 // the runner's own setup and may legitimately be links: a work directory moved
 // to another disk, or /var/run -> /run in the containers act runs jobs in.
-func ExistingSize(path string) (int64, error) {
+func Check(path string) (string, int64, error) {
 	path = filepath.Clean(path)
 	if err := checkRunnerTempDirs(path); err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return 0, nil
+		return path, 0, nil
 	}
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return 0, fmt.Errorf("refusing to write step summary to symlink %q", path)
+		return "", 0, fmt.Errorf("refusing to write step summary to symlink %q", path)
 	}
-	return info.Size(), nil
+	return path, info.Size(), nil
 }
 
 // checkRunnerTempDirs refuses a symlink in the directories between RUNNER_TEMP

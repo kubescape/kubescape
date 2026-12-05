@@ -16,10 +16,10 @@ func symlink(t *testing.T, target, link string) {
 	}
 }
 
-func TestExistingSize(t *testing.T) {
+func TestCheck(t *testing.T) {
 	t.Run("missing file", func(t *testing.T) {
 		t.Setenv("RUNNER_TEMP", "")
-		size, err := ExistingSize(filepath.Join(t.TempDir(), "summary.md"))
+		_, size, err := Check(filepath.Join(t.TempDir(), "summary.md"))
 		require.NoError(t, err)
 		assert.Zero(t, size)
 	})
@@ -28,9 +28,19 @@ func TestExistingSize(t *testing.T) {
 		t.Setenv("RUNNER_TEMP", "")
 		path := filepath.Join(t.TempDir(), "summary.md")
 		require.NoError(t, os.WriteFile(path, []byte("abc"), 0o600))
-		size, err := ExistingSize(path)
+		_, size, err := Check(path)
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, size)
+	})
+
+	t.Run("returns the cleaned path", func(t *testing.T) {
+		t.Setenv("RUNNER_TEMP", "")
+		dir := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "sub"), 0o700))
+		sep := string(filepath.Separator)
+		got, _, err := Check(dir + sep + "sub" + sep + ".." + sep + "summary.md")
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(dir, "summary.md"), got)
 	})
 
 	t.Run("symlinked file", func(t *testing.T) {
@@ -40,7 +50,7 @@ func TestExistingSize(t *testing.T) {
 		require.NoError(t, os.WriteFile(target, []byte("abc"), 0o600))
 		link := filepath.Join(dir, "summary.md")
 		symlink(t, target, link)
-		_, err := ExistingSize(link)
+		_, _, err := Check(link)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "symlink")
 	})
@@ -53,7 +63,7 @@ func TestExistingSize(t *testing.T) {
 		symlink(t, elsewhere, commands)
 		t.Setenv("RUNNER_TEMP", runnerTemp)
 
-		_, err := ExistingSize(filepath.Join(commands, "step_summary_1"))
+		_, _, err := Check(filepath.Join(commands, "step_summary_1"))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "symlinked directory")
 	})
@@ -61,7 +71,7 @@ func TestExistingSize(t *testing.T) {
 	t.Run("missing directory below RUNNER_TEMP", func(t *testing.T) {
 		runnerTemp := t.TempDir()
 		t.Setenv("RUNNER_TEMP", runnerTemp)
-		size, err := ExistingSize(filepath.Join(runnerTemp, "_runner_file_commands", "step_summary_1"))
+		_, size, err := Check(filepath.Join(runnerTemp, "_runner_file_commands", "step_summary_1"))
 		require.NoError(t, err)
 		assert.Zero(t, size)
 	})
@@ -75,7 +85,7 @@ func TestExistingSize(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(commands, "step_summary_1"), []byte("abc"), 0o600))
 		t.Setenv("RUNNER_TEMP", filepath.Join(link, "_temp"))
 
-		size, err := ExistingSize(filepath.Join(link, "_temp", "_runner_file_commands", "step_summary_1"))
+		_, size, err := Check(filepath.Join(link, "_temp", "_runner_file_commands", "step_summary_1"))
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, size)
 	})
@@ -89,7 +99,7 @@ func TestExistingSize(t *testing.T) {
 		symlink(t, filepath.Join(base, "run"), varRun)
 		t.Setenv("RUNNER_TEMP", filepath.Join(base, "tmp"))
 
-		_, err := ExistingSize(filepath.Join(varRun, "act", "workflow", "SUMMARY.md"))
+		_, _, err := Check(filepath.Join(varRun, "act", "workflow", "SUMMARY.md"))
 		require.NoError(t, err)
 	})
 
@@ -100,7 +110,7 @@ func TestExistingSize(t *testing.T) {
 		symlink(t, filepath.Join(base, "real"), link)
 		t.Setenv("RUNNER_TEMP", "")
 
-		_, err := ExistingSize(filepath.Join(link, "summary.md"))
+		_, _, err := Check(filepath.Join(link, "summary.md"))
 		require.NoError(t, err)
 	})
 }

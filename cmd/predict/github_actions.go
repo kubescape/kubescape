@@ -113,7 +113,7 @@ func appendPredictStepSummary(result pss.NamespaceResult) error {
 	if summaryPath == "" {
 		return nil
 	}
-	existingSize, err := stepsummary.ExistingSize(summaryPath)
+	summaryPath, existingSize, err := stepsummary.Check(summaryPath)
 	if err != nil {
 		return fmt.Errorf("checking %s: %w", githubActionsStepSummaryEnvVar, err)
 	}

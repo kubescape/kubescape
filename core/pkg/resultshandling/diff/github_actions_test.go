@@ -355,3 +355,34 @@ func TestAppendStepSummary_RefusesSymlink(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "keep", string(got))
 }
+
+// The summary must be checked and opened as the same file. filepath.Clean turns
+// runner/hop/../summary.md into runner/summary.md, but opening the path as given
+// follows hop to other/child first and lands on other/summary.md, which is a
+// symlink to victim.md here.
+func TestAppendStepSummary_OpensCheckedPath(t *testing.T) {
+	t.Setenv("RUNNER_TEMP", "")
+	base := t.TempDir()
+	runner := filepath.Join(base, "runner")
+	child := filepath.Join(base, "other", "child")
+	require.NoError(t, os.MkdirAll(runner, 0o700))
+	require.NoError(t, os.MkdirAll(child, 0o700))
+	victim := filepath.Join(base, "victim.md")
+	require.NoError(t, os.WriteFile(victim, []byte("keep"), 0o600))
+	if err := os.Symlink(child, filepath.Join(runner, "hop")); err != nil {
+		t.Skipf("cannot create symlinks here: %v", err)
+	}
+	require.NoError(t, os.Symlink(victim, filepath.Join(base, "other", "summary.md")))
+	sep := string(filepath.Separator)
+	summaryPath := runner + sep + "hop" + sep + ".." + sep + "summary.md"
+	t.Setenv(githubActionsStepSummaryEnvVar, summaryPath)
+
+	require.NoError(t, appendStepSummary(func() (string, error) { return "summary", nil }))
+
+	got, err := os.ReadFile(victim)
+	require.NoError(t, err)
+	assert.Equal(t, "keep", string(got))
+	got, err = os.ReadFile(filepath.Join(runner, "summary.md"))
+	require.NoError(t, err)
+	assert.Equal(t, "summary", string(got))
+}

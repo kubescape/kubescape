@@ -433,8 +433,7 @@ func writeStepSummary(ctx context.Context, summaryPath string, render func(maxBy
 		return nil
 	}
 
-	cleanPath := filepath.Clean(summaryPath)
-	existingSize, err := stepsummary.ExistingSize(cleanPath)
+	cleanPath, existingSize, err := stepsummary.Check(summaryPath)
 	if err != nil {
 		return fmt.Errorf("failed to check step summary file: %w", err)
 	}
