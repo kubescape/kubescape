@@ -21,6 +21,7 @@ const (
 	defaultGHCRMaxRetries   = 3
 	defaultGHCRRetryBackoff = 500 * time.Millisecond
 	ghcrPerPage             = 100
+	maxGHCRPaginatedItems   = 10000
 )
 
 // GHCRAdaptorConfig configures a GHCRAdaptor instance.
@@ -220,6 +221,25 @@ func (a *GHCRAdaptor) listPackages(ctx context.Context, owner string, isOrg bool
 	return a.listPackagesWithSession(ctx, sess, owner, isOrg)
 }
 
+func fetchGHCRPages[T any](ctx context.Context, a *GHCRAdaptor, sess ghcrSession, noun, unit string, buildPath func(page int) string) ([]T, error) {
+	var all []T
+	for page := 1; ; page++ {
+		var batch []T
+		headers, err := a.getJSONWithHeaders(ctx, sess, buildPath(page), &batch)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if len(batch) < ghcrPerPage || !hasNextPage(headers.Get("Link")) {
+			break
+		}
+		if page*ghcrPerPage >= maxGHCRPaginatedItems {
+			return nil, fmt.Errorf("ghcr %s listing exceeded %d-%s pagination limit", noun, maxGHCRPaginatedItems, unit)
+		}
+	}
+	return all, nil
+}
+
 func (a *GHCRAdaptor) listPackagesWithSession(ctx context.Context, sess ghcrSession, owner string, isOrg bool) ([]GHCRPackage, error) {
 	owner = strings.TrimSpace(owner)
 	if owner == "" {
@@ -229,24 +249,11 @@ func (a *GHCRAdaptor) listPackagesWithSession(ctx context.Context, sess ghcrSess
 	if isOrg {
 		scope = "orgs"
 	}
-	var all []GHCRPackage
-	for page := 1; ; page++ {
-		path := fmt.Sprintf("/%s/%s/packages?package_type=container&per_page=%d&page=%d",
-			scope, url.PathEscape(owner), ghcrPerPage, page)
-		var batch []GHCRPackage
-		headers, err := a.getJSONWithHeaders(ctx, sess, path, &batch)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, batch...)
-		if len(batch) < ghcrPerPage || !hasNextPage(headers.Get("Link")) {
-			break
-		}
-		if page*ghcrPerPage >= 10000 {
-			return nil, fmt.Errorf("ghcr package listing exceeded 10000-package pagination limit")
-		}
-	}
-	return all, nil
+	escapedOwner := url.PathEscape(owner)
+	return fetchGHCRPages[GHCRPackage](ctx, a, sess, "package", "package", func(page int) string {
+		return fmt.Sprintf("/%s/%s/packages?package_type=container&per_page=%d&page=%d",
+			scope, escapedOwner, ghcrPerPage, page)
+	})
 }
 
 func hasNextPage(linkHeader string) bool {
@@ -275,30 +282,20 @@ func (a *GHCRAdaptor) ListPackageVersions(ctx context.Context, owner string, isO
 }
 
 func (a *GHCRAdaptor) listPackageVersionsWithSession(ctx context.Context, sess ghcrSession, owner string, isOrg bool, pkgName string, useAuthUserRoute bool) ([]GHCRPackageVersion, error) {
-	var all []GHCRPackageVersion
-	for page := 1; ; page++ {
-		var path string
-		if useAuthUserRoute {
-			path = fmt.Sprintf("/user/packages/container/%s/versions?per_page=%d&page=%d",
-				url.PathEscape(pkgName), ghcrPerPage, page)
-		} else {
-			scope := "users"
-			if isOrg {
-				scope = "orgs"
-			}
-			path = fmt.Sprintf("/%s/%s/packages/container/%s/versions?per_page=%d&page=%d",
-				scope, url.PathEscape(owner), url.PathEscape(pkgName), ghcrPerPage, page)
-		}
-		var batch []GHCRPackageVersion
-		if err := a.getJSONWithSession(ctx, sess, path, &batch); err != nil {
-			return nil, err
-		}
-		all = append(all, batch...)
-		if len(batch) < ghcrPerPage {
-			break
-		}
+	escapedPkg := url.PathEscape(pkgName)
+	escapedOwner := url.PathEscape(owner)
+	scope := "users"
+	if isOrg {
+		scope = "orgs"
 	}
-	return all, nil
+	return fetchGHCRPages[GHCRPackageVersion](ctx, a, sess, "package version", "version", func(page int) string {
+		if useAuthUserRoute {
+			return fmt.Sprintf("/user/packages/container/%s/versions?per_page=%d&page=%d",
+				escapedPkg, ghcrPerPage, page)
+		}
+		return fmt.Sprintf("/%s/%s/packages/container/%s/versions?per_page=%d&page=%d",
+			scope, escapedOwner, escapedPkg, ghcrPerPage, page)
+	})
 }
 
 func (a *GHCRAdaptor) isAuthenticatedUserWithSession(ctx context.Context, sess ghcrSession, owner string) (bool, error) {
