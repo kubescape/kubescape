@@ -1349,6 +1349,7 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		}
 		load := newTerraformModuleLoad(ctx, dirs, dir, workspaceDir, locations)
 		load.input = input
+		load.filter = filter
 		err = load.renderRoot(dir, true)
 		return load.workloads, load.skips, locations, err
 	}
@@ -1377,6 +1378,7 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 	}
 	load := newTerraformModuleLoad(ctx, dirs, root, workspaceDir, locations)
 	load.input = input
+	load.filter = filter
 	if err := load.run(dirs); err != nil {
 		if errors.Is(err, pathcontainment.ErrPathEscapesWorkspace) {
 			return nil, load.skips, nil, err

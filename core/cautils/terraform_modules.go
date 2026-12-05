@@ -275,13 +275,14 @@ type terraformModuleLoad struct {
 	// example below it calls it.
 	root                   string
 	input                  string                     // absolute scan input folder (the folder of a file input); module calls outside it are reported
+	filter                 *PathFilter                // the scan's exclusions; an excluded module call is not reported
 	dirs                   map[string]bool            // every Terraform directory found under the scan root
 	callers                map[string][]string        // directories another directory calls as a local module, with their callers
 	transitiveCallersCache map[string]map[string]bool // caller reachability by module directory
 	rendered               map[string]bool            // called directories rendered through at least one call
 	done                   map[string]bool            // directories rendered, or tried, as a root or through a call
 	scannedAlone           map[string]bool            // directories rendered as a root module, on their own
-	outsideInput           map[string]bool            // module folders reported as outside the scan input
+	outsideInput           map[string]bool            // resolved module folders reported as outside the scan input
 	calls                  int
 	limitWarned            bool
 	locations              map[string]SourceLocation
@@ -507,7 +508,9 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 // the scan input. Terraform renders it, but the scan can't, so its resources
 // would otherwise be left out with nothing saying so.
 func (l *terraformModuleLoad) reportModuleOutsideInput(call terraformModuleCall) {
-	if l.input == "" || l.outsideInput[call.dir] {
+	if l.input == "" || l.filter.Excluded(call.dir, true) {
+		// The user excluded it, checked on the path the call names, before
+		// a symlink there leads outside the input.
 		return
 	}
 	if l.workspaceDir != "" && !pathcontainment.IsPathContained(l.workspaceDir, call.dir) {
@@ -521,7 +524,16 @@ func (l *terraformModuleLoad) reportModuleOutsideInput(call terraformModuleCall)
 	if pathcontainment.IsPathContained(l.input, call.dir) {
 		return
 	}
-	l.outsideInput[call.dir] = true
+	// Calls reaching one folder through different paths are one module left
+	// out. The first call's path is kept for the report.
+	resolved, err := filepath.EvalSymlinks(call.dir)
+	if err != nil {
+		resolved = call.dir
+	}
+	if l.outsideInput[resolved] {
+		return
+	}
+	l.outsideInput[resolved] = true
 	logger.L().Ctx(l.ctx).Warning("Terraform module source is outside the scan input; its resources are not scanned",
 		helpers.String("module", call.name), helpers.String("path", call.dir))
 	l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: terraformModuleOutsideInputReason})

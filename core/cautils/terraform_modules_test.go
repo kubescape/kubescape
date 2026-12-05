@@ -229,6 +229,57 @@ module "app" {
 	assert.Empty(t, skips, "the module is under the folder the glob walks, and the user excluded it")
 }
 
+func TestTerraformExcludedSymlinkedModuleCallIsNotReported(t *testing.T) {
+	outside := writeTerraformTree(t, map[string]string{
+		"app/main.tf": moduleAppTerraform,
+	})
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf": `
+module "app" {
+  source     = "./modules/app"
+  privileged = true
+}
+`,
+	})
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "modules"), 0o750))
+	if err := os.Symlink(filepath.Join(outside, "app"), filepath.Join(dir, "modules", "app")); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	filter, err := NewPathFilter(dir, []string{"modules/"})
+	require.NoError(t, err)
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, filter)
+	require.NoError(t, err)
+	assert.Empty(t, privilegedByDeployment(t, workloads))
+	assert.Empty(t, skips, "the user excluded modules/, even though app links outside the input")
+}
+
+func TestTerraformModuleCallOutsideTheInputIsReportedOnceAcrossAliases(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"envs/prod/main.tf": `
+module "app" {
+  source     = "../../shared/app"
+  privileged = true
+}
+
+module "alias" {
+  source     = "../../shared/alias"
+  privileged = true
+}
+`,
+		"shared/app/main.tf": moduleAppTerraform,
+	})
+	if err := os.Symlink(filepath.Join(dir, "shared", "app"), filepath.Join(dir, "shared", "alias")); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), filepath.Join(dir, "envs", "prod"), nil)
+	require.NoError(t, err)
+	assert.Empty(t, privilegedByDeployment(t, workloads))
+	require.Len(t, skips, 1, "one folder reached through two paths is one skipped module")
+	assert.Equal(t, filepath.Join(dir, "shared", "app"), skips[0].Path, "the path of the first call is reported")
+}
+
 func TestTerraformModuleCallOutsideTheWorkspaceIsNotReported(t *testing.T) {
 	dir := writeTerraformTree(t, map[string]string{
 		"workspace/envs/prod/main.tf": `
