@@ -253,7 +253,8 @@ func TestPullSingleResourceInto_SinkErrorStopsTheSelectorAndIsReported(t *testin
 // the eager collector would have dropped.
 func TestPullSingleResourceInto_FiltersOwnedWorkloadsBeforeTheSink(t *testing.T) {
 	owned := sinkTestPod("owned-pod", "default")
-	owned.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs", UID: "1"}})
+	controller := true
+	owned.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs", UID: "1", Controller: &controller}})
 
 	lister := newPagedLister(2).serve("", sinkTestPod("bare-pod", "default"), owned)
 
