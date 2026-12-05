@@ -117,6 +117,8 @@ type Index struct {
 	unsupportedIn UnsupportedPolicies
 	// cilium is set by WithCiliumPolicies; nil when none is known.
 	cilium *ciliumIndex
+	// calico is set by WithCalicoPolicies; nil when none is known.
+	calico *calicoIndex
 }
 
 // compiledPolicy pre-parses one NetworkPolicy's selectors once, rather than
