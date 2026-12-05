@@ -435,3 +435,77 @@ spec:
 		})
 	}
 }
+
+func TestNewPathLocationResolverConsecutiveJSON(t *testing.T) {
+	t.Run("compact two-object JSON stream resolves each object to its own line", func(t *testing.T) {
+		stream := `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"first"},"spec":{"containers":[{"name":"c","image":"nginx"}]}}
+{"apiVersion":"v1","kind":"Pod","metadata":{"name":"second"},"spec":{"containers":[{"name":"c","image":"nginx"}]}}
+`
+		path := filepath.Join(t.TempDir(), "stream.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(stream), 0o600))
+
+		resolver, err := NewPathLocationResolver(path, IndexedByWorkload(cautils.WorkloadDocuments))
+		require.NoError(t, err)
+
+		loc0, err := resolver.ResolveLocation("spec.containers[0].image", 0)
+		require.NoError(t, err)
+		assert.Equal(t, 1, loc0.Line)
+
+		loc1, err := resolver.ResolveLocation("spec.containers[0].image", 1)
+		require.NoError(t, err)
+		assert.Equal(t, 2, loc1.Line)
+
+		idx, ok := resolver.FindDocumentIndex("Pod", "second", "")
+		require.True(t, ok)
+		assert.Equal(t, 1, idx)
+	})
+
+	t.Run("multi-line consecutive JSON objects preserve exact line numbers", func(t *testing.T) {
+		stream := `{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "first"
+  },
+  "spec": {
+    "containers": [
+      {
+        "name": "c",
+        "image": "nginx:1.25"
+      }
+    ]
+  }
+}
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "second"
+  },
+  "spec": {
+    "containers": [
+      {
+        "name": "c",
+        "image": "nginx:1.26"
+      }
+    ]
+  }
+}
+`
+		path := filepath.Join(t.TempDir(), "pretty-stream.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(stream), 0o600))
+
+		resolver, err := NewPathLocationResolver(path, IndexedByWorkload(cautils.WorkloadDocuments))
+		require.NoError(t, err)
+
+		lines := strings.Split(stream, "\n")
+
+		loc0, err := resolver.ResolveLocation("spec.containers[0].image", 0)
+		require.NoError(t, err)
+		assert.Equal(t, `        "image": "nginx:1.25"`, lines[loc0.Line-1])
+
+		loc1, err := resolver.ResolveLocation("spec.containers[0].image", 1)
+		require.NoError(t, err)
+		assert.Equal(t, `        "image": "nginx:1.26"`, lines[loc1.Line-1])
+	})
+}
