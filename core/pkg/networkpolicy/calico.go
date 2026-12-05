@@ -237,11 +237,17 @@ func calicoTierOfBackendName(backend string) string {
 }
 
 // tierDefaultActionNotDeny reports whether a Tier object sets a default action
-// other than Deny, or sets one that cannot be read.
+// other than Deny, or sets one that cannot be read. An omitted spec or
+// defaultAction takes the default, Deny; a spec that is present but not an
+// object cannot be read, so it is not taken for the default.
 func tierDefaultActionNotDeny(obj map[string]any) bool {
-	spec, ok := obj["spec"].(map[string]any)
-	if !ok {
+	rawSpec, present := obj["spec"]
+	if !present || rawSpec == nil {
 		return false
+	}
+	spec, ok := rawSpec.(map[string]any)
+	if !ok {
+		return true
 	}
 	raw, set := spec["defaultAction"]
 	if !set {

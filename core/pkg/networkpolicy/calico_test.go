@@ -358,6 +358,30 @@ func TestCalico_TiersAndPass(t *testing.T) {
 		idx := buildCalico(t, nil, nil, tier, calicoGlobalPol("g", base(nil)))
 		wantDecision(t, ingressOf(t, idx, web, db, tcp(80)), Allowed, "Allow")
 	})
+	t.Run("a default tier that omits spec or defaultAction takes the default Deny", func(t *testing.T) {
+		for name, tierObj := range map[string]m{
+			"no spec":                {"apiVersion": "projectcalico.org/v3", "kind": "Tier", "metadata": m{"name": "default"}},
+			"null spec":              {"apiVersion": "projectcalico.org/v3", "kind": "Tier", "metadata": m{"name": "default"}, "spec": nil},
+			"spec without an action": {"apiVersion": "projectcalico.org/v3", "kind": "Tier", "metadata": m{"name": "default"}, "spec": m{"order": 1}},
+		} {
+			idx := buildCalico(t, nil, nil, workloadinterface.NewWorkloadObj(tierObj), calicoGlobalPol("g", base(nil)))
+			wantDecision(t, ingressOf(t, idx, web, db, tcp(80)), Allowed, "Allow")
+			if d := ingressOf(t, idx, bad, db, tcp(80)); d.Verdict != Denied {
+				t.Fatalf("%s: verdict = %s, want Denied: %+v", name, d.Verdict, d)
+			}
+		}
+	})
+	t.Run("a default tier whose spec is present but not an object is not modelled", func(t *testing.T) {
+		for name, spec := range map[string]any{"string": "unreadable", "list": l{"unreadable"}, "number": 7, "bool": true} {
+			tier := workloadinterface.NewWorkloadObj(m{"apiVersion": "projectcalico.org/v3", "kind": "Tier", "metadata": m{"name": "default"}, "spec": spec})
+			idx := buildCalico(t, nil, nil, tier, calicoGlobalPol("g", base(nil)))
+			for _, src := range []Endpoint{web, bad} {
+				if d := ingressOf(t, idx, src, db, tcp(80)); d.Verdict != Unknown || !strings.Contains(d.Reason, "unsupported policy") {
+					t.Fatalf("%s spec, source %s: got %+v, want Unknown (unsupported policy)", name, src.Name, d)
+				}
+			}
+		}
+	})
 	t.Run("another tier's default action is irrelevant to the default tier", func(t *testing.T) {
 		tier := workloadinterface.NewWorkloadObj(m{"apiVersion": "projectcalico.org/v3", "kind": "Tier", "metadata": m{"name": "security"}, "spec": m{"defaultAction": "Pass"}})
 		idx := buildCalico(t, nil, nil, tier, calicoGlobalPol("g", base(nil)))
