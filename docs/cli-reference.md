@@ -1532,6 +1532,12 @@ kubescape scan /path/to/manifests \
   --format json \
   --output report.json
 ```
+`--hide` and `--encrypt` also cover node names, hostnames and IP addresses in
+resource objects: `nodeName`, `hostname`, `subdomain`, `hostAliases` and
+`dnsConfig` in pod specs, Service addresses and `externalName`, Ingress hosts,
+and NetworkPolicy `ipBlock` ranges. Values that name no particular machine, such
+as `0.0.0.0/0`, `127.0.0.1` and `None`, are kept.
+
 > `--hide` replaces sensitive values with deterministic pseudonyms derived from an
 > unsalted hash of the original value. Values drawn from a small or guessable set —
 > such as common namespace names — can be recovered by hashing candidate values and
@@ -1604,7 +1610,7 @@ kubescape decrypt <report-file>
 
 Decrypts a JSON report that was protected with `kubescape scan --encrypt`.
 The command restores encrypted repository metadata, Kubernetes resource
-metadata, source paths, container fields, copied resource labels, raw resource
+metadata, source paths, container fields, network identifiers, copied resource labels, raw resource
 copies in results, and recoverable resource ID references. If ciphertext or an
 irreversible legacy resource ID remains, decryption fails instead of returning
 a partially restored report.

@@ -1,0 +1,219 @@
+package reportcrypto
+
+import (
+	"fmt"
+
+	"github.com/kubescape/k8s-interface/workloadinterface"
+)
+
+// Pseudonym namespaces for the network identifiers --hide and --encrypt protect.
+const (
+	nodeNamePrefix = "node"
+	hostnamePrefix = "host"
+	addressPrefix  = "ip"
+)
+
+// IdentifierFunc rewrites one identifying value. prefix names the kind of value.
+type IdentifierFunc func(prefix, value string) (string, error)
+
+// nonIdentifyingNetworkValues name no particular machine or network, and the
+// controls that read these fields depend on telling them apart.
+var nonIdentifyingNetworkValues = map[string]bool{
+	"":          true,
+	"*":         true,
+	"None":      true,
+	"localhost": true,
+	"127.0.0.1": true,
+	"::1":       true,
+	"0.0.0.0":   true,
+	"0.0.0.0/0": true,
+	"::":        true,
+	"::/0":      true,
+}
+
+// RewriteNetworkIdentifiers applies rewrite to the node names, hostnames and
+// addresses written in a Kubernetes object: those of any pod spec it carries,
+// and those of a Service, Ingress or NetworkPolicy.
+//
+// Encryption, pseudonymization and decryption all go through this function, so
+// the set of protected fields cannot differ between them.
+func RewriteNetworkIdentifiers(resource workloadinterface.IMetadata, rewrite IdentifierFunc) error {
+	if resource == nil {
+		return nil
+	}
+	obj := resource.GetObject()
+	if obj == nil {
+		return nil
+	}
+
+	if err := rewritePodSpecNetwork(obj, rewrite); err != nil {
+		return err
+	}
+
+	kind, _ := obj["kind"].(string)
+	spec, _ := obj["spec"].(map[string]any)
+	if spec == nil {
+		return nil
+	}
+
+	switch kind {
+	case "Service":
+		return rewriteServiceNetwork(spec, rewrite)
+	case "Ingress":
+		return rewriteIngressNetwork(spec, rewrite)
+	case "NetworkPolicy":
+		return rewriteNetworkPolicyNetwork(spec, rewrite)
+	}
+	return nil
+}
+
+// rewritePodSpecNetwork looks for pod specs at any depth, so that Pods,
+// workload templates and CronJob templates are all covered.
+func rewritePodSpecNetwork(node any, rewrite IdentifierFunc) error {
+	switch v := node.(type) {
+	case map[string]any:
+		if _, isPodSpec := v["containers"].([]any); isPodSpec {
+			if err := rewritePodSpecFields(v, rewrite); err != nil {
+				return err
+			}
+		}
+		for _, child := range v {
+			if err := rewritePodSpecNetwork(child, rewrite); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if err := rewritePodSpecNetwork(item, rewrite); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func rewritePodSpecFields(spec map[string]any, rewrite IdentifierFunc) error {
+	if err := rewriteString(spec, "nodeName", nodeNamePrefix, rewrite); err != nil {
+		return err
+	}
+	for _, field := range []string{"hostname", "subdomain"} {
+		if err := rewriteString(spec, field, hostnamePrefix, rewrite); err != nil {
+			return err
+		}
+	}
+	if err := forEachObject(spec["hostAliases"], func(alias map[string]any) error {
+		if err := rewriteString(alias, "ip", addressPrefix, rewrite); err != nil {
+			return err
+		}
+		return rewriteStrings(alias, "hostnames", hostnamePrefix, rewrite)
+	}); err != nil {
+		return err
+	}
+	dns, _ := spec["dnsConfig"].(map[string]any)
+	if dns == nil {
+		return nil
+	}
+	if err := rewriteStrings(dns, "nameservers", addressPrefix, rewrite); err != nil {
+		return err
+	}
+	return rewriteStrings(dns, "searches", hostnamePrefix, rewrite)
+}
+
+func rewriteServiceNetwork(spec map[string]any, rewrite IdentifierFunc) error {
+	for _, field := range []string{"clusterIP", "loadBalancerIP"} {
+		if err := rewriteString(spec, field, addressPrefix, rewrite); err != nil {
+			return err
+		}
+	}
+	for _, field := range []string{"clusterIPs", "externalIPs", "loadBalancerSourceRanges"} {
+		if err := rewriteStrings(spec, field, addressPrefix, rewrite); err != nil {
+			return err
+		}
+	}
+	return rewriteString(spec, "externalName", hostnamePrefix, rewrite)
+}
+
+func rewriteIngressNetwork(spec map[string]any, rewrite IdentifierFunc) error {
+	if err := forEachObject(spec["rules"], func(rule map[string]any) error {
+		return rewriteString(rule, "host", hostnamePrefix, rewrite)
+	}); err != nil {
+		return err
+	}
+	return forEachObject(spec["tls"], func(tls map[string]any) error {
+		return rewriteStrings(tls, "hosts", hostnamePrefix, rewrite)
+	})
+}
+
+func rewriteNetworkPolicyNetwork(spec map[string]any, rewrite IdentifierFunc) error {
+	for direction, peersField := range map[string]string{"ingress": "from", "egress": "to"} {
+		if err := forEachObject(spec[direction], func(rule map[string]any) error {
+			return forEachObject(rule[peersField], func(peer map[string]any) error {
+				block, _ := peer["ipBlock"].(map[string]any)
+				if block == nil {
+					return nil
+				}
+				if err := rewriteString(block, "cidr", addressPrefix, rewrite); err != nil {
+					return err
+				}
+				return rewriteStrings(block, "except", addressPrefix, rewrite)
+			})
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func forEachObject(list any, visit func(map[string]any) error) error {
+	items, _ := list.([]any)
+	for _, item := range items {
+		if object, ok := item.(map[string]any); ok {
+			if err := visit(object); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func rewriteString(obj map[string]any, field, prefix string, rewrite IdentifierFunc) error {
+	value, ok := obj[field].(string)
+	if !ok || nonIdentifyingNetworkValues[value] {
+		return nil
+	}
+	rewritten, err := rewrite(prefix, value)
+	if err != nil {
+		return fmt.Errorf("failed to rewrite %s: %w", field, err)
+	}
+	obj[field] = rewritten
+	return nil
+}
+
+func rewriteStrings(obj map[string]any, field, prefix string, rewrite IdentifierFunc) error {
+	items, _ := obj[field].([]any)
+	for i, item := range items {
+		value, ok := item.(string)
+		if !ok || nonIdentifyingNetworkValues[value] {
+			continue
+		}
+		rewritten, err := rewrite(prefix, value)
+		if err != nil {
+			return fmt.Errorf("failed to rewrite %s: %w", field, err)
+		}
+		items[i] = rewritten
+	}
+	return nil
+}
+
+// DecryptNetworkIdentifiers restores the network identifiers of a resource and
+// of the related objects a Rego response vector carries.
+func DecryptNetworkIdentifiers(resource workloadinterface.IMetadata, dek *ReportKey) error {
+	if err := RewriteNetworkIdentifiers(resource, func(_, value string) (string, error) {
+		return decryptIfEncrypted(value, dek)
+	}); err != nil {
+		return err
+	}
+	return decryptRegoRelatedObjects(resource, func(obj workloadinterface.IMetadata) error {
+		return DecryptNetworkIdentifiers(obj, dek)
+	})
+}

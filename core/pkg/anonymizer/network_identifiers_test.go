@@ -1,0 +1,109 @@
+package anonymizer
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// Every value containing "corp" or starting with "10." identifies the
+// environment and must not survive anonymization.
+var networkIdentifierObjects = map[string]string{
+	"pod": `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","namespace":"n"},"spec":{
+		"nodeName":"worker.corp","hostname":"db.corp","subdomain":"sub.corp",
+		"hostAliases":[{"ip":"10.0.0.1","hostnames":["alias.corp","localhost"]}],
+		"dnsConfig":{"nameservers":["10.0.0.2"],"searches":["search.corp"]},
+		"containers":[{"name":"c","image":"nginx"}]}}`,
+	"cronjob": `{"apiVersion":"batch/v1","kind":"CronJob","metadata":{"name":"cj"},"spec":{"jobTemplate":{"spec":{"template":{"spec":{
+		"nodeName":"batch.corp","containers":[{"name":"c","image":"nginx"}]}}}}}}`,
+	"service": `{"apiVersion":"v1","kind":"Service","metadata":{"name":"s"},"spec":{
+		"clusterIP":"10.1.0.1","clusterIPs":["10.1.0.1"],"externalIPs":["10.1.0.2"],"loadBalancerIP":"10.1.0.3",
+		"loadBalancerSourceRanges":["10.2.0.0/16","0.0.0.0/0"],"externalName":"external.corp"}}`,
+	"headless": `{"apiVersion":"v1","kind":"Service","metadata":{"name":"h"},"spec":{"clusterIP":"None","clusterIPs":["None"]}}`,
+	"ingress": `{"apiVersion":"networking.k8s.io/v1","kind":"Ingress","metadata":{"name":"i"},"spec":{
+		"rules":[{"host":"app.corp"},{"host":"*"}],"tls":[{"hosts":["tls.corp"]}]}}`,
+	"networkpolicy": `{"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":{"name":"np"},"spec":{
+		"ingress":[{"from":[{"ipBlock":{"cidr":"10.3.0.0/16","except":["10.3.1.0/24"]}}]}],
+		"egress":[{"to":[{"ipBlock":{"cidr":"::/0"}}]}]}}`,
+}
+
+func decodeNetworkObject(t *testing.T, raw string) map[string]any {
+	t.Helper()
+	var object map[string]any
+	require.NoError(t, json.Unmarshal([]byte(raw), &object))
+	return object
+}
+
+func encodeNetworkObject(t *testing.T, object map[string]any) string {
+	t.Helper()
+	raw, err := json.Marshal(object)
+	require.NoError(t, err)
+	return string(raw)
+}
+
+func TestHideRemovesNetworkIdentifiers(t *testing.T) {
+	for name, raw := range networkIdentifierObjects {
+		t.Run(name, func(t *testing.T) {
+			resource := workloadinterface.NewWorkloadObj(decodeNetworkObject(t, raw))
+
+			require.NoError(t, reportcrypto.RewriteNetworkIdentifiers(resource, NewMappingTransformer().Transform))
+
+			got := encodeNetworkObject(t, resource.GetObject())
+			assert.NotContains(t, got, ".corp")
+			assert.NotRegexp(t, `"10\.\d`, got)
+		})
+	}
+}
+
+func TestHideKeepsValuesThatIdentifyNothing(t *testing.T) {
+	for name, kept := range map[string]string{
+		"pod": `"localhost"`, "service": `"0.0.0.0/0"`, "headless": `"clusterIP":"None"`,
+		"ingress": `"host":"*"`, "networkpolicy": `"cidr":"::/0"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			resource := workloadinterface.NewWorkloadObj(decodeNetworkObject(t, networkIdentifierObjects[name]))
+
+			require.NoError(t, reportcrypto.RewriteNetworkIdentifiers(resource, NewMappingTransformer().Transform))
+
+			assert.Contains(t, encodeNetworkObject(t, resource.GetObject()), kept)
+		})
+	}
+}
+
+func TestEncryptedNetworkIdentifiersAreRestored(t *testing.T) {
+	dek, err := reportcrypto.GenerateDEK()
+	require.NoError(t, err)
+	key, err := reportcrypto.NewReportKey(dek)
+	require.NoError(t, err)
+
+	for name, raw := range networkIdentifierObjects {
+		t.Run(name, func(t *testing.T) {
+			resource := workloadinterface.NewWorkloadObj(decodeNetworkObject(t, raw))
+
+			require.NoError(t, reportcrypto.RewriteNetworkIdentifiers(resource, NewEncryptionTransformer(key).Transform))
+			assert.NotContains(t, encodeNetworkObject(t, resource.GetObject()), ".corp")
+			require.NoError(t, reportcrypto.DecryptNetworkIdentifiers(resource, key))
+
+			assert.JSONEq(t, raw, encodeNetworkObject(t, resource.GetObject()))
+		})
+	}
+}
+
+func TestRelatedObjectNetworkIdentifiersAreHidden(t *testing.T) {
+	vector := objectsenvelopes.NewObject(map[string]any{
+		"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "u",
+		"relatedObjects": []any{decodeNetworkObject(t, networkIdentifierObjects["service"])},
+	})
+	require.NotNil(t, vector)
+
+	require.NoError(t, transformRegoRelatedObjects(vector, NewMappingTransformer()))
+
+	got := encodeNetworkObject(t, vector.GetObject())
+	assert.NotContains(t, got, ".corp")
+	assert.NotRegexp(t, `"10\.\d`, got)
+}
