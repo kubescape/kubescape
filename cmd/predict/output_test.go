@@ -13,6 +13,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	gitv5 "github.com/go-git/go-git/v5"
 	"github.com/kubescape/backend/pkg/versioncheck"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/stretchr/testify/assert"
@@ -562,6 +563,48 @@ func TestWriteGitLabCodeQuality(t *testing.T) {
 			stdout:    io.Discard,
 		}, nil)
 		require.ErrorContains(t, err, "cluster scans have no repository file paths")
+	})
+
+	t.Run("rejects manifests across separate git checkouts without clobbering output file", func(t *testing.T) {
+		parentDir, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+
+		repoA := filepath.Join(parentDir, "A")
+		repoB := filepath.Join(parentDir, "B")
+		_, err = gitv5.PlainInit(repoA, false)
+		require.NoError(t, err)
+		_, err = gitv5.PlainInit(repoB, false)
+		require.NoError(t, err)
+
+		failingPod := `apiVersion: v1
+kind: Pod
+metadata:
+  name: privileged-pod
+spec:
+  containers:
+    - name: app
+      image: nginx:1.25
+      securityContext:
+        privileged: true
+`
+		require.NoError(t, os.WriteFile(filepath.Join(repoA, "pod.yaml"), []byte(failingPod), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(repoB, "pod.yaml"), []byte(failingPod), 0o600))
+
+		t.Chdir(repoA)
+		outFile := filepath.Join(repoA, "existing.json")
+		require.NoError(t, os.WriteFile(outFile, []byte("keep"), 0o600))
+
+		err = runPSS(t.Context(), &pssFlags{
+			level:  "Restricted",
+			format: "gitlab-codequality",
+			output: outFile,
+			stdout: io.Discard,
+		}, []string{"pod.yaml", filepath.Join("..", "B", "pod.yaml")})
+		require.ErrorContains(t, err, "resolves outside the repository or working directory")
+
+		kept, readErr := os.ReadFile(outFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep", string(kept))
 	})
 
 	t.Run("propagates write error", func(t *testing.T) {

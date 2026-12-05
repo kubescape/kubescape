@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 )
 
@@ -62,15 +64,20 @@ func encodeGitLabCodeQualityIssues(w io.Writer, issues []pssCodeQualityIssue) er
 func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityIssue, error) {
 	issues := make([]pssCodeQualityIssue, 0)
 	targetLevel := result.TargetLevel.String()
+	var reportRoot string
 
 	for _, r := range result.FailingResults() {
 		identity := resultWorkloadIdentity(result, r)
 		if r.Source == nil || strings.TrimSpace(r.Source.File) == "" {
 			return nil, fmt.Errorf("gitlab-codequality format requires local manifest files inside a repository: %s has no source file (stdin and cluster scans are not supported)", identity)
 		}
-		rel := repoRelativePath(r.Source.File)
-		if rel == "" || filepath.IsAbs(rel) || !filepath.IsLocal(rel) {
-			return nil, fmt.Errorf("gitlab-codequality format requires repository-relative file paths: %q resolves outside the repository or working directory", r.Source.File)
+		if reportRoot == "" {
+			reportRoot = gitLabReportRoot(r.Source.File)
+		}
+		abs := resolveRealPath(r.Source.File)
+		rel, err := filepath.Rel(reportRoot, abs)
+		if err != nil || rel == "" || rel == "." || filepath.IsAbs(rel) || !filepath.IsLocal(rel) {
+			return nil, fmt.Errorf("gitlab-codequality format requires repository-relative file paths under a single root (%s): %q resolves outside the repository or working directory", reportRoot, r.Source.File)
 		}
 		filePath := filepath.ToSlash(rel)
 
@@ -128,6 +135,47 @@ func pssCodeQualitySeverity(level pss.Level) string {
 		return "minor"
 	default:
 		return "info"
+	}
+}
+
+func gitLabReportRoot(firstSourceFile string) string {
+	wd, err := os.Getwd()
+	if err == nil {
+		wd = resolveRealPath(wd)
+		if root, err := cautils.GetGitRootDir(wd); err == nil {
+			return resolveRealPath(root)
+		}
+	}
+	abs := resolveRealPath(firstSourceFile)
+	if root, err := cautils.GetGitRootDir(filepath.Dir(abs)); err == nil {
+		return resolveRealPath(root)
+	}
+	return wd
+}
+
+func resolveRealPath(p string) string {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	cur := abs
+	var suffix []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return resolved
+		}
+		cur = parent
 	}
 }
 
