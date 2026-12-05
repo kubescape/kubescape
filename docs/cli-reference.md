@@ -1964,7 +1964,8 @@ This answers the critical hardening question: *"What would break if I enforced B
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `-n, --namespace <string>` | Namespace to evaluate (required in cluster mode; filters by namespace if specified in local mode) | - |
+| `-n, --namespace <string>` | Namespace to evaluate (required in cluster mode unless `--all-namespaces` is set; filters by namespace if specified in local mode) | - |
+| `-A, --all-namespaces` | Evaluate workloads in every namespace of the live cluster and report readiness per namespace, including each namespace's `pod-security.kubernetes.io/enforce` label. Cannot be combined with `--namespace` or file paths | `false` |
 | `--level <string>` | Target PSS level to evaluate against: `Privileged`, `Baseline`, `Restricted` | `Restricted` |
 | `--workload <string>` | Filter evaluation to a specific workload (`Kind/Name` or bare `Name`) | - |
 | `-f, --format <string>` | Output format: `pretty-printer`, `json`, `table`, `sarif`, `junit` | `pretty-printer` |
@@ -1982,6 +1983,9 @@ kubescape predict pss -n staging --level Baseline
 
 # Check a specific workload before applying hardening changes
 kubescape predict pss -n production --workload Deployment/web-api
+
+# Find which namespaces in the cluster are ready to enforce Restricted
+kubescape predict pss --all-namespaces --level Restricted
 
 # Predict compliance for local YAML manifest files
 kubescape predict pss ./manifests/

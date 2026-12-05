@@ -16,21 +16,25 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/spf13/cobra"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/dynamic"
 )
 
 type pssFlags struct {
-	namespace string
-	level     string
-	workload  string
-	format    string
-	output    string
-	verbose   bool
+	namespace     string
+	allNamespaces bool
+	level         string
+	workload      string
+	format        string
+	output        string
+	verbose       bool
 
 	// stdin supplies the manifests when the only path argument is "-".
 	stdin io.Reader
 
 	// stdout receives formatted output when --output is unset.
 	stdout io.Writer
+
+	stderr io.Writer
 }
 
 // stdinPath is the path argument that reads local manifests from stdin.
@@ -70,6 +74,9 @@ var pssCmdExamples = fmt.Sprintf(`
 
   # Emit GitHub Actions workflow annotations and step summary
   %[1]s predict pss ./manifests/ -f github-actions
+
+  # Check which namespaces in the cluster are ready to enforce Restricted
+  %[1]s predict pss --all-namespaces --level Restricted
 `, cautils.ExecName())
 
 func getPSSCmd() *cobra.Command {
@@ -83,8 +90,10 @@ Baseline, Restricted) and report which workloads would fail at the target
 level, what specifically violates, and overall namespace readiness.
 
 When run without positional arguments, scans live cluster workloads in the
-specified namespace. When given file paths or directories, scans local YAML
-manifests instead. A single "-" reads the manifests from stdin.
+specified namespace, or in every namespace with --all-namespaces, along with
+each namespace's pod-security.kubernetes.io/enforce label. When given file
+paths or directories, scans local YAML manifests instead. A single "-" reads
+the manifests from stdin.
 
 This helps answer: "What would break if I enforced Baseline/Restricted on
 this namespace?" — without touching the cluster's admission configuration.`,
@@ -93,6 +102,7 @@ this namespace?" — without touching the cluster's admission configuration.`,
 			cmd.SilenceUsage = true
 			flags.stdin = cmd.InOrStdin()
 			flags.stdout = cmd.OutOrStdout()
+			flags.stderr = cmd.ErrOrStderr()
 			if cmd.Flags().Changed("output") {
 				trimmed := strings.TrimSpace(flags.output)
 				if trimmed == "" {
@@ -105,6 +115,7 @@ this namespace?" — without touching the cluster's admission configuration.`,
 	}
 
 	pssCmd.Flags().StringVarP(&flags.namespace, "namespace", "n", "", "Namespace to evaluate (cluster mode; required when no paths are given)")
+	pssCmd.Flags().BoolVarP(&flags.allNamespaces, "all-namespaces", "A", false, "Evaluate workloads in every namespace of the live cluster and report readiness per namespace")
 	pssCmd.Flags().StringVar(&flags.level, "level", "Restricted", "Target PSS level: Privileged, Baseline, or Restricted")
 	pssCmd.Flags().StringVar(&flags.workload, "workload", "", "Filter to a specific workload (Kind/Name or bare Name)")
 	pssCmd.Flags().StringVarP(&flags.format, "format", "f", "pretty-printer", `Output format: "pretty-printer", "json", "table", "sarif", "junit", "markdown", "github-actions"`)
@@ -171,13 +182,22 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 	// Determine mode: cluster vs. local
 	isClusterMode := len(args) == 0
 	flags.workload = strings.TrimSpace(flags.workload)
+	flags.namespace = strings.TrimSpace(flags.namespace)
+
+	if flags.allNamespaces {
+		if !isClusterMode {
+			return errors.New("--all-namespaces (-A) evaluates live cluster workloads and cannot be combined with file paths")
+		}
+		if flags.namespace != "" {
+			return errors.New("--all-namespaces (-A) cannot be combined with --namespace (-n)")
+		}
+	}
 
 	var result pss.NamespaceResult
 
 	if isClusterMode {
-		flags.namespace = strings.TrimSpace(flags.namespace)
-		if flags.namespace == "" {
-			return fmt.Errorf("--namespace (-n) is required when scanning a live cluster (no file paths provided)")
+		if flags.namespace == "" && !flags.allNamespaces {
+			return fmt.Errorf("--namespace (-n) is required when scanning a live cluster (no file paths provided); use --all-namespaces (-A) to scan every namespace")
 		}
 		workloads, err := fetchClusterWorkloadsFn(ctx, flags.namespace, flags.workload)
 		if err != nil {
@@ -192,6 +212,21 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 			return workloadLess(&workloads[i], &workloads[j])
 		})
 		result = pss.Aggregate(flags.namespace, workloads, targetLevel)
+		if flags.allNamespaces {
+			result.AllNamespaces = true
+			if flags.workload == "" {
+				levels, err := fetchNamespaceEnforceLevelsFn(ctx)
+				if err != nil {
+					stderr := flags.stderr
+					if stderr == nil {
+						stderr = os.Stderr
+					}
+					fmt.Fprintf(stderr, "Warning: cannot read namespace pod-security labels; enforced levels are omitted: %v\n", err)
+				} else {
+					result.ApplyEnforceLevels(levels)
+				}
+			}
+		}
 	} else {
 		if err := validatePSSOutput(flags.output, args, flags.stdin); err != nil {
 			return err
@@ -200,7 +235,6 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 		if err != nil {
 			return err
 		}
-		flags.namespace = strings.TrimSpace(flags.namespace)
 		namespace := flags.namespace // may be empty for local scans
 		if namespace != "" {
 			parsedCount := len(workloads)
@@ -230,6 +264,10 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 			return workloadLess(&workloads[i].Unstructured, &workloads[j].Unstructured)
 		})
 		result = pss.AggregateLocal(namespace, workloads, targetLevel)
+	}
+
+	if flags.workload != "" {
+		result.Namespaces = nil
 	}
 
 	// Write output
@@ -263,6 +301,18 @@ func parseLocalInputs(stdin io.Reader, paths []string) ([]pss.LocalWorkload, err
 		stdin = os.Stdin
 	}
 	return pss.ParseLocalWorkloadSourcesFromReader(stdin, "stdin")
+}
+
+func fetchNamespaceEnforceLevels(ctx context.Context) (map[string]pss.Level, error) {
+	config := clusterConfigFn()
+	if config == nil {
+		return nil, errors.New("no cluster connection")
+	}
+	dynClient, err := dynamic.NewForConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	return pss.FetchNamespaceEnforceLevels(ctx, dynClient)
 }
 
 // fetchClusterWorkloads connects to the cluster and lists workloads.
@@ -299,6 +349,9 @@ func fetchClusterWorkloads(ctx context.Context, namespace, workloadFilter string
 	if workloadFilter != "" {
 		workloads = filterWorkloads(workloads, workloadFilter)
 		if len(workloads) == 0 {
+			if namespace == "" {
+				return nil, fmt.Errorf("workload %q not found in any namespace", workloadFilter)
+			}
 			return nil, fmt.Errorf("workload %q not found in namespace %q", workloadFilter, namespace)
 		}
 	}

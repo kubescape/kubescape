@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+	psaapi "k8s.io/pod-security-admission/api"
 )
 
 // WorkloadTarget maps a GVR to its corresponding Kind string, used by
@@ -123,6 +124,25 @@ func fetchWorkloadPages(ctx context.Context, client dynamic.Interface, namespace
 		options.Continue = next
 	}
 	return nil, fmt.Errorf("workload listing exceeded the %d-page safety limit", maxWorkloadListPages)
+}
+
+var namespaceTarget = WorkloadTarget{GVR: schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}, Kind: "Namespace"}
+
+func FetchNamespaceEnforceLevels(ctx context.Context, dynClient dynamic.Interface) (map[string]Level, error) {
+	items, err := fetchWorkloadPages(ctx, dynClient, metav1.NamespaceAll, namespaceTarget)
+	if err != nil {
+		return nil, &ListResourceError{GVR: namespaceTarget.GVR, Kind: namespaceTarget.Kind, Err: err}
+	}
+	levels := make(map[string]Level, len(items))
+	for i := range items {
+		value, ok := items[i].GetLabels()[psaapi.EnforceLevelLabel]
+		if !ok {
+			continue
+		}
+		parsed, _ := psaapi.ParseLevel(value)
+		levels[items[i].GetName()], _ = ParseLevel(string(parsed))
+	}
+	return levels, nil
 }
 
 // DeduplicateWorkloads filters workloads for namespace-wide scans, removing
