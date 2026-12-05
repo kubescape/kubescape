@@ -20,7 +20,10 @@ import (
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/anchore/grype/grype/vulnerability/mock"
 	"github.com/anchore/stereoscope/pkg/image"
+	"github.com/anchore/syft/syft/artifact"
 	syftpkg "github.com/anchore/syft/syft/pkg"
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/stretchr/testify/assert"
@@ -1391,4 +1394,99 @@ func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 		assert.NotContains(t, logs, "dbCredValue99")
 		assert.NotContains(t, logs, "alice")
 	})
+}
+
+type staticTestKeychain struct{}
+
+func (staticTestKeychain) Resolve(authn.Resource) (authn.Authenticator, error) {
+	return authn.FromConfig(authn.AuthConfig{Username: "u", Password: "p"}), nil
+}
+
+func TestHTTPOnlyCredentialGuard(t *testing.T) {
+	kc := httpsOnlyKeychain{inner: staticTestKeychain{}}
+
+	for _, httpHost := range []string{"10.0.0.5:5000", "192.168.1.10", "localhost:5000", "127.0.0.1:5000"} {
+		reg, err := name.NewRegistry(httpHost)
+		require.NoError(t, err)
+		auth, err := kc.Resolve(reg)
+		require.NoError(t, err)
+		assert.Equal(t, authn.Anonymous, auth, "expected anonymous auth for plain-http host %s", httpHost)
+
+		sanitized := sanitizeCredentialsForTransport(httpHost+"/ns/img:v1", RegistryCredentials{
+			Authority: httpHost,
+			Username:  "alice",
+			Password:  "secret",
+		})
+		assert.Equal(t, RegistryCredentials{}, sanitized)
+	}
+
+	// DNS-named private registry uses HTTPS (never Ping's HTTP fallback) and keeps credentials.
+	httpsReg, err := name.NewRegistry("registry.internal.example.com:5000")
+	require.NoError(t, err)
+	tlsAuth, err := kc.Resolve(httpsReg)
+	require.NoError(t, err)
+	assert.NotEqual(t, authn.Anonymous, tlsAuth)
+
+	creds := RegistryCredentials{
+		Authority: "registry.internal.example.com:5000",
+		Username:  "alice",
+		Password:  "secret",
+	}
+	assert.Equal(t, creds, sanitizeCredentialsForTransport("registry.internal.example.com:5000/ns/img:v1", creds))
+
+	// Docker Hub aliases match, while unrelated authorities are dropped without probing.
+	hubCreds := RegistryCredentials{
+		Authority: "docker.io",
+		Username:  "alice",
+		Password:  "secret",
+	}
+	assert.Equal(t, hubCreds, sanitizeCredentialsForTransport("python:3.11-slim", hubCreds))
+	assert.Equal(t, RegistryCredentials{}, sanitizeCredentialsForTransport("python:3.11-slim", RegistryCredentials{
+		Authority: "10.0.0.5:5000",
+		Username:  "alice",
+		Password:  "secret",
+	}))
+}
+
+func TestRemovePackagesByOverlap(t *testing.T) {
+	osPkg := syftpkg.Package{
+		Name:    "python3.9",
+		Version: "3.9.2-1",
+		Type:    syftpkg.DebPkg,
+	}
+	osPkg.SetID()
+
+	matchingBin := syftpkg.Package{
+		Name:    "python",
+		Version: "3.9.2",
+		Type:    syftpkg.BinaryPkg,
+	}
+	matchingBin.SetID()
+
+	mismatchedBin := syftpkg.Package{
+		Name:    "python-custom",
+		Version: "3.11.0",
+		Type:    syftpkg.BinaryPkg,
+	}
+	mismatchedBin.SetID()
+
+	independentBin := syftpkg.Package{
+		Name:    "jq",
+		Version: "1.6",
+		Type:    syftpkg.BinaryPkg,
+	}
+	independentBin.SetID()
+
+	catalog := syftpkg.NewCollection(osPkg, matchingBin, mismatchedBin, independentBin)
+	relationships := []artifact.Relationship{
+		{From: osPkg, To: matchingBin, Type: artifact.OwnershipByFileOverlapRelationship},
+		{From: osPkg, To: mismatchedBin, Type: artifact.OwnershipByFileOverlapRelationship},
+	}
+	dst := &distro.Distro{Type: distro.Debian}
+
+	filtered := removePackagesByOverlap(catalog, relationships, dst)
+	assert.NotNil(t, filtered.Package(osPkg.ID()))
+	assert.Nil(t, filtered.Package(matchingBin.ID()), "overlapping binary with matching version prefix must be dropped")
+	assert.NotNil(t, filtered.Package(mismatchedBin.ID()), "overlapping binary with non-matching version must be retained")
+	assert.NotNil(t, filtered.Package(independentBin.ID()), "non-overlapping binary must be retained")
 }
