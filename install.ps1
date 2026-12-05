@@ -282,10 +282,19 @@ if ($normalizedBaseDir -notin $pathList) {
     }
 
     if ($addToPath) {
-        $newPath = if ([string]::IsNullOrEmpty($currentPath)) {
-            $BASE_DIR
+        # A REG_EXPAND_SZ value has no way to escape '%', so a profile directory
+        # such as C:\Users\Ada%OS% would be expanded into a different directory.
+        # In that case store the reference instead, which Windows expands to the
+        # real profile directory without expanding the result again.
+        $pathEntry = if ($pathKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString -and $BASE_DIR.Contains('%')) {
+            '%USERPROFILE%\.kubescape'
         } else {
-            "$currentPath;$BASE_DIR"
+            $BASE_DIR
+        }
+        $newPath = if ([string]::IsNullOrEmpty($currentPath)) {
+            $pathEntry
+        } else {
+            "$currentPath;$pathEntry"
         }
         $envKey.SetValue('Path', $newPath, $pathKind)
         # Writing the registry value does not notify running programs. Broadcast
