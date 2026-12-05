@@ -15,8 +15,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/kubescape/kubescape/v4/internal/testutils"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -436,6 +438,9 @@ function Invoke-WebRequest {
 			restoreUserEnvValue(t, envKey, name, origSnapshots[name])
 		}
 		_ = envKey.Close()
+		if err := broadcastUserEnvironmentChange(); err != nil {
+			t.Logf("warning: failed to broadcast restored HKCU\\Environment change: %v", err)
+		}
 	})
 
 	inCI := os.Getenv("CI") != "" || os.Getenv("GITHUB_ACTIONS") != ""
@@ -639,9 +644,10 @@ function Invoke-WebRequest {
 						cmd.Env = env
 
 						output, runErr := cmd.CombinedOutput()
+						ctxErr := ctx.Err()
 						cancel()
-						if ctx.Err() != nil {
-							t.Fatalf("run %d timed out: %v\n%s", run, ctx.Err(), output)
+						if errors.Is(ctxErr, context.DeadlineExceeded) {
+							t.Fatalf("run %d timed out: %v\n%s", run, ctxErr, output)
 						}
 						if runErr != nil {
 							t.Fatalf("run %d failed: %v\n%s", run, runErr, output)
@@ -707,4 +713,36 @@ function Invoke-WebRequest {
 			}
 		})
 	}
+}
+
+// broadcastUserEnvironmentChange notifies top-level Windows shells (Explorer)
+// that HKCU\Environment was restored so subsequently opened terminals do not
+// inherit temporary fixture PATH entries left over from the installer run.
+func broadcastUserEnvironmentChange() error {
+	const (
+		hwndBroadcast   = 0xffff
+		wmSettingChange = 0x001a
+		smtoAbortIfHung = 0x0002
+		timeoutMs       = 5000
+	)
+	envUTF16, err := windows.UTF16PtrFromString("Environment")
+	if err != nil {
+		return err
+	}
+	user32 := windows.NewLazySystemDLL("user32.dll")
+	sendMessageTimeout := user32.NewProc("SendMessageTimeoutW")
+	var result uintptr
+	ret, _, callErr := sendMessageTimeout.Call(
+		uintptr(hwndBroadcast),
+		uintptr(wmSettingChange),
+		0,
+		uintptr(unsafe.Pointer(envUTF16)),
+		uintptr(smtoAbortIfHung),
+		uintptr(timeoutMs),
+		uintptr(unsafe.Pointer(&result)),
+	)
+	if ret == 0 {
+		return callErr
+	}
+	return nil
 }
