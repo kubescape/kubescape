@@ -1820,6 +1820,9 @@ func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err 
 	}
 
 	docs, splitErr := splitYAMLDocuments(yamlFile)
+	if objects, streamErr := jsonObjectStream(yamlFile); len(objects) > 1 {
+		docs, splitErr = objects, streamErr
+	}
 
 	var parseErrs []error
 	if splitErr != nil {
@@ -1865,6 +1868,40 @@ func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err 
 	}
 
 	return yamlObjs, errors.Join(parseErrs...)
+}
+
+// jsonObjectStream returns the JSON values of input that starts with "{" and
+// holds several of them one after another, as `jq '.items[]'` prints them.
+// kubectl reads such input as a JSON stream and applies every object, while
+// yaml.Unmarshal reads only the first one and drops the rest without an error.
+// Like kubectl, once more than one object has been read the input is taken to
+// be a JSON stream, and anything after them that isn't a JSON object is an
+// error rather than a reason to read the input as YAML. Before that it returns
+// nil, and the input is read as YAML as before.
+func jsonObjectStream(input []byte) ([][]byte, error) {
+	input = bytes.TrimSpace(bytes.TrimPrefix(input, []byte("\xef\xbb\xbf")))
+	if len(input) == 0 || input[0] != '{' {
+		return nil, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(input))
+	var values [][]byte
+	for {
+		var value json.RawMessage
+		err := decoder.Decode(&value)
+		if errors.Is(err, io.EOF) {
+			return values, nil
+		}
+		if err == nil && value[0] != '{' {
+			err = errors.New("not a JSON object")
+		}
+		if err != nil {
+			if len(values) > 1 {
+				return values, fmt.Errorf("JSON stream, after object %d: %w", len(values), err)
+			}
+			return nil, nil
+		}
+		values = append(values, value)
+	}
 }
 
 // reparseAsYAML11 reads one document the way kubectl does (sigs.k8s.io/yaml,
