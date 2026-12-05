@@ -583,6 +583,19 @@ func Test_validateImagePatchInfo_PaddedTagTrimmed(t *testing.T) {
 	assert.Equal(t, "custom-tag", patchInfo.PatchedImageTag)
 }
 
+func Test_validateImagePatchInfo_InvalidTagCharset(t *testing.T) {
+	patchInfo := &metav1.PatchInfo{
+		Image:           "nginx:1.22",
+		Timeout:         testPatchTimeout,
+		PatchedImageTag: "my tag",
+		OutputMode:      "docker",
+	}
+
+	err := validateImagePatchInfo(patchInfo)
+
+	assert.EqualError(t, err, `tag "my tag" is not a valid image tag`)
+}
+
 func Test_validateImagePatchInfo_OutputModeValidation(t *testing.T) {
 	// Invalid output mode
 	patchInfoInvalid := &metav1.PatchInfo{
@@ -734,6 +747,14 @@ func TestGetPatchCmd_WhitespaceFlags(t *testing.T) {
 		err := cmd.Execute()
 		require.Error(t, err)
 		assert.Equal(t, "--tag cannot be empty or whitespace", err.Error())
+	})
+
+	t.Run("rejects_tag_with_invalid_charset", func(t *testing.T) {
+		cmd := GetPatchCmd(mockKubescape)
+		cmd.SetArgs([]string{"--image", "nginx:1.22", "--tag", "my tag"})
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Equal(t, `--tag "my tag" is not a valid image tag`, err.Error())
 	})
 
 	t.Run("retains_default_when_tag_is_omitted", func(t *testing.T) {
