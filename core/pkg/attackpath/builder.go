@@ -135,7 +135,7 @@ func (b *builder) initEngines() {
 			}
 			b.g.warn("NetworkPolicy evaluation unreliable: every network hop is reported as uncertain")
 		} else {
-			b.npIdx = idx
+			b.npIdx = idx.WithUnsupportedPolicies(b.inp.UnsupportedPolicies).WithCiliumPolicies(b.inp.CiliumPolicies)
 		}
 	}
 
@@ -313,6 +313,9 @@ func (b *builder) networkHop(svc *corev1.Service, ref WorkloadRef, ingressLike b
 			// Controllers were configured but none resolved; we cannot verify
 			// egress, so the hop is uncertain even though ingress is open.
 			return hopUnknown, "ingress controllers configured but could not be resolved; egress cannot be verified"
+		}
+		if exp := b.npIdx.IngressExposure(dst); exp.Uncertainty.Code != "" {
+			return hopUnknown, exp.Reason
 		}
 		return hopAllowed, "no NetworkPolicy isolates the backend for ingress; every source is admitted"
 	}
