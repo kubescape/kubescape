@@ -13,7 +13,9 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
 	"github.com/mark3labs/mcp-go/mcp"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 )
@@ -129,9 +131,14 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 			if err != nil {
 				return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list NetworkPolicy objects: %v", err), map[string]any{"resource_type": "NetworkPolicy"})
 			}
-			namespaceList, err := dynClient.Resource(namespaceGVR).List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list Namespace objects: %v", err), map[string]any{"resource_type": "Namespace"})
+			namespaceList, namespaceListErr := dynClient.Resource(namespaceGVR).List(ctx, metav1.ListOptions{})
+			if namespaceListErr != nil {
+				if !apierrors.IsForbidden(namespaceListErr) {
+					return mcpToolError(classifyScanError(namespaceListErr), fmt.Sprintf("failed to list Namespace objects: %v", namespaceListErr), map[string]any{"resource_type": "Namespace"})
+				}
+				// Leave namespaces uncollected so the matcher can distinguish
+				// unknown custom labels from labels known to be absent.
+				namespaceList = &unstructured.UnstructuredList{}
 			}
 			srcPodObj, err := dynClient.Resource(podGVR).Namespace(srcNS).Get(ctx, srcName, metav1.GetOptions{})
 			if err != nil {
@@ -175,6 +182,9 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 				"verdict": verdict.String(),
 				"egress":  decisionSummary(egress),
 				"ingress": decisionSummary(ingress),
+			}
+			if namespaceListErr != nil {
+				result["collection_warnings"] = []string{fmt.Sprintf("failed to list Namespace objects: %v", namespaceListErr)}
 			}
 			if len(decodeErrs) > 0 {
 				msgs := make([]string, len(decodeErrs))
