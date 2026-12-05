@@ -8,12 +8,10 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,6 +20,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/fleet"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -204,19 +203,6 @@ var (
 	ErrFleetFileNotRegular = errors.New("fleet child file is not a regular file")
 )
 
-func getMaxFleetChildFileSize() int64 {
-	if v, ok := os.LookupEnv(cautils.MaxFileSizeEnvVar); ok {
-		trimmed := strings.TrimSpace(v)
-		if trimmed != "" {
-			if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil && parsed > 0 && parsed != math.MaxInt64 {
-				return parsed
-			}
-			logger.L().Warning("invalid KUBESCAPE_MAX_FILE_SIZE, using default", helpers.String("value", v), helpers.Int("default", int(cautils.DefaultMaxFileSize)))
-		}
-	}
-	return cautils.DefaultMaxFileSize
-}
-
 func openFleetChildFile(path string) (*os.File, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, os.ErrNotExist
@@ -320,7 +306,7 @@ func readFleetChildLogTail(path string) (tail string, startsMidLine bool, err er
 	if err != nil {
 		return "", false, err
 	}
-	limit := getMaxFleetChildFileSize()
+	limit := filesizelimit.GetMaxFileSize()
 	length := min(info.Size(), limit)
 	start := info.Size() - length
 	if start > 0 {
