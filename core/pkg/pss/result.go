@@ -41,6 +41,32 @@ type NamespaceResult struct {
 	// DecodeWarnings contains human-readable messages for workloads that
 	// could not be evaluated (PodSpec extraction or decode errors).
 	DecodeWarnings []string
+
+	AllNamespaces bool
+
+	Namespaces []NamespaceSummary
+}
+
+type NamespaceSummary struct {
+	Namespace            string
+	TotalWorkloads       int
+	PassingWorkloads     int
+	FailingWorkloads     int
+	UnevaluatedWorkloads int
+	EffectiveLevel       Level
+	EnforceLevel         *Level
+}
+
+func (ns *NamespaceSummary) ReadyForTarget() bool {
+	return ns.TotalWorkloads > 0 && ns.FailingWorkloads == 0 && ns.UnevaluatedWorkloads == 0
+}
+
+func (nr *NamespaceResult) ApplyEnforceLevels(levels map[string]Level) {
+	for i := range nr.Namespaces {
+		if level, ok := levels[nr.Namespaces[i].Namespace]; ok {
+			nr.Namespaces[i].EnforceLevel = &level
+		}
+	}
 }
 
 // FailingResults returns only the WorkloadResults that have violations.
@@ -93,6 +119,7 @@ func AggregateLocal(namespace string, workloads []LocalWorkload, targetLevel Lev
 		CurrentEffectiveLevel: Restricted,
 		Results:               make([]WorkloadResult, 0, len(workloads)),
 	}
+	summaries := make(map[string]*NamespaceSummary)
 
 	for _, item := range workloads {
 		kind := item.GetKind()
@@ -102,6 +129,12 @@ func AggregateLocal(namespace string, workloads []LocalWorkload, targetLevel Lev
 		if workloadNamespace == "" {
 			workloadNamespace = namespace
 		}
+		summary, ok := summaries[workloadNamespace]
+		if !ok {
+			summary = &NamespaceSummary{Namespace: workloadNamespace, EffectiveLevel: Restricted}
+			summaries[workloadNamespace] = summary
+		}
+		summary.TotalWorkloads++
 		res, err := WorkloadResultFromUnstructured(kind, name, workloadNamespace, item.Object, targetLevel)
 		if err != nil {
 			identity := kind + "/" + name
@@ -110,18 +143,20 @@ func AggregateLocal(namespace string, workloads []LocalWorkload, targetLevel Lev
 			}
 			nr.DecodeWarnings = append(nr.DecodeWarnings, fmt.Sprintf("%s: %v", identity, err))
 			nr.UnevaluatedWorkloads++
+			summary.UnevaluatedWorkloads++
 			continue
 		}
 		res.Source = item.Source
 
-		if res.PassesAt < nr.CurrentEffectiveLevel {
-			nr.CurrentEffectiveLevel = res.PassesAt
-		}
+		nr.CurrentEffectiveLevel = min(nr.CurrentEffectiveLevel, res.PassesAt)
+		summary.EffectiveLevel = min(summary.EffectiveLevel, res.PassesAt)
 
 		if len(res.Violations) > 0 {
 			nr.FailingWorkloads++
+			summary.FailingWorkloads++
 		} else {
 			nr.PassingWorkloads++
+			summary.PassingWorkloads++
 		}
 
 		nr.Results = append(nr.Results, res)
@@ -136,6 +171,14 @@ func AggregateLocal(namespace string, workloads []LocalWorkload, targetLevel Lev
 			return nr.Results[i].Namespace < nr.Results[j].Namespace
 		}
 		return nr.Results[i].Name < nr.Results[j].Name
+	})
+
+	nr.Namespaces = make([]NamespaceSummary, 0, len(summaries))
+	for _, summary := range summaries {
+		nr.Namespaces = append(nr.Namespaces, *summary)
+	}
+	sort.Slice(nr.Namespaces, func(i, j int) bool {
+		return nr.Namespaces[i].Namespace < nr.Namespaces[j].Namespace
 	})
 
 	return nr
