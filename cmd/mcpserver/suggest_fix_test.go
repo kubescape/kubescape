@@ -44,8 +44,10 @@ func TestSuggestFix_Registered(t *testing.T) {
 			assert.Contains(t, tool.InputSchema.Properties, "report_path")
 			assert.Contains(t, tool.InputSchema.Properties, "base_path")
 			assert.Contains(t, tool.InputSchema.Properties, "control_ids")
-			// control_ids must NOT be required for suggest_fix
+			assert.Contains(t, tool.InputSchema.Properties, "skip_control_ids")
+			// control_ids and skip_control_ids must NOT be required for suggest_fix
 			assert.NotContains(t, tool.InputSchema.Required, "control_ids")
+			assert.NotContains(t, tool.InputSchema.Required, "skip_control_ids")
 			break
 		}
 	}
@@ -286,4 +288,62 @@ func TestSuggestFix_RealDefaultScan(t *testing.T) {
 	content, err := os.ReadFile(manifestPath)
 	require.NoError(t, err)
 	assert.Equal(t, privilegedPodManifest, string(content), "suggest_fix must never modify file on disk")
+}
+
+func TestSuggestFix_SkipControlIDs(t *testing.T) {
+	tmpDir := t.TempDir()
+	manifestName := "deployment.yaml"
+	manifestPath := filepath.Join(tmpDir, manifestName)
+	originalYAML := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.14.2
+`
+	require.NoError(t, os.WriteFile(manifestPath, []byte(originalYAML), 0600))
+
+	resObj := remediationResource(tmpDir, manifestName, "Deployment", "nginx", 0)
+	ruleSkip := remediationFailedRuleWithFix("spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem", "true")
+	ctrlSkip := remediationFailedControl("C-0013", "readOnlyRootFilesystem", ruleSkip)
+	ruleKeep := remediationFailedRuleWithFix("spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation", "false")
+	ctrlKeep := remediationFailedControl("C-0017", "allowPrivilegeEscalation", ruleKeep)
+	report := remediationReport(tmpDir, resObj, ctrlSkip, ctrlKeep)
+
+	reportBytes, err := json.Marshal(report)
+	require.NoError(t, err)
+	reportPath := filepath.Join(tmpDir, "report.json")
+	require.NoError(t, os.WriteFile(reportPath, reportBytes, 0600))
+
+	ksServer := &KubescapeMcpserver{s: server.NewMCPServer("kubescape-test", "test"), workspaceDir: tmpDir}
+	registerTools(ksServer)
+
+	res, err := ksServer.CallTool(context.Background(), "suggest_fix", map[string]any{
+		"report_path":      "report.json",
+		"base_path":        tmpDir,
+		"skip_control_ids": "c-13",
+	})
+	require.NoError(t, err)
+	require.False(t, res.IsError)
+
+	var resp suggestFixResponse
+	require.NoError(t, json.Unmarshal([]byte(res.Content[0].(mcp.TextContent).Text), &resp))
+	assert.Equal(t, 1, resp.FilesChanged)
+	assert.Contains(t, resp.Diff, "allowPrivilegeEscalation: false")
+	assert.NotContains(t, resp.Diff, "readOnlyRootFilesystem")
+
+	// Reject invalid skip_control_ids input cleanly.
+	errRes, err := ksServer.CallTool(context.Background(), "suggest_fix", map[string]any{
+		"report_path":      "report.json",
+		"base_path":        tmpDir,
+		"skip_control_ids": " , ",
+	})
+	require.NoError(t, err)
+	assert.True(t, errRes.IsError)
+	assert.Contains(t, errRes.Content[0].(mcp.TextContent).Text, "skip_control_ids")
 }
