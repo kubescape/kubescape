@@ -435,3 +435,42 @@ spec:
 		})
 	}
 }
+
+// JSON objects written one after another, as `jq '.items[]'` prints them, are
+// one workload each for the scanner. Each finding must point into its own object.
+func TestResolveLocationInAJSONStream(t *testing.T) {
+	pod := func(name, image string) string {
+		return `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"` + name + `"},"spec":{"containers":[{"name":"c","image":"` + image + `"}]}}`
+	}
+	pretty := func(name, image string) string {
+		return strings.ReplaceAll(pod(name, image), ",", ",\n  ")
+	}
+	tests := map[string]string{
+		"one object per line":         pod("a", "a-image") + "\n" + pod("b", "b-image") + "\n",
+		"pretty printed objects":      pretty("a", "a-image") + "\n" + pretty("b", "b-image") + "\n",
+		"objects on the same line":    pod("ä", "a-image") + " " + pod("b", "b-image") + "\n",
+		"CRLF line breaks":            strings.ReplaceAll(pretty("a", "a-image")+"\n"+pretty("b", "b-image")+"\n", "\n", "\r\n"),
+		"leading blank lines and BOM": "\xef\xbb\xbf\n\n" + pod("a", "a-image") + "\n" + pod("b", "b-image") + "\n",
+	}
+	for name, content := range tests {
+		t.Run(name, func(t *testing.T) {
+			resolver := newWorkloadResolverFor(t, content)
+			lines := strings.Split(strings.ReplaceAll(strings.TrimPrefix(content, "\xef\xbb\xbf"), "\r\n", "\n"), "\n")
+			for workload, image := range []string{"a-image", "b-image"} {
+				location, err := resolver.ResolveLocation("spec.containers[0].image", workload)
+				require.NoError(t, err)
+				require.Positive(t, location.Line)
+				require.Positive(t, location.Column)
+				line := []rune(lines[location.Line-1])
+				require.LessOrEqual(t, location.Column, len(line), "line %d", location.Line)
+				assert.True(t, strings.HasPrefix(string(line[location.Column-1:]), `"`+image+`"`),
+					"workload %d resolves to line %d column %d: %q", workload, location.Line, location.Column, string(line))
+			}
+
+			// A fix checks it edits the right object by its kind and name.
+			index, ok := resolver.FindDocumentIndex("Pod", "b", "")
+			require.True(t, ok)
+			assert.Equal(t, 1, index)
+		})
+	}
+}

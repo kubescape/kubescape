@@ -15,6 +15,7 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
 )
 
@@ -150,25 +151,28 @@ func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationReso
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrManifestTooLarge, yamlPath, limit)
 	}
 
-	yamlNodes := make([]*yqlib.CandidateNode, 0)
-
 	// Leading-content preprocessing swallows leading "---" markers, which would
 	// renumber the documents relative to the raw file.
 	prefs := yqlib.ConfiguredYamlPreferences
 	prefs.LeadingContentPreProcessing = false
-	yamlDecoder := yqlib.NewYamlDecoder(prefs)
-	if err = yamlDecoder.Init(bytes.NewReader(data)); err != nil {
-		return nil, err
-	}
-	for {
-		yamlNode, err := yamlDecoder.Decode()
-		if errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			return nil, err
+
+	var yamlNodes []*yqlib.CandidateNode
+	// The scanner reads JSON objects written one after another as one document
+	// each. As a whole they aren't YAML, so each is decoded on its own and its
+	// positions are moved to where it is in the file.
+	if objects, _ := jsonstream.Objects(data); len(objects) > 1 {
+		for _, object := range objects {
+			nodes, err := decodeYAMLDocuments(prefs, object.Data)
+			if err != nil {
+				return nil, err
+			}
+			for _, node := range nodes {
+				moveNode(node, object.Line-1, object.Column-1)
+			}
+			yamlNodes = append(yamlNodes, nodes...)
 		}
-		yamlNode.EvaluateTogether = true
-		yamlNodes = append(yamlNodes, yamlNode)
+	} else if yamlNodes, err = decodeYAMLDocuments(prefs, data); err != nil {
+		return nil, err
 	}
 
 	evaluator := yqlib.NewAllAtOnceEvaluator()
@@ -183,6 +187,39 @@ func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationReso
 		opt(resolver, data)
 	}
 	return resolver, nil
+}
+
+func decodeYAMLDocuments(prefs yqlib.YamlPreferences, data []byte) ([]*yqlib.CandidateNode, error) {
+	yamlDecoder := yqlib.NewYamlDecoder(prefs)
+	if err := yamlDecoder.Init(bytes.NewReader(data)); err != nil {
+		return nil, err
+	}
+	yamlNodes := make([]*yqlib.CandidateNode, 0)
+	for {
+		yamlNode, err := yamlDecoder.Decode()
+		if errors.Is(err, io.EOF) {
+			return yamlNodes, nil
+		} else if err != nil {
+			return nil, err
+		}
+		yamlNode.EvaluateTogether = true
+		yamlNodes = append(yamlNodes, yamlNode)
+	}
+}
+
+// moveNode moves the positions of a node decoded from an object on its own to
+// where the object starts in the file: lines down by lines, and what is on the
+// object's first line right by columns.
+func moveNode(node *yqlib.CandidateNode, lines, columns int) {
+	if node.Line == 1 {
+		node.Column += columns
+	}
+	if node.Line > 0 {
+		node.Line += lines
+	}
+	for _, child := range node.Content {
+		moveNode(child, lines, columns)
+	}
 }
 
 // ResolveLocation returns where in the manifest the given path points.
