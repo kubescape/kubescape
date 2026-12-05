@@ -675,3 +675,251 @@ func TestScanWithRegistryMappingStopsAfterBetweenAttemptCancellation(t *testing.
 	assert.Equal(t, 1, mockSvc.scanCalls,
 		"expected exactly one scan call; second credential must not be attempted after cancellation")
 }
+
+// stereoscopeAuthImageScanService simulates registry pulls while enforcing
+// stereoscope's real RegistryOptions.Authenticator host-matching contract.
+type stereoscopeAuthImageScanService struct {
+	mu             sync.Mutex
+	attempts       []string
+	resolutionErr  map[string]error
+	acceptedUserBy map[string]string
+	allowAnonymous map[string]bool
+	onScan         func(image string)
+}
+
+func (s *stereoscopeAuthImageScanService) Scan(_ context.Context, image string, creds imagescan.RegistryCredentials, _, _ []string) (*cautils.ImageScanData, error) {
+	if s.onScan != nil {
+		s.onScan(image)
+	}
+
+	host, ok := imageRegistryHost(image)
+	if !ok {
+		return nil, fmt.Errorf("invalid image reference %q", image)
+	}
+
+	opts := stereoscopeimage.RegistryOptions{
+		Credentials: []stereoscopeimage.RegistryCredentials{{
+			Authority: creds.Authority,
+			Username:  creds.Username,
+			Password:  creds.Password,
+			Token:     creds.Token,
+		}},
+	}
+	authn := opts.Authenticator(host)
+	authIdentity := "anonymous"
+	if authn != nil {
+		cfg, err := authn.Authorization()
+		if err == nil && cfg != nil {
+			switch {
+			case cfg.RegistryToken != "":
+				authIdentity = "token:" + cfg.RegistryToken
+			case cfg.Username != "":
+				authIdentity = cfg.Username
+			}
+		}
+	}
+
+	s.mu.Lock()
+	s.attempts = append(s.attempts, fmt.Sprintf("%s[%s](rawAuth=%s)", image, authIdentity, creds.Authority))
+	resErr := s.resolutionErr[image]
+	wantIdentity := s.acceptedUserBy[host]
+	anonAllowed := s.allowAnonymous[host]
+	s.mu.Unlock()
+
+	if resErr != nil {
+		return nil, resErr
+	}
+	if anonAllowed && authIdentity == "anonymous" {
+		return &cautils.ImageScanData{Image: image}, nil
+	}
+	if wantIdentity != "" && authIdentity == wantIdentity {
+		return &cautils.ImageScanData{Image: image}, nil
+	}
+	return nil, errors.New("UNAUTHORIZED: authentication required")
+}
+
+func TestScanWithRegistryMappingCredentialSelectionAndAuthority(t *testing.T) {
+	const (
+		origHost   = "internal.registry.svc:5000"
+		mirrorHost = "mirror.example.com"
+		origImage  = origHost + "/team/app:v1"
+		mirrorImg  = mirrorHost + "/team/app:v1"
+	)
+	mapping := map[string]string{origHost: mirrorHost}
+	origCred := imagescan.RegistryCredentials{Authority: origHost, Username: "orig-user", Password: containerTypesPlaceholderPassword}
+	mirrorCred := imagescan.RegistryCredentials{Authority: mirrorHost, Username: "mirror-user", Password: containerTypesPlaceholderPassword}
+	staleMirrorCred := imagescan.RegistryCredentials{Authority: mirrorHost, Username: "stale-user", Password: containerTypesPlaceholderPassword}
+	unscopedCred := imagescan.RegistryCredentials{Username: "unscoped-user", Password: containerTypesPlaceholderPassword}
+	dnsErr := &net.DNSError{Err: "no such host", Name: "internal.registry.svc"}
+
+	t.Run("unreachable original dials once then uses mapped host credentials", func(t *testing.T) {
+		svc := &stereoscopeAuthImageScanService{
+			resolutionErr:  map[string]error{origImage: dnsErr},
+			acceptedUserBy: map[string]string{mirrorHost: "mirror-user"},
+		}
+
+		res, err := scanWithRegistryMapping(context.Background(), svc, origImage,
+			[]imagescan.RegistryCredentials{origCred, mirrorCred}, mapping, nil, nil, "")
+
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, mirrorImg, res.Image)
+		assert.Equal(t, []string{
+			origImage + "[orig-user](rawAuth=" + origHost + ")",
+			mirrorImg + "[mirror-user](rawAuth=" + mirrorHost + ")",
+		}, svc.attempts)
+	})
+
+	t.Run("only original credentials exist: falls back anonymously without leaking orig credentials", func(t *testing.T) {
+		svc := &stereoscopeAuthImageScanService{
+			resolutionErr:  map[string]error{origImage: dnsErr},
+			allowAnonymous: map[string]bool{mirrorHost: true},
+		}
+
+		res, err := scanWithRegistryMapping(context.Background(), svc, origImage,
+			[]imagescan.RegistryCredentials{origCred}, mapping, nil, nil, "")
+
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, mirrorImg, res.Image)
+		assert.Equal(t, []string{
+			origImage + "[orig-user](rawAuth=" + origHost + ")",
+			mirrorImg + "[anonymous](rawAuth=)",
+		}, svc.attempts)
+	})
+
+	t.Run("private mirror rejects when only original-host credentials exist", func(t *testing.T) {
+		svc := &stereoscopeAuthImageScanService{
+			resolutionErr:  map[string]error{origImage: dnsErr},
+			acceptedUserBy: map[string]string{mirrorHost: "mirror-user"},
+		}
+
+		res, err := scanWithRegistryMapping(context.Background(), svc, origImage,
+			[]imagescan.RegistryCredentials{origCred}, mapping, nil, nil, "")
+
+		require.Error(t, err)
+		assert.Nil(t, res)
+		assert.ErrorIs(t, err, dnsErr)
+		assert.Contains(t, err.Error(), "UNAUTHORIZED")
+		assert.Equal(t, []string{
+			origImage + "[orig-user](rawAuth=" + origHost + ")",
+			mirrorImg + "[anonymous](rawAuth=)",
+		}, svc.attempts)
+	})
+
+	t.Run("reachable private original skips mirror creds and succeeds on first try", func(t *testing.T) {
+		svc := &stereoscopeAuthImageScanService{
+			acceptedUserBy: map[string]string{origHost: "orig-user"},
+		}
+
+		res, err := scanWithRegistryMapping(context.Background(), svc, origImage,
+			[]imagescan.RegistryCredentials{mirrorCred, origCred}, mapping, nil, nil, "")
+
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, origImage, res.Image)
+		assert.Equal(t, []string{
+			origImage + "[orig-user](rawAuth=" + origHost + ")",
+		}, svc.attempts)
+	})
+
+	t.Run("multiple mirror credentials retry only against mirror after single original resolution error", func(t *testing.T) {
+		svc := &stereoscopeAuthImageScanService{
+			resolutionErr:  map[string]error{origImage: dnsErr},
+			acceptedUserBy: map[string]string{mirrorHost: "mirror-user"},
+		}
+
+		res, err := scanWithRegistryMapping(context.Background(), svc, origImage,
+			[]imagescan.RegistryCredentials{origCred, staleMirrorCred, mirrorCred}, mapping, nil, nil, "")
+
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, mirrorImg, res.Image)
+		assert.Equal(t, []string{
+			origImage + "[orig-user](rawAuth=" + origHost + ")",
+			mirrorImg + "[stale-user](rawAuth=" + mirrorHost + ")",
+			mirrorImg + "[mirror-user](rawAuth=" + mirrorHost + ")",
+		}, svc.attempts)
+	})
+
+	t.Run("host-scoped mirror credentials precede unscoped fallback", func(t *testing.T) {
+		svc := &stereoscopeAuthImageScanService{
+			resolutionErr:  map[string]error{origImage: dnsErr},
+			acceptedUserBy: map[string]string{mirrorHost: "unscoped-user"},
+		}
+
+		res, err := scanWithRegistryMapping(context.Background(), svc, origImage,
+			[]imagescan.RegistryCredentials{unscopedCred, mirrorCred}, mapping, nil, nil, "")
+
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, []string{
+			origImage + "[unscoped-user](rawAuth=)",
+			mirrorImg + "[mirror-user](rawAuth=" + mirrorHost + ")",
+			mirrorImg + "[unscoped-user](rawAuth=)",
+		}, svc.attempts)
+	})
+
+	t.Run("cancels cleanly between resolution error and mirror retry", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		svc := &stereoscopeAuthImageScanService{
+			resolutionErr:  map[string]error{origImage: dnsErr},
+			acceptedUserBy: map[string]string{mirrorHost: "mirror-user"},
+			onScan: func(image string) {
+				if image == origImage {
+					cancel()
+				}
+			},
+		}
+
+		res, err := scanWithRegistryMapping(ctx, svc, origImage,
+			[]imagescan.RegistryCredentials{origCred, mirrorCred}, mapping, nil, nil, "")
+
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, res)
+		assert.Len(t, svc.attempts, 1)
+	})
+
+	t.Run("cancels cleanly between mapped mirror credential retries", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		svc := &stereoscopeAuthImageScanService{
+			resolutionErr:  map[string]error{origImage: dnsErr},
+			acceptedUserBy: map[string]string{mirrorHost: "mirror-user"},
+			onScan: func(image string) {
+				if image == mirrorImg {
+					cancel()
+				}
+			},
+		}
+
+		res, err := scanWithRegistryMapping(ctx, svc, origImage,
+			[]imagescan.RegistryCredentials{origCred, staleMirrorCred, mirrorCred}, mapping, nil, nil, "")
+
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, res)
+		assert.Equal(t, []string{
+			origImage + "[orig-user](rawAuth=" + origHost + ")",
+			mirrorImg + "[stale-user](rawAuth=" + mirrorHost + ")",
+		}, svc.attempts)
+	})
+
+	t.Run("Docker Hub authority aliases match mapped docker.io targets", func(t *testing.T) {
+		svc := &stereoscopeAuthImageScanService{
+			resolutionErr:  map[string]error{origImage: dnsErr},
+			acceptedUserBy: map[string]string{"docker.io": "token:" + containerTypesPlaceholderToken},
+		}
+		hubCred := imagescan.RegistryCredentials{Authority: "index.docker.io", Token: containerTypesPlaceholderToken}
+
+		res, err := scanWithRegistryMapping(context.Background(), svc, origImage,
+			[]imagescan.RegistryCredentials{origCred, hubCred},
+			map[string]string{origHost: "docker.io"}, nil, nil, "")
+
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, "docker.io/team/app:v1", res.Image)
+	})
+}
