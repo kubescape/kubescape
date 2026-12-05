@@ -583,6 +583,84 @@ func Test_validateImagePatchInfo_PaddedTagTrimmed(t *testing.T) {
 	assert.Equal(t, "custom-tag", patchInfo.PatchedImageTag)
 }
 
+func Test_validateImagePatchInfo_GeneratedTagLengthBoundary(t *testing.T) {
+	t.Run("accepts_120_char_source_tag_yielding_128_char_default_tag", func(t *testing.T) {
+		sourceTag := strings.Repeat("0", 120)
+		patchInfo := &metav1.PatchInfo{
+			Image:      "nginx:" + sourceTag,
+			Timeout:    testPatchTimeout,
+			OutputMode: "docker",
+		}
+
+		err := validateImagePatchInfo(patchInfo)
+
+		require.NoError(t, err)
+		assert.Equal(t, sourceTag, patchInfo.ImageTag)
+		assert.Equal(t, sourceTag+"-patched", patchInfo.PatchedImageTag)
+		assert.Len(t, patchInfo.PatchedImageTag, 128)
+	})
+
+	t.Run("rejects_121_char_source_tag_yielding_129_char_default_tag", func(t *testing.T) {
+		sourceTag := strings.Repeat("0", 121)
+		patchInfo := &metav1.PatchInfo{
+			Image:      "nginx:" + sourceTag,
+			Timeout:    testPatchTimeout,
+			OutputMode: "docker",
+		}
+
+		err := validateImagePatchInfo(patchInfo)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "generated output tag")
+		assert.Contains(t, err.Error(), "--tag")
+	})
+
+	t.Run("accepts_121_char_source_tag_with_valid_explicit_tag", func(t *testing.T) {
+		sourceTag := strings.Repeat("0", 121)
+		patchInfo := &metav1.PatchInfo{
+			Image:           "nginx:" + sourceTag,
+			PatchedImageTag: "short-patched",
+			Timeout:         testPatchTimeout,
+			OutputMode:      "docker",
+		}
+
+		err := validateImagePatchInfo(patchInfo)
+
+		require.NoError(t, err)
+		assert.Equal(t, sourceTag, patchInfo.ImageTag)
+		assert.Equal(t, "short-patched", patchInfo.PatchedImageTag)
+	})
+
+	t.Run("cmd_fails_before_scanning_when_generated_tag_exceeds_limit", func(t *testing.T) {
+		called := false
+		ks := &recordingPatchKubescape{onPatch: func() { called = true }}
+		cmd := GetPatchCmd(ks)
+		var buf strings.Builder
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetArgs([]string{"--image", "nginx:" + strings.Repeat("0", 121)})
+
+		err := cmd.Execute()
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "generated output tag")
+		assert.Contains(t, err.Error(), "--tag")
+		assert.False(t, called, "ks.Patch must not be called when the generated output tag is invalid")
+	})
+}
+
+type recordingPatchKubescape struct {
+	mocks.MockIKubescape
+	onPatch func()
+}
+
+func (r *recordingPatchKubescape) Patch(_ *metav1.PatchInfo, _ *cautils.ScanInfo) (bool, error) {
+	if r.onPatch != nil {
+		r.onPatch()
+	}
+	return false, nil
+}
+
 func Test_validateImagePatchInfo_OutputModeValidation(t *testing.T) {
 	// Invalid output mode
 	patchInfoInvalid := &metav1.PatchInfo{
