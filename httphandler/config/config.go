@@ -28,7 +28,9 @@ type Config struct {
 	ContinuousPostureScan bool   `mapstructure:"continuousPostureScan"`
 }
 
-func joinPreserveSymlinks(dir, name string) string {
+// JoinPreserveSymlinks appends name to dir without cleaning the result, so
+// symlinked mount paths are kept as given. It returns "" for an empty dir.
+func JoinPreserveSymlinks(dir, name string) string {
 	if strings.TrimSpace(dir) == "" {
 		return ""
 	}
@@ -74,7 +76,9 @@ func openRegularFile(path string, notRegularErr error) (*os.File, os.FileInfo, e
 	return file, info, nil
 }
 
-func readBoundedRegularFile(path string, limit int64, notRegularErr, tooLargeErr error) ([]byte, error) {
+// ReadBoundedRegularFile reads path, rejecting anything but a regular file with
+// notRegularErr and any file larger than limit bytes with tooLargeErr.
+func ReadBoundedRegularFile(path string, limit int64, notRegularErr, tooLargeErr error) ([]byte, error) {
 	f, info, err := openRegularFile(path, notRegularErr)
 	if err != nil {
 		return nil, err
@@ -99,8 +103,8 @@ func readBoundedRegularFile(path string, limit int64, notRegularErr, tooLargeErr
 
 // LoadConfig reads configuration from file or environment variables.
 func LoadConfig(path string) (Config, error) {
-	configPath := joinPreserveSymlinks(path, clusterDataFileName)
-	data, err := readBoundedRegularFile(configPath, filesizelimit.GetMaxFileSize(), ErrConfigNotRegular, ErrConfigTooLarge)
+	configPath := JoinPreserveSymlinks(path, clusterDataFileName)
+	data, err := ReadBoundedRegularFile(configPath, filesizelimit.GetMaxFileSize(), ErrConfigNotRegular, ErrConfigTooLarge)
 	if err != nil {
 		return Config{}, err
 	}
