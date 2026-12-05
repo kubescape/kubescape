@@ -164,6 +164,7 @@ func TestHarborAdaptor_Login_SecurityGuards(t *testing.T) {
 		})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "does not match registry host")
+		assert.NotContains(t, err.Error(), "other-harbor.example.com")
 		assert.Zero(t, hits)
 	})
 
