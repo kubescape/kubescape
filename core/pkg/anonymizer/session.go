@@ -15,6 +15,7 @@ import (
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/objectsenvelopes/hostsensor"
@@ -453,6 +454,13 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 			}
 
 			if err := transformResourceMetadata(resource, transformer); err != nil {
+				transformErr = err
+				return false
+			}
+
+			// Node names, hostnames and addresses name the infrastructure the
+			// resource runs on or talks to.
+			if err := reportcrypto.RewriteNetworkIdentifiers(resource, transformer.Transform); err != nil {
 				transformErr = err
 				return false
 			}
@@ -1290,6 +1298,9 @@ func transformRegoRelatedObjects(
 			return nil, err
 		}
 		if err := transformResourceObjectSourcePath(obj, transformer); err != nil {
+			return nil, err
+		}
+		if err := reportcrypto.RewriteNetworkIdentifiers(obj, transformer.Transform); err != nil {
 			return nil, err
 		}
 		if err := transformRBACBindingReferences(obj, transformer); err != nil {
