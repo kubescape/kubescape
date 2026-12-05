@@ -5,12 +5,14 @@ import (
 	"testing"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	fakeclientset "k8s.io/client-go/kubernetes/fake"
 )
 
 var podGVR = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
@@ -86,9 +88,7 @@ func TestPullSingleResource_OwnerlessPods(t *testing.T) {
 	want := []string{}
 	for _, tc := range ownerlessPodCases {
 		objects = append(objects, tc.pod.DeepCopy())
-		if !tc.skipped {
-			want = append(want, tc.pod.GetName())
-		}
+		want = append(want, tc.pod.GetName())
 	}
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podGVR: "PodList"}, objects...)
 	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}}
@@ -120,4 +120,64 @@ func TestFindScanObjectResource_OwnerlessPods(t *testing.T) {
 			assert.Equal(t, tc.pod.GetName(), workload.GetName())
 		})
 	}
+}
+
+func TestPullResourcesDuringDeploymentRollout(t *testing.T) {
+	deploy := servedResource("apps/v1", "Deployment", "default", "web", "web-uid")
+	template := map[string]any{
+		"metadata": map[string]any{"labels": map[string]any{"app": "web"}},
+		"spec":     map[string]any{"containers": []any{map[string]any{"name": "app", "image": "nginx"}}},
+	}
+	deploy.Object["spec"] = map[string]any{"template": template}
+	newRS := servedResource("apps/v1", "ReplicaSet", "default", "new", "new-uid")
+	newRS.Object["spec"] = runtime.DeepCopyJSONValue(deploy.Object["spec"])
+	newRS.Object["metadata"].(map[string]any)["ownerReferences"] = []any{ownerRef("apps/v1", "Deployment", "web", true)}
+	require.NoError(t, unstructured.SetNestedField(newRS.Object, "new-hash", "spec", "template", "metadata", "labels", "pod-template-hash"))
+	oldRS := newRS.DeepCopy()
+	oldRS.SetName("old")
+	oldRS.SetUID("old-uid")
+	require.NoError(t, unstructured.SetNestedField(oldRS.Object, "old-hash", "spec", "template", "metadata", "labels", "pod-template-hash"))
+	oldSpec := testPod("old", nil).Object["spec"].(map[string]any)
+	require.NoError(t, unstructured.SetNestedMap(oldRS.Object, oldSpec, "spec", "template", "spec"))
+	oldPod := testPod("old-pod", map[string]any{"app": "web", "pod-template-hash": "old-hash"}, ownerRef("apps/v1", "ReplicaSet", "old", true))
+	oldPod.Object["spec"] = oldSpec
+	mutated := oldPod.DeepCopy()
+	mutated.SetName("mutated")
+	mutated.Object["spec"] = map[string]any{"hostPID": true, "containers": oldSpec["containers"]}
+
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), deploy, newRS, oldRS, oldPod, mutated)
+	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client, KubernetesClient: fakeclientset.NewClientset()}}
+	query := QueryableResources{}
+	for _, gvr := range []schema.GroupVersionResource{
+		podGVR, {Group: "apps", Version: "v1", Resource: "deployments"}, {Group: "apps", Version: "v1", Resource: "replicasets"},
+	} {
+		key := k8sinterface.GroupVersionResourceToString(&gvr)
+		query[key] = QueryableResource{GroupVersionResourceTriplet: key}
+	}
+	ctx := context.Background()
+	gvrs, all, failures := handler.pullResources(ctx, query, &EmptySelector{}, "")
+	require.Empty(t, failures)
+	var names []string
+	for _, ids := range gvrs {
+		for _, id := range ids {
+			names = append(names, all[id].GetName())
+		}
+	}
+	assert.Len(t, all, 3)
+	assert.ElementsMatch(t, []string{"web", "old", "mutated"}, names)
+
+	scanInfo, session := streamingTestSession(ctx)
+	batches := make(chan *cautils.ResourceBatch, 2) // resident plus default namespace
+	resolver, _ := newDiscoveryResourceResolver(nil)
+	require.NoError(t, handler.collectAndStreamBatches(ctx, query, &EmptySelector{}, session, scanInfo, nil, batches, resolver))
+	close(batches)
+	var streamed []string
+	for batch := range batches {
+		for _, ids := range batch.K8SResources {
+			for _, id := range ids {
+				streamed = append(streamed, batch.AllResources[id].GetName())
+			}
+		}
+	}
+	assert.ElementsMatch(t, names, streamed)
 }
