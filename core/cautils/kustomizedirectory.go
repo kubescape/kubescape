@@ -333,12 +333,18 @@ func collectKustomizeInputOwnership(
 		}
 	}
 
-	// A selected Kustomize build can compose local bases and components that carry
-	// their own helmCharts. Follow only those explicit local graph edges; do not
-	// discover unrelated Kustomizations elsewhere below the scan root.
+	// Follow only explicit references to local builds.
 	references := make([]string, 0, len(kustomization.Resources)+len(kustomization.Components))
 	references = append(references, kustomization.Resources...)
 	references = append(references, kustomization.Components...)
+	// Transformer files are read as plugin configuration, but Kustomize builds
+	// transformer directories to produce that configuration.
+	for _, transformer := range kustomization.Transformers {
+		candidate, ok := localKustomizeReference(filepath.Dir(absKustomizationPath), transformer)
+		if ok && isDir(candidate) {
+			references = append(references, transformer)
+		}
+	}
 	for _, reference := range references {
 		candidate, ok := localKustomizeReference(filepath.Dir(absKustomizationPath), reference)
 		if !ok {
