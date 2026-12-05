@@ -122,8 +122,6 @@ func TestReadFileYAMLKeepsOtherDocumentsAsTheyWere(t *testing.T) {
 		{"one JSON object", streamPod("only") + "\n", []string{"only"}},
 		{"flow mapping that isn't JSON", "{apiVersion: v1, kind: Pod, metadata: {name: only}}\n", []string{"only"}},
 		{"JSON object then a YAML document", streamPod("first") + "\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: second\n", []string{"first", "second"}},
-		// kubectl reads this as YAML too, and drops "third" the same way.
-		{"YAML document then JSON objects", "apiVersion: v1\nkind: Pod\nmetadata:\n  name: first\n---\n" + streamPod("second") + "\n" + streamPod("third") + "\n", []string{"first", "second"}},
 	}
 	for _, tt := range tests {
 		input, want := tt.input, tt.want
@@ -137,4 +135,77 @@ func TestReadFileYAMLKeepsOtherDocumentsAsTheyWere(t *testing.T) {
 			assert.Equal(t, want, names)
 		})
 	}
+}
+
+// One JSON object followed by the start of another is read by kubectl as JSON and
+// then fails on the rest. yaml.Unmarshal stops after the first object instead, so
+// what follows it must be reported rather than dropped.
+func TestReadFileYAMLReportsWhatFollowsTheFirstObject(t *testing.T) {
+	tests := map[string]string{
+		"truncated second object": streamPod("first") + "\n{\n",
+		"second object cut off":   streamPod("first") + "\n{\"apiVersion\":\n",
+		"broken second object":    streamPod("first") + "\n{\"apiVersion\" \"v1\"}\n",
+		"text after the object":   streamPod("first") + "\nnot json\n",
+	}
+	for name, input := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, kubectlErr := kubectlNames(t, input)
+			require.Error(t, kubectlErr, "kubectl's decoder fails on this input")
+
+			names, err := objectNames(t, input)
+			require.Error(t, err, "the rest of the input must not be dropped silently")
+			assert.Contains(t, err.Error(), "document 1")
+			assert.Equal(t, []string{"first"}, names, "the complete object is still scanned")
+
+			// stdin is staged as stdin.yaml and read by the file loader.
+			root := t.TempDir()
+			path := filepath.Join(root, "stdin.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(input), 0o600))
+			loaded, skipped, err := LoadResourcesFromFiles(context.Background(), path, root, nil)
+			require.ErrorIs(t, err, ErrManifestsNotLoaded)
+			require.Len(t, skipped, 1)
+			assert.Equal(t, path, skipped[0].Path)
+			var loadedNames []string
+			for _, object := range loaded[path] {
+				loadedNames = append(loadedNames, object.GetName())
+			}
+			assert.Equal(t, []string{"first"}, loadedNames)
+		})
+	}
+}
+
+// A JSON object may still be followed by comments or by more documents after a
+// "---" line, as in any YAML file.
+func TestReadFileYAMLKeepsCommentsAndDocumentsAfterAJSONObject(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{"comment on its own line", streamPod("only") + "\n# a comment\n", []string{"only"}},
+		{"comment on the same line", streamPod("only") + " # a comment\n", []string{"only"}},
+		{"document end marker", streamPod("only") + "\n...\n", []string{"only"}},
+		{"next document after ---", streamPod("first") + "\n---\n" + streamPod("second") + "\n", []string{"first", "second"}},
+	}
+	for _, tt := range tests {
+		input, want := tt.input, tt.want
+		t.Run(tt.name, func(t *testing.T) {
+			names, err := objectNames(t, input)
+			require.NoError(t, err)
+			assert.Equal(t, want, names)
+		})
+	}
+}
+
+// After a YAML document the input is read as YAML, as kubectl reads it, and a
+// later document holding two JSON objects yields the first. kubectl drops the
+// second without a word; the scan reports it.
+func TestReadFileYAMLReportsJSONObjectsAfterAYAMLDocument(t *testing.T) {
+	input := "apiVersion: v1\nkind: Pod\nmetadata:\n  name: first\n---\n" + streamPod("second") + "\n" + streamPod("third") + "\n"
+
+	names, err := objectNames(t, input)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "document 2")
+	assert.Equal(t, []string{"first", "second"}, names)
 }
