@@ -114,7 +114,7 @@ this namespace?" — without touching the cluster's admission configuration.`,
 		},
 	}
 
-	pssCmd.Flags().StringVarP(&flags.namespace, "namespace", "n", "", "Namespace to evaluate (cluster mode; required when no paths are given)")
+	pssCmd.Flags().StringVarP(&flags.namespace, "namespace", "n", "", "Namespace to evaluate (required in cluster mode unless --all-namespaces is set; filters by namespace in local mode)")
 	pssCmd.Flags().BoolVarP(&flags.allNamespaces, "all-namespaces", "A", false, "Evaluate workloads in every namespace of the live cluster and report readiness per namespace")
 	pssCmd.Flags().StringVar(&flags.level, "level", "Restricted", "Target PSS level: Privileged, Baseline, or Restricted")
 	pssCmd.Flags().StringVar(&flags.workload, "workload", "", "Filter to a specific workload (Kind/Name or bare Name)")
