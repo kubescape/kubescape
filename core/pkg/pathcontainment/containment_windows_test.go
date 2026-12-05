@@ -259,7 +259,7 @@ func TestResolveContainedPathMixedLinkChains(t *testing.T) {
 		{name: "symlink to a junction", target: filepath.Join("to-junction", "values.yaml"), want: filepath.Join(chart, "values.yaml")},
 		{name: "symlink through a junction", target: filepath.Join("through-junction", "values.yaml"), want: filepath.Join(chart, "values.yaml")},
 		{name: "relative symlink to a junction", target: filepath.Join("relative-to-junction", "values.yaml"), want: filepath.Join(chart, "values.yaml")},
-		{name: "the symlink itself", target: filepath.Join(workspace, "through-junction"), want: chart},
+		{name: "the symlink itself", target: "through-junction", want: chart},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ResolveContainedPath(workspace, tc.target)
