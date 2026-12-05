@@ -1,8 +1,10 @@
 package mcpserver
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/url"
@@ -12,8 +14,10 @@ import (
 	"strings"
 
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/kubescape/v4/core/pkg/vulnexposure"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/mark3labs/mcp-go/mcp"
 	"k8s.io/apimachinery/pkg/labels"
 )
@@ -36,6 +40,7 @@ type scanFilterArgs struct {
 	exceptions            string
 	customRules           string
 	customPolicyYAML      string
+	customRulesFramework  *reporthandling.Framework
 }
 
 func (f scanFilterArgs) keySuffix() string {
@@ -93,8 +98,7 @@ func (f scanFilterArgs) applyToRequest(req *scanRequest) {
 	req.limit = f.limit
 	req.honorInlineExceptions = f.honorInlineExceptions
 	req.exceptionsPath = f.exceptions
-	req.customRules = f.customRules
-	req.customPolicyYAML = f.customPolicyYAML
+	req.customRulesFramework = f.customRulesFramework
 }
 
 func withOptionalExcludeControlsProperty(desc string) mcp.ToolOption {
@@ -378,8 +382,9 @@ func (ksServer *KubescapeMcpserver) resolveExceptionFilters(filters *scanFilterA
 }
 
 // resolveCustomRulesFilters validates custom_rules and custom_policy_yaml,
-// confining filesystem custom rules to --workspace (including symlinks nested
-// inside custom rule directories) and rejecting invalid rules upfront.
+// loading filesystem custom rules once through the workspace *os.Root (refusing
+// symlink escapes and compiling Rego rules upfront) so CollectPolicies never
+// reopens paths from disk after validation.
 func (ksServer *KubescapeMcpserver) resolveCustomRulesFilters(filters *scanFilterArgs) *mcp.CallToolResult {
 	if filters.customRules != "" && filters.customPolicyYAML != "" {
 		return mcpToolError(ErrCodeInvalidArgument,
@@ -391,25 +396,70 @@ func (ksServer *KubescapeMcpserver) resolveCustomRulesFilters(filters *scanFilte
 		if toolErr != nil {
 			return toolErr
 		}
+		var (
+			fw  *reporthandling.Framework
+			err error
+		)
 		if ksServer.workspaceDir != "" {
 			if err := verifyCustomRulesTreeContained(ksServer.workspaceDir, resolved); err != nil {
 				return mcpToolError(ErrCodeInvalidArgument,
 					fmt.Sprintf("invalid or unauthorized path: custom_rules: %v", err),
 					map[string]any{"argument": "custom_rules"})
 			}
+			root, closeRoot, rootErr := ksServer.openWorkspaceRoot()
+			if rootErr != nil {
+				return mcpToolError(ErrCodeInvalidArgument,
+					fmt.Sprintf("invalid or unauthorized path: custom_rules: %v", rootErr),
+					map[string]any{"argument": "custom_rules"})
+			}
+			defer closeRoot()
+			fw, err = getter.LoadCustomRulesUnderRoot(root, resolved)
+		} else {
+			fw, err = getter.LoadCustomRules(resolved)
 		}
-		if _, err := getter.LoadCustomRules(resolved); err != nil {
+		if err != nil {
+			msg := fmt.Sprintf("invalid custom_rules %q: %v", filters.customRules, err)
+			if errors.Is(err, pathcontainment.ErrPathEscapesWorkspace) {
+				msg = fmt.Sprintf("invalid or unauthorized path: custom_rules: %v", err)
+			}
+			return mcpToolError(ErrCodeInvalidArgument, msg, map[string]any{"argument": "custom_rules"})
+		}
+		if err := validateCustomRegoRules(context.Background(), fw); err != nil {
 			return mcpToolError(ErrCodeInvalidArgument,
 				fmt.Sprintf("invalid custom_rules %q: %v", filters.customRules, err),
 				map[string]any{"argument": "custom_rules"})
 		}
 		filters.customRules = resolved
+		filters.customRulesFramework = fw
 	}
 	if filters.customPolicyYAML != "" {
-		if _, err := getter.LoadCustomRulesFromVAPYAML([]byte(filters.customPolicyYAML)); err != nil {
+		fw, err := getter.LoadCustomRulesFromVAPYAML([]byte(filters.customPolicyYAML))
+		if err != nil {
 			return mcpToolError(ErrCodeInvalidArgument,
 				fmt.Sprintf("invalid custom_policy_yaml: %v", err),
 				map[string]any{"argument": "custom_policy_yaml"})
+		}
+		filters.customRulesFramework = fw
+	}
+	return nil
+}
+
+func validateCustomRegoRules(ctx context.Context, fw *reporthandling.Framework) error {
+	if fw == nil {
+		return nil
+	}
+	for _, control := range fw.Controls {
+		for _, rule := range control.Rules {
+			if rule.RuleLanguage != "" && rule.RuleLanguage != reporthandling.RegoLanguage && rule.RuleLanguage != reporthandling.RegoLanguage2 {
+				continue
+			}
+			moduleName := rule.Name
+			if moduleName == "" {
+				moduleName = control.ControlID
+			}
+			if err := opaprocessor.ValidateRegoRule(ctx, moduleName, rule.Rule); err != nil {
+				return fmt.Errorf("control %s: %w", control.ControlID, err)
+			}
 		}
 	}
 	return nil

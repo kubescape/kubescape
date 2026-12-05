@@ -1,15 +1,19 @@
 package getter
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
+	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/kubescape/v4/core/pkg/ruledir"
 	"github.com/kubescape/opa-utils/reporthandling"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -46,11 +50,152 @@ const (
 //
 // An empty path is not an error and returns a nil framework.
 func LoadCustomRules(path string) (*reporthandling.Framework, error) {
+	return loadCustomRulesWithFS(path, osRuleFS{})
+}
+
+// LoadCustomRulesUnderRoot behaves like LoadCustomRules while confining every
+// stat, directory read, and file open to root (*os.Root) so symlinks swapped
+// between validation and reads cannot escape the workspace.
+func LoadCustomRulesUnderRoot(root *os.Root, path string) (*reporthandling.Framework, error) {
+	if path == "" {
+		return nil, nil
+	}
+	if root == nil {
+		return nil, fmt.Errorf("workspace root is nil")
+	}
+	rfs, err := newRootRuleFS(root)
+	if err != nil {
+		return nil, err
+	}
+	return loadCustomRulesWithFS(path, rfs)
+}
+
+type customRuleFS interface {
+	Stat(path string) (os.FileInfo, error)
+	ReadDir(dir string) ([]os.DirEntry, error)
+	ReadFile(path string) ([]byte, error)
+}
+
+type osRuleFS struct{}
+
+func (osRuleFS) Stat(path string) (os.FileInfo, error)     { return os.Stat(path) }
+func (osRuleFS) ReadDir(dir string) ([]os.DirEntry, error) { return os.ReadDir(dir) }
+func (osRuleFS) ReadFile(path string) ([]byte, error)      { return ruledir.ReadFile(path) }
+
+type rootRuleFS struct {
+	root     *os.Root
+	rootPath string
+}
+
+func newRootRuleFS(root *os.Root) (*rootRuleFS, error) {
+	rootPath, err := pathcontainment.ResolveBaseDir(root.Name())
+	if err != nil {
+		return nil, fmt.Errorf("cannot resolve workspace root %q: %w", root.Name(), err)
+	}
+	fs := &rootRuleFS{root: root, rootPath: rootPath}
+	if err := fs.verifyRootIdentity(); err != nil {
+		return nil, err
+	}
+	return fs, nil
+}
+
+func (fs *rootRuleFS) verifyRootIdentity() error {
+	rootStat, err := fs.root.Stat(".")
+	if err != nil {
+		return fmt.Errorf("cannot stat workspace root: %w", err)
+	}
+	rootPathStat, err := os.Stat(fs.rootPath)
+	if err != nil {
+		return fmt.Errorf("cannot stat resolved workspace root: %w", err)
+	}
+	if !os.SameFile(rootStat, rootPathStat) {
+		return fmt.Errorf("%w: workspace root %q no longer identifies opened directory", pathcontainment.ErrPathEscapesWorkspace, fs.root.Name())
+	}
+	return nil
+}
+
+func (fs *rootRuleFS) resolveRel(target string) (rel string, resolved string, err error) {
+	if err := fs.verifyRootIdentity(); err != nil {
+		return "", "", err
+	}
+	resolved, err = pathcontainment.ResolveContainedPath(fs.rootPath, target)
+	if err != nil {
+		return "", "", err
+	}
+	rel, err = filepath.Rel(fs.rootPath, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", "", fmt.Errorf("%w: %q", pathcontainment.ErrPathEscapesWorkspace, target)
+	}
+	return rel, resolved, nil
+}
+
+func (fs *rootRuleFS) Stat(path string) (os.FileInfo, error) {
+	rel, _, err := fs.resolveRel(path)
+	if err != nil {
+		return nil, err
+	}
+	return fs.root.Stat(rel)
+}
+
+func (fs *rootRuleFS) ReadDir(dir string) ([]os.DirEntry, error) {
+	rel, resolved, err := fs.resolveRel(dir)
+	if err != nil {
+		return nil, err
+	}
+	d, err := fs.root.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	entries, err := d.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			if _, err := pathcontainment.ResolveContainedPath(fs.rootPath, filepath.Join(resolved, entry.Name())); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return entries, nil
+}
+
+func (fs *rootRuleFS) ReadFile(path string) ([]byte, error) {
+	rel, _, err := fs.resolveRel(path)
+	if err != nil {
+		return nil, err
+	}
+	f, err := fs.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q (%s)", ruledir.ErrNotRegularFile, path, info.Mode().Type())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, ruledir.MaxRuleFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > ruledir.MaxRuleFileBytes {
+		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ruledir.ErrFileTooLarge, path, ruledir.MaxRuleFileBytes)
+	}
+	return data, nil
+}
+
+func loadCustomRulesWithFS(path string, rfs customRuleFS) (*reporthandling.Framework, error) {
 	if path == "" {
 		return nil, nil
 	}
 
-	info, err := os.Stat(path)
+	info, err := rfs.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("custom rules path %q: %w", path, err)
 	}
@@ -58,7 +203,7 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 	if !info.IsDir() {
 		ext := strings.ToLower(filepath.Ext(path))
 		if ext == ".yaml" || ext == ".yml" {
-			controls, err := controlsFromYAMLFile(path)
+			controls, err := controlsFromYAMLFileWithReader(path, rfs.ReadFile)
 			if err != nil {
 				return nil, err
 			}
@@ -70,7 +215,7 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 		if !strings.HasSuffix(path, ".rego") {
 			return nil, fmt.Errorf("custom rules path %q is not a .rego, .yaml, or .yml file or directory", path)
 		}
-		control, err := controlFromRegoFile(path)
+		control, err := controlFromRegoFileWithReader(path, rfs.ReadFile)
 		if err != nil {
 			return nil, err
 		}
@@ -79,7 +224,7 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 
 	// A path that is itself a rule directory describes exactly one rule; its
 	// raw.rego must not also be picked up as a bare .rego file below.
-	if rule, ok, err := ruledir.Load(path); err != nil {
+	if rule, ok, err := ruledir.LoadFrom(path, rfs.ReadFile); err != nil {
 		return nil, err
 	} else if ok {
 		control, err := controlFromRuleDir(rule)
@@ -89,38 +234,68 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 		return customFramework([]reporthandling.Control{control}), nil
 	}
 
-	ruleDirs, err := ruledir.Discover(path)
+	entries, err := rfs.ReadDir(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read custom rules directory %q: %w", path, err)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+
+	controls := make([]reporthandling.Control, 0, len(entries))
+	regoRuleDirs := make(map[string]struct{})
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		rule, ok, err := ruledir.LoadFrom(filepath.Join(path, entry.Name()), rfs.ReadFile)
+		if err != nil {
+			return nil, fmt.Errorf("rule %q: %w", entry.Name(), err)
+		}
+		if ok {
+			regoRuleDirs[entry.Name()] = struct{}{}
+			control, err := controlFromRuleDir(rule)
+			if err != nil {
+				return nil, err
+			}
+			controls = append(controls, control)
+		}
 	}
 
-	controls := make([]reporthandling.Control, 0, len(ruleDirs))
-	for _, rule := range ruleDirs {
-		control, err := controlFromRuleDir(rule)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".rego") {
+			continue
+		}
+		control, err := controlFromRegoFileWithReader(filepath.Join(path, entry.Name()), rfs.ReadFile)
 		if err != nil {
 			return nil, err
 		}
 		controls = append(controls, control)
 	}
 
-	files, err := regoFilesIn(path)
-	if err != nil {
-		return nil, err
-	}
-	for _, file := range files {
-		control, err := controlFromRegoFile(file)
-		if err != nil {
-			return nil, err
+	var yamlFiles []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			// As in policy test, a Rego rule directory takes precedence.
+			if _, isRego := regoRuleDirs[entry.Name()]; isRego {
+				continue
+			}
+			policyPath := filepath.Join(path, entry.Name(), ruledir.CELPolicyFileName)
+			if _, err := rfs.Stat(policyPath); errors.Is(err, os.ErrNotExist) {
+				continue
+			} else if err != nil {
+				return nil, fmt.Errorf("inspect custom rule %q: %w", policyPath, err)
+			}
+			yamlFiles = append(yamlFiles, policyPath)
+			continue
 		}
-		controls = append(controls, control)
+		ext := strings.ToLower(filepath.Ext(entry.Name()))
+		if ext != ".yaml" && ext != ".yml" {
+			continue
+		}
+		yamlFiles = append(yamlFiles, filepath.Join(path, entry.Name()))
 	}
-
-	yamlFiles, err := yamlFilesIn(path)
-	if err != nil {
-		return nil, err
-	}
+	sort.Strings(yamlFiles)
 	for _, file := range yamlFiles {
-		fileControls, err := controlsFromYAMLFile(file)
+		fileControls, err := controlsFromYAMLFileWithReader(file, rfs.ReadFile)
 		if err != nil {
 			return nil, err
 		}
@@ -151,63 +326,6 @@ func rejectDuplicateControls(controls []reporthandling.Control) error {
 		seen[control.ControlID] = struct{}{}
 	}
 	return nil
-}
-
-// regoFilesIn lists the bare .rego files directly under dir. Rule directories
-// are skipped here because DiscoverPath already claimed them.
-func regoFilesIn(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("read custom rules directory %q: %w", dir, err)
-	}
-
-	var files []string
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".rego") {
-			continue
-		}
-		files = append(files, filepath.Join(dir, entry.Name()))
-	}
-
-	// ReadDir is unordered; sort for stable control IDs and reports.
-	sort.Strings(files)
-	return files, nil
-}
-
-// yamlFilesIn lists YAML files directly under dir and policy.yaml in its
-// immediate child rule directories.
-func yamlFilesIn(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("read custom rules directory %q: %w", dir, err)
-	}
-
-	var files []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			ruleDir := filepath.Join(dir, entry.Name())
-			// As in policy test, a Rego rule directory takes precedence.
-			if ruledir.Is(ruleDir) {
-				continue
-			}
-			policyPath := filepath.Join(ruleDir, ruledir.CELPolicyFileName)
-			if _, err := os.Stat(policyPath); os.IsNotExist(err) {
-				continue
-			} else if err != nil {
-				return nil, fmt.Errorf("inspect custom rule %q: %w", policyPath, err)
-			}
-			files = append(files, policyPath)
-			continue
-		}
-		ext := strings.ToLower(filepath.Ext(entry.Name()))
-		if ext != ".yaml" && ext != ".yml" {
-			continue
-		}
-		files = append(files, filepath.Join(dir, entry.Name()))
-	}
-
-	sort.Strings(files)
-	return files, nil
 }
 
 // controlFromRuleDir keeps the rule's declared match selectors, so it is only
@@ -242,7 +360,11 @@ func controlFromRuleDir(rule ruledir.Rule) (reporthandling.Control, error) {
 }
 
 func controlFromRegoFile(file string) (reporthandling.Control, error) {
-	raw, err := ruledir.ReadFile(file)
+	return controlFromRegoFileWithReader(file, ruledir.ReadFile)
+}
+
+func controlFromRegoFileWithReader(file string, readFile func(string) ([]byte, error)) (reporthandling.Control, error) {
+	raw, err := readFile(file)
 	if err != nil {
 		return reporthandling.Control{}, fmt.Errorf("read custom rule %q: %w", file, err)
 	}
@@ -277,13 +399,13 @@ func controlFromRegoFile(file string) (reporthandling.Control, error) {
 	}, nil
 }
 
-// controlsFromYAMLFile turns every ValidatingAdmissionPolicy document in one
-// YAML file into its own control. A file holds one policy in the common case,
-// but a bundle separated by `---` is accepted too, so a user can keep the
+// controlsFromYAMLFileWithReader turns every ValidatingAdmissionPolicy document
+// in one YAML file into its own control. A file holds one policy in the common
+// case, but a bundle separated by `---` is accepted too, so a user can keep the
 // manifest they already apply to a cluster. Each rule keeps only its own
 // document, which the CEL evaluator parses independently at scan time.
-func controlsFromYAMLFile(file string) ([]reporthandling.Control, error) {
-	raw, err := ruledir.ReadFile(file)
+func controlsFromYAMLFileWithReader(file string, readFile func(string) ([]byte, error)) ([]reporthandling.Control, error) {
+	raw, err := readFile(file)
 	if err != nil {
 		return nil, fmt.Errorf("read custom rule %q: %w", file, err)
 	}

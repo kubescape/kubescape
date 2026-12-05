@@ -273,4 +273,61 @@ func TestCustomRules_ValidationAndContainment(t *testing.T) {
 		p2 := scanFilterArgs{customPolicyYAML: customRuleTestVAP + "\n# extra"}
 		assert.NotEqual(t, p1.keySuffix(), p2.keySuffix())
 	})
+
+	t.Run("rejects malformed Rego rules upfront with INVALID_ARGUMENT", func(t *testing.T) {
+		badRego := filepath.Join(workspace, "broken.rego")
+		require.NoError(t, os.WriteFile(badRego, []byte("package armo_builtins\ndeny if {\n  broken syntax (\n"), 0o600))
+
+		res, err := ksServer.CallTool(context.Background(), "scan_local_iac", map[string]any{
+			"path":         manifestFile,
+			"framework":    "custom-test-base",
+			"custom_rules": badRego,
+		})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		assert.Contains(t, toolResultText(t, res), string(ErrCodeInvalidArgument))
+
+		badDir := filepath.Join(workspace, "broken-rule-dir")
+		require.NoError(t, os.MkdirAll(badDir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(badDir, "rule.metadata.json"), []byte(`{"name":"broken-dir"}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(badDir, "raw.rego"), []byte("package armo_builtins\ndeny if { ??? }\n"), 0o600))
+
+		resDir, err := ksServer.CallTool(context.Background(), "scan_local_iac", map[string]any{
+			"path":         manifestFile,
+			"framework":    "custom-test-base",
+			"custom_rules": badDir,
+		})
+		require.NoError(t, err)
+		require.True(t, resDir.IsError)
+		assert.Contains(t, toolResultText(t, resDir), string(ErrCodeInvalidArgument))
+	})
+
+	t.Run("accepts legacy Rego v0 rules and contained symlinks without reopening paths in ScanInfo", func(t *testing.T) {
+		v0Rego := filepath.Join(workspace, "shared-v0.rego")
+		require.NoError(t, os.WriteFile(v0Rego, []byte("package armo_builtins\ndeny[alert] {\n\tpod := input[_]\n\tpod.kind == \"Pod\"\n\tnot pod.metadata.labels.owner\n\talert := {\"alertMessage\": \"missing owner\", \"alertObject\": {\"k8sApiObjects\": [pod]}}\n}\n"), 0o600))
+		containedLink := filepath.Join(workspace, "v0-link.rego")
+		require.NoError(t, os.Symlink(v0Rego, containedLink))
+
+		filters, toolErr := ksServer.parseLocalIaCFilters(map[string]any{
+			"custom_rules": "v0-link.rego",
+		})
+		require.Nil(t, toolErr)
+		require.NotNil(t, filters.customRulesFramework)
+
+		var req scanRequest
+		filters.applyToRequest(&req)
+		scanInfo := buildScanInfo(req)
+		assert.Empty(t, scanInfo.CustomRules, "validated MCP custom rules should not be reopened by path")
+		assert.NotNil(t, scanInfo.CustomRulesFramework)
+
+		res, err := ksServer.CallTool(context.Background(), "scan_local_iac", map[string]any{
+			"path":         manifestFile,
+			"framework":    "custom-test-base",
+			"custom_rules": "v0-link.rego",
+		})
+		require.NoError(t, err)
+		text := toolResultText(t, res)
+		require.False(t, res.IsError, text)
+		assert.Contains(t, text, "custom-shared-v0")
+	})
 }

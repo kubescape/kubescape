@@ -120,17 +120,10 @@ func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyI
 	opaSessionObj := cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier)
 
 	// load user-authored custom rules, if any
-	if scanInfo != nil && scanInfo.CustomRules != "" {
+	if scanInfo != nil && scanInfo.CustomRulesFramework != nil {
+		policies = append(policies, *scanInfo.CustomRulesFramework)
+	} else if scanInfo != nil && scanInfo.CustomRules != "" {
 		customFramework, err := getter.LoadCustomRules(scanInfo.CustomRules)
-		if err != nil {
-			return opaSessionObj, err
-		}
-		if customFramework != nil {
-			policies = append(policies, *customFramework)
-		}
-	}
-	if scanInfo != nil && len(scanInfo.CustomRulesYAML) > 0 {
-		customFramework, err := getter.LoadCustomRulesFromVAPYAML(scanInfo.CustomRulesYAML)
 		if err != nil {
 			return opaSessionObj, err
 		}
