@@ -1311,7 +1311,7 @@ func TestValidateCommonScanFlags_ExceptionsWithScanImages(t *testing.T) {
 			format:      printer.ExceptionsFormat,
 			scanType:    cautils.ScanTypeCluster,
 			scanImages:  true,
-			expectedErr: "exceptions cannot carry image vulnerabilities; use json or sarif for a combined scan with --scan-images",
+			expectedErr: "exceptions requires separate posture and image scans; use json or sarif for a combined scan with --scan-images",
 		},
 		{
 			name:        "exceptions on posture scan without --scan-images is accepted",
@@ -1325,7 +1325,7 @@ func TestValidateCommonScanFlags_ExceptionsWithScanImages(t *testing.T) {
 			format:      "json,exceptions",
 			scanType:    cautils.ScanTypeCluster,
 			scanImages:  true,
-			expectedErr: "exceptions cannot carry image vulnerabilities; use json or sarif for a combined scan with --scan-images",
+			expectedErr: "exceptions requires separate posture and image scans; use json or sarif for a combined scan with --scan-images",
 		},
 	}
 

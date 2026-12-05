@@ -1363,7 +1363,9 @@ func scanImageJobs(ctx context.Context, svc imageScanService, concurrency int, j
 			continue
 		}
 		if res.ScanData != nil {
-			resultsHandling.ImageScanData = append(resultsHandling.ImageScanData, *res.ScanData)
+			data := *res.ScanData
+			data.ExceptionTarget = res.ExceptionTarget
+			resultsHandling.ImageScanData = append(resultsHandling.ImageScanData, data)
 			logger.L().Success("Done scanning", helpers.String("image", target))
 		}
 	}

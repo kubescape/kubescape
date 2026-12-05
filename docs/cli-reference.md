@@ -294,6 +294,9 @@ It is a normal output format, so it composes with the others and honours
 kubescape scan . --format json,exceptions --output scan-result
 ```
 
+Image scans write vulnerability exception policies instead; see
+[generating exceptions from a scan](image-scanning.md#generating-exceptions-from-a-scan).
+
 Like every other format, the file reflects the report the printers were given,
 so `--min-severity` narrows the baseline to the findings it left in view.
 
@@ -319,7 +322,9 @@ scan unedited silences every current finding. Narrow a policy by deleting
 resources from it, or widen one by replacing an escaped `name` with a regular
 expression of your own.
 
-Exceptions are posture-only and the format is rejected for `scan image`.
+A posture scan with `--scan-images` rejects the format, because one file
+cannot hold both kinds of exception; run `scan image` separately to write the
+image exceptions.
 
 ### Generating an SBOM
 
@@ -924,7 +929,7 @@ kubescape scan image <image>:<tag> [<image>:<tag>...] [flags]
 | Flag | Description |
 |------|-------------|
 | `--exceptions <path>` | Path to exceptions file. Targets are matched per image, so one file can carry rules for every image in the run |
-| `-f, --format <format>` | Output format: `pretty-printer`, `json`, `junit`, `prometheus`, `pdf`, `html`, `sarif`, `gitlab-sast`, `gitlab-container-scanning`, `github-actions`, `yaml`, `csv`, `markdown`, `cyclonedx-json`, `spdx-json`, `policyreport` — see [CSV export](image-scanning.md#csv-export) and [GitHub Actions annotations](image-scanning.md#github-actions-annotations) |
+| `-f, --format <format>` | Output format: `pretty-printer`, `json`, `junit`, `prometheus`, `pdf`, `html`, `sarif`, `gitlab-sast`, `gitlab-container-scanning`, `github-actions`, `yaml`, `csv`, `markdown`, `cyclonedx-json`, `spdx-json`, `policyreport`, `exceptions` — see [CSV export](image-scanning.md#csv-export) and [GitHub Actions annotations](image-scanning.md#github-actions-annotations) |
 | `--image-scan-concurrency <n>` | Number of images scanned in parallel (default `1`) |
 | `-p, --password <pass>` | Registry password |
 | `--platform <platform>` | OCI platform to scan, for example `linux/amd64`, `linux/arm64/v8`, or `windows/amd64`. Applies to every image in the run |
