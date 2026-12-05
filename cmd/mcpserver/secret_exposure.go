@@ -175,10 +175,11 @@ func maskSecret(val string) string {
 	if isCompoundValue(trimmed) {
 		return "******"
 	}
-	if len(trimmed) < 20 {
+	runes := []rune(trimmed)
+	if len(runes) < 20 {
 		return "******"
 	}
-	return trimmed[:4] + "****" + trimmed[len(trimmed)-4:]
+	return string(runes[:4]) + "****" + string(runes[len(runes)-4:])
 }
 
 func maskConfigFileSecret(key, val string) string {

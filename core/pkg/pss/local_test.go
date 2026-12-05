@@ -1,12 +1,15 @@
 package pss
 
 import (
+	"encoding/binary"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -312,5 +315,64 @@ items:
 		require.Len(t, objs, 1)
 		assert.Equal(t, "Pod", objs[0].GetKind())
 		assert.Equal(t, "nested-pod", objs[0].GetName())
+	})
+}
+
+func encodePSSUTF16WithBOM(text string, order binary.ByteOrder) []byte {
+	units := append([]uint16{0xFEFF}, utf16.Encode([]rune(text))...)
+	out := make([]byte, len(units)*2)
+	for i, u := range units {
+		order.PutUint16(out[i*2:], u)
+	}
+	return out
+}
+
+func TestParseDocuments_BOMAndUTF16MultiDocument(t *testing.T) {
+	multiDoc := "apiVersion: v1\nkind: Pod\nmetadata:\n  name: first-pod\nspec:\n  containers:\n  - name: c1\n    image: nginx\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: second-deploy\nspec:\n  template:\n    spec:\n      containers:\n      - name: c2\n        image: busybox\n"
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "utf8 bom", data: append([]byte{0xEF, 0xBB, 0xBF}, []byte(multiDoc)...)},
+		{name: "utf16le bom", data: encodePSSUTF16WithBOM(multiDoc, binary.LittleEndian)},
+		{name: "utf16be bom", data: encodePSSUTF16WithBOM(multiDoc, binary.BigEndian)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/file", func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "multi.yaml")
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+
+			workloads, err := ParseLocalWorkloadSources([]string{path})
+			require.NoError(t, err)
+			require.Len(t, workloads, 2)
+			assert.Equal(t, "first-pod", workloads[0].Object["metadata"].(map[string]any)["name"])
+			assert.Equal(t, "second-deploy", workloads[1].Object["metadata"].(map[string]any)["name"])
+			require.NotNil(t, workloads[0].Source)
+			require.NotNil(t, workloads[1].Source)
+			assert.Equal(t, 1, workloads[0].Source.Line)
+			assert.Equal(t, 10, workloads[1].Source.Line)
+
+			objs, err := ParseLocalWorkloads([]string{path})
+			require.NoError(t, err)
+			require.Len(t, objs, 2)
+			assert.Equal(t, "first-pod", objs[0].GetName())
+			assert.Equal(t, "second-deploy", objs[1].GetName())
+		})
+
+		t.Run(tc.name+"/stdin", func(t *testing.T) {
+			workloads, err := parseDocuments(tc.data, "<stdin>", "")
+			require.NoError(t, err)
+			require.Len(t, workloads, 2)
+			assert.Equal(t, "first-pod", workloads[0].Object["metadata"].(map[string]any)["name"])
+			assert.Equal(t, "second-deploy", workloads[1].Object["metadata"].(map[string]any)["name"])
+		})
+	}
+
+	t.Run("invalid utf16 rejected", func(t *testing.T) {
+		_, err := parseDocuments([]byte{0xFF, 0xFE, 'a'}, "bad.yaml", "bad.yaml")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, textencoding.ErrInvalidUTF16)
 	})
 }

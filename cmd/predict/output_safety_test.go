@@ -1,6 +1,7 @@
 package predict
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -140,6 +141,52 @@ func TestPSSSeparateReportStillWritten(t *testing.T) {
 			data, err := os.ReadFile(input)
 			require.NoError(t, err)
 			require.Equal(t, outputSafetyManifest, string(data))
+		})
+	}
+}
+
+func TestPSSDirectoryWithPreviousJSONReport(t *testing.T) {
+	for _, destination := range []string{"same file", "stdout"} {
+		t.Run(destination, func(t *testing.T) {
+			dir := t.TempDir()
+			input := filepath.Join(dir, "pod.yaml")
+			output := filepath.Join(dir, "pss-report.JSON")
+			manifest := strings.ReplaceAll(outputSafetyManifest, "privileged: true", "privileged: false")
+			manifest = strings.ReplaceAll(manifest, "\n", "\r\n")
+			require.NoError(t, os.WriteFile(input, []byte(manifest), 0o600))
+
+			paths := []string{dir}
+			flags := &pssFlags{level: "Baseline", format: "json", output: output}
+			require.NoError(t, runPSS(context.Background(), flags, paths))
+			first, err := os.ReadFile(output)
+			require.NoError(t, err)
+			report := readJSONReport(t, output)
+			require.Equal(t, jsonSummary{
+				TotalWorkloads: 1, Passing: 1, CurrentEffective: "Baseline",
+			}, report.Summary)
+			require.Empty(t, report.FailingWorkload)
+
+			if destination == "stdout" {
+				var stdout bytes.Buffer
+				flags.output = ""
+				flags.stdout = &stdout
+				require.NoError(t, runPSS(context.Background(), flags, paths))
+				require.Equal(t, first, stdout.Bytes())
+			} else {
+				require.NoError(t, runPSS(context.Background(), flags, paths))
+			}
+			after, err := os.ReadFile(output)
+			require.NoError(t, err)
+			require.Equal(t, first, after)
+			if destination == "same file" {
+				flags.level = "Privileged"
+				require.NoError(t, runPSS(context.Background(), flags, paths))
+				report.TargetLevel = "Privileged"
+				require.Equal(t, report, readJSONReport(t, output))
+			}
+			original, err := os.ReadFile(input)
+			require.NoError(t, err)
+			require.Equal(t, manifest, string(original))
 		})
 	}
 }

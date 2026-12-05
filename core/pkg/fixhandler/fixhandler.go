@@ -2170,18 +2170,8 @@ func yamlValuesEqual(a, b string) bool {
 	return reflect.DeepEqual(av, bv)
 }
 
-// dropShadowedPlaceholders removes user-value placeholder fixes (YOUR_...)
-// that would break or undo another planned fix for the same resource:
-//   - a fix under the placeholder's path: the placeholder is written as a
-//     scalar first, so "seccompProfile.type = RuntimeDefault" next to
-//     "seccompProfile = YOUR_VALUE" fails with "path requires a mapping" and
-//     the whole resource is left unfixed;
-//   - a concrete fix at the same path: expressions are applied one after
-//     another in sorted order, so the placeholder could overwrite the
-//     concrete value.
-//
-// Either way the other fix sets the path the placeholder asked the user to
-// fill in, so dropping the placeholder loses nothing.
+// hasConcretePlannedFix reports whether exprs already contains a non-placeholder
+// fix targeting path.
 func hasConcretePlannedFix(exprs map[string]armotypes.FixPath, path string) bool {
 	if path == "" {
 		return false
@@ -2194,6 +2184,18 @@ func hasConcretePlannedFix(exprs map[string]armotypes.FixPath, path string) bool
 	return false
 }
 
+// dropShadowedPlaceholders removes user-value placeholder fixes (YOUR_...)
+// that would break or undo another planned fix for the same resource:
+//   - a fix under the placeholder's path: the placeholder is written as a
+//     scalar first, so "seccompProfile.type = RuntimeDefault" next to
+//     "seccompProfile = YOUR_VALUE" fails with "path requires a mapping" and
+//     the whole resource is left unfixed;
+//   - a concrete fix at the same path: expressions are applied one after
+//     another in sorted order, so the placeholder could overwrite the
+//     concrete value.
+//
+// Either way the other fix sets the path the placeholder asked the user to
+// fill in, so dropping the placeholder loses nothing.
 func dropShadowedPlaceholders(exprs map[string]armotypes.FixPath) {
 	for expr, fp := range exprs {
 		if !strings.HasPrefix(fp.Value, UserValuePrefix) {

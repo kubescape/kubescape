@@ -2,14 +2,17 @@ package decrypt
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -752,4 +755,117 @@ func TestDecryptCommandTrimsWhitespaceAroundPath(t *testing.T) {
 	err = cmd.RunE(cmd, []string{"  " + reportPath + "  "})
 	require.NoError(t, err)
 	assert.NotEmpty(t, out.String())
+}
+
+func encodeUTF16WithBOM(text []byte, order binary.ByteOrder) []byte {
+	runes := bytes.Runes(text)
+	units := append([]uint16{0xFEFF}, utf16.Encode(runes)...)
+	out := make([]byte, len(units)*2)
+	for i, u := range units {
+		order.PutUint16(out[i*2:], u)
+	}
+	return out
+}
+
+func TestDecryptCommandSupportsBOMAndUTF16(t *testing.T) {
+	dek, err := reportcrypto.GenerateDEK()
+	require.NoError(t, err)
+	masterKey := []byte("12345678901234567890123456789012")
+	reportKey := reportcrypto.UnboundReportKey(dek)
+	wrappedDEK, err := reportcrypto.WrapReportKey(reportKey, masterKey)
+	require.NoError(t, err)
+	encryptedEnv, err := reportKey.EncryptString("bom-secret-value")
+	require.NoError(t, err)
+
+	report := map[string]any{
+		"resources": []map[string]any{
+			{
+				"resourceID": "res-1",
+				"object": map[string]any{
+					"apiVersion": "v1",
+					"kind":       "Pod",
+					"spec": map[string]any{
+						"containers": []any{
+							map[string]any{
+								"name": "app",
+								"env": []any{
+									map[string]any{
+										"name":  "TOKEN",
+										"value": encryptedEnv,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		"metadata": map[string]any{
+			"encryptionMetadata": map[string]any{
+				"encryptedDEK": wrappedDEK,
+			},
+		},
+	}
+	plainJSON, err := json.Marshal(report)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{
+			name: "utf8 no bom",
+			data: plainJSON,
+		},
+		{
+			name: "utf8 bom",
+			data: append([]byte{0xEF, 0xBB, 0xBF}, plainJSON...),
+		},
+		{
+			name: "utf16le bom",
+			data: encodeUTF16WithBOM(plainJSON, binary.LittleEndian),
+		},
+		{
+			name: "utf16be bom",
+			data: encodeUTF16WithBOM(plainJSON, binary.BigEndian),
+		},
+	}
+
+	t.Setenv("KUBESCAPE_MASTER_KEY", string(masterKey))
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reportPath := filepath.Join(t.TempDir(), "encrypted.json")
+			require.NoError(t, os.WriteFile(reportPath, tc.data, 0o600))
+
+			cmd := GetDecryptCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+
+			require.NoError(t, cmd.RunE(cmd, []string{reportPath}))
+
+			var decoded map[string]any
+			require.NoError(t, json.Unmarshal(out.Bytes(), &decoded))
+
+			resources := decoded["resources"].([]any)
+			res := resources[0].(map[string]any)
+			obj := res["object"].(map[string]any)
+			spec := obj["spec"].(map[string]any)
+			containers := spec["containers"].([]any)
+			container := containers[0].(map[string]any)
+			env := container["env"].([]any)
+			entry := env[0].(map[string]any)
+			assert.Equal(t, "bom-secret-value", entry["value"])
+		})
+	}
+}
+
+func TestDecryptCommandRejectsInvalidUTF16BOM(t *testing.T) {
+	reportPath := filepath.Join(t.TempDir(), "truncated-utf16.json")
+	require.NoError(t, os.WriteFile(reportPath, []byte{0xFF, 0xFE, '{'}, 0o600))
+
+	cmd := GetDecryptCommand()
+	err := cmd.RunE(cmd, []string{reportPath})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, textencoding.ErrInvalidUTF16)
 }
