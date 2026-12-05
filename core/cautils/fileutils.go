@@ -1770,6 +1770,9 @@ func hasGlobMeta(path string) bool {
 // Kubernetes object, or yields several, as a List does. A workload that came
 // out of a List maps to -1: it has no document of its own.
 func WorkloadDocuments(data []byte) ([]int, error) {
+	if documents, ok, err := workloadDocumentsFromJSONStream(data); ok {
+		return documents, err
+	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var documents []int
 	for i := 0; ; i++ {
@@ -1801,6 +1804,50 @@ func WorkloadDocuments(data []byte) ([]int, error) {
 		return nil, fmt.Errorf("the loader reads %d workloads from the file and its documents hold %d", len(loaded), len(documents))
 	}
 	return documents, nil
+}
+
+// workloadDocumentsFromJSONStream maps workloads to document indices when data
+// holds two or more consecutive JSON objects without YAML "---" separators.
+func workloadDocumentsFromJSONStream(data []byte) ([]int, bool, error) {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	var objects [][]byte
+	for {
+		var raw json.RawMessage
+		err := decoder.Decode(&raw)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil || len(raw) == 0 || raw[0] != '{' {
+			if len(objects) > 1 {
+				if err == nil {
+					err = errors.New("not a JSON object")
+				}
+				return nil, true, fmt.Errorf("JSON stream, after object %d: %w", len(objects), err)
+			}
+			return nil, false, nil
+		}
+		objects = append(objects, raw)
+	}
+	if len(objects) <= 1 {
+		return nil, false, nil
+	}
+
+	var documents []int
+	for i, obj := range objects {
+		workloads, _ := readYamlFile(obj)
+		document := i
+		if len(workloads) > 0 && isListEnvelope(obj) {
+			document = -1
+		}
+		for range workloads {
+			documents = append(documents, document)
+		}
+	}
+	return documents, true, nil
 }
 
 func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err error) {
