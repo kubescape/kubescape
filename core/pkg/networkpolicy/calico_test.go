@@ -24,6 +24,17 @@ func calicoObj(group, kind, ns, name string, spec m) workloadinterface.IMetadata
 // calicoObjVersion builds a Calico object with an explicit apiVersion, for the
 // backing CRDs (crd.projectcalico.org/v1), whose names carry the tier prefix.
 func calicoObjVersion(apiVersion, kind, ns, name string, spec m) workloadinterface.IMetadata {
+	// The backing CRDs have no default for spec.types, so a fixture that does not
+	// care about it names Ingress. Tests of the empty case build the object directly.
+	if strings.HasPrefix(apiVersion, "crd.projectcalico.org/") && spec != nil {
+		if _, ok := spec["types"]; !ok {
+			named := m{"types": l{"Ingress"}}
+			for k, v := range spec {
+				named[k] = v
+			}
+			spec = named
+		}
+	}
 	meta := m{"name": name}
 	if ns != "" {
 		meta["namespace"] = ns
@@ -361,7 +372,6 @@ func TestCalico_TiersAndPass(t *testing.T) {
 	t.Run("a default tier that omits spec or defaultAction takes the default Deny", func(t *testing.T) {
 		for name, tierObj := range map[string]m{
 			"no spec":                {"apiVersion": "projectcalico.org/v3", "kind": "Tier", "metadata": m{"name": "default"}},
-			"null spec":              {"apiVersion": "projectcalico.org/v3", "kind": "Tier", "metadata": m{"name": "default"}, "spec": nil},
 			"spec without an action": {"apiVersion": "projectcalico.org/v3", "kind": "Tier", "metadata": m{"name": "default"}, "spec": m{"order": 1}},
 		} {
 			idx := buildCalico(t, nil, nil, workloadinterface.NewWorkloadObj(tierObj), calicoGlobalPol("g", base(nil)))
@@ -372,7 +382,7 @@ func TestCalico_TiersAndPass(t *testing.T) {
 		}
 	})
 	t.Run("a default tier whose spec is present but not an object is not modelled", func(t *testing.T) {
-		for name, spec := range map[string]any{"string": "unreadable", "list": l{"unreadable"}, "number": 7, "bool": true} {
+		for name, spec := range map[string]any{"null": nil, "string": "unreadable", "list": l{"unreadable"}, "number": 7, "bool": true} {
 			tier := workloadinterface.NewWorkloadObj(m{"apiVersion": "projectcalico.org/v3", "kind": "Tier", "metadata": m{"name": "default"}, "spec": spec})
 			idx := buildCalico(t, nil, nil, tier, calicoGlobalPol("g", base(nil)))
 			for _, src := range []Endpoint{web, bad} {
@@ -540,6 +550,9 @@ func TestCalico_PortsAndProtocols(t *testing.T) {
 		{"UDP", allow("UDP", 53), []q{{"UDP", 53, Allowed}, {"TCP", 53, Denied}}},
 		{"SCTP", allow("SCTP", 7000), []q{{"SCTP", 7000, Allowed}, {"TCP", 7000, Denied}}},
 		{"range", allow("TCP", "8000:8100"), []q{{"TCP", 7999, Denied}, {"TCP", 8000, Allowed}, {"TCP", 8050, Allowed}, {"TCP", 8100, Allowed}, {"TCP", 8101, Denied}}},
+		{"range from 1", allow("TCP", "1:80"), []q{{"TCP", 1, Allowed}, {"TCP", 80, Allowed}, {"TCP", 81, Denied}}},
+		{"port 1", allow("TCP", "1"), []q{{"TCP", 1, Allowed}, {"TCP", 2, Denied}}},
+		{"port 65535", allow("TCP", "65535"), []q{{"TCP", 65535, Allowed}, {"TCP", 65534, Denied}}},
 		{"numeric string", allow("TCP", "80"), []q{{"TCP", 80, Allowed}, {"TCP", 81, Denied}}},
 		{"several entries", allow("TCP", 80, "443", "9000:9001"), []q{{"TCP", 80, Allowed}, {"TCP", 443, Allowed}, {"TCP", 9001, Allowed}, {"TCP", 442, Denied}}},
 		{"lower case protocol", allow("tcp", 80), []q{{"TCP", 80, Allowed}, {"UDP", 80, Denied}}},
@@ -551,6 +564,19 @@ func TestCalico_PortsAndProtocols(t *testing.T) {
 		{"inverted range", allow("TCP", "90:80"), []q{{"TCP", 85, Unknown}}},
 		{"out of range port", allow("TCP", 70000), []q{{"TCP", 80, Unknown}}},
 		{"half open range", allow("TCP", "80:"), []q{{"TCP", 80, Unknown}}},
+		{"range with a space after the colon", allow("TCP", "80: 90"), []q{{"TCP", 85, Unknown}}},
+		{"range with a space before the colon", allow("TCP", "80 :90"), []q{{"TCP", 85, Unknown}}},
+		{"range with spaces around the colon", allow("TCP", "80 : 90"), []q{{"TCP", 85, Unknown}}},
+		{"leading space", allow("TCP", " 80"), []q{{"TCP", 80, Unknown}}},
+		{"trailing space", allow("TCP", "80 "), []q{{"TCP", 80, Unknown}}},
+		{"signed port", allow("TCP", "+80"), []q{{"TCP", 80, Unknown}}},
+		{"range with a third part", allow("TCP", "80:85:90"), []q{{"TCP", 80, Unknown}}},
+		{"range with another separator", allow("TCP", "80-90"), []q{{"TCP", 85, Unknown}}},
+		{"range starting at zero", allow("TCP", "0:80"), []q{{"TCP", 80, Unknown}}},
+		{"port zero", allow("TCP", 0), []q{{"TCP", 80, Unknown}}},
+		{"port zero as a string", allow("TCP", "0"), []q{{"TCP", 80, Unknown}}},
+		{"port 65536", allow("TCP", "65536"), []q{{"TCP", 80, Unknown}}},
+		{"range ending at 65536", allow("TCP", "80:65536"), []q{{"TCP", 80, Unknown}}},
 		{"named port", allow("TCP", "http"), []q{{"TCP", 80, Unknown}}},
 		{"ports without a protocol", allow(nil, 80), []q{{"TCP", 80, Unknown}}},
 		{"ICMP", allow("ICMP"), []q{{"TCP", 80, Unknown}}},
@@ -725,18 +751,18 @@ func TestCalico_SourceStatusStaysSeparateFromEvaluation(t *testing.T) {
 	gnp := PolicySource{Provider: ProviderCalico, Group: "projectcalico.org", Kind: "GlobalNetworkPolicy", ClusterScoped: true}
 	np := PolicySource{Provider: ProviderCalico, Group: "projectcalico.org", Kind: "NetworkPolicy"}
 	for _, tc := range []struct {
-		name    string
-		state   SourceState
-		want    Verdict
-		code    UncertaintyCode
-		allowed bool
+		name       string
+		state      SourceState
+		want       Verdict
+		code       UncertaintyCode
+		deniedWant Verdict
 	}{
-		{"checked", SourceChecked, Allowed, "", true},
-		{"absent", SourceAbsent, Allowed, "", true},
-		{"forbidden", SourceForbidden, Unknown, UncertaintySourceNotVerified, false},
-		{"failed", SourceFailed, Unknown, UncertaintySourceNotVerified, false},
-		{"incomplete", SourceIncomplete, Unknown, UncertaintySourceNotVerified, false},
-		{"not verified", SourceNotVerified, Unknown, UncertaintySourceNotVerified, false},
+		{"checked", SourceChecked, Allowed, "", Denied},
+		{"absent", SourceAbsent, Allowed, "", Denied},
+		{"forbidden", SourceForbidden, Unknown, UncertaintySourceNotVerified, Unknown},
+		{"failed", SourceFailed, Unknown, UncertaintySourceNotVerified, Unknown},
+		{"incomplete", SourceIncomplete, Unknown, UncertaintySourceNotVerified, Unknown},
+		{"not verified", SourceNotVerified, Unknown, UncertaintySourceNotVerified, Unknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := buildCalico(t, nil, nil, obj)
@@ -748,8 +774,9 @@ func TestCalico_SourceStatusStaysSeparateFromEvaluation(t *testing.T) {
 			// Even a Denied evaluation is not kept when the source is unverified.
 			deniedBase := buildCalico(t, nil, nil, calicoGlobalPol("g", dbIngress()))
 			dIdx := deniedBase.WithUnsupportedPolicies(UnsupportedPolicies{Sources: []SourceStatus{{Source: gnp, State: tc.state}}})
-			if got := ingressOf(t, dIdx, web, db, tcp(80)).Verdict; tc.allowed != (got == Denied) {
-				t.Fatalf("denied evaluation became %s", got)
+			dd := ingressOf(t, dIdx, web, db, tcp(80))
+			if dd.Verdict != tc.deniedWant || dd.Uncertainty.Code != tc.code {
+				t.Fatalf("denied evaluation: got %+v, want %s with code %q", dd, tc.deniedWant, tc.code)
 			}
 		})
 	}
@@ -993,4 +1020,71 @@ func deepCopyValue(v any) any {
 		return out
 	}
 	return v
+}
+
+// ---- spec.types by API group ----
+
+func TestCalico_EmptyTypesFollowTheAPIGroup(t *testing.T) {
+	rules := func(ingress, egress bool) m {
+		s := m{"selector": "app == 'db'"}
+		if ingress {
+			s["ingress"] = l{rule("Allow", "source", from("app == 'web'"))}
+		}
+		if egress {
+			s["egress"] = l{rule("Allow", "destination", from("app == 'web'"))}
+		}
+		return s
+	}
+	with := func(s m, k string, v any) m {
+		c := m{}
+		for a, b := range s {
+			c[a] = b
+		}
+		c[k] = v
+		return c
+	}
+	// Objects are built directly: calicoObjVersion names Ingress for a backing CRD.
+	crd := func(kind, ns, name string, spec m) workloadinterface.IMetadata {
+		meta := m{"name": name}
+		if ns != "" {
+			meta["namespace"] = ns
+		}
+		return workloadinterface.NewWorkloadObj(m{"apiVersion": "crd.projectcalico.org/v1", "kind": kind, "metadata": meta, "spec": spec})
+	}
+	for _, tc := range []struct {
+		name        string
+		obj         workloadinterface.IMetadata
+		ingress, eg Verdict
+	}{
+		// The v3 API fills spec.types in from the rules before writing.
+		{"v3 NetworkPolicy, types omitted, ingress rules", calicoNetPol("prod", "p", rules(true, false)), Allowed, Allowed},
+		{"v3 NetworkPolicy, types empty, ingress rules", calicoNetPol("prod", "p", with(rules(true, false), "types", l{})), Allowed, Allowed},
+		{"v3 NetworkPolicy, types omitted, egress rules", calicoNetPol("prod", "p", rules(false, true)), Allowed, Denied},
+		{"v3 NetworkPolicy, types empty, no rules", calicoNetPol("prod", "p", rules(false, false)), Denied, Allowed},
+		// The backing CRD has no default: nothing is concluded for either direction.
+		{"CRD NetworkPolicy, types omitted", crd("NetworkPolicy", "prod", "default.p", rules(true, true)), Unknown, Unknown},
+		{"CRD NetworkPolicy, types empty", crd("NetworkPolicy", "prod", "default.p", with(rules(true, true), "types", l{})), Unknown, Unknown},
+		{"CRD NetworkPolicy, types empty, ingress rules only", crd("NetworkPolicy", "prod", "default.p", with(rules(true, false), "types", l{})), Unknown, Unknown},
+		{"CRD GlobalNetworkPolicy, types omitted", crd("GlobalNetworkPolicy", "", "default.g", rules(true, false)), Unknown, Unknown},
+		{"CRD GlobalNetworkPolicy, types empty", crd("GlobalNetworkPolicy", "", "default.g", with(rules(true, false), "types", l{})), Unknown, Unknown},
+		// Explicit types mean the same in both groups.
+		{"v3 explicit Ingress", calicoNetPol("prod", "p", with(rules(true, false), "types", l{"Ingress"})), Allowed, Allowed},
+		{"CRD explicit Ingress", crd("NetworkPolicy", "prod", "default.p", with(rules(true, false), "types", l{"Ingress"})), Allowed, Allowed},
+		{"v3 explicit Egress", calicoNetPol("prod", "p", with(rules(false, true), "types", l{"Egress"})), Allowed, Denied},
+		{"CRD explicit Egress", crd("NetworkPolicy", "prod", "default.p", with(rules(false, true), "types", l{"Egress"})), Allowed, Denied},
+		{"v3 explicit Ingress and Egress", calicoNetPol("prod", "p", with(rules(true, true), "types", l{"Ingress", "Egress"})), Allowed, Denied},
+		{"CRD explicit Ingress and Egress", crd("NetworkPolicy", "prod", "default.p", with(rules(true, true), "types", l{"Ingress", "Egress"})), Allowed, Denied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := buildCalico(t, nil, nil, tc.obj)
+			if got := ingressOf(t, idx, web, db, tcp(80)); got.Verdict != tc.ingress {
+				t.Fatalf("ingress web->db: got %+v, want %s", got, tc.ingress)
+			}
+			// Egress from db to bad, which no rule above allows: Denied only when
+			// the policy applies to egress.
+			if got := idx.AllowsEgress(db, bad, tcp(80)); got.Verdict != tc.eg {
+				t.Fatalf("egress db->bad: got %+v, want %s", got, tc.eg)
+			}
+		})
+	}
 }

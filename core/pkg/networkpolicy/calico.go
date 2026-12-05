@@ -239,10 +239,10 @@ func calicoTierOfBackendName(backend string) string {
 // tierDefaultActionNotDeny reports whether a Tier object sets a default action
 // other than Deny, or sets one that cannot be read. An omitted spec or
 // defaultAction takes the default, Deny; a spec that is present but not an
-// object cannot be read, so it is not taken for the default.
+// object (including null) cannot be read, so it is not taken for the default.
 func tierDefaultActionNotDeny(obj map[string]any) bool {
 	rawSpec, present := obj["spec"]
-	if !present || rawSpec == nil {
+	if !present {
 		return false
 	}
 	spec, ok := rawSpec.(map[string]any)
@@ -355,9 +355,13 @@ func compileCalico(id UnsupportedPolicy, obj map[string]any) *calicoPolicy {
 		}
 	}
 
-	// spec.types: omitted or empty, Calico derives it from the rules present
-	// (clientv3 defaultPolicyTypesField).
-	if len(rawTypes) == 0 {
+	// spec.types: omitted or empty. The v3 API derives it from the rules present
+	// (clientv3 defaultPolicyTypesField) before writing. The backing CRDs have no
+	// such default and Felix reads an empty list as both directions, so a policy
+	// read from them is not interpreted.
+	if len(rawTypes) == 0 && id.Source.Group == "crd.projectcalico.org" {
+		cp.fail("empty spec.types in a backing CRD policy has no default direction")
+	} else if len(rawTypes) == 0 {
 		cp.has[Ingress] = len(rawRules[Ingress]) > 0 || len(rawRules[Egress]) == 0
 		cp.has[Egress] = len(rawRules[Egress]) > 0
 	} else {
@@ -559,25 +563,43 @@ func parseCalicoPort(v any) (calicoPort, error) {
 	if !ok {
 		return calicoPort{}, fmt.Errorf("port %v is not a number or range", v)
 	}
+	// numorstring.PortFromString accepts exactly digits or digits:digits, with
+	// no whitespace; anything else is a named port or invalid.
 	lo, hi, isRange := strings.Cut(s, ":")
-	a, errA := strconv.Atoi(strings.TrimSpace(lo))
+	if !allDigits(lo) || (isRange && !allDigits(hi)) {
+		return calicoPort{}, fmt.Errorf("port %q is not a number or a numeric range (named ports are not modelled)", s)
+	}
+	a, errA := strconv.Atoi(lo)
 	if errA != nil {
-		return calicoPort{}, fmt.Errorf("port %q is not numeric (named ports are not modelled)", s)
+		return calicoPort{}, fmt.Errorf("port %q is out of range", s)
 	}
 	if !isRange {
 		return portRange(a, a)
 	}
-	b, errB := strconv.Atoi(strings.TrimSpace(hi))
+	b, errB := strconv.Atoi(hi)
 	if errB != nil {
-		return calicoPort{}, fmt.Errorf("port range %q is not numeric", s)
+		return calicoPort{}, fmt.Errorf("port range %q is out of range", s)
 	}
 	return portRange(a, b)
+}
+
+// allDigits reports whether s is one or more ASCII digits.
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func portRange(lo, hi int) (calicoPort, error) {
 	l, okLo := safePort(lo)
 	h, okHi := safePort(hi)
-	if !okLo || !okHi || l < 0 || h > 65535 || l > h {
+	if !okLo || !okHi || l < 1 || h > 65535 || l > h {
 		return calicoPort{}, fmt.Errorf("port range %d:%d is invalid", lo, hi)
 	}
 	return calicoPort{l, h}, nil
