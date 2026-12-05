@@ -15,6 +15,7 @@ import (
 	"github.com/jwalton/gchalk"
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/csvsafe"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/spf13/cobra"
 	"sigs.k8s.io/yaml"
 )
@@ -157,7 +158,7 @@ func runListPolicies(out io.Writer, format string, controlsOnly bool) error {
 }
 
 func prettyPrintPolicies(out io.Writer, entries []policyListEntry) {
-	colored := shouldColor(out)
+	colored := termcolor.Enabled(out)
 
 	policyTable := table.NewWriter()
 	policyTable.SetOutputMirror(out)

@@ -4,40 +4,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/jwalton/gchalk"
 	tableprinterutils "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/utils"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
-	"github.com/mattn/go-isatty"
 	"sigs.k8s.io/yaml"
 )
 
-var (
-	isTerminal       = isatty.IsTerminal
-	isCygwinTerminal = isatty.IsCygwinTerminal
-)
-
-func shouldColor(w io.Writer) bool {
-	if _, set := os.LookupEnv("NO_COLOR"); set {
-		return false
-	}
-	if gchalk.GetLevel() == gchalk.LevelNone {
-		return false
-	}
-	if f, ok := w.(*os.File); ok {
-		if os.Getenv("FORCE_COLOR") != "" && os.Getenv("FORCE_COLOR") != "0" {
-			return true
-		}
-		return isTerminal(f.Fd()) || isCygwinTerminal(f.Fd())
-	}
-	return true
-}
-
 // PrintPretty writes a human-readable diff summary to w.
 func PrintPretty(w io.Writer, cs *ChangeSet) error {
-	colored := shouldColor(w)
+	colored := termcolor.Enabled(w)
 	for _, warning := range cs.Warnings {
 		warnLabel := "WARNING:"
 		if colored {

@@ -19,6 +19,7 @@ import (
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/csvsafe"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/utils"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/maruel/natural"
 	"sigs.k8s.io/yaml"
@@ -330,26 +331,10 @@ func listExceptions(ctx context.Context, listPolicies *metav1.ListPolicies) ([]s
 	return exceptionsNames, nil
 }
 
-func shouldColor(w io.Writer) bool {
-	if _, set := os.LookupEnv("NO_COLOR"); set {
-		return false
-	}
-	if gchalk.GetLevel() == gchalk.LevelNone {
-		return false
-	}
-	if f, ok := w.(*os.File); ok {
-		if val, set := os.LookupEnv("FORCE_COLOR"); set {
-			return val != "0"
-		}
-		return isTerminal(f.Fd()) || isCygwinTerminal(f.Fd())
-	}
-	return true
-}
-
 // prettyPrintListFormat renders policy names as a formatted table to the destination writer.
 func prettyPrintListFormat(ctx context.Context, targetPolicy string, policies []string, writers ...io.Writer) error {
 	w := resolveWriter(writers...)
-	colored := shouldColor(w)
+	colored := termcolor.Enabled(w)
 
 	policyTable := table.NewWriter()
 
@@ -465,7 +450,7 @@ func csvControlsFormat(entries []metav1.ControlListEntry, writers ...io.Writer) 
 // prettyPrintControls renders control entries as a formatted table to the destination writer.
 func prettyPrintControls(ctx context.Context, entries []metav1.ControlListEntry, writers ...io.Writer) error {
 	w := resolveWriter(writers...)
-	colored := shouldColor(w)
+	colored := termcolor.Enabled(w)
 
 	controlsTable := table.NewWriter()
 
@@ -737,7 +722,7 @@ func csvControlsConfigFormat(entries []metav1.ControlConfigEntry, writers ...io.
 // prettyPrintControlsConfig renders control configuration entries as a formatted table to the destination writer.
 func prettyPrintControlsConfig(ctx context.Context, entries []metav1.ControlConfigEntry, writers ...io.Writer) error {
 	w := resolveWriter(writers...)
-	colored := shouldColor(w)
+	colored := termcolor.Enabled(w)
 
 	configTable := table.NewWriter()
 

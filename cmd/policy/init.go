@@ -8,6 +8,7 @@ import (
 	"github.com/jwalton/gchalk"
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/pkg/policytest"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/spf13/cobra"
 )
 
@@ -61,7 +62,7 @@ func runPolicyInit(cmd *cobra.Command, path string, opts policytest.ScaffoldOpti
 	files, err := policytest.Scaffold(context.Background(), path, opts)
 
 	out := cmd.OutOrStdout()
-	colored := shouldColor(out)
+	colored := termcolor.Enabled(out)
 
 	for _, file := range files {
 		if colored {

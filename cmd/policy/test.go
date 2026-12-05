@@ -8,6 +8,7 @@ import (
 	"github.com/jwalton/gchalk"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/policytest"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/spf13/cobra"
 )
 
@@ -73,7 +74,7 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 	ctx := cmd.Context()
 	changed, failed := 0, 0
 	out := cmd.OutOrStdout()
-	colored := shouldColor(out)
+	colored := termcolor.Enabled(out)
 
 	for _, rule := range rules {
 		if err := ctx.Err(); err != nil {
@@ -182,7 +183,7 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 	ctx := cmd.Context()
 	total, failed := 0, 0
 	out := cmd.OutOrStdout()
-	colored := shouldColor(out)
+	colored := termcolor.Enabled(out)
 	var results []policytest.CaseResult
 
 	for _, rule := range rules {

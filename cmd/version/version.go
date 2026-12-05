@@ -9,6 +9,7 @@ import (
 	"github.com/kubescape/backend/pkg/versioncheck"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/meta"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/spf13/cobra"
 	"sigs.k8s.io/yaml"
 )
@@ -71,7 +72,7 @@ func GetVersionCmd(ks meta.IKubescape, version, commit, date string) *cobra.Comm
 				})
 
 				out := cmd.OutOrStdout()
-				colored := shouldColor(out)
+				colored := termcolor.Enabled(out)
 				chalk := colorBuilder(colored)
 
 				verStr := version
