@@ -462,9 +462,14 @@ kubescape policy test ./myrules/require-team-label
 kubescape scan ./manifests --custom-rules ./myrules/require-team-label
 ```
 
-To scan with all the rules in a collection, pass its parent directory. The scan
-loads `policy.yaml` from immediate child rule directories and skips their test
-fixtures.
+To test and scan a library containing both Rego and CEL rule directories, pass
+the parent directory to both commands. Scans discover `policy.yaml` in immediate
+child directories and leave test fixtures out of rule discovery.
+
+```sh
+kubescape policy test ./myrules
+kubescape scan ./manifests --custom-rules ./myrules
+```
 
 For Rego, `policy test` gives a rule that reads
 [control configuration](#control-configuration) its inputs from an optional
