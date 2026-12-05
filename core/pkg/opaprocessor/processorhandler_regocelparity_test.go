@@ -174,6 +174,7 @@ var regoCELParityControls = []regoCELControl{
 	},
 	{controlID: "C-0016", rules: []string{"rule-allow-privilege-escalation"}},
 	{controlID: "C-0017", rules: []string{"immutable-container-filesystem"}},
+	{controlID: "C-0018", rules: []string{"configured-readiness-probe"}},
 	{
 		controlID: "C-0020",
 		rules:     []string{"alert-mount-potential-credentials-paths"},
@@ -185,8 +186,38 @@ var regoCELParityControls = []regoCELControl{
 			"pod_eks_passed":        "eks",
 		},
 	},
+	{controlID: "C-0026", rules: []string{"rule-deny-cronjobs"}},
+	{
+		controlID: "C-0034",
+		rules:     []string{"automount-service-account"},
+		divergence: "the CEL policy also evaluates ServiceAccounts and fails any that does not set " +
+			"automountServiceAccountToken to false; the Rego rule only evaluates workloads, so a ServiceAccount is " +
+			"never a subject on that side and passes. The workloads in every case agree",
+		expect: []string{
+			"automount-service-account/both-mount /v1/default/ServiceAccount/default: rego=passed cel=failed",
+			"automount-service-account/both-mount-default /v1/default/ServiceAccount/default: rego=passed cel=failed",
+			"automount-service-account/deployment-pod-false-sa-true /v1/kubescape-test/ServiceAccount/test-sa: rego=passed cel=failed",
+			"automount-service-account/deployment-pod-true-sa-true /v1/kubescape-test/ServiceAccount/test-sa: rego=passed cel=failed",
+			"automount-service-account/sa-mount /v1/default/ServiceAccount/default: rego=passed cel=failed",
+		},
+	},
 	{controlID: "C-0038", rules: []string{"host-pid-ipc-privileges"}},
 	{controlID: "C-0041", rules: []string{"host-network-access"}},
+	{
+		controlID: "C-0042",
+		rules:     []string{"rule-can-ssh-to-pod-v1"},
+		divergence: "the two sides flag the same exposure on different resources: the Rego reports the Pod or " +
+			"workload that a Service exposes on an SSH port, as an external object whose ID carries no apiVersion, " +
+			"while the CEL policy fails the Service itself and passes the Pod or workload",
+		expect: []string{
+			"rule-can-ssh-to-pod-v1/pod /default/Pod/audit-pod: rego=failed cel=not evaluated",
+			"rule-can-ssh-to-pod-v1/pod /v1/default/Pod/audit-pod: rego=not evaluated cel=passed",
+			"rule-can-ssh-to-pod-v1/pod /v1/default/Service/my-service: rego=not evaluated cel=failed",
+			"rule-can-ssh-to-pod-v1/workloads /default/Deployment/test2: rego=failed cel=not evaluated",
+			"rule-can-ssh-to-pod-v1/workloads /v1/default/Service/my-service: rego=not evaluated cel=failed",
+			"rule-can-ssh-to-pod-v1/workloads apps/v1/default/Deployment/test2: rego=not evaluated cel=passed",
+		},
+	},
 	{
 		controlID: "C-0044",
 		rules:     []string{"container-hostPort"},
@@ -213,7 +244,10 @@ var regoCELParityControls = []regoCELControl{
 			"linux-hardening/issue-container-with-capabilities-no-seccomp /v1//Pod/linkerd-app-pod: rego=failed cel=passed",
 		},
 	},
+	{controlID: "C-0056", rules: []string{"configured-liveness-probe"}},
 	{controlID: "C-0057", rules: []string{"rule-privilege-escalation"}},
+	{controlID: "C-0062", rules: []string{"sudo-in-container-entrypoint"}},
+	{controlID: "C-0073", rules: []string{"naked-pods"}},
 	{controlID: "C-0074", rules: []string{"containers-mounting-docker-socket"}},
 	{
 		controlID: "C-0075",
@@ -329,6 +363,26 @@ var regoCELParityControls = []regoCELControl{
 	},
 	{controlID: "C-0275", rules: []string{"host-pid-privileges"}},
 	{controlID: "C-0276", rules: []string{"host-ipc-privileges"}},
+	{
+		controlID: "C-0280",
+		rules:     []string{"rule-can-approve-cert-signing-request"},
+		divergence: "the two sides report on different subjects, so every case lists twice: the Rego reports one " +
+			"result per subject, role and binding path, the CEL policy one per Role or ClusterRole. The verdicts " +
+			"match in all five cases (pass, fail, fail, pass, fail)",
+		expect: []string{
+			"rule-can-approve-cert-signing-request/clusterrole-clusterrolebinding rbac.authorization.k8s.io//Group/dev/rbac.authorization.k8s.io/v1//ClusterRole/test/rbac.authorization.k8s.io/v1//ClusterRoleBinding/read-secrets-global: rego=passed cel=not evaluated",
+			"rule-can-approve-cert-signing-request/clusterrole-clusterrolebinding rbac.authorization.k8s.io//Group/manager/rbac.authorization.k8s.io/v1//ClusterRole/test/rbac.authorization.k8s.io/v1//ClusterRoleBinding/read-secrets-global: rego=passed cel=not evaluated",
+			"rule-can-approve-cert-signing-request/clusterrole-clusterrolebinding rbac.authorization.k8s.io/v1//ClusterRole/test: rego=not evaluated cel=passed",
+			"rule-can-approve-cert-signing-request/clusterrole-rolebinding rbac.authorization.k8s.io//User/jane/rbac.authorization.k8s.io/v1//ClusterRole/test/rbac.authorization.k8s.io/v1/kube-system/RoleBinding/pod: rego=failed cel=not evaluated",
+			"rule-can-approve-cert-signing-request/clusterrole-rolebinding rbac.authorization.k8s.io/v1//ClusterRole/test: rego=not evaluated cel=failed",
+			"rule-can-approve-cert-signing-request/role-rolebinding rbac.authorization.k8s.io//User/jane/rbac.authorization.k8s.io/v1/kube-system/Role/test/rbac.authorization.k8s.io/v1/kube-system/RoleBinding/pod: rego=failed cel=not evaluated",
+			"rule-can-approve-cert-signing-request/role-rolebinding rbac.authorization.k8s.io/v1/kube-system/Role/test: rego=not evaluated cel=failed",
+			"rule-can-approve-cert-signing-request/role-rolebinding-wildcard-other-subresource rbac.authorization.k8s.io//User/jane/rbac.authorization.k8s.io/v1/kube-system/Role/test/rbac.authorization.k8s.io/v1/kube-system/RoleBinding/pod: rego=passed cel=not evaluated",
+			"rule-can-approve-cert-signing-request/role-rolebinding-wildcard-other-subresource rbac.authorization.k8s.io/v1/kube-system/Role/test: rego=not evaluated cel=passed",
+			"rule-can-approve-cert-signing-request/role-rolebinding-wildcard-subresource rbac.authorization.k8s.io//User/jane/rbac.authorization.k8s.io/v1/kube-system/Role/test/rbac.authorization.k8s.io/v1/kube-system/RoleBinding/pod: rego=failed cel=not evaluated",
+			"rule-can-approve-cert-signing-request/role-rolebinding-wildcard-subresource rbac.authorization.k8s.io/v1/kube-system/Role/test: rego=not evaluated cel=failed",
+		},
+	},
 	{controlID: "C-0292", rules: []string{"detect-nginx-ingress-controller-eol"}},
 	{controlID: "C-0295", rules: []string{"duplicate-env-var"}},
 	{controlID: "C-0296", rules: []string{"mismatching-selector"}},
