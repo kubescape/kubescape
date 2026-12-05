@@ -600,19 +600,32 @@ func Test_validateImagePatchInfo_GeneratedTagLengthBoundary(t *testing.T) {
 		assert.Len(t, patchInfo.PatchedImageTag, 128)
 	})
 
-	t.Run("rejects_121_char_source_tag_yielding_129_char_default_tag", func(t *testing.T) {
+	t.Run("rejects_121_char_source_tag_yielding_129_char_default_tag_for_named_exports", func(t *testing.T) {
 		sourceTag := strings.Repeat("0", 121)
-		patchInfo := &metav1.PatchInfo{
-			Image:      "nginx:" + sourceTag,
-			Timeout:    testPatchTimeout,
-			OutputMode: "docker",
+		for _, tc := range []struct {
+			name       string
+			outputMode string
+			outputPath string
+		}{
+			{name: "docker", outputMode: "docker"},
+			{name: "image", outputMode: "image"},
+			{name: "oci", outputMode: "oci", outputPath: "./patched.tar"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				patchInfo := &metav1.PatchInfo{
+					Image:      "nginx:" + sourceTag,
+					Timeout:    testPatchTimeout,
+					OutputMode: tc.outputMode,
+					OutputPath: tc.outputPath,
+				}
+
+				err := validateImagePatchInfo(patchInfo)
+
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "generated output tag")
+				assert.Contains(t, err.Error(), "--tag")
+			})
 		}
-
-		err := validateImagePatchInfo(patchInfo)
-
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "generated output tag")
-		assert.Contains(t, err.Error(), "--tag")
 	})
 
 	t.Run("accepts_121_char_source_tag_with_valid_explicit_tag", func(t *testing.T) {
@@ -631,6 +644,22 @@ func Test_validateImagePatchInfo_GeneratedTagLengthBoundary(t *testing.T) {
 		assert.Equal(t, "short-patched", patchInfo.PatchedImageTag)
 	})
 
+	t.Run("accepts_121_char_source_tag_in_local_mode_without_explicit_tag", func(t *testing.T) {
+		sourceTag := strings.Repeat("0", 121)
+		patchInfo := &metav1.PatchInfo{
+			Image:      "nginx:" + sourceTag,
+			Timeout:    testPatchTimeout,
+			OutputMode: "local",
+			OutputPath: "./rootfs",
+		}
+
+		err := validateImagePatchInfo(patchInfo)
+
+		require.NoError(t, err)
+		assert.Equal(t, sourceTag, patchInfo.ImageTag)
+		assert.Equal(t, "local", patchInfo.OutputMode)
+	})
+
 	t.Run("cmd_fails_before_scanning_when_generated_tag_exceeds_limit", func(t *testing.T) {
 		called := false
 		ks := &recordingPatchKubescape{onPatch: func() { called = true }}
@@ -646,6 +675,25 @@ func Test_validateImagePatchInfo_GeneratedTagLengthBoundary(t *testing.T) {
 		assert.Contains(t, err.Error(), "generated output tag")
 		assert.Contains(t, err.Error(), "--tag")
 		assert.False(t, called, "ks.Patch must not be called when the generated output tag is invalid")
+	})
+
+	t.Run("cmd_dispatches_in_local_mode_when_generated_tag_exceeds_limit", func(t *testing.T) {
+		called := false
+		ks := &recordingPatchKubescape{onPatch: func() { called = true }}
+		cmd := GetPatchCmd(ks)
+		var buf strings.Builder
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetArgs([]string{
+			"--image", "nginx:" + strings.Repeat("0", 121),
+			"--output-mode", "local",
+			"--output-path", "./rootfs",
+		})
+
+		err := cmd.Execute()
+
+		require.NoError(t, err)
+		assert.True(t, called, "ks.Patch must still be called for local filesystem exports")
 	})
 }
 

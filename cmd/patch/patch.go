@@ -257,11 +257,14 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 		}
 	}
 
-	if _, err := reference.WithTag(reference.TrimNamed(named), patchInfo.PatchedImageTag); err != nil {
-		if generatedTag {
+	// Named exports (docker, image, oci) pass the canonical "<name>:<tag>" to
+	// BuildKit, which rejects tags longer than 128 characters. Local filesystem
+	// exports only write to OutputPath and skip the image rescan, so an overlong
+	// generated default tag does not block them.
+	if generatedTag && patchInfo.OutputMode != "local" {
+		if _, err := reference.WithTag(reference.TrimNamed(named), patchInfo.PatchedImageTag); err != nil {
 			return fmt.Errorf("generated output tag %q is not a valid image tag (max 128 characters): supply a valid explicit --tag", patchInfo.PatchedImageTag)
 		}
-		return fmt.Errorf("tag %q is not a valid image tag", patchInfo.PatchedImageTag)
 	}
 
 	// Extract the "image" name from the canonical Image URL
