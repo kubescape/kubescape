@@ -29,6 +29,11 @@ func TestYAMLTreeEditor_RefusesFilesWithManifestsInASequenceDocument(t *testing.
 		"typed list in a sequence then a pod": "- apiVersion: v1\n  kind: PodList\n  items:\n" +
 			"  - apiVersion: v1\n    kind: Pod\n    metadata:\n      name: a\n    spec:\n      containers:\n      - name: c\n        image: nginx\n" +
 			"---\n" + pod("b"),
+		// A non-string key makes yaml.v3 decode the item as map[any]any, but
+		// the scanner turns the keys into strings and still reads Pod a.
+		"pod with a numeric key in a sequence then a pod": "- apiVersion: v1\n  kind: Pod\n  metadata:\n    name: a\n  1: example\n" +
+			"  spec:\n    containers:\n    - name: c\n      image: nginx\n" +
+			"---\n" + pod("b"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixed, err := PrepareYAML(source).Apply(context.Background(), `select(di==0).spec.hostPID |= false`)

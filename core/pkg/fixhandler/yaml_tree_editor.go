@@ -186,11 +186,17 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 // sequenceHoldsManifest reports whether a sequence, or a sequence inside it,
 // holds a mapping with apiVersion. The scanner reads every such item
 // (cautils.sequenceObjects), a typed list like an unnamed PodList included, so
-// any of them can shift the workload indexes.
+// any of them can shift the workload indexes. yaml.v3 decodes an item with a
+// non-string key as map[any]any, while the scanner turns its keys into strings
+// and still reads it, so both map types are checked.
 func sequenceHoldsManifest(items []any) bool {
 	for _, item := range items {
 		switch v := item.(type) {
 		case map[string]any:
+			if _, hasAPIVersion := v["apiVersion"]; hasAPIVersion {
+				return true
+			}
+		case map[any]any:
 			if _, hasAPIVersion := v["apiVersion"]; hasAPIVersion {
 				return true
 			}
