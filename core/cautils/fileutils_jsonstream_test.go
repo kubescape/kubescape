@@ -209,3 +209,21 @@ func TestReadFileYAMLReportsJSONObjectsAfterAYAMLDocument(t *testing.T) {
 	assert.Contains(t, err.Error(), "document 2")
 	assert.Equal(t, []string{"first", "second"}, names)
 }
+
+// A list of manifests is read like a single object (#6212), so a cut-off object
+// after a JSON array must be reported the same way.
+func TestReadFileYAMLReportsWhatFollowsAList(t *testing.T) {
+	input := "[" + streamPod("first") + "," + streamPod("second") + "]\n{\n"
+
+	names, err := objectNames(t, input)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "document 1")
+	assert.Equal(t, []string{"first", "second"}, names, "the complete list is still scanned")
+
+	root := t.TempDir()
+	path := filepath.Join(root, "stdin.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(input), 0o600))
+	_, skipped, err := LoadResourcesFromFiles(context.Background(), path, root, nil)
+	require.ErrorIs(t, err, ErrManifestsNotLoaded)
+	require.Len(t, skipped, 1)
+}
