@@ -79,6 +79,28 @@ func TestParseVAPDocuments_JSONStreamRawIsOnePolicy(t *testing.T) {
 		})
 	}
 
+	// A comment or `...` after the stream stays with the last policy. Before the
+	// stream was split, the whole document was the one policy's Raw, so a
+	// trailing `@baseScore` was still read.
+	for name, tail := range map[string]string{
+		"trailing comment":         "# @baseScore 9\n",
+		"end marker and comment":   "...\n# @baseScore 9\n",
+		"comment after end marker": "... # end\n# @baseScore 9\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			docs, err := ParseVAPDocuments([]byte(jsonVAP("a") + "\n" + jsonVAP("b") + "\n" + tail))
+			require.NoError(t, err)
+			require.Len(t, docs, 2)
+			assert.NotContains(t, string(docs[0].Raw), "@baseScore")
+			assert.Contains(t, string(docs[1].Raw), "# @baseScore 9")
+			for i, d := range docs {
+				vap, err := ParseVAP(d.Raw)
+				require.NoError(t, err, "document %d", i+1)
+				assert.Equal(t, d.VAP.PolicyName, vap.PolicyName)
+			}
+		})
+	}
+
 	single := jsonVAP("a") + "\n"
 	docs, err := ParseVAPDocuments([]byte(single))
 	require.NoError(t, err)

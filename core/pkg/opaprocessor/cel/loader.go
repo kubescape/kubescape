@@ -388,6 +388,10 @@ func splitJSONStream(doc []byte) ([][]byte, error) {
 		return [][]byte{doc}, nil
 	}
 	values[0] = append(append([]byte{}, doc[:start]...), values[0]...)
+	// A comment after the stream, like `# @baseScore 9`, stays with the last
+	// value, so the severity it sets is still read from that policy's Raw.
+	last := len(values) - 1
+	values[last] = append(append([]byte{}, values[last]...), body[decoder.InputOffset():]...)
 	return values, nil
 }
 
