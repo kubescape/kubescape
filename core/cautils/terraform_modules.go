@@ -27,6 +27,10 @@ const (
 	// maxTerraformModuleCalls bounds how many module calls one Terraform
 	// load follows, since count and for_each on nested calls multiply.
 	maxTerraformModuleCalls = 1000
+
+	// terraformModuleOutsideInputReason marks a local module whose source is
+	// outside the scan input, so neither the call nor the module is scanned.
+	terraformModuleOutsideInputReason = "Terraform module source is outside the scan input; scan a folder that contains it to include it"
 )
 
 // terraformModuleMetaArguments are the arguments of a module block that are
@@ -270,12 +274,15 @@ type terraformModuleLoad struct {
 	// itself. It is always scanned as a root module, as before, even when an
 	// example below it calls it.
 	root                   string
+	input                  string                     // absolute scan input folder (the folder of a file input); module calls outside it are reported
+	filter                 *PathFilter                // the scan's exclusions; an excluded module call is not reported
 	dirs                   map[string]bool            // every Terraform directory found under the scan root
 	callers                map[string][]string        // directories another directory calls as a local module, with their callers
 	transitiveCallersCache map[string]map[string]bool // caller reachability by module directory
 	rendered               map[string]bool            // called directories rendered through at least one call
 	done                   map[string]bool            // directories rendered, or tried, as a root or through a call
 	scannedAlone           map[string]bool            // directories rendered as a root module, on their own
+	outsideInput           []os.FileInfo              // module folders reported as outside the scan input
 	calls                  int
 	limitWarned            bool
 	locations              map[string]SourceLocation
@@ -496,6 +503,41 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 	return nil
 }
 
+// reportModuleOutsideInput reports a module call whose folder exists outside
+// the scan input. Terraform renders it, but the scan can't, so its resources
+// would otherwise be left out with nothing saying so.
+func (l *terraformModuleLoad) reportModuleOutsideInput(call terraformModuleCall) {
+	if l.input == "" || l.filter.Excluded(call.dir, true) {
+		// The user excluded it, checked on the path the call names, before
+		// a symlink there leads outside the input.
+		return
+	}
+	if l.workspaceDir != "" && !pathcontainment.IsPathContained(l.workspaceDir, call.dir) {
+		// Outside the workspace root the scan neither reads folders nor
+		// names them, as for the calls it renders.
+		return
+	}
+	info, err := os.Stat(call.dir)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	if pathcontainment.IsPathContained(l.input, call.dir) {
+		return
+	}
+	// Calls reaching one folder through different paths, a symlink or other
+	// case on a case-insensitive file system, are one module left out. The
+	// first call's path is kept for the report.
+	for _, reported := range l.outsideInput {
+		if os.SameFile(reported, info) {
+			return
+		}
+	}
+	l.outsideInput = append(l.outsideInput, info)
+	logger.L().Ctx(l.ctx).Warning("Terraform module source is outside the scan input; its resources are not scanned",
+		helpers.String("module", call.name), helpers.String("path", call.dir))
+	l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: terraformModuleOutsideInputReason})
+}
+
 // renderModuleCalls renders each local module call with the values it passes,
 // then the calls inside that module. stack holds the modules on the way from
 // the root, to stop a module that calls itself.
@@ -505,9 +547,14 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 		if found {
 			call.dir = dir
 		}
-		if !found || call.dir == l.root {
-			// Not found under the scan root, excluded from the scan, or the
-			// scan root itself, which is scanned on its own.
+		if !found {
+			// Not found under the scan root: excluded from the scan, which
+			// is left out on purpose, or outside the scan input.
+			l.reportModuleOutsideInput(call)
+			continue
+		}
+		if call.dir == l.root {
+			// The scan root itself, which is scanned on its own.
 			continue
 		}
 		if call.err != nil {

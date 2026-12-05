@@ -1301,6 +1301,17 @@ func LoadResourcesFromTerraformFilteredWithSkips(ctx context.Context, basePath s
 	return workloads, skips, err
 }
 
+// terraformScanInput returns the absolute folder a Terraform input covers: the
+// folder of a file, or for a glob the folder file discovery walks. Module
+// calls to folders outside it are reported instead of being left out silently.
+func terraformScanInput(basePath string) (string, error) {
+	input, _ := GlobInputRoot(basePath)
+	if isFile(input) {
+		input = filepath.Dir(input)
+	}
+	return filepath.Abs(input)
+}
+
 // LoadResourcesFromTerraformWithLocations behaves like
 // LoadResourcesFromTerraformFilteredWithSkips, and also returns the start of
 // the resource block each workload was converted from, keyed by the
@@ -1332,7 +1343,13 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		for _, err := range discoveryErrs {
 			logger.L().Ctx(ctx).Warning("Skipping path while discovering Terraform directories", helpers.Error(err))
 		}
+		input, err := terraformScanInput(basePath)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 		load := newTerraformModuleLoad(ctx, dirs, dir, workspaceDir, locations)
+		load.input = input
+		load.filter = filter
 		err = load.renderRoot(dir, true)
 		return load.workloads, load.skips, locations, err
 	}
@@ -1345,6 +1362,10 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		return nil, nil, nil, nil
 	}
 
+	input, err := terraformScanInput(basePath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	root := ""
 	if isTerraformDirectory(basePath) {
 		// Absolute, like the directories found, so a relative input such as
@@ -1356,6 +1377,8 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		root = abs
 	}
 	load := newTerraformModuleLoad(ctx, dirs, root, workspaceDir, locations)
+	load.input = input
+	load.filter = filter
 	if err := load.run(dirs); err != nil {
 		if errors.Is(err, pathcontainment.ErrPathEscapesWorkspace) {
 			return nil, load.skips, nil, err
