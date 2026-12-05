@@ -18,6 +18,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
 )
 
@@ -151,6 +152,11 @@ func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationReso
 	}
 	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrManifestTooLarge, yamlPath, limit)
+	}
+	// The scanner reads a UTF-16 file as text, so the same is done here: the
+	// JSON stream check below looks for "{" in the raw bytes.
+	if data, err = textencoding.DecodeUTF16(data); err != nil {
+		return nil, fmt.Errorf("error reading manifest %s: %w", yamlPath, err)
 	}
 
 	// Leading-content preprocessing swallows leading "---" markers, which would
