@@ -280,6 +280,32 @@ module "alias" {
 	assert.Equal(t, filepath.Join(dir, "shared", "app"), skips[0].Path, "the path of the first call is reported")
 }
 
+func TestTerraformModuleCallOutsideTheInputIsReportedOnceAcrossCase(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"envs/prod/main.tf": `
+module "app" {
+  source     = "../../shared/app"
+  privileged = true
+}
+
+module "upper" {
+  source     = "../../SHARED/APP"
+  privileged = true
+}
+`,
+		"shared/app/main.tf": moduleAppTerraform,
+	})
+	if _, err := os.Stat(filepath.Join(dir, "SHARED", "APP")); err != nil {
+		t.Skip("file system is case-sensitive, so SHARED/APP is not shared/app")
+	}
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), filepath.Join(dir, "envs", "prod"), nil)
+	require.NoError(t, err)
+	assert.Empty(t, privilegedByDeployment(t, workloads))
+	require.Len(t, skips, 1, "one folder named in two cases is one skipped module")
+	assert.Equal(t, filepath.Join(dir, "shared", "app"), skips[0].Path, "the path of the first call is reported")
+}
+
 func TestTerraformModuleCallOutsideTheWorkspaceIsNotReported(t *testing.T) {
 	dir := writeTerraformTree(t, map[string]string{
 		"workspace/envs/prod/main.tf": `

@@ -282,7 +282,7 @@ type terraformModuleLoad struct {
 	rendered               map[string]bool            // called directories rendered through at least one call
 	done                   map[string]bool            // directories rendered, or tried, as a root or through a call
 	scannedAlone           map[string]bool            // directories rendered as a root module, on their own
-	outsideInput           map[string]bool            // resolved module folders reported as outside the scan input
+	outsideInput           []os.FileInfo              // module folders reported as outside the scan input
 	calls                  int
 	limitWarned            bool
 	locations              map[string]SourceLocation
@@ -299,7 +299,6 @@ func newTerraformModuleLoad(ctx context.Context, dirs []string, root, workspaceD
 		rendered:     map[string]bool{},
 		done:         map[string]bool{},
 		scannedAlone: map[string]bool{},
-		outsideInput: map[string]bool{},
 		locations:    locations,
 		workloads:    map[string][]workloadinterface.IMetadata{},
 		indexOffsets: map[string]int{},
@@ -518,22 +517,22 @@ func (l *terraformModuleLoad) reportModuleOutsideInput(call terraformModuleCall)
 		// names them, as for the calls it renders.
 		return
 	}
-	if info, err := os.Stat(call.dir); err != nil || !info.IsDir() {
+	info, err := os.Stat(call.dir)
+	if err != nil || !info.IsDir() {
 		return
 	}
 	if pathcontainment.IsPathContained(l.input, call.dir) {
 		return
 	}
-	// Calls reaching one folder through different paths are one module left
-	// out. The first call's path is kept for the report.
-	resolved, err := filepath.EvalSymlinks(call.dir)
-	if err != nil {
-		resolved = call.dir
+	// Calls reaching one folder through different paths, a symlink or other
+	// case on a case-insensitive file system, are one module left out. The
+	// first call's path is kept for the report.
+	for _, reported := range l.outsideInput {
+		if os.SameFile(reported, info) {
+			return
+		}
 	}
-	if l.outsideInput[resolved] {
-		return
-	}
-	l.outsideInput[resolved] = true
+	l.outsideInput = append(l.outsideInput, info)
 	logger.L().Ctx(l.ctx).Warning("Terraform module source is outside the scan input; its resources are not scanned",
 		helpers.String("module", call.name), helpers.String("path", call.dir))
 	l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: terraformModuleOutsideInputReason})
