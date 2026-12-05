@@ -1835,6 +1835,9 @@ func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err 
 			parseErrs = append(parseErrs, fmt.Errorf("document %d: %w", i+1, unmarshalErr))
 			continue
 		}
+		if trailingErr := trailingJSONDocumentError(doc); trailingErr != nil {
+			parseErrs = append(parseErrs, fmt.Errorf("document %d: %w", i+1, trailingErr))
+		}
 		j, conversionErr := convertYamlToJson(t)
 		if conversionErr != nil {
 			parseErrs = append(parseErrs, fmt.Errorf("document %d: %w", i+1, conversionErr))
@@ -1865,6 +1868,54 @@ func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err 
 	}
 
 	return yamlObjs, errors.Join(parseErrs...)
+}
+
+// trailingJSONDocumentError reports an error when a YAML document that begins
+// with a JSON object ("{") is followed by an incomplete or malformed JSON
+// value rather than only whitespace, YAML comments, or a YAML document-end
+// marker ("..."). yaml.Unmarshal stops after the first flow mapping and would
+// otherwise silently drop a truncated second JSON object.
+func trailingJSONDocumentError(doc []byte) error {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(doc, []byte("\xef\xbb\xbf")))
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	var first json.RawMessage
+	if err := dec.Decode(&first); err != nil {
+		return nil
+	}
+	rest := stripYAMLCommentsAndWhitespace(trimmed[dec.InputOffset():])
+	if len(rest) == 0 {
+		return nil
+	}
+	if bytes.HasPrefix(rest, []byte("...")) {
+		after := rest[3:]
+		if len(after) == 0 || after[0] == ' ' || after[0] == '\t' || after[0] == '\r' || after[0] == '\n' || after[0] == '#' {
+			if len(stripYAMLCommentsAndWhitespace(after)) == 0 {
+				return nil
+			}
+		}
+	}
+	var second json.RawMessage
+	if err := json.NewDecoder(bytes.NewReader(rest)).Decode(&second); err != nil {
+		return fmt.Errorf("trailing content after JSON object: %w", err)
+	}
+	return nil
+}
+
+func stripYAMLCommentsAndWhitespace(b []byte) []byte {
+	for {
+		b = bytes.TrimLeft(b, " \t\r\n")
+		if len(b) == 0 || b[0] != '#' {
+			return b
+		}
+		if nl := bytes.IndexByte(b, '\n'); nl >= 0 {
+			b = b[nl+1:]
+		} else {
+			return nil
+		}
+	}
 }
 
 // reparseAsYAML11 reads one document the way kubectl does (sigs.k8s.io/yaml,

@@ -395,3 +395,20 @@ func TestPrepareScanLocalInput_StdinSizeBounds(t *testing.T) {
 		assert.Len(t, got, 512)
 	})
 }
+
+func TestPrepareScanLocalInput_TruncatedSecondJSONObject(t *testing.T) {
+	scanInfo := &cautils.ScanInfo{}
+	payload := "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"first\"},\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"nginx\"}]}}\n{\n"
+	cleanup, err := prepareScanLocalInput(strings.NewReader(payload), []string{"nsa", "-"}, scanInfo, scanLocalInputOptions{
+		FirstInputArg:    1,
+		RejectMixedStdin: true,
+	})
+	require.NoError(t, err)
+	defer cleanup()
+
+	session := cautils.NewOPASessionObj(context.Background(), nil, nil, scanInfo, nil)
+	_, _, _, _, err = resourcehandler.NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
+	require.Error(t, err, "truncated second JSON object on stdin must not be accepted as a complete scan")
+	assert.Contains(t, err.Error(), "stdin.yaml")
+	assert.Contains(t, err.Error(), "unexpected EOF")
+}
