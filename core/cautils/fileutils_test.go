@@ -2071,3 +2071,48 @@ items:
 	}
 	assert.Equal(t, "apps/v1/prod/Deployment/web-padded", all[0].GetID())
 }
+
+func TestReadFileYAMLReportsTruncatedSecondJSONObject(t *testing.T) {
+	firstPod := `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"first"},"spec":{"containers":[{"name":"c","image":"nginx"}]}}`
+	secondPod := `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"second"},"spec":{"containers":[{"name":"c","image":"nginx"}]}}`
+
+	t.Run("complete JSON object followed by truncated second object returns error", func(t *testing.T) {
+		data := []byte(firstPod + "\n{\n")
+		objs, err := ReadFile(data, YAML_FILE_FORMAT)
+		require.Error(t, err, "truncated second JSON object must not be silently ignored")
+		require.Len(t, objs, 1)
+		assert.Equal(t, "first", objs[0].GetName())
+	})
+
+	t.Run("complete JSON object followed by mid-object truncation returns error", func(t *testing.T) {
+		data := []byte(firstPod + "\n{\"apiVersion\":\"v1\"")
+		objs, err := ReadFile(data, YAML_FILE_FORMAT)
+		require.Error(t, err)
+		require.Len(t, objs, 1)
+		assert.Equal(t, "first", objs[0].GetName())
+	})
+
+	t.Run("single JSON object stays valid", func(t *testing.T) {
+		objs, err := ReadFile([]byte(firstPod), YAML_FILE_FORMAT)
+		require.NoError(t, err)
+		require.Len(t, objs, 1)
+		assert.Equal(t, "first", objs[0].GetName())
+	})
+
+	t.Run("single JSON object with trailing YAML comments stays valid", func(t *testing.T) {
+		data := []byte(firstPod + " # inline comment\n# trailing comment\n")
+		objs, err := ReadFile(data, YAML_FILE_FORMAT)
+		require.NoError(t, err)
+		require.Len(t, objs, 1)
+		assert.Equal(t, "first", objs[0].GetName())
+	})
+
+	t.Run("JSON objects separated by YAML document boundary stay valid", func(t *testing.T) {
+		data := []byte(firstPod + "\n---\n" + secondPod + "\n")
+		objs, err := ReadFile(data, YAML_FILE_FORMAT)
+		require.NoError(t, err)
+		require.Len(t, objs, 2)
+		assert.Equal(t, "first", objs[0].GetName())
+		assert.Equal(t, "second", objs[1].GetName())
+	})
+}
