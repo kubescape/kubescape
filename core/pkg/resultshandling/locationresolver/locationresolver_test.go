@@ -1,6 +1,7 @@
 package locationresolver
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -449,18 +450,18 @@ func TestNewPathLocationResolverConsecutiveJSON(t *testing.T) {
 
 		loc0, err := resolver.ResolveLocation("spec.containers[0].image", 0)
 		require.NoError(t, err)
-		assert.Equal(t, 1, loc0.Line)
+		assert.Equal(t, Location{Line: 1, Column: 103}, loc0)
 
 		loc1, err := resolver.ResolveLocation("spec.containers[0].image", 1)
 		require.NoError(t, err)
-		assert.Equal(t, 2, loc1.Line)
+		assert.Equal(t, Location{Line: 2, Column: 104}, loc1)
 
 		idx, ok := resolver.FindDocumentIndex("Pod", "second", "")
 		require.True(t, ok)
 		assert.Equal(t, 1, idx)
 	})
 
-	t.Run("multi-line consecutive JSON objects preserve exact line numbers", func(t *testing.T) {
+	t.Run("multi-line consecutive JSON objects preserve exact line and column numbers", func(t *testing.T) {
 		stream := `{
   "apiVersion": "v1",
   "kind": "Pod",
@@ -502,10 +503,93 @@ func TestNewPathLocationResolverConsecutiveJSON(t *testing.T) {
 
 		loc0, err := resolver.ResolveLocation("spec.containers[0].image", 0)
 		require.NoError(t, err)
+		assert.Equal(t, Location{Line: 11, Column: 18}, loc0)
 		assert.Equal(t, `        "image": "nginx:1.25"`, lines[loc0.Line-1])
 
 		loc1, err := resolver.ResolveLocation("spec.containers[0].image", 1)
 		require.NoError(t, err)
+		assert.Equal(t, Location{Line: 26, Column: 18}, loc1)
 		assert.Equal(t, `        "image": "nginx:1.26"`, lines[loc1.Line-1])
+	})
+
+	t.Run("UTF-8 BOM, same-line multibyte runes, lone CR, and CRLF coordinates", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+			want0   Location
+			want1   Location
+		}{
+			{
+				name:    "UTF-8 BOM before first object",
+				content: "\xef\xbb\xbf{\"a\":1}{\"b\":2}",
+				want0:   Location{Line: 1, Column: 6},
+				want1:   Location{Line: 1, Column: 13},
+			},
+			{
+				name:    "same-line multibyte UTF-8 rune before second object",
+				content: "{\"a\":\"é\"}{\"b\":2}",
+				want0:   Location{Line: 1, Column: 6},
+				want1:   Location{Line: 1, Column: 15},
+			},
+			{
+				name:    "lone CR between objects",
+				content: "{\"a\":1}\r{\"b\":2}",
+				want0:   Location{Line: 1, Column: 6},
+				want1:   Location{Line: 2, Column: 6},
+			},
+			{
+				name:    "CRLF between objects",
+				content: "{\"a\":1}\r\n{\"b\":2}",
+				want0:   Location{Line: 1, Column: 6},
+				want1:   Location{Line: 2, Column: 6},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "coords.yaml")
+				require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+
+				resolver, err := NewPathLocationResolver(path)
+				require.NoError(t, err)
+
+				loc0, err := resolver.ResolveLocation("a", 0)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want0, loc0)
+
+				loc1, err := resolver.ResolveLocation("b", 1)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want1, loc1)
+			})
+		}
+	})
+
+	t.Run("integrated loader to location resolver for consecutive JSON Pods", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "pods.yaml")
+		stream := `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"first"},"spec":{"containers":[{"name":"c","image":"nginx:1"}]}}
+{"apiVersion":"v1","kind":"Pod","metadata":{"name":"second"},"spec":{"containers":[{"name":"c","image":"nginx:2"}]}}
+`
+		require.NoError(t, os.WriteFile(path, []byte(stream), 0o600))
+
+		loaded, skipped, err := cautils.LoadResourcesFromFiles(context.Background(), path, dir, nil)
+		require.NoError(t, err)
+		require.Empty(t, skipped)
+
+		workloads := loaded[path]
+		require.Len(t, workloads, 2)
+		assert.Equal(t, "first", workloads[0].GetName())
+		assert.Equal(t, "second", workloads[1].GetName())
+
+		resolver, err := NewPathLocationResolver(path, IndexedByWorkload(cautils.WorkloadDocuments))
+		require.NoError(t, err)
+
+		loc0, err := resolver.ResolveLocation("spec.containers[0].image", 0)
+		require.NoError(t, err)
+		assert.Equal(t, Location{Line: 1, Column: 103}, loc0)
+
+		loc1, err := resolver.ResolveLocation("spec.containers[0].image", 1)
+		require.NoError(t, err)
+		assert.Equal(t, Location{Line: 2, Column: 104}, loc1)
 	})
 }

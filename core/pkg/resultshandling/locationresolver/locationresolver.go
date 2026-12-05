@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
@@ -209,6 +210,9 @@ func decodeJSONStreamNodes(data []byte, prefs yqlib.YamlPreferences) ([]*yqlib.C
 	decoder := json.NewDecoder(bytes.NewReader(data[baseOffset:]))
 	var nodes []*yqlib.CandidateNode
 	prevEnd := baseOffset
+	cursor := baseOffset
+	lineOffset := 0
+	colOffset := 0
 
 	for {
 		var raw json.RawMessage
@@ -226,14 +230,14 @@ func decodeJSONStreamNodes(data []byte, prefs yqlib.YamlPreferences) ([]*yqlib.C
 			return nil, false, nil
 		}
 
-		// Locate the start of this JSON object in data to preserve file line/column.
+		// Locate the start of this JSON object in data and advance line/column
+		// incrementally (O(N) total) using YAML's LF/CRLF/CR line-break and
+		// character-column conventions while skipping any leading UTF-8 BOM.
 		objStart := prevEnd
 		for objStart < len(data) && (data[objStart] == ' ' || data[objStart] == '\t' || data[objStart] == '\r' || data[objStart] == '\n') {
 			objStart++
 		}
-		lineOffset := bytes.Count(data[:objStart], []byte("\n"))
-		lastNL := bytes.LastIndexByte(data[:objStart], '\n')
-		colOffset := objStart - (lastNL + 1)
+		cursor, lineOffset, colOffset = advancePosition(data, cursor, objStart, lineOffset, colOffset)
 
 		dec := yqlib.NewYamlDecoder(prefs)
 		if err := dec.Init(bytes.NewReader(raw)); err != nil {
@@ -254,6 +258,33 @@ func decodeJSONStreamNodes(data []byte, prefs yqlib.YamlPreferences) ([]*yqlib.C
 		return nil, false, nil
 	}
 	return nodes, true, nil
+}
+
+// advancePosition advances cursor from pos to target while tracking 0-based
+// line and rune-column offsets under YAML's line-ending rules (\r\n, \n, and
+// lone \r each count as a single line break).
+func advancePosition(data []byte, pos, target, lineOffset, colOffset int) (int, int, int) {
+	for pos < target {
+		switch data[pos] {
+		case '\r':
+			lineOffset++
+			colOffset = 0
+			if pos+1 < target && data[pos+1] == '\n' {
+				pos += 2
+			} else {
+				pos++
+			}
+		case '\n':
+			lineOffset++
+			colOffset = 0
+			pos++
+		default:
+			_, size := utf8.DecodeRune(data[pos:target])
+			pos += size
+			colOffset++
+		}
+	}
+	return pos, lineOffset, colOffset
 }
 
 func shiftCandidateNodePosition(node *yqlib.CandidateNode, lineOffset, colOffset int) {
