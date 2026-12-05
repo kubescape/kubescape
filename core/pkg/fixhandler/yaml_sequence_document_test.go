@@ -24,6 +24,11 @@ func TestYAMLTreeEditor_RefusesFilesWithManifestsInASequenceDocument(t *testing.
 	for name, source := range map[string]string{
 		"sequence then a pod":               sequence + "---\n" + pod("c"),
 		"sequence then non-Kubernetes YAML": sequence + "---\nfoo: bar\n",
+		// NewObject returns nil for an unnamed PodList, but the scanner
+		// expands it, so its Pod takes workload index 0.
+		"typed list in a sequence then a pod": "- apiVersion: v1\n  kind: PodList\n  items:\n" +
+			"  - apiVersion: v1\n    kind: Pod\n    metadata:\n      name: a\n    spec:\n      containers:\n      - name: c\n        image: nginx\n" +
+			"---\n" + pod("b"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixed, err := PrepareYAML(source).Apply(context.Background(), `select(di==0).spec.hostPID |= false`)

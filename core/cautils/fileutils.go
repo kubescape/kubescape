@@ -1917,13 +1917,18 @@ func reparseAsYAML11(doc []byte) (map[string]any, bool) {
 
 // sequenceObjects returns the mappings of a YAML sequence in order, going into
 // nested sequences, as convertFastjsonToWorkloads does for a JSON array. Other
-// items, such as strings, are not objects and are left out.
+// items, such as strings, are not objects and are left out, and so is a
+// mapping without apiVersion: a list of such mappings is usually other YAML,
+// so it's ignored instead of failing the file. The fix handler's YAML editor
+// (sequenceHoldsManifest) uses the same rule.
 func sequenceObjects(items []any) []map[string]any {
 	var objs []map[string]any
 	for _, item := range items {
 		switch v := item.(type) {
 		case map[string]any:
-			objs = append(objs, v)
+			if _, hasAPIVersion := v["apiVersion"]; hasAPIVersion {
+				objs = append(objs, v)
+			}
 		case []any:
 			objs = append(objs, sequenceObjects(v)...)
 		}

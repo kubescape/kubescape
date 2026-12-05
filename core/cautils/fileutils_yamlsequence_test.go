@@ -76,6 +76,7 @@ func TestReadFileYAMLIgnoresSequencesWithoutManifests(t *testing.T) {
 		"playbook":        "- hosts: all\n  tasks:\n    - name: ping\n      ping: {}\n",
 		"list of strings": "- a\n- b\n",
 		"empty sequence":  "[]\n",
+		"bad kind":        "- kind: 7\n",
 	}
 	for name, input := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -112,4 +113,14 @@ func TestReadFileYAMLSequenceItemsAreReadLikeDocuments(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "document 1, item 2")
 	assert.Contains(t, err.Error(), "structurally invalid")
+}
+
+// A sequence item without apiVersion isn't read as a manifest, even when its
+// kind isn't a string, so it doesn't fail the manifests next to it.
+func TestReadFileYAMLSkipsSequenceItemsWithoutAPIVersion(t *testing.T) {
+	input := "- kind: 7\n- apiVersion: v1\n  kind: Pod\n  metadata:\n    name: first\n" +
+		"---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: second\n"
+	names, err := readNames(t, input, YAML_FILE_FORMAT)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"first", "second"}, names)
 }

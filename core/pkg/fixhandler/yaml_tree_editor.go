@@ -184,12 +184,14 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 }
 
 // sequenceHoldsManifest reports whether a sequence, or a sequence inside it,
-// holds a Kubernetes object.
+// holds a mapping with apiVersion. The scanner reads every such item
+// (cautils.sequenceObjects), a typed list like an unnamed PodList included, so
+// any of them can shift the workload indexes.
 func sequenceHoldsManifest(items []any) bool {
 	for _, item := range items {
 		switch v := item.(type) {
 		case map[string]any:
-			if objectsenvelopes.NewObject(v) != nil {
+			if _, hasAPIVersion := v["apiVersion"]; hasAPIVersion {
 				return true
 			}
 		case []any:
