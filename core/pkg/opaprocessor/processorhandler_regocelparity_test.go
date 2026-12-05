@@ -336,6 +336,13 @@ var regoCELParityControls = []regoCELControl{
 	{controlID: "C-0309", rules: []string{"agent-sandbox-service-account-token"}},
 	{controlID: "C-0311", rules: []string{"agent-sandbox-container-limits"}},
 	{controlID: "C-0312", rules: []string{"agent-runtime-image-digests"}},
+	{
+		controlID:  "C-0313",
+		rules:      []string{"agent-runtime-image-registries"},
+		gap:        true,
+		divergence: agentRegistryDrift,
+		expect:     agentRegistryExpect,
+	},
 	{controlID: "C-0314", rules: []string{"agent-sandbox-managed-networking"}},
 }
 
@@ -354,6 +361,73 @@ var psaBaselineExpect = []string{
 	"pod-security-admission-baseline-applied-1/test2 /v1//Namespace/my-namespace: rego=failed cel=not evaluated",
 	"pod-security-admission-baseline-applied-2/test /v1//Namespace/my-namespace: rego=failed cel=not evaluated",
 	"pod-security-admission-baseline-applied-2/test2 /v1//Namespace/my-namespace: rego=failed cel=not evaluated",
+}
+
+// agentRegistryDrift is why C-0313 disagrees on 55 of its 61 cases. The Rego rule
+// returns nothing while imageRepositoryAllowList is empty, which is regolibrary's
+// default, so it passes every case; the CEL bundle ships [gcr.io] and enforces it.
+// Only the gcr.io cases and the unrelated kind agree.
+const agentRegistryDrift = "the Rego rule does nothing while imageRepositoryAllowList is empty, which is its default, so it passes every case; " +
+	"the CEL bundle ships imageRepositoryAllowList [gcr.io], so the policy fails any image outside gcr.io"
+
+// agentRegistryExpect is what that produces: every case that does not use a gcr.io
+// image passes the Rego and fails the policy.
+var agentRegistryExpect = []string{
+	"agent-runtime-image-registries/sandbox-containers-docker-digest agents.x-k8s.io/v1beta1//Sandbox/sandbox-containers-docker-digest: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-containers-docker-path agents.x-k8s.io/v1beta1//Sandbox/sandbox-containers-docker-path: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-containers-docker-path-tag agents.x-k8s.io/v1beta1//Sandbox/sandbox-containers-docker-path-tag: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-containers-docker-short agents.x-k8s.io/v1beta1//Sandbox/sandbox-containers-docker-short: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-containers-docker-tag agents.x-k8s.io/v1beta1//Sandbox/sandbox-containers-docker-tag: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-containers-empty agents.x-k8s.io/v1beta1//Sandbox/sandbox-containers-empty: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-containers-evil agents.x-k8s.io/v1beta1//Sandbox/sandbox-containers-evil: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-containers-host agents.x-k8s.io/v1beta1//Sandbox/sandbox-containers-host: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-containers-local agents.x-k8s.io/v1beta1//Sandbox/sandbox-containers-local: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-containers-missing agents.x-k8s.io/v1beta1//Sandbox/sandbox-containers-missing: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-containers-port agents.x-k8s.io/v1beta1//Sandbox/sandbox-containers-port: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-initContainers-docker-digest agents.x-k8s.io/v1beta1//Sandbox/sandbox-initContainers-docker-digest: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-initContainers-docker-path agents.x-k8s.io/v1beta1//Sandbox/sandbox-initContainers-docker-path: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-initContainers-docker-path-tag agents.x-k8s.io/v1beta1//Sandbox/sandbox-initContainers-docker-path-tag: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-initContainers-docker-short agents.x-k8s.io/v1beta1//Sandbox/sandbox-initContainers-docker-short: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-initContainers-docker-tag agents.x-k8s.io/v1beta1//Sandbox/sandbox-initContainers-docker-tag: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-initContainers-empty agents.x-k8s.io/v1beta1//Sandbox/sandbox-initContainers-empty: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-initContainers-evil agents.x-k8s.io/v1beta1//Sandbox/sandbox-initContainers-evil: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-initContainers-host agents.x-k8s.io/v1beta1//Sandbox/sandbox-initContainers-host: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-initContainers-local agents.x-k8s.io/v1beta1//Sandbox/sandbox-initContainers-local: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-initContainers-missing agents.x-k8s.io/v1beta1//Sandbox/sandbox-initContainers-missing: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandbox-initContainers-port agents.x-k8s.io/v1beta1//Sandbox/sandbox-initContainers-port: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-containers-docker-digest extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-containers-docker-digest: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-containers-docker-path extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-containers-docker-path: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-containers-docker-path-tag extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-containers-docker-path-tag: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-containers-docker-short extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-containers-docker-short: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-containers-docker-tag extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-containers-docker-tag: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-containers-empty extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-containers-empty: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-containers-evil extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-containers-evil: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-containers-host extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-containers-host: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-containers-local extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-containers-local: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-containers-missing extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-containers-missing: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-containers-port extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-containers-port: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-initContainers-docker-digest extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-initContainers-docker-digest: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-initContainers-docker-path extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-initContainers-docker-path: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-initContainers-docker-path-tag extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-initContainers-docker-path-tag: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-initContainers-docker-short extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-initContainers-docker-short: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-initContainers-docker-tag extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-initContainers-docker-tag: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-initContainers-empty extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-initContainers-empty: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-initContainers-evil extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-initContainers-evil: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-initContainers-host extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-initContainers-host: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-initContainers-local extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-initContainers-local: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-initContainers-missing extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-initContainers-missing: rego=passed cel=failed",
+	"agent-runtime-image-registries/sandboxtemplate-initContainers-port extensions.agents.x-k8s.io/v1beta1//SandboxTemplate/sandboxtemplate-initContainers-port: rego=passed cel=failed",
+	"agent-runtime-image-registries/worker-docker-digest ate.dev/v1alpha1//WorkerPool/worker-docker-digest: rego=passed cel=failed",
+	"agent-runtime-image-registries/worker-docker-path ate.dev/v1alpha1//WorkerPool/worker-docker-path: rego=passed cel=failed",
+	"agent-runtime-image-registries/worker-docker-path-tag ate.dev/v1alpha1//WorkerPool/worker-docker-path-tag: rego=passed cel=failed",
+	"agent-runtime-image-registries/worker-docker-short ate.dev/v1alpha1//WorkerPool/worker-docker-short: rego=passed cel=failed",
+	"agent-runtime-image-registries/worker-docker-tag ate.dev/v1alpha1//WorkerPool/worker-docker-tag: rego=passed cel=failed",
+	"agent-runtime-image-registries/worker-empty ate.dev/v1alpha1//WorkerPool/worker-empty: rego=passed cel=failed",
+	"agent-runtime-image-registries/worker-evil ate.dev/v1alpha1//WorkerPool/worker-evil: rego=passed cel=failed",
+	"agent-runtime-image-registries/worker-host ate.dev/v1alpha1//WorkerPool/worker-host: rego=passed cel=failed",
+	"agent-runtime-image-registries/worker-local ate.dev/v1alpha1//WorkerPool/worker-local: rego=passed cel=failed",
+	"agent-runtime-image-registries/worker-missing ate.dev/v1alpha1//WorkerPool/worker-missing: rego=passed cel=failed",
+	"agent-runtime-image-registries/worker-port ate.dev/v1alpha1//WorkerPool/worker-port: rego=passed cel=failed",
 }
 
 // parityVerdict is a per-resource outcome, as one engine reported it. It is the
