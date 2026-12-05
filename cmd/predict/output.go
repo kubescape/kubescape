@@ -78,6 +78,15 @@ func openPredictOutputFile(outputFile string) (*os.File, error) {
 
 // writeOutput dispatches to the appropriate formatter based on format string.
 func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose bool, out ...io.Writer) (retErr error) {
+	var codeQualityIssues []pssCodeQualityIssue
+	if format == "gitlab-codequality" {
+		var err error
+		codeQualityIssues, err = buildGitLabCodeQualityIssues(result)
+		if err != nil {
+			return err
+		}
+	}
+
 	var w io.Writer
 	var f *os.File
 	outputFile = strings.TrimSpace(outputFile)
@@ -121,6 +130,8 @@ func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose 
 		err = writeMarkdown(w, result, verbose)
 	case "github-actions":
 		err = writeGitHubActions(w, result)
+	case "gitlab-codequality":
+		err = encodeGitLabCodeQualityIssues(w, codeQualityIssues)
 	case "pretty-printer":
 		err = writePretty(w, result, verbose)
 	default:
