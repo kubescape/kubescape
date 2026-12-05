@@ -3,7 +3,13 @@ package exposure
 import "strings"
 
 // listenerRouteHostnames implements Gateway API hostname intersection.
-// DNS hostnames are compared case-insensitively and returned lowercased.
+// Upstream Gateway API CRDs enforce lowercase RFC 1123 hostnames on live
+// clusters, but unvalidated manifests can still enter via
+// FromUnstructuredGatewayAPI (e.g. attackpath.CollectInputs). Defensively,
+// DNS hostnames are normalized to lowercase so mixed-case inputs do not hide
+// exposure, while empty wildcard prefixes (".example.com") and degenerate
+// "*." patterns are rejected so malformed wildcards do not synthesize bogus
+// exposure paths.
 // Wildcards match a nonempty DNS prefix and nonempty suffix, including
 // multiple labels, but not the suffix's apex. Report the narrower hostname
 // when one side is a wildcard: a route for *.example.com on api.example.com

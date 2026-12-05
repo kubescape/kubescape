@@ -131,6 +131,62 @@ func TestCollectInputsRetainsGatewayExposure(t *testing.T) {
 	}
 }
 
+func TestCollectInputsGatewayHostnameDefensiveHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		listener string
+		route    string
+		wantHost string
+	}{
+		{"mixed-case wildcard normalized to lowercase", "*.Example.COM", "API.example.com", "api.example.com"},
+		{"empty wildcard prefix rejected", "*.example.com", ".example.com", ""},
+		{"degenerate wildcard rejected", "*.", "app.example.com.", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resources := makeResources(
+				resource(map[string]any{
+					"apiVersion": "v1", "kind": "Service",
+					"metadata": map[string]any{"name": "app", "namespace": "apps"},
+					"spec":     map[string]any{"ports": []any{map[string]any{"port": 80}}},
+				}),
+				resource(map[string]any{
+					"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+					"metadata": map[string]any{"name": "route", "namespace": "apps"},
+					"spec": map[string]any{
+						"parentRefs": []any{map[string]any{"name": "gw"}},
+						"hostnames":  []any{tc.route},
+						"rules":      []any{map[string]any{"backendRefs": []any{map[string]any{"name": "app", "port": 80}}}},
+					},
+				}),
+				resource(map[string]any{
+					"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+					"metadata": map[string]any{"name": "gw", "namespace": "apps"},
+					"spec": map[string]any{"listeners": []any{map[string]any{
+						"name": "http", "protocol": "HTTP", "port": 80, "hostname": tc.listener,
+					}}},
+				}),
+			)
+			inputs := CollectInputs(resources)
+			if len(inputs.Warnings) != 0 || inputs.ExposureIndex == nil {
+				t.Fatalf("expected valid ExposureIndex without warnings, got warnings=%v index=%v", inputs.Warnings, inputs.ExposureIndex)
+			}
+			paths, unclear := inputs.ExposureIndex.ServiceExposure(exposurepkg.ServiceRef{Namespace: "apps", Name: "app"})
+			if unclear {
+				t.Fatal("same-namespace exposure should be determinable")
+			}
+			if tc.wantHost == "" {
+				if len(paths) != 0 {
+					t.Fatalf("expected no exposure paths for malformed wildcard, got %+v", paths)
+				}
+				return
+			}
+			if len(paths) != 1 || paths[0].Host != tc.wantHost {
+				t.Fatalf("expected exposure on %q, got %+v", tc.wantHost, paths)
+			}
+		})
+	}
+}
+
 func TestCollectInputsPreservesGatewayDecodeWarnings(t *testing.T) {
 	inputs := CollectInputs(makeResources(resource(map[string]any{
 		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",

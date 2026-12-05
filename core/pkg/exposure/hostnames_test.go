@@ -284,6 +284,56 @@ func TestGatewayHostnames_UnstructuredScanBoundary(t *testing.T) {
 	}
 }
 
+func TestGatewayHostnames_UnstructuredScanBoundary_DefensiveHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		listener string
+		route    string
+		want     []string
+	}{
+		{"mixed-case wildcard normalized to lowercase", "*.Example.COM", "API.example.com", []string{"api.example.com"}},
+		{"empty wildcard prefix rejected", "*.example.com", ".example.com", nil},
+		{"degenerate wildcard pattern rejected", "*.", "app.example.com.", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := unstructuredResource(map[string]any{
+				"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+				"metadata": map[string]any{"namespace": "ns", "name": "route"},
+				"spec": map[string]any{
+					"parentRefs": []any{map[string]any{"name": "gw"}},
+					"hostnames":  []any{tc.route},
+					"rules":      []any{map[string]any{"backendRefs": []any{map[string]any{"name": "app"}}}},
+				},
+			})
+			gw := unstructuredResource(map[string]any{
+				"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+				"metadata": map[string]any{"namespace": "ns", "name": "gw"},
+				"spec": map[string]any{
+					"listeners": []any{map[string]any{"name": "web", "hostname": tc.listener}},
+				},
+			})
+			routes, gateways, errs := FromUnstructuredGatewayAPI(map[string]workloadinterface.IMetadata{
+				route.GetID(): route, gw.GetID(): gw,
+			})
+			if len(errs) != 0 || len(gateways) != 1 || len(routes) != 1 {
+				t.Fatalf("decode failed: gateways=%v routes=%v errs=%v", gateways, routes, errs)
+			}
+			idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, nil, routes, gateways, nil)
+			paths, unclear := idx.ServiceExposure(ref("ns", "app"))
+			if unclear {
+				t.Fatal("same-namespace exposure should be determinable")
+			}
+			var hosts []string
+			for _, p := range paths {
+				hosts = append(hosts, p.Host)
+			}
+			if !reflect.DeepEqual(hosts, tc.want) {
+				t.Fatalf("hosts = %v, want %v", hosts, tc.want)
+			}
+		})
+	}
+}
+
 func TestGatewayHostnames_RejectedRouteDoesNotHideDirectServiceExposure(t *testing.T) {
 	route := gatewayRoute{
 		Kind: "HTTPRoute", Namespace: "ns", Name: "route",
