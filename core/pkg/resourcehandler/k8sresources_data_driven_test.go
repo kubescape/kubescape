@@ -484,6 +484,45 @@ func TestFindScanObjectResourceDataDriven(t *testing.T) {
 	}
 }
 
+func TestFindScanObjectResource_NamespaceScopedListFallback(t *testing.T) {
+	k8sinterface.InitializeMapResourcesMock()
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "DeploymentList"},
+		unstructuredResource("apps/v1", "Deployment", "team-a", "demo"),
+		unstructuredResource("apps/v1", "Deployment", "team-b", "demo"),
+	)
+	client.PrependReactor("get", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		t.Logf("GET namespace=%q", action.GetNamespace())
+		return true, nil, apierrors.NewForbidden(gvr.GroupResource(), "demo", errors.New("GET denied"))
+	})
+	client.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		selector := action.(k8stesting.ListAction).GetListRestrictions().Fields
+		t.Logf("LIST namespace=%q, selector=%s", action.GetNamespace(), selector)
+		name, found := selector.RequiresExactMatch("metadata.name")
+		assert.True(t, found, "LIST must retain the name selector")
+		assert.Equal(t, "demo", name)
+		if action.GetNamespace() != "team-a" {
+			return true, nil, apierrors.NewForbidden(gvr.GroupResource(), "", errors.New("LIST only granted in team-a"))
+		}
+		return false, nil, nil
+	})
+
+	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}}
+	target := scanObject("apps/v1", "Deployment", "team-a", "demo")
+	workload, err := handler.findScanObjectResource(context.Background(), target, &EmptySelector{}, defaultResourceResolver)
+
+	actions := client.Actions()
+	require.Len(t, actions, 2)
+	assert.Equal(t, "get", actions[0].GetVerb())
+	assert.Equal(t, "list", actions[1].GetVerb())
+	assert.Equal(t, "team-a", actions[1].GetNamespace())
+	require.NoError(t, err)
+	require.NotNil(t, workload)
+	assert.Equal(t, "team-a", workload.GetNamespace())
+	assert.Equal(t, "demo", workload.GetName())
+}
+
 func TestPullWorkerNodesNumberDataDriven(t *testing.T) {
 	controlPlaneTaint := corev1.Taint{Key: "node-role.kubernetes.io/control-plane", Effect: corev1.TaintEffectNoSchedule}
 	masterTaint := corev1.Taint{Key: "node-role.kubernetes.io/master", Effect: corev1.TaintEffectNoSchedule}

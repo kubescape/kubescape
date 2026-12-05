@@ -968,10 +968,14 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 	// For namespaced resources where namespace is omitted (cluster-wide search across all namespaces),
 	// or as a fallback if Get failed, search via List using field selectors.
 	fieldSelectors := getNameFieldSelectorString(resource.GetName(), FieldSelectorsEqualsOperator)
-	if resource.GetNamespace() != "" && isNamespaced {
-		fieldSelectors = combineFieldSelectors(fieldSelectors, getNamespaceFieldSelectorString(resource.GetNamespace(), FieldSelectorsEqualsOperator))
+	listSelector, listScope := globalFieldSelector, resolved[0].namespaced
+	if namespace := resource.GetNamespace(); namespace != "" && isNamespaced {
+		// The target passed the namespace eligibility check above. Use its
+		// namespaced endpoint so LIST is authorized in that namespace.
+		listSelector = NewIncludeSelector(namespace)
+		listScope = &isNamespaced
 	}
-	result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, "", fieldSelectors, globalFieldSelector, resolved[0].namespaced)
+	result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, "", fieldSelectors, listSelector, listScope)
 	if len(result) == 0 && len(selectorErrs) > 0 {
 		return nil, fmt.Errorf("failed to get resource %s, reason: %w", k8sinterface.GetReadableID(resource), selectorErrs[0].err)
 	}
