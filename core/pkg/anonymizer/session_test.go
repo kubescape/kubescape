@@ -207,6 +207,56 @@ func TestTransformSession_NamespaceSummariesRedacted(t *testing.T) {
 	assert.Equal(t, cautils.ClusterScopedNamespace, clusterScoped, "the cluster-scoped marker must not be pseudonymized")
 }
 
+// TestTransformSession_TerraformLocationsRekeyed covers the map printers use
+// to resolve a Terraform failing block. It is keyed by resource ID, so
+// anonymizing the resources without re-keying it makes every line/column
+// lookup miss - SARIF related locations read this map directly instead of
+// opening a manifest, so the location data would be lost even though it
+// carries no identity that --hide/--encrypt need to remove.
+func TestTransformSession_TerraformLocationsRekeyed(t *testing.T) {
+	pod := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "my-secret-pod",
+			"namespace": "my-secret-ns",
+		},
+	})
+	oldID := pod.GetID()
+	location := cautils.SourceLocation{Line: 12, Column: 3}
+
+	session := &cautils.OPASessionObj{
+		AllResources:             map[string]workloadinterface.IMetadata{oldID: pod},
+		ResourcesResult:          make(map[string]resourcesresults.Result),
+		ResourceSource:           make(map[string]reporthandling.Source),
+		ResourcesPrioritized:     make(map[string]prioritization.PrioritizedResource),
+		ResourceAttackTracks:     make(map[string][]v1alpha1.IAttackTrack),
+		TerraformSourceLocations: map[string]cautils.SourceLocation{oldID: location},
+	}
+
+	err := transformSession(session, NewMapping(), NewMappingTransformer())
+	require.NoError(t, err)
+
+	catalog := session.GetCatalog()
+	require.NotNil(t, catalog)
+
+	var newID string
+	catalog.ForEach(func(id string, _ workloadinterface.IMetadata) bool {
+		newID = id
+		return false
+	})
+	require.NotEmpty(t, newID)
+	assert.NotEqual(t, oldID, newID)
+
+	require.Len(t, session.TerraformSourceLocations, 1)
+
+	transformed, ok := session.TerraformSourceLocations[newID]
+	require.True(t, ok, "terraform location must follow the anonymized resource ID")
+	assert.Equal(t, location.Line, transformed.Line)
+	assert.Equal(t, location.Column, transformed.Column)
+	assert.NotContains(t, session.TerraformSourceLocations, oldID)
+}
+
 // TestTransformSession_PaddedNamespaceMatchesNamespaceSummary tests that a resource
 // with padded namespace (" prod ") gets the same pseudonym as the trimmed namespace
 // summary ("prod"), preserving the join contract.

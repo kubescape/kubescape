@@ -103,6 +103,11 @@ func cloneSessionForTransform(session *cautils.OPASessionObj) (*sessionTransform
 		working.ResourceAttackTracks[resourceID] = append([]v1alpha1.IAttackTrack(nil), tracks...)
 	}
 
+	// Terraform locations are re-keyed by resource ID during anonymization.
+	// Their values are read-only, so a map copy is enough to keep the caller
+	// untouched until commit.
+	working.TerraformSourceLocations = maps.Clone(session.TerraformSourceLocations)
+
 	metadata, err := cloneJSON(session.Metadata)
 	if err != nil {
 		return nil, fmt.Errorf("clone report metadata: %w", err)
@@ -430,6 +435,7 @@ func commitTransformedSession(session *cautils.OPASessionObj, transaction *sessi
 	session.PreservedEvidenceValues = working.PreservedEvidenceValues
 	session.ResourcesPrioritized = working.ResourcesPrioritized
 	session.ResourceAttackTracks = working.ResourceAttackTracks
+	session.TerraformSourceLocations = working.TerraformSourceLocations
 	session.Metadata = working.Metadata
 	session.Report = working.Report
 	session.NamespaceSummaries = working.NamespaceSummaries
@@ -625,6 +631,20 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		newResourceAttackTracks[newID] = attackTracks
 	}
 	session.ResourceAttackTracks = newResourceAttackTracks
+
+	// Printers look Terraform locations up by the resource ID they are about
+	// to report, so the keys must move with the resources. The line/column
+	// values carry no identity and are what a hidden report still needs to
+	// point at the failing block.
+	newTerraformSourceLocations := make(map[string]cautils.SourceLocation, len(session.TerraformSourceLocations))
+	for oldID, location := range session.TerraformSourceLocations {
+		newID, err := resolveMappedID(transformer, idMapping, oldID, "ref")
+		if err != nil {
+			return err
+		}
+		newTerraformSourceLocations[newID] = location
+	}
+	session.TerraformSourceLocations = newTerraformSourceLocations
 
 	if len(session.PreservedEvidenceValues) > 0 {
 		newPreserved := make(map[string]map[string]string, len(session.PreservedEvidenceValues))
