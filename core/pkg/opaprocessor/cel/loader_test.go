@@ -803,3 +803,99 @@ func TestParseVAPDocuments_BOMAndUTF16MultiDocument(t *testing.T) {
 		assert.ErrorIs(t, err, textencoding.ErrInvalidUTF16)
 	})
 }
+
+func TestValidateVAPExpressions(t *testing.T) {
+	valid := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: valid-policy
+spec:
+  matchConditions:
+    - name: only-pods
+      expression: "object.kind == 'Pod'"
+  variables:
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+  validations:
+    - expression: "'team' in variables.labels"
+      messageExpression: "'Pod ' + object.metadata.name + ' missing team label'"
+`
+	require.NoError(t, ValidateVAPExpressions([]byte(valid)))
+	require.NoError(t, ValidateVAPExpressions())
+
+	dynamic := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: dynamic-outputs
+spec:
+  matchConditions:
+    - name: dyn-gate
+      expression: "object.metadata.enabled"
+  variables:
+    - name: dynmsg
+      expression: "object.metadata.message"
+  validations:
+    - expression: "object.spec.enabled"
+      messageExpression: "variables.dynmsg"
+`
+	require.NoError(t, ValidateVAPExpressions([]byte(dynamic)))
+
+	cases := []struct {
+		name     string
+		policyID string
+		expr     string
+		yamlBody string
+	}{
+		{
+			name:     "malformed validation",
+			policyID: "bad-val",
+			expr:     "object.spec.(",
+			yamlBody: "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: bad-val\nspec:\n  validations:\n    - expression: \"object.spec.(\"\n",
+		},
+		{
+			name:     "non-bool validation",
+			policyID: "int-val",
+			expr:     "42",
+			yamlBody: "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: int-val\nspec:\n  validations:\n    - expression: \"42\"\n",
+		},
+		{
+			name:     "malformed matchCondition",
+			policyID: "bad-mc",
+			expr:     "object.metadata.labels == (",
+			yamlBody: "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: bad-mc\nspec:\n  matchConditions:\n    - name: gate\n      expression: \"object.metadata.labels == (\"\n  validations:\n    - expression: \"true\"\n",
+		},
+		{
+			name:     "non-bool matchCondition",
+			policyID: "str-mc",
+			expr:     "'yes'",
+			yamlBody: "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: str-mc\nspec:\n  matchConditions:\n    - name: gate\n      expression: \"'yes'\"\n  validations:\n    - expression: \"true\"\n",
+		},
+		{
+			name:     "malformed variable",
+			policyID: "bad-var",
+			expr:     "object.spec.((",
+			yamlBody: "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: bad-var\nspec:\n  variables:\n    - name: v\n      expression: \"object.spec.((\"\n  validations:\n    - expression: \"true\"\n",
+		},
+		{
+			name:     "malformed messageExpression",
+			policyID: "bad-msg",
+			expr:     "object.metadata.name + (",
+			yamlBody: "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: bad-msg\nspec:\n  validations:\n    - expression: \"false\"\n      messageExpression: \"object.metadata.name + (\"\n",
+		},
+		{
+			name:     "non-string messageExpression",
+			policyID: "int-msg",
+			expr:     "42",
+			yamlBody: "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: int-msg\nspec:\n  validations:\n    - expression: \"false\"\n      messageExpression: \"42\"\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateVAPExpressions([]byte(tc.yamlBody))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.policyID)
+			assert.Contains(t, err.Error(), tc.expr)
+		})
+	}
+}

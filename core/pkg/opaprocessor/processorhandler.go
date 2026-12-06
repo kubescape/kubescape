@@ -3188,6 +3188,14 @@ func compileWithRuleDependencies(ctx context.Context, moduleName, source string,
 	return compiled, ast.RegoV0, nil
 }
 
+// ValidateRegoRule compiles ruleData (registered as moduleName) using the same
+// Rego v1-then-v0 compiler pipeline and rule dependencies as scan evaluation.
+func ValidateRegoRule(ctx context.Context, moduleName, source string) error {
+	registerOPABuiltins()
+	_, _, err := compileWithRuleDependencies(ctx, moduleName, source, false)
+	return err
+}
+
 // canonicalDepsKey returns a deterministic, unambiguous JSON representation of RegoDependenciesData.
 // json.Marshal automatically sorts map keys and safely encodes delimiters while preserving posture
 // value list order, which is required because stored data preserves slice order.

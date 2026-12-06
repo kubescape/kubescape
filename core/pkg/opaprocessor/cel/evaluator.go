@@ -564,10 +564,39 @@ func (e *Evaluator) run(ctx context.Context, prog cel.Program, activation map[st
 //
 // The budget the base env cannot give us is the shared one across a policy's
 // expressions; that is accounted at evaluation time instead (see budget.go).
-func (e *Evaluator) compileProgram(expr string) (cel.Program, error) {
+func (e *Evaluator) compileAST(expr string) (*cel.Ast, error) {
 	ast, issues := e.env.Compile(expr)
 	if issues != nil && issues.Err() != nil {
 		return nil, fmt.Errorf("compile: %w", issues.Err())
+	}
+	return ast, nil
+}
+
+// validateExpression compiles expr and verifies its static output type when
+// expectedType is non-nil. Expressions whose static output type is cel.DynType
+// (for example fields accessed through the dynamic object/variables bindings)
+// cannot be statically checked here and keep their runtime evaluation behavior.
+func (e *Evaluator) validateExpression(expr string, expectedType *cel.Type) error {
+	ast, err := e.compileAST(expr)
+	if err != nil {
+		return err
+	}
+	if _, err := e.env.Program(ast, cel.InterruptCheckFrequency(celconfig.CheckFrequency)); err != nil {
+		return fmt.Errorf("program: %w", err)
+	}
+	if expectedType != nil {
+		outType := ast.OutputType()
+		if outType != cel.DynType && !outType.IsExactType(expectedType) {
+			return fmt.Errorf("expected %s output type, got %s", expectedType, outType)
+		}
+	}
+	return nil
+}
+
+func (e *Evaluator) compileProgram(expr string) (cel.Program, error) {
+	ast, err := e.compileAST(expr)
+	if err != nil {
+		return nil, err
 	}
 
 	prog, err := e.env.Program(ast, cel.InterruptCheckFrequency(celconfig.CheckFrequency))
