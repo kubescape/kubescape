@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -134,6 +135,7 @@ func TestToScanInfo_IgnoresClientSuppliedIdentity(t *testing.T) {
 }
 
 func TestToScanInfoExceptionsCleanup(t *testing.T) {
+	withTempOutputDirs(t)
 	req := &utilsmetav1.PostScanRequest{
 		Exceptions: []armotypes.PostureExceptionPolicy{
 			{PortalBase: armotypes.PortalBase{Name: "ex"}},
@@ -166,12 +168,41 @@ func TestToScanInfo_ReturnsErrorWhenExceptionsCannotBeStaged(t *testing.T) {
 	assert.Nil(t, ids)
 }
 
+// TestToScanInfo_StagesExceptionsUnderOutputDir checks that exceptions are
+// staged under OutputDir, so the scan works without a writable temp dir.
+func TestToScanInfo_StagesExceptionsUnderOutputDir(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	for _, env := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(env, missing)
+	}
+	withTempOutputDirs(t)
+	exceptions := []armotypes.PostureExceptionPolicy{
+		{PolicyType: "postureExceptionPolicy", PortalBase: armotypes.PortalBase{Name: "ex"}},
+	}
+
+	s, _, err := ToScanInfo(&utilsmetav1.PostScanRequest{Exceptions: exceptions})
+	require.NoError(t, err)
+	t.Cleanup(s.Cleanup)
+
+	rel, err := filepath.Rel(OutputDir, s.UseExceptions)
+	require.NoError(t, err)
+	assert.Equal(t, exceptionsStagingDirName, filepath.Dir(rel), "exceptions must be staged under OutputDir")
+	buf, err := os.ReadFile(s.UseExceptions)
+	require.NoError(t, err)
+	var got []armotypes.PostureExceptionPolicy
+	require.NoError(t, json.Unmarshal(buf, &got))
+	assert.Equal(t, exceptions, got)
+	_, err = os.Stat(missing)
+	assert.True(t, os.IsNotExist(err), "nothing may be written to the temp dir")
+}
+
 func TestSaveExceptions(t *testing.T) {
+	dir := t.TempDir()
 	{
 		exceptions := []armotypes.PostureExceptionPolicy{
 			{PolicyType: "postureExceptionPolicy", PortalBase: armotypes.PortalBase{Name: "ex-A"}},
 		}
-		path, err := saveExceptions(exceptions)
+		path, err := saveExceptions(dir, exceptions)
 		require.NoError(t, err)
 		defer os.Remove(path)
 
@@ -183,11 +214,11 @@ func TestSaveExceptions(t *testing.T) {
 	}
 	{
 		exceptions := []armotypes.PostureExceptionPolicy{{PortalBase: armotypes.PortalBase{Name: "ex"}}}
-		p1, err := saveExceptions(exceptions)
+		p1, err := saveExceptions(dir, exceptions)
 		require.NoError(t, err)
 		defer os.Remove(p1)
 
-		p2, err := saveExceptions(exceptions)
+		p2, err := saveExceptions(dir, exceptions)
 		require.NoError(t, err)
 		defer os.Remove(p2)
 
@@ -196,6 +227,7 @@ func TestSaveExceptions(t *testing.T) {
 }
 
 func TestSaveExceptionsConcurrent(t *testing.T) {
+	dir := t.TempDir()
 	const goroutines = 32
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -209,7 +241,7 @@ func TestSaveExceptionsConcurrent(t *testing.T) {
 			exceptions := []armotypes.PostureExceptionPolicy{
 				{PortalBase: armotypes.PortalBase{Name: "ex-" + string(rune('A'+id))}},
 			}
-			path, err := saveExceptions(exceptions)
+			path, err := saveExceptions(dir, exceptions)
 			if err != nil {
 				errs <- err
 				return
