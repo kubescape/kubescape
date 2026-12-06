@@ -443,4 +443,41 @@ spec:
 		require.False(t, res.IsError, text)
 		assert.Contains(t, text, "custom-shared-v0")
 	})
+
+	t.Run("preserves uniformly indented custom_policy_yaml and rejects unsupported rule languages", func(t *testing.T) {
+		indentedYAML := "  apiVersion: admissionregistration.k8s.io/v1\n  kind: ValidatingAdmissionPolicy\n  metadata:\n    name: indented-check\n  spec:\n    validations:\n      - expression: \"has(object.metadata.labels)\"\n"
+		filters, toolErr := ksServer.parseManifestFilters(map[string]any{
+			"custom_policy_yaml": indentedYAML,
+		})
+		require.Nil(t, toolErr)
+		assert.Equal(t, indentedYAML, filters.customPolicyYAML)
+
+		pyRuleDir := filepath.Join(workspace, "python-rule")
+		require.NoError(t, os.MkdirAll(pyRuleDir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(pyRuleDir, "rule.metadata.json"), []byte(`{"name":"py-rule","ruleLanguage":"python"}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(pyRuleDir, "raw.rego"), []byte("print('hello')\n"), 0o600))
+
+		_, pyErr := ksServer.parseLocalIaCFilters(map[string]any{
+			"custom_rules": pyRuleDir,
+		})
+		require.NotNil(t, pyErr)
+		assert.Contains(t, toolResultText(t, pyErr), string(ErrCodeInvalidArgument))
+	})
+
+	t.Run("custom_rules snapshot digest isolates cache key when file contents change", func(t *testing.T) {
+		snapFile := filepath.Join(workspace, "snap-rule.rego")
+		require.NoError(t, os.WriteFile(snapFile, []byte("package armo_builtins\ndeny := []\n"), 0o600))
+
+		f1, err1 := ksServer.parseLocalIaCFilters(map[string]any{"custom_rules": snapFile})
+		require.Nil(t, err1)
+
+		f1Same, errSame := ksServer.parseLocalIaCFilters(map[string]any{"custom_rules": snapFile})
+		require.Nil(t, errSame)
+		assert.Equal(t, f1.keySuffix(), f1Same.keySuffix())
+
+		require.NoError(t, os.WriteFile(snapFile, []byte("# @baseScore 9\npackage armo_builtins\ndeny := []\n"), 0o600))
+		f2, err2 := ksServer.parseLocalIaCFilters(map[string]any{"custom_rules": snapFile})
+		require.Nil(t, err2)
+		assert.NotEqual(t, f1.keySuffix(), f2.keySuffix())
+	})
 }

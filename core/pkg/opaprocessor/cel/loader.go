@@ -9,6 +9,7 @@ import (
 	"io"
 	"sync"
 
+	celgo "github.com/google/cel-go/cel"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -331,21 +332,21 @@ func ValidateVAPExpressions(vapYAMLs ...[]byte) error {
 		for _, doc := range docs {
 			vap := doc.VAP
 			for _, mc := range vap.matchConditions {
-				if _, err := eval.compileProgram(mc.Expression); err != nil {
+				if err := eval.validateExpression(mc.Expression, celgo.BoolType); err != nil {
 					return fmt.Errorf("ValidatingAdmissionPolicy %q matchCondition %q (%s): %w", vap.PolicyName, mc.Name, mc.Expression, err)
 				}
 			}
 			for _, v := range vap.Variables {
-				if _, err := eval.compileProgram(v.Expression); err != nil {
+				if err := eval.validateExpression(v.Expression, nil); err != nil {
 					return fmt.Errorf("ValidatingAdmissionPolicy %q variable %q (%s): %w", vap.PolicyName, v.Name, v.Expression, err)
 				}
 			}
 			for i, val := range vap.Validations {
-				if _, err := eval.compileProgram(val.Expression); err != nil {
+				if err := eval.validateExpression(val.Expression, celgo.BoolType); err != nil {
 					return fmt.Errorf("ValidatingAdmissionPolicy %q validation[%d] (%s): %w", vap.PolicyName, i, val.Expression, err)
 				}
 				if val.MessageExpression != "" {
-					if _, err := eval.compileProgram(val.MessageExpression); err != nil {
+					if err := eval.validateExpression(val.MessageExpression, celgo.StringType); err != nil {
 						return fmt.Errorf("ValidatingAdmissionPolicy %q messageExpression[%d] (%s): %w", vap.PolicyName, i, val.MessageExpression, err)
 					}
 				}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -40,12 +41,13 @@ type scanFilterArgs struct {
 	honorInlineExceptions bool
 	exceptions            string
 	customRules           string
+	customRulesDigest     string
 	customPolicyYAML      string
 	customRulesFramework  *reporthandling.Framework
 }
 
 func (f scanFilterArgs) keySuffix() string {
-	parts := make([]string, 0, 11)
+	parts := make([]string, 0, 12)
 	if f.minSeverity != "" {
 		parts = append(parts, "minSev="+url.QueryEscape(f.minSeverity))
 	}
@@ -77,6 +79,9 @@ func (f scanFilterArgs) keySuffix() string {
 	}
 	if f.customRules != "" {
 		parts = append(parts, "customRules="+url.QueryEscape(f.customRules))
+		if f.customRulesDigest != "" {
+			parts = append(parts, "customRulesHash="+f.customRulesDigest)
+		}
 	}
 	if f.customPolicyYAML != "" {
 		sum := sha256.Sum256([]byte(f.customPolicyYAML))
@@ -343,16 +348,25 @@ func parseScanFilterArgs(arguments map[string]any, activeNamespace string) (scan
 	}
 	filters.customRules = customRules
 
-	if rawInlinePolicy, ok := arguments["custom_policy_yaml"].(string); ok && len(rawInlinePolicy) > maxManifestBytes {
-		return filters, mcpToolError(ErrCodeInvalidArgument,
-			fmt.Sprintf("custom_policy_yaml exceeds maximum allowed size of %d bytes", maxManifestBytes),
-			map[string]any{"argument": "custom_policy_yaml"})
+	if rawInlinePolicy, exists := arguments["custom_policy_yaml"]; exists && rawInlinePolicy != nil {
+		rawPolicy, ok := rawInlinePolicy.(string)
+		if !ok {
+			return filters, mcpToolError(ErrCodeInvalidArgument,
+				"custom_policy_yaml argument must be a string",
+				map[string]any{"argument": "custom_policy_yaml"})
+		}
+		if len(rawPolicy) > maxManifestBytes {
+			return filters, mcpToolError(ErrCodeInvalidArgument,
+				fmt.Sprintf("custom_policy_yaml exceeds maximum allowed size of %d bytes", maxManifestBytes),
+				map[string]any{"argument": "custom_policy_yaml"})
+		}
+		// Preserve exact YAML indentation (leading whitespace on line 1 can be
+		// meaningful if every root key is uniformly indented); TrimSpace only
+		// detects an empty/whitespace-only argument.
+		if strings.TrimSpace(rawPolicy) != "" {
+			filters.customPolicyYAML = rawPolicy
+		}
 	}
-	customPolicyYAML, toolErr := mcpStringArg(arguments, "custom_policy_yaml")
-	if toolErr != nil {
-		return filters, toolErr
-	}
-	filters.customPolicyYAML = customPolicyYAML
 
 	return filters, nil
 }
@@ -432,6 +446,7 @@ func (ksServer *KubescapeMcpserver) resolveCustomRulesFilters(filters *scanFilte
 		}
 		filters.customRules = resolved
 		filters.customRulesFramework = fw
+		filters.customRulesDigest = frameworkSnapshotDigest(fw)
 	}
 	if filters.customPolicyYAML != "" {
 		fw, err := getter.LoadCustomRulesFromVAPYAML([]byte(filters.customPolicyYAML))
@@ -462,7 +477,7 @@ func validateCustomRules(ctx context.Context, fw *reporthandling.Framework) erro
 				continue
 			}
 			if rule.RuleLanguage != "" && rule.RuleLanguage != reporthandling.RegoLanguage && rule.RuleLanguage != reporthandling.RegoLanguage2 {
-				continue
+				return fmt.Errorf("control %s: unsupported rule language %q", control.ControlID, rule.RuleLanguage)
 			}
 			moduleName := rule.Name
 			if moduleName == "" {
@@ -477,6 +492,18 @@ func validateCustomRules(ctx context.Context, fw *reporthandling.Framework) erro
 		return err
 	}
 	return nil
+}
+
+func frameworkSnapshotDigest(fw *reporthandling.Framework) string {
+	if fw == nil {
+		return ""
+	}
+	raw, err := json.Marshal(fw)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func verifyCustomRulesTreeContained(workspaceDir, rootPath string) error {
