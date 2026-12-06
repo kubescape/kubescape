@@ -73,7 +73,7 @@ func GetVersionCmd(ks meta.IKubescape, version, commit, date string) *cobra.Comm
 
 				out := cmd.OutOrStdout()
 				colored := termcolor.Enabled(out)
-				chalk := colorBuilder(colored)
+				chalk := termcolor.Builder(colored)
 
 				verStr := version
 				commitStr := commit

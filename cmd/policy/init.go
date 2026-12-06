@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/jwalton/gchalk"
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/pkg/policytest"
 	"github.com/kubescape/kubescape/v4/internal/termcolor"
@@ -63,10 +62,11 @@ func runPolicyInit(cmd *cobra.Command, path string, opts policytest.ScaffoldOpti
 
 	out := cmd.OutOrStdout()
 	colored := termcolor.Enabled(out)
+	chalk := termcolor.Builder(colored)
 
 	for _, file := range files {
 		if colored {
-			fmt.Fprintf(out, "%s %s\n", gchalk.WithBrightGreen().Bold("wrote"), gchalk.BrightCyan(file))
+			fmt.Fprintf(out, "%s %s\n", chalk.WithBrightGreen().Bold("wrote"), chalk.BrightCyan(file))
 		} else {
 			fmt.Fprintf(out, "wrote %s\n", file)
 		}
@@ -76,7 +76,7 @@ func runPolicyInit(cmd *cobra.Command, path string, opts policytest.ScaffoldOpti
 	}
 
 	if colored {
-		cmdStr := gchalk.WithBrightWhite().Bold(fmt.Sprintf("%s policy test %s", cmd.Root().Name(), path))
+		cmdStr := chalk.WithBrightWhite().Bold(fmt.Sprintf("%s policy test %s", cmd.Root().Name(), path))
 		fmt.Fprintf(out, "\nRun '%s' to verify.\n", cmdStr)
 	} else {
 		fmt.Fprintf(out, "\nRun '%s policy test %s' to verify.\n", cmd.Root().Name(), path)

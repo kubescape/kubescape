@@ -45,7 +45,7 @@ func EnvLevel() (gchalk.ColorLevel, bool) {
 		return gchalk.LevelNone, true
 	}
 	n, err := strconv.Atoi(val)
-	if err != nil && !errors.Is(err, strconv.ErrRange) {
+	if err != nil && (!errors.Is(err, strconv.ErrRange) || !isInteger(val)) {
 		return gchalk.LevelNone, true
 	}
 	switch {
@@ -58,6 +58,41 @@ func EnvLevel() (gchalk.ColorLevel, bool) {
 	default:
 		return gchalk.LevelBasic, true
 	}
+}
+
+// isInteger reports whether s is a decimal integer with an optional sign, of
+// any length. strconv.Atoi reports ErrRange for a long value before it reads
+// a trailing non-digit, so an overflowing value is checked here.
+func isInteger(s string) bool {
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "+"), "-")
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// Builder returns a gchalk.Builder for output that Enabled decided on.
+//
+// gchalk sets its global level once at startup and turns color off for any
+// NO_COLOR, including an empty one, so styling through the package-level
+// gchalk functions can disagree with Enabled. When colored is false the
+// builder emits plain text. When colored is true it uses gchalk's level, or
+// basic color if gchalk turned color off and the terminal handles ANSI
+// sequences.
+func Builder(colored bool) *gchalk.Builder {
+	if !colored {
+		return gchalk.New(gchalk.ForceLevel(gchalk.LevelNone))
+	}
+	level := gchalk.GetLevel()
+	if level <= gchalk.LevelNone && supportsVirtualTerminal() {
+		level = gchalk.LevelBasic
+	}
+	return gchalk.New(gchalk.ForceLevel(level))
 }
 
 // Enabled reports whether output written to w should be colored.

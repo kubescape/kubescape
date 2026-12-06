@@ -68,6 +68,10 @@ func TestEnvLevel(t *testing.T) {
 		{name: "FORCE_COLOR=3", forceColor: ptr("3"), wantLevel: gchalk.LevelAnsi16m, wantSet: true},
 		{name: "FORCE_COLOR out of int range", forceColor: ptr("99999999999999999999"), wantLevel: gchalk.LevelAnsi16m, wantSet: true},
 		{name: "FORCE_COLOR not a number", forceColor: ptr("yes"), wantLevel: gchalk.LevelNone, wantSet: true},
+		{name: "FORCE_COLOR out of int range with trailing text", forceColor: ptr("99999999999999999999x"), wantLevel: gchalk.LevelNone, wantSet: true},
+		{name: "FORCE_COLOR negative out of int range", forceColor: ptr("-99999999999999999999"), wantLevel: gchalk.LevelBasic, wantSet: true},
+		{name: "FORCE_COLOR negative out of int range with trailing text", forceColor: ptr("-99999999999999999999x"), wantLevel: gchalk.LevelNone, wantSet: true},
+		{name: "FORCE_COLOR sign only", forceColor: ptr("+"), wantLevel: gchalk.LevelNone, wantSet: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -158,3 +162,30 @@ func TestEnabledNilWriters(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+func TestBuilder(t *testing.T) {
+	orig := gchalk.GetLevel()
+	t.Cleanup(func() { gchalk.SetLevel(orig) })
+
+	t.Run("uncolored builder emits plain text", func(t *testing.T) {
+		gchalk.SetLevel(gchalk.LevelAnsi256)
+		assert.Equal(t, "v4.0.0", Builder(false).Green("v4.0.0"))
+	})
+
+	t.Run("colored builder keeps gchalk's level", func(t *testing.T) {
+		gchalk.SetLevel(gchalk.LevelAnsi256)
+		assert.Equal(t, gchalk.LevelAnsi256, Builder(true).GetLevel())
+	})
+
+	t.Run("colored builder colors when gchalk turned color off at startup", func(t *testing.T) {
+		// What gchalk does for an empty NO_COLOR.
+		gchalk.SetLevel(gchalk.LevelNone)
+		b := Builder(true)
+		if supportsVirtualTerminal() {
+			assert.Equal(t, gchalk.LevelBasic, b.GetLevel())
+			assert.Contains(t, b.Green("v4.0.0"), "\x1b[")
+		} else {
+			assert.Equal(t, gchalk.LevelNone, b.GetLevel())
+		}
+	})
+}

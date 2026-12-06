@@ -6,7 +6,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/jwalton/gchalk"
 	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"gopkg.in/yaml.v3"
 )
@@ -63,6 +62,7 @@ func formatConfigOutputYAML(cfg *ConfigObj, includeEmpty bool) ([]byte, error) {
 func formatConfigOutputText(cfg *ConfigObj, includeEmpty bool) ([]byte, error) {
 	var lines []string
 	colored := termcolor.Enabled(os.Stdout)
+	chalk := termcolor.Builder(colored)
 
 	for _, field := range ConfigOutputFields(cfg) {
 		if !includeEmpty && field.Value == "" {
@@ -75,13 +75,13 @@ func formatConfigOutputText(cfg *ConfigObj, includeEmpty bool) ([]byte, error) {
 		isSecret := field.Name == "accessKey" && field.Value != ""
 
 		if colored {
-			key = gchalk.WithBrightCyan().Bold(field.Name)
+			key = chalk.WithBrightCyan().Bold(field.Name)
 			if isEmpty {
-				val = gchalk.Yellow("<not set>")
+				val = chalk.Yellow("<not set>")
 			} else if isSecret {
-				val = gchalk.Yellow(field.Value)
+				val = chalk.Yellow(field.Value)
 			} else {
-				val = gchalk.BrightWhite(field.Value)
+				val = chalk.BrightWhite(field.Value)
 			}
 		} else if isEmpty {
 			val = "<not set>"

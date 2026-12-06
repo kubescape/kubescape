@@ -96,7 +96,7 @@ func GetUpdateCmd(ks meta.IKubescape) *cobra.Command {
 			// Checking the user's version of kubescape to the latest release
 			out := cmd.OutOrStdout()
 			useColor := termcolor.Enabled(out)
-			chalk := colorBuilder(useColor)
+			chalk := termcolor.Builder(useColor)
 
 			if isDevelopmentBuild(versioncheck.BuildNumber) {
 				msg := "Nothing to update: you are running the development version"
