@@ -382,6 +382,21 @@ func podObject(ns, name string, annotations map[string]any, spec map[string]any)
 
 var mirrorAnnotation = map[string]any{corev1.MirrorPodAnnotationKey: "0f1e2d3c4b5a"}
 
+func mirrorPodObject(ns, name string, spec map[string]any) map[string]any {
+	pod := podObject(ns, name, mirrorAnnotation, spec)
+	pod["spec"].(map[string]any)["nodeName"] = "node1"
+	pod["metadata"].(map[string]any)["ownerReferences"] = []any{
+		map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Node",
+			"name":       "node1",
+			"uid":        "node-uid",
+			"controller": true,
+		},
+	}
+	return pod
+}
+
 func TestResolveServiceAccount_MirrorPodHasNoServiceAccountIdentity(t *testing.T) {
 	// kube-system/default exists and would grant a token: it must not be used.
 	sas := saIndex(saWith("kube-system", "default", nil), saWith("kube-system", "worker", nil))
@@ -397,7 +412,7 @@ func TestResolveServiceAccount_MirrorPodHasNoServiceAccountIdentity(t *testing.T
 	}
 	for name, spec := range cases {
 		t.Run(name, func(t *testing.T) {
-			got := ResolveServiceAccount(etcd, podObject("kube-system", "etcd-node1", mirrorAnnotation, spec), sas)
+			got := ResolveServiceAccount(etcd, mirrorPodObject("kube-system", "etcd-node1", spec), sas)
 
 			if got.Resolved {
 				t.Fatalf("Resolved = true (%s/%s), want an unresolved mirror Pod", got.Namespace, got.Name)
@@ -407,6 +422,50 @@ func TestResolveServiceAccount_MirrorPodHasNoServiceAccountIdentity(t *testing.T
 			}
 			if !strings.Contains(got.Reason, "static (mirror) Pod") {
 				t.Errorf("Reason = %q, want it to name the static/mirror Pod", got.Reason)
+			}
+		})
+	}
+}
+
+func TestResolveServiceAccount_UnverifiedMirrorMarkerDoesNotSkipPod(t *testing.T) {
+	sas := saIndex(saWith("shop", "default", nil))
+	w := vulnexposure.Workload{Namespace: "shop", Kind: "Pod", Name: "p"}
+
+	cases := []struct {
+		name       string
+		marker     string
+		nodeName   string
+		ownerName  string
+		ownerUID   string
+		controller bool
+	}{
+		{name: "marker without node owner", marker: "hash"},
+		{name: "empty marker with node owner", nodeName: "node1", ownerName: "node1", ownerUID: "node-uid", controller: true},
+		{name: "owner references a different node", marker: "hash", nodeName: "node1", ownerName: "node2", ownerUID: "node-uid", controller: true},
+		{name: "owner has no UID", marker: "hash", nodeName: "node1", ownerName: "node1", controller: true},
+		{name: "owner is not the controller", marker: "hash", nodeName: "node1", ownerName: "node1", ownerUID: "node-uid"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			annotations := map[string]any{corev1.MirrorPodAnnotationKey: tc.marker}
+			spec := map[string]any{}
+			pod := podObject("shop", "p", annotations, spec)
+			meta := pod["metadata"].(map[string]any)
+			if tc.nodeName != "" {
+				spec["nodeName"] = tc.nodeName
+				meta["ownerReferences"] = []any{
+					map[string]any{
+						"apiVersion": "v1",
+						"kind":       "Node",
+						"name":       tc.ownerName,
+						"uid":        tc.ownerUID,
+						"controller": tc.controller,
+					},
+				}
+			}
+			got := ResolveServiceAccount(w, pod, sas)
+			if !got.Resolved || got.Name != "default" || got.Origin != OriginDefaulted || got.Token != TokenMounted {
+				t.Errorf("got %+v, want the normal Pod identity to resolve", got)
 			}
 		})
 	}

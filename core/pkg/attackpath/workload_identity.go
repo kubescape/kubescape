@@ -16,8 +16,7 @@ import (
 // mounts the automatic token volume. The plugin skips a container that already
 // has a volumeMount at exactly this path.
 //
-//nolint:gosec // G101: a mount path, not a credential
-const serviceAccountTokenMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+const serviceAccountTokenMountPath = "/var/run/secrets/kubernetes.io/serviceaccount" // #nosec G101 -- mount path, not a credential
 
 // supportedWorkloadKinds are the kinds whose pod spec the resolver reads. They
 // match the kinds the vulnerability-exposure tool resolves a workload for.
@@ -126,7 +125,8 @@ func ResolveServiceAccount(w vulnexposure.Workload, obj map[string]any, serviceA
 	// a mirror Pod for it. Nothing assigns that Pod a ServiceAccount, so
 	// "default" would be fabricated and another identity's RBAC attached to
 	// it. Decide this before any ServiceAccount defaulting, from the
-	// annotation alone: a mirror Pod has no ServiceAccount to read.
+	// annotation and the matching Node owner reference: a mirror Pod has no
+	// ServiceAccount to read. A marker without that ownership is not sufficient.
 	if w.Kind == "Pod" && isMirrorPod(obj) {
 		return ServiceAccountResolution{Reason: fmt.Sprintf("Pod %s/%s is a static (mirror) Pod: no ServiceAccount is assigned to it, so no ServiceAccount identity is resolved", w.Namespace, w.Name)}
 	}
@@ -153,16 +153,41 @@ func ResolveServiceAccount(w vulnexposure.Workload, obj map[string]any, serviceA
 	return res
 }
 
-// isMirrorPod reports whether a Pod object carries the annotation the kubelet
-// sets on the mirror Pod of a static pod.
+// isMirrorPod reports whether a Pod has the kubelet's non-empty mirror marker
+// and a matching Node owner reference. The annotation alone is user-controlled.
 func isMirrorPod(obj map[string]any) bool {
 	annotations, _, _ := unstructured.NestedFieldNoCopy(obj, "metadata", "annotations")
 	m, ok := annotations.(map[string]any)
 	if !ok {
 		return false
 	}
-	_, mirror := m[corev1.MirrorPodAnnotationKey]
-	return mirror
+	marker, ok := m[corev1.MirrorPodAnnotationKey].(string)
+	if !ok || marker == "" {
+		return false
+	}
+	nodeName, _, _ := unstructured.NestedString(obj, "spec", "nodeName")
+	if nodeName == "" {
+		return false
+	}
+	ownerReferences, _, err := unstructured.NestedSlice(obj, "metadata", "ownerReferences")
+	if err != nil {
+		return false
+	}
+	for _, ownerReference := range ownerReferences {
+		owner, ok := ownerReference.(map[string]any)
+		if !ok {
+			continue
+		}
+		apiVersion, _ := owner["apiVersion"].(string)
+		kind, _ := owner["kind"].(string)
+		name, _ := owner["name"].(string)
+		uid, _ := owner["uid"].(string)
+		controller, _ := owner["controller"].(bool)
+		if apiVersion == "v1" && kind == "Node" && name == nodeName && uid != "" && controller {
+			return true
+		}
+	}
+	return false
 }
 
 // serviceAccountName returns the effective ServiceAccount name of a pod spec.

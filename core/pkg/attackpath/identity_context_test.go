@@ -580,11 +580,7 @@ func TestCorrelateIdentity_MirrorPodNeverReceivesAnotherIdentitysPermissions(t *
 	)
 	etcd := wl("kube-system", "Pod", "etcd-node1")
 	objects := map[vulnexposure.Workload]map[string]any{
-		etcd: {
-			"kind":     "Pod",
-			"metadata": map[string]any{"namespace": "kube-system", "name": "etcd-node1", "annotations": map[string]any{corev1.MirrorPodAnnotationKey: "hash"}},
-			"spec":     map[string]any{"containers": []any{map[string]any{"name": "etcd"}}},
-		},
+		etcd: mirrorPodObject("kube-system", "etcd-node1", map[string]any{"containers": []any{map[string]any{"name": "etcd"}}}),
 	}
 
 	identities, unresolved := ResolveWorkloadIdentities(objects, []vulnexposure.Workload{etcd}, NewServiceAccountIndex([]corev1.ServiceAccount{saObj("kube-system", "default")}))
