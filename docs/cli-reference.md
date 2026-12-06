@@ -731,14 +731,19 @@ Scan coverage gaps (skipped or unevaluated controls, missing GVR permissions, pa
 
 ### PolicyReport namespaces
 
-For manifest scans, `--format policyreport` uses `default` for resources that
-are namespaced and whose manifests omit `metadata.namespace`. The scope of a
-built-in kind comes from the Kubernetes API types Kubescape is built with, for
-any API version of the kind (for example `autoscaling/v2`
-`HorizontalPodAutoscaler`). Kinds those types don't cover fall back to the
-bundled Kubernetes OpenAPI schema, and a kind neither one knows, such as a
-custom resource, is treated as cluster-scoped. Set `metadata.namespace` in the
-manifest if the report should reference another namespace.
+For manifest scans, `--format policyreport` uses the manifest's
+`metadata.namespace` when set. If it is omitted, Kubescape uses `default`
+for kinds it recognizes as namespaced, such as `autoscaling/v2`
+`HorizontalPodAutoscaler`. Kubescape looks up built-in resources by API group
+and kind across versions using client-go's typed resource interfaces that
+expose a `Get` method. If that lookup misses, Kubescape checks kyaml's
+bundled Kubernetes OpenAPI schema.
+
+If neither source knows the scope, Kubescape leaves the namespace empty and
+includes the finding in a `ClusterPolicyReport`. This can happen with custom
+resources and with the create-only built-in `authorization.k8s.io/v1`
+`LocalSubjectAccessReview`. To get a `PolicyReport` for that resource, set
+`metadata.namespace` explicitly, even if the intended namespace is `default`.
 
 ### OpenTelemetry export
 
