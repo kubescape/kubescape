@@ -1521,6 +1521,9 @@ func (k8sHandler *K8sResourceHandler) pullSingleResourceInto(ctx context.Context
 	fieldSelectors := make([]string, len(queryNamespaces))
 	if len(queryNamespaces) == 0 {
 		fieldSelectors = fieldSelector.GetNamespacesSelectors(resource, namespaced)
+		if len(fieldSelectors) == 0 {
+			return []selectorFailure{{err: fmt.Errorf("cannot apply namespace filters to %s: unknown resource scope", resource)}}, nil
+		}
 	}
 
 	for i := range fieldSelectors {

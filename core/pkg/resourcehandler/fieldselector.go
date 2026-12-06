@@ -34,6 +34,8 @@ func splitNamespaces(s string) []string {
 }
 
 type IFieldSelector interface {
+	// GetNamespacesSelectors returns one field selector per LIST query, or nil
+	// if the namespace filter cannot be applied safely.
 	GetNamespacesSelectors(*schema.GroupVersionResource, *bool) []string
 	// GetNamespaceScopedQueries returns the namespaces whose namespaced
 	// collection endpoint the scan may address directly for this resource,
@@ -167,6 +169,12 @@ func isCoreNamespaceResource(resource *schema.GroupVersionResource) bool {
 	return resource != nil && resource.Group == "" && resource.Resource == "namespaces"
 }
 
+// The static scope table is keyed by resource plural. Its entry for core
+// Namespaces cannot determine the scope of another group's namespaces resource.
+func isCustomNamespaceResourceWithUnknownScope(resource *schema.GroupVersionResource, namespaced *bool) bool {
+	return namespaced == nil && resource != nil && resource.Group != "" && resource.Resource == "namespaces"
+}
+
 // isNamespacedTarget reports whether resource is served under a namespaced
 // endpoint, preferring the scope discovery reported and falling back to
 // k8s-interface's static table when it did not.
@@ -188,6 +196,9 @@ func (es *ExcludeSelector) GetNamespacesSelectors(resource *schema.GroupVersionR
 	for n := range strings.SplitSeq(es.namespace, FieldSelectorsSeparator) {
 		n = strings.TrimSpace(n)
 		if n != "" {
+			if isCustomNamespaceResourceWithUnknownScope(resource, namespaced) {
+				return nil
+			}
 			fieldSelectors = combineFieldSelectors(fieldSelectors, getNamespacesSelectorWithOptionalScope(resource, n, FieldSelectorsNotEqualsOperator, namespaced))
 		}
 	}
@@ -195,17 +206,18 @@ func (es *ExcludeSelector) GetNamespacesSelectors(resource *schema.GroupVersionR
 
 }
 
-// GetNamespacesSelectors returns one field selector per query the collection has
-// to run for this resource. It never returns an empty slice: pullSingleResource
-// runs one query per entry, so no entry means the resource is never listed, and
-// a resource that is never listed leaves no failure behind either — the scan
-// reports it as collected and empty, and every control over it reads as clean.
+// GetNamespacesSelectors returns one field selector per query. An empty
+// selector string requests an unfiltered LIST, while nil tells the collector
+// that the requested namespace filter cannot be applied safely.
 func (is *IncludeSelector) GetNamespacesSelectors(resource *schema.GroupVersionResource, namespaced *bool) []string {
 	fieldSelectors := []string{}
 	for n := range strings.SplitSeq(is.namespace, FieldSelectorsSeparator) {
 		n = strings.TrimSpace(n)
 		if n == "" {
 			continue
+		}
+		if isCustomNamespaceResourceWithUnknownScope(resource, namespaced) {
+			return nil
 		}
 		sel := getNamespacesSelectorWithOptionalScope(resource, n, FieldSelectorsEqualsOperator, namespaced)
 		if sel == "" {
