@@ -51,6 +51,8 @@ func TestRejectSymlinkInPath(t *testing.T) {
 		{name: "parent directory reference through a symlinked directory", path: filepath.Join(base, "dirlink") + string(filepath.Separator) + ".." + string(filepath.Separator) + "summary.md", wantErr: `".."`},
 		{name: "relative parent directory reference", path: ".." + string(filepath.Separator) + "summary.md", wantErr: `".."`},
 		{name: "a name that only starts with two dots", path: filepath.Join(realDir, "..summary.md")},
+		// U+012F truncated to a byte is '/', which would turn "į..į" into a ".." component.
+		{name: "non-ASCII name around two dots", path: filepath.Join(realDir, "build\u012f..\u012fcache", "summary.md")},
 		{name: "symlinked file", path: filepath.Join(realDir, "filelink.md"), wantErr: "filelink.md"},
 		{name: "file under a symlinked directory", path: filepath.Join(base, "dirlink", "summary.md"), wantErr: "dirlink", userSymlinkDir: true},
 		{name: "new file under a symlinked directory", path: filepath.Join(base, "dirlink", "new.md"), wantErr: "dirlink", userSymlinkDir: true},
