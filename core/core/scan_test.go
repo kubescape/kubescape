@@ -2908,3 +2908,42 @@ func TestCheckDirectoryCollision_SymlinkedRootRespectsExclusions(t *testing.T) {
 		assert.NoError(t, err)
 	})
 }
+func TestIsGenuineManifest_Helmignore(t *testing.T) {
+	dir := t.TempDir()
+	helmignore := filepath.Join(dir, ".helmignore")
+	require.NoError(t, os.WriteFile(helmignore, []byte("charts/\n"), 0o600))
+
+	isManifest, err := isGenuineManifest(helmignore)
+	require.NoError(t, err)
+	assert.True(t, isManifest)
+}
+func TestGetOutputPrinters_OutputSafetyRejectsHelmignoreOverwrite(t *testing.T) {
+	helmignoreContent := []byte("charts/\n*.tmp\n")
+	manifestContent := []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\ndata:\n  key: value\n")
+
+	t.Run("hardlink alias in scanned directory", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "src")
+		require.NoError(t, os.MkdirAll(src, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(src, ".helmignore"), helmignoreContent, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(src, "cm.yaml"), manifestContent, 0o600))
+
+		output := filepath.Join(dir, "out.json")
+		require.NoError(t, os.Link(filepath.Join(src, ".helmignore"), output))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.JsonFormat,
+			Output:        output,
+			InputPatterns: []string{src},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite")
+		assert.Nil(t, printers)
+
+		got, err := os.ReadFile(filepath.Join(src, ".helmignore"))
+		require.NoError(t, err)
+		assert.Equal(t, helmignoreContent, got)
+	})
+}
