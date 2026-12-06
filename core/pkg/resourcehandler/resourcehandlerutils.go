@@ -82,8 +82,15 @@ func getQueryableResourceMapFromPoliciesWithWarned(frameworks []reporthandling.F
 						continue
 					}
 				}
+				// Retain which rules requested each GVR. Collection alone does
+				// not mean a controller can stand in for its child for every rule.
+				ruleQueries := make(QueryableResources)
 				for i := range rule.Match {
-					updateQueryableResourcesMapFromRuleMatchObject(&rule.Match[i], resourcesFilterMap, queryableResources, namespace, resolver)
+					updateQueryableResourcesMapFromRuleMatchObject(&rule.Match[i], resourcesFilterMap, ruleQueries, namespace, resolver)
+				}
+				for _, qr := range ruleQueries {
+					qr.rules = []string{rule.Name}
+					queryableResources.Add(qr)
 				}
 				addCELNamespaceQuery(rule, resource, namespace, queryableResources, resolver)
 			}
