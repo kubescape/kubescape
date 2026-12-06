@@ -65,7 +65,7 @@ func writeGitHubActions(w io.Writer, result pss.NamespaceResult) error {
 
 func buildGitHubActionsProps(src *pss.Source, title string) string {
 	var parts []string
-	if src != nil && src.File != "" {
+	if src != nil && src.File != "" && printer.StripWorkflowControls(src.File) == src.File {
 		file := filepath.ToSlash(repoRelativePath(src.File))
 		if file == "" {
 			file = src.File

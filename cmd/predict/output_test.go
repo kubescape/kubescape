@@ -451,6 +451,39 @@ func TestWriteGitHubActions(t *testing.T) {
 			assert.NotContains(t, out, ctrl)
 		}
 	})
+
+	t.Run("omits file property when raw path has controls removed by path cleaning", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		res := pss.NamespaceResult{
+			Namespace:        "default",
+			TargetLevel:      pss.Restricted,
+			TotalWorkloads:   1,
+			FailingWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Pod",
+					Name:     "test-pod",
+					PassesAt: pss.Baseline,
+					Source:   &pss.Source{File: "bad\x1b/../pod.yaml", Line: 4, Column: 2},
+					Violations: []pss.Violation{
+						{
+							Check:       "RunAsNonRoot",
+							Level:       pss.Restricted,
+							Description: "must set runAsNonRoot",
+						},
+					},
+				},
+			},
+		}
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitHubActions(&buf, res))
+		out := buf.String()
+		assert.Equal(t, "::error title=PSS Restricted%3A RunAsNonRoot::default/Pod/test-pod: must set runAsNonRoot\n", out)
+		assert.NotContains(t, out, "file=")
+		assert.NotContains(t, out, "line=")
+		assert.NotContains(t, out, "col=")
+	})
 }
 
 func TestWriteGitLabCodeQuality(t *testing.T) {
