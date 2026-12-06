@@ -79,6 +79,7 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 			if err := initLoggerLevel(cmd); err != nil {
 				return err
 			}
+			initCacheDir(cmd)
 			ctx := cmd.Context()
 			if ks != nil && ks.Context() != nil {
 				ctx = ks.Context()
@@ -86,7 +87,6 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 			if err := initEnvironment(ctx); err != nil {
 				return err
 			}
-			initCacheDir(cmd)
 			return nil
 		},
 	}
