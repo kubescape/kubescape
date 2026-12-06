@@ -857,6 +857,74 @@ func TestTransformSession_RepoContextMetadata(t *testing.T) {
 	}
 }
 
+// TestTransformSession_ScanMetadataRedacted covers the scope and policy files
+// a report records in scanMetadata. Everywhere else in a hidden report the
+// namespaces are pseudonymized and local paths (filePath, basePath) are
+// replaced, so scan metadata must not keep either in cleartext. The scan
+// contract restates the resolved namespace scope, so it must receive the same
+// pseudonyms rather than leaking the originals.
+func TestTransformSession_ScanMetadataRedacted(t *testing.T) {
+	scanMetadata := func() reporthandlingv2.ScanMetadata {
+		return reporthandlingv2.ScanMetadata{
+			ControlsInputs:     "/home/devjijo/.kubescape/controls-inputs.json",
+			UseExceptions:      "/home/devjijo/reports/exceptions.json",
+			IncludeNamespaces:  []string{"payments-prod"},
+			ExcludedNamespaces: []string{"kube-system"},
+			ScanContract: &reporthandlingv2.ScanContractMetadata{
+				Name: "repo-scan",
+				Effective: &reporthandlingv2.ScanContractEffectiveSettings{
+					Scope: &reporthandlingv2.ScanContractScope{
+						IncludeNamespaces: []string{"payments-prod"},
+						ExcludeNamespaces: []string{"kube-system"},
+					},
+				},
+			},
+		}
+	}
+
+	session := &cautils.OPASessionObj{
+		AllResources:         make(map[string]workloadinterface.IMetadata),
+		ResourcesResult:      make(map[string]resourcesresults.Result),
+		ResourceSource:       make(map[string]reporthandling.Source),
+		ResourcesPrioritized: make(map[string]prioritization.PrioritizedResource),
+		ResourceAttackTracks: make(map[string][]v1alpha1.IAttackTrack),
+
+		Metadata: &reporthandlingv2.Metadata{ScanMetadata: scanMetadata()},
+		Report: &reporthandlingv2.PostureReport{
+			Metadata: reporthandlingv2.Metadata{ScanMetadata: scanMetadata()},
+		},
+	}
+
+	err := transformSession(session, NewMapping(), NewMappingTransformer())
+	require.NoError(t, err)
+
+	for _, scan := range []*reporthandlingv2.ScanMetadata{
+		&session.Metadata.ScanMetadata,
+		&session.Report.Metadata.ScanMetadata,
+	} {
+		require.Len(t, scan.IncludeNamespaces, 1)
+		require.Len(t, scan.ExcludedNamespaces, 1)
+
+		assert.NotEqual(t, "payments-prod", scan.IncludeNamespaces[0])
+		assert.NotEqual(t, "kube-system", scan.ExcludedNamespaces[0])
+		assert.Contains(t, scan.IncludeNamespaces[0], "ns-")
+		assert.Contains(t, scan.ExcludedNamespaces[0], "ns-")
+
+		assert.NotEqual(t, "/home/devjijo/.kubescape/controls-inputs.json", scan.ControlsInputs)
+		assert.NotEqual(t, "/home/devjijo/reports/exceptions.json", scan.UseExceptions)
+		assert.Contains(t, scan.ControlsInputs, "file-")
+		assert.Contains(t, scan.UseExceptions, "file-")
+
+		require.NotNil(t, scan.ScanContract)
+		require.NotNil(t, scan.ScanContract.Effective)
+		require.NotNil(t, scan.ScanContract.Effective.Scope)
+
+		assert.Equal(t, scan.IncludeNamespaces, scan.ScanContract.Effective.Scope.IncludeNamespaces)
+		assert.Equal(t, scan.ExcludedNamespaces, scan.ScanContract.Effective.Scope.ExcludeNamespaces)
+		assert.Equal(t, "repo-scan", scan.ScanContract.Name)
+	}
+}
+
 func TestTransformRepoContextMetadata(t *testing.T) {
 	repo := &reporthandlingv2.RepoContextMetadata{
 		Provider:      "github",

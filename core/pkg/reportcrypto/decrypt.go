@@ -166,6 +166,73 @@ func decryptClusterMetadata(metadata *reporthandlingv2.Metadata, dek *ReportKey)
 	return nil
 }
 
+// decryptScanMetadata restores the namespace scope and local policy file paths
+// the anonymizer encrypted in scan metadata. The scan contract restates the
+// same namespaces, so its resolved scope is restored as well.
+func decryptScanMetadata(metadata *reporthandlingv2.Metadata, dek *ReportKey) error {
+	if metadata == nil {
+		return fmt.Errorf("metadata is nil")
+	}
+
+	scan := &metadata.ScanMetadata
+
+	var err error
+
+	if scan.ControlsInputs != "" {
+		if scan.ControlsInputs, err = decryptIfEncrypted(scan.ControlsInputs, dek); err != nil {
+			return fmt.Errorf("failed to decrypt controlsInputs: %w", err)
+		}
+	}
+
+	if scan.UseExceptions != "" {
+		if scan.UseExceptions, err = decryptIfEncrypted(scan.UseExceptions, dek); err != nil {
+			return fmt.Errorf("failed to decrypt useExceptions: %w", err)
+		}
+	}
+
+	if scan.IncludeNamespaces, err = decryptNamespaceList(scan.IncludeNamespaces, dek); err != nil {
+		return fmt.Errorf("failed to decrypt includeNamespaces: %w", err)
+	}
+
+	if scan.ExcludedNamespaces, err = decryptNamespaceList(scan.ExcludedNamespaces, dek); err != nil {
+		return fmt.Errorf("failed to decrypt excludedNamespaces: %w", err)
+	}
+
+	contract := scan.ScanContract
+	if contract == nil || contract.Effective == nil || contract.Effective.Scope == nil {
+		return nil
+	}
+
+	scope := contract.Effective.Scope
+
+	if scope.IncludeNamespaces, err = decryptNamespaceList(scope.IncludeNamespaces, dek); err != nil {
+		return fmt.Errorf("failed to decrypt scan contract includeNamespaces: %w", err)
+	}
+
+	if scope.ExcludeNamespaces, err = decryptNamespaceList(scope.ExcludeNamespaces, dek); err != nil {
+		return fmt.Errorf("failed to decrypt scan contract excludedNamespaces: %w", err)
+	}
+
+	return nil
+}
+
+func decryptNamespaceList(namespaces []string, dek *ReportKey) ([]string, error) {
+	if len(namespaces) == 0 {
+		return namespaces, nil
+	}
+
+	decrypted := make([]string, len(namespaces))
+	for i, namespace := range namespaces {
+		value, err := decryptIfEncrypted(namespace, dek)
+		if err != nil {
+			return nil, err
+		}
+		decrypted[i] = value
+	}
+
+	return decrypted, nil
+}
+
 func decryptClusterMetadataFields(clusterMetadata *reporthandlingv2.ClusterMetadata, dek *ReportKey) error {
 	var err error
 
