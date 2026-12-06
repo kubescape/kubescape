@@ -81,14 +81,18 @@ func isInteger(s string) bool {
 // gchalk sets its global level once at startup and turns color off for any
 // NO_COLOR, including an empty one, so styling through the package-level
 // gchalk functions can disagree with Enabled. When colored is false the
-// builder emits plain text. When colored is true it uses gchalk's level, or
-// basic color if gchalk turned color off and the terminal handles ANSI
-// sequences.
+// builder emits plain text. When colored is true it uses the higher of
+// gchalk's level and the level FORCE_COLOR sets (gchalk ignores values it
+// cannot parse, such as 200), or basic color if both are off and the terminal
+// handles ANSI sequences.
 func Builder(colored bool) *gchalk.Builder {
 	if !colored {
 		return gchalk.New(gchalk.ForceLevel(gchalk.LevelNone))
 	}
 	level := gchalk.GetLevel()
+	if envLevel, ok := EnvLevel(); ok && envLevel > level {
+		level = envLevel
+	}
 	if level <= gchalk.LevelNone && supportsVirtualTerminal() {
 		level = gchalk.LevelBasic
 	}

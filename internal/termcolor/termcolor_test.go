@@ -173,11 +173,28 @@ func TestBuilder(t *testing.T) {
 	})
 
 	t.Run("colored builder keeps gchalk's level", func(t *testing.T) {
+		clearEnv(t)
+		gchalk.SetLevel(gchalk.LevelAnsi256)
+		assert.Equal(t, gchalk.LevelAnsi256, Builder(true).GetLevel())
+	})
+
+	t.Run("colored builder uses FORCE_COLOR's level when gchalk's is lower", func(t *testing.T) {
+		clearEnv(t)
+		// gchalk cannot parse 200 and leaves color off; FORCE_COLOR selects true color.
+		t.Setenv("FORCE_COLOR", "200")
+		gchalk.SetLevel(gchalk.LevelNone)
+		assert.Equal(t, gchalk.LevelAnsi16m, Builder(true).GetLevel())
+	})
+
+	t.Run("colored builder keeps gchalk's level when FORCE_COLOR's is lower", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("FORCE_COLOR", "1")
 		gchalk.SetLevel(gchalk.LevelAnsi256)
 		assert.Equal(t, gchalk.LevelAnsi256, Builder(true).GetLevel())
 	})
 
 	t.Run("colored builder colors when gchalk turned color off at startup", func(t *testing.T) {
+		clearEnv(t)
 		// What gchalk does for an empty NO_COLOR.
 		gchalk.SetLevel(gchalk.LevelNone)
 		b := Builder(true)
