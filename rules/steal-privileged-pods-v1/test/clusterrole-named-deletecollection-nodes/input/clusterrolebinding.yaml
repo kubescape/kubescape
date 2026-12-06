@@ -1,0 +1,12 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: node-sweeper-crb
+subjects:
+- kind: ServiceAccount
+  name: node-agent
+  namespace: ops
+roleRef:
+  kind: ClusterRole
+  name: node-sweeper
+  apiGroup: rbac.authorization.k8s.io

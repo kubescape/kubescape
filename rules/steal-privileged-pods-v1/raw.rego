@@ -151,6 +151,17 @@ removes_pods(rule, rolebinding) if {
 	verb_or_wildcard(rule.verbs, "delete")
 }
 
+# deletecollection on nodes deletes every node the request selects, and with
+# them the pods they run. As with pods, the request carries an empty name, so an
+# entry listing "" admits it just as an unrestricted one does.
+removes_pods(rule, rolebinding) if {
+	rolebinding.kind == "ClusterRoleBinding"
+	core_api_group(rule)
+	admits_unnamed_requests(rule)
+	targets(rule, "nodes")
+	verb_or_wildcard(rule.verbs, "deletecollection")
+}
+
 # taint a node NoExecute, which evicts the pods already on it.
 removes_pods(rule, rolebinding) if {
 	rolebinding.kind == "ClusterRoleBinding"
