@@ -10,7 +10,9 @@ import (
 
 // Pseudonym namespaces for the network identifiers --hide and --encrypt protect.
 const (
-	nodeNamePrefix = "node"
+	// A node name is the name of a Node, so it shares that name's namespace and a
+	// Pod's nodeName still matches its Node's metadata.name under --hide.
+	nodeNamePrefix = "res"
 	hostnamePrefix = "host"
 	addressPrefix  = "ip"
 )

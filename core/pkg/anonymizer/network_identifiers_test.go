@@ -137,3 +137,25 @@ func TestHideKeepsOtherSpellingsOfUnrestrictedAddresses(t *testing.T) {
 
 	assert.JSONEq(t, raw, encodeNetworkObject(t, resource.GetObject()))
 }
+
+// A Pod's nodeName must resolve to the same pseudonym as its Node's name, both
+// in the catalog and in the related objects of a response vector.
+func TestNodeNameMatchesTheNodePseudonym(t *testing.T) {
+	transformer := NewMappingTransformer()
+	node := workloadinterface.NewWorkloadObj(decodeNetworkObject(t,
+		`{"apiVersion":"v1","kind":"Node","metadata":{"name":"worker.corp"}}`))
+	require.NoError(t, transformResourceMetadata(node, transformer))
+
+	pod := workloadinterface.NewWorkloadObj(decodeNetworkObject(t, networkIdentifierObjects["pod"]))
+	require.NoError(t, reportcrypto.RewriteNetworkIdentifiers(pod, transformer.Transform))
+	assert.Equal(t, node.GetName(), pod.GetObject()["spec"].(map[string]any)["nodeName"])
+
+	vector := objectsenvelopes.NewObject(map[string]any{
+		"apiGroup": "", "kind": "User", "name": "u",
+		"relatedObjects": []any{decodeNetworkObject(t, networkIdentifierObjects["pod"])},
+	})
+	require.NotNil(t, vector)
+	require.NoError(t, transformRegoRelatedObjects(vector, transformer))
+	related := vector.GetObject()["relatedObjects"].([]any)[0].(map[string]any)
+	assert.Equal(t, node.GetName(), related["spec"].(map[string]any)["nodeName"])
+}
