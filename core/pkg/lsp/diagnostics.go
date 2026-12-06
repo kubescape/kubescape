@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -42,22 +43,48 @@ func severityOf(scoreFactor float32) protocol.DiagnosticSeverity {
 	}
 }
 
+// fileFinding pairs a published Diagnostic with the Kubescape control and
+// resource metadata needed by hover and quick-fix code actions.
+type fileFinding struct {
+	Diagnostic        protocol.Diagnostic
+	ControlID         string
+	ControlName       string
+	Severity          string
+	ScoreFactor       float32
+	Remediation       string
+	DocsURL           string
+	ResourceID        string
+	ResourceKind      string
+	ResourceName      string
+	ResourceNamespace string
+	DocumentIndex     int
+	HasDocumentIndex  bool
+	FailedPaths       []string
+	FixPaths          []string
+}
+
 // scanFindings is what one scan says about the files it read.
 type scanFindings struct {
 	// byFile holds the diagnostics of each file with findings, by path.
 	byFile map[string][]protocol.Diagnostic
+	// findings holds rich metadata for each diagnostic, by path.
+	findings map[string][]fileFinding
 	// unreliable holds the files whose findings could not be placed or whose
 	// manifest the scan could not load. What is known of them is kept as it is.
 	unreliable map[string]struct{}
 	// complete is false when the scan could not evaluate everything it was asked
 	// to, so the absence of a finding proves nothing.
 	complete bool
+	// reportBytes holds the serialized PostureReport for on-demand quick-fix
+	// planning without touching disk.
+	reportBytes []byte
 }
 
 // findingsOf converts a scan's result into diagnostics by file.
 func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) scanFindings {
 	out := scanFindings{
 		byFile:     make(map[string][]protocol.Diagnostic),
+		findings:   make(map[string][]fileFinding),
 		unreliable: make(map[string]struct{}),
 		complete:   !degradedBeyondSkippedManifests(coverage),
 	}
@@ -104,11 +131,21 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 			}
 			evidence := cautils.EvidenceControl(&session.Report.SummaryDetails, ac)
 			pos := file.position(&evidence, docIndex, hasDoc)
-			out.byFile[path] = append(out.byFile[path], diagnosticFor(ctl, resource, pos))
+			diag := diagnosticFor(ctl, resource, pos)
+			out.byFile[path] = append(out.byFile[path], diag)
+			out.findings[path] = append(out.findings[path], buildFileFinding(diag, ctl, resource, &evidence, docIndex, hasDoc))
 		}
 	}
 	for path := range out.byFile {
 		sortDiagnostics(out.byFile[path])
+	}
+	for path := range out.findings {
+		sortFileFindings(out.findings[path])
+	}
+	if len(out.findings) > 0 {
+		if raw, err := json.Marshal(session.Report); err == nil {
+			out.reportBytes = raw
+		}
 	}
 	return out
 }
@@ -145,17 +182,84 @@ func diagnosticFor(ctl reportsummary.IControlSummary, resource workloadinterface
 	return d
 }
 
+func severityName(scoreFactor float32) string {
+	switch apis.ControlSeverityToInt(scoreFactor) {
+	case apis.SeverityCritical:
+		return "Critical"
+	case apis.SeverityHigh:
+		return "High"
+	case apis.SeverityMedium:
+		return "Medium"
+	case apis.SeverityLow:
+		return "Low"
+	default:
+		return "Unknown"
+	}
+}
+
+func buildFileFinding(
+	diag protocol.Diagnostic,
+	ctl reportsummary.IControlSummary,
+	resource workloadinterface.IMetadata,
+	evidence *resourcesresults.ResourceAssociatedControl,
+	docIndex int,
+	hasDoc bool,
+) fileFinding {
+	f := fileFinding{
+		Diagnostic:       diag,
+		ControlID:        ctl.GetID(),
+		ControlName:      ctl.GetName(),
+		Severity:         severityName(ctl.GetScoreFactor()),
+		ScoreFactor:      ctl.GetScoreFactor(),
+		Remediation:      strings.TrimSpace(ctl.GetRemediation()),
+		DocsURL:          cautils.GetControlLink(ctl.GetID()),
+		DocumentIndex:    docIndex,
+		HasDocumentIndex: hasDoc,
+	}
+	if resource != nil {
+		f.ResourceID = resource.GetID()
+		f.ResourceKind = resource.GetKind()
+		f.ResourceName = resource.GetName()
+		f.ResourceNamespace = resource.GetNamespace()
+	}
+	if evidence != nil {
+		f.FailedPaths = printerv2.AssistedRemediationPathsToString(evidence)
+		seenFix := make(map[string]struct{})
+		for _, rule := range evidence.ResourceAssociatedRules {
+			for _, p := range rule.Paths {
+				if fp := strings.TrimSpace(p.FixPath.Path); fp != "" {
+					if _, dup := seenFix[fp]; !dup {
+						seenFix[fp] = struct{}{}
+						f.FixPaths = append(f.FixPaths, fp)
+					}
+				}
+			}
+		}
+	}
+	return f
+}
+
+// sortFileFindings mirrors sortDiagnostics so finding metadata stays aligned
+// with published diagnostics.
+func sortFileFindings(fs []fileFinding) {
+	slices.SortStableFunc(fs, func(a, b fileFinding) int {
+		return compareDiagnostics(a.Diagnostic, b.Diagnostic)
+	})
+}
+
 // sortDiagnostics orders diagnostics by position, then code, then message, so
 // that the same findings are always published in the same order.
 func sortDiagnostics(ds []protocol.Diagnostic) {
-	slices.SortStableFunc(ds, func(a, b protocol.Diagnostic) int {
-		return cmp.Or(
-			cmp.Compare(a.Range.Start.Line, b.Range.Start.Line),
-			cmp.Compare(a.Range.Start.Character, b.Range.Start.Character),
-			cmp.Compare(codeString(a), codeString(b)),
-			cmp.Compare(messageString(a), messageString(b)),
-		)
-	})
+	slices.SortStableFunc(ds, compareDiagnostics)
+}
+
+func compareDiagnostics(a, b protocol.Diagnostic) int {
+	return cmp.Or(
+		cmp.Compare(a.Range.Start.Line, b.Range.Start.Line),
+		cmp.Compare(a.Range.Start.Character, b.Range.Start.Character),
+		cmp.Compare(codeString(a), codeString(b)),
+		cmp.Compare(messageString(a), messageString(b)),
+	)
 }
 
 func codeString(d protocol.Diagnostic) string {

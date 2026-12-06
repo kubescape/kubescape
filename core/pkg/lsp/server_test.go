@@ -56,6 +56,10 @@ func startSession(t *testing.T, answer func(path string) map[string][]protocol.D
 // startSessionWith starts a session whose scans are scan. made is given the
 // session before anything can be scanned.
 func startSessionWith(t *testing.T, scan func(context.Context, []string) (scanFindings, error), made func(*session)) *session {
+	return startSessionWithOptions(t, scan, Options{Debounce: 5 * time.Millisecond}, made)
+}
+
+func startSessionWithOptions(t *testing.T, scan func(context.Context, []string) (scanFindings, error), opts Options, made func(*session)) *session {
 	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
@@ -65,7 +69,7 @@ func startSessionWith(t *testing.T, scan func(context.Context, []string) (scanFi
 		made(s)
 	}
 	go func() {
-		code, err := serve(ctx, inR, outW, scan, 5*time.Millisecond)
+		code, err := serveWithOptions(ctx, inR, outW, scan, opts)
 		outW.Close()
 		s.ended <- result{code, err}
 	}()
@@ -261,11 +265,14 @@ func TestInitializeAdvertisesOnlyWhatIsImplemented(t *testing.T) {
 	result := res["result"].(map[string]any)
 
 	caps := result["capabilities"].(map[string]any)
-	assert.Equal(t, []string{"textDocumentSync"}, keys(caps), "no capability but document synchronization")
+	assert.ElementsMatch(t, []string{"textDocumentSync", "hoverProvider", "codeActionProvider"}, keys(caps), "advertised capabilities")
 	sync := caps["textDocumentSync"].(map[string]any)
 	assert.Equal(t, true, sync["openClose"])
 	assert.EqualValues(t, 1, sync["change"], "full document synchronization")
 	assert.Equal(t, true, sync["save"])
+	assert.Equal(t, true, caps["hoverProvider"])
+	ca := caps["codeActionProvider"].(map[string]any)
+	assert.Equal(t, []any{"quickfix", "source.fixAll"}, ca["codeActionKinds"])
 	assert.Equal(t, "kubescape", result["serverInfo"].(map[string]any)["name"])
 }
 
@@ -351,7 +358,7 @@ func TestDuplicateInitializeIsAnInvalidRequest(t *testing.T) {
 func TestUnknownMethodsAreNotFound(t *testing.T) {
 	s := startSession(t, nil)
 	s.start()
-	assert.EqualValues(t, -32601, errorCode(t, s.call("textDocument/hover", map[string]any{
+	assert.EqualValues(t, -32601, errorCode(t, s.call("textDocument/definition", map[string]any{
 		"textDocument": map[string]any{"uri": "file:///x"}, "position": map[string]any{"line": 0, "character": 0},
 	})))
 	assert.EqualValues(t, -32601, errorCode(t, s.call("kubescape/unknown", nil)))
