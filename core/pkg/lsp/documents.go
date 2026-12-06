@@ -8,11 +8,13 @@ import (
 	"sync"
 )
 
-// document is what the server knows of an open text document. The server never
-// holds its text: v1 scans saved files on disk.
+// document is what the server knows of an open text document, including its
+// latest in-memory text so hover, code actions, and optional live-buffer scans
+// can inspect the exact version the editor holds.
 type document struct {
 	uri     string // as the client sent it, used when publishing
 	path    string
+	text    string
 	version int32
 	dirty   bool // changed in the editor since it was last saved
 	openID  uint64
@@ -40,10 +42,14 @@ func pathKey(path string) string {
 }
 
 func (s *documentStore) open(uri, path string, version int32, dirty bool) {
+	s.openWithText(uri, path, "", version, dirty)
+}
+
+func (s *documentStore) openWithText(uri, path, text string, version int32, dirty bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nextID++
-	s.docs[pathKey(path)] = document{uri: uri, path: path, version: version, dirty: dirty, openID: s.nextID}
+	s.docs[pathKey(path)] = document{uri: uri, path: path, text: text, version: version, dirty: dirty, openID: s.nextID}
 }
 
 // change records a new version and marks the document dirty. It reports whether
@@ -60,13 +66,34 @@ func (s *documentStore) change(path string, version int32) bool {
 	return true
 }
 
+func (s *documentStore) changeWithText(path, text string, version int32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.docs[pathKey(path)]
+	if !ok {
+		return false
+	}
+	d.text, d.version, d.dirty = text, version, true
+	s.docs[pathKey(path)] = d
+	return true
+}
+
 // saved marks the document as matching the disk and returns it.
 func (s *documentStore) saved(path string) (document, bool) {
+	return s.savedWithText(path, nil)
+}
+
+// savedWithText marks the document as matching the disk and returns it. When text
+// is non-nil (for example from didSave.text), it replaces the stored buffer.
+func (s *documentStore) savedWithText(path string, text *string) (document, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.docs[pathKey(path)]
 	if !ok {
 		return document{}, false
+	}
+	if text != nil {
+		d.text = *text
 	}
 	d.dirty = false
 	s.docs[pathKey(path)] = d
