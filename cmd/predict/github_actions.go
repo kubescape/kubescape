@@ -69,12 +69,14 @@ func buildGitHubActionsProps(src *pss.Source, title string) string {
 		if file == "" {
 			file = src.File
 		}
-		parts = append(parts, "file="+escapeWorkflowProperty(file))
-		if src.Line > 0 {
-			parts = append(parts, fmt.Sprintf("line=%d", src.Line))
-		}
-		if src.Column > 0 {
-			parts = append(parts, fmt.Sprintf("col=%d", src.Column))
+		if stripWorkflowControls(file) == file {
+			parts = append(parts, "file="+escapeWorkflowProperty(file))
+			if src.Line > 0 {
+				parts = append(parts, fmt.Sprintf("line=%d", src.Line))
+			}
+			if src.Column > 0 {
+				parts = append(parts, fmt.Sprintf("col=%d", src.Column))
+			}
 		}
 	}
 	parts = append(parts, "title="+escapeWorkflowProperty(title))
@@ -89,7 +91,32 @@ func buildGitHubActionsMessage(result pss.NamespaceResult, r pss.WorkloadResult,
 	return fmt.Sprintf("%s: %s", identity, v.Description)
 }
 
+// stripWorkflowControls removes non-printable ASCII control characters (except tab, CR, and LF)
+// and DEL to prevent workflow command truncation or terminal escape injection (CWE-150).
+func stripWorkflowControls(s string) string {
+	hasControl := false
+	for _, r := range s {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
+			hasControl = true
+			break
+		}
+	}
+	if !hasControl {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func escapeWorkflowData(s string) string {
+	s = stripWorkflowControls(s)
 	return strings.NewReplacer(
 		"%", "%25",
 		"\r", "%0D",
@@ -98,10 +125,8 @@ func escapeWorkflowData(s string) string {
 }
 
 func escapeWorkflowProperty(s string) string {
+	s = escapeWorkflowData(s)
 	return strings.NewReplacer(
-		"%", "%25",
-		"\r", "%0D",
-		"\n", "%0A",
 		":", "%3A",
 		",", "%2C",
 	).Replace(s)

@@ -414,6 +414,43 @@ func TestWriteGitHubActions(t *testing.T) {
 		assert.True(t, utf8.Valid(afterPartial), "truncated summary must remain valid UTF-8")
 		assert.Contains(t, string(afterPartial), githubActionsSummaryTruncatedNote)
 	})
+
+	t.Run("strips ASCII control characters from workflow commands and omits file property when path has controls", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		res := pss.NamespaceResult{
+			Namespace:        "ns\x07one",
+			TargetLevel:      pss.Restricted,
+			TotalWorkloads:   1,
+			FailingWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Deployment",
+					Name:     "api\x1b[31m",
+					PassesAt: pss.Baseline,
+					Source:   &pss.Source{File: "manifests/\x1b[31mdeploy.yaml", Line: 9, Column: 3},
+					Violations: []pss.Violation{
+						{
+							Check:       "Cap\x00Check\x7f",
+							Container:   "app\x1b[0m",
+							Level:       pss.Restricted,
+							Description: "bad\x1b[31m\tvalue\r\nline2\x00",
+						},
+					},
+				},
+			},
+		}
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitHubActions(&buf, res))
+		out := buf.String()
+		assert.Equal(t, "::error title=PSS Restricted%3A CapCheck::nsone/Deployment/api[31m (container app[0m): bad[31m\tvalue%0D%0Aline2\n", out)
+		assert.NotContains(t, out, "file=")
+		assert.NotContains(t, out, "line=")
+		assert.NotContains(t, out, "col=")
+		for _, ctrl := range []string{"\x00", "\x07", "\x1b", "\x7f"} {
+			assert.NotContains(t, out, ctrl)
+		}
+	})
 }
 
 func TestWriteGitLabCodeQuality(t *testing.T) {
