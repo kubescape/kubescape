@@ -415,12 +415,18 @@ func isGenuineManifest(filePath string) (bool, error) {
 	if strings.TrimSpace(filePath) == "" {
 		return false, nil
 	}
+	statInfo, err := os.Stat(filePath)
+	if err != nil || statInfo.IsDir() || !statInfo.Mode().IsRegular() {
+		return false, nil
+	}
+	if filepath.Base(filePath) == ".helmignore" {
+		return true, nil
+	}
 	format := cautils.OutputCollisionFileFormat(filePath)
 	if format == "" {
 		return false, nil
 	}
-	statInfo, err := os.Stat(filePath)
-	if err != nil || statInfo.IsDir() || !statInfo.Mode().IsRegular() || statInfo.Size() == 0 {
+	if statInfo.Size() == 0 {
 		return false, nil
 	}
 

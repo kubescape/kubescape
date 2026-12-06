@@ -2908,3 +2908,12 @@ func TestCheckDirectoryCollision_SymlinkedRootRespectsExclusions(t *testing.T) {
 		assert.NoError(t, err)
 	})
 }
+func TestIsGenuineManifest_Helmignore(t *testing.T) {
+	dir := t.TempDir()
+	helmignore := filepath.Join(dir, ".helmignore")
+	require.NoError(t, os.WriteFile(helmignore, []byte("charts/\n"), 0o600))
+
+	isManifest, err := isGenuineManifest(helmignore)
+	require.NoError(t, err)
+	assert.True(t, isManifest)
+}
