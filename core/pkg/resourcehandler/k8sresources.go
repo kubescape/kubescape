@@ -823,6 +823,7 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 
 	// Stream namespace batches in deterministic sorted order, loading one
 	// partition at a time and purging it from disk to bound storage.
+	rules := queryableResources.workloadRules()
 	deduplicatedStoredResources := 0
 	for _, ns := range store.Namespaces() {
 		select {
@@ -837,7 +838,7 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		}
 
 		dedupeServedVersionAliases(batch.K8SResources, batch.AllResources)
-		dedupeControllerChildren(batch.K8SResources, batch.AllResources)
+		dedupeControllerChildren(batch.K8SResources, batch.AllResources, rules)
 		batchContext, err := applyKindFilter(batch.K8SResources, batch.AllResources, scanInfo, sessionObj.SingleResourceScan)
 		if err != nil {
 			return err
@@ -1339,7 +1340,7 @@ func (k8sHandler *K8sResourceHandler) pullResources(ctx context.Context, queryab
 
 	wg.Wait()
 	dedupeServedVersionAliases(k8sResources, allResources)
-	dedupeControllerChildren(k8sResources, allResources)
+	dedupeControllerChildren(k8sResources, allResources, queryableResources.workloadRules())
 	return k8sResources, allResources, failedQueries
 }
 
