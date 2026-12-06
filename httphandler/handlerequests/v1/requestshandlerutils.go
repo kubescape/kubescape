@@ -480,29 +480,48 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 	return nil, fmt.Errorf("file %s not found", cleanID)
 }
 
-func removeResultDirs() {
-	// A request may already own an exceptions file before it enters the queue.
-	// Leave request inputs to their owner when deleting scan results.
-	out := filepath.Clean(OutputDir)
-	err := filepath.WalkDir(out, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
+func clearScanResults(dir string) error {
+	dir = filepath.Clean(dir)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return os.Remove(dir)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	opened, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, opened) {
+		return fmt.Errorf("results directory changed during cleanup")
+	}
+
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		// A request may own an exceptions file before it enters the queue.
+		if entry.Name() == exceptionsDirName && entry.IsDir() {
+			continue
+		}
+		if err := root.RemoveAll(entry.Name()); err != nil {
 			return err
 		}
-		if !entry.IsDir() {
-			return os.Remove(path)
-		}
-		if path == out {
-			return nil
-		}
-		if path != filepath.Join(out, exceptionsDirName) {
-			if err := os.RemoveAll(path); err != nil {
-				return err
-			}
-		}
-		return filepath.SkipDir
-	})
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		logger.L().Error("failed to remove scan results", helpers.String("path", out), helpers.Error(err))
+	}
+	return nil
+}
+
+func removeResultDirs() {
+	if err := clearScanResults(OutputDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		logger.L().Error("failed to remove scan results", helpers.String("path", OutputDir), helpers.Error(err))
 	}
 	if err := os.RemoveAll(FailedOutputDir); err != nil {
 		logger.L().Error("failed to remove failed output directory", helpers.String("path", FailedOutputDir), helpers.Error(err))
