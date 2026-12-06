@@ -312,6 +312,49 @@ func ParseVAP(data []byte) (*VAP, error) {
 	return documents[0].VAP, nil
 }
 
+// ValidateVAPExpressions parses each raw ValidatingAdmissionPolicy YAML
+// document and compiles all matchConditions, variables, validations, and
+// messageExpressions against the offline CEL environment.
+func ValidateVAPExpressions(vapYAMLs ...[]byte) error {
+	if len(vapYAMLs) == 0 {
+		return nil
+	}
+	eval, err := NewEvaluator()
+	if err != nil {
+		return fmt.Errorf("create CEL evaluator: %w", err)
+	}
+	for _, raw := range vapYAMLs {
+		docs, err := ParseVAPDocuments(raw)
+		if err != nil {
+			return err
+		}
+		for _, doc := range docs {
+			vap := doc.VAP
+			for _, mc := range vap.matchConditions {
+				if _, err := eval.compileProgram(mc.Expression); err != nil {
+					return fmt.Errorf("ValidatingAdmissionPolicy %q matchCondition %q (%s): %w", vap.PolicyName, mc.Name, mc.Expression, err)
+				}
+			}
+			for _, v := range vap.Variables {
+				if _, err := eval.compileProgram(v.Expression); err != nil {
+					return fmt.Errorf("ValidatingAdmissionPolicy %q variable %q (%s): %w", vap.PolicyName, v.Name, v.Expression, err)
+				}
+			}
+			for i, val := range vap.Validations {
+				if _, err := eval.compileProgram(val.Expression); err != nil {
+					return fmt.Errorf("ValidatingAdmissionPolicy %q validation[%d] (%s): %w", vap.PolicyName, i, val.Expression, err)
+				}
+				if val.MessageExpression != "" {
+					if _, err := eval.compileProgram(val.MessageExpression); err != nil {
+						return fmt.Errorf("ValidatingAdmissionPolicy %q messageExpression[%d] (%s): %w", vap.PolicyName, i, val.MessageExpression, err)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // splitYAMLDocuments returns the non-empty documents in a YAML stream. A
 // comment-only chunk is not a document: it is the preamble authors write above
 // a `---` separator (for example `# @baseScore 9`), so it is attached to the

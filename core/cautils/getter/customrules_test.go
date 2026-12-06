@@ -3,6 +3,7 @@ package getter
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
@@ -823,17 +824,35 @@ spec:
 	})
 }
 
+func skipOnWindowsSymlink(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		probe := filepath.Join(t.TempDir(), "probe")
+		if err := os.Symlink(t.TempDir(), probe); err != nil {
+			t.Skip("symlink tests require SeCreateSymbolicLinkPrivilege on Windows")
+		}
+	}
+}
+
 func TestLoadCustomRulesUnderRoot(t *testing.T) {
 	workspace := t.TempDir()
 	rulesDir := filepath.Join(workspace, "rules")
 	sharedDir := filepath.Join(workspace, "shared")
-	require.NoError(t, os.MkdirAll(rulesDir, 0o750))
+	celSubDir := filepath.Join(rulesDir, "cel-rule")
+	require.NoError(t, os.MkdirAll(celSubDir, 0o750))
 	require.NoError(t, os.MkdirAll(sharedDir, 0o750))
 
 	require.NoError(t, os.WriteFile(filepath.Join(rulesDir, "bare.rego"), []byte("package armo_builtins\ndeny := []\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(celSubDir, ruledir.CELPolicyFileName), []byte(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: cel-subdir-rule
+spec:
+  validations:
+    - expression: "true"
+`), 0o600))
 	sharedRule := filepath.Join(sharedDir, "shared.rego")
 	require.NoError(t, os.WriteFile(sharedRule, []byte("package armo_builtins\ndeny := []\n"), 0o600))
-	require.NoError(t, os.Symlink(sharedRule, filepath.Join(rulesDir, "linked.rego")))
 
 	outsideDir := t.TempDir()
 	outsideRule := filepath.Join(outsideDir, "outside.rego")
@@ -843,7 +862,7 @@ func TestLoadCustomRulesUnderRoot(t *testing.T) {
 	require.NoError(t, err)
 	defer root.Close()
 
-	t.Run("loads contained rules and contained symlinks", func(t *testing.T) {
+	t.Run("loads contained rules and child CEL policy directories", func(t *testing.T) {
 		fw, err := LoadCustomRulesUnderRoot(root, rulesDir)
 		require.NoError(t, err)
 		require.Len(t, fw.Controls, 2)
@@ -854,7 +873,16 @@ func TestLoadCustomRulesUnderRoot(t *testing.T) {
 		require.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
 	})
 
+	t.Run("loads contained symlinks", func(t *testing.T) {
+		skipOnWindowsSymlink(t)
+		require.NoError(t, os.Symlink(sharedRule, filepath.Join(rulesDir, "linked.rego")))
+		fw, err := LoadCustomRulesUnderRoot(root, rulesDir)
+		require.NoError(t, err)
+		require.Len(t, fw.Controls, 3)
+	})
+
 	t.Run("rejects escaping symlink inside rules directory", func(t *testing.T) {
+		skipOnWindowsSymlink(t)
 		require.NoError(t, os.Symlink(outsideRule, filepath.Join(rulesDir, "escaped.rego")))
 		_, err := LoadCustomRulesUnderRoot(root, rulesDir)
 		require.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)

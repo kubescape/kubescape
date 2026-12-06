@@ -15,6 +15,7 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor"
+	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/kubescape/v4/core/pkg/vulnexposure"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -383,8 +384,8 @@ func (ksServer *KubescapeMcpserver) resolveExceptionFilters(filters *scanFilterA
 
 // resolveCustomRulesFilters validates custom_rules and custom_policy_yaml,
 // loading filesystem custom rules once through the workspace *os.Root (refusing
-// symlink escapes and compiling Rego rules upfront) so CollectPolicies never
-// reopens paths from disk after validation.
+// symlink escapes and compiling Rego and CEL rules upfront) so CollectPolicies
+// never reopens paths from disk after validation.
 func (ksServer *KubescapeMcpserver) resolveCustomRulesFilters(filters *scanFilterArgs) *mcp.CallToolResult {
 	if filters.customRules != "" && filters.customPolicyYAML != "" {
 		return mcpToolError(ErrCodeInvalidArgument,
@@ -424,7 +425,7 @@ func (ksServer *KubescapeMcpserver) resolveCustomRulesFilters(filters *scanFilte
 			}
 			return mcpToolError(ErrCodeInvalidArgument, msg, map[string]any{"argument": "custom_rules"})
 		}
-		if err := validateCustomRegoRules(context.Background(), fw); err != nil {
+		if err := validateCustomRules(context.Background(), fw); err != nil {
 			return mcpToolError(ErrCodeInvalidArgument,
 				fmt.Sprintf("invalid custom_rules %q: %v", filters.customRules, err),
 				map[string]any{"argument": "custom_rules"})
@@ -439,17 +440,27 @@ func (ksServer *KubescapeMcpserver) resolveCustomRulesFilters(filters *scanFilte
 				fmt.Sprintf("invalid custom_policy_yaml: %v", err),
 				map[string]any{"argument": "custom_policy_yaml"})
 		}
+		if err := validateCustomRules(context.Background(), fw); err != nil {
+			return mcpToolError(ErrCodeInvalidArgument,
+				fmt.Sprintf("invalid custom_policy_yaml: %v", err),
+				map[string]any{"argument": "custom_policy_yaml"})
+		}
 		filters.customRulesFramework = fw
 	}
 	return nil
 }
 
-func validateCustomRegoRules(ctx context.Context, fw *reporthandling.Framework) error {
+func validateCustomRules(ctx context.Context, fw *reporthandling.Framework) error {
 	if fw == nil {
 		return nil
 	}
+	var celDocs [][]byte
 	for _, control := range fw.Controls {
 		for _, rule := range control.Rules {
+			if rule.RuleLanguage == reporthandling.CELLanguage {
+				celDocs = append(celDocs, []byte(rule.Rule))
+				continue
+			}
 			if rule.RuleLanguage != "" && rule.RuleLanguage != reporthandling.RegoLanguage && rule.RuleLanguage != reporthandling.RegoLanguage2 {
 				continue
 			}
@@ -461,6 +472,9 @@ func validateCustomRegoRules(ctx context.Context, fw *reporthandling.Framework) 
 				return fmt.Errorf("control %s: %w", control.ControlID, err)
 			}
 		}
+	}
+	if err := cel.ValidateVAPExpressions(celDocs...); err != nil {
+		return err
 	}
 	return nil
 }

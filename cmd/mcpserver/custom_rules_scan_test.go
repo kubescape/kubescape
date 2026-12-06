@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -187,7 +188,6 @@ func TestCustomRules_ValidationAndContainment(t *testing.T) {
 
 	nestedDir := filepath.Join(workspace, "rules-with-symlink")
 	require.NoError(t, os.MkdirAll(nestedDir, 0o750))
-	require.NoError(t, os.Symlink(outsideRule, filepath.Join(nestedDir, "escaped.yaml")))
 
 	validRule := filepath.Join(workspace, "valid.yaml")
 	require.NoError(t, os.WriteFile(validRule, []byte(customRuleTestVAP), 0o600))
@@ -208,6 +208,13 @@ func TestCustomRules_ValidationAndContainment(t *testing.T) {
 	})
 
 	t.Run("rejects symlink inside custom_rules directory escaping workspace", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			if err := os.Symlink(outsideRule, filepath.Join(nestedDir, "escaped.yaml")); err != nil {
+				t.Skip("symlink tests require SeCreateSymbolicLinkPrivilege on Windows")
+			}
+		} else {
+			require.NoError(t, os.Symlink(outsideRule, filepath.Join(nestedDir, "escaped.yaml")))
+		}
 		res, err := ksServer.CallTool(context.Background(), "scan_local_iac", map[string]any{
 			"path":         manifestFile,
 			"custom_rules": "rules-with-symlink",
@@ -302,14 +309,120 @@ func TestCustomRules_ValidationAndContainment(t *testing.T) {
 		assert.Contains(t, toolResultText(t, resDir), string(ErrCodeInvalidArgument))
 	})
 
+	t.Run("rejects malformed CEL expressions upfront with INVALID_ARGUMENT", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			policyID string
+			expr     string
+			yamlBody string
+		}{
+			{
+				name:     "malformed validation expression",
+				policyID: "bad-cel-validation",
+				expr:     "object.spec.(",
+				yamlBody: `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bad-cel-validation
+spec:
+  validations:
+    - expression: "object.spec.("
+`,
+			},
+			{
+				name:     "malformed matchCondition expression",
+				policyID: "bad-cel-matchcond",
+				expr:     "object.metadata.labels == (",
+				yamlBody: `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bad-cel-matchcond
+spec:
+  matchConditions:
+    - name: gate
+      expression: "object.metadata.labels == ("
+  validations:
+    - expression: "true"
+`,
+			},
+			{
+				name:     "malformed variable expression",
+				policyID: "bad-cel-variable",
+				expr:     "object.spec.((",
+				yamlBody: `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bad-cel-variable
+spec:
+  variables:
+    - name: bad
+      expression: "object.spec.(("
+  validations:
+    - expression: "true"
+`,
+			},
+			{
+				name:     "malformed messageExpression",
+				policyID: "bad-cel-msgexpr",
+				expr:     "object.metadata.name + (",
+				yamlBody: `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bad-cel-msgexpr
+spec:
+  validations:
+    - expression: "false"
+      messageExpression: "object.metadata.name + ("
+`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				resInline, err := ksServer.CallTool(context.Background(), "scan_manifest", map[string]any{
+					"manifest":           samplePrivilegedPodManifest,
+					"framework":          "custom-test-base",
+					"custom_policy_yaml": tc.yamlBody,
+				})
+				require.NoError(t, err)
+				require.True(t, resInline.IsError)
+				textInline := toolResultText(t, resInline)
+				assert.Contains(t, textInline, string(ErrCodeInvalidArgument))
+				assert.Contains(t, textInline, tc.policyID)
+				assert.Contains(t, textInline, tc.expr)
+
+				ruleFile := filepath.Join(workspace, tc.policyID+".yaml")
+				require.NoError(t, os.WriteFile(ruleFile, []byte(tc.yamlBody), 0o600))
+				resFile, err := ksServer.CallTool(context.Background(), "scan_local_iac", map[string]any{
+					"path":         manifestFile,
+					"framework":          "custom-test-base",
+					"custom_rules": ruleFile,
+				})
+				require.NoError(t, err)
+				require.True(t, resFile.IsError)
+				textFile := toolResultText(t, resFile)
+				assert.Contains(t, textFile, string(ErrCodeInvalidArgument))
+				assert.Contains(t, textFile, tc.policyID)
+				assert.Contains(t, textFile, tc.expr)
+			})
+		}
+	})
+
 	t.Run("accepts legacy Rego v0 rules and contained symlinks without reopening paths in ScanInfo", func(t *testing.T) {
 		v0Rego := filepath.Join(workspace, "shared-v0.rego")
 		require.NoError(t, os.WriteFile(v0Rego, []byte("package armo_builtins\ndeny[alert] {\n\tpod := input[_]\n\tpod.kind == \"Pod\"\n\tnot pod.metadata.labels.owner\n\talert := {\"alertMessage\": \"missing owner\", \"alertObject\": {\"k8sApiObjects\": [pod]}}\n}\n"), 0o600))
-		containedLink := filepath.Join(workspace, "v0-link.rego")
-		require.NoError(t, os.Symlink(v0Rego, containedLink))
+
+		ruleArg := "shared-v0.rego"
+		if runtime.GOOS != "windows" {
+			containedLink := filepath.Join(workspace, "v0-link.rego")
+			require.NoError(t, os.Symlink(v0Rego, containedLink))
+			ruleArg = "v0-link.rego"
+		} else if err := os.Symlink(v0Rego, filepath.Join(workspace, "v0-link.rego")); err == nil {
+			ruleArg = "v0-link.rego"
+		}
 
 		filters, toolErr := ksServer.parseLocalIaCFilters(map[string]any{
-			"custom_rules": "v0-link.rego",
+			"custom_rules": ruleArg,
 		})
 		require.Nil(t, toolErr)
 		require.NotNil(t, filters.customRulesFramework)
@@ -323,7 +436,7 @@ func TestCustomRules_ValidationAndContainment(t *testing.T) {
 		res, err := ksServer.CallTool(context.Background(), "scan_local_iac", map[string]any{
 			"path":         manifestFile,
 			"framework":    "custom-test-base",
-			"custom_rules": "v0-link.rego",
+			"custom_rules": ruleArg,
 		})
 		require.NoError(t, err)
 		text := toolResultText(t, res)
