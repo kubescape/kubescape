@@ -110,7 +110,13 @@ func scanWith(s Scanner) func(context.Context, []string) (scanFindings, error) {
 		if err != nil {
 			return scanFindings{}, err
 		}
-		return findingsOf(result.Session, result.Coverage), nil
+		out := findingsOf(result.Session, result.Coverage)
+		if len(out.findings) > 0 {
+			if raw, jerr := result.JSON(); jerr == nil {
+				out.reportBytes = raw
+			}
+		}
+		return out, nil
 	}
 	return func(ctx context.Context, paths []string) (scanFindings, error) {
 		findings, err := scan(ctx, paths)
