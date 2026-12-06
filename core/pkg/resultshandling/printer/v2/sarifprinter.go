@@ -1081,12 +1081,32 @@ func sortedSARIFControls(controls []resourcesresults.ResourceAssociatedControl) 
 	return ordered
 }
 
-// resolveFixLocation resolves a failed control's location in the manifest, falling back to line 1. Shared by the SARIF and GitLab SAST printers
+// resolveFixLocation resolves a failed control's location in the manifest, falling back to the
+// kind key of the resource's document, then to line 1. Shared by the SARIF and GitLab SAST printers
 func resolveFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) locationresolver.Location {
 	if location, ok := lookupFixLocation(opaSessionObj, locationResolver, ac, resourceID); ok {
 		return location
 	}
+	if location, ok := lookupDocumentLocation(opaSessionObj, locationResolver, resourceID); ok {
+		return location
+	}
 	return locationresolver.Location{Line: 1, Column: 1}
+}
+
+// lookupDocumentLocation returns the location of the kind key in the resource's own
+// document. A control with no failed or fix path, such as one about a naked pod,
+// flags the whole object; in a file with several documents, line 1 would belong to
+// the first of them, not to this resource.
+func lookupDocumentLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, resourceID string) (locationresolver.Location, bool) {
+	if opaSessionObj == nil || locationResolver == nil {
+		return locationresolver.Location{}, false
+	}
+	docIndex, ok := getDocIndex(opaSessionObj, resourceID)
+	if !ok {
+		return locationresolver.Location{}, false
+	}
+	location, _ := locationResolver.ResolveLocation("kind", docIndex)
+	return location, location.Line > 0
 }
 
 func lookupFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) (locationresolver.Location, bool) {

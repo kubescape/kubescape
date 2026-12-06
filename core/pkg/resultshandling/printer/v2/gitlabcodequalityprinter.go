@@ -234,18 +234,7 @@ func apiGroup(apiVersion string) string {
 }
 
 func codeQualityLine(opaSessionObj *cautils.OPASessionObj, resolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) int {
-	if location, ok := lookupFixLocation(opaSessionObj, resolver, ac, resourceID); ok {
-		return location.Line
-	}
-	if resolver == nil {
-		return 1
-	}
-	if docIndex, ok := getDocIndex(opaSessionObj, resourceID); ok {
-		if location, _ := resolver.ResolveLocation("kind", docIndex); location.Line > 0 {
-			return location.Line
-		}
-	}
-	return 1
+	return resolveFixLocation(opaSessionObj, resolver, ac, resourceID).Line
 }
 
 func codeQualityBody(ctl reportsummary.IControlSummary, ac *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, showSecrets bool, preserved ...map[string]string) string {
