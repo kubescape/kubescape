@@ -2,10 +2,15 @@ package resourcehandler
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -140,20 +145,15 @@ func TestPullResourcesDuringDeploymentRollout(t *testing.T) {
 	oldSpec := testPod("old", nil).Object["spec"].(map[string]any)
 	require.NoError(t, unstructured.SetNestedMap(oldRS.Object, oldSpec, "spec", "template", "spec"))
 	oldPod := testPod("old-pod", map[string]any{"app": "web", "pod-template-hash": "old-hash"}, ownerRef("apps/v1", "ReplicaSet", "old", true))
-	oldPod.Object["spec"] = oldSpec
+	oldPod.Object["spec"] = runtime.DeepCopyJSON(oldSpec)
+	require.NoError(t, unstructured.SetNestedField(oldPod.Object, "worker-1", "spec", "nodeName"))
 	mutated := oldPod.DeepCopy()
 	mutated.SetName("mutated")
 	mutated.Object["spec"] = map[string]any{"hostPID": true, "containers": oldSpec["containers"]}
 
 	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), deploy, newRS, oldRS, oldPod, mutated)
 	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client, KubernetesClient: fakeclientset.NewClientset()}}
-	query := QueryableResources{}
-	for _, gvr := range []schema.GroupVersionResource{
-		podGVR, {Group: "apps", Version: "v1", Resource: "deployments"}, {Group: "apps", Version: "v1", Resource: "replicasets"},
-	} {
-		key := k8sinterface.GroupVersionResourceToString(&gvr)
-		query[key] = QueryableResource{GroupVersionResourceTriplet: key}
-	}
+	query := workloadTestQuery(t, []string{"host-pid-ipc-privileges"}, "/v1/pods", "apps/v1/deployments", "apps/v1/replicasets")
 	ctx := context.Background()
 	gvrs, all, failures := handler.pullResources(ctx, query, &EmptySelector{}, "")
 	require.Empty(t, failures)
@@ -163,6 +163,8 @@ func TestPullResourcesDuringDeploymentRollout(t *testing.T) {
 			names = append(names, all[id].GetName())
 		}
 	}
+	slices.Sort(names)
+	t.Logf("rollout resources: %v", names)
 	assert.Len(t, all, 3)
 	assert.ElementsMatch(t, []string{"web", "old", "mutated"}, names)
 
@@ -180,4 +182,90 @@ func TestPullResourcesDuringDeploymentRollout(t *testing.T) {
 		}
 	}
 	assert.ElementsMatch(t, names, streamed)
+}
+
+// Use the shipped rule match metadata so the child and controller can both
+// be collected even when only one of the controls evaluates the controller.
+func workloadTestQuery(t *testing.T, ruleNames []string, gvrs ...string) QueryableResources {
+	t.Helper()
+	k8sinterface.InitializeMapResourcesMock()
+	var controls []reporthandling.Control
+	for _, name := range ruleNames {
+		path := filepath.Join("..", "opaprocessor", "testdata", "regocelparity", "rules", name, "rule.metadata.json")
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		var rule reporthandling.PolicyRule
+		require.NoError(t, json.Unmarshal(data, &rule))
+		controls = append(controls, mockControl(name, []reporthandling.PolicyRule{rule}))
+	}
+	framework := mockFramework("workloads", controls)
+	query, _ := getQueryableResourceMapFromPolicies([]reporthandling.Framework{*framework}, nil, reporthandling.ScopeCluster, defaultResourceResolver)
+	selected := QueryableResources{}
+	for _, gvr := range gvrs {
+		require.Contains(t, query, gvr)
+		selected[gvr] = query[gvr]
+	}
+	return selected
+}
+
+func TestMixedControlReplicationControllerPod(t *testing.T) {
+	rc := servedResource("v1", "ReplicationController", "default", "controller", "controller-uid")
+	pod := testPod("child", nil, ownerRef("v1", "ReplicationController", "controller", true))
+	require.NoError(t, unstructured.SetNestedField(pod.Object, true, "spec", "hostPID"))
+	rc.Object["spec"] = map[string]any{"template": map[string]any{"spec": runtime.DeepCopyJSONValue(pod.Object["spec"])}}
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), rc, pod)
+	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}}
+	for _, tc := range []struct {
+		name        string
+		rules, want []string
+	}{
+		{"C-0295", []string{"duplicate-env-var"}, []string{"controller"}},
+		{"C-0038 and C-0295", []string{"host-pid-ipc-privileges", "duplicate-env-var"}, []string{"child", "controller"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := workloadTestQuery(t, tc.rules, "/v1/pods", "/v1/replicationcontrollers")
+			_, all, failures := handler.pullResources(context.Background(), query, &EmptySelector{}, "")
+			require.Empty(t, failures)
+			var names []string
+			for _, obj := range all {
+				names = append(names, obj.GetName())
+			}
+			slices.Sort(names)
+			t.Logf("resources: %v", names)
+			assert.Equal(t, tc.want, names)
+		})
+	}
+}
+
+func TestCronJobGeneratedSelector(t *testing.T) {
+	cron := servedResource("batch/v1", "CronJob", "default", "nightly", "nightly-uid")
+	spec := map[string]any{"template": map[string]any{"spec": testPod("template", nil).Object["spec"]}}
+	require.NoError(t, unstructured.SetNestedMap(cron.Object, spec, "spec", "jobTemplate", "spec"))
+	newJob := func(name string) *unstructured.Unstructured {
+		uid := name + "-uid"
+		job := servedResource("batch/v1", "Job", "default", name, uid)
+		job.Object["metadata"].(map[string]any)["ownerReferences"] = []any{ownerRef("batch/v1", "CronJob", "nightly", true)}
+		job.Object["spec"] = runtime.DeepCopyJSON(spec)
+		require.NoError(t, unstructured.SetNestedStringMap(job.Object, map[string]string{"batch.kubernetes.io/controller-uid": uid}, "spec", "selector", "matchLabels"))
+		labels := map[string]string{
+			"controller-uid": uid, "batch.kubernetes.io/controller-uid": uid,
+			"job-name": name, "batch.kubernetes.io/job-name": name,
+		}
+		require.NoError(t, unstructured.SetNestedStringMap(job.Object, labels, "spec", "template", "metadata", "labels"))
+		return job
+	}
+	job, changed := newJob("scheduled"), newJob("modified")
+	require.NoError(t, unstructured.SetNestedField(changed.Object, true, "spec", "template", "spec", "hostPID"))
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), cron, job, changed)
+	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}}
+	query := workloadTestQuery(t, []string{"host-pid-ipc-privileges"}, "batch/v1/jobs", "batch/v1/cronjobs")
+	_, all, failures := handler.pullResources(context.Background(), query, &EmptySelector{}, "")
+	require.Empty(t, failures)
+	var names []string
+	for _, obj := range all {
+		names = append(names, obj.GetName())
+	}
+	slices.Sort(names)
+	t.Logf("resources: %v", names)
+	assert.Equal(t, []string{"modified", "nightly"}, names)
 }
