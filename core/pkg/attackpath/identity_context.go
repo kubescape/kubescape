@@ -259,6 +259,9 @@ func CorrelateIdentity(in IdentityInput) []IdentityContext {
 			ctx.ServiceAccountObject = ObjectPresent
 		}
 
+		if rbacState == RBACPartial {
+			in.RBAC.Index.MarkBindingInventoryPartial()
+		}
 		a, ok := cache[subject]
 		if !ok {
 			esc := in.RBAC.Index.AnalyzeEscalation(subject)

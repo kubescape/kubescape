@@ -100,6 +100,9 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 
 			roles, clusterRoles, roleBindings, clusterRoleBindings, serviceAccounts, decodeErrs := rbacgraph.FromResources(resources)
 			idx := rbacgraph.NewIndex(roles, clusterRoles, roleBindings, clusterRoleBindings, serviceAccounts)
+			if len(decodeErrs) > 0 {
+				idx.MarkBindingInventoryPartial()
+			}
 
 			start := rbacgraph.Subject{Kind: kind, Namespace: namespace, Name: name}
 			result := idx.AnalyzeEscalation(start)
@@ -113,6 +116,9 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 			}
 			if result.Truncated {
 				out["truncated"] = "the search hit its safety bound before confirming cluster_admin_equivalent one way or the other -- this result may be an incomplete negative, not a confirmed one"
+			}
+			if result.Undecided {
+				out["undecided"] = "cluster_admin_equivalent is false only because a binding name some step needs could not be confirmed as available -- see the unconfirmed entries in unbounded_findings; this is not a confirmed negative"
 			}
 			if len(decodeErrs) > 0 {
 				msgs := make([]string, len(decodeErrs))
