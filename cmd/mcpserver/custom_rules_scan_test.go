@@ -395,7 +395,7 @@ spec:
 				require.NoError(t, os.WriteFile(ruleFile, []byte(tc.yamlBody), 0o600))
 				resFile, err := ksServer.CallTool(context.Background(), "scan_local_iac", map[string]any{
 					"path":         manifestFile,
-					"framework":          "custom-test-base",
+					"framework":    "custom-test-base",
 					"custom_rules": ruleFile,
 				})
 				require.NoError(t, err)
