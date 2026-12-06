@@ -72,20 +72,24 @@ func TestNamespaceDefaultsCompatibilityAndSnapshots(t *testing.T) {
 	t.Setenv("KS_EXCLUDE_NAMESPACES", "legacy-exclude")
 	require.NoError(t, config.ConfigureNamespaceFilters(""))
 	t.Cleanup(func() { require.NoError(t, config.ConfigureNamespaceFilters("")) })
-	legacy, _ := ToScanInfo(&utilsmetav1.PostScanRequest{})
+	legacy, _, err := ToScanInfo(&utilsmetav1.PostScanRequest{})
+	require.NoError(t, err)
 	require.Equal(t, "legacy", legacy.IncludeNamespaces)
 	require.Equal(t, "legacy-exclude", legacy.ExcludedNamespaces)
 	path := filepath.Join(t.TempDir(), "namespaceFilters.json")
 	require.NoError(t, os.WriteFile(path, []byte(`{"includeNamespaces":["prod"],"excludeNamespaces":["test"]}`), 0o600))
 	require.NoError(t, config.ConfigureNamespaceFilters(path))
-	before, _ := ToScanInfo(&utilsmetav1.PostScanRequest{})
-	override, _ := ToScanInfo(&utilsmetav1.PostScanRequest{
+	before, _, err := ToScanInfo(&utilsmetav1.PostScanRequest{})
+	require.NoError(t, err)
+	override, _, err := ToScanInfo(&utilsmetav1.PostScanRequest{
 		IncludeNamespaces: []string{"request-include"}, ExcludedNamespaces: []string{"request-exclude"},
 	})
+	require.NoError(t, err)
 	require.Equal(t, "request-include", override.IncludeNamespaces)
 	require.Equal(t, "request-exclude", override.ExcludedNamespaces)
 	require.NoError(t, os.WriteFile(path, []byte(`{"includeNamespaces":[],"excludeNamespaces":[]}`), 0o600))
-	after, _ := ToScanInfo(&utilsmetav1.PostScanRequest{})
+	after, _, err := ToScanInfo(&utilsmetav1.PostScanRequest{})
+	require.NoError(t, err)
 	require.Empty(t, after.IncludeNamespaces)
 	require.Empty(t, after.ExcludedNamespaces)
 	// Already prepared/queued scans keep their original snapshot.
