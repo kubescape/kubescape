@@ -919,7 +919,7 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 	// not 'list') and respects RBAC resourceNames restrictions.
 	if !isNamespaced || resource.GetNamespace() != "" {
 		targetNS := resource.GetNamespace()
-		if targetNS == "" && gvr.Resource == "namespaces" {
+		if targetNS == "" && isCoreNamespaceResource(&gvr) {
 			targetNS = resource.GetName()
 		}
 		if globalFieldSelector != nil && !globalFieldSelector.AllowsNamespace(&gvr, targetNS, resolved[0].namespaced) {
@@ -935,7 +935,7 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 		if err == nil {
 			if globalFieldSelector != nil {
 				objNS := uObj.GetNamespace()
-				if objNS == "" && gvr.Resource == "namespaces" {
+				if objNS == "" && isCoreNamespaceResource(&gvr) {
 					objNS = uObj.GetName()
 				}
 				if !globalFieldSelector.AllowsNamespace(&gvr, objNS, resolved[0].namespaced) {

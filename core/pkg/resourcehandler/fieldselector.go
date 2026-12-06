@@ -80,7 +80,7 @@ func NewExcludeSelector(ns string) *ExcludeSelector {
 
 func (es *ExcludeSelector) GetClusterScope(resource *schema.GroupVersionResource) bool {
 	// for selector, 'namespace' is in Namespaced scope
-	return resource.Resource == "namespaces"
+	return isCoreNamespaceResource(resource)
 }
 
 // GetNamespaceScopedQueries always returns nil: excluding namespaces means
@@ -95,7 +95,7 @@ func (es *ExcludeSelector) AllowsNamespace(resource *schema.GroupVersionResource
 	if len(excluded) == 0 {
 		return true
 	}
-	if resource != nil && resource.Resource == "namespaces" {
+	if isCoreNamespaceResource(resource) {
 		for _, ex := range excluded {
 			if namespace == ex {
 				return false
@@ -124,7 +124,7 @@ func NewIncludeSelector(ns string) *IncludeSelector {
 
 func (is *IncludeSelector) GetClusterScope(resource *schema.GroupVersionResource) bool {
 	// for selector, 'namespace' is in Namespaced scope
-	return resource.Resource == "namespaces"
+	return isCoreNamespaceResource(resource)
 }
 
 // GetNamespaceScopedQueries returns the included namespaces when the resource is
@@ -144,7 +144,7 @@ func (is *IncludeSelector) AllowsNamespace(resource *schema.GroupVersionResource
 	if len(included) == 0 {
 		return true
 	}
-	if resource != nil && resource.Resource == "namespaces" {
+	if isCoreNamespaceResource(resource) {
 		for _, inc := range included {
 			if namespace == inc {
 				return true
@@ -163,12 +163,15 @@ func (is *IncludeSelector) AllowsNamespace(resource *schema.GroupVersionResource
 	return false
 }
 
+func isCoreNamespaceResource(resource *schema.GroupVersionResource) bool {
+	return resource != nil && resource.Group == "" && resource.Resource == "namespaces"
+}
+
 // isNamespacedTarget reports whether resource is served under a namespaced
 // endpoint, preferring the scope discovery reported and falling back to
-// k8s-interface's static table when it did not, mirroring
-// getNamespacesSelectorWithOptionalScope.
+// k8s-interface's static table when it did not.
 func isNamespacedTarget(resource *schema.GroupVersionResource, namespaced *bool) bool {
-	if resource != nil && resource.Resource == "namespaces" {
+	if isCoreNamespaceResource(resource) {
 		return false
 	}
 	if namespaced != nil {
@@ -223,17 +226,14 @@ func (is *IncludeSelector) GetNamespacesSelectors(resource *schema.GroupVersionR
 }
 
 func getNamespacesSelectorWithOptionalScope(resource *schema.GroupVersionResource, ns, operator string, namespaced *bool) string {
-	if namespaced == nil {
-		return getNamespacesSelector(resource.Resource, ns, operator)
-	}
-	return getNamespacesSelectorForScope(resource, ns, operator, *namespaced)
+	return getNamespacesSelectorForScope(resource, ns, operator, isNamespacedTarget(resource, namespaced))
 }
 
 func getNamespacesSelectorForScope(resource *schema.GroupVersionResource, ns, operator string, namespaced bool) string {
 	if ns == "" {
 		return ""
 	}
-	if resource.Resource == "namespaces" {
+	if isCoreNamespaceResource(resource) {
 		return getNameFieldSelectorString(ns, operator)
 	}
 	if namespaced {

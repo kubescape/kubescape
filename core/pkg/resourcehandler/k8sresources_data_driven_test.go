@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/version"
@@ -521,6 +522,76 @@ func TestFindScanObjectResource_NamespaceScopedListFallback(t *testing.T) {
 	require.NotNil(t, workload)
 	assert.Equal(t, "team-a", workload.GetNamespace())
 	assert.Equal(t, "demo", workload.GetName())
+}
+
+func TestFindScanObjectResource_CustomNamespacesListFallback(t *testing.T) {
+	k8sinterface.InitializeMapResourcesMock()
+	gvr := schema.GroupVersionResource{Group: "tenant.example.com", Version: "v1", Resource: "namespaces"}
+	apiVersion := gvr.GroupVersion().String()
+	resolver, failures := newDiscoveryResourceResolver(customCRDDiscoveryNamespaced(gvr.Group, gvr.Version, "Namespace", gvr.Resource, true))
+	require.Empty(t, failures)
+	resolved := resolver(gvr.Group, gvr.Version, "Namespace")
+	require.Len(t, resolved, 1)
+	require.NotNil(t, resolved[0].namespaced)
+	require.True(t, *resolved[0].namespaced)
+
+	for _, allowClusterList := range []bool{false, true} {
+		name := "namespace_only"
+		if allowClusterList {
+			name = "cluster_list_also_allowed"
+		}
+		t.Run(name, func(t *testing.T) {
+			teamA := unstructuredResource(apiVersion, "Namespace", "team-a", "demo")
+			teamB := unstructuredResource(apiVersion, "Namespace", "team-b", "demo")
+			client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+				runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "NamespaceList"}, teamA, teamB,
+			)
+			client.PrependReactor("get", gvr.Resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+				t.Logf("GET namespace=%q", action.GetNamespace())
+				return true, nil, apierrors.NewForbidden(gvr.GroupResource(), "demo", errors.New("GET denied"))
+			})
+			client.PrependReactor("list", gvr.Resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+				selector := action.(k8stesting.ListAction).GetListRestrictions().Fields
+				t.Logf("LIST namespace=%q, selector=%s", action.GetNamespace(), selector)
+				if action.GetNamespace() == "team-a" {
+					assert.Equal(t, "metadata.name=demo", selector.String())
+					return false, nil, nil
+				}
+				if !allowClusterList || action.GetNamespace() != "" {
+					return true, nil, apierrors.NewForbidden(gvr.GroupResource(), "", errors.New("LIST only granted in team-a"))
+				}
+
+				// The dynamic fake does not enforce field selectors. Apply them here
+				// so a cluster-wide request can demonstrate master's behavior.
+				items := &unstructured.UnstructuredList{}
+				for _, obj := range []*unstructured.Unstructured{teamA, teamB} {
+					if selector.Matches(fields.Set{"metadata.name": obj.GetName(), "metadata.namespace": obj.GetNamespace()}) {
+						items.Items = append(items.Items, *obj)
+					}
+				}
+				return true, items, nil
+			})
+			handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}}
+			target := scanObject(apiVersion, "Namespace", "team-a", "demo")
+			workload, err := handler.findScanObjectResource(context.Background(), target, &EmptySelector{}, resolver)
+
+			actions := client.Actions()
+			require.Len(t, actions, 2)
+			assert.Equal(t, "get", actions[0].GetVerb())
+			assert.Equal(t, "team-a", actions[0].GetNamespace())
+			assert.Equal(t, "list", actions[1].GetVerb())
+			if !allowClusterList {
+				assert.Equal(t, "team-a", actions[1].GetNamespace())
+			}
+			selector := actions[1].(k8stesting.ListAction).GetListRestrictions().Fields
+			assert.Contains(t, selector.String(), "metadata.name=demo")
+			assert.NotContains(t, selector.String(), "metadata.name=team-a")
+			require.NoError(t, err)
+			require.NotNil(t, workload)
+			assert.Equal(t, "team-a", workload.GetNamespace())
+			assert.Equal(t, "demo", workload.GetName())
+		})
+	}
 }
 
 func TestPullWorkerNodesNumberDataDriven(t *testing.T) {
