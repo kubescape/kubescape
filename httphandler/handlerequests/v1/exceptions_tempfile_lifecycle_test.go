@@ -28,22 +28,10 @@ import (
 // left once the request's lifecycle has ended, whichever way it ended.
 const exceptionsScanBody = `{"exceptions":[{"name":"exclude-kube-system","policyType":"postureExceptionPolicy","actions":["alertOnly"],"resources":[{"designatorType":"Attributes","attributes":{"namespace":"kube-system"}}],"posturePolicies":[{"controlID":"C-0034"}]}]}`
 
-// isolateExceptionsTempDir points os.TempDir at a fresh directory, so the test
-// sees exactly the exceptions files this handler creates.
-func isolateExceptionsTempDir(t *testing.T) string {
+// exceptionsTempFiles lists request files on the writable results volume.
+func exceptionsTempFiles(t *testing.T) []string {
 	t.Helper()
-	dir := t.TempDir()
-	for _, env := range []string{"TMPDIR", "TMP", "TEMP"} {
-		t.Setenv(env, dir)
-	}
-	require.Equal(t, filepath.Clean(dir), filepath.Clean(os.TempDir()))
-	return dir
-}
-
-// exceptionsTempFiles lists the exceptions temp files currently in dir.
-func exceptionsTempFiles(t *testing.T, dir string) []string {
-	t.Helper()
-	files, err := filepath.Glob(filepath.Join(dir, "kubescape-exceptions-*.json"))
+	files, err := filepath.Glob(filepath.Join(OutputDir, exceptionsDirName, "kubescape-exceptions-*.json"))
 	require.NoError(t, err)
 	return files
 }
@@ -149,6 +137,28 @@ func shutdownHandler(t *testing.T, handler *HTTPHandler) {
 	require.NoError(t, handler.Shutdown(ctx, 0))
 }
 
+func TestExceptionsTempFile_RejectsScanWhenStorageUnavailable(t *testing.T) {
+	withTempOutputDirs(t)
+	// A regular file in place of a directory fails even when tests run as root.
+	require.NoError(t, os.Remove(OutputDir))
+	require.NoError(t, os.WriteFile(OutputDir, nil, 0o600))
+	for _, env := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(env, OutputDir)
+	}
+	handler := &HTTPHandler{
+		state:               newServerState(),
+		scanRequestChan:     make(chan *scanRequestParams, 1),
+		maxRequestBodyBytes: defaultMaxScanRequestBodyBytes,
+	}
+	w := postScan(handler, "", exceptionsScanBody)
+	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+	resp := decodeResultsResponse(t, w)
+	assert.EqualValues(t, "error", resp.Type)
+	assert.Equal(t, "failed to save scan exceptions", resp.Response)
+	assert.Empty(t, resp.ID)
+	assert.Empty(t, handler.scanRequestChan)
+}
+
 // TestExceptionsTempFile_NotLeftWhenRequestIsRejectedAtParse rejects requests with an invalid query
 // parameter or a callback while callbacks are disabled (400) before any
 // exceptions file is written.
@@ -161,7 +171,6 @@ func TestExceptionsTempFile_NotLeftWhenRequestIsRejectedAtParse(t *testing.T) {
 		"rejected callback URL":   "?callback=http://example.com/done", // callbacks are disabled
 	} {
 		t.Run(name, func(t *testing.T) {
-			tmp := isolateExceptionsTempDir(t)
 			h := installCoreScanHarness(t)
 			handler := newHTTPHandler(false, 1, defaultMaxScanRequestBodyBytes)
 			t.Cleanup(func() { shutdownHandler(t, handler) })
@@ -169,7 +178,7 @@ func TestExceptionsTempFile_NotLeftWhenRequestIsRejectedAtParse(t *testing.T) {
 			w := postScan(handler, query, exceptionsScanBody)
 
 			assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-			assert.Empty(t, exceptionsTempFiles(t, tmp), "a rejected request must not leave its exceptions file behind")
+			assert.Empty(t, exceptionsTempFiles(t), "a rejected request must not leave its exceptions file behind")
 			assert.Zero(t, h.executedCount(), "a rejected request must never reach the scanner")
 		})
 	}
@@ -178,20 +187,37 @@ func TestExceptionsTempFile_NotLeftWhenRequestIsRejectedAtParse(t *testing.T) {
 // TestExceptionsTempFile_GetScanParamsCreatesNoFileOnError checks that the parser returns no params
 // and writes no exceptions file for a request it rejects.
 func TestExceptionsTempFile_GetScanParamsCreatesNoFileOnError(t *testing.T) {
-	tmp := isolateExceptionsTempDir(t)
+	withTempOutputDirs(t)
 	request := httptest.NewRequest(http.MethodPost, "/v1/scan?wait=notabool", bytes.NewBufferString(exceptionsScanBody))
 
 	params, err := getScanParamsFromRequest(request, "rejected")
 
 	require.Error(t, err)
 	assert.Nil(t, params, "a request that failed to parse must not be handed back to the caller")
-	assert.Empty(t, exceptionsTempFiles(t, tmp))
+	assert.Empty(t, exceptionsTempFiles(t))
+}
+
+func TestExceptionsTempFile_SurvivesDeleteAllBeforeAdmission(t *testing.T) {
+	withTempOutputDirs(t)
+	request := httptest.NewRequest(http.MethodPost, "/v1/scan", bytes.NewBufferString(exceptionsScanBody))
+	params, err := getScanParamsFromRequest(request, "pending")
+	require.NoError(t, err)
+	t.Cleanup(params.releaseScanInfo)
+
+	handler := newResultsHandler(false)
+	result := filepath.Join(OutputDir, "previous-result")
+	require.NoError(t, os.WriteFile(result, nil, 0o600))
+	w := httptest.NewRecorder()
+	handler.DeleteResults(w, httptest.NewRequest(http.MethodDelete, "/v1/results?all=true", nil))
+
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoFileExists(t, result)
+	require.FileExists(t, params.scanInfo.UseExceptions)
 }
 
 // TestExceptionsTempFile_RemovedWhenQueueIsFull rejects a request with exceptions while the
 // worker is busy and the queue is full (429).
 func TestExceptionsTempFile_RemovedWhenQueueIsFull(t *testing.T) {
-	tmp := isolateExceptionsTempDir(t)
 	h := installCoreScanHarness(t)
 	handler := newHTTPHandler(false, 1, defaultMaxScanRequestBodyBytes)
 	t.Cleanup(func() { shutdownHandler(t, handler) })
@@ -204,14 +230,13 @@ func TestExceptionsTempFile_RemovedWhenQueueIsFull(t *testing.T) {
 
 	require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
 	assert.Equal(t, "1", w.Header().Get("Retry-After"))
-	assert.Empty(t, exceptionsTempFiles(t, tmp), "a request rejected by a full queue must not leave its exceptions file behind")
+	assert.Empty(t, exceptionsTempFiles(t), "a request rejected by a full queue must not leave its exceptions file behind")
 	close(h.releaseBlocker)
 }
 
 // TestExceptionsTempFile_RemovedWhenServerIsShuttingDown rejects a request with exceptions once
 // shutdown has begun (503).
 func TestExceptionsTempFile_RemovedWhenServerIsShuttingDown(t *testing.T) {
-	tmp := isolateExceptionsTempDir(t)
 	h := installCoreScanHarness(t)
 	handler := newHTTPHandler(false, 1, defaultMaxScanRequestBodyBytes)
 	t.Cleanup(func() { shutdownHandler(t, handler) }) // stops the worker even if an assertion fails first
@@ -220,7 +245,7 @@ func TestExceptionsTempFile_RemovedWhenServerIsShuttingDown(t *testing.T) {
 	w := postScan(handler, "", exceptionsScanBody)
 
 	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
-	assert.Empty(t, exceptionsTempFiles(t, tmp), "a request rejected during shutdown must not leave its exceptions file behind")
+	assert.Empty(t, exceptionsTempFiles(t), "a request rejected during shutdown must not leave its exceptions file behind")
 	assert.Zero(t, h.executedCount())
 	shutdownHandler(t, handler)
 }
@@ -228,7 +253,6 @@ func TestExceptionsTempFile_RemovedWhenServerIsShuttingDown(t *testing.T) {
 // TestExceptionsTempFile_RemovedWhenQueuedScanIsCancelled cancels a queued scan with DELETE
 // /v1/scan, so the worker skips it without calling the scanner.
 func TestExceptionsTempFile_RemovedWhenQueuedScanIsCancelled(t *testing.T) {
-	tmp := isolateExceptionsTempDir(t)
 	h := installCoreScanHarness(t)
 	handler := newHTTPHandler(false, 1, defaultMaxScanRequestBodyBytes)
 	t.Cleanup(func() { shutdownHandler(t, handler) }) // stops the worker even if an assertion fails first
@@ -237,7 +261,7 @@ func TestExceptionsTempFile_RemovedWhenQueuedScanIsCancelled(t *testing.T) {
 	queued := postScan(handler, "", exceptionsScanBody)
 	require.Equal(t, http.StatusOK, queued.Code, queued.Body.String())
 	queuedID := responseScanID(t, queued)
-	require.Len(t, exceptionsTempFiles(t, tmp), 1, "the queued request owns an exceptions file while it waits")
+	require.Len(t, exceptionsTempFiles(t), 1, "the queued request owns an exceptions file while it waits")
 
 	cancelled := cancelScanRequest(handler, queuedID)
 	require.Equal(t, http.StatusOK, cancelled.Code, cancelled.Body.String())
@@ -246,14 +270,13 @@ func TestExceptionsTempFile_RemovedWhenQueuedScanIsCancelled(t *testing.T) {
 	require.Eventually(t, func() bool { return !handler.state.isBusy(queuedID) }, 10*time.Second, 10*time.Millisecond,
 		"the worker must dequeue and skip the cancelled scan")
 	assert.Zero(t, h.executedCount(), "a scan cancelled while queued must not reach the scanner")
-	assert.Empty(t, exceptionsTempFiles(t, tmp), "a scan cancelled while queued must not leave its exceptions file behind")
+	assert.Empty(t, exceptionsTempFiles(t), "a scan cancelled while queued must not leave its exceptions file behind")
 	shutdownHandler(t, handler)
 }
 
 // TestExceptionsTempFile_RemovedWhenShutdownCancelsQueuedScan lets Shutdown cancel a queued scan
 // via cancelAll, so the worker skips it without calling the scanner.
 func TestExceptionsTempFile_RemovedWhenShutdownCancelsQueuedScan(t *testing.T) {
-	tmp := isolateExceptionsTempDir(t)
 	h := installCoreScanHarness(t)
 	handler := newHTTPHandler(false, 1, defaultMaxScanRequestBodyBytes)
 	t.Cleanup(func() { shutdownHandler(t, handler) }) // stops the worker even if an assertion fails first
@@ -261,19 +284,18 @@ func TestExceptionsTempFile_RemovedWhenShutdownCancelsQueuedScan(t *testing.T) {
 	startBlocker(t, handler, h)
 	queued := postScan(handler, "", exceptionsScanBody)
 	require.Equal(t, http.StatusOK, queued.Code, queued.Body.String())
-	require.Len(t, exceptionsTempFiles(t, tmp), 1, "the queued scan owns an exceptions file before shutdown")
+	require.Len(t, exceptionsTempFiles(t), 1, "the queued scan owns an exceptions file before shutdown")
 
 	// A zero drain period cancels the running and the queued scan at once.
 	shutdownHandler(t, handler)
 
 	assert.Zero(t, h.executedCount(), "a queued scan cancelled by shutdown must not reach the scanner")
-	assert.Empty(t, exceptionsTempFiles(t, tmp), "a queued scan cancelled by shutdown must not leave its exceptions file behind")
+	assert.Empty(t, exceptionsTempFiles(t), "a queued scan cancelled by shutdown must not leave its exceptions file behind")
 }
 
 // TestExceptionsTempFile_RemovedWhenExecutedScanFailsInitialization is a control: an executed
 // scan that fails during core initialization is still cleaned up by core.
 func TestExceptionsTempFile_RemovedWhenExecutedScanFailsInitialization(t *testing.T) {
-	tmp := isolateExceptionsTempDir(t)
 	h := installCoreScanHarness(t)
 	handler := newHTTPHandler(false, 1, defaultMaxScanRequestBodyBytes)
 	t.Cleanup(func() { shutdownHandler(t, handler) })
@@ -283,14 +305,13 @@ func TestExceptionsTempFile_RemovedWhenExecutedScanFailsInitialization(t *testin
 	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
 	assert.Contains(t, w.Body.String(), `"type":"error"`, "the scan is expected to fail during scanner initialization")
 	require.Equal(t, 1, h.executedCount(), "the request must have reached the real scanner")
-	assert.Empty(t, exceptionsTempFiles(t, tmp), "core.ScanContext must still remove the exceptions file of an executed scan")
+	assert.Empty(t, exceptionsTempFiles(t), "core.ScanContext must still remove the exceptions file of an executed scan")
 }
 
 // TestExceptionsTempFile_SuccessfulScanUsesThenRemovesFile runs a complete,
 // offline scan of a local manifest through the real core scanner, so the
 // exceptions file is read by the scan and removed only after it has finished.
 func TestExceptionsTempFile_SuccessfulScanUsesThenRemovesFile(t *testing.T) {
-	tmp := isolateExceptionsTempDir(t)
 	withTempOutputDirs(t)
 	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing-kubeconfig"))
 	t.Setenv("KS_CLOUD_API_URL", "https://api.example.invalid")
@@ -361,6 +382,10 @@ deny contains {"alertMessage": "privileged container", "alertObject": {"k8sApiOb
 	body := `{"targetType":"control","targetNames":["C-TEST"],"exceptions":[{"name":"accept-web","policyType":"postureExceptionPolicy","actions":["disable"],` +
 		`"resources":[{"designatorType":"Attributes","attributes":{"namespace":"default","kind":"Pod","name":"web"}}],"posturePolicies":[{"controlID":"C-TEST"}]}]}`
 
+	// The operator mounts the results directory with a read-only root filesystem.
+	for _, env := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(env, policyPath) // a regular file cannot hold temporary files
+	}
 	w := postScan(handler, "?wait=true&keep=true", body)
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -384,13 +409,12 @@ deny contains {"alertMessage": "privileged container", "alertObject": {"k8sApiOb
 	assert.Zero(t, counters.Failed, "the disable exception from the request must apply: %+v", counters)
 	assert.Equal(t, 1, counters.Passed+counters.Excluded, "the privileged Pod must still be evaluated: %+v", counters)
 	assert.True(t, exceptionsPresentDuringScan, "the exceptions file must exist while the scan runs")
-	assert.Empty(t, exceptionsTempFiles(t, tmp), "a completed scan must not leave its exceptions file behind")
+	assert.Empty(t, exceptionsTempFiles(t), "a completed scan must not leave its exceptions file behind")
 }
 
 // TestExceptionsTempFile_ConcurrentAdmissionAndCancellation mixes accepted,
 // rejected and cancelled requests from many goroutines. Run with -race.
 func TestExceptionsTempFile_ConcurrentAdmissionAndCancellation(t *testing.T) {
-	tmp := isolateExceptionsTempDir(t)
 	h := installCoreScanHarness(t)
 	handler := newHTTPHandler(false, 2, defaultMaxScanRequestBodyBytes)
 	t.Cleanup(func() { shutdownHandler(t, handler) }) // stops the worker even if an assertion fails first
@@ -422,7 +446,7 @@ func TestExceptionsTempFile_ConcurrentAdmissionAndCancellation(t *testing.T) {
 	require.NotEmpty(t, admitted, "the queue must have admitted some requests: %v", statuses)
 	// Each queued scan owns a file while the worker is busy. Leaks from rejected
 	// requests are caught by the final assertion, not here.
-	require.GreaterOrEqual(t, len(exceptionsTempFiles(t, tmp)), len(admitted), "each queued scan owns an exceptions file while the worker is busy")
+	require.GreaterOrEqual(t, len(exceptionsTempFiles(t)), len(admitted), "each queued scan owns an exceptions file while the worker is busy")
 
 	// Cancel one admitted scan while it is still queued; shutdown cancels the rest.
 	cancelled := cancelScanRequest(handler, admitted[0])
@@ -431,5 +455,5 @@ func TestExceptionsTempFile_ConcurrentAdmissionAndCancellation(t *testing.T) {
 	close(h.releaseBlocker)
 	shutdownHandler(t, handler)
 
-	assert.Empty(t, exceptionsTempFiles(t, tmp), "no exceptions file may survive admission, rejection, cancellation or execution")
+	assert.Empty(t, exceptionsTempFiles(t), "no exceptions file may survive admission, rejection, cancellation or execution")
 }

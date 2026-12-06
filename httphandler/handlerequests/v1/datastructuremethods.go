@@ -2,21 +2,25 @@ package v1
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/armosec/armoapi-go/armotypes"
-	"github.com/kubescape/go-logger"
-	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	utilsmetav1 "github.com/kubescape/opa-utils/httpserver/meta/v1"
 )
 
-func ToScanInfo(scanRequest *utilsmetav1.PostScanRequest) (*cautils.ScanInfo, []cautils.PolicyIdentifier) {
+const exceptionsDirName = ".exceptions"
+
+var errSaveExceptions = errors.New("failed to save scan exceptions")
+
+func ToScanInfo(scanRequest *utilsmetav1.PostScanRequest) (*cautils.ScanInfo, []cautils.PolicyIdentifier, error) {
 	scanInfo := defaultScanInfo()
 	scanInfo.ExcludeControls = append([]string(nil), scanRequest.ExcludeControls...)
 
@@ -76,14 +80,13 @@ func ToScanInfo(scanRequest *utilsmetav1.PostScanRequest) (*cautils.ScanInfo, []
 	if scanRequest.Exceptions != nil {
 		path, err := saveExceptions(scanRequest.Exceptions)
 		if err != nil {
-			logger.L().Warning("failed to save exceptions, scanning without them", helpers.Error(err))
-		} else {
-			scanInfo.UseExceptions = path
-			scanInfo.AddCleanup(func() { _ = os.Remove(path) })
+			return nil, nil, fmt.Errorf("%w: %w", errSaveExceptions, err)
 		}
+		scanInfo.UseExceptions = path
+		scanInfo.AddCleanup(func() { _ = os.Remove(path) })
 	}
 
-	return scanInfo, policyIdentifiers
+	return scanInfo, policyIdentifiers, nil
 }
 
 func setTargetInScanInfo(scanRequest *utilsmetav1.PostScanRequest, scanInfo *cautils.ScanInfo) []cautils.PolicyIdentifier {
@@ -114,7 +117,11 @@ func saveExceptions(exceptions []armotypes.PostureExceptionPolicy) (string, erro
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal exceptions: %w", err)
 	}
-	f, err := os.CreateTemp("", "kubescape-exceptions-*.json")
+	dir := filepath.Join(OutputDir, exceptionsDirName)
+	if err := os.MkdirAll(dir, outputDirPerm); err != nil {
+		return "", fmt.Errorf("failed to create exceptions directory: %w", err)
+	}
+	f, err := os.CreateTemp(dir, "kubescape-exceptions-*.json")
 	if err != nil {
 		return "", fmt.Errorf("failed to create exceptions file: %w", err)
 	}

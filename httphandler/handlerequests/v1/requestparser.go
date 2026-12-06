@@ -128,7 +128,10 @@ func getScanParamsFromRequest(r *http.Request, scanID string) (*scanRequestParam
 		}
 	}
 
-	scanInfo, policyIdentifiers := getScanCommand(scanRequest, scanID)
+	scanInfo, policyIdentifiers, err := getScanCommand(scanRequest, scanID)
+	if err != nil {
+		return nil, err
+	}
 	p := &scanRequestParams{
 		scanID:            scanID,
 		scanQueryParams:   scanQueryParams,

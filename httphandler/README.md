@@ -108,7 +108,9 @@ Triggers a Kubescape scan. By default, scans run asynchronously and return a sca
 The service accepts a bounded number of pending scans. If the queue is full,
 the endpoint returns `429 Too Many Requests` with a `Retry-After` header. A
 request body larger than the configured limit returns `413 Request Entity Too
-Large` before the scan is admitted.
+Large` before the scan is admitted. If the service cannot save the request's
+`exceptions` in its results directory, it returns `500 Internal Server Error`
+and does not queue the scan.
 
 ---
 

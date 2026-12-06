@@ -152,7 +152,8 @@ func TestGetScanCommand(t *testing.T) {
 	req := utilsmetav1.PostScanRequest{
 		TargetType: apisv1.KindFramework,
 	}
-	s, _ := getScanCommand(&req, "abc")
+	s, _, err := getScanCommand(&req, "abc")
+	require.NoError(t, err)
 	assert.Equal(t, "", s.AccountID)
 	assert.Equal(t, "abc", s.ScanID)
 	assert.Equal(t, "v2", s.FormatVersion)
@@ -170,7 +171,8 @@ func TestGetScanCommandWithAccessKey(t *testing.T) {
 	req := utilsmetav1.PostScanRequest{
 		TargetType: apisv1.KindFramework,
 	}
-	s, _ := getScanCommand(&req, "abc")
+	s, _, err := getScanCommand(&req, "abc")
+	require.NoError(t, err)
 	assert.Equal(t, "", s.AccountID)
 	assert.Equal(t, "abc", s.ScanID)
 	assert.Equal(t, "v2", s.FormatVersion)
