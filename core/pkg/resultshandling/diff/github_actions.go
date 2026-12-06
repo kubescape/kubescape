@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 )
 
@@ -166,6 +167,9 @@ func appendStepSummary(render func() (string, error)) error {
 	summaryPath := strings.TrimSpace(os.Getenv(githubActionsStepSummaryEnvVar))
 	if summaryPath == "" {
 		return nil
+	}
+	if err := cautils.RejectSymlinkInPath(summaryPath); err != nil {
+		return fmt.Errorf("refusing to write step summary to %q: %w", summaryPath, err)
 	}
 	var existingSize int64
 	if info, err := os.Stat(summaryPath); err == nil { // #nosec G304,G703 -- GITHUB_STEP_SUMMARY is runner-provided

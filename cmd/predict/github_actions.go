@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 )
@@ -97,11 +98,11 @@ func appendPredictStepSummary(result pss.NamespaceResult) error {
 	if summaryPath == "" {
 		return nil
 	}
+	if err := cautils.RejectSymlinkInPath(summaryPath); err != nil {
+		return fmt.Errorf("refusing to write step summary to %q: %w", summaryPath, err)
+	}
 	var existingSize int64
 	if info, err := os.Lstat(summaryPath); err == nil { // #nosec G304,G703 -- GITHUB_STEP_SUMMARY is runner-provided
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to write step summary to symlink %q", summaryPath)
-		}
 		existingSize = info.Size()
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("stating %s: %w", githubActionsStepSummaryEnvVar, err)

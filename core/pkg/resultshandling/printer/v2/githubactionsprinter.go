@@ -433,6 +433,9 @@ func writeStepSummary(ctx context.Context, summaryPath string, render func(maxBy
 	}
 
 	cleanPath := filepath.Clean(summaryPath)
+	if err := cautils.RejectSymlinkInPath(cleanPath); err != nil {
+		return fmt.Errorf("refusing to write step summary to %q: %w", cleanPath, err)
+	}
 	var existingSize int64
 	if stat, err := os.Stat(cleanPath); err == nil {
 		existingSize = stat.Size()

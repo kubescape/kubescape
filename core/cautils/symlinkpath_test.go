@@ -1,0 +1,69 @@
+package cautils
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// symlinkTestDir returns a temporary directory with its own symlinks resolved,
+// since t.TempDir can sit under a symlink, such as /var on macOS.
+func symlinkTestDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	return dir
+}
+
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("cannot create symlinks here: %v", err)
+	}
+}
+
+func TestRejectSymlinkInPath(t *testing.T) {
+	base := symlinkTestDir(t)
+	realDir := filepath.Join(base, "real")
+	require.NoError(t, os.Mkdir(realDir, 0o700))
+	realFile := filepath.Join(realDir, "summary.md")
+	require.NoError(t, os.WriteFile(realFile, nil, 0o600))
+	symlinkOrSkip(t, realDir, filepath.Join(base, "dirlink"))
+	symlinkOrSkip(t, realFile, filepath.Join(realDir, "filelink.md"))
+
+	tests := []struct {
+		name    string
+		path    string
+		wantErr string
+		// userSymlinkDir marks a path through a directory symlink this test
+		// creates, which is only rejected when the test does not run as root.
+		userSymlinkDir bool
+	}{
+		{name: "existing file", path: realFile},
+		{name: "file not created yet", path: filepath.Join(realDir, "new.md")},
+		{name: "directories not created yet", path: filepath.Join(realDir, "a", "b", "new.md")},
+		{name: "relative path", path: "summary.md"},
+		{name: "system temporary directory", path: filepath.Join(t.TempDir(), "summary.md")},
+		{name: "symlinked file", path: filepath.Join(realDir, "filelink.md"), wantErr: "filelink.md"},
+		{name: "file under a symlinked directory", path: filepath.Join(base, "dirlink", "summary.md"), wantErr: "dirlink", userSymlinkDir: true},
+		{name: "new file under a symlinked directory", path: filepath.Join(base, "dirlink", "new.md"), wantErr: "dirlink", userSymlinkDir: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.userSymlinkDir && os.Geteuid() == 0 {
+				t.Skip("directory symlinks created by root are accepted")
+			}
+			err := RejectSymlinkInPath(tt.path)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Contains(t, err.Error(), "symlink")
+		})
+	}
+}
