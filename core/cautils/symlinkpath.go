@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"unicode/utf8"
 )
 
 // RejectSymlinkInPath returns an error when path, or any directory above it, is
@@ -23,9 +22,10 @@ import (
 // lexically, but the kernel applies it after following a symlink, so the path
 // checked here would not be the one a writer opens.
 func RejectSymlinkInPath(path string) error {
-	// Separators are ASCII: converting a wider rune to uint8 would truncate it,
-	// and U+012F would become '/'.
-	isSeparator := func(r rune) bool { return r < utf8.RuneSelf && os.IsPathSeparator(uint8(r)) }
+	// Compare runes rather than converting them to a byte for os.IsPathSeparator:
+	// truncated to a byte, U+012F would become '/'. '/' separates on every OS,
+	// and filepath.Separator adds the backslash on Windows.
+	isSeparator := func(r rune) bool { return r == '/' || r == filepath.Separator }
 	for _, part := range strings.FieldsFunc(path, isSeparator) {
 		if part == ".." {
 			return fmt.Errorf("%q contains a \"..\" component", path)
