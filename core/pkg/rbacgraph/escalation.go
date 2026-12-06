@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/validation/path"
 	"k8s.io/apiserver/pkg/authentication/serviceaccount"
 	"k8s.io/apiserver/pkg/authentication/user"
 )
@@ -728,29 +729,70 @@ func (idx *Index) matchingRolesAnyNamespace(names []string, restricted bool) []*
 	return out
 }
 
+// hasClusterWideCreate reports whether rules let the subject create a binding
+// of resource that is not confined to one namespace: a ClusterRoleBinding, or
+// a RoleBinding in any namespace.
 func (idx *Index) hasClusterWideCreate(rules []ScopedRule, resource string) bool {
-	for _, sr := range rules {
-		if sr.Namespace == "" && ruleGrantsUnnamedCreate(sr.Rule, "rbac.authorization.k8s.io", resource) {
-			return true
-		}
-	}
-	return false
-}
-
-func (idx *Index) hasCreateInNamespace(rules []ScopedRule, resource, namespace string) bool {
-	for _, sr := range rules {
-		if sr.Namespace == namespace && ruleGrantsUnnamedCreate(sr.Rule, "rbac.authorization.k8s.io", resource) {
-			return true
-		}
-	}
-	return false
+	return canCreateBinding(rules, resource, "")
 }
 
 // canCreateRoleBindingsIn reports whether rules lets the subject create a
 // RoleBinding in namespace ns -- either via a grant scoped to exactly that
 // namespace, or a cluster-wide grant (covers every namespace).
 func (idx *Index) canCreateRoleBindingsIn(rules []ScopedRule, ns string) bool {
-	return idx.hasCreateInNamespace(rules, "rolebindings", ns) || idx.hasClusterWideCreate(rules, "rolebindings")
+	return canCreateBinding(rules, "rolebindings", ns)
+}
+
+// canCreateBinding reports whether the rules in effect in ns let the subject
+// create a binding of resource there. ns is "" for a ClusterRoleBinding, or to
+// ask about a RoleBinding the cluster-wide rules alone allow in any namespace.
+//
+// A plain create is authorized with an empty name, so it needs a create rule
+// that is unrestricted or lists "". Server-side apply is the other way in: an
+// apply to a binding that does not exist yet is a patch the API server turns
+// into a create, authorized as create with the binding's name (and as patch
+// with the same name), so a create narrowed to a real name works too once a
+// patch rule reaches that name. The bind check the API server makes on the
+// result is the same either way, and the callers make it separately.
+func canCreateBinding(rules []ScopedRule, resource, ns string) bool {
+	var named []string
+	for _, sr := range rules {
+		if !bindingRuleApplies(sr, ns) || !ruleGrants(sr.Rule, rbacv1.GroupName, resource, "create") {
+			continue
+		}
+		if ruleGrantsUnnamedCreate(sr.Rule, rbacv1.GroupName, resource) {
+			return true
+		}
+		named = append(named, sr.Rule.ResourceNames...)
+	}
+	for _, name := range named {
+		if !isBindingName(name) {
+			continue
+		}
+		for _, sr := range rules {
+			if !bindingRuleApplies(sr, ns) || !ruleGrants(sr.Rule, rbacv1.GroupName, resource, "patch") {
+				continue
+			}
+			if len(sr.Rule.ResourceNames) == 0 || resourceNameMatches(sr.Rule.ResourceNames, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// bindingRuleApplies reports whether sr is in effect for a binding in ns. A
+// cluster-wide rule is in effect everywhere; a namespaced one only in its own
+// namespace, and never for a ClusterRoleBinding (ns "").
+func bindingRuleApplies(sr ScopedRule, ns string) bool {
+	return sr.Namespace == "" || sr.Namespace == ns
+}
+
+// isBindingName reports whether a binding could be called name. The API server
+// validates RBAC object names only as path segments, so "*" is a valid name and
+// matched literally, while "" and names such as "." or "a/b" are not.
+func isBindingName(name string) bool {
+	return name != "" && len(path.IsValidPathSegmentName(name)) == 0
 }
 
 // clusterRoleBindingPath describes how rules let the subject attach a

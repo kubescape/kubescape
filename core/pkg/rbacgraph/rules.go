@@ -70,8 +70,10 @@ func resourceNameMatches(names []string, name string) bool {
 // to real names authorizes nothing for create, not "every object of that
 // type", and only an unrestricted rule or one that lists "" does.
 // Only used for top-level collection creates (pods and the other workloads,
-// rolebindings,
-// clusterrolebindings); a subresource create on an already-named parent
+// rolebindings, clusterrolebindings). A create that is narrowed to real names
+// is not dead for every one of these: server-side apply creates a missing
+// object through a patch, authorized as create with the object's name, which
+// canCreateBinding accounts for on bindings. A subresource create on an already-named parent
 // object (e.g. serviceaccounts/token) does have a real object name to
 // match against and should use ruleGrantsSubresource directly instead.
 func ruleGrantsUnnamedCreate(rule rbacv1.PolicyRule, apiGroup, resource string) bool {
