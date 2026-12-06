@@ -142,7 +142,7 @@ func normalizeEvidenceCommand(value string) string {
 }
 
 func deduplicateFindings(findings []finding) []finding {
-	byFingerprint := indexFindings(findings)
+	byFingerprint := indexFindings(findings, nil)
 	result := make([]finding, 0, len(byFingerprint))
 	for _, item := range byFingerprint {
 		result = append(result, item)
@@ -163,10 +163,18 @@ func deduplicateFindings(findings []finding) []finding {
 	return result
 }
 
-func indexFindings(findings []finding) map[findingFingerprint]finding {
+func indexFindings(findings []finding, resourceAliases map[string]string) map[findingFingerprint]finding {
 	indexed := make(map[findingFingerprint]finding, len(findings))
 	for _, item := range findings {
-		indexed[item.fingerprint] = item
+		// Only the comparison key changes. The finding keeps its report's IDs.
+		fingerprint := item.fingerprint
+		if id, ok := resourceAliases[fingerprint.resourceID]; ok {
+			fingerprint.resourceID = id
+		}
+		if id, ok := resourceAliases[fingerprint.evidenceResourceID]; ok {
+			fingerprint.evidenceResourceID = id
+		}
+		indexed[fingerprint] = item
 	}
 	return indexed
 }

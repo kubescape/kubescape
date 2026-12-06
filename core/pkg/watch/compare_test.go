@@ -290,8 +290,10 @@ func TestCompareRealReportsPrependedDocument(t *testing.T) {
 
 	plain, err := diff.ComputeFromJSON(base, head, diff.Options{})
 	require.NoError(t, err)
-	require.Len(t, plain.New, 21, "raw positional IDs report every finding as new")
-	require.Len(t, plain.Resolved, 21, "and as resolved")
+	require.Empty(t, plain.New)
+	require.Empty(t, plain.Resolved)
+	require.Empty(t, plain.Incomparable)
+	require.Len(t, plain.Unchanged, 21)
 
 	got := compare(t, base, head)
 	assert.Empty(t, got.ChangeSet.New)
