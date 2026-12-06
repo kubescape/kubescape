@@ -481,8 +481,20 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 }
 
 func removeResultDirs() {
-	if err := os.RemoveAll(OutputDir); err != nil {
-		logger.L().Error("failed to remove output directory", helpers.String("path", OutputDir), helpers.Error(err))
+	// Keep the exceptions staging directory: it holds the files of requests
+	// that are parsed but not yet admitted, which removeAllIfIdle cannot see.
+	entries, err := os.ReadDir(OutputDir)
+	if err != nil && !os.IsNotExist(err) {
+		logger.L().Error("failed to read output directory", helpers.String("path", OutputDir), helpers.Error(err))
+	}
+	for _, entry := range entries {
+		if entry.Name() == exceptionsStagingDirName {
+			continue
+		}
+		path := filepath.Join(OutputDir, entry.Name())
+		if err := os.RemoveAll(path); err != nil {
+			logger.L().Error("failed to remove result file", helpers.String("path", path), helpers.Error(err))
+		}
 	}
 	if err := os.RemoveAll(FailedOutputDir); err != nil {
 		logger.L().Error("failed to remove failed output directory", helpers.String("path", FailedOutputDir), helpers.Error(err))
@@ -528,9 +540,12 @@ func removeResultsFile(fileID string) error {
 	return nil
 }
 
-func getScanCommand(scanRequest *utilsmetav1.PostScanRequest, scanID string) (*cautils.ScanInfo, []cautils.PolicyIdentifier) {
+func getScanCommand(scanRequest *utilsmetav1.PostScanRequest, scanID string) (*cautils.ScanInfo, []cautils.PolicyIdentifier, error) {
 
-	scanInfo, policyIdentifiers := ToScanInfo(scanRequest)
+	scanInfo, policyIdentifiers, err := ToScanInfo(scanRequest)
+	if err != nil {
+		return nil, nil, err
+	}
 	scanInfo.ScanID = scanID
 
 	// *** start ***
@@ -546,7 +561,7 @@ func getScanCommand(scanRequest *utilsmetav1.PostScanRequest, scanID string) (*c
 	scanInfo.Output = filepath.Join(OutputDir, scanID)
 	// *** end ***
 
-	return scanInfo, policyIdentifiers
+	return scanInfo, policyIdentifiers, nil
 }
 
 func defaultScanInfo() *cautils.ScanInfo {
