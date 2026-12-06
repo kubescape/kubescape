@@ -254,6 +254,13 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 				"", http.StatusRequestEntityTooLarge)
 			return
 		}
+		if errors.Is(err, errStageExceptions) {
+			// A server-side failure, not a bad request. The detail names
+			// server paths, so it is logged rather than returned.
+			logger.L().Error("failed to stage scan exceptions", helpers.String("scanID", scanID), helpers.Error(err))
+			handler.writeErrorWithStatus(w, errStageExceptions, "", http.StatusInternalServerError)
+			return
+		}
 		handler.writeError(w, err, "")
 		return
 	}

@@ -528,9 +528,12 @@ func removeResultsFile(fileID string) error {
 	return nil
 }
 
-func getScanCommand(scanRequest *utilsmetav1.PostScanRequest, scanID string) (*cautils.ScanInfo, []cautils.PolicyIdentifier) {
+func getScanCommand(scanRequest *utilsmetav1.PostScanRequest, scanID string) (*cautils.ScanInfo, []cautils.PolicyIdentifier, error) {
 
-	scanInfo, policyIdentifiers := ToScanInfo(scanRequest)
+	scanInfo, policyIdentifiers, err := ToScanInfo(scanRequest)
+	if err != nil {
+		return nil, nil, err
+	}
 	scanInfo.ScanID = scanID
 
 	// *** start ***
@@ -546,7 +549,7 @@ func getScanCommand(scanRequest *utilsmetav1.PostScanRequest, scanID string) (*c
 	scanInfo.Output = filepath.Join(OutputDir, scanID)
 	// *** end ***
 
-	return scanInfo, policyIdentifiers
+	return scanInfo, policyIdentifiers, nil
 }
 
 func defaultScanInfo() *cautils.ScanInfo {

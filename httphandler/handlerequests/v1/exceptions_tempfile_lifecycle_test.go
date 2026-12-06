@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
 	utilsmetav1 "github.com/kubescape/opa-utils/httpserver/meta/v1"
 	"github.com/kubescape/opa-utils/reporthandling"
+	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -46,6 +48,22 @@ func exceptionsTempFiles(t *testing.T, dir string) []string {
 	files, err := filepath.Glob(filepath.Join(dir, "kubescape-exceptions-*.json"))
 	require.NoError(t, err)
 	return files
+}
+
+// breakExceptionsStaging makes every directory an exceptions file could be
+// written to unusable, by placing it under a regular file. Unlike chmod, this
+// also fails on Windows and when the tests run as root.
+func breakExceptionsStaging(t *testing.T) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	for _, env := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(env, filepath.Join(file, "tmp"))
+	}
+	oldOut := OutputDir
+	OutputDir = filepath.Join(file, "results")
+	t.Cleanup(func() { OutputDir = oldOut })
+	return file
 }
 
 // coreScanHarness replaces only the scanner construction seam. A request
@@ -432,4 +450,30 @@ func TestExceptionsTempFile_ConcurrentAdmissionAndCancellation(t *testing.T) {
 	shutdownHandler(t, handler)
 
 	assert.Empty(t, exceptionsTempFiles(t, tmp), "no exceptions file may survive admission, rejection, cancellation or execution")
+}
+
+// TestScan_ExceptionsStagingFailure_Returns500AndDoesNotEnqueue checks that a
+// request whose exceptions cannot be staged is answered with 500 and never
+// reaches the scanner, rather than being scanned without its exceptions.
+func TestScan_ExceptionsStagingFailure_Returns500AndDoesNotEnqueue(t *testing.T) {
+	installCoreScanHarness(t)
+	broken := breakExceptionsStaging(t)
+	var called atomic.Bool
+	scanImpl = func(_ context.Context, scanInfo *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+		called.Store(true)
+		t.Logf("scanner called with UseExceptions=%q", scanInfo.UseExceptions)
+		return nil, fmt.Errorf("scanner must not be called")
+	}
+	handler := newHTTPHandler(false, 1, defaultMaxScanRequestBodyBytes)
+	t.Cleanup(func() { shutdownHandler(t, handler) })
+
+	w := postScan(handler, "", exceptionsScanBody)
+	shutdownHandler(t, handler) // waits for the worker, so a queued scan would have run
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), errStageExceptions.Error())
+	assert.NotContains(t, w.Body.String(), broken, "the response must not expose server paths")
+	assert.False(t, called.Load(), "a request whose exceptions were not staged must not be scanned")
+	assert.Empty(t, exceptionsTempFiles(t, OutputDir))
+	assert.Empty(t, exceptionsTempFiles(t, os.TempDir()))
 }
