@@ -17,7 +17,16 @@ import (
 // A directory symlink owned by root is accepted, since only root can create one.
 // This keeps system layouts working, such as /var and /tmp on macOS, which are
 // symlinks into /private. The final component must never be a symlink.
+//
+// A path with a ".." component is rejected too. filepath.Abs removes ".."
+// lexically, but the kernel applies it after following a symlink, so the path
+// checked here would not be the one a writer opens.
 func RejectSymlinkInPath(path string) error {
+	for _, part := range strings.FieldsFunc(path, func(r rune) bool { return os.IsPathSeparator(uint8(r)) }) {
+		if part == ".." {
+			return fmt.Errorf("%q contains a \"..\" component", path)
+		}
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return fmt.Errorf("resolving %q: %w", path, err)

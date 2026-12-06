@@ -47,6 +47,10 @@ func TestRejectSymlinkInPath(t *testing.T) {
 		{name: "directories not created yet", path: filepath.Join(realDir, "a", "b", "new.md")},
 		{name: "relative path", path: "summary.md"},
 		{name: "system temporary directory", path: filepath.Join(t.TempDir(), "summary.md")},
+		{name: "parent directory reference", path: realDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "summary.md", wantErr: `".."`},
+		{name: "parent directory reference through a symlinked directory", path: filepath.Join(base, "dirlink") + string(filepath.Separator) + ".." + string(filepath.Separator) + "summary.md", wantErr: `".."`},
+		{name: "relative parent directory reference", path: ".." + string(filepath.Separator) + "summary.md", wantErr: `".."`},
+		{name: "a name that only starts with two dots", path: filepath.Join(realDir, "..summary.md")},
 		{name: "symlinked file", path: filepath.Join(realDir, "filelink.md"), wantErr: "filelink.md"},
 		{name: "file under a symlinked directory", path: filepath.Join(base, "dirlink", "summary.md"), wantErr: "dirlink", userSymlinkDir: true},
 		{name: "new file under a symlinked directory", path: filepath.Join(base, "dirlink", "new.md"), wantErr: "dirlink", userSymlinkDir: true},
@@ -63,7 +67,9 @@ func TestRejectSymlinkInPath(t *testing.T) {
 			}
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
-			assert.Contains(t, err.Error(), "symlink")
+			if tt.wantErr != `".."` {
+				assert.Contains(t, err.Error(), "symlink")
+			}
 		})
 	}
 }

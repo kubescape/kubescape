@@ -46,3 +46,29 @@ func TestStepSummaryRejectsSymlinkedParentDirectory(t *testing.T) {
 		})
 	}
 }
+
+// TestStepSummaryRejectsParentReferenceThroughASymlink covers a ".." after a
+// symlinked directory. The kernel applies ".." after following the link, so
+// link/../summary.md is a file next to the link's target, not next to the link.
+func TestStepSummaryRejectsParentReferenceThroughASymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra privileges on Windows")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	child := filepath.Join(dir, "other", "child")
+	require.NoError(t, os.MkdirAll(child, 0o750))
+	work := filepath.Join(dir, "work")
+	require.NoError(t, os.Mkdir(work, 0o750))
+	require.NoError(t, os.Symlink(child, filepath.Join(work, "link")))
+
+	summaryPath := filepath.Join(work, "link") + string(filepath.Separator) + ".." + string(filepath.Separator) + "summary.md"
+	t.Setenv(githubActionsStepSummaryEnvVar, summaryPath)
+	err = appendPredictStepSummary(sampleResult())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `".."`)
+	for _, p := range []string{filepath.Join(dir, "other", "summary.md"), filepath.Join(work, "summary.md")} {
+		_, statErr := os.Stat(p)
+		assert.True(t, os.IsNotExist(statErr), "no step summary may be written to %s", p)
+	}
+}
