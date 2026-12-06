@@ -129,7 +129,7 @@ func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *
 		if emitted == githubActionsMaxAnnotations {
 			break
 		}
-		if annotation.file != "" && stripAnnotationControls(annotation.file) == annotation.file {
+		if annotation.file != "" && printer.StripWorkflowControls(annotation.file) == annotation.file {
 			fmt.Fprintf(&output, "::error file=%s,line=%d,title=%s::%s\n",
 				escapeAnnotationProperty(annotation.file),
 				annotation.line,
@@ -581,48 +581,17 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 	return annotations, belowThreshold
 }
 
-// stripAnnotationControls removes non-printable ASCII control characters (except tab, CR, and LF)
-// and DEL to prevent command truncation or terminal sequence injection (CWE-150).
-func stripAnnotationControls(s string) string {
-	hasControl := false
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			hasControl = true
-			break
-		}
-	}
-	if !hasControl {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
 // escapeAnnotationData escapes the message portion of a workflow command,
 // where only %, CR and LF break the command syntax.
 func escapeAnnotationData(s string) string {
-	s = stripAnnotationControls(s)
-	s = strings.ReplaceAll(s, "%", "%25")
-	s = strings.ReplaceAll(s, "\r", "%0D")
-	s = strings.ReplaceAll(s, "\n", "%0A")
-	return s
+	return printer.EscapeWorkflowData(s)
 }
 
 // escapeAnnotationProperty escapes a workflow-command property value, which in
 // addition to the data escapes must mask ',' and ':' — the property
 // delimiters.
 func escapeAnnotationProperty(s string) string {
-	s = escapeAnnotationData(s)
-	s = strings.ReplaceAll(s, ",", "%2C")
-	s = strings.ReplaceAll(s, ":", "%3A")
-	return s
+	return printer.EscapeWorkflowProperty(s)
 }
 
 // CloseWriter closes the annotations output writer, returning any error from

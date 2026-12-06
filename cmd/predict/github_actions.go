@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 )
 
 const (
@@ -44,7 +45,7 @@ func writeGitHubActions(w io.Writer, result pss.NamespaceResult) error {
 		title := fmt.Sprintf("PSS %s: %s", result.TargetLevel.String(), item.violation.Check)
 		props := buildGitHubActionsProps(item.workload.Source, title)
 		msg := buildGitHubActionsMessage(result, item.workload, item.violation)
-		ew.printf("::error %s::%s\n", props, escapeWorkflowData(msg))
+		ew.printf("::error %s::%s\n", props, printer.EscapeWorkflowData(msg))
 	}
 
 	if len(annotations) > githubActionsMaxAnnotations {
@@ -69,8 +70,8 @@ func buildGitHubActionsProps(src *pss.Source, title string) string {
 		if file == "" {
 			file = src.File
 		}
-		if stripWorkflowControls(file) == file {
-			parts = append(parts, "file="+escapeWorkflowProperty(file))
+		if printer.StripWorkflowControls(file) == file {
+			parts = append(parts, "file="+printer.EscapeWorkflowProperty(file))
 			if src.Line > 0 {
 				parts = append(parts, fmt.Sprintf("line=%d", src.Line))
 			}
@@ -79,7 +80,7 @@ func buildGitHubActionsProps(src *pss.Source, title string) string {
 			}
 		}
 	}
-	parts = append(parts, "title="+escapeWorkflowProperty(title))
+	parts = append(parts, "title="+printer.EscapeWorkflowProperty(title))
 	return strings.Join(parts, ",")
 }
 
@@ -89,47 +90,6 @@ func buildGitHubActionsMessage(result pss.NamespaceResult, r pss.WorkloadResult,
 		return fmt.Sprintf("%s (container %s): %s", identity, v.Container, v.Description)
 	}
 	return fmt.Sprintf("%s: %s", identity, v.Description)
-}
-
-// stripWorkflowControls removes non-printable ASCII control characters (except tab, CR, and LF)
-// and DEL to prevent workflow command truncation or terminal escape injection (CWE-150).
-func stripWorkflowControls(s string) string {
-	hasControl := false
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			hasControl = true
-			break
-		}
-	}
-	if !hasControl {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
-func escapeWorkflowData(s string) string {
-	s = stripWorkflowControls(s)
-	return strings.NewReplacer(
-		"%", "%25",
-		"\r", "%0D",
-		"\n", "%0A",
-	).Replace(s)
-}
-
-func escapeWorkflowProperty(s string) string {
-	s = escapeWorkflowData(s)
-	return strings.NewReplacer(
-		":", "%3A",
-		",", "%2C",
-	).Replace(s)
 }
 
 func appendPredictStepSummary(result pss.NamespaceResult) error {
