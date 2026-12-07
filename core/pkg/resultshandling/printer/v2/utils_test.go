@@ -1785,19 +1785,48 @@ func typedContainerResultFixture(numControls int) (resourcesresults.Result, *rep
 	return result, summary, resource
 }
 
+type countingWorkload struct {
+	workloadinterface.IMetadata
+	getObjectCalls int
+}
+
+func (c *countingWorkload) GetObject() map[string]any {
+	c.getObjectCalls++
+	return c.IMetadata.GetObject()
+}
+
 func TestEnrichResultWithSeverity_ReusesNormalizedResourceAcrossControls(t *testing.T) {
-	result, summary, resource := typedContainerResultFixture(4)
+	t.Run("normalizes once across multiple controls with paths", func(t *testing.T) {
+		result, summary, resource := typedContainerResultFixture(4)
+		counted := &countingWorkload{IMetadata: resource}
 
-	enriched := enrichResultWithSeverity(result, summary, resource)
-	require.Len(t, enriched.AssociatedControls, 4)
+		enriched := enrichResultWithSeverity(result, summary, counted)
+		require.Len(t, enriched.AssociatedControls, 4)
+		assert.Equal(t, 1, counted.getObjectCalls)
 
-	for i, ac := range enriched.AssociatedControls {
-		wantPath := "spec.containers[0].securityContext.privileged"
-		if i%2 == 1 {
-			wantPath = "spec.hostNetwork"
+		for i, ac := range enriched.AssociatedControls {
+			wantPath := "spec.containers[0].securityContext.privileged"
+			if i%2 == 1 {
+				wantPath = "spec.hostNetwork"
+			}
+			assert.Equal(t, []PathValue{{Path: wantPath, Value: "true"}}, ac.Evidence)
 		}
-		assert.Equal(t, []PathValue{{Path: wantPath, Value: "true"}}, ac.Evidence)
-	}
+	})
+
+	t.Run("skips normalization when controls have no paths", func(t *testing.T) {
+		result, summary, resource := typedContainerResultFixture(2)
+		for i := range result.AssociatedControls {
+			result.AssociatedControls[i].ResourceAssociatedRules[0].Paths = nil
+		}
+		counted := &countingWorkload{IMetadata: resource}
+
+		enriched := enrichResultWithSeverity(result, summary, counted)
+		require.Len(t, enriched.AssociatedControls, 2)
+		assert.Equal(t, 0, counted.getObjectCalls)
+		for _, ac := range enriched.AssociatedControls {
+			assert.Empty(t, ac.Evidence)
+		}
+	})
 }
 
 func BenchmarkEnrichResultWithSeverity_TypedContainers(b *testing.B) {
