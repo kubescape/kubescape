@@ -618,7 +618,7 @@ spec:
 		assert.Contains(t, err.Error(), "disk full")
 	})
 
-	t.Run("falls back to manifest directory when os.Getwd fails outside git repo", func(t *testing.T) {
+	t.Run("writes valid report end-to-end when os.Getwd fails outside git repo", func(t *testing.T) {
 		nonGitDir := t.TempDir()
 		if _, gitErr := cautils.GetGitRootDir(nonGitDir); gitErr == nil {
 			t.Skipf("temp directory %q is inside a git repository", nonGitDir)
@@ -626,22 +626,58 @@ spec:
 		manifest := filepath.Join(nonGitDir, "pod.yaml")
 		require.NoError(t, os.WriteFile(manifest, []byte("kind: Pod\n"), 0o600))
 
-		root := gitLabReportRootWithGetwd(manifest, func() (string, error) {
+		res := sampleResult()
+		res.Results[0].Source = &pss.Source{File: manifest, Line: 7}
+
+		failGetwd := func() (string, error) {
 			return "", errors.New("getwd failed")
-		})
-		assert.Equal(t, resolveRealPath(nonGitDir), root)
+		}
+		issues, err := buildGitLabCodeQualityIssuesWithGetwd(res, failGetwd)
+		require.NoError(t, err)
+		require.NotEmpty(t, issues)
+
+		var buf bytes.Buffer
+		require.NoError(t, encodeGitLabCodeQualityIssues(&buf, issues))
+		var decoded []pssCodeQualityIssue
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &decoded))
+		require.NotEmpty(t, decoded)
+		assert.Equal(t, "pod.yaml", decoded[0].Location.Path)
+		assert.Equal(t, 7, decoded[0].Location.Lines.Begin)
 	})
 
-	t.Run("falls back to dot for relative manifest when os.Getwd fails", func(t *testing.T) {
-		nonGitDir := t.TempDir()
-		if _, gitErr := cautils.GetGitRootDir(nonGitDir); gitErr == nil {
-			t.Skipf("temp directory %q is inside a git repository", nonGitDir)
-		}
-		t.Chdir(nonGitDir)
-		root := gitLabReportRootWithGetwd(filepath.Join("manifests", "pod.yaml"), func() (string, error) {
+	t.Run("preserves relative manifest path end-to-end when os.Getwd fails", func(t *testing.T) {
+		res := sampleResult()
+		res.Results[0].Source = &pss.Source{File: filepath.Join("manifests", "pod.yaml"), Line: 3}
+
+		failGetwd := func() (string, error) {
 			return "", errors.New("getwd failed")
-		})
-		assert.Equal(t, ".", root)
+		}
+		issues, err := buildGitLabCodeQualityIssuesWithGetwd(res, failGetwd)
+		require.NoError(t, err)
+		require.NotEmpty(t, issues)
+
+		var buf bytes.Buffer
+		require.NoError(t, encodeGitLabCodeQualityIssues(&buf, issues))
+		var decoded []pssCodeQualityIssue
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &decoded))
+		require.NotEmpty(t, decoded)
+		assert.Equal(t, "manifests/pod.yaml", decoded[0].Location.Path)
+	})
+
+	t.Run("preserves Windows drive-relative resolution via filepath.Abs", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("Windows drive-relative paths apply only on Windows")
+		}
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+		drive := filepath.VolumeName(workDir)
+		if drive == "" {
+			t.Skip("temp directory has no drive volume")
+		}
+		driveRel := drive + "pod.yaml"
+		expected, err := filepath.Abs(driveRel)
+		require.NoError(t, err)
+		assert.Equal(t, resolveRealPath(expected), resolveRealPathWithGetwd(driveRel, os.Getwd))
 	})
 }
 
