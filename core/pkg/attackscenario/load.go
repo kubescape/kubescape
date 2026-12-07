@@ -23,8 +23,6 @@ const (
 	MaxDefinitionBytes    = 1 << 20
 	maxYAMLNodes          = 20_000
 	maxYAMLDepth          = 32
-	maxExpressionDepth    = 16
-	maxExpressionNodes    = 4_096
 	maxDefinitionBindings = 16
 	maxDefinitionSteps    = 64
 	maxDefinitionExcludes = 32
