@@ -25,7 +25,7 @@ type QueryableResource struct {
 	// RuleFiltered is true when a rule's match.fieldSelector narrows this
 	// query, so its LIST returns only some of the resource's objects.
 	RuleFiltered bool
-	rules        []string
+	rules        []int
 }
 
 func (qr *QueryableResource) String() string {

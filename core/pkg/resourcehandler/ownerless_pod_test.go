@@ -3,6 +3,7 @@ package resourcehandler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,11 +14,13 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	fakeclientset "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 var podGVR = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
@@ -188,6 +191,11 @@ func TestPullResourcesDuringDeploymentRollout(t *testing.T) {
 // be collected even when only one of the controls evaluates the controller.
 func workloadTestQuery(t *testing.T, ruleNames []string, gvrs ...string) QueryableResources {
 	t.Helper()
+	return workloadTestQueryWithNames(t, ruleNames, false, gvrs...)
+}
+
+func workloadTestQueryWithNames(t *testing.T, ruleNames []string, sameName bool, gvrs ...string) QueryableResources {
+	t.Helper()
 	k8sinterface.InitializeMapResourcesMock()
 	var controls []reporthandling.Control
 	for _, name := range ruleNames {
@@ -196,6 +204,9 @@ func workloadTestQuery(t *testing.T, ruleNames []string, gvrs ...string) Queryab
 		require.NoError(t, err)
 		var rule reporthandling.PolicyRule
 		require.NoError(t, json.Unmarshal(data, &rule))
+		if sameName {
+			rule.Name = "shared-name"
+		}
 		controls = append(controls, mockControl(name, []reporthandling.PolicyRule{rule}))
 	}
 	framework := mockFramework("workloads", controls)
@@ -218,12 +229,14 @@ func TestMixedControlReplicationControllerPod(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		rules, want []string
+		sameName    bool
 	}{
-		{"C-0295", []string{"duplicate-env-var"}, []string{"controller"}},
-		{"C-0038 and C-0295", []string{"host-pid-ipc-privileges", "duplicate-env-var"}, []string{"child", "controller"}},
+		{"C-0295", []string{"duplicate-env-var"}, []string{"controller"}, false},
+		{"C-0038 and C-0295", []string{"host-pid-ipc-privileges", "duplicate-env-var"}, []string{"child", "controller"}, false},
+		{"distinct controls sharing a rule name", []string{"host-pid-ipc-privileges", "duplicate-env-var"}, []string{"child", "controller"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			query := workloadTestQuery(t, tc.rules, "/v1/pods", "/v1/replicationcontrollers")
+			query := workloadTestQueryWithNames(t, tc.rules, tc.sameName, "/v1/pods", "/v1/replicationcontrollers")
 			_, all, failures := handler.pullResources(context.Background(), query, &EmptySelector{}, "")
 			require.Empty(t, failures)
 			var names []string
@@ -245,7 +258,14 @@ func TestCronJobGeneratedSelector(t *testing.T) {
 		uid := name + "-uid"
 		job := servedResource("batch/v1", "Job", "default", name, uid)
 		job.Object["metadata"].(map[string]any)["ownerReferences"] = []any{ownerRef("batch/v1", "CronJob", "nightly", true)}
-		job.Object["spec"] = runtime.DeepCopyJSON(spec)
+		jobSpec := runtime.DeepCopyJSON(spec)
+		jobSpec["backoffLimit"] = int64(6)
+		jobSpec["completionMode"] = "NonIndexed"
+		jobSpec["completions"] = int64(1)
+		jobSpec["parallelism"] = int64(1)
+		jobSpec["suspend"] = false
+		jobSpec["podReplacementPolicy"] = "TerminatingOrFailed"
+		job.Object["spec"] = jobSpec
 		require.NoError(t, unstructured.SetNestedStringMap(job.Object, map[string]string{"batch.kubernetes.io/controller-uid": uid}, "spec", "selector", "matchLabels"))
 		labels := map[string]string{
 			"controller-uid": uid, "batch.kubernetes.io/controller-uid": uid,
@@ -256,7 +276,9 @@ func TestCronJobGeneratedSelector(t *testing.T) {
 	}
 	job, changed := newJob("scheduled"), newJob("modified")
 	require.NoError(t, unstructured.SetNestedField(changed.Object, true, "spec", "template", "spec", "hostPID"))
-	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), cron, job, changed)
+	nonDefault := newJob("non-default")
+	require.NoError(t, unstructured.SetNestedField(nonDefault.Object, int64(2), "spec", "parallelism"))
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), cron, job, changed, nonDefault)
 	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}}
 	query := workloadTestQuery(t, []string{"host-pid-ipc-privileges"}, "batch/v1/jobs", "batch/v1/cronjobs")
 	_, all, failures := handler.pullResources(context.Background(), query, &EmptySelector{}, "")
@@ -267,5 +289,98 @@ func TestCronJobGeneratedSelector(t *testing.T) {
 	}
 	slices.Sort(names)
 	t.Logf("resources: %v", names)
-	assert.Equal(t, []string{"modified", "nightly"}, names)
+	assert.Equal(t, []string{"modified", "nightly", "non-default"}, names)
+}
+
+func TestFindScanObjectResource_PartialListAfterFilteringOwnedPod(t *testing.T) {
+	for _, keepEligible := range []bool{false, true} {
+		name := "returns API failure when no eligible target remains"
+		if keepEligible {
+			name = "returns eligible target despite partial API failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			owned := testPod("child", nil, ownerRef("apps/v1", "ReplicaSet", "parent", true))
+			objects := []runtime.Object{owned}
+			if keepEligible {
+				eligible := testPod("child", nil)
+				eligible.SetNamespace("allowed")
+				objects = append(objects, eligible)
+			}
+			client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podGVR: "PodList"}, objects...)
+			client.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetNamespace() == "denied" {
+					return true, nil, apierrors.NewForbidden(podGVR.GroupResource(), "", errors.New("test list denied"))
+				}
+				return false, nil, nil
+			})
+			handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}}
+			resolver, _ := newDiscoveryResourceResolver(nil)
+			resource, err := handler.findScanObjectResource(context.Background(), scanObject("v1", "Pod", "", owned.GetName()), NewIncludeSelector("default,denied,allowed"), resolver)
+			if !keepEligible {
+				require.Error(t, err)
+				assert.True(t, apierrors.IsForbidden(err), "expected Kubernetes Forbidden, got %v", err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "allowed", resource.GetNamespace())
+		})
+	}
+}
+
+func TestStatefulSetGeneratedPodFields(t *testing.T) {
+	set := servedResource("apps/v1", "StatefulSet", "default", "db", "db-uid")
+	template := testPod("template", nil).Object["spec"].(map[string]any)
+	set.Object["spec"] = map[string]any{"serviceName": "db-headless", "template": map[string]any{"spec": runtime.DeepCopyJSON(template)}}
+	set.Object["status"] = map[string]any{"currentRevision": "db-abc", "updateRevision": "db-abc"}
+	makePod := func(name, ordinal string) *unstructured.Unstructured {
+		pod := testPod(name, map[string]any{
+			"statefulset.kubernetes.io/pod-name": name,
+			"apps.kubernetes.io/pod-index":       ordinal,
+			"controller-revision-hash":           "db-abc",
+		}, ownerRef("apps/v1", "StatefulSet", "db", true))
+		spec := pod.Object["spec"].(map[string]any)
+		spec["hostname"] = name
+		spec["subdomain"] = "db-headless"
+		spec["nodeName"] = "worker-1"
+		spec["schedulerName"] = "default-scheduler"
+		spec["enableServiceLinks"] = true
+		spec["priority"] = int64(0)
+		spec["preemptionPolicy"] = "PreemptLowerPriority"
+		return pod
+	}
+	equivalent := makePod("db-0", "0")
+	changed := makePod("db-1", "1")
+	require.NoError(t, unstructured.SetNestedField(changed.Object, "custom-scheduler", "spec", "schedulerName"))
+	injected := makePod("db-2", "2")
+	injected.SetAnnotations(map[string]string{"test-injected": "true"})
+	withVolume := makePod("db-3", "3")
+	require.NoError(t, unstructured.SetNestedSlice(withVolume.Object, []any{
+		map[string]any{"name": "injected", "emptyDir": map[string]any{}},
+	}, "spec", "volumes"))
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), set, equivalent, changed, injected, withVolume)
+	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}}
+	query := workloadTestQuery(t, []string{"host-pid-ipc-privileges"}, "apps/v1/statefulsets", "/v1/pods")
+	_, all, failures := handler.pullResources(context.Background(), query, &EmptySelector{}, "")
+	require.Empty(t, failures)
+	var names []string
+	for _, obj := range all {
+		names = append(names, obj.GetName())
+	}
+	slices.Sort(names)
+	t.Logf("resources: %v", names)
+	assert.Equal(t, []string{"db", "db-1", "db-2", "db-3"}, names)
+}
+
+func TestJobDefaultsPreserveWorkQueueSemantics(t *testing.T) {
+	spec := map[string]any{"parallelism": int64(1), "template": map[string]any{"spec": map[string]any{}}}
+	template := runtime.DeepCopyJSON(spec)
+	job := unstructured.Unstructured{Object: map[string]any{"spec": spec}}
+	original := runtime.DeepCopyJSON(template)
+	assert.True(t, equivalentJobSpec(job, template))
+	assert.Equal(t, original, template, "comparison must not mutate the template")
+	assert.Equal(t, original, spec, "comparison must not mutate the Job")
+	// Explicit parallelism without completions must not be collapsed with
+	// a CronJob that would default to one completion.
+	delete(template, "parallelism")
+	assert.False(t, equivalentJobSpec(job, template))
 }

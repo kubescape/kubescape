@@ -65,9 +65,12 @@ func getQueryableResourceMapFromPoliciesWithWarned(frameworks []reporthandling.F
 	excludedRulesMap := make(map[string]bool)
 	namespace := getScannedResourceNamespace(resource, resolver)
 
+	var ruleOccurrence int
 	for _, framework := range frameworks {
 		for _, control := range framework.Controls {
 			for _, rule := range control.Rules {
+				// Names can repeat across controls and frameworks.
+				ruleOccurrence++
 				// check if the rule should be skipped according to the scanning scope and the rule attributes
 				if cautils.ShouldSkipRuleWithWarned(control, rule, scanningScope, warned) {
 					continue
@@ -89,7 +92,7 @@ func getQueryableResourceMapFromPoliciesWithWarned(frameworks []reporthandling.F
 					updateQueryableResourcesMapFromRuleMatchObject(&rule.Match[i], resourcesFilterMap, ruleQueries, namespace, resolver)
 				}
 				for _, qr := range ruleQueries {
-					qr.rules = []string{rule.Name}
+					qr.rules = []int{ruleOccurrence}
 					queryableResources.Add(qr)
 				}
 				addCELNamespaceQuery(rule, resource, namespace, queryableResources, resolver)

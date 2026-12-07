@@ -2,8 +2,11 @@ package resourcehandler
 
 import (
 	"maps"
+	"math"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -11,12 +14,13 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 type workloadRuleCoverage struct {
-	matched, unfiltered sets.Set[string]
+	matched, unfiltered sets.Set[int]
 }
 
 func (q QueryableResources) workloadRules() map[string]workloadRuleCoverage {
@@ -25,7 +29,7 @@ func (q QueryableResources) workloadRules() map[string]workloadRuleCoverage {
 		gvr := query.GroupVersionResourceTriplet
 		coverage := byGVR[gvr]
 		if coverage.matched == nil {
-			coverage = workloadRuleCoverage{sets.New[string](), sets.New[string]()}
+			coverage = workloadRuleCoverage{sets.New[int](), sets.New[int]()}
 		}
 		coverage.matched.Insert(query.rules...)
 		if !query.RuleFiltered {
@@ -106,14 +110,86 @@ func representedByController(child unstructured.Unstructured, parent workloadint
 		template, _, _ := unstructured.NestedMap(parentObj, "spec", "template")
 		pod := unstructured.Unstructured{Object: template}
 		spec, _, _ := unstructured.NestedMap(child.Object, "spec")
-		// The scheduler binds the Pod to a node after admission.
-		if _, specified, _ := unstructured.NestedString(template, "spec", "nodeName"); !specified {
-			delete(spec, "nodeName")
+		templateSpec, _, _ := unstructured.NestedMap(template, "spec")
+		if spec == nil || templateSpec == nil {
+			return false
 		}
-		return spec != nil && reflect.DeepEqual(spec, template["spec"]) &&
-			maps.Equal(child.GetLabels(), pod.GetLabels()) && maps.Equal(child.GetAnnotations(), pod.GetAnnotations())
+		// Ignore known API defaults, but keep other admission mutations
+		// such as injected sidecars, volumes and tolerations.
+		omitDefault(spec, templateSpec, "schedulerName", "default-scheduler")
+		omitDefault(spec, templateSpec, "enableServiceLinks", true)
+		omitDefault(spec, templateSpec, "priority", int64(0))
+		omitDefault(spec, templateSpec, "preemptionPolicy", "PreemptLowerPriority")
+		if _, specified := templateSpec["nodeName"]; !specified {
+			delete(spec, "nodeName") // Added when the scheduler binds the Pod.
+		}
+		labels, templateLabels := child.GetLabels(), pod.GetLabels()
+		if parent.GetKind() == "StatefulSet" {
+			normalizeStatefulSetPod(child, parent, spec, templateSpec, labels, templateLabels)
+		}
+		return reflect.DeepEqual(spec, templateSpec) && maps.Equal(labels, templateLabels) &&
+			maps.Equal(child.GetAnnotations(), pod.GetAnnotations())
 	}
 	return false
+}
+
+// Strip only controller-generated identity for a canonical StatefulSet Pod
+// name. Preserve user-specified template values and other labels.
+func normalizeStatefulSetPod(child unstructured.Unstructured, parent workloadinterface.IMetadata, spec, template map[string]any, labels, templateLabels map[string]string) {
+	ordinal, ok := strings.CutPrefix(child.GetName(), parent.GetName()+"-")
+	if !ok {
+		return
+	}
+	index, err := strconv.ParseUint(ordinal, 10, 32)
+	if err != nil || strconv.FormatUint(index, 10) != ordinal {
+		return
+	}
+	omitLabel := func(key, expected string) {
+		if _, specified := templateLabels[key]; !specified && expected != "" && labels[key] == expected {
+			delete(labels, key)
+		}
+	}
+	omitLabel("statefulset.kubernetes.io/pod-name", child.GetName())
+	omitLabel("apps.kubernetes.io/pod-index", ordinal)
+	for _, field := range []string{"currentRevision", "updateRevision"} {
+		revision, _, _ := unstructured.NestedString(parent.GetObject(), "status", field)
+		omitLabel("controller-revision-hash", revision)
+	}
+	omitDefault(spec, template, "hostname", child.GetName())
+	if service, _, _ := unstructured.NestedString(parent.GetObject(), "spec", "serviceName"); service != "" {
+		omitDefault(spec, template, "subdomain", service)
+	}
+}
+
+func omitDefault(spec, template map[string]any, key string, value any) {
+	if _, specified := template[key]; !specified && reflect.DeepEqual(spec[key], value) {
+		delete(spec, key)
+	}
+}
+
+// Set batch/v1 API defaults on private copies. In particular, a Job with
+// explicit parallelism and no completions is a work-queue Job, not a
+// fixed-completion Job.
+func defaultJobSpec(spec map[string]any) {
+	if spec["completions"] == nil && spec["parallelism"] == nil {
+		spec["completions"] = int64(1)
+	}
+	defaults := map[string]any{
+		"parallelism": int64(1), "backoffLimit": int64(6),
+		"completionMode": "NonIndexed", "suspend": false,
+		"podReplacementPolicy": "TerminatingOrFailed", "manualSelector": false,
+	}
+	if spec["backoffLimitPerIndex"] != nil {
+		defaults["backoffLimit"] = int64(math.MaxInt32)
+	}
+	if spec["podFailurePolicy"] != nil {
+		defaults["podReplacementPolicy"] = "Failed"
+	}
+	for field, value := range defaults {
+		if spec[field] == nil {
+			spec[field] = value
+		}
+	}
 }
 
 // The Job API generates a selector and matching Pod template labels when
@@ -123,12 +199,12 @@ func equivalentJobSpec(job unstructured.Unstructured, template map[string]any) b
 	if spec == nil || template == nil {
 		return false
 	}
+	template = runtime.DeepCopyJSON(template)
+	defaultJobSpec(spec)
+	defaultJobSpec(template)
 	manual, _, _ := unstructured.NestedBool(spec, "manualSelector")
 	if manual || template["selector"] != nil {
 		return reflect.DeepEqual(spec, template)
-	}
-	if template["manualSelector"] == nil && spec["manualSelector"] == false {
-		delete(spec, "manualSelector")
 	}
 
 	uid := string(job.GetUID())

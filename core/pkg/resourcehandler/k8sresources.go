@@ -978,6 +978,11 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 		listScope = &isNamespaced
 	}
 	result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, "", fieldSelectors, listSelector, listScope)
+	// Keep the same explicit-target semantics as the direct GET above.
+	result = slices.DeleteFunc(result, func(obj unstructured.Unstructured) bool {
+		return isTypeWorkload(obj.Object) && workloadHasParent(obj.Object)
+	})
+
 	if len(result) == 0 && len(selectorErrs) > 0 {
 		return nil, fmt.Errorf("failed to get resource %s, reason: %w", k8sinterface.GetReadableID(resource), selectorErrs[0].err)
 	}
@@ -987,11 +992,6 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 			helpers.String("selector", se.selector),
 			helpers.Error(se.err))
 	}
-
-	// Keep the same explicit-target semantics as the direct GET above.
-	result = slices.DeleteFunc(result, func(obj unstructured.Unstructured) bool {
-		return isTypeWorkload(obj.Object) && workloadHasParent(obj.Object)
-	})
 
 	if len(result) == 0 {
 		// mcpserver-sentinel: ErrResourceNotFound — do not change without updating cmd/mcpserver/mcperror_classify.go
