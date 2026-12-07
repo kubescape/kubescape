@@ -47,6 +47,8 @@ var (
 	ingressRequirement        = gvrRequirement{"networking.k8s.io", "ingresses"}
 	networkPolicyRequirement  = gvrRequirement{"networking.k8s.io", "networkpolicies"}
 	crdRequirement            = gvrRequirement{"apiextensions.k8s.io", "customresourcedefinitions"}
+	httpRouteRequirement      = gvrRequirement{"gateway.networking.k8s.io", "httproutes"}
+	grpcRouteRequirement      = gvrRequirement{"gateway.networking.k8s.io", "grpcroutes"}
 )
 
 // KubescapeRuntime adapts a completed OPASessionObj to the generic #49
@@ -101,7 +103,10 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 	if !r.inputs.NetworkPolicyUnavailable {
 		r.network, r.networkErrs = networkpolicy.NewIndex(r.inputs.Policies, r.inputs.NpNS)
 		if r.network != nil {
-			r.network = r.network.WithUnsupportedPolicies(r.inputs.UnsupportedPolicies).WithCiliumPolicies(r.inputs.CiliumPolicies)
+			unsupported := mergeUnsupportedPolicies(r.inputs.UnsupportedPolicies, session.UnsupportedPolicies)
+			r.network = r.network.WithUnsupportedPolicies(unsupported).
+				WithCiliumPolicies(r.inputs.CiliumPolicies).
+				WithCalicoPolicies(r.inputs.CalicoPolicies)
 		}
 	}
 	for _, binding := range attackpath.ResolveServiceAccountBindings(r.resources, attackpath.ServiceAccountAutomountIndex(r.inputs.ServiceAccounts)) {
@@ -109,6 +114,15 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 	}
 	r.computeReadiness()
 	return r
+}
+
+func mergeUnsupportedPolicies(values ...networkpolicy.UnsupportedPolicies) networkpolicy.UnsupportedPolicies {
+	var merged networkpolicy.UnsupportedPolicies
+	for _, value := range values {
+		merged.Policies = append(merged.Policies, value.Policies...)
+		merged.Sources = append(merged.Sources, value.Sources...)
+	}
+	return merged
 }
 
 func (r *KubescapeRuntime) setAllUnavailable(reason string) {
@@ -119,6 +133,9 @@ func (r *KubescapeRuntime) setAllUnavailable(reason string) {
 
 func (r *KubescapeRuntime) computeReadiness() {
 	r.readiness["rbac.directlyAllows"] = r.require("rbac.directlyAllows", rbacRequirements...)
+	if r.inputs.RBACUnavailable {
+		r.readiness["rbac.directlyAllows"] = ProviderReadiness{Provider: "rbac.directlyAllows", Status: ProviderUnavailable, Reason: "rbac_analysis_unavailable"}
+	}
 	r.readiness["identity.token"] = r.require("identity.token", podRequirement, serviceAccountRequirement)
 	r.readiness["crd.schemaField"] = r.require("crd.schemaField", crdRequirement)
 	r.readiness["posture.controlFailed"] = r.require("posture.controlFailed", serviceRequirement)
@@ -174,6 +191,9 @@ func (r *KubescapeRuntime) collectionComplete(requirement gvrRequirement) (bool,
 	}
 	if r.session == nil || len(r.session.ListedGVRs) == 0 {
 		return false, "collection_status_unavailable:" + requirement.resource
+	}
+	if r.session.AllResources == nil {
+		return false, "resource_inventory_unavailable"
 	}
 	for _, failed := range r.session.ScanCoverage.FailedGVRPulls {
 		if matchesGVR(failed.GVR, requirement) {
@@ -255,7 +275,7 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 		if !r.providerReady("network.reaches") {
 			return r.incomplete("network.reaches")
 		}
-		pods := r.resourcesByKind("Pod")
+		pods := r.corePods()
 		total := len(pods) * max(0, len(pods)-1)
 		capacity := total
 		if limit > 0 && capacity > limit {
@@ -305,7 +325,7 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 }
 
 func (r *KubescapeRuntime) podDeclaredPortFlows(limit int) Domain {
-	pods := r.resourcesByKind("Pod")
+	pods := r.corePods()
 	type targetPort struct {
 		target   workloadinterface.IMetadata
 		port     int64
@@ -331,14 +351,14 @@ func (r *KubescapeRuntime) podDeclaredPortFlows(limit int) Domain {
 	values := make([]any, 0, capacity)
 	for sourceOffset := 0; sourceOffset < len(pods); sourceOffset++ {
 		for targetIndex, item := range targets {
+			source := pods[(targetIndex+sourceOffset)%len(pods)]
+			if source.GetID() == item.target.GetID() {
+				continue
+			}
 			if limit > 0 && len(values) >= limit {
 				domain := completeDomain(values)
 				domain.Truncated, domain.Total, domain.SelectionStrategy = true, total, "stable-round-robin"
 				return domain
-			}
-			source := pods[(targetIndex+sourceOffset)%len(pods)]
-			if source.GetID() == item.target.GetID() {
-				continue
 			}
 			values = append(values, map[string]any{
 				"source": resourceValue(source), "target": resourceValue(item.target),
@@ -357,7 +377,7 @@ type declaredPort struct {
 }
 
 func podDeclaredPorts(resource workloadinterface.IMetadata) []declaredPort {
-	if resource == nil || resource.GetKind() != "Pod" {
+	if !isCorePod(resource) {
 		return nil
 	}
 	seen := map[string]declaredPort{}
@@ -504,6 +524,11 @@ func (r *KubescapeRuntime) postureIncompleteReason() string {
 	if len(r.session.ScanCoverage.PolicyDegradations) > 0 {
 		return "posture_policy_input_degraded"
 	}
+	for _, control := range r.session.ScanCoverage.NotEvaluatedControls {
+		if notEvaluatedControlAppliesToService(r.session.ScanCoverage, control) {
+			return "posture_service_control_not_evaluated"
+		}
+	}
 	for id, result := range r.session.ResourcesResult {
 		resource := r.resources[id]
 		if resource == nil || resource.GetKind() != "Service" {
@@ -521,6 +546,43 @@ func (r *KubescapeRuntime) postureIncompleteReason() string {
 		}
 	}
 	return ""
+}
+
+func notEvaluatedControlAppliesToService(coverage cautils.ScanCoverage, control cautils.NotEvaluatedControl) bool {
+	for _, gvr := range control.MissingGVRs {
+		if matchesGVR(gvr, serviceRequirement) {
+			return true
+		}
+	}
+	for _, failed := range coverage.FailedGVRPulls {
+		if !matchesGVR(failed.GVR, serviceRequirement) {
+			continue
+		}
+		for _, controlID := range failed.Controls {
+			if controlID == control.ControlID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isCorePod(resource workloadinterface.IMetadata) bool {
+	if resource == nil || resource.GetKind() != "Pod" {
+		return false
+	}
+	apiVersion, _ := resource.GetObject()["apiVersion"].(string)
+	return apiVersion == "v1"
+}
+
+func (r *KubescapeRuntime) corePods() []workloadinterface.IMetadata {
+	var pods []workloadinterface.IMetadata
+	for _, resource := range r.resourcesByKind("Pod") {
+		if isCorePod(resource) {
+			pods = append(pods, resource)
+		}
+	}
+	return pods
 }
 
 func (r *KubescapeRuntime) resourcesByKind(kind string) []workloadinterface.IMetadata {
@@ -678,7 +740,7 @@ func policyRuleAllows(verbs, groups, resources, resourceNames []string, verb, gr
 	if len(resourceNames) == 0 {
 		return true, true
 	}
-	return true, resourceName != "" && contains(resourceNames, resourceName)
+	return true, resourceName != "" && containsLiteral(resourceNames, resourceName)
 }
 
 func resourcePatternContains(patterns []string, resource string) bool {
@@ -686,11 +748,17 @@ func resourcePatternContains(patterns []string, resource string) bool {
 		if pattern == "*" || pattern == resource {
 			return true
 		}
-		if strings.HasSuffix(pattern, "/*") {
-			base := strings.TrimSuffix(pattern, "/*")
-			if strings.HasPrefix(resource, base+"/") {
-				return true
-			}
+		if subresource, ok := strings.CutPrefix(pattern, "*/"); ok && strings.HasSuffix(resource, "/"+subresource) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsLiteral(values []string, value string) bool {
+	for _, candidate := range values {
+		if candidate == value {
+			return true
 		}
 	}
 	return false
@@ -723,22 +791,38 @@ func (r *KubescapeRuntime) evaluateCRDSchema(args map[string]any) FactResult {
 
 func schemaFieldState(object map[string]any, parts []string) (bool, bool) {
 	var schemas []any
+	incomplete := false
 	if versions, found, _ := unstructured.NestedSlice(object, "spec", "versions"); found {
 		for _, version := range versions {
 			if row, ok := version.(map[string]any); ok {
+				served, servedKnown, _ := unstructured.NestedBool(row, "served")
+				if !servedKnown {
+					incomplete = true
+					continue
+				}
+				if !served {
+					continue
+				}
 				if schema, found, _ := unstructured.NestedMap(row, "schema", "openAPIV3Schema"); found {
 					schemas = append(schemas, schema)
+				} else {
+					incomplete = true
 				}
+			} else {
+				incomplete = true
 			}
 		}
-	}
-	if schema, found, _ := unstructured.NestedMap(object, "spec", "validation", "openAPIV3Schema"); found {
-		schemas = append(schemas, schema)
+	} else {
+		if schema, found, _ := unstructured.NestedMap(object, "spec", "validation", "openAPIV3Schema"); found {
+			schemas = append(schemas, schema)
+		} else {
+			incomplete = true
+		}
 	}
 	if len(schemas) == 0 {
 		return false, true
 	}
-	open := false
+	open := incomplete
 	for _, schema := range schemas {
 		if schemaSearch(schema, parts) {
 			return true, open
@@ -759,19 +843,15 @@ func schemaHasOpenFields(value any) bool {
 	if additional, exists := row["additionalProperties"]; exists && additional != false {
 		return true
 	}
-	for _, key := range []string{"properties", "items"} {
-		switch child := row[key].(type) {
-		case map[string]any:
-			for _, nested := range child {
-				if schemaHasOpenFields(nested) {
-					return true
-				}
-			}
-		default:
+	if properties, ok := row["properties"].(map[string]any); ok {
+		for _, child := range properties {
 			if schemaHasOpenFields(child) {
 				return true
 			}
 		}
+	}
+	if schemaHasOpenFields(row["items"]) {
+		return true
 	}
 	return false
 }
@@ -828,7 +908,36 @@ func (r *KubescapeRuntime) evaluateExposure(args map[string]any) FactResult {
 	if unclear {
 		return unknownFact("service_exposure_uncertain", map[string]any{"service": resource.GetID()})
 	}
+	if complete, reason := r.gatewayRouteCoverageComplete(); !complete {
+		return unknownFact(reason, map[string]any{"service": resource.GetID()})
+	}
 	return falseFact("service_not_exposed")
+}
+
+func (r *KubescapeRuntime) gatewayRouteCoverageComplete() (bool, string) {
+	for _, requirement := range []gvrRequirement{httpRouteRequirement, grpcRouteRequirement} {
+		if complete, _ := r.collectionComplete(requirement); complete {
+			continue
+		}
+		if r.gatewayRouteVerifiedAbsent(requirement.resource) {
+			continue
+		}
+		return false, "gateway_route_collection_not_verified:" + requirement.resource
+	}
+	return true, ""
+}
+
+func (r *KubescapeRuntime) gatewayRouteVerifiedAbsent(resource string) bool {
+	if complete, _ := r.collectionComplete(crdRequirement); !complete {
+		return false
+	}
+	want := resource + ".gateway.networking.k8s.io"
+	for _, crd := range r.resourcesByKind("CustomResourceDefinition") {
+		if crd.GetName() == want {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *KubescapeRuntime) evaluateNetwork(args map[string]any) FactResult {
@@ -836,7 +945,7 @@ func (r *KubescapeRuntime) evaluateNetwork(args map[string]any) FactResult {
 	target := r.findResource(args["target"])
 	port, portOK := intArg(args["port"])
 	protocol, protocolOK := stringArg(args, "protocol")
-	if source == nil || target == nil || source.GetKind() != "Pod" || target.GetKind() != "Pod" || !portOK || port < 1 || port > 65535 || !protocolOK {
+	if !isCorePod(source) || !isCorePod(target) || !portOK || port < 1 || port > 65535 || !protocolOK {
 		return invalidFact("invalid_network_query")
 	}
 	spec := &networkpolicy.PortSpec{Port: int32(port), Protocol: corev1.Protocol(strings.ToUpper(protocol))}
@@ -900,7 +1009,7 @@ func (r *KubescapeRuntime) evaluateToken(args map[string]any) FactResult {
 }
 
 func isStaticMirrorPod(resource workloadinterface.IMetadata) bool {
-	if resource == nil || resource.GetKind() != "Pod" {
+	if !isCorePod(resource) {
 		return false
 	}
 	_, present, err := unstructured.NestedString(resource.GetObject(), "metadata", "annotations", corev1.MirrorPodAnnotationKey)

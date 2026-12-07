@@ -10,6 +10,7 @@ import (
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
 )
 
 func TestKubescapeRuntimeFailsClosedWithoutSession(t *testing.T) {
@@ -213,6 +214,10 @@ func TestPolicyRuleAllowsNamedResourcesWithoutOverclaiming(t *testing.T) {
 	if !base || !allowed {
 		t.Fatalf("named query = base %v allowed %v, want allowed", base, allowed)
 	}
+	base, allowed = policyRuleAllows(verbs, groups, resources, []string{"*"}, "get", "", "secrets", "operator-token")
+	if !base || allowed {
+		t.Fatalf("literal resourceNames wildcard = base %v allowed %v, want base match without name match", base, allowed)
+	}
 }
 
 func TestKubescapeRuntimeExposedServiceWithFailedControl(t *testing.T) {
@@ -305,13 +310,171 @@ func TestKubescapeRuntimeFilteredScopesFailClosed(t *testing.T) {
 }
 
 func TestPolicyRuleAllowsSubresourcePatterns(t *testing.T) {
-	base, allowed := policyRuleAllows([]string{"get"}, []string{""}, []string{"pods/*"}, nil, "get", "", "pods/log", "")
+	base, allowed := policyRuleAllows([]string{"get"}, []string{""}, []string{"*/log"}, nil, "get", "", "pods/log", "")
 	if !base || !allowed {
-		t.Fatalf("pods/* did not match pods/log: base=%v allowed=%v", base, allowed)
+		t.Fatalf("*/log did not match pods/log: base=%v allowed=%v", base, allowed)
 	}
-	base, allowed = policyRuleAllows([]string{"get"}, []string{""}, []string{"pods/*"}, nil, "get", "", "pods", "")
+	base, allowed = policyRuleAllows([]string{"get"}, []string{""}, []string{"pods/*"}, nil, "get", "", "pods/log", "")
 	if base || allowed {
-		t.Fatalf("pods/* unexpectedly matched pods: base=%v allowed=%v", base, allowed)
+		t.Fatalf("pods/* unexpectedly matched pods/log: base=%v allowed=%v", base, allowed)
+	}
+}
+
+func TestKubescapeRuntimeHonorsLiveCNISourceCoverage(t *testing.T) {
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	source, target := testPod("source", "10.0.0.1"), testPod("target", "10.0.0.2")
+	build := func(state networkpolicy.SourceState) *KubescapeRuntime {
+		session := testSession(namespace, source, target)
+		session.UnsupportedPolicies.Sources = []networkpolicy.SourceStatus{{
+			Source: networkpolicy.PolicySource{Provider: networkpolicy.ProviderCilium, Group: "cilium.io", Kind: "CiliumNetworkPolicy"},
+			State:  state,
+		}}
+		markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
+		return newFullRuntime(session)
+	}
+	args := map[string]any{"source": resourceValue(source), "target": resourceValue(target), "port": 443, "protocol": "TCP"}
+	if got := build(networkpolicy.SourceForbidden).Evaluate("network.reaches", args); got.Value != Unknown {
+		t.Fatalf("forbidden CNI source = %+v, want UNKNOWN", got)
+	}
+	if got := build(networkpolicy.SourceAbsent).Evaluate("network.reaches", args); got.Value != True {
+		t.Fatalf("absent CNI source = %+v, want TRUE", got)
+	}
+}
+
+func TestKubescapeRuntimeRejectsAmbiguousRBAC(t *testing.T) {
+	actor := testResource(map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "actor"}})
+	roleA := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": map[string]any{"namespace": "team", "name": "writer"},
+		"rules": []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"pods"}, "verbs": []any{"get"}}},
+	})
+	roleB := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": map[string]any{"namespace": "team", "name": "writer"},
+		"rules": []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"secrets"}, "verbs": []any{"get"}}},
+	})
+	session := testSession(actor)
+	session.AllResources["role-a"] = roleA
+	session.AllResources["role-b"] = roleB
+	markListed(session, rbacRequirements...)
+	runtime := newFullRuntime(session)
+	if got := runtime.Evaluate("rbac.directlyAllows", map[string]any{}); got.Value != Unknown || got.Reason != "rbac_analysis_unavailable" {
+		t.Fatalf("ambiguous RBAC evaluation = %+v", got)
+	}
+	if domain := runtime.Domain("rbac.subjects", 10); domain.Complete || domain.Reason != "rbac_analysis_unavailable" {
+		t.Fatalf("ambiguous RBAC domain = %+v", domain)
+	}
+}
+
+func TestServiceAccountDomainRequiresInventory(t *testing.T) {
+	session := &cautils.OPASessionObj{ListedGVRs: map[string]bool{"/v1/serviceaccounts": true}}
+	runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
+	if domain := runtime.Domain("rbac.serviceAccounts", 10); domain.Complete || domain.Reason != "resource_inventory_unavailable" {
+		t.Fatalf("nil inventory domain = %+v", domain)
+	}
+
+	session.AllResources = map[string]workloadinterface.IMetadata{}
+	runtime = NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
+	if domain := runtime.Domain("rbac.serviceAccounts", 10); !domain.Complete || len(domain.Values) != 0 {
+		t.Fatalf("empty collected inventory domain = %+v", domain)
+	}
+}
+
+func TestDeclaredPortFlowLimitIgnoresSelfFlow(t *testing.T) {
+	a, b := testPod("a", "10.0.0.1"), testPod("b", "10.0.0.2")
+	b.GetObject()["spec"].(map[string]any)["containers"] = []any{map[string]any{
+		"name": "app", "image": "example.invalid/app", "ports": []any{map[string]any{"containerPort": int64(8080)}},
+	}}
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(namespace, a, b)
+	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
+	domain := newFullRuntime(session).Domain("network.podDeclaredPortFlows", 1)
+	if len(domain.Values) != 1 || domain.Truncated || domain.Total != 1 {
+		t.Fatalf("declared-port domain = %+v, want one complete eligible flow", domain)
+	}
+}
+
+func TestNotEvaluatedServiceControlMakesPostureDomainIncomplete(t *testing.T) {
+	service := testResource(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"}})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{{ControlID: "C-service", MissingGVRs: []string{"/v1/services"}}}
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if domain.Complete || domain.Reason != "posture_service_control_not_evaluated" {
+		t.Fatalf("posture domain = %+v, want service control gap", domain)
+	}
+}
+
+func TestCustomResourceNamedPodIsNotANetworkPod(t *testing.T) {
+	corePod := testPod("core", "10.0.0.1")
+	customPod := testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "Pod", "metadata": map[string]any{"namespace": "team", "name": "custom"},
+		"spec": map[string]any{"containers": []any{map[string]any{"ports": []any{map[string]any{"containerPort": int64(80)}}}}},
+	})
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(namespace, corePod, customPod)
+	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
+	runtime := newFullRuntime(session)
+	if domain := runtime.Domain("network.podPairs", 10); len(domain.Values) != 0 || domain.Total != 0 {
+		t.Fatalf("custom Pod entered pair domain: %+v", domain)
+	}
+	if got := runtime.Evaluate("network.reaches", map[string]any{"source": resourceValue(corePod), "target": resourceValue(customPod), "port": 80, "protocol": "TCP"}); got.Status != StatusInputInvalid {
+		t.Fatalf("custom Pod network result = %+v, want INVALID", got)
+	}
+	if ports := podDeclaredPorts(customPod); len(ports) != 0 {
+		t.Fatalf("custom Pod declared ports = %+v", ports)
+	}
+}
+
+func TestCRDSchemaUsesOnlyServedVersions(t *testing.T) {
+	fieldSchema := map[string]any{"type": "object", "properties": map[string]any{"spec": map[string]any{"type": "object", "properties": map[string]any{"secretRef": map[string]any{"type": "object", "properties": map[string]any{"namespace": map[string]any{"type": "string"}}}}}}}
+	emptySchema := map[string]any{"type": "object", "properties": map[string]any{"spec": map[string]any{"type": "object", "properties": map[string]any{}}}}
+	object := map[string]any{"spec": map[string]any{"versions": []any{
+		map[string]any{"name": "v1alpha1", "served": false, "schema": map[string]any{"openAPIV3Schema": fieldSchema}},
+		map[string]any{"name": "v1", "served": true, "schema": map[string]any{"openAPIV3Schema": emptySchema}},
+	}}}
+	if present, open := schemaFieldState(object, []string{"secretRef", "namespace"}); present || open {
+		t.Fatalf("unserved field state = present %v open %v, want conclusive absence", present, open)
+	}
+	object["spec"].(map[string]any)["versions"] = []any{map[string]any{"name": "v1", "served": true}}
+	if present, open := schemaFieldState(object, []string{"secretRef", "namespace"}); present || !open {
+		t.Fatalf("missing served schema state = present %v open %v, want unknown", present, open)
+	}
+}
+
+func TestCRDArrayItemOpenSchemaIsUnknown(t *testing.T) {
+	schema := map[string]any{"type": "array", "items": map[string]any{"type": "object", "x-kubernetes-preserve-unknown-fields": true}}
+	if !schemaHasOpenFields(schema) {
+		t.Fatal("open array item schema was not detected")
+	}
+}
+
+func TestExposureNegativeRequiresGatewayRouteCoverage(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "internal"},
+		"spec": map[string]any{"type": "ClusterIP", "clusterIP": "10.96.0.10", "ports": []any{map[string]any{"port": int64(80)}}},
+	})
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(service, namespace)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	runtime := newFullRuntime(session)
+	args := map[string]any{"service": resourceValue(service)}
+	if got := runtime.Evaluate("exposure.service", args); got.Value != Unknown || got.Reason != "gateway_route_collection_not_verified:httproutes" {
+		t.Fatalf("unverified Gateway API result = %+v", got)
+	}
+	markListed(session, httpRouteRequirement, grpcRouteRequirement)
+	runtime = newFullRuntime(session)
+	if got := runtime.Evaluate("exposure.service", args); got.Value != False || got.Reason != "service_not_exposed" {
+		t.Fatalf("fully checked Gateway API result = %+v", got)
+	}
+
+	loadBalancer := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "public"},
+		"spec": map[string]any{"type": "LoadBalancer", "ports": []any{map[string]any{"port": int64(443)}}},
+	})
+	positive := testSession(loadBalancer, namespace)
+	markListed(positive, serviceRequirement, ingressRequirement, namespaceRequirement)
+	if got := newFullRuntime(positive).Evaluate("exposure.service", map[string]any{"service": resourceValue(loadBalancer)}); got.Value != True {
+		t.Fatalf("positive exposure was blocked by route coverage: %+v", got)
 	}
 }
 
