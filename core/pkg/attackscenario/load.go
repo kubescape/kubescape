@@ -42,7 +42,7 @@ var (
 	validFacts = map[string]struct{}{
 		"rbac.directlyAllows": {}, "identity.token": {}, "exposure.service": {},
 		"network.reaches": {}, "posture.controlFailed": {}, "crd.schemaField": {},
-		"vulnerability.workload": {},
+		"vulnerability.workload": {}, "vulnerability.workloadAtOrAbove": {},
 	}
 	validBindingSources = map[string]struct{}{
 		"rbac.subjects": {}, "rbac.serviceAccounts": {}, "crd.namespacedKinds": {},

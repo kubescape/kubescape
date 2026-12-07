@@ -170,6 +170,10 @@ spec:
 	if _, err := compile([]byte(base), false, "test"); err != nil {
 		t.Fatalf("valid registered definition failed: %v", err)
 	}
+	vulnerability := strings.Replace(base, "rbac.directlyAllows", "vulnerability.workloadAtOrAbove", 1)
+	if _, err := compile([]byte(vulnerability), false, "test"); err != nil {
+		t.Fatalf("vulnerability workload threshold fact failed: %v", err)
+	}
 	cases := map[string]string{
 		"fact":      strings.Replace(base, "rbac.directlyAllows", "rbac.typo", 1),
 		"source":    strings.Replace(base, "rbac.subjects", "rbac.subject", 1),
