@@ -111,6 +111,8 @@ func TestFetchNamespaceEnforceLevels(t *testing.T) {
 		namespaceObject("baseline", map[string]any{label: "baseline"}),
 		namespaceObject("restricted", map[string]any{label: "restricted"}),
 		namespaceObject("invalid", map[string]any{label: "Baseline"}),
+		namespaceObject("invalid-empty", map[string]any{label: ""}),
+		namespaceObject("invalid-typo", map[string]any{label: "restrcited"}),
 		namespaceObject("warn-only", map[string]any{"pod-security.kubernetes.io/warn": "restricted"}),
 		namespaceObject("unlabeled", nil),
 	)
@@ -122,7 +124,6 @@ func TestFetchNamespaceEnforceLevels(t *testing.T) {
 		"privileged": Privileged,
 		"baseline":   Baseline,
 		"restricted": Restricted,
-		"invalid":    Restricted,
 	}, levels)
 }
 

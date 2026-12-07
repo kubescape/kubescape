@@ -139,8 +139,15 @@ func FetchNamespaceEnforceLevels(ctx context.Context, dynClient dynamic.Interfac
 		if !ok {
 			continue
 		}
-		parsed, _ := psaapi.ParseLevel(value)
-		levels[items[i].GetName()], _ = ParseLevel(string(parsed))
+		parsed, err := psaapi.ParseLevel(value)
+		if err != nil {
+			continue
+		}
+		level, ok := ParseLevel(string(parsed))
+		if !ok {
+			continue
+		}
+		levels[items[i].GetName()] = level
 	}
 	return levels, nil
 }
