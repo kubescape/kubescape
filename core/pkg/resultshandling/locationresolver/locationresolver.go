@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -167,9 +168,9 @@ func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationReso
 			if err != nil {
 				return nil, err
 			}
-			lineStarts := decoderLineStarts(object)
+			lineMap := newDecoderLineMap(object)
 			for _, node := range nodes {
-				moveNode(node, lineStarts)
+				moveNode(node, lineMap)
 			}
 			yamlNodes = append(yamlNodes, nodes...)
 		}
@@ -209,46 +210,134 @@ func decodeYAMLDocuments(prefs yqlib.YamlPreferences, data []byte) ([]*yqlib.Can
 	}
 }
 
-type filePosition struct{ line, column int }
+// decoderLineSpan describes a contiguous run of 1-based YAML decoder lines
+// starting at decoderLine. Within a span, every decoder line d maps to
+// fileLine = d + lineDelta and starts at column.
+//
+// Whenever column > 1 (line 1 of an object that does not start at column 1, or
+// a decoder line created by a YAML-only Unicode line separator U+0085/U+2028/
+// U+2029), the very next line break emits a new span, so column > 1 applies
+// only to that single decoderLine. Consecutive physical line breaks (\n, \r\n,
+// \r) keep lineDelta invariant and column == 1, so any number of blank or plain
+// physical lines collapses into a single span entry.
+type decoderLineSpan struct {
+	decoderLine int
+	lineDelta   int
+	column      int
+}
 
-// decoderLineStarts returns where in the file each line of the object starts,
-// as the YAML decoder counts lines. The decoder also breaks lines at U+0085,
-// U+2028 and U+2029, even inside a string, while a line of the file (for LSP
-// and SARIF) ends only at "\n", "\r\n" or "\r". Every line break of the file
-// is one for the decoder too, so a decoder line never spans two file lines.
-func decoderLineStarts(object jsonstream.Object) []filePosition {
-	line, column := object.Line, object.Column
-	starts := []filePosition{{line, column}}
+type decoderLineMap struct {
+	// Fast path when object.Data contains no YAML-only Unicode line separators:
+	// decoder line 1 starts at (firstLine, firstCol) and every subsequent
+	// decoder line d > 1 starts at (firstLine + d - 1, 1) with zero allocation.
+	firstLine int
+	firstCol  int
+	// Non-empty only when object.Data contains U+0085, U+2028, or U+2029.
+	spans []decoderLineSpan
+}
+
+func hasUnicodeLineSeparator(data []byte) bool {
+	return bytes.Contains(data, []byte("\u0085")) ||
+		bytes.Contains(data, []byte("\u2028")) ||
+		bytes.Contains(data, []byte("\u2029"))
+}
+
+// newDecoderLineMap builds a coordinate map from 1-based YAML decoder lines of
+// object back to physical file lines and rune columns. The YAML decoder also
+// breaks lines at U+0085, U+2028, and U+2029 (even inside strings), while a
+// physical line of the file (for LSP and SARIF) ends only at "\n", "\r\n", or
+// "\r". Streams without Unicode line separators take a constant-space path;
+// streams with them build a sparse table proportional only to the number of
+// Unicode line separators, not total line count.
+func newDecoderLineMap(object jsonstream.Object) decoderLineMap {
+	if !hasUnicodeLineSeparator(object.Data) {
+		return decoderLineMap{
+			firstLine: object.Line,
+			firstCol:  object.Column,
+		}
+	}
+
+	decLine := 1
+	fileLine, fileCol := object.Line, object.Column
+	spans := []decoderLineSpan{{
+		decoderLine: 1,
+		lineDelta:   fileLine - 1,
+		column:      fileCol,
+	}}
+	inPlainLineRun := fileCol == 1
+
 	data := object.Data
 	for i := 0; i < len(data); {
+		b := data[i]
+		if b < utf8.RuneSelf {
+			i++
+			switch b {
+			case '\r', '\n':
+				if b == '\r' && i < len(data) && data[i] == '\n' {
+					i++
+				}
+				decLine++
+				fileLine++
+				fileCol = 1
+				if !inPlainLineRun {
+					spans = append(spans, decoderLineSpan{
+						decoderLine: decLine,
+						lineDelta:   fileLine - decLine,
+						column:      1,
+					})
+					inPlainLineRun = true
+				}
+			default:
+				fileCol++
+			}
+			continue
+		}
+
 		r, size := utf8.DecodeRune(data[i:])
 		i += size
 		switch r {
-		case '\r', '\n':
-			if r == '\r' && i < len(data) && data[i] == '\n' {
-				i++
-			}
-			line, column = line+1, 1
-			starts = append(starts, filePosition{line, column})
-		case '\u0085', ' ', ' ':
-			column++
-			starts = append(starts, filePosition{line, column})
+		case '\u0085', '\u2028', '\u2029':
+			decLine++
+			fileCol++
+			spans = append(spans, decoderLineSpan{
+				decoderLine: decLine,
+				lineDelta:   fileLine - decLine,
+				column:      fileCol,
+			})
+			inPlainLineRun = false
 		default:
-			column++
+			fileCol++
 		}
 	}
-	return starts
+	return decoderLineMap{spans: spans}
+}
+
+func (m decoderLineMap) mapPosition(line, column int) (int, int) {
+	if len(m.spans) == 0 {
+		if line == 1 {
+			return m.firstLine, m.firstCol + column - 1
+		}
+		return m.firstLine + line - 1, column
+	}
+	// Find the last span whose decoderLine <= line.
+	idx := sort.Search(len(m.spans), func(i int) bool {
+		return m.spans[i].decoderLine > line
+	}) - 1
+	if idx < 0 {
+		return line, column
+	}
+	span := m.spans[idx]
+	return line + span.lineDelta, span.column + column - 1
 }
 
 // moveNode moves the positions of a node decoded from an object on its own to
 // where it is in the file.
-func moveNode(node *yqlib.CandidateNode, lineStarts []filePosition) {
-	if node.Line > 0 && node.Line <= len(lineStarts) {
-		start := lineStarts[node.Line-1]
-		node.Line, node.Column = start.line, start.column+node.Column-1
+func moveNode(node *yqlib.CandidateNode, lineMap decoderLineMap) {
+	if node.Line > 0 {
+		node.Line, node.Column = lineMap.mapPosition(node.Line, node.Column)
 	}
 	for _, child := range node.Content {
-		moveNode(child, lineStarts)
+		moveNode(child, lineMap)
 	}
 }
 

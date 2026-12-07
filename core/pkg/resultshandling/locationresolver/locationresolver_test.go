@@ -3,11 +3,15 @@ package locationresolver
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -478,6 +482,184 @@ func TestResolveLocationInAJSONStream(t *testing.T) {
 			index, ok := resolver.FindDocumentIndex("Pod", "b", "")
 			require.True(t, ok)
 			assert.Equal(t, 1, index)
+		})
+	}
+}
+
+func TestResolveLocationInNewlineHeavyJSONStream(t *testing.T) {
+	const blankLines = 4 << 20 // 4,194,304 newlines immediately after '{'
+	podTail := `"apiVersion":"v1","kind":"Pod","metadata":{"name":"first"},"spec":{"containers":[{"name":"c","image":"first-image"}]}}`
+	secondPod := `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"second"},"spec":{"containers":[{"name":"c","image":"second-image"}]}}`
+	blank := strings.Repeat("\n", blankLines)
+
+	tests := []struct {
+		name              string
+		content           string
+		wantFirstLine     int
+		wantFirstImage    string
+		wantSecondLine    int
+		wantSecondImage   string
+		maxTotalAllocByte uint64
+	}{
+		{
+			name:              "plain 4MiB blank lines",
+			content:           "{" + blank + podTail + "\n" + secondPod + "\n",
+			wantFirstLine:     blankLines + 1,
+			wantFirstImage:    "first-image",
+			wantSecondLine:    blankLines + 2,
+			wantSecondImage:   "second-image",
+			maxTotalAllocByte: 150 << 20, // ~46 MiB standard / ~71 MiB -race vs ~368 MiB with dense per-line table
+		},
+		{
+			name:              "4MiB blank lines plus Unicode line separators",
+			content:           "{" + blank + strings.Replace(podTail, `"metadata":{`, `"metadata":{"annotations":{"note":"1`+"\u2028"+`2`+"\u2029"+`3`+"\u0085"+`4"},`, 1) + "\n" + secondPod + "\n",
+			wantFirstLine:     blankLines + 1,
+			wantFirstImage:    "first-image",
+			wantSecondLine:    blankLines + 2,
+			wantSecondImage:   "second-image",
+			maxTotalAllocByte: 150 << 20,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "heavy.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+
+			resolver, err := NewPathLocationResolver(path)
+			require.NoError(t, err)
+
+			runtime.ReadMemStats(&after)
+			allocated := after.TotalAlloc - before.TotalAlloc
+			t.Logf("%s: TotalAlloc = %d bytes (%.1f MiB)", tc.name, allocated, float64(allocated)/(1<<20))
+			assert.Less(t, allocated, tc.maxTotalAllocByte,
+				"newline-heavy JSON stream should not allocate a per-line coordinate table")
+
+			loc0, err := resolver.ResolveLocation("spec.containers[0].image", 0)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantFirstLine, loc0.Line)
+			lines := strings.Split(tc.content, "\n")
+			line0 := []rune(lines[loc0.Line-1])
+			require.LessOrEqual(t, loc0.Column, len(line0))
+			assert.True(t, strings.HasPrefix(string(line0[loc0.Column-1:]), `"`+tc.wantFirstImage+`"`),
+				"first Pod resolved to line %d col %d: %q", loc0.Line, loc0.Column, string(line0))
+
+			loc1, err := resolver.ResolveLocation("spec.containers[0].image", 1)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSecondLine, loc1.Line)
+			line1 := []rune(lines[loc1.Line-1])
+			require.LessOrEqual(t, loc1.Column, len(line1))
+			assert.True(t, strings.HasPrefix(string(line1[loc1.Column-1:]), `"`+tc.wantSecondImage+`"`),
+				"second Pod resolved to line %d col %d: %q", loc1.Line, loc1.Column, string(line1))
+		})
+	}
+
+	t.Run("concurrent resolution memory bound", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "heavy-concurrent.yaml")
+		content := "{" + blank + podTail + "\n" + secondPod + "\n"
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+		const workers = 4
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				resolver, err := NewPathLocationResolver(path)
+				if err != nil {
+					errs <- err
+					return
+				}
+				loc, err := resolver.ResolveLocation("spec.containers[0].image", 0)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if loc.Line != blankLines+1 {
+					errs <- assert.AnError
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err)
+		}
+
+		runtime.ReadMemStats(&after)
+		allocated := after.TotalAlloc - before.TotalAlloc
+		t.Logf("concurrent (%d workers): TotalAlloc = %d bytes (%.1f MiB), HeapAlloc = %.1f MiB",
+			workers, allocated, float64(allocated)/(1<<20), float64(after.HeapAlloc)/(1<<20))
+		assert.Less(t, allocated, uint64(500<<20),
+			"concurrent resolution of newline-heavy JSON streams should stay bounded")
+	})
+}
+
+func TestDecoderLineMapSparseEquivalence(t *testing.T) {
+	// Reference dense line-start builder matching the original per-line algorithm.
+	denseLineStarts := func(obj jsonstream.Object) [][2]int {
+		line, col := obj.Line, obj.Column
+		starts := [][2]int{{line, col}}
+		data := obj.Data
+		for i := 0; i < len(data); {
+			r, size := utf8.DecodeRune(data[i:])
+			i += size
+			switch r {
+			case '\r', '\n':
+				if r == '\r' && i < len(data) && data[i] == '\n' {
+					i++
+				}
+				line, col = line+1, 1
+				starts = append(starts, [2]int{line, col})
+			case '\u0085', '\u2028', '\u2029':
+				col++
+				starts = append(starts, [2]int{line, col})
+			default:
+				col++
+			}
+		}
+		return starts
+	}
+
+	cases := []struct {
+		name     string
+		obj      jsonstream.Object
+		maxSpans int
+	}{
+		{
+			name:     "same-line object without Unicode separators uses constant space",
+			obj:      jsonstream.Object{Line: 3, Column: 15, Data: []byte("{\n\"a\":\"é\"\r\n\"b\":1\r\"c\":2}")},
+			maxSpans: 0,
+		},
+		{
+			name:     "same-line object with Unicode separators, CRLF, lone CR, and blank lines",
+			obj:      jsonstream.Object{Line: 2, Column: 9, Data: []byte("{\"a\":\"x\u0085y\u2028z\u2029w\"}" + strings.Repeat("\n", 500) + "\r\n{\"b\":\"\u2028\"}\r{\"c\":1}")},
+			maxSpans: 10,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := newDecoderLineMap(tc.obj)
+			assert.LessOrEqual(t, len(got.spans), tc.maxSpans, "expected sparse span count")
+
+			want := denseLineStarts(tc.obj)
+			for decLine, expectedStart := range want {
+				for _, nodeCol := range []int{1, 4, 12} {
+					gotLine, gotCol := got.mapPosition(decLine+1, nodeCol)
+					assert.Equal(t, expectedStart[0], gotLine, "decLine=%d nodeCol=%d", decLine+1, nodeCol)
+					assert.Equal(t, expectedStart[1]+nodeCol-1, gotCol, "decLine=%d nodeCol=%d", decLine+1, nodeCol)
+				}
+			}
 		})
 	}
 }
