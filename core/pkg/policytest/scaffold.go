@@ -216,10 +216,53 @@ func Scaffold(ctx context.Context, dir string, opts ScaffoldOptions) ([]string, 
 		}
 	}
 
+	// Keep the original contents of files this invocation changes so an
+	// interrupted --force run can restore them and a normal run can be retried.
+	type originalFile struct {
+		data   []byte
+		exists bool
+	}
+	originals := make(map[string]originalFile)
+	var touched []string
+	backup := func(path string) error {
+		if _, ok := originals[path]; ok {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("read %q before writing: %w", path, err)
+		}
+		originals[path] = originalFile{data: data, exists: err == nil}
+		touched = append(touched, path)
+		return nil
+	}
+	rollback := func() error {
+		var restoreErrors []error
+		for i := len(touched) - 1; i >= 0; i-- {
+			path := touched[i]
+			original := originals[path]
+			if original.exists {
+				if err := os.WriteFile(path, original.data, filePerm); err != nil {
+					restoreErrors = append(restoreErrors, fmt.Errorf("restore %q: %w", path, err))
+				}
+			} else if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				restoreErrors = append(restoreErrors, fmt.Errorf("remove %q: %w", path, err))
+			}
+		}
+		return errors.Join(restoreErrors...)
+	}
+	var errs []error
+	cancelled := func() ([]string, error) {
+		return nil, errors.Join(errors.Join(errs...), ctx.Err(), rollback())
+	}
+
 	written := make([]string, 0, len(files))
 	for path, content := range files {
 		if err := ctx.Err(); err != nil {
-			return written, err
+			return cancelled()
+		}
+		if err := backup(path); err != nil {
+			return nil, err
 		}
 		if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
 			return nil, fmt.Errorf("create %q: %w", filepath.Dir(path), err)
@@ -228,6 +271,9 @@ func Scaffold(ctx context.Context, dir string, opts ScaffoldOptions) ([]string, 
 			return nil, fmt.Errorf("write %q: %w", path, err)
 		}
 		written = append(written, path)
+	}
+	if err := ctx.Err(); err != nil {
+		return cancelled()
 	}
 
 	rules, err := DiscoverPath(dir)
@@ -238,21 +284,45 @@ func Scaffold(ctx context.Context, dir string, opts ScaffoldOptions) ([]string, 
 		return nil, fmt.Errorf("expected one rule directory at %q, found %d", dir, len(rules))
 	}
 
-	var errs []error
 	for _, c := range rules[0].Cases {
+		if err := ctx.Err(); err != nil {
+			return cancelled()
+		}
 		responses, err := EvaluateCase(ctx, rules[0], c)
+		if ctx.Err() != nil {
+			if err != nil {
+				errs = append(errs, fmt.Errorf("evaluate case %q: %w", c.Name, err))
+			}
+			return cancelled()
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("evaluate case %q: %w", c.Name, err))
 			continue
 		}
+		expectedPath := filepath.Join(c.Dir, expectedFileName)
+		if err := backup(expectedPath); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return cancelled()
+		}
 		changed, err := WriteExpected(c, responses)
+		if ctx.Err() != nil {
+			if err != nil {
+				errs = append(errs, fmt.Errorf("case %q: %w", c.Name, err))
+			}
+			return cancelled()
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("case %q: %w", c.Name, err))
 			continue
 		}
 		if changed {
-			written = append(written, filepath.Join(c.Dir, expectedFileName))
+			written = append(written, expectedPath)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return cancelled()
 	}
 
 	sort.Strings(written)
