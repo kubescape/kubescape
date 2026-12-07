@@ -312,7 +312,7 @@ func validateDocument(doc wireDocument) error {
 		}
 		for _, value := range binding.Values {
 			if !isFiniteJSONValue(value) {
-				return fmt.Errorf("invalid_binding_non_finite: %s", name)
+				return fmt.Errorf("invalid_binding_value: %s", name)
 			}
 		}
 		if hasFrom {
@@ -357,6 +357,12 @@ func validateDocument(doc wireDocument) error {
 
 func isFiniteJSONValue(value any) bool {
 	switch typed := value.(type) {
+	case nil, bool, string,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64:
+		return true
+	case float32:
+		return !math.IsNaN(float64(typed)) && !math.IsInf(float64(typed), 0)
 	case float64:
 		return !math.IsNaN(typed) && !math.IsInf(typed, 0)
 	case []any:
@@ -371,6 +377,8 @@ func isFiniteJSONValue(value any) bool {
 				return false
 			}
 		}
+	default:
+		return false
 	}
 	return true
 }
@@ -402,6 +410,11 @@ func validateExpression(expr map[string]any, depth int, nodes *int) error {
 		}
 		if _, supported := validFacts[name]; !supported && !strings.HasPrefix(name, "external.") && !strings.HasPrefix(name, "heuristic.") {
 			return fmt.Errorf("unsupported_fact: %s", name)
+		}
+		for key, value := range expr {
+			if key != "fact" && !isFiniteJSONValue(value) {
+				return fmt.Errorf("invalid_fact_argument: %s", key)
+			}
 		}
 		return nil
 	}

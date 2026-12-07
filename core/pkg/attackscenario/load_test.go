@@ -3,6 +3,7 @@ package attackscenario
 import (
 	"encoding/json"
 	"io/fs"
+	"math"
 	"strings"
 	"testing"
 )
@@ -162,10 +163,31 @@ spec:
 	if _, err := compile(document("1.5"), false, "test"); err != nil {
 		t.Fatalf("finite value rejected: %v", err)
 	}
-	for _, value := range []string{".nan", ".inf", "-.inf", "{nested: [.nan]}"} {
-		if _, err := compile(document(value), false, "test"); err == nil || !strings.Contains(err.Error(), "invalid_binding_non_finite") {
-			t.Fatalf("non-finite %s error = %v", value, err)
+	for _, value := range []string{".nan", ".inf", "-.inf", "{nested: [.nan]}", "2025-01-02"} {
+		if _, err := compile(document(value), false, "test"); err == nil || !strings.Contains(err.Error(), "invalid_binding_value") {
+			t.Fatalf("non-JSON binding %s error = %v", value, err)
 		}
+	}
+}
+
+func TestFactArgumentsRejectNonJSONValues(t *testing.T) {
+	for name, value := range map[string]any{
+		"nan":    math.NaN(),
+		"nested": map[string]any{"threshold": math.Inf(1)},
+	} {
+		nodes := 0
+		err := validateExpression(map[string]any{
+			"fact": "rbac.directlyAllows", "threshold": value,
+		}, 0, &nodes)
+		if err == nil || !strings.Contains(err.Error(), "invalid_fact_argument: threshold") {
+			t.Fatalf("%s fact argument error = %v", name, err)
+		}
+	}
+	nodes := 0
+	if err := validateExpression(map[string]any{
+		"fact": "rbac.directlyAllows", "threshold": map[string]any{"value": 1.5}, "subject": "$bindings.actor",
+	}, 0, &nodes); err != nil {
+		t.Fatalf("finite literal fact arguments rejected: %v", err)
 	}
 }
 
