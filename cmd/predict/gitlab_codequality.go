@@ -139,9 +139,13 @@ func pssCodeQualitySeverity(level pss.Level) string {
 }
 
 func gitLabReportRoot(firstSourceFile string) string {
-	wd, err := os.Getwd()
-	if err == nil {
-		wd = resolveRealPath(wd)
+	return gitLabReportRootWithGetwd(firstSourceFile, os.Getwd)
+}
+
+func gitLabReportRootWithGetwd(firstSourceFile string, getwd func() (string, error)) string {
+	var wd string
+	if resolvedWD, err := getwd(); err == nil {
+		wd = resolveRealPath(resolvedWD)
 		if root, err := cautils.GetGitRootDir(wd); err == nil {
 			return resolveRealPath(root)
 		}
@@ -150,7 +154,10 @@ func gitLabReportRoot(firstSourceFile string) string {
 	if root, err := cautils.GetGitRootDir(filepath.Dir(abs)); err == nil {
 		return resolveRealPath(root)
 	}
-	return wd
+	if wd != "" {
+		return wd
+	}
+	return filepath.Dir(abs)
 }
 
 func resolveRealPath(p string) string {

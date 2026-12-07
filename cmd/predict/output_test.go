@@ -616,6 +616,17 @@ spec:
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "disk full")
 	})
+
+	t.Run("falls back to manifest directory when os.Getwd fails outside git repo", func(t *testing.T) {
+		nonGitDir := t.TempDir()
+		manifest := filepath.Join(nonGitDir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifest, []byte("kind: Pod\n"), 0o600))
+
+		root := gitLabReportRootWithGetwd(manifest, func() (string, error) {
+			return "", errors.New("getwd failed")
+		})
+		assert.Equal(t, resolveRealPath(nonGitDir), root)
+	})
 }
 
 // TestWriteTable_WithDecodeWarnings verifies that unevaluated workloads and
