@@ -228,11 +228,23 @@ func Scaffold(ctx context.Context, dir string, opts ScaffoldOptions) ([]string, 
 		if _, ok := originals[path]; ok {
 			return nil
 		}
-		data, err := os.ReadFile(path)
-		if err != nil && !os.IsNotExist(err) {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			originals[path] = originalFile{}
+			touched = append(touched, path)
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("inspect %q before writing: %w", path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%q is not a regular file", path)
+		}
+		data, err := ruledir.ReadFile(path)
+		if err != nil {
 			return fmt.Errorf("read %q before writing: %w", path, err)
 		}
-		originals[path] = originalFile{data: data, exists: err == nil}
+		originals[path] = originalFile{data: data, exists: true}
 		touched = append(touched, path)
 		return nil
 	}

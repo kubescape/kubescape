@@ -126,6 +126,53 @@ func TestScaffold_CanceledForceRestoresExistingFiles(t *testing.T) {
 	}
 }
 
+func TestScaffold_ForceRejectsSymlinkedFile(t *testing.T) {
+	for _, dangling := range []bool{false, true} {
+		name := "existing target"
+		if dangling {
+			name = "dangling target"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "symlinked-rule")
+			path := filepath.Join(dir, "test", flaggedCaseName, "input", "resource.yaml")
+			target := filepath.Join(t.TempDir(), "target.yaml")
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+			if !dangling {
+				require.NoError(t, os.WriteFile(target, []byte("original\n"), 0o600))
+			}
+			if err := os.Symlink(target, path); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+
+			_, err := Scaffold(context.Background(), dir, ScaffoldOptions{Force: true})
+			require.ErrorContains(t, err, "not a regular file")
+			linkTarget, err := os.Readlink(path)
+			require.NoError(t, err)
+			assert.Equal(t, target, linkTarget)
+			if dangling {
+				assert.NoFileExists(t, target)
+			} else {
+				content, err := os.ReadFile(target)
+				require.NoError(t, err)
+				assert.Equal(t, "original\n", string(content))
+			}
+		})
+	}
+}
+
+func TestScaffold_ForceRejectsOversizedBackup(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "oversized-rule")
+	path := filepath.Join(dir, "test", flaggedCaseName, "input", "resource.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	require.NoError(t, file.Truncate(32<<20+1))
+	require.NoError(t, file.Close())
+
+	_, err = Scaffold(context.Background(), dir, ScaffoldOptions{Force: true})
+	require.ErrorIs(t, err, ruledir.ErrFileTooLarge)
+}
+
 func TestScaffold_EverySupportedKindProducesPassingCases(t *testing.T) {
 	for _, kind := range SupportedKinds() {
 		t.Run(kind, func(t *testing.T) {
