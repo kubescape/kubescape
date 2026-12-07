@@ -172,7 +172,7 @@ func TestServiceExposure_HTTPRouteWithUncollectedGatewayStillReportsPath(t *test
 	// what was collected rather than not exist -- so it must be treated as a
 	// possible exposure, not silently dropped.
 	idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, nil, []gatewayRoute{route}, nil, nil)
-	if paths, _ := idx.ServiceExposure(ref("ns", "app")); len(paths) != 1 {
+	if paths, _ := idx.ServiceExposure(ref("ns", "app")); len(paths) != 1 || !paths[0].Possible {
 		t.Errorf("paths = %v, want one path: an uncollected Gateway must be treated as a possible exposure", paths)
 	}
 }
@@ -188,7 +188,7 @@ func TestServiceExposure_HTTPRouteAttachedToGatewayExposesService(t *testing.T) 
 	}
 	idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, nil, []gatewayRoute{route}, []gateway{gw}, nil)
 	paths, _ := idx.ServiceExposure(ref("ns", "app"))
-	if len(paths) != 1 || paths[0].Kind != ExposureHTTPRoute || paths[0].Source != "ns/route" || paths[0].Host != "app.example.com" {
+	if len(paths) != 1 || paths[0].Possible || paths[0].Kind != ExposureHTTPRoute || paths[0].Source != "ns/route" || paths[0].Host != "app.example.com" {
 		t.Errorf("paths = %+v, want one ExposureHTTPRoute from ns/route with host app.example.com", paths)
 	}
 }

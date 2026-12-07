@@ -79,6 +79,10 @@ func (k ExposureKind) String() string {
 // the cluster.
 type ExposurePath struct {
 	Kind ExposureKind
+	// Possible is true when this path is conservative evidence rather than a
+	// confirmed attachment. Its zero value preserves the meaning of existing
+	// paths; Gateway API routes whose parent/listener cannot be verified set it.
+	Possible bool
 	// Source names the object responsible: the Ingress/HTTPRoute/GRPCRoute
 	// (namespace/name) that names this Service as a backend, or the
 	// Service itself for LoadBalancer/NodePort.

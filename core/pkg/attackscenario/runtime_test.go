@@ -1,0 +1,724 @@
+package attackscenario
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/opa-utils/reporthandling/apis"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
+	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
+)
+
+func TestKubescapeRuntimeFailsClosedWithoutSession(t *testing.T) {
+	runtime := NewKubescapeRuntime(nil)
+	got := runtime.Evaluate("rbac.directlyAllows", map[string]any{})
+	if got.Value != Unknown || got.Status != StatusInputMissing {
+		t.Fatalf("nil session result = %+v, want UNKNOWN/INPUT_MISSING", got)
+	}
+	if domain := runtime.Domain("network.podPairs", 100); domain.Complete {
+		t.Fatalf("nil session domain unexpectedly complete: %+v", domain)
+	}
+}
+
+func TestKubescapeRuntimeRBACCanUsesCollectedRules(t *testing.T) {
+	actor := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata": map[string]any{"namespace": "team", "name": "actor"},
+	})
+	role := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+		"metadata": map[string]any{"namespace": "team", "name": "widget-writer"},
+		"rules": []any{map[string]any{
+			"apiGroups": []any{"apps.example.io"}, "resources": []any{"widgets"}, "verbs": []any{"create"},
+		}},
+	})
+	binding := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+		"metadata": map[string]any{"namespace": "team", "name": "actor-writes"},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "widget-writer"},
+		"subjects": []any{map[string]any{"kind": "ServiceAccount", "name": "actor", "namespace": "team"}},
+	})
+	session := testSession(actor, role, binding)
+	markListed(session, rbacRequirements...)
+	runtime := newFullRuntime(session)
+	domain := runtime.Domain("rbac.subjects", 100)
+	if !domain.Complete || len(domain.Values) != 1 {
+		t.Fatalf("rbac subject domain = %+v", domain)
+	}
+	got := runtime.Evaluate("rbac.directlyAllows", map[string]any{
+		"subject": map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"},
+		"verb":    "create", "resource": map[string]any{"group": "apps.example.io", "resource": "widgets"}, "namespace": "team",
+	})
+	if got.Value != True {
+		t.Fatalf("rbac.directlyAllows = %+v, want TRUE", got)
+	}
+}
+
+func TestKubescapeRuntimeNetworkAndTokenUseCollectedPods(t *testing.T) {
+	namespace := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"},
+	})
+	serviceAccount := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata": map[string]any{"namespace": "team", "name": "app"},
+	})
+	source := testPod("source", "10.0.0.10")
+	target := testPod("target", "10.0.0.11")
+	session := testSession(namespace, serviceAccount, source, target)
+	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement, serviceAccountRequirement)
+	runtime := newFullRuntime(session)
+	domain := runtime.Domain("network.podPairs", 100)
+	if !domain.Complete || len(domain.Values) != 2 {
+		t.Fatalf("pod-pair domain = %+v", domain)
+	}
+	flow := domain.Values[0].(map[string]any)
+	network := runtime.Evaluate("network.reaches", map[string]any{
+		"source": flow["source"], "target": flow["target"], "port": 443, "protocol": "TCP",
+	})
+	if network.Value != True {
+		t.Fatalf("network.reaches = %+v, want TRUE", network)
+	}
+	token := runtime.Evaluate("identity.token", map[string]any{"workload": resourceValue(target)})
+	if token.Value != True {
+		t.Fatalf("identity.token = %+v, want TRUE", token)
+	}
+}
+
+func TestNetworkPodPairDomainHonorsLimitBeforeAllocation(t *testing.T) {
+	namespace := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"},
+	})
+	serviceAccount := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "app"},
+	})
+	session := testSession(namespace, serviceAccount, testPod("a", "10.0.0.1"), testPod("b", "10.0.0.2"), testPod("c", "10.0.0.3"))
+	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement, serviceAccountRequirement)
+	runtime := newFullRuntime(session)
+	domain := runtime.Domain("network.podPairs", 2)
+	if len(domain.Values) != 2 || !domain.Truncated || !domain.Complete {
+		t.Fatalf("pod-pair domain = %+v, want two known values plus truncation", domain)
+	}
+}
+
+func TestKubescapeRuntimeStaticMirrorPodHasNoServiceAccountToken(t *testing.T) {
+	serviceAccount := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata": map[string]any{"namespace": "kube-system", "name": "default"},
+	})
+	mirror := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{
+			"namespace": "kube-system", "name": "kube-apiserver-node",
+			"annotations": map[string]any{"kubernetes.io/config.mirror": "sha256:fixture"},
+		},
+		"spec": map[string]any{
+			"containers": []any{map[string]any{"name": "kube-apiserver", "image": "example.invalid/apiserver"}},
+		},
+	})
+	session := testSession(serviceAccount, mirror)
+	markListed(session, podRequirement, serviceAccountRequirement)
+	runtime := newFullRuntime(session)
+
+	got := runtime.Evaluate("identity.token", map[string]any{"workload": resourceValue(mirror)})
+	if got.Value != False || got.Status != StatusEvaluated || got.Reason != "static_pod_has_no_service_account" {
+		t.Fatalf("identity.token = %+v, want FALSE/EVALUATED/static_pod_has_no_service_account", got)
+	}
+	if len(got.Evidence) != 1 {
+		t.Fatalf("identity.token evidence = %#v, want one workload reference", got.Evidence)
+	}
+}
+
+func TestStaticMirrorPodDetectionRequiresPodKind(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]any{
+			"namespace": "team", "name": "not-a-pod",
+			"annotations": map[string]any{"kubernetes.io/config.mirror": "fixture"},
+		},
+	})
+	if isStaticMirrorPod(service) {
+		t.Fatal("mirror annotation on a non-Pod must not imply static Pod semantics")
+	}
+}
+
+func TestKubescapeRuntimeCRDSchemaField(t *testing.T) {
+	crd := testResource(map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+		"metadata": map[string]any{"name": "widgets.apps.example.io"},
+		"spec": map[string]any{
+			"group": "apps.example.io", "scope": "Namespaced",
+			"names": map[string]any{"kind": "Widget", "plural": "widgets"},
+			"versions": []any{map[string]any{
+				"name": "v1", "served": true, "storage": true,
+				"schema": map[string]any{"openAPIV3Schema": map[string]any{
+					"type": "object", "properties": map[string]any{
+						"spec": map[string]any{"type": "object", "properties": map[string]any{
+							"secretRef": map[string]any{"type": "object", "properties": map[string]any{
+								"namespace": map[string]any{"type": "string"},
+							}},
+						}},
+					},
+				}},
+			}},
+		},
+	})
+	session := testSession(crd)
+	markListed(session, crdRequirement)
+	runtime := newFullRuntime(session)
+	domain := runtime.Domain("crd.namespacedKinds", 100)
+	if !domain.Complete || len(domain.Values) != 1 {
+		t.Fatalf("CRD domain = %+v", domain)
+	}
+	got := runtime.Evaluate("crd.schemaField", map[string]any{"kind": domain.Values[0], "match": "secretRef.namespace"})
+	if got.Value != True {
+		t.Fatalf("crd.schemaField = %+v, want TRUE", got)
+	}
+}
+
+func TestCRDOpenSchemaKeepsAbsentFieldUnknown(t *testing.T) {
+	crd := testResource(map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+		"metadata": map[string]any{"name": "widgets.apps.example.io"},
+		"spec": map[string]any{
+			"group": "apps.example.io", "scope": "Namespaced",
+			"names": map[string]any{"kind": "Widget", "plural": "widgets"},
+			"versions": []any{map[string]any{
+				"name": "v1", "served": true, "storage": true,
+				"schema": map[string]any{"openAPIV3Schema": map[string]any{
+					"type": "object", "x-kubernetes-preserve-unknown-fields": true,
+				}},
+			}},
+		},
+	})
+	session := testSession(crd)
+	markListed(session, crdRequirement)
+	runtime := newFullRuntime(session)
+	domain := runtime.Domain("crd.namespacedKinds", 100)
+	got := runtime.Evaluate("crd.schemaField", map[string]any{"kind": domain.Values[0], "match": "secretRef.namespace"})
+	if got.Value != Unknown || got.Reason != "crd_schema_permits_unknown_fields" {
+		t.Fatalf("crd.schemaField = %+v, want UNKNOWN for an open schema", got)
+	}
+}
+
+func TestPolicyRuleAllowsNamedResourcesWithoutOverclaiming(t *testing.T) {
+	verbs, groups, resources, names := []string{"get"}, []string{""}, []string{"secrets"}, []string{"operator-token"}
+	base, allowed := policyRuleAllows(verbs, groups, resources, names, "get", "", "secrets", "")
+	if !base || allowed {
+		t.Fatalf("unnamed query = base %v allowed %v, want matching but unresolved resourceName", base, allowed)
+	}
+	base, allowed = policyRuleAllows(verbs, groups, resources, names, "get", "", "secrets", "operator-token")
+	if !base || !allowed {
+		t.Fatalf("named query = base %v allowed %v, want allowed", base, allowed)
+	}
+	base, allowed = policyRuleAllows(verbs, groups, resources, []string{"*"}, "get", "", "secrets", "operator-token")
+	if !base || allowed {
+		t.Fatalf("literal resourceNames wildcard = base %v allowed %v, want base match without name match", base, allowed)
+	}
+}
+
+func TestKubescapeRuntimeExposedServiceWithFailedControl(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]any{"namespace": "team", "name": "public"},
+		"spec": map[string]any{
+			"type": "LoadBalancer", "clusterIP": "10.96.0.10",
+			"ports": []any{map[string]any{"port": 443, "protocol": "TCP"}},
+		},
+	})
+	namespace := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"},
+	})
+	session := testSession(service, namespace)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{
+		service.GetID(): {
+			ResourceID: service.GetID(),
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+				ControlID: "C-test", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			}},
+		},
+	}
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	runtime := newFullRuntime(session)
+	domain := runtime.Domain("posture.serviceControls", 100)
+	if !domain.Complete || len(domain.Values) != 1 {
+		t.Fatalf("service-control domain = %+v", domain)
+	}
+	finding := domain.Values[0].(map[string]any)
+	posture := runtime.Evaluate("posture.controlFailed", map[string]any{
+		"control_id": finding["control_id"], "resource_id": finding["resource_id"],
+	})
+	if posture.Value != True {
+		t.Fatalf("posture.controlFailed = %+v, want TRUE", posture)
+	}
+	exposed := runtime.Evaluate("exposure.service", map[string]any{"service": finding["service"]})
+	if exposed.Value != True {
+		t.Fatalf("exposure.service = %+v, want TRUE", exposed)
+	}
+}
+
+func TestUnrelatedNotEvaluatedControlDoesNotPoisonKnownServiceFailure(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]any{"namespace": "team", "name": "public"},
+	})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{
+		service.GetID(): {
+			ResourceID: service.GetID(),
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+				ControlID: "C-known-failure", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			}},
+		},
+	}
+	session.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{{ControlID: "C-missing"}}
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	runtime := newFullRuntime(session)
+
+	domain := runtime.Domain("posture.serviceControls", 100)
+	if !domain.Complete || domain.Reason != "" || len(domain.Values) != 1 {
+		t.Fatalf("posture domain = %+v, want one known service failure", domain)
+	}
+}
+
+func TestKubescapeRuntimeFilteredScopesFailClosed(t *testing.T) {
+	actor := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata": map[string]any{"namespace": "team", "name": "actor"},
+	})
+	session := testSession(actor)
+	markListed(session, rbacRequirements...)
+	for name, scanInfo := range map[string]*cautils.ScanInfo{
+		"unknown":   nil,
+		"namespace": {IncludeNamespaces: "team"},
+		"label":     {LabelSelector: "app=api"},
+		"kind":      {IncludeKinds: "ServiceAccount"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: scanInfo})
+			got := runtime.Evaluate("rbac.directlyAllows", map[string]any{})
+			if got.Value != Unknown || got.Status != StatusInputMissing || !strings.HasPrefix(got.Reason, "collection_scope_") {
+				t.Fatalf("filtered scope result = %+v", got)
+			}
+		})
+	}
+}
+
+func TestPolicyRuleAllowsSubresourcePatterns(t *testing.T) {
+	base, allowed := policyRuleAllows([]string{"get"}, []string{""}, []string{"*/log"}, nil, "get", "", "pods/log", "")
+	if !base || !allowed {
+		t.Fatalf("*/log did not match pods/log: base=%v allowed=%v", base, allowed)
+	}
+	base, allowed = policyRuleAllows([]string{"get"}, []string{""}, []string{"pods/*"}, nil, "get", "", "pods/log", "")
+	if base || allowed {
+		t.Fatalf("pods/* unexpectedly matched pods/log: base=%v allowed=%v", base, allowed)
+	}
+}
+
+func TestKubescapeRuntimeHonorsLiveCNISourceCoverage(t *testing.T) {
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	source, target := testPod("source", "10.0.0.1"), testPod("target", "10.0.0.2")
+	build := func(state networkpolicy.SourceState) *KubescapeRuntime {
+		session := testSession(namespace, source, target)
+		session.UnsupportedPolicies.Sources = []networkpolicy.SourceStatus{{
+			Source: networkpolicy.PolicySource{Provider: networkpolicy.ProviderCilium, Group: "cilium.io", Kind: "CiliumNetworkPolicy"},
+			State:  state,
+		}}
+		markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
+		return newFullRuntime(session)
+	}
+	args := map[string]any{"source": resourceValue(source), "target": resourceValue(target), "port": 443, "protocol": "TCP"}
+	if got := build(networkpolicy.SourceForbidden).Evaluate("network.reaches", args); got.Value != Unknown {
+		t.Fatalf("forbidden CNI source = %+v, want UNKNOWN", got)
+	}
+	if got := build(networkpolicy.SourceAbsent).Evaluate("network.reaches", args); got.Value != True {
+		t.Fatalf("absent CNI source = %+v, want TRUE", got)
+	}
+}
+
+func TestKubescapeRuntimeRejectsAmbiguousRBAC(t *testing.T) {
+	actor := testResource(map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "actor"}})
+	roleA := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": map[string]any{"namespace": "team", "name": "writer"},
+		"rules": []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"pods"}, "verbs": []any{"get"}}},
+	})
+	roleB := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": map[string]any{"namespace": "team", "name": "writer"},
+		"rules": []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"secrets"}, "verbs": []any{"get"}}},
+	})
+	session := testSession(actor)
+	session.AllResources["role-a"] = roleA
+	session.AllResources["role-b"] = roleB
+	markListed(session, rbacRequirements...)
+	runtime := newFullRuntime(session)
+	if got := runtime.Evaluate("rbac.directlyAllows", map[string]any{}); got.Value != Unknown || got.Reason != "rbac_analysis_unavailable" {
+		t.Fatalf("ambiguous RBAC evaluation = %+v", got)
+	}
+	if domain := runtime.Domain("rbac.subjects", 10); domain.Complete || domain.Reason != "rbac_analysis_unavailable" {
+		t.Fatalf("ambiguous RBAC domain = %+v", domain)
+	}
+}
+
+func TestServiceAccountDomainRequiresInventory(t *testing.T) {
+	session := &cautils.OPASessionObj{ListedGVRs: map[string]bool{"/v1/serviceaccounts": true}}
+	runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
+	if domain := runtime.Domain("rbac.serviceAccounts", 10); domain.Complete || domain.Reason != "resource_inventory_unavailable" {
+		t.Fatalf("nil inventory domain = %+v", domain)
+	}
+
+	session.AllResources = map[string]workloadinterface.IMetadata{}
+	runtime = NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
+	if domain := runtime.Domain("rbac.serviceAccounts", 10); !domain.Complete || len(domain.Values) != 0 {
+		t.Fatalf("empty collected inventory domain = %+v", domain)
+	}
+
+	first := testResource(map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "a"}})
+	second := testResource(map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "b"}})
+	session = testSession(first, second)
+	markListed(session, serviceAccountRequirement)
+	domain := newFullRuntime(session).Domain("rbac.serviceAccounts", 1)
+	if len(domain.Values) != 1 || domain.Total != 2 || !domain.Truncated || !domain.Complete {
+		t.Fatalf("limited ServiceAccount domain = %+v", domain)
+	}
+}
+
+func TestDeclaredPortFlowLimitIgnoresSelfFlow(t *testing.T) {
+	a, b := testPod("a", "10.0.0.1"), testPod("b", "10.0.0.2")
+	b.GetObject()["spec"].(map[string]any)["containers"] = []any{map[string]any{
+		"name": "app", "image": "example.invalid/app", "ports": []any{map[string]any{"containerPort": int64(8080)}},
+	}}
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(namespace, a, b)
+	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
+	domain := newFullRuntime(session).Domain("network.podDeclaredPortFlows", 1)
+	if len(domain.Values) != 1 || domain.Truncated || domain.Total != 1 {
+		t.Fatalf("declared-port domain = %+v, want one complete eligible flow", domain)
+	}
+}
+
+func TestNotEvaluatedServiceControlMakesPostureDomainIncomplete(t *testing.T) {
+	service := testResource(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"}})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{}
+	session.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{{ControlID: "C-service", MissingGVRs: []string{"/v1/services"}}}
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if domain.Complete || domain.Reason != "posture_service_control_not_evaluated" {
+		t.Fatalf("posture domain = %+v, want service control gap", domain)
+	}
+}
+
+func TestMissingPostureResultsMakesServiceControlDomainIncomplete(t *testing.T) {
+	service := testResource(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"}})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if domain.Complete || domain.Reason != "posture_results_unavailable" {
+		t.Fatalf("posture domain = %+v, want unavailable result-map gap", domain)
+	}
+
+	session.ResourcesResult = map[string]resourcesresults.Result{}
+	domain = newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if !domain.Complete || domain.Reason != "" || len(domain.Values) != 0 {
+		t.Fatalf("available empty posture domain = %+v, want complete empty domain", domain)
+	}
+}
+
+func TestTimedOutServiceControlUsesResourceDependencyMap(t *testing.T) {
+	service := testResource(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"}})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{}
+	session.ResourceToControlsMap = map[string][]string{"/v1/services": {"C-timeout"}, "/v1/pods": {"C-unrelated"}}
+	session.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{{ControlID: "C-timeout"}}
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if domain.Complete || domain.Reason != "posture_service_control_not_evaluated" {
+		t.Fatalf("timed-out Service control domain = %+v", domain)
+	}
+
+	session.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{{ControlID: "C-unrelated"}}
+	domain = newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if !domain.Complete || domain.Reason != "" {
+		t.Fatalf("unrelated timeout poisoned Service domain: %+v", domain)
+	}
+}
+
+func TestCustomResourceNamedPodIsNotANetworkPod(t *testing.T) {
+	corePod := testPod("core", "10.0.0.1")
+	customPod := testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "Pod", "metadata": map[string]any{"namespace": "team", "name": "custom"},
+		"spec": map[string]any{"containers": []any{map[string]any{"ports": []any{map[string]any{"containerPort": int64(80)}}}}},
+	})
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(namespace, corePod, customPod)
+	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
+	runtime := newFullRuntime(session)
+	if domain := runtime.Domain("network.podPairs", 10); len(domain.Values) != 0 || domain.Total != 0 {
+		t.Fatalf("custom Pod entered pair domain: %+v", domain)
+	}
+	if got := runtime.Evaluate("network.reaches", map[string]any{"source": resourceValue(corePod), "target": resourceValue(customPod), "port": 80, "protocol": "TCP"}); got.Status != StatusInputInvalid {
+		t.Fatalf("custom Pod network result = %+v, want INVALID", got)
+	}
+	if ports := podDeclaredPorts(customPod); len(ports) != 0 {
+		t.Fatalf("custom Pod declared ports = %+v", ports)
+	}
+}
+
+func TestForeignPodCannotReuseCoreTokenBinding(t *testing.T) {
+	serviceAccount := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "app"},
+	})
+	corePod := testPod("app", "10.0.0.1")
+	foreignPod := testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "Pod", "metadata": map[string]any{"namespace": "team", "name": "app"},
+		"spec": map[string]any{"serviceAccountName": "app", "containers": []any{map[string]any{"name": "app"}}},
+	})
+	session := testSession(corePod, foreignPod, serviceAccount)
+	markListed(session, podRequirement, serviceAccountRequirement)
+	runtime := newFullRuntime(session)
+	if got := runtime.Evaluate("identity.token", map[string]any{"workload": resourceValue(corePod)}); got.Value != True {
+		t.Fatalf("core Pod token = %+v, want TRUE", got)
+	}
+	if got := runtime.Evaluate("identity.token", map[string]any{"workload": resourceValue(foreignPod)}); got.Status != StatusInputInvalid {
+		t.Fatalf("foreign Pod token = %+v, want INPUT_INVALID", got)
+	}
+}
+
+func TestCRDSchemaUsesOnlyServedVersions(t *testing.T) {
+	fieldSchema := map[string]any{"type": "object", "properties": map[string]any{"spec": map[string]any{"type": "object", "properties": map[string]any{"secretRef": map[string]any{"type": "object", "properties": map[string]any{"namespace": map[string]any{"type": "string"}}}}}}}
+	emptySchema := map[string]any{"type": "object", "properties": map[string]any{"spec": map[string]any{"type": "object", "properties": map[string]any{}}}}
+	object := map[string]any{"spec": map[string]any{"versions": []any{
+		map[string]any{"name": "v1alpha1", "served": false, "schema": map[string]any{"openAPIV3Schema": fieldSchema}},
+		map[string]any{"name": "v1", "served": true, "schema": map[string]any{"openAPIV3Schema": emptySchema}},
+	}}}
+	if present, open := schemaFieldState(object, []string{"secretRef", "namespace"}); present || open {
+		t.Fatalf("unserved field state = present %v open %v, want conclusive absence", present, open)
+	}
+	object["spec"].(map[string]any)["versions"] = []any{map[string]any{"name": "v1", "served": true}}
+	if present, open := schemaFieldState(object, []string{"secretRef", "namespace"}); present || !open {
+		t.Fatalf("missing served schema state = present %v open %v, want unknown", present, open)
+	}
+}
+
+func TestCRDArrayItemOpenSchemaIsUnknown(t *testing.T) {
+	schema := map[string]any{"type": "array", "items": map[string]any{"type": "object", "x-kubernetes-preserve-unknown-fields": true}}
+	if !schemaHasOpenFields(schema) {
+		t.Fatal("open array item schema was not detected")
+	}
+}
+
+func TestForeignCRDKindIsExcludedFromBinderAndProvider(t *testing.T) {
+	foreign := testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "CustomResourceDefinition",
+		"metadata": map[string]any{"name": "fake"},
+		"spec": map[string]any{
+			"scope": "Namespaced", "group": "apps.example.io", "names": map[string]any{"plural": "widgets", "kind": "Widget"},
+			"versions": []any{map[string]any{"served": true, "schema": map[string]any{"openAPIV3Schema": map[string]any{"type": "object"}}}},
+		},
+	})
+	session := testSession(foreign)
+	markListed(session, crdRequirement)
+	runtime := newFullRuntime(session)
+	if domain := runtime.Domain("crd.namespacedKinds", 10); !domain.Complete || len(domain.Values) != 0 {
+		t.Fatalf("foreign CRD entered binder domain: %+v", domain)
+	}
+	if got := runtime.Evaluate("crd.schemaField", map[string]any{"kind": resourceValue(foreign), "match": "spec.secretRef"}); got.Status != StatusInputInvalid {
+		t.Fatalf("foreign CRD query = %+v, want INPUT_INVALID", got)
+	}
+}
+
+func TestForeignServiceDoesNotJoinCoreServiceExposure(t *testing.T) {
+	coreService := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "web"},
+		"spec": map[string]any{"type": "LoadBalancer", "ports": []any{map[string]any{"port": int64(443)}}},
+	})
+	foreignService := testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "web"},
+	})
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(coreService, foreignService, namespace)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{
+		foreignService.GetID(): {ResourceID: foreignService.GetID(), AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+			ControlID: "C-foreign", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed},
+		}}},
+	}
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	runtime := newFullRuntime(session)
+	if domain := runtime.Domain("posture.serviceControls", 10); len(domain.Values) != 0 {
+		t.Fatalf("foreign Service entered posture binder: %+v", domain)
+	}
+	if got := runtime.Evaluate("exposure.service", map[string]any{"service": resourceValue(foreignService)}); got.Status != StatusInputInvalid {
+		t.Fatalf("foreign Service exposure = %+v, want INPUT_INVALID", got)
+	}
+	if got := runtime.Evaluate("exposure.service", map[string]any{"service": resourceValue(coreService)}); got.Value != True {
+		t.Fatalf("core Service exposure = %+v, want TRUE", got)
+	}
+}
+
+func TestExposureNegativeRequiresGatewayRouteCoverage(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "internal"},
+		"spec": map[string]any{"type": "ClusterIP", "clusterIP": "10.96.0.10", "ports": []any{map[string]any{"port": int64(80)}}},
+	})
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(service, namespace)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	runtime := newFullRuntime(session)
+	args := map[string]any{"service": resourceValue(service)}
+	if got := runtime.Evaluate("exposure.service", args); got.Value != Unknown || got.Reason != "gateway_route_collection_not_verified:httproutes" {
+		t.Fatalf("unverified Gateway API result = %+v", got)
+	}
+	markListed(session, httpRouteRequirement, grpcRouteRequirement)
+	runtime = newFullRuntime(session)
+	if got := runtime.Evaluate("exposure.service", args); got.Value != False || got.Reason != "service_not_exposed" {
+		t.Fatalf("fully checked Gateway API result = %+v", got)
+	}
+
+	loadBalancer := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "public"},
+		"spec": map[string]any{"type": "LoadBalancer", "ports": []any{map[string]any{"port": int64(443)}}},
+	})
+	positive := testSession(loadBalancer, namespace)
+	markListed(positive, serviceRequirement, ingressRequirement, namespaceRequirement)
+	if got := newFullRuntime(positive).Evaluate("exposure.service", map[string]any{"service": resourceValue(loadBalancer)}); got.Value != True {
+		t.Fatalf("positive exposure was blocked by route coverage: %+v", got)
+	}
+}
+
+func TestGatewayRouteWithoutCollectedParentIsOnlyPossibleExposure(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"},
+		"spec": map[string]any{"type": "ClusterIP", "clusterIP": "10.96.0.10", "ports": []any{map[string]any{"port": int64(80)}}},
+	})
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	route := testResource(map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": map[string]any{"namespace": "team", "name": "web"},
+		"spec": map[string]any{
+			"parentRefs": []any{map[string]any{"name": "public"}},
+			"rules":      []any{map[string]any{"backendRefs": []any{map[string]any{"name": "app", "port": int64(80)}}}},
+		},
+	})
+	session := testSession(service, namespace, route)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement, httpRouteRequirement, grpcRouteRequirement)
+	args := map[string]any{"service": resourceValue(service)}
+	if got := newFullRuntime(session).Evaluate("exposure.service", args); got.Value != Unknown || got.Reason != "service_exposure_unverified_gateway" {
+		t.Fatalf("route without parent Gateway = %+v, want UNKNOWN", got)
+	}
+
+	gateway := testResource(map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway", "metadata": map[string]any{"namespace": "team", "name": "public"},
+		"spec": map[string]any{"listeners": []any{map[string]any{"name": "http", "protocol": "HTTP", "port": int64(80)}}},
+	})
+	session = testSession(service, namespace, route, gateway)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement, httpRouteRequirement, grpcRouteRequirement)
+	if got := newFullRuntime(session).Evaluate("exposure.service", args); got.Value != True {
+		t.Fatalf("route with confirmed parent Gateway = %+v, want TRUE", got)
+	}
+}
+
+func TestNetworkRejectsUnsupportedProtocol(t *testing.T) {
+	source, target := testPod("source", "10.0.0.1"), testPod("target", "10.0.0.2")
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(namespace, source, target)
+	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
+	got := newFullRuntime(session).Evaluate("network.reaches", map[string]any{
+		"source": resourceValue(source), "target": resourceValue(target), "port": 443, "protocol": "TCPP",
+	})
+	if got.Status != StatusInputInvalid || got.Reason != "invalid_network_query" {
+		t.Fatalf("unsupported protocol = %+v, want INPUT_INVALID", got)
+	}
+}
+
+func TestPostureNonEvaluatedAndUnassociatedAreUnknown(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]any{"namespace": "team", "name": "public"},
+	})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{
+		service.GetID(): {
+			ResourceID: service.GetID(),
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+				ControlID: "C-skipped", Status: apis.StatusInfo{InnerStatus: apis.StatusSkipped, SubStatus: apis.SubStatusNotEvaluated},
+			}},
+		},
+	}
+	markListed(session, serviceRequirement)
+	runtime := newFullRuntime(session)
+	for _, controlID := range []string{"C-skipped", "C-not-associated"} {
+		got := runtime.Evaluate("posture.controlFailed", map[string]any{"control_id": controlID, "resource_id": service.GetID()})
+		if got.Value != Unknown || got.Status != StatusInputMissing {
+			t.Fatalf("%s = %+v, want UNKNOWN/INPUT_MISSING", controlID, got)
+		}
+	}
+}
+
+func testPod(name, ip string) workloadinterface.IMetadata {
+	return testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{"namespace": "team", "name": name, "labels": map[string]any{"app": name}},
+		"spec": map[string]any{
+			"serviceAccountName": "app", "automountServiceAccountToken": true,
+			"containers": []any{map[string]any{"name": "app", "image": "example.invalid/app"}},
+		},
+		"status": map[string]any{"podIP": ip, "podIPs": []any{map[string]any{"ip": ip}}},
+	})
+}
+
+func testResource(object map[string]any) workloadinterface.IMetadata {
+	return workloadinterface.NewWorkloadObj(object)
+}
+
+func testSession(resources ...workloadinterface.IMetadata) *cautils.OPASessionObj {
+	all := make(map[string]workloadinterface.IMetadata, len(resources))
+	for _, resource := range resources {
+		all[resource.GetID()] = resource
+	}
+	return &cautils.OPASessionObj{AllResources: all, ListedGVRs: map[string]bool{}}
+}
+
+func newFullRuntime(session *cautils.OPASessionObj) *KubescapeRuntime {
+	return NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
+}
+
+func TestKubescapeRuntimeVulnerabilityProviderIsInjectedNotCollected(t *testing.T) {
+	pod := testPod("target", "10.0.0.11")
+	session := testSession(pod)
+	runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{Vulnerabilities: fixtureVulnerabilitySource{
+		observation: VulnerabilityObservation{
+			Findings: []VulnerabilityFinding{{ID: "CVE-TEST-3", Severity: "Critical"}}, Complete: true,
+		},
+	}})
+	got := runtime.Evaluate("vulnerability.workload", map[string]any{
+		"workload": resourceValue(pod), "min_severity": "Critical",
+	})
+	if got.Value != True {
+		t.Fatalf("vulnerability.workload = %+v, want TRUE", got)
+	}
+	alias := runtime.Evaluate("vulnerability.workloadAtOrAbove", map[string]any{
+		"workload": resourceValue(pod), "min_severity": "High",
+	})
+	if alias.Value != True {
+		t.Fatalf("vulnerability.workloadAtOrAbove = %+v, want TRUE", alias)
+	}
+}
+
+func markListed(session *cautils.OPASessionObj, requirements ...gvrRequirement) {
+	for _, requirement := range requirements {
+		prefix := requirement.group
+		if prefix == "" {
+			prefix = ""
+		}
+		session.ListedGVRs[prefix+"/v1/"+requirement.resource] = true
+	}
+}

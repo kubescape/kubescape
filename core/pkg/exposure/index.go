@@ -149,8 +149,12 @@ func (idx *Index) ServiceExposure(ref ServiceRef) (paths []ExposurePath, unclear
 				continue
 			}
 			source := fmt.Sprintf("%s/%s", route.Namespace, route.Name)
+			confirmedHosts := idx.confirmedRouteHostnames(route)
 			for _, host := range hosts {
-				paths = append(paths, ExposurePath{Kind: routeExposureKind(route.Kind), Source: source, Host: host})
+				paths = append(paths, ExposurePath{
+					Kind: routeExposureKind(route.Kind), Possible: !slices.Contains(confirmedHosts, host),
+					Source: source, Host: host,
+				})
 			}
 		}
 	}
@@ -386,6 +390,58 @@ func (idx *Index) attachedRouteHostnames(route *gatewayRoute) []string {
 			admits, determinable := idx.gatewayAdmitsRouteNamespace(l, route.Namespace, gw.Namespace)
 			if admits || !determinable {
 				add(listenerRouteHostnames(l.Hostname, route.Hostnames))
+			}
+		}
+	}
+	return hosts
+}
+
+// confirmedRouteHostnames is the strict counterpart to
+// attachedRouteHostnames. It excludes a missing parent Gateway and any
+// listener whose namespace admission cannot be decided from the collected
+// Namespace inventory. Callers can therefore distinguish a useful
+// possible-exposure path from a confirmed one without discarding either.
+func (idx *Index) confirmedRouteHostnames(route *gatewayRoute) []string {
+	if idx == nil {
+		return nil
+	}
+	var hosts []string
+	add := func(candidates []string) {
+		for _, host := range candidates {
+			if host == "" {
+				hosts = []string{""}
+				return
+			}
+			if !slices.Contains(hosts, "") && !slices.Contains(hosts, host) {
+				hosts = append(hosts, host)
+			}
+		}
+	}
+	for _, ref := range route.ParentRefs {
+		if !isGatewayParentRef(ref) {
+			continue
+		}
+		ns := route.Namespace
+		if ref.Namespace != nil {
+			ns = *ref.Namespace
+		}
+		gw, ok := idx.gateways[ServiceRef{Namespace: ns, Name: ref.Name}]
+		if !ok {
+			continue
+		}
+		for _, listener := range gw.Listeners {
+			if ref.SectionName != nil && listener.Name != *ref.SectionName {
+				continue
+			}
+			if ref.Port != nil && listener.Port != *ref.Port {
+				continue
+			}
+			if !idx.listenerAdmitsRouteKind(listener, route.Kind) {
+				continue
+			}
+			admits, determinable := idx.gatewayAdmitsRouteNamespace(listener, route.Namespace, gw.Namespace)
+			if admits && determinable {
+				add(listenerRouteHostnames(listener.Hostname, route.Hostnames))
 			}
 		}
 	}
