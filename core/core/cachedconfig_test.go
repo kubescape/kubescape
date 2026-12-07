@@ -201,6 +201,58 @@ func TestSetCachedConfig_EmptyFieldsDoNotOverride(t *testing.T) {
 	assert.Equal(t, before, after)
 }
 
+func TestSetCachedConfig_AccountChangeDropsStaleAccessKey(t *testing.T) {
+	seed := func(t *testing.T, ks *Kubescape) {
+		t.Helper()
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{
+			Account:   "account-a",
+			AccessKey: "keyA",
+		}))
+		persisted := readPersistedConfig(t)
+		require.Equal(t, "account-a", persisted.AccountID)
+		require.Equal(t, "keyA", persisted.AccessKey)
+	}
+
+	t.Run("switching account without a key drops the stale key", func(t *testing.T) {
+		isolateCachedConfigTest(t)
+		ks := NewKubescape(context.Background())
+		seed(t, ks)
+
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{Account: "account-b"}))
+
+		persisted := readPersistedConfig(t)
+		assert.Equal(t, "account-b", persisted.AccountID)
+		assert.Empty(t, persisted.AccessKey)
+	})
+
+	t.Run("re-setting the same account keeps the key", func(t *testing.T) {
+		isolateCachedConfigTest(t)
+		ks := NewKubescape(context.Background())
+		seed(t, ks)
+
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{Account: "account-a"}))
+
+		persisted := readPersistedConfig(t)
+		assert.Equal(t, "account-a", persisted.AccountID)
+		assert.Equal(t, "keyA", persisted.AccessKey)
+	})
+
+	t.Run("switching account with a new key stores the new key", func(t *testing.T) {
+		isolateCachedConfigTest(t)
+		ks := NewKubescape(context.Background())
+		seed(t, ks)
+
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{
+			Account:   "account-b",
+			AccessKey: "keyB",
+		}))
+
+		persisted := readPersistedConfig(t)
+		assert.Equal(t, "account-b", persisted.AccountID)
+		assert.Equal(t, "keyB", persisted.AccessKey)
+	})
+}
+
 func TestSetCachedConfig_ClusterName(t *testing.T) {
 	isolateCachedConfigTest(t)
 
