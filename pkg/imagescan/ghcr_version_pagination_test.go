@@ -26,13 +26,13 @@ func TestGHCRAdaptor_PackageVersionPaginationTerminalAndBeyond100Pages(t *testin
 			return
 		}
 		requests.Add(1)
+		maxPages := int(totalPages.Load())
 		page, err := strconv.Atoi(r.URL.Query().Get("page"))
-		if err != nil || page < 1 || int32(page) > totalPages.Load() {
+		if err != nil || page < 1 || page > maxPages {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 
-		maxPages := int(totalPages.Load())
 		if page < maxPages {
 			w.Header().Set("Link", fmt.Sprintf(`<https://api.github.com/orgs/huge-org/packages/container/app/versions?page=%d>; rel="next"`, page+1))
 		}
