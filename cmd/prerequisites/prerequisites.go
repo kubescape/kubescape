@@ -22,8 +22,9 @@ import (
 )
 
 var (
-	buildKubeClient    = newKubeClient
-	collectClusterData = common.CollectClusterData
+	buildKubeClient     = newKubeClient
+	collectClusterData  = common.CollectClusterData
+	loadInClusterConfig = rest.InClusterConfig
 )
 
 var prerequisitesCmdExamples = fmt.Sprintf(`
@@ -70,15 +71,18 @@ func GetPreReqCmd(ks meta.IKubescape) *cobra.Command {
 	return preReqCmd
 }
 
-// newKubeClient builds the client the checks run against. Like
-// common.BuildKubeClient, it takes the in-cluster config when there is one.
-// Outside a cluster it picks the kubeconfig the way kubectl and the other
-// commands do: --kubeconfig, else $KUBECONFIG, else $HOME/.kube/config; and the
-// context named by --kube-context, else the file's current-context.
+// newKubeClient builds the client the checks run against. An explicit
+// --kubeconfig takes precedence over in-cluster credentials. Otherwise it
+// uses in-cluster config when available, then $KUBECONFIG or the default file.
 // common.BuildKubeClient only knows the one file and its current-context.
 func newKubeClient(kubeconfigPath, kubeContext string) (*kubernetes.Clientset, bool) {
-	config, err := rest.InClusterConfig()
-	inCluster := err == nil
+	var config *rest.Config
+	var err error
+	inCluster := false
+	if kubeconfigPath == "" {
+		config, err = loadInClusterConfig()
+		inCluster = err == nil
+	}
 	if !inCluster {
 		rules := clientcmd.NewDefaultClientConfigLoadingRules()
 		rules.ExplicitPath = kubeconfigPath
