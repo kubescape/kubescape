@@ -320,3 +320,62 @@ func TestGHCRAdaptor_PackageListingTerminalPageAt10000(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "10000-package pagination limit")
 }
+
+func TestGHCRAdaptor_FailedReloginClearsSession(t *testing.T) {
+	const oldToken = "old-token"
+	var oldTokenRequests atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer "+oldToken {
+			oldTokenRequests.Add(1)
+		}
+		if r.URL.Path != "/orgs/myorg/packages" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]GHCRPackage{{ID: 1, Name: "app"}})
+	}))
+	defer srv.Close()
+
+	tests := []struct {
+		name     string
+		registry string
+		creds    RegistryCredentials
+	}{
+		{
+			name:     "authority mismatch",
+			registry: "ghcr.io",
+			creds:    RegistryCredentials{Token: "new-token", Authority: "evil.example.com"},
+		},
+		{
+			name:     "invalid registry",
+			registry: "https://",
+			creds:    RegistryCredentials{Token: "new-token"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			adaptor := NewGHCRAdaptor(
+				WithGHCRAPIBaseURL(srv.URL),
+				WithGHCRHTTPClient(srv.Client()),
+				WithGHCRMaxRetries(0),
+			)
+			// 1. Initial successful login
+			require.NoError(t, adaptor.Login(context.Background(), "ghcr.io", RegistryCredentials{Token: oldToken}))
+			pkgs, err := adaptor.ListOrgPackages(context.Background(), "myorg")
+			require.NoError(t, err)
+			require.Len(t, pkgs, 1)
+
+			// 2. Failed re-login
+			require.Error(t, adaptor.Login(context.Background(), tt.registry, tt.creds))
+			oldTokenRequests.Store(0)
+
+			// 3. Subsequent calls must fail and must not reuse the old token
+			_, err = adaptor.ListOrgPackages(context.Background(), "myorg")
+			if assert.Error(t, err) {
+				assert.Contains(t, err.Error(), "ghcr client not initialized")
+			}
+			assert.Zero(t, oldTokenRequests.Load(), "old token must not be sent after failed re-login")
+		})
+	}
+}
