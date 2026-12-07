@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2476,4 +2477,56 @@ func TestGeneratePolicyCmd(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, string(content), "kind: ValidatingAdmissionPolicy")
 	})
+}
+
+// TestCreatePolicyBindingCmdRejectsEmptySelectorFlags covers a selector flag
+// given an empty value, as from an unset shell variable. Parsed as an empty
+// list, it read as an omitted flag, and the binding matched everything the
+// policy matches instead of what the flag was meant to narrow it to.
+func TestCreatePolicyBindingCmdRejectsEmptySelectorFlags(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "empty namespace", args: []string{"--namespace", ""}, wantErr: "--namespace was given an empty value"},
+		{name: "empty namespace with equals", args: []string{"--namespace="}, wantErr: "--namespace was given an empty value"},
+		{name: "empty label", args: []string{"--label", ""}, wantErr: "--label was given an empty value"},
+		{name: "empty resource rule", args: []string{"--resource-rule", ""}, wantErr: "--resource-rule was given an empty value"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			cmd := getCreatePolicyBindingCmd()
+			cmd.SetOut(&out)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(append([]string{"--name", "my-binding", "--control", "C-0016"}, tt.args...))
+
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.NotContains(t, out.String(), "ValidatingAdmissionPolicyBinding", "no binding may be written")
+		})
+	}
+
+	for _, tt := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "no selector flags", want: "matchResources: {}"},
+		{name: "namespace", args: []string{"--namespace", "team-a"}, want: "- team-a"},
+		{name: "empty value next to a namespace", args: []string{"--namespace", "", "--namespace", "team-a"}, want: "- team-a"},
+		{name: "label", args: []string{"--label", "app=web"}, want: "app: web"},
+		{name: "resource rule", args: []string{"--resource-rule", "apps/v1/deployments"}, want: "- deployments"},
+	} {
+		t.Run("accepts "+tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			cmd := getCreatePolicyBindingCmd()
+			cmd.SetOut(&out)
+			cmd.SetArgs(append([]string{"--name", "my-binding", "--control", "C-0016"}, tt.args...))
+
+			require.NoError(t, cmd.Execute())
+			assert.Contains(t, out.String(), tt.want)
+		})
+	}
 }
