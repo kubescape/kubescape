@@ -1,0 +1,189 @@
+// Package webhook implements the `kubescape webhook` commands.
+package webhook
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+
+	"github.com/kubescape/kubescape/v4/cmd/shared"
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/spf13/cobra"
+)
+
+type coverageFlags struct {
+	format              string
+	output              string
+	webhooks            []string
+	cluster             bool
+	namespace           string
+	workload            string
+	webhook             string
+	verdict             string
+	failOnNotMatched    bool
+	failOnIndeterminate bool
+	verbose             bool
+	stdin               io.Reader
+	stdout              io.Writer
+}
+
+var coverageExamples = fmt.Sprintf(`
+  # Analyze local manifests and webhook configurations together
+  %[1]s webhook coverage ./manifests/
+
+  # Analyze local workloads against webhook configurations from a separate file or directory
+  %[1]s webhook coverage ./apps/ --webhooks ./cluster-webhooks/
+
+  # Output JSON or SARIF for CI pipelines
+  %[1]s webhook coverage ./manifests/ --format json --output webhook-coverage.json
+  %[1]s webhook coverage ./manifests/ --format sarif --output webhook-coverage.sarif
+
+  # Analyze workloads and webhooks from the active Kubernetes cluster
+  %[1]s webhook coverage --cluster --namespace prod
+
+  # Gate CI when any workload does not match a webhook
+  %[1]s webhook coverage ./manifests/ --fail-on-not-matched
+`, cautils.ExecName())
+
+// GetWebhookCmd returns the parent `kubescape webhook` command.
+func GetWebhookCmd() *cobra.Command {
+	webhookCmd := &cobra.Command{
+		Use:   "webhook",
+		Short: "Analyze Kubernetes admission webhook configurations",
+		Long:  `Inspect and evaluate Kubernetes ValidatingWebhookConfiguration and MutatingWebhookConfiguration matching against workloads.`,
+	}
+	webhookCmd.AddCommand(newCoverageCmd())
+	return webhookCmd
+}
+
+func newCoverageCmd() *cobra.Command {
+	flags := &coverageFlags{}
+
+	cmd := &cobra.Command{
+		Use:          "coverage [<path>...|-]",
+		Short:        "Analyze admission webhook matching coverage for workloads",
+		Long:         `Evaluate whether Kubernetes workloads satisfy ValidatingWebhookConfiguration and MutatingWebhookConfiguration matching criteria (rules, namespaceSelector, objectSelector, matchPolicy) offline from local manifests or against a live cluster.`,
+		Example:      coverageExamples,
+		SilenceUsage: true,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if flags.cluster && len(args) > 0 {
+				return errors.New("cannot combine --cluster with local manifest paths")
+			}
+			if !flags.cluster && len(args) == 0 {
+				return errors.New("provide one or more manifest paths (or '-' for stdin), or pass --cluster")
+			}
+			for _, a := range args {
+				if strings.TrimSpace(a) == "" {
+					return errors.New("input path cannot be empty")
+				}
+			}
+			if len(args) > 1 && slices.Contains(args, "-") {
+				return errors.New("stdin '-' cannot be combined with other input paths")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if flags.stdin == nil {
+				flags.stdin = cmd.InOrStdin()
+			}
+			if flags.stdout == nil {
+				flags.stdout = cmd.OutOrStdout()
+			}
+			return runCoverage(cmd.Context(), flags, args)
+		},
+	}
+
+	cmd.Flags().StringVarP(&flags.format, "format", "f", "pretty-printer", fmt.Sprintf("Output format: %s", strings.Join(webhookFormats, ", ")))
+	cmd.Flags().StringVarP(&flags.output, "output", "o", "", "Write output to a file path")
+	cmd.Flags().StringSliceVarP(&flags.webhooks, "webhooks", "w", nil, "Additional YAML/JSON files or directories containing webhook configurations and Namespace manifests")
+	cmd.Flags().BoolVar(&flags.cluster, "cluster", false, "Collect webhook configurations, namespaces, and workloads from the active Kubernetes cluster")
+	cmd.Flags().StringVarP(&flags.namespace, "namespace", "n", "", "Filter workloads to a specific namespace")
+	cmd.Flags().StringVar(&flags.workload, "workload", "", "Filter workloads by name or kind/name (e.g. Deployment/web)")
+	cmd.Flags().StringVar(&flags.webhook, "webhook", "", "Filter results by configuration name, webhook name, or config/webhook")
+	cmd.Flags().StringVar(&flags.verdict, "verdict", "", fmt.Sprintf("Filter results by verdict: %s", strings.Join(validVerdicts, ", ")))
+	cmd.Flags().BoolVar(&flags.failOnNotMatched, "fail-on-not-matched", false, "Exit non-zero if any result has verdict not_matched")
+	cmd.Flags().BoolVar(&flags.failOnIndeterminate, "fail-on-indeterminate", false, "Exit non-zero if any result has verdict indeterminate")
+	cmd.Flags().BoolVarP(&flags.verbose, "verbose", "v", false, "Include reasons for matched results and skipped resource kinds")
+
+	_ = cmd.RegisterFlagCompletionFunc("format", func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return completePrefix(webhookFormats, toComplete), cobra.ShellCompDirectiveNoFileComp
+	})
+	_ = cmd.RegisterFlagCompletionFunc("verdict", func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return completePrefix(validVerdicts, toComplete), cobra.ShellCompDirectiveNoFileComp
+	})
+
+	return cmd
+}
+
+func completePrefix(options []string, prefix string) []string {
+	lower := strings.ToLower(prefix)
+	var out []string
+	for _, opt := range options {
+		if strings.HasPrefix(strings.ToLower(opt), lower) {
+			out = append(out, opt)
+		}
+	}
+	return out
+}
+
+func runCoverage(ctx context.Context, flags *coverageFlags, args []string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	formatLower := strings.ToLower(strings.TrimSpace(flags.format))
+	if !slices.Contains(webhookFormats, formatLower) {
+		return fmt.Errorf("unsupported format %q; supported: %s", flags.format, strings.Join(webhookFormats, ", "))
+	}
+	if flags.output != "" {
+		trimmed := strings.TrimSpace(flags.output)
+		if trimmed == "" {
+			return errors.New("--output requires a file path")
+		}
+		flags.output = trimmed
+	}
+	if flags.cluster && len(flags.webhooks) > 0 {
+		return errors.New("cannot combine --cluster with --webhooks")
+	}
+
+	var (
+		report     *analysisReport
+		inputFiles []string
+		err        error
+	)
+	if flags.cluster {
+		report, err = clusterAnalyzeFn(ctx, strings.TrimSpace(flags.namespace))
+	} else {
+		report, inputFiles, err = analyzeLocalInputs(flags.stdin, args, flags.webhooks)
+	}
+	if err != nil {
+		return err
+	}
+
+	filtered, err := filterAnalysis(report.Analysis, filterOptions{
+		namespace: flags.namespace,
+		workload:  flags.workload,
+		webhook:   flags.webhook,
+		verdict:   flags.verdict,
+	})
+	if err != nil {
+		return err
+	}
+	report.Analysis = filtered
+
+	if err := writeWebhookOutput(report, formatLower, flags.output, flags.verbose, inputFiles, flags.stdout); err != nil {
+		return err
+	}
+
+	_, notMatched, indeterminate := countVerdicts(filtered)
+	if flags.failOnNotMatched && notMatched > 0 {
+		return &shared.ExitError{Code: 1, Err: fmt.Errorf("webhook coverage check failed: %d not_matched result(s)", notMatched)}
+	}
+	if flags.failOnIndeterminate && indeterminate > 0 {
+		return &shared.ExitError{Code: 1, Err: fmt.Errorf("webhook coverage check failed: %d indeterminate result(s)", indeterminate)}
+	}
+	return nil
+}
