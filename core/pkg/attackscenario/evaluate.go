@@ -300,7 +300,7 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 	}
 	names := sortedKeys(def.Bind)
 	domains := make(map[string]Domain, len(names))
-	var empty, incompleteIssue bindingIssue
+	var empty, incompleteIssue, blockingIncomplete bindingIssue
 	for _, name := range names {
 		binding := def.Bind[name]
 		domain := Domain{Values: binding.Values, Complete: true}
@@ -312,8 +312,15 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 			}
 		}
 		if !domain.Complete {
+			current := bindingIssue{
+				Name: name, Source: binding.From,
+				Reason: fallback(domain.Reason, "binding_domain_incomplete"), Incomplete: true,
+			}
 			if !incompleteIssue.Incomplete {
-				incompleteIssue = bindingIssue{
+				incompleteIssue = current
+			}
+			if len(domain.Values) == 0 && !blockingIncomplete.Incomplete {
+				blockingIncomplete = bindingIssue{
 					Name: name, Source: binding.From,
 					Reason: fallback(domain.Reason, "binding_domain_incomplete"), Incomplete: true,
 				}
@@ -328,8 +335,8 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 	if empty.Name != "" {
 		return nil, false, empty
 	}
-	if incompleteIssue.Incomplete && len(domains[incompleteIssue.Name].Values) == 0 {
-		return nil, truncated, incompleteIssue
+	if blockingIncomplete.Incomplete {
+		return nil, truncated, blockingIncomplete
 	}
 	out = []map[string]any{{}}
 	for _, name := range names {
@@ -363,6 +370,15 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 }
 
 func evalExpression(expr map[string]any, bindings map[string]any, provider Provider) expressionResult {
+	operators := 0
+	for _, name := range []string{"fact", "all", "any"} {
+		if _, present := expr[name]; present {
+			operators++
+		}
+	}
+	if operators != 1 {
+		return invalidExpression()
+	}
 	if name, _ := expr["fact"].(string); name != "" {
 		if strings.HasPrefix(name, "external.") {
 			return unknownExpression(name, "outside_static_snapshot")
@@ -675,7 +691,7 @@ func sortedValues(values []any, limit int) ([]any, bool) {
 		keyed[i] = sortableValue{
 			value: value,
 			key:   fmt.Sprintf("%T:%s", value, digest(value)),
-			tie:   fmt.Sprintf("%#v", value),
+			tie:   typeAwareKey(value),
 		}
 	}
 	sort.Slice(keyed, func(i, j int) bool {
@@ -693,6 +709,34 @@ func sortedValues(values []any, limit int) ([]any, bool) {
 		out[i] = keyed[i].value
 	}
 	return out, truncated
+}
+
+func typeAwareKey(value any) string {
+	switch value := value.(type) {
+	case nil:
+		return "<nil>"
+	case map[string]any:
+		var b strings.Builder
+		b.WriteString("map[string]any{")
+		for _, key := range sortedKeys(value) {
+			b.WriteString(fmt.Sprintf("%q:", key))
+			b.WriteString(typeAwareKey(value[key]))
+			b.WriteByte(';')
+		}
+		b.WriteByte('}')
+		return b.String()
+	case []any:
+		var b strings.Builder
+		b.WriteString("[]any{")
+		for _, item := range value {
+			b.WriteString(typeAwareKey(item))
+			b.WriteByte(';')
+		}
+		b.WriteByte('}')
+		return b.String()
+	default:
+		return fmt.Sprintf("%T:%#v", value, value)
+	}
 }
 
 func digest(v any) string {

@@ -190,6 +190,32 @@ func TestIncompleteDomainProducesOneUnknownWithoutCartesianExpansion(t *testing.
 	}
 }
 
+type namedDomainBinder map[string]Domain
+
+func (b namedDomainBinder) Domain(source string, _ int) Domain { return b[source] }
+
+func TestIncompleteEmptyDomainNamesTheBlockingSource(t *testing.T) {
+	def := Definition{
+		Name: "blocking-domain", Impact: "recon", Ceiling: True,
+		Bind:  map[string]Binding{"a": {From: "partial"}, "z": {From: "empty-incomplete"}},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, tableProvider{"t": True}, namedDomainBinder{
+		"partial":          {Values: []any{"known"}, Complete: false, Reason: "partial_collection"},
+		"empty-incomplete": {Complete: false, Reason: "empty_collection"},
+	}, Options{}, "", "")
+	got := report.Results[0]
+	if got.Reason != "binding_domain_incomplete" || !reflect.DeepEqual(got.Missing, []string{"binding:empty-incomplete"}) {
+		t.Fatalf("blocking domain result = %#v", got)
+	}
+	if binding := got.Bindings["z"].(map[string]any); binding["source"] != "empty-incomplete" {
+		t.Fatalf("blocking binding = %#v", binding)
+	}
+	if got.Steps[0].Details["reason"] != "empty_collection" {
+		t.Fatalf("blocking reason details = %#v", got.Steps[0].Details)
+	}
+}
+
 type panicProvider struct{}
 
 func (panicProvider) Evaluate(string, map[string]any) FactResult {
@@ -274,6 +300,19 @@ func TestEmptyAggregateAndZeroStepDefinitionAreInvalid(t *testing.T) {
 	got := Evaluate([]Definition{{Name: "empty", Impact: "recon", Ceiling: True}}, tableProvider{}, nil, Options{}, "", "")
 	if got.Results[0].Status != StatusInputInvalid || got.Results[0].Verdict != Unknown.String() {
 		t.Fatalf("zero-step definition = %#v", got.Results[0])
+	}
+}
+
+func TestExpressionRequiresExactlyOneOperator(t *testing.T) {
+	for _, expr := range []map[string]any{
+		{},
+		{"fact": "t", "all": []any{map[string]any{"fact": "f"}}},
+		{"all": []any{map[string]any{"fact": "t"}}, "any": []any{map[string]any{"fact": "f"}}},
+	} {
+		got := evalExpression(expr, nil, tableProvider{"t": True, "f": False})
+		if got.Value != Unknown || got.Status != StatusInputInvalid || got.Reason != "expression_invalid" {
+			t.Fatalf("ambiguous expression %#v = %#v", expr, got)
+		}
 	}
 }
 
