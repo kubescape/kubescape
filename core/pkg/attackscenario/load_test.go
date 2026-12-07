@@ -163,7 +163,7 @@ spec:
 	if _, err := compile(document("1.5"), false, "test"); err != nil {
 		t.Fatalf("finite value rejected: %v", err)
 	}
-	for _, value := range []string{".nan", ".inf", "-.inf", "{nested: [.nan]}", "2025-01-02"} {
+	for _, value := range []string{".nan", ".inf", "-.inf", "{nested: [.nan]}", "2025-01-02", "!!binary /w=="} {
 		if _, err := compile(document(value), false, "test"); err == nil || !strings.Contains(err.Error(), "invalid_binding_value") {
 			t.Fatalf("non-JSON binding %s error = %v", value, err)
 		}
@@ -287,7 +287,7 @@ spec:
   steps:
     - id: check
       require:
-        fact: inventory.exists
+        fact: rbac.directlyAllows
 `))
 	f.Add([]byte("&a [*a]"))
 	f.Add([]byte("---\n{}\n---\n{}"))

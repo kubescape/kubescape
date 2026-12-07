@@ -355,10 +355,12 @@ func validateDocument(doc wireDocument) error {
 
 func isFiniteJSONValue(value any) bool {
 	switch typed := value.(type) {
-	case nil, bool, string,
+	case nil, bool,
 		int, int8, int16, int32, int64,
 		uint, uint8, uint16, uint32, uint64:
 		return true
+	case string:
+		return utf8.ValidString(typed)
 	case float32:
 		return !math.IsNaN(float64(typed)) && !math.IsInf(float64(typed), 0)
 	case float64:
