@@ -418,6 +418,18 @@ function Invoke-WebRequest {
 		multiDirEnvVar     = "KS_TEST_MULTI"
 	)
 
+	// Compute a suite-wide deadline before opening or modifying HKCU\Environment
+	// so stalled PowerShell runs are cancelled with enough headroom to restore the
+	// user's original registry values and broadcast WM_SETTINGCHANGE before go test
+	// terminates the package at its timeout.
+	testDeadline, hasDeadline := t.Deadline()
+	suiteDeadline, err := pathUpdateSuiteDeadline(time.Now(), testDeadline, hasDeadline)
+	if err != nil {
+		t.Fatalf("refusing to modify HKCU\\Environment: %v", err)
+	}
+	suiteCtx, suiteCancel := context.WithDeadline(context.Background(), suiteDeadline)
+	defer suiteCancel()
+
 	// Open HKCU\Environment and snapshot every value this test touches so the
 	// user registry is always restored on exit, even on test failure.
 	envKey, _, err := registry.CreateKey(
@@ -428,16 +440,22 @@ function Invoke-WebRequest {
 	if err != nil {
 		t.Fatalf("failed to open HKCU\\Environment: %v", err)
 	}
+	t.Cleanup(func() {
+		_ = envKey.Close()
+	})
 	managedKeys := []string{"Path", unrelatedSZKey, unrelatedExpandKey, legacyRefreshKey}
 	origSnapshots := make(map[string]regStringSnapshot, len(managedKeys))
 	for _, name := range managedKeys {
 		origSnapshots[name] = snapshotUserEnvValue(t, envKey, name)
 	}
-	t.Cleanup(func() {
+	restoreOriginalEnv := func(t *testing.T) {
+		t.Helper()
 		for _, name := range managedKeys {
 			restoreUserEnvValue(t, envKey, name, origSnapshots[name])
 		}
-		_ = envKey.Close()
+	}
+	t.Cleanup(func() {
+		restoreOriginalEnv(t)
 		if err := broadcastUserEnvironmentChange(); err != nil {
 			t.Logf("warning: failed to broadcast restored HKCU\\Environment change: %v", err)
 		}
@@ -453,6 +471,9 @@ function Invoke-WebRequest {
 	}
 
 	for _, shell := range shells {
+		if err := suiteCtx.Err(); err != nil {
+			t.Fatalf("aborting remaining shells before package deadline so HKCU\\Environment can be restored: %v", err)
+		}
 		shell := shell
 		t.Run(shell.name, func(t *testing.T) {
 			shellPath, lookErr := exec.LookPath(shell.exe)
@@ -464,16 +485,16 @@ function Invoke-WebRequest {
 			}
 
 			type pathCase struct {
-				name            string
-				homeLeaf        string
-				startAbsent     bool
-				startPath       string
-				startKind       uint32
-				presetRefresh   bool
-				extraEnv        func(tempDir, installDir string) map[string]string
-				wantPath        func(installDir string) string
-				wantKind        uint32
-				runs            int
+				name          string
+				homeLeaf      string
+				startAbsent   bool
+				startPath     string
+				startKind     uint32
+				presetRefresh bool
+				extraEnv      func(tempDir, installDir string) map[string]string
+				wantPath      func(installDir string) string
+				wantKind      uint32
+				runs          int
 			}
 
 			cases := []pathCase{
@@ -572,8 +593,15 @@ function Invoke-WebRequest {
 			}
 
 			for _, tc := range cases {
+				if err := suiteCtx.Err(); err != nil {
+					t.Fatalf("aborting remaining PATH cases before package deadline so HKCU\\Environment can be restored: %v", err)
+				}
 				tc := tc
 				t.Run(tc.name, func(t *testing.T) {
+					if err := suiteCtx.Err(); err != nil {
+						t.Fatalf("aborting before modifying HKCU\\Environment so package cleanup can run: %v", err)
+					}
+
 					tempDir := t.TempDir()
 					homeDir := filepath.Join(tempDir, tc.homeLeaf)
 					installDir := filepath.Join(homeDir, ".kubescape")
@@ -588,6 +616,13 @@ function Invoke-WebRequest {
 					if err := os.WriteFile(testScript, []byte(script), 0600); err != nil {
 						t.Fatal(err)
 					}
+
+					// Restore the user's original HKCU\Environment snapshot as soon as
+					// this subtest finishes (including on failure or deadline abort) so
+					// fixture values do not linger across cases.
+					t.Cleanup(func() {
+						restoreOriginalEnv(t)
+					})
 
 					// Isolate the user registry fixture for this subtest.
 					if tc.startAbsent {
@@ -622,7 +657,10 @@ function Invoke-WebRequest {
 					wantPath := tc.wantPath(installDir)
 
 					for run := 1; run <= tc.runs; run++ {
-						ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+						if err := suiteCtx.Err(); err != nil {
+							t.Fatalf("run %d aborted before package deadline so HKCU\\Environment can be restored: %v", run, err)
+						}
+						ctx, cancel := context.WithTimeout(suiteCtx, pathUpdatePerRunTimeout)
 						cmd := exec.CommandContext(
 							ctx,
 							shellPath,
@@ -633,7 +671,7 @@ function Invoke-WebRequest {
 							"-v", "v-test",
 							"-y",
 						)
-						cmd.WaitDelay = 10 * time.Second
+						cmd.WaitDelay = pathUpdateCmdWaitDelay
 
 						env := setWindowsEnvValue(os.Environ(), "USERPROFILE", homeDir)
 						if tc.extraEnv != nil {
@@ -645,9 +683,13 @@ function Invoke-WebRequest {
 
 						output, runErr := cmd.CombinedOutput()
 						ctxErr := ctx.Err()
+						suiteErr := suiteCtx.Err()
 						cancel()
+						if suiteErr != nil {
+							t.Fatalf("run %d aborted before package deadline so HKCU\\Environment can be restored: %v\n%s", run, suiteErr, output)
+						}
 						if errors.Is(ctxErr, context.DeadlineExceeded) {
-							t.Fatalf("run %d timed out: %v\n%s", run, ctxErr, output)
+							t.Fatalf("run %d timed out after %s: %v\n%s", run, pathUpdatePerRunTimeout, ctxErr, output)
 						}
 						if runErr != nil {
 							t.Fatalf("run %d failed: %v\n%s", run, runErr, output)
