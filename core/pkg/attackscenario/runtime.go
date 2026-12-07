@@ -256,7 +256,7 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 		if !r.providerReady("rbac.directlyAllows") {
 			return r.incomplete("rbac.directlyAllows")
 		}
-		return completeDomain(r.rbacSubjects())
+		return completeDomain(r.rbacSubjects(), limit)
 	case "rbac.serviceAccounts":
 		if state := r.require("rbac.serviceAccounts", serviceAccountRequirement); state.Status != ProviderReady {
 			return Domain{Complete: false, Reason: state.Reason}
@@ -265,12 +265,12 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 		for _, serviceAccount := range r.inputs.ServiceAccounts {
 			values = append(values, subjectValue("ServiceAccount", serviceAccount.Namespace, serviceAccount.Name))
 		}
-		return completeDomain(values)
+		return completeDomain(values, limit)
 	case "crd.namespacedKinds":
 		if !r.providerReady("crd.schemaField") {
 			return r.incomplete("crd.schemaField")
 		}
-		return completeDomain(r.namespacedCRDs())
+		return completeDomain(r.namespacedCRDs(), limit)
 	case "network.podPairs":
 		if !r.providerReady("network.reaches") {
 			return r.incomplete("network.reaches")
@@ -296,7 +296,7 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 				break
 			}
 		}
-		domain := completeDomain(values)
+		domain := completeDomain(values, 0)
 		domain.Truncated = truncated
 		domain.Total = total
 		domain.SelectionStrategy = "stable-round-robin"
@@ -313,7 +313,7 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 			}
 			return r.incomplete("exposure.service")
 		}
-		domain := completeDomain(r.failedServiceControls())
+		domain := completeDomain(r.failedServiceControls(), limit)
 		if reason := r.postureIncompleteReason(); reason != "" {
 			domain.Complete = false
 			domain.Reason = reason
@@ -356,7 +356,7 @@ func (r *KubescapeRuntime) podDeclaredPortFlows(limit int) Domain {
 				continue
 			}
 			if limit > 0 && len(values) >= limit {
-				domain := completeDomain(values)
+				domain := completeDomain(values, 0)
 				domain.Truncated, domain.Total, domain.SelectionStrategy = true, total, "stable-round-robin"
 				return domain
 			}
@@ -366,7 +366,7 @@ func (r *KubescapeRuntime) podDeclaredPortFlows(limit int) Domain {
 			})
 		}
 	}
-	domain := completeDomain(values)
+	domain := completeDomain(values, 0)
 	domain.Total, domain.SelectionStrategy = total, "all"
 	return domain
 }
@@ -426,7 +426,7 @@ func (r *KubescapeRuntime) incomplete(name string) Domain {
 	return Domain{Complete: false, Reason: r.readiness[name].Reason}
 }
 
-func completeDomain(values []any) Domain {
+func completeDomain(values []any, limit int) Domain {
 	byDigest := map[string]any{}
 	for _, value := range values {
 		byDigest[digest(value)] = value
@@ -440,7 +440,12 @@ func completeDomain(values []any) Domain {
 	for _, key := range keys {
 		out = append(out, byDigest[key])
 	}
-	return Domain{Values: out, Complete: true, Total: len(out), SelectionStrategy: "all"}
+	total := len(out)
+	truncated := limit > 0 && total > limit
+	if truncated {
+		out = out[:limit]
+	}
+	return Domain{Values: out, Complete: true, Truncated: truncated, Total: total, SelectionStrategy: "all"}
 }
 
 func (r *KubescapeRuntime) rbacSubjects() []any {

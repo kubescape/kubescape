@@ -376,6 +376,15 @@ func TestServiceAccountDomainRequiresInventory(t *testing.T) {
 	if domain := runtime.Domain("rbac.serviceAccounts", 10); !domain.Complete || len(domain.Values) != 0 {
 		t.Fatalf("empty collected inventory domain = %+v", domain)
 	}
+
+	first := testResource(map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "a"}})
+	second := testResource(map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "b"}})
+	session = testSession(first, second)
+	markListed(session, serviceAccountRequirement)
+	domain := newFullRuntime(session).Domain("rbac.serviceAccounts", 1)
+	if len(domain.Values) != 1 || domain.Total != 2 || !domain.Truncated || !domain.Complete {
+		t.Fatalf("limited ServiceAccount domain = %+v", domain)
+	}
 }
 
 func TestDeclaredPortFlowLimitIgnoresSelfFlow(t *testing.T) {
