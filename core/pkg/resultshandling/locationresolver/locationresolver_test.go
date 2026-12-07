@@ -1,12 +1,14 @@
 package locationresolver
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -463,9 +465,18 @@ func TestResolveLocationInAJSONStream(t *testing.T) {
 		"line separators in strings":  separators("a", "a-image") + "\n" + separators("b", "b-image") + "\n",
 		"line separators, pretty":     strings.ReplaceAll(separators("a", "a-image")+"\n"+separators("b", "b-image")+"\n", ",", ",\n  "),
 	}
+	// The scanner also reads a UTF-16 file with a byte order mark, as PowerShell
+	// writes it, so each stream is checked in UTF-16 too.
+	files := map[string]string{}
 	for name, content := range tests {
+		files[name] = content
+		files[name+", UTF-16LE"] = encodeUTF16(content, binary.LittleEndian, "\xff\xfe")
+		files[name+", UTF-16BE"] = encodeUTF16(content, binary.BigEndian, "\xfe\xff")
+	}
+	for name, file := range files {
+		content := tests[strings.TrimSuffix(strings.TrimSuffix(name, ", UTF-16LE"), ", UTF-16BE")]
 		t.Run(name, func(t *testing.T) {
-			resolver := newWorkloadResolverFor(t, content)
+			resolver := newWorkloadResolverFor(t, file)
 			lines := strings.Split(strings.ReplaceAll(strings.TrimPrefix(content, "\xef\xbb\xbf"), "\r\n", "\n"), "\n")
 			for workload, image := range []string{"a-image", "b-image"} {
 				location, err := resolver.ResolveLocation("spec.containers[0].image", workload)
@@ -587,4 +598,14 @@ func TestResolveLocationInANewlineHeavyJSONStream(t *testing.T) {
 		assert.True(t, strings.HasPrefix(string(line[location.Column-1:]), `"`+want.image+`"`),
 			"workload %d resolves to line %d column %d", workload, location.Line, location.Column)
 	}
+}
+
+// encodeUTF16 writes text as UTF-16 with the given byte order mark. A UTF-8
+// byte order mark in text is dropped: the UTF-16 one takes its place.
+func encodeUTF16(text string, order binary.AppendByteOrder, bom string) string {
+	out := []byte(bom)
+	for _, unit := range utf16.Encode([]rune(strings.TrimPrefix(text, "\xef\xbb\xbf"))) {
+		out = order.AppendUint16(out, unit)
+	}
+	return string(out)
 }
