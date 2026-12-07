@@ -164,6 +164,166 @@ module "app" {
 	}
 }
 
+func TestTerraformModuleCallOutsideTheScanInputIsReported(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"envs/prod/main.tf": `
+module "app" {
+  for_each   = { api = true, web = false }
+  source     = "../../modules/app"
+  name       = each.key
+  privileged = each.value
+}
+`,
+		"modules/app/main.tf": moduleAppTerraform,
+	})
+
+	for _, input := range []string{
+		filepath.Join(dir, "envs", "prod"),
+		filepath.Join(dir, "envs", "prod", "main.tf"),
+		filepath.Join(dir, "envs"),
+	} {
+		workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), input, nil)
+		require.NoError(t, err, input)
+		assert.Empty(t, privilegedByDeployment(t, workloads), input)
+		require.Len(t, skips, 1, "%s: the module the scan can't reach must be reported once, not left out silently", input)
+		assert.Equal(t, filepath.Join(dir, "modules", "app"), skips[0].Path, input)
+		assert.Equal(t, terraformModuleOutsideInputReason, skips[0].Reason, input)
+	}
+}
+
+func TestTerraformExcludedModuleCallIsNotReported(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf": `
+module "app" {
+  source     = "./modules/app"
+  privileged = true
+}
+`,
+		"modules/app/main.tf": moduleAppTerraform,
+	})
+	filter, err := NewPathFilter(dir, []string{"modules/"})
+	require.NoError(t, err)
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, filter)
+	require.NoError(t, err)
+	assert.Empty(t, privilegedByDeployment(t, workloads))
+	assert.Empty(t, skips, "a module the user excluded is left out on purpose")
+}
+
+func TestTerraformExcludedModuleCallUnderAGlobInputIsNotReported(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"infra/prod/main.tf": `
+module "app" {
+  source     = "../modules/app"
+  privileged = true
+}
+`,
+		"infra/modules/app/main.tf": moduleAppTerraform,
+	})
+	filter, err := NewPathFilter(filepath.Join(dir, "infra"), []string{"modules/"})
+	require.NoError(t, err)
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), filepath.Join(dir, "infra", "*"), filter)
+	require.NoError(t, err)
+	assert.Empty(t, privilegedByDeployment(t, workloads))
+	assert.Empty(t, skips, "the module is under the folder the glob walks, and the user excluded it")
+}
+
+func TestTerraformExcludedSymlinkedModuleCallIsNotReported(t *testing.T) {
+	outside := writeTerraformTree(t, map[string]string{
+		"app/main.tf": moduleAppTerraform,
+	})
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf": `
+module "app" {
+  source     = "./modules/app"
+  privileged = true
+}
+`,
+	})
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "modules"), 0o750))
+	if err := os.Symlink(filepath.Join(outside, "app"), filepath.Join(dir, "modules", "app")); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	filter, err := NewPathFilter(dir, []string{"modules/"})
+	require.NoError(t, err)
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, filter)
+	require.NoError(t, err)
+	assert.Empty(t, privilegedByDeployment(t, workloads))
+	assert.Empty(t, skips, "the user excluded modules/, even though app links outside the input")
+}
+
+func TestTerraformModuleCallOutsideTheInputIsReportedOnceAcrossAliases(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"envs/prod/main.tf": `
+module "app" {
+  source     = "../../shared/app"
+  privileged = true
+}
+
+module "alias" {
+  source     = "../../shared/alias"
+  privileged = true
+}
+`,
+		"shared/app/main.tf": moduleAppTerraform,
+	})
+	if err := os.Symlink(filepath.Join(dir, "shared", "app"), filepath.Join(dir, "shared", "alias")); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), filepath.Join(dir, "envs", "prod"), nil)
+	require.NoError(t, err)
+	assert.Empty(t, privilegedByDeployment(t, workloads))
+	require.Len(t, skips, 1, "one folder reached through two paths is one skipped module")
+	assert.Equal(t, filepath.Join(dir, "shared", "app"), skips[0].Path, "the path of the first call is reported")
+}
+
+func TestTerraformModuleCallOutsideTheInputIsReportedOnceAcrossCase(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"envs/prod/main.tf": `
+module "app" {
+  source     = "../../shared/app"
+  privileged = true
+}
+
+module "upper" {
+  source     = "../../SHARED/APP"
+  privileged = true
+}
+`,
+		"shared/app/main.tf": moduleAppTerraform,
+	})
+	if _, err := os.Stat(filepath.Join(dir, "SHARED", "APP")); err != nil {
+		t.Skip("file system is case-sensitive, so SHARED/APP is not shared/app")
+	}
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), filepath.Join(dir, "envs", "prod"), nil)
+	require.NoError(t, err)
+	assert.Empty(t, privilegedByDeployment(t, workloads))
+	require.Len(t, skips, 1, "one folder named in two cases is one skipped module")
+	assert.Equal(t, filepath.Join(dir, "shared", "app"), skips[0].Path, "the path of the first call is reported")
+}
+
+func TestTerraformModuleCallOutsideTheWorkspaceIsNotReported(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"workspace/envs/prod/main.tf": `
+module "app" {
+  source     = "../../../shared/app"
+  privileged = true
+}
+`,
+		"shared/app/main.tf": moduleAppTerraform,
+	})
+	workspace := filepath.Join(dir, "workspace")
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), filepath.Join(workspace, "envs", "prod"), nil, workspace)
+	require.NoError(t, err)
+	assert.Empty(t, privilegedByDeployment(t, workloads))
+	assert.Empty(t, skips, "a folder outside the workspace root is neither read nor named in the report")
+}
+
 func TestTerraformModuleCallValuesFromRootVariablesAndLocals(t *testing.T) {
 	dir := writeTerraformTree(t, map[string]string{
 		"main.tf": `

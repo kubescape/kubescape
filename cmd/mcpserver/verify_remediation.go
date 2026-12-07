@@ -136,13 +136,26 @@ func verifyControlIDs(items []verifyItem) []string {
 	return remediationverify.ControlIDs(items)
 }
 
+// verifyRemediationOutcome classifies every item against the fresh scan's
+// report and returns both the typed response and its indented JSON bytes.
+// A report that cannot be parsed is returned as an error; it is never turned
+// into verdicts.
+func verifyRemediationOutcome(outcome *iacScanOutcome, items []verifyItem) (verifyResponse, []byte, error) {
+	resp, err := remediationverify.ClassifyReportJSON(outcome.ReportJSON, outcome.Degraded, items)
+	if err != nil {
+		return verifyResponse{}, nil, err
+	}
+	resBytes, err := json.MarshalIndent(resp, "", "  ")
+	if err != nil {
+		return verifyResponse{}, nil, err
+	}
+	return resp, resBytes, nil
+}
+
 // verifyRemediationReport classifies every item against the fresh scan's
 // report. A report that cannot be parsed is returned as an error; it is never
 // turned into verdicts.
 func verifyRemediationReport(outcome *iacScanOutcome, items []verifyItem) ([]byte, error) {
-	resp, err := remediationverify.ClassifyReportJSON(outcome.ReportJSON, outcome.Degraded, items)
-	if err != nil {
-		return nil, err
-	}
-	return json.MarshalIndent(resp, "", "  ")
+	_, resBytes, err := verifyRemediationOutcome(outcome, items)
+	return resBytes, err
 }

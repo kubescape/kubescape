@@ -1069,7 +1069,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 			// concrete fixes (if any) are still applied via rfi.YamlExpressions,
 			// but the control is not counted as fully fixed because rules under
 			// it remain unaddressed.
-			reason := "no auto-fix available for this control"
+			reason := noAutoFixReason
 			if len(skipped) > 0 {
 				reason = skipped[0]
 			}
@@ -1163,7 +1163,11 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 				rfi.fixedControls = append(rfi.fixedControls, withoutReason(pu.entry))
 				continue
 			}
-			h.unfixedControls = append(h.unfixedControls, pu.entry)
+			entry := pu.entry
+			if !strings.HasPrefix(entry.Reason, partialReasonPrefix) && controlIsPartlyCoveredByPlannedPaths(h.failingRules(pu.ac), plannedPaths) {
+				entry.Reason = partlyCoveredReason(entry.Reason)
+			}
+			h.unfixedControls = append(h.unfixedControls, entry)
 		}
 
 		// Recorded for every resource, not only those that end up in
@@ -2310,6 +2314,29 @@ func controlIsCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociatedContr
 	return sawActionablePath
 }
 
+// controlIsPartlyCoveredByPlannedPaths reports whether some planned edit covers
+// at least one actionable path entry on the control's failed rules, with the
+// same value check as controlIsCoveredByPlannedPaths.
+func controlIsPartlyCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociatedControl, plannedPaths []plannedFix) bool {
+	for _, rule := range ac.ResourceAssociatedRules {
+		if !rule.GetStatus(nil).IsFailed() {
+			continue
+		}
+		for _, p := range rule.Paths {
+			loc, raw := actionableLocation(p)
+			if loc == "" {
+				continue
+			}
+			for _, planned := range plannedPaths {
+				if plannedFixCoversPath(planned, loc, raw) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // plannedFixCoversPath reports whether a planned edit satisfies the failed
 // location loc (raw is the same entry before its "=<expected>" suffix was
 // stripped): the edit is at loc or above it, and an edit at loc itself writes
@@ -2383,7 +2410,7 @@ func (rfi *ResourceFixInfo) addYamlExpressionsFromResourceAssociatedControl(docu
 		// A failed rule with no FixPath at all is a check we don't know how to
 		// remediate automatically — still surface it as needing manual work.
 		if !ruleHadFixPath {
-			skippedReasons = append(skippedReasons, "no auto-fix available for this control")
+			skippedReasons = append(skippedReasons, noAutoFixReason)
 		}
 	}
 	return added, skippedReasons
@@ -2796,6 +2823,21 @@ func (h *FixHandler) DeclineResources(declined []ResourceFixInfo) {
 // partialReasonPrefix marks the reason of a control that some, but not all, of
 // whose failed paths produced an expression.
 const partialReasonPrefix = "partial: "
+
+// noAutoFixReason is the reason of a control none of whose failed paths
+// produced an expression of its own.
+const noAutoFixReason = "no auto-fix available for this control"
+
+// partlyCoveredReason is the reason of a control that is not fully covered,
+// but some of whose failed paths another control's planned edit covers: that
+// edit is applied, so the control is partially remediated.
+func partlyCoveredReason(reason string) string {
+	const covered = "another control's planned edit covers some failed paths; "
+	if reason == noAutoFixReason {
+		return partialReasonPrefix + covered + "no auto-fix available for the rest"
+	}
+	return partialReasonPrefix + covered + reason
+}
 
 // withoutReason copies an unfixed-control entry as the fixed record it would
 // have been, with no reason.

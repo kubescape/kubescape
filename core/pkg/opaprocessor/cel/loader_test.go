@@ -1,9 +1,12 @@
 package cel
 
 import (
+	"encoding/binary"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -761,4 +764,42 @@ func TestParseVAPDocuments_EmptyStreamRejected(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, documents)
 	assert.Contains(t, err.Error(), "empty document")
+}
+
+func encodeCELUTF16WithBOM(text string, order binary.ByteOrder) []byte {
+	units := append([]uint16{0xFEFF}, utf16.Encode([]rune(text))...)
+	out := make([]byte, len(units)*2)
+	for i, u := range units {
+		order.PutUint16(out[i*2:], u)
+	}
+	return out
+}
+
+func TestParseVAPDocuments_BOMAndUTF16MultiDocument(t *testing.T) {
+	multiDoc := "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: policy-one\nspec:\n  validations:\n    - expression: \"true\"\n---\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: policy-two\nspec:\n  validations:\n    - expression: \"false\"\n"
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "utf8 bom", data: append([]byte{0xEF, 0xBB, 0xBF}, []byte(multiDoc)...)},
+		{name: "utf16le bom", data: encodeCELUTF16WithBOM(multiDoc, binary.LittleEndian)},
+		{name: "utf16be bom", data: encodeCELUTF16WithBOM(multiDoc, binary.BigEndian)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			docs, err := ParseVAPDocuments(tc.data)
+			require.NoError(t, err)
+			require.Len(t, docs, 2)
+			assert.Equal(t, "policy-one", docs[0].VAP.PolicyName)
+			assert.Equal(t, "policy-two", docs[1].VAP.PolicyName)
+		})
+	}
+
+	t.Run("invalid utf16 rejected", func(t *testing.T) {
+		_, err := ParseVAPDocuments([]byte{0xFF, 0xFE, 'a'})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, textencoding.ErrInvalidUTF16)
+	})
 }

@@ -78,6 +78,15 @@ func openPredictOutputFile(outputFile string) (*os.File, error) {
 
 // writeOutput dispatches to the appropriate formatter based on format string.
 func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose bool, out ...io.Writer) (retErr error) {
+	var codeQualityIssues []pssCodeQualityIssue
+	if format == "gitlab-codequality" {
+		var err error
+		codeQualityIssues, err = buildGitLabCodeQualityIssues(result)
+		if err != nil {
+			return err
+		}
+	}
+
 	var w io.Writer
 	var f *os.File
 	outputFile = strings.TrimSpace(outputFile)
@@ -121,6 +130,8 @@ func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose 
 		err = writeMarkdown(w, result, verbose)
 	case "github-actions":
 		err = writeGitHubActions(w, result)
+	case "gitlab-codequality":
+		err = encodeGitLabCodeQualityIssues(w, codeQualityIssues)
 	case "pretty-printer":
 		err = writePretty(w, result, verbose)
 	default:
@@ -143,11 +154,24 @@ func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose 
 // --- JSON formatter ---
 
 type jsonOutput struct {
-	Namespace       string         `json:"namespace"`
-	TargetLevel     string         `json:"target_level"`
-	Summary         jsonSummary    `json:"summary"`
-	FailingWorkload []jsonWorkload `json:"failing_workloads"`
-	DecodeWarnings  []string       `json:"decode_warnings,omitempty"`
+	Namespace       string          `json:"namespace"`
+	AllNamespaces   bool            `json:"all_namespaces,omitempty"`
+	TargetLevel     string          `json:"target_level"`
+	Summary         jsonSummary     `json:"summary"`
+	Namespaces      []jsonNamespace `json:"namespaces,omitempty"`
+	FailingWorkload []jsonWorkload  `json:"failing_workloads"`
+	DecodeWarnings  []string        `json:"decode_warnings,omitempty"`
+}
+
+type jsonNamespace struct {
+	Namespace        string `json:"namespace"`
+	EnforceLevel     string `json:"enforce_level,omitempty"`
+	CurrentEffective string `json:"current_effective_level,omitempty"`
+	ReadyForTarget   bool   `json:"ready_for_target_level"`
+	TotalWorkloads   int    `json:"total_workloads"`
+	Passing          int    `json:"passing"`
+	Failing          int    `json:"failing"`
+	Unevaluated      int    `json:"unevaluated,omitempty"`
 }
 
 type jsonSummary struct {
@@ -177,8 +201,9 @@ type jsonViolation struct {
 // writeJSON formats the prediction results as JSON.
 func writeJSON(w io.Writer, result pss.NamespaceResult) error {
 	out := jsonOutput{
-		Namespace:   result.Namespace,
-		TargetLevel: result.TargetLevel.String(),
+		Namespace:     result.Namespace,
+		AllNamespaces: result.AllNamespaces,
+		TargetLevel:   result.TargetLevel.String(),
 		Summary: jsonSummary{
 			TotalWorkloads:   result.TotalWorkloads,
 			Passing:          result.PassingWorkloads,
@@ -193,6 +218,21 @@ func writeJSON(w io.Writer, result pss.NamespaceResult) error {
 		out.Summary.Unevaluated = result.UnevaluatedWorkloads
 		complete := false
 		out.Summary.EffectiveLevelComplete = &complete
+	}
+
+	if showNamespaceBreakdown(result) {
+		for _, ns := range result.Namespaces {
+			out.Namespaces = append(out.Namespaces, jsonNamespace{
+				Namespace:        ns.Namespace,
+				EnforceLevel:     enforceLevelName(ns, ""),
+				CurrentEffective: effectiveLevelName(ns, ""),
+				ReadyForTarget:   ns.ReadyForTarget(),
+				TotalWorkloads:   ns.TotalWorkloads,
+				Passing:          ns.PassingWorkloads,
+				Failing:          ns.FailingWorkloads,
+				Unevaluated:      ns.UnevaluatedWorkloads,
+			})
+		}
 	}
 
 	for _, r := range result.FailingResults() {
@@ -251,6 +291,15 @@ func writeTable(w io.Writer, result pss.NamespaceResult, verbose bool) error {
 		return err
 	}
 
+	if result.AllNamespaces && showNamespaceBreakdown(result) {
+		if _, err := fmt.Fprintln(w); err != nil {
+			return err
+		}
+		if err := writeNamespaceTable(w, result, ""); err != nil {
+			return err
+		}
+	}
+
 	if len(result.DecodeWarnings) > 0 {
 		if _, err := fmt.Fprintf(w, "\nWarnings (%d unevaluated):\n", result.UnevaluatedWorkloads); err != nil {
 			return err
@@ -290,10 +339,7 @@ func escapeMarkdownCell(s string) string {
 // writeMarkdown formats the prediction results as a GitHub-flavored Markdown report.
 func writeMarkdown(w io.Writer, result pss.NamespaceResult, verbose bool) error {
 	ew := &errorWriter{w: w}
-	ns := result.Namespace
-	if ns == "" {
-		ns = "(local files)"
-	}
+	ns := resultScope(result)
 
 	effectiveLevel := result.CurrentEffectiveLevel.String()
 	if result.UnevaluatedWorkloads > 0 {
@@ -312,6 +358,13 @@ func writeMarkdown(w io.Writer, result pss.NamespaceResult, verbose bool) error 
 	ew.printf("| Failing | %d |\n", result.FailingWorkloads)
 	if result.UnevaluatedWorkloads > 0 {
 		ew.printf("| Unevaluated | %d |\n", result.UnevaluatedWorkloads)
+	}
+
+	if showNamespaceBreakdown(result) {
+		ew.println("")
+		ew.println("## Namespace Readiness")
+		ew.println("")
+		writeMarkdownNamespaceTable(ew, result)
 	}
 
 	if len(result.DecodeWarnings) > 0 {
@@ -424,10 +477,7 @@ func (ew *errorWriter) println(a ...any) {
 // writePretty formats the prediction results in a human-readable format.
 func writePretty(w io.Writer, result pss.NamespaceResult, verbose bool) error {
 	ew := &errorWriter{w: w}
-	ns := result.Namespace
-	if ns == "" {
-		ns = "(local files)"
-	}
+	ns := resultScope(result)
 
 	ew.printf("\n")
 	ew.printf("PSS Compliance Prediction\n")
@@ -469,6 +519,14 @@ func writePretty(w io.Writer, result pss.NamespaceResult, verbose bool) error {
 		}
 	}
 
+	if showNamespaceBreakdown(result) {
+		ew.printf("Namespace Readiness (%d):\n\n", len(result.Namespaces))
+		if ew.err == nil {
+			ew.err = writeNamespaceTable(w, result, "  ")
+		}
+		ew.println()
+	}
+
 	// Decode warnings
 	if len(result.DecodeWarnings) > 0 {
 		ew.printf("Warnings (%d unevaluated):\n", result.UnevaluatedWorkloads)
@@ -481,7 +539,11 @@ func writePretty(w io.Writer, result pss.NamespaceResult, verbose bool) error {
 	// Summary
 	ew.printf("Summary: %d/%d workloads pass at %s\n",
 		result.PassingWorkloads, result.TotalWorkloads, result.TargetLevel.String())
-	ew.printf("Current effective namespace level: %s\n", result.CurrentEffectiveLevel.String())
+	if result.AllNamespaces {
+		ew.printf("Current effective level across namespaces: %s\n", result.CurrentEffectiveLevel.String())
+	} else {
+		ew.printf("Current effective namespace level: %s\n", result.CurrentEffectiveLevel.String())
+	}
 	ew.println()
 
 	return ew.err
@@ -749,7 +811,10 @@ type junitFailure struct {
 // writeJUnit formats the prediction results as a JUnit XML report.
 func writeJUnit(w io.Writer, result pss.NamespaceResult) error {
 	ns := result.Namespace
-	if ns == "" {
+	switch {
+	case result.AllNamespaces:
+		ns = "all-namespaces"
+	case ns == "":
 		ns = "local"
 	}
 	suiteName := fmt.Sprintf("PSS Compliance: %s @ %s", ns, result.TargetLevel.String())
@@ -839,4 +904,79 @@ func resultDisplayIdentity(result pss.NamespaceResult, workload pss.WorkloadResu
 		return workload.Kind + "/" + workload.Name
 	}
 	return resultWorkloadIdentity(result, workload)
+}
+
+func resultScope(result pss.NamespaceResult) string {
+	switch {
+	case result.AllNamespaces:
+		return "(all namespaces)"
+	case result.Namespace != "":
+		return result.Namespace
+	default:
+		return "(local files)"
+	}
+}
+
+func showNamespaceBreakdown(result pss.NamespaceResult) bool {
+	return len(result.Namespaces) > 0 && (result.AllNamespaces || len(result.Namespaces) > 1)
+}
+
+func namespaceDisplayName(ns pss.NamespaceSummary) string {
+	if ns.Namespace == "" {
+		return "(none)"
+	}
+	return ns.Namespace
+}
+
+func enforceLevelName(ns pss.NamespaceSummary, unset string) string {
+	if ns.EnforceLevel == nil {
+		return unset
+	}
+	return ns.EnforceLevel.String()
+}
+
+func effectiveLevelName(ns pss.NamespaceSummary, unknown string) string {
+	if ns.PassingWorkloads+ns.FailingWorkloads == 0 {
+		return unknown
+	}
+	return ns.EffectiveLevel.String()
+}
+
+func readinessLabel(ns pss.NamespaceSummary) string {
+	switch {
+	case ns.ReadyForTarget():
+		return "READY"
+	case ns.FailingWorkloads > 0:
+		return "NOT READY"
+	default:
+		return "INCOMPLETE"
+	}
+}
+
+func writeNamespaceTable(w io.Writer, result pss.NamespaceResult, indent string) error {
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	if _, err := fmt.Fprintf(tw, "%sNAMESPACE\tENFORCED\tEFFECTIVE\tSTATUS\tPASSING\tFAILING\tUNEVALUATED\n", indent); err != nil {
+		return err
+	}
+	for _, ns := range result.Namespaces {
+		if _, err := fmt.Fprintf(tw, "%s%s\t%s\t%s\t%s\t%d\t%d\t%d\n",
+			indent, namespaceDisplayName(ns), enforceLevelName(ns, "-"), effectiveLevelName(ns, "-"), readinessLabel(ns),
+			ns.PassingWorkloads, ns.FailingWorkloads, ns.UnevaluatedWorkloads); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
+}
+
+func writeMarkdownNamespaceTable(ew *errorWriter, result pss.NamespaceResult) {
+	ew.println("| Namespace | Enforced | Effective Level | Status | Passing | Failing | Unevaluated |")
+	ew.println("|---|---|---|---|---:|---:|---:|")
+	for _, ns := range result.Namespaces {
+		ew.printf("| %s | %s | %s | %s | %d | %d | %d |\n",
+			escapeMarkdownCell(namespaceDisplayName(ns)),
+			escapeMarkdownCell(enforceLevelName(ns, "-")),
+			escapeMarkdownCell(effectiveLevelName(ns, "-")),
+			readinessLabel(ns),
+			ns.PassingWorkloads, ns.FailingWorkloads, ns.UnevaluatedWorkloads)
+	}
 }

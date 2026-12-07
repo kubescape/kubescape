@@ -379,6 +379,35 @@ func TestPrepareResourcesToFix_SelectedControlUsesCoveringFixOfUnselectedControl
 		assert.Empty(t, plannedPaths(rtf))
 		require.Len(t, h.UnfixedControls(), 1)
 		assert.Equal(t, "C-0057", h.UnfixedControls()[0].ControlID)
+		assert.Equal(t, noAutoFixReason, h.UnfixedControls()[0].Reason, "a control no planned edit covers keeps its reason")
+	})
+
+	t.Run("a covering fix for only some failed paths is applied and reported as partial", func(t *testing.T) {
+		const readOnly = "spec.containers[0].securityContext.readOnlyRootFilesystem"
+		partlyCovered := []resourcesresults.Result{{
+			ResourceID:  res.GetID(),
+			RawResource: res,
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				failedControl("C-0057", "Privileged container", resourcesresults.ResourceAssociatedRule{
+					Name:   "rule-two-delete-paths",
+					Status: apis.StatusFailed,
+					Paths:  []armotypes.PosturePaths{{DeletePath: privileged}, {DeletePath: readOnly}},
+				}),
+				securityContextControl(),
+			},
+		}}
+		h := newHandlerForResources(dir, partlyCovered, nil, false)
+		h.controls = newControlSelector([]string{"C-0057"}, nil)
+
+		rtf := h.PrepareResourcesToFix(context.Background())
+
+		assert.Equal(t, []string{privileged}, plannedPaths(rtf))
+		assert.Equal(t, 0, h.FixedControlsCount())
+		require.Len(t, h.UnfixedControls(), 1)
+		unfixed := h.UnfixedControls()[0]
+		assert.Equal(t, "C-0057", unfixed.ControlID)
+		assert.True(t, strings.HasPrefix(unfixed.Reason, partialReasonPrefix), "reason %q must describe partial coverage", unfixed.Reason)
+		assert.Equal(t, "partial: another control's planned edit covers some failed paths; no auto-fix available for the rest", unfixed.Reason)
 	})
 
 	t.Run("a covering fix that writes a value the control did not expect is not applied", func(t *testing.T) {

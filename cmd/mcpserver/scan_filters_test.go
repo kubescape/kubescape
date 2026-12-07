@@ -408,7 +408,10 @@ func TestScanFilterArgs_Exceptions(t *testing.T) {
 	})
 
 	t.Run("resolveExceptionFilters enforces workspace containment and regular file", func(t *testing.T) {
-		workspace := t.TempDir()
+		// Resolve symlinks so the expected path matches the resolved one on
+		// macOS, where the temp dir /var/... is a symlink to /private/var/...
+		workspace, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
 		outsideDir := t.TempDir()
 		validFile := filepath.Join(workspace, "exceptions.json")
 		require.NoError(t, os.WriteFile(validFile, []byte("[]"), 0o600))

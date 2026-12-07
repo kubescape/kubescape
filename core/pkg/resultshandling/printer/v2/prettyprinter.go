@@ -545,11 +545,11 @@ func (pp *PrettyPrinter) printScanCoverage(coverage cautils.ScanCoverage) {
 	}
 
 	if len(coverage.SkippedManifests) > 0 {
-		fmt.Fprintf(pp.writer, "\nThe following manifest files could not be loaded and were not scanned:\n")
+		fmt.Fprintf(pp.writer, "\nThe following paths were not scanned:\n")
 		for _, s := range coverage.SkippedManifests {
 			fmt.Fprintf(pp.writer, "  • %s: %s\n", s.Path, s.Reason)
 		}
-		fmt.Fprintf(pp.writer, "\nControls were evaluated against incomplete input. Fix or exclude these files.\n")
+		fmt.Fprintf(pp.writer, "\nControls were evaluated against incomplete input. See the reason next to each path.\n")
 	}
 
 	if len(coverage.FailedGVRPulls) > 0 || len(coverage.PartialGVRPulls) > 0 {

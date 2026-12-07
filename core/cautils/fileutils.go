@@ -1301,6 +1301,17 @@ func LoadResourcesFromTerraformFilteredWithSkips(ctx context.Context, basePath s
 	return workloads, skips, err
 }
 
+// terraformScanInput returns the absolute folder a Terraform input covers: the
+// folder of a file, or for a glob the folder file discovery walks. Module
+// calls to folders outside it are reported instead of being left out silently.
+func terraformScanInput(basePath string) (string, error) {
+	input, _ := GlobInputRoot(basePath)
+	if isFile(input) {
+		input = filepath.Dir(input)
+	}
+	return filepath.Abs(input)
+}
+
 // LoadResourcesFromTerraformWithLocations behaves like
 // LoadResourcesFromTerraformFilteredWithSkips, and also returns the start of
 // the resource block each workload was converted from, keyed by the
@@ -1332,7 +1343,13 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		for _, err := range discoveryErrs {
 			logger.L().Ctx(ctx).Warning("Skipping path while discovering Terraform directories", helpers.Error(err))
 		}
+		input, err := terraformScanInput(basePath)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 		load := newTerraformModuleLoad(ctx, dirs, dir, workspaceDir, locations)
+		load.input = input
+		load.filter = filter
 		err = load.renderRoot(dir, true)
 		return load.workloads, load.skips, locations, err
 	}
@@ -1345,6 +1362,10 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		return nil, nil, nil, nil
 	}
 
+	input, err := terraformScanInput(basePath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	root := ""
 	if isTerraformDirectory(basePath) {
 		// Absolute, like the directories found, so a relative input such as
@@ -1356,6 +1377,8 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		root = abs
 	}
 	load := newTerraformModuleLoad(ctx, dirs, root, workspaceDir, locations)
+	load.input = input
+	load.filter = filter
 	if err := load.run(dirs); err != nil {
 		if errors.Is(err, pathcontainment.ErrPathEscapesWorkspace) {
 			return nil, load.skips, nil, err
@@ -1767,8 +1790,8 @@ func hasGlobMeta(path string) bool {
 // loader gives them ("<path>:<n>"), to the documents they come from, numbered
 // as gopkg.in/yaml.v3 decodes the file. The two differ once a document yields
 // no workload, such as an empty or comment-only one or one that isn't a
-// Kubernetes object, or yields several, as a List does. A workload that came
-// out of a List maps to -1: it has no document of its own.
+// Kubernetes object, or yields several, as a List or a YAML list does. A
+// workload that came out of either maps to -1: it has no document of its own.
 func WorkloadDocuments(data []byte) ([]int, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var documents []int
@@ -1820,6 +1843,9 @@ func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err 
 	}
 
 	docs, splitErr := splitYAMLDocuments(yamlFile)
+	if objects, streamErr := jsonObjectStream(yamlFile); len(objects) > 1 {
+		docs, splitErr = objects, streamErr
+	}
 
 	var parseErrs []error
 	if splitErr != nil {
@@ -1843,28 +1869,90 @@ func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err 
 		if j == nil {
 			continue
 		}
-		if obj, ok := j.(map[string]any); ok {
+		var objs []map[string]any
+		var reparse func() ([]map[string]any, bool)
+		var isSequence bool
+		switch v := j.(type) {
+		case map[string]any:
+			objs = []map[string]any{v}
+			reparse = func() ([]map[string]any, bool) {
+				obj, ok := reparseAsYAML11(doc)
+				return []map[string]any{obj}, ok
+			}
+		case []any:
+			// A list of manifests is read the way the JSON reader reads an
+			// array, so a JSON array piped to stdin (always stdin.yaml) gives
+			// the same objects as the same bytes in a .json file. Items are
+			// numbered in that order in errors, nested lists included.
+			objs, isSequence = sequenceObjects(v), true
+			reparse = func() ([]map[string]any, bool) { return reparseSequenceAsYAML11(doc) }
+		}
+		var reparsed []map[string]any
+		var reparsedOK, reparsedTried bool
+		for k, obj := range objs {
+			where := fmt.Sprintf("document %d", i+1)
+			if isSequence {
+				where = fmt.Sprintf("document %d, item %d", i+1, k+1)
+			}
 			validationErr := validateManifestAgainstScheme(obj)
 			if validationErr != nil {
 				// yaml.v3 reads YAML 1.2, kubectl reads YAML 1.1, so a bare
 				// yes/no/on/off is a string here and a boolean for the cluster.
 				// Only a document that is already broken gets a second look.
-				if reparsed, ok := reparseAsYAML11(doc); ok && validateManifestAgainstScheme(reparsed) == nil {
-					obj, validationErr = reparsed, nil
+				if !reparsedTried {
+					reparsed, reparsedOK = reparse()
+					reparsedTried = true
+				}
+				if reparsedOK && len(reparsed) == len(objs) && validateManifestAgainstScheme(reparsed[k]) == nil {
+					obj, validationErr = reparsed[k], nil
 				}
 			}
 			if validationErr != nil {
-				parseErrs = append(parseErrs, fmt.Errorf("document %d: %w", i+1, validationErr))
+				parseErrs = append(parseErrs, fmt.Errorf("%s: %w", where, validationErr))
 			}
 			objects, objectErr := manifestObjectToWorkloads(obj)
 			yamlObjs = append(yamlObjs, objects...)
 			if objectErr != nil {
-				parseErrs = append(parseErrs, fmt.Errorf("document %d: %w", i+1, objectErr))
+				parseErrs = append(parseErrs, fmt.Errorf("%s: %w", where, objectErr))
 			}
 		}
 	}
 
 	return yamlObjs, errors.Join(parseErrs...)
+}
+
+// jsonObjectStream returns the JSON values of input that starts with "{" and
+// holds several of them one after another, as `jq '.items[]'` prints them.
+// kubectl reads such input as a JSON stream and applies every object, while
+// yaml.Unmarshal reads only the first one and drops the rest without an error.
+// Like kubectl, once more than one object has been read the input is taken to
+// be a JSON stream, and anything after them that isn't a JSON object is an
+// error rather than a reason to read the input as YAML. Before that it returns
+// nil, and the input is read as YAML as before.
+func jsonObjectStream(input []byte) ([][]byte, error) {
+	input = bytes.TrimSpace(bytes.TrimPrefix(input, []byte("\xef\xbb\xbf")))
+	if len(input) == 0 || input[0] != '{' {
+		return nil, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(input))
+	var values [][]byte
+	for {
+		var value json.RawMessage
+		err := decoder.Decode(&value)
+		if errors.Is(err, io.EOF) {
+			return values, nil
+		}
+		if err == nil && value[0] != '{' {
+			err = errors.New("not a JSON object")
+		}
+		if err != nil {
+			if len(values) > 1 {
+				return values, fmt.Errorf("JSON stream, after object %d: %w", len(values), err)
+			}
+			return nil, nil
+		}
+		values = append(values, value)
+	}
 }
 
 // reparseAsYAML11 reads one document the way kubectl does (sigs.k8s.io/yaml,
@@ -1885,6 +1973,43 @@ func reparseAsYAML11(doc []byte) (map[string]any, bool) {
 		obj[k] = numbersToGoTypes(v)
 	}
 	return obj, true
+}
+
+// sequenceObjects returns the mappings of a YAML sequence in order, going into
+// nested sequences, as convertFastjsonToWorkloads does for a JSON array. Other
+// items, such as strings, are not objects and are left out, and so is a
+// mapping without apiVersion: a list of such mappings is usually other YAML,
+// so it's ignored instead of failing the file. The fix handler's YAML editor
+// (sequenceHoldsManifest) uses the same rule.
+func sequenceObjects(items []any) []map[string]any {
+	var objs []map[string]any
+	for _, item := range items {
+		switch v := item.(type) {
+		case map[string]any:
+			if _, hasAPIVersion := v["apiVersion"]; hasAPIVersion {
+				objs = append(objs, v)
+			}
+		case []any:
+			objs = append(objs, sequenceObjects(v)...)
+		}
+	}
+	return objs
+}
+
+// reparseSequenceAsYAML11 is reparseAsYAML11 for a document that is a
+// sequence. It returns the sequence's mappings in the order sequenceObjects
+// gives them.
+func reparseSequenceAsYAML11(doc []byte) ([]map[string]any, bool) {
+	var items []any
+	err := sigsyaml.Unmarshal(doc, &items, func(d *json.Decoder) *json.Decoder {
+		d.UseNumber()
+		return d
+	})
+	if err != nil || items == nil {
+		return nil, false
+	}
+	numbersToGoTypes(items)
+	return sequenceObjects(items), true
 }
 
 // numbersToGoTypes replaces every json.Number below v with an int, a uint64
@@ -2039,8 +2164,8 @@ func readJsonFile(jsonFile []byte) (workloads []workloadinterface.IMetadata, err
 
 // convertFastjsonToWorkloads recurses so a manifest nested inside arrays is
 // still collected. Anything that is neither object nor array is skipped rather
-// than failing the file, the way readYamlFile skips a document that is not a
-// mapping.
+// than failing the file, the way readYamlFile skips a document that is a
+// scalar.
 func convertFastjsonToWorkloads(v *fastjson.Value, workloads *[]workloadinterface.IMetadata) error {
 	switch v.Type() {
 	case fastjson.TypeObject:

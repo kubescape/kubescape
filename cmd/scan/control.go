@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/meta"
@@ -152,9 +151,6 @@ func runControlScan(ctx context.Context, scanInfo *cautils.ScanInfo, ks meta.IKu
 	}
 	if err := results.HandleResults(ctx, scanInfo); err != nil {
 		return results, err
-	}
-	if !scanInfo.VerboseMode {
-		logger.L().Info("Run with '--verbose'/'-v' flag for detailed resources view\n")
 	}
 	if err := joinGateErrors(
 		enforceComplianceThreshold(results.GetComplianceScore(), scanInfo),

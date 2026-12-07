@@ -1,0 +1,490 @@
+package imagescan
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultGHCRRegistryHost = "ghcr.io"
+	defaultGHCRAPIBaseURL   = "https://api.github.com"
+	defaultGHCRTimeout      = 30 * time.Second
+	defaultGHCRMaxRetries   = 3
+	defaultGHCRRetryBackoff = 500 * time.Millisecond
+	ghcrPerPage             = 100
+)
+
+// GHCRAdaptorConfig configures a GHCRAdaptor instance.
+type GHCRAdaptorConfig struct {
+	APIBaseURL                   string
+	Timeout                      time.Duration
+	MaxRetries                   int
+	RetryBackoff                 time.Duration
+	MaxResponseSize              int64
+	HTTPClient                   *http.Client
+	AllowInsecureHTTPCredentials bool
+}
+
+// GHCRAdaptorOption is a functional option for configuring GHCRAdaptor.
+type GHCRAdaptorOption func(*GHCRAdaptorConfig)
+
+// WithGHCRAPIBaseURL overrides the GitHub REST API base URL (useful for GHES or tests).
+func WithGHCRAPIBaseURL(baseURL string) GHCRAdaptorOption {
+	return func(c *GHCRAdaptorConfig) {
+		c.APIBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	}
+}
+
+// WithGHCRTimeout sets the per-request timeout.
+func WithGHCRTimeout(d time.Duration) GHCRAdaptorOption {
+	return func(c *GHCRAdaptorConfig) {
+		if d > 0 {
+			c.Timeout = d
+		}
+	}
+}
+
+// WithGHCRMaxRetries sets the maximum number of retries on transient 429/5xx responses.
+func WithGHCRMaxRetries(n int) GHCRAdaptorOption {
+	return func(c *GHCRAdaptorConfig) {
+		if n >= 0 {
+			c.MaxRetries = n
+		}
+	}
+}
+
+// WithGHCRRetryBackoff sets the base retry backoff duration.
+func WithGHCRRetryBackoff(d time.Duration) GHCRAdaptorOption {
+	return func(c *GHCRAdaptorConfig) {
+		if d > 0 {
+			c.RetryBackoff = d
+		}
+	}
+}
+
+// WithGHCRMaxResponseSize sets the maximum response body size in bytes.
+func WithGHCRMaxResponseSize(n int64) GHCRAdaptorOption {
+	return func(c *GHCRAdaptorConfig) {
+		if n > 0 {
+			c.MaxResponseSize = n
+		}
+	}
+}
+
+// WithGHCRHTTPClient sets a custom base HTTP client.
+func WithGHCRHTTPClient(client *http.Client) GHCRAdaptorOption {
+	return func(c *GHCRAdaptorConfig) {
+		c.HTTPClient = client
+	}
+}
+
+// WithGHCRInsecureHTTPCredentials allows sending credentials over plain HTTP (for local tests only).
+func WithGHCRInsecureHTTPCredentials() GHCRAdaptorOption {
+	return func(c *GHCRAdaptorConfig) {
+		c.AllowInsecureHTTPCredentials = true
+	}
+}
+
+func defaultGHCRConfig() GHCRAdaptorConfig {
+	return GHCRAdaptorConfig{
+		APIBaseURL:      defaultGHCRAPIBaseURL,
+		Timeout:         defaultGHCRTimeout,
+		MaxRetries:      defaultGHCRMaxRetries,
+		RetryBackoff:    defaultGHCRRetryBackoff,
+		MaxResponseSize: maxRegistryAPIResponseBytes,
+	}
+}
+
+// GHCRPackage represents a container package returned by the GitHub Packages REST API.
+type GHCRPackage struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Visibility string `json:"visibility"`
+	URL        string `json:"url"`
+}
+
+// GHCRPackageVersion represents one version of a GHCR container package.
+type GHCRPackageVersion struct {
+	ID       int64  `json:"id"`
+	Name     string `json:"name"`
+	Metadata struct {
+		PackageType string `json:"package_type"`
+		Container   struct {
+			Tags []string `json:"tags"`
+		} `json:"container"`
+	} `json:"metadata"`
+}
+
+// GHCRAdaptor enumerates container images and tags in GitHub Container Registry (ghcr.io)
+// using the GitHub Packages REST API.
+type GHCRAdaptor struct {
+	config       GHCRAdaptorConfig
+	registryHost string
+	apiBaseURL   string
+	token        string
+	httpClient   *http.Client
+	mu           sync.RWMutex
+}
+
+// NewGHCRAdaptor creates a new GHCR adaptor with optional functional configuration.
+func NewGHCRAdaptor(opts ...GHCRAdaptorOption) *GHCRAdaptor {
+	cfg := defaultGHCRConfig()
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return &GHCRAdaptor{
+		config: cfg,
+	}
+}
+
+// DescribeAdaptor returns a human-readable description of the adaptor.
+func (a *GHCRAdaptor) DescribeAdaptor() string {
+	return "GitHub Container Registry (ghcr.io) Packages API Adaptor"
+}
+
+// Login configures the GHCR registry host, API base URL, and optional bearer token.
+func (a *GHCRAdaptor) Login(ctx context.Context, registry string, credentials RegistryCredentials) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(registry) == "" {
+		registry = defaultGHCRRegistryHost
+	}
+	_, host, err := parseRegistryHostAndScheme(registry)
+	if err != nil {
+		return fmt.Errorf("invalid ghcr registry: %w", err)
+	}
+
+	apiBase := a.config.APIBaseURL
+	if apiBase == "" {
+		apiBase = defaultGHCRAPIBaseURL
+	}
+	parsedAPI, err := url.Parse(apiBase)
+	if err != nil || parsedAPI.Scheme == "" || parsedAPI.Host == "" {
+		return errors.New("invalid ghcr api base url")
+	}
+	if parsedAPI.User != nil {
+		return errors.New("ghcr api base url must not contain userinfo")
+	}
+
+	token := strings.TrimSpace(credentials.Token)
+	if token == "" {
+		token = strings.TrimSpace(credentials.Password)
+	}
+	effectiveCreds := credentials
+	effectiveCreds.Token = token
+	if err := validateRegistryLoginSecurity(parsedAPI.Scheme, host, effectiveCreds, a.config.AllowInsecureHTTPCredentials, "WithGHCRInsecureHTTPCredentials()"); err != nil {
+		if strings.Contains(credentials.Authority, "@") {
+			return fmt.Errorf("credentials authority does not match registry host %q", host)
+		}
+		return err
+	}
+
+	client := registryAPIHTTPClient(a.config.HTTPClient)
+
+	a.mu.Lock()
+	a.registryHost = host
+	a.apiBaseURL = strings.TrimRight(apiBase, "/")
+	a.token = token
+	a.httpClient = client
+	a.mu.Unlock()
+	return nil
+}
+
+// ListOrgPackages lists all container packages in a GitHub organization.
+func (a *GHCRAdaptor) ListOrgPackages(ctx context.Context, org string) ([]GHCRPackage, error) {
+	return a.listPackages(ctx, org, true)
+}
+
+// ListUserPackages lists all container packages owned by a GitHub user.
+func (a *GHCRAdaptor) ListUserPackages(ctx context.Context, user string) ([]GHCRPackage, error) {
+	return a.listPackages(ctx, user, false)
+}
+
+func (a *GHCRAdaptor) listPackages(ctx context.Context, owner string, isOrg bool) ([]GHCRPackage, error) {
+	sess, err := a.sessionSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	return a.listPackagesWithSession(ctx, sess, owner, isOrg)
+}
+
+func (a *GHCRAdaptor) listPackagesWithSession(ctx context.Context, sess ghcrSession, owner string, isOrg bool) ([]GHCRPackage, error) {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return nil, errors.New("ghcr owner cannot be empty")
+	}
+	scope := "users"
+	if isOrg {
+		scope = "orgs"
+	}
+	var all []GHCRPackage
+	for page := 1; ; page++ {
+		path := fmt.Sprintf("/%s/%s/packages?package_type=container&per_page=%d&page=%d",
+			scope, url.PathEscape(owner), ghcrPerPage, page)
+		var batch []GHCRPackage
+		headers, err := a.getJSONWithHeaders(ctx, sess, path, &batch)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if len(batch) < ghcrPerPage || !hasNextPage(headers.Get("Link")) {
+			break
+		}
+		if page*ghcrPerPage >= 10000 {
+			return nil, fmt.Errorf("ghcr package listing exceeded 10000-package pagination limit")
+		}
+	}
+	return all, nil
+}
+
+func hasNextPage(linkHeader string) bool {
+	return strings.Contains(linkHeader, `rel="next"`)
+}
+
+// ListPackageVersions lists all versions for a container package.
+func (a *GHCRAdaptor) ListPackageVersions(ctx context.Context, owner string, isOrg bool, pkgName string) ([]GHCRPackageVersion, error) {
+	owner = strings.TrimSpace(owner)
+	pkgName = strings.TrimSpace(pkgName)
+	if owner == "" || pkgName == "" {
+		return nil, errors.New("ghcr owner and package name are required")
+	}
+	sess, err := a.sessionSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	useAuthUserRoute := false
+	if !isOrg {
+		useAuthUserRoute, err = a.isAuthenticatedUserWithSession(ctx, sess, owner)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return a.listPackageVersionsWithSession(ctx, sess, owner, isOrg, pkgName, useAuthUserRoute)
+}
+
+func (a *GHCRAdaptor) listPackageVersionsWithSession(ctx context.Context, sess ghcrSession, owner string, isOrg bool, pkgName string, useAuthUserRoute bool) ([]GHCRPackageVersion, error) {
+	var all []GHCRPackageVersion
+	for page := 1; ; page++ {
+		var path string
+		if useAuthUserRoute {
+			path = fmt.Sprintf("/user/packages/container/%s/versions?per_page=%d&page=%d",
+				url.PathEscape(pkgName), ghcrPerPage, page)
+		} else {
+			scope := "users"
+			if isOrg {
+				scope = "orgs"
+			}
+			path = fmt.Sprintf("/%s/%s/packages/container/%s/versions?per_page=%d&page=%d",
+				scope, url.PathEscape(owner), url.PathEscape(pkgName), ghcrPerPage, page)
+		}
+		var batch []GHCRPackageVersion
+		if err := a.getJSONWithSession(ctx, sess, path, &batch); err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if len(batch) < ghcrPerPage {
+			break
+		}
+	}
+	return all, nil
+}
+
+func (a *GHCRAdaptor) isAuthenticatedUserWithSession(ctx context.Context, sess ghcrSession, owner string) (bool, error) {
+	if sess.token == "" {
+		return false, nil
+	}
+	var user struct {
+		Login string `json:"login"`
+	}
+	if err := a.getJSONWithSession(ctx, sess, "/user", &user); err != nil {
+		if isGHCRAccessDenied(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return strings.EqualFold(strings.TrimSpace(user.Login), strings.TrimSpace(owner)), nil
+}
+
+// ListImages enumerates all tagged container image references (e.g. ghcr.io/org/pkg:tag)
+// for the given organization or user, skipping untagged versions.
+func (a *GHCRAdaptor) ListImages(ctx context.Context, owner string, isOrg bool) ([]string, error) {
+	sess, err := a.sessionSnapshot()
+	if err != nil {
+		return nil, err
+	}
+
+	owner = strings.ToLower(strings.TrimSpace(owner))
+
+	pkgs, err := a.listPackagesWithSession(ctx, sess, owner, isOrg)
+	if err != nil {
+		return nil, err
+	}
+
+	useAuthUserRoute := false
+	if !isOrg && len(pkgs) > 0 {
+		useAuthUserRoute, err = a.isAuthenticatedUserWithSession(ctx, sess, owner)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	seen := make(map[string]struct{})
+	var images []string
+	for _, pkg := range pkgs {
+		versions, err := a.listPackageVersionsWithSession(ctx, sess, owner, isOrg, pkg.Name, useAuthUserRoute)
+		if err != nil {
+			return nil, err
+		}
+		for _, ver := range versions {
+			for _, tag := range ver.Metadata.Container.Tags {
+				tag = strings.TrimSpace(tag)
+				if tag == "" {
+					continue
+				}
+				ref := fmt.Sprintf("%s/%s/%s:%s", sess.registryHost, owner, pkg.Name, tag)
+				if _, exists := seen[ref]; !exists {
+					seen[ref] = struct{}{}
+					images = append(images, ref)
+				}
+			}
+		}
+	}
+	sort.Strings(images)
+	return images, nil
+}
+
+// Destroy releases any state held by the adaptor.
+func (a *GHCRAdaptor) Destroy() error {
+	a.mu.Lock()
+	a.token = ""
+	a.httpClient = nil
+	a.mu.Unlock()
+	return nil
+}
+
+type ghcrSession struct {
+	registryHost string
+	apiBaseURL   string
+	token        string
+	httpClient   *http.Client
+}
+
+func (a *GHCRAdaptor) sessionSnapshot() (ghcrSession, error) {
+	a.mu.RLock()
+	sess := ghcrSession{
+		registryHost: a.registryHost,
+		apiBaseURL:   a.apiBaseURL,
+		token:        a.token,
+		httpClient:   a.httpClient,
+	}
+	a.mu.RUnlock()
+	if sess.registryHost == "" || sess.httpClient == nil || sess.apiBaseURL == "" {
+		return ghcrSession{}, errors.New("ghcr client not initialized, call Login first")
+	}
+	return sess, nil
+}
+
+func (a *GHCRAdaptor) getJSONWithSession(ctx context.Context, sess ghcrSession, path string, out any) error {
+	_, err := a.getJSONWithHeaders(ctx, sess, path, out)
+	return err
+}
+
+func (a *GHCRAdaptor) getJSONWithHeaders(ctx context.Context, sess ghcrSession, path string, out any) (http.Header, error) {
+	baseURL := sess.apiBaseURL
+	token := sess.token
+	client := sess.httpClient
+
+	reqURL := baseURL + path
+	var lastErr error
+	for attempt := 0; attempt <= a.config.MaxRetries; attempt++ {
+		if attempt > 0 {
+			backoff := a.config.RetryBackoff * time.Duration(1<<(attempt-1))
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+
+		reqCtx, cancel := context.WithTimeout(ctx, a.config.Timeout)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+
+		body, readErr := readRegistryAPIResponse(resp.Body, a.config.MaxResponseSize)
+		_ = resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("ghcr api %s returned status %d", path, resp.StatusCode)
+			if retryAfter := resp.Header.Get("Retry-After"); attempt < a.config.MaxRetries && retryAfter != "" {
+				var wait time.Duration
+				if secs, convErr := strconv.Atoi(retryAfter); convErr == nil && secs > 0 {
+					wait = time.Duration(secs) * time.Second
+				} else if retryAt, timeErr := http.ParseTime(retryAfter); timeErr == nil {
+					wait = time.Until(retryAt)
+				}
+				if wait > 0 {
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(wait):
+					}
+				}
+			}
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, &ghcrStatusError{status: resp.StatusCode, path: path}
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		return resp.Header, json.Unmarshal(body, out)
+	}
+	return nil, lastErr
+}
+
+type ghcrStatusError struct {
+	status int
+	path   string
+}
+
+func (e *ghcrStatusError) Error() string {
+	return fmt.Sprintf("ghcr api %s returned status %d", e.path, e.status)
+}
+
+func isGHCRAccessDenied(err error) bool {
+	var statusErr *ghcrStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	return statusErr.status == http.StatusForbidden ||
+		statusErr.status == http.StatusNotFound
+}

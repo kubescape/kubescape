@@ -930,7 +930,7 @@ func splitTerraformResourceErrors(errs []error) (resources []string, resourceErr
 func terraformUnresolvedResourcesSkip(dir string, resources []string) SkippedManifest {
 	return SkippedManifest{
 		Path:      dir,
-		Reason:    fmt.Sprintf("%d Terraform resource(s) not scanned because they use values that can't be resolved, such as other resources, data sources or variables without a value; see scan logs for details", len(resources)),
+		Reason:    fmt.Sprintf("%d%s", len(resources), terraformUnresolvedResourcesReasonSuffix),
 		Resources: resources,
 	}
 }

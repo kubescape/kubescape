@@ -9,6 +9,7 @@ import (
 	"io"
 	"sync"
 
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -316,6 +317,14 @@ func ParseVAP(data []byte) (*VAP, error) {
 // a `---` separator (for example `# @baseScore 9`), so it is attached to the
 // document that follows instead of being decoded as an empty policy.
 func splitYAMLDocuments(data []byte) ([][]byte, error) {
+	// Decode UTF-8/UTF-16 BOMs before splitting documents on "---" lines; otherwise
+	// UTF-16 multi-document streams silently truncate after the first document.
+	var err error
+	data, err = textencoding.DecodeBOM(data)
+	if err != nil {
+		return nil, fmt.Errorf("decode YAML stream: %w", err)
+	}
+
 	reader := k8syaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(data)))
 	var (
 		documents [][]byte

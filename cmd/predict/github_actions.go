@@ -154,17 +154,17 @@ func appendPredictStepSummary(result pss.NamespaceResult) error {
 
 func buildPredictStepSummary(result pss.NamespaceResult) string {
 	var sb strings.Builder
-	ns := result.Namespace
-	if ns == "" {
-		ns = "(local files)"
-	}
 	fmt.Fprintf(&sb, "## Kubescape PSS Prediction (%s)\n\n", result.TargetLevel.String())
-	fmt.Fprintf(&sb, "- **Namespace:** %s\n", ns)
+	fmt.Fprintf(&sb, "- **Namespace:** %s\n", resultScope(result))
 	fmt.Fprintf(&sb, "- **Passing:** %d / %d\n", result.PassingWorkloads, result.TotalWorkloads)
 	fmt.Fprintf(&sb, "- **Failing:** %d\n", result.FailingWorkloads)
 	if result.UnevaluatedWorkloads > 0 {
 		fmt.Fprintf(&sb, "- **Unevaluated:** %d\n", result.UnevaluatedWorkloads)
 	}
 	sb.WriteString("\n")
+	if showNamespaceBreakdown(result) {
+		writeMarkdownNamespaceTable(&errorWriter{w: &sb}, result)
+		sb.WriteString("\n")
+	}
 	return sb.String()
 }

@@ -46,14 +46,18 @@ rules/<rule-name>/test/<case>/input.yaml  same thing for cases regolibrary wrote
 ## What is changed, and why
 
 Six mechanical edits to the fixtures. All are worth raising in regolibrary so a
-later refresh does not undo them.
+later refresh does not undo them. The original C-0055 AppArmor annotation is
+corrected, and a separate fixture isolates AppArmor.
 
-- **Removed API versions bumped to the served one.** Thirty-seven CronJob fixtures were
+- **Removed API versions bumped to the served one.** Thirty-nine CronJob fixtures were
   on `batch/v1beta1` and one CSIStorageCapacity on `storage.k8s.io/v1beta1`. A
   VAP's `matchConstraints` name concrete versions where regolibrary's rule match
   uses `apiVersions: ["*"]`, so on the old version the fixture reached the Rego
   side and not the CEL side, and the case compared nothing at all. On `batch/v1`
-  and `storage.k8s.io/v1` they compare, and they agree.
+  and `storage.k8s.io/v1` they compare, and they agree. The Agent Sandbox fixtures
+  are on `agents.x-k8s.io/v1beta1` and `extensions.agents.x-k8s.io/v1beta1`, which
+  are those CRDs' current versions and the ones the policies match, so they are left
+  as they are.
 - **One renamed Service.** In
   `ensure-https-loadbalancers-encrypted-with-tls-aws/test/failed_multiple_loadbalancers`
   both fixtures were `Service/api` with no namespace, so they shared a resource
@@ -79,6 +83,13 @@ later refresh does not undo them.
   file. The first keeps the original file and resource name, and the others take a
   suffix, in the file name and in `metadata.name`, that says what the variant adds
   (`-selinux`, `-apparmor`, `-seccomp`, `-container-seccomp`, `-drop-net-raw`).
+- **C-0055 AppArmor fixtures corrected and isolated.** `pod-apparmor.yaml` now
+  puts its originally misplaced annotation under top-level `metadata.annotations`;
+  its RuntimeDefault seccomp profile and existing `passed` case remain intact. A
+  separate `apparmor-only-no-seccomp` case isolates AppArmor and exposes a
+  previously untested Rego/CEL disagreement: Rego fails the Pod for missing
+  seccomp while CEL accepts AppArmor as hardening. The parity test records this
+  disagreement; neither policy is changed here.
 - **One rule directory renamed.** C-0057 lists its rule as
   `rule-privilege-escalation` in `rulesNames`, but regolibrary keeps it under
   `rules/rule-privileged-container`. The harness requires the directory name to

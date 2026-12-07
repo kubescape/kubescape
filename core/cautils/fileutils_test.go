@@ -1935,6 +1935,7 @@ func TestWorkloadDocuments(t *testing.T) {
 		{name: "a comment-only document", content: pod("a") + "---\n# disabled\n---\n" + pod("b"), want: []int{0, 2}},
 		{name: "a document that isn't a Kubernetes object", content: "replicaCount: 1\n---\n" + pod("a"), want: []int{1}},
 		{name: "a List", content: list + "---\n" + pod("a"), want: []int{-1, -1, 1}},
+		{name: "a YAML list", content: strings.TrimPrefix(list, "apiVersion: v1\nkind: List\nitems:\n") + "---\n" + pod("a"), want: []int{-1, -1, 1}},
 		{name: "no workloads", content: "a: 1\n---\nb: 2\n", want: nil},
 	}
 	for _, tt := range tests {

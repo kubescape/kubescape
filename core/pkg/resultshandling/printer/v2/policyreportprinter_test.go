@@ -15,6 +15,7 @@ import (
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
 )
@@ -315,6 +316,9 @@ func TestBuildPolicyReports_ManifestResourceScope(t *testing.T) {
 		{name: "explicit namespace", target: reporthandlingv2.File, apiVersion: "v1", kind: "Pod", namespace: "team-a", wantNamespace: "team-a"},
 		{name: "cluster-scoped kind", target: reporthandlingv2.File, apiVersion: "v1", kind: "Namespace"},
 		{name: "custom kind distinguished by group", target: reporthandlingv2.File, apiVersion: "example.org/v1", kind: "Pod"},
+		{name: "modern HPA", target: reporthandlingv2.File, apiVersion: "autoscaling/v2", kind: "HorizontalPodAutoscaler", wantNamespace: "default"},
+		{name: "kind newer than the kyaml schema", target: reporthandlingv2.File, apiVersion: "resource.k8s.io/v1", kind: "ResourceClaim", wantNamespace: "default"},
+		{name: "cluster-scoped kind newer than the kyaml schema", target: reporthandlingv2.File, apiVersion: "resource.k8s.io/v1", kind: "DeviceClass"},
 		{name: "live cluster", target: reporthandlingv2.Cluster, apiVersion: "v1", kind: "Pod"},
 	}
 	for _, tt := range tests {
@@ -686,4 +690,24 @@ func TestPolicyReport_NilReceiverSafety(t *testing.T) {
 		pp.Score(100)
 		pp.PrintNextSteps()
 	})
+}
+
+// The built-in scope table agrees with well-known kinds of both scopes.
+func TestBuiltinKindScopes(t *testing.T) {
+	scopes := builtinKindScopes()
+	for gk, want := range map[schema.GroupKind]bool{
+		{Kind: "Pod"}:                       true,
+		{Kind: "ConfigMap"}:                 true,
+		{Kind: "Namespace"}:                 false,
+		{Kind: "Node"}:                      false,
+		{Group: "apps", Kind: "Deployment"}: true,
+		{Group: "rbac.authorization.k8s.io", Kind: "Role"}:                         true,
+		{Group: "rbac.authorization.k8s.io", Kind: "ClusterRole"}:                  false,
+		{Group: "storage.k8s.io", Kind: "StorageClass"}:                            false,
+		{Group: "admissionregistration.k8s.io", Kind: "ValidatingAdmissionPolicy"}: false,
+	} {
+		got, found := scopes[gk]
+		assert.True(t, found, "%s missing", gk)
+		assert.Equal(t, want, got, "%s namespaced", gk)
+	}
 }

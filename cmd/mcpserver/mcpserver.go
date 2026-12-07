@@ -959,17 +959,22 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if toolErr != nil {
 			return toolErr, nil
 		}
+		path, toolErr = ksServer.containToWorkspace("path", path)
+		if toolErr != nil {
+			return toolErr, nil
+		}
 		items, toolErr := parseVerifyItems(arguments)
 		if toolErr != nil {
 			return toolErr, nil
 		}
 		if len(items) == 0 {
 			// Nothing to verify, so there is nothing to scan for.
-			resBytes, err := json.MarshalIndent(verifyResponse{Results: []verifyResult{}}, "", "  ")
+			emptyResp := verifyResponse{Results: []verifyResult{}}
+			resBytes, err := json.MarshalIndent(emptyResp, "", "  ")
 			if err != nil {
 				return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to marshal result: %v", err), nil), nil
 			}
-			return mcp.NewToolResultText(string(resBytes)), nil
+			return mcp.NewToolResultStructured(emptyResp, string(resBytes)), nil
 		}
 		controlIDs := verifyControlIDs(items)
 		v, err := ksServer.doScanChan(ctx, verifyScanKey(path, controlIDs), func(scanCtx context.Context) (interface{}, error) {
@@ -980,11 +985,11 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 			msg := fmt.Sprintf("failed to rescan for verification: %v", err)
 			return mcpToolError(code, msg, nil), nil
 		}
-		resBytes, err := verifyRemediationReport(v.(*iacScanOutcome), items)
+		resp, resBytes, err := verifyRemediationOutcome(v.(*iacScanOutcome), items)
 		if err != nil {
 			return mcpToolError(ErrCodeScanFailed, err.Error(), nil), nil
 		}
-		return mcp.NewToolResultText(string(resBytes)), nil
+		return mcp.NewToolResultStructured(resp, string(resBytes)), nil
 	case webhookCoverageToolName:
 		return ksServer.callWebhookCoverage(ctx, arguments)
 	case "run_network_security_scan":
