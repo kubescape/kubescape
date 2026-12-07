@@ -297,3 +297,37 @@ spec:
 	assert.NotContains(t, out.String(), "Namespace Readiness")
 	assert.Contains(t, out.String(), "| Total Workloads | 2 |")
 }
+
+func TestGetPSSCmd_NamespaceFlagHelpMentionsAllNamespaces(t *testing.T) {
+	cmd := getPSSCmd()
+	flag := cmd.Flags().Lookup("namespace")
+	require.NotNil(t, flag)
+	assert.Contains(t, flag.Usage, "--all-namespaces")
+	assert.NotContains(t, flag.Usage, "`", "pflag treats backticks as value placeholders")
+}
+
+func TestWriteOutput_NamespacePartialEvaluation(t *testing.T) {
+	brokenPassing := allNamespacesPod("broken-pass", "mixed-pass", false)
+	brokenPassing.Object["spec"] = "not-a-map"
+
+	brokenFailing := allNamespacesPod("broken-fail", "mixed-fail", false)
+	brokenFailing.Object["spec"] = "not-a-map"
+
+	brokenOnly := allNamespacesPod("broken-only", "none-eval", false)
+	brokenOnly.Object["spec"] = "not-a-map"
+
+	result := pss.Aggregate("", []unstructured.Unstructured{
+		allNamespacesPod("ok", "mixed-pass", false),
+		brokenPassing,
+		allNamespacesPod("bad", "mixed-fail", true),
+		brokenFailing,
+		brokenOnly,
+	}, pss.Restricted)
+	result.AllNamespaces = true
+
+	var md bytes.Buffer
+	require.NoError(t, writeOutput(result, "markdown", "", false, &md))
+	assert.Contains(t, md.String(), "| mixed-fail | - | Privileged | NOT READY | 0 | 1 | 1 |")
+	assert.Contains(t, md.String(), "| mixed-pass | - | Restricted | INCOMPLETE | 1 | 0 | 1 |")
+	assert.Contains(t, md.String(), "| none-eval | - | - | INCOMPLETE | 0 | 0 | 1 |")
+}
