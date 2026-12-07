@@ -1217,8 +1217,8 @@ github.com/kubescape/go-git-url v0.0.33 h1:92N/AZZXPUO0B8ug/cPdqFZOj9vZy46z+ZW8V
 github.com/kubescape/go-git-url v0.0.33/go.mod h1:3ddc1HEflms1vMhD9owt/3FBES070UaYTUarcjx8jDk=
 github.com/kubescape/go-logger v0.0.35 h1:o4zVrmRjP74ytfM0iNHhmJHnmCHjmyChwgP+aUmu2dw=
 github.com/kubescape/go-logger v0.0.35/go.mod h1:tNhDWN8Yn8Tf6h+eIIjT5s//Aqxx2kAJ/HO18souZ18=
-github.com/kubescape/k8s-interface v0.0.221 h1:la69jLhCkEcOokffXGR5WUQU9N7Cv2zmk360V8okFJo=
-github.com/kubescape/k8s-interface v0.0.221/go.mod h1:sOZm48DJn8QO1cWRbuNsPPsk0TxLzm13Ws85EkiH0X0=
+github.com/kubescape/k8s-interface v0.0.235 h1:eJa6YD/7yXgPBsGraEE24rKRt+eGxFm/BVwwnLBpjvw=
+github.com/kubescape/k8s-interface v0.0.235/go.mod h1:iwAylcurS/FD7FgzJhg0tLQtBVY3lysjEYWDmP4st8A=
 github.com/kubescape/opa-utils v0.0.322 h1:YsLRp3SaOtvOMr7DHteysGIvCrNbcm0ea5qe1xxZ2A0=
 github.com/kubescape/opa-utils v0.0.322/go.mod h1:dWNcjmiTwGYlNmclXvDvgH7UlLdpDvmEc9T7ACTqLo0=
 github.com/kubescape/rbac-utils v0.0.22 h1:AxKEU2iK+/yZNleJSh7caWhz4wROnceCCmxT4riQlmY=

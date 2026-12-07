@@ -58,7 +58,7 @@ require (
 	github.com/kubescape/backend v0.0.54
 	github.com/kubescape/go-git-url v0.0.33
 	github.com/kubescape/go-logger v0.0.35
-	github.com/kubescape/k8s-interface v0.0.221
+	github.com/kubescape/k8s-interface v0.0.235
 	github.com/kubescape/opa-utils v0.0.322
 	github.com/kubescape/rbac-utils v0.0.22
 	github.com/kubescape/regolibrary/v2 v2.0.39
