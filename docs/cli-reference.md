@@ -640,18 +640,20 @@ kubescape scan --hide
 # Generate an anonymized JSON report
 kubescape scan --hide --format json --output report.json
 
-# The key is used as raw bytes and must be exactly 32 characters long.
-# Note: `openssl rand -base64 32` (44 chars) and `openssl rand -hex 32` (64 chars)
-# are NOT valid — they exceed 32 bytes once passed through as raw text.
-export KUBESCAPE_MASTER_KEY=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
+# The key is a passphrase of at least 16 characters. It is stretched into an
+# AES-256 key with Argon2id, so a longer, random value is stronger.
+export KUBESCAPE_MASTER_KEY="$(openssl rand -base64 32)"
+# Hex-encoded key material works too, in a separate variable (set only one):
+# export KUBESCAPE_MASTER_KEY_HEX="$(openssl rand -hex 32)"
 
 # Generate an encrypted JSON report
 kubescape scan --encrypt --format json --output encrypted-report.json
 
-# The key is used as raw bytes and must be exactly 32 characters long.
-# Note: `openssl rand -base64 32` (44 chars) and `openssl rand -hex 32` (64 chars)
-# are NOT valid — they exceed 32 bytes once passed through as raw text.
-export KUBESCAPE_MASTER_KEY=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
+# The key is a passphrase of at least 16 characters. It is stretched into an
+# AES-256 key with Argon2id, so a longer, random value is stronger.
+export KUBESCAPE_MASTER_KEY="$(openssl rand -base64 32)"
+# Hex-encoded key material works too, in a separate variable (set only one):
+# export KUBESCAPE_MASTER_KEY_HEX="$(openssl rand -hex 32)"
 
 # Decrypt an encrypted report
 kubescape decrypt encrypted-report.json > decrypted-report.json
@@ -1567,7 +1569,10 @@ kubescape scan [target] --encrypt [flags]
 Encrypts sensitive report metadata using the master key supplied through the
 `KUBESCAPE_MASTER_KEY` environment variable.
 
-The master key is used as raw bytes and must be exactly 32 characters long.
+The master key is a passphrase of at least 16 characters. Kubescape stretches
+it into the encryption key with Argon2id. You can also supply hex-encoded key
+material in `KUBESCAPE_MASTER_KEY_HEX`. Set only one of the two variables. Setting
+both is an error.
 
 Use `--format json` to produce a report that can later be decrypted with
 `kubescape decrypt`.
@@ -1577,10 +1582,11 @@ If both `--encrypt` and `--hide` are specified, `--encrypt` takes precedence.
 ### Examples
 
 ```bash
-# The key is used as raw bytes and must be exactly 32 characters long.
-# Note: `openssl rand -base64 32` (44 chars) and `openssl rand -hex 32` (64 chars)
-# are NOT valid — they exceed 32 bytes once passed through as raw text.
-export KUBESCAPE_MASTER_KEY=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
+# The key is a passphrase of at least 16 characters. It is stretched into an
+# AES-256 key with Argon2id, so a longer, random value is stronger.
+export KUBESCAPE_MASTER_KEY="$(openssl rand -base64 32)"
+# Hex-encoded key material works too, in a separate variable (set only one):
+# export KUBESCAPE_MASTER_KEY_HEX="$(openssl rand -hex 32)"
 
 # Scan the current cluster and generate an encrypted report
 kubescape scan \
@@ -1594,9 +1600,9 @@ kubescape scan /path/to/manifests \
   --format json \
   --output encrypted-report.json
 ```
-> `--encrypt` requires the `KUBESCAPE_MASTER_KEY` environment variable.
-> The key must be exactly 32 characters long and the same key must be supplied
-> later when running `kubescape decrypt`.
+> `--encrypt` requires the `KUBESCAPE_MASTER_KEY` or `KUBESCAPE_MASTER_KEY_HEX`
+> environment variable. The key must be at least 16 bytes long and the same key
+> must be supplied later when running `kubescape decrypt`.
 
 ---
 
@@ -1634,10 +1640,11 @@ an error rather than silently treating the report as fully decrypted.
 ### Examples
 
 ```bash
-# The key is used as raw bytes and must be exactly 32 characters long.
-# Note: `openssl rand -base64 32` (44 chars) and `openssl rand -hex 32` (64 chars)
-# are NOT valid — they exceed 32 bytes once passed through as raw text.
-export KUBESCAPE_MASTER_KEY=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
+# The key is a passphrase of at least 16 characters. It is stretched into an
+# AES-256 key with Argon2id, so a longer, random value is stronger.
+export KUBESCAPE_MASTER_KEY="$(openssl rand -base64 32)"
+# Hex-encoded key material works too, in a separate variable (set only one):
+# export KUBESCAPE_MASTER_KEY_HEX="$(openssl rand -hex 32)"
 
 # Decrypt an encrypted report
 kubescape decrypt encrypted-report.json
@@ -2141,7 +2148,8 @@ Kubescape respects the following environment variables:
 | `KS_LOGGER_NAME` | Logger name |
 | `KS_SKIP_UPDATE_CHECK` | Set to `true` to skip the version check that `scan` and `version` send to `version-check.ks-services.co` (see [Actors and actions](architecture.md#actors-and-actions) for what it sends). `update` checks regardless, since checking for a release is what it is for. `KUBESCAPE_SKIP_UPDATE_CHECK` is the deprecated name |
 | `KUBECONFIG` | Path to kubeconfig file |
-| `KUBESCAPE_MASTER_KEY` | 32-character master key used to encrypt and decrypt report metadata |
+| `KUBESCAPE_MASTER_KEY` | Master key passphrase (at least 16 characters) used to encrypt and decrypt report metadata. Set either this or `KUBESCAPE_MASTER_KEY_HEX`, not both |
+| `KUBESCAPE_MASTER_KEY_HEX` | The same master key, hex-encoded (for example the output of `openssl rand -hex 32`). At least 16 bytes once decoded |
 | `KUBESCAPE_MAX_FILE_SIZE` | Maximum file size in bytes for local manifest, Kustomize, Terraform, cache, and Helm chart reads (default: `33554432` / 32 MiB). In Helm chart directories, it applies to every regular file not excluded by `.helmignore` (including non-template assets and packaged `.tgz` dependencies). It also applies to top-level `.tgz` chart archives and each of their entries. Helm also enforces a separate 100 MiB limit on the total decompressed chart size, even when every entry meets the configured limit. Helm rejects non-ignored loose files in chart directories and entries inside packaged `charts/*.tgz` dependencies over 5 MiB regardless of this setting, so repackage any dependency containing an oversized entry |
 | `HTTPS_PROXY` | HTTPS proxy URL |
 | `HTTP_PROXY` | HTTP proxy URL |
