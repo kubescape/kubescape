@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -76,7 +77,9 @@ func TestPullSingleResource_LabelSelectorPassthrough(t *testing.T) {
 }
 
 // TestPullResources_LabelSelectorPropagated verifies that a label selector
-// passed to pullResources reaches every individual pullSingleResource LIST call.
+// passed to pullResources reaches the LIST of a resource that is not join
+// context. The kinds controls join on are listed without it; see
+// TestLabelSelectorForQuery.
 func TestPullResources_LabelSelectorPropagated(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -128,4 +131,66 @@ func TestPullResources_LabelSelectorPropagated(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLabelSelectorForQuery(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		qr   QueryableResource
+		sel  string
+		want string
+	}{
+		{name: "no selector", qr: QueryableResource{GroupVersionResourceTriplet: "apps/v1/deployments", Kind: "Deployment"}, want: ""},
+		{name: "workload keeps the selector", qr: QueryableResource{GroupVersionResourceTriplet: "apps/v1/deployments", Kind: "Deployment"}, sel: "app=web", want: "app=web"},
+		{name: "pods keep the selector", qr: QueryableResource{GroupVersionResourceTriplet: "/v1/pods", Kind: "Pod"}, sel: "app=web", want: "app=web"},
+		{name: "configmaps keep the selector", qr: QueryableResource{GroupVersionResourceTriplet: "/v1/configmaps", Kind: "ConfigMap"}, sel: "app=web", want: "app=web"},
+		{name: "service account", qr: QueryableResource{GroupVersionResourceTriplet: "/v1/serviceaccounts", Kind: "ServiceAccount"}, sel: "app=web", want: ""},
+		{name: "cluster role binding", qr: QueryableResource{GroupVersionResourceTriplet: "rbac.authorization.k8s.io/v1/clusterrolebindings", Kind: "ClusterRoleBinding"}, sel: "app=web", want: ""},
+		{name: "role", qr: QueryableResource{GroupVersionResourceTriplet: "rbac.authorization.k8s.io/v1/roles", Kind: "Role"}, sel: "app=web", want: ""},
+		{name: "network policy", qr: QueryableResource{GroupVersionResourceTriplet: "networking.k8s.io/v1/networkpolicies", Kind: "NetworkPolicy"}, sel: "app=web", want: ""},
+		{name: "cilium clusterwide policy", qr: QueryableResource{GroupVersionResourceTriplet: "cilium.io/v2/ciliumclusterwidenetworkpolicies", Kind: "CiliumClusterwideNetworkPolicy"}, sel: "app=web", want: ""},
+		{name: "unresolved kind falls back to the resource", qr: QueryableResource{GroupVersionResourceTriplet: "rbac.authorization.k8s.io/v1/rolebindings"}, sel: "app=web", want: ""},
+		{name: "unresolved workload kind keeps the selector", qr: QueryableResource{GroupVersionResourceTriplet: "/v1/pods"}, sel: "app=web", want: "app=web"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, labelSelectorForQuery(tt.qr, tt.sel))
+		})
+	}
+}
+
+func TestApplyLabelSelectorContext(t *testing.T) {
+	web := map[string]any{"app": "web"}
+	deploy := labelledObject("apps/v1", "Deployment", "team-a", "web", web)
+	sa := labelledObject("v1", "ServiceAccount", "team-a", "web-admin", nil)
+	crb := labelledObject("rbac.authorization.k8s.io/v1", "ClusterRoleBinding", "", "web-admin", nil)
+	netpol := labelledObject("networking.k8s.io/v1", "NetworkPolicy", "team-a", "restrict", map[string]any{"team": "a"})
+	labelledNetpol := labelledObject("networking.k8s.io/v1", "NetworkPolicy", "team-a", "labelled", web)
+	all := map[string]workloadinterface.IMetadata{}
+	for _, o := range []workloadinterface.IMetadata{deploy, sa, crb, netpol, labelledNetpol} {
+		all[o.GetID()] = o
+	}
+
+	t.Run("no selector is a no-op", func(t *testing.T) {
+		got, err := applyLabelSelectorContext(all, "", nil)
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+
+	t.Run("non-matching context kinds become context", func(t *testing.T) {
+		existing := map[string]struct{}{"kind-filter-context": {}}
+		got, err := applyLabelSelectorContext(all, "app=web", existing)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]struct{}{
+			"kind-filter-context": {},
+			sa.GetID():            {},
+			crb.GetID():           {},
+			netpol.GetID():        {},
+		}, got, "the selected workload and the selected NetworkPolicy stay scan targets")
+		assert.Len(t, all, 5, "context objects are kept for evaluation")
+	})
+
+	t.Run("invalid selector", func(t *testing.T) {
+		_, err := applyLabelSelectorContext(all, "app in (", nil)
+		require.Error(t, err)
+	})
 }

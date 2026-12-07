@@ -237,6 +237,13 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 		cautils.StopSpinner()
 		return nil, nil, nil, nil, err
 	}
+	// Context kinds were listed without --label-selector; the ones it does not
+	// match are evaluated but not reported.
+	context, err = applyLabelSelectorContext(allResources, scanInfo.LabelSelector, context)
+	if err != nil {
+		cautils.StopSpinner()
+		return nil, nil, nil, nil, err
+	}
 	sessionObj.KindFilterContext = context
 	metrics.UpdateKubernetesResourcesCount(ctx, int64(len(allResources)))
 	if needsSupplementalCELNamespaces(scanInfo, sessionObj.Policies) {
@@ -552,7 +559,7 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		// Partition each object as the pager yields it: cluster-scoped objects
 		// land in the resident batch, while namespaced objects are spilled to
 		// the partition store rather than held on the Go heap.
-		selectorErrs, sinkErr := k8sHandler.pullSingleResourceInto(ctx, &gvr, scanInfo.LabelSelector, qr.FieldSelectors, globalFieldSelectors, qr.Namespaced, func(obj *unstructured.Unstructured) error {
+		selectorErrs, sinkErr := k8sHandler.pullSingleResourceInto(ctx, &gvr, labelSelectorForQuery(qr, scanInfo.LabelSelector), qr.FieldSelectors, globalFieldSelectors, qr.Namespaced, func(obj *unstructured.Unstructured) error {
 			metaObj := objectsenvelopes.NewObject(obj.Object)
 			if metaObj == nil {
 				// Same drop as ConvertMapListToMeta: an object no envelope
@@ -688,6 +695,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 	}
 
 	residentContext, err := applyKindFilter(resident.K8SResources, resident.AllResources, scanInfo, sessionObj.SingleResourceScan)
+	if err != nil {
+		return err
+	}
+	residentContext, err = applyLabelSelectorContext(resident.AllResources, scanInfo.LabelSelector, residentContext)
 	if err != nil {
 		return err
 	}
@@ -838,6 +849,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 
 		dedupeServedVersionAliases(batch.K8SResources, batch.AllResources)
 		batchContext, err := applyKindFilter(batch.K8SResources, batch.AllResources, scanInfo, sessionObj.SingleResourceScan)
+		if err != nil {
+			return err
+		}
+		batchContext, err = applyLabelSelectorContext(batch.AllResources, scanInfo.LabelSelector, batchContext)
 		if err != nil {
 			return err
 		}
@@ -1295,7 +1310,7 @@ func (k8sHandler *K8sResourceHandler) pullResources(ctx context.Context, queryab
 
 			apiGroup, apiVersion, resource := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
 			gvr := schema.GroupVersionResource{Group: apiGroup, Version: apiVersion, Resource: resource}
-			result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, labelSelector, qr.FieldSelectors, globalFieldSelectors, qr.Namespaced)
+			result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, labelSelectorForQuery(qr, labelSelector), qr.FieldSelectors, globalFieldSelectors, qr.Namespaced)
 			if err := ctx.Err(); err != nil {
 				mu.Lock()
 				failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{
