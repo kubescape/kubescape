@@ -90,7 +90,7 @@ func (c *cancelAfterChecks) Err() error {
 
 func TestScaffold_CancellationAfterFirstWriteIsRecoverable(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "interrupted-rule")
-	ctx := &cancelAfterChecks{Context: context.Background(), remaining: 2}
+	ctx := &cancelAfterChecks{Context: context.Background(), remaining: 3}
 
 	written, err := Scaffold(ctx, dir, ScaffoldOptions{})
 	require.ErrorIs(t, err, context.Canceled)
@@ -115,7 +115,7 @@ func TestScaffold_CanceledForceRestoresExistingFiles(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	ctx := &cancelAfterChecks{Context: context.Background(), remaining: 2}
+	ctx := &cancelAfterChecks{Context: context.Background(), remaining: 3}
 	written, err := Scaffold(ctx, dir, ScaffoldOptions{Force: true, Kind: "Pod"})
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Empty(t, written)
