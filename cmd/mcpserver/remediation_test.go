@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -719,4 +721,166 @@ spec:
 	assert.NotContains(t, respMixedInclude.Files[0].PatchedYAML, "allowPrivilegeEscalation")
 	assert.Equal(t, 1, respMixedInclude.FixedControlInstances)
 	assert.Empty(t, respMixedInclude.UnfixedControls)
+}
+
+type remediationPathPolicyGetter struct {
+	*getter.LoadPolicy
+}
+
+func (remediationPathPolicyGetter) GetExceptions(context.Context, string) ([]armotypes.PostureExceptionPolicy, error) {
+	return nil, nil
+}
+
+func (remediationPathPolicyGetter) GetControlsInputs(context.Context, string) (map[string][]string, error) {
+	return map[string][]string{"fixture": {"unused"}}, nil
+}
+
+func TestRemediationTools_PathControlIDLookup(t *testing.T) {
+	// Use the real local getter and scanner with one fixable synthetic control.
+	const rule = `package armo_builtins
+deny contains alert if {
+	pod := input[_]
+	pod.spec.containers[0].securityContext.privileged == true
+	field := "spec.containers[0].securityContext.privileged"
+	alert := {
+		"alertMessage": "Privileged fixture container",
+		"failedPaths": [field],
+		"fixPaths": [{"path": field, "value": "false"}],
+		"alertObject": {"k8sApiObjects": [pod]},
+	}
+}`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pod.yaml")
+	policyPath := filepath.Join(dir, "policy.json")
+	require.NoError(t, os.WriteFile(path, []byte(privilegedPodManifest), 0o600))
+	require.NoError(t, getter.SaveInFile(reporthandling.Framework{
+		PortalBase: armotypes.PortalBase{Name: "allcontrols"},
+		Controls: []reporthandling.Control{{
+			PortalBase: armotypes.PortalBase{Name: "fixture-control"},
+			ControlID:  "C-0013",
+			BaseScore:  1,
+			Rules: []reporthandling.PolicyRule{{
+				PortalBase:   armotypes.PortalBase{Name: "fixture-privileged-pod"},
+				RuleLanguage: reporthandling.RegoLanguage,
+				Rule:         rule,
+				Match:        []reporthandling.RuleMatchObjects{{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"}}},
+			}},
+		}},
+	}, policyPath))
+	ks := &KubescapeMcpserver{
+		policyGetter: remediationPathPolicyGetter{getter.NewLoadPolicy([]string{policyPath})},
+		workspaceDir: dir,
+	}
+
+	cases := []struct {
+		name         string
+		include      any
+		skip         any
+		unresolvedID string
+		skipped      bool
+	}{
+		{name: "canonical", include: []any{"C-0013"}},
+		{name: "case_and_whitespace", include: " c-0013 "},
+		{name: "under_padded", include: []any{"C-013"}, unresolvedID: "C-013"},
+		{name: "over_padded", include: "c-00013", unresolvedID: "c-00013"},
+		{name: "mixed_padding_skip", include: []any{"C-0013"}, skip: []any{"c-13"}, skipped: true},
+		{name: "skipped_include_still_needs_lookup", include: []any{"C-013"}, skip: []any{"C-013"}, unresolvedID: "C-013"},
+		{name: "omitted_include"},
+	}
+	for _, tool := range []string{"apply_remediation", "suggest_fix"} {
+		for _, tc := range cases {
+			if tc.include == nil && tool == "apply_remediation" {
+				continue
+			}
+			t.Run(tool+"/"+tc.name, func(t *testing.T) {
+				args := map[string]any{"path": path}
+				if tc.include != nil {
+					args["control_ids"] = tc.include
+				}
+				if tc.skip != nil {
+					args["skip_control_ids"] = tc.skip
+				}
+				res, err := ks.CallTool(context.Background(), tool, args)
+				require.NoError(t, err)
+				if tc.unresolvedID != "" {
+					toolErr := toolErrorOf(t, res)
+					assert.Equal(t, ErrCodeInvalidArgument, toolErr.Code)
+					assert.Contains(t, toolErr.Message, "failed to collect")
+					assert.Contains(t, toolErr.Message, "policies")
+					assert.Contains(t, toolErr.Message, tc.unresolvedID)
+					return
+				}
+
+				text := toolResultText(t, res)
+				require.False(t, res.IsError, text)
+				manifest, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Equal(t, privilegedPodManifest, string(manifest))
+
+				var got struct {
+					remediationResponse
+					Diff string `json:"diff"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(text), &got))
+				assert.Empty(t, got.UnfixedControls)
+				if tc.skipped {
+					assert.Empty(t, got.Files)
+					assert.Empty(t, got.Items)
+					assert.Empty(t, got.Diff)
+					assert.Zero(t, got.FixedControlInstances)
+					return
+				}
+				require.Len(t, got.Items, 1)
+				assert.Equal(t, "C-0013", got.Items[0].Control.ID)
+				assert.Equal(t, classPatchAvailable, got.Items[0].Classification)
+				assert.Equal(t, 1, got.FixedControlInstances)
+				require.Len(t, got.Files, 1)
+				patch := got.Files[0].PatchedYAML
+				if tool == "suggest_fix" {
+					patch = got.Diff
+				}
+				assert.Contains(t, patch, "privileged: false")
+			})
+		}
+	}
+}
+
+func TestRemediationTools_ControlIDDescriptions(t *testing.T) {
+	ks := &KubescapeMcpserver{s: server.NewMCPServer("kubescape-test", "test")}
+	createRemediationTools(ks)
+	createSuggestFixTools(ks)
+
+	for _, name := range []string{"apply_remediation", "suggest_fix"} {
+		t.Run(name, func(t *testing.T) {
+			tool := ks.s.GetTool(name)
+			require.NotNil(t, tool)
+			schema := tool.Tool.InputSchema
+			assert.Equal(t, name == "apply_remediation", slices.Contains(schema.Required, "control_ids"))
+			assert.NotContains(t, schema.Required, "skip_control_ids")
+
+			descriptionFor := func(name string) string {
+				t.Helper()
+				raw := schema.Properties[name]
+				property, ok := raw.(map[string]any)
+				require.True(t, ok, "%s schema should be an object, got %T", name, raw)
+				description, ok := property["description"].(string)
+				require.True(t, ok, "%s description should be a string, got %T", name, property["description"])
+				return description
+			}
+
+			include := descriptionFor("control_ids")
+			path, report, ok := strings.Cut(include, "With report_path,")
+			require.True(t, ok, "control_ids should describe report matching")
+			assert.Contains(t, path, "With path,")
+			assert.Contains(t, path, "must resolve in the policy catalog")
+			assert.Contains(t, path, "Preserve the catalog's zero-padding")
+			assert.Contains(t, report, "ignoring case and surrounding whitespace")
+			assert.Contains(t, report, "regardless of zero-padding")
+
+			skip := descriptionFor("skip_control_ids")
+			assert.Contains(t, skip, "Takes precedence over control_ids when selecting fixes")
+			assert.Contains(t, skip, "numeric C-<digits> IDs match regardless of zero-padding")
+			assert.Contains(t, skip, "With path, included IDs must still resolve")
+		})
+	}
 }

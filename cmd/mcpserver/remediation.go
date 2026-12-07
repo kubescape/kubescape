@@ -276,8 +276,8 @@ func createRemediationTools(ksServer *KubescapeMcpserver) {
 		mcp.WithString("base_path",
 			mcp.Description("Directory a file-backed report's files must stay inside. Required with report_path for a report of a file, directory or git scan, because the report itself names where those files are; ignored for a cluster report, which has none. Not allowed with path."),
 		),
-		withControlIDsProperty("Control IDs to remediate: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). At least one ID is required. Numeric C-<digits> IDs match regardless of case or zero-padding (e.g. \"c-13\", \"C-013\", and \"C-0013\" are equivalent); other custom IDs match case-insensitively."),
-		withOptionalSkipControlIDsProperty("Optional control IDs to skip: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). Takes precedence over control_ids. Numeric C-<digits> IDs match regardless of case or zero-padding; other custom IDs match case-insensitively."),
+		withControlIDsProperty("Control IDs to remediate: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). At least one ID is required. With path, identifiers must resolve in the policy catalog. Preserve the catalog's zero-padding when supplying a control ID (e.g. C-0013). With report_path, match findings by control ID, ignoring case and surrounding whitespace. Numeric C-<digits> IDs match regardless of zero-padding."),
+		withOptionalSkipControlIDsProperty("Optional control IDs to skip: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). Takes precedence over control_ids when selecting fixes in either mode. Matching ignores case and surrounding whitespace, and numeric C-<digits> IDs match regardless of zero-padding. With path, included IDs must still resolve in the policy catalog even if skipped."),
 	)
 	ksServer.s.AddTool(applyRemediationTool, ksServer.toolHandler(applyRemediationTool.Name))
 }
