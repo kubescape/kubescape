@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/kubescape/backend/pkg/versioncheck"
@@ -522,4 +523,112 @@ func decodeValidateContractSARIF(t *testing.T, data []byte) map[string]any {
 	var report map[string]any
 	require.NoError(t, json.Unmarshal(data, &report))
 	return report
+}
+
+func TestValidateContractCommand_ParentDirectorySwapAfterValidationCannotOverwriteInput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink directory swap test skipped on unprivileged Windows")
+	}
+
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	root := t.TempDir()
+	shared := filepath.Join(root, "shared")
+	reports := filepath.Join(shared, "reports")
+	reportsMoved := filepath.Join(shared, "reports-moved")
+	trusted := filepath.Join(root, "trusted")
+	require.NoError(t, os.MkdirAll(reports, 0o750))
+	require.NoError(t, os.MkdirAll(trusted, 0o750))
+
+	inputContract := filepath.Join(trusted, "contract.yaml")
+	require.NoError(t, os.WriteFile(inputContract, []byte(commandContract), 0o600))
+
+	outputPath := filepath.Join(reports, "contract.yaml")
+
+	origHook := afterValidateContractOutputHook
+	t.Cleanup(func() { afterValidateContractOutputHook = origHook })
+	afterValidateContractOutputHook = func() {
+		require.NoError(t, os.Rename(reports, reportsMoved))
+		require.NoError(t, os.Symlink(trusted, reports))
+	}
+
+	cmd := GetScanCommand(core.NewKubescape(context.Background()))
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"validate-contract", inputContract, "--format", "json", "--output", outputPath})
+	require.NoError(t, cmd.Execute())
+
+	// The trusted input contract must remain completely intact.
+	gotInput, err := os.ReadFile(inputContract)
+	require.NoError(t, err)
+	assert.Equal(t, commandContract, string(gotInput))
+
+	// Output must have been written inside the originally validated directory.
+	gotOutput, err := os.ReadFile(filepath.Join(reportsMoved, "contract.yaml"))
+	require.NoError(t, err)
+	var selected contractv1alpha1.SelectedContract
+	require.NoError(t, json.Unmarshal(gotOutput, &selected))
+	assert.Equal(t, "developer", selected.ContractName)
+}
+
+func TestValidateContractCommand_AllowsIntentionalSymlinkedParentDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink directory test skipped on unprivileged Windows")
+	}
+
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	root := t.TempDir()
+	contractPath := filepath.Join(root, "kubescape.yaml")
+	require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+
+	realReports := filepath.Join(root, "real-reports")
+	linkReports := filepath.Join(root, "reports-link")
+	require.NoError(t, os.MkdirAll(realReports, 0o750))
+	require.NoError(t, os.Symlink(realReports, linkReports))
+
+	outputPath := filepath.Join(linkReports, "nested", "selected.json")
+	cmd := GetScanCommand(core.NewKubescape(context.Background()))
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", outputPath})
+	require.NoError(t, cmd.Execute())
+
+	contents, err := os.ReadFile(filepath.Join(realReports, "nested", "selected.json"))
+	require.NoError(t, err)
+	var selected contractv1alpha1.SelectedContract
+	require.NoError(t, json.Unmarshal(contents, &selected))
+	assert.Equal(t, "developer", selected.ContractName)
+}
+
+func TestValidateContractCommand_RejectsDestinationSymlinkToOtherFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test skipped on unprivileged Windows")
+	}
+
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	dir := t.TempDir()
+	contractPath := filepath.Join(dir, "kubescape.yaml")
+	victimPath := filepath.Join(dir, "victim.json")
+	outputLink := filepath.Join(dir, "output.json")
+	require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+	require.NoError(t, os.WriteFile(victimPath, []byte("do not overwrite"), 0o600))
+	require.NoError(t, os.Symlink(victimPath, outputLink))
+
+	cmd := GetScanCommand(core.NewKubescape(context.Background()))
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", outputLink})
+	require.ErrorContains(t, cmd.Execute(), "refusing to write validation output through symlink")
+
+	gotVictim, err := os.ReadFile(victimPath)
+	require.NoError(t, err)
+	assert.Equal(t, "do not overwrite", string(gotVictim))
 }
