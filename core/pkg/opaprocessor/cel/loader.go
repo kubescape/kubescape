@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -272,12 +273,20 @@ type VAPDocument struct {
 // An empty stream is still an error, because a custom rule file that declares
 // no policy would otherwise disappear silently.
 func ParseVAPDocuments(data []byte) ([]VAPDocument, error) {
-	documents, err := splitYAMLDocuments(data)
+	chunks, err := splitYAMLDocuments(data)
 	if err != nil {
 		return nil, err
 	}
-	if len(documents) == 0 {
+	if len(chunks) == 0 {
 		return nil, fmt.Errorf("decode ValidatingAdmissionPolicy: empty document")
+	}
+	documents := make([][]byte, 0, len(chunks))
+	for i, chunk := range chunks {
+		values, err := splitJSONStream(chunk)
+		if err != nil {
+			return nil, fmt.Errorf("document %d: %w", i+1, err)
+		}
+		documents = append(documents, values...)
 	}
 
 	parsed := make([]VAPDocument, 0, len(documents))
@@ -355,6 +364,109 @@ func splitYAMLDocuments(data []byte) ([][]byte, error) {
 		documents = append(documents, doc)
 	}
 	return documents, nil
+}
+
+// splitJSONStream returns each value of a document that holds JSON objects one
+// after another, such as `jq -c '.items[]'` output, which the YAML reader hands
+// back as a single document. Like predict pss, it reads through to the end, so
+// neither a later policy nor anything that can't be read after it disappears.
+// A YAML document, flow-style YAML that isn't JSON, or a single JSON value comes
+// back as it is. A comment above the stream stays with the first value, the way
+// a preamble belongs to the document that follows it.
+func splitJSONStream(doc []byte) ([][]byte, error) {
+	start := jsonStreamStart(doc)
+	if start == len(doc) || doc[start] != '{' {
+		return [][]byte{doc}, nil
+	}
+	body := doc[start:]
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	var values [][]byte
+	// A trailing comment or `...` is YAML the JSON decoder can't read, but it
+	// holds no policy, so the stream ends there.
+	for !jsonStreamEnded(body[decoder.InputOffset():]) {
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			if len(values) == 0 {
+				return [][]byte{doc}, nil
+			}
+			return nil, fmt.Errorf("read JSON value %d: %w", len(values)+1, err)
+		}
+		values = append(values, value)
+	}
+	if len(values) < 2 {
+		return [][]byte{doc}, nil
+	}
+	values[0] = append(append([]byte{}, doc[:start]...), values[0]...)
+	// A comment after the stream, like `# @baseScore 9`, stays with the last
+	// value, so the severity it sets is still read from that policy's Raw.
+	last := len(values) - 1
+	values[last] = append(append([]byte{}, values[last]...), body[decoder.InputOffset():]...)
+	return values, nil
+}
+
+// jsonStreamStart returns the offset of the first character of doc that is not
+// whitespace, a comment line or a `---` line. A preamble that splitYAMLDocuments
+// put in front of a chunk sits above that chunk's own `---`.
+func jsonStreamStart(doc []byte) int {
+	offset := 0
+	for offset < len(doc) {
+		line := doc[offset:]
+		if end := bytes.IndexByte(line, '\n'); end >= 0 {
+			line = line[:end+1]
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 && trimmed[0] != '#' && !isMarkerLine(bytes.TrimRight(line, " \t\r\n"), "---") {
+			return offset + len(line) - len(bytes.TrimLeft(line, " \t\r"))
+		}
+		offset += len(line)
+	}
+	return offset
+}
+
+// jsonStreamEnded reports whether rest, what follows a JSON value, holds only
+// whitespace, comments and at most one `...` document end line.
+func jsonStreamEnded(rest []byte) bool {
+	next := bytes.TrimLeft(rest, " \t\r\n")
+	if len(next) == 0 {
+		return true
+	}
+	// Another JSON value is the usual case, so only look further when the
+	// rest could be a tail.
+	if next[0] != '#' && next[0] != '.' {
+		return false
+	}
+	ended := false
+	// The first line is the rest of the value's own line, where `...` can't
+	// start.
+	for i, line := range bytes.Split(rest, []byte("\n")) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || trimmed[0] == '#' {
+			continue
+		}
+		if i > 0 && !ended && isMarkerLine(bytes.TrimRight(line, " \t\r"), "...") {
+			ended = true
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// isMarkerLine reports whether line is the YAML marker, `---` or `...`, alone
+// or followed by a comment.
+func isMarkerLine(line []byte, marker string) bool {
+	rest, ok := bytes.CutPrefix(line, []byte(marker))
+	if !ok {
+		return false
+	}
+	if len(rest) == 0 {
+		return true
+	}
+	if rest[0] != ' ' && rest[0] != '\t' {
+		return false
+	}
+	rest = bytes.TrimSpace(rest)
+	return len(rest) == 0 || rest[0] == '#'
 }
 
 // stripLeadingSeparator drops the `---` that starts doc, keeping a comment that
