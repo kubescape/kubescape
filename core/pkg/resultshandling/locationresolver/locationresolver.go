@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -167,9 +168,9 @@ func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationReso
 			if err != nil {
 				return nil, err
 			}
-			lineStarts := decoderLineStarts(object)
+			lines := newDecoderLines(object)
 			for _, node := range nodes {
-				moveNode(node, lineStarts)
+				moveNode(node, lines)
 			}
 			yamlNodes = append(yamlNodes, nodes...)
 		}
@@ -209,46 +210,79 @@ func decodeYAMLDocuments(prefs yqlib.YamlPreferences, data []byte) ([]*yqlib.Can
 	}
 }
 
-type filePosition struct{ line, column int }
+// decoderLines maps the lines of an object, as the YAML decoder counts them, to
+// where they start in the file. The decoder also breaks lines at U+0085, U+2028
+// and U+2029, even inside a string, while a line of the file (for LSP and
+// SARIF) ends only at "\n", "\r\n" or "\r". Every line break of the file is one
+// for the decoder too, so a decoder line never spans two file lines.
+//
+// Only the lines that start after one of those three characters are kept. Any
+// other line starts at column 1 of the next file line, or where the object
+// starts for the first one, so blank lines take no memory.
+type decoderLines struct {
+	// line and column are where the object starts in the file. count is how
+	// many lines the decoder sees in it.
+	line, column, count int
+	// unicodeBreaks are the decoder lines that start after U+0085, U+2028 or
+	// U+2029, in order.
+	unicodeBreaks []unicodeBreak
+}
 
-// decoderLineStarts returns where in the file each line of the object starts,
-// as the YAML decoder counts lines. The decoder also breaks lines at U+0085,
-// U+2028 and U+2029, even inside a string, while a line of the file (for LSP
-// and SARIF) ends only at "\n", "\r\n" or "\r". Every line break of the file
-// is one for the decoder too, so a decoder line never spans two file lines.
-func decoderLineStarts(object jsonstream.Object) []filePosition {
-	line, column := object.Line, object.Column
-	starts := []filePosition{{line, column}}
+type unicodeBreak struct{ line, column int }
+
+func newDecoderLines(object jsonstream.Object) decoderLines {
+	lines := decoderLines{line: object.Line, column: object.Column, count: 1}
+	column := object.Column
 	data := object.Data
 	for i := 0; i < len(data); {
+		if b := data[i]; b < utf8.RuneSelf {
+			i++
+			if b == '\r' || b == '\n' {
+				if b == '\r' && i < len(data) && data[i] == '\n' {
+					i++
+				}
+				lines.count++
+				column = 1
+			} else {
+				column++
+			}
+			continue
+		}
 		r, size := utf8.DecodeRune(data[i:])
 		i += size
-		switch r {
-		case '\r', '\n':
-			if r == '\r' && i < len(data) && data[i] == '\n' {
-				i++
-			}
-			line, column = line+1, 1
-			starts = append(starts, filePosition{line, column})
-		case '\u0085', ' ', ' ':
-			column++
-			starts = append(starts, filePosition{line, column})
-		default:
-			column++
+		column++
+		if r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			lines.count++
+			lines.unicodeBreaks = append(lines.unicodeBreaks, unicodeBreak{lines.count, column})
 		}
 	}
-	return starts
+	return lines
+}
+
+// start returns where in the file decoder line n starts.
+func (l decoderLines) start(n int) (line, column int) {
+	// The Unicode breaks up to line n start decoder lines but not file lines.
+	k := sort.Search(len(l.unicodeBreaks), func(i int) bool { return l.unicodeBreaks[i].line > n })
+	line = l.line + n - 1 - k
+	switch {
+	case k > 0 && l.unicodeBreaks[k-1].line == n:
+		return line, l.unicodeBreaks[k-1].column
+	case n == 1:
+		return line, l.column
+	default:
+		return line, 1
+	}
 }
 
 // moveNode moves the positions of a node decoded from an object on its own to
 // where it is in the file.
-func moveNode(node *yqlib.CandidateNode, lineStarts []filePosition) {
-	if node.Line > 0 && node.Line <= len(lineStarts) {
-		start := lineStarts[node.Line-1]
-		node.Line, node.Column = start.line, start.column+node.Column-1
+func moveNode(node *yqlib.CandidateNode, lines decoderLines) {
+	if node.Line > 0 && node.Line <= lines.count {
+		line, column := lines.start(node.Line)
+		node.Line, node.Column = line, column+node.Column-1
 	}
 	for _, child := range node.Content {
-		moveNode(child, lineStarts)
+		moveNode(child, lines)
 	}
 }
 
