@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 )
 
 const (
@@ -39,8 +41,8 @@ func PrintGitHubActions(w io.Writer, cs *ChangeSet, threshold string) error {
 		// in the message. Diff reports do not keep source manifest paths, so
 		// no file= property is emitted.
 		ew.printf("::error title=%s::%s\n",
-			escapeWorkflowProperty(title),
-			escapeWorkflowData(buildPostureAnnotationMessage(f)),
+			printer.EscapeWorkflowProperty(title),
+			printer.EscapeWorkflowData(buildPostureAnnotationMessage(f)),
 		)
 	}
 
@@ -94,8 +96,8 @@ func PrintVulnerabilityGitHubActions(w io.Writer, cs *VulnerabilityChangeSet, th
 			fix,
 		)
 		ew.printf("::error title=%s::%s\n",
-			escapeWorkflowProperty(title),
-			escapeWorkflowData(msg),
+			printer.EscapeWorkflowProperty(title),
+			printer.EscapeWorkflowData(msg),
 		)
 	}
 
@@ -208,43 +210,4 @@ func appendStepSummary(render func() (string, error)) error {
 		return fmt.Errorf("closing %s: %w", githubActionsStepSummaryEnvVar, closeErr)
 	}
 	return nil
-}
-
-// stripWorkflowControls removes non-printable ASCII control characters (except tab, CR, and LF)
-// and DEL to prevent workflow command truncation or terminal escape injection (CWE-150).
-func stripWorkflowControls(s string) string {
-	hasControl := false
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			hasControl = true
-			break
-		}
-	}
-	if !hasControl {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
-func escapeWorkflowData(s string) string {
-	s = stripWorkflowControls(s)
-	s = strings.ReplaceAll(s, "%", "%25")
-	s = strings.ReplaceAll(s, "\r", "%0D")
-	s = strings.ReplaceAll(s, "\n", "%0A")
-	return s
-}
-
-func escapeWorkflowProperty(s string) string {
-	s = escapeWorkflowData(s)
-	s = strings.ReplaceAll(s, ",", "%2C")
-	s = strings.ReplaceAll(s, ":", "%3A")
-	return s
 }
