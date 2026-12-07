@@ -227,6 +227,11 @@ func TestYamlDocumentStartLines(t *testing.T) {
 		{name: "comment and blank line before content", doc: "---\n# Source: a.yaml\n\nkind: A\n", want: []int{4}},
 		{name: "comment-only document keeps its slot", doc: "kind: A\n---\n# nothing\n---\nkind: B\n", want: []int{1, 3, 5}},
 		{name: "CRLF", doc: "---\r\nkind: A\r\n---\r\nkind: B\r\n", want: []int{2, 4}},
+		{name: "separator-only document before content", doc: "--- # empty\n---\nkind: Pod\nmetadata:\n  name: example\n", want: []int{1, 3}},
+		{name: "two leading separators", doc: "---\n---\nkind: B\n", want: []int{1, 3}},
+		{name: "three separators between documents", doc: "kind: A\n---\n---\n---\nkind: B\n", want: []int{1, 3, 5}},
+		{name: "two trailing separators", doc: "kind: A\n---\n---\n", want: []int{1, 3}},
+		{name: "two trailing separators without a final newline", doc: "kind: A\n---\n---", want: []int{1, 3}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, yamlDocumentStartLines(tc.doc))
@@ -291,6 +296,14 @@ metadata:
 	} {
 		assert.Equal(t, want, p.sources[key].Line, key)
 	}
+}
+
+func TestParseBytes_SeparatorOnlyDocumentKeepsLaterLines(t *testing.T) {
+	// The reader yields "--- # empty" as an empty document, which parseBytes
+	// counts, so the Pod is the second document.
+	p := newLocalParsedInputs()
+	require.NoError(t, p.parseBytes("pod.yaml", []byte("--- # empty\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: example\n  namespace: default\n"), true))
+	assert.Equal(t, 3, p.sources[subjectKey("v1", "Pod", "default", "example")].Line)
 }
 
 func TestAnalyzeLocalInputs_SymlinkWebhookDir(t *testing.T) {

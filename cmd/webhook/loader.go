@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -276,43 +277,38 @@ func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[st
 	return nil
 }
 
-// yamlDocumentStartLines returns the first line of each document that
-// k8syaml's YAMLReader yields for s, so the Nth entry belongs to the Nth
-// Decode. It follows the reader's rules: a separator is "---" at column 0
-// followed only by spaces or a comment, and a separator with nothing buffered
-// before it (a leading or repeated one) opens no document. Each start is the
-// document's first line that isn't blank or a comment.
+// yamlDocumentStartLines returns a line for each document that parseBytes'
+// decoder yields for s, so the Nth entry belongs to the Nth Decode. It splits
+// s with the same k8syaml YAMLReader. Every line that reader reads either goes
+// into a document or is the separator that ends one, so a document starts on
+// the line after the previous one and its separator. The line returned is the
+// document's first line that isn't blank, a comment or a separator, or its
+// first line when it has none (it then decodes to an empty document).
 func yamlDocumentStartLines(s string) []int {
-	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-	if lines[len(lines)-1] == "" {
-		// The text after a final newline is not a line of its own.
-		lines = lines[:len(lines)-1]
-	}
+	reader := k8syaml.NewYAMLReader(bufio.NewReader(strings.NewReader(s)))
 	var starts []int
-	first, content := 0, 0 // 1-based line numbers in the current document; 0 when unset
-	flush := func() {
-		switch {
-		case content != 0:
-			starts = append(starts, content)
-		case first != 0:
-			starts = append(starts, first)
+	line := 1
+	for {
+		document, err := reader.Read()
+		if err != nil {
+			// io.EOF, or a separator the decoder rejects as well.
+			return starts
 		}
-		first, content = 0, 0
+		lines := strings.SplitAfter(string(document), "\n")
+		if lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+		start := line
+		for i, l := range lines {
+			trimmed := strings.TrimSpace(l)
+			if trimmed != "" && !strings.HasPrefix(trimmed, "#") && !isYAMLDocumentSeparator(l) {
+				start = line + i
+				break
+			}
+		}
+		starts = append(starts, start)
+		line += len(lines) + 1
 	}
-	for i, l := range lines {
-		if isYAMLDocumentSeparator(l) {
-			flush()
-			continue
-		}
-		if first == 0 {
-			first = i + 1
-		}
-		if trimmed := strings.TrimSpace(l); content == 0 && trimmed != "" && !strings.HasPrefix(trimmed, "#") {
-			content = i + 1
-		}
-	}
-	flush()
-	return starts
 }
 
 // isYAMLDocumentSeparator matches the separators k8syaml's YAMLReader splits
