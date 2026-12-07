@@ -1,6 +1,6 @@
 //go:build !windows
 
-package version
+package termcolor
 
 // supportsVirtualTerminal returns true on non-Windows platforms where ANSI
 // sequences are handled natively by terminal emulators.
