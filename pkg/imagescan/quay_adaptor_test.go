@@ -299,6 +299,13 @@ func TestQuayAdaptor_Login(t *testing.T) {
 			errMsg:      "registry host cannot be empty",
 		},
 		{
+			name:        "scheme without host",
+			registry:    "https://",
+			credentials: RegistryCredentials{},
+			wantErr:     true,
+			errMsg:      "registry host cannot be empty",
+		},
+		{
 			name:        "invalid bearer token returns unauthorized",
 			registry:    server.URL,
 			credentials: RegistryCredentials{Token: "bad-token"},
@@ -351,6 +358,68 @@ func TestQuayAdaptor_Login(t *testing.T) {
 		})
 	}
 
+	t.Run("accepts an uppercase URL scheme", func(t *testing.T) {
+		hostOnly := strings.TrimPrefix(server.URL, "http://")
+		adaptor := NewQuayAdaptor(WithInsecureHTTPCredentials())
+		err := adaptor.Login(context.Background(), "HTTP://"+hostOnly, RegistryCredentials{
+			Authority: "Http://" + hostOnly + "/",
+			Token:     "valid-token",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, hostOnly, adaptor.registryHost)
+	})
+
+	t.Run("uppercase http scheme still needs the plain http opt-in", func(t *testing.T) {
+		var hits int
+		plainServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer plainServer.Close()
+
+		hostOnly := strings.TrimPrefix(plainServer.URL, "http://")
+		adaptor := NewQuayAdaptor()
+		err := adaptor.Login(context.Background(), "HTTP://"+hostOnly, RegistryCredentials{Token: "valid-token"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refusing to send credentials over plain http")
+		assert.Zero(t, hits)
+	})
+
+	t.Run("rejects registry or authority containing URL userinfo before network call", func(t *testing.T) {
+		var hits int
+		userinfoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer userinfoServer.Close()
+
+		hostOnly := strings.TrimPrefix(userinfoServer.URL, "http://")
+		for _, opts := range [][]QuayAdaptorOption{nil, {WithInsecureHTTPCredentials()}} {
+			adaptor := NewQuayAdaptor(opts...)
+			for _, badRegistry := range []string{
+				"http://user:secret@" + hostOnly,
+				"https://user:secret@" + hostOnly,
+				"user:secret@" + hostOnly,
+			} {
+				for _, creds := range []RegistryCredentials{{}, {Token: "secret-token"}} {
+					err := adaptor.Login(context.Background(), badRegistry, creds)
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), "must not contain userinfo")
+					assert.NotContains(t, err.Error(), "secret")
+				}
+			}
+		}
+
+		adaptor := NewQuayAdaptor(WithInsecureHTTPCredentials())
+		err := adaptor.Login(context.Background(), userinfoServer.URL, RegistryCredentials{
+			Authority: "https://user:secret@" + hostOnly,
+			Token:     "secret-token",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not match registry host")
+		assert.Zero(t, hits)
+	})
+
 	t.Run("failed re-login invalidates previous authenticated session", func(t *testing.T) {
 		adaptor := NewQuayAdaptor(WithInsecureHTTPCredentials())
 		// 1. Initial successful login
@@ -371,6 +440,29 @@ func TestQuayAdaptor_Login(t *testing.T) {
 		require.Error(t, scanErr)
 		assert.Contains(t, scanErr.Error(), "quay client not initialized")
 	})
+}
+
+func TestParseRegistryHostAndScheme_SchemeCase(t *testing.T) {
+	tests := []struct {
+		registry   string
+		wantScheme string
+	}{
+		{registry: "https://quay.example.com", wantScheme: "https"},
+		{registry: "HTTPS://quay.example.com", wantScheme: "https"},
+		{registry: "hTtPs://quay.example.com", wantScheme: "https"},
+		{registry: "HTTP://quay.example.com", wantScheme: "http"},
+		{registry: "hTtP://quay.example.com/", wantScheme: "http"},
+		{registry: "quay.example.com", wantScheme: "https"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.registry, func(t *testing.T) {
+			scheme, host, err := parseRegistryHostAndScheme(tt.registry)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantScheme, scheme)
+			assert.Equal(t, "quay.example.com", host)
+		})
+	}
 }
 
 func TestQuayAdaptor_GetImagesScanStatus(t *testing.T) {

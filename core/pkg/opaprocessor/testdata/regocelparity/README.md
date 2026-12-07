@@ -49,7 +49,7 @@ Six mechanical edits to the fixtures. All are worth raising in regolibrary so a
 later refresh does not undo them. The original C-0055 AppArmor annotation is
 corrected, and a separate fixture isolates AppArmor.
 
-- **Removed API versions bumped to the served one.** Thirty-seven CronJob fixtures were
+- **Removed API versions bumped to the served one.** Thirty-nine CronJob fixtures were
   on `batch/v1beta1` and one CSIStorageCapacity on `storage.k8s.io/v1beta1`. A
   VAP's `matchConstraints` name concrete versions where regolibrary's rule match
   uses `apiVersions: ["*"]`, so on the old version the fixture reached the Rego

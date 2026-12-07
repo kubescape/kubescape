@@ -21,8 +21,6 @@ import (
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"sigs.k8s.io/kustomize/kyaml/openapi"
-	kyaml "sigs.k8s.io/kustomize/kyaml/yaml"
 	"sigs.k8s.io/yaml"
 )
 
@@ -229,7 +227,7 @@ func buildPolicyReports(opaSessionObj *cautils.OPASessionObj) []policyReport {
 		}
 		if manifestScan && ref.Namespace == "" {
 			// A manifest can omit its namespace without changing the kind's scope.
-			if namespaced, _ := openapi.IsNamespaceScoped(kyaml.TypeMeta{APIVersion: ref.APIVersion, Kind: ref.Kind}); namespaced {
+			if namespaced, _ := isNamespaceScopedKind(ref.APIVersion, ref.Kind); namespaced {
 				ref.Namespace = metav1.NamespaceDefault
 			}
 		}

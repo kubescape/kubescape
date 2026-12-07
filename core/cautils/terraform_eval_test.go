@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
 )
 
 func writeTerraformFiles(t *testing.T, dir string, files map[string]string) {
@@ -621,4 +622,203 @@ resource "kubernetes_pod_v1" "app" {
 	assert.Nil(t, obj, "the pod is left out rather than scanned without its command")
 	require.Len(t, errs, 1)
 	assert.Contains(t, errs[0].Error(), `"command"`)
+}
+
+func TestTerraformDirectory_GetWorkloads_ExtraBuiltinFunctions(t *testing.T) {
+	dir := t.TempDir()
+	writeTerraformFiles(t, dir, map[string]string{
+		"main.tf": `
+variable "env" {
+  default = "prod-us-east"
+}
+
+variable "containers" {
+  default = ["init", "web", "sidecar"]
+}
+
+variable "namespaces" {
+  default = ["payments"]
+}
+
+variable "replicas_per_zone" {
+  default = [1, 2, 1]
+}
+
+locals {
+  is_prod         = startswith(var.env, "prod-")
+  is_east         = endswith(var.env, "-east")
+  has_us          = strcontains(var.env, "-us-")
+  all_non_empty   = alltrue([for c in var.containers : length(c) > 0])
+  any_web         = anytrue([for c in var.containers : c == "web"])
+  web_idx         = index(var.containers, "web")
+  single_ns       = one(var.namespaces)
+  empty_one       = one([])
+  total_replicas  = sum(var.replicas_per_zone)
+}
+
+resource "kubernetes_deployment_v1" "app" {
+  metadata {
+    name      = "api"
+    namespace = local.single_ns
+    labels = {
+      prod    = tostring(local.is_prod)
+      east    = tostring(local.is_east)
+      has_us  = tostring(local.has_us)
+      all_ok  = tostring(local.all_non_empty)
+      any_web = tostring(local.any_web)
+      web_idx = tostring(local.web_idx)
+      empty   = local.empty_one == null ? "none" : local.empty_one
+    }
+  }
+  spec {
+    replicas = local.total_replicas
+    selector {
+      match_labels = {
+        app = "api"
+      }
+    }
+    template {
+      metadata {
+        labels = {
+          app = "api"
+        }
+      }
+      spec {
+        container {
+          name  = "web"
+          image = "nginx:1.27"
+        }
+      }
+    }
+  }
+}
+`,
+	})
+
+	obj, errs := terraformObject(t, dir)
+	require.Empty(t, errs)
+	require.NotNil(t, obj)
+
+	meta, ok := obj["metadata"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "payments", meta["namespace"])
+
+	labels, ok := meta["labels"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "true", labels["prod"])
+	assert.Equal(t, "true", labels["east"])
+	assert.Equal(t, "true", labels["has_us"])
+	assert.Equal(t, "true", labels["all_ok"])
+	assert.Equal(t, "true", labels["any_web"])
+	assert.Equal(t, "1", labels["web_idx"])
+	assert.Equal(t, "none", labels["empty"])
+
+	spec, ok := obj["spec"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, json.Number("4"), spec["replicas"])
+}
+
+func TestTerraformBuiltinFunctions_EdgeCases(t *testing.T) {
+	t.Run("startswith, endswith, strcontains", func(t *testing.T) {
+		v, err := terraformFunctions["startswith"].Call([]cty.Value{cty.StringVal("prod-api"), cty.StringVal("dev-")})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+
+		v, err = terraformFunctions["endswith"].Call([]cty.Value{cty.StringVal("prod-api"), cty.StringVal("-svc")})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+
+		v, err = terraformFunctions["strcontains"].Call([]cty.Value{cty.StringVal("nginx:1.27"), cty.StringVal(":latest")})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+	})
+
+	t.Run("alltrue and anytrue", func(t *testing.T) {
+		empty := cty.ListValEmpty(cty.Bool)
+		v, err := terraformFunctions["alltrue"].Call([]cty.Value{empty})
+		require.NoError(t, err)
+		assert.Equal(t, cty.True, v)
+
+		v, err = terraformFunctions["anytrue"].Call([]cty.Value{empty})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+
+		mixed := cty.ListVal([]cty.Value{cty.True, cty.False})
+		v, err = terraformFunctions["alltrue"].Call([]cty.Value{mixed})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+
+		v, err = terraformFunctions["anytrue"].Call([]cty.Value{mixed})
+		require.NoError(t, err)
+		assert.Equal(t, cty.True, v)
+
+		nullOnly := cty.ListVal([]cty.Value{cty.NullVal(cty.Bool)})
+		v, err = terraformFunctions["alltrue"].Call([]cty.Value{nullOnly})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+
+		v, err = terraformFunctions["anytrue"].Call([]cty.Value{nullOnly})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+
+		nullAndTrue := cty.ListVal([]cty.Value{cty.NullVal(cty.Bool), cty.True})
+		v, err = terraformFunctions["anytrue"].Call([]cty.Value{nullAndTrue})
+		require.NoError(t, err)
+		assert.Equal(t, cty.True, v)
+	})
+
+	t.Run("one", func(t *testing.T) {
+		v, err := terraformFunctions["one"].Call([]cty.Value{cty.ListVal([]cty.Value{cty.StringVal("only")})})
+		require.NoError(t, err)
+		assert.Equal(t, cty.StringVal("only"), v)
+
+		v, err = terraformFunctions["one"].Call([]cty.Value{cty.ListValEmpty(cty.String)})
+		require.NoError(t, err)
+		assert.True(t, v.IsNull())
+
+		_, err = terraformFunctions["one"].Call([]cty.Value{cty.NullVal(cty.List(cty.String))})
+		require.Error(t, err)
+
+		_, err = terraformFunctions["one"].Call([]cty.Value{cty.ListVal([]cty.Value{cty.StringVal("a"), cty.StringVal("b")})})
+		require.Error(t, err)
+	})
+
+	t.Run("sum", func(t *testing.T) {
+		v, err := terraformFunctions["sum"].Call([]cty.Value{cty.ListVal([]cty.Value{cty.NumberFloatVal(1.5), cty.NumberFloatVal(2.5)})})
+		require.NoError(t, err)
+		assert.True(t, v.Equals(cty.NumberIntVal(4)).True())
+
+		_, err = terraformFunctions["sum"].Call([]cty.Value{cty.ListValEmpty(cty.Number)})
+		require.Error(t, err)
+	})
+
+	t.Run("index", func(t *testing.T) {
+		v, err := terraformFunctions["index"].Call([]cty.Value{
+			cty.ListVal([]cty.Value{cty.StringVal("a"), cty.StringVal("b")}),
+			cty.StringVal("b"),
+		})
+		require.NoError(t, err)
+		assert.True(t, v.Equals(cty.NumberIntVal(1)).True())
+
+		_, err = terraformFunctions["index"].Call([]cty.Value{
+			cty.ListVal([]cty.Value{cty.StringVal("a")}),
+			cty.StringVal("missing"),
+		})
+		require.Error(t, err)
+
+		// Nested unknown attribute inside a known object must return UnknownVal(Number), not panic.
+		v, err = terraformFunctions["index"].Call([]cty.Value{
+			cty.TupleVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{"name": cty.UnknownVal(cty.String)})}),
+			cty.ObjectVal(map[string]cty.Value{"name": cty.StringVal("web")}),
+		})
+		require.NoError(t, err)
+		assert.False(t, v.IsKnown())
+
+		// Null search target must be rejected so try() can fall back.
+		_, err = terraformFunctions["index"].Call([]cty.Value{
+			cty.ListVal([]cty.Value{cty.NullVal(cty.String)}),
+			cty.NullVal(cty.String),
+		})
+		require.Error(t, err)
+	})
 }

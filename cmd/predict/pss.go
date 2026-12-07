@@ -75,6 +75,9 @@ var pssCmdExamples = fmt.Sprintf(`
   # Emit GitHub Actions workflow annotations and step summary
   %[1]s predict pss ./manifests/ -f github-actions
 
+  # Scan and output GitLab Code Quality report for Merge Request widgets
+  %[1]s predict pss ./manifests/ -f gitlab-codequality -o gl-code-quality-report.json
+
   # Check which namespaces in the cluster are ready to enforce Restricted
   %[1]s predict pss --all-namespaces --level Restricted
 `, cautils.ExecName())
@@ -118,7 +121,7 @@ this namespace?" — without touching the cluster's admission configuration.`,
 	pssCmd.Flags().BoolVarP(&flags.allNamespaces, "all-namespaces", "A", false, "Evaluate workloads in every namespace of the live cluster and report readiness per namespace")
 	pssCmd.Flags().StringVar(&flags.level, "level", "Restricted", "Target PSS level: Privileged, Baseline, or Restricted")
 	pssCmd.Flags().StringVar(&flags.workload, "workload", "", "Filter to a specific workload (Kind/Name or bare Name)")
-	pssCmd.Flags().StringVarP(&flags.format, "format", "f", "pretty-printer", `Output format: "pretty-printer", "json", "table", "sarif", "junit", "markdown", "github-actions"`)
+	pssCmd.Flags().StringVarP(&flags.format, "format", "f", "pretty-printer", `Output format: "pretty-printer", "json", "table", "sarif", "junit", "markdown", "github-actions", "gitlab-codequality"`)
 	pssCmd.Flags().StringVarP(&flags.output, "output", "o", "", "Output file path (default: stdout)")
 	pssCmd.Flags().BoolVarP(&flags.verbose, "verbose", "v", false, "Show passing workloads in addition to failing ones")
 
@@ -145,7 +148,7 @@ func registerPSSFlagCompletions(cmd *cobra.Command) {
 }
 
 // pssFormats lists supported output formats for the predict pss command.
-var pssFormats = []string{"pretty-printer", "json", "table", "sarif", "junit", "markdown", "github-actions"}
+var pssFormats = []string{"pretty-printer", "json", "table", "sarif", "junit", "markdown", "github-actions", "gitlab-codequality"}
 
 func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 	// Validate level
@@ -181,6 +184,14 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 
 	// Determine mode: cluster vs. local
 	isClusterMode := len(args) == 0
+	if formatLower == "gitlab-codequality" {
+		if isClusterMode {
+			return errors.New("gitlab-codequality format is only supported when scanning local manifest files inside a repository; cluster scans have no repository file paths")
+		}
+		if len(args) == 1 && args[0] == "-" {
+			return errors.New("gitlab-codequality format is only supported when scanning local manifest files inside a repository; stdin has no repository file path")
+		}
+	}
 	flags.workload = strings.TrimSpace(flags.workload)
 	flags.namespace = strings.TrimSpace(flags.namespace)
 
