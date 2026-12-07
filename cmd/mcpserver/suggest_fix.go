@@ -40,8 +40,8 @@ func createSuggestFixTools(ksServer *KubescapeMcpserver) {
 		mcp.WithString("base_path",
 			mcp.Description("Directory a file-backed report's files must stay inside. Required with report_path for a report of a file, directory or git scan, because the report itself names where those files are; ignored for a cluster report, which has none. Not allowed with path."),
 		),
-		withOptionalControlIDsProperty("Optional control IDs to remediate: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). If omitted, fixes are suggested for all failing controls."),
-		withOptionalSkipControlIDsProperty("Optional control IDs to skip: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). Takes precedence over control_ids."),
+		withOptionalControlIDsProperty("Optional control IDs to remediate: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). If omitted, fixes are suggested for all failing controls. Numeric C-<digits> IDs match regardless of case or zero-padding (e.g. \"c-13\", \"C-013\", and \"C-0013\" are equivalent); other custom IDs match case-insensitively."),
+		withOptionalSkipControlIDsProperty("Optional control IDs to skip: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). Takes precedence over control_ids. Numeric C-<digits> IDs match regardless of case or zero-padding; other custom IDs match case-insensitively."),
 	)
 	ksServer.s.AddTool(suggestFixTool, ksServer.toolHandler(suggestFixTool.Name))
 }

@@ -677,4 +677,46 @@ spec:
 	assert.Contains(t, respShort.Files[0].PatchedYAML, "allowPrivilegeEscalation: false")
 	assert.NotContains(t, respShort.Files[0].PatchedYAML, "readOnlyRootFilesystem")
 	assert.Empty(t, respShort.UnfixedControls)
+
+	// Mixed zero-padding across report ("C-013"), control_ids ("C-013"), and
+	// skip_control_ids ("c-13") must match consistently in both fix selection
+	// and MCP accounting.
+	mixedReport := remediationReport(tmpDir, resObj, remediationFailedControl("C-013", "readOnlyRootFilesystem", ruleSkip), ctrlKeep)
+	mixedBytes, err := json.Marshal(mixedReport)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "mixed-padding-report.json"), mixedBytes, 0600))
+
+	resMixedSkip := callApplyRemediation(t, ksServer, map[string]any{
+		"report_path":      "mixed-padding-report.json",
+		"base_path":        tmpDir,
+		"control_ids":      []any{"C-013", "C-0017"},
+		"skip_control_ids": []any{"c-13"},
+	})
+	require.False(t, resMixedSkip.IsError)
+	var respMixedSkip remediationResponse
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, resMixedSkip)), &respMixedSkip))
+	require.Len(t, respMixedSkip.Files, 1)
+	assert.Contains(t, respMixedSkip.Files[0].PatchedYAML, "allowPrivilegeEscalation: false")
+	assert.NotContains(t, respMixedSkip.Files[0].PatchedYAML, "readOnlyRootFilesystem")
+	assert.Equal(t, 1, respMixedSkip.FixedControlInstances)
+	assert.Empty(t, respMixedSkip.UnfixedControls)
+	for _, item := range respMixedSkip.Items {
+		assert.NotEqual(t, "C-0013", normalizeControlID(item.Control.ID))
+	}
+
+	// Mixed zero-padding between control_ids ("C-0013") and report ("C-013")
+	// without skipping must select and patch the control.
+	resMixedInclude := callApplyRemediation(t, ksServer, map[string]any{
+		"report_path": "mixed-padding-report.json",
+		"base_path":   tmpDir,
+		"control_ids": []any{"C-0013"},
+	})
+	require.False(t, resMixedInclude.IsError)
+	var respMixedInclude remediationResponse
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, resMixedInclude)), &respMixedInclude))
+	require.Len(t, respMixedInclude.Files, 1)
+	assert.Contains(t, respMixedInclude.Files[0].PatchedYAML, "readOnlyRootFilesystem: true")
+	assert.NotContains(t, respMixedInclude.Files[0].PatchedYAML, "allowPrivilegeEscalation")
+	assert.Equal(t, 1, respMixedInclude.FixedControlInstances)
+	assert.Empty(t, respMixedInclude.UnfixedControls)
 }

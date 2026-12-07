@@ -17,6 +17,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestNormalizeControlID(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{in: "", want: ""},
+		{in: "   ", want: ""},
+		{in: "c-13", want: "C-0013"},
+		{in: "C-13", want: "C-0013"},
+		{in: "C-013", want: "C-0013"},
+		{in: "C-0013", want: "C-0013"},
+		{in: "  c-00013\t", want: "C-0013"},
+		{in: "C-0", want: "C-0000"},
+		{in: "C-0000", want: "C-0000"},
+		{in: "C-10000", want: "C-10000"},
+		{in: "C-010000", want: "C-10000"},
+		{in: "C--13", want: "C--13"},
+		{in: "C-+13", want: "C-+13"},
+		{in: "C-", want: "C-"},
+		{in: "c-0013a", want: "C-0013A"},
+		{in: "cis-3.1.1", want: "CIS-3.1.1"},
+		{in: "custom-01", want: "CUSTOM-01"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			assert.Equal(t, tt.want, NormalizeControlID(tt.in))
+		})
+	}
+}
+
 func TestControlSelector_Selects(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -30,9 +61,13 @@ func TestControlSelector_Selects(t *testing.T) {
 		{name: "include excludes everything else", include: []string{"C-0016"}, controlID: "C-0017", want: false},
 		{name: "include is case-insensitive", include: []string{"c-0016"}, controlID: "C-0016", want: true},
 		{name: "include tolerates surrounding space", include: []string{"  C-0016 "}, controlID: "C-0016", want: true},
+		{name: "include matches differently padded numeric C- ID", include: []string{"C-0013"}, controlID: "C-013", want: true},
 		{name: "skip drops the control", skip: []string{"C-0016"}, controlID: "C-0016", want: false},
 		{name: "skip leaves others alone", skip: []string{"C-0016"}, controlID: "C-0017", want: true},
 		{name: "skip is case-insensitive", skip: []string{"C-0016"}, controlID: "c-0016", want: false},
+		{name: "skip matches differently padded numeric C- ID", include: []string{"C-013", "C-0017"}, skip: []string{"c-13"}, controlID: "C-013", want: false},
+		{name: "skip matches over-padded numeric C- ID", skip: []string{"C-013"}, controlID: "C-00013", want: false},
+		{name: "non-numeric custom IDs keep distinct padding", include: []string{"CUSTOM-01"}, skip: []string{"custom-1"}, controlID: "CUSTOM-01", want: true},
 		{name: "skip wins over include", include: []string{"C-0016"}, skip: []string{"C-0016"}, controlID: "C-0016", want: false},
 		{name: "blank-only include behaves as no filter", include: []string{"", "   "}, controlID: "C-0016", want: true},
 	}

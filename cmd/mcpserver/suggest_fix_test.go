@@ -368,4 +368,49 @@ spec:
 	assert.Equal(t, 1, shortResp.FilesChanged)
 	assert.Contains(t, shortResp.Diff, "allowPrivilegeEscalation: false")
 	assert.NotContains(t, shortResp.Diff, "readOnlyRootFilesystem")
+
+	// Mixed zero-padding across report ("C-013"), control_ids ("C-013"), and
+	// skip_control_ids ("c-13") must skip C-013 consistently in suggest_fix.
+	mixedReport := remediationReport(tmpDir, resObj, remediationFailedControl("C-013", "readOnlyRootFilesystem", ruleSkip), ctrlKeep)
+	mixedBytes, err := json.Marshal(mixedReport)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "mixed-padding-report.json"), mixedBytes, 0600))
+
+	mixedSkipRes, err := ksServer.CallTool(context.Background(), "suggest_fix", map[string]any{
+		"report_path":      "mixed-padding-report.json",
+		"base_path":        tmpDir,
+		"control_ids":      []any{"C-013", "C-0017"},
+		"skip_control_ids": []any{"c-13"},
+	})
+	require.NoError(t, err)
+	require.False(t, mixedSkipRes.IsError)
+
+	var mixedSkipResp suggestFixResponse
+	require.NoError(t, json.Unmarshal([]byte(mixedSkipRes.Content[0].(mcp.TextContent).Text), &mixedSkipResp))
+	assert.Equal(t, 1, mixedSkipResp.FilesChanged)
+	assert.Equal(t, 1, mixedSkipResp.FixedControlInstances)
+	assert.Contains(t, mixedSkipResp.Diff, "allowPrivilegeEscalation: false")
+	assert.NotContains(t, mixedSkipResp.Diff, "readOnlyRootFilesystem")
+	assert.Empty(t, mixedSkipResp.UnfixedControls)
+	for _, item := range mixedSkipResp.Items {
+		assert.NotEqual(t, "C-0013", normalizeControlID(item.Control.ID))
+	}
+
+	// Mixed zero-padding between control_ids ("C-0013") and report ("C-013")
+	// without skipping must select and suggest a diff for the control.
+	mixedIncludeRes, err := ksServer.CallTool(context.Background(), "suggest_fix", map[string]any{
+		"report_path": "mixed-padding-report.json",
+		"base_path":   tmpDir,
+		"control_ids": []any{"C-0013"},
+	})
+	require.NoError(t, err)
+	require.False(t, mixedIncludeRes.IsError)
+
+	var mixedIncludeResp suggestFixResponse
+	require.NoError(t, json.Unmarshal([]byte(mixedIncludeRes.Content[0].(mcp.TextContent).Text), &mixedIncludeResp))
+	assert.Equal(t, 1, mixedIncludeResp.FilesChanged)
+	assert.Equal(t, 1, mixedIncludeResp.FixedControlInstances)
+	assert.Contains(t, mixedIncludeResp.Diff, "readOnlyRootFilesystem: true")
+	assert.NotContains(t, mixedIncludeResp.Diff, "allowPrivilegeEscalation")
+	assert.Empty(t, mixedIncludeResp.UnfixedControls)
 }
