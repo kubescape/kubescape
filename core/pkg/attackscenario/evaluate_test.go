@@ -252,6 +252,25 @@ func TestPartialDomainPreservesKnownResultsAndCoverageUnknown(t *testing.T) {
 	}
 }
 
+func TestResultBudgetKeepsCandidateAndRecordsCoverageGap(t *testing.T) {
+	def := Definition{
+		Name: "partial-budget", Impact: "recon", Ceiling: True,
+		Bind:  map[string]Binding{"subject": {From: "fixture.partial"}},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t", "subject": "$bindings.subject"}}},
+	}
+	report := Evaluate([]Definition{def}, tableProvider{"t": True}, partialBinder{}, Options{MaxResults: 1}, "", "")
+	if len(report.Results) != 1 || report.Results[0].Verdict != True.String() {
+		t.Fatalf("budgeted partial results = %#v", report.Results)
+	}
+	if report.Complete || len(report.CoverageGaps) != 1 {
+		t.Fatalf("coverage metadata = complete:%v gaps:%#v", report.Complete, report.CoverageGaps)
+	}
+	gap := report.CoverageGaps[0]
+	if gap.Scenario != def.Name || gap.Reason != "binding_domain_incomplete" || !reflect.DeepEqual(gap.Missing, []string{"binding:fixture.partial"}) {
+		t.Fatalf("coverage gap = %#v", gap)
+	}
+}
+
 func TestEmptyDomainPrecedenceAndTruncatedEmptyUnknown(t *testing.T) {
 	def := Definition{
 		Name: "empty", Impact: "recon", Ceiling: True,
@@ -484,8 +503,11 @@ func TestReportResultBudgetAddsCoverageUnknown(t *testing.T) {
 		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
 	}
 	report := Evaluate([]Definition{def}, tableProvider{"t": False}, nil, Options{MaxResults: 3}, "", "")
-	if report.Summary.Total != 3 || report.Summary.False != 2 || report.Summary.Unknown != 1 || report.Summary.Truncated != 1 {
+	if report.Summary.Total != 3 || report.Summary.False != 3 || report.Summary.Unknown != 0 || report.Summary.Truncated != 0 {
 		t.Fatalf("budget summary = %#v", report.Summary)
+	}
+	if report.Complete || len(report.CoverageGaps) != 1 || report.CoverageGaps[0].Reason != "binding_search_truncated" || !report.CoverageGaps[0].Truncated {
+		t.Fatalf("budget coverage metadata = complete:%v gaps:%#v", report.Complete, report.CoverageGaps)
 	}
 }
 

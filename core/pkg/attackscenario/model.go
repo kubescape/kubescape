@@ -122,15 +122,23 @@ type ScenarioSummary struct {
 	Total     int    `json:"total"`
 }
 
+type CoverageGap struct {
+	Scenario  string   `json:"scenario"`
+	Reason    string   `json:"reason"`
+	Missing   []string `json:"missing"`
+	Truncated bool     `json:"truncated"`
+}
+
 type Report struct {
-	Format            string   `json:"format"`
-	InputDigest       string   `json:"inputDigest,omitempty"`
-	ContextDigest     string   `json:"contextDigest,omitempty"`
-	ExecutionVerified bool     `json:"executionVerified"`
-	Complete          bool     `json:"complete"`
-	OmittedScenarios  []string `json:"omittedScenarios,omitempty"`
-	Results           []Result `json:"results"`
-	Summary           Summary  `json:"summary"`
+	Format            string        `json:"format"`
+	InputDigest       string        `json:"inputDigest,omitempty"`
+	ContextDigest     string        `json:"contextDigest,omitempty"`
+	ExecutionVerified bool          `json:"executionVerified"`
+	Complete          bool          `json:"complete"`
+	OmittedScenarios  []string      `json:"omittedScenarios,omitempty"`
+	CoverageGaps      []CoverageGap `json:"coverageGaps,omitempty"`
+	Results           []Result      `json:"results"`
+	Summary           Summary       `json:"summary"`
 }
 
 // Provider evaluates a named fact against already-collected, immutable data.

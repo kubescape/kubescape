@@ -74,6 +74,15 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 		results := evaluateDefinition(def, provider, binder, definitionOptions, ceilingMissing)
 		if len(results) > remaining {
 			report.Complete = false
+			coverage := results[len(results)-1]
+			if len(results) == remaining+1 && isCoverageResult(coverage) {
+				report.Results = append(report.Results, results[:remaining]...)
+				report.CoverageGaps = append(report.CoverageGaps, CoverageGap{
+					Scenario: coverage.Scenario, Reason: coverage.Reason,
+					Missing: append([]string(nil), coverage.Missing...), Truncated: coverage.Truncated,
+				})
+				continue
+			}
 			if remaining == 1 {
 				results = []Result{reportLimitResult(def)}
 			} else {
@@ -107,6 +116,10 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 		}
 	}
 	return report
+}
+
+func isCoverageResult(result Result) bool {
+	return result.Reason == "binding_domain_incomplete" || result.Reason == "binding_search_truncated"
 }
 
 func definitionCeiling(def Definition) (Value, []string, bool) {
