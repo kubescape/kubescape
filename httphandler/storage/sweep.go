@@ -181,17 +181,27 @@ func newCollectedKinds(collection Collection) (collectedKinds, bool) {
 
 func (c collectedKinds) covers(labels map[string]string) bool {
 	if labels[helpersv1.RbacResourceMetadataKey] == "true" {
-		// Core discovery failure can omit service accounts from the listed resources.
+		// Core or RBAC discovery failure can omit RBAC or ServiceAccount resources from the listed resources.
 		if _, failed := c.groups[""]; failed {
 			return false
 		}
+		if _, incompleteDiscovery := c.groups["rbac.authorization.k8s.io"]; incompleteDiscovery {
+			return false
+		}
+		anyListed := false
 		for _, gvr := range rbacGVRs {
 			key := groupResource(gvr)
-			if _, listed := c.listed[key]; listed && !c.listedInFull(key) {
+			if _, ok := c.incomplete[key]; ok {
 				return false
 			}
+			if _, listed := c.listed[key]; listed {
+				if !c.listedInFull(key) {
+					return false
+				}
+				anyListed = true
+			}
 		}
-		return true
+		return anyListed
 	}
 	gvr, err := k8sinterface.GetGroupVersionResource(labels[helpersv1.RelatedKindMetadataKey])
 	if err != nil {
@@ -254,8 +264,21 @@ type sweepScope struct {
 // carries no controls, so controlsEvaluated is checked on the full object.
 func (s sweepScope) inScope(meta metav1.ObjectMeta) bool {
 	return compareReportTimes(summaryReportTime(meta.Annotations), s.reportTime) == 1 &&
-		!slices.Contains(s.excluded, meta.Labels[helpersv1.RelatedNamespaceMetadataKey]) &&
+		!s.inExcludedNamespace(meta.Labels) &&
 		s.collected.covers(meta.Labels)
+}
+
+func (s sweepScope) inExcludedNamespace(labels map[string]string) bool {
+	for _, key := range []string{
+		helpersv1.RelatedNamespaceMetadataKey,
+		helpersv1.RoleNamespaceMetadataKey,
+		helpersv1.RoleBindingNamespaceMetadataKey,
+	} {
+		if ns := labels[key]; ns != "" && slices.Contains(s.excluded, ns) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *APIServerStore) deleteIfOrphaned(ctx context.Context, pr *v2.PostureReport, scope sweepScope, candidate *v1beta1.WorkloadConfigurationScanSummary) (bool, error) {
