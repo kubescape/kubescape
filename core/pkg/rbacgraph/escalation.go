@@ -532,10 +532,12 @@ type workloadCapability struct {
 // workloads that selects the ServiceAccount they run as. It is empty when
 // the rule grants none of them.
 //
-// create is a top-level create, so resourceNames cannot authorize it (see
-// ruleGrantsUnnamedCreate). update and patch act on an existing, named
-// object, so a rule restricted to real names still lets its holder repoint
-// those objects -- and only those, which namedOnly records.
+// create is a top-level create, so resourceNames cannot authorize a plain
+// one (see ruleGrantsUnnamedCreate); server-side apply can, but only together
+// with a patch rule, which applyCreateCapabilities pairs up. update and patch
+// act on an existing, named object, so a rule restricted to real names still
+// lets its holder repoint those objects -- and only those, which namedOnly
+// records.
 func serviceAccountCapabilities(rule rbacv1.PolicyRule) []workloadCapability {
 	var caps []workloadCapability
 	for _, w := range serviceAccountWorkloads {
@@ -589,6 +591,15 @@ func (idx *Index) assignServiceAccountEdges(rules []ScopedRule) []EscalationEdge
 		}
 	}
 
+	for _, ns := range ruleNamespaces(idx, rules) {
+		for _, c := range applyCreateCapabilities(rules, ns) {
+			if namedOnlyByNS[ns] == nil {
+				namedOnlyByNS[ns] = map[string]bool{}
+			}
+			namedOnlyByNS[ns][c.description] = c.namedOnly
+		}
+	}
+
 	var edges []EscalationEdge
 	for _, ns := range slices.Sorted(maps.Keys(namedOnlyByNS)) {
 		var via []string
@@ -607,6 +618,84 @@ func (idx *Index) assignServiceAccountEdges(rules []ScopedRule) []EscalationEdge
 		}
 	}
 	return edges
+}
+
+// applyCreateCapabilities returns the workloads that the rules in effect in
+// namespace ns let their holder create only through server-side apply. An
+// apply to an object that does not exist yet is a patch request that creates
+// it, and the API server authorizes that create with the object's own name,
+// so create and patch narrowed by resourceNames to one common name still
+// create that object, with any spec.serviceAccountName. Only the workloads
+// whose template is immutable need this: a named update or patch already
+// repoints the others (see serviceAccountCapabilities). A plain create
+// already counts on its own, so it is not reported twice.
+func applyCreateCapabilities(rules []ScopedRule, ns string) []workloadCapability {
+	var caps []workloadCapability
+	for _, w := range serviceAccountWorkloads {
+		if w.templateMutable || grantsInNamespace(rules, ns, func(rule rbacv1.PolicyRule) bool {
+			return ruleGrantsUnnamedCreate(rule, w.apiGroup, w.resource)
+		}) {
+			continue
+		}
+		if applyCreatesWorkload(rules, ns, w) {
+			caps = append(caps, workloadCapability{
+				description: "create " + w.label() + " through server-side apply",
+				namedOnly:   true,
+			})
+		}
+	}
+	return caps
+}
+
+// applyCreatesWorkload reports whether a create rule and a patch rule in effect
+// in ns reach one common name that an object of w can carry. A patch rule that
+// is not narrowed reaches whatever name the create rule lists. "" and "*" are
+// not names an object can have (see isWorkloadName), so they never count.
+func applyCreatesWorkload(rules []ScopedRule, ns string, w serviceAccountWorkload) bool {
+	for _, create := range rules {
+		if !inEffectIn(create, ns) || !ruleGrants(create.Rule, w.apiGroup, w.resource, "create") {
+			continue
+		}
+		for _, name := range create.Rule.ResourceNames {
+			if !isWorkloadName(w.resource, name) {
+				continue
+			}
+			if grantsInNamespace(rules, ns, func(rule rbacv1.PolicyRule) bool {
+				return ruleGrants(rule, w.apiGroup, w.resource, "patch") &&
+					(len(rule.ResourceNames) == 0 || slices.Contains(rule.ResourceNames, name))
+			}) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// grantsInNamespace reports whether some rule in effect in ns satisfies grants.
+func grantsInNamespace(rules []ScopedRule, ns string, grants func(rbacv1.PolicyRule) bool) bool {
+	for _, sr := range rules {
+		if inEffectIn(sr, ns) && grants(sr.Rule) {
+			return true
+		}
+	}
+	return false
+}
+
+// inEffectIn reports whether sr applies in namespace ns: a cluster-wide rule
+// applies in every namespace, a namespaced one only in its own.
+func inEffectIn(sr ScopedRule, ns string) bool {
+	return sr.Namespace == "" || sr.Namespace == ns
+}
+
+// ruleNamespaces lists, sorted, every namespace some rule in rules targets.
+func ruleNamespaces(idx *Index, rules []ScopedRule) []string {
+	set := map[string]bool{}
+	for _, sr := range rules {
+		for _, ns := range idx.targetNamespaces(sr.Namespace) {
+			set[ns] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(set))
 }
 
 // mintServiceAccountTokenEdges implements the mint-serviceaccount-token
