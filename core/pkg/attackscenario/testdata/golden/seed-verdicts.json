@@ -1,0 +1,131 @@
+[
+  {
+    "ceiling": "UNKNOWN",
+    "executionVerified": false,
+    "missing": [
+      "external.codeReview"
+    ],
+    "mode": "",
+    "reason": "evaluation_incomplete",
+    "scenario": "secret-read-via-operator",
+    "steps": [
+      {"id": "actor-creates-cr", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "operator-can-read-secrets", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "operator-can-watch-kind", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "cross-namespace-secret-reference", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "author-controlled-destination", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "controller-follows-reference", "reason": "outside_static_snapshot", "verdict": "UNKNOWN"},
+      {"id": "exclude-001", "reason": "fixture_actor_cannot_read_secret", "verdict": "FALSE"}
+    ],
+    "verdict": "UNKNOWN"
+  },
+  {
+    "ceiling": "UNKNOWN",
+    "executionVerified": false,
+    "missing": [],
+    "mode": "secret-false",
+    "reason": "required_step_false",
+    "scenario": "secret-read-via-operator",
+    "steps": [
+      {"id": "actor-creates-cr", "reason": "fixture_create_denied", "verdict": "FALSE"},
+      {"id": "operator-can-read-secrets", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "operator-can-watch-kind", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "cross-namespace-secret-reference", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "author-controlled-destination", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "controller-follows-reference", "reason": "outside_static_snapshot", "verdict": "UNKNOWN"},
+      {"id": "exclude-001", "reason": "fixture_actor_cannot_read_secret", "verdict": "FALSE"}
+    ],
+    "verdict": "FALSE"
+  },
+  {
+    "ceiling": "UNKNOWN",
+    "executionVerified": false,
+    "missing": [
+      "heuristic.exploitableVulnerability"
+    ],
+    "mode": "",
+    "reason": "evaluation_incomplete",
+    "scenario": "service-account-token-pivot",
+    "steps": [
+      {"id": "source-reaches-target", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "target-has-token", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "target-has-critical-vulnerability", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "target-vulnerability-is-exploitable", "reason": "heuristic_not_corroborated", "verdict": "UNKNOWN"}
+    ],
+    "verdict": "UNKNOWN"
+  },
+  {
+    "ceiling": "UNKNOWN",
+    "executionVerified": false,
+    "missing": [],
+    "mode": "token-false",
+    "reason": "required_step_false",
+    "scenario": "service-account-token-pivot",
+    "steps": [
+      {"id": "source-reaches-target", "reason": "fixture_network_denied", "verdict": "FALSE"},
+      {"id": "target-has-token", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "target-has-critical-vulnerability", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "target-vulnerability-is-exploitable", "reason": "heuristic_not_corroborated", "verdict": "UNKNOWN"}
+    ],
+    "verdict": "FALSE"
+  },
+  {
+    "ceiling": "UNKNOWN",
+    "executionVerified": false,
+    "missing": [
+      "heuristic.exploitableVulnerability",
+      "identity.token"
+    ],
+    "mode": "token-unknown",
+    "reason": "evaluation_incomplete",
+    "scenario": "service-account-token-pivot",
+    "steps": [
+      {"id": "source-reaches-target", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "target-has-token", "reason": "fixture_token_unknown", "verdict": "UNKNOWN"},
+      {"id": "target-has-critical-vulnerability", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "target-vulnerability-is-exploitable", "reason": "heuristic_not_corroborated", "verdict": "UNKNOWN"}
+    ],
+    "verdict": "UNKNOWN"
+  },
+  {
+    "ceiling": "TRUE",
+    "executionVerified": false,
+    "missing": [],
+    "mode": "",
+    "reason": "requirements_satisfied",
+    "scenario": "failed-control-on-exposed-service",
+    "steps": [
+      {"id": "control-failed", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "service-exposed", "reason": "fixture_true", "verdict": "TRUE"}
+    ],
+    "verdict": "TRUE"
+  },
+  {
+    "ceiling": "TRUE",
+    "executionVerified": false,
+    "missing": [],
+    "mode": "posture-false",
+    "reason": "required_step_false",
+    "scenario": "failed-control-on-exposed-service",
+    "steps": [
+      {"id": "control-failed", "reason": "fixture_true", "verdict": "TRUE"},
+      {"id": "service-exposed", "reason": "fixture_service_internal", "verdict": "FALSE"}
+    ],
+    "verdict": "FALSE"
+  },
+  {
+    "ceiling": "TRUE",
+    "executionVerified": false,
+    "missing": [
+      "posture.controlFailed"
+    ],
+    "mode": "posture-unknown",
+    "reason": "evaluation_incomplete",
+    "scenario": "failed-control-on-exposed-service",
+    "steps": [
+      {"id": "control-failed", "reason": "fixture_control_skipped", "verdict": "UNKNOWN"},
+      {"id": "service-exposed", "reason": "fixture_true", "verdict": "TRUE"}
+    ],
+    "verdict": "UNKNOWN"
+  }
+]
