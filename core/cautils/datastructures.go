@@ -117,8 +117,11 @@ type OPASessionObj struct {
 	// scans can still evaluate the objects a control joins on (ServiceAccounts,
 	// roles and bindings). They are never reported or counted.
 	KindFilterContext map[string]struct{}
-	ResourcesResult   map[string]resourcesresults.Result // resources scan results, map[<resource ID>]<resource result>
-	ResourceSource    map[string]reporthandling.Source   // resources sources, map[<resource ID>]<resource result>
+	// ControllerCandidates maps a live workload to its collected template-equivalent
+	// controller. Both must be evaluated before their rule results can be compared.
+	ControllerCandidates map[string]string                  `json:"-"`
+	ResourcesResult      map[string]resourcesresults.Result // resources scan results, map[<resource ID>]<resource result>
+	ResourceSource       map[string]reporthandling.Source   // resources sources, map[<resource ID>]<resource result>
 	// TerraformSourceLocations maps each resource ID to its Terraform block
 	// and the source positions of fields written in that file. It is
 	// per scan, so scans in one process don't share or overwrite locations.

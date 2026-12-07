@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
@@ -168,8 +169,9 @@ func TestPullResourcesDuringDeploymentRollout(t *testing.T) {
 	}
 	slices.Sort(names)
 	t.Logf("rollout resources: %v", names)
-	assert.Len(t, all, 3)
-	assert.ElementsMatch(t, []string{"web", "old", "mutated"}, names)
+	assert.Len(t, all, 5)
+	assert.Equal(t, []string{"mutated", "new", "old", "old-pod", "web"}, names)
+	assert.Equal(t, []string{"mutated", "old", "web"}, independentWorkloadNames(query, all))
 
 	scanInfo, session := streamingTestSession(ctx)
 	batches := make(chan *cautils.ResourceBatch, 2) // resident plus default namespace
@@ -185,6 +187,24 @@ func TestPullResourcesDuringDeploymentRollout(t *testing.T) {
 		}
 	}
 	assert.ElementsMatch(t, names, streamed)
+	eagerCandidates := make(map[string]string)
+	recordControllerCandidates(eagerCandidates, all, query.workloadRules())
+	assert.Equal(t, eagerCandidates, session.ControllerCandidates)
+}
+
+// Candidate selection only compares the collected workload and its template.
+// The processor must still compare both rule results before dropping a child.
+func independentWorkloadNames(query QueryableResources, all map[string]workloadinterface.IMetadata) []string {
+	candidates := make(map[string]string)
+	recordControllerCandidates(candidates, all, query.workloadRules())
+	var names []string
+	for id, obj := range all {
+		if _, candidate := candidates[id]; !candidate {
+			names = append(names, obj.GetName())
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // Use the shipped rule match metadata so the child and controller can both
@@ -239,12 +259,8 @@ func TestMixedControlReplicationControllerPod(t *testing.T) {
 			query := workloadTestQueryWithNames(t, tc.rules, tc.sameName, "/v1/pods", "/v1/replicationcontrollers")
 			_, all, failures := handler.pullResources(context.Background(), query, &EmptySelector{}, "")
 			require.Empty(t, failures)
-			var names []string
-			for _, obj := range all {
-				names = append(names, obj.GetName())
-			}
-			slices.Sort(names)
-			t.Logf("resources: %v", names)
+			names := independentWorkloadNames(query, all)
+			t.Logf("workloads without equivalent controller templates: %v", names)
 			assert.Equal(t, tc.want, names)
 		})
 	}
@@ -283,12 +299,8 @@ func TestCronJobGeneratedSelector(t *testing.T) {
 	query := workloadTestQuery(t, []string{"host-pid-ipc-privileges"}, "batch/v1/jobs", "batch/v1/cronjobs")
 	_, all, failures := handler.pullResources(context.Background(), query, &EmptySelector{}, "")
 	require.Empty(t, failures)
-	var names []string
-	for _, obj := range all {
-		names = append(names, obj.GetName())
-	}
-	slices.Sort(names)
-	t.Logf("resources: %v", names)
+	names := independentWorkloadNames(query, all)
+	t.Logf("workloads without equivalent controller templates: %v", names)
 	assert.Equal(t, []string{"modified", "nightly", "non-default"}, names)
 }
 
@@ -331,6 +343,9 @@ func TestStatefulSetGeneratedPodFields(t *testing.T) {
 	set := servedResource("apps/v1", "StatefulSet", "default", "db", "db-uid")
 	template := testPod("template", nil).Object["spec"].(map[string]any)
 	set.Object["spec"] = map[string]any{"serviceName": "db-headless", "template": map[string]any{"spec": runtime.DeepCopyJSON(template)}}
+	set.Object["spec"].(map[string]any)["volumeClaimTemplates"] = []any{
+		map[string]any{"metadata": map[string]any{"name": "data"}},
+	}
 	set.Object["status"] = map[string]any{"currentRevision": "db-abc", "updateRevision": "db-abc"}
 	makePod := func(name, ordinal string) *unstructured.Unstructured {
 		pod := testPod(name, map[string]any{
@@ -339,6 +354,7 @@ func TestStatefulSetGeneratedPodFields(t *testing.T) {
 			"controller-revision-hash":           "db-abc",
 		}, ownerRef("apps/v1", "StatefulSet", "db", true))
 		spec := pod.Object["spec"].(map[string]any)
+		spec["volumes"] = []any{map[string]any{"name": "data", "persistentVolumeClaim": map[string]any{"claimName": "data-" + name}}}
 		spec["hostname"] = name
 		spec["subdomain"] = "db-headless"
 		spec["nodeName"] = "worker-1"
@@ -354,21 +370,21 @@ func TestStatefulSetGeneratedPodFields(t *testing.T) {
 	injected := makePod("db-2", "2")
 	injected.SetAnnotations(map[string]string{"test-injected": "true"})
 	withVolume := makePod("db-3", "3")
-	require.NoError(t, unstructured.SetNestedSlice(withVolume.Object, []any{
-		map[string]any{"name": "injected", "emptyDir": map[string]any{}},
-	}, "spec", "volumes"))
-	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), set, equivalent, changed, injected, withVolume)
+	volumes, _, err := unstructured.NestedSlice(withVolume.Object, "spec", "volumes")
+	require.NoError(t, err)
+	require.NoError(t, unstructured.SetNestedSlice(withVolume.Object, append(volumes, map[string]any{"name": "injected", "emptyDir": map[string]any{}}), "spec", "volumes"))
+	otherClaim := makePod("db-4", "4")
+	otherClaim.Object["spec"].(map[string]any)["volumes"] = []any{map[string]any{"name": "data", "persistentVolumeClaim": map[string]any{"claimName": "data-db-0"}}}
+	missing := makePod("db-5", "5")
+	unstructured.RemoveNestedField(missing.Object, "spec", "volumes")
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), set, equivalent, changed, injected, withVolume, otherClaim, missing)
 	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}}
 	query := workloadTestQuery(t, []string{"host-pid-ipc-privileges"}, "apps/v1/statefulsets", "/v1/pods")
 	_, all, failures := handler.pullResources(context.Background(), query, &EmptySelector{}, "")
 	require.Empty(t, failures)
-	var names []string
-	for _, obj := range all {
-		names = append(names, obj.GetName())
-	}
-	slices.Sort(names)
-	t.Logf("resources: %v", names)
-	assert.Equal(t, []string{"db", "db-1", "db-2", "db-3"}, names)
+	names := independentWorkloadNames(query, all)
+	t.Logf("workloads without equivalent controller templates: %v", names)
+	assert.Equal(t, []string{"db", "db-1", "db-2", "db-3", "db-4", "db-5"}, names)
 }
 
 func TestJobDefaultsPreserveWorkQueueSemantics(t *testing.T) {

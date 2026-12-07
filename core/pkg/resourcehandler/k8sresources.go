@@ -238,6 +238,8 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 		return nil, nil, nil, nil, err
 	}
 	sessionObj.KindFilterContext = context
+	sessionObj.ControllerCandidates = make(map[string]string)
+	recordControllerCandidates(sessionObj.ControllerCandidates, allResources, queryableResources.workloadRules())
 	metrics.UpdateKubernetesResourcesCount(ctx, int64(len(allResources)))
 	if needsSupplementalCELNamespaces(scanInfo, sessionObj.Policies) {
 		context, err := k8sHandler.collectSupplementalCELNamespaces(ctx, globalFieldSelectors, namespaceContextTargets(allResources))
@@ -823,6 +825,7 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 
 	// Stream namespace batches in deterministic sorted order, loading one
 	// partition at a time and purging it from disk to bound storage.
+	sessionObj.ControllerCandidates = make(map[string]string)
 	rules := queryableResources.workloadRules()
 	deduplicatedStoredResources := 0
 	for _, ns := range store.Namespaces() {
@@ -838,11 +841,11 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		}
 
 		dedupeServedVersionAliases(batch.K8SResources, batch.AllResources)
-		dedupeControllerChildren(batch.K8SResources, batch.AllResources, rules)
 		batchContext, err := applyKindFilter(batch.K8SResources, batch.AllResources, scanInfo, sessionObj.SingleResourceScan)
 		if err != nil {
 			return err
 		}
+		recordControllerCandidates(sessionObj.ControllerCandidates, batch.AllResources, rules)
 		batch.KindFilterContext = batchContext
 
 		addNamespaceResourceCounts(ctx, batch.AllResources, mapNamespaceToNumberOfResources, residentCountedIDs, batchContext)
@@ -1344,7 +1347,6 @@ func (k8sHandler *K8sResourceHandler) pullResources(ctx context.Context, queryab
 
 	wg.Wait()
 	dedupeServedVersionAliases(k8sResources, allResources)
-	dedupeControllerChildren(k8sResources, allResources, queryableResources.workloadRules())
 	return k8sResources, allResources, failedQueries
 }
 

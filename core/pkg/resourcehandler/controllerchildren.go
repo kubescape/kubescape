@@ -10,7 +10,6 @@ import (
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
-	"github.com/kubescape/kubescape/v4/core/cautils"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -48,7 +47,7 @@ func workloadGVR(obj workloadinterface.IMetadata) string {
 
 // Compare children only after collecting their namespace. During a rollout
 // the current Deployment may no longer describe the ReplicaSets it owns.
-func dedupeControllerChildren(resources cautils.K8SResources, all map[string]workloadinterface.IMetadata, rules map[string]workloadRuleCoverage) {
+func recordControllerCandidates(candidates map[string]string, all map[string]workloadinterface.IMetadata, rules map[string]workloadRuleCoverage) {
 	byUID := make(map[string]workloadinterface.IMetadata)
 	for _, obj := range all {
 		switch obj.GetKind() {
@@ -76,11 +75,8 @@ func dedupeControllerChildren(resources cautils.K8SResources, all map[string]wor
 		}
 		childRules := rules[workloadGVR(obj)].matched
 		if len(childRules) != 0 && rules[workloadGVR(parent)].unfiltered.IsSuperset(childRules) && representedByController(child, parent) {
-			delete(all, id)
+			candidates[id] = parent.GetID()
 		}
-	}
-	for gvr, ids := range resources {
-		resources[gvr] = slices.DeleteFunc(ids, func(id string) bool { return all[id] == nil })
 	}
 }
 
@@ -124,8 +120,8 @@ func representedByController(child unstructured.Unstructured, parent workloadint
 			delete(spec, "nodeName") // Added when the scheduler binds the Pod.
 		}
 		labels, templateLabels := child.GetLabels(), pod.GetLabels()
-		if parent.GetKind() == "StatefulSet" {
-			normalizeStatefulSetPod(child, parent, spec, templateSpec, labels, templateLabels)
+		if parent.GetKind() == "StatefulSet" && !normalizeStatefulSetPod(child, parent, spec, templateSpec, labels, templateLabels) {
+			return false
 		}
 		return reflect.DeepEqual(spec, templateSpec) && maps.Equal(labels, templateLabels) &&
 			maps.Equal(child.GetAnnotations(), pod.GetAnnotations())
@@ -135,14 +131,14 @@ func representedByController(child unstructured.Unstructured, parent workloadint
 
 // Strip only controller-generated identity for a canonical StatefulSet Pod
 // name. Preserve user-specified template values and other labels.
-func normalizeStatefulSetPod(child unstructured.Unstructured, parent workloadinterface.IMetadata, spec, template map[string]any, labels, templateLabels map[string]string) {
+func normalizeStatefulSetPod(child unstructured.Unstructured, parent workloadinterface.IMetadata, spec, template map[string]any, labels, templateLabels map[string]string) bool {
 	ordinal, ok := strings.CutPrefix(child.GetName(), parent.GetName()+"-")
 	if !ok {
-		return
+		return false
 	}
 	index, err := strconv.ParseUint(ordinal, 10, 32)
 	if err != nil || strconv.FormatUint(index, 10) != ordinal {
-		return
+		return false
 	}
 	omitLabel := func(key, expected string) {
 		if _, specified := templateLabels[key]; !specified && expected != "" && labels[key] == expected {
@@ -159,6 +155,64 @@ func normalizeStatefulSetPod(child unstructured.Unstructured, parent workloadint
 	if service, _, _ := unstructured.NestedString(parent.GetObject(), "spec", "serviceName"); service != "" {
 		omitDefault(spec, template, "subdomain", service)
 	}
+	return normalizeClaimVolumes(child.GetName(), parent.GetObject(), spec, template)
+}
+
+func normalizeClaimVolumes(podName string, parent, spec, template map[string]any) bool {
+	// The StatefulSet controller prepends one PVC volume for each claim
+	// template, replacing any template volume with the same name. Its order
+	// across claims is unspecified. Require every generated claim exactly once.
+	claims, _, err := unstructured.NestedSlice(parent, "spec", "volumeClaimTemplates")
+	if err != nil {
+		return false
+	}
+	if len(claims) == 0 {
+		return true
+	}
+	expected := sets.New[string]()
+	for _, claim := range claims {
+		obj, _ := claim.(map[string]any)
+		name, _, _ := unstructured.NestedString(obj, "metadata", "name")
+		if name == "" || expected.Has(name) {
+			return false
+		}
+		expected.Insert(name)
+	}
+	volumes, _ := spec["volumes"].([]any)
+	seen := sets.New[string]()
+	var other []any
+	for _, volume := range volumes {
+		v, _ := volume.(map[string]any)
+		name, _ := v["name"].(string)
+		if !expected.Has(name) {
+			other = append(other, volume)
+			continue
+		}
+		claim, _ := v["persistentVolumeClaim"].(map[string]any)
+		if claim["readOnly"] == false {
+			delete(claim, "readOnly") // Explicit false is the API default.
+		}
+		if len(v) != 2 || len(claim) != 1 || claim["claimName"] != name+"-"+podName || seen.Has(name) {
+			return false
+		}
+		seen.Insert(name)
+	}
+	if !seen.Equal(expected) {
+		return false
+	}
+	declared, _ := template["volumes"].([]any)
+	declared = slices.DeleteFunc(declared, func(value any) bool {
+		v, _ := value.(map[string]any)
+		name, _ := v["name"].(string)
+		return expected.Has(name)
+	})
+	if len(other) == 0 && len(declared) == 0 {
+		delete(spec, "volumes")
+		delete(template, "volumes")
+	} else {
+		spec["volumes"], template["volumes"] = other, declared
+	}
+	return true
 }
 
 func omitDefault(spec, template map[string]any, key string, value any) {
