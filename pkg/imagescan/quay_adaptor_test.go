@@ -257,12 +257,13 @@ func TestQuayAdaptor_Login(t *testing.T) {
 	defer server.Close()
 
 	tests := []struct {
-		name        string
-		registry    string
-		credentials RegistryCredentials
-		options     []QuayAdaptorOption
-		wantErr     bool
-		errMsg      string
+		name          string
+		registry      string
+		credentials   RegistryCredentials
+		options       []QuayAdaptorOption
+		wantErr       bool
+		errMsg        string
+		omitAuthority bool
 	}{
 		{
 			name:        "valid registry with bearer token",
@@ -329,12 +330,13 @@ func TestQuayAdaptor_Login(t *testing.T) {
 			errMsg:      "failed to connect to quay registry",
 		},
 		{
-			name:        "rejects credentials when authority does not match registry host",
-			registry:    server.URL,
-			credentials: RegistryCredentials{Authority: "other-registry.com", Token: "valid-token"},
-			options:     []QuayAdaptorOption{WithInsecureHTTPCredentials()},
-			wantErr:     true,
-			errMsg:      "credentials authority \"other-registry.com\" does not match registry host",
+			name:          "rejects credentials when authority does not match registry host",
+			registry:      server.URL,
+			credentials:   RegistryCredentials{Authority: "other-registry.com", Token: "valid-token"},
+			options:       []QuayAdaptorOption{WithInsecureHTTPCredentials()},
+			wantErr:       true,
+			errMsg:        fmt.Sprintf("credentials authority does not match registry host %q", strings.TrimPrefix(server.URL, "http://")),
+			omitAuthority: true,
 		},
 		{
 			name:        "accepts credentials when authority matches registry host",
@@ -352,6 +354,9 @@ func TestQuayAdaptor_Login(t *testing.T) {
 			if tt.wantErr {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.errMsg)
+				if tt.omitAuthority {
+					assert.NotContains(t, err.Error(), tt.credentials.Authority)
+				}
 			} else {
 				require.NoError(t, err)
 			}

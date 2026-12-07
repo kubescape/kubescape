@@ -100,7 +100,7 @@ func validateRegistryLoginSecurity(scheme, host string, credentials RegistryCred
 	if trimmedAuth := strings.TrimSpace(credentials.Authority); trimmedAuth != "" {
 		_, authHost, err := parseRegistryHostAndScheme(trimmedAuth)
 		if err != nil || !strings.EqualFold(authHost, host) {
-			return fmt.Errorf("credentials authority %q does not match registry host %q", credentials.Authority, host)
+			return fmt.Errorf("credentials authority does not match registry host %q", host)
 		}
 	}
 	if strings.EqualFold(scheme, "http") && credentials.hasAuthenticator() && !allowInsecureHTTP {
