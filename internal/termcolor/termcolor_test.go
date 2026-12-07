@@ -183,6 +183,11 @@ func TestBuilder(t *testing.T) {
 		// gchalk cannot parse 200 and leaves color off; FORCE_COLOR selects true color.
 		t.Setenv("FORCE_COLOR", "200")
 		gchalk.SetLevel(gchalk.LevelNone)
+		// Stand in for a console that handles ANSI sequences, since the real
+		// check fails on Windows when test output is redirected.
+		orig := virtualTerminal
+		t.Cleanup(func() { virtualTerminal = orig })
+		virtualTerminal = func() bool { return true }
 		assert.Equal(t, gchalk.LevelAnsi16m, Builder(true).GetLevel())
 	})
 
