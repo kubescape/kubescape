@@ -404,6 +404,9 @@ func TestExternalAndHeuristicFactsStayUnknown(t *testing.T) {
 	if report.Results[0].Verdict != Unknown.String() || report.Results[0].Reason != "definition_ceiling_unknown" {
 		t.Fatalf("decisive any escaped definition ceiling: %#v", report.Results[0])
 	}
+	if !reflect.DeepEqual(report.Results[0].Missing, []string{"heuristic.likelyReachable"}) {
+		t.Fatalf("ceiling evidence gap = %#v", report.Results[0].Missing)
+	}
 }
 
 func TestResolveOnlyExpandsExplicitBindingReferences(t *testing.T) {

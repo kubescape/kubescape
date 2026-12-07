@@ -61,7 +61,7 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 			}
 			break
 		}
-		ceiling, valid := definitionCeiling(def)
+		ceiling, ceilingMissing, valid := definitionCeiling(def)
 		def.Ceiling = ceiling
 		if !valid {
 			report.Results = append(report.Results, invalidDefinitionResult(def))
@@ -71,7 +71,7 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 		if definitionOptions.MaxBindings < 1 || definitionOptions.MaxBindings > remaining {
 			definitionOptions.MaxBindings = remaining
 		}
-		results := evaluateDefinition(def, provider, binder, definitionOptions)
+		results := evaluateDefinition(def, provider, binder, definitionOptions, ceilingMissing)
 		if len(results) > remaining {
 			report.Complete = false
 			if remaining == 1 {
@@ -109,35 +109,37 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 	return report
 }
 
-func definitionCeiling(def Definition) (Value, bool) {
+func definitionCeiling(def Definition) (Value, []string, bool) {
 	if len(def.Steps) == 0 {
-		return Unknown, false
+		return Unknown, nil, false
 	}
-	nodes, nonSnapshot := 0, false
+	nodes := 0
+	var nonSnapshot []string
 	for _, step := range def.Steps {
 		seen, valid := inspectExpression(step.Require, 0, &nodes)
 		if !valid {
-			return Unknown, false
+			return Unknown, nil, false
 		}
-		nonSnapshot = nonSnapshot || seen
+		nonSnapshot = append(nonSnapshot, seen...)
 	}
 	for _, expr := range def.Exclude {
 		seen, valid := inspectExpression(expr, 0, &nodes)
 		if !valid {
-			return Unknown, false
+			return Unknown, nil, false
 		}
-		nonSnapshot = nonSnapshot || seen
+		nonSnapshot = append(nonSnapshot, seen...)
 	}
-	if def.Ceiling != True || nonSnapshot {
-		return Unknown, true
+	nonSnapshot = uniqueSorted(nonSnapshot)
+	if def.Ceiling != True || len(nonSnapshot) > 0 {
+		return Unknown, nonSnapshot, true
 	}
-	return True, true
+	return True, nil, true
 }
 
-func inspectExpression(expr map[string]any, depth int, nodes *int) (bool, bool) {
+func inspectExpression(expr map[string]any, depth int, nodes *int) ([]string, bool) {
 	*nodes++
 	if *nodes > maxExpressionNodes || depth > maxExpressionDepth {
-		return false, false
+		return nil, false
 	}
 	operators := 0
 	for _, key := range []string{"fact", "all", "any"} {
@@ -146,17 +148,20 @@ func inspectExpression(expr map[string]any, depth int, nodes *int) (bool, bool) 
 		}
 	}
 	if operators != 1 {
-		return false, false
+		return nil, false
 	}
 	if raw, present := expr["fact"]; present {
 		name, ok := raw.(string)
 		if !ok || name == "" {
-			return false, false
+			return nil, false
 		}
-		return strings.HasPrefix(name, "external.") || strings.HasPrefix(name, "heuristic."), true
+		if strings.HasPrefix(name, "external.") || strings.HasPrefix(name, "heuristic.") {
+			return []string{name}, true
+		}
+		return nil, true
 	}
 	if len(expr) != 1 {
-		return false, false
+		return nil, false
 	}
 	key := "all"
 	if _, present := expr["any"]; present {
@@ -164,21 +169,21 @@ func inspectExpression(expr map[string]any, depth int, nodes *int) (bool, bool) 
 	}
 	children, ok := expr[key].([]any)
 	if !ok || len(children) == 0 || len(children) > 64 {
-		return false, false
+		return nil, false
 	}
-	nonSnapshot := false
+	var nonSnapshot []string
 	for _, raw := range children {
 		child, ok := raw.(map[string]any)
 		if !ok {
-			return false, false
+			return nil, false
 		}
 		seen, valid := inspectExpression(child, depth+1, nodes)
 		if !valid {
-			return false, false
+			return nil, false
 		}
-		nonSnapshot = nonSnapshot || seen
+		nonSnapshot = append(nonSnapshot, seen...)
 	}
-	return nonSnapshot, true
+	return uniqueSorted(nonSnapshot), true
 }
 
 func reportLimitResult(def Definition) Result {
@@ -224,7 +229,7 @@ func (r Report) SummariesByScenario() []ScenarioSummary {
 	return out
 }
 
-func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Options) []Result {
+func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Options, ceilingMissing []string) []Result {
 	if len(def.Steps) == 0 {
 		return []Result{invalidDefinitionResult(def)}
 	}
@@ -284,6 +289,7 @@ func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Op
 		// can never claim a statically verified TRUE result.
 		if value == True && def.Ceiling != True {
 			value, status, reason = Unknown, StatusInputMissing, "definition_ceiling_unknown"
+			result.Missing = uniqueSorted(append(result.Missing, ceilingMissing...))
 		}
 		result.Verdict, result.Status, result.Reason = value.String(), status, reason
 		results = append(results, result)
