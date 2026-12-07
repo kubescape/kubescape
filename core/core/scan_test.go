@@ -2946,4 +2946,67 @@ func TestGetOutputPrinters_OutputSafetyRejectsHelmignoreOverwrite(t *testing.T) 
 		require.NoError(t, err)
 		assert.Equal(t, helmignoreContent, got)
 	})
+
+	t.Run("nested globstar with symlinked output", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink test skipped on Windows")
+		}
+		dir := t.TempDir()
+		chartDir := filepath.Join(dir, "group", "app", "chart")
+		require.NoError(t, os.MkdirAll(chartDir, 0o755))
+		helmignorePath := filepath.Join(chartDir, ".helmignore")
+		require.NoError(t, os.WriteFile(helmignorePath, helmignoreContent, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "cm.yaml"), manifestContent, 0o600))
+
+		output := filepath.Join(dir, "out.json")
+		require.NoError(t, os.Symlink(helmignorePath, output))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.JsonFormat,
+			Output:        output,
+			InputPatterns: []string{filepath.Join(dir, "**", ".helmignore")},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite")
+		assert.Nil(t, printers)
+
+		got, err := os.ReadFile(helmignorePath)
+		require.NoError(t, err)
+		assert.Equal(t, helmignoreContent, got)
+	})
+
+	t.Run("fixed-depth nested glob through symlinked directory with hardlink output", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink directory test skipped on Windows")
+		}
+		dir := t.TempDir()
+		realDir := filepath.Join(dir, "real")
+		appsDir := filepath.Join(dir, "apps")
+		require.NoError(t, os.MkdirAll(realDir, 0o755))
+		require.NoError(t, os.MkdirAll(appsDir, 0o755))
+		helmignorePath := filepath.Join(realDir, ".helmignore")
+		require.NoError(t, os.WriteFile(helmignorePath, helmignoreContent, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(realDir, "cm.yaml"), manifestContent, 0o600))
+		require.NoError(t, os.Symlink(realDir, filepath.Join(appsDir, "chart-link")))
+
+		output := filepath.Join(dir, "out.json")
+		require.NoError(t, os.Link(helmignorePath, output))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.JsonFormat,
+			Output:        output,
+			InputPatterns: []string{filepath.Join(appsDir, "*", ".helmignore")},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite")
+		assert.Nil(t, printers)
+
+		got, err := os.ReadFile(helmignorePath)
+		require.NoError(t, err)
+		assert.Equal(t, helmignoreContent, got)
+	})
 }
