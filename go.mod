@@ -54,7 +54,7 @@ require (
 	github.com/johnfercher/maroto/v2 v2.4.4
 	github.com/json-iterator/go v1.1.12
 	github.com/jwalton/gchalk v1.3.0
-	github.com/klauspost/compress v1.20.3
+	github.com/klauspost/compress v1.20.5
 	github.com/kubescape/backend v0.0.54
 	github.com/kubescape/go-git-url v0.0.33
 	github.com/kubescape/go-logger v0.0.35
