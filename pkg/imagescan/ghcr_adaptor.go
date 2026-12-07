@@ -155,6 +155,15 @@ func (a *GHCRAdaptor) DescribeAdaptor() string {
 
 // Login configures the GHCR registry host, API base URL, and optional bearer token.
 func (a *GHCRAdaptor) Login(ctx context.Context, registry string, credentials RegistryCredentials) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	// Invalidate any previous session immediately so failed re-login does not leave stale authenticated state
+	a.registryHost = ""
+	a.apiBaseURL = ""
+	a.token = ""
+	a.httpClient = nil
+
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -193,12 +202,10 @@ func (a *GHCRAdaptor) Login(ctx context.Context, registry string, credentials Re
 
 	client := registryAPIHTTPClient(a.config.HTTPClient)
 
-	a.mu.Lock()
 	a.registryHost = host
 	a.apiBaseURL = strings.TrimRight(apiBase, "/")
 	a.token = token
 	a.httpClient = client
-	a.mu.Unlock()
 	return nil
 }
 

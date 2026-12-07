@@ -51,6 +51,9 @@ func (idx *Index) allowsIngress(src, dst Endpoint, port *PortSpec) Decision {
 	if idx == nil {
 		return allow("destination is not ingress-isolated by any NetworkPolicy (default allow)", "")
 	}
+	if d, hit := idx.calicoDecision(Ingress, dst, src, port); hit {
+		return d
+	}
 	cilium := idx.ciliumPolicies(dst, Ingress)
 	if d, hit := idx.ciliumDenied(cilium, Ingress, dst, src, port); hit {
 		return d
@@ -123,6 +126,9 @@ func (idx *Index) AllowsEgress(src, dst Endpoint, port *PortSpec) Decision {
 func (idx *Index) allowsEgress(src, dst Endpoint, port *PortSpec) Decision {
 	if idx == nil {
 		return allow("source is not egress-isolated by any NetworkPolicy (default allow)", "")
+	}
+	if d, hit := idx.calicoDecision(Egress, src, dst, port); hit {
+		return d
 	}
 	cilium := idx.ciliumPolicies(src, Egress)
 	if d, hit := idx.ciliumDenied(cilium, Egress, src, dst, port); hit {
@@ -307,6 +313,12 @@ func (idx *Index) reachabilityPorts(src, dst Endpoint) []int32 {
 	}
 	for _, entries := range ciliumPorts(idx.ciliumPolicies(dst, Ingress), Ingress) {
 		collect(entries)
+	}
+	for _, p := range append(calicoPorts(idx.calico.relevance(src, Egress).active, Egress), calicoPorts(idx.calico.relevance(dst, Ingress).active, Ingress)...) {
+		add(p.lo)
+		if p.hi < 65535 {
+			add(p.hi + 1)
+		}
 	}
 	slices.Sort(ports)
 	return slices.Compact(ports)

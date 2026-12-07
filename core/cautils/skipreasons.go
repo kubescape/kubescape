@@ -23,7 +23,8 @@ const (
 func IsFixedSkipReason(reason string) bool {
 	switch reason {
 	case kustomizeNotRenderedReason, kustomizeOutsideWorkspaceReason, kustomizeNotInBuildReason, workspaceEscapeReason,
-		terraformNotRenderedReason, terraformOverridesNotAppliedReason, terraformModuleCallNotRenderedReason, terraformModuleCallLimitReachedReason:
+		terraformNotRenderedReason, terraformOverridesNotAppliedReason, terraformModuleCallNotRenderedReason, terraformModuleCallLimitReachedReason,
+		terraformModuleOutsideInputReason:
 		return true
 	}
 	count, ok := strings.CutSuffix(reason, terraformUnresolvedResourcesReasonSuffix)

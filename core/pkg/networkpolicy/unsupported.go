@@ -326,13 +326,14 @@ func (idx *Index) WithUnsupportedPolicies(u UnsupportedPolicies) *Index {
 // rebuildUnsupported derives the unsupported-policy index from the policies
 // handed to WithUnsupportedPolicies, minus those WithCiliumPolicies took over:
 // a Cilium policy it knows is evaluated or scoped by it, not widened by
-// namespace alone. The order of the two With calls does not matter.
+// namespace alone, and likewise for Calico. The order of the With calls does
+// not matter.
 func (idx *Index) rebuildUnsupported() {
 	u := idx.unsupportedIn
-	if idx.cilium != nil {
+	if idx.cilium != nil || idx.calico != nil {
 		kept := make([]UnsupportedPolicy, 0, len(u.Policies))
 		for _, p := range u.Policies {
-			if !idx.cilium.knows(p) {
+			if !idx.cilium.knows(p) && !idx.calico.knows(p) {
 				kept = append(kept, p)
 			}
 		}
@@ -350,7 +351,8 @@ func (idx *Index) applyUncertainty(d Decision, ep Endpoint, dir Direction) Decis
 		return d
 	}
 	rel := idx.cilium.unresolved(idx, ep, dir)
-	e := idx.unsupported.forEndpointWith(ep, rel.maybe)
+	cal := idx.calico.relevance(ep, dir)
+	e := idx.unsupported.forEndpointWith(ep, append(slices.Clone(rel.maybe), cal.maybe...))
 	if e.uncertainty.Code == "" {
 		return d
 	}
@@ -359,11 +361,16 @@ func (idx *Index) applyUncertainty(d Decision, ep Endpoint, dir Direction) Decis
 		d.Reason += "; " + e.note
 		return d
 	}
-	// Name what actually produced the outcome: a Cilium policy that was
-	// evaluated for this endpoint took part, so it was not NetworkPolicy alone.
+	// Name what actually produced the outcome: a Cilium or Calico policy that
+	// was evaluated for this endpoint took part, so it was not NetworkPolicy alone.
 	evaluated := "NetworkPolicy"
-	if len(rel.active) > 0 {
+	switch {
+	case len(rel.active) > 0 && len(cal.active) > 0:
+		evaluated = "NetworkPolicy, Cilium policy and Calico policy"
+	case len(rel.active) > 0:
 		evaluated = "NetworkPolicy and Cilium policy"
+	case len(cal.active) > 0:
+		evaluated = "NetworkPolicy and Calico policy"
 	}
 	d.Reason = fmt.Sprintf("%s; %s evaluation alone gave %s: %s", e.note, evaluated, d.Verdict, d.Reason)
 	d.Verdict = Unknown
@@ -375,14 +382,18 @@ func (idx *Index) applyUncertainty(d Decision, ep Endpoint, dir Direction) Decis
 // changing its Level, which is defined by NetworkPolicy rules alone. Consumers
 // must treat an Exposure with a non-zero Uncertainty as possibly misstated.
 //
-// Exposure does not model Cilium policy at all, so every Cilium policy that
-// may select ep for dir counts here, whether or not Reaches would evaluate it.
+// Exposure does not model Cilium or Calico policy at all, so every such policy
+// that may select ep for dir counts here, whether or not Reaches would evaluate it.
 func (idx *Index) applyExposureUncertainty(x Exposure, ep Endpoint, dir Direction) Exposure {
 	if idx == nil {
 		return x
 	}
 	rel := idx.cilium.unresolved(idx, ep, dir)
-	if e := idx.unsupported.forEndpointWith(ep, append(rel.identities(), rel.maybe...)); e.uncertainty.Code != "" {
+	cal := idx.calico.relevance(ep, dir)
+	extra := append(rel.identities(), rel.maybe...)
+	extra = append(extra, cal.identities()...)
+	extra = append(extra, cal.maybe...)
+	if e := idx.unsupported.forEndpointWith(ep, extra); e.uncertainty.Code != "" {
 		x.Uncertainty = e.uncertainty
 		x.Reason += "; " + e.note
 	}

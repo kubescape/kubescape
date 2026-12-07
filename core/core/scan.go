@@ -1262,14 +1262,14 @@ func resolveClusterContext(scanInfo *cautils.ScanInfo) error {
 
 func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx context.Context, resultsHandling *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, k8sApi *k8sinterface.KubernetesApi) error {
 	var scanningContext cautils.ScanningContext
+	var platformOverride string
+	var registryMapping map[string]string
 	if scanInfo != nil {
 		scanningContext = scanInfo.GetScanningContext()
-	}
-	platformOverride := ""
-	if scanInfo != nil {
 		platformOverride = scanInfo.ImagePlatform
+		registryMapping = scanInfo.RegistryMapping
 	}
-	imagesToScan, imageToCreds, containerErrors := collectImageScanTargets(scanType, scanData, ctx, scanningContext, k8sApi, platformOverride)
+	imagesToScan, imageToCreds, containerErrors := collectImageScanTargetsWithMapping(scanType, scanData, ctx, scanningContext, k8sApi, platformOverride, registryMapping)
 	if imagesToScan.IsEmpty() {
 		return errors.Join(containerErrors...)
 	}
@@ -1291,7 +1291,7 @@ func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx
 	// Deferred into the joined error so image results are still collected first.
 	staleDBErr := imagescan.EnforceDBAge(svc, shouldUpdate, failOnStale, maxDBAge)
 	defaultCreds := registryCredentialsFromScanInfo(scanInfo)
-	jobs := buildWorkloadImageScanJobs(imagesToScan, imageToCreds, defaultCreds, scanInfo.RegistryMapping)
+	jobs := buildWorkloadImageScanJobs(imagesToScan, imageToCreds, defaultCreds, registryMapping)
 
 	concurrency := scanInfo.ImageScanConcurrency
 	if concurrency <= 0 {
@@ -1303,9 +1303,10 @@ func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx
 
 // buildWorkloadImageScanJobs turns the collected targets into scan jobs, ordered by
 // image and then platform. Credentials resolved from a workload's
-// imagePullSecrets win, in the order collectImageScanTargets put them in, which
-// is the order the scan tries them; the CLI registry credentials are used only
-// when none resolved for the image.
+// imagePullSecrets win per registry host, in the order collectImageScanTargets
+// put them in, which is the order the scan tries them; the CLI registry
+// credentials are evaluated independently for the original and mapped mirror
+// hosts and added when no workload credential resolved for that host.
 func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageToCreds map[string][]imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, registryMapping map[string]string) []ImageScanJob {
 	jobs := make([]ImageScanJob, 0, imagesToScan.Cardinality())
 	for target := range imagesToScan.Iter() {
@@ -1315,7 +1316,7 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 			credsList = append(credsList, resolvedCreds...)
 		}
 
-		if len(credsList) == 0 && (defaultCreds.Token != "" || defaultCreds.Username != "" || defaultCreds.Password != "") {
+		if shouldAppendDefaultCreds(credsList, defaultCreds, img, registryMapping) {
 			credsList = append(credsList, defaultCreds)
 		}
 
@@ -1334,6 +1335,43 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 		return jobs[i].Platform < jobs[j].Platform
 	})
 	return jobs
+}
+
+func shouldAppendDefaultCreds(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, registryMapping map[string]string) bool {
+	if defaultCreds.Token == "" && defaultCreds.Username == "" && defaultCreds.Password == "" {
+		return false
+	}
+	if len(credsList) == 0 {
+		return true
+	}
+	if cliCredsFillRegistryGap(credsList, defaultCreds, image) {
+		return true
+	}
+	if len(registryMapping) == 0 {
+		return false
+	}
+	mappedImage, matched, err := applyRegistryMapping(image, registryMapping)
+	if err != nil || !matched {
+		return false
+	}
+	return cliCredsFillRegistryGap(credsList, defaultCreds, mappedImage)
+}
+
+func cliCredsFillRegistryGap(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string) bool {
+	host, ok := imageRegistryHost(image)
+	if !ok {
+		return false
+	}
+	return credentialsMatchRegistry(defaultCreds, host) && !hasCredentialsForRegistry(credsList, host)
+}
+
+func hasCredentialsForRegistry(credsList []imagescan.RegistryCredentials, host string) bool {
+	for _, creds := range credsList {
+		if credentialsMatchRegistry(creds, host) {
+			return true
+		}
+	}
+	return false
 }
 
 func scanImageJobsWithDiscoveryErrors(ctx context.Context, svc imageScanService, concurrency int, jobs []ImageScanJob, resultsHandling *resultshandling.ResultsHandler, discoveryErrors []error) error {
@@ -1375,6 +1413,10 @@ func scanImageJobs(ctx context.Context, svc imageScanService, concurrency int, j
 }
 
 func collectImageScanTargets(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx context.Context, scanningContext cautils.ScanningContext, k8sApi *k8sinterface.KubernetesApi, platformOverride string) (mapset.Set[ImageScanTarget], map[string][]imagescan.RegistryCredentials, []error) {
+	return collectImageScanTargetsWithMapping(scanType, scanData, ctx, scanningContext, k8sApi, platformOverride, nil)
+}
+
+func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx context.Context, scanningContext cautils.ScanningContext, k8sApi *k8sinterface.KubernetesApi, platformOverride string, registryMapping map[string]string) (mapset.Set[ImageScanTarget], map[string][]imagescan.RegistryCredentials, []error) {
 	imagesToScan := mapset.NewSet[ImageScanTarget]()
 	resolvedCreds := make(map[string][]registryCredential)
 	var containerErrors []error
@@ -1422,6 +1464,11 @@ func collectImageScanTargets(scanType cautils.ScanTypes, scanData *cautils.OPASe
 				})
 			}
 			resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, wl, image)...)
+			if len(registryMapping) > 0 {
+				if mappedImage, matched, err := applyRegistryMapping(image, registryMapping); err == nil && matched {
+					resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, wl, mappedImage)...)
+				}
+			}
 		}
 	}
 

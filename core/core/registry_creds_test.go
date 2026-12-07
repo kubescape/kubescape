@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -963,4 +964,162 @@ func TestImageScanTriesEveryPullSecretCredential(t *testing.T) {
 			assert.Equal(t, tt.wantAttempts, svc.attempts)
 		})
 	}
+}
+
+func TestCollectImageScanTargetsWithMappingResolvesMappedPullSecrets(t *testing.T) {
+	const (
+		origImage   = "internal.registry.svc:5000/team-a/app:1.0"
+		mappedImage = "mirror.example.com/team-a/app:1.0"
+	)
+	mapping := map[string]string{"internal.registry.svc:5000": "mirror.example.com"}
+
+	t.Run("extracts pull secret matching mapped host only", func(t *testing.T) {
+		k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(
+			dockerConfigSecret(t, "mirror-pull", registryAuth{"mirror.example.com", "mirror-user"}),
+		)}
+		scanData := cautils.NewOPASessionObjMock()
+		workload := podPullingImage("app", "default", origImage, "mirror-pull")
+		scanData.AllResources[workload.GetID()] = workload
+
+		targets, creds, errs := collectImageScanTargetsWithMapping(
+			cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "", mapping,
+		)
+		require.Empty(t, errs)
+		assert.True(t, targets.Contains(ImageScanTarget{Image: origImage}))
+		assert.Equal(t, []imagescan.RegistryCredentials{{
+			Authority: "mirror.example.com",
+			Username:  "mirror-user",
+			Password:  containerTypesPlaceholderPassword,
+		}}, creds[origImage])
+	})
+
+	t.Run("combines original and mapped pull secrets across secret types in kubelet order", func(t *testing.T) {
+		k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(
+			pullSecretObject("orig-dockercfg", "default", corev1.SecretTypeDockercfg, map[string][]byte{
+				corev1.DockerConfigKey: dockerAuths(t, registryAuth{"internal.registry.svc:5000", "orig-user"}),
+			}),
+			dockerConfigSecret(t, "mirror-secrets",
+				registryAuth{"*.example.com", "wildcard-user"},
+				registryAuth{"mirror.example.com", "mirror-host"},
+				registryAuth{"mirror.example.com/team-a", "stale-path"},
+			),
+		)}
+		scanData := cautils.NewOPASessionObjMock()
+		workload := podPullingImage("app", "default", origImage, "orig-dockercfg", "mirror-secrets")
+		scanData.AllResources[workload.GetID()] = workload
+
+		targets, creds, errs := collectImageScanTargetsWithMapping(
+			cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "", mapping,
+		)
+		require.Empty(t, errs)
+		jobs := buildWorkloadImageScanJobs(targets, creds, imagescan.RegistryCredentials{}, mapping)
+		require.Len(t, jobs, 1)
+
+		var recorded []string
+		svc := &mappingRecordingImageScanService{
+			scanFn: func(_ context.Context, image string, c imagescan.RegistryCredentials) (*cautils.ImageScanData, error) {
+				recorded = append(recorded, image+"="+c.Username+"@"+c.Authority)
+				if image == origImage {
+					return nil, &net.DNSError{Err: "no such host", Name: "internal.registry.svc"}
+				}
+				if c.Authority != "mirror.example.com" || c.Username != "mirror-host" {
+					return nil, errors.New("UNAUTHORIZED: authentication required")
+				}
+				return &cautils.ImageScanData{Image: image}, nil
+			},
+		}
+
+		res, err := scanWithRegistryMapping(
+			context.Background(), svc, jobs[0].Image, jobs[0].RegistryCredentials, jobs[0].RegistryMapping, nil, nil, "",
+		)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, mappedImage, res.Image)
+		assert.Equal(t, []string{
+			origImage + "=orig-user@internal.registry.svc:5000",
+			mappedImage + "=stale-path@mirror.example.com",
+			mappedImage + "=mirror-host@mirror.example.com",
+		}, recorded)
+	})
+
+	t.Run("normalizes Docker Hub shorthand before resolving mapped path secret", func(t *testing.T) {
+		k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(
+			dockerConfigSecret(t, "mirror-pull", registryAuth{"mirror.example.com/library", "mirror-lib"}),
+		)}
+		scanData := cautils.NewOPASessionObjMock()
+		workload := podPullingImage("web", "default", "nginx:1.25", "mirror-pull")
+		scanData.AllResources[workload.GetID()] = workload
+
+		_, creds, errs := collectImageScanTargetsWithMapping(
+			cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "",
+			map[string]string{"docker.io": "mirror.example.com"},
+		)
+		require.Empty(t, errs)
+		assert.Equal(t, []imagescan.RegistryCredentials{{
+			Authority: "mirror.example.com",
+			Username:  "mirror-lib",
+			Password:  containerTypesPlaceholderPassword,
+		}}, creds["nginx:1.25"])
+	})
+
+	t.Run("mirror-only pull secret retains original-host CLI credentials for reachable private original registry", func(t *testing.T) {
+		k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(
+			dockerConfigSecret(t, "mirror-pull", registryAuth{"mirror.example.com", "mirror-user"}),
+		)}
+		scanData := cautils.NewOPASessionObjMock()
+		workload := podPullingImage("app", "default", origImage, "mirror-pull")
+		scanData.AllResources[workload.GetID()] = workload
+
+		targets, creds, errs := collectImageScanTargetsWithMapping(
+			cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "", mapping,
+		)
+		require.Empty(t, errs)
+		cliOrigCreds := imagescan.RegistryCredentials{
+			Authority: "internal.registry.svc:5000",
+			Username:  "cli-orig-user",
+			Password:  containerTypesPlaceholderPassword,
+		}
+		jobs := buildWorkloadImageScanJobs(targets, creds, cliOrigCreds, mapping)
+		require.Len(t, jobs, 1)
+
+		svc := &stereoscopeAuthImageScanService{
+			acceptedUserBy: map[string]string{"internal.registry.svc:5000": "cli-orig-user"},
+		}
+		res, err := scanWithRegistryMapping(
+			context.Background(), svc, jobs[0].Image, jobs[0].RegistryCredentials, jobs[0].RegistryMapping, nil, nil, "",
+		)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, origImage, res.Image)
+		assert.Equal(t, []string{
+			origImage + "[cli-orig-user](rawAuth=internal.registry.svc:5000)",
+		}, svc.attempts)
+	})
+
+	t.Run("offline scans do not read cluster pullSecrets even with mapping", func(t *testing.T) {
+		for _, ctxKind := range []cautils.ScanningContext{cautils.ContextFile, cautils.ContextDir, cautils.ContextGitLocal} {
+			client := fake.NewClientset(
+				dockerConfigSecret(t, "mirror-pull", registryAuth{"mirror.example.com", "mirror-user"}),
+			)
+			k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: client}
+			scanData := cautils.NewOPASessionObjMock()
+			workload := podPullingImage("app", "default", origImage, "mirror-pull")
+			scanData.AllResources[workload.GetID()] = workload
+
+			_, creds, errs := collectImageScanTargetsWithMapping(
+				cautils.ScanTypeCluster, scanData, context.Background(), ctxKind, k8sAPI, "", mapping,
+			)
+			require.Empty(t, errs)
+			assert.Empty(t, creds)
+			assert.Empty(t, client.Actions())
+		}
+	})
+}
+
+type mappingRecordingImageScanService struct {
+	scanFn func(context.Context, string, imagescan.RegistryCredentials) (*cautils.ImageScanData, error)
+}
+
+func (s *mappingRecordingImageScanService) Scan(ctx context.Context, image string, credentials imagescan.RegistryCredentials, _, _ []string) (*cautils.ImageScanData, error) {
+	return s.scanFn(ctx, image, credentials)
 }

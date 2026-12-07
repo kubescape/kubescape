@@ -62,7 +62,6 @@ func TestResolveContainedPathShortNames(t *testing.T) {
 		{name: "short base", base: shortWorkspace, target: manifest, want: manifest},
 		{name: "short parent of a missing file", base: workspace, target: filepath.Join(filepath.Dir(shortManifest), "not-yet-written.yaml"), want: missing},
 		{name: "short base and relative target", base: shortWorkspace, target: filepath.Join("manifests-directory", "deployment-manifest.yaml"), want: manifest},
-		{name: "other case", base: workspace, target: strings.ToUpper(manifest), want: manifest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ResolveContainedPath(tc.base, tc.target)
@@ -71,6 +70,40 @@ func TestResolveContainedPathShortNames(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// TestResolveContainedPathOtherCase verifies case-only canonicalization without
+// relying on 8.3 short-name aliases, so it runs even on volumes where 8.3
+// short-name generation is disabled.
+func TestResolveContainedPathOtherCase(t *testing.T) {
+	workspace, manifest, outside := shortNameTree(t)
+	missing := filepath.Join(filepath.Dir(manifest), "not-yet-written.yaml")
+
+	for _, tc := range []struct {
+		name   string
+		base   string
+		target string
+		want   string
+	}{
+		{name: "other case target", base: workspace, target: strings.ToUpper(manifest), want: manifest},
+		{name: "other case base", base: strings.ToUpper(workspace), target: manifest, want: manifest},
+		{name: "other case base and target", base: strings.ToUpper(workspace), target: strings.ToUpper(manifest), want: manifest},
+		{name: "other case parent of a missing file", base: workspace, target: filepath.Join(strings.ToUpper(filepath.Dir(manifest)), "not-yet-written.yaml"), want: missing},
+		{name: "other case base and relative target", base: strings.ToUpper(workspace), target: filepath.Join("MANIFESTS-DIRECTORY", "DEPLOYMENT-MANIFEST.YAML"), want: manifest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveContainedPath(tc.base, tc.target)
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("other case target outside rejected", func(t *testing.T) {
+		_, err := ResolveContainedPath(strings.ToUpper(workspace), strings.ToUpper(outside))
+
+		assert.ErrorIs(t, err, ErrPathEscapesWorkspace)
+	})
 }
 
 func TestResolveContainedPathRejectsShortNamesOutsideTheBase(t *testing.T) {

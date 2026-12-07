@@ -9,12 +9,15 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
 )
 
@@ -150,25 +153,29 @@ func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationReso
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrManifestTooLarge, yamlPath, limit)
 	}
 
-	yamlNodes := make([]*yqlib.CandidateNode, 0)
-
 	// Leading-content preprocessing swallows leading "---" markers, which would
 	// renumber the documents relative to the raw file.
 	prefs := yqlib.ConfiguredYamlPreferences
 	prefs.LeadingContentPreProcessing = false
-	yamlDecoder := yqlib.NewYamlDecoder(prefs)
-	if err = yamlDecoder.Init(bytes.NewReader(data)); err != nil {
-		return nil, err
-	}
-	for {
-		yamlNode, err := yamlDecoder.Decode()
-		if errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			return nil, err
+
+	var yamlNodes []*yqlib.CandidateNode
+	// The scanner reads JSON objects written one after another as one document
+	// each. As a whole they aren't YAML, so each is decoded on its own and its
+	// positions are moved to where it is in the file.
+	if objects, _ := jsonstream.Objects(data); len(objects) > 1 {
+		for _, object := range objects {
+			nodes, err := decodeYAMLDocuments(prefs, object.Data)
+			if err != nil {
+				return nil, err
+			}
+			lines := newDecoderLines(object)
+			for _, node := range nodes {
+				moveNode(node, lines)
+			}
+			yamlNodes = append(yamlNodes, nodes...)
 		}
-		yamlNode.EvaluateTogether = true
-		yamlNodes = append(yamlNodes, yamlNode)
+	} else if yamlNodes, err = decodeYAMLDocuments(prefs, data); err != nil {
+		return nil, err
 	}
 
 	evaluator := yqlib.NewAllAtOnceEvaluator()
@@ -183,6 +190,100 @@ func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationReso
 		opt(resolver, data)
 	}
 	return resolver, nil
+}
+
+func decodeYAMLDocuments(prefs yqlib.YamlPreferences, data []byte) ([]*yqlib.CandidateNode, error) {
+	yamlDecoder := yqlib.NewYamlDecoder(prefs)
+	if err := yamlDecoder.Init(bytes.NewReader(data)); err != nil {
+		return nil, err
+	}
+	yamlNodes := make([]*yqlib.CandidateNode, 0)
+	for {
+		yamlNode, err := yamlDecoder.Decode()
+		if errors.Is(err, io.EOF) {
+			return yamlNodes, nil
+		} else if err != nil {
+			return nil, err
+		}
+		yamlNode.EvaluateTogether = true
+		yamlNodes = append(yamlNodes, yamlNode)
+	}
+}
+
+// decoderLines maps the lines of an object, as the YAML decoder counts them, to
+// where they start in the file. The decoder also breaks lines at U+0085, U+2028
+// and U+2029, even inside a string, while a line of the file (for LSP and
+// SARIF) ends only at "\n", "\r\n" or "\r". Every line break of the file is one
+// for the decoder too, so a decoder line never spans two file lines.
+//
+// Only the lines that start after one of those three characters are kept. Any
+// other line starts at column 1 of the next file line, or where the object
+// starts for the first one, so blank lines take no memory.
+type decoderLines struct {
+	// line and column are where the object starts in the file. count is how
+	// many lines the decoder sees in it.
+	line, column, count int
+	// unicodeBreaks are the decoder lines that start after U+0085, U+2028 or
+	// U+2029, in order.
+	unicodeBreaks []unicodeBreak
+}
+
+type unicodeBreak struct{ line, column int }
+
+func newDecoderLines(object jsonstream.Object) decoderLines {
+	lines := decoderLines{line: object.Line, column: object.Column, count: 1}
+	column := object.Column
+	data := object.Data
+	for i := 0; i < len(data); {
+		if b := data[i]; b < utf8.RuneSelf {
+			i++
+			if b == '\r' || b == '\n' {
+				if b == '\r' && i < len(data) && data[i] == '\n' {
+					i++
+				}
+				lines.count++
+				column = 1
+			} else {
+				column++
+			}
+			continue
+		}
+		r, size := utf8.DecodeRune(data[i:])
+		i += size
+		column++
+		if r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			lines.count++
+			lines.unicodeBreaks = append(lines.unicodeBreaks, unicodeBreak{lines.count, column})
+		}
+	}
+	return lines
+}
+
+// start returns where in the file decoder line n starts.
+func (l decoderLines) start(n int) (line, column int) {
+	// The Unicode breaks up to line n start decoder lines but not file lines.
+	k := sort.Search(len(l.unicodeBreaks), func(i int) bool { return l.unicodeBreaks[i].line > n })
+	line = l.line + n - 1 - k
+	switch {
+	case k > 0 && l.unicodeBreaks[k-1].line == n:
+		return line, l.unicodeBreaks[k-1].column
+	case n == 1:
+		return line, l.column
+	default:
+		return line, 1
+	}
+}
+
+// moveNode moves the positions of a node decoded from an object on its own to
+// where it is in the file.
+func moveNode(node *yqlib.CandidateNode, lines decoderLines) {
+	if node.Line > 0 && node.Line <= lines.count {
+		line, column := lines.start(node.Line)
+		node.Line, node.Column = line, column+node.Column-1
+	}
+	for _, child := range node.Content {
+		moveNode(child, lines)
+	}
 }
 
 // ResolveLocation returns where in the manifest the given path points.

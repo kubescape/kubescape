@@ -17,6 +17,7 @@ func TestIsFixedSkipReason(t *testing.T) {
 		terraformOverridesNotAppliedReason,
 		terraformModuleCallNotRenderedReason,
 		terraformModuleCallLimitReachedReason,
+		terraformModuleOutsideInputReason,
 		terraformUnresolvedResourcesSkip("main", []string{"kubernetes_pod.a"}).Reason,
 		terraformUnresolvedResourcesSkip("main", make([]string, 12)).Reason,
 	} {

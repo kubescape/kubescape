@@ -21,9 +21,11 @@ const (
 	containerTypesInitImage      = "busybox:1.36"
 	containerTypesEphemeralImage = "ubuntu:24.04"
 
-	// containerTypesPlaceholderPassword is a dummy value used only to tell
-	// credentials apart in these tests; it is not a real secret.
+	// containerTypesPlaceholderPassword and containerTypesPlaceholderToken are
+	// dummy values used only to tell credentials apart in tests; neither is a
+	// real credential.
 	containerTypesPlaceholderPassword = "placeholder-not-a-secret"
+	containerTypesPlaceholderToken    = "placeholder-value"
 )
 
 type containerTypesPodSpec struct {
@@ -435,4 +437,124 @@ func TestCollectImageScanTargets_NilScanDataDoesNotPanic(t *testing.T) {
 	assert.Empty(t, targets.ToSlice())
 	assert.Empty(t, creds)
 	assert.Empty(t, errs)
+}
+
+func TestBuildWorkloadImageScanJobsRegistryMappingCredentials(t *testing.T) {
+	const mappedTarget = "internal.registry.svc:5000/team/app:1"
+	origCreds := imagescan.RegistryCredentials{
+		Authority: "internal.registry.svc:5000",
+		Username:  "orig-user",
+		Password:  containerTypesPlaceholderPassword,
+	}
+	mirrorPullSecretCreds := imagescan.RegistryCredentials{
+		Authority: "mirror.example.com",
+		Username:  "secret-mirror-user",
+		Password:  containerTypesPlaceholderPassword,
+	}
+	cliMirrorCreds := imagescan.RegistryCredentials{
+		Authority: "mirror.example.com",
+		Token:     containerTypesPlaceholderToken,
+	}
+	cliOrigCreds := imagescan.RegistryCredentials{
+		Authority: "internal.registry.svc:5000",
+		Token:     containerTypesPlaceholderToken,
+	}
+	mapping := map[string]string{"internal.registry.svc:5000": "mirror.example.com"}
+	targets := mapset.NewSet(ImageScanTarget{Image: mappedTarget})
+
+	t.Run("CLI credentials targeting mapped host are kept alongside original pull secret", func(t *testing.T) {
+		jobs := buildWorkloadImageScanJobs(targets, map[string][]imagescan.RegistryCredentials{
+			mappedTarget: {origCreds},
+		}, cliMirrorCreds, mapping)
+
+		require.Len(t, jobs, 1)
+		assert.Equal(t, []imagescan.RegistryCredentials{origCreds, cliMirrorCreds}, jobs[0].RegistryCredentials)
+	})
+
+	t.Run("CLI credentials targeting original host are kept alongside mirror-only pull secret", func(t *testing.T) {
+		jobs := buildWorkloadImageScanJobs(targets, map[string][]imagescan.RegistryCredentials{
+			mappedTarget: {mirrorPullSecretCreds},
+		}, cliOrigCreds, mapping)
+
+		require.Len(t, jobs, 1)
+		assert.Equal(t, []imagescan.RegistryCredentials{mirrorPullSecretCreds, cliOrigCreds}, jobs[0].RegistryCredentials)
+	})
+
+	t.Run("workload pull secret for mapped host still takes precedence over CLI credentials", func(t *testing.T) {
+		jobs := buildWorkloadImageScanJobs(targets, map[string][]imagescan.RegistryCredentials{
+			mappedTarget: {origCreds, mirrorPullSecretCreds},
+		}, cliMirrorCreds, mapping)
+
+		require.Len(t, jobs, 1)
+		assert.Equal(t, []imagescan.RegistryCredentials{origCreds, mirrorPullSecretCreds}, jobs[0].RegistryCredentials)
+	})
+
+	t.Run("workload pull secret for original host takes precedence over original CLI credentials", func(t *testing.T) {
+		jobs := buildWorkloadImageScanJobs(targets, map[string][]imagescan.RegistryCredentials{
+			mappedTarget: {origCreds, mirrorPullSecretCreds},
+		}, cliOrigCreds, mapping)
+
+		require.Len(t, jobs, 1)
+		assert.Equal(t, []imagescan.RegistryCredentials{origCreds, mirrorPullSecretCreds}, jobs[0].RegistryCredentials)
+	})
+
+	t.Run("mirror-only pull secret takes precedence over CLI credentials for mirror host", func(t *testing.T) {
+		jobs := buildWorkloadImageScanJobs(targets, map[string][]imagescan.RegistryCredentials{
+			mappedTarget: {mirrorPullSecretCreds},
+		}, cliMirrorCreds, mapping)
+
+		require.Len(t, jobs, 1)
+		assert.Equal(t, []imagescan.RegistryCredentials{mirrorPullSecretCreds}, jobs[0].RegistryCredentials)
+	})
+
+	t.Run("CLI credentials targeting unrelated host are not appended when original or mirror secret exists", func(t *testing.T) {
+		unrelatedCLICreds := imagescan.RegistryCredentials{
+			Authority: "other.example.com",
+			Token:     containerTypesPlaceholderToken,
+		}
+		jobsOrig := buildWorkloadImageScanJobs(targets, map[string][]imagescan.RegistryCredentials{
+			mappedTarget: {origCreds},
+		}, unrelatedCLICreds, mapping)
+		require.Len(t, jobsOrig, 1)
+		assert.Equal(t, []imagescan.RegistryCredentials{origCreds}, jobsOrig[0].RegistryCredentials)
+
+		jobsMirror := buildWorkloadImageScanJobs(targets, map[string][]imagescan.RegistryCredentials{
+			mappedTarget: {mirrorPullSecretCreds},
+		}, unrelatedCLICreds, mapping)
+		require.Len(t, jobsMirror, 1)
+		assert.Equal(t, []imagescan.RegistryCredentials{mirrorPullSecretCreds}, jobsMirror[0].RegistryCredentials)
+	})
+
+	t.Run("unscoped CLI credentials append when no workload secret covers mapped host", func(t *testing.T) {
+		unscopedCLI := imagescan.RegistryCredentials{
+			Username: "cli-user",
+			Password: containerTypesPlaceholderPassword,
+		}
+		jobs := buildWorkloadImageScanJobs(targets, map[string][]imagescan.RegistryCredentials{
+			mappedTarget: {origCreds},
+		}, unscopedCLI, mapping)
+
+		require.Len(t, jobs, 1)
+		assert.Equal(t, []imagescan.RegistryCredentials{origCreds, unscopedCLI}, jobs[0].RegistryCredentials)
+	})
+
+	t.Run("Docker Hub authority aliases are recognized on mapped hosts", func(t *testing.T) {
+		dockerMapping := map[string]string{"internal.registry.svc:5000": "docker.io"}
+		cliIndexDocker := imagescan.RegistryCredentials{
+			Authority: "index.docker.io",
+			Token:     containerTypesPlaceholderToken,
+		}
+
+		jobs := buildWorkloadImageScanJobs(targets, map[string][]imagescan.RegistryCredentials{
+			mappedTarget: {origCreds},
+		}, cliIndexDocker, dockerMapping)
+		require.Len(t, jobs, 1)
+		assert.Equal(t, []imagescan.RegistryCredentials{origCreds, cliIndexDocker}, jobs[0].RegistryCredentials)
+
+		jobsWithDockerSecret := buildWorkloadImageScanJobs(targets, map[string][]imagescan.RegistryCredentials{
+			mappedTarget: {origCreds, {Authority: "docker.io", Username: "hub-secret", Password: containerTypesPlaceholderPassword}},
+		}, cliIndexDocker, dockerMapping)
+		require.Len(t, jobsWithDockerSecret, 1)
+		assert.Len(t, jobsWithDockerSecret[0].RegistryCredentials, 2)
+	})
 }

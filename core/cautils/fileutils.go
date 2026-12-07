@@ -27,6 +27,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils/helmprovenance"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
+	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
@@ -1793,19 +1794,8 @@ func hasGlobMeta(path string) bool {
 // Kubernetes object, or yields several, as a List or a YAML list does. A
 // workload that came out of either maps to -1: it has no document of its own.
 func WorkloadDocuments(data []byte) ([]int, error) {
-	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var documents []int
-	for i := 0; ; i++ {
-		var node yaml.Node
-		if err := decoder.Decode(&node); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			return nil, fmt.Errorf("document %d: %w", i, err)
-		}
-		doc, err := yaml.Marshal(&node)
-		if err != nil {
-			return nil, fmt.Errorf("document %d: %w", i, err)
-		}
+	add := func(i int, doc []byte) {
 		// The loader keeps the workloads of a document that also reports an
 		// error, so they are counted here too.
 		workloads, _ := readYamlFile(doc)
@@ -1815,6 +1805,28 @@ func WorkloadDocuments(data []byte) ([]int, error) {
 		}
 		for range workloads {
 			documents = append(documents, document)
+		}
+	}
+	// The loader reads several JSON objects in a row as one document each, and
+	// so does the location resolver.
+	if objects, _ := jsonObjectStream(data); len(objects) > 1 {
+		for i, object := range objects {
+			add(i, object)
+		}
+	} else {
+		decoder := yaml.NewDecoder(bytes.NewReader(data))
+		for i := 0; ; i++ {
+			var node yaml.Node
+			if err := decoder.Decode(&node); errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				return nil, fmt.Errorf("document %d: %w", i, err)
+			}
+			doc, err := yaml.Marshal(&node)
+			if err != nil {
+				return nil, fmt.Errorf("document %d: %w", i, err)
+			}
+			add(i, doc)
 		}
 	}
 	// The loader splits the file into documents on its own, by lines. Where it
@@ -1857,9 +1869,11 @@ func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err 
 	}
 	for i, doc := range docs {
 		var t any
-		if unmarshalErr := yaml.Unmarshal(doc, &t); unmarshalErr != nil {
+		if unmarshalErr := unmarshalWholeDocument(doc, &t); unmarshalErr != nil {
 			parseErrs = append(parseErrs, fmt.Errorf("document %d: %w", i+1, unmarshalErr))
-			continue
+			if t == nil {
+				continue
+			}
 		}
 		j, conversionErr := convertYamlToJson(t)
 		if conversionErr != nil {
@@ -1921,38 +1935,15 @@ func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err 
 	return yamlObjs, errors.Join(parseErrs...)
 }
 
-// jsonObjectStream returns the JSON values of input that starts with "{" and
-// holds several of them one after another, as `jq '.items[]'` prints them.
-// kubectl reads such input as a JSON stream and applies every object, while
-// yaml.Unmarshal reads only the first one and drops the rest without an error.
-// Like kubectl, once more than one object has been read the input is taken to
-// be a JSON stream, and anything after them that isn't a JSON object is an
-// error rather than a reason to read the input as YAML. Before that it returns
-// nil, and the input is read as YAML as before.
+// jsonObjectStream returns the objects of input that holds several JSON objects
+// one after another, as jsonstream.Objects finds them, or nil for other input.
 func jsonObjectStream(input []byte) ([][]byte, error) {
-	input = bytes.TrimSpace(bytes.TrimPrefix(input, []byte("\xef\xbb\xbf")))
-	if len(input) == 0 || input[0] != '{' {
-		return nil, nil
-	}
-	decoder := json.NewDecoder(bytes.NewReader(input))
+	objects, err := jsonstream.Objects(input)
 	var values [][]byte
-	for {
-		var value json.RawMessage
-		err := decoder.Decode(&value)
-		if errors.Is(err, io.EOF) {
-			return values, nil
-		}
-		if err == nil && value[0] != '{' {
-			err = errors.New("not a JSON object")
-		}
-		if err != nil {
-			if len(values) > 1 {
-				return values, fmt.Errorf("JSON stream, after object %d: %w", len(values), err)
-			}
-			return nil, nil
-		}
-		values = append(values, value)
+	for _, object := range objects {
+		values = append(values, object.Data)
 	}
+	return values, err
 }
 
 // reparseAsYAML11 reads one document the way kubectl does (sigs.k8s.io/yaml,
@@ -2010,6 +2001,32 @@ func reparseSequenceAsYAML11(doc []byte) ([]map[string]any, bool) {
 	}
 	numbersToGoTypes(items)
 	return sequenceObjects(items), true
+}
+
+// unmarshalWholeDocument decodes one document like yaml.Unmarshal, which reads
+// the first value and ignores whatever follows it. A JSON object followed by
+// the start of another, as in a cut-off stream, is then read as that object
+// alone. Anything after the value is reported here instead; out still gets the
+// value, so its workloads are scanned and the rest is reported as not read.
+func unmarshalWholeDocument(doc []byte, out *any) error {
+	decoder := yaml.NewDecoder(bytes.NewReader(doc))
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		if errors.Is(err, io.EOF) {
+			// An empty or comment-only document, which yaml.Unmarshal reads as nil.
+			return nil
+		}
+		return err
+	}
+	*out = value
+	var rest yaml.Node
+	if err := decoder.Decode(&rest); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("unexpected document")
+		}
+		return fmt.Errorf("content after the first value was not read: %w", err)
+	}
+	return nil
 }
 
 // numbersToGoTypes replaces every json.Number below v with an int, a uint64

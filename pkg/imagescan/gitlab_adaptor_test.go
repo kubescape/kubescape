@@ -245,11 +245,13 @@ func TestGitlabAdaptor_Login_SecurityGuards(t *testing.T) {
 		}
 
 		err := adaptor.Login(context.Background(), server.URL, RegistryCredentials{
-			Authority: "https://user:secret@" + hostOnly,
+			Authority: "https://user:private-marker@" + hostOnly,
 			Token:     "secret-token",
 		})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "does not match registry host")
+		assert.Contains(t, err.Error(), hostOnly)
+		assert.NotContains(t, err.Error(), "private-marker")
 		assert.Zero(t, hits)
 	})
 }
