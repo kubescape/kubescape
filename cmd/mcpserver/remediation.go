@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -19,7 +18,6 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
-	"github.com/kubescape/kubescape/v4/core/pkg/remediationverify"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
@@ -183,16 +181,13 @@ func newRemediationInputError(format string, args ...any) error {
 	return &remediationInputError{msg: fmt.Sprintf(format, args...)}
 }
 
-// normalizeControlID makes control IDs comparable regardless of how the caller
-// spelled or padded them: "c-0013", "c-13", and "C-013" all normalize to "C-0013".
+// normalizeControlID makes control IDs comparable using the exact same canonical
+// form as fixhandler.NormalizeControlID: numeric "C-<digits>" IDs match
+// regardless of case or zero-padding ("c-0013", "c-13", "C-013", "C-00013" all
+// normalize to "C-0013"), while other custom IDs match case-insensitively after
+// trimming whitespace.
 func normalizeControlID(id string) string {
-	id = strings.ToUpper(strings.TrimSpace(id))
-	if strings.HasPrefix(id, "C-") {
-		if n, err := strconv.Atoi(strings.TrimPrefix(id, "C-")); err == nil {
-			return fmt.Sprintf("C-%04d", n)
-		}
-	}
-	return remediationverify.NormalizeControlID(id)
+	return fixhandler.NormalizeControlID(id)
 }
 
 // reportedControlIDs collects every control the scan actually accounted for,
@@ -281,8 +276,8 @@ func createRemediationTools(ksServer *KubescapeMcpserver) {
 		mcp.WithString("base_path",
 			mcp.Description("Directory a file-backed report's files must stay inside. Required with report_path for a report of a file, directory or git scan, because the report itself names where those files are; ignored for a cluster report, which has none. Not allowed with path."),
 		),
-		withControlIDsProperty("Control IDs to remediate: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). At least one ID is required."),
-		withOptionalSkipControlIDsProperty("Optional control IDs to skip: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). Takes precedence over control_ids."),
+		withControlIDsProperty("Control IDs to remediate: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). At least one ID is required. Numeric C-<digits> IDs match regardless of case or zero-padding (e.g. \"c-13\", \"C-013\", and \"C-0013\" are equivalent); other custom IDs match case-insensitively."),
+		withOptionalSkipControlIDsProperty("Optional control IDs to skip: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). Takes precedence over control_ids. Numeric C-<digits> IDs match regardless of case or zero-padding; other custom IDs match case-insensitively."),
 	)
 	ksServer.s.AddTool(applyRemediationTool, ksServer.toolHandler(applyRemediationTool.Name))
 }
@@ -636,7 +631,7 @@ func runRemediation(ctx context.Context, reportBytes []byte, req remediationRequ
 		// generated in-process from the caller's own path is not the untrusted
 		// case BasePath guards against.
 		BasePath:     req.basePath,
-		SkipControls: expandSkipControlIDs(req.skipControlIDs),
+		SkipControls: req.skipControlIDs,
 	}
 	if req.selectControls {
 		fixInfo.IncludeControls = req.controlIDs
@@ -1029,44 +1024,6 @@ func remediationEvidence(ac *resourcesresults.ResourceAssociatedControl) ([]reme
 		rules = append(rules, ev)
 	}
 	return rules, truncated
-}
-
-// expandSkipControlIDs preserves each literal control ID alongside its
-// normalized alias (and unpadded C-<num> form) so FixInfo.SkipControls matches
-// both canonical IDs like "C-0013" and literal short IDs like "C-13" in reports.
-func expandSkipControlIDs(ids []string) []string {
-	if len(ids) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(ids)*2)
-	out := make([]string, 0, len(ids)*2)
-	add := func(id string) {
-		if id == "" {
-			return
-		}
-		key := strings.ToUpper(id)
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		out = append(out, id)
-	}
-	for _, id := range ids {
-		trimmed := strings.TrimSpace(id)
-		if trimmed == "" {
-			continue
-		}
-		add(trimmed)
-		norm := normalizeControlID(trimmed)
-		add(norm)
-		if strings.HasPrefix(norm, "C-") {
-			unpadded := strings.TrimLeft(strings.TrimPrefix(norm, "C-"), "0")
-			if unpadded != "" {
-				add("C-" + unpadded)
-			}
-		}
-	}
-	return out
 }
 
 func filterSkippedControlIDs(include, skip []string) []string {
