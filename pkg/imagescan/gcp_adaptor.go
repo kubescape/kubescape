@@ -96,6 +96,7 @@ func (a *GCPAdaptor) Login(ctx context.Context, registry string, credentials Reg
 	// Drop the previous session before validating the new login, so a failed
 	// re-login does not leave the previous project's client callable.
 	a.client = nil
+	a.projectID = ""
 	if a.owningClient != nil {
 		if err := a.owningClient.Close(); err != nil {
 			return fmt.Errorf("failed to close previous container analysis client: %w", err)
@@ -107,13 +108,11 @@ func (a *GCPAdaptor) Login(ctx context.Context, registry string, credentials Reg
 		return fmt.Errorf("explicit credentials are intentionally unsupported for gcp; use Application Default Credentials or Workload Identity")
 	}
 
-	parts := strings.Split(registry, "/")
-	var newProjectID string
-	if len(parts) >= 2 {
-		newProjectID = parts[1]
-	} else {
+	parts := strings.Split(strings.TrimSpace(registry), "/")
+	if len(parts) < 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
 		return fmt.Errorf("invalid gcp registry format: expected location-docker.pkg.dev/project/repository, got %s", registry)
 	}
+	newProjectID := strings.TrimSpace(parts[1])
 
 	c, err := a.clientFactory(ctx)
 	if err != nil {
@@ -139,7 +138,8 @@ func (a *GCPAdaptor) Login(ctx context.Context, registry string, credentials Reg
 			}
 			a.owningClient = nil
 			a.client = nil
-			return fmt.Errorf("failed to authenticate or access gcp project %s: %w", a.projectID, err)
+			a.projectID = ""
+			return fmt.Errorf("failed to authenticate or access gcp project %s: %w", newProjectID, err)
 		}
 		// iterator.Done means authentication succeeded but there are no occurrences yet.
 	}
