@@ -15,13 +15,13 @@ import (
 )
 
 const (
-	defaultGHCRRegistryHost = "ghcr.io"
-	defaultGHCRAPIBaseURL   = "https://api.github.com"
-	defaultGHCRTimeout      = 30 * time.Second
-	defaultGHCRMaxRetries   = 3
-	defaultGHCRRetryBackoff = 500 * time.Millisecond
-	ghcrPerPage             = 100
-	maxGHCRPaginatedItems   = 10000
+	defaultGHCRRegistryHost  = "ghcr.io"
+	defaultGHCRAPIBaseURL    = "https://api.github.com"
+	defaultGHCRTimeout       = 30 * time.Second
+	defaultGHCRMaxRetries    = 3
+	defaultGHCRRetryBackoff  = 500 * time.Millisecond
+	ghcrPerPage              = 100
+	maxGHCRPaginatedPackages = 10000
 )
 
 // GHCRAdaptorConfig configures a GHCRAdaptor instance.
@@ -221,7 +221,7 @@ func (a *GHCRAdaptor) listPackages(ctx context.Context, owner string, isOrg bool
 	return a.listPackagesWithSession(ctx, sess, owner, isOrg)
 }
 
-func fetchGHCRPages[T any](ctx context.Context, a *GHCRAdaptor, sess ghcrSession, noun, unit string, buildPath func(page int) string) ([]T, error) {
+func fetchGHCRPages[T any](ctx context.Context, a *GHCRAdaptor, sess ghcrSession, maxItems int, limitErrMsg string, buildPath func(page int) string) ([]T, error) {
 	var all []T
 	for page := 1; ; page++ {
 		var batch []T
@@ -233,8 +233,8 @@ func fetchGHCRPages[T any](ctx context.Context, a *GHCRAdaptor, sess ghcrSession
 		if len(batch) < ghcrPerPage || !hasNextPage(headers.Get("Link")) {
 			break
 		}
-		if page*ghcrPerPage >= maxGHCRPaginatedItems {
-			return nil, fmt.Errorf("ghcr %s listing exceeded %d-%s pagination limit", noun, maxGHCRPaginatedItems, unit)
+		if maxItems > 0 && page*ghcrPerPage >= maxItems {
+			return nil, errors.New(limitErrMsg)
 		}
 	}
 	return all, nil
@@ -250,10 +250,17 @@ func (a *GHCRAdaptor) listPackagesWithSession(ctx context.Context, sess ghcrSess
 		scope = "orgs"
 	}
 	escapedOwner := url.PathEscape(owner)
-	return fetchGHCRPages[GHCRPackage](ctx, a, sess, "package", "package", func(page int) string {
-		return fmt.Sprintf("/%s/%s/packages?package_type=container&per_page=%d&page=%d",
-			scope, escapedOwner, ghcrPerPage, page)
-	})
+	return fetchGHCRPages[GHCRPackage](
+		ctx,
+		a,
+		sess,
+		maxGHCRPaginatedPackages,
+		fmt.Sprintf("ghcr package listing exceeded %d-package pagination limit", maxGHCRPaginatedPackages),
+		func(page int) string {
+			return fmt.Sprintf("/%s/%s/packages?package_type=container&per_page=%d&page=%d",
+				scope, escapedOwner, ghcrPerPage, page)
+		},
+	)
 }
 
 func hasNextPage(linkHeader string) bool {
@@ -288,7 +295,9 @@ func (a *GHCRAdaptor) listPackageVersionsWithSession(ctx context.Context, sess g
 	if isOrg {
 		scope = "orgs"
 	}
-	return fetchGHCRPages[GHCRPackageVersion](ctx, a, sess, "package version", "version", func(page int) string {
+	// GitHub's package-version API specifies per_page without a 10,000-item cap,
+	// so pagination stops only on a short page or when Link lacks rel="next".
+	return fetchGHCRPages[GHCRPackageVersion](ctx, a, sess, 0, "", func(page int) string {
 		if useAuthUserRoute {
 			return fmt.Sprintf("/user/packages/container/%s/versions?per_page=%d&page=%d",
 				escapedPkg, ghcrPerPage, page)
