@@ -43,8 +43,9 @@ A policy is evaluated when everything in its object is one of:
   Selectors read pod labels plus `projectcalico.org/namespace` and
   `projectcalico.org/orchestrator`. Whitespace (spaces, tabs) is allowed around
   the operators, including between `not` and `in`.
-- `spec.types`, or its documented default from the rules present. An empty list
-  is defaulted like an omitted one (ingress, unless there are egress rules).
+- Both API groups support explicit directions in `spec.types`. For
+  `projectcalico.org/v3`, an omitted or empty list selects each direction that
+  has rules. If neither direction has rules, it defaults to ingress.
 - `ingress` and `egress` rules whose `action` is `Allow`, `Deny` or `Log`, and
   whose `protocol` is `TCP`, `UDP`, `SCTP` (or their numbers 6, 17, 132) or
   omitted, with:
@@ -139,6 +140,10 @@ account) labels, `notin` without a space, protocols other than TCP, UDP and SCTP
 `doNotTrack`, rules for a direction missing from `types`, unknown fields, an
 invalid or inverted port range, an object without a `spec`, a namespaced policy
 without a namespace, and duplicate objects with one identity.
+
+For a backing CRD policy (`crd.projectcalico.org/v1`), an omitted or empty
+`spec.types` has no default. The evaluator returns `Unknown` for both directions
+wherever that policy may apply, even if it contains rules for only one direction.
 
 An unmodelled policy applies to every direction. It is left out only when it
 provably does not apply: it is namespaced elsewhere. Missing information (an
