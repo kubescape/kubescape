@@ -103,6 +103,9 @@ func appendPredictStepSummary(result pss.NamespaceResult) error {
 	}
 	var existingSize int64
 	if info, err := os.Lstat(summaryPath); err == nil { // #nosec G304,G703 -- GITHUB_STEP_SUMMARY is runner-provided
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write step summary to symlink %q", summaryPath)
+		}
 		existingSize = info.Size()
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("stating %s: %w", githubActionsStepSummaryEnvVar, err)

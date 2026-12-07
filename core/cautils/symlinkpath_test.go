@@ -75,3 +75,30 @@ func TestRejectSymlinkInPath(t *testing.T) {
 		})
 	}
 }
+
+// os.Getwd returns $PWD when it names the working directory, and $PWD can spell
+// it through a symlink followed by "..". filepath.Abs then removes the ".."
+// lexically and points at another directory, so a relative path must also be
+// checked from the real working directory, where a writer opens it.
+func TestRejectSymlinkInPathChecksRelativePathFromTheRealWorkingDirectory(t *testing.T) {
+	base := symlinkTestDir(t)
+	workDir := filepath.Join(base, "dir")
+	require.NoError(t, os.MkdirAll(filepath.Join(workDir, "sub"), 0o700))
+	symlinkOrSkip(t, filepath.Join(workDir, "sub"), filepath.Join(base, "alias"))
+	outside := filepath.Join(base, "outside.md")
+	require.NoError(t, os.WriteFile(outside, nil, 0o600))
+	symlinkOrSkip(t, outside, filepath.Join(workDir, "summary.md"))
+
+	t.Chdir(workDir)
+	// base/alias/.. is base/dir to the kernel, but base to filepath.Clean.
+	t.Setenv("PWD", filepath.Join(base, "alias")+string(filepath.Separator)+"..")
+	abs, err := filepath.Abs("summary.md")
+	require.NoError(t, err)
+	if abs == filepath.Join(workDir, "summary.md") {
+		t.Skip("os.Getwd did not take the working directory from $PWD here")
+	}
+
+	err = RejectSymlinkInPath("summary.md")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "symlink")
+}

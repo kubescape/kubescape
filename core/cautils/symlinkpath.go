@@ -36,8 +36,25 @@ func RejectSymlinkInPath(path string) error {
 		return fmt.Errorf("resolving %q: %w", path, err)
 	}
 	volume := filepath.VolumeName(abs)
-	current := volume + string(filepath.Separator)
-	for _, part := range strings.Split(abs[len(volume):], string(filepath.Separator)) {
+	if err := rejectSymlinkComponents(volume+string(filepath.Separator), abs[len(volume):]); err != nil {
+		return err
+	}
+	// filepath.Abs takes the working directory from $PWD when it names the same
+	// directory, and $PWD can spell it through a symlink followed by "..", which
+	// Abs then removes lexically. Check a relative path again as given, which the
+	// kernel resolves from the real working directory, as a writer's open does.
+	if !filepath.IsAbs(path) {
+		return rejectSymlinkComponents("", path)
+	}
+	return nil
+}
+
+// rejectSymlinkComponents checks each component of rest, joined to start, from
+// the top down. It stops at the first component that does not exist.
+func rejectSymlinkComponents(start, rest string) error {
+	target := filepath.Join(start, rest)
+	current := start
+	for _, part := range strings.Split(filepath.Clean(rest), string(filepath.Separator)) {
 		if part == "" {
 			continue
 		}
@@ -50,7 +67,7 @@ func RejectSymlinkInPath(path string) error {
 			return fmt.Errorf("inspecting %q: %w", current, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			if current != abs && isOwnedByRoot(info) {
+			if current != target && isOwnedByRoot(info) {
 				continue
 			}
 			return fmt.Errorf("%q is a symlink", current)
