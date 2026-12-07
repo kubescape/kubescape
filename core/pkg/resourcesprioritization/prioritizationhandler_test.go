@@ -481,6 +481,61 @@ func TestResourcesPrioritizationHandler_PrioritizeCustomWorkload(t *testing.T) {
 	assert.Contains(t, sessionObj.ResourcesPrioritized, "rollout1")
 }
 
+// Reproduces the real scan pipeline where opaprocessor.removePodData calls
+// workload.GetContainers() and writes []corev1.Container back via SetInMap
+// before ResourcesPrioritizationHandler.PrioritizeResources runs.
+func TestResourcesPrioritizationHandler_PrioritizeAfterTypedContainerCleanup(t *testing.T) {
+	handler, err := NewResourcesPrioritizationHandler(context.Background(), &AttackTracksGetterMock{}, true)
+	require.NoError(t, err)
+
+	rcRaw := `{"apiVersion":"v1","kind":"ReplicationController","metadata":{"name":"web-rc","namespace":"default"},"spec":{"replicas":2,"template":{"spec":{"containers":[{"name":"web","image":"nginx:1.25"}]}}}}`
+	rc, err := workloadinterface.NewWorkload([]byte(rcRaw))
+	require.NoError(t, err)
+
+	rollout := RolloutWorkloadMock(2)
+
+	// Simulate opaprocessor.removePodData storing []corev1.Container into GetObject().
+	for _, item := range []workloadinterface.IMetadata{rc, rollout} {
+		wl := workloadinterface.NewWorkloadObj(item.GetObject())
+		require.NotNil(t, wl)
+		containers, cerr := wl.GetContainers()
+		require.NoError(t, cerr)
+		require.NotEmpty(t, containers)
+		workloadinterface.SetInMap(wl.GetObject(), workloadinterface.PodSpec(wl.GetKind()), "containers", containers)
+	}
+
+	allPoliciesControls := map[string]reporthandling.Control{
+		"C-001": ControlMock("C-001", 3, []string{"security"}, []string{"D"}),
+	}
+	results := map[string]resourcesresults.Result{
+		rc.GetID(): {
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				ResourceAssociatedControlMock("C-001", apis.StatusFailed),
+			},
+		},
+		rollout.GetID(): {
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				ResourceAssociatedControlMock("C-001", apis.StatusFailed),
+			},
+		},
+	}
+	controls := map[string]reportsummary.ControlSummary{
+		"C-001": {ControlID: "C-001", ScoreFactor: 3},
+	}
+	resources := map[string]workloadinterface.IMetadata{
+		rc.GetID():      rc,
+		rollout.GetID(): rollout,
+	}
+
+	sessionObj := OPASessionObjMock(allPoliciesControls, results, controls, resources)
+	require.NoError(t, handler.PrioritizeResources(sessionObj))
+
+	assert.Contains(t, sessionObj.ResourcesPrioritized, rc.GetID(), "ReplicationController must remain prioritized after typed container slice cleanup")
+	assert.Contains(t, sessionObj.ResourcesPrioritized, rollout.GetID(), "Rollout must remain prioritized after typed container slice cleanup")
+	assert.Contains(t, sessionObj.ResourceAttackTracks, rc.GetID(), "ReplicationController must appear in attack tracks")
+	assert.Contains(t, sessionObj.ResourceAttackTracks, rollout.GetID(), "Rollout must appear in attack tracks")
+}
+
 type AttackTrackControlsLookupMock struct {
 	lookup map[string]map[string][]v1alpha1.IAttackTrackControl
 }
