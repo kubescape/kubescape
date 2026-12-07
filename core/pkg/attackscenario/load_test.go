@@ -85,7 +85,9 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
+		"failed-control-on-exposed-service",
 		"secret-read-via-operator",
+		"service-account-token-pivot",
 	}
 	if len(defs) != len(want) {
 		t.Fatalf("got %d builtins, want %d", len(defs), len(want))
@@ -100,8 +102,8 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("builtin names = %v, want %v", got, want)
 	}
-	if defs[0].Ceiling != Unknown {
-		t.Fatalf("unexpected ceiling: %s", defs[0].Ceiling)
+	if defs[1].Ceiling != Unknown || defs[0].Ceiling != True || defs[2].Ceiling != Unknown {
+		t.Fatalf("unexpected ceilings: %s, %s, %s", defs[0].Ceiling, defs[1].Ceiling, defs[2].Ceiling)
 	}
 	var schema map[string]any
 	if err := json.Unmarshal(Schema(), &schema); err != nil {
@@ -135,12 +137,18 @@ func TestExternalFactKeepsSnapshotOnlyEvaluationUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := Evaluate(defs, fixtureProvider{}, fixtureBinder{}, Options{}, "input", "context")
-	if len(report.Results) != 1 {
-		t.Fatalf("got %d results, want 1", len(report.Results))
+	var result *Result
+	for i := range report.Results {
+		if report.Results[i].Scenario == "secret-read-via-operator" {
+			result = &report.Results[i]
+			break
+		}
 	}
-	result := report.Results[0]
+	if result == nil {
+		t.Fatal("secret-read-via-operator result missing")
+	}
 	if result.Verdict != Unknown.String() || result.Ceiling != Unknown.String() || result.ExecutionVerified {
-		t.Fatalf("external fact escaped the static ceiling: %#v", result)
+		t.Fatalf("external fact escaped the static ceiling: %#v", *result)
 	}
 	if len(result.Missing) != 1 || result.Missing[0] != "external.codeReview" {
 		t.Fatalf("unexpected missing facts: %#v", result.Missing)

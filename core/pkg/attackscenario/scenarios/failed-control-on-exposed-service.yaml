@@ -1,0 +1,21 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: failed-control-on-exposed-service
+spec:
+  description: A Service with a failed posture control is externally exposed.
+  impact: service-availability
+  maxBindings: 1024
+  bind:
+    finding:
+      from: posture.serviceControls
+  steps:
+    - id: control-failed
+      require:
+        fact: posture.controlFailed
+        control_id: $bindings.finding.control_id
+        resource_id: $bindings.finding.resource_id
+    - id: service-exposed
+      require:
+        fact: exposure.service
+        service: $bindings.finding.service
