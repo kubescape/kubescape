@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -18,6 +19,11 @@ const (
 type missingBinding struct {
 	Name   string
 	Source string
+	Reason string
+}
+
+type invalidBinding struct {
+	Name   string
 	Reason string
 }
 
@@ -45,6 +51,7 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 		maxResults = defaultMaxResults
 	}
 	for i, def := range defs {
+		def.Ceiling = effectiveCeiling(def)
 		remaining := maxResults - len(report.Results)
 		if remaining == 0 {
 			report.Complete = false
@@ -88,8 +95,43 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 			report.Summary.Truncated++
 			report.Complete = false
 		}
+		if result.Reason == "binding_domain_incomplete" {
+			report.Complete = false
+		}
 	}
 	return report
+}
+
+func effectiveCeiling(def Definition) Value {
+	if def.Ceiling != True {
+		return Unknown
+	}
+	for _, step := range def.Steps {
+		if containsNonSnapshotFact(step.Require) {
+			return Unknown
+		}
+	}
+	for _, expr := range def.Exclude {
+		if containsNonSnapshotFact(expr) {
+			return Unknown
+		}
+	}
+	return True
+}
+
+func containsNonSnapshotFact(expr map[string]any) bool {
+	if name, _ := expr["fact"].(string); strings.HasPrefix(name, "external.") || strings.HasPrefix(name, "heuristic.") {
+		return true
+	}
+	for _, aggregate := range []string{"all", "any"} {
+		children, _ := expr[aggregate].([]any)
+		for _, child := range children {
+			if childExpr, ok := child.(map[string]any); ok && containsNonSnapshotFact(childExpr) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func reportLimitResult(def Definition) Result {
@@ -137,28 +179,8 @@ func (r Report) SummariesByScenario() []ScenarioSummary {
 
 func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Options) []Result {
 	candidates, truncated, issue := enumerate(def, binder, opt)
-	if issue.Incomplete && len(candidates) == 0 {
-		missing := "binding:" + issue.Source
-		if issue.Source == "" {
-			missing = "binding:" + issue.Name
-		}
-		bindings := map[string]any{
-			issue.Name: map[string]any{
-				"status": Unknown.String(), "source": issue.Source, "reason": issue.Reason,
-			},
-		}
-		return []Result{{
-			Scenario: def.Name, Verdict: Unknown.String(), Status: StatusInputMissing,
-			Reason: "binding_domain_incomplete", Ceiling: def.Ceiling.String(), Impact: def.Impact,
-			Bindings: bindings,
-			Steps: []StepResult{{
-				ID: "binding:" + issue.Name, Verdict: Unknown.String(), Status: StatusInputMissing,
-				Reason: "binding_domain_incomplete", Missing: []string{missing}, Evidence: []any{},
-				Details: map[string]any{"binding": issue.Name, "source": issue.Source, "reason": issue.Reason},
-			}},
-			Missing: []string{missing}, Truncated: truncated, Reviewed: def.Reviewed, Source: def.Source,
-			ExecutionVerified: false,
-		}}
+	if len(candidates) == 0 && (issue.Incomplete || truncated) {
+		return []Result{incompleteSearchResult(def, issue, truncated)}
 	}
 	if len(candidates) == 0 {
 		reason := "binding_domain_empty"
@@ -210,7 +232,7 @@ func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Op
 		}
 		// A definition that contains external or uncorroborated heuristic facts
 		// can never claim a statically verified TRUE result.
-		if value == True && def.Ceiling == Unknown {
+		if value == True && def.Ceiling != True {
 			value, status, reason = Unknown, StatusInputMissing, "definition_ceiling_unknown"
 		}
 		result.Verdict, result.Status, result.Reason = value.String(), status, reason
@@ -282,17 +304,17 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 				}
 			}
 		}
-		if domain.Complete && len(domain.Values) == 0 && empty.Name == "" {
+		if domain.Complete && !domain.Truncated && len(domain.Values) == 0 && empty.Name == "" {
 			empty = bindingIssue{Name: name, Source: binding.From}
 		}
 		truncated = truncated || domain.Truncated
 		domains[name] = domain
 	}
-	if incompleteIssue.Incomplete && len(domains[incompleteIssue.Name].Values) == 0 {
-		return nil, false, incompleteIssue
-	}
 	if empty.Name != "" {
 		return nil, false, empty
+	}
+	if incompleteIssue.Incomplete && len(domains[incompleteIssue.Name].Values) == 0 {
+		return nil, truncated, incompleteIssue
 	}
 	out = []map[string]any{{}}
 	for _, name := range names {
@@ -338,6 +360,12 @@ func evalExpression(expr map[string]any, bindings map[string]any, provider Provi
 			if key != "fact" {
 				args[key] = resolve(expr[key], bindings)
 			}
+		}
+		if invalid, ok := findInvalid(args); ok {
+			return expressionResult{FactResult: FactResult{
+				Value: Unknown, Status: StatusInputInvalid, Reason: "binding_input_invalid",
+				Evidence: []any{}, Details: map[string]any{"binding": invalid.Name, "reason": invalid.Reason},
+			}, Missing: []string{name}}
 		}
 		if missing, ok := findMissing(args); ok {
 			return expressionResult{FactResult: FactResult{
@@ -385,7 +413,7 @@ func normalizeFactResult(r FactResult) FactResult {
 	if len(r.Evidence) > maxEvidenceItems {
 		r.Details["evidenceTruncated"] = true
 		r.Details["evidenceTotal"] = len(r.Evidence)
-		r.Evidence = r.Evidence[:maxEvidenceItems]
+		r.Evidence = append([]any(nil), r.Evidence[:maxEvidenceItems]...)
 	}
 	if r.Status == "" {
 		if r.Value == Unknown {
@@ -435,6 +463,7 @@ func reduce(kind string, children []expressionResult) expressionResult {
 		out.Value, out.Reason = False, "all_false"
 	}
 	hasUnknown, hasInvalid, decisive := false, false, false
+	evidenceTotal := 0
 	for _, child := range children {
 		hasUnknown = hasUnknown || child.Value == Unknown
 		hasInvalid = hasInvalid || child.Status == StatusInputInvalid
@@ -469,16 +498,26 @@ func reduce(kind string, children []expressionResult) expressionResult {
 			include = true
 		}
 		if include {
-			out.Evidence = append(out.Evidence, child.Evidence...)
+			childTotal := len(child.Evidence)
+			if total, ok := child.Details["evidenceTotal"].(int); ok && total > childTotal {
+				childTotal = total
+			}
+			evidenceTotal += childTotal
+			remaining := maxEvidenceItems - len(out.Evidence)
+			if remaining > 0 {
+				if remaining > len(child.Evidence) {
+					remaining = len(child.Evidence)
+				}
+				out.Evidence = append(out.Evidence, child.Evidence[:remaining]...)
+			}
 			if out.Value == Unknown {
 				out.Missing = append(out.Missing, child.Missing...)
 			}
 		}
 	}
-	if len(out.Evidence) > maxEvidenceItems {
+	if evidenceTotal > len(out.Evidence) {
 		out.Details["evidenceTruncated"] = true
-		out.Details["evidenceTotal"] = len(out.Evidence)
-		out.Evidence = out.Evidence[:maxEvidenceItems]
+		out.Details["evidenceTotal"] = evidenceTotal
 	}
 	out.Missing = uniqueSorted(out.Missing)
 	return out
@@ -519,7 +558,7 @@ func resolve(v any, bindings map[string]any) any {
 		for _, part := range parts[1:] {
 			row, ok := current.(map[string]any)
 			if !ok {
-				return missingBinding{Name: parts[0], Reason: "binding_field_unavailable:" + path}
+				return invalidBinding{Name: parts[0], Reason: "binding_shape_invalid:" + path}
 			}
 			current, ok = row[part]
 			if !ok {
@@ -542,6 +581,26 @@ func resolve(v any, bindings map[string]any) any {
 	default:
 		return value
 	}
+}
+
+func findInvalid(v any) (invalidBinding, bool) {
+	switch value := v.(type) {
+	case invalidBinding:
+		return value, true
+	case map[string]any:
+		for _, key := range sortedKeys(value) {
+			if invalid, ok := findInvalid(value[key]); ok {
+				return invalid, true
+			}
+		}
+	case []any:
+		for _, child := range value {
+			if invalid, ok := findInvalid(child); ok {
+				return invalid, true
+			}
+		}
+	}
+	return invalidBinding{}, false
 }
 
 func findMissing(v any) (missingBinding, bool) {
@@ -587,14 +646,14 @@ func publicBindings(bindings map[string]any) map[string]any {
 
 func sortedValues(values []any, limit int) ([]any, bool) {
 	type sortableValue struct {
-		value  any
-		digest string
+		value any
+		key   string
 	}
 	keyed := make([]sortableValue, len(values))
 	for i, value := range values {
-		keyed[i] = sortableValue{value: value, digest: digest(value)}
+		keyed[i] = sortableValue{value: value, key: fmt.Sprintf("%T:%s", value, digest(value))}
 	}
-	sort.SliceStable(keyed, func(i, j int) bool { return keyed[i].digest < keyed[j].digest })
+	sort.Slice(keyed, func(i, j int) bool { return keyed[i].key < keyed[j].key })
 	truncated := limit > 0 && len(keyed) > limit
 	if truncated {
 		keyed = keyed[:limit]

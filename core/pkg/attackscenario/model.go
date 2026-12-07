@@ -38,7 +38,10 @@ const (
 )
 
 type Binding struct {
-	From   string
+	From string
+	// Values must use JSON-shaped Go values: nil, bool, string, numbers,
+	// []any, or map[string]any recursively. Typed maps and custom objects are
+	// outside the provider contract.
 	Values []any
 }
 
@@ -141,7 +144,9 @@ type Domain struct {
 	SelectionStrategy string
 }
 
-// Binder returns at most limit finite values for a binding source.
+// Binder returns at most limit finite JSON-shaped values for a binding source.
+// When Truncated is true, Values must be a deterministic subset for the same
+// immutable snapshot, source, and limit.
 type Binder interface {
 	Domain(source string, limit int) Domain
 }

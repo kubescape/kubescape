@@ -135,8 +135,14 @@ func TestBindingCapIncompleteDomainAndDeterminism(t *testing.T) {
 		map[string]any{"id": "b"}, map[string]any{"id": "c"}, map[string]any{"id": "a"},
 	}}
 	report2 := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{}, "i", "c")
-	b1, _ := json.Marshal(report1)
-	b2, _ := json.Marshal(report2)
+	b1, err := json.Marshal(report1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := json.Marshal(report2)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !bytes.Equal(b1, b2) {
 		t.Fatalf("domain order changed deterministic output\n%s\n%s", b1, b2)
 	}
@@ -206,6 +212,9 @@ func TestPartialDomainPreservesKnownResultsAndCoverageUnknown(t *testing.T) {
 	if report.Summary.True != 1 || report.Summary.Unknown != 1 || report.Summary.Total != 2 {
 		t.Fatalf("partial summary = %#v, want one known TRUE plus one coverage UNKNOWN", report.Summary)
 	}
+	if report.Complete {
+		t.Fatal("partial binding coverage reported complete")
+	}
 	var coverage *Result
 	for i := range report.Results {
 		if report.Results[i].Reason == "binding_domain_incomplete" {
@@ -214,6 +223,70 @@ func TestPartialDomainPreservesKnownResultsAndCoverageUnknown(t *testing.T) {
 	}
 	if coverage == nil || coverage.Truncated {
 		t.Fatalf("coverage result not found or unexpectedly truncated: %#v", report.Results)
+	}
+}
+
+func TestEmptyDomainPrecedenceAndTruncatedEmptyUnknown(t *testing.T) {
+	def := Definition{
+		Name: "empty", Impact: "recon", Ceiling: True,
+		Bind:  map[string]Binding{"a": {Values: []any{}}, "z": {From: "missing"}},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	got := Evaluate([]Definition{def}, tableProvider{"t": True}, fixtureBinder{incomplete: true}, Options{}, "", "")
+	if got.Results[0].Verdict != False.String() || got.Results[0].Reason != "binding_domain_empty" {
+		t.Fatalf("definitive empty domain = %#v", got.Results[0])
+	}
+
+	def.Bind = map[string]Binding{"a": {From: "truncated-empty"}}
+	got = Evaluate([]Definition{def}, tableProvider{"t": True}, truncatedEmptyBinder{}, Options{}, "", "")
+	if got.Results[0].Verdict != Unknown.String() || !got.Results[0].Truncated || got.Complete {
+		t.Fatalf("truncated empty domain = report:%#v result:%#v", got, got.Results[0])
+	}
+}
+
+type truncatedEmptyBinder struct{}
+
+func (truncatedEmptyBinder) Domain(string, int) Domain {
+	return Domain{Complete: true, Truncated: true}
+}
+
+func TestInvalidCeilingAndExpressionDerivedCeilingCannotPublishTrue(t *testing.T) {
+	base := Definition{Name: "ceiling", Impact: "recon", Ceiling: Value(99), Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}}}
+	got := Evaluate([]Definition{base}, tableProvider{"t": True}, nil, Options{}, "", "")
+	if got.Results[0].Verdict != Unknown.String() || got.Results[0].Ceiling != Unknown.String() {
+		t.Fatalf("invalid ceiling escaped fail closed: %#v", got.Results[0])
+	}
+	base.Ceiling = True
+	base.Steps[0].Require = map[string]any{"fact": "external.codeReview"}
+	got = Evaluate([]Definition{base}, tableProvider{"external.codeReview": True}, nil, Options{}, "", "")
+	if got.Results[0].Verdict != Unknown.String() || got.Results[0].Ceiling != Unknown.String() {
+		t.Fatalf("expression-derived ceiling escaped fail closed: %#v", got.Results[0])
+	}
+}
+
+func TestTypedMapBindingIsInvalidNotMissing(t *testing.T) {
+	def := Definition{
+		Name: "typed-map", Impact: "recon", Ceiling: True,
+		Bind:  map[string]Binding{"actor": {Values: []any{map[string]string{"name": "alice"}}}},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t", "name": "$bindings.actor.name"}}},
+	}
+	got := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{}, "", "")
+	if got.Results[0].Status != StatusInputInvalid || got.Results[0].Steps[0].Reason != "binding_input_invalid" {
+		t.Fatalf("typed map classification = %#v", got.Results[0])
+	}
+}
+
+func TestBindingCapDistinguishesNumericGoTypes(t *testing.T) {
+	def := Definition{
+		Name: "typed-order", Impact: "recon", Ceiling: True, MaxBindings: 1,
+		Bind:  map[string]Binding{"value": {Values: []any{float64(1), int64(1)}}},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	first := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{}, "", "")
+	def.Bind["value"] = Binding{Values: []any{int64(1), float64(1)}}
+	second := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{}, "", "")
+	if !reflect.DeepEqual(first.Results[0].Bindings, second.Results[0].Bindings) {
+		t.Fatalf("typed capped selection changed: %#v vs %#v", first.Results[0].Bindings, second.Results[0].Bindings)
 	}
 }
 
@@ -343,6 +416,17 @@ func TestAggregateEvidenceContainsOnlyDecisiveChildrenAndIsCapped(t *testing.T) 
 	}
 	if got.Evidence[0] == "not-decisive" || got.Details["evidenceTruncated"] != true || got.Details["evidenceTotal"] != maxEvidenceItems+9 {
 		t.Fatalf("aggregate evidence metadata = evidence:%#v details:%#v", got.Evidence, got.Details)
+	}
+}
+
+func TestAggregatePreservesChildEvidenceTotalWithoutRetainingOverflow(t *testing.T) {
+	child := expressionResult{FactResult: FactResult{
+		Value: False, Status: StatusEvaluated, Evidence: make([]any, maxEvidenceItems),
+		Details: map[string]any{"evidenceTruncated": true, "evidenceTotal": maxEvidenceItems + 7},
+	}}
+	got := reduce("all", []expressionResult{child})
+	if len(got.Evidence) != maxEvidenceItems || got.Details["evidenceTotal"] != maxEvidenceItems+7 {
+		t.Fatalf("aggregate evidence metadata = %#v", got)
 	}
 }
 
