@@ -71,6 +71,33 @@ func TestDiagnosticPositionCountsNonASCIIInUTF16Units(t *testing.T) {
 	assert.Equal(t, rangesOf(want), rangesOf(got))
 }
 
+// A finding after an emoji on the same line. The whole pod is one line of JSON,
+// so the finding on the container comes after the emoji in the annotation. 129
+// characters come before the container, and the emoji counts as two UTF-16
+// units, so the column must be 130 whatever the file's encoding.
+func TestDiagnosticColumnAfterEmojiOnTheSameLine(t *testing.T) {
+	text := `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web","namespace":"default","annotations":{"note":"🚀"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}` + "\n"
+	want := protocol.Position{Line: 0, Character: 130}
+
+	utf8Ranges := rangesOf(diagnosticsForManifest(t, "pod.json", []byte(text)))
+	for _, r := range utf8Ranges {
+		assert.Equal(t, want, r.Start)
+	}
+
+	for _, tt := range []struct {
+		name  string
+		order binary.ByteOrder
+	}{
+		{"little endian", binary.LittleEndian},
+		{"big endian", binary.BigEndian},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := rangesOf(diagnosticsForManifest(t, "pod.json", encodeUTF16(text, tt.order)))
+			assert.Equal(t, utf8Ranges, got)
+		})
+	}
+}
+
 func rangesOf(ds []protocol.Diagnostic) []protocol.Range {
 	out := make([]protocol.Range, 0, len(ds))
 	for _, d := range ds {
