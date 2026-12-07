@@ -112,7 +112,7 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 }
 
 func (r *KubescapeRuntime) setAllUnavailable(reason string) {
-	for _, name := range []string{"rbac.directlyAllows", "identity.token", "exposure.service", "network.reaches", "posture.controlFailed", "crd.schemaField", "vulnerability.workload"} {
+	for _, name := range []string{"rbac.directlyAllows", "identity.token", "exposure.service", "network.reaches", "posture.controlFailed", "crd.schemaField", "vulnerability.workload", "vulnerability.workloadAtOrAbove"} {
 		r.readiness[name] = ProviderReadiness{Provider: name, Status: ProviderUnavailable, Reason: reason}
 	}
 }
@@ -138,6 +138,9 @@ func (r *KubescapeRuntime) computeReadiness() {
 	} else {
 		r.readiness["vulnerability.workload"] = ProviderReadiness{Provider: "vulnerability.workload", Status: ProviderReady}
 	}
+	thresholdReadiness := r.readiness["vulnerability.workload"]
+	thresholdReadiness.Provider = "vulnerability.workloadAtOrAbove"
+	r.readiness["vulnerability.workloadAtOrAbove"] = thresholdReadiness
 }
 
 func (r *KubescapeRuntime) require(provider string, requirements ...gvrRequirement) ProviderReadiness {
@@ -567,13 +570,13 @@ func (r *KubescapeRuntime) Evaluate(name string, args map[string]any) FactResult
 		return r.evaluateToken(args)
 	case "posture.controlFailed":
 		return r.evaluatePosture(args)
-	case "vulnerability.workload":
+	case "vulnerability.workload", "vulnerability.workloadAtOrAbove":
 		workload := r.findResource(args["workload"])
 		minimum, ok := stringArg(args, "min_severity")
 		if workload == nil || !ok {
 			return invalidFact("invalid_vulnerability_query")
 		}
-		return evaluateWorkloadVulnerability(r.vulnerabilities, workload.GetKind(), workload.GetNamespace(), workload.GetName(), minimum)
+		return EvaluateWorkloadVulnerability(r.vulnerabilities, workload.GetKind(), workload.GetNamespace(), workload.GetName(), minimum)
 	default:
 		return unknownFact("fact_unsupported", map[string]any{"fact": name})
 	}

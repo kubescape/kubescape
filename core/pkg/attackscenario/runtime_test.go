@@ -382,6 +382,12 @@ func TestKubescapeRuntimeVulnerabilityProviderIsInjectedNotCollected(t *testing.
 	if got.Value != True {
 		t.Fatalf("vulnerability.workload = %+v, want TRUE", got)
 	}
+	alias := runtime.Evaluate("vulnerability.workloadAtOrAbove", map[string]any{
+		"workload": resourceRef(pod), "min_severity": "High",
+	})
+	if alias.Value != True {
+		t.Fatalf("vulnerability.workloadAtOrAbove = %+v, want TRUE", alias)
+	}
 }
 
 func markListed(session *cautils.OPASessionObj, requirements ...gvrRequirement) {
