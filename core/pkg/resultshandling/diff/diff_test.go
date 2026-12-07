@@ -98,6 +98,96 @@ func TestCompute_Unchanged(t *testing.T) {
 	assert.Len(t, cs.Unchanged, 1)
 }
 
+func TestCompute_ManifestDocumentShift(t *testing.T) {
+	const baseID = "path=2282957127/api=/v1/staging/Pod/demo.v2"
+	const headID = "path=2266179508/api=/v1/staging/Pod/demo.v2"
+	for _, granularity := range []Granularity{GranularityEvidence, GranularityControl} {
+		t.Run(string(granularity), func(t *testing.T) {
+			makeScan := func(id, status string) scanReport {
+				control := makeControl("C-0017", "Immutable container filesystem", status)
+				control.Rules = []ruleEntry{{
+					Name: "immutable-container-filesystem", Status: status,
+					Paths: []evidencePath{{
+						ResourceID: id,
+						FixPath:    fixPath{Path: "spec.containers[0].securityContext.readOnlyRootFilesystem"},
+					}},
+				}}
+				report := makeReport(makeResult(id, control))
+				report.Resources = []resourceEntry{{ResourceID: id, Source: &resourceSourceInfo{RelativePath: "manifests/pod.yaml"}}}
+				return report
+			}
+			options := Options{Granularity: granularity}
+			base := writeTempReport(t, makeScan(baseID, "failed"))
+			head := writeTempReport(t, makeScan(headID, "failed"))
+			changes, err := ComputeWithOptions(base, head, options)
+			require.NoError(t, err)
+			require.Empty(t, changes.New)
+			require.Empty(t, changes.Resolved)
+			require.Empty(t, changes.Incomparable)
+			require.Len(t, changes.Unchanged, 1)
+			assert.Equal(t, headID, changes.Unchanged[0].ResourceID)
+			assert.Equal(t, "manifests/pod.yaml", changes.Unchanged[0].SourcePath)
+			if granularity == GranularityEvidence {
+				assert.Equal(t, headID, changes.Unchanged[0].EvidenceResourceID)
+			}
+
+			passing := writeTempReport(t, makeScan(headID, "passed"))
+			changes, err = ComputeWithOptions(base, passing, options)
+			require.NoError(t, err)
+			require.Len(t, changes.Resolved, 1)
+			assert.Equal(t, baseID, changes.Resolved[0].ResourceID)
+			assert.Equal(t, "passed", changes.Resolved[0].HeadStatus)
+			assert.Empty(t, changes.New)
+			assert.Empty(t, changes.Incomparable)
+			if granularity == GranularityEvidence {
+				assert.Equal(t, baseID, changes.Resolved[0].EvidenceResourceID)
+			}
+		})
+	}
+}
+
+func TestCompute_ManifestDocumentShiftRejectsAmbiguousMatches(t *testing.T) {
+	const baseID = "path=1/api=/v1/staging/Pod/demo"
+	const headID = "path=2/api=/v1/staging/Pod/demo"
+	baseResource := resourceEntry{ResourceID: baseID, Source: &resourceSourceInfo{RelativePath: "pod.yaml"}}
+	headResource := resourceEntry{ResourceID: headID, Source: &resourceSourceInfo{RelativePath: "pod.yaml"}}
+	for _, tc := range []struct {
+		name string
+		base []resourceEntry
+		head []resourceEntry
+	}{
+		{"missing resource metadata", nil, []resourceEntry{headResource}},
+		{"different files", []resourceEntry{baseResource}, []resourceEntry{
+			{ResourceID: headID, Source: &resourceSourceInfo{RelativePath: "other.yaml"}},
+		}},
+		{"two copies in base", []resourceEntry{baseResource,
+			{ResourceID: "path=3/api=/v1/staging/Pod/demo", Source: baseResource.Source},
+		}, []resourceEntry{headResource}},
+		{"two copies in head", []resourceEntry{baseResource}, []resourceEntry{headResource,
+			{ResourceID: "path=3/api=/v1/staging/Pod/demo", Source: headResource.Source},
+		}},
+		{"head ID used for another file", []resourceEntry{baseResource}, []resourceEntry{headResource,
+			{ResourceID: headID, Source: &resourceSourceInfo{RelativePath: "other.yaml"}},
+		}},
+		{"exact ID in head", []resourceEntry{baseResource}, []resourceEntry{headResource,
+			{ResourceID: baseID, Source: &resourceSourceInfo{RelativePath: "other.yaml"}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			control := makeControl("C-0017", "Immutable container filesystem", "failed")
+			base, head := makeReport(makeResult(baseID, control)), makeReport(makeResult(headID, control))
+			base.Resources, head.Resources = tc.base, tc.head
+			changes, err := Compute(writeTempReport(t, base), writeTempReport(t, head))
+			require.NoError(t, err)
+			require.Len(t, changes.New, 1)
+			assert.Equal(t, headID, changes.New[0].ResourceID)
+			require.Len(t, changes.Resolved, 1)
+			assert.Equal(t, baseID, changes.Resolved[0].ResourceID)
+			assert.Empty(t, changes.Unchanged)
+		})
+	}
+}
+
 func TestCompute_NewResourceInHead(t *testing.T) {
 	// resource not in base at all but failing in head
 	base := makeReport()
