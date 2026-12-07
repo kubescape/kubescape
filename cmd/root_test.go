@@ -2,13 +2,20 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/kubescape/backend/pkg/servicediscovery"
+	sdClientV2 "github.com/kubescape/backend/pkg/servicediscovery/v2"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/go-logger/zaplogger"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -221,4 +228,71 @@ func TestLoggerCompletionNonZapIncludesSuccess(t *testing.T) {
 	suggestions, directive := complete(cmd, nil, "s")
 	assert.Contains(t, suggestions, "success")
 	assert.Equal(t, cobra.ShellCompDirectiveNoFileComp, directive)
+}
+
+func TestRootCmd_PersistentPreRunE_ServerDiscoveryUsesCacheDir(t *testing.T) {
+	const (
+		discoveredAPIURL    = "https://api.discovered.example.com"
+		discoveredReportURL = "https://report.discovered.example.com"
+	)
+
+	sdServer := sdClientV2.NewServiceDiscoveryServerV2(sdClientV2.ServicesV2{
+		ApiServerUrl:         discoveredAPIURL,
+		EventReceiverHttpUrl: discoveredReportURL,
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != sdClientV2.ServiceDiscoveryPathV2 {
+			http.NotFound(w, r)
+			return
+		}
+		servicediscovery.WriteServiceDiscoveryResponse(w, sdServer)
+	}))
+	defer srv.Close()
+
+	runDiscovery := func(t *testing.T, customStore string, args []string) {
+		t.Helper()
+		prevRootInfo := rootInfo
+		prevStore := getter.DefaultLocalStore
+		prevConnector := getter.GetKSCloudAPIConnector()
+		t.Cleanup(func() {
+			rootInfo = prevRootInfo
+			getter.DefaultLocalStore = prevStore
+			getter.SetKSCloudAPIConnector(prevConnector)
+		})
+
+		defaultStore := t.TempDir()
+		getter.DefaultLocalStore = defaultStore
+		t.Setenv("KS_SKIP_UPDATE_CHECK", "true")
+
+		cmd := NewDefaultKubescapeCommand(context.Background(), "v3.0.0", "abc1234", "2026-01-01")
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		cmd.SetArgs(args)
+
+		require.NoError(t, cmd.Execute())
+
+		assert.Equal(t, customStore, getter.DefaultLocalStore)
+		assert.NoFileExists(t, filepath.Join(defaultStore, "config.json"))
+
+		configPath := filepath.Join(customStore, "config.json")
+		require.FileExists(t, configPath)
+		data, err := os.ReadFile(configPath)
+		require.NoError(t, err)
+
+		var cfg cautils.ConfigObj
+		require.NoError(t, json.Unmarshal(data, &cfg))
+		assert.Equal(t, discoveredAPIURL, cfg.CloudAPIURL)
+		assert.Equal(t, discoveredReportURL, cfg.CloudReportURL)
+	}
+
+	t.Run("via --cache-dir flag", func(t *testing.T) {
+		customStore := t.TempDir()
+		runDiscovery(t, customStore, []string{"--server", srv.URL, "--cache-dir", customStore, "version", "--format", "json"})
+	})
+
+	t.Run("via KS_CACHE_DIR env var", func(t *testing.T) {
+		customStore := t.TempDir()
+		t.Setenv("KS_CACHE_DIR", customStore)
+		runDiscovery(t, customStore, []string{"--server", srv.URL, "version", "--format", "json"})
+	})
 }
