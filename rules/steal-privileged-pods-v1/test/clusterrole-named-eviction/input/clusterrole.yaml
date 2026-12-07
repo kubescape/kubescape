@@ -1,0 +1,12 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: runner-evictor
+rules:
+- apiGroups: [""]
+  resources: ["pods/eviction"]
+  resourceNames: ["build-runner"]
+  verbs: ["create"]
+- apiGroups: [""]
+  resources: ["nodes/status"]
+  verbs: ["update"]
