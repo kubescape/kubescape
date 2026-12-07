@@ -1,13 +1,17 @@
 package locationresolver
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -479,5 +483,108 @@ func TestResolveLocationInAJSONStream(t *testing.T) {
 			require.True(t, ok)
 			assert.Equal(t, 1, index)
 		})
+	}
+}
+
+// Lines that only the YAML decoder breaks must map to the same file positions
+// as one entry per decoder line would give.
+func TestDecoderLinesStart(t *testing.T) {
+	perLine := func(object jsonstream.Object) [][2]int {
+		line, column := object.Line, object.Column
+		starts := [][2]int{{line, column}}
+		data := object.Data
+		for i := 0; i < len(data); {
+			r, size := utf8.DecodeRune(data[i:])
+			i += size
+			switch r {
+			case '\r', '\n':
+				if r == '\r' && i < len(data) && data[i] == '\n' {
+					i++
+				}
+				line, column = line+1, 1
+				starts = append(starts, [2]int{line, column})
+			case '\u0085', '\u2028', '\u2029':
+				column++
+				starts = append(starts, [2]int{line, column})
+			default:
+				column++
+			}
+		}
+		return starts
+	}
+	tests := map[string]string{
+		"no line breaks":                   `{"a":"b"}`,
+		"blank lines":                      "{\n\n\n\"a\":\"b\"\n\n}",
+		"CRLF and lone CR":                 "{\r\n\"a\":1,\r\"b\":2,\r\r\n\"c\":3\n\r}",
+		"Unicode separators":               "{\"a\":\"1\u00852\u20283\u20294\"}",
+		"separators next to line breaks":   "{\"a\":\"\u2028\n\u2029\r\n\u0085\r\"}",
+		"separators in a row":              "{\"a\":\"\u2028\u2028\u2029\u0085\"}",
+		"separator first and last":         "\u2028{\"a\":1}\u2029",
+		"multibyte text and invalid UTF-8": "{\"ä\":\"日本\xff\u2028é\"\n\"x\":\"\xe2\x80\"}",
+		"separators after blank lines":     "{" + strings.Repeat("\n", 100) + "\"a\":\"x\u2028y\"" + strings.Repeat("\r\n", 100) + "\"b\":\"\u2029\"}",
+	}
+	for name, data := range tests {
+		for _, start := range [][2]int{{1, 1}, {4, 17}} {
+			object := jsonstream.Object{Data: []byte(data), Line: start[0], Column: start[1]}
+			t.Run(fmt.Sprintf("%s at %d:%d", name, start[0], start[1]), func(t *testing.T) {
+				want := perLine(object)
+				lines := newDecoderLines(object)
+				require.Equal(t, len(want), lines.count)
+				for n, position := range want {
+					line, column := lines.start(n + 1)
+					assert.Equal(t, position, [2]int{line, column}, "decoder line %d", n+1)
+				}
+			})
+		}
+	}
+}
+
+// Only the lines U+0085, U+2028 and U+2029 start take memory, not blank lines.
+func TestDecoderLinesKeepOnlyUnicodeBreaks(t *testing.T) {
+	object := jsonstream.Object{Data: []byte("{" + strings.Repeat("\n", 1<<20) + "\"a\":\"b\"}"), Line: 1, Column: 1}
+	lines := newDecoderLines(object)
+	assert.Equal(t, 1<<20+1, lines.count)
+	assert.Empty(t, lines.unicodeBreaks)
+	assert.Zero(t, testing.AllocsPerRun(10, func() { newDecoderLines(object) }))
+
+	object.Data = []byte("{" + strings.Repeat("\n", 1<<20) + "\"a\":\"1\u00852\u20283\u20294\"}")
+	lines = newDecoderLines(object)
+	assert.Equal(t, 1<<20+4, lines.count)
+	assert.Len(t, lines.unicodeBreaks, 3)
+}
+
+// One entry per line made a JSON object full of blank lines cost far more
+// memory than its size (#6325).
+func TestResolveLocationInANewlineHeavyJSONStream(t *testing.T) {
+	pod := func(name, image string) string {
+		return `"apiVersion":"v1","kind":"Pod","metadata":{"annotations":{"note":"` + "1\u20282\u20293\u00854" + `"},"name":"` + name + `"},"spec":{"containers":[{"name":"c","image":"` + image + `"}]}}`
+	}
+	const blankLines = 1 << 20
+	content := "{" + strings.Repeat("\n", blankLines) + pod("a", "a-image") + "\r\n{" + pod("b", "b-image") + "\n"
+	path := filepath.Join(t.TempDir(), "d.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	resolver, err := NewPathLocationResolver(path)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("%d byte stream, %d bytes allocated", len(content), allocated)
+	assert.Less(t, allocated, uint64(32*len(content)))
+
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	for workload, want := range []struct {
+		line  int
+		image string
+	}{{blankLines + 1, "a-image"}, {blankLines + 2, "b-image"}} {
+		location, err := resolver.ResolveLocation("spec.containers[0].image", workload)
+		require.NoError(t, err)
+		require.Equal(t, want.line, location.Line)
+		line := []rune(lines[location.Line-1])
+		require.LessOrEqual(t, location.Column, len(line))
+		assert.True(t, strings.HasPrefix(string(line[location.Column-1:]), `"`+want.image+`"`),
+			"workload %d resolves to line %d column %d", workload, location.Line, location.Column)
 	}
 }
