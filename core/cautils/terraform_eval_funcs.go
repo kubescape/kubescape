@@ -1,0 +1,179 @@
+package cautils
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/function"
+)
+
+var (
+	startsWithFunc  = stringPredicateFunc("prefix", strings.HasPrefix)
+	endsWithFunc    = stringPredicateFunc("suffix", strings.HasSuffix)
+	strContainsFunc = stringPredicateFunc("substr", strings.Contains)
+	allTrueFunc     = boolListPredicateFunc(false)
+	anyTrueFunc     = boolListPredicateFunc(true)
+)
+
+func stringPredicateFunc(secondParam string, pred func(string, string) bool) function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{
+			{Name: "str", Type: cty.String},
+			{Name: secondParam, Type: cty.String},
+		},
+		Type: function.StaticReturnType(cty.Bool),
+		Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
+			return cty.BoolVal(pred(args[0].AsString(), args[1].AsString())), nil
+		},
+	})
+}
+
+// boolListPredicateFunc implements alltrue (stopOn=false) and anytrue (stopOn=true).
+func boolListPredicateFunc(stopOn bool) function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{
+			{Name: "list", Type: cty.List(cty.Bool), AllowUnknown: true},
+		},
+		Type: function.StaticReturnType(cty.Bool),
+		Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
+			list := args[0]
+			if !list.IsKnown() {
+				return cty.UnknownVal(cty.Bool), nil
+			}
+			hasUnknown := false
+			for it := list.ElementIterator(); it.Next(); {
+				_, elem := it.Element()
+				if elem.IsNull() {
+					if !stopOn {
+						return cty.False, nil
+					}
+					continue
+				}
+				if !elem.IsKnown() {
+					hasUnknown = true
+					continue
+				}
+				if elem.True() == stopOn {
+					return cty.BoolVal(stopOn), nil
+				}
+			}
+			if hasUnknown {
+				return cty.UnknownVal(cty.Bool), nil
+			}
+			return cty.BoolVal(!stopOn), nil
+		},
+	})
+}
+
+var oneFunc = function.New(&function.Spec{
+	Params: []function.Parameter{
+		{Name: "list", Type: cty.DynamicPseudoType, AllowUnknown: true},
+	},
+	Type: func(args []cty.Value) (cty.Type, error) {
+		ty := args[0].Type()
+		switch {
+		case ty.IsListType() || ty.IsSetType():
+			return ty.ElementType(), nil
+		case ty.IsTupleType():
+			elemTypes := ty.TupleElementTypes()
+			switch len(elemTypes) {
+			case 0:
+				return cty.DynamicPseudoType, nil
+			case 1:
+				return elemTypes[0], nil
+			default:
+				return cty.NilType, fmt.Errorf("must be a list, set, or tuple value with either zero or one elements")
+			}
+		case ty == cty.DynamicPseudoType:
+			return cty.DynamicPseudoType, nil
+		default:
+			return cty.NilType, fmt.Errorf("must be a list, set, or tuple value with either zero or one elements")
+		}
+	},
+	Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
+		val := args[0]
+		if !val.IsKnown() || !val.Length().IsKnown() {
+			return cty.UnknownVal(retType), nil
+		}
+		switch val.LengthInt() {
+		case 0:
+			return cty.NullVal(retType), nil
+		case 1:
+			it := val.ElementIterator()
+			it.Next()
+			_, elem := it.Element()
+			return elem, nil
+		default:
+			return cty.NilVal, fmt.Errorf("must be a list, set, or tuple value with either zero or one elements")
+		}
+	},
+})
+
+var sumFunc = function.New(&function.Spec{
+	Params: []function.Parameter{
+		{Name: "list", Type: cty.List(cty.Number), AllowUnknown: true},
+	},
+	Type: function.StaticReturnType(cty.Number),
+	Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
+		list := args[0]
+		if !list.IsKnown() || !list.Length().IsKnown() {
+			return cty.UnknownVal(cty.Number), nil
+		}
+		if list.LengthInt() == 0 {
+			return cty.NilVal, fmt.Errorf("cannot find sum of empty list")
+		}
+		acc := cty.Zero
+		hasUnknown := false
+		for it := list.ElementIterator(); it.Next(); {
+			_, elem := it.Element()
+			if elem.IsNull() {
+				return cty.NilVal, fmt.Errorf("cannot sum null value")
+			}
+			if !elem.IsKnown() {
+				hasUnknown = true
+				continue
+			}
+			acc = acc.Add(elem)
+		}
+		if hasUnknown {
+			return cty.UnknownVal(cty.Number), nil
+		}
+		return acc, nil
+	},
+})
+
+var listIndexFunc = function.New(&function.Spec{
+	Params: []function.Parameter{
+		{Name: "list", Type: cty.DynamicPseudoType, AllowUnknown: true},
+		{Name: "value", Type: cty.DynamicPseudoType, AllowUnknown: true},
+	},
+	Type: func(args []cty.Value) (cty.Type, error) {
+		ty := args[0].Type()
+		if !ty.IsListType() && !ty.IsTupleType() && ty != cty.DynamicPseudoType {
+			return cty.NilType, fmt.Errorf("argument must be a list or tuple")
+		}
+		return cty.Number, nil
+	},
+	Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
+		list, target := args[0], args[1]
+		if !list.IsKnown() || !list.Length().IsKnown() {
+			return cty.UnknownVal(cty.Number), nil
+		}
+		idx := int64(0)
+		for it := list.ElementIterator(); it.Next(); idx++ {
+			_, elem := it.Element()
+			if !elem.IsKnown() || !target.IsKnown() {
+				return cty.UnknownVal(cty.Number), nil
+			}
+			eq := elem.Equals(target)
+			if !eq.IsKnown() {
+				return cty.UnknownVal(cty.Number), nil
+			}
+			if eq.True() {
+				return cty.NumberIntVal(idx), nil
+			}
+		}
+		return cty.NilVal, fmt.Errorf("item not found")
+	},
+})
