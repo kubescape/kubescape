@@ -30,8 +30,25 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 	if err := json.Unmarshal(Schema(), &schema); err != nil {
 		t.Fatalf("embedded schema is not valid JSON: %v", err)
 	}
-	if schema["$id"] == "" {
+	if id, ok := schema["$id"].(string); !ok || id == "" {
 		t.Fatal("embedded schema has no $id")
+	}
+}
+
+func TestBuiltinExtensionPolicyMatchesEmbedPattern(t *testing.T) {
+	if !isYAML("scenario.yaml") || isYAML("scenario.yml") || isYAML("scenario.YAML") {
+		t.Fatal("built-in extension policy does not match the lowercase .yaml embed pattern")
+	}
+	entries, err := fs.ReadDir(embedded, "scenarios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if isYAML(entry.Name()) {
+			if _, err := embedded.ReadFile("scenarios/" + entry.Name()); err != nil {
+				t.Fatalf("accepted built-in %s is not embedded: %v", entry.Name(), err)
+			}
+		}
 	}
 }
 
@@ -121,6 +138,34 @@ spec:
 	}
 	if def.Ceiling != Unknown {
 		t.Fatalf("got ceiling %s, want UNKNOWN", def.Ceiling)
+	}
+}
+
+func TestStaticBindingsRejectNonFiniteNumbers(t *testing.T) {
+	document := func(value string) []byte {
+		return []byte(`apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: finite-binding
+spec:
+  description: numeric binding fixture
+  impact: recon
+  bind:
+    value:
+      values: [` + value + `]
+  steps:
+    - id: check
+      require:
+        fact: rbac.directlyAllows
+`)
+	}
+	if _, err := compile(document("1.5"), false, "test"); err != nil {
+		t.Fatalf("finite value rejected: %v", err)
+	}
+	for _, value := range []string{".nan", ".inf", "-.inf", "{nested: [.nan]}"} {
+		if _, err := compile(document(value), false, "test"); err == nil || !strings.Contains(err.Error(), "invalid_binding_non_finite") {
+			t.Fatalf("non-finite %s error = %v", value, err)
+		}
 	}
 }
 

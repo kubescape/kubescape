@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -111,8 +112,7 @@ func finishDefinitions(defs []Definition) ([]Definition, error) {
 }
 
 func isYAML(name string) bool {
-	ext := strings.ToLower(filepath.Ext(name))
-	return ext == ".yaml" || ext == ".yml"
+	return filepath.Ext(name) == ".yaml"
 }
 
 type wireDocument struct {
@@ -310,6 +310,11 @@ func validateDocument(doc wireDocument) error {
 		if len(binding.From) > 128 || len(binding.Values) > maxBindingValues {
 			return fmt.Errorf("invalid_binding: %s", name)
 		}
+		for _, value := range binding.Values {
+			if !isFiniteJSONValue(value) {
+				return fmt.Errorf("invalid_binding_non_finite: %s", name)
+			}
+		}
 		if hasFrom {
 			if _, ok := validBindingSources[binding.From]; !ok {
 				return fmt.Errorf("unsupported_binding_source: %s", binding.From)
@@ -348,6 +353,26 @@ func validateDocument(doc wireDocument) error {
 		}
 	}
 	return nil
+}
+
+func isFiniteJSONValue(value any) bool {
+	switch typed := value.(type) {
+	case float64:
+		return !math.IsNaN(typed) && !math.IsInf(typed, 0)
+	case []any:
+		for _, child := range typed {
+			if !isFiniteJSONValue(child) {
+				return false
+			}
+		}
+	case map[string]any:
+		for _, child := range typed {
+			if !isFiniteJSONValue(child) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func validateExpression(expr map[string]any, depth int, nodes *int) error {
