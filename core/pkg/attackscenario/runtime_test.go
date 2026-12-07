@@ -383,7 +383,7 @@ func TestKubescapeRuntimeVulnerabilityProviderIsInjectedNotCollected(t *testing.
 		t.Fatalf("vulnerability.workload = %+v, want TRUE", got)
 	}
 	alias := runtime.Evaluate("vulnerability.workloadAtOrAbove", map[string]any{
-		"workload": resourceRef(pod), "min_severity": "High",
+		"workload": resourceValue(pod), "min_severity": "High",
 	})
 	if alias.Value != True {
 		t.Fatalf("vulnerability.workloadAtOrAbove = %+v, want TRUE", alias)
