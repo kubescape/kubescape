@@ -282,6 +282,7 @@ func createRemediationTools(ksServer *KubescapeMcpserver) {
 			mcp.Description("Directory a file-backed report's files must stay inside. Required with report_path for a report of a file, directory or git scan, because the report itself names where those files are; ignored for a cluster report, which has none. Not allowed with path."),
 		),
 		withControlIDsProperty("Control IDs to remediate: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). At least one ID is required."),
+		withOptionalSkipControlIDsProperty("Optional control IDs to skip: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). Takes precedence over control_ids."),
 	)
 	ksServer.s.AddTool(applyRemediationTool, ksServer.toolHandler(applyRemediationTool.Name))
 }
@@ -290,19 +291,25 @@ func createRemediationTools(ksServer *KubescapeMcpserver) {
 // report_path and base_path both change the result, so both are in it: two calls
 // that differ only in either must not share one execution.
 func toolRemediationKey(toolName, path, reportPath, basePath string, controlIDs []string) string {
-	return fmt.Sprintf("%s:%s:%s:%s:%s",
+	return toolRemediationKeyWithSkip(toolName, path, reportPath, basePath, controlIDs, nil)
+}
+
+func toolRemediationKeyWithSkip(toolName, path, reportPath, basePath string, controlIDs, skipControlIDs []string) string {
+	return fmt.Sprintf("%s:%s:%s:%s:%s:%s",
 		toolName,
 		url.QueryEscape(path),
 		url.QueryEscape(reportPath),
 		url.QueryEscape(basePath),
-		canonicalControlKey(controlIDs),
+		canonicalControlListKey(controlIDs),
+		canonicalControlListKey(skipControlIDs),
 	)
 }
 
 // remediationRequest carries what runRemediation needs beyond the report.
 type remediationRequest struct {
-	controlIDs    []string
-	workspaceRoot *os.Root
+	controlIDs     []string
+	skipControlIDs []string
+	workspaceRoot  *os.Root
 	// basePath, when set, is handed to the fixer as FixInfo.BasePath.
 	basePath string
 	// selectControls narrows the fixer to controlIDs. A scan already limited to
@@ -325,7 +332,7 @@ type remediationRequest struct {
 	wantDiff bool
 }
 
-func (ksServer *KubescapeMcpserver) runRemediationScan(ctx context.Context, path string, controlIDs []string, wantDiff bool, workspaceRoots ...*os.Root) ([]byte, error) {
+func (ksServer *KubescapeMcpserver) runRemediationScan(ctx context.Context, path string, controlIDs, skipControlIDs []string, wantDiff bool, workspaceRoots ...*os.Root) ([]byte, error) {
 	// 1. Scan in memory.
 	outcome, err := iacScanReportFn(ksServer, ctx, path, controlIDs)
 	if err != nil {
@@ -337,6 +344,7 @@ func (ksServer *KubescapeMcpserver) runRemediationScan(ctx context.Context, path
 	}
 	return runRemediation(ctx, outcome.ReportJSON, remediationRequest{
 		controlIDs:     controlIDs,
+		skipControlIDs: skipControlIDs,
 		selectControls: len(controlIDs) > 0,
 		workspaceRoot:  workspaceRoot,
 		degraded:       outcome.Degraded,
@@ -350,7 +358,7 @@ func (ksServer *KubescapeMcpserver) runRemediationScan(ctx context.Context, path
 // produced elsewhere. It reads at most maxRemediationReportLen bytes, once, and
 // works from that copy, so the file cannot change between the checks and the
 // use.
-func runRemediationFromReport(ctx context.Context, reportPath, basePath string, controlIDs []string, wantDiff bool, workspaceRoots ...*os.Root) ([]byte, error) {
+func runRemediationFromReport(ctx context.Context, reportPath, basePath string, controlIDs, skipControlIDs []string, wantDiff bool, workspaceRoots ...*os.Root) ([]byte, error) {
 	var workspaceRoot *os.Root
 	if len(workspaceRoots) > 0 {
 		workspaceRoot = workspaceRoots[0]
@@ -367,6 +375,7 @@ func runRemediationFromReport(ctx context.Context, reportPath, basePath string, 
 
 	req := remediationRequest{
 		controlIDs:     controlIDs,
+		skipControlIDs: skipControlIDs,
 		selectControls: len(controlIDs) > 0 || !wantDiff,
 		inputErrors:    true,
 		report:         &report,
@@ -443,13 +452,22 @@ func (ksServer *KubescapeMcpserver) handleRemediationTool(ctx context.Context, t
 		}
 	}
 
+	var skipControlIDs []string
+	rawSkipControlIDs, hasSkipControlIDs := arguments["skip_control_ids"]
+	if hasSkipControlIDs && rawSkipControlIDs != nil {
+		skipControlIDs, toolErr = parseSkipControlIDs(rawSkipControlIDs, hasSkipControlIDs)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+	}
+
 	wantDiff := toolName == "suggest_fix"
-	key := toolRemediationKey(toolName, path, reportPath, basePath, controlIDs)
+	key := toolRemediationKeyWithSkip(toolName, path, reportPath, basePath, controlIDs, skipControlIDs)
 	v, err := ksServer.doScanChan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
 		if reportPath != "" {
-			return runRemediationFromReport(scanCtx, reportPath, basePath, controlIDs, wantDiff, workspaceRoot)
+			return runRemediationFromReport(scanCtx, reportPath, basePath, controlIDs, skipControlIDs, wantDiff, workspaceRoot)
 		}
-		return ksServer.runRemediationScan(scanCtx, path, controlIDs, wantDiff, workspaceRoot)
+		return ksServer.runRemediationScan(scanCtx, path, controlIDs, skipControlIDs, wantDiff, workspaceRoot)
 	})
 	if err != nil {
 		var inputErr *remediationInputError
@@ -617,7 +635,8 @@ func runRemediation(ctx context.Context, reportBytes []byte, req remediationRequ
 		// BasePath is set only for a report that came from the caller; a report
 		// generated in-process from the caller's own path is not the untrusted
 		// case BasePath guards against.
-		BasePath: req.basePath,
+		BasePath:     req.basePath,
+		SkipControls: expandSkipControlIDs(req.skipControlIDs),
 	}
 	if req.selectControls {
 		fixInfo.IncludeControls = req.controlIDs
@@ -763,7 +782,7 @@ func runRemediation(ctx context.Context, reportBytes []byte, req remediationRequ
 		notEvaluated = coverage.NotEvaluatedControls
 		degraded = coverage.Degraded
 	}
-	unaddressed := unaddressedControls(req.controlIDs, reported, unfixed, notEvaluated)
+	unaddressed := unaddressedControls(filterSkippedControlIDs(req.controlIDs, req.skipControlIDs), reported, unfixed, notEvaluated)
 	unfixed = append(unfixed, unaddressed...)
 
 	if coverage == nil {
@@ -1010,4 +1029,59 @@ func remediationEvidence(ac *resourcesresults.ResourceAssociatedControl) ([]reme
 		rules = append(rules, ev)
 	}
 	return rules, truncated
+}
+
+// expandSkipControlIDs preserves each literal control ID alongside its
+// normalized alias (and unpadded C-<num> form) so FixInfo.SkipControls matches
+// both canonical IDs like "C-0013" and literal short IDs like "C-13" in reports.
+func expandSkipControlIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids)*2)
+	out := make([]string, 0, len(ids)*2)
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		key := strings.ToUpper(id)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, id)
+	}
+	for _, id := range ids {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		add(trimmed)
+		norm := normalizeControlID(trimmed)
+		add(norm)
+		if strings.HasPrefix(norm, "C-") {
+			unpadded := strings.TrimLeft(strings.TrimPrefix(norm, "C-"), "0")
+			if unpadded != "" {
+				add("C-" + unpadded)
+			}
+		}
+	}
+	return out
+}
+
+func filterSkippedControlIDs(include, skip []string) []string {
+	if len(include) == 0 || len(skip) == 0 {
+		return include
+	}
+	skipped := make(map[string]struct{}, len(skip))
+	for _, id := range skip {
+		skipped[normalizeControlID(id)] = struct{}{}
+	}
+	filtered := make([]string, 0, len(include))
+	for _, id := range include {
+		if _, found := skipped[normalizeControlID(id)]; !found {
+			filtered = append(filtered, id)
+		}
+	}
+	return filtered
 }

@@ -560,11 +560,121 @@ func TestCreateRemediationTools_RegistersApplyRemediation(t *testing.T) {
 		assert.Contains(t, tool.InputSchema.Properties, "report_path")
 		assert.Contains(t, tool.InputSchema.Properties, "base_path")
 		assert.Contains(t, tool.InputSchema.Properties, "control_ids")
+		assert.Contains(t, tool.InputSchema.Properties, "skip_control_ids")
 		// path and report_path are alternatives, so neither can be required by
 		// the schema; the handler enforces that exactly one is given.
 		assert.NotContains(t, tool.InputSchema.Required, "path")
 		assert.NotContains(t, tool.InputSchema.Required, "report_path")
 		assert.Contains(t, tool.InputSchema.Required, "control_ids")
+		assert.NotContains(t, tool.InputSchema.Required, "skip_control_ids")
 	}
 	assert.True(t, found, "apply_remediation was not registered")
+}
+
+func TestApplyRemediation_SkipControlIDsPrecedence(t *testing.T) {
+	tmpDir := t.TempDir()
+	manifestName := "deployment.yaml"
+	manifestPath := filepath.Join(tmpDir, manifestName)
+	originalYAML := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.14.2
+`
+	require.NoError(t, os.WriteFile(manifestPath, []byte(originalYAML), 0600))
+
+	resObj := remediationResource(tmpDir, manifestName, "Deployment", "nginx", 0)
+	ruleSkip := remediationFailedRuleWithFix("spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem", "true")
+	ctrlSkip := remediationFailedControl("C-0013", "readOnlyRootFilesystem", ruleSkip)
+	ruleKeep := remediationFailedRuleWithFix("spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation", "false")
+	ctrlKeep := remediationFailedControl("C-0017", "allowPrivilegeEscalation", ruleKeep)
+	report := remediationReport(tmpDir, resObj, ctrlSkip, ctrlKeep)
+
+	reportBytes, err := json.Marshal(report)
+	require.NoError(t, err)
+	reportPath := filepath.Join(tmpDir, "report.json")
+	require.NoError(t, os.WriteFile(reportPath, reportBytes, 0600))
+
+	ksServer := &KubescapeMcpserver{s: server.NewMCPServer("kubescape-test", "test"), workspaceDir: tmpDir}
+	registerTools(ksServer)
+
+	// skip_control_ids wins over control_ids (including shortened IDs like "c-13")
+	// and must not report skipped controls as unaddressed.
+	res := callApplyRemediation(t, ksServer, map[string]any{
+		"report_path":      "report.json",
+		"base_path":        tmpDir,
+		"control_ids":      []any{"C-0013", "C-0017"},
+		"skip_control_ids": []any{"c-13"},
+	})
+	require.False(t, res.IsError)
+
+	var resp remediationResponse
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &resp))
+	require.Len(t, resp.Files, 1)
+	assert.Contains(t, resp.Files[0].PatchedYAML, "allowPrivilegeEscalation: false")
+	assert.NotContains(t, resp.Files[0].PatchedYAML, "readOnlyRootFilesystem")
+	assert.Empty(t, resp.UnfixedControls)
+
+	// A requested, skipped control absent from the report must not surface in
+	// UnfixedControls or Items.
+	reportOnlyKeep := remediationReport(tmpDir, resObj, ctrlKeep)
+	onlyKeepBytes, err := json.Marshal(reportOnlyKeep)
+	require.NoError(t, err)
+	onlyKeepPath := filepath.Join(tmpDir, "report-only-keep.json")
+	require.NoError(t, os.WriteFile(onlyKeepPath, onlyKeepBytes, 0600))
+
+	resAbsent := callApplyRemediation(t, ksServer, map[string]any{
+		"report_path":      "report-only-keep.json",
+		"base_path":        tmpDir,
+		"control_ids":      []any{"C-0013", "C-0017"},
+		"skip_control_ids": []any{"c-13"},
+	})
+	require.False(t, resAbsent.IsError)
+
+	var respAbsent remediationResponse
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, resAbsent)), &respAbsent))
+	assert.Empty(t, respAbsent.UnfixedControls)
+	for _, item := range respAbsent.Items {
+		assert.NotEqual(t, "C-0013", normalizeControlID(item.Control.ID))
+	}
+
+	// Comma-containing array elements in skip_control_ids must behave
+	// consistently with separate elements.
+	resComma := callApplyRemediation(t, ksServer, map[string]any{
+		"report_path":      "report.json",
+		"base_path":        tmpDir,
+		"control_ids":      []any{"C-0013", "C-0017"},
+		"skip_control_ids": []any{"c-13, c-17"},
+	})
+	require.False(t, resComma.IsError)
+	var respComma remediationResponse
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, resComma)), &respComma))
+	assert.Empty(t, respComma.Files)
+	assert.Empty(t, respComma.UnfixedControls)
+
+	// Literal short ID in the report ("C-13") must also be skipped when
+	// both control_ids and skip_control_ids specify "C-13".
+	shortReport := remediationReport(tmpDir, resObj, remediationFailedControl("C-13", "readOnlyRootFilesystem", ruleSkip), ctrlKeep)
+	shortBytes, err := json.Marshal(shortReport)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "short-report.json"), shortBytes, 0600))
+	resShort := callApplyRemediation(t, ksServer, map[string]any{
+		"report_path":      "short-report.json",
+		"base_path":        tmpDir,
+		"control_ids":      []any{"C-13", "C-0017"},
+		"skip_control_ids": []any{"C-13"},
+	})
+	require.False(t, resShort.IsError)
+	var respShort remediationResponse
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, resShort)), &respShort))
+	require.Len(t, respShort.Files, 1)
+	assert.Contains(t, respShort.Files[0].PatchedYAML, "allowPrivilegeEscalation: false")
+	assert.NotContains(t, respShort.Files[0].PatchedYAML, "readOnlyRootFilesystem")
+	assert.Empty(t, respShort.UnfixedControls)
 }

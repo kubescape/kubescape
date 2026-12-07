@@ -41,6 +41,7 @@ func createSuggestFixTools(ksServer *KubescapeMcpserver) {
 			mcp.Description("Directory a file-backed report's files must stay inside. Required with report_path for a report of a file, directory or git scan, because the report itself names where those files are; ignored for a cluster report, which has none. Not allowed with path."),
 		),
 		withOptionalControlIDsProperty("Optional control IDs to remediate: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). If omitted, fixes are suggested for all failing controls."),
+		withOptionalSkipControlIDsProperty("Optional control IDs to skip: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). Takes precedence over control_ids."),
 	)
 	ksServer.s.AddTool(suggestFixTool, ksServer.toolHandler(suggestFixTool.Name))
 }
