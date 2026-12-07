@@ -15,6 +15,7 @@ import (
 
 	gitv5 "github.com/go-git/go-git/v5"
 	"github.com/kubescape/backend/pkg/versioncheck"
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -619,6 +620,9 @@ spec:
 
 	t.Run("falls back to manifest directory when os.Getwd fails outside git repo", func(t *testing.T) {
 		nonGitDir := t.TempDir()
+		if _, gitErr := cautils.GetGitRootDir(nonGitDir); gitErr == nil {
+			t.Skipf("temp directory %q is inside a git repository", nonGitDir)
+		}
 		manifest := filepath.Join(nonGitDir, "pod.yaml")
 		require.NoError(t, os.WriteFile(manifest, []byte("kind: Pod\n"), 0o600))
 
@@ -626,6 +630,18 @@ spec:
 			return "", errors.New("getwd failed")
 		})
 		assert.Equal(t, resolveRealPath(nonGitDir), root)
+	})
+
+	t.Run("falls back to dot for relative manifest when os.Getwd fails", func(t *testing.T) {
+		nonGitDir := t.TempDir()
+		if _, gitErr := cautils.GetGitRootDir(nonGitDir); gitErr == nil {
+			t.Skipf("temp directory %q is inside a git repository", nonGitDir)
+		}
+		t.Chdir(nonGitDir)
+		root := gitLabReportRootWithGetwd(filepath.Join("manifests", "pod.yaml"), func() (string, error) {
+			return "", errors.New("getwd failed")
+		})
+		assert.Equal(t, ".", root)
 	})
 }
 

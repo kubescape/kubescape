@@ -150,20 +150,32 @@ func gitLabReportRootWithGetwd(firstSourceFile string, getwd func() (string, err
 			return resolveRealPath(root)
 		}
 	}
-	abs := resolveRealPath(firstSourceFile)
+	abs := resolveRealPathWithGetwd(firstSourceFile, getwd)
 	if root, err := cautils.GetGitRootDir(filepath.Dir(abs)); err == nil {
-		return resolveRealPath(root)
+		return resolveRealPathWithGetwd(root, getwd)
 	}
 	if wd != "" {
 		return wd
+	}
+	if !filepath.IsAbs(abs) {
+		return "."
 	}
 	return filepath.Dir(abs)
 }
 
 func resolveRealPath(p string) string {
-	abs, err := filepath.Abs(filepath.Clean(p))
-	if err != nil {
-		return filepath.Clean(p)
+	return resolveRealPathWithGetwd(p, os.Getwd)
+}
+
+func resolveRealPathWithGetwd(p string, getwd func() (string, error)) string {
+	cleaned := filepath.Clean(p)
+	abs := cleaned
+	if !filepath.IsAbs(cleaned) {
+		wd, err := getwd()
+		if err != nil {
+			return cleaned
+		}
+		abs = filepath.Join(wd, cleaned)
 	}
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		return resolved
