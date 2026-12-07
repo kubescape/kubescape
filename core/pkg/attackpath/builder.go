@@ -135,7 +135,7 @@ func (b *builder) initEngines() {
 			}
 			b.g.warn("NetworkPolicy evaluation unreliable: every network hop is reported as uncertain")
 		} else {
-			b.npIdx = idx.WithUnsupportedPolicies(b.inp.UnsupportedPolicies).WithCiliumPolicies(b.inp.CiliumPolicies)
+			b.npIdx = idx.WithUnsupportedPolicies(b.inp.UnsupportedPolicies).WithCiliumPolicies(b.inp.CiliumPolicies).WithCalicoPolicies(b.inp.CalicoPolicies)
 		}
 	}
 
