@@ -3,6 +3,8 @@
 package pathcontainment
 
 import (
+	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -19,7 +21,7 @@ const walkLinkTargets = true
 // os.Lstat does, without opening the entry's data, so a cloud file placeholder
 // is not downloaded.
 var reparseTag = func(path string) (uint32, error) {
-	name, err := windows.UTF16PtrFromString(path)
+	name, err := windows.UTF16PtrFromString(extendedLengthPath(path))
 	if err != nil {
 		return 0, err
 	}
@@ -44,4 +46,23 @@ var reparseTag = func(path string) (uint32, error) {
 		return 0, nil
 	}
 	return info.ReparseTag, nil
+}
+
+// extendedLengthPath returns the absolute path p with the \\?\ prefix when it
+// is too long for the Windows API without one, as package os adds it on
+// Windows versions where a process cannot opt in to long paths. Like os, it
+// treats a path as long from 248 bytes, and leaves device paths (\\.\) and
+// paths that already carry a prefix unchanged.
+func extendedLengthPath(p string) string {
+	if len(p) < 248 || !filepath.IsAbs(p) {
+		return p
+	}
+	switch {
+	case strings.HasPrefix(p, `\\?\`), strings.HasPrefix(p, `\??\`), strings.HasPrefix(p, `\\.\`):
+		return p
+	case strings.HasPrefix(p, `\\`):
+		return `\\?\UNC\` + p[len(`\\`):]
+	default:
+		return `\\?\` + p
+	}
 }

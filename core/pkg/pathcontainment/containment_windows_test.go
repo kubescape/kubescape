@@ -369,3 +369,84 @@ func TestResolveContainedPathReparsePointClassification(t *testing.T) {
 		assert.False(t, IsPathContained(workspace, filepath.Join(workspace, target)))
 	})
 }
+
+// A relative base names the working directory, which may itself be a
+// junction; it resolves like a target reached through that junction.
+func TestResolveContainedPathWorkingDirectoryJunction(t *testing.T) {
+	workspace, chart, outside := junctionTree(t)
+	link := filepath.Join(workspace, "app-link")
+	t.Chdir(link)
+
+	for _, tc := range []struct {
+		name   string
+		target string
+		want   string
+	}{
+		{name: "the junction itself", target: link, want: chart},
+		{name: "absolute target through the junction", target: filepath.Join(link, "values.yaml"), want: filepath.Join(chart, "values.yaml")},
+		{name: "relative target", target: "values.yaml", want: filepath.Join(chart, "values.yaml")},
+		{name: "real location", target: filepath.Join(chart, "values.yaml"), want: filepath.Join(chart, "values.yaml")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveContainedPath(".", tc.target)
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+			assert.True(t, IsPathContained(".", tc.target))
+		})
+	}
+
+	t.Run("target outside", func(t *testing.T) {
+		_, err := ResolveContainedPath(".", filepath.Join(outside, "secret.yaml"))
+
+		assert.ErrorIs(t, err, ErrPathEscapesWorkspace)
+		assert.False(t, IsPathContained(".", filepath.Join(outside, "secret.yaml")))
+	})
+}
+
+func TestExtendedLengthPath(t *testing.T) {
+	long := strings.Repeat(`\directory-name`, 20)
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{name: "short local path", path: `C:\workspace\link`, want: `C:\workspace\link`},
+		{name: "long local path", path: `C:` + long, want: `\\?\C:` + long},
+		{name: "long UNC path", path: `\\server\share` + long, want: `\\?\UNC\server\share` + long},
+		{name: "already extended", path: `\\?\C:` + long, want: `\\?\C:` + long},
+		{name: "device path", path: `\\.\C:` + long, want: `\\.\C:` + long},
+		{name: "long relative path", path: long[1:], want: long[1:]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, extendedLengthPath(tc.path))
+		})
+	}
+}
+
+// A junction deeper than MAX_PATH is inspected and resolved like any other.
+func TestResolveContainedPathLongPathJunction(t *testing.T) {
+	workspace, chart, _ := junctionTree(t)
+	deep := workspace
+	for len(deep) < 300 {
+		deep = filepath.Join(deep, strings.Repeat("d", 40))
+	}
+	require.NoError(t, os.MkdirAll(deep, 0o700))
+	// mklink cannot create a junction at a long path, so make it at a short
+	// one and move its directory into place.
+	short := filepath.Join(workspace, "short")
+	require.NoError(t, os.Mkdir(short, 0o700))
+	junction(t, filepath.Join(short, "app-link"), chart)
+	require.NoError(t, os.Rename(short, filepath.Join(deep, "short")))
+	link := filepath.Join(deep, "short", "app-link")
+
+	tag, err := reparseTag(link)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(windows.IO_REPARSE_TAG_MOUNT_POINT), tag)
+
+	got, err := ResolveContainedPath(workspace, filepath.Join(link, "values.yaml"))
+
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(chart, "values.yaml"), got)
+}

@@ -102,7 +102,15 @@ func resolveExistingPath(p string, walk *linkWalk) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("failed to get current working directory: %w", err)
 		}
-		canonWd, err := filepath.EvalSymlinks(wd)
+		var canonWd string
+		if walkLinkTargets {
+			// The working directory may be, or lie under, a junction, which
+			// filepath.EvalSymlinks leaves unresolved, so walk it like any
+			// other path.
+			canonWd, err = resolveExistingPath(wd, walk)
+		} else {
+			canonWd, err = filepath.EvalSymlinks(wd)
+		}
 		if err != nil {
 			return "", fmt.Errorf("failed to resolve symlinks for working directory %q: %w", wd, err)
 		}
