@@ -168,6 +168,11 @@ func inspectExpression(expr map[string]any, depth int, nodes *int) ([]string, bo
 		if !ok || name == "" {
 			return nil, false
 		}
+		for _, key := range sortedKeys(expr) {
+			if key != "fact" && !inspectArgument(expr[key], depth+1, nodes) {
+				return nil, false
+			}
+		}
 		if strings.HasPrefix(name, "external.") || strings.HasPrefix(name, "heuristic.") {
 			return []string{name}, true
 		}
@@ -197,6 +202,32 @@ func inspectExpression(expr map[string]any, depth int, nodes *int) ([]string, bo
 		nonSnapshot = append(nonSnapshot, seen...)
 	}
 	return uniqueSorted(nonSnapshot), true
+}
+
+// inspectArgument applies the same depth and visit budget as expressions to
+// values that resolve will copy. Visits are counted per occurrence, not by
+// object identity, so a small shared Go object cannot expand exponentially
+// during resolution while passing preflight.
+func inspectArgument(value any, depth int, nodes *int) bool {
+	*nodes++
+	if *nodes > maxExpressionNodes || depth > maxExpressionDepth {
+		return false
+	}
+	switch value := value.(type) {
+	case map[string]any:
+		for _, key := range sortedKeys(value) {
+			if !inspectArgument(value[key], depth+1, nodes) {
+				return false
+			}
+		}
+	case []any:
+		for _, child := range value {
+			if !inspectArgument(child, depth+1, nodes) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func reportLimitResult(def Definition) Result {

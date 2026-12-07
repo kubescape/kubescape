@@ -408,6 +408,29 @@ func TestDirectDefinitionExpressionBudgetIsCheckedBeforeEvaluation(t *testing.T)
 	}
 }
 
+func TestDirectFactArgumentBudgetIsCheckedBeforeResolution(t *testing.T) {
+	shared := any(map[string]any{"leaf": "value"})
+	for range 13 {
+		shared = map[string]any{"left": shared, "right": shared}
+	}
+	def := Definition{
+		Name: "oversized-fact-argument", Impact: "recon", Ceiling: True,
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t", "query": shared}}},
+	}
+	report := Evaluate([]Definition{def}, panicProvider{}, nil, Options{MaxResults: 1}, "", "")
+	if len(report.Results) != 1 || report.Results[0].Status != StatusInputInvalid || report.Results[0].Reason != "definition_invalid" {
+		t.Fatalf("oversized direct fact argument = %#v", report.Results)
+	}
+
+	ordinary := def
+	ordinary.Name = "ordinary-fact-argument"
+	ordinary.Steps[0].Require = map[string]any{"fact": "t", "query": map[string]any{"nested": []any{"value", float64(1)}}}
+	report = Evaluate([]Definition{ordinary}, tableProvider{"t": True}, nil, Options{}, "", "")
+	if len(report.Results) != 1 || report.Results[0].Verdict != True.String() {
+		t.Fatalf("ordinary nested fact argument = %#v", report.Results)
+	}
+}
+
 func TestExternalAndHeuristicFactsStayUnknown(t *testing.T) {
 	for _, fact := range []string{"external.codeReview", "heuristic.likelyReachable"} {
 		r := evalExpression(map[string]any{"fact": fact}, nil, tableProvider{fact: True})
