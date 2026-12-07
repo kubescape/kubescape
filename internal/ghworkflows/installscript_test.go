@@ -133,8 +133,6 @@ const (
 	// pathUpdateCleanupHeadroom reserves time before the go test package deadline
 	// for cmd.WaitDelay, HKCU\Environment restoration, and WM_SETTINGCHANGE broadcast.
 	pathUpdateCleanupHeadroom = 30 * time.Second
-	// pathUpdatePerRunTimeout bounds any single PowerShell invocation inside the suite.
-	pathUpdatePerRunTimeout = 45 * time.Second
 	// pathUpdateCmdWaitDelay bounds waiting on stdio pipes after killing a timed-out child.
 	pathUpdateCmdWaitDelay = 5 * time.Second
 )

@@ -362,6 +362,9 @@ func setWindowsEnvValue(env []string, key, value string) []string {
 	return append(out, key+"="+value)
 }
 
+// pathUpdatePerRunTimeout bounds any single PowerShell invocation inside TestInstallScriptWindowsPathUpdate.
+const pathUpdatePerRunTimeout = 45 * time.Second
+
 func TestInstallScriptWindowsPathUpdate(t *testing.T) {
 	repoRoot := filepath.Clean(filepath.Join(testutils.CurrentDir(), "..", ".."))
 	source, err := os.ReadFile(filepath.Join(repoRoot, "install.ps1"))
