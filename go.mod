@@ -58,7 +58,7 @@ require (
 	github.com/kubescape/backend v0.0.54
 	github.com/kubescape/go-git-url v0.0.33
 	github.com/kubescape/go-logger v0.0.35
-	github.com/kubescape/k8s-interface v0.0.221
+	github.com/kubescape/k8s-interface v0.0.235
 	github.com/kubescape/opa-utils v0.0.322
 	github.com/kubescape/rbac-utils v0.0.22
 	github.com/kubescape/regolibrary/v2 v2.0.39
@@ -128,7 +128,6 @@ require (
 	k8s.io/client-go v0.37.3
 	k8s.io/component-base v0.37.3
 	k8s.io/pod-security-admission v0.37.3
-	k8s.io/utils v0.0.0-20260626114624-be93311217bd
 	sigs.k8s.io/controller-runtime v0.25.2
 	sigs.k8s.io/json v0.0.0-20250730193827-2d320260d730
 	sigs.k8s.io/kustomize/api v0.21.3
@@ -643,6 +642,7 @@ require (
 	k8s.io/kms v0.37.3 // indirect
 	k8s.io/kube-openapi v0.0.0-20261001230523-97fa35140926 // indirect
 	k8s.io/streaming v0.37.3 // indirect
+	k8s.io/utils v0.0.0-20260626114624-be93311217bd // indirect
 	modernc.org/libc v1.79.0 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
