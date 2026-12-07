@@ -254,6 +254,11 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 				"", http.StatusRequestEntityTooLarge)
 			return
 		}
+		if errors.Is(err, errSaveExceptions) {
+			logger.L().Error("failed to prepare scan request", helpers.String("scanID", scanID), helpers.Error(err))
+			handler.writeErrorWithStatus(w, errSaveExceptions, "", http.StatusInternalServerError)
+			return
+		}
 		handler.writeError(w, err, "")
 		return
 	}

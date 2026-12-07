@@ -17,18 +17,21 @@ import (
 
 func TestToScanInfo_SubmitExplicitlySet(t *testing.T) {
 	// no submit field in the request - not explicitly set
-	s, _ := ToScanInfo(&utilsmetav1.PostScanRequest{TargetType: apisv1.KindFramework})
+	s, _, err := ToScanInfo(&utilsmetav1.PostScanRequest{TargetType: apisv1.KindFramework})
+	require.NoError(t, err)
 	assert.Nil(t, s.Submit.Get())
 
 	// submit:false explicitly requested
 	falseVal := false
-	s, _ = ToScanInfo(&utilsmetav1.PostScanRequest{TargetType: apisv1.KindFramework, Submit: &falseVal})
+	s, _, err = ToScanInfo(&utilsmetav1.PostScanRequest{TargetType: apisv1.KindFramework, Submit: &falseVal})
+	require.NoError(t, err)
 	require.NotNil(t, s.Submit.Get())
 	assert.False(t, s.Submit.GetBool())
 
 	// submit:true explicitly requested
 	trueVal := true
-	s, _ = ToScanInfo(&utilsmetav1.PostScanRequest{TargetType: apisv1.KindFramework, Submit: &trueVal})
+	s, _, err = ToScanInfo(&utilsmetav1.PostScanRequest{TargetType: apisv1.KindFramework, Submit: &trueVal})
+	require.NoError(t, err)
 	require.NotNil(t, s.Submit.Get())
 	assert.True(t, s.Submit.GetBool())
 }
@@ -44,7 +47,8 @@ func TestToScanInfo(t *testing.T) {
 			ExcludedNamespaces: []string{"kube-system", "kube-public"},
 			TargetNames:        []string{"nsa", "mitre"},
 		}
-		s, policyIdentifiers := ToScanInfo(req)
+		s, policyIdentifiers, err := ToScanInfo(req)
+		require.NoError(t, err)
 		assert.Equal(t, "v2", s.FormatVersion)
 		assert.Equal(t, "pdf", s.Format)
 		assert.Equal(t, 2, len(policyIdentifiers))
@@ -66,7 +70,8 @@ func TestToScanInfo(t *testing.T) {
 			TargetNames:       []string{"c-0001"},
 			IncludeNamespaces: []string{"kube-system", "kube-public"},
 		}
-		s, policyIdentifiers := ToScanInfo(req)
+		s, policyIdentifiers, err := ToScanInfo(req)
+		require.NoError(t, err)
 		assert.False(t, s.ScanAll)
 		assert.False(t, s.FrameworkScan)
 		assert.Equal(t, "kube-system,kube-public", s.IncludeNamespaces)
@@ -77,7 +82,8 @@ func TestToScanInfo(t *testing.T) {
 	}
 	{
 		req := &utilsmetav1.PostScanRequest{}
-		s, _ := ToScanInfo(req)
+		s, _, err := ToScanInfo(req)
+		require.NoError(t, err)
 		assert.True(t, s.ScanAll)
 		assert.True(t, s.FrameworkScan)
 		assert.Nil(t, s.ScanObject)
@@ -93,7 +99,8 @@ func TestToScanInfo(t *testing.T) {
 				},
 			},
 		}
-		s, _ := ToScanInfo(req)
+		s, _, err := ToScanInfo(req)
+		require.NoError(t, err)
 		assert.NotNil(t, s.ScanObject)
 		assert.Equal(t, "apps/v1", s.ScanObject.GetApiVersion())
 		assert.Equal(t, "Deployment", s.ScanObject.GetKind())
@@ -118,21 +125,24 @@ func TestToScanInfo_IgnoresClientSuppliedIdentity(t *testing.T) {
 		Account:    "attacker-account",
 		AccessKey:  "attacker-access-key",
 	}
-	s, _ := ToScanInfo(req)
+	s, _, err := ToScanInfo(req)
+	require.NoError(t, err)
 
 	assert.Equal(t, "trusted-account", s.AccountID, "client-supplied Account must not override the server's configured identity")
 	assert.Equal(t, "trusted-access-key", s.AccessKey, "client-supplied AccessKey must not override the server's configured identity")
 }
 
 func TestToScanInfoExceptionsCleanup(t *testing.T) {
+	withTempOutputDirs(t)
 	req := &utilsmetav1.PostScanRequest{
 		Exceptions: []armotypes.PostureExceptionPolicy{
 			{PortalBase: armotypes.PortalBase{Name: "ex"}},
 		},
 	}
-	s, _ := ToScanInfo(req)
+	s, _, err := ToScanInfo(req)
+	require.NoError(t, err)
 	require.NotEmpty(t, s.UseExceptions)
-	_, err := os.Stat(s.UseExceptions)
+	_, err = os.Stat(s.UseExceptions)
 	require.NoError(t, err)
 
 	s.Cleanup()
@@ -141,6 +151,7 @@ func TestToScanInfoExceptionsCleanup(t *testing.T) {
 }
 
 func TestSaveExceptions(t *testing.T) {
+	withTempOutputDirs(t)
 	{
 		exceptions := []armotypes.PostureExceptionPolicy{
 			{PolicyType: "postureExceptionPolicy", PortalBase: armotypes.PortalBase{Name: "ex-A"}},
@@ -170,6 +181,7 @@ func TestSaveExceptions(t *testing.T) {
 }
 
 func TestSaveExceptionsConcurrent(t *testing.T) {
+	withTempOutputDirs(t)
 	const goroutines = 32
 	var wg sync.WaitGroup
 	var mu sync.Mutex
