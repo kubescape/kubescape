@@ -63,6 +63,18 @@ func TestScaffold_WritesRuleDirectory(t *testing.T) {
 	assert.Contains(t, rule.Rule.Rule, "package armo_builtins")
 }
 
+func TestScaffold_CanceledContextDoesNotCreateRule(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "canceled-rule")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	written, err := Scaffold(ctx, dir, ScaffoldOptions{})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, written)
+	_, err = os.Stat(dir)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestScaffold_EverySupportedKindProducesPassingCases(t *testing.T) {
 	for _, kind := range SupportedKinds() {
 		t.Run(kind, func(t *testing.T) {

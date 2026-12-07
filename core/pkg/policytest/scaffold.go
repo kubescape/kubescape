@@ -114,6 +114,10 @@ func SupportedKinds() []string {
 // not stop the rest from being recorded: the returned paths are the files
 // written, sorted, alongside the joined errors for the cases that failed.
 func Scaffold(ctx context.Context, dir string, opts ScaffoldOptions) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	name := filepath.Base(filepath.Clean(dir))
 	if !ruleNamePattern.MatchString(name) {
 		return nil, fmt.Errorf("rule name %q must be lowercase alphanumeric characters or '-', and start and end with an alphanumeric character", name)
@@ -214,6 +218,9 @@ func Scaffold(ctx context.Context, dir string, opts ScaffoldOptions) ([]string, 
 
 	written := make([]string, 0, len(files))
 	for path, content := range files {
+		if err := ctx.Err(); err != nil {
+			return written, err
+		}
 		if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
 			return nil, fmt.Errorf("create %q: %w", filepath.Dir(path), err)
 		}
