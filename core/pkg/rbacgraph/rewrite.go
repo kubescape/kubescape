@@ -105,15 +105,7 @@ func (idx *Index) rewriteBindingScopes(subject Subject, rules []ScopedRule, targ
 			record(binding.Namespace, "an editable RoleBinding "+binding.Namespace+"/"+binding.Name)
 		}
 	}
-	namespaces := idx.knownNamespaces()
-	if subject.Namespace != "" && !slices.Contains(namespaces, subject.Namespace) {
-		namespaces = append(namespaces, subject.Namespace)
-	}
-	for _, sr := range rules {
-		if sr.Namespace != "" && !slices.Contains(namespaces, sr.Namespace) {
-			namespaces = append(namespaces, sr.Namespace)
-		}
-	}
+	namespaces := idx.bindingNamespaces(subject, rules)
 	for _, namespace := range namespaces {
 		if target.Kind == "Role" && namespace != target.Namespace {
 			continue
