@@ -347,13 +347,13 @@ var localManifestPathPattern = regexp.MustCompile(`(^|/)path=\d+/api=`)
 // localManifestIdentity returns what identifies a resource from a local
 // manifest without the path hashes, which include the document index.
 func localManifestIdentity(resource resourceEntry) (string, bool) {
-	if subject := resource.Object; subject != nil && len(subject.RelatedObjects) > 0 {
-		// A subject's ID joins its related objects' IDs, sorted with their
-		// path hashes. Use the subject and its related objects' API identities,
-		// sorted without the hashes.
-		if !localManifestPathPattern.MatchString(resource.ResourceID) || subject.Ref.Kind == "" || subject.Ref.Name == "" {
-			return "", false
-		}
+	// Only a subject's ID joins several local objects' IDs. Any other resource,
+	// a custom resource with its own relatedObjects field included, and a
+	// subject with a single related object keep the identity after the hash.
+	if subject := resource.Object; subject != nil && len(subject.RelatedObjects) > 0 && subject.Ref.Kind != "" && subject.Ref.Name != "" &&
+		len(localManifestPathPattern.FindAllStringIndex(resource.ResourceID, 2)) == 2 {
+		// The related objects' IDs are sorted with their path hashes. Use the
+		// subject and its related objects' API identities, sorted without them.
 		related := make([]string, 0, len(subject.RelatedObjects))
 		for _, object := range subject.RelatedObjects {
 			if object.Kind == "" || object.Name == "" {

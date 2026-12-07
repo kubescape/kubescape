@@ -828,3 +828,62 @@ func TestLoadReport_UnreadableObjectDoesNotFail(t *testing.T) {
 		assert.Empty(t, resource.Object.RelatedObjects)
 	}
 }
+
+func TestCompute_ManifestDocumentShiftOfResourcesWithOneLocalID(t *testing.T) {
+	source := &resourceSourceInfo{RelativePath: "manifests/app.yaml"}
+	widget := []objectRef{{APIVersion: "v1", Kind: "ConfigMap", Name: "settings"}}
+	for _, tc := range []struct {
+		name           string
+		baseID, headID string
+		object         *relatedObjectsRef
+	}{
+		{
+			// A custom resource with its own top-level relatedObjects field and
+			// its name in metadata, as the report writes it.
+			name:   "custom resource with relatedObjects",
+			baseID: "path=1/api=example.com/v1/default/Widget/w", headID: "path=2/api=example.com/v1/default/Widget/w",
+			object: &relatedObjectsRef{Ref: objectRef{APIVersion: "example.com/v1", Kind: "Widget"}, RelatedObjects: widget},
+		},
+		{
+			name:   "custom resource with relatedObjects and a top-level name",
+			baseID: "path=1/api=example.com/v1/default/Widget/w", headID: "path=2/api=example.com/v1/default/Widget/w",
+			object: &relatedObjectsRef{Ref: objectRef{APIVersion: "example.com/v1", Kind: "Widget", Name: "w"}, RelatedObjects: widget},
+		},
+		{
+			// A binding whose role is not in the scan: one local ID, already
+			// matched by the identity after its hash.
+			name:   "subject with one related object",
+			baseID: "path=1/api=rbac.authorization.k8s.io/v1//ClusterRoleBinding/b/rbac.authorization.k8s.io//User/alice",
+			headID: "path=2/api=rbac.authorization.k8s.io/v1//ClusterRoleBinding/b/rbac.authorization.k8s.io//User/alice",
+			object: &relatedObjectsRef{
+				Ref:            objectRef{APIVersion: "rbac.authorization.k8s.io", Kind: "User", Name: "alice"},
+				RelatedObjects: []objectRef{{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRoleBinding", Name: "b"}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := writeTempReport(t, subjectScan(resourceEntry{ResourceID: tc.baseID, Source: source, Object: tc.object}))
+			head := writeTempReport(t, subjectScan(resourceEntry{ResourceID: tc.headID, Source: source, Object: tc.object}))
+			changes, err := ComputeWithOptions(base, head, Options{Granularity: GranularityControl})
+			require.NoError(t, err)
+			assert.Empty(t, changes.New, "new")
+			assert.Empty(t, changes.Resolved, "resolved")
+			require.Len(t, changes.Unchanged, 1)
+			assert.Equal(t, tc.headID, changes.Unchanged[0].ResourceID)
+		})
+	}
+}
+
+func TestLoadReport_CustomResourceRelatedObjectsLeaveNameEmpty(t *testing.T) {
+	report := `{"results":[],"summaryDetails":{"controls":{}},"resources":[` +
+		`{"resourceID":"path=1/api=example.com/v1/default/Widget/w","object":{"apiVersion":"example.com/v1","kind":"Widget",` +
+		`"metadata":{"name":"w","namespace":"default"},"relatedObjects":[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"settings"}}]}}]}`
+	path := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(path, []byte(report), 0o600))
+	loaded, err := loadReport(path)
+	require.NoError(t, err)
+	require.Len(t, loaded.Resources, 1)
+	identity, ok := localManifestIdentity(loaded.Resources[0])
+	require.True(t, ok)
+	assert.Equal(t, "example.com/v1/default/Widget/w", identity)
+}
