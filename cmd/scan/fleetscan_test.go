@@ -1449,6 +1449,24 @@ func TestValidateKubeContextsSupported_FleetReportRejectsPrivacyModes(t *testing
 	}))
 }
 
+func TestValidateKubeContextsSupported_ViewNormalization(t *testing.T) {
+	cmd := &cobra.Command{Use: "scan"}
+
+	for _, view := range []string{"security", "Security", " security "} {
+		assert.NoError(t, validateKubeContextsSupported(cmd, &cautils.ScanInfo{
+			KubeContexts: []string{"prod", "staging"},
+			View:         view,
+		}), "view=%q should be accepted", view)
+	}
+
+	for _, view := range []string{"control", "Control", ""} {
+		require.ErrorContains(t, validateKubeContextsSupported(cmd, &cautils.ScanInfo{
+			KubeContexts: []string{"prod", "staging"},
+			View:         view,
+		}), "--kube-contexts is not yet supported", "view=%q should be rejected", view)
+	}
+}
+
 func TestFleetReportRequested_AgreesWithValidation(t *testing.T) {
 	// The predicate validation and execution share. A whitespace-only value is
 	// "requested", which is why validateFleetReportValue rejects it rather

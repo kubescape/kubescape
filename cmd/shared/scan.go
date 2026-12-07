@@ -133,9 +133,14 @@ func NormalizeScanFormats(format string) string {
 	return strings.Join(entries, ",")
 }
 
+// NormalizeView returns view trimmed and lowercased.
+func NormalizeView(view string) string {
+	return strings.ToLower(strings.TrimSpace(view))
+}
+
 // ValidateView returns an error if view is not one of the supported views.
 func ValidateView(view string) error {
-	trimmed := strings.ToLower(strings.TrimSpace(view))
+	trimmed := NormalizeView(view)
 	if trimmed == "" {
 		return fmt.Errorf("view cannot be empty, supported views: %s", strings.Join(SupportedViews, ", "))
 	}
@@ -212,7 +217,7 @@ func ValidateCommonScanFlags(cmd *cobra.Command, scanInfo *cautils.ScanInfo, sup
 			if err := ValidateView(scanInfo.View); err != nil {
 				return err
 			}
-			scanInfo.View = strings.ToLower(strings.TrimSpace(scanInfo.View))
+			scanInfo.View = NormalizeView(scanInfo.View)
 		}
 	}
 	if scanInfo.ScanImages && scanInfo.ScanType != cautils.ScanTypeImage {

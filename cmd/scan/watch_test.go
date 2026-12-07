@@ -64,6 +64,9 @@ func TestValidateWatchFlags(t *testing.T) {
 		{name: "raw resources omitted by the flag", args: []string{"."}, flags: []string{"--omit-raw-resources"}, mutate: func(info *cautils.ScanInfo) { info.OmitRawResources = true }, wantErr: "--omit-raw-resources cannot be used with --watch"},
 		{name: "raw resources explicitly kept by the flag", args: []string{"."}, flags: []string{"--omit-raw-resources=false"}},
 		{name: "another view", args: []string{"."}, mutate: func(info *cautils.ScanInfo) { info.View = string(cautils.ControlViewType) }, wantErr: "--view"},
+		{name: "security view mixed case", args: []string{"."}, mutate: func(info *cautils.ScanInfo) { info.View = "Security" }},
+		{name: "security view whitespace-padded", args: []string{"."}, mutate: func(info *cautils.ScanInfo) { info.View = " security " }},
+		{name: "another view mixed case", args: []string{"."}, mutate: func(info *cautils.ScanInfo) { info.View = "Control" }, wantErr: "--view"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

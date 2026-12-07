@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
@@ -53,7 +54,7 @@ func validateWatchFlags(cmd *cobra.Command, scanInfo *cautils.ScanInfo, args []s
 	if scanInfo.OmitRawResources {
 		return errors.New("invalid arguments: --omit-raw-resources cannot be used with --watch: a watch compares scans by the resources in their reports, which this option leaves out")
 	}
-	if scanInfo.View != string(cautils.SecurityViewType) {
+	if shared.NormalizeView(scanInfo.View) != string(cautils.SecurityViewType) {
 		return fmt.Errorf("invalid arguments: --watch supports only the default --view=%s", cautils.SecurityViewType)
 	}
 	inputs := args
