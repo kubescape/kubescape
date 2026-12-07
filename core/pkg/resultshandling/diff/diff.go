@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -325,19 +326,10 @@ func localManifestIDs(report *scanReport) map[[2]string]string {
 		if !ok {
 			continue
 		}
-		prefix, identity, ok := strings.Cut(resource.ResourceID, "/api=")
-		if !ok || !strings.Contains(identity, "/") || strings.HasSuffix(identity, "/") {
-			continue
-		}
-		hash, ok := strings.CutPrefix(prefix, "path=")
+		identity, ok := localManifestIdentity(resource)
 		if !ok {
 			continue
 		}
-		if _, err := strconv.ParseUint(hash, 10, 32); err != nil {
-			continue
-		}
-		// The path hash includes the document index. The API suffix carries
-		// the object's identity, and the file keeps separate copies distinct.
 		key := [2]string{file, identity}
 		if _, duplicate := ids[key]; duplicate {
 			ids[key] = ""
@@ -346,6 +338,46 @@ func localManifestIDs(report *scanReport) map[[2]string]string {
 		}
 	}
 	return ids
+}
+
+// localManifestPathPattern matches the path hash a local manifest's resource
+// ID starts with; a subject's ID holds one per related object.
+var localManifestPathPattern = regexp.MustCompile(`(^|/)path=\d+/api=`)
+
+// localManifestIdentity returns what identifies a resource from a local
+// manifest without the path hashes, which include the document index.
+func localManifestIdentity(resource resourceEntry) (string, bool) {
+	if subject := resource.Object; subject != nil && len(subject.RelatedObjects) > 0 {
+		// A subject's ID joins its related objects' IDs, sorted with their
+		// path hashes. Use the subject and its related objects' API identities,
+		// sorted without the hashes.
+		if !localManifestPathPattern.MatchString(resource.ResourceID) || subject.Ref.Kind == "" || subject.Ref.Name == "" {
+			return "", false
+		}
+		related := make([]string, 0, len(subject.RelatedObjects))
+		for _, object := range subject.RelatedObjects {
+			if object.Kind == "" || object.Name == "" {
+				return "", false
+			}
+			related = append(related, object.String())
+		}
+		sort.Strings(related)
+		return "subject=" + subject.Ref.String() + " related=" + strings.Join(related, ","), true
+	}
+	prefix, identity, ok := strings.Cut(resource.ResourceID, "/api=")
+	if !ok || !strings.Contains(identity, "/") || strings.HasSuffix(identity, "/") {
+		return "", false
+	}
+	hash, ok := strings.CutPrefix(prefix, "path=")
+	if !ok {
+		return "", false
+	}
+	if _, err := strconv.ParseUint(hash, 10, 32); err != nil {
+		return "", false
+	}
+	// The path hash includes the document index. The API suffix carries
+	// the object's identity, and the file keeps separate copies distinct.
+	return identity, true
 }
 
 func populateSourcePaths(cs *ChangeSet, base, head *scanReport) {
