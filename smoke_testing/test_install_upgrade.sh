@@ -40,6 +40,7 @@ target="$test_dir/home/.kubescape/bin/kubescape"
 printf 'old binary' > "$target"
 HOME="$test_dir/home" PATH="$test_dir/mock-bin:$PATH" bash "$repo_dir/install.sh" -v 1.2.3 > "$test_dir/success.log"
 test "$(cat "$target")" = 'new binary'
+grep -Fq "export PATH=\"$test_dir/home/.kubescape/bin:\$PATH\"" "$test_dir/success.log"
 
 printf 'old binary' > "$target"
 cat > "$test_dir/mock-bin/cp" <<'EOF'

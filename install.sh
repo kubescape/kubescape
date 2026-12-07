@@ -208,7 +208,7 @@ echo -e "\033[32mFinished Installation."
 
 if [ "$(id -u)" -ne 0 ]; then
   echo -e "\033[1;35;32m\nRemember to add the Kubescape CLI to your path with:"
-  echo -e "\033[1;35;40m$ export PATH=\$PATH:$BASE_DIR/bin"
+  echo -e "\033[1;35;40m$ export PATH=\"$BASE_DIR/bin:\$PATH\""
 fi
 
 # Check cluster access by getting nodes
