@@ -159,3 +159,37 @@ func TestNodeNameMatchesTheNodePseudonym(t *testing.T) {
 	related := vector.GetObject()["relatedObjects"].([]any)[0].(map[string]any)
 	assert.Equal(t, node.GetName(), related["spec"].(map[string]any)["nodeName"])
 }
+
+// The values other fields leave alone name a Node like any other when they are
+// a nodeName, because the Node's own name is rewritten whatever it is.
+func TestNodeNamedLikeAnExemptValueIsStillRewritten(t *testing.T) {
+	const raw = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{
+		"nodeName":"localhost","containers":[{"name":"c","image":"nginx"}]}}`
+
+	t.Run("hide", func(t *testing.T) {
+		transformer := NewMappingTransformer()
+		node := workloadinterface.NewWorkloadObj(decodeNetworkObject(t,
+			`{"apiVersion":"v1","kind":"Node","metadata":{"name":"localhost"}}`))
+		require.NoError(t, transformResourceMetadata(node, transformer))
+		pod := workloadinterface.NewWorkloadObj(decodeNetworkObject(t, raw))
+
+		require.NoError(t, reportcrypto.RewriteNetworkIdentifiers(pod, transformer.Transform))
+
+		assert.NotEqual(t, "localhost", node.GetName())
+		assert.Equal(t, node.GetName(), pod.GetObject()["spec"].(map[string]any)["nodeName"])
+	})
+
+	t.Run("encrypt and decrypt", func(t *testing.T) {
+		dek, err := reportcrypto.GenerateDEK()
+		require.NoError(t, err)
+		key, err := reportcrypto.NewReportKey(dek)
+		require.NoError(t, err)
+		pod := workloadinterface.NewWorkloadObj(decodeNetworkObject(t, raw))
+
+		require.NoError(t, reportcrypto.RewriteNetworkIdentifiers(pod, NewEncryptionTransformer(key).Transform))
+		assert.NotContains(t, encodeNetworkObject(t, pod.GetObject()), "localhost")
+		require.NoError(t, reportcrypto.DecryptNetworkIdentifiers(pod, key))
+
+		assert.JSONEq(t, raw, encodeNetworkObject(t, pod.GetObject()))
+	})
+}

@@ -106,8 +106,14 @@ func rewritePodSpecNetwork(node any, rewrite IdentifierFunc) error {
 }
 
 func rewritePodSpecFields(spec map[string]any, rewrite IdentifierFunc) error {
-	if err := rewriteString(spec, "nodeName", nodeNamePrefix, rewrite); err != nil {
-		return err
+	// Any nodeName refers to a Node, whose own name is rewritten whatever it
+	// is, so no value is exempt: a Node called "localhost" must still match.
+	if name, ok := spec["nodeName"].(string); ok && name != "" {
+		rewritten, err := rewrite(nodeNamePrefix, name)
+		if err != nil {
+			return fmt.Errorf("failed to rewrite nodeName: %w", err)
+		}
+		spec["nodeName"] = rewritten
 	}
 	for _, field := range []string{"hostname", "subdomain"} {
 		if err := rewriteString(spec, field, hostnamePrefix, rewrite); err != nil {
