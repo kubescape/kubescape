@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"gopkg.in/yaml.v3"
@@ -257,6 +258,14 @@ func validateYAMLShape(raw []byte) error {
 		if n.Kind == yaml.AliasNode || n.Anchor != "" {
 			return errors.New("yaml_aliases_not_allowed")
 		}
+		if n.Kind == yaml.MappingNode {
+			for i := 0; i < len(n.Content); i += 2 {
+				key := n.Content[i]
+				if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+					return errors.New("yaml_non_string_mapping_key")
+				}
+			}
+		}
 		for _, child := range n.Content {
 			if err := walk(child, depth+1); err != nil {
 				return err
@@ -277,7 +286,7 @@ func validateDocument(doc wireDocument) error {
 	if !metadataNamePattern.MatchString(doc.Metadata.Name) || len(doc.Metadata.Name) > 128 {
 		return fmt.Errorf("invalid_metadata_name: %q", doc.Metadata.Name)
 	}
-	if len(doc.Spec.Description) == 0 || len(doc.Spec.Description) > 4096 {
+	if utf8.RuneCountInString(doc.Spec.Description) == 0 || utf8.RuneCountInString(doc.Spec.Description) > 4096 {
 		return errors.New("invalid_description")
 	}
 	if _, ok := validImpacts[doc.Spec.Impact]; !ok {
@@ -395,6 +404,7 @@ func validateExpression(expr map[string]any, depth int, nodes *int) error {
 }
 
 func validateBindingReferences(expr map[string]any, bindings map[string]wireBinding) error {
+	var walkExpression func(map[string]any) error
 	var walkValue func(any) error
 	walkValue = func(value any) error {
 		switch typed := value.(type) {
@@ -412,9 +422,6 @@ func validateBindingReferences(expr map[string]any, bindings map[string]wireBind
 			}
 		case map[string]any:
 			for _, key := range sortedKeys(typed) {
-				if key == "fact" {
-					continue
-				}
 				if err := walkValue(typed[key]); err != nil {
 					return err
 				}
@@ -428,7 +435,31 @@ func validateBindingReferences(expr map[string]any, bindings map[string]wireBind
 		}
 		return nil
 	}
-	return walkValue(expr)
+	walkExpression = func(expression map[string]any) error {
+		if _, hasFact := expression["fact"]; hasFact {
+			for _, key := range sortedKeys(expression) {
+				if key != "fact" {
+					if err := walkValue(expression[key]); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		for _, aggregate := range []string{"all", "any"} {
+			children, _ := expression[aggregate].([]any)
+			for _, child := range children {
+				childExpression, ok := child.(map[string]any)
+				if ok {
+					if err := walkExpression(childExpression); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	return walkExpression(expr)
 }
 
 func walkFacts(expr map[string]any, fn func(string)) {

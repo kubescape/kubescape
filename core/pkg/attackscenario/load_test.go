@@ -64,14 +64,17 @@ spec:
   steps:
     - id: check
       require:
-        fact: inventory.exists
+        fact: rbac.directlyAllows
 `
+	if _, err := compile([]byte(valid), false, "test"); err != nil {
+		t.Fatalf("valid strict fixture failed: %v", err)
+	}
 	cases := map[string]string{
 		"unknown-field":      strings.Replace(valid, "  impact: recon", "  impact: recon\n  surprise: true", 1),
-		"duplicate-step":     valid + "    - id: check\n      require:\n        fact: inventory.other\n",
+		"duplicate-step":     valid + "    - id: check\n      require:\n        fact: rbac.directlyAllows\n",
 		"multiple-documents": valid + "---\n" + valid,
 		"yaml-alias":         strings.Replace(valid, "description: strict fixture", "description: &desc strict fixture", 1),
-		"mixed-expression":   strings.Replace(valid, "        fact: inventory.exists", "        fact: inventory.exists\n        all: []", 1),
+		"mixed-expression":   strings.Replace(valid, "        fact: rbac.directlyAllows", "        fact: rbac.directlyAllows\n        all: []", 1),
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -80,8 +83,22 @@ spec:
 			}
 		})
 	}
-	if _, err := compile(make([]byte, MaxDefinitionBytes+1), false, "test"); err == nil {
+	duplicateErr := func() error {
+		_, err := compile([]byte(cases["duplicate-step"]), false, "test")
+		return err
+	}()
+	if duplicateErr == nil || !strings.Contains(duplicateErr.Error(), "duplicate_step_id") {
+		t.Fatalf("duplicate step error = %v", duplicateErr)
+	}
+	oversized := []byte(valid + strings.Repeat("# padding\n", MaxDefinitionBytes/10+1))
+	if len(oversized) <= MaxDefinitionBytes {
+		t.Fatal("oversized fixture is not oversized")
+	}
+	if _, err := compile(oversized, false, "test"); err == nil || !strings.Contains(err.Error(), "definition_size_limit_exceeded") {
 		t.Fatal("oversized document was accepted")
+	}
+	if err := validateYAMLShape([]byte("1: value\n")); err == nil || !strings.Contains(err.Error(), "yaml_non_string_mapping_key") {
+		t.Fatalf("non-string YAML mapping key error = %v", err)
 	}
 }
 
@@ -143,8 +160,11 @@ spec:
 	if err := validateSchema(raw); err == nil {
 		t.Fatal("published schema accepted a fact expression with an aggregate operator")
 	}
-	if _, err := compile(raw, false, "test"); err == nil {
-		t.Fatal("loader accepted a fact expression with an aggregate operator")
+	nodes := 0
+	if err := validateExpression(map[string]any{
+		"fact": "rbac.directlyAllows", "all": []any{map[string]any{"fact": "rbac.directlyAllows"}},
+	}, 0, &nodes); err == nil || !strings.Contains(err.Error(), "expression_requires_exactly_one_operator") {
+		t.Fatalf("Go expression validator error = %v", err)
 	}
 }
 
@@ -175,9 +195,10 @@ spec:
 		t.Fatalf("vulnerability workload threshold fact failed: %v", err)
 	}
 	cases := map[string]string{
-		"fact":      strings.Replace(base, "rbac.directlyAllows", "rbac.typo", 1),
-		"source":    strings.Replace(base, "rbac.subjects", "rbac.subject", 1),
-		"reference": strings.Replace(base, "$bindings.actor.subject", "$bindings.actro.subject", 1),
+		"fact":             strings.Replace(base, "rbac.directlyAllows", "rbac.typo", 1),
+		"source":           strings.Replace(base, "rbac.subjects", "rbac.subject", 1),
+		"reference":        strings.Replace(base, "$bindings.actor.subject", "$bindings.actro.subject", 1),
+		"nested-reference": strings.Replace(base, "subject: $bindings.actor.subject", "subject:\n          fact: $bindings.actro.subject", 1),
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
