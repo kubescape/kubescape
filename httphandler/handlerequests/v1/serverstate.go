@@ -20,13 +20,39 @@ type scanEntry struct {
 	cancelled bool
 }
 
+// Terminal outcomes of a scan, as /v1/status reports them once the scan is no
+// longer busy. The operator completes a CRD-triggered scan only on
+// scanOutcomeSucceeded for its own scan ID.
+const (
+	scanOutcomeSucceeded = "succeeded"
+	scanOutcomeFailed    = "failed"
+	scanOutcomeCancelled = "cancelled"
+	// scanOutcomeUnknown is reported for an ID the server has no outcome for:
+	// it never ran here, or its outcome was evicted or lost in a restart.
+	scanOutcomeUnknown = "unknown"
+)
+
+// maxScanOutcomes bounds how many finished scans keep their outcome. Callers
+// poll a scan shortly after it finishes, so only recent outcomes are needed.
+const maxScanOutcomes = 100
+
+type scanOutcome struct {
+	outcome string
+	// err is the redacted error message of a failed or cancelled scan.
+	err string
+}
+
 type serverState struct {
 	shuttingDown      bool
 	statusID          map[string]*scanEntry
 	latestID          string
 	latestUserScanID  string
 	runningUserScanID string
-	mtx               sync.RWMutex
+	// outcomes holds the outcome of the most recent finished scans, oldest
+	// first in outcomeOrder.
+	outcomes     map[string]scanOutcome
+	outcomeOrder []string
+	mtx          sync.RWMutex
 }
 
 // isBusy is server busy with ID, if id is empty will check for latest ID
@@ -92,11 +118,42 @@ func (s *serverState) cancelAll() {
 
 func (s *serverState) setNotBusy(id string) {
 	s.mtx.Lock()
+	s.setNotBusyLocked(id)
+	s.mtx.Unlock()
+}
+
+func (s *serverState) setNotBusyLocked(id string) {
 	delete(s.statusID, id)
 	if s.runningUserScanID == id {
 		s.runningUserScanID = ""
 	}
-	s.mtx.Unlock()
+}
+
+// finish records the outcome of scan id and marks it not busy, under one lock,
+// so Status never sees a finished scan that is neither busy nor recorded.
+func (s *serverState) finish(id, outcome, errMsg string) {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	if s.outcomes == nil {
+		s.outcomes = make(map[string]scanOutcome)
+	}
+	if _, seen := s.outcomes[id]; !seen {
+		s.outcomeOrder = append(s.outcomeOrder, id)
+	}
+	s.outcomes[id] = scanOutcome{outcome: outcome, err: errMsg}
+	for len(s.outcomeOrder) > maxScanOutcomes {
+		delete(s.outcomes, s.outcomeOrder[0])
+		s.outcomeOrder = s.outcomeOrder[1:]
+	}
+	s.setNotBusyLocked(id)
+}
+
+// outcome returns the recorded outcome of a finished scan.
+func (s *serverState) outcome(id string) (scanOutcome, bool) {
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+	o, ok := s.outcomes[id]
+	return o, ok
 }
 
 func (s *serverState) getLatestID() string {
@@ -212,6 +269,7 @@ func (s *serverState) isCancelled(id string) bool {
 func newServerState() *serverState {
 	return &serverState{
 		statusID: make(map[string]*scanEntry),
+		outcomes: make(map[string]scanOutcome),
 		mtx:      sync.RWMutex{},
 	}
 }

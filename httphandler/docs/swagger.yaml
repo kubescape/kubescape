@@ -342,7 +342,7 @@ paths:
       description: |-
         Returns the current status of a scan with a given ID: whether it completed or not. Intended for asynchronous scanning, so you can check when a result is ready and fetch the results.
 
-        When a scan is in progress, the response's `type` will be `busy`. When a scan is complete, `type` is `notBusy`.
+        When a scan is in progress, the response's `type` will be `busy`. When a scan is complete, `type` is `notBusy`, `id` is the scan's ID, and `outcome` is `succeeded`, `failed`, `cancelled`, or `unknown` (an ID the server has no outcome for, for example after a restart; only the most recent scans keep their outcome). A failed or cancelled scan also returns its redacted error message in `error`.
       operationId: getStatus
       parameters:
       - description: ID of the scan to check
