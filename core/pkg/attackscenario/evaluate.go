@@ -14,6 +14,8 @@ const (
 	defaultMaxResults  = 4096
 	maxEvidenceItems   = 64
 	maxBindingValues   = 10_000
+	maxExpressionDepth = 16
+	maxExpressionNodes = 4_096
 )
 
 type missingBinding struct {
@@ -51,7 +53,6 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 		maxResults = defaultMaxResults
 	}
 	for i, def := range defs {
-		def.Ceiling = effectiveCeiling(def)
 		remaining := maxResults - len(report.Results)
 		if remaining == 0 {
 			report.Complete = false
@@ -59,6 +60,12 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 				report.OmittedScenarios = append(report.OmittedScenarios, omitted.Name)
 			}
 			break
+		}
+		ceiling, valid := definitionCeiling(def)
+		def.Ceiling = ceiling
+		if !valid {
+			report.Results = append(report.Results, invalidDefinitionResult(def))
+			continue
 		}
 		definitionOptions := opt
 		if definitionOptions.MaxBindings < 1 || definitionOptions.MaxBindings > remaining {
@@ -102,36 +109,76 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 	return report
 }
 
-func effectiveCeiling(def Definition) Value {
-	if def.Ceiling != True {
-		return Unknown
+func definitionCeiling(def Definition) (Value, bool) {
+	if len(def.Steps) == 0 {
+		return Unknown, false
 	}
+	nodes, nonSnapshot := 0, false
 	for _, step := range def.Steps {
-		if containsNonSnapshotFact(step.Require) {
-			return Unknown
+		seen, valid := inspectExpression(step.Require, 0, &nodes)
+		if !valid {
+			return Unknown, false
 		}
+		nonSnapshot = nonSnapshot || seen
 	}
 	for _, expr := range def.Exclude {
-		if containsNonSnapshotFact(expr) {
-			return Unknown
+		seen, valid := inspectExpression(expr, 0, &nodes)
+		if !valid {
+			return Unknown, false
 		}
+		nonSnapshot = nonSnapshot || seen
 	}
-	return True
+	if def.Ceiling != True || nonSnapshot {
+		return Unknown, true
+	}
+	return True, true
 }
 
-func containsNonSnapshotFact(expr map[string]any) bool {
-	if name, _ := expr["fact"].(string); strings.HasPrefix(name, "external.") || strings.HasPrefix(name, "heuristic.") {
-		return true
+func inspectExpression(expr map[string]any, depth int, nodes *int) (bool, bool) {
+	*nodes++
+	if *nodes > maxExpressionNodes || depth > maxExpressionDepth {
+		return false, false
 	}
-	for _, aggregate := range []string{"all", "any"} {
-		children, _ := expr[aggregate].([]any)
-		for _, child := range children {
-			if childExpr, ok := child.(map[string]any); ok && containsNonSnapshotFact(childExpr) {
-				return true
-			}
+	operators := 0
+	for _, key := range []string{"fact", "all", "any"} {
+		if _, present := expr[key]; present {
+			operators++
 		}
 	}
-	return false
+	if operators != 1 {
+		return false, false
+	}
+	if raw, present := expr["fact"]; present {
+		name, ok := raw.(string)
+		if !ok || name == "" {
+			return false, false
+		}
+		return strings.HasPrefix(name, "external.") || strings.HasPrefix(name, "heuristic."), true
+	}
+	if len(expr) != 1 {
+		return false, false
+	}
+	key := "all"
+	if _, present := expr["any"]; present {
+		key = "any"
+	}
+	children, ok := expr[key].([]any)
+	if !ok || len(children) == 0 || len(children) > 64 {
+		return false, false
+	}
+	nonSnapshot := false
+	for _, raw := range children {
+		child, ok := raw.(map[string]any)
+		if !ok {
+			return false, false
+		}
+		seen, valid := inspectExpression(child, depth+1, nodes)
+		if !valid {
+			return false, false
+		}
+		nonSnapshot = nonSnapshot || seen
+	}
+	return nonSnapshot, true
 }
 
 func reportLimitResult(def Definition) Result {

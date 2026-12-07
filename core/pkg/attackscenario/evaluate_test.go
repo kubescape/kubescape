@@ -348,9 +348,44 @@ func TestBindingCapDistinguishesNumericGoTypes(t *testing.T) {
 		forward := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{}, "", "")
 		def.Bind["value"] = Binding{Values: []any{values[1], values[0]}}
 		reverse := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{}, "", "")
-		if !reflect.DeepEqual(forward.Results[0].Bindings, reverse.Results[0].Bindings) {
-			t.Fatalf("nested typed capped selection changed: %#v vs %#v", forward.Results[0].Bindings, reverse.Results[0].Bindings)
+		forwardCandidate := selectedBindingCandidate(t, forward, "value")
+		reverseCandidate := selectedBindingCandidate(t, reverse, "value")
+		if !reflect.DeepEqual(forwardCandidate.Bindings, reverseCandidate.Bindings) {
+			t.Fatalf("nested typed capped selection changed: %#v vs %#v", forwardCandidate.Bindings, reverseCandidate.Bindings)
 		}
+	}
+}
+
+func selectedBindingCandidate(t *testing.T, report Report, binding string) Result {
+	t.Helper()
+	var selected []Result
+	for _, result := range report.Results {
+		if _, ok := result.Bindings[binding]; ok {
+			selected = append(selected, result)
+		}
+	}
+	if len(selected) != 1 {
+		t.Fatalf("got %d candidates with %q binding: %#v", len(selected), binding, report.Results)
+	}
+	return selected[0]
+}
+
+func TestDirectDefinitionExpressionBudgetIsCheckedBeforeEvaluation(t *testing.T) {
+	expr := map[string]any{"fact": "t"}
+	for range 3 {
+		children := make([]any, 64)
+		for i := range children {
+			children[i] = expr
+		}
+		expr = map[string]any{"all": children}
+	}
+	def := Definition{
+		Name: "oversized-expression", Impact: "recon", Ceiling: True,
+		Steps: []Step{{ID: "check", Require: expr}},
+	}
+	report := Evaluate([]Definition{def}, panicProvider{}, nil, Options{MaxResults: 1}, "", "")
+	if len(report.Results) != 1 || report.Results[0].Status != StatusInputInvalid || report.Results[0].Reason != "definition_invalid" {
+		t.Fatalf("oversized direct definition = %#v", report.Results)
 	}
 }
 
