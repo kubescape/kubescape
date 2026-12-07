@@ -1,0 +1,649 @@
+package attackscenario
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"sort"
+	"strings"
+)
+
+const (
+	defaultMaxBindings = 256
+	defaultMaxResults  = 4096
+	maxEvidenceItems   = 64
+	maxBindingValues   = 10_000
+)
+
+type missingBinding struct {
+	Name   string
+	Source string
+	Reason string
+}
+
+type expressionResult struct {
+	FactResult
+	Missing []string
+}
+
+type bindingIssue struct {
+	Name       string
+	Source     string
+	Reason     string
+	Incomplete bool
+}
+
+// Evaluate evaluates definitions without performing any collection or active
+// verification. ExecutionVerified is therefore always false.
+func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, inputDigest, contextDigest string) Report {
+	report := Report{
+		Format: Format, InputDigest: inputDigest, ContextDigest: contextDigest,
+		ExecutionVerified: false, Complete: true, Results: []Result{},
+	}
+	maxResults := opt.MaxResults
+	if maxResults < 1 {
+		maxResults = defaultMaxResults
+	}
+	for i, def := range defs {
+		remaining := maxResults - len(report.Results)
+		if remaining == 0 {
+			report.Complete = false
+			for _, omitted := range defs[i:] {
+				report.OmittedScenarios = append(report.OmittedScenarios, omitted.Name)
+			}
+			break
+		}
+		definitionOptions := opt
+		if definitionOptions.MaxBindings < 1 || definitionOptions.MaxBindings > remaining {
+			definitionOptions.MaxBindings = remaining
+		}
+		results := evaluateDefinition(def, provider, binder, definitionOptions)
+		if len(results) > remaining {
+			report.Complete = false
+			if remaining == 1 {
+				results = []Result{reportLimitResult(def)}
+			} else {
+				results = append(results[:remaining-1], reportLimitResult(def))
+			}
+		}
+		report.Results = append(report.Results, results...)
+	}
+	sort.SliceStable(report.Results, func(i, j int) bool {
+		if report.Results[i].Scenario != report.Results[j].Scenario {
+			return report.Results[i].Scenario < report.Results[j].Scenario
+		}
+		return digest(report.Results[i].Bindings) < digest(report.Results[j].Bindings)
+	})
+	for _, result := range report.Results {
+		report.Summary.Total++
+		switch result.Verdict {
+		case True.String():
+			report.Summary.True++
+		case False.String():
+			report.Summary.False++
+		default:
+			report.Summary.Unknown++
+		}
+		if result.Truncated {
+			report.Summary.Truncated++
+			report.Complete = false
+		}
+	}
+	return report
+}
+
+func reportLimitResult(def Definition) Result {
+	return Result{
+		Scenario: def.Name, Verdict: Unknown.String(), Status: StatusInputMissing,
+		Reason: "report_result_limit_reached", Ceiling: def.Ceiling.String(), Impact: def.Impact,
+		Bindings: map[string]any{"_report": map[string]any{"status": Unknown.String(), "reason": "report_result_limit_reached"}},
+		Steps: []StepResult{{
+			ID: "binding:_report", Verdict: Unknown.String(), Status: StatusInputMissing,
+			Reason: "report_result_limit_reached", Missing: []string{"binding:unobserved"}, Evidence: []any{}, Details: map[string]any{},
+		}},
+		Missing: []string{"binding:unobserved"}, Truncated: true, Reviewed: def.Reviewed, Source: def.Source,
+		ExecutionVerified: false,
+	}
+}
+
+// SummariesByScenario returns deterministic per-definition verdict counts.
+// It is useful when a definition produces more than one bound candidate.
+func (r Report) SummariesByScenario() []ScenarioSummary {
+	byName := map[string]ScenarioSummary{}
+	for _, result := range r.Results {
+		summary := byName[result.Scenario]
+		summary.Scenario = result.Scenario
+		summary.Total++
+		switch result.Verdict {
+		case True.String():
+			summary.True++
+		case False.String():
+			summary.False++
+		default:
+			summary.Unknown++
+		}
+		if result.Truncated {
+			summary.Truncated++
+		}
+		byName[result.Scenario] = summary
+	}
+	out := make([]ScenarioSummary, 0, len(byName))
+	for _, summary := range byName {
+		out = append(out, summary)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Scenario < out[j].Scenario })
+	return out
+}
+
+func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Options) []Result {
+	candidates, truncated, issue := enumerate(def, binder, opt)
+	if issue.Incomplete && len(candidates) == 0 {
+		missing := "binding:" + issue.Source
+		if issue.Source == "" {
+			missing = "binding:" + issue.Name
+		}
+		bindings := map[string]any{
+			issue.Name: map[string]any{
+				"status": Unknown.String(), "source": issue.Source, "reason": issue.Reason,
+			},
+		}
+		return []Result{{
+			Scenario: def.Name, Verdict: Unknown.String(), Status: StatusInputMissing,
+			Reason: "binding_domain_incomplete", Ceiling: def.Ceiling.String(), Impact: def.Impact,
+			Bindings: bindings,
+			Steps: []StepResult{{
+				ID: "binding:" + issue.Name, Verdict: Unknown.String(), Status: StatusInputMissing,
+				Reason: "binding_domain_incomplete", Missing: []string{missing}, Evidence: []any{},
+				Details: map[string]any{"binding": issue.Name, "source": issue.Source, "reason": issue.Reason},
+			}},
+			Missing: []string{missing}, Truncated: truncated, Reviewed: def.Reviewed, Source: def.Source,
+			ExecutionVerified: false,
+		}}
+	}
+	if len(candidates) == 0 {
+		reason := "binding_domain_empty"
+		return []Result{{
+			Scenario: def.Name, Verdict: False.String(), Status: StatusEvaluated, Reason: reason,
+			Ceiling: def.Ceiling.String(), Impact: def.Impact, Bindings: map[string]any{},
+			Steps: []StepResult{{
+				ID: "binding:" + issue.Name, Verdict: False.String(), Status: StatusEvaluated,
+				Reason: reason, Missing: []string{}, Evidence: []any{},
+				Details: map[string]any{"binding": issue.Name, "source": issue.Source},
+			}},
+			Missing: []string{}, Truncated: false, Reviewed: def.Reviewed, Source: def.Source,
+			ExecutionVerified: false,
+		}}
+	}
+
+	results := make([]Result, 0, len(candidates))
+	for _, bindings := range candidates {
+		result := Result{
+			Scenario: def.Name, Ceiling: def.Ceiling.String(), Impact: def.Impact,
+			Bindings: publicBindings(bindings), Steps: []StepResult{}, Missing: []string{},
+			Truncated: false, Reviewed: def.Reviewed, Source: def.Source,
+			ExecutionVerified: false,
+		}
+		stepValues := make([]Value, 0, len(def.Steps))
+		hasInvalid := false
+		for _, step := range def.Steps {
+			r := evalExpression(step.Require, bindings, provider)
+			hasInvalid = hasInvalid || r.Status == StatusInputInvalid
+			result.Steps = append(result.Steps, newStepResult(step.ID, false, r))
+			stepValues = append(stepValues, r.Value)
+			result.Missing = append(result.Missing, r.Missing...)
+		}
+		excludeValues := make([]Value, 0, len(def.Exclude))
+		for i, expr := range def.Exclude {
+			r := evalExpression(expr, bindings, provider)
+			hasInvalid = hasInvalid || r.Status == StatusInputInvalid
+			result.Steps = append(result.Steps, newStepResult("exclude-"+threeDigits(i+1), true, r))
+			excludeValues = append(excludeValues, r.Value)
+			result.Missing = append(result.Missing, r.Missing...)
+		}
+		result.Missing = uniqueSorted(result.Missing)
+		value, status, reason := scenarioValue(stepValues, excludeValues)
+		if value != Unknown {
+			result.Missing = []string{}
+		}
+		if value == Unknown && hasInvalid {
+			status, reason = StatusInputInvalid, "evaluation_invalid"
+		}
+		// A definition that contains external or uncorroborated heuristic facts
+		// can never claim a statically verified TRUE result.
+		if value == True && def.Ceiling == Unknown {
+			value, status, reason = Unknown, StatusInputMissing, "definition_ceiling_unknown"
+		}
+		result.Verdict, result.Status, result.Reason = value.String(), status, reason
+		results = append(results, result)
+	}
+	if issue.Incomplete || truncated {
+		results = append(results, incompleteSearchResult(def, issue, truncated))
+	}
+	return results
+}
+
+func incompleteSearchResult(def Definition, issue bindingIssue, truncated bool) Result {
+	reason := "binding_search_truncated"
+	missing := "binding:unobserved"
+	bindingName, source, detail := "_search", "", "candidate_limit_reached"
+	if issue.Incomplete {
+		reason = "binding_domain_incomplete"
+		bindingName, source, detail = issue.Name, issue.Source, issue.Reason
+		missing = "binding:" + source
+		if source == "" {
+			missing = "binding:" + bindingName
+		}
+	}
+	return Result{
+		Scenario: def.Name, Verdict: Unknown.String(), Status: StatusInputMissing,
+		Reason: reason, Ceiling: def.Ceiling.String(), Impact: def.Impact,
+		Bindings: map[string]any{bindingName: map[string]any{
+			"status": Unknown.String(), "source": source, "reason": detail,
+		}},
+		Steps: []StepResult{{
+			ID: "binding:" + bindingName, Verdict: Unknown.String(), Status: StatusInputMissing,
+			Reason: reason, Missing: []string{missing}, Evidence: []any{},
+			Details: map[string]any{"binding": bindingName, "source": source, "reason": detail},
+		}},
+		Missing: []string{missing}, Truncated: truncated, Reviewed: def.Reviewed, Source: def.Source,
+		ExecutionVerified: false,
+	}
+}
+
+func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any, truncated bool, issue bindingIssue) {
+	limit := def.MaxBindings
+	if limit < 1 {
+		limit = defaultMaxBindings
+	}
+	if limit > maxBindingValues {
+		limit = maxBindingValues
+	}
+	if opt.MaxBindings > 0 && opt.MaxBindings < limit {
+		limit = opt.MaxBindings
+	}
+	names := sortedKeys(def.Bind)
+	domains := make(map[string]Domain, len(names))
+	var empty, incompleteIssue bindingIssue
+	for _, name := range names {
+		binding := def.Bind[name]
+		domain := Domain{Values: binding.Values, Complete: true}
+		if binding.From != "" {
+			if binder == nil {
+				domain = Domain{Complete: false, Reason: "binding_provider_unavailable"}
+			} else {
+				domain = binder.Domain(binding.From, limit)
+			}
+		}
+		if !domain.Complete {
+			if !incompleteIssue.Incomplete {
+				incompleteIssue = bindingIssue{
+					Name: name, Source: binding.From,
+					Reason: fallback(domain.Reason, "binding_domain_incomplete"), Incomplete: true,
+				}
+			}
+		}
+		if domain.Complete && len(domain.Values) == 0 && empty.Name == "" {
+			empty = bindingIssue{Name: name, Source: binding.From}
+		}
+		truncated = truncated || domain.Truncated
+		domains[name] = domain
+	}
+	if incompleteIssue.Incomplete && len(domains[incompleteIssue.Name].Values) == 0 {
+		return nil, false, incompleteIssue
+	}
+	if empty.Name != "" {
+		return nil, false, empty
+	}
+	out = []map[string]any{{}}
+	for _, name := range names {
+		domain := domains[name]
+		var valuesTruncated bool
+		domain.Values, valuesTruncated = sortedValues(domain.Values, limit)
+		truncated = truncated || valuesTruncated
+		var next []map[string]any
+		productTruncated := false
+		for _, current := range out {
+			for _, value := range domain.Values {
+				if len(next) >= limit {
+					productTruncated = true
+					break
+				}
+				row := make(map[string]any, len(current)+1)
+				for key, existing := range current {
+					row[key] = existing
+				}
+				row[name] = value
+				next = append(next, row)
+			}
+			if productTruncated {
+				break
+			}
+		}
+		truncated = truncated || productTruncated
+		out = next
+	}
+	return out, truncated, incompleteIssue
+}
+
+func evalExpression(expr map[string]any, bindings map[string]any, provider Provider) expressionResult {
+	if name, _ := expr["fact"].(string); name != "" {
+		if strings.HasPrefix(name, "external.") {
+			return unknownExpression(name, "outside_static_snapshot")
+		}
+		if strings.HasPrefix(name, "heuristic.") {
+			return unknownExpression(name, "heuristic_not_corroborated")
+		}
+		args := map[string]any{}
+		for _, key := range sortedKeys(expr) {
+			if key != "fact" {
+				args[key] = resolve(expr[key], bindings)
+			}
+		}
+		if missing, ok := findMissing(args); ok {
+			return expressionResult{FactResult: FactResult{
+				Value: Unknown, Status: StatusInputMissing, Reason: "binding_input_missing",
+				Evidence: []any{}, Details: map[string]any{"binding": missing.Name, "source": missing.Source, "reason": missing.Reason},
+			}, Missing: []string{name}}
+		}
+		if provider == nil {
+			return unknownExpression(name, "fact_provider_unavailable")
+		}
+		r := provider.Evaluate(name, args)
+		r = normalizeFactResult(r)
+		out := expressionResult{FactResult: r}
+		if r.Value == Unknown {
+			out.Missing = []string{name}
+		}
+		return out
+	}
+	for _, aggregate := range []string{"all", "any"} {
+		if raw, ok := expr[aggregate].([]any); ok {
+			children := make([]expressionResult, 0, len(raw))
+			for _, child := range raw {
+				childExpr, ok := child.(map[string]any)
+				if !ok {
+					children = append(children, invalidExpression())
+					continue
+				}
+				children = append(children, evalExpression(childExpr, bindings, provider))
+			}
+			return reduce(aggregate, children)
+		}
+	}
+	return invalidExpression()
+}
+
+func normalizeFactResult(r FactResult) FactResult {
+	if r.Evidence == nil {
+		r.Evidence = []any{}
+	}
+	if r.Details == nil {
+		r.Details = map[string]any{}
+	}
+	if len(r.Evidence) > maxEvidenceItems {
+		r.Details["evidenceTruncated"] = true
+		r.Details["evidenceTotal"] = len(r.Evidence)
+		r.Evidence = r.Evidence[:maxEvidenceItems]
+	}
+	if r.Status == "" {
+		if r.Value == Unknown {
+			r.Status = StatusInputMissing
+		} else {
+			r.Status = StatusEvaluated
+		}
+	}
+	validValue := r.Value == Unknown || r.Value == False || r.Value == True
+	validStatus := (r.Value == Unknown && (r.Status == StatusInputMissing || r.Status == StatusInputInvalid)) ||
+		((r.Value == False || r.Value == True) && r.Status == StatusEvaluated)
+	if !validValue || !validStatus {
+		originalValue, originalStatus := uint8(r.Value), r.Status
+		r.Value, r.Status, r.Reason = Unknown, StatusInputInvalid, "provider_result_invalid"
+		r.Details["providerValue"] = originalValue
+		r.Details["providerStatus"] = originalStatus
+	}
+	if r.Reason == "" {
+		if r.Value == Unknown {
+			r.Reason = "provider_returned_unknown"
+		} else {
+			r.Reason = "provider_evaluated"
+		}
+	}
+	return r
+}
+
+func unknownExpression(name, reason string) expressionResult {
+	return expressionResult{FactResult: FactResult{
+		Value: Unknown, Status: StatusInputMissing, Reason: reason,
+		Evidence: []any{}, Details: map[string]any{"fact": name},
+	}, Missing: []string{name}}
+}
+
+func invalidExpression() expressionResult {
+	return expressionResult{FactResult: FactResult{
+		Value: Unknown, Status: StatusInputInvalid, Reason: "expression_invalid",
+		Evidence: []any{}, Details: map[string]any{},
+	}, Missing: []string{"expression"}}
+}
+
+func reduce(kind string, children []expressionResult) expressionResult {
+	out := expressionResult{FactResult: FactResult{
+		Value: True, Status: StatusEvaluated, Reason: "all_true", Evidence: []any{}, Details: map[string]any{},
+	}}
+	if kind == "any" {
+		out.Value, out.Reason = False, "all_false"
+	}
+	hasUnknown, hasInvalid, decisive := false, false, false
+	for _, child := range children {
+		hasUnknown = hasUnknown || child.Value == Unknown
+		hasInvalid = hasInvalid || child.Status == StatusInputInvalid
+		if kind == "all" && child.Value == False {
+			out.Value, out.Status, out.Reason, decisive = False, StatusEvaluated, "all_decisive_false", true
+		}
+		if kind == "any" && child.Value == True {
+			out.Value, out.Status, out.Reason, decisive = True, StatusEvaluated, "any_decisive_true", true
+		}
+	}
+	if !decisive && hasUnknown {
+		out.Value, out.Status = Unknown, StatusInputMissing
+		if hasInvalid {
+			out.Status = StatusInputInvalid
+		}
+		if kind == "all" {
+			out.Reason = "all_incomplete"
+		} else {
+			out.Reason = "any_incomplete"
+		}
+	}
+	for _, child := range children {
+		include := false
+		switch {
+		case out.Value == Unknown:
+			include = child.Value == Unknown
+		case kind == "all" && out.Value == False:
+			include = child.Value == False
+		case kind == "any" && out.Value == True:
+			include = child.Value == True
+		default:
+			include = true
+		}
+		if include {
+			out.Evidence = append(out.Evidence, child.Evidence...)
+			if out.Value == Unknown {
+				out.Missing = append(out.Missing, child.Missing...)
+			}
+		}
+	}
+	if len(out.Evidence) > maxEvidenceItems {
+		out.Details["evidenceTruncated"] = true
+		out.Details["evidenceTotal"] = len(out.Evidence)
+		out.Evidence = out.Evidence[:maxEvidenceItems]
+	}
+	out.Missing = uniqueSorted(out.Missing)
+	return out
+}
+
+func scenarioValue(steps, excludes []Value) (Value, string, string) {
+	for _, value := range steps {
+		if value == False {
+			return False, StatusEvaluated, "required_step_false"
+		}
+	}
+	for _, value := range excludes {
+		if value == True {
+			return False, StatusEvaluated, "excluded"
+		}
+	}
+	for _, value := range append(append([]Value{}, steps...), excludes...) {
+		if value == Unknown {
+			return Unknown, StatusInputMissing, "evaluation_incomplete"
+		}
+	}
+	return True, StatusEvaluated, "requirements_satisfied"
+}
+
+func resolve(v any, bindings map[string]any) any {
+	switch value := v.(type) {
+	case string:
+		if !strings.HasPrefix(value, "$bindings.") {
+			return value
+		}
+		path := strings.TrimPrefix(value, "$bindings.")
+		parts := strings.Split(path, ".")
+		root, ok := bindings[parts[0]]
+		if !ok {
+			return missingBinding{Name: parts[0], Reason: "binding_unavailable:" + path}
+		}
+		current := root
+		for _, part := range parts[1:] {
+			row, ok := current.(map[string]any)
+			if !ok {
+				return missingBinding{Name: parts[0], Reason: "binding_field_unavailable:" + path}
+			}
+			current, ok = row[part]
+			if !ok {
+				return missingBinding{Name: parts[0], Reason: "binding_field_unavailable:" + path}
+			}
+		}
+		return current
+	case map[string]any:
+		out := map[string]any{}
+		for _, key := range sortedKeys(value) {
+			out[key] = resolve(value[key], bindings)
+		}
+		return out
+	case []any:
+		out := make([]any, len(value))
+		for i := range value {
+			out[i] = resolve(value[i], bindings)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+func findMissing(v any) (missingBinding, bool) {
+	switch value := v.(type) {
+	case missingBinding:
+		return value, true
+	case map[string]any:
+		for _, key := range sortedKeys(value) {
+			if missing, ok := findMissing(value[key]); ok {
+				return missing, true
+			}
+		}
+	case []any:
+		for _, child := range value {
+			if missing, ok := findMissing(child); ok {
+				return missing, true
+			}
+		}
+	}
+	return missingBinding{}, false
+}
+
+func newStepResult(id string, exclude bool, r expressionResult) StepResult {
+	return StepResult{
+		ID: id, Verdict: r.Value.String(), Status: r.Status, Reason: r.Reason,
+		Missing: uniqueSorted(r.Missing), Evidence: r.Evidence, Details: r.Details, Exclude: exclude,
+	}
+}
+
+func publicBindings(bindings map[string]any) map[string]any {
+	out := map[string]any{}
+	for _, key := range sortedKeys(bindings) {
+		if missing, ok := bindings[key].(missingBinding); ok {
+			out[key] = map[string]any{
+				"status": Unknown.String(), "source": missing.Source, "reason": missing.Reason,
+			}
+		} else {
+			out[key] = bindings[key]
+		}
+	}
+	return out
+}
+
+func sortedValues(values []any, limit int) ([]any, bool) {
+	type sortableValue struct {
+		value  any
+		digest string
+	}
+	keyed := make([]sortableValue, len(values))
+	for i, value := range values {
+		keyed[i] = sortableValue{value: value, digest: digest(value)}
+	}
+	sort.SliceStable(keyed, func(i, j int) bool { return keyed[i].digest < keyed[j].digest })
+	truncated := limit > 0 && len(keyed) > limit
+	if truncated {
+		keyed = keyed[:limit]
+	}
+	out := make([]any, len(keyed))
+	for i := range keyed {
+		out[i] = keyed[i].value
+	}
+	return out, truncated
+}
+
+func digest(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func uniqueSorted(values []string) []string {
+	seen := map[string]struct{}{}
+	for _, value := range values {
+		if value != "" {
+			seen[value] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for value := range seen {
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func fallback(value, defaultValue string) string {
+	if value == "" {
+		return defaultValue
+	}
+	return value
+}
+
+func threeDigits(n int) string {
+	return string([]byte{'0' + byte((n/100)%10), '0' + byte((n/10)%10), '0' + byte(n%10)})
+}
