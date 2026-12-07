@@ -269,6 +269,24 @@ func TestInvalidProviderResultCannotBecomeTrue(t *testing.T) {
 	}
 }
 
+func TestNormalizeFactResultDoesNotMutateProviderDetails(t *testing.T) {
+	providerDetails := map[string]any{"source": "fixture"}
+	evidence := make([]any, maxEvidenceItems+1)
+	for i := range evidence {
+		evidence[i] = i
+	}
+
+	normalized := normalizeFactResult(FactResult{
+		Value: True, Status: StatusEvaluated, Evidence: evidence, Details: providerDetails,
+	})
+	if _, ok := providerDetails["evidenceTruncated"]; ok {
+		t.Fatalf("provider details were mutated: %#v", providerDetails)
+	}
+	if normalized.Details["source"] != "fixture" || normalized.Details["evidenceTruncated"] != true {
+		t.Fatalf("normalized details = %#v", normalized.Details)
+	}
+}
+
 func TestAggregatePreservesInputInvalidWhenUndecided(t *testing.T) {
 	provider := invalidProvider{result: FactResult{Value: Value(99), Status: StatusEvaluated}}
 	got := evalExpression(map[string]any{"all": []any{

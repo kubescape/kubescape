@@ -377,9 +377,11 @@ func normalizeFactResult(r FactResult) FactResult {
 	if r.Evidence == nil {
 		r.Evidence = []any{}
 	}
-	if r.Details == nil {
-		r.Details = map[string]any{}
+	details := make(map[string]any, len(r.Details)+2)
+	for key, value := range r.Details {
+		details[key] = value
 	}
+	r.Details = details
 	if len(r.Evidence) > maxEvidenceItems {
 		r.Details["evidenceTruncated"] = true
 		r.Details["evidenceTotal"] = len(r.Evidence)
