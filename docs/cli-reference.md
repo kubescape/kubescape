@@ -117,7 +117,7 @@ kubescape scan [target] [flags]
 | `-v, --verbose` | Display all resources, not just failed ones | `false` |
 | `-E, --show-evidence` | Show evidence paths with current field values for each failed control (`pretty-printer` only) | `false` |
 | `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence` | `false` |
-| `--view <type>` | View type: `security`, `control`, `resource` | `security` |
+| `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup, ranked worst-first | `security` |
 | `--dry-run` | Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only | `false` |
 | `--scan-timeout <duration>` | Maximum duration of the scan, e.g. `5m`. When the timeout is reached the scan exits with a non-zero code. `0` means no timeout | `0` |
 | `--control-timeout <duration>` | Maximum duration for evaluating a single control, e.g. `30s`. Controls that exceed it are marked as not evaluated and the scan continues. Must be lower than `--scan-timeout` when both are set. `0` means no timeout | `0` |
@@ -1989,7 +1989,7 @@ This answers the critical hardening question: *"What would break if I enforced B
 | `-A, --all-namespaces` | Evaluate workloads in every namespace of the live cluster and report readiness per namespace, including each namespace's `pod-security.kubernetes.io/enforce` label. Cannot be combined with `--namespace` or file paths | `false` |
 | `--level <string>` | Target PSS level to evaluate against: `Privileged`, `Baseline`, `Restricted` | `Restricted` |
 | `--workload <string>` | Filter evaluation to a specific workload (`Kind/Name` or bare `Name`) | - |
-| `-f, --format <string>` | Output format: `pretty-printer`, `json`, `table`, `sarif`, `junit` | `pretty-printer` |
+| `-f, --format <string>` | Output format: `pretty-printer`, `json`, `table`, `sarif`, `junit`, `markdown`, `github-actions`, `gitlab-codequality`. See [output formats](pss-predictor.md#output-formats) | `pretty-printer` |
 | `-o, --output <path>` | Write output to file instead of stdout | stdout |
 | `-v, --verbose` | Show passing workloads in addition to failing ones | `false` |
 
