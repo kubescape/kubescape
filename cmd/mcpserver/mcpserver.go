@@ -589,6 +589,28 @@ func parseControlIDsNamed(argName string, raw any, present bool) ([]string, *mcp
 	return ids, nil
 }
 
+// parseSkipControlIDs parses skip_control_ids and expands comma-separated items
+// inside array elements so ["C-0013, C-0017"] behaves identically to
+// ["C-0013", "C-0017"] without altering atomic control-name parsing elsewhere.
+func parseSkipControlIDs(raw any, present bool) ([]string, *mcp.CallToolResult) {
+	rawIDs, toolErr := parseControlIDsNamed("skip_control_ids", raw, present)
+	if toolErr != nil {
+		return nil, toolErr
+	}
+	var ids []string
+	for _, entry := range rawIDs {
+		for _, part := range strings.Split(entry, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				ids = append(ids, part)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil, mcpToolError(ErrCodeInvalidArgument, "skip_control_ids must contain at least one control ID", map[string]any{"argument": "skip_control_ids"})
+	}
+	return ids, nil
+}
+
 // canonicalControlKey formats control IDs into a deterministic, query-escaped,
 // sorted and deduplicated string for tool cache keys.
 func canonicalControlKey(ids []string) string {
@@ -610,6 +632,30 @@ func canonicalControlKey(ids []string) string {
 	}
 	sort.Strings(sorted)
 	return url.QueryEscape(strings.Join(sorted, ","))
+}
+
+// canonicalControlListKey formats a list of control IDs into an unambiguous,
+// sorted, deduplicated key where each element is escaped before joining so
+// delimiter characters inside an element cannot collide with separate elements.
+func canonicalControlListKey(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(ids))
+	sorted := make([]string, 0, len(ids))
+	for _, id := range ids {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		escaped := url.QueryEscape(strings.ToUpper(trimmed))
+		if _, ok := seen[escaped]; !ok {
+			seen[escaped] = struct{}{}
+			sorted = append(sorted, escaped)
+		}
+	}
+	sort.Strings(sorted)
+	return strings.Join(sorted, ",")
 }
 
 // canonicalFrameworkName normalizes framework names to lowercase and applies
@@ -688,16 +734,7 @@ func parseControlIDs(raw any, present bool) ([]string, *mcp.CallToolResult) {
 // property that accepts either a comma-separated string or an array of strings.
 func withControlIDsProperty(desc string) mcp.ToolOption {
 	return func(t *mcp.Tool) {
-		t.InputSchema.Properties["control_ids"] = map[string]any{
-			"anyOf": []any{
-				map[string]any{"type": "string"},
-				map[string]any{
-					"type":  "array",
-					"items": map[string]any{"type": "string"},
-				},
-			},
-			"description": desc,
-		}
+		withOptionalNamedControlIDsProperty("control_ids", desc)(t)
 		t.InputSchema.Required = append(t.InputSchema.Required, "control_ids")
 	}
 }
@@ -705,8 +742,18 @@ func withControlIDsProperty(desc string) mcp.ToolOption {
 // withOptionalControlIDsProperty adds control_ids to the tool schema as an optional
 // property that accepts either a comma-separated string or an array of strings.
 func withOptionalControlIDsProperty(desc string) mcp.ToolOption {
+	return withOptionalNamedControlIDsProperty("control_ids", desc)
+}
+
+// withOptionalSkipControlIDsProperty adds skip_control_ids to the tool schema as an optional
+// property that accepts either a comma-separated string or an array of strings.
+func withOptionalSkipControlIDsProperty(desc string) mcp.ToolOption {
+	return withOptionalNamedControlIDsProperty("skip_control_ids", desc)
+}
+
+func withOptionalNamedControlIDsProperty(name, desc string) mcp.ToolOption {
 	return func(t *mcp.Tool) {
-		t.InputSchema.Properties["control_ids"] = map[string]any{
+		t.InputSchema.Properties[name] = map[string]any{
 			"anyOf": []any{
 				map[string]any{"type": "string"},
 				map[string]any{
