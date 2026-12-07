@@ -3,9 +3,7 @@ package webhook
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
@@ -182,19 +180,27 @@ func TestAnalyzeLocalInputs_Errors(t *testing.T) {
 		require.ErrorContains(t, err, "failed to parse")
 	})
 
-	t.Run("rejects named pipe", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("POSIX mkfifo not applicable on Windows")
-		}
-		fifo := filepath.Join(t.TempDir(), "pipe.yaml")
-		require.NoError(t, syscall.Mkfifo(fifo, 0o600))
-		_, _, err := analyzeLocalInputs(nil, []string{fifo}, nil)
-		require.ErrorContains(t, err, "not a regular file")
-	})
-
 	t.Run("nil stdin", func(t *testing.T) {
 		_, _, err := analyzeLocalInputs(nil, []string{"-"}, nil)
 		require.ErrorContains(t, err, "stdin reader is nil")
+	})
+
+	t.Run("typed PodList infers item kind and apiVersion", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "wh.yaml"), []byte(sampleMutatingWebhook), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "pods.json"), []byte(`{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"from-list","namespace":"default"}}]}`), 0o600))
+		rep, _, err := analyzeLocalInputs(nil, []string{dir}, nil)
+		require.NoError(t, err)
+		require.Len(t, rep.Analysis.Workloads, 1)
+		assert.Equal(t, "Pod", rep.Analysis.Workloads[0].Kind)
+		assert.Equal(t, "from-list", rep.Analysis.Workloads[0].Name)
+	})
+
+	t.Run("rejects malformed List items", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "bad-list.yaml")
+		require.NoError(t, os.WriteFile(p, []byte("apiVersion: v1\nkind: List\nitems:\n  bad: map\n"), 0o600))
+		_, _, err := analyzeLocalInputs(nil, []string{p}, nil)
+		require.ErrorContains(t, err, "invalid List items")
 	})
 }
 

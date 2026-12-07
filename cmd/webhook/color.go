@@ -32,4 +32,3 @@ func shouldColor(w io.Writer) bool {
 	}
 	return false
 }
-

@@ -169,30 +169,54 @@ func (p *localParsedInputs) parseBytes(sourcePath string, data []byte, includeSu
 		if docIdx < len(docStartLines) {
 			line = docStartLines[docIdx]
 		}
-		p.ingestObject(sourcePath, line, raw, includeSubjects)
+		if err := p.ingestObject(sourcePath, line, raw, includeSubjects); err != nil {
+			return err
+		}
 		docIdx++
 	}
 	return nil
 }
 
-func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[string]any, includeSubjects bool) {
+func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[string]any, includeSubjects bool) error {
 	u := &unstructured.Unstructured{Object: raw}
 	gvk := u.GroupVersionKind()
 	if gvk.Kind == "" {
-		return
+		return nil
 	}
 	p.hasManifest = true
 
-	// Expand core/v1 List or generic List objects cleanly.
-	if gvk.Kind == "List" && (gvk.Group == "" || gvk.Group == "v1") {
-		if items, found, _ := unstructured.NestedSlice(raw, "items"); found {
+	// Expand generic List and typed *List objects (e.g. v1/PodList).
+	if gvk.Kind == "List" || strings.HasSuffix(gvk.Kind, "List") {
+		items, found, err := unstructured.NestedSlice(raw, "items")
+		if err != nil {
+			return fmt.Errorf("invalid %s items in %q: %w", gvk.Kind, sourcePath, err)
+		}
+		if found {
+			inferredKind := ""
+			inferredAPIVersion := ""
+			if gvk.Kind != "List" {
+				inferredKind = strings.TrimSuffix(gvk.Kind, "List")
+				inferredAPIVersion = gvk.GroupVersion().String()
+			}
 			for _, item := range items {
-				if itemMap, ok := item.(map[string]any); ok {
-					p.ingestObject(sourcePath, line, itemMap, includeSubjects)
+				itemMap, ok := item.(map[string]any)
+				if !ok {
+					return fmt.Errorf("invalid %s item in %q: expected object", gvk.Kind, sourcePath)
+				}
+				if inferredKind != "" {
+					if _, hasKind := itemMap["kind"]; !hasKind {
+						itemMap["kind"] = inferredKind
+					}
+					if _, hasAPIVer := itemMap["apiVersion"]; !hasAPIVer && inferredAPIVersion != "" {
+						itemMap["apiVersion"] = inferredAPIVersion
+					}
+				}
+				if err := p.ingestObject(sourcePath, line, itemMap, includeSubjects); err != nil {
+					return err
 				}
 			}
 		}
-		return
+		return nil
 	}
 
 	switch {
@@ -200,18 +224,18 @@ func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[st
 		var cfg admissionregistrationv1.ValidatingWebhookConfiguration
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &cfg); err != nil {
 			p.decodeErrs = append(p.decodeErrs, fmt.Errorf("%s (%s): %w", u.GetName(), sourcePath, err))
-			return
+			return nil
 		}
 		p.validating[cfg.Name] = cfg
-		return
+		return nil
 	case gvk.Group == "admissionregistration.k8s.io" && gvk.Kind == "MutatingWebhookConfiguration":
 		var cfg admissionregistrationv1.MutatingWebhookConfiguration
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &cfg); err != nil {
 			p.decodeErrs = append(p.decodeErrs, fmt.Errorf("%s (%s): %w", u.GetName(), sourcePath, err))
-			return
+			return nil
 		}
 		p.mutating[cfg.Name] = cfg
-		return
+		return nil
 	case gvk.Group == "" && gvk.Kind == "Namespace":
 		var ns corev1.Namespace
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &ns); err == nil && ns.Name != "" {
@@ -222,12 +246,12 @@ func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[st
 			p.nsLabels[ns.Name] = labels
 		}
 		if !includeSubjects {
-			return
+			return nil
 		}
 	}
 
 	if !includeSubjects {
-		return
+		return nil
 	}
 
 	labels := u.GetLabels()
@@ -248,6 +272,7 @@ func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[st
 	if _, exists := p.sources[key]; !exists && sourcePath != "<stdin>" {
 		p.sources[key] = workloadSource{File: sourcePath, Line: line}
 	}
+	return nil
 }
 
 func yamlDocumentStartLines(s string) []int {
@@ -361,7 +386,16 @@ func analyzeClusterInputs(ctx context.Context, namespace string) (*analysisRepor
 	}
 
 	nsLabels := make(map[string]map[string]string)
-	if nsList, err := k8s.DynamicClient.Resource(schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}).List(ctx, metav1.ListOptions{}); err == nil {
+	nsClient := k8s.DynamicClient.Resource(schema.GroupVersionResource{Version: "v1", Resource: "namespaces"})
+	if namespace != "" {
+		if item, err := nsClient.Get(ctx, namespace, metav1.GetOptions{}); err == nil && item != nil {
+			labels := make(map[string]string, len(item.GetLabels()))
+			for k, v := range item.GetLabels() {
+				labels[k] = v
+			}
+			nsLabels[item.GetName()] = labels
+		}
+	} else if nsList, err := nsClient.List(ctx, metav1.ListOptions{}); err == nil {
 		for _, item := range nsList.Items {
 			labels := make(map[string]string, len(item.GetLabels()))
 			for k, v := range item.GetLabels() {

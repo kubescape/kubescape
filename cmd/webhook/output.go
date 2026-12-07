@@ -105,6 +105,14 @@ func ensureOutputNotInputManifest(outputFile string, inputFiles []string) error 
 		return nil
 	}
 	outReal := canonicalPath(outAbs)
+	outInfo, outStatErr := os.Stat(outputFile)
+
+	if outStatErr == nil {
+		if stdinInfo, err := os.Stdin.Stat(); err == nil && stdinInfo.Mode().IsRegular() && os.SameFile(outInfo, stdinInfo) {
+			return fmt.Errorf("refusing to overwrite input file read from stdin (%q)", outputFile)
+		}
+	}
+
 	for _, in := range inputFiles {
 		inAbs, err := filepath.Abs(filepath.Clean(in))
 		if err != nil {
@@ -112,6 +120,11 @@ func ensureOutputNotInputManifest(outputFile string, inputFiles []string) error 
 		}
 		if outAbs == inAbs || outReal == canonicalPath(inAbs) {
 			return fmt.Errorf("refusing to overwrite input manifest %q", outputFile)
+		}
+		if outStatErr == nil {
+			if inInfo, err := os.Stat(in); err == nil && os.SameFile(outInfo, inInfo) {
+				return fmt.Errorf("refusing to overwrite input manifest %q", outputFile)
+			}
 		}
 	}
 	return nil
@@ -128,19 +141,42 @@ func openSafeOutputFile(outputFile string) (*os.File, error) {
 	if strings.HasSuffix(outputFile, string(os.PathSeparator)) || strings.HasSuffix(outputFile, "/") {
 		return nil, fmt.Errorf("output path %q is a directory", outputFile)
 	}
-	if info, err := os.Lstat(outputFile); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("refusing to write through symlink %q", outputFile)
+	info, err := os.Lstat(outputFile)
+	if errors.Is(err, os.ErrNotExist) {
+		f, createErr := os.OpenFile(outputFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, outputFilePerm)
+		if createErr != nil {
+			return nil, fmt.Errorf("cannot create output file %q: %w", outputFile, createErr)
 		}
-		if info.IsDir() {
-			return nil, fmt.Errorf("output path %q is a directory", outputFile)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+		return f, nil
+	}
+	if err != nil {
 		return nil, fmt.Errorf("cannot inspect output path %q: %w", outputFile, err)
 	}
-	f, err := os.OpenFile(outputFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, outputFilePerm)
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to write through symlink %q", outputFile)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("output path %q is a directory", outputFile)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to write to non-regular file %q", outputFile)
+	}
+
+	f, err := openExistingOutputNonBlocking(outputFile)
 	if err != nil {
 		return nil, fmt.Errorf("cannot open output file %q: %w", outputFile, err)
+	}
+	finfo, err := f.Stat()
+	if err != nil || !os.SameFile(info, finfo) || !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		if err != nil {
+			return nil, fmt.Errorf("cannot stat opened output file %q: %w", outputFile, err)
+		}
+		return nil, fmt.Errorf("output path %q changed while opening", outputFile)
+	}
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("cannot truncate output file %q: %w", outputFile, err)
 	}
 	return f, nil
 }
@@ -631,7 +667,11 @@ func writeSARIF(w io.Writer, report *analysisReport) error {
 				level = "error"
 			}
 			ruleID := fmt.Sprintf("webhook/%s/%s/%s", r.Type, r.Configuration, r.Webhook)
-			msg := fmt.Sprintf("%s/%s (%s) -> %s", wl.Kind, wl.Name, r.Verdict, joinReasons(r.Reasons))
+			target := wl.Kind + "/" + wl.Name
+			if wl.Namespace != "" {
+				target = wl.Namespace + "/" + target
+			}
+			msg := fmt.Sprintf("%s (%s) -> %s", target, r.Verdict, joinReasons(r.Reasons))
 			res := sarifResult{
 				RuleID:  ruleID,
 				Level:   level,
