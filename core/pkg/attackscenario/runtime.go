@@ -9,6 +9,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/attackpath"
@@ -480,6 +481,9 @@ func subjectValue(kind, namespace, name string) map[string]any {
 func (r *KubescapeRuntime) namespacedCRDs() []any {
 	var values []any
 	for _, resource := range r.resourcesByKind("CustomResourceDefinition") {
+		if !isAPIGroup(resource, "apiextensions.k8s.io") {
+			continue
+		}
 		if scope, _, _ := unstructured.NestedString(resource.GetObject(), "spec", "scope"); scope != "Namespaced" {
 			continue
 		}
@@ -505,7 +509,7 @@ func (r *KubescapeRuntime) failedServiceControls() []any {
 	sort.Strings(ids)
 	for _, id := range ids {
 		resource := r.resources[id]
-		if resource == nil || resource.GetKind() != "Service" {
+		if !isCoreService(resource) {
 			continue
 		}
 		result := r.session.ResourcesResult[id]
@@ -526,17 +530,20 @@ func (r *KubescapeRuntime) postureIncompleteReason() string {
 	if r.session == nil || r.session.Report == nil {
 		return "posture_report_unavailable"
 	}
+	if r.session.ResourcesResult == nil {
+		return "posture_results_unavailable"
+	}
 	if len(r.session.ScanCoverage.PolicyDegradations) > 0 {
 		return "posture_policy_input_degraded"
 	}
 	for _, control := range r.session.ScanCoverage.NotEvaluatedControls {
-		if notEvaluatedControlAppliesToService(r.session.ScanCoverage, control) {
+		if notEvaluatedControlAppliesToService(r.session, control) {
 			return "posture_service_control_not_evaluated"
 		}
 	}
 	for id, result := range r.session.ResourcesResult {
 		resource := r.resources[id]
-		if resource == nil || resource.GetKind() != "Service" {
+		if !isCoreService(resource) {
 			continue
 		}
 		for i := range result.AssociatedControls {
@@ -553,13 +560,16 @@ func (r *KubescapeRuntime) postureIncompleteReason() string {
 	return ""
 }
 
-func notEvaluatedControlAppliesToService(coverage cautils.ScanCoverage, control cautils.NotEvaluatedControl) bool {
+func notEvaluatedControlAppliesToService(session *cautils.OPASessionObj, control cautils.NotEvaluatedControl) bool {
+	if session == nil {
+		return false
+	}
 	for _, gvr := range control.MissingGVRs {
 		if matchesGVR(gvr, serviceRequirement) {
 			return true
 		}
 	}
-	for _, failed := range coverage.FailedGVRPulls {
+	for _, failed := range session.ScanCoverage.FailedGVRPulls {
 		if !matchesGVR(failed.GVR, serviceRequirement) {
 			continue
 		}
@@ -569,7 +579,28 @@ func notEvaluatedControlAppliesToService(coverage cautils.ScanCoverage, control 
 			}
 		}
 	}
+	for gvr, controls := range session.ResourceToControlsMap {
+		if matchesGVR(gvr, serviceRequirement) && containsLiteral(controls, control.ControlID) {
+			return true
+		}
+	}
 	return false
+}
+
+func isAPIGroup(resource workloadinterface.IMetadata, want string) bool {
+	if resource == nil {
+		return false
+	}
+	apiVersion, ok := resource.GetObject()["apiVersion"].(string)
+	if !ok {
+		return false
+	}
+	groupVersion, err := schema.ParseGroupVersion(apiVersion)
+	return err == nil && groupVersion.Version != "" && groupVersion.Group == want
+}
+
+func isCoreService(resource workloadinterface.IMetadata) bool {
+	return resource != nil && resource.GetKind() == "Service" && isAPIGroup(resource, "")
 }
 
 func isCorePod(resource workloadinterface.IMetadata) bool {
@@ -781,7 +812,7 @@ func contains(values []string, value string) bool {
 func (r *KubescapeRuntime) evaluateCRDSchema(args map[string]any) FactResult {
 	resource := r.findResource(args["kind"])
 	match, ok := stringArg(args, "match")
-	if resource == nil || resource.GetKind() != "CustomResourceDefinition" || !ok {
+	if resource == nil || resource.GetKind() != "CustomResourceDefinition" || !isAPIGroup(resource, "apiextensions.k8s.io") || !ok {
 		return invalidFact("invalid_crd_query")
 	}
 	present, open := schemaFieldState(resource.GetObject(), strings.Split(match, "."))
@@ -899,16 +930,25 @@ func schemaPath(properties map[string]any, parts []string) bool {
 
 func (r *KubescapeRuntime) evaluateExposure(args map[string]any) FactResult {
 	resource := r.findResource(args["service"])
-	if resource == nil || resource.GetKind() != "Service" {
+	if !isCoreService(resource) {
 		return invalidFact("invalid_service")
 	}
 	paths, unclear := r.inputs.ExposureIndex.ServiceExposure(exposure.ServiceRef{Namespace: resource.GetNamespace(), Name: resource.GetName()})
-	if len(paths) > 0 {
-		evidence := make([]any, 0, len(paths))
-		for _, path := range paths {
+	confirmed := make([]exposure.ExposurePath, 0, len(paths))
+	for _, path := range paths {
+		if !path.Possible {
+			confirmed = append(confirmed, path)
+		}
+	}
+	if len(confirmed) > 0 {
+		evidence := make([]any, 0, len(confirmed))
+		for _, path := range confirmed {
 			evidence = append(evidence, map[string]any{"kind": path.Kind, "source": path.Source, "host": path.Host})
 		}
 		return trueFact("service_exposed", evidence)
+	}
+	if len(paths) > 0 {
+		return unknownFact("service_exposure_unverified_gateway", map[string]any{"service": resource.GetID(), "possible_paths": len(paths)})
 	}
 	if unclear {
 		return unknownFact("service_exposure_uncertain", map[string]any{"service": resource.GetID()})
@@ -924,25 +964,11 @@ func (r *KubescapeRuntime) gatewayRouteCoverageComplete() (bool, string) {
 		if complete, _ := r.collectionComplete(requirement); complete {
 			continue
 		}
-		if r.gatewayRouteVerifiedAbsent(requirement.resource) {
-			continue
-		}
+		// CRD absence is not route-API absence: an aggregated APIService may
+		// serve this group. Only a successful LIST proves the negative.
 		return false, "gateway_route_collection_not_verified:" + requirement.resource
 	}
 	return true, ""
-}
-
-func (r *KubescapeRuntime) gatewayRouteVerifiedAbsent(resource string) bool {
-	if complete, _ := r.collectionComplete(crdRequirement); !complete {
-		return false
-	}
-	want := resource + ".gateway.networking.k8s.io"
-	for _, crd := range r.resourcesByKind("CustomResourceDefinition") {
-		if crd.GetName() == want {
-			return false
-		}
-	}
-	return true
 }
 
 func (r *KubescapeRuntime) evaluateNetwork(args map[string]any) FactResult {
@@ -950,10 +976,12 @@ func (r *KubescapeRuntime) evaluateNetwork(args map[string]any) FactResult {
 	target := r.findResource(args["target"])
 	port, portOK := intArg(args["port"])
 	protocol, protocolOK := stringArg(args, "protocol")
-	if !isCorePod(source) || !isCorePod(target) || !portOK || port < 1 || port > 65535 || !protocolOK {
+	protocol = strings.ToUpper(protocol)
+	if !isCorePod(source) || !isCorePod(target) || !portOK || port < 1 || port > 65535 || !protocolOK ||
+		(protocol != "TCP" && protocol != "UDP" && protocol != "SCTP") {
 		return invalidFact("invalid_network_query")
 	}
-	spec := &networkpolicy.PortSpec{Port: int32(port), Protocol: corev1.Protocol(strings.ToUpper(protocol))}
+	spec := &networkpolicy.PortSpec{Port: int32(port), Protocol: corev1.Protocol(protocol)}
 	verdict, egress, ingress := r.network.Reaches(endpoint(source), endpoint(target), spec)
 	evidence := []any{map[string]any{"egress": egress.Reason, "ingress": ingress.Reason}}
 	switch verdict {
@@ -983,7 +1011,7 @@ func endpoint(resource workloadinterface.IMetadata) networkpolicy.Endpoint {
 
 func (r *KubescapeRuntime) evaluateToken(args map[string]any) FactResult {
 	resource := r.findResource(args["workload"])
-	if resource == nil {
+	if !isSupportedIdentityWorkload(resource) {
 		return invalidFact("invalid_workload")
 	}
 	// Static Pods cannot reference ServiceAccounts. The API server only creates
@@ -1011,6 +1039,14 @@ func (r *KubescapeRuntime) evaluateToken(args map[string]any) FactResult {
 		return unknownFact("service_account_token_mount_uncertain", map[string]any{"workload": resource.GetID()})
 	}
 	return falseFact("service_account_token_not_mounted")
+}
+
+func isSupportedIdentityWorkload(resource workloadinterface.IMetadata) bool {
+	if resource == nil {
+		return false
+	}
+	requirement, ok := attackpath.WorkloadKindGVRs[resource.GetKind()]
+	return ok && isAPIGroup(resource, requirement.Group)
 }
 
 func isStaticMirrorPod(resource workloadinterface.IMetadata) bool {

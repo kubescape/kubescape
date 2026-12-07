@@ -405,11 +405,49 @@ func TestNotEvaluatedServiceControlMakesPostureDomainIncomplete(t *testing.T) {
 	service := testResource(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"}})
 	session := testSession(service)
 	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{}
 	session.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{{ControlID: "C-service", MissingGVRs: []string{"/v1/services"}}}
 	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
 	domain := newFullRuntime(session).Domain("posture.serviceControls", 10)
 	if domain.Complete || domain.Reason != "posture_service_control_not_evaluated" {
 		t.Fatalf("posture domain = %+v, want service control gap", domain)
+	}
+}
+
+func TestMissingPostureResultsMakesServiceControlDomainIncomplete(t *testing.T) {
+	service := testResource(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"}})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if domain.Complete || domain.Reason != "posture_results_unavailable" {
+		t.Fatalf("posture domain = %+v, want unavailable result-map gap", domain)
+	}
+
+	session.ResourcesResult = map[string]resourcesresults.Result{}
+	domain = newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if !domain.Complete || domain.Reason != "" || len(domain.Values) != 0 {
+		t.Fatalf("available empty posture domain = %+v, want complete empty domain", domain)
+	}
+}
+
+func TestTimedOutServiceControlUsesResourceDependencyMap(t *testing.T) {
+	service := testResource(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"}})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{}
+	session.ResourceToControlsMap = map[string][]string{"/v1/services": {"C-timeout"}, "/v1/pods": {"C-unrelated"}}
+	session.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{{ControlID: "C-timeout"}}
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if domain.Complete || domain.Reason != "posture_service_control_not_evaluated" {
+		t.Fatalf("timed-out Service control domain = %+v", domain)
+	}
+
+	session.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{{ControlID: "C-unrelated"}}
+	domain = newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if !domain.Complete || domain.Reason != "" {
+		t.Fatalf("unrelated timeout poisoned Service domain: %+v", domain)
 	}
 }
 
@@ -434,6 +472,26 @@ func TestCustomResourceNamedPodIsNotANetworkPod(t *testing.T) {
 	}
 }
 
+func TestForeignPodCannotReuseCoreTokenBinding(t *testing.T) {
+	serviceAccount := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "app"},
+	})
+	corePod := testPod("app", "10.0.0.1")
+	foreignPod := testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "Pod", "metadata": map[string]any{"namespace": "team", "name": "app"},
+		"spec": map[string]any{"serviceAccountName": "app", "containers": []any{map[string]any{"name": "app"}}},
+	})
+	session := testSession(corePod, foreignPod, serviceAccount)
+	markListed(session, podRequirement, serviceAccountRequirement)
+	runtime := newFullRuntime(session)
+	if got := runtime.Evaluate("identity.token", map[string]any{"workload": resourceValue(corePod)}); got.Value != True {
+		t.Fatalf("core Pod token = %+v, want TRUE", got)
+	}
+	if got := runtime.Evaluate("identity.token", map[string]any{"workload": resourceValue(foreignPod)}); got.Status != StatusInputInvalid {
+		t.Fatalf("foreign Pod token = %+v, want INPUT_INVALID", got)
+	}
+}
+
 func TestCRDSchemaUsesOnlyServedVersions(t *testing.T) {
 	fieldSchema := map[string]any{"type": "object", "properties": map[string]any{"spec": map[string]any{"type": "object", "properties": map[string]any{"secretRef": map[string]any{"type": "object", "properties": map[string]any{"namespace": map[string]any{"type": "string"}}}}}}}
 	emptySchema := map[string]any{"type": "object", "properties": map[string]any{"spec": map[string]any{"type": "object", "properties": map[string]any{}}}}
@@ -454,6 +512,55 @@ func TestCRDArrayItemOpenSchemaIsUnknown(t *testing.T) {
 	schema := map[string]any{"type": "array", "items": map[string]any{"type": "object", "x-kubernetes-preserve-unknown-fields": true}}
 	if !schemaHasOpenFields(schema) {
 		t.Fatal("open array item schema was not detected")
+	}
+}
+
+func TestForeignCRDKindIsExcludedFromBinderAndProvider(t *testing.T) {
+	foreign := testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "CustomResourceDefinition",
+		"metadata": map[string]any{"name": "fake"},
+		"spec": map[string]any{
+			"scope": "Namespaced", "group": "apps.example.io", "names": map[string]any{"plural": "widgets", "kind": "Widget"},
+			"versions": []any{map[string]any{"served": true, "schema": map[string]any{"openAPIV3Schema": map[string]any{"type": "object"}}}},
+		},
+	})
+	session := testSession(foreign)
+	markListed(session, crdRequirement)
+	runtime := newFullRuntime(session)
+	if domain := runtime.Domain("crd.namespacedKinds", 10); !domain.Complete || len(domain.Values) != 0 {
+		t.Fatalf("foreign CRD entered binder domain: %+v", domain)
+	}
+	if got := runtime.Evaluate("crd.schemaField", map[string]any{"kind": resourceValue(foreign), "match": "spec.secretRef"}); got.Status != StatusInputInvalid {
+		t.Fatalf("foreign CRD query = %+v, want INPUT_INVALID", got)
+	}
+}
+
+func TestForeignServiceDoesNotJoinCoreServiceExposure(t *testing.T) {
+	coreService := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "web"},
+		"spec": map[string]any{"type": "LoadBalancer", "ports": []any{map[string]any{"port": int64(443)}}},
+	})
+	foreignService := testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "web"},
+	})
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(coreService, foreignService, namespace)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{
+		foreignService.GetID(): {ResourceID: foreignService.GetID(), AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+			ControlID: "C-foreign", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed},
+		}}},
+	}
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	runtime := newFullRuntime(session)
+	if domain := runtime.Domain("posture.serviceControls", 10); len(domain.Values) != 0 {
+		t.Fatalf("foreign Service entered posture binder: %+v", domain)
+	}
+	if got := runtime.Evaluate("exposure.service", map[string]any{"service": resourceValue(foreignService)}); got.Status != StatusInputInvalid {
+		t.Fatalf("foreign Service exposure = %+v, want INPUT_INVALID", got)
+	}
+	if got := runtime.Evaluate("exposure.service", map[string]any{"service": resourceValue(coreService)}); got.Value != True {
+		t.Fatalf("core Service exposure = %+v, want TRUE", got)
 	}
 }
 
@@ -484,6 +591,50 @@ func TestExposureNegativeRequiresGatewayRouteCoverage(t *testing.T) {
 	markListed(positive, serviceRequirement, ingressRequirement, namespaceRequirement)
 	if got := newFullRuntime(positive).Evaluate("exposure.service", map[string]any{"service": resourceValue(loadBalancer)}); got.Value != True {
 		t.Fatalf("positive exposure was blocked by route coverage: %+v", got)
+	}
+}
+
+func TestGatewayRouteWithoutCollectedParentIsOnlyPossibleExposure(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"},
+		"spec": map[string]any{"type": "ClusterIP", "clusterIP": "10.96.0.10", "ports": []any{map[string]any{"port": int64(80)}}},
+	})
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	route := testResource(map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": map[string]any{"namespace": "team", "name": "web"},
+		"spec": map[string]any{
+			"parentRefs": []any{map[string]any{"name": "public"}},
+			"rules":      []any{map[string]any{"backendRefs": []any{map[string]any{"name": "app", "port": int64(80)}}}},
+		},
+	})
+	session := testSession(service, namespace, route)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement, httpRouteRequirement, grpcRouteRequirement)
+	args := map[string]any{"service": resourceValue(service)}
+	if got := newFullRuntime(session).Evaluate("exposure.service", args); got.Value != Unknown || got.Reason != "service_exposure_unverified_gateway" {
+		t.Fatalf("route without parent Gateway = %+v, want UNKNOWN", got)
+	}
+
+	gateway := testResource(map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway", "metadata": map[string]any{"namespace": "team", "name": "public"},
+		"spec": map[string]any{"listeners": []any{map[string]any{"name": "http", "protocol": "HTTP", "port": int64(80)}}},
+	})
+	session = testSession(service, namespace, route, gateway)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement, httpRouteRequirement, grpcRouteRequirement)
+	if got := newFullRuntime(session).Evaluate("exposure.service", args); got.Value != True {
+		t.Fatalf("route with confirmed parent Gateway = %+v, want TRUE", got)
+	}
+}
+
+func TestNetworkRejectsUnsupportedProtocol(t *testing.T) {
+	source, target := testPod("source", "10.0.0.1"), testPod("target", "10.0.0.2")
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(namespace, source, target)
+	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
+	got := newFullRuntime(session).Evaluate("network.reaches", map[string]any{
+		"source": resourceValue(source), "target": resourceValue(target), "port": 443, "protocol": "TCPP",
+	})
+	if got.Status != StatusInputInvalid || got.Reason != "invalid_network_query" {
+		t.Fatalf("unsupported protocol = %+v, want INPUT_INVALID", got)
 	}
 }
 
