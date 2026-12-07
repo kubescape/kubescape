@@ -1869,9 +1869,11 @@ func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err 
 	}
 	for i, doc := range docs {
 		var t any
-		if unmarshalErr := yaml.Unmarshal(doc, &t); unmarshalErr != nil {
+		if unmarshalErr := unmarshalWholeDocument(doc, &t); unmarshalErr != nil {
 			parseErrs = append(parseErrs, fmt.Errorf("document %d: %w", i+1, unmarshalErr))
-			continue
+			if t == nil {
+				continue
+			}
 		}
 		j, conversionErr := convertYamlToJson(t)
 		if conversionErr != nil {
@@ -1999,6 +2001,32 @@ func reparseSequenceAsYAML11(doc []byte) ([]map[string]any, bool) {
 	}
 	numbersToGoTypes(items)
 	return sequenceObjects(items), true
+}
+
+// unmarshalWholeDocument decodes one document like yaml.Unmarshal, which reads
+// the first value and ignores whatever follows it. A JSON object followed by
+// the start of another, as in a cut-off stream, is then read as that object
+// alone. Anything after the value is reported here instead; out still gets the
+// value, so its workloads are scanned and the rest is reported as not read.
+func unmarshalWholeDocument(doc []byte, out *any) error {
+	decoder := yaml.NewDecoder(bytes.NewReader(doc))
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		if errors.Is(err, io.EOF) {
+			// An empty or comment-only document, which yaml.Unmarshal reads as nil.
+			return nil
+		}
+		return err
+	}
+	*out = value
+	var rest yaml.Node
+	if err := decoder.Decode(&rest); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("unexpected document")
+		}
+		return fmt.Errorf("content after the first value was not read: %w", err)
+	}
+	return nil
 }
 
 // numbersToGoTypes replaces every json.Number below v with an int, a uint64
