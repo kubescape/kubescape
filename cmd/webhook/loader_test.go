@@ -3,6 +3,7 @@ package webhook
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -208,4 +209,46 @@ func TestYamlDocumentStartLines(t *testing.T) {
 	doc := "kind: Namespace\n---\nkind: Pod\n---\nkind: Deployment\n"
 	assert.Equal(t, []int{1, 3, 5}, yamlDocumentStartLines(doc))
 	assert.Equal(t, []int{1}, yamlDocumentStartLines(strings.TrimSpace("kind: Pod")))
+}
+
+func TestAnalyzeLocalInputs_SymlinkWebhookDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink directory test skipped on Windows")
+	}
+
+	root := t.TempDir()
+	wlDir := filepath.Join(root, "workloads")
+	whTarget := filepath.Join(root, "webhooks-target")
+	whLink := filepath.Join(root, "webhooks-link")
+	require.NoError(t, os.MkdirAll(wlDir, 0o755))
+	require.NoError(t, os.MkdirAll(whTarget, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(wlDir, "workloads.yaml"), []byte(sampleWorkloads), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(whTarget, "wh.yaml"), []byte(sampleValidatingWebhook), 0o600))
+	require.NoError(t, os.Symlink(whTarget, whLink))
+
+	rep, _, err := analyzeLocalInputs(nil, []string{wlDir}, []string{whLink})
+	require.NoError(t, err)
+	assert.True(t, rep.Analysis.Complete())
+	assert.Equal(t, 1, rep.Analysis.ValidatingConfigurations)
+	require.Len(t, rep.Analysis.Workloads, 3)
+}
+
+func TestAnalyzeLocalInputs_InvalidWebhookMarksIncomplete(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "workloads.yaml"), []byte(sampleWorkloads), 0o600))
+	// webhooks must be an array, not a string, so typed decoding fails.
+	badWebhook := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: broken-webhook
+webhooks: "not-a-list"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "bad-webhook.yaml"), []byte(badWebhook), 0o600))
+
+	rep, _, err := analyzeLocalInputs(nil, []string{dir}, nil)
+	require.NoError(t, err)
+	assert.False(t, rep.Analysis.Complete())
+	assert.False(t, rep.Analysis.ValidatingSource.Complete())
+	require.Len(t, rep.Analysis.ValidatingSource.DecodeErrs, 1)
+	assert.Contains(t, rep.Analysis.ValidatingSource.DecodeErrs[0].Error(), "broken-webhook")
 }

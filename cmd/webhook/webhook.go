@@ -178,6 +178,13 @@ func runCoverage(ctx context.Context, flags *coverageFlags, args []string) error
 		return err
 	}
 
+	if !filtered.Complete() {
+		return &shared.ExitError{
+			Code: 1,
+			Err:  fmt.Errorf("webhook coverage analysis incomplete: %s", strings.Join(incompleteReasons(filtered), "; ")),
+		}
+	}
+
 	_, notMatched, indeterminate := countVerdicts(filtered)
 	if flags.failOnNotMatched && notMatched > 0 {
 		return &shared.ExitError{Code: 1, Err: fmt.Errorf("webhook coverage check failed: %d not_matched result(s)", notMatched)}

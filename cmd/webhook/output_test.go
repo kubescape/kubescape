@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -211,4 +212,90 @@ func TestShouldColor(t *testing.T) {
 
 	t.Setenv("NO_COLOR", "1")
 	assert.False(t, shouldColor(&buf))
+}
+
+func TestWriteWebhookOutput_IncompleteAllFormats(t *testing.T) {
+	rep := &analysisReport{
+		Analysis: &webhookcoverage.Analysis{
+			Operation: admissionregistrationv1.Create,
+			ValidatingSource: webhookcoverage.Source{
+				Available: false,
+				Err:       errors.New("validatingwebhookconfigurations is forbidden"),
+			},
+			MutatingSource: webhookcoverage.Source{
+				Available:  true,
+				DecodeErrs: []error{errors.New("broken-mutating: invalid webhooks field")},
+			},
+			SubjectsComplete: false,
+		},
+	}
+
+	t.Run("pretty-printer", func(t *testing.T) {
+		var buf bytes.Buffer
+		require.NoError(t, writeWebhookOutput(rep, "pretty-printer", "", false, nil, &buf))
+		out := buf.String()
+		assert.Contains(t, out, "Complete:       false")
+		assert.Contains(t, out, "Incomplete Analysis:")
+		assert.Contains(t, out, "validatingwebhookconfigurations is forbidden")
+		assert.Contains(t, out, "broken-mutating: invalid webhooks field")
+		assert.Contains(t, out, "workloads: incomplete collection")
+	})
+
+	t.Run("table", func(t *testing.T) {
+		var buf bytes.Buffer
+		require.NoError(t, writeWebhookOutput(rep, "table", "", false, nil, &buf))
+		out := buf.String()
+		assert.Contains(t, out, "WARNING: incomplete analysis:")
+		assert.Contains(t, out, "validatingwebhookconfigurations is forbidden")
+		assert.Contains(t, out, "broken-mutating: invalid webhooks field")
+		assert.Contains(t, out, "workloads: incomplete collection")
+	})
+
+	t.Run("json", func(t *testing.T) {
+		var buf bytes.Buffer
+		require.NoError(t, writeWebhookOutput(rep, "json", "", false, nil, &buf))
+		var parsed jsonReport
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &parsed))
+		assert.False(t, parsed.Complete)
+		assert.False(t, parsed.SubjectsComplete)
+		assert.False(t, parsed.Sources.Validating.Available)
+		assert.Contains(t, parsed.Sources.Validating.Error, "forbidden")
+		assert.Len(t, parsed.Sources.Mutating.DecodeErrors, 1)
+	})
+
+	t.Run("markdown", func(t *testing.T) {
+		var buf bytes.Buffer
+		require.NoError(t, writeWebhookOutput(rep, "markdown", "", false, nil, &buf))
+		out := buf.String()
+		assert.Contains(t, out, "**Complete:** `false`")
+		assert.Contains(t, out, "### Incomplete Analysis")
+		assert.Contains(t, out, "validatingwebhookconfigurations is forbidden")
+	})
+
+	t.Run("junit", func(t *testing.T) {
+		var buf bytes.Buffer
+		require.NoError(t, writeWebhookOutput(rep, "junit", "", false, nil, &buf))
+		var suites junitSuites
+		require.NoError(t, xml.Unmarshal(buf.Bytes(), &suites))
+		assert.Equal(t, 1, suites.Tests)
+		assert.Equal(t, 1, suites.Failures)
+		require.Len(t, suites.Suites, 1)
+		require.Len(t, suites.Suites[0].Cases, 1)
+		assert.Equal(t, "analysis/completeness", suites.Suites[0].Cases[0].Name)
+		require.NotNil(t, suites.Suites[0].Cases[0].Failure)
+		assert.Equal(t, "IncompleteAnalysis", suites.Suites[0].Cases[0].Failure.Type)
+		assert.Contains(t, suites.Suites[0].Cases[0].Failure.Message, "validatingwebhookconfigurations is forbidden")
+	})
+
+	t.Run("sarif", func(t *testing.T) {
+		var buf bytes.Buffer
+		require.NoError(t, writeWebhookOutput(rep, "sarif", "", false, nil, &buf))
+		var log sarifLog
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &log))
+		require.Len(t, log.Runs, 1)
+		require.Len(t, log.Runs[0].Results, 1)
+		assert.Equal(t, "webhook/analysis/incomplete", log.Runs[0].Results[0].RuleID)
+		assert.Equal(t, "error", log.Runs[0].Results[0].Level)
+		assert.Contains(t, log.Runs[0].Results[0].Message.Text, "validatingwebhookconfigurations is forbidden")
+	})
 }

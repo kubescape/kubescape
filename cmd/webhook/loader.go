@@ -27,14 +27,15 @@ import (
 )
 
 type localParsedInputs struct {
-	validating  map[string]admissionregistrationv1.ValidatingWebhookConfiguration
-	mutating    map[string]admissionregistrationv1.MutatingWebhookConfiguration
-	decodeErrs  []error
-	nsLabels    map[string]map[string]string
-	subjects    []webhookcoverage.Subject
-	sources     map[string]workloadSource
-	inputFiles  []string
-	hasManifest bool
+	validating    map[string]admissionregistrationv1.ValidatingWebhookConfiguration
+	mutating      map[string]admissionregistrationv1.MutatingWebhookConfiguration
+	valDecodeErrs []error
+	mutDecodeErrs []error
+	nsLabels      map[string]map[string]string
+	subjects      []webhookcoverage.Subject
+	sources       map[string]workloadSource
+	inputFiles    []string
+	hasManifest   bool
 }
 
 func newLocalParsedInputs() *localParsedInputs {
@@ -119,8 +120,8 @@ func analyzeLocalInputs(stdin io.Reader, paths []string, webhookPaths []string) 
 
 func (p *localParsedInputs) toCollection() *webhookcoverage.Collection {
 	col := &webhookcoverage.Collection{
-		ValidatingSource: webhookcoverage.Source{Available: true, DecodeErrs: p.decodeErrs},
-		MutatingSource:   webhookcoverage.Source{Available: true},
+		ValidatingSource: webhookcoverage.Source{Available: true, DecodeErrs: p.valDecodeErrs},
+		MutatingSource:   webhookcoverage.Source{Available: true, DecodeErrs: p.mutDecodeErrs},
 	}
 	valNames := make([]string, 0, len(p.validating))
 	for name := range p.validating {
@@ -223,7 +224,7 @@ func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[st
 	case gvk.Group == "admissionregistration.k8s.io" && gvk.Kind == "ValidatingWebhookConfiguration":
 		var cfg admissionregistrationv1.ValidatingWebhookConfiguration
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &cfg); err != nil {
-			p.decodeErrs = append(p.decodeErrs, fmt.Errorf("%s (%s): %w", u.GetName(), sourcePath, err))
+			p.valDecodeErrs = append(p.valDecodeErrs, fmt.Errorf("%s (%s): %w", u.GetName(), sourcePath, err))
 			return nil
 		}
 		p.validating[cfg.Name] = cfg
@@ -231,7 +232,7 @@ func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[st
 	case gvk.Group == "admissionregistration.k8s.io" && gvk.Kind == "MutatingWebhookConfiguration":
 		var cfg admissionregistrationv1.MutatingWebhookConfiguration
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &cfg); err != nil {
-			p.decodeErrs = append(p.decodeErrs, fmt.Errorf("%s (%s): %w", u.GetName(), sourcePath, err))
+			p.mutDecodeErrs = append(p.mutDecodeErrs, fmt.Errorf("%s (%s): %w", u.GetName(), sourcePath, err))
 			return nil
 		}
 		p.mutating[cfg.Name] = cfg
@@ -306,7 +307,19 @@ func collectManifestFiles(inputs []string) ([]string, error) {
 			}
 			continue
 		}
-		err = filepath.WalkDir(cleaned, func(path string, d fs.DirEntry, walkErr error) error {
+		walkRoot := cleaned
+		linfo, lerr := os.Lstat(cleaned)
+		if lerr != nil {
+			return nil, fmt.Errorf("cannot access %q: %w", in, lerr)
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			resolved, err := filepath.EvalSymlinks(cleaned)
+			if err != nil {
+				return nil, fmt.Errorf("cannot resolve symlink directory %q: %w", in, err)
+			}
+			walkRoot = resolved
+		}
+		err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}

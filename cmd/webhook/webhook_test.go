@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 )
 
 func TestWebhookCmd_RegistrationAndCompletions(t *testing.T) {
@@ -223,4 +224,59 @@ func TestCoverageCmd_ClusterModeStub(t *testing.T) {
 	cmd2.SetArgs([]string{"coverage", "--cluster"})
 	err = cmd2.Execute()
 	require.ErrorContains(t, err, "cluster unreachable")
+}
+
+func TestCoverageCmd_IncompleteAnalysisReturnsExitError(t *testing.T) {
+	t.Run("denied cluster collection with zero verdicts", func(t *testing.T) {
+		orig := clusterAnalyzeFn
+		t.Cleanup(func() { clusterAnalyzeFn = orig })
+
+		clusterAnalyzeFn = func(context.Context, string) (*analysisReport, error) {
+			return &analysisReport{
+				Analysis: &webhookcoverage.Analysis{
+					Operation: admissionregistrationv1.Create,
+					ValidatingSource: webhookcoverage.Source{
+						Available: false,
+						Err:       errors.New("validatingwebhookconfigurations is forbidden"),
+					},
+					MutatingSource: webhookcoverage.Source{
+						Available: false,
+						Err:       errors.New("mutatingwebhookconfigurations is forbidden"),
+					},
+					SubjectsComplete: false,
+				},
+			}, nil
+		}
+
+		var out bytes.Buffer
+		cmd := GetWebhookCmd()
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"coverage", "--cluster", "--fail-on-not-matched", "--fail-on-indeterminate", "--format", "table"})
+
+		err := cmd.Execute()
+		var exitErr *shared.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		assert.Equal(t, 1, exitErr.Code)
+		assert.Contains(t, err.Error(), "incomplete")
+		assert.Contains(t, out.String(), "WARNING: incomplete analysis:")
+	})
+
+	t.Run("invalid local webhook input returns ExitError while preserving output", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: default\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "bad-wh.yaml"), []byte("apiVersion: admissionregistration.k8s.io/v1\nkind: MutatingWebhookConfiguration\nmetadata:\n  name: broken-mutating\nwebhooks: \"not-a-list\"\n"), 0o600))
+
+		var out bytes.Buffer
+		cmd := GetWebhookCmd()
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"coverage", dir, "--format", "junit"})
+
+		err := cmd.Execute()
+		var exitErr *shared.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		assert.Equal(t, 1, exitErr.Code)
+		assert.Contains(t, err.Error(), "incomplete")
+		assert.Contains(t, out.String(), "IncompleteAnalysis")
+		assert.Contains(t, out.String(), "broken-mutating")
+	})
 }

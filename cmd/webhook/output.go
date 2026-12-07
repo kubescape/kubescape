@@ -221,6 +221,13 @@ func writePretty(w io.Writer, a *webhookcoverage.Analysis, verbose, color bool) 
 		yellow(fmt.Sprintf("%d indeterminate", indeterminate)),
 	)
 
+	if reasons := incompleteReasons(a); len(reasons) > 0 {
+		fmt.Fprintln(w, "\n"+yellow("Incomplete Analysis:"))
+		for _, reason := range reasons {
+			fmt.Fprintf(w, "  - %s\n", reason)
+		}
+	}
+
 	if len(a.ConfigurationIssues) > 0 {
 		fmt.Fprintln(w, "\n"+yellow("Configuration Issues:"))
 		for _, issue := range a.ConfigurationIssues {
@@ -304,7 +311,13 @@ func writeTable(w io.Writer, a *webhookcoverage.Analysis, verbose bool) error {
 				wlLabel, ns, r.Type, r.Configuration, r.Webhook, r.Verdict, reasons)
 		}
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if reasons := incompleteReasons(a); len(reasons) > 0 {
+		fmt.Fprintf(w, "\nWARNING: incomplete analysis: %s\n", strings.Join(reasons, "; "))
+	}
+	return nil
 }
 
 // --- JSON Printer ---
@@ -456,6 +469,15 @@ func writeMarkdown(w io.Writer, a *webhookcoverage.Analysis, verbose bool) error
 	fmt.Fprintf(w, "- **Workloads:** %d\n", len(a.Workloads))
 	fmt.Fprintf(w, "- **Verdicts:** %d matched, %d not_matched, %d indeterminate\n\n", matched, notMatched, indeterminate)
 
+	if reasons := incompleteReasons(a); len(reasons) > 0 {
+		fmt.Fprintln(w, "### Incomplete Analysis")
+		fmt.Fprintln(w)
+		for _, reason := range reasons {
+			fmt.Fprintf(w, "- %s\n", escapeMD(reason))
+		}
+		fmt.Fprintln(w)
+	}
+
 	if len(a.Webhooks) > 0 {
 		fmt.Fprintln(w, "### Webhook Summary")
 		fmt.Fprintln(w)
@@ -569,6 +591,20 @@ func writeJUnit(w io.Writer, a *webhookcoverage.Analysis) error {
 			}
 			suite.Cases = append(suite.Cases, tc)
 		}
+	}
+	if reasons := incompleteReasons(a); len(reasons) > 0 {
+		msg := strings.Join(reasons, "; ")
+		suite.Tests++
+		suite.Failures++
+		suite.Cases = append(suite.Cases, junitCase{
+			Name:      "analysis/completeness",
+			ClassName: "kubescape-webhook-coverage",
+			Failure: &junitFailure{
+				Message: msg,
+				Type:    "IncompleteAnalysis",
+				Text:    msg,
+			},
+		})
 	}
 	suites := junitSuites{
 		Tests:    suite.Tests,
@@ -693,6 +729,19 @@ func writeSARIF(w io.Writer, report *analysisReport) error {
 		}
 	}
 
+	if reasons := incompleteReasons(a); len(reasons) > 0 {
+		const incompleteRuleID = "webhook/analysis/incomplete"
+		rules = append(rules, sarifRule{
+			ID:               incompleteRuleID,
+			ShortDescription: sarifMessage{Text: "Incomplete webhook coverage analysis"},
+		})
+		results = append(results, sarifResult{
+			RuleID:  incompleteRuleID,
+			Level:   "error",
+			Message: sarifMessage{Text: "incomplete webhook coverage analysis: " + strings.Join(reasons, "; ")},
+		})
+	}
+
 	log := sarifLog{
 		Version: "2.1.0",
 		Schema:  "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
@@ -704,6 +753,32 @@ func writeSARIF(w io.Writer, report *analysisReport) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(log)
+}
+
+func incompleteReasons(a *webhookcoverage.Analysis) []string {
+	if a == nil {
+		return []string{"analysis is nil"}
+	}
+	if a.Complete() {
+		return nil
+	}
+	var reasons []string
+	appendSourceReasons := func(label string, src webhookcoverage.Source) {
+		if src.Err != nil {
+			reasons = append(reasons, fmt.Sprintf("%s: %v", label, src.Err))
+		} else if !src.Available {
+			reasons = append(reasons, fmt.Sprintf("%s: unavailable", label))
+		}
+		for _, derr := range src.DecodeErrs {
+			reasons = append(reasons, fmt.Sprintf("%s decode error: %v", label, derr))
+		}
+	}
+	appendSourceReasons("validating webhooks", a.ValidatingSource)
+	appendSourceReasons("mutating webhooks", a.MutatingSource)
+	if !a.SubjectsComplete {
+		reasons = append(reasons, "workloads: incomplete collection")
+	}
+	return reasons
 }
 
 func joinReasons(reasons []webhookcoverage.Reason) string {
