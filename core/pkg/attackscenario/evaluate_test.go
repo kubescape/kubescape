@@ -264,6 +264,19 @@ func TestInvalidCeilingAndExpressionDerivedCeilingCannotPublishTrue(t *testing.T
 	}
 }
 
+func TestEmptyAggregateAndZeroStepDefinitionAreInvalid(t *testing.T) {
+	for _, aggregate := range []string{"all", "any"} {
+		got := evalExpression(map[string]any{aggregate: []any{}}, nil, tableProvider{})
+		if got.Status != StatusInputInvalid || got.Value != Unknown {
+			t.Fatalf("empty %s = %#v", aggregate, got)
+		}
+	}
+	got := Evaluate([]Definition{{Name: "empty", Impact: "recon", Ceiling: True}}, tableProvider{}, nil, Options{}, "", "")
+	if got.Results[0].Status != StatusInputInvalid || got.Results[0].Verdict != Unknown.String() {
+		t.Fatalf("zero-step definition = %#v", got.Results[0])
+	}
+}
+
 func TestTypedMapBindingIsInvalidNotMissing(t *testing.T) {
 	def := Definition{
 		Name: "typed-map", Impact: "recon", Ceiling: True,
@@ -287,6 +300,18 @@ func TestBindingCapDistinguishesNumericGoTypes(t *testing.T) {
 	second := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{}, "", "")
 	if !reflect.DeepEqual(first.Results[0].Bindings, second.Results[0].Bindings) {
 		t.Fatalf("typed capped selection changed: %#v vs %#v", first.Results[0].Bindings, second.Results[0].Bindings)
+	}
+	for _, values := range [][]any{
+		{map[string]any{"port": float64(1)}, map[string]any{"port": int64(1)}},
+		{[]any{float64(1)}, []any{int64(1)}},
+	} {
+		def.Bind["value"] = Binding{Values: values}
+		forward := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{}, "", "")
+		def.Bind["value"] = Binding{Values: []any{values[1], values[0]}}
+		reverse := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{}, "", "")
+		if !reflect.DeepEqual(forward.Results[0].Bindings, reverse.Results[0].Bindings) {
+			t.Fatalf("nested typed capped selection changed: %#v vs %#v", forward.Results[0].Bindings, reverse.Results[0].Bindings)
+		}
 	}
 }
 
@@ -422,11 +447,21 @@ func TestAggregateEvidenceContainsOnlyDecisiveChildrenAndIsCapped(t *testing.T) 
 func TestAggregatePreservesChildEvidenceTotalWithoutRetainingOverflow(t *testing.T) {
 	child := expressionResult{FactResult: FactResult{
 		Value: False, Status: StatusEvaluated, Evidence: make([]any, maxEvidenceItems),
-		Details: map[string]any{"evidenceTruncated": true, "evidenceTotal": maxEvidenceItems + 7},
+		Details: map[string]any{"evidenceTruncated": true, "evidenceTotal": maxEvidenceItems + 7}, evidenceTotal: maxEvidenceItems + 7,
 	}}
 	got := reduce("all", []expressionResult{child})
 	if len(got.Evidence) != maxEvidenceItems || got.Details["evidenceTotal"] != maxEvidenceItems+7 {
 		t.Fatalf("aggregate evidence metadata = %#v", got)
+	}
+}
+
+func TestProviderEvidenceTotalDetailIsNotEvaluatorMetadata(t *testing.T) {
+	child := expressionResult{FactResult: normalizeFactResult(FactResult{
+		Value: False, Status: StatusEvaluated, Evidence: []any{"one"}, Details: map[string]any{"evidenceTotal": 100},
+	})}
+	got := reduce("all", []expressionResult{child})
+	if got.Details["evidenceTruncated"] == true || len(got.Evidence) != 1 {
+		t.Fatalf("provider details changed evaluator evidence count: %#v", got)
 	}
 }
 

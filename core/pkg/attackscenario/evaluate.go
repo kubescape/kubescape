@@ -178,6 +178,9 @@ func (r Report) SummariesByScenario() []ScenarioSummary {
 }
 
 func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Options) []Result {
+	if len(def.Steps) == 0 {
+		return []Result{invalidDefinitionResult(def)}
+	}
 	candidates, truncated, issue := enumerate(def, binder, opt)
 	if len(candidates) == 0 && (issue.Incomplete || truncated) {
 		return []Result{incompleteSearchResult(def, issue, truncated)}
@@ -242,6 +245,18 @@ func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Op
 		results = append(results, incompleteSearchResult(def, issue, truncated))
 	}
 	return results
+}
+
+func invalidDefinitionResult(def Definition) Result {
+	return Result{
+		Scenario: def.Name, Verdict: Unknown.String(), Status: StatusInputInvalid,
+		Reason: "definition_invalid", Ceiling: def.Ceiling.String(), Impact: def.Impact,
+		Bindings: map[string]any{}, Steps: []StepResult{{
+			ID: "definition", Verdict: Unknown.String(), Status: StatusInputInvalid,
+			Reason: "definition_invalid", Missing: []string{}, Evidence: []any{}, Details: map[string]any{},
+		}},
+		Missing: []string{}, Reviewed: def.Reviewed, Source: def.Source, ExecutionVerified: false,
+	}
 }
 
 func incompleteSearchResult(def Definition, issue bindingIssue, truncated bool) Result {
@@ -386,6 +401,9 @@ func evalExpression(expr map[string]any, bindings map[string]any, provider Provi
 	}
 	for _, aggregate := range []string{"all", "any"} {
 		if raw, ok := expr[aggregate].([]any); ok {
+			if len(raw) == 0 {
+				return invalidExpression()
+			}
 			children := make([]expressionResult, 0, len(raw))
 			for _, child := range raw {
 				childExpr, ok := child.(map[string]any)
@@ -402,6 +420,7 @@ func evalExpression(expr map[string]any, bindings map[string]any, provider Provi
 }
 
 func normalizeFactResult(r FactResult) FactResult {
+	r.evidenceTotal = len(r.Evidence)
 	if r.Evidence == nil {
 		r.Evidence = []any{}
 	}
@@ -498,9 +517,9 @@ func reduce(kind string, children []expressionResult) expressionResult {
 			include = true
 		}
 		if include {
-			childTotal := len(child.Evidence)
-			if total, ok := child.Details["evidenceTotal"].(int); ok && total > childTotal {
-				childTotal = total
+			childTotal := child.evidenceTotal
+			if childTotal < len(child.Evidence) {
+				childTotal = len(child.Evidence)
 			}
 			evidenceTotal += childTotal
 			remaining := maxEvidenceItems - len(out.Evidence)
@@ -519,6 +538,7 @@ func reduce(kind string, children []expressionResult) expressionResult {
 		out.Details["evidenceTruncated"] = true
 		out.Details["evidenceTotal"] = evidenceTotal
 	}
+	out.evidenceTotal = evidenceTotal
 	out.Missing = uniqueSorted(out.Missing)
 	return out
 }
@@ -648,12 +668,22 @@ func sortedValues(values []any, limit int) ([]any, bool) {
 	type sortableValue struct {
 		value any
 		key   string
+		tie   string
 	}
 	keyed := make([]sortableValue, len(values))
 	for i, value := range values {
-		keyed[i] = sortableValue{value: value, key: fmt.Sprintf("%T:%s", value, digest(value))}
+		keyed[i] = sortableValue{
+			value: value,
+			key:   fmt.Sprintf("%T:%s", value, digest(value)),
+			tie:   fmt.Sprintf("%#v", value),
+		}
 	}
-	sort.Slice(keyed, func(i, j int) bool { return keyed[i].key < keyed[j].key })
+	sort.Slice(keyed, func(i, j int) bool {
+		if keyed[i].key != keyed[j].key {
+			return keyed[i].key < keyed[j].key
+		}
+		return keyed[i].tie < keyed[j].tie
+	})
 	truncated := limit > 0 && len(keyed) > limit
 	if truncated {
 		keyed = keyed[:limit]

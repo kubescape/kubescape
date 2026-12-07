@@ -72,6 +72,10 @@ type FactResult struct {
 	Reason   string
 	Evidence []any
 	Details  map[string]any
+
+	// evidenceTotal is evaluator-owned metadata. It is intentionally not
+	// exported so provider Details cannot be mistaken for evaluator counts.
+	evidenceTotal int
 }
 
 type StepResult struct {
