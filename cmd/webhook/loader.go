@@ -276,15 +276,55 @@ func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[st
 	return nil
 }
 
+// yamlDocumentStartLines returns the first line of each document that
+// k8syaml's YAMLReader yields for s, so the Nth entry belongs to the Nth
+// Decode. It follows the reader's rules: a separator is "---" at column 0
+// followed only by spaces or a comment, and a separator with nothing buffered
+// before it (a leading or repeated one) opens no document. Each start is the
+// document's first line that isn't blank or a comment.
 func yamlDocumentStartLines(s string) []int {
 	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-	starts := []int{1}
+	if lines[len(lines)-1] == "" {
+		// The text after a final newline is not a line of its own.
+		lines = lines[:len(lines)-1]
+	}
+	var starts []int
+	first, content := 0, 0 // 1-based line numbers in the current document; 0 when unset
+	flush := func() {
+		switch {
+		case content != 0:
+			starts = append(starts, content)
+		case first != 0:
+			starts = append(starts, first)
+		}
+		first, content = 0, 0
+	}
 	for i, l := range lines {
-		if strings.TrimSpace(l) == "---" && i+2 <= len(lines) {
-			starts = append(starts, i+2)
+		if isYAMLDocumentSeparator(l) {
+			flush()
+			continue
+		}
+		if first == 0 {
+			first = i + 1
+		}
+		if trimmed := strings.TrimSpace(l); content == 0 && trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			content = i + 1
 		}
 	}
+	flush()
 	return starts
+}
+
+// isYAMLDocumentSeparator matches the separators k8syaml's YAMLReader splits
+// on: "---" at the start of the line, followed by nothing but spaces or a
+// comment.
+func isYAMLDocumentSeparator(line string) bool {
+	rest, ok := strings.CutPrefix(line, "---")
+	if !ok {
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	return rest == "" || strings.HasPrefix(rest, "#")
 }
 
 func collectManifestFiles(inputs []string) ([]string, error) {

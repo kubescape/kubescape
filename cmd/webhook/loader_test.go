@@ -1,6 +1,8 @@
 package webhook
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +12,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 )
 
 const sampleValidatingWebhook = `apiVersion: admissionregistration.k8s.io/v1
@@ -209,6 +212,85 @@ func TestYamlDocumentStartLines(t *testing.T) {
 	doc := "kind: Namespace\n---\nkind: Pod\n---\nkind: Deployment\n"
 	assert.Equal(t, []int{1, 3, 5}, yamlDocumentStartLines(doc))
 	assert.Equal(t, []int{1}, yamlDocumentStartLines(strings.TrimSpace("kind: Pod")))
+
+	// Each case must give one start per document the YAML reader yields.
+	for _, tc := range []struct {
+		name string
+		doc  string
+		want []int
+	}{
+		{name: "leading separator", doc: "---\nkind: A\n---\nkind: B\n", want: []int{2, 4}},
+		{name: "repeated separators", doc: "kind: A\n---\n---\nkind: B\n", want: []int{1, 4}},
+		{name: "separator with a comment", doc: "kind: A\n--- # b\nkind: B\n", want: []int{1, 3}},
+		{name: "indented separator in a block scalar", doc: "kind: A\ndata: |\n    ---\n    x\n---\nkind: B\n", want: []int{1, 6}},
+		{name: "trailing separator", doc: "kind: A\n---\n", want: []int{1}},
+		{name: "comment and blank line before content", doc: "---\n# Source: a.yaml\n\nkind: A\n", want: []int{4}},
+		{name: "comment-only document keeps its slot", doc: "kind: A\n---\n# nothing\n---\nkind: B\n", want: []int{1, 3, 5}},
+		{name: "CRLF", doc: "---\r\nkind: A\r\n---\r\nkind: B\r\n", want: []int{2, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, yamlDocumentStartLines(tc.doc))
+
+			// The same documents as the decoder parseBytes uses.
+			decoder := k8syaml.NewYAMLOrJSONDecoder(strings.NewReader(tc.doc), 4096)
+			decoded := 0
+			for {
+				var raw map[string]any
+				err := decoder.Decode(&raw)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				require.NoError(t, err)
+				decoded++
+			}
+			assert.Len(t, tc.want, decoded, "one start line per decoded document")
+		})
+	}
+}
+
+func TestParseBytes_SourceLinesFollowTheDecodedDocuments(t *testing.T) {
+	// helm template output: a leading separator and a "# Source:" comment in
+	// every document.
+	manifest := `---
+# Source: app/templates/api.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: prod
+--- # worker
+# Source: app/templates/worker.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: dev
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: script
+  namespace: dev
+data:
+  run.sh: |
+    ---
+    echo hi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: job
+  namespace: dev
+`
+	p := newLocalParsedInputs()
+	require.NoError(t, p.parseBytes("app.yaml", []byte(manifest), true))
+	for key, want := range map[string]int{
+		subjectKey("apps/v1", "Deployment", "prod", "api"):   3,
+		subjectKey("apps/v1", "Deployment", "dev", "worker"): 10,
+		subjectKey("v1", "Pod", "dev", "job"):                26,
+	} {
+		assert.Equal(t, want, p.sources[key].Line, key)
+	}
 }
 
 func TestAnalyzeLocalInputs_SymlinkWebhookDir(t *testing.T) {
