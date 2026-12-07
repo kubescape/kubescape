@@ -13,10 +13,12 @@ import (
 	"github.com/mattn/go-isatty"
 )
 
-// isTerminal and isCygwinTerminal are vars so tests can stand in for a terminal.
+// isTerminal, isCygwinTerminal and virtualTerminal are vars so tests can stand
+// in for a terminal.
 var (
 	isTerminal       = isatty.IsTerminal
 	isCygwinTerminal = isatty.IsCygwinTerminal
+	virtualTerminal  = supportsVirtualTerminal
 )
 
 // maxUnwrap bounds how many writer wrappers Enabled looks through.
@@ -81,20 +83,27 @@ func isInteger(s string) bool {
 // gchalk sets its global level once at startup and turns color off for any
 // NO_COLOR, including an empty one, so styling through the package-level
 // gchalk functions can disagree with Enabled. When colored is false the
-// builder emits plain text. When colored is true it uses the higher of
-// gchalk's level and the level FORCE_COLOR sets (gchalk ignores values it
-// cannot parse, such as 200), or basic color if both are off and the terminal
-// handles ANSI sequences.
+// builder emits plain text. When colored is true it starts from gchalk's
+// level, or basic color if gchalk left color off and the terminal handles ANSI
+// sequences (on Windows this turns ANSI processing on), and then raises it to
+// the level FORCE_COLOR sets if that is higher (gchalk ignores values it
+// cannot parse, such as 200). A terminal that cannot handle ANSI sequences
+// gets plain text.
 func Builder(colored bool) *gchalk.Builder {
 	if !colored {
 		return gchalk.New(gchalk.ForceLevel(gchalk.LevelNone))
 	}
 	level := gchalk.GetLevel()
+	if level <= gchalk.LevelNone {
+		// gchalk left color off, so it may not have turned on ANSI processing
+		// for a Windows console either. Check that before raising the level.
+		if !virtualTerminal() {
+			return gchalk.New(gchalk.ForceLevel(gchalk.LevelNone))
+		}
+		level = gchalk.LevelBasic
+	}
 	if envLevel, ok := EnvLevel(); ok && envLevel > level {
 		level = envLevel
-	}
-	if level <= gchalk.LevelNone && supportsVirtualTerminal() {
-		level = gchalk.LevelBasic
 	}
 	return gchalk.New(gchalk.ForceLevel(level))
 }

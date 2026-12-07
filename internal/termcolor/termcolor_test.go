@@ -193,6 +193,17 @@ func TestBuilder(t *testing.T) {
 		assert.Equal(t, gchalk.LevelAnsi256, Builder(true).GetLevel())
 	})
 
+	t.Run("colored builder stays plain when the terminal cannot handle ANSI sequences", func(t *testing.T) {
+		clearEnv(t)
+		// A Windows console with VT processing off, where gchalk left color off.
+		t.Setenv("FORCE_COLOR", "200")
+		gchalk.SetLevel(gchalk.LevelNone)
+		orig := virtualTerminal
+		t.Cleanup(func() { virtualTerminal = orig })
+		virtualTerminal = func() bool { return false }
+		assert.Equal(t, gchalk.LevelNone, Builder(true).GetLevel())
+	})
+
 	t.Run("colored builder colors when gchalk turned color off at startup", func(t *testing.T) {
 		clearEnv(t)
 		// What gchalk does for an empty NO_COLOR.
