@@ -528,16 +528,27 @@ func TestKubescapeRuntimeHonorsLiveCNISourceCoverage(t *testing.T) {
 	}
 }
 
-func TestNetworkDomainsRequireRetainedPods(t *testing.T) {
+func TestNetworkDomainsRequireCompletePodInventoryEvidence(t *testing.T) {
 	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
-	session := testSession(namespace)
+	// This retained standalone Pod can coexist with controller-owned Pods that
+	// the legacy collector filtered before AllResources. Non-empty is therefore
+	// not evidence that the inventory is complete.
+	standalone := testPod("standalone", "10.0.0.1")
+	session := testSession(namespace, standalone)
 	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
-	runtime := newFullRuntime(session)
+	runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
 	for _, source := range []string{"network.podPairs", "network.podDeclaredPortFlows"} {
 		domain := runtime.Domain(source, 10)
-		if domain.Complete || domain.Reason != "pod_inventory_not_retained" {
-			t.Fatalf("%s domain = %+v, want incomplete retained-Pod evidence", source, domain)
+		if domain.Complete || domain.Reason != "pod_inventory_completeness_unverified" {
+			t.Fatalf("%s domain = %+v, want incomplete Pod-inventory evidence", source, domain)
 		}
+	}
+
+	complete := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{
+		ScanInfo: &cautils.ScanInfo{}, PodInventoryComplete: true,
+	})
+	if domain := complete.Domain("network.podPairs", 10); !domain.Complete || domain.Total != 0 {
+		t.Fatalf("explicitly complete one-Pod inventory = %+v, want complete empty pair domain", domain)
 	}
 }
 
@@ -778,6 +789,39 @@ func TestForeignServiceDoesNotJoinCoreServiceExposure(t *testing.T) {
 	}
 }
 
+func TestConfirmedExposureEvidenceSurvivesPublicEvaluation(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]any{"namespace": "team", "name": "public"},
+		"spec":     map[string]any{"type": "LoadBalancer", "ports": []any{map[string]any{"port": int64(443)}}},
+	})
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(service, namespace)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	runtime := newFullRuntime(session)
+	report := Evaluate([]Definition{{
+		Name: "load-balancer-exposure", Impact: "exposure", Ceiling: True,
+		Bind: map[string]Binding{"service": {Values: []any{resourceValue(service)}}},
+		Steps: []Step{{ID: "exposed", Require: map[string]any{
+			"fact": "exposure.service", "service": "$bindings.service",
+		}}},
+	}}, runtime, runtime, Options{}, "fixture", "fixture")
+	if len(report.Results) != 1 || report.Results[0].Verdict != True.String() {
+		t.Fatalf("public exposure evaluation = %+v, want TRUE", report.Results)
+	}
+	evidence := report.Results[0].Steps[0].Evidence
+	if len(evidence) != 1 {
+		t.Fatalf("exposure evidence = %#v, want one JSON-shaped path", evidence)
+	}
+	path, ok := evidence[0].(map[string]any)
+	if !ok {
+		t.Fatalf("exposure evidence type = %T, want map[string]any", evidence[0])
+	}
+	if _, ok := path["kind"].(int); !ok {
+		t.Fatalf("exposure kind type = %T, want int", path["kind"])
+	}
+}
+
 func TestExposureNegativeRequiresGatewayRouteCoverage(t *testing.T) {
 	service := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "internal"},
@@ -877,6 +921,68 @@ func TestPostureNonEvaluatedAndUnassociatedAreUnknown(t *testing.T) {
 	}
 }
 
+func TestPostureServiceDomainDoesNotDependOnExposureReadiness(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]any{"namespace": "team", "name": "internal"},
+	})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{
+		service.GetID(): {
+			ResourceID: service.GetID(),
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+				ControlID: "C-failed", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			}},
+		},
+	}
+	markListed(session, serviceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if !domain.Complete || len(domain.Values) != 1 {
+		t.Fatalf("posture-only domain = %+v, want one failed Service control", domain)
+	}
+}
+
+func TestPosturePassIsUnknownWithDegradedPolicyInputs(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]any{"namespace": "team", "name": "internal"},
+	})
+	build := func() *cautils.OPASessionObj {
+		session := testSession(service)
+		session.Report = &reporthandlingv2.PostureReport{}
+		session.ResourcesResult = map[string]resourcesresults.Result{
+			service.GetID(): {
+				ResourceID: service.GetID(),
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+					ControlID: "C-passed", Status: apis.StatusInfo{InnerStatus: apis.StatusPassed},
+				}},
+			},
+		}
+		markListed(session, serviceRequirement)
+		return session
+	}
+	for name, degrade := range map[string]func(*cautils.OPASessionObj){
+		"coverage": func(session *cautils.OPASessionObj) {
+			session.ScanCoverage.PolicyDegradations = []cautils.PolicyDegradation{{Component: "controlInputs", Reason: "fallback"}}
+		},
+		"legacy-session": func(session *cautils.OPASessionObj) {
+			session.PolicyDegradations = []cautils.PolicyDegradation{{Component: "controlInputs", Reason: "fallback"}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session := build()
+			degrade(session)
+			got := newFullRuntime(session).Evaluate("posture.controlFailed", map[string]any{
+				"control_id": "C-passed", "resource_id": service.GetID(),
+			})
+			if got.Value != Unknown || got.Reason != "posture_policy_input_degraded" {
+				t.Fatalf("degraded posture pass = %+v, want UNKNOWN", got)
+			}
+		})
+	}
+}
+
 func testPod(name, ip string) workloadinterface.IMetadata {
 	return testResource(map[string]any{
 		"apiVersion": "v1", "kind": "Pod",
@@ -902,7 +1008,9 @@ func testSession(resources ...workloadinterface.IMetadata) *cautils.OPASessionOb
 }
 
 func newFullRuntime(session *cautils.OPASessionObj) *KubescapeRuntime {
-	return NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
+	return NewKubescapeRuntimeWithInputs(session, RuntimeInputs{
+		ScanInfo: &cautils.ScanInfo{}, PodInventoryComplete: true,
+	})
 }
 
 func TestKubescapeRuntimeVulnerabilityProviderIsInjectedNotCollected(t *testing.T) {
@@ -925,6 +1033,26 @@ func TestKubescapeRuntimeVulnerabilityProviderIsInjectedNotCollected(t *testing.
 	})
 	if alias.Value != True {
 		t.Fatalf("vulnerability.workloadAtOrAbove = %+v, want TRUE", alias)
+	}
+}
+
+func TestVulnerabilityProviderRejectsForeignWorkloadKindCollision(t *testing.T) {
+	foreignPod := testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "Pod",
+		"metadata": map[string]any{"namespace": "team", "name": "target"},
+	})
+	session := testSession(foreignPod)
+	runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{Vulnerabilities: fixtureVulnerabilitySource{
+		kind: "Pod", namespace: "team", name: "target",
+		observation: VulnerabilityObservation{
+			Findings: []VulnerabilityFinding{{ID: "CVE-TEST-FOREIGN", Severity: "Critical"}}, Complete: true,
+		},
+	}})
+	got := runtime.Evaluate("vulnerability.workload", map[string]any{
+		"workload": resourceValue(foreignPod), "min_severity": "Critical",
+	})
+	if got.Status != StatusInputInvalid || got.Reason != "invalid_vulnerability_query" {
+		t.Fatalf("foreign workload vulnerability = %+v, want INPUT_INVALID", got)
 	}
 }
 

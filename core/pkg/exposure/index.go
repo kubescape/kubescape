@@ -150,9 +150,17 @@ func (idx *Index) ServiceExposure(ref ServiceRef) (paths []ExposurePath, unclear
 			}
 			source := fmt.Sprintf("%s/%s", route.Namespace, route.Name)
 			confirmedHosts := idx.confirmedRouteHostnames(route)
-			for _, host := range hosts {
+			for _, host := range confirmedHosts {
 				paths = append(paths, ExposurePath{
-					Kind: routeExposureKind(route.Kind), Possible: !slices.Contains(confirmedHosts, host),
+					Kind: routeExposureKind(route.Kind), Source: source, Host: host,
+				})
+			}
+			for _, host := range hosts {
+				if slices.Contains(confirmedHosts, host) {
+					continue
+				}
+				paths = append(paths, ExposurePath{
+					Kind: routeExposureKind(route.Kind), Possible: true,
 					Source: source, Host: host,
 				})
 			}

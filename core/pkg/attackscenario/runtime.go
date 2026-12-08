@@ -56,16 +56,17 @@ var (
 // Provider and Binder interfaces. Construction is pure: it only indexes the
 // immutable objects already present in the session.
 type KubescapeRuntime struct {
-	session         *cautils.OPASessionObj
-	resources       map[string]workloadinterface.IMetadata
-	inputs          attackpath.Inputs
-	rbac            *rbacgraph.Index
-	network         *networkpolicy.Index
-	networkErrs     []error
-	tokenBindings   map[string]attackpath.ServiceAccountBinding
-	readiness       map[string]ProviderReadiness
-	vulnerabilities VulnerabilitySource
-	scanInfo        *cautils.ScanInfo
+	session              *cautils.OPASessionObj
+	resources            map[string]workloadinterface.IMetadata
+	inputs               attackpath.Inputs
+	rbac                 *rbacgraph.Index
+	network              *networkpolicy.Index
+	networkErrs          []error
+	tokenBindings        map[string]attackpath.ServiceAccountBinding
+	readiness            map[string]ProviderReadiness
+	vulnerabilities      VulnerabilitySource
+	scanInfo             *cautils.ScanInfo
+	podInventoryComplete bool
 }
 
 type RuntimeInputs struct {
@@ -74,6 +75,11 @@ type RuntimeInputs struct {
 	// required for conclusive negative results; a missing or filtered scope
 	// keeps affected providers unavailable instead of treating absence as FALSE.
 	ScanInfo *cautils.ScanInfo
+	// PodInventoryComplete is an explicit assertion by the caller that the
+	// session retained every Pod returned by collection, including Pods owned by
+	// workload controllers. A successful Pod LIST alone is insufficient because
+	// the legacy collector can discard owned Pods before populating AllResources.
+	PodInventoryComplete bool
 }
 
 // NewKubescapeRuntime creates the provider and binder used by Evaluate. The
@@ -89,9 +95,10 @@ func NewKubescapeRuntime(session *cautils.OPASessionObj) *KubescapeRuntime {
 func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs RuntimeInputs) *KubescapeRuntime {
 	r := &KubescapeRuntime{
 		session: session, resources: map[string]workloadinterface.IMetadata{},
-		tokenBindings:   map[string]attackpath.ServiceAccountBinding{},
-		readiness:       map[string]ProviderReadiness{},
-		vulnerabilities: inputs.Vulnerabilities,
+		tokenBindings:        map[string]attackpath.ServiceAccountBinding{},
+		readiness:            map[string]ProviderReadiness{},
+		vulnerabilities:      inputs.Vulnerabilities,
+		podInventoryComplete: inputs.PodInventoryComplete,
 	}
 	if inputs.ScanInfo != nil {
 		scanInfo := *inputs.ScanInfo
@@ -145,19 +152,20 @@ func (r *KubescapeRuntime) computeReadiness() {
 	r.readiness["posture.controlFailed"] = r.require("posture.controlFailed", serviceRequirement)
 	if r.session.Report == nil {
 		r.readiness["posture.controlFailed"] = ProviderReadiness{Provider: "posture.controlFailed", Status: ProviderUnavailable, Reason: "posture_report_unavailable"}
+	} else if r.session.ResourcesResult == nil {
+		r.readiness["posture.controlFailed"] = ProviderReadiness{Provider: "posture.controlFailed", Status: ProviderUnavailable, Reason: "posture_results_unavailable"}
 	}
 	r.readiness["exposure.service"] = r.require("exposure.service", serviceRequirement, ingressRequirement, namespaceRequirement)
 	if r.inputs.ExposureIndex == nil {
 		r.readiness["exposure.service"] = ProviderReadiness{Provider: "exposure.service", Status: ProviderUnavailable, Reason: "exposure_analysis_unavailable"}
 	}
 	r.readiness["network.reaches"] = r.require("network.reaches", podRequirement, namespaceRequirement, networkPolicyRequirement)
-	if r.readiness["network.reaches"].Status == ProviderReady && len(r.corePods()) == 0 {
-		// The collector intentionally drops workload objects with parents before
-		// they reach AllResources. A successful Pod LIST therefore does not prove
-		// an empty Pod inventory. Require at least one retained core Pod before a
-		// network binding domain can make a conclusive empty-domain decision.
+	if r.readiness["network.reaches"].Status == ProviderReady && !r.podInventoryComplete {
+		// A successful LIST does not prove that AllResources retained every Pod:
+		// the legacy collector can drop controller-owned Pods before this adapter
+		// sees them. Never infer completeness from a non-empty retained subset.
 		r.readiness["network.reaches"] = ProviderReadiness{
-			Provider: "network.reaches", Status: ProviderUnavailable, Reason: "pod_inventory_not_retained",
+			Provider: "network.reaches", Status: ProviderUnavailable, Reason: "pod_inventory_completeness_unverified",
 		}
 	}
 	if r.inputs.NetworkPolicyUnavailable || r.network == nil || len(r.networkErrs) > 0 {
@@ -320,11 +328,8 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 		}
 		return r.podDeclaredPortFlows(limit)
 	case "posture.serviceControls":
-		if !r.providerReady("posture.controlFailed") || !r.providerReady("exposure.service") {
-			if !r.providerReady("posture.controlFailed") {
-				return r.incomplete("posture.controlFailed")
-			}
-			return r.incomplete("exposure.service")
+		if !r.providerReady("posture.controlFailed") {
+			return r.incomplete("posture.controlFailed")
 		}
 		domain := completeDomain(r.failedServiceControls(), limit)
 		if reason := r.postureIncompleteReason(); reason != "" {
@@ -545,7 +550,7 @@ func (r *KubescapeRuntime) postureIncompleteReason() string {
 	if r.session.ResourcesResult == nil {
 		return "posture_results_unavailable"
 	}
-	if len(r.session.ScanCoverage.PolicyDegradations) > 0 {
+	if r.policyInputDegraded() {
 		return "posture_policy_input_degraded"
 	}
 	for _, control := range r.session.ScanCoverage.NotEvaluatedControls {
@@ -683,7 +688,7 @@ func (r *KubescapeRuntime) Evaluate(name string, args map[string]any) FactResult
 	case "vulnerability.workload", "vulnerability.workloadAtOrAbove":
 		workload := r.findResource(args["workload"])
 		minimum, ok := stringArg(args, "min_severity")
-		if workload == nil || !ok {
+		if !isSupportedVulnerabilityWorkload(workload) || !ok {
 			return invalidFact("invalid_vulnerability_query")
 		}
 		return EvaluateWorkloadVulnerability(r.vulnerabilities, workload.GetKind(), workload.GetNamespace(), workload.GetName(), minimum)
@@ -1004,7 +1009,7 @@ func (r *KubescapeRuntime) evaluateExposure(args map[string]any) FactResult {
 	if len(confirmed) > 0 {
 		evidence := make([]any, 0, len(confirmed))
 		for _, path := range confirmed {
-			evidence = append(evidence, map[string]any{"kind": path.Kind, "source": path.Source, "host": path.Host})
+			evidence = append(evidence, map[string]any{"kind": int(path.Kind), "source": path.Source, "host": path.Host})
 		}
 		return trueFact("service_exposed", evidence)
 	}
@@ -1138,15 +1143,23 @@ func (r *KubescapeRuntime) evaluatePosture(args map[string]any) FactResult {
 			return trueFact("posture_control_failed", []any{map[string]any{"controlID": controlID, "resourceID": resourceID}})
 		}
 		switch status.GetSubStatus() {
-		case apis.SubStatusNotEvaluated, apis.SubStatusIncompleteCoverage, apis.SubStatusUnknown:
+		case apis.SubStatusNotEvaluated, apis.SubStatusIncompleteCoverage:
 			return unknownFact("posture_control_status_incomplete", map[string]any{"controlID": controlID, "resourceID": resourceID})
 		}
 		if status.Status() == apis.StatusPassed {
+			if r.policyInputDegraded() {
+				return unknownFact("posture_policy_input_degraded", map[string]any{"controlID": controlID, "resourceID": resourceID})
+			}
 			return falseFact("posture_control_passed")
 		}
 		return unknownFact("posture_control_status_unknown", map[string]any{"controlID": controlID, "resourceID": resourceID})
 	}
 	return unknownFact("posture_control_not_associated", map[string]any{"controlID": controlID, "resourceID": resourceID})
+}
+
+func (r *KubescapeRuntime) policyInputDegraded() bool {
+	return r != nil && r.session != nil &&
+		(len(r.session.ScanCoverage.PolicyDegradations) > 0 || len(r.session.PolicyDegradations) > 0)
 }
 
 func (r *KubescapeRuntime) findResource(value any) workloadinterface.IMetadata {
@@ -1159,7 +1172,9 @@ func (r *KubescapeRuntime) findResource(value any) workloadinterface.IMetadata {
 	}
 	if id, _ := row["id"].(string); id != "" {
 		if resource := r.resources[id]; resource != nil {
-			return resource
+			if resourceMatchesReference(resource, row) {
+				return resource
+			}
 		}
 	}
 	kind, _ := row["kind"].(string)
@@ -1183,6 +1198,53 @@ func (r *KubescapeRuntime) findResource(value any) workloadinterface.IMetadata {
 		match = resource
 	}
 	return match
+}
+
+func resourceMatchesReference(resource workloadinterface.IMetadata, row map[string]any) bool {
+	if resource == nil {
+		return false
+	}
+	checks := []struct {
+		key  string
+		want string
+	}{
+		{"kind", resource.GetKind()},
+		{"namespace", resource.GetNamespace()},
+		{"name", resource.GetName()},
+	}
+	for _, check := range checks {
+		if value, _ := row[check.key].(string); value != "" && value != check.want {
+			return false
+		}
+	}
+	if apiVersion, _ := row["apiVersion"].(string); apiVersion != "" {
+		candidateVersion, _ := resource.GetObject()["apiVersion"].(string)
+		if candidateVersion != apiVersion {
+			return false
+		}
+	}
+	return true
+}
+
+func isSupportedVulnerabilityWorkload(resource workloadinterface.IMetadata) bool {
+	if resource == nil {
+		return false
+	}
+	apiVersion, _ := resource.GetObject()["apiVersion"].(string)
+	groupVersion, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil || groupVersion.Version == "" {
+		return false
+	}
+	switch resource.GetKind() {
+	case "Pod", "ReplicationController":
+		return groupVersion.Group == ""
+	case "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet":
+		return groupVersion.Group == "apps"
+	case "Job", "CronJob":
+		return groupVersion.Group == "batch"
+	default:
+		return false
+	}
 }
 
 func workloadKey(kind, namespace, name string) string { return kind + "/" + namespace + "/" + name }
