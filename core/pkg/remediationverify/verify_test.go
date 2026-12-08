@@ -316,15 +316,62 @@ func keys(m map[string]any) []string {
 }
 
 func TestControlIDs(t *testing.T) {
-	got := ControlIDs([]Item{{resA, "c-0017"}, {resB, "C-0017"}, {resA, " C-0001 "}, {resA, "C-0017"}})
+	got := ControlIDs([]Item{
+		{resA, "c-17"},
+		{resB, "C-017"},
+		{resA, "C-0017"},
+		{resB, "C-00017"},
+		{resA, " C-1 "},
+	})
 
-	assert.Equal(t, []string{"C-0001", "C-0017"}, got, "distinct, normalized and sorted")
+	assert.Equal(t, []string{"C-0001", "C-0017"}, got, "distinct, canonicalized and sorted")
 	assert.Empty(t, ControlIDs(nil))
 }
 
 func TestNormalizeControlID(t *testing.T) {
 	assert.Equal(t, "C-0017", NormalizeControlID("  c-0017\t"))
+	assert.Equal(t, "C-0017", NormalizeControlID("c-17"))
+	assert.Equal(t, "C-0017", NormalizeControlID("C-17"))
+	assert.Equal(t, "C-0017", NormalizeControlID("C-017"))
+	assert.Equal(t, "C-0017", NormalizeControlID("C-00017"))
+	assert.Equal(t, "C-10000", NormalizeControlID("c-10000"))
+	assert.Equal(t, "CIS-3.1.1", NormalizeControlID(" cis-3.1.1 "))
+	assert.Equal(t, "CUSTOM-01", NormalizeControlID("custom-01"))
 	assert.Equal(t, "", NormalizeControlID("   "))
+}
+
+func TestClassifyMatchesDifferentlyPaddedControlIDs(t *testing.T) {
+	report := &reporthandlingv2.PostureReport{
+		Results: []resourcesresults.Result{
+			result(resA, passed("C-0017"), failed("C-0001"), passed("C-0099")),
+		},
+	}
+	cov := &cautils.ScanCoverage{
+		EvaluatedControls:    2,
+		TotalControls:        3,
+		NotEvaluatedControls: []cautils.NotEvaluatedControl{{ControlID: "C-0099"}},
+	}
+
+	items := []Item{
+		{ResourceID: resA, ControlID: "C-17"},
+		{ResourceID: resA, ControlID: "c-00001"},
+		{ResourceID: resA, ControlID: "C-99"},
+	}
+
+	resp := Classify(report, cov, false, items)
+	require.Len(t, resp.Results, 3)
+
+	assert.Equal(t, "C-17", resp.Results[0].ControlID)
+	assert.Equal(t, VerdictResolved, resp.Results[0].Verdict)
+	assert.Equal(t, ReasonControlPassed, resp.Results[0].Reason)
+
+	assert.Equal(t, "c-00001", resp.Results[1].ControlID)
+	assert.Equal(t, VerdictStillFailing, resp.Results[1].Verdict)
+	assert.Equal(t, ReasonControlFailed, resp.Results[1].Reason)
+
+	assert.Equal(t, "C-99", resp.Results[2].ControlID)
+	assert.Equal(t, VerdictUnverified, resp.Results[2].Verdict)
+	assert.Equal(t, ReasonControlNotEvaluated, resp.Results[2].Reason)
 }
 
 func TestExplanation(t *testing.T) {
