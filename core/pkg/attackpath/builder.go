@@ -597,7 +597,7 @@ func (b *builder) addEscalationEdge(sa, clusterAdmin Node) {
 func escalationEvidence(res rbacgraph.EscalationResult) string {
 	for _, u := range res.Unbounded {
 		e := u.Edge
-		if e.Scope == "" && !e.ScopeUnknown && e.ImpersonatedKind == "" {
+		if e.Scope == "" && !e.ScopeUnknown && !e.PermissionsUnconfirmed && e.ImpersonatedKind == "" {
 			return fmt.Sprintf("%s via %s: %s", u.Subject, e.Primitive, e.Detail)
 		}
 	}
