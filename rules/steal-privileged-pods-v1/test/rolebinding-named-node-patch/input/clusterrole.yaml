@@ -1,0 +1,12 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: node-tainter
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  resourceNames: ["worker-3"]
+  verbs: ["patch"]
+- apiGroups: [""]
+  resources: ["nodes/status"]
+  verbs: ["patch"]
