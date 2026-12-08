@@ -89,3 +89,93 @@ func TestNewFixHandlerRejectsInvalidUTF16Report(t *testing.T) {
 	_, err := NewFixHandler(&metav1.FixInfo{ReportFile: path})
 	require.ErrorIs(t, err, textencoding.ErrInvalidUTF16)
 }
+
+const encodingContainerProfile = `{"apiVersion":"spdx.softwarecomposition.kubescape.io/v1beta1","kind":"ContainerProfile","metadata":{"name":"déploiement-app","namespace":"default","labels":{"kubescape.io/workload-kind":"Deployment","kubescape.io/workload-name":"déploiement"}}}`
+
+func writeContainerProfileBytes(t *testing.T, data []byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "profile.json")
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	return path
+}
+
+func TestNewFixHandlerLoadsContainerProfileEncodingCases(t *testing.T) {
+	reportPath := writeFixReport(t, []byte(encodingFixReport))
+
+	tests := []struct {
+		name        string
+		data        []byte
+		wantErr     string
+		wantErrIs   error
+		wantProfile string
+	}{
+		{
+			name:        "without BOM (plain UTF-8)",
+			data:        []byte(encodingContainerProfile),
+			wantProfile: "déploiement-app",
+		},
+		{
+			name:        "with UTF-8 BOM",
+			data:        append([]byte{0xEF, 0xBB, 0xBF}, encodingContainerProfile...),
+			wantProfile: "déploiement-app",
+		},
+		{
+			name:        "with UTF-16LE BOM",
+			data:        encodeReportUTF16([]byte(encodingContainerProfile), binary.LittleEndian, []byte{0xFF, 0xFE}),
+			wantProfile: "déploiement-app",
+		},
+		{
+			name:        "with UTF-16BE BOM",
+			data:        encodeReportUTF16([]byte(encodingContainerProfile), binary.BigEndian, []byte{0xFE, 0xFF}),
+			wantProfile: "déploiement-app",
+		},
+		{
+			name:    "empty file",
+			data:    []byte{},
+			wantErr: "failed to parse --container-profile",
+		},
+		{
+			name:    "empty file with UTF-8 BOM",
+			data:    []byte{0xEF, 0xBB, 0xBF},
+			wantErr: "failed to parse --container-profile",
+		},
+		{
+			name:    "invalid JSON without BOM",
+			data:    []byte(`{"metadata": {]}`),
+			wantErr: "failed to parse --container-profile",
+		},
+		{
+			name:    "invalid JSON with UTF-8 BOM",
+			data:    append([]byte{0xEF, 0xBB, 0xBF}, `{"metadata": {]}`...),
+			wantErr: "failed to parse --container-profile",
+		},
+		{
+			name:      "invalid truncated UTF-16 with BOM",
+			data:      []byte{0xFF, 0xFE, '{', 0, '}'},
+			wantErr:   "failed to read --container-profile",
+			wantErrIs: textencoding.ErrInvalidUTF16,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			profilePath := writeContainerProfileBytes(t, tt.data)
+			handler, err := NewFixHandler(&metav1.FixInfo{
+				ReportFile:           reportPath,
+				ContainerProfilePath: profilePath,
+			})
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				if tt.wantErrIs != nil {
+					assert.ErrorIs(t, err, tt.wantErrIs)
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, handler.containerProfile)
+			assert.Equal(t, tt.wantProfile, handler.containerProfile.Name)
+			assert.Equal(t, "déploiement", handler.containerProfile.Labels["kubescape.io/workload-name"])
+		})
+	}
+}
