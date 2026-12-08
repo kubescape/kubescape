@@ -309,9 +309,9 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 		if state := r.require("rbac.serviceAccounts", serviceAccountRequirement); state.Status != ProviderReady {
 			return Domain{Complete: false, Reason: state.Reason}
 		}
-		values := make([]any, 0, len(r.inputs.ServiceAccounts))
-		for _, serviceAccount := range r.inputs.ServiceAccounts {
-			values = append(values, subjectValue("ServiceAccount", serviceAccount.Namespace, serviceAccount.Name))
+		values, complete := r.serviceAccountIdentities()
+		if !complete {
+			return Domain{Complete: false, Reason: "service_account_identity_invalid"}
 		}
 		return completeDomain(values, limit)
 	case "crd.namespacedKinds":
@@ -427,8 +427,9 @@ func podDeclaredPorts(resource workloadinterface.IMetadata) []declaredPort {
 	}
 	seen := map[string]declaredPort{}
 	for _, field := range []string{"containers", "initContainers"} {
-		containers, found, _ := unstructured.NestedSlice(resource.GetObject(), "spec", field)
-		if !found {
+		rawContainers, found, _ := unstructured.NestedFieldNoCopy(resource.GetObject(), "spec", field)
+		containers, ok := rawContainers.([]any)
+		if !found || !ok {
 			continue
 		}
 		for _, rawContainer := range containers {
@@ -653,6 +654,24 @@ func isCorePod(resource workloadinterface.IMetadata) bool {
 	}
 	apiVersion, _ := resource.GetObject()["apiVersion"].(string)
 	return apiVersion == "v1"
+}
+
+func isCoreServiceAccount(resource workloadinterface.IMetadata) bool {
+	return resource != nil && resource.GetKind() == "ServiceAccount" && isAPIGroup(resource, "")
+}
+
+func (r *KubescapeRuntime) serviceAccountIdentities() ([]any, bool) {
+	var values []any
+	for _, resource := range r.resourcesByKind("ServiceAccount") {
+		if !isCoreServiceAccount(resource) {
+			continue
+		}
+		if resource.GetNamespace() == "" || resource.GetName() == "" {
+			return nil, false
+		}
+		values = append(values, subjectValue("ServiceAccount", resource.GetNamespace(), resource.GetName()))
+	}
+	return values, true
 }
 
 func (r *KubescapeRuntime) corePods() []workloadinterface.IMetadata {

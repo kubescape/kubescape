@@ -637,6 +637,24 @@ func TestServiceAccountDomainRequiresInventory(t *testing.T) {
 	}
 }
 
+func TestServiceAccountDomainUsesCollectedIdentityWhenRBACDecodeDropsObject(t *testing.T) {
+	serviceAccount := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata":                     map[string]any{"namespace": "team", "name": "app"},
+		"automountServiceAccountToken": "not-a-boolean",
+	})
+	session := testSession(serviceAccount)
+	markListed(session, serviceAccountRequirement)
+	domain := newFullRuntime(session).Domain("rbac.serviceAccounts", 10)
+	if !domain.Complete || len(domain.Values) != 1 {
+		t.Fatalf("identity-only ServiceAccount domain = %+v, want one complete identity", domain)
+	}
+	row, ok := domain.Values[0].(map[string]any)
+	if !ok || row["namespace"] != "team" || row["name"] != "app" {
+		t.Fatalf("ServiceAccount identity = %#v, want team/app", domain.Values[0])
+	}
+}
+
 func TestRuntimeCopiesScanScopeInput(t *testing.T) {
 	serviceAccount := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "app"},
@@ -662,6 +680,18 @@ func TestDeclaredPortFlowLimitIgnoresSelfFlow(t *testing.T) {
 	domain := newFullRuntime(session).Domain("network.podDeclaredPortFlows", 1)
 	if len(domain.Values) != 1 || domain.Truncated || domain.Total != 1 {
 		t.Fatalf("declared-port domain = %+v, want one complete eligible flow", domain)
+	}
+}
+
+func TestPodDeclaredPortsAcceptsGoIntWithoutDeepCopy(t *testing.T) {
+	pod := testPod("app", "10.0.0.1")
+	pod.GetObject()["spec"].(map[string]any)["containers"] = []any{map[string]any{
+		"name": "app", "image": "example.invalid/app",
+		"ports": []any{map[string]any{"containerPort": int(8443), "protocol": "TCP"}},
+	}}
+	ports := podDeclaredPorts(pod)
+	if len(ports) != 1 || ports[0] != (declaredPort{port: 8443, protocol: "TCP"}) {
+		t.Fatalf("declared ports = %+v, want TCP/8443", ports)
 	}
 }
 
