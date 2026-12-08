@@ -8,19 +8,19 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	defaultGHCRRegistryHost = "ghcr.io"
-	defaultGHCRAPIBaseURL   = "https://api.github.com"
-	defaultGHCRTimeout      = 30 * time.Second
-	defaultGHCRMaxRetries   = 3
-	defaultGHCRRetryBackoff = 500 * time.Millisecond
-	ghcrPerPage             = 100
+	defaultGHCRRegistryHost  = "ghcr.io"
+	defaultGHCRAPIBaseURL    = "https://api.github.com"
+	defaultGHCRTimeout       = 30 * time.Second
+	defaultGHCRMaxRetries    = 3
+	defaultGHCRRetryBackoff  = 500 * time.Millisecond
+	ghcrPerPage              = 100
+	maxGHCRPaginatedPackages = 10000
 )
 
 // GHCRAdaptorConfig configures a GHCRAdaptor instance.
@@ -227,6 +227,25 @@ func (a *GHCRAdaptor) listPackages(ctx context.Context, owner string, isOrg bool
 	return a.listPackagesWithSession(ctx, sess, owner, isOrg)
 }
 
+func fetchGHCRPages[T any](ctx context.Context, a *GHCRAdaptor, sess ghcrSession, maxItems int, limitErrMsg string, buildPath func(page int) string) ([]T, error) {
+	var all []T
+	for page := 1; ; page++ {
+		var batch []T
+		headers, err := a.getJSONWithHeaders(ctx, sess, buildPath(page), &batch)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if len(batch) < ghcrPerPage || !hasNextPage(headers.Get("Link")) {
+			break
+		}
+		if maxItems > 0 && page*ghcrPerPage >= maxItems {
+			return nil, errors.New(limitErrMsg)
+		}
+	}
+	return all, nil
+}
+
 func (a *GHCRAdaptor) listPackagesWithSession(ctx context.Context, sess ghcrSession, owner string, isOrg bool) ([]GHCRPackage, error) {
 	owner = strings.TrimSpace(owner)
 	if owner == "" {
@@ -236,24 +255,18 @@ func (a *GHCRAdaptor) listPackagesWithSession(ctx context.Context, sess ghcrSess
 	if isOrg {
 		scope = "orgs"
 	}
-	var all []GHCRPackage
-	for page := 1; ; page++ {
-		path := fmt.Sprintf("/%s/%s/packages?package_type=container&per_page=%d&page=%d",
-			scope, url.PathEscape(owner), ghcrPerPage, page)
-		var batch []GHCRPackage
-		headers, err := a.getJSONWithHeaders(ctx, sess, path, &batch)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, batch...)
-		if len(batch) < ghcrPerPage || !hasNextPage(headers.Get("Link")) {
-			break
-		}
-		if page*ghcrPerPage >= 10000 {
-			return nil, fmt.Errorf("ghcr package listing exceeded 10000-package pagination limit")
-		}
-	}
-	return all, nil
+	escapedOwner := url.PathEscape(owner)
+	return fetchGHCRPages[GHCRPackage](
+		ctx,
+		a,
+		sess,
+		maxGHCRPaginatedPackages,
+		fmt.Sprintf("ghcr package listing exceeded %d-package pagination limit", maxGHCRPaginatedPackages),
+		func(page int) string {
+			return fmt.Sprintf("/%s/%s/packages?package_type=container&per_page=%d&page=%d",
+				scope, escapedOwner, ghcrPerPage, page)
+		},
+	)
 }
 
 func hasNextPage(linkHeader string) bool {
@@ -282,30 +295,22 @@ func (a *GHCRAdaptor) ListPackageVersions(ctx context.Context, owner string, isO
 }
 
 func (a *GHCRAdaptor) listPackageVersionsWithSession(ctx context.Context, sess ghcrSession, owner string, isOrg bool, pkgName string, useAuthUserRoute bool) ([]GHCRPackageVersion, error) {
-	var all []GHCRPackageVersion
-	for page := 1; ; page++ {
-		var path string
-		if useAuthUserRoute {
-			path = fmt.Sprintf("/user/packages/container/%s/versions?per_page=%d&page=%d",
-				url.PathEscape(pkgName), ghcrPerPage, page)
-		} else {
-			scope := "users"
-			if isOrg {
-				scope = "orgs"
-			}
-			path = fmt.Sprintf("/%s/%s/packages/container/%s/versions?per_page=%d&page=%d",
-				scope, url.PathEscape(owner), url.PathEscape(pkgName), ghcrPerPage, page)
-		}
-		var batch []GHCRPackageVersion
-		if err := a.getJSONWithSession(ctx, sess, path, &batch); err != nil {
-			return nil, err
-		}
-		all = append(all, batch...)
-		if len(batch) < ghcrPerPage {
-			break
-		}
+	escapedPkg := url.PathEscape(pkgName)
+	escapedOwner := url.PathEscape(owner)
+	scope := "users"
+	if isOrg {
+		scope = "orgs"
 	}
-	return all, nil
+	// GitHub's package-version API specifies per_page without a 10,000-item cap,
+	// so pagination stops only on a short page or when Link lacks rel="next".
+	return fetchGHCRPages[GHCRPackageVersion](ctx, a, sess, 0, "", func(page int) string {
+		if useAuthUserRoute {
+			return fmt.Sprintf("/user/packages/container/%s/versions?per_page=%d&page=%d",
+				escapedPkg, ghcrPerPage, page)
+		}
+		return fmt.Sprintf("/%s/%s/packages/container/%s/versions?per_page=%d&page=%d",
+			scope, escapedOwner, escapedPkg, ghcrPerPage, page)
+	})
 }
 
 func (a *GHCRAdaptor) isAuthenticatedUserWithSession(ctx context.Context, sess ghcrSession, owner string) (bool, error) {
@@ -415,15 +420,15 @@ func (a *GHCRAdaptor) getJSONWithHeaders(ctx context.Context, sess ghcrSession, 
 
 	reqURL := baseURL + path
 	var lastErr error
+	retryAfterSlept := false
 	for attempt := 0; attempt <= a.config.MaxRetries; attempt++ {
-		if attempt > 0 {
-			backoff := a.config.RetryBackoff * time.Duration(1<<(attempt-1))
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(backoff):
+		if attempt > 0 && !retryAfterSlept {
+			backoff := quayExponentialBackoff(a.config.RetryBackoff, attempt-1)
+			if err := sleepWithContext(ctx, backoff); err != nil {
+				return nil, err
 			}
 		}
+		retryAfterSlept = false
 
 		reqCtx, cancel := context.WithTimeout(ctx, a.config.Timeout)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
@@ -450,19 +455,12 @@ func (a *GHCRAdaptor) getJSONWithHeaders(ctx context.Context, sess ghcrSession, 
 
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("ghcr api %s returned status %d", path, resp.StatusCode)
-			if retryAfter := resp.Header.Get("Retry-After"); attempt < a.config.MaxRetries && retryAfter != "" {
-				var wait time.Duration
-				if secs, convErr := strconv.Atoi(retryAfter); convErr == nil && secs > 0 {
-					wait = time.Duration(secs) * time.Second
-				} else if retryAt, timeErr := http.ParseTime(retryAfter); timeErr == nil {
-					wait = time.Until(retryAt)
-				}
-				if wait > 0 {
-					select {
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					case <-time.After(wait):
+			if attempt < a.config.MaxRetries {
+				if wait := parseRetryAfter(resp.Header.Get("Retry-After"), 0); wait > 0 {
+					if err := sleepWithContext(ctx, wait); err != nil {
+						return nil, err
 					}
+					retryAfterSlept = true
 				}
 			}
 			continue
@@ -476,6 +474,21 @@ func (a *GHCRAdaptor) getJSONWithHeaders(ctx context.Context, sess ghcrSession, 
 		return resp.Header, json.Unmarshal(body, out)
 	}
 	return nil, lastErr
+}
+
+// sleepWithContext waits for d or returns early if ctx is canceled.
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 type ghcrStatusError struct {

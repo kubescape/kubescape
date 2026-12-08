@@ -431,6 +431,14 @@ func (a *AzureAdaptor) GetImagesInformation(ctx context.Context, imageIDs []Cont
 
 // Destroy cleans up any persistent resources used by the adaptor.
 func (a *AzureAdaptor) Destroy() error {
+	// Wait for any earlier Login to finish publishing before clearing it.
+	// Active scans retain their client/host snapshot; new calls require Login.
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.client = nil
+	a.registryHost = ""
 	return nil
 }
 

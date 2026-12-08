@@ -132,6 +132,9 @@ func getCreatePolicyBindingCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := rejectEmptySelectorFlags(cmd, "namespace", "label", "resource-rule"); err != nil {
+				return err
+			}
 			result, err := BuildPolicyBinding(BindingOptions{
 				Name:               policyBindingName,
 				PolicyName:         policyName,
@@ -550,6 +553,28 @@ func writeOutput(content string, outputFile string, out ...io.Writer) (retErr er
 func isValidK8sObjectName(name string) error {
 	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
 		return fmt.Errorf("invalid name: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// rejectEmptySelectorFlags returns an error for a selector flag that was given
+// but holds no value, as with --namespace "" or --namespace "$NS" when NS is
+// unset. The flags are string slices, so an empty value parses to an empty
+// list, the same as leaving the flag out, and the binding would match
+// everything the policy matches instead of what the caller meant to narrow it
+// to.
+func rejectEmptySelectorFlags(cmd *cobra.Command, names ...string) error {
+	for _, name := range names {
+		if !cmd.Flags().Changed(name) {
+			continue
+		}
+		values, err := cmd.Flags().GetStringSlice(name)
+		if err != nil {
+			return err
+		}
+		if len(values) == 0 {
+			return fmt.Errorf("--%s was given an empty value; omit the flag to bind everything the policy matches", name)
+		}
 	}
 	return nil
 }

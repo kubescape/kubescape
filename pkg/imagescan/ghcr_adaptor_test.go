@@ -379,3 +379,76 @@ func TestGHCRAdaptor_FailedReloginClearsSession(t *testing.T) {
 		})
 	}
 }
+
+func TestGHCRAdaptor_RetryAfterBehavior(t *testing.T) {
+	t.Run("does not double sleep when Retry-After is honored", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]GHCRPackage{})
+		}))
+		defer srv.Close()
+
+		adaptor := NewGHCRAdaptor(
+			WithGHCRAPIBaseURL(srv.URL),
+			WithGHCRInsecureHTTPCredentials(),
+			WithGHCRMaxRetries(1),
+			WithGHCRRetryBackoff(3*time.Second),
+		)
+		require.NoError(t, adaptor.Login(context.Background(), "ghcr.io", RegistryCredentials{
+			Authority: "ghcr.io",
+			Token:     "test-auth-" + t.Name(),
+		}))
+
+		start := time.Now()
+		pkgs, err := adaptor.ListOrgPackages(context.Background(), "retry-after-org")
+		elapsed := time.Since(start)
+
+		require.NoError(t, err)
+		assert.Empty(t, pkgs)
+		assert.Equal(t, int32(2), attempts.Load())
+		assert.GreaterOrEqual(t, elapsed, 900*time.Millisecond)
+		assert.Less(t, elapsed, 2500*time.Millisecond)
+	})
+
+	t.Run("caps ordinary and overflow Retry-After values through GHCR path", func(t *testing.T) {
+		for _, header := range []string{"86400", "18446744074", "99999999999999999999999"} {
+			t.Run(header, func(t *testing.T) {
+				assert.Equal(t, maxQuayRetryAfter, parseRetryAfter(header, 0))
+
+				var attempts atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					attempts.Add(1)
+					w.Header().Set("Retry-After", header)
+					w.WriteHeader(http.StatusTooManyRequests)
+				}))
+				defer srv.Close()
+
+				adaptor := NewGHCRAdaptor(
+					WithGHCRAPIBaseURL(srv.URL),
+					WithGHCRInsecureHTTPCredentials(),
+					WithGHCRMaxRetries(1),
+					WithGHCRRetryBackoff(time.Millisecond),
+				)
+				require.NoError(t, adaptor.Login(context.Background(), "ghcr.io", RegistryCredentials{
+					Authority: "ghcr.io",
+					Token:     "test-auth-" + t.Name(),
+				}))
+
+				// 400ms exceeds the ~290ms wrapped duration of 18446744074*time.Second,
+				// so only a properly capped 60s wait hits context.DeadlineExceeded before attempt 2.
+				ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+				defer cancel()
+
+				_, err := adaptor.ListOrgPackages(ctx, "overflow-org")
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.Equal(t, int32(1), attempts.Load())
+			})
+		}
+	})
+}

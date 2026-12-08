@@ -1160,7 +1160,7 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 		if cacheStore := loadIncrementalCacheIfEnabled(ctxOpa, scanInfo, scanData); cacheStore != nil {
 			reportResults.SetIncrementalCache(cacheStore)
 			defer func() {
-				if flushErr := cacheStore.Flush(); flushErr != nil {
+				if flushErr := cacheStore.FlushContext(ctxOpa); flushErr != nil {
 					logger.L().Ctx(ctxOpa).Warning("failed to persist incremental scan cache", helpers.Error(flushErr))
 				}
 			}()
@@ -1671,7 +1671,7 @@ func loadIncrementalCacheIfEnabled(ctx context.Context, scanInfo *cautils.ScanIn
 		logger.L().Ctx(ctx).Warning("failed to derive incremental scan cache version, proceeding without cache", helpers.Error(versionErr))
 		return nil
 	}
-	cacheStore, cacheErr := scancache.Load(getter.DefaultLocalStore, cacheVersion)
+	cacheStore, cacheErr := scancache.LoadContext(ctx, getter.DefaultLocalStore, cacheVersion)
 	if cacheErr != nil {
 		logger.L().Ctx(ctx).Warning("failed to load incremental scan cache, proceeding without it", helpers.Error(cacheErr))
 		return nil
@@ -1707,7 +1707,7 @@ func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandle
 	if cacheStore := loadIncrementalCacheIfEnabled(ctx, scanInfo, scanData); cacheStore != nil {
 		reportResults.SetIncrementalCache(cacheStore)
 		defer func() {
-			if flushErr := cacheStore.Flush(); flushErr != nil {
+			if flushErr := cacheStore.FlushContext(ctx); flushErr != nil {
 				logger.L().Ctx(ctx).Warning("failed to persist incremental scan cache", helpers.Error(flushErr))
 			}
 		}()

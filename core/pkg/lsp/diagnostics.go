@@ -18,6 +18,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
@@ -185,6 +186,11 @@ type manifest struct {
 func loadManifest(path string) *manifest {
 	data, err := readBounded(path)
 	if err != nil {
+		return &manifest{err: err}
+	}
+	// The resolver reads a UTF-16 file as UTF-8, so the lines and the columns
+	// must be taken from the same text.
+	if data, err = textencoding.DecodeUTF16(data); err != nil {
 		return &manifest{err: err}
 	}
 	m := &manifest{lines: splitLines(string(data))}
