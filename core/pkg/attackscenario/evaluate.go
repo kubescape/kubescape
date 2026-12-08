@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"strings"
@@ -498,7 +499,9 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 			if !incompleteIssue.Incomplete {
 				incompleteIssue = current
 			}
-			if len(domain.Values) == 0 && !blockingIssue.Incomplete && !blockingIssue.Truncated {
+			// An incomplete empty domain is more actionable than a truncated one:
+			// increasing a limit cannot repair a collection failure.
+			if len(domain.Values) == 0 && !blockingIssue.Incomplete {
 				blockingIssue = current
 			}
 		}
@@ -524,9 +527,6 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 	if hasEmpty {
 		return nil, false, empty
 	}
-	if blockingIssue.Incomplete || blockingIssue.Truncated {
-		return nil, truncated, blockingIssue
-	}
 	for _, name := range names {
 		domain := domains[name]
 		if !bindingValuesValid(domain.Values) {
@@ -534,6 +534,12 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 				Name: name, Source: def.Bind[name].From, Reason: "binding_value_invalid", Invalid: true,
 			}
 		}
+	}
+	if blockingIssue.Incomplete || blockingIssue.Truncated {
+		return nil, truncated, blockingIssue
+	}
+	for _, name := range names {
+		domain := domains[name]
 		var valuesTruncated bool
 		domain.Values, valuesTruncated = sortedValues(domain.Values, limit)
 		truncated = truncated || valuesTruncated
@@ -547,7 +553,7 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 		for {
 			row := make(map[string]any, len(names))
 			for i, name := range names {
-				row[name] = domains[name].Values[indices[i]]
+				row[name] = cloneBindingValue(domains[name].Values[indices[i]])
 			}
 			out = append(out, row)
 
@@ -786,8 +792,25 @@ func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
 		return cloned, true
 	case nil, bool, string,
 		int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64,
-		float32, float64, json.Number:
+		uint, uint8, uint16, uint32, uint64:
+		return value, true
+	case float32:
+		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
+			c.invalidReason = "non_json_evidence_value"
+			return nil, false
+		}
+		return value, true
+	case float64:
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			c.invalidReason = "non_json_evidence_value"
+			return nil, false
+		}
+		return value, true
+	case json.Number:
+		if _, err := json.Marshal(value); err != nil {
+			c.invalidReason = "non_json_evidence_value"
+			return nil, false
+		}
 		return value, true
 	default:
 		c.invalidReason = "unsupported_evidence_value"
@@ -796,6 +819,12 @@ func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
 }
 
 func (c *evidenceCloner) claimContainer(value reflect.Value) bool {
+	// Empty slices carry no child identity to protect. Distinct zero-length
+	// slices may legally share runtime.zerobase, so tracking their data pointer
+	// would misclassify valid evidence as a shared container.
+	if value.Kind() == reflect.Slice && value.Len() == 0 {
+		return true
+	}
 	pointer := value.Pointer()
 	if pointer == 0 {
 		return true
@@ -810,6 +839,34 @@ func (c *evidenceCloner) claimContainer(value reflect.Value) bool {
 	}
 	c.seen[key] = struct{}{}
 	return true
+}
+
+// cloneBindingValue detaches public report bindings from Binder- and
+// definition-owned snapshots. enumerate validates every value against the
+// bounded JSON-shaped contract before calling this helper.
+func cloneBindingValue(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		if value == nil {
+			return map[string]any(nil)
+		}
+		cloned := make(map[string]any, len(value))
+		for key, child := range value {
+			cloned[key] = cloneBindingValue(child)
+		}
+		return cloned
+	case []any:
+		if value == nil {
+			return []any(nil)
+		}
+		cloned := make([]any, len(value))
+		for i, child := range value {
+			cloned[i] = cloneBindingValue(child)
+		}
+		return cloned
+	default:
+		return value
+	}
 }
 
 func unknownExpression(name, reason string) expressionResult {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 )
@@ -337,6 +338,46 @@ func TestEmptyTruncatedDomainTakesPriorityOverCandidateTruncation(t *testing.T) 
 	}
 }
 
+func TestIncompleteEmptyDomainTakesPriorityOverTruncatedEmptyDomain(t *testing.T) {
+	def := Definition{
+		Name: "incomplete-before-truncated", Impact: "recon", Ceiling: True,
+		Bind: map[string]Binding{
+			"a": {From: "empty-truncated"},
+			"z": {From: "empty-incomplete"},
+		},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, panicProvider{}, namedDomainBinder{
+		"empty-truncated":  {Complete: true, Truncated: true, Reason: "source_limit"},
+		"empty-incomplete": {Complete: false, Reason: "collection_failed"},
+	}, Options{}, "", "")
+	got := report.Results[0]
+	if got.Reason != "binding_domain_incomplete" || !reflect.DeepEqual(got.Missing, []string{"binding:empty-incomplete"}) {
+		t.Fatalf("blocking domain result = %#v", got)
+	}
+	if got.Steps[0].Details["reason"] != "collection_failed" {
+		t.Fatalf("blocking domain details = %#v", got.Steps[0].Details)
+	}
+}
+
+func TestInvalidPopulatedDomainTakesPriorityOverEmptySearchBlocker(t *testing.T) {
+	def := Definition{
+		Name: "invalid-before-blocker", Impact: "recon", Ceiling: True,
+		Bind: map[string]Binding{
+			"a": {From: "empty-truncated"},
+			"z": {Values: []any{map[string]string{"name": "invalid"}}},
+		},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, panicProvider{}, namedDomainBinder{
+		"empty-truncated": {Complete: true, Truncated: true, Reason: "source_limit"},
+	}, Options{}, "", "")
+	got := report.Results[0]
+	if got.Status != StatusInputInvalid || got.Reason != "binding_domain_invalid" || got.Steps[0].Reason != "binding_value_invalid" {
+		t.Fatalf("invalid populated domain result = %#v", got)
+	}
+}
+
 func TestBinderTruncationPreservesSourceAndReason(t *testing.T) {
 	def := Definition{
 		Name: "binder-truncated", Impact: "recon", Ceiling: True,
@@ -437,6 +478,48 @@ func TestBindingCapDistinguishesNumericGoTypes(t *testing.T) {
 		if !reflect.DeepEqual(forwardCandidate.Bindings, reverseCandidate.Bindings) {
 			t.Fatalf("nested typed capped selection changed: %#v vs %#v", forwardCandidate.Bindings, reverseCandidate.Bindings)
 		}
+	}
+}
+
+func TestReportBindingsAreDetachedFromInputAndOtherRows(t *testing.T) {
+	nested := map[string]any{"metadata": map[string]any{"name": "original"}}
+	def := Definition{
+		Name: "detached-bindings", Impact: "recon", Ceiling: True,
+		Bind: map[string]Binding{
+			"object":  {Values: []any{nested}},
+			"variant": {Values: []any{"a", "b"}},
+		},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{}, "", "")
+	if len(report.Results) != 2 {
+		t.Fatalf("results = %#v", report.Results)
+	}
+	first := report.Results[0].Bindings["object"].(map[string]any)["metadata"].(map[string]any)
+	second := report.Results[1].Bindings["object"].(map[string]any)["metadata"].(map[string]any)
+	first["name"] = "redacted"
+	if second["name"] != "original" || nested["metadata"].(map[string]any)["name"] != "original" {
+		t.Fatalf("binding mutation leaked: first=%#v second=%#v input=%#v", first, second, nested)
+	}
+}
+
+func TestCloneBindingValuePreservesNestedNilContainers(t *testing.T) {
+	input := map[string]any{
+		"optionalObject": map[string]any(nil),
+		"optionalList":   []any(nil),
+	}
+	cloned := cloneBindingValue(input).(map[string]any)
+	object, objectOK := cloned["optionalObject"].(map[string]any)
+	list, listOK := cloned["optionalList"].([]any)
+	if !objectOK || object != nil || !listOK || list != nil {
+		t.Fatalf("typed nil containers changed during clone: %#v", cloned)
+	}
+	encoded, err := json.Marshal(cloned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"optionalList":null,"optionalObject":null}` {
+		t.Fatalf("cloned JSON = %s, want null containers", encoded)
 	}
 }
 
@@ -718,6 +801,34 @@ func TestNormalizeFactResultRejectsSharedProviderEvidence(t *testing.T) {
 	}})
 	if got.Value != Unknown || got.Status != StatusInputInvalid || got.Details["evidenceError"] != "cyclic_or_shared_evidence" {
 		t.Fatalf("shared evidence result = %#v", got)
+	}
+}
+
+func TestNormalizeFactResultAcceptsIndependentEmptySlices(t *testing.T) {
+	first := make([]any, 0)
+	second := make([]any, 0)
+	got := normalizeFactResult(FactResult{Value: True, Evidence: []any{first, second}})
+	if got.Value != True || got.Status != StatusEvaluated || len(got.Evidence) != 2 {
+		t.Fatalf("independent empty slices = %#v, want valid retained evidence", got)
+	}
+}
+
+func TestNormalizeFactResultRejectsNonJSONNumbersAndStillMarshals(t *testing.T) {
+	for name, value := range map[string]any{
+		"nan":            math.NaN(),
+		"positive-inf":   math.Inf(1),
+		"negative-inf32": float32(math.Inf(-1)),
+		"invalid-number": json.Number("not-a-number"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := normalizeFactResult(FactResult{Value: True, Evidence: []any{value}})
+			if got.Value != Unknown || got.Status != StatusInputInvalid || got.Reason != "provider_evidence_invalid" || got.Details["evidenceError"] != "non_json_evidence_value" {
+				t.Fatalf("non-JSON evidence result = %#v", got)
+			}
+			if _, err := json.Marshal(got); err != nil {
+				t.Fatalf("normalized result does not marshal: %v", err)
+			}
+		})
 	}
 }
 
