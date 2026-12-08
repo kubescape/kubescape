@@ -2252,10 +2252,24 @@ func manifestObjectToWorkloads(obj map[string]any) ([]workloadinterface.IMetadat
 	if isList {
 		return expandListEnvelope(obj, kind)
 	}
+	// Kustomization and Component documents are build instructions, not scan
+	// targets. They are rendered by the Kustomize loader and must not be
+	// rejected by the generic manifest reader when IsTypeWorkload is narrow.
+	if isKustomizeBuildInput(obj) {
+		return nil, nil
+	}
 
 	trimManifestNamespace(obj)
 	if o := objectsenvelopes.NewObject(obj); !isNilEnvelope(o) {
 		return []workloadinterface.IMetadata{o}, nil
+	}
+	// k8s-interface's IsTypeWorkload deliberately recognizes only pod-shaped
+	// resources now. A manifest can still be a valid, scannable Kubernetes
+	// object (for example a CRD instance) without being a workload. Preserve
+	// those objects at the file-ingestion boundary, including resources that
+	// use generateName and therefore cannot satisfy IsBaseObject yet.
+	if isGenericKubernetesManifest(obj) {
+		return []workloadinterface.IMetadata{workloadinterface.NewBaseObject(obj)}, nil
 	}
 
 	// Only surface as skipped when the document looks like an attempted
@@ -2268,6 +2282,34 @@ func manifestObjectToWorkloads(obj map[string]any) ([]workloadinterface.IMetadat
 		return nil, fmt.Errorf("not a valid Kubernetes object")
 	}
 	return nil, nil
+}
+
+func isKustomizeBuildInput(obj map[string]any) bool {
+	apiVersion, apiVersionOK := obj["apiVersion"].(string)
+	kind, kindOK := obj["kind"].(string)
+	if !apiVersionOK || !kindOK {
+		return false
+	}
+	group, _, _ := strings.Cut(apiVersion, "/")
+	return group == "kustomize.config.k8s.io" &&
+		(strings.EqualFold(kind, "Kustomization") || strings.EqualFold(kind, "Component"))
+}
+
+func isGenericKubernetesManifest(obj map[string]any) bool {
+	apiVersion, apiVersionOK := obj["apiVersion"].(string)
+	kind, kindOK := obj["kind"].(string)
+	if !apiVersionOK || apiVersion == "" || !kindOK || kind == "" {
+		return false
+	}
+	metadata, ok := obj["metadata"].(map[string]any)
+	if !ok {
+		return false
+	}
+	if name, ok := metadata["name"].(string); ok && name != "" {
+		return true
+	}
+	generateName, ok := metadata["generateName"].(string)
+	return ok && generateName != ""
 }
 
 // trimManifestNamespace trims metadata.namespace once at ingestion so resource

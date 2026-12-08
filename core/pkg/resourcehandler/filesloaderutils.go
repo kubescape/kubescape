@@ -88,7 +88,7 @@ func addCommitData(input string, workloadIDToSource map[string]reporthandling.So
 }
 */
 
-func isWorkloadMetadata(r workloadinterface.IMetadata) bool {
+func isScannableMetadata(r workloadinterface.IMetadata) bool {
 	if r == nil {
 		return false
 	}
@@ -101,7 +101,10 @@ func isWorkloadMetadata(r workloadinterface.IMetadata) bool {
 			return false
 		}
 	}
-	return k8sinterface.IsTypeWorkload(r.GetObject())
+	// Custom resources do not need to embed a Pod spec to be valid scan
+	// targets. IsTypeWorkload intentionally answers the narrower workload
+	// question; BaseObject preserves the generic Kubernetes object contract.
+	return k8sinterface.IsTypeWorkload(r.GetObject()) || workloadinterface.IsBaseObject(r.GetObject())
 }
 
 // findScanObjectResource finds the requested k8s object to be scanned in the resources map
@@ -147,7 +150,7 @@ func findScanObjectResource(mappedResources map[string][]workloadinterface.IMeta
 				}
 
 				seenResources[r.GetID()] = struct{}{}
-				if isWorkloadMetadata(r) {
+				if isScannableMetadata(r) {
 					res.workloads = append(res.workloads, r)
 				} else {
 					res.nonWorkloads = append(res.nonWorkloads, r)

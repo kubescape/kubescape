@@ -3,6 +3,7 @@ package cautils
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1776,6 +1777,17 @@ items:
 			metadata, ok := got[0].GetObject()["metadata"].(map[string]any)
 			require.True(t, ok)
 			assert.Equal(t, tt.identityValue, metadata[tt.identityField])
+		})
+	}
+}
+
+func TestReadFileIgnoresKustomizeBuildInputs(t *testing.T) {
+	for _, kind := range []string{"Kustomization", "Component"} {
+		t.Run(kind, func(t *testing.T) {
+			content := fmt.Sprintf("apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: %s\nresources: []\n", kind)
+			got, err := readYamlFile([]byte(content))
+			require.NoError(t, err)
+			assert.Empty(t, got)
 		})
 	}
 }
