@@ -87,10 +87,12 @@ func formatHoverMarkdown(findings []fileFinding) string {
 				sb.WriteString(" · ")
 			}
 			target := strings.Trim(f.ResourceKind+"/"+f.ResourceName, "/")
-			if f.ResourceNamespace != "" {
-				target = fmt.Sprintf("%s (namespace `%s`)", target, f.ResourceNamespace)
-			}
 			fmt.Fprintf(&sb, "**Workload:** `%s`", target)
+			// The namespace goes after the workload's code span, not inside it:
+			// a code span cannot hold a backtick, so nesting one would end it early.
+			if f.ResourceNamespace != "" {
+				fmt.Fprintf(&sb, " (namespace `%s`)", f.ResourceNamespace)
+			}
 		}
 		sb.WriteString("\n")
 		if len(f.FailedPaths) > 0 {
