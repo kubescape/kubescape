@@ -20,9 +20,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
@@ -113,9 +113,11 @@ func Explanation(reason string) string {
 	return unverifiedMessages[reason]
 }
 
-// NormalizeControlID is the form control IDs are compared in.
+// NormalizeControlID returns the canonical form control IDs are compared in,
+// matching fixhandler.NormalizeControlID so numeric "C-<digits>" IDs compare
+// identically regardless of zero-padding.
 func NormalizeControlID(id string) string {
-	return strings.ToUpper(strings.TrimSpace(id))
+	return fixhandler.NormalizeControlID(id)
 }
 
 // ControlIDs returns the distinct control IDs of the items, normalized and
