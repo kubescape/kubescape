@@ -232,6 +232,11 @@ func TestYamlDocumentStartLines(t *testing.T) {
 		{name: "three separators between documents", doc: "kind: A\n---\n---\n---\nkind: B\n", want: []int{1, 3, 5}},
 		{name: "two trailing separators", doc: "kind: A\n---\n---\n", want: []int{1, 3}},
 		{name: "two trailing separators without a final newline", doc: "kind: A\n---\n---", want: []int{1, 3}},
+		{name: "JSON object, then YAML", doc: "{\"apiVersion\":\"v1\",\"kind\":\"Namespace\",\"metadata\":{\"name\":\"x\"}}\n---\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n", want: []int{1, 2, 4}},
+		{name: "JSON stream", doc: "{\"kind\":\"A\"}\n{\"kind\":\"B\"}\n", want: []int{1, 2}},
+		{name: "JSON stream on one line", doc: "{\"kind\":\"A\"}{\"kind\":\"B\"}", want: []int{1, 1}},
+		{name: "indented JSON object, then YAML", doc: "\n\n{\n  \"kind\": \"A\"\n}\n---\nkind: B\n", want: []int{3, 7}},
+		{name: "JSON object, then YAML on the next line", doc: "{\"kind\":\"A\"}  \nkind: B\n", want: []int{1, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, yamlDocumentStartLines(tc.doc))
@@ -304,6 +309,74 @@ func TestParseBytes_SeparatorOnlyDocumentKeepsLaterLines(t *testing.T) {
 	p := newLocalParsedInputs()
 	require.NoError(t, p.parseBytes("pod.yaml", []byte("--- # empty\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: example\n  namespace: default\n"), true))
 	assert.Equal(t, 3, p.sources[subjectKey("v1", "Pod", "default", "example")].Line)
+}
+
+func TestParseBytes_JSONThenYAMLKeepsLaterLines(t *testing.T) {
+	// The decoder reads the JSON object, then switches to YAML, which yields
+	// an empty document and the Pod.
+	p := newLocalParsedInputs()
+	manifest := "{\"apiVersion\":\"v1\",\"kind\":\"Namespace\",\"metadata\":{\"name\":\"x\"}}\n---\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n  namespace: x\n"
+	require.NoError(t, p.parseBytes("mixed.yaml", []byte(manifest), true))
+	assert.Equal(t, 4, p.sources[subjectKey("v1", "Pod", "x", "p")].Line)
+}
+
+// Every combination of these fragments that the decoder reads must get one
+// start line per decoded document, and each document with a kind must start on
+// the line that holds its kind.
+func TestYamlDocumentStartLines_FollowsTheDecoder(t *testing.T) {
+	fragments := []string{
+		"{\"kind\":\"JSONLine\"}\n",
+		"{\"kind\":\"JSONNoNewline\"}",
+		"{\n  \"kind\": \"JSONIndented\"\n}\n",
+		"---\n",
+		"--- # c\n",
+		"kind: YAMLKind\n",
+		"# comment\n",
+		"\n",
+	}
+	var check func(doc string, depth int)
+	checked := 0
+	check = func(doc string, depth int) {
+		if depth == 0 {
+			return
+		}
+		for _, fragment := range fragments {
+			input := doc + fragment
+			decoder := k8syaml.NewYAMLOrJSONDecoder(strings.NewReader(input), manifestDecoderBufferSize)
+			var kinds []string
+			ok := true
+			for {
+				var raw map[string]any
+				err := decoder.Decode(&raw)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					ok = false // parseBytes rejects the file
+					break
+				}
+				kind, _ := raw["kind"].(string)
+				kinds = append(kinds, kind)
+			}
+			if ok {
+				checked++
+				starts := yamlDocumentStartLines(input)
+				if assert.Len(t, starts, len(kinds), "%q", input) {
+					lines := strings.Split(input, "\n")
+					for i, kind := range kinds {
+						if kind != "" {
+							// An indented JSON object starts on its "{" line, with the kind on the next.
+							startText := strings.Join(lines[starts[i]-1:min(starts[i]+1, len(lines))], "\n")
+							assert.Contains(t, startText, kind, "document %d of %q", i, input)
+						}
+					}
+				}
+			}
+			check(input, depth-1)
+		}
+	}
+	check("", 4)
+	assert.Greater(t, checked, 1000)
 }
 
 func TestAnalyzeLocalInputs_SymlinkWebhookDir(t *testing.T) {
