@@ -1,6 +1,7 @@
 package attackscenario
 
 import (
+	"encoding/json"
 	"sort"
 	"strconv"
 	"strings"
@@ -607,7 +608,7 @@ func (r *KubescapeRuntime) postureIncompleteReason() string {
 			case apis.SubStatusNotEvaluated, apis.SubStatusIncompleteCoverage:
 				return "posture_control_status_incomplete"
 			}
-			if status.Status() == apis.StatusUnknown {
+			if status.Status() == apis.StatusUnknown || status.Status() == apis.StatusSkipped {
 				return "posture_control_status_incomplete"
 			}
 		}
@@ -844,6 +845,14 @@ func resourceTarget(value any) (group, resource string, ok bool) {
 func policyRuleAllows(verbs, groups, resources, resourceNames []string, verb, group, resource, resourceName string) (bool, bool) {
 	base := contains(verbs, verb) && contains(groups, group) && resourcePatternContains(resources, resource)
 	if !base {
+		return false, false
+	}
+	// Kubernetes authorization cannot enforce resourceNames on a top-level
+	// create request because the object name is not part of the authorization
+	// attributes. Such a rule must not prove create permission, even when a
+	// caller supplies a desired name. Subresource creates do carry a resource
+	// name and continue through the exact-match path below.
+	if verb == "create" && !strings.Contains(resource, "/") && len(resourceNames) > 0 {
 		return false, false
 	}
 	if len(resourceNames) == 0 {
@@ -1244,6 +1253,9 @@ func (r *KubescapeRuntime) findResource(value any) workloadinterface.IMetadata {
 				return resource
 			}
 		}
+		// An explicit ID is authoritative. Falling back to kind/name after a
+		// missing or contradictory ID could silently select a different object.
+		return nil
 	}
 	kind, _ := row["kind"].(string)
 	namespace, _ := row["namespace"].(string)
@@ -1405,6 +1417,9 @@ func intArg(value any) (int64, bool) {
 			return 0, false
 		}
 		return int64(value), true
+	case json.Number:
+		parsed, err := value.Int64()
+		return parsed, err == nil
 	case string:
 		parsed, err := strconv.ParseInt(value, 10, 64)
 		return parsed, err == nil

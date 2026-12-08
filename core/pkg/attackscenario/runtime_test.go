@@ -1,6 +1,7 @@
 package attackscenario
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -361,6 +362,63 @@ func TestPolicyRuleAllowsNamedResourcesWithoutOverclaiming(t *testing.T) {
 	base, allowed = policyRuleAllows(verbs, groups, resources, []string{"*"}, "get", "", "secrets", "operator-token")
 	if !base || allowed {
 		t.Fatalf("literal resourceNames wildcard = base %v allowed %v, want base match without name match", base, allowed)
+	}
+}
+
+func TestPolicyRuleDoesNotUseResourceNamesForTopLevelCreate(t *testing.T) {
+	for _, resourceName := range []string{"", "example"} {
+		base, allowed := policyRuleAllows(
+			[]string{"create"}, []string{"apps.example.io"}, []string{"widgets"}, []string{"example"},
+			"create", "apps.example.io", "widgets", resourceName,
+		)
+		if base || allowed {
+			t.Fatalf("top-level create with resourceName %q = base %v allowed %v, want ignored name-restricted rule", resourceName, base, allowed)
+		}
+	}
+	base, allowed := policyRuleAllows(
+		[]string{"create"}, []string{""}, []string{"pods/eviction"}, []string{"example"},
+		"create", "", "pods/eviction", "example",
+	)
+	if !base || !allowed {
+		t.Fatalf("named subresource create = base %v allowed %v, want exact-name match", base, allowed)
+	}
+}
+
+func TestRBACCreateSkipsNameRestrictedTopLevelRule(t *testing.T) {
+	actor := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "actor"},
+	})
+	role := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+		"metadata": map[string]any{"namespace": "team", "name": "creator"},
+		"rules": []any{map[string]any{
+			"apiGroups": []any{"apps.example.io"}, "resources": []any{"widgets"},
+			"resourceNames": []any{"example"}, "verbs": []any{"create"},
+		}},
+	})
+	binding := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+		"metadata": map[string]any{"namespace": "team", "name": "creator"},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "creator"},
+		"subjects": []any{map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"}},
+	})
+	session := testSession(actor, role, binding)
+	markListed(session, rbacRequirements...)
+	runtime := newFullRuntime(session)
+	for _, args := range []map[string]any{
+		{
+			"subject": map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"},
+			"verb":    "create", "resource": map[string]any{"group": "apps.example.io", "resource": "widgets"}, "namespace": "team",
+		},
+		{
+			"subject": map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"},
+			"verb":    "create", "resource": map[string]any{"group": "apps.example.io", "resource": "widgets"}, "namespace": "team", "resource_name": "example",
+		},
+	} {
+		got := runtime.Evaluate("rbac.directlyAllows", args)
+		if got.Value != False || got.Reason != "rbac_rule_not_found" {
+			t.Fatalf("name-restricted top-level create = %+v, want FALSE", got)
+		}
 	}
 }
 
@@ -1089,6 +1147,48 @@ func TestNetworkRejectsUnsupportedProtocol(t *testing.T) {
 	}
 }
 
+func TestNetworkAcceptsIntegralJSONNumberPort(t *testing.T) {
+	source, target := testPod("source", "10.0.0.1"), testPod("target", "10.0.0.2")
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(namespace, source, target)
+	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
+	runtime := newFullRuntime(session)
+	got := runtime.Evaluate("network.reaches", map[string]any{
+		"source": resourceValue(source), "target": resourceValue(target), "port": json.Number("8443"), "protocol": "TCP",
+	})
+	if got.Value != True {
+		t.Fatalf("integral json.Number port = %+v, want TRUE", got)
+	}
+	for _, port := range []json.Number{"8443.5", "9223372036854775808", "65536"} {
+		got = runtime.Evaluate("network.reaches", map[string]any{
+			"source": resourceValue(source), "target": resourceValue(target), "port": port, "protocol": "TCP",
+		})
+		if got.Status != StatusInputInvalid || got.Reason != "invalid_network_query" {
+			t.Fatalf("invalid json.Number port %q = %+v", port, got)
+		}
+	}
+}
+
+func TestExplicitResourceIDDoesNotFallBackToContradictoryName(t *testing.T) {
+	internal := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "internal"},
+		"spec": map[string]any{"type": "ClusterIP", "ports": []any{map[string]any{"port": 80}}},
+	})
+	public := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "public"},
+		"spec": map[string]any{"type": "LoadBalancer", "ports": []any{map[string]any{"port": 80}}},
+	})
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(internal, public, namespace)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	got := newFullRuntime(session).Evaluate("exposure.service", map[string]any{"service": map[string]any{
+		"id": internal.GetID(), "apiVersion": "v1", "kind": "Service", "namespace": "team", "name": "public",
+	}})
+	if got.Status != StatusInputInvalid || got.Reason != "invalid_service" {
+		t.Fatalf("contradictory resource reference = %+v, want invalid_service", got)
+	}
+}
+
 func TestPostureNonEvaluatedAndUnassociatedAreUnknown(t *testing.T) {
 	service := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "Service",
@@ -1111,6 +1211,27 @@ func TestPostureNonEvaluatedAndUnassociatedAreUnknown(t *testing.T) {
 		if got.Value != Unknown || got.Status != StatusInputMissing {
 			t.Fatalf("%s = %+v, want UNKNOWN/INPUT_MISSING", controlID, got)
 		}
+	}
+}
+
+func TestSkippedServiceControlKeepsPostureDomainIncomplete(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "public"},
+	})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{
+		service.GetID(): {
+			ResourceID: service.GetID(),
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+				ControlID: "C-cel-unknown", Status: apis.StatusInfo{InnerStatus: apis.StatusSkipped},
+			}},
+		},
+	}
+	markListed(session, serviceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if domain.Complete || domain.Reason != "posture_control_status_incomplete" {
+		t.Fatalf("skipped Service control domain = %+v, want incomplete", domain)
 	}
 }
 
