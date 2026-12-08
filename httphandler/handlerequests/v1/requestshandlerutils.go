@@ -152,7 +152,7 @@ func (handler *HTTPHandler) executeScan(scanReq *scanRequestParams) {
 					responseMsg = persistErr.Error()
 				}
 			})
-			final := handler.state.finish(scanReq.scanID, scanOutcomeFailed, redactScanError(err))
+			final := handler.state.finish(scanReq.scanID, scanOutcomeFailed, redactScanError(err), nil)
 			response.Type = utilsapisv1.ErrorScanResponseType
 			response.Response = responseMsg
 			callbackErr := callbackErrPanicked
@@ -180,25 +180,17 @@ func (handler *HTTPHandler) executeScan(scanReq *scanRequestParams) {
 		}
 	}
 
-	// Remove the results of a cancelled scan while it is still busy, so
-	// /v1/results never serves them.
-	removed := outcome == scanOutcomeCancelled || handler.state.isCancelled(scanReq.scanID)
-	if removed {
-		removeResultsFile(scanReq.scanID)
-	}
-
 	// finish decides the outcome under the state lock: a DELETE /v1/scan
 	// accepted before this point makes the scan cancelled even if scanImpl
-	// returned nil. The response, callback and results file follow it.
-	final := handler.state.finish(scanReq.scanID, outcome, outcomeErr)
+	// returned nil. It removes a cancelled scan's results before the scan
+	// stops being busy, and the response and callback follow its outcome.
+	final := handler.state.finish(scanReq.scanID, outcome, outcomeErr, func() {
+		removeResultsFile(scanReq.scanID)
+	})
 
 	switch final.outcome {
 	case scanOutcomeCancelled:
 		logger.L().Ctx(scanReq.ctx).Info("scan cancelled", helpers.String("ID", scanReq.scanID))
-		if !removed {
-			// The cancel was accepted after the check above.
-			removeResultsFile(scanReq.scanID)
-		}
 		if scanReq.scanQueryParams.ReturnResults {
 			response.Type = utilsapisv1.ErrorScanResponseType
 			response.Response = final.err
@@ -263,7 +255,7 @@ func (handler *HTTPHandler) runQueuedScan(scanReq *scanRequestParams) {
 		// waiters or firing callbacks (matching executeScan) so callers never
 		// observe isBusy == true or lingering temp files after waking up.
 		scanReq.releaseScanInfo()
-		handler.state.finish(scanReq.scanID, scanOutcomeCancelled, fmt.Sprintf("scan '%s' was cancelled", scanReq.scanID))
+		handler.state.finish(scanReq.scanID, scanOutcomeCancelled, fmt.Sprintf("scan '%s' was cancelled", scanReq.scanID), nil)
 		feedScanResponse(scanReq, &utilsmetav1.Response{
 			ID:       scanReq.scanID,
 			Type:     utilsapisv1.ErrorScanResponseType,

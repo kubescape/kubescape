@@ -136,12 +136,14 @@ func (s *serverState) setNotBusyLocked(id string) {
 // it not busy, all under one lock, so Status never sees a finished scan that
 // is neither busy nor recorded. If DELETE /v1/scan accepted a cancellation
 // before this point, the scan is recorded as cancelled whatever outcome the
-// caller computed: the caller has already been told it was cancelled. finish
-// returns the recorded outcome, which the caller must use for its response
-// and callback so all of them agree. A /v1/metrics scan's outcome is returned
-// but not kept: no caller can poll its ID, and keeping it would push out the
-// outcomes of the scans callers do poll, such as the operator's.
-func (s *serverState) finish(id, outcome, errMsg string) scanOutcome {
+// caller computed: the caller has already been told it was cancelled. When
+// the recorded outcome is cancelled, removeResults runs before the scan stops
+// being busy, so /v1/results never serves the results of a cancelled scan.
+// finish returns the recorded outcome, which the caller must use for its
+// response and callback so all of them agree. A /v1/metrics scan's outcome is
+// returned but not kept: no caller can poll its ID, and keeping it would push
+// out the outcomes of the scans callers do poll, such as the operator's.
+func (s *serverState) finish(id, outcome, errMsg string, removeResults func()) scanOutcome {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	metricsScan := false
@@ -152,6 +154,9 @@ func (s *serverState) finish(id, outcome, errMsg string) scanOutcome {
 		// Release without marking: the scan has stopped running.
 		entry.cancel()
 		metricsScan = entry.metricsScan
+	}
+	if outcome == scanOutcomeCancelled && removeResults != nil {
+		removeResults()
 	}
 	recorded := scanOutcome{outcome: outcome, err: errMsg}
 	if !metricsScan {
