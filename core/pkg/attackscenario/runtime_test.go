@@ -2,6 +2,7 @@ package attackscenario
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -384,6 +385,61 @@ func TestPolicyRuleDoesNotUseResourceNamesForTopLevelCreate(t *testing.T) {
 	}
 }
 
+func TestPolicyRuleDoesNotUseResourceNamesForDeleteCollection(t *testing.T) {
+	for _, resourceName := range []string{"", "example"} {
+		base, allowed := policyRuleAllows(
+			[]string{"deletecollection"}, []string{"apps.example.io"}, []string{"widgets"}, []string{"example"},
+			"deletecollection", "apps.example.io", "widgets", resourceName,
+		)
+		if base || allowed {
+			t.Fatalf("top-level deletecollection with resourceName %q = base %v allowed %v, want ignored name-restricted rule", resourceName, base, allowed)
+		}
+	}
+}
+
+func TestRBACRejectsMalformedOptionalArguments(t *testing.T) {
+	actor := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "actor"},
+	})
+	role := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+		"metadata": map[string]any{"namespace": "team", "name": "reader"},
+		"rules":    []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"secrets"}, "verbs": []any{"get"}}},
+	})
+	binding := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+		"metadata": map[string]any{"namespace": "team", "name": "reader"},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "reader"},
+		"subjects": []any{map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"}},
+	})
+	session := testSession(actor, role, binding)
+	markListed(session, rbacRequirements...)
+	runtime := newFullRuntime(session)
+	base := map[string]any{
+		"subject": map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"},
+		"verb":    "get", "resource": "secrets", "namespace": "team",
+	}
+	for name, mutate := range map[string]func(map[string]any){
+		"numeric-namespace":      func(args map[string]any) { args["namespace"] = 7 },
+		"unsupported-scope":      func(args map[string]any) { args["scope"] = "namespaced" },
+		"numeric-scope":          func(args map[string]any) { args["scope"] = 7 },
+		"numeric-resource-name":  func(args map[string]any) { args["resource_name"] = 7 },
+		"cluster-with-namespace": func(args map[string]any) { args["scope"] = "cluster" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			args := make(map[string]any, len(base))
+			for key, value := range base {
+				args[key] = value
+			}
+			mutate(args)
+			got := runtime.Evaluate("rbac.directlyAllows", args)
+			if got.Value != Unknown || got.Status != StatusInputInvalid || got.Reason != "invalid_rbac_query" {
+				t.Fatalf("malformed optional RBAC args = %+v", got)
+			}
+		})
+	}
+}
+
 func TestRBACCreateSkipsNameRestrictedTopLevelRule(t *testing.T) {
 	actor := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "actor"},
@@ -529,10 +585,12 @@ func TestKubescapeRuntimeFilteredScopesFailClosed(t *testing.T) {
 	session := testSession(actor)
 	markListed(session, rbacRequirements...)
 	for name, scanInfo := range map[string]*cautils.ScanInfo{
-		"unknown":   nil,
-		"namespace": {IncludeNamespaces: "team"},
-		"label":     {LabelSelector: "app=api"},
-		"kind":      {IncludeKinds: "ServiceAccount"},
+		"unknown":           nil,
+		"namespace":         {IncludeNamespaces: "team"},
+		"label":             {LabelSelector: "app=api"},
+		"kind":              {IncludeKinds: "ServiceAccount"},
+		"no-cluster-access": {NoClusterAccess: true},
+		"local-manifest":    {InMemoryManifest: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: scanInfo})
@@ -1186,6 +1244,56 @@ func TestExplicitResourceIDDoesNotFallBackToContradictoryName(t *testing.T) {
 	}})
 	if got.Status != StatusInputInvalid || got.Reason != "invalid_service" {
 		t.Fatalf("contradictory resource reference = %+v, want invalid_service", got)
+	}
+}
+
+func TestMalformedResourceIdentityDoesNotFallBackByName(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "public"},
+		"spec": map[string]any{"type": "LoadBalancer", "ports": []any{map[string]any{"port": 80}}},
+	})
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(service, namespace)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	runtime := newFullRuntime(session)
+	base := map[string]any{"apiVersion": "v1", "kind": "Service", "namespace": "team", "name": "public"}
+	for name, mutate := range map[string]func(map[string]any){
+		"numeric-id":             func(ref map[string]any) { ref["id"] = 7 },
+		"empty-id":               func(ref map[string]any) { ref["id"] = "" },
+		"numeric-kind":           func(ref map[string]any) { ref["kind"] = 7 },
+		"numeric-api-version":    func(ref map[string]any) { ref["apiVersion"] = 7 },
+		"malformed-resource-ref": func(ref map[string]any) { ref["resource_ref"] = "not-an-object" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ref := make(map[string]any, len(base)+1)
+			for key, value := range base {
+				ref[key] = value
+			}
+			mutate(ref)
+			got := runtime.Evaluate("exposure.service", map[string]any{"service": ref})
+			if got.Value != Unknown || got.Status != StatusInputInvalid || got.Reason != "invalid_service" {
+				t.Fatalf("malformed resource identity = %+v", got)
+			}
+		})
+	}
+}
+
+func TestIntArgMatchesEvaluatorIntegerContract(t *testing.T) {
+	valid := []any{
+		int8(1), int16(2), int32(3), int64(4), int(5),
+		uint8(6), uint16(7), uint32(8), uint64(9), uint(10),
+		float32(11), float64(12), json.Number("13"), json.Number("14.0"),
+	}
+	for _, value := range valid {
+		if _, ok := intArg(value); !ok {
+			t.Errorf("intArg rejected %T(%v)", value, value)
+		}
+	}
+	invalid := []any{float32(1.5), float64(2.5), json.Number("3.5"), json.Number("not-a-number"), math.Inf(1), math.NaN()}
+	for _, value := range invalid {
+		if _, ok := intArg(value); ok {
+			t.Errorf("intArg accepted %T(%v)", value, value)
+		}
 	}
 }
 

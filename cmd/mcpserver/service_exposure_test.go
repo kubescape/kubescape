@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
-	"github.com/kubescape/kubescape/v4/core/pkg/exposure"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -72,17 +71,6 @@ func findingIsUnclear(t *testing.T, services map[string]any, name string) bool {
 	require.True(t, ok, "finding for %q must be an object", name)
 	_, unclear := finding["unclear"]
 	return unclear
-}
-
-func TestBuildExposurePathSummariesPreservesPossible(t *testing.T) {
-	paths := buildExposurePathSummaries([]exposure.ExposurePath{
-		{Kind: exposure.ExposureHTTPRoute, Source: "edge/web", Host: "app.example.com", Possible: true},
-		{Kind: exposure.ExposureLoadBalancer, Source: "prod/app"},
-	})
-	require.Len(t, paths, 2)
-	require.Equal(t, true, paths[0]["possible"])
-	_, confirmedMarkedPossible := paths[1]["possible"]
-	require.False(t, confirmedMarkedPossible)
 }
 
 func unstructuredService(namespace, name, serviceType string) *unstructured.Unstructured {

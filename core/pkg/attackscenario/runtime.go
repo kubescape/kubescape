@@ -2,6 +2,7 @@ package attackscenario
 
 import (
 	"encoding/json"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -264,6 +265,12 @@ func (r *KubescapeRuntime) scopeComplete() (bool, string) {
 	}
 	if r.session == nil {
 		return false, "scan_session_unavailable"
+	}
+	if r.scanInfo.NoClusterAccess {
+		return false, "collection_scope_no_cluster_access"
+	}
+	if r.scanInfo.GetScanningContext() != cautils.ContextCluster {
+		return false, "collection_scope_not_cluster"
 	}
 	switch {
 	case hasEffectiveNamespaceFilter(r.scanInfo.IncludeNamespaces) || hasEffectiveNamespaceFilter(r.scanInfo.ExcludedNamespaces):
@@ -767,9 +774,12 @@ func (r *KubescapeRuntime) evaluateRBAC(args map[string]any) FactResult {
 	if !ok {
 		return invalidFact("invalid_resource")
 	}
-	namespace, _ := args["namespace"].(string)
-	scope, _ := args["scope"].(string)
-	resourceName, _ := args["resource_name"].(string)
+	namespace, namespaceOK := optionalStringArg(args, "namespace")
+	scope, scopeOK := optionalStringArg(args, "scope")
+	resourceName, resourceNameOK := optionalStringArg(args, "resource_name")
+	if !namespaceOK || !scopeOK || !resourceNameOK || (scope != "" && scope != "cluster") || (scope == "cluster" && namespace != "") {
+		return invalidFact("invalid_rbac_query")
+	}
 	var nameLimitedEvidence []any
 	for _, scoped := range r.rbac.DirectRules(subject) {
 		if scope == "cluster" && scoped.Namespace != "" {
@@ -801,13 +811,18 @@ func parseSubject(value any) (rbacgraph.Subject, bool) {
 	if !ok {
 		return rbacgraph.Subject{}, false
 	}
-	kind, _ := row["kind"].(string)
-	name, _ := row["name"].(string)
-	namespace, _ := row["namespace"].(string)
-	if ref, ok := row["resource_ref"].(map[string]any); ok {
-		kind, _ = ref["kind"].(string)
-		name, _ = ref["name"].(string)
-		namespace, _ = ref["namespace"].(string)
+	if rawRef, present := row["resource_ref"]; present {
+		ref, ok := rawRef.(map[string]any)
+		if !ok {
+			return rbacgraph.Subject{}, false
+		}
+		row = ref
+	}
+	kind, kindOK := optionalStringValue(row, "kind")
+	name, nameOK := optionalStringValue(row, "name")
+	namespace, namespaceOK := optionalStringValue(row, "namespace")
+	if !kindOK || !nameOK || !namespaceOK {
+		return rbacgraph.Subject{}, false
 	}
 	if name == "" {
 		return rbacgraph.Subject{}, false
@@ -834,9 +849,9 @@ func resourceTarget(value any) (group, resource string, ok bool) {
 		}
 		return "", value, true
 	case map[string]any:
-		group, _ = value["group"].(string)
-		resource, _ = value["resource"].(string)
-		return group, resource, resource != ""
+		group, groupOK := optionalStringValue(value, "group")
+		resource, resourceOK := optionalStringValue(value, "resource")
+		return group, resource, groupOK && resourceOK && resource != ""
 	default:
 		return "", "", false
 	}
@@ -852,7 +867,7 @@ func policyRuleAllows(verbs, groups, resources, resourceNames []string, verb, gr
 	// attributes. Such a rule must not prove create permission, even when a
 	// caller supplies a desired name. Subresource creates do carry a resource
 	// name and continue through the exact-match path below.
-	if verb == "create" && !strings.Contains(resource, "/") && len(resourceNames) > 0 {
+	if (verb == "create" || verb == "deletecollection") && !strings.Contains(resource, "/") && len(resourceNames) > 0 {
 		return false, false
 	}
 	if len(resourceNames) == 0 {
@@ -1244,10 +1259,18 @@ func (r *KubescapeRuntime) findResource(value any) workloadinterface.IMetadata {
 	if !ok {
 		return nil
 	}
-	if ref, ok := row["resource_ref"].(map[string]any); ok {
+	if rawRef, present := row["resource_ref"]; present {
+		ref, ok := rawRef.(map[string]any)
+		if !ok {
+			return nil
+		}
 		row = ref
 	}
-	if id, _ := row["id"].(string); id != "" {
+	if rawID, present := row["id"]; present {
+		id, ok := rawID.(string)
+		if !ok || id == "" {
+			return nil
+		}
 		if resource := r.resources[id]; resource != nil {
 			if resourceMatchesReference(resource, row) {
 				return resource
@@ -1257,10 +1280,13 @@ func (r *KubescapeRuntime) findResource(value any) workloadinterface.IMetadata {
 		// missing or contradictory ID could silently select a different object.
 		return nil
 	}
-	kind, _ := row["kind"].(string)
-	namespace, _ := row["namespace"].(string)
-	name, _ := row["name"].(string)
-	apiVersion, _ := row["apiVersion"].(string)
+	kind, kindOK := optionalStringValue(row, "kind")
+	namespace, namespaceOK := optionalStringValue(row, "namespace")
+	name, nameOK := optionalStringValue(row, "name")
+	apiVersion, apiVersionOK := optionalStringValue(row, "apiVersion")
+	if !kindOK || !namespaceOK || !nameOK || !apiVersionOK || kind == "" || name == "" {
+		return nil
+	}
 	var match workloadinterface.IMetadata
 	for _, resource := range r.resources {
 		if resource == nil || resource.GetKind() != kind || resource.GetNamespace() != namespace || resource.GetName() != name {
@@ -1293,11 +1319,16 @@ func resourceMatchesReference(resource workloadinterface.IMetadata, row map[stri
 		{"name", resource.GetName()},
 	}
 	for _, check := range checks {
-		if value, _ := row[check.key].(string); value != "" && value != check.want {
+		value, ok := optionalStringValue(row, check.key)
+		if !ok || (value != "" && value != check.want) {
 			return false
 		}
 	}
-	if apiVersion, _ := row["apiVersion"].(string); apiVersion != "" {
+	apiVersion, ok := optionalStringValue(row, "apiVersion")
+	if !ok {
+		return false
+	}
+	if apiVersion != "" {
 		candidateVersion, _ := resource.GetObject()["apiVersion"].(string)
 		if candidateVersion != apiVersion {
 			return false
@@ -1403,29 +1434,70 @@ func intArg(value any) (int64, bool) {
 	switch value := value.(type) {
 	case int:
 		return int64(value), true
+	case int8:
+		return int64(value), true
+	case int16:
+		return int64(value), true
 	case int32:
 		return int64(value), true
 	case int64:
 		return value, true
+	case uint:
+		if uint64(value) > uint64(^uint64(0)>>1) {
+			return 0, false
+		}
+		return int64(value), true
+	case uint8:
+		return int64(value), true
+	case uint16:
+		return int64(value), true
+	case uint32:
+		return int64(value), true
 	case uint64:
 		if value > uint64(^uint64(0)>>1) {
 			return 0, false
 		}
 		return int64(value), true
+	case float32:
+		return integralFloat64(float64(value))
 	case float64:
-		if value != float64(int64(value)) {
+		return integralFloat64(value)
+	case json.Number:
+		if parsed, err := value.Int64(); err == nil {
+			return parsed, true
+		}
+		parsed, err := strconv.ParseFloat(string(value), 64)
+		if err != nil {
 			return 0, false
 		}
-		return int64(value), true
-	case json.Number:
-		parsed, err := value.Int64()
-		return parsed, err == nil
+		return integralFloat64(parsed)
 	case string:
 		parsed, err := strconv.ParseInt(value, 10, 64)
 		return parsed, err == nil
 	default:
 		return 0, false
 	}
+}
+
+func integralFloat64(value float64) (int64, bool) {
+	const int64Limit = float64(1 << 63)
+	if math.IsNaN(value) || math.IsInf(value, 0) || math.Trunc(value) != value || value < -int64Limit || value >= int64Limit {
+		return 0, false
+	}
+	return int64(value), true
+}
+
+func optionalStringArg(args map[string]any, key string) (string, bool) {
+	return optionalStringValue(args, key)
+}
+
+func optionalStringValue(values map[string]any, key string) (string, bool) {
+	value, present := values[key]
+	if !present {
+		return "", true
+	}
+	text, ok := value.(string)
+	return text, ok
 }
 
 var (
