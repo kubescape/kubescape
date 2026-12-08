@@ -1119,7 +1119,7 @@ func typeAwareKey(value any) string {
 		var b strings.Builder
 		b.WriteString("map[string]any{")
 		for _, key := range sortedKeys(value) {
-			b.WriteString(fmt.Sprintf("%q:", key))
+			fmt.Fprintf(&b, "%q:", key)
 			b.WriteString(typeAwareKey(value[key]))
 			b.WriteByte(';')
 		}
