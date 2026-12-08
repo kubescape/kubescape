@@ -21,14 +21,27 @@ const (
 	maxBindingValueDepth  = 16
 	maxBindingValueNodes  = 4_096
 	maxBindingDomainNodes = 131_072
+	// Byte limits complement node limits: one very large string is one node but
+	// can still make a retained report arbitrarily large. Reusing the public
+	// definition-size limit keeps the in-memory API and YAML loader on the same
+	// order-of-magnitude boundary.
+	maxBindingDomainBytes = 8 * MaxDefinitionBytes
 	// maxBindingCopyNodes bounds the aggregate size of detached binding values
 	// materialized across Cartesian candidate rows. Per-value and per-domain
 	// limits alone are insufficient because the same large value can otherwise
 	// be copied into every row of a wide product.
 	maxBindingCopyNodes = maxBindingDomainNodes
+	maxBindingCopyBytes = 8 * MaxDefinitionBytes
 	maxEvidenceDepth    = 16
 	maxEvidenceNodes    = 4_096
+	maxEvidenceBytes    = MaxDefinitionBytes
 )
+
+type evaluationBudget struct {
+	bindingNodes  int
+	bindingBytes  int
+	evidenceBytes int
+}
 
 type missingBinding struct {
 	Name   string
@@ -79,6 +92,7 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 	if maxResults < 1 {
 		maxResults = defaultMaxResults
 	}
+	budget := &evaluationBudget{}
 	for i, def := range defs {
 		remaining := maxResults - len(report.Results)
 		if remaining == 0 {
@@ -87,6 +101,10 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 				report.OmittedScenarios = append(report.OmittedScenarios, omitted.Name)
 			}
 			break
+		}
+		if !definitionStructureValid(def) {
+			report.Results = append(report.Results, invalidDefinitionResult(def))
+			continue
 		}
 		ceiling, ceilingMissing, valid := definitionCeiling(def)
 		def.Ceiling = ceiling
@@ -98,7 +116,7 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 		if definitionOptions.MaxBindings < 1 || definitionOptions.MaxBindings > remaining {
 			definitionOptions.MaxBindings = remaining
 		}
-		results := evaluateDefinition(def, provider, binder, definitionOptions, ceilingMissing)
+		results := evaluateDefinition(def, provider, binder, definitionOptions, ceilingMissing, budget)
 		if len(results) > remaining {
 			report.Complete = false
 			coverage := results[len(results)-1]
@@ -158,6 +176,21 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 		}
 	}
 	return report
+}
+
+func definitionStructureValid(def Definition) bool {
+	if len(def.Bind) > maxDefinitionBindings || len(def.Steps) == 0 || len(def.Steps) > maxDefinitionSteps || len(def.Exclude) > maxDefinitionExcludes {
+		return false
+	}
+	if def.MaxBindings < 0 || def.MaxBindings > maxBindingValues {
+		return false
+	}
+	for name, binding := range def.Bind {
+		if len(name) > 128 || len(binding.From) > 128 || len(binding.Values) > maxBindingValues {
+			return false
+		}
+	}
+	return true
 }
 
 func isCoverageResult(result Result) bool {
@@ -227,6 +260,9 @@ func inspectExpression(expr map[string]any, depth int, nodes *int) ([]string, bo
 	if raw, present := expr["fact"]; present {
 		name, ok := raw.(string)
 		if !ok || name == "" {
+			return nil, false
+		}
+		if len(expr)-1 > maxExpressionNodes-*nodes {
 			return nil, false
 		}
 		for _, key := range sortedKeys(expr) {
@@ -342,11 +378,11 @@ func (r Report) SummariesByScenario() []ScenarioSummary {
 	return out
 }
 
-func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Options, ceilingMissing []string) []Result {
+func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Options, ceilingMissing []string, budget *evaluationBudget) []Result {
 	if len(def.Steps) == 0 {
 		return []Result{invalidDefinitionResult(def)}
 	}
-	candidates, truncated, issue := enumerate(def, binder, opt)
+	candidates, truncated, issue := enumerate(def, binder, opt, budget)
 	if issue.Invalid {
 		return []Result{invalidBindingDomainResult(def, issue)}
 	}
@@ -379,7 +415,7 @@ func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Op
 		stepValues := make([]Value, 0, len(def.Steps))
 		hasInvalid := false
 		for _, step := range def.Steps {
-			r := evalExpression(step.Require, bindings, provider)
+			r := evalExpressionWithBudget(step.Require, bindings, provider, budget)
 			hasInvalid = hasInvalid || r.Status == StatusInputInvalid
 			result.Steps = append(result.Steps, newStepResult(step.ID, false, r))
 			stepValues = append(stepValues, r.Value)
@@ -387,7 +423,7 @@ func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Op
 		}
 		excludeValues := make([]Value, 0, len(def.Exclude))
 		for i, expr := range def.Exclude {
-			r := evalExpression(expr, bindings, provider)
+			r := evalExpressionWithBudget(expr, bindings, provider, budget)
 			hasInvalid = hasInvalid || r.Status == StatusInputInvalid
 			// ':' is outside the authored step-ID grammar, so generated exclusion
 			// rows cannot collide with a user-authored step such as exclude-001.
@@ -481,7 +517,7 @@ func incompleteSearchResult(def Definition, issue bindingIssue, truncated bool) 
 	}
 }
 
-func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any, truncated bool, issue bindingIssue) {
+func enumerate(def Definition, binder Binder, opt Options, budget *evaluationBudget) (out []map[string]any, truncated bool, issue bindingIssue) {
 	limit := def.MaxBindings
 	if limit < 1 {
 		limit = defaultMaxBindings
@@ -554,6 +590,7 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 		return nil, truncated, blockingIssue
 	}
 	valueNodes := make(map[string][]int, len(names))
+	valueBytes := make(map[string][]int, len(names))
 	for _, name := range names {
 		domain := domains[name]
 		var valuesTruncated bool
@@ -561,24 +598,34 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 		truncated = truncated || valuesTruncated
 		domains[name] = domain
 		counts := make([]int, len(domain.Values))
+		byteCounts := make([]int, len(domain.Values))
 		for i, value := range domain.Values {
 			counts[i] = bindingValueNodeCount(value)
+			byteCounts[i] = bindingValueByteCount(value)
 		}
 		valueNodes[name] = counts
+		valueBytes[name] = byteCounts
 	}
 	productTruncated := false
 	copyBudgetTruncated := false
-	copiedNodes := 0
 	if len(names) == 0 {
-		out = []map[string]any{{}}
+		if budget.bindingNodes >= maxBindingCopyNodes || budget.bindingBytes+2 > maxBindingCopyBytes {
+			productTruncated, copyBudgetTruncated = true, true
+		} else {
+			budget.bindingNodes++
+			budget.bindingBytes += 2
+			out = []map[string]any{{}}
+		}
 	} else {
 		indices := make([]int, len(names))
 		for {
 			rowNodes := 1 // account for the row map itself
+			rowBytes := 2 // braces
 			for i, name := range names {
 				rowNodes += valueNodes[name][indices[i]]
+				rowBytes += jsonStringUpperBound(name) + 2 + valueBytes[name][indices[i]]
 			}
-			if rowNodes > maxBindingCopyNodes-copiedNodes {
+			if rowNodes > maxBindingCopyNodes-budget.bindingNodes || rowBytes > maxBindingCopyBytes-budget.bindingBytes {
 				productTruncated = true
 				copyBudgetTruncated = true
 				break
@@ -588,7 +635,8 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 				row[name] = cloneBindingValue(domains[name].Values[indices[i]])
 			}
 			out = append(out, row)
-			copiedNodes += rowNodes
+			budget.bindingNodes += rowNodes
+			budget.bindingBytes += rowBytes
 
 			cursor := len(indices) - 1
 			for cursor >= 0 {
@@ -612,13 +660,20 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 	if incompleteIssue.Incomplete {
 		return out, truncated, incompleteIssue
 	}
+	if truncatedIssue.Truncated {
+		return out, truncated, truncatedIssue
+	}
 	if copyBudgetTruncated {
 		return out, truncated, bindingIssue{Name: "_search", Reason: "binding_copy_budget_reached", Truncated: true}
 	}
-	return out, truncated, truncatedIssue
+	return out, truncated, bindingIssue{}
 }
 
 func evalExpression(expr map[string]any, bindings map[string]any, provider Provider) expressionResult {
+	return evalExpressionWithBudget(expr, bindings, provider, &evaluationBudget{})
+}
+
+func evalExpressionWithBudget(expr map[string]any, bindings map[string]any, provider Provider, budget *evaluationBudget) expressionResult {
 	operators := 0
 	for _, name := range []string{"fact", "all", "any"} {
 		if _, present := expr[name]; present {
@@ -643,7 +698,9 @@ func evalExpression(expr map[string]any, bindings map[string]any, provider Provi
 		for _, key := range sortedKeys(expr) {
 			if key != "fact" {
 				resolved, invalid, invalidOK, missing, missingOK := resolver.resolve(expr[key])
-				args[key] = resolved
+				// A provider must not be able to mutate a candidate binding or an
+				// authored argument through the map it receives.
+				args[key] = cloneBindingValue(resolved)
 				if invalidOK && !invalidFound {
 					firstInvalid, invalidFound = invalid, true
 				}
@@ -668,7 +725,7 @@ func evalExpression(expr map[string]any, bindings map[string]any, provider Provi
 			return unknownExpression(name, "fact_provider_unavailable")
 		}
 		r := provider.Evaluate(name, args)
-		r = normalizeFactResult(r)
+		r = normalizeFactResultWithBudget(r, budget)
 		out := expressionResult{FactResult: r}
 		if r.Value == Unknown {
 			out.Missing = []string{name}
@@ -687,7 +744,7 @@ func evalExpression(expr map[string]any, bindings map[string]any, provider Provi
 					children = append(children, invalidExpression())
 					continue
 				}
-				children = append(children, evalExpression(childExpr, bindings, provider))
+				children = append(children, evalExpressionWithBudget(childExpr, bindings, provider, budget))
 			}
 			return reduce(aggregate, children)
 		}
@@ -696,6 +753,10 @@ func evalExpression(expr map[string]any, bindings map[string]any, provider Provi
 }
 
 func normalizeFactResult(r FactResult) FactResult {
+	return normalizeFactResultWithBudget(r, &evaluationBudget{})
+}
+
+func normalizeFactResultWithBudget(r FactResult, budget *evaluationBudget) FactResult {
 	r.evidenceTotal = len(r.Evidence)
 	retained := r.evidenceTotal
 	if retained > maxEvidenceItems {
@@ -704,25 +765,56 @@ func normalizeFactResult(r FactResult) FactResult {
 	// Providers retain ownership of their result buffers. Always copy the
 	// retained evidence so later provider reuse or mutation cannot change an
 	// already returned evaluation result.
-	cloner := evidenceCloner{seen: map[evidenceContainer]struct{}{}}
+	cloner := evidenceCloner{seen: map[evidenceContainer]struct{}{}, budget: budget}
 	evidence := make([]any, 0, retained)
 	for _, value := range r.Evidence[:retained] {
+		beforeBytes := budget.evidenceBytes
 		cloned, ok := cloner.clone(value, 0)
 		if !ok {
+			budget.evidenceBytes = beforeBytes
 			break
 		}
 		evidence = append(evidence, cloned)
 	}
 	r.Evidence = evidence
 	details := make(map[string]any, len(r.Details)+2)
+	detailCloner := evidenceCloner{seen: map[evidenceContainer]struct{}{}, budget: budget}
+	detailInvalidReason := ""
 	for key, value := range r.Details {
-		if key == "evidenceTruncated" || key == "evidenceTotal" {
+		switch key {
+		case "evidenceTruncated", "evidenceTotal", "evidenceLimitReason", "evidenceError",
+			"detailsTruncated", "detailsLimitReason", "detailsError", "providerValue", "providerStatus":
 			continue
 		}
-		details[key] = value
+		beforeBytes := budget.evidenceBytes
+		if !detailCloner.reserveBytes(jsonStringUpperBound(key) + 2) {
+			budget.evidenceBytes = beforeBytes
+			details["detailsTruncated"] = true
+			details["detailsLimitReason"] = detailCloner.truncatedReason
+			break
+		}
+		cloned, ok := detailCloner.clone(value, 0)
+		if !ok {
+			budget.evidenceBytes = beforeBytes
+			if detailCloner.invalidReason != "" {
+				detailInvalidReason = detailCloner.invalidReason
+			} else {
+				details["detailsTruncated"] = true
+				details["detailsLimitReason"] = detailCloner.truncatedReason
+			}
+			break
+		}
+		details[key] = cloned
 	}
 	r.Details = details
-	if cloner.invalidReason != "" {
+	if detailInvalidReason != "" {
+		originalValue, originalStatus := uint8(r.Value), r.Status
+		r.Value, r.Status, r.Reason = Unknown, StatusInputInvalid, "provider_details_invalid"
+		r.Evidence = []any{}
+		r.Details = map[string]any{
+			"detailsError": detailInvalidReason, "providerValue": originalValue, "providerStatus": originalStatus,
+		}
+	} else if cloner.invalidReason != "" {
 		originalValue, originalStatus := uint8(r.Value), r.Status
 		r.Value, r.Status, r.Reason = Unknown, StatusInputInvalid, "provider_evidence_invalid"
 		r.Evidence = []any{}
@@ -775,6 +867,7 @@ type evidenceCloner struct {
 	seen            map[evidenceContainer]struct{}
 	invalidReason   string
 	truncatedReason string
+	budget          *evaluationBudget
 }
 
 func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
@@ -798,6 +891,14 @@ func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
 		if !c.claimContainer(reflect.ValueOf(value)) {
 			return nil, false
 		}
+		if !c.reserveBytes(2) {
+			return nil, false
+		}
+		for key := range value {
+			if !c.reserveBytes(jsonStringUpperBound(key) + 2) {
+				return nil, false
+			}
+		}
 		cloned := make(map[string]any, len(value))
 		for _, key := range sortedKeys(value) {
 			child, ok := c.clone(value[key], depth+1)
@@ -817,6 +918,9 @@ func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
 		if !c.claimContainer(reflect.ValueOf(value)) {
 			return nil, false
 		}
+		if !c.reserveBytes(2 + len(value)) {
+			return nil, false
+		}
 		cloned := make([]any, len(value))
 		for i := range value {
 			child, ok := c.clone(value[i], depth+1)
@@ -826,13 +930,24 @@ func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
 			cloned[i] = child
 		}
 		return cloned, true
-	case nil, bool, string,
+	case nil, bool,
 		int, int8, int16, int32, int64,
 		uint, uint8, uint16, uint32, uint64:
+		if !c.reserveBytes(32) {
+			return nil, false
+		}
+		return value, true
+	case string:
+		if !c.reserveBytes(jsonStringUpperBound(value)) {
+			return nil, false
+		}
 		return value, true
 	case float32:
 		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
 			c.invalidReason = "non_json_evidence_value"
+			return nil, false
+		}
+		if !c.reserveBytes(32) {
 			return nil, false
 		}
 		return value, true
@@ -841,10 +956,16 @@ func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
 			c.invalidReason = "non_json_evidence_value"
 			return nil, false
 		}
+		if !c.reserveBytes(32) {
+			return nil, false
+		}
 		return value, true
 	case json.Number:
 		if _, err := json.Marshal(value); err != nil {
 			c.invalidReason = "non_json_evidence_value"
+			return nil, false
+		}
+		if !c.reserveBytes(len(value)) {
 			return nil, false
 		}
 		return value, true
@@ -852,6 +973,18 @@ func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
 		c.invalidReason = "unsupported_evidence_value"
 		return nil, false
 	}
+}
+
+func (c *evidenceCloner) reserveBytes(amount int) bool {
+	if c.budget == nil {
+		c.budget = &evaluationBudget{}
+	}
+	if amount < 0 || amount > maxEvidenceBytes-c.budget.evidenceBytes {
+		c.truncatedReason = "evidence_byte_limit"
+		return false
+	}
+	c.budget.evidenceBytes += amount
+	return true
 }
 
 func (c *evidenceCloner) claimContainer(value reflect.Value) bool {
@@ -1148,7 +1281,11 @@ func sortedValues(values []any, limit int) ([]any, bool) {
 
 func bindingValueValid(value any) bool {
 	valueNodes, domainNodes := 0, 0
-	return inspectBindingValue(value, 0, &valueNodes, &domainNodes)
+	if !inspectBindingValue(value, 0, &valueNodes, &domainNodes) {
+		return false
+	}
+	_, ok := jsonValueUpperBound(value, maxBindingDomainBytes)
+	return ok
 }
 
 // bindingValueNodeCount is called only after bounded validation succeeds.
@@ -1169,15 +1306,87 @@ func bindingValueNodeCount(value any) int {
 	return nodes
 }
 
+func bindingValueByteCount(value any) int {
+	count, _ := jsonValueUpperBound(value, maxBindingDomainBytes)
+	return count
+}
+
 func bindingValuesValid(values []any) bool {
 	domainNodes := 0
+	domainBytes := 0
 	for _, value := range values {
 		valueNodes := 0
 		if !inspectBindingValue(value, 0, &valueNodes, &domainNodes) {
 			return false
 		}
+		valueBytes, ok := jsonValueUpperBound(value, maxBindingDomainBytes-domainBytes)
+		if !ok {
+			return false
+		}
+		domainBytes += valueBytes
 	}
 	return true
+}
+
+func jsonStringUpperBound(value string) int {
+	maxInt := int(^uint(0) >> 1)
+	if len(value) > (maxInt-2)/6 {
+		return maxInt
+	}
+	return 2 + 6*len(value)
+}
+
+// jsonValueUpperBound returns a conservative upper bound for encoded JSON size
+// without allocating an encoded copy. Callers validate shape and depth first.
+func jsonValueUpperBound(value any, limit int) (int, bool) {
+	used := 0
+	var walk func(any) bool
+	reserve := func(amount int) bool {
+		if amount < 0 || amount > limit-used {
+			return false
+		}
+		used += amount
+		return true
+	}
+	walk = func(value any) bool {
+		switch value := value.(type) {
+		case nil, bool,
+			int, int8, int16, int32, int64,
+			uint, uint8, uint16, uint32, uint64,
+			float32, float64:
+			return reserve(32)
+		case string:
+			return reserve(jsonStringUpperBound(value))
+		case json.Number:
+			return reserve(len(value))
+		case map[string]any:
+			if !reserve(2) {
+				return false
+			}
+			for key, child := range value {
+				if !reserve(jsonStringUpperBound(key)+2) || !walk(child) {
+					return false
+				}
+			}
+			return true
+		case []any:
+			if !reserve(2 + len(value)) {
+				return false
+			}
+			for _, child := range value {
+				if !walk(child) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	if !walk(value) {
+		return 0, false
+	}
+	return used, true
 }
 
 // inspectBindingValue bounds every traversal that sort-key construction and
