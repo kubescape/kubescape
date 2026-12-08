@@ -1394,6 +1394,7 @@ func registerTools(ksServer *KubescapeMcpserver) {
 	createWebhookCoverageTools(ksServer)
 	createMutatingAdmissionPolicyTools(ksServer)
 	createVulnerabilityExposureTools(ksServer)
+	createWhatToFixFirstTool(ksServer)
 	createServiceExposureTools(ksServer)
 	createPSSPredictorTools(ksServer)
 	createRBACEscalationTools(ksServer)
