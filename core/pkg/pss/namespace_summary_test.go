@@ -126,6 +126,32 @@ func TestFetchNamespaceEnforceLevels(t *testing.T) {
 	}, levels)
 }
 
+func TestFetchNamespaceEnforceLevelsWithWarnings(t *testing.T) {
+	const label = "pod-security.kubernetes.io/enforce"
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{namespaceTarget.GVR: "NamespaceList"},
+		namespaceObject("baseline", map[string]any{label: "baseline"}),
+		namespaceObject("invalid-case", map[string]any{label: "Baseline"}),
+		namespaceObject("invalid-empty", map[string]any{label: ""}),
+		namespaceObject("invalid-typo", map[string]any{label: "restrcited"}),
+	)
+
+	levels, warnings, err := FetchNamespaceEnforceLevelsWithWarnings(context.Background(), client)
+
+	require.NoError(t, err)
+	assert.Equal(t, map[string]Level{
+		"baseline":      Baseline,
+		"invalid-case":  Restricted,
+		"invalid-empty": Restricted,
+		"invalid-typo":  Restricted,
+	}, levels)
+	require.Len(t, warnings, 3)
+	assert.Contains(t, warnings[0], `namespace "invalid-case"`)
+	assert.Contains(t, warnings[1], `namespace "invalid-empty"`)
+	assert.Contains(t, warnings[2], `namespace "invalid-typo"`)
+}
+
 func TestFetchNamespaceEnforceLevelsListError(t *testing.T) {
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
 		runtime.NewScheme(),
