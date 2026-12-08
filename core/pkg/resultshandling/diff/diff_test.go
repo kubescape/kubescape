@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -726,4 +727,163 @@ func TestCompute_RejectsEncryptedReports(t *testing.T) {
 			assert.Contains(t, err.Error(), "decrypt first with 'kubescape decrypt'")
 		})
 	}
+}
+
+// An RBAC subject's resource ID joins the IDs of its related objects, so a
+// local manifest's path hashes, which include the document index, are part of
+// it. These IDs come from scanning a ClusterRole and a ClusterRoleBinding to
+// User alice, then the same file with a ConfigMap prepended.
+const (
+	subjectBaseID = "path=3296587688/api=rbac.authorization.k8s.io/v1//ClusterRole/everything/path=3313365307/api=rbac.authorization.k8s.io/v1//ClusterRoleBinding/everything-to-alice/rbac.authorization.k8s.io//User/alice"
+	subjectHeadID = "path=3313365307/api=rbac.authorization.k8s.io/v1//ClusterRole/everything/path=3330142926/api=rbac.authorization.k8s.io/v1//ClusterRoleBinding/everything-to-alice/rbac.authorization.k8s.io//User/alice"
+)
+
+func subjectObject(binding string) *relatedObjectsRef {
+	return &relatedObjectsRef{
+		Ref: objectRef{APIVersion: "rbac.authorization.k8s.io", Kind: "User", Name: "alice"},
+		RelatedObjects: []objectRef{
+			{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRoleBinding", Name: binding},
+			{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRole", Name: "everything"},
+		},
+	}
+}
+
+func subjectScan(resources ...resourceEntry) scanReport {
+	var results []resultEntry
+	for _, resource := range resources {
+		control := makeControl("C-0035", "Administrative Roles", "failed")
+		control.Rules = []ruleEntry{{Name: "rule-list-all-cluster-admins-v1", Status: "failed", Paths: []evidencePath{
+			{ResourceID: resource.ResourceID, ReviewPath: "relatedObjects[1].rules[0].verbs[0]"},
+			{ResourceID: resource.ResourceID, ReviewPath: "relatedObjects[0].subjects[0]"},
+		}}}
+		results = append(results, makeResult(resource.ResourceID, control))
+	}
+	report := makeReport(results...)
+	report.Resources = resources
+	return report
+}
+
+func TestCompute_SubjectManifestDocumentShift(t *testing.T) {
+	source := &resourceSourceInfo{RelativePath: "manifests/rbac.yaml"}
+	for _, granularity := range []Granularity{GranularityEvidence, GranularityControl} {
+		t.Run(string(granularity), func(t *testing.T) {
+			base := writeTempReport(t, subjectScan(resourceEntry{ResourceID: subjectBaseID, Source: source, Object: subjectObject("everything-to-alice")}))
+			head := writeTempReport(t, subjectScan(resourceEntry{ResourceID: subjectHeadID, Source: source, Object: subjectObject("everything-to-alice")}))
+			changes, err := ComputeWithOptions(base, head, Options{Granularity: granularity})
+			require.NoError(t, err)
+			assert.Empty(t, changes.New, "new")
+			assert.Empty(t, changes.Resolved, "resolved")
+			assert.Empty(t, changes.Incomparable, "incomparable")
+			require.NotEmpty(t, changes.Unchanged, "unchanged")
+			for _, change := range changes.Unchanged {
+				assert.Equal(t, subjectHeadID, change.ResourceID)
+				assert.Equal(t, "manifests/rbac.yaml", change.SourcePath)
+			}
+		})
+	}
+}
+
+func TestCompute_SubjectManifestDocumentShiftNeedsTheSameObjects(t *testing.T) {
+	source := &resourceSourceInfo{RelativePath: "manifests/rbac.yaml"}
+	other := strings.Replace(subjectHeadID, "everything-to-alice", "everything-to-alice-2", 1)
+	for _, tc := range []struct {
+		name string
+		base []resourceEntry
+		head []resourceEntry
+	}{
+		{"another binding", []resourceEntry{{ResourceID: subjectBaseID, Source: source, Object: subjectObject("everything-to-alice")}},
+			[]resourceEntry{{ResourceID: other, Source: source, Object: subjectObject("everything-to-alice-2")}}},
+		{"another file", []resourceEntry{{ResourceID: subjectBaseID, Source: source, Object: subjectObject("everything-to-alice")}},
+			[]resourceEntry{{ResourceID: subjectHeadID, Source: &resourceSourceInfo{RelativePath: "manifests/other.yaml"}, Object: subjectObject("everything-to-alice")}}},
+		{"no object", []resourceEntry{{ResourceID: subjectBaseID, Source: source}},
+			[]resourceEntry{{ResourceID: subjectHeadID, Source: source}}},
+		{"two copies in head", []resourceEntry{{ResourceID: subjectBaseID, Source: source, Object: subjectObject("everything-to-alice")}},
+			[]resourceEntry{
+				{ResourceID: subjectHeadID, Source: source, Object: subjectObject("everything-to-alice")},
+				{ResourceID: strings.Replace(subjectHeadID, "3330142926", "3346920545", 1), Source: source, Object: subjectObject("everything-to-alice")},
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changes, err := ComputeWithOptions(writeTempReport(t, subjectScan(tc.base...)), writeTempReport(t, subjectScan(tc.head...)), Options{Granularity: GranularityControl})
+			require.NoError(t, err)
+			assert.Empty(t, changes.Unchanged, "unchanged")
+			assert.NotEmpty(t, changes.New, "new")
+			assert.NotEmpty(t, changes.Resolved, "resolved")
+		})
+	}
+}
+
+func TestLoadReport_UnreadableObjectDoesNotFail(t *testing.T) {
+	report := `{"results":[],"summaryDetails":{"controls":{}},"resources":[` +
+		`{"resourceID":"a","object":{"relatedObjects":"not a list"}},` +
+		`{"resourceID":"b","object":{"kind":"Pod","metadata":{"name":7}}},` +
+		`{"resourceID":"c","object":[1,2]}]}`
+	path := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(path, []byte(report), 0o600))
+	loaded, err := loadReport(path)
+	require.NoError(t, err)
+	require.Len(t, loaded.Resources, 3)
+	for _, resource := range loaded.Resources {
+		require.NotNil(t, resource.Object)
+		assert.Empty(t, resource.Object.RelatedObjects)
+	}
+}
+
+func TestCompute_ManifestDocumentShiftOfResourcesWithOneLocalID(t *testing.T) {
+	source := &resourceSourceInfo{RelativePath: "manifests/app.yaml"}
+	widget := []objectRef{{APIVersion: "v1", Kind: "ConfigMap", Name: "settings"}}
+	for _, tc := range []struct {
+		name           string
+		baseID, headID string
+		object         *relatedObjectsRef
+	}{
+		{
+			// A custom resource with its own top-level relatedObjects field and
+			// its name in metadata, as the report writes it.
+			name:   "custom resource with relatedObjects",
+			baseID: "path=1/api=example.com/v1/default/Widget/w", headID: "path=2/api=example.com/v1/default/Widget/w",
+			object: &relatedObjectsRef{Ref: objectRef{APIVersion: "example.com/v1", Kind: "Widget"}, RelatedObjects: widget},
+		},
+		{
+			name:   "custom resource with relatedObjects and a top-level name",
+			baseID: "path=1/api=example.com/v1/default/Widget/w", headID: "path=2/api=example.com/v1/default/Widget/w",
+			object: &relatedObjectsRef{Ref: objectRef{APIVersion: "example.com/v1", Kind: "Widget", Name: "w"}, RelatedObjects: widget},
+		},
+		{
+			// A binding whose role is not in the scan: one local ID, already
+			// matched by the identity after its hash.
+			name:   "subject with one related object",
+			baseID: "path=1/api=rbac.authorization.k8s.io/v1//ClusterRoleBinding/b/rbac.authorization.k8s.io//User/alice",
+			headID: "path=2/api=rbac.authorization.k8s.io/v1//ClusterRoleBinding/b/rbac.authorization.k8s.io//User/alice",
+			object: &relatedObjectsRef{
+				Ref:            objectRef{APIVersion: "rbac.authorization.k8s.io", Kind: "User", Name: "alice"},
+				RelatedObjects: []objectRef{{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRoleBinding", Name: "b"}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := writeTempReport(t, subjectScan(resourceEntry{ResourceID: tc.baseID, Source: source, Object: tc.object}))
+			head := writeTempReport(t, subjectScan(resourceEntry{ResourceID: tc.headID, Source: source, Object: tc.object}))
+			changes, err := ComputeWithOptions(base, head, Options{Granularity: GranularityControl})
+			require.NoError(t, err)
+			assert.Empty(t, changes.New, "new")
+			assert.Empty(t, changes.Resolved, "resolved")
+			require.Len(t, changes.Unchanged, 1)
+			assert.Equal(t, tc.headID, changes.Unchanged[0].ResourceID)
+		})
+	}
+}
+
+func TestLoadReport_CustomResourceRelatedObjectsLeaveNameEmpty(t *testing.T) {
+	report := `{"results":[],"summaryDetails":{"controls":{}},"resources":[` +
+		`{"resourceID":"path=1/api=example.com/v1/default/Widget/w","object":{"apiVersion":"example.com/v1","kind":"Widget",` +
+		`"metadata":{"name":"w","namespace":"default"},"relatedObjects":[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"settings"}}]}}]}`
+	path := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(path, []byte(report), 0o600))
+	loaded, err := loadReport(path)
+	require.NoError(t, err)
+	require.Len(t, loaded.Resources, 1)
+	identity, ok := localManifestIdentity(loaded.Resources[0])
+	require.True(t, ok)
+	assert.Equal(t, "example.com/v1/default/Widget/w", identity)
 }

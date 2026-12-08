@@ -46,10 +46,94 @@ type scanReport struct {
 type resourceEntry struct {
 	ResourceID string              `json:"resourceID"`
 	Source     *resourceSourceInfo `json:"source,omitempty"`
+	Object     *relatedObjectsRef  `json:"object,omitempty"`
 }
 
 type resourceSourceInfo struct {
 	RelativePath string `json:"relativePath,omitempty"`
+}
+
+// relatedObjectsRef keeps what identifies a subject (an RBAC user, group or
+// service account) and the objects related to it: its resource ID joins their
+// IDs, so a local manifest's path hashes end up inside it. Other objects are
+// left empty.
+type relatedObjectsRef struct {
+	Ref            objectRef
+	RelatedObjects []objectRef
+}
+
+type objectRef struct {
+	APIVersion, Namespace, Kind, Name string
+}
+
+func (r objectRef) String() string {
+	return r.APIVersion + "/" + r.Namespace + "/" + r.Kind + "/" + r.Name
+}
+
+// MarshalJSON writes the fields in the report's own shape, so a written
+// report reads back the same.
+func (r relatedObjectsRef) MarshalJSON() ([]byte, error) {
+	type metadata struct {
+		Name      string `json:"name,omitempty"`
+		Namespace string `json:"namespace,omitempty"`
+	}
+	type related struct {
+		APIVersion string   `json:"apiVersion,omitempty"`
+		Kind       string   `json:"kind,omitempty"`
+		Metadata   metadata `json:"metadata"`
+	}
+	out := struct {
+		APIVersion     string    `json:"apiVersion,omitempty"`
+		Kind           string    `json:"kind,omitempty"`
+		Name           string    `json:"name,omitempty"`
+		Namespace      string    `json:"namespace,omitempty"`
+		RelatedObjects []related `json:"relatedObjects,omitempty"`
+	}{APIVersion: r.Ref.APIVersion, Kind: r.Ref.Kind, Name: r.Ref.Name, Namespace: r.Ref.Namespace}
+	for _, object := range r.RelatedObjects {
+		out.RelatedObjects = append(out.RelatedObjects, related{
+			APIVersion: object.APIVersion, Kind: object.Kind,
+			Metadata: metadata{Name: object.Name, Namespace: object.Namespace},
+		})
+	}
+	return json.Marshal(out)
+}
+
+// UnmarshalJSON reads only these fields and never fails: an object it can't
+// read is treated like one without related objects.
+func (r *relatedObjectsRef) UnmarshalJSON(data []byte) error {
+	type metadata struct {
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+	}
+	type object struct {
+		APIVersion string   `json:"apiVersion"`
+		APIGroup   string   `json:"apiGroup"`
+		Kind       string   `json:"kind"`
+		Name       string   `json:"name"`
+		Namespace  string   `json:"namespace"`
+		Metadata   metadata `json:"metadata"`
+	}
+	var raw struct {
+		object
+		RelatedObjects []object `json:"relatedObjects"`
+	}
+	*r = relatedObjectsRef{}
+	if err := json.Unmarshal(data, &raw); err != nil || len(raw.RelatedObjects) == 0 {
+		return nil
+	}
+	// The subject's fields are top-level, as in opa-utils' RegoResponseVectorObject.
+	apiVersion := raw.APIVersion
+	if apiVersion == "" {
+		apiVersion = raw.APIGroup
+	}
+	r.Ref = objectRef{APIVersion: apiVersion, Namespace: raw.Namespace, Kind: raw.Kind, Name: raw.Name}
+	for _, related := range raw.RelatedObjects {
+		r.RelatedObjects = append(r.RelatedObjects, objectRef{
+			APIVersion: related.APIVersion, Namespace: related.Metadata.Namespace,
+			Kind: related.Kind, Name: related.Metadata.Name,
+		})
+	}
+	return nil
 }
 
 type resultEntry struct {
