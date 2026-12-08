@@ -8,6 +8,24 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling"
 )
 
+func canonicalControlIDToken(id string) (string, bool) {
+	if len(id) < 3 || id[0] != 'c' || id[1] != '-' {
+		return "", false
+	}
+	n := id[2:]
+	for i := 0; i < len(n); i++ {
+		c := n[i]
+		if c < '0' || c > '9' {
+			return "", false
+		}
+	}
+	n = strings.TrimLeft(n, "0")
+	if n == "" {
+		n = "0"
+	}
+	return "c-" + n, true
+}
+
 var errAllControlsExcluded = errors.New("--exclude-controls left no controls to scan")
 
 type controlExclusionResult struct {
@@ -103,6 +121,19 @@ func matchIdentifier(identifier string, wanted map[string]struct{}) (string, boo
 	if token == "" {
 		return "", false
 	}
-	_, ok := wanted[token]
-	return token, ok
+	if _, ok := wanted[token]; ok {
+		return token, true
+	}
+	c, okc := canonicalControlIDToken(token)
+	if okc {
+		if _, ok := wanted[c]; ok {
+			return c, true
+		}
+		for w := range wanted {
+			if wc, ok := canonicalControlIDToken(w); ok && wc == c {
+				return w, true
+			}
+		}
+	}
+	return "", false
 }

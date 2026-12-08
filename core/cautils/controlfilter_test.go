@@ -93,14 +93,14 @@ func TestControlIdentifiers(t *testing.T) {
 				ControlID:  "C-0286",
 				Control_ID: "CIS-3.1.1",
 			},
-			expected: []string{"c-0286", "cis-3.1.1"},
+			expected: []string{"c-0286", "c-286", "cis-3.1.1"},
 		},
 		{
 			name: "only ControlID present",
 			control: &reporthandling.Control{
 				ControlID: "C-0012",
 			},
-			expected: []string{"c-0012"},
+			expected: []string{"c-0012", "c-12"},
 		},
 		{
 			name: "only Control_ID present",
@@ -115,7 +115,7 @@ func TestControlIdentifiers(t *testing.T) {
 				ControlID:  "C-0012",
 				Control_ID: "c-0012",
 			},
-			expected: []string{"c-0012"},
+			expected: []string{"c-0012", "c-12"},
 		},
 		{
 			name: "whitespace in IDs is trimmed and lowercased",
@@ -123,7 +123,7 @@ func TestControlIdentifiers(t *testing.T) {
 				ControlID:  "  C-0012  ",
 				Control_ID: " CIS-5.2.1 ",
 			},
-			expected: []string{"c-0012", "cis-5.2.1"},
+			expected: []string{"c-0012", "c-12", "cis-5.2.1"},
 		},
 		{
 			name:     "empty control",
@@ -416,5 +416,36 @@ func TestEffectiveControlIDs(t *testing.T) {
 	t.Run("all excluded returns nil", func(t *testing.T) {
 		ids := EffectiveControlIDs(frameworks, "C-0001,C-0002,C-0003,C-0004", "")
 		assert.Nil(t, ids)
+	})
+}
+func TestFilterFrameworkControls_PaddedControlIDAliases(t *testing.T) {
+	frameworks := []reporthandling.Framework{{
+		PortalBase: armotypes.PortalBase{Name: "nsa"},
+		Controls: []reporthandling.Control{
+			{ControlID: "C-0013", PortalBase: armotypes.PortalBase{Name: "Non-root containers"}},
+			{ControlID: "C-0211", PortalBase: armotypes.PortalBase{Name: "Apply Security Context"}},
+		},
+	}}
+
+	t.Run("include accepts unpadded alias", func(t *testing.T) {
+		filtered, err := FilterFrameworkControls(frameworks, nil, []string{"C-13"})
+		require.NoError(t, err)
+		require.Len(t, filtered[0].Controls, 1)
+		assert.Equal(t, "C-0013", filtered[0].Controls[0].ControlID)
+	})
+
+	t.Run("skip accepts unpadded alias", func(t *testing.T) {
+		filtered, err := FilterFrameworkControls(frameworks, []string{"C-13"}, nil)
+		require.NoError(t, err)
+		require.Len(t, filtered[0].Controls, 1)
+		assert.Equal(t, "C-0211", filtered[0].Controls[0].ControlID)
+	})
+
+	t.Run("include accepts padded alias for unpadded control", func(t *testing.T) {
+		fw := []reporthandling.Framework{{Controls: []reporthandling.Control{{ControlID: "C-13"}}}}
+		filtered, err := FilterFrameworkControls(fw, nil, []string{"C-0013"})
+		require.NoError(t, err)
+		require.Len(t, filtered[0].Controls, 1)
+		assert.Equal(t, "C-13", filtered[0].Controls[0].ControlID)
 	})
 }

@@ -10,6 +10,35 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling"
 )
 
+func canonicalControlIDToken(id string) (string, bool) {
+	if len(id) < 3 || id[0] != 'c' || id[1] != '-' {
+		return "", false
+	}
+	n := id[2:]
+	for i := 0; i < len(n); i++ {
+		c := n[i]
+		if c < '0' || c > '9' {
+			return "", false
+		}
+	}
+	n = strings.TrimLeft(n, "0")
+	if n == "" {
+		n = "0"
+	}
+	return "c-" + n, true
+}
+
+func addControlIDToken(set map[string]struct{}, id string) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if id == "" {
+		return
+	}
+	set[id] = struct{}{}
+	if c, ok := canonicalControlIDToken(id); ok {
+		set[c] = struct{}{}
+	}
+}
+
 // ErrIncludeControlsNoMatch is returned when --include-controls is set but
 // matches no known control.
 var ErrIncludeControlsNoMatch = errors.New("--include-controls matched no known control")
@@ -43,13 +72,16 @@ func ControlIdentifiers(control *reporthandling.Control) []string {
 	if control == nil {
 		return []string{}
 	}
-	identifiers := make([]string, 0, 2)
+	identifiers := make([]string, 0, 3)
 	for _, identifier := range [2]string{control.ControlID, control.Control_ID} {
 		token := strings.ToLower(strings.TrimSpace(identifier))
 		if token == "" || slices.Contains(identifiers, token) {
 			continue
 		}
 		identifiers = append(identifiers, token)
+		if c, ok := canonicalControlIDToken(token); ok && !slices.Contains(identifiers, c) {
+			identifiers = append(identifiers, c)
+		}
 	}
 	return identifiers
 }
@@ -98,19 +130,25 @@ func FilterFrameworkControls(frameworks []reporthandling.Framework, skip, includ
 	}
 
 	skipSet := make(map[string]struct{}, len(skip))
+	skipInputs := make([]string, 0, len(skip))
 	for _, id := range skip {
 		id = strings.ToLower(strings.TrimSpace(id))
-		if id != "" {
-			skipSet[id] = struct{}{}
+		if id == "" {
+			continue
 		}
+		skipInputs = append(skipInputs, id)
+		addControlIDToken(skipSet, id)
 	}
 
 	includeSet := make(map[string]struct{}, len(include))
+	includeInputs := make([]string, 0, len(include))
 	for _, id := range include {
 		id = strings.ToLower(strings.TrimSpace(id))
-		if id != "" {
-			includeSet[id] = struct{}{}
+		if id == "" {
+			continue
 		}
+		includeInputs = append(includeInputs, id)
+		addControlIDToken(includeSet, id)
 	}
 
 	knownIDs := make(map[string]struct{})
@@ -122,8 +160,13 @@ func FilterFrameworkControls(frameworks []reporthandling.Framework, skip, includ
 		}
 	}
 
-	for id := range skipSet {
+	for _, id := range skipInputs {
 		if _, ok := knownIDs[id]; !ok {
+			if c, okc := canonicalControlIDToken(id); okc {
+				if _, ok2 := knownIDs[c]; ok2 {
+					continue
+				}
+			}
 			logger.L().Warning("skip control not found in loaded policies", helpers.String("control", id))
 		}
 	}
@@ -131,11 +174,17 @@ func FilterFrameworkControls(frameworks []reporthandling.Framework, skip, includ
 	// controls but none of them exist, failing open with 0 controls and
 	// exit 0 breaks CI gates. Treat "no include matched" as a hard error,
 	// mirroring policyhandler.excludeControls' errAllControlsExcluded.
-	if len(includeSet) > 0 {
+	if len(includeInputs) > 0 {
 		matchedInclude := 0
-		for id := range includeSet {
+		for _, id := range includeInputs {
 			if _, ok := knownIDs[id]; ok {
 				matchedInclude++
+			} else if c, okc := canonicalControlIDToken(id); okc {
+				if _, ok2 := knownIDs[c]; ok2 {
+					matchedInclude++
+					continue
+				}
+				logger.L().Warning("include control not found in loaded policies", helpers.String("control", id))
 			} else {
 				logger.L().Warning("include control not found in loaded policies", helpers.String("control", id))
 			}
