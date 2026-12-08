@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"strings"
@@ -791,8 +792,25 @@ func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
 		return cloned, true
 	case nil, bool, string,
 		int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64,
-		float32, float64, json.Number:
+		uint, uint8, uint16, uint32, uint64:
+		return value, true
+	case float32:
+		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
+			c.invalidReason = "non_json_evidence_value"
+			return nil, false
+		}
+		return value, true
+	case float64:
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			c.invalidReason = "non_json_evidence_value"
+			return nil, false
+		}
+		return value, true
+	case json.Number:
+		if _, err := json.Marshal(value); err != nil {
+			c.invalidReason = "non_json_evidence_value"
+			return nil, false
+		}
 		return value, true
 	default:
 		c.invalidReason = "unsupported_evidence_value"
@@ -801,6 +819,12 @@ func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
 }
 
 func (c *evidenceCloner) claimContainer(value reflect.Value) bool {
+	// Empty slices carry no child identity to protect. Distinct zero-length
+	// slices may legally share runtime.zerobase, so tracking their data pointer
+	// would misclassify valid evidence as a shared container.
+	if value.Kind() == reflect.Slice && value.Len() == 0 {
+		return true
+	}
 	pointer := value.Pointer()
 	if pointer == 0 {
 		return true

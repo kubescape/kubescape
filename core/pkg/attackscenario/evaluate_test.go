@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 )
@@ -780,6 +781,34 @@ func TestNormalizeFactResultRejectsSharedProviderEvidence(t *testing.T) {
 	}})
 	if got.Value != Unknown || got.Status != StatusInputInvalid || got.Details["evidenceError"] != "cyclic_or_shared_evidence" {
 		t.Fatalf("shared evidence result = %#v", got)
+	}
+}
+
+func TestNormalizeFactResultAcceptsIndependentEmptySlices(t *testing.T) {
+	first := make([]any, 0)
+	second := make([]any, 0)
+	got := normalizeFactResult(FactResult{Value: True, Evidence: []any{first, second}})
+	if got.Value != True || got.Status != StatusEvaluated || len(got.Evidence) != 2 {
+		t.Fatalf("independent empty slices = %#v, want valid retained evidence", got)
+	}
+}
+
+func TestNormalizeFactResultRejectsNonJSONNumbersAndStillMarshals(t *testing.T) {
+	for name, value := range map[string]any{
+		"nan":            math.NaN(),
+		"positive-inf":   math.Inf(1),
+		"negative-inf32": float32(math.Inf(-1)),
+		"invalid-number": json.Number("not-a-number"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := normalizeFactResult(FactResult{Value: True, Evidence: []any{value}})
+			if got.Value != Unknown || got.Status != StatusInputInvalid || got.Reason != "provider_evidence_invalid" || got.Details["evidenceError"] != "non_json_evidence_value" {
+				t.Fatalf("non-JSON evidence result = %#v", got)
+			}
+			if _, err := json.Marshal(got); err != nil {
+				t.Fatalf("normalized result does not marshal: %v", err)
+			}
+		})
 	}
 }
 
