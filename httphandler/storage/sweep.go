@@ -181,6 +181,10 @@ func newCollectedKinds(collection Collection) (collectedKinds, bool) {
 
 func (c collectedKinds) covers(labels map[string]string) bool {
 	if labels[helpersv1.RbacResourceMetadataKey] == "true" {
+		// Core discovery failure can omit service accounts from the listed resources.
+		if _, failed := c.groups[""]; failed {
+			return false
+		}
 		for _, gvr := range rbacGVRs {
 			key := groupResource(gvr)
 			if _, listed := c.listed[key]; listed && !c.listedInFull(key) {
