@@ -25,6 +25,7 @@ import (
 	"github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
@@ -1316,6 +1317,84 @@ func TestStorePostureReportResults_KeepsClusterRoleBindingSubjectsApart(t *testi
 		namespaces = append(namespaces, item.Labels[helpersv1.RelatedNamespaceMetadataKey])
 	}
 	assert.ElementsMatch(t, []string{"ci-a", "ci-b"}, namespaces)
+}
+
+const legacyTeamRBACRecordName = "serviceaccount-app-role-app-secrets-reader-rolebinding-app-secrets-reader"
+
+// createLegacyTeamRBACRecord stores a summary and a scan under the name an
+// older scanner gave the team-a and team-b findings.
+func createLegacyTeamRBACRecord(t *testing.T, store *APIServerStore, labels map[string]string, reportTime time.Time) (*v1beta1.WorkloadConfigurationScanSummary, *v1beta1.WorkloadConfigurationScan) {
+	t.Helper()
+	ctx := context.Background()
+	meta := metav1.ObjectMeta{
+		Name:        legacyTeamRBACRecordName,
+		Namespace:   "kubescape",
+		Labels:      labels,
+		Annotations: map[string]string{reportCreatedAtAnnotation: reportTime.Format(time.RFC3339Nano)},
+	}
+	summary, err := store.StorageClient.WorkloadConfigurationScanSummaries("kubescape").Create(ctx, &v1beta1.WorkloadConfigurationScanSummary{ObjectMeta: meta}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	scan, err := store.StorageClient.WorkloadConfigurationScans("kubescape").Create(ctx, &v1beta1.WorkloadConfigurationScan{ObjectMeta: meta}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	return summary, scan
+}
+
+func assertLegacyTeamRBACRecordKept(t *testing.T, store *APIServerStore, summary *v1beta1.WorkloadConfigurationScanSummary, scan *v1beta1.WorkloadConfigurationScan) {
+	t.Helper()
+	ctx := context.Background()
+	gotSummary, err := store.StorageClient.WorkloadConfigurationScanSummaries("kubescape").Get(ctx, legacyTeamRBACRecordName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, summary, gotSummary)
+	gotScan, err := store.StorageClient.WorkloadConfigurationScans("kubescape").Get(ctx, legacyTeamRBACRecordName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, scan, gotScan)
+}
+
+func TestStorePostureReportResults_RemovesLegacySharedRBACRecord(t *testing.T) {
+	ctx := context.Background()
+	store := newRBACStore()
+	createLegacyTeamRBACRecord(t, store, map[string]string{helpersv1.RbacResourceMetadataKey: "true"}, rbacReportTime.Add(-time.Hour))
+
+	require.NoError(t, store.StorePostureReportResults(ctx, teamRBACReport(rbacReportTime)))
+
+	_, err := store.StorageClient.WorkloadConfigurationScanSummaries("kubescape").Get(ctx, legacyTeamRBACRecordName, metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "legacy summary still exists: %v", err)
+	_, err = store.StorageClient.WorkloadConfigurationScans("kubescape").Get(ctx, legacyTeamRBACRecordName, metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "legacy scan still exists: %v", err)
+
+	summaries, err := store.StorageClient.WorkloadConfigurationScanSummaries("kubescape").List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Len(t, summaries.Items, 2)
+	scans, err := store.StorageClient.WorkloadConfigurationScans("kubescape").List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Len(t, scans.Items, 2)
+}
+
+func TestStorePostureReportResults_KeepsLegacyNamedRecordWrittenByANewerReport(t *testing.T) {
+	store := newRBACStore()
+	summary, scan := createLegacyTeamRBACRecord(t, store, map[string]string{helpersv1.RbacResourceMetadataKey: "true"}, rbacReportTime.Add(time.Hour))
+
+	require.NoError(t, store.StorePostureReportResults(context.Background(), teamRBACReport(rbacReportTime)))
+
+	assertLegacyTeamRBACRecordKept(t, store, summary, scan)
+}
+
+func TestStorePostureReportResults_KeepsLegacyNamedRecordWithoutRBACLabel(t *testing.T) {
+	store := newRBACStore()
+	summary, scan := createLegacyTeamRBACRecord(t, store, nil, rbacReportTime.Add(-time.Hour))
+
+	require.NoError(t, store.StorePostureReportResults(context.Background(), teamRBACReport(rbacReportTime)))
+
+	assertLegacyTeamRBACRecordKept(t, store, summary, scan)
+}
+
+func TestStorePostureReportResults_KeepsLegacyRBACRecordWithoutReportTime(t *testing.T) {
+	store := newRBACStore()
+	summary, scan := createLegacyTeamRBACRecord(t, store, map[string]string{helpersv1.RbacResourceMetadataKey: "true"}, rbacReportTime.Add(-time.Hour))
+
+	require.NoError(t, store.StorePostureReportResults(context.Background(), teamRBACReport(time.Time{})))
+
+	assertLegacyTeamRBACRecordKept(t, store, summary, scan)
 }
 
 func TestMergeWorkloadConfigurationScanSpec(t *testing.T) {
