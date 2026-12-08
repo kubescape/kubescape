@@ -167,8 +167,10 @@ func TestScanFiltersDropSubjectsBuiltOnlyFromContext(t *testing.T) {
 			t.Run(tt.name+" "+path, func(t *testing.T) {
 				ctx := context.Background()
 				handler := newHandlerWithReactor(t, rbacContextAPIServer(t, tt.labelBinding))
+				// No InputPatterns: a cluster scan, as production pairs the live
+				// collector with, so the session's cluster metadata exists before
+				// streaming starts.
 				scanInfo := &cautils.ScanInfo{
-					InputPatterns: []string{"/not-a-cluster-scan"},
 					IncludeKinds:  tt.includeKinds,
 					LabelSelector: tt.labelSelector,
 				}
