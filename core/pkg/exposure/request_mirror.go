@@ -94,10 +94,11 @@ func (idx *Index) mirrorParentForwardState(mirror backendRef, route *gatewayRout
 		return referenceDenied
 	}
 	service := idx.services[parentRef]
-	if service != nil && len(service.Spec.Ports) > 0 && !gatewayBackendPortMatches(*parent, service) {
+	portState := gatewayBackendPortMatchState(*parent, service)
+	if portState == backendPortDenied {
 		return referenceDenied
 	}
-	if authorization == referenceUndetermined || service == nil || len(service.Spec.Ports) == 0 {
+	if authorization == referenceUndetermined || portState == backendPortUndetermined {
 		return referenceUndetermined
 	}
 	return referencePermitted

@@ -241,11 +241,15 @@ func isMissingAPIErr(err error) bool {
 func buildExposurePathSummaries(paths []exposure.ExposurePath) []map[string]any {
 	out := make([]map[string]any, 0, len(paths))
 	for _, p := range paths {
-		out = append(out, map[string]any{
+		summary := map[string]any{
 			"kind":   p.Kind.String(),
 			"source": p.Source,
 			"host":   p.Host,
-		})
+		}
+		if p.Possible {
+			summary["possible"] = true
+		}
+		out = append(out, summary)
 	}
 	return out
 }

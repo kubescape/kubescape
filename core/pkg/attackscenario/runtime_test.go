@@ -618,6 +618,15 @@ func TestServiceAccountDomainRequiresInventory(t *testing.T) {
 		t.Fatalf("empty collected inventory domain = %+v", domain)
 	}
 
+	session.InfoMap = map[string]apis.StatusInfo{
+		"/v1/serviceaccounts": {InnerStatus: apis.StatusSkipped, InnerInfo: "forbidden"},
+	}
+	runtime = NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
+	if domain := runtime.Domain("rbac.serviceAccounts", 10); domain.Complete || domain.Reason != "collection_failed:serviceaccounts" {
+		t.Fatalf("failed ServiceAccount LIST domain = %+v, want incomplete collection", domain)
+	}
+	session.InfoMap = nil
+
 	first := testResource(map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "a"}})
 	second := testResource(map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "b"}})
 	session = testSession(first, second)
@@ -958,6 +967,73 @@ func TestRuntimeUsesCompletelyCollectedReferenceGrants(t *testing.T) {
 	markListed(session, referenceGrantRequirement)
 	if got := newFullRuntime(session).Evaluate("exposure.service", args); got.Value != True {
 		t.Fatalf("complete authorized ReferenceGrant listing = %+v, want TRUE", got)
+	}
+}
+
+func TestMalformedReferenceGrantKeepsIndependentExposure(t *testing.T) {
+	loadBalancer := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]any{"namespace": "prod", "name": "public"},
+		"spec":     map[string]any{"type": "LoadBalancer"},
+	})
+	target := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]any{"namespace": "prod", "name": "app"},
+		"spec":     map[string]any{"type": "ClusterIP", "clusterIP": "10.96.0.10", "ports": []any{map[string]any{"port": int64(80)}}},
+	})
+	route := testResource(map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+		"metadata": map[string]any{"namespace": "edge", "name": "web"},
+		"spec": map[string]any{
+			"parentRefs": []any{map[string]any{"name": "public"}},
+			"rules": []any{map[string]any{"backendRefs": []any{map[string]any{
+				"name": "app", "namespace": "prod", "port": int64(80),
+			}}}},
+		},
+	})
+	gateway := testResource(map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+		"metadata": map[string]any{"namespace": "edge", "name": "public"},
+		"spec": map[string]any{
+			"listeners": []any{map[string]any{"name": "http", "protocol": "HTTP", "port": int64(80)}},
+		},
+	})
+	malformedGrant := testResource(map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "ReferenceGrant",
+		"metadata": map[string]any{"namespace": "prod", "name": "malformed"},
+		"spec":     map[string]any{},
+	})
+	edgeNamespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "edge"}})
+	prodNamespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "prod"}})
+	session := testSession(loadBalancer, target, route, gateway, malformedGrant, edgeNamespace, prodNamespace)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement, httpRouteRequirement, grpcRouteRequirement, referenceGrantRequirement)
+	runtime := newFullRuntime(session)
+	got := runtime.Evaluate("exposure.service", map[string]any{"service": resourceValue(loadBalancer)})
+	if got.Value != True {
+		t.Fatalf("independent LoadBalancer exposure = %+v, want TRUE", got)
+	}
+	got = runtime.Evaluate("exposure.service", map[string]any{"service": resourceValue(target)})
+	if got.Value != Unknown {
+		t.Fatalf("cross-namespace route with malformed ReferenceGrant = %+v, want UNKNOWN", got)
+	}
+	if len(runtime.inputs.Warnings) == 0 || !strings.Contains(runtime.inputs.Warnings[0], "exposure/referencegrant") {
+		t.Fatalf("ReferenceGrant decode warnings = %v, want surfaced warning", runtime.inputs.Warnings)
+	}
+}
+
+func TestSchemaPathContinuesThroughArrayItems(t *testing.T) {
+	properties := map[string]any{
+		"spec": map[string]any{"properties": map[string]any{
+			"endpoints": map[string]any{"type": "array", "items": map[string]any{
+				"type": "object", "properties": map[string]any{"url": map[string]any{"type": "string"}},
+			}},
+		}},
+	}
+	if !schemaPath(properties, []string{"spec", "endpoints", "url"}) {
+		t.Fatal("schemaPath did not continue through array items")
+	}
+	if schemaPath(properties, []string{"spec", "endpoints", "missing"}) {
+		t.Fatal("schemaPath accepted a missing array-item field")
 	}
 }
 

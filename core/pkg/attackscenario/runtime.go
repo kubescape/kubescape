@@ -115,7 +115,6 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 		if complete, _ := r.collectionComplete(referenceGrantRequirement); complete {
 			grantOption, grantErrs := exposure.ReferenceGrantsOption(r.resources)
 			if len(grantErrs) > 0 {
-				r.inputs.ExposureIndex = nil
 				for _, err := range grantErrs {
 					r.inputs.Warnings = append(r.inputs.Warnings, "exposure/referencegrant: "+err.Error())
 				}
@@ -229,6 +228,11 @@ func (r *KubescapeRuntime) collectionComplete(requirement gvrRequirement) (bool,
 	}
 	if r.session.AllResources == nil {
 		return false, "resource_inventory_unavailable"
+	}
+	for gvr, status := range r.session.InfoMap {
+		if status.InnerStatus == apis.StatusSkipped && matchesGVR(gvr, requirement) {
+			return false, "collection_failed:" + requirement.resource
+		}
 	}
 	for _, failed := range r.session.ScanCoverage.FailedGVRPulls {
 		if matchesGVR(failed.GVR, requirement) {
@@ -1013,8 +1017,20 @@ func schemaPath(properties map[string]any, parts []string) bool {
 	if len(parts) == 1 {
 		return true
 	}
-	children, ok := next["properties"].(map[string]any)
-	return ok && schemaPath(children, parts[1:])
+	return schemaNodePath(next, parts[1:])
+}
+
+func schemaNodePath(node map[string]any, parts []string) bool {
+	if len(parts) == 0 {
+		return true
+	}
+	if properties, ok := node["properties"].(map[string]any); ok && schemaPath(properties, parts) {
+		return true
+	}
+	if items, ok := node["items"].(map[string]any); ok {
+		return schemaNodePath(items, parts)
+	}
+	return false
 }
 
 func (r *KubescapeRuntime) evaluateExposure(args map[string]any) FactResult {

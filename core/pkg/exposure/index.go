@@ -270,7 +270,8 @@ func (idx *Index) routeReferencesService(route *gatewayRoute, ref ServiceRef, sv
 			if parentState == referenceDenied {
 				continue
 			}
-			if !gatewayBackendPortMatches(backend, svc) {
+			portState := gatewayBackendPortMatchState(backend, svc)
+			if portState == backendPortDenied {
 				continue
 			}
 			ns := route.Namespace
@@ -282,7 +283,7 @@ func (idx *Index) routeReferencesService(route *gatewayRoute, ref ServiceRef, sv
 			}
 			switch idx.authorizeServiceReference(route, ref) {
 			case referencePermitted:
-				if parentState == referencePermitted {
+				if parentState == referencePermitted && portState == backendPortMatched {
 					confirmed = true
 				} else {
 					possible = true

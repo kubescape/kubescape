@@ -184,9 +184,11 @@ func TestServiceExposure_HTTPRouteAttachedToGatewayExposesService(t *testing.T) 
 		Name:       "route",
 		ParentRefs: []parentRef{{Name: "gw"}},
 		Hostnames:  []string{"app.example.com"},
-		Rules:      []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app"}}}},
+		Rules:      []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app", Port: int32Ptr(80)}}}},
 	}
-	idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, nil, []gatewayRoute{route}, []gateway{gw}, nil)
+	service := svc("ns", "app", corev1.ServiceTypeClusterIP)
+	service.Spec.Ports = []corev1.ServicePort{{Port: 80}}
+	idx := NewIndex([]corev1.Service{service}, nil, []gatewayRoute{route}, []gateway{gw}, nil)
 	paths, _ := idx.ServiceExposure(ref("ns", "app"))
 	if len(paths) != 1 || paths[0].Possible || paths[0].Kind != ExposureHTTPRoute || paths[0].Source != "ns/route" || paths[0].Host != "app.example.com" {
 		t.Errorf("paths = %+v, want one ExposureHTTPRoute from ns/route with host app.example.com", paths)
@@ -637,6 +639,21 @@ func TestUnresolvedListenerProtocolProducesOnlyPossiblePath(t *testing.T) {
 	paths, unclear = build("HTTP").ServiceExposure(ref("ns", "app"))
 	if unclear || len(paths) != 1 || paths[0].Possible {
 		t.Fatalf("HTTP protocol paths = %+v unclear=%v, want one confirmed path", paths, unclear)
+	}
+}
+
+func TestMissingServicePortsProduceOnlyPossibleGatewayPath(t *testing.T) {
+	service := svc("ns", "app", corev1.ServiceTypeClusterIP)
+	route := gatewayRoute{
+		Kind: "HTTPRoute", Namespace: "ns", Name: "route",
+		ParentRefs: []parentRef{{Name: "gw"}},
+		Rules:      []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app", Port: int32Ptr(80)}}}},
+	}
+	gw := gateway{Namespace: "ns", Name: "gw", Listeners: []listener{{Name: "http", Protocol: "HTTP", Port: 80}}}
+	idx := NewIndex([]corev1.Service{service}, nil, []gatewayRoute{route}, []gateway{gw}, nil)
+	paths, unclear := idx.ServiceExposure(ref("ns", "app"))
+	if unclear || len(paths) != 1 || !paths[0].Possible {
+		t.Fatalf("missing Service ports = paths:%+v unclear:%v, want one possible path", paths, unclear)
 	}
 }
 
