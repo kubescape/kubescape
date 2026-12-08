@@ -619,6 +619,14 @@ func TestServiceAccountDomainRequiresInventory(t *testing.T) {
 	}
 
 	session.InfoMap = map[string]apis.StatusInfo{
+		"/v1/default/Pod/serviceaccounts": {InnerStatus: apis.StatusSkipped, InnerInfo: "evaluation error"},
+	}
+	runtime = NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
+	if domain := runtime.Domain("rbac.serviceAccounts", 10); !domain.Complete || len(domain.Values) != 0 {
+		t.Fatalf("per-resource skip domain = %+v, want complete empty collection", domain)
+	}
+
+	session.InfoMap = map[string]apis.StatusInfo{
 		"/v1/serviceaccounts": {InnerStatus: apis.StatusSkipped, InnerInfo: "forbidden"},
 	}
 	runtime = NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})

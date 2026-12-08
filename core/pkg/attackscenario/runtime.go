@@ -230,7 +230,7 @@ func (r *KubescapeRuntime) collectionComplete(requirement gvrRequirement) (bool,
 		return false, "resource_inventory_unavailable"
 	}
 	for gvr, status := range r.session.InfoMap {
-		if status.InnerStatus == apis.StatusSkipped && matchesGVR(gvr, requirement) {
+		if status.InnerStatus == apis.StatusSkipped && isGVRKey(gvr) && matchesGVR(gvr, requirement) {
 			return false, "collection_failed:" + requirement.resource
 		}
 	}
@@ -295,6 +295,16 @@ func matchesGVR(gvr string, requirement gvrRequirement) bool {
 		return strings.HasPrefix(gvr, "/")
 	}
 	return strings.HasPrefix(gvr, requirement.group+"/")
+}
+
+func isGVRKey(value string) bool {
+	value = strings.TrimSpace(value)
+	if strings.HasPrefix(value, "/") {
+		parts := strings.Split(strings.TrimPrefix(value, "/"), "/")
+		return len(parts) == 2 && parts[0] != "" && parts[1] != ""
+	}
+	parts := strings.Split(value, "/")
+	return len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != ""
 }
 
 // Domain implements Binder using only the scan session's collected objects.
