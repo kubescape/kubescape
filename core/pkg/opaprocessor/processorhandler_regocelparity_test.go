@@ -18,6 +18,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/kubescape/opa-utils/resources"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
@@ -109,6 +110,8 @@ type regoCELControl struct {
 	// unknown cloud, so without this its fixtures pass on both engines without
 	// exercising the check.
 	cloudProviders map[string]string
+	// expectedPasses lists resource IDs that must pass on both engines, by test directory name.
+	expectedPasses map[string][]string
 }
 
 // regoCELParityControls covers the controls that ship as both a Rego rule set
@@ -184,6 +187,10 @@ var regoCELParityControls = []regoCELControl{
 			"deployment_eks_failed": "eks",
 			"pod_eks_failed":        "eks",
 			"pod_eks_passed":        "eks",
+		},
+		expectedPasses: map[string][]string{
+			"pod_eks_passed":                    {"/v1//Pod/test-pd"},
+			"deployment_no_cloud_provider_pass": {"apps/v1//Deployment/my-deployment", "batch/v1//CronJob/hello"},
 		},
 	},
 	{controlID: "C-0026", rules: []string{"rule-deny-cronjobs"}},
@@ -515,11 +522,13 @@ func TestRegoCELParity(t *testing.T) {
 			evaluated := 0
 			var disagreements []string
 			unusedProviders := maps.Clone(control.cloudProviders)
+			unusedExpectedPasses := maps.Clone(control.expectedPasses)
 
 			for _, testCase := range cases {
 				caseDir := filepath.Base(testCase.name)
 				testCase.cloudProvider = control.cloudProviders[caseDir]
 				delete(unusedProviders, caseDir)
+				delete(unusedExpectedPasses, caseDir)
 
 				t.Run(testCase.name, func(t *testing.T) {
 					rego := regoVerdicts(t, control, rules, testCase, settings)
@@ -534,6 +543,12 @@ func TestRegoCELParity(t *testing.T) {
 						require.True(t, anyFailed(cel), "%s: the CEL policy reports no failure with cloud provider %q", testCase.name, testCase.cloudProvider)
 					}
 
+					for _, resourceID := range control.expectedPasses[caseDir] {
+						want := parityVerdict(apis.StatusPassed)
+						assert.Equal(t, want, verdictOr(rego, resourceID), "Rego verdict for %s", resourceID)
+						assert.Equal(t, want, verdictOr(cel, resourceID), "CEL verdict for %s", resourceID)
+					}
+
 					diff := compareVerdicts(rego, cel)
 					disagreements = append(disagreements, prefixEach(testCase.name, diff)...)
 					if control.divergence == "" && len(diff) > 0 {
@@ -543,6 +558,7 @@ func TestRegoCELParity(t *testing.T) {
 			}
 
 			require.Empty(t, unusedProviders, "%s sets a cloud provider for cases that do not exist", control.controlID)
+			require.Empty(t, unusedExpectedPasses, "%s expects passing verdicts for cases that do not exist", control.controlID)
 
 			if control.divergence != "" {
 				require.NotEmpty(t, control.expect,

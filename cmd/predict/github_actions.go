@@ -8,7 +8,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 )
 
 const (
@@ -44,7 +46,7 @@ func writeGitHubActions(w io.Writer, result pss.NamespaceResult) error {
 		title := fmt.Sprintf("PSS %s: %s", result.TargetLevel.String(), item.violation.Check)
 		props := buildGitHubActionsProps(item.workload.Source, title)
 		msg := buildGitHubActionsMessage(result, item.workload, item.violation)
-		ew.printf("::error %s::%s\n", props, escapeWorkflowData(msg))
+		ew.printf("::error %s::%s\n", props, printer.EscapeWorkflowData(msg))
 	}
 
 	if len(annotations) > githubActionsMaxAnnotations {
@@ -64,20 +66,22 @@ func writeGitHubActions(w io.Writer, result pss.NamespaceResult) error {
 
 func buildGitHubActionsProps(src *pss.Source, title string) string {
 	var parts []string
-	if src != nil && src.File != "" {
+	if src != nil && src.File != "" && printer.StripWorkflowControls(src.File) == src.File {
 		file := filepath.ToSlash(repoRelativePath(src.File))
 		if file == "" {
 			file = src.File
 		}
-		parts = append(parts, "file="+escapeWorkflowProperty(file))
-		if src.Line > 0 {
-			parts = append(parts, fmt.Sprintf("line=%d", src.Line))
-		}
-		if src.Column > 0 {
-			parts = append(parts, fmt.Sprintf("col=%d", src.Column))
+		if printer.StripWorkflowControls(file) == file {
+			parts = append(parts, "file="+printer.EscapeWorkflowProperty(file))
+			if src.Line > 0 {
+				parts = append(parts, fmt.Sprintf("line=%d", src.Line))
+			}
+			if src.Column > 0 {
+				parts = append(parts, fmt.Sprintf("col=%d", src.Column))
+			}
 		}
 	}
-	parts = append(parts, "title="+escapeWorkflowProperty(title))
+	parts = append(parts, "title="+printer.EscapeWorkflowProperty(title))
 	return strings.Join(parts, ",")
 }
 
@@ -89,28 +93,13 @@ func buildGitHubActionsMessage(result pss.NamespaceResult, r pss.WorkloadResult,
 	return fmt.Sprintf("%s: %s", identity, v.Description)
 }
 
-func escapeWorkflowData(s string) string {
-	return strings.NewReplacer(
-		"%", "%25",
-		"\r", "%0D",
-		"\n", "%0A",
-	).Replace(s)
-}
-
-func escapeWorkflowProperty(s string) string {
-	return strings.NewReplacer(
-		"%", "%25",
-		"\r", "%0D",
-		"\n", "%0A",
-		":", "%3A",
-		",", "%2C",
-	).Replace(s)
-}
-
 func appendPredictStepSummary(result pss.NamespaceResult) error {
 	summaryPath := strings.TrimSpace(os.Getenv(githubActionsStepSummaryEnvVar))
 	if summaryPath == "" {
 		return nil
+	}
+	if err := cautils.RejectSymlinkInPath(summaryPath); err != nil {
+		return fmt.Errorf("refusing to write step summary to %q: %w", summaryPath, err)
 	}
 	var existingSize int64
 	if info, err := os.Lstat(summaryPath); err == nil { // #nosec G304,G703 -- GITHUB_STEP_SUMMARY is runner-provided

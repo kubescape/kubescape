@@ -26,6 +26,7 @@ import (
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
@@ -1489,40 +1490,14 @@ var (
 )
 
 // resolveColorLevel determines the ANSI color level to use for fix output.
-// It prioritizes NO_COLOR and FORCE_COLOR per standard specifications,
-// falling back to dual-stream (stdout + stderr) TTY detection.
+// NO_COLOR and FORCE_COLOR decide first (see termcolor.EnvLevel); otherwise
+// it falls back to dual-stream (stdout + stderr) TTY detection.
 func resolveColorLevel() gchalk.ColorLevel {
-	// 1. NO_COLOR standard (https://no-color.org/):
-	// Non-empty NO_COLOR suppresses all color. An empty NO_COLOR="" must be treated as unset.
-	if val, set := os.LookupEnv("NO_COLOR"); set && val != "" {
-		return gchalk.LevelNone
+	if level, ok := termcolor.EnvLevel(); ok {
+		return level
 	}
 
-	// 2. FORCE_COLOR:
-	// Values of "0" or "false" disable color.
-	// Nonzero integer values (e.g. "1", "2", "3", "-1") or "true" force color.
-	if val, set := os.LookupEnv("FORCE_COLOR"); set && val != "" {
-		if strings.EqualFold(val, "true") {
-			return gchalk.LevelBasic
-		}
-		if strings.EqualFold(val, "false") {
-			return gchalk.LevelNone
-		}
-		if n, err := strconv.Atoi(val); err == nil || errors.Is(err, strconv.ErrRange) {
-			if n == 0 {
-				return gchalk.LevelNone
-			}
-			if n >= 3 {
-				return gchalk.LevelAnsi16m
-			} else if n == 2 {
-				return gchalk.LevelAnsi256
-			}
-			return gchalk.LevelBasic
-		}
-		return gchalk.LevelNone
-	}
-
-	// 3. Terminal detection: color is enabled only if both stdout and stderr are attached to a terminal.
+	// Terminal detection: color is enabled only if both stdout and stderr are attached to a terminal.
 	if (isTerminal(os.Stdout.Fd()) || isCygwinTerminal(os.Stdout.Fd())) &&
 		(isTerminal(os.Stderr.Fd()) || isCygwinTerminal(os.Stderr.Fd())) {
 		return gchalk.LevelBasic
