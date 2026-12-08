@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -421,15 +420,15 @@ func (a *GHCRAdaptor) getJSONWithHeaders(ctx context.Context, sess ghcrSession, 
 
 	reqURL := baseURL + path
 	var lastErr error
+	retryAfterSlept := false
 	for attempt := 0; attempt <= a.config.MaxRetries; attempt++ {
-		if attempt > 0 {
-			backoff := a.config.RetryBackoff * time.Duration(1<<(attempt-1))
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(backoff):
+		if attempt > 0 && !retryAfterSlept {
+			backoff := quayExponentialBackoff(a.config.RetryBackoff, attempt-1)
+			if err := sleepWithContext(ctx, backoff); err != nil {
+				return nil, err
 			}
 		}
+		retryAfterSlept = false
 
 		reqCtx, cancel := context.WithTimeout(ctx, a.config.Timeout)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
@@ -456,19 +455,12 @@ func (a *GHCRAdaptor) getJSONWithHeaders(ctx context.Context, sess ghcrSession, 
 
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("ghcr api %s returned status %d", path, resp.StatusCode)
-			if retryAfter := resp.Header.Get("Retry-After"); attempt < a.config.MaxRetries && retryAfter != "" {
-				var wait time.Duration
-				if secs, convErr := strconv.Atoi(retryAfter); convErr == nil && secs > 0 {
-					wait = time.Duration(secs) * time.Second
-				} else if retryAt, timeErr := http.ParseTime(retryAfter); timeErr == nil {
-					wait = time.Until(retryAt)
-				}
-				if wait > 0 {
-					select {
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					case <-time.After(wait):
+			if attempt < a.config.MaxRetries {
+				if wait := parseRetryAfter(resp.Header.Get("Retry-After"), 0); wait > 0 {
+					if err := sleepWithContext(ctx, wait); err != nil {
+						return nil, err
 					}
+					retryAfterSlept = true
 				}
 			}
 			continue
@@ -482,6 +474,21 @@ func (a *GHCRAdaptor) getJSONWithHeaders(ctx context.Context, sess ghcrSession, 
 		return resp.Header, json.Unmarshal(body, out)
 	}
 	return nil, lastErr
+}
+
+// sleepWithContext waits for d or returns early if ctx is canceled.
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 type ghcrStatusError struct {

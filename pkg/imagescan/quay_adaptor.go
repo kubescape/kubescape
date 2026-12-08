@@ -508,12 +508,17 @@ func parseRetryAfter(header string, defaultBackoff time.Duration) time.Duration 
 	if header == "" {
 		return defaultBackoff
 	}
-	if seconds, err := strconv.Atoi(header); err == nil && seconds > 0 {
-		d := time.Duration(seconds) * time.Second
-		if d > maxQuayRetryAfter {
+	maxSeconds := int(maxQuayRetryAfter / time.Second)
+	if seconds, err := strconv.Atoi(header); err == nil {
+		if seconds <= 0 {
+			return defaultBackoff
+		}
+		if seconds > maxSeconds {
 			return maxQuayRetryAfter
 		}
-		return d
+		return time.Duration(seconds) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(strings.TrimSpace(header), "-") {
+		return maxQuayRetryAfter
 	}
 	if t, err := http.ParseTime(header); err == nil {
 		if d := time.Until(t); d > 0 {
