@@ -503,6 +503,26 @@ func TestReportBindingsAreDetachedFromInputAndOtherRows(t *testing.T) {
 	}
 }
 
+func TestCloneBindingValuePreservesNestedNilContainers(t *testing.T) {
+	input := map[string]any{
+		"optionalObject": map[string]any(nil),
+		"optionalList":   []any(nil),
+	}
+	cloned := cloneBindingValue(input).(map[string]any)
+	object, objectOK := cloned["optionalObject"].(map[string]any)
+	list, listOK := cloned["optionalList"].([]any)
+	if !objectOK || object != nil || !listOK || list != nil {
+		t.Fatalf("typed nil containers changed during clone: %#v", cloned)
+	}
+	encoded, err := json.Marshal(cloned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"optionalList":null,"optionalObject":null}` {
+		t.Fatalf("cloned JSON = %s, want null containers", encoded)
+	}
+}
+
 func selectedBindingCandidate(t *testing.T, report Report, binding string) Result {
 	t.Helper()
 	var selected []Result

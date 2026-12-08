@@ -847,12 +847,18 @@ func (c *evidenceCloner) claimContainer(value reflect.Value) bool {
 func cloneBindingValue(value any) any {
 	switch value := value.(type) {
 	case map[string]any:
+		if value == nil {
+			return map[string]any(nil)
+		}
 		cloned := make(map[string]any, len(value))
 		for key, child := range value {
 			cloned[key] = cloneBindingValue(child)
 		}
 		return cloned
 	case []any:
+		if value == nil {
+			return []any(nil)
+		}
 		cloned := make([]any, len(value))
 		for i, child := range value {
 			cloned[i] = cloneBindingValue(child)
