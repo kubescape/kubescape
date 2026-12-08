@@ -747,6 +747,12 @@ func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
 	}
 	switch value := value.(type) {
 	case map[string]any:
+		// Reject a container that cannot fit in the remaining traversal budget
+		// before allocating its copy or collecting and sorting its keys.
+		if len(value) > maxEvidenceNodes-c.nodes {
+			c.truncatedReason = "evidence_node_limit"
+			return nil, false
+		}
 		if !c.claimContainer(reflect.ValueOf(value)) {
 			return nil, false
 		}
@@ -760,6 +766,12 @@ func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
 		}
 		return cloned, true
 	case []any:
+		// make([]any, len(value)) is itself proportional to untrusted input, so
+		// apply the same remaining-node check before allocating the destination.
+		if len(value) > maxEvidenceNodes-c.nodes {
+			c.truncatedReason = "evidence_node_limit"
+			return nil, false
+		}
 		if !c.claimContainer(reflect.ValueOf(value)) {
 			return nil, false
 		}

@@ -809,6 +809,26 @@ func TestNormalizeFactResultBoundsEvidenceNodes(t *testing.T) {
 	}
 }
 
+func TestEvidenceClonerRejectsWideContainersBeforeTraversal(t *testing.T) {
+	wideMap := make(map[string]any, maxEvidenceNodes)
+	for i := 0; i < maxEvidenceNodes; i++ {
+		wideMap[fmt.Sprintf("key-%04d", i)] = i
+	}
+	wideSlice := make([]any, maxEvidenceNodes)
+
+	for name, value := range map[string]any{"map": wideMap, "slice": wideSlice} {
+		t.Run(name, func(t *testing.T) {
+			cloner := evidenceCloner{seen: map[evidenceContainer]struct{}{}}
+			if _, ok := cloner.clone(value, 0); ok {
+				t.Fatal("wide evidence container accepted")
+			}
+			if cloner.nodes != 1 || cloner.truncatedReason != "evidence_node_limit" || len(cloner.seen) != 0 {
+				t.Fatalf("wide evidence traversal = nodes:%d reason:%q seen:%d", cloner.nodes, cloner.truncatedReason, len(cloner.seen))
+			}
+		})
+	}
+}
+
 func TestSummariesByScenarioGroupsDefinitionsWithTheSameName(t *testing.T) {
 	report := Report{Results: []Result{
 		{Scenario: "same", Verdict: True.String()},
