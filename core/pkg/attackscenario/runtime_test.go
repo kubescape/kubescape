@@ -638,6 +638,7 @@ func TestServiceAccountDomainRequiresInventory(t *testing.T) {
 }
 
 func TestServiceAccountDomainUsesCollectedIdentityWhenRBACDecodeDropsObject(t *testing.T) {
+	// #nosec G101 -- this deliberately invalid boolean is schema test data, not a credential.
 	serviceAccount := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "ServiceAccount",
 		"metadata":                     map[string]any{"namespace": "team", "name": "app"},
