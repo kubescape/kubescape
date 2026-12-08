@@ -2,10 +2,13 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/armosec/utils-k8s-go/wlid"
@@ -658,8 +661,25 @@ func GetWorkloadScanK8sResourceName(ctx context.Context, resource workloadinterf
 }
 
 // rbacRecordName names the posture record of a subject bound to a role.
+// Every RBAC record is stored in the Kubescape namespace, so when the subject,
+// role or binding is namespaced the name carries a digest of the namespaces:
+// without it, same-named objects in different namespaces share one record.
 func rbacRecordName(subject, role, roleBinding workloadinterface.IMetadata) (string, error) {
-	return names.RoleBindingResourceToSlug(subject, role, roleBinding)
+	legacyName, err := names.RoleBindingResourceToSlug(subject, role, roleBinding)
+	if err != nil {
+		return "", err
+	}
+	if subject.GetNamespace() == "" && role.GetNamespace() == "" && roleBinding.GetNamespace() == "" {
+		return legacyName, nil
+	}
+	identity := strings.Join([]string{
+		subject.GetKind(), subject.GetNamespace(), subject.GetName(),
+		role.GetKind(), role.GetNamespace(), role.GetName(),
+		roleBinding.GetKind(), roleBinding.GetNamespace(), roleBinding.GetName(),
+	}, "/")
+	digest := sha256.Sum256([]byte(identity))
+	hash := hex.EncodeToString(digest[:])
+	return names.StringToSlug(fmt.Sprintf("%s-%s-%s", legacyName, hash[:4], hash[len(hash)-4:]))
 }
 
 func calculateSeveritiesSummaryFromControls(controls map[string]v1beta1.ScannedControlSummary) v1beta1.WorkloadConfigurationScanSeveritiesSummary {
