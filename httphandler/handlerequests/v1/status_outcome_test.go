@@ -8,10 +8,17 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
+	utilsapisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
+	utilsmetav1 "github.com/kubescape/opa-utils/httpserver/meta/v1"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -214,4 +221,90 @@ func TestScanOutcomesAreBounded(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, scanOutcomeSucceeded, got.outcome)
 	assert.Len(t, s.outcomes, maxScanOutcomes)
+}
+
+// runWithCallback runs scan id through executeScan with ReturnResults and a
+// callback, and returns the response and the callback payload.
+func runWithCallback(t *testing.T, h *HTTPHandler, id string) (*utilsmetav1.Response, scanCallbackPayload) {
+	t.Helper()
+	url, received := callbackReceiver(t)
+	resp := make(chan *utilsmetav1.Response, 1)
+	h.state.setBusy(id, func() {})
+	h.executeScan(&scanRequestParams{
+		scanInfo:        &cautils.ScanInfo{},
+		scanQueryParams: &ScanQueryParams{ReturnResults: true},
+		scanID:          id,
+		ctx:             context.Background(),
+		resp:            resp,
+		callbackURL:     url,
+		isUserScan:      true,
+	})
+	var r *utilsmetav1.Response
+	select {
+	case r = <-resp:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no scan response within 5s")
+	}
+	select {
+	case p := <-received:
+		return r, p
+	case <-time.After(5 * time.Second):
+		t.Fatal("no callback within 5s")
+	}
+	return nil, scanCallbackPayload{}
+}
+
+// A cancellation accepted after the scan function returned nil, but before
+// the outcome was published, still makes the scan cancelled: DELETE /v1/scan
+// has already told the caller so. The status, the response, the callback and
+// the results file must all agree.
+func TestCancelAcceptedBeforeFinishIsRecordedAsCancelled(t *testing.T) {
+	t.Setenv(callbackAllowlistEnv, "127.0.0.1/32")
+	withTempOutputDirs(t)
+	h := &HTTPHandler{state: newServerState()}
+	id := uuid.NewString()
+	results := filepath.Join(OutputDir, id+printer.JsonOutputExt)
+	stubScan(t, func(context.Context, *cautils.ScanInfo, []cautils.PolicyIdentifier, string, bool) (*reporthandlingv2.PostureReport, error) {
+		require.NoError(t, os.WriteFile(results, []byte("{}"), 0o600))
+		// DELETE /v1/scan is accepted while the scan is finishing, and the
+		// scan still returns nil (e.g. a cancelled storage write that is only
+		// logged).
+		require.True(t, h.state.cancel(id))
+		return nil, nil
+	})
+
+	r, callback := runWithCallback(t, h, id)
+
+	body := statusBody(t, h, id)
+	assert.Equal(t, "cancelled", body["outcome"])
+	assert.Equal(t, fmt.Sprintf("scan '%s' was cancelled", id), body["error"])
+	assert.Equal(t, utilsapisv1.ErrorScanResponseType, r.Type)
+	assert.Equal(t, fmt.Sprintf("scan '%s' was cancelled", id), r.Response)
+	assert.Equal(t, callbackStatusFailed, callback.Status)
+	assert.Equal(t, "scan cancelled", callback.Error)
+	_, err := os.Stat(results)
+	assert.True(t, os.IsNotExist(err), "the results of a cancelled scan must be removed, stat err = %v", err)
+}
+
+// Without a cancellation, a scan that returns nil is succeeded everywhere, and
+// its results are kept.
+func TestUncancelledScanIsRecordedAsSucceeded(t *testing.T) {
+	t.Setenv(callbackAllowlistEnv, "127.0.0.1/32")
+	withTempOutputDirs(t)
+	h := &HTTPHandler{state: newServerState()}
+	id := uuid.NewString()
+	results := filepath.Join(OutputDir, id+printer.JsonOutputExt)
+	stubScan(t, func(context.Context, *cautils.ScanInfo, []cautils.PolicyIdentifier, string, bool) (*reporthandlingv2.PostureReport, error) {
+		require.NoError(t, os.WriteFile(results, []byte("{}"), 0o600))
+		return nil, nil
+	})
+
+	r, callback := runWithCallback(t, h, id)
+
+	body := statusBody(t, h, id)
+	assert.Equal(t, "succeeded", body["outcome"])
+	assert.NotContains(t, body, "error")
+	assert.Equal(t, utilsapisv1.ResultsV1ScanResponseType, r.Type)
+	assert.Equal(t, callbackStatusCompleted, callback.Status)
+	assert.FileExists(t, results)
 }

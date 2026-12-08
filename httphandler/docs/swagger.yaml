@@ -137,6 +137,30 @@ definitions:
         x-go-name: UseCachedArtifacts
     type: object
     x-go-package: github.com/kubescape/opa-utils/httpserver/meta/v1
+  StatusResponse:
+    allOf:
+    - $ref: '#/definitions/Response'
+    - properties:
+        outcome:
+          description: |-
+            Outcome of a scan that is no longer busy. Absent while the scan is busy, and when no scan ID was given and no user scan has run yet.
+            succeeded: the scan completed
+            failed: the scan failed; `error` has the reason
+            cancelled: the scan was cancelled; `error` says so
+            unknown: the server has no outcome for this ID, for example after a restart or once it is evicted (only the most recent scans keep their outcome)
+          enum:
+          - succeeded
+          - failed
+          - cancelled
+          - unknown
+          example: succeeded
+          type: string
+        error:
+          description: Redacted error message of a failed or cancelled scan
+          example: failed to download framework
+          type: string
+      type: object
+    description: The status of a scan. Same fields as a Scan Response, plus the outcome of a scan that is no longer busy.
   Response:
     description: A Scan Response object
     properties:
@@ -353,7 +377,7 @@ paths:
         x-go-name: ScanID
       responses:
         "200":
-          $ref: '#/responses/scanResponse'
+          $ref: '#/responses/statusResponse'
         "400":
           $ref: '#/responses/scanResponseBadRequest'
       summary: Returns a scan’s status
@@ -374,6 +398,10 @@ responses:
     description: A Scan Response object
     schema:
       $ref: '#/definitions/Response'
+  statusResponse:
+    description: The status of a scan
+    schema:
+      $ref: '#/definitions/StatusResponse'
   scanResponseBadRequest:
     description: A Scan Response that occurs after malformed requests
     schema:

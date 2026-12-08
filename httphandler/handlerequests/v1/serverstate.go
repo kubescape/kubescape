@@ -129,23 +129,37 @@ func (s *serverState) setNotBusyLocked(id string) {
 	}
 }
 
-// finish records the outcome of scan id and marks it not busy, under one lock,
-// so Status never sees a finished scan that is neither busy nor recorded.
-func (s *serverState) finish(id, outcome, errMsg string) {
+// finish publishes the outcome of scan id, releases its CancelFunc and marks
+// it not busy, all under one lock, so Status never sees a finished scan that
+// is neither busy nor recorded. If DELETE /v1/scan accepted a cancellation
+// before this point, the scan is recorded as cancelled whatever outcome the
+// caller computed: the caller has already been told it was cancelled. finish
+// returns the recorded outcome, which the caller must use for its response
+// and callback so all of them agree.
+func (s *serverState) finish(id, outcome, errMsg string) scanOutcome {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
+	if entry, ok := s.statusID[id]; ok {
+		if entry.cancelled && outcome != scanOutcomeCancelled {
+			outcome, errMsg = scanOutcomeCancelled, fmt.Sprintf("scan '%s' was cancelled", id)
+		}
+		// Release without marking: the scan has stopped running.
+		entry.cancel()
+	}
 	if s.outcomes == nil {
 		s.outcomes = make(map[string]scanOutcome)
 	}
 	if _, seen := s.outcomes[id]; !seen {
 		s.outcomeOrder = append(s.outcomeOrder, id)
 	}
-	s.outcomes[id] = scanOutcome{outcome: outcome, err: errMsg}
+	recorded := scanOutcome{outcome: outcome, err: errMsg}
+	s.outcomes[id] = recorded
 	for len(s.outcomeOrder) > maxScanOutcomes {
 		delete(s.outcomes, s.outcomeOrder[0])
 		s.outcomeOrder = s.outcomeOrder[1:]
 	}
 	s.setNotBusyLocked(id)
+	return recorded
 }
 
 // outcome returns the recorded outcome of a finished scan.
@@ -245,9 +259,8 @@ func (s *serverState) cancel(id string) bool {
 }
 
 // releaseCancel invokes the CancelFunc for id, if present, without regard to
-// whether it was already cancelled. executeScan calls this on every
-// completion path (success, failure, or cancellation) so a scan's cancel
-// func is always released once it stops running.
+// whether it was already cancelled. Scans that finish through executeScan or
+// runQueuedScan are released by finish instead.
 func (s *serverState) releaseCancel(id string) {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
