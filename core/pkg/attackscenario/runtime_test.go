@@ -534,7 +534,21 @@ func TestNetworkDomainsRequireCompletePodInventoryEvidence(t *testing.T) {
 	// the legacy collector filtered before AllResources. Non-empty is therefore
 	// not evidence that the inventory is complete.
 	standalone := testPod("standalone", "10.0.0.1")
-	session := testSession(namespace, standalone)
+	replicaSet := testResource(map[string]any{
+		"apiVersion": "apps/v1", "kind": "ReplicaSet",
+		"metadata": map[string]any{"namespace": "team", "name": "owned-pods"},
+		"spec": map[string]any{
+			"replicas": int64(2),
+			"selector": map[string]any{"matchLabels": map[string]any{"app": "owned"}},
+			"template": map[string]any{
+				"metadata": map[string]any{"labels": map[string]any{"app": "owned"}},
+				"spec":     map[string]any{"containers": []any{map[string]any{"name": "app", "image": "example.invalid/app"}}},
+			},
+		},
+	})
+	// The ReplicaSet is retained but its two owned Pods are intentionally absent,
+	// mirroring the legacy filtering boundary reported by the reviewer.
+	session := testSession(namespace, standalone, replicaSet)
 	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
 	runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
 	for _, source := range []string{"network.podPairs", "network.podDeclaredPortFlows"} {
