@@ -498,7 +498,9 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 			if !incompleteIssue.Incomplete {
 				incompleteIssue = current
 			}
-			if len(domain.Values) == 0 && !blockingIssue.Incomplete && !blockingIssue.Truncated {
+			// An incomplete empty domain is more actionable than a truncated one:
+			// increasing a limit cannot repair a collection failure.
+			if len(domain.Values) == 0 && !blockingIssue.Incomplete {
 				blockingIssue = current
 			}
 		}
@@ -524,9 +526,6 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 	if hasEmpty {
 		return nil, false, empty
 	}
-	if blockingIssue.Incomplete || blockingIssue.Truncated {
-		return nil, truncated, blockingIssue
-	}
 	for _, name := range names {
 		domain := domains[name]
 		if !bindingValuesValid(domain.Values) {
@@ -534,6 +533,12 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 				Name: name, Source: def.Bind[name].From, Reason: "binding_value_invalid", Invalid: true,
 			}
 		}
+	}
+	if blockingIssue.Incomplete || blockingIssue.Truncated {
+		return nil, truncated, blockingIssue
+	}
+	for _, name := range names {
+		domain := domains[name]
 		var valuesTruncated bool
 		domain.Values, valuesTruncated = sortedValues(domain.Values, limit)
 		truncated = truncated || valuesTruncated
@@ -547,7 +552,7 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 		for {
 			row := make(map[string]any, len(names))
 			for i, name := range names {
-				row[name] = domains[name].Values[indices[i]]
+				row[name] = cloneBindingValue(domains[name].Values[indices[i]])
 			}
 			out = append(out, row)
 
@@ -810,6 +815,28 @@ func (c *evidenceCloner) claimContainer(value reflect.Value) bool {
 	}
 	c.seen[key] = struct{}{}
 	return true
+}
+
+// cloneBindingValue detaches public report bindings from Binder- and
+// definition-owned snapshots. enumerate validates every value against the
+// bounded JSON-shaped contract before calling this helper.
+func cloneBindingValue(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		cloned := make(map[string]any, len(value))
+		for key, child := range value {
+			cloned[key] = cloneBindingValue(child)
+		}
+		return cloned
+	case []any:
+		cloned := make([]any, len(value))
+		for i, child := range value {
+			cloned[i] = cloneBindingValue(child)
+		}
+		return cloned
+	default:
+		return value
+	}
 }
 
 func unknownExpression(name, reason string) expressionResult {
