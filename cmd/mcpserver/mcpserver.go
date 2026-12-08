@@ -1023,7 +1023,11 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 			}
 			return mcp.NewToolResultStructured(emptyResp, string(resBytes)), nil
 		}
-		controlIDs := verifyControlIDs(items)
+		scanItems, toolErr := ksServer.resolveVerifyItems(ctx, items)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		controlIDs := verifyControlIDs(scanItems)
 		v, err := ksServer.doScanChan(ctx, verifyScanKey(path, controlIDs), func(scanCtx context.Context) (interface{}, error) {
 			return iacScanReportFn(ksServer, scanCtx, path, controlIDs)
 		})
@@ -1032,7 +1036,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 			msg := fmt.Sprintf("failed to rescan for verification: %v", err)
 			return mcpToolError(code, msg, nil), nil
 		}
-		resp, resBytes, err := verifyRemediationOutcome(v.(*iacScanOutcome), items)
+		resp, resBytes, err := verifyRemediationOutcomeForItems(v.(*iacScanOutcome), items, scanItems)
 		if err != nil {
 			return mcpToolError(ErrCodeScanFailed, err.Error(), nil), nil
 		}
