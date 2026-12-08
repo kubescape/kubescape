@@ -122,7 +122,7 @@ Local manifests are evaluated when their kind carries a pod spec: `Pod`, `PodTem
 
 ## Output Formats
 
-The CLI supports five output formats via the `-f, --format` flag:
+The CLI supports eight output formats via the `-f, --format` flag:
 
 | Format | Description | Primary Use Case |
 |--------|-------------|------------------|
@@ -131,6 +131,9 @@ The CLI supports five output formats via the `-f, --format` flag:
 | `json` | Structured JSON matching the MCP predictor schema | Automation, scripting, custom dashboards |
 | `sarif` | Standard Static Analysis Results Interchange Format | Repository-level GitHub Code Scanning alerts |
 | `junit` | JUnit XML test suites and cases | CI/CD pipeline gating (Jenkins, GitLab CI, CircleCI) |
+| `markdown` | GitHub-flavored Markdown report with a summary table and the failing workloads | Pull request comments, wikis and job summaries |
+| `github-actions` | `::error` workflow annotations for PSS violations (at most 10 per step, then a `::warning`), plus a Markdown summary appended to `GITHUB_STEP_SUMMARY` when it is set | Inline annotations in GitHub Actions |
+| `gitlab-codequality` | GitLab Code Quality JSON report. Local manifest files inside a repository only, not stdin or cluster scans | Merge request code quality widget in GitLab CI |
 
 ### Examples by Format
 
@@ -162,6 +165,21 @@ kubescape predict pss ./manifests/ -f sarif -o pss.sarif
 #### CI/CD Test Results (JUnit)
 ```bash
 kubescape predict pss ./manifests/ -f junit -o pss-results.xml
+```
+
+#### GitHub Actions Annotations
+```bash
+kubescape predict pss ./manifests/ -f github-actions
+```
+
+#### GitLab Code Quality
+```bash
+kubescape predict pss ./manifests/ -f gitlab-codequality -o gl-code-quality-report.json
+```
+
+#### Markdown Report
+```bash
+kubescape predict pss -n production -f markdown -o pss-report.md
 ```
 
 ---
@@ -221,5 +239,5 @@ Add PSS prediction to your CI pipeline to prevent non-compliant workloads from e
 |------------|--------------------------------|--------------------------------------|
 | **Interface** | Terminal / Shell / CI/CD scripts | AI Assistant prompt (Claude, ChatGPT) |
 | **Local Manifests** | Supported (`kubescape predict pss ./path`, or `-` for stdin) | Cluster only (reads via dynamic client) |
-| **Output Formats** | Pretty, Table, JSON, SARIF, JUnit | JSON text payload for AI reasoning |
+| **Output Formats** | Pretty, Table, JSON, SARIF, JUnit, Markdown, GitHub Actions, GitLab Code Quality | JSON text payload for AI reasoning |
 | **Automation** | Direct integration into GitOps & GitHub Actions | Conversational hardening planning & audit |
