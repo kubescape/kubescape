@@ -9,6 +9,73 @@ import (
 	"testing"
 )
 
+// fixtureProvider belongs to the loader/seed test layer rather than the Phase
+// 1 evaluator tests. Later stacked phases reuse its modes for golden fixtures.
+type fixtureProvider struct{ mode string }
+
+func (p fixtureProvider) Evaluate(name string, args map[string]any) FactResult {
+	require := func(keys ...string) bool {
+		for _, key := range keys {
+			if value, present := args[key]; !present || value == nil || value == "" {
+				return false
+			}
+		}
+		return true
+	}
+	invalid := func() FactResult {
+		return FactResult{Value: Unknown, Status: StatusInputInvalid, Reason: "fixture_arguments_invalid"}
+	}
+	switch name {
+	case "rbac.directlyAllows":
+		if !require("subject", "verb", "resource") {
+			return invalid()
+		}
+		verb, _ := args["verb"].(string)
+		if verb == "create" {
+			if !require("namespace") {
+				return invalid()
+			}
+		} else if (verb == "get" || verb == "watch") && args["scope"] != "cluster" {
+			return invalid()
+		}
+	case "crd.schemaField":
+		if !require("kind", "match") {
+			return invalid()
+		}
+	case "external.codeReview":
+		return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "fixture_code_review_unavailable"}
+	}
+	value, reason := True, "fixture_true"
+	if name == "rbac.directlyAllows" && args["verb"] == "get" && args["resource"] == "secrets" {
+		if subject, ok := args["subject"].(map[string]any); ok && subject["username"] == "actor" {
+			value, reason = False, "fixture_actor_cannot_read_secret"
+		}
+	}
+	switch p.mode {
+	case "secret-false":
+		if name == "rbac.directlyAllows" && args["verb"] == "create" {
+			value, reason = False, "fixture_create_denied"
+		}
+	case "token-false":
+		if name == "network.reaches" {
+			value, reason = False, "fixture_network_denied"
+		}
+	case "token-unknown":
+		if name == "identity.token" {
+			return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "fixture_token_unknown"}
+		}
+	case "posture-false":
+		if name == "exposure.service" {
+			value, reason = False, "fixture_service_internal"
+		}
+	case "posture-unknown":
+		if name == "posture.controlFailed" {
+			return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "fixture_control_skipped"}
+		}
+	}
+	return FactResult{Value: value, Status: StatusEvaluated, Reason: reason}
+}
+
 func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 	defs, err := Load()
 	if err != nil {
