@@ -246,6 +246,21 @@ func TestIncompleteEmptyDomainNamesTheBlockingSource(t *testing.T) {
 	}
 }
 
+func TestEmptyNamedIncompleteAndTruncatedDomainKeepsIncompleteReason(t *testing.T) {
+	def := Definition{
+		Name: "empty-name-blocker", Impact: "recon", Ceiling: True,
+		Bind:  map[string]Binding{"": {From: "both"}},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, panicProvider{}, namedDomainBinder{
+		"both": {Complete: false, Truncated: true, Reason: "partial_limit"},
+	}, Options{}, "", "")
+	got := report.Results[0]
+	if got.Reason != "binding_domain_incomplete" || !got.Truncated {
+		t.Fatalf("empty-name blocker = %#v", got)
+	}
+}
+
 type panicProvider struct{}
 
 func (panicProvider) Evaluate(string, map[string]any) FactResult {
@@ -330,6 +345,18 @@ func TestEmptyDomainPrecedenceAndTruncatedEmptyUnknown(t *testing.T) {
 	got = Evaluate([]Definition{def}, tableProvider{"t": True}, truncatedEmptyBinder{}, Options{}, "", "")
 	if got.Results[0].Verdict != Unknown.String() || !got.Results[0].Truncated || got.Complete {
 		t.Fatalf("truncated empty domain = report:%#v result:%#v", got, got.Results[0])
+	}
+}
+
+func TestEmptyNamedCompleteDomainStillProvesEmptyProduct(t *testing.T) {
+	def := Definition{
+		Name: "empty-name", Impact: "recon", Ceiling: True,
+		Bind:  map[string]Binding{"": {Values: []any{}}, "z": {From: "missing"}},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, panicProvider{}, fixtureBinder{incomplete: true}, Options{}, "", "")
+	if got := report.Results[0]; got.Verdict != False.String() || got.Reason != "binding_domain_empty" {
+		t.Fatalf("empty-name domain = %#v", got)
 	}
 }
 
@@ -720,6 +747,29 @@ func TestNormalizeFactResultCopiesProviderEvidence(t *testing.T) {
 	providerEvidence[0] = "mutated"
 	if got.Evidence[0] != "original" {
 		t.Fatalf("normalized evidence changed with provider buffer: %#v", got.Evidence)
+	}
+}
+
+func TestNormalizeFactResultDeepCopiesNestedProviderEvidence(t *testing.T) {
+	nested := map[string]any{"id": "original", "items": []any{map[string]any{"name": "first"}}}
+	got := normalizeFactResult(FactResult{Value: True, Evidence: []any{nested}})
+	nested["id"] = "mutated"
+	nested["items"].([]any)[0].(map[string]any)["name"] = "second"
+
+	evidence := got.Evidence[0].(map[string]any)
+	if evidence["id"] != "original" || evidence["items"].([]any)[0].(map[string]any)["name"] != "first" {
+		t.Fatalf("nested evidence changed with provider buffer: %#v", got.Evidence)
+	}
+}
+
+func TestSummariesByScenarioGroupsDefinitionsWithTheSameName(t *testing.T) {
+	report := Report{Results: []Result{
+		{Scenario: "same", Verdict: True.String()},
+		{Scenario: "same", Verdict: False.String()},
+	}}
+	got := report.SummariesByScenario()
+	if len(got) != 1 || got[0].Scenario != "same" || got[0].True != 1 || got[0].False != 1 || got[0].Total != 2 {
+		t.Fatalf("grouped summary = %#v", got)
 	}
 }
 

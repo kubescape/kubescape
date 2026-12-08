@@ -294,8 +294,10 @@ func reportLimitResult(def Definition) Result {
 	}
 }
 
-// SummariesByScenario returns deterministic per-definition verdict counts.
-// It is useful when a definition produces more than one bound candidate.
+// SummariesByScenario returns deterministic verdict counts grouped by scenario
+// name. Definitions with the same name intentionally share one summary row; a
+// scenario name is the public grouping key, not a unique definition identity.
+// It is useful when one or more definitions produce multiple bound candidates.
 func (r Report) SummariesByScenario() []ScenarioSummary {
 	byName := map[string]ScenarioSummary{}
 	for _, result := range r.Results {
@@ -474,6 +476,7 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 	names := sortedKeys(def.Bind)
 	domains := make(map[string]Domain, len(names))
 	var empty, incompleteIssue, blockingIssue, truncatedIssue bindingIssue
+	hasEmpty := false
 	for _, name := range names {
 		binding := def.Bind[name]
 		domain := Domain{Values: binding.Values, Complete: true}
@@ -492,12 +495,13 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 			if !incompleteIssue.Incomplete {
 				incompleteIssue = current
 			}
-			if len(domain.Values) == 0 && blockingIssue.Name == "" {
+			if len(domain.Values) == 0 && !blockingIssue.Incomplete && !blockingIssue.Truncated {
 				blockingIssue = current
 			}
 		}
-		if domain.Complete && !domain.Truncated && len(domain.Values) == 0 && empty.Name == "" {
+		if domain.Complete && !domain.Truncated && len(domain.Values) == 0 && !hasEmpty {
 			empty = bindingIssue{Name: name, Source: binding.From}
+			hasEmpty = true
 		}
 		if domain.Truncated {
 			current := bindingIssue{
@@ -507,20 +511,19 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 			if !truncatedIssue.Truncated {
 				truncatedIssue = current
 			}
-			if len(domain.Values) == 0 && blockingIssue.Name == "" {
+			if len(domain.Values) == 0 && !blockingIssue.Incomplete && !blockingIssue.Truncated {
 				blockingIssue = current
 			}
 		}
 		truncated = truncated || domain.Truncated
 		domains[name] = domain
 	}
-	if empty.Name != "" {
+	if hasEmpty {
 		return nil, false, empty
 	}
 	if blockingIssue.Incomplete || blockingIssue.Truncated {
 		return nil, truncated, blockingIssue
 	}
-	out = []map[string]any{{}}
 	for _, name := range names {
 		domain := domains[name]
 		if !bindingValuesValid(domain.Values) {
@@ -531,28 +534,39 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 		var valuesTruncated bool
 		domain.Values, valuesTruncated = sortedValues(domain.Values, limit)
 		truncated = truncated || valuesTruncated
-		var next []map[string]any
-		productTruncated := false
-		for _, current := range out {
-			for _, value := range domain.Values {
-				if len(next) >= limit {
-					productTruncated = true
+		domains[name] = domain
+	}
+	productTruncated := false
+	if len(names) == 0 {
+		out = []map[string]any{{}}
+	} else {
+		indices := make([]int, len(names))
+		for {
+			row := make(map[string]any, len(names))
+			for i, name := range names {
+				row[name] = domains[name].Values[indices[i]]
+			}
+			out = append(out, row)
+
+			cursor := len(indices) - 1
+			for cursor >= 0 {
+				indices[cursor]++
+				if indices[cursor] < len(domains[names[cursor]].Values) {
 					break
 				}
-				row := make(map[string]any, len(current)+1)
-				for key, existing := range current {
-					row[key] = existing
-				}
-				row[name] = value
-				next = append(next, row)
+				indices[cursor] = 0
+				cursor--
 			}
-			if productTruncated {
+			if cursor < 0 {
+				break
+			}
+			if len(out) >= limit {
+				productTruncated = true
 				break
 			}
 		}
-		truncated = truncated || productTruncated
-		out = next
 	}
+	truncated = truncated || productTruncated
 	if incompleteIssue.Incomplete {
 		return out, truncated, incompleteIssue
 	}
@@ -645,7 +659,11 @@ func normalizeFactResult(r FactResult) FactResult {
 	// Providers retain ownership of their result buffers. Always copy the
 	// retained evidence so later provider reuse or mutation cannot change an
 	// already returned evaluation result.
-	r.Evidence = append(make([]any, 0, retained), r.Evidence[:retained]...)
+	evidence := make([]any, retained)
+	for i, value := range r.Evidence[:retained] {
+		evidence[i] = cloneEvidenceValue(value)
+	}
+	r.Evidence = evidence
 	details := make(map[string]any, len(r.Details)+2)
 	for key, value := range r.Details {
 		if key == "evidenceTruncated" || key == "evidenceTotal" {
@@ -682,6 +700,25 @@ func normalizeFactResult(r FactResult) FactResult {
 		}
 	}
 	return r
+}
+
+func cloneEvidenceValue(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		cloned := make(map[string]any, len(value))
+		for key, child := range value {
+			cloned[key] = cloneEvidenceValue(child)
+		}
+		return cloned
+	case []any:
+		cloned := make([]any, len(value))
+		for i, child := range value {
+			cloned[i] = cloneEvidenceValue(child)
+		}
+		return cloned
+	default:
+		return value
+	}
 }
 
 func unknownExpression(name, reason string) expressionResult {
