@@ -89,7 +89,7 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 		ExecutionVerified: false, Complete: true, Results: []Result{},
 	}
 	maxResults := opt.MaxResults
-	if maxResults < 1 {
+	if maxResults < 1 || maxResults > defaultMaxResults {
 		maxResults = defaultMaxResults
 	}
 	budget := &evaluationBudget{}
@@ -98,6 +98,9 @@ func Evaluate(defs []Definition, provider Provider, binder Binder, opt Options, 
 		if remaining == 0 {
 			report.Complete = false
 			for _, omitted := range defs[i:] {
+				if len(report.OmittedScenarios) >= defaultMaxResults {
+					break
+				}
 				report.OmittedScenarios = append(report.OmittedScenarios, omitted.Name)
 			}
 			break
@@ -185,6 +188,25 @@ func definitionStructureValid(def Definition) bool {
 	if def.MaxBindings < 0 || def.MaxBindings > maxBindingValues {
 		return false
 	}
+	if len(def.Name) > 128 || len(def.Description) > MaxDefinitionBytes || len(def.Impact) > 128 || len(def.Source) > 4_096 || len(def.Annotations) > 256 {
+		return false
+	}
+	if def.Ceiling != Unknown && def.Ceiling != True {
+		return false
+	}
+	metadataBytes := jsonStringUpperBound(def.Name) + jsonStringUpperBound(def.Description) + jsonStringUpperBound(def.Impact) + jsonStringUpperBound(def.Source)
+	if metadataBytes > MaxDefinitionBytes {
+		return false
+	}
+	for key, value := range def.Annotations {
+		if len(key) > 256 || len(value) > 4_096 {
+			return false
+		}
+		metadataBytes += jsonStringUpperBound(key) + jsonStringUpperBound(value)
+		if metadataBytes > MaxDefinitionBytes {
+			return false
+		}
+	}
 	for name, binding := range def.Bind {
 		if len(name) > 128 || len(binding.From) > 128 || len(binding.Values) > maxBindingValues {
 			return false
@@ -213,6 +235,7 @@ func definitionCeiling(def Definition) (Value, []string, bool) {
 		return Unknown, nil, false
 	}
 	nodes := 0
+	definitionBytes := 0
 	var nonSnapshot []string
 	stepIDs := make(map[string]struct{}, len(def.Steps))
 	for _, step := range def.Steps {
@@ -227,6 +250,11 @@ func definitionCeiling(def Definition) (Value, []string, bool) {
 		if !valid {
 			return Unknown, nil, false
 		}
+		expressionBytes, valid := jsonValueUpperBound(step.Require, MaxDefinitionBytes-definitionBytes)
+		if !valid {
+			return Unknown, nil, false
+		}
+		definitionBytes += expressionBytes
 		nonSnapshot = append(nonSnapshot, seen...)
 	}
 	for _, expr := range def.Exclude {
@@ -234,6 +262,11 @@ func definitionCeiling(def Definition) (Value, []string, bool) {
 		if !valid {
 			return Unknown, nil, false
 		}
+		expressionBytes, valid := jsonValueUpperBound(expr, MaxDefinitionBytes-definitionBytes)
+		if !valid {
+			return Unknown, nil, false
+		}
+		definitionBytes += expressionBytes
 		nonSnapshot = append(nonSnapshot, seen...)
 	}
 	nonSnapshot = uniqueSorted(nonSnapshot)
@@ -259,7 +292,7 @@ func inspectExpression(expr map[string]any, depth int, nodes *int) ([]string, bo
 	}
 	if raw, present := expr["fact"]; present {
 		name, ok := raw.(string)
-		if !ok || name == "" {
+		if !ok || name == "" || len(name) > 128 {
 			return nil, false
 		}
 		if len(expr)-1 > maxExpressionNodes-*nodes {
@@ -575,6 +608,7 @@ func enumerate(def Definition, binder Binder, opt Options, budget *evaluationBud
 		truncated = truncated || domain.Truncated
 		domains[name] = domain
 	}
+	totalDomainBytes := 0
 	for _, name := range names {
 		domain := domains[name]
 		if !bindingValuesValid(domain.Values) {
@@ -582,6 +616,13 @@ func enumerate(def Definition, binder Binder, opt Options, budget *evaluationBud
 				Name: name, Source: def.Bind[name].From, Reason: "binding_value_invalid", Invalid: true,
 			}
 		}
+		domainBytes, ok := bindingValuesByteCount(domain.Values, maxBindingDomainBytes-totalDomainBytes)
+		if !ok {
+			return nil, truncated, bindingIssue{
+				Name: name, Source: def.Bind[name].From, Reason: "binding_value_invalid", Invalid: true,
+			}
+		}
+		totalDomainBytes += domainBytes
 	}
 	if hasEmpty {
 		return nil, false, empty
@@ -777,10 +818,19 @@ func normalizeFactResultWithBudget(r FactResult, budget *evaluationBudget) FactR
 		evidence = append(evidence, cloned)
 	}
 	r.Evidence = evidence
-	details := make(map[string]any, len(r.Details)+2)
+	details := make(map[string]any, 2)
 	detailCloner := evidenceCloner{seen: map[evidenceContainer]struct{}{}, budget: budget}
 	detailInvalidReason := ""
-	for key, value := range r.Details {
+	detailKeys := []string(nil)
+	if len(r.Details) > maxEvidenceNodes {
+		details["detailsTruncated"] = true
+		details["detailsLimitReason"] = "details_node_limit"
+	} else {
+		details = make(map[string]any, len(r.Details)+2)
+		detailKeys = sortedKeys(r.Details)
+	}
+	for _, key := range detailKeys {
+		value := r.Details[key]
 		switch key {
 		case "evidenceTruncated", "evidenceTotal", "evidenceLimitReason", "evidenceError",
 			"detailsTruncated", "detailsLimitReason", "detailsError", "providerValue", "providerStatus":
@@ -1309,6 +1359,18 @@ func bindingValueNodeCount(value any) int {
 func bindingValueByteCount(value any) int {
 	count, _ := jsonValueUpperBound(value, maxBindingDomainBytes)
 	return count
+}
+
+func bindingValuesByteCount(values []any, limit int) (int, bool) {
+	total := 0
+	for _, value := range values {
+		valueBytes, ok := jsonValueUpperBound(value, limit-total)
+		if !ok {
+			return 0, false
+		}
+		total += valueBytes
+	}
+	return total, true
 }
 
 func bindingValuesValid(values []any) bool {

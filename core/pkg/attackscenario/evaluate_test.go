@@ -772,6 +772,20 @@ func TestNormalizeFactResultRejectsCyclicProviderDetails(t *testing.T) {
 	}
 }
 
+func TestNormalizeFactResultRejectsWideDetailsBeforeCopying(t *testing.T) {
+	details := make(map[string]any, maxEvidenceNodes+1)
+	for i := 0; i < maxEvidenceNodes+1; i++ {
+		details[fmt.Sprintf("key-%05d", i)] = i
+	}
+	got := normalizeFactResult(FactResult{Value: True, Status: StatusEvaluated, Details: details})
+	if got.Details["detailsTruncated"] != true || got.Details["detailsLimitReason"] != "details_node_limit" {
+		t.Fatalf("wide provider details = %#v", got.Details)
+	}
+	if len(got.Details) != 2 {
+		t.Fatalf("wide provider details retained %d entries", len(got.Details))
+	}
+}
+
 type mutatingArgsProvider struct{}
 
 func (mutatingArgsProvider) Evaluate(_ string, args map[string]any) FactResult {
@@ -1178,6 +1192,49 @@ func TestEvaluateRejectsOversizedDirectDefinitionBeforeEvaluation(t *testing.T) 
 	report := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{}, "", "")
 	if len(report.Results) != 1 || report.Results[0].Status != StatusInputInvalid || report.Results[0].Reason != "definition_invalid" {
 		t.Fatalf("oversized direct definition = %#v", report.Results)
+	}
+}
+
+func TestEvaluateRejectsOversizedDirectExpressionBytes(t *testing.T) {
+	def := Definition{
+		Name: "oversized-direct-expression", Impact: "recon", Ceiling: True,
+		Steps: []Step{{ID: "check", Require: map[string]any{
+			"fact": "t", "payload": strings.Repeat("x", MaxDefinitionBytes),
+		}}},
+	}
+	report := Evaluate([]Definition{def}, panicProvider{}, nil, Options{}, "", "")
+	if len(report.Results) != 1 || report.Results[0].Status != StatusInputInvalid || report.Results[0].Reason != "definition_invalid" {
+		t.Fatalf("oversized direct expression = %#v", report.Results)
+	}
+}
+
+func TestEvaluateCapsCallerSuppliedResultLimit(t *testing.T) {
+	values := make([]any, defaultMaxResults+100)
+	for i := range values {
+		values[i] = i
+	}
+	def := Definition{
+		Name: "hard-result-cap", Impact: "recon", Ceiling: True, MaxBindings: len(values),
+		Bind:  map[string]Binding{"item": {Values: values}},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{MaxResults: 1_000_000}, "", "")
+	if len(report.Results) != defaultMaxResults || report.Complete {
+		t.Fatalf("caller result limit bypassed hard cap: results=%d complete=%v", len(report.Results), report.Complete)
+	}
+}
+
+func TestEvaluateCapsOmittedScenarioNames(t *testing.T) {
+	defs := make([]Definition, defaultMaxResults*2)
+	for i := range defs {
+		defs[i] = Definition{
+			Name: fmt.Sprintf("scenario-%05d", i), Impact: "recon", Ceiling: True,
+			Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+		}
+	}
+	report := Evaluate(defs, tableProvider{"t": True}, nil, Options{MaxResults: 1}, "", "")
+	if len(report.OmittedScenarios) != defaultMaxResults || report.Complete {
+		t.Fatalf("omitted scenario names = %d complete=%v", len(report.OmittedScenarios), report.Complete)
 	}
 }
 
