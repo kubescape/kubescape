@@ -654,7 +654,12 @@ func GetWorkloadScanK8sResourceName(ctx context.Context, resource workloadinterf
 		return "", err
 	}
 
-	return names.RoleBindingResourceToSlug(resource, role, roleBinding)
+	return rbacRecordName(resource, role, roleBinding)
+}
+
+// rbacRecordName names the posture record of a subject bound to a role.
+func rbacRecordName(subject, role, roleBinding workloadinterface.IMetadata) (string, error) {
+	return names.RoleBindingResourceToSlug(subject, role, roleBinding)
 }
 
 func calculateSeveritiesSummaryFromControls(controls map[string]v1beta1.ScannedControlSummary) v1beta1.WorkloadConfigurationScanSeveritiesSummary {
