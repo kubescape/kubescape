@@ -486,6 +486,22 @@ func TestKubescapeRuntimeFilteredScopesFailClosed(t *testing.T) {
 	}
 }
 
+func TestBlankNamespaceSelectorsAreEffectivelyUnfiltered(t *testing.T) {
+	actor := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata": map[string]any{"namespace": "team", "name": "actor"},
+	})
+	session := testSession(actor)
+	markListed(session, rbacRequirements...)
+	markListed(session, serviceAccountRequirement)
+	runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: &cautils.ScanInfo{
+		IncludeNamespaces: " , ", ExcludedNamespaces: "  ,",
+	}})
+	if domain := runtime.Domain("rbac.serviceAccounts", 10); !domain.Complete || len(domain.Values) != 1 {
+		t.Fatalf("blank namespace selectors changed collection scope: %+v", domain)
+	}
+}
+
 func TestPolicyRuleAllowsSubresourcePatterns(t *testing.T) {
 	base, allowed := policyRuleAllows([]string{"get"}, []string{""}, []string{"*/log"}, nil, "get", "", "pods/log", "")
 	if !base || !allowed {
@@ -894,6 +910,54 @@ func TestGatewayRouteWithoutCollectedParentIsOnlyPossibleExposure(t *testing.T) 
 	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement, httpRouteRequirement, grpcRouteRequirement)
 	if got := newFullRuntime(session).Evaluate("exposure.service", args); got.Value != True {
 		t.Fatalf("route with confirmed parent Gateway = %+v, want TRUE", got)
+	}
+}
+
+func TestRuntimeUsesCompletelyCollectedReferenceGrants(t *testing.T) {
+	service := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]any{"namespace": "prod", "name": "app"},
+		"spec":     map[string]any{"type": "ClusterIP", "clusterIP": "10.96.0.10", "ports": []any{map[string]any{"port": int64(80)}}},
+	})
+	namespaces := []workloadinterface.IMetadata{
+		testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "edge"}}),
+		testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "prod"}}),
+	}
+	route := testResource(map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+		"metadata": map[string]any{"namespace": "edge", "name": "web"},
+		"spec": map[string]any{
+			"parentRefs": []any{map[string]any{"name": "public"}},
+			"rules": []any{map[string]any{"backendRefs": []any{map[string]any{
+				"name": "app", "namespace": "prod", "port": int64(80),
+			}}}},
+		},
+	})
+	gateway := testResource(map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+		"metadata": map[string]any{"namespace": "edge", "name": "public"},
+		"spec": map[string]any{
+			"listeners": []any{map[string]any{"name": "http", "protocol": "HTTP", "port": int64(80)}},
+		},
+	})
+	grant := testResource(map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1beta1", "kind": "ReferenceGrant",
+		"metadata": map[string]any{"namespace": "prod", "name": "allow-edge"},
+		"spec": map[string]any{
+			"from": []any{map[string]any{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": "edge"}},
+			"to":   []any{map[string]any{"group": "", "kind": "Service", "name": "app"}},
+		},
+	})
+	resources := append([]workloadinterface.IMetadata{service, route, gateway, grant}, namespaces...)
+	session := testSession(resources...)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement, httpRouteRequirement)
+	args := map[string]any{"service": resourceValue(service)}
+	if got := newFullRuntime(session).Evaluate("exposure.service", args); got.Value != Unknown {
+		t.Fatalf("unverified ReferenceGrant listing = %+v, want UNKNOWN", got)
+	}
+	markListed(session, referenceGrantRequirement)
+	if got := newFullRuntime(session).Evaluate("exposure.service", args); got.Value != True {
+		t.Fatalf("complete authorized ReferenceGrant listing = %+v, want TRUE", got)
 	}
 }
 

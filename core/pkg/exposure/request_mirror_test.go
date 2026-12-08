@@ -124,6 +124,31 @@ func TestBackendMirrorRequiresActiveParent(t *testing.T) {
 	}
 }
 
+func TestBackendMirrorKeepsUnverifiedParentPossible(t *testing.T) {
+	mirrorTarget := map[string]any{"name": "shadow", "port": 80}
+	route := crossNSRoute(t, "HTTPRoute", func(backend, _ map[string]any) {
+		backend["name"], backend["namespace"], backend["port"] = "primary", "other", 80
+		backend["filters"] = []any{mirrorFilter(mirrorTarget, nil)}
+	})
+	primary := svc("other", "primary", corev1.ServiceTypeClusterIP)
+	primary.Spec.Ports = []corev1.ServicePort{{Port: 80}}
+	shadow := svc("edge", "shadow", corev1.ServiceTypeClusterIP)
+	shadow.Spec.Ports = []corev1.ServicePort{{Port: 80}}
+	idx := NewIndex([]corev1.Service{primary, shadow}, nil, []gatewayRoute{route}, []gateway{edgeGateway}, nil)
+
+	paths, unclear := idx.ServiceExposure(ref("edge", "shadow"))
+	require.False(t, unclear)
+	require.Len(t, paths, 1)
+	require.True(t, paths[0].Possible, "unknown parent authorization must not confirm its dependent mirror")
+
+	route.Rules = append(route.Rules, gatewayRouteRule{BackendRefs: []backendRef{{Name: "shadow", Port: int32Ptr(80)}}})
+	idx = NewIndex([]corev1.Service{primary, shadow}, nil, []gatewayRoute{route}, []gateway{edgeGateway}, nil)
+	paths, unclear = idx.ServiceExposure(ref("edge", "shadow"))
+	require.False(t, unclear)
+	require.NotEmpty(t, paths)
+	require.False(t, paths[0].Possible, "independent direct backend must preserve confirmed exposure")
+}
+
 func TestMirrorDecoderPreservesOrdinaryBackends(t *testing.T) {
 	r := mirrorRoute(t, "HTTPRoute", mirrorFilter(map[string]any{"name": "shadow", "port": 80}, nil), false, 1)
 	idx := NewIndex([]corev1.Service{svc("app", "primary", corev1.ServiceTypeClusterIP), svc("app", "shadow", corev1.ServiceTypeClusterIP)}, nil, []gatewayRoute{r}, nil, nil)

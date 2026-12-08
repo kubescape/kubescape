@@ -153,7 +153,7 @@ func appService() corev1.Service {
 	return s
 }
 
-var edgeGateway = gateway{Namespace: "edge", Name: "gw", Listeners: []listener{{Name: "http"}}}
+var edgeGateway = gateway{Namespace: "edge", Name: "gw", Listeners: []listener{{Name: "http", Protocol: "HTTP"}}}
 
 func allowFrom(kind, ns string) referenceGrant {
 	return grantFor("prod", []referenceGrantFrom{fromRoute(kind, ns)}, []referenceGrantTo{toService(nil)})

@@ -50,6 +50,7 @@ var (
 	crdRequirement            = gvrRequirement{"apiextensions.k8s.io", "customresourcedefinitions"}
 	httpRouteRequirement      = gvrRequirement{"gateway.networking.k8s.io", "httproutes"}
 	grpcRouteRequirement      = gvrRequirement{"gateway.networking.k8s.io", "grpcroutes"}
+	referenceGrantRequirement = gvrRequirement{"gateway.networking.k8s.io", "referencegrants"}
 )
 
 // KubescapeRuntime adapts a completed OPASessionObj to the generic #49
@@ -110,6 +111,19 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 	}
 	r.resources = session.AllResources
 	r.inputs = attackpath.CollectInputs(r.resources)
+	if r.inputs.ExposureIndex != nil {
+		if complete, _ := r.collectionComplete(referenceGrantRequirement); complete {
+			grantOption, grantErrs := exposure.ReferenceGrantsOption(r.resources)
+			if len(grantErrs) > 0 {
+				r.inputs.ExposureIndex = nil
+				for _, err := range grantErrs {
+					r.inputs.Warnings = append(r.inputs.Warnings, "exposure/referencegrant: "+err.Error())
+				}
+			} else if grantOption != nil {
+				grantOption(r.inputs.ExposureIndex)
+			}
+		}
+	}
 	r.rbac = rbacgraph.NewIndex(r.inputs.Roles, r.inputs.ClusterRoles, r.inputs.RoleBindings, r.inputs.ClusterRoleBindings, r.inputs.ServiceAccounts)
 	if !r.inputs.NetworkPolicyUnavailable {
 		r.network, r.networkErrs = networkpolicy.NewIndex(r.inputs.Policies, r.inputs.NpNS)
@@ -247,7 +261,7 @@ func (r *KubescapeRuntime) scopeComplete() (bool, string) {
 		return false, "scan_session_unavailable"
 	}
 	switch {
-	case r.scanInfo.IncludeNamespaces != "" || r.scanInfo.ExcludedNamespaces != "":
+	case hasEffectiveNamespaceFilter(r.scanInfo.IncludeNamespaces) || hasEffectiveNamespaceFilter(r.scanInfo.ExcludedNamespaces):
 		return false, "collection_scope_namespaces_filtered"
 	case r.scanInfo.LabelSelector != "":
 		return false, "collection_scope_label_filtered"
@@ -257,6 +271,15 @@ func (r *KubescapeRuntime) scopeComplete() (bool, string) {
 		return false, "collection_scope_kinds_filtered"
 	}
 	return true, ""
+}
+
+func hasEffectiveNamespaceFilter(value string) bool {
+	for part := range strings.SplitSeq(value, ",") {
+		if strings.TrimSpace(part) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesGVR(gvr string, requirement gvrRequirement) bool {

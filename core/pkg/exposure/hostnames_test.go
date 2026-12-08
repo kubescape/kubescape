@@ -398,7 +398,7 @@ func TestGatewayHostnames_ConfirmedHostSurvivesPossibleAnyHostParent(t *testing.
 	}
 	known := gateway{
 		Namespace: "ns", Name: "known",
-		Listeners: []listener{{Name: "web", Hostname: "app.example.com"}},
+		Listeners: []listener{{Name: "web", Protocol: "HTTP", Hostname: "app.example.com"}},
 	}
 	idx := NewIndex(
 		[]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)},
