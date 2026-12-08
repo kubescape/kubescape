@@ -238,6 +238,8 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 		return nil, nil, nil, nil, err
 	}
 	sessionObj.KindFilterContext = context
+	sessionObj.ControllerCandidates = make(map[string]string)
+	recordControllerCandidates(sessionObj.ControllerCandidates, allResources, queryableResources.workloadRules())
 	metrics.UpdateKubernetesResourcesCount(ctx, int64(len(allResources)))
 	if needsSupplementalCELNamespaces(scanInfo, sessionObj.Policies) {
 		context, err := k8sHandler.collectSupplementalCELNamespaces(ctx, globalFieldSelectors, namespaceContextTargets(allResources))
@@ -823,6 +825,8 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 
 	// Stream namespace batches in deterministic sorted order, loading one
 	// partition at a time and purging it from disk to bound storage.
+	sessionObj.ControllerCandidates = make(map[string]string)
+	rules := queryableResources.workloadRules()
 	deduplicatedStoredResources := 0
 	for _, ns := range store.Namespaces() {
 		select {
@@ -841,6 +845,7 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		if err != nil {
 			return err
 		}
+		recordControllerCandidates(sessionObj.ControllerCandidates, batch.AllResources, rules)
 		batch.KindFilterContext = batchContext
 
 		addNamespaceResourceCounts(ctx, batch.AllResources, mapNamespaceToNumberOfResources, residentCountedIDs, batchContext)
@@ -976,6 +981,11 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 		listScope = &isNamespaced
 	}
 	result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, "", fieldSelectors, listSelector, listScope)
+	// Keep the same explicit-target semantics as the direct GET above.
+	result = slices.DeleteFunc(result, func(obj unstructured.Unstructured) bool {
+		return isTypeWorkload(obj.Object) && workloadHasParent(obj.Object)
+	})
+
 	if len(result) == 0 && len(selectorErrs) > 0 {
 		return nil, fmt.Errorf("failed to get resource %s, reason: %w", k8sinterface.GetReadableID(resource), selectorErrs[0].err)
 	}
@@ -1495,7 +1505,7 @@ func (k8sHandler *K8sResourceHandler) pullSingleResource(ctx context.Context, re
 
 // pullSingleResourceInto is the collection core shared by both collectors: it
 // runs one paginated LIST traversal per field selector and hands each object
-// that survives parent filtering to sink as it arrives.
+// to the sink as it arrives.
 //
 // The traversal contract the callers depend on is unchanged from when this
 // function accumulated a slice itself:
@@ -1604,19 +1614,6 @@ func (k8sHandler *K8sResourceHandler) pullSingleResourceInto(ctx context.Context
 		}).EachListItem(ctx, listOptions, func(obj runtime.Object) error {
 
 			uObject := obj.(*unstructured.Unstructured)
-
-			if k8sinterface.IsTypeWorkload(uObject.Object) &&
-				workloadHasParent(uObject.Object) {
-
-				logger.L().Debug(
-					"Skipping resource with parent",
-					helpers.String("resource", resource.String()),
-					helpers.String("namespace", uObject.GetNamespace()),
-					helpers.String("name", uObject.GetName()),
-				)
-
-				return nil
-			}
 
 			if err := sink(uObject); err != nil {
 				sinkErr = err

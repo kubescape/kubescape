@@ -3,6 +3,7 @@ package opaprocessor
 import (
 	"context"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -55,8 +56,12 @@ func (opap *OPAProcessor) dropKindFilterContext() {
 	logger.L().Debug("kind filter dropped evaluation-only resources",
 		helpers.Int("count", len(opap.KindFilterContext)))
 
+	opap.dropResourceIDs(opap.KindFilterContext)
+}
+
+func (opap *OPAProcessor) dropResourceIDs(idsToDrop map[string]struct{}) {
 	catalog := opap.GetCatalog()
-	for id := range opap.KindFilterContext {
+	for id := range idsToDrop {
 		delete(opap.ResourcesResult, id)
 		delete(opap.AllResources, id)
 		catalog.Remove(id)
@@ -65,7 +70,7 @@ func (opap *OPAProcessor) dropKindFilterContext() {
 	for gvr, ids := range opap.K8SResources {
 		kept := ids[:0]
 		for _, id := range ids {
-			if _, contextOnly := opap.KindFilterContext[id]; contextOnly {
+			if _, removed := idsToDrop[id]; removed {
 				continue
 			}
 			kept = append(kept, id)
@@ -160,6 +165,16 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 
 		// save changes
 		opap.ResourcesResult[i] = t
+	}
+
+	// Compare completed verdicts, including resource-specific exceptions,
+	// before the summary and score count a child alongside its controller.
+	if dropped := opap.representedControllerChildren(); len(dropped) > 0 {
+		opap.dropResourceIDs(dropped)
+		summarized = slices.DeleteFunc(summarized, func(result *resourcesresults.Result) bool {
+			_, removed := dropped[result.ResourceID]
+			return removed
+		})
 	}
 
 	// summarize the resources in one batch: appending them one by one recounts every resource each time
