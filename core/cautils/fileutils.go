@@ -2268,7 +2268,7 @@ func manifestObjectToWorkloads(obj map[string]any) ([]workloadinterface.IMetadat
 	// object (for example a CRD instance) without being a workload. Preserve
 	// those objects at the file-ingestion boundary, including resources that
 	// use generateName and therefore cannot satisfy IsBaseObject yet.
-	if isGenericKubernetesManifest(obj) {
+	if objectsenvelopes.GetObjectType(obj) == workloadinterface.TypeUnknown && isGenericKubernetesManifest(obj) {
 		return []workloadinterface.IMetadata{workloadinterface.NewBaseObject(obj)}, nil
 	}
 
