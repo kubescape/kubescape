@@ -52,15 +52,20 @@ var scanCmdExamples = fmt.Sprintf(`
   # Generate an anonymized report
   %[1]s scan --hide --format json -o report.json
 
+  # Generate the master key once and keep it, since decrypting needs exactly
+  # the same key. With noclobber, an existing key file is not overwritten.
   # The key is a passphrase of at least 16 bytes. It is stretched into an
   # AES-256 key with Argon2id under a per-report salt, so length is what buys
   # you security here — prefer a long passphrase or generated key material.
-  export KUBESCAPE_MASTER_KEY="$(openssl rand -base64 32)"
+  (umask 077 && set -o noclobber && openssl rand -base64 32 > master-key.txt)
+  export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
   # Hex-encoded key material works too, via a separate variable:
-  # export KUBESCAPE_MASTER_KEY_HEX="$(openssl rand -hex 32)"
+  # (umask 077 && set -o noclobber && openssl rand -hex 32 > master-key.hex)
+  # export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
   %[1]s scan --encrypt --format json -o encrypted-report.json
 
-  # Decrypt an encrypted report
+  # Decrypt an encrypted report later with the same key, in the same variable
+  export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
   %[1]s decrypt encrypted-report.json > decrypted-report.json
 
   # Scan different clusters from the kubectl context

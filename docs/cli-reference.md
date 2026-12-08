@@ -641,20 +641,22 @@ kubescape scan --hide
 kubescape scan --hide --format json --output report.json
 
 # Generate the master key once and keep it where only you can read it, since
-# decrypting needs exactly the same key. The key is a passphrase of at least
-# 16 bytes. It is stretched into an AES-256 key with Argon2id, so a longer,
-# random value is stronger.
-(umask 077 && openssl rand -base64 32 > master-key.txt)
+# decrypting needs exactly the same key. With noclobber, the command fails
+# instead of overwriting a key file that already exists. The key is a
+# passphrase of at least 16 bytes. It is stretched into an AES-256 key with
+# Argon2id, so a longer, random value is stronger.
+(umask 077 && set -o noclobber && openssl rand -base64 32 > master-key.txt)
 export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
 # Hex-encoded key material works too, in a separate variable (set only one):
-# (umask 077 && openssl rand -hex 32 > master-key.hex)
+# (umask 077 && set -o noclobber && openssl rand -hex 32 > master-key.hex)
 # export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 
 # Generate an encrypted JSON report
 kubescape scan --encrypt --format json --output encrypted-report.json
 
-# Decrypt the report later with the same key
+# Decrypt the report later with the same key, in the same variable
 export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+# or, for a hex key: export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 kubescape decrypt encrypted-report.json > decrypted-report.json
 
 # Output to JSON file
@@ -1589,13 +1591,14 @@ If both `--encrypt` and `--hide` are specified, `--encrypt` takes precedence.
 
 ```bash
 # Generate the master key once and keep it where only you can read it, since
-# decrypting needs exactly the same key. The key is a passphrase of at least
-# 16 bytes. It is stretched into an AES-256 key with Argon2id, so a longer,
-# random value is stronger.
-(umask 077 && openssl rand -base64 32 > master-key.txt)
+# decrypting needs exactly the same key. With noclobber, the command fails
+# instead of overwriting a key file that already exists. The key is a
+# passphrase of at least 16 bytes. It is stretched into an AES-256 key with
+# Argon2id, so a longer, random value is stronger.
+(umask 077 && set -o noclobber && openssl rand -base64 32 > master-key.txt)
 export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
 # Hex-encoded key material works too, in a separate variable (set only one):
-# (umask 077 && openssl rand -hex 32 > master-key.hex)
+# (umask 077 && set -o noclobber && openssl rand -hex 32 > master-key.hex)
 # export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 
 # Scan the current cluster and generate an encrypted report
@@ -1650,10 +1653,10 @@ an error rather than silently treating the report as fully decrypted.
 ### Examples
 
 ```bash
-# Supply the same key that encrypted the report, for example from the file it
-# was saved to when it was generated. Hex-encoded key material goes in
-# KUBESCAPE_MASTER_KEY_HEX instead.
+# Supply the same key that encrypted the report, in the same variable, for
+# example from the file it was saved to when it was generated
 export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+# or, for a hex key: export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 
 # Decrypt an encrypted report
 kubescape decrypt encrypted-report.json
