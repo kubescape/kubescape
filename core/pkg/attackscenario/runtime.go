@@ -600,7 +600,8 @@ func (r *KubescapeRuntime) postureIncompleteReason() string {
 		return "posture_policy_input_degraded"
 	}
 	for _, control := range r.session.ScanCoverage.NotEvaluatedControls {
-		if notEvaluatedControlAppliesToService(r.session, control) {
+		applies, known := notEvaluatedControlServiceApplicability(r.session, control)
+		if applies || !known {
 			return "posture_service_control_not_evaluated"
 		}
 	}
@@ -623,31 +624,41 @@ func (r *KubescapeRuntime) postureIncompleteReason() string {
 	return ""
 }
 
-func notEvaluatedControlAppliesToService(session *cautils.OPASessionObj, control cautils.NotEvaluatedControl) bool {
+// notEvaluatedControlServiceApplicability returns whether the control is known
+// to apply to Services and whether its applicability can be determined at all.
+// A matcher-less whole-cluster control has no ResourceToControlsMap edge; that
+// absence is uncertainty, not proof that the control is unrelated to Services.
+func notEvaluatedControlServiceApplicability(session *cautils.OPASessionObj, control cautils.NotEvaluatedControl) (applies, known bool) {
 	if session == nil {
-		return false
+		return false, false
 	}
 	for _, gvr := range control.MissingGVRs {
+		known = true
 		if matchesGVR(gvr, serviceRequirement) {
-			return true
+			return true, true
 		}
 	}
 	for _, failed := range session.ScanCoverage.FailedGVRPulls {
-		if !matchesGVR(failed.GVR, serviceRequirement) {
-			continue
-		}
 		for _, controlID := range failed.Controls {
-			if controlID == control.ControlID {
-				return true
+			if controlID != control.ControlID {
+				continue
+			}
+			known = true
+			if matchesGVR(failed.GVR, serviceRequirement) {
+				return true, true
 			}
 		}
 	}
 	for gvr, controls := range session.ResourceToControlsMap {
-		if matchesGVR(gvr, serviceRequirement) && containsLiteral(controls, control.ControlID) {
-			return true
+		if !containsLiteral(controls, control.ControlID) {
+			continue
+		}
+		known = true
+		if matchesGVR(gvr, serviceRequirement) {
+			return true, true
 		}
 	}
-	return false
+	return false, known
 }
 
 func isAPIGroup(resource workloadinterface.IMetadata, want string) bool {

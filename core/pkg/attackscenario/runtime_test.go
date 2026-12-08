@@ -567,6 +567,7 @@ func TestUnrelatedNotEvaluatedControlDoesNotPoisonKnownServiceFailure(t *testing
 			}},
 		},
 	}
+	session.ResourceToControlsMap = map[string][]string{"/v1/pods": {"C-missing"}}
 	session.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{{ControlID: "C-missing"}}
 	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
 	runtime := newFullRuntime(session)
@@ -867,6 +868,22 @@ func TestTimedOutServiceControlUsesResourceDependencyMap(t *testing.T) {
 	domain = newFullRuntime(session).Domain("posture.serviceControls", 10)
 	if !domain.Complete || domain.Reason != "" {
 		t.Fatalf("unrelated timeout poisoned Service domain: %+v", domain)
+	}
+}
+
+func TestMatcherlessNotEvaluatedControlKeepsPostureDomainIncomplete(t *testing.T) {
+	service := testResource(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"}})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{}
+	session.ResourceToControlsMap = map[string][]string{"/v1/pods": {"C-proven-unrelated"}}
+	session.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{{
+		ControlID: "C-matcherless", Reason: "rule_evaluation_failed",
+	}}
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 10)
+	if domain.Complete || domain.Reason != "posture_service_control_not_evaluated" {
+		t.Fatalf("matcher-less control domain = %+v, want incomplete applicability", domain)
 	}
 }
 
