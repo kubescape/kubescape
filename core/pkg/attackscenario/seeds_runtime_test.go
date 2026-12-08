@@ -58,7 +58,18 @@ func TestTokenPivotSeedThroughKubescapeRuntime(t *testing.T) {
 	})
 	source := testPod("source", "10.0.0.10")
 	target := testPodWithDeclaredPort("target", "10.0.0.11", 8443)
-	session := testSession(namespace, serviceAccount, source, target)
+	policy := testResource(map[string]any{
+		"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+		"metadata": map[string]any{"namespace": "team", "name": "target-declared-port-only"},
+		"spec": map[string]any{
+			"podSelector": map[string]any{"matchLabels": map[string]any{"app": "target"}},
+			"policyTypes": []any{"Ingress"},
+			"ingress": []any{map[string]any{"ports": []any{map[string]any{
+				"protocol": "TCP", "port": int64(8443),
+			}}}},
+		},
+	})
+	session := testSession(namespace, serviceAccount, source, target, policy)
 	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement, serviceAccountRequirement)
 	runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{
 		ScanInfo:             &cautils.ScanInfo{},
@@ -82,6 +93,18 @@ func TestTokenPivotSeedThroughKubescapeRuntime(t *testing.T) {
 	for _, step := range result.Steps {
 		if step.ID != "target-vulnerability-is-exploitable" && step.Verdict != True.String() {
 			t.Fatalf("runtime-backed step %s = %#v, want TRUE", step.ID, step)
+		}
+	}
+	for _, tc := range []struct {
+		port int
+		want Value
+	}{{port: 8443, want: True}, {port: 443, want: False}} {
+		got := runtime.Evaluate("network.reaches", map[string]any{
+			"source": resourceValue(source), "target": resourceValue(target),
+			"port": tc.port, "protocol": "TCP",
+		})
+		if got.Value != tc.want {
+			t.Fatalf("network.reaches port %d = %+v, want %s", tc.port, got, tc.want)
 		}
 	}
 }
