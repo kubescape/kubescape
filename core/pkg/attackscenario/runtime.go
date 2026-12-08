@@ -92,7 +92,10 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 		tokenBindings:   map[string]attackpath.ServiceAccountBinding{},
 		readiness:       map[string]ProviderReadiness{},
 		vulnerabilities: inputs.Vulnerabilities,
-		scanInfo:        inputs.ScanInfo,
+	}
+	if inputs.ScanInfo != nil {
+		scanInfo := *inputs.ScanInfo
+		r.scanInfo = &scanInfo
 	}
 	if session == nil || session.AllResources == nil {
 		r.setAllUnavailable("scan_session_unavailable")
@@ -148,6 +151,15 @@ func (r *KubescapeRuntime) computeReadiness() {
 		r.readiness["exposure.service"] = ProviderReadiness{Provider: "exposure.service", Status: ProviderUnavailable, Reason: "exposure_analysis_unavailable"}
 	}
 	r.readiness["network.reaches"] = r.require("network.reaches", podRequirement, namespaceRequirement, networkPolicyRequirement)
+	if r.readiness["network.reaches"].Status == ProviderReady && len(r.corePods()) == 0 {
+		// The collector intentionally drops workload objects with parents before
+		// they reach AllResources. A successful Pod LIST therefore does not prove
+		// an empty Pod inventory. Require at least one retained core Pod before a
+		// network binding domain can make a conclusive empty-domain decision.
+		r.readiness["network.reaches"] = ProviderReadiness{
+			Provider: "network.reaches", Status: ProviderUnavailable, Reason: "pod_inventory_not_retained",
+		}
+	}
 	if r.inputs.NetworkPolicyUnavailable || r.network == nil || len(r.networkErrs) > 0 {
 		r.readiness["network.reaches"] = ProviderReadiness{Provider: "network.reaches", Status: ProviderUnavailable, Reason: "network_analysis_unavailable"}
 	}
@@ -784,8 +796,11 @@ func resourcePatternContains(patterns []string, resource string) bool {
 		if pattern == "*" || pattern == resource {
 			return true
 		}
-		if subresource, ok := strings.CutPrefix(pattern, "*/"); ok && strings.HasSuffix(resource, "/"+subresource) {
-			return true
+		if subresource, ok := strings.CutPrefix(pattern, "*/"); ok {
+			_, requestedSubresource, found := strings.Cut(resource, "/")
+			if found && requestedSubresource != "" && requestedSubresource == subresource {
+				return true
+			}
 		}
 	}
 	return false
@@ -811,22 +826,48 @@ func contains(values []string, value string) bool {
 
 func (r *KubescapeRuntime) evaluateCRDSchema(args map[string]any) FactResult {
 	resource := r.findResource(args["kind"])
-	match, ok := stringArg(args, "match")
+	matches, paths, ok := schemaMatchesArg(args)
 	if resource == nil || resource.GetKind() != "CustomResourceDefinition" || !isAPIGroup(resource, "apiextensions.k8s.io") || !ok {
 		return invalidFact("invalid_crd_query")
 	}
-	present, open := schemaFieldState(resource.GetObject(), strings.Split(match, "."))
+	present, open, version := schemaFieldsState(resource.GetObject(), paths)
 	if present {
-		return trueFact("crd_schema_field_present", []any{map[string]any{"crd": resource.GetName(), "field": match}})
+		evidence := map[string]any{"crd": resource.GetName(), "servedVersion": version}
+		if len(matches) == 1 {
+			evidence["field"] = matches[0]
+			return trueFact("crd_schema_field_present", []any{evidence})
+		} else {
+			evidence["fields"] = matches
+		}
+		return trueFact("crd_schema_fields_present_in_served_version", []any{evidence})
 	}
 	if open {
-		return unknownFact("crd_schema_permits_unknown_fields", map[string]any{"crd": resource.GetName(), "field": match})
+		details := map[string]any{"crd": resource.GetName()}
+		if len(matches) == 1 {
+			details["field"] = matches[0]
+		} else {
+			details["fields"] = matches
+		}
+		return unknownFact("crd_schema_permits_unknown_fields", details)
 	}
-	return falseFact("crd_schema_field_absent")
+	if len(matches) == 1 {
+		return falseFact("crd_schema_field_absent")
+	}
+	return falseFact("crd_schema_fields_absent_from_same_served_version")
 }
 
 func schemaFieldState(object map[string]any, parts []string) (bool, bool) {
-	var schemas []any
+	present, open, _ := schemaFieldsState(object, [][]string{parts})
+	return present, open
+}
+
+type crdSchemaVersion struct {
+	name   string
+	schema map[string]any
+}
+
+func schemaFieldsState(object map[string]any, paths [][]string) (bool, bool, string) {
+	var schemas []crdSchemaVersion
 	incomplete := false
 	if versions, found, _ := unstructured.NestedSlice(object, "spec", "versions"); found {
 		for _, version := range versions {
@@ -839,8 +880,13 @@ func schemaFieldState(object map[string]any, parts []string) (bool, bool) {
 				if !served {
 					continue
 				}
+				name, nameKnown, _ := unstructured.NestedString(row, "name")
+				if !nameKnown || name == "" {
+					incomplete = true
+					continue
+				}
 				if schema, found, _ := unstructured.NestedMap(row, "schema", "openAPIV3Schema"); found {
-					schemas = append(schemas, schema)
+					schemas = append(schemas, crdSchemaVersion{name: name, schema: schema})
 				} else {
 					incomplete = true
 				}
@@ -850,22 +896,33 @@ func schemaFieldState(object map[string]any, parts []string) (bool, bool) {
 		}
 	} else {
 		if schema, found, _ := unstructured.NestedMap(object, "spec", "validation", "openAPIV3Schema"); found {
-			schemas = append(schemas, schema)
+			name, _, _ := unstructured.NestedString(object, "spec", "version")
+			if name == "" {
+				name = "legacy"
+			}
+			schemas = append(schemas, crdSchemaVersion{name: name, schema: schema})
 		} else {
 			incomplete = true
 		}
 	}
 	if len(schemas) == 0 {
-		return false, true
+		return false, true, ""
 	}
 	open := incomplete
-	for _, schema := range schemas {
-		if schemaSearch(schema, parts) {
-			return true, open
+	for _, version := range schemas {
+		allPresent := true
+		for _, parts := range paths {
+			if !schemaSearch(version.schema, parts) {
+				allPresent = false
+				break
+			}
 		}
-		open = open || schemaHasOpenFields(schema)
+		if allPresent {
+			return true, open, version.name
+		}
+		open = open || schemaHasOpenFields(version.schema)
 	}
-	return false, open
+	return false, open, ""
 }
 
 func schemaHasOpenFields(value any) bool {
@@ -1129,6 +1186,63 @@ func workloadKey(kind, namespace, name string) string { return kind + "/" + name
 func stringArg(args map[string]any, key string) (string, bool) {
 	value, ok := args[key].(string)
 	return value, ok && value != ""
+}
+
+func schemaMatchesArg(args map[string]any) ([]string, [][]string, bool) {
+	match, hasMatch := args["match"]
+	rawMatches, hasMatches := args["matches"]
+	if hasMatch == hasMatches {
+		return nil, nil, false
+	}
+	var values []string
+	if hasMatch {
+		value, ok := match.(string)
+		if !ok {
+			return nil, nil, false
+		}
+		values = []string{value}
+	} else {
+		switch typed := rawMatches.(type) {
+		case []any:
+			values = make([]string, 0, len(typed))
+			for _, raw := range typed {
+				value, ok := raw.(string)
+				if !ok {
+					return nil, nil, false
+				}
+				values = append(values, value)
+			}
+		case []string:
+			values = append([]string(nil), typed...)
+		default:
+			return nil, nil, false
+		}
+	}
+	if len(values) == 0 || len(values) > 16 {
+		return nil, nil, false
+	}
+	paths := make([][]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		if value == "" || len(value) > 512 {
+			return nil, nil, false
+		}
+		parts := strings.Split(value, ".")
+		if len(parts) > 32 {
+			return nil, nil, false
+		}
+		for _, part := range parts {
+			if part == "" {
+				return nil, nil, false
+			}
+		}
+		if _, duplicate := seen[value]; duplicate {
+			return nil, nil, false
+		}
+		seen[value] = struct{}{}
+		paths = append(paths, parts)
+	}
+	return values, paths, true
 }
 
 func intArg(value any) (int64, bool) {

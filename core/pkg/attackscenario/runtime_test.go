@@ -204,6 +204,64 @@ func TestCRDOpenSchemaKeepsAbsentFieldUnknown(t *testing.T) {
 	}
 }
 
+func TestCRDSchemaFieldsMustShareAServedVersion(t *testing.T) {
+	fieldSchema := func(properties map[string]any) map[string]any {
+		return map[string]any{
+			"type": "object", "properties": map[string]any{
+				"spec": map[string]any{"type": "object", "properties": properties},
+			},
+		}
+	}
+	secretReference := map[string]any{
+		"secretRef": map[string]any{"type": "object", "properties": map[string]any{
+			"namespace": map[string]any{"type": "string"},
+		}},
+	}
+	destination := map[string]any{"baseUrl": map[string]any{"type": "string"}}
+	build := func(secondProperties map[string]any) *KubescapeRuntime {
+		crd := testResource(map[string]any{
+			"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+			"metadata": map[string]any{"name": "widgets.apps.example.io"},
+			"spec": map[string]any{
+				"group": "apps.example.io", "scope": "Namespaced",
+				"names": map[string]any{"kind": "Widget", "plural": "widgets"},
+				"versions": []any{
+					map[string]any{"name": "v1alpha1", "served": true, "schema": map[string]any{"openAPIV3Schema": fieldSchema(secretReference)}},
+					map[string]any{"name": "v1", "served": true, "schema": map[string]any{"openAPIV3Schema": fieldSchema(secondProperties)}},
+				},
+			},
+		})
+		session := testSession(crd)
+		markListed(session, crdRequirement)
+		return newFullRuntime(session)
+	}
+	args := func(runtime *KubescapeRuntime) map[string]any {
+		return map[string]any{
+			"kind":    runtime.Domain("crd.namespacedKinds", 1).Values[0],
+			"matches": []any{"secretRef.namespace", "baseUrl"},
+		}
+	}
+
+	split := build(destination)
+	if got := split.Evaluate("crd.schemaField", args(split)); got.Value != False {
+		t.Fatalf("split served-version fields = %+v, want FALSE", got)
+	}
+
+	combinedProperties := map[string]any{
+		"secretRef": secretReference["secretRef"],
+		"baseUrl":   destination["baseUrl"],
+	}
+	combined := build(combinedProperties)
+	got := combined.Evaluate("crd.schemaField", args(combined))
+	if got.Value != True || len(got.Evidence) != 1 {
+		t.Fatalf("same served-version fields = %+v, want TRUE", got)
+	}
+	evidence, ok := got.Evidence[0].(map[string]any)
+	if !ok || evidence["servedVersion"] != "v1" {
+		t.Fatalf("schema evidence = %#v, want servedVersion v1", got.Evidence)
+	}
+}
+
 func TestPolicyRuleAllowsNamedResourcesWithoutOverclaiming(t *testing.T) {
 	verbs, groups, resources, names := []string{"get"}, []string{""}, []string{"secrets"}, []string{"operator-token"}
 	base, allowed := policyRuleAllows(verbs, groups, resources, names, "get", "", "secrets", "")
@@ -318,6 +376,16 @@ func TestPolicyRuleAllowsSubresourcePatterns(t *testing.T) {
 	if base || allowed {
 		t.Fatalf("pods/* unexpectedly matched pods/log: base=%v allowed=%v", base, allowed)
 	}
+	for resource, want := range map[string]bool{
+		"deployments/status": true,
+		"deployments":        false,
+		"foo/bar/status":     false,
+	} {
+		base, allowed = policyRuleAllows([]string{"get"}, []string{"apps"}, []string{"*/status"}, nil, "get", "apps", resource, "")
+		if base != want || allowed != want {
+			t.Fatalf("*/status vs %q = base %v allowed %v, want %v", resource, base, allowed, want)
+		}
+	}
 }
 
 func TestKubescapeRuntimeHonorsLiveCNISourceCoverage(t *testing.T) {
@@ -338,6 +406,19 @@ func TestKubescapeRuntimeHonorsLiveCNISourceCoverage(t *testing.T) {
 	}
 	if got := build(networkpolicy.SourceAbsent).Evaluate("network.reaches", args); got.Value != True {
 		t.Fatalf("absent CNI source = %+v, want TRUE", got)
+	}
+}
+
+func TestNetworkDomainsRequireRetainedPods(t *testing.T) {
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(namespace)
+	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
+	runtime := newFullRuntime(session)
+	for _, source := range []string{"network.podPairs", "network.podDeclaredPortFlows"} {
+		domain := runtime.Domain(source, 10)
+		if domain.Complete || domain.Reason != "pod_inventory_not_retained" {
+			t.Fatalf("%s domain = %+v, want incomplete retained-Pod evidence", source, domain)
+		}
 	}
 }
 
@@ -384,6 +465,20 @@ func TestServiceAccountDomainRequiresInventory(t *testing.T) {
 	domain := newFullRuntime(session).Domain("rbac.serviceAccounts", 1)
 	if len(domain.Values) != 1 || domain.Total != 2 || !domain.Truncated || !domain.Complete {
 		t.Fatalf("limited ServiceAccount domain = %+v", domain)
+	}
+}
+
+func TestRuntimeCopiesScanScopeInput(t *testing.T) {
+	serviceAccount := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "app"},
+	})
+	session := testSession(serviceAccount)
+	markListed(session, serviceAccountRequirement)
+	scanInfo := &cautils.ScanInfo{}
+	runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{ScanInfo: scanInfo})
+	scanInfo.LabelSelector = "app=mutated-after-construction"
+	if domain := runtime.Domain("rbac.serviceAccounts", 10); !domain.Complete || len(domain.Values) != 1 {
+		t.Fatalf("caller mutation changed runtime scope: %+v", domain)
 	}
 }
 

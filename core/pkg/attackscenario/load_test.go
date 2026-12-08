@@ -40,7 +40,9 @@ func (p fixtureProvider) Evaluate(name string, args map[string]any) FactResult {
 			return invalid()
 		}
 	case "crd.schemaField":
-		if !require("kind", "match") {
+		_, hasMatch := args["match"]
+		matches, hasMatches := args["matches"].([]any)
+		if !require("kind") || hasMatch == hasMatches || (hasMatches && len(matches) == 0) {
 			return invalid()
 		}
 	case "external.codeReview":
