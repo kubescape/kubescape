@@ -295,8 +295,12 @@ func validateImageCmdInputs(args []string, registryProvider, registryOrg, regist
 	}
 	switch strings.ToLower(reg) {
 	case "ghcr", "ghcr.io":
+	case "quay", "quay.io":
+		if user != "" {
+			return errors.New("--user is not supported for --registry quay (use --org)")
+		}
 	default:
-		return fmt.Errorf("unsupported --registry provider %q (supported: ghcr)", registryProvider)
+		return fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay)", registryProvider)
 	}
 	for _, arg := range args {
 		if strings.TrimSpace(arg) == "" {
@@ -328,7 +332,10 @@ func mergeEnumeratedImages(existing, enumerated []string) []string {
 	return merged
 }
 
-var ghcrAdaptorFactory = imagescan.NewGHCRAdaptor
+var (
+	ghcrAdaptorFactory = imagescan.NewGHCRAdaptor
+	quayAdaptorFactory = imagescan.NewQuayAdaptor
+)
 
 func isGHCRProvider(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
@@ -364,8 +371,27 @@ func enumerateRegistryImages(ctx context.Context, provider, org, user string, cr
 			return nil, fmt.Errorf("no tagged images found in ghcr for %q", owner)
 		}
 		return images, nil
+	case "quay", "quay.io":
+		adaptor := quayAdaptorFactory()
+		defer func() { _ = adaptor.Destroy() }()
+		if err := adaptor.Login(ctx, "quay.io", imagescan.RegistryCredentials{
+			Authority: credentials.Authority,
+			Username:  credentials.Username,
+			Password:  credentials.Password,
+			Token:     credentials.Token,
+		}); err != nil {
+			return nil, err
+		}
+		images, err := adaptor.ListImages(ctx, strings.TrimSpace(org))
+		if err != nil {
+			return nil, err
+		}
+		if len(images) == 0 {
+			return nil, fmt.Errorf("no tagged images found in quay for %q", strings.TrimSpace(org))
+		}
+		return images, nil
 	default:
-		return nil, fmt.Errorf("unsupported --registry provider %q (supported: ghcr)", provider)
+		return nil, fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay)", provider)
 	}
 }
 

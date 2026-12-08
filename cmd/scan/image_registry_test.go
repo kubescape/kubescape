@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/cmd/shared"
@@ -95,4 +96,63 @@ func TestScanImageCmd_EnumeratesAndMergesWithPositionalImages(t *testing.T) {
 	assert.Empty(t, mockKS.gotInfo.Token)
 	assert.Equal(t, []string{"nginx:1.27", "ghcr.io/acme/app:v1"}, mockKS.gotInfo.Images)
 	assert.Equal(t, []string{"nginx:1.27", "ghcr.io/acme/app:v1"}, scanInfo.InputPatterns)
+}
+
+func TestScanImageCmd_QuayEnumeration(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/discovery":
+			_ = json.NewEncoder(w).Encode(map[string]any{"routes": []any{}})
+		case "/api/v1/repository":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"repositories": []map[string]string{{"name": "kubescape"}},
+			})
+		case "/api/v1/repository/kubescape/kubescape/tag/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tags":           []map[string]string{{"name": "v3.0.0"}, {"name": "latest"}},
+				"has_additional": false,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	origFactory := quayAdaptorFactory
+	quayAdaptorFactory = func(opts ...imagescan.QuayAdaptorOption) *imagescan.QuayAdaptor {
+		srvClient := srv.Client()
+		transport := srvClient.Transport
+		routingClient := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				cloned := req.Clone(req.Context())
+				cloned.URL.Scheme = "http"
+				cloned.URL.Host = strings.TrimPrefix(srv.URL, "http://")
+				return transport.RoundTrip(cloned)
+			}),
+		}
+		allOpts := append([]imagescan.QuayAdaptorOption{imagescan.WithHTTPClient(routingClient)}, opts...)
+		return origFactory(allOpts...)
+	}
+	defer func() { quayAdaptorFactory = origFactory }()
+
+	scanInfo := &cautils.ScanInfo{}
+	mockKS := &mockScanImageKubescape{}
+	cmd := getImageCmd(mockKS, scanInfo)
+	cmd.SetArgs([]string{"--registry", "quay", "--org", "kubescape"})
+
+	require.NoError(t, cmd.Execute())
+	require.NotNil(t, mockKS.gotInfo)
+	want := []string{
+		"quay.io/kubescape/kubescape:latest",
+		"quay.io/kubescape/kubescape:v3.0.0",
+	}
+	assert.Equal(t, want, mockKS.gotInfo.Images)
+	assert.Equal(t, want, scanInfo.InputPatterns)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
