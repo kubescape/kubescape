@@ -10,7 +10,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
@@ -869,5 +872,169 @@ func TestVerifyRemediation_WorkspaceRelativePathResolvedAndStructuredOutput(t *t
 		require.True(t, ok, "StructuredContent must be verifyResponse, got %T", res.StructuredContent)
 		require.Len(t, structured.Results, 1)
 		assert.Equal(t, verdictResolved, structured.Results[0].Verdict)
+	})
+}
+
+func writeTestCatalogFramework(t *testing.T, dir, fileName string, controls []reporthandling.Control) string {
+	t.Helper()
+	fw := reporthandling.Framework{
+		PortalBase: armotypes.PortalBase{Name: "custom-catalog"},
+		Controls:   controls,
+	}
+	raw, err := json.Marshal(fw)
+	require.NoError(t, err)
+	path := filepath.Join(dir, fileName)
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+	return path
+}
+
+func TestVerifyRemediation_CatalogControlResolution(t *testing.T) {
+	catalogDir := t.TempDir()
+	wsDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(wsDir, "manifests"), 0o755))
+
+	dualCatalogPath := writeTestCatalogFramework(t, catalogDir, "dual-catalog.json", []reporthandling.Control{
+		{PortalBase: armotypes.PortalBase{Name: "Control 0017"}, ControlID: "C-0017"},
+		{PortalBase: armotypes.PortalBase{Name: "Control 013"}, ControlID: "C-013"},
+		{PortalBase: armotypes.PortalBase{Name: "Control 0013"}, ControlID: "C-0013"},
+	})
+
+	newCatalogServer := func(policyPath string) *KubescapeMcpserver {
+		return &KubescapeMcpserver{
+			workspaceDir: wsDir,
+			policyGetter: getter.NewLoadPolicy([]string{policyPath}),
+		}
+	}
+
+	t.Run("unambiguous padding aliases resolve to catalog control ID and deduplicate scan", func(t *testing.T) {
+		var calls int
+		var scannedIDs []string
+		orig := iacScanReportFn
+		iacScanReportFn = func(_ *KubescapeMcpserver, _ context.Context, _ string, controlIDs []string) (*iacScanOutcome, error) {
+			calls++
+			scannedIDs = controlIDs
+			return verifyOutcome(t, []resourcesresults.Result{
+				verifyResourceResult(verifyResA, verifyControl("C-0017", apis.StatusPassed, apis.SubStatusUnknown)),
+			}, cleanCoverage(), false), nil
+		}
+		t.Cleanup(func() { iacScanReportFn = orig })
+
+		res, err := newCatalogServer(dualCatalogPath).CallTool(context.Background(), "verify_remediation", map[string]any{
+			"path": "manifests",
+			"items": []any{
+				verifyArgItem(verifyResA, "c-17"),
+				verifyArgItem(verifyResA, "C-017"),
+				verifyArgItem(verifyResA, "C-00017"),
+			},
+		})
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(t, res))
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, []string{"C-0017"}, scannedIDs)
+
+		structured, ok := res.StructuredContent.(verifyResponse)
+		require.True(t, ok, "StructuredContent must be verifyResponse, got %T", res.StructuredContent)
+		require.Len(t, structured.Results, 3)
+		for i, wantID := range []string{"c-17", "C-017", "C-00017"} {
+			assert.Equal(t, wantID, structured.Results[i].ControlID)
+			assert.Equal(t, verdictResolved, structured.Results[i].Verdict)
+		}
+		assert.Equal(t, verifySummary{Resolved: 3}, structured.Summary)
+	})
+
+	t.Run("distinct padded catalog IDs C-013 and C-0013 keep separate identities and verdicts", func(t *testing.T) {
+		var scannedBatches [][]string
+		orig := iacScanReportFn
+		iacScanReportFn = func(_ *KubescapeMcpserver, _ context.Context, _ string, controlIDs []string) (*iacScanOutcome, error) {
+			scannedBatches = append(scannedBatches, append([]string(nil), controlIDs...))
+			return verifyOutcome(t, []resourcesresults.Result{
+				verifyResourceResult(verifyResA,
+					verifyControl("C-013", apis.StatusFailed, apis.SubStatusUnknown),
+					verifyControl("C-0013", apis.StatusPassed, apis.SubStatusUnknown),
+				),
+			}, cleanCoverage(), false), nil
+		}
+		t.Cleanup(func() { iacScanReportFn = orig })
+
+		ks := newCatalogServer(dualCatalogPath)
+
+		res013, err := ks.CallTool(context.Background(), "verify_remediation", map[string]any{
+			"path":  "manifests",
+			"items": []any{verifyArgItem(verifyResA, "C-013")},
+		})
+		require.NoError(t, err)
+		resp013 := decodeVerifyResponse(t, res013)
+		require.Len(t, resp013.Results, 1)
+		assert.Equal(t, "C-013", resp013.Results[0].ControlID)
+		assert.Equal(t, verdictStillFailing, resp013.Results[0].Verdict)
+		assert.Equal(t, reasonControlFailed, resp013.Results[0].Reason)
+
+		resBoth, err := ks.CallTool(context.Background(), "verify_remediation", map[string]any{
+			"path": "manifests",
+			"items": []any{
+				verifyArgItem(verifyResA, "C-013"),
+				verifyArgItem(verifyResA, "C-0013"),
+			},
+		})
+		require.NoError(t, err)
+		respBoth := decodeVerifyResponse(t, resBoth)
+		require.Len(t, respBoth.Results, 2)
+		assert.Equal(t, verdictStillFailing, respBoth.Results[0].Verdict)
+		assert.Equal(t, verdictResolved, respBoth.Results[1].Verdict)
+		assert.Equal(t, verifySummary{Resolved: 1, StillFailing: 1}, respBoth.Summary)
+
+		require.Len(t, scannedBatches, 2)
+		assert.Equal(t, []string{"C-013"}, scannedBatches[0])
+		assert.Equal(t, []string{"C-0013", "C-013"}, scannedBatches[1])
+	})
+
+	t.Run("ambiguous padding alias across C-013 and C-0013 returns INVALID_ARGUMENT", func(t *testing.T) {
+		var calls int
+		orig := iacScanReportFn
+		iacScanReportFn = func(_ *KubescapeMcpserver, _ context.Context, _ string, _ []string) (*iacScanOutcome, error) {
+			calls++
+			return nil, nil
+		}
+		t.Cleanup(func() { iacScanReportFn = orig })
+
+		res, err := newCatalogServer(dualCatalogPath).CallTool(context.Background(), "verify_remediation", map[string]any{
+			"path":  "manifests",
+			"items": []any{verifyArgItem(verifyResA, "C-13")},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 0, calls)
+		assert.True(t, res.IsError)
+		var te ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &te))
+		assert.Equal(t, ErrCodeInvalidArgument, te.Code)
+		assert.Contains(t, te.Message, "C-0013")
+		assert.Contains(t, te.Message, "C-013")
+	})
+
+	t.Run("catalog with only C-013 preserves C-013 without rewriting to C-0013", func(t *testing.T) {
+		only013Path := writeTestCatalogFramework(t, catalogDir, "only-013.json", []reporthandling.Control{
+			{PortalBase: armotypes.PortalBase{Name: "Control 013"}, ControlID: "C-013"},
+		})
+
+		var scannedIDs []string
+		orig := iacScanReportFn
+		iacScanReportFn = func(_ *KubescapeMcpserver, _ context.Context, _ string, controlIDs []string) (*iacScanOutcome, error) {
+			scannedIDs = controlIDs
+			return verifyOutcome(t, []resourcesresults.Result{
+				verifyResourceResult(verifyResA, verifyControl("C-013", apis.StatusPassed, apis.SubStatusUnknown)),
+			}, cleanCoverage(), false), nil
+		}
+		t.Cleanup(func() { iacScanReportFn = orig })
+
+		res, err := newCatalogServer(only013Path).CallTool(context.Background(), "verify_remediation", map[string]any{
+			"path":  "manifests",
+			"items": []any{verifyArgItem(verifyResA, "C-013")},
+		})
+		require.NoError(t, err)
+		resp := decodeVerifyResponse(t, res)
+		assert.Equal(t, []string{"C-013"}, scannedIDs)
+		require.Len(t, resp.Results, 1)
+		assert.Equal(t, "C-013", resp.Results[0].ControlID)
+		assert.Equal(t, verdictResolved, resp.Results[0].Verdict)
 	})
 }
