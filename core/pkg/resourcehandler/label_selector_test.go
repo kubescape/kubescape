@@ -151,6 +151,11 @@ func TestLabelSelectorForQuery(t *testing.T) {
 		{name: "cilium clusterwide policy", qr: QueryableResource{GroupVersionResourceTriplet: "cilium.io/v2/ciliumclusterwidenetworkpolicies", Kind: "CiliumClusterwideNetworkPolicy"}, sel: "app=web", want: ""},
 		{name: "unresolved kind falls back to the resource", qr: QueryableResource{GroupVersionResourceTriplet: "rbac.authorization.k8s.io/v1/rolebindings"}, sel: "app=web", want: ""},
 		{name: "unresolved workload kind keeps the selector", qr: QueryableResource{GroupVersionResourceTriplet: "/v1/pods"}, sel: "app=web", want: "app=web"},
+		{name: "unresolved service account", qr: QueryableResource{GroupVersionResourceTriplet: "/v1/serviceaccounts"}, sel: "app=web", want: ""},
+		{name: "unresolved cilium policy", qr: QueryableResource{GroupVersionResourceTriplet: "cilium.io/v2/ciliumnetworkpolicies"}, sel: "app=web", want: ""},
+		{name: "unresolved custom resource named like an RBAC resource keeps the selector", qr: QueryableResource{GroupVersionResourceTriplet: "example.io/v1/roles"}, sel: "app=web", want: "app=web"},
+		{name: "custom resource whose kind is named like an RBAC kind keeps the selector", qr: QueryableResource{GroupVersionResourceTriplet: "example.io/v1/roles", Kind: "Role"}, sel: "app=web", want: "app=web"},
+		{name: "custom network policy keeps the selector", qr: QueryableResource{GroupVersionResourceTriplet: "example.io/v1/networkpolicies", Kind: "NetworkPolicy"}, sel: "app=web", want: "app=web"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, labelSelectorForQuery(tt.qr, tt.sel))
@@ -187,6 +192,13 @@ func TestApplyLabelSelectorContext(t *testing.T) {
 			netpol.GetID():        {},
 		}, got, "the selected workload and the selected NetworkPolicy stay scan targets")
 		assert.Len(t, all, 5, "context objects are kept for evaluation")
+	})
+
+	t.Run("a custom kind named like an RBAC kind is not context", func(t *testing.T) {
+		customRole := labelledObject("example.io/v1", "Role", "team-a", "custom", nil)
+		got, err := applyLabelSelectorContext(map[string]workloadinterface.IMetadata{customRole.GetID(): customRole}, "app=web", nil)
+		require.NoError(t, err)
+		assert.Empty(t, got, "only rbac.authorization.k8s.io roles are join context")
 	})
 
 	t.Run("invalid selector", func(t *testing.T) {

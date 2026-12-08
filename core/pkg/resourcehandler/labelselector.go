@@ -12,41 +12,46 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
-// labelSelectorContextKinds lists the kinds a control joins on to decide a
-// verdict about a workload, and which rarely carry the workload's own labels:
-// the RBAC objects behind its permissions (C-0272) and the network policies
-// that select its pods (C-0260). --label-selector narrows which workloads are
-// scanned and reported, but sending it to these LISTs dropped the context and
-// flipped verdicts: a cluster-admin workload passed C-0272 and a workload
-// covered by a NetworkPolicy failed C-0260.
-var labelSelectorContextKinds = map[string]struct{}{
-	"serviceaccount":                 {},
-	"role":                           {},
-	"clusterrole":                    {},
-	"rolebinding":                    {},
-	"clusterrolebinding":             {},
-	"networkpolicy":                  {},
-	"ciliumnetworkpolicy":            {},
-	"ciliumclusterwidenetworkpolicy": {},
+// labelSelectorContextKinds lists, by API group and Kind, the objects a
+// control joins on to decide a verdict about a workload, and which rarely
+// carry the workload's own labels: the RBAC objects behind its permissions
+// (C-0272) and the network policies that select its pods (C-0260).
+// --label-selector narrows which workloads are scanned and reported, but
+// sending it to these LISTs dropped the context and flipped verdicts: a
+// cluster-admin workload passed C-0272 and a workload covered by a
+// NetworkPolicy failed C-0260. The group is part of the key, so a custom
+// resource that reuses one of these names is still filtered.
+var labelSelectorContextKinds = map[groupName]struct{}{
+	{"", "serviceaccount"}:                              {},
+	{"rbac.authorization.k8s.io", "role"}:               {},
+	{"rbac.authorization.k8s.io", "clusterrole"}:        {},
+	{"rbac.authorization.k8s.io", "rolebinding"}:        {},
+	{"rbac.authorization.k8s.io", "clusterrolebinding"}: {},
+	{"networking.k8s.io", "networkpolicy"}:              {},
+	{"cilium.io", "ciliumnetworkpolicy"}:                {},
+	{"cilium.io", "ciliumclusterwidenetworkpolicy"}:     {},
 }
 
-// labelSelectorContextResources names the same kinds by resource, for a query
-// whose Kind the resolver could not name.
-var labelSelectorContextResources = map[string]struct{}{
-	"serviceaccounts":                  {},
-	"roles":                            {},
-	"clusterroles":                     {},
-	"rolebindings":                     {},
-	"clusterrolebindings":              {},
-	"networkpolicies":                  {},
-	"ciliumnetworkpolicies":            {},
-	"ciliumclusterwidenetworkpolicies": {},
+// labelSelectorContextResources names the same objects by API group and
+// resource, for a query whose Kind the resolver could not name.
+var labelSelectorContextResources = map[groupName]struct{}{
+	{"", "serviceaccounts"}:                              {},
+	{"rbac.authorization.k8s.io", "roles"}:               {},
+	{"rbac.authorization.k8s.io", "clusterroles"}:        {},
+	{"rbac.authorization.k8s.io", "rolebindings"}:        {},
+	{"rbac.authorization.k8s.io", "clusterrolebindings"}: {},
+	{"networking.k8s.io", "networkpolicies"}:             {},
+	{"cilium.io", "ciliumnetworkpolicies"}:               {},
+	{"cilium.io", "ciliumclusterwidenetworkpolicies"}:    {},
 }
 
-// isLabelSelectorContextKind reports whether objects of kind are kept as
-// evaluation context when --label-selector does not match them.
-func isLabelSelectorContextKind(kind string) bool {
-	_, ok := labelSelectorContextKinds[strings.ToLower(kind)]
+// groupName is an API group with a lower-case Kind or resource name.
+type groupName struct{ group, name string }
+
+// isLabelSelectorContextKind reports whether objects of kind in group are kept
+// as evaluation context when --label-selector does not match them.
+func isLabelSelectorContextKind(group, kind string) bool {
+	_, ok := labelSelectorContextKinds[groupName{group, strings.ToLower(kind)}]
 	return ok
 }
 
@@ -58,14 +63,14 @@ func labelSelectorForQuery(qr QueryableResource, labelSelector string) string {
 	if labelSelector == "" {
 		return ""
 	}
+	group, _, resource := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
 	if qr.Kind != "" {
-		if isLabelSelectorContextKind(qr.Kind) {
+		if isLabelSelectorContextKind(group, qr.Kind) {
 			return ""
 		}
 		return labelSelector
 	}
-	_, _, resource := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
-	if _, ok := labelSelectorContextResources[strings.ToLower(resource)]; ok {
+	if _, ok := labelSelectorContextResources[groupName{group, strings.ToLower(resource)}]; ok {
 		return ""
 	}
 	return labelSelector
@@ -89,7 +94,8 @@ func applyLabelSelectorContext(allResources map[string]workloadinterface.IMetada
 
 	added := 0
 	for id, res := range allResources {
-		if !isLabelSelectorContextKind(res.GetKind()) {
+		group, _ := k8sinterface.SplitApiVersion(res.GetApiVersion())
+		if !isLabelSelectorContextKind(group, res.GetKind()) {
 			continue
 		}
 		if _, already := context[id]; already {

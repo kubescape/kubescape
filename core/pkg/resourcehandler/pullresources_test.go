@@ -127,6 +127,7 @@ var testGVRToListKind = map[schema.GroupVersionResource]string{
 	{Group: "", Version: "v1", Resource: "services"}:                                     "ServiceList",
 	{Group: "", Version: "v1", Resource: "somecrd"}:                                      "SomeCRDList",
 	{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}:             "NetworkPolicyList",
+	{Group: "example.io", Version: "v1", Resource: "roles"}:                              "PermissionList",
 }
 
 // newHandlerWithReactor builds a K8sResourceHandler whose dynamic client
