@@ -172,10 +172,16 @@ kubescape predict pss ./manifests/ -f junit -o pss-results.xml
 kubescape predict pss ./manifests/ -f github-actions
 ```
 
+> [!NOTE]
+> GitHub shows an annotation inline on a file only when the annotation has a file location. A workload read from a local manifest file gets one: the file's path, relative to the root of the git worktree holding it, and the line and column where the workload starts. Workloads read from a live cluster or from stdin have no file, so their annotations carry no location and are listed only with the workflow run, not on a file.
+
 #### GitLab Code Quality
 ```bash
 kubescape predict pss ./manifests/ -f gitlab-codequality -o gl-code-quality-report.json
 ```
+
+> [!NOTE]
+> Code Quality paths are relative to one root, so every failing workload must come from a manifest file under it. The root is the git repository holding the working directory. When the working directory is not inside a repository, it is the repository holding the first failing manifest, or else the working directory. If a failing manifest resolves outside that root, for example when manifests from two repositories are scanned together, the command fails. Scan each repository separately, from inside it.
 
 #### Markdown Report
 ```bash
