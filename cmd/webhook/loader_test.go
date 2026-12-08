@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -419,4 +420,37 @@ webhooks: "not-a-list"
 	assert.False(t, rep.Analysis.ValidatingSource.Complete())
 	require.Len(t, rep.Analysis.ValidatingSource.DecodeErrs, 1)
 	assert.Contains(t, rep.Analysis.ValidatingSource.DecodeErrs[0].Error(), "broken-webhook")
+}
+
+func jsonStream(objects int) string {
+	var b strings.Builder
+	for i := 0; i < objects; i++ {
+		fmt.Fprintf(&b, "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"cm-%06d\"}}\n", i)
+	}
+	return b.String()
+}
+
+func TestYamlDocumentStartLines_LongJSONStream(t *testing.T) {
+	// About 7 MB, well within the default file size limit.
+	starts := yamlDocumentStartLines(jsonStream(100000))
+	require.Len(t, starts, 100000)
+	for i, line := range starts {
+		if line != i+1 {
+			t.Fatalf("object %d: line %d, want %d", i, line, i+1)
+		}
+	}
+}
+
+// go test ./cmd/webhook/ -run '^$' -bench BenchmarkYamlDocumentStartLines_JSONStream
+// Each doubling of the stream should about double the time per operation.
+func BenchmarkYamlDocumentStartLines_JSONStream(b *testing.B) {
+	for _, objects := range []int{12500, 25000, 50000, 100000} {
+		stream := jsonStream(objects)
+		b.Run(fmt.Sprintf("objects=%d", objects), func(b *testing.B) {
+			b.SetBytes(int64(len(stream)))
+			for i := 0; i < b.N; i++ {
+				yamlDocumentStartLines(stream)
+			}
+		})
+	}
 }

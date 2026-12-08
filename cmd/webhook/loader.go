@@ -296,6 +296,7 @@ func yamlDocumentStartLines(s string) []int {
 	}
 	var starts []int
 	decoder := json.NewDecoder(strings.NewReader(s))
+	lines := lineCounter{s: s, line: 1}
 	offset := 0
 	for {
 		var object map[string]any
@@ -308,7 +309,7 @@ func yamlDocumentStartLines(s string) []int {
 			break
 		}
 		start := offset + len(s[offset:]) - len(strings.TrimLeftFunc(s[offset:], unicode.IsSpace))
-		starts = append(starts, lineOfOffset(s, start))
+		starts = append(starts, lines.lineAt(start))
 		offset = int(decoder.InputOffset())
 	}
 	for i, r := range s[offset:] {
@@ -321,7 +322,7 @@ func yamlDocumentStartLines(s string) []int {
 			break
 		}
 	}
-	return append(starts, yamlReaderStartLines(s[offset:], lineOfOffset(s, offset))...)
+	return append(starts, yamlReaderStartLines(s[offset:], lines.lineAt(offset))...)
 }
 
 // yamlReaderStartLines returns a line for each document that k8syaml's
@@ -358,9 +359,19 @@ func yamlReaderStartLines(s string, first int) []int {
 	}
 }
 
-// lineOfOffset returns the 1-based line of byte offset in s.
-func lineOfOffset(s string, offset int) int {
-	return strings.Count(s[:offset], "\n") + 1
+// lineCounter returns the 1-based line of byte offsets in s that never
+// decrease, counting only the newlines since the previous offset, so a stream
+// of JSON objects is counted in one pass.
+type lineCounter struct {
+	s       string
+	counted int // offset up to which newlines are counted
+	line    int // line of counted
+}
+
+func (c *lineCounter) lineAt(offset int) int {
+	c.line += strings.Count(c.s[c.counted:offset], "\n")
+	c.counted = offset
+	return c.line
 }
 
 // isYAMLDocumentSeparator matches the separators k8syaml's YAMLReader splits
