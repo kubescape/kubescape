@@ -221,7 +221,14 @@ func normalizeGranularity(value Granularity) (Granularity, error) {
 }
 
 func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet {
-	cs := &ChangeSet{}
+	// Start the always-present buckets empty rather than nil, as the image
+	// vulnerability diff does, so an empty bucket is written as [] in JSON and
+	// YAML instead of null.
+	cs := &ChangeSet{
+		New:       []ControlChange{},
+		Resolved:  []ControlChange{},
+		Unchanged: []ControlChange{},
+	}
 	baseMap := buildMap(base)
 	headMap := buildMap(head)
 	baseSeverity := buildSeverityMap(base)
