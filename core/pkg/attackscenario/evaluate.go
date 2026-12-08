@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 )
@@ -19,6 +20,8 @@ const (
 	maxBindingValueDepth  = 16
 	maxBindingValueNodes  = 4_096
 	maxBindingDomainNodes = 131_072
+	maxEvidenceDepth      = 16
+	maxEvidenceNodes      = 4_096
 )
 
 type missingBinding struct {
@@ -659,9 +662,14 @@ func normalizeFactResult(r FactResult) FactResult {
 	// Providers retain ownership of their result buffers. Always copy the
 	// retained evidence so later provider reuse or mutation cannot change an
 	// already returned evaluation result.
-	evidence := make([]any, retained)
-	for i, value := range r.Evidence[:retained] {
-		evidence[i] = cloneEvidenceValue(value)
+	cloner := evidenceCloner{seen: map[evidenceContainer]struct{}{}}
+	evidence := make([]any, 0, retained)
+	for _, value := range r.Evidence[:retained] {
+		cloned, ok := cloner.clone(value, 0)
+		if !ok {
+			break
+		}
+		evidence = append(evidence, cloned)
 	}
 	r.Evidence = evidence
 	details := make(map[string]any, len(r.Details)+2)
@@ -672,7 +680,18 @@ func normalizeFactResult(r FactResult) FactResult {
 		details[key] = value
 	}
 	r.Details = details
-	if r.evidenceTotal > maxEvidenceItems {
+	if cloner.invalidReason != "" {
+		originalValue, originalStatus := uint8(r.Value), r.Status
+		r.Value, r.Status, r.Reason = Unknown, StatusInputInvalid, "provider_evidence_invalid"
+		r.Evidence = []any{}
+		r.Details["evidenceError"] = cloner.invalidReason
+		r.Details["providerValue"] = originalValue
+		r.Details["providerStatus"] = originalStatus
+	} else if cloner.truncatedReason != "" {
+		r.Details["evidenceTruncated"] = true
+		r.Details["evidenceTotal"] = r.evidenceTotal
+		r.Details["evidenceLimitReason"] = cloner.truncatedReason
+	} else if r.evidenceTotal > maxEvidenceItems {
 		r.Details["evidenceTruncated"] = true
 		r.Details["evidenceTotal"] = r.evidenceTotal
 	}
@@ -702,23 +721,83 @@ func normalizeFactResult(r FactResult) FactResult {
 	return r
 }
 
-func cloneEvidenceValue(value any) any {
+type evidenceContainer struct {
+	kind     reflect.Kind
+	pointer  uintptr
+	length   int
+	capacity int
+}
+
+type evidenceCloner struct {
+	nodes           int
+	seen            map[evidenceContainer]struct{}
+	invalidReason   string
+	truncatedReason string
+}
+
+func (c *evidenceCloner) clone(value any, depth int) (any, bool) {
+	if depth > maxEvidenceDepth {
+		c.truncatedReason = "evidence_depth_limit"
+		return nil, false
+	}
+	c.nodes++
+	if c.nodes > maxEvidenceNodes {
+		c.truncatedReason = "evidence_node_limit"
+		return nil, false
+	}
 	switch value := value.(type) {
 	case map[string]any:
+		if !c.claimContainer(reflect.ValueOf(value)) {
+			return nil, false
+		}
 		cloned := make(map[string]any, len(value))
-		for key, child := range value {
-			cloned[key] = cloneEvidenceValue(child)
+		for _, key := range sortedKeys(value) {
+			child, ok := c.clone(value[key], depth+1)
+			if !ok {
+				return nil, false
+			}
+			cloned[key] = child
 		}
-		return cloned
+		return cloned, true
 	case []any:
-		cloned := make([]any, len(value))
-		for i, child := range value {
-			cloned[i] = cloneEvidenceValue(child)
+		if !c.claimContainer(reflect.ValueOf(value)) {
+			return nil, false
 		}
-		return cloned
+		cloned := make([]any, len(value))
+		for i := range value {
+			child, ok := c.clone(value[i], depth+1)
+			if !ok {
+				return nil, false
+			}
+			cloned[i] = child
+		}
+		return cloned, true
+	case nil, bool, string,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64, json.Number:
+		return value, true
 	default:
-		return value
+		c.invalidReason = "unsupported_evidence_value"
+		return nil, false
 	}
+}
+
+func (c *evidenceCloner) claimContainer(value reflect.Value) bool {
+	pointer := value.Pointer()
+	if pointer == 0 {
+		return true
+	}
+	key := evidenceContainer{kind: value.Kind(), pointer: pointer, length: value.Len()}
+	if value.Kind() == reflect.Slice {
+		key.capacity = value.Cap()
+	}
+	if _, exists := c.seen[key]; exists {
+		c.invalidReason = "cyclic_or_shared_evidence"
+		return false
+	}
+	c.seen[key] = struct{}{}
+	return true
 }
 
 func unknownExpression(name, reason string) expressionResult {

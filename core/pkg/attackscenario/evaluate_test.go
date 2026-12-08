@@ -762,6 +762,53 @@ func TestNormalizeFactResultDeepCopiesNestedProviderEvidence(t *testing.T) {
 	}
 }
 
+func TestNormalizeFactResultRejectsCyclicProviderEvidence(t *testing.T) {
+	cyclic := map[string]any{}
+	cyclic["self"] = cyclic
+	got := normalizeFactResult(FactResult{Value: True, Evidence: []any{cyclic}})
+	if got.Value != Unknown || got.Status != StatusInputInvalid || got.Reason != "provider_evidence_invalid" {
+		t.Fatalf("cyclic evidence result = %#v", got)
+	}
+	if got.Details["evidenceError"] != "cyclic_or_shared_evidence" || len(got.Evidence) != 0 {
+		t.Fatalf("cyclic evidence metadata = details:%#v evidence:%#v", got.Details, got.Evidence)
+	}
+}
+
+func TestNormalizeFactResultRejectsSharedProviderEvidence(t *testing.T) {
+	shared := map[string]any{"id": "shared"}
+	got := normalizeFactResult(FactResult{Value: True, Evidence: []any{
+		map[string]any{"left": shared, "right": shared},
+	}})
+	if got.Value != Unknown || got.Status != StatusInputInvalid || got.Details["evidenceError"] != "cyclic_or_shared_evidence" {
+		t.Fatalf("shared evidence result = %#v", got)
+	}
+}
+
+func TestNormalizeFactResultBoundsEvidenceDepth(t *testing.T) {
+	root := map[string]any{}
+	cursor := root
+	for i := 0; i < maxEvidenceDepth+1; i++ {
+		next := map[string]any{}
+		cursor["next"] = next
+		cursor = next
+	}
+	got := normalizeFactResult(FactResult{Value: True, Evidence: []any{root}})
+	if got.Value != True || got.Details["evidenceTruncated"] != true || got.Details["evidenceLimitReason"] != "evidence_depth_limit" {
+		t.Fatalf("depth-bounded evidence result = %#v", got)
+	}
+}
+
+func TestNormalizeFactResultBoundsEvidenceNodes(t *testing.T) {
+	items := make([]any, maxEvidenceNodes)
+	for i := range items {
+		items[i] = i
+	}
+	got := normalizeFactResult(FactResult{Value: True, Evidence: []any{items}})
+	if got.Value != True || got.Details["evidenceTruncated"] != true || got.Details["evidenceLimitReason"] != "evidence_node_limit" {
+		t.Fatalf("node-bounded evidence result = %#v", got)
+	}
+}
+
 func TestSummariesByScenarioGroupsDefinitionsWithTheSameName(t *testing.T) {
 	report := Report{Results: []Result{
 		{Scenario: "same", Verdict: True.String()},
