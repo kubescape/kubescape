@@ -21,8 +21,13 @@ const (
 	maxBindingValueDepth  = 16
 	maxBindingValueNodes  = 4_096
 	maxBindingDomainNodes = 131_072
-	maxEvidenceDepth      = 16
-	maxEvidenceNodes      = 4_096
+	// maxBindingCopyNodes bounds the aggregate size of detached binding values
+	// materialized across Cartesian candidate rows. Per-value and per-domain
+	// limits alone are insufficient because the same large value can otherwise
+	// be copied into every row of a wide product.
+	maxBindingCopyNodes = maxBindingDomainNodes
+	maxEvidenceDepth    = 16
+	maxEvidenceNodes    = 4_096
 )
 
 type missingBinding struct {
@@ -176,7 +181,15 @@ func definitionCeiling(def Definition) (Value, []string, bool) {
 	}
 	nodes := 0
 	var nonSnapshot []string
+	stepIDs := make(map[string]struct{}, len(def.Steps))
 	for _, step := range def.Steps {
+		if !stepIDPattern.MatchString(step.ID) || len(step.ID) > 128 {
+			return Unknown, nil, false
+		}
+		if _, duplicate := stepIDs[step.ID]; duplicate {
+			return Unknown, nil, false
+		}
+		stepIDs[step.ID] = struct{}{}
 		seen, valid := inspectExpression(step.Require, 0, &nodes)
 		if !valid {
 			return Unknown, nil, false
@@ -526,9 +539,6 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 		truncated = truncated || domain.Truncated
 		domains[name] = domain
 	}
-	if hasEmpty {
-		return nil, false, empty
-	}
 	for _, name := range names {
 		domain := domains[name]
 		if !bindingValuesValid(domain.Values) {
@@ -537,27 +547,48 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 			}
 		}
 	}
+	if hasEmpty {
+		return nil, false, empty
+	}
 	if blockingIssue.Incomplete || blockingIssue.Truncated {
 		return nil, truncated, blockingIssue
 	}
+	valueNodes := make(map[string][]int, len(names))
 	for _, name := range names {
 		domain := domains[name]
 		var valuesTruncated bool
 		domain.Values, valuesTruncated = sortedValues(domain.Values, limit)
 		truncated = truncated || valuesTruncated
 		domains[name] = domain
+		counts := make([]int, len(domain.Values))
+		for i, value := range domain.Values {
+			counts[i] = bindingValueNodeCount(value)
+		}
+		valueNodes[name] = counts
 	}
 	productTruncated := false
+	copyBudgetTruncated := false
+	copiedNodes := 0
 	if len(names) == 0 {
 		out = []map[string]any{{}}
 	} else {
 		indices := make([]int, len(names))
 		for {
+			rowNodes := 1 // account for the row map itself
+			for i, name := range names {
+				rowNodes += valueNodes[name][indices[i]]
+			}
+			if rowNodes > maxBindingCopyNodes-copiedNodes {
+				productTruncated = true
+				copyBudgetTruncated = true
+				break
+			}
 			row := make(map[string]any, len(names))
 			for i, name := range names {
 				row[name] = cloneBindingValue(domains[name].Values[indices[i]])
 			}
 			out = append(out, row)
+			copiedNodes += rowNodes
 
 			cursor := len(indices) - 1
 			for cursor >= 0 {
@@ -580,6 +611,9 @@ func enumerate(def Definition, binder Binder, opt Options) (out []map[string]any
 	truncated = truncated || productTruncated
 	if incompleteIssue.Incomplete {
 		return out, truncated, incompleteIssue
+	}
+	if copyBudgetTruncated {
+		return out, truncated, bindingIssue{Name: "_search", Reason: "binding_copy_budget_reached", Truncated: true}
 	}
 	return out, truncated, truncatedIssue
 }
@@ -1115,6 +1149,24 @@ func sortedValues(values []any, limit int) ([]any, bool) {
 func bindingValueValid(value any) bool {
 	valueNodes, domainNodes := 0, 0
 	return inspectBindingValue(value, 0, &valueNodes, &domainNodes)
+}
+
+// bindingValueNodeCount is called only after bounded validation succeeds.
+// Counting every occurrence mirrors cloneBindingValue, including shared
+// subtrees, and makes the aggregate copy budget deterministic.
+func bindingValueNodeCount(value any) int {
+	nodes := 1
+	switch value := value.(type) {
+	case map[string]any:
+		for _, child := range value {
+			nodes += bindingValueNodeCount(child)
+		}
+	case []any:
+		for _, child := range value {
+			nodes += bindingValueNodeCount(child)
+		}
+	}
+	return nodes
 }
 
 func bindingValuesValid(values []any) bool {

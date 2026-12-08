@@ -378,6 +378,22 @@ func TestInvalidPopulatedDomainTakesPriorityOverEmptySearchBlocker(t *testing.T)
 	}
 }
 
+func TestInvalidBindingIsNotHiddenByCompleteEmptyDomain(t *testing.T) {
+	def := Definition{
+		Name: "invalid-with-empty", Impact: "recon", Ceiling: True,
+		Bind: map[string]Binding{
+			"empty":   {Values: []any{}},
+			"invalid": {Values: []any{map[string]string{"name": "not-json-shaped"}}},
+		},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, panicProvider{}, nil, Options{}, "", "")
+	got := report.Results[0]
+	if got.Status != StatusInputInvalid || got.Reason != "binding_domain_invalid" || got.Steps[0].Reason != "binding_value_invalid" {
+		t.Fatalf("invalid domain hidden by empty domain: %#v", got)
+	}
+}
+
 func TestBinderTruncationPreservesSourceAndReason(t *testing.T) {
 	def := Definition{
 		Name: "binder-truncated", Impact: "recon", Ceiling: True,
@@ -500,6 +516,52 @@ func TestReportBindingsAreDetachedFromInputAndOtherRows(t *testing.T) {
 	first["name"] = "redacted"
 	if second["name"] != "original" || nested["metadata"].(map[string]any)["name"] != "original" {
 		t.Fatalf("binding mutation leaked: first=%#v second=%#v input=%#v", first, second, nested)
+	}
+}
+
+func TestCartesianBindingCopiesRespectAggregateNodeBudget(t *testing.T) {
+	large := make([]any, 600)
+	for i := range large {
+		large[i] = map[string]any{"index": i}
+	}
+	largeValues := make([]any, 100)
+	variants := make([]any, 100)
+	for i := range variants {
+		largeValues[i] = large
+		variants[i] = i
+	}
+	def := Definition{
+		Name: "aggregate-copy-budget", Impact: "recon", Ceiling: True, MaxBindings: 10_000,
+		Bind: map[string]Binding{
+			"large":   {Values: largeValues},
+			"variant": {Values: variants},
+		},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{MaxResults: 10_001}, "", "")
+	if report.Complete {
+		t.Fatalf("aggregate copy budget did not mark report incomplete: %#v", report.Summary)
+	}
+	expectedRows := maxBindingCopyNodes / (1 + bindingValueNodeCount(large) + bindingValueNodeCount(variants[0]))
+	if len(report.Results) != expectedRows+1 { // retained rows plus one truncation sentinel
+		t.Fatalf("materialized %d results, want %d bounded rows plus gap", len(report.Results), expectedRows)
+	}
+	gapCount, trueCount := 0, 0
+	for _, result := range report.Results {
+		switch {
+		case result.Truncated && result.Reason == "binding_search_truncated":
+			if result.Steps[0].Details["reason"] != "binding_copy_budget_reached" {
+				t.Fatalf("copy-budget gap details = %#v", result.Steps[0].Details)
+			}
+			gapCount++
+		case result.Verdict == True.String():
+			trueCount++
+		default:
+			t.Fatalf("unexpected bounded candidate = %#v", result)
+		}
+	}
+	if gapCount != 1 || trueCount != expectedRows {
+		t.Fatalf("bounded results: true=%d gap=%d, want true=%d gap=1", trueCount, gapCount, expectedRows)
 	}
 }
 
@@ -982,6 +1044,24 @@ func TestGeneratedExclusionIDCannotCollideWithAuthoredStepID(t *testing.T) {
 	}
 	if report.Results[0].Steps[0].ID != "exclude-001" || report.Results[0].Steps[1].ID != "exclude:001" {
 		t.Fatalf("step IDs = %#v", report.Results[0].Steps)
+	}
+}
+
+func TestDirectDefinitionRejectsInvalidAndDuplicateStepIDs(t *testing.T) {
+	for name, steps := range map[string][]Step{
+		"reserved-generated-id": {{ID: "exclude:001", Require: map[string]any{"fact": "t"}}},
+		"duplicate-id": {
+			{ID: "same", Require: map[string]any{"fact": "t"}},
+			{ID: "same", Require: map[string]any{"fact": "t"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			def := Definition{Name: name, Impact: "recon", Ceiling: True, Steps: steps}
+			report := Evaluate([]Definition{def}, panicProvider{}, nil, Options{}, "", "")
+			if len(report.Results) != 1 || report.Results[0].Status != StatusInputInvalid || report.Results[0].Reason != "definition_invalid" {
+				t.Fatalf("direct definition = %#v, want definition_invalid", report.Results)
+			}
+		})
 	}
 }
 
