@@ -12,10 +12,9 @@
       {"id": "actor-creates-cr", "reason": "fixture_true", "verdict": "TRUE"},
       {"id": "operator-can-read-secrets", "reason": "fixture_true", "verdict": "TRUE"},
       {"id": "operator-can-watch-kind", "reason": "fixture_true", "verdict": "TRUE"},
-      {"id": "cross-namespace-secret-reference", "reason": "fixture_true", "verdict": "TRUE"},
-      {"id": "author-controlled-destination", "reason": "fixture_true", "verdict": "TRUE"},
+              {"id": "operator-schema-capabilities", "reason": "fixture_true", "verdict": "TRUE"},
       {"id": "controller-follows-reference", "reason": "outside_static_snapshot", "verdict": "UNKNOWN"},
-      {"id": "exclude-001", "reason": "fixture_actor_cannot_read_secret", "verdict": "FALSE"}
+              {"id": "exclude:001", "reason": "fixture_actor_cannot_read_secret", "verdict": "FALSE"}
     ],
     "verdict": "UNKNOWN"
   },
@@ -30,10 +29,9 @@
       {"id": "actor-creates-cr", "reason": "fixture_create_denied", "verdict": "FALSE"},
       {"id": "operator-can-read-secrets", "reason": "fixture_true", "verdict": "TRUE"},
       {"id": "operator-can-watch-kind", "reason": "fixture_true", "verdict": "TRUE"},
-      {"id": "cross-namespace-secret-reference", "reason": "fixture_true", "verdict": "TRUE"},
-      {"id": "author-controlled-destination", "reason": "fixture_true", "verdict": "TRUE"},
+              {"id": "operator-schema-capabilities", "reason": "fixture_true", "verdict": "TRUE"},
       {"id": "controller-follows-reference", "reason": "outside_static_snapshot", "verdict": "UNKNOWN"},
-      {"id": "exclude-001", "reason": "fixture_actor_cannot_read_secret", "verdict": "FALSE"}
+              {"id": "exclude:001", "reason": "fixture_actor_cannot_read_secret", "verdict": "FALSE"}
     ],
     "verdict": "FALSE"
   },
