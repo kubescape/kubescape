@@ -928,6 +928,29 @@ func TestBindingValueTraversalIsBoundedBeforeSorting(t *testing.T) {
 	}
 }
 
+func TestNonJSONBindingValuesAreRejectedWithEncodableReports(t *testing.T) {
+	for name, value := range map[string]any{
+		"function": func() {},
+		"channel":  make(chan int),
+		"nan":      math.NaN(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			def := Definition{
+				Name: "non-json-binding", Impact: "recon", Ceiling: True,
+				Bind:  map[string]Binding{"subject": {Values: []any{value}}},
+				Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+			}
+			report := Evaluate([]Definition{def}, panicProvider{}, nil, Options{}, "", "")
+			if len(report.Results) != 1 || report.Results[0].Status != StatusInputInvalid || report.Results[0].Reason != "binding_domain_invalid" {
+				t.Fatalf("non-JSON binding report = %#v", report)
+			}
+			if _, err := json.Marshal(report); err != nil {
+				t.Fatalf("invalid binding escaped into public report: %v", err)
+			}
+		})
+	}
+}
+
 func TestOversizedBindingMapIsRejected(t *testing.T) {
 	oversized := make(map[string]any, maxBindingValueNodes)
 	for i := 0; i < maxBindingValueNodes; i++ {
@@ -944,6 +967,21 @@ func TestExclusionIDsRemainDistinctBeyondThreeDigits(t *testing.T) {
 	}
 	if got := threeDigits(1000); got != "1000" {
 		t.Fatalf("threeDigits(1000) = %q", got)
+	}
+}
+
+func TestGeneratedExclusionIDCannotCollideWithAuthoredStepID(t *testing.T) {
+	def := Definition{
+		Name: "exclusion-id", Impact: "recon", Ceiling: True,
+		Steps:   []Step{{ID: "exclude-001", Require: map[string]any{"fact": "t"}}},
+		Exclude: []map[string]any{{"fact": "f"}},
+	}
+	report := Evaluate([]Definition{def}, tableProvider{"t": True, "f": False}, nil, Options{}, "", "")
+	if len(report.Results) != 1 || len(report.Results[0].Steps) != 2 {
+		t.Fatalf("exclusion result = %#v", report.Results)
+	}
+	if report.Results[0].Steps[0].ID != "exclude-001" || report.Results[0].Steps[1].ID != "exclude:001" {
+		t.Fatalf("step IDs = %#v", report.Results[0].Steps)
 	}
 }
 

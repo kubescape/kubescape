@@ -376,7 +376,9 @@ func evaluateDefinition(def Definition, provider Provider, binder Binder, opt Op
 		for i, expr := range def.Exclude {
 			r := evalExpression(expr, bindings, provider)
 			hasInvalid = hasInvalid || r.Status == StatusInputInvalid
-			result.Steps = append(result.Steps, newStepResult("exclude-"+threeDigits(i+1), true, r))
+			// ':' is outside the authored step-ID grammar, so generated exclusion
+			// rows cannot collide with a user-authored step such as exclude-001.
+			result.Steps = append(result.Steps, newStepResult("exclude:"+threeDigits(i+1), true, r))
 			excludeValues = append(excludeValues, r.Value)
 			result.Missing = append(result.Missing, r.Missing...)
 		}

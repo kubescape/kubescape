@@ -158,8 +158,9 @@ type Domain struct {
 }
 
 // Binder returns at most limit finite JSON-shaped values for a binding source.
-// When Truncated is true, Values must be a deterministic subset for the same
-// immutable snapshot, source, and limit.
+// For the same immutable snapshot, source, and limit, both the selected subset
+// and its order must be independent of producer observation order. A Binder
+// applies its canonical selection before truncating to limit.
 type Binder interface {
 	Domain(source string, limit int) Domain
 }
