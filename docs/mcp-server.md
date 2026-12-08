@@ -316,6 +316,57 @@ The assessment is made from the workload object as it is stored. For a controlle
 }
 ```
 
+#### `what_to_fix_first`
+
+Answer "what should I fix first, and why?" from the vulnerability reports Kubescape has already stored. The tool ranks workloads by their most urgent vulnerability and says, for each one, why it is ranked where it is. It is read-only and never starts a scan.
+
+Each finding gets points for five signals, as described in the [Fix What Matters proposal](https://github.com/kubescape/designs-and-proposals/blob/main/proposals/fix-what-matters.md):
+
+| Signal | Where it comes from | Points |
+|--------|---------------------|--------|
+| Severity | The vulnerability report | Critical 40, High 30, Medium 15, Low 5 |
+| Loaded | Whether the package is in the workload's filtered (relevancy) report | yes 30, unknown 15, no 0 |
+| Exposure | Services, Ingresses and Gateway API routes (`external`), then NetworkPolicies (`open` or `isolated`) | external 25, open 15, unknown 10, isolated 0 |
+| Blast radius | What the workload's ServiceAccount can do, from the RBAC analysis used by `include_identity` above | cluster 25, namespace 15, unknown 8, none 0 |
+| Fixable | Whether a fixed version exists | 10 |
+
+A workload's score is the score of its most urgent finding. Ties are broken by severity and then by namespace, kind and name, so the order is the same on every call. A signal that cannot be determined is `unknown`, gets middle points and carries a `reason`. It is never reported as safe. Known-exploited (KEV) and EPSS data are not stored in the cluster yet, so the response lists `exploited` under `signals_not_used`.
+
+"Loaded" pairs each workload container's filtered report with the full report of its image. A vulnerability is `yes` when the filtered report has it, `no` when only the full report has it and runtime profiling is complete, and `unknown` while profiling is still running or when relevancy is turned off.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `namespace` | string | No | Only rank workloads in this namespace (default: cluster-wide) |
+| `min_severity` | string | No | Lowest severity to consider: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `limit` | number | No | Workloads to return, 1 to 50 (default 10) |
+| `top_findings` | number | No | Findings to list per workload, 0 to 20 (default 3). The `findings` counts always cover every finding. |
+
+When the ranking has more workloads than `limit`, `truncated` is `true` and `narrow_with` gives the number of workloads per namespace, so a client can ask about one namespace instead of raising `limit`.
+
+**Example response (shortened):**
+```json
+{
+  "scope": {"namespace": "all namespaces", "min_severity": "High"},
+  "total": 23, "returned": 1, "truncated": true,
+  "narrow_with": {"namespace": {"bench": 21, "demo": 2}},
+  "items": [
+    {
+      "rank": 1,
+      "score": 130,
+      "workload": {"namespace": "bench", "kind": "Deployment", "name": "grafana"},
+      "exposure": {"value": "external", "via": ["NodePort bench/grafana"]},
+      "blast_radius": {"value": "cluster", "via": ["ServiceAccount bench/sa-admin"], "reason": "can act as cluster-admin"},
+      "findings": {"total": 271, "critical_high": 271, "loaded": 196, "loaded_fixable": 169},
+      "top_findings": [
+        {"id": "CVE-2023-24531", "package": "stdlib", "version": "go1.20.4", "severity": "Critical", "fixable": true, "fixed_in": "1.21.0-0", "loaded": "yes", "container": "grafana", "score": 130}
+      ]
+    }
+  ],
+  "signals_not_used": [{"signal": "exploited", "reason": "..."}]
+}
+```
+
 ### Configuration Tools
 
 #### `list_configuration_security_scan_manifests`
