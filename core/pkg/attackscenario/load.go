@@ -163,7 +163,10 @@ func compile(raw []byte, reviewed bool, source string) (Definition, error) {
 	if err := dec.Decode(&doc); err != nil {
 		return Definition{}, fmt.Errorf("yaml_decode_failed: %w", err)
 	}
-	var trailing any
+	// Decode only the representation node for a trailing document. Decoding
+	// into any would materialize attacker-controlled values (including alias
+	// expansion) before we reject the second document below.
+	var trailing yaml.Node
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		if err == nil {
 			return Definition{}, errors.New("multiple_yaml_documents_not_allowed")

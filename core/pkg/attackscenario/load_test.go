@@ -167,11 +167,12 @@ spec:
 		t.Fatalf("valid strict fixture failed: %v", err)
 	}
 	cases := map[string]string{
-		"unknown-field":      strings.Replace(valid, "  impact: recon", "  impact: recon\n  surprise: true", 1),
-		"duplicate-step":     valid + "    - id: check\n      require:\n        fact: rbac.directlyAllows\n",
-		"multiple-documents": valid + "---\n" + valid,
-		"yaml-alias":         strings.Replace(valid, "description: strict fixture", "description: &desc strict fixture", 1),
-		"mixed-expression":   strings.Replace(valid, "        fact: rbac.directlyAllows", "        fact: rbac.directlyAllows\n        all: []", 1),
+		"unknown-field":            strings.Replace(valid, "  impact: recon", "  impact: recon\n  surprise: true", 1),
+		"duplicate-step":           valid + "    - id: check\n      require:\n        fact: rbac.directlyAllows\n",
+		"multiple-documents":       valid + "---\n" + valid,
+		"multiple-documents-alias": valid + "---\nanchor: &value [one, two]\ncopy: *value\n",
+		"yaml-alias":               strings.Replace(valid, "description: strict fixture", "description: &desc strict fixture", 1),
+		"mixed-expression":         strings.Replace(valid, "        fact: rbac.directlyAllows", "        fact: rbac.directlyAllows\n        all: []", 1),
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
