@@ -58,6 +58,92 @@ func TestKubescapeRuntimeRBACCanUsesCollectedRules(t *testing.T) {
 	}
 }
 
+func TestBuiltInSecretScenarioUsesRealKubescapeRuntime(t *testing.T) {
+	actor := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata": map[string]any{"namespace": "team", "name": "actor"},
+	})
+	operator := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata": map[string]any{"namespace": "operators", "name": "controller"},
+	})
+	writer := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+		"metadata": map[string]any{"namespace": "team", "name": "widget-writer"},
+		"rules": []any{map[string]any{
+			"apiGroups": []any{"apps.example.io"}, "resources": []any{"widgets"}, "verbs": []any{"create"},
+		}},
+	})
+	writerBinding := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+		"metadata": map[string]any{"namespace": "team", "name": "actor-writes-widgets"},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "widget-writer"},
+		"subjects": []any{map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"}},
+	})
+	operatorRole := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+		"metadata": map[string]any{"name": "widget-operator"},
+		"rules": []any{
+			map[string]any{"apiGroups": []any{""}, "resources": []any{"secrets"}, "verbs": []any{"get"}},
+			map[string]any{"apiGroups": []any{"apps.example.io"}, "resources": []any{"widgets"}, "verbs": []any{"watch"}},
+		},
+	})
+	operatorBinding := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+		"metadata": map[string]any{"name": "widget-operator"},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "widget-operator"},
+		"subjects": []any{map[string]any{"kind": "ServiceAccount", "namespace": "operators", "name": "controller"}},
+	})
+	crd := testResource(map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+		"metadata": map[string]any{"name": "widgets.apps.example.io"},
+		"spec": map[string]any{
+			"group": "apps.example.io", "scope": "Namespaced",
+			"names": map[string]any{"kind": "Widget", "plural": "widgets"},
+			"versions": []any{map[string]any{
+				"name": "v1", "served": true, "storage": true,
+				"schema": map[string]any{"openAPIV3Schema": map[string]any{
+					"type": "object", "properties": map[string]any{
+						"spec": map[string]any{"type": "object", "properties": map[string]any{
+							"secretRef": map[string]any{"type": "object", "properties": map[string]any{
+								"namespace": map[string]any{"type": "string"},
+							}},
+							"baseUrl": map[string]any{"type": "string"},
+						}},
+					},
+				}},
+			}},
+		},
+	})
+	session := testSession(actor, operator, writer, writerBinding, operatorRole, operatorBinding, crd)
+	markListed(session, rbacRequirements...)
+	markListed(session, serviceAccountRequirement, crdRequirement)
+	runtime := newFullRuntime(session)
+	definitions, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := Evaluate(definitions, runtime, runtime, Options{}, "fixture-input", "fixture-context")
+	for _, result := range report.Results {
+		steps := make(map[string]string, len(result.Steps))
+		for _, step := range result.Steps {
+			steps[step.ID] = step.Verdict
+		}
+		if steps["actor-creates-cr"] != True.String() ||
+			steps["operator-can-read-secrets"] != True.String() ||
+			steps["operator-can-watch-kind"] != True.String() ||
+			steps["operator-schema-capabilities"] != True.String() ||
+			steps["exclude:001"] != False.String() {
+			continue
+		}
+		if steps["controller-follows-reference"] != Unknown.String() || result.Verdict != Unknown.String() {
+			t.Fatalf("matched runtime row = %+v, want external step and scenario UNKNOWN", result)
+		}
+		return
+	}
+	t.Fatalf("no runtime row preserved the real RBAC subject and CRD resource shapes: %+v", report.Results)
+}
+
 func TestKubescapeRuntimeNetworkAndTokenUseCollectedPods(t *testing.T) {
 	namespace := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"},
@@ -275,6 +361,39 @@ func TestPolicyRuleAllowsNamedResourcesWithoutOverclaiming(t *testing.T) {
 	base, allowed = policyRuleAllows(verbs, groups, resources, []string{"*"}, "get", "", "secrets", "operator-token")
 	if !base || allowed {
 		t.Fatalf("literal resourceNames wildcard = base %v allowed %v, want base match without name match", base, allowed)
+	}
+}
+
+func TestRBACNameLimitedEvidenceIsJSONShaped(t *testing.T) {
+	actor := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"namespace": "team", "name": "actor"},
+	})
+	role := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+		"metadata": map[string]any{"namespace": "team", "name": "secret-reader"},
+		"rules": []any{map[string]any{
+			"apiGroups": []any{""}, "resources": []any{"secrets"}, "resourceNames": []any{"operator-token"}, "verbs": []any{"get"},
+		}},
+	})
+	binding := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+		"metadata": map[string]any{"namespace": "team", "name": "secret-reader"},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "secret-reader"},
+		"subjects": []any{map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"}},
+	})
+	session := testSession(actor, role, binding)
+	markListed(session, rbacRequirements...)
+	runtime := newFullRuntime(session)
+	got := runtime.Evaluate("rbac.directlyAllows", map[string]any{
+		"subject": map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"},
+		"verb":    "get", "resource": "secrets", "namespace": "team",
+	})
+	normalized := normalizeFactResult(got)
+	if normalized.Value != Unknown || normalized.Reason != "rbac_resource_name_required" || normalized.Status != StatusInputMissing {
+		t.Fatalf("normalized name-limited RBAC result = %+v", normalized)
+	}
+	if len(normalized.Evidence) != 1 {
+		t.Fatalf("name-limited RBAC evidence = %#v", normalized.Evidence)
 	}
 }
 
@@ -790,6 +909,7 @@ func TestKubescapeRuntimeVulnerabilityProviderIsInjectedNotCollected(t *testing.
 	pod := testPod("target", "10.0.0.11")
 	session := testSession(pod)
 	runtime := NewKubescapeRuntimeWithInputs(session, RuntimeInputs{Vulnerabilities: fixtureVulnerabilitySource{
+		kind: "Pod", namespace: "team", name: "target",
 		observation: VulnerabilityObservation{
 			Findings: []VulnerabilityFinding{{ID: "CVE-TEST-3", Severity: "Critical"}}, Complete: true,
 		},

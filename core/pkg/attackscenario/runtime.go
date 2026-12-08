@@ -724,7 +724,7 @@ func (r *KubescapeRuntime) evaluateRBAC(args map[string]any) FactResult {
 		}
 		if baseMatch && resourceName == "" && len(scoped.Rule.ResourceNames) > 0 {
 			nameLimitedEvidence = append(nameLimitedEvidence, map[string]any{
-				"namespace": scoped.Namespace, "resourceNames": append([]string(nil), scoped.Rule.ResourceNames...),
+				"namespace": scoped.Namespace, "resourceNames": jsonStringValues(scoped.Rule.ResourceNames),
 			})
 		}
 	}
@@ -831,13 +831,17 @@ func (r *KubescapeRuntime) evaluateCRDSchema(args map[string]any) FactResult {
 		return invalidFact("invalid_crd_query")
 	}
 	present, open, version := schemaFieldsState(resource.GetObject(), paths)
+	var jsonMatches []any
+	if len(matches) > 1 {
+		jsonMatches = jsonStringValues(matches)
+	}
 	if present {
 		evidence := map[string]any{"crd": resource.GetName(), "servedVersion": version}
 		if len(matches) == 1 {
 			evidence["field"] = matches[0]
 			return trueFact("crd_schema_field_present", []any{evidence})
 		} else {
-			evidence["fields"] = matches
+			evidence["fields"] = jsonMatches
 		}
 		return trueFact("crd_schema_fields_present_in_served_version", []any{evidence})
 	}
@@ -846,7 +850,7 @@ func (r *KubescapeRuntime) evaluateCRDSchema(args map[string]any) FactResult {
 		if len(matches) == 1 {
 			details["field"] = matches[0]
 		} else {
-			details["fields"] = matches
+			details["fields"] = jsonMatches
 		}
 		return unknownFact("crd_schema_permits_unknown_fields", details)
 	}
@@ -1186,6 +1190,14 @@ func workloadKey(kind, namespace, name string) string { return kind + "/" + name
 func stringArg(args map[string]any, key string) (string, bool) {
 	value, ok := args[key].(string)
 	return value, ok && value != ""
+}
+
+func jsonStringValues(values []string) []any {
+	result := make([]any, len(values))
+	for i, value := range values {
+		result[i] = value
+	}
+	return result
 }
 
 func schemaMatchesArg(args map[string]any) ([]string, [][]string, bool) {
