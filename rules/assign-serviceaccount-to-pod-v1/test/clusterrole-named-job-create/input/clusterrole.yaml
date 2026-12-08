@@ -1,0 +1,9 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: named-job-creator
+rules:
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  resourceNames: ["migrate"]
+  verbs: ["create"]

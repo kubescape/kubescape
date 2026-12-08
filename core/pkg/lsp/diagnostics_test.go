@@ -229,3 +229,35 @@ func TestAFindingAfterAnEmptyDocumentIsOnItsOwnResource(t *testing.T) {
 		})
 	}
 }
+
+type externalScannerFunc func(context.Context, core.LocalInput) (*core.ScanResult, error)
+
+func (f externalScannerFunc) Scan(ctx context.Context, in core.LocalInput) (*core.ScanResult, error) {
+	return f(ctx, in)
+}
+
+func TestScanWith_ExternalScannerWithoutFinalizerRetainsDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(podManifest("a", false)), 0o600))
+
+	realRes, err := realScanner(t).Scan(context.Background(), core.LocalInput{Paths: []string{dir}})
+	require.NoError(t, err)
+
+	// Simulate an external Scanner implementation that returns a ScanResult
+	// with populated Session/Coverage without setting the unexported finalize.
+	custom := externalScannerFunc(func(context.Context, core.LocalInput) (*core.ScanResult, error) {
+		return &core.ScanResult{
+			Session:  realRes.Session,
+			Coverage: realRes.Coverage,
+		}, nil
+	})
+
+	out, err := scanWith(custom)(context.Background(), []string{dir})
+	require.NoError(t, err)
+	assert.NotEmpty(t, out.byFile[path], "diagnostics must be retained")
+	assert.NotEmpty(t, out.findings[path], "hover findings must be retained")
+
+	_, jsonErr := (&core.ScanResult{Session: realRes.Session}).JSON()
+	require.ErrorContains(t, jsonErr, "missing finalizer")
+}

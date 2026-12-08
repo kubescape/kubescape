@@ -35,8 +35,10 @@ const (
 type server struct {
 	protocol.UnimplementedServer
 
-	scan     func(ctx context.Context, paths []string) (scanFindings, error)
-	debounce time.Duration
+	scan         func(ctx context.Context, paths []string) (scanFindings, error)
+	fix          fixPlanner
+	debounce     time.Duration
+	scanOnChange bool
 
 	docs *documentStore
 
@@ -67,14 +69,16 @@ func newServer(scan func(context.Context, []string) (scanFindings, error), debou
 // its parameters are looked at: the server does not pretend to handle a method it
 // does not implement.
 var supported = map[string]bool{
-	protocol.MethodInitialize:            true,
-	protocol.MethodInitialized:           true,
-	protocol.MethodShutdown:              true,
-	protocol.MethodExit:                  true,
-	protocol.MethodTextDocumentDidOpen:   true,
-	protocol.MethodTextDocumentDidChange: true,
-	protocol.MethodTextDocumentDidSave:   true,
-	protocol.MethodTextDocumentDidClose:  true,
+	protocol.MethodInitialize:             true,
+	protocol.MethodInitialized:            true,
+	protocol.MethodShutdown:               true,
+	protocol.MethodExit:                   true,
+	protocol.MethodTextDocumentDidOpen:    true,
+	protocol.MethodTextDocumentDidChange:  true,
+	protocol.MethodTextDocumentDidSave:    true,
+	protocol.MethodTextDocumentDidClose:   true,
+	protocol.MethodTextDocumentHover:      true,
+	protocol.MethodTextDocumentCodeAction: true,
 }
 
 // handler is the handler of the connection: the protocol's dispatch, with the
@@ -133,12 +137,20 @@ func (s *server) Initialize(_ context.Context, params *protocol.InitializeParams
 	save := protocol.Boolean(true) // a save is reported, without its text
 	full := protocol.TextDocumentSyncKindFull
 	open := true
+	hover := protocol.Boolean(true)
 	return &protocol.InitializeResult{
 		Capabilities: protocol.ServerCapabilities{
 			TextDocumentSync: &protocol.TextDocumentSyncOptions{
 				OpenClose: &open,
-				Change:    &full, // to follow document versions; the text is not used
+				Change:    &full,
 				Save:      save,
+			},
+			HoverProvider: hover,
+			CodeActionProvider: &protocol.CodeActionOptions{
+				CodeActionKinds: []protocol.CodeActionKind{
+					protocol.CodeActionKindQuickFix,
+					protocol.CodeActionKindSourceFixAll,
+				},
 			},
 		},
 		ServerInfo: protocol.ServerInfo{Name: "kubescape"},
@@ -185,6 +197,7 @@ func (s *server) Initialized(context.Context, *protocol.InitializedParams) error
 	}
 	s.coord = newCoordinator(s.docs, s.roots, s.scan, client.PublishDiagnostics)
 	s.coord.notify = client.ShowMessage
+	s.coord.scanOnChange = s.scanOnChange
 	if s.debounce > 0 {
 		s.coord.debounce = s.debounce
 	}
@@ -255,7 +268,7 @@ func (s *server) DidOpen(_ context.Context, params *protocol.DidOpenTextDocument
 	// restores one after a restart. Its lines aren't the file's, so it is left
 	// as it is until it is saved, like a document changed since its last save.
 	dirty := !matchesDisk(path, item.Text)
-	s.docs.open(string(item.URI), path, item.Version, dirty)
+	s.docs.openWithText(string(item.URI), path, item.Text, item.Version, dirty)
 	if didOpenBeforeReverifyHook != nil {
 		didOpenBeforeReverifyHook(path)
 	}
@@ -263,7 +276,7 @@ func (s *server) DidOpen(_ context.Context, params *protocol.DidOpenTextDocument
 	// comparison and registration, re-verify and mark the document dirty so it
 	// is not left observed as clean while differing from disk.
 	if !dirty && !matchesDisk(path, item.Text) {
-		s.docs.change(path, item.Version)
+		s.docs.changeWithText(path, item.Text, item.Version)
 	}
 	return nil
 }
@@ -280,36 +293,73 @@ func matchesDisk(path, text string) bool {
 	if data, err = textencoding.DecodeUTF16(data); err != nil {
 		return false
 	}
-	normalize := func(s string) string {
-		return strings.ReplaceAll(strings.TrimPrefix(s, "\ufeff"), "\r\n", "\n")
-	}
-	return normalize(string(data)) == normalize(text)
+	return normalizeTextForDiskCompare(string(data)) == normalizeTextForDiskCompare(text)
+}
+
+func normalizeTextForDiskCompare(s string) string {
+	return strings.ReplaceAll(strings.TrimPrefix(s, "\ufeff"), "\r\n", "\n")
 }
 
 func (s *server) DidChange(_ context.Context, params *protocol.DidChangeTextDocumentParams) error {
-	if s.ready() == nil {
+	coord := s.ready()
+	if coord == nil || params == nil {
 		return nil
 	}
 	path, err := pathFromURI(string(params.TextDocument.URI))
 	if err != nil {
 		return nil
 	}
-	// The text is not kept: what is scanned is what is on disk, once saved.
-	s.docs.change(path, params.TextDocument.Version)
+	text, hasText := latestChangeText(params.ContentChanges)
+	if !hasText {
+		if existing, ok := s.docs.get(path); ok {
+			text = existing.text
+		}
+	}
+	if s.docs.changeWithText(path, text, params.TextDocument.Version) && s.scanOnChange {
+		if d, ok := s.docs.get(path); ok {
+			coord.changed(d)
+		}
+	}
 	return nil
+}
+
+func latestChangeText(changes []protocol.TextDocumentContentChangeEvent) (string, bool) {
+	if len(changes) == 0 {
+		return "", false
+	}
+	last := changes[len(changes)-1]
+	switch c := last.(type) {
+	case *protocol.TextDocumentContentChangeWholeDocument:
+		return c.Text, true
+	case *protocol.TextDocumentContentChangePartial:
+		return c.Text, true
+	default:
+		return "", false
+	}
 }
 
 func (s *server) DidSave(_ context.Context, params *protocol.DidSaveTextDocumentParams) error {
 	coord := s.ready()
-	if coord == nil {
+	if coord == nil || params == nil {
 		return nil
 	}
 	path, err := pathFromURI(string(params.TextDocument.URI))
 	if err != nil {
 		return nil
 	}
-	if d, open := s.docs.saved(path); open {
-		coord.saved(d)
+	if params.Text != nil {
+		if d, open := s.docs.savedWithText(path, params.Text); open {
+			coord.saved(d)
+		}
+		return nil
+	}
+	data, err := readBounded(path)
+	if d, open, matches := s.docs.savedWithDiskCheck(path, string(data), err == nil); open {
+		if matches {
+			coord.saved(d)
+		} else {
+			coord.diskMismatch(d)
+		}
 	}
 	return nil
 }

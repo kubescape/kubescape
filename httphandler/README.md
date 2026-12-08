@@ -181,13 +181,35 @@ Check if a scan is still in progress. Useful for polling without retrieving full
 
 **Response (complete):**
 
+Once the scan is no longer running, the response reports its ID and `outcome`:
+
 ```json
 {
   "id": "scan-12345",
   "type": "notBusy",
-  "response": "scanning completed"
+  "outcome": "succeeded"
 }
 ```
+
+A failed or cancelled scan also returns its error message, with file paths redacted:
+
+```json
+{
+  "id": "scan-12345",
+  "type": "notBusy",
+  "outcome": "failed",
+  "error": "open <path>: file does not exist"
+}
+```
+
+| `outcome` | Meaning |
+|-----------|---------|
+| `succeeded` | The scan finished without an error |
+| `failed` | The scan returned an error or panicked |
+| `cancelled` | The scan was cancelled with `DELETE /v1/scan` |
+| `unknown` | The server has no outcome for this ID: it never ran here, or its outcome was dropped (only the most recent scans keep their outcome, and a restart clears them) |
+
+Without an `id`, and before any scan has run, the response is `{"id": "", "type": "notBusy"}`.
 
 ---
 

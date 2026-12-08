@@ -1,0 +1,13 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: job-create-pod-patch
+rules:
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  resourceNames: ["migrate"]
+  verbs: ["create"]
+- apiGroups: [""]
+  resources: ["pods"]
+  resourceNames: ["migrate"]
+  verbs: ["patch"]

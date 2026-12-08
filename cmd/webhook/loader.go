@@ -1,8 +1,10 @@
 package webhook
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
@@ -151,7 +154,7 @@ func (p *localParsedInputs) parseBytes(sourcePath string, data []byte, includeSu
 
 	// Track line numbers for YAML document starts ("---") as a clean fallback.
 	docStartLines := yamlDocumentStartLines(string(trimmed))
-	decoder := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(trimmed), 4096)
+	decoder := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(trimmed), manifestDecoderBufferSize)
 	docIdx := 0
 	for {
 		var raw map[string]any
@@ -276,15 +279,111 @@ func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[st
 	return nil
 }
 
+// manifestDecoderBufferSize is the buffer parseBytes' decoder peeks into to
+// tell a JSON stream from YAML.
+const manifestDecoderBufferSize = 4096
+
+// yamlDocumentStartLines returns a line for each document that parseBytes'
+// decoder, k8syaml.NewYAMLOrJSONDecoder, yields for s, so the Nth entry
+// belongs to the Nth Decode. It follows that decoder: input whose first
+// non-space byte is '{' is read as JSON objects with encoding/json, and if one
+// fails after at most one object, the decoder switches to YAML where that
+// object ended, past whitespace up to and including the first newline. YAML is
+// split with the same YAMLReader (see yamlReaderStartLines).
 func yamlDocumentStartLines(s string) []int {
-	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-	starts := []int{1}
-	for i, l := range lines {
-		if strings.TrimSpace(l) == "---" && i+2 <= len(lines) {
-			starts = append(starts, i+2)
+	if !k8syaml.IsJSONBuffer([]byte(s[:min(len(s), manifestDecoderBufferSize)])) {
+		return yamlReaderStartLines(s, 1)
+	}
+	var starts []int
+	decoder := json.NewDecoder(strings.NewReader(s))
+	lines := lineCounter{s: s, line: 1}
+	offset := 0
+	for {
+		var object map[string]any
+		err := decoder.Decode(&object)
+		if err != nil {
+			if errors.Is(err, io.EOF) || len(starts) > 1 {
+				// The end of a JSON stream, or an error the decoder returns too.
+				return starts
+			}
+			break
+		}
+		start := offset + len(s[offset:]) - len(strings.TrimLeftFunc(s[offset:], unicode.IsSpace))
+		starts = append(starts, lines.lineAt(start))
+		offset = int(decoder.InputOffset())
+	}
+	for i, r := range s[offset:] {
+		if !unicode.IsSpace(r) {
+			offset += i
+			break
+		}
+		if r == '\n' {
+			offset += i + 1
+			break
 		}
 	}
-	return starts
+	return append(starts, yamlReaderStartLines(s[offset:], lines.lineAt(offset))...)
+}
+
+// yamlReaderStartLines returns a line for each document that k8syaml's
+// YAMLReader yields for s, whose first line is line first. Every line the
+// reader reads goes into a document or is the separator that ends one, so a
+// document starts on the line after the previous one and its separator. The
+// line returned is the document's first line that isn't blank, a comment or a
+// separator, or its first line when it has none (it then decodes to an empty
+// document).
+func yamlReaderStartLines(s string, first int) []int {
+	reader := k8syaml.NewYAMLReader(bufio.NewReader(strings.NewReader(s)))
+	var starts []int
+	line := first
+	for {
+		document, err := reader.Read()
+		if err != nil {
+			// io.EOF, or a separator the decoder rejects as well.
+			return starts
+		}
+		lines := strings.SplitAfter(string(document), "\n")
+		if lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+		start := line
+		for i, l := range lines {
+			trimmed := strings.TrimSpace(l)
+			if trimmed != "" && !strings.HasPrefix(trimmed, "#") && !isYAMLDocumentSeparator(l) {
+				start = line + i
+				break
+			}
+		}
+		starts = append(starts, start)
+		line += len(lines) + 1
+	}
+}
+
+// lineCounter returns the 1-based line of byte offsets in s that never
+// decrease, counting only the newlines since the previous offset, so a stream
+// of JSON objects is counted in one pass.
+type lineCounter struct {
+	s       string
+	counted int // offset up to which newlines are counted
+	line    int // line of counted
+}
+
+func (c *lineCounter) lineAt(offset int) int {
+	c.line += strings.Count(c.s[c.counted:offset], "\n")
+	c.counted = offset
+	return c.line
+}
+
+// isYAMLDocumentSeparator matches the separators k8syaml's YAMLReader splits
+// on: "---" at the start of the line, followed by nothing but spaces or a
+// comment.
+func isYAMLDocumentSeparator(line string) bool {
+	rest, ok := strings.CutPrefix(line, "---")
+	if !ok {
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	return rest == "" || strings.HasPrefix(rest, "#")
 }
 
 func collectManifestFiles(inputs []string) ([]string, error) {
