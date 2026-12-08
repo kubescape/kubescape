@@ -152,3 +152,29 @@ func TestResolveKustomizeOverlaySourceWithRoot_RejectsEscapingKustomizationSymli
 	assert.Empty(t, src.filePath)
 	assert.Equal(t, "skipped: kustomization file not found", src.skipReason)
 }
+
+func TestApplyChangesWithRoot_InRootSymlinkAllowed(t *testing.T) {
+	skipOnWindowsSymlink(t)
+
+	workspace := t.TempDir()
+	manifests := filepath.Join(workspace, "manifests")
+	require.NoError(t, os.Mkdir(manifests, 0o700))
+
+	realFile := filepath.Join(manifests, "real.yaml")
+	linkFile := filepath.Join(manifests, "link.yaml")
+	insideContent := "apiVersion: apps/v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: default\nspec:\n  hostNetwork: true\n"
+	require.NoError(t, os.WriteFile(realFile, []byte(insideContent), 0o600))
+	require.NoError(t, os.Symlink("real.yaml", linkFile))
+
+	root, err := os.OpenRoot(workspace)
+	require.NoError(t, err)
+	defer root.Close()
+
+	h, toFix := buildHostNetworkFixHandler(t, workspace, filepath.Join("manifests", "link.yaml"), "", root)
+	updated, errs := h.ApplyChanges(context.Background(), toFix)
+	require.Empty(t, errs)
+	assert.Equal(t, 1, updated)
+	got, err := os.ReadFile(realFile)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), "hostNetwork: false")
+}

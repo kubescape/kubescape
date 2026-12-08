@@ -1816,10 +1816,14 @@ func applyFileChanges(ctx context.Context, path string, fixes []ResourceFixInfo,
 		flags = os.O_RDWR
 	}
 	cleanPath := filepath.Clean(path)
+	reportedPath := cleanPath
+	if absPath, absErr := filepath.Abs(cleanPath); absErr == nil {
+		reportedPath = absPath
+	}
 	var preStat os.FileInfo
 	var rel string
 	if sourceRoot != nil {
-		rel, err = pathRelativeToRoot(sourceRoot, cleanPath)
+		rel, err = pathRelativeToRoot(sourceRoot, reportedPath)
 		if err != nil {
 			return fmt.Errorf("error opening manifest: %w", err)
 		}
@@ -1881,9 +1885,9 @@ func applyFileChanges(ctx context.Context, path string, fixes []ResourceFixInfo,
 		return err
 	}
 	if output == nil {
-		return writeFixesToFileWithRoot(file, snapshot, fixedContent, sourceRoot, rel)
+		return writeFixesToFileWithRoot(file, snapshot, fixedContent, sourceRoot, reportedPath)
 	}
-	if err := verifyManifestSnapshotWithRoot(file, snapshot, sourceRoot, rel); err != nil {
+	if err := verifyManifestSnapshotWithRoot(file, snapshot, sourceRoot, reportedPath); err != nil {
 		return err
 	}
 	return output.write(destination, fixedContent, snapshot.Mode().Perm())
@@ -2635,7 +2639,7 @@ func verifyManifestSnapshot(file *os.File, snapshot os.FileInfo) error {
 	return verifyManifestSnapshotWithRoot(file, snapshot, nil, "")
 }
 
-func verifyManifestSnapshotWithRoot(file *os.File, snapshot os.FileInfo, sourceRoot *os.Root, rel string) error {
+func verifyManifestSnapshotWithRoot(file *os.File, snapshot os.FileInfo, sourceRoot *os.Root, reportedPath string) error {
 	current, err := file.Stat()
 	if err != nil {
 		return fmt.Errorf("error checking manifest before writing: %w", err)
@@ -2644,18 +2648,18 @@ func verifyManifestSnapshotWithRoot(file *os.File, snapshot os.FileInfo, sourceR
 		!snapshot.ModTime().Equal(current.ModTime()) {
 		return errManifestChanged
 	}
-	return verifyManifestPathWithRoot(file, snapshot, sourceRoot, rel)
+	return verifyManifestPathWithRoot(file, snapshot, sourceRoot, reportedPath)
 }
 
 func verifyManifestPath(file *os.File, snapshot os.FileInfo) error {
 	return verifyManifestPathWithRoot(file, snapshot, nil, "")
 }
 
-func verifyManifestPathWithRoot(file *os.File, snapshot os.FileInfo, sourceRoot *os.Root, rel string) error {
+func verifyManifestPathWithRoot(file *os.File, snapshot os.FileInfo, sourceRoot *os.Root, reportedPath string) error {
 	var current os.FileInfo
 	var err error
 	if sourceRoot != nil {
-		current, err = sourceRoot.Stat(rel)
+		current, err = statPathWithRoot(sourceRoot, reportedPath)
 	} else {
 		current, err = os.Stat(file.Name())
 	}
@@ -2675,11 +2679,11 @@ func writeFixesToFile(file *os.File, snapshot os.FileInfo, content string) error
 	return writeFixesToFileWithRoot(file, snapshot, content, nil, "")
 }
 
-func writeFixesToFileWithRoot(file *os.File, snapshot os.FileInfo, content string, sourceRoot *os.Root, rel string) error {
+func writeFixesToFileWithRoot(file *os.File, snapshot os.FileInfo, content string, sourceRoot *os.Root, reportedPath string) error {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("error positioning manifest for writing: %w", err)
 	}
-	if err := verifyManifestSnapshotWithRoot(file, snapshot, sourceRoot, rel); err != nil {
+	if err := verifyManifestSnapshotWithRoot(file, snapshot, sourceRoot, reportedPath); err != nil {
 		return err
 	}
 	if err := file.Truncate(0); err != nil {
@@ -2689,7 +2693,7 @@ func writeFixesToFileWithRoot(file *os.File, snapshot os.FileInfo, content strin
 		return fmt.Errorf("error writing fixes to file: %w", err)
 	}
 
-	return verifyManifestPathWithRoot(file, snapshot, sourceRoot, rel)
+	return verifyManifestPathWithRoot(file, snapshot, sourceRoot, reportedPath)
 }
 
 // outputTree writes fixed copies under --output-dir.
