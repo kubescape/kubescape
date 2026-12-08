@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -87,10 +88,15 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 	if len(defs) != len(want) {
 		t.Fatalf("got %d builtins, want %d", len(defs), len(want))
 	}
+	got := make([]string, 0, len(defs))
 	for i, def := range defs {
-		if def.Name != want[i] || !def.Reviewed || !strings.HasPrefix(def.Source, "builtin:") {
+		got = append(got, def.Name)
+		if !def.Reviewed || !strings.HasPrefix(def.Source, "builtin:") {
 			t.Fatalf("unexpected builtin %d: %#v", i, def)
 		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("builtin names = %v, want %v", got, want)
 	}
 	if defs[0].Ceiling != Unknown {
 		t.Fatalf("unexpected ceiling: %s", defs[0].Ceiling)

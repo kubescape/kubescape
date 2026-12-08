@@ -186,7 +186,7 @@ func compile(raw []byte, reviewed bool, source string) (Definition, error) {
 		def.Bind[name] = Binding{From: binding.From, Values: append([]any(nil), binding.Values...)}
 	}
 	for _, step := range doc.Spec.Steps {
-		def.Steps = append(def.Steps, Step{ID: step.ID, Require: step.Require})
+		def.Steps = append(def.Steps, Step(step))
 	}
 	def.Exclude = append(def.Exclude, doc.Spec.Exclude...)
 	for _, step := range def.Steps {
