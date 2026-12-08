@@ -231,7 +231,7 @@ func validateRequiredURLConfigField(field, value, okMessage string) ConfigValida
 			Message: fmt.Sprintf("%s URL scheme must be http or https", field),
 		}
 	}
-	if parsed.Host == "" {
+	if parsed.Hostname() == "" {
 		return ConfigValidationCheck{
 			Field:   field,
 			Status:  ConfigValidationStatusInvalid,
