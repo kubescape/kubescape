@@ -19,6 +19,7 @@ import (
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/notification"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
@@ -33,6 +34,21 @@ import (
 )
 
 type DummyReporter struct{}
+
+type attackScenarioReceiver struct {
+	report *attackscenario.Report
+}
+
+func (r *attackScenarioReceiver) SetAttackScenarioReport(report attackscenario.Report) {
+	copy := report
+	r.report = &copy
+}
+func (*attackScenarioReceiver) PrintNextSteps() {}
+func (*attackScenarioReceiver) ActionPrint(context.Context, *cautils.OPASessionObj, []cautils.ImageScanData) error {
+	return nil
+}
+func (*attackScenarioReceiver) SetWriter(context.Context, string) error { return nil }
+func (*attackScenarioReceiver) Score(float32)                           {}
 
 func (dr *DummyReporter) Submit(_ context.Context, _ *cautils.OPASessionObj) error {
 	return nil
@@ -750,6 +766,27 @@ func TestNewPrinter_GitLabCodeQualityFormat(t *testing.T) {
 	require.NotNil(t, p)
 	_, ok := p.(*printerv2.GitLabCodeQualityPrinter)
 	assert.True(t, ok, "NewPrinter(GitLabCodeQualityFormat) must return a *GitLabCodeQualityPrinter")
+}
+
+func TestNewPrinter_AttackScenarioView(t *testing.T) {
+	scanInfo := &cautils.ScanInfo{Format: printer.JsonFormat, View: string(cautils.AttackScenarioViewType)}
+	p := NewPrinter(context.TODO(), printer.JsonFormat, scanInfo, "")
+	require.IsType(t, &printerv2.AttackScenarioPrinter{}, p)
+}
+
+func TestPrepareAttackScenarioReportSharesOneReportAcrossRenderers(t *testing.T) {
+	ui := &attackScenarioReceiver{}
+	file := &attackScenarioReceiver{}
+	rh := NewResultsHandler(nil, []printer.IPrinter{file}, ui)
+	rh.ScanData = &cautils.OPASessionObj{}
+
+	require.NoError(t, rh.prepareAttackScenarioReport(&cautils.ScanInfo{View: string(cautils.AttackScenarioViewType)}))
+	require.NotNil(t, ui.report)
+	require.NotNil(t, file.report)
+	assert.Equal(t, ui.report, file.report)
+	assert.Equal(t, attackscenario.Format, ui.report.Format)
+	assert.NotEmpty(t, ui.report.Results)
+	assert.False(t, ui.report.ExecutionVerified)
 }
 
 func TestNewPrinter(t *testing.T) {

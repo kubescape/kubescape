@@ -12,6 +12,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/notification"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	printerv1 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v1"
@@ -33,6 +34,10 @@ type ResultsHandler struct {
 	PrinterObjs   []printer.IPrinter
 	ImageScanData []cautils.ImageScanData
 	scanError     error
+}
+
+type attackScenarioReportReceiver interface {
+	SetAttackScenarioReport(attackscenario.Report)
 }
 
 func NewResultsHandler(reporterObj reporter.IReport, printerObjs []printer.IPrinter, uiPrinter printer.IPrinter) *ResultsHandler {
@@ -341,6 +346,13 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 		rh.ScanData.WebhookCoverage = buildWebhookCoverage(rh.ScanData, scanInfo)
 	}
 
+	// Evaluate from the complete, unfiltered scan session exactly once. Every
+	// renderer receives the same immutable report, so output selection cannot
+	// alter verdicts or duplicate evaluator work.
+	if err := rh.prepareAttackScenarioReport(scanInfo); err != nil {
+		return err
+	}
+
 	// Snapshot Report.SummaryDetails.Controls, every
 	// ResourcesResult[id].AssociatedControls, and the derived summary fields
 	// (compliance score, framework compliance scores, severity counters) before
@@ -444,8 +456,42 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	return nil
 }
 
+func (rh *ResultsHandler) prepareAttackScenarioReport(scanInfo *cautils.ScanInfo) error {
+	if scanInfo == nil || scanInfo.View != string(cautils.AttackScenarioViewType) {
+		return nil
+	}
+	if rh.ScanData == nil {
+		return fmt.Errorf("evaluate attack scenarios: posture scan session is unavailable")
+	}
+	definitions, err := attackscenario.Load()
+	if err != nil {
+		return fmt.Errorf("load built-in attack scenarios: %w", err)
+	}
+	runtime := attackscenario.NewKubescapeRuntimeWithInputs(rh.ScanData, attackscenario.RuntimeInputs{ScanInfo: scanInfo})
+	report := attackscenario.Evaluate(definitions, runtime, runtime, attackscenario.Options{}, "", "")
+
+	receivers := 0
+	if receiver, ok := rh.UiPrinter.(attackScenarioReportReceiver); ok {
+		receiver.SetAttackScenarioReport(report)
+		receivers++
+	}
+	for _, configuredPrinter := range rh.PrinterObjs {
+		if receiver, ok := configuredPrinter.(attackScenarioReportReceiver); ok {
+			receiver.SetAttackScenarioReport(report)
+			receivers++
+		}
+	}
+	if receivers == 0 {
+		return fmt.Errorf("evaluate attack scenarios: no attack-scenario renderer is configured")
+	}
+	return nil
+}
+
 // NewPrinter returns a new printer for a given format and configuration options
 func NewPrinter(ctx context.Context, printFormat string, scanInfo *cautils.ScanInfo, clusterName string) printer.IPrinter {
+	if scanInfo != nil && scanInfo.View == string(cautils.AttackScenarioViewType) {
+		return printerv2.NewAttackScenarioPrinter(printFormat, scanInfo)
+	}
 
 	switch printFormat {
 	case printer.JsonFormat:
