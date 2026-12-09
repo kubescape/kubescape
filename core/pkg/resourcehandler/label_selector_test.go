@@ -2,14 +2,17 @@ package resourcehandler
 
 import (
 	"context"
+	"sync"
 	"testing"
 
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -205,4 +208,51 @@ func TestApplyLabelSelectorContext(t *testing.T) {
 		_, err := applyLabelSelectorContext(all, "app in (", nil)
 		require.Error(t, err)
 	})
+}
+
+func TestPullResources_LabelSelectorPreservesContextQueries(t *testing.T) {
+	const selector = "team=backend"
+	tests := []struct {
+		gvr      schema.GroupVersionResource
+		kind     string
+		listKind string
+		want     string
+	}{
+		{schema.GroupVersionResource{Version: "v1", Resource: "pods"}, "Pod", "PodList", selector},
+		{schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}, "RoleBinding", "RoleBindingList", ""},
+		{schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}, "", "NetworkPolicyList", ""},
+		{schema.GroupVersionResource{Group: "example.org", Version: "v1", Resource: "rolebindings"}, "RoleBinding", "RoleBindingList", selector},
+	}
+
+	listKinds := make(map[schema.GroupVersionResource]string, len(tests))
+	queries := make(QueryableResources, len(tests))
+	for _, tt := range tests {
+		listKinds[tt.gvr] = tt.listKind
+		queries.Add(QueryableResource{
+			GroupVersionResourceTriplet: tt.gvr.Group + "/" + tt.gvr.Version + "/" + tt.gvr.Resource,
+			Kind:                        tt.kind,
+		})
+	}
+
+	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds)
+	var mu sync.Mutex
+	got := make(map[schema.GroupVersionResource][]string)
+	client.PrependReactor("list", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		request := action.(k8stesting.ListAction)
+		resource := request.GetResource()
+		mu.Lock()
+		got[resource] = append(got[resource], request.GetListRestrictions().Labels.String())
+		mu.Unlock()
+		result := &unstructured.UnstructuredList{}
+		result.SetGroupVersionKind(resource.GroupVersion().WithKind(listKinds[resource]))
+		return true, result, nil
+	})
+	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}, maxParallelResourcePulls: 2}
+	_, _, failures := handler.pullResources(t.Context(), queries, &EmptySelector{}, selector)
+
+	require.Empty(t, failures)
+	require.Len(t, got, len(tests))
+	for _, tt := range tests {
+		assert.Equal(t, []string{tt.want}, got[tt.gvr], "%s", tt.gvr)
+	}
 }
