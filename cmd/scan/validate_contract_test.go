@@ -632,3 +632,160 @@ func TestValidateContractCommand_RejectsDestinationSymlinkToOtherFile(t *testing
 	require.NoError(t, err)
 	assert.Equal(t, "do not overwrite", string(gotVictim))
 }
+
+func TestValidateContractCommand_PreservesSymlinkParentTraversal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink parent traversal uses different path semantics on Windows")
+	}
+
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	external := filepath.Join(root, "external")
+	externalSub := filepath.Join(external, "sub")
+	require.NoError(t, os.MkdirAll(work, 0o750))
+	require.NoError(t, os.MkdirAll(externalSub, 0o750))
+
+	contractPath := filepath.Join(work, "kubescape.yaml")
+	require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+
+	link := filepath.Join(work, "reports-link")
+	require.NoError(t, os.Symlink(externalSub, link))
+
+	workSelected := filepath.Join(work, "selected.json")
+	require.NoError(t, os.WriteFile(workSelected, []byte("keep work"), 0o600))
+
+	cmd := GetScanCommand(core.NewKubescape(context.Background()))
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", link + "/../selected.json"})
+	require.NoError(t, cmd.Execute())
+
+	gotExternal, err := os.ReadFile(filepath.Join(external, "selected.json"))
+	require.NoError(t, err)
+	var selected contractv1alpha1.SelectedContract
+	require.NoError(t, json.Unmarshal(gotExternal, &selected))
+	assert.Equal(t, "developer", selected.ContractName)
+
+	gotWork, err := os.ReadFile(workSelected)
+	require.NoError(t, err)
+	assert.Equal(t, "keep work", string(gotWork))
+}
+
+func TestValidateContractCommand_SameFileParentRenameBeforeValidationCannotOverwriteInput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory rename tests skipped on Windows")
+	}
+
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	for _, tc := range []struct {
+		name         string
+		replaceDecoy bool
+	}{
+		{name: "parent renamed leaving input path missing", replaceDecoy: false},
+		{name: "parent renamed and replaced with decoy file", replaceDecoy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			reports := filepath.Join(root, "reports")
+			reportsMoved := filepath.Join(root, "reports-moved")
+			require.NoError(t, os.MkdirAll(reports, 0o750))
+
+			contractPath := filepath.Join(reports, "contract.yaml")
+			require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+
+			origHook := beforeValidateContractOutputHook
+			t.Cleanup(func() { beforeValidateContractOutputHook = origHook })
+			beforeValidateContractOutputHook = func() {
+				require.NoError(t, os.Rename(reports, reportsMoved))
+				if tc.replaceDecoy {
+					require.NoError(t, os.MkdirAll(reports, 0o750))
+					decoy := bytes.Replace([]byte(commandContract), []byte("name: example"), []byte("name: decoy"), 1)
+					require.NoError(t, os.WriteFile(contractPath, decoy, 0o600))
+				}
+			}
+
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", contractPath})
+			err := cmd.Execute()
+			require.ErrorContains(t, err, "would overwrite input contract")
+
+			// The loaded input contract (now in reportsMoved) must stay untouched.
+			gotMoved, readErr := os.ReadFile(filepath.Join(reportsMoved, "contract.yaml"))
+			require.NoError(t, readErr)
+			assert.Equal(t, commandContract, string(gotMoved))
+		})
+	}
+}
+
+func TestValidateContractCommand_AllowsNullDeviceOutput(t *testing.T) {
+	if f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0); err != nil {
+		t.Skipf("platform null device %q unavailable: %v", os.DevNull, err)
+	} else {
+		_ = f.Close()
+	}
+
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "valid.yaml")
+	invalidPath := filepath.Join(dir, "invalid.yaml")
+	require.NoError(t, os.WriteFile(validPath, []byte(commandContract), 0o600))
+	invalid := bytes.Replace([]byte(commandContract), []byte("frameworks"), []byte("frameworkz"), 1)
+	require.NoError(t, os.WriteFile(invalidPath, invalid, 0o600))
+
+	nullPaths := []string{os.DevNull}
+	if runtime.GOOS == "windows" {
+		nullPaths = append(nullPaths, "nul", "./nul", "//./nul")
+	} else {
+		nullPaths = append(nullPaths, "/dev/./null")
+	}
+
+	for _, nullPath := range nullPaths {
+		t.Run("valid contract json "+nullPath, func(t *testing.T) {
+			stdout := &bytes.Buffer{}
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SetOut(stdout)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", validPath, "--format", "json", "--output", nullPath})
+			require.NoError(t, cmd.Execute())
+			assert.Empty(t, stdout.String())
+		})
+
+		t.Run("invalid contract sarif "+nullPath, func(t *testing.T) {
+			stdout := &bytes.Buffer{}
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SetOut(stdout)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", invalidPath, "--format", "sarif", "--output", nullPath})
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "field frameworkz not found")
+			assert.NotContains(t, err.Error(), "non-regular file")
+			assert.Empty(t, stdout.String())
+		})
+	}
+
+	if runtime.GOOS != "windows" {
+		t.Run("rejects symlink to null device", func(t *testing.T) {
+			link := filepath.Join(dir, "null-link")
+			require.NoError(t, os.Symlink(os.DevNull, link))
+
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", validPath, "--format", "json", "--output", link})
+			require.ErrorContains(t, cmd.Execute(), "refusing to write validation output through symlink")
+		})
+	}
+}

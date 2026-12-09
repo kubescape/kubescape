@@ -38,12 +38,14 @@ func checkAnchoredOutputSupport(supported bool, path string) error {
 // cleanup, and atomic replacement operations resolve the file's base name
 // directly against that handle without re-resolving parent path components.
 //
-// Intentional symlinks in the parent directory path are followed once when the
-// handle is opened; subsequent swaps of any parent directory component cannot
-// redirect validation or writes to a different directory.
+// Intentional symlinks in the parent directory path (including symlink/..
+// traversals) are resolved by the OS when opening the handle; subsequent swaps
+// of any parent directory component cannot redirect validation or writes to a
+// different directory.
 type AnchoredOutput struct {
 	root      *os.Root
-	cleanPath string
+	rawPath   string
+	parentRaw string
 	baseName  string
 }
 
@@ -51,7 +53,9 @@ type AnchoredOutput struct {
 // subdirectories anchored beneath the deepest existing ancestor) and returns an
 // AnchoredOutput bound to a single OS directory handle for the parent directory.
 //
-// Callers must close the returned AnchoredOutput when finished.
+// Parent path components are passed without lexical filepath.Clean collapsing
+// so symlink/.. traversals preserve normal filesystem resolution. Callers must
+// close the returned AnchoredOutput when finished.
 func OpenAnchoredOutput(path string) (*AnchoredOutput, error) {
 	if err := checkAnchoredOutputSupport(anchoredOutputSupported, path); err != nil {
 		return nil, err
@@ -59,25 +63,24 @@ func OpenAnchoredOutput(path string) (*AnchoredOutput, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("output path cannot be empty")
 	}
-	if strings.HasSuffix(path, "/") || (os.PathSeparator != '/' && strings.HasSuffix(path, string(os.PathSeparator))) {
+	if isPathSeparatorByte(path[len(path)-1]) {
 		return nil, fmt.Errorf("output path %q is a directory", path)
 	}
 
-	cleanPath := filepath.Clean(path)
-	baseName := filepath.Base(cleanPath)
-	if baseName == "" || baseName == "." || baseName == ".." || baseName == string(os.PathSeparator) {
-		return nil, fmt.Errorf("output path %q is a directory", cleanPath)
+	parentRaw, baseName, ok := splitPathWithoutClean(path)
+	if !ok || baseName == "" || baseName == "." || baseName == ".." {
+		return nil, fmt.Errorf("output path %q is a directory", path)
 	}
 
-	parent := filepath.Dir(cleanPath)
-	root, err := openAnchoredParent(parent)
+	root, err := openAnchoredParent(parentRaw)
 	if err != nil {
-		return nil, fmt.Errorf("create output directory for %q: %w", cleanPath, err)
+		return nil, fmt.Errorf("create output directory for %q: %w", path, err)
 	}
 
 	return &AnchoredOutput{
 		root:      root,
-		cleanPath: cleanPath,
+		rawPath:   path,
+		parentRaw: parentRaw,
 		baseName:  baseName,
 	}, nil
 }
@@ -90,9 +93,14 @@ func (o *AnchoredOutput) Close() error {
 	return o.root.Close()
 }
 
-// Path returns the normalized path passed to OpenAnchoredOutput.
+// Path returns the output path passed to OpenAnchoredOutput.
 func (o *AnchoredOutput) Path() string {
-	return o.cleanPath
+	return o.rawPath
+}
+
+// Parent returns the un-cleaned parent directory path used to open the handle.
+func (o *AnchoredOutput) Parent() string {
+	return o.parentRaw
 }
 
 // BaseName returns the target file's base name within the anchored directory.
@@ -106,10 +114,22 @@ func (o *AnchoredOutput) Lstat() (fs.FileInfo, error) {
 	return o.root.Lstat(o.baseName)
 }
 
+// StatTarget inspects a relative path within the anchored directory, following
+// in-directory symbolic links while failing if the target escapes the root.
+func (o *AnchoredOutput) StatTarget(name string) (fs.FileInfo, error) {
+	return o.root.Stat(name)
+}
+
 // Readlink returns the target of a symbolic link at the destination entry
 // inside the anchored directory.
 func (o *AnchoredOutput) Readlink() (string, error) {
 	return o.root.Readlink(o.baseName)
+}
+
+// OpenWriteOnly opens the existing target entry inside the anchored directory
+// with O_WRONLY (and O_NOFOLLOW on Unix) without creating or truncating files.
+func (o *AnchoredOutput) OpenWriteOnly() (*os.File, error) {
+	return o.root.OpenFile(o.baseName, os.O_WRONLY, 0)
 }
 
 // WriteAtomically replaces the anchored destination with data without exposing
@@ -129,12 +149,12 @@ func (o *AnchoredOutput) WriteAtomically(data []byte, perm fs.FileMode) (err err
 			mode = info.Mode().Perm()
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("inspect existing output %q: %w", o.cleanPath, statErr)
+		return fmt.Errorf("inspect existing output %q: %w", o.rawPath, statErr)
 	}
 
 	temp, tempName, err := createTempInRoot(o.root, ".kubescape-output-", ".tmp")
 	if err != nil {
-		return fmt.Errorf("create temporary output for %q: %w", o.cleanPath, err)
+		return fmt.Errorf("create temporary output for %q: %w", o.rawPath, err)
 	}
 	committed := false
 	defer func() {
@@ -145,19 +165,19 @@ func (o *AnchoredOutput) WriteAtomically(data []byte, perm fs.FileMode) (err err
 	}()
 
 	if err := temp.Chmod(mode); err != nil {
-		return fmt.Errorf("set permissions on temporary output for %q: %w", o.cleanPath, err)
+		return fmt.Errorf("set permissions on temporary output for %q: %w", o.rawPath, err)
 	}
 	if _, err := temp.Write(data); err != nil {
-		return fmt.Errorf("write temporary output for %q: %w", o.cleanPath, err)
+		return fmt.Errorf("write temporary output for %q: %w", o.rawPath, err)
 	}
 	if err := temp.Sync(); err != nil {
-		return fmt.Errorf("flush temporary output for %q: %w", o.cleanPath, err)
+		return fmt.Errorf("flush temporary output for %q: %w", o.rawPath, err)
 	}
 	if err := temp.Close(); err != nil {
-		return fmt.Errorf("close temporary output for %q: %w", o.cleanPath, err)
+		return fmt.Errorf("close temporary output for %q: %w", o.rawPath, err)
 	}
 	if err := o.root.Rename(tempName, o.baseName); err != nil {
-		return fmt.Errorf("replace output %q: %w", o.cleanPath, err)
+		return fmt.Errorf("replace output %q: %w", o.rawPath, err)
 	}
 	committed = true
 	return nil
@@ -173,11 +193,12 @@ var atomicWriteAfterOpenHook func()
 // subsequent swaps of parent directory components cannot redirect temporary
 // file creation or the final atomic rename.
 //
-// Intentional symlinks in the parent directory path are followed when opening
-// the directory handle. Existing content remains untouched until all bytes have
-// been written, flushed, and closed successfully. Replacing a regular file
-// preserves its permission bits; perm is used for a new path or when the
-// destination is a symlink that will itself be replaced.
+// Intentional symlinks in the parent directory path (including symlink/..
+// traversals) are resolved when opening the directory handle. Existing content
+// remains untouched until all bytes have been written, flushed, and closed
+// successfully. Replacing a regular file preserves its permission bits; perm is
+// used for a new path or when the destination is a symlink that will itself be
+// replaced.
 func WriteFileAtomically(path string, data []byte, perm fs.FileMode) (err error) {
 	out, err := OpenAnchoredOutput(path)
 	if err != nil {
@@ -194,11 +215,70 @@ func WriteFileAtomically(path string, data []byte, perm fs.FileMode) (err error)
 	return out.WriteAtomically(data, perm)
 }
 
-func openAnchoredParent(parent string) (*os.Root, error) {
-	// Fast path: parent already exists. os.OpenRoot follows intentional
-	// symlinks in parent once and anchors the returned handle to the target
-	// directory inode/handle.
-	root, err := os.OpenRoot(parent)
+func isPathSeparatorByte(b byte) bool {
+	return b == '/' || b == os.PathSeparator
+}
+
+func lastSeparatorIndex(s string) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if isPathSeparatorByte(s[i]) {
+			return i
+		}
+	}
+	return -1
+}
+
+// splitPathWithoutClean splits p into its un-cleaned parent path and final
+// component without collapsing ".." across potential symlink components.
+func splitPathWithoutClean(p string) (parent, base string, ok bool) {
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	if rest == "" {
+		return "", "", false
+	}
+	// Trim redundant trailing separators when splitting an ancestor directory
+	// (OpenAnchoredOutput already rejects trailing separators on file targets),
+	// preserving a lone root separator like "/" or "C:\".
+	trimmedRest := rest
+	for len(trimmedRest) > 1 && isPathSeparatorByte(trimmedRest[len(trimmedRest)-1]) {
+		trimmedRest = trimmedRest[:len(trimmedRest)-1]
+	}
+	if len(trimmedRest) == 1 && isPathSeparatorByte(trimmedRest[0]) {
+		return "", "", false
+	}
+
+	idx := lastSeparatorIndex(trimmedRest)
+	if idx < 0 {
+		if trimmedRest == "." || trimmedRest == ".." {
+			return "", "", false
+		}
+		if vol != "" {
+			return vol + ".", trimmedRest, true
+		}
+		return ".", trimmedRest, true
+	}
+
+	base = trimmedRest[idx+1:]
+	prefix := trimmedRest[:idx]
+	for len(prefix) > 0 && isPathSeparatorByte(prefix[len(prefix)-1]) {
+		prefix = prefix[:len(prefix)-1]
+	}
+	if prefix == "" {
+		// Root-relative path such as "/file" or "//host/share/file" or "C:\file".
+		parent = vol + string(trimmedRest[0])
+		if vol == "" && trimmedRest[0] == '/' {
+			parent = "/"
+		}
+		return parent, base, true
+	}
+	return vol + prefix, base, true
+}
+
+func openAnchoredParent(parentRaw string) (*os.Root, error) {
+	// Fast path: parent already exists. os.OpenRoot passes parentRaw directly to
+	// the OS without lexical filepath.Clean so symlink/.. traversals resolve via
+	// the filesystem and the handle is anchored to the target directory.
+	root, err := os.OpenRoot(parentRaw)
 	if err == nil {
 		return root, nil
 	}
@@ -206,23 +286,23 @@ func openAnchoredParent(parent string) (*os.Root, error) {
 		return nil, err
 	}
 
-	// Walk upward to find the deepest existing ancestor, collecting the missing
-	// relative path components so they are created and opened anchored beneath
-	// that ancestor handle.
+	// Walk upward without lexically collapsing ".." to find the deepest existing
+	// ancestor, collecting missing concrete subdirectories to create beneath it.
 	var missing []string
-	cur := parent
+	cur := parentRaw
 	for {
 		// Refuse to walk past a dangling symlink as though it were a missing
 		// directory that could be created underneath its parent.
 		if linfo, lerr := os.Lstat(cur); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
 			return nil, err
 		}
-		base := filepath.Base(cur)
-		next := filepath.Dir(cur)
-		if next == cur {
+		next, base, ok := splitPathWithoutClean(cur)
+		if !ok || base == ".." {
 			return nil, err
 		}
-		missing = append(missing, base)
+		if base != "." {
+			missing = append(missing, base)
+		}
 		cur = next
 
 		ancestor, aerr := os.OpenRoot(cur)
@@ -230,12 +310,19 @@ func openAnchoredParent(parent string) (*os.Root, error) {
 			defer func() {
 				_ = ancestor.Close()
 			}()
+			if len(missing) == 0 {
+				return ancestor, nil
+			}
 			slices.Reverse(missing)
 			rel := filepath.Join(missing...)
 			if mkErr := ancestor.MkdirAll(rel, atomicOutputDirPerm); mkErr != nil {
 				return nil, mkErr
 			}
-			return ancestor.OpenRoot(rel)
+			created, openErr := ancestor.OpenRoot(rel)
+			if openErr != nil {
+				return nil, openErr
+			}
+			return created, nil
 		}
 		if !errors.Is(aerr, os.ErrNotExist) {
 			return nil, aerr

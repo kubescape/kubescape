@@ -498,3 +498,42 @@ func TestAnchoredOutputSupportReporting(t *testing.T) {
 	require.ErrorIs(t, err, ErrAnchoredOutputUnsupported)
 	assert.Contains(t, err.Error(), "not supported on this platform")
 }
+
+func TestWriteFileAtomically_PreservesSymlinkParentTraversal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink parent traversal uses different path semantics on Windows")
+	}
+
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	external := filepath.Join(root, "external")
+	externalSub := filepath.Join(external, "sub")
+	require.NoError(t, os.MkdirAll(work, 0o750))
+	require.NoError(t, os.MkdirAll(externalSub, 0o750))
+
+	link := filepath.Join(work, "link")
+	require.NoError(t, os.Symlink(externalSub, link))
+
+	workDecoy := filepath.Join(work, "selected.json")
+	require.NoError(t, os.WriteFile(workDecoy, []byte("keep work"), 0o600))
+
+	// /work/link/../selected.json must resolve through /work/link -> /external/sub
+	// then ".." -> /external/selected.json, not lexically collapse to /work/selected.json.
+	require.NoError(t, WriteFileAtomically(link+"/../selected.json", []byte("external report"), 0o600))
+
+	gotExternal, err := os.ReadFile(filepath.Join(external, "selected.json"))
+	require.NoError(t, err)
+	assert.Equal(t, "external report", string(gotExternal))
+
+	gotWork, err := os.ReadFile(workDecoy)
+	require.NoError(t, err)
+	assert.Equal(t, "keep work", string(gotWork))
+
+	// Also verify missing subdirectories beneath symlink/.. resolve into /external.
+	require.NoError(t, WriteFileAtomically(link+"/../nested/deep/selected.json", []byte("nested external"), 0o600))
+
+	gotNestedExternal, err := os.ReadFile(filepath.Join(external, "nested", "deep", "selected.json"))
+	require.NoError(t, err)
+	assert.Equal(t, "nested external", string(gotNestedExternal))
+	assert.NoFileExists(t, filepath.Join(work, "nested", "deep", "selected.json"))
+}
