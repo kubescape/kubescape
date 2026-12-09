@@ -248,8 +248,8 @@ func TestEncryptedReportsWithByteOrderMarks(t *testing.T) {
 	valid := marshalReport(t, makeReport())
 	validPath := writeEncodedReport(t, valid)
 	for name, report := range map[string]string{
-		"metadata.encryptionMetadata":  `{"metadata":{"encryptionMetadata":{"encryptedDEK":"ENC[ARGON2ID_AES256_GCM,salt,nonce,ciphertext]"}},"results":[],"summaryDetails":{"controls":{}}}`,
-		"top-level encryptionMetadata": `{"encryptionMetadata":{"encryptedDEK":"ENC[ARGON2ID_AES256_GCM,salt,nonce,ciphertext]"},"results":[],"summaryDetails":{"controls":{}}}`,
+		"metadata.encryptionMetadata":  `{"metadata":{"targetMetadata":{"gitRepoContextMetadata":{"repo":"ENC[AES256_GCM,nonce,ciphertext]"}},"encryptionMetadata":{"encryptedDEK":"ENC[ARGON2ID_AES256_GCM,salt,nonce,ciphertext]"}},"results":[],"summaryDetails":{"controls":{}}}`,
+		"top-level encryptionMetadata": `{"encryptionMetadata":{"encryptedDEK":"ENC[ARGON2ID_AES256_GCM,salt,nonce,ciphertext]"},"clusterName":"ENC[AES256_GCM,nonce,ciphertext]","results":[],"summaryDetails":{"controls":{}}}`,
 	} {
 		for _, enc := range reportEncodings {
 			t.Run(name+"/"+enc.name, func(t *testing.T) {

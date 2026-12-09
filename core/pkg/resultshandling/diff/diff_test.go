@@ -661,11 +661,12 @@ func TestCompute_RejectsEncryptedReports(t *testing.T) {
 		report string
 	}{
 		{
-			name: "metadata with encryptedDEK",
+			name: "encrypted metadata value",
 			report: `{
 				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
 				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
 				"metadata": {
+					"targetMetadata": {"gitRepoContextMetadata": {"repo": "ENC[AES256_GCM,nonce,ciphertext]"}},
 					"encryptionMetadata": {
 						"version": "v1",
 						"dekAlgorithm": "AES256_GCM",
@@ -676,9 +677,9 @@ func TestCompute_RejectsEncryptedReports(t *testing.T) {
 			}`,
 		},
 		{
-			name: "top-level encryptionMetadata",
+			name: "encrypted evidence beside top-level encryptionMetadata",
 			report: `{
-				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}, "evidence": [{"value": "ENC[AES256_GCM,nonce,ciphertext]"}]}]}],
 				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
 				"encryptionMetadata": {
 					"encryptedDEK": "ENC[ARGON2ID_AES256_GCM,salt,nonce,ciphertext]"

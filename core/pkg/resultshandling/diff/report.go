@@ -26,11 +26,13 @@ import (
 // makes finding identities incomparable without decrypting them first.
 var ErrEncryptedReport = errors.New("cannot diff encrypted report: decrypt first with 'kubescape decrypt'")
 
-type rawEncryptionMetadata struct {
-	EncryptionMetadata *struct {
-		EncryptedDEK string `json:"encryptedDEK"`
-	} `json:"encryptionMetadata,omitempty"`
-}
+// encryptedValuePrefix starts every value kubescape scan --encrypt encrypts
+// with the report's data key (reportcrypto's ciphertext envelope). The wrapped
+// data key in encryptionMetadata.encryptedDEK uses a different envelope,
+// ENC[ARGON2ID_AES256_GCM,...], and kubescape decrypt deliberately keeps it, so
+// it is not a sign that a report is still encrypted: only a remaining
+// ciphertext is.
+const encryptedValuePrefix = "ENC[AES256_GCM,"
 
 // These intentionally small report types parse only fields that affect diff
 // identity, severity, scope, and evaluation completeness. Unknown fields from
@@ -326,19 +328,11 @@ func parseReport(data []byte) (*scanReport, error) {
 		return nil, fmt.Errorf("invalid report: expected a JSON object")
 	}
 
-	if metadataJSON, exists := topLevel["metadata"]; exists && !isJSONNull(metadataJSON) {
-		var encCheck rawEncryptionMetadata
-		if err := json.Unmarshal(metadataJSON, &encCheck); err == nil && encCheck.EncryptionMetadata != nil && strings.TrimSpace(encCheck.EncryptionMetadata.EncryptedDEK) != "" {
-			return nil, ErrEncryptedReport
-		}
-	}
-	if encJSON, exists := topLevel["encryptionMetadata"]; exists && !isJSONNull(encJSON) {
-		var encDek struct {
-			EncryptedDEK string `json:"encryptedDEK"`
-		}
-		if err := json.Unmarshal(encJSON, &encDek); err == nil && strings.TrimSpace(encDek.EncryptedDEK) != "" {
-			return nil, ErrEncryptedReport
-		}
+	// A report is encrypted while any of its values is still ciphertext. Its
+	// encryptionMetadata alone does not say so: a report kubescape decrypt has
+	// restored keeps the wrapped data key, and must still be comparable.
+	if bytes.Contains(data, []byte(encryptedValuePrefix)) {
+		return nil, ErrEncryptedReport
 	}
 
 	summaryJSON, hasSummary := topLevel["summaryDetails"]
