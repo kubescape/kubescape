@@ -191,6 +191,9 @@ func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[st
 
 	// Expand generic List and typed *List objects (e.g. v1/PodList).
 	if gvk.Kind == "List" || strings.HasSuffix(gvk.Kind, "List") {
+		if raw["items"] == nil {
+			return nil
+		}
 		items, found, err := unstructured.NestedSlice(raw, "items")
 		if err != nil {
 			return fmt.Errorf("invalid %s items in %q: %w", gvk.Kind, sourcePath, err)
@@ -386,9 +389,40 @@ func isYAMLDocumentSeparator(line string) bool {
 	return rest == "" || strings.HasPrefix(rest, "#")
 }
 
+type fileMetaKey struct {
+	size    int64
+	modTime int64
+}
+
 func collectManifestFiles(inputs []string) ([]string, error) {
 	var files []string
-	seen := make(map[string]struct{})
+	seenPaths := make(map[string]struct{})
+	seenByMeta := make(map[fileMetaKey][]os.FileInfo)
+
+	isDuplicate := func(path string, info os.FileInfo) bool {
+		key := canonicalFileKey(path)
+		if _, dup := seenPaths[key]; dup {
+			return true
+		}
+		if info == nil {
+			if st, err := os.Stat(path); err == nil {
+				info = st
+			}
+		}
+		if info != nil {
+			mk := fileMetaKey{size: info.Size(), modTime: info.ModTime().UnixNano()}
+			for _, prev := range seenByMeta[mk] {
+				if os.SameFile(prev, info) {
+					seenPaths[key] = struct{}{}
+					return true
+				}
+			}
+			seenByMeta[mk] = append(seenByMeta[mk], info)
+		}
+		seenPaths[key] = struct{}{}
+		return false
+	}
+
 	for _, in := range inputs {
 		cleaned := filepath.Clean(in)
 		info, err := os.Stat(cleaned)
@@ -397,8 +431,7 @@ func collectManifestFiles(inputs []string) ([]string, error) {
 		}
 		if !info.IsDir() {
 			if isSupportedManifestExt(cleaned) {
-				if _, dup := seen[cleaned]; !dup {
-					seen[cleaned] = struct{}{}
+				if !isDuplicate(cleaned, info) {
 					files = append(files, cleaned)
 				}
 			} else {
@@ -429,8 +462,7 @@ func collectManifestFiles(inputs []string) ([]string, error) {
 				return nil
 			}
 			if isSupportedManifestExt(path) {
-				if _, dup := seen[path]; !dup {
-					seen[path] = struct{}{}
+				if !isDuplicate(path, nil) {
 					files = append(files, path)
 				}
 			}
@@ -442,6 +474,14 @@ func collectManifestFiles(inputs []string) ([]string, error) {
 	}
 	sort.Strings(files)
 	return files, nil
+}
+
+func canonicalFileKey(path string) string {
+	cleaned := filepath.Clean(path)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	return canonicalPath(cleaned)
 }
 
 func isSupportedManifestExt(path string) bool {

@@ -422,6 +422,78 @@ webhooks: "not-a-list"
 	assert.Contains(t, rep.Analysis.ValidatingSource.DecodeErrs[0].Error(), "broken-webhook")
 }
 
+func TestAnalyzeLocalInputs_DeduplicatesSymlinkAndAliasPaths(t *testing.T) {
+	t.Run("directory and symlink alias count workloads once", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink directory test skipped on Windows")
+		}
+		root := t.TempDir()
+		manifestsDir := filepath.Join(root, "manifests")
+		linkDir := filepath.Join(root, "manifests-link")
+		require.NoError(t, os.MkdirAll(manifestsDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(manifestsDir, "webhooks.yaml"), []byte(sampleValidatingWebhook), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(manifestsDir, "workloads.yaml"), []byte(sampleWorkloads), 0o600))
+		require.NoError(t, os.Symlink(manifestsDir, linkDir))
+
+		// Pass one relative path and one symlink alias to the same directory.
+		t.Chdir(root)
+		rep, files, err := analyzeLocalInputs(nil, []string{"manifests", linkDir}, nil)
+		require.NoError(t, err)
+		assert.Len(t, files, 2, "expected deduplicated manifest file list")
+		assert.Len(t, rep.Analysis.Workloads, 3, "expected workloads counted once across directory aliases")
+		matched, notMatched, _ := countVerdicts(rep.Analysis)
+		assert.Equal(t, 1, matched)
+		assert.Equal(t, 2, notMatched)
+	})
+
+	t.Run("relative, absolute, symlink, and hardlink file aliases count workloads once", func(t *testing.T) {
+		root := t.TempDir()
+		whPath := filepath.Join(root, "wh.yaml")
+		podPath := filepath.Join(root, "pod.yaml")
+		hardlinkPath := filepath.Join(root, "pod-hardlink.yaml")
+		require.NoError(t, os.WriteFile(whPath, []byte(sampleMutatingWebhook), 0o600))
+		require.NoError(t, os.WriteFile(podPath, []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: default\n"), 0o600))
+		require.NoError(t, os.Link(podPath, hardlinkPath))
+
+		inputs := []string{"wh.yaml", "pod.yaml", podPath, hardlinkPath}
+		if runtime.GOOS != "windows" {
+			symlinkPath := filepath.Join(root, "pod-symlink.yaml")
+			require.NoError(t, os.Symlink(podPath, symlinkPath))
+			inputs = append(inputs, symlinkPath)
+		}
+
+		t.Chdir(root)
+		rep, files, err := analyzeLocalInputs(nil, inputs, nil)
+		require.NoError(t, err)
+		assert.Len(t, files, 2)
+		require.Len(t, rep.Analysis.Workloads, 1)
+		assert.Equal(t, "web", rep.Analysis.Workloads[0].Name)
+	})
+}
+
+func TestAnalyzeLocalInputs_EmptyListWithNullItems(t *testing.T) {
+	t.Run("List with items: null does not abort loading other workloads", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "empty-list.yaml"), []byte("apiVersion: v1\nkind: List\nitems: null\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "wh.yaml"), []byte(sampleMutatingWebhook), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: default\n"), 0o600))
+
+		rep, _, err := analyzeLocalInputs(nil, []string{dir}, nil)
+		require.NoError(t, err)
+		require.Len(t, rep.Analysis.Workloads, 1)
+		assert.Equal(t, "web", rep.Analysis.Workloads[0].Name)
+	})
+
+	t.Run("standalone PodList with items: null succeeds as empty list", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "empty-pods.json")
+		require.NoError(t, os.WriteFile(p, []byte(`{"apiVersion":"v1","kind":"PodList","items":null}`), 0o600))
+
+		rep, _, err := analyzeLocalInputs(nil, []string{p}, nil)
+		require.NoError(t, err)
+		assert.Empty(t, rep.Analysis.Workloads)
+	})
+}
+
 func jsonStream(objects int) string {
 	var b strings.Builder
 	for i := 0; i < objects; i++ {
