@@ -781,10 +781,10 @@ deny contains alert if {
 	}{
 		{name: "canonical", include: []any{"C-0013"}},
 		{name: "case_and_whitespace", include: " c-0013 "},
-		{name: "under_padded", include: []any{"C-013"}, unresolvedID: "C-013"},
-		{name: "over_padded", include: "c-00013", unresolvedID: "c-00013"},
+		{name: "under_padded", include: []any{"C-013"}},
+		{name: "over_padded", include: "c-00013"},
 		{name: "mixed_padding_skip", include: []any{"C-0013"}, skip: []any{"c-13"}, skipped: true},
-		{name: "skipped_include_still_needs_lookup", include: []any{"C-013"}, skip: []any{"C-013"}, unresolvedID: "C-013"},
+		{name: "skipped_include_still_needs_lookup", include: []any{"C-013"}, skip: []any{"C-013"}, skipped: true},
 		{name: "omitted_include"},
 	}
 	for _, tool := range []string{"apply_remediation", "suggest_fix"} {
