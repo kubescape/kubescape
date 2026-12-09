@@ -776,18 +776,22 @@ func TestNewPrinter_AttackScenarioView(t *testing.T) {
 
 func TestPrepareAttackScenarioReportSharesOneReportAcrossRenderers(t *testing.T) {
 	ui := &attackScenarioReceiver{}
-	file := &attackScenarioReceiver{}
-	rh := NewResultsHandler(nil, []printer.IPrinter{file}, ui)
+	prettyFile := &attackScenarioReceiver{}
+	jsonFile := &attackScenarioReceiver{}
+	rh := NewResultsHandler(nil, []printer.IPrinter{prettyFile, jsonFile}, ui)
 	rh.ScanData = &cautils.OPASessionObj{}
 	scanInfo := &cautils.ScanInfo{View: string(cautils.AttackScenarioViewType)}
 
 	require.NoError(t, rh.PrepareAttackScenarioReport(scanInfo))
 	assert.Nil(t, ui.report, "pre-render evaluation must not touch a renderer")
-	assert.Nil(t, file.report, "pre-render evaluation must not touch a renderer")
+	assert.Nil(t, prettyFile.report, "pre-render evaluation must not touch a renderer")
+	assert.Nil(t, jsonFile.report, "pre-render evaluation must not touch a renderer")
 	require.NoError(t, rh.attachAttackScenarioReport(scanInfo))
 	require.NotNil(t, ui.report)
-	require.NotNil(t, file.report)
-	assert.Equal(t, ui.report, file.report)
+	require.NotNil(t, prettyFile.report)
+	require.NotNil(t, jsonFile.report)
+	assert.Equal(t, ui.report, prettyFile.report)
+	assert.Equal(t, ui.report, jsonFile.report)
 	assert.Equal(t, attackscenario.Format, ui.report.Format)
 	assert.NotEmpty(t, ui.report.Results)
 	assert.False(t, ui.report.ExecutionVerified)

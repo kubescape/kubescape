@@ -142,6 +142,18 @@ func TestValidateCommonScanFlagsAttackScenarioFormats(t *testing.T) {
 }
 
 func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *testing.T) {
+	changedStringFlag := func(name, value string) func(*testing.T, *cobra.Command, *cautils.ScanInfo) {
+		return func(t *testing.T, cmd *cobra.Command, _ *cautils.ScanInfo) {
+			cmd.Flags().String(name, "", "")
+			require.NoError(t, cmd.Flags().Set(name, value))
+		}
+	}
+	changedBoolFlag := func(name string) func(*testing.T, *cobra.Command, *cautils.ScanInfo) {
+		return func(t *testing.T, cmd *cobra.Command, _ *cautils.ScanInfo) {
+			cmd.Flags().Bool(name, false, "")
+			require.NoError(t, cmd.Flags().Set(name, "true"))
+		}
+	}
 	tests := []struct {
 		name    string
 		use     string
@@ -165,6 +177,8 @@ func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *te
 		{name: "dry run", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) { info.DryRun = true }, wantErr: "dry run does not collect"},
 		{name: "encrypted output", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) { info.EncryptionEnabled = true }, wantErr: "encrypted posture-report"},
 		{name: "framework subcommand", use: "framework", wantErr: "only by the root 'kubescape scan'"},
+		{name: "control subcommand", use: "control", wantErr: "only by the root 'kubescape scan'"},
+		{name: "workload subcommand", use: "workload", wantErr: "only by the root 'kubescape scan'"},
 		{name: "v1 output compatibility", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) { info.FormatVersion = "v1" }, wantErr: "self-versioned ScenarioReport"},
 		{name: "explicit format version", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
 			cmd.Flags().StringVar(&info.FormatVersion, "format-version", "v2", "")
@@ -196,10 +210,26 @@ func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *te
 			cmd.Flags().Bool("watch", false, "")
 			require.NoError(t, cmd.Flags().Set("watch", "true"))
 		}, wantErr: "--watch is not supported"},
-		{name: "posture severity filter", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+		{name: "minimum severity filter", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
 			cmd.Flags().StringVar(&info.MinSeverity, "min-severity", "", "")
 			require.NoError(t, cmd.Flags().Set("min-severity", "high"))
 		}, wantErr: "posture-result filter or gate"},
+		{name: "maximum severity filter", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.MaxSeverity, "max-severity", "", "")
+			require.NoError(t, cmd.Flags().Set("max-severity", "high"))
+		}, wantErr: "posture-result filter or gate"},
+		{name: "severity exit gate", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.FailThresholdSeverity, "severity-threshold", "", "")
+			require.NoError(t, cmd.Flags().Set("severity-threshold", "high"))
+		}, wantErr: "posture-result filter or gate"},
+		{name: "legacy fail threshold", use: "scan", setup: changedStringFlag("fail-threshold", "80"), wantErr: "posture-result filter or gate"},
+		{name: "compliance exit gate", use: "scan", setup: changedStringFlag("compliance-threshold", "80"), wantErr: "posture-result filter or gate"},
+		{name: "coverage exit gate", use: "scan", setup: changedStringFlag("fail-coverage-below", "90"), wantErr: "posture-result filter or gate"},
+		{name: "degraded config exit gate", use: "scan", setup: changedBoolFlag("fail-on-degraded-config"), wantErr: "posture-result filter or gate"},
+		{name: "baseline", use: "scan", setup: changedStringFlag("baseline", "baseline.json"), wantErr: "posture-result filter or gate"},
+		{name: "attack tree", use: "scan", setup: changedBoolFlag("print-attack-tree"), wantErr: "separate posture attack-track view"},
+		{name: "raw evidence", use: "scan", setup: changedBoolFlag("show-evidence"), wantErr: "--show-evidence is not supported"},
+		{name: "secret evidence", use: "scan", setup: changedBoolFlag("show-secrets"), wantErr: "--show-secrets is not supported"},
 	}
 
 	for _, tc := range tests {
