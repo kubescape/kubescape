@@ -1823,6 +1823,9 @@ func applyFileChanges(ctx context.Context, path string, fixes []ResourceFixInfo,
 	var preStat os.FileInfo
 	var rel string
 	if sourceRoot != nil {
+		if err := verifyRootPath(sourceRoot); err != nil {
+			return fmt.Errorf("error opening manifest: %w", err)
+		}
 		rel, err = pathRelativeToRoot(sourceRoot, reportedPath)
 		if err != nil {
 			return fmt.Errorf("error opening manifest: %w", err)
@@ -2655,10 +2658,35 @@ func verifyManifestPath(file *os.File, snapshot os.FileInfo) error {
 	return verifyManifestPathWithRoot(file, snapshot, nil, "")
 }
 
+func verifyRootPath(root *os.Root) error {
+	rootPath, err := filepath.Abs(root.Name())
+	if err != nil {
+		return err
+	}
+	openedInfo, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	currentInfo, err := os.Stat(rootPath)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(openedInfo, currentInfo) {
+		return errManifestChanged
+	}
+	return nil
+}
+
 func verifyManifestPathWithRoot(file *os.File, snapshot os.FileInfo, sourceRoot *os.Root, reportedPath string) error {
 	var current os.FileInfo
 	var err error
 	if sourceRoot != nil {
+		if err := verifyRootPath(sourceRoot); err != nil {
+			if errors.Is(err, errManifestChanged) {
+				return err
+			}
+			return fmt.Errorf("cannot verify the manifest path: %w; re-scan and use the new report", err)
+		}
 		current, err = statPathWithRoot(sourceRoot, reportedPath)
 	} else {
 		current, err = os.Stat(file.Name())
