@@ -391,3 +391,21 @@ func TestApplyKindFilter_RBACIncludedIsNotContext(t *testing.T) {
 	assert.Empty(t, context)
 	assert.Contains(t, allResources, "id-sa")
 }
+
+// Calico also serves a kind named NetworkPolicy. The workload controls match
+// networking.k8s.io and cilium.io, so this is an ordinary excluded resource.
+func TestKindFilterExcludesUnrelatedNetworkPolicy(t *testing.T) {
+	const gvr = "crd.projectcalico.org/v1/networkpolicies"
+	info := &cautils.ScanInfo{IncludeKinds: "Deployment"}
+	assert.Empty(t, kindFilteredQueries(t, info, queryableResource(gvr, "NetworkPolicy")))
+
+	// A file scan or a live query with an unresolved kind can still collect it.
+	policy := labelledObject("crd.projectcalico.org/v1", "NetworkPolicy", "team-a", "web", nil)
+	objects := map[string]workloadinterface.IMetadata{policy.GetID(): policy}
+	index := cautils.K8SResources{gvr: {policy.GetID()}}
+	contextIDs, err := applyKindFilter(index, objects, info, nil)
+	require.NoError(t, err)
+	assert.Empty(t, contextIDs)
+	assert.Empty(t, objects)
+	assert.Empty(t, index)
+}

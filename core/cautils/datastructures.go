@@ -113,9 +113,9 @@ type OPASessionObj struct {
 	catalog             ResourceCatalog                        // accessor abstraction over scan resources; access via GetCatalog/SetCatalog
 	AllResources        map[string]workloadinterface.IMetadata // all scanned resources, map[<resource ID>]<resource>
 	CELNamespaceContext map[string]workloadinterface.IMetadata // supplemental Namespaces for CEL; not scanned resources
-	// KindFilterContext holds the IDs of resources kept only so kind-filtered
-	// scans can still evaluate the objects a control joins on (ServiceAccounts,
-	// roles and bindings). They are never reported or counted.
+	// KindFilterContext holds IDs kept only for evaluation under kind or label
+	// filters, such as RBAC bindings and network policies. Reporting and
+	// namespace counts omit these objects.
 	KindFilterContext map[string]struct{}
 	ResourcesResult   map[string]resourcesresults.Result // resources scan results, map[<resource ID>]<resource result>
 	ResourceSource    map[string]reporthandling.Source   // resources sources, map[<resource ID>]<resource result>

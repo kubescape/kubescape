@@ -7,6 +7,7 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 )
@@ -68,19 +69,15 @@ func filterQueryableResourcesByKind(queryableResources QueryableResources, scanI
 	}
 
 	skipped := make(map[string]struct{})
-	for key := range queryableResources {
-		kind := queryableResources[key].Kind
-		if kind == "" || filters.allows(kind) {
+	for key, qr := range queryableResources {
+		if qr.Kind == "" || filters.allows(qr.Kind) {
 			continue
 		}
-		// RBAC objects are still listed: a control such as C-0272 decides a
-		// workload's verdict from the ServiceAccount and bindings that grant it
-		// permissions. applyKindFilter keeps them as evaluation context and
-		// keeps them out of the report.
-		if _, context := kindFilterContextKinds[strings.ToLower(kind)]; context {
+		group, _, _ := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
+		if isKindFilterContextKind(group, qr.Kind) {
 			continue
 		}
-		skipped[queryableResources[key].GroupVersionResourceTriplet] = struct{}{}
+		skipped[qr.GroupVersionResourceTriplet] = struct{}{}
 		delete(queryableResources, key)
 	}
 	if len(skipped) == 0 {
@@ -135,27 +132,39 @@ func kindAllowed(kind string, include, exclude map[string]struct{}) bool {
 	return true
 }
 
-// kindFilterContextKinds lists the kinds a control may join on to decide a
-// verdict about another resource: the ServiceAccount, role and binding objects
-// behind a workload's effective permissions. The kind filters narrow what is
-// scanned and reported, but dropping these objects makes controls such as
-// C-0272 pass a workload that can act as cluster admin. They are kept for
-// evaluation only; their own results are dropped before the report is built.
-var kindFilterContextKinds = map[string]struct{}{
-	"serviceaccount":     {},
-	"role":               {},
-	"clusterrole":        {},
-	"rolebinding":        {},
-	"clusterrolebinding": {},
+// rbacContextGroups identifies the objects behind a workload's permissions.
+// Kind filters historically retain these by kind alone. Label selectors also
+// check the group before bypassing server-side filtering.
+var rbacContextGroups = map[string]string{
+	"serviceaccount":     "",
+	"role":               "rbac.authorization.k8s.io",
+	"clusterrole":        "rbac.authorization.k8s.io",
+	"rolebinding":        "rbac.authorization.k8s.io",
+	"clusterrolebinding": "rbac.authorization.k8s.io",
+}
+
+// C-0260 and C-0030 join workloads to policies in these API groups.
+// Other CRDs can also be named NetworkPolicy.
+var networkPolicyContextKinds = map[groupName]struct{}{
+	{"networking.k8s.io", "networkpolicy"}:          {},
+	{"cilium.io", "ciliumnetworkpolicy"}:            {},
+	{"cilium.io", "ciliumclusterwidenetworkpolicy"}: {},
+}
+
+func isKindFilterContextKind(group, kind string) bool {
+	kind = strings.ToLower(kind)
+	_, rbac := rbacContextGroups[kind]
+	_, policy := networkPolicyContextKinds[groupName{group, kind}]
+	return rbac || policy
 }
 
 // applyKindFilter removes resources that do not satisfy the kind filters
 // expressed by scanInfo.IncludeKinds and scanInfo.ExcludeKinds. It modifies
 // both allResources (the full object store) and k8sResources (the GVR→ID
-// index) so that downstream OPA evaluation never sees a filtered-out resource.
+// index), retaining the context needed to evaluate the selected resources.
 //
 // The returned set holds the IDs of resources kept only as evaluation context
-// (see kindFilterContextKinds). Callers must keep it on the session so the
+// (see isKindFilterContextKind). Callers must keep it on the session so the
 // results produced for those resources can be dropped before reporting, and
 // so a kind the user filtered out never shows up as a scanned resource.
 //
@@ -193,7 +202,8 @@ func applyKindFilter(
 		if filters.allows(res.GetKind()) {
 			continue
 		}
-		if _, kept := kindFilterContextKinds[strings.ToLower(res.GetKind())]; kept {
+		group, _ := k8sinterface.SplitApiVersion(res.GetApiVersion())
+		if isKindFilterContextKind(group, res.GetKind()) {
 			if context == nil {
 				context = make(map[string]struct{})
 			}
