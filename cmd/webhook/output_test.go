@@ -386,3 +386,75 @@ func TestWriteWebhookOutput_IncompleteAllFormats(t *testing.T) {
 		assert.Contains(t, log.Runs[0].Results[0].Message.Text, "validatingwebhookconfigurations is forbidden")
 	})
 }
+
+// TestWebhookOutput_NeutralizesManifestStrings verifies that kind, name,
+// namespace, webhook, and reason values taken from user-supplied manifests
+// cannot break out of Markdown code spans, inject terminal control sequences,
+// or add table lines/columns. Regression for the gap where escapeMD only
+// handled "|" and "\n" and the table/pretty writers printed raw strings.
+func TestWebhookOutput_NeutralizesManifestStrings(t *testing.T) {
+	const (
+		injectedLink = "[pwn](https://evil.example)"
+		bel          = "\a"   // C0 bell
+		esc          = "\x1b" // C0 escape (ANSI introducer)
+		nul          = "\x00" // C0 NUL
+	)
+	maliciousName := "api` " + injectedLink + " `end" + esc + "[2K" + nul + bel
+	maliciousNS := "team\a-a\nb"
+
+	analysis := &webhookcoverage.Analysis{
+		Operation:                admissionregistrationv1.Create,
+		ValidatingSource:         webhookcoverage.Source{Available: true},
+		MutatingSource:           webhookcoverage.Source{Available: true},
+		ValidatingConfigurations: 1,
+		Webhooks: []webhookcoverage.WebhookSummary{{
+			Type:          webhookcoverage.ValidatingWebhook,
+			Configuration: "pod`policy|" + injectedLink,
+			Webhook:       "hook.example.com" + esc + "[31m",
+			Matched:       0,
+			NotMatched:    1,
+		}},
+		Workloads: []webhookcoverage.WorkloadAnalysis{{
+			APIVersion:           "apps/v1",
+			Kind:                 "Deployment",
+			Namespace:            maliciousNS,
+			Name:                 maliciousName,
+			NamespaceLabelsKnown: true,
+			Results: []webhookcoverage.Result{{
+				Type:          webhookcoverage.ValidatingWebhook,
+				Configuration: "pod`policy|" + injectedLink,
+				Webhook:       "hook.example.com" + esc + "[31m",
+				Verdict:       webhookcoverage.NotMatched,
+				Reasons:       []webhookcoverage.Reason{webhookcoverage.Reason("no match `" + injectedLink + "`" + esc + "[2J" + bel)},
+			}},
+		}},
+	}
+	report := &analysisReport{Analysis: analysis}
+
+	render := func(t *testing.T, format string) string {
+		t.Helper()
+		var buf bytes.Buffer
+		require.NoError(t, writeWebhookOutput(report, format, "", true, nil, &buf))
+		return buf.String()
+	}
+
+	// No format may emit a raw control character from a manifest value.
+	for _, format := range []string{"markdown", "table", "pretty-printer"} {
+		out := render(t, format)
+		for _, bad := range []string{bel, esc, nul, "\r", "\n\x1b"} {
+			assert.NotContainsf(t, out, bad, "%s output kept control character %q", format, bad)
+		}
+	}
+
+	// Markdown wraps cells in backticks, so the injected backticks must be
+	// neutralized: the live link text is only safe inside a code span.
+	md := render(t, "markdown")
+	assert.NotContains(t, md, "` "+injectedLink, "markdown code span was terminated by a manifest backtick")
+	assert.Contains(t, md, "' "+injectedLink+" '", "markdown should replace backticks with quotes")
+	assert.NotContains(t, md, "`policy|", "markdown should escape pipes in webhook configuration")
+
+	// Table whitespace: the newline in the namespace must collapse to a space
+	// so the workload stays on a single row.
+	tbl := render(t, "table")
+	assert.Contains(t, tbl, "team-a b", "embedded newline should collapse to a space")
+}
