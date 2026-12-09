@@ -241,7 +241,7 @@ func TestPullResources_PostPullContextCancellation(t *testing.T) {
 func TestPullResources_StopsQueuedListsOnCancellation(t *testing.T) {
 	const limit, count = 3, 256
 	started := make(chan struct{}, count)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	handler := &K8sResourceHandler{
 		maxParallelResourcePulls: limit,
@@ -258,7 +258,7 @@ func TestPullResources_StopsQueuedListsOnCancellation(t *testing.T) {
 	queries := manyResourceQueries(count)
 	done := make(chan map[string]queryFailure, 1)
 	go func() {
-		_, _, failures := handler.pullResources(ctx, queries, &EmptySelector{}, "")
+		_, _, failures := handler.pullResources(ctx, queries, &EmptySelector{}, "team=backend")
 		done <- failures
 	}()
 
@@ -276,8 +276,9 @@ func TestPullResources_StopsQueuedListsOnCancellation(t *testing.T) {
 	select {
 	case failures := <-done:
 		require.Len(t, failures, count)
-		for _, failure := range failures {
-			require.ErrorIs(t, failure.err, context.Canceled)
+		for _, query := range queries {
+			gvr := query.GroupVersionResourceTriplet
+			require.ErrorIs(t, failures[gvr].err, context.Canceled, "%s", gvr)
 		}
 		require.Empty(t, started, "a queued LIST reached the client after cancellation")
 	case <-timer.C:
