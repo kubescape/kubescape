@@ -58,10 +58,18 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 
 			var validationErr error
 			var selected *contractv1alpha1.SelectedContract
+			var inputInfo os.FileInfo
 			if commandFlagChanged(cmd, "contract") && strings.TrimSpace(contractName) == "" {
 				validationErr = errors.New("--contract needs a contract name")
+				if normalizedFormat == validateContractFormatSARIF && scanInfo.Output != "" {
+					if fi, statErr := os.Stat(args[0]); statErr == nil {
+						inputInfo = fi
+					} else if !errors.Is(statErr, os.ErrNotExist) {
+						return fmt.Errorf("inspect input contract %q: %w", args[0], statErr)
+					}
+				}
 			} else {
-				selected, validationErr = contractv1alpha1.LoadFile(args[0], contractv1alpha1.LoadOptions{
+				selected, inputInfo, validationErr = contractv1alpha1.LoadFileWithInfo(args[0], contractv1alpha1.LoadOptions{
 					ContractName:        contractName,
 					RunningVersion:      versioncheck.BuildNumber,
 					SupportedFormats:    shared.ScanFormats,
@@ -90,7 +98,7 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 			}
 
 			if scanInfo.Output != "" {
-				if err := writeValidatedContractOutput(args[0], scanInfo.Output, output); err != nil {
+				if err := writeValidatedContractOutput(args[0], inputInfo, scanInfo.Output, output); err != nil {
 					return err
 				}
 				if normalizedFormat == validateContractFormatSARIF && validationErr != nil {
@@ -122,12 +130,19 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 	return cmd
 }
 
-// afterValidateContractOutputHook is an optional test-only hook invoked after
-// anchored output validation succeeds and before atomic replacement runs,
-// enabling deterministic parent-directory-swap regression tests.
-var afterValidateContractOutputHook func()
+// Test-only hooks invoked before anchored output validation and between
+// validation and atomic replacement, enabling deterministic parent-directory
+// rename/swap regression tests.
+var (
+	beforeValidateContractOutputHook func()
+	afterValidateContractOutputHook  func()
+)
 
-func writeValidatedContractOutput(input, outputPath string, data []byte) (err error) {
+func writeValidatedContractOutput(input string, inputInfo os.FileInfo, outputPath string, data []byte) (err error) {
+	if handled, nullErr := tryWritePlatformNullDevice(outputPath, data); handled || nullErr != nil {
+		return nullErr
+	}
+
 	anchored, err := cautils.OpenAnchoredOutput(outputPath)
 	if err != nil {
 		return fmt.Errorf("prepare validation output %q: %w", outputPath, err)
@@ -137,11 +152,18 @@ func writeValidatedContractOutput(input, outputPath string, data []byte) (err er
 			err = closeErr
 		}
 	}()
-	if err := validateAnchoredContractOutput(input, outputPath, anchored); err != nil {
+	if beforeValidateContractOutputHook != nil {
+		beforeValidateContractOutputHook()
+	}
+	isNullDevice, err := validateAnchoredContractOutput(input, inputInfo, outputPath, anchored)
+	if err != nil {
 		return err
 	}
 	if afterValidateContractOutputHook != nil {
 		afterValidateContractOutputHook()
+	}
+	if isNullDevice {
+		return writeAnchoredNullDevice(anchored, data)
 	}
 	if err := anchored.WriteAtomically(data, 0o600); err != nil {
 		return fmt.Errorf("write validation output: %w", err)
@@ -149,58 +171,62 @@ func writeValidatedContractOutput(input, outputPath string, data []byte) (err er
 	return nil
 }
 
-func validateAnchoredContractOutput(input, output string, anchored *cautils.AnchoredOutput) error {
+func validateAnchoredContractOutput(input string, inputInfo os.FileInfo, output string, anchored *cautils.AnchoredOutput) (bool, error) {
 	destination, err := anchored.Lstat()
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("inspect validation output %q: %w", output, err)
+		return false, fmt.Errorf("inspect validation output %q: %w", output, err)
 	}
 	if destination.IsDir() {
-		return fmt.Errorf("validation output %q is a directory", output)
-	}
-
-	source, srcErr := os.Stat(input)
-	if srcErr != nil && !errors.Is(srcErr, os.ErrNotExist) {
-		return fmt.Errorf("inspect input contract %q: %w", input, srcErr)
+		return false, fmt.Errorf("validation output %q is a directory", output)
 	}
 
 	if destination.Mode()&os.ModeSymlink != 0 {
-		// Check whether the symlink resolves to the input contract so callers
-		// still receive the specific input-overwrite diagnostic; refuse all
-		// destination symlinks regardless.
-		if srcErr == nil {
+		// Check whether the symlink resolves to the loaded input file identity so
+		// callers still receive the specific input-overwrite diagnostic; refuse
+		// all destination symlinks regardless.
+		if inputInfo != nil {
 			if target, linkErr := anchored.Readlink(); linkErr == nil {
-				resolvedTarget := target
-				if !filepath.IsAbs(resolvedTarget) {
-					parentDir := filepath.Dir(anchored.Path())
-					if resolvedParent, parentErr := filepath.EvalSymlinks(parentDir); parentErr == nil {
-						parentDir = resolvedParent
-					}
-					resolvedTarget = filepath.Join(parentDir, resolvedTarget)
-				}
-				if targetInfo, targetErr := os.Stat(resolvedTarget); targetErr == nil && os.SameFile(source, targetInfo) {
-					return fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+				if targetInfo, statErr := statAnchoredSymlinkTarget(anchored, target); statErr == nil && os.SameFile(inputInfo, targetInfo) {
+					return false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
 				}
 			}
 		}
-		return fmt.Errorf("refusing to write validation output through symlink %q", output)
+		return false, fmt.Errorf("refusing to write validation output through symlink %q", output)
+	}
+
+	if inputInfo != nil && os.SameFile(inputInfo, destination) {
+		return false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+	}
+
+	if isAnchoredNullDevice(destination) {
+		return true, nil
 	}
 
 	if !destination.Mode().IsRegular() {
-		return fmt.Errorf("refusing to write validation output to non-regular file %q", output)
+		return false, fmt.Errorf("refusing to write validation output to non-regular file %q", output)
 	}
 
-	if errors.Is(srcErr, os.ErrNotExist) {
-		// SARIF can report a missing input file to an existing output file.
-		return nil
+	return false, nil
+}
+
+func statAnchoredSymlinkTarget(anchored *cautils.AnchoredOutput, target string) (os.FileInfo, error) {
+	if !filepath.IsAbs(target) {
+		if info, err := anchored.StatTarget(target); err == nil {
+			return info, nil
+		}
+		// Fallback for relative symlinks escaping the anchored root: resolve
+		// against the un-cleaned parent path so symlink/.. segments still follow
+		// filesystem resolution.
+		parentDir := anchored.Parent()
+		if resolvedParent, parentErr := filepath.EvalSymlinks(parentDir); parentErr == nil {
+			parentDir = resolvedParent
+		}
+		target = parentDir + string(os.PathSeparator) + target
 	}
-	// Compare file identities so hard links and alternate path spellings are covered.
-	if os.SameFile(source, destination) {
-		return fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
-	}
-	return nil
+	return os.Stat(target)
 }
 
 type validateContractSARIFReport struct {
