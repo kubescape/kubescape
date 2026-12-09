@@ -24,10 +24,15 @@ import (
 var kustomizationCandidates = []string{"kustomization.yaml", "kustomization.yml", "Kustomization"}
 
 // findKustomizationFile searches dir for a valid kustomization file.
-func findKustomizationFile(dir string) string {
+// When an optional sourceRoot is provided, candidate checks stay anchored to it.
+func findKustomizationFile(dir string, sourceRoots ...*os.Root) string {
+	var sourceRoot *os.Root
+	if len(sourceRoots) > 0 {
+		sourceRoot = sourceRoots[0]
+	}
 	for _, candidate := range kustomizationCandidates {
 		p := filepath.Join(dir, candidate)
-		info, err := os.Stat(p)
+		info, err := statPathWithRoot(sourceRoot, p)
 		if err == nil && !info.IsDir() {
 			return p
 		}
@@ -62,7 +67,7 @@ func (h *FixHandler) resolveKustomizeOverlaySource(ctx context.Context, resource
 		return src
 	}
 
-	kustFile := findKustomizationFile(candidateOverlay)
+	kustFile := findKustomizationFile(candidateOverlay, h.sourceRoot)
 	if kustFile == "" {
 		logger.L().Ctx(ctx).Warning("Skipping missing kustomization file in directory: " + sanitizeForLog(candidateOverlay))
 		src.skipReason = "skipped: kustomization file not found"
