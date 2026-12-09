@@ -33,7 +33,11 @@ type ResultsHandler struct {
 	ScanData      *cautils.OPASessionObj
 	PrinterObjs   []printer.IPrinter
 	ImageScanData []cautils.ImageScanData
-	scanError     error
+	// attackScenarioReport is evaluated once from the complete scan session
+	// before anonymization mutates ScanData. HandleResults only distributes
+	// this immutable report to renderers.
+	attackScenarioReport *attackscenario.Report
+	scanError            error
 }
 
 type attackScenarioReportReceiver interface {
@@ -346,10 +350,11 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 		rh.ScanData.WebhookCoverage = buildWebhookCoverage(rh.ScanData, scanInfo)
 	}
 
-	// Evaluate from the complete, unfiltered scan session exactly once. Every
-	// renderer receives the same immutable report, so output selection cannot
-	// alter verdicts or duplicate evaluator work.
-	if err := rh.prepareAttackScenarioReport(scanInfo); err != nil {
+	// The report was evaluated from the complete scan session before any
+	// anonymizer could mutate ScanData. Every renderer receives that same
+	// immutable report, so output selection cannot alter verdicts or duplicate
+	// evaluator work.
+	if err := rh.attachAttackScenarioReport(scanInfo); err != nil {
 		return err
 	}
 
@@ -456,8 +461,19 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	return nil
 }
 
-func (rh *ResultsHandler) prepareAttackScenarioReport(scanInfo *cautils.ScanInfo) error {
+// PrepareAttackScenarioReport evaluates the Phase 4A report exactly once.
+// Core calls it after all posture evidence has been collected and before
+// anonymizer.Apply mutates the scan session. PodInventoryComplete remains
+// false deliberately: root posture scans do not yet guarantee a complete
+// owned-Pod inventory, so network.reaches must fail closed to UNKNOWN.
+func (rh *ResultsHandler) PrepareAttackScenarioReport(scanInfo *cautils.ScanInfo) error {
 	if scanInfo == nil || scanInfo.View != string(cautils.AttackScenarioViewType) {
+		return nil
+	}
+	if rh == nil {
+		return fmt.Errorf("evaluate attack scenarios: results handler is unavailable")
+	}
+	if rh.attackScenarioReport != nil {
 		return nil
 	}
 	if rh.ScanData == nil {
@@ -467,9 +483,25 @@ func (rh *ResultsHandler) prepareAttackScenarioReport(scanInfo *cautils.ScanInfo
 	if err != nil {
 		return fmt.Errorf("load built-in attack scenarios: %w", err)
 	}
-	runtime := attackscenario.NewKubescapeRuntimeWithInputs(rh.ScanData, attackscenario.RuntimeInputs{ScanInfo: scanInfo})
+	runtime := attackscenario.NewKubescapeRuntimeWithInputs(rh.ScanData, attackscenario.RuntimeInputs{
+		ScanInfo: scanInfo,
+		// Do not assert PodInventoryComplete until the root scan has a tested
+		// owned-Pod retention guarantee.
+		PodInventoryComplete: false,
+	})
 	report := attackscenario.Evaluate(definitions, runtime, runtime, attackscenario.Options{}, "", "")
+	rh.attackScenarioReport = &report
+	return nil
+}
 
+func (rh *ResultsHandler) attachAttackScenarioReport(scanInfo *cautils.ScanInfo) error {
+	if scanInfo == nil || scanInfo.View != string(cautils.AttackScenarioViewType) {
+		return nil
+	}
+	if rh == nil || rh.attackScenarioReport == nil {
+		return fmt.Errorf("evaluate attack scenarios: prepared ScenarioReport is unavailable")
+	}
+	report := *rh.attackScenarioReport
 	receivers := 0
 	if receiver, ok := rh.UiPrinter.(attackScenarioReportReceiver); ok {
 		receiver.SetAttackScenarioReport(report)

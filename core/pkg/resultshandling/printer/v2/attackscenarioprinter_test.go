@@ -75,6 +75,53 @@ func TestWriteAttackScenarioPrettyFailsClosedOnIncompleteCoverage(t *testing.T) 
 	assert.NotContains(t, text, "partially-observed  FALSE")
 }
 
+func TestAttackScenarioPresentationGlobalGapAffectsEveryRow(t *testing.T) {
+	report := attackscenario.Report{
+		Results: []attackscenario.Result{
+			{Scenario: "already-true", Verdict: attackscenario.True.String()},
+			{Scenario: "otherwise-false", Verdict: attackscenario.False.String()},
+			{Scenario: "unrelated-false", Verdict: attackscenario.False.String()},
+		},
+		CoverageGaps: []attackscenario.CoverageGap{
+			{Reason: "collector_incomplete"},
+			{Scenario: "otherwise-false", Reason: "scenario_specific_gap"},
+		},
+	}
+
+	summaries := attackScenarioPresentationSummaries(report)
+	byName := make(map[string]attackScenarioPresentationSummary, len(summaries))
+	for _, summary := range summaries {
+		byName[summary.Scenario] = summary
+	}
+	require.NotContains(t, byName, "<unattributed>")
+	assert.Equal(t, attackscenario.True.String(), byName["already-true"].State)
+	assert.Equal(t, 1, byName["already-true"].Gaps, "TRUE remains TRUE but visibly carries the global gap")
+	assert.Equal(t, attackscenario.Unknown.String(), byName["otherwise-false"].State)
+	assert.Equal(t, 2, byName["otherwise-false"].Gaps)
+	assert.Equal(t, attackscenario.Unknown.String(), byName["unrelated-false"].State)
+	assert.Equal(t, 1, byName["unrelated-false"].Gaps, "another scenario's named gap must not leak into this row")
+}
+
+func TestAttackScenarioPresentationNamedGapIsScenarioScoped(t *testing.T) {
+	report := attackscenario.Report{
+		Results: []attackscenario.Result{
+			{Scenario: "complete", Verdict: attackscenario.False.String()},
+			{Scenario: "incomplete", Verdict: attackscenario.False.String()},
+		},
+		CoverageGaps: []attackscenario.CoverageGap{{Scenario: "incomplete", Reason: "provider_unavailable"}},
+	}
+
+	summaries := attackScenarioPresentationSummaries(report)
+	byName := make(map[string]attackScenarioPresentationSummary, len(summaries))
+	for _, summary := range summaries {
+		byName[summary.Scenario] = summary
+	}
+	assert.Equal(t, attackscenario.False.String(), byName["complete"].State)
+	assert.Zero(t, byName["complete"].Gaps)
+	assert.Equal(t, attackscenario.Unknown.String(), byName["incomplete"].State)
+	assert.Equal(t, 1, byName["incomplete"].Gaps)
+}
+
 func TestWriteAttackScenarioPrettyBoundsVerbosePresentation(t *testing.T) {
 	report := attackscenario.Report{Complete: true}
 	for i := 0; i < maxAttackScenarioPrettyResults+1; i++ {
@@ -106,6 +153,8 @@ func TestWriteAttackScenarioJSONPreservesReportContract(t *testing.T) {
 
 func TestRedactAttackScenarioReportDoesNotMutateSource(t *testing.T) {
 	report := attackScenarioReportFixture()
+	report.InputDigest = "input-secret"
+	report.ContextDigest = "context-secret"
 	report.Results[0].Steps[0].Details = map[string]any{"path": "secret-path"}
 	redacted := redactAttackScenarioReport(report)
 
@@ -113,6 +162,10 @@ func TestRedactAttackScenarioReportDoesNotMutateSource(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, string(encoded), "secret-path")
 	assert.NotContains(t, string(encoded), `\"name\":\"api\"`)
+	assert.NotContains(t, string(encoded), "input-secret")
+	assert.NotContains(t, string(encoded), "context-secret")
 	assert.Contains(t, string(encoded), "redacted")
+	assert.Equal(t, "input-secret", report.InputDigest)
+	assert.Equal(t, "context-secret", report.ContextDigest)
 	assert.Equal(t, "api", report.Results[0].Bindings["workload"].(map[string]any)["name"])
 }

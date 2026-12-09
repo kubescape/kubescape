@@ -779,14 +779,34 @@ func TestPrepareAttackScenarioReportSharesOneReportAcrossRenderers(t *testing.T)
 	file := &attackScenarioReceiver{}
 	rh := NewResultsHandler(nil, []printer.IPrinter{file}, ui)
 	rh.ScanData = &cautils.OPASessionObj{}
+	scanInfo := &cautils.ScanInfo{View: string(cautils.AttackScenarioViewType)}
 
-	require.NoError(t, rh.prepareAttackScenarioReport(&cautils.ScanInfo{View: string(cautils.AttackScenarioViewType)}))
+	require.NoError(t, rh.PrepareAttackScenarioReport(scanInfo))
+	assert.Nil(t, ui.report, "pre-render evaluation must not touch a renderer")
+	assert.Nil(t, file.report, "pre-render evaluation must not touch a renderer")
+	require.NoError(t, rh.attachAttackScenarioReport(scanInfo))
 	require.NotNil(t, ui.report)
 	require.NotNil(t, file.report)
 	assert.Equal(t, ui.report, file.report)
 	assert.Equal(t, attackscenario.Format, ui.report.Format)
 	assert.NotEmpty(t, ui.report.Results)
 	assert.False(t, ui.report.ExecutionVerified)
+}
+
+func TestAttackScenarioVerdictsDoNotChangeHandleResultsExitStatus(t *testing.T) {
+	ui := &attackScenarioReceiver{}
+	rh := NewResultsHandler(nil, nil, ui)
+	rh.ScanData = &cautils.OPASessionObj{}
+	rh.attackScenarioReport = &attackscenario.Report{
+		Format: attackscenario.Format,
+		Results: []attackscenario.Result{
+			{Scenario: "true-scenario", Verdict: attackscenario.True.String()},
+			{Scenario: "unknown-scenario", Verdict: attackscenario.Unknown.String()},
+		},
+		Summary: attackscenario.Summary{True: 1, Unknown: 1, Total: 2},
+	}
+
+	require.NoError(t, rh.HandleResults(t.Context(), &cautils.ScanInfo{View: string(cautils.AttackScenarioViewType)}))
 }
 
 func TestNewPrinter(t *testing.T) {

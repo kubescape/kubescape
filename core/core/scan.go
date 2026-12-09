@@ -1203,6 +1203,12 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	}
 	// ========================= results handling =====================
 	resultsHandling.SetData(scanData)
+	// Scenario evaluation must observe real resource identities. Keep it after
+	// every collector/analyzer (and optional image scan) has finished, but
+	// before --hide or encryption mutates the shared posture session.
+	if err := resultsHandling.PrepareAttackScenarioReport(scanInfo); err != nil {
+		return resultsHandling, err
+	}
 
 	if scanInfo.EncryptionEnabled {
 

@@ -165,7 +165,33 @@ func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *te
 		{name: "dry run", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) { info.DryRun = true }, wantErr: "dry run does not collect"},
 		{name: "encrypted output", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) { info.EncryptionEnabled = true }, wantErr: "encrypted posture-report"},
 		{name: "framework subcommand", use: "framework", wantErr: "only by the root 'kubescape scan'"},
-		{name: "v1 output compatibility", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) { info.FormatVersion = "v1" }, wantErr: "requires --format-version=v2"},
+		{name: "v1 output compatibility", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) { info.FormatVersion = "v1" }, wantErr: "self-versioned ScenarioReport"},
+		{name: "explicit format version", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.FormatVersion, "format-version", "v2", "")
+			require.NoError(t, cmd.Flags().Set("format-version", "v2"))
+		}, wantErr: "--format-version is not supported"},
+		{name: "local input", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.InputPatterns = []string{"manifest.yaml"}
+		}, wantErr: "requires a live root cluster scan"},
+		{name: "positional input", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, _ *cautils.ScanInfo) {
+			require.NoError(t, cmd.Flags().Parse([]string{"https://example.invalid/repository.git"}))
+		}, wantErr: "requires a live root cluster scan"},
+		{name: "include namespaces", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.IncludeNamespaces, "include-namespaces", "", "")
+			require.NoError(t, cmd.Flags().Set("include-namespaces", "payments"))
+		}, wantErr: "--include-namespaces changes posture collection"},
+		{name: "exclude namespaces", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.ExcludedNamespaces, "exclude-namespaces", "", "")
+			require.NoError(t, cmd.Flags().Set("exclude-namespaces", "kube-system"))
+		}, wantErr: "--exclude-namespaces changes posture collection"},
+		{name: "exceptions", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.UseExceptions, "exceptions", "", "")
+			require.NoError(t, cmd.Flags().Set("exceptions", "exceptions.json"))
+		}, wantErr: "--exceptions changes posture"},
+		{name: "omit raw resources", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().BoolVar(&info.OmitRawResources, "omit-raw-resources", false, "")
+			require.NoError(t, cmd.Flags().Set("omit-raw-resources", "true"))
+		}, wantErr: "--omit-raw-resources changes posture"},
 		{name: "watch mode", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, _ *cautils.ScanInfo) {
 			cmd.Flags().Bool("watch", false, "")
 			require.NoError(t, cmd.Flags().Set("watch", "true"))

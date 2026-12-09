@@ -237,10 +237,14 @@ func attackScenarioPresentationSummaries(report attackscenario.Report) []attackS
 		copy := &attackScenarioPresentationSummary{ScenarioSummary: summary}
 		byScenario[summary.Scenario] = copy
 	}
+	globalGaps := 0
 	for _, gap := range report.CoverageGaps {
 		name := gap.Scenario
 		if name == "" {
-			name = "<unattributed>"
+			// An unscoped collection gap can affect every scenario. Apply it to
+			// each real row below instead of inventing an unattributed scenario.
+			globalGaps++
+			continue
 		}
 		summary := byScenario[name]
 		if summary == nil {
@@ -259,6 +263,11 @@ func attackScenarioPresentationSummaries(report attackscenario.Report) []attackS
 			byScenario[name] = summary
 		}
 		summary.Omitted++
+	}
+	if globalGaps > 0 {
+		for _, summary := range byScenario {
+			summary.Gaps += globalGaps
+		}
 	}
 
 	out := make([]attackScenarioPresentationSummary, 0, len(byScenario))
@@ -329,6 +338,10 @@ func truncateUTF8(value string, maxBytes int) string {
 // evaluator report shared with other output formats.
 func redactAttackScenarioReport(report attackscenario.Report) attackscenario.Report {
 	out := report
+	// Digests can correlate a redacted report with sensitive source material.
+	// They are presentation metadata, so omit them only from the render copy.
+	out.InputDigest = ""
+	out.ContextDigest = ""
 	out.Results = append([]attackscenario.Result(nil), report.Results...)
 	for i := range out.Results {
 		result := out.Results[i]
