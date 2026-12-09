@@ -28,6 +28,10 @@ type exposureCorrelation struct {
 	// (Services, Ingresses, Gateway API routes) could not be read, so a
 	// workload with no path found is not known to be unexposed.
 	externalIncomplete bool
+	// externalUnclear marks workloads behind a cross-namespace Gateway API
+	// route whose ReferenceGrant could not be checked: a path may exist that
+	// is not in externalExposure.
+	externalUnclear map[vulnexposure.Workload]bool
 	// workloadObjects and workloadGetErrors keep what each live Get
 	// returned, so the identity analysis reads the very objects the
 	// endpoints were resolved from rather than fetching again.
@@ -111,7 +115,7 @@ func correlateExposure(ctx context.Context, k8sClient *k8sinterface.KubernetesAp
 		}
 	}
 
-	externalExposure, exposureWarnings, externalIncomplete := resolveExternalExposure(ctx, dynClient, namespace, nsList, endpoints, workloadObjects, statefulSetPods)
+	externalExposure, exposureWarnings, externalIncomplete, externalUnclear := resolveExternalExposure(ctx, dynClient, namespace, nsList, endpoints, workloadObjects, statefulSetPods)
 
 	// endpoints only ever contains workloads getWorkloadObject succeeded
 	// for, so Correlate's own skipped return would just be
@@ -145,6 +149,7 @@ func correlateExposure(ctx context.Context, k8sClient *k8sinterface.KubernetesAp
 		findings:                    findings,
 		externalExposure:            externalExposure,
 		externalIncomplete:          externalIncomplete,
+		externalUnclear:             externalUnclear,
 		workloadObjects:             workloadObjects,
 		workloadGetErrors:           workloadGetErrors,
 		unresolvedWorkloads:         unresolvedWorkloads,

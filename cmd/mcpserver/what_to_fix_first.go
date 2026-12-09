@@ -28,6 +28,9 @@ const (
 	manifestContainerAnnotation = "kubescape.io/workload-container-name"
 	manifestCompletionAnnot     = "kubescape.io/completion"
 	manifestCompletionComplete  = "complete"
+
+	loadedReasonRelevancyOff = "the workload's report is not filtered (relevancy is off), so Kubescape does not know which packages are loaded"
+	loadedReasonProfiling    = "runtime profiling of this container is not complete, so a package not seen loaded yet may still be loaded"
 )
 
 const whatToFixFirstNote = "The score adds points per signal (proposal Fix What Matters, section 7.3). " +
@@ -152,7 +155,15 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 	if toolErr != nil {
 		return toolErr
 	}
-	externalKnown := !c.externalIncomplete
+	externalUnknown := func(w vulnexposure.Workload) string {
+		switch {
+		case c.externalIncomplete:
+			return "Services, Ingresses or Gateway API routes could not all be listed, so an external path may exist that was not seen"
+		case c.externalUnclear[w]:
+			return "a Gateway API route in another namespace points at one of its Services, and whether a ReferenceGrant allows it could not be checked"
+		}
+		return ""
+	}
 	identities, identityWarnings := correlateWorkloadIdentities(ctx, c.dynClient, vulnsByWorkload, minSeverity, c.workloadObjects, c.workloadGetErrors)
 
 	inputs := make(map[vulnexposure.Workload]*prioritize.WorkloadInput, len(findingsByWorkload))
@@ -161,7 +172,7 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 			continue
 		}
 		in := &prioritize.WorkloadInput{Workload: f.Workload, Findings: findingsByWorkload[f.Workload], Blast: prioritize.BlastUnknown, BlastWhy: "the RBAC analysis did not cover this workload"}
-		in.Exposure, in.ExposureVia, in.ExposureWhy = prioritize.ExposureSignal(f.Exposure, c.externalExposure[f.Workload], externalKnown)
+		in.Exposure, in.ExposureVia, in.ExposureWhy = prioritize.ExposureSignal(f.Exposure, c.externalExposure[f.Workload], externalUnknown(f.Workload))
 		inputs[f.Workload] = in
 	}
 	for _, id := range identities {
@@ -263,6 +274,7 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, namespa
 		if !filtered {
 			for _, match := range m.Spec.Payload.Matches {
 				if f, ok := findingFromMatch(match, minSeverity, container, prioritize.LoadedUnknown); ok {
+					f.LoadedReason = loadedReasonRelevancyOff
 					out[w] = append(out[w], f)
 				}
 			}
@@ -294,6 +306,9 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, namespa
 				state = prioritize.LoadedYes
 			}
 			if f, ok := findingFromMatch(match, minSeverity, container, state); ok {
+				if state == prioritize.LoadedUnknown {
+					f.LoadedReason = loadedReasonProfiling
+				}
 				out[w] = append(out[w], f)
 			}
 		}

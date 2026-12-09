@@ -148,30 +148,30 @@ func TestExposureSignal(t *testing.T) {
 		{Kind: exposure.ExposureNodePort, Source: "shop/web"},
 	}
 
-	v, via, _ := ExposureSignal(restricted, paths, true)
-	assert.Equal(t, ExposureExternal, v, "an external path wins over any NetworkPolicy")
+	v, via, _ := ExposureSignal(restricted, paths, "a route could not be checked")
+	assert.Equal(t, ExposureExternal, v, "a confirmed external path wins over any NetworkPolicy and over an unconfirmed one")
 	assert.Equal(t, []string{"Ingress shop/web-ing", "NodePort shop/web"}, via)
 
-	v, _, why := ExposureSignal(open, nil, false)
-	assert.Equal(t, ExposureUnknown, v, "no external path seen, but external objects could not be listed")
-	assert.Contains(t, why, "could not be listed")
+	v, _, why := ExposureSignal(restricted, nil, "Services could not be listed")
+	assert.Equal(t, ExposureUnknown, v, "no external path seen, but one may exist unseen: never isolated")
+	assert.Equal(t, "Services could not be listed", why)
 
-	v, _, why = ExposureSignal(open, nil, true)
+	v, _, why = ExposureSignal(open, nil, "")
 	assert.Equal(t, ExposureOpen, v)
 	assert.Equal(t, open.Reason, why)
 
 	for _, level := range []networkpolicy.ExposureLevel{networkpolicy.ExposureAnyNamespace, networkpolicy.ExposureExternalCIDR} {
-		v, _, _ = ExposureSignal(networkpolicy.Exposure{Level: level}, nil, true)
+		v, _, _ = ExposureSignal(networkpolicy.Exposure{Level: level}, nil, "")
 		assert.Equal(t, ExposureOpen, v, level.String())
 	}
 
-	v, via, _ = ExposureSignal(restricted, nil, true)
+	v, via, _ = ExposureSignal(restricted, nil, "")
 	assert.Equal(t, ExposureIsolated, v)
 	assert.Equal(t, []string{"NetworkPolicy shop/deny"}, via)
 
 	uncertain := restricted
 	uncertain.Uncertainty = networkpolicy.Uncertainty{Code: networkpolicy.UncertaintyUnsupportedPolicy, Providers: "cilium"}
-	v, _, _ = ExposureSignal(uncertain, nil, true)
+	v, _, _ = ExposureSignal(uncertain, nil, "")
 	assert.Equal(t, ExposureUnknown, v, "an unsupported policy may change the answer")
 }
 

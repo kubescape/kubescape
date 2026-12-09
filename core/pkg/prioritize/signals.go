@@ -14,11 +14,13 @@ import (
 // of core/pkg/networkpolicy (in-cluster ingress) and core/pkg/exposure
 // (Services, Ingresses and Gateway routes).
 //
-// externalKnown is false when the caller could not list the objects that
-// make a workload externally reachable (for example, no permission to list
-// Services). A workload with no external path is then "unknown", not
-// "open" or "isolated", because an external path may exist unseen.
-func ExposureSignal(ingress networkpolicy.Exposure, external []exposure.ExposurePath, externalKnown bool) (Exposure, []string, string) {
+// externalUnknown is the reason the caller cannot rule out an external path
+// it did not see (for example, no permission to list Services, or a
+// cross-namespace route whose ReferenceGrant could not be checked); empty
+// when every source was read. A workload with a confirmed external path is
+// "external" either way; one without is then "unknown", never "open" or
+// "isolated", because an external path may exist unseen.
+func ExposureSignal(ingress networkpolicy.Exposure, external []exposure.ExposurePath, externalUnknown string) (Exposure, []string, string) {
 	if len(external) > 0 {
 		via := make([]string, 0, len(external))
 		seen := map[string]bool{}
@@ -32,8 +34,8 @@ func ExposureSignal(ingress networkpolicy.Exposure, external []exposure.Exposure
 		sort.Strings(via)
 		return ExposureExternal, via, ""
 	}
-	if !externalKnown {
-		return ExposureUnknown, nil, "Services, Ingresses or Gateway routes could not be listed, so external exposure is not known"
+	if externalUnknown != "" {
+		return ExposureUnknown, nil, externalUnknown
 	}
 	if ingress.Uncertainty.Code != "" {
 		return ExposureUnknown, nil, "an unsupported network policy may apply: " + ingress.Reason

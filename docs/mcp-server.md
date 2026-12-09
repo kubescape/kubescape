@@ -332,7 +332,9 @@ Each finding gets points for five signals, as described in the [Fix What Matters
 
 A workload's score is the score of its most urgent finding. Ties are broken by severity and then by namespace, kind and name, so the order is the same on every call. A signal that cannot be determined is `unknown`, gets middle points and carries a `reason`. It is never reported as safe. Known-exploited (KEV) and EPSS data are not stored in the cluster yet, so the response lists `exploited` under `signals_not_used`.
 
-"Loaded" pairs each workload container's filtered report with the full report of its image. A vulnerability is `yes` when the filtered report has it, `no` when only the full report has it and runtime profiling is complete, and `unknown` while profiling is still running or when relevancy is turned off.
+"Loaded" pairs each workload container's filtered report with the full report of its image. A vulnerability is `yes` when the filtered report has it, `no` when only the full report has it and runtime profiling is complete, and `unknown` while profiling is still running or when relevancy is turned off. An `unknown` finding carries `loaded_reason`, which says which of the two applies.
+
+Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked. A workload with a confirmed external path is `external` in both cases.
 
 **Parameters:**
 | Parameter | Type | Required | Description |

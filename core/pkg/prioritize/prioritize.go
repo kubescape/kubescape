@@ -36,7 +36,8 @@ const (
 	LoadedYes Loaded = "yes"
 	// LoadedNo: the workload has a filtered report and the finding is not in it.
 	LoadedNo Loaded = "no"
-	// LoadedUnknown: no filtered report exists yet for the workload's container.
+	// LoadedUnknown: the filtered report cannot settle it (relevancy is off,
+	// or runtime profiling of the container is not complete).
 	LoadedUnknown Loaded = "unknown"
 )
 
@@ -99,14 +100,16 @@ func DefaultWeights() Weights {
 
 // Finding is one vulnerability in one container of a workload.
 type Finding struct {
-	ID        string `json:"id"`
-	Package   string `json:"package"`
-	Version   string `json:"version,omitempty"`
-	Severity  string `json:"severity"`
-	Fixable   bool   `json:"fixable"`
-	FixedIn   string `json:"fixed_in,omitempty"`
-	Loaded    Loaded `json:"loaded"`
-	Container string `json:"container,omitempty"`
+	ID       string `json:"id"`
+	Package  string `json:"package"`
+	Version  string `json:"version,omitempty"`
+	Severity string `json:"severity"`
+	Fixable  bool   `json:"fixable"`
+	FixedIn  string `json:"fixed_in,omitempty"`
+	Loaded   Loaded `json:"loaded"`
+	// LoadedReason says why Loaded is unknown; empty when it is known.
+	LoadedReason string `json:"loaded_reason,omitempty"`
+	Container    string `json:"container,omitempty"`
 }
 
 // Signal is one workload-level signal: its value and the evidence behind it.
@@ -272,6 +275,7 @@ func dedupe(in []Finding) []Finding {
 		}
 		if loadedRank(f.Loaded) > loadedRank(out[i].Loaded) {
 			out[i].Loaded = f.Loaded
+			out[i].LoadedReason = f.LoadedReason
 		}
 		if f.Fixable && !out[i].Fixable {
 			out[i].Fixable, out[i].FixedIn = true, f.FixedIn

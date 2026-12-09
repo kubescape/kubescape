@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	storagev1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 )
@@ -25,12 +27,13 @@ type wtffItem struct {
 	BlastRadius prioritize.Signal `json:"blast_radius"`
 	Findings    prioritize.Counts `json:"findings"`
 	TopFindings []struct {
-		ID      string `json:"id"`
-		Package string `json:"package"`
-		Loaded  string `json:"loaded"`
-		Fixable bool   `json:"fixable"`
-		FixedIn string `json:"fixed_in"`
-		Score   int    `json:"score"`
+		ID           string `json:"id"`
+		Package      string `json:"package"`
+		Loaded       string `json:"loaded"`
+		LoadedReason string `json:"loaded_reason"`
+		Fixable      bool   `json:"fixable"`
+		FixedIn      string `json:"fixed_in"`
+		Score        int    `json:"score"`
 	} `json:"top_findings"`
 }
 
@@ -132,10 +135,18 @@ func TestWhatToFixFirstLoadedComesFromPairingReports(t *testing.T) {
 			require.Equal(t, "web", item.Workload.Name)
 			require.Equal(t, prioritize.Counts{Total: 2, CriticalHigh: 2, Loaded: 1, LoadedFixable: 1}, item.Findings)
 			loaded := map[string]string{}
+			reasons := map[string]string{}
 			for _, f := range item.TopFindings {
 				loaded[f.ID] = f.Loaded
+				reasons[f.ID] = f.LoadedReason
 			}
 			require.Equal(t, map[string]string{"CVE-loaded": "yes", "CVE-not-loaded": tc.notLoaded}, loaded)
+			require.Empty(t, reasons["CVE-loaded"], "a known value needs no reason")
+			if tc.notLoaded == "unknown" {
+				require.Equal(t, loadedReasonProfiling, reasons["CVE-not-loaded"])
+			} else {
+				require.Empty(t, reasons["CVE-not-loaded"])
+			}
 			require.Equal(t, "CVE-loaded", item.TopFindings[0].ID, "a loaded, fixable finding ranks first")
 			require.Equal(t, "3.0.1", item.TopFindings[0].FixedIn)
 		})
@@ -163,6 +174,7 @@ func TestWhatToFixFirstUnfilteredReportGivesUnknownLoaded(t *testing.T) {
 		[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{})
 	require.Len(t, out.Items, 1)
 	require.Equal(t, "unknown", out.Items[0].TopFindings[0].Loaded)
+	require.Equal(t, loadedReasonRelevancyOff, out.Items[0].TopFindings[0].LoadedReason)
 	require.Empty(t, out.Warnings)
 }
 
@@ -308,4 +320,36 @@ func TestWhatToFixFirstLoadedMatchesThePackageVersion(t *testing.T) {
 	require.Len(t, out.Items, 1)
 	require.Equal(t, 2, out.Items[0].Findings.Total)
 	require.Equal(t, 1, out.Items[0].Findings.Loaded)
+}
+
+// A Gateway API route in another namespace points at the workload's Service,
+// and ReferenceGrants cannot be listed, so whether the route really exposes
+// it is unknown. The workload is then "unknown" with that reason, never
+// "open" or "isolated"; a path that is confirmed still makes it "external".
+func TestWhatToFixFirstUncheckedReferenceGrantGivesUnknown(t *testing.T) {
+	report := workloadReport("prod", "web", "sha-web", false, "", wtffMatch("CVE-1", "Critical", "openssl", ""))
+	forbidGrants := func(d *dynamicfake.FakeDynamicClient) {
+		_, err := d.Resource(gatewayGVR).Namespace("edge").Create(context.Background(), grantTestGateway(), metav1.CreateOptions{})
+		require.NoError(t, err)
+		d.PrependReactor("list", "referencegrants", forbidden(referenceGrantGVR))
+	}
+	base := []runtime.Object{
+		unstructuredDeployment("prod", "web", map[string]any{"app": "web"}),
+		unstructuredServiceWithSelector("prod", "web-svc", "ClusterIP", map[string]any{"app": "web"}),
+		crossNamespaceRoute(),
+	}
+
+	t.Run("no confirmed path", func(t *testing.T) {
+		out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{report}, base, map[string]any{}, forbidGrants)
+		require.Len(t, out.Items, 1)
+		require.Equal(t, "unknown", out.Items[0].Exposure.Value)
+		require.Contains(t, out.Items[0].Exposure.Reason, "ReferenceGrant")
+	})
+	t.Run("a confirmed path as well", func(t *testing.T) {
+		objects := append(append([]runtime.Object{}, base...), unstructuredServiceWithSelector("prod", "web-np", "NodePort", map[string]any{"app": "web"}))
+		out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{report}, objects, map[string]any{}, forbidGrants)
+		require.Len(t, out.Items, 1)
+		require.Equal(t, "external", out.Items[0].Exposure.Value)
+		require.Equal(t, []string{"NodePort prod/web-np"}, out.Items[0].Exposure.Via)
+	})
 }
