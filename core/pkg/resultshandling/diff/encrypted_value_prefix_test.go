@@ -14,11 +14,13 @@ import (
 func TestEncryptedValuePrefixMatchesReportCrypto(t *testing.T) {
 	dek, err := reportcrypto.GenerateDEK()
 	require.NoError(t, err)
-	ciphertext, err := reportcrypto.EncryptString("value", dek)
+	key, err := reportcrypto.NewReportKey(dek)
+	require.NoError(t, err)
+	ciphertext, err := key.EncryptString("value")
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(ciphertext, encryptedValuePrefix), ciphertext)
 
-	wrappedDEK, err := reportcrypto.WrapReportKey(reportcrypto.UnboundReportKey(dek), []byte("12345678901234567890123456789012"))
+	wrappedDEK, err := reportcrypto.WrapReportKey(key, []byte("12345678901234567890123456789012"))
 	require.NoError(t, err)
 	assert.NotContains(t, wrappedDEK, encryptedValuePrefix)
 }

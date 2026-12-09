@@ -18,11 +18,13 @@ func encryptedReportPair(t *testing.T) (encrypted, decrypted []byte) {
 	masterKey := []byte("12345678901234567890123456789012")
 	dek, err := reportcrypto.GenerateDEK()
 	require.NoError(t, err)
-	wrappedDEK, err := reportcrypto.WrapReportKey(reportcrypto.UnboundReportKey(dek), masterKey)
+	key, err := reportcrypto.NewReportKey(dek)
+	require.NoError(t, err)
+	wrappedDEK, err := reportcrypto.WrapReportKey(key, masterKey)
 	require.NoError(t, err)
 	encrypt := func(value string) string {
 		t.Helper()
-		ciphertext, err := reportcrypto.EncryptString(value, dek)
+		ciphertext, err := key.EncryptString(value)
 		require.NoError(t, err)
 		return ciphertext
 	}
