@@ -389,3 +389,31 @@ func TestGatewayHostnames_UnrestrictedListenerSupersedesNarrowerPath(t *testing.
 		}
 	}
 }
+
+func TestGatewayHostnames_ConfirmedHostSurvivesPossibleAnyHostParent(t *testing.T) {
+	route := gatewayRoute{
+		Kind: "HTTPRoute", Namespace: "ns", Name: "route",
+		ParentRefs: []parentRef{{Name: "known"}, {Name: "not-collected"}},
+		Rules:      []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app", Port: int32Ptr(80)}}}},
+	}
+	known := gateway{
+		Namespace: "ns", Name: "known",
+		Listeners: []listener{{Name: "web", Protocol: "HTTP", Hostname: "app.example.com"}},
+	}
+	service := svc("ns", "app", corev1.ServiceTypeClusterIP)
+	service.Spec.Ports = []corev1.ServicePort{{Port: 80}}
+	idx := NewIndex(
+		[]corev1.Service{service},
+		nil, []gatewayRoute{route}, []gateway{known}, nil,
+	)
+	paths, unclear := idx.ServiceExposure(ref("ns", "app"))
+	if unclear || len(paths) != 2 {
+		t.Fatalf("mixed parent paths = %+v unclear=%v, want confirmed and possible paths", paths, unclear)
+	}
+	if paths[0].Host != "app.example.com" || paths[0].Possible {
+		t.Fatalf("confirmed hostname was not preserved: %+v", paths)
+	}
+	if paths[1].Host != "" || !paths[1].Possible {
+		t.Fatalf("uncollected parent should remain possible any-host: %+v", paths)
+	}
+}

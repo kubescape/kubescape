@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // FromResources converts kubescape's generically-collected scan resources
@@ -36,6 +37,9 @@ func FromResources(resources map[string]workloadinterface.IMetadata) (services [
 		}
 		switch resource.GetKind() {
 		case "Service":
+			if !hasAPIGroup(resource, "") {
+				continue
+			}
 			var s corev1.Service
 			if err := decode(resource.GetObject(), &s); err != nil {
 				errs = append(errs, fmt.Errorf("resource %s: %w", resource.GetID(), err))
@@ -43,6 +47,9 @@ func FromResources(resources map[string]workloadinterface.IMetadata) (services [
 			}
 			services = append(services, s)
 		case "Ingress":
+			if !hasAPIGroup(resource, "networking.k8s.io") {
+				continue
+			}
 			var ing networkingv1.Ingress
 			if err := decode(resource.GetObject(), &ing); err != nil {
 				errs = append(errs, fmt.Errorf("resource %s: %w", resource.GetID(), err))
@@ -50,6 +57,9 @@ func FromResources(resources map[string]workloadinterface.IMetadata) (services [
 			}
 			ingresses = append(ingresses, ing)
 		case "Namespace":
+			if !hasAPIGroup(resource, "") {
+				continue
+			}
 			namespaces = append(namespaces, NamespaceInfo{
 				Name:   resource.GetName(),
 				Labels: resourceLabels(resource),
@@ -71,6 +81,9 @@ func FromUnstructuredGatewayAPI(resources map[string]workloadinterface.IMetadata
 	for _, id := range slices.Sorted(maps.Keys(resources)) {
 		resource := resources[id]
 		if resource == nil {
+			continue
+		}
+		if !hasAPIGroup(resource, "gateway.networking.k8s.io") {
 			continue
 		}
 		switch resource.GetKind() {
@@ -108,7 +121,7 @@ func FromUnstructuredGatewayAPI(resources map[string]workloadinterface.IMetadata
 func FromUnstructuredReferenceGrants(resources map[string]workloadinterface.IMetadata) (grants []referenceGrant, errs []error) {
 	for _, id := range slices.Sorted(maps.Keys(resources)) {
 		resource := resources[id]
-		if resource == nil || resource.GetKind() != "ReferenceGrant" {
+		if resource == nil || resource.GetKind() != "ReferenceGrant" || !hasAPIGroup(resource, "gateway.networking.k8s.io") {
 			continue
 		}
 		g, err := decodeReferenceGrant(resource.GetObject())
@@ -119,6 +132,18 @@ func FromUnstructuredReferenceGrants(resources map[string]workloadinterface.IMet
 		grants = append(grants, g)
 	}
 	return grants, errs
+}
+
+func hasAPIGroup(resource workloadinterface.IMetadata, want string) bool {
+	if resource == nil {
+		return false
+	}
+	apiVersion, ok := resource.GetObject()["apiVersion"].(string)
+	if !ok {
+		return false
+	}
+	groupVersion, err := schema.ParseGroupVersion(apiVersion)
+	return err == nil && groupVersion.Version != "" && groupVersion.Group == want
 }
 
 // ReferenceGrantsOption decodes a complete, successful listing of the

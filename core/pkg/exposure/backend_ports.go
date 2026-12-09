@@ -2,12 +2,26 @@ package exposure
 
 import corev1 "k8s.io/api/core/v1"
 
-func gatewayBackendPortMatches(backend backendRef, svc *corev1.Service) bool {
+type backendPortVerdict uint8
+
+const (
+	backendPortUndetermined backendPortVerdict = iota
+	backendPortDenied
+	backendPortMatched
+)
+
+func gatewayBackendPortMatchState(backend backendRef, svc *corev1.Service) backendPortVerdict {
+	if svc == nil || len(svc.Spec.Ports) == 0 {
+		return backendPortUndetermined
+	}
 	var port int32
 	if backend.Port != nil {
 		port = *backend.Port
 	}
-	return serviceBackendPortMatches(svc, "", port)
+	if serviceBackendPortMatches(svc, "", port) {
+		return backendPortMatched
+	}
+	return backendPortDenied
 }
 
 // serviceBackendPortMatches resolves HTTP backend references against the
