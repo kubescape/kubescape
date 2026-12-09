@@ -1526,3 +1526,217 @@ func TestNormalizeFailedPath(t *testing.T) {
 	assert.Equal(t, `metadata.annotations."foo=bar"`, normalizeFailedPath(`metadata.annotations."foo=bar"=val`))
 	assert.Equal(t, "spec.containers[0].name", normalizeFailedPath("spec.containers[0].name"))
 }
+
+func TestExplainControl_PreservesDistinctPaddedCatalogControlIDs(t *testing.T) {
+	dir := t.TempDir()
+	catalogPath := filepath.Join(dir, "dual-catalog.json")
+	catalog := reporthandling.Framework{
+		PortalBase: armotypes.PortalBase{Name: "custom-catalog"},
+		Controls: []reporthandling.Control{
+			{
+				PortalBase:  armotypes.PortalBase{Name: "Control 013"},
+				ControlID:   "C-013",
+				Description: "Custom 3-digit padded control",
+			},
+			{
+				PortalBase:  armotypes.PortalBase{Name: "Control 0013"},
+				ControlID:   "C-0013",
+				Description: "Standard 4-digit padded control",
+			},
+		},
+	}
+	rawCatalog, err := json.Marshal(catalog)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(catalogPath, rawCatalog, 0o600))
+
+	ks := &KubescapeMcpserver{
+		workspaceDir: dir,
+		policyGetter: getter.NewLoadPolicy([]string{catalogPath}),
+	}
+
+	res013 := remediationClusterResource("Deployment", "fail-013", "default")
+	res0013 := remediationClusterResource("Deployment", "fail-0013", "default")
+
+	failedCtrl := func(id, failedPath string) resourcesresults.ResourceAssociatedControl {
+		return resourcesresults.ResourceAssociatedControl{
+			ControlID: id,
+			Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+				{
+					Name:   "rule-" + id,
+					Status: apis.StatusFailed,
+					Paths:  []armotypes.PosturePaths{{FailedPath: failedPath}},
+				},
+			},
+		}
+	}
+
+	t.Run("C-013 outside report scope does not inherit C-0013 failures or not-evaluated status", func(t *testing.T) {
+		report := remediationClusterReport(
+			[]resourcesresults.Result{remediationClusterResult(res0013, failedCtrl("C-0013", "spec.from0013"))},
+			res0013,
+		)
+		report.SummaryDetails.Controls = map[string]reportsummary.ControlSummary{
+			"C-0013": {ControlID: "C-0013"},
+		}
+		cov := &cautils.ScanCoverage{
+			NotEvaluatedControls: []cautils.NotEvaluatedControl{
+				{ControlID: "C-0013", Reason: "c0013_not_evaluated"},
+			},
+		}
+		reportPath := writeRemediationReport(t, dir, report, cov)
+
+		callRes, err := ks.CallTool(context.Background(), "explain_control", map[string]any{
+			"control_id":  "C-013",
+			"report_path": reportPath,
+		})
+		require.NoError(t, err)
+		require.False(t, callRes.IsError, toolResultText(t, callRes))
+
+		var resp explainControlResponse
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, callRes)), &resp))
+		assert.Equal(t, "C-013", resp.ControlID)
+		assert.True(t, resp.NotEvaluated)
+		assert.Equal(t, "control 'C-013' is outside report scope", resp.NotEvaluatedReason)
+		require.NotNil(t, resp.FailingResources)
+		assert.Empty(t, *resp.FailingResources)
+	})
+
+	t.Run("C-013 and C-0013 failing in same report return only their own failing resources", func(t *testing.T) {
+		report := &reporthandlingv2.PostureReport{
+			Metadata: reporthandlingv2.Metadata{
+				ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.Cluster},
+			},
+			SummaryDetails: reportsummary.SummaryDetails{
+				Controls: map[string]reportsummary.ControlSummary{
+					"C-013":  {ControlID: "C-013"},
+					"C-0013": {ControlID: "C-0013"},
+				},
+			},
+			Results: []resourcesresults.Result{
+				remediationClusterResult(res013, failedCtrl("C-013", "spec.from013")),
+				remediationClusterResult(res0013, failedCtrl("C-0013", "spec.from0013")),
+			},
+			Resources: []reporthandling.Resource{*res013, *res0013},
+		}
+		reportPath := writeRemediationReport(t, dir, report, nil)
+
+		call013, err := ks.CallTool(context.Background(), "explain_control", map[string]any{
+			"control_id":  "C-013",
+			"report_path": reportPath,
+		})
+		require.NoError(t, err)
+		require.False(t, call013.IsError, toolResultText(t, call013))
+		var resp013 explainControlResponse
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, call013)), &resp013))
+		assert.Equal(t, "C-013", resp013.ControlID)
+		require.NotNil(t, resp013.FailingResources)
+		require.Len(t, *resp013.FailingResources, 1)
+		assert.Equal(t, "fail-013", (*resp013.FailingResources)[0].Name)
+		assert.Equal(t, []string{"spec.from013"}, (*resp013.FailingResources)[0].FailedPaths)
+
+		call0013, err := ks.CallTool(context.Background(), "explain_control", map[string]any{
+			"control_id":  "C-0013",
+			"report_path": reportPath,
+		})
+		require.NoError(t, err)
+		require.False(t, call0013.IsError, toolResultText(t, call0013))
+		var resp0013 explainControlResponse
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, call0013)), &resp0013))
+		assert.Equal(t, "C-0013", resp0013.ControlID)
+		require.NotNil(t, resp0013.FailingResources)
+		require.Len(t, *resp0013.FailingResources, 1)
+		assert.Equal(t, "fail-0013", (*resp0013.FailingResources)[0].Name)
+		assert.Equal(t, []string{"spec.from0013"}, (*resp0013.FailingResources)[0].FailedPaths)
+	})
+
+	t.Run("framework-scoped exception on C-013 in NSA is preserved when C-0013 is in MITRE", func(t *testing.T) {
+		exceptedRule013 := resourcesresults.ResourceAssociatedRule{
+			Name:   "rule-excepted-013",
+			Status: apis.StatusFailed,
+			Paths: []armotypes.PosturePaths{
+				{FailedPath: "spec.excepted013"},
+			},
+			Exception: []armotypes.PostureExceptionPolicy{
+				{
+					PortalBase:      armotypes.PortalBase{Name: "nsa-013-exception"},
+					Actions:         []armotypes.PostureExceptionPolicyActions{armotypes.Disable},
+					PosturePolicies: []armotypes.PosturePolicy{{FrameworkName: "NSA", ControlID: "C-013"}},
+				},
+			},
+		}
+		failingRule013 := resourcesresults.ResourceAssociatedRule{
+			Name:   "rule-failing-013",
+			Status: apis.StatusFailed,
+			Paths: []armotypes.PosturePaths{
+				{FailedPath: "spec.stillFailing013"},
+			},
+		}
+		ctrlExceptedOnly := remediationFailedControl("C-013", "Control 013", exceptedRule013)
+		ctrlMixed := remediationFailedControl("C-013", "Control 013", exceptedRule013, failingRule013)
+		ctrl0013 := failedCtrl("C-0013", "spec.from0013")
+
+		summary := cautilsSummaryWith(map[string][]string{
+			"NSA":   {"C-013"},
+			"MITRE": {"C-0013"},
+		})
+
+		reportExcepted := &reporthandlingv2.PostureReport{
+			Metadata: reporthandlingv2.Metadata{
+				ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.Cluster},
+			},
+			SummaryDetails: summary,
+			Results: []resourcesresults.Result{
+				remediationClusterResult(res013, ctrlExceptedOnly),
+				remediationClusterResult(res0013, ctrl0013),
+			},
+			Resources: []reporthandling.Resource{*res013, *res0013},
+		}
+		exceptedDir := filepath.Join(dir, "excepted")
+		mixedDir := filepath.Join(dir, "mixed")
+		require.NoError(t, os.MkdirAll(exceptedDir, 0o755))
+		require.NoError(t, os.MkdirAll(mixedDir, 0o755))
+		exceptedPath := writeRemediationReport(t, exceptedDir, reportExcepted, nil)
+
+		reportMixed := &reporthandlingv2.PostureReport{
+			Metadata: reporthandlingv2.Metadata{
+				ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.Cluster},
+			},
+			SummaryDetails: summary,
+			Results: []resourcesresults.Result{
+				remediationClusterResult(res013, ctrlMixed),
+				remediationClusterResult(res0013, ctrl0013),
+			},
+			Resources: []reporthandling.Resource{*res013, *res0013},
+		}
+		mixedPath := writeRemediationReport(t, mixedDir, reportMixed, nil)
+
+		// Repeat across iterations so Go's randomized map order cannot hide a
+		// fallback lookup that rewrites C-013 to C-0013.
+		for range 10 {
+			callExcepted, err := ks.CallTool(context.Background(), "explain_control", map[string]any{
+				"control_id":  "C-013",
+				"report_path": exceptedPath,
+			})
+			require.NoError(t, err)
+			require.False(t, callExcepted.IsError, toolResultText(t, callExcepted))
+			var respExcepted explainControlResponse
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, callExcepted)), &respExcepted))
+			require.NotNil(t, respExcepted.FailingResources)
+			assert.Empty(t, *respExcepted.FailingResources, "NSA-scoped exception on C-013 must exclude fully excepted resource")
+
+			callMixed, err := ks.CallTool(context.Background(), "explain_control", map[string]any{
+				"control_id":  "C-013",
+				"report_path": mixedPath,
+			})
+			require.NoError(t, err)
+			require.False(t, callMixed.IsError, toolResultText(t, callMixed))
+			var respMixed explainControlResponse
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, callMixed)), &respMixed))
+			require.NotNil(t, respMixed.FailingResources)
+			require.Len(t, *respMixed.FailingResources, 1)
+			assert.Equal(t, "fail-013", (*respMixed.FailingResources)[0].Name)
+			assert.Equal(t, []string{"spec.stillFailing013"}, (*respMixed.FailingResources)[0].FailedPaths, "NSA-excepted path must be filtered out while non-excepted path remains")
+		}
+	})
+}

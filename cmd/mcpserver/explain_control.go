@@ -17,6 +17,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
+	"github.com/kubescape/kubescape/v4/core/pkg/remediationverify"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
@@ -182,6 +183,12 @@ func (ksServer *KubescapeMcpserver) ExplainControl(ctx context.Context, argument
 		remediation = control.Rules[0].Remediation
 	}
 
+	exactPadding := hasAmbiguousCatalogPadding(pg, canonicalID)
+	matchID := normalizeControlID
+	if exactPadding {
+		matchID = remediationverify.NormalizeControlID
+	}
+
 	var failingResources *[]explainFailingResource
 	scanFixable := false
 	degraded := false
@@ -211,7 +218,7 @@ func (ksServer *KubescapeMcpserver) ExplainControl(ctx context.Context, argument
 				degraded = true
 			}
 			for _, ne := range cov.NotEvaluatedControls {
-				if normalizeControlID(ne.ControlID) == normalizeControlID(canonicalID) {
+				if matchID(ne.ControlID) == matchID(canonicalID) {
 					notEvaluated = true
 					notEvaluatedReason = ne.ReasonString()
 					degraded = true
@@ -219,13 +226,13 @@ func (ksServer *KubescapeMcpserver) ExplainControl(ctx context.Context, argument
 				}
 			}
 		}
-		if !controlInReportScope(&report, canonicalID) {
+		if !controlInReportScopeWithMatcher(&report, canonicalID, matchID) {
 			notEvaluated = true
 			if notEvaluatedReason == "" {
 				notEvaluatedReason = fmt.Sprintf("control '%s' is outside report scope", canonicalID)
 			}
 		}
-		rsrcs, fixable, excluded := extractFailingResources(&report, canonicalID, basePath)
+		rsrcs, fixable, excluded := extractFailingResourcesWithMatcher(&report, canonicalID, basePath, matchID)
 		failingResources = &rsrcs
 		scanFixable = fixable
 		excludedResources = excluded
@@ -251,14 +258,14 @@ func (ksServer *KubescapeMcpserver) ExplainControl(ctx context.Context, argument
 			degraded = true
 		}
 		for _, ne := range outcome.NotEvaluatedControls {
-			if normalizeControlID(ne.ControlID) == normalizeControlID(canonicalID) {
+			if matchID(ne.ControlID) == matchID(canonicalID) {
 				notEvaluated = true
 				notEvaluatedReason = ne.ReasonString()
 				degraded = true
 				break
 			}
 		}
-		rsrcs, fixable, excluded := extractFailingResources(&report, canonicalID, basePath)
+		rsrcs, fixable, excluded := extractFailingResourcesWithMatcher(&report, canonicalID, basePath, matchID)
 		failingResources = &rsrcs
 		scanFixable = fixable
 		excludedResources = excluded
@@ -315,25 +322,59 @@ func pathRevision(target string) string {
 	return fmt.Sprintf("%d_%d", fi.ModTime().UnixNano(), fi.Size())
 }
 
+// hasAmbiguousCatalogPadding reports whether pg lists more than one distinct
+// control ID sharing the same canonical numeric ID as targetID (for example,
+// both C-013 and C-0013). When true, report matching must preserve exact
+// padding so those controls never cross-match.
+func hasAmbiguousCatalogPadding(pg getter.IPolicyGetter, targetID string) bool {
+	if pg == nil {
+		return false
+	}
+	canon := fixhandler.NormalizeControlID(targetID)
+	if canon == "" {
+		return false
+	}
+	entries, err := pg.ListControls()
+	if err != nil {
+		return false
+	}
+	seen := make(map[string]struct{}, 2)
+	for _, entry := range entries {
+		id := remediationverify.NormalizeControlID(strings.SplitN(entry, "|", 2)[0])
+		if id == "" || fixhandler.NormalizeControlID(id) != canon {
+			continue
+		}
+		seen[id] = struct{}{}
+		if len(seen) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
 // controlInReportScope reports whether targetControlID was evaluated in report,
 // checking both SummaryDetails and Results.
 func controlInReportScope(report *reporthandlingv2.PostureReport, targetControlID string) bool {
-	norm := normalizeControlID(targetControlID)
+	return controlInReportScopeWithMatcher(report, targetControlID, normalizeControlID)
+}
+
+func controlInReportScopeWithMatcher(report *reporthandlingv2.PostureReport, targetControlID string, matchID func(string) string) bool {
+	norm := matchID(targetControlID)
 	for id := range report.SummaryDetails.Controls {
-		if normalizeControlID(id) == norm {
+		if matchID(id) == norm {
 			return true
 		}
 	}
 	for i := range report.SummaryDetails.Frameworks {
 		for id := range report.SummaryDetails.Frameworks[i].Controls {
-			if normalizeControlID(id) == norm {
+			if matchID(id) == norm {
 				return true
 			}
 		}
 	}
 	for i := range report.Results {
 		for _, ctrl := range report.Results[i].AssociatedControls {
-			if normalizeControlID(ctrl.ControlID) == norm || normalizeControlID(ctrl.GetID()) == norm {
+			if matchID(ctrl.ControlID) == norm || matchID(ctrl.GetID()) == norm {
 				return true
 			}
 		}
@@ -345,15 +386,19 @@ func controlInReportScope(report *reporthandlingv2.PostureReport, targetControlI
 // (Controls or Frameworks), matching normalized IDs. If not found in summary,
 // it returns controlID as fallback.
 func canonicalControlIDFromSummary(summary *reportsummary.SummaryDetails, controlID string) string {
+	return canonicalControlIDFromSummaryWithMatcher(summary, controlID, normalizeControlID)
+}
+
+func canonicalControlIDFromSummaryWithMatcher(summary *reportsummary.SummaryDetails, controlID string, matchID func(string) string) string {
 	if summary == nil {
 		return controlID
 	}
-	norm := normalizeControlID(controlID)
+	norm := matchID(controlID)
 	if norm == "" {
 		return controlID
 	}
 	for id, ctrl := range summary.Controls {
-		if normalizeControlID(id) == norm || normalizeControlID(ctrl.GetID()) == norm {
+		if matchID(id) == norm || matchID(ctrl.GetID()) == norm {
 			if id != "" {
 				return id
 			}
@@ -362,7 +407,7 @@ func canonicalControlIDFromSummary(summary *reportsummary.SummaryDetails, contro
 	}
 	for i := range summary.Frameworks {
 		for id, ctrl := range summary.Frameworks[i].Controls {
-			if normalizeControlID(id) == norm || normalizeControlID(ctrl.GetID()) == norm {
+			if matchID(id) == norm || matchID(ctrl.GetID()) == norm {
 				if id != "" {
 					return id
 				}
@@ -390,6 +435,10 @@ func isPostureReport(raw []byte, report *reporthandlingv2.PostureReport) bool {
 // collecting the unique failed paths for each resource and checking if any rule provides a FixPath.
 // If basePath is non-empty, file references that escape basePath are rejected.
 func extractFailingResources(report *reporthandlingv2.PostureReport, targetControlID, basePath string) ([]explainFailingResource, bool, int) {
+	return extractFailingResourcesWithMatcher(report, targetControlID, basePath, normalizeControlID)
+}
+
+func extractFailingResourcesWithMatcher(report *reporthandlingv2.PostureReport, targetControlID, basePath string, matchID func(string) string) ([]explainFailingResource, bool, int) {
 	resourcesMap := make(map[string]*reporthandling.Resource)
 	for i := range report.Resources {
 		resourcesMap[report.Resources[i].GetID()] = &report.Resources[i]
@@ -403,8 +452,8 @@ func extractFailingResources(report *reporthandlingv2.PostureReport, targetContr
 	byResourceID := make(map[string]*explainFailingResource)
 	rejectedResourceIDs := make(map[string]bool)
 	hasFixPath := false
-	normTargetID := normalizeControlID(targetControlID)
-	canonicalTargetID := canonicalControlIDFromSummary(&report.SummaryDetails, targetControlID)
+	normTargetID := matchID(targetControlID)
+	canonicalTargetID := canonicalControlIDFromSummaryWithMatcher(&report.SummaryDetails, targetControlID, matchID)
 	if canonicalTargetID == "" {
 		canonicalTargetID = targetControlID
 	}
@@ -422,13 +471,13 @@ func extractFailingResources(report *reporthandlingv2.PostureReport, targetContr
 
 		for j := range resResult.AssociatedControls {
 			ctrl := &resResult.AssociatedControls[j]
-			if normalizeControlID(ctrl.ControlID) != normTargetID && normalizeControlID(ctrl.GetID()) != normTargetID {
+			if matchID(ctrl.ControlID) != normTargetID && matchID(ctrl.GetID()) != normTargetID {
 				continue
 			}
 
 			canonicalID := canonicalTargetID
 			if canonicalID == "" || canonicalID == targetControlID {
-				if id := canonicalControlIDFromSummary(&report.SummaryDetails, ctrl.GetID()); id != "" {
+				if id := canonicalControlIDFromSummaryWithMatcher(&report.SummaryDetails, ctrl.GetID(), matchID); id != "" {
 					canonicalID = id
 				}
 			}
