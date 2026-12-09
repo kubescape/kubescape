@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -81,6 +82,10 @@ type tableProvider map[string]Value
 func (p tableProvider) Evaluate(name string, _ map[string]any) FactResult {
 	return FactResult{Value: p[name], Reason: "table"}
 }
+
+type fixedResultProvider struct{ result FactResult }
+
+func (p fixedResultProvider) Evaluate(string, map[string]any) FactResult { return p.result }
 
 func aggregate(kind string, names ...string) map[string]any {
 	children := make([]any, 0, len(names))
@@ -378,6 +383,22 @@ func TestInvalidPopulatedDomainTakesPriorityOverEmptySearchBlocker(t *testing.T)
 	}
 }
 
+func TestInvalidBindingIsNotHiddenByCompleteEmptyDomain(t *testing.T) {
+	def := Definition{
+		Name: "invalid-with-empty", Impact: "recon", Ceiling: True,
+		Bind: map[string]Binding{
+			"empty":   {Values: []any{}},
+			"invalid": {Values: []any{map[string]string{"name": "not-json-shaped"}}},
+		},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, panicProvider{}, nil, Options{}, "", "")
+	got := report.Results[0]
+	if got.Status != StatusInputInvalid || got.Reason != "binding_domain_invalid" || got.Steps[0].Reason != "binding_value_invalid" {
+		t.Fatalf("invalid domain hidden by empty domain: %#v", got)
+	}
+}
+
 func TestBinderTruncationPreservesSourceAndReason(t *testing.T) {
 	def := Definition{
 		Name: "binder-truncated", Impact: "recon", Ceiling: True,
@@ -500,6 +521,52 @@ func TestReportBindingsAreDetachedFromInputAndOtherRows(t *testing.T) {
 	first["name"] = "redacted"
 	if second["name"] != "original" || nested["metadata"].(map[string]any)["name"] != "original" {
 		t.Fatalf("binding mutation leaked: first=%#v second=%#v input=%#v", first, second, nested)
+	}
+}
+
+func TestCartesianBindingCopiesRespectAggregateNodeBudget(t *testing.T) {
+	large := make([]any, 600)
+	for i := range large {
+		large[i] = map[string]any{"index": i}
+	}
+	largeValues := make([]any, 100)
+	variants := make([]any, 100)
+	for i := range variants {
+		largeValues[i] = large
+		variants[i] = i
+	}
+	def := Definition{
+		Name: "aggregate-copy-budget", Impact: "recon", Ceiling: True, MaxBindings: 10_000,
+		Bind: map[string]Binding{
+			"large":   {Values: largeValues},
+			"variant": {Values: variants},
+		},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{MaxResults: 10_001}, "", "")
+	if report.Complete {
+		t.Fatalf("aggregate copy budget did not mark report incomplete: %#v", report.Summary)
+	}
+	expectedRows := maxBindingCopyNodes / (1 + bindingValueNodeCount(large) + bindingValueNodeCount(variants[0]))
+	if len(report.Results) != expectedRows+1 { // retained rows plus one truncation sentinel
+		t.Fatalf("materialized %d results, want %d bounded rows plus gap", len(report.Results), expectedRows)
+	}
+	gapCount, trueCount := 0, 0
+	for _, result := range report.Results {
+		switch {
+		case result.Truncated && result.Reason == "binding_search_truncated":
+			if result.Steps[0].Details["reason"] != "binding_copy_budget_reached" {
+				t.Fatalf("copy-budget gap details = %#v", result.Steps[0].Details)
+			}
+			gapCount++
+		case result.Verdict == True.String():
+			trueCount++
+		default:
+			t.Fatalf("unexpected bounded candidate = %#v", result)
+		}
+	}
+	if gapCount != 1 || trueCount != expectedRows {
+		t.Fatalf("bounded results: true=%d gap=%d, want true=%d gap=1", trueCount, gapCount, expectedRows)
 	}
 }
 
@@ -675,6 +742,70 @@ func TestNormalizeFactResultDoesNotMutateProviderDetails(t *testing.T) {
 	}
 	if normalized.Details["source"] != "fixture" || normalized.Details["evidenceTruncated"] != true {
 		t.Fatalf("normalized details = %#v", normalized.Details)
+	}
+}
+
+func TestNormalizeFactResultDeepCopiesProviderDetails(t *testing.T) {
+	nested := map[string]any{"count": 1, "items": []any{"first"}}
+	got := normalizeFactResult(FactResult{
+		Value: True, Status: StatusEvaluated, Details: map[string]any{"counts": nested},
+	})
+	nested["count"] = 2
+	nested["items"].([]any)[0] = "second"
+	counts := got.Details["counts"].(map[string]any)
+	if counts["count"] != 1 || counts["items"].([]any)[0] != "first" {
+		t.Fatalf("nested provider details changed after normalization: %#v", got.Details)
+	}
+}
+
+func TestNormalizeFactResultRejectsCyclicProviderDetails(t *testing.T) {
+	cyclic := map[string]any{}
+	cyclic["self"] = cyclic
+	got := normalizeFactResult(FactResult{
+		Value: True, Status: StatusEvaluated, Details: map[string]any{"cycle": cyclic},
+	})
+	if got.Value != Unknown || got.Status != StatusInputInvalid || got.Reason != "provider_details_invalid" {
+		t.Fatalf("cyclic provider details = %#v", got)
+	}
+	if _, err := json.Marshal(got); err != nil {
+		t.Fatalf("normalized cyclic details are not JSON encodable: %v", err)
+	}
+}
+
+func TestNormalizeFactResultRejectsWideDetailsBeforeCopying(t *testing.T) {
+	details := make(map[string]any, maxEvidenceNodes+1)
+	for i := 0; i < maxEvidenceNodes+1; i++ {
+		details[fmt.Sprintf("key-%05d", i)] = i
+	}
+	got := normalizeFactResult(FactResult{Value: True, Status: StatusEvaluated, Details: details})
+	if got.Details["detailsTruncated"] != true || got.Details["detailsLimitReason"] != "details_node_limit" {
+		t.Fatalf("wide provider details = %#v", got.Details)
+	}
+	if len(got.Details) != 2 {
+		t.Fatalf("wide provider details retained %d entries", len(got.Details))
+	}
+}
+
+type mutatingArgsProvider struct{}
+
+func (mutatingArgsProvider) Evaluate(_ string, args map[string]any) FactResult {
+	args["subject"].(map[string]any)["name"] = "mutated"
+	return FactResult{Value: True, Status: StatusEvaluated, Reason: "fixture"}
+}
+
+func TestProviderCannotMutateCandidateBindingsThroughArguments(t *testing.T) {
+	original := map[string]any{"name": "original"}
+	def := Definition{
+		Name: "provider-argument-copy", Impact: "recon", Ceiling: True,
+		Bind: map[string]Binding{"subject": {Values: []any{original}}},
+		Steps: []Step{{ID: "check", Require: map[string]any{
+			"fact": "fixture.mutate", "subject": "$bindings.subject",
+		}}},
+	}
+	report := Evaluate([]Definition{def}, mutatingArgsProvider{}, nil, Options{}, "", "")
+	retained := report.Results[0].Bindings["subject"].(map[string]any)
+	if retained["name"] != "original" || original["name"] != "original" {
+		t.Fatalf("provider mutation escaped its argument copy: retained=%#v original=%#v", retained, original)
 	}
 }
 
@@ -928,6 +1059,29 @@ func TestBindingValueTraversalIsBoundedBeforeSorting(t *testing.T) {
 	}
 }
 
+func TestNonJSONBindingValuesAreRejectedWithEncodableReports(t *testing.T) {
+	for name, value := range map[string]any{
+		"function": func() {},
+		"channel":  make(chan int),
+		"nan":      math.NaN(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			def := Definition{
+				Name: "non-json-binding", Impact: "recon", Ceiling: True,
+				Bind:  map[string]Binding{"subject": {Values: []any{value}}},
+				Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+			}
+			report := Evaluate([]Definition{def}, panicProvider{}, nil, Options{}, "", "")
+			if len(report.Results) != 1 || report.Results[0].Status != StatusInputInvalid || report.Results[0].Reason != "binding_domain_invalid" {
+				t.Fatalf("non-JSON binding report = %#v", report)
+			}
+			if _, err := json.Marshal(report); err != nil {
+				t.Fatalf("invalid binding escaped into public report: %v", err)
+			}
+		})
+	}
+}
+
 func TestOversizedBindingMapIsRejected(t *testing.T) {
 	oversized := make(map[string]any, maxBindingValueNodes)
 	for i := 0; i < maxBindingValueNodes; i++ {
@@ -944,6 +1098,39 @@ func TestExclusionIDsRemainDistinctBeyondThreeDigits(t *testing.T) {
 	}
 	if got := threeDigits(1000); got != "1000" {
 		t.Fatalf("threeDigits(1000) = %q", got)
+	}
+}
+
+func TestGeneratedExclusionIDCannotCollideWithAuthoredStepID(t *testing.T) {
+	def := Definition{
+		Name: "exclusion-id", Impact: "recon", Ceiling: True,
+		Steps:   []Step{{ID: "exclude-001", Require: map[string]any{"fact": "t"}}},
+		Exclude: []map[string]any{{"fact": "f"}},
+	}
+	report := Evaluate([]Definition{def}, tableProvider{"t": True, "f": False}, nil, Options{}, "", "")
+	if len(report.Results) != 1 || len(report.Results[0].Steps) != 2 {
+		t.Fatalf("exclusion result = %#v", report.Results)
+	}
+	if report.Results[0].Steps[0].ID != "exclude-001" || report.Results[0].Steps[1].ID != "exclude:001" {
+		t.Fatalf("step IDs = %#v", report.Results[0].Steps)
+	}
+}
+
+func TestDirectDefinitionRejectsInvalidAndDuplicateStepIDs(t *testing.T) {
+	for name, steps := range map[string][]Step{
+		"reserved-generated-id": {{ID: "exclude:001", Require: map[string]any{"fact": "t"}}},
+		"duplicate-id": {
+			{ID: "same", Require: map[string]any{"fact": "t"}},
+			{ID: "same", Require: map[string]any{"fact": "t"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			def := Definition{Name: name, Impact: "recon", Ceiling: True, Steps: steps}
+			report := Evaluate([]Definition{def}, panicProvider{}, nil, Options{}, "", "")
+			if len(report.Results) != 1 || report.Results[0].Status != StatusInputInvalid || report.Results[0].Reason != "definition_invalid" {
+				t.Fatalf("direct definition = %#v, want definition_invalid", report.Results)
+			}
+		})
 	}
 }
 
@@ -990,5 +1177,132 @@ func TestStaticDomainLimitIsDeterministic(t *testing.T) {
 	}
 	if forward.Summary.Total != 6 || forward.Summary.False != 5 || forward.Summary.Unknown != 1 || forward.Summary.Truncated != 1 {
 		t.Fatalf("bounded summary = %#v", forward.Summary)
+	}
+}
+
+func TestEvaluateRejectsOversizedDirectDefinitionBeforeEvaluation(t *testing.T) {
+	bindings := make(map[string]Binding, maxDefinitionBindings+1)
+	for i := 0; i < maxDefinitionBindings+1; i++ {
+		bindings[fmt.Sprintf("binding-%d", i)] = Binding{Values: []any{i}}
+	}
+	def := Definition{
+		Name: "oversized-direct-definition", Impact: "recon", Ceiling: True,
+		Bind: bindings, Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{}, "", "")
+	if len(report.Results) != 1 || report.Results[0].Status != StatusInputInvalid || report.Results[0].Reason != "definition_invalid" {
+		t.Fatalf("oversized direct definition = %#v", report.Results)
+	}
+}
+
+func TestEvaluateRejectsOversizedDirectExpressionBytes(t *testing.T) {
+	def := Definition{
+		Name: "oversized-direct-expression", Impact: "recon", Ceiling: True,
+		Steps: []Step{{ID: "check", Require: map[string]any{
+			"fact": "t", "payload": strings.Repeat("x", MaxDefinitionBytes),
+		}}},
+	}
+	report := Evaluate([]Definition{def}, panicProvider{}, nil, Options{}, "", "")
+	if len(report.Results) != 1 || report.Results[0].Status != StatusInputInvalid || report.Results[0].Reason != "definition_invalid" {
+		t.Fatalf("oversized direct expression = %#v", report.Results)
+	}
+}
+
+func TestEvaluateCapsCallerSuppliedResultLimit(t *testing.T) {
+	values := make([]any, defaultMaxResults+100)
+	for i := range values {
+		values[i] = i
+	}
+	def := Definition{
+		Name: "hard-result-cap", Impact: "recon", Ceiling: True, MaxBindings: len(values),
+		Bind:  map[string]Binding{"item": {Values: values}},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{MaxResults: 1_000_000}, "", "")
+	if len(report.Results) != defaultMaxResults || report.Complete {
+		t.Fatalf("caller result limit bypassed hard cap: results=%d complete=%v", len(report.Results), report.Complete)
+	}
+}
+
+func TestEvaluateCapsOmittedScenarioNames(t *testing.T) {
+	defs := make([]Definition, defaultMaxResults*2)
+	for i := range defs {
+		defs[i] = Definition{
+			Name: fmt.Sprintf("scenario-%05d", i), Impact: "recon", Ceiling: True,
+			Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+		}
+	}
+	report := Evaluate(defs, tableProvider{"t": True}, nil, Options{MaxResults: 1}, "", "")
+	if len(report.OmittedScenarios) != defaultMaxResults || report.Complete {
+		t.Fatalf("omitted scenario names = %d complete=%v", len(report.OmittedScenarios), report.Complete)
+	}
+}
+
+func TestEvaluateBoundsAggregateBindingBytes(t *testing.T) {
+	variants := make([]any, 512)
+	for i := range variants {
+		variants[i] = i
+	}
+	def := Definition{
+		Name: "binding-byte-budget", Impact: "recon", Ceiling: True, MaxBindings: 10_000,
+		Bind: map[string]Binding{
+			"payload": {Values: []any{strings.Repeat("x", 64<<10)}},
+			"variant": {Values: variants},
+		},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	report := Evaluate([]Definition{def}, tableProvider{"t": True}, nil, Options{MaxResults: 10_000}, "", "")
+	if report.Complete {
+		t.Fatalf("byte-bounded report unexpectedly complete: %#v", report.Summary)
+	}
+	foundGap := false
+	for _, result := range report.Results {
+		if result.Truncated && result.Reason == "binding_search_truncated" {
+			foundGap = result.Steps[0].Details["reason"] == "binding_copy_budget_reached"
+		}
+	}
+	if !foundGap {
+		t.Fatalf("binding byte budget gap missing: %#v", report.Results)
+	}
+	encoded, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(encoded) > 2*MaxDefinitionBytes {
+		t.Fatalf("byte-bounded report encoded to %d bytes", len(encoded))
+	}
+}
+
+func TestEvaluateBoundsEvidenceBytesAcrossResults(t *testing.T) {
+	values := make([]any, 256)
+	for i := range values {
+		values[i] = i
+	}
+	def := Definition{
+		Name: "evidence-byte-budget", Impact: "recon", Ceiling: True, MaxBindings: len(values),
+		Bind:  map[string]Binding{"item": {Values: values}},
+		Steps: []Step{{ID: "check", Require: map[string]any{"fact": "t"}}},
+	}
+	provider := fixedResultProvider{result: FactResult{
+		Value: True, Status: StatusEvaluated, Reason: "fixture",
+		Evidence: []any{strings.Repeat("x", 64<<10)},
+	}}
+	report := Evaluate([]Definition{def}, provider, nil, Options{MaxResults: 512}, "", "")
+	foundByteLimit := false
+	for _, result := range report.Results {
+		if len(result.Steps) > 0 && result.Steps[0].Details["evidenceLimitReason"] == "evidence_byte_limit" {
+			foundByteLimit = true
+			break
+		}
+	}
+	if !foundByteLimit {
+		t.Fatalf("evidence byte limit was not reported")
+	}
+	encoded, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(encoded) > 2*MaxDefinitionBytes {
+		t.Fatalf("evidence-bounded report encoded to %d bytes", len(encoded))
 	}
 }
