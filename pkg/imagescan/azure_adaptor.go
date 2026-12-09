@@ -117,7 +117,12 @@ func (a *AzureAdaptor) Login(ctx context.Context, registry string, credentials R
 		return fmt.Errorf("explicit credentials are intentionally unsupported for Azure; use DefaultAzureCredential")
 	}
 
-	cloudConfig, err := resolveAzureCloudConfig(registry)
+	// The scheme is ignored: Azure queries go to Resource Graph, never to the registry.
+	_, host, err := parseRegistryHostAndScheme(registry)
+	if err != nil {
+		return fmt.Errorf("invalid azure registry: %w", err)
+	}
+	cloudConfig, err := resolveAzureCloudConfig(host)
 	if err != nil {
 		return err
 	}
@@ -147,7 +152,7 @@ func (a *AzureAdaptor) Login(ctx context.Context, registry string, credentials R
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.client = c
-	a.registryHost = strings.ToLower(registry)
+	a.registryHost = strings.ToLower(host)
 	return nil
 }
 

@@ -60,6 +60,52 @@ func TestAzureAdaptor_Login_ExplicitCreds(t *testing.T) {
 	assert.ErrorContains(t, err, "explicit credentials are intentionally unsupported")
 }
 
+func TestAzureAdaptor_Login_NormalizesRegistryHost(t *testing.T) {
+	for _, registry := range []string{
+		"myacr.azurecr.io",
+		"https://myacr.azurecr.io",
+		" myacr.azurecr.io ",
+		"myacr.azurecr.io/",
+		"HTTPS://MyACR.azurecr.io/",
+	} {
+		t.Run(registry, func(t *testing.T) {
+			adaptor := NewAzureAdaptor()
+			adaptor.credProvider = func(options *azidentity.DefaultAzureCredentialOptions) (azcore.TokenCredential, error) {
+				return nil, nil
+			}
+			adaptor.clientFactory = func(cred azcore.TokenCredential, options *arm.ClientOptions) (AzureAPI, error) {
+				return &mockAzureClient{}, nil
+			}
+
+			require.NoError(t, adaptor.Login(context.Background(), registry, RegistryCredentials{}))
+			assert.Equal(t, "myacr.azurecr.io", adaptor.registryHost)
+
+			_, err := adaptor.GetImagesVulnerabilities(context.Background(), []ContainerImageIdentifier{
+				{Registry: "myacr.azurecr.io", Repository: "app", Hash: "sha256:1234"},
+			})
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestAzureAdaptor_Login_RejectsInvalidRegistry(t *testing.T) {
+	for _, registry := range []string{"https://", "user:pw@myacr.azurecr.io"} {
+		t.Run(registry, func(t *testing.T) {
+			adaptor := NewAzureAdaptor()
+			adaptor.credProvider = func(options *azidentity.DefaultAzureCredentialOptions) (azcore.TokenCredential, error) {
+				return nil, nil
+			}
+			adaptor.clientFactory = func(cred azcore.TokenCredential, options *arm.ClientOptions) (AzureAPI, error) {
+				return &mockAzureClient{}, nil
+			}
+
+			assert.ErrorContains(t, adaptor.Login(context.Background(), registry, RegistryCredentials{}), "invalid azure registry")
+			assert.Nil(t, adaptor.client)
+			assert.Empty(t, adaptor.registryHost)
+		})
+	}
+}
+
 func TestAzureAdaptor_resolveAzureCloudConfig(t *testing.T) {
 	_, err := resolveAzureCloudConfig("test.docker.io")
 	assert.ErrorContains(t, err, "invalid Azure registry format")
