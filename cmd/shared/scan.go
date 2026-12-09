@@ -344,9 +344,6 @@ func validateAttackScenarioViewFlags(cmd *cobra.Command, scanInfo *cautils.ScanI
 		}
 	}
 
-	if scanInfo.ScanImages {
-		return fmt.Errorf("--view=%s cannot be combined with --scan-images until image vulnerability evidence is adapted into ScenarioReport", cautils.AttackScenarioViewType)
-	}
 	if scanInfo.Submit.GetBool() {
 		return fmt.Errorf("--view=%s cannot be combined with --submit: submission currently publishes a posture report, not ScenarioReport", cautils.AttackScenarioViewType)
 	}
@@ -391,9 +388,10 @@ func validateAttackScenarioViewFlags(cmd *cobra.Command, scanInfo *cautils.ScanI
 		"min-severity", "max-severity", "severity-threshold", "fail-threshold",
 		"compliance-threshold", "fail-coverage-below", "fail-on-degraded-config",
 		"baseline", "baseline-fail-on-new", "baseline-severity-threshold", "baseline-granularity",
+		"fail-on-kev", "epss-threshold", "only-fixable",
 	} {
 		if commandFlagChanged(cmd, flagName) {
-			return fmt.Errorf("--%s is a posture-result filter or gate and is not defined for --view=%s", flagName, cautils.AttackScenarioViewType)
+			return fmt.Errorf("--%s is a result filter or exit gate and is not defined for --view=%s", flagName, cautils.AttackScenarioViewType)
 		}
 	}
 	for _, flagName := range []string{
