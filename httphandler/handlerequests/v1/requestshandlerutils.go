@@ -126,6 +126,14 @@ func runGuarded(log helpers.ILogger, op, scanID string, fn func()) {
 	fn()
 }
 
+// Test seams around finish in executeScan. They are nil outside tests, where
+// they let a test accept a cancellation, or read results, at exactly the
+// point a scan is being finished.
+var (
+	testHookBeforeFinish func(scanID string)
+	testHookAfterFinish  func(scanID string)
+)
+
 func (handler *HTTPHandler) executeScan(scanReq *scanRequestParams) {
 	response := &utilsmetav1.Response{ID: scanReq.scanID}
 
@@ -180,6 +188,10 @@ func (handler *HTTPHandler) executeScan(scanReq *scanRequestParams) {
 		}
 	}
 
+	if testHookBeforeFinish != nil {
+		testHookBeforeFinish(scanReq.scanID)
+	}
+
 	// finish decides the outcome under the state lock: a DELETE /v1/scan
 	// accepted before this point makes the scan cancelled even if scanImpl
 	// returned nil. It removes a cancelled scan's results before the scan
@@ -187,6 +199,10 @@ func (handler *HTTPHandler) executeScan(scanReq *scanRequestParams) {
 	final := handler.state.finish(scanReq.scanID, outcome, outcomeErr, func() {
 		removeResultsFile(scanReq.scanID)
 	})
+
+	if testHookAfterFinish != nil {
+		testHookAfterFinish(scanReq.scanID)
+	}
 
 	switch final.outcome {
 	case scanOutcomeCancelled:
