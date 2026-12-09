@@ -2,7 +2,9 @@ package cautils
 
 import (
 	"errors"
+	"fmt"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/kubescape/go-logger"
@@ -28,15 +30,45 @@ func canonicalControlIDToken(id string) (string, bool) {
 	return "c-" + n, true
 }
 
-func addControlIDToken(set map[string]struct{}, id string) {
-	id = strings.ToLower(strings.TrimSpace(id))
-	if id == "" {
-		return
+func buildCanonicalControlIDIndex(frameworks []reporthandling.Framework) map[string]map[string]struct{} {
+	index := make(map[string]map[string]struct{})
+	for _, fw := range frameworks {
+		for i := range fw.Controls {
+			id := strings.ToLower(strings.TrimSpace(fw.Controls[i].ControlID))
+			c, ok := canonicalControlIDToken(id)
+			if !ok {
+				continue
+			}
+			if index[c] == nil {
+				index[c] = make(map[string]struct{})
+			}
+			index[c][id] = struct{}{}
+		}
 	}
-	set[id] = struct{}{}
-	if c, ok := canonicalControlIDToken(id); ok {
-		set[c] = struct{}{}
+	return index
+}
+
+func resolveControlFilterToken(id string, knownIDs map[string]struct{}, canonicalIndex map[string]map[string]struct{}) (string, error) {
+	if _, ok := knownIDs[id]; ok {
+		return id, nil
 	}
+	c, ok := canonicalControlIDToken(id)
+	if !ok {
+		return "", nil
+	}
+	matches := canonicalIndex[c]
+	if len(matches) == 0 {
+		return "", nil
+	}
+	ids := make([]string, 0, len(matches))
+	for match := range matches {
+		ids = append(ids, match)
+	}
+	sort.Strings(ids)
+	if len(ids) > 1 {
+		return "", fmt.Errorf("control identifier %q is ambiguous (matches %s)", id, strings.Join(ids, ", "))
+	}
+	return ids[0], nil
 }
 
 // ErrIncludeControlsNoMatch is returned when --include-controls is set but
@@ -72,16 +104,13 @@ func ControlIdentifiers(control *reporthandling.Control) []string {
 	if control == nil {
 		return []string{}
 	}
-	identifiers := make([]string, 0, 3)
+	identifiers := make([]string, 0, 2)
 	for _, identifier := range [2]string{control.ControlID, control.Control_ID} {
 		token := strings.ToLower(strings.TrimSpace(identifier))
 		if token == "" || slices.Contains(identifiers, token) {
 			continue
 		}
 		identifiers = append(identifiers, token)
-		if c, ok := canonicalControlIDToken(token); ok && !slices.Contains(identifiers, c) {
-			identifiers = append(identifiers, c)
-		}
 	}
 	return identifiers
 }
@@ -129,28 +158,6 @@ func FilterFrameworkControls(frameworks []reporthandling.Framework, skip, includ
 		return frameworks, nil
 	}
 
-	skipSet := make(map[string]struct{}, len(skip))
-	skipInputs := make([]string, 0, len(skip))
-	for _, id := range skip {
-		id = strings.ToLower(strings.TrimSpace(id))
-		if id == "" {
-			continue
-		}
-		skipInputs = append(skipInputs, id)
-		addControlIDToken(skipSet, id)
-	}
-
-	includeSet := make(map[string]struct{}, len(include))
-	includeInputs := make([]string, 0, len(include))
-	for _, id := range include {
-		id = strings.ToLower(strings.TrimSpace(id))
-		if id == "" {
-			continue
-		}
-		includeInputs = append(includeInputs, id)
-		addControlIDToken(includeSet, id)
-	}
-
 	knownIDs := make(map[string]struct{})
 	for _, fw := range frameworks {
 		for i := range fw.Controls {
@@ -159,37 +166,56 @@ func FilterFrameworkControls(frameworks []reporthandling.Framework, skip, includ
 			}
 		}
 	}
+	canonicalIndex := buildCanonicalControlIDIndex(frameworks)
 
-	for _, id := range skipInputs {
-		if _, ok := knownIDs[id]; !ok {
-			if c, okc := canonicalControlIDToken(id); okc {
-				if _, ok2 := knownIDs[c]; ok2 {
-					continue
-				}
-			}
-			logger.L().Warning("skip control not found in loaded policies", helpers.String("control", id))
+	skipSet := make(map[string]struct{}, len(skip))
+	for _, id := range skip {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if id == "" {
+			continue
 		}
+		resolved, err := resolveControlFilterToken(id, knownIDs, canonicalIndex)
+		if err != nil {
+			return nil, err
+		}
+		if resolved == "" {
+			logger.L().Warning("skip control not found in loaded policies", helpers.String("control", id))
+			continue
+		}
+		skipSet[resolved] = struct{}{}
+	}
+
+	includeSet := make(map[string]struct{}, len(include))
+	matchedInclude := 0
+	for _, id := range include {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if id == "" {
+			continue
+		}
+		resolved, err := resolveControlFilterToken(id, knownIDs, canonicalIndex)
+		if err != nil {
+			return nil, err
+		}
+		if resolved == "" {
+			logger.L().Warning("include control not found in loaded policies", helpers.String("control", id))
+			continue
+		}
+		includeSet[resolved] = struct{}{}
+		matchedInclude++
 	}
 	// include-controls is a whitelist: if the caller asked for specific
 	// controls but none of them exist, failing open with 0 controls and
 	// exit 0 breaks CI gates. Treat "no include matched" as a hard error,
 	// mirroring policyhandler.excludeControls' errAllControlsExcluded.
-	if len(includeInputs) > 0 {
-		matchedInclude := 0
-		for _, id := range includeInputs {
-			if _, ok := knownIDs[id]; ok {
-				matchedInclude++
-			} else if c, okc := canonicalControlIDToken(id); okc {
-				if _, ok2 := knownIDs[c]; ok2 {
-					matchedInclude++
-					continue
-				}
-				logger.L().Warning("include control not found in loaded policies", helpers.String("control", id))
-			} else {
-				logger.L().Warning("include control not found in loaded policies", helpers.String("control", id))
+	if len(include) > 0 && len(includeSet) == 0 {
+		// only count non-empty inputs; if all were empty, no-op like before
+		nonEmpty := 0
+		for _, id := range include {
+			if strings.TrimSpace(id) != "" {
+				nonEmpty++
 			}
 		}
-		if matchedInclude == 0 {
+		if nonEmpty > 0 && matchedInclude == 0 {
 			return nil, ErrIncludeControlsNoMatch
 		}
 	}
