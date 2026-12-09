@@ -1474,20 +1474,84 @@ func intArg(value any) (int64, bool) {
 	case float64:
 		return integralFloat64(value)
 	case json.Number:
-		if parsed, err := value.Int64(); err == nil {
-			return parsed, true
-		}
-		parsed, err := strconv.ParseFloat(string(value), 64)
-		if err != nil {
-			return 0, false
-		}
-		return integralFloat64(parsed)
+		return jsonNumberInt64(value)
 	case string:
 		parsed, err := strconv.ParseInt(value, 10, 64)
 		return parsed, err == nil
 	default:
 		return 0, false
 	}
+}
+
+const (
+	maxJSONIntegerLiteralBytes = 128
+	maxJSONIntegerExponent     = 128
+)
+
+// jsonNumberInt64 converts a syntactically valid JSON number to int64 without
+// floating-point rounding or arbitrary-precision allocation. The fixed input
+// and exponent limits are deliberately wider than any ordinary int64 spelling,
+// while keeping programmatic binder input bounded.
+func jsonNumberInt64(value json.Number) (int64, bool) {
+	raw := string(value)
+	if len(raw) == 0 || len(raw) > maxJSONIntegerLiteralBytes {
+		return 0, false
+	}
+	if _, err := json.Marshal(value); err != nil {
+		return 0, false
+	}
+
+	mantissa := raw
+	exponent := int64(0)
+	if exponentAt := strings.IndexAny(raw, "eE"); exponentAt >= 0 {
+		mantissa = raw[:exponentAt]
+		parsed, err := strconv.ParseInt(raw[exponentAt+1:], 10, 64)
+		if err != nil || parsed < -maxJSONIntegerExponent || parsed > maxJSONIntegerExponent {
+			return 0, false
+		}
+		exponent = parsed
+	}
+
+	negative := strings.HasPrefix(mantissa, "-")
+	if negative {
+		mantissa = mantissa[1:]
+	}
+	fractionDigits := int64(0)
+	if dot := strings.IndexByte(mantissa, '.'); dot >= 0 {
+		fractionDigits = int64(len(mantissa) - dot - 1)
+		mantissa = mantissa[:dot] + mantissa[dot+1:]
+	}
+	digits := strings.TrimLeft(mantissa, "0")
+	if digits == "" {
+		return 0, true
+	}
+
+	scale := exponent - fractionDigits
+	switch {
+	case scale < 0:
+		trim := -scale
+		if trim > int64(len(digits)) {
+			return 0, false
+		}
+		cut := len(digits) - int(trim)
+		for _, digit := range digits[cut:] {
+			if digit != '0' {
+				return 0, false
+			}
+		}
+		digits = digits[:cut]
+	case scale > 0:
+		if scale > 19 || int64(len(digits))+scale > 19 {
+			return 0, false
+		}
+		digits += strings.Repeat("0", int(scale))
+	}
+
+	if negative {
+		digits = "-" + digits
+	}
+	parsed, err := strconv.ParseInt(digits, 10, 64)
+	return parsed, err == nil
 }
 
 func integralFloat64(value float64) (int64, bool) {

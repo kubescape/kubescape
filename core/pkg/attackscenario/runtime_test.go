@@ -1234,7 +1234,7 @@ func TestNetworkAcceptsIntegralJSONNumberPort(t *testing.T) {
 	if got.Value != True {
 		t.Fatalf("integral json.Number port = %+v, want TRUE", got)
 	}
-	for _, port := range []json.Number{"8443.5", "9223372036854775808", "65536"} {
+	for _, port := range []json.Number{"8443.5", "8443.0000000000000001", "9223372036854775808", "65536"} {
 		got = runtime.Evaluate("network.reaches", map[string]any{
 			"source": resourceValue(source), "target": resourceValue(target), "port": port, "protocol": "TCP",
 		})
@@ -1299,14 +1299,20 @@ func TestIntArgMatchesEvaluatorIntegerContract(t *testing.T) {
 	valid := []any{
 		int8(1), int16(2), int32(3), int64(4), int(5),
 		uint8(6), uint16(7), uint32(8), uint64(9), uint(10),
-		float32(11), float64(12), json.Number("13"), json.Number("14.0"),
+		float32(11), float64(12), json.Number("13"), json.Number("14.0"), json.Number("1e3"),
 	}
 	for _, value := range valid {
 		if _, ok := intArg(value); !ok {
 			t.Errorf("intArg rejected %T(%v)", value, value)
 		}
 	}
-	invalid := []any{float32(1.5), float64(2.5), json.Number("3.5"), json.Number("not-a-number"), math.Inf(1), math.NaN()}
+	invalid := []any{
+		float32(1.5), float64(2.5), json.Number("3.5"), json.Number("8443.0000000000000001"),
+		json.Number("9223372036854775808"), json.Number("01"), json.Number("+1"), json.Number("1/1"),
+		json.Number("1_000"), json.Number("1e1000000000"), json.Number("1e-1000000000"),
+		json.Number(strings.Repeat("0", maxJSONIntegerLiteralBytes+1)), json.Number("not-a-number"),
+		math.Inf(1), math.NaN(),
+	}
 	for _, value := range invalid {
 		if _, ok := intArg(value); ok {
 			t.Errorf("intArg accepted %T(%v)", value, value)
