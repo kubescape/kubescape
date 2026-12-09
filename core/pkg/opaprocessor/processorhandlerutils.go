@@ -44,15 +44,21 @@ func (opap *OPAProcessor) addKindFilterContext(ids map[string]struct{}) {
 
 // dropKindFilterContext removes evaluation-only resources from everything that
 // reaches the report: their results, the catalog and the GVR index. They were
-// kept so a kind-filtered scan still evaluates controls such as C-0272, but
-// their kinds were filtered out, so listing them as scanned resources would
-// contradict the flags and inflate the namespace rollups.
+// kept so a scan narrowed by --include-kinds/--exclude-kinds or
+// --label-selector still evaluates controls such as C-0272, but the flags
+// filtered them out, so listing them as scanned resources would contradict
+// the flags and inflate the namespace rollups. RBAC subjects built only from
+// such resources are dropped with them (see contextOnlyVectors).
 func (opap *OPAProcessor) dropKindFilterContext() {
 	if len(opap.KindFilterContext) == 0 {
 		return
 	}
 
-	logger.L().Debug("kind filter dropped evaluation-only resources",
+	for _, id := range opap.contextOnlyVectors() {
+		opap.KindFilterContext[id] = struct{}{}
+	}
+
+	logger.L().Debug("scan filters dropped evaluation-only resources",
 		helpers.Int("count", len(opap.KindFilterContext)))
 
 	catalog := opap.GetCatalog()
@@ -76,6 +82,44 @@ func (opap *OPAProcessor) dropKindFilterContext() {
 		}
 		opap.K8SResources[gvr] = kept
 	}
+}
+
+// contextOnlyVectors returns the IDs of the RegoResponseVectorObjects in the
+// results whose related objects are all evaluation-only context. RBAC rules
+// report a subject joined to its role and binding as such a vector; its ID is
+// a composite, never a collected object's, so it is not in KindFilterContext
+// itself. When every role and binding behind it is context, the subject
+// describes only objects the scan flags left out, so it is not reported either.
+func (opap *OPAProcessor) contextOnlyVectors() []string {
+	catalog := opap.GetCatalog()
+	var ids []string
+	for id := range opap.ResourcesResult {
+		if _, contextOnly := opap.KindFilterContext[id]; contextOnly {
+			continue
+		}
+		obj, ok := catalog.Get(id)
+		if !ok {
+			obj, ok = opap.AllResources[id]
+		}
+		if !ok || obj == nil || objectsenvelopes.GetObjectType(obj.GetObject()) != objectsenvelopes.TypeRegoResponseVectorObject {
+			continue
+		}
+		related := objectsenvelopes.NewRegoResponseVectorObject(obj.GetObject()).GetRelatedObjects()
+		if len(related) == 0 {
+			continue
+		}
+		allContext := true
+		for _, r := range related {
+			if _, contextOnly := opap.KindFilterContext[r.GetID()]; !contextOnly {
+				allContext = false
+				break
+			}
+		}
+		if allContext {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // updateResults updates the results objects and report objects. This is a critical function - DO NOT CHANGE
