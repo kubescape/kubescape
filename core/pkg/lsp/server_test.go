@@ -3,6 +3,7 @@ package lsp
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -525,6 +526,47 @@ func TestADocumentOpenedWithUnsavedChangesIsDirty(t *testing.T) {
 
 	assert.False(t, open("apiVersion: v1\nkind: Pod\n").dirty, "the text on disk, but for its byte order mark and line endings")
 	assert.True(t, open("# restored, not saved\napiVersion: v1\nkind: Pod\n").dirty)
+}
+
+// An editor sends a UTF-16 file as decoded text. Opened unchanged, it is clean,
+// so a scan started by saving another file still publishes its findings.
+func TestAnUnchangedUTF16DocumentGetsItsDiagnosticsWhenAnotherFileIsSaved(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		order binary.ByteOrder
+	}{
+		{"little endian", binary.LittleEndian},
+		{"big endian", binary.BigEndian},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var utf16Path, otherPath string
+			s := startSession(t, func(string) map[string][]protocol.Diagnostic {
+				return map[string][]protocol.Diagnostic{utf16Path: {diag("utf16")}, otherPath: {diag("other")}}
+			})
+			s.start()
+			var utf16URI, otherURI string
+			utf16Path, utf16URI = s.manifest("utf16.yaml")
+			otherPath, otherURI = s.manifest("other.yaml")
+			text := "apiVersion: v1\r\nkind: Pod\r\n"
+			require.NoError(t, os.WriteFile(utf16Path, encodeUTF16(text, tt.order), 0o600))
+
+			s.openWith(utf16URI, 1, text)
+			s.open(otherURI, 1)
+			s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": otherURI}})
+
+			got := map[string]any{}
+			for len(got) < 2 {
+				p := s.diagnostics()
+				path, err := pathFromURI(p["uri"].(string))
+				require.NoError(t, err)
+				got[filepath.Base(path)] = p["diagnostics"]
+			}
+			require.Contains(t, got, "utf16.yaml", "the unchanged UTF-16 document got no diagnostics")
+			ds := got["utf16.yaml"].([]any)
+			require.Len(t, ds, 1)
+			assert.Equal(t, "utf16", ds[0].(map[string]any)["message"])
+		})
+	}
 }
 
 func TestDidOpenWithUnsavedChangesIsNeverObservedClean(t *testing.T) {

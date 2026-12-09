@@ -15,6 +15,7 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"go.lsp.dev/jsonrpc2"
 	"go.lsp.dev/protocol"
 )
@@ -282,10 +283,14 @@ func (s *server) DidOpen(_ context.Context, params *protocol.DidOpenTextDocument
 
 // matchesDisk reports whether text is what the file at path holds. A byte order
 // mark, which editors leave out of the text they send, and Windows line endings
-// don't count as differences.
+// don't count as differences. A UTF-16 file is compared as the decoded text the
+// editor sends.
 func matchesDisk(path, text string) bool {
 	data, err := readBounded(path)
 	if err != nil {
+		return false
+	}
+	if data, err = textencoding.DecodeUTF16(data); err != nil {
 		return false
 	}
 	return normalizeTextForDiskCompare(string(data)) == normalizeTextForDiskCompare(text)
