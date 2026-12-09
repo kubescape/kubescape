@@ -1272,68 +1272,70 @@ func (k8sHandler *K8sResourceHandler) pullResources(ctx context.Context, queryab
 		wg sync.WaitGroup
 	)
 
-	sem := make(chan struct{}, k8sHandler.getMaxParallelPulls())
+	recordCanceled := func(qr QueryableResource, err error) {
+		mu.Lock()
+		failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{gvr: qr.GroupVersionResourceTriplet, err: err}
+		mu.Unlock()
+	}
+	pull := func(qr QueryableResource) {
+		if err := ctx.Err(); err != nil {
+			recordCanceled(qr, err)
+			return
+		}
+		apiGroup, apiVersion, resource := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
+		gvr := schema.GroupVersionResource{Group: apiGroup, Version: apiVersion, Resource: resource}
+		result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, labelSelector, qr.FieldSelectors, globalFieldSelectors, qr.Namespaced)
+		if err := ctx.Err(); err != nil {
+			recordCanceled(qr, err)
+			return
+		}
 
-	for key := range queryableResources {
-		qr := queryableResources[key]
-		wg.Add(1)
-		go func(qr QueryableResource) {
-			defer wg.Done()
-
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				mu.Lock()
-				failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{
-					gvr: qr.GroupVersionResourceTriplet,
-					err: ctx.Err(),
-				}
-				mu.Unlock()
-				return
-			}
-			defer func() { <-sem }()
-
-			apiGroup, apiVersion, resource := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
-			gvr := schema.GroupVersionResource{Group: apiGroup, Version: apiVersion, Resource: resource}
-			result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, labelSelector, qr.FieldSelectors, globalFieldSelectors, qr.Namespaced)
-			if err := ctx.Err(); err != nil {
-				mu.Lock()
-				failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{
-					gvr: qr.GroupVersionResourceTriplet,
-					err: err,
-				}
-				mu.Unlock()
-				return
-			}
-
-			if failures := classifySelectorFailures(qr.GroupVersionResourceTriplet, selectorErrs); len(failures) > 0 {
-				mu.Lock()
-				for k, v := range failures {
-					failedQueries[k] = v
-				}
-				mu.Unlock()
-			}
-
-			if len(result) == 0 && len(selectorErrs) > 0 {
-				return
-			}
-
-			metaObjs := ConvertMapListToMeta(k8sinterface.ConvertUnstructuredSliceToMap(result))
-			ids := workloadinterface.ListMetaIDs(metaObjs)
-
+		if failures := classifySelectorFailures(qr.GroupVersionResourceTriplet, selectorErrs); len(failures) > 0 {
 			mu.Lock()
-			for j := range metaObjs {
-				allResources[metaObjs[j].GetID()] = metaObjs[j]
-			}
-			gvrKey := qr.GroupVersionResourceTriplet
-			if _, ok := k8sResources[gvrKey]; !ok {
-				k8sResources[gvrKey] = ids
-			} else {
-				k8sResources[gvrKey] = append(k8sResources[gvrKey], ids...)
+			for k, v := range failures {
+				failedQueries[k] = v
 			}
 			mu.Unlock()
-		}(qr)
+		}
+
+		if len(result) == 0 && len(selectorErrs) > 0 {
+			return
+		}
+
+		metaObjs := ConvertMapListToMeta(k8sinterface.ConvertUnstructuredSliceToMap(result))
+		ids := workloadinterface.ListMetaIDs(metaObjs)
+
+		mu.Lock()
+		for j := range metaObjs {
+			allResources[metaObjs[j].GetID()] = metaObjs[j]
+		}
+		gvrKey := qr.GroupVersionResourceTriplet
+		if _, ok := k8sResources[gvrKey]; !ok {
+			k8sResources[gvrKey] = ids
+		} else {
+			k8sResources[gvrKey] = append(k8sResources[gvrKey], ids...)
+		}
+		mu.Unlock()
 	}
+
+	// Bound the workers as well as the simultaneous LIST calls. The unbuffered
+	// channel leaves queued resource types in the existing query map.
+	jobs := make(chan QueryableResource)
+	for range min(k8sHandler.getMaxParallelPulls(), len(queryableResources)) {
+		wg.Go(func() {
+			for qr := range jobs {
+				pull(qr)
+			}
+		})
+	}
+	for _, qr := range queryableResources {
+		select {
+		case jobs <- qr:
+		case <-ctx.Done():
+			recordCanceled(qr, ctx.Err())
+		}
+	}
+	close(jobs)
 
 	wg.Wait()
 	dedupeServedVersionAliases(k8sResources, allResources)

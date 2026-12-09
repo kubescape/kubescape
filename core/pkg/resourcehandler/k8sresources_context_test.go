@@ -237,3 +237,84 @@ func TestPullResources_PostPullContextCancellation(t *testing.T) {
 
 	assert.True(t, hasCanceled)
 }
+
+func TestPullResources_StopsQueuedListsOnCancellation(t *testing.T) {
+	const limit, count = 3, 256
+	started := make(chan struct{}, count)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	handler := &K8sResourceHandler{
+		maxParallelResourcePulls: limit,
+		k8s: &k8sinterface.KubernetesApi{
+			DynamicClient: &mockDynamicClient{
+				listFunc: func(ctx context.Context, _ metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+					started <- struct{}{}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			},
+		},
+	}
+	queries := manyResourceQueries(count)
+	done := make(chan map[string]queryFailure, 1)
+	go func() {
+		_, _, failures := handler.pullResources(ctx, queries, &EmptySelector{}, "")
+		done <- failures
+	}()
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for range limit {
+		select {
+		case <-started:
+		case <-timer.C:
+			t.Fatal("LIST workers did not fill the configured limit")
+		}
+	}
+
+	cancel()
+	select {
+	case failures := <-done:
+		require.Len(t, failures, count)
+		for _, failure := range failures {
+			require.ErrorIs(t, failure.err, context.Canceled)
+		}
+		require.Empty(t, started, "a queued LIST reached the client after cancellation")
+	case <-timer.C:
+		t.Fatal("collection did not finish after cancellation")
+	}
+}
+
+func BenchmarkPullResourcesManyGVRs(b *testing.B) {
+	for _, count := range []int{64, 1024} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			queries := manyResourceQueries(count)
+			handler := &K8sResourceHandler{
+				maxParallelResourcePulls: 8,
+				k8s: &k8sinterface.KubernetesApi{
+					DynamicClient: &mockDynamicClient{
+						listFunc: func(context.Context, metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+							return &unstructured.UnstructuredList{}, nil
+						},
+					},
+				},
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _, failures := handler.pullResources(context.Background(), queries, &EmptySelector{}, "")
+				if len(failures) != 0 {
+					b.Fatal(failures)
+				}
+			}
+		})
+	}
+}
+
+func manyResourceQueries(count int) QueryableResources {
+	queries := make(QueryableResources, count)
+	for i := range count {
+		gvr := fmt.Sprintf("example.org/v1/resources%d", i)
+		queries.Add(QueryableResource{GroupVersionResourceTriplet: gvr})
+	}
+	return queries
+}
