@@ -257,7 +257,62 @@ func TestScanWith_ExternalScannerWithoutFinalizerRetainsDiagnostics(t *testing.T
 	require.NoError(t, err)
 	assert.NotEmpty(t, out.byFile[path], "diagnostics must be retained")
 	assert.NotEmpty(t, out.findings[path], "hover findings must be retained")
+	assert.Nil(t, out.reportBytes, "quick-fix report bytes must be omitted when serialization fails")
+	require.ErrorContains(t, out.reportErr, "missing finalizer")
 
 	_, jsonErr := (&core.ScanResult{Session: realRes.Session}).JSON()
 	require.ErrorContains(t, jsonErr, "missing finalizer")
+}
+
+func TestSession_ExternalScannerWithoutFinalizer_SurfacesWarningAndSkipsCodeActions(t *testing.T) {
+	scanner := realScanner(t)
+	custom := externalScannerFunc(func(ctx context.Context, in core.LocalInput) (*core.ScanResult, error) {
+		res, scanErr := scanner.Scan(ctx, in)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		return &core.ScanResult{
+			Session:  res.Session,
+			Coverage: res.Coverage,
+		}, nil
+	})
+
+	s := startSessionWith(t, scanWith(custom), nil)
+	s.start()
+	path, docURI := s.manifest("pod.yaml")
+	content := podManifest("a", false)
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	s.openWith(docURI, 1, content)
+	s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": docURI}})
+
+	var gotDiags, gotWarning bool
+	for !gotDiags || !gotWarning {
+		m := s.next()
+		switch m["method"] {
+		case "textDocument/publishDiagnostics":
+			params := m["params"].(map[string]any)
+			if params["uri"] == docURI {
+				diags := params["diagnostics"].([]any)
+				assert.NotEmpty(t, diags)
+				gotDiags = true
+			}
+		case "window/showMessage":
+			params := m["params"].(map[string]any)
+			assert.EqualValues(t, protocol.MessageTypeWarning, params["type"])
+			assert.Contains(t, params["message"], "quick fixes are unavailable")
+			assert.Contains(t, params["message"], "missing finalizer")
+			gotWarning = true
+		}
+	}
+
+	resp := s.call("textDocument/codeAction", map[string]any{
+		"textDocument": map[string]any{"uri": docURI},
+		"range": map[string]any{
+			"start": map[string]any{"line": 0, "character": 0},
+			"end":   map[string]any{"line": 0, "character": 0},
+		},
+		"context": map[string]any{"diagnostics": []any{}},
+	})
+	assert.Nil(t, resp["error"])
+	assert.Empty(t, resp["result"])
 }
