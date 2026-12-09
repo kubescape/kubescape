@@ -703,6 +703,15 @@ func TestCompute_RejectsEncryptedReports(t *testing.T) {
 			}`,
 		},
 		{
+			name: "encrypted value spelled with JSON escapes after an out-of-range number",
+			report: `{
+				"futureNumber": 1e1000,
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"futureField": "\u0045NC[AES256_GCM,nonce,ciphertext]"
+			}`,
+		},
+		{
 			name: "encrypted resource ID",
 			report: `{
 				"results": [{"resourceID": "path=pod.yaml/api=v1/default/Pod/ENC[AES256_GCM,nonce,cipher]", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],

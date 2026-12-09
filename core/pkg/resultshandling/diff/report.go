@@ -49,6 +49,9 @@ func containsCiphertext(data []byte) bool {
 		return false
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
+	// Keep numbers as text: converting one such as 1e1000 to float64 fails,
+	// and that error would end the scan before a ciphertext further on.
+	decoder.UseNumber()
 	for {
 		token, err := decoder.Token()
 		if err != nil {
