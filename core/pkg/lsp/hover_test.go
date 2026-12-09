@@ -139,3 +139,33 @@ func TestHover_MultipleFindingsOnSameLine(t *testing.T) {
 	assert.Contains(t, val, "---")
 	assert.Contains(t, val, "C-0017: Immutable container filesystem")
 }
+
+// A Markdown code span cannot contain a backtick, so the namespace must not be
+// wrapped inside the workload's code span: nesting it would end the span at the
+// namespace's opening backtick and render the rest of the line wrongly.
+func TestFormatHoverMarkdown_WorkloadLine(t *testing.T) {
+	tests := []struct {
+		name      string
+		namespace string
+		want      string
+	}{
+		{name: "namespaced workload", namespace: "prod", want: "**Workload:** `Deployment/web` (namespace `prod`)"},
+		{name: "cluster-scoped resource", want: "**Workload:** `Deployment/web`"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := formatHoverMarkdown([]fileFinding{{
+				ControlID:         "C-0057",
+				ControlName:       "Privileged container",
+				Severity:          "High",
+				ResourceKind:      "Deployment",
+				ResourceName:      "web",
+				ResourceNamespace: tt.namespace,
+			}})
+			assert.Contains(t, got, tt.want)
+			if tt.namespace == "" {
+				assert.NotContains(t, got, "namespace")
+			}
+		})
+	}
+}
