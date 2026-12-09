@@ -832,6 +832,12 @@ func (d *reportDecryptor) decryptScanCoverage() error {
 			); err != nil {
 				return err
 			}
+
+			if err := d.decryptStringSliceField(
+				skipped[i], "resources", context+".resources", decryptIfEncrypted,
+			); err != nil {
+				return err
+			}
 		}
 
 		coverage["skippedManifests"], err = json.Marshal(skipped)
@@ -861,6 +867,39 @@ func (d *reportDecryptor) decryptScanCoverage() error {
 		return fmt.Errorf("failed to marshal scanCoverage: %w", err)
 	}
 
+	return nil
+}
+
+// decryptStringSliceField decrypts an optional JSON string array field in place.
+func (d *reportDecryptor) decryptStringSliceField(
+	object rawObject,
+	field string,
+	context string,
+	decrypt func(string, *ReportKey) (string, error),
+) error {
+	raw, ok := object[field]
+	if !ok || isJSONNull(raw) {
+		return nil
+	}
+
+	var values []string
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return fmt.Errorf("failed to parse %s: %w", context, err)
+	}
+
+	for i, value := range values {
+		decrypted, err := decrypt(value, d.dek)
+		if err != nil {
+			return fmt.Errorf("failed to decrypt %s[%d]: %w", context, i, err)
+		}
+		values[i] = decrypted
+	}
+
+	updated, err := json.Marshal(values)
+	if err != nil {
+		return fmt.Errorf("failed to marshal %s: %w", context, err)
+	}
+	object[field] = updated
 	return nil
 }
 
