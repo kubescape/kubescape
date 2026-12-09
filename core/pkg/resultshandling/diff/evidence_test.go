@@ -374,3 +374,23 @@ func BenchmarkFindingsForControl(b *testing.B) {
 		})
 	}
 }
+
+func TestFindingsForControl_SingletonAllocationBudget(t *testing.T) {
+	controlKey := key{resourceID: "resource", controlID: "C-0013"}
+	control := failedControlWithRules("C-0013", "Test",
+		failedRule("rule", evidencePath{FailedPath: "$.spec.value"}),
+	)
+
+	var findings []finding
+	allocations := testing.AllocsPerRun(100, func() {
+		findings = findingsForControl(controlKey, control, "High", GranularityEvidence)
+	})
+
+	require.Len(t, findings, 1)
+	require.Equal(t, evidenceTypeFailedPath, findings[0].fingerprint.evidenceType)
+	require.Equal(t, "spec.value", findings[0].fingerprint.path)
+	// Allow one additional allocation beyond the singleton result slice.
+	const budget = 2.0
+	t.Logf("singleton allocations/run: %.0f (budget: %.0f)", allocations, budget)
+	require.LessOrEqual(t, allocations, budget)
+}
