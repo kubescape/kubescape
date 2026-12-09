@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
 	storagev1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -351,5 +353,59 @@ func TestWhatToFixFirstUncheckedReferenceGrantGivesUnknown(t *testing.T) {
 		require.Len(t, out.Items, 1)
 		require.Equal(t, "external", out.Items[0].Exposure.Value)
 		require.Equal(t, []string{"NodePort prod/web-np"}, out.Items[0].Exposure.Via)
+	})
+}
+
+func statefulSetReport(ns, name string, matches ...storagev1.Match) *storagev1.VulnerabilityManifest {
+	m := workloadReport(ns, name, "sha-"+name, false, "", matches...)
+	m.Name = "statefulset-" + name + "-app"
+	m.Annotations[helpers.WlidMetadataKey] = "wlid://cluster-test/namespace-" + ns + "/statefulset-" + name
+	return m
+}
+
+// A StatefulSet with no live Pods may or may not get the generated
+// apps.kubernetes.io/pod-index label. The exposure tool reports the union of
+// what both cases reach; ranking must only score what both cases agree on.
+func TestWhatToFixFirstStatefulSetPodIndexFallback(t *testing.T) {
+	report := statefulSetReport("prod", "kafka", wtffMatch("CVE-1", "Critical", "openssl", ""))
+	sts := unstructuredStatefulSet("prod", "kafka", 1, map[string]any{"app": "kafka"})
+	indexService := unstructuredServiceWithSelector("prod", "kafka-0-lb", "LoadBalancer", map[string]any{"app": "kafka", appsv1.PodIndexLabel: "0"})
+	exposure := func(t *testing.T, objects ...runtime.Object) wtffItem {
+		t.Helper()
+		out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{report}, append([]runtime.Object{sts}, objects...), map[string]any{})
+		require.Len(t, out.Items, 1)
+		return out.Items[0]
+	}
+
+	t.Run("a path only the generated label reaches is unknown", func(t *testing.T) {
+		item := exposure(t, indexService)
+		require.Equal(t, "unknown", item.Exposure.Value)
+		require.Empty(t, item.Exposure.Via)
+		require.Contains(t, item.Exposure.Reason, "Pod index label")
+	})
+	t.Run("a path both cases reach stays external", func(t *testing.T) {
+		item := exposure(t, indexService, unstructuredServiceWithSelector("prod", "kafka-np", "NodePort", map[string]any{"app": "kafka"}))
+		require.Equal(t, "external", item.Exposure.Value)
+		require.Equal(t, []string{"NodePort prod/kafka-np"}, item.Exposure.Via)
+	})
+	t.Run("a pod-name path is the same in both cases", func(t *testing.T) {
+		item := exposure(t, unstructuredServiceWithSelector("prod", "kafka-0-ext", "LoadBalancer", map[string]any{"app": "kafka", appsv1.StatefulSetPodNameLabel: "kafka-0"}))
+		require.Equal(t, "external", item.Exposure.Value)
+	})
+
+	denyIngress := func(selector map[string]any) runtime.Object {
+		return unstructuredNetworkPolicy("prod", "deny", map[string]any{
+			"podSelector": map[string]any{"matchLabels": selector},
+			"policyTypes": []any{"Ingress"},
+		})
+	}
+	t.Run("ingress that depends on the generated label is unknown", func(t *testing.T) {
+		item := exposure(t, denyIngress(map[string]any{"app": "kafka", appsv1.PodIndexLabel: "0"}))
+		require.Equal(t, "unknown", item.Exposure.Value)
+		require.Contains(t, item.Exposure.Reason, "Pod index label")
+	})
+	t.Run("ingress both cases agree on is kept", func(t *testing.T) {
+		item := exposure(t, denyIngress(map[string]any{"app": "kafka"}))
+		require.Equal(t, "isolated", item.Exposure.Value)
 	})
 }

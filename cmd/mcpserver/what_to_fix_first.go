@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/kubescape/kubescape/v4/core/pkg/exposure"
 	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
 	"github.com/kubescape/kubescape/v4/core/pkg/vulnexposure"
 	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
@@ -92,6 +94,34 @@ func createWhatToFixFirstTool(ksServer *KubescapeMcpserver) {
 	})
 }
 
+// exposureForRanking scores only what is confirmed. The exposure tool reports
+// the union of every possible path for a StatefulSet with no live Pods; here a
+// path that only one PodIndexLabel generation mode reaches is not evidence of
+// external exposure, and an ingress result that depends on that mode is
+// unknown unless both modes give the same signal.
+func exposureForRanking(c *exposureCorrelation, f vulnexposure.Finding, externalUnknown string) (prioritize.Exposure, []string, string) {
+	w := f.Workload
+	unconfirmed := c.externalUnconfirmed[w]
+	confirmed := make([]exposure.ExposurePath, 0, len(c.externalExposure[w]))
+	for _, p := range c.externalExposure[w] {
+		if !slices.Contains(unconfirmed, p) {
+			confirmed = append(confirmed, p)
+		}
+	}
+	if len(confirmed) == 0 && len(unconfirmed) > 0 && externalUnknown == "" {
+		externalUnknown = "a Service or route reaches it only if Kubernetes adds the Pod index label to its Pods, which cannot be determined while it has no Pods"
+	}
+	value, via, why := prioritize.ExposureSignal(f.Exposure, confirmed, externalUnknown)
+	if variants := c.statefulSetIngressVariants[w]; len(variants) == 2 {
+		v0, _, _ := prioritize.ExposureSignal(variants[0], confirmed, externalUnknown)
+		v1, _, _ := prioritize.ExposureSignal(variants[1], confirmed, externalUnknown)
+		if v0 != v1 {
+			return prioritize.ExposureUnknown, nil, "whether its NetworkPolicies admit traffic depends on whether Kubernetes adds the Pod index label to its Pods, which cannot be determined while it has no Pods"
+		}
+	}
+	return value, via, why
+}
+
 // boundedIntArg reads an optional integer argument and refuses values
 // outside [lo, hi], naming the range so the caller can retry.
 func boundedIntArg(args map[string]any, name string, def, lo, hi int) (int, *mcp.CallToolResult) {
@@ -172,7 +202,7 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 			continue
 		}
 		in := &prioritize.WorkloadInput{Workload: f.Workload, Findings: findingsByWorkload[f.Workload], Blast: prioritize.BlastUnknown, BlastWhy: "the RBAC analysis did not cover this workload"}
-		in.Exposure, in.ExposureVia, in.ExposureWhy = prioritize.ExposureSignal(f.Exposure, c.externalExposure[f.Workload], externalUnknown(f.Workload))
+		in.Exposure, in.ExposureVia, in.ExposureWhy = exposureForRanking(c, f, externalUnknown(f.Workload))
 		inputs[f.Workload] = in
 	}
 	for _, id := range identities {

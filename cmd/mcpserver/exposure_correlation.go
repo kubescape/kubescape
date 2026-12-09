@@ -32,6 +32,13 @@ type exposureCorrelation struct {
 	// route whose ReferenceGrant could not be checked: a path may exist that
 	// is not in externalExposure.
 	externalUnclear map[vulnexposure.Workload]bool
+	// externalUnconfirmed holds, per StatefulSet with no live Pods, the
+	// paths in externalExposure that only one PodIndexLabel generation mode
+	// reaches: possible, not confirmed.
+	externalUnconfirmed map[vulnexposure.Workload][]exposure.ExposurePath
+	// statefulSetIngressVariants holds, per StatefulSet with no live Pods,
+	// its ingress exposure with and without a generated PodIndexLabel.
+	statefulSetIngressVariants map[vulnexposure.Workload][]networkpolicy.Exposure
 	// workloadObjects and workloadGetErrors keep what each live Get
 	// returned, so the identity analysis reads the very objects the
 	// endpoints were resolved from rather than fetching again.
@@ -101,8 +108,13 @@ func correlateExposure(ctx context.Context, k8sClient *k8sinterface.KubernetesAp
 	statefulSetWidestEgress := map[vulnexposure.Workload]networkpolicy.Exposure{}
 	uncertainStatefulSets := map[vulnexposure.Workload]bool{}
 	uncertainEgressStatefulSets := map[vulnexposure.Workload]bool{}
+	statefulSetIngressVariants := map[vulnexposure.Workload][]networkpolicy.Exposure{}
 	for w, ep := range endpoints {
-		resolved, widestEgress, ingressUncertain, egressUncertain := statefulSetExposureEndpoint(idx, policies, w, ep, workloadObjects[w], statefulSetPods[w])
+		resolved, widestEgress, ingressVariants, egressUncertain := statefulSetExposureEndpoint(idx, policies, w, ep, workloadObjects[w], statefulSetPods[w])
+		ingressUncertain := len(ingressVariants) == 2 && ingressVariants[0] != ingressVariants[1]
+		if ingressVariants != nil {
+			statefulSetIngressVariants[w] = ingressVariants
+		}
 		endpoints[w] = resolved
 		if w.Kind == "StatefulSet" {
 			statefulSetWidestEgress[w] = widestEgress
@@ -115,7 +127,7 @@ func correlateExposure(ctx context.Context, k8sClient *k8sinterface.KubernetesAp
 		}
 	}
 
-	externalExposure, exposureWarnings, externalIncomplete, externalUnclear := resolveExternalExposure(ctx, dynClient, namespace, nsList, endpoints, workloadObjects, statefulSetPods)
+	externalExposure, exposureWarnings, externalIncomplete, externalUnclear, externalUnconfirmed := resolveExternalExposure(ctx, dynClient, namespace, nsList, endpoints, workloadObjects, statefulSetPods)
 
 	// endpoints only ever contains workloads getWorkloadObject succeeded
 	// for, so Correlate's own skipped return would just be
@@ -150,6 +162,8 @@ func correlateExposure(ctx context.Context, k8sClient *k8sinterface.KubernetesAp
 		externalExposure:            externalExposure,
 		externalIncomplete:          externalIncomplete,
 		externalUnclear:             externalUnclear,
+		externalUnconfirmed:         externalUnconfirmed,
+		statefulSetIngressVariants:  statefulSetIngressVariants,
 		workloadObjects:             workloadObjects,
 		workloadGetErrors:           workloadGetErrors,
 		unresolvedWorkloads:         unresolvedWorkloads,
