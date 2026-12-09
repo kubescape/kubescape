@@ -117,7 +117,7 @@ kubescape scan [target] [flags]
 | `-v, --verbose` | Display all resources, not just failed ones | `false` |
 | `-E, --show-evidence` | Show evidence paths with current field values for each failed control (`pretty-printer` only) | `false` |
 | `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence` | `false` |
-| `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. The view only changes that table: `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field in every view, and formats such as `junit`, `sarif` and `html` do not include it | `security` |
+| `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. The view only changes that table: `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field whatever the view (the field is left out when the rollup is empty, and from the deprecated `--format-version v1` JSON), and formats such as `junit`, `sarif` and `html` do not include it | `security` |
 | `--dry-run` | Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only | `false` |
 | `--scan-timeout <duration>` | Maximum duration of the scan, e.g. `5m`. When the timeout is reached the scan exits with a non-zero code. `0` means no timeout | `0` |
 | `--control-timeout <duration>` | Maximum duration for evaluating a single control, e.g. `30s`. Controls that exceed it are marked as not evaluated and the scan continues. Must be lower than `--scan-timeout` when both are set. `0` means no timeout | `0` |
@@ -647,7 +647,8 @@ kubescape scan --hide --format json --output report.json
 # file that already exists, and nothing is exported then. To reuse a key you
 # already have, export it as in the decrypt step below. The key is a
 # passphrase of at least 16 bytes. It is stretched into an AES-256 key with
-# Argon2id, so a longer, random value is stronger.
+# Argon2id, so a longer, random value is stronger. Keep the key file out of
+# version control, for example outside the repository.
 (umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
   openssl rand -base64 32 >> master-key.txt) &&
   export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
@@ -661,7 +662,8 @@ kubescape scan --encrypt --format json --output encrypted-report.json
 
 # Decrypt the report later with the same key, in the same variable
 export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
-# or, for a hex key: export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
+# or, for a hex key (setting both variables is an error):
+# unset KUBESCAPE_MASTER_KEY; export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 kubescape decrypt encrypted-report.json > decrypted-report.json
 
 # Output to JSON file
@@ -1602,7 +1604,8 @@ If both `--encrypt` and `--hide` are specified, `--encrypt` takes precedence.
 # file that already exists, and nothing is exported then. To reuse a key you
 # already have, export it as in the decrypt step below. The key is a
 # passphrase of at least 16 bytes. It is stretched into an AES-256 key with
-# Argon2id, so a longer, random value is stronger.
+# Argon2id, so a longer, random value is stronger. Keep the key file out of
+# version control, for example outside the repository.
 (umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
   openssl rand -base64 32 >> master-key.txt) &&
   export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
@@ -1666,7 +1669,8 @@ an error rather than silently treating the report as fully decrypted.
 # Supply the same key that encrypted the report, in the same variable, for
 # example from the file it was saved to when it was generated
 export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
-# or, for a hex key: export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
+# or, for a hex key (setting both variables is an error):
+# unset KUBESCAPE_MASTER_KEY; export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 
 # Decrypt an encrypted report
 kubescape decrypt encrypted-report.json

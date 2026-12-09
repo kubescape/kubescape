@@ -58,10 +58,11 @@ var scanCmdExamples = fmt.Sprintf(`
   # The key is a passphrase of at least 16 bytes. It is stretched into an
   # AES-256 key with Argon2id under a per-report salt, so length is what buys
   # you security here — prefer a long passphrase or generated key material.
+  # Keep the key file out of version control, for example outside the repository.
   (umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
     openssl rand -base64 32 >> master-key.txt) &&
     export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
-  # Hex-encoded key material works too, via a separate variable:
+  # Hex-encoded key material works too, via a separate variable (set only one):
   # (umask 077 && set -o noclobber && : > master-key.hex && chmod 600 master-key.hex &&
   #   openssl rand -hex 32 >> master-key.hex) &&
   #   export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
@@ -69,6 +70,8 @@ var scanCmdExamples = fmt.Sprintf(`
 
   # Decrypt an encrypted report later with the same key, in the same variable
   export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+  # or, for a hex key (setting both variables is an error):
+  # unset KUBESCAPE_MASTER_KEY; export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
   %[1]s decrypt encrypted-report.json > decrypted-report.json
 
   # Scan different clusters from the kubectl context
