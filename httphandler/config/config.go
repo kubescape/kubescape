@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"syscall"
@@ -77,7 +78,9 @@ func openRegularFile(path string, notRegularErr error) (*os.File, os.FileInfo, e
 }
 
 // ReadBoundedRegularFile reads path, rejecting anything but a regular file with
-// notRegularErr and any file larger than limit bytes with tooLargeErr.
+// notRegularErr and any file larger than limit bytes with tooLargeErr. Every
+// non-negative limit is supported, including math.MaxInt64; a negative limit
+// rejects every file as too large.
 func ReadBoundedRegularFile(path string, limit int64, notRegularErr, tooLargeErr error) ([]byte, error) {
 	f, info, err := openRegularFile(path, notRegularErr)
 	if err != nil {
@@ -89,7 +92,13 @@ func ReadBoundedRegularFile(path string, limit int64, notRegularErr, tooLargeErr
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", tooLargeErr, path, limit)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	// Read one byte past the limit to detect a file that grew after the stat,
+	// unless the limit is already the largest int64 and limit+1 would wrap.
+	budget := limit
+	if budget < math.MaxInt64 {
+		budget++
+	}
+	data, err := io.ReadAll(io.LimitReader(f, budget))
 	if err != nil {
 		clear(data)
 		return nil, err
