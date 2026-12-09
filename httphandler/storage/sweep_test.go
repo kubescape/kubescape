@@ -220,12 +220,16 @@ func TestSweepOrphanedPostureResults_KeepsRBACRecordsWhenRBACNotListedInFull(t *
 	partial := listedInFull(rbac...)
 	partial.Incomplete = []string{"rbac.authorization.k8s.io/v1/rolebindings"}
 
+	coreDiscoveryFailed := listedInFull(rbac...)
+	coreDiscoveryFailed.Incomplete = []string{"discovery:v1"}
+
 	tests := map[string]struct {
 		collection Collection
 		want       []string
 	}{
 		"rolebindings listed with a field selector": {collection: filtered, want: []string{"kubescape/serviceaccount-sa-role-binding"}},
 		"rolebindings partial":                      {collection: partial, want: []string{"kubescape/serviceaccount-sa-role-binding"}},
+		"core discovery failed":                     {collection: coreDiscoveryFailed, want: []string{"kubescape/serviceaccount-sa-role-binding"}},
 		"rbac listed in full":                       {collection: listedInFull(rbac...)},
 	}
 	for name, tt := range tests {
