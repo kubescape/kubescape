@@ -3,6 +3,7 @@ package patch
 import (
 	"bytes"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -140,6 +141,10 @@ func Test_validateImagePatchInfo_Image(t *testing.T) {
 }
 
 func Test_validateImagePatchInfo_OutputModeNormalization(t *testing.T) {
+	// Output validation rejects an OCI path that is an existing directory, so
+	// the success case must not use a fixed path an unrelated /tmp/out.tar
+	// directory on the host could shadow.
+	ociPath := filepath.Join(t.TempDir(), "out.tar")
 	tests := []struct {
 		name        string
 		mode        string
@@ -156,7 +161,7 @@ func Test_validateImagePatchInfo_OutputModeNormalization(t *testing.T) {
 		{
 			name:     "oci uppercase",
 			mode:     "OCI",
-			path:     "/tmp/out.tar",
+			path:     ociPath,
 			wantMode: "oci",
 		},
 		{
