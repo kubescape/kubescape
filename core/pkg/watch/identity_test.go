@@ -345,3 +345,112 @@ func TestCanonicalizeDoesNotModifyItsInput(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, original, data)
 }
+
+func TestRelatedObjectsIdentity(t *testing.T) {
+	service := func(sourcePath string) map[string]any {
+		return map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"name": "web", "namespace": "shop"}, "sourcePath": sourcePath}
+	}
+	workload := func(name string, related any) map[string]any {
+		return map[string]any{"kind": "Deployment", "name": name, "namespace": "shop", "relatedObjects": related}
+	}
+
+	identity := relatedObjectsIdentity(workload("web", service("svc.yaml:0")))
+	assert.Equal(t, "related#shop::Deployment::web::svc.yaml::v1::shop::Service::web", identity)
+	assert.Equal(t, identity, relatedObjectsIdentity(workload("web", service("svc.yaml:3"))), "the index of the document is not part of the identity")
+	assert.Equal(t, identity, relatedObjectsIdentity(workload("web", []any{service("svc.yaml:0")})), "relatedObjects can be a list")
+	assert.NotEqual(t, identity, relatedObjectsIdentity(workload("web", service("other.yaml:0"))), "the file of a related object is part of the identity")
+	assert.NotEqual(t, identity, relatedObjectsIdentity(workload("api", service("svc.yaml:0"))), "the name is part of the identity")
+
+	role := map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": map[string]any{"name": "reader", "namespace": "shop"}, "sourcePath": "rbac.yaml:0"}
+	binding := map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": map[string]any{"name": "read", "namespace": "shop"}, "sourcePath": "rbac.yaml:1"}
+	subject := func(related ...any) map[string]any {
+		return map[string]any{"kind": "User", "name": "jane", "relatedObjects": related}
+	}
+	assert.Equal(t,
+		"related#_::User::jane::rbac.yaml::rbac.authorization.k8s.io/v1::shop::Role::reader::rbac.yaml::rbac.authorization.k8s.io/v1::shop::RoleBinding::read",
+		relatedObjectsIdentity(subject(role, binding)))
+	assert.Equal(t, relatedObjectsIdentity(subject(role, binding)), relatedObjectsIdentity(subject(binding, role)), "the order of the related objects does not matter")
+
+	assert.Empty(t, relatedObjectsIdentity(nil))
+	assert.Empty(t, relatedObjectsIdentity(workload("web", nil)), "no related objects")
+	assert.Empty(t, relatedObjectsIdentity(workload("", service("svc.yaml:0"))), "no name")
+	assert.Empty(t, relatedObjectsIdentity(workload("web", service(""))), "a related object without a file")
+	assert.Empty(t, relatedObjectsIdentity(subject(role, "not an object")), "a related object that cannot be read")
+}
+
+func TestKeyOfRelatedObjectsIdentityIsTheKeyOfTheObject(t *testing.T) {
+	object := map[string]any{"kind": "Deployment", "name": "web", "namespace": "shop",
+		"relatedObjects": map[string]any{"apiVersion": "v1", "kind": "Service",
+			"metadata": map[string]any{"name": "web", "namespace": "shop"}, "sourcePath": "svc.yaml:0"}}
+
+	key, ok := keyOfIdentity(relatedObjectsIdentity(object))
+	require.True(t, ok)
+	assert.Equal(t, objectKey{namespace: "shop", kind: "Deployment", name: "web"}, key)
+	assert.Equal(t, keyOfObject(object), key)
+}
+
+func TestFileOfSourcePath(t *testing.T) {
+	assert.Equal(t, "app.yaml", fileOfSourcePath("app.yaml:2"))
+	assert.Equal(t, "dir/app.yaml", fileOfSourcePath("dir/app.yaml:0"))
+	assert.Equal(t, "app.yaml", fileOfSourcePath("app.yaml"))
+	assert.Equal(t, "app.yaml:x", fileOfSourcePath("app.yaml:x"), "a suffix that is not an index is part of the file")
+	assert.Equal(t, `C:\manifests\app.yaml`, fileOfSourcePath(`C:\manifests\app.yaml:1`))
+	assert.Equal(t, `C:\manifests\app.yaml`, fileOfSourcePath(`C:\manifests\app.yaml`), "the colon of a drive is not an index")
+	assert.Empty(t, fileOfSourcePath(""))
+}
+
+// addRelatedObjectsResource adds to a report the resource that a control such
+// as C-0042 builds from the Deployment "web" and the Service in front of it,
+// as a scan writes it: with no source of its own, and with the Service and the
+// sourcePath of its document in relatedObjects. When failing, it fails C-0001.
+func addRelatedObjectsResource(t *testing.T, report []byte, serviceSourcePath string, failing bool) []byte {
+	t.Helper()
+	const id = "/default/Deployment/web"
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(report, &doc))
+	doc["resources"] = append(doc["resources"].([]any), map[string]any{
+		"resourceID": id,
+		"object": map[string]any{
+			"kind": "Deployment", "name": "web", "namespace": "default",
+			"relatedObjects": map[string]any{
+				"apiVersion": "v1", "kind": "Service",
+				"metadata":   map[string]any{"name": "web", "namespace": "default"},
+				"sourcePath": serviceSourcePath,
+			},
+		},
+	})
+	status := "passed"
+	var rules []any
+	if failing {
+		status = "failed"
+		rules = []any{map[string]any{"name": "rule-C-0001", "status": "failed",
+			"paths": []any{map[string]any{"resourceID": id, "failedPath": "spec.ports[0]"}}}}
+	}
+	doc["results"] = append(doc["results"].([]any), map[string]any{"resourceID": id, "controls": []any{
+		map[string]any{"controlID": "C-0001", "name": "control C-0001", "status": statusOf(status, ""), "rules": rules},
+	}})
+	out, err := json.Marshal(doc)
+	require.NoError(t, err)
+	return out
+}
+
+func webService(id string) fixtureResource {
+	return fixtureResource{ID: id, File: "multi.yaml", APIVer: "v1", Kind: "Service", Namespace: "default", Name: "web"}
+}
+
+const relatedWebID = "related#default::Deployment::web::multi.yaml::v1::default::Service::web"
+
+func TestCanonicalizeIdentifiesObjectsBuiltFromRelatedObjects(t *testing.T) {
+	data := addRelatedObjectsResource(t, buildReport(t, []fixtureResource{
+		deployment("path=1/web", "multi.yaml", "web"),
+		webService("path=2/svc"),
+	}), "multi.yaml:1", true)
+
+	canonical, err := Canonicalize(data)
+	require.NoError(t, err)
+	assert.Empty(t, canonical.Ambiguous)
+	assert.Empty(t, canonical.Withheld)
+	assert.Empty(t, canonical.UnidentifiedControls)
+	assert.Contains(t, canonical.Resources, relatedWebID)
+	assert.NotContains(t, string(canonical.JSON), `"/default/Deployment/web"`, "every reference to the resource is rewritten")
+}

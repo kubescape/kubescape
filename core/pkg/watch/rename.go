@@ -130,7 +130,7 @@ func newSnapshot(reportJSON []byte) (*snapshot, error) {
 		if resource.ResourceID == "" {
 			continue
 		}
-		if Identity(resource.Source.RelativePath, resource.Object) == "" {
+		if resourceIdentity(resource.Source.RelativePath, resource.Object) == "" {
 			snap.unidentified = true
 			break
 		}
@@ -158,6 +158,12 @@ func keyOfObject(object map[string]any) objectKey {
 	metadata, _ := object["metadata"].(map[string]any)
 	name, _ := metadata["name"].(string)
 	namespace, _ := metadata["namespace"].(string)
+	if metadata == nil {
+		// An object a control built from others has these at the top level (see
+		// relatedObjectsIdentity).
+		name, _ = object["name"].(string)
+		namespace, _ = object["namespace"].(string)
+	}
 	if namespace == "" {
 		namespace = emptyNamespace
 	}
@@ -167,7 +173,16 @@ func keyOfObject(object map[string]any) objectKey {
 // keyOfIdentity reads the key out of an identity, which ends in
 // apiVersion::namespace::kind::name after the path of the file. The path is
 // taken from the front, as it is the part that could itself hold the separator.
+// The identity of an object a control built from others starts with its
+// namespace, kind and name instead, and it has no apiVersion.
 func keyOfIdentity(identity string) (objectKey, bool) {
+	if rest, ok := strings.CutPrefix(identity, relatedPrefix); ok {
+		parts := strings.SplitN(rest, identitySeparator, 4)
+		if len(parts) < 4 {
+			return objectKey{}, false
+		}
+		return objectKey{namespace: parts[0], kind: parts[1], name: parts[2]}, true
+	}
 	parts := strings.Split(identity, identitySeparator)
 	if len(parts) < 5 {
 		return objectKey{}, false
