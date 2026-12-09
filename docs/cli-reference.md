@@ -644,21 +644,28 @@ kubescape scan --hide --format json --output report.json
 # decrypting needs exactly the same key. The key file is created empty and set
 # to mode 600 before the key is written, which also holds in a directory with
 # a default ACL. With noclobber, the command fails instead of overwriting a key
-# file that already exists, and nothing is exported then. To reuse a key you
-# already have, export it as in the decrypt step below. The key is a
-# passphrase of at least 16 bytes. It is stretched into an AES-256 key with
-# Argon2id, so a longer, random value is stronger. Keep the key file out of
-# version control, for example outside the repository.
+# file that already exists. The key is a passphrase of at least 16 bytes. It is
+# stretched into an AES-256 key with Argon2id, so a longer, random value is
+# stronger. Keep the key file out of version control, for example outside the
+# repository.
+#
+# Then generate an encrypted JSON report. The scan runs only if the key file
+# was just created, and it reads the key from that file for this command only,
+# with the hex variable cleared, so a key exported earlier in the shell is
+# never used instead.
 (umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
   openssl rand -base64 32 >> master-key.txt) &&
-  export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
-# Hex-encoded key material works too, in a separate variable (set only one):
+  KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan --encrypt --format json --output encrypted-report.json
+# Hex-encoded key material works too, in the other variable:
 # (umask 077 && set -o noclobber && : > master-key.hex && chmod 600 master-key.hex &&
 #   openssl rand -hex 32 >> master-key.hex) &&
-#   export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
+#   KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+#   kubescape scan --encrypt --format json --output encrypted-report.json
 
-# Generate an encrypted JSON report
-kubescape scan --encrypt --format json --output encrypted-report.json
+# Encrypt another report with the key you already have
+KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan --encrypt --format json --output another-report.json
 
 # Decrypt the report later with the same key, in the same variable
 export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
@@ -1601,30 +1608,35 @@ If both `--encrypt` and `--hide` are specified, `--encrypt` takes precedence.
 # decrypting needs exactly the same key. The key file is created empty and set
 # to mode 600 before the key is written, which also holds in a directory with
 # a default ACL. With noclobber, the command fails instead of overwriting a key
-# file that already exists, and nothing is exported then. To reuse a key you
-# already have, export it as in the decrypt step below. The key is a
-# passphrase of at least 16 bytes. It is stretched into an AES-256 key with
-# Argon2id, so a longer, random value is stronger. Keep the key file out of
-# version control, for example outside the repository.
+# file that already exists. The key is a passphrase of at least 16 bytes. It is
+# stretched into an AES-256 key with Argon2id, so a longer, random value is
+# stronger. Keep the key file out of version control, for example outside the
+# repository.
+#
+# Then scan the current cluster and generate an encrypted report. The scan
+# runs only if the key file was just created, and it reads the key from that
+# file for this command only, with the hex variable cleared, so a key exported
+# earlier in the shell is never used instead.
 (umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
   openssl rand -base64 32 >> master-key.txt) &&
-  export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
-# Hex-encoded key material works too, in a separate variable (set only one):
+  KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan \
+    --encrypt \
+    --format json \
+    --output encrypted-report.json
+# Hex-encoded key material works too, in the other variable:
 # (umask 077 && set -o noclobber && : > master-key.hex && chmod 600 master-key.hex &&
 #   openssl rand -hex 32 >> master-key.hex) &&
-#   export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
+#   KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+#   kubescape scan --encrypt --format json --output encrypted-report.json
 
-# Scan the current cluster and generate an encrypted report
-kubescape scan \
-  --encrypt \
-  --format json \
-  --output encrypted-report.json
-
-# Scan local manifests and generate an encrypted report
-kubescape scan /path/to/manifests \
-  --encrypt \
-  --format json \
-  --output encrypted-report.json
+# Scan local manifests and generate an encrypted report, with the key you
+# already have
+KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan /path/to/manifests \
+    --encrypt \
+    --format json \
+    --output encrypted-report.json
 ```
 > `--encrypt` requires the `KUBESCAPE_MASTER_KEY` or `KUBESCAPE_MASTER_KEY_HEX`
 > environment variable. The key must be at least 16 bytes long and the same key
