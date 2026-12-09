@@ -248,12 +248,30 @@ func sarifEvidenceIdentity(ac *resourcesresults.ResourceAssociatedControl) []sar
 		fragment.sortAndCompact()
 		fragments = append(fragments, fragment)
 	}
-	sort.SliceStable(fragments, func(i, j int) bool {
-		left, _ := json.Marshal(fragments[i])
-		right, _ := json.Marshal(fragments[j])
-		return string(left) < string(right)
-	})
+	sortSARIFIdentityByJSON(fragments)
 	return fragments
+}
+
+// Sort by the original JSON keys to preserve existing fingerprint inputs.
+func sortSARIFIdentityByJSON[T any](values []T) {
+	if len(values) < 2 {
+		return
+	}
+	type keyedIdentity struct {
+		value T
+		key   []byte
+	}
+	keyed := make([]keyedIdentity, len(values))
+	for i, value := range values {
+		key, _ := json.Marshal(value)
+		keyed[i] = keyedIdentity{value: value, key: key}
+	}
+	slices.SortStableFunc(keyed, func(a, b keyedIdentity) int {
+		return bytes.Compare(a.key, b.key)
+	})
+	for i := range keyed {
+		values[i] = keyed[i].value
+	}
 }
 
 func (f *sarifEvidenceFragment) sortAndCompact() {
@@ -359,11 +377,7 @@ func sarifLocationIdentities(locations []*sarif.Location) []sarifLocationIdentit
 		}
 		identities = append(identities, identity)
 	}
-	sort.SliceStable(identities, func(i, j int) bool {
-		left, _ := json.Marshal(identities[i])
-		right, _ := json.Marshal(identities[j])
-		return string(left) < string(right)
-	})
+	sortSARIFIdentityByJSON(identities)
 	return identities
 }
 
