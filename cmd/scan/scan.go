@@ -53,15 +53,18 @@ var scanCmdExamples = fmt.Sprintf(`
   %[1]s scan --hide --format json -o report.json
 
   # Generate the master key once and keep it, since decrypting needs exactly
-  # the same key. With noclobber, an existing key file is not overwritten.
+  # the same key. The key file is made private before the key is written, and
+  # with noclobber an existing key file is neither overwritten nor exported.
   # The key is a passphrase of at least 16 bytes. It is stretched into an
   # AES-256 key with Argon2id under a per-report salt, so length is what buys
   # you security here — prefer a long passphrase or generated key material.
-  (umask 077 && set -o noclobber && openssl rand -base64 32 > master-key.txt)
-  export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+  (umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
+    openssl rand -base64 32 >> master-key.txt) &&
+    export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
   # Hex-encoded key material works too, via a separate variable:
-  # (umask 077 && set -o noclobber && openssl rand -hex 32 > master-key.hex)
-  # export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
+  # (umask 077 && set -o noclobber && : > master-key.hex && chmod 600 master-key.hex &&
+  #   openssl rand -hex 32 >> master-key.hex) &&
+  #   export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
   %[1]s scan --encrypt --format json -o encrypted-report.json
 
   # Decrypt an encrypted report later with the same key, in the same variable

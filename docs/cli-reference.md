@@ -117,7 +117,7 @@ kubescape scan [target] [flags]
 | `-v, --verbose` | Display all resources, not just failed ones | `false` |
 | `-E, --show-evidence` | Show evidence paths with current field values for each failed control (`pretty-printer` only) | `false` |
 | `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence` | `false` |
-| `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup, ranked worst-first, in `pretty-printer` output. Other formats, such as `junit`, do not show the rollup | `security` |
+| `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. The view only changes that table: `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field in every view, and formats such as `junit`, `sarif` and `html` do not include it | `security` |
 | `--dry-run` | Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only | `false` |
 | `--scan-timeout <duration>` | Maximum duration of the scan, e.g. `5m`. When the timeout is reached the scan exits with a non-zero code. `0` means no timeout | `0` |
 | `--control-timeout <duration>` | Maximum duration for evaluating a single control, e.g. `30s`. Controls that exceed it are marked as not evaluated and the scan continues. Must be lower than `--scan-timeout` when both are set. `0` means no timeout | `0` |
@@ -641,15 +641,20 @@ kubescape scan --hide
 kubescape scan --hide --format json --output report.json
 
 # Generate the master key once and keep it where only you can read it, since
-# decrypting needs exactly the same key. With noclobber, the command fails
-# instead of overwriting a key file that already exists. The key is a
+# decrypting needs exactly the same key. The key file is created empty and set
+# to mode 600 before the key is written, which also holds in a directory with
+# a default ACL. With noclobber, the command fails instead of overwriting a key
+# file that already exists, and nothing is exported then. To reuse a key you
+# already have, export it as in the decrypt step below. The key is a
 # passphrase of at least 16 bytes. It is stretched into an AES-256 key with
 # Argon2id, so a longer, random value is stronger.
-(umask 077 && set -o noclobber && openssl rand -base64 32 > master-key.txt)
-export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+(umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
+  openssl rand -base64 32 >> master-key.txt) &&
+  export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
 # Hex-encoded key material works too, in a separate variable (set only one):
-# (umask 077 && set -o noclobber && openssl rand -hex 32 > master-key.hex)
-# export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
+# (umask 077 && set -o noclobber && : > master-key.hex && chmod 600 master-key.hex &&
+#   openssl rand -hex 32 >> master-key.hex) &&
+#   export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 
 # Generate an encrypted JSON report
 kubescape scan --encrypt --format json --output encrypted-report.json
@@ -1591,15 +1596,20 @@ If both `--encrypt` and `--hide` are specified, `--encrypt` takes precedence.
 
 ```bash
 # Generate the master key once and keep it where only you can read it, since
-# decrypting needs exactly the same key. With noclobber, the command fails
-# instead of overwriting a key file that already exists. The key is a
+# decrypting needs exactly the same key. The key file is created empty and set
+# to mode 600 before the key is written, which also holds in a directory with
+# a default ACL. With noclobber, the command fails instead of overwriting a key
+# file that already exists, and nothing is exported then. To reuse a key you
+# already have, export it as in the decrypt step below. The key is a
 # passphrase of at least 16 bytes. It is stretched into an AES-256 key with
 # Argon2id, so a longer, random value is stronger.
-(umask 077 && set -o noclobber && openssl rand -base64 32 > master-key.txt)
-export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+(umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
+  openssl rand -base64 32 >> master-key.txt) &&
+  export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
 # Hex-encoded key material works too, in a separate variable (set only one):
-# (umask 077 && set -o noclobber && openssl rand -hex 32 > master-key.hex)
-# export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
+# (umask 077 && set -o noclobber && : > master-key.hex && chmod 600 master-key.hex &&
+#   openssl rand -hex 32 >> master-key.hex) &&
+#   export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 
 # Scan the current cluster and generate an encrypted report
 kubescape scan \
