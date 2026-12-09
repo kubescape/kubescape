@@ -194,10 +194,22 @@ func keyOfIdentity(identity string) (objectKey, bool) {
 // contentFingerprint digests an object without the field that says where it
 // came from. The encoding sorts keys, so equal content gives an equal digest.
 func contentFingerprint(object map[string]any) (string, error) {
-	content := make(map[string]any, len(object))
-	for field, value := range object {
-		if field != "sourcePath" {
-			content[field] = value
+	content := withoutSourcePath(object)
+	if _, read := object["metadata"]; !read {
+		// An object a control built from others holds them, each with where it
+		// was read from (see relatedObjectsIdentity), which is not content either.
+		switch related := content["relatedObjects"].(type) {
+		case []any:
+			objects := make([]any, len(related))
+			for i, value := range related {
+				objects[i] = value
+				if relatedObject, ok := value.(map[string]any); ok {
+					objects[i] = withoutSourcePath(relatedObject)
+				}
+			}
+			content["relatedObjects"] = objects
+		case map[string]any:
+			content["relatedObjects"] = withoutSourcePath(related)
 		}
 	}
 	encoded, err := json.Marshal(content)
@@ -206,6 +218,17 @@ func contentFingerprint(object map[string]any) (string, error) {
 	}
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// withoutSourcePath returns a shallow copy of an object without its sourcePath.
+func withoutSourcePath(object map[string]any) map[string]any {
+	content := make(map[string]any, len(object))
+	for field, value := range object {
+		if field != "sourcePath" {
+			content[field] = value
+		}
+	}
+	return content
 }
 
 // detectRenames finds the resources that moved between two scans, and says why
