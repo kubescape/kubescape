@@ -687,6 +687,22 @@ func TestCompute_RejectsEncryptedReports(t *testing.T) {
 			}`,
 		},
 		{
+			name: "encrypted value spelled with JSON escapes",
+			report: `{
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}, "evidence": [{"value": "\u0045NC[AES256_GCM,nonce,ciphertext]"}]}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"metadata": {"encryptionMetadata": {"encryptedDEK": "ENC[ARGON2ID_AES256_GCM,salt,nonce,ciphertext]"}}
+			}`,
+		},
+		{
+			name: "encrypted value spelled with JSON escapes, no wrapped key",
+			report: `{
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"futureField": {"\u0045NC[AES256_GCM,nonce,ciphertext]": "\u003ckey\u003e"}
+			}`,
+		},
+		{
 			name: "encrypted resource ID",
 			report: `{
 				"results": [{"resourceID": "path=pod.yaml/api=v1/default/Pod/ENC[AES256_GCM,nonce,cipher]", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],

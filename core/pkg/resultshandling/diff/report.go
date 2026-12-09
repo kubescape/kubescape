@@ -34,6 +34,32 @@ var ErrEncryptedReport = errors.New("cannot diff encrypted report: decrypt first
 // ciphertext is.
 const encryptedValuePrefix = "ENC[AES256_GCM,"
 
+// containsCiphertext reports whether any JSON string in data, a key or a value,
+// still holds an encryptedValuePrefix ciphertext. A literal match is found by a
+// plain byte search. JSON can also spell the prefix with \u escapes
+// ("\u0045NC[..."), and no shorter escape stands for any of its characters,
+// so only a report containing \u is decoded token by token to compare the
+// strings as they decode. A report that is not valid JSON is left to the
+// parser to reject.
+func containsCiphertext(data []byte) bool {
+	if bytes.Contains(data, []byte(encryptedValuePrefix)) {
+		return true
+	}
+	if !bytes.Contains(data, []byte(`\u`)) {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		if s, ok := token.(string); ok && strings.Contains(s, encryptedValuePrefix) {
+			return true
+		}
+	}
+}
+
 // These intentionally small report types parse only fields that affect diff
 // identity, severity, scope, and evaluation completeness. Unknown fields from
 // newer Kubescape versions remain forward compatible.
@@ -331,7 +357,7 @@ func parseReport(data []byte) (*scanReport, error) {
 	// A report is encrypted while any of its values is still ciphertext. Its
 	// encryptionMetadata alone does not say so: a report kubescape decrypt has
 	// restored keeps the wrapped data key, and must still be comparable.
-	if bytes.Contains(data, []byte(encryptedValuePrefix)) {
+	if containsCiphertext(data) {
 		return nil, ErrEncryptedReport
 	}
 

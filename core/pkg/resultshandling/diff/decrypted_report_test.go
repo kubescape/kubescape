@@ -32,8 +32,10 @@ func encryptedReportPair(t *testing.T) (encrypted, decrypted []byte) {
 			"resourceID": "path=123/api=apps/v1/default/Deployment/" + encrypt("web"),
 			"controls": []any{map[string]any{
 				"controlID": "C-0001",
-				"name":      "Control 1",
-				"status":    map[string]any{"status": "failed"},
+				// json.Marshal writes < and > as \u003c and \u003e, so the
+				// decrypted report also exercises the escaped-string check.
+				"name":   "Control <1>",
+				"status": map[string]any{"status": "failed"},
 			}},
 		}},
 		"summaryDetails": map[string]any{"controls": map[string]any{
@@ -61,6 +63,7 @@ func TestDecryptedReportCanBeDiffed(t *testing.T) {
 	encrypted, decrypted := encryptedReportPair(t)
 	require.Contains(t, string(decrypted), `"encryptedDEK"`, "kubescape decrypt keeps the wrapped data key")
 	require.NotContains(t, string(decrypted), "ENC[AES256_GCM,", "no ciphertext remains")
+	require.Contains(t, string(decrypted), `\u003c`, "the report has JSON escapes")
 
 	_, err := ComputeFromJSON(encrypted, encrypted, Options{})
 	require.ErrorIs(t, err, ErrEncryptedReport)
