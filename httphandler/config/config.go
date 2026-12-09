@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"syscall"
@@ -74,7 +75,12 @@ func openRegularFile(path string, notRegularErr error) (*os.File, os.FileInfo, e
 	return file, info, nil
 }
 
+// readBoundedRegularFile accepts limits from zero to math.MaxInt64-1 bytes.
 func readBoundedRegularFile(path string, limit int64, notRegularErr, tooLargeErr error) ([]byte, error) {
+	if limit < 0 || limit == math.MaxInt64 {
+		return nil, fmt.Errorf("invalid byte limit %d: must be between 0 and %d", limit, int64(math.MaxInt64-1))
+	}
+
 	f, info, err := openRegularFile(path, notRegularErr)
 	if err != nil {
 		return nil, err
