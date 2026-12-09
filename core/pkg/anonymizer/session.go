@@ -688,6 +688,9 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		if err := transformClusterMetadata(&session.Metadata.ClusterMetadata, transformer); err != nil {
 			return err
 		}
+		if err := transformScanMetadata(&session.Metadata.ScanMetadata, transformer); err != nil {
+			return err
+		}
 	}
 
 	if session.Report != nil {
@@ -709,6 +712,10 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		}
 
 		if err := transformClusterMetadata(&session.Report.Metadata.ClusterMetadata, transformer); err != nil {
+			return err
+		}
+
+		if err := transformScanMetadata(&session.Report.Metadata.ScanMetadata, transformer); err != nil {
 			return err
 		}
 
@@ -1611,6 +1618,103 @@ func transformClusterMetadata(cluster *reporthandlingv2.ClusterMetadata, transfo
 // the one, a single-file scan the other, and both survive into a report whose
 // whole purpose is to be shareable. The host uses a shared prefix so the same
 // machine reads as the same pseudonym either way.
+// transformScanMetadata hides the identifiers scan metadata carries: the
+// namespaces a scan was scoped to and the local policy files it loaded. Both
+// would otherwise survive --hide/--encrypt in cleartext even though the same
+// namespaces and paths are pseudonymized everywhere else in the report.
+//
+// Namespace entries use the "ns" prefix so that under --hide they match the
+// pseudonyms transformResourceMetadata and transformClusterMetadata write, and
+// policy paths use "file" to match the file context. A scan contract records
+// the same namespaces it resolved, so its scope is transformed too.
+func transformScanMetadata(scan *reporthandlingv2.ScanMetadata, transformer Transformer) error {
+	if scan == nil {
+		return nil
+	}
+
+	scanCopy := *scan
+
+	var err error
+
+	if scanCopy.IncludeNamespaces, err = transformNamespaceList(scanCopy.IncludeNamespaces, transformer); err != nil {
+		return err
+	}
+
+	if scanCopy.ExcludedNamespaces, err = transformNamespaceList(scanCopy.ExcludedNamespaces, transformer); err != nil {
+		return err
+	}
+
+	scanCopy.ControlsInputs, err = transformValue(transformer, "file", scanCopy.ControlsInputs)
+	if err != nil {
+		return err
+	}
+
+	scanCopy.UseExceptions, err = transformValue(transformer, "file", scanCopy.UseExceptions)
+	if err != nil {
+		return err
+	}
+
+	if err := transformScanContractScope(scanCopy.ScanContract, transformer); err != nil {
+		return err
+	}
+
+	*scan = scanCopy
+
+	return nil
+}
+
+// transformNamespaceList trims and transforms each namespace, dropping empty
+// entries the same way splitNamespaceList does when the scan is prepared.
+func transformNamespaceList(namespaces []string, transformer Transformer) ([]string, error) {
+	if len(namespaces) == 0 {
+		return namespaces, nil
+	}
+
+	transformed := make([]string, 0, len(namespaces))
+	for _, namespace := range namespaces {
+		trimmed := strings.TrimSpace(namespace)
+		if trimmed == "" {
+			continue
+		}
+		value, err := transformValue(transformer, "ns", trimmed)
+		if err != nil {
+			return nil, err
+		}
+		transformed = append(transformed, value)
+	}
+
+	return transformed, nil
+}
+
+// transformScanContractScope hides the namespaces a scan contract resolved.
+// They restate the scan's own scope, so leaving them in cleartext would undo
+// the namespace transform above.
+func transformScanContractScope(contract *reporthandlingv2.ScanContractMetadata, transformer Transformer) error {
+	if contract == nil || contract.Effective == nil || contract.Effective.Scope == nil {
+		return nil
+	}
+
+	contractCopy := *contract
+	effectiveCopy := *contract.Effective
+	scopeCopy := *contract.Effective.Scope
+
+	var err error
+
+	if scopeCopy.IncludeNamespaces, err = transformNamespaceList(scopeCopy.IncludeNamespaces, transformer); err != nil {
+		return err
+	}
+
+	if scopeCopy.ExcludeNamespaces, err = transformNamespaceList(scopeCopy.ExcludeNamespaces, transformer); err != nil {
+		return err
+	}
+
+	effectiveCopy.Scope = &scopeCopy
+	contractCopy.Effective = &effectiveCopy
+	*contract = contractCopy
+
+	return nil
+}
+
 func transformDirectoryContextMetadata(directory *reporthandlingv2.DirectoryContextMetadata, transformer Transformer) error {
 	if directory == nil {
 		return nil

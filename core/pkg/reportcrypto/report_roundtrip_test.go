@@ -330,6 +330,72 @@ func TestEncryptedClusterReportRoundTrip(t *testing.T) {
 	assert.Equal(t, rawContext, clusterCtx["contextName"])
 }
 
+// TestEncryptedScanMetadataRoundTrip pins the encrypt/decrypt contract for the
+// scan scope and policy paths in scanMetadata: they must leave ApplyEncrypted
+// as ciphertext (never cleartext), and DecryptReport must restore every field,
+// including the scan contract's restatement of the same namespaces.
+func TestEncryptedScanMetadataRoundTrip(t *testing.T) {
+	const (
+		masterKey      = "01234567890123456789012345678901"
+		includeNS      = "payments-prod"
+		excludedNS     = "kube-system"
+		controlsInputs = "/home/alice/.kubescape/controls-inputs.json"
+		exceptionsPath = "/home/alice/reports/exceptions.json"
+	)
+
+	session := cautils.NewOPASessionObjMock()
+	session.Metadata.ScanMetadata = reporthandlingv2.ScanMetadata{
+		ControlsInputs:     controlsInputs,
+		UseExceptions:      exceptionsPath,
+		IncludeNamespaces:  []string{includeNS},
+		ExcludedNamespaces: []string{excludedNS},
+		ScanContract: &reporthandlingv2.ScanContractMetadata{
+			Name: "repo-scan",
+			Effective: &reporthandlingv2.ScanContractEffectiveSettings{
+				Scope: &reporthandlingv2.ScanContractScope{
+					IncludeNamespaces: []string{includeNS},
+					ExcludeNamespaces: []string{excludedNS},
+				},
+			},
+		},
+	}
+	session.Report.Metadata = *session.Metadata
+
+	handler := &resultshandling.ResultsHandler{ScanData: session}
+	dek, err := reportcrypto.GenerateDEK()
+	require.NoError(t, err)
+	require.NoError(t, anonymizer.ApplyEncrypted(handler, dek, []byte(masterKey)))
+
+	encryptedJSON, err := handler.ToJson()
+	require.NoError(t, err)
+	for _, secret := range []string{includeNS, excludedNS, controlsInputs, exceptionsPath, "/home/alice"} {
+		assert.NotContains(t, string(encryptedJSON), secret)
+	}
+
+	decryptedJSON, err := reportcrypto.DecryptReport(encryptedJSON, []byte(masterKey))
+	require.NoError(t, err)
+
+	var report map[string]any
+	require.NoError(t, json.Unmarshal(decryptedJSON, &report))
+
+	scan, ok := report["metadata"].(map[string]any)["scanMetadata"].(map[string]any)
+	require.True(t, ok, "decrypted report should keep scanMetadata")
+
+	assert.Equal(t, controlsInputs, scan["controlsInputs"])
+	assert.Equal(t, exceptionsPath, scan["useExceptions"])
+	assert.Equal(t, []any{includeNS}, scan["includeNamespaces"])
+	assert.Equal(t, []any{excludedNS}, scan["excludedNamespaces"])
+
+	contract, ok := scan["scanContract"].(map[string]any)
+	require.True(t, ok, "decrypted report should keep the scan contract")
+
+	scope, ok := contract["effective"].(map[string]any)["scope"].(map[string]any)
+	require.True(t, ok, "decrypted report should keep the scan contract scope")
+
+	assert.Equal(t, []any{includeNS}, scope["includeNamespaces"])
+	assert.Equal(t, []any{excludedNS}, scope["excludeNamespaces"])
+}
+
 func TestDecryptReportRejectsCorruptedClusterName(t *testing.T) {
 	const masterKey = "01234567890123456789012345678901"
 
