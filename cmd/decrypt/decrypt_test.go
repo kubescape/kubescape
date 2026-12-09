@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"unicode/utf16"
 
@@ -868,4 +869,127 @@ func TestDecryptCommandRejectsInvalidUTF16BOM(t *testing.T) {
 	err := cmd.RunE(cmd, []string{reportPath})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, textencoding.ErrInvalidUTF16)
+}
+
+func makeEncryptedSecretReportJSON(t *testing.T, masterKey []byte, secretValue string) []byte {
+	t.Helper()
+
+	dek, err := reportcrypto.GenerateDEK()
+	require.NoError(t, err)
+	reportKey := reportcrypto.UnboundReportKey(dek)
+	wrappedDEK, err := reportcrypto.WrapReportKey(reportKey, masterKey)
+	require.NoError(t, err)
+	encryptedEnv, err := reportKey.EncryptString(secretValue)
+	require.NoError(t, err)
+
+	report := map[string]any{
+		"resources": []map[string]any{
+			{
+				"resourceID": "res-1",
+				"object": map[string]any{
+					"apiVersion": "v1",
+					"kind":       "Pod",
+					"spec": map[string]any{
+						"containers": []any{
+							map[string]any{
+								"name": "app",
+								"env": []any{
+									map[string]any{
+										"name":  "TOKEN",
+										"value": encryptedEnv,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		"metadata": map[string]any{
+			"encryptionMetadata": map[string]any{
+				"encryptedDEK": wrappedDEK,
+			},
+		},
+	}
+
+	data, err := json.Marshal(report)
+	require.NoError(t, err)
+	return data
+}
+
+func assertDecryptedTokenValue(t *testing.T, output []byte, expected string) {
+	t.Helper()
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(output, &decoded))
+
+	resources := decoded["resources"].([]any)
+	res := resources[0].(map[string]any)
+	obj := res["object"].(map[string]any)
+	spec := obj["spec"].(map[string]any)
+	containers := spec["containers"].([]any)
+	container := containers[0].(map[string]any)
+	env := container["env"].([]any)
+	entry := env[0].(map[string]any)
+	assert.Equal(t, expected, entry["value"])
+}
+
+func TestDecryptCommandPreservesSymlinkParentTraversal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink traversal test")
+	}
+
+	masterKey := []byte("12345678901234567890123456789012")
+	t.Setenv("KUBESCAPE_MASTER_KEY", string(masterKey))
+
+	const expectedSecret = "expected-symlink-target-secret"
+	const decoySecret = "wrong-lexical-parent-secret"
+
+	t.Run("relative path avoids decrypting wrong lexical sibling", func(t *testing.T) {
+		root := t.TempDir()
+		workDir := filepath.Join(root, "work")
+		targetChild := filepath.Join(root, "target", "child")
+		require.NoError(t, os.MkdirAll(workDir, 0o755))
+		require.NoError(t, os.MkdirAll(targetChild, 0o755))
+
+		expectedPath := filepath.Join(root, "target", "encrypted.json")
+		decoyPath := filepath.Join(workDir, "encrypted.json")
+		require.NoError(t, os.WriteFile(expectedPath, makeEncryptedSecretReportJSON(t, masterKey, expectedSecret), 0o600))
+		require.NoError(t, os.WriteFile(decoyPath, makeEncryptedSecretReportJSON(t, masterKey, decoySecret), 0o600))
+
+		linkPath := filepath.Join(workDir, "link")
+		require.NoError(t, os.Symlink(targetChild, linkPath))
+
+		t.Chdir(workDir)
+		// Construct with explicit separator instead of filepath.Join so "link/.." stays intact.
+		reportArg := "link" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "encrypted.json"
+
+		cmd := GetDecryptCommand()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		require.NoError(t, cmd.RunE(cmd, []string{reportArg}))
+		assertDecryptedTokenValue(t, out.Bytes(), expectedSecret)
+	})
+
+	t.Run("absolute path resolves through symlinked parent when lexical parent has no file", func(t *testing.T) {
+		root := t.TempDir()
+		subDir := filepath.Join(root, "sub")
+		targetChild := filepath.Join(root, "real", "child")
+		require.NoError(t, os.MkdirAll(subDir, 0o755))
+		require.NoError(t, os.MkdirAll(targetChild, 0o755))
+
+		expectedPath := filepath.Join(root, "real", "encrypted.json")
+		require.NoError(t, os.WriteFile(expectedPath, makeEncryptedSecretReportJSON(t, masterKey, expectedSecret), 0o600))
+
+		linkPath := filepath.Join(subDir, "link")
+		require.NoError(t, os.Symlink(targetChild, linkPath))
+
+		reportArg := linkPath + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "encrypted.json"
+
+		cmd := GetDecryptCommand()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		require.NoError(t, cmd.RunE(cmd, []string{reportArg}))
+		assertDecryptedTokenValue(t, out.Bytes(), expectedSecret)
+	})
 }
