@@ -388,6 +388,14 @@ func TestWhatToFixFirstStatefulSetPodIndexFallback(t *testing.T) {
 		require.Equal(t, "external", item.Exposure.Value)
 		require.Equal(t, []string{"NodePort prod/kafka-np"}, item.Exposure.Via)
 	})
+	t.Run("a path only the template's own index label reaches is unknown", func(t *testing.T) {
+		templated := unstructuredStatefulSet("prod", "kafka", 1, map[string]any{"app": "kafka", appsv1.PodIndexLabel: "7"})
+		out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{report}, []runtime.Object{templated,
+			unstructuredServiceWithSelector("prod", "kafka-7-lb", "LoadBalancer", map[string]any{"app": "kafka", appsv1.PodIndexLabel: "7"})}, map[string]any{})
+		require.Len(t, out.Items, 1)
+		require.Equal(t, "unknown", out.Items[0].Exposure.Value)
+		require.Contains(t, out.Items[0].Exposure.Reason, "Pod template")
+	})
 	t.Run("a pod-name path is the same in both cases", func(t *testing.T) {
 		item := exposure(t, unstructuredServiceWithSelector("prod", "kafka-0-ext", "LoadBalancer", map[string]any{"app": "kafka", appsv1.StatefulSetPodNameLabel: "kafka-0"}))
 		require.Equal(t, "external", item.Exposure.Value)

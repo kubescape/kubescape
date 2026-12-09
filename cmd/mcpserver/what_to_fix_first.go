@@ -109,14 +109,14 @@ func exposureForRanking(c *exposureCorrelation, f vulnexposure.Finding, external
 		}
 	}
 	if len(confirmed) == 0 && len(unconfirmed) > 0 && externalUnknown == "" {
-		externalUnknown = "a Service or route reaches it only if Kubernetes adds the Pod index label to its Pods, which cannot be determined while it has no Pods"
+		externalUnknown = "a Service or route reaches it in only one of the two ways Kubernetes may label its Pods (with a generated Pod index label, or with the one in its Pod template), which cannot be determined while it has no Pods"
 	}
 	value, via, why := prioritize.ExposureSignal(f.Exposure, confirmed, externalUnknown)
 	if variants := c.statefulSetIngressVariants[w]; len(variants) == 2 {
 		v0, _, _ := prioritize.ExposureSignal(variants[0], confirmed, externalUnknown)
 		v1, _, _ := prioritize.ExposureSignal(variants[1], confirmed, externalUnknown)
 		if v0 != v1 {
-			return prioritize.ExposureUnknown, nil, "whether its NetworkPolicies admit traffic depends on whether Kubernetes adds the Pod index label to its Pods, which cannot be determined while it has no Pods"
+			return prioritize.ExposureUnknown, nil, "whether its NetworkPolicies admit traffic depends on which of the two ways Kubernetes may label its Pods applies (with a generated Pod index label, or with the one in its Pod template), which cannot be determined while it has no Pods"
 		}
 	}
 	return value, via, why
