@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -4083,4 +4084,54 @@ func loadTestFixturesForBenchmark(b *testing.B) map[string]json.RawMessage {
 		b.Fatalf("failed to unmarshal test fixtures: %v", err)
 	}
 	return fixtures
+}
+
+func TestQuayAdaptor_GeneralRetryBackoffCapped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const maxRetries = 40
+		baseBackoff := 500 * time.Millisecond
+
+		var requestTimes []time.Time
+
+		wrapper := &quayAPIWrapper{
+			baseURL: "https://quay.io",
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					requestTimes = append(requestTimes, time.Now())
+
+					status := http.StatusServiceUnavailable
+					if len(requestTimes) == maxRetries+1 {
+						status = http.StatusOK
+					}
+
+					return &http.Response{
+						StatusCode: status,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("{}")),
+						Request:    req,
+					}, nil
+				}),
+			},
+			maxResponseSize: maxRegistryAPIResponseBytes,
+			maxRetries:      maxRetries,
+			retryBackoff:    baseBackoff,
+		}
+
+		_, _, err := wrapper.DoRequestWithHeaders(
+			context.Background(),
+			http.MethodGet,
+			"/test-backoff",
+			nil,
+		)
+
+		require.NoError(t, err)
+		require.Len(t, requestTimes, maxRetries+1)
+
+		for i := 1; i < len(requestTimes); i++ {
+			expected := quayExponentialBackoff(baseBackoff, i-1)
+			actual := requestTimes[i].Sub(requestTimes[i-1])
+
+			require.Equal(t, expected, actual, "retry %d", i)
+		}
+	})
 }

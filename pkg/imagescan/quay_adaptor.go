@@ -305,7 +305,7 @@ func (w *quayAPIWrapper) DoRequestWithHeaders(ctx context.Context, method, path 
 	var attemptToken string
 	for attempt := 0; attempt <= w.maxRetries; attempt++ {
 		if attempt > 0 && !rateLimitSlept {
-			backoff := w.retryBackoff * time.Duration(1<<(attempt-1))
+			backoff := quayExponentialBackoff(w.retryBackoff, attempt-1)
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
