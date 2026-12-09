@@ -86,10 +86,43 @@ func HasOutputExt(outputFile, ext string) bool {
 	return strings.EqualFold(outputFile[len(outputFile)-len(ext):], ext)
 }
 
+// alternateOutputExts lists, per format, other standard extensions its report
+// may be given. An --output that already ends with one of them is kept as it
+// is instead of having the format's own extension appended to it.
+var alternateOutputExts = map[string][]string{
+	// SARIF 2.1.0 (section 3.2) allows a log file to end with .sarif.json.
+	SARIFFormat:    {".sarif.json"},
+	HtmlFormat:     {".htm"},
+	MarkdownFormat: {".markdown"},
+	// The node_exporter textfile collector reads only files ending in .prom.
+	PrometheusFormat: {".prom"},
+}
+
+// HasFormatOutputExt reports whether outputFile already ends with an extension
+// that suits format: the one FormatOutputExt gives it, .yml where that is
+// .yaml, or one of the format's standard alternatives. It compares
+// case-insensitively, like HasOutputExt.
+func HasFormatOutputExt(format, outputFile string) bool {
+	ext := FormatOutputExt[format]
+	if ext != "" && HasOutputExt(outputFile, ext) {
+		return true
+	}
+	if ext == YamlOutputExt && HasOutputExt(outputFile, ".yml") {
+		return true
+	}
+	for _, alt := range alternateOutputExts[format] {
+		if HasOutputExt(outputFile, alt) {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveOutputFile applies Kubescape's shared output-path rules for a format:
-// blank or whitespace-only explicit paths use defaultBaseName, missing
-// extensions are appended from FormatOutputExt, and YAML accepts either .yaml
-// or .yml. The returned bool tells callers whether the user explicitly asked
+// blank or whitespace-only explicit paths use defaultBaseName, and missing
+// extensions are appended from FormatOutputExt. A path that already ends with
+// the format's extension or a standard alternative, such as .yml for YAML or
+// .sarif.json for SARIF, is kept as it is (see HasFormatOutputExt). The returned bool tells callers whether the user explicitly asked
 // for an output path before trimming, so whitespace-only paths still take the
 // explicit-output error path instead of silently falling back to stdout.
 func ResolveOutputFile(format, outputFile, defaultBaseName string) (string, bool) {
@@ -134,10 +167,7 @@ func ResolveOutputFile(format, outputFile, defaultBaseName string) (string, bool
 	if !ok || ext == "" {
 		return outputFile, true
 	}
-	if ext == YamlOutputExt && HasOutputExt(outputFile, ".yml") {
-		return outputFile, true
-	}
-	if HasOutputExt(outputFile, ext) {
+	if HasFormatOutputExt(format, outputFile) {
 		return outputFile, true
 	}
 	return outputFile + ext, true

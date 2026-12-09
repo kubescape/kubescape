@@ -254,6 +254,8 @@ func TestDiffOutputPath(t *testing.T) {
 		{"known extension is appended", "sarif", "report", "report.sarif", true},
 		{"existing extension is preserved", "sarif", "report.sarif", "report.sarif", true},
 		{"existing extension comparison is case-insensitive", "sarif", "report.SARIF", "report.SARIF", true},
+		{"sarif keeps the sarif.json extension SARIF allows", "sarif", "report.sarif.json", "report.sarif.json", true},
+		{"markdown keeps the markdown extension", "markdown", "report.markdown", "report.markdown", true},
 		{"summary-json appends json extension", "summary-json", "report", "report.json", true},
 		{"summary-json preserves json extension", "summary-json", "report.JSON", "report.JSON", true},
 		{"summary-yaml appends yaml extension", "summary-yaml", "report", "report.yaml", true},
