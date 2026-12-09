@@ -2420,3 +2420,64 @@ func TestSARIF_NilReceiverSafety(t *testing.T) {
 		sp.PrintNextSteps()
 	})
 }
+
+func TestSARIFSortKeysPreserveEncodedOrder(t *testing.T) {
+	ac := fingerprintControlWithRules(
+		fingerprintRule("rule\nsuffix", "spec.z", ""),
+		fingerprintRule("rule\"", "spec.y", ""),
+		fingerprintRule("rule", "spec.x", ""),
+		fingerprintRule("rule", "spec.x", ""),
+		fingerprintRule("rule", "spec.a", ""),
+	)
+	fragments := sarifEvidenceIdentity(&ac)
+	require.Len(t, fragments, 5)
+	assertSARIFEncodedOrder(t, fragments)
+
+	locations := sarifLocationIdentities([]*sarif.Location{
+		imageSARIFLocation("pkg/x.json", 2, 1),
+		imageSARIFLocation("pkg/x.json", 10, 1),
+		nil,
+		imageSARIFLocation("pkg/<escaped>.json", 1, 1),
+		imageSARIFLocation("pkg/x.json", 2, 1),
+	})
+	require.Len(t, locations, 4)
+	assertSARIFEncodedOrder(t, locations)
+	require.Equal(t, 10, locations[1].StartLine, "JSON numeric order differs from numeric field order")
+}
+
+func assertSARIFEncodedOrder[T any](t *testing.T, values []T) {
+	t.Helper()
+	keys := make([]string, 0, len(values))
+	for _, value := range values {
+		encoded, err := json.Marshal(value)
+		require.NoError(t, err)
+		keys = append(keys, string(encoded))
+	}
+	require.True(t, slices.IsSorted(keys), "SARIF fingerprint inputs must retain their JSON order")
+}
+
+func BenchmarkSARIFFingerprintSort(b *testing.B) {
+	for _, size := range []int{1, 8, 64} {
+		b.Run(fmt.Sprintf("evidence-%d", size), func(b *testing.B) {
+			rules := make([]resourcesresults.ResourceAssociatedRule, size)
+			for i := range rules {
+				rules[i] = fingerprintRule(fmt.Sprintf("rule-%03d", size-i), "spec.template.spec.containers[0].image", "spec.ports[0].name")
+			}
+			control := fingerprintControlWithRules(rules...)
+			b.ReportAllocs()
+			for b.Loop() {
+				sarifEvidenceIdentity(&control)
+			}
+		})
+		b.Run(fmt.Sprintf("locations-%d", size), func(b *testing.B) {
+			locations := make([]*sarif.Location, size)
+			for i := range locations {
+				locations[i] = imageSARIFLocation(fmt.Sprintf("pkg/manifest-%03d.json", size-i), i+1, 3)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				sarifLocationIdentities(locations)
+			}
+		})
+	}
+}
