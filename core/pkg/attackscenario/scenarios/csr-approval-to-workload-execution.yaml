@@ -1,0 +1,19 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: csr-approval-to-workload-execution
+spec:
+  description: A collected subject can approve certificate requests, while issuance and use of the resulting identity require independent evidence.
+  impact: code-execution
+  steps:
+    - id: subject-approves-csrs
+      require:
+        fact: rbac.anySubjectAllows
+        verb: approve
+        resource:
+          group: certificates.k8s.io
+          resource: certificatesigningrequests/approval
+        scope: cluster
+    - id: certificate-identity-used
+      require:
+        fact: external.certificateIdentityUse
