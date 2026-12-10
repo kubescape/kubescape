@@ -127,6 +127,7 @@ func scanWithDirtyOverlay(
 		unreliable:  make(map[string]struct{}, len(findings.unreliable)),
 		complete:    findings.complete,
 		reportBytes: findings.reportBytes,
+		reportErr:   findings.reportErr,
 	}
 	for p, ds := range findings.byFile {
 		rp := remapPath(p)

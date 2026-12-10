@@ -48,6 +48,9 @@ type coordinator struct {
 	// lastFailure is the error last reported, so the same failure is shown once,
 	// not on every save, until a scan succeeds. Only the run goroutine uses it.
 	lastFailure string
+	// lastReportErr is the report-serialization error last reported when a
+	// scanner retained diagnostics without a finalized report.
+	lastReportErr string
 	// roots are the workspace folders, with none contained in another. With none
 	// at all, the open documents are what is scanned.
 	roots []string
@@ -325,6 +328,11 @@ func (c *coordinator) scanOnce(ctx context.Context) {
 		return
 	}
 	c.apply(ctx, generation, findings, expected)
+	if len(findings.findings) > 0 && findings.reportErr != nil {
+		c.reportSerializationFailure(ctx, findings.reportErr)
+	} else if len(findings.reportBytes) > 0 {
+		c.lastReportErr = ""
+	}
 }
 
 // apply publishes the findings for the open documents in scope.
@@ -476,20 +484,30 @@ func canonicalKey(path string) string { return pathKey(canonical(path)) }
 // reportFailure tells the user that a scan failed, unless that failure was the
 // last one reported.
 func (c *coordinator) reportFailure(ctx context.Context, err error) {
+	c.notifyOnce(ctx, &c.lastFailure, err, "Kubescape could not scan the workspace, so the findings shown may be out of date: ", "could not show the scan failure")
+}
+
+// reportSerializationFailure tells the user that diagnostics were published
+// without quick fixes because the scanner could not supply a finalized report.
+func (c *coordinator) reportSerializationFailure(ctx context.Context, err error) {
+	c.notifyOnce(ctx, &c.lastReportErr, err, "Kubescape diagnostics are available, but quick fixes are unavailable because the scanner could not serialize the report: ", "could not show the quick-fix unavailability warning")
+}
+
+func (c *coordinator) notifyOnce(ctx context.Context, last *string, err error, prefix, logMsg string) {
 	msg := err.Error()
-	if c.notify == nil || msg == c.lastFailure {
+	if c.notify == nil || msg == *last {
 		return
 	}
 	params := &protocol.ShowMessageParams{
 		Type:    protocol.MessageTypeWarning,
-		Message: "Kubescape could not scan the workspace, so the findings shown may be out of date: " + msg,
+		Message: prefix + msg,
 	}
 	if nerr := c.notify(ctx, params); nerr != nil {
-		// Not recorded as shown, so the next failed scan tries again.
+		// Not recorded as shown, so the next scan tries again.
 		if ctx.Err() == nil {
-			logger.L().Ctx(ctx).Warning("could not show the scan failure", helpers.Error(nerr))
+			logger.L().Ctx(ctx).Warning(logMsg, helpers.Error(nerr))
 		}
 		return
 	}
-	c.lastFailure = msg
+	*last = msg
 }

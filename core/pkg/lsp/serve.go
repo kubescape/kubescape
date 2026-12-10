@@ -112,8 +112,12 @@ func scanWith(s Scanner) func(context.Context, []string) (scanFindings, error) {
 		}
 		out := findingsOf(result.Session, result.Coverage)
 		if len(out.findings) > 0 {
-			if raw, jerr := result.JSON(); jerr == nil {
+			raw, jerr := result.JSON()
+			if jerr == nil {
 				out.reportBytes = raw
+			} else {
+				out.reportBytes = nil
+				out.reportErr = jerr
 			}
 		}
 		return out, nil

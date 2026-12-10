@@ -3,6 +3,7 @@ package lsp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -44,10 +45,39 @@ func planFixesWithFixHandler(ctx context.Context, req fixPlanRequest) (fixPlan, 
 	if root == "" {
 		root = filepath.Dir(req.filePath)
 	}
-	if !below(pathKey(canonical(root)), pathKey(canonical(req.filePath))) {
+	canonRoot := canonical(root)
+	canonFile := canonical(req.filePath)
+	if !below(pathKey(canonRoot), pathKey(canonFile)) {
 		return fixPlan{}, fmt.Errorf("file %q is outside workspace root %q", req.filePath, root)
 	}
 	scopedReport := scopeReportBaseToRoot(req.reportBytes, root, req.filePath)
+
+	effectiveRoot := root
+	targetPath := req.filePath
+	if _, statErr := os.Lstat(req.filePath); errors.Is(statErr, os.ErrNotExist) {
+		rel, relErr := filepath.Rel(canonRoot, canonFile)
+		if relErr != nil || rel == "." || !filepath.IsLocal(rel) {
+			return fixPlan{}, fmt.Errorf("file %q is outside workspace root %q", req.filePath, root)
+		}
+		stageRoot, err := os.MkdirTemp("", "kubescape-lsp-fix-stage-*")
+		if err != nil {
+			return fixPlan{}, fmt.Errorf("create stage dir: %w", err)
+		}
+		defer func() {
+			_ = os.RemoveAll(stageRoot)
+		}()
+		stageRoot = canonical(stageRoot)
+		stagedFile := filepath.Join(stageRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(stagedFile), 0o750); err != nil {
+			return fixPlan{}, fmt.Errorf("create stage parent dir: %w", err)
+		}
+		if err := os.WriteFile(stagedFile, []byte(req.documentText), 0o600); err != nil {
+			return fixPlan{}, fmt.Errorf("write staged buffer: %w", err)
+		}
+		scopedReport = rebaseReportRoot(scopedReport, stageRoot, stagedFile)
+		effectiveRoot = stageRoot
+		targetPath = stagedFile
+	}
 
 	tmpFile, err := os.CreateTemp("", "kubescape-lsp-report-*.json")
 	if err != nil {
@@ -65,7 +95,7 @@ func planFixesWithFixHandler(ctx context.Context, req fixPlanRequest) (fixPlan, 
 		return fixPlan{}, fmt.Errorf("close temp report: %w", err)
 	}
 
-	osRoot, err := os.OpenRoot(root)
+	osRoot, err := os.OpenRoot(effectiveRoot)
 	if err != nil {
 		return fixPlan{}, fmt.Errorf("open workspace root: %w", err)
 	}
@@ -76,7 +106,7 @@ func planFixesWithFixHandler(ctx context.Context, req fixPlanRequest) (fixPlan, 
 		ReportFile:      tmpName,
 		DryRun:          true,
 		NoConfirm:       true,
-		BasePath:        root,
+		BasePath:        effectiveRoot,
 		IncludeControls: req.controlIDs,
 	}
 	handler, err := fixhandler.NewFixHandlerWithRoot(fixInfo, osRoot)
@@ -84,7 +114,7 @@ func planFixesWithFixHandler(ctx context.Context, req fixPlanRequest) (fixPlan, 
 		return fixPlan{}, fmt.Errorf("init fix handler: %w", err)
 	}
 
-	targetKey := canonicalKey(req.filePath)
+	targetKey := canonicalKey(targetPath)
 	var matched []fixhandler.ResourceFixInfo
 	for _, rfi := range handler.PrepareResourcesToFix(ctx) {
 		if canonicalKey(rfi.FilePath) == targetKey {
@@ -469,6 +499,41 @@ func scopeReportBaseToRoot(reportBytes []byte, root, filePath string) []byte {
 
 	if !changed {
 		return reportBytes
+	}
+	marshaled, err := json.Marshal(&report)
+	if err != nil {
+		return reportBytes
+	}
+	return marshaled
+}
+
+// rebaseReportRoot rewrites a scoped report's base and resource source paths to
+// point at a temporary staging root for an unsaved buffer that does not yet
+// exist on disk.
+func rebaseReportRoot(reportBytes []byte, toRoot, toFile string) []byte {
+	var report reporthandlingv2.PostureReport
+	if err := json.Unmarshal(reportBytes, &report); err != nil {
+		return reportBytes
+	}
+	ctxMeta := &report.Metadata.ContextMetadata
+	if ctxMeta.DirectoryContextMetadata != nil && ctxMeta.DirectoryContextMetadata.BasePath != "" {
+		ctxMeta.DirectoryContextMetadata.BasePath = toRoot
+	}
+	if ctxMeta.RepoContextMetadata != nil && ctxMeta.RepoContextMetadata.LocalRootPath != "" {
+		ctxMeta.RepoContextMetadata.LocalRootPath = toRoot
+	}
+	if ctxMeta.FileContextMetadata != nil && ctxMeta.FileContextMetadata.FilePath != "" {
+		ctxMeta.FileContextMetadata.FilePath = toFile
+	}
+	for i := range report.Resources {
+		if report.Resources[i].Source != nil && report.Resources[i].Source.Path != "" {
+			report.Resources[i].Source.Path = toRoot
+		}
+	}
+	for i := range report.Results {
+		if report.Results[i].RawResource != nil && report.Results[i].RawResource.Source != nil && report.Results[i].RawResource.Source.Path != "" {
+			report.Results[i].RawResource.Source.Path = toRoot
+		}
 	}
 	marshaled, err := json.Marshal(&report)
 	if err != nil {
