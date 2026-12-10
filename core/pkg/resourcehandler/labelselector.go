@@ -12,27 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
-// labelSelectorContextKinds lists, by API group and Kind, the objects a
-// control joins on to decide a verdict about a workload, and which rarely
-// carry the workload's own labels: the RBAC objects behind its permissions
-// (C-0272) and the network policies that select its pods (C-0260).
-// --label-selector narrows which workloads are scanned and reported, but
-// sending it to these LISTs dropped the context and flipped verdicts: a
-// cluster-admin workload passed C-0272 and a workload covered by a
-// NetworkPolicy failed C-0260. The group is part of the key, so a custom
-// resource that reuses one of these names is still filtered.
-var labelSelectorContextKinds = map[groupName]struct{}{
-	{"", "serviceaccount"}:                              {},
-	{"rbac.authorization.k8s.io", "role"}:               {},
-	{"rbac.authorization.k8s.io", "clusterrole"}:        {},
-	{"rbac.authorization.k8s.io", "rolebinding"}:        {},
-	{"rbac.authorization.k8s.io", "clusterrolebinding"}: {},
-	{"networking.k8s.io", "networkpolicy"}:              {},
-	{"cilium.io", "ciliumnetworkpolicy"}:                {},
-	{"cilium.io", "ciliumclusterwidenetworkpolicy"}:     {},
-}
-
-// labelSelectorContextResources names the same objects by API group and
+// labelSelectorContextResources names the RBAC and policy objects by API group and
 // resource, for a query whose Kind the resolver could not name.
 var labelSelectorContextResources = map[groupName]struct{}{
 	{"", "serviceaccounts"}:                              {},
@@ -51,8 +31,10 @@ type groupName struct{ group, name string }
 // isLabelSelectorContextKind reports whether objects of kind in group are kept
 // as evaluation context when --label-selector does not match them.
 func isLabelSelectorContextKind(group, kind string) bool {
-	_, ok := labelSelectorContextKinds[groupName{group, strings.ToLower(kind)}]
-	return ok
+	kind = strings.ToLower(kind)
+	rbacGroup, rbac := rbacContextGroups[kind]
+	_, policy := networkPolicyContextKinds[groupName{group, kind}]
+	return (rbac && rbacGroup == group) || policy
 }
 
 // labelSelectorForQuery returns the label selector to send with the LIST for
@@ -76,13 +58,10 @@ func labelSelectorForQuery(qr QueryableResource, labelSelector string) string {
 	return labelSelector
 }
 
-// applyLabelSelectorContext adds to context the IDs of collected objects of a
-// context kind (see labelSelectorContextKinds) whose labels labelSelector does
-// not match. Controls still read them, but like kind-filter context they are
-// dropped from the results, the catalog and the namespace counts, so the
-// selector still decides what is reported. Objects the selector matches are
-// scan targets as before. The updated context is returned; it is unchanged
-// when labelSelector is empty.
+// applyLabelSelectorContext adds the IDs of context objects whose labels do
+// not match labelSelector. Controls still read them during evaluation. The
+// shared context set excludes them from results, the catalog and namespace
+// counts. An empty selector leaves the context unchanged.
 func applyLabelSelectorContext(allResources map[string]workloadinterface.IMetadata, labelSelector string, context map[string]struct{}) (map[string]struct{}, error) {
 	if labelSelector == "" {
 		return context, nil
