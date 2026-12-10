@@ -40,7 +40,7 @@ func (idx *Index) directEscalationEdges(subject Subject, rules []ScopedRule, rew
 	var edges []EscalationEdge
 	edges = append(edges, idx.impersonateEdges(rules)...)
 	edges = append(edges, idx.rewriteEdges(subject, rules, rewrites)...)
-	edges = append(edges, idx.bindVerbEdges(rules)...)
+	edges = append(edges, idx.bindVerbEdges(subject, rules)...)
 	edges = append(edges, idx.assignServiceAccountEdges(rules)...)
 	edges = append(edges, idx.mintServiceAccountTokenEdges(rules)...)
 
@@ -319,38 +319,29 @@ func (idx *Index) escalateVerbEdges(rules []ScopedRule) []EscalationEdge {
 
 			if resource == "clusterroles" {
 				matched := idx.matchingClusterRoles(targetNames, true)
-				if len(matched) == 0 {
-					// targetNames is non-empty (the grants do overlap on a
-					// name) but resolves to no object this Index actually
-					// collected -- that could mean the name is stale, or it
-					// could mean a partial/paginated collection missed it.
-					// Fail toward reporting risk, not silence: the prior
-					// (pre-name-correlation) version of this code reported a
-					// scope-level Unbounded here, and dropping that
-					// silently would be a regression in exactly the
-					// direction this package exists to avoid.
-					//
-					// One edge per name, each still naming its object: the
-					// finding is about scope-level risk, but the grant itself
-					// reaches no further than these names, and a Target left
-					// unnamed would say it covers every ClusterRole.
-					for _, name := range targetNames {
-						edges = append(edges, EscalationEdge{
-							Primitive: PrimitiveEscalateVerb,
-							Detail:    fmt.Sprintf("holds escalate + update/patch on ClusterRole %q, not found in the collected snapshot -- may be a partial collection, not a confirmed absence", name),
-							Unbounded: true,
-							Scope:     "",
-							Target:    &RoleTarget{Kind: "ClusterRole", Name: name},
-						})
-					}
-				}
+				found := make(map[string]bool, len(matched))
 				for _, cr := range matched {
+					found[cr.Name] = true
 					edges = append(edges, EscalationEdge{
 						Primitive: PrimitiveEscalateVerb,
 						Detail:    fmt.Sprintf("holds escalate + update/patch on ClusterRole %q: can rewrite its rules", cr.Name),
 						Unbounded: true,
 						Scope:     "",
 						Target:    &RoleTarget{Kind: "ClusterRole", Name: cr.Name},
+					})
+				}
+				// Report a partial-collection warning for each overlapping name
+				// absent from the collected snapshot, even when siblings matched.
+				for _, name := range targetNames {
+					if found[name] {
+						continue
+					}
+					edges = append(edges, EscalationEdge{
+						Primitive: PrimitiveEscalateVerb,
+						Detail:    fmt.Sprintf("holds escalate + update/patch on ClusterRole %q, not found in the collected snapshot -- may be a partial collection, not a confirmed absence", name),
+						Unbounded: true,
+						Scope:     "",
+						Target:    &RoleTarget{Kind: "ClusterRole", Name: name},
 					})
 				}
 				continue
@@ -362,30 +353,33 @@ func (idx *Index) escalateVerbEdges(rules []ScopedRule) []EscalationEdge {
 			} else {
 				roles = idx.matchingRoles(scope, targetNames, true)
 			}
-			if len(roles) == 0 {
-				// Preserve the partial-collection warning, one edge per name
-				// for the same reason as the clusterroles case above. A
-				// cluster-wide grant on Roles still targets namespaced
-				// objects: without a matching Role, its namespace is unknown,
-				// not cluster-wide.
-				for _, name := range targetNames {
-					edges = append(edges, EscalationEdge{
-						Primitive:    PrimitiveEscalateVerb,
-						Detail:       fmt.Sprintf("holds escalate + update/patch on Role %q in namespace scope %q, not found in the collected snapshot -- may be a partial collection, not a confirmed absence", name, scope),
-						Unbounded:    true,
-						Scope:        scope,
-						ScopeUnknown: scope == "",
-						Target:       &RoleTarget{Kind: "Role", Namespace: scope, Name: name},
-					})
-				}
-			}
+			found := make(map[string]bool, len(roles))
 			for _, r := range roles {
+				found[r.Name] = true
 				edges = append(edges, EscalationEdge{
 					Primitive: PrimitiveEscalateVerb,
 					Detail:    fmt.Sprintf("holds escalate + update/patch on Role %q in namespace %q: can rewrite its rules", r.Name, r.Namespace),
 					Unbounded: true,
 					Scope:     r.Namespace,
 					Target:    &RoleTarget{Kind: "Role", Namespace: r.Namespace, Name: r.Name},
+				})
+			}
+			// Preserve the partial-collection warning for every named target
+			// absent from the collected snapshot in this scope, even when sibling
+			// targetNames matched. A cluster-wide grant on Roles still targets
+			// namespaced objects: without a matching Role, its namespace is
+			// unknown, not cluster-wide.
+			for _, name := range targetNames {
+				if found[name] {
+					continue
+				}
+				edges = append(edges, EscalationEdge{
+					Primitive:    PrimitiveEscalateVerb,
+					Detail:       fmt.Sprintf("holds escalate + update/patch on Role %q in namespace scope %q, not found in the collected snapshot -- may be a partial collection, not a confirmed absence", name, scope),
+					Unbounded:    true,
+					Scope:        scope,
+					ScopeUnknown: scope == "",
+					Target:       &RoleTarget{Kind: "Role", Namespace: scope, Name: name},
 				})
 			}
 		}
@@ -405,8 +399,9 @@ func (idx *Index) escalateVerbEdges(rules []ScopedRule) []EscalationEdge {
 // the more powerful case, not an edge case to exclude. A namespace-scoped
 // bind grant, on the other hand, reaches no further than RoleBindings in
 // that namespace.
-func (idx *Index) bindVerbEdges(rules []ScopedRule) []EscalationEdge {
+func (idx *Index) bindVerbEdges(subject Subject, rules []ScopedRule) []EscalationEdge {
 	var edges []EscalationEdge
+	namespaces := idx.bindingNamespaces(subject, rules)
 
 	for _, sr := range rules {
 		if !ruleGrants(sr.Rule, "rbac.authorization.k8s.io", "clusterroles", "bind") {
@@ -434,7 +429,7 @@ func (idx *Index) bindVerbEdges(rules []ScopedRule) []EscalationEdge {
 				})
 			}
 		}
-		for _, ns := range idx.knownNamespaces() {
+		for _, ns := range namespaces {
 			if sr.Namespace != "" && sr.Namespace != ns {
 				continue
 			}
@@ -767,6 +762,24 @@ func (idx *Index) knownNamespaces() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// bindingNamespaces returns every namespace a subject or rule-set can place a
+// RoleBinding into: collected index namespaces plus subject's own namespace
+// and any explicit rule scope, in sorted order.
+func (idx *Index) bindingNamespaces(subject Subject, rules []ScopedRule) []string {
+	namespaces := idx.knownNamespaces()
+	add := func(ns string) {
+		if ns != "" && !slices.Contains(namespaces, ns) {
+			namespaces = append(namespaces, ns)
+		}
+	}
+	add(subject.Namespace)
+	for _, sr := range rules {
+		add(sr.Namespace)
+	}
+	sort.Strings(namespaces)
+	return namespaces
 }
 
 // matchingClusterRoles returns the collected ClusterRoles a grant covers, in
