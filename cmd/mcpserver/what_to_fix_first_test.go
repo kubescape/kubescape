@@ -1,0 +1,419 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"testing"
+
+	"github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
+	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
+	storagev1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+)
+
+type wtffItem struct {
+	Rank     int `json:"rank"`
+	Score    int `json:"score"`
+	Workload struct {
+		Namespace string `json:"namespace"`
+		Kind      string `json:"kind"`
+		Name      string `json:"name"`
+	} `json:"workload"`
+	Exposure    prioritize.Signal `json:"exposure"`
+	BlastRadius prioritize.Signal `json:"blast_radius"`
+	Findings    prioritize.Counts `json:"findings"`
+	TopFindings []struct {
+		ID           string `json:"id"`
+		Package      string `json:"package"`
+		Loaded       string `json:"loaded"`
+		LoadedReason string `json:"loaded_reason"`
+		Fixable      bool   `json:"fixable"`
+		FixedIn      string `json:"fixed_in"`
+		Score        int    `json:"score"`
+	} `json:"top_findings"`
+}
+
+type wtffOutput struct {
+	Total      int            `json:"total"`
+	Returned   int            `json:"returned"`
+	Truncated  bool           `json:"truncated"`
+	NarrowWith map[string]any `json:"narrow_with"`
+	Items      []wtffItem     `json:"items"`
+	Warnings   []string       `json:"warnings"`
+}
+
+// wtffMatch is one grype match on package pkg, with a fix when fixedIn is set.
+func wtffMatch(id, severity, pkg, fixedIn string) storagev1.Match {
+	m := storagev1.Match{
+		Vulnerability: storagev1.Vulnerability{VulnerabilityMetadata: storagev1.VulnerabilityMetadata{ID: id, Severity: severity}},
+		Artifact:      storagev1.GrypePackage{Name: pkg, Version: "1.0"},
+	}
+	if fixedIn != "" {
+		m.Vulnerability.Fix = storagev1.Fix{State: "fixed", Versions: []string{fixedIn}}
+	}
+	return m
+}
+
+// workloadReport is the per-container report kubevuln writes for a
+// workload; filtered marks a relevancy (loaded-only) report.
+func workloadReport(ns, name, imageID string, filtered bool, completion string, matches ...storagev1.Match) *storagev1.VulnerabilityManifest {
+	m := vulnerabilityManifest("kubescape", "deployment-"+name+"-app", "wlid://cluster-test/namespace-"+ns+"/deployment-"+name, matches...)
+	m.Annotations[manifestImageIDAnnotation] = imageID
+	m.Annotations[manifestContainerAnnotation] = "app"
+	if completion != "" {
+		m.Annotations[manifestCompletionAnnot] = completion
+	}
+	m.Labels = map[string]string{manifestContextLabel: "non-filtered"}
+	if filtered {
+		m.Labels[manifestContextLabel] = manifestContextFiltered
+	}
+	return m
+}
+
+// imageReport is the full per-image report: every vulnerability, no WLID.
+func imageReport(imageID string, matches ...storagev1.Match) *storagev1.VulnerabilityManifest {
+	m := vulnerabilityManifest("kubescape", "image-"+imageID, "", matches...)
+	m.Annotations[manifestImageIDAnnotation] = imageID
+	m.Labels = map[string]string{manifestContextLabel: "non-filtered"}
+	return m
+}
+
+func callWhatToFixFirst(t *testing.T, reports []*storagev1.VulnerabilityManifest, objects []runtime.Object, args map[string]any, setup ...func(*dynamicfake.FakeDynamicClient)) wtffOutput {
+	t.Helper()
+	result := callWhatToFixFirstRaw(t, reports, objects, args, setup...)
+	require.False(t, result.IsError, toolResultText(t, result))
+	var out wtffOutput
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &out))
+	return out
+}
+
+func callWhatToFixFirstRaw(t *testing.T, reports []*storagev1.VulnerabilityManifest, objects []runtime.Object, args map[string]any, setup ...func(*dynamicfake.FakeDynamicClient)) *mcp.CallToolResult {
+	t.Helper()
+	ksServer := newHTTPVulnerabilityExposureServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/vulnerabilitymanifests" {
+			http.Error(w, "expected a cluster-wide list", http.StatusBadRequest)
+			return
+		}
+		page := &storagev1.VulnerabilityManifestList{}
+		for _, m := range reports {
+			page.Items = append(page.Items, *m)
+		}
+		writeExposureManifestPage(w, page)
+	}, objects...)
+	for _, f := range setup {
+		f(ksServer.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient))
+	}
+	createWhatToFixFirstTool(ksServer)
+	return registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "what_to_fix_first", args))
+}
+
+// The loaded signal pairs a workload's filtered report with its image's full
+// report: in the filtered report = yes; only in the full report = no once
+// profiling is complete, unknown while it is still running.
+func TestWhatToFixFirstLoadedComesFromPairingReports(t *testing.T) {
+	full := imageReport("sha-web",
+		wtffMatch("CVE-loaded", "Critical", "openssl", "3.0.1"),
+		wtffMatch("CVE-not-loaded", "Critical", "curl", ""))
+	for _, tc := range []struct {
+		completion string
+		notLoaded  string
+	}{
+		{"complete", "no"},
+		{"partial", "unknown"},
+		{"", "unknown"},
+	} {
+		t.Run("completion="+tc.completion, func(t *testing.T) {
+			filtered := workloadReport("prod", "web", "sha-web", true, tc.completion, wtffMatch("CVE-loaded", "Critical", "openssl", "3.0.1"))
+			out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{filtered, full},
+				[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{"top_findings": 5})
+			require.Len(t, out.Items, 1)
+			item := out.Items[0]
+			require.Equal(t, "web", item.Workload.Name)
+			require.Equal(t, prioritize.Counts{Total: 2, CriticalHigh: 2, Loaded: 1, LoadedFixable: 1}, item.Findings)
+			loaded := map[string]string{}
+			reasons := map[string]string{}
+			for _, f := range item.TopFindings {
+				loaded[f.ID] = f.Loaded
+				reasons[f.ID] = f.LoadedReason
+			}
+			require.Equal(t, map[string]string{"CVE-loaded": "yes", "CVE-not-loaded": tc.notLoaded}, loaded)
+			require.Empty(t, reasons["CVE-loaded"], "a known value needs no reason")
+			if tc.notLoaded == "unknown" {
+				require.Equal(t, loadedReasonProfiling, reasons["CVE-not-loaded"])
+			} else {
+				require.Empty(t, reasons["CVE-not-loaded"])
+			}
+			require.Equal(t, "CVE-loaded", item.TopFindings[0].ID, "a loaded, fixable finding ranks first")
+			require.Equal(t, "3.0.1", item.TopFindings[0].FixedIn)
+		})
+	}
+}
+
+// Without the full image report only the loaded part is known: it is ranked,
+// and the answer says what is missing.
+func TestWhatToFixFirstWarnsWhenTheFullReportIsMissing(t *testing.T) {
+	filtered := workloadReport("prod", "web", "sha-web", true, "complete", wtffMatch("CVE-loaded", "High", "openssl", ""))
+	out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{filtered},
+		[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{})
+	require.Len(t, out.Items, 1)
+	require.Equal(t, 1, out.Items[0].Findings.Loaded)
+	require.Len(t, out.Warnings, 1)
+	require.Contains(t, out.Warnings[0], "full image report is missing for 1 container(s)")
+	require.Contains(t, out.Warnings[0], "prod/web/app")
+}
+
+// A workload report without relevancy (not filtered) says nothing about
+// what is loaded.
+func TestWhatToFixFirstUnfilteredReportGivesUnknownLoaded(t *testing.T) {
+	report := workloadReport("prod", "web", "sha-web", false, "complete", wtffMatch("CVE-1", "Critical", "openssl", ""))
+	out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{report},
+		[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{})
+	require.Len(t, out.Items, 1)
+	require.Equal(t, "unknown", out.Items[0].TopFindings[0].Loaded)
+	require.Equal(t, loadedReasonRelevancyOff, out.Items[0].TopFindings[0].LoadedReason)
+	require.Empty(t, out.Warnings)
+}
+
+// An externally reachable workload outranks an isolated one with the same
+// vulnerability, and the answer names the path.
+func TestWhatToFixFirstExposureChangesTheOrder(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "internal", "sha-1", false, "", wtffMatch("CVE-1", "Critical", "openssl", "")),
+		workloadReport("prod", "public", "sha-1", false, "", wtffMatch("CVE-1", "Critical", "openssl", "")),
+	}
+	objects := []runtime.Object{
+		unstructuredDeployment("prod", "internal", map[string]any{"app": "internal"}),
+		unstructuredDeployment("prod", "public", map[string]any{"app": "public"}),
+		unstructuredServiceWithSelector("prod", "public-lb", "LoadBalancer", map[string]any{"app": "public"}),
+	}
+	out := callWhatToFixFirst(t, reports, objects, map[string]any{})
+	require.Len(t, out.Items, 2)
+	require.Equal(t, "public", out.Items[0].Workload.Name)
+	require.Equal(t, "external", out.Items[0].Exposure.Value)
+	require.Equal(t, []string{"LoadBalancer prod/public-lb"}, out.Items[0].Exposure.Via)
+	require.Equal(t, "internal", out.Items[1].Workload.Name)
+	require.NotEqual(t, "external", out.Items[1].Exposure.Value)
+	require.Greater(t, out.Items[0].Score, out.Items[1].Score)
+}
+
+// namespace and min_severity narrow the answer; limit cuts it and says how
+// to narrow it instead.
+func TestWhatToFixFirstScopeAndLimit(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "a", "sha-a", false, "", wtffMatch("CVE-a", "Critical", "p", "")),
+		workloadReport("prod", "b", "sha-b", false, "", wtffMatch("CVE-b", "High", "p", "")),
+		workloadReport("dev", "c", "sha-c", false, "", wtffMatch("CVE-c", "Medium", "p", "")),
+	}
+	objects := []runtime.Object{
+		unstructuredDeployment("prod", "a", map[string]any{"app": "a"}),
+		unstructuredDeployment("prod", "b", map[string]any{"app": "b"}),
+		unstructuredDeployment("dev", "c", map[string]any{"app": "c"}),
+	}
+
+	out := callWhatToFixFirst(t, reports, objects, map[string]any{"min_severity": "Medium", "limit": 1})
+	require.Equal(t, 3, out.Total)
+	require.Equal(t, 1, out.Returned)
+	require.True(t, out.Truncated)
+	require.Equal(t, "a", out.Items[0].Workload.Name)
+	require.Equal(t, map[string]any{"namespace": map[string]any{"prod": float64(2), "dev": float64(1)}}, out.NarrowWith)
+
+	out = callWhatToFixFirst(t, reports, objects, map[string]any{})
+	require.Equal(t, 2, out.Total, "default min_severity is High")
+
+	out = callWhatToFixFirst(t, reports, objects, map[string]any{"namespace": "dev", "min_severity": "Low"})
+	require.Equal(t, 1, out.Total)
+	require.False(t, out.Truncated)
+	require.Nil(t, out.NarrowWith)
+	require.Equal(t, "c", out.Items[0].Workload.Name)
+
+	out = callWhatToFixFirst(t, reports, objects, map[string]any{"namespace": "nowhere"})
+	require.Equal(t, 0, out.Total)
+	require.Empty(t, out.Items)
+
+	out = callWhatToFixFirst(t, reports, objects, map[string]any{"min_severity": "Medium", "top_findings": 0})
+	require.Len(t, out.Items, 3)
+	for _, it := range out.Items {
+		require.Empty(t, it.TopFindings)
+		require.Equal(t, 1, it.Findings.Total, "counts cover every finding even when none are listed")
+	}
+}
+
+func TestWhatToFixFirstRejectsArgumentsOutOfRange(t *testing.T) {
+	for _, args := range []map[string]any{
+		{"limit": 0},
+		{"limit": whatToFixFirstMaxLimit + 1},
+		{"limit": 2.5},
+		{"top_findings": -1},
+		{"top_findings": whatToFixFirstMaxTopFindings + 1},
+		{"min_severity": "urgent"},
+		{"namespace": 3},
+	} {
+		result := callWhatToFixFirstRaw(t, nil, nil, args)
+		require.True(t, result.IsError, args)
+		require.Equal(t, ErrCodeInvalidArgument, toolErrorOf(t, result).Code, args)
+	}
+	for _, args := range []map[string]any{
+		{"limit": 1}, {"limit": whatToFixFirstMaxLimit}, {"top_findings": 0}, {"top_findings": whatToFixFirstMaxTopFindings}, {"min_severity": "negligible"},
+	} {
+		result := callWhatToFixFirstRaw(t, nil, nil, args)
+		require.False(t, result.IsError, args)
+	}
+}
+
+func TestWhatToFixFirstEmptyInventory(t *testing.T) {
+	out := callWhatToFixFirst(t, nil, nil, map[string]any{})
+	require.Equal(t, 0, out.Total)
+	require.False(t, out.Truncated)
+	require.Empty(t, out.Items)
+	require.Empty(t, out.Warnings)
+}
+
+// When a source of external exposure cannot be read, a workload with no path
+// found is "unknown", never "isolated" or "open"; a path that was found still
+// counts.
+func TestWhatToFixFirstUnreadableExposureSourceGivesUnknown(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "internal", "sha-1", false, "", wtffMatch("CVE-1", "Critical", "openssl", "")),
+		workloadReport("prod", "public", "sha-1", false, "", wtffMatch("CVE-1", "Critical", "openssl", "")),
+	}
+	objects := []runtime.Object{
+		unstructuredDeployment("prod", "internal", map[string]any{"app": "internal"}),
+		unstructuredDeployment("prod", "public", map[string]any{"app": "public"}),
+		unstructuredServiceWithSelector("prod", "public-lb", "LoadBalancer", map[string]any{"app": "public"}),
+	}
+	t.Run("services", func(t *testing.T) {
+		out := callWhatToFixFirst(t, reports, objects, map[string]any{}, func(d *dynamicfake.FakeDynamicClient) {
+			d.PrependReactor("list", serviceGVR.Resource, forbidden(serviceGVR))
+		})
+		require.Len(t, out.Items, 2)
+		for _, it := range out.Items {
+			require.Equal(t, "unknown", it.Exposure.Value, it.Workload.Name)
+		}
+		require.Contains(t, out.Warnings[0], "external exposure could not be determined")
+	})
+	t.Run("ingresses", func(t *testing.T) {
+		out := callWhatToFixFirst(t, reports, objects, map[string]any{}, func(d *dynamicfake.FakeDynamicClient) {
+			d.PrependReactor("list", ingressGVR.Resource, forbidden(ingressGVR))
+		})
+		require.Len(t, out.Items, 2)
+		require.Equal(t, "public", out.Items[0].Workload.Name)
+		require.Equal(t, "external", out.Items[0].Exposure.Value)
+		require.Equal(t, "unknown", out.Items[1].Exposure.Value)
+	})
+}
+
+// The same CVE in two versions of a package: only the version in the
+// filtered report is loaded.
+func TestWhatToFixFirstLoadedMatchesThePackageVersion(t *testing.T) {
+	old := wtffMatch("CVE-go", "Critical", "stdlib", "")
+	old.Artifact.Version = "go1.20"
+	cur := wtffMatch("CVE-go", "Critical", "stdlib", "")
+	cur.Artifact.Version = "go1.22"
+	full := imageReport("sha-web", old, cur)
+	filtered := workloadReport("prod", "web", "sha-web", true, "complete", cur)
+	out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{filtered, full},
+		[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{})
+	require.Len(t, out.Items, 1)
+	require.Equal(t, 2, out.Items[0].Findings.Total)
+	require.Equal(t, 1, out.Items[0].Findings.Loaded)
+}
+
+// A Gateway API route in another namespace points at the workload's Service,
+// and ReferenceGrants cannot be listed, so whether the route really exposes
+// it is unknown. The workload is then "unknown" with that reason, never
+// "open" or "isolated"; a path that is confirmed still makes it "external".
+func TestWhatToFixFirstUncheckedReferenceGrantGivesUnknown(t *testing.T) {
+	report := workloadReport("prod", "web", "sha-web", false, "", wtffMatch("CVE-1", "Critical", "openssl", ""))
+	forbidGrants := func(d *dynamicfake.FakeDynamicClient) {
+		_, err := d.Resource(gatewayGVR).Namespace("edge").Create(context.Background(), grantTestGateway(), metav1.CreateOptions{})
+		require.NoError(t, err)
+		d.PrependReactor("list", "referencegrants", forbidden(referenceGrantGVR))
+	}
+	base := []runtime.Object{
+		unstructuredDeployment("prod", "web", map[string]any{"app": "web"}),
+		unstructuredServiceWithSelector("prod", "web-svc", "ClusterIP", map[string]any{"app": "web"}),
+		crossNamespaceRoute(),
+	}
+
+	t.Run("no confirmed path", func(t *testing.T) {
+		out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{report}, base, map[string]any{}, forbidGrants)
+		require.Len(t, out.Items, 1)
+		require.Equal(t, "unknown", out.Items[0].Exposure.Value)
+		require.Contains(t, out.Items[0].Exposure.Reason, "ReferenceGrant")
+	})
+	t.Run("a confirmed path as well", func(t *testing.T) {
+		objects := append(append([]runtime.Object{}, base...), unstructuredServiceWithSelector("prod", "web-np", "NodePort", map[string]any{"app": "web"}))
+		out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{report}, objects, map[string]any{}, forbidGrants)
+		require.Len(t, out.Items, 1)
+		require.Equal(t, "external", out.Items[0].Exposure.Value)
+		require.Equal(t, []string{"NodePort prod/web-np"}, out.Items[0].Exposure.Via)
+	})
+}
+
+func statefulSetReport(ns, name string, matches ...storagev1.Match) *storagev1.VulnerabilityManifest {
+	m := workloadReport(ns, name, "sha-"+name, false, "", matches...)
+	m.Name = "statefulset-" + name + "-app"
+	m.Annotations[helpers.WlidMetadataKey] = "wlid://cluster-test/namespace-" + ns + "/statefulset-" + name
+	return m
+}
+
+// A StatefulSet with no live Pods may or may not get the generated
+// apps.kubernetes.io/pod-index label. The exposure tool reports the union of
+// what both cases reach; ranking must only score what both cases agree on.
+func TestWhatToFixFirstStatefulSetPodIndexFallback(t *testing.T) {
+	report := statefulSetReport("prod", "kafka", wtffMatch("CVE-1", "Critical", "openssl", ""))
+	sts := unstructuredStatefulSet("prod", "kafka", 1, map[string]any{"app": "kafka"})
+	indexService := unstructuredServiceWithSelector("prod", "kafka-0-lb", "LoadBalancer", map[string]any{"app": "kafka", appsv1.PodIndexLabel: "0"})
+	exposure := func(t *testing.T, objects ...runtime.Object) wtffItem {
+		t.Helper()
+		out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{report}, append([]runtime.Object{sts}, objects...), map[string]any{})
+		require.Len(t, out.Items, 1)
+		return out.Items[0]
+	}
+
+	t.Run("a path only the generated label reaches is unknown", func(t *testing.T) {
+		item := exposure(t, indexService)
+		require.Equal(t, "unknown", item.Exposure.Value)
+		require.Empty(t, item.Exposure.Via)
+		require.Contains(t, item.Exposure.Reason, "Pod index label")
+	})
+	t.Run("a path both cases reach stays external", func(t *testing.T) {
+		item := exposure(t, indexService, unstructuredServiceWithSelector("prod", "kafka-np", "NodePort", map[string]any{"app": "kafka"}))
+		require.Equal(t, "external", item.Exposure.Value)
+		require.Equal(t, []string{"NodePort prod/kafka-np"}, item.Exposure.Via)
+	})
+	t.Run("a path only the template's own index label reaches is unknown", func(t *testing.T) {
+		templated := unstructuredStatefulSet("prod", "kafka", 1, map[string]any{"app": "kafka", appsv1.PodIndexLabel: "7"})
+		out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{report}, []runtime.Object{templated,
+			unstructuredServiceWithSelector("prod", "kafka-7-lb", "LoadBalancer", map[string]any{"app": "kafka", appsv1.PodIndexLabel: "7"})}, map[string]any{})
+		require.Len(t, out.Items, 1)
+		require.Equal(t, "unknown", out.Items[0].Exposure.Value)
+		require.Contains(t, out.Items[0].Exposure.Reason, "Pod template")
+	})
+	t.Run("a pod-name path is the same in both cases", func(t *testing.T) {
+		item := exposure(t, unstructuredServiceWithSelector("prod", "kafka-0-ext", "LoadBalancer", map[string]any{"app": "kafka", appsv1.StatefulSetPodNameLabel: "kafka-0"}))
+		require.Equal(t, "external", item.Exposure.Value)
+	})
+
+	denyIngress := func(selector map[string]any) runtime.Object {
+		return unstructuredNetworkPolicy("prod", "deny", map[string]any{
+			"podSelector": map[string]any{"matchLabels": selector},
+			"policyTypes": []any{"Ingress"},
+		})
+	}
+	t.Run("ingress that depends on the generated label is unknown", func(t *testing.T) {
+		item := exposure(t, denyIngress(map[string]any{"app": "kafka", appsv1.PodIndexLabel: "0"}))
+		require.Equal(t, "unknown", item.Exposure.Value)
+		require.Contains(t, item.Exposure.Reason, "Pod index label")
+	})
+	t.Run("ingress both cases agree on is kept", func(t *testing.T) {
+		item := exposure(t, denyIngress(map[string]any{"app": "kafka"}))
+		require.Equal(t, "isolated", item.Exposure.Value)
+	})
+}
