@@ -191,6 +191,32 @@ func TestBuildNodePlatformIndex(t *testing.T) {
 	}, buildNodePlatformIndex(resources))
 }
 
+func TestBuildNodePlatformIndexIgnoresNonCoreNode(t *testing.T) {
+	coreNode := platformTestNode("worker", map[string]string{
+		stableOSLabel: "linux", stableArchLabel: "arm64",
+	}, "", "")
+	nonCoreNode := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "example.io/v1",
+		"kind":       "Node",
+		"metadata": map[string]any{
+			"name": "worker",
+			"labels": map[string]any{
+				stableOSLabel: "linux", stableArchLabel: "amd64",
+			},
+		},
+	})
+
+	assert.Empty(t, buildNodePlatformIndex(map[string]workloadinterface.IMetadata{
+		nonCoreNode.GetID(): nonCoreNode,
+	}))
+	assert.Equal(t, map[string]string{"worker": "linux/arm64"}, buildNodePlatformIndex(
+		map[string]workloadinterface.IMetadata{
+			coreNode.GetID():    coreNode,
+			nonCoreNode.GetID(): nonCoreNode,
+		},
+	))
+}
+
 func TestUniqueNodePlatforms(t *testing.T) {
 	assert.Equal(t,
 		[]string{"linux/amd64", "linux/arm64", "windows/amd64"},

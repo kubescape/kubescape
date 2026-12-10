@@ -50,7 +50,7 @@ func buildNodePlatformIndexFromCatalog(catalog cautils.ResourceCatalog) map[stri
 		return index
 	}
 	catalog.ForEach(func(_ string, resource workloadinterface.IMetadata) bool {
-		if resource == nil || !strings.EqualFold(resource.GetKind(), "Node") {
+		if resource == nil || resource.GetApiVersion() != "v1" || !strings.EqualFold(resource.GetKind(), "Node") {
 			return true
 		}
 		if platform := platformFromNode(resource); platform != "" {
