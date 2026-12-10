@@ -117,6 +117,11 @@ const (
 	// score, so namespaces are ranked worst-first and stay comparable to one
 	// another and to the cluster-wide score.
 	NamespaceViewType ViewTypes = "namespace"
+
+	// AttackScenarioViewType composes evidence already produced by a scan into
+	// reviewed declarative attack scenarios. It performs no extra collection
+	// and does not claim that an attack was executed.
+	AttackScenarioViewType ViewTypes = "attack-scenario"
 )
 
 type PolicyIdentifier struct {

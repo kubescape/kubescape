@@ -19,6 +19,7 @@ import (
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/notification"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
@@ -33,6 +34,21 @@ import (
 )
 
 type DummyReporter struct{}
+
+type attackScenarioReceiver struct {
+	report *attackscenario.Report
+}
+
+func (r *attackScenarioReceiver) SetAttackScenarioReport(report attackscenario.Report) {
+	copy := report
+	r.report = &copy
+}
+func (*attackScenarioReceiver) PrintNextSteps() {}
+func (*attackScenarioReceiver) ActionPrint(context.Context, *cautils.OPASessionObj, []cautils.ImageScanData) error {
+	return nil
+}
+func (*attackScenarioReceiver) SetWriter(context.Context, string) error { return nil }
+func (*attackScenarioReceiver) Score(float32)                           {}
 
 func (dr *DummyReporter) Submit(_ context.Context, _ *cautils.OPASessionObj) error {
 	return nil
@@ -750,6 +766,51 @@ func TestNewPrinter_GitLabCodeQualityFormat(t *testing.T) {
 	require.NotNil(t, p)
 	_, ok := p.(*printerv2.GitLabCodeQualityPrinter)
 	assert.True(t, ok, "NewPrinter(GitLabCodeQualityFormat) must return a *GitLabCodeQualityPrinter")
+}
+
+func TestNewPrinter_AttackScenarioView(t *testing.T) {
+	scanInfo := &cautils.ScanInfo{Format: printer.JsonFormat, View: string(cautils.AttackScenarioViewType)}
+	p := NewPrinter(context.TODO(), printer.JsonFormat, scanInfo, "")
+	require.IsType(t, &printerv2.AttackScenarioPrinter{}, p)
+}
+
+func TestPrepareAttackScenarioReportSharesOneReportAcrossRenderers(t *testing.T) {
+	ui := &attackScenarioReceiver{}
+	prettyFile := &attackScenarioReceiver{}
+	jsonFile := &attackScenarioReceiver{}
+	rh := NewResultsHandler(nil, []printer.IPrinter{prettyFile, jsonFile}, ui)
+	rh.ScanData = &cautils.OPASessionObj{}
+	scanInfo := &cautils.ScanInfo{View: string(cautils.AttackScenarioViewType)}
+
+	require.NoError(t, rh.PrepareAttackScenarioReport(scanInfo))
+	assert.Nil(t, ui.report, "pre-render evaluation must not touch a renderer")
+	assert.Nil(t, prettyFile.report, "pre-render evaluation must not touch a renderer")
+	assert.Nil(t, jsonFile.report, "pre-render evaluation must not touch a renderer")
+	require.NoError(t, rh.attachAttackScenarioReport(scanInfo))
+	require.NotNil(t, ui.report)
+	require.NotNil(t, prettyFile.report)
+	require.NotNil(t, jsonFile.report)
+	assert.Equal(t, ui.report, prettyFile.report)
+	assert.Equal(t, ui.report, jsonFile.report)
+	assert.Equal(t, attackscenario.Format, ui.report.Format)
+	assert.NotEmpty(t, ui.report.Results)
+	assert.False(t, ui.report.ExecutionVerified)
+}
+
+func TestAttackScenarioVerdictsDoNotChangeHandleResultsExitStatus(t *testing.T) {
+	ui := &attackScenarioReceiver{}
+	rh := NewResultsHandler(nil, nil, ui)
+	rh.ScanData = &cautils.OPASessionObj{}
+	rh.attackScenarioReport = &attackscenario.Report{
+		Format: attackscenario.Format,
+		Results: []attackscenario.Result{
+			{Scenario: "true-scenario", Verdict: attackscenario.True.String()},
+			{Scenario: "unknown-scenario", Verdict: attackscenario.Unknown.String()},
+		},
+		Summary: attackscenario.Summary{True: 1, Unknown: 1, Total: 2},
+	}
+
+	require.NoError(t, rh.HandleResults(t.Context(), &cautils.ScanInfo{View: string(cautils.AttackScenarioViewType)}))
 }
 
 func TestNewPrinter(t *testing.T) {

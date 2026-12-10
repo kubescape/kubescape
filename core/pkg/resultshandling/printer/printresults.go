@@ -51,21 +51,22 @@ var AllFormats = []string{PrettyFormat, JsonFormat, JunitResultFormat, Prometheu
 var ImageFormats = []string{PrettyFormat, JsonFormat, JunitResultFormat, PrometheusFormat, PdfFormat, HtmlFormat, SARIFFormat, GitLabSASTFormat, GitLabContainerScanningFormat, GitHubActionsFormat, YamlFormat, CsvFormat, MarkdownFormat, CycloneDXFormat, SPDXFormat, PolicyReportFormat}
 
 const (
-	JsonOutputExt         = ".json"
-	JunitOutputExt        = ".xml"
-	SARIFOutputExt        = ".sarif"
-	HtmlOutputExt         = ".html"
-	PdfOutputExt          = ".pdf"
-	PrometheusOutputExt   = ".txt"
-	PrettyOutputExt       = ".txt"
-	YamlOutputExt         = ".yaml"
-	CsvOutputExt          = ".csv"
-	MarkdownOutputExt     = ".md"
-	CycloneDXOutputExt    = ".cdx.json"
-	SPDXOutputExt         = ".spdx.json"
-	PolicyReportOutputExt = ".yaml"
-	ExceptionsOutputExt   = ".exceptions.json"
-	GitHubActionsOutExt   = ".txt"
+	JsonOutputExt                = ".json"
+	JunitOutputExt               = ".xml"
+	SARIFOutputExt               = ".sarif"
+	HtmlOutputExt                = ".html"
+	PdfOutputExt                 = ".pdf"
+	PrometheusOutputExt          = ".txt"
+	PrettyOutputExt              = ".txt"
+	YamlOutputExt                = ".yaml"
+	CsvOutputExt                 = ".csv"
+	MarkdownOutputExt            = ".md"
+	CycloneDXOutputExt           = ".cdx.json"
+	SPDXOutputExt                = ".spdx.json"
+	PolicyReportOutputExt        = ".yaml"
+	ExceptionsOutputExt          = ".exceptions.json"
+	GitHubActionsOutExt          = ".txt"
+	AttackScenarioOutputBaseName = "attack-scenarios"
 )
 
 // CsvImageCompanionPath returns the file that receives the image
@@ -176,6 +177,12 @@ func ResolveOutputFile(format, outputFile, defaultBaseName string) (string, bool
 func ResolveDefaultOutputFile(format, defaultBaseName string) string {
 	outputFile, _ := ResolveOutputFile(format, " ", defaultBaseName)
 	return outputFile
+}
+
+// ResolveAttackScenarioOutputFile is the single path resolver used by both
+// scan output-safety validation and the attack-scenario printer.
+func ResolveAttackScenarioOutputFile(format, outputFile string) (string, bool) {
+	return ResolveOutputFile(format, outputFile, AttackScenarioOutputBaseName)
 }
 
 // DefaultBaseNameForFormat returns the fallback base file name used when

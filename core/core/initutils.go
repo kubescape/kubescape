@@ -290,6 +290,15 @@ func setSubmitBehavior(scanInfo *cautils.ScanInfo, tenantConfig cautils.ITenantC
 
 	*/
 
+	// The attack-scenario view emits a ScenarioReport, while the backend
+	// submission path publishes a posture report. Keep this off even when cloud
+	// configuration would otherwise enable submission by default. The CLI
+	// validation separately rejects an explicit --submit request.
+	if scanInfo.View == string(cautils.AttackScenarioViewType) {
+		scanInfo.Submit.SetBool(false)
+		return
+	}
+
 	// respect an explicit opt-out - never auto-submit against the caller's wishes
 	if explicit := scanInfo.Submit.Get(); explicit != nil && !*explicit {
 		return
@@ -531,6 +540,14 @@ func GetUIPrinter(ctx context.Context, scanInfo *cautils.ScanInfo, clusterName s
 	if helpers.ToLevel(logger.L().GetLevel()) >= helpers.WarningLevel || (scanInfo.Format != "" && scanInfo.Output == "") {
 		p = &printerv2.SilentPrinter{}
 	} else {
+		if scanInfo.View == string(cautils.AttackScenarioViewType) {
+			p = printerv2.NewAttackScenarioPrinter(printer.PrettyFormat, scanInfo)
+			if err := p.SetWriter(ctx, os.Stdout.Name()); err != nil {
+				logger.L().Ctx(ctx).Warning("failed to configure terminal output", helpers.Error(err))
+				return &printerv2.SilentPrinter{}
+			}
+			return p
+		}
 		prettyPrinter := printerv2.NewPrettyPrinter(scanInfo.VerboseMode, scanInfo.FormatVersion, scanInfo.PrintAttackTree, cautils.ViewTypes(scanInfo.View), scanInfo.ScanType, scanInfo.InputPatterns, clusterName, scanInfo.ShowEvidence, scanInfo.ShowSecrets)
 		prettyPrinter.SetAnonymized(scanInfo.Hide || scanInfo.EncryptionEnabled)
 		prettyPrinter.SetKubeconfig(scanInfo.GetKubeconfigPath())

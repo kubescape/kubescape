@@ -134,6 +134,15 @@ type mdErrWriter struct {
 	err error
 }
 
+func (e *mdErrWriter) Write(p []byte) (int, error) {
+	if e.err != nil {
+		return 0, e.err
+	}
+	n, err := e.w.Write(p)
+	e.err = err
+	return n, err
+}
+
 func (e *mdErrWriter) printf(format string, args ...interface{}) {
 	if e.err != nil {
 		return

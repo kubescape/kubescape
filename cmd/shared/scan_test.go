@@ -9,6 +9,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
+	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -90,6 +91,7 @@ func TestValidateView(t *testing.T) {
 		{"valid control view", "control", false, ""},
 		{"valid security view", "security", false, ""},
 		{"valid namespace view", "namespace", false, ""},
+		{"valid attack-scenario view", "attack-scenario", false, ""},
 		{"valid mixed-case view", "Resource", false, ""},
 		{"valid uppercase view", "CONTROL", false, ""},
 		{"valid padded view", "  security  ", false, ""},
@@ -109,6 +111,198 @@ func TestValidateView(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestValidateCommonScanFlagsAttackScenarioFormats(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		format  string
+		wantErr string
+	}{
+		{name: "pretty", format: printer.PrettyFormat},
+		{name: "json", format: printer.JsonFormat},
+		{name: "pretty and json", format: printer.PrettyFormat + "," + printer.JsonFormat},
+		{name: "unsupported yaml", format: printer.YamlFormat, wantErr: "currently supports only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := &cobra.Command{Use: "scan"}
+			cmd.Flags().String("view", "", "")
+			cmd.Flags().String("format", "", "")
+			info := &cautils.ScanInfo{View: string(cautils.AttackScenarioViewType), Format: tc.format}
+			err := ValidateCommonScanFlags(cmd, info, ScanFormats)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *testing.T) {
+	changedStringFlag := func(name, value string) func(*testing.T, *cobra.Command, *cautils.ScanInfo) {
+		return func(t *testing.T, cmd *cobra.Command, _ *cautils.ScanInfo) {
+			cmd.Flags().String(name, "", "")
+			require.NoError(t, cmd.Flags().Set(name, value))
+		}
+	}
+	changedBoolFlag := func(name string) func(*testing.T, *cobra.Command, *cautils.ScanInfo) {
+		return func(t *testing.T, cmd *cobra.Command, _ *cautils.ScanInfo) {
+			cmd.Flags().Bool(name, false, "")
+			require.NoError(t, cmd.Flags().Set(name, "true"))
+		}
+	}
+	tests := []struct {
+		name    string
+		use     string
+		setup   func(*testing.T, *cobra.Command, *cautils.ScanInfo)
+		wantErr string
+	}{
+		{name: "scan images", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) { info.ScanImages = true }, wantErr: "cannot be combined with --scan-images"},
+		{name: "submit", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			value := true
+			info.Submit = cautils.NewBoolPtr(&value)
+		}, wantErr: "cannot be combined with --submit"},
+		{name: "notify", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.NotifyURLs = []string{"https://example.invalid/hook"}
+		}, wantErr: "cannot be combined with --notify"},
+		{name: "scan contract", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.ScanContract = &reporthandlingv2.ScanContractMetadata{}
+		}, wantErr: "does not yet define scan-contract"},
+		{name: "artifact directory value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.UseArtifactsFrom = "artifacts"
+		}, wantErr: "--use-artifacts-from is not supported"},
+		{name: "explicit empty artifact directory", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.UseArtifactsFrom, "use-artifacts-from", "", "")
+			require.NoError(t, cmd.Flags().Set("use-artifacts-from", ""))
+		}, wantErr: "--use-artifacts-from is not supported"},
+		{name: "fleet", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.KubeContexts = []string{"one", "two"}
+		}, wantErr: "does not yet support multi-context"},
+		{name: "dry run", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) { info.DryRun = true }, wantErr: "dry run does not collect"},
+		{name: "encrypted output", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) { info.EncryptionEnabled = true }, wantErr: "encrypted posture-report"},
+		{name: "framework subcommand", use: "framework", wantErr: "only by the root 'kubescape scan'"},
+		{name: "control subcommand", use: "control", wantErr: "only by the root 'kubescape scan'"},
+		{name: "workload subcommand", use: "workload", wantErr: "only by the root 'kubescape scan'"},
+		{name: "v1 output compatibility", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) { info.FormatVersion = "v1" }, wantErr: "self-versioned ScenarioReport"},
+		{name: "explicit format version", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.FormatVersion, "format-version", "v2", "")
+			require.NoError(t, cmd.Flags().Set("format-version", "v2"))
+		}, wantErr: "--format-version is not supported"},
+		{name: "local input", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.InputPatterns = []string{"manifest.yaml"}
+		}, wantErr: "requires a live root cluster scan"},
+		{name: "positional input", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, _ *cautils.ScanInfo) {
+			require.NoError(t, cmd.Flags().Parse([]string{"https://example.invalid/repository.git"}))
+		}, wantErr: "requires a live root cluster scan"},
+		{name: "include namespaces", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.IncludeNamespaces, "include-namespaces", "", "")
+			require.NoError(t, cmd.Flags().Set("include-namespaces", "payments"))
+		}, wantErr: "--include-namespaces changes posture collection"},
+		{name: "exclude namespaces", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.ExcludedNamespaces, "exclude-namespaces", "", "")
+			require.NoError(t, cmd.Flags().Set("exclude-namespaces", "kube-system"))
+		}, wantErr: "--exclude-namespaces changes posture collection"},
+		{name: "include controls", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.IncludeControls, "include-controls", "", "")
+			require.NoError(t, cmd.Flags().Set("include-controls", "C-0001"))
+		}, wantErr: "--include-controls changes posture collection"},
+		{name: "skip controls", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.SkipControls, "skip-controls", "", "")
+			require.NoError(t, cmd.Flags().Set("skip-controls", "C-0001"))
+		}, wantErr: "--skip-controls changes posture collection"},
+		{name: "exclude controls", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringSliceVar(&info.ExcludeControls, "exclude-controls", nil, "")
+			require.NoError(t, cmd.Flags().Set("exclude-controls", "C-0001"))
+		}, wantErr: "--exclude-controls changes posture collection"},
+		{name: "include controls value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.IncludeControls = "C-0001"
+		}, wantErr: "--include-controls changes posture collection"},
+		{name: "skip controls value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.SkipControls = "C-0001"
+		}, wantErr: "--skip-controls changes posture collection"},
+		{name: "exclude controls value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.ExcludeControls = []string{"C-0001"}
+		}, wantErr: "--exclude-controls changes posture collection"},
+		{name: "include kinds value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.IncludeKinds = "Deployment"
+		}, wantErr: "--include-kinds changes posture collection"},
+		{name: "exclude kinds value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.ExcludeKinds = "Job"
+		}, wantErr: "--exclude-kinds changes posture collection"},
+		{name: "label selector value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.LabelSelector = "app=api"
+		}, wantErr: "--label-selector changes posture collection"},
+		{name: "explicit empty include kinds", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.IncludeKinds, "include-kinds", "", "")
+			require.NoError(t, cmd.Flags().Set("include-kinds", ""))
+		}, wantErr: "--include-kinds changes posture collection"},
+		{name: "explicit empty exclude kinds", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.ExcludeKinds, "exclude-kinds", "", "")
+			require.NoError(t, cmd.Flags().Set("exclude-kinds", ""))
+		}, wantErr: "--exclude-kinds changes posture collection"},
+		{name: "explicit empty label selector", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.LabelSelector, "label-selector", "", "")
+			require.NoError(t, cmd.Flags().Set("label-selector", ""))
+		}, wantErr: "--label-selector changes posture collection"},
+		{name: "exceptions", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.UseExceptions, "exceptions", "", "")
+			require.NoError(t, cmd.Flags().Set("exceptions", "exceptions.json"))
+		}, wantErr: "--exceptions changes posture"},
+		{name: "inline exceptions", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().Var(&info.HonorInlineExceptions, "honor-inline-exceptions", "")
+			require.NoError(t, cmd.Flags().Set("honor-inline-exceptions", "true"))
+		}, wantErr: "--honor-inline-exceptions changes posture"},
+		{name: "explicitly disabled inline exceptions", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().Var(&info.HonorInlineExceptions, "honor-inline-exceptions", "")
+			require.NoError(t, cmd.Flags().Set("honor-inline-exceptions", "false"))
+		}, wantErr: "--honor-inline-exceptions changes posture"},
+		{name: "inline exceptions effective value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.HonorInlineExceptions.SetBool(true)
+		}, wantErr: "--honor-inline-exceptions changes posture"},
+		{name: "omit raw resources", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().BoolVar(&info.OmitRawResources, "omit-raw-resources", false, "")
+			require.NoError(t, cmd.Flags().Set("omit-raw-resources", "true"))
+		}, wantErr: "--omit-raw-resources changes posture"},
+		{name: "watch mode", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, _ *cautils.ScanInfo) {
+			cmd.Flags().Bool("watch", false, "")
+			require.NoError(t, cmd.Flags().Set("watch", "true"))
+		}, wantErr: "--watch is not supported"},
+		{name: "minimum severity filter", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.MinSeverity, "min-severity", "", "")
+			require.NoError(t, cmd.Flags().Set("min-severity", "high"))
+		}, wantErr: "posture-result filter or gate"},
+		{name: "maximum severity filter", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.MaxSeverity, "max-severity", "", "")
+			require.NoError(t, cmd.Flags().Set("max-severity", "high"))
+		}, wantErr: "posture-result filter or gate"},
+		{name: "severity exit gate", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.FailThresholdSeverity, "severity-threshold", "", "")
+			require.NoError(t, cmd.Flags().Set("severity-threshold", "high"))
+		}, wantErr: "posture-result filter or gate"},
+		{name: "legacy fail threshold", use: "scan", setup: changedStringFlag("fail-threshold", "80"), wantErr: "posture-result filter or gate"},
+		{name: "compliance exit gate", use: "scan", setup: changedStringFlag("compliance-threshold", "80"), wantErr: "posture-result filter or gate"},
+		{name: "coverage exit gate", use: "scan", setup: changedStringFlag("fail-coverage-below", "90"), wantErr: "posture-result filter or gate"},
+		{name: "degraded config exit gate", use: "scan", setup: changedBoolFlag("fail-on-degraded-config"), wantErr: "posture-result filter or gate"},
+		{name: "baseline", use: "scan", setup: changedStringFlag("baseline", "baseline.json"), wantErr: "posture-result filter or gate"},
+		{name: "attack tree", use: "scan", setup: changedBoolFlag("print-attack-tree"), wantErr: "separate posture attack-track view"},
+		{name: "raw evidence", use: "scan", setup: changedBoolFlag("show-evidence"), wantErr: "--show-evidence is not supported"},
+		{name: "secret evidence", use: "scan", setup: changedBoolFlag("show-secrets"), wantErr: "--show-secrets is not supported"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := &cobra.Command{Use: tc.use}
+			cmd.Flags().String("view", "", "")
+			cmd.Flags().String("format", "", "")
+			info := &cautils.ScanInfo{View: string(cautils.AttackScenarioViewType), Format: printer.PrettyFormat}
+			if tc.setup != nil {
+				tc.setup(t, cmd, info)
+			}
+			err := ValidateCommonScanFlags(cmd, info, ScanFormats)
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 }
@@ -471,19 +665,19 @@ func TestValidateCommonScanFlags_View(t *testing.T) {
 			name:        "Invalid view rejected",
 			view:        "controls",
 			viewChanged: true,
-			expectedErr: "invalid view \"controls\", supported views: resource, control, security, namespace",
+			expectedErr: "invalid view \"controls\", supported views: resource, control, security, namespace, attack-scenario",
 		},
 		{
 			name:        "Explicit empty view rejected",
 			view:        "",
 			viewChanged: true,
-			expectedErr: "view cannot be empty, supported views: resource, control, security, namespace",
+			expectedErr: "view cannot be empty, supported views: resource, control, security, namespace, attack-scenario",
 		},
 		{
 			name:        "Explicit whitespace view rejected",
 			view:        "   ",
 			viewChanged: true,
-			expectedErr: "view cannot be empty, supported views: resource, control, security, namespace",
+			expectedErr: "view cannot be empty, supported views: resource, control, security, namespace, attack-scenario",
 		},
 		{
 			name:        "View flag on image scan rejected",

@@ -663,6 +663,25 @@ func TestSetSubmitBehavior(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "Test SetSubmitBehavior attack-scenario view never auto-submits",
+			args: args{
+				scanInfo: &cautils.ScanInfo{
+					ScanType: cautils.ScanTypeCluster,
+					View:     string(cautils.AttackScenarioViewType),
+					Local:    false,
+				},
+				tenantConfig: &TenantConfigMock{
+					clusterName:    "test",
+					accountID:      "",
+					accessKey:      "",
+					cloudReportURL: "https://example.kubescape.com",
+				},
+				isScanTypeForSubmission: true,
+				isLocal:                 false,
+			},
+			want: false,
+		},
+		{
 			name: "Test SetSubmitBehavior CloudReportURL is set, Invalid AccountID",
 			args: args{
 				scanInfo: &cautils.ScanInfo{

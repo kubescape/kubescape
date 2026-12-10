@@ -305,7 +305,7 @@ func validateAndResolvePrinters(scanInfo *cautils.ScanInfo, traverseDirs bool) (
 			continue
 		}
 
-		if path := resolvedOutputPath(format, scanInfo.Output); path != "" {
+		if path := resolvedScanOutputPath(format, scanInfo); path != "" {
 			if existing, collision := resolvedPaths[path]; collision {
 				return nil, fmt.Errorf("output path collision: formats %q and %q both resolve to %q; specify distinct output paths or use format-specific file extensions", existing, format, path)
 			}
@@ -391,6 +391,23 @@ func resolvedOutputPath(format, outputFile string) string {
 		return ""
 	}
 	return path
+}
+
+// resolvedScanOutputPath uses the same view-specific resolver as the printer
+// that will receive the report, so safety validation examines the actual
+// destination before SetWriter opens it.
+func resolvedScanOutputPath(format string, scanInfo *cautils.ScanInfo) string {
+	if scanInfo != nil && scanInfo.View == string(cautils.AttackScenarioViewType) {
+		path, explicit := printer.ResolveAttackScenarioOutputFile(format, scanInfo.Output)
+		if !explicit || path == "" || path == os.DevNull {
+			return ""
+		}
+		return path
+	}
+	if scanInfo == nil {
+		return ""
+	}
+	return resolvedOutputPath(format, scanInfo.Output)
 }
 
 // fileExtForFormat returns the extension the format's printer appends to
@@ -1203,6 +1220,12 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	}
 	// ========================= results handling =====================
 	resultsHandling.SetData(scanData)
+	// Scenario evaluation must observe real resource identities. Keep it after
+	// every collector/analyzer (and optional image scan) has finished, but
+	// before --hide or encryption mutates the shared posture session.
+	if err := resultsHandling.PrepareAttackScenarioReport(scanInfo); err != nil {
+		return resultsHandling, err
+	}
 
 	if scanInfo.EncryptionEnabled {
 
