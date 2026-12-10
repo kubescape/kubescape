@@ -2196,8 +2196,20 @@ func plannedPathsFromExpressions(exprs map[string]armotypes.FixPath) []plannedFi
 // "spec.…runAsNonRoot=true"). The reconciliation pass compares pure YAML
 // paths, so the suffix must not participate in the segment-boundary check.
 func normalizeFailedPath(p string) string {
-	if before, _, ok := strings.Cut(p, "="); ok {
-		return before
+	inQuotes := false
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '\\':
+			if inQuotes && i+1 < len(p) {
+				i++
+			}
+		case '"':
+			inQuotes = !inQuotes
+		case '=':
+			if !inQuotes {
+				return p[:i]
+			}
+		}
 	}
 	return p
 }
@@ -2206,12 +2218,24 @@ func normalizeFailedPath(p string) string {
 // like "spec.…runAsNonRoot=true" -- the same suffix normalizeFailedPath
 // discards. ok is false when p carries no "=" at all, meaning the check
 // recorded no specific expected value to compare against.
+// '=' characters inside quoted path components are not treated as separators.
 func expectedValueSuffix(p string) (value string, ok bool) {
-	_, after, found := strings.Cut(p, "=")
-	if !found {
-		return "", false
+	inQuotes := false
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '\\':
+			if inQuotes && i+1 < len(p) {
+				i++
+			}
+		case '"':
+			inQuotes = !inQuotes
+		case '=':
+			if !inQuotes {
+				return p[i+1:], true
+			}
+		}
 	}
-	return after, true
+	return "", false
 }
 
 // yamlValuesEqual reports whether two raw fix-value strings represent the

@@ -74,7 +74,7 @@ func validateKubeContextsSupported(cmd *cobra.Command, scanInfo *cautils.ScanInf
 	}
 	switch cmd.Name() {
 	case "scan":
-		if scanInfo.View != string(cautils.SecurityViewType) {
+		if shared.NormalizeView(scanInfo.View) != string(cautils.SecurityViewType) {
 			return fmt.Errorf("--kube-contexts is not yet supported with --view=%s; only the default security view (no --view, or --view=%s) supports scanning multiple contexts in one run", scanInfo.View, cautils.SecurityViewType)
 		}
 	case "framework", "control", "workload":

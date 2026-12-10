@@ -1322,6 +1322,11 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 			return toolErr, nil
 		}
 		result, err := ksServer.ListControlsConfig(ctx, search, controlID)
+		var ambiguous *ambiguousControlAliasError
+		if errors.As(err, &ambiguous) {
+			return mcpToolError(ErrCodeInvalidArgument, err.Error(),
+				map[string]any{"argument": "control_id", "matches": ambiguous.matches}), nil
+		}
 		if err != nil {
 			return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list controls config: %v", err), nil), nil
 		}
@@ -1394,6 +1399,7 @@ func registerTools(ksServer *KubescapeMcpserver) {
 	createWebhookCoverageTools(ksServer)
 	createMutatingAdmissionPolicyTools(ksServer)
 	createVulnerabilityExposureTools(ksServer)
+	createWhatToFixFirstTool(ksServer)
 	createServiceExposureTools(ksServer)
 	createPSSPredictorTools(ksServer)
 	createRBACEscalationTools(ksServer)

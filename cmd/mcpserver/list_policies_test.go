@@ -9,6 +9,7 @@ import (
 
 	"errors"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
@@ -846,4 +847,134 @@ func TestListControlsConfig_CRDEmptyValuesUsed(t *testing.T) {
 	require.Len(t, entries, 1)
 	assert.Equal(t, "cpu_limit_max", entries[0].Name)
 	assert.Empty(t, entries[0].Values)
+}
+
+func TestListControlsConfig_CatalogControlIDResolution(t *testing.T) {
+	origLoadK8sConfig := loadK8sConfig
+	origSetConnectedToCluster := setConnectedToCluster
+	t.Cleanup(func() {
+		loadK8sConfig = origLoadK8sConfig
+		setConnectedToCluster = origSetConnectedToCluster
+	})
+	loadK8sConfig = func() error { return errors.New("no kubeconfig in test") }
+	setConnectedToCluster = func(bool) {}
+
+	catalog := &fakeControlsConfigGetter{
+		frameworksList: []string{"Custom"},
+		controlsList: []string{
+			"C-0016|Allowlist|Custom",
+			"C-013|Control 013|Custom",
+			"C-0013|Control 0013|Custom",
+		},
+		frameworks: []reporthandling.Framework{
+			{
+				PortalBase: armotypes.PortalBase{Name: "Custom"},
+				Controls: []reporthandling.Control{
+					{
+						PortalBase: armotypes.PortalBase{Name: "Allowlist"},
+						ControlID:  "C-0016",
+						Rules: []reporthandling.PolicyRule{
+							{
+								ControlConfigInputs: []reporthandling.ControlConfigInputs{
+									{
+										Path:        "settings.postureControlInputs.imageRepositoryAllowList",
+										Name:        "Allowed image repositories",
+										Description: "Repositories images may come from.",
+									},
+								},
+							},
+						},
+					},
+					{
+						PortalBase: armotypes.PortalBase{Name: "Control 013"},
+						ControlID:  "C-013",
+						Rules: []reporthandling.PolicyRule{
+							{
+								ControlConfigInputs: []reporthandling.ControlConfigInputs{
+									{
+										Path:        "settings.postureControlInputs.param013",
+										Name:        "param013",
+										Description: "Config input for C-013.",
+									},
+								},
+							},
+						},
+					},
+					{
+						PortalBase: armotypes.PortalBase{Name: "Control 0013"},
+						ControlID:  "C-0013",
+						Rules: []reporthandling.PolicyRule{
+							{
+								ControlConfigInputs: []reporthandling.ControlConfigInputs{
+									{
+										Path:        "settings.postureControlInputs.param0013",
+										Name:        "param0013",
+										Description: "Config input for C-0013.",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		controlInputs: map[string][]string{
+			"imageRepositoryAllowList": {"docker.io"},
+			"param013":                 {"val-013"},
+			"param0013":                {"val-0013"},
+		},
+	}
+	ks := &KubescapeMcpserver{}
+	ks.startPolicyLoad(func() getter.IPolicyGetter { return catalog })
+
+	t.Run("unambiguous padding aliases resolve to catalog control ID", func(t *testing.T) {
+		for _, alias := range []string{"C-16", "c-16", "C-016", "C-00016"} {
+			res, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": alias})
+			require.NoError(t, err, alias)
+			require.False(t, res.IsError, "alias %s: %s", alias, toolResultText(t, res))
+			var entries []metav1.ControlConfigEntry
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &entries))
+			require.Len(t, entries, 1, alias)
+			assert.Equal(t, "imageRepositoryAllowList", entries[0].Name, alias)
+		}
+	})
+
+	t.Run("distinct padded controls C-013 and C-0013 keep separate configs", func(t *testing.T) {
+		res013, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": "C-013"})
+		require.NoError(t, err)
+		require.False(t, res013.IsError, toolResultText(t, res013))
+		var entries013 []metav1.ControlConfigEntry
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res013)), &entries013))
+		require.Len(t, entries013, 1)
+		assert.Equal(t, "param013", entries013[0].Name)
+
+		res0013, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": "C-0013"})
+		require.NoError(t, err)
+		require.False(t, res0013.IsError, toolResultText(t, res0013))
+		var entries0013 []metav1.ControlConfigEntry
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res0013)), &entries0013))
+		require.Len(t, entries0013, 1)
+		assert.Equal(t, "param0013", entries0013[0].Name)
+	})
+
+	t.Run("ambiguous padding alias across C-013 and C-0013 returns INVALID_ARGUMENT", func(t *testing.T) {
+		res, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": "C-13"})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		var te ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &te))
+		assert.Equal(t, ErrCodeInvalidArgument, te.Code)
+		assert.Equal(t, "control_id", te.Details["argument"])
+		assert.Contains(t, te.Message, "C-0013")
+		assert.Contains(t, te.Message, "C-013")
+	})
+
+	t.Run("unknown control ID returns empty list", func(t *testing.T) {
+		res, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": "C-9999"})
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(t, res))
+		var entries []metav1.ControlConfigEntry
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &entries))
+		assert.Empty(t, entries)
+	})
 }

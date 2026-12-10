@@ -18,6 +18,9 @@ var (
 type scanEntry struct {
 	cancel    context.CancelFunc
 	cancelled bool
+	// metricsScan marks a scan admitted for /v1/metrics. No caller can poll
+	// its ID, so finish keeps no outcome for it.
+	metricsScan bool
 }
 
 // Terminal outcomes of a scan, as /v1/status reports them once the scan is no
@@ -84,7 +87,7 @@ func (s *serverState) admitScan(id string, cancel context.CancelFunc, userScan b
 	if s.shuttingDown {
 		return errShuttingDown
 	}
-	s.statusID[id] = &scanEntry{cancel: cancel}
+	s.statusID[id] = &scanEntry{cancel: cancel, metricsScan: !userScan}
 	s.latestID = id
 	if !enqueue() {
 		delete(s.statusID, id)
@@ -135,31 +138,43 @@ func (s *serverState) setNotBusyLocked(id string) {
 // before this point, the scan is recorded as cancelled whatever outcome the
 // caller computed: the caller has already been told it was cancelled. finish
 // returns the recorded outcome, which the caller must use for its response
-// and callback so all of them agree.
+// and callback so all of them agree. A /v1/metrics scan's outcome is returned
+// but not kept: no caller can poll its ID, and keeping it would push out the
+// outcomes of the scans callers do poll, such as the operator's.
 func (s *serverState) finish(id, outcome, errMsg string) scanOutcome {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
+	metricsScan := false
 	if entry, ok := s.statusID[id]; ok {
 		if entry.cancelled && outcome != scanOutcomeCancelled {
 			outcome, errMsg = scanOutcomeCancelled, fmt.Sprintf("scan '%s' was cancelled", id)
 		}
 		// Release without marking: the scan has stopped running.
 		entry.cancel()
+		metricsScan = entry.metricsScan
 	}
+	recorded := scanOutcome{outcome: outcome, err: errMsg}
+	if !metricsScan {
+		s.keepOutcomeLocked(id, recorded)
+	}
+	s.setNotBusyLocked(id)
+	return recorded
+}
+
+// keepOutcomeLocked keeps the outcome of scan id for Status, dropping the
+// oldest kept outcomes beyond maxScanOutcomes.
+func (s *serverState) keepOutcomeLocked(id string, recorded scanOutcome) {
 	if s.outcomes == nil {
 		s.outcomes = make(map[string]scanOutcome)
 	}
 	if _, seen := s.outcomes[id]; !seen {
 		s.outcomeOrder = append(s.outcomeOrder, id)
 	}
-	recorded := scanOutcome{outcome: outcome, err: errMsg}
 	s.outcomes[id] = recorded
 	for len(s.outcomeOrder) > maxScanOutcomes {
 		delete(s.outcomes, s.outcomeOrder[0])
 		s.outcomeOrder = s.outcomeOrder[1:]
 	}
-	s.setNotBusyLocked(id)
-	return recorded
 }
 
 // outcome returns the recorded outcome of a finished scan.

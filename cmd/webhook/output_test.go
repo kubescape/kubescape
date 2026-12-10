@@ -10,7 +10,9 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/jwalton/gchalk"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -99,7 +101,7 @@ func TestWriteWebhookOutput_AllFormats(t *testing.T) {
 
 	t.Run("pretty-printer", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(rep, "pretty-printer", "", true, nil, &buf))
+		require.NoError(t, writeWebhookOutput(rep, "pretty-printer", "", true, nil, nil, &buf))
 		out := buf.String()
 		assert.Contains(t, out, "Admission Webhook Coverage Analysis")
 		assert.Contains(t, out, "pod-policy")
@@ -110,7 +112,7 @@ func TestWriteWebhookOutput_AllFormats(t *testing.T) {
 
 	t.Run("table", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(rep, "table", "", false, nil, &buf))
+		require.NoError(t, writeWebhookOutput(rep, "table", "", false, nil, nil, &buf))
 		out := buf.String()
 		assert.Contains(t, out, "WORKLOAD")
 		assert.Contains(t, out, "Deployment/api")
@@ -119,7 +121,7 @@ func TestWriteWebhookOutput_AllFormats(t *testing.T) {
 
 	t.Run("json", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(rep, "json", "", false, nil, &buf))
+		require.NoError(t, writeWebhookOutput(rep, "json", "", false, nil, nil, &buf))
 		var parsed jsonReport
 		require.NoError(t, json.Unmarshal(buf.Bytes(), &parsed))
 		assert.True(t, parsed.Complete)
@@ -134,7 +136,7 @@ func TestWriteWebhookOutput_AllFormats(t *testing.T) {
 
 	t.Run("markdown", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(rep, "markdown", "", false, nil, &buf))
+		require.NoError(t, writeWebhookOutput(rep, "markdown", "", false, nil, nil, &buf))
 		out := buf.String()
 		assert.Contains(t, out, "## Admission Webhook Coverage")
 		assert.Contains(t, out, "| Type | Configuration | Webhook |")
@@ -143,7 +145,7 @@ func TestWriteWebhookOutput_AllFormats(t *testing.T) {
 
 	t.Run("junit", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(rep, "junit", "", false, nil, &buf))
+		require.NoError(t, writeWebhookOutput(rep, "junit", "", false, nil, nil, &buf))
 		var suites junitSuites
 		require.NoError(t, xml.Unmarshal(buf.Bytes(), &suites))
 		assert.Equal(t, 3, suites.Tests)
@@ -153,7 +155,7 @@ func TestWriteWebhookOutput_AllFormats(t *testing.T) {
 
 	t.Run("sarif", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(rep, "sarif", "", false, nil, &buf))
+		require.NoError(t, writeWebhookOutput(rep, "sarif", "", false, nil, nil, &buf))
 		var log sarifLog
 		require.NoError(t, json.Unmarshal(buf.Bytes(), &log))
 		assert.Equal(t, "2.1.0", log.Version)
@@ -173,11 +175,11 @@ func TestWriteWebhookOutput_SafeFileWriting(t *testing.T) {
 	require.NoError(t, os.WriteFile(inputFile, []byte("kind: Pod\n"), 0o600))
 
 	// Refuses overwriting an input manifest.
-	err := writeWebhookOutput(rep, "json", inputFile, false, []string{inputFile}, nil)
+	err := writeWebhookOutput(rep, "json", inputFile, false, []string{inputFile}, nil, nil)
 	require.ErrorContains(t, err, "refusing to overwrite input manifest")
 
 	// Refuses directory / trailing slash.
-	err = writeWebhookOutput(rep, "json", filepath.Join(dir, "subdir")+"/", false, nil, nil)
+	err = writeWebhookOutput(rep, "json", filepath.Join(dir, "subdir")+"/", false, nil, nil, nil)
 	require.ErrorContains(t, err, "is a directory")
 
 	// Refuses symlink output target.
@@ -186,7 +188,7 @@ func TestWriteWebhookOutput_SafeFileWriting(t *testing.T) {
 		require.NoError(t, os.WriteFile(target, []byte("keep"), 0o600))
 		link := filepath.Join(dir, "link.json")
 		require.NoError(t, os.Symlink(target, link))
-		err = writeWebhookOutput(rep, "json", link, false, nil, nil)
+		err = writeWebhookOutput(rep, "json", link, false, nil, nil, nil)
 		require.ErrorContains(t, err, "refusing to write through symlink")
 		kept, readErr := os.ReadFile(target)
 		require.NoError(t, readErr)
@@ -195,7 +197,7 @@ func TestWriteWebhookOutput_SafeFileWriting(t *testing.T) {
 
 	// Creates nested directory and writes with 0600 permissions.
 	outPath := filepath.Join(dir, "nested", "report.json")
-	require.NoError(t, writeWebhookOutput(rep, "json", outPath, false, nil, nil))
+	require.NoError(t, writeWebhookOutput(rep, "json", outPath, false, nil, nil, nil))
 	info, statErr := os.Stat(outPath)
 	require.NoError(t, statErr)
 	if runtime.GOOS != "windows" {
@@ -203,15 +205,100 @@ func TestWriteWebhookOutput_SafeFileWriting(t *testing.T) {
 	}
 }
 
-func TestShouldColor(t *testing.T) {
-	var buf bytes.Buffer
-	assert.False(t, shouldColor(&buf))
+func clearColorEnvForWebhookTest(t *testing.T) {
+	t.Helper()
+	t.Setenv("FORCE_COLOR", "")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "")
+}
 
-	t.Setenv("FORCE_COLOR", "1")
-	assert.True(t, shouldColor(&buf))
+type disableColorWriter struct {
+	bytes.Buffer
+	disable bool
+}
 
-	t.Setenv("NO_COLOR", "1")
-	assert.False(t, shouldColor(&buf))
+func (w *disableColorWriter) DisableColor() bool { return w.disable }
+
+func TestWriteWebhookOutput_ColorPolicyAndMalformedForceColor(t *testing.T) {
+	origLevel := gchalk.GetLevel()
+	t.Cleanup(func() { gchalk.SetLevel(origLevel) })
+
+	rep := sampleReport(t.TempDir())
+
+	t.Run("isolated from inherited FORCE_COLOR and NO_COLOR", func(t *testing.T) {
+		clearColorEnvForWebhookTest(t)
+		var buf bytes.Buffer
+		assert.False(t, termcolor.Enabled(&buf))
+		require.NoError(t, writeWebhookOutput(rep, "pretty-printer", "", false, nil, nil, &buf))
+		assert.NotContains(t, buf.String(), "\x1b[")
+	})
+
+	for _, tc := range []struct {
+		name       string
+		forceColor string
+		noColor    string
+		term       string
+		wantColor  bool
+	}{
+		{name: "FORCE_COLOR=1 emits ANSI when gchalk is LevelNone", forceColor: "1", wantColor: true},
+		{name: "FORCE_COLOR=true emits ANSI when gchalk is LevelNone", forceColor: "true", wantColor: true},
+		{name: "FORCE_COLOR=200 emits ANSI when gchalk is LevelNone", forceColor: "200", wantColor: true},
+		{name: "FORCE_COLOR=garbage stays plain", forceColor: "garbage", wantColor: false},
+		{name: "FORCE_COLOR=yes stays plain", forceColor: "yes", wantColor: false},
+		{name: "FORCE_COLOR=99x stays plain", forceColor: "99x", wantColor: false},
+		{name: "FORCE_COLOR=false stays plain", forceColor: "false", wantColor: false},
+		{name: "FORCE_COLOR=FALSE stays plain", forceColor: "FALSE", wantColor: false},
+		{name: "FORCE_COLOR=0 stays plain", forceColor: "0", wantColor: false},
+		{name: "NO_COLOR=1 overrides FORCE_COLOR=1", forceColor: "1", noColor: "1", wantColor: false},
+		{name: "FORCE_COLOR=1 overrides TERM=dumb", forceColor: "1", term: "dumb", wantColor: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearColorEnvForWebhookTest(t)
+			gchalk.SetLevel(gchalk.LevelNone)
+			t.Setenv("FORCE_COLOR", tc.forceColor)
+			t.Setenv("NO_COLOR", tc.noColor)
+			t.Setenv("TERM", tc.term)
+
+			var buf bytes.Buffer
+			require.NoError(t, writeWebhookOutput(rep, "pretty-printer", "", false, nil, nil, &buf))
+			if tc.wantColor {
+				assert.Contains(t, buf.String(), "\x1b[")
+			} else {
+				assert.NotContains(t, buf.String(), "\x1b[")
+			}
+		})
+	}
+
+	t.Run("FORCE_COLOR=garbage and false stay plain even when gchalk global level is raised", func(t *testing.T) {
+		for _, val := range []string{"garbage", "false"} {
+			t.Run(val, func(t *testing.T) {
+				clearColorEnvForWebhookTest(t)
+				gchalk.SetLevel(gchalk.LevelAnsi256)
+				t.Setenv("FORCE_COLOR", val)
+
+				var buf bytes.Buffer
+				require.NoError(t, writeWebhookOutput(rep, "pretty-printer", "", false, nil, nil, &buf))
+				assert.NotContains(t, buf.String(), "\x1b[")
+			})
+		}
+	})
+
+	t.Run("DisableColor writer suppresses color even with FORCE_COLOR=1", func(t *testing.T) {
+		clearColorEnvForWebhookTest(t)
+		gchalk.SetLevel(gchalk.LevelAnsi256)
+		t.Setenv("FORCE_COLOR", "1")
+		w := &disableColorWriter{disable: true}
+		require.NoError(t, writeWebhookOutput(rep, "pretty-printer", "", false, nil, nil, w))
+		assert.NotContains(t, w.String(), "\x1b[")
+	})
+
+	t.Run("writePretty respects false even when gchalk global level is raised", func(t *testing.T) {
+		clearColorEnvForWebhookTest(t)
+		gchalk.SetLevel(gchalk.LevelAnsi256)
+		var buf bytes.Buffer
+		require.NoError(t, writePretty(&buf, rep.Analysis, false, false))
+		assert.NotContains(t, buf.String(), "\x1b[")
+	})
 }
 
 func TestWriteWebhookOutput_IncompleteAllFormats(t *testing.T) {
@@ -232,7 +319,7 @@ func TestWriteWebhookOutput_IncompleteAllFormats(t *testing.T) {
 
 	t.Run("pretty-printer", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(rep, "pretty-printer", "", false, nil, &buf))
+		require.NoError(t, writeWebhookOutput(rep, "pretty-printer", "", false, nil, nil, &buf))
 		out := buf.String()
 		assert.Contains(t, out, "Complete:       false")
 		assert.Contains(t, out, "Incomplete Analysis:")
@@ -243,7 +330,7 @@ func TestWriteWebhookOutput_IncompleteAllFormats(t *testing.T) {
 
 	t.Run("table", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(rep, "table", "", false, nil, &buf))
+		require.NoError(t, writeWebhookOutput(rep, "table", "", false, nil, nil, &buf))
 		out := buf.String()
 		assert.Contains(t, out, "WARNING: incomplete analysis:")
 		assert.Contains(t, out, "validatingwebhookconfigurations is forbidden")
@@ -253,7 +340,7 @@ func TestWriteWebhookOutput_IncompleteAllFormats(t *testing.T) {
 
 	t.Run("json", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(rep, "json", "", false, nil, &buf))
+		require.NoError(t, writeWebhookOutput(rep, "json", "", false, nil, nil, &buf))
 		var parsed jsonReport
 		require.NoError(t, json.Unmarshal(buf.Bytes(), &parsed))
 		assert.False(t, parsed.Complete)
@@ -265,7 +352,7 @@ func TestWriteWebhookOutput_IncompleteAllFormats(t *testing.T) {
 
 	t.Run("markdown", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(rep, "markdown", "", false, nil, &buf))
+		require.NoError(t, writeWebhookOutput(rep, "markdown", "", false, nil, nil, &buf))
 		out := buf.String()
 		assert.Contains(t, out, "**Complete:** `false`")
 		assert.Contains(t, out, "### Incomplete Analysis")
@@ -274,7 +361,7 @@ func TestWriteWebhookOutput_IncompleteAllFormats(t *testing.T) {
 
 	t.Run("junit", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(rep, "junit", "", false, nil, &buf))
+		require.NoError(t, writeWebhookOutput(rep, "junit", "", false, nil, nil, &buf))
 		var suites junitSuites
 		require.NoError(t, xml.Unmarshal(buf.Bytes(), &suites))
 		assert.Equal(t, 1, suites.Tests)
@@ -289,7 +376,7 @@ func TestWriteWebhookOutput_IncompleteAllFormats(t *testing.T) {
 
 	t.Run("sarif", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(rep, "sarif", "", false, nil, &buf))
+		require.NoError(t, writeWebhookOutput(rep, "sarif", "", false, nil, nil, &buf))
 		var log sarifLog
 		require.NoError(t, json.Unmarshal(buf.Bytes(), &log))
 		require.Len(t, log.Runs, 1)

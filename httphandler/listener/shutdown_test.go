@@ -49,7 +49,7 @@ func TestShutdown_HTTPAndTLS(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- serveUntilShutdown(ctx, server, ln, h, time.Second, 3*time.Second) }()
+			go func() { done <- serveUntilShutdown(ctx, server, ln, h, time.Second, 3*time.Second, nil) }()
 			response := make(chan error, 1)
 			go func() {
 				client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
@@ -83,7 +83,7 @@ func TestShutdown_IdleAndAlreadyCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	server := &http.Server{ReadHeaderTimeout: time.Second}
-	require.NoError(t, serveUntilShutdown(ctx, server, ln, v1.NewHTTPHandler(false), time.Second, time.Second))
+	require.NoError(t, serveUntilShutdown(ctx, server, ln, v1.NewHTTPHandler(false), time.Second, time.Second, nil))
 }
 
 type failingListener struct {
@@ -110,7 +110,7 @@ func TestShutdown_PreservesServeFailure(t *testing.T) {
 				listener.cancel = cancel
 			}
 			server := &http.Server{ReadHeaderTimeout: time.Second}
-			require.ErrorIs(t, serveUntilShutdown(ctx, server, listener, v1.NewHTTPHandler(false), time.Second, time.Second), want)
+			require.ErrorIs(t, serveUntilShutdown(ctx, server, listener, v1.NewHTTPHandler(false), time.Second, time.Second, nil), want)
 		})
 	}
 }
@@ -141,7 +141,9 @@ func TestShutdown_HTTPDeadlineClosesActiveRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- serveUntilShutdown(ctx, server, ln, v1.NewHTTPHandler(false), 0, 10*time.Millisecond) }()
+	go func() {
+		done <- serveUntilShutdown(ctx, server, ln, v1.NewHTTPHandler(false), 0, 10*time.Millisecond, nil)
+	}()
 	requestDone := make(chan error, 1)
 	go func() {
 		client := &http.Client{Timeout: 3 * time.Second}

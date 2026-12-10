@@ -117,7 +117,7 @@ kubescape scan [target] [flags]
 | `-v, --verbose` | Display all resources, not just failed ones | `false` |
 | `-E, --show-evidence` | Show evidence paths with current field values for each failed control (`pretty-printer` only) | `false` |
 | `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence` | `false` |
-| `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup, ranked worst-first | `security` |
+| `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. In every view, `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field (the field is left out when the rollup is empty, and from the deprecated `--format-version v1` JSON), and formats such as `junit`, `sarif` and `html` do not include it. The view can also change the frameworks a scan runs, and so its results: `security` scans files with `workloadscan` and `allcontrols`, and the other views with `allcontrols`, `nsa` and `mitre` | `security` |
 | `--dry-run` | Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only | `false` |
 | `--scan-timeout <duration>` | Maximum duration of the scan, e.g. `5m`. When the timeout is reached the scan exits with a non-zero code. `0` means no timeout | `0` |
 | `--control-timeout <duration>` | Maximum duration for evaluating a single control, e.g. `30s`. Controls that exceed it are marked as not evaluated and the scan continues. Must be lower than `--scan-timeout` when both are set. `0` means no timeout | `0` |
@@ -640,22 +640,40 @@ kubescape scan --hide
 # Generate an anonymized JSON report
 kubescape scan --hide --format json --output report.json
 
-# The key is a passphrase of at least 16 characters. It is stretched into an
-# AES-256 key with Argon2id, so a longer, random value is stronger.
-export KUBESCAPE_MASTER_KEY="$(openssl rand -base64 32)"
-# Hex-encoded key material works too, in a separate variable (set only one):
-# export KUBESCAPE_MASTER_KEY_HEX="$(openssl rand -hex 32)"
+# Generate the master key once and keep it where only you can read it, since
+# decrypting needs exactly the same key. The key file is created empty and set
+# to mode 600 before the key is written, which also holds in a directory with
+# a default ACL. With noclobber, the command fails instead of overwriting a key
+# file that already exists. The key is a passphrase of at least 16 bytes. It is
+# stretched into an AES-256 key with Argon2id, so a longer, random value is
+# stronger. Keep the key file out of version control, for example outside the
+# repository.
+#
+# Then generate an encrypted JSON report. The scan runs only if the key file
+# was just created, and it reads the key from that file for this command only,
+# with the hex variable cleared, so a key exported earlier in the shell is
+# never used instead.
+(umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
+  openssl rand -base64 32 >> master-key.txt) &&
+  KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan --encrypt --format json --output encrypted-report.json
+# Hex-encoded key material works too, in the other variable:
+# (umask 077 && set -o noclobber && : > master-key.hex && chmod 600 master-key.hex &&
+#   openssl rand -hex 32 >> master-key.hex) &&
+#   KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+#   kubescape scan --encrypt --format json --output encrypted-report.json
 
-# Generate an encrypted JSON report
-kubescape scan --encrypt --format json --output encrypted-report.json
+# Encrypt another report with the key you already have
+KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan --encrypt --format json --output another-report.json
+# or, for a hex key:
+# KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+#   kubescape scan --encrypt --format json --output another-report.json
 
-# The key is a passphrase of at least 16 characters. It is stretched into an
-# AES-256 key with Argon2id, so a longer, random value is stronger.
-export KUBESCAPE_MASTER_KEY="$(openssl rand -base64 32)"
-# Hex-encoded key material works too, in a separate variable (set only one):
-# export KUBESCAPE_MASTER_KEY_HEX="$(openssl rand -hex 32)"
-
-# Decrypt an encrypted report
+# Decrypt the report later with the same key, in the same variable
+unset KUBESCAPE_MASTER_KEY_HEX; export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+# or, for a hex key (setting both variables is an error):
+# unset KUBESCAPE_MASTER_KEY; export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 kubescape decrypt encrypted-report.json > decrypted-report.json
 
 # Output to JSON file
@@ -1569,10 +1587,17 @@ kubescape scan [target] --encrypt [flags]
 Encrypts sensitive report metadata using the master key supplied through the
 `KUBESCAPE_MASTER_KEY` environment variable.
 
-The master key is a passphrase of at least 16 characters. Kubescape stretches
-it into the encryption key with Argon2id. You can also supply hex-encoded key
-material in `KUBESCAPE_MASTER_KEY_HEX`. Set only one of the two variables. Setting
-both is an error.
+The master key is a passphrase of at least 16 bytes. The minimum counts bytes,
+not characters, so a character outside ASCII counts as two or more. Kubescape
+stretches the key into the encryption key with Argon2id, and uses the value
+exactly as set, including any leading or trailing whitespace. You can also
+supply hex-encoded key material in `KUBESCAPE_MASTER_KEY_HEX`, which must be at
+least 16 bytes once decoded (32 hex digits). Set only one of the two variables.
+Setting both is an error.
+
+Generate the key once and keep it. `kubescape decrypt` needs exactly the same
+key, so a report encrypted with a key that was lost or replaced cannot be
+decrypted.
 
 Use `--format json` to produce a report that can later be decrypted with
 `kubescape decrypt`.
@@ -1582,23 +1607,45 @@ If both `--encrypt` and `--hide` are specified, `--encrypt` takes precedence.
 ### Examples
 
 ```bash
-# The key is a passphrase of at least 16 characters. It is stretched into an
-# AES-256 key with Argon2id, so a longer, random value is stronger.
-export KUBESCAPE_MASTER_KEY="$(openssl rand -base64 32)"
-# Hex-encoded key material works too, in a separate variable (set only one):
-# export KUBESCAPE_MASTER_KEY_HEX="$(openssl rand -hex 32)"
+# Generate the master key once and keep it where only you can read it, since
+# decrypting needs exactly the same key. The key file is created empty and set
+# to mode 600 before the key is written, which also holds in a directory with
+# a default ACL. With noclobber, the command fails instead of overwriting a key
+# file that already exists. The key is a passphrase of at least 16 bytes. It is
+# stretched into an AES-256 key with Argon2id, so a longer, random value is
+# stronger. Keep the key file out of version control, for example outside the
+# repository.
+#
+# Then scan the current cluster and generate an encrypted report. The scan
+# runs only if the key file was just created, and it reads the key from that
+# file for this command only, with the hex variable cleared, so a key exported
+# earlier in the shell is never used instead.
+(umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
+  openssl rand -base64 32 >> master-key.txt) &&
+  KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan \
+    --encrypt \
+    --format json \
+    --output encrypted-report.json
+# Hex-encoded key material works too, in the other variable:
+# (umask 077 && set -o noclobber && : > master-key.hex && chmod 600 master-key.hex &&
+#   openssl rand -hex 32 >> master-key.hex) &&
+#   KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+#   kubescape scan --encrypt --format json --output encrypted-report.json
 
-# Scan the current cluster and generate an encrypted report
-kubescape scan \
-  --encrypt \
-  --format json \
-  --output encrypted-report.json
-
-# Scan local manifests and generate an encrypted report
-kubescape scan /path/to/manifests \
-  --encrypt \
-  --format json \
-  --output encrypted-report.json
+# Scan local manifests and generate an encrypted report, with the key you
+# already have
+KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan /path/to/manifests \
+    --encrypt \
+    --format json \
+    --output encrypted-report.json
+# or, for a hex key:
+# KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+#   kubescape scan /path/to/manifests \
+#     --encrypt \
+#     --format json \
+#     --output encrypted-report.json
 ```
 > `--encrypt` requires the `KUBESCAPE_MASTER_KEY` or `KUBESCAPE_MASTER_KEY_HEX`
 > environment variable. The key must be at least 16 bytes long and the same key
@@ -1640,11 +1687,11 @@ an error rather than silently treating the report as fully decrypted.
 ### Examples
 
 ```bash
-# The key is a passphrase of at least 16 characters. It is stretched into an
-# AES-256 key with Argon2id, so a longer, random value is stronger.
-export KUBESCAPE_MASTER_KEY="$(openssl rand -base64 32)"
-# Hex-encoded key material works too, in a separate variable (set only one):
-# export KUBESCAPE_MASTER_KEY_HEX="$(openssl rand -hex 32)"
+# Supply the same key that encrypted the report, in the same variable, for
+# example from the file it was saved to when it was generated
+unset KUBESCAPE_MASTER_KEY_HEX; export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+# or, for a hex key (setting both variables is an error):
+# unset KUBESCAPE_MASTER_KEY; export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 
 # Decrypt an encrypted report
 kubescape decrypt encrypted-report.json
@@ -2148,7 +2195,7 @@ Kubescape respects the following environment variables:
 | `KS_LOGGER_NAME` | Logger name |
 | `KS_SKIP_UPDATE_CHECK` | Set to `true` to skip the version check that `scan` and `version` send to `version-check.ks-services.co` (see [Actors and actions](architecture.md#actors-and-actions) for what it sends). `update` checks regardless, since checking for a release is what it is for. `KUBESCAPE_SKIP_UPDATE_CHECK` is the deprecated name |
 | `KUBECONFIG` | Path to kubeconfig file |
-| `KUBESCAPE_MASTER_KEY` | Master key passphrase (at least 16 characters) used to encrypt and decrypt report metadata. Set either this or `KUBESCAPE_MASTER_KEY_HEX`, not both |
+| `KUBESCAPE_MASTER_KEY` | Master key passphrase (at least 16 bytes) used to encrypt and decrypt report metadata. Set either this or `KUBESCAPE_MASTER_KEY_HEX`, not both |
 | `KUBESCAPE_MASTER_KEY_HEX` | The same master key, hex-encoded (for example the output of `openssl rand -hex 32`). At least 16 bytes once decoded |
 | `KUBESCAPE_MAX_FILE_SIZE` | Maximum file size in bytes for local manifest, Kustomize, Terraform, cache, and Helm chart reads (default: `33554432` / 32 MiB). In Helm chart directories, it applies to every regular file not excluded by `.helmignore` (including non-template assets and packaged `.tgz` dependencies). It also applies to top-level `.tgz` chart archives and each of their entries. Helm also enforces a separate 100 MiB limit on the total decompressed chart size, even when every entry meets the configured limit. Helm rejects non-ignored loose files in chart directories and entries inside packaged `charts/*.tgz` dependencies over 5 MiB regardless of this setting, so repackage any dependency containing an oversized entry |
 | `HTTPS_PROXY` | HTTPS proxy URL |

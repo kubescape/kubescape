@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 
@@ -103,9 +104,9 @@ func newCoverageCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&flags.namespace, "namespace", "n", "", "Filter workloads to a specific namespace")
 	cmd.Flags().StringVar(&flags.workload, "workload", "", "Filter workloads by name or kind/name (e.g. Deployment/web)")
 	cmd.Flags().StringVar(&flags.webhook, "webhook", "", "Filter results by configuration name, webhook name, or config/webhook")
-	cmd.Flags().StringVar(&flags.verdict, "verdict", "", fmt.Sprintf("Filter results by verdict: %s", strings.Join(validVerdicts, ", ")))
-	cmd.Flags().BoolVar(&flags.failOnNotMatched, "fail-on-not-matched", false, "Exit non-zero if any result has verdict not_matched")
-	cmd.Flags().BoolVar(&flags.failOnIndeterminate, "fail-on-indeterminate", false, "Exit non-zero if any result has verdict indeterminate")
+	cmd.Flags().StringVar(&flags.verdict, "verdict", "", fmt.Sprintf("Filter displayed results by verdict: %s (does not suppress --fail-on-* gates)", strings.Join(validVerdicts, ", ")))
+	cmd.Flags().BoolVar(&flags.failOnNotMatched, "fail-on-not-matched", false, "Exit non-zero if any result in scope has verdict not_matched (evaluated before --verdict display filtering)")
+	cmd.Flags().BoolVar(&flags.failOnIndeterminate, "fail-on-indeterminate", false, "Exit non-zero if any result in scope has verdict indeterminate (evaluated before --verdict display filtering)")
 	cmd.Flags().BoolVarP(&flags.verbose, "verbose", "v", false, "Include reasons for matched results and skipped resource kinds")
 
 	_ = cmd.RegisterFlagCompletionFunc("format", func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
@@ -163,29 +164,47 @@ func runCoverage(ctx context.Context, flags *coverageFlags, args []string) error
 		return err
 	}
 
-	filtered, err := filterAnalysis(report.Analysis, filterOptions{
+	// Apply scope filters (namespace, workload, webhook) before CI gates so a
+	// display-only --verdict filter cannot suppress --fail-on-* gates.
+	scoped, err := filterAnalysis(report.Analysis, filterOptions{
 		namespace: flags.namespace,
 		workload:  flags.workload,
 		webhook:   flags.webhook,
-		verdict:   flags.verdict,
 	})
 	if err != nil {
 		return err
 	}
-	report.Analysis = filtered
 
-	if err := writeWebhookOutput(report, formatLower, flags.output, flags.verbose, inputFiles, flags.stdout); err != nil {
-		return err
+	displayed := scoped
+	if strings.TrimSpace(flags.verdict) != "" {
+		displayed, err = filterAnalysis(scoped, filterOptions{
+			verdict: flags.verdict,
+		})
+		if err != nil {
+			return err
+		}
 	}
+	report.Analysis = displayed
 
-	if !filtered.Complete() {
-		return &shared.ExitError{
-			Code: 1,
-			Err:  fmt.Errorf("webhook coverage analysis incomplete: %s", strings.Join(incompleteReasons(filtered), "; ")),
+	var stdinInputFile *os.File
+	if !flags.cluster && len(args) == 1 && args[0] == "-" {
+		if f, ok := flags.stdin.(*os.File); ok {
+			stdinInputFile = f
 		}
 	}
 
-	_, notMatched, indeterminate := countVerdicts(filtered)
+	if err := writeWebhookOutput(report, formatLower, flags.output, flags.verbose, inputFiles, stdinInputFile, flags.stdout); err != nil {
+		return err
+	}
+
+	if !scoped.Complete() {
+		return &shared.ExitError{
+			Code: 1,
+			Err:  fmt.Errorf("webhook coverage analysis incomplete: %s", strings.Join(incompleteReasons(scoped), "; ")),
+		}
+	}
+
+	_, notMatched, indeterminate := countVerdicts(scoped)
 	if flags.failOnNotMatched && notMatched > 0 {
 		return &shared.ExitError{Code: 1, Err: fmt.Errorf("webhook coverage check failed: %d not_matched result(s)", notMatched)}
 	}

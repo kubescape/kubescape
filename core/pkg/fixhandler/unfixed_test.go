@@ -876,6 +876,10 @@ func TestExpectedValueSuffix(t *testing.T) {
 
 	_, ok = expectedValueSuffix("spec.a")
 	assert.False(t, ok, "a path with no '=' carries no expected value to compare against")
+
+	value, ok = expectedValueSuffix(`spec.options."a=b"=true`)
+	assert.True(t, ok)
+	assert.Equal(t, "true", value)
 }
 
 // Parent-path coverage: planned edit sets `securityContext = {...}`, failed
@@ -1144,6 +1148,8 @@ func TestNormalizeFailedPath(t *testing.T) {
 		"":                                   "",
 		"=onlyValue":                         "",
 		"spec.containers[0].image=nginx:1.0": "spec.containers[0].image",
+		`spec.options."a=b"=true`:            `spec.options."a=b"`,
+		`spec.options."a=b"`:                 `spec.options."a=b"`,
 	}
 	for in, want := range cases {
 		assert.Equal(t, want, normalizeFailedPath(in), in)

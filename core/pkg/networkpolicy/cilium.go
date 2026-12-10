@@ -262,13 +262,14 @@ func compileCilium(id UnsupportedPolicy, obj map[string]any) *ciliumPolicy {
 		cp.fail("no usable endpointSelector")
 	}
 	for _, dir := range []Direction{Ingress, Egress} {
+		if edd[dir] != nil && *edd[dir] && !hasRules[dir] {
+			cp.fail("enableDefaultDeny without rules in that direction")
+		}
+	}
+	for _, dir := range []Direction{Ingress, Egress} {
 		if cp.modelled {
 			cp.has[dir] = hasRules[dir]
-			isolates := hasRules[dir] && (edd[dir] == nil || *edd[dir])
-			if edd[dir] != nil && *edd[dir] && !hasRules[dir] {
-				cp.fail("enableDefaultDeny without rules in that direction")
-			}
-			cp.isolates[dir] = isolates
+			cp.isolates[dir] = hasRules[dir] && (edd[dir] == nil || *edd[dir])
 			continue
 		}
 		// The policy is not evaluated, so all that matters is whether it can

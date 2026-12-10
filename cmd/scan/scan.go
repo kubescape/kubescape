@@ -52,15 +52,30 @@ var scanCmdExamples = fmt.Sprintf(`
   # Generate an anonymized report
   %[1]s scan --hide --format json -o report.json
 
-  # The key is a passphrase of at least 16 characters. It is stretched into an
+  # Generate the master key once and keep it, since decrypting needs exactly
+  # the same key. The key file is made private before the key is written, and
+  # with noclobber an existing key file is never overwritten: the command fails
+  # and the scan after it does not run.
+  # The key is a passphrase of at least 16 bytes. It is stretched into an
   # AES-256 key with Argon2id under a per-report salt, so length is what buys
   # you security here — prefer a long passphrase or generated key material.
-  export KUBESCAPE_MASTER_KEY="$(openssl rand -base64 32)"
-  # Hex-encoded key material works too, via a separate variable:
-  # export KUBESCAPE_MASTER_KEY_HEX="$(openssl rand -hex 32)"
-  %[1]s scan --encrypt --format json -o encrypted-report.json
+  # Keep the key file out of version control, for example outside the repository.
+  # The scan reads the key from the file for this command only, with the hex
+  # variable cleared, so a key exported earlier in the shell is not used instead.
+  (umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
+    openssl rand -base64 32 >> master-key.txt) &&
+    KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+    %[1]s scan --encrypt --format json -o encrypted-report.json
+  # Hex-encoded key material works too, in the other variable:
+  # (umask 077 && set -o noclobber && : > master-key.hex && chmod 600 master-key.hex &&
+  #   openssl rand -hex 32 >> master-key.hex) &&
+  #   KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+  #   %[1]s scan --encrypt --format json -o encrypted-report.json
 
-  # Decrypt an encrypted report
+  # Decrypt an encrypted report later with the same key, in the same variable
+  unset KUBESCAPE_MASTER_KEY_HEX; export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+  # or, for a hex key (setting both variables is an error):
+  # unset KUBESCAPE_MASTER_KEY; export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
   %[1]s decrypt encrypted-report.json > decrypted-report.json
 
   # Scan different clusters from the kubectl context
