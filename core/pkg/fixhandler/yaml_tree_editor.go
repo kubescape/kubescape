@@ -3,11 +3,13 @@ package fixhandler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"gopkg.in/yaml.v3"
 )
@@ -85,6 +87,10 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 	}
 	if !p.targetsSet {
 		p.targets, p.targetsErr = yamlWorkloadDocuments(docs)
+		var refusal wrapperError
+		if errors.As(p.targetsErr, &refusal) {
+			p.targets, p.targetsErr = wrapperAwareWorkloadDocuments(p.source, docs, p.targetsErr)
+		}
 		p.targetsSet = true
 	}
 	targets, err := p.targets, p.targetsErr
@@ -100,6 +106,9 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 	for _, op := range ops {
 		if op.document < 0 {
 			for i := range targets {
+				if targets[i].wrapped {
+					continue
+				}
 				copy := op
 				copy.document = i
 				expanded = append(expanded, copy)
@@ -115,6 +124,9 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 		}
 		if op.document >= len(targets) {
 			return "", fmt.Errorf("YAML edit %d: document index %d out of range", i+1, op.document)
+		}
+		if targets[op.document].wrapped {
+			return "", fmt.Errorf("unsupported YAML edit %d: document index %d is a resource inside a List or YAML list", i+1, op.document)
 		}
 		s := newYAMLSource(source, docs)
 		root := docs[targets[op.document].sourceIndex].Content[0]
@@ -139,6 +151,49 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 	return source, nil
 }
 
+// wrapperError refuses a document that holds several workloads, a List or a
+// YAML list of manifests, which makes their indexes stop matching documents.
+type wrapperError struct{ wrapper string }
+
+func (e wrapperError) Error() string {
+	return "unsupported YAML edit: resources inside " + e.wrapper
+}
+
+// wrapperAwareWorkloadDocuments maps the workloads of a file that has a List
+// or a YAML list of manifests to their documents with the scanner's own
+// mapping, cautils.WorkloadDocuments, instead of refusing the whole file. A
+// workload with no document of its own (a List member) or sharing one with
+// other workloads (an item of a YAML list) gets a wrapped target that no edit
+// may touch. Every other workload keeps its own document, so the separate
+// documents beside a List can still be fixed. When the mapping can't be read,
+// the file is refused as before.
+func wrapperAwareWorkloadDocuments(source string, docs []yaml.Node, refusal error) ([]manifestDocument, error) {
+	mapping, err := cautils.WorkloadDocuments([]byte(source))
+	if err != nil {
+		return nil, refusal
+	}
+	workloadsPerDocument := make(map[int]int, len(mapping))
+	for _, document := range mapping {
+		workloadsPerDocument[document]++
+	}
+	targets := make([]manifestDocument, len(mapping))
+	for i, document := range mapping {
+		if document < 0 || workloadsPerDocument[document] > 1 {
+			targets[i] = manifestDocument{sourceIndex: -1, wrapped: true}
+			continue
+		}
+		if document >= len(docs) || len(docs[document].Content) == 0 {
+			return nil, refusal
+		}
+		var obj map[string]any
+		if err := docs[document].Content[0].Decode(&obj); err != nil {
+			return nil, refusal
+		}
+		targets[i] = manifestDocument{sourceIndex: document, identity: manifestIdentityOf(obj)}
+	}
+	return targets, nil
+}
+
 // Scanner paths index the workloads produced by a file, not empty documents.
 // Keep this translation within remediation. Generic YAML remains supported
 // for the public editor's existing callers and fixtures when no workload exists.
@@ -157,7 +212,7 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 		// workload indexes stop matching documents. Refuse it like a List.
 		var items []any
 		if n.Kind == yaml.SequenceNode && n.Decode(&items) == nil && sequenceHoldsManifest(items) {
-			return nil, fmt.Errorf("unsupported YAML edit: resources inside a YAML list")
+			return nil, wrapperError{wrapper: "a YAML list"}
 		}
 		var obj map[string]any
 		// Valid non-workload YAML may use complex keys. Keep it in nonempty
@@ -168,7 +223,7 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 			name, _ := metadata["name"].(string)
 			generateName, _ := metadata["generateName"].(string)
 			if kind == "List" || (strings.HasSuffix(kind, "List") && name == "" && generateName == "") {
-				return nil, fmt.Errorf("unsupported YAML edit: resources inside a List wrapper")
+				return nil, wrapperError{wrapper: "a List wrapper"}
 			}
 			if objectsenvelopes.NewObject(obj) != nil {
 				doc.identity = manifestIdentityOf(obj)
