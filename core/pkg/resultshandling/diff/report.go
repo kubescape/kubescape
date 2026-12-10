@@ -27,38 +27,78 @@ import (
 var ErrEncryptedReport = errors.New("cannot diff encrypted report: decrypt first with 'kubescape decrypt'")
 
 // encryptedValuePrefix starts every value kubescape scan --encrypt encrypts
-// with the report's data key (reportcrypto's ciphertext envelope). The wrapped
-// data key in encryptionMetadata.encryptedDEK uses a different envelope,
-// ENC[ARGON2ID_AES256_GCM,...], and kubescape decrypt deliberately keeps it, so
-// it is not a sign that a report is still encrypted: only a remaining
-// ciphertext is.
+// with the report's data key (reportcrypto's ciphertext envelope). kubescape
+// decrypt deliberately keeps the wrapped data key in
+// metadata.encryptionMetadata.encryptedDEK, so that one field is not a sign
+// that a report is still encrypted: only a remaining ciphertext elsewhere is.
+// Current releases wrap the key in ENC[ARGON2ID_AES256_GCM,...], but releases
+// before the Argon2id key derivation wrapped it in this same envelope.
 const encryptedValuePrefix = "ENC[AES256_GCM,"
 
 // containsCiphertext reports whether any JSON string in data, a key or a value,
-// still holds an encryptedValuePrefix ciphertext. A literal match is found by a
-// plain byte search. JSON can also spell the prefix with \u escapes
-// ("\u0045NC[..."), and no shorter escape stands for any of its characters,
-// so only a report containing \u is decoded token by token to compare the
-// strings as they decode. A report that is not valid JSON is left to the
-// parser to reject.
+// still holds an encryptedValuePrefix ciphertext, other than the wrapped data
+// key at metadata.encryptionMetadata.encryptedDEK. A report holding neither the
+// prefix nor a \u escape can't hold one, since no shorter JSON escape stands
+// for any of its characters; any other report is decoded token by token, to
+// compare strings as they decode ("\u0045NC[...") and to know where each
+// string sits. A report that is not valid JSON is left to the parser to reject.
 func containsCiphertext(data []byte) bool {
-	if bytes.Contains(data, []byte(encryptedValuePrefix)) {
-		return true
-	}
-	if !bytes.Contains(data, []byte(`\u`)) {
+	if !bytes.Contains(data, []byte(encryptedValuePrefix)) && !bytes.Contains(data, []byte(`\u`)) {
 		return false
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	// Keep numbers as text: converting one such as 1e1000 to float64 fails,
 	// and that error would end the scan before a ciphertext further on.
 	decoder.UseNumber()
+	// path holds a frame for each open object or array; key is the name of the
+	// object member being read, and expectKey whether the next token is a name.
+	type frame struct {
+		object    bool
+		expectKey bool
+		key       string
+	}
+	var path []frame
+	valueDone := func() {
+		if n := len(path); n > 0 && path[n-1].object {
+			path[n-1].expectKey = true
+		}
+	}
+	isWrappedDEK := func() bool {
+		return len(path) == 3 &&
+			path[0].object && path[0].key == "metadata" &&
+			path[1].object && path[1].key == "encryptionMetadata" &&
+			path[2].object && path[2].key == "encryptedDEK"
+	}
 	for {
 		token, err := decoder.Token()
 		if err != nil {
 			return false
 		}
-		if s, ok := token.(string); ok && strings.Contains(s, encryptedValuePrefix) {
-			return true
+		switch t := token.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				path = append(path, frame{object: true, expectKey: true})
+			case '[':
+				path = append(path, frame{})
+			default:
+				path = path[:len(path)-1]
+				valueDone()
+			}
+		case string:
+			if n := len(path); n > 0 && path[n-1].object && path[n-1].expectKey {
+				if strings.Contains(t, encryptedValuePrefix) {
+					return true
+				}
+				path[n-1].key, path[n-1].expectKey = t, false
+				continue
+			}
+			if strings.Contains(t, encryptedValuePrefix) && !isWrappedDEK() {
+				return true
+			}
+			valueDone()
+		default:
+			valueDone()
 		}
 	}
 }

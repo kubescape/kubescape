@@ -712,6 +712,38 @@ func TestCompute_RejectsEncryptedReports(t *testing.T) {
 			}`,
 		},
 		{
+			name: "encrypted evidence beside a legacy wrapped key",
+			report: `{
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}, "evidence": [{"value": "ENC[AES256_GCM,nonce,ciphertext]"}]}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"metadata": {"encryptionMetadata": {"encryptedDEK": "ENC[AES256_GCM,legacy-nonce,legacy-ciphertext]"}}
+			}`,
+		},
+		{
+			name: "encrypted value beside the wrapped key in encryptionMetadata",
+			report: `{
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"metadata": {"encryptionMetadata": {"encryptedDEK": "ENC[AES256_GCM,legacy-nonce,legacy-ciphertext]", "futureField": "ENC[AES256_GCM,nonce,ciphertext]"}}
+			}`,
+		},
+		{
+			name: "encryptedDEK field outside metadata.encryptionMetadata",
+			report: `{
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"futureField": {"metadata": {"encryptionMetadata": {"encryptedDEK": "ENC[AES256_GCM,nonce,ciphertext]"}}}
+			}`,
+		},
+		{
+			name: "encrypted values in a list at the wrapped key's path",
+			report: `{
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"metadata": {"encryptionMetadata": {"encryptedDEK": ["ENC[AES256_GCM,nonce,ciphertext]"]}}
+			}`,
+		},
+		{
 			name: "encrypted resource ID",
 			report: `{
 				"results": [{"resourceID": "path=pod.yaml/api=v1/default/Pod/ENC[AES256_GCM,nonce,cipher]", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
