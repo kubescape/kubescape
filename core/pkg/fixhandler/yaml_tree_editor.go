@@ -164,12 +164,18 @@ func (e wrapperError) Error() string {
 // mapping, cautils.WorkloadDocuments, instead of refusing the whole file. A
 // workload with no document of its own (a List member) or sharing one with
 // other workloads (an item of a YAML list) gets a wrapped target that no edit
-// may touch. Every other workload keeps its own document, so the separate
-// documents beside a List can still be fixed. When the mapping can't be read,
-// the file is refused as before.
+// may touch. It keeps the identity the loader reads for it, so that
+// verifyFixTargets still refuses a fix whose resource has a duplicate inside
+// the wrapper. Every other workload keeps its own document, so the separate
+// documents beside a List can still be fixed. When the mapping or the
+// workloads can't be read, the file is refused as before.
 func wrapperAwareWorkloadDocuments(source string, docs []yaml.Node, refusal error) ([]manifestDocument, error) {
 	mapping, err := cautils.WorkloadDocuments([]byte(source))
 	if err != nil {
+		return nil, refusal
+	}
+	loaded, err := cautils.LoadedWorkloads([]byte(source))
+	if err != nil || len(loaded) != len(mapping) {
 		return nil, refusal
 	}
 	workloadsPerDocument := make(map[int]int, len(mapping))
@@ -179,7 +185,7 @@ func wrapperAwareWorkloadDocuments(source string, docs []yaml.Node, refusal erro
 	targets := make([]manifestDocument, len(mapping))
 	for i, document := range mapping {
 		if document < 0 || workloadsPerDocument[document] > 1 {
-			targets[i] = manifestDocument{sourceIndex: -1, wrapped: true}
+			targets[i] = manifestDocument{sourceIndex: -1, identity: manifestIdentityOf(loaded[i].GetObject()), wrapped: true}
 			continue
 		}
 		if document >= len(docs) || len(docs[document].Content) == 0 {

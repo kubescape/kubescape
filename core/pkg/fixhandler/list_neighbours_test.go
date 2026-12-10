@@ -222,3 +222,21 @@ func TestPrepareResourcesToFix_WithdrawsAOneMemberListBesideAPod(t *testing.T) {
 	assert.Equal(t, strings.SplitN(oneMemberListThenPod, "---\n", 2)[0], list)
 	assert.Contains(t, solo, "privileged: false")
 }
+
+// A wrapped resource can't be edited, but it still counts for the duplicate
+// check: a fix for a Pod with a namesake inside a List or a YAML list beside it
+// is refused, since applying the file would let the unfixed copy win.
+func TestYAMLTreeEditor_RefusesADuplicateInsideAWrapper(t *testing.T) {
+	soloDoc := strings.SplitN(listThenPod, "---\n", 2)[1]
+	soloItem := "- apiVersion: v1\n  kind: Pod\n  metadata:\n    name: solo\n  spec:\n    hostPID: true\n"
+	for name, source := range map[string]string{
+		"List":      soloDoc + "---\napiVersion: v1\nkind: List\nitems:\n" + soloItem,
+		"YAML list": soloDoc + "---\n" + soloItem,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := YAMLTreeEditor{}.ApplyFixes(context.Background(), source, []ResourceFixInfo{soloPodFix(0)})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "duplicate identity")
+		})
+	}
+}
