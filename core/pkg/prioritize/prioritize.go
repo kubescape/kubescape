@@ -100,9 +100,13 @@ func DefaultWeights() Weights {
 
 // Finding is one vulnerability in one container of a workload.
 type Finding struct {
-	ID       string `json:"id"`
-	Package  string `json:"package"`
-	Version  string `json:"version,omitempty"`
+	ID      string `json:"id"`
+	Package string `json:"package"`
+	Version string `json:"version,omitempty"`
+	// Type and PURL tell apart packages with the same name and version,
+	// such as two Maven artifacts with different group IDs.
+	Type     string `json:"package_type,omitempty"`
+	PURL     string `json:"purl,omitempty"`
 	Severity string `json:"severity"`
 	Fixable  bool   `json:"fixable"`
 	FixedIn  string `json:"fixed_in,omitempty"`
@@ -258,15 +262,16 @@ func sortFindings(f []ScoredFinding) {
 	})
 }
 
-// dedupe drops repeated findings (same CVE, package, version and container),
-// which grype reports when one package matches through several sources. A
+// dedupe drops repeated findings (same CVE, package, version, type, PURL and
+// container), which grype reports when one package matches through several
+// sources. A
 // repeat that is loaded or fixable wins, so the strongest evidence is kept.
 func dedupe(in []Finding) []Finding {
-	type key struct{ id, pkg, version, container string }
+	type key struct{ id, pkg, version, pkgType, purl, container string }
 	index := make(map[key]int, len(in))
 	out := make([]Finding, 0, len(in))
 	for _, f := range in {
-		k := key{f.ID, f.Package, f.Version, f.Container}
+		k := key{f.ID, f.Package, f.Version, f.Type, f.PURL, f.Container}
 		i, seen := index[k]
 		if !seen {
 			index[k] = len(out)
