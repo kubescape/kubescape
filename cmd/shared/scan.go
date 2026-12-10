@@ -391,7 +391,9 @@ func validateAttackScenarioViewFlags(cmd *cobra.Command, scanInfo *cautils.ScanI
 			return fmt.Errorf("--%s is a posture-result filter or gate and is not defined for --view=%s", flagName, cautils.AttackScenarioViewType)
 		}
 	}
-	for _, flagName := range []string{"include-namespaces", "exclude-namespaces", "exceptions", "omit-raw-resources"} {
+	for _, flagName := range []string{
+		"include-controls", "skip-controls", "include-namespaces", "exclude-namespaces", "exceptions", "omit-raw-resources",
+	} {
 		if commandFlagChanged(cmd, flagName) {
 			return fmt.Errorf("--%s changes posture collection or report semantics and is not supported with --view=%s", flagName, cautils.AttackScenarioViewType)
 		}
@@ -413,6 +415,12 @@ func validateAttackScenarioViewFlags(cmd *cobra.Command, scanInfo *cautils.ScanI
 	}
 	if scanInfo.ExcludedNamespaces != "" {
 		return fmt.Errorf("--exclude-namespaces changes posture collection semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.IncludeControls != "" {
+		return fmt.Errorf("--include-controls changes posture collection semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.SkipControls != "" {
+		return fmt.Errorf("--skip-controls changes posture collection semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
 	}
 	if scanInfo.UseExceptions != "" {
 		return fmt.Errorf("--exceptions changes posture result semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)

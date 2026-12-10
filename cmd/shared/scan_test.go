@@ -205,6 +205,20 @@ func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *te
 			cmd.Flags().StringVar(&info.ExcludedNamespaces, "exclude-namespaces", "", "")
 			require.NoError(t, cmd.Flags().Set("exclude-namespaces", "kube-system"))
 		}, wantErr: "--exclude-namespaces changes posture collection"},
+		{name: "include controls", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.IncludeControls, "include-controls", "", "")
+			require.NoError(t, cmd.Flags().Set("include-controls", "C-0001"))
+		}, wantErr: "--include-controls changes posture collection"},
+		{name: "skip controls", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.SkipControls, "skip-controls", "", "")
+			require.NoError(t, cmd.Flags().Set("skip-controls", "C-0001"))
+		}, wantErr: "--skip-controls changes posture collection"},
+		{name: "include controls value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.IncludeControls = "C-0001"
+		}, wantErr: "--include-controls changes posture collection"},
+		{name: "skip controls value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.SkipControls = "C-0001"
+		}, wantErr: "--skip-controls changes posture collection"},
 		{name: "include kinds value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
 			info.IncludeKinds = "Deployment"
 		}, wantErr: "--include-kinds changes posture collection"},
