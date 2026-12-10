@@ -32,6 +32,7 @@ const (
 	manifestCompletionComplete  = "complete"
 
 	loadedReasonRelevancyOff = "the workload's report is not filtered (relevancy is off), so Kubescape does not know which packages are loaded"
+	loadedReasonImageOnly    = "Kubescape has only the image's full report for this container (relevancy is off, or its runtime profile is not ready yet), so it does not know which packages are loaded"
 	loadedReasonProfiling    = "runtime profiling of this container is not complete, so a package not seen loaded yet may still be loaded"
 )
 
@@ -155,8 +156,17 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 	if err != nil {
 		return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list VulnerabilityManifest objects: %v", err), map[string]any{"resource_type": "VulnerabilityManifest"})
 	}
-	findingsByWorkload, notes := findingsFromManifests(manifests.Items, namespace, minSeverity)
-	warnings := append([]string(nil), notes...)
+	// With relevancy off, and before a container's runtime profile is ready,
+	// kubevuln stores only the image's report, which names no workload; the
+	// workload's VulnerabilityManifestSummary is what links it to that report.
+	var warnings []string
+	summaries, err := listManifestSummaries(ctx, ksClient.VulnerabilityManifestSummaries(""))
+	if err != nil {
+		summaries = nil
+		warnings = append(warnings, fmt.Sprintf("could not list VulnerabilityManifestSummary objects (%v), so workloads that have only their image's report are not ranked", err))
+	}
+	findingsByWorkload, notes := findingsFromManifests(manifests.Items, summaries, namespace, minSeverity)
+	warnings = append(warnings, notes...)
 
 	result := map[string]any{
 		"scope":            map[string]any{"namespace": scopeName(namespace), "min_severity": minSeverity.String()},
@@ -273,9 +283,16 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 // per image, a full report with every vulnerability. A vulnerability in the
 // full report is "yes" when the filtered report has it, "no" when it does not
 // and that report is complete, and "unknown" while the container is still
-// being profiled. A workload report that is not filtered (relevancy turned
-// off) gives "unknown" for all its findings.
-func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, namespace string, minSeverity vulnexposure.Severity) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
+// being profiled. A workload report that is not filtered gives "unknown" for
+// all its findings.
+//
+// With relevancy off, and before a container's runtime profile is ready,
+// kubevuln stores only the image's full report, which names no workload. The
+// workload's VulnerabilityManifestSummary (its WLID and container name, and
+// spec.vulnerabilitiesRef.all naming that report) links the two, so a
+// workload container with a summary and no report of its own is ranked from
+// its image's report, with "unknown" for every finding.
+func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
 	fullByImage := map[string]*storagev1beta1.VulnerabilityManifest{}
 	for i := range items {
 		m := &items[i]
@@ -290,7 +307,12 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, namespa
 	// Two copies of a package (say, Go's stdlib in two binaries) can carry
 	// the same CVE at different versions; only the loaded copy is "yes".
 	type matchKey struct{ id, pkg, version string }
+	type containerKey struct {
+		workload  vulnexposure.Workload
+		container string
+	}
 	out := map[vulnexposure.Workload][]prioritize.Finding{}
+	covered := map[containerKey]bool{}
 	var missingFull []string
 	for i := range items {
 		m := &items[i]
@@ -299,6 +321,7 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, namespa
 			continue
 		}
 		container := m.Annotations[manifestContainerAnnotation]
+		covered[containerKey{w, container}] = true
 		filtered := m.Labels[manifestContextLabel] == manifestContextFiltered
 
 		if !filtered {
@@ -344,7 +367,42 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, namespa
 		}
 	}
 
+	reportByName := make(map[string]*storagev1beta1.VulnerabilityManifest, len(items))
+	for i := range items {
+		reportByName[items[i].Namespace+"/"+items[i].Name] = &items[i]
+	}
+	var missingImage []string
+	for i := range summaries {
+		s := &summaries[i]
+		w, isWorkload := workloadFromWlidAnnotation(s.Annotations)
+		if !isWorkload || (namespace != "" && w.Namespace != namespace) {
+			continue
+		}
+		container := s.Annotations[manifestContainerAnnotation]
+		key := containerKey{w, container}
+		if covered[key] {
+			continue // ranked from the workload's own report above
+		}
+		ref := s.Spec.Vulnerabilities.ImageVulnerabilitiesObj
+		image := reportByName[ref.Namespace+"/"+ref.Name]
+		if ref.Name == "" || image == nil {
+			missingImage = append(missingImage, fmt.Sprintf("%s/%s/%s", w.Namespace, w.Name, container))
+			continue
+		}
+		covered[key] = true
+		for _, match := range image.Spec.Payload.Matches {
+			if f, ok := findingFromMatch(match, minSeverity, container, prioritize.LoadedUnknown); ok {
+				f.LoadedReason = loadedReasonImageOnly
+				out[w] = append(out[w], f)
+			}
+		}
+	}
+
 	var notes []string
+	if len(missingImage) > 0 {
+		sort.Strings(missingImage)
+		notes = append(notes, fmt.Sprintf("the image report a VulnerabilityManifestSummary names is missing for %d container(s), so they are not ranked: %s", len(missingImage), strings.Join(missingImage, ", ")))
+	}
 	if len(missingFull) > 0 {
 		sort.Strings(missingFull)
 		notes = append(notes, fmt.Sprintf("the full image report is missing for %d container(s), so only their loaded vulnerabilities are ranked: %s", len(missingFull), strings.Join(missingFull, ", ")))
