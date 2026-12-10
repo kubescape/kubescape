@@ -394,6 +394,9 @@ func TestWriteWebhookOutput_IncompleteAllFormats(t *testing.T) {
 // or add table lines/columns. Regression for the gap where escapeMD only
 // handled "|" and "\n" and the table/pretty writers printed raw strings.
 func TestWebhookOutput_NeutralizesManifestStrings(t *testing.T) {
+	// The pretty writer emits ANSI when FORCE_COLOR=1, which would trip the
+	// control-character checks below for reasons unrelated to manifest values.
+	clearColorEnvForWebhookTest(t)
 	const (
 		injectedLink = "[pwn](https://evil.example)"
 		bel          = "\a"   // C0 bell
