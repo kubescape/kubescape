@@ -1,0 +1,226 @@
+package mcpserver
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
+	"github.com/kubescape/kubescape/v4/core/pkg/vulnexposure"
+	"github.com/mark3labs/mcp-go/mcp"
+)
+
+const (
+	findWorkloadsDefaultLimit = 20
+	findWorkloadsMaxLimit     = 100
+)
+
+const findWorkloadsByPackageNote = "One row per workload container and package version. " +
+	"vulnerabilities counts every vulnerability Kubescape stored for the package, whatever its severity. " +
+	"loaded is yes when at least one of them is in the container's filtered (relevancy) report, " +
+	"no when none is and runtime profiling is complete, and unknown when relevancy is off or profiling is still running."
+
+func createFindWorkloadsByPackageTool(ksServer *KubescapeMcpserver) {
+	tool := mcp.NewTool("find_workloads_by_package",
+		mcp.WithDescription("Answer \"which workloads run package X, and is it loaded?\" from the vulnerability reports Kubescape has already stored, "+
+			"for example after a new advisory for a widely used library. "+
+			"Returns one row per workload container and package version, with the number of stored vulnerabilities in that package and whether the package is loaded at runtime. "+
+			"Read-only; it never starts a scan. Use namespace and version to narrow the answer rather than raising limit."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithString("package", mcp.Required(), mcp.Description("Package name to look for (case-insensitive), e.g. openssl")),
+		mcp.WithString("version", mcp.Description("Only match this version or versions that start with it, e.g. 3.0 matches 3.0.7 (optional)")),
+		mcp.WithString("namespace", mcp.Description("Only search workloads in this namespace (optional; omit for the whole cluster)")),
+		mcp.WithNumber("limit", mcp.Description(fmt.Sprintf("How many workload rows to return, 1 to %d (default %d)", findWorkloadsMaxLimit, findWorkloadsDefaultLimit))),
+	)
+
+	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]any)
+		if !ok || args == nil {
+			args = map[string]any{}
+		}
+		packageName, toolErr := mcpRequiredStringArg(args, "package")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		versionPrefix, toolErr := mcpStringArg(args, "version")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		namespace, toolErr := mcpStringArg(args, "namespace")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		limit, toolErr := boundedIntArg(args, "limit", findWorkloadsDefaultLimit, 1, findWorkloadsMaxLimit)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+
+		params := url.Values{
+			"package":   {packageName},
+			"version":   {versionPrefix},
+			"namespace": {namespace},
+			"limit":     {strconv.Itoa(limit)},
+		}
+		return ksServer.doAnalysis(ctx, "find_workloads_by_package", params, func(ctx context.Context) *mcp.CallToolResult {
+			return ksServer.findWorkloadsByPackage(ctx, packageName, versionPrefix, namespace, limit)
+		}), nil
+	})
+}
+
+// packageRowKey identifies one workload container running one version of a
+// package. A workload can run several versions of the same package (say, two
+// Go binaries), so the version is part of the row.
+type packageRowKey struct {
+	namespace string
+	kind      string
+	name      string
+	container string
+	version   string
+}
+
+type packageRow struct {
+	vulnerabilities int
+	loadedYes       int
+	loadedUnknown   int
+}
+
+// loadedState collapses the loaded signal of the package's vulnerabilities:
+// any loaded one makes the package loaded, and a partial profile keeps
+// "unknown" rather than claiming the package is unused.
+func (r packageRow) loadedState() prioritize.Loaded {
+	switch {
+	case r.loadedYes > 0:
+		return prioritize.LoadedYes
+	case r.loadedUnknown > 0:
+		return prioritize.LoadedUnknown
+	default:
+		return prioritize.LoadedNo
+	}
+}
+
+func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, packageName, versionPrefix, namespace string, limit int) *mcp.CallToolResult {
+	ksClient, err := ksServer.getKsClient()
+	if err != nil {
+		return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubescape storage: %v", err), nil)
+	}
+
+	// Every severity is kept here: the question is which workloads contain
+	// the package, not which findings are urgent.
+	manifests, err := listExposureManifests(ctx, ksClient.VulnerabilityManifests(""))
+	if err != nil {
+		return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list VulnerabilityManifest objects: %v", err), map[string]any{"resource_type": "VulnerabilityManifest"})
+	}
+	// With relevancy off, and before a container's runtime profile is ready,
+	// kubevuln stores only the image's report, which names no workload; the
+	// workload's VulnerabilityManifestSummary is what links it to that report.
+	var notes []string
+	summaries, err := listManifestSummaries(ctx, ksClient.VulnerabilityManifestSummaries(""))
+	if err != nil {
+		summaries = nil
+		notes = append(notes, fmt.Sprintf("could not list VulnerabilityManifestSummary objects (%v), so workloads that have only their image's report are not matched", err))
+	}
+	findingsByWorkload, manifestNotes := findingsFromManifests(manifests.Items, summaries, namespace, vulnexposure.SeverityUnknown)
+	notes = append(notes, manifestNotes...)
+
+	rows := map[packageRowKey]*packageRow{}
+	for w, findings := range findingsByWorkload {
+		for _, f := range findings {
+			if !strings.EqualFold(f.Package, packageName) {
+				continue
+			}
+			if versionPrefix != "" && !strings.HasPrefix(f.Version, versionPrefix) {
+				continue
+			}
+			key := packageRowKey{namespace: w.Namespace, kind: w.Kind, name: w.Name, container: f.Container, version: f.Version}
+			row := rows[key]
+			if row == nil {
+				row = &packageRow{}
+				rows[key] = row
+			}
+			row.vulnerabilities++
+			switch f.Loaded {
+			case prioritize.LoadedYes:
+				row.loadedYes++
+			case prioritize.LoadedUnknown:
+				row.loadedUnknown++
+			}
+		}
+	}
+
+	result := map[string]any{
+		"scope": map[string]any{"package": packageName, "version": versionPrefix, "namespace": scopeName(namespace)},
+		"note":  findWorkloadsByPackageNote,
+	}
+	if len(rows) == 0 {
+		result["total"], result["returned"], result["truncated"] = 0, 0, false
+		result["items"] = []any{}
+		if len(notes) > 0 {
+			result["warnings"] = notes
+		}
+		return marshalToolResult(result)
+	}
+
+	keys := make([]packageRowKey, 0, len(rows))
+	for key := range rows {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		if a.namespace != b.namespace {
+			return a.namespace < b.namespace
+		}
+		if a.kind != b.kind {
+			return a.kind < b.kind
+		}
+		if a.name != b.name {
+			return a.name < b.name
+		}
+		if a.container != b.container {
+			return a.container < b.container
+		}
+		return a.version < b.version
+	})
+
+	byLoaded := map[string]int{"yes": 0, "no": 0, "unknown": 0}
+	byNamespace := map[string]int{}
+	workloads := map[vulnexposure.Workload]struct{}{}
+	for _, key := range keys {
+		byLoaded[string(rows[key].loadedState())]++
+		byNamespace[key.namespace]++
+		workloads[vulnexposure.Workload{Namespace: key.namespace, Kind: key.kind, Name: key.name}] = struct{}{}
+	}
+
+	shown := keys
+	if len(shown) > limit {
+		shown = shown[:limit]
+		if namespace == "" && len(byNamespace) > 1 {
+			result["narrow_with"] = map[string]any{"namespace": byNamespace}
+		}
+	}
+	items := make([]map[string]any, 0, len(shown))
+	for _, key := range shown {
+		row := rows[key]
+		items = append(items, map[string]any{
+			"namespace":       key.namespace,
+			"kind":            key.kind,
+			"name":            key.name,
+			"container":       key.container,
+			"version":         key.version,
+			"loaded":          row.loadedState(),
+			"vulnerabilities": row.vulnerabilities,
+		})
+	}
+	result["counts"] = map[string]any{"workloads": len(workloads), "rows": len(keys), "by_loaded": byLoaded}
+	result["total"] = len(keys)
+	result["returned"] = len(items)
+	result["truncated"] = len(items) < len(keys)
+	result["items"] = items
+	if len(notes) > 0 {
+		result["warnings"] = notes
+	}
+	return marshalToolResult(result)
+}
