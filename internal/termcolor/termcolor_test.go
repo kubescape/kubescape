@@ -69,6 +69,7 @@ func TestEnvLevel(t *testing.T) {
 		{name: "FORCE_COLOR out of int range", forceColor: ptr("99999999999999999999"), wantLevel: gchalk.LevelAnsi16m, wantSet: true},
 		{name: "FORCE_COLOR not a number", forceColor: ptr("yes"), wantLevel: gchalk.LevelNone, wantSet: true},
 		{name: "FORCE_COLOR out of int range with trailing text", forceColor: ptr("99999999999999999999x"), wantLevel: gchalk.LevelNone, wantSet: true},
+		{name: "FORCE_COLOR garbage string", forceColor: ptr("garbage"), wantLevel: gchalk.LevelNone, wantSet: true},
 		{name: "FORCE_COLOR negative out of int range", forceColor: ptr("-99999999999999999999"), wantLevel: gchalk.LevelBasic, wantSet: true},
 		{name: "FORCE_COLOR negative out of int range with trailing text", forceColor: ptr("-99999999999999999999x"), wantLevel: gchalk.LevelNone, wantSet: true},
 		{name: "FORCE_COLOR sign only", forceColor: ptr("+"), wantLevel: gchalk.LevelNone, wantSet: true},
@@ -106,6 +107,8 @@ func TestEnabled(t *testing.T) {
 		{name: "FORCE_COLOR on a non-file writer", env: map[string]string{"FORCE_COLOR": "1"}, want: true},
 		{name: "FORCE_COLOR=0 on a terminal", env: map[string]string{"FORCE_COLOR": "0"}, tty: true, file: true, want: false},
 		{name: "FORCE_COLOR=false on a terminal", env: map[string]string{"FORCE_COLOR": "false"}, tty: true, file: true, want: false},
+		{name: "FORCE_COLOR=garbage on a terminal", env: map[string]string{"FORCE_COLOR": "garbage"}, tty: true, file: true, want: false},
+		{name: "FORCE_COLOR=garbage on a redirected writer", env: map[string]string{"FORCE_COLOR": "garbage"}, want: false},
 		{name: "NO_COLOR on a terminal", env: map[string]string{"NO_COLOR": "1"}, tty: true, file: true, want: false},
 		{name: "empty NO_COLOR on a terminal", env: map[string]string{"NO_COLOR": ""}, tty: true, file: true, want: true},
 		{name: "empty FORCE_COLOR on a file that is not a terminal", env: map[string]string{"FORCE_COLOR": ""}, file: true, want: false},
@@ -200,13 +203,59 @@ func TestBuilder(t *testing.T) {
 
 	t.Run("colored builder stays plain when the terminal cannot handle ANSI sequences", func(t *testing.T) {
 		clearEnv(t)
-		// A Windows console with VT processing off, where gchalk left color off.
-		t.Setenv("FORCE_COLOR", "200")
-		gchalk.SetLevel(gchalk.LevelNone)
-		orig := virtualTerminal
-		t.Cleanup(func() { virtualTerminal = orig })
-		virtualTerminal = func() bool { return false }
-		assert.Equal(t, gchalk.LevelNone, Builder(true).GetLevel())
+		for _, initLevel := range []gchalk.ColorLevel{gchalk.LevelNone, gchalk.LevelAnsi256} {
+			for _, val := range []string{"1", "200"} {
+				t.Setenv("FORCE_COLOR", val)
+				gchalk.SetLevel(initLevel)
+				orig := virtualTerminal
+				t.Cleanup(func() { virtualTerminal = orig })
+				virtualTerminal = func() bool { return false }
+				b := Builder(true)
+				assert.Equal(t, gchalk.LevelNone, b.GetLevel())
+				assert.Equal(t, "plain", b.Red("plain"))
+			}
+		}
+	})
+
+	t.Run("malformed FORCE_COLOR stays plain even with colored=false policy", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("FORCE_COLOR", "garbage")
+		gchalk.SetLevel(gchalk.LevelAnsi256)
+		assert.False(t, Enabled(&bytes.Buffer{}))
+		b := Builder(Enabled(&bytes.Buffer{}))
+		assert.Equal(t, gchalk.LevelNone, b.GetLevel())
+		assert.Equal(t, "plain", b.Green("plain"))
+	})
+
+	t.Run("BuilderFor inspects wrapped writer and enforces unsupported console safety", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("FORCE_COLOR", "1")
+
+		orig := virtualTerminalWriter
+		t.Cleanup(func() { virtualTerminalWriter = orig })
+
+		for _, tc := range []struct {
+			name      string
+			initLevel gchalk.ColorLevel
+			wantLevel gchalk.ColorLevel
+		}{
+			{name: "from LevelNone", initLevel: gchalk.LevelNone, wantLevel: gchalk.LevelBasic},
+			{name: "from positive global level", initLevel: gchalk.LevelAnsi256, wantLevel: gchalk.LevelAnsi256},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gchalk.SetLevel(tc.initLevel)
+
+				virtualTerminalWriter = func(io.Writer) bool { return false }
+				b := BuilderFor(&wrapper{w: &bytes.Buffer{}}, true)
+				assert.Equal(t, gchalk.LevelNone, b.GetLevel())
+				assert.Equal(t, "ok", b.Green("ok"))
+
+				virtualTerminalWriter = func(io.Writer) bool { return true }
+				b2 := BuilderFor(&wrapper{w: &bytes.Buffer{}}, true)
+				assert.Equal(t, tc.wantLevel, b2.GetLevel())
+				assert.Contains(t, b2.Green("ok"), "\x1b[")
+			})
+		}
 	})
 
 	t.Run("colored builder colors when gchalk turned color off at startup", func(t *testing.T) {

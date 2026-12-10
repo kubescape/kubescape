@@ -16,6 +16,7 @@ import (
 	"github.com/jwalton/gchalk"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 )
 
 const (
@@ -32,7 +33,7 @@ var webhookLimitations = []string{
 	"Indeterminate means available information could not decide the match (for example matchConditions, unknown namespace labels, or matchPolicy Equivalent).",
 }
 
-func writeWebhookOutput(report *analysisReport, format, outputFile string, verbose bool, inputFiles []string, fallbackOut io.Writer) (retErr error) {
+func writeWebhookOutput(report *analysisReport, format, outputFile string, verbose bool, inputFiles []string, stdinFile *os.File, fallbackOut io.Writer) (retErr error) {
 	if report == nil || report.Analysis == nil {
 		return errors.New("webhook coverage analysis is empty")
 	}
@@ -43,8 +44,12 @@ func writeWebhookOutput(report *analysisReport, format, outputFile string, verbo
 	// never create or truncate the destination.
 	switch format {
 	case "pretty-printer":
-		useColor := outputFile == "" && shouldColor(fallbackOut)
-		renderErr = writePretty(&buf, report.Analysis, verbose, useColor)
+		out := fallbackOut
+		if out == nil {
+			out = os.Stdout
+		}
+		useColor := outputFile == "" && termcolor.Enabled(out)
+		renderErr = renderPretty(&buf, report.Analysis, verbose, termcolor.BuilderFor(out, useColor))
 	case "table":
 		renderErr = writeTable(&buf, report.Analysis, verbose)
 	case "json":
@@ -72,7 +77,7 @@ func writeWebhookOutput(report *analysisReport, format, outputFile string, verbo
 		return err
 	}
 
-	if err := ensureOutputNotInputManifest(outputFile, inputFiles); err != nil {
+	if err := ensureOutputNotInputManifest(outputFile, inputFiles, stdinFile); err != nil {
 		return err
 	}
 	if dir, _ := filepath.Split(outputFile); dir != "" {
@@ -99,7 +104,7 @@ func writeWebhookOutput(report *analysisReport, format, outputFile string, verbo
 	return fileToClose.Close()
 }
 
-func ensureOutputNotInputManifest(outputFile string, inputFiles []string) error {
+func ensureOutputNotInputManifest(outputFile string, inputFiles []string, stdinFile *os.File) error {
 	outAbs, err := filepath.Abs(filepath.Clean(outputFile))
 	if err != nil {
 		return nil
@@ -107,8 +112,8 @@ func ensureOutputNotInputManifest(outputFile string, inputFiles []string) error 
 	outReal := canonicalPath(outAbs)
 	outInfo, outStatErr := os.Stat(outputFile)
 
-	if outStatErr == nil {
-		if stdinInfo, err := os.Stdin.Stat(); err == nil && stdinInfo.Mode().IsRegular() && os.SameFile(outInfo, stdinInfo) {
+	if outStatErr == nil && stdinFile != nil {
+		if stdinInfo, err := stdinFile.Stat(); err == nil && stdinInfo.Mode().IsRegular() && os.SameFile(outInfo, stdinInfo) {
 			return fmt.Errorf("refusing to overwrite input file read from stdin (%q)", outputFile)
 		}
 	}
@@ -184,30 +189,14 @@ func openSafeOutputFile(outputFile string) (*os.File, error) {
 // --- Pretty Printer ---
 
 func writePretty(w io.Writer, a *webhookcoverage.Analysis, verbose, color bool) error {
-	bold := func(s string) string {
-		if color {
-			return gchalk.Bold(s)
-		}
-		return s
-	}
-	green := func(s string) string {
-		if color {
-			return gchalk.Green(s)
-		}
-		return s
-	}
-	red := func(s string) string {
-		if color {
-			return gchalk.Red(s)
-		}
-		return s
-	}
-	yellow := func(s string) string {
-		if color {
-			return gchalk.Yellow(s)
-		}
-		return s
-	}
+	return renderPretty(w, a, verbose, termcolor.BuilderFor(w, color))
+}
+
+func renderPretty(w io.Writer, a *webhookcoverage.Analysis, verbose bool, chalk *gchalk.Builder) error {
+	bold := chalk.Bold
+	green := chalk.Green
+	red := chalk.Red
+	yellow := chalk.Yellow
 
 	fmt.Fprintln(w, bold("Admission Webhook Coverage Analysis"))
 	fmt.Fprintf(w, "Operation:      %s\n", a.Operation)

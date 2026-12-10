@@ -16,9 +16,10 @@ import (
 // isTerminal, isCygwinTerminal and virtualTerminal are vars so tests can stand
 // in for a terminal.
 var (
-	isTerminal       = isatty.IsTerminal
-	isCygwinTerminal = isatty.IsCygwinTerminal
-	virtualTerminal  = supportsVirtualTerminal
+	isTerminal            = isatty.IsTerminal
+	isCygwinTerminal      = isatty.IsCygwinTerminal
+	virtualTerminal       = supportsVirtualTerminal
+	virtualTerminalWriter = supportsVirtualTerminalWriter
 )
 
 // maxUnwrap bounds how many writer wrappers Enabled looks through.
@@ -83,23 +84,31 @@ func isInteger(s string) bool {
 // gchalk sets its global level once at startup and turns color off for any
 // NO_COLOR, including an empty one, so styling through the package-level
 // gchalk functions can disagree with Enabled. When colored is false the
-// builder emits plain text. When colored is true it starts from gchalk's
-// level, or basic color if gchalk left color off and the terminal handles ANSI
-// sequences (on Windows this turns ANSI processing on), and then raises it to
-// the level FORCE_COLOR sets if that is higher (gchalk ignores values it
-// cannot parse, such as 200). A terminal that cannot handle ANSI sequences
-// gets plain text.
+// builder emits plain text. When colored is true and the terminal handles ANSI
+// sequences (or output is redirected to a pipe/disk file on Windows; on Windows
+// consoles this turns ANSI processing on if supported), it starts from gchalk's
+// level (or basic color if gchalk left color off), and then raises it to the
+// level FORCE_COLOR sets if that is higher (gchalk ignores values it cannot
+// parse, such as 200). An unsupported console or non-console character device
+// gets plain text even if gchalk's global level is already positive.
 func Builder(colored bool) *gchalk.Builder {
+	return BuilderFor(nil, colored)
+}
+
+// BuilderFor behaves like Builder while inspecting w directly when w unwraps to
+// an *os.File (falling back to standard output otherwise).
+func BuilderFor(w io.Writer, colored bool) *gchalk.Builder {
 	if !colored {
+		return gchalk.New(gchalk.ForceLevel(gchalk.LevelNone))
+	}
+	// Check w's capability unconditionally—even when gchalk's global level is
+	// already positive from startup stdout—so an unsupported device or console
+	// handle (such as NUL or a legacy console) never receives raw ANSI escapes.
+	if !virtualTerminalWriter(w) {
 		return gchalk.New(gchalk.ForceLevel(gchalk.LevelNone))
 	}
 	level := gchalk.GetLevel()
 	if level <= gchalk.LevelNone {
-		// gchalk left color off, so it may not have turned on ANSI processing
-		// for a Windows console either. Check that before raising the level.
-		if !virtualTerminal() {
-			return gchalk.New(gchalk.ForceLevel(gchalk.LevelNone))
-		}
 		level = gchalk.LevelBasic
 	}
 	if envLevel, ok := EnvLevel(); ok && envLevel > level {

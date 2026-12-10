@@ -280,3 +280,120 @@ func TestCoverageCmd_IncompleteAnalysisReturnsExitError(t *testing.T) {
 		assert.Contains(t, out.String(), "broken-mutating")
 	})
 }
+
+func TestCoverageCmd_VerdictFilterDoesNotSuppressGates(t *testing.T) {
+	whDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(whDir, "wh.yaml"), []byte(sampleValidatingWebhook), 0o600))
+
+	t.Run("verdict matched does not suppress fail-on-not-matched", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "workloads.yaml"), []byte(sampleWorkloads), 0o600))
+
+		var out bytes.Buffer
+		cmd := GetWebhookCmd()
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"coverage", dir, "--webhooks", whDir, "--verdict", "matched", "--fail-on-not-matched", "--format", "json"})
+
+		err := cmd.Execute()
+		var exitErr *shared.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		assert.Equal(t, 1, exitErr.Code)
+		assert.Contains(t, err.Error(), "2 not_matched")
+
+		// Displayed output still honors --verdict matched.
+		var rep jsonReport
+		require.NoError(t, json.Unmarshal(out.Bytes(), &rep))
+		require.Len(t, rep.Workloads, 1)
+		assert.Equal(t, "api", rep.Workloads[0].Name)
+	})
+
+	t.Run("verdict matched does not suppress fail-on-indeterminate", func(t *testing.T) {
+		dir := t.TempDir()
+		manifests := `apiVersion: v1
+kind: Namespace
+metadata:
+  name: prod
+  labels:
+    env: prod
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: prod
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: canary
+  namespace: unknown-ns
+`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "workloads.yaml"), []byte(manifests), 0o600))
+
+		var out bytes.Buffer
+		cmd := GetWebhookCmd()
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"coverage", dir, "--webhooks", whDir, "--verdict", "matched", "--fail-on-indeterminate", "--format", "json"})
+
+		err := cmd.Execute()
+		var exitErr *shared.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		assert.Equal(t, 1, exitErr.Code)
+		assert.Contains(t, err.Error(), "1 indeterminate")
+
+		var rep jsonReport
+		require.NoError(t, json.Unmarshal(out.Bytes(), &rep))
+		require.Len(t, rep.Workloads, 1)
+		assert.Equal(t, "api", rep.Workloads[0].Name)
+	})
+}
+
+func TestCoverageCmd_OutputStdinIdentityCheckOnlyWhenReadingStdin(t *testing.T) {
+	dir := t.TempDir()
+	whPath := filepath.Join(dir, "wh.yaml")
+	wlPath := filepath.Join(dir, "workloads.yaml")
+	reportPath := filepath.Join(dir, "report.json")
+	require.NoError(t, os.WriteFile(whPath, []byte(sampleValidatingWebhook), 0o600))
+	require.NoError(t, os.WriteFile(wlPath, []byte(sampleWorkloads), 0o600))
+	require.NoError(t, os.WriteFile(reportPath, []byte("previous-report"), 0o600))
+
+	t.Run("explicit manifest path allows redirected stdin pointing to output file", func(t *testing.T) {
+		inFile, err := os.Open(reportPath)
+		require.NoError(t, err)
+		defer func() { _ = inFile.Close() }()
+
+		origStdin := os.Stdin
+		os.Stdin = inFile
+		t.Cleanup(func() { os.Stdin = origStdin })
+
+		cmd := GetWebhookCmd()
+		cmd.SetIn(inFile)
+		cmd.SetArgs([]string{"coverage", wlPath, "--webhooks", whPath, "--format", "json", "--output", reportPath})
+
+		require.NoError(t, cmd.Execute())
+		written, readErr := os.ReadFile(reportPath)
+		require.NoError(t, readErr)
+		var rep jsonReport
+		require.NoError(t, json.Unmarshal(written, &rep))
+		assert.True(t, rep.Complete)
+	})
+
+	t.Run("stdin dash input refuses overwriting the file read from stdin", func(t *testing.T) {
+		stdinManifest := filepath.Join(dir, "stdin-manifest.yaml")
+		require.NoError(t, os.WriteFile(stdinManifest, []byte(sampleWorkloads), 0o600))
+
+		inFile, err := os.Open(stdinManifest)
+		require.NoError(t, err)
+		defer func() { _ = inFile.Close() }()
+
+		cmd := GetWebhookCmd()
+		cmd.SetIn(inFile)
+		cmd.SetArgs([]string{"coverage", "-", "--webhooks", whPath, "--format", "json", "--output", stdinManifest})
+
+		err = cmd.Execute()
+		require.ErrorContains(t, err, "refusing to overwrite input file read from stdin")
+		preserved, readErr := os.ReadFile(stdinManifest)
+		require.NoError(t, readErr)
+		assert.Equal(t, sampleWorkloads, string(preserved))
+	})
+}
