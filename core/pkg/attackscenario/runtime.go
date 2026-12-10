@@ -968,7 +968,9 @@ type crdSchemaVersion struct {
 
 func schemaFieldsState(object map[string]any, paths [][]string) (bool, bool, string) {
 	var schemas []crdSchemaVersion
-	incomplete := false
+	// A CRD that preserves unknown fields stores fields its schemas don't
+	// list, so a field missing from every schema may still be accepted.
+	incomplete := preservesUnknownFields(object)
 	if versions, found, _ := unstructured.NestedSlice(object, "spec", "versions"); found {
 		for _, version := range versions {
 			if row, ok := version.(map[string]any); ok {
@@ -1023,6 +1025,22 @@ func schemaFieldsState(object map[string]any, paths [][]string) (bool, bool, str
 		open = open || schemaHasOpenFields(version.schema)
 	}
 	return false, open, ""
+}
+
+// preservesUnknownFields reports whether a CRD keeps the fields its schemas
+// don't list: spec.preserveUnknownFields is true, or unset on a v1beta1 CRD,
+// where it defaults to true. apiextensions v1 still serves true for a CRD that
+// was created through v1beta1 and never changed it.
+func preservesUnknownFields(object map[string]any) bool {
+	if preserve, set, err := unstructured.NestedBool(object, "spec", "preserveUnknownFields"); set && err == nil {
+		return preserve
+	}
+	if apiVersion, _, _ := unstructured.NestedString(object, "apiVersion"); apiVersion == "apiextensions.k8s.io/v1beta1" {
+		return true
+	}
+	// spec.validation is the v1beta1-only shape of a CRD schema.
+	_, legacy, _ := unstructured.NestedMap(object, "spec", "validation", "openAPIV3Schema")
+	return legacy
 }
 
 func schemaHasOpenFields(value any) bool {
