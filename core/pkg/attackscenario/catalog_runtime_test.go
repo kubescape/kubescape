@@ -3,6 +3,8 @@ package attackscenario
 import (
 	"fmt"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 func TestCatalogRBACAndAdmissionProviders(t *testing.T) {
@@ -78,6 +80,23 @@ func TestCatalogWorkloadCapabilities(t *testing.T) {
 		if result.Value != True {
 			t.Fatalf("mode %s = %#v, want TRUE", mode, result)
 		}
+	}
+}
+
+func TestCatalogWorkloadCapabilitiesAcceptTypedScanContainers(t *testing.T) {
+	pod := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"namespace": "team", "name": "host"},
+		"spec": map[string]any{},
+	})
+	privileged := true
+	pod.GetObject()["spec"].(map[string]any)["containers"] = []corev1.Container{{
+		Name: "host", Image: "example.invalid/host", SecurityContext: &corev1.SecurityContext{Privileged: &privileged},
+	}}
+	session := testSession(pod)
+	markListed(session, podRequirement, deploymentRequirement, statefulSetRequirement, daemonSetRequirement, replicaSetRequirement, cronJobRequirement, jobRequirement)
+	result := newFullRuntime(session).Evaluate("workload.templateCapability", map[string]any{"mode": "host-control"})
+	if result.Value != True {
+		t.Fatalf("typed scan containers = %#v, want TRUE", result)
 	}
 }
 

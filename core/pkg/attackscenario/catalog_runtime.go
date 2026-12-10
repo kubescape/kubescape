@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -419,25 +420,17 @@ func containsAny(values []string, candidates ...string) bool {
 	return false
 }
 
-func workloadPodSpec(resource workloadinterface.IMetadata) (map[string]any, bool) {
-	object := resource.GetObject()
-	var fields []string
-	switch resource.GetKind() {
-	case "Pod":
-		fields = []string{"spec"}
-	case "CronJob":
-		fields = []string{"spec", "jobTemplate", "spec", "template", "spec"}
-	case "Job", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet":
-		fields = []string{"spec", "template", "spec"}
-	default:
+func workloadPodSpec(resource workloadinterface.IMetadata) (*corev1.PodSpec, bool) {
+	workload, ok := resource.(workloadinterface.IBasicWorkload)
+	if !ok {
 		return nil, false
 	}
-	spec, found, err := unstructured.NestedMap(object, fields...)
-	return spec, err == nil && found
+	spec, err := workload.GetPodSpec()
+	return spec, err == nil && spec != nil
 }
 
-func (r *KubescapeRuntime) templateServiceAccountReadsSecrets(namespace string, spec map[string]any) bool {
-	name, _, _ := unstructured.NestedString(spec, "serviceAccountName")
+func (r *KubescapeRuntime) templateServiceAccountReadsSecrets(namespace string, spec *corev1.PodSpec) bool {
+	name := spec.ServiceAccountName
 	if name == "" {
 		name = "default"
 	}
@@ -451,72 +444,56 @@ func (r *KubescapeRuntime) templateServiceAccountReadsSecrets(namespace string, 
 	return false
 }
 
-func templateHasHostControl(spec map[string]any) bool {
-	for _, field := range []string{"hostNetwork", "hostPID", "hostIPC"} {
-		if value, found, _ := unstructured.NestedBool(spec, field); found && value {
-			return true
-		}
+func templateHasHostControl(spec *corev1.PodSpec) bool {
+	if spec.HostNetwork || spec.HostPID || spec.HostIPC {
+		return true
 	}
-	for _, field := range []string{"containers", "initContainers", "ephemeralContainers"} {
-		containers, _, _ := unstructured.NestedSlice(spec, field)
-		for _, raw := range containers {
-			container, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			if privileged, found, _ := unstructured.NestedBool(container, "securityContext", "privileged"); found && privileged {
+	for _, containers := range [][]corev1.Container{spec.Containers, spec.InitContainers} {
+		for i := range containers {
+			securityContext := containers[i].SecurityContext
+			if securityContext != nil && securityContext.Privileged != nil && *securityContext.Privileged {
 				return true
 			}
 		}
 	}
-	volumes, _, _ := unstructured.NestedSlice(spec, "volumes")
-	for _, raw := range volumes {
-		volume, ok := raw.(map[string]any)
-		if !ok {
-			continue
+	for i := range spec.EphemeralContainers {
+		securityContext := spec.EphemeralContainers[i].SecurityContext
+		if securityContext != nil && securityContext.Privileged != nil && *securityContext.Privileged {
+			return true
 		}
-		if _, found, _ := unstructured.NestedString(volume, "hostPath", "path"); found {
+	}
+	for i := range spec.Volumes {
+		if spec.Volumes[i].HostPath != nil {
 			return true
 		}
 	}
 	return false
 }
 
-func templateWritesStaticManifest(spec map[string]any) bool {
+func templateWritesStaticManifest(spec *corev1.PodSpec) bool {
 	staticVolumes := map[string]bool{}
-	volumes, _, _ := unstructured.NestedSlice(spec, "volumes")
-	for _, raw := range volumes {
-		volume, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		path, found, _ := unstructured.NestedString(volume, "hostPath", "path")
-		name, nameFound, _ := unstructured.NestedString(volume, "name")
-		if found && nameFound && (path == "/etc/kubernetes/manifests" || strings.HasPrefix(path, "/etc/kubernetes/manifests/")) {
-			staticVolumes[name] = true
+	for i := range spec.Volumes {
+		volume := spec.Volumes[i]
+		if volume.HostPath != nil && (volume.HostPath.Path == "/etc/kubernetes/manifests" || strings.HasPrefix(volume.HostPath.Path, "/etc/kubernetes/manifests/")) {
+			staticVolumes[volume.Name] = true
 		}
 	}
 	if len(staticVolumes) == 0 {
 		return false
 	}
-	for _, field := range []string{"containers", "initContainers", "ephemeralContainers"} {
-		containers, _, _ := unstructured.NestedSlice(spec, field)
-		for _, raw := range containers {
-			container, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			mounts, _, _ := unstructured.NestedSlice(container, "volumeMounts")
-			for _, rawMount := range mounts {
-				mount, ok := rawMount.(map[string]any)
-				if !ok {
-					continue
-				}
-				name, _, _ := unstructured.NestedString(mount, "name")
-				readOnly, found, _ := unstructured.NestedBool(mount, "readOnly")
-				if staticVolumes[name] && (!found || !readOnly) {
+	for _, containers := range [][]corev1.Container{spec.Containers, spec.InitContainers} {
+		for i := range containers {
+			for _, mount := range containers[i].VolumeMounts {
+				if staticVolumes[mount.Name] && !mount.ReadOnly {
 					return true
 				}
+			}
+		}
+	}
+	for i := range spec.EphemeralContainers {
+		for _, mount := range spec.EphemeralContainers[i].VolumeMounts {
+			if staticVolumes[mount.Name] && !mount.ReadOnly {
+				return true
 			}
 		}
 	}
