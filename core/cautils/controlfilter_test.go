@@ -418,3 +418,74 @@ func TestEffectiveControlIDs(t *testing.T) {
 		assert.Nil(t, ids)
 	})
 }
+func TestFilterFrameworkControls_PaddedControlIDAliases(t *testing.T) {
+	frameworks := []reporthandling.Framework{{
+		PortalBase: armotypes.PortalBase{Name: "nsa"},
+		Controls: []reporthandling.Control{
+			{ControlID: "C-0013", PortalBase: armotypes.PortalBase{Name: "Non-root containers"}},
+			{ControlID: "C-0211", PortalBase: armotypes.PortalBase{Name: "Apply Security Context"}},
+		},
+	}}
+
+	t.Run("include accepts unpadded alias", func(t *testing.T) {
+		filtered, err := FilterFrameworkControls(frameworks, nil, []string{"C-13"})
+		require.NoError(t, err)
+		require.Len(t, filtered[0].Controls, 1)
+		assert.Equal(t, "C-0013", filtered[0].Controls[0].ControlID)
+	})
+
+	t.Run("skip accepts unpadded alias", func(t *testing.T) {
+		filtered, err := FilterFrameworkControls(frameworks, []string{"C-13"}, nil)
+		require.NoError(t, err)
+		require.Len(t, filtered[0].Controls, 1)
+		assert.Equal(t, "C-0211", filtered[0].Controls[0].ControlID)
+	})
+
+	t.Run("include accepts padded alias for unpadded control", func(t *testing.T) {
+		fw := []reporthandling.Framework{{Controls: []reporthandling.Control{{ControlID: "C-13"}}}}
+		filtered, err := FilterFrameworkControls(fw, nil, []string{"C-0013"})
+		require.NoError(t, err)
+		require.Len(t, filtered[0].Controls, 1)
+		assert.Equal(t, "C-13", filtered[0].Controls[0].ControlID)
+	})
+}
+
+func TestFilterFrameworkControls_AmbiguousPaddedControlIDAlias(t *testing.T) {
+	frameworks := []reporthandling.Framework{{
+		PortalBase: armotypes.PortalBase{Name: "nsa"},
+		Controls: []reporthandling.Control{
+			{ControlID: "C-0013", PortalBase: armotypes.PortalBase{Name: "Non-root containers"}},
+			{ControlID: "C-00013", PortalBase: armotypes.PortalBase{Name: "Some other control"}},
+			{ControlID: "C-0211", PortalBase: armotypes.PortalBase{Name: "Apply Security Context"}},
+		},
+	}}
+
+	t.Run("include rejects ambiguous alias", func(t *testing.T) {
+		_, err := FilterFrameworkControls(frameworks, nil, []string{"C-13"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ambiguous")
+		assert.Contains(t, err.Error(), "c-00013")
+		assert.Contains(t, err.Error(), "c-0013")
+	})
+
+	t.Run("skip rejects ambiguous alias", func(t *testing.T) {
+		_, err := FilterFrameworkControls(frameworks, []string{"C-13"}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ambiguous")
+	})
+
+	t.Run("exact id wins when ambiguous alias exists", func(t *testing.T) {
+		filtered, err := FilterFrameworkControls(frameworks, nil, []string{"C-0013"})
+		require.NoError(t, err)
+		require.Len(t, filtered[0].Controls, 1)
+		assert.Equal(t, "C-0013", filtered[0].Controls[0].ControlID)
+	})
+
+	t.Run("exact id wins for skip when ambiguous alias exists", func(t *testing.T) {
+		filtered, err := FilterFrameworkControls(frameworks, []string{"C-0013"}, nil)
+		require.NoError(t, err)
+		require.Len(t, filtered[0].Controls, 2)
+		assert.Equal(t, "C-00013", filtered[0].Controls[0].ControlID)
+		assert.Equal(t, "C-0211", filtered[0].Controls[1].ControlID)
+	})
+}

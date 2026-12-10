@@ -193,3 +193,40 @@ func TestExcludeControlsMarksEveryAliasOfAMatchedControl(t *testing.T) {
 	assert.Equal(t, []string{"C-0002"}, controlIDs(result.policies))
 	assert.Empty(t, result.unmatched)
 }
+
+func TestExcludeControls_PaddedControlIDAliases(t *testing.T) {
+	policies := []reporthandling.Framework{{
+		Controls: []reporthandling.Control{
+			testControl("C-0013", "Non-root containers"),
+			testControl("C-0211", "Apply Security Context"),
+		},
+	}}
+
+	result, err := excludeControls(policies, []string{"C-13"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.excluded)
+	assert.Equal(t, []string{"C-0211"}, controlIDs(result.policies))
+}
+
+func TestExcludeControls_AmbiguousPaddedControlIDAlias(t *testing.T) {
+	policies := []reporthandling.Framework{{
+		Controls: []reporthandling.Control{
+			testControl("C-0013", "Non-root containers"),
+			testControl("C-00013", "Some other control"),
+			testControl("C-0211", "Apply Security Context"),
+		},
+	}}
+
+	t.Run("rejects ambiguous alias", func(t *testing.T) {
+		_, err := excludeControls(policies, []string{"C-13"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ambiguous")
+	})
+
+	t.Run("exact id wins when ambiguous alias exists", func(t *testing.T) {
+		result, err := excludeControls(policies, []string{"C-0013"})
+		require.NoError(t, err)
+		assert.Equal(t, 1, result.excluded)
+		assert.Equal(t, []string{"C-00013", "C-0211"}, controlIDs(result.policies))
+	})
+}
