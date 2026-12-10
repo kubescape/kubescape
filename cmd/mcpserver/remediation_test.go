@@ -873,7 +873,7 @@ func TestRemediationTools_ControlIDDescriptions(t *testing.T) {
 			require.True(t, ok, "control_ids should describe report matching")
 			assert.Contains(t, path, "With path,")
 			assert.Contains(t, path, "must resolve in the policy catalog")
-			assert.Contains(t, path, "Preserve the catalog's zero-padding")
+			assert.Contains(t, path, "equivalent zero-padding when unambiguous")
 			assert.Contains(t, report, "ignoring case and surrounding whitespace")
 			assert.Contains(t, report, "regardless of zero-padding")
 
