@@ -133,10 +133,12 @@ func (s *serverState) setNotBusyLocked(id string) {
 // it not busy, all under one lock, so Status never sees a finished scan that
 // is neither busy nor recorded. If DELETE /v1/scan accepted a cancellation
 // before this point, the scan is recorded as cancelled whatever outcome the
-// caller computed: the caller has already been told it was cancelled. finish
-// returns the recorded outcome, which the caller must use for its response
-// and callback so all of them agree.
-func (s *serverState) finish(id, outcome, errMsg string) scanOutcome {
+// caller computed: the caller has already been told it was cancelled. When
+// the recorded outcome is cancelled, removeResults runs before the scan stops
+// being busy, so /v1/results never serves the results of a cancelled scan.
+// finish returns the recorded outcome, which the caller must use for its
+// response and callback so all of them agree.
+func (s *serverState) finish(id, outcome, errMsg string, removeResults func()) scanOutcome {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	if entry, ok := s.statusID[id]; ok {
@@ -145,6 +147,9 @@ func (s *serverState) finish(id, outcome, errMsg string) scanOutcome {
 		}
 		// Release without marking: the scan has stopped running.
 		entry.cancel()
+	}
+	if outcome == scanOutcomeCancelled && removeResults != nil {
+		removeResults()
 	}
 	if s.outcomes == nil {
 		s.outcomes = make(map[string]scanOutcome)

@@ -212,7 +212,7 @@ func TestScanOutcomesAreBounded(t *testing.T) {
 	for i := range maxScanOutcomes + 1 {
 		id := fmt.Sprintf("scan-%d", i)
 		s.setBusy(id, func() {})
-		s.finish(id, scanOutcomeSucceeded, "")
+		s.finish(id, scanOutcomeSucceeded, "", nil)
 	}
 
 	_, ok := s.outcome("scan-0")
@@ -306,5 +306,96 @@ func TestUncancelledScanIsRecordedAsSucceeded(t *testing.T) {
 	assert.NotContains(t, body, "error")
 	assert.Equal(t, utilsapisv1.ResultsV1ScanResponseType, r.Type)
 	assert.Equal(t, callbackStatusCompleted, callback.Status)
+	assert.FileExists(t, results)
+}
+
+// A cancellation accepted after executeScan's initial check, but before
+// finish, must not let a concurrent /v1/results serve the cancelled results.
+func TestCancelledResultsAreRemovedBeforeScanStopsBeingBusy(t *testing.T) {
+	withTempOutputDirs(t)
+	h := &HTTPHandler{state: newServerState()}
+	id := uuid.NewString()
+	results := filepath.Join(OutputDir, id+printer.JsonOutputExt)
+	require.NoError(t, os.WriteFile(results, []byte("{}"), 0o600))
+	// The scan returned nil and passed the initial check as succeeded.
+	h.state.setBusy(id, func() {})
+	// DELETE /v1/scan is accepted before terminal publication.
+	require.True(t, h.state.cancel(id))
+
+	got := make(chan *httptest.ResponseRecorder, 1)
+	final := h.state.finish(id, scanOutcomeSucceeded, "", func() {
+		// Runs under the state lock, so read the map directly.
+		_, busy := h.state.statusID[id]
+		assert.True(t, busy, "results must be removed while the scan is still busy")
+		go func() {
+			w := httptest.NewRecorder()
+			h.GetResults(w, httptest.NewRequest(http.MethodGet, "/v1/results?id="+id, nil))
+			got <- w
+		}()
+		removeResultsFile(id)
+	})
+	assert.Equal(t, scanOutcomeCancelled, final.outcome)
+
+	var w *httptest.ResponseRecorder
+	select {
+	case w = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no results response within 5s")
+	}
+	assert.Equal(t, http.StatusNoContent, w.Code)
+	var resp utilsmetav1.Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), w.Body.String())
+	assert.NotEqual(t, utilsapisv1.ResultsV1ScanResponseType, resp.Type)
+	_, err := os.Stat(results)
+	assert.True(t, os.IsNotExist(err), "the results of a cancelled scan must be removed, stat err = %v", err)
+	assert.Equal(t, "cancelled", statusBody(t, h, id)["outcome"])
+}
+
+// Through executeScan, a cancellation that only finish observes leaves no
+// results for /v1/results to serve.
+func TestResultsOfCancelledScanAreNotServed(t *testing.T) {
+	t.Setenv(callbackAllowlistEnv, "127.0.0.1/32")
+	withTempOutputDirs(t)
+	h := &HTTPHandler{state: newServerState()}
+	id := uuid.NewString()
+	results := filepath.Join(OutputDir, id+printer.JsonOutputExt)
+	stubScan(t, func(context.Context, *cautils.ScanInfo, []cautils.PolicyIdentifier, string, bool) (*reporthandlingv2.PostureReport, error) {
+		require.NoError(t, os.WriteFile(results, []byte("{}"), 0o600))
+		require.True(t, h.state.cancel(id))
+		return nil, nil
+	})
+
+	runWithCallback(t, h, id)
+
+	w := httptest.NewRecorder()
+	h.GetResults(w, httptest.NewRequest(http.MethodGet, "/v1/results?id="+id, nil))
+	assert.Equal(t, http.StatusNoContent, w.Code)
+	var resp utilsmetav1.Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), w.Body.String())
+	assert.NotEqual(t, utilsapisv1.ResultsV1ScanResponseType, resp.Type)
+	_, err := os.Stat(results)
+	assert.True(t, os.IsNotExist(err), "the results of a cancelled scan must be removed, stat err = %v", err)
+}
+
+// Without a cancellation, /v1/results serves the scan's results.
+func TestResultsOfUncancelledScanAreServed(t *testing.T) {
+	t.Setenv(callbackAllowlistEnv, "127.0.0.1/32")
+	withTempOutputDirs(t)
+	h := &HTTPHandler{state: newServerState()}
+	id := uuid.NewString()
+	results := filepath.Join(OutputDir, id+printer.JsonOutputExt)
+	stubScan(t, func(context.Context, *cautils.ScanInfo, []cautils.PolicyIdentifier, string, bool) (*reporthandlingv2.PostureReport, error) {
+		require.NoError(t, os.WriteFile(results, []byte("{}"), 0o600))
+		return nil, nil
+	})
+
+	runWithCallback(t, h, id)
+
+	w := httptest.NewRecorder()
+	h.GetResults(w, httptest.NewRequest(http.MethodGet, "/v1/results?id="+id+"&keep=true", nil))
+	assert.Equal(t, http.StatusOK, w.Code)
+	var resp utilsmetav1.Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), w.Body.String())
+	assert.Equal(t, utilsapisv1.ResultsV1ScanResponseType, resp.Type)
 	assert.FileExists(t, results)
 }
