@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 )
 
@@ -75,5 +76,51 @@ func TestDirectEscalationEdgesForPrimitiveBoundedRejectsServiceAccountNameProduc
 	)
 	if !truncated || len(edges) != 0 {
 		t.Fatalf("bounded service-account impersonation = (%d edges, truncated=%t), want product rejected before expansion", len(edges), truncated)
+	}
+}
+
+func TestDirectEscalationEdgesForPrimitiveBoundedRejectsBindRulePayload(t *testing.T) {
+	granted := make([]rbacv1.PolicyRule, 64)
+	for i := range granted {
+		granted[i] = rule([]string{""}, []string{"secrets"}, []string{"get"}, []string{fmt.Sprintf("secret-%03d", i)})
+	}
+	idx := NewIndex(nil, []rbacv1.ClusterRole{clusterRole("wide", granted...)}, nil, nil, nil)
+	direct := []ScopedRule{
+		{Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterroles"}, []string{"bind"}, []string{"wide"})},
+		{Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"rolebindings"}, []string{"create"}, nil)},
+	}
+	namespaces := make([]string, 64)
+	for i := range namespaces {
+		namespaces[i] = fmt.Sprintf("tenant-%03d", i)
+	}
+
+	edges, truncated := idx.DirectEscalationEdgesForPrimitiveInNamespacesBounded(
+		sa("dev", "actor"), direct, PrimitiveBindVerb, namespaces, 256,
+	)
+	if !truncated || len(edges) != 0 {
+		t.Fatalf("bounded bind payload = (%d edges, truncated=%t), want rejection before ScopedRule expansion", len(edges), truncated)
+	}
+}
+
+func TestDirectEscalationEdgesForPrimitiveBoundedRejectsAssignmentSearchWork(t *testing.T) {
+	serviceAccounts := make([]corev1.ServiceAccount, 32)
+	for i := range serviceAccounts {
+		serviceAccounts[i] = saObj(fmt.Sprintf("tenant-%03d", i), "target")
+	}
+	names := make([]string, 64)
+	for i := range names {
+		names[i] = fmt.Sprintf("pod-%03d", i)
+	}
+	idx := NewIndex(nil, nil, nil, nil, serviceAccounts)
+	direct := []ScopedRule{
+		{Rule: rule([]string{""}, []string{"pods"}, []string{"create"}, names)},
+		{Rule: rule([]string{""}, []string{"pods"}, []string{"patch"}, nil)},
+	}
+
+	edges, truncated := idx.DirectEscalationEdgesForPrimitiveBounded(
+		sa("dev", "actor"), direct, PrimitiveAssignServiceAccount, 256,
+	)
+	if !truncated || len(edges) != 0 {
+		t.Fatalf("bounded assignment search = (%d edges, truncated=%t), want rejection before nested rule search", len(edges), truncated)
 	}
 }

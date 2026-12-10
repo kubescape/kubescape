@@ -296,6 +296,50 @@ func TestDirectEscalationFactUsesOnlyCollectedQueryNamespaceForNewBinding(t *tes
 	assertFactResult(t, runtime.Evaluate("rbac.directEscalationAllows", query), False, StatusEvaluated, "rbac_direct_escalation_not_found")
 }
 
+func TestDirectEscalationFactKeepsMissingNamespaceInventoryInconclusive(t *testing.T) {
+	objects := []workloadinterface.IMetadata{
+		testResource(serviceAccountObject("dev", "actor")),
+		testResource(clusterRoleObject("secret-reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)})),
+		testResource(clusterRoleObject("binder", []any{
+			policyRule([]any{"rbac.authorization.k8s.io"}, []any{"clusterroles"}, []any{"bind"}, []any{"secret-reader"}),
+			policyRule([]any{"rbac.authorization.k8s.io"}, []any{"rolebindings"}, []any{"create"}, nil),
+		})),
+		testResource(clusterRoleBindingObject("binder", "binder", "dev", "actor")),
+	}
+	query := map[string]any{
+		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
+		"primitive": "bind-verb", "verb": "get", "resource": "secrets", "namespace": "target",
+	}
+
+	incomplete := testSession(objects...)
+	markListed(incomplete, rbacRequirements...)
+	assertFactResult(t, newFullRuntime(incomplete).Evaluate("rbac.directEscalationAllows", query),
+		Unknown, StatusInputMissing, "collection_not_listed:namespaces")
+
+	complete := testSession(objects...)
+	markListed(complete, append(append([]gvrRequirement{}, rbacRequirements...), namespaceRequirement)...)
+	assertFactResult(t, newFullRuntime(complete).Evaluate("rbac.directEscalationAllows", query),
+		False, StatusEvaluated, "rbac_direct_escalation_not_found")
+}
+
+func TestDirectEscalationFactLetsPositiveRBACPathWinWithMissingNamespaceInventory(t *testing.T) {
+	session := testSession(
+		testResource(serviceAccountObject("dev", "actor")),
+		testResource(roleObject("target", "secret-reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)})),
+		testResource(clusterRoleObject("binder", []any{
+			policyRule([]any{"rbac.authorization.k8s.io"}, []any{"roles"}, []any{"bind"}, []any{"secret-reader"}),
+			policyRule([]any{"rbac.authorization.k8s.io"}, []any{"rolebindings"}, []any{"create"}, nil),
+		})),
+		testResource(clusterRoleBindingObject("binder", "binder", "dev", "actor")),
+	)
+	markListed(session, rbacRequirements...)
+	result := newFullRuntime(session).Evaluate("rbac.directEscalationAllows", map[string]any{
+		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
+		"primitive": "bind-verb", "verb": "get", "resource": "secrets", "namespace": "target",
+	})
+	assertFactResult(t, result, True, StatusEvaluated, "rbac_direct_escalation_grants_permission")
+}
+
 func TestDirectEscalationFactUsesCollectedQueryNamespaceForRoleRewrite(t *testing.T) {
 	session := testSession(
 		testResource(serviceAccountObject("dev", "actor")),
@@ -488,12 +532,13 @@ func TestDirectEscalationFactKeepsUnboundedIdentityTargetsUnknown(t *testing.T) 
 func TestDirectEscalationFactSkipsKnownOutOfScopeUncertainty(t *testing.T) {
 	session := testSession(
 		testResource(serviceAccountObject("builders", "actor")),
+		testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "tenant-b"}}),
 		testResource(roleObject("tenant-a", "rewriter", []any{
 			policyRule([]any{"rbac.authorization.k8s.io"}, []any{"roles"}, []any{"update", "escalate"}, nil),
 		})),
 		testResource(roleBindingObject("rewriter", "tenant-a", "Role", "rewriter", "builders", "actor")),
 	)
-	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	markListed(session, append(append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...), namespaceRequirement)...)
 	result := newFullRuntime(session).Evaluate("rbac.directEscalationAllows", map[string]any{
 		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "builders", "name": "actor"},
 		"primitive": "escalate-verb", "verb": "get", "resource": "secrets", "namespace": "tenant-b",
@@ -629,6 +674,50 @@ func TestDirectEscalationFactRecognizesSystemMastersTarget(t *testing.T) {
 		"primitive": "impersonate", "verb": "create", "resource": "pods",
 	})
 	assertFactResult(t, result, True, StatusEvaluated, "rbac_direct_escalation_reaches_superuser")
+	direct := runtime.Evaluate("rbac.directlyAllows", map[string]any{
+		"subject": map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
+		"verb":    "create", "resource": "pods",
+	})
+	assertFactResult(t, direct, False, StatusEvaluated, "rbac_rule_not_found")
+}
+
+func TestDirectRBACRecognizesSystemMastersAsSuperuser(t *testing.T) {
+	session := testSession()
+	markListed(session, rbacRequirements...)
+	result := newFullRuntime(session).Evaluate("rbac.directlyAllows", map[string]any{
+		"subject": map[string]any{"kind": "Group", "name": "system:masters"},
+		"verb":    "get", "resource": "secrets", "namespace": "target",
+	})
+	assertFactResult(t, result, True, StatusEvaluated, "rbac_superuser_allows")
+}
+
+func TestRoleRulesMutationExcludesSystemMastersActor(t *testing.T) {
+	session := testSession(
+		testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "target"}}),
+		testResource(clusterRoleObject("rewriter", []any{
+			policyRule([]any{"rbac.authorization.k8s.io"}, []any{"clusterroles"}, []any{"update", "escalate"}, nil),
+			policyRule([]any{"rbac.authorization.k8s.io"}, []any{"rolebindings"}, []any{"create"}, nil),
+		})),
+		testResource(map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding", "metadata": map[string]any{"name": "masters-rewriter"},
+			"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "rewriter"},
+			"subjects": []any{map[string]any{"kind": "Group", "name": "system:masters"}},
+		}),
+	)
+	markListed(session, append(append([]gvrRequirement{}, rbacRequirements...), namespaceRequirement)...)
+	runtime := newFullRuntime(session)
+	report := Evaluate([]Definition{builtInDefinition(t, "role-rules-mutation-to-secret-read")}, runtime, runtime, Options{}, "", "")
+	for _, result := range report.Results {
+		actor, _ := result.Bindings["actor"].(map[string]any)
+		subject, _ := actor["subject"].(map[string]any)
+		if subject["kind"] == "Group" && subject["name"] == "system:masters" {
+			if result.Verdict != False.String() || result.Reason != "excluded" {
+				t.Fatalf("system:masters result = %#v, want excluded FALSE", result)
+			}
+			return
+		}
+	}
+	t.Fatal("system:masters actor result not found")
 }
 
 func assertFactResult(t *testing.T, result FactResult, value Value, status, reason string) {

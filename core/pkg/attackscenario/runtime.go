@@ -772,6 +772,28 @@ func (r *KubescapeRuntime) hasCollectedNamespace(name string) bool {
 	return false
 }
 
+func (r *KubescapeRuntime) hasRBACNamespace(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, role := range r.inputs.Roles {
+		if role.Namespace == name {
+			return true
+		}
+	}
+	for _, binding := range r.inputs.RoleBindings {
+		if binding.Namespace == name {
+			return true
+		}
+	}
+	for _, serviceAccount := range r.inputs.ServiceAccounts {
+		if serviceAccount.Namespace == name {
+			return true
+		}
+	}
+	return false
+}
+
 func subjectValue(kind, namespace, name string) map[string]any {
 	return map[string]any{"kind": kind, "namespace": namespace, "name": name}
 }
@@ -1152,8 +1174,15 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 	}
 	directRules = uniqueScopedRules(directRules)
 	var additionalNamespaces []string
-	if query.namespace != "" && r.hasCollectedNamespace(query.namespace) {
-		additionalNamespaces = []string{query.namespace}
+	namespaceCollectionReason := ""
+	if query.namespace != "" {
+		if r.hasCollectedNamespace(query.namespace) {
+			additionalNamespaces = []string{query.namespace}
+		} else if !r.hasRBACNamespace(query.namespace) {
+			if complete, reason := r.collectionComplete(namespaceRequirement); !complete {
+				namespaceCollectionReason = reason
+			}
+		}
 	}
 	edges, truncated := r.rbac.DirectEscalationEdgesForPrimitiveInNamespacesBounded(subject, directRules, primitive, additionalNamespaces, maxAttackScenarioRBACEscalationNodes)
 	if truncated {
@@ -1252,6 +1281,9 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 		}
 		return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_escalation_target_incomplete", Evidence: uncertain, Details: map[string]any{}}
 	}
+	if namespaceCollectionReason != "" {
+		return unknownFact(namespaceCollectionReason, map[string]any{"fact": "rbac.directEscalationAllows", "namespace": query.namespace})
+	}
 	return falseFact("rbac_direct_escalation_not_found")
 }
 
@@ -1287,6 +1319,11 @@ func (r *KubescapeRuntime) evaluateRBAC(args map[string]any) FactResult {
 	resourceName, resourceNameOK := optionalStringArg(args, "resource_name")
 	if !namespaceOK || !scopeOK || !resourceNameOK || (scope != "" && scope != "cluster") || (scope == "cluster" && namespace != "") {
 		return invalidFact("invalid_rbac_query")
+	}
+	if rbacgraph.IsSuperuserSubject(subject) {
+		return trueFact("rbac_superuser_allows", []any{map[string]any{
+			"subject": subject.String(), "verb": verb, "apiGroup": group, "resource": resource, "namespace": namespace,
+		}})
 	}
 	if !r.rbacInputWithinBudget() {
 		return unknownFact("rbac_input_too_wide", map[string]any{"fact": "rbac.directlyAllows"})

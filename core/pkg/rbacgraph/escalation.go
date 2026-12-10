@@ -132,6 +132,20 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 		remaining -= left * right
 		return true
 	}
+	consumeFactors := func(factors ...int) bool {
+		product := 1
+		for _, factor := range factors {
+			if factor <= 0 {
+				return true
+			}
+			if product > remaining/factor {
+				return false
+			}
+			product *= factor
+		}
+		remaining -= product
+		return true
+	}
 	serviceAccounts := 0
 	for _, names := range idx.serviceAccountsByNS {
 		serviceAccounts += len(names)
@@ -165,19 +179,70 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 		if len(additionalNamespaces) > remaining {
 			return false
 		}
-		namespaces := len(idx.bindingNamespaces(subject, rules, additionalNamespaces))
+		namespaces := idx.bindingNamespaces(subject, rules, additionalNamespaces)
 		for _, scoped := range rules {
-			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "clusterroles", "bind") &&
-				!consumeProduct(len(idx.clusterRoles), namespaces+1) {
-				return false
+			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "clusterroles", "bind") {
+				names, restricted := namedResources(scoped.Rule)
+				targets := idx.matchingClusterRoles(names, restricted)
+				scopes := len(namespaces)
+				if scoped.Namespace == "" {
+					scopes++ // possible ClusterRoleBinding path
+				} else if slices.Contains(namespaces, scoped.Namespace) {
+					scopes = 1
+				} else {
+					scopes = 0
+				}
+				for _, target := range targets {
+					// Charge both the edge and every ScopedRule scopeRules would
+					// allocate on it before dispatching the expansion.
+					if !consumeProduct(scopes, len(target.Rules)+1) {
+						return false
+					}
+				}
 			}
-			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "roles", "bind") &&
-				!consume(len(idx.roles)) {
-				return false
+			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "roles", "bind") {
+				names, restricted := namedResources(scoped.Rule)
+				var targets []*rbacv1.Role
+				if scoped.Namespace == "" {
+					targets = idx.matchingRolesAnyNamespace(names, restricted)
+				} else {
+					targets = idx.matchingRoles(scoped.Namespace, names, restricted)
+				}
+				for _, target := range targets {
+					if !consume(len(target.Rules) + 1) {
+						return false
+					}
+				}
 			}
 		}
 	case PrimitiveAssignServiceAccount:
-		return consume(serviceAccounts)
+		if !consume(serviceAccounts) {
+			return false
+		}
+		namespaces := ruleNamespaces(idx, rules)
+		// assignServiceAccountEdges first derives capabilities from every rule
+		// and effective namespace, then applyCreatesWorkload searches create-name
+		// candidates against every patch rule. Bound both stages before dispatch.
+		if !consumeFactors(len(rules), max(1, len(namespaces)), len(serviceAccountWorkloads)) {
+			return false
+		}
+		for _, namespace := range namespaces {
+			for _, workload := range serviceAccountWorkloads {
+				if !consume(len(rules)) {
+					return false
+				}
+				candidateNames := 0
+				for _, scoped := range rules {
+					if inEffectIn(scoped, namespace) && ruleGrants(scoped.Rule, workload.apiGroup, workload.resource, "create") {
+						candidateNames += len(scoped.Rule.ResourceNames)
+					}
+				}
+				if !consume(len(rules)) || !consumeProduct(candidateNames, len(rules)) {
+					return false
+				}
+			}
+		}
+		return true
 	case PrimitiveMintServiceAccountToken:
 		for _, scoped := range rules {
 			if ruleGrantsSubresource(scoped.Rule, "", "serviceaccounts", "token", "create") && !consume(serviceAccounts) {
