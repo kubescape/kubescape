@@ -3,6 +3,7 @@ package lsp
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -11,6 +12,12 @@ import (
 
 	"go.lsp.dev/protocol"
 )
+
+// rootMap pairs a staged overlay path with the real path it stands in for.
+type rootMap struct {
+	staged string
+	real   string
+}
 
 // scanWithDirtyOverlay stages a temporary workspace overlay containing the
 // unsaved in-memory buffers of dirty open documents so scan-on-change can
@@ -52,10 +59,6 @@ func scanWithDirtyOverlay(
 	overlayRoot = canonical(overlayRoot)
 
 	// Map each staged root (or standalone file) back to its real path.
-	type rootMap struct {
-		staged string
-		real   string
-	}
 	var mappings []rootMap
 	var stagedInputs []string
 
@@ -141,12 +144,69 @@ func scanWithDirtyOverlay(
 		remapped.unreliable[pathKey(remapPath(p))] = struct{}{}
 	}
 	if len(remapped.reportBytes) > 0 {
-		for _, m := range mappings {
-			remapped.reportBytes = bytes.ReplaceAll(remapped.reportBytes, []byte(m.staged), []byte(m.real))
-			remapped.reportBytes = bytes.ReplaceAll(remapped.reportBytes, []byte(filepath.ToSlash(m.staged)), []byte(filepath.ToSlash(m.real)))
-		}
+		remapped.reportBytes = remapReportJSON(remapped.reportBytes, mappings)
 	}
 	return remapped, nil
+}
+
+// remapReportJSON rewrites staged overlay paths referenced in a serialized
+// report back to their real paths. It decodes the report, rewrites the string
+// values, and re-encodes it, so a real path containing a quote, backslash, or
+// other JSON metacharacter stays a valid document. A raw byte substitution - as
+// an unescaped remap would be - corrupts the report and makes quick-fix
+// planning fail. Numbers are decoded as json.Number and re-emitted verbatim so
+// integer precision is preserved, and the input is returned unchanged when it
+// is not a JSON document.
+func remapReportJSON(data []byte, mappings []rootMap) []byte {
+	if len(data) == 0 || len(mappings) == 0 {
+		return data
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var document any
+	if err := decoder.Decode(&document); err != nil {
+		return data
+	}
+
+	replacements := make([][2]string, 0, len(mappings)*2)
+	for _, m := range mappings {
+		replacements = append(replacements, [2]string{m.staged, m.real})
+		replacements = append(replacements, [2]string{filepath.ToSlash(m.staged), filepath.ToSlash(m.real)})
+	}
+
+	var rewrite func(any) any
+	rewrite = func(value any) any {
+		switch value := value.(type) {
+		case string:
+			for _, r := range replacements {
+				if strings.Contains(value, r[0]) {
+					value = strings.ReplaceAll(value, r[0], r[1])
+				}
+			}
+			return value
+		case []any:
+			for i := range value {
+				value[i] = rewrite(value[i])
+			}
+			return value
+		case map[string]any:
+			for key := range value {
+				value[key] = rewrite(value[key])
+			}
+			return value
+		default:
+			return value
+		}
+	}
+
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(rewrite(document)); err != nil {
+		return data
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n")
 }
 
 func stageRootOverlay(realRoot, stagedRoot string, dirtyByKey map[string]document) error {
