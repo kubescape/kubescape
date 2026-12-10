@@ -1038,3 +1038,59 @@ func TestVerifyRemediation_CatalogControlResolution(t *testing.T) {
 		assert.Equal(t, verdictResolved, resp.Results[0].Verdict)
 	})
 }
+
+// TestHandleMessage_VerifyRemediation_EmptyItemsStructuredResult drives the
+// verify_remediation tool end-to-end through the JSON-RPC tools/call path,
+// rather than calling CallTool directly, and asserts the empty-items early
+// return is surfaced as a structured {"results":[]} result in both the text
+// and structuredContent channels.
+func TestHandleMessage_VerifyRemediation_EmptyItemsStructuredResult(t *testing.T) {
+	dir := t.TempDir()
+	s := server.NewMCPServer("test", "0.0.1", server.WithToolCapabilities(false))
+	srv := &KubescapeMcpserver{s: s, workspaceDir: dir}
+	createVerifyRemediationTools(srv)
+
+	req, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "verify_remediation",
+			"arguments": map[string]any{
+				"path":  dir,
+				"items": []any{},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	resp := s.HandleMessage(context.Background(), req)
+	raw, err := json.Marshal(resp)
+	require.NoError(t, err)
+
+	var parsed struct {
+		Result struct {
+			IsError           bool                    `json:"isError"`
+			Content           []struct{ Text string } `json:"content"`
+			StructuredContent json.RawMessage         `json:"structuredContent"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &parsed))
+	require.False(t, parsed.Result.IsError, "unexpected tool error: %s", raw)
+
+	// structuredContent must carry the empty results envelope.
+	require.NotEmpty(t, parsed.Result.StructuredContent)
+	var structured verifyResponse
+	require.NoError(t, json.Unmarshal(parsed.Result.StructuredContent, &structured))
+	require.NotNil(t, structured.Results, "results must be an empty array, not null or missing")
+	assert.Empty(t, structured.Results)
+
+	// The text channel must be the same JSON document and round-trip to the
+	// identical empty envelope.
+	require.NotEmpty(t, parsed.Result.Content)
+	var textResp verifyResponse
+	require.NoError(t, json.Unmarshal([]byte(parsed.Result.Content[0].Text), &textResp))
+	require.NotNil(t, textResp.Results, "results must be an empty array, not null or missing")
+	assert.Empty(t, textResp.Results)
+	assert.JSONEq(t, string(parsed.Result.StructuredContent), parsed.Result.Content[0].Text)
+}
