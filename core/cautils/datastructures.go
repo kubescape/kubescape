@@ -38,9 +38,13 @@ type VexStatus struct {
 }
 
 type ImageScanData struct {
-	Context               pkg.Context
-	IgnoredMatches        []match.IgnoredMatch
-	Image                 string
+	Context        pkg.Context
+	IgnoredMatches []match.IgnoredMatch
+	Image          string
+	// RequestedImage is the image reference from the scan job. Image can name a
+	// resolved mirror after registry fallback; keeping both prevents consumers
+	// from attributing a separately scanned mirror result to the wrong job.
+	RequestedImage        string `json:"-"`
 	Platform              string
 	Matches               match.Matches
 	Packages              []pkg.Package

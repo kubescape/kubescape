@@ -1487,7 +1487,14 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 
 		platforms := []string{normalizedPlatformOverride}
 		skipUnavailable := false
-		if normalizedPlatformOverride == "" {
+		if normalizedPlatformOverride != "" {
+			// The override selects what the scanner inspects; it must not replace
+			// the platform the workload is known to run. Recording the independently
+			// inferred platforms makes a conflicting or incomplete override produce
+			// UNKNOWN instead of attributing another image variant's findings.
+			selection := selectWorkloadPlatforms(wl, nodePlatforms)
+			recordPlatforms(selection.platforms)
+		} else {
 			selection := selectWorkloadPlatforms(wl, nodePlatforms)
 			platforms = selection.platforms
 			skipUnavailable = selection.skipUnavailable
@@ -1501,7 +1508,9 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 				platforms = []string{""}
 			}
 		}
-		recordPlatforms(platforms)
+		if normalizedPlatformOverride == "" {
+			recordPlatforms(platforms)
+		}
 		for _, image := range images {
 			if skipUnavailable {
 				logger.L().Info("Scanning image across inferred platform variants",

@@ -496,7 +496,24 @@ func TestCollectImageScanTargetsUsesPlatformOverride(t *testing.T) {
 	assert.Equal(t, targetSet(ImageScanTarget{
 		Image: "example/app:latest", Platform: "windows/amd64",
 	}), collectedTargetSet(targets))
-	assert.Equal(t, []string{"windows/amd64"}, scanData.ImageScanPlatforms[pod.GetID()])
+	assert.Equal(t, []string{"linux/arm64"}, scanData.ImageScanPlatforms[pod.GetID()],
+		"the override controls the scan job but must not replace workload evidence")
+}
+
+func TestCollectImageScanTargetsMatchingOverrideKeepsWorkloadPlatform(t *testing.T) {
+	pod := platformTestPod("app", "example/app:latest", map[string]any{
+		"nodeSelector": map[string]any{stableOSLabel: "linux", stableArchLabel: "arm64"},
+	})
+	scanData := cautils.NewOPASessionObjMock()
+	scanData.AllResources[pod.GetID()] = pod
+
+	targets, _, errs := collectImageScanTargets(
+		cautils.ScanTypeFramework, scanData, context.Background(), cautils.ContextFile, nil, "linux/arm64",
+	)
+
+	require.Empty(t, errs)
+	assert.Equal(t, targetSet(ImageScanTarget{Image: "example/app:latest", Platform: "linux/arm64"}), collectedTargetSet(targets))
+	assert.Equal(t, []string{"linux/arm64"}, scanData.ImageScanPlatforms[pod.GetID()])
 }
 
 func TestCollectImageScanTargetsBlankOverrideUsesInference(t *testing.T) {
