@@ -96,7 +96,8 @@ func (v *VulnerabilitiesScanInfo) GetRequestPayload() *apis.Commands {
 }
 
 func (c *ConfigScanInfo) ValidatePayload(commands *apis.Commands) error {
-	if len(c.IncludedNamespaces) != 0 && len(c.ExcludedNamespaces) != 0 {
+	hasNamespace := func(namespace string) bool { return strings.TrimSpace(namespace) != "" }
+	if slices.ContainsFunc(c.IncludedNamespaces, hasNamespace) && slices.ContainsFunc(c.ExcludedNamespaces, hasNamespace) {
 		return errors.New("invalid arguments: include-namespaces and exclude-namespaces can't pass together to the CLI")
 	}
 	return nil
