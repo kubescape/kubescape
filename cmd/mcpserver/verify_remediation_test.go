@@ -1082,6 +1082,7 @@ func TestHandleMessage_VerifyRemediation_EmptyItemsStructuredResult(t *testing.T
 	require.NotEmpty(t, parsed.Result.StructuredContent)
 	var structured verifyResponse
 	require.NoError(t, json.Unmarshal(parsed.Result.StructuredContent, &structured))
+	require.NotNil(t, structured.Results, "results must be an empty array, not null or missing")
 	assert.Empty(t, structured.Results)
 
 	// The text channel must be the same JSON document and round-trip to the
@@ -1089,6 +1090,7 @@ func TestHandleMessage_VerifyRemediation_EmptyItemsStructuredResult(t *testing.T
 	require.NotEmpty(t, parsed.Result.Content)
 	var textResp verifyResponse
 	require.NoError(t, json.Unmarshal([]byte(parsed.Result.Content[0].Text), &textResp))
+	require.NotNil(t, textResp.Results, "results must be an empty array, not null or missing")
 	assert.Empty(t, textResp.Results)
 	assert.JSONEq(t, string(parsed.Result.StructuredContent), parsed.Result.Content[0].Text)
 }
