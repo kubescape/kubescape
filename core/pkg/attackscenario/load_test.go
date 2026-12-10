@@ -98,6 +98,9 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 		"secret-read-via-operator",
 		"service-account-token-mint-to-secret-read",
 		"service-account-token-pivot",
+		"webhook-mutation-to-multinode-impact",
+		"webhook-mutation-to-scheduled-execution",
+		"webhook-mutation-to-secret-reader",
 		"workload-creation-through-secret-reader",
 	}
 	if len(defs) != len(want) {

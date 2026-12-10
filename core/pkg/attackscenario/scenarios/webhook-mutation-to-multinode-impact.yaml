@@ -1,0 +1,15 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: webhook-mutation-to-multinode-impact
+spec:
+  description: A workload-targeting webhook could influence placement across nodes, but actual placement and impact require independent evidence.
+  impact: node-control
+  steps:
+    - id: webhook-targets-workloads
+      require:
+        fact: admission.mutationConfigured
+        mechanism: webhook
+    - id: webhook-influences-multinode-placement
+      require:
+        fact: external.webhookMultinodePlacement

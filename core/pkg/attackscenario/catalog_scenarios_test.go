@@ -110,3 +110,11 @@ func TestNewWebhookCreationKeepsPermissionBoundToOneActor(t *testing.T) {
 		t.Fatalf("actor verdicts = %#v, want allowed TRUE and denied FALSE", verdicts)
 	}
 }
+
+func TestCatalogAdmissionConsequenceScenarios(t *testing.T) {
+	assertCatalogScenarioVerdicts(t, map[string]bool{
+		"webhook-mutation-to-secret-reader":       true,
+		"webhook-mutation-to-scheduled-execution": true,
+		"webhook-mutation-to-multinode-impact":    true,
+	})
+}
