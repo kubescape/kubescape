@@ -334,6 +334,8 @@ A workload's score is the score of its most urgent finding. Ties are broken by s
 
 "Loaded" pairs each workload container's filtered report with the full report of its image. A vulnerability is `yes` when the filtered report has it, `no` when only the full report has it and runtime profiling is complete, and `unknown` while profiling is still running or when relevancy is turned off. With relevancy off, and before a container's runtime profile is ready, Kubescape stores only the image's report, which names no workload; the workload's `VulnerabilityManifestSummary` links it to that report, and its findings are `unknown`. An `unknown` finding carries `loaded_reason`, which says which case applies.
 
+Three filters narrow the answer to findings the caller can act on now. `loaded_only` keeps findings whose package is loaded (`yes`) and `unknown`, and drops `no`: a running profile is not proof the package is unused. `fixable_only` keeps findings with a fixed version. `exposure` keeps only workloads whose exposure is one of the given values. Findings are filtered before ranking and workloads after, so `counts`, `total` and `top_findings` all describe the filtered result, and a workload left without findings drops out. A filter that matches nothing is an empty, successful answer. `scope` lists the filters that were used.
+
 Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked. A workload with a confirmed external path is `external` in both cases.
 
 **Parameters:**
@@ -341,6 +343,9 @@ Exposure is `unknown`, with a `reason`, when a source of external exposure could
 |-----------|------|----------|-------------|
 | `namespace` | string | No | Only rank workloads in this namespace (default: cluster-wide) |
 | `min_severity` | string | No | Lowest severity to consider: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `exposure` | string | No | Only rank workloads with these exposure values, comma-separated: `external`, `open`, `unknown`, `isolated` |
+| `loaded_only` | boolean | No | Only count findings whose package is loaded; `unknown` is kept because it is not proof the package is unused |
+| `fixable_only` | boolean | No | Only count findings with a fixed version |
 | `limit` | number | No | Workloads to return, 1 to 50 (default 10) |
 | `top_findings` | number | No | Findings to list per workload, 0 to 20 (default 3). The `findings` counts always cover every finding. |
 
