@@ -17,6 +17,7 @@ func escalatesEvidence(t *testing.T, items []workloadinterface.IMetadata) string
 	require.Len(t, r.Paths, 1)
 	for _, e := range r.Paths[0].Edges {
 		if e.Kind == EdgeEscalates {
+			t.Logf("evidence: %s", e.Evidence)
 			return e.Evidence
 		}
 	}
