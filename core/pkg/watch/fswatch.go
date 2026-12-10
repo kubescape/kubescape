@@ -101,6 +101,8 @@ type FileWatcher struct {
 	dir  string // directory watched in single-file mode
 	opts FileWatcherOptions
 
+	fileReadable bool // effective access of the directly watched manifest
+
 	fs      *fsnotify.Watcher
 	dirs    map[string]struct{} // watched directories; owned by the goroutine once started
 	changes chan struct{}
@@ -212,6 +214,9 @@ func newFileWatcher(root string, opts FileWatcherOptions) (*FileWatcher, error) 
 	if err != nil {
 		_ = w.fs.Close()
 		return nil, err
+	}
+	if w.file != "" {
+		w.refreshDirectFileAccess()
 	}
 	return w, nil
 }
@@ -390,16 +395,30 @@ func (w *FileWatcher) run(ctx context.Context) {
 	}
 }
 
+// refreshDirectFileAccess retains the last observation when the manifest
+// cannot be statted. Removal and replacement have their own notifications.
+func (w *FileWatcher) refreshDirectFileAccess() bool {
+	info, err := os.Stat(w.file)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	readable, _ := dependencyAccess(w.file, false)
+	changed := w.fileReadable != readable
+	w.fileReadable = readable
+	return changed
+}
+
 // handle turns one event into a signal, or into a change of what is watched.
 // Its error ends the watcher.
 func (w *FileWatcher) handle(event fsnotify.Event) error {
 	name := filepath.Clean(event.Name)
-	if w.dependencyEvent(name, event) {
+	accessChanged := name == w.file && w.refreshDirectFileAccess()
+	if w.dependencyEvent(name, event) || (event.Op == fsnotify.Chmod && accessChanged) {
 		w.notify(name)
 	}
 	if event.Op == fsnotify.Chmod {
-		// Selected dependencies may become readable after a permission change.
-		// Some platforms also send these with every write.
+		// Only access changes above need a scan. Some platforms also send
+		// these events when a file is read.
 		return nil
 	}
 	gone := event.Has(fsnotify.Remove | fsnotify.Rename)
