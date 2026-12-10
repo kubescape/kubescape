@@ -392,6 +392,109 @@ List configuration scan results per resource: the failed controls, most severe f
 }
 ```
 
+### Runtime Profile Tools
+
+These tools read the ContainerProfiles that node-agent records for each container at runtime: what it executed, the files it opened, the system calls and capabilities it used, and its network traffic. They need the Kubescape operator, whose node-agent records the profiles.
+
+#### `list_container_profiles`
+
+List the container profiles stored in the cluster, without their content. Use `get_container_profile` to read one.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `namespace` | string | No | Namespace to list (default: all namespaces). A container's profile is stored in its workload's namespace |
+| `continue` | string | No | Continuation token from the previous response |
+
+**Example Response:**
+
+```json
+{
+  "container_profiles": {
+    "profiles": [
+      {
+        "namespace": "docs-demo",
+        "profile_name": "replicaset-web-5cbd456577-nginx",
+        "resource_uri": "kubescape://container-profiles/docs-demo/replicaset-web-5cbd456577-nginx"
+      }
+    ]
+  },
+  "available_templates": {
+    "container_profile_details": "kubescape://container-profiles/{namespace}/{profile_name}"
+  }
+}
+```
+
+#### `get_container_profile`
+
+Get one container profile. By default the whole profile is returned. A busy container's profile can be large, so set `section` to read one of its lists a page at a time.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `profile_name` | string | Yes | Name of the profile, as returned by `list_container_profiles` |
+| `namespace` | string | No | Namespace of the profile. If omitted, the profile is looked up by name in every namespace |
+| `section` | string | No | Return only this list: `execs`, `opens`, `syscalls`, `capabilities`, `endpoints`, `identifiedCallStacks`, `ingress` or `egress` |
+| `limit` | number | No | With `section`: maximum number of entries to return (default: 100, maximum: 500) |
+| `offset` | number | No | With `section`: number of entries to skip; pass the previous response's `next_offset` to get the next page (default: 0) |
+
+**Example Response** (`"section": "execs", "limit": 1`):
+
+```json
+{
+  "namespace": "docs-demo",
+  "profile_name": "replicaset-web-5cbd456577-nginx",
+  "status": "completed",
+  "section": "execs",
+  "total": 2,
+  "returned": 1,
+  "truncated": true,
+  "next_offset": 1,
+  "entries": [
+    {
+      "path": "/docker-entrypoint.sh",
+      "args": ["/docker-entrypoint.sh", "nginx", "-g", "daemon off;"]
+    }
+  ]
+}
+```
+
+#### `get_configuration_drift`
+
+Compare a workload's container profile with the workload's manifest in the cluster, and suggest hardening patches such as `readOnlyRootFilesystem` or dropping capabilities. Suggestions that rely on something never having been observed (a read-only root filesystem, dropped capabilities) are only made when the profile is marked complete. The profile's workload labels must name the same workload kind and name as the arguments, otherwise the tool returns `INVALID_ARGUMENT`.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `profile_name` | string | Yes | Name of the container profile |
+| `workload_kind` | string | Yes | Kind of the workload: `Pod`, `Deployment`, `DaemonSet`, `StatefulSet`, `ReplicaSet`, `Job` or `CronJob` |
+| `workload_name` | string | Yes | Name of the workload |
+| `namespace` | string | No | Namespace of the profile and the workload (default: `default`) |
+
+**Example Response:**
+
+```json
+[
+  {
+    "YamlExpression": "select(di==0).spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem |= true",
+    "FixPath": {
+      "path": "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
+      "value": "true"
+    }
+  },
+  {
+    "YamlExpression": "select(di==0).spec.template.spec.containers[0].securityContext.capabilities.drop |= [\"NET_ADMIN\",\"SYS_ADMIN\"]",
+    "FixPath": {
+      "path": "spec.template.spec.containers[0].securityContext.capabilities.drop",
+      "value": "[\"NET_ADMIN\",\"SYS_ADMIN\"]"
+    }
+  }
+]
+```
+
 ### Policy Tools
 
 #### `list_frameworks`
@@ -840,6 +943,169 @@ A workload that is owned by another resource — a Pod belonging to a ReplicaSet
 }
 ```
 
+### Cluster Analysis Tools
+
+These tools read the live cluster and answer one question each. They need cluster access, but not the Kubescape operator.
+
+#### `scan_resource_slice`
+
+Fetch one page of workloads of one kind, simplified to `apiVersion`, `kind`, `metadata` (name, namespace, labels, annotations without `kubectl.kubernetes.io/last-applied-configuration`, creation time, owner references) and `spec`. Use it to read a large cluster in small pieces. It does not evaluate controls.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `resource_kind` | string | Yes | One of `pods`, `deployments`, `daemonsets`, `statefulsets`, `replicasets`, `jobs`, `cronjobs`. Other kinds return `UNSUPPORTED_RESOURCE_KIND` |
+| `namespace` | string | No | Namespace to read (default: all namespaces) |
+| `limit` | number | No | Number of resources in this page (default: 10, values above 500 are lowered to 500) |
+| `continue` | string | No | Continuation token from the previous response |
+| `include_status` | boolean | No | Also return each resource's `status` (default: `false`; makes the response larger) |
+
+**Example Response** (`spec` shortened):
+
+```json
+{
+  "continue": "",
+  "count": 1,
+  "resources": [
+    {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "metadata": {
+        "annotations": { "deployment.kubernetes.io/revision": "1" },
+        "creationTimestamp": "2026-12-10T10:24:19Z",
+        "name": "web",
+        "namespace": "docs-demo"
+      },
+      "spec": {
+        "replicas": 1,
+        "selector": { "matchLabels": { "app": "web" } }
+      }
+    }
+  ]
+}
+```
+
+#### `analyze_rbac_escalation_paths`
+
+Find every privilege-escalation path that starts from a ServiceAccount, User or Group, by following the cluster's Roles, ClusterRoles and their bindings. It detects impersonation, the `escalate` and `bind` verbs, gaining a ServiceAccount's token by running a workload as it (creating a Pod or a controller such as a Deployment, or updating one), and requesting a ServiceAccount token directly, chained across several steps. It reports every identity that can be reached and whether cluster-admin-equivalent power is reachable.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `subject_kind` | string | Yes | Kind of the starting identity: `ServiceAccount`, `User` or `Group` |
+| `name` | string | Yes | Name of the starting identity |
+| `namespace` | string | No | Namespace of the ServiceAccount (required when `subject_kind` is `ServiceAccount`, ignored otherwise) |
+
+**Example Response** (a ServiceAccount that may create and update Deployments in its namespace):
+
+```json
+{
+  "cluster_admin_equivalent": false,
+  "grants": [],
+  "reached": [
+    {
+      "path": [
+        {
+          "detail": "can assign spec.serviceAccountName=\"default\" to workloads in namespace \"docs-demo\" (create apps/deployments, update apps/deployments), inheriting its mounted token",
+          "primitive": "assign-serviceaccount"
+        }
+      ],
+      "subject": "ServiceAccount docs-demo/default"
+    }
+  ],
+  "subject": "ServiceAccount docs-demo/deployer",
+  "unbounded_findings": []
+}
+```
+
+#### `analyze_network_reachability`
+
+Check whether one pod can reach another, optionally on a given port and protocol, by evaluating every NetworkPolicy in the cluster together. The answer is `allowed`, `denied` or `unknown`, for the source's egress, the destination's ingress and overall, with the policy responsible. `unknown` means a rule cannot be resolved without running traffic, for example a named container port, an IP block, or a pod on the host network.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `source_namespace` | string | Yes | Namespace of the source pod |
+| `source_pod` | string | Yes | Name of the source pod |
+| `destination_namespace` | string | Yes | Namespace of the destination pod |
+| `destination_pod` | string | Yes | Name of the destination pod |
+| `port` | number | No | Destination port. If omitted, the tool checks whether any port and protocol is allowed |
+| `protocol` | string | No | `TCP`, `UDP` or `SCTP` (default: `TCP` when `port` is set) |
+
+**Example Response** (a pod that a NetworkPolicy does not allow in):
+
+```json
+{
+  "egress": {
+    "matched_policy": "",
+    "reason": "source is not egress-isolated by any NetworkPolicy (default allow)",
+    "verdict": "allowed"
+  },
+  "ingress": {
+    "matched_policy": "",
+    "reason": "destination is ingress-isolated and no matching policy rule allows this traffic",
+    "verdict": "denied"
+  },
+  "verdict": "denied"
+}
+```
+
+#### `analyze_service_exposure`
+
+Report whether a Service, or every Service in a namespace, can be reached from outside the cluster, and how: the Service's own type (`LoadBalancer` or `NodePort`), `spec.externalIPs`, an Ingress that names it as a backend, or a Gateway API `HTTPRoute` or `GRPCRoute` attached to a Gateway. An exposing object is treated as intent to expose: the tool does not check that an Ingress controller or Gateway implementation is running.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `namespace` | string | Yes | Namespace to analyze |
+| `service_name` | string | No | A specific Service. If omitted, every Service in the namespace is reported |
+
+**Example Response:**
+
+```json
+{
+  "namespace": "docs-demo",
+  "reference_grants_unavailable": "the ReferenceGrant API is not served by this cluster, so grants could not be collected",
+  "services": {
+    "web": {
+      "paths": [
+        { "host": "", "kind": "NodePort", "source": "docs-demo/web" }
+      ]
+    }
+  }
+}
+```
+
+#### `analyze_mutating_admission_policy_impact`
+
+List the cluster's MutatingAdmissionPolicies that would change a given resource on a given operation, with each policy's CEL mutation expression. The tool does not evaluate the expressions, so it does not compute the resulting object. A match whose conditions cannot be decided in advance is reported as one that might apply, with the conditions the API server still checks in `match_conditions`.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `name` | string | Yes | Name of the resource |
+| `api_version` | string | Yes | API version of the resource, for example `v1` |
+| `resource` | string | Yes | Plural resource name, for example `pods` or `deployments` |
+| `api_group` | string | No | API group of the resource (empty for the core group) |
+| `namespace` | string | No | Namespace of the resource (omit for a cluster-scoped resource) |
+| `cluster_scoped` | boolean | No | Set to `true` for a cluster-scoped resource |
+| `operation` | string | No | `CREATE`, `UPDATE` or `CONNECT` (default: `CREATE`) |
+| `subresource` | string | No | Subresource the request targets, for example `status` or `scale` |
+
+**Example Response** (a cluster that does not serve MutatingAdmissionPolicy, such as Kubernetes 1.33 without the alpha API enabled):
+
+```json
+{
+  "supported": false,
+  "reason": "cluster does not serve MutatingAdmissionPolicy resources"
+}
+```
+
 ### Report Comparison Tools
 
 #### `diff_reports`
@@ -1143,6 +1409,55 @@ A missing resource, a missing control or the absence of a finding is never treat
 
 **Errors:** `INVALID_ARGUMENT` for malformed arguments. A failed scan, or a report that cannot be parsed, is a tool error (`SCAN_EXECUTION_FAILED`, `TIMEOUT`, ...), never a list of `unverified` verdicts.
 
+#### `suggest_fix`
+
+Preview the fixes for failed controls as a unified diff and a structured plan, without changing any file. It works from local files (`path`) or from an existing posture report (`report_path`). Findings it cannot fix automatically are listed with `"classification": "manual"` and in `unfixed_controls`.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `path` | string | One of `path` or `report_path` | Local YAML file or directory to scan |
+| `report_path` | string | One of `path` or `report_path` | Kubescape posture report JSON (`kubescape scan --format json`) |
+| `base_path` | string | With `report_path` for a file, directory or git scan | Directory the report's files must stay inside. Not allowed with `path` |
+| `control_ids` | string or array | No | Controls to fix, as `"C-0013,C-0017"` or `["C-0013"]` (default: every failed control) |
+| `skip_control_ids` | string or array | No | Controls to leave out; takes precedence over `control_ids` |
+
+**Example Response** (`"control_ids": "C-0016"` on a Pod with no `securityContext`; shortened to the main fields):
+
+```json
+{
+  "diff": "diff --git a/web.yaml b/web.yaml\n--- a/web.yaml\n+++ b/web.yaml\n@@ -6,3 +6,6 @@\n   containers:\n     - name: web\n       image: nginx:1.27\n+      securityContext:\n+        allowPrivilegeEscalation: false\n+        privileged: false\n",
+  "files_changed": 1,
+  "resources_changed": 1,
+  "fixed_control_instances": 1,
+  "unfixed_controls": null
+}
+```
+
+#### `dry_run_remediation`
+
+Send a patch you provide for a workload to the API server as a dry run, and return the object as it would be after the patch. Nothing is changed in the cluster. Only workload kinds can be patched.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `resource_kind` | string | Yes | One of `pods`, `deployments`, `daemonsets`, `statefulsets`, `replicasets`, `jobs`, `cronjobs` |
+| `resource_name` | string | Yes | Name of the resource |
+| `patch_json` | string | Yes | The patch, as JSON |
+| `namespace` | string | No | Namespace of the resource |
+| `patch_type` | string | No | `strategic-merge-patch` (default), `merge-patch` or `json-patch` |
+
+**Example:** with `"patch_json": "{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"nginx\",\"securityContext\":{\"allowPrivilegeEscalation\":false}}]}}}}"`, the response is the whole Deployment as the API server would store it, including:
+
+```json
+{
+  "name": "nginx",
+  "securityContext": { "allowPrivilegeEscalation": false }
+}
+```
+
 ### Admission Policy Tools
 
 These tools read only the CEL admission policy library embedded in the Kubescape binary. They make no cluster, file or network access, and none applies anything to a cluster. Kubescape's ValidatingAdmissionPolicy support is experimental.
@@ -1218,6 +1533,19 @@ A policy name that is not in the embedded library is accepted as is; its paramet
 
 **Errors:** `INVALID_ARGUMENT` for any rejected input: a missing `binding_name`; neither or both of `policy_name` and `control_id`; an unknown control ID; an invalid binding name or namespace; a repeated action or `Deny` combined with `Warn`; a malformed label or resource rule; a resource rule outside the policy's match constraints; `namespaces` that narrow nothing because every covered resource is cluster-scoped; a missing `parameter_reference` for a policy with a `paramKind` (the message names the required kind); or a `parameter_reference` for a policy that takes none. Messages are the CLI's, so they may refer to the matching flag, for example `--parameter-reference`. `MARSHAL_ERROR` if the manifest or the response cannot be serialized.
 
+#### `evaluate_cel_rule`
+
+Evaluate a CEL expression against a JSON object, available in the expression as `object`. It returns the result as text, for example `true` or `false`. Use it to try a rule before turning it into a ValidatingAdmissionPolicy.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `cel_expression` | string | Yes | The CEL expression, for example `object.metadata.name == "test"` (at most 10,000 bytes) |
+| `resource_json` | string | Yes | The object, as JSON (at most 1,000,000 bytes) |
+
+**Example:** `object.spec.containers.all(c, has(c.securityContext) && c.securityContext.privileged == false)` evaluated against a Pod with a privileged container returns `false`.
+
 ### Compliance & Hardening Tools
 
 #### `predict_pss_compliance`
@@ -1270,7 +1598,7 @@ Predict which workloads in a namespace would fail Pod Security Standards (PSS v1
 
 #### `detect_secret_exposure`
 
-Detect potential secret exposure in Kubernetes workloads and ConfigMaps within a namespace. Analyzes container environment variables, `envFrom` configurations, and `ConfigMap` data for exposed plain-text credentials and high-confidence secret patterns (such as AWS keys, GitHub tokens, Slack tokens, private keys, JWTs, and database URIs with credentials). Masked previews are provided to prevent credential leakage. If listing ConfigMaps is forbidden (RBAC) during a workload-scoped scan, `configMapReferencesResolved` is set to `false` and a warning indicates that `envFrom` and `configMapKeyRef` references could not be evaluated. Other ConfigMap list errors return a tool error.
+Detect potential secret exposure in Kubernetes workloads and ConfigMaps within a namespace. Analyzes container environment variables, `envFrom` configurations, and `ConfigMap` data for exposed plain-text credentials and high-confidence secret patterns (such as AWS keys, GitHub tokens, Slack tokens, private keys, JWTs, and database URIs with credentials). Masked previews are provided to prevent credential leakage. The same tool is also served as `analyze_secret_exposure`. If listing ConfigMaps is forbidden (RBAC) during a workload-scoped scan, `configMapReferencesResolved` is set to `false` and a warning indicates that `envFrom` and `configMapKeyRef` references could not be evaluated. Other ConfigMap list errors return a tool error.
 
 **Parameters:**
 
