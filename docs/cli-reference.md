@@ -859,6 +859,12 @@ kubescape scan framework <framework-name> [target] [flags]
 | `pci-dss` | PCI DSS compliance |
 | `hipaa` | HIPAA compliance |
 
+### Flags
+
+| Flag | Description |
+|------|-------------|
+| `--file-path <path>` | Path to the YAML file. |
+
 ### Examples
 
 ```bash
@@ -881,6 +887,12 @@ kubescape scan control <control-id> [target] [flags]
 ```
 
 A control is named by its ID (`C-0057`), by its name as `kubescape list controls` prints it (`"privileged container"`, case-insensitive) or, for a control that carries one, by its framework section number (`CIS-5.2.1`).
+
+### Flags
+
+| Flag | Description |
+|------|-------------|
+| `--file-path <path>` | Path to the YAML file. |
 
 ### Examples
 
@@ -1503,6 +1515,8 @@ kubescape patch [flags]
 | `-u, --username <user>` | Registry username | - |
 | `-p, --password <pass>` | Registry password | - |
 | `--grype-db-url <url>` | Grype vulnerability database URL | - |
+| `-s, --severity-threshold <sev>` | Severity threshold is the severity of a vulnerability at which the command fails and returns exit code 1. Vulnerabilities whose severity cannot be determined are counted as exceeding any threshold. When `--output-mode` is `oci` or `local`, the command returns before re-scanning and evaluating the severity threshold, so this threshold is not enforced. | - |
+| `--use-default-matchers` | Use the default vulnerability matchers (`true`) or CPE matchers (`false`) for image scanning | `true` |
 | `-f, --format <format>` | Output format: `pretty-printer`, `json`, `sarif` | - |
 | `-o, --output <path>` | Output file | stdout |
 | `-v, --verbose` | Verbose output | `false` |
@@ -1984,6 +1998,11 @@ kubescape mcpserver
 ### Description
 
 Starts an MCP server that exposes Kubescape data to AI assistants. The server communicates via stdio by default. With `--transport sse` it serves SSE on `127.0.0.1` instead, on the port given by `--port` (default `8080`).
+
+### Flags
+| Flag | Description |
+|------|-------------|
+| `--workspace <path>` | Path to the allowed workspace root directory for local IaC scans (or `$KUBESCAPE_WORKSPACE_DIR`). |
 
 ### Prerequisites
 
