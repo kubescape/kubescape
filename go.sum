@@ -1229,8 +1229,8 @@ github.com/kubescape/regolibrary/v2 v2.0.39 h1:jsnPcnoCYq6/vMx8AMxPa3DEgY7Bx3nzs
 github.com/kubescape/regolibrary/v2 v2.0.39/go.mod h1:sjC2QY4YmQJ1453KoB3fLMKuSZqKlH+DajgYmmNA7Hk=
 github.com/kubescape/sizing-checker v0.0.0-20250323151332-73a18561dc73 h1:XEAryANSWXNEytHoPITzlCTOR2S4bpa30keR39qMNRI=
 github.com/kubescape/sizing-checker v0.0.0-20250323151332-73a18561dc73/go.mod h1:raFzO50jkNPNdBCFNTMn2EGQtmAOcBDvzVTJiArQvfo=
-github.com/kubescape/storage v0.0.406 h1:AFV7AfrVOhH8KOmPQKV0sVQ1/Yr9KgweH5m/iVYxspA=
-github.com/kubescape/storage v0.0.406/go.mod h1:PmVSlsH7r8PLRPdEBtK1uKrxNkLsPZdYfeSF3hTjMBg=
+github.com/kubescape/storage v0.0.426-0.20261208085601-4311f57a963b h1:kuSdmxsaxlroBOnkQNQn+O5+QprYMQr+vSALI/yE9bc=
+github.com/kubescape/storage v0.0.426-0.20261208085601-4311f57a963b/go.mod h1:gI31t1hPv5bK3dXduR1yihxwcZ3ZueXK+8Q96ojCa9k=
 github.com/kubescape/storage/pkg/apiauth v0.1.0 h1:lkmcuT18mb1hi0R0Bz1MwWpJIpyVo1Ppuwo26fVh9WY=
 github.com/kubescape/storage/pkg/apiauth v0.1.0/go.mod h1:WiGMS7DCUl6a3SPwuFjxXHosdkNCw8F+JqRtGhBwQF8=
 github.com/kylelemons/godebug v1.1.0 h1:RPNrshWIDI6G2gRW9EHilWtl7Z6Sb1BR0xunSBf0SNc=

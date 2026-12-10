@@ -39,6 +39,8 @@ var storageToolOptions = []tools.Option{
 		"Namespace to list (optional, default all namespaces)"),
 	tools.WithNamespaceDescription("list_sbom_packages",
 		"Namespace of the SBOM (optional, default kubescape)"),
+	tools.WithNamespaceDescription("list_configuration_security_scan_summaries",
+		"Filter by namespace (optional, default all namespaces). A workload's summary is stored in the workload's namespace; summaries of cluster-scoped and RBAC resources are in 'kubescape'"),
 	tools.WithNamespaceDescription("list_configuration_security_scan_manifests",
 		"Namespace to list (optional, default all namespaces). A workload's scan is stored in the workload's namespace; scans of cluster-scoped resources are in 'kubescape'"),
 	tools.WithNamespaceDescription("get_configuration_security_scan_manifest",
@@ -267,6 +269,16 @@ func (r storageReader) GetContainerProfile(ctx context.Context, namespace, name 
 	}
 	return client.ContainerProfiles(namespace).Get(ctx, name, metav1.GetOptions{})
 }
+
+func (r storageReader) ListWorkloadConfigurationScanSummaries(ctx context.Context, namespace string, opts metav1.ListOptions) (*v1beta1.WorkloadConfigurationScanSummaryList, error) {
+	client, err := r.client()
+	if err != nil {
+		return nil, err
+	}
+	return client.WorkloadConfigurationScanSummaries(namespace).List(ctx, opts)
+}
+
+var _ tools.ConfigurationScanSummaryReader = storageReader{}
 
 // findNamespace is pickNamespace for a Reader: its tool error goes back as a
 // toolResultError.
