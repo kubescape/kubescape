@@ -160,3 +160,44 @@ func TestDecryptedLegacyReportCanBeDiffed(t *testing.T) {
 	_, err = ComputeFromJSON([]byte(escaped), head, Options{})
 	require.NoError(t, err)
 }
+
+// A plain report can mention the envelope prefix in its text, or hold another
+// tool's value in the same notation, such as a SOPS-encrypted value in scanned
+// content. Neither is Kubescape report encryption, and decrypting can't change
+// either, so such a report must be compared like any other.
+func TestPlainReportMentioningThePrefixCanBeDiffed(t *testing.T) {
+	const sops = "ENC[AES256_GCM,data:Tr7o=,iv:1=,tag:2=,type:str]"
+	reports := map[string]string{
+		"control description": `{
+			"results": [],
+			"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium", "description": "example ENC[AES256_GCM, marker"}}}
+		}`,
+		"SOPS value in evidence": `{
+			"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}, "evidence": [{"value": "` + sops + `"}]}]}],
+			"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}}
+		}`,
+		"SOPS value beside a wrapped key": `{
+			"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}, "evidence": [{"value": "` + sops + `"}]}]}],
+			"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+			"metadata": {"encryptionMetadata": {"encryptedDEK": "ENC[ARGON2ID_AES256_GCM,salt,nonce,ciphertext]"}}
+		}`,
+		"prefix spelled with a JSON escape": `{
+			"results": [],
+			"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium", "description": "example \u0045NC[AES256_GCM, marker"}}}
+		}`,
+	}
+	for name, report := range reports {
+		t.Run(name, func(t *testing.T) {
+			_, err := ComputeFromJSON([]byte(report), []byte(report), Options{})
+			require.NoError(t, err)
+			path := writeRawReport(t, report)
+			_, err = Compute(path, path)
+			require.NoError(t, err)
+		})
+	}
+
+	// A report kubescape scan --encrypt wrote is still refused.
+	encrypted, _ := encryptedReportPair(t)
+	_, err := ComputeFromJSON(encrypted, encrypted, Options{})
+	require.ErrorIs(t, err, ErrEncryptedReport)
+}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -35,8 +36,15 @@ var ErrEncryptedReport = errors.New("cannot diff encrypted report: decrypt first
 // before the Argon2id key derivation wrapped it in this same envelope.
 const encryptedValuePrefix = "ENC[AES256_GCM,"
 
+// encryptedValue matches a whole ciphertext in that envelope, as reportcrypto
+// writes it: the prefix, a base64 nonce, a comma, base64 ciphertext and "]".
+// Plain text that only mentions the prefix, or another tool's value in the
+// same notation such as a SOPS "ENC[AES256_GCM,data:...,iv:...]" in scanned
+// content, doesn't match, so it doesn't make a report look encrypted.
+var encryptedValue = regexp.MustCompile(`ENC\[AES256_GCM,[A-Za-z0-9+/]+={0,2},[A-Za-z0-9+/]+={0,2}\]`)
+
 // containsCiphertext reports whether any JSON string in data, a key or a value,
-// still holds an encryptedValuePrefix ciphertext, other than the wrapped data
+// still holds an encryptedValue ciphertext, other than the wrapped data
 // key at metadata.encryptionMetadata.encryptedDEK. A report holding neither the
 // prefix nor a \u escape can't hold one, since no shorter JSON escape stands
 // for any of its characters; any other report is decoded token by token, to
@@ -87,13 +95,13 @@ func containsCiphertext(data []byte) bool {
 			}
 		case string:
 			if n := len(path); n > 0 && path[n-1].object && path[n-1].expectKey {
-				if strings.Contains(t, encryptedValuePrefix) {
+				if encryptedValue.MatchString(t) {
 					return true
 				}
 				path[n-1].key, path[n-1].expectKey = t, false
 				continue
 			}
-			if strings.Contains(t, encryptedValuePrefix) && !isWrappedDEK() {
+			if encryptedValue.MatchString(t) && !isWrappedDEK() {
 				return true
 			}
 			valueDone()
