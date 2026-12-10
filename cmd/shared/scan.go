@@ -393,6 +393,18 @@ func validateAttackScenarioViewFlags(cmd *cobra.Command, scanInfo *cautils.ScanI
 			return fmt.Errorf("--%s changes posture collection or report semantics and is not supported with --view=%s", flagName, cautils.AttackScenarioViewType)
 		}
 	}
+	for _, filter := range []struct {
+		name  string
+		value string
+	}{
+		{name: "include-kinds", value: scanInfo.IncludeKinds},
+		{name: "exclude-kinds", value: scanInfo.ExcludeKinds},
+		{name: "label-selector", value: scanInfo.LabelSelector},
+	} {
+		if filter.value != "" || commandFlagChanged(cmd, filter.name) {
+			return fmt.Errorf("--%s changes posture collection semantics and is not supported with --view=%s", filter.name, cautils.AttackScenarioViewType)
+		}
+	}
 	if scanInfo.IncludeNamespaces != "" {
 		return fmt.Errorf("--include-namespaces changes posture collection semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
 	}

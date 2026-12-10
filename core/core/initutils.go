@@ -290,6 +290,15 @@ func setSubmitBehavior(scanInfo *cautils.ScanInfo, tenantConfig cautils.ITenantC
 
 	*/
 
+	// The attack-scenario view emits a ScenarioReport, while the backend
+	// submission path publishes a posture report. Keep this off even when cloud
+	// configuration would otherwise enable submission by default. The CLI
+	// validation separately rejects an explicit --submit request.
+	if scanInfo.View == string(cautils.AttackScenarioViewType) {
+		scanInfo.Submit.SetBool(false)
+		return
+	}
+
 	// respect an explicit opt-out - never auto-submit against the caller's wishes
 	if explicit := scanInfo.Submit.Get(); explicit != nil && !*explicit {
 		return

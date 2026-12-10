@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	attackScenarioOutputFile       = "attack-scenarios"
 	maxAttackScenarioPrettyResults = 100
 	maxAttackScenarioBindingBytes  = 1024
 )
@@ -78,7 +77,7 @@ func (p *AttackScenarioPrinter) SetWriter(ctx context.Context, outputFile string
 		return fmt.Errorf("attack-scenario output format %q is not supported", p.format)
 	}
 
-	resolved, explicit := printerbase.ResolveOutputFile(format, outputFile, attackScenarioOutputFile)
+	resolved, explicit := printerbase.ResolveAttackScenarioOutputFile(format, outputFile)
 	if explicit {
 		writer, err := printerbase.GetPrinterWriterNoFallback(resolved)
 		if err != nil {
@@ -152,12 +151,13 @@ func WriteAttackScenarioPretty(w io.Writer, report attackscenario.Report, verbos
 		return fmt.Errorf("attack-scenario output writer is nil")
 	}
 
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Declarative attack scenarios")
-	fmt.Fprintf(w, "Static evidence composition; execution verified: %t\n\n", report.ExecutionVerified)
+	ew := &mdErrWriter{w: w}
+	fmt.Fprintln(ew)
+	fmt.Fprintln(ew, "Declarative attack scenarios")
+	fmt.Fprintf(ew, "Static evidence composition; execution verified: %t\n\n", report.ExecutionVerified)
 
 	summaries := attackScenarioPresentationSummaries(report)
-	table := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	table := tabwriter.NewWriter(ew, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(table, "SCENARIO\tSTATE\tTRUE\tUNKNOWN\tFALSE\tGAPS\tOMITTED\tTOTAL")
 	for _, summary := range summaries {
 		fmt.Fprintf(table, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\n", summary.Scenario, summary.State, summary.True, summary.Unknown, summary.False, summary.Gaps, summary.Omitted, summary.Total)
@@ -167,23 +167,23 @@ func WriteAttackScenarioPretty(w io.Writer, report attackscenario.Report, verbos
 	}
 
 	states := attackScenarioStateCounts(summaries)
-	fmt.Fprintf(w, "\nScenario states: TRUE %d | UNKNOWN %d | FALSE %d | TOTAL %d\n", states.True, states.Unknown, states.False, states.Total)
-	fmt.Fprintf(w, "Binding results: TRUE %d | UNKNOWN %d | FALSE %d | TOTAL %d\n", report.Summary.True, report.Summary.Unknown, report.Summary.False, report.Summary.Total)
+	fmt.Fprintf(ew, "\nScenario states: TRUE %d | UNKNOWN %d | FALSE %d | TOTAL %d\n", states.True, states.Unknown, states.False, states.Total)
+	fmt.Fprintf(ew, "Binding results: TRUE %d | UNKNOWN %d | FALSE %d | TOTAL %d\n", report.Summary.True, report.Summary.Unknown, report.Summary.False, report.Summary.Total)
 	if !report.Complete {
-		fmt.Fprintf(w, "Coverage: incomplete (%d unknown result(s), %d gap(s), %d omitted scenario(s))\n", report.Summary.Unknown, len(report.CoverageGaps), len(report.OmittedScenarios))
+		fmt.Fprintf(ew, "Coverage: incomplete (%d unknown result(s), %d gap(s), %d omitted scenario(s))\n", report.Summary.Unknown, len(report.CoverageGaps), len(report.OmittedScenarios))
 	}
 	if !verbose {
-		fmt.Fprintln(w, "Use --verbose to show scenario bindings and step reasons.")
-		return nil
+		fmt.Fprintln(ew, "Use --verbose to show scenario bindings and step reasons.")
+		return ew.err
 	}
 
 	visible := min(len(report.Results), maxAttackScenarioPrettyResults)
 	for _, result := range report.Results[:visible] {
-		fmt.Fprintf(w, "\nScenario: %s\n", result.Scenario)
-		fmt.Fprintf(w, "Verdict:  %s\n", result.Verdict)
-		fmt.Fprintf(w, "Reason:   %s\n", printableReason(result.Reason))
-		fmt.Fprintf(w, "Bindings: %s\n", formatScenarioBindings(result.Bindings))
-		fmt.Fprintln(w, "Evidence path:")
+		fmt.Fprintf(ew, "\nScenario: %s\n", result.Scenario)
+		fmt.Fprintf(ew, "Verdict:  %s\n", result.Verdict)
+		fmt.Fprintf(ew, "Reason:   %s\n", printableReason(result.Reason))
+		fmt.Fprintf(ew, "Bindings: %s\n", formatScenarioBindings(result.Bindings))
+		fmt.Fprintln(ew, "Evidence path:")
 		for i, step := range result.Steps {
 			missing := "-"
 			if len(step.Missing) > 0 {
@@ -193,13 +193,13 @@ func WriteAttackScenarioPretty(w io.Writer, report attackscenario.Report, verbos
 			if i == len(result.Steps)-1 {
 				branch = "└─"
 			}
-			fmt.Fprintf(w, "  %s %-28s %-7s reason=%s missing=%s evidence=%d\n", branch, step.ID, step.Verdict, printableReason(step.Reason), missing, len(step.Evidence))
+			fmt.Fprintf(ew, "  %s %-28s %-7s reason=%s missing=%s evidence=%d\n", branch, step.ID, step.Verdict, printableReason(step.Reason), missing, len(step.Evidence))
 		}
 	}
 	if visible < len(report.Results) {
-		fmt.Fprintf(w, "\nVerbose output limited to the first %d of %d result(s); use --format=json for the complete bounded report.\n", visible, len(report.Results))
+		fmt.Fprintf(ew, "\nVerbose output limited to the first %d of %d result(s); use --format=json for the complete bounded report.\n", visible, len(report.Results))
 	}
-	return nil
+	return ew.err
 }
 
 type attackScenarioPresentationSummary struct {

@@ -3,6 +3,7 @@ package printer
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -11,6 +12,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type attackScenarioFailWriter struct {
+	err error
+}
+
+func (w attackScenarioFailWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
 
 func attackScenarioReportFixture() attackscenario.Report {
 	return attackscenario.Report{
@@ -56,6 +65,12 @@ func TestWriteAttackScenarioPrettySummaryAndVerbose(t *testing.T) {
 	assert.Contains(t, verbose.String(), "service_exposed")
 	assert.Contains(t, verbose.String(), "missing=rbac.subjects")
 	assert.Contains(t, verbose.String(), `workload={"kind":"Deployment","name":"api"}`)
+}
+
+func TestWriteAttackScenarioPrettyPropagatesWriteErrors(t *testing.T) {
+	want := errors.New("write failed")
+	err := WriteAttackScenarioPretty(attackScenarioFailWriter{err: want}, attackScenarioReportFixture(), true)
+	require.ErrorIs(t, err, want)
 }
 
 func TestWriteAttackScenarioPrettyFailsClosedOnIncompleteCoverage(t *testing.T) {
@@ -161,7 +176,7 @@ func TestRedactAttackScenarioReportDoesNotMutateSource(t *testing.T) {
 	encoded, err := json.Marshal(redacted)
 	require.NoError(t, err)
 	assert.NotContains(t, string(encoded), "secret-path")
-	assert.NotContains(t, string(encoded), `\"name\":\"api\"`)
+	assert.NotContains(t, string(encoded), `"name":"api"`)
 	assert.NotContains(t, string(encoded), "input-secret")
 	assert.NotContains(t, string(encoded), "context-secret")
 	assert.Contains(t, string(encoded), "redacted")

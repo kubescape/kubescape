@@ -609,6 +609,20 @@ func TestResolvedOutputPath(t *testing.T) {
 	}
 }
 
+func TestResolvedScanOutputPathUsesAttackScenarioPrinterDestination(t *testing.T) {
+	outputDir := "reports" + string(filepath.Separator)
+	scanInfo := &cautils.ScanInfo{
+		View:   string(cautils.AttackScenarioViewType),
+		Format: printer.JsonFormat,
+		Output: outputDir,
+	}
+
+	want, explicit := printer.ResolveAttackScenarioOutputFile(printer.JsonFormat, outputDir)
+	require.True(t, explicit)
+	assert.Equal(t, filepath.Join("reports", printer.AttackScenarioOutputBaseName+printer.JsonOutputExt), want)
+	assert.Equal(t, want, resolvedScanOutputPath(printer.JsonFormat, scanInfo))
+}
+
 // markdown writes report.md and pretty-printer writes report.txt, so sharing
 // an --output must not be rejected as a collision.
 func TestGetOutputPrintersAllowsMarkdownAlongsideTextFormats(t *testing.T) {

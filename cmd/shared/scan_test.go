@@ -198,6 +198,27 @@ func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *te
 			cmd.Flags().StringVar(&info.ExcludedNamespaces, "exclude-namespaces", "", "")
 			require.NoError(t, cmd.Flags().Set("exclude-namespaces", "kube-system"))
 		}, wantErr: "--exclude-namespaces changes posture collection"},
+		{name: "include kinds value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.IncludeKinds = "Deployment"
+		}, wantErr: "--include-kinds changes posture collection"},
+		{name: "exclude kinds value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.ExcludeKinds = "Job"
+		}, wantErr: "--exclude-kinds changes posture collection"},
+		{name: "label selector value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.LabelSelector = "app=api"
+		}, wantErr: "--label-selector changes posture collection"},
+		{name: "explicit empty include kinds", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.IncludeKinds, "include-kinds", "", "")
+			require.NoError(t, cmd.Flags().Set("include-kinds", ""))
+		}, wantErr: "--include-kinds changes posture collection"},
+		{name: "explicit empty exclude kinds", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.ExcludeKinds, "exclude-kinds", "", "")
+			require.NoError(t, cmd.Flags().Set("exclude-kinds", ""))
+		}, wantErr: "--exclude-kinds changes posture collection"},
+		{name: "explicit empty label selector", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.LabelSelector, "label-selector", "", "")
+			require.NoError(t, cmd.Flags().Set("label-selector", ""))
+		}, wantErr: "--label-selector changes posture collection"},
 		{name: "exceptions", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
 			cmd.Flags().StringVar(&info.UseExceptions, "exceptions", "", "")
 			require.NoError(t, cmd.Flags().Set("exceptions", "exceptions.json"))
