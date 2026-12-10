@@ -1,6 +1,7 @@
 package attackscenario
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -76,6 +77,57 @@ func TestWorkloadTemplateServiceAccountAllowsPreservesNameLimitedUnknown(t *test
 	if result.Value != Unknown || result.Reason != "rbac_resource_name_required" {
 		t.Fatalf("result = %#v, want name-limited UNKNOWN", result)
 	}
+}
+
+func TestWorkloadTemplateServiceAccountAllowsBoundsNameLimitedEvidence(t *testing.T) {
+	names := make([]any, 7000)
+	for i := range names {
+		names[i] = "secret"
+	}
+	reader := testResource(serviceAccountObject("team", "reader"))
+	role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, names)}))
+	binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
+	resources := []workloadinterface.IMetadata{reader, role, binding}
+	for i := 0; i < 100; i++ {
+		resources = append(resources, workloadIdentityResource("CronJob", "team", fmt.Sprintf("backup-%03d", i), "reader"))
+	}
+	session := testSession(resources...)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"kind": "CronJob", "verb": "get", "resource": "secrets",
+	})
+	assertFactResult(t, result, Unknown, StatusInputMissing, "rbac_resource_name_required")
+	if len(result.Evidence) != maxWorkloadIdentityNameLimitedEvidence {
+		t.Fatalf("evidence length = %d, want %d", len(result.Evidence), maxWorkloadIdentityNameLimitedEvidence)
+	}
+	for _, item := range result.Evidence {
+		names, ok := item.(map[string]any)["resourceNames"].([]any)
+		if !ok || len(names) != maxWorkloadIdentityResourceNamesPerEvidenceItem {
+			t.Fatalf("resourceNames = %#v, want capped length %d", item, maxWorkloadIdentityResourceNamesPerEvidenceItem)
+		}
+	}
+	if truncated, _ := result.Details["evidenceTruncated"].(bool); !truncated {
+		t.Fatalf("details = %#v, want evidenceTruncated=true", result.Details)
+	}
+}
+
+func TestWorkloadTemplateServiceAccountAllowsDefiniteLaterMatchWins(t *testing.T) {
+	limited := testResource(serviceAccountObject("team", "limited"))
+	allowed := testResource(serviceAccountObject("team", "allowed"))
+	limitedRole := testResource(clusterRoleObject("limited", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, []any{"one-secret"})}))
+	allowedRole := testResource(clusterRoleObject("allowed", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+	limitedBinding := testResource(clusterRoleBindingObject("limited", "limited", "team", "limited"))
+	allowedBinding := testResource(clusterRoleBindingObject("allowed", "allowed", "team", "allowed"))
+	first := workloadIdentityResource("CronJob", "team", "a-limited", "limited")
+	later := workloadIdentityResource("CronJob", "team", "z-allowed", "allowed")
+	session := testSession(limited, allowed, limitedRole, allowedRole, limitedBinding, allowedBinding, first, later)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"kind": "CronJob", "verb": "get", "resource": "secrets",
+	})
+	assertFactResult(t, result, True, StatusEvaluated, "workload_service_account_rule_allows")
 }
 
 func TestWorkloadTemplateServiceAccountAllowsMissingCollection(t *testing.T) {

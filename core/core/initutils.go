@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/kubescape/go-logger"
@@ -537,7 +538,10 @@ func getAttackTracksGetter(ctx context.Context, attackTracks, accountID string, 
 // GetUIPrinter returns a printer that will be used to print to the program’s UI (terminal)
 func GetUIPrinter(ctx context.Context, scanInfo *cautils.ScanInfo, clusterName string) printer.IPrinter {
 	var p printer.IPrinter
-	if helpers.ToLevel(logger.L().GetLevel()) >= helpers.WarningLevel || (scanInfo.Format != "" && scanInfo.Output == "") {
+	formattedAttackScenarioStdout := scanInfo.View == string(cautils.AttackScenarioViewType) &&
+		scanInfo.Format != "" && strings.TrimSpace(scanInfo.Output) == os.Stdout.Name()
+	if helpers.ToLevel(logger.L().GetLevel()) >= helpers.WarningLevel ||
+		(scanInfo.Format != "" && scanInfo.Output == "") || formattedAttackScenarioStdout {
 		p = &printerv2.SilentPrinter{}
 	} else {
 		if scanInfo.View == string(cautils.AttackScenarioViewType) {

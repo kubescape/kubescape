@@ -9,7 +9,11 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/rbacgraph"
 )
 
-const maxAttackScenarioWorkloadIdentityResources = 16384
+const (
+	maxAttackScenarioWorkloadIdentityResources      = 16384
+	maxWorkloadIdentityNameLimitedEvidence          = 16
+	maxWorkloadIdentityResourceNamesPerEvidenceItem = 16
+)
 
 var workloadIdentityRequirements = map[string]gvrRequirement{
 	"CronJob":   {group: "batch", resource: "cronjobs"},
@@ -57,6 +61,8 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[strin
 	sort.Slice(resources, func(i, j int) bool { return resources[i].GetID() < resources[j].GetID() })
 
 	var nameLimited []any
+	nameLimitedFound := false
+	nameLimitedTruncated := false
 	for _, resource := range resources {
 		if query.namespace != "" && resource.GetNamespace() != query.namespace {
 			continue
@@ -103,15 +109,31 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[strin
 				}})
 			}
 			if baseMatch && workloadQuery.resourceName == "" && len(scoped.Rule.ResourceNames) > 0 {
+				nameLimitedFound = true
+				if len(nameLimited) >= maxWorkloadIdentityNameLimitedEvidence {
+					nameLimitedTruncated = true
+					continue
+				}
+				nameLimit := min(len(scoped.Rule.ResourceNames), maxWorkloadIdentityResourceNamesPerEvidenceItem)
+				resourceNames := make([]any, nameLimit)
+				for i := 0; i < nameLimit; i++ {
+					resourceNames[i] = scoped.Rule.ResourceNames[i]
+				}
+				if nameLimit < len(scoped.Rule.ResourceNames) {
+					nameLimitedTruncated = true
+				}
 				nameLimited = append(nameLimited, map[string]any{
 					"workload": resourceValue(resource), "subject": subject.String(), "namespace": workloadQuery.namespace,
-					"resourceNames": jsonStringValues(scoped.Rule.ResourceNames),
+					"resourceNames": resourceNames,
 				})
 			}
 		}
 	}
-	if len(nameLimited) > 0 {
-		return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_resource_name_required", Evidence: nameLimited, Details: map[string]any{}}
+	if nameLimitedFound {
+		return FactResult{
+			Value: Unknown, Status: StatusInputMissing, Reason: "rbac_resource_name_required", Evidence: nameLimited,
+			Details: map[string]any{"evidenceTruncated": nameLimitedTruncated},
+		}
 	}
 	return falseFact("workload_service_account_rule_not_found")
 }
