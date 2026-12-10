@@ -1490,11 +1490,15 @@ var (
 )
 
 // resolveColorLevel determines the ANSI color level to use for fix output.
-// NO_COLOR and FORCE_COLOR decide first (see termcolor.EnvLevel); otherwise
-// it falls back to dual-stream (stdout + stderr) TTY detection.
+// NO_COLOR and FORCE_COLOR decide first (see termcolor.EnvLevel), then
+// TERM=dumb disables automatic color, and otherwise it falls back to
+// dual-stream (stdout + stderr) TTY detection.
 func resolveColorLevel() gchalk.ColorLevel {
 	if level, ok := termcolor.EnvLevel(); ok {
 		return level
+	}
+	if os.Getenv("TERM") == "dumb" {
+		return gchalk.LevelNone
 	}
 
 	// Terminal detection: color is enabled only if both stdout and stderr are attached to a terminal.
