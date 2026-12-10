@@ -346,7 +346,7 @@ func fetchClusterWorkloads(ctx context.Context, namespace, workloadFilter string
 	var filterKind string
 	if workloadFilter != "" && strings.Contains(workloadFilter, "/") {
 		parts := strings.SplitN(workloadFilter, "/", 2)
-		filterKind = strings.TrimSpace(parts[0])
+		filterKind = normalizeFilterKind(parts[0])
 		if filterKind != "" {
 			if filtered := pss.FilterTargetsByKind(targets, filterKind); filtered != nil {
 				targets = filtered
@@ -394,7 +394,7 @@ func workloadMatches(w *unstructured.Unstructured, filter string) bool {
 	var filterKind, filterName string
 	if strings.Contains(filter, "/") {
 		parts := strings.SplitN(filter, "/", 2)
-		filterKind = strings.TrimSpace(parts[0])
+		filterKind = normalizeFilterKind(parts[0])
 		filterName = strings.TrimSpace(parts[1])
 	} else {
 		filterName = strings.TrimSpace(filter)
@@ -403,6 +403,13 @@ func workloadMatches(w *unstructured.Unstructured, filter string) bool {
 	nameMatches := w.GetName() == filterName
 	kindMatches := filterKind == "" || strings.EqualFold(w.GetKind(), filterKind)
 	return nameMatches && kindMatches
+}
+
+// normalizeFilterKind maps the kind in a "Kind/Name" filter to its canonical
+// form, so the short names and plurals kubectl accepts (deploy/api,
+// deployments/api, sts/db) select the same workloads as Deployment/api.
+func normalizeFilterKind(kind string) string {
+	return cautils.NormalizeWorkloadKind(strings.TrimSpace(kind))
 }
 
 // workloadLess orders workloads by Kind, then Name.

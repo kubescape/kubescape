@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/mark3labs/mcp-go/mcp"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -102,7 +103,8 @@ func createPSSPredictorTools(ksServer *KubescapeMcpserver) {
 			if workloadName != "" {
 				if strings.Contains(workloadName, "/") {
 					parts := strings.SplitN(workloadName, "/", 2)
-					filterKind = strings.TrimSpace(parts[0])
+					// Accept kubectl short names and plurals (deploy, deployments).
+					filterKind = cautils.NormalizeWorkloadKind(strings.TrimSpace(parts[0]))
 					filterName = strings.TrimSpace(parts[1])
 					if filterKind != "" {
 						listTargets = nil
