@@ -1,0 +1,15 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: workload-host-capability-to-node-control
+spec:
+  description: A workload requests privileged host capabilities, while actual node control requires runtime evidence.
+  impact: node-control
+  steps:
+    - id: workload-has-host-capability
+      require:
+        fact: workload.templateCapability
+        mode: host-control
+    - id: node-control-observed
+      require:
+        fact: external.nodeControlObservation
