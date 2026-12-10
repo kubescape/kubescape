@@ -351,6 +351,9 @@ func validateAttackScenarioViewFlags(cmd *cobra.Command, scanInfo *cautils.ScanI
 	if scanInfo.ScanContract != nil {
 		return fmt.Errorf("--view=%s does not yet define scan-contract output and gate semantics", cautils.AttackScenarioViewType)
 	}
+	if scanInfo.UseArtifactsFrom != "" || commandFlagChanged(cmd, "use-artifacts-from") {
+		return fmt.Errorf("--use-artifacts-from is not supported with --view=%s because artifact defaults can change policies, control inputs, exceptions, and attack tracks", cautils.AttackScenarioViewType)
+	}
 	if len(scanInfo.KubeContexts) > 0 {
 		return fmt.Errorf("--view=%s does not yet support multi-context fleet scans", cautils.AttackScenarioViewType)
 	}

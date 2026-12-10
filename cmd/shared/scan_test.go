@@ -171,6 +171,13 @@ func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *te
 		{name: "scan contract", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
 			info.ScanContract = &reporthandlingv2.ScanContractMetadata{}
 		}, wantErr: "does not yet define scan-contract"},
+		{name: "artifact directory value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.UseArtifactsFrom = "artifacts"
+		}, wantErr: "--use-artifacts-from is not supported"},
+		{name: "explicit empty artifact directory", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringVar(&info.UseArtifactsFrom, "use-artifacts-from", "", "")
+			require.NoError(t, cmd.Flags().Set("use-artifacts-from", ""))
+		}, wantErr: "--use-artifacts-from is not supported"},
 		{name: "fleet", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
 			info.KubeContexts = []string{"one", "two"}
 		}, wantErr: "does not yet support multi-context"},
