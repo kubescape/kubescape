@@ -137,6 +137,11 @@ func setPathAndFilename(downloadInfo *metav1.DownloadInfo) {
 		return
 	}
 
+	if downloadInfo.Target == TargetArtifacts {
+		downloadInfo.Path = filepath.Clean(downloadInfo.Path)
+		return
+	}
+
 	dir, file := filepath.Split(downloadInfo.Path)
 	if dir == "" && file != "." && file != ".." && strings.EqualFold(filepath.Ext(file), ".json") {
 		// Bare .json file name (e.g. "nsa.json" passed straight to the API):
