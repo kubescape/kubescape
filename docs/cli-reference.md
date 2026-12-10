@@ -863,7 +863,7 @@ kubescape scan framework <framework-name> [target] [flags]
 
 | Flag | Description |
 |------|-------------|
-| `--file-path <path>` | Path to the YAML file. |
+| `--file-path <path>` | Path to the YAML file. Cannot be used together with a positional `[target]`. |
 
 ### Examples
 
@@ -892,7 +892,7 @@ A control is named by its ID (`C-0057`), by its name as `kubescape list controls
 
 | Flag | Description |
 |------|-------------|
-| `--file-path <path>` | Path to the YAML file. |
+| `--file-path <path>` | Path to the YAML file. Cannot be used together with a positional `[target]`. |
 
 ### Examples
 
