@@ -110,6 +110,40 @@ func TestClusterRoleEscalationAndBindingThroughKubescapeRuntime(t *testing.T) {
 	}
 }
 
+func TestClusterRoleEscalationAndBindingRuntimeRejectsMissingEscalatePermission(t *testing.T) {
+	actor := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata": map[string]any{"namespace": "team", "name": "actor"},
+	})
+	role := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+		"metadata": map[string]any{"name": "rbac-writer"},
+		"rules": []any{
+			map[string]any{
+				"apiGroups": []any{"rbac.authorization.k8s.io"}, "resources": []any{"clusterroles"},
+				"verbs": []any{"create", "bind"},
+			},
+			map[string]any{
+				"apiGroups": []any{"rbac.authorization.k8s.io"}, "resources": []any{"clusterrolebindings"},
+				"verbs": []any{"create"},
+			},
+		},
+	})
+	binding := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+		"metadata": map[string]any{"name": "rbac-writer"},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "rbac-writer"},
+		"subjects": []any{map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"}},
+	})
+	session := testSession(actor, role, binding)
+	markListed(session, rbacRequirements...)
+	runtime := newFullRuntime(session)
+	report := Evaluate([]Definition{builtInDefinition(t, "cluster-role-escalation-and-binding")}, runtime, runtime, Options{}, "", "")
+	if report.Summary.True != 0 || report.Summary.False != 1 || report.Summary.Total != 1 {
+		t.Fatalf("runtime report = %#v; results = %#v, want one FALSE path", report.Summary, report.Results)
+	}
+}
+
 func TestWorkloadCreationThroughSecretReaderThroughKubescapeRuntime(t *testing.T) {
 	actor := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "ServiceAccount",
@@ -153,5 +187,49 @@ func TestWorkloadCreationThroughSecretReaderThroughKubescapeRuntime(t *testing.T
 		if result.Verdict == True.String() && result.ExecutionVerified {
 			t.Fatalf("static path claimed execution verification: %#v", result)
 		}
+	}
+}
+
+func TestWorkloadCreationThroughSecretReaderExcludesDirectSecretReader(t *testing.T) {
+	actor := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata": map[string]any{"namespace": "builders", "name": "actor"},
+	})
+	reader := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata": map[string]any{"namespace": "target", "name": "secret-reader"},
+	})
+	actorRole := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+		"metadata": map[string]any{"name": "actor-pod-and-secret-access"},
+		"rules": []any{
+			map[string]any{"apiGroups": []any{""}, "resources": []any{"pods"}, "verbs": []any{"create"}},
+			map[string]any{"apiGroups": []any{""}, "resources": []any{"secrets"}, "verbs": []any{"get"}},
+		},
+	})
+	actorBinding := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+		"metadata": map[string]any{"name": "actor-pod-and-secret-access"},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "actor-pod-and-secret-access"},
+		"subjects": []any{map[string]any{"kind": "ServiceAccount", "namespace": "builders", "name": "actor"}},
+	})
+	readerRole := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+		"metadata": map[string]any{"name": "secret-reader"},
+		"rules":    []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"secrets"}, "verbs": []any{"get"}}},
+	})
+	readerBinding := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+		"metadata": map[string]any{"name": "secret-reader"},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "secret-reader"},
+		"subjects": []any{map[string]any{"kind": "ServiceAccount", "namespace": "target", "name": "secret-reader"}},
+	})
+	session := testSession(actor, reader, actorRole, actorBinding, readerRole, readerBinding)
+	markListed(session, rbacRequirements...)
+	markListed(session, serviceAccountRequirement)
+	runtime := newFullRuntime(session)
+	report := Evaluate([]Definition{builtInDefinition(t, "workload-creation-through-secret-reader")}, runtime, runtime, Options{}, "", "")
+	if report.Summary.True != 0 {
+		t.Fatalf("direct Secret reader must be excluded: summary=%#v results=%#v", report.Summary, report.Results)
 	}
 }
