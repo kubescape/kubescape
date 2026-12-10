@@ -85,9 +85,12 @@ func TestSSETransportOrigins(t *testing.T) {
 		{origin: "http://127.0.0.1:3000", want: http.StatusOK},
 		{origin: "http://[::1]:8080", want: http.StatusOK},
 		{origin: "https://localhost", want: http.StatusOK},
+		{origin: "http://LOCALHOST:8080", want: http.StatusOK},
 		{origin: "https://evil.example", want: http.StatusForbidden},
 		{origin: "http://localhost.evil.example", want: http.StatusForbidden},
 		{origin: "http://127.0.0.1.evil.example", want: http.StatusForbidden},
+		{origin: "http://user@localhost:8080", want: http.StatusForbidden},
+		{origin: "http://localhost:8080/path", want: http.StatusForbidden},
 		{origin: "null", want: http.StatusForbidden}, // sandboxed frames and file: pages
 	}
 	ts, _ := newTestSSEServer(t)
