@@ -86,8 +86,12 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 	}
 	want := []string{
 		"cluster-role-escalation-and-binding",
+		"constrained-impersonation-to-workload-execution",
 		"failed-control-on-exposed-service",
+		"high-privilege-binding-to-secret-read",
+		"role-rules-mutation-to-secret-read",
 		"secret-read-via-operator",
+		"service-account-token-mint-to-secret-read",
 		"service-account-token-pivot",
 		"workload-creation-through-secret-reader",
 	}

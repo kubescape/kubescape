@@ -1,0 +1,24 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: constrained-impersonation-to-workload-execution
+spec:
+  description: A subject can impersonate a concrete collected identity that can create Pods, while the original subject cannot create Pods directly.
+  impact: code-execution
+  maxBindings: 512
+  bind:
+    actor:
+      from: rbac.subjects
+  steps:
+    - id: impersonated-identity-creates-pods
+      require:
+        fact: rbac.directEscalationAllows
+        subject: $bindings.actor.subject
+        primitive: impersonate
+        verb: create
+        resource: pods
+  exclude:
+    - fact: rbac.directlyAllows
+      subject: $bindings.actor.subject
+      verb: create
+      resource: pods
