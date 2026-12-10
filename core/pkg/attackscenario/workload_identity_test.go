@@ -1,0 +1,215 @@
+package attackscenario
+
+import (
+	"testing"
+
+	"github.com/kubescape/k8s-interface/workloadinterface"
+	corev1 "k8s.io/api/core/v1"
+)
+
+func TestWorkloadTemplateServiceAccountAllows(t *testing.T) {
+	reader := testResource(serviceAccountObject("team", "reader"))
+	role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+	binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
+	cronJob := workloadIdentityResource("CronJob", "team", "backup", "reader")
+	daemonSet := workloadIdentityResource("DaemonSet", "team", "agent", "reader")
+	session := testSession(reader, role, binding, cronJob, daemonSet)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}, {group: "apps", resource: "daemonsets"}}, rbacRequirements...)...)
+	runtime := newFullRuntime(session)
+
+	for _, kind := range []string{"CronJob", "DaemonSet"} {
+		result := runtime.Evaluate("workload.templateServiceAccountAllows", map[string]any{
+			"kind": kind, "verb": "get", "resource": "secrets",
+		})
+		if result.Value != True || result.Reason != "workload_service_account_rule_allows" {
+			t.Fatalf("%s = %#v, want TRUE", kind, result)
+		}
+		if len(result.Evidence) != 1 {
+			t.Fatalf("%s evidence = %#v", kind, result.Evidence)
+		}
+	}
+}
+
+func TestWorkloadTemplateServiceAccountAllowsCompleteNegative(t *testing.T) {
+	reader := testResource(serviceAccountObject("team", "reader"))
+	cronJob := workloadIdentityResource("CronJob", "team", "backup", "reader")
+	session := testSession(reader, cronJob)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"kind": "CronJob", "verb": "get", "resource": "secrets",
+	})
+	if result.Value != False || result.Reason != "workload_service_account_rule_not_found" {
+		t.Fatalf("result = %#v, want complete FALSE", result)
+	}
+}
+
+func TestWorkloadTemplateServiceAccountAllowsSkipsMissingIdentityAndSuspendedCronJob(t *testing.T) {
+	role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+	binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
+	missingIdentity := workloadIdentityResource("CronJob", "team", "missing-identity", "missing")
+	suspended := workloadIdentityResource("CronJob", "team", "suspended", "reader")
+	suspended.GetObject()["spec"].(map[string]any)["suspend"] = true
+	reader := testResource(serviceAccountObject("team", "reader"))
+	session := testSession(role, binding, missingIdentity, suspended, reader)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"kind": "CronJob", "verb": "get", "resource": "secrets",
+	})
+	if result.Value != False {
+		t.Fatalf("result = %#v, want FALSE for missing or suspended identities", result)
+	}
+}
+
+func TestWorkloadTemplateServiceAccountAllowsPreservesNameLimitedUnknown(t *testing.T) {
+	reader := testResource(serviceAccountObject("team", "reader"))
+	role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, []any{"one-secret"})}))
+	binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
+	cronJob := workloadIdentityResource("CronJob", "team", "backup", "reader")
+	session := testSession(reader, role, binding, cronJob)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"kind": "CronJob", "verb": "get", "resource": "secrets",
+	})
+	if result.Value != Unknown || result.Reason != "rbac_resource_name_required" {
+		t.Fatalf("result = %#v, want name-limited UNKNOWN", result)
+	}
+}
+
+func TestWorkloadTemplateServiceAccountAllowsMissingCollection(t *testing.T) {
+	session := testSession()
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"kind": "CronJob", "verb": "get", "resource": "secrets",
+	})
+	if result.Value != Unknown || result.Reason != "collection_not_listed:cronjobs" {
+		t.Fatalf("result = %#v, want missing-collection UNKNOWN", result)
+	}
+}
+
+func TestWorkloadTemplateServiceAccountAllowsRejectsUnsupportedQueries(t *testing.T) {
+	session := testSession()
+	markListed(session, rbacRequirements...)
+	runtime := newFullRuntime(session)
+	for _, test := range []struct {
+		name string
+		args map[string]any
+	}{
+		{name: "unsupported kind", args: map[string]any{"kind": "Deployment", "verb": "get", "resource": "secrets"}},
+		{name: "cluster scope", args: map[string]any{"kind": "CronJob", "verb": "get", "resource": "secrets", "scope": "cluster"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result := runtime.Evaluate("workload.templateServiceAccountAllows", test.args)
+			if result.Value != Unknown || result.Status != StatusInputInvalid {
+				t.Fatalf("result = %#v, want input-invalid UNKNOWN", result)
+			}
+		})
+	}
+}
+
+func TestWorkloadTemplateServiceAccountAllowsRejectsWideRBACBeforeEvaluation(t *testing.T) {
+	names := make([]any, maxAttackScenarioRBACEscalationNodes+1)
+	for i := range names {
+		names[i] = "secret"
+	}
+	reader := testResource(serviceAccountObject("team", "reader"))
+	role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, names)}))
+	binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
+	cronJob := workloadIdentityResource("CronJob", "team", "backup", "reader")
+	session := testSession(reader, role, binding, cronJob)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"kind": "CronJob", "verb": "get", "resource": "secrets",
+	})
+	if result.Value != Unknown || result.Reason != "workload_identity_input_too_wide" {
+		t.Fatalf("result = %#v, want bounded-input UNKNOWN", result)
+	}
+}
+
+func TestWorkloadTemplateServiceAccountAllowsTypedScanContainers(t *testing.T) {
+	reader := testResource(serviceAccountObject("team", "reader"))
+	role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+	binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
+	cronJob := workloadIdentityResource("CronJob", "team", "backup", "reader")
+	podSpec := cronJob.GetObject()["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	podSpec["containers"] = []corev1.Container{{Name: "job", Image: "example.invalid/job"}}
+	session := testSession(reader, role, binding, cronJob)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"kind": "CronJob", "verb": "get", "resource": "secrets",
+	})
+	if result.Value != True {
+		t.Fatalf("typed scan containers = %#v, want TRUE", result)
+	}
+}
+
+func TestWorkloadIdentityScenariosUseRealRuntimeBoundaries(t *testing.T) {
+	runtimeFor := func(kind, state string) *KubescapeRuntime {
+		reader := testResource(serviceAccountObject("team", "reader"))
+		workload := workloadIdentityResource(kind, "team", "workload", "reader")
+		resources := []workloadinterface.IMetadata{reader, workload}
+		if state == "true" {
+			role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+			binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
+			resources = append(resources, role, binding)
+		}
+		session := testSession(resources...)
+		requirement := workloadIdentityRequirements[kind]
+		if state == "unknown" {
+			markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+		} else {
+			markListed(session, append([]gvrRequirement{serviceAccountRequirement, requirement}, rbacRequirements...)...)
+		}
+		return newFullRuntime(session)
+	}
+
+	for name, kind := range map[string]string{
+		"scheduled-workload-to-secret-read": "CronJob",
+		"multinode-workload-to-secret-read": "DaemonSet",
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, test := range []struct {
+				state   string
+				verdict Value
+			}{
+				{state: "true", verdict: True},
+				{state: "false", verdict: False},
+				{state: "unknown", verdict: Unknown},
+			} {
+				t.Run(test.state, func(t *testing.T) {
+					report := Evaluate([]Definition{builtInDefinition(t, name)}, runtimeFor(kind, test.state), fixtureBinder{}, Options{}, "", "")
+					if len(report.Results) != 1 || report.Results[0].Verdict != test.verdict.String() {
+						t.Fatalf("report = %#v, want one %s result", report.Results, test.verdict.String())
+					}
+					if report.Results[0].ExecutionVerified {
+						t.Fatal("static workload composition claimed execution verification")
+					}
+				})
+			}
+		})
+	}
+}
+
+func workloadIdentityResource(kind, namespace, name, serviceAccount string) workloadinterface.IMetadata {
+	apiVersion := "apps/v1"
+	spec := map[string]any{"template": map[string]any{"spec": map[string]any{
+		"serviceAccountName": serviceAccount,
+		"containers":         []any{map[string]any{"name": "workload", "image": "example.invalid/workload"}},
+	}}}
+	if kind == "CronJob" {
+		apiVersion = "batch/v1"
+		spec = map[string]any{"jobTemplate": map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+			"serviceAccountName": serviceAccount,
+			"containers":         []any{map[string]any{"name": "workload", "image": "example.invalid/workload"}},
+			"restartPolicy":      "Never",
+		}}}}}
+	}
+	return testResource(map[string]any{
+		"apiVersion": apiVersion, "kind": kind,
+		"metadata": map[string]any{"namespace": namespace, "name": name}, "spec": spec,
+	})
+}

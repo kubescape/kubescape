@@ -40,7 +40,8 @@ var (
 		"audit-tampering": {}, "recon": {},
 	}
 	validFacts = map[string]struct{}{
-		"rbac.directlyAllows": {}, "rbac.directEscalationAllows": {}, "identity.token": {}, "exposure.service": {},
+		"rbac.directlyAllows": {}, "rbac.directEscalationAllows": {}, "workload.templateServiceAccountAllows": {},
+		"identity.token": {}, "exposure.service": {},
 		"network.reaches": {}, "posture.controlFailed": {}, "crd.schemaField": {},
 		"vulnerability.workload": {}, "vulnerability.workloadAtOrAbove": {},
 	}

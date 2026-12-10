@@ -271,7 +271,7 @@ func mergeUnsupportedPolicies(values ...networkpolicy.UnsupportedPolicies) netwo
 }
 
 func (r *KubescapeRuntime) setAllUnavailable(reason string) {
-	for _, name := range []string{"rbac.directlyAllows", "rbac.directEscalationAllows", "identity.token", "exposure.service", "network.reaches", "posture.controlFailed", "crd.schemaField", "vulnerability.workload", "vulnerability.workloadAtOrAbove"} {
+	for _, name := range []string{"rbac.directlyAllows", "rbac.directEscalationAllows", "workload.templateServiceAccountAllows", "identity.token", "exposure.service", "network.reaches", "posture.controlFailed", "crd.schemaField", "vulnerability.workload", "vulnerability.workloadAtOrAbove"} {
 		r.readiness[name] = ProviderReadiness{Provider: name, Status: ProviderUnavailable, Reason: reason}
 	}
 }
@@ -288,6 +288,11 @@ func (r *KubescapeRuntime) computeReadiness() {
 	r.readiness["rbac.directEscalationAllows"] = r.require("rbac.directEscalationAllows", rbacRequirements...)
 	if r.inputs.RBACUnavailable {
 		r.readiness["rbac.directEscalationAllows"] = ProviderReadiness{Provider: "rbac.directEscalationAllows", Status: ProviderUnavailable, Reason: "rbac_analysis_unavailable"}
+	}
+	r.readiness["workload.templateServiceAccountAllows"] = ProviderReadiness{
+		Provider: "workload.templateServiceAccountAllows",
+		Status:   r.readiness["rbac.directlyAllows"].Status,
+		Reason:   r.readiness["rbac.directlyAllows"].Reason,
 	}
 	r.readiness["identity.token"] = r.require("identity.token", podRequirement, serviceAccountRequirement)
 	r.readiness["crd.schemaField"] = r.require("crd.schemaField", crdRequirement)
@@ -1009,6 +1014,8 @@ func (r *KubescapeRuntime) Evaluate(name string, args map[string]any) FactResult
 		return r.evaluateRBAC(args)
 	case "rbac.directEscalationAllows":
 		return r.evaluateDirectEscalation(args)
+	case "workload.templateServiceAccountAllows":
+		return r.evaluateWorkloadTemplateServiceAccount(args)
 	case "crd.schemaField":
 		return r.evaluateCRDSchema(args)
 	case "exposure.service":

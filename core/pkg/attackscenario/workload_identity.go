@@ -1,0 +1,117 @@
+package attackscenario
+
+import (
+	"sort"
+
+	"github.com/kubescape/k8s-interface/workloadinterface"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	"github.com/kubescape/kubescape/v4/core/pkg/rbacgraph"
+)
+
+const maxAttackScenarioWorkloadIdentityResources = 16384
+
+var workloadIdentityRequirements = map[string]gvrRequirement{
+	"CronJob":   {group: "batch", resource: "cronjobs"},
+	"DaemonSet": {group: "apps", resource: "daemonsets"},
+}
+
+// evaluateWorkloadTemplateServiceAccount reports whether one collected
+// workload template selects a ServiceAccount whose already-indexed direct RBAC
+// rules allow the requested operation. It composes objects from the completed
+// scan session and performs no API request or mutation.
+func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[string]any) FactResult {
+	kind, ok := stringArg(args, "kind")
+	if !ok {
+		return invalidFact("invalid_workload_kind")
+	}
+	requirement, supported := workloadIdentityRequirements[kind]
+	if !supported {
+		return invalidFact("unsupported_workload_kind")
+	}
+	query, ok := parseRBACPermissionQuery(args)
+	if !ok || query.scope == "cluster" {
+		return invalidFact("invalid_workload_identity_query")
+	}
+	if complete, reason := r.scopeComplete(); !complete {
+		return unknownFact(reason, map[string]any{"fact": "workload.templateServiceAccountAllows"})
+	}
+	requirements := append([]gvrRequirement{requirement, serviceAccountRequirement}, rbacRequirements...)
+	if readiness := r.require("workload.templateServiceAccountAllows", requirements...); readiness.Status != ProviderReady {
+		return unknownFact(readiness.Reason, map[string]any{"fact": "workload.templateServiceAccountAllows"})
+	}
+	if !r.directEscalationInputWithinBudget() || len(r.resources) > maxAttackScenarioWorkloadIdentityResources {
+		return unknownFact("workload_identity_input_too_wide", map[string]any{"limit": maxAttackScenarioWorkloadIdentityResources})
+	}
+
+	resources := make([]workloadinterface.IMetadata, 0)
+	serviceAccounts := map[string]struct{}{}
+	for _, resource := range r.resources {
+		if resource != nil && resource.GetKind() == kind && isAPIGroup(resource, requirement.group) {
+			resources = append(resources, resource)
+		}
+		if isCoreServiceAccount(resource) {
+			serviceAccounts[resource.GetNamespace()+"/"+resource.GetName()] = struct{}{}
+		}
+	}
+	sort.Slice(resources, func(i, j int) bool { return resources[i].GetID() < resources[j].GetID() })
+
+	var nameLimited []any
+	for _, resource := range resources {
+		if query.namespace != "" && resource.GetNamespace() != query.namespace {
+			continue
+		}
+		if kind == "CronJob" {
+			suspended, found, err := unstructured.NestedBool(resource.GetObject(), "spec", "suspend")
+			if err != nil {
+				return unknownFact("workload_schedule_state_invalid", map[string]any{"workload": resourceValue(resource)})
+			}
+			if found && suspended {
+				continue
+			}
+		}
+		workload, ok := resource.(workloadinterface.IBasicWorkload)
+		if !ok {
+			return unknownFact("workload_pod_spec_unavailable", map[string]any{"workload": resourceValue(resource)})
+		}
+		spec, err := workload.GetPodSpec()
+		if err != nil || spec == nil {
+			return unknownFact("workload_pod_spec_unavailable", map[string]any{"workload": resourceValue(resource)})
+		}
+		serviceAccountName := spec.ServiceAccountName
+		if serviceAccountName == "" {
+			serviceAccountName = "default"
+		}
+		if _, exists := serviceAccounts[resource.GetNamespace()+"/"+serviceAccountName]; !exists {
+			continue
+		}
+		subject := rbacgraph.Subject{Kind: rbacgraph.KindServiceAccount, Namespace: resource.GetNamespace(), Name: serviceAccountName}
+		workloadQuery := query
+		workloadQuery.namespace = resource.GetNamespace()
+		for _, scoped := range r.rbac.DirectRules(subject) {
+			if scoped.Namespace != "" && scoped.Namespace != workloadQuery.namespace {
+				continue
+			}
+			baseMatch, nameMatch := policyRuleAllows(
+				scoped.Rule.Verbs, scoped.Rule.APIGroups, scoped.Rule.Resources, scoped.Rule.ResourceNames,
+				workloadQuery.verb, workloadQuery.group, workloadQuery.resource, workloadQuery.resourceName,
+			)
+			if baseMatch && nameMatch {
+				return trueFact("workload_service_account_rule_allows", []any{map[string]any{
+					"workload": resourceValue(resource), "subject": subject.String(), "verb": workloadQuery.verb,
+					"apiGroup": workloadQuery.group, "resource": workloadQuery.resource, "namespace": workloadQuery.namespace,
+				}})
+			}
+			if baseMatch && workloadQuery.resourceName == "" && len(scoped.Rule.ResourceNames) > 0 {
+				nameLimited = append(nameLimited, map[string]any{
+					"workload": resourceValue(resource), "subject": subject.String(), "namespace": workloadQuery.namespace,
+					"resourceNames": jsonStringValues(scoped.Rule.ResourceNames),
+				})
+			}
+		}
+	}
+	if len(nameLimited) > 0 {
+		return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_resource_name_required", Evidence: nameLimited, Details: map[string]any{}}
+	}
+	return falseFact("workload_service_account_rule_not_found")
+}
