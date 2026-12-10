@@ -1,0 +1,16 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: new-webhook-creation-to-workload-mutation
+spec:
+  description: A collected subject can create a cluster-scoped mutating webhook configuration capable of intercepting workload admission.
+  impact: code-execution
+  steps:
+    - id: subject-creates-mutating-webhooks
+      require:
+        fact: rbac.anySubjectAllows
+        verb: create
+        resource:
+          group: admissionregistration.k8s.io
+          resource: mutatingwebhookconfigurations
+        scope: cluster
