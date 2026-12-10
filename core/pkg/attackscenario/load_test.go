@@ -85,8 +85,11 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
+		"anonymous-api-to-workload-execution",
 		"cluster-role-escalation-and-binding",
 		"constrained-impersonation-to-workload-execution",
+		"controller-recreation-to-credential-access",
+		"csr-approval-to-workload-execution",
 		"existing-webhook-control-to-workload-mutation",
 		"failed-control-on-exposed-service",
 		"high-privilege-binding-to-secret-read",
