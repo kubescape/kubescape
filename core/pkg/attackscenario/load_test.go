@@ -85,6 +85,7 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
+		"aggregated-api-backend-control",
 		"anonymous-api-to-workload-execution",
 		"cluster-role-escalation-and-binding",
 		"constrained-impersonation-to-workload-execution",
@@ -97,11 +98,13 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 		"multinode-workload-to-secret-read",
 		"native-mutation-policy-to-workload-change",
 		"new-webhook-creation-to-workload-mutation",
+		"role-binding-to-availability-impact",
 		"role-rules-mutation-to-secret-read",
 		"scheduled-workload-to-secret-read",
 		"secret-read-via-operator",
 		"service-account-token-mint-to-secret-read",
 		"service-account-token-pivot",
+		"service-exposure-to-backend-reachability",
 		"static-pod-manifest-write-potential",
 		"webhook-mutation-to-multinode-impact",
 		"webhook-mutation-to-scheduled-execution",
