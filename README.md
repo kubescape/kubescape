@@ -220,7 +220,8 @@ kubescape scan --severity-threshold high
 # Hide sensitive metadata using deterministic pseudonymization
 kubescape scan --hide
 
-# Set exactly one master key before encrypting and decrypting (at least 16 characters)
+# Set exactly one master key before encrypting and decrypting (at least 16 bytes).
+# Keep it: decrypting needs exactly the same key.
 export KUBESCAPE_MASTER_KEY="your-secure-passphrase"
 
 # Encrypt sensitive metadata into a JSON report
