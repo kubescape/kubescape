@@ -158,3 +158,67 @@ func TestYAMLTreeEditor_StillRefusesListMembers(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "inside a List or YAML list")
 }
+
+// oneMemberListThenPod has as many documents as resources, so counting them
+// can't tell that the first resource is inside a List.
+const oneMemberListThenPod = `apiVersion: v1
+kind: List
+items:
+- apiVersion: v1
+  kind: Pod
+  metadata:
+    name: api
+  spec:
+    containers:
+    - name: c
+      image: nginx
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: solo
+spec:
+  containers:
+  - name: c
+    image: nginx
+`
+
+// A one-member List beside a Pod: the member is withdrawn, so its fix doesn't
+// make the editor refuse the file, and the Pod is fixed.
+func TestPrepareResourcesToFix_WithdrawsAOneMemberListBesideAPod(t *testing.T) {
+	dir := t.TempDir()
+	manifest := writeManifest(t, dir, "mixed.yaml", oneMemberListThenPod)
+	rel, _ := filepath.Rel(dir, manifest)
+
+	results := make([]resourcesresults.Result, 0, 2)
+	for i, name := range []string{"api", "solo"} {
+		res := buildResource(t, dir, rel, "Pod", name, i)
+		results = append(results, resourcesresults.Result{
+			ResourceID:  res.GetID(),
+			RawResource: res,
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				failedControl("C-0057", "Privileged", failedRuleWithFix("spec.privileged", "false")),
+			},
+		})
+	}
+
+	h := newHandlerForResources(dir, results, nil, false)
+	toFix := h.PrepareResourcesToFix(context.Background())
+
+	require.Len(t, toFix, 1)
+	assert.Equal(t, "solo", toFix[0].Resource.GetName())
+	assert.Equal(t, 1, toFix[0].DocumentIndex)
+	require.NotEmpty(t, h.UnfixedControls())
+	assert.Equal(t, "api", h.UnfixedControls()[0].ResourceName)
+	assert.Contains(t, h.UnfixedControls()[0].Reason, "several resources in one document")
+
+	fix := toFix[0]
+	fix.Resource = &reporthandling.Resource{Object: map[string]any{
+		"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "solo"},
+	}}
+	fixed, _, err := YAMLTreeEditor{}.ApplyFixes(context.Background(), oneMemberListThenPod, []ResourceFixInfo{fix})
+	require.NoError(t, err)
+	list, solo, _ := strings.Cut(fixed, "---\n")
+	assert.Equal(t, strings.SplitN(oneMemberListThenPod, "---\n", 2)[0], list)
+	assert.Contains(t, solo, "privileged: false")
+}

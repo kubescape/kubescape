@@ -1228,11 +1228,11 @@ func (h *FixHandler) addCoveringFixes(rfi *ResourceFixInfo, documentIndex int, c
 // failing ones: a List whose other members passed is still a List. Genuine
 // multi-document YAML has one document per resource and is untouched.
 //
-// In a YAML file holding a wrapper, only the wrapped resources are dropped:
-// those the scanner's own mapping (cautils.WorkloadDocuments) places in no
-// document of their own or in one shared with other resources. A resource in
-// its own document beside a List is still fixed. Where that mapping can't be
-// read, and in a JSON file, every resource of the file is dropped.
+// In a YAML file, only the wrapped resources are dropped: those the scanner's
+// own mapping (cautils.WorkloadDocuments) places in no document of their own
+// or in one shared with other resources. A resource in its own document beside
+// a List is still fixed. Where that mapping can't be read, and in a JSON file,
+// a file holding a wrapper has every resource dropped.
 func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []ResourceFixInfo, resourcesPerFile map[string]int) []ResourceFixInfo {
 	wrapped := make(map[string]wrappedResources, len(resourcesPerFile))
 	for i := range resourcesToFix {
@@ -1247,16 +1247,18 @@ func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []
 		if _, checked := wrapped[filePath]; checked || resources < 2 {
 			continue
 		}
+		// The scanner's mapping names the wrapped resources of a YAML file even
+		// when the counts match, as with a one-member List beside a Pod.
+		if w, ok := h.wrappedResourcesOf(filePath, resources); ok {
+			wrapped[filePath] = w
+			continue
+		}
 		documents, err := countDocumentsWithRoot(ctx, filePath, h.sourceRoot)
 		if err != nil {
 			// Leave it to the apply step, which reports the parse error itself.
 			continue
 		}
-		if documents >= resources {
-			wrapped[filePath] = wrappedResources{}
-			continue
-		}
-		wrapped[filePath] = h.wrappedResourcesOf(filePath, resources)
+		wrapped[filePath] = wrappedResources{all: documents < resources}
 	}
 
 	kept := make([]ResourceFixInfo, 0, len(resourcesToFix))
@@ -1290,13 +1292,14 @@ func (w wrappedResources) contains(index int) bool {
 	return w.all || w.indexes[index]
 }
 
-// wrappedResourcesOf reads a file holding a wrapper and names its wrapped
-// resources with the scanner's own mapping, the one the YAML editor applies
-// fixes with. A JSON file, one whose mapping can't be read, and one that no
-// longer yields the resources the scan recorded from it are wrapped as a whole.
-func (h *FixHandler) wrappedResourcesOf(filePath string, resources int) wrappedResources {
+// wrappedResourcesOf names the wrapped resources of a YAML file with the
+// scanner's own mapping, the one the YAML editor applies fixes with. ok is
+// false for a JSON file, and for a file that can't be read or mapped or that no
+// longer yields the resources the scan recorded from it; the caller then falls
+// back to comparing document and resource counts.
+func (h *FixHandler) wrappedResourcesOf(filePath string, resources int) (wrappedResources, bool) {
 	if isJSONSource(filePath) {
-		return wrappedResources{all: true}
+		return wrappedResources{}, false
 	}
 	var content []byte
 	var err error
@@ -1308,11 +1311,11 @@ func (h *FixHandler) wrappedResourcesOf(filePath string, resources int) wrappedR
 		content = []byte(text)
 	}
 	if err != nil {
-		return wrappedResources{all: true}
+		return wrappedResources{}, false
 	}
 	documents, err := cautils.WorkloadDocuments(content)
 	if err != nil || len(documents) != resources {
-		return wrappedResources{all: true}
+		return wrappedResources{}, false
 	}
 	resourcesPerDocument := make(map[int]int, len(documents))
 	for _, document := range documents {
@@ -1324,7 +1327,7 @@ func (h *FixHandler) wrappedResourcesOf(filePath string, resources int) wrappedR
 			w.indexes[index] = true
 		}
 	}
-	return w
+	return w, true
 }
 
 // PrepareHelmSuggestions collects fix guidance for resources whose Source is a
