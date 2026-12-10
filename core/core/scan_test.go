@@ -3010,3 +3010,31 @@ func TestGetOutputPrinters_OutputSafetyRejectsHelmignoreOverwrite(t *testing.T) 
 		assert.Equal(t, helmignoreContent, got)
 	})
 }
+
+func TestPreflightError(t *testing.T) {
+	allowed := resourcehandler.GVRCheck{GVR: "/v1/pods", Allowed: true}
+	denied := resourcehandler.GVRCheck{GVR: "/v1/nodes"}
+	errored := resourcehandler.GVRCheck{GVR: "/v1/namespaces", Errored: true, Reason: "connection refused"}
+	tests := []struct {
+		name    string
+		checks  []resourcehandler.GVRCheck
+		wantErr string
+	}{
+		{name: "everything can be listed", checks: []resourcehandler.GVRCheck{allowed, allowed}},
+		{name: "no checks", checks: nil},
+		{name: "a denial fails", checks: []resourcehandler.GVRCheck{allowed, denied}, wantErr: "dry-run: 1 required resource type(s) cannot be listed with the current credentials"},
+		{name: "a denial is reported before unchecked types", checks: []resourcehandler.GVRCheck{denied, errored}, wantErr: "dry-run: 1 required resource type(s) cannot be listed with the current credentials"},
+		{name: "some unchecked types still pass", checks: []resourcehandler.GVRCheck{allowed, errored}},
+		{name: "nothing checked fails", checks: []resourcehandler.GVRCheck{errored, errored}, wantErr: "dry-run: none of the 2 required resource type(s) could be checked"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := preflightError(&resourcehandler.PreflightResult{Checks: tt.checks})
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
