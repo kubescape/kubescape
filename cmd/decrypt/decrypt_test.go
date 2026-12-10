@@ -943,7 +943,7 @@ func TestDecryptCommandPreservesSymlinkParentTraversal(t *testing.T) {
 	t.Setenv("KUBESCAPE_MASTER_KEY", string(masterKey))
 
 	const expectedSecret = "expected-symlink-target-secret"
-	const decoySecret = "wrong-lexical-parent-secret"
+	const lexicalSiblingValue = "wrong-lexical-parent-secret"
 
 	t.Run("relative path avoids decrypting wrong lexical sibling", func(t *testing.T) {
 		root := t.TempDir()
@@ -955,7 +955,7 @@ func TestDecryptCommandPreservesSymlinkParentTraversal(t *testing.T) {
 		expectedPath := filepath.Join(root, "target", "encrypted.json")
 		decoyPath := filepath.Join(workDir, "encrypted.json")
 		require.NoError(t, os.WriteFile(expectedPath, makeEncryptedSecretReportJSON(t, masterKey, expectedSecret), 0o600))
-		require.NoError(t, os.WriteFile(decoyPath, makeEncryptedSecretReportJSON(t, masterKey, decoySecret), 0o600))
+		require.NoError(t, os.WriteFile(decoyPath, makeEncryptedSecretReportJSON(t, masterKey, lexicalSiblingValue), 0o600))
 
 		linkPath := filepath.Join(workDir, "link")
 		require.NoError(t, os.Symlink(targetChild, linkPath))
