@@ -12,26 +12,34 @@ import (
 // shared only within one analysis: changing the role can benefit another
 // reachable identity, but must not mutate the Index used by later queries.
 type roleRewrite struct {
-	subject Subject
-	edge    EscalationEdge
+	subject    Subject
+	edge       EscalationEdge
+	provenance []EscalationEdge
 }
 
 // rewriteEdges separates authority to edit a role from authority obtained
 // through a binding. Rewriting an unbound role is a risk finding, not a grant.
-func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite) []EscalationEdge {
-	var edges []EscalationEdge
+func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite) []escalationCandidate {
+	var candidates []escalationCandidate
 	for _, rewrite := range rewrites {
 		e := rewrite.edge
+		var ownerProv []EscalationEdge
+		if rewrite.subject != subject {
+			ownerProv = rewrite.provenance
+		}
 		acquired := false
 		add := func(target RoleTarget) {
 			for _, scope := range idx.rewriteBindingScopes(subject, rules, target) {
 				acquired = true
-				edges = append(edges, EscalationEdge{
-					Primitive: PrimitiveEscalateVerb,
-					Detail:    fmt.Sprintf("%s can rewrite %s %s/%s; %s can acquire its rules through %s", rewrite.subject, target.Kind, target.Namespace, target.Name, subject, scope.via),
-					Unbounded: true,
-					Scope:     scope.namespace,
-					Target:    &target,
+				candidates = append(candidates, escalationCandidate{
+					edge: EscalationEdge{
+						Primitive: PrimitiveEscalateVerb,
+						Detail:    fmt.Sprintf("%s can rewrite %s %s/%s; %s can acquire its rules through %s", rewrite.subject, target.Kind, target.Namespace, target.Name, subject, scope.via),
+						Unbounded: true,
+						Scope:     scope.namespace,
+						Target:    &target,
+					},
+					ownerProvenance: ownerProv,
 				})
 			}
 		}
@@ -57,10 +65,10 @@ func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []r
 		if rewrite.subject == subject && (!acquired || (e.Target != nil && e.Target.Name == "")) {
 			e.PermissionsUnconfirmed = true
 			e.Detail += "; no usable binding to acquire the rewritten permissions was established"
-			edges = append(edges, e)
+			candidates = append(candidates, escalationCandidate{edge: e})
 		}
 	}
-	return edges
+	return candidates
 }
 
 type bindingScope struct {
