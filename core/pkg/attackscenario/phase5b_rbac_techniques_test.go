@@ -1,6 +1,7 @@
 package attackscenario
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -9,6 +10,46 @@ import (
 type phase5BProvider struct {
 	value  Value
 	direct bool
+}
+
+type phase5BScopeProvider struct{}
+
+func (phase5BScopeProvider) Evaluate(name string, args map[string]any) FactResult {
+	namespace, _ := args["namespace"].(string)
+	switch name {
+	case "rbac.directEscalationAllows":
+		value := False
+		if namespace == "tenant-b" {
+			value = True
+		}
+		return FactResult{Value: value, Status: StatusEvaluated, Reason: "fixture_scoped_escalation"}
+	case "rbac.directlyAllows":
+		value := False
+		if namespace == "tenant-a" {
+			value = True
+		}
+		return FactResult{Value: value, Status: StatusEvaluated, Reason: "fixture_scoped_direct"}
+	default:
+		return FactResult{Value: Unknown, Status: StatusInputInvalid, Reason: "fixture_fact_unexpected"}
+	}
+}
+
+type phase5BScopeBinder struct{}
+
+func (phase5BScopeBinder) Domain(source string, limit int) Domain {
+	values := map[string][]any{
+		"rbac.subjects": {
+			map[string]any{"subject": map[string]any{"kind": "ServiceAccount", "namespace": "builders", "name": "actor"}},
+		},
+		"rbac.namespaces": {
+			map[string]any{"namespace": "tenant-a"},
+			map[string]any{"namespace": "tenant-b"},
+		},
+	}[source]
+	if limit > 0 && len(values) > limit {
+		return Domain{Values: values[:limit], Complete: true, Truncated: true, Total: len(values)}
+	}
+	return Domain{Values: values, Complete: true, Total: len(values)}
 }
 
 func (p phase5BProvider) Evaluate(name string, _ map[string]any) FactResult {
@@ -61,6 +102,47 @@ func TestPhase5BScenarioVerdicts(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPhase5BScenariosCorrelateEscalationAndExclusionNamespace(t *testing.T) {
+	for _, name := range []string{
+		"role-rules-mutation-to-secret-read",
+		"high-privilege-binding-to-secret-read",
+		"constrained-impersonation-to-workload-execution",
+		"service-account-token-mint-to-secret-read",
+	} {
+		t.Run(name, func(t *testing.T) {
+			report := Evaluate([]Definition{builtInDefinition(t, name)}, phase5BScopeProvider{}, phase5BScopeBinder{}, Options{}, "", "")
+			if report.Summary.True != 1 || report.Summary.False != 1 || report.Summary.Total != 2 {
+				t.Fatalf("summary = %#v, want one TRUE and one FALSE", report.Summary)
+			}
+			for _, result := range report.Results {
+				scope, _ := result.Bindings["scope"].(map[string]any)
+				namespace, _ := scope["namespace"].(string)
+				if result.Verdict == True.String() && namespace != "tenant-b" {
+					t.Fatalf("TRUE used mismatched namespace: %#v", result)
+				}
+				if result.Reason == "excluded" && namespace != "tenant-a" {
+					t.Fatalf("direct permission excluded a different namespace: %#v", result)
+				}
+			}
+		})
+	}
+}
+
+func TestRBACNamespaceDomainUsesOnlyCollectedCoreNamespaces(t *testing.T) {
+	session := testSession(
+		testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "tenant-a"}}),
+		testResource(map[string]any{"apiVersion": "example.io/v1", "kind": "Namespace", "metadata": map[string]any{"name": "shadow"}}),
+	)
+	markListed(session, namespaceRequirement)
+	domain := newFullRuntime(session).Domain("rbac.namespaces", 10)
+	if !domain.Complete || len(domain.Values) != 1 {
+		t.Fatalf("domain = %#v, want one collected core Namespace", domain)
+	}
+	if namespace := domain.Values[0].(map[string]any)["namespace"]; namespace != "tenant-a" {
+		t.Fatalf("domain = %#v, want tenant-a", domain)
 	}
 }
 
@@ -168,6 +250,22 @@ func TestDirectEscalationFactKeepsUnboundedIdentityTargetsUnknown(t *testing.T) 
 	}
 }
 
+func TestDirectEscalationFactSkipsKnownOutOfScopeUncertainty(t *testing.T) {
+	session := testSession(
+		testResource(serviceAccountObject("builders", "actor")),
+		testResource(roleObject("tenant-a", "rewriter", []any{
+			policyRule([]any{"rbac.authorization.k8s.io"}, []any{"roles"}, []any{"update", "escalate"}, nil),
+		})),
+		testResource(roleBindingObject("rewriter", "tenant-a", "Role", "rewriter", "builders", "actor")),
+	)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	result := newFullRuntime(session).Evaluate("rbac.directEscalationAllows", map[string]any{
+		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "builders", "name": "actor"},
+		"primitive": "escalate-verb", "verb": "get", "resource": "secrets", "namespace": "tenant-b",
+	})
+	assertFactResult(t, result, False, StatusEvaluated, "rbac_direct_escalation_not_found")
+}
+
 func TestDirectEscalationFactDoesNotInventTargetPermission(t *testing.T) {
 	session := testSession(
 		testResource(serviceAccountObject("dev", "actor")), testResource(serviceAccountObject("dev", "runner")),
@@ -203,6 +301,105 @@ func TestDirectEscalationFactRejectsWideRulesBeforeEdgeExpansion(t *testing.T) {
 	})
 	if result.Value != Unknown || result.Status != StatusInputMissing || result.Reason != "rbac_escalation_input_too_wide" {
 		t.Fatalf("result = %#v, want bounded-input UNKNOWN", result)
+	}
+}
+
+func TestDirectEscalationFactDeduplicatesRulesFromRepeatedBindings(t *testing.T) {
+	objects := []map[string]any{
+		serviceAccountObject("dev", "actor"),
+		clusterRoleObject("impersonator", []any{policyRule(
+			[]any{""}, []any{"users"}, []any{"impersonate"}, []any{"one", "two", "three", "four", "five"},
+		)}),
+	}
+	for i := 0; i < 1000; i++ {
+		objects = append(objects, clusterRoleBindingObject(fmt.Sprintf("impersonator-%04d", i), "impersonator", "dev", "actor"))
+	}
+	resources := make([]workloadinterface.IMetadata, 0, len(objects))
+	for _, object := range objects {
+		resources = append(resources, testResource(object))
+	}
+	session := testSession(resources...)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	result := newFullRuntime(session).Evaluate("rbac.directEscalationAllows", map[string]any{
+		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
+		"primitive": "impersonate", "verb": "get", "resource": "secrets",
+	})
+	assertFactResult(t, result, False, StatusEvaluated, "rbac_direct_escalation_not_found")
+}
+
+func TestDirectEscalationFactKeepsNameLimitedTargetPermissionUnresolved(t *testing.T) {
+	session := testSession(
+		testResource(serviceAccountObject("dev", "actor")), testResource(serviceAccountObject("dev", "reader")),
+		testResource(roleObject("dev", "token-minter", []any{policyRule([]any{""}, []any{"serviceaccounts/token"}, []any{"create"}, nil)})),
+		testResource(roleBindingObject("token-minter", "dev", "Role", "token-minter", "dev", "actor")),
+		testResource(clusterRoleObject("secret-reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, []any{"db-password"})})),
+		testResource(clusterRoleBindingObject("secret-reader", "secret-reader", "dev", "reader")),
+	)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	runtime := newFullRuntime(session)
+	query := map[string]any{
+		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
+		"primitive": "mint-serviceaccount-token", "verb": "get", "resource": "secrets",
+	}
+
+	result := runtime.Evaluate("rbac.directEscalationAllows", query)
+	assertFactResult(t, result, Unknown, StatusInputMissing, "rbac_resource_name_required")
+
+	query["resource_name"] = "db-password"
+	result = runtime.Evaluate("rbac.directEscalationAllows", query)
+	assertFactResult(t, result, True, StatusEvaluated, "rbac_direct_escalation_grants_permission")
+
+	query["resource_name"] = "another-secret"
+	result = runtime.Evaluate("rbac.directEscalationAllows", query)
+	assertFactResult(t, result, False, StatusEvaluated, "rbac_direct_escalation_not_found")
+}
+
+func TestDirectEscalationFactKeepsNameLimitedGrantedRuleUnresolved(t *testing.T) {
+	session := testSession(
+		testResource(serviceAccountObject("dev", "actor")),
+		testResource(clusterRoleObject("secret-reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, []any{"db-password"})})),
+		testResource(clusterRoleObject("binder", []any{
+			policyRule([]any{"rbac.authorization.k8s.io"}, []any{"clusterroles"}, []any{"bind"}, []any{"secret-reader"}),
+			policyRule([]any{"rbac.authorization.k8s.io"}, []any{"rolebindings"}, []any{"create"}, nil),
+		})),
+		testResource(clusterRoleBindingObject("binder", "binder", "dev", "actor")),
+	)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	runtime := newFullRuntime(session)
+	query := map[string]any{
+		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
+		"primitive": "bind-verb", "verb": "get", "resource": "secrets",
+	}
+
+	result := runtime.Evaluate("rbac.directEscalationAllows", query)
+	assertFactResult(t, result, Unknown, StatusInputMissing, "rbac_resource_name_required")
+	query["resource_name"] = "db-password"
+	assertFactResult(t, runtime.Evaluate("rbac.directEscalationAllows", query), True, StatusEvaluated, "rbac_direct_escalation_grants_permission")
+	query["resource_name"] = "another-secret"
+	assertFactResult(t, runtime.Evaluate("rbac.directEscalationAllows", query), False, StatusEvaluated, "rbac_direct_escalation_not_found")
+}
+
+func TestDirectEscalationFactRecognizesSystemMastersTarget(t *testing.T) {
+	session := testSession(
+		testResource(serviceAccountObject("dev", "actor")),
+		testResource(clusterRoleObject("impersonator", []any{policyRule(
+			[]any{""}, []any{"users", "groups"}, []any{"impersonate"}, []any{"system:masters"},
+		)})),
+		testResource(clusterRoleBindingObject("impersonator", "impersonator", "dev", "actor")),
+	)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	runtime := newFullRuntime(session)
+	result := runtime.Evaluate("rbac.directEscalationAllows", map[string]any{
+		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
+		"primitive": "impersonate", "verb": "create", "resource": "pods",
+	})
+	assertFactResult(t, result, True, StatusEvaluated, "rbac_direct_escalation_reaches_superuser")
+}
+
+func assertFactResult(t *testing.T, result FactResult, value Value, status, reason string) {
+	t.Helper()
+	if result.Value != value || result.Status != status || result.Reason != reason {
+		t.Fatalf("result = %#v, want value=%s status=%s reason=%s", result, value, status, reason)
 	}
 }
 

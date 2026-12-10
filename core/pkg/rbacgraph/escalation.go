@@ -21,6 +21,12 @@ var superuserGroups = map[string]bool{
 	"system:masters": true,
 }
 
+// IsSuperuserSubject reports whether subject is an identity Kubernetes treats
+// as omnipotent without requiring an RBAC binding.
+func IsSuperuserSubject(subject Subject) bool {
+	return subject.Kind == KindGroup && subject.Namespace == "" && superuserGroups[subject.Name]
+}
+
 // DirectEscalationEdges returns every one-hop escalation technique subject
 // can exercise given rules (their currently-known ScopedRules -- either
 // DirectRules(subject), or an enriched set after a bind-verb/escalate-verb
@@ -39,6 +45,172 @@ func (idx *Index) DirectEscalationEdges(subject Subject, rules []ScopedRule) []E
 type escalationCandidate struct {
 	edge            EscalationEdge
 	ownerProvenance []EscalationEdge
+}
+
+// DirectEscalationEdgesForPrimitive evaluates only the requested primitive.
+// Callers that need one technique must not materialize every other technique's
+// expansion merely to discard it afterwards.
+func (idx *Index) DirectEscalationEdgesForPrimitive(subject Subject, rules []ScopedRule, primitive EscalationPrimitive) []EscalationEdge {
+	var candidates []escalationCandidate
+	appendEdges := func(edges []EscalationEdge) {
+		for _, edge := range edges {
+			candidates = append(candidates, escalationCandidate{edge: edge})
+		}
+	}
+	switch primitive {
+	case PrimitiveImpersonate:
+		appendEdges(idx.impersonateEdges(rules))
+	case PrimitiveEscalateVerb:
+		var rewrites []roleRewrite
+		for _, edge := range idx.escalateVerbEdges(rules) {
+			rewrites = append(rewrites, roleRewrite{subject: subject, edge: edge})
+		}
+		candidates = idx.rewriteEdges(subject, rules, rewrites)
+	case PrimitiveBindVerb:
+		appendEdges(idx.bindVerbEdges(subject, rules))
+	case PrimitiveAssignServiceAccount:
+		appendEdges(idx.assignServiceAccountEdges(rules))
+	case PrimitiveMintServiceAccountToken:
+		appendEdges(idx.mintServiceAccountTokenEdges(rules))
+	default:
+		return nil
+	}
+
+	out := make([]EscalationEdge, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate.edge.ToSubject != nil && *candidate.edge.ToSubject == subject {
+			continue
+		}
+		out = append(out, candidate.edge)
+	}
+	return out
+}
+
+// DirectEscalationEdgesForPrimitiveBounded rejects an expansion before any
+// edge slice is materialized when a conservative upper bound exceeds maxEdges.
+// The bound is intentionally conservative: exhaustion means the caller lacks
+// enough budget to prove a negative, not that the escalation is absent.
+func (idx *Index) DirectEscalationEdgesForPrimitiveBounded(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, maxEdges int) ([]EscalationEdge, bool) {
+	if maxEdges < 0 || !idx.primitiveExpansionWithinBudget(rules, primitive, maxEdges) {
+		return nil, true
+	}
+	edges := idx.DirectEscalationEdgesForPrimitive(subject, rules, primitive)
+	if len(edges) > maxEdges {
+		return edges[:maxEdges], true
+	}
+	return edges, false
+}
+
+func (idx *Index) primitiveExpansionWithinBudget(rules []ScopedRule, primitive EscalationPrimitive, maxEdges int) bool {
+	remaining := maxEdges
+	consume := func(count int) bool {
+		if count < 0 || count > remaining {
+			return false
+		}
+		remaining -= count
+		return true
+	}
+	consumeProduct := func(left, right int) bool {
+		if left <= 0 || right <= 0 {
+			return true
+		}
+		if left > remaining/right {
+			return false
+		}
+		remaining -= left * right
+		return true
+	}
+	serviceAccounts := 0
+	for _, names := range idx.serviceAccountsByNS {
+		serviceAccounts += len(names)
+	}
+	bindingSubjects := 0
+	for _, binding := range idx.roleBindings {
+		bindingSubjects += len(binding.Subjects)
+	}
+	for _, binding := range idx.clusterRoleBindings {
+		bindingSubjects += len(binding.Subjects)
+	}
+	namespaces := len(idx.knownNamespaces())
+
+	switch primitive {
+	case PrimitiveImpersonate:
+		for _, scoped := range rules {
+			rule := scoped.Rule
+			if !containsOrWildcard(rule.Verbs, "impersonate") || !containsOrWildcard(rule.APIGroups, "") {
+				continue
+			}
+			// A rule may enumerate service accounts from objects and bindings,
+			// users from bindings, and each literal name for users/groups/SAs.
+			if !consume(serviceAccounts) || !consumeProduct(bindingSubjects, 2) ||
+				!consumeProduct(len(rule.ResourceNames), 3) || !consume(3) {
+				return false
+			}
+		}
+	case PrimitiveBindVerb:
+		for _, scoped := range rules {
+			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "clusterroles", "bind") &&
+				!consumeProduct(len(idx.clusterRoles), namespaces+1) {
+				return false
+			}
+			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "roles", "bind") &&
+				!consume(len(idx.roles)) {
+				return false
+			}
+		}
+	case PrimitiveAssignServiceAccount:
+		return consume(serviceAccounts)
+	case PrimitiveMintServiceAccountToken:
+		for _, scoped := range rules {
+			if ruleGrantsSubresource(scoped.Rule, "", "serviceaccounts", "token", "create") && !consume(serviceAccounts) {
+				return false
+			}
+		}
+	case PrimitiveEscalateVerb:
+		// Only rules that participate in an escalate + update/patch pair can
+		// produce rewrite edges. Do not charge unrelated direct rules against
+		// the edge budget: large ordinary RBAC subjects must still prove a
+		// complete negative. Each collected or explicitly named role can yield
+		// at most one acquired edge per known binding scope, plus one
+		// unconfirmed rewrite edge.
+		for _, resource := range []string{"roles", "clusterroles"} {
+			hasEscalate := false
+			hasMutate := false
+			for _, scoped := range rules {
+				if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", resource, "escalate") {
+					hasEscalate = true
+				}
+				if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", resource, "update") ||
+					ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", resource, "patch") {
+					hasMutate = true
+				}
+			}
+			if !hasEscalate || !hasMutate {
+				continue
+			}
+			if resource == "roles" {
+				if !consumeProduct(len(idx.roles), namespaces+1) {
+					return false
+				}
+			} else {
+				if !consumeProduct(len(idx.clusterRoles), namespaces+1) {
+					return false
+				}
+			}
+			for _, scoped := range rules {
+				relevant := ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", resource, "escalate") ||
+					ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", resource, "update") ||
+					ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", resource, "patch")
+				if relevant && (!consume(1) || !consumeProduct(len(scoped.Rule.ResourceNames), namespaces+1)) {
+					return false
+				}
+			}
+		}
+		return true
+	default:
+		return false
+	}
+	return true
 }
 
 func (idx *Index) directEscalationEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite) []EscalationEdge {

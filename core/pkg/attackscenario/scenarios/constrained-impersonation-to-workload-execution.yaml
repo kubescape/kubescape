@@ -3,12 +3,14 @@ kind: AttackScenario
 metadata:
   name: constrained-impersonation-to-workload-execution
 spec:
-  description: A subject can impersonate a concrete collected identity that can create Pods, while the original subject cannot create Pods directly.
+  description: A subject can impersonate an identity supported by collected RBAC evidence that can create Pods, while the original subject cannot create Pods directly in the same namespace.
   impact: code-execution
   maxBindings: 512
   bind:
     actor:
       from: rbac.subjects
+    scope:
+      from: rbac.namespaces
   steps:
     - id: impersonated-identity-creates-pods
       require:
@@ -17,8 +19,10 @@ spec:
         primitive: impersonate
         verb: create
         resource: pods
+        namespace: $bindings.scope.namespace
   exclude:
     - fact: rbac.directlyAllows
       subject: $bindings.actor.subject
       verb: create
       resource: pods
+      namespace: $bindings.scope.namespace

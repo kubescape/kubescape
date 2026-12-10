@@ -31,6 +31,7 @@ func (b fixtureBinder) Domain(source string, limit int) Domain {
 	values := map[string][]any{
 		"rbac.subjects":                {actor},
 		"rbac.serviceAccounts":         {operator},
+		"rbac.namespaces":              {map[string]any{"namespace": "tenant-a"}},
 		"crd.namespacedKinds":          {crd},
 		"network.podPairs":             {map[string]any{"source": podA, "target": podB}},
 		"network.podDeclaredPortFlows": {map[string]any{"source": podA, "target": podB, "port": int64(8443), "protocol": "TCP"}},

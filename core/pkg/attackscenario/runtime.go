@@ -456,6 +456,18 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 			return Domain{Complete: false, Reason: "service_account_identity_invalid"}
 		}
 		return completeDomain(values, limit)
+	case "rbac.namespaces":
+		if state := r.require("rbac.namespaces", namespaceRequirement); state.Status != ProviderReady {
+			return Domain{Complete: false, Reason: state.Reason}
+		}
+		values := make([]any, 0)
+		for _, resource := range r.resourcesByKind("Namespace") {
+			if resource.GetName() == "" || !isAPIGroup(resource, "") {
+				continue
+			}
+			values = append(values, map[string]any{"namespace": resource.GetName()})
+		}
+		return completeDomain(values, limit)
 	case "crd.namespacedKinds":
 		if !r.providerReady("crd.schemaField") {
 			return r.incomplete("crd.schemaField")
@@ -928,18 +940,21 @@ func parseRBACPermissionQuery(args map[string]any) (rbacPermissionQuery, bool) {
 	}, true
 }
 
-func scopedRuleAllowsQuery(scoped rbacgraph.ScopedRule, query rbacPermissionQuery) bool {
+func scopedRuleAllowsQuery(scoped rbacgraph.ScopedRule, query rbacPermissionQuery) (allowed, resourceNameRequired bool) {
 	if query.scope == "cluster" && scoped.Namespace != "" {
-		return false
+		return false, false
 	}
 	if query.namespace != "" && scoped.Namespace != "" && scoped.Namespace != query.namespace {
-		return false
+		return false, false
 	}
 	baseMatch, nameMatch := policyRuleAllows(
 		scoped.Rule.Verbs, scoped.Rule.APIGroups, scoped.Rule.Resources, scoped.Rule.ResourceNames,
 		query.verb, query.group, query.resource, query.resourceName,
 	)
-	return baseMatch && nameMatch
+	if baseMatch && nameMatch {
+		return true, false
+	}
+	return false, baseMatch && query.resourceName == "" && len(scoped.Rule.ResourceNames) > 0
 }
 
 func escalationScopeCovers(edge rbacgraph.EscalationEdge, query rbacPermissionQuery) bool {
@@ -1031,15 +1046,25 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 	}
 
 	var uncertain []any
-	for _, edge := range r.rbac.DirectEscalationEdges(subject, r.rbac.DirectRules(subject)) {
-		if edge.Primitive != primitive {
-			continue
-		}
+	resourceNameRequired := false
+	directRules := uniqueScopedRules(r.rbac.DirectRules(subject))
+	edges, truncated := r.rbac.DirectEscalationEdgesForPrimitiveBounded(subject, directRules, primitive, maxAttackScenarioRBACEscalationNodes)
+	if truncated {
+		return unknownFact("rbac_escalation_edge_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
+	}
+	for _, edge := range edges {
 		evidence := map[string]any{
 			"subject": subject.String(), "primitive": string(edge.Primitive), "detail": edge.Detail,
 		}
 		if edge.Scope != "" {
 			evidence["scope"] = edge.Scope
+		}
+		// A known scope that cannot cover the requested permission is not an
+		// uncertainty about this query. Skip it before recording incomplete
+		// target evidence so an unrelated namespace cannot turn FALSE into
+		// UNKNOWN.
+		if !edge.ScopeUnknown && !escalationScopeCovers(edge, query) {
+			continue
 		}
 		if edge.ScopeUnknown || edge.PermissionsUnconfirmed {
 			if len(uncertain) < 16 {
@@ -1049,15 +1074,38 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 		}
 		if edge.ToSubject != nil {
 			evidence["targetSubject"] = edge.ToSubject.String()
+			if rbacgraph.IsSuperuserSubject(*edge.ToSubject) {
+				return trueFact("rbac_direct_escalation_reaches_superuser", []any{evidence})
+			}
 			for _, rule := range r.rbac.DirectRules(*edge.ToSubject) {
-				if scopedRuleAllowsQuery(rule, query) {
+				allowed, nameRequired := scopedRuleAllowsQuery(rule, query)
+				if allowed {
 					return trueFact("rbac_direct_escalation_grants_permission", []any{evidence})
+				}
+				if nameRequired {
+					resourceNameRequired = true
+					if len(uncertain) < 16 {
+						uncertain = append(uncertain, map[string]any{
+							"subject": subject.String(), "primitive": string(edge.Primitive),
+							"targetSubject": edge.ToSubject.String(), "resourceNames": jsonStringValues(rule.Rule.ResourceNames),
+						})
+					}
 				}
 			}
 		}
 		for _, rule := range edge.GrantedRules {
-			if scopedRuleAllowsQuery(rule, query) {
+			allowed, nameRequired := scopedRuleAllowsQuery(rule, query)
+			if allowed {
 				return trueFact("rbac_direct_escalation_grants_permission", []any{evidence})
+			}
+			if nameRequired {
+				resourceNameRequired = true
+				if len(uncertain) < 16 {
+					uncertain = append(uncertain, map[string]any{
+						"subject": subject.String(), "primitive": string(edge.Primitive),
+						"resourceNames": jsonStringValues(rule.Rule.ResourceNames),
+					})
+				}
 			}
 		}
 		if edge.Unbounded {
@@ -1070,15 +1118,30 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 				}
 				continue
 			}
-			if escalationScopeCovers(edge, query) {
-				return trueFact("rbac_direct_escalation_grants_unbounded_permission", []any{evidence})
-			}
+			return trueFact("rbac_direct_escalation_grants_unbounded_permission", []any{evidence})
 		}
 	}
 	if len(uncertain) > 0 {
+		if resourceNameRequired {
+			return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_resource_name_required", Evidence: uncertain, Details: map[string]any{}}
+		}
 		return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_escalation_target_incomplete", Evidence: uncertain, Details: map[string]any{}}
 	}
 	return falseFact("rbac_direct_escalation_not_found")
+}
+
+func uniqueScopedRules(rules []rbacgraph.ScopedRule) []rbacgraph.ScopedRule {
+	seen := make(map[string]struct{}, len(rules))
+	unique := make([]rbacgraph.ScopedRule, 0, len(rules))
+	for _, rule := range rules {
+		key := digest(rule)
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, rule)
+	}
+	return unique
 }
 
 func (r *KubescapeRuntime) evaluateRBAC(args map[string]any) FactResult {
