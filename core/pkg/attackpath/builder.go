@@ -581,7 +581,7 @@ func (b *builder) addEscalationEdge(sa, clusterAdmin Node) {
 	})
 	switch {
 	case res.ClusterAdmin:
-		b.g.addEdge(Edge{From: sa.ID, To: clusterAdmin.ID, Kind: EdgeEscalates, Evidence: escalationEvidence(res), Certain: true})
+		b.g.addEdge(Edge{From: sa.ID, To: clusterAdmin.ID, Kind: EdgeEscalates, Evidence: escalationEvidence(b.rbacIdx, res), Certain: true})
 	case res.Truncated:
 		// Truncated is only meaningful while ClusterAdmin is false: the search
 		// ran out of budget, so cluster-admin is not ruled out.
@@ -592,25 +592,84 @@ func (b *builder) addEscalationEdge(sa, clusterAdmin Node) {
 	}
 }
 
-// escalationEvidence explains how cluster-admin was reached, without assuming
-// the result carries any escalation steps.
-func escalationEvidence(res rbacgraph.EscalationResult) string {
-	for _, u := range res.Unbounded {
-		e := u.Edge
-		if e.Scope == "" && !e.ScopeUnknown && !e.PermissionsUnconfirmed && e.ImpersonatedKind == "" {
-			return fmt.Sprintf("%s via %s: %s", u.Subject, e.Primitive, e.Detail)
+// escalationEvidence explains how cluster-admin was reached, citing what
+// AnalyzeEscalation counted, without assuming the result carries any
+// escalation steps.
+func escalationEvidence(idx *rbacgraph.Index, res rbacgraph.EscalationResult) string {
+	// An unbounded cluster-wide finding Start holds itself.
+	var reachedFinding *rbacgraph.UnboundedFinding
+	for i, u := range res.Unbounded {
+		if !provesClusterAdmin(u.Edge) {
+			continue
+		}
+		if u.Subject == res.Start {
+			return fmt.Sprintf("%s via %s: %s", u.Subject, u.Edge.Primitive, u.Edge.Detail)
+		}
+		if reachedFinding == nil {
+			reachedFinding = &res.Unbounded[i]
 		}
 	}
-	if n := len(res.Reached); n > 0 {
-		var steps []string
-		for _, e := range res.Reached[n-1].Edges {
-			steps = append(steps, string(e.Primitive)+": "+e.Detail)
+	// The path to a reached identity that holds cluster-admin, not whichever
+	// identity happened to be reached last.
+	for _, path := range res.Reached {
+		if target := pathTarget(path); target != nil && holdsClusterAdmin(idx, *target, res.Granted) {
+			return "RBAC escalation: " + escalationSteps(path.Edges)
 		}
-		if len(steps) > 0 {
-			return "RBAC escalation: " + strings.Join(steps, " -> ")
+	}
+	// The path to a reached identity, then its unbounded finding.
+	if reachedFinding != nil {
+		for _, path := range res.Reached {
+			if target := pathTarget(path); target != nil && *target == reachedFinding.Subject {
+				return "RBAC escalation: " + escalationSteps(append(append([]rbacgraph.EscalationEdge{}, path.Edges...), reachedFinding.Edge))
+			}
 		}
+		return fmt.Sprintf("%s via %s: %s", reachedFinding.Subject, reachedFinding.Edge.Primitive, reachedFinding.Edge.Detail)
 	}
 	return "bound to cluster-admin-equivalent rules (directly or via granted rules)"
+}
+
+// provesClusterAdmin reports whether AnalyzeEscalation counts an unbounded
+// edge as cluster-admin: a cluster-wide, confirmed grant. Unbounded User or
+// ServiceAccount impersonation leaves the targets unknown, not their
+// permissions, so it does not count; unbounded Group impersonation reaches
+// system:masters, so it does.
+func provesClusterAdmin(e rbacgraph.EscalationEdge) bool {
+	if e.Scope != "" || e.ScopeUnknown || e.PermissionsUnconfirmed {
+		return false
+	}
+	return e.Primitive != rbacgraph.PrimitiveImpersonate ||
+		(e.ImpersonatedKind != rbacgraph.KindUser && e.ImpersonatedKind != rbacgraph.KindServiceAccount)
+}
+
+// pathTarget returns the identity a path reaches, or nil for an empty path.
+func pathTarget(path rbacgraph.EscalationPath) *rbacgraph.Subject {
+	if n := len(path.Edges); n > 0 {
+		return path.Edges[n-1].ToSubject
+	}
+	return nil
+}
+
+func escalationSteps(edges []rbacgraph.EscalationEdge) string {
+	steps := make([]string, 0, len(edges))
+	for _, e := range edges {
+		steps = append(steps, string(e.Primitive)+": "+e.Detail)
+	}
+	return strings.Join(steps, " -> ")
+}
+
+// holdsClusterAdmin reports whether subject is a superuser group or holds a
+// cluster-admin-equivalent rule, its own or one granted to it during the
+// escalation search.
+func holdsClusterAdmin(idx *rbacgraph.Index, subject rbacgraph.Subject, granted []rbacgraph.GrantedFinding) bool {
+	if rbacgraph.IsSuperuserGroup(subject) || rbacgraph.IsClusterAdminEquivalent(idx.DirectRules(subject)) {
+		return true
+	}
+	for _, g := range granted {
+		if g.Subject == subject && rbacgraph.IsClusterAdminEquivalent(g.Edge.GrantedRules) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- helpers ---

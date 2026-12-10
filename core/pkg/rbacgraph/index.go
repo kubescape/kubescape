@@ -214,6 +214,13 @@ func bindingNamesSubject(subjects []rbacv1.Subject, bindingNamespace string, sub
 // (Namespace == "") rule granting every verb on every resource in every
 // API group, without a resourceNames restriction -- the definition of the built-in cluster-admin
 // ClusterRole's power, however it was actually reached.
+// IsSuperuserGroup reports whether subject is a hardcoded superuser group
+// (system:masters), which AnalyzeEscalation counts as cluster-admin when it is
+// reached.
+func IsSuperuserGroup(subject Subject) bool {
+	return subject.Kind == KindGroup && superuserGroups[subject.Name]
+}
+
 func IsClusterAdminEquivalent(rules []ScopedRule) bool {
 	for _, sr := range rules {
 		if sr.Namespace != "" {
