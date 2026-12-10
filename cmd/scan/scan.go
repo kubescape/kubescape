@@ -73,7 +73,7 @@ var scanCmdExamples = fmt.Sprintf(`
   #   %[1]s scan --encrypt --format json -o encrypted-report.json
 
   # Decrypt an encrypted report later with the same key, in the same variable
-  export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+  unset KUBESCAPE_MASTER_KEY_HEX; export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
   # or, for a hex key (setting both variables is an error):
   # unset KUBESCAPE_MASTER_KEY; export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
   %[1]s decrypt encrypted-report.json > decrypted-report.json

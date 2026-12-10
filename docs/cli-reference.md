@@ -117,7 +117,7 @@ kubescape scan [target] [flags]
 | `-v, --verbose` | Display all resources, not just failed ones | `false` |
 | `-E, --show-evidence` | Show evidence paths with current field values for each failed control (`pretty-printer` only) | `false` |
 | `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence` | `false` |
-| `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. The view only changes that table: `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field whatever the view (the field is left out when the rollup is empty, and from the deprecated `--format-version v1` JSON), and formats such as `junit`, `sarif` and `html` do not include it | `security` |
+| `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. In every view, `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field (the field is left out when the rollup is empty, and from the deprecated `--format-version v1` JSON), and formats such as `junit`, `sarif` and `html` do not include it. The view can also change the frameworks a scan runs, and so its results: `security` scans files with `workloadscan` and `allcontrols`, and the other views with `allcontrols`, `nsa` and `mitre` | `security` |
 | `--dry-run` | Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only | `false` |
 | `--scan-timeout <duration>` | Maximum duration of the scan, e.g. `5m`. When the timeout is reached the scan exits with a non-zero code. `0` means no timeout | `0` |
 | `--control-timeout <duration>` | Maximum duration for evaluating a single control, e.g. `30s`. Controls that exceed it are marked as not evaluated and the scan continues. Must be lower than `--scan-timeout` when both are set. `0` means no timeout | `0` |
@@ -666,9 +666,12 @@ kubescape scan --hide --format json --output report.json
 # Encrypt another report with the key you already have
 KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
   kubescape scan --encrypt --format json --output another-report.json
+# or, for a hex key:
+# KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+#   kubescape scan --encrypt --format json --output another-report.json
 
 # Decrypt the report later with the same key, in the same variable
-export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+unset KUBESCAPE_MASTER_KEY_HEX; export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
 # or, for a hex key (setting both variables is an error):
 # unset KUBESCAPE_MASTER_KEY; export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 kubescape decrypt encrypted-report.json > decrypted-report.json
@@ -1637,6 +1640,12 @@ KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
     --encrypt \
     --format json \
     --output encrypted-report.json
+# or, for a hex key:
+# KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+#   kubescape scan /path/to/manifests \
+#     --encrypt \
+#     --format json \
+#     --output encrypted-report.json
 ```
 > `--encrypt` requires the `KUBESCAPE_MASTER_KEY` or `KUBESCAPE_MASTER_KEY_HEX`
 > environment variable. The key must be at least 16 bytes long and the same key
@@ -1680,7 +1689,7 @@ an error rather than silently treating the report as fully decrypted.
 ```bash
 # Supply the same key that encrypted the report, in the same variable, for
 # example from the file it was saved to when it was generated
-export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+unset KUBESCAPE_MASTER_KEY_HEX; export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
 # or, for a hex key (setting both variables is an error):
 # unset KUBESCAPE_MASTER_KEY; export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 
