@@ -463,7 +463,12 @@ Get one container profile. By default the whole profile is returned. A busy cont
 
 #### `get_configuration_drift`
 
-Compare a workload's container profile with the workload's manifest in the cluster, and suggest hardening patches such as `readOnlyRootFilesystem` or dropping capabilities. Suggestions that rely on something never having been observed (a read-only root filesystem, dropped capabilities) are only made when the profile is marked complete. The profile's workload labels must name the same workload kind and name as the arguments, otherwise the tool returns `INVALID_ARGUMENT`.
+Compare a workload's container profile with the workload's manifest in the cluster, and suggest hardening patches such as `readOnlyRootFilesystem` or dropping capabilities. The suggestions come from what the profile did not record, so they are only as reliable as the profile:
+
+- A read-only root filesystem, and dropping `ALL` capabilities when the profile recorded none, are suggested only when the profile is not marked incomplete by its `kubescape.io/status` or `kubescape.io/completion` annotation. A profile without these annotations is treated as complete.
+- Dropping `SYS_ADMIN` and `NET_ADMIN`, when the profile recorded other capabilities but not these, is suggested even when the profile is incomplete.
+
+If the profile has `kubescape.io/workload-kind` or `kubescape.io/workload-name` labels that name a different workload than the arguments, the tool returns `INVALID_ARGUMENT`. A profile without these labels is compared with the named workload as given.
 
 **Parameters:**
 
@@ -988,7 +993,14 @@ Fetch one page of workloads of one kind, simplified to `apiVersion`, `kind`, `me
 
 #### `analyze_rbac_escalation_paths`
 
-Find every privilege-escalation path that starts from a ServiceAccount, User or Group, by following the cluster's Roles, ClusterRoles and their bindings. It detects impersonation, the `escalate` and `bind` verbs, gaining a ServiceAccount's token by running a workload as it (creating a Pod or a controller such as a Deployment, or updating one), and requesting a ServiceAccount token directly, chained across several steps. It reports every identity that can be reached and whether cluster-admin-equivalent power is reachable.
+Find every privilege-escalation path that starts from a ServiceAccount, User or Group, by following the cluster's Roles, ClusterRoles and their bindings. It detects impersonation, the `escalate` and `bind` verbs, gaining a ServiceAccount's token by running a workload as it (creating a Pod or a controller such as a Deployment, or updating one), and requesting a ServiceAccount token directly, chained across several steps. It reports the identities it reached and how, and whether cluster-admin-equivalent power is reachable.
+
+The search has two stopping points, so the result is not always a full list:
+
+- It stops as soon as it confirms cluster-admin-equivalent power (`"cluster_admin_equivalent": true`); `reached` then lists only what was found up to that point.
+- It stops after 20,000 steps. The response then has a `truncated` field, and `"cluster_admin_equivalent": false` is not conclusive.
+
+RBAC objects that could not be read are listed in `decode_warnings`.
 
 **Parameters:**
 
@@ -1430,8 +1442,7 @@ Preview the fixes for failed controls as a unified diff and a structured plan, w
   "diff": "diff --git a/web.yaml b/web.yaml\n--- a/web.yaml\n+++ b/web.yaml\n@@ -6,3 +6,6 @@\n   containers:\n     - name: web\n       image: nginx:1.27\n+      securityContext:\n+        allowPrivilegeEscalation: false\n+        privileged: false\n",
   "files_changed": 1,
   "resources_changed": 1,
-  "fixed_control_instances": 1,
-  "unfixed_controls": null
+  "fixed_control_instances": 1
 }
 ```
 
