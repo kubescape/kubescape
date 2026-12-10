@@ -354,7 +354,9 @@ func TestServePprof_ListensWhenEnabled(t *testing.T) {
 	addr := "127.0.0.1:" + freePort(t)
 	t.Setenv("KS_PPROF_ADDR", addr)
 
-	servePprof()
+	server := servePprof()
+	require.NotNil(t, server)
+	t.Cleanup(func() { require.NoError(t, server.Close()) })
 
 	require.Eventually(t, func() bool {
 		resp, err := http.Get("http://" + addr + "/debug/pprof/")
@@ -374,16 +376,7 @@ func TestServePprof_DoesNotListenWhenDisabled(t *testing.T) {
 	addr := "127.0.0.1:" + freePort(t)
 	t.Setenv("KS_PPROF_ADDR", addr)
 
-	servePprof()
-
-	require.Never(t, func() bool {
-		conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
-		if err != nil {
-			return false
-		}
-		conn.Close()
-		return true
-	}, 250*time.Millisecond, 25*time.Millisecond, "pprof server must not listen when KS_PPROF_ENABLED is unset")
+	require.Nil(t, servePprof())
 }
 
 func freePort(t *testing.T) string {
