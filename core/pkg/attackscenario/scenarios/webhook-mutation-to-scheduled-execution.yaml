@@ -1,0 +1,15 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: webhook-mutation-to-scheduled-execution
+spec:
+  description: A workload-targeting webhook could introduce scheduled execution, but its mutation response requires independent evidence.
+  impact: code-execution
+  steps:
+    - id: webhook-targets-workloads
+      require:
+        fact: admission.mutationConfigured
+        mechanism: webhook
+    - id: webhook-introduces-schedule
+      require:
+        fact: external.webhookScheduledExecution
