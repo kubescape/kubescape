@@ -374,6 +374,38 @@ When the ranking has more workloads than `limit`, `truncated` is `true` and `nar
 }
 ```
 
+#### `find_workloads_by_package`
+
+Answer "which workloads run package X, and is it loaded?" when a new advisory lands for a widely used library, using the vulnerability reports Kubescape has already stored. The tool is read-only and never starts a scan.
+
+It returns one row per workload container and package version: a workload that runs two versions of the same package, or runs it in more than one container, has more than one row. `vulnerabilities` counts every vulnerability Kubescape stored for the package in that container, whatever its severity, so the row shows how much of a fresh advisory applies. Other packages are ignored.
+
+`loaded` collapses the loaded signal of those vulnerabilities the same way [`what_to_fix_first`](#what_to_fix_first) pairs the workload's filtered report with its image's full report: `yes` when at least one is in the filtered (relevancy) report, `no` when none is and runtime profiling is complete, and `unknown` when relevancy is off or profiling is still running. A package that is loaded somewhere scores the advisory's impact far higher, so filter on it before raising the priority of a workload.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `package` | string | Yes | Package name to look for, case-insensitive, e.g. `openssl` |
+| `version` | string | No | Only this version or versions that start with it, e.g. `3.0` matches `3.0.7` |
+| `namespace` | string | No | Only search workloads in this namespace (default: cluster-wide) |
+| `limit` | number | No | Workload rows to return, 1 to 100 (default 20) |
+
+When more rows match than `limit`, `truncated` is `true` and `narrow_with` gives the number of rows per namespace, so a client can ask about one namespace instead of raising `limit`.
+
+**Example response (shortened):**
+```json
+{
+  "scope": {"package": "openssl", "version": "3.0", "namespace": "all namespaces"},
+  "counts": {"workloads": 2, "rows": 3, "by_loaded": {"yes": 2, "no": 1, "unknown": 0}},
+  "total": 3, "returned": 3, "truncated": false,
+  "items": [
+    {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "grafana", "version": "3.0.7", "loaded": "yes", "vulnerabilities": 4},
+    {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "sidecar", "version": "3.0.7", "loaded": "no", "vulnerabilities": 4},
+    {"namespace": "staging", "kind": "DaemonSet", "name": "agent", "container": "agent", "version": "3.0.2", "loaded": "yes", "vulnerabilities": 2}
+  ]
+}
+```
+
 ### Configuration Tools
 
 #### `list_configuration_security_scan_manifests`
