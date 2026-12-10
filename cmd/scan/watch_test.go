@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,8 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
 	"github.com/kubescape/kubescape/v4/core/mocks"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
+	"github.com/kubescape/kubescape/v4/core/pkg/watch"
 	v1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -271,6 +274,41 @@ func TestWatchReportsWhatEachChangeDid(t *testing.T) {
 	assert.Contains(t, w.out.String(), "Watching "+dir)
 	assert.Contains(t, w.out.String(), "Watch stopped.")
 	assert.Empty(t, w.errOut.String())
+}
+
+// Each kind of finding a scan lists is under its own heading, and a list cut
+// at maxListedFindings says how many more there are.
+func TestWatchListsEachKindUnderItsHeadingWithHowManyMore(t *testing.T) {
+	finding := func(container int) diff.ControlChange {
+		return diff.ControlChange{ControlID: "C-0001", ControlName: "control", ResourceID: "app.yaml::v1::default::Pod::web",
+			Path: fmt.Sprintf("spec.containers[%d].image", container)}
+	}
+	n := maxListedFindings + 2
+	result := &watch.Result{Incomparable: []diff.ControlChange{finding(0)}}
+	for i := 0; i < n; i++ {
+		result.Changed = append(result.Changed, watch.ChangedFinding{Before: finding(i), After: finding(i + 1)})
+		result.Renamed = append(result.Renamed, watch.RenamedFinding{Finding: finding(i), From: "old.yaml::v1::default::Pod::web"})
+	}
+
+	var out bytes.Buffer
+	(&watchSession{out: &out}).report(nil, &watch.Observation{Result: result})
+	text := out.String()
+
+	assert.Contains(t, text, fmt.Sprintf("Findings: 0 new, 0 resolved, %d changed, 0 removed, %d renamed, 0 existing, 1 not comparable.\n", n, n))
+	notComparable := strings.Index(text, "Not comparable:\n")
+	changed := strings.Index(text, "Changed:\n")
+	renamed := strings.Index(text, "Renamed:\n")
+	require.True(t, notComparable >= 0 && changed > notComparable && renamed > changed, "every kind has its heading:\n%s", text)
+
+	assert.Equal(t, 1, strings.Count(text[notComparable:changed], "  ? "), "only the finding that is not comparable is under its heading")
+	assert.Equal(t, maxListedFindings, strings.Count(text[changed:renamed], "  ~ "))
+	assert.Contains(t, text[changed:renamed], "  ~ [C-0001] control on app.yaml::v1::default::Pod::web at spec.containers[1].image\n"+
+		"      moved from \"spec.containers[0].image\" to \"spec.containers[1].image\"\n")
+	assert.Contains(t, text[changed:renamed], "  ... and 2 more\n")
+	assert.Equal(t, maxListedFindings, strings.Count(text[renamed:], "  > "))
+	assert.Contains(t, text[renamed:], "  > [C-0001] control on app.yaml::v1::default::Pod::web at spec.containers[0].image\n"+
+		"      moved with its resource from old.yaml::v1::default::Pod::web\n")
+	assert.Contains(t, text[renamed:], "  ... and 2 more\n")
 }
 
 // A scan that could not read a manifest is not a baseline, and what it did not

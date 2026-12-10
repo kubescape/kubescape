@@ -547,28 +547,36 @@ func (s *watchSession) report(scan *watchScan, observation *watch.Observation) {
 	s.list("resolved", "-", result.Resolved)
 	s.list("removed with their resource", "-", result.Removed)
 	s.list("not comparable", "?", result.Incomparable)
-	for _, finding := range limit(result.Changed) {
-		fmt.Fprintf(s.out, "  ~ %s\n      moved from %q to %q\n", describe(finding.After), finding.Before.Path, finding.After.Path)
-	}
-	for _, finding := range limit(result.Renamed) {
-		fmt.Fprintf(s.out, "  > %s\n      moved with its resource from %s\n", describe(finding.Finding), finding.From)
-	}
+	writeList(s.out, "changed", result.Changed, func(finding watch.ChangedFinding) string {
+		return fmt.Sprintf("  ~ %s\n      moved from %q to %q", describe(finding.After), finding.Before.Path, finding.After.Path)
+	})
+	writeList(s.out, "renamed", result.Renamed, func(finding watch.RenamedFinding) string {
+		return fmt.Sprintf("  > %s\n      moved with its resource from %s", describe(finding.Finding), finding.From)
+	})
 }
 
 func (s *watchSession) list(title, marker string, findings []diff.ControlChange) {
-	if len(findings) == 0 {
-		return
-	}
-	fmt.Fprintf(s.out, "%s%s:\n", strings.ToUpper(title[:1]), title[1:])
-	for _, finding := range limit(findings) {
+	writeList(s.out, title, findings, func(finding diff.ControlChange) string {
 		line := fmt.Sprintf("  %s %s", marker, describe(finding))
 		if finding.Reason != "" {
 			line += " (" + finding.Reason + ")"
 		}
-		fmt.Fprintln(s.out, line)
+		return line
+	})
+}
+
+// writeList writes the findings of one kind under a heading: the first
+// maxListedFindings of them, then how many more there are.
+func writeList[T any](out io.Writer, title string, findings []T, format func(T) string) {
+	if len(findings) == 0 {
+		return
+	}
+	fmt.Fprintf(out, "%s%s:\n", strings.ToUpper(title[:1]), title[1:])
+	for _, finding := range limit(findings) {
+		fmt.Fprintln(out, format(finding))
 	}
 	if more := len(findings) - maxListedFindings; more > 0 {
-		fmt.Fprintf(s.out, "  ... and %d more\n", more)
+		fmt.Fprintf(out, "  ... and %d more\n", more)
 	}
 }
 
