@@ -1,0 +1,19 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: aggregated-api-backend-control
+spec:
+  description: An APIService resolves to a collected Service backend and a collected subject can update APIService registrations.
+  impact: cluster-control
+  steps:
+    - id: aggregated-api-backend-resolves
+      require:
+        fact: apiregistration.serviceBackend
+    - id: subject-updates-api-services
+      require:
+        fact: rbac.anySubjectAllows
+        verb: update
+        resource:
+          group: apiregistration.k8s.io
+          resource: apiservices
+        scope: cluster
