@@ -470,6 +470,7 @@ func TestCollectImageScanTargetsUsesPlatformOverride(t *testing.T) {
 	assert.Equal(t, targetSet(ImageScanTarget{
 		Image: "example/app:latest", Platform: "windows/amd64",
 	}), collectedTargetSet(targets))
+	assert.Equal(t, []string{"windows/amd64"}, scanData.ImageScanPlatforms[pod.GetID()])
 }
 
 func TestCollectImageScanTargetsUsesScheduledNodePlatform(t *testing.T) {
@@ -496,6 +497,7 @@ func TestCollectImageScanTargetsUsesScheduledNodePlatform(t *testing.T) {
 	assert.Equal(t, targetSet(ImageScanTarget{
 		Image: "example/app:latest", Platform: "linux/arm64",
 	}), collectedTargetSet(targets))
+	assert.Equal(t, []string{"linux/arm64"}, scanData.ImageScanPlatforms[pod.GetID()])
 }
 
 func TestCollectImageScanTargetsCoversHeterogeneousCluster(t *testing.T) {

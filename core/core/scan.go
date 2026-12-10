@@ -1482,6 +1482,12 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 				platforms = []string{""}
 			}
 		}
+		if scanData != nil {
+			if scanData.ImageScanPlatforms == nil {
+				scanData.ImageScanPlatforms = make(map[string][]string)
+			}
+			scanData.ImageScanPlatforms[wl.GetID()] = append([]string(nil), platforms...)
+		}
 		for _, image := range images {
 			if skipUnavailable {
 				logger.L().Info("Scanning image across inferred platform variants",
