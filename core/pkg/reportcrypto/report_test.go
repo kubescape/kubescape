@@ -285,6 +285,55 @@ func TestDecryptReportRejectsLeftoverCiphertext(t *testing.T) {
 			field: "metadata.encryptionMetadata.encryptedDEK",
 			value: map[string]any{"ciphertext": fixture.encryptedLabel},
 		},
+		{
+			name:  "embedded ciphertext",
+			field: "futureEncryptedField",
+			value: "before " + fixture.encryptedLabel + " after",
+		},
+		{
+			name:  "SOPS value mixed with report ciphertext",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str] " + fixture.encryptedLabel,
+		},
+		{
+			name:  "damaged ciphertext",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM,bm9uY2U=,abc-def]",
+		}, {
+			name:  "damaged ciphertext with whitespace",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, bm9uY2U=,abc-def]",
+		},
+		{
+			name:  "damaged ciphertext with tab",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM,\tbm9uY2U=,abc-def]",
+		},
+		{
+			name:  "truncated ciphertext",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM,truncated",
+		},
+		{
+			name:  "empty ciphertext payload",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM,bm9uY2U=,]",
+		},
+		{
+			name:  "ciphertext with leading whitespace",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, bm9uY2U=,YWJj]",
+		},
+		{
+			name:  "SOPS mixed with truncated ciphertext",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str] ENC[AES256_GCM,truncated",
+		},
+		{
+			name:  "SOPS mixed with damaged ciphertext",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str] ENC[AES256_GCM,bm9uY2U=,abc-def]",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1019,7 +1068,6 @@ func TestDecryptReportRestoresNamespaceSummaries(t *testing.T) {
 	assert.Equal(t, cautils.ClusterScopedNamespace, clusterScoped["namespace"],
 		"the cluster-scoped entry is never encrypted and must pass through unchanged")
 }
-
 func TestIsRBACSubject(t *testing.T) {
 	assert.False(t, isRBACSubject(nil))
 
@@ -1081,4 +1129,54 @@ func TestIsRBACSubject(t *testing.T) {
 		"relatedObjects": []any{},
 	})
 	assert.False(t, isRBACSubject(serviceAccount))
+}
+
+func TestDecryptReportPreservesSOPSValues(t *testing.T) {
+	fixture := newEncryptedReportFixture(t, true, true)
+	report := decodeTestObject(t, fixture.data)
+
+	const sopsValue = "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str]"
+	const plaintextMarker = "Plaintext containing ENC[AES256_GCM, marker"
+	resources := requireTestArray(t, report, "resources")
+	resource := resources[0].(map[string]any)
+	object := requireTestObject(t, resource, "object")
+
+	object["data"] = map[string]any{
+		"password": sopsValue,
+		"note":     plaintextMarker,
+	}
+
+	decrypted, err := DecryptReport(
+		mustMarshalTestJSON(t, report),
+		[]byte(testMasterKey),
+	)
+	require.NoError(t, err)
+
+	output := decodeTestObject(t, decrypted)
+	outputResources := requireTestArray(t, output, "resources")
+	outputResource := outputResources[0].(map[string]any)
+	outputObject := requireTestObject(t, outputResource, "object")
+	outputData := requireTestObject(t, outputObject, "data")
+
+	assert.Equal(t, sopsValue, outputData["password"])
+	assert.Equal(t, plaintextMarker, outputData["note"])
+}
+func TestContainsReportCiphertextRecognizesEncryptedValues(t *testing.T) {
+	dek := []byte("01234567890123456789012345678901")
+
+	for _, payload := range []string{
+		"",
+		"a",
+		strings.Repeat("a", 16),
+		strings.Repeat("a", 100),
+	} {
+		ciphertext, err := EncryptString(payload, dek)
+		require.NoError(t, err)
+
+		assert.True(t, hasReportCiphertext(ciphertext),
+			"validator must recognize generated ciphertext")
+
+		assert.True(t, hasReportCiphertext("before "+ciphertext+" after"),
+			"validator must recognize embedded ciphertext")
+	}
 }
