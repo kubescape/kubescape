@@ -44,7 +44,7 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[strin
 	if readiness := r.require("workload.templateServiceAccountAllows", requirements...); readiness.Status != ProviderReady {
 		return unknownFact(readiness.Reason, map[string]any{"fact": "workload.templateServiceAccountAllows"})
 	}
-	if !r.directEscalationInputWithinBudget() || len(r.resources) > maxAttackScenarioWorkloadIdentityResources {
+	if !r.rbacInputWithinBudget() || len(r.resources) > maxAttackScenarioWorkloadIdentityResources {
 		return unknownFact("workload_identity_input_too_wide", map[string]any{"limit": maxAttackScenarioWorkloadIdentityResources})
 	}
 
@@ -63,6 +63,11 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[strin
 	var nameLimited []any
 	nameLimitedFound := false
 	nameLimitedTruncated := false
+	type directRuleObservation struct {
+		rules     []rbacgraph.ScopedRule
+		truncated bool
+	}
+	directRulesBySubject := map[rbacgraph.Subject]directRuleObservation{}
 	for _, resource := range resources {
 		if query.namespace != "" && resource.GetNamespace() != query.namespace {
 			continue
@@ -94,7 +99,15 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[strin
 		subject := rbacgraph.Subject{Kind: rbacgraph.KindServiceAccount, Namespace: resource.GetNamespace(), Name: serviceAccountName}
 		workloadQuery := query
 		workloadQuery.namespace = resource.GetNamespace()
-		for _, scoped := range r.rbac.DirectRules(subject) {
+		observation, cached := directRulesBySubject[subject]
+		if !cached {
+			observation.rules, observation.truncated = r.rbac.DirectRulesBounded(subject, maxAttackScenarioRBACEscalationNodes)
+			directRulesBySubject[subject] = observation
+		}
+		if observation.truncated {
+			return unknownFact("workload_identity_rule_budget_reached", map[string]any{"subject": subject.String()})
+		}
+		for _, scoped := range observation.rules {
 			if scoped.Namespace != "" && scoped.Namespace != workloadQuery.namespace {
 				continue
 			}
@@ -132,7 +145,7 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[strin
 	if nameLimitedFound {
 		return FactResult{
 			Value: Unknown, Status: StatusInputMissing, Reason: "rbac_resource_name_required", Evidence: nameLimited,
-			Details: map[string]any{"evidenceTruncated": nameLimitedTruncated},
+			Details: map[string]any{"providerEvidenceTruncated": nameLimitedTruncated},
 		}
 	}
 	return falseFact("workload_service_account_rule_not_found")

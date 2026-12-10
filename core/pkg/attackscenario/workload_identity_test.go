@@ -107,9 +107,30 @@ func TestWorkloadTemplateServiceAccountAllowsBoundsNameLimitedEvidence(t *testin
 			t.Fatalf("resourceNames = %#v, want capped length %d", item, maxWorkloadIdentityResourceNamesPerEvidenceItem)
 		}
 	}
-	if truncated, _ := result.Details["evidenceTruncated"].(bool); !truncated {
-		t.Fatalf("details = %#v, want evidenceTruncated=true", result.Details)
+	if truncated, _ := result.Details["providerEvidenceTruncated"].(bool); !truncated {
+		t.Fatalf("details = %#v, want providerEvidenceTruncated=true", result.Details)
 	}
+
+	report := Evaluate([]Definition{builtInDefinition(t, "scheduled-workload-to-secret-read")}, newFullRuntime(session), fixtureBinder{}, Options{}, "", "")
+	if len(report.Results) != 1 || len(report.Results[0].Steps) == 0 || report.Results[0].Steps[0].Details["providerEvidenceTruncated"] != true {
+		t.Fatalf("normalized report lost provider truncation: %#v", report.Results)
+	}
+}
+
+func TestWorkloadTemplateServiceAccountAllowsDeduplicatesRepeatedGrants(t *testing.T) {
+	reader := testResource(serviceAccountObject("team", "reader"))
+	role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+	resources := []workloadinterface.IMetadata{reader, role, workloadIdentityResource("CronJob", "team", "backup", "reader")}
+	for i := 0; i < 1000; i++ {
+		resources = append(resources, testResource(clusterRoleBindingObject(fmt.Sprintf("reader-%04d", i), "reader", "team", "reader")))
+	}
+	session := testSession(resources...)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"kind": "CronJob", "verb": "get", "resource": "secrets",
+	})
+	assertFactResult(t, result, True, StatusEvaluated, "workload_service_account_rule_allows")
 }
 
 func TestWorkloadTemplateServiceAccountAllowsDefiniteLaterMatchWins(t *testing.T) {
