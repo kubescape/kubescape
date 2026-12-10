@@ -538,6 +538,7 @@ func (w *FileWatcher) reconcile() error {
 			w.notify(w.file)
 			return err
 		}
+		w.refreshDirectFileAccess()
 	} else {
 		// The lost events may include the ignore file's, so what it excludes now
 		// is dropped first, as on its own event, rather than watched again below.
