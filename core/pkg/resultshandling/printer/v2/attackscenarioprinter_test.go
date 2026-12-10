@@ -2,9 +2,11 @@ package printer
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -12,6 +14,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAttackScenarioPrinterDevNullUsesExplicitNoFallbackWriter(t *testing.T) {
+	printer := NewAttackScenarioPrinter("json", nil)
+	require.NoError(t, printer.SetWriter(context.Background(), os.DevNull))
+	require.NotNil(t, printer.writer)
+	assert.Equal(t, os.DevNull, printer.writer.Name())
+	require.NoError(t, printer.CloseWriter())
+}
 
 type attackScenarioFailWriter struct {
 	err error

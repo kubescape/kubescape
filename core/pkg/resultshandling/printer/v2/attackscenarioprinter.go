@@ -63,7 +63,11 @@ func (p *AttackScenarioPrinter) SetWriter(ctx context.Context, outputFile string
 		return nil
 	}
 	if outputFile == os.DevNull {
-		p.writer = printerbase.GetWriter(ctx, outputFile)
+		writer, err := printerbase.GetPrinterWriterNoFallback(outputFile)
+		if err != nil {
+			return err
+		}
+		p.writer = writer
 		return nil
 	}
 
