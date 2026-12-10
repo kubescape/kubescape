@@ -547,6 +547,20 @@ func TestFilterWorkloads(t *testing.T) {
 	// Non-matching
 	filtered = filterWorkloads(workloads, "non-existent")
 	assert.Empty(t, filtered)
+
+	// kubectl short names and plurals select the same kind
+	for _, filter := range []string{"deploy/api", "deployments/api", "DEPLOY/api", " deployments / api "} {
+		filtered = filterWorkloads(workloads, filter)
+		require.Len(t, filtered, 1, filter)
+		assert.Equal(t, "Deployment", filtered[0].GetKind(), filter)
+		assert.Equal(t, "api", filtered[0].GetName(), filter)
+	}
+	filtered = filterWorkloads(workloads, "po/api")
+	require.Len(t, filtered, 1)
+	assert.Equal(t, "Pod", filtered[0].GetKind())
+
+	// An alias still has to name the right kind
+	assert.Empty(t, filterWorkloads(workloads, "sts/api"))
 }
 
 func TestPSSCmd_HonorsCommandOutputWriter(t *testing.T) {
