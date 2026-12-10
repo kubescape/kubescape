@@ -203,6 +203,7 @@ func TestQuayAdaptor_ListImages_Cancellation(t *testing.T) {
 
 			case "/api/v1/repository/testorg/alpha/tag/":
 				cancel()
+				<-r.Context().Done()
 
 			default:
 				http.NotFound(w, r)
