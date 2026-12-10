@@ -470,6 +470,8 @@ Compare a workload's container profile with the workload's manifest in the clust
 
 If the profile has `kubescape.io/workload-kind` or `kubescape.io/workload-name` labels that name a different workload than the arguments, the tool returns `INVALID_ARGUMENT`. A profile without these labels is compared with the named workload as given.
 
+The profile's `kubescape.io/workload-container-name` label says which container it describes. Without that label, the tool can only compare a workload that has exactly one regular container. For a workload with several containers, or when the label names a container the workload does not have, the tool returns `null`. In these cases `null` means nothing was compared, not that the workload already matches its profile.
+
 **Parameters:**
 
 | Parameter | Type | Required | Description |
@@ -993,12 +995,14 @@ Fetch one page of workloads of one kind, simplified to `apiVersion`, `kind`, `me
 
 #### `analyze_rbac_escalation_paths`
 
-Find every privilege-escalation path that starts from a ServiceAccount, User or Group, by following the cluster's Roles, ClusterRoles and their bindings. It detects impersonation, the `escalate` and `bind` verbs, gaining a ServiceAccount's token by running a workload as it (creating a Pod or a controller such as a Deployment, or updating one), and requesting a ServiceAccount token directly, chained across several steps. It reports the identities it reached and how, and whether cluster-admin-equivalent power is reachable.
+Find privilege-escalation paths that start from a ServiceAccount, User or Group, by following the cluster's Roles, ClusterRoles and their bindings. It detects impersonation, the `escalate` and `bind` verbs, gaining a ServiceAccount's token by running a workload as it (creating a Pod or a controller such as a Deployment, or updating one), and requesting a ServiceAccount token directly, chained across several steps. It reports the identities it reached and how, and whether cluster-admin-equivalent power is reachable.
 
 The search has two stopping points, so the result is not always a full list:
 
 - It stops as soon as it confirms cluster-admin-equivalent power (`"cluster_admin_equivalent": true`); `reached` then lists only what was found up to that point.
 - It stops after 20,000 steps. The response then has a `truncated` field, and `"cluster_admin_equivalent": false` is not conclusive.
+
+It also records one path to each identity it reaches: the first one it finds. Other routes to the same identity are not listed. For example, if Alice can impersonate Charlie both directly and through Bob, only one of these routes is shown, and removing it can leave the other one open.
 
 RBAC objects that could not be read are listed in `decode_warnings`.
 
