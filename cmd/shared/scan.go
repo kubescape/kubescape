@@ -392,7 +392,7 @@ func validateAttackScenarioViewFlags(cmd *cobra.Command, scanInfo *cautils.ScanI
 		}
 	}
 	for _, flagName := range []string{
-		"include-controls", "skip-controls", "include-namespaces", "exclude-namespaces", "exceptions", "omit-raw-resources",
+		"include-controls", "skip-controls", "exclude-controls", "include-namespaces", "exclude-namespaces", "exceptions", "omit-raw-resources",
 	} {
 		if commandFlagChanged(cmd, flagName) {
 			return fmt.Errorf("--%s changes posture collection or report semantics and is not supported with --view=%s", flagName, cautils.AttackScenarioViewType)
@@ -422,8 +422,14 @@ func validateAttackScenarioViewFlags(cmd *cobra.Command, scanInfo *cautils.ScanI
 	if scanInfo.SkipControls != "" {
 		return fmt.Errorf("--skip-controls changes posture collection semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
 	}
+	if len(scanInfo.ExcludeControls) > 0 {
+		return fmt.Errorf("--exclude-controls changes posture collection semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
 	if scanInfo.UseExceptions != "" {
 		return fmt.Errorf("--exceptions changes posture result semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.HonorInlineExceptions.GetBool() || commandFlagChanged(cmd, "honor-inline-exceptions") {
+		return fmt.Errorf("--honor-inline-exceptions changes posture result semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
 	}
 	if scanInfo.OmitRawResources {
 		return fmt.Errorf("--omit-raw-resources changes posture report semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)

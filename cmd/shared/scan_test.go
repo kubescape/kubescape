@@ -213,12 +213,19 @@ func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *te
 			cmd.Flags().StringVar(&info.SkipControls, "skip-controls", "", "")
 			require.NoError(t, cmd.Flags().Set("skip-controls", "C-0001"))
 		}, wantErr: "--skip-controls changes posture collection"},
+		{name: "exclude controls", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().StringSliceVar(&info.ExcludeControls, "exclude-controls", nil, "")
+			require.NoError(t, cmd.Flags().Set("exclude-controls", "C-0001"))
+		}, wantErr: "--exclude-controls changes posture collection"},
 		{name: "include controls value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
 			info.IncludeControls = "C-0001"
 		}, wantErr: "--include-controls changes posture collection"},
 		{name: "skip controls value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
 			info.SkipControls = "C-0001"
 		}, wantErr: "--skip-controls changes posture collection"},
+		{name: "exclude controls value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.ExcludeControls = []string{"C-0001"}
+		}, wantErr: "--exclude-controls changes posture collection"},
 		{name: "include kinds value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
 			info.IncludeKinds = "Deployment"
 		}, wantErr: "--include-kinds changes posture collection"},
@@ -244,6 +251,17 @@ func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *te
 			cmd.Flags().StringVar(&info.UseExceptions, "exceptions", "", "")
 			require.NoError(t, cmd.Flags().Set("exceptions", "exceptions.json"))
 		}, wantErr: "--exceptions changes posture"},
+		{name: "inline exceptions", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().Var(&info.HonorInlineExceptions, "honor-inline-exceptions", "")
+			require.NoError(t, cmd.Flags().Set("honor-inline-exceptions", "true"))
+		}, wantErr: "--honor-inline-exceptions changes posture"},
+		{name: "explicitly disabled inline exceptions", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().Var(&info.HonorInlineExceptions, "honor-inline-exceptions", "")
+			require.NoError(t, cmd.Flags().Set("honor-inline-exceptions", "false"))
+		}, wantErr: "--honor-inline-exceptions changes posture"},
+		{name: "inline exceptions effective value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.HonorInlineExceptions.SetBool(true)
+		}, wantErr: "--honor-inline-exceptions changes posture"},
 		{name: "omit raw resources", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
 			cmd.Flags().BoolVar(&info.OmitRawResources, "omit-raw-resources", false, "")
 			require.NoError(t, cmd.Flags().Set("omit-raw-resources", "true"))
