@@ -661,11 +661,12 @@ func TestCompute_RejectsEncryptedReports(t *testing.T) {
 		report string
 	}{
 		{
-			name: "metadata with encryptedDEK",
+			name: "encrypted metadata value",
 			report: `{
 				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
 				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
 				"metadata": {
+					"targetMetadata": {"gitRepoContextMetadata": {"repo": "ENC[AES256_GCM,nonce,ciphertext]"}},
 					"encryptionMetadata": {
 						"version": "v1",
 						"dekAlgorithm": "AES256_GCM",
@@ -676,13 +677,70 @@ func TestCompute_RejectsEncryptedReports(t *testing.T) {
 			}`,
 		},
 		{
-			name: "top-level encryptionMetadata",
+			name: "encrypted evidence beside top-level encryptionMetadata",
 			report: `{
-				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}, "evidence": [{"value": "ENC[AES256_GCM,nonce,ciphertext]"}]}]}],
 				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
 				"encryptionMetadata": {
 					"encryptedDEK": "ENC[ARGON2ID_AES256_GCM,salt,nonce,ciphertext]"
 				}
+			}`,
+		},
+		{
+			name: "encrypted value spelled with JSON escapes",
+			report: `{
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}, "evidence": [{"value": "\u0045NC[AES256_GCM,nonce,ciphertext]"}]}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"metadata": {"encryptionMetadata": {"encryptedDEK": "ENC[ARGON2ID_AES256_GCM,salt,nonce,ciphertext]"}}
+			}`,
+		},
+		{
+			name: "encrypted value spelled with JSON escapes, no wrapped key",
+			report: `{
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"futureField": {"\u0045NC[AES256_GCM,nonce,ciphertext]": "\u003ckey\u003e"}
+			}`,
+		},
+		{
+			name: "encrypted value spelled with JSON escapes after an out-of-range number",
+			report: `{
+				"futureNumber": 1e1000,
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"futureField": "\u0045NC[AES256_GCM,nonce,ciphertext]"
+			}`,
+		},
+		{
+			name: "encrypted evidence beside a legacy wrapped key",
+			report: `{
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}, "evidence": [{"value": "ENC[AES256_GCM,nonce,ciphertext]"}]}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"metadata": {"encryptionMetadata": {"encryptedDEK": "ENC[AES256_GCM,legacy-nonce,legacy-ciphertext]"}}
+			}`,
+		},
+		{
+			name: "encrypted value beside the wrapped key in encryptionMetadata",
+			report: `{
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"metadata": {"encryptionMetadata": {"encryptedDEK": "ENC[AES256_GCM,legacy-nonce,legacy-ciphertext]", "futureField": "ENC[AES256_GCM,nonce,ciphertext]"}}
+			}`,
+		},
+		{
+			name: "encryptedDEK field outside metadata.encryptionMetadata",
+			report: `{
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"futureField": {"metadata": {"encryptionMetadata": {"encryptedDEK": "ENC[AES256_GCM,nonce,ciphertext]"}}}
+			}`,
+		},
+		{
+			name: "encrypted values in a list at the wrapped key's path",
+			report: `{
+				"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
+				"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
+				"metadata": {"encryptionMetadata": {"encryptedDEK": ["ENC[AES256_GCM,nonce,ciphertext]"]}}
 			}`,
 		},
 		{
