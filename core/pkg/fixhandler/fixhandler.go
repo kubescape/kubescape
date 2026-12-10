@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1144,6 +1145,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 					if hasConcretePlannedFix(rfi.YamlExpressions, fix.FixPath.Path) {
 						continue
 					}
+					dropIndicesCoveredByDropAll(rfi.YamlExpressions, fix.FixPath)
 					rfi.YamlExpressions[fix.YamlExpression] = fix.FixPath
 				}
 			}
@@ -2211,6 +2213,27 @@ func hasConcretePlannedFix(exprs map[string]armotypes.FixPath, path string) bool
 		}
 	}
 	return false
+}
+
+// dropIndicesCoveredByDropAll removes element writes that could overwrite ALL
+// after the profile's whole-list fix is applied.
+func dropIndicesCoveredByDropAll(exprs map[string]armotypes.FixPath, profileFix armotypes.FixPath) {
+	if !strings.HasSuffix(profileFix.Path, ".capabilities.drop") {
+		return
+	}
+	var drops []string
+	if err := json.Unmarshal([]byte(profileFix.Value), &drops); err != nil || !slices.Contains(drops, "ALL") {
+		return
+	}
+	for expr, fix := range exprs {
+		index, ok := strings.CutPrefix(fix.Path, profileFix.Path+"[")
+		if !ok || !strings.HasSuffix(index, "]") {
+			continue
+		}
+		if _, err := strconv.ParseUint(strings.TrimSuffix(index, "]"), 10, 64); err == nil {
+			delete(exprs, expr)
+		}
+	}
 }
 
 // dropShadowedPlaceholders removes user-value placeholder fixes (YOUR_...)
