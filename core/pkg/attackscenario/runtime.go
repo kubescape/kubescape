@@ -352,7 +352,14 @@ func mergeUnsupportedPolicies(values ...networkpolicy.UnsupportedPolicies) netwo
 }
 
 func (r *KubescapeRuntime) setAllUnavailable(reason string) {
-	for _, name := range []string{"rbac.directlyAllows", "rbac.directEscalationAllows", "workload.templateServiceAccountAllows", "identity.token", "exposure.service", "network.reaches", "posture.controlFailed", "crd.schemaField", "vulnerability.workload", "vulnerability.workloadAtOrAbove"} {
+	for _, name := range []string{
+		"rbac.directlyAllows", "rbac.directEscalationAllows", "rbac.anySubjectAllows",
+		"workload.templateServiceAccountAllows",
+		"identity.token", "exposure.service", "exposure.serviceWithBackend", "network.reaches",
+		"posture.controlFailed", "crd.schemaField", "vulnerability.workload", "vulnerability.workloadAtOrAbove",
+		"admission.mutationConfigured", "workload.templateCapability", "apiregistration.serviceBackend",
+		"reference.crossNamespaceWithoutGrant", "controller.generatedIdentity", "controller.localResourceReference",
+	} {
 		r.readiness[name] = ProviderReadiness{Provider: name, Status: ProviderUnavailable, Reason: reason}
 	}
 }
@@ -377,6 +384,9 @@ func (r *KubescapeRuntime) computeReadiness() {
 		Status:   r.readiness["rbac.directlyAllows"].Status,
 		Reason:   r.readiness["rbac.directlyAllows"].Reason,
 	}
+	r.readiness["rbac.anySubjectAllows"] = ProviderReadiness{
+		Provider: "rbac.anySubjectAllows", Status: r.readiness["rbac.directlyAllows"].Status, Reason: r.readiness["rbac.directlyAllows"].Reason,
+	}
 	r.readiness["identity.token"] = r.require("identity.token", podRequirement, serviceAccountRequirement)
 	r.readiness["crd.schemaField"] = r.require("crd.schemaField", crdRequirement)
 	r.readiness["posture.controlFailed"] = r.require("posture.controlFailed", serviceRequirement)
@@ -388,6 +398,15 @@ func (r *KubescapeRuntime) computeReadiness() {
 	r.readiness["exposure.service"] = r.require("exposure.service", serviceRequirement, ingressRequirement, namespaceRequirement)
 	if r.inputs.ExposureIndex == nil {
 		r.readiness["exposure.service"] = ProviderReadiness{Provider: "exposure.service", Status: ProviderUnavailable, Reason: "exposure_analysis_unavailable"}
+	}
+	r.readiness["exposure.serviceWithBackend"] = ProviderReadiness{
+		Provider: "exposure.serviceWithBackend", Status: r.readiness["exposure.service"].Status, Reason: r.readiness["exposure.service"].Reason,
+	}
+	for _, provider := range []string{
+		"admission.mutationConfigured", "workload.templateCapability", "apiregistration.serviceBackend",
+		"reference.crossNamespaceWithoutGrant", "controller.generatedIdentity", "controller.localResourceReference",
+	} {
+		r.readiness[provider] = ProviderReadiness{Provider: provider, Status: ProviderReady}
 	}
 	r.readiness["network.reaches"] = r.require("network.reaches", podRequirement, namespaceRequirement, networkPolicyRequirement)
 	if r.readiness["network.reaches"].Status == ProviderReady && !r.podInventoryComplete {
@@ -1102,10 +1121,14 @@ func (r *KubescapeRuntime) Evaluate(name string, args map[string]any) FactResult
 		return r.evaluateDirectEscalation(args)
 	case "workload.templateServiceAccountAllows":
 		return r.evaluateWorkloadTemplateServiceAccount(args)
+	case "rbac.anySubjectAllows":
+		return r.evaluateAnySubjectAllows(args)
 	case "crd.schemaField":
 		return r.evaluateCRDSchema(args)
 	case "exposure.service":
 		return r.evaluateExposure(args)
+	case "exposure.serviceWithBackend":
+		return r.evaluateExposedServiceWithBackend(args)
 	case "network.reaches":
 		return r.evaluateNetwork(args)
 	case "identity.token":
@@ -1119,6 +1142,18 @@ func (r *KubescapeRuntime) Evaluate(name string, args map[string]any) FactResult
 			return invalidFact("invalid_vulnerability_query")
 		}
 		return EvaluateWorkloadVulnerability(r.vulnerabilities, workload.GetKind(), workload.GetNamespace(), workload.GetName(), minimum)
+	case "admission.mutationConfigured":
+		return r.evaluateAdmissionMutationConfigured(args)
+	case "workload.templateCapability":
+		return r.evaluateWorkloadTemplateCapability(args)
+	case "apiregistration.serviceBackend":
+		return r.evaluateAPIServiceBackend(args)
+	case "reference.crossNamespaceWithoutGrant":
+		return r.evaluateCrossNamespaceReference(args)
+	case "controller.generatedIdentity":
+		return r.evaluateGeneratedIdentity(args)
+	case "controller.localResourceReference":
+		return r.evaluateLocalResourceReference(args)
 	default:
 		return unknownFact("fact_unsupported", map[string]any{"fact": name})
 	}
