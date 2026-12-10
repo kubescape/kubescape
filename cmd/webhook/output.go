@@ -465,7 +465,11 @@ func writeMarkdown(w io.Writer, a *webhookcoverage.Analysis, verbose bool) error
 		fmt.Fprintln(w, "### Incomplete Analysis")
 		fmt.Fprintln(w)
 		for _, reason := range reasons {
-			fmt.Fprintf(w, "- %s\n", escapeMD(reason))
+			// Bullets are plain Markdown, not a code span: wrapping the
+			// sanitized text in one keeps a manifest-controlled name from
+			// turning into an active link. escapeMD has already replaced any
+			// backticks, so a single fence cannot be terminated early.
+			fmt.Fprintf(w, "- `%s`\n", escapeMD(reason))
 		}
 		fmt.Fprintln(w)
 	}
@@ -495,7 +499,10 @@ func writeMarkdown(w io.Writer, a *webhookcoverage.Analysis, verbose bool) error
 			for _, r := range wl.Results {
 				reasons := "-"
 				if len(r.Reasons) > 0 && (verbose || r.Verdict != webhookcoverage.Matched) {
-					reasons = escapeMD(joinReasons(r.Reasons))
+					// The reasons column is plain Markdown too; a code span
+					// keeps reason text from becoming an active link. Pipes
+					// must still be escaped for the table row to stay intact.
+					reasons = "`" + escapeMD(joinReasons(r.Reasons)) + "`"
 				}
 				fmt.Fprintf(w, "| `%s/%s` | `%s` | `%s/%s` | `%s` | %s |\n",
 					escapeMD(wl.Kind), escapeMD(wl.Name), escapeMD(ns),

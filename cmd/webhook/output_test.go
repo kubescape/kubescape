@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"testing"
 
@@ -434,7 +435,7 @@ func TestWebhookOutput_NeutralizesManifestStrings(t *testing.T) {
 	render := func(t *testing.T, format string) string {
 		t.Helper()
 		var buf bytes.Buffer
-		require.NoError(t, writeWebhookOutput(report, format, "", true, nil, &buf))
+		require.NoError(t, writeWebhookOutput(report, format, "", true, nil, nil, &buf))
 		return buf.String()
 	}
 
@@ -451,10 +452,57 @@ func TestWebhookOutput_NeutralizesManifestStrings(t *testing.T) {
 	md := render(t, "markdown")
 	assert.NotContains(t, md, "` "+injectedLink, "markdown code span was terminated by a manifest backtick")
 	assert.Contains(t, md, "' "+injectedLink+" '", "markdown should replace backticks with quotes")
-	assert.NotContains(t, md, "`policy|", "markdown should escape pipes in webhook configuration")
+	// A literal pipe must still be escaped even inside a table code span.
+	assert.Contains(t, md, "pod'policy\\|", "markdown should escape pipes in webhook configuration")
+	// The Reasons column is plain Markdown, so a reason must be wrapped in a
+	// code span or its link text becomes active.
+	assert.Contains(t, md, "`no match '"+injectedLink+"'", "markdown should wrap reasons in a code span")
+
+	// Outside code spans, no manifest text may remain that Markdown would turn
+	// into a link. escapeMD replaces backticks with quotes, so the code-span
+	// content itself contains no backticks and can be stripped with this.
+	stripped := codeSpanPattern.ReplaceAllString(md, "")
+	assert.NotContains(t, stripped, injectedLink, "manifest link survived outside a markdown code span")
 
 	// Table whitespace: the newline in the namespace must collapse to a space
 	// so the workload stays on a single row.
 	tbl := render(t, "table")
 	assert.Contains(t, tbl, "team-a b", "embedded newline should collapse to a space")
+}
+
+// codeSpanPattern matches inline Markdown code spans emitted by the writers.
+// Their content never contains a backtick, because escapeMD replaces it.
+var codeSpanPattern = regexp.MustCompile("`[^`]*`")
+
+// TestWriteWebhookOutput_MarkdownDecodeErrorStaysInert runs the local loader and
+// the Markdown writer end to end: a malformed webhook configuration whose name
+// is a Markdown link must not become an active link in the Incomplete Analysis
+// bullets.
+func TestWriteWebhookOutput_MarkdownDecodeErrorStaysInert(t *testing.T) {
+	const injectedLink = "[pwn](https://evil.example)"
+	dir := t.TempDir()
+	badWebhook := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: "` + "`" + injectedLink + "`" + `"
+webhooks: "not-a-list"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "bad-webhook.yaml"), []byte(badWebhook), 0o600))
+
+	rep, _, err := analyzeLocalInputs(nil, []string{dir}, nil)
+	require.NoError(t, err)
+	require.Len(t, rep.Analysis.ValidatingSource.DecodeErrs, 1)
+
+	var buf bytes.Buffer
+	require.NoError(t, writeWebhookOutput(rep, "markdown", "", false, nil, nil, &buf))
+	md := buf.String()
+
+	require.Contains(t, md, "### Incomplete Analysis")
+	// The configuration name is part of the decode error, so the whole bullet
+	// must be a code span with the name's backticks replaced.
+	reason := "validating webhooks decode error: " + rep.Analysis.ValidatingSource.DecodeErrs[0].Error()
+	assert.Contains(t, md, "- `"+escapeMD(reason)+"`")
+
+	stripped := codeSpanPattern.ReplaceAllString(md, "")
+	assert.NotContains(t, stripped, injectedLink, "decode-error link survived outside a markdown code span")
 }
