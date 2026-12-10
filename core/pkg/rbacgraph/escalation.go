@@ -39,7 +39,7 @@ func (idx *Index) DirectEscalationEdges(subject Subject, rules []ScopedRule) []E
 	for _, edge := range idx.escalateVerbEdges(rules) {
 		rewrites = append(rewrites, roleRewrite{subject: subject, edge: edge})
 	}
-	return idx.directEscalationEdges(subject, rules, rewrites)
+	return idx.directEscalationEdges(subject, rules, rewrites, nil)
 }
 
 type escalationCandidate struct {
@@ -51,6 +51,10 @@ type escalationCandidate struct {
 // Callers that need one technique must not materialize every other technique's
 // expansion merely to discard it afterwards.
 func (idx *Index) DirectEscalationEdgesForPrimitive(subject Subject, rules []ScopedRule, primitive EscalationPrimitive) []EscalationEdge {
+	return idx.directEscalationEdgesForPrimitive(subject, rules, primitive, nil)
+}
+
+func (idx *Index) directEscalationEdgesForPrimitive(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, additionalNamespaces []string) []EscalationEdge {
 	var candidates []escalationCandidate
 	appendEdges := func(edges []EscalationEdge) {
 		for _, edge := range edges {
@@ -65,9 +69,9 @@ func (idx *Index) DirectEscalationEdgesForPrimitive(subject Subject, rules []Sco
 		for _, edge := range idx.escalateVerbEdges(rules) {
 			rewrites = append(rewrites, roleRewrite{subject: subject, edge: edge})
 		}
-		candidates = idx.rewriteEdges(subject, rules, rewrites)
+		candidates = idx.rewriteEdges(subject, rules, rewrites, additionalNamespaces)
 	case PrimitiveBindVerb:
-		appendEdges(idx.bindVerbEdges(subject, rules))
+		appendEdges(idx.bindVerbEdges(subject, rules, additionalNamespaces))
 	case PrimitiveAssignServiceAccount:
 		appendEdges(idx.assignServiceAccountEdges(rules))
 	case PrimitiveMintServiceAccountToken:
@@ -91,17 +95,25 @@ func (idx *Index) DirectEscalationEdgesForPrimitive(subject Subject, rules []Sco
 // The bound is intentionally conservative: exhaustion means the caller lacks
 // enough budget to prove a negative, not that the escalation is absent.
 func (idx *Index) DirectEscalationEdgesForPrimitiveBounded(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, maxEdges int) ([]EscalationEdge, bool) {
-	if maxEdges < 0 || !idx.primitiveExpansionWithinBudget(rules, primitive, maxEdges) {
+	return idx.DirectEscalationEdgesForPrimitiveInNamespacesBounded(subject, rules, primitive, nil, maxEdges)
+}
+
+// DirectEscalationEdgesForPrimitiveInNamespacesBounded includes additional
+// namespaces that the caller has independently proved exist. This lets a
+// query evaluate a new RoleBinding in a collected Namespace even when no
+// Role, RoleBinding, or ServiceAccount currently mentions that namespace.
+func (idx *Index) DirectEscalationEdgesForPrimitiveInNamespacesBounded(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, additionalNamespaces []string, maxEdges int) ([]EscalationEdge, bool) {
+	if maxEdges < 0 || !idx.primitiveExpansionWithinBudget(subject, rules, primitive, additionalNamespaces, maxEdges) {
 		return nil, true
 	}
-	edges := idx.DirectEscalationEdgesForPrimitive(subject, rules, primitive)
+	edges := idx.directEscalationEdgesForPrimitive(subject, rules, primitive, additionalNamespaces)
 	if len(edges) > maxEdges {
 		return edges[:maxEdges], true
 	}
 	return edges, false
 }
 
-func (idx *Index) primitiveExpansionWithinBudget(rules []ScopedRule, primitive EscalationPrimitive, maxEdges int) bool {
+func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, additionalNamespaces []string, maxEdges int) bool {
 	remaining := maxEdges
 	consume := func(count int) bool {
 		if count < 0 || count > remaining {
@@ -131,8 +143,6 @@ func (idx *Index) primitiveExpansionWithinBudget(rules []ScopedRule, primitive E
 	for _, binding := range idx.clusterRoleBindings {
 		bindingSubjects += len(binding.Subjects)
 	}
-	namespaces := len(idx.knownNamespaces())
-
 	switch primitive {
 	case PrimitiveImpersonate:
 		for _, scoped := range rules {
@@ -146,8 +156,16 @@ func (idx *Index) primitiveExpansionWithinBudget(rules []ScopedRule, primitive E
 				!consumeProduct(len(rule.ResourceNames), 3) || !consume(3) {
 				return false
 			}
+			if (containsOrWildcard(rule.Resources, "serviceaccounts") || containsOrWildcard(rule.Resources, "*")) &&
+				!consumeProduct(bindingSubjects, len(rule.ResourceNames)) {
+				return false
+			}
 		}
 	case PrimitiveBindVerb:
+		if len(additionalNamespaces) > remaining {
+			return false
+		}
+		namespaces := len(idx.bindingNamespaces(subject, rules, additionalNamespaces))
 		for _, scoped := range rules {
 			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "clusterroles", "bind") &&
 				!consumeProduct(len(idx.clusterRoles), namespaces+1) {
@@ -167,6 +185,10 @@ func (idx *Index) primitiveExpansionWithinBudget(rules []ScopedRule, primitive E
 			}
 		}
 	case PrimitiveEscalateVerb:
+		if len(additionalNamespaces) > remaining {
+			return false
+		}
+		namespaces := len(idx.bindingNamespaces(subject, rules, additionalNamespaces))
 		// Only rules that participate in an escalate + update/patch pair can
 		// produce rewrite edges. Do not charge unrelated direct rules against
 		// the edge budget: large ordinary RBAC subjects must still prove a
@@ -213,8 +235,8 @@ func (idx *Index) primitiveExpansionWithinBudget(rules []ScopedRule, primitive E
 	return true
 }
 
-func (idx *Index) directEscalationEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite) []EscalationEdge {
-	candidates := idx.directEscalationCandidates(subject, rules, rewrites)
+func (idx *Index) directEscalationEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string) []EscalationEdge {
+	candidates := idx.directEscalationCandidates(subject, rules, rewrites, additionalNamespaces)
 	edges := make([]EscalationEdge, 0, len(candidates))
 	for _, c := range candidates {
 		edges = append(edges, c.edge)
@@ -222,7 +244,7 @@ func (idx *Index) directEscalationEdges(subject Subject, rules []ScopedRule, rew
 	return edges
 }
 
-func (idx *Index) directEscalationCandidates(subject Subject, rules []ScopedRule, rewrites []roleRewrite) []escalationCandidate {
+func (idx *Index) directEscalationCandidates(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string) []escalationCandidate {
 	var candidates []escalationCandidate
 	appendEdges := func(edges []EscalationEdge) {
 		for _, e := range edges {
@@ -230,8 +252,8 @@ func (idx *Index) directEscalationCandidates(subject Subject, rules []ScopedRule
 		}
 	}
 	appendEdges(idx.impersonateEdges(rules))
-	candidates = append(candidates, idx.rewriteEdges(subject, rules, rewrites)...)
-	appendEdges(idx.bindVerbEdges(subject, rules))
+	candidates = append(candidates, idx.rewriteEdges(subject, rules, rewrites, additionalNamespaces)...)
+	appendEdges(idx.bindVerbEdges(subject, rules, additionalNamespaces))
 	appendEdges(idx.assignServiceAccountEdges(rules))
 	appendEdges(idx.mintServiceAccountTokenEdges(rules))
 
@@ -590,9 +612,9 @@ func (idx *Index) escalateVerbEdges(rules []ScopedRule) []EscalationEdge {
 // the more powerful case, not an edge case to exclude. A namespace-scoped
 // bind grant, on the other hand, reaches no further than RoleBindings in
 // that namespace.
-func (idx *Index) bindVerbEdges(subject Subject, rules []ScopedRule) []EscalationEdge {
+func (idx *Index) bindVerbEdges(subject Subject, rules []ScopedRule, additionalNamespaces []string) []EscalationEdge {
 	var edges []EscalationEdge
-	namespaces := idx.bindingNamespaces(subject, rules)
+	namespaces := idx.bindingNamespaces(subject, rules, additionalNamespaces)
 
 	for _, sr := range rules {
 		if !ruleGrants(sr.Rule, "rbac.authorization.k8s.io", "clusterroles", "bind") {
@@ -958,16 +980,26 @@ func (idx *Index) knownNamespaces() []string {
 // bindingNamespaces returns every namespace a subject or rule-set can place a
 // RoleBinding into: collected index namespaces plus subject's own namespace
 // and any explicit rule scope, in sorted order.
-func (idx *Index) bindingNamespaces(subject Subject, rules []ScopedRule) []string {
-	namespaces := idx.knownNamespaces()
+func (idx *Index) bindingNamespaces(subject Subject, rules []ScopedRule, additionalNamespaces []string) []string {
+	seen := make(map[string]struct{})
 	add := func(ns string) {
-		if ns != "" && !slices.Contains(namespaces, ns) {
-			namespaces = append(namespaces, ns)
+		if ns != "" {
+			seen[ns] = struct{}{}
 		}
+	}
+	for _, namespace := range idx.knownNamespaces() {
+		add(namespace)
 	}
 	add(subject.Namespace)
 	for _, sr := range rules {
 		add(sr.Namespace)
+	}
+	for _, namespace := range additionalNamespaces {
+		add(namespace)
+	}
+	namespaces := make([]string, 0, len(seen))
+	for namespace := range seen {
+		namespaces = append(namespaces, namespace)
 	}
 	sort.Strings(namespaces)
 	return namespaces

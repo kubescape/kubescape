@@ -54,3 +54,26 @@ func TestDirectEscalationEdgesForPrimitiveBoundedDoesNotChargeUnrelatedRules(t *
 		t.Fatalf("unrelated rules = (%d edges, truncated=%t), want complete empty result", len(edges), truncated)
 	}
 }
+
+func TestDirectEscalationEdgesForPrimitiveBoundedRejectsServiceAccountNameProduct(t *testing.T) {
+	bindings := make([]rbacv1.RoleBinding, 100)
+	for i := range bindings {
+		bindings[i] = roleBinding(
+			fmt.Sprintf("tenant-%03d", i), fmt.Sprintf("group-%03d", i), "ClusterRole", "reader",
+			rbacv1.Subject{Kind: "Group", Name: fmt.Sprintf("system:serviceaccounts:tenant-%03d", i)},
+		)
+	}
+	names := make([]string, 200)
+	for i := range names {
+		names[i] = fmt.Sprintf("service-account-%03d", i)
+	}
+	idx := NewIndex(nil, nil, bindings, nil, nil)
+	rules := []ScopedRule{{Rule: rule([]string{""}, []string{"serviceaccounts"}, []string{"impersonate"}, names)}}
+
+	edges, truncated := idx.DirectEscalationEdgesForPrimitiveBounded(
+		sa("dev", "actor"), rules, PrimitiveImpersonate, 1000,
+	)
+	if !truncated || len(edges) != 0 {
+		t.Fatalf("bounded service-account impersonation = (%d edges, truncated=%t), want product rejected before expansion", len(edges), truncated)
+	}
+}

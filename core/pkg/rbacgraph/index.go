@@ -121,14 +121,55 @@ func roleKey(namespace, name string) string {
 // RoleBinding or ClusterRoleBinding that names it as a subject -- the
 // rules subject holds without needing any escalation technique.
 func (idx *Index) DirectRules(subject Subject) []ScopedRule {
+	rules, _ := idx.directRules(subject, -1, false)
+	return rules
+}
+
+// DirectRulesBounded returns the direct rules granted to subject without
+// expanding the same role reference repeatedly. maxRules is checked before a
+// referenced role's rules are appended, so duplicate bindings cannot create a
+// large temporary slice before a caller's analysis budget is enforced.
+//
+// A ClusterRole granted through RoleBindings in different namespaces remains
+// distinct because the effective namespace is part of the grant identity.
+func (idx *Index) DirectRulesBounded(subject Subject, maxRules int) ([]ScopedRule, bool) {
+	return idx.directRules(subject, maxRules, true)
+}
+
+type directGrantKey struct {
+	kind      string
+	name      string
+	namespace string
+}
+
+func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants bool) ([]ScopedRule, bool) {
 	var out []ScopedRule
+	var seen map[directGrantKey]struct{}
+	if deduplicateGrants {
+		seen = make(map[directGrantKey]struct{})
+	}
+	appendGrant := func(key directGrantKey, rules []rbacv1.PolicyRule) bool {
+		if deduplicateGrants {
+			if _, duplicate := seen[key]; duplicate {
+				return true
+			}
+			seen[key] = struct{}{}
+		}
+		if maxRules >= 0 && len(rules) > maxRules-len(out) {
+			return false
+		}
+		for _, rule := range rules {
+			out = append(out, ScopedRule{Rule: rule, Namespace: key.namespace})
+		}
+		return true
+	}
 	for _, crb := range idx.clusterRoleBindings {
 		if !bindingNamesSubject(crb.Subjects, "", subject) {
 			continue
 		}
 		if cr, ok := idx.clusterRoles[crb.RoleRef.Name]; ok {
-			for _, rule := range cr.Rules {
-				out = append(out, ScopedRule{Rule: rule, Namespace: ""})
+			if !appendGrant(directGrantKey{kind: "ClusterRole", name: cr.Name}, cr.Rules) {
+				return nil, true
 			}
 		}
 	}
@@ -139,19 +180,19 @@ func (idx *Index) DirectRules(subject Subject) []ScopedRule {
 		switch rb.RoleRef.Kind {
 		case "Role":
 			if r, ok := idx.roles[roleKey(rb.Namespace, rb.RoleRef.Name)]; ok {
-				for _, rule := range r.Rules {
-					out = append(out, ScopedRule{Rule: rule, Namespace: rb.Namespace})
+				if !appendGrant(directGrantKey{kind: "Role", name: r.Name, namespace: rb.Namespace}, r.Rules) {
+					return nil, true
 				}
 			}
 		case "ClusterRole":
 			if cr, ok := idx.clusterRoles[rb.RoleRef.Name]; ok {
-				for _, rule := range cr.Rules {
-					out = append(out, ScopedRule{Rule: rule, Namespace: rb.Namespace})
+				if !appendGrant(directGrantKey{kind: "ClusterRole", name: cr.Name, namespace: rb.Namespace}, cr.Rules) {
+					return nil, true
 				}
 			}
 		}
 	}
-	return out
+	return out, false
 }
 
 // bindingNamesSubject reports whether any of subjects actually authorizes

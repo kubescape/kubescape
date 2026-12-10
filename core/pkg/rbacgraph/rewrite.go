@@ -19,7 +19,7 @@ type roleRewrite struct {
 
 // rewriteEdges separates authority to edit a role from authority obtained
 // through a binding. Rewriting an unbound role is a risk finding, not a grant.
-func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite) []escalationCandidate {
+func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string) []escalationCandidate {
 	var candidates []escalationCandidate
 	for _, rewrite := range rewrites {
 		e := rewrite.edge
@@ -29,7 +29,7 @@ func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []r
 		}
 		acquired := false
 		add := func(target RoleTarget) {
-			for _, scope := range idx.rewriteBindingScopes(subject, rules, target) {
+			for _, scope := range idx.rewriteBindingScopes(subject, rules, target, additionalNamespaces) {
 				acquired = true
 				candidates = append(candidates, escalationCandidate{
 					edge: EscalationEdge{
@@ -46,12 +46,24 @@ func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []r
 		if e.Target != nil {
 			switch e.Target.Kind {
 			case "ClusterRole":
+				if e.Target.Name != "" {
+					if _, ok := idx.clusterRoles[e.Target.Name]; ok {
+						add(RoleTarget{Kind: "ClusterRole", Name: e.Target.Name})
+					}
+					break
+				}
 				for _, name := range slices.Sorted(maps.Keys(idx.clusterRoles)) {
 					if e.Target.Covers("ClusterRole", "", name) {
 						add(RoleTarget{Kind: "ClusterRole", Name: name})
 					}
 				}
 			case "Role":
+				if e.Target.Namespace != "" && e.Target.Name != "" {
+					if role, ok := idx.roles[roleKey(e.Target.Namespace, e.Target.Name)]; ok {
+						add(RoleTarget{Kind: "Role", Namespace: role.Namespace, Name: role.Name})
+					}
+					break
+				}
 				for _, key := range slices.Sorted(maps.Keys(idx.roles)) {
 					role := idx.roles[key]
 					if e.Target.Covers("Role", role.Namespace, role.Name) {
@@ -80,7 +92,7 @@ type bindingScope struct {
 // collected, rewritable role. A new or edited binding does not require bind:
 // the role can first be cleared, the empty role bound (no escalation), then
 // its rules rewritten. An existing binding's roleRef is never changed.
-func (idx *Index) rewriteBindingScopes(subject Subject, rules []ScopedRule, target RoleTarget) []bindingScope {
+func (idx *Index) rewriteBindingScopes(subject Subject, rules []ScopedRule, target RoleTarget, additionalNamespaces []string) []bindingScope {
 	scopes := map[string]string{}
 	record := func(namespace, via string) {
 		if previous, ok := scopes[namespace]; !ok || via < previous {
@@ -113,7 +125,7 @@ func (idx *Index) rewriteBindingScopes(subject Subject, rules []ScopedRule, targ
 			record(binding.Namespace, "an editable RoleBinding "+binding.Namespace+"/"+binding.Name)
 		}
 	}
-	namespaces := idx.bindingNamespaces(subject, rules)
+	namespaces := idx.bindingNamespaces(subject, rules, additionalNamespaces)
 	for _, namespace := range namespaces {
 		if target.Kind == "Role" && namespace != target.Namespace {
 			continue

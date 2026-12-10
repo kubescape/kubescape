@@ -45,7 +45,7 @@ var (
 		"vulnerability.workload": {}, "vulnerability.workloadAtOrAbove": {},
 	}
 	validBindingSources = map[string]struct{}{
-		"rbac.subjects": {}, "rbac.serviceAccounts": {}, "rbac.namespaces": {}, "crd.namespacedKinds": {},
+		"rbac.subjects": {}, "rbac.subjectIdentities": {}, "rbac.serviceAccounts": {}, "rbac.namespaces": {}, "crd.namespacedKinds": {},
 		"network.podPairs": {}, "network.podDeclaredPortFlows": {}, "posture.serviceControls": {},
 	}
 	schemaOnce sync.Once

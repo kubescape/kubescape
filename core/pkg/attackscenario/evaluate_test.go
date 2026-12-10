@@ -30,6 +30,7 @@ func (b fixtureBinder) Domain(source string, limit int) Domain {
 	service := map[string]any{"resource_ref": map[string]any{"kind": "Service", "namespace": "app", "name": "public"}}
 	values := map[string][]any{
 		"rbac.subjects":                {actor},
+		"rbac.subjectIdentities":       {actor},
 		"rbac.serviceAccounts":         {operator},
 		"rbac.namespaces":              {map[string]any{"namespace": "tenant-a"}},
 		"crd.namespacedKinds":          {crd},

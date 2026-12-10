@@ -1,0 +1,43 @@
+package rbacgraph
+
+import (
+	"fmt"
+	"testing"
+
+	rbacv1 "k8s.io/api/rbac/v1"
+)
+
+func TestDirectRulesBoundedDeduplicatesGrantBeforeRuleExpansion(t *testing.T) {
+	rules := make([]rbacv1.PolicyRule, 64)
+	for i := range rules {
+		rules[i] = rule([]string{""}, []string{fmt.Sprintf("resource-%02d", i)}, []string{"get"}, nil)
+	}
+	bindings := make([]rbacv1.ClusterRoleBinding, 1000)
+	for i := range bindings {
+		bindings[i] = clusterRoleBinding(fmt.Sprintf("reader-%04d", i), "reader", saSubject("dev", "actor"))
+	}
+	idx := NewIndex(nil, []rbacv1.ClusterRole{clusterRole("reader", rules...)}, nil, bindings, nil)
+
+	got, truncated := idx.DirectRulesBounded(sa("dev", "actor"), len(rules))
+	if truncated || len(got) != len(rules) {
+		t.Fatalf("bounded direct rules = (%d rules, truncated=%t), want %d unique rules", len(got), truncated, len(rules))
+	}
+	got, truncated = idx.DirectRulesBounded(sa("dev", "actor"), len(rules)-1)
+	if !truncated || len(got) != 0 {
+		t.Fatalf("over-budget direct rules = (%d rules, truncated=%t), want early rejection", len(got), truncated)
+	}
+}
+
+func TestDirectRulesBoundedPreservesEffectiveBindingNamespace(t *testing.T) {
+	reader := clusterRole("reader", rule([]string{""}, []string{"secrets"}, []string{"get"}, nil))
+	bindings := []rbacv1.RoleBinding{
+		roleBinding("tenant-a", "reader-a", "ClusterRole", "reader", saSubject("dev", "actor")),
+		roleBinding("tenant-b", "reader-b", "ClusterRole", "reader", saSubject("dev", "actor")),
+	}
+	idx := NewIndex(nil, []rbacv1.ClusterRole{reader}, bindings, nil, nil)
+
+	got, truncated := idx.DirectRulesBounded(sa("dev", "actor"), 2)
+	if truncated || len(got) != 2 || got[0].Namespace != "tenant-a" || got[1].Namespace != "tenant-b" {
+		t.Fatalf("bounded direct rules = (%+v, truncated=%t), want both effective namespaces", got, truncated)
+	}
+}
