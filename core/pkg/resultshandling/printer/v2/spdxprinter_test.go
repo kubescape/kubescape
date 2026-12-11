@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-
 func TestSetWriter_SPDX_AppendsExtension(t *testing.T) {
 	sp := NewSPDXPrinter()
 	tmpDir := t.TempDir()
@@ -204,4 +203,30 @@ func TestSPDX_NilReceiverSafety(t *testing.T) {
 		sp.Score(0)
 		sp.PrintNextSteps()
 	})
+}
+
+func TestActionPrint_SPDX_PreservesExistingOutputOnError(t *testing.T) {
+	const existing = `{"spdxVersion":"SPDX-2.3","sentinel":true}`
+	for _, tc := range []struct {
+		name string
+		data []cautils.ImageScanData
+	}{
+		{name: "no scanned images", data: nil},
+		{name: "all nil SBOMs", data: []cautils.ImageScanData{{SBOM: nil}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outPath := t.TempDir() + "/existing.spdx.json"
+			require.NoError(t, os.WriteFile(outPath, []byte(existing), 0o600))
+
+			sp := NewSPDXPrinter()
+			require.NoError(t, sp.SetWriter(context.Background(), outPath))
+			err := sp.ActionPrint(context.Background(), nil, tc.data)
+			require.Error(t, err)
+			require.NoError(t, sp.CloseWriter())
+
+			got, err := os.ReadFile(outPath)
+			require.NoError(t, err)
+			assert.Equal(t, existing, string(got), "error path must not truncate existing output file")
+		})
+	}
 }
