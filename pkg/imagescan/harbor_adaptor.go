@@ -59,6 +59,8 @@ type HarborAdaptorConfig struct {
 	// AllowInsecureHTTPCredentials allows transmitting credentials over plain HTTP.
 	// This should only be used in local test environments.
 	AllowInsecureHTTPCredentials bool
+	// HTTPClient replaces the default Harbor API client when set.
+	HTTPClient *http.Client
 }
 
 // HarborAdaptorOption configures optional settings on HarborAdaptor.
@@ -68,6 +70,13 @@ type HarborAdaptorOption func(*HarborAdaptorConfig)
 func WithHarborInsecureHTTPCredentials() HarborAdaptorOption {
 	return func(c *HarborAdaptorConfig) {
 		c.AllowInsecureHTTPCredentials = true
+	}
+}
+
+// WithHarborHTTPClient sets a custom HTTP client for Harbor API interactions.
+func WithHarborHTTPClient(client *http.Client) HarborAdaptorOption {
+	return func(c *HarborAdaptorConfig) {
+		c.HTTPClient = client
 	}
 }
 
@@ -123,9 +132,13 @@ func (a *HarborAdaptor) Login(ctx context.Context, registry string, credentials 
 
 	baseURL := fmt.Sprintf("%s://%s", scheme, cleanHost)
 
+	httpClient := a.config.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
 	wrapper := &harborAPIWrapper{
 		baseURL:         baseURL,
-		httpClient:      &http.Client{Timeout: 15 * time.Second},
+		httpClient:      httpClient,
 		maxResponseSize: maxRegistryAPIResponseBytes,
 	}
 

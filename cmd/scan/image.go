@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/distribution/reference"
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -223,6 +224,11 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			if err := shared.ValidateImageCredentials(credentials); err != nil {
 				return err
 			}
+			if strings.EqualFold(strings.TrimSpace(registryProvider), "harbor") {
+				if err := validateHarborCredentialTransport(registryURL, credentials); err != nil {
+					return err
+				}
+			}
 
 			// The invocation is valid from this point on. Runtime and result-gate
 			// failures should not print command usage.
@@ -335,16 +341,7 @@ func validateImageCmdInputs(args []string, registryProvider, registryOrg, regist
 
 // validateHarborRegistryURL rejects addresses whose image references the scanner would resolve elsewhere.
 func validateHarborRegistryURL(raw string) error {
-	host := strings.TrimSpace(raw)
-	lower := strings.ToLower(host)
-	scheme := "https"
-	if strings.HasPrefix(lower, "http://") {
-		scheme = "http"
-		host = host[len("http://"):]
-	} else if strings.HasPrefix(lower, "https://") {
-		host = host[len("https://"):]
-	}
-	host = strings.TrimRight(host, "/")
+	scheme, host := splitHarborRegistryURL(raw)
 	if host == "" {
 		return errors.New("--registry-url must include a host")
 	}
@@ -363,6 +360,46 @@ func validateHarborRegistryURL(raw string) error {
 		if reg.Scheme() != "http" {
 			return fmt.Errorf("image scans of %s use HTTPS, so --registry-url with http:// only works for localhost, loopback and private network addresses; use https://", host)
 		}
+	}
+	return nil
+}
+
+func splitHarborRegistryURL(raw string) (scheme, host string) {
+	host = strings.TrimSpace(raw)
+	lower := strings.ToLower(host)
+	scheme = "https"
+	if strings.HasPrefix(lower, "http://") {
+		scheme = "http"
+		host = host[len("http://"):]
+	} else if strings.HasPrefix(lower, "https://") {
+		host = host[len("https://"):]
+	}
+	return scheme, strings.TrimRight(host, "/")
+}
+
+// validateHarborCredentialTransport rejects credentials for hosts whose image scans may fall back to plain http.
+func validateHarborCredentialTransport(registryURL string, credentials shared.ImageCredentials) error {
+	_, host := splitHarborRegistryURL(registryURL)
+	reg, err := name.NewRegistry(host)
+	if err != nil {
+		return fmt.Errorf("invalid --registry-url %q: %w", registryURL, err)
+	}
+	if reg.Scheme() != "http" {
+		return nil
+	}
+	if credentials.Token != "" || (credentials.Username != "" && credentials.Password != "") {
+		return fmt.Errorf("registry credentials can't be used with --registry-url %s: scans of localhost, loopback and private IP addresses can fall back to plain http and send them unencrypted; use a DNS name for this Harbor", host)
+	}
+	auth, err := authn.DefaultKeychain.Resolve(reg)
+	if err != nil {
+		return fmt.Errorf("reading docker credentials for %s: %w", host, err)
+	}
+	cfg, err := auth.Authorization()
+	if err != nil {
+		return fmt.Errorf("reading docker credentials for %s: %w", host, err)
+	}
+	if cfg != nil && *cfg != (authn.AuthConfig{}) {
+		return fmt.Errorf("--registry-url %s has saved credentials in your docker config, and scans of localhost, loopback and private IP addresses can fall back to plain http and send them unencrypted; use a DNS name for this Harbor", host)
 	}
 	return nil
 }
