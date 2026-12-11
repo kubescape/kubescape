@@ -11,7 +11,8 @@ import (
 )
 
 // This file makes the NetworkPolicy model aware that policy sources it does
-// not evaluate (CNI-specific policy APIs) may influence reachability. It only
+// not evaluate (CNI-specific policy APIs and the Kubernetes SIG-Network
+// cluster-scoped admin policy APIs) may influence reachability. It only
 // detects those policies and widens verdicts to Unknown when one could apply;
 // it never interprets their selectors, rules, ordering or actions.
 
@@ -23,6 +24,10 @@ const (
 	ProviderCilium Provider = "cilium"
 	// ProviderCalico covers projectcalico.org and crd.projectcalico.org policies.
 	ProviderCalico Provider = "calico"
+	// ProviderNetworkPolicyAPI covers the policy.networking.k8s.io kinds defined
+	// by Kubernetes SIG-Network (sigs.k8s.io/network-policy-api). They are not
+	// tied to one CNI: any implementation that supports them may enforce them.
+	ProviderNetworkPolicyAPI Provider = "network-policy-api"
 )
 
 // PolicySource identifies one policy API kind by provider, API group and kind.
@@ -43,6 +48,11 @@ func (s PolicySource) String() string { return s.Group + "/" + s.Kind }
 // knownSources lists the unsupported policy kinds that are detected. Calico is
 // listed under both its public API group (projectcalico.org/v3, served by the
 // Calico API server) and the group of the CRDs backing it (crd.projectcalico.org/v1).
+//
+// The policy.networking.k8s.io kinds are all cluster-scoped and take
+// precedence over, or act as a default beneath, Kubernetes NetworkPolicy:
+// AdminNetworkPolicy and BaselineAdminNetworkPolicy (v1alpha1) and their
+// successor ClusterNetworkPolicy (v1alpha2), which carries both tiers.
 var knownSources = []PolicySource{
 	{Provider: ProviderCilium, Group: "cilium.io", Kind: "CiliumNetworkPolicy"},
 	{Provider: ProviderCilium, Group: "cilium.io", Kind: "CiliumClusterwideNetworkPolicy", ClusterScoped: true},
@@ -50,6 +60,9 @@ var knownSources = []PolicySource{
 	{Provider: ProviderCalico, Group: "projectcalico.org", Kind: "GlobalNetworkPolicy", ClusterScoped: true},
 	{Provider: ProviderCalico, Group: "crd.projectcalico.org", Kind: "NetworkPolicy"},
 	{Provider: ProviderCalico, Group: "crd.projectcalico.org", Kind: "GlobalNetworkPolicy", ClusterScoped: true},
+	{Provider: ProviderNetworkPolicyAPI, Group: "policy.networking.k8s.io", Kind: "AdminNetworkPolicy", ClusterScoped: true},
+	{Provider: ProviderNetworkPolicyAPI, Group: "policy.networking.k8s.io", Kind: "BaselineAdminNetworkPolicy", ClusterScoped: true},
+	{Provider: ProviderNetworkPolicyAPI, Group: "policy.networking.k8s.io", Kind: "ClusterNetworkPolicy", ClusterScoped: true},
 }
 
 // SourceState is what a collector observed when it tried to list a policy source.
@@ -420,7 +433,7 @@ func UnsupportedPoliciesFromResources(resources map[string]workloadinterface.IMe
 		}
 		source, ok := lookupSource(gv.Group, resource.GetKind())
 		if !ok {
-			if gv.Group == "" && isUniqueUnsupportedKind(resource.GetKind()) {
+			if gv.Group == "" && (isUniqueUnsupportedKind(resource.GetKind()) || isUniqueAdminPolicyKind(resource.GetKind())) {
 				errs = append(errs, fmt.Errorf("resource %s: %s has no usable apiVersion %q; it was not recorded as an unsupported policy", resource.GetID(), resource.GetKind(), apiVersion))
 			}
 			continue
@@ -449,4 +462,11 @@ func lookupSource(group, kind string) (PolicySource, bool) {
 // other APIs).
 func isUniqueUnsupportedKind(kind string) bool {
 	return strings.HasPrefix(kind, "Cilium") && slices.ContainsFunc(knownSources, func(s PolicySource) bool { return s.Kind == kind })
+}
+
+// isUniqueAdminPolicyKind reports whether kind names a policy.networking.k8s.io
+// policy without needing its group. ClusterNetworkPolicy is excluded: Antrea
+// defines a kind of the same name in crd.antrea.io.
+func isUniqueAdminPolicyKind(kind string) bool {
+	return kind == "AdminNetworkPolicy" || kind == "BaselineAdminNetworkPolicy"
 }
