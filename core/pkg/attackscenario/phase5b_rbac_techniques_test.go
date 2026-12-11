@@ -18,11 +18,7 @@ func (phase5BScopeProvider) Evaluate(name string, args map[string]any) FactResul
 	namespace, _ := args["namespace"].(string)
 	switch name {
 	case "rbac.directEscalationAllows":
-		value := False
-		if namespace == "tenant-b" {
-			value = True
-		}
-		return FactResult{Value: value, Status: StatusEvaluated, Reason: "fixture_scoped_escalation"}
+		return FactResult{Value: True, Status: StatusEvaluated, Reason: "fixture_scoped_escalation"}
 	case "rbac.directlyAllows":
 		value := False
 		if namespace == "tenant-a" {
@@ -123,11 +119,17 @@ func TestPhase5BScenariosCorrelateEscalationAndExclusionNamespace(t *testing.T) 
 			for _, result := range report.Results {
 				scope, _ := result.Bindings["scope"].(map[string]any)
 				namespace, _ := scope["namespace"].(string)
-				if result.Verdict == True.String() && namespace != "tenant-b" {
-					t.Fatalf("TRUE used mismatched namespace: %#v", result)
-				}
-				if result.Reason == "excluded" && namespace != "tenant-a" {
-					t.Fatalf("direct permission excluded a different namespace: %#v", result)
+				switch namespace {
+				case "tenant-a":
+					if result.Verdict != False.String() || result.Reason != "excluded" {
+						t.Fatalf("tenant-a result = %#v, want excluded FALSE", result)
+					}
+				case "tenant-b":
+					if result.Verdict != True.String() || result.Reason != "requirements_satisfied" {
+						t.Fatalf("tenant-b result = %#v, want requirements_satisfied TRUE", result)
+					}
+				default:
+					t.Fatalf("unexpected namespace result: %#v", result)
 				}
 			}
 		})

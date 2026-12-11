@@ -47,6 +47,15 @@ type escalationCandidate struct {
 	ownerProvenance []EscalationEdge
 }
 
+type bindingNamespaceRestriction struct {
+	enabled   bool
+	namespace string
+}
+
+func (scope bindingNamespaceRestriction) allows(namespace string) bool {
+	return !scope.enabled || (scope.namespace != "" && scope.namespace == namespace)
+}
+
 // DirectEscalationEdgesForPrimitive evaluates only the requested primitive.
 // Callers that need one technique must not materialize every other technique's
 // expansion merely to discard it afterwards.
@@ -55,6 +64,10 @@ func (idx *Index) DirectEscalationEdgesForPrimitive(subject Subject, rules []Sco
 }
 
 func (idx *Index) directEscalationEdgesForPrimitive(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, additionalNamespaces []string) []EscalationEdge {
+	return idx.directEscalationEdgesForPrimitiveInScope(subject, rules, primitive, additionalNamespaces, bindingNamespaceRestriction{})
+}
+
+func (idx *Index) directEscalationEdgesForPrimitiveInScope(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, additionalNamespaces []string, scope bindingNamespaceRestriction) []EscalationEdge {
 	var candidates []escalationCandidate
 	appendEdges := func(edges []EscalationEdge) {
 		for _, edge := range edges {
@@ -69,9 +82,9 @@ func (idx *Index) directEscalationEdgesForPrimitive(subject Subject, rules []Sco
 		for _, edge := range idx.escalateVerbEdges(rules) {
 			rewrites = append(rewrites, roleRewrite{subject: subject, edge: edge})
 		}
-		candidates = idx.rewriteEdges(subject, rules, rewrites, additionalNamespaces)
+		candidates = idx.rewriteEdgesInScope(subject, rules, rewrites, additionalNamespaces, scope)
 	case PrimitiveBindVerb:
-		appendEdges(idx.bindVerbEdges(subject, rules, additionalNamespaces))
+		appendEdges(idx.bindVerbEdgesInScope(subject, rules, additionalNamespaces, scope))
 	case PrimitiveAssignServiceAccount:
 		appendEdges(idx.assignServiceAccountEdges(rules))
 	case PrimitiveMintServiceAccountToken:
@@ -103,17 +116,31 @@ func (idx *Index) DirectEscalationEdgesForPrimitiveBounded(subject Subject, rule
 // query evaluate a new RoleBinding in a collected Namespace even when no
 // Role, RoleBinding, or ServiceAccount currently mentions that namespace.
 func (idx *Index) DirectEscalationEdgesForPrimitiveInNamespacesBounded(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, additionalNamespaces []string, maxEdges int) ([]EscalationEdge, bool) {
-	if maxEdges < 0 || !idx.primitiveExpansionWithinBudget(subject, rules, primitive, additionalNamespaces, maxEdges) {
+	return idx.directEscalationEdgesForPrimitiveInScopeBounded(subject, rules, primitive, additionalNamespaces, bindingNamespaceRestriction{}, maxEdges)
+}
+
+// DirectEscalationEdgesForPrimitiveInScopeBounded applies a requested RBAC
+// scope before RoleBinding expansion is budgeted. namespace restricts
+// namespaced binding paths to one namespace; clusterOnly preserves only
+// ClusterRoleBinding paths. Empty namespace with clusterOnly false retains the
+// broad behavior of DirectEscalationEdgesForPrimitiveInNamespacesBounded.
+func (idx *Index) DirectEscalationEdgesForPrimitiveInScopeBounded(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, additionalNamespaces []string, namespace string, clusterOnly bool, maxEdges int) ([]EscalationEdge, bool) {
+	scope := bindingNamespaceRestriction{enabled: namespace != "" || clusterOnly, namespace: namespace}
+	return idx.directEscalationEdgesForPrimitiveInScopeBounded(subject, rules, primitive, additionalNamespaces, scope, maxEdges)
+}
+
+func (idx *Index) directEscalationEdgesForPrimitiveInScopeBounded(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, additionalNamespaces []string, scope bindingNamespaceRestriction, maxEdges int) ([]EscalationEdge, bool) {
+	if maxEdges < 0 || !idx.primitiveExpansionWithinBudget(subject, rules, primitive, additionalNamespaces, scope, maxEdges) {
 		return nil, true
 	}
-	edges := idx.directEscalationEdgesForPrimitive(subject, rules, primitive, additionalNamespaces)
+	edges := idx.directEscalationEdgesForPrimitiveInScope(subject, rules, primitive, additionalNamespaces, scope)
 	if len(edges) > maxEdges {
 		return edges[:maxEdges], true
 	}
 	return edges, false
 }
 
-func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, additionalNamespaces []string, maxEdges int) bool {
+func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, additionalNamespaces []string, scope bindingNamespaceRestriction, maxEdges int) bool {
 	remaining := maxEdges
 	consume := func(count int) bool {
 		if count < 0 || count > remaining {
@@ -194,6 +221,9 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 			}
 		}
 		for _, binding := range idx.roleBindingsByRole[target] {
+			if !scope.allows(binding.Namespace) {
+				continue
+			}
 			if !checkBinding(binding.Subjects, binding.Namespace, "rolebindings", binding.Name) {
 				return false
 			}
@@ -285,7 +315,7 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 		if !hasBindRule {
 			return true
 		}
-		namespaces, namespaceTruncated := idx.bindingNamespacesBounded(subject, rules, additionalNamespaces, remaining)
+		namespaces, namespaceTruncated := idx.bindingNamespacesInScopeBounded(subject, rules, additionalNamespaces, scope, remaining)
 		if namespaceTruncated {
 			return false
 		}
@@ -339,6 +369,9 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "roles", "bind") {
 				names, restricted := namedResources(scoped.Rule)
 				processTarget := func(target *rbacv1.Role) bool {
+					if !scope.allows(target.Namespace) {
+						return true
+					}
 					roleTarget := RoleTarget{Kind: "Role", Namespace: target.Namespace, Name: target.Name}
 					if !consumeRoleBindingPath(target.Namespace, roleTarget) {
 						return false
@@ -453,7 +486,7 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 		if !hasRewritePair {
 			return true
 		}
-		boundedNamespaces, namespaceTruncated := idx.bindingNamespacesBounded(subject, rules, additionalNamespaces, remaining)
+		boundedNamespaces, namespaceTruncated := idx.bindingNamespacesInScopeBounded(subject, rules, additionalNamespaces, scope, remaining)
 		if namespaceTruncated {
 			return false
 		}
@@ -472,6 +505,9 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 			var targets []RoleTarget
 			if resource == "roles" {
 				for _, role := range idx.roles {
+					if !scope.allows(role.Namespace) {
+						continue
+					}
 					target := RoleTarget{Kind: "Role", Namespace: role.Namespace, Name: role.Name}
 					if rewriteTargetCovered(target, escalateByScope, mutateByScope) {
 						targets = append(targets, target)
@@ -903,8 +939,12 @@ func (idx *Index) escalateVerbEdges(rules []ScopedRule) []EscalationEdge {
 // bind grant, on the other hand, reaches no further than RoleBindings in
 // that namespace.
 func (idx *Index) bindVerbEdges(subject Subject, rules []ScopedRule, additionalNamespaces []string) []EscalationEdge {
+	return idx.bindVerbEdgesInScope(subject, rules, additionalNamespaces, bindingNamespaceRestriction{})
+}
+
+func (idx *Index) bindVerbEdgesInScope(subject Subject, rules []ScopedRule, additionalNamespaces []string, scope bindingNamespaceRestriction) []EscalationEdge {
 	var edges []EscalationEdge
-	namespaces := idx.bindingNamespaces(subject, rules, additionalNamespaces)
+	namespaces := idx.bindingNamespacesInScope(subject, rules, additionalNamespaces, scope)
 
 	for _, sr := range rules {
 		if !ruleGrants(sr.Rule, "rbac.authorization.k8s.io", "clusterroles", "bind") {
@@ -964,6 +1004,9 @@ func (idx *Index) bindVerbEdges(subject Subject, rules []ScopedRule, additionalN
 			candidates = idx.matchingRoles(sr.Namespace, names, restricted)
 		}
 		for _, r := range candidates {
+			if !scope.allows(r.Namespace) {
+				continue
+			}
 			via := idx.roleBindingPath(rules, r.Namespace, RoleTarget{Kind: "Role", Namespace: r.Namespace, Name: r.Name})
 			if via == "" {
 				continue
@@ -1332,11 +1375,52 @@ func (idx *Index) knownNamespaces() []string {
 // RoleBinding into: collected index namespaces plus subject's own namespace
 // and any explicit rule scope, in sorted order.
 func (idx *Index) bindingNamespaces(subject Subject, rules []ScopedRule, additionalNamespaces []string) []string {
-	namespaces, _ := idx.bindingNamespacesBounded(subject, rules, additionalNamespaces, -1)
+	return idx.bindingNamespacesInScope(subject, rules, additionalNamespaces, bindingNamespaceRestriction{})
+}
+
+func (idx *Index) bindingNamespacesInScope(subject Subject, rules []ScopedRule, additionalNamespaces []string, scope bindingNamespaceRestriction) []string {
+	namespaces, _ := idx.bindingNamespacesInScopeBounded(subject, rules, additionalNamespaces, scope, -1)
 	return namespaces
 }
 
 func (idx *Index) bindingNamespacesBounded(subject Subject, rules []ScopedRule, additionalNamespaces []string, maxNamespaces int) ([]string, bool) {
+	return idx.bindingNamespacesInScopeBounded(subject, rules, additionalNamespaces, bindingNamespaceRestriction{}, maxNamespaces)
+}
+
+func (idx *Index) bindingNamespacesInScopeBounded(subject Subject, rules []ScopedRule, additionalNamespaces []string, scope bindingNamespaceRestriction, maxNamespaces int) ([]string, bool) {
+	if scope.enabled {
+		if scope.namespace == "" {
+			return nil, false
+		}
+		known := false
+		if _, found := slices.BinarySearch(idx.knownNamespaceNames, scope.namespace); found {
+			known = true
+		}
+		if subject.Namespace == scope.namespace {
+			known = true
+		}
+		for _, sr := range rules {
+			if sr.Namespace == scope.namespace {
+				known = true
+				break
+			}
+		}
+		if !known {
+			for _, namespace := range additionalNamespaces {
+				if namespace == scope.namespace {
+					known = true
+					break
+				}
+			}
+		}
+		if !known {
+			return nil, false
+		}
+		if maxNamespaces >= 0 && maxNamespaces < 1 {
+			return nil, true
+		}
+		return []string{scope.namespace}, false
+	}
 	if maxNamespaces >= 0 && len(idx.knownNamespaceNames) > maxNamespaces {
 		return nil, true
 	}

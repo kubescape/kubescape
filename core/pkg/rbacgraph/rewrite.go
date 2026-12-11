@@ -20,8 +20,12 @@ type roleRewrite struct {
 // rewriteEdges separates authority to edit a role from authority obtained
 // through a binding. Rewriting an unbound role is a risk finding, not a grant.
 func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string) []escalationCandidate {
+	return idx.rewriteEdgesInScope(subject, rules, rewrites, additionalNamespaces, bindingNamespaceRestriction{})
+}
+
+func (idx *Index) rewriteEdgesInScope(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string, scope bindingNamespaceRestriction) []escalationCandidate {
 	var candidates []escalationCandidate
-	namespaces := idx.bindingNamespaces(subject, rules, additionalNamespaces)
+	namespaces := idx.bindingNamespacesInScope(subject, rules, additionalNamespaces, scope)
 	createAccess := newRewriteBindingCreateAccess(rules)
 	for _, rewrite := range rewrites {
 		e := rewrite.edge
@@ -31,14 +35,14 @@ func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []r
 		}
 		acquired := false
 		add := func(target RoleTarget) {
-			for _, scope := range idx.rewriteBindingScopesInNamespaces(subject, rules, target, namespaces, createAccess) {
+			for _, bindingScope := range idx.rewriteBindingScopesInNamespaces(subject, rules, target, namespaces, createAccess, scope) {
 				acquired = true
 				candidates = append(candidates, escalationCandidate{
 					edge: EscalationEdge{
 						Primitive: PrimitiveEscalateVerb,
-						Detail:    fmt.Sprintf("%s can rewrite %s %s/%s; %s can acquire its rules through %s", rewrite.subject, target.Kind, target.Namespace, target.Name, subject, scope.via),
+						Detail:    fmt.Sprintf("%s can rewrite %s %s/%s; %s can acquire its rules through %s", rewrite.subject, target.Kind, target.Namespace, target.Name, subject, bindingScope.via),
 						Unbounded: true,
-						Scope:     scope.namespace,
+						Scope:     bindingScope.namespace,
 						Target:    &target,
 					},
 					ownerProvenance: ownerProv,
@@ -61,6 +65,9 @@ func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []r
 				}
 			case "Role":
 				if e.Target.Namespace != "" && e.Target.Name != "" {
+					if !scope.allows(e.Target.Namespace) {
+						break
+					}
 					if role, ok := idx.roles[roleKey(e.Target.Namespace, e.Target.Name)]; ok {
 						add(RoleTarget{Kind: "Role", Namespace: role.Namespace, Name: role.Name})
 					}
@@ -68,6 +75,9 @@ func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []r
 				}
 				for _, key := range slices.Sorted(maps.Keys(idx.roles)) {
 					role := idx.roles[key]
+					if !scope.allows(role.Namespace) {
+						continue
+					}
 					if e.Target.Covers("Role", role.Namespace, role.Name) {
 						add(RoleTarget{Kind: "Role", Namespace: role.Namespace, Name: role.Name})
 					}
@@ -118,7 +128,7 @@ func (a rewriteBindingCreateAccess) canCreateRoleBinding(namespace string) bool 
 	return a.roleBindingsAll || a.roleBindingScopes[namespace]
 }
 
-func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []ScopedRule, target RoleTarget, namespaces []string, createAccess rewriteBindingCreateAccess) []bindingScope {
+func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []ScopedRule, target RoleTarget, namespaces []string, createAccess rewriteBindingCreateAccess, scope bindingNamespaceRestriction) []bindingScope {
 	scopes := map[string]string{}
 	record := func(namespace, via string) {
 		if previous, ok := scopes[namespace]; !ok || via < previous {
@@ -142,7 +152,7 @@ func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []Scop
 	}
 	for _, binding := range idx.roleBindingsByRole[target] {
 		if binding.RoleRef.Kind != target.Kind || binding.RoleRef.Name != target.Name ||
-			(target.Kind == "Role" && binding.Namespace != target.Namespace) {
+			(target.Kind == "Role" && binding.Namespace != target.Namespace) || !scope.allows(binding.Namespace) {
 			continue
 		}
 		if bindingNamesSubject(binding.Subjects, binding.Namespace, subject) {

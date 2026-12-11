@@ -210,7 +210,16 @@ func (idx *Index) DirectRules(subject Subject) []ScopedRule {
 // A ClusterRole granted through RoleBindings in different namespaces remains
 // distinct because the effective namespace is part of the grant identity.
 func (idx *Index) DirectRulesBounded(subject Subject, maxRules int) ([]ScopedRule, bool) {
-	return idx.directRules(subject, maxRules, true)
+	return idx.directRulesInScope(subject, maxRules, true, directRuleScope{})
+}
+
+// DirectRulesForScopeBounded is DirectRulesBounded with an effective-scope
+// filter applied before a matching RoleBinding's rule payload is expanded.
+// ClusterRoleBindings remain eligible for namespaced queries; clusterOnly
+// excludes every RoleBinding. Binding index visits still consume the budget,
+// including visits skipped by the scope filter.
+func (idx *Index) DirectRulesForScopeBounded(subject Subject, namespace string, clusterOnly bool, maxRules int) ([]ScopedRule, bool) {
+	return idx.directRulesInScope(subject, maxRules, true, directRuleScope{namespace: namespace, clusterOnly: clusterOnly})
 }
 
 // BoundedDirectRules is one subject's result from DirectRulesBatchBounded.
@@ -224,6 +233,7 @@ type BoundedDirectRules struct {
 type directRulesBatchState struct {
 	subject Subject
 	keys    []Subject
+	scope   directRuleScope
 
 	keyIndex            int
 	clusterBindingIndex int
@@ -282,6 +292,9 @@ func (state *directRulesBatchState) visitOneBinding(idx *Index, remaining *int) 
 			binding := roleBindings[state.roleBindingIndex]
 			state.roleBindingIndex++
 			(*remaining)--
+			if !state.scope.allowsRoleBinding(binding.Namespace) {
+				return
+			}
 			switch binding.RoleRef.Kind {
 			case "Role":
 				if role, ok := idx.roles[roleKey(binding.Namespace, binding.RoleRef.Name)]; ok {
@@ -340,6 +353,18 @@ func (state *directRulesBatchState) visitOneRule(remaining *int) {
 // the result depend on subject ordering while later identities still fit.
 // Binding index entries and rule fields both consume the same budget.
 func (idx *Index) DirectRulesBatchBounded(subjects []Subject, maxWork int) map[Subject]BoundedDirectRules {
+	return idx.directRulesBatchInScopesBounded(subjects, nil, maxWork)
+}
+
+// DirectRulesBatchForNamespacesBounded applies one concrete namespace per
+// subject before expanding RoleBinding rule payloads. ClusterRoleBindings stay
+// eligible, and the shared visit/work budget has the same meaning as in
+// DirectRulesBatchBounded.
+func (idx *Index) DirectRulesBatchForNamespacesBounded(subjects []Subject, namespaces map[Subject]string, maxWork int) map[Subject]BoundedDirectRules {
+	return idx.directRulesBatchInScopesBounded(subjects, namespaces, maxWork)
+}
+
+func (idx *Index) directRulesBatchInScopesBounded(subjects []Subject, namespaces map[Subject]string, maxWork int) map[Subject]BoundedDirectRules {
 	results := make(map[Subject]BoundedDirectRules, len(subjects))
 	if maxWork <= 0 {
 		for _, subject := range subjects {
@@ -355,9 +380,14 @@ func (idx *Index) DirectRulesBatchBounded(subjects []Subject, maxWork int) map[S
 			continue
 		}
 		seenSubjects[subject] = struct{}{}
+		scope := directRuleScope{}
+		if namespace, scoped := namespaces[subject]; scoped {
+			scope.namespace = namespace
+		}
 		states = append(states, &directRulesBatchState{
 			subject: subject,
 			keys:    directBindingSubjectKeys(subject),
+			scope:   scope,
 			seen:    make(map[directGrantKey]struct{}),
 		})
 	}
@@ -420,7 +450,23 @@ type directGrantKey struct {
 	namespace string
 }
 
+type directRuleScope struct {
+	namespace   string
+	clusterOnly bool
+}
+
+func (scope directRuleScope) allowsRoleBinding(namespace string) bool {
+	if scope.clusterOnly {
+		return false
+	}
+	return scope.namespace == "" || scope.namespace == namespace
+}
+
 func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants bool) ([]ScopedRule, bool) {
+	return idx.directRulesInScope(subject, maxRules, deduplicateGrants, directRuleScope{})
+}
+
+func (idx *Index) directRulesInScope(subject Subject, maxRules int, deduplicateGrants bool, scope directRuleScope) ([]ScopedRule, bool) {
 	var out []ScopedRule
 	var seen map[directGrantKey]struct{}
 	var seenRoleBindings map[*rbacv1.RoleBinding]struct{}
@@ -488,6 +534,9 @@ func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants b
 		for _, rb := range idx.roleBindingsBySubject[subjectKey] {
 			if !visitBindingEntry() {
 				return nil, true
+			}
+			if !scope.allowsRoleBinding(rb.Namespace) {
+				continue
 			}
 			if !deduplicateGrants {
 				if _, duplicate := seenRoleBindings[rb]; duplicate {

@@ -138,10 +138,12 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 	ruleBudgetReached := false
 	truncatedSubject := ""
 	subjects := make([]rbacgraph.Subject, len(subjectCandidates))
+	subjectNamespaces := make(map[rbacgraph.Subject]string, len(subjectCandidates))
 	for i := range subjectCandidates {
 		subjects[i] = subjectCandidates[i].subject
+		subjectNamespaces[subjectCandidates[i].subject] = subjectCandidates[i].query.namespace
 	}
-	batch := r.rbac.DirectRulesBatchBounded(subjects, ruleBudget)
+	batch := r.rbac.DirectRulesBatchForNamespacesBounded(subjects, subjectNamespaces, ruleBudget)
 	for _, candidate := range subjectCandidates {
 		subject := candidate.subject
 		observation := batch[subject]

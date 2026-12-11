@@ -1245,6 +1245,7 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 		return invalidFact("invalid_escalation_permission_query")
 	}
 	var uncertain []any
+	uncertainEvidenceTruncated := false
 	resourceNameRequired := false
 	directRules, truncated := r.rbac.DirectRulesBounded(subject, maxAttackScenarioRBACEscalationNodes)
 	if truncated {
@@ -1265,7 +1266,9 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 			}
 		}
 	}
-	edges, truncated := r.rbac.DirectEscalationEdgesForPrimitiveInNamespacesBounded(subject, directRules, primitive, additionalNamespaces, maxAttackScenarioRBACEscalationNodes)
+	edges, truncated := r.rbac.DirectEscalationEdgesForPrimitiveInScopeBounded(
+		subject, directRules, primitive, additionalNamespaces, query.namespace, query.scope == "cluster", maxAttackScenarioRBACEscalationNodes,
+	)
 	if truncated {
 		return unknownFact("rbac_escalation_edge_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
 	}
@@ -1301,6 +1304,8 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 		if edge.ScopeUnknown || edge.PermissionsUnconfirmed {
 			if len(uncertain) < 16 {
 				uncertain = append(uncertain, evidence)
+			} else {
+				uncertainEvidenceTruncated = true
 			}
 			continue
 		}
@@ -1325,6 +1330,7 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 			if !targetRuleEvidenceRecorded[*edge.ToSubject] {
 				for _, constraint := range targetResult.nameConstraints {
 					if len(uncertain) >= 16 {
+						uncertainEvidenceTruncated = true
 						break
 					}
 					item := map[string]any{
@@ -1356,6 +1362,8 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 						item["resourceNamesTruncated"] = true
 					}
 					uncertain = append(uncertain, item)
+				} else {
+					uncertainEvidenceTruncated = true
 				}
 			}
 		}
@@ -1370,6 +1378,8 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 			if edge.Primitive == rbacgraph.PrimitiveImpersonate && edge.ImpersonatedKind != "" {
 				if len(uncertain) < 16 {
 					uncertain = append(uncertain, evidence)
+				} else {
+					uncertainEvidenceTruncated = true
 				}
 				continue
 			}
@@ -1377,10 +1387,11 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 		}
 	}
 	if len(uncertain) > 0 {
+		details := map[string]any{"providerEvidenceTruncated": uncertainEvidenceTruncated}
 		if resourceNameRequired {
-			return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_resource_name_required", Evidence: uncertain, Details: map[string]any{}}
+			return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_resource_name_required", Evidence: uncertain, Details: details}
 		}
-		return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_escalation_target_incomplete", Evidence: uncertain, Details: map[string]any{}}
+		return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_escalation_target_incomplete", Evidence: uncertain, Details: details}
 	}
 	if targetRuleBudgetReached {
 		return unknownFact("rbac_escalation_target_rule_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
@@ -1447,7 +1458,7 @@ func (r *KubescapeRuntime) evaluateRBAC(args map[string]any) FactResult {
 			"subject": subject.String(), "verb": verb, "apiGroup": group, "resource": resource, "namespace": namespace,
 		}})
 	}
-	directRules, truncated := r.rbac.DirectRulesBounded(subject, maxAttackScenarioRBACEscalationNodes)
+	directRules, truncated := r.rbac.DirectRulesForScopeBounded(subject, namespace, scope == "cluster", maxAttackScenarioRBACEscalationNodes)
 	if truncated {
 		return unknownFact("rbac_direct_rule_budget_reached", map[string]any{"fact": "rbac.directlyAllows"})
 	}
