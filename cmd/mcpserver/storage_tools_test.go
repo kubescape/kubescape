@@ -67,6 +67,7 @@ var storageToolNames = []string{
 	"list_sbom_packages",
 	"list_configuration_security_scan_manifests",
 	"get_configuration_security_scan_manifest",
+	"failing_resources_by_control",
 	"list_container_profiles",
 	"get_container_profile",
 }
@@ -140,7 +141,7 @@ func TestStorageToolsClientError(t *testing.T) {
 	for _, name := range storageToolNames {
 		t.Run(name, func(t *testing.T) {
 			result, err := ks.CallTool(context.Background(), name, map[string]any{
-				"manifest_name": "m", "sbom_name": "s", "profile_name": "p", "cve_id": "CVE-2026-0001",
+				"manifest_name": "m", "sbom_name": "s", "profile_name": "p", "cve_id": "CVE-2026-0001", "control_id": "C-0016",
 			})
 			require.NoError(t, err)
 			require.True(t, result.IsError)

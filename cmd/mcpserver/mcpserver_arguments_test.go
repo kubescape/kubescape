@@ -25,6 +25,7 @@ func TestRegisteredStorageToolsRejectMalformedArguments(t *testing.T) {
 		"list_configuration_security_scan_manifests",
 		"get_configuration_security_scan_manifest",
 		"list_configuration_security_scan_summaries",
+		"failing_resources_by_control",
 	}
 	malformed := []struct {
 		name      string
