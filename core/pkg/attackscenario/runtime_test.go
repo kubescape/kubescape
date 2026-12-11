@@ -125,9 +125,49 @@ func TestResourceObjectBudgetRejectsCycleAndAcceptsSharedValue(t *testing.T) {
 	}
 }
 
+func TestResourceObjectAggregateAcceptsMaximumMinimalInventory(t *testing.T) {
+	minimal := testResource(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ServiceAccount",
+		"metadata":   map[string]any{"name": "minimal"},
+	})
+	resources := make(map[string]workloadinterface.IMetadata, maxAttackScenarioResources)
+	for i := 0; i < maxAttackScenarioResources; i++ {
+		resources[fmt.Sprintf("resource-%05d", i)] = minimal
+	}
+	if !resourceObjectsWithinBudget(resources) {
+		t.Fatal("maximum-count minimal resource inventory unexpectedly exhausted the aggregate budget")
+	}
+}
+
+func TestKubescapeRuntimeRejectsTwoIndividuallyValidObjectsOneOverAggregate(t *testing.T) {
+	half := maxAttackScenarioResourceObjectTotalNodes / 2
+	first := testResource(map[string]any{"payload": make([]any, half-1)})
+	second := testResource(map[string]any{"payload": make([]any, half)})
+	if !resourceObjectWithinBudget(first.GetObject()) || !resourceObjectWithinBudget(second.GetObject()) {
+		t.Fatal("test objects must each fit the per-object budget")
+	}
+	assertWideResourceObjectsRejected(t, map[string]workloadinterface.IMetadata{"first": first, "second": second})
+}
+
+func TestResourceObjectAggregateCountsSharedValueAcrossResources(t *testing.T) {
+	shared := testResource(map[string]any{
+		"payload": make([]any, maxAttackScenarioResourceObjectTotalNodes/2),
+	})
+	resources := map[string]workloadinterface.IMetadata{"first": shared, "second": shared}
+	if resourceObjectsWithinBudget(resources) {
+		t.Fatal("shared resource object was not charged for each resource entry")
+	}
+}
+
 func assertWideResourceObjectRejected(t *testing.T, resource workloadinterface.IMetadata) {
 	t.Helper()
-	runtime := NewKubescapeRuntime(&cautils.OPASessionObj{AllResources: map[string]workloadinterface.IMetadata{"wide": resource}})
+	assertWideResourceObjectsRejected(t, map[string]workloadinterface.IMetadata{"wide": resource})
+}
+
+func assertWideResourceObjectsRejected(t *testing.T, resources map[string]workloadinterface.IMetadata) {
+	t.Helper()
+	runtime := NewKubescapeRuntime(&cautils.OPASessionObj{AllResources: resources})
 	if len(runtime.resources) != 0 {
 		t.Fatalf("runtime retained %d resources after oversized object", len(runtime.resources))
 	}

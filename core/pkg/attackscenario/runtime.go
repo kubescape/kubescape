@@ -38,9 +38,14 @@ const (
 	// prevents an unrelated large-but-bounded inventory from hiding a later
 	// conclusive match while still rejecting million-entry snapshots before any
 	// adapter duplicates or indexes them.
-	maxAttackScenarioResources                 = 1 << 16
-	maxAttackScenarioResourceObjectNodes       = 1 << 18
-	maxAttackScenarioResourceObjectDepth       = 128
+	maxAttackScenarioResources           = 1 << 16
+	maxAttackScenarioResourceObjectNodes = 1 << 18
+	maxAttackScenarioResourceObjectDepth = 128
+	// A minimal Kubernetes identity has apiVersion, kind, metadata, and
+	// metadata.name map entries. This session-wide budget therefore admits the
+	// maximum resource count when every object is minimal, while bounding the
+	// aggregate traversal and adapter input before CollectInputs materializes it.
+	maxAttackScenarioResourceObjectTotalNodes  = maxAttackScenarioResources * 4
 	maxAttackScenarioRBACBindingSubjectEntries = 16384
 )
 
@@ -129,14 +134,9 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 		r.setAllUnavailable("resource_inventory_too_wide")
 		return r
 	}
-	for _, resource := range session.AllResources {
-		if resource == nil {
-			continue
-		}
-		if !resourceObjectWithinBudget(resource.GetObject()) {
-			r.setAllUnavailable("resource_object_inventory_too_wide")
-			return r
-		}
+	if !resourceObjectsWithinBudget(session.AllResources) {
+		r.setAllUnavailable("resource_object_inventory_too_wide")
+		return r
 	}
 	r.resources = session.AllResources
 	r.inputs = attackpath.CollectInputs(r.resources)
@@ -179,11 +179,29 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 // visiting its children. The depth bound also fails closed on synthetic cyclic
 // values, which valid JSON-shaped Kubernetes objects cannot contain.
 func resourceObjectWithinBudget(object map[string]any) bool {
-	remaining := maxAttackScenarioResourceObjectNodes
-	return visitResourceObject(reflect.ValueOf(object), &remaining, 0)
+	aggregateRemaining := maxAttackScenarioResourceObjectTotalNodes
+	return resourceObjectWithinBudgets(object, &aggregateRemaining)
 }
 
-func visitResourceObject(value reflect.Value, remaining *int, depth int) bool {
+func resourceObjectsWithinBudget(resources map[string]workloadinterface.IMetadata) bool {
+	aggregateRemaining := maxAttackScenarioResourceObjectTotalNodes
+	for _, resource := range resources {
+		if resource == nil {
+			continue
+		}
+		if !resourceObjectWithinBudgets(resource.GetObject(), &aggregateRemaining) {
+			return false
+		}
+	}
+	return true
+}
+
+func resourceObjectWithinBudgets(object map[string]any, aggregateRemaining *int) bool {
+	objectRemaining := maxAttackScenarioResourceObjectNodes
+	return visitResourceObject(reflect.ValueOf(object), &objectRemaining, aggregateRemaining, 0)
+}
+
+func visitResourceObject(value reflect.Value, objectRemaining, aggregateRemaining *int, depth int) bool {
 	for value.IsValid() && (value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer) {
 		if value.IsNil() {
 			return true
@@ -206,13 +224,14 @@ func visitResourceObject(value reflect.Value, remaining *int, depth int) bool {
 		if value.IsNil() {
 			return true
 		}
-		if value.Len() > *remaining {
+		if value.Len() > *objectRemaining || value.Len() > *aggregateRemaining {
 			return false
 		}
-		*remaining -= value.Len()
+		*objectRemaining -= value.Len()
+		*aggregateRemaining -= value.Len()
 		iterator := value.MapRange()
 		for iterator.Next() {
-			if !visitResourceObject(iterator.Value(), remaining, depth+1) {
+			if !visitResourceObject(iterator.Value(), objectRemaining, aggregateRemaining, depth+1) {
 				return false
 			}
 		}
@@ -220,12 +239,13 @@ func visitResourceObject(value reflect.Value, remaining *int, depth int) bool {
 		if value.Kind() == reflect.Slice && value.IsNil() {
 			return true
 		}
-		if value.Len() > *remaining {
+		if value.Len() > *objectRemaining || value.Len() > *aggregateRemaining {
 			return false
 		}
-		*remaining -= value.Len()
+		*objectRemaining -= value.Len()
+		*aggregateRemaining -= value.Len()
 		for i := 0; i < value.Len(); i++ {
-			if !visitResourceObject(value.Index(i), remaining, depth+1) {
+			if !visitResourceObject(value.Index(i), objectRemaining, aggregateRemaining, depth+1) {
 				return false
 			}
 		}
