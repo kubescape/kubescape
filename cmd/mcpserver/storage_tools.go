@@ -51,11 +51,32 @@ var storageToolOptions = []tools.Option{
 		"Namespace of the profile, as returned by list_container_profiles (optional; if omitted, the profile is looked up by name in every namespace)"),
 }
 
+// listControlsHint points an MCP client at the tool that explains a failed
+// control. Storage's tools package has no option to extend a description, and
+// storage's in-cluster endpoint does not serve list_controls, so the CLI adds
+// the hint to its own copy of the configuration summaries description.
+const listControlsHint = " Use list_controls for what a control checks."
+
+// withListControlsHint appends listControlsHint to the description of the
+// configuration scan summaries tool, whose failed controls the hint is about.
+// A description that already mentions the tool is left as it is.
+func withListControlsHint(tools []server.ServerTool) []server.ServerTool {
+	for i := range tools {
+		if tools[i].Tool.Name != "list_configuration_security_scan_summaries" {
+			continue
+		}
+		if !strings.Contains(tools[i].Tool.Description, "list_controls") {
+			tools[i].Tool.Description += listControlsHint
+		}
+	}
+	return tools
+}
+
 // storageTools returns storage's read tools, reading through this server's
 // storage client.
 func (ksServer *KubescapeMcpserver) storageTools() []server.ServerTool {
 	ksServer.storageToolsOnce.Do(func() {
-		ksServer.storageToolList = tools.Tools(storageReader{ksServer}, storageToolOptions...)
+		ksServer.storageToolList = withListControlsHint(tools.Tools(storageReader{ksServer}, storageToolOptions...))
 	})
 	return ksServer.storageToolList
 }
