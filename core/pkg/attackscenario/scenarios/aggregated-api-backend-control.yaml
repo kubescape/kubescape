@@ -5,13 +5,18 @@ metadata:
 spec:
   description: An APIService resolves to a collected Service backend and a collected subject can update APIService registrations.
   impact: cluster-control
+  maxBindings: 512
+  bind:
+    actor:
+      from: rbac.subjects
   steps:
     - id: aggregated-api-backend-resolves
       require:
         fact: apiregistration.serviceBackend
     - id: subject-updates-api-services
       require:
-        fact: rbac.anySubjectAllows
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
         verb: update
         resource:
           group: apiregistration.k8s.io
