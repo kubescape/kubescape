@@ -16,6 +16,16 @@ func (panicIDMetadata) GetID() string {
 	panic("GetID called after the outer inventory exceeded its budget")
 }
 
+type countingKindMetadata struct {
+	workloadinterface.IMetadata
+	calls *int
+}
+
+func (m countingKindMetadata) GetKind() string {
+	(*m.calls)++
+	return m.IMetadata.GetKind()
+}
+
 func TestCatalogRBACAndAdmissionProviders(t *testing.T) {
 	actor := testResource(serviceAccountObject("team", "actor"))
 	reader := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
@@ -253,6 +263,68 @@ func TestCrossNamespaceReferenceRequiresCollectedTarget(t *testing.T) {
 	if grantIncomplete.Value != Unknown || grantIncomplete.Reason != "collection_not_listed:referencegrants" {
 		t.Fatalf("incomplete grant inventory = %#v, want UNKNOWN", grantIncomplete)
 	}
+}
+
+func TestCrossNamespaceReferenceLaterDefiniteMatchWinsTargetUncertainty(t *testing.T) {
+	unknownReferences := []struct {
+		name      string
+		reference map[string]any
+	}{
+		{name: "incomplete target inventory", reference: map[string]any{
+			"namespace": "target", "name": "settings", "kind": "ConfigMap",
+		}},
+		{name: "unsupported target kind", reference: map[string]any{
+			"namespace": "target", "name": "external", "kind": "Widget", "group": "example.io",
+		}},
+	}
+	for _, unknownReference := range unknownReferences {
+		for _, order := range []struct {
+			name         string
+			unknownField string
+			secretField  string
+		}{
+			{name: "unknown first", unknownField: "aRef", secretField: "zRef"},
+			{name: "definite match first", unknownField: "zRef", secretField: "aRef"},
+		} {
+			t.Run(unknownReference.name+"/"+order.name, func(t *testing.T) {
+				custom := testResource(map[string]any{
+					"apiVersion": "example.io/v1", "kind": "Example",
+					"metadata": map[string]any{"namespace": "source", "name": "sample"},
+					"spec": map[string]any{
+						order.unknownField: unknownReference.reference,
+						order.secretField: map[string]any{
+							"namespace": "target", "name": "credentials", "kind": "Secret",
+						},
+					},
+				})
+				target := testResource(map[string]any{
+					"apiVersion": "v1", "kind": "Secret",
+					"metadata": map[string]any{"namespace": "target", "name": "credentials"},
+				})
+				session := testSession(custom, target)
+				markListed(session, referenceGrantRequirement, secretRequirement)
+
+				result := newFullRuntime(session).Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
+				if result.Value != True || result.Reason != "cross_namespace_reference_has_no_grant" {
+					t.Fatalf("cross-namespace reference = %#v, want confirmed TRUE to win", result)
+				}
+			})
+		}
+	}
+
+	t.Run("unsupported only preserves unknown", func(t *testing.T) {
+		custom := testResource(map[string]any{
+			"apiVersion": "example.io/v1", "kind": "Example",
+			"metadata": map[string]any{"namespace": "source", "name": "sample"},
+			"spec": map[string]any{"externalRef": map[string]any{
+				"namespace": "target", "name": "external", "kind": "Widget", "group": "example.io",
+			}},
+		})
+		result := newFullRuntime(testSession(custom)).Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
+		if result.Value != Unknown || result.Reason != "reference_target_inventory_unsupported" {
+			t.Fatalf("unsupported-only reference = %#v, want original UNKNOWN", result)
+		}
+	})
 }
 
 func TestCatalogProvidersPreserveMissingCollectionAsUnknown(t *testing.T) {
@@ -524,5 +596,36 @@ func TestCatalogOuterInventoryRejectsBeforeAllocationAndSorting(t *testing.T) {
 	resources, complete = runtime.sortedResourcesBounded(&remaining)
 	if complete || resources != nil || remaining != 1 {
 		t.Fatalf("full inventory = resources:%v complete:%t remaining:%d, want early rejection without budget consumption", resources, complete, remaining)
+	}
+}
+
+func TestCrossNamespaceReferenceBuildsTargetIndexOncePerQuery(t *testing.T) {
+	backendRefs := make([]any, 128)
+	for i := range backendRefs {
+		backendRefs[i] = map[string]any{"namespace": "target", "name": fmt.Sprintf("missing-%03d", i)}
+	}
+	source := testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "Example", "metadata": map[string]any{"namespace": "source", "name": "many-references"},
+		"spec": map[string]any{"backendRefs": backendRefs},
+	})
+	target := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "target", "name": "unrelated"},
+	})
+	malformedTarget := testResource(map[string]any{
+		"apiVersion": "not a group/version", "kind": "Service", "metadata": map[string]any{"namespace": "target", "name": "missing-000"},
+	})
+	session := testSession(source, target, malformedTarget)
+	markListed(session, serviceRequirement)
+	runtime := newFullRuntime(session)
+
+	kindCalls := 0
+	targetID := target.GetID()
+	runtime.resources[targetID] = countingKindMetadata{IMetadata: runtime.resources[targetID], calls: &kindCalls}
+	result := runtime.Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
+	if result.Value != False || result.Reason != "cross_namespace_reference_without_grant_not_found" {
+		t.Fatalf("many absent targets = %#v, want deterministic FALSE", result)
+	}
+	if kindCalls > 8 {
+		t.Fatalf("target kind inspected %d times for %d references, want one query-wide inventory pass", kindCalls, len(backendRefs))
 	}
 }
