@@ -11,6 +11,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/encoding/unicode"
 )
 
 func TestLoadCustomRules_EmptyPath(t *testing.T) {
@@ -781,4 +782,30 @@ spec:
 	assert.Nil(t, fw)
 	assert.Contains(t, err.Error(), "same-name")
 	assert.Contains(t, err.Error(), "defined twice")
+}
+
+// A byte order mark in front of the first line hid the annotation, so a rule
+// declared critical loaded as medium and passed --severity-threshold critical.
+func TestLoadCustomRules_BaseScoreSurvivesByteOrderMark(t *testing.T) {
+	const source = "# @baseScore 9\npackage armo_builtins\n"
+
+	utf16le, err := unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewEncoder().String(source)
+	require.NoError(t, err)
+
+	for name, contents := range map[string]string{
+		"UTF-8 with a mark": "\ufeff" + source,
+		"UTF-16":            utf16le,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := filepath.Join(t.TempDir(), "no-root.rego")
+			require.NoError(t, os.WriteFile(f, []byte(contents), 0o600))
+
+			fw, err := LoadCustomRules(f)
+			require.NoError(t, err)
+
+			require.Len(t, fw.Controls, 1)
+			assert.Equal(t, float32(9), fw.Controls[0].BaseScore)
+			assert.Equal(t, source, fw.Controls[0].Rules[0].Rule)
+		})
+	}
 }
