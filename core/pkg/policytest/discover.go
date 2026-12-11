@@ -80,7 +80,13 @@ func loadRule(dir string) (RuleUnderTest, bool, error) {
 			regoPath := filepath.Join(dir, ruledir.RegoFileName)
 			metaPath := filepath.Join(dir, ruledir.MetadataFileName)
 			regoInfo, regoErr := os.Stat(regoPath)
+			if regoErr != nil && !os.IsNotExist(regoErr) {
+				return RuleUnderTest{}, false, fmt.Errorf("rule %q: %w", dir, regoErr)
+			}
 			metaInfo, metaErr := os.Stat(metaPath)
+			if metaErr != nil && !os.IsNotExist(metaErr) {
+				return RuleUnderTest{}, false, fmt.Errorf("rule %q: %w", dir, metaErr)
+			}
 			switch {
 			case regoErr == nil && os.IsNotExist(metaErr):
 				return RuleUnderTest{}, false, fmt.Errorf("rule %q: missing %s", dir, ruledir.MetadataFileName)
