@@ -377,7 +377,7 @@ func TestAnalyzeServiceExposure_TCPAndUDPRoutesExposeService(t *testing.T) {
 			svc := unstructuredService("prod", "app", "ClusterIP")
 			svc.Object["spec"] = map[string]any{
 				"type": "ClusterIP",
-				"ports": []any{map[string]any{"port": tc.port, "protocol": tc.protocol}},
+				"ports": []any{map[string]any{"port": int64(tc.port), "protocol": tc.protocol}},
 			}
 			ksServer := newServiceExposureTestServer(t, svc)
 			dyn := ksServer.k8sClient.DynamicClient
@@ -387,7 +387,7 @@ func TestAnalyzeServiceExposure_TCPAndUDPRoutesExposeService(t *testing.T) {
 				"metadata": map[string]any{"name": "l4-route", "namespace": "prod"},
 				"spec": map[string]any{
 					"parentRefs": []any{map[string]any{"name": "gw"}},
-					"rules": []any{map[string]any{"backendRefs": []any{map[string]any{"name": "app", "port": tc.port}}}},
+					"rules": []any{map[string]any{"backendRefs": []any{map[string]any{"name": "app", "port": int64(tc.port)}}}},
 				},
 			}}
 			gw := &unstructured.Unstructured{Object: map[string]any{
@@ -395,7 +395,7 @@ func TestAnalyzeServiceExposure_TCPAndUDPRoutesExposeService(t *testing.T) {
 				"kind": "Gateway",
 				"metadata": map[string]any{"name": "gw", "namespace": "prod"},
 				"spec": map[string]any{"listeners": []any{map[string]any{
-					"name": "l4", "protocol": tc.protocol, "port": tc.port,
+					"name": "l4", "protocol": tc.protocol, "port": int64(tc.port),
 				}}},
 			}}
 			_, err := dyn.Resource(tc.gvr).Namespace("prod").Create(context.Background(), route, metav1.CreateOptions{})
