@@ -493,24 +493,46 @@ func (h *FixHandler) resourceBasePath(resourceObj *reporthandling.Resource) stri
 // plain manifest. So the resources are counted per root the file was read
 // through, and the file's count is the largest of those: a root sees each
 // resource of the file once, every member of a List included.
-func (h *FixHandler) countResourcesPerFile(resources map[string]*reporthandling.Resource) map[string]int {
-	type observation struct{ file, root string }
+type fileDocKey struct {
+	file string
+	doc  int
+}
+
+func (h *FixHandler) countResourcesPerFile(resources map[string]*reporthandling.Resource) (map[string]int, map[fileDocKey]int) {
+	type observation struct {
+		file, root string
+		doc        int
+	}
 	perObservation := make(map[observation]int, len(resources))
+	perFileObs := make(map[struct{ file, root string }]int, len(resources))
 	for _, resource := range resources {
-		root, relativePath, ok := h.localManifest(resource)
-		if !ok {
+		if resource == nil {
 			continue
 		}
-		perObservation[observation{filepath.Join(root, relativePath), root}]++
+		relativePath, docIdx, err := h.getFilePathAndIndex(h.getPathFromRawResource(resource.GetObject()))
+		if err != nil {
+			continue
+		}
+		root := filepath.Clean(h.resourceBasePath(resource))
+		file := filepath.Join(root, relativePath)
+		perFileObs[struct{ file, root string }{file, root}]++
+		perObservation[observation{file, root, docIdx}]++
 	}
 
-	perFile := make(map[string]int, len(perObservation))
-	for seen, count := range perObservation {
+	perFile := make(map[string]int, len(perFileObs))
+	for seen, count := range perFileObs {
 		if count > perFile[seen.file] {
 			perFile[seen.file] = count
 		}
 	}
-	return perFile
+	perDoc := make(map[fileDocKey]int, len(perObservation))
+	for seen, count := range perObservation {
+		k := fileDocKey{seen.file, seen.doc}
+		if count > perDoc[k] {
+			perDoc[k] = count
+		}
+	}
+	return perFile, perDoc
 }
 
 // resourceFileKey is the manifest a resource was read from, without the
@@ -945,7 +967,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 	}
 
 	resourcesToFix := make([]ResourceFixInfo, 0)
-	resourcesPerFile := h.countResourcesPerFile(resourceIdToResource)
+	resourcesPerFile, resourcesPerDoc := h.countResourcesPerFile(resourceIdToResource)
 	h.unfixedControls = h.unfixedControls[:0]
 	h.fixedControlsCount = 0
 	h.fixedControls = h.fixedControls[:0]
@@ -1182,7 +1204,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 		}
 	}
 
-	return h.dropWrappedResources(ctx, resourcesToFix, resourcesPerFile)
+	return h.dropWrappedResources(ctx, resourcesToFix, resourcesPerFile, resourcesPerDoc)
 }
 
 // addCoveringFixes adds to rfi the fix paths of controls the selection left out
@@ -1229,8 +1251,14 @@ func (h *FixHandler) addCoveringFixes(rfi *ResourceFixInfo, documentIndex int, c
 // The count comes from every resource the scan recorded, not from the failing
 // ones: a List whose other members passed is still a List.  Genuine
 // multi-document YAML has one document per resource and is untouched.
-func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []ResourceFixInfo, resourcesPerFile map[string]int) []ResourceFixInfo {
-	wrapped := make(map[string]bool, len(resourcesPerFile))
+func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []ResourceFixInfo, resourcesPerFile map[string]int, resourcesPerDoc map[fileDocKey]int) []ResourceFixInfo {
+	type fileDocInfo struct {
+		checked     bool
+		hasWrapped  bool
+		totalDocs   int
+		wrappedDocs map[int]bool
+	}
+	fileInfo := make(map[string]fileDocInfo, len(resourcesPerFile))
 	for i := range resourcesToFix {
 		// Multi-document wrapping is a property of a manifest file. An
 		// in-memory resource has none, and its empty FilePath would otherwise
@@ -1240,21 +1268,33 @@ func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []
 		}
 		filePath := resourcesToFix[i].FilePath
 		resources := resourcesPerFile[resourcesToFix[i].fileKey]
-		if _, checked := wrapped[filePath]; checked || resources < 2 {
+		if fileInfo[filePath].checked || resources < 2 {
 			continue
 		}
-		documents, err := countDocumentsWithRoot(ctx, filePath, h.sourceRoot)
+		documents, wrappedDocs, err := inspectDocumentsWithRoot(ctx, filePath, h.sourceRoot)
 		if err != nil {
 			// Leave it to the apply step, which reports the parse error itself.
 			continue
 		}
-		wrapped[filePath] = documents < resources
+		fileInfo[filePath] = fileDocInfo{
+			checked:     true,
+			hasWrapped:  documents < resources || len(wrappedDocs) > 0,
+			totalDocs:   documents,
+			wrappedDocs: wrappedDocs,
+		}
 	}
 
 	kept := make([]ResourceFixInfo, 0, len(resourcesToFix))
 	for i := range resourcesToFix {
 		rfi := resourcesToFix[i]
-		if !wrapped[rfi.FilePath] {
+		if rfi.inMemory {
+			kept = append(kept, rfi)
+			continue
+		}
+		info := fileInfo[rfi.FilePath]
+		docCount := resourcesPerDoc[fileDocKey{rfi.fileKey, rfi.DocumentIndex}]
+		isWrappedDoc := docCount > 1 || (info.checked && info.hasWrapped && (rfi.DocumentIndex < 0 || rfi.DocumentIndex >= info.totalDocs || info.wrappedDocs[rfi.DocumentIndex]))
+		if !isWrappedDoc {
 			kept = append(kept, rfi)
 			continue
 		}

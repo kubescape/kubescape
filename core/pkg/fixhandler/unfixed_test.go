@@ -1431,6 +1431,63 @@ func TestPrepareResourcesToFix_YamlListIsNotRewritten(t *testing.T) {
 	assert.Contains(t, h.UnfixedControls()[0].Reason, "several resources in one document")
 }
 
+// TestPrepareResourcesToFix_ListWithStandaloneDocument verifies that a kind: List
+// in one document does not cause standalone resources in separate documents of
+// the same file to be skipped (#6509).
+func TestPrepareResourcesToFix_ListWithStandaloneDocument(t *testing.T) {
+	dir := t.TempDir()
+	content := strings.Join([]string{
+		"apiVersion: v1",
+		"kind: List",
+		"items:",
+		"- apiVersion: v1",
+		"  kind: Pod",
+		"  metadata:",
+		"    name: a",
+		"- apiVersion: v1",
+		"  kind: Pod",
+		"  metadata:",
+		"    name: b",
+		"---",
+		"apiVersion: v1",
+		"kind: Pod",
+		"metadata:",
+		"  name: c",
+	}, "\n") + "\n"
+	manifest := writeManifest(t, dir, "mixed.yaml", content)
+	rel, _ := filepath.Rel(dir, manifest)
+
+	podA := buildResource(t, dir, rel, "Pod", "a", 0)
+	podA.Source.FileType = reporthandling.SourceTypeYaml
+	podB := buildResource(t, dir, rel, "Pod", "b", 0)
+	podB.Source.FileType = reporthandling.SourceTypeYaml
+	podC := buildResource(t, dir, rel, "Pod", "c", 1)
+	podC.Source.FileType = reporthandling.SourceTypeYaml
+
+	results := make([]resourcesresults.Result, 0, 3)
+	for _, res := range []*reporthandling.Resource{podA, podB, podC} {
+		results = append(results, resourcesresults.Result{
+			ResourceID:  res.GetID(),
+			RawResource: res,
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				failedControl("C-0057", "Privileged", failedRuleWithFix("spec.privileged", "false")),
+			},
+		})
+	}
+
+	h := newHandlerForResources(dir, results, nil, false)
+	toFix := h.PrepareResourcesToFix(context.Background())
+
+	require.Len(t, toFix, 1)
+	assert.Equal(t, 1, toFix[0].DocumentIndex)
+	assert.Equal(t, podC.GetID(), toFix[0].Resource.GetID())
+	require.Len(t, h.UnfixedControls(), 2)
+	for _, u := range h.UnfixedControls() {
+		assert.Equal(t, 0, u.DocumentIndex)
+		assert.Contains(t, u.Reason, "several resources in one document")
+	}
+}
+
 // TestPrepareResourcesToFix_ListWithOneFixableChild covers a wrapper whose other
 // members produced no fixes. Counting only the fixable resources would see one
 // resource, miss the wrapper and write its fix paths to the List.
