@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -183,5 +184,154 @@ func TestCatalogTraversalRejectsWideContainersBeforeKeyCollection(t *testing.T) 
 				t.Fatal("local-reference traversal accepted a container wider than its remaining node budget")
 			}
 		})
+	}
+}
+
+func TestCatalogAnySubjectAllowsLaterMatchAfterWideRules(t *testing.T) {
+	names := make([]any, maxAttackScenarioCatalogNodes+1)
+	for i := range names {
+		names[i] = fmt.Sprintf("secret-%05d", i)
+	}
+	session := testSession(
+		testResource(serviceAccountObject("team", "a-wide")),
+		testResource(serviceAccountObject("team", "z-reader")),
+		testResource(clusterRoleObject("wide", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, names)})),
+		testResource(clusterRoleBindingObject("wide", "wide", "team", "a-wide")),
+		testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)})),
+		testResource(clusterRoleBindingObject("reader", "reader", "team", "z-reader")),
+	)
+	markListed(session, rbacRequirements...)
+	result := newFullRuntime(session).Evaluate("rbac.anySubjectAllows", map[string]any{"verb": "get", "resource": "secrets"})
+	if result.Value != True || result.Reason != "rbac_subject_rule_allows" {
+		t.Fatalf("later bounded subject = %#v, want TRUE", result)
+	}
+}
+
+func TestCatalogAnySubjectAllowsReportsWideRulesWithoutMatch(t *testing.T) {
+	names := make([]any, maxAttackScenarioCatalogNodes+1)
+	for i := range names {
+		names[i] = fmt.Sprintf("secret-%05d", i)
+	}
+	session := testSession(
+		testResource(serviceAccountObject("team", "wide")),
+		testResource(clusterRoleObject("wide", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, names)})),
+		testResource(clusterRoleBindingObject("wide", "wide", "team", "wide")),
+	)
+	markListed(session, rbacRequirements...)
+	result := newFullRuntime(session).Evaluate("rbac.anySubjectAllows", map[string]any{"verb": "get", "resource": "secrets"})
+	if result.Value != Unknown || result.Reason != "rbac_rule_inventory_too_wide" {
+		t.Fatalf("wide subject rules = %#v, want bounded UNKNOWN", result)
+	}
+}
+
+func TestCatalogGeneratedIdentityLaterMatchWinsWideOwner(t *testing.T) {
+	names := make([]any, maxAttackScenarioCatalogNodes+1)
+	for i := range names {
+		names[i] = fmt.Sprintf("secret-%05d", i)
+	}
+	owned := func(name string) workloadinterface.IMetadata {
+		return testResource(map[string]any{
+			"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{
+				"namespace": "team", "name": name, "ownerReferences": []any{map[string]any{
+					"apiVersion": "example.io/v1", "kind": "Example", "name": "owner", "uid": name, "controller": true,
+				}},
+			},
+		})
+	}
+	session := testSession(
+		owned("a-wide"), owned("z-reader"),
+		testResource(clusterRoleObject("wide", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, names)})),
+		testResource(clusterRoleBindingObject("wide", "wide", "team", "a-wide")),
+		testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)})),
+		testResource(clusterRoleBindingObject("reader", "reader", "team", "z-reader")),
+	)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	result := newFullRuntime(session).Evaluate("controller.generatedIdentity", map[string]any{})
+	if result.Value != True || result.Reason != "controller_owned_identity_reads_secrets" {
+		t.Fatalf("later generated identity = %#v, want TRUE", result)
+	}
+}
+
+func TestCatalogWorkloadLaterReaderWinsWideEarlierIdentity(t *testing.T) {
+	names := make([]any, maxAttackScenarioCatalogNodes+1)
+	for i := range names {
+		names[i] = fmt.Sprintf("secret-%05d", i)
+	}
+	cronJob := func(name, serviceAccount string) workloadinterface.IMetadata {
+		return testResource(map[string]any{
+			"apiVersion": "batch/v1", "kind": "CronJob", "metadata": map[string]any{"namespace": "team", "name": name},
+			"spec": map[string]any{"jobTemplate": map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"serviceAccountName": serviceAccount, "containers": []any{map[string]any{"name": "job", "image": "example.invalid/job"}}, "restartPolicy": "Never",
+			}}}}},
+		})
+	}
+	session := testSession(
+		testResource(serviceAccountObject("team", "a-wide")), testResource(serviceAccountObject("team", "z-reader")),
+		cronJob("a-wide", "a-wide"), cronJob("z-reader", "z-reader"),
+		testResource(clusterRoleObject("wide", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, names)})),
+		testResource(clusterRoleBindingObject("wide", "wide", "team", "a-wide")),
+		testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)})),
+		testResource(clusterRoleBindingObject("reader", "reader", "team", "z-reader")),
+	)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	markListed(session, cronJobRequirement)
+	result := newFullRuntime(session).Evaluate("workload.templateCapability", map[string]any{"mode": "scheduled-secret-reader"})
+	if result.Value != True || result.Reason != "workload_template_capability_present" {
+		t.Fatalf("later workload identity = %#v, want TRUE", result)
+	}
+}
+
+func TestCatalogNoCopyHelpersRejectWideContainersBeforeMaterialization(t *testing.T) {
+	wideSlice := make([]any, maxAttackScenarioCatalogNodes+1)
+	wideMap := make(map[string]any, maxAttackScenarioCatalogNodes+1)
+	for i := 0; i <= maxAttackScenarioCatalogNodes; i++ {
+		wideMap[fmt.Sprintf("label-%05d", i)] = "value"
+	}
+	object := map[string]any{"slice": wideSlice, "labels": wideMap}
+
+	remaining := maxAttackScenarioCatalogNodes
+	if _, found, complete := nestedSliceNoCopyBounded(object, &remaining, "slice"); !found || complete || remaining != maxAttackScenarioCatalogNodes {
+		t.Fatalf("wide slice = found:%t complete:%t remaining:%d, want early rejection", found, complete, remaining)
+	}
+	remaining = maxAttackScenarioCatalogNodes
+	if _, found, complete := nestedStringMapNoCopyBounded(object, &remaining, "labels"); !found || complete || remaining != maxAttackScenarioCatalogNodes {
+		t.Fatalf("wide string map = found:%t complete:%t remaining:%d, want early rejection", found, complete, remaining)
+	}
+}
+
+func TestCatalogWebhookLaterMatchWinsWideEarlierConfiguration(t *testing.T) {
+	wideWebhooks := make([]any, maxAttackScenarioCatalogNodes+1)
+	wide := testResource(map[string]any{
+		"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration",
+		"metadata": map[string]any{"name": "a-wide"}, "webhooks": wideWebhooks,
+	})
+	matching := testResource(map[string]any{
+		"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration",
+		"metadata": map[string]any{"name": "z-match"}, "webhooks": []any{map[string]any{
+			"name": "match.example.test", "rules": []any{map[string]any{
+				"operations": []any{"CREATE"}, "apiGroups": []any{""}, "apiResources": []any{"pods"},
+			}},
+		}},
+	})
+	session := testSession(wide, matching)
+	markListed(session, mutatingWebhookRequirement)
+	result := newFullRuntime(session).Evaluate("admission.mutationConfigured", map[string]any{"mechanism": "webhook"})
+	if result.Value != True || result.Reason != "mutating_webhook_targets_workloads" {
+		t.Fatalf("later webhook = %#v, want TRUE", result)
+	}
+}
+
+func TestCatalogLocalReferenceLaterMatchWinsWideEarlierSpec(t *testing.T) {
+	wideSpec := make(map[string]any, maxAttackScenarioCatalogNodes+1)
+	for i := 0; i <= maxAttackScenarioCatalogNodes; i++ {
+		wideSpec[fmt.Sprintf("field-%05d", i)] = "safe"
+	}
+	session := testSession(
+		testResource(map[string]any{"apiVersion": "example.io/v1", "kind": "Example", "metadata": map[string]any{"namespace": "team", "name": "a-wide"}, "spec": wideSpec}),
+		testResource(map[string]any{"apiVersion": "example.io/v1", "kind": "Example", "metadata": map[string]any{"namespace": "team", "name": "z-risky"}, "spec": map[string]any{"path": "../etc/config"}}),
+	)
+	result := newFullRuntime(session).Evaluate("controller.localResourceReference", map[string]any{})
+	if result.Value != True || result.Reason != "controller_input_contains_local_resource_reference" {
+		t.Fatalf("later local reference = %#v, want TRUE", result)
 	}
 }
