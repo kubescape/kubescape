@@ -162,13 +162,16 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 		var items []any
 		if n.Kind == yaml.SequenceNode && n.Decode(&items) == nil && sequenceHoldsManifest(items) {
 			identities := collectSequenceIdentities(items)
-			if len(identities) == 0 {
-				identities = []manifestIdentity{{}}
-			}
 			for _, id := range identities {
 				workloads = append(workloads, manifestDocument{
 					sourceIndex:    i,
 					identity:       id,
+					unsupportedErr: "unsupported YAML edit: resources inside a YAML list",
+				})
+			}
+			if len(identities) == 0 {
+				nonempty = append(nonempty, manifestDocument{
+					sourceIndex:    i,
 					unsupportedErr: "unsupported YAML edit: resources inside a YAML list",
 				})
 			}
@@ -178,11 +181,7 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 		// Valid non-workload YAML may use complex keys. Keep it in nonempty
 		// without blocking workload documents.
 		if n.Kind == yaml.MappingNode && n.Decode(&obj) == nil {
-			kind, _ := obj["kind"].(string)
-			metadata, _ := obj["metadata"].(map[string]any)
-			name, _ := metadata["name"].(string)
-			generateName, _ := metadata["generateName"].(string)
-			if kind == "List" || (strings.HasSuffix(kind, "List") && name == "" && generateName == "") {
+			if isListWrapperMap(obj) {
 				identities := collectListIdentities(obj)
 				for _, id := range identities {
 					workloads = append(workloads, manifestDocument{
@@ -238,6 +237,20 @@ func sequenceHoldsManifest(items []any) bool {
 	return false
 }
 
+func isListWrapperMap(obj map[string]any) bool {
+	kind, _ := obj["kind"].(string)
+	if kind == "List" {
+		return true
+	}
+	if !strings.HasSuffix(kind, "List") {
+		return false
+	}
+	metadata, _ := obj["metadata"].(map[string]any)
+	name, _ := metadata["name"].(string)
+	generateName, _ := metadata["generateName"].(string)
+	return name == "" && generateName == ""
+}
+
 func collectListIdentities(obj map[string]any) []manifestIdentity {
 	items, _ := obj["items"].([]any)
 	return collectSequenceIdentities(items)
@@ -248,20 +261,26 @@ func collectSequenceIdentities(items []any) []manifestIdentity {
 	for _, item := range items {
 		switch v := item.(type) {
 		case map[string]any:
+			if _, hasAPIVersion := v["apiVersion"]; !hasAPIVersion {
+				continue
+			}
+			if isListWrapperMap(v) {
+				identities = append(identities, collectListIdentities(v)...)
+				continue
+			}
 			if objectsenvelopes.NewObject(v) != nil {
-				if k, _ := v["kind"].(string); k == "List" {
-					identities = append(identities, collectListIdentities(v)...)
-					continue
-				}
 				identities = append(identities, manifestIdentityOf(v))
 			}
 		case map[any]any:
 			m := stringifyKeys(v)
+			if _, hasAPIVersion := m["apiVersion"]; !hasAPIVersion {
+				continue
+			}
+			if isListWrapperMap(m) {
+				identities = append(identities, collectListIdentities(m)...)
+				continue
+			}
 			if objectsenvelopes.NewObject(m) != nil {
-				if k, _ := m["kind"].(string); k == "List" {
-					identities = append(identities, collectListIdentities(m)...)
-					continue
-				}
 				identities = append(identities, manifestIdentityOf(m))
 			}
 		case []any:
