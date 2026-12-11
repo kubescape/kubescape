@@ -168,6 +168,9 @@ func TestCatalogInfrastructureAndControllerProviders(t *testing.T) {
 			"configPath": "../etc/config",
 		},
 	})
+	targetSecret := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"namespace": "other", "name": "credentials"},
+	})
 	ownedReader := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{
 			"namespace": "team", "name": "generated", "ownerReferences": []any{map[string]any{
@@ -177,16 +180,15 @@ func TestCatalogInfrastructureAndControllerProviders(t *testing.T) {
 	})
 	readerRole := testResource(clusterRoleObject("generated-reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
 	readerBinding := testResource(clusterRoleBindingObject("generated-reader", "generated-reader", "team", "generated"))
-	session := testSession(namespace, service, pod, apiService, custom, ownedReader, readerRole, readerBinding)
-	markListed(session, serviceRequirement, namespaceRequirement, ingressRequirement, podRequirement, apiServiceRequirement, referenceGrantRequirement, serviceAccountRequirement)
+	session := testSession(namespace, service, pod, apiService, custom, targetSecret, ownedReader, readerRole, readerBinding)
+	markListed(session, serviceRequirement, namespaceRequirement, ingressRequirement, podRequirement, apiServiceRequirement, referenceGrantRequirement, secretRequirement, serviceAccountRequirement)
 	markListed(session, rbacRequirements...)
 	runtime := newFullRuntime(session)
 	for provider, args := range map[string]map[string]any{
-		"exposure.serviceWithBackend":          {},
-		"apiregistration.serviceBackend":       {},
-		"reference.crossNamespaceWithoutGrant": {},
-		"controller.generatedIdentity":         {},
-		"controller.localResourceReference":    {},
+		"exposure.serviceWithBackend":       {},
+		"apiregistration.serviceBackend":    {},
+		"controller.generatedIdentity":      {},
+		"controller.localResourceReference": {},
 	} {
 		result := runtime.Evaluate(provider, args)
 		if result.Value != True {
@@ -195,13 +197,70 @@ func TestCatalogInfrastructureAndControllerProviders(t *testing.T) {
 	}
 }
 
+func TestCrossNamespaceReferenceTraversalOnlyAcceptsDelegationGrantReferences(t *testing.T) {
+	value := map[string]any{
+		"profile":     map[string]any{"namespace": "other", "name": "not-a-reference"},
+		"parentRefs":  []any{map[string]any{"namespace": "gateway-system", "name": "shared", "kind": "Gateway"}},
+		"secretRef":   map[string]any{"namespace": "secrets", "name": "tls"},
+		"backendRefs": []any{map[string]any{"namespace": "backends", "name": "api"}},
+	}
+	remaining := maxAttackScenarioCatalogNodes
+	references, complete := crossNamespaceReferences(value, "source", &remaining)
+	if !complete {
+		t.Fatal("bounded reference fixture was reported incomplete")
+	}
+	if len(references) != 2 {
+		t.Fatalf("references = %#v, want only secretRef and backendRefs", references)
+	}
+	byNamespace := map[string]crossNamespaceReference{}
+	for _, reference := range references {
+		byNamespace[reference.namespace] = reference
+	}
+	if got := byNamespace["secrets"]; got.kind != "Secret" || got.group != "" {
+		t.Fatalf("secret reference = %#v", got)
+	}
+	if got := byNamespace["backends"]; got.kind != "Service" || got.group != "" {
+		t.Fatalf("backend reference = %#v", got)
+	}
+}
+
+func TestCrossNamespaceReferenceRequiresCollectedTarget(t *testing.T) {
+	custom := testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "Example", "metadata": map[string]any{"namespace": "source", "name": "sample"},
+		"spec": map[string]any{"secretRef": map[string]any{"namespace": "target", "name": "credentials"}},
+	})
+
+	incompleteSession := testSession(custom)
+	markListed(incompleteSession, referenceGrantRequirement)
+	incomplete := newFullRuntime(incompleteSession).Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
+	if incomplete.Value != Unknown || incomplete.Reason != "collection_not_listed:secrets" {
+		t.Fatalf("incomplete target inventory = %#v, want UNKNOWN", incomplete)
+	}
+
+	completeSession := testSession(custom)
+	markListed(completeSession, referenceGrantRequirement, secretRequirement)
+	missing := newFullRuntime(completeSession).Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
+	if missing.Value != False {
+		t.Fatalf("missing referenced target = %#v, want FALSE", missing)
+	}
+
+	target := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"namespace": "target", "name": "credentials"},
+	})
+	grantIncompleteSession := testSession(custom, target)
+	markListed(grantIncompleteSession, secretRequirement)
+	grantIncomplete := newFullRuntime(grantIncompleteSession).Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
+	if grantIncomplete.Value != Unknown || grantIncomplete.Reason != "collection_not_listed:referencegrants" {
+		t.Fatalf("incomplete grant inventory = %#v, want UNKNOWN", grantIncomplete)
+	}
+}
+
 func TestCatalogProvidersPreserveMissingCollectionAsUnknown(t *testing.T) {
 	runtime := newFullRuntime(testSession())
 	for provider, args := range map[string]map[string]any{
-		"admission.mutationConfigured":         {"mechanism": "webhook"},
-		"workload.templateCapability":          {"mode": "multinode"},
-		"apiregistration.serviceBackend":       {},
-		"reference.crossNamespaceWithoutGrant": {},
+		"admission.mutationConfigured":   {"mechanism": "webhook"},
+		"workload.templateCapability":    {"mode": "multinode"},
+		"apiregistration.serviceBackend": {},
 	} {
 		result := runtime.Evaluate(provider, args)
 		if result.Value != Unknown || result.Status != StatusInputMissing {
