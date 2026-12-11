@@ -116,6 +116,16 @@ func fleetChildArgs(base, positional []string, kubeContext, output, result strin
 // scanFleetInProcesses scans every context in its own process, at most KubeContextParallel at once.
 func scanFleetInProcesses(ctx context.Context, scanInfo *cautils.ScanInfo, outputPaths map[string]string) []fleetOutcome {
 	outcomes := make([]fleetOutcome, len(scanInfo.KubeContexts))
+	if len(outcomes) == 0 {
+		return outcomes
+	}
+	if err := ctx.Err(); err != nil {
+		for i, kubeContext := range scanInfo.KubeContexts {
+			outcomes[i] = failedOutcome(kubeContext, interruptedError{err: err}, 0)
+		}
+		return outcomes
+	}
+
 	dir, err := os.MkdirTemp("", "kubescape-fleet-")
 	if err != nil {
 		for i, kubeContext := range scanInfo.KubeContexts {
@@ -126,20 +136,36 @@ func scanFleetInProcesses(ctx context.Context, scanInfo *cautils.ScanInfo, outpu
 	defer os.RemoveAll(dir)
 
 	// Built once, since reading the command's flags is not safe from several goroutines.
+
 	base := fleetChildBaseArgs(fleetInvocation)
-	slots := make(chan struct{}, scanInfo.KubeContextParallel)
-	var wg sync.WaitGroup
-	for i, kubeContext := range scanInfo.KubeContexts {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			logger.L().Info("fleet scan: scanning context in its own process", helpers.String("context", kubeContext), helpers.String("output", outputPaths[kubeContext]))
-			outcomes[i] = runFleetChild(ctx, kubeContext, scanInfo, base, filepath.Join(dir, fmt.Sprint(i)))
-		}()
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	for range min(len(outcomes), scanInfo.KubeContextParallel) {
+		workers.Go(func() {
+			for i := range jobs {
+				kubeContext := scanInfo.KubeContexts[i]
+				logger.L().Info("fleet scan: scanning context in its own process", helpers.String("context", kubeContext), helpers.String("output", outputPaths[kubeContext]))
+				outcomes[i] = runFleetChild(ctx, kubeContext, scanInfo, base, filepath.Join(dir, fmt.Sprint(i)))
+			}
+		})
 	}
-	wg.Wait()
+
+	next := 0
+dispatch:
+	for ; next < len(outcomes) && ctx.Err() == nil; next++ {
+		select {
+		case jobs <- next:
+		case <-ctx.Done():
+			break dispatch
+		}
+	}
+	close(jobs)
+	// Workers own the dispatched indices. The dispatcher fills the remaining
+	// indices so the caller still sees one ordered outcome per context.
+	for i := next; i < len(outcomes); i++ {
+		outcomes[i] = failedOutcome(scanInfo.KubeContexts[i], interruptedError{err: ctx.Err()}, 0)
+	}
+	workers.Wait()
 	return outcomes
 }
 
