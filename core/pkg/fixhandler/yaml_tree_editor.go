@@ -184,13 +184,16 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 			generateName, _ := metadata["generateName"].(string)
 			if kind == "List" || (strings.HasSuffix(kind, "List") && name == "" && generateName == "") {
 				identities := collectListIdentities(obj)
-				if len(identities) == 0 {
-					identities = []manifestIdentity{{}}
-				}
 				for _, id := range identities {
 					workloads = append(workloads, manifestDocument{
 						sourceIndex:    i,
 						identity:       id,
+						unsupportedErr: "unsupported YAML edit: resources inside a List wrapper",
+					})
+				}
+				if len(identities) == 0 {
+					nonempty = append(nonempty, manifestDocument{
+						sourceIndex:    i,
 						unsupportedErr: "unsupported YAML edit: resources inside a List wrapper",
 					})
 				}
@@ -245,20 +248,20 @@ func collectSequenceIdentities(items []any) []manifestIdentity {
 	for _, item := range items {
 		switch v := item.(type) {
 		case map[string]any:
-			if k, _ := v["kind"].(string); k == "List" {
-				identities = append(identities, collectListIdentities(v)...)
-				continue
-			}
 			if objectsenvelopes.NewObject(v) != nil {
+				if k, _ := v["kind"].(string); k == "List" {
+					identities = append(identities, collectListIdentities(v)...)
+					continue
+				}
 				identities = append(identities, manifestIdentityOf(v))
 			}
 		case map[any]any:
 			m := stringifyKeys(v)
-			if k, _ := m["kind"].(string); k == "List" {
-				identities = append(identities, collectListIdentities(m)...)
-				continue
-			}
 			if objectsenvelopes.NewObject(m) != nil {
+				if k, _ := m["kind"].(string); k == "List" {
+					identities = append(identities, collectListIdentities(m)...)
+					continue
+				}
 				identities = append(identities, manifestIdentityOf(m))
 			}
 		case []any:
