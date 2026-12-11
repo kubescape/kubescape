@@ -384,8 +384,9 @@ func (r *KubescapeRuntime) computeReadiness() {
 		Status:   r.readiness["rbac.directlyAllows"].Status,
 		Reason:   r.readiness["rbac.directlyAllows"].Reason,
 	}
-	r.readiness["rbac.anySubjectAllows"] = ProviderReadiness{
-		Provider: "rbac.anySubjectAllows", Status: r.readiness["rbac.directlyAllows"].Status, Reason: r.readiness["rbac.directlyAllows"].Reason,
+	r.readiness["rbac.anySubjectAllows"] = r.require("rbac.anySubjectAllows", rbacRequirements...)
+	if r.inputs.RBACUnavailable {
+		r.readiness["rbac.anySubjectAllows"] = ProviderReadiness{Provider: "rbac.anySubjectAllows", Status: ProviderUnavailable, Reason: "rbac_analysis_unavailable"}
 	}
 	r.readiness["identity.token"] = r.require("identity.token", podRequirement, serviceAccountRequirement)
 	r.readiness["crd.schemaField"] = r.require("crd.schemaField", crdRequirement)

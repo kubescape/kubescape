@@ -56,61 +56,94 @@ func (r *KubescapeRuntime) evaluateAnySubjectAllows(args map[string]any) FactRes
 	if !ok {
 		return invalidFact("invalid_rbac_query")
 	}
-	subjects := map[string]rbacgraph.Subject{}
-	add := func(kind, namespace, name string) {
-		subject, ok := parseSubject(map[string]any{"kind": kind, "namespace": namespace, "name": name})
+	if result := r.requireCatalogScope(); result != nil {
+		return *result
+	}
+	type grant struct {
+		roleRef   rbacv1.RoleRef
+		namespace string
+		subject   rbacgraph.Subject
+	}
+	grants := map[string]grant{}
+	add := func(bindingNamespace string, roleRef rbacv1.RoleRef, raw rbacv1.Subject) {
+		namespace := raw.Namespace
+		if raw.Kind == "ServiceAccount" && namespace == "" {
+			namespace = bindingNamespace
+		}
+		subject, ok := parseSubject(map[string]any{"kind": raw.Kind, "namespace": namespace, "name": raw.Name})
 		if !ok {
 			return
 		}
-		subjects[subject.String()] = subject
-	}
-	subjectInventoryIncomplete := !r.visitCatalogRBACSubjectEntries(func(bindingNamespace string, subject rbacv1.Subject) {
-		namespace := subject.Namespace
-		if subject.Kind == "ServiceAccount" && namespace == "" {
-			namespace = bindingNamespace
+		key := roleRef.Kind + "/" + bindingNamespace + "/" + roleRef.Name
+		if _, exists := grants[key]; !exists {
+			grants[key] = grant{roleRef: roleRef, namespace: bindingNamespace, subject: subject}
 		}
-		add(subject.Kind, namespace, subject.Name)
+	}
+	subjectInventoryIncomplete := !r.visitCatalogRBACSubjectEntries(func(bindingNamespace string, roleRef rbacv1.RoleRef, subject rbacv1.Subject) {
+		add(bindingNamespace, roleRef, subject)
 	})
-	keys := make([]string, 0, len(subjects))
-	for key := range subjects {
+	keys := make([]string, 0, len(grants))
+	for key := range grants {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	roles := make(map[string]*rbacv1.Role, len(r.inputs.Roles))
+	for i := range r.inputs.Roles {
+		role := &r.inputs.Roles[i]
+		roles[role.Namespace+"/"+role.Name] = role
+	}
+	clusterRoles := make(map[string]*rbacv1.ClusterRole, len(r.inputs.ClusterRoles))
+	for i := range r.inputs.ClusterRoles {
+		role := &r.inputs.ClusterRoles[i]
+		clusterRoles[role.Name] = role
+	}
 	var nameLimited bool
 	remaining := maxAttackScenarioCatalogNodes
 	rulesIncomplete := false
 	for i, key := range keys {
-		subject := subjects[key]
-		quota := fairCatalogQuota(remaining, len(keys)-i)
-		rules, used, complete := catalogDirectRulesBounded(r.rbac, subject, quota)
-		if complete {
-			remaining -= used
-		} else {
-			remaining -= quota
-			rulesIncomplete = true
-			continue
+		grant := grants[key]
+		var rules []rbacv1.PolicyRule
+		switch grant.roleRef.Kind {
+		case "Role":
+			if role := roles[grant.namespace+"/"+grant.roleRef.Name]; role != nil {
+				rules = role.Rules
+			}
+		case "ClusterRole":
+			if role := clusterRoles[grant.roleRef.Name]; role != nil {
+				rules = role.Rules
+			}
 		}
-		for _, scoped := range rules {
-			if query.scope == "cluster" && scoped.Namespace != "" {
+		quota := fairCatalogQuota(remaining, len(keys)-i)
+		used := 0
+		for _, rule := range rules {
+			cost := 1 + len(rule.Verbs) + len(rule.APIGroups) + len(rule.Resources) + len(rule.ResourceNames)
+			if cost > quota-used {
+				rulesIncomplete = true
+				used = quota
+				break
+			}
+			used += cost
+			if query.scope == "cluster" && grant.namespace != "" {
 				continue
 			}
-			if query.namespace != "" && scoped.Namespace != "" && scoped.Namespace != query.namespace {
+			if query.namespace != "" && grant.namespace != "" && grant.namespace != query.namespace {
 				continue
 			}
 			baseMatch, nameMatch := policyRuleAllows(
-				scoped.Rule.Verbs, scoped.Rule.APIGroups, scoped.Rule.Resources, scoped.Rule.ResourceNames,
+				rule.Verbs, rule.APIGroups, rule.Resources, rule.ResourceNames,
 				query.verb, query.group, query.resource, query.resourceName,
 			)
 			if baseMatch && nameMatch {
 				return trueFact("rbac_subject_rule_allows", []any{map[string]any{
-					"subject": subject.String(), "verb": query.verb, "apiGroup": query.group,
-					"resource": query.resource, "namespace": scoped.Namespace,
+					"subject": grant.subject.String(), "verb": query.verb, "apiGroup": query.group,
+					"resource": query.resource, "namespace": grant.namespace,
 				}})
 			}
-			if baseMatch && query.resourceName == "" && len(scoped.Rule.ResourceNames) > 0 {
+			if baseMatch && query.resourceName == "" && len(rule.ResourceNames) > 0 {
 				nameLimited = true
 			}
 		}
+		remaining -= used
 	}
 	if subjectInventoryIncomplete {
 		return unknownFact("rbac_subject_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
@@ -127,6 +160,7 @@ func (r *KubescapeRuntime) evaluateAnySubjectAllows(args map[string]any) FactRes
 type catalogRBACSubjectBinding struct {
 	key       string
 	namespace string
+	roleRef   rbacv1.RoleRef
 	subjects  []rbacv1.Subject
 }
 
@@ -134,7 +168,7 @@ type catalogRBACSubjectBinding struct {
 // deduplication work, not only the number of unique subjects retained. A
 // deterministic fair share keeps one early wide binding from hiding later
 // bindings that can conclusively satisfy an existential query.
-func (r *KubescapeRuntime) visitCatalogRBACSubjectEntries(visit func(string, rbacv1.Subject)) bool {
+func (r *KubescapeRuntime) visitCatalogRBACSubjectEntries(visit func(string, rbacv1.RoleRef, rbacv1.Subject)) bool {
 	if len(r.inputs.RoleBindings) > maxAttackScenarioCatalogNodes ||
 		len(r.inputs.ClusterRoleBindings) > maxAttackScenarioCatalogNodes-len(r.inputs.RoleBindings) {
 		return false
@@ -144,13 +178,13 @@ func (r *KubescapeRuntime) visitCatalogRBACSubjectEntries(visit func(string, rba
 	for i := range r.inputs.RoleBindings {
 		binding := &r.inputs.RoleBindings[i]
 		bindings = append(bindings, catalogRBACSubjectBinding{
-			key: "RoleBinding/" + binding.Namespace + "/" + binding.Name, namespace: binding.Namespace, subjects: binding.Subjects,
+			key: "RoleBinding/" + binding.Namespace + "/" + binding.Name, namespace: binding.Namespace, roleRef: binding.RoleRef, subjects: binding.Subjects,
 		})
 	}
 	for i := range r.inputs.ClusterRoleBindings {
 		binding := &r.inputs.ClusterRoleBindings[i]
 		bindings = append(bindings, catalogRBACSubjectBinding{
-			key: "ClusterRoleBinding//" + binding.Name, subjects: binding.Subjects,
+			key: "ClusterRoleBinding//" + binding.Name, roleRef: binding.RoleRef, subjects: binding.Subjects,
 		})
 	}
 	sort.Slice(bindings, func(i, j int) bool { return bindings[i].key < bindings[j].key })
@@ -174,7 +208,7 @@ func (r *KubescapeRuntime) visitCatalogRBACSubjectEntries(visit func(string, rba
 			}
 		}
 		for _, subject := range binding.subjects[:count] {
-			visit(binding.namespace, subject)
+			visit(binding.namespace, binding.roleRef, subject)
 		}
 		remaining -= count
 	}
