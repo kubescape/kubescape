@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -170,6 +171,22 @@ func setHeaders(req *http.Request, headers map[string]string) {
 	}
 }
 
+// maxErrorBodyBytes bounds how much of a response body is echoed in an error.
+const maxErrorBodyBytes = 1024
+
+// truncateErrorBody returns at most maxErrorBodyBytes of body, cutting on a
+// rune boundary so the result stays valid UTF-8.
+func truncateErrorBody(body string) string {
+	if len(body) <= maxErrorBodyBytes {
+		return body
+	}
+	end := maxErrorBodyBytes
+	for end > 0 && !utf8.RuneStart(body[end]) {
+		end--
+	}
+	return body[:end]
+}
+
 // httpRespToString parses the body as string and checks the HTTP status code, it closes the body reader at the end
 func httpRespToString(resp *http.Response) (string, error) {
 	if resp == nil || resp.Body == nil {
@@ -189,15 +206,13 @@ func httpRespToString(resp *http.Response) (string, error) {
 	n, err := io.Copy(&strBuilder, io.LimitReader(resp.Body, MaxHTTPResponseBodyBytes+1))
 	respStr := strBuilder.String()
 	if err != nil {
-		respStrNewLen := min(len(respStr), 1024)
-		return "", fmt.Errorf("http-error: '%s', reason: '%s'", resp.Status, respStr[:respStrNewLen])
+		return "", fmt.Errorf("http-error: '%s', reason: '%s'", resp.Status, truncateErrorBody(respStr))
 	}
 	if n > MaxHTTPResponseBodyBytes {
 		return "", fmt.Errorf("%w: %d bytes (limit is %d)", ErrHTTPResponseBodyTooLarge, n, MaxHTTPResponseBodyBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		respStrNewLen := min(len(respStr), 1024)
-		err = fmt.Errorf("http-error: '%s', reason: '%s'", resp.Status, respStr[:respStrNewLen])
+		err = fmt.Errorf("http-error: '%s', reason: '%s'", resp.Status, truncateErrorBody(respStr))
 	}
 
 	return respStr, err
