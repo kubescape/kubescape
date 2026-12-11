@@ -238,7 +238,7 @@ func Rank(inputs []WorkloadInput, w Weights, topFindings int) []RankedWorkload {
 }
 
 // sortFindings orders a workload's findings: highest score, then severity,
-// then ID, package and container, so the first one is the most urgent.
+// then ID, package, container and version, so the first one is the most urgent.
 func sortFindings(f []ScoredFinding) {
 	sort.SliceStable(f, func(i, j int) bool {
 		a, b := f[i], f[j]
@@ -254,7 +254,10 @@ func sortFindings(f []ScoredFinding) {
 		if a.Package != b.Package {
 			return a.Package < b.Package
 		}
-		return a.Container < b.Container
+		if a.Container != b.Container {
+			return a.Container < b.Container
+		}
+		return a.Version < b.Version
 	})
 }
 
