@@ -523,7 +523,7 @@ Compare a workload's container profile with the workload's manifest in the clust
 
 If the profile has `kubescape.io/workload-kind` or `kubescape.io/workload-name` labels that name a different workload than the arguments, the tool returns `INVALID_ARGUMENT`. A profile without these labels is compared with the named workload as given.
 
-The profile's `kubescape.io/workload-container-name` label says which container it describes. Without that label, the tool can only compare a workload that has exactly one regular container. For a workload with several containers, or when the label names a container the workload does not have, the tool returns `null`. In these cases `null` means nothing was compared, not that the workload already matches its profile.
+The profile's `kubescape.io/workload-container-name` label says which container it describes. Without that label, the tool can only compare a workload that has exactly one regular container. If no eligible container matches, the tool returns `null` without performing a comparison. It also returns `null` when a comparison produces no suggestions. `null` alone cannot distinguish these outcomes. A future structured response could report whether a comparison was performed alongside the list of suggestions.
 
 **Parameters:**
 
