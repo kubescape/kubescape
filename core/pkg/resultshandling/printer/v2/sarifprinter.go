@@ -45,7 +45,7 @@ const (
 	sarifOutputFile = "report"
 
 	toolName    = "kubescape"
-	toolInfoURI = "https://armosec.io"
+	toolInfoURI = "https://kubescape.io"
 )
 
 // sarifSeverityLevel is a SARIF-specific severity level for Rules and Results
