@@ -94,7 +94,7 @@ func (idx *Index) mirrorParentForwardState(mirror backendRef, route *gatewayRout
 		return referenceDenied
 	}
 	service := idx.services[parentRef]
-	portState := gatewayBackendPortMatchState(*parent, service)
+	portState := gatewayBackendPortMatchState(*parent, service, route.Kind)
 	if portState == backendPortDenied {
 		return referenceDenied
 	}
