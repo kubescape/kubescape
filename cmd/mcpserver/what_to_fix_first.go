@@ -255,6 +255,7 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 		"note":             whatToFixFirstNote,
 	}
 	if len(findingsByWorkload) == 0 {
+		result["counts"] = map[string]any{"workloads": 0, "by_exposure": map[string]int{}, "by_blast_radius": map[string]int{}}
 		result["total"], result["returned"], result["truncated"] = 0, 0, false
 		result["items"] = []any{}
 		if len(warnings) > 0 {

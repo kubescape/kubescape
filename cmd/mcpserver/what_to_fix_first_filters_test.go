@@ -10,9 +10,16 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
+type wtffCounts struct {
+	Workloads     int            `json:"workloads"`
+	ByExposure    map[string]int `json:"by_exposure"`
+	ByBlastRadius map[string]int `json:"by_blast_radius"`
+}
+
 type wtffFilteredOutput struct {
 	wtffOutput
-	Scope map[string]any `json:"scope"`
+	Scope  map[string]any `json:"scope"`
+	Counts *wtffCounts    `json:"counts"`
 }
 
 func callWhatToFixFirstFiltered(t *testing.T, reports []*storagev1.VulnerabilityManifest, objects []runtime.Object, args map[string]any) wtffFilteredOutput {
@@ -146,6 +153,7 @@ func TestWhatToFixFirstFiltersCombine(t *testing.T) {
 	})
 	require.Equal(t, 1, out.Total, "edge has no fixable finding, internal is not external")
 	require.Equal(t, []string{"public"}, wtffNames(out.wtffOutput))
+	require.Equal(t, &wtffCounts{Workloads: 1, ByExposure: map[string]int{"external": 1}, ByBlastRadius: map[string]int{"unknown": 1}}, out.Counts)
 	require.Equal(t, prioritize.Counts{Total: 1, CriticalHigh: 1, Loaded: 1, LoadedFixable: 1}, out.Items[0].Findings)
 	require.Len(t, out.Items[0].TopFindings, 1)
 	require.Equal(t, "CVE-a", out.Items[0].TopFindings[0].ID)
@@ -158,7 +166,9 @@ func TestWhatToFixFirstFiltersCombine(t *testing.T) {
 	}, out.Scope)
 }
 
-// A filter that removes every finding is an empty, successful answer.
+// A filter that removes every finding is an empty, successful answer, and
+// every way of reaching it returns the same counts shape: zero workloads and
+// no breakdown entries.
 func TestWhatToFixFirstFiltersCanRemoveEverything(t *testing.T) {
 	reports := []*storagev1.VulnerabilityManifest{
 		workloadReport("prod", "web", "sha-web", false, "", wtffMatch("CVE-1", "Critical", "openssl", "")),
@@ -166,12 +176,14 @@ func TestWhatToFixFirstFiltersCanRemoveEverything(t *testing.T) {
 	objects := []runtime.Object{
 		unstructuredDeployment("prod", "web", map[string]any{"app": "web"}),
 	}
+	emptyCounts := &wtffCounts{ByExposure: map[string]int{}, ByBlastRadius: map[string]int{}}
 
 	out := callWhatToFixFirstFiltered(t, reports, objects, map[string]any{"fixable_only": true})
 	require.Equal(t, 0, out.Total)
 	require.Empty(t, out.Items)
 	require.False(t, out.Truncated)
 	require.Equal(t, true, out.Scope["fixable_only"])
+	require.Equal(t, emptyCounts, out.Counts)
 
 	notLoaded := []*storagev1.VulnerabilityManifest{
 		workloadReport("prod", "web", "sha-web", true, "complete"),
@@ -179,9 +191,11 @@ func TestWhatToFixFirstFiltersCanRemoveEverything(t *testing.T) {
 	}
 	out = callWhatToFixFirstFiltered(t, notLoaded, objects, map[string]any{"loaded_only": true})
 	require.Equal(t, 0, out.Total)
+	require.Equal(t, emptyCounts, out.Counts)
 
 	out = callWhatToFixFirstFiltered(t, reports, objects, map[string]any{"exposure": "external"})
 	require.Equal(t, 0, out.Total)
+	require.Equal(t, emptyCounts, out.Counts)
 }
 
 func TestWhatToFixFirstRejectsBadFilterArguments(t *testing.T) {
