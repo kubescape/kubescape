@@ -5,10 +5,15 @@ metadata:
 spec:
   description: A collected subject can create a cluster-scoped mutating webhook configuration capable of intercepting workload admission.
   impact: code-execution
+  maxBindings: 512
+  bind:
+    actor:
+      from: rbac.subjects
   steps:
     - id: subject-creates-mutating-webhooks
       require:
-        fact: rbac.anySubjectAllows
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
         verb: create
         resource:
           group: admissionregistration.k8s.io
