@@ -27,6 +27,47 @@ func TestKubescapeRuntimeFailsClosedWithoutSession(t *testing.T) {
 	}
 }
 
+func TestKubescapeRuntimeRejectsWideResourceInventoryBeforeAdapters(t *testing.T) {
+	resources := make(map[string]workloadinterface.IMetadata, maxAttackScenarioResources+1)
+	for i := 0; i <= maxAttackScenarioResources; i++ {
+		resources[fmt.Sprintf("resource-%05d", i)] = nil
+	}
+
+	runtime := NewKubescapeRuntime(&cautils.OPASessionObj{AllResources: resources})
+	if len(runtime.resources) != 0 {
+		t.Fatalf("runtime retained %d oversized resources", len(runtime.resources))
+	}
+	if runtime.rbac != nil || runtime.network != nil || runtime.inputs.ExposureIndex != nil || len(runtime.tokenBindings) != 0 {
+		t.Fatalf("oversized snapshot initialized adapters: rbac=%v network=%v exposure=%v tokenBindings=%d", runtime.rbac != nil, runtime.network != nil, runtime.inputs.ExposureIndex != nil, len(runtime.tokenBindings))
+	}
+	for provider, readiness := range runtime.readiness {
+		if readiness.Status != ProviderUnavailable || readiness.Reason != "resource_inventory_too_wide" {
+			t.Fatalf("readiness[%q] = %+v, want unavailable oversized-inventory reason", provider, readiness)
+		}
+	}
+	got := runtime.Evaluate("rbac.directlyAllows", nil)
+	if got.Value != Unknown || got.Status != StatusInputMissing || got.Reason != "resource_inventory_too_wide" {
+		t.Fatalf("oversized snapshot result = %+v, want bounded UNKNOWN", got)
+	}
+}
+
+func TestKubescapeRuntimeAcceptsResourceInventoryAtBoundary(t *testing.T) {
+	resources := make(map[string]workloadinterface.IMetadata, maxAttackScenarioResources)
+	for i := 0; i < maxAttackScenarioResources; i++ {
+		resources[fmt.Sprintf("resource-%05d", i)] = nil
+	}
+
+	runtime := NewKubescapeRuntime(&cautils.OPASessionObj{AllResources: resources})
+	if len(runtime.resources) != maxAttackScenarioResources {
+		t.Fatalf("runtime retained %d resources at boundary, want %d", len(runtime.resources), maxAttackScenarioResources)
+	}
+	for provider, readiness := range runtime.readiness {
+		if readiness.Reason == "resource_inventory_too_wide" {
+			t.Fatalf("readiness[%q] rejected boundary-sized inventory: %+v", provider, readiness)
+		}
+	}
+}
+
 func TestKubescapeRuntimeRBACCanUsesCollectedRules(t *testing.T) {
 	actor := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "ServiceAccount",

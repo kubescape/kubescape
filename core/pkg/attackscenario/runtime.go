@@ -30,8 +30,14 @@ type ProviderReadiness struct {
 }
 
 const (
-	ProviderReady                              = "READY"
-	ProviderUnavailable                        = "UNAVAILABLE"
+	ProviderReady       = "READY"
+	ProviderUnavailable = "UNAVAILABLE"
+	// This is a coarse emergency ceiling at the untrusted session boundary.
+	// Provider-specific limits remain much smaller; keeping this ceiling high
+	// prevents an unrelated large-but-bounded inventory from hiding a later
+	// conclusive match while still rejecting million-entry snapshots before any
+	// adapter duplicates or indexes them.
+	maxAttackScenarioResources                 = 1 << 16
 	maxAttackScenarioRBACBindingSubjectEntries = 16384
 )
 
@@ -111,6 +117,13 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 	}
 	if session == nil || session.AllResources == nil {
 		r.setAllUnavailable("scan_session_unavailable")
+		return r
+	}
+	// Reject an oversized snapshot before any adapter copies, decodes, sorts, or
+	// indexes its contents. Per-provider budgets cannot protect this boundary:
+	// CollectInputs fans the same map out into several engine-specific indexes.
+	if len(session.AllResources) > maxAttackScenarioResources {
+		r.setAllUnavailable("resource_inventory_too_wide")
 		return r
 	}
 	r.resources = session.AllResources
