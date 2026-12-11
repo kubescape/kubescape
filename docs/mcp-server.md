@@ -378,7 +378,7 @@ When the ranking has more workloads than `limit`, `truncated` is `true` and `nar
 
 Answer "which workloads run package X, and is it loaded?" when a new advisory lands for a widely used library, using the vulnerability reports Kubescape has already stored. The tool is read-only and never starts a scan.
 
-It returns one row per workload container and package version: a workload that runs two versions of the same package, or runs it in more than one container, has more than one row. `vulnerabilities` counts every vulnerability Kubescape stored for the package in that container, whatever its severity, so the row shows how much of a fresh advisory applies. Other packages are ignored.
+It returns one row per workload container and package version: a workload that runs two versions of the same package, or runs it in more than one container, has more than one row. `vulnerabilities` counts each vulnerability Kubescape stored for the package in that container once, whatever its severity, so the row shows how much of a fresh advisory applies. Other packages are ignored.
 
 The tool reads vulnerability reports, which list packages with a recorded vulnerability, not every installed package. A package version with no recorded vulnerability has no row, including one whose advisory is not in the scanner database yet, and an empty answer does not prove that no workload runs the package. Every response, including an empty one, carries this in its `note` and lists only what the reports contain.
 

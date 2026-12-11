@@ -327,6 +327,21 @@ func TestFindWorkloadsByPackageFilteredOnlyMatch(t *testing.T) {
 	require.Equal(t, 2, item.Vulnerabilities)
 }
 
+// The same vulnerability can be named by more than one stored report for a
+// container, for example while relevancy is being turned off. The row counts
+// it once and keeps the strongest loaded state.
+func TestFindWorkloadsByPackageCountsEachVulnerabilityOnce(t *testing.T) {
+	filtered := workloadReport("prod", "web", "sha-web", true, "complete", wtffMatch("CVE-1", "Critical", "openssl", ""))
+	unfiltered := workloadReport("prod", "web", "sha-web", false, "", wtffMatch("CVE-1", "Critical", "openssl", ""))
+	unfiltered.Name = "deployment-web-app-relevancy-off"
+	out := callFindWorkloads(t, []*storagev1.VulnerabilityManifest{
+		filtered, unfiltered, imageReport("sha-web", wtffMatch("CVE-1", "Critical", "openssl", "")),
+	}, map[string]any{"package": "openssl"})
+	require.Equal(t, 1, out.Total)
+	require.Equal(t, 1, out.Items[0].Vulnerabilities)
+	require.Equal(t, "yes", out.Items[0].Loaded)
+}
+
 // If the summaries cannot be listed, workloads that have their own report are
 // still matched, and the answer says what may be missing.
 func TestFindWorkloadsByPackageUnlistableSummariesWarn(t *testing.T) {

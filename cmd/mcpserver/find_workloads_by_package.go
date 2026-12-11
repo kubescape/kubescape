@@ -21,7 +21,7 @@ const (
 const findWorkloadsByPackageNote = "One row per workload container and package version. " +
 	"The tool reads the vulnerability reports Kubescape stored, which list packages with a recorded vulnerability, not every installed package: " +
 	"a package with no recorded vulnerability has no row, and an empty answer does not prove that no workload runs the package. " +
-	"vulnerabilities counts every vulnerability Kubescape stored for the package, whatever its severity. " +
+	"vulnerabilities counts each vulnerability Kubescape stored for the package once, whatever its severity. " +
 	"loaded is yes when at least one of them is in the container's filtered (relevancy) report, " +
 	"no when none is and runtime profiling is complete, and unknown when relevancy is off, the container has only its image's report, or profiling is still running."
 
@@ -85,24 +85,40 @@ type packageRowKey struct {
 	version   string
 }
 
+// packageRow is keyed by vulnerability ID: more than one stored report can
+// name the same vulnerability for one container, and the count must match
+// the distinct vulnerabilities, as prioritize's dedupe does.
 type packageRow struct {
-	vulnerabilities int
-	loadedYes       int
-	loadedUnknown   int
+	loadedByID map[string]prioritize.Loaded
+}
+
+func (r packageRow) add(id string, state prioritize.Loaded) {
+	if prev, seen := r.loadedByID[id]; !seen || loadedRank(state) > loadedRank(prev) {
+		r.loadedByID[id] = state
+	}
 }
 
 // loadedState collapses the loaded signal of the package's vulnerabilities:
 // any loaded one makes the package loaded, and a partial profile keeps
 // "unknown" rather than claiming the package is unused.
 func (r packageRow) loadedState() prioritize.Loaded {
-	switch {
-	case r.loadedYes > 0:
-		return prioritize.LoadedYes
-	case r.loadedUnknown > 0:
-		return prioritize.LoadedUnknown
-	default:
-		return prioritize.LoadedNo
+	state := prioritize.LoadedNo
+	for _, l := range r.loadedByID {
+		if loadedRank(l) > loadedRank(state) {
+			state = l
+		}
 	}
+	return state
+}
+
+func loadedRank(l prioritize.Loaded) int {
+	switch l {
+	case prioritize.LoadedYes:
+		return 2
+	case prioritize.LoadedUnknown:
+		return 1
+	}
+	return 0
 }
 
 func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, packageName, versionPrefix, namespace string, limit int) *mcp.CallToolResult {
@@ -141,16 +157,10 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 			key := packageRowKey{namespace: w.Namespace, kind: w.Kind, name: w.Name, container: f.Container, version: f.Version}
 			row := rows[key]
 			if row == nil {
-				row = &packageRow{}
+				row = &packageRow{loadedByID: map[string]prioritize.Loaded{}}
 				rows[key] = row
 			}
-			row.vulnerabilities++
-			switch f.Loaded {
-			case prioritize.LoadedYes:
-				row.loadedYes++
-			case prioritize.LoadedUnknown:
-				row.loadedUnknown++
-			}
+			row.add(f.ID, f.Loaded)
 		}
 	}
 
@@ -214,7 +224,7 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 			"container":       key.container,
 			"version":         key.version,
 			"loaded":          row.loadedState(),
-			"vulnerabilities": row.vulnerabilities,
+			"vulnerabilities": len(row.loadedByID),
 		})
 	}
 	result["counts"] = map[string]any{"workloads": len(workloads), "rows": len(keys), "by_loaded": byLoaded}
