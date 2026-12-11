@@ -68,6 +68,83 @@ func TestKubescapeRuntimeAcceptsResourceInventoryAtBoundary(t *testing.T) {
 	}
 }
 
+func TestKubescapeRuntimeRejectsWideNamespaceLabelsBeforeAdapters(t *testing.T) {
+	labels := make(map[string]any, maxAttackScenarioResourceObjectNodes+1)
+	for i := 0; i <= maxAttackScenarioResourceObjectNodes; i++ {
+		labels[fmt.Sprintf("label-%05d", i)] = "value"
+	}
+	resource := testResource(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Namespace",
+		"metadata": map[string]any{
+			"name":   "wide-labels",
+			"labels": labels,
+		},
+	})
+	assertWideResourceObjectRejected(t, resource)
+}
+
+func TestKubescapeRuntimeRejectsWideSpecSliceBeforeAdapters(t *testing.T) {
+	containers := make([]any, maxAttackScenarioResourceObjectNodes+1)
+	resource := testResource(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]any{"namespace": "default", "name": "wide-spec"},
+		"spec":       map[string]any{"containers": containers},
+	})
+	assertWideResourceObjectRejected(t, resource)
+}
+
+func TestKubescapeRuntimeAcceptsResourceObjectAtNodeBoundary(t *testing.T) {
+	resource := testResource(map[string]any{
+		"payload": make([]any, maxAttackScenarioResourceObjectNodes-1),
+	})
+	session := &cautils.OPASessionObj{AllResources: map[string]workloadinterface.IMetadata{"boundary": resource}}
+
+	runtime := NewKubescapeRuntime(session)
+	if len(runtime.resources) != 1 {
+		t.Fatalf("runtime retained %d boundary-sized objects, want 1", len(runtime.resources))
+	}
+	for provider, readiness := range runtime.readiness {
+		if readiness.Reason == "resource_object_inventory_too_wide" {
+			t.Fatalf("readiness[%q] rejected boundary-sized object: %+v", provider, readiness)
+		}
+	}
+}
+
+func TestResourceObjectBudgetRejectsCycleAndAcceptsSharedValue(t *testing.T) {
+	cycle := map[string]any{}
+	cycle["self"] = cycle
+	if resourceObjectWithinBudget(cycle) {
+		t.Fatal("cyclic resource object unexpectedly passed the depth bound")
+	}
+
+	shared := map[string]any{"value": "same"}
+	if !resourceObjectWithinBudget(map[string]any{"first": shared, "second": shared}) {
+		t.Fatal("small shared resource value unexpectedly exhausted the node budget")
+	}
+}
+
+func assertWideResourceObjectRejected(t *testing.T, resource workloadinterface.IMetadata) {
+	t.Helper()
+	runtime := NewKubescapeRuntime(&cautils.OPASessionObj{AllResources: map[string]workloadinterface.IMetadata{"wide": resource}})
+	if len(runtime.resources) != 0 {
+		t.Fatalf("runtime retained %d resources after oversized object", len(runtime.resources))
+	}
+	if runtime.rbac != nil || runtime.network != nil || runtime.inputs.ExposureIndex != nil || len(runtime.tokenBindings) != 0 {
+		t.Fatalf("oversized object initialized adapters: rbac=%v network=%v exposure=%v tokenBindings=%d", runtime.rbac != nil, runtime.network != nil, runtime.inputs.ExposureIndex != nil, len(runtime.tokenBindings))
+	}
+	for provider, readiness := range runtime.readiness {
+		if readiness.Status != ProviderUnavailable || readiness.Reason != "resource_object_inventory_too_wide" {
+			t.Fatalf("readiness[%q] = %+v, want unavailable oversized-object reason", provider, readiness)
+		}
+	}
+	got := runtime.Evaluate("rbac.directlyAllows", nil)
+	if got.Value != Unknown || got.Status != StatusInputMissing || got.Reason != "resource_object_inventory_too_wide" {
+		t.Fatalf("oversized object result = %+v, want bounded UNKNOWN", got)
+	}
+}
+
 func TestKubescapeRuntimeRBACCanUsesCollectedRules(t *testing.T) {
 	actor := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "ServiceAccount",

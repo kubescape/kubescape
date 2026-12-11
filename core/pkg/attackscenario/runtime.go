@@ -3,6 +3,7 @@ package attackscenario
 import (
 	"encoding/json"
 	"math"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +39,8 @@ const (
 	// conclusive match while still rejecting million-entry snapshots before any
 	// adapter duplicates or indexes them.
 	maxAttackScenarioResources                 = 1 << 16
+	maxAttackScenarioResourceObjectNodes       = 1 << 18
+	maxAttackScenarioResourceObjectDepth       = 128
 	maxAttackScenarioRBACBindingSubjectEntries = 16384
 )
 
@@ -126,6 +129,15 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 		r.setAllUnavailable("resource_inventory_too_wide")
 		return r
 	}
+	for _, resource := range session.AllResources {
+		if resource == nil {
+			continue
+		}
+		if !resourceObjectWithinBudget(resource.GetObject()) {
+			r.setAllUnavailable("resource_object_inventory_too_wide")
+			return r
+		}
+	}
 	r.resources = session.AllResources
 	r.inputs = attackpath.CollectInputs(r.resources)
 	if r.inputs.ExposureIndex != nil {
@@ -159,6 +171,66 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 	}
 	r.computeReadiness()
 	return r
+}
+
+// resourceObjectWithinBudget walks one already-collected Kubernetes object
+// without copying keys, sorting maps, or materializing typed containers. Each
+// container is length-checked against the remaining aggregate budget before
+// visiting its children. The depth bound also fails closed on synthetic cyclic
+// values, which valid JSON-shaped Kubernetes objects cannot contain.
+func resourceObjectWithinBudget(object map[string]any) bool {
+	remaining := maxAttackScenarioResourceObjectNodes
+	return visitResourceObject(reflect.ValueOf(object), &remaining, 0)
+}
+
+func visitResourceObject(value reflect.Value, remaining *int, depth int) bool {
+	for value.IsValid() && (value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer) {
+		if value.IsNil() {
+			return true
+		}
+		depth++
+		if depth > maxAttackScenarioResourceObjectDepth {
+			return false
+		}
+		value = value.Elem()
+	}
+	if !value.IsValid() {
+		return true
+	}
+	if depth > maxAttackScenarioResourceObjectDepth {
+		return false
+	}
+
+	switch value.Kind() {
+	case reflect.Map:
+		if value.IsNil() {
+			return true
+		}
+		if value.Len() > *remaining {
+			return false
+		}
+		*remaining -= value.Len()
+		iterator := value.MapRange()
+		for iterator.Next() {
+			if !visitResourceObject(iterator.Value(), remaining, depth+1) {
+				return false
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if value.Kind() == reflect.Slice && value.IsNil() {
+			return true
+		}
+		if value.Len() > *remaining {
+			return false
+		}
+		*remaining -= value.Len()
+		for i := 0; i < value.Len(); i++ {
+			if !visitResourceObject(value.Index(i), remaining, depth+1) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func mergeUnsupportedPolicies(values ...networkpolicy.UnsupportedPolicies) networkpolicy.UnsupportedPolicies {
