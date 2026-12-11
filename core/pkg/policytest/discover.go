@@ -77,6 +77,14 @@ func loadRule(dir string) (RuleUnderTest, bool, error) {
 		policyPath := filepath.Join(dir, ruledir.CELPolicyFileName)
 		info, err := os.Stat(policyPath)
 		if os.IsNotExist(err) {
+			regoPath := filepath.Join(dir, ruledir.RegoFileName)
+			if _, regoErr := os.Stat(regoPath); regoErr == nil {
+				metaPath := filepath.Join(dir, ruledir.MetadataFileName)
+				if _, metaErr := os.Stat(metaPath); os.IsNotExist(metaErr) {
+					return RuleUnderTest{}, false, fmt.Errorf("rule %q: missing %s", dir, ruledir.MetadataFileName)
+				}
+				return RuleUnderTest{}, false, fmt.Errorf("rule %q: %s or %s is not a regular file", dir, ruledir.RegoFileName, ruledir.MetadataFileName)
+			}
 			return RuleUnderTest{}, false, nil
 		}
 		if err != nil {
