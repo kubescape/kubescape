@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -816,4 +817,27 @@ func TestImageMatches(t *testing.T) {
 		id := ContainerImageIdentifier{Repository: "app", Hash: "sha256:abc"}
 		assert.False(t, imageMatches("registry.gitlab.com/group/myapp@sha256:abc", id))
 	})
+}
+
+func TestGitlabAPIWrapperErrorSnippetKeepsValidUTF8(t *testing.T) {
+	// 199 ASCII bytes followed by a 3-byte rune: the 200-byte cut lands inside it.
+	payload := strings.Repeat("a", 199) + "世" + strings.Repeat("b", 50)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer server.Close()
+
+	wrapper := &gitlabAPIWrapper{
+		baseURL:         server.URL,
+		token:           "token",
+		httpClient:      server.Client(),
+		maxResponseSize: 1 << 20,
+	}
+
+	_, err := wrapper.DoGraphQL(context.Background(), "query { currentUser { username } }", nil)
+
+	require.Error(t, err)
+	assert.True(t, utf8.ValidString(err.Error()), "error message must stay valid UTF-8: %q", err.Error())
+	assert.True(t, strings.HasSuffix(err.Error(), strings.Repeat("a", 199)+"..."))
 }
