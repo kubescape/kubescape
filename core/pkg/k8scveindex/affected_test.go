@@ -65,6 +65,15 @@ func TestParseRange(t *testing.T) {
 	}
 }
 
+func TestParseVersionRejectsSignedComponents(t *testing.T) {
+	for _, in := range []string{"v-1.2.3", "v+1.2.3", "1.-2.3", "1.2.+3", "-1.2.3", "+1.2.3"} {
+		t.Run(in, func(t *testing.T) {
+			_, _, err := parseVersion(in)
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestAffectedSection(t *testing.T) {
 	tests := []struct {
 		name    string
