@@ -1652,8 +1652,8 @@ func TestKubescapeRuntimeRejectsWideRBACSubjectInventoryBeforeIndexing(t *testin
 				t.Fatalf("wide RBAC fact = %#v, want bounded UNKNOWN", result)
 			}
 			domain := runtime.Domain("rbac.subjects", 10)
-			if domain.Complete || domain.Reason != "rbac_subject_inventory_too_wide" {
-				t.Fatalf("wide RBAC domain = %#v, want bounded incomplete domain", domain)
+			if domain.Complete || !domain.Truncated || domain.Reason != "rbac_subject_domain_budget_reached" || len(domain.Values) != 0 {
+				t.Fatalf("wide RBAC domain = %#v, want bounded domain truncation", domain)
 			}
 		})
 	}

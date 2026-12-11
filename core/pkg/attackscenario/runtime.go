@@ -446,19 +446,19 @@ func isGVRKey(value string) bool {
 func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 	switch source {
 	case "rbac.subjectIdentities":
-		if !r.providerReady("rbac.directlyAllows") {
-			return r.incomplete("rbac.directlyAllows")
-		}
 		if r.rbacSubjectReferenceCount() > maxAttackScenarioRBACDomainSubjects {
 			return Domain{Complete: false, Truncated: true, Reason: "rbac_subject_domain_budget_reached"}
+		}
+		if !r.providerReady("rbac.directlyAllows") {
+			return r.incomplete("rbac.directlyAllows")
 		}
 		return r.rbacSubjectIdentityDomain(limit)
 	case "rbac.subjects":
-		if !r.providerReady("rbac.directlyAllows") {
-			return r.incomplete("rbac.directlyAllows")
-		}
 		if r.rbacSubjectReferenceCount() > maxAttackScenarioRBACDomainSubjects {
 			return Domain{Complete: false, Truncated: true, Reason: "rbac_subject_domain_budget_reached"}
+		}
+		if !r.providerReady("rbac.directlyAllows") {
+			return r.incomplete("rbac.directlyAllows")
 		}
 		return completeDomain(r.rbacSubjects(), limit)
 	case "rbac.serviceAccounts":
