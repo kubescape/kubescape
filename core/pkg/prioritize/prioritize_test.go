@@ -131,6 +131,20 @@ func TestDuplicateFindingsKeepTheStrongestEvidence(t *testing.T) {
 	assert.Equal(t, "3.0.2", r.TopFindings[0].FixedIn)
 }
 
+// Packages that share a name and version but not their type or PURL (two
+// Maven artifacts in different groups) are different findings.
+func TestFindingsWithDifferentPURLsAreKeptApart(t *testing.T) {
+	w := DefaultWeights()
+	in := []Finding{
+		{ID: "CVE-1", Package: "parser", Version: "1.0", Type: "java-archive", PURL: "pkg:maven/org.first/parser@1.0", Severity: "High", Loaded: LoadedYes},
+		{ID: "CVE-1", Package: "parser", Version: "1.0", Type: "java-archive", PURL: "pkg:maven/org.second/parser@1.0", Severity: "High", Loaded: LoadedNo},
+		{ID: "CVE-1", Package: "parser", Version: "1.0", Type: "npm", PURL: "pkg:npm/parser@1.0", Severity: "High", Loaded: LoadedNo},
+	}
+	r := Rank([]WorkloadInput{{Workload: wl("ns", "app"), Findings: in}}, w, 10)[0]
+	assert.Equal(t, 3, r.Counts.Total)
+	assert.Equal(t, 1, r.Counts.Loaded)
+}
+
 func TestCustomWeights(t *testing.T) {
 	w := DefaultWeights()
 	w.Exposure[ExposureExternal] = 100
