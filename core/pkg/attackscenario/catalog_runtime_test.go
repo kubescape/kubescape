@@ -8,6 +8,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
+type panicIDMetadata struct {
+	workloadinterface.IMetadata
+}
+
+func (panicIDMetadata) GetID() string {
+	panic("GetID called after the outer inventory exceeded its budget")
+}
+
 func TestCatalogRBACAndAdmissionProviders(t *testing.T) {
 	actor := testResource(serviceAccountObject("team", "actor"))
 	reader := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
@@ -364,5 +372,27 @@ func TestCatalogLocalReferenceLaterMatchWinsWideEarlierSpec(t *testing.T) {
 	result := newFullRuntime(session).Evaluate("controller.localResourceReference", map[string]any{})
 	if result.Value != True || result.Reason != "controller_input_contains_local_resource_reference" {
 		t.Fatalf("later local reference = %#v, want TRUE", result)
+	}
+}
+
+func TestCatalogOuterInventoryRejectsBeforeAllocationAndSorting(t *testing.T) {
+	first := panicIDMetadata{IMetadata: testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "first"},
+	})}
+	second := panicIDMetadata{IMetadata: testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "second"},
+	})}
+	runtime := &KubescapeRuntime{resources: map[string]workloadinterface.IMetadata{"first": first, "second": second}}
+
+	remaining := 1
+	resources, complete := runtime.catalogResourcesBounded("Service", "", &remaining)
+	if complete || resources != nil || remaining != 1 {
+		t.Fatalf("matching inventory = resources:%v complete:%t remaining:%d, want early rejection without budget consumption", resources, complete, remaining)
+	}
+
+	remaining = 1
+	resources, complete = runtime.sortedResourcesBounded(&remaining)
+	if complete || resources != nil || remaining != 1 {
+		t.Fatalf("full inventory = resources:%v complete:%t remaining:%d, want early rejection without budget consumption", resources, complete, remaining)
 	}
 }
