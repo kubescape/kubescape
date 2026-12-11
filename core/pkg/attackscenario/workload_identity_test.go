@@ -48,11 +48,12 @@ func TestWorkloadTemplateServiceAccountAllowsCompleteNegative(t *testing.T) {
 func TestWorkloadTemplateServiceAccountAllowsSkipsMissingIdentityAndSuspendedCronJob(t *testing.T) {
 	role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
 	binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
+	missingBinding := testResource(clusterRoleBindingObject("missing-reader", "reader", "team", "missing"))
 	missingIdentity := workloadIdentityResource("CronJob", "team", "missing-identity", "missing")
 	suspended := workloadIdentityResource("CronJob", "team", "suspended", "reader")
 	suspended.GetObject()["spec"].(map[string]any)["suspend"] = true
 	reader := testResource(serviceAccountObject("team", "reader"))
-	session := testSession(role, binding, missingIdentity, suspended, reader)
+	session := testSession(role, binding, missingBinding, missingIdentity, suspended, reader)
 	markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
 
 	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{

@@ -11,6 +11,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
@@ -147,6 +148,41 @@ func TestKubescapeRuntimeRejectsWideSpecSliceBeforeAdapters(t *testing.T) {
 		"spec":       map[string]any{"containers": containers},
 	})
 	assertWideResourceObjectRejected(t, resource)
+}
+
+func TestResourceObjectBudgetCountsNestedTypedStructsLikeMaps(t *testing.T) {
+	type typedSpec struct {
+		Containers []any `json:"containers"`
+		Ignored    []any `json:"ignored,omitempty"`
+		hidden     []any
+	}
+
+	wide := make([]any, maxAttackScenarioResourceObjectNodes+1)
+	typed := map[string]any{"spec": typedSpec{Containers: wide, hidden: wide}}
+	unstructured := map[string]any{"spec": map[string]any{"containers": wide}}
+	if resourceObjectWithinBudget(typed) || resourceObjectWithinBudget(unstructured) {
+		t.Fatal("typed and map forms must both reject the same wide nested slice")
+	}
+
+	smallTyped := map[string]any{"spec": typedSpec{Containers: []any{"one", "two"}}}
+	smallMap := map[string]any{"spec": map[string]any{"containers": []any{"one", "two"}}}
+	if !resourceObjectWithinBudget(smallTyped) || !resourceObjectWithinBudget(smallMap) {
+		t.Fatal("typed and map forms must both accept the same small nested slice")
+	}
+}
+
+func TestResourceObjectBudgetTraversesTypedKubernetesStructWithoutPanic(t *testing.T) {
+	typed := map[string]any{
+		"spec": corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "app",
+				Env:  make([]corev1.EnvVar, maxAttackScenarioResourceObjectNodes+1),
+			}},
+		},
+	}
+	if resourceObjectWithinBudget(typed) {
+		t.Fatal("typed PodSpec hid an oversized nested Env slice")
+	}
 }
 
 func TestKubescapeRuntimeAcceptsResourceObjectAtNodeBoundary(t *testing.T) {
@@ -1704,6 +1740,16 @@ func TestKubescapeRuntimeRejectsWideRBACSubjectInventoryBeforeIndexing(t *testin
 			})
 			if result.Value != Unknown || result.Status != StatusInputMissing || result.Reason != "rbac_subject_inventory_too_wide" {
 				t.Fatalf("wide RBAC fact = %#v, want bounded UNKNOWN", result)
+			}
+			directEscalation := runtime.Evaluate("rbac.directEscalationAllows", map[string]any{
+				"subject":   map[string]any{"kind": "User", "name": "duplicate"},
+				"primitive": "bind-verb", "verb": "get", "resource": "secrets",
+			})
+			if directEscalation.Value != Unknown || directEscalation.Status != StatusInputMissing || directEscalation.Reason != "rbac_subject_inventory_too_wide" {
+				t.Fatalf("wide RBAC direct-escalation fact = %#v, want inherited bounded UNKNOWN", directEscalation)
+			}
+			if readiness := runtime.readiness["rbac.directEscalationAllows"]; readiness.Status != ProviderUnavailable || readiness.Reason != "rbac_subject_inventory_too_wide" {
+				t.Fatalf("direct-escalation readiness = %#v, want inherited RBAC-index reason", readiness)
 			}
 			domain := runtime.Domain("rbac.subjects", 10)
 			if domain.Complete || !domain.Truncated || domain.Reason != "rbac_subject_domain_budget_reached" || len(domain.Values) != 0 {

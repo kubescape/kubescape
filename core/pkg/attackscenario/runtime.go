@@ -260,8 +260,86 @@ func visitResourceObject(value reflect.Value, objectRemaining, aggregateRemainin
 				return false
 			}
 		}
+	case reflect.Struct:
+		// GetObject normally exposes JSON-shaped maps, but callers and tests can
+		// retain typed Kubernetes values below those maps (for example PodSpec or
+		// ObjectMeta). Count their JSON-visible fields just like map entries so a
+		// typed wrapper cannot hide a wide nested slice or map from the boundary
+		// budget. Unexported fields are skipped without calling Interface, which
+		// also keeps reflection safe for types such as time.Time and Quantity.
+		fieldCount := 0
+		for i := 0; i < value.NumField(); i++ {
+			field := value.Type().Field(i)
+			fieldValue := value.Field(i)
+			if !resourceObjectStructFieldIncluded(field, fieldValue) || resourceObjectStructFieldInline(field) {
+				continue
+			}
+			fieldCount++
+		}
+		if fieldCount > *objectRemaining || fieldCount > *aggregateRemaining {
+			return false
+		}
+		*objectRemaining -= fieldCount
+		*aggregateRemaining -= fieldCount
+		for i := 0; i < value.NumField(); i++ {
+			field := value.Type().Field(i)
+			fieldValue := value.Field(i)
+			if !resourceObjectStructFieldIncluded(field, fieldValue) {
+				continue
+			}
+			nextDepth := depth + 1
+			if resourceObjectStructFieldInline(field) {
+				nextDepth = depth
+			}
+			if !visitResourceObject(fieldValue, objectRemaining, aggregateRemaining, nextDepth) {
+				return false
+			}
+		}
 	}
 	return true
+}
+
+func resourceObjectStructFieldIncluded(field reflect.StructField, value reflect.Value) bool {
+	if field.PkgPath != "" { // unexported
+		return false
+	}
+	tag := field.Tag.Get("json")
+	if tag == "-" {
+		return false
+	}
+	for _, option := range strings.Split(tag, ",")[1:] {
+		if option == "omitempty" && resourceObjectJSONEmpty(value) {
+			return false
+		}
+	}
+	return true
+}
+
+func resourceObjectStructFieldInline(field reflect.StructField) bool {
+	parts := strings.Split(field.Tag.Get("json"), ",")
+	for _, option := range parts[1:] {
+		if option == "inline" {
+			return true
+		}
+	}
+	return field.Anonymous && parts[0] == ""
+}
+
+// resourceObjectJSONEmpty mirrors encoding/json's Go 1.22 omitempty rules.
+// In particular, zero-valued structs are not empty; their visible fields are
+// still traversed and charged.
+func resourceObjectJSONEmpty(value reflect.Value) bool {
+	switch value.Kind() {
+	case reflect.Array, reflect.Map, reflect.Slice, reflect.String:
+		return value.Len() == 0
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Interface, reflect.Pointer:
+		return value.IsZero()
+	}
+	return false
 }
 
 func mergeUnsupportedPolicies(values ...networkpolicy.UnsupportedPolicies) networkpolicy.UnsupportedPolicies {
@@ -288,10 +366,12 @@ func (r *KubescapeRuntime) computeReadiness() {
 	} else if r.rbac == nil {
 		r.readiness["rbac.directlyAllows"] = ProviderReadiness{Provider: "rbac.directlyAllows", Status: ProviderUnavailable, Reason: "rbac_analysis_unavailable"}
 	}
-	r.readiness["rbac.directEscalationAllows"] = r.require("rbac.directEscalationAllows", rbacRequirements...)
-	if r.inputs.RBACUnavailable {
-		r.readiness["rbac.directEscalationAllows"] = ProviderReadiness{Provider: "rbac.directEscalationAllows", Status: ProviderUnavailable, Reason: "rbac_analysis_unavailable"}
+	directEscalationReadiness := r.require("rbac.directEscalationAllows", rbacRequirements...)
+	if directReadiness := r.readiness["rbac.directlyAllows"]; directReadiness.Status != ProviderReady {
+		directEscalationReadiness.Status = directReadiness.Status
+		directEscalationReadiness.Reason = directReadiness.Reason
 	}
+	r.readiness["rbac.directEscalationAllows"] = directEscalationReadiness
 	r.readiness["workload.templateServiceAccountAllows"] = ProviderReadiness{
 		Provider: "workload.templateServiceAccountAllows",
 		Status:   r.readiness["rbac.directlyAllows"].Status,
