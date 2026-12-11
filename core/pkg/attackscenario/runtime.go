@@ -1269,17 +1269,19 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 	if truncated {
 		return unknownFact("rbac_escalation_edge_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
 	}
-	remainingTargetRuleBudget := maxAttackScenarioRBACEscalationNodes
-	remainingTargetSubjects := make(map[rbacgraph.Subject]struct{})
+	targetSubjectSet := make(map[rbacgraph.Subject]struct{})
 	for _, edge := range edges {
 		if edge.ToSubject != nil && !edge.ScopeUnknown && !edge.PermissionsUnconfirmed &&
 			escalationScopeCovers(edge, query) && !rbacgraph.IsSuperuserSubject(*edge.ToSubject) {
-			remainingTargetSubjects[*edge.ToSubject] = struct{}{}
+			targetSubjectSet[*edge.ToSubject] = struct{}{}
 		}
 	}
+	targetSubjects := make([]rbacgraph.Subject, 0, len(targetSubjectSet))
+	for target := range targetSubjectSet {
+		targetSubjects = append(targetSubjects, target)
+	}
+	targetRuleBatch := r.rbac.DirectRulesBatchBounded(targetSubjects, maxAttackScenarioRBACEscalationNodes)
 	targetRuleBudgetReached := false
-	targetRuleCache := make(map[rbacgraph.Subject][]rbacgraph.ScopedRule)
-	targetRuleIncomplete := make(map[rbacgraph.Subject]bool)
 	targetRuleQueryCache := make(map[rbacgraph.Subject]targetRuleQueryResult)
 	targetRuleEvidenceRecorded := make(map[rbacgraph.Subject]bool)
 	for _, edge := range edges {
@@ -1307,34 +1309,15 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 			if rbacgraph.IsSuperuserSubject(*edge.ToSubject) {
 				return trueFact("rbac_direct_escalation_reaches_superuser", []any{evidence})
 			}
-			targetRules, cached := targetRuleCache[*edge.ToSubject]
-			targetTruncated := targetRuleIncomplete[*edge.ToSubject]
-			if !cached && !targetTruncated {
-				targetBudget := 0
-				if len(remainingTargetSubjects) > 0 {
-					targetBudget = remainingTargetRuleBudget / len(remainingTargetSubjects)
-				}
-				delete(remainingTargetSubjects, *edge.ToSubject)
-				targetRules, targetTruncated = r.rbac.DirectRulesBounded(*edge.ToSubject, targetBudget)
-				if !targetTruncated && !scopedRulesWithinBudget(targetRules, targetBudget) {
-					targetRules = nil
-					targetTruncated = true
-				}
-				if targetTruncated {
-					remainingTargetRuleBudget -= targetBudget
-					targetRuleIncomplete[*edge.ToSubject] = true
-					targetRuleBudgetReached = true
-				} else {
-					remainingTargetRuleBudget -= scopedRuleWork(targetRules)
-					targetRuleCache[*edge.ToSubject] = targetRules
-				}
-			}
-			if targetTruncated {
-				continue
-			}
+			targetObservation := targetRuleBatch[*edge.ToSubject]
+			targetRules := targetObservation.Rules
 			targetResult := cachedTargetRuleQueryResult(targetRuleQueryCache, *edge.ToSubject, targetRules, query)
 			if targetResult.allows {
 				return trueFact("rbac_direct_escalation_grants_permission", []any{evidence})
+			}
+			if targetObservation.Truncated {
+				targetRuleBudgetReached = true
+				continue
 			}
 			if len(targetResult.nameConstraints) > 0 {
 				resourceNameRequired = true

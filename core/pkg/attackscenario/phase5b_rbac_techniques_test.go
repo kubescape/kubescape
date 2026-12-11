@@ -483,6 +483,40 @@ func TestDirectEscalationContinuesAfterOneWideTarget(t *testing.T) {
 	}
 }
 
+func TestDirectEscalationUsesSharedTargetRuleBudgetInEitherOrder(t *testing.T) {
+	readerRules := make([]any, 2_050)
+	for i := range readerRules {
+		readerRules[i] = policyRule([]any{""}, []any{"configmaps"}, []any{"get"}, nil)
+	}
+	readerRules[len(readerRules)-1] = policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)
+
+	for _, tc := range []struct{ name, readerName, emptyName string }{
+		{name: "matching target sorts first", readerName: "a-reader", emptyName: "z-empty"},
+		{name: "matching target sorts last", readerName: "z-reader", emptyName: "a-empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := testSession(
+				testResource(serviceAccountObject("dev", "actor")),
+				testResource(serviceAccountObject("dev", tc.readerName)),
+				testResource(serviceAccountObject("dev", tc.emptyName)),
+				testResource(clusterRoleObject("impersonator", []any{policyRule([]any{""}, []any{"serviceaccounts"}, []any{"impersonate"}, []any{tc.readerName, tc.emptyName})})),
+				testResource(clusterRoleBindingObject("impersonator", "impersonator", "dev", "actor")),
+				testResource(clusterRoleObject("reader", readerRules)),
+				testResource(clusterRoleBindingObject("reader", "reader", "dev", tc.readerName)),
+				testResource(clusterRoleObject("empty", nil)),
+				testResource(clusterRoleBindingObject("empty", "empty", "dev", tc.emptyName)),
+			)
+			markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+
+			result := newFullRuntime(session).Evaluate("rbac.directEscalationAllows", map[string]any{
+				"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
+				"primitive": "impersonate", "verb": "get", "resource": "secrets", "namespace": "dev",
+			})
+			assertFactResult(t, result, True, StatusEvaluated, "rbac_direct_escalation_grants_permission")
+		})
+	}
+}
+
 func TestDirectEscalationSharesTargetRuleBudgetAcrossQuery(t *testing.T) {
 	// Each target costs about 10,000 work units: individually below the
 	// 16,384-node query limit, but over it in aggregate.
