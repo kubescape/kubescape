@@ -40,6 +40,10 @@ const (
 	defaultDBDirName       = "grypedb"
 )
 
+// ErrVulnerabilityDBStale identifies the shared fail-closed condition returned
+// by EnforceDBAge. Callers can distinguish it from one image job's failure.
+var ErrVulnerabilityDBStale = errors.New("vulnerability DB is stale")
+
 // ErrRegistryAuthorityMissing is returned when workload image credentials omit a registry authority.
 var ErrRegistryAuthorityMissing = errors.New("registry credentials for --scan-images require registry authority")
 
@@ -321,7 +325,7 @@ func EnforceDBAge(svc *Service, shouldUpdate bool, failOnStale bool, maxAge time
 		}
 	}
 	if stale && failOnStale && !shouldUpdate {
-		return fmt.Errorf("vulnerability DB is stale: %s (use --max-db-age to allow older databases, or refresh the DB)", warn)
+		return fmt.Errorf("%w: %s (use --max-db-age to allow older databases, or refresh the DB)", ErrVulnerabilityDBStale, warn)
 	}
 	return nil
 }

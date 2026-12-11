@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1144,6 +1145,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 					if hasConcretePlannedFix(rfi.YamlExpressions, fix.FixPath.Path) {
 						continue
 					}
+					dropIndicesCoveredByDropAll(rfi.YamlExpressions, fix.FixPath)
 					rfi.YamlExpressions[fix.YamlExpression] = fix.FixPath
 				}
 			}
@@ -1887,7 +1889,7 @@ func applyFileChanges(ctx context.Context, path string, fixes []ResourceFixInfo,
 		return fmt.Errorf("%w: %q exceeds the %d byte limit", ErrManifestTooLarge, path, limit)
 	}
 
-	fixedContent, err := applyFixToFileContent(ctx, path, string(content), fixes)
+	fixedContent, err := applyFixToManifest(ctx, path, content, fixes)
 	if err != nil {
 		return err
 	}
@@ -2064,6 +2066,21 @@ func isFixableSourceType(fileType string) bool {
 	return fileType == reporthandling.SourceTypeYaml || fileType == reporthandling.SourceTypeJson || fileType == reporthandling.SourceTypeKustomizeDirectory
 }
 
+// applyFixToManifest fixes a manifest as read from disk and returns it in the
+// encoding it came in. The scan decodes UTF-16 before reading a manifest, so
+// the editor has to work on the same text.
+func applyFixToManifest(ctx context.Context, filePath string, content []byte, fixes []ResourceFixInfo) (string, error) {
+	text, err := textencoding.DecodeUTF16(content)
+	if err != nil {
+		return "", fmt.Errorf("error decoding manifest %q: %w", filePath, err)
+	}
+	fixed, err := applyFixToFileContent(ctx, filePath, string(text), fixes)
+	if err != nil {
+		return "", err
+	}
+	return textencoding.EncodeLike(fixed, content)
+}
+
 // applyFixToFileContent rewrites one file, keeping it in the format it was
 // written in. Emitting YAML into a .json manifest would break every tool that
 // reads it back. A JSON manifest is edited in place first as well, so what the
@@ -2211,6 +2228,27 @@ func hasConcretePlannedFix(exprs map[string]armotypes.FixPath, path string) bool
 		}
 	}
 	return false
+}
+
+// dropIndicesCoveredByDropAll removes element writes that could overwrite ALL
+// after the profile's whole-list fix is applied.
+func dropIndicesCoveredByDropAll(exprs map[string]armotypes.FixPath, profileFix armotypes.FixPath) {
+	if !strings.HasSuffix(profileFix.Path, ".capabilities.drop") {
+		return
+	}
+	var drops []string
+	if err := json.Unmarshal([]byte(profileFix.Value), &drops); err != nil || !slices.Contains(drops, "ALL") {
+		return
+	}
+	for expr, fix := range exprs {
+		index, ok := strings.CutPrefix(fix.Path, profileFix.Path+"[")
+		if !ok || !strings.HasSuffix(index, "]") {
+			continue
+		}
+		if _, err := strconv.ParseUint(strings.TrimSuffix(index, "]"), 10, 64); err == nil {
+			delete(exprs, expr)
+		}
+	}
 }
 
 // dropShadowedPlaceholders removes user-value placeholder fixes (YOUR_...)

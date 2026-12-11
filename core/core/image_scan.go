@@ -2269,6 +2269,9 @@ func (o *ImageScanOrchestrator) ScanImages(ctx context.Context, jobs []ImageScan
 					ctx, o.svc, job.Image, job.RegistryCredentials,
 					job.RegistryMapping, job.VulnerabilityExceptions, job.SeverityExceptions, job.Platform,
 				)
+				if scanData != nil {
+					scanData.RequestedImage = job.Image
+				}
 				if scanData != nil && scanData.Platform == "" {
 					scanData.Platform = job.Platform
 				}

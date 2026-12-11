@@ -199,18 +199,43 @@ func decryptScanMetadata(metadata *reporthandlingv2.Metadata, dek *ReportKey) er
 	}
 
 	contract := scan.ScanContract
-	if contract == nil || contract.Effective == nil || contract.Effective.Scope == nil {
+	if contract == nil {
 		return nil
 	}
 
-	scope := contract.Effective.Scope
-
-	if scope.IncludeNamespaces, err = decryptNamespaceList(scope.IncludeNamespaces, dek); err != nil {
-		return fmt.Errorf("failed to decrypt scan contract includeNamespaces: %w", err)
+	if contract.Source, err = decryptIfEncrypted(contract.Source, dek); err != nil {
+		return fmt.Errorf("failed to decrypt scan contract source: %w", err)
 	}
 
-	if scope.ExcludeNamespaces, err = decryptNamespaceList(scope.ExcludeNamespaces, dek); err != nil {
-		return fmt.Errorf("failed to decrypt scan contract excludedNamespaces: %w", err)
+	for i := range contract.RunnerInputs {
+		if contract.RunnerInputs[i].Source, err = decryptIfEncrypted(contract.RunnerInputs[i].Source, dek); err != nil {
+			return fmt.Errorf("failed to decrypt scan contract runner input source: %w", err)
+		}
+	}
+
+	if contract.Effective != nil && contract.Effective.Scope != nil {
+		scope := contract.Effective.Scope
+
+		if scope.IncludeNamespaces, err = decryptNamespaceList(scope.IncludeNamespaces, dek); err != nil {
+			return fmt.Errorf("failed to decrypt scan contract includeNamespaces: %w", err)
+		}
+
+		if scope.ExcludeNamespaces, err = decryptNamespaceList(scope.ExcludeNamespaces, dek); err != nil {
+			return fmt.Errorf("failed to decrypt scan contract excludedNamespaces: %w", err)
+		}
+	}
+
+	if contract.OrdinaryCLIOverrides != nil && contract.OrdinaryCLIOverrides.Scope != nil {
+		scope := contract.OrdinaryCLIOverrides.Scope
+
+		for _, namespaces := range []*[]string{scope.IncludeNamespaces, scope.ExcludeNamespaces} {
+			if namespaces == nil {
+				continue
+			}
+			if *namespaces, err = decryptNamespaceList(*namespaces, dek); err != nil {
+				return fmt.Errorf("failed to decrypt scan contract override namespaces: %w", err)
+			}
+		}
 	}
 
 	return nil

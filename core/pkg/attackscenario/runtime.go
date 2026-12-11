@@ -3,6 +3,7 @@ package attackscenario
 import (
 	"encoding/json"
 	"math"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +33,20 @@ type ProviderReadiness struct {
 const (
 	ProviderReady       = "READY"
 	ProviderUnavailable = "UNAVAILABLE"
+	// This is a coarse emergency ceiling at the untrusted session boundary.
+	// Provider-specific limits remain much smaller; keeping this ceiling high
+	// prevents an unrelated large-but-bounded inventory from hiding a later
+	// conclusive match while still rejecting million-entry snapshots before any
+	// adapter duplicates or indexes them.
+	maxAttackScenarioResources           = 1 << 16
+	maxAttackScenarioResourceObjectNodes = 1 << 18
+	maxAttackScenarioResourceObjectDepth = 128
+	// A minimal Kubernetes identity has apiVersion, kind, metadata, and
+	// metadata.name map entries. This session-wide budget therefore admits the
+	// maximum resource count when every object is minimal, while bounding the
+	// aggregate traversal and adapter input before CollectInputs materializes it.
+	maxAttackScenarioResourceObjectTotalNodes  = maxAttackScenarioResources * 4
+	maxAttackScenarioRBACBindingSubjectEntries = 16384
 )
 
 type gvrRequirement struct{ group, resource string }
@@ -59,17 +74,18 @@ var (
 // Provider and Binder interfaces. Construction is pure: it only indexes the
 // immutable objects already present in the session.
 type KubescapeRuntime struct {
-	session              *cautils.OPASessionObj
-	resources            map[string]workloadinterface.IMetadata
-	inputs               attackpath.Inputs
-	rbac                 *rbacgraph.Index
-	network              *networkpolicy.Index
-	networkErrs          []error
-	tokenBindings        map[string]attackpath.ServiceAccountBinding
-	readiness            map[string]ProviderReadiness
-	vulnerabilities      VulnerabilitySource
-	scanInfo             *cautils.ScanInfo
-	podInventoryComplete bool
+	session               *cautils.OPASessionObj
+	resources             map[string]workloadinterface.IMetadata
+	inputs                attackpath.Inputs
+	rbac                  *rbacgraph.Index
+	rbacUnavailableReason string
+	network               *networkpolicy.Index
+	networkErrs           []error
+	tokenBindings         map[string]attackpath.ServiceAccountBinding
+	readiness             map[string]ProviderReadiness
+	vulnerabilities       VulnerabilitySource
+	scanInfo              *cautils.ScanInfo
+	podInventoryComplete  bool
 }
 
 type RuntimeInputs struct {
@@ -111,6 +127,17 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 		r.setAllUnavailable("scan_session_unavailable")
 		return r
 	}
+	// Reject an oversized snapshot before any adapter copies, decodes, sorts, or
+	// indexes its contents. Per-provider budgets cannot protect this boundary:
+	// CollectInputs fans the same map out into several engine-specific indexes.
+	if len(session.AllResources) > maxAttackScenarioResources {
+		r.setAllUnavailable("resource_inventory_too_wide")
+		return r
+	}
+	if !resourceObjectsWithinBudget(session.AllResources) {
+		r.setAllUnavailable("resource_object_inventory_too_wide")
+		return r
+	}
 	r.resources = session.AllResources
 	r.inputs = attackpath.CollectInputs(r.resources)
 	if r.inputs.ExposureIndex != nil {
@@ -125,7 +152,11 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 			}
 		}
 	}
-	r.rbac = rbacgraph.NewIndex(r.inputs.Roles, r.inputs.ClusterRoles, r.inputs.RoleBindings, r.inputs.ClusterRoleBindings, r.inputs.ServiceAccounts)
+	if _, complete := rbacgraph.BindingSubjectEntryCountBounded(r.inputs.RoleBindings, r.inputs.ClusterRoleBindings, maxAttackScenarioRBACBindingSubjectEntries); complete {
+		r.rbac = rbacgraph.NewIndex(r.inputs.Roles, r.inputs.ClusterRoles, r.inputs.RoleBindings, r.inputs.ClusterRoleBindings, r.inputs.ServiceAccounts)
+	} else {
+		r.rbacUnavailableReason = "rbac_subject_inventory_too_wide"
+	}
 	if !r.inputs.NetworkPolicyUnavailable {
 		r.network, r.networkErrs = networkpolicy.NewIndex(r.inputs.Policies, r.inputs.NpNS)
 		if r.network != nil {
@@ -140,6 +171,86 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 	}
 	r.computeReadiness()
 	return r
+}
+
+// resourceObjectWithinBudget walks one already-collected Kubernetes object
+// without copying keys, sorting maps, or materializing typed containers. Each
+// container is length-checked against the remaining aggregate budget before
+// visiting its children. The depth bound also fails closed on synthetic cyclic
+// values, which valid JSON-shaped Kubernetes objects cannot contain.
+func resourceObjectWithinBudget(object map[string]any) bool {
+	aggregateRemaining := maxAttackScenarioResourceObjectTotalNodes
+	return resourceObjectWithinBudgets(object, &aggregateRemaining)
+}
+
+func resourceObjectsWithinBudget(resources map[string]workloadinterface.IMetadata) bool {
+	aggregateRemaining := maxAttackScenarioResourceObjectTotalNodes
+	for _, resource := range resources {
+		if resource == nil {
+			continue
+		}
+		if !resourceObjectWithinBudgets(resource.GetObject(), &aggregateRemaining) {
+			return false
+		}
+	}
+	return true
+}
+
+func resourceObjectWithinBudgets(object map[string]any, aggregateRemaining *int) bool {
+	objectRemaining := maxAttackScenarioResourceObjectNodes
+	return visitResourceObject(reflect.ValueOf(object), &objectRemaining, aggregateRemaining, 0)
+}
+
+func visitResourceObject(value reflect.Value, objectRemaining, aggregateRemaining *int, depth int) bool {
+	for value.IsValid() && (value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer) {
+		if value.IsNil() {
+			return true
+		}
+		depth++
+		if depth > maxAttackScenarioResourceObjectDepth {
+			return false
+		}
+		value = value.Elem()
+	}
+	if !value.IsValid() {
+		return true
+	}
+	if depth > maxAttackScenarioResourceObjectDepth {
+		return false
+	}
+
+	switch value.Kind() {
+	case reflect.Map:
+		if value.IsNil() {
+			return true
+		}
+		if value.Len() > *objectRemaining || value.Len() > *aggregateRemaining {
+			return false
+		}
+		*objectRemaining -= value.Len()
+		*aggregateRemaining -= value.Len()
+		iterator := value.MapRange()
+		for iterator.Next() {
+			if !visitResourceObject(iterator.Value(), objectRemaining, aggregateRemaining, depth+1) {
+				return false
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if value.Kind() == reflect.Slice && value.IsNil() {
+			return true
+		}
+		if value.Len() > *objectRemaining || value.Len() > *aggregateRemaining {
+			return false
+		}
+		*objectRemaining -= value.Len()
+		*aggregateRemaining -= value.Len()
+		for i := 0; i < value.Len(); i++ {
+			if !visitResourceObject(value.Index(i), objectRemaining, aggregateRemaining, depth+1) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func mergeUnsupportedPolicies(values ...networkpolicy.UnsupportedPolicies) networkpolicy.UnsupportedPolicies {
@@ -160,6 +271,10 @@ func (r *KubescapeRuntime) setAllUnavailable(reason string) {
 func (r *KubescapeRuntime) computeReadiness() {
 	r.readiness["rbac.directlyAllows"] = r.require("rbac.directlyAllows", rbacRequirements...)
 	if r.inputs.RBACUnavailable {
+		r.readiness["rbac.directlyAllows"] = ProviderReadiness{Provider: "rbac.directlyAllows", Status: ProviderUnavailable, Reason: "rbac_analysis_unavailable"}
+	} else if r.rbacUnavailableReason != "" {
+		r.readiness["rbac.directlyAllows"] = ProviderReadiness{Provider: "rbac.directlyAllows", Status: ProviderUnavailable, Reason: r.rbacUnavailableReason}
+	} else if r.rbac == nil {
 		r.readiness["rbac.directlyAllows"] = ProviderReadiness{Provider: "rbac.directlyAllows", Status: ProviderUnavailable, Reason: "rbac_analysis_unavailable"}
 	}
 	r.readiness["identity.token"] = r.require("identity.token", podRequirement, serviceAccountRequirement)

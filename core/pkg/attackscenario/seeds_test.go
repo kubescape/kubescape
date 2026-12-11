@@ -73,7 +73,18 @@ func TestBuiltInSeedSummaryAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report := Evaluate(defs, fixtureProvider{}, fixtureBinder{}, Options{}, "input", "context")
+	seedNames := map[string]struct{}{
+		"failed-control-on-exposed-service": {},
+		"secret-read-via-operator":          {},
+		"service-account-token-pivot":       {},
+	}
+	seeds := make([]Definition, 0, len(seedNames))
+	for _, def := range defs {
+		if _, ok := seedNames[def.Name]; ok {
+			seeds = append(seeds, def)
+		}
+	}
+	report := Evaluate(seeds, fixtureProvider{}, fixtureBinder{}, Options{}, "input", "context")
 	if report.Summary != (Summary{True: 1, Unknown: 2, Total: 3}) {
 		t.Fatalf("unexpected seed summary: %#v", report.Summary)
 	}

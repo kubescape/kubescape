@@ -233,7 +233,8 @@ Read statically; Calico was not run.
 
 The default tier keeps its default action (`Deny`) unless a collected `Tier` says
 otherwise; no `ClusterNetworkPolicy` or `AdminNetworkPolicy` in the `kube-admin` or
-`kube-baseline` tiers applies (those kinds are not collected or modelled); an
+`kube-baseline` tiers applies (those kinds are detected as unsupported policy,
+which makes every verdict `Unknown`, but are not modelled); an
 endpoint that no policy selects is allowed, as for Kubernetes policies, which
 leaves the profile Calico applies to it unmodelled; and that Calico is the
 cluster's CNI and enforces these policies.

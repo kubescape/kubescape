@@ -214,6 +214,7 @@ func TestImageScanOrchestratorForwardsTargetPlatform(t *testing.T) {
 		require.NotNil(t, result.ScanData)
 		assert.Equal(t, result.Platform, result.ScanData.Platform)
 		assert.Equal(t, result.Image, result.ScanData.Image)
+		assert.Equal(t, result.Image, result.ScanData.RequestedImage)
 		actualPlatforms[result.Platform] = true
 	}
 	assert.Equal(t, map[string]bool{
@@ -224,6 +225,26 @@ func TestImageScanOrchestratorForwardsTargetPlatform(t *testing.T) {
 	mockSvc.mu.Lock()
 	defer mockSvc.mu.Unlock()
 	assert.ElementsMatch(t, []string{"linux/amd64", "linux/arm64"}, mockSvc.platforms["example/app:latest"])
+}
+
+func TestImageScanOrchestratorRecordsRequestedImageAcrossRegistryFallback(t *testing.T) {
+	original := "internal.registry.svc/team/app:v2"
+	mapped := "registry.example.com/team/app:v2"
+	svc := newMockImageScanService(0)
+	svc.errByImage[original] = &net.DNSError{Err: "no such host", Name: "internal.registry.svc"}
+	svc.dataByImage[mapped] = &cautils.ImageScanData{Image: mapped}
+
+	results := NewImageScanOrchestrator(svc, 1).ScanImages(context.Background(), []ImageScanJob{{
+		Image: original, Platform: "linux/arm64",
+		RegistryMapping: map[string]string{"internal.registry.svc": "registry.example.com"},
+	}})
+
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Error)
+	require.NotNil(t, results[0].ScanData)
+	assert.Equal(t, original, results[0].ScanData.RequestedImage)
+	assert.Equal(t, mapped, results[0].ScanData.Image)
+	assert.Equal(t, "linux/arm64", results[0].ScanData.Platform)
 }
 
 func TestImageScanOrchestratorIncludesPlatformInErrors(t *testing.T) {

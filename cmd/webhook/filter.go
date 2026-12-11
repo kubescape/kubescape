@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
 )
 
@@ -148,12 +149,16 @@ func filterAnalysis(a *webhookcoverage.Analysis, opts filterOptions) (*webhookco
 	return out, nil
 }
 
+// matchesWorkloadFilter reports whether wl matches a "Name" or "Kind/Name"
+// filter. The kind may be any short name or plural kubectl accepts (deploy/web,
+// deployments/web), so it selects the same workloads as Deployment/web.
 func matchesWorkloadFilter(wl webhookcoverage.WorkloadAnalysis, filterLower string) bool {
-	if strings.ToLower(wl.Name) == filterLower {
-		return true
+	kind, name, hasKind := strings.Cut(filterLower, "/")
+	if !hasKind {
+		return strings.ToLower(wl.Name) == strings.TrimSpace(filterLower)
 	}
-	kindName := strings.ToLower(wl.Kind + "/" + wl.Name)
-	return kindName == filterLower
+	kind = cautils.NormalizeWorkloadKind(strings.TrimSpace(kind))
+	return strings.EqualFold(wl.Kind, kind) && strings.ToLower(wl.Name) == strings.TrimSpace(name)
 }
 
 func matchesWebhookFilter(config, webhook, filterLower string) bool {

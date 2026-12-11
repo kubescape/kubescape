@@ -36,20 +36,39 @@ func (idx *Index) DirectEscalationEdges(subject Subject, rules []ScopedRule) []E
 	return idx.directEscalationEdges(subject, rules, rewrites)
 }
 
-func (idx *Index) directEscalationEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite) []EscalationEdge {
-	var edges []EscalationEdge
-	edges = append(edges, idx.impersonateEdges(rules)...)
-	edges = append(edges, idx.rewriteEdges(subject, rules, rewrites)...)
-	edges = append(edges, idx.bindVerbEdges(subject, rules)...)
-	edges = append(edges, idx.assignServiceAccountEdges(rules)...)
-	edges = append(edges, idx.mintServiceAccountTokenEdges(rules)...)
+type escalationCandidate struct {
+	edge            EscalationEdge
+	ownerProvenance []EscalationEdge
+}
 
-	out := edges[:0]
-	for _, e := range edges {
-		if e.ToSubject != nil && *e.ToSubject == subject {
+func (idx *Index) directEscalationEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite) []EscalationEdge {
+	candidates := idx.directEscalationCandidates(subject, rules, rewrites)
+	edges := make([]EscalationEdge, 0, len(candidates))
+	for _, c := range candidates {
+		edges = append(edges, c.edge)
+	}
+	return edges
+}
+
+func (idx *Index) directEscalationCandidates(subject Subject, rules []ScopedRule, rewrites []roleRewrite) []escalationCandidate {
+	var candidates []escalationCandidate
+	appendEdges := func(edges []EscalationEdge) {
+		for _, e := range edges {
+			candidates = append(candidates, escalationCandidate{edge: e})
+		}
+	}
+	appendEdges(idx.impersonateEdges(rules))
+	candidates = append(candidates, idx.rewriteEdges(subject, rules, rewrites)...)
+	appendEdges(idx.bindVerbEdges(subject, rules))
+	appendEdges(idx.assignServiceAccountEdges(rules))
+	appendEdges(idx.mintServiceAccountTokenEdges(rules))
+
+	out := candidates[:0]
+	for _, c := range candidates {
+		if c.edge.ToSubject != nil && *c.edge.ToSubject == subject {
 			continue
 		}
-		out = append(out, e)
+		out = append(out, c)
 	}
 	return out
 }

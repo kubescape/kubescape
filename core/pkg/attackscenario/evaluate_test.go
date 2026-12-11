@@ -20,7 +20,10 @@ func (b fixtureBinder) Domain(source string, limit int) Domain {
 		return Domain{Complete: false, Reason: "fixture_collection_incomplete"}
 	}
 	actor := map[string]any{"subject": map[string]any{"username": "actor"}, "namespace": "tenant-a"}
-	operator := map[string]any{"resource_ref": map[string]any{"kind": "ServiceAccount", "namespace": "operators", "name": "controller"}}
+	operator := map[string]any{
+		"kind": "ServiceAccount", "namespace": "operators", "name": "controller",
+		"resource_ref": map[string]any{"kind": "ServiceAccount", "namespace": "operators", "name": "controller"},
+	}
 	crd := map[string]any{"resource_ref": map[string]any{"kind": "CustomResourceDefinition", "name": "widgets.example.io"}}
 	podA := map[string]any{"resource_ref": map[string]any{"kind": "Pod", "namespace": "app", "name": "a"}}
 	podB := map[string]any{"resource_ref": map[string]any{"kind": "Pod", "namespace": "app", "name": "b"}}

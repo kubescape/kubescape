@@ -1,0 +1,19 @@
+$ go test ./core/pkg/prioritize -count=1
+ok      github.com/kubescape/kubescape/v4/core/pkg/prioritize   0.136s
+exit=0
+
+$ go test ./cmd/mcpserver -count=1
+ok      github.com/kubescape/kubescape/v4/cmd/mcpserver 31.981s
+exit=0
+
+$ go test -race -p 1 ./core/pkg/prioritize ./cmd/mcpserver -count=1
+ok      github.com/kubescape/kubescape/v4/core/pkg/prioritize   1.183s
+ok      github.com/kubescape/kubescape/v4/cmd/mcpserver 89.068s
+exit=0
+
+$ go vet -p 1 ./core/pkg/prioritize ./cmd/mcpserver
+exit=0
+
+$ golangci-lint run --concurrency=3 --new-from-patch=6576-lint.patch ./core/pkg/prioritize
+0 issues.
+exit=0

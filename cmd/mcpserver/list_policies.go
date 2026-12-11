@@ -147,8 +147,10 @@ func (e *ambiguousControlAliasError) Error() string {
 // resolveControlsConfigID resolves controlID against the loaded frameworks,
 // preserving exact catalog padding when an exact match exists and otherwise
 // resolving a unique numeric padding alias (for example "C-1" -> "C-0001").
-// Ambiguous aliases across distinct padded controls (such as "C-013" and
-// "C-0013") are rejected explicitly.
+// Case variants of the same padded ID across frameworks (such as "C-0016" and
+// "c-0016") identify the same control and are deduplicated, while ambiguous
+// aliases across distinct padded controls (such as "C-013" and "C-0013") are
+// rejected explicitly.
 func resolveControlsConfigID(controlID string, frameworks []reporthandling.Framework) (string, error) {
 	trimmed := strings.TrimSpace(controlID)
 	if trimmed == "" {
@@ -157,30 +159,36 @@ func resolveControlsConfigID(controlID string, frameworks []reporthandling.Frame
 	exactKey := remediationverify.NormalizeControlID(trimmed)
 	canonKey := fixhandler.NormalizeControlID(trimmed)
 
-	aliasSet := make(map[string]struct{})
+	// Key alias candidates by their case-insensitive, padding-preserving
+	// identity so repeated mixed-case spellings across frameworks collapse to
+	// one control while distinct paddings remain ambiguous.
+	aliasByExact := make(map[string]string)
 	for i := range frameworks {
 		for j := range frameworks[i].Controls {
 			id := strings.TrimSpace(frameworks[i].Controls[j].ControlID)
 			if id == "" {
 				continue
 			}
-			if remediationverify.NormalizeControlID(id) == exactKey {
+			idExact := remediationverify.NormalizeControlID(id)
+			if idExact == exactKey {
 				return id, nil
 			}
 			if fixhandler.NormalizeControlID(id) == canonKey {
-				aliasSet[id] = struct{}{}
+				if prev, exists := aliasByExact[idExact]; !exists || id < prev {
+					aliasByExact[idExact] = id
+				}
 			}
 		}
 	}
 
-	if len(aliasSet) == 1 {
-		for id := range aliasSet {
+	if len(aliasByExact) == 1 {
+		for _, id := range aliasByExact {
 			return id, nil
 		}
 	}
-	if len(aliasSet) > 1 {
-		matches := make([]string, 0, len(aliasSet))
-		for id := range aliasSet {
+	if len(aliasByExact) > 1 {
+		matches := make([]string, 0, len(aliasByExact))
+		for _, id := range aliasByExact {
 			matches = append(matches, id)
 		}
 		sort.Strings(matches)

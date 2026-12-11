@@ -31,6 +31,8 @@ type wtffItem struct {
 	TopFindings []struct {
 		ID           string `json:"id"`
 		Package      string `json:"package"`
+		PackageType  string `json:"package_type"`
+		PURL         string `json:"purl"`
 		Loaded       string `json:"loaded"`
 		LoadedReason string `json:"loaded_reason"`
 		Fixable      bool   `json:"fixable"`
@@ -95,7 +97,25 @@ func callWhatToFixFirst(t *testing.T, reports []*storagev1.VulnerabilityManifest
 
 func callWhatToFixFirstRaw(t *testing.T, reports []*storagev1.VulnerabilityManifest, objects []runtime.Object, args map[string]any, setup ...func(*dynamicfake.FakeDynamicClient)) *mcp.CallToolResult {
 	t.Helper()
+	return callWhatToFixFirstWithSummaries(t, reports, &storagev1.VulnerabilityManifestSummaryList{}, objects, args, setup...)
+}
+
+// callWhatToFixFirstWithSummaries also serves the given summaries; a nil list
+// makes listing them fail.
+func callWhatToFixFirstWithSummaries(t *testing.T, reports []*storagev1.VulnerabilityManifest, summaries *storagev1.VulnerabilityManifestSummaryList, objects []runtime.Object, args map[string]any, setup ...func(*dynamicfake.FakeDynamicClient)) *mcp.CallToolResult {
+	t.Helper()
 	ksServer := newHTTPVulnerabilityExposureServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/vulnerabilitymanifestsummaries" {
+			if summaries == nil {
+				http.Error(w, "storage unavailable", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			page := *summaries
+			page.TypeMeta = metav1.TypeMeta{APIVersion: "spdx.softwarecomposition.kubescape.io/v1beta1", Kind: "VulnerabilityManifestSummaryList"}
+			_ = json.NewEncoder(w).Encode(&page)
+			return
+		}
 		if r.URL.Path != "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/vulnerabilitymanifests" {
 			http.Error(w, "expected a cluster-wide list", http.StatusBadRequest)
 			return
@@ -322,6 +342,82 @@ func TestWhatToFixFirstLoadedMatchesThePackageVersion(t *testing.T) {
 	require.Len(t, out.Items, 1)
 	require.Equal(t, 2, out.Items[0].Findings.Total)
 	require.Equal(t, 1, out.Items[0].Findings.Loaded)
+}
+
+// mavenMatch is a Critical match on the Maven package parser 1.0 in group;
+// group "" leaves the PURL out.
+func mavenMatch(group string) storagev1.Match {
+	m := wtffMatch("CVE-parser", "Critical", "parser", "1.1")
+	m.Artifact.Type = "java-archive"
+	if group != "" {
+		m.Artifact.PURL = "pkg:maven/" + group + "/parser@1.0"
+	}
+	return m
+}
+
+func loadedByPURL(item wtffItem) map[string]string {
+	got := map[string]string{}
+	for _, f := range item.TopFindings {
+		got[f.PURL] = f.Loaded
+	}
+	return got
+}
+
+// Two Maven artifacts share the name, version and CVE but not the group ID.
+// Only the one in the filtered report is loaded; both are ranked.
+func TestWhatToFixFirstLoadedTellsPackagesApartByPURL(t *testing.T) {
+	full := imageReport("sha-web", mavenMatch("org.first"), mavenMatch("org.second"))
+	filtered := workloadReport("prod", "web", "sha-web", true, "complete", mavenMatch("org.first"))
+	out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{filtered, full},
+		[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{"top_findings": 5})
+	require.Len(t, out.Items, 1)
+	require.Equal(t, prioritize.Counts{Total: 2, CriticalHigh: 2, Loaded: 1, LoadedFixable: 1}, out.Items[0].Findings)
+	require.Equal(t, map[string]string{
+		"pkg:maven/org.first/parser@1.0":  "yes",
+		"pkg:maven/org.second/parser@1.0": "no",
+	}, loadedByPURL(out.Items[0]))
+	require.Equal(t, "java-archive", out.Items[0].TopFindings[0].PackageType)
+}
+
+// When the PURLs of the two reports cannot be compared, the full report's
+// entry is "unknown" with a reason, never "yes" or "no". The filtered
+// report's own entry is still "yes".
+func TestWhatToFixFirstLoadedIsUnknownWhenPURLsCannotBeMatched(t *testing.T) {
+	for _, tc := range []struct{ name, filtered, full string }{
+		{"no PURL in the filtered report", "", "org.first"},
+		{"no PURL in the image report", "org.first", ""},
+		{"PURL written differently", "org.first", "org.first.renamed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			full := imageReport("sha-web", mavenMatch(tc.full))
+			filtered := workloadReport("prod", "web", "sha-web", true, "complete", mavenMatch(tc.filtered))
+			out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{filtered, full},
+				[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{"top_findings": 5})
+			require.Len(t, out.Items, 1)
+			require.Equal(t, 2, out.Items[0].Findings.Total)
+			require.Equal(t, 1, out.Items[0].Findings.Loaded)
+			reasons := map[string]string{}
+			for _, f := range out.Items[0].TopFindings {
+				reasons[f.PURL] = f.LoadedReason
+			}
+			require.Equal(t, map[string]string{mavenMatch(tc.filtered).Artifact.PURL: "", mavenMatch(tc.full).Artifact.PURL: loadedReasonPURL}, reasons)
+			require.Equal(t, map[string]string{mavenMatch(tc.filtered).Artifact.PURL: "yes", mavenMatch(tc.full).Artifact.PURL: "unknown"}, loadedByPURL(out.Items[0]))
+		})
+	}
+}
+
+// A vulnerability only the filtered report holds (its scan used a newer
+// database, say) is ranked as loaded instead of being dropped.
+func TestWhatToFixFirstRanksVulnerabilitiesOnlyTheFilteredReportHolds(t *testing.T) {
+	full := imageReport("sha-web", wtffMatch("CVE-old", "High", "curl", ""))
+	filtered := workloadReport("prod", "web", "sha-web", true, "complete", wtffMatch("CVE-new", "Critical", "openssl", "3.0.1"))
+	out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{filtered, full},
+		[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{"top_findings": 5})
+	require.Len(t, out.Items, 1)
+	require.Equal(t, prioritize.Counts{Total: 2, CriticalHigh: 2, Loaded: 1, LoadedFixable: 1}, out.Items[0].Findings)
+	require.Equal(t, "CVE-new", out.Items[0].TopFindings[0].ID)
+	require.Equal(t, "yes", out.Items[0].TopFindings[0].Loaded)
+	require.Equal(t, "no", out.Items[0].TopFindings[1].Loaded)
 }
 
 // A Gateway API route in another namespace points at the workload's Service,

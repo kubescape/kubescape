@@ -93,6 +93,9 @@ func DecryptReport(data, masterKey []byte) ([]byte, error) {
 	if err := decryptor.decryptScanCoverage(); err != nil {
 		return nil, err
 	}
+	if err := decryptor.decryptVulnerabilityImages(); err != nil {
+		return nil, err
+	}
 	if err := decryptor.validateNoEncryptedValues(); err != nil {
 		return nil, err
 	}
@@ -1175,6 +1178,51 @@ func isRBACSubject(workload workloadinterface.IMetadata) bool {
 
 // validateNoEncryptedValues fails closed if any ciphertext remains outside the
 // intentionally wrapped DEK after all supported fields have been restored.
+// decryptVulnerabilityImages restores the image names a --scan-images report
+// lists in summaryDetails.vulnerabilities.images, which the JSON printer copies
+// from the encrypted image scan data. Every other field is kept as it is.
+func (d *reportDecryptor) decryptVulnerabilityImages() error {
+	summaryRaw, ok := d.report["summaryDetails"]
+	if !ok || isJSONNull(summaryRaw) {
+		return nil
+	}
+	summary, err := decodeObject(summaryRaw, "summaryDetails")
+	if err != nil {
+		return err
+	}
+	vulnerabilitiesRaw, ok := summary["vulnerabilities"]
+	if !ok || isJSONNull(vulnerabilitiesRaw) {
+		return nil
+	}
+	vulnerabilities, err := decodeObject(vulnerabilitiesRaw, "summaryDetails.vulnerabilities")
+	if err != nil {
+		return err
+	}
+	imagesRaw, ok := vulnerabilities["images"]
+	if !ok || isJSONNull(imagesRaw) {
+		return nil
+	}
+	var images []string
+	if err := json.Unmarshal(imagesRaw, &images); err != nil {
+		return fmt.Errorf("failed to parse summaryDetails.vulnerabilities.images: %w", err)
+	}
+	for i := range images {
+		if images[i], err = decryptIfEncrypted(images[i], d.dek); err != nil {
+			return fmt.Errorf("failed to decrypt summaryDetails.vulnerabilities.images: %w", err)
+		}
+	}
+	if vulnerabilities["images"], err = json.Marshal(images); err != nil {
+		return fmt.Errorf("failed to marshal summaryDetails.vulnerabilities.images: %w", err)
+	}
+	if summary["vulnerabilities"], err = json.Marshal(vulnerabilities); err != nil {
+		return fmt.Errorf("failed to marshal summaryDetails.vulnerabilities: %w", err)
+	}
+	if d.report["summaryDetails"], err = json.Marshal(summary); err != nil {
+		return fmt.Errorf("failed to marshal summaryDetails: %w", err)
+	}
+	return nil
+}
+
 func (d *reportDecryptor) validateNoEncryptedValues() error {
 	data, err := json.Marshal(d.report)
 	if err != nil {
@@ -1202,6 +1250,11 @@ func findEncryptedValue(value any, path []any) (string, bool) {
 	case map[string]any:
 		for key, child := range current {
 			childPath := append(append([]any(nil), path...), key)
+			// A map keyed by encrypted values (namespace counts, for one)
+			// keeps its ciphertext in the key.
+			if strings.Contains(key, prefix) {
+				return formatReportPath(childPath), true
+			}
 			if encryptedPath, found := findEncryptedValue(child, childPath); found {
 				return encryptedPath, true
 			}
@@ -1305,10 +1358,16 @@ func decodeObjectArray(data []byte, context string) ([]rawObject, error) {
 // element, which matches the currently supported string-array metadata and
 // source fields. Unknown fields inside future arrays of objects would not be
 // preserved by this helper.
+// replacedNotMerged lists objects whose keys are themselves encrypted, such as
+// the namespace counts in cluster metadata. Merging the decrypted object into
+// the original would keep every ciphertext key next to its plaintext one, so
+// the decrypted object replaces the original.
+var replacedNotMerged = map[string]bool{"namespaceToNumberOfResources": true}
+
 func mergeKnownObject(original, known rawObject, context string) (rawObject, error) {
 	for key, knownValue := range known {
 		originalValue, exists := original[key]
-		if !exists || isJSONNull(originalValue) || isJSONNull(knownValue) {
+		if replacedNotMerged[key] || !exists || isJSONNull(originalValue) || isJSONNull(knownValue) {
 			original[key] = knownValue
 			continue
 		}
