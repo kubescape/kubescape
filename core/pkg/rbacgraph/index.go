@@ -193,9 +193,10 @@ func (idx *Index) DirectRules(subject Subject) []ScopedRule {
 
 // DirectRulesBounded returns the direct rules granted to subject without
 // expanding the same role reference repeatedly. maxRules independently bounds
-// both the number of returned rules and the number of distinct grants visited.
-// The latter keeps empty-role fanout from growing the deduplication map without
-// bound while preserving maxRules as the returned-rule limit.
+// the number of returned rules, distinct grants, and binding index entries
+// visited. The latter two keep empty, duplicate, and dangling-role fanout from
+// consuming unbounded query work while preserving maxRules as the
+// returned-rule limit.
 //
 // A ClusterRole granted through RoleBindings in different namespaces remains
 // distinct because the effective namespace is part of the grant identity.
@@ -212,8 +213,19 @@ type directGrantKey struct {
 func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants bool) ([]ScopedRule, bool) {
 	var out []ScopedRule
 	var seen map[directGrantKey]struct{}
+	bindingEntriesVisited := 0
 	if deduplicateGrants {
 		seen = make(map[directGrantKey]struct{})
+	}
+	visitBindingEntry := func() bool {
+		if !deduplicateGrants || maxRules < 0 {
+			return true
+		}
+		if bindingEntriesVisited >= maxRules {
+			return false
+		}
+		bindingEntriesVisited++
+		return true
 	}
 	appendGrant := func(key directGrantKey, rules []rbacv1.PolicyRule) bool {
 		if deduplicateGrants {
@@ -237,6 +249,9 @@ func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants b
 	}
 	for _, subjectKey := range directBindingSubjectKeys(subject) {
 		for _, crb := range idx.clusterRoleBindingsBySubject[subjectKey] {
+			if !visitBindingEntry() {
+				return nil, true
+			}
 			if cr, ok := idx.clusterRoles[crb.RoleRef.Name]; ok {
 				if !appendGrant(directGrantKey{kind: "ClusterRole", name: cr.Name}, cr.Rules) {
 					return nil, true
@@ -246,6 +261,9 @@ func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants b
 	}
 	for _, subjectKey := range directBindingSubjectKeys(subject) {
 		for _, rb := range idx.roleBindingsBySubject[subjectKey] {
+			if !visitBindingEntry() {
+				return nil, true
+			}
 			switch rb.RoleRef.Kind {
 			case "Role":
 				if r, ok := idx.roles[roleKey(rb.Namespace, rb.RoleRef.Name)]; ok {

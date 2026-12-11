@@ -18,13 +18,71 @@ func TestDirectRulesBoundedDeduplicatesGrantBeforeRuleExpansion(t *testing.T) {
 	}
 	idx := NewIndex(nil, []rbacv1.ClusterRole{clusterRole("reader", rules...)}, nil, bindings, nil)
 
-	got, truncated := idx.DirectRulesBounded(sa("dev", "actor"), len(rules))
+	got, truncated := idx.DirectRulesBounded(sa("dev", "actor"), len(bindings))
 	if truncated || len(got) != len(rules) {
 		t.Fatalf("bounded direct rules = (%d rules, truncated=%t), want %d unique rules", len(got), truncated, len(rules))
 	}
 	got, truncated = idx.DirectRulesBounded(sa("dev", "actor"), len(rules)-1)
 	if !truncated || len(got) != 0 {
 		t.Fatalf("over-budget direct rules = (%d rules, truncated=%t), want early rejection", len(got), truncated)
+	}
+}
+
+func TestDirectRulesBoundedRejectsDuplicateBindingFanout(t *testing.T) {
+	reader := clusterRole("reader", rule([]string{""}, []string{"secrets"}, []string{"get"}, nil))
+	bindings := []rbacv1.ClusterRoleBinding{
+		clusterRoleBinding("reader-a", "reader", saSubject("dev", "actor")),
+		clusterRoleBinding("reader-b", "reader", saSubject("dev", "actor")),
+		clusterRoleBinding("reader-c", "reader", saSubject("dev", "actor")),
+	}
+
+	idx := NewIndex(nil, []rbacv1.ClusterRole{reader}, nil, bindings[:2], nil)
+	got, truncated := idx.DirectRulesBounded(sa("dev", "actor"), 2)
+	if truncated || len(got) != 1 {
+		t.Fatalf("at-budget duplicate bindings = (%d rules, truncated=%t), want one deduplicated rule", len(got), truncated)
+	}
+
+	idx = NewIndex(nil, []rbacv1.ClusterRole{reader}, nil, bindings, nil)
+	got, truncated = idx.DirectRulesBounded(sa("dev", "actor"), 2)
+	if !truncated || len(got) != 0 {
+		t.Fatalf("over-budget duplicate bindings = (%d rules, truncated=%t), want early rejection", len(got), truncated)
+	}
+}
+
+func TestDirectRulesBoundedRejectsMissingRoleRefFanout(t *testing.T) {
+	bindings := []rbacv1.RoleBinding{
+		roleBinding("dev", "missing-a", "Role", "missing", saSubject("dev", "actor")),
+		roleBinding("dev", "missing-b", "Role", "missing", saSubject("dev", "actor")),
+		roleBinding("dev", "missing-c", "Role", "missing", saSubject("dev", "actor")),
+	}
+
+	idx := NewIndex(nil, nil, bindings[:2], nil, nil)
+	got, truncated := idx.DirectRulesBounded(sa("dev", "actor"), 2)
+	if truncated || len(got) != 0 {
+		t.Fatalf("at-budget dangling bindings = (%d rules, truncated=%t), want complete empty result", len(got), truncated)
+	}
+
+	idx = NewIndex(nil, nil, bindings, nil, nil)
+	got, truncated = idx.DirectRulesBounded(sa("dev", "actor"), 2)
+	if !truncated || len(got) != 0 {
+		t.Fatalf("over-budget dangling bindings = (%d rules, truncated=%t), want early rejection", len(got), truncated)
+	}
+}
+
+func TestDirectRulesBoundedSharesBindingVisitBudgetAcrossBindingKinds(t *testing.T) {
+	clusterBinding := clusterRoleBinding("missing-cluster", "missing", saSubject("dev", "actor"))
+	namespacedBinding := roleBinding("dev", "missing-role", "Role", "missing", saSubject("dev", "actor"))
+
+	idx := NewIndex(nil, nil, nil, []rbacv1.ClusterRoleBinding{clusterBinding}, nil)
+	got, truncated := idx.DirectRulesBounded(sa("dev", "actor"), 1)
+	if truncated || len(got) != 0 {
+		t.Fatalf("one dangling cluster binding = (%d rules, truncated=%t), want complete empty result", len(got), truncated)
+	}
+
+	idx = NewIndex(nil, nil, []rbacv1.RoleBinding{namespacedBinding}, []rbacv1.ClusterRoleBinding{clusterBinding}, nil)
+	got, truncated = idx.DirectRulesBounded(sa("dev", "actor"), 1)
+	if !truncated || len(got) != 0 {
+		t.Fatalf("cross-kind binding fanout = (%d rules, truncated=%t), want shared-budget rejection", len(got), truncated)
 	}
 }
 
