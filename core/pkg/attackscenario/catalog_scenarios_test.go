@@ -158,3 +158,11 @@ func TestCatalogImpactAndControlPlaneScenarios(t *testing.T) {
 		"aggregated-api-backend-control":           false,
 	})
 }
+
+func TestCatalogControllerDelegationScenarios(t *testing.T) {
+	assertCatalogScenarioVerdicts(t, map[string]bool{
+		"controller-generated-overprivileged-identity":       false,
+		"cross-namespace-reference-without-delegation-grant": false,
+		"controller-user-input-to-local-resource-read":       true,
+	})
+}

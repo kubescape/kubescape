@@ -29,6 +29,9 @@ var (
 	cronJobRequirement               = gvrRequirement{"batch", "cronjobs"}
 	jobRequirement                   = gvrRequirement{"batch", "jobs"}
 	apiServiceRequirement            = gvrRequirement{"apiregistration.k8s.io", "apiservices"}
+	secretRequirement                = gvrRequirement{"", "secrets"}
+	configMapRequirement             = gvrRequirement{"", "configmaps"}
+	gatewayRequirement               = gvrRequirement{"gateway.networking.k8s.io", "gateways"}
 )
 
 func (r *KubescapeRuntime) requireCatalogScope() *FactResult {
@@ -959,18 +962,13 @@ func integralValue(value any) (int64, bool) {
 }
 
 func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) FactResult {
-	if result := r.requireCatalogResources("reference.crossNamespaceWithoutGrant", referenceGrantRequirement); result != nil {
+	if result := r.requireCatalogScope(); result != nil {
 		return *result
 	}
-	grantInventoryRemaining := maxAttackScenarioCatalogNodes
-	grants, complete := r.catalogResourcesBounded("ReferenceGrant", "gateway.networking.k8s.io", &grantInventoryRemaining)
-	if !complete {
-		return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
-	}
+	var grants []workloadinterface.IMetadata
 	grantsByNamespace := make(map[string][]workloadinterface.IMetadata)
-	for _, grant := range grants {
-		grantsByNamespace[grant.GetNamespace()] = append(grantsByNamespace[grant.GetNamespace()], grant)
-	}
+	grantInventoryReady := false
+	grantInventoryRemaining := maxAttackScenarioCatalogNodes
 	remaining := maxAttackScenarioCatalogNodes
 	grantInventoryIncomplete := false
 	referenceInventoryIncomplete := false
@@ -1002,6 +1000,28 @@ func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) Fac
 		}
 		resourceComplete := true
 		for _, reference := range references {
+			targetExists, targetComplete, targetReason := r.referenceTargetExists(reference)
+			if !targetComplete {
+				return unknownFact(targetReason, map[string]any{
+					"targetGroup": reference.group, "targetKind": reference.kind,
+				})
+			}
+			if !targetExists {
+				continue
+			}
+			if !grantInventoryReady {
+				if readiness := r.require("reference.crossNamespaceWithoutGrant", referenceGrantRequirement); readiness.Status != ProviderReady {
+					return unknownFact(readiness.Reason, map[string]any{"fact": "reference.crossNamespaceWithoutGrant"})
+				}
+				grants, complete = r.catalogResourcesBounded("ReferenceGrant", "gateway.networking.k8s.io", &grantInventoryRemaining)
+				if !complete {
+					return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+				}
+				for _, grant := range grants {
+					grantsByNamespace[grant.GetNamespace()] = append(grantsByNamespace[grant.GetNamespace()], grant)
+				}
+				grantInventoryReady = true
+			}
 			granted, complete := referenceGranted(grantsByNamespace[reference.namespace], resource, reference, &resourceRemaining)
 			if !complete {
 				grantInventoryIncomplete = true
@@ -1080,6 +1100,36 @@ func (r *KubescapeRuntime) referenceSourceCoverageComplete(resources []workloadi
 		}
 	}
 	return true, ""
+}
+
+func (r *KubescapeRuntime) referenceTargetExists(reference crossNamespaceReference) (exists, complete bool, reason string) {
+	var requirement gvrRequirement
+	switch {
+	case reference.group == "" && reference.kind == "Service":
+		requirement = serviceRequirement
+	case reference.group == "" && reference.kind == "Secret":
+		requirement = secretRequirement
+	case reference.group == "" && reference.kind == "ConfigMap":
+		requirement = configMapRequirement
+	case reference.group == "gateway.networking.k8s.io" && reference.kind == "Gateway":
+		requirement = gatewayRequirement
+	default:
+		return false, false, "reference_target_inventory_unsupported"
+	}
+	if state := r.require("reference.target", requirement); state.Status != ProviderReady {
+		return false, false, state.Reason
+	}
+	remaining := maxAttackScenarioCatalogNodes
+	targets, complete := r.catalogResourcesBounded(reference.kind, reference.group, &remaining)
+	if !complete {
+		return false, false, "reference_target_inventory_too_wide"
+	}
+	for _, target := range targets {
+		if target.GetNamespace() == reference.namespace && target.GetName() == reference.name {
+			return true, true, ""
+		}
+	}
+	return false, true, ""
 }
 
 func (r *KubescapeRuntime) evaluateGeneratedIdentity(_ map[string]any) FactResult {
@@ -2266,18 +2316,17 @@ type crossNamespaceReference struct {
 	name      string
 	kind      string
 	group     string
-	typed     bool
 }
 
 func crossNamespaceReferences(value any, sourceNamespace string, remaining *int) ([]crossNamespaceReference, bool) {
 	return crossNamespaceReferencesForSource(value, sourceNamespace, remaining, false)
 }
 
-func crossNamespaceReferencesForSource(value any, sourceNamespace string, remaining *int, gatewayAPI bool) ([]crossNamespaceReference, bool) {
-	return crossNamespaceReferencesAt(value, sourceNamespace, remaining, "", gatewayAPI)
+func crossNamespaceReferencesForSource(value any, sourceNamespace string, remaining *int, _ bool) ([]crossNamespaceReference, bool) {
+	return crossNamespaceReferencesAt(value, sourceNamespace, "", remaining)
 }
 
-func crossNamespaceReferencesAt(value any, sourceNamespace string, remaining *int, path string, gatewayAPI bool) ([]crossNamespaceReference, bool) {
+func crossNamespaceReferencesAt(value any, sourceNamespace, field string, remaining *int) ([]crossNamespaceReference, bool) {
 	if !consumeCatalogNodes(remaining, 1) {
 		return nil, false
 	}
@@ -2289,30 +2338,23 @@ func crossNamespaceReferencesAt(value any, sourceNamespace string, remaining *in
 		if len(value) > *remaining {
 			return nil, false
 		}
-		namespace, _ := value["namespace"].(string)
-		name, _ := value["name"].(string)
-		if name == "" {
-			name, _ = value["secretName"].(string)
-		}
-		if name == "" {
-			name, _ = value["serviceName"].(string)
-		}
-		if namespace != "" && namespace != sourceNamespace && name != "" {
-			kind, _ := value["kind"].(string)
-			group, _ := value["group"].(string)
-			typed := kind != "" || group != ""
-			if gatewayAPI && strings.Contains(path, "backendRef") {
-				if kind == "" {
-					kind = "Service"
-				}
-				typed = true
-			} else if gatewayAPI && strings.Contains(path, "certificateRef") {
-				if kind == "" {
-					kind = "Secret"
-				}
-				typed = true
+		if referenceField(field) {
+			namespace, _ := value["namespace"].(string)
+			name, _ := value["name"].(string)
+			if name == "" {
+				name, _ = value["secretName"].(string)
 			}
-			references = append(references, crossNamespaceReference{namespace: namespace, name: name, kind: kind, group: group, typed: typed})
+			if name == "" {
+				name, _ = value["serviceName"].(string)
+			}
+			if namespace != "" && namespace != sourceNamespace && name != "" {
+				kind, _ := value["kind"].(string)
+				group, _ := value["group"].(string)
+				kind, group = referenceDefaults(field, kind, group)
+				if kind != "" {
+					references = append(references, crossNamespaceReference{namespace: namespace, name: name, kind: kind, group: group})
+				}
+			}
 		}
 		keys := make([]string, 0, len(value))
 		for key := range value {
@@ -2320,11 +2362,7 @@ func crossNamespaceReferencesAt(value any, sourceNamespace string, remaining *in
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			childPath := key
-			if path != "" {
-				childPath = path + "." + key
-			}
-			children, complete := crossNamespaceReferencesAt(value[key], sourceNamespace, remaining, childPath, gatewayAPI)
+			children, complete := crossNamespaceReferencesAt(value[key], sourceNamespace, key, remaining)
 			if !complete {
 				return nil, false
 			}
@@ -2335,7 +2373,7 @@ func crossNamespaceReferencesAt(value any, sourceNamespace string, remaining *in
 			return nil, false
 		}
 		for _, child := range value {
-			children, complete := crossNamespaceReferencesAt(child, sourceNamespace, remaining, path, gatewayAPI)
+			children, complete := crossNamespaceReferencesAt(child, sourceNamespace, field, remaining)
 			if !complete {
 				return nil, false
 			}
@@ -2343,6 +2381,34 @@ func crossNamespaceReferencesAt(value any, sourceNamespace string, remaining *in
 		}
 	}
 	return references, true
+}
+
+func referenceField(field string) bool {
+	field = strings.ToLower(strings.TrimSpace(field))
+	return strings.HasSuffix(field, "ref") || strings.HasSuffix(field, "refs") ||
+		field == "backends" || field == "parents"
+}
+
+func referenceDefaults(field, kind, group string) (string, string) {
+	field = strings.ToLower(strings.TrimSpace(field))
+	// Gateway parentRefs are authorized by the target Gateway listener's
+	// allowedRoutes policy, not by ReferenceGrant.
+	if field == "parentref" || field == "parentrefs" || field == "parents" {
+		return "", group
+	}
+	if kind != "" {
+		return kind, group
+	}
+	switch field {
+	case "backendref", "backendrefs", "backends", "serviceref", "servicerefs":
+		return "Service", group
+	case "certificateref", "certificaterefs", "secretref", "secretrefs":
+		return "Secret", group
+	case "configmapref", "configmaprefs":
+		return "ConfigMap", group
+	default:
+		return "", group
+	}
 }
 
 func referenceGranted(grants []workloadinterface.IMetadata, source workloadinterface.IMetadata, reference crossNamespaceReference, remaining *int) (bool, bool) {
@@ -2387,13 +2453,7 @@ func referenceGranted(grants []workloadinterface.IMetadata, source workloadinter
 			group, _ := row["group"].(string)
 			kind, _ := row["kind"].(string)
 			name, hasName := row["name"].(string)
-			groupMatches := reference.group == "" || group == reference.group
-			kindMatches := reference.kind == "" || kind == reference.kind
-			if reference.typed {
-				groupMatches = group == reference.group
-				kindMatches = kind == reference.kind
-			}
-			if groupMatches && kindMatches && (!hasName || name == "" || name == reference.name) {
+			if group == reference.group && kind == reference.kind && (!hasName || name == "" || name == reference.name) {
 				return true, true
 			}
 		}
