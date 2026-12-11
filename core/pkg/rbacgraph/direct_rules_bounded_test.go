@@ -163,3 +163,64 @@ func TestDirectRulesNormalizesUserAndGroupLookupNamespaces(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectRulesBatchBoundedChargesBindingVisits(t *testing.T) {
+	bindings := []rbacv1.ClusterRoleBinding{
+		clusterRoleBinding("missing-a", "missing", saSubject("dev", "actor")),
+		clusterRoleBinding("missing-b", "missing", saSubject("dev", "actor")),
+	}
+	idx := NewIndex(nil, nil, nil, bindings, nil)
+	subject := sa("dev", "actor")
+
+	got := idx.DirectRulesBatchBounded([]Subject{subject}, 1)[subject]
+	if !got.Truncated || len(got.Rules) != 0 {
+		t.Fatalf("one-unit batch = (%d rules, truncated=%t), want binding-visit truncation", len(got.Rules), got.Truncated)
+	}
+	got = idx.DirectRulesBatchBounded([]Subject{subject}, 2)[subject]
+	if got.Truncated || len(got.Rules) != 0 {
+		t.Fatalf("two-unit batch = (%d rules, truncated=%t), want complete empty result", len(got.Rules), got.Truncated)
+	}
+}
+
+func TestDirectRulesBatchBoundedPreservesSmallLaterGrant(t *testing.T) {
+	wideRules := make([]rbacv1.PolicyRule, 5)
+	for i := range wideRules {
+		wideRules[i] = rule([]string{""}, []string{fmt.Sprintf("resource-%d", i)}, []string{"get"}, nil)
+	}
+	readerRule := rule([]string{""}, []string{"secrets"}, []string{"get"}, nil)
+	wide := sa("dev", "a-wide")
+	reader := sa("dev", "z-reader")
+	idx := NewIndex(nil, []rbacv1.ClusterRole{
+		clusterRole("wide", wideRules...),
+		clusterRole("reader", readerRule),
+	}, nil, []rbacv1.ClusterRoleBinding{
+		clusterRoleBinding("wide", "wide", saSubject("dev", "a-wide")),
+		clusterRoleBinding("reader", "reader", saSubject("dev", "z-reader")),
+	}, nil)
+
+	got := idx.DirectRulesBatchBounded([]Subject{wide, reader}, 8)
+	if !got[wide].Truncated {
+		t.Fatal("wide subject was complete, want bounded truncation")
+	}
+	if got[reader].Truncated || len(got[reader].Rules) != 1 || got[reader].Rules[0].Rule.Resources[0] != "secrets" {
+		t.Fatalf("later reader = %+v, want one complete Secret rule", got[reader])
+	}
+}
+
+func TestDirectRulesBatchBoundedDoesNotReturnUnbudgetedWideRule(t *testing.T) {
+	names := make([]string, 128)
+	for i := range names {
+		names[i] = fmt.Sprintf("secret-%03d", i)
+	}
+	subject := sa("dev", "actor")
+	idx := NewIndex(nil, []rbacv1.ClusterRole{
+		clusterRole("wide", rule([]string{""}, []string{"secrets"}, []string{"get"}, names)),
+	}, nil, []rbacv1.ClusterRoleBinding{
+		clusterRoleBinding("wide", "wide", saSubject("dev", "actor")),
+	}, nil)
+
+	got := idx.DirectRulesBatchBounded([]Subject{subject}, 2)[subject]
+	if !got.Truncated || len(got.Rules) != 0 {
+		t.Fatalf("wide batch = (%d rules, truncated=%t), want early rejection without returning the unbudgeted rule", len(got.Rules), got.Truncated)
+	}
+}

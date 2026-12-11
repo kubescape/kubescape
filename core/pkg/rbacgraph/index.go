@@ -213,6 +213,207 @@ func (idx *Index) DirectRulesBounded(subject Subject, maxRules int) ([]ScopedRul
 	return idx.directRules(subject, maxRules, true)
 }
 
+// BoundedDirectRules is one subject's result from DirectRulesBatchBounded.
+// Truncated is true when the shared traversal budget could not visit every
+// indexed binding and rule payload that may grant the subject permissions.
+type BoundedDirectRules struct {
+	Rules     []ScopedRule
+	Truncated bool
+}
+
+type directRulesBatchState struct {
+	subject Subject
+	keys    []Subject
+
+	keyIndex            int
+	clusterBindingIndex int
+	roleBindingIndex    int
+
+	pendingRules     []rbacv1.PolicyRule
+	pendingRuleIndex int
+	pendingNamespace string
+
+	seen      map[directGrantKey]struct{}
+	result    BoundedDirectRules
+	completed bool
+}
+
+func (state *directRulesBatchState) pendingRuleCount() int {
+	return len(state.pendingRules) - state.pendingRuleIndex
+}
+
+func (state *directRulesBatchState) pendingRuleCost() int {
+	rule := state.pendingRules[state.pendingRuleIndex]
+	return 1 + len(rule.Verbs) + len(rule.APIGroups) + len(rule.Resources) + len(rule.ResourceNames)
+}
+
+func (state *directRulesBatchState) hasRemainingBinding(idx *Index) bool {
+	for keyIndex := state.keyIndex; keyIndex < len(state.keys); keyIndex++ {
+		key := state.keys[keyIndex]
+		clusterStart := 0
+		roleStart := 0
+		if keyIndex == state.keyIndex {
+			clusterStart = state.clusterBindingIndex
+			roleStart = state.roleBindingIndex
+		}
+		if clusterStart < len(idx.clusterRoleBindingsBySubject[key]) || roleStart < len(idx.roleBindingsBySubject[key]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (state *directRulesBatchState) visitOneBinding(idx *Index, remaining *int) {
+	for state.keyIndex < len(state.keys) {
+		key := state.keys[state.keyIndex]
+		clusterBindings := idx.clusterRoleBindingsBySubject[key]
+		if state.clusterBindingIndex < len(clusterBindings) {
+			binding := clusterBindings[state.clusterBindingIndex]
+			state.clusterBindingIndex++
+			(*remaining)--
+			if role, ok := idx.clusterRoles[binding.RoleRef.Name]; ok {
+				state.startGrant(directGrantKey{kind: "ClusterRole", name: role.Name}, role.Rules)
+			}
+			return
+		}
+
+		roleBindings := idx.roleBindingsBySubject[key]
+		if state.roleBindingIndex < len(roleBindings) {
+			binding := roleBindings[state.roleBindingIndex]
+			state.roleBindingIndex++
+			(*remaining)--
+			switch binding.RoleRef.Kind {
+			case "Role":
+				if role, ok := idx.roles[roleKey(binding.Namespace, binding.RoleRef.Name)]; ok {
+					state.startGrant(directGrantKey{kind: "Role", name: role.Name, namespace: binding.Namespace}, role.Rules)
+				}
+			case "ClusterRole":
+				if role, ok := idx.clusterRoles[binding.RoleRef.Name]; ok {
+					state.startGrant(directGrantKey{kind: "ClusterRole", name: role.Name, namespace: binding.Namespace}, role.Rules)
+				}
+			}
+			return
+		}
+
+		state.keyIndex++
+		state.clusterBindingIndex = 0
+		state.roleBindingIndex = 0
+	}
+	state.completed = true
+}
+
+func (state *directRulesBatchState) startGrant(key directGrantKey, rules []rbacv1.PolicyRule) {
+	if _, duplicate := state.seen[key]; duplicate {
+		return
+	}
+	state.seen[key] = struct{}{}
+	state.pendingRules = rules
+	state.pendingRuleIndex = 0
+	state.pendingNamespace = key.namespace
+}
+
+func (state *directRulesBatchState) visitOneRule(remaining *int) {
+	rule := state.pendingRules[state.pendingRuleIndex]
+	state.pendingRuleIndex++
+	cost := 1 + len(rule.Verbs) + len(rule.APIGroups) + len(rule.Resources) + len(rule.ResourceNames)
+	if cost > *remaining {
+		// Inspecting the rule's fixed-size slice headers is itself bounded. Keep
+		// one unit charged while avoiding the payload walk, allocation, and any
+		// later evaluation of an unbudgeted rule.
+		(*remaining)--
+		state.result.Truncated = true
+	} else {
+		*remaining -= cost
+		state.result.Rules = append(state.result.Rules, ScopedRule{Rule: rule, Namespace: state.pendingNamespace})
+	}
+	if state.pendingRuleIndex == len(state.pendingRules) {
+		state.pendingRules = nil
+		state.pendingRuleIndex = 0
+		state.pendingNamespace = ""
+	}
+}
+
+// DirectRulesBatchBounded resolves direct grants for a set of subjects under
+// one shared traversal budget. Each round visits at most one indexed binding
+// and one rule payload per active subject. Small grants are evaluated before
+// wider grants discovered in the same round, so one wide identity cannot make
+// the result depend on subject ordering while later identities still fit.
+// Binding index entries and rule fields both consume the same budget.
+func (idx *Index) DirectRulesBatchBounded(subjects []Subject, maxWork int) map[Subject]BoundedDirectRules {
+	results := make(map[Subject]BoundedDirectRules, len(subjects))
+	if maxWork <= 0 {
+		for _, subject := range subjects {
+			results[subject] = BoundedDirectRules{Truncated: true}
+		}
+		return results
+	}
+
+	states := make([]*directRulesBatchState, 0, len(subjects))
+	seenSubjects := make(map[Subject]struct{}, len(subjects))
+	for _, subject := range subjects {
+		if _, duplicate := seenSubjects[subject]; duplicate {
+			continue
+		}
+		seenSubjects[subject] = struct{}{}
+		states = append(states, &directRulesBatchState{
+			subject: subject,
+			keys:    directBindingSubjectKeys(subject),
+			seen:    make(map[directGrantKey]struct{}),
+		})
+	}
+	sort.Slice(states, func(i, j int) bool { return states[i].subject.String() < states[j].subject.String() })
+	allStates := append([]*directRulesBatchState(nil), states...)
+
+	remaining := maxWork
+	for remaining > 0 && len(states) > 0 {
+		active := states[:0]
+		pending := make([]*directRulesBatchState, 0, len(states))
+		for _, state := range states {
+			if state.pendingRuleCount() == 0 && !state.completed && remaining > 0 {
+				state.visitOneBinding(idx, &remaining)
+				if state.pendingRuleCount() == 0 && !state.hasRemainingBinding(idx) {
+					state.completed = true
+				}
+			}
+			if state.pendingRuleCount() > 0 {
+				pending = append(pending, state)
+			}
+			if !state.completed || state.pendingRuleCount() > 0 {
+				active = append(active, state)
+			}
+		}
+		sort.SliceStable(pending, func(i, j int) bool {
+			if pending[i].pendingRuleCost() != pending[j].pendingRuleCost() {
+				return pending[i].pendingRuleCost() < pending[j].pendingRuleCost()
+			}
+			if pending[i].pendingRuleCount() != pending[j].pendingRuleCount() {
+				return pending[i].pendingRuleCount() < pending[j].pendingRuleCount()
+			}
+			return pending[i].subject.String() < pending[j].subject.String()
+		})
+		for _, state := range pending {
+			if remaining <= 0 {
+				break
+			}
+			state.visitOneRule(&remaining)
+			if state.pendingRuleCount() == 0 && !state.hasRemainingBinding(idx) {
+				state.completed = true
+			}
+		}
+		states = active
+	}
+
+	for _, state := range allStates {
+		if !state.completed || state.pendingRuleCount() > 0 {
+			state.result.Truncated = true
+		}
+	}
+	for _, state := range allStates {
+		results[state.subject] = state.result
+	}
+	return results
+}
+
 type directGrantKey struct {
 	kind      string
 	name      string

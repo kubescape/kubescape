@@ -160,7 +160,7 @@ func TestWorkloadTemplateServiceAccountAllowsBoundsAggregateCachedRules(t *testi
 
 	result := newFullRuntime(session).evaluateWorkloadTemplateServiceAccountWithRuleBudget(map[string]any{
 		"kind": "CronJob", "verb": "get", "resource": "secrets",
-	}, 23) // Each subject costs 12 work units; the combined 24 exceeds the query budget.
+	}, 25) // Each subject costs 13 units including its binding visit; the combined 26 exceeds the budget.
 	assertFactResult(t, result, Unknown, StatusInputMissing, "workload_identity_rule_budget_reached")
 }
 
@@ -174,30 +174,38 @@ func TestWorkloadTemplateServiceAccountAllowsUsesSharedBudgetInEitherWorkloadOrd
 	}
 
 	for _, test := range []struct {
-		name            string
-		matchingName    string
-		nonMatchingName string
+		name               string
+		matchingName       string
+		nonMatchingName    string
+		matchingSubject    string
+		nonMatchingSubject string
 	}{
-		{name: "matching workload first", matchingName: "a-matching", nonMatchingName: "z-nonmatching"},
-		{name: "matching workload last", matchingName: "z-matching", nonMatchingName: "a-nonmatching"},
+		{
+			name: "matching subject first", matchingName: "a-matching", nonMatchingName: "z-nonmatching",
+			matchingSubject: "a-matching", nonMatchingSubject: "z-nonmatching",
+		},
+		{
+			name: "matching subject last", matchingName: "z-matching", nonMatchingName: "a-nonmatching",
+			matchingSubject: "z-matching", nonMatchingSubject: "a-nonmatching",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			resources := []workloadinterface.IMetadata{
-				testResource(serviceAccountObject("team", "z-matching")),
-				testResource(serviceAccountObject("team", "a-nonmatching")),
+				testResource(serviceAccountObject("team", test.matchingSubject)),
+				testResource(serviceAccountObject("team", test.nonMatchingSubject)),
 				testResource(clusterRoleObject("matching", matchingRules)),
 				testResource(clusterRoleObject("nonmatching", nonMatchingRules)),
-				testResource(clusterRoleBindingObject("matching", "matching", "team", "z-matching")),
-				testResource(clusterRoleBindingObject("nonmatching", "nonmatching", "team", "a-nonmatching")),
-				workloadIdentityResource("CronJob", "team", test.matchingName, "z-matching"),
-				workloadIdentityResource("CronJob", "team", test.nonMatchingName, "a-nonmatching"),
+				testResource(clusterRoleBindingObject("matching", "matching", "team", test.matchingSubject)),
+				testResource(clusterRoleBindingObject("nonmatching", "nonmatching", "team", test.nonMatchingSubject)),
+				workloadIdentityResource("CronJob", "team", test.matchingName, test.matchingSubject),
+				workloadIdentityResource("CronJob", "team", test.nonMatchingName, test.nonMatchingSubject),
 			}
 			session := testSession(resources...)
 			markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
 
 			result := newFullRuntime(session).evaluateWorkloadTemplateServiceAccountWithRuleBudget(map[string]any{
 				"kind": "CronJob", "verb": "get", "resource": "secrets",
-			}, 12) // Four units for the non-match plus eight for the matching subject.
+			}, 14) // Two binding visits, four units for the non-match, and eight for the match.
 			assertFactResult(t, result, True, StatusEvaluated, "workload_service_account_rule_allows")
 		})
 	}
@@ -210,30 +218,32 @@ func TestWorkloadTemplateServiceAccountAllowsLaterMatchWinsAfterTruncation(t *te
 	}
 
 	for _, test := range []struct {
-		name        string
-		wideName    string
-		allowedName string
+		name           string
+		wideName       string
+		allowedName    string
+		wideSubject    string
+		allowedSubject string
 	}{
-		{name: "truncated workload first", wideName: "a-wide", allowedName: "z-allowed"},
-		{name: "allowed workload first", wideName: "z-wide", allowedName: "a-allowed"},
+		{name: "truncated subject first", wideName: "a-wide", allowedName: "z-allowed", wideSubject: "a-wide", allowedSubject: "z-allowed"},
+		{name: "allowed subject first", wideName: "z-wide", allowedName: "a-allowed", wideSubject: "z-wide", allowedSubject: "a-allowed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			resources := []workloadinterface.IMetadata{
-				testResource(serviceAccountObject("team", "wide")),
-				testResource(serviceAccountObject("team", "allowed")),
+				testResource(serviceAccountObject("team", test.wideSubject)),
+				testResource(serviceAccountObject("team", test.allowedSubject)),
 				testResource(clusterRoleObject("wide", wideRules)),
 				testResource(clusterRoleObject("allowed", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)})),
-				testResource(clusterRoleBindingObject("wide", "wide", "team", "wide")),
-				testResource(clusterRoleBindingObject("allowed", "allowed", "team", "allowed")),
-				workloadIdentityResource("CronJob", "team", test.wideName, "wide"),
-				workloadIdentityResource("CronJob", "team", test.allowedName, "allowed"),
+				testResource(clusterRoleBindingObject("wide", "wide", "team", test.wideSubject)),
+				testResource(clusterRoleBindingObject("allowed", "allowed", "team", test.allowedSubject)),
+				workloadIdentityResource("CronJob", "team", test.wideName, test.wideSubject),
+				workloadIdentityResource("CronJob", "team", test.allowedName, test.allowedSubject),
 			}
 			session := testSession(resources...)
 			markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
 
 			result := newFullRuntime(session).evaluateWorkloadTemplateServiceAccountWithRuleBudget(map[string]any{
 				"kind": "CronJob", "verb": "get", "resource": "secrets",
-			}, 8) // Reserve four work units for each subject, including the later definite match.
+			}, 8) // The shared traversal still reaches the one-rule match after charging both bindings.
 			assertFactResult(t, result, True, StatusEvaluated, "workload_service_account_rule_allows")
 		})
 	}

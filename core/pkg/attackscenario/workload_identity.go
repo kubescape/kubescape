@@ -135,35 +135,23 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 		truncated bool
 	}
 	directRulesBySubject := make(map[rbacgraph.Subject]directRuleObservation, len(subjectCandidates))
-	remainingRuleBudget := ruleBudget
 	ruleBudgetReached := false
 	truncatedSubject := ""
+	subjects := make([]rbacgraph.Subject, len(subjectCandidates))
+	for i := range subjectCandidates {
+		subjects[i] = subjectCandidates[i].subject
+	}
+	batch := r.rbac.DirectRulesBatchBounded(subjects, ruleBudget)
 	for _, candidate := range subjectCandidates {
 		subject := candidate.subject
-		if remainingRuleBudget <= 0 {
+		observation := batch[subject]
+		if observation.Truncated {
 			ruleBudgetReached = true
 			if truncatedSubject == "" {
 				truncatedSubject = subject.String()
 			}
-			directRulesBySubject[subject] = directRuleObservation{truncated: true}
-			continue
 		}
-		rules, truncated := r.rbac.DirectRulesBounded(subject, remainingRuleBudget)
-		if !truncated && !scopedRulesWithinBudget(rules, remainingRuleBudget) {
-			rules = nil
-			truncated = true
-		}
-		if truncated {
-			remainingRuleBudget = 0
-			ruleBudgetReached = true
-			if truncatedSubject == "" {
-				truncatedSubject = subject.String()
-			}
-			directRulesBySubject[subject] = directRuleObservation{truncated: true}
-			continue
-		}
-		remainingRuleBudget -= scopedRuleWork(rules)
-		directRulesBySubject[subject] = directRuleObservation{rules: rules}
+		directRulesBySubject[subject] = directRuleObservation{rules: observation.Rules, truncated: observation.Truncated}
 	}
 
 	type directRuleEvaluation struct {
@@ -176,10 +164,6 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 	for _, candidate := range subjectCandidates {
 		observation := directRulesBySubject[candidate.subject]
 		evaluation := directRuleEvaluation{truncated: observation.truncated}
-		if observation.truncated {
-			evaluations[candidate.subject] = evaluation
-			continue
-		}
 		for _, scoped := range observation.rules {
 			workloadQuery := candidate.query
 			if scoped.Namespace != "" && scoped.Namespace != workloadQuery.namespace {
@@ -215,14 +199,14 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 
 	for _, candidate := range candidates {
 		evaluation := evaluations[candidate.subject]
-		if evaluation.truncated {
-			continue
-		}
 		if evaluation.allows {
 			return trueFact("workload_service_account_rule_allows", []any{map[string]any{
 				"workload": resourceValue(candidate.resource), "subject": candidate.subject.String(), "verb": candidate.query.verb,
 				"apiGroup": candidate.query.group, "resource": candidate.query.resource, "namespace": candidate.query.namespace,
 			}})
+		}
+		if evaluation.truncated {
+			continue
 		}
 		nameLimitedFound = nameLimitedFound || evaluation.nameLimitedSeen
 		for _, resourceNames := range evaluation.nameLimited {
