@@ -613,6 +613,38 @@ func TestCollectImageScanTargetsRejectsUnresolvedExplicitNode(t *testing.T) {
 	assert.Empty(t, platforms)
 }
 
+func TestCollectImageScanTargetsKeepsDefaultPlatformWithoutObservedNodePlatforms(t *testing.T) {
+	// A Pod exported with kubectl get pod -o yaml has spec.nodeName, and a
+	// file scan has no Nodes: rule 1 of docs/multi-architecture-image-scanning.md
+	// applies only when that Node was collected, and rule 6 keeps the image
+	// provider's default platform when no Node platform is available.
+	unlabelled := platformTestNode("worker-1", nil, "", "")
+	for name, tc := range map[string]struct {
+		scanContext cautils.ScanningContext
+		nodes       []*workloadinterface.Workload
+	}{
+		"file scan, no Nodes":                  {cautils.ContextFile, nil},
+		"cluster scan, no Nodes":               {cautils.ContextCluster, nil},
+		"the Node is collected without labels": {cautils.ContextCluster, []*workloadinterface.Workload{unlabelled}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := platformTestPod("app", "example/app:latest", map[string]any{"nodeName": "worker-1"})
+			scanData := cautils.NewOPASessionObjMock()
+			scanData.AllResources[pod.GetID()] = pod
+			for _, node := range tc.nodes {
+				scanData.AllResources[node.GetID()] = node
+			}
+
+			targets, _, errs := collectImageScanTargets(
+				cautils.ScanTypeFramework, scanData, context.Background(), tc.scanContext, nil, "",
+			)
+
+			require.Empty(t, errs)
+			assert.Equal(t, targetSet(ImageScanTarget{Image: "example/app:latest"}), collectedTargetSet(targets))
+		})
+	}
+}
+
 func TestCollectImageScanTargetsUsesScheduledNodePlatform(t *testing.T) {
 	node := platformTestNode("arm-worker", map[string]string{
 		stableOSLabel: "linux", stableArchLabel: "arm64",

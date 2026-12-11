@@ -142,12 +142,15 @@ func selectWorkloadPlatforms(workload *workloadinterface.Workload, nodePlatforms
 	}
 	// An explicit nodeName is a hard scheduling decision. If that Node was not
 	// collected and the workload does not provide a complete platform fallback,
-	// do not substitute every other observed Node platform.
-	if podSpec.NodeName != "" {
+	// do not substitute every other observed Node platform. With no observed
+	// Node platform at all (a file scan, or a scan that collected no labelled
+	// Node) there is nothing to substitute: keep the image provider's default
+	// platform, as for a Pod without nodeName.
+	observed := uniqueNodePlatforms(nodePlatforms)
+	if podSpec.NodeName != "" && len(observed) > 0 {
 		return workloadPlatformSelection{constrained: true}
 	}
 
-	observed := uniqueNodePlatforms(nodePlatforms)
 	filtered, constrained := filterObservedPlatforms(podSpec, nodePlatforms)
 	if constrained {
 		return workloadPlatformSelection{
