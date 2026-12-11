@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
@@ -23,6 +24,7 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 	if err != nil {
 		return "", err
 	}
+	restoreJSONNumberLiterals(jsonAsString, documents)
 
 	if len(fixes) > 0 {
 		if documents.Len() != 1 {
@@ -168,4 +170,69 @@ func countDocumentsInString(ctx context.Context, filePath, content string) (int,
 		return 0, err
 	}
 	return documents.Len(), nil
+}
+
+// restoreJSONNumberLiterals gives every number of the decoded documents back
+// the text it has in the source. yq decodes a JSON number as a float64, which
+// rounds an integer above 2^53 (9007199254740993 becomes 9007199254740992) and
+// respells others (1e3 becomes 1000, 1.0 becomes 1), though no fix touches
+// them. Its JSON encoder writes an integer exactly and a fractional or
+// exponent literal verbatim, so with the source text the numbers a fix leaves
+// alone are written as they were.
+//
+// The source's numbers and the decoded tree's number nodes are both in
+// document order: mapping keys are strings, and yq keeps members and items in
+// source order. If the counts differ, the documents are left as decoded.
+func restoreJSONNumberLiterals(source string, documents *list.List) {
+	decoder := json.NewDecoder(strings.NewReader(source))
+	decoder.UseNumber()
+	var literals []string
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			break
+		}
+		if number, ok := token.(json.Number); ok {
+			literals = append(literals, number.String())
+		}
+	}
+
+	var numbers []*yqlib.CandidateNode
+	var collect func(node *yqlib.CandidateNode)
+	collect = func(node *yqlib.CandidateNode) {
+		switch node.Kind {
+		case yqlib.ScalarNode:
+			if node.Tag == "!!int" || node.Tag == "!!float" {
+				numbers = append(numbers, node)
+			}
+		case yqlib.MappingNode:
+			for i := 1; i < len(node.Content); i += 2 {
+				collect(node.Content[i])
+			}
+		case yqlib.SequenceNode:
+			for _, child := range node.Content {
+				collect(child)
+			}
+		}
+	}
+	for element := documents.Front(); element != nil; element = element.Next() {
+		collect(element.Value.(*yqlib.CandidateNode))
+	}
+	if len(numbers) != len(literals) {
+		return
+	}
+
+	for i, node := range numbers {
+		literal := literals[i]
+		if !strings.ContainsAny(literal, ".eE") {
+			// An integer beyond int64 can't be written exactly either way.
+			if _, err := strconv.ParseInt(literal, 10, 64); err != nil {
+				continue
+			}
+			node.Tag = "!!int"
+		} else {
+			node.Tag = "!!float"
+		}
+		node.Value = literal
+	}
 }
