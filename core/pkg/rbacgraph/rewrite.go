@@ -22,6 +22,7 @@ type roleRewrite struct {
 func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string) []escalationCandidate {
 	var candidates []escalationCandidate
 	namespaces := idx.bindingNamespaces(subject, rules, additionalNamespaces)
+	createAccess := newRewriteBindingCreateAccess(rules)
 	for _, rewrite := range rewrites {
 		e := rewrite.edge
 		var ownerProv []EscalationEdge
@@ -30,7 +31,7 @@ func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []r
 		}
 		acquired := false
 		add := func(target RoleTarget) {
-			for _, scope := range idx.rewriteBindingScopesInNamespaces(subject, rules, target, namespaces) {
+			for _, scope := range idx.rewriteBindingScopesInNamespaces(subject, rules, target, namespaces, createAccess) {
 				acquired = true
 				candidates = append(candidates, escalationCandidate{
 					edge: EscalationEdge{
@@ -89,7 +90,35 @@ type bindingScope struct {
 	via       string
 }
 
-func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []ScopedRule, target RoleTarget, namespaces []string) []bindingScope {
+type rewriteBindingCreateAccess struct {
+	clusterRoleBindings bool
+	roleBindingsAll     bool
+	roleBindingScopes   map[string]bool
+}
+
+func newRewriteBindingCreateAccess(rules []ScopedRule) rewriteBindingCreateAccess {
+	access := rewriteBindingCreateAccess{roleBindingScopes: map[string]bool{}}
+	for _, scoped := range rules {
+		if scoped.Namespace == "" && ruleGrantsUnnamedCreate(scoped.Rule, rbacv1.GroupName, "clusterrolebindings") {
+			access.clusterRoleBindings = true
+		}
+		if !ruleGrantsUnnamedCreate(scoped.Rule, rbacv1.GroupName, "rolebindings") {
+			continue
+		}
+		if scoped.Namespace == "" {
+			access.roleBindingsAll = true
+		} else {
+			access.roleBindingScopes[scoped.Namespace] = true
+		}
+	}
+	return access
+}
+
+func (a rewriteBindingCreateAccess) canCreateRoleBinding(namespace string) bool {
+	return a.roleBindingsAll || a.roleBindingScopes[namespace]
+}
+
+func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []ScopedRule, target RoleTarget, namespaces []string, createAccess rewriteBindingCreateAccess) []bindingScope {
 	scopes := map[string]string{}
 	record := func(namespace, via string) {
 		if previous, ok := scopes[namespace]; !ok || via < previous {
@@ -107,7 +136,7 @@ func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []Scop
 				record("", "an editable ClusterRoleBinding "+binding.Name)
 			}
 		}
-		if idx.hasClusterWideCreate(rules, "clusterrolebindings") {
+		if createAccess.clusterRoleBindings {
 			record("", "a new ClusterRoleBinding after clearing the role")
 		}
 	}
@@ -126,7 +155,7 @@ func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []Scop
 		if target.Kind == "Role" && namespace != target.Namespace {
 			continue
 		}
-		if idx.canCreateRoleBindingsIn(rules, namespace) {
+		if createAccess.canCreateRoleBinding(namespace) {
 			record(namespace, "a new RoleBinding in "+namespace+" after clearing the role")
 		}
 	}

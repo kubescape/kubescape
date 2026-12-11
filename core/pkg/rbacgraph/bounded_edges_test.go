@@ -247,6 +247,81 @@ func TestBoundedRewriteChargesExistingBindingSearch(t *testing.T) {
 	}
 }
 
+func TestBoundedRewriteDoesNotChargeBindingsForUnreachableTargets(t *testing.T) {
+	roles := []rbacv1.ClusterRole{
+		clusterRole("target"),
+		clusterRole("unreachable"),
+	}
+	bindings := make([]rbacv1.ClusterRoleBinding, 0, 129)
+	bindings = append(bindings, clusterRoleBinding("target", "target", saSubject("dev", "actor")))
+	for i := 0; i < 128; i++ {
+		bindings = append(bindings, clusterRoleBinding(
+			fmt.Sprintf("unreachable-%03d", i), "unreachable", saSubject("dev", "someone-else"),
+		))
+	}
+	idx := NewIndex(nil, roles, nil, bindings, nil)
+	rules := []ScopedRule{{Rule: rule(
+		[]string{"rbac.authorization.k8s.io"},
+		[]string{"clusterroles"},
+		[]string{"escalate", "update"},
+		[]string{"target"},
+	)}}
+
+	edges, truncated := idx.DirectEscalationEdgesForPrimitiveBounded(
+		sa("dev", "actor"), rules, PrimitiveEscalateVerb, 8,
+	)
+	if truncated || len(edges) != 1 || edges[0].Target == nil || edges[0].Target.Name != "target" {
+		t.Fatalf("narrow rewrite with unrelated bindings = (%#v, truncated=%t), want one complete target edge", edges, truncated)
+	}
+}
+
+func TestBoundedUnrestrictedRewriteStillChargesEveryTarget(t *testing.T) {
+	roles := make([]rbacv1.ClusterRole, 128)
+	for i := range roles {
+		roles[i] = clusterRole(fmt.Sprintf("target-%03d", i))
+	}
+	idx := NewIndex(nil, roles, nil, nil, nil)
+	rules := []ScopedRule{{Rule: rule(
+		[]string{"rbac.authorization.k8s.io"},
+		[]string{"clusterroles"},
+		[]string{"escalate", "update"},
+		nil,
+	)}}
+
+	edges, truncated := idx.DirectEscalationEdgesForPrimitiveBounded(
+		sa("dev", "actor"), rules, PrimitiveEscalateVerb, 64,
+	)
+	if !truncated || len(edges) != 0 {
+		t.Fatalf("wide unrestricted rewrite = (%d edges, truncated=%t), want early rejection", len(edges), truncated)
+	}
+}
+
+func TestRewriteBindingCreateAccessPreservesScopeSemantics(t *testing.T) {
+	rules := []ScopedRule{
+		{Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterrolebindings"}, []string{"create"}, nil)},
+		{Namespace: "tenant-a", Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"rolebindings"}, []string{"create"}, nil)},
+		{Namespace: "tenant-b", Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"rolebindings"}, []string{"get"}, nil)},
+	}
+
+	access := newRewriteBindingCreateAccess(rules)
+	if !access.clusterRoleBindings {
+		t.Fatal("cluster-wide ClusterRoleBinding create was not cached")
+	}
+	if !access.canCreateRoleBinding("tenant-a") {
+		t.Fatal("namespace-scoped RoleBinding create was not cached")
+	}
+	if access.canCreateRoleBinding("tenant-b") {
+		t.Fatal("read-only namespace was cached as RoleBinding create")
+	}
+
+	access = newRewriteBindingCreateAccess([]ScopedRule{{Rule: rule(
+		[]string{"rbac.authorization.k8s.io"}, []string{"rolebindings"}, []string{"create"}, nil,
+	)}})
+	if !access.canCreateRoleBinding("tenant-a") || !access.canCreateRoleBinding("tenant-b") {
+		t.Fatal("cluster-wide RoleBinding create did not cover every namespace")
+	}
+}
+
 func TestBoundedBindDoesNotChargeExistingBindingsAfterCreateFastPath(t *testing.T) {
 	target := clusterRole("reader", rule([]string{""}, []string{"secrets"}, []string{"get"}, nil))
 	bindings := make([]rbacv1.ClusterRoleBinding, 2_000)

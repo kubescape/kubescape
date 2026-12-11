@@ -468,37 +468,29 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 		// at most one acquired edge per known binding scope, plus one
 		// unconfirmed rewrite edge.
 		for _, resource := range []string{"roles", "clusterroles"} {
-			hasEscalate := false
-			hasMutate := false
-			for _, scoped := range rules {
-				if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", resource, "escalate") {
-					hasEscalate = true
-				}
-				if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", resource, "update") ||
-					ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", resource, "patch") {
-					hasMutate = true
-				}
-			}
-			if !hasEscalate || !hasMutate {
-				continue
-			}
+			escalateByScope, mutateByScope := rewriteCoverageByScope(rules, resource)
+			var targets []RoleTarget
 			if resource == "roles" {
-				if !consumeProduct(len(idx.roles), namespaces+1) {
-					return false
-				}
 				for _, role := range idx.roles {
-					if !consumeRewriteBindingChecks(RoleTarget{Kind: "Role", Namespace: role.Namespace, Name: role.Name}) {
-						return false
+					target := RoleTarget{Kind: "Role", Namespace: role.Namespace, Name: role.Name}
+					if rewriteTargetCovered(target, escalateByScope, mutateByScope) {
+						targets = append(targets, target)
 					}
 				}
 			} else {
-				if !consumeProduct(len(idx.clusterRoles), namespaces+1) {
-					return false
-				}
 				for _, role := range idx.clusterRoles {
-					if !consumeRewriteBindingChecks(RoleTarget{Kind: "ClusterRole", Name: role.Name}) {
-						return false
+					target := RoleTarget{Kind: "ClusterRole", Name: role.Name}
+					if rewriteTargetCovered(target, escalateByScope, mutateByScope) {
+						targets = append(targets, target)
 					}
+				}
+			}
+			if !consumeProduct(len(targets), namespaces+1) {
+				return false
+			}
+			for _, target := range targets {
+				if !consumeRewriteBindingChecks(target) {
+					return false
 				}
 			}
 			for _, scoped := range rules {
@@ -674,6 +666,44 @@ type roleCoverage struct {
 	names        map[string]bool
 }
 
+func rewriteCoverageByScope(rules []ScopedRule, resource string) (map[string]*roleCoverage, map[string]*roleCoverage) {
+	escalateByScope := map[string]*roleCoverage{}
+	mutateByScope := map[string]*roleCoverage{}
+	for _, sr := range rules {
+		if ruleGrants(sr.Rule, "rbac.authorization.k8s.io", resource, "escalate") {
+			c, ok := escalateByScope[sr.Namespace]
+			if !ok {
+				c = &roleCoverage{names: map[string]bool{}}
+				escalateByScope[sr.Namespace] = c
+			}
+			c.add(sr.Rule)
+		}
+		if ruleGrants(sr.Rule, "rbac.authorization.k8s.io", resource, "update") || ruleGrants(sr.Rule, "rbac.authorization.k8s.io", resource, "patch") {
+			c, ok := mutateByScope[sr.Namespace]
+			if !ok {
+				c = &roleCoverage{names: map[string]bool{}}
+				mutateByScope[sr.Namespace] = c
+			}
+			c.add(sr.Rule)
+		}
+	}
+	return escalateByScope, mutateByScope
+}
+
+func rewriteTargetCovered(target RoleTarget, escalateByScope, mutateByScope map[string]*roleCoverage) bool {
+	escalate := escalateByScope[target.Namespace]
+	mutate := mutateByScope[target.Namespace]
+	if target.Kind == "Role" && target.Namespace != "" {
+		escalate = mergeCoverage(escalate, escalateByScope[""])
+		mutate = mergeCoverage(mutate, mutateByScope[""])
+	}
+	if escalate == nil || mutate == nil {
+		return false
+	}
+	return (escalate.unrestricted || escalate.names[target.Name]) &&
+		(mutate.unrestricted || mutate.names[target.Name])
+}
+
 func (c *roleCoverage) add(rule rbacv1.PolicyRule) {
 	names, restricted := namedResources(rule)
 	if !restricted {
@@ -741,26 +771,7 @@ func (idx *Index) escalateVerbEdges(rules []ScopedRule) []EscalationEdge {
 	roleKinds := map[string]string{"clusterroles": "ClusterRole", "roles": "Role"}
 	var edges []EscalationEdge
 	for _, resource := range []string{"clusterroles", "roles"} {
-		escalateByScope := map[string]*roleCoverage{}
-		mutateByScope := map[string]*roleCoverage{}
-		for _, sr := range rules {
-			if ruleGrants(sr.Rule, "rbac.authorization.k8s.io", resource, "escalate") {
-				c, ok := escalateByScope[sr.Namespace]
-				if !ok {
-					c = &roleCoverage{names: map[string]bool{}}
-					escalateByScope[sr.Namespace] = c
-				}
-				c.add(sr.Rule)
-			}
-			if ruleGrants(sr.Rule, "rbac.authorization.k8s.io", resource, "update") || ruleGrants(sr.Rule, "rbac.authorization.k8s.io", resource, "patch") {
-				c, ok := mutateByScope[sr.Namespace]
-				if !ok {
-					c = &roleCoverage{names: map[string]bool{}}
-					mutateByScope[sr.Namespace] = c
-				}
-				c.add(sr.Rule)
-			}
-		}
+		escalateByScope, mutateByScope := rewriteCoverageByScope(rules, resource)
 
 		for _, scope := range coverageScopes(escalateByScope, mutateByScope) {
 			if resource == "clusterroles" && scope != "" {
