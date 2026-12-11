@@ -133,6 +133,72 @@ func TestWorkloadTemplateServiceAccountAllowsDeduplicatesRepeatedGrants(t *testi
 	assertFactResult(t, result, True, StatusEvaluated, "workload_service_account_rule_allows")
 }
 
+func TestWorkloadTemplateServiceAccountAllowsBoundsAggregateCachedRules(t *testing.T) {
+	firstRules := []any{
+		policyRule([]any{""}, []any{"configmaps"}, []any{"get"}, nil),
+		policyRule([]any{""}, []any{"pods"}, []any{"get"}, nil),
+		policyRule([]any{""}, []any{"services"}, []any{"get"}, nil),
+	}
+	secondRules := []any{
+		policyRule([]any{""}, []any{"deployments"}, []any{"get"}, nil),
+		policyRule([]any{""}, []any{"daemonsets"}, []any{"get"}, nil),
+		policyRule([]any{""}, []any{"statefulsets"}, []any{"get"}, nil),
+	}
+	resources := []workloadinterface.IMetadata{
+		testResource(serviceAccountObject("team", "first")),
+		testResource(serviceAccountObject("team", "second")),
+		testResource(clusterRoleObject("first", firstRules)),
+		testResource(clusterRoleObject("second", secondRules)),
+		testResource(clusterRoleBindingObject("first", "first", "team", "first")),
+		testResource(clusterRoleBindingObject("second", "second", "team", "second")),
+		workloadIdentityResource("CronJob", "team", "a-first", "first"),
+		workloadIdentityResource("CronJob", "team", "z-second", "second"),
+	}
+	session := testSession(resources...)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).evaluateWorkloadTemplateServiceAccountWithRuleBudget(map[string]any{
+		"kind": "CronJob", "verb": "get", "resource": "secrets",
+	}, 5)
+	assertFactResult(t, result, Unknown, StatusInputMissing, "workload_identity_rule_budget_reached")
+}
+
+func TestWorkloadTemplateServiceAccountAllowsLaterMatchWinsAfterTruncation(t *testing.T) {
+	wideRules := make([]any, 5)
+	for i := range wideRules {
+		wideRules[i] = policyRule([]any{""}, []any{fmt.Sprintf("resource-%d", i)}, []any{"get"}, nil)
+	}
+
+	for _, test := range []struct {
+		name        string
+		wideName    string
+		allowedName string
+	}{
+		{name: "truncated workload first", wideName: "a-wide", allowedName: "z-allowed"},
+		{name: "allowed workload first", wideName: "z-wide", allowedName: "a-allowed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			resources := []workloadinterface.IMetadata{
+				testResource(serviceAccountObject("team", "wide")),
+				testResource(serviceAccountObject("team", "allowed")),
+				testResource(clusterRoleObject("wide", wideRules)),
+				testResource(clusterRoleObject("allowed", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)})),
+				testResource(clusterRoleBindingObject("wide", "wide", "team", "wide")),
+				testResource(clusterRoleBindingObject("allowed", "allowed", "team", "allowed")),
+				workloadIdentityResource("CronJob", "team", test.wideName, "wide"),
+				workloadIdentityResource("CronJob", "team", test.allowedName, "allowed"),
+			}
+			session := testSession(resources...)
+			markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
+
+			result := newFullRuntime(session).evaluateWorkloadTemplateServiceAccountWithRuleBudget(map[string]any{
+				"kind": "CronJob", "verb": "get", "resource": "secrets",
+			}, 4)
+			assertFactResult(t, result, True, StatusEvaluated, "workload_service_account_rule_allows")
+		})
+	}
+}
+
 func TestWorkloadTemplateServiceAccountAllowsDefiniteLaterMatchWins(t *testing.T) {
 	limited := testResource(serviceAccountObject("team", "limited"))
 	allowed := testResource(serviceAccountObject("team", "allowed"))

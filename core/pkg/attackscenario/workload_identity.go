@@ -25,6 +25,10 @@ var workloadIdentityRequirements = map[string]gvrRequirement{
 // rules allow the requested operation. It composes objects from the completed
 // scan session and performs no API request or mutation.
 func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[string]any) FactResult {
+	return r.evaluateWorkloadTemplateServiceAccountWithRuleBudget(args, maxAttackScenarioRBACEscalationNodes)
+}
+
+func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(args map[string]any, ruleBudget int) FactResult {
 	kind, ok := stringArg(args, "kind")
 	if !ok {
 		return invalidFact("invalid_workload_kind")
@@ -68,6 +72,9 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[strin
 		truncated bool
 	}
 	directRulesBySubject := map[rbacgraph.Subject]directRuleObservation{}
+	remainingRuleBudget := ruleBudget
+	ruleBudgetReached := false
+	truncatedSubject := ""
 	for _, resource := range resources {
 		if query.namespace != "" && resource.GetNamespace() != query.namespace {
 			continue
@@ -101,11 +108,18 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[strin
 		workloadQuery.namespace = resource.GetNamespace()
 		observation, cached := directRulesBySubject[subject]
 		if !cached {
-			observation.rules, observation.truncated = r.rbac.DirectRulesBounded(subject, maxAttackScenarioRBACEscalationNodes)
+			observation.rules, observation.truncated = r.rbac.DirectRulesBounded(subject, remainingRuleBudget)
+			if !observation.truncated {
+				remainingRuleBudget -= len(observation.rules)
+			}
 			directRulesBySubject[subject] = observation
 		}
 		if observation.truncated {
-			return unknownFact("workload_identity_rule_budget_reached", map[string]any{"subject": subject.String()})
+			ruleBudgetReached = true
+			if truncatedSubject == "" {
+				truncatedSubject = subject.String()
+			}
+			continue
 		}
 		for _, scoped := range observation.rules {
 			if scoped.Namespace != "" && scoped.Namespace != workloadQuery.namespace {
@@ -141,6 +155,9 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[strin
 				})
 			}
 		}
+	}
+	if ruleBudgetReached {
+		return unknownFact("workload_identity_rule_budget_reached", map[string]any{"subject": truncatedSubject})
 	}
 	if nameLimitedFound {
 		return FactResult{
