@@ -48,7 +48,7 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 	if readiness := r.require("workload.templateServiceAccountAllows", requirements...); readiness.Status != ProviderReady {
 		return unknownFact(readiness.Reason, map[string]any{"fact": "workload.templateServiceAccountAllows"})
 	}
-	if !r.rbacInputWithinBudget() || len(r.resources) > maxAttackScenarioWorkloadIdentityResources {
+	if len(r.resources) > maxAttackScenarioWorkloadIdentityResources {
 		return unknownFact("workload_identity_input_too_wide", map[string]any{"limit": maxAttackScenarioWorkloadIdentityResources})
 	}
 
@@ -64,17 +64,13 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 	}
 	sort.Slice(resources, func(i, j int) bool { return resources[i].GetID() < resources[j].GetID() })
 
-	var nameLimited []any
-	nameLimitedFound := false
-	nameLimitedTruncated := false
-	type directRuleObservation struct {
-		rules     []rbacgraph.ScopedRule
-		truncated bool
+	type workloadIdentityCandidate struct {
+		resource workloadinterface.IMetadata
+		subject  rbacgraph.Subject
+		query    rbacPermissionQuery
 	}
-	directRulesBySubject := map[rbacgraph.Subject]directRuleObservation{}
-	remainingRuleBudget := ruleBudget
-	ruleBudgetReached := false
-	truncatedSubject := ""
+	candidates := make([]workloadIdentityCandidate, 0, len(resources))
+	remainingSubjects := make(map[rbacgraph.Subject]struct{})
 	for _, resource := range resources {
 		if query.namespace != "" && resource.GetNamespace() != query.namespace {
 			continue
@@ -106,11 +102,41 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 		subject := rbacgraph.Subject{Kind: rbacgraph.KindServiceAccount, Namespace: resource.GetNamespace(), Name: serviceAccountName}
 		workloadQuery := query
 		workloadQuery.namespace = resource.GetNamespace()
+		candidates = append(candidates, workloadIdentityCandidate{resource: resource, subject: subject, query: workloadQuery})
+		remainingSubjects[subject] = struct{}{}
+	}
+
+	var nameLimited []any
+	nameLimitedFound := false
+	nameLimitedTruncated := false
+	type directRuleObservation struct {
+		rules     []rbacgraph.ScopedRule
+		truncated bool
+	}
+	directRulesBySubject := map[rbacgraph.Subject]directRuleObservation{}
+	remainingRuleBudget := ruleBudget
+	ruleBudgetReached := false
+	truncatedSubject := ""
+	for _, candidate := range candidates {
+		resource := candidate.resource
+		subject := candidate.subject
+		workloadQuery := candidate.query
 		observation, cached := directRulesBySubject[subject]
 		if !cached {
-			observation.rules, observation.truncated = r.rbac.DirectRulesBounded(subject, remainingRuleBudget)
-			if !observation.truncated {
-				remainingRuleBudget -= len(observation.rules)
+			subjectBudget := 0
+			if len(remainingSubjects) > 0 {
+				subjectBudget = remainingRuleBudget / len(remainingSubjects)
+			}
+			delete(remainingSubjects, subject)
+			observation.rules, observation.truncated = r.rbac.DirectRulesBounded(subject, subjectBudget)
+			if !observation.truncated && !scopedRulesWithinBudget(observation.rules, subjectBudget) {
+				observation.rules = nil
+				observation.truncated = true
+			}
+			if observation.truncated {
+				remainingRuleBudget -= subjectBudget
+			} else {
+				remainingRuleBudget -= scopedRuleWork(observation.rules)
 			}
 			directRulesBySubject[subject] = observation
 		}

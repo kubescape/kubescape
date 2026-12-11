@@ -159,7 +159,7 @@ func TestWorkloadTemplateServiceAccountAllowsBoundsAggregateCachedRules(t *testi
 
 	result := newFullRuntime(session).evaluateWorkloadTemplateServiceAccountWithRuleBudget(map[string]any{
 		"kind": "CronJob", "verb": "get", "resource": "secrets",
-	}, 5)
+	}, 23) // Each subject costs 12 work units; the combined 24 exceeds the query budget.
 	assertFactResult(t, result, Unknown, StatusInputMissing, "workload_identity_rule_budget_reached")
 }
 
@@ -193,7 +193,7 @@ func TestWorkloadTemplateServiceAccountAllowsLaterMatchWinsAfterTruncation(t *te
 
 			result := newFullRuntime(session).evaluateWorkloadTemplateServiceAccountWithRuleBudget(map[string]any{
 				"kind": "CronJob", "verb": "get", "resource": "secrets",
-			}, 4)
+			}, 8) // Reserve four work units for each subject, including the later definite match.
 			assertFactResult(t, result, True, StatusEvaluated, "workload_service_account_rule_allows")
 		})
 	}
@@ -248,7 +248,7 @@ func TestWorkloadTemplateServiceAccountAllowsRejectsUnsupportedQueries(t *testin
 	}
 }
 
-func TestWorkloadTemplateServiceAccountAllowsRejectsWideRBACBeforeEvaluation(t *testing.T) {
+func TestWorkloadTemplateServiceAccountAllowsRejectsWideTargetRulesBeforeEvaluation(t *testing.T) {
 	names := make([]any, maxAttackScenarioRBACEscalationNodes+1)
 	for i := range names {
 		names[i] = "secret"
@@ -263,8 +263,29 @@ func TestWorkloadTemplateServiceAccountAllowsRejectsWideRBACBeforeEvaluation(t *
 	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
 		"kind": "CronJob", "verb": "get", "resource": "secrets",
 	})
-	if result.Value != Unknown || result.Reason != "workload_identity_input_too_wide" {
-		t.Fatalf("result = %#v, want bounded-input UNKNOWN", result)
+	if result.Value != Unknown || result.Reason != "workload_identity_rule_budget_reached" {
+		t.Fatalf("result = %#v, want bounded target-rule UNKNOWN", result)
+	}
+}
+
+func TestWorkloadTemplateServiceAccountAllowsIgnoresUnrelatedWideRole(t *testing.T) {
+	names := make([]any, maxAttackScenarioRBACEscalationNodes+1)
+	for i := range names {
+		names[i] = "unrelated"
+	}
+	reader := testResource(serviceAccountObject("team", "reader"))
+	readerRole := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+	readerBinding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
+	unrelatedRole := testResource(clusterRoleObject("unrelated-wide", []any{policyRule([]any{""}, []any{"configmaps"}, []any{"get"}, names)}))
+	cronJob := workloadIdentityResource("CronJob", "team", "backup", "reader")
+	session := testSession(reader, readerRole, readerBinding, unrelatedRole, cronJob)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"kind": "CronJob", "verb": "get", "resource": "secrets",
+	})
+	if result.Value != True {
+		t.Fatalf("result = %#v, want unrelated wide role not to hide TRUE", result)
 	}
 }
 
