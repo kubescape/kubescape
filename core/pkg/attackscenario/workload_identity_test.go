@@ -217,6 +217,36 @@ func TestWorkloadTemplateServiceAccountAllowsDefiniteLaterMatchWins(t *testing.T
 	assertFactResult(t, result, True, StatusEvaluated, "workload_service_account_rule_allows")
 }
 
+func TestWorkloadTemplateServiceAccountAllowsLaterMatchWinsAfterPodSpecFailure(t *testing.T) {
+	reader := testResource(serviceAccountObject("team", "reader"))
+	role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+	binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
+	malformed := testResource(map[string]any{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]any{"namespace": "team", "name": "a-malformed"},
+		"spec":     map[string]any{"template": "invalid"},
+	})
+	allowed := workloadIdentityResource("Deployment", "team", "z-allowed", "reader")
+
+	t.Run("later definite match", func(t *testing.T) {
+		session := testSession(reader, role, binding, malformed, allowed)
+		markListed(session, append([]gvrRequirement{serviceAccountRequirement, deploymentRequirement}, rbacRequirements...)...)
+		result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+			"kind": "Deployment", "verb": "get", "resource": "secrets",
+		})
+		assertFactResult(t, result, True, StatusEvaluated, "workload_service_account_rule_allows")
+	})
+
+	t.Run("malformed only remains unknown", func(t *testing.T) {
+		session := testSession(malformed)
+		markListed(session, append([]gvrRequirement{serviceAccountRequirement, deploymentRequirement}, rbacRequirements...)...)
+		result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+			"kind": "Deployment", "verb": "get", "resource": "secrets",
+		})
+		assertFactResult(t, result, Unknown, StatusInputMissing, "workload_pod_spec_unavailable")
+	})
+}
+
 func TestWorkloadTemplateServiceAccountAllowsMissingCollection(t *testing.T) {
 	session := testSession()
 	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)

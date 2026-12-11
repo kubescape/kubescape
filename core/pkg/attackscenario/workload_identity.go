@@ -71,6 +71,14 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 	}
 	candidates := make([]workloadIdentityCandidate, 0, len(resources))
 	remainingSubjects := make(map[rbacgraph.Subject]struct{})
+	var candidateUncertainty *FactResult
+	rememberCandidateUncertainty := func(reason string, resource workloadinterface.IMetadata) {
+		if candidateUncertainty != nil {
+			return
+		}
+		result := unknownFact(reason, map[string]any{"workload": resourceValue(resource)})
+		candidateUncertainty = &result
+	}
 	for _, resource := range resources {
 		if query.namespace != "" && resource.GetNamespace() != query.namespace {
 			continue
@@ -78,7 +86,8 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 		if kind == "CronJob" {
 			suspended, found, err := unstructured.NestedBool(resource.GetObject(), "spec", "suspend")
 			if err != nil {
-				return unknownFact("workload_schedule_state_invalid", map[string]any{"workload": resourceValue(resource)})
+				rememberCandidateUncertainty("workload_schedule_state_invalid", resource)
+				continue
 			}
 			if found && suspended {
 				continue
@@ -86,11 +95,13 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 		}
 		workload, ok := resource.(workloadinterface.IBasicWorkload)
 		if !ok {
-			return unknownFact("workload_pod_spec_unavailable", map[string]any{"workload": resourceValue(resource)})
+			rememberCandidateUncertainty("workload_pod_spec_unavailable", resource)
+			continue
 		}
 		spec, err := workload.GetPodSpec()
 		if err != nil || spec == nil {
-			return unknownFact("workload_pod_spec_unavailable", map[string]any{"workload": resourceValue(resource)})
+			rememberCandidateUncertainty("workload_pod_spec_unavailable", resource)
+			continue
 		}
 		serviceAccountName := spec.ServiceAccountName
 		if serviceAccountName == "" {
@@ -184,6 +195,9 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 	}
 	if ruleBudgetReached {
 		return unknownFact("workload_identity_rule_budget_reached", map[string]any{"subject": truncatedSubject})
+	}
+	if candidateUncertainty != nil {
+		return *candidateUncertainty
 	}
 	if nameLimitedFound {
 		return FactResult{
