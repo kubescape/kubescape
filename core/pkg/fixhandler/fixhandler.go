@@ -1889,7 +1889,7 @@ func applyFileChanges(ctx context.Context, path string, fixes []ResourceFixInfo,
 		return fmt.Errorf("%w: %q exceeds the %d byte limit", ErrManifestTooLarge, path, limit)
 	}
 
-	fixedContent, err := applyFixToFileContent(ctx, path, string(content), fixes)
+	fixedContent, err := applyFixToManifest(ctx, path, content, fixes)
 	if err != nil {
 		return err
 	}
@@ -2064,6 +2064,21 @@ func ApplyFixToContent(ctx context.Context, yamlAsString, yamlExpression string)
 // PrepareHelmSuggestions instead.
 func isFixableSourceType(fileType string) bool {
 	return fileType == reporthandling.SourceTypeYaml || fileType == reporthandling.SourceTypeJson || fileType == reporthandling.SourceTypeKustomizeDirectory
+}
+
+// applyFixToManifest fixes a manifest as read from disk and returns it in the
+// encoding it came in. The scan decodes UTF-16 before reading a manifest, so
+// the editor has to work on the same text.
+func applyFixToManifest(ctx context.Context, filePath string, content []byte, fixes []ResourceFixInfo) (string, error) {
+	text, err := textencoding.DecodeUTF16(content)
+	if err != nil {
+		return "", fmt.Errorf("error decoding manifest %q: %w", filePath, err)
+	}
+	fixed, err := applyFixToFileContent(ctx, filePath, string(text), fixes)
+	if err != nil {
+		return "", err
+	}
+	return textencoding.EncodeLike(fixed, content)
 }
 
 // applyFixToFileContent rewrites one file, keeping it in the format it was
