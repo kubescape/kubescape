@@ -271,9 +271,14 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateCapability(args map[string]an
 	}
 	remaining := maxAttackScenarioCatalogNodes
 	rulesIncomplete := false
+	var podSpecUncertainty *FactResult
 	for i, resource := range resources {
 		spec, ok := workloadPodSpec(resource)
 		if !ok {
+			if podSpecUncertainty == nil {
+				result := unknownFact("workload_pod_spec_unavailable", map[string]any{"workload": resourceValue(resource)})
+				podSpecUncertainty = &result
+			}
 			continue
 		}
 		matched := false
@@ -302,6 +307,9 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateCapability(args map[string]an
 	}
 	if rulesIncomplete {
 		return unknownFact("rbac_rule_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+	}
+	if podSpecUncertainty != nil {
+		return *podSpecUncertainty
 	}
 	return falseFact("workload_template_capability_not_found")
 }

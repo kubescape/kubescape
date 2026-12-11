@@ -101,6 +101,37 @@ func TestCatalogWorkloadCapabilitiesAcceptTypedScanContainers(t *testing.T) {
 	}
 }
 
+func TestCatalogWorkloadCapabilitiesPreservePodSpecUncertainty(t *testing.T) {
+	malformed := testResource(map[string]any{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]any{"namespace": "team", "name": "a-malformed"},
+		"spec":     map[string]any{"template": "invalid"},
+	})
+	hostControlled := testResource(map[string]any{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]any{"namespace": "team", "name": "z-host"},
+		"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+			"hostPID":    true,
+			"containers": []any{map[string]any{"name": "host", "image": "example.invalid/host"}},
+		}}},
+	})
+	requirements := []gvrRequirement{podRequirement, deploymentRequirement, statefulSetRequirement, daemonSetRequirement, replicaSetRequirement, cronJobRequirement, jobRequirement}
+
+	t.Run("later definite match", func(t *testing.T) {
+		session := testSession(malformed, hostControlled)
+		markListed(session, requirements...)
+		result := newFullRuntime(session).Evaluate("workload.templateCapability", map[string]any{"mode": "host-control"})
+		assertFactResult(t, result, True, StatusEvaluated, "workload_template_capability_present")
+	})
+
+	t.Run("malformed only remains unknown", func(t *testing.T) {
+		session := testSession(malformed)
+		markListed(session, requirements...)
+		result := newFullRuntime(session).Evaluate("workload.templateCapability", map[string]any{"mode": "host-control"})
+		assertFactResult(t, result, Unknown, StatusInputMissing, "workload_pod_spec_unavailable")
+	})
+}
+
 func TestCatalogInfrastructureAndControllerProviders(t *testing.T) {
 	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
 	service := testResource(map[string]any{
