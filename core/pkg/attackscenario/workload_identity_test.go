@@ -163,6 +163,45 @@ func TestWorkloadTemplateServiceAccountAllowsBoundsAggregateCachedRules(t *testi
 	assertFactResult(t, result, Unknown, StatusInputMissing, "workload_identity_rule_budget_reached")
 }
 
+func TestWorkloadTemplateServiceAccountAllowsUsesSharedBudgetInEitherWorkloadOrder(t *testing.T) {
+	matchingRules := []any{
+		policyRule([]any{""}, []any{"configmaps"}, []any{"get"}, nil),
+		policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil),
+	}
+	nonMatchingRules := []any{
+		policyRule([]any{""}, []any{"pods"}, []any{"get"}, nil),
+	}
+
+	for _, test := range []struct {
+		name            string
+		matchingName    string
+		nonMatchingName string
+	}{
+		{name: "matching workload first", matchingName: "a-matching", nonMatchingName: "z-nonmatching"},
+		{name: "matching workload last", matchingName: "z-matching", nonMatchingName: "a-nonmatching"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			resources := []workloadinterface.IMetadata{
+				testResource(serviceAccountObject("team", "z-matching")),
+				testResource(serviceAccountObject("team", "a-nonmatching")),
+				testResource(clusterRoleObject("matching", matchingRules)),
+				testResource(clusterRoleObject("nonmatching", nonMatchingRules)),
+				testResource(clusterRoleBindingObject("matching", "matching", "team", "z-matching")),
+				testResource(clusterRoleBindingObject("nonmatching", "nonmatching", "team", "a-nonmatching")),
+				workloadIdentityResource("CronJob", "team", test.matchingName, "z-matching"),
+				workloadIdentityResource("CronJob", "team", test.nonMatchingName, "a-nonmatching"),
+			}
+			session := testSession(resources...)
+			markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "batch", resource: "cronjobs"}}, rbacRequirements...)...)
+
+			result := newFullRuntime(session).evaluateWorkloadTemplateServiceAccountWithRuleBudget(map[string]any{
+				"kind": "CronJob", "verb": "get", "resource": "secrets",
+			}, 12) // Four units for the non-match plus eight for the matching subject.
+			assertFactResult(t, result, True, StatusEvaluated, "workload_service_account_rule_allows")
+		})
+	}
+}
+
 func TestWorkloadTemplateServiceAccountAllowsLaterMatchWinsAfterTruncation(t *testing.T) {
 	wideRules := make([]any, 5)
 	for i := range wideRules {

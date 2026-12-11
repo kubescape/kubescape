@@ -70,7 +70,7 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 		query    rbacPermissionQuery
 	}
 	candidates := make([]workloadIdentityCandidate, 0, len(resources))
-	remainingSubjects := make(map[rbacgraph.Subject]struct{})
+	candidatesBySubject := make(map[rbacgraph.Subject]workloadIdentityCandidate)
 	var candidateUncertainty *FactResult
 	rememberCandidateUncertainty := func(reason string, resource workloadinterface.IMetadata) {
 		if candidateUncertainty != nil {
@@ -113,9 +113,19 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 		subject := rbacgraph.Subject{Kind: rbacgraph.KindServiceAccount, Namespace: resource.GetNamespace(), Name: serviceAccountName}
 		workloadQuery := query
 		workloadQuery.namespace = resource.GetNamespace()
-		candidates = append(candidates, workloadIdentityCandidate{resource: resource, subject: subject, query: workloadQuery})
-		remainingSubjects[subject] = struct{}{}
+		candidate := workloadIdentityCandidate{resource: resource, subject: subject, query: workloadQuery}
+		candidates = append(candidates, candidate)
+		if current, exists := candidatesBySubject[subject]; !exists || resource.GetID() < current.resource.GetID() {
+			candidatesBySubject[subject] = candidate
+		}
 	}
+	subjectCandidates := make([]workloadIdentityCandidate, 0, len(candidatesBySubject))
+	for _, candidate := range candidatesBySubject {
+		subjectCandidates = append(subjectCandidates, candidate)
+	}
+	sort.Slice(subjectCandidates, func(i, j int) bool {
+		return subjectCandidates[i].subject.String() < subjectCandidates[j].subject.String()
+	})
 
 	var nameLimited []any
 	nameLimitedFound := false
@@ -124,41 +134,54 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 		rules     []rbacgraph.ScopedRule
 		truncated bool
 	}
-	directRulesBySubject := map[rbacgraph.Subject]directRuleObservation{}
+	directRulesBySubject := make(map[rbacgraph.Subject]directRuleObservation, len(subjectCandidates))
 	remainingRuleBudget := ruleBudget
 	ruleBudgetReached := false
 	truncatedSubject := ""
-	for _, candidate := range candidates {
-		resource := candidate.resource
+	for _, candidate := range subjectCandidates {
 		subject := candidate.subject
-		workloadQuery := candidate.query
-		observation, cached := directRulesBySubject[subject]
-		if !cached {
-			subjectBudget := 0
-			if len(remainingSubjects) > 0 {
-				subjectBudget = remainingRuleBudget / len(remainingSubjects)
-			}
-			delete(remainingSubjects, subject)
-			observation.rules, observation.truncated = r.rbac.DirectRulesBounded(subject, subjectBudget)
-			if !observation.truncated && !scopedRulesWithinBudget(observation.rules, subjectBudget) {
-				observation.rules = nil
-				observation.truncated = true
-			}
-			if observation.truncated {
-				remainingRuleBudget -= subjectBudget
-			} else {
-				remainingRuleBudget -= scopedRuleWork(observation.rules)
-			}
-			directRulesBySubject[subject] = observation
-		}
-		if observation.truncated {
+		if remainingRuleBudget <= 0 {
 			ruleBudgetReached = true
 			if truncatedSubject == "" {
 				truncatedSubject = subject.String()
 			}
+			directRulesBySubject[subject] = directRuleObservation{truncated: true}
+			continue
+		}
+		rules, truncated := r.rbac.DirectRulesBounded(subject, remainingRuleBudget)
+		if !truncated && !scopedRulesWithinBudget(rules, remainingRuleBudget) {
+			rules = nil
+			truncated = true
+		}
+		if truncated {
+			remainingRuleBudget = 0
+			ruleBudgetReached = true
+			if truncatedSubject == "" {
+				truncatedSubject = subject.String()
+			}
+			directRulesBySubject[subject] = directRuleObservation{truncated: true}
+			continue
+		}
+		remainingRuleBudget -= scopedRuleWork(rules)
+		directRulesBySubject[subject] = directRuleObservation{rules: rules}
+	}
+
+	type directRuleEvaluation struct {
+		truncated       bool
+		allows          bool
+		nameLimited     [][]any
+		nameLimitedSeen bool
+	}
+	evaluations := make(map[rbacgraph.Subject]directRuleEvaluation, len(directRulesBySubject))
+	for _, candidate := range subjectCandidates {
+		observation := directRulesBySubject[candidate.subject]
+		evaluation := directRuleEvaluation{truncated: observation.truncated}
+		if observation.truncated {
+			evaluations[candidate.subject] = evaluation
 			continue
 		}
 		for _, scoped := range observation.rules {
+			workloadQuery := candidate.query
 			if scoped.Namespace != "" && scoped.Namespace != workloadQuery.namespace {
 				continue
 			}
@@ -167,14 +190,12 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 				workloadQuery.verb, workloadQuery.group, workloadQuery.resource, workloadQuery.resourceName,
 			)
 			if baseMatch && nameMatch {
-				return trueFact("workload_service_account_rule_allows", []any{map[string]any{
-					"workload": resourceValue(resource), "subject": subject.String(), "verb": workloadQuery.verb,
-					"apiGroup": workloadQuery.group, "resource": workloadQuery.resource, "namespace": workloadQuery.namespace,
-				}})
+				evaluation.allows = true
+				break
 			}
 			if baseMatch && workloadQuery.resourceName == "" && len(scoped.Rule.ResourceNames) > 0 {
-				nameLimitedFound = true
-				if len(nameLimited) >= maxWorkloadIdentityNameLimitedEvidence {
+				evaluation.nameLimitedSeen = true
+				if len(evaluation.nameLimited) >= maxWorkloadIdentityNameLimitedEvidence {
 					nameLimitedTruncated = true
 					continue
 				}
@@ -186,11 +207,33 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 				if nameLimit < len(scoped.Rule.ResourceNames) {
 					nameLimitedTruncated = true
 				}
-				nameLimited = append(nameLimited, map[string]any{
-					"workload": resourceValue(resource), "subject": subject.String(), "namespace": workloadQuery.namespace,
-					"resourceNames": resourceNames,
-				})
+				evaluation.nameLimited = append(evaluation.nameLimited, resourceNames)
 			}
+		}
+		evaluations[candidate.subject] = evaluation
+	}
+
+	for _, candidate := range candidates {
+		evaluation := evaluations[candidate.subject]
+		if evaluation.truncated {
+			continue
+		}
+		if evaluation.allows {
+			return trueFact("workload_service_account_rule_allows", []any{map[string]any{
+				"workload": resourceValue(candidate.resource), "subject": candidate.subject.String(), "verb": candidate.query.verb,
+				"apiGroup": candidate.query.group, "resource": candidate.query.resource, "namespace": candidate.query.namespace,
+			}})
+		}
+		nameLimitedFound = nameLimitedFound || evaluation.nameLimitedSeen
+		for _, resourceNames := range evaluation.nameLimited {
+			if len(nameLimited) >= maxWorkloadIdentityNameLimitedEvidence {
+				nameLimitedTruncated = true
+				break
+			}
+			nameLimited = append(nameLimited, map[string]any{
+				"workload": resourceValue(candidate.resource), "subject": candidate.subject.String(), "namespace": candidate.query.namespace,
+				"resourceNames": resourceNames,
+			})
 		}
 	}
 	if ruleBudgetReached {

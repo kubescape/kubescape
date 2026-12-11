@@ -51,6 +51,60 @@ func TestKubescapeRuntimeRejectsWideResourceInventoryBeforeAdapters(t *testing.T
 	}
 }
 
+func TestKubescapeRuntimeRejectedInventoryCannotBecomeFalseNegative(t *testing.T) {
+	resources := make(map[string]workloadinterface.IMetadata, maxAttackScenarioResources+1)
+	for i := 0; i <= maxAttackScenarioResources; i++ {
+		resources[fmt.Sprintf("resource-%05d", i)] = nil
+	}
+	session := &cautils.OPASessionObj{AllResources: resources, ListedGVRs: map[string]bool{}}
+	assertRejectedInventoryDomainsAndScenario(t, session, "resource_inventory_too_wide")
+}
+
+func TestKubescapeRuntimeRejectedObjectInventoryCannotBecomeFalseNegative(t *testing.T) {
+	wide := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Namespace",
+		"metadata": map[string]any{"name": "wide"},
+		"payload":  make([]any, maxAttackScenarioResourceObjectNodes+1),
+	})
+	session := &cautils.OPASessionObj{
+		AllResources: map[string]workloadinterface.IMetadata{"wide": wide},
+		ListedGVRs:   map[string]bool{},
+	}
+	assertRejectedInventoryDomainsAndScenario(t, session, "resource_object_inventory_too_wide")
+}
+
+func assertRejectedInventoryDomainsAndScenario(t *testing.T, session *cautils.OPASessionObj, reason string) {
+	t.Helper()
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	runtime := newFullRuntime(session)
+
+	for _, source := range []string{"rbac.subjects", "rbac.serviceAccounts", "rbac.namespaces"} {
+		domain := runtime.Domain(source, 10)
+		if domain.Complete || !domain.Truncated || domain.Reason != reason || len(domain.Values) != 0 {
+			t.Fatalf("%s rejected-inventory domain = %#v, want bounded incomplete domain", source, domain)
+		}
+	}
+
+	definitions, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scenario *Definition
+	for i := range definitions {
+		if definitions[i].Name == "workload-creation-through-secret-reader" {
+			scenario = &definitions[i]
+			break
+		}
+	}
+	if scenario == nil {
+		t.Fatal("workload-creation-through-secret-reader scenario not found")
+	}
+	report := Evaluate([]Definition{*scenario}, runtime, runtime, Options{}, "", "")
+	if len(report.Results) != 1 || report.Results[0].Verdict != Unknown.String() || report.Results[0].Reason != "binding_domain_incomplete" {
+		t.Fatalf("rejected-inventory scenario results = %#v, want one UNKNOWN binding-domain result", report.Results)
+	}
+}
+
 func TestKubescapeRuntimeAcceptsResourceInventoryAtBoundary(t *testing.T) {
 	resources := make(map[string]workloadinterface.IMetadata, maxAttackScenarioResources)
 	for i := 0; i < maxAttackScenarioResources; i++ {

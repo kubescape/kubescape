@@ -82,18 +82,19 @@ var (
 // Provider and Binder interfaces. Construction is pure: it only indexes the
 // immutable objects already present in the session.
 type KubescapeRuntime struct {
-	session               *cautils.OPASessionObj
-	resources             map[string]workloadinterface.IMetadata
-	inputs                attackpath.Inputs
-	rbac                  *rbacgraph.Index
-	rbacUnavailableReason string
-	network               *networkpolicy.Index
-	networkErrs           []error
-	tokenBindings         map[string]attackpath.ServiceAccountBinding
-	readiness             map[string]ProviderReadiness
-	vulnerabilities       VulnerabilitySource
-	scanInfo              *cautils.ScanInfo
-	podInventoryComplete  bool
+	session                    *cautils.OPASessionObj
+	resources                  map[string]workloadinterface.IMetadata
+	inventoryUnavailableReason string
+	inputs                     attackpath.Inputs
+	rbac                       *rbacgraph.Index
+	rbacUnavailableReason      string
+	network                    *networkpolicy.Index
+	networkErrs                []error
+	tokenBindings              map[string]attackpath.ServiceAccountBinding
+	readiness                  map[string]ProviderReadiness
+	vulnerabilities            VulnerabilitySource
+	scanInfo                   *cautils.ScanInfo
+	podInventoryComplete       bool
 }
 
 type RuntimeInputs struct {
@@ -139,10 +140,12 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 	// indexes its contents. Per-provider budgets cannot protect this boundary:
 	// CollectInputs fans the same map out into several engine-specific indexes.
 	if len(session.AllResources) > maxAttackScenarioResources {
+		r.inventoryUnavailableReason = "resource_inventory_too_wide"
 		r.setAllUnavailable("resource_inventory_too_wide")
 		return r
 	}
 	if !resourceObjectsWithinBudget(session.AllResources) {
+		r.inventoryUnavailableReason = "resource_object_inventory_too_wide"
 		r.setAllUnavailable("resource_object_inventory_too_wide")
 		return r
 	}
@@ -449,6 +452,9 @@ func isGVRKey(value string) bool {
 
 // Domain implements Binder using only the scan session's collected objects.
 func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
+	if r.inventoryUnavailableReason != "" {
+		return Domain{Complete: false, Truncated: true, Reason: r.inventoryUnavailableReason}
+	}
 	switch source {
 	case "rbac.subjectIdentities":
 		if r.rbacSubjectReferenceCount() > maxAttackScenarioRBACDomainSubjects {
