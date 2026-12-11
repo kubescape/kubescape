@@ -46,11 +46,14 @@ func createWhatToFixFirstTool(ksServer *KubescapeMcpserver) {
 		mcp.WithDescription("Answer \"what should I fix first, and why?\" for the vulnerabilities Kubescape has already stored. "+
 			"Ranks workloads by their most urgent vulnerability, scoring each one on five signals: severity; loaded (is the vulnerable package loaded at runtime, from the filtered report); "+
 			"exposure (reachable from outside the cluster, from other namespaces, or isolated); blast radius (what the workload's ServiceAccount can do); and fixable (does a fixed version exist). "+
-			"Each workload says why it is ranked where it is. Read-only; it never starts a scan. Use namespace and min_severity to narrow the answer rather than raising limit."),
+			"Each workload says why it is ranked where it is. Read-only; it never starts a scan. Use namespace, min_severity, exposure, loaded_only and fixable_only to narrow the answer rather than raising limit."),
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace", mcp.Description("Only rank workloads in this namespace (optional; omit for the whole cluster)")),
 		mcp.WithString("min_severity", mcp.Description("Lowest vulnerability severity to consider: Critical, High, Medium, Low, Negligible (default High)")),
+		mcp.WithString("exposure", mcp.Description("Only rank workloads with these exposure values, comma-separated: external, open, unknown, isolated (optional)")),
+		mcp.WithBoolean("loaded_only", mcp.Description("Only count findings whose package is loaded at runtime; \"unknown\" is kept because it is not proof the package is unused (optional)")),
+		mcp.WithBoolean("fixable_only", mcp.Description("Only count findings with a fixed version (optional)")),
 		mcp.WithNumber("limit", mcp.Description(fmt.Sprintf("How many workloads to return, 1 to %d (default %d)", whatToFixFirstMaxLimit, whatToFixFirstDefaultLimit))),
 		mcp.WithNumber("top_findings", mcp.Description(fmt.Sprintf("How many findings to list per workload, 0 to %d (default %d). Counts always cover every finding.", whatToFixFirstMaxTopFindings, whatToFixFirstDefaultTopFindings))),
 	)
@@ -83,17 +86,61 @@ func createWhatToFixFirstTool(ksServer *KubescapeMcpserver) {
 		if toolErr != nil {
 			return toolErr, nil
 		}
+		exposureFilter, toolErr := exposureFilterArg(args)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		loadedOnly, toolErr := mcpBoolArg(args, "loaded_only")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		fixableOnly, toolErr := mcpBoolArg(args, "fixable_only")
+		if toolErr != nil {
+			return toolErr, nil
+		}
 
 		params := url.Values{
 			"namespace":    {namespace},
 			"min_severity": {fmt.Sprint(minSeverity)},
+			"exposure":     {strings.Join(exposureFilter, ",")},
+			"loaded_only":  {strconv.FormatBool(loadedOnly)},
+			"fixable_only": {strconv.FormatBool(fixableOnly)},
 			"limit":        {strconv.Itoa(limit)},
 			"top_findings": {strconv.Itoa(topFindings)},
 		}
 		return ksServer.doAnalysis(ctx, "what_to_fix_first", params, func(ctx context.Context) *mcp.CallToolResult {
-			return ksServer.whatToFixFirst(ctx, namespace, minSeverity, limit, topFindings)
+			return ksServer.whatToFixFirst(ctx, namespace, minSeverity, exposureFilter, loadedOnly, fixableOnly, limit, topFindings)
 		}), nil
 	})
+}
+
+// exposureFilterArg reads the optional comma-separated exposure argument and
+// returns the values in the order given, without duplicates. An empty
+// argument means no filter.
+func exposureFilterArg(args map[string]any) ([]string, *mcp.CallToolResult) {
+	raw, toolErr := mcpStringArg(args, "exposure")
+	if toolErr != nil {
+		return nil, toolErr
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	supported := []string{string(prioritize.ExposureExternal), string(prioritize.ExposureOpen), string(prioritize.ExposureUnknown), string(prioritize.ExposureIsolated)}
+	seen := map[string]bool{}
+	var values []string
+	for _, part := range strings.Split(raw, ",") {
+		v := strings.ToLower(strings.TrimSpace(part))
+		if !slices.Contains(supported, v) {
+			return nil, mcpToolError(ErrCodeInvalidArgument,
+				fmt.Sprintf("exposure must be a comma-separated list of external, open, unknown, isolated (got %q)", raw),
+				map[string]any{"argument": "exposure", "supported_values": supported})
+		}
+		if !seen[v] {
+			seen[v] = true
+			values = append(values, v)
+		}
+	}
+	return values, nil
 }
 
 // exposureForRanking scores only what is confirmed. The exposure tool reports
@@ -140,7 +187,7 @@ func boundedIntArg(args map[string]any, name string, def, lo, hi int) (int, *mcp
 	return v, nil
 }
 
-func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespace string, minSeverity vulnexposure.Severity, limit, topFindings int) *mcp.CallToolResult {
+func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespace string, minSeverity vulnexposure.Severity, exposureFilter []string, loadedOnly, fixableOnly bool, limit, topFindings int) *mcp.CallToolResult {
 	ksClient, err := ksServer.getKsClient()
 	if err != nil {
 		return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubescape storage: %v", err), nil)
@@ -169,13 +216,47 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 	findingsByWorkload, notes := findingsFromManifests(manifests.Items, summaries, namespace, minSeverity)
 	warnings = append(warnings, notes...)
 
+	// Filter findings before ranking, so counts, total and top_findings all
+	// describe what the caller asked to see. A workload left without findings
+	// drops out entirely.
+	if loadedOnly || fixableOnly {
+		for w, findings := range findingsByWorkload {
+			kept := make([]prioritize.Finding, 0, len(findings))
+			for _, f := range findings {
+				if loadedOnly && f.Loaded == prioritize.LoadedNo {
+					continue
+				}
+				if fixableOnly && !f.Fixable {
+					continue
+				}
+				kept = append(kept, f)
+			}
+			if len(kept) == 0 {
+				delete(findingsByWorkload, w)
+			} else {
+				findingsByWorkload[w] = kept
+			}
+		}
+	}
+
+	scope := map[string]any{"namespace": scopeName(namespace), "min_severity": minSeverity.String()}
+	if len(exposureFilter) > 0 {
+		scope["exposure"] = exposureFilter
+	}
+	if loadedOnly {
+		scope["loaded_only"] = true
+	}
+	if fixableOnly {
+		scope["fixable_only"] = true
+	}
 	result := map[string]any{
-		"scope":            map[string]any{"namespace": scopeName(namespace), "min_severity": minSeverity.String()},
+		"scope":            scope,
 		"weights":          weightsTable(prioritize.DefaultWeights()),
 		"signals_not_used": []map[string]string{{"signal": "exploited", "reason": "known-exploited (KEV) and EPSS data are not stored in the cluster yet, so no finding gets points for it"}},
 		"note":             whatToFixFirstNote,
 	}
 	if len(findingsByWorkload) == 0 {
+		result["counts"] = map[string]any{"workloads": 0, "by_exposure": map[string]int{}, "by_blast_radius": map[string]int{}}
 		result["total"], result["returned"], result["truncated"] = 0, 0, false
 		result["items"] = []any{}
 		if len(warnings) > 0 {
@@ -223,6 +304,11 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 	}
 	list := make([]prioritize.WorkloadInput, 0, len(inputs))
 	for _, in := range inputs {
+		// Exposure is a workload signal, so this filter runs after the
+		// exposure analysis and before ranking.
+		if len(exposureFilter) > 0 && !slices.Contains(exposureFilter, string(in.Exposure)) {
+			continue
+		}
 		list = append(list, *in)
 	}
 	ranked := prioritize.Rank(list, prioritize.DefaultWeights(), topFindings)
