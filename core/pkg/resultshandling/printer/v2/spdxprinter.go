@@ -48,9 +48,6 @@ func (sp *SPDXPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.O
 	if sp == nil {
 		return fmt.Errorf("failed to write spdx-json results: printer is nil")
 	}
-	if err := printer.PrepareOutput(sp.writer); err != nil {
-		return err
-	}
 	if len(imageScanData) == 0 {
 		logger.L().Ctx(ctx).Error("spdx-json output requires scanned images")
 		return fmt.Errorf("spdx-json output requires scanned images")
@@ -97,6 +94,9 @@ func (sp *SPDXPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.O
 		}
 	}
 
+	if err := printer.PrepareOutput(sp.writer); err != nil {
+		return err
+	}
 	if _, err := sp.writer.Write(outputBytes); err != nil {
 		logger.L().Ctx(ctx).Error("failed to write spdx-json output", helpers.Error(err))
 		return err
