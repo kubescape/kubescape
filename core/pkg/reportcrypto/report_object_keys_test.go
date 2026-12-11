@@ -117,3 +117,24 @@ func TestDecryptReportRejectsCiphertextUnderPlaintextMarkerKey(t *testing.T) {
 	assert.Contains(t, err.Error(), "encrypted value remains")
 	assert.Contains(t, err.Error(), "encryptedValue")
 }
+func TestDecryptReportPreservesMarkerKeyWithSOPSValue(t *testing.T) {
+	fixture := newEncryptedReportFixture(t, true, true)
+
+	key := "Plaintext containing ENC[AES256_GCM, marker"
+	value := "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str]"
+
+	report := decodeTestObject(t, fixture.data)
+	report["futureObject"] = map[string]any{
+		key: value,
+	}
+
+	decrypted, err := DecryptReport(
+		mustMarshalTestJSON(t, report),
+		[]byte(testMasterKey),
+	)
+	require.NoError(t, err)
+
+	result := decodeTestObject(t, decrypted)
+	object := requireTestObject(t, result, "futureObject")
+	assert.Equal(t, value, object[key])
+}
