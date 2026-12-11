@@ -1405,14 +1405,6 @@ func uniqueScopedRules(rules []rbacgraph.ScopedRule) []rbacgraph.ScopedRule {
 	return unique
 }
 
-func scopedRuleWork(rules []rbacgraph.ScopedRule) int {
-	work := len(rules)
-	for _, rule := range rules {
-		work += len(rule.Rule.Verbs) + len(rule.Rule.APIGroups) + len(rule.Rule.Resources) + len(rule.Rule.ResourceNames)
-	}
-	return work
-}
-
 func scopedRulesWithinBudget(rules []rbacgraph.ScopedRule, budget int) bool {
 	if budget < 0 {
 		return false
