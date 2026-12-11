@@ -4,15 +4,15 @@ pkg: github.com/kubescape/kubescape/v4/cmd/scan
 cpu: 12th Gen Intel(R) Core(TM) i7-1255U
                                           │ bench-baseline.txt │           bench-head.txt            │
                                           │       sec/op       │    sec/op     vs base               │
-FleetChildIPC/1ctx/1findings/encode-4             3.766m ± ∞ ¹   5.300m ± ∞ ¹  +40.72% (p=0.008 n=5)
-FleetChildIPC/1ctx/1findings/decode-4             59.97µ ± ∞ ¹   16.63µ ± ∞ ¹  -72.28% (p=0.008 n=5)
-FleetChildIPC/1ctx/1000findings/encode-4          5.305m ± ∞ ¹   6.846m ± ∞ ¹  +29.04% (p=0.008 n=5)
-FleetChildIPC/1ctx/1000findings/decode-4       2455.463µ ± ∞ ¹   9.167µ ± ∞ ¹  -99.63% (p=0.008 n=5)
-FleetChildIPC/64ctx/1findings/encode-4            154.0m ± ∞ ¹   158.4m ± ∞ ¹        ~ (p=1.000 n=5)
-FleetChildIPC/64ctx/1findings/decode-4           3586.7µ ± ∞ ¹   474.9µ ± ∞ ¹  -86.76% (p=0.008 n=5)
-FleetChildIPC/64ctx/1000findings/encode-4         282.7m ± ∞ ¹   157.7m ± ∞ ¹  -44.21% (p=0.008 n=5)
-FleetChildIPC/64ctx/1000findings/decode-4      133841.0µ ± ∞ ¹   499.0µ ± ∞ ¹  -99.63% (p=0.008 n=5)
-geomean                                           9.410m         1.547m        -83.56%
+FleetChildIPC/1ctx/1findings/encode-4             5.153m ± ∞ ¹   6.288m ± ∞ ¹  +22.04% (p=0.032 n=5)
+FleetChildIPC/1ctx/1findings/decode-4             78.38µ ± ∞ ¹   19.26µ ± ∞ ¹  -75.43% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/encode-4          31.79m ± ∞ ¹   10.11m ± ∞ ¹  -68.20% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/decode-4       20212.70µ ± ∞ ¹   81.73µ ± ∞ ¹  -99.60% (p=0.008 n=5)
+FleetChildIPC/64ctx/1findings/encode-4            602.3m ± ∞ ¹   754.3m ± ∞ ¹        ~ (p=0.310 n=5)
+FleetChildIPC/64ctx/1findings/decode-4            2.776m ± ∞ ¹   2.864m ± ∞ ¹        ~ (p=1.000 n=5)
+FleetChildIPC/64ctx/1000findings/encode-4         916.8m ± ∞ ¹   257.5m ± ∞ ¹  -71.91% (p=0.008 n=5)
+FleetChildIPC/64ctx/1000findings/decode-4      229604.1µ ± ∞ ¹   647.7µ ± ∞ ¹  -99.72% (p=0.008 n=5)
+geomean                                           23.45m         3.712m        -84.17%
 ¹ need >= 6 samples for confidence interval at level 0.95
 
                                           │ bench-baseline.txt │             bench-head.txt             │
@@ -36,26 +36,26 @@ geomean                                          189.0Ki           576.0        
 
                                           │ bench-baseline.txt │            bench-head.txt            │
                                           │        B/op        │     B/op       vs base               │
-FleetChildIPC/1ctx/1findings/encode-4            5.253Ki ± ∞ ¹   1.688Ki ± ∞ ¹  -67.88% (p=0.008 n=5)
-FleetChildIPC/1ctx/1findings/decode-4           10.258Ki ± ∞ ¹   1.399Ki ± ∞ ¹  -86.36% (p=0.008 n=5)
-FleetChildIPC/1ctx/1000findings/encode-4       456.991Ki ± ∞ ¹   1.703Ki ± ∞ ¹  -99.63% (p=0.008 n=5)
-FleetChildIPC/1ctx/1000findings/decode-4      1325.618Ki ± ∞ ¹   1.398Ki ± ∞ ¹  -99.89% (p=0.008 n=5)
-FleetChildIPC/64ctx/1findings/encode-4           353.1Ki ± ∞ ¹   104.4Ki ± ∞ ¹  -70.44% (p=0.008 n=5)
-FleetChildIPC/64ctx/1findings/decode-4          657.53Ki ± ∞ ¹   90.58Ki ± ∞ ¹  -86.22% (p=0.008 n=5)
-FleetChildIPC/64ctx/1000findings/encode-4      29190.3Ki ± ∞ ¹   104.7Ki ± ∞ ¹  -99.64% (p=0.008 n=5)
-FleetChildIPC/64ctx/1000findings/decode-4     84844.62Ki ± ∞ ¹   90.57Ki ± ∞ ¹  -99.89% (p=0.008 n=5)
-geomean                                          608.4Ki         12.24Ki        -97.99%
+FleetChildIPC/1ctx/1findings/encode-4            6.105Ki ± ∞ ¹   1.660Ki ± ∞ ¹  -72.81% (p=0.008 n=5)
+FleetChildIPC/1ctx/1findings/decode-4           10.257Ki ± ∞ ¹   1.399Ki ± ∞ ¹  -86.36% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/encode-4       567.473Ki ± ∞ ¹   1.687Ki ± ∞ ¹  -99.70% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/decode-4      1326.048Ki ± ∞ ¹   1.401Ki ± ∞ ¹  -99.89% (p=0.008 n=5)
+FleetChildIPC/64ctx/1findings/encode-4           344.2Ki ± ∞ ¹   104.4Ki ± ∞ ¹  -69.68% (p=0.008 n=5)
+FleetChildIPC/64ctx/1findings/decode-4          657.43Ki ± ∞ ¹   90.51Ki ± ∞ ¹  -86.23% (p=0.008 n=5)
+FleetChildIPC/64ctx/1000findings/encode-4      27528.1Ki ± ∞ ¹   105.7Ki ± ∞ ¹  -99.62% (p=0.008 n=5)
+FleetChildIPC/64ctx/1000findings/decode-4     84839.35Ki ± ∞ ¹   90.58Ki ± ∞ ¹  -99.89% (p=0.008 n=5)
+geomean                                          630.3Ki         12.22Ki        -98.06%
 ¹ need >= 6 samples for confidence interval at level 0.95
 
                                           │ bench-baseline.txt │           bench-head.txt            │
                                           │     allocs/op      │  allocs/op    vs base               │
-FleetChildIPC/1ctx/1findings/encode-4              18.00 ± ∞ ¹    18.00 ± ∞ ¹        ~ (p=0.444 n=5)
+FleetChildIPC/1ctx/1findings/encode-4              19.00 ± ∞ ¹    18.00 ± ∞ ¹        ~ (p=0.405 n=5)
 FleetChildIPC/1ctx/1findings/decode-4              21.00 ± ∞ ¹    14.00 ± ∞ ¹  -33.33% (p=0.008 n=5)
-FleetChildIPC/1ctx/1000findings/encode-4           19.00 ± ∞ ¹    18.00 ± ∞ ¹   -5.26% (p=0.008 n=5)
-FleetChildIPC/1ctx/1000findings/decode-4         2058.00 ± ∞ ¹    14.00 ± ∞ ¹  -99.32% (p=0.008 n=5)
-FleetChildIPC/64ctx/1findings/encode-4            1.194k ± ∞ ¹   1.158k ± ∞ ¹   -3.02% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/encode-4           23.00 ± ∞ ¹    18.00 ± ∞ ¹  -21.74% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/decode-4         2059.00 ± ∞ ¹    14.00 ± ∞ ¹  -99.32% (p=0.008 n=5)
+FleetChildIPC/64ctx/1findings/encode-4            1.176k ± ∞ ¹   1.158k ± ∞ ¹        ~ (p=0.087 n=5)
 FleetChildIPC/64ctx/1findings/decode-4            1409.0 ± ∞ ¹    960.0 ± ∞ ¹  -31.87% (p=0.008 n=5)
-FleetChildIPC/64ctx/1000findings/encode-4         1.262k ± ∞ ¹   1.161k ± ∞ ¹   -8.00% (p=0.016 n=5)
-FleetChildIPC/64ctx/1000findings/decode-4       131787.0 ± ∞ ¹    960.0 ± ∞ ¹  -99.27% (p=0.008 n=5)
-geomean                                            503.6          129.4        -74.30%
+FleetChildIPC/64ctx/1000findings/encode-4         1.227k ± ∞ ¹   1.171k ± ∞ ¹   -4.56% (p=0.008 n=5)
+FleetChildIPC/64ctx/1000findings/decode-4       131775.0 ± ∞ ¹    960.0 ± ∞ ¹  -99.27% (p=0.008 n=5)
+geomean                                            516.5          129.6        -74.92%
 ¹ need >= 6 samples for confidence interval at level 0.95

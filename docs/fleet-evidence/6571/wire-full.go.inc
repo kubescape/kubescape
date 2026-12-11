@@ -1,5 +1,7 @@
 func benchWriteChild(path string, cluster fleet.ClusterResult) {
-	writeFleetChildResult(path, []fleet.ClusterResult{cluster})
+	if err := writeFleetReport(path, &fleet.FleetReport{Clusters: []fleet.ClusterResult{cluster}}); err != nil {
+		panic(err)
+	}
 }
 func benchReadChild(path, context string) error {
 	cluster, err := readChildCluster(path, context)
