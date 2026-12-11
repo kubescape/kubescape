@@ -2,6 +2,7 @@ package attackscenario
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -1425,6 +1426,105 @@ func TestPosturePassIsUnknownWithDegradedPolicyInputs(t *testing.T) {
 				t.Fatalf("degraded posture pass = %+v, want UNKNOWN", got)
 			}
 		})
+	}
+}
+
+func TestKubescapeRuntimeRejectsWideRBACSubjectInventoryBeforeIndexing(t *testing.T) {
+	subjects := func(count int) []any {
+		values := make([]any, count)
+		for i := range values {
+			values[i] = map[string]any{"kind": "User", "name": "duplicate"}
+		}
+		return values
+	}
+	binding := func(kind, name string, entries []any) workloadinterface.IMetadata {
+		object := map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1", "kind": kind,
+			"metadata": map[string]any{"name": name},
+			"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "reader"},
+			"subjects": entries,
+		}
+		if kind == "RoleBinding" {
+			object["metadata"].(map[string]any)["namespace"] = "team"
+		}
+		return testResource(object)
+	}
+
+	tests := []struct {
+		name      string
+		resources func() []workloadinterface.IMetadata
+	}{
+		{
+			name: "single binding duplicate subjects",
+			resources: func() []workloadinterface.IMetadata {
+				return []workloadinterface.IMetadata{binding("RoleBinding", "wide", subjects(maxAttackScenarioRBACBindingSubjectEntries+1))}
+			},
+		},
+		{
+			name: "many bindings aggregate subjects",
+			resources: func() []workloadinterface.IMetadata {
+				const subjectsPerBinding = 64
+				bindingCount := maxAttackScenarioRBACBindingSubjectEntries/subjectsPerBinding + 1
+				resources := make([]workloadinterface.IMetadata, 0, bindingCount)
+				for i := 0; i < bindingCount; i++ {
+					resources = append(resources, binding("ClusterRoleBinding", fmt.Sprintf("wide-%03d", i), subjects(subjectsPerBinding)))
+				}
+				return resources
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			session := testSession(test.resources()...)
+			markListed(session, rbacRequirements...)
+			runtime := newFullRuntime(session)
+
+			if runtime.rbac != nil {
+				t.Fatal("wide RBAC subject inventory constructed an index")
+			}
+			if runtime.rbacUnavailableReason != "rbac_subject_inventory_too_wide" {
+				t.Fatalf("RBAC unavailable reason = %q", runtime.rbacUnavailableReason)
+			}
+			result := runtime.Evaluate("rbac.directlyAllows", map[string]any{
+				"subject": map[string]any{"kind": "User", "name": "duplicate"},
+				"verb":    "get", "resource": "secrets",
+			})
+			if result.Value != Unknown || result.Status != StatusInputMissing || result.Reason != "rbac_subject_inventory_too_wide" {
+				t.Fatalf("wide RBAC fact = %#v, want bounded UNKNOWN", result)
+			}
+			domain := runtime.Domain("rbac.subjects", 10)
+			if domain.Complete || domain.Reason != "rbac_subject_inventory_too_wide" {
+				t.Fatalf("wide RBAC domain = %#v, want bounded incomplete domain", domain)
+			}
+		})
+	}
+}
+
+func TestKubescapeRuntimeRBACSubjectPreflightPreservesSmallSnapshot(t *testing.T) {
+	role := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+		"metadata": map[string]any{"namespace": "team", "name": "reader"},
+		"rules":    []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"secrets"}, "verbs": []any{"get"}}},
+	})
+	binding := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+		"metadata": map[string]any{"namespace": "team", "name": "reader"},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "reader"},
+		"subjects": []any{map[string]any{"kind": "User", "name": "reader"}},
+	})
+	session := testSession(role, binding)
+	markListed(session, rbacRequirements...)
+	runtime := newFullRuntime(session)
+	if runtime.rbac == nil || runtime.rbacUnavailableReason != "" {
+		t.Fatalf("small RBAC snapshot rejected: index=%v reason=%q", runtime.rbac, runtime.rbacUnavailableReason)
+	}
+	result := runtime.Evaluate("rbac.directlyAllows", map[string]any{
+		"subject": map[string]any{"kind": "User", "name": "reader"},
+		"verb":    "get", "resource": "secrets", "namespace": "team",
+	})
+	if result.Value != True {
+		t.Fatalf("small RBAC snapshot = %#v, want TRUE", result)
 	}
 }
 

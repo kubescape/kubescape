@@ -30,8 +30,9 @@ type ProviderReadiness struct {
 }
 
 const (
-	ProviderReady       = "READY"
-	ProviderUnavailable = "UNAVAILABLE"
+	ProviderReady                              = "READY"
+	ProviderUnavailable                        = "UNAVAILABLE"
+	maxAttackScenarioRBACBindingSubjectEntries = 16384
 )
 
 type gvrRequirement struct{ group, resource string }
@@ -59,17 +60,18 @@ var (
 // Provider and Binder interfaces. Construction is pure: it only indexes the
 // immutable objects already present in the session.
 type KubescapeRuntime struct {
-	session              *cautils.OPASessionObj
-	resources            map[string]workloadinterface.IMetadata
-	inputs               attackpath.Inputs
-	rbac                 *rbacgraph.Index
-	network              *networkpolicy.Index
-	networkErrs          []error
-	tokenBindings        map[string]attackpath.ServiceAccountBinding
-	readiness            map[string]ProviderReadiness
-	vulnerabilities      VulnerabilitySource
-	scanInfo             *cautils.ScanInfo
-	podInventoryComplete bool
+	session               *cautils.OPASessionObj
+	resources             map[string]workloadinterface.IMetadata
+	inputs                attackpath.Inputs
+	rbac                  *rbacgraph.Index
+	rbacUnavailableReason string
+	network               *networkpolicy.Index
+	networkErrs           []error
+	tokenBindings         map[string]attackpath.ServiceAccountBinding
+	readiness             map[string]ProviderReadiness
+	vulnerabilities       VulnerabilitySource
+	scanInfo              *cautils.ScanInfo
+	podInventoryComplete  bool
 }
 
 type RuntimeInputs struct {
@@ -125,7 +127,11 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 			}
 		}
 	}
-	r.rbac = rbacgraph.NewIndex(r.inputs.Roles, r.inputs.ClusterRoles, r.inputs.RoleBindings, r.inputs.ClusterRoleBindings, r.inputs.ServiceAccounts)
+	if _, complete := rbacgraph.BindingSubjectEntryCountBounded(r.inputs.RoleBindings, r.inputs.ClusterRoleBindings, maxAttackScenarioRBACBindingSubjectEntries); complete {
+		r.rbac = rbacgraph.NewIndex(r.inputs.Roles, r.inputs.ClusterRoles, r.inputs.RoleBindings, r.inputs.ClusterRoleBindings, r.inputs.ServiceAccounts)
+	} else {
+		r.rbacUnavailableReason = "rbac_subject_inventory_too_wide"
+	}
 	if !r.inputs.NetworkPolicyUnavailable {
 		r.network, r.networkErrs = networkpolicy.NewIndex(r.inputs.Policies, r.inputs.NpNS)
 		if r.network != nil {
@@ -160,6 +166,10 @@ func (r *KubescapeRuntime) setAllUnavailable(reason string) {
 func (r *KubescapeRuntime) computeReadiness() {
 	r.readiness["rbac.directlyAllows"] = r.require("rbac.directlyAllows", rbacRequirements...)
 	if r.inputs.RBACUnavailable {
+		r.readiness["rbac.directlyAllows"] = ProviderReadiness{Provider: "rbac.directlyAllows", Status: ProviderUnavailable, Reason: "rbac_analysis_unavailable"}
+	} else if r.rbacUnavailableReason != "" {
+		r.readiness["rbac.directlyAllows"] = ProviderReadiness{Provider: "rbac.directlyAllows", Status: ProviderUnavailable, Reason: r.rbacUnavailableReason}
+	} else if r.rbac == nil {
 		r.readiness["rbac.directlyAllows"] = ProviderReadiness{Provider: "rbac.directlyAllows", Status: ProviderUnavailable, Reason: "rbac_analysis_unavailable"}
 	}
 	r.readiness["identity.token"] = r.require("identity.token", podRequirement, serviceAccountRequirement)
