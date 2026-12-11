@@ -5,10 +5,15 @@ metadata:
 spec:
   description: A collected subject can delete workload controllers, while actual availability impact requires runtime evidence.
   impact: service-availability
+  maxBindings: 512
+  bind:
+    actor:
+      from: rbac.subjects
   steps:
     - id: subject-deletes-controllers
       require:
-        fact: rbac.anySubjectAllows
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
         verb: delete
         resource:
           group: apps
