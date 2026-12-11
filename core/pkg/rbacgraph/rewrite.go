@@ -89,14 +89,6 @@ type bindingScope struct {
 	via       string
 }
 
-// rewriteBindingScopes returns the scopes in which subject can acquire a
-// collected, rewritable role. A new or edited binding does not require bind:
-// the role can first be cleared, the empty role bound (no escalation), then
-// its rules rewritten. An existing binding's roleRef is never changed.
-func (idx *Index) rewriteBindingScopes(subject Subject, rules []ScopedRule, target RoleTarget, additionalNamespaces []string) []bindingScope {
-	return idx.rewriteBindingScopesInNamespaces(subject, rules, target, idx.bindingNamespaces(subject, rules, additionalNamespaces))
-}
-
 func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []ScopedRule, target RoleTarget, namespaces []string) []bindingScope {
 	scopes := map[string]string{}
 	record := func(namespace, via string) {
