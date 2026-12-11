@@ -1449,19 +1449,20 @@ func TestPrepareResourcesToFix_ListWithStandaloneDocument(t *testing.T) {
 		"  metadata:",
 		"    name: b",
 		"---",
-		"apiVersion: v1",
+		"apiVersion: apps/v1",
 		"kind: Pod",
 		"metadata:",
 		"  name: c",
+		"  namespace: default",
 	}, "\n") + "\n"
 	manifest := writeManifest(t, dir, "mixed.yaml", content)
 	rel, _ := filepath.Rel(dir, manifest)
 
 	podA := buildResource(t, dir, rel, "Pod", "a", 0)
 	podA.Source.FileType = reporthandling.SourceTypeYaml
-	podB := buildResource(t, dir, rel, "Pod", "b", 0)
+	podB := buildResource(t, dir, rel, "Pod", "b", 1)
 	podB.Source.FileType = reporthandling.SourceTypeYaml
-	podC := buildResource(t, dir, rel, "Pod", "c", 1)
+	podC := buildResource(t, dir, rel, "Pod", "c", 2)
 	podC.Source.FileType = reporthandling.SourceTypeYaml
 
 	results := make([]resourcesresults.Result, 0, 3)
@@ -1479,13 +1480,17 @@ func TestPrepareResourcesToFix_ListWithStandaloneDocument(t *testing.T) {
 	toFix := h.PrepareResourcesToFix(context.Background())
 
 	require.Len(t, toFix, 1)
-	assert.Equal(t, 1, toFix[0].DocumentIndex)
+	assert.Equal(t, 2, toFix[0].DocumentIndex)
 	assert.Equal(t, podC.GetID(), toFix[0].Resource.GetID())
 	require.Len(t, h.UnfixedControls(), 2)
 	for _, u := range h.UnfixedControls() {
-		assert.Equal(t, 0, u.DocumentIndex)
 		assert.Contains(t, u.Reason, "several resources in one document")
 	}
+
+	patched, _, err := YAMLTreeEditor{}.ApplyFixes(context.Background(), content, toFix)
+	require.NoError(t, err)
+	assert.Contains(t, patched, "kind: List")
+	assert.Contains(t, patched, "privileged: false")
 }
 
 // TestPrepareResourcesToFix_ListWithOneFixableChild covers a wrapper whose other

@@ -167,9 +167,9 @@ func countDocumentsInString(ctx context.Context, filePath, content string) (int,
 func inspectDocumentsWithRoot(ctx context.Context, filePath string, root *os.Root) (int, map[int]bool, error) {
 	var content string
 	if root == nil {
-		b, err := os.ReadFile(filePath)
+		b, err := readManifestFile(filePath)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, fmt.Errorf("error reading file %s: %w", filePath, err)
 		}
 		content = string(b)
 	} else {
@@ -183,11 +183,25 @@ func inspectDocumentsWithRoot(ctx context.Context, filePath string, root *os.Roo
 }
 
 func inspectDocumentsInString(ctx context.Context, filePath, content string) (int, map[int]bool, error) {
-	decoder := yqlib.NewYamlDecoder(yqlib.ConfiguredYamlPreferences)
-	if isJSONSource(filePath) {
-		decoder = yqlib.NewJSONDecoder()
+	if !isJSONSource(filePath) {
+		docs, err := decodeDocumentRoots(content)
+		if err != nil {
+			return 0, nil, err
+		}
+		targets, err := yamlWorkloadDocuments(docs)
+		if err != nil {
+			return 0, nil, err
+		}
+		wrapped := make(map[int]bool)
+		for i, target := range targets {
+			if target.unsupportedErr != "" {
+				wrapped[i] = true
+			}
+		}
+		return len(targets), wrapped, nil
 	}
 
+	decoder := yqlib.NewJSONDecoder()
 	documents, err := readDocuments(ctx, strings.NewReader(content), decoder)
 	if err != nil {
 		return 0, nil, err

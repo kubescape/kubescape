@@ -7,8 +7,9 @@ import (
 
 // manifestDocument pairs an editor's document with its position in the source.
 type manifestDocument struct {
-	sourceIndex int
-	identity    manifestIdentity
+	sourceIndex    int
+	identity       manifestIdentity
+	unsupportedErr string
 }
 
 type manifestIdentity struct {
@@ -50,7 +51,14 @@ func verifyFixTargets(fixes []ResourceFixInfo, documents []manifestDocument) err
 		if expected.apiVersion == "" || expected.kind == "" || expected.name == "" {
 			return fmt.Errorf("cannot verify resource identity at document index %d from the scan report; re-scan and use the new report", index)
 		}
-		if index < 0 || index >= len(documents) || documents[index].identity != expected {
+		if index < 0 || index >= len(documents) {
+			return fmt.Errorf("document index %d no longer matches the scan report (expected kind %q, name %q, apiVersion %q, namespace %q); re-scan and use the new report",
+				index, expected.kind, expected.name, expected.apiVersion, expected.namespace)
+		}
+		if documents[index].unsupportedErr != "" {
+			return fmt.Errorf("%s", documents[index].unsupportedErr)
+		}
+		if documents[index].identity != expected {
 			return fmt.Errorf("document index %d no longer matches the scan report (expected kind %q, name %q, apiVersion %q, namespace %q); re-scan and use the new report",
 				index, expected.kind, expected.name, expected.apiVersion, expected.namespace)
 		}

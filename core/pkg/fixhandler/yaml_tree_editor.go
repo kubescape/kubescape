@@ -116,6 +116,9 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 		if op.document >= len(targets) {
 			return "", fmt.Errorf("YAML edit %d: document index %d out of range", i+1, op.document)
 		}
+		if targets[op.document].unsupportedErr != "" {
+			return "", fmt.Errorf("%s", targets[op.document].unsupportedErr)
+		}
 		s := newYAMLSource(source, docs)
 		root := docs[targets[op.document].sourceIndex].Content[0]
 		edits, err := s.walk(root, op.path, op)
@@ -153,11 +156,19 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 			continue
 		}
 		doc := manifestDocument{sourceIndex: i}
-		// The scanner reads every manifest in a sequence document, so the
-		// workload indexes stop matching documents. Refuse it like a List.
+		// The scanner reads every manifest in a sequence document, so reserve
+		// one wrapped target slot per manifest to keep subsequent workload
+		// indexes aligned with their YAML documents.
 		var items []any
 		if n.Kind == yaml.SequenceNode && n.Decode(&items) == nil && sequenceHoldsManifest(items) {
-			return nil, fmt.Errorf("unsupported YAML edit: resources inside a YAML list")
+			count := countSequenceWorkloads(items)
+			for j := 0; j < count; j++ {
+				workloads = append(workloads, manifestDocument{
+					sourceIndex:    i,
+					unsupportedErr: "unsupported YAML edit: resources inside a YAML list",
+				})
+			}
+			continue
 		}
 		var obj map[string]any
 		// Valid non-workload YAML may use complex keys. Keep it in nonempty
@@ -168,7 +179,14 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 			name, _ := metadata["name"].(string)
 			generateName, _ := metadata["generateName"].(string)
 			if kind == "List" || (strings.HasSuffix(kind, "List") && name == "" && generateName == "") {
-				return nil, fmt.Errorf("unsupported YAML edit: resources inside a List wrapper")
+				count := countListWorkloads(obj)
+				for j := 0; j < count; j++ {
+					workloads = append(workloads, manifestDocument{
+						sourceIndex:    i,
+						unsupportedErr: "unsupported YAML edit: resources inside a List wrapper",
+					})
+				}
+				continue
 			}
 			if objectsenvelopes.NewObject(obj) != nil {
 				doc.identity = manifestIdentityOf(obj)
@@ -207,6 +225,43 @@ func sequenceHoldsManifest(items []any) bool {
 		}
 	}
 	return false
+}
+
+func countListWorkloads(obj map[string]any) int {
+	items, _ := obj["items"].([]any)
+	return countSequenceWorkloads(items)
+}
+
+func countSequenceWorkloads(items []any) int {
+	count := 0
+	for _, item := range items {
+		switch v := item.(type) {
+		case map[string]any:
+			if objectsenvelopes.NewObject(v) != nil {
+				count++
+			}
+		case map[any]any:
+			if objectsenvelopes.NewObject(stringifyKeys(v)) != nil {
+				count++
+			}
+		case []any:
+			count += countSequenceWorkloads(v)
+		}
+	}
+	if count == 0 {
+		return 1
+	}
+	return count
+}
+
+func stringifyKeys(m map[any]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if ks, ok := k.(string); ok {
+			out[ks] = v
+		}
+	}
+	return out
 }
 
 func newYAMLSource(text string, docs []yaml.Node) *yamlSource {
