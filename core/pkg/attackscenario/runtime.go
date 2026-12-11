@@ -1133,6 +1133,40 @@ type rbacPermissionQuery struct {
 	resourceName string
 }
 
+type targetRuleNameConstraint struct {
+	resourceNames          []any
+	resourceNamesTruncated bool
+}
+
+type targetRuleQueryResult struct {
+	allows          bool
+	nameConstraints []targetRuleNameConstraint
+}
+
+func cachedTargetRuleQueryResult(cache map[rbacgraph.Subject]targetRuleQueryResult, subject rbacgraph.Subject, rules []rbacgraph.ScopedRule, query rbacPermissionQuery) targetRuleQueryResult {
+	if result, ok := cache[subject]; ok {
+		return result
+	}
+	result := targetRuleQueryResult{}
+	for _, rule := range rules {
+		allowed, nameRequired := scopedRuleAllowsQuery(rule, query)
+		if allowed {
+			result.allows = true
+			result.nameConstraints = nil
+			break
+		}
+		if nameRequired {
+			names, namesTruncated := jsonStringValuesLimited(rule.Rule.ResourceNames, maxRBACResourceNamesPerEvidenceItem)
+			result.nameConstraints = append(result.nameConstraints, targetRuleNameConstraint{
+				resourceNames:          names,
+				resourceNamesTruncated: namesTruncated,
+			})
+		}
+	}
+	cache[subject] = result
+	return result
+}
+
 func parseRBACPermissionQuery(args map[string]any) (rbacPermissionQuery, bool) {
 	verb, ok := stringArg(args, "verb")
 	if !ok {
@@ -1246,6 +1280,8 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 	targetRuleBudgetReached := false
 	targetRuleCache := make(map[rbacgraph.Subject][]rbacgraph.ScopedRule)
 	targetRuleIncomplete := make(map[rbacgraph.Subject]bool)
+	targetRuleQueryCache := make(map[rbacgraph.Subject]targetRuleQueryResult)
+	targetRuleEvidenceRecorded := make(map[rbacgraph.Subject]bool)
 	for _, edge := range edges {
 		evidence := map[string]any{
 			"subject": subject.String(), "primitive": string(edge.Primitive), "detail": edge.Detail,
@@ -1296,25 +1332,28 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 			if targetTruncated {
 				continue
 			}
-			for _, rule := range targetRules {
-				allowed, nameRequired := scopedRuleAllowsQuery(rule, query)
-				if allowed {
-					return trueFact("rbac_direct_escalation_grants_permission", []any{evidence})
-				}
-				if nameRequired {
-					resourceNameRequired = true
-					if len(uncertain) < 16 {
-						names, namesTruncated := jsonStringValuesLimited(rule.Rule.ResourceNames, maxRBACResourceNamesPerEvidenceItem)
-						item := map[string]any{
-							"subject": subject.String(), "primitive": string(edge.Primitive),
-							"targetSubject": edge.ToSubject.String(), "resourceNames": names,
-						}
-						if namesTruncated {
-							item["resourceNamesTruncated"] = true
-						}
-						uncertain = append(uncertain, item)
+			targetResult := cachedTargetRuleQueryResult(targetRuleQueryCache, *edge.ToSubject, targetRules, query)
+			if targetResult.allows {
+				return trueFact("rbac_direct_escalation_grants_permission", []any{evidence})
+			}
+			if len(targetResult.nameConstraints) > 0 {
+				resourceNameRequired = true
+			}
+			if !targetRuleEvidenceRecorded[*edge.ToSubject] {
+				for _, constraint := range targetResult.nameConstraints {
+					if len(uncertain) >= 16 {
+						break
 					}
+					item := map[string]any{
+						"subject": subject.String(), "primitive": string(edge.Primitive),
+						"targetSubject": edge.ToSubject.String(), "resourceNames": constraint.resourceNames,
+					}
+					if constraint.resourceNamesTruncated {
+						item["resourceNamesTruncated"] = true
+					}
+					uncertain = append(uncertain, item)
 				}
+				targetRuleEvidenceRecorded[*edge.ToSubject] = true
 			}
 		}
 		for _, rule := range edge.GrantedRules {
