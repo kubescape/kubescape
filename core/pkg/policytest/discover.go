@@ -91,11 +91,9 @@ func loadRule(dir string) (RuleUnderTest, bool, error) {
 					return RuleUnderTest{}, false, fmt.Errorf("rule %q: %s or %s is not a regular file", dir, ruledir.RegoFileName, ruledir.MetadataFileName)
 				}
 				for _, p := range []string{regoPath, metaPath} {
-					f, openErr := os.Open(p)
-					if openErr != nil {
+					if _, openErr := ruledir.ReadFile(p); openErr != nil {
 						return RuleUnderTest{}, false, fmt.Errorf("rule %q: %w", dir, openErr)
 					}
-					_ = f.Close()
 				}
 				return RuleUnderTest{}, false, fmt.Errorf("rule %q: unreadable %s or %s", dir, ruledir.RegoFileName, ruledir.MetadataFileName)
 			}
