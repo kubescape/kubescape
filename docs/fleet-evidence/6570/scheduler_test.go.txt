@@ -1,0 +1,76 @@
+package scan
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/spf13/cobra"
+)
+
+func BenchmarkFleetSchedulerCancel(b *testing.B) {
+	const parallel = 8
+	for _, count := range []int{1000, 10000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			oldCommand, oldInvocation := fleetChildCommand, fleetInvocation
+			b.Cleanup(func() { fleetChildCommand, fleetInvocation = oldCommand, oldInvocation })
+			fleetInvocation = fleetCommandLine{cmd: &cobra.Command{Use: "scan"}}
+			contexts := make([]string, count)
+			for i := range contexts {
+				contexts[i] = fmt.Sprintf("context-%d", i)
+			}
+			scan := &cautils.ScanInfo{KubeContexts: contexts, KubeContextParallel: parallel}
+			var goroutines, stackBytes, cancelNS int64
+			for b.Loop() {
+				ctx, cancel := context.WithCancel(b.Context())
+				entered := make(chan struct{}, count)
+				fleetChildCommand = func(ctx context.Context, _ []string) (*exec.Cmd, error) {
+					entered <- struct{}{}
+					<-ctx.Done()
+					return nil, interruptedError{err: ctx.Err()}
+				}
+				done := make(chan []fleetOutcome, 1)
+				baseline := runtime.NumGoroutine()
+				var blocked runtime.MemStats
+				go func() { done <- scanFleetInProcesses(ctx, scan, nil) }()
+				for range parallel {
+					<-entered
+				}
+				// Allow upstream's producer to enqueue the rest while the first eight launches block.
+				time.Sleep(20 * time.Millisecond)
+				live := runtime.NumGoroutine() - baseline
+				if live > parallel+1 {
+					// A growing producer may need longer than the initial settle
+					// period. Hold the workers until all queued goroutines exist.
+					deadline := time.Now().Add(5 * time.Second)
+					for live < count+1 && time.Now().Before(deadline) {
+						time.Sleep(time.Millisecond)
+						live = runtime.NumGoroutine() - baseline
+					}
+					if live < count+1 {
+						cancel()
+						<-done
+						b.Fatalf("unbounded scheduler did not finish queuing: %d goroutines", live)
+					}
+				}
+				goroutines += int64(live)
+				runtime.ReadMemStats(&blocked)
+				stackBytes += int64(blocked.StackInuse)
+				start := time.Now()
+				cancel()
+				if outcomes := <-done; len(outcomes) != count {
+					b.Fatalf("got %d outcomes, want %d", len(outcomes), count)
+				}
+				cancelNS += time.Since(start).Nanoseconds()
+			}
+			b.ReportMetric(0, "ns/op")
+			b.ReportMetric(float64(goroutines)/float64(b.N), "goroutines")
+			b.ReportMetric(float64(stackBytes)/float64(b.N), "runtime-stack-B")
+			b.ReportMetric(float64(cancelNS)/float64(b.N), "cancel-ns/op")
+		})
+	}
+}
