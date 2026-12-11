@@ -146,7 +146,7 @@ func (a *HarborAdaptor) Login(ctx context.Context, registry string, credentials 
 	}
 
 	a.client = wrapper
-	a.host = registry
+	a.host = baseURL
 	return nil
 }
 

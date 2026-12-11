@@ -32,17 +32,44 @@ func (m *mockScanImageKubescape) ScanImageContext(_ context.Context, imgScanInfo
 }
 
 func TestValidateImageCmdInputs(t *testing.T) {
-	require.NoError(t, validateImageCmdInputs([]string{"nginx:latest"}, "", "", ""))
-	require.Error(t, validateImageCmdInputs(nil, "", "", ""))
-	require.ErrorContains(t, validateImageCmdInputs([]string{"nginx:latest"}, "", "my-org", ""), "--org and --user require --registry")
-	require.ErrorContains(t, validateImageCmdInputs(nil, "ghcr", "", ""), "--registry requires --org or --user")
-	require.ErrorContains(t, validateImageCmdInputs(nil, "ghcr", "my-org", "alice"), "--org and --user cannot be used together")
-	require.NoError(t, validateImageCmdInputs(nil, "ghcr", "my-org", ""))
-	require.NoError(t, validateImageCmdInputs(nil, "ghcr", "", "alice"))
+	require.NoError(t, validateImageCmdInputs([]string{"nginx:latest"}, "", "", "", ""))
+	require.Error(t, validateImageCmdInputs(nil, "", "", "", ""))
+	require.ErrorContains(t, validateImageCmdInputs([]string{"nginx:latest"}, "", "my-org", "", ""), "--org and --user require --registry")
+	require.ErrorContains(t, validateImageCmdInputs(nil, "ghcr", "", "", ""), "--registry requires --org or --user")
+	require.ErrorContains(t, validateImageCmdInputs(nil, "ghcr", "my-org", "alice", ""), "--org and --user cannot be used together")
+	require.NoError(t, validateImageCmdInputs(nil, "ghcr", "my-org", "", ""))
+	require.NoError(t, validateImageCmdInputs(nil, "ghcr", "", "alice", ""))
+}
+
+func TestValidateImageCmdInputs_Harbor(t *testing.T) {
+	tests := []struct {
+		name                        string
+		registry, org, user, regURL string
+		wantErr                     string
+	}{
+		{name: "ok", registry: "harbor", org: "proj", regURL: "harbor.example.com"},
+		{name: "missing registry url", registry: "harbor", org: "proj", wantErr: "--registry harbor requires --registry-url"},
+		{name: "missing org", registry: "harbor", regURL: "harbor.example.com", wantErr: "--registry requires --org or --user"},
+		{name: "user rejected", registry: "harbor", user: "alice", regURL: "harbor.example.com", wantErr: "--user is not supported for --registry harbor (use --org)"},
+		{name: "registry url with ghcr", registry: "ghcr", org: "acme", regURL: "harbor.example.com", wantErr: "--registry-url is not supported for --registry ghcr"},
+		{name: "registry url with quay", registry: "quay", org: "acme", regURL: "harbor.example.com", wantErr: "--registry-url is not supported for --registry quay"},
+		{name: "registry url without registry", regURL: "harbor.example.com", wantErr: "--registry-url requires --registry"},
+		{name: "unsupported provider lists harbor", registry: "docker", org: "acme", wantErr: "(supported: ghcr, quay, harbor)"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateImageCmdInputs([]string{"nginx:latest"}, tt.registry, tt.org, tt.user, tt.regURL)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
 }
 
 func TestEnumerateRegistryImages_UnsupportedProvider(t *testing.T) {
-	_, err := enumerateRegistryImages(context.Background(), "unknown", "my-org", "", shared.ImageCredentials{})
+	_, err := enumerateRegistryImages(context.Background(), "unknown", "my-org", "", "", shared.ImageCredentials{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported --registry provider")
 }
@@ -149,6 +176,85 @@ func TestScanImageCmd_QuayEnumeration(t *testing.T) {
 	}
 	assert.Equal(t, want, mockKS.gotInfo.Images)
 	assert.Equal(t, want, scanInfo.InputPatterns)
+}
+
+func newFakeHarborServer(t *testing.T, artifactsStatus int) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.EscapedPath() {
+		case "/api/v2.0/systeminfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		case "/api/v2.0/projects/hxia/repositories":
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"name": "hxia/test-image"}})
+		case "/api/v2.0/projects/hxia/repositories/test-image/artifacts":
+			if artifactsStatus != http.StatusOK {
+				w.WriteHeader(artifactsStatus)
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"type": "IMAGE", "tags": []map[string]string{{"name": "v1.0.0"}, {"name": "latest"}}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestScanImageCmd_HarborEnumeration(t *testing.T) {
+	srv := newFakeHarborServer(t, http.StatusOK)
+	host := strings.TrimPrefix(srv.URL, "http://")
+
+	scanInfo := &cautils.ScanInfo{}
+	mockKS := &mockScanImageKubescape{}
+	cmd := getImageCmd(mockKS, scanInfo)
+	cmd.SetArgs([]string{"--registry", "harbor", "--registry-url", srv.URL, "--org", "hxia"})
+
+	require.NoError(t, cmd.Execute())
+	require.NotNil(t, mockKS.gotInfo)
+	want := []string{
+		host + "/hxia/test-image:latest",
+		host + "/hxia/test-image:v1.0.0",
+	}
+	assert.Equal(t, want, mockKS.gotInfo.Images)
+	assert.Equal(t, want, scanInfo.InputPatterns)
+}
+
+func TestScanImageCmd_HarborTokenIsNotRewritten(t *testing.T) {
+	srv := newFakeHarborServer(t, http.StatusOK)
+
+	origFactory := harborAdaptorFactory
+	harborAdaptorFactory = func(opts ...imagescan.HarborAdaptorOption) *imagescan.HarborAdaptor {
+		return origFactory(append([]imagescan.HarborAdaptorOption{imagescan.WithHarborInsecureHTTPCredentials()}, opts...)...)
+	}
+	defer func() { harborAdaptorFactory = origFactory }()
+
+	scanInfo := &cautils.ScanInfo{RegistryToken: "harbor-token"}
+	mockKS := &mockScanImageKubescape{}
+	cmd := getImageCmd(mockKS, scanInfo)
+	cmd.SetArgs([]string{"--registry", "harbor", "--registry-url", srv.URL, "--org", "hxia"})
+
+	require.NoError(t, cmd.Execute())
+	require.NotNil(t, mockKS.gotInfo)
+	assert.Equal(t, "harbor-token", mockKS.gotInfo.Token)
+	assert.Empty(t, mockKS.gotInfo.Username)
+	assert.Empty(t, mockKS.gotInfo.Password)
+}
+
+func TestScanImageCmd_HarborEnumerationErrorSkipsScanner(t *testing.T) {
+	srv := newFakeHarborServer(t, http.StatusInternalServerError)
+
+	scanInfo := &cautils.ScanInfo{}
+	mockKS := &mockScanImageKubescape{}
+	cmd := getImageCmd(mockKS, scanInfo)
+	cmd.SetArgs([]string{"nginx:1.27", "--registry", "harbor", "--registry-url", srv.URL, "--org", "hxia"})
+
+	err := cmd.Execute()
+	require.ErrorContains(t, err, "harbor api returned status 500")
+	assert.Nil(t, mockKS.gotInfo)
+	assert.Empty(t, scanInfo.InputPatterns)
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

@@ -103,6 +103,16 @@ Once the adapter is registered, Harbor will use Kubescape to scan images automat
 
 Scan results appear in the **Vulnerabilities** column of the repository view.
 
+### Listing Images
+
+`kubescape scan image` can enumerate every tagged image in a Harbor project and scan them in one run:
+
+```bash
+kubescape scan image --registry harbor --registry-url harbor.example.com --org myproject
+```
+
+Only `IMAGE` artifacts are listed; charts, signatures, and untagged artifacts are skipped. Anonymous access works for public projects; for private projects pass `-u`/`-p` or a registry token.
+
 ## Configuration
 
 The adapter is configured via environment variables. When deploying with Helm, pass values using `--set`:

@@ -49,13 +49,13 @@ var (
 
 // getImageCmd returns the scan image command
 func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command {
-	var registryProvider, registryOrg, registryUser string
+	var registryProvider, registryOrg, registryUser, registryURL string
 	cmd := &cobra.Command{
 		Use:     "image <image>:<tag> [<image>:<tag>...] [flags]",
 		Short:   "Scan one or more images for vulnerabilities",
 		Example: imageExample,
 		Args: func(cmd *cobra.Command, args []string) error {
-			return validateImageCmdInputs(args, registryProvider, registryOrg, registryUser)
+			return validateImageCmdInputs(args, registryProvider, registryOrg, registryUser, registryURL)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if ks == nil {
@@ -65,7 +65,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			ctx, cancel := deriveTimeoutContext(scanInfo, ks)
 			defer cancel()
 
-			if err := validateImageCmdInputs(args, registryProvider, registryOrg, registryUser); err != nil {
+			if err := validateImageCmdInputs(args, registryProvider, registryOrg, registryUser, registryURL); err != nil {
 				return err
 			}
 
@@ -228,7 +228,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 
 			images := normalizeImageArgs(args)
 			if strings.TrimSpace(registryProvider) != "" {
-				enumerated, err := enumerateRegistryImages(ctx, registryProvider, registryOrg, registryUser, credentials)
+				enumerated, err := enumerateRegistryImages(ctx, registryProvider, registryOrg, registryUser, registryURL, credentials)
 				if err != nil {
 					return err
 				}
@@ -273,17 +273,22 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 	cmd.Flags().StringVar(&registryProvider, "registry", "", "Container registry provider to enumerate images from (e.g. ghcr)")
 	cmd.Flags().StringVar(&registryOrg, "org", "", "Organization or namespace to enumerate when --registry is set")
 	cmd.Flags().StringVar(&registryUser, "user", "", "User account to enumerate when --registry is set")
+	cmd.Flags().StringVar(&registryURL, "registry-url", "", "Registry address for self-hosted providers (required for --registry harbor), e.g. harbor.example.com or https://harbor.example.com:8443")
 
 	return cmd
 }
 
-func validateImageCmdInputs(args []string, registryProvider, registryOrg, registryUser string) error {
+func validateImageCmdInputs(args []string, registryProvider, registryOrg, registryUser, registryURL string) error {
 	reg := strings.TrimSpace(registryProvider)
 	org := strings.TrimSpace(registryOrg)
 	user := strings.TrimSpace(registryUser)
+	regURL := strings.TrimSpace(registryURL)
 	if reg == "" {
 		if org != "" || user != "" {
 			return errors.New("--org and --user require --registry")
+		}
+		if regURL != "" {
+			return errors.New("--registry-url requires --registry")
 		}
 		return validateImageArgs(args)
 	}
@@ -295,12 +300,25 @@ func validateImageCmdInputs(args []string, registryProvider, registryOrg, regist
 	}
 	switch strings.ToLower(reg) {
 	case "ghcr", "ghcr.io":
+		if regURL != "" {
+			return errors.New("--registry-url is not supported for --registry ghcr")
+		}
 	case "quay", "quay.io":
 		if user != "" {
 			return errors.New("--user is not supported for --registry quay (use --org)")
 		}
+		if regURL != "" {
+			return errors.New("--registry-url is not supported for --registry quay")
+		}
+	case "harbor":
+		if user != "" {
+			return errors.New("--user is not supported for --registry harbor (use --org)")
+		}
+		if regURL == "" {
+			return errors.New("--registry harbor requires --registry-url")
+		}
 	default:
-		return fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay)", registryProvider)
+		return fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay, harbor)", registryProvider)
 	}
 	for _, arg := range args {
 		if strings.TrimSpace(arg) == "" {
@@ -333,8 +351,9 @@ func mergeEnumeratedImages(existing, enumerated []string) []string {
 }
 
 var (
-	ghcrAdaptorFactory = imagescan.NewGHCRAdaptor
-	quayAdaptorFactory = imagescan.NewQuayAdaptor
+	ghcrAdaptorFactory   = imagescan.NewGHCRAdaptor
+	quayAdaptorFactory   = imagescan.NewQuayAdaptor
+	harborAdaptorFactory = imagescan.NewHarborAdaptor
 )
 
 func isGHCRProvider(provider string) bool {
@@ -346,7 +365,7 @@ func isGHCRProvider(provider string) bool {
 	}
 }
 
-func enumerateRegistryImages(ctx context.Context, provider, org, user string, credentials shared.ImageCredentials) ([]string, error) {
+func enumerateRegistryImages(ctx context.Context, provider, org, user, registryURL string, credentials shared.ImageCredentials) ([]string, error) {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "ghcr", "ghcr.io":
 		adaptor := ghcrAdaptorFactory()
@@ -390,8 +409,27 @@ func enumerateRegistryImages(ctx context.Context, provider, org, user string, cr
 			return nil, fmt.Errorf("no tagged images found in quay for %q", strings.TrimSpace(org))
 		}
 		return images, nil
+	case "harbor":
+		adaptor := harborAdaptorFactory()
+		defer func() { _ = adaptor.Destroy() }()
+		if err := adaptor.Login(ctx, registryURL, imagescan.RegistryCredentials{
+			Authority: credentials.Authority,
+			Username:  credentials.Username,
+			Password:  credentials.Password,
+			Token:     credentials.Token,
+		}); err != nil {
+			return nil, err
+		}
+		images, err := adaptor.ListImages(ctx, strings.TrimSpace(org))
+		if err != nil {
+			return nil, err
+		}
+		if len(images) == 0 {
+			return nil, fmt.Errorf("no tagged images found in harbor for %q", strings.TrimSpace(org))
+		}
+		return images, nil
 	default:
-		return nil, fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay)", provider)
+		return nil, fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay, harbor)", provider)
 	}
 }
 
