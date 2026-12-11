@@ -597,6 +597,8 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 			return r.incomplete("crd.schemaField")
 		}
 		return r.namespacedCRDDomain(limit)
+	case "workloads.controllers":
+		return r.controllerWorkloadDomain(limit)
 	case "network.podPairs":
 		if !r.providerReady("network.reaches") {
 			return r.incomplete("network.reaches")

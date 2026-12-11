@@ -51,7 +51,8 @@ var (
 	}
 	validBindingSources = map[string]struct{}{
 		"rbac.subjects": {}, "rbac.subjectIdentities": {}, "rbac.serviceAccounts": {}, "rbac.namespaces": {}, "crd.namespacedKinds": {},
-		"network.podPairs": {}, "network.podDeclaredPortFlows": {}, "posture.serviceControls": {},
+		"workloads.controllers": {},
+		"network.podPairs":      {}, "network.podDeclaredPortFlows": {}, "posture.serviceControls": {},
 	}
 	schemaOnce sync.Once
 	schemaDoc  *jsonschema.Schema

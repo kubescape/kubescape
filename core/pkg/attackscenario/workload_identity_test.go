@@ -6,6 +6,8 @@ import (
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/kubescape/kubescape/v4/core/cautils"
 )
 
 func TestWorkloadTemplateServiceAccountAllows(t *testing.T) {
@@ -61,6 +63,23 @@ func TestWorkloadTemplateServiceAccountAllowsSkipsMissingIdentityAndSuspendedCro
 	})
 	if result.Value != False {
 		t.Fatalf("result = %#v, want FALSE for missing or suspended identities", result)
+	}
+}
+
+func TestControllerUpdateCanEvaluateSuspendedCronJobTemplate(t *testing.T) {
+	reader := testResource(serviceAccountObject("team", "reader"))
+	role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+	binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
+	cronJob := workloadIdentityResource("CronJob", "team", "paused", "reader")
+	cronJob.GetObject()["spec"].(map[string]any)["suspend"] = true
+	session := testSession(reader, role, binding, cronJob)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, cronJobRequirement}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"workload": resourceValue(cronJob), "verb": "get", "resource": "secrets", "allow_suspended": true,
+	})
+	if result.Value != True {
+		t.Fatalf("updatable suspended CronJob template = %#v, want TRUE", result)
 	}
 }
 
@@ -316,7 +335,8 @@ func TestWorkloadTemplateServiceAccountAllowsRejectsUnsupportedQueries(t *testin
 		name string
 		args map[string]any
 	}{
-		{name: "unsupported kind", args: map[string]any{"kind": "Deployment", "verb": "get", "resource": "secrets"}},
+		{name: "unsupported kind", args: map[string]any{"kind": "Pod", "verb": "get", "resource": "secrets"}},
+		{name: "malformed workload does not broaden", args: map[string]any{"kind": "Deployment", "workload": map[string]any{"name": 7}, "verb": "get", "resource": "secrets"}},
 		{name: "cluster scope", args: map[string]any{"kind": "CronJob", "verb": "get", "resource": "secrets", "scope": "cluster"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -325,6 +345,39 @@ func TestWorkloadTemplateServiceAccountAllowsRejectsUnsupportedQueries(t *testin
 				t.Fatalf("result = %#v, want input-invalid UNKNOWN", result)
 			}
 		})
+	}
+}
+
+func TestControllerRecreationScenarioKeepsActorAndWorkloadCorrelated(t *testing.T) {
+	buildRuntime := func(actorNamespace string) *KubescapeRuntime {
+		actor := testResource(serviceAccountObject("builders", "actor"))
+		alphaReader := testResource(serviceAccountObject("alpha", "reader"))
+		betaReader := testResource(serviceAccountObject("beta", "reader"))
+		alpha := workloadIdentityResource("Deployment", "alpha", "api", "reader")
+		beta := workloadIdentityResource("Deployment", "beta", "api", "reader")
+		readerRole := testResource(clusterRoleObject("secret-reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+		readerBinding := testResource(clusterRoleBindingObject("secret-reader", "secret-reader", "alpha", "reader"))
+		updater := testResource(roleObject(actorNamespace, "deployment-updater", []any{
+			policyRule([]any{"apps"}, []any{"deployments"}, []any{"update"}, nil),
+		}))
+		updaterBinding := testResource(roleBindingObject("deployment-updater", actorNamespace, "Role", "deployment-updater", "builders", "actor"))
+		session := testSession(actor, alphaReader, betaReader, alpha, beta, readerRole, readerBinding, updater, updaterBinding)
+		markListed(session, append([]gvrRequirement{
+			serviceAccountRequirement, deploymentRequirement, statefulSetRequirement, daemonSetRequirement, replicaSetRequirement, cronJobRequirement,
+		}, rbacRequirements...)...)
+		return newFullRuntime(session)
+	}
+
+	definition := builtInDefinition(t, "controller-recreation-to-credential-access")
+	disjointRuntime := buildRuntime("beta")
+	disjoint := Evaluate([]Definition{definition}, disjointRuntime, disjointRuntime, Options{}, "", "")
+	if disjoint.Summary.True != 0 {
+		t.Fatalf("disjoint actor/workload evidence composed into TRUE: summary=%#v results=%#v", disjoint.Summary, disjoint.Results)
+	}
+	correlatedRuntime := buildRuntime("alpha")
+	correlated := Evaluate([]Definition{definition}, correlatedRuntime, correlatedRuntime, Options{}, "", "")
+	if correlated.Summary.True == 0 {
+		t.Fatalf("correlated actor/workload evidence did not produce TRUE: summary=%#v results=%#v", correlated.Summary, correlated.Results)
 	}
 }
 
@@ -431,6 +484,80 @@ func TestWorkloadIdentityScenariosUseRealRuntimeBoundaries(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestWorkloadTemplateServiceAccountRejectsUnsupportedAPIGroup(t *testing.T) {
+	workload := testResource(map[string]any{
+		"apiVersion": "example.test/v1", "kind": "Deployment",
+		"metadata": map[string]any{"namespace": "team", "name": "foreign"},
+		"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+			"serviceAccountName": "reader",
+			"containers":         []any{map[string]any{"name": "workload", "image": "example.invalid/workload"}},
+		}}},
+	})
+	session := testSession(workload)
+	markListed(session, append([]gvrRequirement{deploymentRequirement, serviceAccountRequirement}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"workload": resourceValue(workload), "verb": "get", "resource": "secrets",
+	})
+	if result.Value != Unknown || result.Status != StatusInputInvalid || result.Reason != "unsupported_workload_group" {
+		t.Fatalf("result = %#v, want unsupported workload group", result)
+	}
+}
+
+func TestControllerWorkloadDomainIncludesCronJobsButPreservesCollectorUncertainty(t *testing.T) {
+	cronJob := workloadIdentityResource("CronJob", "team", "backup", "reader")
+	deployment := workloadIdentityResource("Deployment", "team", "web", "reader")
+	session := testSession(cronJob, deployment)
+	markListed(session, deploymentRequirement, statefulSetRequirement, daemonSetRequirement, replicaSetRequirement, cronJobRequirement)
+
+	domain := newFullRuntime(session).Domain("workloads.controllers", 0)
+	if domain.Complete || domain.Reason != "replicaset_inventory_may_be_filtered" {
+		t.Fatalf("domain completeness = %#v, want filtered ReplicaSet uncertainty", domain)
+	}
+	if len(domain.Values) != 2 {
+		t.Fatalf("domain values = %#v, want Deployment and CronJob", domain.Values)
+	}
+	kinds := map[string]bool{}
+	for _, raw := range domain.Values {
+		value, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("domain value = %#v, want object", raw)
+		}
+		workload, ok := value["workload"].(map[string]any)
+		if !ok {
+			t.Fatalf("workload value = %#v, want object", value["workload"])
+		}
+		kind, _ := workload["kind"].(string)
+		kinds[kind] = true
+	}
+	if !kinds["Deployment"] || !kinds["CronJob"] {
+		t.Fatalf("domain kinds = %#v, want Deployment and CronJob", kinds)
+	}
+}
+
+func TestControllerWorkloadDomainKeepsCandidatesWhenAnotherListFails(t *testing.T) {
+	deployment := workloadIdentityResource("Deployment", "team", "web", "reader")
+	session := testSession(deployment)
+	markListed(session, deploymentRequirement, statefulSetRequirement, daemonSetRequirement, replicaSetRequirement)
+	session.ScanCoverage.FailedGVRPulls = []cautils.FailedGVRPull{{GVR: "batch/v1/cronjobs", Error: "forbidden"}}
+
+	domain := newFullRuntime(session).Domain("workloads.controllers", 0)
+	if domain.Complete || domain.Reason != "collection_failed:cronjobs" {
+		t.Fatalf("domain completeness = %#v, want CronJob collection failure", domain)
+	}
+	if len(domain.Values) != 1 {
+		t.Fatalf("domain values = %#v, want retained Deployment", domain.Values)
+	}
+	value, ok := domain.Values[0].(map[string]any)
+	if !ok {
+		t.Fatalf("domain value = %#v, want object", domain.Values[0])
+	}
+	workload, ok := value["workload"].(map[string]any)
+	if !ok || workload["kind"] != "Deployment" || workload["name"] != "web" {
+		t.Fatalf("retained workload = %#v, want team/web Deployment", value["workload"])
 	}
 }
 
