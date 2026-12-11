@@ -21,6 +21,7 @@ type roleRewrite struct {
 // through a binding. Rewriting an unbound role is a risk finding, not a grant.
 func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string) []escalationCandidate {
 	var candidates []escalationCandidate
+	namespaces := idx.bindingNamespaces(subject, rules, additionalNamespaces)
 	for _, rewrite := range rewrites {
 		e := rewrite.edge
 		var ownerProv []EscalationEdge
@@ -29,7 +30,7 @@ func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []r
 		}
 		acquired := false
 		add := func(target RoleTarget) {
-			for _, scope := range idx.rewriteBindingScopes(subject, rules, target, additionalNamespaces) {
+			for _, scope := range idx.rewriteBindingScopesInNamespaces(subject, rules, target, namespaces) {
 				acquired = true
 				candidates = append(candidates, escalationCandidate{
 					edge: EscalationEdge{
@@ -93,6 +94,10 @@ type bindingScope struct {
 // the role can first be cleared, the empty role bound (no escalation), then
 // its rules rewritten. An existing binding's roleRef is never changed.
 func (idx *Index) rewriteBindingScopes(subject Subject, rules []ScopedRule, target RoleTarget, additionalNamespaces []string) []bindingScope {
+	return idx.rewriteBindingScopesInNamespaces(subject, rules, target, idx.bindingNamespaces(subject, rules, additionalNamespaces))
+}
+
+func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []ScopedRule, target RoleTarget, namespaces []string) []bindingScope {
 	scopes := map[string]string{}
 	record := func(namespace, via string) {
 		if previous, ok := scopes[namespace]; !ok || via < previous {
@@ -125,7 +130,6 @@ func (idx *Index) rewriteBindingScopes(subject Subject, rules []ScopedRule, targ
 			record(binding.Namespace, "an editable RoleBinding "+binding.Namespace+"/"+binding.Name)
 		}
 	}
-	namespaces := idx.bindingNamespaces(subject, rules, additionalNamespaces)
 	for _, namespace := range namespaces {
 		if target.Kind == "Role" && namespace != target.Namespace {
 			continue

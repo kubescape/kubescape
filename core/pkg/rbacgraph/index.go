@@ -18,6 +18,12 @@ type Index struct {
 	clusterRoles        map[string]*rbacv1.ClusterRole
 	roleBindings        []*rbacv1.RoleBinding
 	clusterRoleBindings []*rbacv1.ClusterRoleBinding
+	rolesByName         map[string][]*rbacv1.Role
+	knownNamespaceNames []string
+	// Binding subject indexes keep direct-permission queries proportional to
+	// the queried identity instead of rescanning every unrelated binding.
+	roleBindingsBySubject        map[Subject][]*rbacv1.RoleBinding
+	clusterRoleBindingsBySubject map[Subject][]*rbacv1.ClusterRoleBinding
 	// Binding lookups for concrete rewrite targets avoid rescanning every
 	// binding for every role and every reachable identity.
 	roleBindingsByRole        map[RoleTarget][]*rbacv1.RoleBinding
@@ -62,15 +68,19 @@ func BindingSubjectEntryCountBounded(roleBindings []rbacv1.RoleBinding, clusterR
 // collected," not an error.
 func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindings []rbacv1.RoleBinding, clusterRoleBindings []rbacv1.ClusterRoleBinding, serviceAccounts []corev1.ServiceAccount) *Index {
 	idx := &Index{
-		roles:                     make(map[string]*rbacv1.Role, len(roles)),
-		roleBindingsByRole:        make(map[RoleTarget][]*rbacv1.RoleBinding),
-		clusterRoleBindingsByRole: make(map[string][]*rbacv1.ClusterRoleBinding),
-		clusterRoles:              make(map[string]*rbacv1.ClusterRole, len(clusterRoles)),
-		serviceAccountsByNS:       make(map[string][]string),
+		roles:                        make(map[string]*rbacv1.Role, len(roles)),
+		rolesByName:                  make(map[string][]*rbacv1.Role),
+		roleBindingsByRole:           make(map[RoleTarget][]*rbacv1.RoleBinding),
+		clusterRoleBindingsByRole:    make(map[string][]*rbacv1.ClusterRoleBinding),
+		roleBindingsBySubject:        make(map[Subject][]*rbacv1.RoleBinding),
+		clusterRoleBindingsBySubject: make(map[Subject][]*rbacv1.ClusterRoleBinding),
+		clusterRoles:                 make(map[string]*rbacv1.ClusterRole, len(clusterRoles)),
+		serviceAccountsByNS:          make(map[string][]string),
 	}
 	for i := range roles {
 		r := &roles[i]
 		idx.roles[roleKey(r.Namespace, r.Name)] = r
+		idx.rolesByName[r.Name] = append(idx.rolesByName[r.Name], r)
 	}
 	for i := range clusterRoles {
 		cr := &clusterRoles[i]
@@ -84,12 +94,22 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 			target.Namespace = binding.Namespace
 		}
 		idx.roleBindingsByRole[target] = append(idx.roleBindingsByRole[target], binding)
+		for _, subject := range binding.Subjects {
+			if key, ok := indexedBindingSubject(subject, binding.Namespace); ok {
+				idx.roleBindingsBySubject[key] = append(idx.roleBindingsBySubject[key], binding)
+			}
+		}
 	}
 	for i := range clusterRoleBindings {
 		binding := &clusterRoleBindings[i]
 		idx.clusterRoleBindings = append(idx.clusterRoleBindings, binding)
 		if binding.RoleRef.Kind == "ClusterRole" {
 			idx.clusterRoleBindingsByRole[binding.RoleRef.Name] = append(idx.clusterRoleBindingsByRole[binding.RoleRef.Name], binding)
+		}
+		for _, subject := range binding.Subjects {
+			if key, ok := indexedBindingSubject(subject, ""); ok {
+				idx.clusterRoleBindingsBySubject[key] = append(idx.clusterRoleBindingsBySubject[key], binding)
+			}
 		}
 	}
 	for _, sa := range serviceAccounts {
@@ -101,7 +121,53 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	for ns := range idx.serviceAccountsByNS {
 		sort.Strings(idx.serviceAccountsByNS[ns])
 	}
+	for name := range idx.rolesByName {
+		sort.Slice(idx.rolesByName[name], func(i, j int) bool {
+			return roleKey(idx.rolesByName[name][i].Namespace, idx.rolesByName[name][i].Name) < roleKey(idx.rolesByName[name][j].Namespace, idx.rolesByName[name][j].Name)
+		})
+	}
+	namespaces := make(map[string]struct{})
+	for namespace := range idx.serviceAccountsByNS {
+		if namespace != "" {
+			namespaces[namespace] = struct{}{}
+		}
+	}
+	for _, role := range idx.roles {
+		if role.Namespace != "" {
+			namespaces[role.Namespace] = struct{}{}
+		}
+	}
+	for _, binding := range idx.roleBindings {
+		if binding.Namespace != "" {
+			namespaces[binding.Namespace] = struct{}{}
+		}
+	}
+	idx.knownNamespaceNames = make([]string, 0, len(namespaces))
+	for namespace := range namespaces {
+		idx.knownNamespaceNames = append(idx.knownNamespaceNames, namespace)
+	}
+	sort.Strings(idx.knownNamespaceNames)
 	return idx
+}
+
+func indexedBindingSubject(subject rbacv1.Subject, bindingNamespace string) (Subject, bool) {
+	switch subject.Kind {
+	case "ServiceAccount":
+		namespace := subject.Namespace
+		if namespace == "" {
+			namespace = bindingNamespace
+		}
+		if namespace == "" || subject.Name == "" {
+			return Subject{}, false
+		}
+		return Subject{Kind: KindServiceAccount, Namespace: namespace, Name: subject.Name}, true
+	case "User":
+		return Subject{Kind: KindUser, Name: subject.Name}, subject.Name != ""
+	case "Group":
+		return Subject{Kind: KindGroup, Name: subject.Name}, subject.Name != ""
+	default:
+		return Subject{}, false
+	}
 }
 
 // HasServiceAccount reports whether a ServiceAccount named name was among the
@@ -163,36 +229,57 @@ func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants b
 		}
 		return true
 	}
-	for _, crb := range idx.clusterRoleBindings {
-		if !bindingNamesSubject(crb.Subjects, "", subject) {
-			continue
-		}
-		if cr, ok := idx.clusterRoles[crb.RoleRef.Name]; ok {
-			if !appendGrant(directGrantKey{kind: "ClusterRole", name: cr.Name}, cr.Rules) {
-				return nil, true
-			}
-		}
-	}
-	for _, rb := range idx.roleBindings {
-		if !bindingNamesSubject(rb.Subjects, rb.Namespace, subject) {
-			continue
-		}
-		switch rb.RoleRef.Kind {
-		case "Role":
-			if r, ok := idx.roles[roleKey(rb.Namespace, rb.RoleRef.Name)]; ok {
-				if !appendGrant(directGrantKey{kind: "Role", name: r.Name, namespace: rb.Namespace}, r.Rules) {
+	for _, subjectKey := range directBindingSubjectKeys(subject) {
+		for _, crb := range idx.clusterRoleBindingsBySubject[subjectKey] {
+			if cr, ok := idx.clusterRoles[crb.RoleRef.Name]; ok {
+				if !appendGrant(directGrantKey{kind: "ClusterRole", name: cr.Name}, cr.Rules) {
 					return nil, true
 				}
 			}
-		case "ClusterRole":
-			if cr, ok := idx.clusterRoles[rb.RoleRef.Name]; ok {
-				if !appendGrant(directGrantKey{kind: "ClusterRole", name: cr.Name, namespace: rb.Namespace}, cr.Rules) {
-					return nil, true
+		}
+	}
+	for _, subjectKey := range directBindingSubjectKeys(subject) {
+		for _, rb := range idx.roleBindingsBySubject[subjectKey] {
+			switch rb.RoleRef.Kind {
+			case "Role":
+				if r, ok := idx.roles[roleKey(rb.Namespace, rb.RoleRef.Name)]; ok {
+					if !appendGrant(directGrantKey{kind: "Role", name: r.Name, namespace: rb.Namespace}, r.Rules) {
+						return nil, true
+					}
+				}
+			case "ClusterRole":
+				if cr, ok := idx.clusterRoles[rb.RoleRef.Name]; ok {
+					if !appendGrant(directGrantKey{kind: "ClusterRole", name: cr.Name, namespace: rb.Namespace}, cr.Rules) {
+						return nil, true
+					}
 				}
 			}
 		}
 	}
 	return out, false
+}
+
+func directBindingSubjectKeys(subject Subject) []Subject {
+	keys := []Subject{subject}
+	switch subject.Kind {
+	case KindServiceAccount:
+		keys = append(keys,
+			Subject{Kind: KindUser, Name: serviceaccount.MakeUsername(subject.Namespace, subject.Name)},
+			Subject{Kind: KindGroup, Name: "system:serviceaccounts"},
+			Subject{Kind: KindGroup, Name: "system:serviceaccounts:" + subject.Namespace},
+			Subject{Kind: KindGroup, Name: user.AllAuthenticated},
+		)
+	case KindUser:
+		if namespace, name, err := serviceaccount.SplitUsername(subject.Name); err == nil {
+			keys = append(keys, Subject{Kind: KindServiceAccount, Namespace: namespace, Name: name})
+		}
+		group := user.AllAuthenticated
+		if subject.Name == user.Anonymous {
+			group = user.AllUnauthenticated
+		}
+		keys = append(keys, Subject{Kind: KindGroup, Name: group})
+	}
+	return keys
 }
 
 // bindingNamesSubject reports whether any of subjects actually authorizes

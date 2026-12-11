@@ -422,7 +422,105 @@ func TestDirectRBACRejectsWideRuleInputBeforeNameScan(t *testing.T) {
 		"subject": map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
 		"verb":    "get", "resource": "secrets", "namespace": "dev",
 	})
-	assertFactResult(t, result, Unknown, StatusInputMissing, "rbac_input_too_wide")
+	assertFactResult(t, result, Unknown, StatusInputMissing, "rbac_direct_rule_budget_reached")
+}
+
+func TestDirectRBACIgnoresUnrelatedWideRoleInventory(t *testing.T) {
+	objects := []map[string]any{
+		serviceAccountObject("dev", "actor"),
+		clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}),
+		clusterRoleBindingObject("reader", "reader", "dev", "actor"),
+	}
+	for i := 0; i < 16_384; i++ {
+		objects = append(objects, roleObject("unrelated", fmt.Sprintf("unused-%05d", i), nil))
+	}
+	resources := make([]workloadinterface.IMetadata, 0, len(objects))
+	for _, object := range objects {
+		resources = append(resources, testResource(object))
+	}
+	session := testSession(resources...)
+	markListed(session, rbacRequirements...)
+	result := newFullRuntime(session).Evaluate("rbac.directlyAllows", map[string]any{
+		"subject": map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
+		"verb":    "get", "resource": "secrets", "namespace": "dev",
+	})
+	assertFactResult(t, result, True, StatusEvaluated, "rbac_rule_allows")
+	result = newFullRuntime(session).Evaluate("rbac.directlyAllows", map[string]any{
+		"subject": map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "unbound"},
+		"verb":    "get", "resource": "secrets", "namespace": "dev",
+	})
+	assertFactResult(t, result, False, StatusEvaluated, "rbac_rule_not_found")
+}
+
+func TestDirectEscalationContinuesAfterOneWideTarget(t *testing.T) {
+	for _, tc := range []struct{ name, wideName, readerName string }{
+		{name: "truncated target first", wideName: "a-wide", readerName: "z-reader"},
+		{name: "confirmed target first", wideName: "z-wide", readerName: "a-reader"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wideRules := make([]any, maxAttackScenarioRBACEscalationNodes+1)
+			for i := range wideRules {
+				wideRules[i] = policyRule([]any{""}, []any{"configmaps"}, []any{"get"}, nil)
+			}
+			session := testSession(
+				testResource(serviceAccountObject("dev", "actor")),
+				testResource(serviceAccountObject("dev", tc.wideName)),
+				testResource(serviceAccountObject("dev", tc.readerName)),
+				testResource(clusterRoleObject("impersonator", []any{policyRule([]any{""}, []any{"serviceaccounts"}, []any{"impersonate"}, []any{tc.wideName, tc.readerName})})),
+				testResource(clusterRoleBindingObject("impersonator", "impersonator", "dev", "actor")),
+				testResource(clusterRoleObject("wide", wideRules)),
+				testResource(clusterRoleBindingObject("wide", "wide", "dev", tc.wideName)),
+				testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)})),
+				testResource(clusterRoleBindingObject("reader", "reader", "dev", tc.readerName)),
+			)
+			markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+			result := newFullRuntime(session).Evaluate("rbac.directEscalationAllows", map[string]any{
+				"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
+				"primitive": "impersonate", "verb": "get", "resource": "secrets", "namespace": "dev",
+			})
+			assertFactResult(t, result, True, StatusEvaluated, "rbac_direct_escalation_grants_permission")
+		})
+	}
+}
+
+func TestDirectEscalationSharesTargetRuleBudgetAcrossQuery(t *testing.T) {
+	// Each target costs about 10,000 work units: individually below the
+	// 16,384-node query limit, but over it in aggregate.
+	rules := make([]any, 2_500)
+	for i := range rules {
+		rules[i] = policyRule([]any{""}, []any{"configmaps"}, []any{"get"}, nil)
+	}
+	session := testSession(
+		testResource(serviceAccountObject("dev", "actor")),
+		testResource(serviceAccountObject("dev", "target-a")),
+		testResource(serviceAccountObject("dev", "target-b")),
+		testResource(clusterRoleObject("impersonator", []any{policyRule([]any{""}, []any{"serviceaccounts"}, []any{"impersonate"}, []any{"target-a", "target-b"})})),
+		testResource(clusterRoleBindingObject("impersonator", "impersonator", "dev", "actor")),
+		testResource(clusterRoleObject("target-a", rules)),
+		testResource(clusterRoleBindingObject("target-a", "target-a", "dev", "target-a")),
+		testResource(clusterRoleObject("target-b", rules)),
+		testResource(clusterRoleBindingObject("target-b", "target-b", "dev", "target-b")),
+	)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	result := newFullRuntime(session).Evaluate("rbac.directEscalationAllows", map[string]any{
+		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
+		"primitive": "impersonate", "verb": "get", "resource": "secrets", "namespace": "dev",
+	})
+	assertFactResult(t, result, Unknown, StatusInputMissing, "rbac_escalation_target_rule_budget_reached")
+}
+
+func TestTokenMintNegativeDoesNotRequireNamespaceInventory(t *testing.T) {
+	session := testSession(
+		testResource(serviceAccountObject("dev", "actor")),
+		testResource(clusterRoleObject("minter", []any{policyRule([]any{""}, []any{"serviceaccounts/token"}, []any{"create"}, []any{"absent"})})),
+		testResource(clusterRoleBindingObject("minter", "minter", "dev", "actor")),
+	)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	result := newFullRuntime(session).Evaluate("rbac.directEscalationAllows", map[string]any{
+		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
+		"primitive": "mint-serviceaccount-token", "verb": "get", "resource": "secrets", "namespace": "missing",
+	})
+	assertFactResult(t, result, False, StatusEvaluated, "rbac_direct_escalation_not_found")
 }
 
 func TestDirectEscalationFactThroughKubescapeRBACGraph(t *testing.T) {
@@ -579,7 +677,7 @@ func TestDirectEscalationFactRejectsWideRulesBeforeEdgeExpansion(t *testing.T) {
 		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "dev", "name": "actor"},
 		"primitive": "impersonate", "verb": "get", "resource": "secrets",
 	})
-	if result.Value != Unknown || result.Status != StatusInputMissing || result.Reason != "rbac_escalation_input_too_wide" {
+	if result.Value != Unknown || result.Status != StatusInputMissing || result.Reason != "rbac_direct_rule_budget_reached" {
 		t.Fatalf("result = %#v, want bounded-input UNKNOWN", result)
 	}
 }

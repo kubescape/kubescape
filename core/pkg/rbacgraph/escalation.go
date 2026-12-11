@@ -146,6 +146,28 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 		remaining -= product
 		return true
 	}
+	ruleScanCost := len(rules)
+	for _, scoped := range rules {
+		ruleScanCost += len(scoped.Rule.Verbs) + len(scoped.Rule.APIGroups) + len(scoped.Rule.Resources) + len(scoped.Rule.ResourceNames)
+	}
+	consumeClusterBindingPath := func(clusterRole string) bool {
+		if !consume(ruleScanCost) {
+			return false
+		}
+		if idx.hasClusterWideCreate(rules, "clusterrolebindings") {
+			return true
+		}
+		return consumeProduct(len(idx.clusterRoleBindingsByRole[clusterRole]), ruleScanCost)
+	}
+	consumeRoleBindingPath := func(namespace string, target RoleTarget) bool {
+		if !consumeProduct(2, ruleScanCost) {
+			return false
+		}
+		if idx.canCreateRoleBindingsIn(rules, namespace) {
+			return true
+		}
+		return consumeProduct(len(idx.roleBindingsByRole[target]), ruleScanCost)
+	}
 	serviceAccounts := 0
 	for _, names := range idx.serviceAccountsByNS {
 		serviceAccounts += len(names)
@@ -164,26 +186,65 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 			if !containsOrWildcard(rule.Verbs, "impersonate") || !containsOrWildcard(rule.APIGroups, "") {
 				continue
 			}
-			// A rule may enumerate service accounts from objects and bindings,
-			// users from bindings, and each literal name for users/groups/SAs.
-			if !consume(serviceAccounts) || !consumeProduct(bindingSubjects, 2) ||
-				!consumeProduct(len(rule.ResourceNames), 3) || !consume(3) {
-				return false
+			names, restricted := namedResources(rule)
+			serviceAccountsCovered := containsOrWildcard(rule.Resources, "serviceaccounts") || containsOrWildcard(rule.Resources, "*")
+			usersCovered := containsOrWildcard(rule.Resources, "users") || containsOrWildcard(rule.Resources, "*")
+			groupsCovered := containsOrWildcard(rule.Resources, "groups") || containsOrWildcard(rule.Resources, "*")
+			if serviceAccountsCovered {
+				// Collected and binding-evidenced identities are scanned once. Group
+				// bindings may synthesize each restricted literal name per namespace.
+				if !consume(serviceAccounts) || !consume(bindingSubjects) {
+					return false
+				}
+				if restricted {
+					if !consumeProduct(bindingSubjects, len(names)) {
+						return false
+					}
+				} else if !consume(bindingSubjects) {
+					return false
+				}
 			}
-			if (containsOrWildcard(rule.Resources, "serviceaccounts") || containsOrWildcard(rule.Resources, "*")) &&
-				!consumeProduct(bindingSubjects, len(rule.ResourceNames)) {
-				return false
+			if usersCovered && scoped.Namespace == "" {
+				if restricted {
+					if !consume(len(names)) {
+						return false
+					}
+				} else if !consume(bindingSubjects + 1) {
+					return false
+				}
+			}
+			if groupsCovered && scoped.Namespace == "" {
+				if restricted {
+					if !consume(len(names)) {
+						return false
+					}
+				} else if !consume(1) {
+					return false
+				}
 			}
 		}
 	case PrimitiveBindVerb:
-		if len(additionalNamespaces) > remaining {
+		hasBindRule := false
+		for _, scoped := range rules {
+			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "clusterroles", "bind") ||
+				ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "roles", "bind") {
+				hasBindRule = true
+				break
+			}
+		}
+		if !hasBindRule {
+			return true
+		}
+		namespaces, namespaceTruncated := idx.bindingNamespacesBounded(subject, rules, additionalNamespaces, remaining)
+		if namespaceTruncated {
 			return false
 		}
-		namespaces := idx.bindingNamespaces(subject, rules, additionalNamespaces)
+		if !consume(len(namespaces)) {
+			return false
+		}
 		for _, scoped := range rules {
 			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "clusterroles", "bind") {
 				names, restricted := namedResources(scoped.Rule)
-				targets := idx.matchingClusterRoles(names, restricted)
 				scopes := len(namespaces)
 				if scoped.Namespace == "" {
 					scopes++ // possible ClusterRoleBinding path
@@ -192,52 +253,130 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 				} else {
 					scopes = 0
 				}
-				for _, target := range targets {
+				processTarget := func(target *rbacv1.ClusterRole) bool {
+					if scoped.Namespace == "" && !consumeClusterBindingPath(target.Name) {
+						return false
+					}
+					for _, namespace := range namespaces {
+						if scoped.Namespace == "" || scoped.Namespace == namespace {
+							roleTarget := RoleTarget{Kind: "ClusterRole", Name: target.Name}
+							if !consumeRoleBindingPath(namespace, roleTarget) {
+								return false
+							}
+						}
+					}
 					// Charge both the edge and every ScopedRule scopeRules would
 					// allocate on it before dispatching the expansion.
 					if !consumeProduct(scopes, len(target.Rules)+1) {
 						return false
 					}
+					return true
+				}
+				if restricted {
+					for _, target := range idx.matchingClusterRoles(names, true) {
+						if !processTarget(target) {
+							return false
+						}
+					}
+				} else {
+					for _, target := range idx.clusterRoles {
+						if !processTarget(target) {
+							return false
+						}
+					}
 				}
 			}
 			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "roles", "bind") {
 				names, restricted := namedResources(scoped.Rule)
-				var targets []*rbacv1.Role
-				if scoped.Namespace == "" {
-					targets = idx.matchingRolesAnyNamespace(names, restricted)
-				} else {
-					targets = idx.matchingRoles(scoped.Namespace, names, restricted)
-				}
-				for _, target := range targets {
+				processTarget := func(target *rbacv1.Role) bool {
+					roleTarget := RoleTarget{Kind: "Role", Namespace: target.Namespace, Name: target.Name}
+					if !consumeRoleBindingPath(target.Namespace, roleTarget) {
+						return false
+					}
 					if !consume(len(target.Rules) + 1) {
 						return false
+					}
+					return true
+				}
+				if restricted {
+					var targets []*rbacv1.Role
+					if scoped.Namespace == "" {
+						targets = idx.matchingRolesAnyNamespace(names, true)
+					} else {
+						targets = idx.matchingRoles(scoped.Namespace, names, true)
+					}
+					for _, target := range targets {
+						if !processTarget(target) {
+							return false
+						}
+					}
+				} else {
+					for _, target := range idx.roles {
+						if scoped.Namespace != "" && target.Namespace != scoped.Namespace {
+							continue
+						}
+						if !processTarget(target) {
+							return false
+						}
 					}
 				}
 			}
 		}
 	case PrimitiveAssignServiceAccount:
+		hasAssignmentRule := false
+		for _, scoped := range rules {
+			if len(serviceAccountCapabilities(scoped.Rule)) > 0 {
+				hasAssignmentRule = true
+				break
+			}
+			for _, workload := range serviceAccountWorkloads {
+				if ruleGrants(scoped.Rule, workload.apiGroup, workload.resource, "create") ||
+					ruleGrants(scoped.Rule, workload.apiGroup, workload.resource, "patch") {
+					hasAssignmentRule = true
+					break
+				}
+			}
+		}
+		if !hasAssignmentRule {
+			return true
+		}
 		if !consume(serviceAccounts) {
 			return false
 		}
 		namespaces := ruleNamespaces(idx, rules)
-		// assignServiceAccountEdges first derives capabilities from every rule
-		// and effective namespace, then applyCreatesWorkload searches create-name
-		// candidates against every patch rule. Bound both stages before dispatch.
-		if !consumeFactors(len(rules), max(1, len(namespaces)), len(serviceAccountWorkloads)) {
+		// Capability extraction visits each rule once. Namespace expansion is
+		// charged by distinct scope: the collected ServiceAccount namespace set
+		// is materialized once for all cluster-wide rules, not once per rule.
+		expandedScopes := make(map[string]struct{})
+		clusterWide := false
+		for _, scoped := range rules {
+			if scoped.Namespace == "" {
+				clusterWide = true
+			} else {
+				expandedScopes[scoped.Namespace] = struct{}{}
+			}
+		}
+		expansions := len(expandedScopes)
+		if clusterWide {
+			expansions += len(idx.serviceAccountsByNS)
+		}
+		if !consumeFactors(len(rules), len(serviceAccountWorkloads)) ||
+			!consumeFactors(max(1, expansions), len(serviceAccountWorkloads)) {
 			return false
 		}
 		for _, namespace := range namespaces {
 			for _, workload := range serviceAccountWorkloads {
-				if !consume(len(rules)) {
-					return false
-				}
-				candidateNames := 0
+				resourceNames := 0
 				for _, scoped := range rules {
-					if inEffectIn(scoped, namespace) && ruleGrants(scoped.Rule, workload.apiGroup, workload.resource, "create") {
-						candidateNames += len(scoped.Rule.ResourceNames)
+					if inEffectIn(scoped, namespace) &&
+						(ruleGrants(scoped.Rule, workload.apiGroup, workload.resource, "create") ||
+							ruleGrants(scoped.Rule, workload.apiGroup, workload.resource, "patch")) {
+						resourceNames += len(scoped.Rule.ResourceNames)
 					}
 				}
-				if !consume(len(rules)) || !consumeProduct(candidateNames, len(rules)) {
+				// applyCreatesWorkload indexes patch names once, then probes create
+				// names. Charge both the rule scan and every indexed/probed name.
+				if !consumeProduct(len(rules), 2) || !consume(resourceNames) {
 					return false
 				}
 			}
@@ -250,10 +389,31 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 			}
 		}
 	case PrimitiveEscalateVerb:
-		if len(additionalNamespaces) > remaining {
+		hasRewritePair := false
+		for _, resource := range []string{"roles", "clusterroles"} {
+			hasEscalate := false
+			hasMutate := false
+			for _, scoped := range rules {
+				hasEscalate = hasEscalate || ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", resource, "escalate")
+				hasMutate = hasMutate || ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", resource, "update") ||
+					ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", resource, "patch")
+			}
+			if hasEscalate && hasMutate {
+				hasRewritePair = true
+				break
+			}
+		}
+		if !hasRewritePair {
+			return true
+		}
+		boundedNamespaces, namespaceTruncated := idx.bindingNamespacesBounded(subject, rules, additionalNamespaces, remaining)
+		if namespaceTruncated {
 			return false
 		}
-		namespaces := len(idx.bindingNamespaces(subject, rules, additionalNamespaces))
+		namespaces := len(boundedNamespaces)
+		if !consume(namespaces) {
+			return false
+		}
 		// Only rules that participate in an escalate + update/patch pair can
 		// produce rewrite edges. Do not charge unrelated direct rules against
 		// the edge budget: large ordinary RBAC subjects must still prove a
@@ -372,10 +532,7 @@ func (idx *Index) impersonateEdges(rules []ScopedRule) []EscalationEdge {
 					Scope:            sr.Namespace,
 				})
 			}
-			for _, target := range idx.serviceAccountImpersonationTargets(sr.Namespace, names) {
-				if restricted && !resourceNameMatches(names, target.Name) {
-					continue
-				}
+			for _, target := range idx.serviceAccountImpersonationTargetsMatching(sr.Namespace, names, restricted) {
 				edges = append(edges, EscalationEdge{
 					Primitive: PrimitiveImpersonate,
 					Detail:    fmt.Sprintf("can impersonate ServiceAccount %s/%s", target.Namespace, target.Name),
@@ -848,12 +1005,18 @@ func serviceAccountCapabilities(rule rbacv1.PolicyRule) []workloadCapability {
 func (idx *Index) assignServiceAccountEdges(rules []ScopedRule) []EscalationEdge {
 	// namespace -> capability -> whether every granting rule names objects.
 	namedOnlyByNS := map[string]map[string]bool{}
+	namespacesByScope := make(map[string][]string)
 	for _, sr := range rules {
 		caps := serviceAccountCapabilities(sr.Rule)
 		if len(caps) == 0 {
 			continue
 		}
-		for _, ns := range idx.targetNamespaces(sr.Namespace) {
+		namespaces, cached := namespacesByScope[sr.Namespace]
+		if !cached {
+			namespaces = idx.targetNamespaces(sr.Namespace)
+			namespacesByScope[sr.Namespace] = namespaces
+		}
+		for _, ns := range namespaces {
 			if namedOnlyByNS[ns] == nil {
 				namedOnlyByNS[ns] = map[string]bool{}
 			}
@@ -925,6 +1088,25 @@ func applyCreateCapabilities(rules []ScopedRule, ns string) []workloadCapability
 // is not narrowed reaches whatever name the create rule lists. "" and "*" are
 // not names an object can have (see isWorkloadName), so they never count.
 func applyCreatesWorkload(rules []ScopedRule, ns string, w serviceAccountWorkload) bool {
+	patchNames := make(map[string]struct{})
+	unrestrictedPatch := false
+	for _, patch := range rules {
+		if !inEffectIn(patch, ns) || !ruleGrants(patch.Rule, w.apiGroup, w.resource, "patch") {
+			continue
+		}
+		if len(patch.Rule.ResourceNames) == 0 {
+			unrestrictedPatch = true
+			break
+		}
+		for _, name := range patch.Rule.ResourceNames {
+			if isWorkloadName(w.resource, name) {
+				patchNames[name] = struct{}{}
+			}
+		}
+	}
+	if !unrestrictedPatch && len(patchNames) == 0 {
+		return false
+	}
 	for _, create := range rules {
 		if !inEffectIn(create, ns) || !ruleGrants(create.Rule, w.apiGroup, w.resource, "create") {
 			continue
@@ -933,10 +1115,10 @@ func applyCreatesWorkload(rules []ScopedRule, ns string, w serviceAccountWorkloa
 			if !isWorkloadName(w.resource, name) {
 				continue
 			}
-			if grantsInNamespace(rules, ns, func(rule rbacv1.PolicyRule) bool {
-				return ruleGrants(rule, w.apiGroup, w.resource, "patch") &&
-					(len(rule.ResourceNames) == 0 || slices.Contains(rule.ResourceNames, name))
-			}) {
+			if unrestrictedPatch {
+				return true
+			}
+			if _, matched := patchNames[name]; matched {
 				return true
 			}
 		}
@@ -963,8 +1145,16 @@ func inEffectIn(sr ScopedRule, ns string) bool {
 // ruleNamespaces lists, sorted, every namespace some rule in rules targets.
 func ruleNamespaces(idx *Index, rules []ScopedRule) []string {
 	set := map[string]bool{}
+	clusterWide := false
 	for _, sr := range rules {
-		for _, ns := range idx.targetNamespaces(sr.Namespace) {
+		if sr.Namespace == "" {
+			clusterWide = true
+			continue
+		}
+		set[sr.Namespace] = true
+	}
+	if clusterWide {
+		for ns := range idx.serviceAccountsByNS {
 			set[ns] = true
 		}
 	}
@@ -986,10 +1176,7 @@ func (idx *Index) mintServiceAccountTokenEdges(rules []ScopedRule) []EscalationE
 		}
 		names, restricted := namedResources(sr.Rule)
 		for _, ns := range idx.targetNamespaces(sr.Namespace) {
-			for _, saName := range idx.serviceAccountsByNS[ns] {
-				if restricted && !resourceNameMatches(names, saName) {
-					continue
-				}
+			for _, saName := range idx.matchingServiceAccountNames(ns, names, restricted) {
 				edges = append(edges, EscalationEdge{
 					Primitive: PrimitiveMintServiceAccountToken,
 					Detail:    fmt.Sprintf("can mint a live token for ServiceAccount %s/%s via the TokenRequest API", ns, saName),
@@ -999,6 +1186,27 @@ func (idx *Index) mintServiceAccountTokenEdges(rules []ScopedRule) []EscalationE
 		}
 	}
 	return edges
+}
+
+func (idx *Index) matchingServiceAccountNames(namespace string, names []string, restricted bool) []string {
+	available := idx.serviceAccountsByNS[namespace]
+	if !restricted {
+		return available
+	}
+	wanted := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if name != "" {
+			wanted[name] = struct{}{}
+		}
+	}
+	ordered := slices.Sorted(maps.Keys(wanted))
+	out := make([]string, 0, len(ordered))
+	for _, name := range ordered {
+		if _, found := slices.BinarySearch(available, name); found {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // targetNamespaces expands a ScopedRule's own scope into the namespaces an
@@ -1020,54 +1228,59 @@ func (idx *Index) targetNamespaces(scopeNamespace string) []string {
 // Sorted, like every other map-derived list in this package -- see
 // matchingClusterRoles.
 func (idx *Index) knownNamespaces() []string {
-	seen := map[string]bool{}
-	var out []string
-	add := func(ns string) {
-		if ns == "" || seen[ns] {
-			return
-		}
-		seen[ns] = true
-		out = append(out, ns)
-	}
-	for ns := range idx.serviceAccountsByNS {
-		add(ns)
-	}
-	for _, r := range idx.roles {
-		add(r.Namespace)
-	}
-	for _, rb := range idx.roleBindings {
-		add(rb.Namespace)
-	}
-	sort.Strings(out)
-	return out
+	return idx.knownNamespaceNames
 }
 
 // bindingNamespaces returns every namespace a subject or rule-set can place a
 // RoleBinding into: collected index namespaces plus subject's own namespace
 // and any explicit rule scope, in sorted order.
 func (idx *Index) bindingNamespaces(subject Subject, rules []ScopedRule, additionalNamespaces []string) []string {
+	namespaces, _ := idx.bindingNamespacesBounded(subject, rules, additionalNamespaces, -1)
+	return namespaces
+}
+
+func (idx *Index) bindingNamespacesBounded(subject Subject, rules []ScopedRule, additionalNamespaces []string, maxNamespaces int) ([]string, bool) {
+	if maxNamespaces >= 0 && len(idx.knownNamespaceNames) > maxNamespaces {
+		return nil, true
+	}
 	seen := make(map[string]struct{})
+	truncated := false
 	add := func(ns string) {
 		if ns != "" {
 			seen[ns] = struct{}{}
+			if maxNamespaces >= 0 && len(seen) > maxNamespaces {
+				truncated = true
+			}
 		}
 	}
 	for _, namespace := range idx.knownNamespaces() {
 		add(namespace)
 	}
 	add(subject.Namespace)
+	if truncated {
+		return nil, true
+	}
 	for _, sr := range rules {
 		add(sr.Namespace)
+		if truncated {
+			return nil, true
+		}
 	}
 	for _, namespace := range additionalNamespaces {
 		add(namespace)
+		if truncated {
+			return nil, true
+		}
+	}
+	if truncated {
+		return nil, true
 	}
 	namespaces := make([]string, 0, len(seen))
 	for namespace := range seen {
 		namespaces = append(namespaces, namespace)
 	}
 	sort.Strings(namespaces)
-	return namespaces
+	return namespaces, false
 }
 
 // matchingClusterRoles returns the collected ClusterRoles a grant covers, in
@@ -1077,6 +1290,21 @@ func (idx *Index) bindingNamespaces(subject Subject, rules []ScopedRule, additio
 // subjects in. Reading map order directly would make the same cluster
 // snapshot report differently-ordered escalation paths on every run.
 func (idx *Index) matchingClusterRoles(names []string, restricted bool) []*rbacv1.ClusterRole {
+	if restricted {
+		wanted := make(map[string]struct{}, len(names))
+		for _, name := range names {
+			if name != "" {
+				wanted[name] = struct{}{}
+			}
+		}
+		out := make([]*rbacv1.ClusterRole, 0, len(wanted))
+		for _, name := range slices.Sorted(maps.Keys(wanted)) {
+			if role, ok := idx.clusterRoles[name]; ok {
+				out = append(out, role)
+			}
+		}
+		return out
+	}
 	var out []*rbacv1.ClusterRole
 	for _, name := range slices.Sorted(maps.Keys(idx.clusterRoles)) {
 		cr := idx.clusterRoles[name]
@@ -1089,6 +1317,21 @@ func (idx *Index) matchingClusterRoles(names []string, restricted bool) []*rbacv
 }
 
 func (idx *Index) matchingRoles(namespace string, names []string, restricted bool) []*rbacv1.Role {
+	if restricted {
+		wanted := make(map[string]struct{}, len(names))
+		for _, name := range names {
+			if name != "" {
+				wanted[name] = struct{}{}
+			}
+		}
+		out := make([]*rbacv1.Role, 0, len(wanted))
+		for _, name := range slices.Sorted(maps.Keys(wanted)) {
+			if role, ok := idx.roles[roleKey(namespace, name)]; ok {
+				out = append(out, role)
+			}
+		}
+		return out
+	}
 	var out []*rbacv1.Role
 	for _, key := range slices.Sorted(maps.Keys(idx.roles)) {
 		r := idx.roles[key]
@@ -1107,6 +1350,19 @@ func (idx *Index) matchingRoles(namespace string, names []string, restricted boo
 // for a cluster-wide grant (e.g. bind on roles via a ClusterRoleBinding),
 // which applies to Role objects in every namespace, not just one.
 func (idx *Index) matchingRolesAnyNamespace(names []string, restricted bool) []*rbacv1.Role {
+	if restricted {
+		wanted := make(map[string]struct{}, len(names))
+		for _, name := range names {
+			if name != "" {
+				wanted[name] = struct{}{}
+			}
+		}
+		var out []*rbacv1.Role
+		for _, name := range slices.Sorted(maps.Keys(wanted)) {
+			out = append(out, idx.rolesByName[name]...)
+		}
+		return out
+	}
 	var out []*rbacv1.Role
 	for _, key := range slices.Sorted(maps.Keys(idx.roles)) {
 		r := idx.roles[key]

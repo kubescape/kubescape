@@ -118,9 +118,81 @@ func TestDirectEscalationEdgesForPrimitiveBoundedRejectsAssignmentSearchWork(t *
 	}
 
 	edges, truncated := idx.DirectEscalationEdgesForPrimitiveBounded(
-		sa("dev", "actor"), direct, PrimitiveAssignServiceAccount, 256,
+		sa("dev", "actor"), direct, PrimitiveAssignServiceAccount, 1800,
 	)
 	if !truncated || len(edges) != 0 {
 		t.Fatalf("bounded assignment search = (%d edges, truncated=%t), want rejection before nested rule search", len(edges), truncated)
+	}
+}
+
+func TestRestrictedRoleLookupTreatsStarAsLiteralName(t *testing.T) {
+	idx := NewIndex(
+		[]rbacv1.Role{role("dev", "*"), role("dev", "reader")},
+		[]rbacv1.ClusterRole{clusterRole("*"), clusterRole("reader")},
+		nil, nil, nil,
+	)
+	clusterRoles := idx.matchingClusterRoles([]string{"*"}, true)
+	if len(clusterRoles) != 1 || clusterRoles[0].Name != "*" {
+		t.Fatalf("restricted ClusterRoles = %#v, want only literal star name", clusterRoles)
+	}
+	roles := idx.matchingRolesAnyNamespace([]string{"*"}, true)
+	if len(roles) != 1 || roles[0].Name != "*" {
+		t.Fatalf("restricted Roles = %#v, want only literal star name", roles)
+	}
+}
+
+func TestBoundedImpersonationDoesNotChargeServiceAccountsForNamedUser(t *testing.T) {
+	serviceAccounts := make([]corev1.ServiceAccount, 10_000)
+	for i := range serviceAccounts {
+		serviceAccounts[i] = saObj("dev", fmt.Sprintf("account-%05d", i))
+	}
+	idx := NewIndex(nil, nil, nil, nil, serviceAccounts)
+	rules := []ScopedRule{{Rule: rule([]string{""}, []string{"users"}, []string{"impersonate"}, []string{"alice"})}}
+	edges, truncated := idx.DirectEscalationEdgesForPrimitiveBounded(sa("dev", "actor"), rules, PrimitiveImpersonate, 4)
+	if truncated || len(edges) != 1 || edges[0].ToSubject == nil || edges[0].ToSubject.Name != "alice" {
+		t.Fatalf("named User impersonation = (%#v, truncated=%t), want one bounded edge", edges, truncated)
+	}
+}
+
+func TestBoundedAssignmentSkipsInventoryWithoutAssignmentVerb(t *testing.T) {
+	serviceAccounts := make([]corev1.ServiceAccount, 10_000)
+	for i := range serviceAccounts {
+		serviceAccounts[i] = saObj("dev", fmt.Sprintf("account-%05d", i))
+	}
+	idx := NewIndex(nil, nil, nil, nil, serviceAccounts)
+	rules := []ScopedRule{{Rule: rule([]string{""}, []string{"pods"}, []string{"get"}, nil)}}
+	edges, truncated := idx.DirectEscalationEdgesForPrimitiveBounded(sa("dev", "actor"), rules, PrimitiveAssignServiceAccount, 1)
+	if truncated || len(edges) != 0 {
+		t.Fatalf("assignment without write verb = (%#v, truncated=%t), want complete empty result", edges, truncated)
+	}
+}
+
+func TestBoundedBindDoesNotChargeExistingBindingsAfterCreateFastPath(t *testing.T) {
+	target := clusterRole("reader", rule([]string{""}, []string{"secrets"}, []string{"get"}, nil))
+	bindings := make([]rbacv1.ClusterRoleBinding, 2_000)
+	for i := range bindings {
+		bindings[i] = clusterRoleBinding(fmt.Sprintf("reader-%05d", i), "reader", saSubject("dev", "other"))
+	}
+	idx := NewIndex(nil, []rbacv1.ClusterRole{target}, nil, bindings, nil)
+	rules := []ScopedRule{
+		{Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterroles"}, []string{"bind"}, nil)},
+		{Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterrolebindings"}, []string{"create"}, nil)},
+	}
+	edges, truncated := idx.DirectEscalationEdgesForPrimitiveBounded(sa("dev", "actor"), rules, PrimitiveBindVerb, 64)
+	if truncated || len(edges) != 1 || edges[0].Target == nil || edges[0].Target.Name != "reader" {
+		t.Fatalf("bind create fast path = (%#v, truncated=%t), want one complete edge", edges, truncated)
+	}
+}
+
+func TestBoundedUnrestrictedBindRejectsWideInventoryBeforeSorting(t *testing.T) {
+	roles := make([]rbacv1.ClusterRole, 10_000)
+	for i := range roles {
+		roles[i] = clusterRole(fmt.Sprintf("role-%05d", i))
+	}
+	idx := NewIndex(nil, roles, nil, nil, nil)
+	rules := []ScopedRule{{Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterroles"}, []string{"bind"}, nil)}}
+	edges, truncated := idx.DirectEscalationEdgesForPrimitiveBounded(sa("dev", "actor"), rules, PrimitiveBindVerb, 8)
+	if !truncated || len(edges) != 0 {
+		t.Fatalf("wide unrestricted bind = (%d edges, truncated=%t), want pre-sort rejection", len(edges), truncated)
 	}
 }

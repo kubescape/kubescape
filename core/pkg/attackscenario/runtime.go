@@ -1088,51 +1088,6 @@ func escalationScopeCovers(edge rbacgraph.EscalationEdge, query rbacPermissionQu
 	return true
 }
 
-func (r *KubescapeRuntime) rbacInputWithinBudget() bool {
-	remaining := maxAttackScenarioRBACEscalationNodes
-	consume := func(size int) bool {
-		if size < 0 || size > remaining {
-			return false
-		}
-		remaining -= size
-		return true
-	}
-	if !consume(len(r.inputs.Roles) + len(r.inputs.ClusterRoles) + len(r.inputs.RoleBindings) + len(r.inputs.ClusterRoleBindings) + len(r.inputs.ServiceAccounts)) {
-		return false
-	}
-	for _, role := range r.inputs.Roles {
-		if !consume(len(role.Rules)) {
-			return false
-		}
-		for _, rule := range role.Rules {
-			if !consume(len(rule.Verbs) + len(rule.APIGroups) + len(rule.Resources) + len(rule.ResourceNames)) {
-				return false
-			}
-		}
-	}
-	for _, role := range r.inputs.ClusterRoles {
-		if !consume(len(role.Rules)) {
-			return false
-		}
-		for _, rule := range role.Rules {
-			if !consume(len(rule.Verbs) + len(rule.APIGroups) + len(rule.Resources) + len(rule.ResourceNames)) {
-				return false
-			}
-		}
-	}
-	for _, binding := range r.inputs.RoleBindings {
-		if !consume(len(binding.Subjects)) {
-			return false
-		}
-	}
-	for _, binding := range r.inputs.ClusterRoleBindings {
-		if !consume(len(binding.Subjects)) {
-			return false
-		}
-	}
-	return true
-}
-
 // evaluateDirectEscalation reports whether one already-indexed RBAC escalation
 // primitive can grant the requested permission. It reuses rbacgraph's
 // Kubernetes-aware one-hop analysis and performs no API request or mutation.
@@ -1162,14 +1117,13 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 	if !ok {
 		return invalidFact("invalid_escalation_permission_query")
 	}
-	if !r.rbacInputWithinBudget() {
-		return unknownFact("rbac_escalation_input_too_wide", map[string]any{"fact": "rbac.directEscalationAllows"})
-	}
-
 	var uncertain []any
 	resourceNameRequired := false
 	directRules, truncated := r.rbac.DirectRulesBounded(subject, maxAttackScenarioRBACEscalationNodes)
 	if truncated {
+		return unknownFact("rbac_direct_rule_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
+	}
+	if !scopedRulesWithinBudget(directRules, maxAttackScenarioRBACEscalationNodes) {
 		return unknownFact("rbac_direct_rule_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
 	}
 	directRules = uniqueScopedRules(directRules)
@@ -1188,6 +1142,17 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 	if truncated {
 		return unknownFact("rbac_escalation_edge_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
 	}
+	remainingTargetRuleBudget := maxAttackScenarioRBACEscalationNodes
+	remainingTargetSubjects := make(map[rbacgraph.Subject]struct{})
+	for _, edge := range edges {
+		if edge.ToSubject != nil && !edge.ScopeUnknown && !edge.PermissionsUnconfirmed &&
+			escalationScopeCovers(edge, query) && !rbacgraph.IsSuperuserSubject(*edge.ToSubject) {
+			remainingTargetSubjects[*edge.ToSubject] = struct{}{}
+		}
+	}
+	targetRuleBudgetReached := false
+	targetRuleCache := make(map[rbacgraph.Subject][]rbacgraph.ScopedRule)
+	targetRuleIncomplete := make(map[rbacgraph.Subject]bool)
 	for _, edge := range edges {
 		evidence := map[string]any{
 			"subject": subject.String(), "primitive": string(edge.Primitive), "detail": edge.Detail,
@@ -1213,9 +1178,30 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 			if rbacgraph.IsSuperuserSubject(*edge.ToSubject) {
 				return trueFact("rbac_direct_escalation_reaches_superuser", []any{evidence})
 			}
-			targetRules, targetTruncated := r.rbac.DirectRulesBounded(*edge.ToSubject, maxAttackScenarioRBACEscalationNodes)
+			targetRules, cached := targetRuleCache[*edge.ToSubject]
+			targetTruncated := targetRuleIncomplete[*edge.ToSubject]
+			if !cached && !targetTruncated {
+				targetBudget := 0
+				if len(remainingTargetSubjects) > 0 {
+					targetBudget = remainingTargetRuleBudget / len(remainingTargetSubjects)
+				}
+				delete(remainingTargetSubjects, *edge.ToSubject)
+				targetRules, targetTruncated = r.rbac.DirectRulesBounded(*edge.ToSubject, targetBudget)
+				if !targetTruncated && !scopedRulesWithinBudget(targetRules, targetBudget) {
+					targetRules = nil
+					targetTruncated = true
+				}
+				if targetTruncated {
+					remainingTargetRuleBudget -= targetBudget
+					targetRuleIncomplete[*edge.ToSubject] = true
+					targetRuleBudgetReached = true
+				} else {
+					remainingTargetRuleBudget -= scopedRuleWork(targetRules)
+					targetRuleCache[*edge.ToSubject] = targetRules
+				}
+			}
 			if targetTruncated {
-				return unknownFact("rbac_escalation_target_rule_budget_reached", map[string]any{"targetSubject": edge.ToSubject.String()})
+				continue
 			}
 			for _, rule := range targetRules {
 				allowed, nameRequired := scopedRuleAllowsQuery(rule, query)
@@ -1281,7 +1267,10 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 		}
 		return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_escalation_target_incomplete", Evidence: uncertain, Details: map[string]any{}}
 	}
-	if namespaceCollectionReason != "" {
+	if targetRuleBudgetReached {
+		return unknownFact("rbac_escalation_target_rule_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
+	}
+	if namespaceCollectionReason != "" && primitiveUsesAdditionalNamespaces(primitive) {
 		return unknownFact(namespaceCollectionReason, map[string]any{"fact": "rbac.directEscalationAllows", "namespace": query.namespace})
 	}
 	return falseFact("rbac_direct_escalation_not_found")
@@ -1299,6 +1288,32 @@ func uniqueScopedRules(rules []rbacgraph.ScopedRule) []rbacgraph.ScopedRule {
 		unique = append(unique, rule)
 	}
 	return unique
+}
+
+func scopedRuleWork(rules []rbacgraph.ScopedRule) int {
+	work := len(rules)
+	for _, rule := range rules {
+		work += len(rule.Rule.Verbs) + len(rule.Rule.APIGroups) + len(rule.Rule.Resources) + len(rule.Rule.ResourceNames)
+	}
+	return work
+}
+
+func scopedRulesWithinBudget(rules []rbacgraph.ScopedRule, budget int) bool {
+	if budget < 0 {
+		return false
+	}
+	for _, rule := range rules {
+		cost := 1 + len(rule.Rule.Verbs) + len(rule.Rule.APIGroups) + len(rule.Rule.Resources) + len(rule.Rule.ResourceNames)
+		if cost > budget {
+			return false
+		}
+		budget -= cost
+	}
+	return true
+}
+
+func primitiveUsesAdditionalNamespaces(primitive rbacgraph.EscalationPrimitive) bool {
+	return primitive == rbacgraph.PrimitiveBindVerb || primitive == rbacgraph.PrimitiveEscalateVerb
 }
 
 func (r *KubescapeRuntime) evaluateRBAC(args map[string]any) FactResult {
@@ -1325,11 +1340,11 @@ func (r *KubescapeRuntime) evaluateRBAC(args map[string]any) FactResult {
 			"subject": subject.String(), "verb": verb, "apiGroup": group, "resource": resource, "namespace": namespace,
 		}})
 	}
-	if !r.rbacInputWithinBudget() {
-		return unknownFact("rbac_input_too_wide", map[string]any{"fact": "rbac.directlyAllows"})
-	}
 	directRules, truncated := r.rbac.DirectRulesBounded(subject, maxAttackScenarioRBACEscalationNodes)
 	if truncated {
+		return unknownFact("rbac_direct_rule_budget_reached", map[string]any{"fact": "rbac.directlyAllows"})
+	}
+	if !scopedRulesWithinBudget(directRules, maxAttackScenarioRBACEscalationNodes) {
 		return unknownFact("rbac_direct_rule_budget_reached", map[string]any{"fact": "rbac.directlyAllows"})
 	}
 	var nameLimitedEvidence []any
