@@ -225,7 +225,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 				return err
 			}
 			if strings.EqualFold(strings.TrimSpace(registryProvider), "harbor") {
-				if err := validateHarborCredentialTransport(registryURL, credentials); err != nil {
+				if err := validateHarborCredentialTransport(ctx, registryURL, credentials); err != nil {
 					return err
 				}
 			}
@@ -378,7 +378,7 @@ func splitHarborRegistryURL(raw string) (scheme, host string) {
 }
 
 // validateHarborCredentialTransport rejects credentials for hosts whose image scans may fall back to plain http.
-func validateHarborCredentialTransport(registryURL string, credentials shared.ImageCredentials) error {
+func validateHarborCredentialTransport(ctx context.Context, registryURL string, credentials shared.ImageCredentials) error {
 	_, host := splitHarborRegistryURL(registryURL)
 	reg, err := name.NewRegistry(host)
 	if err != nil {
@@ -390,11 +390,7 @@ func validateHarborCredentialTransport(registryURL string, credentials shared.Im
 	if credentials.Token != "" || (credentials.Username != "" && credentials.Password != "") {
 		return fmt.Errorf("registry credentials can't be used with --registry-url %s: scans of localhost, loopback and private IP addresses can fall back to plain http and send them unencrypted; use a DNS name for this Harbor", host)
 	}
-	auth, err := authn.DefaultKeychain.Resolve(reg)
-	if err != nil {
-		return fmt.Errorf("reading docker credentials for %s: %w", host, err)
-	}
-	cfg, err := auth.Authorization()
+	cfg, err := savedDockerCredentials(ctx, reg)
 	if err != nil {
 		return fmt.Errorf("reading docker credentials for %s: %w", host, err)
 	}
@@ -402,6 +398,33 @@ func validateHarborCredentialTransport(registryURL string, credentials shared.Im
 		return fmt.Errorf("--registry-url %s has saved credentials in your docker config, and scans of localhost, loopback and private IP addresses can fall back to plain http and send them unencrypted; use a DNS name for this Harbor", host)
 	}
 	return nil
+}
+
+var resolveDockerCredentials = func(reg name.Registry) (*authn.AuthConfig, error) {
+	auth, err := authn.DefaultKeychain.Resolve(reg)
+	if err != nil {
+		return nil, err
+	}
+	return auth.Authorization()
+}
+
+// savedDockerCredentials stops waiting when ctx ends, because a docker credential helper can hang and the lookup takes no context.
+func savedDockerCredentials(ctx context.Context, reg name.Registry) (*authn.AuthConfig, error) {
+	type result struct {
+		cfg *authn.AuthConfig
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		cfg, err := resolveDockerCredentials(reg)
+		done <- result{cfg, err}
+	}()
+	select {
+	case r := <-done:
+		return r.cfg, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func mergeEnumeratedImages(existing, enumerated []string) []string {

@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -347,7 +349,7 @@ func TestValidateHarborCredentialTransport(t *testing.T) {
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateHarborCredentialTransport(tt.regURL, tt.credentials)
+			err := validateHarborCredentialTransport(context.Background(), tt.regURL, tt.credentials)
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -438,7 +440,41 @@ func TestScanImageCmd_HarborRejectsDockerConfigCredentialsForFallbackHosts(t *te
 
 func TestValidateHarborCredentialTransportIgnoresDockerConfigForOtherHosts(t *testing.T) {
 	writeDockerConfig(t, "10.0.0.6:443")
-	require.NoError(t, validateHarborCredentialTransport("https://10.0.0.5:443", shared.ImageCredentials{}))
+	require.NoError(t, validateHarborCredentialTransport(context.Background(), "https://10.0.0.5:443", shared.ImageCredentials{}))
+}
+
+func TestScanImageCmd_HarborCredentialLookupHonorsScanTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as the docker credential helper")
+	}
+	// A docker credential helper that never answers.
+	helperDir := t.TempDir()
+	helper := filepath.Join(helperDir, "docker-credential-hang")
+	require.NoError(t, os.WriteFile(helper, []byte("#!/bin/sh\nsleep 30\n"), 0o700)) //nolint:gosec // G306: the fake credential helper must be executable
+	t.Setenv("PATH", helperDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	configDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"credHelpers":{"127.0.0.1:5000":"hang"}}`), 0o600))
+	t.Setenv("DOCKER_CONFIG", configDir)
+
+	factoryCalls := 0
+	origFactory := harborAdaptorFactory
+	harborAdaptorFactory = func(opts ...imagescan.HarborAdaptorOption) *imagescan.HarborAdaptor {
+		factoryCalls++
+		return origFactory(opts...)
+	}
+	defer func() { harborAdaptorFactory = origFactory }()
+
+	scanInfo := &cautils.ScanInfo{ScanTimeout: 500 * time.Millisecond}
+	mockKS := &mockScanImageKubescape{}
+	cmd := getImageCmd(mockKS, scanInfo)
+	cmd.SetArgs([]string{"--registry", "harbor", "--registry-url", "https://127.0.0.1:5000", "--org", "proj"})
+
+	start := time.Now()
+	err := cmd.Execute()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 10*time.Second)
+	assert.Equal(t, 0, factoryCalls)
+	assert.Nil(t, mockKS.gotInfo)
 }
 
 func TestScanImageCmd_HarborAllowsAnonymousFallbackHosts(t *testing.T) {
