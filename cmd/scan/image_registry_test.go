@@ -156,3 +156,72 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
+
+func TestScanImageCmd_QuayEnumerationFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/api/v1/discovery":
+			_, _ = w.Write([]byte(`{"routes":[]}`))
+
+		case "/api/v1/repository":
+			_, _ = w.Write([]byte(`{
+				"repositories":[{"name":"kubescape"}]
+			}`))
+
+		case "/api/v1/repository/kubescape/kubescape/tag/":
+			switch r.URL.Query().Get("page") {
+			case "1":
+				_, _ = w.Write([]byte(`{
+					"tags":[{"name":"latest"}],
+					"has_additional":true
+				}`))
+
+			case "2":
+				http.Error(w, "tag enumeration failed",
+					http.StatusInternalServerError)
+
+			default:
+				http.Error(w, "unexpected page",
+					http.StatusBadRequest)
+			}
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	origFactory := quayAdaptorFactory
+	quayAdaptorFactory = func(opts ...imagescan.QuayAdaptorOption) *imagescan.QuayAdaptor {
+		transport := srv.Client().Transport
+
+		routingClient := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				cloned := req.Clone(req.Context())
+				cloned.URL.Scheme = "http"
+				cloned.URL.Host = strings.TrimPrefix(srv.URL, "http://")
+				return transport.RoundTrip(cloned)
+			}),
+		}
+
+		allOpts := append([]imagescan.QuayAdaptorOption{
+			imagescan.WithHTTPClient(routingClient),
+			imagescan.WithMaxRetries(0),
+		}, opts...)
+
+		return origFactory(allOpts...)
+	}
+	defer func() { quayAdaptorFactory = origFactory }()
+
+	scanInfo := &cautils.ScanInfo{}
+	mockKS := &mockScanImageKubescape{}
+
+	cmd := getImageCmd(mockKS, scanInfo)
+	cmd.SetArgs([]string{"--registry", "quay", "--org", "kubescape"})
+
+	require.Error(t, cmd.Execute())
+	assert.Nil(t, mockKS.gotInfo)
+	assert.Empty(t, scanInfo.InputPatterns)
+}
