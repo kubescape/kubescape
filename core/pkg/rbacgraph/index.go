@@ -29,6 +29,34 @@ type Index struct {
 	serviceAccountsByNS map[string][]string
 }
 
+// BindingSubjectEntryCountBounded returns the aggregate number of subject
+// entries carried by RoleBindings and ClusterRoleBindings when it fits within
+// limit. Duplicate subjects are separate entries because each one is work the
+// RBAC index and its queries must retain and inspect. The function performs no
+// allocation and compares each binding against the remaining budget, avoiding
+// integer overflow in an unbounded aggregate sum.
+func BindingSubjectEntryCountBounded(roleBindings []rbacv1.RoleBinding, clusterRoleBindings []rbacv1.ClusterRoleBinding, limit int) (int, bool) {
+	if limit < 0 {
+		return 0, false
+	}
+	count := 0
+	for i := range roleBindings {
+		entries := len(roleBindings[i].Subjects)
+		if entries > limit-count {
+			return 0, false
+		}
+		count += entries
+	}
+	for i := range clusterRoleBindings {
+		entries := len(clusterRoleBindings[i].Subjects)
+		if entries > limit-count {
+			return 0, false
+		}
+		count += entries
+	}
+	return count, true
+}
+
 // NewIndex builds an Index from a cluster's (or a query's) collected
 // objects. A nil/empty slice for any parameter is treated as "none
 // collected," not an error.
