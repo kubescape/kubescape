@@ -975,7 +975,7 @@ kubescape scan image <image>:<tag> [<image>:<tag>...] [flags]
 | `-p, --password <pass>` | Registry password |
 | `--platform <platform>` | OCI platform to scan, for example `linux/amd64`, `linux/arm64/v8`, or `windows/amd64`. Applies to every image in the run |
 | `--registry <provider>` | Enumerate tagged images from a registry and scan them: `ghcr`, `quay`, or `harbor` |
-| `--registry-url <address>` | Registry address for self-hosted providers (required for `--registry harbor`), e.g. `harbor.example.com` or `https://harbor.example.com:8443` |
+| `--registry-url <address>` | Registry address for self-hosted providers (required for `--registry harbor`), e.g. `harbor.example.com` or `https://harbor.example.com:8443`. Use `https`; plain `http` only works for localhost and private network addresses, and a host without a dot needs a port (e.g. `harbor:443`) |
 | `--user <name>` | User account to enumerate when `--registry` is set (`ghcr` only) |
 | `-u, --username <user>` | Registry username |
 | `--use-default-matchers` | Use the default vulnerability matchers; `false` uses CPE matchers instead (default `true`) |

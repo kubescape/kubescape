@@ -111,7 +111,7 @@ Scan results appear in the **Vulnerabilities** column of the repository view.
 kubescape scan image --registry harbor --registry-url harbor.example.com --org myproject
 ```
 
-Only `IMAGE` artifacts are listed; charts, signatures, and untagged artifacts are skipped. Anonymous access works for public projects; for private projects pass `-u`/`-p` or a registry token.
+Only `IMAGE` artifacts are listed; charts, signatures, and untagged artifacts are skipped. Anonymous access works for public projects; for private projects pass `-u`/`-p` or a registry token. Use `https` in `--registry-url`; plain `http` only works for localhost and private network addresses, and a host without a dot needs a port (e.g. `harbor:443`).
 
 ## Configuration
 

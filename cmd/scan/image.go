@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/distribution/reference"
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/meta"
@@ -317,12 +319,49 @@ func validateImageCmdInputs(args []string, registryProvider, registryOrg, regist
 		if regURL == "" {
 			return errors.New("--registry harbor requires --registry-url")
 		}
+		if err := validateHarborRegistryURL(regURL); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay, harbor)", registryProvider)
 	}
 	for _, arg := range args {
 		if strings.TrimSpace(arg) == "" {
 			return fmt.Errorf("image name cannot be empty")
+		}
+	}
+	return nil
+}
+
+// validateHarborRegistryURL rejects addresses whose image references the scanner would resolve elsewhere.
+func validateHarborRegistryURL(raw string) error {
+	host := strings.TrimSpace(raw)
+	lower := strings.ToLower(host)
+	scheme := "https"
+	if strings.HasPrefix(lower, "http://") {
+		scheme = "http"
+		host = host[len("http://"):]
+	} else if strings.HasPrefix(lower, "https://") {
+		host = host[len("https://"):]
+	}
+	host = strings.TrimRight(host, "/")
+	if host == "" {
+		return errors.New("--registry-url must include a host")
+	}
+	ref, err := reference.ParseNormalizedNamed(host + "/project/image")
+	if err != nil {
+		return fmt.Errorf("invalid --registry-url %q: %w", raw, err)
+	}
+	if reference.Domain(ref) != host {
+		return fmt.Errorf("--registry-url %q has no dot or port, so image names built from it would point to Docker Hub; add the port, for example %s:443", raw, host)
+	}
+	if scheme == "http" {
+		reg, err := name.NewRegistry(host)
+		if err != nil {
+			return fmt.Errorf("invalid --registry-url %q: %w", raw, err)
+		}
+		if reg.Scheme() != "http" {
+			return fmt.Errorf("image scans of %s use HTTPS, so --registry-url with http:// only works for localhost, loopback and private network addresses; use https://", host)
 		}
 	}
 	return nil

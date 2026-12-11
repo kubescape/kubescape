@@ -55,6 +55,17 @@ func TestValidateImageCmdInputs_Harbor(t *testing.T) {
 		{name: "registry url with quay", registry: "quay", org: "acme", regURL: "harbor.example.com", wantErr: "--registry-url is not supported for --registry quay"},
 		{name: "registry url without registry", regURL: "harbor.example.com", wantErr: "--registry-url requires --registry"},
 		{name: "unsupported provider lists harbor", registry: "docker", org: "acme", wantErr: "(supported: ghcr, quay, harbor)"},
+		{name: "http public hostname rejected", registry: "harbor", org: "proj", regURL: "http://harbor.example.com:8080", wantErr: "image scans of harbor.example.com:8080 use HTTPS, so --registry-url with http:// only works for localhost, loopback and private network addresses; use https://"},
+		{name: "uppercase http public hostname rejected", registry: "harbor", org: "proj", regURL: "HTTP://harbor.example.com:8080/", wantErr: "image scans of harbor.example.com:8080 use HTTPS"},
+		{name: "https single label rejected", registry: "harbor", org: "proj", regURL: "https://harbor", wantErr: `--registry-url "https://harbor" has no dot or port, so image names built from it would point to Docker Hub; add the port, for example harbor:443`},
+		{name: "bare single label rejected", registry: "harbor", org: "proj", regURL: "harbor", wantErr: "add the port, for example harbor:443"},
+		{name: "single label with port", registry: "harbor", org: "proj", regURL: "harbor:443"},
+		{name: "https single label with port", registry: "harbor", org: "proj", regURL: "https://harbor:443"},
+		{name: "localhost with port", registry: "harbor", org: "proj", regURL: "localhost:8080"},
+		{name: "http localhost", registry: "harbor", org: "proj", regURL: "http://localhost:8080"},
+		{name: "http loopback", registry: "harbor", org: "proj", regURL: "http://127.0.0.1:8080"},
+		{name: "http private network", registry: "harbor", org: "proj", regURL: "http://10.0.0.5:8080"},
+		{name: "https hostname with port", registry: "harbor", org: "proj", regURL: "https://harbor.example.com:8443"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -255,6 +266,37 @@ func TestScanImageCmd_HarborEnumerationErrorSkipsScanner(t *testing.T) {
 	require.ErrorContains(t, err, "harbor api returned status 500")
 	assert.Nil(t, mockKS.gotInfo)
 	assert.Empty(t, scanInfo.InputPatterns)
+}
+
+func TestScanImageCmd_HarborRejectsUnscannableRegistryURL(t *testing.T) {
+	tests := []struct {
+		name, regURL, wantErr string
+	}{
+		{name: "http public hostname", regURL: "http://harbor.example.com:8080", wantErr: "image scans of harbor.example.com:8080 use HTTPS, so --registry-url with http:// only works for localhost, loopback and private network addresses; use https://"},
+		{name: "single label host", regURL: "https://harbor", wantErr: `--registry-url "https://harbor" has no dot or port, so image names built from it would point to Docker Hub; add the port, for example harbor:443`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			factoryCalls := 0
+			origFactory := harborAdaptorFactory
+			harborAdaptorFactory = func(opts ...imagescan.HarborAdaptorOption) *imagescan.HarborAdaptor {
+				factoryCalls++
+				return origFactory(opts...)
+			}
+			defer func() { harborAdaptorFactory = origFactory }()
+
+			scanInfo := &cautils.ScanInfo{}
+			mockKS := &mockScanImageKubescape{}
+			cmd := getImageCmd(mockKS, scanInfo)
+			cmd.SetArgs([]string{"--registry", "harbor", "--registry-url", tt.regURL, "--org", "rockers"})
+
+			err := cmd.Execute()
+			assert.Equal(t, 0, factoryCalls)
+			assert.Nil(t, mockKS.gotInfo)
+			assert.Empty(t, scanInfo.InputPatterns)
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

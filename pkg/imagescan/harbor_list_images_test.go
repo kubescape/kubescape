@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/distribution/reference"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -316,6 +317,38 @@ func TestHarborListImages_ReferencesUseHostAndPortWithoutScheme(t *testing.T) {
 	images, err := a.ListImages(context.Background(), "proj")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"harbor.example:8443/proj/app:v1"}, images)
+	assertReferenceDomains(t, images, "harbor.example:8443")
+}
+
+func TestHarborListImages_SingleLabelHostWithPortKeepsRegistryDomain(t *testing.T) {
+	api := &mockHarborAPI{responses: map[string][]byte{
+		"/api/v2.0/projects/proj/repositories?page=1&page_size=100":                             []byte(`[{"name":"proj/app"}]`),
+		"/api/v2.0/projects/proj/repositories/app/artifacts?with_tag=true&page=1&page_size=100": []byte(`[{"type":"IMAGE","tags":[{"name":"v1"}]}]`),
+	}}
+	a := &HarborAdaptor{host: "https://harbor:443", client: api}
+
+	images, err := a.ListImages(context.Background(), "proj")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"harbor:443/proj/app:v1"}, images)
+	assertReferenceDomains(t, images, "harbor:443")
+}
+
+func TestHarborLogin_SingleLabelHostAuthorityMustIncludePort(t *testing.T) {
+	creds := RegistryCredentials{Authority: "harbor:443", Username: "robot$user", Password: "secret-password"}
+	require.NoError(t, validateRegistryLoginSecurity("https", "harbor:443", creds, false, "WithHarborInsecureHTTPCredentials"))
+
+	creds.Authority = "harbor"
+	err := NewHarborAdaptor().Login(context.Background(), "https://harbor:443", creds)
+	require.ErrorContains(t, err, `credentials authority does not match registry host "harbor:443"`)
+}
+
+func assertReferenceDomains(t *testing.T, images []string, want string) {
+	t.Helper()
+	for _, image := range images {
+		ref, err := reference.ParseNormalizedNamed(image)
+		require.NoError(t, err)
+		assert.Equal(t, want, reference.Domain(ref), image)
+	}
 }
 
 // Login must store a normalized registry so that a scheme, port, or stray
