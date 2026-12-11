@@ -50,34 +50,76 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 		return "", fmt.Errorf("error fixing JSON, %w", err)
 	}
 
+	layout := detectJSONLayout(jsonAsString)
+	indent := layout.indent
+	if layout.tabs {
+		// The encoder indents with spaces only: one space per level is turned
+		// into a tab below.
+		indent = 1
+	}
 	var fixed bytes.Buffer
 	printer := yqlib.NewPrinter(
-		yqlib.NewJSONEncoder(yqlib.JsonPreferences{Indent: detectJSONIndent(jsonAsString)}),
+		yqlib.NewJSONEncoder(yqlib.JsonPreferences{Indent: indent}),
 		yqlib.NewSinglePrinterWriter(&fixed),
 	)
 	if err := printer.PrintResults(fixedNodes); err != nil {
 		return "", fmt.Errorf("error encoding JSON, %w", err)
 	}
 
-	return fixed.String(), nil
+	return layout.apply(fixed.String()), nil
 }
 
-// detectJSONIndent reads the indentation of the first nested line so a fixed
-// file keeps the spacing it was written with. A minified document has none, and
-// re-encoding it pretty-printed is preferable to emitting a single line the
-// user then has to read.
-func detectJSONIndent(jsonAsString string) int {
+// jsonLayout is the whitespace a JSON manifest was written with: the indent
+// per nesting level, whether it is made of tabs, and the line break. JSON has
+// nothing else re-encoding could lose, so a fixed file keeps it all and only
+// the lines a fix changes differ from the original.
+type jsonLayout struct {
+	indent  int
+	tabs    bool
+	newline string
+}
+
+// detectJSONLayout reads the indentation of the first nested line and the
+// first line break. A minified document has neither, and re-encoding it
+// pretty-printed with LF line breaks is preferable to emitting a single line
+// the user then has to read.
+func detectJSONLayout(jsonAsString string) jsonLayout {
+	layout := jsonLayout{indent: defaultJSONIndent, newline: "\n"}
+	if i := strings.IndexByte(jsonAsString, '\n'); i > 0 && jsonAsString[i-1] == '\r' {
+		layout.newline = "\r\n"
+	}
 	for _, line := range strings.Split(jsonAsString, "\n") {
-		trimmed := strings.TrimLeft(line, " ")
+		line = strings.TrimSuffix(line, "\r")
+		trimmed := strings.TrimLeft(line, " \t")
 		if trimmed == "" || len(trimmed) == len(line) {
 			continue
 		}
-		if strings.HasPrefix(trimmed, "\t") {
-			return defaultJSONIndent
+		if line[0] == '\t' {
+			layout.tabs = true
+		} else if spaces := len(line) - len(strings.TrimLeft(line, " ")); spaces > 0 {
+			layout.indent = spaces
 		}
-		return len(line) - len(trimmed)
+		break
 	}
-	return defaultJSONIndent
+	return layout
+}
+
+// apply rewrites the encoder's output, indented with spaces (one per level
+// when the layout uses tabs) and broken with LF, in the layout. A JSON
+// encoder escapes line breaks inside strings, so every line break and every
+// line's leading spaces in its output are layout, never content.
+func (l jsonLayout) apply(encoded string) string {
+	if !l.tabs && l.newline == "\n" {
+		return encoded
+	}
+	lines := strings.Split(encoded, "\n")
+	if l.tabs {
+		for i, line := range lines {
+			trimmed := strings.TrimLeft(line, " ")
+			lines[i] = strings.Repeat("\t", len(line)-len(trimmed)) + trimmed
+		}
+	}
+	return strings.Join(lines, l.newline)
 }
 
 // isJSONSource reports whether a scanned file is JSON rather than YAML. The
