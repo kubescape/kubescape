@@ -135,9 +135,9 @@ func TestCatalogAdmissionConsequenceScenarios(t *testing.T) {
 
 func TestCatalogIdentityAndControllerTransitionScenarios(t *testing.T) {
 	assertCatalogScenarioVerdicts(t, map[string]bool{
-		"anonymous-api-to-workload-execution":           true,
-		"csr-approval-to-workload-execution":            true,
-		"controller-recreation-to-credential-access":    false,
-		"scheduled-workload-to-secret-read":             false,
+		"anonymous-api-to-workload-execution":        true,
+		"csr-approval-to-workload-execution":         true,
+		"controller-recreation-to-credential-access": false,
+		"scheduled-workload-to-secret-read":          false,
 	})
 }

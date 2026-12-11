@@ -5,10 +5,15 @@ metadata:
 spec:
   description: A collected subject can approve certificate requests, while issuance and use of the resulting identity require independent evidence.
   impact: code-execution
+  maxBindings: 512
+  bind:
+    actor:
+      from: rbac.subjects
   steps:
     - id: subject-approves-csrs
       require:
-        fact: rbac.anySubjectAllows
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
         verb: approve
         resource:
           group: certificates.k8s.io
