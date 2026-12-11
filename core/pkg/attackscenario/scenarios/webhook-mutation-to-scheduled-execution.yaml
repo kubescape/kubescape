@@ -3,7 +3,7 @@ kind: AttackScenario
 metadata:
   name: webhook-mutation-to-scheduled-execution
 spec:
-  description: A workload-targeting webhook could introduce scheduled execution, but its mutation response requires independent evidence.
+  description: A configured workload-targeting webhook is visible statically, but whether its response introduces scheduled execution is external; without independent runtime evidence this scenario remains UNKNOWN.
   impact: code-execution
   steps:
     - id: webhook-targets-workloads

@@ -45,7 +45,7 @@ func (catalogActorProvider) Evaluate(name string, args map[string]any) FactResul
 
 func assertCatalogScenarioVerdicts(t *testing.T, scenarios map[string]bool) {
 	t.Helper()
-	for name, externalCeiling := range scenarios {
+	for name, staticCeiling := range scenarios {
 		for _, input := range []Value{True, False, Unknown} {
 			t.Run(name+"/"+input.String(), func(t *testing.T) {
 				report := Evaluate([]Definition{builtInDefinition(t, name)}, catalogDefinitionProvider{value: input}, fixtureBinder{}, Options{}, "", "")
@@ -53,13 +53,27 @@ func assertCatalogScenarioVerdicts(t *testing.T, scenarios map[string]bool) {
 					t.Fatalf("results = %#v", report.Results)
 				}
 				want := input
-				if input == True && externalCeiling {
+				if input == True && staticCeiling {
 					want = Unknown
 				}
-				if report.Results[0].Verdict != want.String() {
-					t.Fatalf("verdict = %s, want %s; result=%#v", report.Results[0].Verdict, want, report.Results[0])
+				result := report.Results[0]
+				if result.Verdict != want.String() {
+					t.Fatalf("verdict = %s, want %s; result=%#v", result.Verdict, want, result)
 				}
-				if report.Results[0].ExecutionVerified {
+				if input == True && staticCeiling {
+					foundExternalGap := false
+					for _, step := range result.Steps {
+						if step.Verdict == Unknown.String() && step.Status == StatusInputMissing && step.Reason == "outside_static_snapshot" &&
+							len(step.Missing) == 1 && strings.HasPrefix(step.Missing[0], "external.") {
+							foundExternalGap = true
+							break
+						}
+					}
+					if !foundExternalGap {
+						t.Fatalf("static ceiling lost its external evidence gap: %#v", result)
+					}
+				}
+				if result.ExecutionVerified {
 					t.Fatal("static catalog scenario claimed execution verification")
 				}
 			})
