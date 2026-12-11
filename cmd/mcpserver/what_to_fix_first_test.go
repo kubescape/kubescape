@@ -95,7 +95,25 @@ func callWhatToFixFirst(t *testing.T, reports []*storagev1.VulnerabilityManifest
 
 func callWhatToFixFirstRaw(t *testing.T, reports []*storagev1.VulnerabilityManifest, objects []runtime.Object, args map[string]any, setup ...func(*dynamicfake.FakeDynamicClient)) *mcp.CallToolResult {
 	t.Helper()
+	return callWhatToFixFirstWithSummaries(t, reports, &storagev1.VulnerabilityManifestSummaryList{}, objects, args, setup...)
+}
+
+// callWhatToFixFirstWithSummaries also serves the given summaries; a nil list
+// makes listing them fail.
+func callWhatToFixFirstWithSummaries(t *testing.T, reports []*storagev1.VulnerabilityManifest, summaries *storagev1.VulnerabilityManifestSummaryList, objects []runtime.Object, args map[string]any, setup ...func(*dynamicfake.FakeDynamicClient)) *mcp.CallToolResult {
+	t.Helper()
 	ksServer := newHTTPVulnerabilityExposureServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/vulnerabilitymanifestsummaries" {
+			if summaries == nil {
+				http.Error(w, "storage unavailable", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			page := *summaries
+			page.TypeMeta = metav1.TypeMeta{APIVersion: "spdx.softwarecomposition.kubescape.io/v1beta1", Kind: "VulnerabilityManifestSummaryList"}
+			_ = json.NewEncoder(w).Encode(&page)
+			return
+		}
 		if r.URL.Path != "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/vulnerabilitymanifests" {
 			http.Error(w, "expected a cluster-wide list", http.StatusBadRequest)
 			return
