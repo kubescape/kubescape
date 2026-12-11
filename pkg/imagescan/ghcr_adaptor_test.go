@@ -74,7 +74,155 @@ func TestGHCRAdaptor_ListImagesSkipsUntaggedAndDeduplicates(t *testing.T) {
 		"ghcr.io/my-org/app-b:v2.0",
 	}, images)
 }
+func TestGHCRAdaptor_ListImagesWithFilters(t *testing.T) {
+	tests := []struct {
+		name         string
+		filters      RegistryFilters
+		wantImages   []string
+		wantBackend  int32
+		wantFrontend int32
+	}{
+		{
+			name: "no filters",
+			wantImages: []string{
+				"ghcr.io/my-org/backend-api:latest",
+				"ghcr.io/my-org/backend-api:v1.0",
+				"ghcr.io/my-org/backend-api:v2.0",
+				"ghcr.io/my-org/frontend-web:latest",
+				"ghcr.io/my-org/frontend-web:v2.1",
+			},
+			wantBackend:  1,
+			wantFrontend: 1,
+		},
+		{
+			name:    "package filter only",
+			filters: RegistryFilters{Package: "backend-*"},
+			wantImages: []string{
+				"ghcr.io/my-org/backend-api:latest",
+				"ghcr.io/my-org/backend-api:v1.0",
+				"ghcr.io/my-org/backend-api:v2.0",
+			},
+			wantBackend: 1,
+		},
+		{
+			name:    "tag filter only",
+			filters: RegistryFilters{Tag: "v2.*"},
+			wantImages: []string{
+				"ghcr.io/my-org/backend-api:v2.0",
+				"ghcr.io/my-org/frontend-web:v2.1",
+			},
+			wantBackend:  1,
+			wantFrontend: 1,
+		},
+		{
+			name: "combined filters",
+			filters: RegistryFilters{
+				Package: "backend-*",
+				Tag:     "v2.*",
+			},
+			wantImages: []string{
+				"ghcr.io/my-org/backend-api:v2.0",
+			},
+			wantBackend: 1,
+		},
+		{
+			name:    "no matching packages",
+			filters: RegistryFilters{Package: "missing-*"},
+		},
+		{
+			name:         "no matching tags",
+			filters:      RegistryFilters{Tag: "v9.*"},
+			wantBackend:  1,
+			wantFrontend: 1,
+		},
+	}
 
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var backendRequests atomic.Int32
+			var frontendRequests atomic.Int32
+
+			srv := httptest.NewServer(http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+
+					switch r.URL.Path {
+					case "/orgs/my-org/packages":
+						_ = json.NewEncoder(w).Encode([]GHCRPackage{
+							{ID: 1, Name: "frontend-web", Visibility: "public"},
+							{ID: 2, Name: "backend-api", Visibility: "public"},
+						})
+
+					case "/orgs/my-org/packages/container/backend-api/versions":
+						backendRequests.Add(1)
+						_, _ = w.Write([]byte(`[
+							{
+								"id": 10,
+								"name": "sha256:111",
+								"metadata": {
+									"package_type": "container",
+									"container": {
+										"tags": ["v2.0", "latest", "v1.0", "v2.0", ""]
+									}
+								}
+							}
+						]`))
+
+					case "/orgs/my-org/packages/container/frontend-web/versions":
+						frontendRequests.Add(1)
+						_, _ = w.Write([]byte(`[
+							{
+								"id": 20,
+								"name": "sha256:222",
+								"metadata": {
+									"package_type": "container",
+									"container": {
+										"tags": ["v2.1", "latest"]
+									}
+								}
+							}
+						]`))
+
+					default:
+						http.NotFound(w, r)
+					}
+				},
+			))
+			defer srv.Close()
+
+			adaptor := NewGHCRAdaptor(
+				WithGHCRAPIBaseURL(srv.URL),
+				WithGHCRInsecureHTTPCredentials(),
+				WithGHCRMaxRetries(0),
+			)
+			defer func() { _ = adaptor.Destroy() }()
+
+			require.NoError(t, adaptor.Login(
+				context.Background(),
+				"ghcr.io",
+				RegistryCredentials{Token: "ghp_testtoken"},
+			))
+
+			images, err := adaptor.ListImagesWithFilters(
+				context.Background(),
+				"my-org",
+				true,
+				tt.filters,
+			)
+
+			require.NoError(t, err)
+
+			if len(tt.wantImages) == 0 {
+				assert.Empty(t, images)
+			} else {
+				assert.Equal(t, tt.wantImages, images)
+			}
+
+			assert.Equal(t, tt.wantBackend, backendRequests.Load())
+			assert.Equal(t, tt.wantFrontend, frontendRequests.Load())
+		})
+	}
+}
 func TestGHCRAdaptor_EmptyOrgAndPagination(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

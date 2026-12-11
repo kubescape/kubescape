@@ -42,7 +42,7 @@ func TestValidateImageCmdInputs(t *testing.T) {
 }
 
 func TestEnumerateRegistryImages_UnsupportedProvider(t *testing.T) {
-	_, err := enumerateRegistryImages(context.Background(), "unknown", "my-org", "", shared.ImageCredentials{})
+	_, err := enumerateRegistryImages(context.Background(), "unknown", "my-org", "", shared.ImageCredentials{}, imagescan.RegistryFilters{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported --registry provider")
 }
@@ -224,4 +224,407 @@ func TestScanImageCmd_QuayEnumerationFailure(t *testing.T) {
 	require.Error(t, cmd.Execute())
 	assert.Nil(t, mockKS.gotInfo)
 	assert.Empty(t, scanInfo.InputPatterns)
+}
+
+func TestScanImageCmd_GHCRRegistryFilters(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/orgs/acme/packages":
+				_, _ = w.Write([]byte(`[
+					{"id":1,"name":"backend-api","visibility":"public"},
+					{"id":2,"name":"frontend-web","visibility":"public"}
+				]`))
+
+			case "/orgs/acme/packages/container/backend-api/versions":
+				_, _ = w.Write([]byte(`[
+					{
+						"id":10,
+						"name":"sha256:aaa",
+						"metadata":{
+							"package_type":"container",
+							"container":{"tags":["v1.0","v2.0","latest"]}
+						}
+					}
+				]`))
+
+			case "/orgs/acme/packages/container/frontend-web/versions":
+				_, _ = w.Write([]byte(`[
+					{
+						"id":20,
+						"name":"sha256:bbb",
+						"metadata":{
+							"package_type":"container",
+							"container":{"tags":["v2.1","latest"]}
+						}
+					}
+				]`))
+
+			default:
+				http.NotFound(w, r)
+			}
+		},
+	))
+	defer srv.Close()
+
+	origFactory := ghcrAdaptorFactory
+	ghcrAdaptorFactory = func(opts ...imagescan.GHCRAdaptorOption) *imagescan.GHCRAdaptor {
+		allOpts := append([]imagescan.GHCRAdaptorOption{
+			imagescan.WithGHCRAPIBaseURL(srv.URL),
+			imagescan.WithGHCRInsecureHTTPCredentials(),
+			imagescan.WithGHCRMaxRetries(0),
+		}, opts...)
+		return origFactory(allOpts...)
+	}
+	defer func() { ghcrAdaptorFactory = origFactory }()
+
+	tests := []struct {
+		name       string
+		args       []string
+		wantImages []string
+		wantErr    string
+	}{
+		{
+			name: "combined filters",
+			args: []string{
+				"--package-filter", "backend-*",
+				"--tag-filter", "v2.*",
+			},
+			wantImages: []string{
+				"ghcr.io/acme/backend-api:v2.0",
+			},
+		},
+		{
+			name: "package filter only",
+			args: []string{
+				"--package-filter", "backend-*",
+			},
+			wantImages: []string{
+				"ghcr.io/acme/backend-api:latest",
+				"ghcr.io/acme/backend-api:v1.0",
+				"ghcr.io/acme/backend-api:v2.0",
+			},
+		},
+		{
+			name: "tag filter only",
+			args: []string{
+				"--tag-filter", "v2.*",
+			},
+			wantImages: []string{
+				"ghcr.io/acme/backend-api:v2.0",
+				"ghcr.io/acme/frontend-web:v2.1",
+			},
+		},
+		{
+			name: "positional image remains unaffected",
+			args: []string{
+				"nginx:1.27",
+				"--package-filter", "backend-*",
+				"--tag-filter", "v2.*",
+			},
+			wantImages: []string{
+				"nginx:1.27",
+				"ghcr.io/acme/backend-api:v2.0",
+			},
+		},
+		{
+			name: "no matching packages",
+			args: []string{
+				"--package-filter", "missing-*",
+			},
+			wantErr: "no images match the supplied filters",
+		},
+		{
+			name: "no matching tags",
+			args: []string{
+				"--tag-filter", "v9.*",
+			},
+			wantErr: "no images match the supplied filters",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scanInfo := &cautils.ScanInfo{
+				RegistryAuthority: "ghcr.io",
+				RegistryToken:     "test-token",
+			}
+			mockKS := &mockScanImageKubescape{}
+			cmd := getImageCmd(mockKS, scanInfo)
+
+			args := append([]string{
+				"--registry", "ghcr",
+				"--org", "acme",
+			}, tt.args...)
+
+			cmd.SetArgs(args)
+			err := cmd.Execute()
+
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Nil(t, mockKS.gotInfo)
+				assert.Empty(t, scanInfo.InputPatterns)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, mockKS.gotInfo)
+			assert.Equal(t, tt.wantImages, mockKS.gotInfo.Images)
+			assert.Equal(t, tt.wantImages, scanInfo.InputPatterns)
+		})
+	}
+}
+
+func TestScanImageCmd_QuayRegistryFilters(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/api/v1/discovery":
+				_, _ = w.Write([]byte(`{"routes":[]}`))
+
+			case "/api/v1/repository":
+				_, _ = w.Write([]byte(`{
+					"repositories":[
+						{"name":"backend-api"},
+						{"name":"frontend-web"}
+					]
+				}`))
+
+			case "/api/v1/repository/acme/backend-api/tag/":
+				_, _ = w.Write([]byte(`{
+					"tags":[
+						{"name":"v1.0"},
+						{"name":"v2.0"},
+						{"name":"latest"}
+					],
+					"has_additional":false
+				}`))
+
+			case "/api/v1/repository/acme/frontend-web/tag/":
+				_, _ = w.Write([]byte(`{
+					"tags":[
+						{"name":"v2.1"},
+						{"name":"latest"}
+					],
+					"has_additional":false
+				}`))
+
+			default:
+				http.NotFound(w, r)
+			}
+		},
+	))
+	defer srv.Close()
+
+	origFactory := quayAdaptorFactory
+	quayAdaptorFactory = func(opts ...imagescan.QuayAdaptorOption) *imagescan.QuayAdaptor {
+		srvClient := srv.Client()
+		transport := srvClient.Transport
+
+		routingClient := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				cloned := req.Clone(req.Context())
+				cloned.URL.Scheme = "http"
+				cloned.URL.Host = strings.TrimPrefix(srv.URL, "http://")
+				return transport.RoundTrip(cloned)
+			}),
+		}
+
+		allOpts := append([]imagescan.QuayAdaptorOption{
+			imagescan.WithHTTPClient(routingClient),
+			imagescan.WithMaxRetries(0),
+		}, opts...)
+
+		return origFactory(allOpts...)
+	}
+	defer func() { quayAdaptorFactory = origFactory }()
+
+	tests := []struct {
+		name       string
+		args       []string
+		wantImages []string
+		wantErr    string
+	}{
+		{
+			name: "combined filters",
+			args: []string{
+				"--package-filter", "backend-*",
+				"--tag-filter", "v2.*",
+			},
+			wantImages: []string{
+				"quay.io/acme/backend-api:v2.0",
+			},
+		},
+		{
+			name: "package filter only",
+			args: []string{
+				"--package-filter", "backend-*",
+			},
+			wantImages: []string{
+				"quay.io/acme/backend-api:latest",
+				"quay.io/acme/backend-api:v1.0",
+				"quay.io/acme/backend-api:v2.0",
+			},
+		},
+		{
+			name: "tag filter only",
+			args: []string{
+				"--tag-filter", "v2.*",
+			},
+			wantImages: []string{
+				"quay.io/acme/backend-api:v2.0",
+				"quay.io/acme/frontend-web:v2.1",
+			},
+		},
+		{
+			name: "positional image remains unaffected",
+			args: []string{
+				"nginx:1.27",
+				"--package-filter", "backend-*",
+				"--tag-filter", "v2.*",
+			},
+			wantImages: []string{
+				"nginx:1.27",
+				"quay.io/acme/backend-api:v2.0",
+			},
+		},
+		{
+			name: "no matching packages",
+			args: []string{
+				"--package-filter", "missing-*",
+			},
+			wantErr: "no images match the supplied filters",
+		},
+		{
+			name: "no matching tags",
+			args: []string{
+				"--tag-filter", "v9.*",
+			},
+			wantErr: "no images match the supplied filters",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scanInfo := &cautils.ScanInfo{}
+			mockKS := &mockScanImageKubescape{}
+			cmd := getImageCmd(mockKS, scanInfo)
+
+			args := append([]string{
+				"--registry", "quay",
+				"--org", "acme",
+			}, tt.args...)
+
+			cmd.SetArgs(args)
+			err := cmd.Execute()
+
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Nil(t, mockKS.gotInfo)
+				assert.Empty(t, scanInfo.InputPatterns)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, mockKS.gotInfo)
+			assert.Equal(t, tt.wantImages, mockKS.gotInfo.Images)
+			assert.Equal(t, tt.wantImages, scanInfo.InputPatterns)
+		})
+	}
+}
+func TestScanImageCmd_InvalidRegistryFilters(t *testing.T) {
+	origGHCRFactory := ghcrAdaptorFactory
+	origQuayFactory := quayAdaptorFactory
+
+	ghcrAdaptorFactory = func(opts ...imagescan.GHCRAdaptorOption) *imagescan.GHCRAdaptor {
+		t.Fatal("GHCR adaptor must not initialize for invalid filters")
+		return nil
+	}
+
+	quayAdaptorFactory = func(opts ...imagescan.QuayAdaptorOption) *imagescan.QuayAdaptor {
+		t.Fatal("Quay adaptor must not initialize for invalid filters")
+		return nil
+	}
+
+	defer func() {
+		ghcrAdaptorFactory = origGHCRFactory
+		quayAdaptorFactory = origQuayFactory
+	}()
+
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name: "package filter without registry",
+			args: []string{
+				"nginx:1.27",
+				"--package-filter", "backend-*",
+			},
+			wantErr: "require --registry",
+		},
+		{
+			name: "tag filter without registry",
+			args: []string{
+				"nginx:1.27",
+				"--tag-filter", "v2.*",
+			},
+			wantErr: "require --registry",
+		},
+		{
+			name: "invalid GHCR package filter",
+			args: []string{
+				"--registry", "ghcr",
+				"--org", "acme",
+				"--package-filter", "[",
+			},
+			wantErr: "invalid package filter",
+		},
+		{
+			name: "invalid GHCR tag filter",
+			args: []string{
+				"--registry", "ghcr",
+				"--org", "acme",
+				"--tag-filter", "v2.*[",
+			},
+			wantErr: "invalid tag filter",
+		},
+		{
+			name: "invalid Quay package filter",
+			args: []string{
+				"--registry", "quay",
+				"--org", "acme",
+				"--package-filter", "[",
+			},
+			wantErr: "invalid package filter",
+		},
+		{
+			name: "invalid Quay tag filter",
+			args: []string{
+				"--registry", "quay",
+				"--org", "acme",
+				"--tag-filter", "v2.*[",
+			},
+			wantErr: "invalid tag filter",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scanInfo := &cautils.ScanInfo{}
+			mockKS := &mockScanImageKubescape{}
+
+			cmd := getImageCmd(mockKS, scanInfo)
+			cmd.SetArgs(tt.args)
+
+			require.ErrorContains(t, cmd.Execute(), tt.wantErr)
+			assert.Nil(t, mockKS.gotInfo)
+			assert.Empty(t, scanInfo.InputPatterns)
+		})
+	}
 }
