@@ -141,6 +141,18 @@ func TestValidateCommonScanFlagsAttackScenarioFormats(t *testing.T) {
 	}
 }
 
+func TestValidateCommonScanFlagsAttackScenarioAllowsExistingImageResults(t *testing.T) {
+	cmd := &cobra.Command{Use: "scan"}
+	cmd.Flags().String("view", "", "")
+	cmd.Flags().String("format", "", "")
+	info := &cautils.ScanInfo{
+		View:       string(cautils.AttackScenarioViewType),
+		Format:     printer.JsonFormat,
+		ScanImages: true,
+	}
+	require.NoError(t, ValidateCommonScanFlags(cmd, info, ScanFormats))
+}
+
 func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *testing.T) {
 	changedStringFlag := func(name, value string) func(*testing.T, *cobra.Command, *cautils.ScanInfo) {
 		return func(t *testing.T, cmd *cobra.Command, _ *cautils.ScanInfo) {
@@ -160,7 +172,6 @@ func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *te
 		setup   func(*testing.T, *cobra.Command, *cautils.ScanInfo)
 		wantErr string
 	}{
-		{name: "scan images", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) { info.ScanImages = true }, wantErr: "cannot be combined with --scan-images"},
 		{name: "submit", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
 			value := true
 			info.Submit = cautils.NewBoolPtr(&value)
@@ -273,23 +284,32 @@ func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *te
 		{name: "minimum severity filter", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
 			cmd.Flags().StringVar(&info.MinSeverity, "min-severity", "", "")
 			require.NoError(t, cmd.Flags().Set("min-severity", "high"))
-		}, wantErr: "posture-result filter or gate"},
+		}, wantErr: "result filter or exit gate"},
 		{name: "maximum severity filter", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
 			cmd.Flags().StringVar(&info.MaxSeverity, "max-severity", "", "")
 			require.NoError(t, cmd.Flags().Set("max-severity", "high"))
-		}, wantErr: "posture-result filter or gate"},
+		}, wantErr: "result filter or exit gate"},
 		{name: "severity exit gate", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
 			cmd.Flags().StringVar(&info.FailThresholdSeverity, "severity-threshold", "", "")
 			require.NoError(t, cmd.Flags().Set("severity-threshold", "high"))
-		}, wantErr: "posture-result filter or gate"},
-		{name: "legacy fail threshold", use: "scan", setup: changedStringFlag("fail-threshold", "80"), wantErr: "posture-result filter or gate"},
-		{name: "compliance exit gate", use: "scan", setup: changedStringFlag("compliance-threshold", "80"), wantErr: "posture-result filter or gate"},
-		{name: "coverage exit gate", use: "scan", setup: changedStringFlag("fail-coverage-below", "90"), wantErr: "posture-result filter or gate"},
-		{name: "degraded config exit gate", use: "scan", setup: changedBoolFlag("fail-on-degraded-config"), wantErr: "posture-result filter or gate"},
-		{name: "baseline", use: "scan", setup: changedStringFlag("baseline", "baseline.json"), wantErr: "posture-result filter or gate"},
+		}, wantErr: "result filter or exit gate"},
+		{name: "legacy fail threshold", use: "scan", setup: changedStringFlag("fail-threshold", "80"), wantErr: "result filter or exit gate"},
+		{name: "compliance exit gate", use: "scan", setup: changedStringFlag("compliance-threshold", "80"), wantErr: "result filter or exit gate"},
+		{name: "coverage exit gate", use: "scan", setup: changedStringFlag("fail-coverage-below", "90"), wantErr: "result filter or exit gate"},
+		{name: "degraded config exit gate", use: "scan", setup: changedBoolFlag("fail-on-degraded-config"), wantErr: "result filter or exit gate"},
+		{name: "baseline", use: "scan", setup: changedStringFlag("baseline", "baseline.json"), wantErr: "result filter or exit gate"},
 		{name: "attack tree", use: "scan", setup: changedBoolFlag("print-attack-tree"), wantErr: "separate posture attack-track view"},
 		{name: "raw evidence", use: "scan", setup: changedBoolFlag("show-evidence"), wantErr: "--show-evidence is not supported"},
 		{name: "secret evidence", use: "scan", setup: changedBoolFlag("show-secrets"), wantErr: "--show-secrets is not supported"},
+		{name: "image KEV exit gate", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().BoolVar(&info.FailOnKEV, "fail-on-kev", false, "")
+			require.NoError(t, cmd.Flags().Set("fail-on-kev", "true"))
+		}, wantErr: "result filter or exit gate"},
+		{name: "image EPSS exit gate", use: "scan", setup: changedStringFlag("epss-threshold", "0.5"), wantErr: "result filter or exit gate"},
+		{name: "image fixability gate", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().BoolVar(&info.OnlyFixable, "only-fixable", false, "")
+			require.NoError(t, cmd.Flags().Set("only-fixable", "true"))
+		}, wantErr: "result filter or exit gate"},
 	}
 
 	for _, tc := range tests {

@@ -1448,6 +1448,14 @@ func collectImageScanTargets(scanType cautils.ScanTypes, scanData *cautils.OPASe
 func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx context.Context, scanningContext cautils.ScanningContext, k8sApi *k8sinterface.KubernetesApi, platformOverride string, registryMapping map[string]string) (mapset.Set[ImageScanTarget], map[string][]imagescan.RegistryCredentials, []error) {
 	imagesToScan := mapset.NewSet[ImageScanTarget]()
 	resolvedCreds := make(map[string][]registryCredential)
+	normalizedPlatformOverride := strings.TrimSpace(platformOverride)
+	if normalizedPlatformOverride != "" {
+		var err error
+		normalizedPlatformOverride, err = imagescan.NormalizePlatform(normalizedPlatformOverride)
+		if err != nil {
+			return imagesToScan, map[string][]imagescan.RegistryCredentials{}, []error{fmt.Errorf("invalid image platform override: %w", err)}
+		}
+	}
 	var containerErrors []error
 	var nodePlatforms map[string]string
 	if scanData != nil {
@@ -1467,10 +1475,25 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 			logger.L().Error("failed to collect image scan targets", helpers.Error(containerErr))
 			containerErrors = append(containerErrors, containerErr)
 		}
-		platforms := []string{platformOverride}
+		recordPlatforms := func(platforms []string) {
+			if scanData == nil {
+				return
+			}
+			if scanData.ImageScanPlatforms == nil {
+				scanData.ImageScanPlatforms = make(map[string][]string)
+			}
+			scanData.ImageScanPlatforms[wl.GetID()] = append([]string(nil), platforms...)
+		}
+
+		selection := selectWorkloadPlatforms(wl, nodePlatforms)
+		// Keep workload evidence separate from the scanner's default-platform
+		// fallback. An empty inferred selection is meaningful: it must not turn
+		// the unscoped scan job below into evidence for this workload.
+		recordPlatforms(selection.platforms)
+
+		platforms := []string{normalizedPlatformOverride}
 		skipUnavailable := false
-		if platformOverride == "" {
-			selection := selectWorkloadPlatforms(wl, nodePlatforms)
+		if normalizedPlatformOverride == "" {
 			platforms = selection.platforms
 			skipUnavailable = selection.skipUnavailable
 			if len(platforms) == 0 {

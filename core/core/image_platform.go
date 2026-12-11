@@ -50,7 +50,7 @@ func buildNodePlatformIndexFromCatalog(catalog cautils.ResourceCatalog) map[stri
 		return index
 	}
 	catalog.ForEach(func(_ string, resource workloadinterface.IMetadata) bool {
-		if resource == nil || !strings.EqualFold(resource.GetKind(), "Node") {
+		if resource == nil || resource.GetApiVersion() != "v1" || !strings.EqualFold(resource.GetKind(), "Node") {
 			return true
 		}
 		if platform := platformFromNode(resource); platform != "" {
@@ -139,6 +139,12 @@ func selectWorkloadPlatforms(workload *workloadinterface.Workload, nodePlatforms
 		return workloadPlatformSelection{
 			platforms: platforms, constrained: true, skipUnavailable: len(platforms) > 1,
 		}
+	}
+	// An explicit nodeName is a hard scheduling decision. If that Node was not
+	// collected and the workload does not provide a complete platform fallback,
+	// do not substitute every other observed Node platform.
+	if podSpec.NodeName != "" {
+		return workloadPlatformSelection{constrained: true}
 	}
 
 	observed := uniqueNodePlatforms(nodePlatforms)

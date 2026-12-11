@@ -483,10 +483,15 @@ func (rh *ResultsHandler) PrepareAttackScenarioReport(scanInfo *cautils.ScanInfo
 	if err != nil {
 		return fmt.Errorf("load built-in attack scenarios: %w", err)
 	}
+	var vulnerabilities attackscenario.VulnerabilitySource
+	if scanInfo.ScanImages {
+		vulnerabilities = newImageScanVulnerabilitySource(rh.ScanData, rh.ImageScanData, scanInfo.RegistryMapping, rh.scanError)
+	}
 	runtime := attackscenario.NewKubescapeRuntimeWithInputs(rh.ScanData, attackscenario.RuntimeInputs{
-		ScanInfo: scanInfo,
-		// Do not assert PodInventoryComplete until the root scan has a tested
-		// owned-Pod retention guarantee.
+		ScanInfo:        scanInfo,
+		Vulnerabilities: vulnerabilities,
+		// Phase 4B adds vulnerability evidence only; it still does not prove
+		// complete owned-Pod retention on the root scan path.
 		PodInventoryComplete: false,
 	})
 	report := attackscenario.Evaluate(definitions, runtime, runtime, attackscenario.Options{}, "", "")
