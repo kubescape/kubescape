@@ -161,10 +161,14 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 		// indexes aligned with their YAML documents.
 		var items []any
 		if n.Kind == yaml.SequenceNode && n.Decode(&items) == nil && sequenceHoldsManifest(items) {
-			count := countSequenceWorkloads(items)
-			for j := 0; j < count; j++ {
+			identities := collectSequenceIdentities(items)
+			if len(identities) == 0 {
+				identities = []manifestIdentity{{}}
+			}
+			for _, id := range identities {
 				workloads = append(workloads, manifestDocument{
 					sourceIndex:    i,
+					identity:       id,
 					unsupportedErr: "unsupported YAML edit: resources inside a YAML list",
 				})
 			}
@@ -179,10 +183,14 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 			name, _ := metadata["name"].(string)
 			generateName, _ := metadata["generateName"].(string)
 			if kind == "List" || (strings.HasSuffix(kind, "List") && name == "" && generateName == "") {
-				count := countListWorkloads(obj)
-				for j := 0; j < count; j++ {
+				identities := collectListIdentities(obj)
+				if len(identities) == 0 {
+					identities = []manifestIdentity{{}}
+				}
+				for _, id := range identities {
 					workloads = append(workloads, manifestDocument{
 						sourceIndex:    i,
+						identity:       id,
 						unsupportedErr: "unsupported YAML edit: resources inside a List wrapper",
 					})
 				}
@@ -227,31 +235,37 @@ func sequenceHoldsManifest(items []any) bool {
 	return false
 }
 
-func countListWorkloads(obj map[string]any) int {
+func collectListIdentities(obj map[string]any) []manifestIdentity {
 	items, _ := obj["items"].([]any)
-	return countSequenceWorkloads(items)
+	return collectSequenceIdentities(items)
 }
 
-func countSequenceWorkloads(items []any) int {
-	count := 0
+func collectSequenceIdentities(items []any) []manifestIdentity {
+	var identities []manifestIdentity
 	for _, item := range items {
 		switch v := item.(type) {
 		case map[string]any:
+			if k, _ := v["kind"].(string); k == "List" {
+				identities = append(identities, collectListIdentities(v)...)
+				continue
+			}
 			if objectsenvelopes.NewObject(v) != nil {
-				count++
+				identities = append(identities, manifestIdentityOf(v))
 			}
 		case map[any]any:
-			if objectsenvelopes.NewObject(stringifyKeys(v)) != nil {
-				count++
+			m := stringifyKeys(v)
+			if k, _ := m["kind"].(string); k == "List" {
+				identities = append(identities, collectListIdentities(m)...)
+				continue
+			}
+			if objectsenvelopes.NewObject(m) != nil {
+				identities = append(identities, manifestIdentityOf(m))
 			}
 		case []any:
-			count += countSequenceWorkloads(v)
+			identities = append(identities, collectSequenceIdentities(v)...)
 		}
 	}
-	if count == 0 {
-		return 1
-	}
-	return count
+	return identities
 }
 
 func stringifyKeys(m map[any]any) map[string]any {
