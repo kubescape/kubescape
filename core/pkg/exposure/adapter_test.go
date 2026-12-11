@@ -252,6 +252,63 @@ func TestFromUnstructuredGatewayAPI_DecodesGRPCRoute(t *testing.T) {
 	}
 }
 
+func TestFromUnstructuredGatewayAPI_DecodesTCPRouteAndUDPRoute(t *testing.T) {
+	for _, kind := range []string{"TCPRoute", "UDPRoute"} {
+		t.Run(kind, func(t *testing.T) {
+			route := unstructuredResource(map[string]any{
+				"apiVersion": "gateway.networking.k8s.io/v1alpha2",
+				"kind":       kind,
+				"metadata":   map[string]any{"name": "l4-route", "namespace": "ns"},
+				"spec": map[string]any{
+					"parentRefs": []any{
+						map[string]any{"name": "gw", "sectionName": "listener"},
+					},
+					"rules": []any{
+						map[string]any{
+							"backendRefs": []any{
+								map[string]any{"name": "app", "port": int64(8080)},
+							},
+						},
+					},
+				},
+			})
+
+			routes, gateways, errs := FromUnstructuredGatewayAPI(
+				map[string]workloadinterface.IMetadata{route.GetID(): route},
+			)
+
+			if len(errs) != 0 {
+				t.Fatalf("unexpected errors: %v", errs)
+			}
+			if len(gateways) != 0 {
+				t.Fatalf("gateways = %+v, want none", gateways)
+			}
+			if len(routes) != 1 {
+				t.Fatalf("routes = %+v, want one", routes)
+			}
+
+			got := routes[0]
+			if got.Kind != kind || got.Namespace != "ns" || got.Name != "l4-route" {
+				t.Errorf("route identity decoded incorrectly: %+v", got)
+			}
+			if len(got.ParentRefs) != 1 ||
+				got.ParentRefs[0].Name != "gw" ||
+				got.ParentRefs[0].SectionName == nil ||
+				*got.ParentRefs[0].SectionName != "listener" {
+				t.Errorf("parentRefs decoded incorrectly: %+v", got.ParentRefs)
+			}
+			if len(got.Hostnames) != 0 {
+				t.Errorf("L4 route hostnames = %v, want none", got.Hostnames)
+			}
+			if len(got.Rules) != 1 ||
+				len(got.Rules[0].BackendRefs) != 1 ||
+				got.Rules[0].BackendRefs[0].Name != "app" {
+				t.Errorf("backendRefs decoded incorrectly: %+v", got.Rules)
+			}
+		})
+	}
+}
+
 func TestFromUnstructuredGatewayAPI_MalformedHTTPRouteIsSkippedNotFatal(t *testing.T) {
 	good := unstructuredResource(map[string]any{
 		"apiVersion": "gateway.networking.k8s.io/v1",
