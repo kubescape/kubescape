@@ -1273,7 +1273,7 @@ func findEncryptedValue(value any, path []any) (string, bool) {
 			childPath := append(append([]any(nil), path...), key)
 			// A map keyed by encrypted values (namespace counts, for one)
 			// keeps its ciphertext in the key.
-			if strings.Contains(key, prefix) {
+			if hasReportCiphertext(key) {
 				return formatReportPath(childPath), true
 			}
 			if encryptedPath, found := findEncryptedValue(child, childPath); found {
