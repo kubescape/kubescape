@@ -150,6 +150,56 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 	for _, scoped := range rules {
 		ruleScanCost += len(scoped.Rule.Verbs) + len(scoped.Rule.APIGroups) + len(scoped.Rule.Resources) + len(scoped.Rule.ResourceNames)
 	}
+	consumeRewriteBindingChecks := func(target RoleTarget) bool {
+		checkBinding := func(subjects []rbacv1.Subject, namespace, resource, name string) bool {
+			if !consume(1) || !consume(len(subjects)) {
+				return false
+			}
+			if bindingNamesSubject(subjects, namespace, subject) {
+				return true
+			}
+			for _, scoped := range rules {
+				// Charge the scope comparison and resourceNames lookup before
+				// repeating the two ruleGrants checks used by canEditBinding.
+				if !consume(1) {
+					return false
+				}
+				if scoped.Namespace != "" && scoped.Namespace != namespace {
+					continue
+				}
+				if !consume(len(scoped.Rule.ResourceNames)) {
+					return false
+				}
+				if len(scoped.Rule.ResourceNames) != 0 && !resourceNameMatches(scoped.Rule.ResourceNames, name) {
+					continue
+				}
+				if !consume(2) ||
+					!consumeProduct(2, len(scoped.Rule.Verbs)) ||
+					!consumeProduct(2, len(scoped.Rule.APIGroups)) ||
+					!consumeProduct(2, len(scoped.Rule.Resources)) {
+					return false
+				}
+				if ruleGrants(scoped.Rule, rbacv1.GroupName, resource, "update") ||
+					ruleGrants(scoped.Rule, rbacv1.GroupName, resource, "patch") {
+					return true
+				}
+			}
+			return true
+		}
+		if target.Kind == "ClusterRole" {
+			for _, binding := range idx.clusterRoleBindingsByRole[target.Name] {
+				if !checkBinding(binding.Subjects, "", "clusterrolebindings", binding.Name) {
+					return false
+				}
+			}
+		}
+		for _, binding := range idx.roleBindingsByRole[target] {
+			if !checkBinding(binding.Subjects, binding.Namespace, "rolebindings", binding.Name) {
+				return false
+			}
+		}
+		return true
+	}
 	consumeClusterBindingPath := func(clusterRole string) bool {
 		if !consume(ruleScanCost) {
 			return false
@@ -323,21 +373,7 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 			}
 		}
 	case PrimitiveAssignServiceAccount:
-		hasAssignmentRule := false
-		for _, scoped := range rules {
-			if len(serviceAccountCapabilities(scoped.Rule)) > 0 {
-				hasAssignmentRule = true
-				break
-			}
-			for _, workload := range serviceAccountWorkloads {
-				if ruleGrants(scoped.Rule, workload.apiGroup, workload.resource, "create") ||
-					ruleGrants(scoped.Rule, workload.apiGroup, workload.resource, "patch") {
-					hasAssignmentRule = true
-					break
-				}
-			}
-		}
-		if !hasAssignmentRule {
+		if !canAssignServiceAccount(rules) {
 			return true
 		}
 		if !consume(serviceAccounts) {
@@ -384,7 +420,18 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 		return true
 	case PrimitiveMintServiceAccountToken:
 		for _, scoped := range rules {
-			if ruleGrantsSubresource(scoped.Rule, "", "serviceaccounts", "token", "create") && !consume(serviceAccounts) {
+			if !ruleGrantsSubresource(scoped.Rule, "", "serviceaccounts", "token", "create") {
+				continue
+			}
+			names, restricted := namedResources(scoped.Rule)
+			if restricted && !consume(len(names)) {
+				return false
+			}
+			accounts := serviceAccounts
+			if scoped.Namespace != "" {
+				accounts = len(idx.serviceAccountsByNS[scoped.Namespace])
+			}
+			if !consume(accounts) {
 				return false
 			}
 		}
@@ -439,9 +486,19 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 				if !consumeProduct(len(idx.roles), namespaces+1) {
 					return false
 				}
+				for _, role := range idx.roles {
+					if !consumeRewriteBindingChecks(RoleTarget{Kind: "Role", Namespace: role.Namespace, Name: role.Name}) {
+						return false
+					}
+				}
 			} else {
 				if !consumeProduct(len(idx.clusterRoles), namespaces+1) {
 					return false
+				}
+				for _, role := range idx.clusterRoles {
+					if !consumeRewriteBindingChecks(RoleTarget{Kind: "ClusterRole", Name: role.Name}) {
+						return false
+					}
 				}
 			}
 			for _, scoped := range rules {
@@ -989,6 +1046,25 @@ func serviceAccountCapabilities(rule rbacv1.PolicyRule) []workloadCapability {
 	return caps
 }
 
+// canAssignServiceAccount is the shared cheap gate for both bounded planning
+// and edge expansion. The create/patch check deliberately includes potential
+// server-side-apply pairs whose individual rules do not produce a capability
+// until they are considered together in applyCreateCapabilities.
+func canAssignServiceAccount(rules []ScopedRule) bool {
+	for _, scoped := range rules {
+		if len(serviceAccountCapabilities(scoped.Rule)) > 0 {
+			return true
+		}
+		for _, workload := range serviceAccountWorkloads {
+			if ruleGrants(scoped.Rule, workload.apiGroup, workload.resource, "create") ||
+				ruleGrants(scoped.Rule, workload.apiGroup, workload.resource, "patch") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // assignServiceAccountEdges implements the assign-serviceaccount primitive:
 // a subject who can write a workload -- a Pod, or a controller such as a
 // Deployment or CronJob whose pod template the controller turns into pods --
@@ -1003,6 +1079,9 @@ func serviceAccountCapabilities(rule rbacv1.PolicyRule) []workloadCapability {
 // capability is qualified "(named objects only)" only when every rule that
 // grants it is restricted by resourceNames.
 func (idx *Index) assignServiceAccountEdges(rules []ScopedRule) []EscalationEdge {
+	if !canAssignServiceAccount(rules) {
+		return nil
+	}
 	// namespace -> capability -> whether every granting rule names objects.
 	namedOnlyByNS := map[string]map[string]bool{}
 	namespacesByScope := make(map[string][]string)
@@ -1175,8 +1254,9 @@ func (idx *Index) mintServiceAccountTokenEdges(rules []ScopedRule) []EscalationE
 			continue
 		}
 		names, restricted := namedResources(sr.Rule)
+		wanted := serviceAccountNameSet(names, restricted)
 		for _, ns := range idx.targetNamespaces(sr.Namespace) {
-			for _, saName := range idx.matchingServiceAccountNames(ns, names, restricted) {
+			for _, saName := range idx.matchingServiceAccountNames(ns, wanted, restricted) {
 				edges = append(edges, EscalationEdge{
 					Primitive: PrimitiveMintServiceAccountToken,
 					Detail:    fmt.Sprintf("can mint a live token for ServiceAccount %s/%s via the TokenRequest API", ns, saName),
@@ -1188,10 +1268,9 @@ func (idx *Index) mintServiceAccountTokenEdges(rules []ScopedRule) []EscalationE
 	return edges
 }
 
-func (idx *Index) matchingServiceAccountNames(namespace string, names []string, restricted bool) []string {
-	available := idx.serviceAccountsByNS[namespace]
+func serviceAccountNameSet(names []string, restricted bool) map[string]struct{} {
 	if !restricted {
-		return available
+		return nil
 	}
 	wanted := make(map[string]struct{}, len(names))
 	for _, name := range names {
@@ -1199,10 +1278,17 @@ func (idx *Index) matchingServiceAccountNames(namespace string, names []string, 
 			wanted[name] = struct{}{}
 		}
 	}
-	ordered := slices.Sorted(maps.Keys(wanted))
-	out := make([]string, 0, len(ordered))
-	for _, name := range ordered {
-		if _, found := slices.BinarySearch(available, name); found {
+	return wanted
+}
+
+func (idx *Index) matchingServiceAccountNames(namespace string, wanted map[string]struct{}, restricted bool) []string {
+	available := idx.serviceAccountsByNS[namespace]
+	if !restricted {
+		return available
+	}
+	out := make([]string, 0, min(len(available), len(wanted)))
+	for _, name := range available {
+		if _, found := wanted[name]; found {
 			out = append(out, name)
 		}
 	}

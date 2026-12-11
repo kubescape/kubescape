@@ -95,10 +95,21 @@ func TestDirectEscalationEdgesForPrimitiveBoundedRejectsBindRulePayload(t *testi
 	}
 
 	edges, truncated := idx.DirectEscalationEdgesForPrimitiveInNamespacesBounded(
-		sa("dev", "actor"), direct, PrimitiveBindVerb, namespaces, 256,
+		sa("dev", "actor"), direct, PrimitiveBindVerb, namespaces, 2048,
 	)
 	if !truncated || len(edges) != 0 {
 		t.Fatalf("bounded bind payload = (%d edges, truncated=%t), want rejection before ScopedRule expansion", len(edges), truncated)
+	}
+
+	narrow := NewIndex(nil, []rbacv1.ClusterRole{
+		clusterRole("narrow", rule([]string{""}, []string{"secrets"}, []string{"get"}, nil)),
+	}, nil, nil, nil)
+	direct[0] = ScopedRule{Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterroles"}, []string{"bind"}, []string{"narrow"})}
+	edges, truncated = narrow.DirectEscalationEdgesForPrimitiveInNamespacesBounded(
+		sa("dev", "actor"), direct, PrimitiveBindVerb, namespaces, 2048,
+	)
+	if truncated || len(edges) != len(namespaces)+1 {
+		t.Fatalf("narrow bind payload = (%d edges, truncated=%t), want %d complete edges", len(edges), truncated, len(namespaces)+1)
 	}
 }
 
@@ -164,6 +175,75 @@ func TestBoundedAssignmentSkipsInventoryWithoutAssignmentVerb(t *testing.T) {
 	edges, truncated := idx.DirectEscalationEdgesForPrimitiveBounded(sa("dev", "actor"), rules, PrimitiveAssignServiceAccount, 1)
 	if truncated || len(edges) != 0 {
 		t.Fatalf("assignment without write verb = (%#v, truncated=%t), want complete empty result", edges, truncated)
+	}
+}
+
+func TestAssignmentDispatchSkipsReadOnlyRuleExpansion(t *testing.T) {
+	rules := make([]ScopedRule, 128)
+	for i := range rules {
+		rules[i] = ScopedRule{
+			Namespace: fmt.Sprintf("tenant-%03d", i),
+			Rule:      rule([]string{""}, []string{"pods"}, []string{"get"}, nil),
+		}
+	}
+	idx := NewIndex(nil, nil, nil, nil, nil)
+	if canAssignServiceAccount(rules) {
+		t.Fatal("read-only rules unexpectedly passed the assignment capability gate")
+	}
+	edges := idx.DirectEscalationEdgesForPrimitive(sa("dev", "actor"), rules, PrimitiveAssignServiceAccount)
+	if len(edges) != 0 {
+		t.Fatalf("read-only assignment expansion returned edges: %+v", edges)
+	}
+}
+
+func TestBoundedTokenExpansionChargesNamesAndAccountVisits(t *testing.T) {
+	names := make([]string, 100)
+	for i := range names {
+		names[i] = fmt.Sprintf("target-%03d", i)
+	}
+	accounts := []corev1.ServiceAccount{
+		saObj("a", "target-099"),
+		saObj("b", "target-099"),
+		saObj("c", "target-099"),
+	}
+	idx := NewIndex(nil, nil, nil, nil, accounts)
+	rules := []ScopedRule{{Rule: rule([]string{""}, []string{"serviceaccounts/token"}, []string{"create"}, names)}}
+
+	edges, truncated := idx.DirectEscalationEdgesForPrimitiveBounded(
+		sa("dev", "actor"), rules, PrimitiveMintServiceAccountToken, len(names)+len(accounts),
+	)
+	if truncated || len(edges) != len(accounts) {
+		t.Fatalf("at-budget token expansion = (%d edges, truncated=%t), want %d complete edges", len(edges), truncated, len(accounts))
+	}
+	edges, truncated = idx.DirectEscalationEdgesForPrimitiveBounded(
+		sa("dev", "actor"), rules, PrimitiveMintServiceAccountToken, len(names)+len(accounts)-1,
+	)
+	if !truncated || len(edges) != 0 {
+		t.Fatalf("over-budget token expansion = (%d edges, truncated=%t), want early rejection", len(edges), truncated)
+	}
+}
+
+func TestBoundedRewriteChargesExistingBindingSearch(t *testing.T) {
+	target := clusterRole("target")
+	bindings := make([]rbacv1.ClusterRoleBinding, 128)
+	for i := range bindings {
+		bindings[i] = clusterRoleBinding(
+			fmt.Sprintf("target-%03d", i), "target", rbacv1.Subject{Kind: "User", Name: "someone-else"},
+		)
+	}
+	idx := NewIndex(nil, []rbacv1.ClusterRole{target}, nil, bindings, nil)
+	rules := []ScopedRule{{Rule: rule(
+		[]string{"rbac.authorization.k8s.io"},
+		[]string{"clusterroles"},
+		[]string{"escalate", "update"},
+		[]string{"target"},
+	)}}
+
+	edges, truncated := idx.DirectEscalationEdgesForPrimitiveBounded(
+		sa("dev", "actor"), rules, PrimitiveEscalateVerb, 64,
+	)
+	if !truncated || len(edges) != 0 {
+		t.Fatalf("wide rewrite binding search = (%d edges, truncated=%t), want early rejection", len(edges), truncated)
 	}
 }
 

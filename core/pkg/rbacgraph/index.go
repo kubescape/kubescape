@@ -222,9 +222,18 @@ type directGrantKey struct {
 func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants bool) ([]ScopedRule, bool) {
 	var out []ScopedRule
 	var seen map[directGrantKey]struct{}
+	var seenRoleBindings map[*rbacv1.RoleBinding]struct{}
+	var seenClusterRoleBindings map[*rbacv1.ClusterRoleBinding]struct{}
 	bindingEntriesVisited := 0
 	if deduplicateGrants {
 		seen = make(map[directGrantKey]struct{})
+	} else {
+		// One binding can be indexed under several keys when it names both the
+		// queried identity and one of its implicit groups. DirectRules is
+		// unbounded, so expand that binding once without collapsing separate
+		// bindings that happen to grant the same role.
+		seenRoleBindings = make(map[*rbacv1.RoleBinding]struct{})
+		seenClusterRoleBindings = make(map[*rbacv1.ClusterRoleBinding]struct{})
 	}
 	visitBindingEntry := func() bool {
 		if !deduplicateGrants || maxRules < 0 {
@@ -261,6 +270,12 @@ func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants b
 			if !visitBindingEntry() {
 				return nil, true
 			}
+			if !deduplicateGrants {
+				if _, duplicate := seenClusterRoleBindings[crb]; duplicate {
+					continue
+				}
+				seenClusterRoleBindings[crb] = struct{}{}
+			}
 			if cr, ok := idx.clusterRoles[crb.RoleRef.Name]; ok {
 				if !appendGrant(directGrantKey{kind: "ClusterRole", name: cr.Name}, cr.Rules) {
 					return nil, true
@@ -272,6 +287,12 @@ func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants b
 		for _, rb := range idx.roleBindingsBySubject[subjectKey] {
 			if !visitBindingEntry() {
 				return nil, true
+			}
+			if !deduplicateGrants {
+				if _, duplicate := seenRoleBindings[rb]; duplicate {
+					continue
+				}
+				seenRoleBindings[rb] = struct{}{}
 			}
 			switch rb.RoleRef.Kind {
 			case "Role":
@@ -293,7 +314,13 @@ func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants b
 }
 
 func directBindingSubjectKeys(subject Subject) []Subject {
-	keys := []Subject{subject}
+	directKey := subject
+	if directKey.Kind == KindUser || directKey.Kind == KindGroup {
+		// User and Group identities are cluster-scoped. The permission query may
+		// still carry a namespace, but binding indexes never do.
+		directKey.Namespace = ""
+	}
+	keys := []Subject{directKey}
 	switch subject.Kind {
 	case KindServiceAccount:
 		keys = append(keys,

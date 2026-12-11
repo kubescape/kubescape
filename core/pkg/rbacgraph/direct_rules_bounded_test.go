@@ -124,3 +124,42 @@ func TestDirectRulesBoundedRejectsDistinctEmptyGrantFanout(t *testing.T) {
 		t.Fatalf("at-budget empty grants = (%d rules, truncated=%t), want complete empty result", len(got), truncated)
 	}
 }
+
+func TestDirectRulesExpandsOneBindingOnceAcrossSubjectKeys(t *testing.T) {
+	reader := clusterRole("reader", rule([]string{""}, []string{"secrets"}, []string{"get"}, nil))
+	bothKeys := clusterRoleBinding(
+		"both-keys",
+		"reader",
+		saSubject("dev", "actor"),
+		rbacv1.Subject{Kind: "Group", Name: "system:serviceaccounts"},
+	)
+	separate := clusterRoleBinding("separate", "reader", saSubject("dev", "actor"))
+	idx := NewIndex(nil, []rbacv1.ClusterRole{reader}, nil, []rbacv1.ClusterRoleBinding{bothKeys, separate}, nil)
+
+	got := idx.DirectRules(sa("dev", "actor"))
+	if len(got) != 2 {
+		t.Fatalf("DirectRules returned %d rules, want one expansion per distinct binding", len(got))
+	}
+}
+
+func TestDirectRulesNormalizesUserAndGroupLookupNamespaces(t *testing.T) {
+	reader := clusterRole("reader", rule([]string{""}, []string{"secrets"}, []string{"get"}, nil))
+	tests := []struct {
+		name    string
+		subject Subject
+		binding rbacv1.Subject
+	}{
+		{name: "User", subject: Subject{Kind: KindUser, Namespace: "team", Name: "alice"}, binding: rbacv1.Subject{Kind: "User", Name: "alice"}},
+		{name: "Group", subject: Subject{Kind: KindGroup, Namespace: "team", Name: "developers"}, binding: rbacv1.Subject{Kind: "Group", Name: "developers"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := NewIndex(nil, []rbacv1.ClusterRole{reader}, nil, []rbacv1.ClusterRoleBinding{
+				clusterRoleBinding("reader", "reader", tc.binding),
+			}, nil)
+			if got := idx.DirectRules(tc.subject); len(got) != 1 {
+				t.Fatalf("DirectRules(%+v) returned %d rules, want the cluster-scoped binding", tc.subject, len(got))
+			}
+		})
+	}
+}
