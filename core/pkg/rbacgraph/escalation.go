@@ -1371,20 +1371,11 @@ func (idx *Index) knownNamespaces() []string {
 	return idx.knownNamespaceNames
 }
 
-// bindingNamespaces returns every namespace a subject or rule-set can place a
-// RoleBinding into: collected index namespaces plus subject's own namespace
-// and any explicit rule scope, in sorted order.
-func (idx *Index) bindingNamespaces(subject Subject, rules []ScopedRule, additionalNamespaces []string) []string {
-	return idx.bindingNamespacesInScope(subject, rules, additionalNamespaces, bindingNamespaceRestriction{})
-}
-
+// bindingNamespacesInScope returns every allowed namespace a subject or
+// rule-set can place a RoleBinding into, in sorted order.
 func (idx *Index) bindingNamespacesInScope(subject Subject, rules []ScopedRule, additionalNamespaces []string, scope bindingNamespaceRestriction) []string {
 	namespaces, _ := idx.bindingNamespacesInScopeBounded(subject, rules, additionalNamespaces, scope, -1)
 	return namespaces
-}
-
-func (idx *Index) bindingNamespacesBounded(subject Subject, rules []ScopedRule, additionalNamespaces []string, maxNamespaces int) ([]string, bool) {
-	return idx.bindingNamespacesInScopeBounded(subject, rules, additionalNamespaces, bindingNamespaceRestriction{}, maxNamespaces)
 }
 
 func (idx *Index) bindingNamespacesInScopeBounded(subject Subject, rules []ScopedRule, additionalNamespaces []string, scope bindingNamespaceRestriction, maxNamespaces int) ([]string, bool) {
