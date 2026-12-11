@@ -1145,7 +1145,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 					if hasConcretePlannedFix(rfi.YamlExpressions, fix.FixPath.Path) {
 						continue
 					}
-					dropIndicesCoveredByDropAll(rfi.YamlExpressions, fix.FixPath)
+					fix = mergeDropElementWrites(rfi.YamlExpressions, fix, rfi.DocumentIndex)
 					rfi.YamlExpressions[fix.YamlExpression] = fix.FixPath
 				}
 			}
@@ -2215,25 +2215,57 @@ func hasConcretePlannedFix(exprs map[string]armotypes.FixPath, path string) bool
 	return false
 }
 
-// dropIndicesCoveredByDropAll removes element writes that could overwrite ALL
-// after the profile's whole-list fix is applied.
-func dropIndicesCoveredByDropAll(exprs map[string]armotypes.FixPath, profileFix armotypes.FixPath) {
-	if !strings.HasSuffix(profileFix.Path, ".capabilities.drop") {
-		return
+// mergeDropElementWrites folds the element writes that controls planned under
+// a capabilities.drop list into the profile's fix for that whole list, and
+// returns the profile's fix. Expressions are applied in sorted order, so an
+// element write such as "drop[0] |= NET_RAW" (C-0211's drop-capability-netraw
+// writes drop[count(drop)]) runs after "drop |= [...]" and overwrites the
+// entry at that index of the profile's longer list. When the list drops ALL,
+// the element writes add nothing and are removed; otherwise each concrete
+// capability they write is added to the list, which then replaces them.
+func mergeDropElementWrites(exprs map[string]armotypes.FixPath, profileFix FixSuggestion, documentIndex int) FixSuggestion {
+	if !strings.HasSuffix(profileFix.FixPath.Path, ".capabilities.drop") {
+		return profileFix
 	}
 	var drops []string
-	if err := json.Unmarshal([]byte(profileFix.Value), &drops); err != nil || !slices.Contains(drops, "ALL") {
-		return
+	if err := json.Unmarshal([]byte(profileFix.FixPath.Value), &drops); err != nil {
+		return profileFix
 	}
+	dropAll := slices.Contains(drops, "ALL")
+	added := false
 	for expr, fix := range exprs {
-		index, ok := strings.CutPrefix(fix.Path, profileFix.Path+"[")
+		index, ok := strings.CutPrefix(fix.Path, profileFix.FixPath.Path+"[")
 		if !ok || !strings.HasSuffix(index, "]") {
 			continue
 		}
-		if _, err := strconv.ParseUint(strings.TrimSuffix(index, "]"), 10, 64); err == nil {
-			delete(exprs, expr)
+		if _, err := strconv.ParseUint(strings.TrimSuffix(index, "]"), 10, 64); err != nil {
+			continue
 		}
+		if dropAll {
+			delete(exprs, expr)
+			continue
+		}
+		if strings.HasPrefix(fix.Value, UserValuePrefix) || !isValidCapability(fix.Value) {
+			continue
+		}
+		if !slices.Contains(drops, fix.Value) {
+			drops = append(drops, fix.Value)
+			added = true
+		}
+		delete(exprs, expr)
 	}
+	if !added {
+		return profileFix
+	}
+	sort.Strings(drops)
+	value, err := json.Marshal(drops)
+	if err != nil {
+		return profileFix
+	}
+	merged := profileFix
+	merged.FixPath.Value = string(value)
+	merged.YamlExpression = FixPathToValidYamlExpression(merged.FixPath.Path, merged.FixPath.Value, documentIndex)
+	return merged
 }
 
 // dropShadowedPlaceholders removes user-value placeholder fixes (YOUR_...)
