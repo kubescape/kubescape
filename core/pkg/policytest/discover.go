@@ -78,12 +78,26 @@ func loadRule(dir string) (RuleUnderTest, bool, error) {
 		info, err := os.Stat(policyPath)
 		if os.IsNotExist(err) {
 			regoPath := filepath.Join(dir, ruledir.RegoFileName)
-			if _, regoErr := os.Stat(regoPath); regoErr == nil {
-				metaPath := filepath.Join(dir, ruledir.MetadataFileName)
-				if _, metaErr := os.Stat(metaPath); os.IsNotExist(metaErr) {
-					return RuleUnderTest{}, false, fmt.Errorf("rule %q: missing %s", dir, ruledir.MetadataFileName)
+			metaPath := filepath.Join(dir, ruledir.MetadataFileName)
+			regoInfo, regoErr := os.Stat(regoPath)
+			metaInfo, metaErr := os.Stat(metaPath)
+			switch {
+			case regoErr == nil && os.IsNotExist(metaErr):
+				return RuleUnderTest{}, false, fmt.Errorf("rule %q: missing %s", dir, ruledir.MetadataFileName)
+			case metaErr == nil && os.IsNotExist(regoErr):
+				return RuleUnderTest{}, false, fmt.Errorf("rule %q: missing %s", dir, ruledir.RegoFileName)
+			case regoErr == nil && metaErr == nil:
+				if !regoInfo.Mode().IsRegular() || !metaInfo.Mode().IsRegular() {
+					return RuleUnderTest{}, false, fmt.Errorf("rule %q: %s or %s is not a regular file", dir, ruledir.RegoFileName, ruledir.MetadataFileName)
 				}
-				return RuleUnderTest{}, false, fmt.Errorf("rule %q: %s or %s is not a regular file", dir, ruledir.RegoFileName, ruledir.MetadataFileName)
+				for _, p := range []string{regoPath, metaPath} {
+					f, openErr := os.Open(p)
+					if openErr != nil {
+						return RuleUnderTest{}, false, fmt.Errorf("rule %q: %w", dir, openErr)
+					}
+					_ = f.Close()
+				}
+				return RuleUnderTest{}, false, fmt.Errorf("rule %q: unreadable %s or %s", dir, ruledir.RegoFileName, ruledir.MetadataFileName)
 			}
 			return RuleUnderTest{}, false, nil
 		}

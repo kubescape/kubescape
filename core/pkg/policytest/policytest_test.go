@@ -335,4 +335,14 @@ func TestDiscover_MissingRuleMetadataReturnsError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "incomplete")
 	assert.Contains(t, err.Error(), "rule.metadata.json")
+
+	metaOnlyDir := filepath.Join(root, "meta-only")
+	_, err = Scaffold(context.Background(), metaOnlyDir, ScaffoldOptions{})
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(metaOnlyDir, "raw.rego")))
+
+	_, err = DiscoverPath(metaOnlyDir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "meta-only")
+	assert.Contains(t, err.Error(), "raw.rego")
 }
