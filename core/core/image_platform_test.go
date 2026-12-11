@@ -645,6 +645,30 @@ func TestCollectImageScanTargetsKeepsDefaultPlatformWithoutObservedNodePlatforms
 	}
 }
 
+func TestCollectImageScanTargetsRejectsDeclaredOSWithoutObservedNodePlatforms(t *testing.T) {
+	// The default platform may not be the OS the Pod declares, so a scheduled
+	// Pod with spec.os.name and no architecture constraint stays an error when
+	// no Node platform is known, as before.
+	for _, osName := range []string{"windows", "linux"} {
+		t.Run(osName, func(t *testing.T) {
+			pod := platformTestPod("app", "example/app:latest", map[string]any{
+				"nodeName": "worker-1",
+				"os":       map[string]any{"name": osName},
+			})
+			scanData := cautils.NewOPASessionObjMock()
+			scanData.AllResources[pod.GetID()] = pod
+
+			targets, _, errs := collectImageScanTargets(
+				cautils.ScanTypeFramework, scanData, context.Background(), cautils.ContextFile, nil, "",
+			)
+
+			require.Len(t, errs, 1)
+			assert.Contains(t, errs[0].Error(), "no observed image platform satisfies the scheduling constraints")
+			assert.Zero(t, targets.Cardinality())
+		})
+	}
+}
+
 func TestCollectImageScanTargetsUsesScheduledNodePlatform(t *testing.T) {
 	node := platformTestNode("arm-worker", map[string]string{
 		stableOSLabel: "linux", stableArchLabel: "arm64",
