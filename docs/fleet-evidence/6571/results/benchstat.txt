@@ -1,0 +1,61 @@
+goos: linux
+goarch: amd64
+pkg: github.com/kubescape/kubescape/v4/cmd/scan
+cpu: 12th Gen Intel(R) Core(TM) i7-1255U
+                                          │ bench-baseline.txt │           bench-head.txt            │
+                                          │       sec/op       │    sec/op     vs base               │
+FleetChildIPC/1ctx/1findings/encode-4             3.766m ± ∞ ¹   5.300m ± ∞ ¹  +40.72% (p=0.008 n=5)
+FleetChildIPC/1ctx/1findings/decode-4             59.97µ ± ∞ ¹   16.63µ ± ∞ ¹  -72.28% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/encode-4          5.305m ± ∞ ¹   6.846m ± ∞ ¹  +29.04% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/decode-4       2455.463µ ± ∞ ¹   9.167µ ± ∞ ¹  -99.63% (p=0.008 n=5)
+FleetChildIPC/64ctx/1findings/encode-4            154.0m ± ∞ ¹   158.4m ± ∞ ¹        ~ (p=1.000 n=5)
+FleetChildIPC/64ctx/1findings/decode-4           3586.7µ ± ∞ ¹   474.9µ ± ∞ ¹  -86.76% (p=0.008 n=5)
+FleetChildIPC/64ctx/1000findings/encode-4         282.7m ± ∞ ¹   157.7m ± ∞ ¹  -44.21% (p=0.008 n=5)
+FleetChildIPC/64ctx/1000findings/decode-4      133841.0µ ± ∞ ¹   499.0µ ± ∞ ¹  -99.63% (p=0.008 n=5)
+geomean                                           9.410m         1.547m        -83.56%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                          │ bench-baseline.txt │             bench-head.txt             │
+                                          │    disk-B/fleet    │ disk-B/fleet   vs base                 │
+FleetChildIPC/1ctx/1findings/encode-4            4.000Ki ± ∞ ¹   4.000Ki ± ∞ ¹        ~ (p=1.000 n=5) ²
+FleetChildIPC/1ctx/1000findings/encode-4       272.000Ki ± ∞ ¹   4.000Ki ± ∞ ¹  -98.53% (p=0.008 n=5)
+FleetChildIPC/64ctx/1findings/encode-4           256.0Ki ± ∞ ¹   256.0Ki ± ∞ ¹        ~ (p=1.000 n=5) ²
+FleetChildIPC/64ctx/1000findings/encode-4      17408.0Ki ± ∞ ¹   256.0Ki ± ∞ ¹  -98.53% (p=0.008 n=5)
+geomean                                          263.9Ki         32.00Ki        -87.87%
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+
+                                          │ bench-baseline.txt │            bench-head.txt            │
+                                          │    wire-B/fleet    │ wire-B/fleet   vs base               │
+FleetChildIPC/1ctx/1findings/encode-4            2114.00 ± ∞ ¹     72.00 ± ∞ ¹  -96.59% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/encode-4       276839.00 ± ∞ ¹     72.00 ± ∞ ¹  -99.97% (p=0.008 n=5)
+FleetChildIPC/64ctx/1findings/encode-4         132.125Ki ± ∞ ¹   4.500Ki ± ∞ ¹  -96.59% (p=0.008 n=5)
+FleetChildIPC/64ctx/1000findings/encode-4    17302.438Ki ± ∞ ¹   4.500Ki ± ∞ ¹  -99.97% (p=0.008 n=5)
+geomean                                          189.0Ki           576.0        -99.70%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                          │ bench-baseline.txt │            bench-head.txt            │
+                                          │        B/op        │     B/op       vs base               │
+FleetChildIPC/1ctx/1findings/encode-4            5.253Ki ± ∞ ¹   1.688Ki ± ∞ ¹  -67.88% (p=0.008 n=5)
+FleetChildIPC/1ctx/1findings/decode-4           10.258Ki ± ∞ ¹   1.399Ki ± ∞ ¹  -86.36% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/encode-4       456.991Ki ± ∞ ¹   1.703Ki ± ∞ ¹  -99.63% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/decode-4      1325.618Ki ± ∞ ¹   1.398Ki ± ∞ ¹  -99.89% (p=0.008 n=5)
+FleetChildIPC/64ctx/1findings/encode-4           353.1Ki ± ∞ ¹   104.4Ki ± ∞ ¹  -70.44% (p=0.008 n=5)
+FleetChildIPC/64ctx/1findings/decode-4          657.53Ki ± ∞ ¹   90.58Ki ± ∞ ¹  -86.22% (p=0.008 n=5)
+FleetChildIPC/64ctx/1000findings/encode-4      29190.3Ki ± ∞ ¹   104.7Ki ± ∞ ¹  -99.64% (p=0.008 n=5)
+FleetChildIPC/64ctx/1000findings/decode-4     84844.62Ki ± ∞ ¹   90.57Ki ± ∞ ¹  -99.89% (p=0.008 n=5)
+geomean                                          608.4Ki         12.24Ki        -97.99%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                          │ bench-baseline.txt │           bench-head.txt            │
+                                          │     allocs/op      │  allocs/op    vs base               │
+FleetChildIPC/1ctx/1findings/encode-4              18.00 ± ∞ ¹    18.00 ± ∞ ¹        ~ (p=0.444 n=5)
+FleetChildIPC/1ctx/1findings/decode-4              21.00 ± ∞ ¹    14.00 ± ∞ ¹  -33.33% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/encode-4           19.00 ± ∞ ¹    18.00 ± ∞ ¹   -5.26% (p=0.008 n=5)
+FleetChildIPC/1ctx/1000findings/decode-4         2058.00 ± ∞ ¹    14.00 ± ∞ ¹  -99.32% (p=0.008 n=5)
+FleetChildIPC/64ctx/1findings/encode-4            1.194k ± ∞ ¹   1.158k ± ∞ ¹   -3.02% (p=0.008 n=5)
+FleetChildIPC/64ctx/1findings/decode-4            1409.0 ± ∞ ¹    960.0 ± ∞ ¹  -31.87% (p=0.008 n=5)
+FleetChildIPC/64ctx/1000findings/encode-4         1.262k ± ∞ ¹   1.161k ± ∞ ¹   -8.00% (p=0.016 n=5)
+FleetChildIPC/64ctx/1000findings/decode-4       131787.0 ± ∞ ¹    960.0 ± ∞ ¹  -99.27% (p=0.008 n=5)
+geomean                                            503.6          129.4        -74.30%
+¹ need >= 6 samples for confidence interval at level 0.95
