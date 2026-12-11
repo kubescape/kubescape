@@ -192,9 +192,10 @@ func (idx *Index) DirectRules(subject Subject) []ScopedRule {
 }
 
 // DirectRulesBounded returns the direct rules granted to subject without
-// expanding the same role reference repeatedly. maxRules is checked before a
-// referenced role's rules are appended, so duplicate bindings cannot create a
-// large temporary slice before a caller's analysis budget is enforced.
+// expanding the same role reference repeatedly. maxRules independently bounds
+// both the number of returned rules and the number of distinct grants visited.
+// The latter keeps empty-role fanout from growing the deduplication map without
+// bound while preserving maxRules as the returned-rule limit.
 //
 // A ClusterRole granted through RoleBindings in different namespaces remains
 // distinct because the effective namespace is part of the grant identity.
@@ -219,10 +220,15 @@ func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants b
 			if _, duplicate := seen[key]; duplicate {
 				return true
 			}
-			seen[key] = struct{}{}
+			if maxRules >= 0 && len(seen) >= maxRules {
+				return false
+			}
 		}
 		if maxRules >= 0 && len(rules) > maxRules-len(out) {
 			return false
+		}
+		if deduplicateGrants {
+			seen[key] = struct{}{}
 		}
 		for _, rule := range rules {
 			out = append(out, ScopedRule{Rule: rule, Namespace: key.namespace})

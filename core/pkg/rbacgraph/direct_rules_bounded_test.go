@@ -41,3 +41,28 @@ func TestDirectRulesBoundedPreservesEffectiveBindingNamespace(t *testing.T) {
 		t.Fatalf("bounded direct rules = (%+v, truncated=%t), want both effective namespaces", got, truncated)
 	}
 }
+
+func TestDirectRulesBoundedRejectsDistinctEmptyGrantFanout(t *testing.T) {
+	roles := []rbacv1.ClusterRole{
+		clusterRole("empty-a"),
+		clusterRole("empty-b"),
+		clusterRole("empty-c"),
+	}
+	bindings := []rbacv1.ClusterRoleBinding{
+		clusterRoleBinding("empty-a", "empty-a", saSubject("dev", "actor")),
+		clusterRoleBinding("empty-b", "empty-b", saSubject("dev", "actor")),
+		clusterRoleBinding("empty-c", "empty-c", saSubject("dev", "actor")),
+	}
+	idx := NewIndex(nil, roles, nil, bindings, nil)
+
+	got, truncated := idx.DirectRulesBounded(sa("dev", "actor"), 2)
+	if !truncated || len(got) != 0 {
+		t.Fatalf("distinct empty grants = (%d rules, truncated=%t), want bounded rejection", len(got), truncated)
+	}
+
+	idx = NewIndex(nil, roles[:2], nil, bindings[:2], nil)
+	got, truncated = idx.DirectRulesBounded(sa("dev", "actor"), 2)
+	if truncated || len(got) != 0 {
+		t.Fatalf("at-budget empty grants = (%d rules, truncated=%t), want complete empty result", len(got), truncated)
+	}
+}
