@@ -222,26 +222,26 @@ func TestWorkloadTemplateServiceAccountAllowsLaterMatchWinsAfterPodSpecFailure(t
 	role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
 	binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
 	malformed := testResource(map[string]any{
-		"apiVersion": "apps/v1", "kind": "Deployment",
+		"apiVersion": "apps/v1", "kind": "DaemonSet",
 		"metadata": map[string]any{"namespace": "team", "name": "a-malformed"},
 		"spec":     map[string]any{"template": "invalid"},
 	})
-	allowed := workloadIdentityResource("Deployment", "team", "z-allowed", "reader")
+	allowed := workloadIdentityResource("DaemonSet", "team", "z-allowed", "reader")
 
 	t.Run("later definite match", func(t *testing.T) {
 		session := testSession(reader, role, binding, malformed, allowed)
-		markListed(session, append([]gvrRequirement{serviceAccountRequirement, deploymentRequirement}, rbacRequirements...)...)
+		markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "apps", resource: "daemonsets"}}, rbacRequirements...)...)
 		result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
-			"kind": "Deployment", "verb": "get", "resource": "secrets",
+			"kind": "DaemonSet", "verb": "get", "resource": "secrets",
 		})
 		assertFactResult(t, result, True, StatusEvaluated, "workload_service_account_rule_allows")
 	})
 
 	t.Run("malformed only remains unknown", func(t *testing.T) {
 		session := testSession(malformed)
-		markListed(session, append([]gvrRequirement{serviceAccountRequirement, deploymentRequirement}, rbacRequirements...)...)
+		markListed(session, append([]gvrRequirement{serviceAccountRequirement, {group: "apps", resource: "daemonsets"}}, rbacRequirements...)...)
 		result := newFullRuntime(session).Evaluate("workload.templateServiceAccountAllows", map[string]any{
-			"kind": "Deployment", "verb": "get", "resource": "secrets",
+			"kind": "DaemonSet", "verb": "get", "resource": "secrets",
 		})
 		assertFactResult(t, result, Unknown, StatusInputMissing, "workload_pod_spec_unavailable")
 	})
