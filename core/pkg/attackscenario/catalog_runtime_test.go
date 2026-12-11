@@ -263,6 +263,72 @@ func TestCatalogAnySubjectAllowsReportsWideRulesWithoutMatch(t *testing.T) {
 	}
 }
 
+func TestCatalogAnySubjectAllowsBoundsDuplicateSubjectEntryWork(t *testing.T) {
+	binding := func(count int) workloadinterface.IMetadata {
+		subjects := make([]any, count)
+		for i := range subjects {
+			subjects[i] = map[string]any{"kind": "User", "name": "duplicate"}
+		}
+		return testResource(map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+			"metadata": map[string]any{"name": "duplicates"},
+			"roleRef": map[string]any{
+				"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "empty",
+			},
+			"subjects": subjects,
+		})
+	}
+	for _, test := range []struct {
+		name   string
+		count  int
+		value  Value
+		reason string
+	}{
+		{name: "exact boundary", count: maxAttackScenarioCatalogNodes, value: False, reason: "rbac_subject_rule_not_found"},
+		{name: "one over boundary", count: maxAttackScenarioCatalogNodes + 1, value: Unknown, reason: "rbac_subject_inventory_too_wide"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := testSession(binding(test.count))
+			markListed(session, rbacRequirements...)
+			result := newFullRuntime(session).Evaluate("rbac.anySubjectAllows", map[string]any{"verb": "get", "resource": "secrets"})
+			if result.Value != test.value || result.Reason != test.reason {
+				t.Fatalf("duplicate entry result = %#v, want %s/%s", result, test.value, test.reason)
+			}
+		})
+	}
+}
+
+func TestCatalogAnySubjectAllowsWideDuplicatesDoNotHideLaterMatch(t *testing.T) {
+	subjects := make([]any, maxAttackScenarioCatalogNodes+1)
+	for i := range subjects {
+		subjects[i] = map[string]any{"kind": "User", "name": "duplicate"}
+	}
+	wide := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+		"metadata": map[string]any{"name": "a-wide"},
+		"roleRef": map[string]any{
+			"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "empty",
+		},
+		"subjects": subjects,
+	})
+	reader := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+	match := testResource(clusterRoleBindingObject("z-reader", "reader", "team", "reader"))
+	serviceAccount := testResource(serviceAccountObject("team", "reader"))
+
+	orders := [][]workloadinterface.IMetadata{
+		{wide, reader, match, serviceAccount},
+		{serviceAccount, match, reader, wide},
+	}
+	for i, resources := range orders {
+		session := testSession(resources...)
+		markListed(session, rbacRequirements...)
+		result := newFullRuntime(session).Evaluate("rbac.anySubjectAllows", map[string]any{"verb": "get", "resource": "secrets"})
+		if result.Value != True || result.Reason != "rbac_subject_rule_allows" {
+			t.Fatalf("order %d result = %#v, want later TRUE", i, result)
+		}
+	}
+}
+
 func TestCatalogGeneratedIdentityLaterMatchWinsWideOwner(t *testing.T) {
 	names := make([]any, maxAttackScenarioCatalogNodes+1)
 	for i := range names {

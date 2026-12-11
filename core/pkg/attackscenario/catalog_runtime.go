@@ -6,6 +6,7 @@ import (
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -56,32 +57,20 @@ func (r *KubescapeRuntime) evaluateAnySubjectAllows(args map[string]any) FactRes
 		return invalidFact("invalid_rbac_query")
 	}
 	subjects := map[string]rbacgraph.Subject{}
-	add := func(kind, namespace, name string) bool {
+	add := func(kind, namespace, name string) {
 		subject, ok := parseSubject(map[string]any{"kind": kind, "namespace": namespace, "name": name})
 		if !ok {
-			return true
+			return
 		}
 		subjects[subject.String()] = subject
-		return len(subjects) <= maxAttackScenarioCatalogNodes
 	}
-	for _, binding := range r.inputs.RoleBindings {
-		for _, subject := range binding.Subjects {
-			namespace := subject.Namespace
-			if subject.Kind == "ServiceAccount" && namespace == "" {
-				namespace = binding.Namespace
-			}
-			if !add(subject.Kind, namespace, subject.Name) {
-				return unknownFact("rbac_subject_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
-			}
+	subjectInventoryIncomplete := !r.visitCatalogRBACSubjectEntries(func(bindingNamespace string, subject rbacv1.Subject) {
+		namespace := subject.Namespace
+		if subject.Kind == "ServiceAccount" && namespace == "" {
+			namespace = bindingNamespace
 		}
-	}
-	for _, binding := range r.inputs.ClusterRoleBindings {
-		for _, subject := range binding.Subjects {
-			if !add(subject.Kind, subject.Namespace, subject.Name) {
-				return unknownFact("rbac_subject_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
-			}
-		}
-	}
+		add(subject.Kind, namespace, subject.Name)
+	})
 	keys := make([]string, 0, len(subjects))
 	for key := range subjects {
 		keys = append(keys, key)
@@ -123,6 +112,9 @@ func (r *KubescapeRuntime) evaluateAnySubjectAllows(args map[string]any) FactRes
 			}
 		}
 	}
+	if subjectInventoryIncomplete {
+		return unknownFact("rbac_subject_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+	}
 	if nameLimited {
 		return unknownFact("rbac_resource_name_required", map[string]any{})
 	}
@@ -130,6 +122,63 @@ func (r *KubescapeRuntime) evaluateAnySubjectAllows(args map[string]any) FactRes
 		return unknownFact("rbac_rule_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
 	}
 	return falseFact("rbac_subject_rule_not_found")
+}
+
+type catalogRBACSubjectBinding struct {
+	key       string
+	namespace string
+	subjects  []rbacv1.Subject
+}
+
+// visitCatalogRBACSubjectEntries bounds actual binding-entry traversal and
+// deduplication work, not only the number of unique subjects retained. A
+// deterministic fair share keeps one early wide binding from hiding later
+// bindings that can conclusively satisfy an existential query.
+func (r *KubescapeRuntime) visitCatalogRBACSubjectEntries(visit func(string, rbacv1.Subject)) bool {
+	if len(r.inputs.RoleBindings) > maxAttackScenarioCatalogNodes ||
+		len(r.inputs.ClusterRoleBindings) > maxAttackScenarioCatalogNodes-len(r.inputs.RoleBindings) {
+		return false
+	}
+	bindingCount := len(r.inputs.RoleBindings) + len(r.inputs.ClusterRoleBindings)
+	bindings := make([]catalogRBACSubjectBinding, 0, bindingCount)
+	for i := range r.inputs.RoleBindings {
+		binding := &r.inputs.RoleBindings[i]
+		bindings = append(bindings, catalogRBACSubjectBinding{
+			key: "RoleBinding/" + binding.Namespace + "/" + binding.Name, namespace: binding.Namespace, subjects: binding.Subjects,
+		})
+	}
+	for i := range r.inputs.ClusterRoleBindings {
+		binding := &r.inputs.ClusterRoleBindings[i]
+		bindings = append(bindings, catalogRBACSubjectBinding{
+			key: "ClusterRoleBinding//" + binding.Name, subjects: binding.Subjects,
+		})
+	}
+	sort.Slice(bindings, func(i, j int) bool { return bindings[i].key < bindings[j].key })
+
+	total := 0
+	complete := true
+	for _, binding := range bindings {
+		if len(binding.subjects) > maxAttackScenarioCatalogNodes-total {
+			complete = false
+			break
+		}
+		total += len(binding.subjects)
+	}
+	remaining := maxAttackScenarioCatalogNodes
+	for i, binding := range bindings {
+		count := len(binding.subjects)
+		if !complete {
+			quota := fairCatalogQuota(remaining, len(bindings)-i)
+			if count > quota {
+				count = quota
+			}
+		}
+		for _, subject := range binding.subjects[:count] {
+			visit(binding.namespace, subject)
+		}
+		remaining -= count
+	}
+	return complete
 }
 
 func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]any) FactResult {
