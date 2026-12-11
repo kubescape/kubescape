@@ -536,6 +536,24 @@ func TestCollectImageScanTargetsBlankOverrideUsesInference(t *testing.T) {
 	assert.Equal(t, []string{"linux/arm64"}, scanData.ImageScanPlatforms[pod.GetID()])
 }
 
+func TestCollectImageScanTargetsDoesNotRecordDefaultPlatformAsWorkloadEvidence(t *testing.T) {
+	pod := platformTestPod("app", "example/app:latest", nil)
+	scanData := cautils.NewOPASessionObjMock()
+	scanData.AllResources[pod.GetID()] = pod
+
+	targets, _, errs := collectImageScanTargets(
+		cautils.ScanTypeFramework, scanData, context.Background(), cautils.ContextFile, nil, "",
+	)
+
+	require.Empty(t, errs)
+	assert.Equal(t, targetSet(ImageScanTarget{
+		Image: "example/app:latest", Platform: "",
+	}), collectedTargetSet(targets), "the scanner may still use its default-platform target")
+	platforms, recorded := scanData.ImageScanPlatforms[pod.GetID()]
+	assert.True(t, recorded, "the collector must distinguish unknown workload platform evidence from an unvisited workload")
+	assert.Empty(t, platforms, "the scanner's empty-platform fallback is not workload evidence")
+}
+
 func TestCollectImageScanTargetsRejectsInvalidOverrideOnce(t *testing.T) {
 	first := platformTestPod("first", "example/first:latest", nil)
 	second := platformTestPod("second", "example/second:latest", nil)

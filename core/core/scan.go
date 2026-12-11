@@ -1485,31 +1485,25 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 			scanData.ImageScanPlatforms[wl.GetID()] = append([]string(nil), platforms...)
 		}
 
+		selection := selectWorkloadPlatforms(wl, nodePlatforms)
+		// Keep workload evidence separate from the scanner's default-platform
+		// fallback. An empty inferred selection is meaningful: it must not turn
+		// the unscoped scan job below into evidence for this workload.
+		recordPlatforms(selection.platforms)
+
 		platforms := []string{normalizedPlatformOverride}
 		skipUnavailable := false
-		if normalizedPlatformOverride != "" {
-			// The override selects what the scanner inspects; it must not replace
-			// the platform the workload is known to run. Recording the independently
-			// inferred platforms makes a conflicting or incomplete override produce
-			// UNKNOWN instead of attributing another image variant's findings.
-			selection := selectWorkloadPlatforms(wl, nodePlatforms)
-			recordPlatforms(selection.platforms)
-		} else {
-			selection := selectWorkloadPlatforms(wl, nodePlatforms)
+		if normalizedPlatformOverride == "" {
 			platforms = selection.platforms
 			skipUnavailable = selection.skipUnavailable
 			if len(platforms) == 0 {
 				if selection.constrained {
-					recordPlatforms(nil)
 					containerErrors = append(containerErrors, fmt.Errorf(
 						"no observed image platform satisfies the scheduling constraints for %s", wl.GetID()))
 					return
 				}
 				platforms = []string{""}
 			}
-		}
-		if normalizedPlatformOverride == "" {
-			recordPlatforms(platforms)
 		}
 		for _, image := range images {
 			if skipUnavailable {
