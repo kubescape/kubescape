@@ -273,3 +273,148 @@ func TestPSSUnreadableStdinDoesNotTouchPreviousReport(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "previous report", string(data))
 }
+
+func rawJoinPath(parts ...string) string {
+	return strings.Join(parts, string(filepath.Separator))
+}
+
+func TestPSSOutputRejectsAliasThroughMissingParent(t *testing.T) {
+	t.Run("file input", func(t *testing.T) {
+		dir := t.TempDir()
+		input := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
+		missing := filepath.Join(dir, "missing")
+		output := rawJoinPath(missing, "..", "pod.yaml")
+
+		err := runPSS(context.Background(), &pssFlags{
+			level: "Privileged", format: "json", output: output,
+		}, []string{input})
+		require.ErrorContains(t, err, "would overwrite input manifest")
+
+		data, err := os.ReadFile(input)
+		require.NoError(t, err)
+		require.Equal(t, outputSafetyManifest, string(data))
+		_, err = os.Stat(missing)
+		require.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("multiple missing parents", func(t *testing.T) {
+		dir := t.TempDir()
+		input := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
+		missing := filepath.Join(dir, "a")
+		output := rawJoinPath(missing, "b", "..", "..", "pod.yaml")
+
+		err := runPSS(context.Background(), &pssFlags{
+			level: "Privileged", format: "json", output: output,
+		}, []string{input})
+		require.ErrorContains(t, err, "would overwrite input manifest")
+
+		data, err := os.ReadFile(input)
+		require.NoError(t, err)
+		require.Equal(t, outputSafetyManifest, string(data))
+		_, err = os.Stat(missing)
+		require.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("directory input", func(t *testing.T) {
+		dir := t.TempDir()
+		input := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
+		missing := filepath.Join(dir, "missing")
+		output := rawJoinPath(missing, "..", "pod.yaml")
+
+		err := runPSS(context.Background(), &pssFlags{
+			level: "Privileged", format: "json", output: output,
+		}, []string{dir})
+		require.ErrorContains(t, err, "would overwrite input manifest")
+
+		data, err := os.ReadFile(input)
+		require.NoError(t, err)
+		require.Equal(t, outputSafetyManifest, string(data))
+		_, err = os.Stat(missing)
+		require.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("file-backed stdin", func(t *testing.T) {
+		dir := t.TempDir()
+		input := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
+		file, err := os.Open(input)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, file.Close()) }()
+
+		missing := filepath.Join(dir, "missing")
+		output := rawJoinPath(missing, "..", "pod.yaml")
+		err = runPSS(context.Background(), &pssFlags{
+			level: "Baseline", format: "json", output: output, stdin: file,
+		}, []string{"-"})
+		require.ErrorContains(t, err, "would overwrite input manifest")
+
+		data, err := os.ReadFile(input)
+		require.NoError(t, err)
+		require.Equal(t, outputSafetyManifest, string(data))
+		_, err = os.Stat(missing)
+		require.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("symlink destination through missing parent", func(t *testing.T) {
+		dir := t.TempDir()
+		input := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
+		alias := filepath.Join(dir, "alias.yaml")
+		require.NoError(t, os.Symlink(input, alias))
+
+		missing := filepath.Join(dir, "missing")
+		output := rawJoinPath(missing, "..", "alias.yaml")
+		err := runPSS(context.Background(), &pssFlags{
+			level: "Privileged", format: "json", output: output,
+		}, []string{input})
+		require.ErrorContains(t, err, "would overwrite input manifest")
+
+		data, err := os.ReadFile(input)
+		require.NoError(t, err)
+		require.Equal(t, outputSafetyManifest, string(data))
+		_, err = os.Stat(missing)
+		require.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("symlinked parent resolves on filesystem", func(t *testing.T) {
+		dir := t.TempDir()
+		input := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
+		sub := filepath.Join(dir, "sub")
+		nested := filepath.Join(sub, "nested")
+		require.NoError(t, os.MkdirAll(nested, 0o750))
+		link := filepath.Join(dir, "link")
+		require.NoError(t, os.Symlink(nested, link))
+
+		output := rawJoinPath(link, "..", "pod.yaml")
+		err := runPSS(context.Background(), &pssFlags{
+			level: "Privileged", format: "json", output: output,
+		}, []string{input})
+		require.NoError(t, err)
+
+		data, err := os.ReadFile(input)
+		require.NoError(t, err)
+		require.Equal(t, outputSafetyManifest, string(data))
+		require.Equal(t, 1, readJSONReport(t, filepath.Join(sub, "pod.yaml")).Summary.TotalWorkloads)
+	})
+
+	t.Run("separate output through missing parent still writes", func(t *testing.T) {
+		dir := t.TempDir()
+		input := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
+		output := rawJoinPath(dir, "missing", "..", "report.json")
+
+		err := runPSS(context.Background(), &pssFlags{
+			level: "Privileged", format: "json", output: output,
+		}, []string{input})
+		require.NoError(t, err)
+
+		data, err := os.ReadFile(input)
+		require.NoError(t, err)
+		require.Equal(t, outputSafetyManifest, string(data))
+		require.Equal(t, 1, readJSONReport(t, filepath.Join(dir, "report.json")).Summary.TotalWorkloads)
+	})
+}
