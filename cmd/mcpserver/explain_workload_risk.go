@@ -1,0 +1,495 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
+	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
+	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
+	"github.com/kubescape/kubescape/v4/core/pkg/vulnexposure"
+	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
+	"github.com/mark3labs/mcp-go/mcp"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+)
+
+const (
+	explainDefaultLimit = 20
+	explainMaxLimit     = 200
+	// explainMaxProfiles bounds how many container profiles are read for the
+	// hardening suggestions; a workload has one per container.
+	explainMaxProfiles = 20
+
+	rankScopeNamespace = "namespace"
+	rankScopeCluster   = "cluster"
+)
+
+func createExplainWorkloadRiskTool(ksServer *KubescapeMcpserver) {
+	tool := mcp.NewTool("explain_workload_risk",
+		mcp.WithDescription("Explain why one workload is ranked where it is by what_to_fix_first, and how to make it safer. "+
+			"Returns its rank and score with the points for each signal (severity, loaded, exposure, blast radius, fixable), "+
+			"the objects behind its exposure and blast radius, the vulnerability reports read, every finding (a page at a time, most urgent first), "+
+			"and hardening suggestions from its runtime container profiles (the same as get_configuration_drift, for every container). "+
+			"Read-only; it never starts a scan and never applies a suggestion."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithString("namespace", mcp.Required(), mcp.Description("Namespace of the workload")),
+		mcp.WithString("kind", mcp.Required(), mcp.Description("Kind of the workload, as what_to_fix_first names it, for example Deployment (case-insensitive)")),
+		mcp.WithString("name", mcp.Required(), mcp.Description("Name of the workload")),
+		mcp.WithString("min_severity", mcp.Description("Lowest vulnerability severity to consider: Critical, High, Medium, Low, Negligible (default High, as in what_to_fix_first)")),
+		mcp.WithString("rank_among", mcp.Description("Rank the workload among the workloads of its namespace or of the whole cluster: namespace or cluster (default cluster, as what_to_fix_first without a namespace)")),
+		mcp.WithString("exposure", mcp.Description("Rank only workloads with these exposure values, comma-separated: external, open, unknown, isolated, as in what_to_fix_first (optional)")),
+		mcp.WithBoolean("loaded_only", mcp.Description("Count only findings whose package is loaded at runtime, or not known to be unused, as in what_to_fix_first (optional)")),
+		mcp.WithBoolean("fixable_only", mcp.Description("Count only findings with a fixed version, as in what_to_fix_first (optional)")),
+		mcp.WithNumber("limit", mcp.Description(fmt.Sprintf("How many findings to return, 1 to %d (default %d). Counts always cover every finding.", explainMaxLimit, explainDefaultLimit))),
+		mcp.WithNumber("offset", mcp.Description("How many findings to skip; pass the previous answer's next_offset (default 0)")),
+	)
+
+	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]any)
+		if !ok || args == nil {
+			args = map[string]any{}
+		}
+		var w vulnexposure.Workload
+		for _, a := range []struct {
+			name string
+			dst  *string
+		}{{"namespace", &w.Namespace}, {"kind", &w.Kind}, {"name", &w.Name}} {
+			v, toolErr := mcpRequiredStringArg(args, a.name)
+			if toolErr != nil {
+				return toolErr, nil
+			}
+			*a.dst = v
+		}
+		minSeverity := vulnexposure.SeverityHigh
+		rawSeverity, toolErr := mcpStringArg(args, "min_severity")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		if rawSeverity != "" {
+			minSeverity = vulnexposure.ParseSeverity(rawSeverity)
+			if minSeverity == vulnexposure.SeverityUnknown {
+				return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("min_severity must be one of Critical, High, Medium, Low, Negligible (got %q)", rawSeverity), map[string]any{"argument": "min_severity", "supported_values": []string{"Critical", "High", "Medium", "Low", "Negligible"}}), nil
+			}
+		}
+		rankAmong, toolErr := mcpStringArg(args, "rank_among")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		switch strings.ToLower(rankAmong) {
+		case "", rankScopeCluster:
+			rankAmong = rankScopeCluster
+		case rankScopeNamespace:
+			rankAmong = rankScopeNamespace
+		default:
+			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("rank_among must be namespace or cluster (got %q)", rankAmong), map[string]any{"argument": "rank_among", "supported_values": []string{rankScopeNamespace, rankScopeCluster}}), nil
+		}
+		exposureFilter, toolErr := exposureFilterArg(args)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		loadedOnly, toolErr := mcpBoolArg(args, "loaded_only")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		fixableOnly, toolErr := mcpBoolArg(args, "fixable_only")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		filters := rankingFilters{exposure: exposureFilter, loadedOnly: loadedOnly, fixableOnly: fixableOnly}
+		limit, toolErr := boundedIntArg(args, "limit", explainDefaultLimit, 1, explainMaxLimit)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		offset, present, toolErr := mcpIntArg(args, "offset")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		if present && offset < 0 {
+			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("offset must be 0 or more (got %d)", offset), map[string]any{"argument": "offset", "minimum": 0}), nil
+		}
+
+		params := url.Values{
+			"namespace":    {w.Namespace},
+			"kind":         {strings.ToLower(w.Kind)},
+			"name":         {w.Name},
+			"min_severity": {fmt.Sprint(minSeverity)},
+			"rank_among":   {rankAmong},
+			"exposure":     {strings.Join(exposureFilter, ",")},
+			"loaded_only":  {strconv.FormatBool(loadedOnly)},
+			"fixable_only": {strconv.FormatBool(fixableOnly)},
+			"limit":        {strconv.Itoa(limit)},
+			"offset":       {strconv.Itoa(offset)},
+		}
+		return ksServer.doAnalysis(ctx, "explain_workload_risk", params, func(ctx context.Context) *mcp.CallToolResult {
+			return ksServer.explainWorkloadRisk(ctx, w, minSeverity, rankAmong, filters, limit, offset)
+		}), nil
+	})
+}
+
+func (ksServer *KubescapeMcpserver) explainWorkloadRisk(ctx context.Context, want vulnexposure.Workload, minSeverity vulnexposure.Severity, rankAmong string, filters rankingFilters, limit, offset int) *mcp.CallToolResult {
+	scope := ""
+	if rankAmong == rankScopeNamespace {
+		scope = want.Namespace
+	}
+	// Every finding is kept, so the answer can page through them.
+	r, toolErr := ksServer.rankStoredVulnerabilities(ctx, scope, minSeverity, filters, int(^uint(0)>>1))
+	if toolErr != nil {
+		return toolErr
+	}
+
+	reports, w, found := workloadReports(r.manifests, r.summaries, want)
+	if !found {
+		return mcpToolError(ErrCodeResourceNotFound,
+			fmt.Sprintf("no stored vulnerability report or VulnerabilityManifestSummary names workload %s %s/%s; what_to_fix_first and list_vulnerability_manifests (level workload) list the workloads Kubescape has reports for", want.Kind, want.Namespace, want.Name),
+			map[string]any{"namespace": want.Namespace, "kind": want.Kind, "name": want.Name})
+	}
+
+	result := rankingPreamble(scope, minSeverity, filters)
+	resultScope := map[string]any{"rank_among": scopeName(scope), "min_severity": minSeverity.String()}
+	filters.addTo(resultScope)
+	result["scope"] = resultScope
+	result["workload"] = map[string]string{"namespace": w.Namespace, "kind": w.Kind, "name": w.Name}
+	result["evidence"] = map[string]any{"vulnerability_reports": reports}
+	warnings := append(append([]string(nil), r.notes...), r.warnings...)
+
+	var ranked *prioritize.RankedWorkload
+	for i := range r.ranked {
+		if r.ranked[i].Workload == w {
+			ranked = &r.ranked[i]
+			break
+		}
+	}
+	if ranked == nil {
+		// It has reports but is not ranked: say why, rather than guessing.
+		reason := fmt.Sprintf("none of its stored vulnerabilities is %s or more severe; lower min_severity to include them", minSeverity)
+		if missing := missingSummaryImages(reports); len(missing) > 0 {
+			reason = fmt.Sprintf("the image report its VulnerabilityManifestSummary names is not stored (%s), so it has no findings to rank", strings.Join(missing, ", "))
+		}
+		if why, ok := r.filteredOut[w]; ok {
+			reason = why + "; call again without that filter to see its rank"
+		}
+		if r.c != nil {
+			for _, u := range r.c.unresolvedWorkloads {
+				if u == w {
+					reason = "its pod template could not be resolved live, so its exposure and permissions are not known and it is not ranked"
+					if why := r.c.workloadGetErrors[w]; why != "" {
+						reason += ": " + why
+					}
+				}
+			}
+		}
+		result["rank"] = nil
+		result["not_ranked_because"] = reason
+		result["total"], result["returned"], result["truncated"] = 0, 0, false
+		result["items"] = []any{}
+		if len(warnings) > 0 {
+			result["warnings"] = warnings
+		}
+		return marshalToolResult(result)
+	}
+
+	result["rank"] = ranked.Rank
+	result["ranked_workloads"] = len(r.ranked)
+	result["score"] = ranked.Score
+	findings := ranked.TopFindings
+	best := findings[0]
+	result["score_breakdown"] = map[string]any{
+		"finding": breakdownFinding(best.Finding),
+		"points":  prioritize.ScorePoints(best.Finding, prioritize.Exposure(ranked.Exposure.Value), prioritize.BlastRadius(ranked.BlastRadius.Value), prioritize.DefaultWeights()),
+	}
+	result["exposure"] = ranked.Exposure
+	result["blast_radius"] = ranked.BlastRadius
+	byLoaded := map[string]int{}
+	for _, f := range findings {
+		byLoaded[string(f.Loaded)]++
+	}
+	result["findings"] = map[string]any{"counts": ranked.Counts, "by_loaded": byLoaded}
+
+	hardening, hardeningWarnings := ksServer.hardeningSuggestions(ctx, r.c, w)
+	result["hardening"] = hardening
+	warnings = append(warnings, hardeningWarnings...)
+
+	result["total"] = len(findings)
+	page := []prioritize.ScoredFinding{}
+	if offset < len(findings) {
+		page = findings[offset:min(offset+limit, len(findings))]
+	}
+	result["returned"] = len(page)
+	result["truncated"] = offset+len(page) < len(findings)
+	if offset+len(page) < len(findings) {
+		result["next_offset"] = offset + len(page)
+	}
+	result["items"] = page
+	if len(warnings) > 0 {
+		result["warnings"] = warnings
+	}
+	return marshalToolResult(result)
+}
+
+// explainReport is one vulnerability report the answer read.
+type explainReport struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	// Kind is filtered (only the packages loaded at runtime), not_filtered
+	// (a workload report that is not filtered) or image (the image's full
+	// report).
+	Kind       string `json:"kind"`
+	Container  string `json:"container,omitempty"`
+	Completion string `json:"completion,omitempty"`
+	// Via names the VulnerabilityManifestSummary that links the workload to
+	// an image report, when the workload has no report of its own.
+	Via string `json:"via,omitempty"`
+	// Missing is true when that summary names an image report that is not
+	// stored.
+	Missing bool `json:"missing,omitempty"`
+}
+
+// workloadReports returns the reports of the workload named by want, and
+// the workload as the reports name it. A container with a report of its own
+// lists it, and the image report a filtered report was paired with. A
+// container without one, which kubevuln links to its image's report only
+// through a VulnerabilityManifestSummary (relevancy off, or its runtime
+// profile not ready yet), lists that image report with the summary as via.
+func workloadReports(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, want vulnexposure.Workload) ([]explainReport, vulnexposure.Workload, bool) {
+	matches := func(mw vulnexposure.Workload) bool {
+		return mw.Namespace == want.Namespace && mw.Name == want.Name && strings.EqualFold(mw.Kind, want.Kind)
+	}
+	var w vulnexposure.Workload
+	found := false
+	images := map[string]bool{}
+	covered := map[string]bool{}
+	var out []explainReport
+	for i := range items {
+		m := &items[i]
+		mw, isWorkload := workloadFromManifest(m)
+		if !isWorkload || !matches(mw) {
+			continue
+		}
+		w, found = mw, true
+		container := m.Annotations[manifestContainerAnnotation]
+		covered[container] = true
+		kind := "not_filtered"
+		if m.Labels[manifestContextLabel] == manifestContextFiltered {
+			kind = "filtered"
+			if id := m.Annotations[manifestImageIDAnnotation]; id != "" {
+				images[id] = true
+			}
+		}
+		out = append(out, explainReport{Namespace: m.Namespace, Name: m.Name, Kind: kind, Container: container, Completion: m.Annotations[manifestCompletionAnnot]})
+	}
+	// A filtered report is paired with one full report of its image, picked
+	// as findingsFromManifests picks it: when two full reports name the same
+	// image (the same digest pulled under two tags, say), the later one.
+	fullByImage := map[string]*storagev1beta1.VulnerabilityManifest{}
+	for i := range items {
+		m := &items[i]
+		if _, isWorkload := workloadFromManifest(m); isWorkload {
+			continue
+		}
+		if id := m.Annotations[manifestImageIDAnnotation]; id != "" {
+			fullByImage[id] = m
+		}
+	}
+	for id := range images {
+		if m := fullByImage[id]; m != nil {
+			out = append(out, explainReport{Namespace: m.Namespace, Name: m.Name, Kind: "image"})
+		}
+	}
+	stored := make(map[string]bool, len(items))
+	for i := range items {
+		stored[items[i].Namespace+"/"+items[i].Name] = true
+	}
+	for i := range summaries {
+		s := &summaries[i]
+		sw, isWorkload := workloadFromWlidAnnotation(s.Annotations)
+		container := s.Annotations[manifestContainerAnnotation]
+		if !isWorkload || !matches(sw) || covered[container] {
+			continue
+		}
+		if !found {
+			w, found = sw, true
+		}
+		covered[container] = true
+		ref := s.Spec.Vulnerabilities.ImageVulnerabilitiesObj
+		out = append(out, explainReport{
+			Namespace: ref.Namespace, Name: ref.Name, Kind: "image", Container: container,
+			Via:     fmt.Sprintf("VulnerabilityManifestSummary %s/%s", s.Namespace, s.Name),
+			Missing: ref.Name == "" || !stored[ref.Namespace+"/"+ref.Name],
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Container < out[j].Container
+	})
+	return out, w, found
+}
+
+// missingSummaryImages names the image reports that a summary points to and
+// that are not stored.
+func missingSummaryImages(reports []explainReport) []string {
+	var out []string
+	for _, r := range reports {
+		if r.Missing {
+			out = append(out, fmt.Sprintf("%s/%s, named by %s", r.Namespace, r.Name, strings.TrimPrefix(r.Via, "VulnerabilityManifestSummary ")))
+		}
+	}
+	return out
+}
+
+// explainHardening is the hardening part of the answer: one entry per
+// container profile, with get_configuration_drift's suggestions.
+type explainHardening struct {
+	Profiles []explainProfileHardening `json:"profiles"`
+	// Note says why there are no suggestions, when there are none.
+	Note string `json:"note,omitempty"`
+}
+
+type explainProfileHardening struct {
+	Container   string              `json:"container,omitempty"`
+	Profile     string              `json:"profile"`
+	Status      string              `json:"status,omitempty"`
+	Completion  string              `json:"completion,omitempty"`
+	Suggestions []explainSuggestion `json:"suggestions"`
+	// Note explains an empty or partial list of suggestions.
+	Note string `json:"note,omitempty"`
+}
+
+type explainSuggestion struct {
+	Path  string `json:"path"`
+	Value string `json:"value"`
+}
+
+// hardeningSuggestions reads the workload's container profiles, which
+// node-agent labels with the workload's kind and name, and compares each
+// with the live workload, as get_configuration_drift does. Nothing is
+// applied. A profile that cannot be read is a warning, not a failure.
+func (ksServer *KubescapeMcpserver) hardeningSuggestions(ctx context.Context, c *exposureCorrelation, w vulnexposure.Workload) (explainHardening, []string) {
+	out := explainHardening{Profiles: []explainProfileHardening{}}
+	obj := c.workloadObjects[w]
+	if obj == nil {
+		out.Note = "the workload could not be read live, so it cannot be compared with its container profiles"
+		return out, nil
+	}
+	manifest, err := json.Marshal(obj)
+	if err != nil {
+		out.Note = fmt.Sprintf("the workload could not be encoded for the comparison: %v", err)
+		return out, nil
+	}
+	ksClient, err := ksServer.getKsClient()
+	if err != nil {
+		out.Note = fmt.Sprintf("Kubescape storage could not be reached, so container profiles were not read: %v", err)
+		return out, nil
+	}
+	selector := labels.SelectorFromSet(labels.Set{
+		helpersv1.RelatedKindMetadataKey: w.Kind,
+		helpersv1.RelatedNameMetadataKey: w.Name,
+	}).String()
+	list, err := ksClient.ContainerProfiles(w.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector, Limit: explainMaxProfiles})
+	switch {
+	case apierrors.IsForbidden(err):
+		out.Note = fmt.Sprintf("container profiles could not be listed in namespace %q (forbidden), so no hardening is suggested", w.Namespace)
+		return out, nil
+	case err != nil:
+		out.Note = "container profiles could not be listed, so no hardening is suggested"
+		return out, []string{fmt.Sprintf("listing container profiles for %s/%s (%s): %v", w.Namespace, w.Kind, w.Name, err)}
+	}
+	if len(list.Items) == 0 {
+		out.Note = "no container profile is stored for this workload; node-agent records one per container while the workload runs, when runtime profiling is enabled"
+		return out, nil
+	}
+	var warnings []string
+	if list.Continue != "" {
+		warnings = append(warnings, fmt.Sprintf("workload %s/%s (%s) has more than %d container profiles; only the first %d were read", w.Namespace, w.Kind, w.Name, explainMaxProfiles, explainMaxProfiles))
+	}
+	for _, item := range list.Items {
+		h := explainProfileHardening{Profile: item.Name, Container: item.Labels[helpersv1.ContainerNameMetadataKey], Suggestions: []explainSuggestion{}}
+		// A list returns metadata only: read the profile for its content.
+		profile, err := ksClient.ContainerProfiles(w.Namespace).Get(ctx, item.Name, metav1.GetOptions{})
+		if err != nil {
+			h.Note = "the profile could not be read"
+			warnings = append(warnings, fmt.Sprintf("reading container profile %s/%s: %v", w.Namespace, item.Name, err))
+			out.Profiles = append(out.Profiles, h)
+			continue
+		}
+		h.Status = profile.Annotations[helpersv1.StatusMetadataKey]
+		h.Completion = profile.Annotations[helpersv1.CompletionMetadataKey]
+		// The comparison needs to know which container the profile describes;
+		// when it cannot, it returns nothing, which must not read as "no drift".
+		if note := uncomparedProfileNote(obj, w.Kind, h.Container); note != "" {
+			h.Note = note
+			out.Profiles = append(out.Profiles, h)
+			continue
+		}
+		for _, fix := range fixhandler.DetectProfileDrift(manifest, profile, w.Kind, h.Container, 0) {
+			h.Suggestions = append(h.Suggestions, explainSuggestion{Path: fix.FixPath.Path, Value: fix.FixPath.Value})
+		}
+		if (h.Status != "" && h.Status != helpersv1.Completed) || (h.Completion != "" && h.Completion != helpersv1.Full) {
+			h.Note = "the profile is not complete, so suggestions that rely on something not being observed (a read-only root filesystem, dropping ALL capabilities) are withheld"
+		}
+		out.Profiles = append(out.Profiles, h)
+	}
+	sort.Slice(out.Profiles, func(i, j int) bool { return out.Profiles[i].Profile < out.Profiles[j].Profile })
+	return out, warnings
+}
+
+// uncomparedProfileNote says why a profile cannot be compared with the
+// workload, or returns "" when it can. The comparison
+// (fixhandler.DetectProfileDrift) finds the profile's container by the name
+// in its kubescape.io/workload-container-name label, or, without that label,
+// only when the workload has exactly one regular container.
+func uncomparedProfileNote(obj map[string]any, kind, container string) string {
+	podSpecPath := []string{"spec", "template", "spec"}
+	switch strings.ToLower(kind) {
+	case "pod":
+		podSpecPath = []string{"spec"}
+	case "cronjob":
+		podSpecPath = []string{"spec", "jobTemplate", "spec", "template", "spec"}
+	}
+	names := map[string][]string{}
+	for _, list := range []string{"containers", "initContainers"} {
+		items, _, _ := unstructured.NestedSlice(obj, append(append([]string(nil), podSpecPath...), list)...)
+		for _, item := range items {
+			if c, ok := item.(map[string]any); ok {
+				name, _ := c["name"].(string)
+				names[list] = append(names[list], name)
+			}
+		}
+	}
+	if container == "" {
+		if n := len(names["containers"]); n != 1 {
+			return fmt.Sprintf("the profile does not name its container (no %s label) and the workload has %d containers, so it was not compared", helpersv1.ContainerNameMetadataKey, n)
+		}
+		return ""
+	}
+	if !slices.Contains(names["containers"], container) && !slices.Contains(names["initContainers"], container) {
+		return fmt.Sprintf("the profile is for container %q, which the workload does not have now (it may have changed since the profile was recorded), so it was not compared", container)
+	}
+	return ""
+}
+
+// breakdownFinding names the finding the score comes from, with the fields
+// that tell it apart from other copies of the package.
+func breakdownFinding(f prioritize.Finding) map[string]string {
+	out := map[string]string{"id": f.ID, "package": f.Package}
+	for k, v := range map[string]string{"version": f.Version, "package_type": f.Type, "purl": f.PURL, "container": f.Container} {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}

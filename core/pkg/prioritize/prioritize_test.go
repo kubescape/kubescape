@@ -41,6 +41,19 @@ func TestWorkedExampleFromTheProposal(t *testing.T) {
 	assert.Equal(t, 2, ranked[1].Rank)
 }
 
+// TestScorePointsBreakDownTheScore: the points per signal add up to the
+// score, for the proposal's worked example and for unknown signals.
+func TestScorePointsBreakDownTheScore(t *testing.T) {
+	w := DefaultWeights()
+	grafana := Finding{ID: "CVE-2024-45337", Severity: "Critical", Fixable: true, Loaded: LoadedYes}
+	assert.Equal(t, Points{Severity: 40, Loaded: 30, Exposure: 25, BlastRadius: 25, Fixable: 10, Total: 130},
+		ScorePoints(grafana, ExposureExternal, BlastCluster, w))
+
+	unknown := ScorePoints(Finding{Severity: "High"}, "", "", w)
+	assert.Equal(t, Points{Severity: 30, Loaded: 15, Exposure: 10, BlastRadius: 8, Total: 63}, unknown)
+	assert.Equal(t, ScoreFinding(Finding{Severity: "High"}, "", "", w), unknown.Total)
+}
+
 // TestUnknownGetsMiddlePoints: missing data neither hides a finding nor
 // pushes it up, and an empty or unexpected value counts as unknown.
 func TestUnknownGetsMiddlePoints(t *testing.T) {
