@@ -968,14 +968,19 @@ func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) Fac
 	var grants []workloadinterface.IMetadata
 	grantsByNamespace := make(map[string][]workloadinterface.IMetadata)
 	grantInventoryReady := false
-	grantInventoryRemaining := maxAttackScenarioCatalogNodes
 	remaining := maxAttackScenarioCatalogNodes
 	grantInventoryIncomplete := false
 	referenceInventoryIncomplete := false
+	targetInventoryIncompleteReason := ""
+	var targetInventoryIncompleteDetails map[string]any
 	resources, complete := r.sortedResourcesBounded(&remaining)
 	if !complete {
 		return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
 	}
+	var targetIndex map[referenceTargetKey]struct{}
+	targetIndexReady := false
+	targetIndexRemaining := maxAttackScenarioCatalogNodes
+	grantInventoryRemaining := maxAttackScenarioCatalogNodes
 	for i, resource := range resources {
 		if resource.GetNamespace() == "" || !catalogCustomOrGateway(resource) {
 			continue
@@ -1000,12 +1005,33 @@ func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) Fac
 		}
 		resourceComplete := true
 		for _, reference := range references {
-			targetExists, targetComplete, targetReason := r.referenceTargetExists(reference)
-			if !targetComplete {
-				return unknownFact(targetReason, map[string]any{
-					"targetGroup": reference.group, "targetKind": reference.kind,
-				})
+			requirement, supported := referenceTargetRequirement(reference)
+			if !supported {
+				if targetInventoryIncompleteReason == "" {
+					targetInventoryIncompleteReason = "reference_target_inventory_unsupported"
+					targetInventoryIncompleteDetails = map[string]any{
+						"targetGroup": reference.group, "targetKind": reference.kind,
+					}
+				}
+				continue
 			}
+			if state := r.require("reference.target", requirement); state.Status != ProviderReady {
+				if targetInventoryIncompleteReason == "" {
+					targetInventoryIncompleteReason = state.Reason
+					targetInventoryIncompleteDetails = map[string]any{
+						"targetGroup": reference.group, "targetKind": reference.kind,
+					}
+				}
+				continue
+			}
+			if !targetIndexReady {
+				targetIndex, complete = referenceTargetIndexBounded(resources, &targetIndexRemaining)
+				if !complete {
+					return unknownFact("reference_target_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+				}
+				targetIndexReady = true
+			}
+			targetExists := referenceTargetExists(targetIndex, reference)
 			if !targetExists {
 				continue
 			}
@@ -1013,9 +1039,11 @@ func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) Fac
 				if readiness := r.require("reference.crossNamespaceWithoutGrant", referenceGrantRequirement); readiness.Status != ProviderReady {
 					return unknownFact(readiness.Reason, map[string]any{"fact": "reference.crossNamespaceWithoutGrant"})
 				}
-				grants, complete = r.catalogResourcesBounded("ReferenceGrant", "gateway.networking.k8s.io", &grantInventoryRemaining)
+				grants, complete = filterSortedResourcesBounded(resources, &grantInventoryRemaining, func(resource workloadinterface.IMetadata) bool {
+					return resource.GetKind() == "ReferenceGrant" && isAPIGroup(resource, "gateway.networking.k8s.io")
+				})
 				if !complete {
-					return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+					return unknownFact("reference_grant_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
 				}
 				for _, grant := range grants {
 					grantsByNamespace[grant.GetNamespace()] = append(grantsByNamespace[grant.GetNamespace()], grant)
@@ -1042,6 +1070,9 @@ func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) Fac
 			continue
 		}
 		remaining -= quota - resourceRemaining
+	}
+	if targetInventoryIncompleteReason != "" {
+		return unknownFact(targetInventoryIncompleteReason, targetInventoryIncompleteDetails)
 	}
 	if grantInventoryIncomplete {
 		return unknownFact("reference_grant_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
@@ -1102,7 +1133,7 @@ func (r *KubescapeRuntime) referenceSourceCoverageComplete(resources []workloadi
 	return true, ""
 }
 
-func (r *KubescapeRuntime) referenceTargetExists(reference crossNamespaceReference) (exists, complete bool, reason string) {
+func referenceTargetRequirement(reference crossNamespaceReference) (gvrRequirement, bool) {
 	var requirement gvrRequirement
 	switch {
 	case reference.group == "" && reference.kind == "Service":
@@ -1114,22 +1145,9 @@ func (r *KubescapeRuntime) referenceTargetExists(reference crossNamespaceReferen
 	case reference.group == "gateway.networking.k8s.io" && reference.kind == "Gateway":
 		requirement = gatewayRequirement
 	default:
-		return false, false, "reference_target_inventory_unsupported"
+		return gvrRequirement{}, false
 	}
-	if state := r.require("reference.target", requirement); state.Status != ProviderReady {
-		return false, false, state.Reason
-	}
-	remaining := maxAttackScenarioCatalogNodes
-	targets, complete := r.catalogResourcesBounded(reference.kind, reference.group, &remaining)
-	if !complete {
-		return false, false, "reference_target_inventory_too_wide"
-	}
-	for _, target := range targets {
-		if target.GetNamespace() == reference.namespace && target.GetName() == reference.name {
-			return true, true, ""
-		}
-	}
-	return false, true, ""
+	return requirement, true
 }
 
 func (r *KubescapeRuntime) evaluateGeneratedIdentity(_ map[string]any) FactResult {
@@ -1262,6 +1280,86 @@ func (r *KubescapeRuntime) filteredResourcesBounded(remaining *int, include func
 	sort.Slice(resources, func(i, j int) bool { return resources[i].GetID() < resources[j].GetID() })
 	*remaining -= count
 	return resources, true
+}
+
+func filterSortedResourcesBounded(resources []workloadinterface.IMetadata, remaining *int, include func(workloadinterface.IMetadata) bool) ([]workloadinterface.IMetadata, bool) {
+	if remaining == nil || *remaining < 0 {
+		return nil, false
+	}
+	count := 0
+	for _, resource := range resources {
+		if resource != nil && include(resource) {
+			count++
+			if count > *remaining {
+				return nil, false
+			}
+		}
+	}
+	filtered := make([]workloadinterface.IMetadata, 0, count)
+	for _, resource := range resources {
+		if resource != nil && include(resource) {
+			filtered = append(filtered, resource)
+		}
+	}
+	*remaining -= count
+	return filtered, true
+}
+
+type referenceTargetKey struct {
+	group, kind, namespace, name string
+}
+
+func referenceTargetIndexBounded(resources []workloadinterface.IMetadata, remaining *int) (map[referenceTargetKey]struct{}, bool) {
+	if remaining == nil || *remaining < 0 {
+		return nil, false
+	}
+	count := 0
+	for _, resource := range resources {
+		if resource != nil && isSupportedReferenceTarget(resource) {
+			count++
+			if count > *remaining {
+				return nil, false
+			}
+		}
+	}
+	index := make(map[referenceTargetKey]struct{}, count)
+	for _, target := range resources {
+		if target == nil {
+			continue
+		}
+		group, supported := referenceTargetResourceGroup(target)
+		if supported {
+			index[referenceTargetKey{group: group, kind: target.GetKind(), namespace: target.GetNamespace(), name: target.GetName()}] = struct{}{}
+		}
+	}
+	*remaining -= count
+	return index, true
+}
+
+func isSupportedReferenceTarget(resource workloadinterface.IMetadata) bool {
+	_, supported := referenceTargetResourceGroup(resource)
+	return supported
+}
+
+func referenceTargetExists(index map[referenceTargetKey]struct{}, reference crossNamespaceReference) bool {
+	_, exists := index[referenceTargetKey{group: reference.group, kind: reference.kind, namespace: reference.namespace, name: reference.name}]
+	return exists
+}
+
+func referenceTargetResourceGroup(resource workloadinterface.IMetadata) (string, bool) {
+	if resource == nil {
+		return "", false
+	}
+	apiVersion, ok := resource.GetObject()["apiVersion"].(string)
+	if !ok {
+		return "", false
+	}
+	groupVersion, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil || groupVersion.Version == "" {
+		return "", false
+	}
+	_, supported := referenceTargetRequirement(crossNamespaceReference{group: groupVersion.Group, kind: resource.GetKind()})
+	return groupVersion.Group, supported
 }
 
 func catalogEvidence(resource workloadinterface.IMetadata) map[string]any {
