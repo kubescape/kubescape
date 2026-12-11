@@ -69,7 +69,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("checkout", type=Path)
-    parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--wire", action="store_true")
     opts = parser.parse_args()
     binary = opts.binary.resolve()
     policies = opts.checkout.resolve() / "core/cautils/getter/testdata"
@@ -109,6 +109,9 @@ def main():
         for name, extra, expected in (("per-context", [], 0),
                                       ("gate", ["--compliance-threshold=100"], 1),
                                       ("fleet-report", ["--fleet-report=fleet.json"], 0)):
+            for context in SIZES:
+                (root / f"report.{context}.json").unlink(missing_ok=True)
+            (root / "fleet.json").unlink(missing_ok=True)
             code = scan([*fleet, *extra], expected)
             counts = {context: sum(r["object"]["kind"] == "Pod"
                                    for r in report(f"report.{context}.json")["resources"])
@@ -124,17 +127,13 @@ def main():
                 assert result["fleet"] is False, result
             print(json.dumps(result))
 
-        if opts.compact:
+        if opts.wire:
             child = ["--kube-contexts=alpha", "--output=direct.json", "--fleet-child-result=child.json"]
             scan(child, 0)
             full = report("child.json")["clusters"][0]
             assert full["context"] == "alpha" and full["status"] == "scanned" and full["report"]
             print(json.dumps({"mode": "full", "context": full["context"], "status": full["status"],
                               "attempts": full["attempts"], "has_report": bool(full["report"])}))
-            scan([*child, "--fleet-child-status-only"], 0)
-            status = report("child.json")
-            assert status == {"context": "alpha", "status": "scanned", "attempts": 1}, status
-            print(json.dumps({"mode": "compact", "wire": status}))
 
 
 if __name__ == "__main__":

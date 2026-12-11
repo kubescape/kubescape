@@ -2,14 +2,14 @@ goos: linux
 goarch: amd64
 pkg: github.com/kubescape/kubescape/v4/cmd/scan
 cpu: 12th Gen Intel(R) Core(TM) i7-1255U
-BenchmarkFleetSchedulerCancel/1000-4         	       6	   1915420 cancel-ns/op	      1001 goroutines	   2686976 runtime-stack-B	  638138 B/op	   10236 allocs/op
-BenchmarkFleetSchedulerCancel/1000-4         	       6	   1699230 cancel-ns/op	      1001 goroutines	   2659669 runtime-stack-B	  532338 B/op	    9968 allocs/op
-BenchmarkFleetSchedulerCancel/1000-4         	       6	   1773514 cancel-ns/op	      1001 goroutines	   2632363 runtime-stack-B	  533997 B/op	    9979 allocs/op
-BenchmarkFleetSchedulerCancel/1000-4         	       6	   1817761 cancel-ns/op	      1001 goroutines	   2670592 runtime-stack-B	  531728 B/op	    9962 allocs/op
-BenchmarkFleetSchedulerCancel/1000-4         	       6	   2059476 cancel-ns/op	      1001 goroutines	   2659669 runtime-stack-B	  535146 B/op	    9981 allocs/op
-BenchmarkFleetSchedulerCancel/10000-4        	       2	  24336776 cancel-ns/op	     10001 goroutines	  21528576 runtime-stack-B	 7744884 B/op	  109207 allocs/op
-BenchmarkFleetSchedulerCancel/10000-4        	       3	  24311492 cancel-ns/op	     10001 goroutines	  21408427 runtime-stack-B	 5271232 B/op	  103088 allocs/op
-BenchmarkFleetSchedulerCancel/10000-4        	       3	  29239388 cancel-ns/op	     10001 goroutines	  21419349 runtime-stack-B	 5299189 B/op	  103333 allocs/op
-BenchmarkFleetSchedulerCancel/10000-4        	       2	  33050240 cancel-ns/op	     10001 goroutines	  21495808 runtime-stack-B	 5473060 B/op	  104884 allocs/op
-BenchmarkFleetSchedulerCancel/10000-4        	       3	  32898149 cancel-ns/op	     10001 goroutines	  21495808 runtime-stack-B	 5565029 B/op	  105707 allocs/op
+BenchmarkFleetSchedulerCancel/1000-4         	       7	   2995641 cancel-ns/op	      1001 goroutines	   2668251 runtime-stack-B	  621888 B/op	   10189 allocs/op
+BenchmarkFleetSchedulerCancel/1000-4         	      12	   3980624 cancel-ns/op	      1001 goroutines	   2626901 runtime-stack-B	  526740 B/op	    9916 allocs/op
+BenchmarkFleetSchedulerCancel/1000-4         	      10	   3126632 cancel-ns/op	      1001 goroutines	   2614886 runtime-stack-B	  529054 B/op	    9939 allocs/op
+BenchmarkFleetSchedulerCancel/1000-4         	       9	   3251363 cancel-ns/op	      1001 goroutines	   2636004 runtime-stack-B	  529585 B/op	    9943 allocs/op
+BenchmarkFleetSchedulerCancel/1000-4         	       9	   3327128 cancel-ns/op	      1001 goroutines	   2646926 runtime-stack-B	  530604 B/op	    9947 allocs/op
+BenchmarkFleetSchedulerCancel/10000-4        	       1	  23592282 cancel-ns/op	     10001 goroutines	  21790720 runtime-stack-B	10502264 B/op	  118313 allocs/op
+BenchmarkFleetSchedulerCancel/10000-4        	       1	  29673977 cancel-ns/op	     10001 goroutines	  21790720 runtime-stack-B	 6040712 B/op	  109649 allocs/op
+BenchmarkFleetSchedulerCancel/10000-4        	       1	  30303969 cancel-ns/op	     10001 goroutines	  21823488 runtime-stack-B	 5994136 B/op	  109548 allocs/op
+BenchmarkFleetSchedulerCancel/10000-4        	       1	  22867879 cancel-ns/op	     10001 goroutines	  21790720 runtime-stack-B	 6006232 B/op	  109574 allocs/op
+BenchmarkFleetSchedulerCancel/10000-4        	       1	  27353180 cancel-ns/op	     10001 goroutines	  21823488 runtime-stack-B	 5994504 B/op	  109559 allocs/op
 PASS

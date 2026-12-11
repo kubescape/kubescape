@@ -24,9 +24,11 @@ bash "$runner" regression "$root/base"    # exit 1: worker bound violated
 bash "$runner" regression "$root/head"    # exit 0
 ```
 
-The scheduler benchmark blocks eight launches in the production scheduler at 1,000 and 10,000 contexts. Goroutine counts include one fixture coordinator. Cancellation timings cover returning all ordered outcomes. The synthetic launches keep cluster latency and process startup out of the benchmark.
+The runner uses the scheduler implementation in each checkout to select the expected queue size. The scheduler benchmark blocks eight launches in the production scheduler at 1,000 and 10,000 contexts. The benchmark counts scheduler stack frames, including one fixture coordinator, so unrelated runtime goroutines cannot affect the queue check. Cancellation timings cover returning all ordered outcomes. The synthetic launches keep cluster latency and process startup out of the benchmark.
 
 [Captured terminal output and raw benchmark results](results/) are from Ubuntu 22.04.5 (WSL2), linux/amd64, Go 1.27.4, and an Intel Core i7-1255U. Benchmarks use five runs with `-benchmem`. CLI transcripts print exit codes and a projection of the real JSON reports, including the ordered fleet entries. Volatile timestamps and report IDs are excluded from that comparison. Timings vary by host.
 
 
 The baseline assertion's source path is checkout-relative in the saved transcript.
+
+Use `bash "$runner" wire "$root/head"` to check the full child-result payload. This branch does not introduce the compact protocol.

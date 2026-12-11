@@ -4,9 +4,9 @@ pkg: github.com/kubescape/kubescape/v4/cmd/scan
 cpu: 12th Gen Intel(R) Core(TM) i7-1255U
                              │ bench-baseline.txt │            bench-head.txt            │
                              │   cancel-sec/op    │ cancel-sec/op  vs base               │
-FleetSchedulerCancel/1000-4         1817.8µ ± ∞ ¹    554.9µ ± ∞ ¹  -69.47% (p=0.008 n=5)
-FleetSchedulerCancel/10000-4        29.239m ± ∞ ¹    3.680m ± ∞ ¹  -87.41% (p=0.008 n=5)
-geomean                              7.290m          1.429m        -80.40%
+FleetSchedulerCancel/1000-4         3251.4µ ± ∞ ¹    500.0µ ± ∞ ¹  -84.62% (p=0.008 n=5)
+FleetSchedulerCancel/10000-4        27.353m ± ∞ ¹    2.977m ± ∞ ¹  -89.11% (p=0.008 n=5)
+geomean                              9.431m          1.220m        -87.06%
 ¹ need >= 6 samples for confidence interval at level 0.95
 
                              │ bench-baseline.txt │           bench-head.txt           │
@@ -18,21 +18,21 @@ geomean                              3.164k         9.000        -99.72%
 
                              │ bench-baseline.txt │             bench-head.txt             │
                              │  runtime-stack-B   │ runtime-stack-B  vs base               │
-FleetSchedulerCancel/1000-4        2597.3Ki ± ∞ ¹     469.3Ki ± ∞ ¹  -81.93% (p=0.008 n=5)
-FleetSchedulerCancel/10000-4      20992.0Ki ± ∞ ¹     473.6Ki ± ∞ ¹  -97.74% (p=0.008 n=5)
-geomean                             7.211Mi           471.5Ki        -93.62%
+FleetSchedulerCancel/1000-4        2574.2Ki ± ∞ ¹     505.4Ki ± ∞ ¹  -80.37% (p=0.008 n=5)
+FleetSchedulerCancel/10000-4      21280.0Ki ± ∞ ¹     484.8Ki ± ∞ ¹  -97.72% (p=0.008 n=5)
+geomean                             7.228Mi           495.0Ki        -93.31%
 ¹ need >= 6 samples for confidence interval at level 0.95
 
                              │ bench-baseline.txt │            bench-head.txt            │
                              │        B/op        │     B/op       vs base               │
-FleetSchedulerCancel/1000-4         521.5Ki ± ∞ ¹   217.8Ki ± ∞ ¹  -58.23% (p=0.008 n=5)
-FleetSchedulerCancel/10000-4        5.220Mi ± ∞ ¹   1.739Mi ± ∞ ¹  -66.68% (p=0.008 n=5)
-geomean                             1.630Mi         622.8Ki        -62.70%
+FleetSchedulerCancel/1000-4         517.2Ki ± ∞ ¹   216.6Ki ± ∞ ¹  -58.12% (p=0.008 n=5)
+FleetSchedulerCancel/10000-4        5.728Mi ± ∞ ¹   1.738Mi ± ∞ ¹  -69.66% (p=0.008 n=5)
+geomean                             1.701Mi         620.8Ki        -64.35%
 ¹ need >= 6 samples for confidence interval at level 0.95
 
                              │ bench-baseline.txt │           bench-head.txt            │
                              │     allocs/op      │  allocs/op    vs base               │
-FleetSchedulerCancel/1000-4          9.979k ± ∞ ¹   3.170k ± ∞ ¹  -68.23% (p=0.008 n=5)
-FleetSchedulerCancel/10000-4        104.88k ± ∞ ¹   30.17k ± ∞ ¹  -71.23% (p=0.008 n=5)
-geomean                              32.35k         9.780k        -69.77%
+FleetSchedulerCancel/1000-4          9.943k ± ∞ ¹   3.167k ± ∞ ¹  -68.15% (p=0.008 n=5)
+FleetSchedulerCancel/10000-4        109.57k ± ∞ ¹   30.17k ± ∞ ¹  -72.47% (p=0.008 n=5)
+geomean                              33.01k         9.775k        -70.39%
 ¹ need >= 6 samples for confidence interval at level 0.95

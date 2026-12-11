@@ -25,7 +25,7 @@ case "$mode" in
             go build -p 3 -o "$binary" .
         fi
         opts=()
-        if [[ $mode == wire ]]; then opts+=(--compact); fi
+        if [[ $mode == wire ]]; then opts+=(--wire); fi
         python3 "$evidence/cli.py" "$binary" "$checkout" "${opts[@]}"
         ;;
     regression|bench)
@@ -52,7 +52,14 @@ case "$mode" in
             KS_LOGGER_NAME=none "$binary" -test.run '^TestFleetWorkerPool' -test.v -test.count=1
         else
             benchmark=FleetSchedulerCancel
-            if [[ $issue == 6571 ]]; then benchmark=FleetChildIPC; fi
+            if grep -Fq 'slots := make(chan struct{}, scanInfo.KubeContextParallel)' fleetparallel.go; then
+                export FLEET_SCHEDULER_MODE=baseline
+            elif grep -Fq 'workers.Go(' fleetparallel.go; then
+                export FLEET_SCHEDULER_MODE=bounded
+            else
+                echo "unrecognized fleet scheduler in $checkout" >&2
+                exit 2
+            fi
             KS_LOGGER_NAME=none "$binary" -test.run '^$' -test.bench "^Benchmark$benchmark$" \
                 -test.benchmem -test.benchtime=120ms -test.count=5
         fi

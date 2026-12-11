@@ -1,8 +1,10 @@
 package scan
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
 	"testing"
@@ -23,7 +25,20 @@ func BenchmarkFleetSchedulerCancel(b *testing.B) {
 			for i := range contexts {
 				contexts[i] = fmt.Sprintf("context-%d", i)
 			}
+			var wantLive int
+			switch os.Getenv("FLEET_SCHEDULER_MODE") {
+			case "baseline":
+				wantLive = count + 1
+			case "bounded":
+				wantLive = parallel + 1
+			default:
+				b.Fatal("set FLEET_SCHEDULER_MODE to baseline or bounded")
+			}
 			scan := &cautils.ScanInfo{KubeContexts: contexts, KubeContextParallel: parallel}
+			const scheduler = "github.com/kubescape/kubescape/v4/cmd/scan.scanFleetInProcesses"
+			workerFrame := []byte("\n" + scheduler + ".func")
+			coordinatorFrame := []byte("\n" + scheduler + "(")
+			stacks := make([]byte, (count+100)*1024)
 			var goroutines, stackBytes, cancelNS int64
 			for b.Loop() {
 				ctx, cancel := context.WithCancel(b.Context())
@@ -34,28 +49,40 @@ func BenchmarkFleetSchedulerCancel(b *testing.B) {
 					return nil, interruptedError{err: ctx.Err()}
 				}
 				done := make(chan []fleetOutcome, 1)
-				baseline := runtime.NumGoroutine()
 				var blocked runtime.MemStats
 				go func() { done <- scanFleetInProcesses(ctx, scan, nil) }()
-				for range parallel {
-					<-entered
-				}
-				// Allow upstream's producer to enqueue the rest while the first eight launches block.
-				time.Sleep(20 * time.Millisecond)
-				live := runtime.NumGoroutine() - baseline
-				if live > parallel+1 {
-					// A growing producer may need longer than the initial settle
-					// period. Hold the workers until all queued goroutines exist.
-					deadline := time.Now().Add(5 * time.Second)
-					for live < count+1 && time.Now().Before(deadline) {
-						time.Sleep(time.Millisecond)
-						live = runtime.NumGoroutine() - baseline
-					}
-					if live < count+1 {
+				launchDeadline := time.After(5 * time.Second)
+				for launched := range parallel {
+					select {
+					case <-entered:
+					case outcomes := <-done:
+						cancel()
+						b.Fatalf("scheduler returned %d outcomes before all launches; observed %d/%d", len(outcomes), launched, parallel)
+					case <-launchDeadline:
 						cancel()
 						<-done
-						b.Fatalf("unbounded scheduler did not finish queuing: %d goroutines", live)
+						b.Fatalf("timed out waiting for child launches; observed %d/%d", launched, parallel)
 					}
+				}
+				deadline := time.Now().Add(5 * time.Second)
+				var live int
+				for {
+					n := runtime.Stack(stacks, true)
+					if n == len(stacks) {
+						cancel()
+						<-done
+						b.Fatal("scheduler stack snapshot exceeded the buffer")
+					}
+					live = bytes.Count(stacks[:n], workerFrame) + bytes.Count(stacks[:n], coordinatorFrame)
+					if live >= wantLive || !time.Now().Before(deadline) {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+				if live < wantLive {
+					cancel()
+					<-done
+					b.Fatalf("scheduler did not reach %d goroutines: observed %d", wantLive, live)
 				}
 				goroutines += int64(live)
 				runtime.ReadMemStats(&blocked)
