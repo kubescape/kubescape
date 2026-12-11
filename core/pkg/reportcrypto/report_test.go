@@ -299,7 +299,8 @@ func TestDecryptReportRejectsLeftoverCiphertext(t *testing.T) {
 			name:  "damaged ciphertext",
 			field: "futureEncryptedField",
 			value: "ENC[AES256_GCM,bm9uY2U=,abc-def]",
-		}, {
+		},
+		{
 			name:  "damaged ciphertext with whitespace",
 			field: "futureEncryptedField",
 			value: "ENC[AES256_GCM, bm9uY2U=,abc-def]",
@@ -1068,6 +1069,7 @@ func TestDecryptReportRestoresNamespaceSummaries(t *testing.T) {
 	assert.Equal(t, cautils.ClusterScopedNamespace, clusterScoped["namespace"],
 		"the cluster-scoped entry is never encrypted and must pass through unchanged")
 }
+
 func TestIsRBACSubject(t *testing.T) {
 	assert.False(t, isRBACSubject(nil))
 
@@ -1161,8 +1163,10 @@ func TestDecryptReportPreservesSOPSValues(t *testing.T) {
 	assert.Equal(t, sopsValue, outputData["password"])
 	assert.Equal(t, plaintextMarker, outputData["note"])
 }
-func TestContainsReportCiphertextRecognizesEncryptedValues(t *testing.T) {
-	dek := []byte("01234567890123456789012345678901")
+
+func TestHasReportCiphertextRecognizesEncryptedValues(t *testing.T) {
+	dek, err := GenerateDEK()
+	require.NoError(t, err)
 
 	for _, payload := range []string{
 		"",
@@ -1178,5 +1182,42 @@ func TestContainsReportCiphertextRecognizesEncryptedValues(t *testing.T) {
 
 		assert.True(t, hasReportCiphertext("before "+ciphertext+" after"),
 			"validator must recognize embedded ciphertext")
+	}
+}
+
+func TestHasReportCiphertextAcceptsPlaintextAndSOPSValues(t *testing.T) {
+	sopsString := "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str]"
+	sopsInt := "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:int]"
+
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{
+			name:  "SOPS string value",
+			value: sopsString,
+		},
+		{
+			name:  "SOPS integer value",
+			value: sopsInt,
+		},
+		{
+			name:  "multiple SOPS values",
+			value: sopsString + " " + sopsInt,
+		},
+		{
+			name:  "marker at end of string",
+			value: "Plaintext containing ENC[AES256_GCM,",
+		},
+		{
+			name:  "marker followed by newline",
+			value: "ENC[AES256_GCM,\nplain text",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.False(t, hasReportCiphertext(tt.value))
+		})
 	}
 }
