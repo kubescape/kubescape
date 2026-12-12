@@ -67,6 +67,36 @@ func TestResolveConfigEndpointForms(t *testing.T) {
 			wantInsecure: true,
 		},
 		{
+			name:         "lowest port in http url",
+			endpoint:     "http://localhost:1",
+			wantEndpoint: "localhost:1",
+			wantInsecure: true,
+		},
+		{
+			name:         "highest port in https url",
+			endpoint:     "https://localhost:65535",
+			wantEndpoint: "localhost:65535",
+			wantInsecure: false,
+		},
+		{
+			name:         "http url without a port",
+			endpoint:     "http://collector.example.com",
+			wantEndpoint: "collector.example.com",
+			wantInsecure: true,
+		},
+		{
+			name:         "https url without a port",
+			endpoint:     "https://collector.example.com",
+			wantEndpoint: "collector.example.com",
+			wantInsecure: false,
+		},
+		{
+			name:         "ipv6 url without a port",
+			endpoint:     "http://[::1]",
+			wantEndpoint: "[::1]",
+			wantInsecure: true,
+		},
+		{
 			name:         "surrounding whitespace is ignored",
 			endpoint:     "  localhost:4317  ",
 			wantEndpoint: "localhost:4317",
@@ -104,6 +134,11 @@ func TestResolveConfigRejectsMalformedEndpoints(t *testing.T) {
 		{name: "negative port", endpoint: "localhost:-1"},
 		{name: "plus-signed port", endpoint: "localhost:+4317"},
 		{name: "port above 65535", endpoint: "localhost:70000"},
+		{name: "zero port in http url", endpoint: "http://localhost:0"},
+		{name: "zero port in https url", endpoint: "https://localhost:0"},
+		{name: "port above 65535 in http url", endpoint: "http://localhost:65536"},
+		{name: "port above 65535 in https url", endpoint: "https://localhost:70000"},
+		{name: "port above 65535 in ipv6 url", endpoint: "http://[::1]:70000"},
 	}
 
 	for _, tt := range tests {
