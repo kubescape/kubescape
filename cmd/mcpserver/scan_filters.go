@@ -1,13 +1,25 @@
 package mcpserver
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor"
+	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
+	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/kubescape/v4/core/pkg/vulnexposure"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/mark3labs/mcp-go/mcp"
 	"k8s.io/apimachinery/pkg/labels"
 )
@@ -28,10 +40,14 @@ type scanFilterArgs struct {
 	limit                 int
 	honorInlineExceptions bool
 	exceptions            string
+	customRules           string
+	customRulesDigest     string
+	customPolicyYAML      string
+	customRulesFramework  *reporthandling.Framework
 }
 
 func (f scanFilterArgs) keySuffix() string {
-	parts := make([]string, 0, 9)
+	parts := make([]string, 0, 12)
 	if f.minSeverity != "" {
 		parts = append(parts, "minSev="+url.QueryEscape(f.minSeverity))
 	}
@@ -61,6 +77,16 @@ func (f scanFilterArgs) keySuffix() string {
 	if f.exceptions != "" {
 		parts = append(parts, "exceptions="+url.QueryEscape(f.exceptions))
 	}
+	if f.customRules != "" {
+		parts = append(parts, "customRules="+url.QueryEscape(f.customRules))
+		if f.customRulesDigest != "" {
+			parts = append(parts, "customRulesHash="+f.customRulesDigest)
+		}
+	}
+	if f.customPolicyYAML != "" {
+		sum := sha256.Sum256([]byte(f.customPolicyYAML))
+		parts = append(parts, "customPolicy="+hex.EncodeToString(sum[:]))
+	}
 	if len(parts) == 0 {
 		return ""
 	}
@@ -78,6 +104,7 @@ func (f scanFilterArgs) applyToRequest(req *scanRequest) {
 	req.limit = f.limit
 	req.honorInlineExceptions = f.honorInlineExceptions
 	req.exceptionsPath = f.exceptions
+	req.customRulesFramework = f.customRulesFramework
 }
 
 func withOptionalExcludeControlsProperty(desc string) mcp.ToolOption {
@@ -152,6 +179,9 @@ func iacScanFilterOptions() []mcp.ToolOption {
 		withOptionalExcludeControlsProperty("Control IDs to exclude from the scan: a comma-separated string (e.g. \"C-0012,C-0017\") or an array of strings (optional)"),
 		mcp.WithNumber("limit",
 			mcp.Description("Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100)"),
+		),
+		mcp.WithString("custom_rules",
+			mcp.Description("Path to user-authored custom rules: a ValidatingAdmissionPolicy .yaml/.yml file (or '---'-separated bundle), a bare .rego file, a rule directory (raw.rego + rule.metadata.json), or a directory of custom rules (optional)"),
 		),
 	}
 	return append(opts, commonExceptionOptions()...)
@@ -312,6 +342,32 @@ func parseScanFilterArgs(arguments map[string]any, activeNamespace string) (scan
 	}
 	filters.exceptions = exceptionsPath
 
+	customRules, toolErr := mcpStringArg(arguments, "custom_rules")
+	if toolErr != nil {
+		return filters, toolErr
+	}
+	filters.customRules = customRules
+
+	if rawInlinePolicy, exists := arguments["custom_policy_yaml"]; exists && rawInlinePolicy != nil {
+		rawPolicy, ok := rawInlinePolicy.(string)
+		if !ok {
+			return filters, mcpToolError(ErrCodeInvalidArgument,
+				"custom_policy_yaml argument must be a string",
+				map[string]any{"argument": "custom_policy_yaml"})
+		}
+		if len(rawPolicy) > maxManifestBytes {
+			return filters, mcpToolError(ErrCodeInvalidArgument,
+				fmt.Sprintf("custom_policy_yaml exceeds maximum allowed size of %d bytes", maxManifestBytes),
+				map[string]any{"argument": "custom_policy_yaml"})
+		}
+		// Preserve exact YAML indentation (leading whitespace on line 1 can be
+		// meaningful if every root key is uniformly indented); TrimSpace only
+		// detects an empty/whitespace-only argument.
+		if strings.TrimSpace(rawPolicy) != "" {
+			filters.customPolicyYAML = rawPolicy
+		}
+	}
+
 	return filters, nil
 }
 
@@ -340,6 +396,137 @@ func (ksServer *KubescapeMcpserver) resolveExceptionFilters(filters *scanFilterA
 	return nil
 }
 
+// resolveCustomRulesFilters validates custom_rules and custom_policy_yaml,
+// loading filesystem custom rules once through the workspace *os.Root (refusing
+// symlink escapes and compiling Rego and CEL rules upfront) so CollectPolicies
+// never reopens paths from disk after validation.
+func (ksServer *KubescapeMcpserver) resolveCustomRulesFilters(filters *scanFilterArgs) *mcp.CallToolResult {
+	if filters.customRules != "" && filters.customPolicyYAML != "" {
+		return mcpToolError(ErrCodeInvalidArgument,
+			"custom_rules and custom_policy_yaml cannot be used together",
+			map[string]any{"argument": "custom_policy_yaml"})
+	}
+	if filters.customRules != "" {
+		resolved, toolErr := ksServer.containToWorkspace("custom_rules", filters.customRules)
+		if toolErr != nil {
+			return toolErr
+		}
+		var (
+			fw  *reporthandling.Framework
+			err error
+		)
+		if ksServer.workspaceDir != "" {
+			if err := verifyCustomRulesTreeContained(ksServer.workspaceDir, resolved); err != nil {
+				return mcpToolError(ErrCodeInvalidArgument,
+					fmt.Sprintf("invalid or unauthorized path: custom_rules: %v", err),
+					map[string]any{"argument": "custom_rules"})
+			}
+			root, closeRoot, rootErr := ksServer.openWorkspaceRoot()
+			if rootErr != nil {
+				return mcpToolError(ErrCodeInvalidArgument,
+					fmt.Sprintf("invalid or unauthorized path: custom_rules: %v", rootErr),
+					map[string]any{"argument": "custom_rules"})
+			}
+			defer closeRoot()
+			fw, err = getter.LoadCustomRulesUnderRoot(root, resolved)
+		} else {
+			fw, err = getter.LoadCustomRules(resolved)
+		}
+		if err != nil {
+			msg := fmt.Sprintf("invalid custom_rules %q: %v", filters.customRules, err)
+			if errors.Is(err, pathcontainment.ErrPathEscapesWorkspace) {
+				msg = fmt.Sprintf("invalid or unauthorized path: custom_rules: %v", err)
+			}
+			return mcpToolError(ErrCodeInvalidArgument, msg, map[string]any{"argument": "custom_rules"})
+		}
+		if err := validateCustomRules(context.Background(), fw); err != nil {
+			return mcpToolError(ErrCodeInvalidArgument,
+				fmt.Sprintf("invalid custom_rules %q: %v", filters.customRules, err),
+				map[string]any{"argument": "custom_rules"})
+		}
+		filters.customRules = resolved
+		filters.customRulesFramework = fw
+		filters.customRulesDigest = frameworkSnapshotDigest(fw)
+	}
+	if filters.customPolicyYAML != "" {
+		fw, err := getter.LoadCustomRulesFromVAPYAML([]byte(filters.customPolicyYAML))
+		if err != nil {
+			return mcpToolError(ErrCodeInvalidArgument,
+				fmt.Sprintf("invalid custom_policy_yaml: %v", err),
+				map[string]any{"argument": "custom_policy_yaml"})
+		}
+		if err := validateCustomRules(context.Background(), fw); err != nil {
+			return mcpToolError(ErrCodeInvalidArgument,
+				fmt.Sprintf("invalid custom_policy_yaml: %v", err),
+				map[string]any{"argument": "custom_policy_yaml"})
+		}
+		filters.customRulesFramework = fw
+	}
+	return nil
+}
+
+func validateCustomRules(ctx context.Context, fw *reporthandling.Framework) error {
+	if fw == nil {
+		return nil
+	}
+	var celDocs [][]byte
+	for _, control := range fw.Controls {
+		for _, rule := range control.Rules {
+			if rule.RuleLanguage == reporthandling.CELLanguage {
+				celDocs = append(celDocs, []byte(rule.Rule))
+				continue
+			}
+			if rule.RuleLanguage != "" && rule.RuleLanguage != reporthandling.RegoLanguage && rule.RuleLanguage != reporthandling.RegoLanguage2 {
+				return fmt.Errorf("control %s: unsupported rule language %q", control.ControlID, rule.RuleLanguage)
+			}
+			moduleName := rule.Name
+			if moduleName == "" {
+				moduleName = control.ControlID
+			}
+			if err := opaprocessor.ValidateRegoRule(ctx, moduleName, rule.Rule); err != nil {
+				return fmt.Errorf("control %s: %w", control.ControlID, err)
+			}
+		}
+	}
+	if err := cel.ValidateVAPExpressions(celDocs...); err != nil {
+		return err
+	}
+	return nil
+}
+
+func frameworkSnapshotDigest(fw *reporthandling.Framework) string {
+	if fw == nil {
+		return ""
+	}
+	raw, err := json.Marshal(fw)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func verifyCustomRulesTreeContained(workspaceDir, rootPath string) error {
+	info, err := os.Lstat(rootPath)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	return filepath.WalkDir(rootPath, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if _, err := pathcontainment.ResolveContainedPath(workspaceDir, p); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // unsetControlList reports whether an optional control-ID list argument was sent
 // without a value: JSON null, a blank string or an empty array. Like the other
 // optional filters, that leaves the filter off instead of failing the call (see
@@ -361,6 +548,16 @@ func (ksServer *KubescapeMcpserver) parseScanFilters(arguments map[string]any, a
 	if toolErr != nil {
 		return filters, toolErr
 	}
+	if filters.customRules != "" {
+		return scanFilterArgs{}, mcpToolError(ErrCodeInvalidArgument,
+			"custom_rules is only supported for local IaC and manifest scans",
+			map[string]any{"argument": "custom_rules"})
+	}
+	if filters.customPolicyYAML != "" {
+		return scanFilterArgs{}, mcpToolError(ErrCodeInvalidArgument,
+			"custom_policy_yaml is only supported for scan_manifest",
+			map[string]any{"argument": "custom_policy_yaml"})
+	}
 	if toolErr := ksServer.resolveExceptionFilters(&filters); toolErr != nil {
 		return scanFilterArgs{}, toolErr
 	}
@@ -368,11 +565,27 @@ func (ksServer *KubescapeMcpserver) parseScanFilters(arguments map[string]any, a
 }
 
 func (ksServer *KubescapeMcpserver) parseLocalIaCFilters(arguments map[string]any) (scanFilterArgs, *mcp.CallToolResult) {
+	return ksServer.parseLocalScanFilters(arguments, false)
+}
+
+func (ksServer *KubescapeMcpserver) parseManifestFilters(arguments map[string]any) (scanFilterArgs, *mcp.CallToolResult) {
+	return ksServer.parseLocalScanFilters(arguments, true)
+}
+
+func (ksServer *KubescapeMcpserver) parseLocalScanFilters(arguments map[string]any, allowInlinePolicy bool) (scanFilterArgs, *mcp.CallToolResult) {
 	filters, toolErr := parseLocalIaCFilterArgs(arguments)
 	if toolErr != nil {
 		return filters, toolErr
 	}
+	if !allowInlinePolicy && filters.customPolicyYAML != "" {
+		return scanFilterArgs{}, mcpToolError(ErrCodeInvalidArgument,
+			"custom_policy_yaml is only supported for scan_manifest; use custom_rules for file-based custom rules",
+			map[string]any{"argument": "custom_policy_yaml"})
+	}
 	if toolErr := ksServer.resolveExceptionFilters(&filters); toolErr != nil {
+		return scanFilterArgs{}, toolErr
+	}
+	if toolErr := ksServer.resolveCustomRulesFilters(&filters); toolErr != nil {
 		return scanFilterArgs{}, toolErr
 	}
 	return filters, nil

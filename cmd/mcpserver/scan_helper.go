@@ -22,6 +22,7 @@ import (
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
@@ -98,6 +99,7 @@ type scanRequest struct {
 	limit                 int
 	honorInlineExceptions bool
 	exceptionsPath        string
+	customRulesFramework  *reporthandling.Framework
 }
 
 func runControlScan(ctx context.Context, ksServer *KubescapeMcpserver, namespace string, controlIDs []string, label string, filters ...scanFilterArgs) ([]byte, error) {
@@ -368,19 +370,20 @@ func buildScanInfo(req scanRequest) *cautils.ScanInfo {
 		namespace = ""
 	}
 	scanInfo := &cautils.ScanInfo{
-		ScanAll:            false,
-		IncludeNamespaces:  namespace,
-		ExcludedNamespaces: req.excludedNamespaces,
-		ScanTimeout:        timeout,
-		InputPatterns:      req.inputPatterns,
-		InMemoryManifest:   req.inMemoryManifest,
-		ScanObject:         req.scanObject,
-		WorkspaceDir:       req.workspaceDir,
-		IncludeKinds:       req.includeKinds,
-		ExcludeKinds:       req.excludeKinds,
-		LabelSelector:      req.labelSelector,
-		ExcludeControls:    req.excludeControls,
-		UseExceptions:      req.exceptionsPath,
+		ScanAll:              false,
+		IncludeNamespaces:    namespace,
+		ExcludedNamespaces:   req.excludedNamespaces,
+		ScanTimeout:          timeout,
+		InputPatterns:        req.inputPatterns,
+		InMemoryManifest:     req.inMemoryManifest,
+		ScanObject:           req.scanObject,
+		WorkspaceDir:         req.workspaceDir,
+		IncludeKinds:         req.includeKinds,
+		ExcludeKinds:         req.excludeKinds,
+		LabelSelector:        req.labelSelector,
+		ExcludeControls:      req.excludeControls,
+		UseExceptions:        req.exceptionsPath,
+		CustomRulesFramework: req.customRulesFramework,
 	}
 	scanInfo.HonorInlineExceptions.SetBool(req.honorInlineExceptions)
 	return scanInfo

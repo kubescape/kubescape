@@ -746,6 +746,9 @@ Scan local Infrastructure-as-Code (Helm charts, Kustomize directories, YAML mani
 | `include_kinds` | string | No | Comma-separated Kubernetes resource kinds to include (optional, case-insensitive; e.g. `"Deployment,DaemonSet"`) |
 | `exclude_kinds` | string | No | Comma-separated Kubernetes resource kinds to exclude (optional, case-insensitive; e.g. `"Job,CronJob"`) |
 | `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional, e.g. `"C-0012,C-0017"`) |
+| `custom_rules` | string | No | Path to user-authored custom rules: a ValidatingAdmissionPolicy `.yaml`/`.yml` file (or `---`-separated bundle), a bare `.rego` file, a rule directory (`raw.rego` + `rule.metadata.json`), or a directory of custom rules (optional; must stay inside `--workspace` when configured) |
+| `honor_inline_exceptions` | boolean | No | Honor `kubescape.io/skip-*` annotations on resources as inline exception policies (optional, default `false`) |
+| `exceptions` | string | No | Path to a Kubescape exceptions JSON file (optional; must stay inside `--workspace` when configured) |
 | `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
 
 #### `scan_local_iac_controls`
@@ -763,6 +766,9 @@ Scan local Infrastructure-as-Code files against specific control IDs rather than
 | `include_kinds` | string | No | Comma-separated Kubernetes resource kinds to include (optional, case-insensitive; e.g. `"Deployment,DaemonSet"`) |
 | `exclude_kinds` | string | No | Comma-separated Kubernetes resource kinds to exclude (optional, case-insensitive; e.g. `"Job,CronJob"`) |
 | `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional, e.g. `"C-0012,C-0017"`) |
+| `custom_rules` | string | No | Path to user-authored custom rules: a ValidatingAdmissionPolicy `.yaml`/`.yml` file (or `---`-separated bundle), a bare `.rego` file, a rule directory (`raw.rego` + `rule.metadata.json`), or a directory of custom rules (optional; must stay inside `--workspace` when configured) |
+| `honor_inline_exceptions` | boolean | No | Honor `kubescape.io/skip-*` annotations on resources as inline exception policies (optional, default `false`) |
+| `exceptions` | string | No | Path to a Kubescape exceptions JSON file (optional; must stay inside `--workspace` when configured) |
 | `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
 
 #### `scan_manifest`
@@ -776,11 +782,15 @@ Scan a Kubernetes YAML or JSON manifest string in memory for security misconfigu
 | `manifest` | string | Yes | Raw YAML or JSON Kubernetes manifest content (capped at 2 MiB) |
 | `framework` | string | No | Security framework to scan against (optional, e.g., `'nsa'` (default) or `'mitre'`) |
 | `control_ids` | string or array of strings | No | Specific control IDs to check, as a comma-separated string or an array (e.g. `"C-0012,C-0057"` or `["C-0012", "C-0057"]`). Overrides `framework` when provided |
+| `custom_policy_yaml` | string | No | Inline ValidatingAdmissionPolicy YAML (single document or `---`-separated bundle) to evaluate alongside the manifest in memory without requiring a file on disk (optional; cannot be combined with `custom_rules`) |
 | `min_severity` | string | No | Minimum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
 | `max_severity` | string | No | Maximum control severity to include: Critical, High, Medium, Low (optional, case-insensitive) |
 | `include_kinds` | string | No | Comma-separated Kubernetes resource kinds to include (optional, case-insensitive; e.g. `"Deployment,DaemonSet"`) |
 | `exclude_kinds` | string | No | Comma-separated Kubernetes resource kinds to exclude (optional, case-insensitive; e.g. `"Job,CronJob"`) |
 | `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional, e.g. `"C-0012,C-0017"`) |
+| `custom_rules` | string | No | Path to user-authored custom rules: a ValidatingAdmissionPolicy `.yaml`/`.yml` file (or `---`-separated bundle), a bare `.rego` file, a rule directory (`raw.rego` + `rule.metadata.json`), or a directory of custom rules (optional; must stay inside `--workspace` when configured) |
+| `honor_inline_exceptions` | boolean | No | Honor `kubescape.io/skip-*` annotations on resources as inline exception policies (optional, default `false`) |
+| `exceptions` | string | No | Path to a Kubescape exceptions JSON file (optional; must stay inside `--workspace` when configured) |
 | `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
 
 ### Live Scanning Tools
