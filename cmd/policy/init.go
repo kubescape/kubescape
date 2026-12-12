@@ -1,7 +1,6 @@
 package policy
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
@@ -58,7 +57,7 @@ func registerPolicyInitFlagCompletions(cmd *cobra.Command) {
 }
 
 func runPolicyInit(cmd *cobra.Command, path string, opts policytest.ScaffoldOptions) error {
-	files, err := policytest.Scaffold(context.Background(), path, opts)
+	files, err := policytest.Scaffold(cmd.Context(), path, opts)
 
 	out := cmd.OutOrStdout()
 	colored := termcolor.Enabled(out)
