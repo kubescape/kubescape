@@ -16,6 +16,7 @@ import (
 	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -473,4 +474,78 @@ spec:
 	assert.Contains(t, string(got), "drop:")
 	assert.Contains(t, string(got), "- ALL")
 	assert.NotContains(t, string(got), "NET_RAW")
+}
+
+func TestPrepareResourcesToFix_ProfileDropListKeepsIndexedControlFix(t *testing.T) {
+	// C-0211's drop-capability-netraw writes drop[count(drop)] = NET_RAW. A
+	// completed profile that saw some capabilities writes the whole list with
+	// SYS_ADMIN and NET_ADMIN added; expressions run in sorted order, so the
+	// element write used to land on an entry of that list and replace it.
+	const dropPath = "spec.template.spec.containers[0].securityContext.capabilities.drop"
+	for name, tc := range map[string]struct {
+		existing       []any
+		fixPath, value string
+		want           []string
+	}{
+		"no drop list":             {nil, dropPath + "[0]", "NET_RAW", []string{"NET_ADMIN", "NET_RAW", "SYS_ADMIN"}},
+		"existing drop list":       {[]any{"CHOWN"}, dropPath + "[1]", "NET_RAW", []string{"CHOWN", "NET_ADMIN", "NET_RAW", "SYS_ADMIN"}},
+		"capability already added": {nil, dropPath + "[0]", "SYS_ADMIN", []string{"NET_ADMIN", "SYS_ADMIN"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			body := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo\n  namespace: default\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: nginx\n"
+			if tc.existing != nil {
+				body += "          securityContext:\n            capabilities:\n              drop: [CHOWN]\n"
+			}
+			manifest := writeManifest(t, dir, "deploy.yaml", body)
+			res := buildWorkloadResource(t, dir, "deploy.yaml", "demo", "app", 0)
+			if tc.existing != nil {
+				// The scanned object has what the file has.
+				container := res.Object.(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+				container["securityContext"] = map[string]any{"capabilities": map[string]any{"drop": tc.existing}}
+			}
+			results := []resourcesresults.Result{{
+				ResourceID:  res.GetID(),
+				RawResource: res,
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					failedControl("C-0211", "Apply Security Context to Your Pods and Containers", failedRuleWithFix(tc.fixPath, tc.value)),
+				},
+			}}
+			h := newHandlerForResources(dir, results, nil, true)
+			h.containerProfile = driftProfile(map[string]string{
+				idhelpers.StatusMetadataKey:     idhelpers.Completed,
+				idhelpers.CompletionMetadataKey: idhelpers.Full,
+			}, []string{"NET_BIND_SERVICE"}, nil)
+			h.containerProfile.Labels = map[string]string{"kubescape.io/workload-container-name": "app"}
+
+			ctx := context.Background()
+			plan := h.PrepareResourcesToFix(ctx)
+			require.Len(t, plan, 1)
+			for _, fix := range plan[0].YamlExpressions {
+				assert.NotEqual(t, tc.fixPath, fix.Path, "the element write is merged into the profile's list")
+			}
+			_, errs := h.ApplyChanges(ctx, plan)
+			require.Empty(t, errs)
+			got, err := os.ReadFile(manifest)
+			require.NoError(t, err)
+			var doc struct {
+				Spec struct {
+					Template struct {
+						Spec struct {
+							Containers []struct {
+								SecurityContext struct {
+									Capabilities struct {
+										Drop []string `yaml:"drop"`
+									} `yaml:"capabilities"`
+								} `yaml:"securityContext"`
+							} `yaml:"containers"`
+						} `yaml:"spec"`
+					} `yaml:"template"`
+				} `yaml:"spec"`
+			}
+			require.NoError(t, yaml.Unmarshal(got, &doc), string(got))
+			require.Len(t, doc.Spec.Template.Spec.Containers, 1)
+			assert.Equal(t, tc.want, doc.Spec.Template.Spec.Containers[0].SecurityContext.Capabilities.Drop, string(got))
+		})
+	}
 }
