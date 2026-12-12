@@ -72,13 +72,18 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 }
 
 // jsonLayout is the whitespace a JSON manifest was written with: the indent
-// per nesting level, whether it is made of tabs, and the line break. JSON has
+// per nesting level, whether it is made of tabs, the line break, and what
+// follows the document, such as a final line break or none. JSON has
 // nothing else re-encoding could lose, so a fixed file keeps it all and only
 // the lines a fix changes differ from the original.
 type jsonLayout struct {
 	indent  int
 	tabs    bool
 	newline string
+	// end is the whitespace after the document's last character. json.dump
+	// in Python and JSON.stringify in JavaScript write no final line break,
+	// and the encoder always writes one.
+	end string
 }
 
 // detectJSONLayout reads the indentation of the first nested line and the
@@ -87,6 +92,7 @@ type jsonLayout struct {
 // the user then has to read.
 func detectJSONLayout(jsonAsString string) jsonLayout {
 	layout := jsonLayout{indent: defaultJSONIndent, newline: "\n"}
+	layout.end = jsonAsString[len(strings.TrimRight(jsonAsString, " \t\r\n")):]
 	if i := strings.IndexByte(jsonAsString, '\n'); i > 0 && jsonAsString[i-1] == '\r' {
 		layout.newline = "\r\n"
 	}
@@ -111,8 +117,9 @@ func detectJSONLayout(jsonAsString string) jsonLayout {
 // encoder escapes line breaks inside strings, so every line break and every
 // line's leading spaces in its output are layout, never content.
 func (l jsonLayout) apply(encoded string) string {
+	encoded = strings.TrimRight(encoded, "\n")
 	if !l.tabs && l.newline == "\n" {
-		return encoded
+		return encoded + l.end
 	}
 	lines := strings.Split(encoded, "\n")
 	if l.tabs {
@@ -121,7 +128,7 @@ func (l jsonLayout) apply(encoded string) string {
 			lines[i] = strings.Repeat("\t", len(line)-len(trimmed)) + trimmed
 		}
 	}
-	return strings.Join(lines, l.newline)
+	return strings.Join(lines, l.newline) + l.end
 }
 
 // isJSONSource reports whether a scanned file is JSON rather than YAML. The

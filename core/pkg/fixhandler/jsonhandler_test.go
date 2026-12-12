@@ -86,8 +86,10 @@ func TestDetectJSONLayout(t *testing.T) {
 		{name: "two spaces", in: "{\n  \"a\": 1\n}", want: jsonLayout{indent: 2, newline: "\n"}},
 		{name: "four spaces", in: "{\n    \"a\": 1\n}", want: jsonLayout{indent: 4, newline: "\n"}},
 		{name: "tabs", in: "{\n\t\"a\": 1\n}", want: jsonLayout{indent: defaultJSONIndent, tabs: true, newline: "\n"}},
-		{name: "CRLF line breaks", in: "{\r\n    \"a\": 1\r\n}\r\n", want: jsonLayout{indent: 4, newline: "\r\n"}},
+		{name: "CRLF line breaks", in: "{\r\n    \"a\": 1\r\n}\r\n", want: jsonLayout{indent: 4, newline: "\r\n", end: "\r\n"}},
 		{name: "tabs and CRLF line breaks", in: "{\r\n\t\"a\": 1\r\n}", want: jsonLayout{indent: defaultJSONIndent, tabs: true, newline: "\r\n"}},
+		{name: "a final line break", in: "{\n  \"a\": 1\n}\n", want: jsonLayout{indent: 2, newline: "\n", end: "\n"}},
+		{name: "blank lines after the document", in: "{\n  \"a\": 1\n}\n\n", want: jsonLayout{indent: 2, newline: "\n", end: "\n\n"}},
 		{name: "minified falls back to the default", in: `{"a":1}`, want: jsonLayout{indent: defaultJSONIndent, newline: "\n"}},
 		{name: "empty falls back to the default", in: "", want: jsonLayout{indent: defaultJSONIndent, newline: "\n"}},
 	}
