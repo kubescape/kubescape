@@ -413,20 +413,24 @@ func TestWebhookMutationRequiresServedRuleVersion(t *testing.T) {
 }
 
 func TestWebhookMutationRecognizesPodEphemeralContainerUpdates(t *testing.T) {
-	configuration := testResource(map[string]any{
-		"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration",
-		"metadata": map[string]any{"name": "ephemeral"}, "webhooks": []any{map[string]any{
-			"name": "ephemeral.example.test", "matchPolicy": "Exact", "rules": []any{map[string]any{
-				"operations": []any{"UPDATE"}, "apiGroups": []any{""}, "apiVersions": []any{"v1"},
-				"resources": []any{"pods/ephemeralcontainers"},
-			}},
-		}},
-	})
-	session := testSession(configuration)
-	markListed(session, mutatingWebhookRequirement, podRequirement)
-	result := newFullRuntime(session).Evaluate("admission.mutationConfigured", map[string]any{"mechanism": "webhook"})
-	if result.Value != True {
-		t.Fatalf("Pod ephemeral-container webhook = %#v, want TRUE", result)
+	for _, resourcePattern := range []string{"pods/ephemeralcontainers", "pods/*"} {
+		t.Run(resourcePattern, func(t *testing.T) {
+			configuration := testResource(map[string]any{
+				"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration",
+				"metadata": map[string]any{"name": "ephemeral"}, "webhooks": []any{map[string]any{
+					"name": "ephemeral.example.test", "matchPolicy": "Exact", "rules": []any{map[string]any{
+						"operations": []any{"UPDATE"}, "apiGroups": []any{""}, "apiVersions": []any{"v1"},
+						"resources": []any{resourcePattern},
+					}},
+				}},
+			})
+			session := testSession(configuration)
+			markListed(session, mutatingWebhookRequirement, podRequirement)
+			result := newFullRuntime(session).Evaluate("admission.mutationConfigured", map[string]any{"mechanism": "webhook"})
+			if result.Value != True {
+				t.Fatalf("Pod subresource webhook = %#v, want TRUE", result)
+			}
+		})
 	}
 }
 
@@ -468,6 +472,12 @@ func TestNativeMutationParameterNamespaceFollowsMatchedRequest(t *testing.T) {
 	})
 	if result := evaluate(bindingObject, betaParameter, alphaParameter); result.Value != True {
 		t.Fatalf("parameter in matched namespace = %#v, want TRUE", result)
+	}
+	policyObject["spec"].(map[string]any)["matchConstraints"].(map[string]any)["namespaceSelector"] = map[string]any{
+		"matchLabels": map[string]any{"track": ""},
+	}
+	if result := evaluate(bindingObject, betaParameter); result.Value != Unknown {
+		t.Fatalf("parameter namespace missing an empty-valued selector key = %#v, want UNKNOWN", result)
 	}
 	explicit := bindingObject["spec"].(map[string]any)["paramRef"].(map[string]any)
 	explicit["namespace"] = "beta"
@@ -732,6 +742,26 @@ func TestServiceExposureCompositionBoundsServiceRouteProduct(t *testing.T) {
 	}
 }
 
+func TestServiceExposureCompositionBoundsRedirectOnlyRouteVisits(t *testing.T) {
+	resources := make([]workloadinterface.IMetadata, 0, 258)
+	for i := 0; i < 129; i++ {
+		resources = append(resources, testResource(map[string]any{
+			"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": fmt.Sprintf("service-%03d", i)},
+			"spec": map[string]any{"selector": map[string]any{"app": "backend"}, "ports": []any{map[string]any{"port": int64(80)}}, "type": "ClusterIP"},
+		}))
+		resources = append(resources, testResource(map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": map[string]any{"namespace": "team", "name": fmt.Sprintf("redirect-%03d", i)},
+			"spec": map[string]any{"rules": []any{map[string]any{"filters": []any{map[string]any{"type": "RequestRedirect", "requestRedirect": map[string]any{}}}}}},
+		}))
+	}
+	session := testSession(resources...)
+	markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement, podRequirement)
+	result := newFullRuntime(session).Evaluate("exposure.serviceWithBackend", map[string]any{})
+	if result.Value != Unknown || result.Reason != "service_exposure_inventory_too_wide" {
+		t.Fatalf("wide service/redirect-only-route product = %#v, want bounded UNKNOWN", result)
+	}
+}
+
 func TestServiceExposureSkipsIneligibleServicesBeforeBackendBudget(t *testing.T) {
 	resources := make([]workloadinterface.IMetadata, 0, 258)
 	for i := 0; i < 129; i++ {
@@ -793,6 +823,21 @@ func TestLabelsContainRequiresSelectorKeyPresence(t *testing.T) {
 	}
 	if !labelsContain(map[string]string{"track": ""}, map[string]string{"track": ""}) {
 		t.Fatal("explicit empty label value should match")
+	}
+}
+
+func TestAdmissionResourcePatternsKeepBaseAndSubresourcesDistinct(t *testing.T) {
+	if admissionResourcePatternMatches("*", "pods/ephemeralcontainers") {
+		t.Fatal("base-resource wildcard unexpectedly matched a Pod subresource")
+	}
+	if !admissionResourcePatternMatches("pods/*", "pods/ephemeralcontainers") {
+		t.Fatal("pods/* did not match the Pod ephemeralcontainers subresource")
+	}
+	if admissionResourcePatternMatches("pods/*", "pods") {
+		t.Fatal("pods/* unexpectedly matched the base Pod resource")
+	}
+	if !admissionResourcePatternMatches("*/*", "pods") || !admissionResourcePatternMatches("*/*", "pods/ephemeralcontainers") {
+		t.Fatal("*/* must match both base resources and subresources")
 	}
 }
 

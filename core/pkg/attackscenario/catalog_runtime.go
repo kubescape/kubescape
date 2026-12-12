@@ -706,10 +706,14 @@ func exposureBackendEntryCountBounded(resources map[string]workloadinterface.IMe
 			count += added
 		case (resource.GetKind() == "HTTPRoute" || resource.GetKind() == "GRPCRoute") && isAPIGroup(resource, "gateway.networking.k8s.io"):
 			added, complete := gatewayBackendEntryCountBounded(resource.GetObject(), remaining)
-			if !complete || added > maxAttackScenarioCatalogNodes-count {
+			// ServiceExposure visits every route for every queried Service before
+			// walking the route's rules. Charge the route itself as well as the
+			// rule/backend work so redirect-only routes cannot evade the product
+			// bound merely because they have no backendRefs.
+			if !complete || count == maxAttackScenarioCatalogNodes || added > maxAttackScenarioCatalogNodes-count-1 {
 				return 0, false
 			}
-			count += added
+			count += 1 + added
 		}
 	}
 	return count, true
@@ -750,7 +754,8 @@ func gatewayBackendEntryCountBounded(object map[string]any, remaining *int) (int
 	if !complete || !found {
 		return 0, complete
 	}
-	count := 0
+	// routeReferencesService visits each rule even when it has no backendRefs.
+	count := len(rules)
 	for _, rawRule := range rules {
 		rule, ok := rawRule.(map[string]any)
 		if !ok {
@@ -1563,12 +1568,7 @@ func (r *KubescapeRuntime) admissionParametersAvailable(
 }
 
 func labelsContainAll(labels, required map[string]string) bool {
-	for key, value := range required {
-		if labels[key] != value {
-			return false
-		}
-	}
-	return true
+	return labelsContain(labels, required)
 }
 
 func admissionRuleTargetsWorkload(operations, groups, resources []string) bool {
@@ -1677,8 +1677,8 @@ func admissionEquivalentWorkloadResource(ruleGroup, ruleResource, actualGroup, a
 }
 
 func admissionWebhookResourceServed(ruleResource, servedResource string) bool {
-	return ruleResource == "*" || ruleResource == "*/*" || ruleResource == servedResource ||
-		(ruleResource == "pods/ephemeralcontainers" && servedResource == "pods")
+	return admissionResourcePatternMatches(ruleResource, servedResource) ||
+		(servedResource == "pods" && admissionResourcePatternMatches(ruleResource, "pods/ephemeralcontainers"))
 }
 
 type admissionWorkloadRule struct {
@@ -1897,7 +1897,7 @@ func admissionValueMatchesBounded(values []string, candidate string, remaining *
 
 func admissionResourceValueMatches(values []string, candidate string) bool {
 	for _, value := range values {
-		if value == "*" || value == "*/*" || value == candidate {
+		if admissionResourcePatternMatches(value, candidate) {
 			return true
 		}
 	}
@@ -1905,27 +1905,36 @@ func admissionResourceValueMatches(values []string, candidate string) bool {
 }
 
 func admissionResourceTargetsWorkload(group, resource string) bool {
-	if resource == "*" || resource == "*/*" {
-		switch group {
-		case "*", "", "apps", "batch", "extensions":
-			return true
-		default:
-			return false
+	for _, resourceGroup := range admissionWorkloadResourceGroups {
+		if group != "*" && group != resourceGroup.group {
+			continue
+		}
+		for _, workloadResource := range resourceGroup.resources {
+			if admissionResourcePatternMatches(resource, workloadResource) {
+				return true
+			}
 		}
 	}
-	if group == "*" {
-		return slices.Contains([]string{"pods", "pods/ephemeralcontainers", "replicationcontrollers", "deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs"}, resource)
+	return false
+}
+
+func admissionResourcePatternMatches(pattern, candidate string) bool {
+	if pattern == "*/*" {
+		return true
 	}
-	switch group {
-	case "":
-		return resource == "pods" || resource == "pods/ephemeralcontainers" || resource == "replicationcontrollers"
-	case "apps", "extensions":
-		return slices.Contains([]string{"deployments", "replicasets", "statefulsets", "daemonsets"}, resource)
-	case "batch":
-		return resource == "jobs" || resource == "cronjobs"
-	default:
+	if pattern == "*" {
+		return !strings.Contains(candidate, "/")
+	}
+	if pattern == candidate {
+		return true
+	}
+	patternResource, patternSubresource, patternHasSubresource := strings.Cut(pattern, "/")
+	candidateResource, candidateSubresource, candidateHasSubresource := strings.Cut(candidate, "/")
+	if !patternHasSubresource || !candidateHasSubresource {
 		return false
 	}
+	return (patternResource == "*" || patternResource == candidateResource) &&
+		(patternSubresource == "*" || patternSubresource == candidateSubresource)
 }
 
 func admissionStringList(rule map[string]any, field string, remaining *int) ([]string, bool, bool) {
