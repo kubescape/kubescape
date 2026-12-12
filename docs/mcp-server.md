@@ -189,6 +189,8 @@ List the vulnerabilities (CVEs) found in a specific manifest: one entry per CVE 
 }
 ```
 
+Successful responses include the shared [vulnerability summary](#vulnerability-summary).
+
 #### `list_vulnerability_matches_for_cve`
 
 Get detailed information about a specific CVE in a manifest, including affected packages and fix information.
@@ -805,6 +807,25 @@ When `async` is `true` (or when a scan exceeds the short synchronous wait window
 The live scanning tools run on-demand scans against the cluster or local files.
 Live scan tools (`run_framework_security_scan`, `scan_controls`, `run_rbac_security_scan`, `run_network_security_scan`) support optional filtering parameters (`min_severity`, `max_severity`, `include_kinds`, `exclude_kinds`, `label_selector`, `exclude_namespaces`, `exclude_controls`), exception parameters (`honor_inline_exceptions`, `exceptions`), and an optional initial page size (`limit`). `scan_workload` supports severity filters (`min_severity`, `max_severity`), `exclude_controls`, exception parameters (`honor_inline_exceptions`, `exceptions`), and `limit` (resource kind, label selector, and namespace exclusion filters are not applicable to single-workload scans). Local scan tools (`scan_local_iac`, `scan_local_iac_controls`, `scan_manifest`) also support `honor_inline_exceptions` and `exceptions` (validated against `--workspace` when configured). Omitting `exclude_controls` or passing `null` leaves all controls eligible for the scan.
 Returned `failed_resources` are prioritized by severity rank descending (`Critical` > `High` > `Medium` > `Low`, with alphabetical resource ID as tie-breaker) before truncation. When more results remain, `truncated` is `true`, and `scan_id` and `next_offset` are returned. Subsequent pages should be fetched using `get_scan_results` with `scan_id` and `offset` set to `next_offset`.
+
+##### Vulnerability summary
+
+Completed `scan_image` and image `get_scan_results` responses and successful
+`list_vulnerabilities_in_manifest` responses from Kubescape's MCP server include
+a `vulnerability_summary` object:
+
+| Field | Scope |
+| --- | --- |
+| `whole_total` | Findings before severity and fixability filters. |
+| `filtered_total` | Matching findings before pagination. |
+| `returned` | Findings in this page. |
+| `severity_counts` | Whole-result counts with lowercase severity keys. `unknown` appears when nonzero. |
+| `fixable_count` | Whole-result count with a known fix. |
+
+Legacy fields remain available with the same meanings. Storage counts its
+deduplicated manifest entries, and image scans count scanner matches. Pending
+scans and errors omit the summary. An oversized image result retains its whole
+and filtered counts even when the cache omits the page rows.
 
 #### `run_framework_security_scan`
 
