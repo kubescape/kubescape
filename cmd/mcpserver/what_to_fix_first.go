@@ -231,6 +231,10 @@ type storedRanking struct {
 	// filteredOut says, for a workload with findings in scope that the
 	// filters left out of the ranking, which filter did.
 	filteredOut map[vulnexposure.Workload]string
+	// summaryErr is why the VulnerabilityManifestSummaries could not be
+	// listed, if they could not: a workload known only through its summary
+	// is then missing from summaries.
+	summaryErr error
 	// notes come from pairing the reports, warnings from the exposure and
 	// identity analyses.
 	notes, warnings []string
@@ -261,13 +265,13 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 	// kubevuln stores only the image's report, which names no workload; the
 	// workload's VulnerabilityManifestSummary is what links it to that report.
 	var summaryNotes []string
-	summaries, err := listManifestSummaries(ctx, ksClient.VulnerabilityManifestSummaries(""))
-	if err != nil {
+	summaries, summaryErr := listManifestSummaries(ctx, ksClient.VulnerabilityManifestSummaries(""))
+	if summaryErr != nil {
 		summaries = nil
-		summaryNotes = append(summaryNotes, fmt.Sprintf("could not list VulnerabilityManifestSummary objects (%v), so workloads that have only their image's report are not ranked", err))
+		summaryNotes = append(summaryNotes, fmt.Sprintf("could not list VulnerabilityManifestSummary objects (%v), so workloads that have only their image's report are not ranked", summaryErr))
 	}
 	findingsByWorkload, notes := findingsFromManifests(manifests.Items, summaries, namespace, minSeverity)
-	out := &storedRanking{manifests: manifests.Items, summaries: summaries, filteredOut: map[vulnexposure.Workload]string{}, notes: append(summaryNotes, notes...)}
+	out := &storedRanking{manifests: manifests.Items, summaries: summaries, filteredOut: map[vulnexposure.Workload]string{}, summaryErr: summaryErr, notes: append(summaryNotes, notes...)}
 
 	// Filter findings before ranking, so counts, total and top_findings all
 	// describe what the caller asked to see. A workload left without findings

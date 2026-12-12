@@ -38,7 +38,7 @@ func createExplainWorkloadRiskTool(ksServer *KubescapeMcpserver) {
 		mcp.WithDescription("Explain why one workload is ranked where it is by what_to_fix_first, and how to make it safer. "+
 			"Returns its rank and score with the points for each signal (severity, loaded, exposure, blast radius, fixable), "+
 			"the objects behind its exposure and blast radius, the vulnerability reports read, every finding (a page at a time, most urgent first), "+
-			"and hardening suggestions from its runtime container profiles (the same as get_configuration_drift, for every container). "+
+			fmt.Sprintf("and hardening suggestions from its runtime container profiles (the same as get_configuration_drift, for every container; at most %d profiles). ", explainMaxProfiles)+
 			"Read-only; it never starts a scan and never applies a suggestion."),
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
@@ -148,6 +148,13 @@ func (ksServer *KubescapeMcpserver) explainWorkloadRisk(ctx context.Context, wan
 	}
 
 	reports, w, found := workloadReports(r.manifests, r.summaries, want)
+	if !found && r.summaryErr != nil {
+		// The workload may be known only through a summary that could not
+		// be read: that is not proof it has no report.
+		return mcpToolError(classifyScanError(r.summaryErr),
+			fmt.Sprintf("no stored vulnerability report names workload %s %s/%s, and VulnerabilityManifestSummary objects could not be listed (%v), so a workload known only through its summary cannot be found", want.Kind, want.Namespace, want.Name, r.summaryErr),
+			map[string]any{"namespace": want.Namespace, "kind": want.Kind, "name": want.Name, "resource_type": "VulnerabilityManifestSummary"})
+	}
 	if !found {
 		return mcpToolError(ErrCodeResourceNotFound,
 			fmt.Sprintf("no stored vulnerability report or VulnerabilityManifestSummary names workload %s %s/%s; what_to_fix_first and list_vulnerability_manifests (level workload) list the workloads Kubescape has reports for", want.Kind, want.Namespace, want.Name),
@@ -171,7 +178,7 @@ func (ksServer *KubescapeMcpserver) explainWorkloadRisk(ctx context.Context, wan
 	}
 	if ranked == nil {
 		// It has reports but is not ranked: say why, rather than guessing.
-		reason := fmt.Sprintf("none of its stored vulnerabilities is %s or more severe; lower min_severity to include them", minSeverity)
+		reason := belowSeverityReason(r, w, minSeverity)
 		if missing := missingSummaryImages(reports); len(missing) > 0 {
 			reason = fmt.Sprintf("the image report its VulnerabilityManifestSummary names is not stored (%s), so it has no findings to rank", strings.Join(missing, ", "))
 		}
@@ -309,6 +316,11 @@ func workloadReports(items []storagev1beta1.VulnerabilityManifest, summaries []s
 	for i := range items {
 		stored[items[i].Namespace+"/"+items[i].Name] = true
 	}
+	// A container without a report of its own is ranked from the image
+	// report the first of its summaries with a stored report names, as
+	// findingsFromManifests does. Only when none of them names a stored
+	// report is the first one's missing report the evidence.
+	viaSummary := map[string]explainReport{}
 	for i := range summaries {
 		s := &summaries[i]
 		sw, isWorkload := workloadFromWlidAnnotation(s.Annotations)
@@ -319,13 +331,23 @@ func workloadReports(items []storagev1beta1.VulnerabilityManifest, summaries []s
 		if !found {
 			w, found = sw, true
 		}
-		covered[container] = true
 		ref := s.Spec.Vulnerabilities.ImageVulnerabilitiesObj
-		out = append(out, explainReport{
+		report := explainReport{
 			Namespace: ref.Namespace, Name: ref.Name, Kind: "image", Container: container,
 			Via:     fmt.Sprintf("VulnerabilityManifestSummary %s/%s", s.Namespace, s.Name),
 			Missing: ref.Name == "" || !stored[ref.Namespace+"/"+ref.Name],
-		})
+		}
+		if !report.Missing {
+			covered[container] = true
+			viaSummary[container] = report
+			continue
+		}
+		if _, seen := viaSummary[container]; !seen {
+			viaSummary[container] = report
+		}
+	}
+	for _, r := range viaSummary {
+		out = append(out, r)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Kind != out[j].Kind {
@@ -414,7 +436,7 @@ func (ksServer *KubescapeMcpserver) hardeningSuggestions(ctx context.Context, c 
 	}
 	var warnings []string
 	if list.Continue != "" {
-		warnings = append(warnings, fmt.Sprintf("workload %s/%s (%s) has more than %d container profiles; only the first %d were read", w.Namespace, w.Kind, w.Name, explainMaxProfiles, explainMaxProfiles))
+		warnings = append(warnings, fmt.Sprintf("workload %s/%s (%s) may have more than %d container profiles; only the first %d were read", w.Namespace, w.Kind, w.Name, explainMaxProfiles, explainMaxProfiles))
 	}
 	for _, item := range list.Items {
 		h := explainProfileHardening{Profile: item.Name, Container: item.Labels[helpersv1.ContainerNameMetadataKey], Suggestions: []explainSuggestion{}}
@@ -438,8 +460,8 @@ func (ksServer *KubescapeMcpserver) hardeningSuggestions(ctx context.Context, c 
 		for _, fix := range fixhandler.DetectProfileDrift(manifest, profile, w.Kind, h.Container, 0) {
 			h.Suggestions = append(h.Suggestions, explainSuggestion{Path: fix.FixPath.Path, Value: fix.FixPath.Value})
 		}
-		if (h.Status != "" && h.Status != helpersv1.Completed) || (h.Completion != "" && h.Completion != helpersv1.Full) {
-			h.Note = "the profile is not complete, so suggestions that rely on something not being observed (a read-only root filesystem, dropping ALL capabilities) are withheld"
+		if fixhandler.ProfileMarkedIncomplete(profile) {
+			h.Note = "the profile is not complete: a read-only root filesystem and dropping ALL capabilities are not suggested, and the capabilities suggested for dropping are those the container has not used so far"
 		}
 		out.Profiles = append(out.Profiles, h)
 	}
@@ -492,4 +514,19 @@ func breakdownFinding(f prioritize.Finding) map[string]string {
 		}
 	}
 	return out
+}
+
+// belowSeverityReason says why a workload with reports has no finding at or
+// above minSeverity: lowering min_severity helps only when a lower supported
+// value would admit one of its findings.
+func belowSeverityReason(r *storedRanking, w vulnexposure.Workload, minSeverity vulnexposure.Severity) string {
+	known, _ := findingsFromManifests(r.manifests, r.summaries, w.Namespace, vulnexposure.SeverityNegligible)
+	if len(known[w]) > 0 {
+		return fmt.Sprintf("none of its stored vulnerabilities is %s or more severe; lower min_severity to include them", minSeverity)
+	}
+	all, _ := findingsFromManifests(r.manifests, r.summaries, w.Namespace, vulnexposure.SeverityUnknown)
+	if len(all[w]) > 0 {
+		return "none of its stored vulnerabilities has a known severity, so none reaches any min_severity"
+	}
+	return "its stored vulnerability reports list no vulnerabilities"
 }

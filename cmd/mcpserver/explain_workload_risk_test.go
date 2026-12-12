@@ -64,6 +64,7 @@ type explainFixture struct {
 	summaries         []storagev1.VulnerabilityManifestSummary
 	profiles          []*storagev1.ContainerProfile
 	profileListStatus int
+	summaryListStatus int
 
 	mu        sync.Mutex
 	selectors []string
@@ -80,6 +81,11 @@ func (f *explainFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		writeExposureManifestPage(w, page)
 	case r.URL.Path == group+"vulnerabilitymanifestsummaries":
+		if f.summaryListStatus != 0 {
+			w.WriteHeader(f.summaryListStatus)
+			_ = json.NewEncoder(w).Encode(metav1.Status{TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"}, Status: metav1.StatusFailure, Code: int32(f.summaryListStatus), Reason: metav1.StatusReasonForbidden, Message: "forbidden"})
+			return
+		}
 		list := &storagev1.VulnerabilityManifestSummaryList{TypeMeta: metav1.TypeMeta{APIVersion: "spdx.softwarecomposition.kubescape.io/v1beta1", Kind: "VulnerabilityManifestSummaryList"}, Items: f.summaries}
 		_ = json.NewEncoder(w).Encode(list)
 	case strings.HasPrefix(r.URL.Path, group+"namespaces/") && strings.Contains(r.URL.Path, "/containerprofiles"):
@@ -429,6 +435,49 @@ func TestExplainWorkloadRiskWorkloadKnownOnlyThroughItsSummary(t *testing.T) {
 }
 
 // rank_among picks the workloads the rank is counted among.
+// When summaries cannot be listed, a workload with no report of its own is
+// not reported as unknown: the error says the summaries could not be read.
+// A workload with its own report is still explained, with the warning.
+func TestExplainWorkloadRiskSummariesUnreadable(t *testing.T) {
+	image := kubevulnImageReport("registry-example-com-web-1-0-abc", "sha-web", wtffMatch("CVE-1", "Critical", "openssl", "3.0.1"))
+	objects := []runtime.Object{deploymentWithContainer("prod", "web"), deploymentWithContainer("prod", "api")}
+	f := &explainFixture{
+		reports:           []*storagev1.VulnerabilityManifest{image, workloadReport("prod", "api", "sha-api", false, "", wtffMatch("CVE-2", "High", "curl", ""))},
+		summaries:         []storagev1.VulnerabilityManifestSummary{manifestSummary("prod", "deployment", "web", "app", image.Name, "")},
+		summaryListStatus: http.StatusForbidden,
+	}
+
+	result := callExplainRaw(t, f, objects, explainArgs("prod", "web", nil))
+	require.True(t, result.IsError)
+	got := toolErrorOf(t, result)
+	require.NotEqual(t, ErrCodeResourceNotFound, got.Code)
+	require.Contains(t, got.Message, "VulnerabilityManifestSummary objects could not be listed")
+
+	out := callExplain(t, f, objects, explainArgs("prod", "api", nil))
+	require.NotNil(t, out.Rank)
+	require.NotEmpty(t, out.Warnings)
+	require.Contains(t, out.Warnings[0], "could not list VulnerabilityManifestSummary objects")
+}
+
+// When two summaries name the same container and the first one's image
+// report is not stored, the ranking uses the second one's report, and so
+// does the evidence.
+func TestExplainWorkloadRiskUsesTheSummaryTheRankingUsed(t *testing.T) {
+	image := kubevulnImageReport("registry-example-com-web-1-0-abc", "sha-web", wtffMatch("CVE-1", "Critical", "openssl", "3.0.1"))
+	stale := manifestSummary("prod", "deployment", "web", "app", "gone", "")
+	current := manifestSummary("prod", "deployment", "web", "app", image.Name, "")
+	current.Name += "-2"
+	f := &explainFixture{reports: []*storagev1.VulnerabilityManifest{image}, summaries: []storagev1.VulnerabilityManifestSummary{stale, current}}
+	objects := []runtime.Object{deploymentWithContainer("prod", "web")}
+
+	out := callExplain(t, f, objects, explainArgs("prod", "web", nil))
+	require.NotNil(t, out.Rank)
+	require.Equal(t, []explainReport{{
+		Namespace: "kubescape", Name: image.Name, Kind: "image", Container: "app",
+		Via: "VulnerabilityManifestSummary prod/deployment-web-app-2",
+	}}, out.Evidence.VulnerabilityReports)
+}
+
 func TestExplainWorkloadRiskRankAmong(t *testing.T) {
 	f := &explainFixture{reports: []*storagev1.VulnerabilityManifest{
 		workloadReport("prod", "a", "sha-a", false, "", wtffMatch("CVE-a", "Critical", "p", "")),
@@ -488,6 +537,18 @@ func TestExplainWorkloadRiskNotRanked(t *testing.T) {
 	out = callExplain(t, f, objects, explainArgs("prod", "web", map[string]any{"min_severity": "Medium"}))
 	require.NotNil(t, out.Rank)
 
+	// A report without any vulnerability, or only ones of unknown severity:
+	// no min_severity would rank it, so the answer does not suggest one.
+	f2 := &explainFixture{reports: []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-1", false, ""),
+	}}
+	out = callExplain(t, f2, objects, explainArgs("prod", "web", map[string]any{"min_severity": "Negligible"}))
+	require.Nil(t, out.Rank)
+	require.Equal(t, "its stored vulnerability reports list no vulnerabilities", out.NotRankedBecause)
+	f2.reports = []*storagev1.VulnerabilityManifest{workloadReport("prod", "web", "sha-1", false, "", wtffMatch("CVE-3", "", "p", ""))}
+	out = callExplain(t, f2, objects, explainArgs("prod", "web", nil))
+	require.Equal(t, "none of its stored vulnerabilities has a known severity, so none reaches any min_severity", out.NotRankedBecause)
+
 	// Its report is stored, but the workload itself is not in the cluster.
 	out = callExplain(t, f, objects, explainArgs("prod", "gone", nil))
 	require.Nil(t, out.Rank)
@@ -528,8 +589,10 @@ func TestExplainWorkloadRiskHardening(t *testing.T) {
 		require.Len(t, out.Hardening.Profiles, 1)
 		h := out.Hardening.Profiles[0]
 		require.Contains(t, h.Note, "not complete")
-		// Dropping capabilities it was never seen using does not rely on
-		// the profile being complete.
+		// The capabilities it has not used so far are still suggested for
+		// dropping, as get_configuration_drift suggests them; the note says
+		// where they come from.
+		require.Contains(t, h.Note, "not used so far")
 		require.Equal(t, []explainSuggestion{
 			{Path: "spec.template.spec.containers[0].securityContext.capabilities.drop", Value: `["NET_ADMIN","SYS_ADMIN"]`},
 		}, h.Suggestions)
@@ -538,6 +601,19 @@ func TestExplainWorkloadRiskHardening(t *testing.T) {
 	// Which container a profile describes comes from its label; without
 	// it only a one-container workload can be compared. A profile that
 	// cannot be compared says so instead of showing an empty list.
+	// The note follows the drift detector: a completion annotation that is
+	// present but empty marks the profile incomplete, as it does there.
+	t.Run("profile with an empty completion", func(t *testing.T) {
+		p := containerProfile("prod", "web", helpersv1.Completed, "")
+		p.Annotations[helpersv1.CompletionMetadataKey] = ""
+		out := callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{p}}, objects, explainArgs("prod", "web", nil))
+		require.Len(t, out.Hardening.Profiles, 1)
+		require.Contains(t, out.Hardening.Profiles[0].Note, "not complete")
+		for _, sug := range out.Hardening.Profiles[0].Suggestions {
+			require.NotContains(t, sug.Path, "readOnlyRootFilesystem")
+		}
+	})
+
 	t.Run("profile that cannot be compared", func(t *testing.T) {
 		unlabeled := containerProfile("prod", "web", helpersv1.Completed, helpersv1.Full)
 		delete(unlabeled.Labels, helpersv1.ContainerNameMetadataKey)
