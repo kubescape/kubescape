@@ -1191,10 +1191,55 @@ func hasReportCiphertext(value string) bool {
 	return false
 }
 
-// isBareMarker reports whether the prefix is followed by nothing, or by
-// whitespace and text with no envelope punctuation.
+var (
+	// plainTextStart matches what follows a mention of the prefix in plain text:
+	// a space, the end of a quotation or an ellipsis.
+	plainTextStart = regexp.MustCompile("^(?:\\s|[\"'`)](?:[^A-Za-z0-9+/]|$)|\\.\\.\\.)")
+	// payloadStart matches the start of a payload: a word with base64 padding,
+	// or a word and a comma with no space after it.
+	payloadStart = regexp.MustCompile(`^(?:[A-Za-z0-9+/]+={1,2}(?:[^A-Za-z0-9+/=]|$)|[^\s,\]]+,[^\s])`)
+	// spacedPayload matches the start of a payload that had spaces or line breaks
+	// in it, once they are removed. An encoded nonce is always 16 characters.
+	spacedPayload = regexp.MustCompile(`^[A-Za-z0-9+/_-]{16}(?:,[A-Za-z0-9+/_-]{0,22}|\]|$)`)
+)
+
+// isBareMarker reports whether the prefix is followed by nothing or by plain
+// text, which may have commas and brackets of its own. Only the text right after
+// the prefix counts.
+//
+// The two cannot always be told apart. An envelope with a space after the prefix
+// that is cut off within its nonce, such as "ENC[AES256_GCM, abc", reads like
+// plain text and is accepted. Plain text in the shape of a payload, such as
+// "ENC[AES256_GCM, a,b", is rejected.
 func isBareMarker(tail string) bool {
-	return tail == "" || (strings.TrimLeft(tail, " \t\r\n") != tail && !strings.ContainsAny(tail, ",]"))
+	if tail == "" {
+		return true
+	}
+	if !plainTextStart.MatchString(tail) {
+		return false
+	}
+	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
+	return !payloadStart.MatchString(text) &&
+		!looksRandom(spacedPayload.FindString(strings.Join(strings.Fields(text), "")))
+}
+
+// looksRandom tells base64 of random bytes from words that are as long. Inside
+// words it is rare for a capital to follow a small letter, or for a letter and a
+// digit to meet. In random base64 it happens every two or three characters.
+func looksRandom(text string) bool {
+	isLower := func(c byte) bool { return c >= 'a' && c <= 'z' }
+	isUpper := func(c byte) bool { return c >= 'A' && c <= 'Z' }
+	isDigit := func(c byte) bool { return c >= '0' && c <= '9' }
+	changes := 0
+	for i := 1; i < len(text); i++ {
+		previous, current := text[i-1], text[i]
+		if isLower(previous) && isUpper(current) ||
+			isDigit(previous) && (isLower(current) || isUpper(current)) ||
+			isDigit(current) && (isLower(previous) || isUpper(previous)) {
+			changes++
+		}
+	}
+	return text != "" && changes*10 >= len(text)
 }
 
 // validateNoEncryptedValues fails closed if any ciphertext remains outside the

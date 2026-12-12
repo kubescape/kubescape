@@ -1686,6 +1686,11 @@ copies in results, and recoverable resource ID references. If ciphertext or an
 irreversible legacy resource ID remains, decryption fails instead of returning
 a partially restored report.
 
+Text that only mentions the `ENC[AES256_GCM,` marker is kept as it is. If what
+follows the marker looks like a damaged encrypted value, decryption fails. A
+value cut off after a space and a few characters cannot be told apart from a
+word, so it is kept as text.
+
 Only fields encrypted by `kubescape scan --encrypt` are restored.
 Metadata pseudonymized with `--hide` cannot be recovered by `kubescape decrypt`.
 Older encrypted reports may contain `ref-<hash>` resource IDs that were written
