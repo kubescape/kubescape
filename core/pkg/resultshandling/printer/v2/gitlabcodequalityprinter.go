@@ -87,9 +87,6 @@ func (cp *GitLabCodeQualityPrinter) ActionPrint(ctx context.Context, opaSessionO
 	if cp == nil {
 		return fmt.Errorf("failed to write gitlab-codequality results: printer is nil")
 	}
-	if err := printer.PrepareOutput(cp.writer); err != nil {
-		return err
-	}
 	if opaSessionObj == nil || opaSessionObj.Report == nil {
 		return fmt.Errorf("gitlab-codequality output is only supported for configuration scanning: image findings have no repository file to anchor to")
 	}
@@ -101,10 +98,14 @@ func (cp *GitLabCodeQualityPrinter) ActionPrint(ctx context.Context, opaSessionO
 	}
 
 	encoded, err := json.MarshalIndent(cp.collectIssues(ctx, opaSessionObj), "", "  ")
-	if err == nil {
-		_, err = cp.writer.Write(encoded)
-	}
 	if err != nil {
+		logger.L().Ctx(ctx).Error("failed to write results in GitLab Code Quality format", helpers.Error(err))
+		return fmt.Errorf("failed to write results in GitLab Code Quality format: %w", err)
+	}
+	if err := printer.PrepareOutput(cp.writer); err != nil {
+		return err
+	}
+	if _, err := cp.writer.Write(encoded); err != nil {
 		logger.L().Ctx(ctx).Error("failed to write results in GitLab Code Quality format", helpers.Error(err))
 		return fmt.Errorf("failed to write results in GitLab Code Quality format: %w", err)
 	}
