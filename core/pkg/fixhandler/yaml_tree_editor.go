@@ -253,7 +253,37 @@ func isListWrapperMap(obj map[string]any) bool {
 
 func collectListIdentities(obj map[string]any) []manifestIdentity {
 	items, _ := obj["items"].([]any)
-	return collectSequenceIdentities(items)
+	listKind, _ := obj["kind"].(string)
+	listAPIVersion, _ := obj["apiVersion"].(string)
+	if listKind == "" || listKind == "List" || !strings.HasSuffix(listKind, "List") {
+		return collectSequenceIdentities(items)
+	}
+
+	itemKind := strings.TrimSuffix(listKind, "List")
+	normalized := make([]any, 0, len(items))
+	for _, raw := range items {
+		var m map[string]any
+		switch v := raw.(type) {
+		case map[string]any:
+			m = make(map[string]any, len(v)+2)
+			for k, val := range v {
+				m[k] = val
+			}
+		case map[any]any:
+			m = stringifyKeys(v)
+		default:
+			normalized = append(normalized, raw)
+			continue
+		}
+		if k, _ := m["kind"].(string); k == "" {
+			m["kind"] = itemKind
+		}
+		if av, _ := m["apiVersion"].(string); av == "" && listAPIVersion != "" {
+			m["apiVersion"] = listAPIVersion
+		}
+		normalized = append(normalized, m)
+	}
+	return collectSequenceIdentities(normalized)
 }
 
 func collectSequenceIdentities(items []any) []manifestIdentity {

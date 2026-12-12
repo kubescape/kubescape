@@ -3,12 +3,14 @@ package fixhandler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -1490,6 +1492,80 @@ func TestPrepareResourcesToFix_ListWithStandaloneDocument(t *testing.T) {
 	patched, _, err := YAMLTreeEditor{}.ApplyFixes(context.Background(), content, toFix)
 	require.NoError(t, err)
 	assert.Contains(t, patched, "kind: List")
+	assert.Contains(t, patched, "privileged: false")
+}
+
+// TestPrepareResourcesToFix_TypedListWithInheritedMetaAndStandaloneDocument
+// verifies the loader-to-apply flow when a v1/PodList contains items that omit
+// kind/apiVersion (inherited from the PodList envelope) followed by a standalone Pod.
+func TestPrepareResourcesToFix_TypedListWithInheritedMetaAndStandaloneDocument(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	content := strings.Join([]string{
+		"apiVersion: v1",
+		"kind: PodList",
+		"items:",
+		"- metadata:",
+		"    name: a",
+		"    namespace: default",
+		"  spec:",
+		"    containers:",
+		"    - name: c",
+		"      image: nginx",
+		"- metadata:",
+		"    name: b",
+		"    namespace: default",
+		"  spec:",
+		"    containers:",
+		"    - name: c",
+		"      image: nginx",
+		"---",
+		"apiVersion: v1",
+		"kind: Pod",
+		"metadata:",
+		"  name: c",
+		"  namespace: default",
+		"spec:",
+		"  containers:",
+		"  - name: c",
+		"    image: nginx",
+	}, "\n") + "\n"
+	manifest := writeManifest(t, dir, "typed_mixed.yaml", content)
+	rel, err := filepath.Rel(dir, manifest)
+	require.NoError(t, err)
+
+	loaded, _, err := cautils.LoadResourcesFromFiles(ctx, manifest, dir, nil)
+	require.NoError(t, err)
+	require.Len(t, loaded[manifest], 3)
+
+	results := make([]resourcesresults.Result, 0, len(loaded[manifest]))
+	for i, workload := range loaded[manifest] {
+		res := reporthandling.NewResource(workload.GetObject())
+		res.Source = &reporthandling.Source{
+			Path:         dir,
+			RelativePath: fmt.Sprintf("%s:%d", rel, i),
+			FileType:     reporthandling.SourceTypeYaml,
+		}
+		results = append(results, resourcesresults.Result{
+			ResourceID:  res.GetID(),
+			RawResource: res,
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				failedControl("C-0057", "Privileged", failedRuleWithFix("spec.containers[0].securityContext.privileged", "false")),
+			},
+		})
+	}
+
+	h := newHandlerForResources(dir, results, nil, false)
+	toFix := h.PrepareResourcesToFix(ctx)
+
+	require.Len(t, toFix, 1)
+	assert.Equal(t, 2, toFix[0].DocumentIndex)
+	assert.Equal(t, "c", toFix[0].Resource.GetName())
+	require.Len(t, h.UnfixedControls(), 2)
+
+	patched, _, err := YAMLTreeEditor{}.ApplyFixes(ctx, content, toFix)
+	require.NoError(t, err)
+	assert.Contains(t, patched, "kind: PodList")
 	assert.Contains(t, patched, "privileged: false")
 }
 
