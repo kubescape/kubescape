@@ -327,6 +327,28 @@ func TestWorkloadTemplateServiceAccountAllowsMissingCollection(t *testing.T) {
 	}
 }
 
+func TestWorkloadTemplateServiceAccountAllowsPinnedWorkloadFromPartialCollection(t *testing.T) {
+	reader := testResource(serviceAccountObject("team", "reader"))
+	role := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+	binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "reader"))
+	deployment := workloadIdentityResource("Deployment", "team", "api", "reader")
+	session := testSession(reader, role, binding, deployment)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	runtime := newFullRuntime(session)
+
+	pinned := runtime.Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"workload": resourceValue(deployment), "verb": "get", "resource": "secrets",
+	})
+	assertFactResult(t, pinned, True, StatusEvaluated, "workload_service_account_rule_allows")
+
+	kindWide := runtime.Evaluate("workload.templateServiceAccountAllows", map[string]any{
+		"kind": "Deployment", "verb": "get", "resource": "secrets",
+	})
+	if kindWide.Value != Unknown || kindWide.Reason != "collection_not_listed:deployments" {
+		t.Fatalf("kind-wide partial collection = %#v, want missing-collection UNKNOWN", kindWide)
+	}
+}
+
 func TestWorkloadTemplateServiceAccountAllowsRejectsUnsupportedQueries(t *testing.T) {
 	session := testSession()
 	markListed(session, rbacRequirements...)
