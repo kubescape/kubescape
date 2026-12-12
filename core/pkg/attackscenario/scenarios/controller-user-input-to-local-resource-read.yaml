@@ -1,0 +1,14 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: controller-user-input-to-local-resource-read
+spec:
+  description: A custom resource contains a local path or traversal-shaped reference, while an actual controller read requires independent evidence.
+  impact: restricted-read-modify
+  steps:
+    - id: custom-resource-has-local-reference
+      require:
+        fact: controller.localResourceReference
+    - id: controller-read-observed
+      require:
+        fact: external.controllerLocalResourceRead

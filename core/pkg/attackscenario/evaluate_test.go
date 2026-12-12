@@ -28,12 +28,20 @@ func (b fixtureBinder) Domain(source string, limit int) Domain {
 	podA := map[string]any{"resource_ref": map[string]any{"kind": "Pod", "namespace": "app", "name": "a"}}
 	podB := map[string]any{"resource_ref": map[string]any{"kind": "Pod", "namespace": "app", "name": "b"}}
 	service := map[string]any{"resource_ref": map[string]any{"kind": "Service", "namespace": "app", "name": "public"}}
+	controller := map[string]any{
+		"workload": map[string]any{
+			"apiVersion": "apps/v1", "kind": "Deployment", "namespace": "tenant-a", "name": "api",
+			"resource_ref": map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "namespace": "tenant-a", "name": "api"},
+		},
+		"resource": map[string]any{"group": "apps", "resource": "deployments"},
+	}
 	values := map[string][]any{
 		"rbac.subjects":                {actor},
 		"rbac.subjectIdentities":       {actor},
 		"rbac.serviceAccounts":         {operator},
 		"rbac.namespaces":              {map[string]any{"namespace": "tenant-a"}},
 		"crd.namespacedKinds":          {crd},
+		"workloads.controllers":        {controller},
 		"network.podPairs":             {map[string]any{"source": podA, "target": podB}},
 		"network.podDeclaredPortFlows": {map[string]any{"source": podA, "target": podB, "port": int64(8443), "protocol": "TCP"}},
 		"posture.serviceControls": {map[string]any{

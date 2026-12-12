@@ -1,0 +1,11 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: cross-namespace-reference-without-delegation-grant
+spec:
+  description: A custom or Gateway API resource contains a cross-namespace reference for which no matching ReferenceGrant is present.
+  impact: restricted-read-modify
+  steps:
+    - id: cross-namespace-reference-lacks-grant
+      require:
+        fact: reference.crossNamespaceWithoutGrant
