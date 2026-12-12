@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 )
 
@@ -430,11 +431,34 @@ func buildSourcePathMap(r *scanReport) map[string]string {
 		if res.ResourceID == "" || res.Source == nil {
 			continue
 		}
+		if isKustomizeDirectorySource(res.Source) {
+			// Recorded as unknown, so the file the other report has for this
+			// resource is not used: it may not exist in this version.
+			paths[res.ResourceID] = ""
+			continue
+		}
 		if rel, ok := normalizeRepoRelativePath(res.Source.RelativePath); ok {
 			paths[res.ResourceID] = rel
 		}
 	}
 	return paths
+}
+
+// isKustomizeDirectorySource reports whether the relative path of a source is the
+// Kustomize directory the resource was rendered from, which the scan reports when
+// it does not know the file. The file type is the same in both cases.
+func isKustomizeDirectorySource(source *resourceSourceInfo) bool {
+	if source.FileType != reporthandling.SourceTypeKustomizeDirectory || source.KustomizeDirectoryName == "" || source.RelativePath == "" {
+		return false
+	}
+	clean := func(p string) string { return path.Clean(strings.ReplaceAll(p, "\\", "/")) }
+	root, directory, relative := clean(source.Path), clean(source.KustomizeDirectoryName), clean(source.RelativePath)
+	if strings.HasPrefix(directory, strings.TrimSuffix(root, "/")+"/") {
+		return directory == path.Join(root, relative)
+	}
+	// The root has its symlinks resolved and the directory does not, so the two
+	// can start differently. The relative path is still how the directory ends.
+	return strings.HasSuffix("/"+directory, "/"+relative)
 }
 
 func normalizeRepoRelativePath(raw string) (string, bool) {
