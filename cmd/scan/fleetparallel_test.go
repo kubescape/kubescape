@@ -121,7 +121,7 @@ func TestFleetE2E_ParallelKeepsExitCodes(t *testing.T) {
 	useTestBinaryForChildren(t)
 
 	t.Run("unreachable cluster", func(t *testing.T) {
-		servers := map[string]string{"alpha": newFakeAPIServerWithPods(t, 3).URL, "dead": deadServerURL(t)}
+		servers := map[string]string{"alpha": newFakeAPIServerWithPods(t, 3).URL, "dead": deadServerURL}
 		run := runFleetE2E(t, servers, "--kube-contexts=alpha,dead", "--parallel=2", "--retries=0")
 		assert.Equal(t, exitIncomplete, run.exitCode)
 		assert.Equal(t, fleet.ClusterScanned, clusterNamed(t, run.report, "alpha").Status)
