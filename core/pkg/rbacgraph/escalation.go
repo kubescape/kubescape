@@ -24,7 +24,10 @@ var superuserGroups = map[string]bool{
 // IsSuperuserSubject reports whether subject is an identity Kubernetes treats
 // as omnipotent without requiring an RBAC binding.
 func IsSuperuserSubject(subject Subject) bool {
-	return subject.Kind == KindGroup && subject.Namespace == "" && superuserGroups[subject.Name]
+	// Group identities are cluster-scoped. Keep this check aligned with the
+	// binding index, which canonicalizes a Group by dropping any supplied
+	// namespace before lookup.
+	return subject.Kind == KindGroup && superuserGroups[subject.Name]
 }
 
 // DirectEscalationEdges returns every one-hop escalation technique subject
@@ -79,7 +82,7 @@ func (idx *Index) directEscalationEdgesForPrimitiveInScope(subject Subject, rule
 		appendEdges(idx.impersonateEdges(rules))
 	case PrimitiveEscalateVerb:
 		var rewrites []roleRewrite
-		for _, edge := range idx.escalateVerbEdges(rules) {
+		for _, edge := range idx.escalateVerbEdgesInScope(rules, scope) {
 			rewrites = append(rewrites, roleRewrite{subject: subject, edge: edge})
 		}
 		candidates = idx.rewriteEdgesInScope(subject, rules, rewrites, additionalNamespaces, scope)
@@ -126,6 +129,11 @@ func (idx *Index) DirectEscalationEdgesForPrimitiveInNamespacesBounded(subject S
 // broad behavior of DirectEscalationEdgesForPrimitiveInNamespacesBounded.
 func (idx *Index) DirectEscalationEdgesForPrimitiveInScopeBounded(subject Subject, rules []ScopedRule, primitive EscalationPrimitive, additionalNamespaces []string, namespace string, clusterOnly bool, maxEdges int) ([]EscalationEdge, bool) {
 	scope := bindingNamespaceRestriction{enabled: namespace != "" || clusterOnly, namespace: namespace}
+	if clusterOnly {
+		// A cluster-only query must never admit a RoleBinding path, even when a
+		// caller also supplied a namespace.
+		scope.namespace = ""
+	}
 	return idx.directEscalationEdgesForPrimitiveInScopeBounded(subject, rules, primitive, additionalNamespaces, scope, maxEdges)
 }
 
@@ -436,7 +444,12 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 		for _, namespace := range namespaces {
 			for _, workload := range serviceAccountWorkloads {
 				resourceNames := 0
+				ruleFieldWork := 0
 				for _, scoped := range rules {
+					// The generator calls ruleGrants for create and patch. Charge
+					// both complete field scans before repeating them for each
+					// namespace/workload pair.
+					ruleFieldWork += 2 * (1 + len(scoped.Rule.Verbs) + len(scoped.Rule.APIGroups) + len(scoped.Rule.Resources))
 					if inEffectIn(scoped, namespace) &&
 						(ruleGrants(scoped.Rule, workload.apiGroup, workload.resource, "create") ||
 							ruleGrants(scoped.Rule, workload.apiGroup, workload.resource, "patch")) {
@@ -445,7 +458,7 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 				}
 				// applyCreatesWorkload indexes patch names once, then probes create
 				// names. Charge both the rule scan and every indexed/probed name.
-				if !consumeProduct(len(rules), 2) || !consume(resourceNames) {
+				if !consume(ruleFieldWork) || !consume(resourceNames) {
 					return false
 				}
 			}
@@ -727,17 +740,22 @@ func rewriteCoverageByScope(rules []ScopedRule, resource string) (map[string]*ro
 }
 
 func rewriteTargetCovered(target RoleTarget, escalateByScope, mutateByScope map[string]*roleCoverage) bool {
-	escalate := escalateByScope[target.Namespace]
-	mutate := mutateByScope[target.Namespace]
+	escalateGlobal, mutateGlobal := (*roleCoverage)(nil), (*roleCoverage)(nil)
 	if target.Kind == "Role" && target.Namespace != "" {
-		escalate = mergeCoverage(escalate, escalateByScope[""])
-		mutate = mergeCoverage(mutate, mutateByScope[""])
+		escalateGlobal = escalateByScope[""]
+		mutateGlobal = mutateByScope[""]
 	}
-	if escalate == nil || mutate == nil {
-		return false
+	return coverageContains(escalateByScope[target.Namespace], escalateGlobal, target.Name) &&
+		coverageContains(mutateByScope[target.Namespace], mutateGlobal, target.Name)
+}
+
+func coverageContains(local, global *roleCoverage, name string) bool {
+	for _, coverage := range []*roleCoverage{local, global} {
+		if coverage != nil && (coverage.unrestricted || coverage.names[name]) {
+			return true
+		}
 	}
-	return (escalate.unrestricted || escalate.names[target.Name]) &&
-		(mutate.unrestricted || mutate.names[target.Name])
+	return false
 }
 
 func (c *roleCoverage) add(rule rbacv1.PolicyRule) {
@@ -804,12 +822,25 @@ func coverageScopes(a, b map[string]*roleCoverage) []string {
 // cluster-scoped "clusterroles" resource type is an unusual enough pattern
 // that this package doesn't attempt to reason about its effect.
 func (idx *Index) escalateVerbEdges(rules []ScopedRule) []EscalationEdge {
+	return idx.escalateVerbEdgesInScope(rules, bindingNamespaceRestriction{})
+}
+
+func (idx *Index) escalateVerbEdgesInScope(rules []ScopedRule, restriction bindingNamespaceRestriction) []EscalationEdge {
 	roleKinds := map[string]string{"clusterroles": "ClusterRole", "roles": "Role"}
 	var edges []EscalationEdge
 	for _, resource := range []string{"clusterroles", "roles"} {
 		escalateByScope, mutateByScope := rewriteCoverageByScope(rules, resource)
+		scopes := coverageScopes(escalateByScope, mutateByScope)
+		if resource == "roles" && restriction.enabled {
+			if restriction.namespace == "" {
+				continue
+			}
+			// A cluster-wide grant on Roles applies in the requested namespace,
+			// even when no namespace-scoped rule created that coverage key.
+			scopes = []string{restriction.namespace}
+		}
 
-		for _, scope := range coverageScopes(escalateByScope, mutateByScope) {
+		for _, scope := range scopes {
 			if resource == "clusterroles" && scope != "" {
 				continue
 			}
@@ -944,6 +975,17 @@ func (idx *Index) bindVerbEdges(subject Subject, rules []ScopedRule, additionalN
 
 func (idx *Index) bindVerbEdgesInScope(subject Subject, rules []ScopedRule, additionalNamespaces []string, scope bindingNamespaceRestriction) []EscalationEdge {
 	var edges []EscalationEdge
+	hasBindRule := false
+	for _, rule := range rules {
+		if ruleGrants(rule.Rule, "rbac.authorization.k8s.io", "clusterroles", "bind") ||
+			ruleGrants(rule.Rule, "rbac.authorization.k8s.io", "roles", "bind") {
+			hasBindRule = true
+			break
+		}
+	}
+	if !hasBindRule {
+		return nil
+	}
 	namespaces := idx.bindingNamespacesInScope(subject, rules, additionalNamespaces, scope)
 
 	for _, sr := range rules {

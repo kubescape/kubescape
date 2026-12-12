@@ -24,6 +24,9 @@ func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []r
 }
 
 func (idx *Index) rewriteEdgesInScope(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string, scope bindingNamespaceRestriction) []escalationCandidate {
+	if len(rewrites) == 0 {
+		return nil
+	}
 	var candidates []escalationCandidate
 	namespaces := idx.bindingNamespacesInScope(subject, rules, additionalNamespaces, scope)
 	createAccess := newRewriteBindingCreateAccess(rules)
@@ -73,11 +76,15 @@ func (idx *Index) rewriteEdgesInScope(subject Subject, rules []ScopedRule, rewri
 					}
 					break
 				}
-				for _, key := range slices.Sorted(maps.Keys(idx.roles)) {
-					role := idx.roles[key]
-					if !scope.allows(role.Namespace) {
-						continue
+				roleKeys := make([]string, 0, len(idx.roles))
+				for key, role := range idx.roles {
+					if scope.allows(role.Namespace) {
+						roleKeys = append(roleKeys, key)
 					}
+				}
+				slices.Sort(roleKeys)
+				for _, key := range roleKeys {
+					role := idx.roles[key]
 					if e.Target.Covers("Role", role.Namespace, role.Name) {
 						add(RoleTarget{Kind: "Role", Namespace: role.Namespace, Name: role.Name})
 					}

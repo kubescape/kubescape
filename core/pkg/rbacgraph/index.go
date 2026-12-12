@@ -1,6 +1,7 @@
 package rbacgraph
 
 import (
+	"maps"
 	"slices"
 	"sort"
 
@@ -80,6 +81,12 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	for i := range roles {
 		r := &roles[i]
 		idx.roles[roleKey(r.Namespace, r.Name)] = r
+	}
+	// Build secondary indexes from the canonical identity map. If collection
+	// supplied conflicting versions of one Role, downstream lookups must not
+	// retain a superseded definition that the primary map discarded.
+	for _, key := range slices.Sorted(maps.Keys(idx.roles)) {
+		r := idx.roles[key]
 		idx.rolesByName[r.Name] = append(idx.rolesByName[r.Name], r)
 	}
 	for i := range clusterRoles {
@@ -196,7 +203,7 @@ func roleKey(namespace, name string) string {
 // RoleBinding or ClusterRoleBinding that names it as a subject -- the
 // rules subject holds without needing any escalation technique.
 func (idx *Index) DirectRules(subject Subject) []ScopedRule {
-	rules, _ := idx.directRules(subject, -1, false)
+	rules, _, _ := idx.directRules(subject, -1, false)
 	return rules
 }
 
@@ -210,6 +217,14 @@ func (idx *Index) DirectRules(subject Subject) []ScopedRule {
 // A ClusterRole granted through RoleBindings in different namespaces remains
 // distinct because the effective namespace is part of the grant identity.
 func (idx *Index) DirectRulesBounded(subject Subject, maxRules int) ([]ScopedRule, bool) {
+	rules, truncated, _ := idx.DirectRulesBoundedWithWork(subject, maxRules)
+	return rules, truncated
+}
+
+// DirectRulesBoundedWithWork also reports binding visits plus returned rule
+// payloads consumed by a successful lookup. Callers that share a larger work
+// budget can therefore debit complete empty and deduplicated searches too.
+func (idx *Index) DirectRulesBoundedWithWork(subject Subject, maxRules int) ([]ScopedRule, bool, int) {
 	return idx.directRulesInScope(subject, maxRules, true, directRuleScope{})
 }
 
@@ -219,6 +234,13 @@ func (idx *Index) DirectRulesBounded(subject Subject, maxRules int) ([]ScopedRul
 // excludes every RoleBinding. Binding index visits still consume the budget,
 // including visits skipped by the scope filter.
 func (idx *Index) DirectRulesForScopeBounded(subject Subject, namespace string, clusterOnly bool, maxRules int) ([]ScopedRule, bool) {
+	rules, truncated, _ := idx.DirectRulesForScopeBoundedWithWork(subject, namespace, clusterOnly, maxRules)
+	return rules, truncated
+}
+
+// DirectRulesForScopeBoundedWithWork is the scoped counterpart of
+// DirectRulesBoundedWithWork.
+func (idx *Index) DirectRulesForScopeBoundedWithWork(subject Subject, namespace string, clusterOnly bool, maxRules int) ([]ScopedRule, bool, int) {
 	return idx.directRulesInScope(subject, maxRules, true, directRuleScope{namespace: namespace, clusterOnly: clusterOnly})
 }
 
@@ -361,10 +383,24 @@ func (idx *Index) DirectRulesBatchBounded(subjects []Subject, maxWork int) map[S
 // eligible, and the shared visit/work budget has the same meaning as in
 // DirectRulesBatchBounded.
 func (idx *Index) DirectRulesBatchForNamespacesBounded(subjects []Subject, namespaces map[Subject]string, maxWork int) map[Subject]BoundedDirectRules {
-	return idx.directRulesBatchInScopesBounded(subjects, namespaces, maxWork)
+	scopes := make(map[Subject]directRuleScope, len(namespaces))
+	for subject, namespace := range namespaces {
+		scopes[subject] = directRuleScope{namespace: namespace}
+	}
+	return idx.directRulesBatchInScopesBounded(subjects, scopes, maxWork)
 }
 
-func (idx *Index) directRulesBatchInScopesBounded(subjects []Subject, namespaces map[Subject]string, maxWork int) map[Subject]BoundedDirectRules {
+// DirectRulesBatchForScopeBounded applies one shared permission-query scope
+// before any RoleBinding payload is expanded.
+func (idx *Index) DirectRulesBatchForScopeBounded(subjects []Subject, namespace string, clusterOnly bool, maxWork int) map[Subject]BoundedDirectRules {
+	scopes := make(map[Subject]directRuleScope, len(subjects))
+	for _, subject := range subjects {
+		scopes[subject] = directRuleScope{namespace: namespace, clusterOnly: clusterOnly}
+	}
+	return idx.directRulesBatchInScopesBounded(subjects, scopes, maxWork)
+}
+
+func (idx *Index) directRulesBatchInScopesBounded(subjects []Subject, scopes map[Subject]directRuleScope, maxWork int) map[Subject]BoundedDirectRules {
 	results := make(map[Subject]BoundedDirectRules, len(subjects))
 	if maxWork <= 0 {
 		for _, subject := range subjects {
@@ -380,10 +416,7 @@ func (idx *Index) directRulesBatchInScopesBounded(subjects []Subject, namespaces
 			continue
 		}
 		seenSubjects[subject] = struct{}{}
-		scope := directRuleScope{}
-		if namespace, scoped := namespaces[subject]; scoped {
-			scope.namespace = namespace
-		}
+		scope := scopes[subject]
 		states = append(states, &directRulesBatchState{
 			subject: subject,
 			keys:    directBindingSubjectKeys(subject),
@@ -391,7 +424,7 @@ func (idx *Index) directRulesBatchInScopesBounded(subjects []Subject, namespaces
 			seen:    make(map[directGrantKey]struct{}),
 		})
 	}
-	sort.Slice(states, func(i, j int) bool { return states[i].subject.String() < states[j].subject.String() })
+	sort.Slice(states, func(i, j int) bool { return subjectLess(states[i].subject, states[j].subject) })
 	allStates := append([]*directRulesBatchState(nil), states...)
 
 	remaining := maxWork
@@ -419,7 +452,7 @@ func (idx *Index) directRulesBatchInScopesBounded(subjects []Subject, namespaces
 			if pending[i].pendingRuleCount() != pending[j].pendingRuleCount() {
 				return pending[i].pendingRuleCount() < pending[j].pendingRuleCount()
 			}
-			return pending[i].subject.String() < pending[j].subject.String()
+			return subjectLess(pending[i].subject, pending[j].subject)
 		})
 		for _, state := range pending {
 			if remaining <= 0 {
@@ -434,6 +467,9 @@ func (idx *Index) directRulesBatchInScopesBounded(subjects []Subject, namespaces
 	}
 
 	for _, state := range allStates {
+		if state.pendingRuleCount() == 0 && !state.hasRemainingBinding(idx) {
+			state.completed = true
+		}
 		if !state.completed || state.pendingRuleCount() > 0 {
 			state.result.Truncated = true
 		}
@@ -462,11 +498,21 @@ func (scope directRuleScope) allowsRoleBinding(namespace string) bool {
 	return scope.namespace == "" || scope.namespace == namespace
 }
 
-func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants bool) ([]ScopedRule, bool) {
+func subjectLess(left, right Subject) bool {
+	if left.Kind != right.Kind {
+		return left.Kind < right.Kind
+	}
+	if left.Namespace != right.Namespace {
+		return left.Namespace < right.Namespace
+	}
+	return left.Name < right.Name
+}
+
+func (idx *Index) directRules(subject Subject, maxRules int, deduplicateGrants bool) ([]ScopedRule, bool, int) {
 	return idx.directRulesInScope(subject, maxRules, deduplicateGrants, directRuleScope{})
 }
 
-func (idx *Index) directRulesInScope(subject Subject, maxRules int, deduplicateGrants bool, scope directRuleScope) ([]ScopedRule, bool) {
+func (idx *Index) directRulesInScope(subject Subject, maxRules int, deduplicateGrants bool, scope directRuleScope) ([]ScopedRule, bool, int) {
 	var out []ScopedRule
 	var seen map[directGrantKey]struct{}
 	var seenRoleBindings map[*rbacv1.RoleBinding]struct{}
@@ -515,7 +561,7 @@ func (idx *Index) directRulesInScope(subject Subject, maxRules int, deduplicateG
 	for _, subjectKey := range directBindingSubjectKeys(subject) {
 		for _, crb := range idx.clusterRoleBindingsBySubject[subjectKey] {
 			if !visitBindingEntry() {
-				return nil, true
+				return nil, true, bindingEntriesVisited + len(out)
 			}
 			if !deduplicateGrants {
 				if _, duplicate := seenClusterRoleBindings[crb]; duplicate {
@@ -525,7 +571,7 @@ func (idx *Index) directRulesInScope(subject Subject, maxRules int, deduplicateG
 			}
 			if cr, ok := idx.clusterRoles[crb.RoleRef.Name]; ok {
 				if !appendGrant(directGrantKey{kind: "ClusterRole", name: cr.Name}, cr.Rules) {
-					return nil, true
+					return nil, true, bindingEntriesVisited + len(out)
 				}
 			}
 		}
@@ -533,7 +579,7 @@ func (idx *Index) directRulesInScope(subject Subject, maxRules int, deduplicateG
 	for _, subjectKey := range directBindingSubjectKeys(subject) {
 		for _, rb := range idx.roleBindingsBySubject[subjectKey] {
 			if !visitBindingEntry() {
-				return nil, true
+				return nil, true, bindingEntriesVisited + len(out)
 			}
 			if !scope.allowsRoleBinding(rb.Namespace) {
 				continue
@@ -548,19 +594,19 @@ func (idx *Index) directRulesInScope(subject Subject, maxRules int, deduplicateG
 			case "Role":
 				if r, ok := idx.roles[roleKey(rb.Namespace, rb.RoleRef.Name)]; ok {
 					if !appendGrant(directGrantKey{kind: "Role", name: r.Name, namespace: rb.Namespace}, r.Rules) {
-						return nil, true
+						return nil, true, bindingEntriesVisited + len(out)
 					}
 				}
 			case "ClusterRole":
 				if cr, ok := idx.clusterRoles[rb.RoleRef.Name]; ok {
 					if !appendGrant(directGrantKey{kind: "ClusterRole", name: cr.Name, namespace: rb.Namespace}, cr.Rules) {
-						return nil, true
+						return nil, true, bindingEntriesVisited + len(out)
 					}
 				}
 			}
 		}
 	}
-	return out, false
+	return out, false, bindingEntriesVisited + len(out)
 }
 
 func directBindingSubjectKeys(subject Subject) []Subject {

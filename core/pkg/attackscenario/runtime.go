@@ -1247,7 +1247,7 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 	var uncertain []any
 	uncertainEvidenceTruncated := false
 	resourceNameRequired := false
-	directRules, truncated := r.rbac.DirectRulesBounded(subject, maxAttackScenarioRBACEscalationNodes)
+	directRules, truncated := r.rbac.DirectRulesForScopeBounded(subject, query.namespace, query.scope == "cluster", maxAttackScenarioRBACEscalationNodes)
 	if truncated {
 		return unknownFact("rbac_direct_rule_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
 	}
@@ -1283,7 +1283,7 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 	for target := range targetSubjectSet {
 		targetSubjects = append(targetSubjects, target)
 	}
-	targetRuleBatch := r.rbac.DirectRulesBatchBounded(targetSubjects, maxAttackScenarioRBACEscalationNodes)
+	targetRuleBatch := r.rbac.DirectRulesBatchForScopeBounded(targetSubjects, query.namespace, query.scope == "cluster", maxAttackScenarioRBACEscalationNodes)
 	targetRuleBudgetReached := false
 	targetRuleQueryCache := make(map[rbacgraph.Subject]targetRuleQueryResult)
 	targetRuleEvidenceRecorded := make(map[rbacgraph.Subject]bool)
