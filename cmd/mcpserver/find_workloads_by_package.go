@@ -10,6 +10,7 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
 	"github.com/kubescape/kubescape/v4/core/pkg/vulnexposure"
+	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -19,6 +20,7 @@ const (
 )
 
 const findWorkloadsByPackageNote = "One row per workload container and package version. " +
+	"A package matches by its installed name or by a source (upstream) package name, so openssl also finds libssl3 on Debian/Ubuntu. " +
 	"The tool reads the vulnerability reports Kubescape stored, which list packages with a recorded vulnerability, not every installed package: " +
 	"a package with no recorded vulnerability has no row, and an empty answer does not prove that no workload runs the package. " +
 	"vulnerabilities counts each vulnerability Kubescape stored for the package once, whatever its severity. " +
@@ -30,11 +32,12 @@ func createFindWorkloadsByPackageTool(ksServer *KubescapeMcpserver) {
 		mcp.WithDescription("Answer \"which workloads run package X, and is it loaded?\" from the vulnerability reports Kubescape has already stored, "+
 			"for example after a new advisory for a widely used library. "+
 			"Returns one row per workload container and package version, with the number of stored vulnerabilities in that package and whether the package is loaded at runtime. "+
+			"It matches the installed package name or a source (upstream) package name, so openssl also finds libssl3 on Debian/Ubuntu. "+
 			"It only sees packages with a recorded vulnerability in those reports, so an empty answer does not prove that no workload runs the package. "+
 			"Read-only; it never starts a scan. Use namespace and version to narrow the answer rather than raising limit."),
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
-		mcp.WithString("package", mcp.Required(), mcp.Description("Package name to look for (case-insensitive), e.g. openssl")),
+		mcp.WithString("package", mcp.Required(), mcp.Description("Package name to look for (case-insensitive): the installed package name or a source (upstream) package name, e.g. openssl also matches libssl3 on Debian/Ubuntu")),
 		mcp.WithString("version", mcp.Description("Only match this version or versions that start with it, e.g. 3.0 matches 3.0.7 (optional)")),
 		mcp.WithString("namespace", mcp.Description("Only search workloads in this namespace (optional; omit for the whole cluster)")),
 		mcp.WithNumber("limit", mcp.Description(fmt.Sprintf("How many workload rows to return, 1 to %d (default %d)", findWorkloadsMaxLimit, findWorkloadsDefaultLimit))),
@@ -121,6 +124,33 @@ func loadedRank(l prioritize.Loaded) int {
 	return 0
 }
 
+// installedPackagesMatching returns the lowercased names of the packages that
+// the stored reports record as the queried package, either under that name
+// themselves or as a source (upstream) package. kubevuln records the source
+// package in artifact.upstreams: on Debian/Ubuntu the OpenSSL library is the
+// libssl3 package, built from the openssl source package, so "openssl" must
+// find it. Matching collects installed names from every report, so a copy of
+// the artifact that omits the upstream still matches once any report names it.
+func installedPackagesMatching(manifests []storagev1beta1.VulnerabilityManifest, packageName string) map[string]bool {
+	packages := map[string]bool{}
+	for i := range manifests {
+		for _, match := range manifests[i].Spec.Payload.Matches {
+			artifact := match.Artifact
+			matched := strings.EqualFold(artifact.Name, packageName)
+			for _, upstream := range artifact.Upstreams {
+				if strings.EqualFold(upstream.Name, packageName) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				packages[strings.ToLower(artifact.Name)] = true
+			}
+		}
+	}
+	return packages
+}
+
 func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, packageName, versionPrefix, namespace string, limit int) *mcp.CallToolResult {
 	ksClient, err := ksServer.getKsClient()
 	if err != nil {
@@ -145,10 +175,11 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 	findingsByWorkload, manifestNotes := findingsFromManifests(manifests.Items, summaries, namespace, vulnexposure.SeverityUnknown)
 	notes = append(notes, manifestNotes...)
 
+	matchedPackages := installedPackagesMatching(manifests.Items, packageName)
 	rows := map[packageRowKey]*packageRow{}
 	for w, findings := range findingsByWorkload {
 		for _, f := range findings {
-			if !strings.EqualFold(f.Package, packageName) {
+			if !matchedPackages[strings.ToLower(f.Package)] {
 				continue
 			}
 			if versionPrefix != "" && !strings.HasPrefix(f.Version, versionPrefix) {

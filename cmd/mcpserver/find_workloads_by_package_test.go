@@ -363,3 +363,32 @@ func TestFindWorkloadsByPackageEmptyResultExplainsItsScope(t *testing.T) {
 	require.Contains(t, out.Note, "does not prove")
 	require.Contains(t, out.Note, "recorded vulnerability")
 }
+
+// On Debian/Ubuntu the OpenSSL library is the libssl3 package, built from the
+// openssl source package, and kubevuln records the source in
+// artifact.upstreams. Asking for openssl must find the workload running
+// libssl3, and version must still narrow the installed version.
+func TestFindWorkloadsByPackageMatchesSourcePackage(t *testing.T) {
+	libssl := wtffMatch("CVE-2026-1000", "Critical", "libssl3", "")
+	libssl.Artifact.Version = "3.0.11"
+	libssl.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "openssl", Version: "9.9.9"}}
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", libssl),
+		imageReport("sha-web", libssl),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "OpenSSL"})
+	require.Equal(t, 1, out.Total)
+	item := findWorkloadByName(t, out, "web")
+	require.Equal(t, "3.0.11", item.Version)
+	require.Equal(t, "yes", item.Loaded)
+	require.Equal(t, 1, item.Vulnerabilities)
+
+	// version narrows the installed package, not the recorded upstream.
+	require.Equal(t, 1, callFindWorkloads(t, reports, map[string]any{"package": "openssl", "version": "3.0"}).Total)
+	require.Equal(t, 0, callFindWorkloads(t, reports, map[string]any{"package": "openssl", "version": "9.9"}).Total)
+
+	// the installed name still matches, and an unrelated name does not.
+	require.Equal(t, 1, callFindWorkloads(t, reports, map[string]any{"package": "libssl3"}).Total)
+	require.Equal(t, 0, callFindWorkloads(t, reports, map[string]any{"package": "zlib"}).Total)
+}
