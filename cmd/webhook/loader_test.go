@@ -165,6 +165,57 @@ func TestAnalyzeLocalInputs_JSONStreamAndList(t *testing.T) {
 	assert.Equal(t, "ConfigMap", report.Analysis.Skipped[0].Kind)
 }
 
+func TestAnalyzeLocalInputs_CustomKindEndingInListIsNotAListWrapper(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "access-list.yaml")
+	require.NoError(t, os.WriteFile(p, []byte(`apiVersion: security.example.com/v1
+kind: AccessList
+metadata:
+  name: production
+  namespace: default
+`), 0o600))
+
+	report, _, err := analyzeLocalInputs(nil, []string{p}, nil)
+	require.NoError(t, err)
+	require.Len(t, report.Analysis.Skipped, 1)
+	assert.Equal(t, "security.example.com/v1", report.Analysis.Skipped[0].APIVersion)
+	assert.Equal(t, "AccessList", report.Analysis.Skipped[0].Kind)
+	assert.Equal(t, 1, report.Analysis.Skipped[0].Count)
+}
+
+func TestAnalyzeLocalInputs_CustomKindEndingInListWithIdentityAndItemsIsNotAListWrapper(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		identity string
+	}{
+		{name: "name", identity: "name: production"},
+		{name: "generateName", identity: "generateName: prod-"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "access-list.yaml")
+			require.NoError(t, os.WriteFile(p, []byte(fmt.Sprintf(`apiVersion: security.example.com/v1
+kind: AccessList
+metadata:
+  %s
+  namespace: default
+items:
+  - apiVersion: v1
+    kind: Pod
+    metadata:
+      name: nested
+      namespace: default
+`, tc.identity)), 0o600))
+
+			report, _, err := analyzeLocalInputs(nil, []string{p}, nil)
+			require.NoError(t, err)
+			require.Len(t, report.Analysis.Workloads, 0)
+			require.Len(t, report.Analysis.Skipped, 1)
+			assert.Equal(t, "security.example.com/v1", report.Analysis.Skipped[0].APIVersion)
+			assert.Equal(t, "AccessList", report.Analysis.Skipped[0].Kind)
+			assert.Equal(t, 1, report.Analysis.Skipped[0].Count)
+		})
+	}
+}
+
 func TestAnalyzeLocalInputs_Errors(t *testing.T) {
 	t.Run("empty directory", func(t *testing.T) {
 		_, _, err := analyzeLocalInputs(nil, []string{t.TempDir()}, nil)
