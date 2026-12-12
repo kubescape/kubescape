@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cpu-above-max
+spec:
+  containers:
+    - name: app
+      image: nginx:1.25
+      resources:
+        requests:
+          cpu: 6 # Above the bundle's cpuRequestMax (5)
+          memory: 256Mi
+        limits:
+          cpu: 8 # Above the bundle's cpuLimitMax (5)
+          memory: 512Mi
