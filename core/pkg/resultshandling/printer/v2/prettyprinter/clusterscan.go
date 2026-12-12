@@ -78,6 +78,9 @@ func (cp *ClusterPrinter) printTopWorkloads(topWorkloadsByScore []reporthandling
 	cautils.SimpleDisplay(cp.writer, highStakesWlsText)
 
 	for i, wl := range topWorkloadsByScore {
+		if wl == nil {
+			continue
+		}
 		ns := wl.GetNamespace()
 		name := wl.GetName()
 		kind := wl.GetKind()

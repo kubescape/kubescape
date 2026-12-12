@@ -58,3 +58,14 @@ func TestBindingSubjectEntryCountBounded(t *testing.T) {
 		})
 	}
 }
+
+func TestNewIndexDropsEmptyBindings(t *testing.T) {
+	index := NewIndex(nil, nil,
+		[]rbacv1.RoleBinding{{}, {Subjects: []rbacv1.Subject{{Kind: "User", Name: "alice"}}}},
+		[]rbacv1.ClusterRoleBinding{{}, {Subjects: []rbacv1.Subject{{Kind: "Group", Name: "developers"}}}},
+		nil,
+	)
+	if len(index.roleBindings) != 1 || len(index.clusterRoleBindings) != 1 {
+		t.Fatalf("retained bindings = %d role, %d cluster; want only non-empty bindings", len(index.roleBindings), len(index.clusterRoleBindings))
+	}
+}

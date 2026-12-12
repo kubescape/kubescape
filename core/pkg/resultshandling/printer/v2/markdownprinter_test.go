@@ -294,7 +294,7 @@ func TestMarkdownPrinter_ActionPrint_FailedSection(t *testing.T) {
 	assert.Contains(t, out, "### Privileged container")
 	assert.Contains(t, out, "Remove privilegedContainer: true from your pod spec", "remediation text missing")
 	assert.Contains(t, out, "[View documentation]", "control URL link missing")
-	assert.Contains(t, out, "hub.armosec.io/docs/c-0057", "control URL must include lowercase ID")
+	assert.Contains(t, out, "kubescape.io/docs/controls/c-0057/", "control URL must include lowercase ID")
 }
 
 func TestMarkdownPrinter_ActionPrint_MultilineRemediationStaysQuoted(t *testing.T) {

@@ -1,0 +1,220 @@
+# Kubescape Language Server (LSP)
+
+`kubescape lsp` runs a Language Server Protocol (LSP) server over standard input and output (`stdio`). Any editor with LSP support — including **Neovim**, **Zed**, and **VS Code** — can connect to it to get inline Kubescape security diagnostics, hover documentation, and one-click Quick Fixes directly while editing Kubernetes manifests.
+
+All scanning runs locally against your workspace files (or unsaved editor buffers with `--scan-on-change`); **no cluster is contacted**.
+
+---
+
+## Features
+
+- **Inline diagnostics**: Failed Kubescape controls appear directly on the offending YAML lines with severity mapped from Kubescape control scores (Critical/High → Error, Medium → Warning, Low → Info).
+- **Hover documentation**: Hovering over a finding displays a Markdown card with the control ID and documentation link, severity, workload, failed/fix paths, and remediation guidance.
+- **Quick Fixes & Fix All**: Supports `quickfix` (and `quickfix.kubescape`) for individual controls as well as `source.fixAll` (and `source.fixAll.kubescape`) to apply all auto-fixable remediations in memory without silently mutating files on disk.
+- **Live scanning while typing (`--scan-on-change`)**: Stages unsaved edits into a temporary overlay and scans on a debounce timer without writing to your workspace.
+- **Dynamic multi-root workspaces**: Supports `workspaceFolders`, `rootUri`, `rootPath`, and `workspace/didChangeWorkspaceFolders` notifications.
+
+---
+
+## Prerequisites
+
+- `kubescape` installed and available on your `PATH` (or note its absolute path via `which kubescape`). See the [Installation Guide](installation.md).
+- Verify your binary includes the `lsp` subcommand:
+
+```bash
+kubescape lsp --help
+```
+
+---
+
+## CLI Flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--debounce <duration>` | `500ms` | Wait time after the last save (or edit when `--scan-on-change` is set) before scanning. |
+| `--scan-on-change` | `false` | Trigger debounced scans on unsaved buffer edits in addition to file saves. |
+| `--frameworks <list>` | `workloadscan,allcontrols` *(when neither `--frameworks` nor `--controls` is set)* | Comma-separated frameworks to evaluate (for example `nsa,mitre`). If `--controls` is set without `--frameworks`, only the specified controls are evaluated. |
+| `--controls <list>` | *(none)* | Comma-separated control IDs to evaluate (for example `C-0017,C-0013`). |
+| `--exclude-controls <list>` | *(none)* | Comma-separated control IDs to exclude from scans. |
+
+> **Protocol note:** Standard output (`stdout`) carries only LSP JSON-RPC frames. All Kubescape logs are redirected to standard error (`stderr`).
+
+---
+
+## Editor Setup
+
+### Neovim
+
+#### Neovim 0.11+ (native `vim.lsp.config`)
+
+Add the following to your `init.lua` (or place the table in `~/.config/nvim/lsp/kubescape.lua` and call `vim.lsp.enable('kubescape')`):
+
+```lua
+vim.lsp.config('kubescape', {
+  cmd = { 'kubescape', 'lsp', '--scan-on-change' },
+  filetypes = { 'yaml', 'yaml.docker-compose' },
+  root_markers = { '.git', 'kustomization.yaml', 'Chart.yaml' },
+})
+
+vim.lsp.enable('kubescape')
+```
+
+#### Neovim 0.10 (using `vim.lsp.start`)
+
+```lua
+vim.api.nvim_create_autocmd('FileType', {
+  pattern = { 'yaml' },
+  callback = function(args)
+    vim.lsp.start({
+      name = 'kubescape',
+      cmd = { 'kubescape', 'lsp', '--scan-on-change' },
+      root_dir = vim.fs.root(args.buf, { '.git', 'kustomization.yaml', 'Chart.yaml' }),
+    })
+  end,
+})
+```
+
+#### Useful Neovim keymaps
+
+- **Hover card:** `K` (`vim.lsp.buf.hover()`)
+- **Quick Fix menu:** `gra` or `<leader>ca` (`vim.lsp.buf.code_action()`)
+- **Fix all auto-fixable Kubescape findings in the current file:**
+
+```lua
+vim.keymap.set('n', '<leader>kf', function()
+  vim.lsp.buf.code_action({
+    context = { only = { 'source.fixAll.kubescape' }, diagnostics = {} },
+    apply = true,
+  })
+end, { desc = 'Kubescape: Fix all auto-fixable issues' })
+```
+
+---
+
+### Zed
+
+Zed binds third-party language servers to languages through a [Zed language extension](https://zed.dev/docs/extensions/languages) (written in Rust and compiled to WebAssembly). Once the extension is installed, you can optionally customize the `kubescape` binary path and CLI flags in `settings.json`.
+
+#### 1. Create and install a local Kubescape Zed dev extension
+
+Install the Rust toolchain with the `wasm32-wasip1` target (`rustup target add wasm32-wasip1`), then create a directory (for example `~/zed-kubescape-lsp`) with the following three files:
+
+**`extension.toml`**
+
+```toml
+id = "kubescape-lsp"
+name = "Kubescape LSP"
+version = "0.1.0"
+schema_version = 1
+authors = ["Kubescape"]
+description = "Kubescape security diagnostics and quick fixes for Kubernetes YAML"
+
+[language_servers.kubescape]
+name = "Kubescape"
+languages = ["YAML"]
+```
+
+**`Cargo.toml`**
+
+```toml
+[package]
+name = "kubescape-lsp"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"
+```
+
+**`src/lib.rs`**
+
+```rust
+use zed_extension_api::{self as zed, Result};
+
+struct KubescapeExtension;
+
+impl zed::Extension for KubescapeExtension {
+    fn new() -> Self {
+        Self
+    }
+
+    fn language_server_command(
+        &mut self,
+        _language_server_id: &zed::LanguageServerId,
+        worktree: &zed::Worktree,
+    ) -> Result<zed::Command> {
+        let path = worktree
+            .which("kubescape")
+            .ok_or_else(|| "kubescape binary not found on PATH".to_string())?;
+        Ok(zed::Command {
+            command: path,
+            args: vec!["lsp".to_string()],
+            env: Default::default(),
+        })
+    }
+}
+
+zed::register_extension!(KubescapeExtension);
+```
+
+In Zed, open the Command Palette (`Cmd+Shift+P` / `Ctrl+Shift+P`), run **`zed: install dev extension`**, and select the `~/zed-kubescape-lsp` directory. See Zed's [Developing Extensions guide](https://zed.dev/docs/extensions/developing-extensions) for full extension workflow details.
+
+#### 2. Optional: customize flags or binary path in Zed `settings.json`
+
+After installing the extension above, you can optionally override the `kubescape` binary path, pass extra flags (such as `--scan-on-change`), or enable `source.fixAll.kubescape` on format in `settings.json` (`Cmd+,` / `Ctrl+,` or `.zed/settings.json` per project):
+
+```json
+{
+  "languages": {
+    "YAML": {
+      "language_servers": ["kubescape", "..."],
+      "code_actions_on_format": {
+        "source.fixAll.kubescape": true
+      }
+    }
+  },
+  "lsp": {
+    "kubescape": {
+      "binary": {
+        "path": "/usr/local/bin/kubescape",
+        "arguments": ["lsp", "--scan-on-change", "--debounce", "500ms"]
+      }
+    }
+  }
+}
+```
+
+> **Tip:** Replace `/usr/local/bin/kubescape` with the absolute path printed by `which kubescape` (for example `/opt/homebrew/bin/kubescape` on Apple Silicon macOS). The `settings.json` override alone does not register the `kubescape` server for YAML — the extension from Step 1 is required. Omit `"code_actions_on_format"` if you prefer applying Quick Fixes manually with `Cmd+.` / `Ctrl+.`.
+
+---
+
+### VS Code
+
+Any generic stdio LSP client extension (or the Kubescape VS Code integration) can launch `kubescape lsp` with:
+
+- **Command:** `kubescape`
+- **Arguments:** `["lsp", "--scan-on-change"]`
+- **Document selector:** `yaml`
+
+To run Kubescape's Fix All action on save in VS Code `settings.json`:
+
+```json
+{
+  "editor.codeActionsOnSave": {
+    "source.fixAll.kubescape": "explicit"
+  }
+}
+```
+
+---
+
+## Troubleshooting
+
+- **No diagnostics appear after opening a file**: Opening a file (`textDocument/didOpen`) does not schedule a scan, even with `--scan-on-change`. Save the file (`textDocument/didSave`), or make an edit after enabling `--scan-on-change`, to trigger diagnostics.
+- **Server fails to start in Zed / Neovim**: Check that the `kubescape` binary is executable and either on `PATH` (Neovim) or referenced by its full absolute path in `settings.json` (Zed).
+- **Inspecting server logs**: Because `stdout` is reserved for LSP JSON-RPC traffic, all logs are written to `stderr` (in Neovim, inspect `:LspLog`; in Zed, open `Zed: Open Log`).
+- **Limiting noisy controls**: Pass `--frameworks nsa` or `--exclude-controls C-0017` in the server arguments to tailor findings to your policy set.
+

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
@@ -162,6 +161,7 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 		planner = planFixesWithFixHandler
 	}
 	workspaceRoot := coord.rootFor(path)
+	useDocChanges := s.useDocumentChanges()
 
 	var actions []protocol.CommandOrCodeAction
 	if wantQuickFix {
@@ -199,22 +199,21 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 			if placeholder {
 				title += " (requires value)"
 			}
-			kind := protocol.CodeActionKindQuickFix
+			kind := codeActionKindQuickFixKubescape
 			preferred := !placeholder
 			actions = append(actions, &protocol.CodeAction{
 				Title:       title,
 				Kind:        &kind,
 				Diagnostics: matchingDiagnosticsForControl(findings, f.ControlID, params),
 				IsPreferred: &preferred,
-				Edit:        versionedWorkspaceEdit(doc.uri, doc.version, edits),
+				Edit:        workspaceEditForClient(doc.uri, doc.version, edits, useDocChanges),
 			})
 		}
 	}
 
 	if wantFixAll {
 		allControlIDs := uniqueControlIDs(findings)
-		explicitFixAll := slices.Contains(params.Context.Only, protocol.CodeActionKindSource) ||
-			slices.Contains(params.Context.Only, protocol.CodeActionKindSourceFixAll)
+		explicitFixAll := len(params.Context.Only) > 0 && actionKindMatchesOnly(codeActionKindSourceFixAllKubescape, params.Context.Only)
 		if len(allControlIDs) > 0 && (len(actions) > 1 || explicitFixAll) {
 			plan, err := planner(ctx, fixPlanRequest{
 				filePath:      doc.path,
@@ -228,11 +227,11 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 					if now, stillOpen := s.docs.get(path); !stillOpen || now.openID != doc.openID || now.version != doc.version {
 						return nil, nil
 					}
-					kind := protocol.CodeActionKindSourceFixAll
+					kind := codeActionKindSourceFixAllKubescape
 					actions = append(actions, &protocol.CodeAction{
 						Title: "Kubescape: Fix all auto-fixable issues",
 						Kind:  &kind,
-						Edit:  versionedWorkspaceEdit(doc.uri, doc.version, edits),
+						Edit:  workspaceEditForClient(doc.uri, doc.version, edits, useDocChanges),
 					})
 				}
 			}
@@ -240,6 +239,22 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 	}
 
 	return actions, nil
+}
+
+const (
+	codeActionKindQuickFixKubescape     protocol.CodeActionKind = protocol.CodeActionKindQuickFix + ".kubescape"
+	codeActionKindSourceFixAllKubescape protocol.CodeActionKind = protocol.CodeActionKindSourceFixAll + ".kubescape"
+)
+
+func workspaceEditForClient(docURI string, version int32, edits []protocol.TextEdit, useDocumentChanges bool) *protocol.WorkspaceEdit {
+	if useDocumentChanges {
+		return versionedWorkspaceEdit(docURI, version, edits)
+	}
+	return &protocol.WorkspaceEdit{
+		Changes: map[uri.URI][]protocol.TextEdit{
+			uri.URI(docURI): edits,
+		},
+	}
 }
 
 func versionedWorkspaceEdit(docURI string, version int32, edits []protocol.TextEdit) *protocol.WorkspaceEdit {
@@ -266,16 +281,22 @@ func requestedCodeActionKinds(only []protocol.CodeActionKind) (quickFix, fixAll 
 	if len(only) == 0 {
 		return true, true
 	}
+	return actionKindMatchesOnly(codeActionKindQuickFixKubescape, only),
+		actionKindMatchesOnly(codeActionKindSourceFixAllKubescape, only)
+}
+
+// actionKindMatchesOnly reports whether actionKind satisfies any requested LSP
+// hierarchical kind filter in only (exact match, empty filter, or descendant of
+// a requested parent kind such as "quickfix", "source", or "source.fixAll").
+func actionKindMatchesOnly(actionKind protocol.CodeActionKind, only []protocol.CodeActionKind) bool {
+	ks := string(actionKind)
 	for _, k := range only {
-		ks := string(k)
-		if ks == "" || ks == string(protocol.CodeActionKindQuickFix) || strings.HasPrefix(string(protocol.CodeActionKindQuickFix), ks+".") {
-			quickFix = true
-		}
-		if ks == string(protocol.CodeActionKindSource) || ks == string(protocol.CodeActionKindSourceFixAll) || strings.HasPrefix(string(protocol.CodeActionKindSourceFixAll), ks+".") {
-			fixAll = true
+		rs := string(k)
+		if rs == "" || ks == rs || strings.HasPrefix(ks, rs+".") {
+			return true
 		}
 	}
-	return quickFix, fixAll
+	return false
 }
 
 func selectCodeActionFindings(findings []fileFinding, params *protocol.CodeActionParams) []fileFinding {

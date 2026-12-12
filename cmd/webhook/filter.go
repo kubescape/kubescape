@@ -79,11 +79,16 @@ func filterAnalysis(a *webhookcoverage.Analysis, opts filterOptions) (*webhookco
 	}
 	summaryMap := make(map[summaryKey]*webhookcoverage.WebhookSummary)
 	var summaryOrder []summaryKey
+	// Whether --workload and --webhook selected anything. A filter that selects
+	// nothing (a typo, say) must not leave an empty scope behind: the
+	// --fail-on-* gates would then pass without having checked anything.
+	workloadFound, webhookFound := false, false
 
 	for _, s := range a.Webhooks {
 		if whFilter != "" && !matchesWebhookFilter(string(s.Configuration), string(s.Webhook), whFilter) {
 			continue
 		}
+		webhookFound = true
 		k := summaryKey{typ: s.Type, config: s.Configuration, name: s.Webhook}
 		summaryMap[k] = &webhookcoverage.WebhookSummary{
 			Type:          s.Type,
@@ -100,12 +105,14 @@ func filterAnalysis(a *webhookcoverage.Analysis, opts filterOptions) (*webhookco
 		if wlFilter != "" && !matchesWorkloadFilter(wl, wlFilter) {
 			continue
 		}
+		workloadFound = true
 
 		filteredResults := make([]webhookcoverage.Result, 0, len(wl.Results))
 		for _, r := range wl.Results {
 			if whFilter != "" && !matchesWebhookFilter(r.Configuration, r.Webhook, whFilter) {
 				continue
 			}
+			webhookFound = true
 			if hasVerdict && r.Verdict != wantVerdict {
 				continue
 			}
@@ -140,6 +147,16 @@ func filterAnalysis(a *webhookcoverage.Analysis, opts filterOptions) (*webhookco
 		wlCopy := wl
 		wlCopy.Results = filteredResults
 		out.Workloads = append(out.Workloads, wlCopy)
+	}
+
+	if wlFilter != "" && !workloadFound {
+		if nsFilter != "" {
+			return nil, fmt.Errorf("workload %q not found in namespace %q", strings.TrimSpace(opts.workload), nsFilter)
+		}
+		return nil, fmt.Errorf("workload %q not found", strings.TrimSpace(opts.workload))
+	}
+	if whFilter != "" && !webhookFound {
+		return nil, fmt.Errorf("webhook %q not found in the webhook configurations", strings.TrimSpace(opts.webhook))
 	}
 
 	out.Webhooks = make([]webhookcoverage.WebhookSummary, 0, len(summaryOrder))

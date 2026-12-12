@@ -1985,6 +1985,44 @@ kubescape vap create-policy-binding \
 
 ---
 
+## kubescape lsp
+
+Start the Kubescape Language Server Protocol (LSP) server over stdio for editor integration.
+
+### Synopsis
+
+```bash
+kubescape lsp [flags]
+```
+
+### Description
+
+Starts an LSP server on standard input and output that scans local Kubernetes manifests (without contacting a cluster), publishes findings as inline diagnostics, and provides hover documentation and quick-fix code actions. Standard output carries only LSP JSON-RPC frames; logs are written to standard error.
+
+See the [Language Server (LSP) Guide](lsp.md) for Neovim, Zed, and VS Code configuration examples.
+
+### Flags
+
+| Flag | Description |
+|------|-------------|
+| `--debounce <duration>` | Debounce duration before scanning after a save or change (for example `500ms`). |
+| `--scan-on-change` | Trigger debounced scans on unsaved document edits in addition to saves. |
+| `--frameworks <list>` | Comma-separated frameworks to evaluate (defaults to `workloadscan,allcontrols` only when neither `--frameworks` nor `--controls` is supplied; passing `--controls` evaluates only those controls). |
+| `--controls <list>` | Comma-separated controls to evaluate. |
+| `--exclude-controls <list>` | Comma-separated control IDs to exclude. |
+
+### Examples
+
+```bash
+# Start the LSP server (save-triggered scanning)
+kubescape lsp
+
+# Scan unsaved edits as you type with a 300ms debounce
+kubescape lsp --scan-on-change --debounce 300ms --frameworks nsa
+```
+
+---
+
 ## kubescape mcpserver
 
 Start the MCP (Model Context Protocol) server for AI assistant integration.

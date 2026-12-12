@@ -11,6 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const quayListTestTimeout = 5 * time.Second
+
 func newQuayListTestAdaptor(
 	t *testing.T,
 	handler http.HandlerFunc,
@@ -34,7 +36,7 @@ func newQuayListTestAdaptor(
 	adaptor := NewQuayAdaptor(
 		WithHTTPClient(server.Client()),
 		WithMaxRetries(0),
-		WithTimeout(5*time.Second),
+		WithTimeout(quayListTestTimeout),
 	)
 
 	require.NoError(t, adaptor.Login(
@@ -190,9 +192,18 @@ func TestQuayAdaptor_ListImages_TagFailure(t *testing.T) {
 }
 
 func TestQuayAdaptor_ListImages_Cancellation(t *testing.T) {
+	// Keep both waits well below quayListTestTimeout so a request that ignores
+	// caller cancellation fails promptly rather than falling through to the
+	// client timeout.
+	const (
+		cancelWait = time.Second
+		callWait   = 2 * time.Second
+	)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	handlerCanceled := make(chan bool, 1)
 	adaptor, _ := newQuayListTestAdaptor(t,
 		func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -203,7 +214,13 @@ func TestQuayAdaptor_ListImages_Cancellation(t *testing.T) {
 
 			case "/api/v1/repository/testorg/alpha/tag/":
 				cancel()
-				<-r.Context().Done()
+				select {
+				case <-r.Context().Done():
+					handlerCanceled <- true
+				case <-time.After(cancelWait):
+					handlerCanceled <- false
+					_, _ = w.Write([]byte(`{"tags":[{"name":"latest"}],"has_additional":false}`))
+				}
 
 			default:
 				http.NotFound(w, r)
@@ -211,9 +228,31 @@ func TestQuayAdaptor_ListImages_Cancellation(t *testing.T) {
 		},
 	)
 
-	images, err := adaptor.ListImages(ctx, "testorg")
+	type listResult struct {
+		images []string
+		err    error
+	}
+	done := make(chan listResult, 1)
+	go func() {
+		images, err := adaptor.ListImages(ctx, "testorg")
+		done <- listResult{images: images, err: err}
+	}()
 
-	require.Error(t, err)
-	assert.ErrorIs(t, err, context.Canceled)
-	assert.Nil(t, images)
+	var res listResult
+	select {
+	case res = <-done:
+	case <-time.After(callWait):
+		t.Fatalf("ListImages did not return within %v after caller cancellation (request timeout %v)", callWait, quayListTestTimeout)
+	}
+
+	select {
+	case canceled := <-handlerCanceled:
+		require.True(t, canceled, "server request context was not canceled within %v after caller cancellation", cancelWait)
+	case <-time.After(cancelWait):
+		t.Fatalf("tag handler did not report cancellation status within %v", cancelWait)
+	}
+
+	require.Error(t, res.err)
+	assert.ErrorIs(t, res.err, context.Canceled)
+	assert.Nil(t, res.images)
 }

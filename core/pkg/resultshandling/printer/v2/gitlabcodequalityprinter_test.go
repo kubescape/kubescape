@@ -375,3 +375,39 @@ func TestGitLabCodeQuality_NilReceiverSafety(t *testing.T) {
 		cp.PrintNextSteps()
 	})
 }
+
+func TestGitLabCodeQualityActionPrint_PreservesExistingOutputOnError(t *testing.T) {
+	const existing = `[{"description":"sentinel"}]`
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name    string
+		session *cautils.OPASessionObj
+		images  []cautils.ImageScanData
+	}{
+		{
+			name:   "image scan rejected",
+			images: []cautils.ImageScanData{buildSeverityExceptionImageScanData()},
+		},
+		{
+			name:    "combined scan rejected",
+			session: gitLabSessionFixture(t, "C-0057", 8.0),
+			images:  []cautils.ImageScanData{buildSeverityExceptionImageScanData()},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outPath := t.TempDir() + "/gl-codequality.json"
+			require.NoError(t, os.WriteFile(outPath, []byte(existing), 0o600))
+
+			cp := NewGitLabCodeQualityPrinter(false)
+			require.NoError(t, cp.SetWriter(ctx, outPath))
+			err := cp.ActionPrint(ctx, tc.session, tc.images)
+			require.Error(t, err)
+			require.NoError(t, cp.CloseWriter())
+
+			got, err := os.ReadFile(outPath)
+			require.NoError(t, err)
+			assert.Equal(t, existing, string(got), "error path must not truncate existing output file")
+		})
+	}
+}

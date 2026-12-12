@@ -397,6 +397,9 @@ func TestFileOfSourcePath(t *testing.T) {
 	assert.Equal(t, `C:\manifests\app.yaml`, fileOfSourcePath(`C:\manifests\app.yaml:1`))
 	assert.Equal(t, `C:\manifests\app.yaml`, fileOfSourcePath(`C:\manifests\app.yaml`), "the colon of a drive is not an index")
 	assert.Empty(t, fileOfSourcePath(""))
+	assert.Equal(t, "app.yaml:-1", fileOfSourcePath("app.yaml:-1"))
+	assert.Equal(t, "app.yaml:+1", fileOfSourcePath("app.yaml:+1"))
+	assert.Equal(t, "app.yaml:", fileOfSourcePath("app.yaml:"))
 }
 
 // addRelatedObjectsResource adds to a report the resource that a control such
