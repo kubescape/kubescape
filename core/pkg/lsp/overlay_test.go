@@ -428,7 +428,19 @@ func TestScanOnChange_UnsavedNewFileOverlayToCodeAction(t *testing.T) {
 		ScanOnChange: true,
 	}, nil)
 	s.dir = dir
-	s.start()
+	initRes := s.call("initialize", map[string]any{
+		"processId": nil,
+		"rootUri":   uriFromPath(dir),
+		"capabilities": map[string]any{
+			"workspace": map[string]any{
+				"workspaceEdit": map[string]any{
+					"documentChanges": true,
+				},
+			},
+		},
+	})
+	require.Nil(t, initRes["error"])
+	s.notify("initialized", map[string]any{})
 
 	docURI := string(uri.File(unsavedPath))
 	s.notify("textDocument/didOpen", map[string]any{
@@ -467,7 +479,7 @@ func TestScanOnChange_UnsavedNewFileOverlayToCodeAction(t *testing.T) {
 	require.NotEmpty(t, actions, "expected at least one quick-fix code action for unsaved buffer")
 
 	firstAction := actions[0].(map[string]any)
-	assert.Equal(t, string(protocol.CodeActionKindQuickFix), firstAction["kind"])
+	assert.Equal(t, "quickfix.kubescape", firstAction["kind"])
 	assert.Contains(t, firstAction["title"], "C-0017")
 
 	docChanges := firstAction["edit"].(map[string]any)["documentChanges"].([]any)
