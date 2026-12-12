@@ -104,7 +104,7 @@ func callWhatToFixFirstRaw(t *testing.T, reports []*storagev1.VulnerabilityManif
 // makes listing them fail.
 func callWhatToFixFirstWithSummaries(t *testing.T, reports []*storagev1.VulnerabilityManifest, summaries *storagev1.VulnerabilityManifestSummaryList, objects []runtime.Object, args map[string]any, setup ...func(*dynamicfake.FakeDynamicClient)) *mcp.CallToolResult {
 	t.Helper()
-	ksServer := newHTTPVulnerabilityExposureServer(t, func(w http.ResponseWriter, r *http.Request) {
+	ksServer := newHTTPStorageServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/vulnerabilitymanifestsummaries" {
 			if summaries == nil {
 				http.Error(w, "storage unavailable", http.StatusInternalServerError)
