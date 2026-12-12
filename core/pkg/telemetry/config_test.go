@@ -139,6 +139,10 @@ func TestResolveConfigRejectsMalformedEndpoints(t *testing.T) {
 		{name: "port above 65535 in http url", endpoint: "http://localhost:65536"},
 		{name: "port above 65535 in https url", endpoint: "https://localhost:70000"},
 		{name: "port above 65535 in ipv6 url", endpoint: "http://[::1]:70000"},
+		{name: "empty port in http url", endpoint: "http://localhost:"},
+		{name: "empty port in https url", endpoint: "https://localhost:"},
+		{name: "empty port in url with a path", endpoint: "http://localhost:/v1"},
+		{name: "empty port in ipv6 url", endpoint: "http://[::1]:"},
 	}
 
 	for _, tt := range tests {

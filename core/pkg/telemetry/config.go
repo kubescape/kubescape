@@ -108,7 +108,11 @@ func parseEndpoint(raw string) (string, bool, error) {
 	if parsed.Host == "" {
 		return "", false, fmt.Errorf("invalid --otel-endpoint %q: missing host", raw)
 	}
-	// A URL may leave the port out, but one it names has to be usable.
+	// A URL may leave the port out, but one it names has to be usable. Port is
+	// empty for a colon with nothing after it too.
+	if strings.HasSuffix(parsed.Host, ":") {
+		return "", false, fmt.Errorf("invalid --otel-endpoint %q: missing port", raw)
+	}
 	if port := parsed.Port(); port != "" {
 		if err := validatePort(port); err != nil {
 			return "", false, fmt.Errorf("invalid --otel-endpoint %q: %w", raw, err)
