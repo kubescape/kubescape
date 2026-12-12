@@ -1,6 +1,8 @@
 package attackscenario
 
 import (
+	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -66,6 +68,12 @@ func (r *KubescapeRuntime) evaluateAnySubjectAllows(args map[string]any) FactRes
 	}
 	grants := map[string]grant{}
 	add := func(bindingNamespace string, roleRef rbacv1.RoleRef, raw rbacv1.Subject) {
+		if query.scope == "cluster" && bindingNamespace != "" {
+			return
+		}
+		if query.namespace != "" && bindingNamespace != "" && bindingNamespace != query.namespace {
+			return
+		}
 		namespace := raw.Namespace
 		if raw.Kind == "ServiceAccount" && namespace == "" {
 			namespace = bindingNamespace
@@ -235,6 +243,8 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 			return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
 		}
 		policies := make(map[string]workloadinterface.IMetadata, len(policyResources))
+		policyTargetUnknown := make(map[string]bool, len(policyResources))
+		inventoryIncomplete := false
 		for _, resource := range policyResources {
 			mutations, found, err := unstructured.NestedFieldNoCopy(resource.GetObject(), "spec", "mutations")
 			if err == nil && found {
@@ -242,17 +252,48 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 				if !ok || len(values) == 0 {
 					continue
 				}
-				policies[resource.GetName()] = resource
+				targetsWorkload, conclusive, withinBudget := admissionResourceRulesTargetWorkload(
+					resource.GetObject(), &remaining, false, "spec", "matchConstraints", "resourceRules",
+				)
+				if !withinBudget {
+					inventoryIncomplete = true
+					continue
+				}
+				if targetsWorkload {
+					policies[resource.GetName()] = resource
+				} else if !conclusive {
+					policyTargetUnknown[resource.GetName()] = true
+				}
 			}
 		}
+		targetUnknown := false
 		for _, binding := range bindings {
 			name, found, err := unstructured.NestedString(binding.GetObject(), "spec", "policyName")
 			if err != nil || !found {
 				continue
 			}
-			if policy := policies[name]; policy != nil {
+			policy := policies[name]
+			if policy == nil {
+				targetUnknown = targetUnknown || policyTargetUnknown[name]
+				continue
+			}
+			bindingTargetsWorkload, conclusive, withinBudget := admissionResourceRulesTargetWorkload(
+				binding.GetObject(), &remaining, true, "spec", "matchResources", "resourceRules",
+			)
+			if !withinBudget {
+				inventoryIncomplete = true
+				continue
+			}
+			if bindingTargetsWorkload {
 				return trueFact("native_mutation_policy_bound", []any{catalogEvidence(policy), catalogEvidence(binding)})
 			}
+			targetUnknown = targetUnknown || !conclusive
+		}
+		if inventoryIncomplete {
+			return unknownFact("admission_rule_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+		}
+		if targetUnknown {
+			return unknownFact("admission_workload_target_unverified", map[string]any{"mechanism": mechanism})
 		}
 		return falseFact("native_mutation_policy_not_bound")
 	case "webhook":
@@ -304,12 +345,12 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 						resourceComplete = false
 						break
 					}
-					apiResources, ok := stringValuesBounded(rule["apiResources"], &resourceRemaining)
+					apiResources, ok := stringValuesBounded(rule["resources"], &resourceRemaining)
 					if !ok {
 						resourceComplete = false
 						break
 					}
-					if containsAny(operations, "*", "CREATE", "UPDATE") && containsAny(groups, "*", "") && containsAny(apiResources, "*", "pods") {
+					if admissionRuleTargetsWorkload(operations, groups, apiResources) {
 						return trueFact("mutating_webhook_targets_workloads", []any{catalogEvidence(resource)})
 					}
 				}
@@ -354,14 +395,22 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateCapability(args map[string]an
 	default:
 		return invalidFact("invalid_workload_capability_mode")
 	}
+	kindGroups := make(map[string]string, len(kinds))
+	for i, kind := range kinds {
+		kindGroups[kind] = requirements[i].group
+	}
 	if strings.Contains(mode, "secret-reader") {
 		requirements = append(requirements, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
 	}
 	if result := r.requireCatalogResources("workload.templateCapability", requirements...); result != nil {
 		return *result
 	}
+	if strings.Contains(mode, "secret-reader") && !r.providerReady("rbac.directlyAllows") {
+		state := r.readiness["rbac.directlyAllows"]
+		return unknownFact(state.Reason, map[string]any{"fact": "rbac.directlyAllows"})
+	}
 	remaining := maxAttackScenarioCatalogNodes
-	resources, complete := r.catalogResourcesByKindsBounded(kinds, &remaining)
+	resources, complete := r.catalogResourcesByKindGroupsBounded(kindGroups, &remaining)
 	if !complete {
 		return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
 	}
@@ -406,6 +455,9 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateCapability(args map[string]an
 	if podSpecUncertainty != nil {
 		return *podSpecUncertainty
 	}
+	if (mode == "static-manifest-writer" || mode == "host-control") && !r.podInventoryComplete {
+		return unknownFact("pod_inventory_completeness_unverified", map[string]any{})
+	}
 	return falseFact("workload_template_capability_not_found")
 }
 
@@ -413,13 +465,14 @@ func (r *KubescapeRuntime) evaluateExposedServiceWithBackend(_ map[string]any) F
 	if result := r.requireCatalogResources("exposure.serviceWithBackend", serviceRequirement, ingressRequirement, namespaceRequirement, podRequirement); result != nil {
 		return *result
 	}
-	if !r.podInventoryComplete {
-		return unknownFact("pod_inventory_completeness_unverified", map[string]any{})
-	}
 	remaining := maxAttackScenarioCatalogNodes
 	pods, complete := r.catalogResourcesBounded("Pod", "", &remaining)
 	if !complete {
 		return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+	}
+	podsByNamespace := make(map[string][]workloadinterface.IMetadata)
+	for _, pod := range pods {
+		podsByNamespace[pod.GetNamespace()] = append(podsByNamespace[pod.GetNamespace()], pod)
 	}
 	var exposureUnknown bool
 	services, complete := r.catalogResourcesBounded("Service", "", &remaining)
@@ -449,9 +502,10 @@ func (r *KubescapeRuntime) evaluateExposedServiceWithBackend(_ map[string]any) F
 			continue
 		}
 		serviceComplete := true
-		for _, pod := range pods {
-			if pod.GetNamespace() != service.GetNamespace() {
-				continue
+		for _, pod := range podsByNamespace[service.GetNamespace()] {
+			if !consumeCatalogNodes(&serviceRemaining, 1) {
+				serviceComplete = false
+				break
 			}
 			labels, _, complete := nestedStringMapNoCopyBounded(pod.GetObject(), &serviceRemaining, "metadata", "labels")
 			if !complete {
@@ -474,6 +528,9 @@ func (r *KubescapeRuntime) evaluateExposedServiceWithBackend(_ map[string]any) F
 	}
 	if selectorInventoryIncomplete {
 		return unknownFact("service_selector_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+	}
+	if !r.podInventoryComplete {
+		return unknownFact("pod_inventory_completeness_unverified", map[string]any{})
 	}
 	return falseFact("exposed_service_backend_not_found")
 }
@@ -538,7 +595,9 @@ func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) Fac
 		if !ok {
 			continue
 		}
-		references, complete := crossNamespaceReferences(spec, resource.GetNamespace(), &resourceRemaining)
+		references, complete := crossNamespaceReferencesForSource(
+			spec, resource.GetNamespace(), &resourceRemaining, isAPIGroup(resource, "gateway.networking.k8s.io"),
+		)
 		if !complete {
 			remaining -= quota
 			referenceInventoryIncomplete = true
@@ -579,6 +638,10 @@ func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) Fac
 func (r *KubescapeRuntime) evaluateGeneratedIdentity(_ map[string]any) FactResult {
 	if result := r.requireCatalogResources("controller.generatedIdentity", append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...); result != nil {
 		return *result
+	}
+	if !r.providerReady("rbac.directlyAllows") {
+		state := r.readiness["rbac.directlyAllows"]
+		return unknownFact(state.Reason, map[string]any{"fact": "rbac.directlyAllows"})
 	}
 	remaining := maxAttackScenarioCatalogNodes
 	serviceAccounts, complete := r.catalogResourcesBounded("ServiceAccount", "", &remaining)
@@ -666,14 +729,10 @@ func (r *KubescapeRuntime) catalogResourcesBounded(kind, group string, remaining
 	})
 }
 
-func (r *KubescapeRuntime) catalogResourcesByKindsBounded(kinds []string, remaining *int) ([]workloadinterface.IMetadata, bool) {
-	wanted := make(map[string]struct{}, len(kinds))
-	for _, kind := range kinds {
-		wanted[kind] = struct{}{}
-	}
+func (r *KubescapeRuntime) catalogResourcesByKindGroupsBounded(wanted map[string]string, remaining *int) ([]workloadinterface.IMetadata, bool) {
 	return r.filteredResourcesBounded(remaining, func(resource workloadinterface.IMetadata) bool {
-		_, ok := wanted[resource.GetKind()]
-		return ok
+		group, ok := wanted[resource.GetKind()]
+		return ok && isAPIGroup(resource, group)
 	})
 }
 
@@ -720,11 +779,10 @@ func catalogDirectRulesBounded(index *rbacgraph.Index, subject rbacgraph.Subject
 	if maxWork < 0 {
 		return nil, 0, false
 	}
-	rules, truncated := index.DirectRulesBounded(subject, maxWork)
+	rules, truncated, used := index.DirectRulesBoundedWithWork(subject, maxWork)
 	if truncated {
 		return nil, maxWork, false
 	}
-	used := len(rules)
 	if used > maxWork {
 		return nil, maxWork, false
 	}
@@ -816,6 +874,167 @@ func containsAny(values []string, candidates ...string) bool {
 	return false
 }
 
+func admissionRuleTargetsWorkload(operations, groups, resources []string) bool {
+	operationMatches := false
+	for _, operation := range operations {
+		switch strings.ToUpper(operation) {
+		case "*", "CREATE", "UPDATE":
+			operationMatches = true
+		}
+	}
+	if !operationMatches {
+		return false
+	}
+	for _, group := range groups {
+		for _, resource := range resources {
+			if admissionResourceTargetsWorkload(group, resource) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func admissionResourceTargetsWorkload(group, resource string) bool {
+	base := strings.SplitN(resource, "/", 2)[0]
+	if resource == "*" || resource == "*/*" {
+		switch group {
+		case "*", "", "apps", "batch", "extensions":
+			return true
+		default:
+			return false
+		}
+	}
+	if group == "*" {
+		return slices.Contains([]string{"pods", "replicationcontrollers", "deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs"}, base)
+	}
+	switch group {
+	case "":
+		return base == "pods" || base == "replicationcontrollers"
+	case "apps", "extensions":
+		return slices.Contains([]string{"deployments", "replicasets", "statefulsets", "daemonsets"}, base)
+	case "batch":
+		return base == "jobs" || base == "cronjobs"
+	default:
+		return false
+	}
+}
+
+func admissionStringList(rule map[string]any, field string, remaining *int) ([]string, bool, bool) {
+	raw, present := rule[field]
+	if !present {
+		return nil, true, false
+	}
+	var values []string
+	switch typed := raw.(type) {
+	case []string:
+		values = typed
+	case []any:
+		values = make([]string, 0, len(typed))
+		for _, value := range typed {
+			text, ok := value.(string)
+			if !ok {
+				return nil, true, false
+			}
+			values = append(values, text)
+		}
+	default:
+		return nil, true, false
+	}
+	if !consumeCatalogNodes(remaining, len(values)) {
+		return nil, false, false
+	}
+	return values, true, true
+}
+
+// admissionResourceRulesTargetWorkload reports whether a MatchResources rule
+// set conclusively includes Kubernetes workload objects. Exclusions that can
+// cover workloads keep the answer unknown because proving their exact overlap
+// requires evaluating selectors and request attributes not present here.
+func admissionResourceRulesTargetWorkload(object map[string]any, remaining *int, missingMatchesAll bool, fields ...string) (bool, bool, bool) {
+	raw, found, err := unstructured.NestedFieldNoCopy(object, fields...)
+	if err != nil {
+		return false, false, true
+	}
+	if !found {
+		return missingMatchesAll, missingMatchesAll, true
+	}
+	rules, ok := raw.([]any)
+	if !ok || len(rules) == 0 {
+		return false, false, true
+	}
+	if !consumeCatalogNodes(remaining, len(rules)) {
+		return false, false, false
+	}
+	matched := false
+	conclusive := true
+	for _, rawRule := range rules {
+		rule, ok := rawRule.(map[string]any)
+		if !ok {
+			conclusive = false
+			continue
+		}
+		operations, complete, valid := admissionStringList(rule, "operations", remaining)
+		if !complete {
+			return false, false, false
+		}
+		groups, complete, groupsValid := admissionStringList(rule, "apiGroups", remaining)
+		if !complete {
+			return false, false, false
+		}
+		resources, complete, resourcesValid := admissionStringList(rule, "resources", remaining)
+		if !complete {
+			return false, false, false
+		}
+		if !valid || !groupsValid || !resourcesValid {
+			conclusive = false
+			continue
+		}
+		matched = matched || admissionRuleTargetsWorkload(operations, groups, resources)
+	}
+	if !matched {
+		return false, conclusive, true
+	}
+	excludeFields := append([]string(nil), fields...)
+	excludeFields[len(excludeFields)-1] = "excludeResourceRules"
+	rawExcluded, excludedFound, excludedErr := unstructured.NestedFieldNoCopy(object, excludeFields...)
+	if excludedErr != nil {
+		return false, false, true
+	}
+	if !excludedFound {
+		return true, true, true
+	}
+	excluded, ok := rawExcluded.([]any)
+	if !ok {
+		return false, false, true
+	}
+	if !consumeCatalogNodes(remaining, len(excluded)) {
+		return false, false, false
+	}
+	for _, rawRule := range excluded {
+		rule, ok := rawRule.(map[string]any)
+		if !ok {
+			return false, false, true
+		}
+		operations, complete, valid := admissionStringList(rule, "operations", remaining)
+		if !complete {
+			return false, false, false
+		}
+		groups, complete, groupsValid := admissionStringList(rule, "apiGroups", remaining)
+		if !complete {
+			return false, false, false
+		}
+		resources, complete, resourcesValid := admissionStringList(rule, "resources", remaining)
+		if !complete {
+			return false, false, false
+		}
+		if !valid || !groupsValid || !resourcesValid || admissionRuleTargetsWorkload(operations, groups, resources) {
+			return false, false, true
+		}
+	}
+	return true, true, true
+}
+
 func workloadPodSpec(resource workloadinterface.IMetadata) (*corev1.PodSpec, bool) {
 	workload, ok := resource.(workloadinterface.IBasicWorkload)
 	if !ok {
@@ -874,7 +1093,7 @@ func templateWritesStaticManifest(spec *corev1.PodSpec) bool {
 	staticVolumes := map[string]bool{}
 	for i := range spec.Volumes {
 		volume := spec.Volumes[i]
-		if volume.HostPath != nil && (volume.HostPath.Path == "/etc/kubernetes/manifests" || strings.HasPrefix(volume.HostPath.Path, "/etc/kubernetes/manifests/")) {
+		if volume.HostPath != nil && pathContainsStaticManifestDirectory(volume.HostPath.Path) {
 			staticVolumes[volume.Name] = true
 		}
 	}
@@ -900,9 +1119,16 @@ func templateWritesStaticManifest(spec *corev1.PodSpec) bool {
 	return false
 }
 
+func pathContainsStaticManifestDirectory(hostPath string) bool {
+	clean := path.Clean(hostPath)
+	const manifests = "/etc/kubernetes/manifests"
+	return clean == manifests || clean == "/" || strings.HasPrefix(manifests, clean+"/") || strings.HasPrefix(clean, manifests+"/")
+}
+
 func labelsContain(labels, selector map[string]string) bool {
 	for key, value := range selector {
-		if labels[key] != value {
+		actual, found := labels[key]
+		if !found || actual != value {
 			return false
 		}
 	}
@@ -914,9 +1140,18 @@ type crossNamespaceReference struct {
 	name      string
 	kind      string
 	group     string
+	typed     bool
 }
 
 func crossNamespaceReferences(value any, sourceNamespace string, remaining *int) ([]crossNamespaceReference, bool) {
+	return crossNamespaceReferencesForSource(value, sourceNamespace, remaining, false)
+}
+
+func crossNamespaceReferencesForSource(value any, sourceNamespace string, remaining *int, gatewayAPI bool) ([]crossNamespaceReference, bool) {
+	return crossNamespaceReferencesAt(value, sourceNamespace, remaining, "", gatewayAPI)
+}
+
+func crossNamespaceReferencesAt(value any, sourceNamespace string, remaining *int, path string, gatewayAPI bool) ([]crossNamespaceReference, bool) {
 	if !consumeCatalogNodes(remaining, 1) {
 		return nil, false
 	}
@@ -939,7 +1174,19 @@ func crossNamespaceReferences(value any, sourceNamespace string, remaining *int)
 		if namespace != "" && namespace != sourceNamespace && name != "" {
 			kind, _ := value["kind"].(string)
 			group, _ := value["group"].(string)
-			references = append(references, crossNamespaceReference{namespace: namespace, name: name, kind: kind, group: group})
+			typed := kind != "" || group != ""
+			if gatewayAPI && strings.Contains(path, "backendRef") {
+				if kind == "" {
+					kind = "Service"
+				}
+				typed = true
+			} else if gatewayAPI && strings.Contains(path, "certificateRef") {
+				if kind == "" {
+					kind = "Secret"
+				}
+				typed = true
+			}
+			references = append(references, crossNamespaceReference{namespace: namespace, name: name, kind: kind, group: group, typed: typed})
 		}
 		keys := make([]string, 0, len(value))
 		for key := range value {
@@ -947,7 +1194,11 @@ func crossNamespaceReferences(value any, sourceNamespace string, remaining *int)
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			children, complete := crossNamespaceReferences(value[key], sourceNamespace, remaining)
+			childPath := key
+			if path != "" {
+				childPath = path + "." + key
+			}
+			children, complete := crossNamespaceReferencesAt(value[key], sourceNamespace, remaining, childPath, gatewayAPI)
 			if !complete {
 				return nil, false
 			}
@@ -958,7 +1209,7 @@ func crossNamespaceReferences(value any, sourceNamespace string, remaining *int)
 			return nil, false
 		}
 		for _, child := range value {
-			children, complete := crossNamespaceReferences(child, sourceNamespace, remaining)
+			children, complete := crossNamespaceReferencesAt(child, sourceNamespace, remaining, path, gatewayAPI)
 			if !complete {
 				return nil, false
 			}
@@ -1010,7 +1261,13 @@ func referenceGranted(grants []workloadinterface.IMetadata, source workloadinter
 			group, _ := row["group"].(string)
 			kind, _ := row["kind"].(string)
 			name, hasName := row["name"].(string)
-			if (reference.group == "" || group == reference.group) && (reference.kind == "" || kind == reference.kind) && (!hasName || name == "" || name == reference.name) {
+			groupMatches := reference.group == "" || group == reference.group
+			kindMatches := reference.kind == "" || kind == reference.kind
+			if reference.typed {
+				groupMatches = group == reference.group
+				kindMatches = kind == reference.kind
+			}
+			if groupMatches && kindMatches && (!hasName || name == "" || name == reference.name) {
 				return true, true
 			}
 		}

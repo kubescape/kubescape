@@ -22,7 +22,12 @@ func TestCatalogRBACAndAdmissionProviders(t *testing.T) {
 	binding := testResource(clusterRoleBindingObject("reader", "reader", "team", "actor"))
 	policy := testResource(map[string]any{
 		"apiVersion": "admissionregistration.k8s.io/v1alpha1", "kind": "MutatingAdmissionPolicy",
-		"metadata": map[string]any{"name": "add-label"}, "spec": map[string]any{"mutations": []any{map[string]any{"patchType": "ApplyConfiguration"}}},
+		"metadata": map[string]any{"name": "add-label"}, "spec": map[string]any{
+			"mutations": []any{map[string]any{"patchType": "ApplyConfiguration"}},
+			"matchConstraints": map[string]any{"resourceRules": []any{map[string]any{
+				"operations": []any{"CREATE", "UPDATE"}, "apiGroups": []any{""}, "resources": []any{"pods"},
+			}}},
+		},
 	})
 	policyBinding := testResource(map[string]any{
 		"apiVersion": "admissionregistration.k8s.io/v1alpha1", "kind": "MutatingAdmissionPolicyBinding",
@@ -32,7 +37,7 @@ func TestCatalogRBACAndAdmissionProviders(t *testing.T) {
 		"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration",
 		"metadata": map[string]any{"name": "workloads"},
 		"webhooks": []any{map[string]any{"name": "workloads.example.test", "rules": []any{map[string]any{
-			"operations": []any{"CREATE"}, "apiGroups": []any{""}, "apiResources": []any{"pods"},
+			"operations": []any{"CREATE"}, "apiGroups": []any{""}, "resources": []any{"pods"},
 		}}}},
 	})
 	session := testSession(actor, reader, binding, policy, policyBinding, webhook)
@@ -414,7 +419,7 @@ func TestCatalogWebhookLaterMatchWinsWideEarlierConfiguration(t *testing.T) {
 		"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration",
 		"metadata": map[string]any{"name": "z-match"}, "webhooks": []any{map[string]any{
 			"name": "match.example.test", "rules": []any{map[string]any{
-				"operations": []any{"CREATE"}, "apiGroups": []any{""}, "apiResources": []any{"pods"},
+				"operations": []any{"CREATE"}, "apiGroups": []any{""}, "resources": []any{"pods"},
 			}},
 		}},
 	})

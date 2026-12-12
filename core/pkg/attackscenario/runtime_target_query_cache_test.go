@@ -61,7 +61,7 @@ func TestDirectEscalationCachesTargetQueryAcrossRepeatedEdges(t *testing.T) {
 		testResource(serviceAccountObject("dev", "reader")),
 		testResource(clusterRoleObject("minter", []any{
 			policyRule([]any{""}, []any{"serviceaccounts/token"}, []any{"create"}, []any{"reader"}),
-			policyRule([]any{""}, []any{"serviceaccounts/token"}, []any{"create"}, []any{"reader"}),
+			policyRule([]any{"", "*"}, []any{"serviceaccounts/token"}, []any{"create"}, []any{"reader"}),
 		})),
 		testResource(clusterRoleBindingObject("minter", "minter", "dev", "actor")),
 		testResource(clusterRoleObject("reader", []any{
@@ -74,8 +74,9 @@ func TestDirectEscalationCachesTargetQueryAcrossRepeatedEdges(t *testing.T) {
 	actor := rbacgraph.Subject{Kind: rbacgraph.KindServiceAccount, Namespace: "dev", Name: "actor"}
 	rules, truncated := runtime.rbac.DirectRulesBounded(actor, maxAttackScenarioRBACEscalationNodes)
 	require.False(t, truncated)
-	edges, truncated := runtime.rbac.DirectEscalationEdgesForPrimitiveInNamespacesBounded(
-		actor, rules, rbacgraph.PrimitiveMintServiceAccountToken, []string{"dev"}, maxAttackScenarioRBACEscalationNodes,
+	rules = uniqueScopedRules(rules)
+	edges, truncated := runtime.rbac.DirectEscalationEdgesForPrimitiveInScopeBounded(
+		actor, rules, rbacgraph.PrimitiveMintServiceAccountToken, []string{"dev"}, "dev", false, maxAttackScenarioRBACEscalationNodes,
 	)
 	require.False(t, truncated)
 	require.Len(t, edges, 2, "fixture must exercise repeated edges to one target")

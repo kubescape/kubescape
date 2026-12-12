@@ -20,6 +20,7 @@ type Index struct {
 	roleBindings        []*rbacv1.RoleBinding
 	clusterRoleBindings []*rbacv1.ClusterRoleBinding
 	rolesByName         map[string][]*rbacv1.Role
+	rolesByNamespace    map[string][]*rbacv1.Role
 	knownNamespaceNames []string
 	// Binding subject indexes keep direct-permission queries proportional to
 	// the queried identity instead of rescanning every unrelated binding.
@@ -71,6 +72,7 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	idx := &Index{
 		roles:                        make(map[string]*rbacv1.Role, len(roles)),
 		rolesByName:                  make(map[string][]*rbacv1.Role),
+		rolesByNamespace:             make(map[string][]*rbacv1.Role),
 		roleBindingsByRole:           make(map[RoleTarget][]*rbacv1.RoleBinding),
 		clusterRoleBindingsByRole:    make(map[string][]*rbacv1.ClusterRoleBinding),
 		roleBindingsBySubject:        make(map[Subject][]*rbacv1.RoleBinding),
@@ -89,6 +91,7 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	for _, key := range slices.Sorted(maps.Keys(idx.roles)) {
 		r := idx.roles[key]
 		idx.rolesByName[r.Name] = append(idx.rolesByName[r.Name], r)
+		idx.rolesByNamespace[r.Namespace] = append(idx.rolesByNamespace[r.Namespace], r)
 	}
 	for i := range clusterRoles {
 		cr := &clusterRoles[i]

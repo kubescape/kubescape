@@ -603,6 +603,12 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 		}
 		pods := r.corePods()
 		total := len(pods) * max(0, len(pods)-1)
+		if total > maxAttackScenarioDomainEntries && limit <= 0 {
+			return Domain{
+				Complete: false, Truncated: true, Reason: "domain_inventory_too_wide",
+				Total: total, SelectionStrategy: "stable-round-robin",
+			}
+		}
 		capacity := total
 		if limit > 0 && capacity > limit {
 			capacity = limit
@@ -1025,7 +1031,10 @@ func (r *KubescapeRuntime) failedServiceControlDomain(limit int) Domain {
 		return Domain{Complete: false, Truncated: true, Reason: "posture_control_domain_budget_reached"}
 	}
 	remaining := maxAttackScenarioDomainEntries
-	for _, result := range r.session.ResourcesResult {
+	for id, result := range r.session.ResourcesResult {
+		if !isCoreService(r.resources[id]) {
+			continue
+		}
 		if len(result.AssociatedControls) > remaining {
 			return Domain{Complete: false, Truncated: true, Reason: "posture_control_domain_budget_reached"}
 		}
@@ -1380,7 +1389,15 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 	var uncertain []any
 	uncertainEvidenceTruncated := false
 	resourceNameRequired := false
-	directRules, truncated := r.rbac.DirectRulesForScopeBounded(subject, query.namespace, query.scope == "cluster", maxAttackScenarioRBACEscalationNodes)
+	var directRules []rbacgraph.ScopedRule
+	var truncated bool
+	if primitive == rbacgraph.PrimitiveBindVerb || primitive == rbacgraph.PrimitiveEscalateVerb {
+		directRules, truncated = r.rbac.DirectRulesForScopeBounded(subject, query.namespace, query.scope == "cluster", maxAttackScenarioRBACEscalationNodes)
+	} else {
+		// Identity primitives can acquire a target whose relevant permission is
+		// granted in a namespace unrelated to the actor's primitive grant.
+		directRules, truncated = r.rbac.DirectRulesBounded(subject, maxAttackScenarioRBACEscalationNodes)
+	}
 	if truncated {
 		return unknownFact("rbac_direct_rule_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
 	}
