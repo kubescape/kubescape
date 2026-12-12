@@ -377,7 +377,7 @@ func TestAnalyzeServiceExposure_TCPAndUDPRoutesExposeService(t *testing.T) {
 		t.Run(tc.kind, func(t *testing.T) {
 			svc := unstructuredService("prod", "app", "ClusterIP")
 			svc.Object["spec"] = map[string]any{
-				"type": "ClusterIP",
+				"type":  "ClusterIP",
 				"ports": []any{map[string]any{"port": int64(tc.port), "protocol": tc.protocol}},
 			}
 			ksServer := newServiceExposureTestServer(t, svc)

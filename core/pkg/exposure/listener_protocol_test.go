@@ -26,7 +26,13 @@ func protocolIndex(t *testing.T, listeners []any, parents []any, routeKind, rout
 		"apiVersion": "v1",
 		"kind":       "Service",
 		"metadata":   map[string]any{"name": "app", "namespace": backendNS},
-		"spec": map[string]any{"type": "ClusterIP", "ports": []any{map[string]any{"port": 8080, "protocol": "TCP"}, map[string]any{"port": 8080, "protocol": "UDP"}}},
+		"spec": map[string]any{
+			"type": "ClusterIP",
+			"ports": []any{
+				map[string]any{"port": 8080, "protocol": "TCP"},
+				map[string]any{"port": 8080, "protocol": "UDP"},
+			},
+		},
 	})
 	resources := map[string]workloadinterface.IMetadata{
 		"service": service,
