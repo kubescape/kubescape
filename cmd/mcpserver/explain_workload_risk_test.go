@@ -130,7 +130,7 @@ func (f *explainFixture) serve(w http.ResponseWriter, r *http.Request) {
 
 func callExplainRaw(t *testing.T, f *explainFixture, objects []runtime.Object, args map[string]any) *mcp.CallToolResult {
 	t.Helper()
-	ksServer := newHTTPVulnerabilityExposureServer(t, f.serve, objects...)
+	ksServer := newHTTPStorageServer(t, f.serve, objects...)
 	createExplainWorkloadRiskTool(ksServer)
 	return registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "explain_workload_risk", args))
 }
