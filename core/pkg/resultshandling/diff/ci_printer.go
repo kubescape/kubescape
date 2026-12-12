@@ -566,6 +566,27 @@ func gitLabVulnerabilities(findings []ciFinding) []diffGitLabVuln {
 	vulns := make([]diffGitLabVuln, 0, len(findings))
 	for _, finding := range findings {
 		change := finding.Change
+		controlID := emptyAsUnknown(change.ControlID)
+		location := diffGitLabLocation{File: change.ResourceID, StartLine: 1}
+		identifiers := []diffGitLabIdentifier{{
+			Type:  diffControlType,
+			Name:  controlID,
+			Value: controlID,
+			URL:   controlDocsURL(change.ControlID),
+		}}
+		if sourcePath, ok := normalizeRepoRelativePath(change.SourcePath); ok {
+			location.File = sourcePath
+			// GitLab SAST derives its vulnerability signature from report type,
+			// primary identifier (identifiers[0]), and location (file + lines).
+			// Prepend a resource-scoped primary identifier so distinct resources
+			// in the same manifest failing the same control do not collapse.
+			identifiers = append([]diffGitLabIdentifier{{
+				Type:  "kubescape_resource_control",
+				Name:  fmt.Sprintf("%s (%s)", controlID, change.ResourceID),
+				Value: fmt.Sprintf("%s:%s", controlID, change.ResourceID),
+				URL:   controlDocsURL(change.ControlID),
+			}}, identifiers...)
+		}
 		vulns = append(vulns, diffGitLabVuln{
 			ID:          stableFindingID(finding.Kind, change),
 			Category:    diffScanType,
@@ -574,14 +595,9 @@ func gitLabVulnerabilities(findings []ciFinding) []diffGitLabVuln {
 			Description: findingDetails(change),
 			Severity:    gitLabSeverity(change.Severity),
 			Scanner:     diffGitLabScannerRef{ID: diffScannerID, Name: diffToolName},
-			Location:    diffGitLabLocation{File: change.ResourceID, StartLine: 1},
-			Identifiers: []diffGitLabIdentifier{{
-				Type:  diffControlType,
-				Name:  emptyAsUnknown(change.ControlID),
-				Value: emptyAsUnknown(change.ControlID),
-				URL:   controlDocsURL(change.ControlID),
-			}},
-			Solution: diffSolution(finding.Kind, change),
+			Location:    location,
+			Identifiers: identifiers,
+			Solution:    diffSolution(finding.Kind, change),
 		})
 	}
 	return vulns
