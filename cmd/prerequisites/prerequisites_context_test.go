@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 )
 
 // twoContextKubeconfig has two clusters, and its current-context is ctx-a.
@@ -114,4 +115,23 @@ func TestPrerequisitesReadsKUBECONFIG(t *testing.T) {
 	require.True(t, collected)
 	require.ErrorContains(t, err, "stop after collecting")
 	assert.Equal(t, "cluster-b.example:6443", host)
+}
+
+func TestExplicitKubeconfigOverridesInClusterConfig(t *testing.T) {
+	kubeconfig := writeTwoContextKubeconfig(t)
+	original := loadInClusterConfig
+	t.Cleanup(func() { loadInClusterConfig = original })
+	loadInClusterConfig = func() (*rest.Config, error) {
+		return &rest.Config{Host: "https://in-cluster.example:6443"}, nil
+	}
+
+	client, inCluster := newKubeClient(kubeconfig, "ctx-b")
+	require.NotNil(t, client)
+	assert.False(t, inCluster)
+	assert.Equal(t, "cluster-b.example:6443", client.CoreV1().RESTClient().Get().URL().Host)
+
+	client, inCluster = newKubeClient("", "")
+	require.NotNil(t, client)
+	assert.True(t, inCluster)
+	assert.Equal(t, "in-cluster.example:6443", client.CoreV1().RESTClient().Get().URL().Host)
 }
