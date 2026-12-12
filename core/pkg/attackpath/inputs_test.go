@@ -135,7 +135,7 @@ func TestCollectInputsRetainsTCPAndUDPRouteExposure(t *testing.T) {
 	for _, tc := range []struct {
 		kind     string
 		protocol string
-		port     int
+		port     int64
 	}{
 		{kind: "TCPRoute", protocol: "TCP", port: 8080},
 		{kind: "UDPRoute", protocol: "UDP", port: 53},
@@ -165,7 +165,7 @@ func TestCollectInputsRetainsTCPAndUDPRouteExposure(t *testing.T) {
 						"metadata": map[string]any{"name": "route", "namespace": "apps"},
 						"spec": map[string]any{
 							"parentRefs": []any{map[string]any{"name": "gw", "namespace": "edge"}},
-						"rules": []any{map[string]any{"backendRefs": []any{map[string]any{"name": "app", "port": tc.port}}}},
+							"rules":      []any{map[string]any{"backendRefs": []any{map[string]any{"name": "app", "port": tc.port}}}},
 						},
 					}),
 					resource(map[string]any{
