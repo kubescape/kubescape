@@ -239,16 +239,24 @@ func TestCrossNamespaceReferenceRequiresCollectedTarget(t *testing.T) {
 		"apiVersion": "example.io/v1", "kind": "Example", "metadata": map[string]any{"namespace": "source", "name": "sample"},
 		"spec": map[string]any{"secretRef": map[string]any{"namespace": "target", "name": "credentials"}},
 	})
+	crd := testResource(map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+		"metadata": map[string]any{"name": "examples.example.io"},
+		"spec": map[string]any{
+			"group": "example.io", "scope": "Namespaced", "names": map[string]any{"plural": "examples", "kind": "Example"},
+		},
+	})
+	sourceRequirement := gvrRequirement{group: "example.io", resource: "examples"}
 
-	incompleteSession := testSession(custom)
-	markListed(incompleteSession, referenceGrantRequirement)
+	incompleteSession := testSession(custom, crd)
+	markListed(incompleteSession, referenceGrantRequirement, crdRequirement, sourceRequirement, httpRouteRequirement, grpcRouteRequirement)
 	incomplete := newFullRuntime(incompleteSession).Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
 	if incomplete.Value != Unknown || incomplete.Reason != "collection_not_listed:secrets" {
 		t.Fatalf("incomplete target inventory = %#v, want UNKNOWN", incomplete)
 	}
 
-	completeSession := testSession(custom)
-	markListed(completeSession, referenceGrantRequirement, secretRequirement)
+	completeSession := testSession(custom, crd)
+	markListed(completeSession, referenceGrantRequirement, secretRequirement, crdRequirement, sourceRequirement, httpRouteRequirement, grpcRouteRequirement)
 	missing := newFullRuntime(completeSession).Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
 	if missing.Value != False {
 		t.Fatalf("missing referenced target = %#v, want FALSE", missing)
@@ -257,11 +265,24 @@ func TestCrossNamespaceReferenceRequiresCollectedTarget(t *testing.T) {
 	target := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"namespace": "target", "name": "credentials"},
 	})
-	grantIncompleteSession := testSession(custom, target)
-	markListed(grantIncompleteSession, secretRequirement)
+	grantIncompleteSession := testSession(custom, crd, target)
+	markListed(grantIncompleteSession, secretRequirement, crdRequirement, sourceRequirement, httpRouteRequirement, grpcRouteRequirement)
 	grantIncomplete := newFullRuntime(grantIncompleteSession).Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
 	if grantIncomplete.Value != Unknown || grantIncomplete.Reason != "collection_not_listed:referencegrants" {
 		t.Fatalf("incomplete grant inventory = %#v, want UNKNOWN", grantIncomplete)
+	}
+}
+
+func TestCrossNamespaceReferenceNegativeRequiresSourceCoverage(t *testing.T) {
+	custom := testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "Example", "metadata": map[string]any{"namespace": "source", "name": "sample"},
+		"spec": map[string]any{},
+	})
+	session := testSession(custom)
+	markListed(session, httpRouteRequirement, grpcRouteRequirement)
+	result := newFullRuntime(session).Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
+	if result.Value != Unknown || result.Reason != "collection_not_listed:customresourcedefinitions" {
+		t.Fatalf("result = %#v, want missing source coverage UNKNOWN", result)
 	}
 }
 
@@ -493,6 +514,27 @@ func TestCatalogGeneratedIdentityLaterMatchWinsWideOwner(t *testing.T) {
 	}
 }
 
+func TestCatalogGeneratedIdentityAcceptsNamedSecretRead(t *testing.T) {
+	owned := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{
+			"namespace": "team", "name": "generated", "ownerReferences": []any{map[string]any{
+				"apiVersion": "example.io/v1", "kind": "Example", "name": "owner", "uid": "owner", "controller": true,
+			}},
+		},
+	})
+	role := testResource(clusterRoleObject("named-reader", []any{
+		policyRule([]any{""}, []any{"secrets"}, []any{"get"}, []any{"credential"}),
+	}))
+	binding := testResource(clusterRoleBindingObject("named-reader", "named-reader", "team", "generated"))
+	session := testSession(owned, role, binding)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+
+	result := newFullRuntime(session).Evaluate("controller.generatedIdentity", map[string]any{})
+	if result.Value != True || result.Reason != "controller_owned_identity_reads_secrets" {
+		t.Fatalf("result = %#v, want named Secret read TRUE", result)
+	}
+}
+
 func TestCatalogWorkloadLaterReaderWinsWideEarlierIdentity(t *testing.T) {
 	names := make([]any, maxAttackScenarioCatalogNodes+1)
 	for i := range names {
@@ -614,8 +656,15 @@ func TestCrossNamespaceReferenceBuildsTargetIndexOncePerQuery(t *testing.T) {
 	malformedTarget := testResource(map[string]any{
 		"apiVersion": "not a group/version", "kind": "Service", "metadata": map[string]any{"namespace": "target", "name": "missing-000"},
 	})
-	session := testSession(source, target, malformedTarget)
-	markListed(session, serviceRequirement)
+	crd := testResource(map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+		"metadata": map[string]any{"name": "examples.example.io"},
+		"spec": map[string]any{
+			"group": "example.io", "scope": "Namespaced", "names": map[string]any{"plural": "examples", "kind": "Example"},
+		},
+	})
+	session := testSession(source, target, malformedTarget, crd)
+	markListed(session, serviceRequirement, crdRequirement, httpRouteRequirement, grpcRouteRequirement, gvrRequirement{group: "example.io", resource: "examples"})
 	runtime := newFullRuntime(session)
 
 	kindCalls := 0

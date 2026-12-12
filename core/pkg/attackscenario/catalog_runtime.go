@@ -1164,6 +1164,7 @@ func (r *KubescapeRuntime) evaluateGeneratedIdentity(_ map[string]any) FactResul
 		return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
 	}
 	inventoryIncomplete := false
+	nameLimited := false
 	for i, serviceAccount := range serviceAccounts {
 		quota := fairCatalogQuota(remaining, len(serviceAccounts)-i)
 		serviceAccountRemaining := quota
@@ -1190,11 +1191,17 @@ func (r *KubescapeRuntime) evaluateGeneratedIdentity(_ map[string]any) FactResul
 			if base && (name || len(rule.Rule.ResourceNames) > 0) {
 				return trueFact("controller_owned_identity_reads_secrets", []any{catalogEvidence(serviceAccount)})
 			}
+			if base {
+				nameLimited = true
+			}
 		}
 		remaining -= quota - serviceAccountRemaining
 	}
 	if inventoryIncomplete {
 		return unknownFact("controller_identity_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+	}
+	if nameLimited {
+		return unknownFact("rbac_resource_name_required", map[string]any{"fact": "controller.generatedIdentity"})
 	}
 	return falseFact("controller_generated_privileged_identity_not_found")
 }
