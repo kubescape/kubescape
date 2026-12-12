@@ -13,9 +13,10 @@ func TestDirectEscalationAppliesRequestedScopeBeforeExpansionBudget(t *testing.T
 		serviceAccountObject("team", "actor"),
 	}
 	for i := 0; i < 256; i++ {
+		namespace := fmt.Sprintf("tenant-%03d", i)
 		objects = append(objects, map[string]any{
-			"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": fmt.Sprintf("tenant-%03d", i)},
-		})
+			"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": namespace},
+		}, serviceAccountObject(namespace, "inventory-marker"))
 	}
 	granted := make([]any, 64)
 	for i := range granted {
@@ -34,12 +35,19 @@ func TestDirectEscalationAppliesRequestedScopeBeforeExpansionBudget(t *testing.T
 		resources = append(resources, testResource(object))
 	}
 	session := testSession(resources...)
-	markListed(session, append(append([]gvrRequirement{}, rbacRequirements...), namespaceRequirement)...)
-	result := newFullRuntime(session).Evaluate("rbac.directEscalationAllows", map[string]any{
+	markListed(session, append(append(append([]gvrRequirement{}, rbacRequirements...), namespaceRequirement), serviceAccountRequirement)...)
+	runtime := newFullRuntime(session)
+	result := runtime.Evaluate("rbac.directEscalationAllows", map[string]any{
 		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"},
 		"primitive": "bind-verb", "verb": "get", "resource": "secrets", "namespace": targetNamespace,
 	})
 	assertFactResult(t, result, True, StatusEvaluated, "rbac_direct_escalation_grants_permission")
+
+	unscoped := runtime.Evaluate("rbac.directEscalationAllows", map[string]any{
+		"subject":   map[string]any{"kind": "ServiceAccount", "namespace": "team", "name": "actor"},
+		"primitive": "bind-verb", "verb": "get", "resource": "secrets",
+	})
+	assertFactResult(t, unscoped, Unknown, StatusInputMissing, "rbac_escalation_edge_budget_reached")
 }
 
 func TestDirectEscalationMarksDroppedEvidence(t *testing.T) {

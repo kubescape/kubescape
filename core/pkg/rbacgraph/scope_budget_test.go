@@ -67,3 +67,28 @@ func TestDirectEscalationScopeBudgetIgnoresUnrequestedNamespaces(t *testing.T) {
 		t.Fatalf("scoped expansion = (%#v, truncated=%t), want one %q edge", edges, truncated, targetNamespace)
 	}
 }
+
+func TestScopedRoleBindKeepsTheBindGrantNamespace(t *testing.T) {
+	idx := NewIndex(
+		[]rbacv1.Role{role("team-a", "power"), role("team-b", "power")},
+		nil, nil, nil, nil,
+	)
+	direct := []ScopedRule{
+		{Namespace: "team-a", Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"roles"}, []string{"bind"}, []string{"power"})},
+		{Namespace: "team-b", Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"rolebindings"}, []string{"create"}, nil)},
+	}
+	edges, truncated := idx.DirectEscalationEdgesForPrimitiveInScopeBounded(
+		sa("team-a", "actor"), direct, PrimitiveBindVerb, nil, "team-b", false, 128,
+	)
+	if truncated || len(edges) != 0 {
+		t.Fatalf("cross-namespace scoped bind = (%#v, truncated=%t), want no edge", edges, truncated)
+	}
+
+	direct[0].Namespace = ""
+	edges, truncated = idx.DirectEscalationEdgesForPrimitiveInScopeBounded(
+		sa("team-a", "actor"), direct, PrimitiveBindVerb, nil, "team-b", false, 128,
+	)
+	if truncated || len(edges) != 1 || edges[0].Scope != "team-b" {
+		t.Fatalf("cluster-wide scoped bind = (%#v, truncated=%t), want team-b edge", edges, truncated)
+	}
+}

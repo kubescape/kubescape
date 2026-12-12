@@ -341,6 +341,9 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 				} else {
 					scopes = 0
 				}
+				if scopes == 0 {
+					continue
+				}
 				processTarget := func(target *rbacv1.ClusterRole) bool {
 					if scoped.Namespace == "" && !consumeClusterBindingPath(target.Name) {
 						return false
@@ -375,6 +378,9 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 				}
 			}
 			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "roles", "bind") {
+				if scope.enabled && scoped.Namespace != "" && scoped.Namespace != scope.namespace {
+					continue
+				}
 				names, restricted := namedResources(scoped.Rule)
 				processTarget := func(target *rbacv1.Role) bool {
 					if !scope.allows(target.Namespace) {
@@ -389,9 +395,14 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 					}
 					return true
 				}
+				if scope.enabled && scope.namespace == "" {
+					continue
+				}
 				if restricted {
 					var targets []*rbacv1.Role
-					if scoped.Namespace == "" {
+					if scope.enabled {
+						targets = idx.matchingRoles(scope.namespace, names, true)
+					} else if scoped.Namespace == "" {
 						targets = idx.matchingRolesAnyNamespace(names, true)
 					} else {
 						targets = idx.matchingRoles(scoped.Namespace, names, true)
@@ -402,7 +413,16 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 						}
 					}
 				} else {
-					for _, target := range idx.roles {
+					var targets []*rbacv1.Role
+					if scope.enabled {
+						targets = idx.rolesByNamespace[scope.namespace]
+					} else {
+						targets = make([]*rbacv1.Role, 0, len(idx.roles))
+						for _, target := range idx.roles {
+							targets = append(targets, target)
+						}
+					}
+					for _, target := range targets {
 						if scoped.Namespace != "" && target.Namespace != scoped.Namespace {
 							continue
 						}
@@ -992,6 +1012,9 @@ func (idx *Index) bindVerbEdgesInScope(subject Subject, rules []ScopedRule, addi
 		if !ruleGrants(sr.Rule, "rbac.authorization.k8s.io", "clusterroles", "bind") {
 			continue
 		}
+		if sr.Namespace != "" && !scope.allows(sr.Namespace) {
+			continue
+		}
 		names, restricted := namedResources(sr.Rule)
 		targets := idx.matchingClusterRoles(names, restricted)
 
@@ -1038,9 +1061,17 @@ func (idx *Index) bindVerbEdgesInScope(subject Subject, rules []ScopedRule, addi
 		if !ruleGrants(sr.Rule, "rbac.authorization.k8s.io", "roles", "bind") {
 			continue
 		}
+		if scope.enabled && scope.namespace == "" {
+			continue
+		}
+		if scope.enabled && sr.Namespace != "" && sr.Namespace != scope.namespace {
+			continue
+		}
 		names, restricted := namedResources(sr.Rule)
 		var candidates []*rbacv1.Role
-		if sr.Namespace == "" {
+		if scope.enabled {
+			candidates = idx.matchingRoles(scope.namespace, names, restricted)
+		} else if sr.Namespace == "" {
 			candidates = idx.matchingRolesAnyNamespace(names, restricted)
 		} else {
 			candidates = idx.matchingRoles(sr.Namespace, names, restricted)

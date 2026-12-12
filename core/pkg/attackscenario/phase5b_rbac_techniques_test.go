@@ -191,6 +191,50 @@ func TestRBACSubjectDomainsRejectWideInputBeforeMaterialization(t *testing.T) {
 	}
 }
 
+func TestRBACSubjectDomainsBoundDuplicateEntryWorkAtBoundary(t *testing.T) {
+	binding := func(count int) workloadinterface.IMetadata {
+		subjects := make([]any, count)
+		for i := range subjects {
+			subjects[i] = map[string]any{"kind": "User", "name": "duplicate"}
+		}
+		return testResource(map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+			"metadata": map[string]any{"name": "duplicates"},
+			"roleRef": map[string]any{
+				"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "reader",
+			},
+			"subjects": subjects,
+		})
+	}
+	for _, test := range []struct {
+		name     string
+		count    int
+		complete bool
+	}{
+		{name: "exact boundary", count: maxAttackScenarioRBACDomainSubjects, complete: true},
+		{name: "one over boundary", count: maxAttackScenarioRBACDomainSubjects + 1, complete: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := testSession(binding(test.count))
+			markListed(session, rbacRequirements...)
+			runtime := newFullRuntime(session)
+			for _, source := range []string{"rbac.subjects", "rbac.subjectIdentities"} {
+				domain := runtime.Domain(source, 1)
+				wantValues := 1
+				if !test.complete {
+					wantValues = 0
+				}
+				if domain.Complete != test.complete || len(domain.Values) != wantValues {
+					t.Fatalf("%s domain = %#v, want complete=%t and %d values", source, domain, test.complete, wantValues)
+				}
+				if !test.complete && (!domain.Truncated || domain.Reason != "rbac_subject_domain_budget_reached") {
+					t.Fatalf("%s wide domain = %#v, want bounded truncation", source, domain)
+				}
+			}
+		})
+	}
+}
+
 func TestPhase5BScenariosThroughKubescapeRuntime(t *testing.T) {
 	namespace := func() map[string]any {
 		return map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "dev"}}

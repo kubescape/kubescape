@@ -32,6 +32,9 @@ func (idx *Index) rewriteEdgesInScope(subject Subject, rules []ScopedRule, rewri
 	createAccess := newRewriteBindingCreateAccess(rules)
 	for _, rewrite := range rewrites {
 		e := rewrite.edge
+		if e.Target != nil && e.Target.Kind == "Role" && e.Target.Namespace != "" && !scope.allows(e.Target.Namespace) {
+			continue
+		}
 		var ownerProv []EscalationEdge
 		if rewrite.subject != subject {
 			ownerProv = rewrite.provenance
