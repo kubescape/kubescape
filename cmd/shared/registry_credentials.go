@@ -13,8 +13,8 @@ import (
 // name and not a credential.
 const (
 	RegistryUsernameEnvVar = "KUBESCAPE_REGISTRY_USERNAME"
-	RegistryPasswordEnvVar = "KUBESCAPE_REGISTRY_PASSWORD" //nolint:gosec // G101 false positive: env var name, not a credential
-	RegistryTokenEnvVar    = "KUBESCAPE_REGISTRY_TOKEN"    //nolint:gosec // G101 false positive: env var name, not a credential
+	RegistryPasswordEnvVar = "KUBESCAPE_REGISTRY_PASSWORD" // #nosec G101 -- environment variable name, not a credential
+	RegistryTokenEnvVar    = "KUBESCAPE_REGISTRY_TOKEN"    // #nosec G101 -- environment variable name, not a credential
 )
 
 // RegistryCredentialFlagChanged reports whether any of the named registry credential

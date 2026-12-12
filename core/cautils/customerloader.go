@@ -28,8 +28,7 @@ import (
 
 // cloudConfigMapLabelSelector is the label selector used to locate the Kubescape
 // config ConfigMap in the cluster. It is a kubernetes label selector, not a
-// credential; gosec's G101 rule over-matches the key=value form and is suppressed
-// via the G101 entry in .gosec.json.
+// credential; gosec's G101 rule over-matches the key=value form.
 const cloudConfigMapLabelSelector = "kubescape.io/infra=config" // #nosec G101 -- kubernetes label selector, not a credential
 
 const (
@@ -38,7 +37,7 @@ const (
 
 	kubescapeConfigMapName string = "kubescape-config" // deprecated - for backward compatibility
 
-	credsLabelSelectors string = "kubescape.io/infra=credentials" //nolint:gosec
+	credsLabelSelectors string = "kubescape.io/infra=credentials" // #nosec G101 -- kubernetes label selector, not a credential
 
 	// env vars
 	DefaultConfigMapNamespaceEnvVar string = "KS_DEFAULT_CONFIGMAP_NAMESPACE"
