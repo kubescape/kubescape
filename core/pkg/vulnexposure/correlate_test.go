@@ -1,6 +1,7 @@
 package vulnexposure
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/exposure"
@@ -122,44 +123,31 @@ func TestCorrelate_FiltersBelowMinSeverity(t *testing.T) {
 	}
 }
 
-func TestCorrelate_DeduplicatesIdenticalWorkloadFindings(t *testing.T) {
+func TestCorrelate_PreservesVulnerabilityMetadata(t *testing.T) {
 	web := Workload{Namespace: "prod", Kind: "Deployment", Name: "web"}
-	api := Workload{Namespace: "prod", Kind: "Deployment", Name: "api"}
 	endpoints := map[Workload]networkpolicy.Endpoint{
 		web: {Namespace: web.Namespace, Name: web.Name},
-		api: {Namespace: api.Namespace, Name: api.Name},
 	}
-	critical := vuln("CVE-1", "Critical", true)
-	otherDescription := critical
-	otherDescription.Description = "A different description"
-	findings, _ := Correlate(openIndex(t), endpoints, map[Workload][]storagev1beta1.Vulnerability{
-		web: {critical, critical, otherDescription, vuln("CVE-1", "High", true), vuln("CVE-1", "Critical", false)},
-		api: {critical},
-	}, SeverityLow, nil)
+	first := vuln("CVE-1", "Critical", true)
+	first.DataSource = "https://example.org/first"
+	first.URLs = []string{"https://example.org/advisory/first"}
+	second := first
+	second.DataSource = "https://example.org/second"
+	second.URLs = []string{"https://example.org/advisory/second"}
 
-	type summary struct {
-		workload    Workload
-		severity    string
-		description string
-		fixable     bool
+	findings, _ := Correlate(openIndex(t), endpoints, map[Workload][]storagev1beta1.Vulnerability{
+		web: {first, second},
+	}, SeverityLow, nil)
+	if len(findings) != 2 {
+		t.Fatalf("got %d findings, want both records with distinct metadata", len(findings))
 	}
-	counts := map[summary]int{}
+	sources := make(map[string][]string)
 	for _, finding := range findings {
-		counts[summary{finding.Workload, finding.Vulnerability.Severity, finding.Vulnerability.Description, finding.FixAvailable}]++
+		sources[finding.Vulnerability.DataSource] = finding.Vulnerability.URLs
 	}
-	want := []summary{
-		{web, "Critical", "", true},
-		{web, "Critical", otherDescription.Description, true},
-		{web, "High", "", true},
-		{web, "Critical", "", false},
-		{api, "Critical", "", true},
-	}
-	if len(findings) != len(want) {
-		t.Errorf("got %d findings, want %d", len(findings), len(want))
-	}
-	for _, key := range want {
-		if n := counts[key]; n != 1 {
-			t.Errorf("got %d findings for %+v, want 1", n, key)
+	for _, v := range []storagev1beta1.Vulnerability{first, second} {
+		if got := sources[v.DataSource]; !slices.Equal(got, v.URLs) {
+			t.Errorf("advisory URL for %s = %q, want %q", v.DataSource, got, v.URLs)
 		}
 	}
 }
