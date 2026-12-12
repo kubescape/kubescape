@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestBindingSubjectEntryCountBounded(t *testing.T) {
@@ -59,13 +60,31 @@ func TestBindingSubjectEntryCountBounded(t *testing.T) {
 	}
 }
 
-func TestNewIndexDropsEmptyBindings(t *testing.T) {
+func TestNewIndexKeepsEmptyBindingsOnlyForRoleLookup(t *testing.T) {
 	index := NewIndex(nil, nil,
-		[]rbacv1.RoleBinding{{}, {Subjects: []rbacv1.Subject{{Kind: "User", Name: "alice"}}}},
-		[]rbacv1.ClusterRoleBinding{{}, {Subjects: []rbacv1.Subject{{Kind: "Group", Name: "developers"}}}},
+		[]rbacv1.RoleBinding{
+			{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "empty"}, RoleRef: rbacv1.RoleRef{Kind: "Role", Name: "power"}},
+			{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "bound"}, RoleRef: rbacv1.RoleRef{Kind: "Role", Name: "reader"}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "alice"}}},
+		},
+		[]rbacv1.ClusterRoleBinding{
+			{ObjectMeta: metav1.ObjectMeta{Name: "empty"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "power"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "bound"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "reader"}, Subjects: []rbacv1.Subject{{Kind: "Group", Name: "developers"}}},
+		},
 		nil,
 	)
 	if len(index.roleBindings) != 1 || len(index.clusterRoleBindings) != 1 {
-		t.Fatalf("retained bindings = %d role, %d cluster; want only non-empty bindings", len(index.roleBindings), len(index.clusterRoleBindings))
+		t.Fatalf("subject-enumerated bindings = %d role, %d cluster; want only non-empty bindings", len(index.roleBindings), len(index.clusterRoleBindings))
+	}
+	if got := len(index.roleBindingsByRole[RoleTarget{Kind: "Role", Namespace: "prod", Name: "power"}]); got != 1 {
+		t.Fatalf("empty RoleBindings indexed by role = %d, want 1", got)
+	}
+	if got := len(index.clusterRoleBindingsByRole["power"]); got != 1 {
+		t.Fatalf("empty ClusterRoleBindings indexed by role = %d, want 1", got)
+	}
+	if len(index.roleBindingsBySubject) != 1 || len(index.clusterRoleBindingsBySubject) != 1 {
+		t.Fatalf("subject index sizes = %d role, %d cluster; empty bindings must not add subjects", len(index.roleBindingsBySubject), len(index.clusterRoleBindingsBySubject))
+	}
+	if len(index.knownNamespaceNames) != 1 || index.knownNamespaceNames[0] != "prod" {
+		t.Fatalf("known namespaces = %v, want [prod] from the input RoleBindings", index.knownNamespaceNames)
 	}
 }

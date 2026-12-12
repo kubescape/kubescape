@@ -1,0 +1,15 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: webhook-mutation-to-scheduled-execution
+spec:
+  description: A configured workload-targeting webhook is visible statically, but whether its response introduces scheduled execution is external; without independent runtime evidence this scenario remains UNKNOWN.
+  impact: code-execution
+  steps:
+    - id: webhook-targets-workloads
+      require:
+        fact: admission.mutationConfigured
+        mechanism: webhook
+    - id: webhook-introduces-schedule
+      require:
+        fact: external.webhookScheduledExecution

@@ -1,0 +1,15 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: existing-webhook-control-to-workload-mutation
+spec:
+  description: A configured mutating webhook intercepts workload admission, while its response behavior remains outside the static snapshot.
+  impact: code-execution
+  steps:
+    - id: webhook-targets-workloads
+      require:
+        fact: admission.mutationConfigured
+        mechanism: webhook
+    - id: webhook-mutation-behavior
+      require:
+        fact: external.webhookMutationBehavior

@@ -40,10 +40,14 @@ var (
 		"audit-tampering": {}, "recon": {},
 	}
 	validFacts = map[string]struct{}{
-		"rbac.directlyAllows": {}, "rbac.directEscalationAllows": {}, "workload.templateServiceAccountAllows": {},
-		"identity.token": {}, "exposure.service": {},
+		"rbac.directlyAllows": {}, "rbac.directEscalationAllows": {}, "rbac.anySubjectAllows": {},
+		"workload.templateServiceAccountAllows": {}, "identity.token": {},
+		"exposure.service": {}, "exposure.serviceWithBackend": {},
 		"network.reaches": {}, "posture.controlFailed": {}, "crd.schemaField": {},
 		"vulnerability.workload": {}, "vulnerability.workloadAtOrAbove": {},
+		"admission.mutationConfigured": {}, "workload.templateCapability": {},
+		"apiregistration.serviceBackend": {}, "reference.crossNamespaceWithoutGrant": {},
+		"controller.generatedIdentity": {}, "controller.localResourceReference": {},
 	}
 	validBindingSources = map[string]struct{}{
 		"rbac.subjects": {}, "rbac.subjectIdentities": {}, "rbac.serviceAccounts": {}, "rbac.namespaces": {}, "crd.namespacedKinds": {},

@@ -1,0 +1,12 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: native-mutation-policy-to-workload-change
+spec:
+  description: An active native mutating admission policy contains declarative workload mutations.
+  impact: code-execution
+  steps:
+    - id: native-mutation-active
+      require:
+        fact: admission.mutationConfigured
+        mechanism: native-policy
