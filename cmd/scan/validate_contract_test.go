@@ -807,7 +807,8 @@ func TestValidateContractCommand_EditorReplacedInputCannotBeOverwritten(t *testi
 					if alias == "parent traversal" {
 						subDirectory := filepath.Join(directory, "sub")
 						require.NoError(t, os.Mkdir(subDirectory, 0o700))
-						outputPath = filepath.Join(subDirectory, "..", "kubescape.yaml")
+						outputPath = subDirectory + string(filepath.Separator) + ".." + string(filepath.Separator) + "kubescape.yaml"
+						require.NotEqual(t, contractPath, outputPath)
 					}
 
 					editedContract := []byte(commandContract + "\n# edited after load\n")
