@@ -326,6 +326,11 @@ func TestDecryptReportRejectsLeftoverCiphertext(t *testing.T) {
 			value: "ENC[AES256_GCM, bm9uY2U=,YWJj]",
 		},
 		{
+			name:  "truncated ciphertext with leading whitespace",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, bm9uY2U=",
+		},
+		{
 			name:  "SOPS mixed with truncated ciphertext",
 			field: "futureEncryptedField",
 			value: "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str] ENC[AES256_GCM,truncated",
@@ -1185,6 +1190,47 @@ func TestHasReportCiphertextRecognizesEncryptedValues(t *testing.T) {
 	}
 }
 
+func TestHasReportCiphertextRejectsDamagedValuesAfterPlainText(t *testing.T) {
+	const nonce, sealed = "q83vEjRWeJCrze8B", "Zm9vYmFyMTIzNDU2Nzg5MGFiY2RlZg=="
+	tests := []struct {
+		name string
+		tail string
+	}{
+		{"space before the nonce", " " + nonce + "," + sealed + "]"},
+		{"line break before the nonce", "\r\n" + nonce + "," + sealed + "]"},
+		{"spaces around the comma", " " + nonce + " , " + sealed + " ]"},
+		{"wrapped in short lines", "\nq83vEj\nRWeJCr\nze8B,\nZm9vYm\nFyMTIz]"},
+		{"quote before the nonce", `"` + nonce + "," + sealed + "]"},
+		{"cut off in the ciphertext", " " + nonce + ", Zm9v"},
+		{"cut off after the comma", " " + nonce + ","},
+		{"cut off after the nonce", " " + nonce},
+		{"nonce without digits", " qRxvEjRWeJCrzeKB, Zm9v"},
+		{"cut off padded value", " bm9uY2U="},
+		{"cut off padded value and text", " bm9uY2U= more text"},
+		{"cut off padded value in quotes", ` bm9uY2U="`},
+		{"short damaged value", " bm9uY2U,abc-def]"},
+		{"plain text in the shape of a payload", " a,b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.True(t, hasReportCiphertext(prefix+tt.tail))
+			assert.True(t, hasReportCiphertext("see "+prefix+" the marker, and "+prefix+tt.tail), "after a plain mention")
+		})
+	}
+}
+
+func TestDecryptReportPreservesPlainTextMarkerWithPunctuation(t *testing.T) {
+	fixture := newEncryptedReportFixture(t, true, true)
+	const text = "ENC[AES256_GCM,\nplain text, more"
+	report := decodeTestObject(t, fixture.data)
+	report["futureField"] = text
+
+	decrypted, err := DecryptReport(mustMarshalTestJSON(t, report), []byte(testMasterKey))
+
+	require.NoError(t, err)
+	assert.Equal(t, text, decodeTestObject(t, decrypted)["futureField"])
+}
+
 func TestHasReportCiphertextAcceptsPlaintextAndSOPSValues(t *testing.T) {
 	sopsString := "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str]"
 	sopsInt := "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:int]"
@@ -1212,6 +1258,58 @@ func TestHasReportCiphertextAcceptsPlaintextAndSOPSValues(t *testing.T) {
 		{
 			name:  "marker followed by newline",
 			value: "ENC[AES256_GCM,\nplain text",
+		},
+		{
+			name:  "marker followed by text with a comma",
+			value: "ENC[AES256_GCM,\nplain text, more",
+		},
+		{
+			name:  "marker followed by a word and a comma",
+			value: "ENC[AES256_GCM, prefix, then the rest",
+		},
+		{
+			name:  "marker followed by text with brackets",
+			value: "values start with ENC[AES256_GCM, (see [docs])",
+		},
+		{
+			name:  "marker in quotes",
+			value: `the prefix "ENC[AES256_GCM,", which marks a value`,
+		},
+		{
+			name:  "marker in backticks",
+			value: "the prefix `ENC[AES256_GCM,`, which marks a value]",
+		},
+		{
+			name:  "marker followed by a path and a digest",
+			value: "ENC[AES256_GCM, /usr/local/share/kubescape, sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+		},
+		{
+			name:  "marker followed by an ellipsis",
+			value: "values look like ENC[AES256_GCM,...], see the docs",
+		},
+		{
+			name:  "marker in a JSON string",
+			value: `{"a":"ENC[AES256_GCM,","b":"x"}`,
+		},
+		{
+			name:  "marker followed by an API version and kind",
+			value: "ENC[AES256_GCM, marker in apps/v1/Deployment",
+		},
+		{
+			name:  "marker followed by a field and value",
+			value: "ENC[AES256_GCM, marker readOnlyRootFilesystem=true, and more",
+		},
+		{
+			name:  "marker followed by 16 letters and a comma",
+			value: "ENC[AES256_GCM, misconfiguration, for example",
+		},
+		{
+			name:  "marker followed by a value cut off within its nonce",
+			value: "ENC[AES256_GCM, abc",
+		},
+		{
+			name:  "two markers in plain text",
+			value: "ENC[AES256_GCM, one, ENC[AES256_GCM, two, three",
 		},
 	}
 
