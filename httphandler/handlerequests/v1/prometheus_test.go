@@ -72,6 +72,7 @@ func TestGetPrometheusDefaultScanCommand(t *testing.T) {
 			assert.Equal(t, tt.wantScanAll, scanInfo.ScanAll)
 			assert.False(t, scanInfo.HostSensorEnabled.GetBool())
 			assert.Equal(t, getter.DefaultLocalStore, scanInfo.UseArtifactsFrom)
+			assert.True(t, scanInfo.ArtifactsFromCache)
 			assert.Len(t, policyIdentifiers, len(tt.wantFrameworkIDs))
 
 			for i, wantFrameworkID := range tt.wantFrameworkIDs {

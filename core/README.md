@@ -215,7 +215,7 @@ if results.GetData().Report.SummaryDetails.ComplianceScore < scanInfo.Compliance
 | `FailThreshold` | float32 | Fail threshold percentage |
 | `ComplianceThreshold` | float32 | Compliance threshold percentage |
 | `UseExceptions` | string | Path to exceptions file |
-| `UseArtifactsFrom` | string | Path to offline artifacts |
+| `UseArtifactsFrom` | string | Path to offline artifacts. Must hold a framework unless `UseFrom` names one |
 | `Submit` | bool | Submit results to SaaS |
 | `Local` | bool | Keep results local (don't submit) |
 

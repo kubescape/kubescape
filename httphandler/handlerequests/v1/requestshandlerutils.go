@@ -627,6 +627,7 @@ func defaultScanInfo() *cautils.ScanInfo {
 	}
 	if !envToBool("KS_DOWNLOAD_ARTIFACTS", false) {
 		scanInfo.UseArtifactsFrom = getter.DefaultLocalStore // Load files from cache (this will prevent kubescape fom downloading the artifacts every time)
+		scanInfo.ArtifactsFromCache = true
 	}
 
 	return scanInfo
