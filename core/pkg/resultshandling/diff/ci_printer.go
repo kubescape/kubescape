@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+
+	"github.com/kubescape/kubescape/v4/core/cautils"
 )
 
 const (
@@ -727,5 +729,5 @@ func controlDocsURL(controlID string) string {
 	if strings.TrimSpace(controlID) == "" {
 		return diffToolURI
 	}
-	return "https://hub.armosec.io/docs/" + strings.TrimSpace(controlID)
+	return cautils.GetControlLink(controlID)
 }

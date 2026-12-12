@@ -414,7 +414,7 @@ func TestPrintGitLabSAST_WritesGitLabSecurityReport(t *testing.T) {
 	require.Len(t, first.Identifiers, 1)
 	assert.Equal(t, diffControlType, first.Identifiers[0].Type)
 	assert.Equal(t, "C-INCOMPARABLE", first.Identifiers[0].Value)
-	assert.Equal(t, "https://hub.armosec.io/docs/C-INCOMPARABLE", first.Identifiers[0].URL)
+	assert.Equal(t, "https://kubescape.io/docs/controls/", first.Identifiers[0].URL)
 	assert.Contains(t, first.Solution, "Review scan coverage")
 
 	newVuln := report.Vulnerabilities[1]
@@ -535,7 +535,7 @@ func TestSeverityMappings(t *testing.T) {
 }
 
 func TestControlDocsURL(t *testing.T) {
-	assert.Equal(t, "https://hub.armosec.io/docs/C-0001", controlDocsURL(" C-0001 "))
+	assert.Equal(t, "https://kubescape.io/docs/controls/c-0001/", controlDocsURL(" C-0001 "))
 	assert.Equal(t, diffToolURI, controlDocsURL(" "))
 }
 
