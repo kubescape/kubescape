@@ -95,18 +95,16 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	}
 	for i := range roleBindings {
 		binding := &roleBindings[i]
-		// A binding with no subjects can never grant a permission or contribute
-		// an impersonation target. Keeping it would make target enumeration revisit
-		// semantically empty input for every matching impersonation rule.
-		if len(binding.Subjects) == 0 {
-			continue
-		}
-		idx.roleBindings = append(idx.roleBindings, binding)
+		// An empty binding still has an editable subject list.
 		target := RoleTarget{Kind: binding.RoleRef.Kind, Name: binding.RoleRef.Name}
 		if target.Kind == "Role" {
 			target.Namespace = binding.Namespace
 		}
 		idx.roleBindingsByRole[target] = append(idx.roleBindingsByRole[target], binding)
+		if len(binding.Subjects) == 0 {
+			continue
+		}
+		idx.roleBindings = append(idx.roleBindings, binding)
 		for _, subject := range binding.Subjects {
 			if key, ok := indexedBindingSubject(subject, binding.Namespace); ok {
 				idx.roleBindingsBySubject[key] = append(idx.roleBindingsBySubject[key], binding)
@@ -115,13 +113,13 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	}
 	for i := range clusterRoleBindings {
 		binding := &clusterRoleBindings[i]
+		if binding.RoleRef.Kind == "ClusterRole" {
+			idx.clusterRoleBindingsByRole[binding.RoleRef.Name] = append(idx.clusterRoleBindingsByRole[binding.RoleRef.Name], binding)
+		}
 		if len(binding.Subjects) == 0 {
 			continue
 		}
 		idx.clusterRoleBindings = append(idx.clusterRoleBindings, binding)
-		if binding.RoleRef.Kind == "ClusterRole" {
-			idx.clusterRoleBindingsByRole[binding.RoleRef.Name] = append(idx.clusterRoleBindingsByRole[binding.RoleRef.Name], binding)
-		}
 		for _, subject := range binding.Subjects {
 			if key, ok := indexedBindingSubject(subject, ""); ok {
 				idx.clusterRoleBindingsBySubject[key] = append(idx.clusterRoleBindingsBySubject[key], binding)
@@ -153,7 +151,7 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 			namespaces[role.Namespace] = struct{}{}
 		}
 	}
-	for _, binding := range idx.roleBindings {
+	for _, binding := range roleBindings {
 		if binding.Namespace != "" {
 			namespaces[binding.Namespace] = struct{}{}
 		}

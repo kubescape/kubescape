@@ -91,35 +91,47 @@ func TestAnalyzeEscalation_BindAppliesToUpdatesOfExistingBindings(t *testing.T) 
 			},
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			grants := clusterRole("grants", tc.clusterGrants...)
-			idx := NewIndex(tc.roles, []rbacv1.ClusterRole{power, reader, grants}, tc.roleBindings,
-				append([]rbacv1.ClusterRoleBinding{clusterRoleBinding("grants", "grants", attacker)}, tc.clusterBindings...), nil)
-
-			result := idx.AnalyzeEscalation(sa("dev", "attacker"))
-
-			if result.ClusterAdmin != tc.wantAdmin {
-				t.Errorf("ClusterAdmin = %v, want %v\nGranted: %+v", result.ClusterAdmin, tc.wantAdmin, result.Granted)
-			}
-			if tc.wantTarget == "" {
-				if !tc.wantAdmin && len(result.Granted) != 0 {
-					t.Errorf("Granted = %+v, want none", result.Granted)
+		for _, mode := range []string{"populated", "empty"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				roleBindings := append([]rbacv1.RoleBinding(nil), tc.roleBindings...)
+				clusterBindings := append([]rbacv1.ClusterRoleBinding(nil), tc.clusterBindings...)
+				if mode == "empty" {
+					for i := range roleBindings {
+						roleBindings[i].Subjects = nil
+					}
+					for i := range clusterBindings {
+						clusterBindings[i].Subjects = nil
+					}
 				}
-				return
-			}
-			if len(result.Granted) != 1 {
-				t.Fatalf("Granted = %+v, want exactly one bind-verb grant", result.Granted)
-			}
-			edge := result.Granted[0].Edge
-			if edge.Primitive != PrimitiveBindVerb || edge.Scope != tc.wantScope || edge.Target == nil || edge.Target.Name != tc.wantTarget {
-				t.Errorf("Granted[0].Edge = %+v, want bind-verb of %s scoped to %q", edge, tc.wantTarget, tc.wantScope)
-			}
-			for _, sr := range edge.GrantedRules {
-				if sr.Namespace != tc.wantScope {
-					t.Errorf("GrantedRules namespace = %q, want %q", sr.Namespace, tc.wantScope)
+				grants := clusterRole("grants", tc.clusterGrants...)
+				idx := NewIndex(tc.roles, []rbacv1.ClusterRole{power, reader, grants}, roleBindings,
+					append([]rbacv1.ClusterRoleBinding{clusterRoleBinding("grants", "grants", attacker)}, clusterBindings...), nil)
+
+				result := idx.AnalyzeEscalation(sa("dev", "attacker"))
+
+				if result.ClusterAdmin != tc.wantAdmin {
+					t.Errorf("ClusterAdmin = %v, want %v\nGranted: %+v", result.ClusterAdmin, tc.wantAdmin, result.Granted)
 				}
-			}
-		})
+				if tc.wantTarget == "" {
+					if !tc.wantAdmin && len(result.Granted) != 0 {
+						t.Errorf("Granted = %+v, want none", result.Granted)
+					}
+					return
+				}
+				if len(result.Granted) != 1 {
+					t.Fatalf("Granted = %+v, want exactly one bind-verb grant", result.Granted)
+				}
+				edge := result.Granted[0].Edge
+				if edge.Primitive != PrimitiveBindVerb || edge.Scope != tc.wantScope || edge.Target == nil || edge.Target.Name != tc.wantTarget {
+					t.Errorf("Granted[0].Edge = %+v, want bind-verb of %s scoped to %q", edge, tc.wantTarget, tc.wantScope)
+				}
+				for _, sr := range edge.GrantedRules {
+					if sr.Namespace != tc.wantScope {
+						t.Errorf("GrantedRules namespace = %q, want %q", sr.Namespace, tc.wantScope)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -161,6 +173,7 @@ func TestAnalyzeEscalation_NamespacedBindDoesNotAuthorizeUpdatesElsewhere(t *tes
 		[]rbacv1.RoleBinding{
 			roleBinding("dev", "binder", "Role", "binder", attacker),
 			roleBinding("prod", "admins", "ClusterRole", "power", other),
+			roleBinding("prod", "empty-admins", "ClusterRole", "power"),
 		},
 		[]rbacv1.ClusterRoleBinding{
 			clusterRoleBinding("editor", "editor", attacker),
@@ -172,5 +185,25 @@ func TestAnalyzeEscalation_NamespacedBindDoesNotAuthorizeUpdatesElsewhere(t *tes
 	result := idx.AnalyzeEscalation(sa("dev", "attacker"))
 	if result.ClusterAdmin || len(result.Granted) != 0 {
 		t.Errorf("ClusterAdmin = %v, Granted = %+v; want false and none: bind is only held in dev, where no binding of power exists", result.ClusterAdmin, result.Granted)
+	}
+}
+
+func TestEmptyBindingsIndexNamespaceWithoutSubjects(t *testing.T) {
+	power := clusterRole("power", rule([]string{"*"}, []string{"*"}, []string{"*"}, nil))
+	idx := NewIndex(nil, []rbacv1.ClusterRole{power},
+		[]rbacv1.RoleBinding{roleBinding("empty-only", "empty", "ClusterRole", "power")},
+		[]rbacv1.ClusterRoleBinding{clusterRoleBinding("empty", "power")}, nil)
+	if len(idx.knownNamespaceNames) != 1 || idx.knownNamespaceNames[0] != "empty-only" {
+		t.Errorf("known namespaces = %v, want [empty-only]", idx.knownNamespaceNames)
+	}
+	if len(idx.roleBindingsBySubject) != 0 || len(idx.clusterRoleBindingsBySubject) != 0 ||
+		len(idx.roleBindings) != 0 || len(idx.clusterRoleBindings) != 0 {
+		t.Error("empty bindings entered subject-based indexes")
+	}
+	if targets := idx.serviceAccountImpersonationTargets("", nil); len(targets) != 0 {
+		t.Errorf("impersonation targets = %v, want none", targets)
+	}
+	if rules := idx.DirectRules(sa("empty-only", "unbound")); len(rules) != 0 {
+		t.Errorf("direct rules = %v, want none", rules)
 	}
 }
