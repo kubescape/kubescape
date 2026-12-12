@@ -150,7 +150,7 @@ List the vulnerabilities (CVEs) found in a specific manifest: one entry per CVE 
 
 A workload's filtered report (`list_vulnerability_manifests` with `level: workload`) holds only the vulnerabilities in packages loaded at runtime. For one, the tool also reads the full report of the same image and:
 - counts every vulnerability of the image in `counts`, with how many are `loaded`, overall and per severity;
-- marks each entry `loaded`: `yes` (in the filtered report), `no` (not in it, and the container's profiling is complete) or `unknown` (profiling is not complete yet);
+- marks each entry `loaded`: `yes` (in the filtered report), `no` (not in it, and the report was made from the container's completed profile) or `unknown` (otherwise). The report says so itself: `kubescape.io/completion: complete` (the container was watched from its start) and `kubescape.io/profile-status: completed` (the profile had finished learning when kubevuln made the report). The completion alone is not enough, because kubevuln also makes filtered reports while the profile is still learning. `runtime.profiling_complete` shows which case applies;
 - names both reports in `runtime`, with a `note` when the image's report is not stored or cannot be listed.
 
 `loaded_only` defaults to `true` for such a report, so the entries are the loaded ones, as before. `loaded_only: false` also lists the image's other vulnerabilities. On any other report, `loaded_only: true` fails with a message that points to the workload reports.

@@ -63,7 +63,7 @@ require (
 	github.com/kubescape/rbac-utils v0.0.22
 	github.com/kubescape/regolibrary/v2 v2.0.39
 	github.com/kubescape/sizing-checker v0.0.0-20250323151332-73a18561dc73
-	github.com/kubescape/storage v0.0.437-0.20261211143636-3a6eff1e0fe0
+	github.com/kubescape/storage v0.0.437-0.20261212085940-13e4be3d7315
 	github.com/kubescape/storage/pkg/apiauth v0.1.0
 	github.com/mark3labs/mcp-go v1.4.0
 	github.com/maruel/natural v1.3.0
