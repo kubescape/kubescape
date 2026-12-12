@@ -10,14 +10,23 @@ spec:
     actor:
       from: rbac.subjects
   steps:
-    - id: subject-approves-csrs
+    - id: subject-updates-csr-approval
+      require:
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
+        verb: update
+        resource:
+          group: certificates.k8s.io
+          resource: certificatesigningrequests/approval
+        scope: cluster
+    - id: subject-approves-csr-signer
       require:
         fact: rbac.directlyAllows
         subject: $bindings.actor.subject
         verb: approve
         resource:
           group: certificates.k8s.io
-          resource: certificatesigningrequests/approval
+          resource: signers
         scope: cluster
     - id: certificate-identity-used
       require:
