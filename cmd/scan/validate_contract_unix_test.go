@@ -63,7 +63,9 @@ func TestValidateContractCommand_WriteOnlyExistingInputSARIFCannotBeOverwritten(
 		require.NoError(t, os.WriteFile(contractPath, original, 0o200))
 		t.Cleanup(func() { _ = os.Chmod(contractPath, 0o600) })
 
-		for _, outputPath := range []string{contractPath, filepath.Join(directory, ".", "kubescape.yaml")} {
+		dotAlias := directory + "/./kubescape.yaml"
+		require.NotEqual(t, contractPath, dotAlias)
+		for _, outputPath := range []string{contractPath, dotAlias} {
 			cmd := GetScanCommand(core.NewKubescape(context.Background()))
 			cmd.SetOut(io.Discard)
 			cmd.SetErr(io.Discard)
@@ -148,5 +150,88 @@ func TestValidateContractCommand_WriteOnlyExistingInputSARIFCannotBeOverwritten(
 		actual, readErr := os.ReadFile(reportPath)
 		require.NoError(t, readErr)
 		require.Equal(t, sentinel, actual)
+	})
+}
+
+func TestValidateContractCommand_RefusesOverwritingReadOnlyOutputFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses read-only file permissions")
+	}
+
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	t.Run("read-only existing report refuses overwrite", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			format  string
+			invalid bool
+		}{
+			{name: "valid contract json", format: "json"},
+			{name: "invalid contract sarif", format: "sarif", invalid: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				directory := t.TempDir()
+				contractPath := filepath.Join(directory, "kubescape.yaml")
+				contractBytes := []byte(commandContract)
+				if tc.invalid {
+					contractBytes = bytes.Replace(contractBytes, []byte("frameworks"), []byte("frameworkz"), 1)
+				}
+				require.NoError(t, os.WriteFile(contractPath, contractBytes, 0o600))
+
+				reportPath := filepath.Join(directory, "readonly-report.out")
+				original := []byte("preserve read-only report\n")
+				require.NoError(t, os.WriteFile(reportPath, original, 0o400))
+				t.Cleanup(func() { _ = os.Chmod(reportPath, 0o600) })
+
+				cmd := GetScanCommand(core.NewKubescape(context.Background()))
+				cmd.SetOut(io.Discard)
+				cmd.SetErr(io.Discard)
+				cmd.SetArgs([]string{"validate-contract", contractPath, "--format", tc.format, "--output", reportPath})
+				err := cmd.Execute()
+				require.ErrorIs(t, err, os.ErrPermission)
+
+				actual, readErr := os.ReadFile(reportPath)
+				require.NoError(t, readErr)
+				require.Equal(t, original, actual)
+			})
+		}
+	})
+
+	t.Run("writable existing report is replaced", func(t *testing.T) {
+		directory := t.TempDir()
+		contractPath := filepath.Join(directory, "kubescape.yaml")
+		require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+
+		reportPath := filepath.Join(directory, "writable-report.json")
+		require.NoError(t, os.WriteFile(reportPath, []byte("stale"), 0o600))
+
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", reportPath})
+		require.NoError(t, cmd.Execute())
+
+		actual, readErr := os.ReadFile(reportPath)
+		require.NoError(t, readErr)
+		require.Contains(t, string(actual), `"contractName"`)
+	})
+
+	t.Run("new destination file is created", func(t *testing.T) {
+		directory := t.TempDir()
+		contractPath := filepath.Join(directory, "kubescape.yaml")
+		require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+
+		reportPath := filepath.Join(directory, "new-report.json")
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", reportPath})
+		require.NoError(t, cmd.Execute())
+
+		actual, readErr := os.ReadFile(reportPath)
+		require.NoError(t, readErr)
+		require.Contains(t, string(actual), `"contractName"`)
 	})
 }

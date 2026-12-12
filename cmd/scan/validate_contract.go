@@ -211,6 +211,32 @@ func validateAnchoredContractOutput(input string, inputInfo os.FileInfo, output 
 		return false, fmt.Errorf("cannot verify whether validation output %q would overwrite input contract %q: %w", output, input, currentStatErr)
 	}
 
+	// Preserve os.WriteFile semantics for existing regular destinations:
+	// require write access on the destination file itself (without truncating)
+	// so atomic temp-file rename cannot overwrite a read-only file using only
+	// parent-directory permissions.
+	writable, openErr := anchored.OpenWriteOnly()
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("open validation output %q for writing: %w", output, openErr)
+	}
+	openedInfo, statErr := writable.Stat()
+	_ = writable.Close()
+	if statErr != nil {
+		return false, fmt.Errorf("inspect validation output %q: %w", output, statErr)
+	}
+	if !openedInfo.Mode().IsRegular() {
+		return false, fmt.Errorf("refusing to write validation output to non-regular file %q", output)
+	}
+	if inputInfo != nil && os.SameFile(inputInfo, openedInfo) {
+		return false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+	}
+	if currentStatErr == nil && os.SameFile(currentInputInfo, openedInfo) {
+		return false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+	}
+
 	return false, nil
 }
 
