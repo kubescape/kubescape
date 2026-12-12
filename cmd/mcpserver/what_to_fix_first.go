@@ -458,40 +458,20 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 		}
 	}
 
-	reportByName := make(map[string]*storagev1beta1.VulnerabilityManifest, len(items))
-	for i := range items {
-		reportByName[items[i].Namespace+"/"+items[i].Name] = &items[i]
-	}
-	var missingImage []string
-	for i := range summaries {
-		s := &summaries[i]
-		w, isWorkload := workloadFromWlidAnnotation(s.Annotations)
-		if !isWorkload || (namespace != "" && w.Namespace != namespace) {
-			continue
-		}
-		container := s.Annotations[manifestContainerAnnotation]
-		key := containerKey{w, container}
-		if covered[key] {
-			continue // ranked from the workload's own report above
-		}
-		ref := s.Spec.Vulnerabilities.ImageVulnerabilitiesObj
-		image := reportByName[ref.Namespace+"/"+ref.Name]
-		if ref.Name == "" || image == nil {
-			missingImage = append(missingImage, fmt.Sprintf("%s/%s/%s", w.Namespace, w.Name, container))
-			continue
-		}
-		covered[key] = true
-		for _, match := range image.Spec.Payload.Matches {
-			if f, ok := findingFromMatch(match, minSeverity, container, prioritize.LoadedUnknown); ok {
+	found, missingImage := imageReportsFromSummaries(items, summaries, namespace, func(w vulnexposure.Workload, container string) bool {
+		return covered[containerKey{w, container}]
+	})
+	for _, r := range found {
+		for _, match := range r.report.Spec.Payload.Matches {
+			if f, ok := findingFromMatch(match, minSeverity, r.container, prioritize.LoadedUnknown); ok {
 				f.LoadedReason = loadedReasonImageOnly
-				out[w] = append(out[w], f)
+				out[r.workload] = append(out[r.workload], f)
 			}
 		}
 	}
 
 	var notes []string
 	if len(missingImage) > 0 {
-		sort.Strings(missingImage)
 		notes = append(notes, fmt.Sprintf("the image report a VulnerabilityManifestSummary names is missing for %d container(s), so they are not ranked: %s", len(missingImage), strings.Join(missingImage, ", ")))
 	}
 	if len(missingFull) > 0 {
