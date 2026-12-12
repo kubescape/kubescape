@@ -53,14 +53,6 @@ get_latest_version() {
     echo "$latest_release"
 }
 
-# Function to remove old installations
-remove_old_install() {
-    local exec_path=$1
-    if [ -f "$exec_path" ]; then
-        $SUDO rm -f "$exec_path" && echo -e "\033[32mRemoved old installation at $exec_path" || echo -e "\033[31mFailed to remove old installation at $exec_path"
-    fi
-}
-
 # Compute the SHA256 of a file. sha256sum ships with GNU coreutils, shasum with
 # macOS; both print "<digest>  <file>". Each branch pipes its own command into
 # awk so a missing tool surfaces as a non-zero return instead of an empty
@@ -196,30 +188,27 @@ echo -e "\033[32mChecksum verified."
 
 # Determine install directory
 install_dir="/usr/local/bin"
-[ "$(id -u)" -ne 0 ] && install_dir="$BASE_DIR/bin" && export PATH="$PATH:$BASE_DIR/bin"
+[ "$(id -u)" -ne 0 ] && install_dir="$BASE_DIR/bin" && export PATH="$BASE_DIR/bin:$PATH"
 
 # Create install dir if it does not exist
 mkdir -p "$install_dir"
 
-chmod +x "$OUTPUT"
-
-# Remove old installations — restricted to the two canonical locations only.
-# Previous versions iterated over every directory in $PATH and called `rm -f`
-# with sudo, which could delete an unrelated `kubescape` binary system-wide.
-SUDO=""
-[ "$(id -u)" -ne 0 ] && [ -n "$(command -v sudo)" ] && [ -f "/usr/local/bin/$KUBESCAPE_EXEC" ] && SUDO=sudo
-
-remove_old_install "/usr/local/bin/$KUBESCAPE_EXEC"
-remove_old_install "$BASE_DIR/bin/$KUBESCAPE_EXEC"
-
-# Move the new executable to the install directory
-mv "$OUTPUT" "$install_dir/$KUBESCAPE_EXEC"
+# Stage in the destination directory so the final rename is atomic even when
+# the download directory is on another filesystem. A failed copy or chmod
+# leaves the working installation in place.
+staged=$(mktemp "$install_dir/.kubescape.XXXXXXXX")
+if ! cp "$OUTPUT" "$staged" || ! chmod 755 "$staged" || ! mv -f "$staged" "$install_dir/$KUBESCAPE_EXEC"; then
+    rm -f "$staged"
+    echo -e "\033[31mError: Failed to install $KUBESCAPE_EXEC" >&2
+    exit 1
+fi
+rm -f "$OUTPUT"
 
 echo -e "\033[32mFinished Installation."
 
 if [ "$(id -u)" -ne 0 ]; then
   echo -e "\033[1;35;32m\nRemember to add the Kubescape CLI to your path with:"
-  echo -e "\033[1;35;40m$ export PATH=\$PATH:$BASE_DIR/bin"
+  echo -e "\033[1;35;40m$ export PATH=\"$BASE_DIR/bin:\$PATH\""
 fi
 
 # Check cluster access by getting nodes
