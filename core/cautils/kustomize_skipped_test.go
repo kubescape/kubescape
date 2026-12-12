@@ -75,6 +75,67 @@ spec:
 	assert.True(t, result.OwnsPlainFile(filepath.Join(component, "priv.yaml")))
 }
 
+func TestLoadResourcesFromKustomizeDirectories_ComponentUsedByTransformerIsNotReported(t *testing.T) {
+	root := t.TempDir()
+	scan := filepath.Join(root, "scan")
+	app := filepath.Join(scan, "app")
+	component := filepath.Join(scan, "component")
+	// Only the app and component are discovered. The app builds the shared
+	// transformer, which supplies the patch target missing from the component.
+	transformer := filepath.Join(root, "transformer")
+	writeKustomizeFixture(t, app, "deployment.yaml", kustomizeSkipDeployment)
+	writeKustomizeFixture(t, app, "kustomization.yaml", "resources:\n- deployment.yaml\ntransformers:\n- ../../transformer\n")
+	writeKustomizeFixture(t, transformer, "kustomization.yaml", "resources:\n- prefix.yaml\ncomponents:\n- ../scan/component\n")
+	writeKustomizeFixture(t, transformer, "prefix.yaml", `apiVersion: builtin
+kind: PrefixSuffixTransformer
+metadata:
+  name: prefix
+fieldSpecs:
+- path: metadata/name
+`)
+	writeKustomizeFixture(t, component, "kustomization.yaml", `apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+- patch: |-
+    apiVersion: builtin
+    kind: PrefixSuffixTransformer
+    metadata:
+      name: prefix
+    prefix: prod-
+`)
+
+	result, err := LoadResourcesFromKustomizeDirectories(context.Background(), scan)
+	require.NoError(t, err)
+	require.Len(t, result.SourceToWorkloads[app], 1)
+	assert.Equal(t, "prod-web", result.SourceToWorkloads[app][0].GetName())
+	assert.Empty(t, result.Skipped)
+}
+
+func TestLoadResourcesFromKustomizeDirectories_TransformerFileDoesNotCoverNestedFailure(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	nested := filepath.Join(app, "nested")
+	writeKustomizeFixture(t, app, "deployment.yaml", kustomizeSkipDeployment)
+	writeKustomizeFixture(t, app, "kustomization.yaml", "resources:\n- deployment.yaml\ntransformers:\n- nested/Kustomization\n")
+	// This file configures a transformer despite having a Kustomization filename.
+	writeKustomizeFixture(t, nested, "Kustomization", `apiVersion: builtin
+kind: PrefixTransformer
+metadata:
+  name: prefix
+prefix: prod-
+fieldSpecs:
+- path: metadata/name
+`)
+
+	result, err := LoadResourcesFromKustomizeDirectories(context.Background(), root)
+	require.NoError(t, err)
+	require.Len(t, result.SourceToWorkloads[app], 1)
+	assert.Equal(t, "prod-web", result.SourceToWorkloads[app][0].GetName())
+	require.Len(t, result.Skipped, 1)
+	assert.Equal(t, nested, result.Skipped[0].Path)
+	assert.True(t, result.OwnsPlainFile(filepath.Join(nested, "Kustomization")))
+}
+
 func TestLoadResourcesFromKustomizeDirectories_GeneratorDataDoesNotCoverNestedFailure(t *testing.T) {
 	root := t.TempDir()
 	app := filepath.Join(root, "app")
