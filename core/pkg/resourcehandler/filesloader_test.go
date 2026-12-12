@@ -2123,3 +2123,37 @@ func TestGetResources_IgnoreFileError(t *testing.T) {
 		})
 	}
 }
+
+// kubescape diff recognizes a resource with no known file by these fields.
+func TestGetResourcesFromPath_KustomizeResourceWithNoOriginFileReportsItsDirectory(t *testing.T) {
+	root := t.TempDir()
+	overlay := filepath.Join(root, "overlay")
+	require.NoError(t, os.MkdirAll(overlay, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(overlay, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n"), 0o600))
+	// With replacements, Kustomize does not say which file a resource is from.
+	require.NoError(t, os.WriteFile(filepath.Join(overlay, "kustomization.yaml"), []byte(`apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- pod.yaml
+replacements:
+- source:
+    kind: Pod
+    fieldPath: metadata.name
+  targets:
+  - select:
+      kind: Pod
+    fieldPaths:
+    - metadata.labels.app
+    options:
+      create: true
+`), 0o600))
+
+	sources, workloads, _, err := getResourcesFromPath(context.Background(), root, cautils.HelmValueOptions{}, nil)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	source := sources[workloads[0].GetID()]
+	assert.Equal(t, reporthandling.SourceTypeKustomizeDirectory, source.FileType)
+	assert.Equal(t, "overlay", source.RelativePath)
+	assert.Equal(t, source.KustomizeDirectoryName, filepath.Join(source.Path, source.RelativePath))
+}

@@ -143,7 +143,7 @@ When the same image is scanned for several platforms, each finding names its pla
 
 ### Using Differential Reports (`kubescape diff`) Safely
 
-`kubescape diff` reports (such as `gitlab-sast` for posture diffs) include **only new and incomparable regressions** relative to the base scan—unchanged existing findings are omitted. Note that `kubescape diff --format gitlab-sast` also sets `location.file` to the resource ID rather than a manifest path.
+`kubescape diff` reports (such as `gitlab-sast` for posture diffs) include **only new and incomparable regressions** relative to the base scan—unchanged existing findings are omitted. `kubescape diff --format gitlab-sast` sets `location.file` to the manifest path, or to the resource ID when the file is not known, such as for a resource that can only be traced to its Kustomize directory.
 
 GitLab's merge request security widget compares the MR pipeline's report against the target branch's report, and default-branch ingestion tracks findings across full scans. If you upload a differential report as a GitLab `artifacts:reports` security artifact:
 

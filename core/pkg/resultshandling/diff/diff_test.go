@@ -945,3 +945,62 @@ func TestLoadReport_CustomResourceRelatedObjectsLeaveNameEmpty(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "example.com/v1/default/Widget/w", identity)
 }
+
+// A resource Kustomize could not trace to a file is reported under the directory
+// it was rendered from, which is not a manifest anyone can open.
+func TestCompute_KustomizeDirectoryIsNotASourcePath(t *testing.T) {
+	const kustomize = "Kustomize Directory"
+	tests := []struct {
+		name   string
+		source resourceSourceInfo
+		want   string
+	}{
+		{"directory", resourceSourceInfo{Path: "/repo", RelativePath: "apps/overlay", FileType: kustomize, KustomizeDirectoryName: "/repo/apps/overlay"}, ""},
+		{"directory on Windows", resourceSourceInfo{Path: `C:\repo`, RelativePath: `apps\overlay`, FileType: kustomize, KustomizeDirectoryName: `C:\repo\apps\overlay`}, ""},
+		{"directory named like a file", resourceSourceInfo{Path: "/repo", RelativePath: "overlay.yaml", FileType: kustomize, KustomizeDirectoryName: "/repo/overlay.yaml"}, ""},
+		{"directory reached through a symlink", resourceSourceInfo{Path: "/private/tmp/repo", RelativePath: "overlay", FileType: kustomize, KustomizeDirectoryName: "/tmp/repo/overlay"}, ""},
+		{"directory at the file system root", resourceSourceInfo{Path: "/", RelativePath: "overlay", FileType: kustomize, KustomizeDirectoryName: "/overlay"}, ""},
+		{"file in the directory", resourceSourceInfo{Path: "/repo", RelativePath: "overlay/pod.yaml", FileType: kustomize, KustomizeDirectoryName: "/repo/overlay"}, "overlay/pod.yaml"},
+		{"file in a base", resourceSourceInfo{Path: "/repo", RelativePath: "base/pod.yaml", FileType: kustomize, KustomizeDirectoryName: "/repo/overlay"}, "base/pod.yaml"},
+		{"file named like the directory", resourceSourceInfo{Path: "/repo", RelativePath: "overlay", FileType: kustomize, KustomizeDirectoryName: "/repo/apps/overlay"}, "overlay"},
+		{"file with no directory recorded", resourceSourceInfo{Path: "/repo", RelativePath: "base/pod.yaml", FileType: kustomize}, "base/pod.yaml"},
+		{"plain manifest", resourceSourceInfo{Path: "/repo", RelativePath: "pod.yaml", FileType: "YAML"}, "pod.yaml"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report := func(status string) []byte {
+				source, err := json.Marshal(tt.source)
+				require.NoError(t, err)
+				return fmt.Appendf(nil, `{"summaryDetails":{"controls":{"C-0012":{"controlID":"C-0012","scoreFactor":8}}},`+
+					`"resources":[{"resourceID":"/v1//ConfigMap/app","source":%s}],`+
+					`"results":[{"resourceID":"/v1//ConfigMap/app","controls":[{"controlID":"C-0012","status":{"status":%q}}]}]}`, source, status)
+			}
+
+			changes, err := ComputeFromJSON(report("passed"), report("failed"), Options{Granularity: GranularityControl})
+
+			require.NoError(t, err)
+			require.Len(t, changes.New, 1)
+			assert.Equal(t, tt.want, changes.New[0].SourcePath)
+		})
+	}
+}
+
+func TestPopulateSourcePaths_KustomizeDirectoryDoesNotTakeTheOtherReportsFile(t *testing.T) {
+	const id = "path=1/api=/v1//Pod/web"
+	report := func(relativePath string) *scanReport {
+		return &scanReport{Resources: []resourceEntry{{ResourceID: id, Source: &resourceSourceInfo{
+			Path: "/repo", RelativePath: relativePath, FileType: "Kustomize Directory", KustomizeDirectoryName: "/repo/overlay",
+		}}}}
+	}
+	directory, file := report("overlay"), report("base/pod.yaml")
+
+	changes := &ChangeSet{New: []ControlChange{{ResourceID: id}}, Resolved: []ControlChange{{ResourceID: id}}}
+	populateSourcePaths(changes, file, directory)
+	assert.Empty(t, changes.New[0].SourcePath, "a new finding is about the head, which does not know the file")
+	assert.Equal(t, "base/pod.yaml", changes.Resolved[0].SourcePath)
+
+	changes = &ChangeSet{New: []ControlChange{{ResourceID: id}}, Resolved: []ControlChange{{ResourceID: id}}}
+	populateSourcePaths(changes, directory, file)
+	assert.Equal(t, "base/pod.yaml", changes.New[0].SourcePath)
+	assert.Empty(t, changes.Resolved[0].SourcePath, "a resolved finding is about the base, which does not know the file")
+}
