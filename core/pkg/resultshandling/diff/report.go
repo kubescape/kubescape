@@ -129,7 +129,10 @@ type resourceEntry struct {
 }
 
 type resourceSourceInfo struct {
-	RelativePath string `json:"relativePath,omitempty"`
+	Path                   string `json:"path,omitempty"`
+	RelativePath           string `json:"relativePath,omitempty"`
+	FileType               string `json:"fileType,omitempty"`
+	KustomizeDirectoryName string `json:"kustomizeDirectoryName,omitempty"`
 }
 
 // relatedObjectsRef keeps what identifies a subject (an RBAC user, group or
