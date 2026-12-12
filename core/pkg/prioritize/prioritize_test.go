@@ -1,6 +1,8 @@
 package prioritize
 
 import (
+	"fmt"
+	"math"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/attackpath"
@@ -248,4 +250,41 @@ func TestBlastRadiusEvidenceStaysShort(t *testing.T) {
 		Permissions:    &attackpath.PermissionSummary{DirectRules: rules},
 	})
 	assert.Equal(t, []string{"ServiceAccount a/sa", "can get secrets in namespace a", "can get secrets in namespace b", "can get secrets in namespace c", "and 2 more"}, via)
+}
+
+func TestRankBoundedSelectionMatchesFullSort(t *testing.T) {
+	var findings []Finding
+	for i := range 40 {
+		findings = append(findings, Finding{
+			ID: fmt.Sprintf("CVE-%d", i%5), Package: "pkg", Version: fmt.Sprint(i),
+			Severity: []string{"Low", "High", "Critical"}[i%3], Loaded: LoadedUnknown,
+		})
+	}
+	duplicate := findings[0]
+	duplicate.Loaded, duplicate.Fixable = LoadedYes, true
+	findings = append(findings, duplicate)
+	inputs := []WorkloadInput{
+		{Workload: wl("default", "one"), Findings: findings},
+		{Workload: wl("default", "two"), Findings: findings[:3]},
+		{Workload: wl("default", "empty")},
+	}
+	for _, k := range []int{-3, 0, 1, 3, 40, 100, math.MaxInt} {
+		t.Run(fmt.Sprint(k), func(t *testing.T) {
+			want := Rank(inputs, DefaultWeights(), math.MaxInt)
+			for i := range want {
+				n := min(len(want[i].TopFindings), max(0, k))
+				want[i].TopFindings = want[i].TopFindings[:n]
+			}
+			got := Rank(inputs, DefaultWeights(), k)
+			require.Equal(t, want, got)
+			if k > 0 && k < len(findings)/2 {
+				require.LessOrEqual(t, cap(got[0].TopFindings), 2*k)
+				retained := got[0].TopFindings[:cap(got[0].TopFindings)]
+				for _, discarded := range retained[len(got[0].TopFindings):] {
+					require.Zero(t, discarded)
+				}
+			}
+		})
+	}
+	require.Empty(t, Rank(nil, DefaultWeights(), 3))
 }

@@ -192,11 +192,20 @@ func Rank(inputs []WorkloadInput, w Weights, topFindings int) []RankedWorkload {
 		exposure := normalizeExposure(in.Exposure)
 		blast := normalizeBlast(in.Blast)
 
-		scored := make([]ScoredFinding, 0, len(findings))
+		// Keep the best finding even when the caller requests no details.
+		keep := max(1, topFindings)
+		capacity := len(findings)
+		if keep <= capacity/2 {
+			capacity = 2 * keep
+		}
+		scored := make([]ScoredFinding, 0, capacity)
 		var counts Counts
 		for _, f := range findings {
 			f.Loaded = normalizeLoaded(f.Loaded)
 			scored = append(scored, ScoredFinding{Finding: f, Score: ScoreFinding(f, exposure, blast, w)})
+			if len(scored) == capacity && keep < capacity {
+				scored = trimFindings(scored, keep)
+			}
 			counts.Total++
 			if sev := vulnexposure.ParseSeverity(f.Severity); sev >= vulnexposure.SeverityHigh {
 				counts.CriticalHigh++
@@ -208,11 +217,10 @@ func Rank(inputs []WorkloadInput, w Weights, topFindings int) []RankedWorkload {
 				}
 			}
 		}
-		sortFindings(scored)
-
+		scored = trimFindings(scored, keep)
 		top := scored
-		if topFindings < len(top) {
-			top = top[:max(topFindings, 0)]
+		if topFindings <= 0 {
+			top = []ScoredFinding{}
 		}
 		ranked = append(ranked, RankedWorkload{
 			Score:        scored[0].Score,
@@ -239,6 +247,17 @@ func Rank(inputs []WorkloadInput, w Weights, topFindings int) []RankedWorkload {
 		ranked[i].Rank = i + 1
 	}
 	return ranked
+}
+
+// Retaining the earlier winners before appending the next batch preserves
+// stable ordering when a new finding ties with an existing one.
+func trimFindings(scored []ScoredFinding, keep int) []ScoredFinding {
+	sortFindings(scored)
+	if keep < len(scored) {
+		clear(scored[keep:])
+		return scored[:keep]
+	}
+	return scored
 }
 
 // sortFindings orders a workload's findings: highest score, then severity,
