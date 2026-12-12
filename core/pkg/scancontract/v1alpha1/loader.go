@@ -46,28 +46,29 @@ func openContractFile(path string) (*os.File, os.FileInfo, error) {
 	return file, info, nil
 }
 
-// readContractFile returns the contents of the scan contract at path. It bounds the read
-// to at most maxContractBytes+1 bytes (32 MiB + 1 byte) for overflow detection, rejecting
-// files that exceed the limit.
-func readContractFile(path string) ([]byte, error) {
+// readContractFileWithInfo returns the contents of the scan contract at path
+// alongside the os.FileInfo captured from the opened file handle. It bounds the
+// read to at most maxContractBytes+1 bytes (32 MiB + 1 byte) for overflow
+// detection, rejecting files that exceed the limit.
+func readContractFileWithInfo(path string) ([]byte, os.FileInfo, error) {
 	file, info, err := openContractFile(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer file.Close()
 
 	if info.Size() > maxContractBytes {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrContractTooLarge, path, maxContractBytes)
+		return nil, info, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrContractTooLarge, path, maxContractBytes)
 	}
 
 	data, err := io.ReadAll(io.LimitReader(file, maxContractBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, info, err
 	}
 	if int64(len(data)) > maxContractBytes {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrContractTooLarge, path, maxContractBytes)
+		return nil, info, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrContractTooLarge, path, maxContractBytes)
 	}
-	return data, nil
+	return data, info, nil
 }
 
 type LoadOptions struct {
@@ -78,15 +79,23 @@ type LoadOptions struct {
 }
 
 func LoadFile(path string, options LoadOptions) (*SelectedContract, error) {
-	contents, err := readContractFile(path)
+	selected, _, err := LoadFileWithInfo(path, options)
+	return selected, err
+}
+
+// LoadFileWithInfo loads and validates the scan contract at path, also returning
+// the os.FileInfo captured from the opened file handle when available (including
+// when validation of an existing regular file fails).
+func LoadFileWithInfo(path string, options LoadOptions) (*SelectedContract, os.FileInfo, error) {
+	contents, info, err := readContractFileWithInfo(path)
 	if err != nil {
-		return nil, fmt.Errorf("read scan contract: %w", err)
+		return nil, info, fmt.Errorf("read scan contract: %w", err)
 	}
 	selected, err := Load(contents, options)
 	if err != nil {
-		return nil, fmt.Errorf("validate scan contract %q: %w", path, err)
+		return nil, info, fmt.Errorf("validate scan contract %q: %w", path, err)
 	}
-	return selected, nil
+	return selected, info, nil
 }
 
 func Load(contents []byte, options LoadOptions) (*SelectedContract, error) {
