@@ -888,6 +888,54 @@ func TestStaticManifestWriterIncludesWritableAncestor(t *testing.T) {
 	}
 }
 
+func TestStaticManifestWriterUsesEffectiveHostPath(t *testing.T) {
+	hostPath := "/etc/kubernetes"
+	base := corev1.PodSpec{Volumes: []corev1.Volume{{
+		Name: "kubernetes", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: hostPath}},
+	}}}
+
+	spec := base.DeepCopy()
+	spec.Containers = []corev1.Container{{VolumeMounts: []corev1.VolumeMount{{Name: "kubernetes", SubPath: "pki"}}}}
+	if matched, unresolved := templateWritesStaticManifest(spec); matched || unresolved {
+		t.Fatalf("pki-only mount = matched:%t unresolved:%t, want definite non-match", matched, unresolved)
+	}
+
+	spec = base.DeepCopy()
+	spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+		VolumeMounts: []corev1.VolumeMount{{Name: "kubernetes", SubPath: "manifests"}},
+	}}}
+	if matched, unresolved := templateWritesStaticManifest(spec); !matched || unresolved {
+		t.Fatalf("ephemeral manifest mount = matched:%t unresolved:%t, want definite match", matched, unresolved)
+	}
+
+	spec = base.DeepCopy()
+	spec.InitContainers = []corev1.Container{{VolumeMounts: []corev1.VolumeMount{{Name: "kubernetes", SubPathExpr: "$(TARGET)"}}}}
+	if matched, unresolved := templateWritesStaticManifest(spec); matched || !unresolved {
+		t.Fatalf("dynamic subPathExpr = matched:%t unresolved:%t, want unresolved non-match", matched, unresolved)
+	}
+}
+
+func TestStaticManifestWriterProviderPreservesDynamicSubPathUncertainty(t *testing.T) {
+	pod := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{"namespace": "team", "name": "dynamic-mount"},
+		"spec": map[string]any{
+			"volumes": []any{map[string]any{"name": "kubernetes", "hostPath": map[string]any{"path": "/etc/kubernetes"}}},
+			"containers": []any{map[string]any{
+				"name": "app", "image": "example.invalid/app",
+				"volumeMounts": []any{map[string]any{"name": "kubernetes", "mountPath": "/host", "subPathExpr": "$(TARGET)"}},
+			}},
+		},
+	})
+	session := testSession(pod)
+	markListed(session, podRequirement, deploymentRequirement, statefulSetRequirement, daemonSetRequirement, replicaSetRequirement, cronJobRequirement, jobRequirement)
+
+	result := newFullRuntime(session).Evaluate("workload.templateCapability", map[string]any{"mode": "static-manifest-writer"})
+	if result.Value != Unknown || result.Reason != "static_manifest_mount_subpath_unresolved" {
+		t.Fatalf("dynamic static-manifest mount = %#v, want bounded UNKNOWN", result)
+	}
+}
+
 func TestGatewayBackendReferenceUsesServiceDefaults(t *testing.T) {
 	spec := map[string]any{"rules": []any{map[string]any{"backendRefs": []any{map[string]any{
 		"namespace": "backend", "name": "api",
