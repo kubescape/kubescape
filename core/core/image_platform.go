@@ -178,8 +178,9 @@ func filterObservedPlatforms(podSpec *corev1.PodSpec, nodePlatforms map[string]s
 	}
 
 	osName := podOSName(podSpec)
-	// A declared OS alone cannot select a platform without observed architectures.
-	hasConstraint := osName != "" && len(observed) > 0
+	// A declared OS is a constraint even when no Node platform was observed: the
+	// image provider's default platform may be a different OS.
+	hasConstraint := osName != ""
 	for key := range podSpec.NodeSelector {
 		if isPlatformLabel(key) {
 			hasConstraint = true

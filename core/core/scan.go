@@ -1511,7 +1511,7 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 			if len(platforms) == 0 {
 				if selection.constrained {
 					containerErrors = append(containerErrors, fmt.Errorf(
-						"no observed image platform satisfies the scheduling constraints for %s", wl.GetID()))
+						"no observed image platform satisfies the scheduling constraints for %s; use --image-platform to choose one", wl.GetID()))
 					return
 				}
 				platforms = []string{""}
