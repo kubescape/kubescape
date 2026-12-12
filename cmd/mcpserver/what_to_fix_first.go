@@ -109,7 +109,7 @@ func createWhatToFixFirstTool(ksServer *KubescapeMcpserver) {
 			"top_findings": {strconv.Itoa(topFindings)},
 		}
 		return ksServer.doAnalysis(ctx, "what_to_fix_first", params, func(ctx context.Context) *mcp.CallToolResult {
-			return ksServer.whatToFixFirst(ctx, namespace, minSeverity, exposureFilter, loadedOnly, fixableOnly, limit, topFindings)
+			return ksServer.whatToFixFirst(ctx, namespace, minSeverity, rankingFilters{exposure: exposureFilter, loadedOnly: loadedOnly, fixableOnly: fixableOnly}, limit, topFindings)
 		}), nil
 	})
 }
@@ -187,14 +187,71 @@ func boundedIntArg(args map[string]any, name string, def, lo, hi int) (int, *mcp
 	return v, nil
 }
 
-func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespace string, minSeverity vulnexposure.Severity, exposureFilter []string, loadedOnly, fixableOnly bool, limit, topFindings int) *mcp.CallToolResult {
+// rankingFilters narrow a ranking, as what_to_fix_first's exposure,
+// loaded_only and fixable_only arguments ask.
+type rankingFilters struct {
+	exposure    []string
+	loadedOnly  bool
+	fixableOnly bool
+}
+
+// keep reports whether a finding stays under loaded_only and fixable_only.
+// "unknown" stays under loaded_only: it is not proof the package is unused.
+func (f rankingFilters) keep(finding prioritize.Finding) bool {
+	if f.loadedOnly && finding.Loaded == prioritize.LoadedNo {
+		return false
+	}
+	return !f.fixableOnly || finding.Fixable
+}
+
+// addTo adds the filters in use to an answer's scope.
+func (f rankingFilters) addTo(scope map[string]any) {
+	if len(f.exposure) > 0 {
+		scope["exposure"] = f.exposure
+	}
+	if f.loadedOnly {
+		scope["loaded_only"] = true
+	}
+	if f.fixableOnly {
+		scope["fixable_only"] = true
+	}
+}
+
+// storedRanking is the ranking of the stored vulnerabilities in one scope.
+// what_to_fix_first and explain_workload_risk share it, so a workload is
+// ranked the same way by both.
+type storedRanking struct {
+	ranked []prioritize.RankedWorkload
+	// manifests are the reports the ranking read, and summaries the
+	// VulnerabilityManifestSummaries that link a workload to its image's
+	// report when it has no report of its own.
+	manifests []storagev1beta1.VulnerabilityManifest
+	summaries []storagev1beta1.VulnerabilityManifestSummary
+	c         *exposureCorrelation
+	// filteredOut says, for a workload with findings in scope that the
+	// filters left out of the ranking, which filter did.
+	filteredOut map[vulnexposure.Workload]string
+	// summaryErr is why the VulnerabilityManifestSummaries could not be
+	// listed, if they could not: a workload known only through its summary
+	// is then missing from summaries.
+	summaryErr error
+	// notes come from pairing the reports, warnings from the exposure and
+	// identity analyses.
+	notes, warnings []string
+}
+
+// rankStoredVulnerabilities ranks the workloads in namespace (all when
+// empty) by their findings at or above minSeverity that the filters keep,
+// listing at most topFindings findings per workload. ranked is empty when
+// no report names a workload in scope, or the filters leave none.
+func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Context, namespace string, minSeverity vulnexposure.Severity, filters rankingFilters, topFindings int) (*storedRanking, *mcp.CallToolResult) {
 	ksClient, err := ksServer.getKsClient()
 	if err != nil {
-		return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubescape storage: %v", err), nil)
+		return nil, mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubescape storage: %v", err), nil)
 	}
 	k8sClient, err := ksServer.getK8sClient()
 	if err != nil {
-		return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
+		return nil, mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 	}
 
 	// kubevuln stores reports in its own namespace whatever namespace the
@@ -202,67 +259,41 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 	// namespace, which the report's WLID names.
 	manifests, err := listExposureManifests(ctx, ksClient.VulnerabilityManifests(""))
 	if err != nil {
-		return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list VulnerabilityManifest objects: %v", err), map[string]any{"resource_type": "VulnerabilityManifest"})
+		return nil, mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list VulnerabilityManifest objects: %v", err), map[string]any{"resource_type": "VulnerabilityManifest"})
 	}
 	// With relevancy off, and before a container's runtime profile is ready,
 	// kubevuln stores only the image's report, which names no workload; the
 	// workload's VulnerabilityManifestSummary is what links it to that report.
-	var warnings []string
-	summaries, err := listManifestSummaries(ctx, ksClient.VulnerabilityManifestSummaries(""))
-	if err != nil {
+	var summaryNotes []string
+	summaries, summaryErr := listManifestSummaries(ctx, ksClient.VulnerabilityManifestSummaries(""))
+	if summaryErr != nil {
 		summaries = nil
-		warnings = append(warnings, fmt.Sprintf("could not list VulnerabilityManifestSummary objects (%v), so workloads that have only their image's report are not ranked", err))
+		summaryNotes = append(summaryNotes, fmt.Sprintf("could not list VulnerabilityManifestSummary objects (%v), so workloads that have only their image's report are not ranked", summaryErr))
 	}
 	findingsByWorkload, notes := findingsFromManifests(manifests.Items, summaries, namespace, minSeverity)
-	warnings = append(warnings, notes...)
+	out := &storedRanking{manifests: manifests.Items, summaries: summaries, filteredOut: map[vulnexposure.Workload]string{}, summaryErr: summaryErr, notes: append(summaryNotes, notes...)}
 
 	// Filter findings before ranking, so counts, total and top_findings all
 	// describe what the caller asked to see. A workload left without findings
 	// drops out entirely.
-	if loadedOnly || fixableOnly {
+	if filters.loadedOnly || filters.fixableOnly {
 		for w, findings := range findingsByWorkload {
 			kept := make([]prioritize.Finding, 0, len(findings))
 			for _, f := range findings {
-				if loadedOnly && f.Loaded == prioritize.LoadedNo {
-					continue
+				if filters.keep(f) {
+					kept = append(kept, f)
 				}
-				if fixableOnly && !f.Fixable {
-					continue
-				}
-				kept = append(kept, f)
 			}
 			if len(kept) == 0 {
 				delete(findingsByWorkload, w)
+				out.filteredOut[w] = "none of its findings is left by " + filters.findingFilterNames()
 			} else {
 				findingsByWorkload[w] = kept
 			}
 		}
 	}
-
-	scope := map[string]any{"namespace": scopeName(namespace), "min_severity": minSeverity.String()}
-	if len(exposureFilter) > 0 {
-		scope["exposure"] = exposureFilter
-	}
-	if loadedOnly {
-		scope["loaded_only"] = true
-	}
-	if fixableOnly {
-		scope["fixable_only"] = true
-	}
-	result := map[string]any{
-		"scope":            scope,
-		"weights":          weightsTable(prioritize.DefaultWeights()),
-		"signals_not_used": []map[string]string{{"signal": "exploited", "reason": "known-exploited (KEV) and EPSS data are not stored in the cluster yet, so no finding gets points for it"}},
-		"note":             whatToFixFirstNote,
-	}
 	if len(findingsByWorkload) == 0 {
-		result["counts"] = map[string]any{"workloads": 0, "by_exposure": map[string]int{}, "by_blast_radius": map[string]int{}}
-		result["total"], result["returned"], result["truncated"] = 0, 0, false
-		result["items"] = []any{}
-		if len(warnings) > 0 {
-			result["warnings"] = warnings
-		}
-		return marshalToolResult(result)
+		return out, nil
 	}
 
 	// The exposure and identity analyses take one vulnerability list per
@@ -275,8 +306,9 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 	}
 	c, toolErr := correlateExposure(ctx, k8sClient, namespace, vulnsByWorkload, minSeverity)
 	if toolErr != nil {
-		return toolErr
+		return nil, toolErr
 	}
+	out.c = c
 	externalUnknown := func(w vulnexposure.Workload) string {
 		switch {
 		case c.externalIncomplete:
@@ -306,13 +338,55 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 	for _, in := range inputs {
 		// Exposure is a workload signal, so this filter runs after the
 		// exposure analysis and before ranking.
-		if len(exposureFilter) > 0 && !slices.Contains(exposureFilter, string(in.Exposure)) {
+		if len(filters.exposure) > 0 && !slices.Contains(filters.exposure, string(in.Exposure)) {
+			out.filteredOut[in.Workload] = fmt.Sprintf("its exposure is %s, which the exposure filter (%s) leaves out", in.Exposure, strings.Join(filters.exposure, ","))
 			continue
 		}
 		list = append(list, *in)
 	}
-	ranked := prioritize.Rank(list, prioritize.DefaultWeights(), topFindings)
+	out.ranked = prioritize.Rank(list, prioritize.DefaultWeights(), topFindings)
 
+	for _, w := range c.unresolvedWorkloads {
+		out.warnings = append(out.warnings, fmt.Sprintf("workload %s/%s (%s): could not resolve its pod template live, so it is not ranked", w.Namespace, w.Kind, w.Name))
+	}
+	out.warnings = append(out.warnings, c.exposureWarnings...)
+	out.warnings = append(out.warnings, identityWarnings...)
+	for _, e := range append(c.decodeErrs, c.indexErrs...) {
+		out.warnings = append(out.warnings, e.Error())
+	}
+	return out, nil
+}
+
+// findingFilterNames names the finding filters in use, for a message.
+func (f rankingFilters) findingFilterNames() string {
+	switch {
+	case f.loadedOnly && f.fixableOnly:
+		return "loaded_only and fixable_only"
+	case f.loadedOnly:
+		return "loaded_only"
+	}
+	return "fixable_only"
+}
+
+func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespace string, minSeverity vulnexposure.Severity, filters rankingFilters, limit, topFindings int) *mcp.CallToolResult {
+	r, toolErr := ksServer.rankStoredVulnerabilities(ctx, namespace, minSeverity, filters, topFindings)
+	if toolErr != nil {
+		return toolErr
+	}
+	warnings := append([]string(nil), r.notes...)
+
+	result := rankingPreamble(namespace, minSeverity, filters)
+	if r.c == nil {
+		result["counts"] = map[string]any{"workloads": 0, "by_exposure": map[string]int{}, "by_blast_radius": map[string]int{}}
+		result["total"], result["returned"], result["truncated"] = 0, 0, false
+		result["items"] = []any{}
+		if len(warnings) > 0 {
+			result["warnings"] = warnings
+		}
+		return marshalToolResult(result)
+	}
+
+	ranked := r.ranked
 	byNamespace := map[string]int{}
 	byExposure := map[string]int{}
 	byBlast := map[string]int{}
@@ -346,18 +420,24 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 	}
 	result["items"] = items
 
-	for _, w := range c.unresolvedWorkloads {
-		warnings = append(warnings, fmt.Sprintf("workload %s/%s (%s): could not resolve its pod template live, so it is not ranked", w.Namespace, w.Kind, w.Name))
-	}
-	warnings = append(warnings, c.exposureWarnings...)
-	warnings = append(warnings, identityWarnings...)
-	for _, e := range append(c.decodeErrs, c.indexErrs...) {
-		warnings = append(warnings, e.Error())
-	}
+	warnings = append(warnings, r.warnings...)
 	if len(warnings) > 0 {
 		result["warnings"] = warnings
 	}
 	return marshalToolResult(result)
+}
+
+// rankingPreamble is what every ranking answer starts with: its scope, the
+// points used, the signal left out and how to read the score.
+func rankingPreamble(namespace string, minSeverity vulnexposure.Severity, filters rankingFilters) map[string]any {
+	scope := map[string]any{"namespace": scopeName(namespace), "min_severity": minSeverity.String()}
+	filters.addTo(scope)
+	return map[string]any{
+		"scope":            scope,
+		"weights":          weightsTable(prioritize.DefaultWeights()),
+		"signals_not_used": []map[string]string{{"signal": "exploited", "reason": "known-exploited (KEV) and EPSS data are not stored in the cluster yet, so no finding gets points for it"}},
+		"note":             whatToFixFirstNote,
+	}
 }
 
 // findingsFromManifests turns stored reports into findings per workload,

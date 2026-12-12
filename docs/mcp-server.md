@@ -376,6 +376,66 @@ When the ranking has more workloads than `limit`, `truncated` is `true` and `nar
 }
 ```
 
+#### `explain_workload_risk`
+
+Answer "why is this workload ranked here, and what can I do about it?" for one workload. It ranks the workload exactly as `what_to_fix_first` does and then explains the result. To explain a rank from a filtered `what_to_fix_first` answer, pass the same `exposure`, `loaded_only` and `fixable_only` values. It is read-only, never starts a scan and never applies a suggestion.
+
+The response contains:
+- `rank`, `ranked_workloads` and `score`, the same values `what_to_fix_first` gives for the same scope.
+- `score_breakdown`: the points of the workload's most urgent finding for each signal. They add up to `score`.
+- `exposure` and `blast_radius`, each with `via`, which names the objects that decided it (for example `LoadBalancer prod/web` or `ServiceAccount prod/api`).
+- `evidence.vulnerability_reports`: the stored reports that were read. `filtered` is the per-container report of loaded packages, `image` is the full image report it was paired with, and `not_filtered` is a workload report that is not filtered. When a container has no report of its own (relevancy is off, or its runtime profile is not ready yet), its `image` report has `via`, naming the `VulnerabilityManifestSummary` that links the workload to it, and `missing: true` if that report is not stored.
+- `findings.counts` and `findings.by_loaded`, which cover every finding, and `items`, which holds one page of findings with their scores, most urgent first.
+- `hardening`: for each container profile of the workload (at most 20), the changes `get_configuration_drift` suggests (for example `readOnlyRootFilesystem: true`). While a profile is not complete, a read-only root filesystem and dropping ALL capabilities are not suggested, the capabilities suggested for dropping are those the container has not used so far, and `note` says so.
+
+A workload that has stored reports but no rank returns `rank: null` and `not_ranked_because` (for example, none of its vulnerabilities reaches `min_severity`, a filter leaves it out, it no longer exists in the cluster, or the image report its summary names is not stored). A workload that no stored report or `VulnerabilityManifestSummary` names returns a `RESOURCE_NOT_FOUND` error.
+
+Container profiles are found by the `kubescape.io/workload-kind` and `kubescape.io/workload-name` labels that node-agent sets. During a rollout, the profiles of the old and the new pod template can both be stored. A profile is used only when it was recorded for the image its container runs now: node-agent records the image in the profile's `spec.imageTag` (with its registry and tag, for example `docker.io/library/nginx:1.27` for `nginx:1.27`), and both are compared in that form. A profile of another image, or one that does not record its image, gets no suggestions, and its `note` says why; each entry names its profile and `image`. The check compares image names: a tag that is pushed again with new content is not detected. A workload with more than 20 profiles gets suggestions for the first 20, and a warning. A profile is compared with the container its `kubescape.io/workload-container-name` label names. A profile without that label is compared only when the workload has exactly one regular container. When a profile cannot be compared, its `note` says why and its `suggestions` list is empty. If the profiles cannot be read (for example, without permission to list `containerprofiles` in the workload's namespace), the workload is still ranked, and `hardening.note` says why there are no suggestions.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `namespace` | string | Yes | Namespace of the workload |
+| `kind` | string | Yes | Kind of the workload, as `what_to_fix_first` names it, for example `Deployment` (case-insensitive) |
+| `name` | string | Yes | Name of the workload |
+| `min_severity` | string | No | Lowest severity to consider: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `rank_among` | string | No | `cluster` (default) ranks the workload among all workloads, as `what_to_fix_first` does with no namespace. `namespace` ranks it among the workloads of its own namespace. |
+| `exposure` | string | No | Rank only workloads with these exposure values, comma-separated: `external`, `open`, `unknown`, `isolated`, as in `what_to_fix_first` |
+| `loaded_only` | boolean | No | Count only findings whose package is loaded; `unknown` is kept, as in `what_to_fix_first` |
+| `fixable_only` | boolean | No | Count only findings with a fixed version, as in `what_to_fix_first` |
+| `limit` | number | No | Findings to return, 1 to 200 (default 20) |
+| `offset` | number | No | Findings to skip. Pass the previous response's `next_offset` to get the next page. |
+
+Every call ranks the stored reports again; nothing is kept between calls. If a report changes between two pages (a rescan, for example), a finding can appear on both pages or on neither, and `total` gives the count at the time of the latest call.
+
+**Example response** (shortened: `weights`, `note`, `signals_not_used` and `scope` are left out). The workload is exposed through a NodePort, its ServiceAccount can read Secrets in every namespace, and two Maven packages named `parser` share a CVE, but only one of them is loaded:
+```json
+{
+  "workload": {"kind": "Deployment", "name": "web", "namespace": "pr-explain"},
+  "rank": 1, "ranked_workloads": 3, "score": 130,
+  "score_breakdown": {
+    "finding": {"id": "CVE-2026-0101", "package": "libxml2", "version": "2.9.14+dfsg-1.3~deb12u1", "package_type": "deb", "purl": "pkg:deb/debian/libxml2@2.9.14%2Bdfsg-1.3~deb12u1?arch=amd64&distro=debian-12", "container": "nginx"},
+    "points": {"severity": 40, "loaded": 30, "exposure": 25, "blast_radius": 25, "fixable": 10, "total": 130}
+  },
+  "exposure": {"value": "external", "via": ["NodePort pr-explain/web"]},
+  "blast_radius": {"value": "cluster", "via": ["ServiceAccount pr-explain/web", "can get secrets in every namespace"], "reason": "holds a sensitive permission in every namespace"},
+  "findings": {"counts": {"total": 5, "critical_high": 5, "loaded": 2, "loaded_fixable": 2}, "by_loaded": {"no": 3, "yes": 2}},
+  "evidence": {"vulnerability_reports": [
+    {"namespace": "kubescape", "name": "pr-explain-deployment-web-nginx", "kind": "filtered", "container": "nginx", "completion": "complete"},
+    {"namespace": "kubescape", "name": "pr-explain-image-nginx-1.27", "kind": "image"}
+  ]},
+  "hardening": {"profiles": [
+    {"container": "nginx", "profile": "replicaset-web-pr-explain-nginx", "image": "docker.io/library/nginx:1.27", "status": "completed", "completion": "complete", "suggestions": [{"path": "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem", "value": "true"}, {"path": "spec.template.spec.containers[0].securityContext.capabilities.drop", "value": "[\"ALL\"]"}]}
+  ]},
+  "total": 5, "returned": 3, "truncated": true, "next_offset": 3,
+  "items": [
+    {"id": "CVE-2026-0101", "package": "libxml2", "version": "2.9.14+dfsg-1.3~deb12u1", "package_type": "deb", "purl": "pkg:deb/debian/libxml2@2.9.14%2Bdfsg-1.3~deb12u1?arch=amd64&distro=debian-12", "severity": "Critical", "fixable": true, "fixed_in": "2.9.14+dfsg-1.3~deb12u2", "loaded": "yes", "container": "nginx", "score": 130},
+    {"id": "CVE-2026-0110", "package": "parser", "version": "1.0", "package_type": "java-archive", "purl": "pkg:maven/org.second/parser@1.0", "severity": "Critical", "fixable": true, "fixed_in": "1.1", "loaded": "yes", "container": "nginx", "score": 130},
+    {"id": "CVE-2026-0110", "package": "parser", "version": "1.0", "package_type": "java-archive", "purl": "pkg:maven/org.first/parser@1.0", "severity": "Critical", "fixable": true, "fixed_in": "1.1", "loaded": "no", "container": "nginx", "score": 100}
+  ]
+}
+```
+
 ### Configuration Tools
 
 #### `list_configuration_security_scan_manifests`

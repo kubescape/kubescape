@@ -1362,6 +1362,7 @@ func registerTools(ksServer *KubescapeMcpserver) {
 	createMutatingAdmissionPolicyTools(ksServer)
 	createVulnerabilityExposureTools(ksServer)
 	createWhatToFixFirstTool(ksServer)
+	createExplainWorkloadRiskTool(ksServer)
 	createServiceExposureTools(ksServer)
 	createPSSPredictorTools(ksServer)
 	createRBACEscalationTools(ksServer)

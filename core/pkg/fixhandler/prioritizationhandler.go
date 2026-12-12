@@ -42,12 +42,12 @@ var fsMutatingSyscalls = map[string]bool{
 	"mount": true,
 }
 
-// profileMarkedIncomplete reports whether the profile's annotations explicitly
+// ProfileMarkedIncomplete reports whether the profile's annotations explicitly
 // say it is still learning or was only partially observed. Missing annotations
 // are not treated as incomplete, which keeps unannotated profiles (for example
 // hand-written ones) on the pre-existing behavior. A completed/full profile is
 // not proof of complete coverage; it only means no such marker is present.
-func profileMarkedIncomplete(profile *storagev1beta1.ContainerProfile) bool {
+func ProfileMarkedIncomplete(profile *storagev1beta1.ContainerProfile) bool {
 	annotations := profile.GetAnnotations()
 	if status, ok := annotations[idhelpers.StatusMetadataKey]; ok && status != idhelpers.Completed {
 		return true
@@ -138,7 +138,7 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 	// Both the read-only rootfs and the drop-ALL suggestions are inferred from
 	// something not having been observed, so they are withheld when the profile
 	// says its observations are not complete.
-	absenceEvidenceUsable := !profileMarkedIncomplete(profile)
+	absenceEvidenceUsable := !ProfileMarkedIncomplete(profile)
 	if !absenceEvidenceUsable {
 		logger.L().Debug("skipping absence-based profile drift suggestions: container profile is marked incomplete",
 			helpers.String("profile", profile.GetName()))
