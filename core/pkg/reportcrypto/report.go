@@ -1368,6 +1368,8 @@ func compactReportEnvelope(text string) string {
 // with up to four lower-to-upper transitions can still read as a word. A split
 // nonce of the exact encoded length can also match when the comma directly
 // joins it to a short body.
+var paddedFragmentShape = regexp.MustCompile(`^([A-Za-z0-9+/]+)={1,2}(?:,[A-Za-z0-9+/]+={0,2}\]?)?$`)
+
 func isBareMarker(tail string) bool {
 	if tail == "" {
 		return true
@@ -1375,13 +1377,24 @@ func isBareMarker(tail string) bool {
 	if !plainTextStart.MatchString(tail) {
 		return false
 	}
+
 	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
+
+	if fields := strings.Fields(text); len(fields) > 0 {
+		fragment := fields[0]
+		if match := paddedFragmentShape.FindStringSubmatch(fragment); match != nil && (!lettersOnly.MatchString(match[1]) || strings.Contains(fragment, ",")) {
+			return false
+		}
+	}
+
 	if matched := envelopeShape.FindString(compactReportEnvelope(text)); matched != "" && looksLikeCiphertextEnvelope(matched) {
 		return false
 	}
+
 	if compact := strings.Join(strings.Fields(text), ""); envelopeShape.MatchString(compact) && looksLikeCiphertextEnvelope(envelopeShape.FindString(compact)) {
 		return false
 	}
+
 	splitNonce := splitNonceCutOffShape.FindStringSubmatch(strings.TrimSpace(tail))
 	if splitNonce != nil && len(strings.Join(strings.Fields(splitNonce[1]), "")) == 16 {
 		return false
@@ -1391,6 +1404,7 @@ func isBareMarker(tail string) bool {
 	if cutOff == nil {
 		return true
 	}
+
 	beforeClose, _, _ := strings.Cut(text, "]")
 	return lettersOnly.MatchString(cutOff[1]) &&
 		spacedComma.MatchString(beforeClose) &&
