@@ -287,3 +287,64 @@ func TestFindWorkloadsByPackageRejectsArgumentsOutOfRange(t *testing.T) {
 		require.False(t, result.IsError, args)
 	}
 }
+
+// With relevancy off, and before a container's runtime profile is ready,
+// kubevuln stores only the image's report, which names no workload; the
+// workload's VulnerabilityManifestSummary links it to that report. The row
+// is found anyway, with loaded "unknown".
+func TestFindWorkloadsByPackageImageOnlyWorkload(t *testing.T) {
+	image := kubevulnImageReport("registry-example-com-web-1-0-abc", "sha-web", wtffMatch("CVE-1", "Critical", "openssl", "3.0.1"))
+	out := callFindWorkloadsWithSummariesOut(t,
+		[]*storagev1.VulnerabilityManifest{image},
+		summaryList(manifestSummary("prod", "deployment", "web", "app", image.Name, "")),
+		map[string]any{"package": "openssl"})
+
+	require.False(t, out.Total == 0, "the image-only workload must be matched")
+	require.Equal(t, 1, out.Total)
+	item := findWorkloadByName(t, out, "web")
+	require.Equal(t, "prod", item.Namespace)
+	require.Equal(t, "Deployment", item.Kind)
+	require.Equal(t, "app", item.Container)
+	require.Equal(t, "1.0", item.Version)
+	require.Equal(t, "unknown", item.Loaded)
+	require.Equal(t, 1, item.Vulnerabilities)
+	require.Equal(t, map[string]int{"yes": 0, "no": 0, "unknown": 1}, out.Counts.ByLoaded)
+	require.Empty(t, out.Warnings)
+}
+
+// A filtered report can be newer than the image's full report and name a
+// vulnerability the full report does not. It was seen loaded, so the row is
+// "yes" instead of "no".
+func TestFindWorkloadsByPackageFilteredOnlyMatch(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", wtffMatch("CVE-new", "Critical", "openssl", "")),
+		imageReport("sha-web", wtffMatch("CVE-old", "Critical", "openssl", "")),
+	}
+	out := callFindWorkloads(t, reports, map[string]any{"package": "openssl"})
+	require.Equal(t, 1, out.Total)
+	item := findWorkloadByName(t, out, "web")
+	require.Equal(t, "yes", item.Loaded)
+	require.Equal(t, 2, item.Vulnerabilities)
+}
+
+// If the summaries cannot be listed, workloads that have their own report are
+// still matched, and the answer says what may be missing.
+func TestFindWorkloadsByPackageUnlistableSummariesWarn(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", wtffMatch("CVE-1", "Critical", "openssl", "")),
+		imageReport("sha-web", wtffMatch("CVE-1", "Critical", "openssl", "")),
+	}
+	out := callFindWorkloadsWithSummariesOut(t, reports, nil, map[string]any{"package": "openssl"})
+	require.Equal(t, 1, out.Total)
+	require.Len(t, out.Warnings, 1)
+	require.Contains(t, out.Warnings[0], "VulnerabilityManifestSummary")
+}
+
+// The reports list packages with a recorded vulnerability, not every
+// installed package, and every response says so, including an empty one.
+func TestFindWorkloadsByPackageEmptyResultExplainsItsScope(t *testing.T) {
+	out := callFindWorkloads(t, nil, map[string]any{"package": "openssl"})
+	require.Equal(t, 0, out.Total)
+	require.Contains(t, out.Note, "does not prove")
+	require.Contains(t, out.Note, "recorded vulnerability")
+}
