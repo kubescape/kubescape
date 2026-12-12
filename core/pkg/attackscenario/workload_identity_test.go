@@ -350,8 +350,9 @@ func TestWorkloadTemplateServiceAccountAllowsPinnedWorkloadFromPartialCollection
 }
 
 func TestWorkloadTemplateServiceAccountAllowsRejectsUnsupportedQueries(t *testing.T) {
-	session := testSession()
-	markListed(session, rbacRequirements...)
+	deployment := workloadIdentityResource("Deployment", "team", "api", "reader")
+	session := testSession(deployment)
+	markListed(session, append([]gvrRequirement{{group: "apps", resource: "deployments"}}, rbacRequirements...)...)
 	runtime := newFullRuntime(session)
 	for _, test := range []struct {
 		name string
@@ -359,6 +360,13 @@ func TestWorkloadTemplateServiceAccountAllowsRejectsUnsupportedQueries(t *testin
 	}{
 		{name: "unsupported kind", args: map[string]any{"kind": "Pod", "verb": "get", "resource": "secrets"}},
 		{name: "malformed workload does not broaden", args: map[string]any{"kind": "Deployment", "workload": map[string]any{"name": 7}, "verb": "get", "resource": "secrets"}},
+		{name: "malformed kind does not use resolved workload", args: map[string]any{
+			"kind": 7,
+			"workload": map[string]any{
+				"apiVersion": "apps/v1", "kind": "Deployment", "namespace": "team", "name": "api",
+			},
+			"verb": "get", "resource": "secrets",
+		}},
 		{name: "cluster scope", args: map[string]any{"kind": "CronJob", "verb": "get", "resource": "secrets", "scope": "cluster"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
