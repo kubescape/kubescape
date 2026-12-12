@@ -37,12 +37,12 @@ func TestCatalogRBACAndAdmissionProviders(t *testing.T) {
 		"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration",
 		"metadata": map[string]any{"name": "workloads"},
 		"webhooks": []any{map[string]any{"name": "workloads.example.test", "rules": []any{map[string]any{
-			"operations": []any{"CREATE"}, "apiGroups": []any{""}, "resources": []any{"pods"},
+			"operations": []any{"CREATE"}, "apiGroups": []any{""}, "apiVersions": []any{"v1"}, "resources": []any{"pods"},
 		}}}},
 	})
 	session := testSession(actor, reader, binding, policy, policyBinding, webhook)
 	markListed(session, rbacRequirements...)
-	markListed(session, mutatingPolicyRequirement, mutatingPolicyBindingRequirement, mutatingWebhookRequirement)
+	markListed(session, mutatingPolicyRequirement, mutatingPolicyBindingRequirement, mutatingWebhookRequirement, podRequirement)
 	runtime := newFullRuntime(session)
 
 	for name, args := range map[string]map[string]any{
@@ -419,12 +419,12 @@ func TestCatalogWebhookLaterMatchWinsWideEarlierConfiguration(t *testing.T) {
 		"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration",
 		"metadata": map[string]any{"name": "z-match"}, "webhooks": []any{map[string]any{
 			"name": "match.example.test", "rules": []any{map[string]any{
-				"operations": []any{"CREATE"}, "apiGroups": []any{""}, "resources": []any{"pods"},
+				"operations": []any{"CREATE"}, "apiGroups": []any{""}, "apiVersions": []any{"v1"}, "resources": []any{"pods"},
 			}},
 		}},
 	})
 	session := testSession(wide, matching)
-	markListed(session, mutatingWebhookRequirement)
+	markListed(session, mutatingWebhookRequirement, podRequirement)
 	result := newFullRuntime(session).Evaluate("admission.mutationConfigured", map[string]any{"mechanism": "webhook"})
 	if result.Value != True || result.Reason != "mutating_webhook_targets_workloads" {
 		t.Fatalf("later webhook = %#v, want TRUE", result)

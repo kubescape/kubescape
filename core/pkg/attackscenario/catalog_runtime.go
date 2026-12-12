@@ -257,7 +257,7 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 				if !ok || len(values) == 0 {
 					continue
 				}
-				applies, conclusive, withinBudget := admissionMatchConditionsApply(resource.GetObject(), &remaining)
+				applies, conclusive, withinBudget := admissionMatchConditionsApply(resource.GetObject(), &remaining, "spec", "matchConditions")
 				if !withinBudget {
 					inventoryIncomplete = true
 					continue
@@ -283,6 +283,7 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 			}
 		}
 		targetUnknown := false
+		parameterLookup := admissionParameterLookup{}
 		for _, binding := range bindings {
 			name, found, err := unstructured.NestedString(binding.GetObject(), "spec", "policyName")
 			if err != nil || !found {
@@ -300,7 +301,35 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 				inventoryIncomplete = true
 				continue
 			}
-			if len(bindingRules) > 0 && conclusive && admissionWorkloadRulesOverlap(policy.rules, bindingRules) {
+			selectors, selectorsConclusive, selectorsComplete := admissionSelectorConstraintsForPair(policy.resource.GetObject(), binding.GetObject(), &remaining)
+			if !selectorsComplete {
+				inventoryIncomplete = true
+				continue
+			}
+			if !selectorsConclusive {
+				targetUnknown = true
+				continue
+			}
+			parametersMatch, parametersConclusive, parametersComplete := r.admissionParametersAvailable(
+				policy.resource, binding, selectors, &parameterLookup, &remaining,
+			)
+			if !parametersComplete {
+				inventoryIncomplete = true
+				continue
+			}
+			if !parametersConclusive {
+				targetUnknown = true
+				continue
+			}
+			if !parametersMatch {
+				continue
+			}
+			overlap, overlapComplete := admissionWorkloadRulesOverlapWithSelectors(policy.rules, bindingRules, selectors, &remaining)
+			if !overlapComplete {
+				inventoryIncomplete = true
+				continue
+			}
+			if len(bindingRules) > 0 && conclusive && overlap {
 				return trueFact("native_mutation_policy_bound", []any{catalogEvidence(policy.resource), catalogEvidence(binding)})
 			}
 			targetUnknown = targetUnknown || !conclusive
@@ -322,6 +351,7 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 			return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
 		}
 		inventoryIncomplete := false
+		targetUnknown := false
 		for i, resource := range resources {
 			quota := fairCatalogQuota(remaining, len(resources)-i)
 			resourceRemaining := quota
@@ -340,6 +370,26 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 				webhook, ok := rawWebhook.(map[string]any)
 				if !ok {
 					continue
+				}
+				applies, conclusive, complete := admissionMatchConditionsApply(webhook, &resourceRemaining, "matchConditions")
+				if !complete {
+					resourceComplete = false
+					break
+				}
+				if !applies {
+					if !conclusive {
+						targetUnknown = true
+					}
+					continue
+				}
+				matchPolicy := "Equivalent"
+				if rawMatchPolicy, present := webhook["matchPolicy"]; present {
+					text, ok := rawMatchPolicy.(string)
+					if !ok || (text != "Exact" && text != "Equivalent") {
+						targetUnknown = true
+						continue
+					}
+					matchPolicy = text
 				}
 				rules, _, complete := nestedSliceNoCopyBounded(webhook, &resourceRemaining, "rules")
 				if !complete {
@@ -361,14 +411,35 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 						resourceComplete = false
 						break
 					}
+					versions, ok := stringValuesBounded(rule["apiVersions"], &resourceRemaining)
+					if !ok {
+						resourceComplete = false
+						break
+					}
+					if len(versions) == 0 {
+						targetUnknown = true
+						continue
+					}
 					apiResources, ok := stringValuesBounded(rule["resources"], &resourceRemaining)
 					if !ok {
 						resourceComplete = false
 						break
 					}
-					if admissionRuleTargetsWorkload(operations, groups, apiResources) {
+					if scope, present := rule["scope"]; present {
+						text, ok := scope.(string)
+						if !ok || (text != "" && text != "*" && text != "Namespaced" && text != "Cluster") {
+							targetUnknown = true
+							continue
+						}
+						if text == "Cluster" {
+							continue
+						}
+					}
+					matches, conclusive := r.admissionWebhookRuleTargetsWorkload(operations, groups, versions, apiResources, matchPolicy)
+					if matches {
 						return trueFact("mutating_webhook_targets_workloads", []any{catalogEvidence(resource)})
 					}
+					targetUnknown = targetUnknown || !conclusive
 				}
 				if !resourceComplete {
 					break
@@ -383,6 +454,9 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 		}
 		if inventoryIncomplete {
 			return unknownFact("admission_rule_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+		}
+		if targetUnknown {
+			return unknownFact("admission_workload_target_unverified", map[string]any{"mechanism": mechanism})
 		}
 		return falseFact("mutating_webhook_not_found")
 	default:
@@ -432,7 +506,21 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateCapability(args map[string]an
 	}
 	rulesIncomplete := false
 	var podSpecUncertainty *FactResult
+	var scheduleUncertainty *FactResult
 	for i, resource := range resources {
+		if mode == "scheduled" || mode == "scheduled-secret-reader" {
+			suspended, found, err := unstructured.NestedBool(resource.GetObject(), "spec", "suspend")
+			if err != nil {
+				if scheduleUncertainty == nil {
+					result := unknownFact("workload_schedule_state_invalid", map[string]any{"workload": resourceValue(resource)})
+					scheduleUncertainty = &result
+				}
+				continue
+			}
+			if found && suspended {
+				continue
+			}
+		}
 		spec, ok := workloadPodSpec(resource)
 		if !ok {
 			if podSpecUncertainty == nil {
@@ -471,8 +559,14 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateCapability(args map[string]an
 	if podSpecUncertainty != nil {
 		return *podSpecUncertainty
 	}
+	if scheduleUncertainty != nil {
+		return *scheduleUncertainty
+	}
 	if (mode == "static-manifest-writer" || mode == "host-control") && !r.podInventoryComplete {
 		return unknownFact("pod_inventory_completeness_unverified", map[string]any{})
+	}
+	if mode == "controller-secret-reader" {
+		return unknownFact("replicaset_inventory_may_be_filtered", map[string]any{})
 	}
 	return falseFact("workload_template_capability_not_found")
 }
@@ -495,12 +589,42 @@ func (r *KubescapeRuntime) evaluateExposedServiceWithBackend(_ map[string]any) F
 	if !complete {
 		return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
 	}
-	selectorInventoryIncomplete := false
-	for i, service := range services {
+	directServices := make([]workloadinterface.IMetadata, 0, len(services))
+	routedServices := make([]workloadinterface.IMetadata, 0, len(services))
+	for _, service := range services {
 		serviceType, _, _ := unstructured.NestedString(service.GetObject(), "spec", "type")
 		if serviceType == string(corev1.ServiceTypeExternalName) {
 			continue
 		}
+		if serviceDirectlyExposed(service.GetObject()) {
+			directServices = append(directServices, service)
+		} else {
+			routedServices = append(routedServices, service)
+		}
+	}
+	selectorInventoryIncomplete := false
+	for i, service := range directServices {
+		quota := fairCatalogQuota(remaining, len(directServices)-i)
+		serviceRemaining := quota
+		pod, complete := serviceSelectedCollectedPod(service, podsByNamespace[service.GetNamespace()], &serviceRemaining)
+		if !complete {
+			remaining -= quota
+			selectorInventoryIncomplete = true
+			continue
+		}
+		remaining -= quota - serviceRemaining
+		if pod != nil {
+			return trueFact("exposed_service_has_selected_backend", []any{catalogEvidence(service), catalogEvidence(pod)})
+		}
+	}
+	if len(routedServices) > 0 {
+		backendEntries, complete := exposureBackendEntryCountBounded(r.resources, &remaining)
+		if !complete || backendEntries > remaining/len(routedServices) {
+			return unknownFact("service_exposure_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+		}
+		remaining -= len(routedServices) * backendEntries
+	}
+	for i, service := range routedServices {
 		exposed := r.evaluateExposure(map[string]any{"service": resourceValue(service)})
 		if exposed.Value == Unknown {
 			exposureUnknown = true
@@ -509,39 +633,18 @@ func (r *KubescapeRuntime) evaluateExposedServiceWithBackend(_ map[string]any) F
 		if exposed.Value != True {
 			continue
 		}
-		quota := fairCatalogQuota(remaining, len(services)-i)
+		quota := fairCatalogQuota(remaining, len(routedServices)-i)
 		serviceRemaining := quota
-		selector, found, complete := nestedStringMapNoCopyBounded(service.GetObject(), &serviceRemaining, "spec", "selector")
+		pod, complete := serviceSelectedCollectedPod(service, podsByNamespace[service.GetNamespace()], &serviceRemaining)
 		if !complete {
 			remaining -= quota
 			selectorInventoryIncomplete = true
 			continue
 		}
-		if !found || len(selector) == 0 {
-			remaining -= quota - serviceRemaining
-			continue
-		}
-		serviceComplete := true
-		for _, pod := range podsByNamespace[service.GetNamespace()] {
-			if !consumeCatalogNodes(&serviceRemaining, 1) {
-				serviceComplete = false
-				break
-			}
-			labels, _, complete := nestedStringMapNoCopyBounded(pod.GetObject(), &serviceRemaining, "metadata", "labels")
-			if !complete {
-				serviceComplete = false
-				break
-			}
-			if labelsContain(labels, selector) {
-				return trueFact("exposed_service_has_selected_backend", []any{catalogEvidence(service), catalogEvidence(pod)})
-			}
-		}
-		if !serviceComplete {
-			remaining -= quota
-			selectorInventoryIncomplete = true
-			continue
-		}
 		remaining -= quota - serviceRemaining
+		if pod != nil {
+			return trueFact("exposed_service_has_selected_backend", []any{catalogEvidence(service), catalogEvidence(pod)})
+		}
 	}
 	if exposureUnknown {
 		return unknownFact("service_exposure_incomplete", map[string]any{})
@@ -553,6 +656,161 @@ func (r *KubescapeRuntime) evaluateExposedServiceWithBackend(_ map[string]any) F
 		return unknownFact("pod_inventory_completeness_unverified", map[string]any{})
 	}
 	return falseFact("exposed_service_backend_not_found")
+}
+
+func serviceDirectlyExposed(service map[string]any) bool {
+	serviceType, _, _ := unstructured.NestedString(service, "spec", "type")
+	if serviceType == string(corev1.ServiceTypeLoadBalancer) || serviceType == string(corev1.ServiceTypeNodePort) {
+		return true
+	}
+	clusterIP, _, _ := unstructured.NestedString(service, "spec", "clusterIP")
+	externalIPs, _, _ := unstructured.NestedStringSlice(service, "spec", "externalIPs")
+	return len(externalIPs) > 0 && clusterIP != corev1.ClusterIPNone
+}
+
+func serviceSelectedCollectedPod(service workloadinterface.IMetadata, pods []workloadinterface.IMetadata, remaining *int) (workloadinterface.IMetadata, bool) {
+	selector, found, complete := nestedStringMapNoCopyBounded(service.GetObject(), remaining, "spec", "selector")
+	if !complete {
+		return nil, false
+	}
+	if !found || len(selector) == 0 {
+		return nil, true
+	}
+	for _, pod := range pods {
+		if !consumeCatalogNodes(remaining, 1) {
+			return nil, false
+		}
+		labels, _, complete := nestedStringMapNoCopyBounded(pod.GetObject(), remaining, "metadata", "labels")
+		if !complete {
+			return nil, false
+		}
+		if labelsContain(labels, selector) {
+			return pod, true
+		}
+	}
+	return nil, true
+}
+
+func exposureBackendEntryCountBounded(resources map[string]workloadinterface.IMetadata, remaining *int) (int, bool) {
+	count := 0
+	for _, resource := range resources {
+		if resource == nil {
+			continue
+		}
+		switch {
+		case resource.GetKind() == "Ingress" && isAPIGroup(resource, "networking.k8s.io"):
+			added, complete := ingressBackendEntryCountBounded(resource.GetObject(), remaining)
+			if !complete || added > maxAttackScenarioCatalogNodes-count {
+				return 0, false
+			}
+			count += added
+		case (resource.GetKind() == "HTTPRoute" || resource.GetKind() == "GRPCRoute") && isAPIGroup(resource, "gateway.networking.k8s.io"):
+			added, complete := gatewayBackendEntryCountBounded(resource.GetObject(), remaining)
+			if !complete || added > maxAttackScenarioCatalogNodes-count {
+				return 0, false
+			}
+			count += added
+		}
+	}
+	return count, true
+}
+
+func ingressBackendEntryCountBounded(object map[string]any, remaining *int) (int, bool) {
+	count := 0
+	if backend, found, err := unstructured.NestedFieldNoCopy(object, "spec", "defaultBackend"); err != nil {
+		return 0, false
+	} else if found && backend != nil {
+		if _, ok := backend.(map[string]any); !ok {
+			return 0, false
+		}
+		count++
+	}
+	rules, found, complete := nestedSliceNoCopyBounded(object, remaining, "spec", "rules")
+	if !complete || !found {
+		return count, complete
+	}
+	for _, rawRule := range rules {
+		rule, ok := rawRule.(map[string]any)
+		if !ok {
+			return 0, false
+		}
+		paths, found, complete := nestedSliceNoCopyBounded(rule, remaining, "http", "paths")
+		if !complete {
+			return 0, false
+		}
+		if found {
+			count += len(paths)
+		}
+	}
+	return count, true
+}
+
+func gatewayBackendEntryCountBounded(object map[string]any, remaining *int) (int, bool) {
+	rules, found, complete := nestedSliceNoCopyBounded(object, remaining, "spec", "rules")
+	if !complete || !found {
+		return 0, complete
+	}
+	count := 0
+	for _, rawRule := range rules {
+		rule, ok := rawRule.(map[string]any)
+		if !ok {
+			return 0, false
+		}
+		backends, found, complete := nestedSliceNoCopyBounded(rule, remaining, "backendRefs")
+		if !complete {
+			return 0, false
+		}
+		if found {
+			count += len(backends)
+			for _, rawBackend := range backends {
+				backend, ok := rawBackend.(map[string]any)
+				if !ok {
+					return 0, false
+				}
+				mirrors, complete := requestMirrorEntryCountBounded(backend["filters"], remaining)
+				if !complete {
+					return 0, false
+				}
+				count += mirrors
+			}
+		}
+		mirrors, complete := requestMirrorEntryCountBounded(rule["filters"], remaining)
+		if !complete {
+			return 0, false
+		}
+		count += mirrors
+	}
+	return count, true
+}
+
+func requestMirrorEntryCountBounded(raw any, remaining *int) (int, bool) {
+	if raw == nil {
+		return 0, true
+	}
+	filters, ok := raw.([]any)
+	if !ok || !consumeCatalogNodes(remaining, len(filters)) {
+		return 0, false
+	}
+	count := 0
+	for _, rawFilter := range filters {
+		filter, ok := rawFilter.(map[string]any)
+		if !ok {
+			return 0, false
+		}
+		filterType, _ := filter["type"].(string)
+		if filterType != "RequestMirror" {
+			continue
+		}
+		requestMirror, ok := filter["requestMirror"].(map[string]any)
+		if !ok {
+			return 0, false
+		}
+		if _, ok := requestMirror["backendRef"].(map[string]any); !ok {
+			return 0, false
+		}
+		count++
+	}
+	return count, true
 }
 
 func (r *KubescapeRuntime) evaluateAPIServiceBackend(_ map[string]any) FactResult {
@@ -572,6 +830,8 @@ func (r *KubescapeRuntime) evaluateAPIServiceBackend(_ map[string]any) FactResul
 	for _, service := range serviceResources {
 		services[service.GetNamespace()+"/"+service.GetName()] = service
 	}
+	portLookups := make(map[string]apiServicePortLookup)
+	backendUnknown := false
 	for _, apiService := range apiServices {
 		namespace, namespaceFound, namespaceErr := unstructured.NestedString(apiService.GetObject(), "spec", "service", "namespace")
 		name, nameFound, nameErr := unstructured.NestedString(apiService.GetObject(), "spec", "service", "name")
@@ -579,10 +839,112 @@ func (r *KubescapeRuntime) evaluateAPIServiceBackend(_ map[string]any) FactResul
 			continue
 		}
 		if service := services[namespace+"/"+name]; service != nil {
-			return trueFact("aggregated_api_service_backend_resolved", []any{catalogEvidence(apiService), catalogEvidence(service)})
+			key := namespace + "/" + name
+			ports, cached := portLookups[key]
+			if !cached {
+				var complete bool
+				ports, complete = apiServiceTCPPortLookup(service.GetObject(), &remaining)
+				if !complete {
+					return unknownFact("aggregated_api_service_backend_port_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+				}
+				portLookups[key] = ports
+			}
+			matches, conclusive := apiServiceBackendPortMatches(apiService.GetObject(), ports)
+			if !conclusive {
+				backendUnknown = true
+				continue
+			}
+			if matches {
+				return trueFact("aggregated_api_service_backend_resolved", []any{catalogEvidence(apiService), catalogEvidence(service)})
+			}
 		}
 	}
+	if backendUnknown {
+		return unknownFact("aggregated_api_service_backend_port_unverified", map[string]any{})
+	}
 	return falseFact("aggregated_api_service_backend_not_found")
+}
+
+type apiServicePortLookup struct {
+	ports      map[int64]struct{}
+	conclusive bool
+}
+
+func apiServiceTCPPortLookup(service map[string]any, remaining *int) (apiServicePortLookup, bool) {
+	clusterIP, _, err := unstructured.NestedString(service, "spec", "clusterIP")
+	if err != nil {
+		return apiServicePortLookup{}, true
+	}
+	if clusterIP == corev1.ClusterIPNone {
+		return apiServicePortLookup{}, true
+	}
+	rawPorts, found, err := unstructured.NestedFieldNoCopy(service, "spec", "ports")
+	if err != nil || !found {
+		return apiServicePortLookup{conclusive: err == nil}, true
+	}
+	ports, ok := rawPorts.([]any)
+	if !ok {
+		return apiServicePortLookup{}, true
+	}
+	if !consumeCatalogNodes(remaining, len(ports)) {
+		return apiServicePortLookup{}, false
+	}
+	lookup := apiServicePortLookup{ports: make(map[int64]struct{}, len(ports)), conclusive: true}
+	for _, raw := range ports {
+		row, ok := raw.(map[string]any)
+		if !ok {
+			return apiServicePortLookup{}, true
+		}
+		value, ok := integralValue(row["port"])
+		if !ok {
+			return apiServicePortLookup{}, true
+		}
+		protocol := "TCP"
+		if rawProtocol, present := row["protocol"]; present {
+			protocol, ok = rawProtocol.(string)
+			if !ok {
+				return apiServicePortLookup{}, true
+			}
+		}
+		if protocol == "TCP" {
+			lookup.ports[value] = struct{}{}
+		}
+	}
+	return lookup, true
+}
+
+func apiServiceBackendPortMatches(apiService map[string]any, servicePorts apiServicePortLookup) (bool, bool) {
+	port := int64(443)
+	if rawPort, found, err := unstructured.NestedFieldNoCopy(apiService, "spec", "service", "port"); err != nil {
+		return false, false
+	} else if found {
+		value, ok := integralValue(rawPort)
+		if !ok || value <= 0 || value > 65535 {
+			return false, false
+		}
+		port = value
+	}
+	if !servicePorts.conclusive {
+		return false, false
+	}
+	_, found := servicePorts.ports[port]
+	return found, true
+}
+
+func integralValue(value any) (int64, bool) {
+	switch value := value.(type) {
+	case int:
+		return int64(value), true
+	case int32:
+		return int64(value), true
+	case int64:
+		return value, true
+	case float64:
+		converted := int64(value)
+		return converted, float64(converted) == value
+	default:
+		return 0, false
+	}
 }
 
 func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) FactResult {
@@ -593,6 +955,10 @@ func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) Fac
 	grants, complete := r.catalogResourcesBounded("ReferenceGrant", "gateway.networking.k8s.io", &grantInventoryRemaining)
 	if !complete {
 		return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+	}
+	grantsByNamespace := make(map[string][]workloadinterface.IMetadata)
+	for _, grant := range grants {
+		grantsByNamespace[grant.GetNamespace()] = append(grantsByNamespace[grant.GetNamespace()], grant)
 	}
 	remaining := maxAttackScenarioCatalogNodes
 	grantInventoryIncomplete := false
@@ -625,7 +991,7 @@ func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) Fac
 		}
 		resourceComplete := true
 		for _, reference := range references {
-			granted, complete := referenceGranted(grants, resource, reference, &resourceRemaining)
+			granted, complete := referenceGranted(grantsByNamespace[reference.namespace], resource, reference, &resourceRemaining)
 			if !complete {
 				grantInventoryIncomplete = true
 				resourceComplete = false
@@ -652,7 +1018,57 @@ func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) Fac
 	if referenceInventoryIncomplete {
 		return unknownFact("reference_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
 	}
+	if complete, reason := r.referenceSourceCoverageComplete(resources, true); !complete {
+		return unknownFact(reason, map[string]any{"fact": "reference.crossNamespaceWithoutGrant"})
+	}
 	return falseFact("cross_namespace_reference_without_grant_not_found")
+}
+
+func (r *KubescapeRuntime) referenceSourceCoverageComplete(resources []workloadinterface.IMetadata, namespacedOnly bool) (bool, string) {
+	if complete, reason := r.gatewayRouteCoverageComplete(); !complete {
+		return false, reason
+	}
+	if complete, reason := r.collectionComplete(crdRequirement); !complete {
+		return false, reason
+	}
+	requirements := make(map[gvrRequirement]struct{})
+	for _, resource := range resources {
+		if resource.GetKind() != "CustomResourceDefinition" || !isAPIGroup(resource, "apiextensions.k8s.io") {
+			continue
+		}
+		scope, scopeFound, scopeErr := unstructured.NestedString(resource.GetObject(), "spec", "scope")
+		group, groupFound, groupErr := unstructured.NestedString(resource.GetObject(), "spec", "group")
+		plural, pluralFound, pluralErr := unstructured.NestedString(resource.GetObject(), "spec", "names", "plural")
+		if scopeErr != nil || groupErr != nil || pluralErr != nil || !scopeFound || !groupFound || !pluralFound || group == "" || plural == "" {
+			return false, "reference_source_inventory_invalid"
+		}
+		switch scope {
+		case "Namespaced":
+			requirements[gvrRequirement{group: group, resource: plural}] = struct{}{}
+		case "Cluster":
+			if !namespacedOnly {
+				requirements[gvrRequirement{group: group, resource: plural}] = struct{}{}
+			}
+		default:
+			return false, "reference_source_inventory_invalid"
+		}
+	}
+	ordered := make([]gvrRequirement, 0, len(requirements))
+	for requirement := range requirements {
+		ordered = append(ordered, requirement)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].group != ordered[j].group {
+			return ordered[i].group < ordered[j].group
+		}
+		return ordered[i].resource < ordered[j].resource
+	})
+	for _, requirement := range ordered {
+		if complete, reason := r.collectionComplete(requirement); !complete {
+			return false, reason
+		}
+	}
+	return true, ""
 }
 
 func (r *KubescapeRuntime) evaluateGeneratedIdentity(_ map[string]any) FactResult {
@@ -692,7 +1108,7 @@ func (r *KubescapeRuntime) evaluateGeneratedIdentity(_ map[string]any) FactResul
 		serviceAccountRemaining -= used
 		for _, rule := range rules {
 			base, name := policyRuleAllows(rule.Rule.Verbs, rule.Rule.APIGroups, rule.Rule.Resources, rule.Rule.ResourceNames, "get", "", "secrets", "")
-			if base && name {
+			if base && (name || len(rule.Rule.ResourceNames) > 0) {
 				return trueFact("controller_owned_identity_reads_secrets", []any{catalogEvidence(serviceAccount)})
 			}
 		}
@@ -739,6 +1155,9 @@ func (r *KubescapeRuntime) evaluateLocalResourceReference(_ map[string]any) Fact
 	}
 	if inventoryIncomplete {
 		return unknownFact("local_reference_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+	}
+	if complete, reason := r.referenceSourceCoverageComplete(resources, false); !complete {
+		return unknownFact(reason, map[string]any{"fact": "reference.localResource"})
 	}
 	return falseFact("controller_local_resource_reference_not_found")
 }
@@ -883,8 +1302,8 @@ func stringValuesBounded(value any, remaining *int) ([]string, bool) {
 	}
 }
 
-func admissionMatchConditionsApply(object map[string]any, remaining *int) (bool, bool, bool) {
-	raw, found, err := unstructured.NestedFieldNoCopy(object, "spec", "matchConditions")
+func admissionMatchConditionsApply(object map[string]any, remaining *int, fields ...string) (bool, bool, bool) {
+	raw, found, err := unstructured.NestedFieldNoCopy(object, fields...)
 	if err != nil {
 		return false, false, true
 	}
@@ -924,6 +1343,234 @@ func admissionMatchConditionsApply(object map[string]any, remaining *int) (bool,
 	return true, true, true
 }
 
+type admissionSelectorConstraints struct {
+	namespaceDisjoint       bool
+	objectDisjoint          bool
+	policyNamespaceLabels   map[string]string
+	bindingNamespaceLabels  map[string]string
+	policyNamespacePresent  bool
+	bindingNamespacePresent bool
+}
+
+func admissionSelectorConstraintsForPair(policy, binding map[string]any, remaining *int) (admissionSelectorConstraints, bool, bool) {
+	constraints := admissionSelectorConstraints{}
+	for _, field := range []string{"namespaceSelector", "objectSelector"} {
+		left, leftFound, leftConclusive, complete := admissionSelectorMatchLabels(policy, remaining, "spec", "matchConstraints", field)
+		if !complete {
+			return admissionSelectorConstraints{}, false, false
+		}
+		right, rightFound, rightConclusive, complete := admissionSelectorMatchLabels(binding, remaining, "spec", "matchResources", field)
+		if !complete {
+			return admissionSelectorConstraints{}, false, false
+		}
+		if !leftConclusive || !rightConclusive {
+			return admissionSelectorConstraints{}, false, true
+		}
+		if !leftFound || !rightFound {
+			if field == "namespaceSelector" {
+				constraints.policyNamespaceLabels = left
+				constraints.bindingNamespaceLabels = right
+				constraints.policyNamespacePresent = leftFound
+				constraints.bindingNamespacePresent = rightFound
+			}
+		} else if field == "namespaceSelector" {
+			constraints.policyNamespaceLabels = left
+			constraints.bindingNamespaceLabels = right
+			constraints.policyNamespacePresent = true
+			constraints.bindingNamespacePresent = true
+		}
+		for key, leftValue := range left {
+			if rightValue, ok := right[key]; ok && rightValue != leftValue {
+				if field == "namespaceSelector" {
+					constraints.namespaceDisjoint = true
+				} else {
+					constraints.objectDisjoint = true
+				}
+				break
+			}
+		}
+	}
+	return constraints, true, true
+}
+
+func admissionSelectorMatchLabels(object map[string]any, remaining *int, fields ...string) (map[string]string, bool, bool, bool) {
+	raw, found, err := unstructured.NestedFieldNoCopy(object, fields...)
+	if err != nil {
+		return nil, false, false, true
+	}
+	if !found || raw == nil {
+		return nil, false, true, true
+	}
+	selector, ok := raw.(map[string]any)
+	if !ok {
+		return nil, true, false, true
+	}
+	if !consumeCatalogNodes(remaining, len(selector)) {
+		return nil, true, false, false
+	}
+	if expressions, present := selector["matchExpressions"]; present {
+		values, ok := expressions.([]any)
+		if !ok {
+			return nil, true, false, true
+		}
+		if !consumeCatalogNodes(remaining, len(values)) {
+			return nil, true, false, false
+		}
+		if len(values) > 0 {
+			return nil, true, false, true
+		}
+	}
+	rawLabels, present := selector["matchLabels"]
+	if !present {
+		return map[string]string{}, true, true, true
+	}
+	labels, ok := rawLabels.(map[string]any)
+	if !ok {
+		return nil, true, false, true
+	}
+	if !consumeCatalogNodes(remaining, len(labels)) {
+		return nil, true, false, false
+	}
+	out := make(map[string]string, len(labels))
+	for key, rawValue := range labels {
+		value, ok := rawValue.(string)
+		if !ok {
+			return nil, true, false, true
+		}
+		out[key] = value
+	}
+	return out, true, true, true
+}
+
+type admissionParameterKey struct {
+	group string
+	kind  string
+	name  string
+}
+
+type admissionParameterLookup struct {
+	initialized bool
+	candidates  map[admissionParameterKey][]workloadinterface.IMetadata
+	namespaces  map[string]workloadinterface.IMetadata
+}
+
+func (r *KubescapeRuntime) initializeAdmissionParameterLookup(lookup *admissionParameterLookup, remaining *int) bool {
+	if lookup.initialized {
+		return true
+	}
+	if !consumeCatalogNodes(remaining, len(r.resources)) {
+		return false
+	}
+	lookup.initialized = true
+	lookup.candidates = make(map[admissionParameterKey][]workloadinterface.IMetadata)
+	lookup.namespaces = make(map[string]workloadinterface.IMetadata)
+	for _, resource := range r.resources {
+		if resource == nil {
+			continue
+		}
+		apiVersion, ok := resource.GetObject()["apiVersion"].(string)
+		if !ok {
+			continue
+		}
+		groupVersion, err := schema.ParseGroupVersion(apiVersion)
+		if err != nil || groupVersion.Version == "" {
+			continue
+		}
+		key := admissionParameterKey{group: groupVersion.Group, kind: resource.GetKind(), name: resource.GetName()}
+		lookup.candidates[key] = append(lookup.candidates[key], resource)
+		if key.group == "" && key.kind == "Namespace" && resource.GetName() != "" {
+			current := lookup.namespaces[resource.GetName()]
+			if current == nil || resource.GetID() < current.GetID() {
+				lookup.namespaces[resource.GetName()] = resource
+			}
+		}
+	}
+	return true
+}
+
+func (r *KubescapeRuntime) admissionParametersAvailable(
+	policy, binding workloadinterface.IMetadata,
+	selectors admissionSelectorConstraints,
+	lookup *admissionParameterLookup,
+	remaining *int,
+) (bool, bool, bool) {
+	rawKind, found, err := unstructured.NestedFieldNoCopy(policy.GetObject(), "spec", "paramKind")
+	if err != nil {
+		return false, false, true
+	}
+	if !found {
+		return true, true, true
+	}
+	paramKind, ok := rawKind.(map[string]any)
+	if !ok {
+		return false, false, true
+	}
+	apiVersion, apiOK := paramKind["apiVersion"].(string)
+	kind, kindOK := paramKind["kind"].(string)
+	groupVersion, parseErr := schema.ParseGroupVersion(apiVersion)
+	if !apiOK || !kindOK || kind == "" || parseErr != nil {
+		return false, false, true
+	}
+	rawRef, found, err := unstructured.NestedFieldNoCopy(binding.GetObject(), "spec", "paramRef")
+	if err != nil || !found {
+		return false, false, true
+	}
+	paramRef, ok := rawRef.(map[string]any)
+	if !ok {
+		return false, false, true
+	}
+	name, nameOK := paramRef["name"].(string)
+	if !nameOK || name == "" {
+		return false, false, true
+	}
+	namespace, _ := paramRef["namespace"].(string)
+	if !r.initializeAdmissionParameterLookup(lookup, remaining) {
+		return false, false, false
+	}
+	candidates := lookup.candidates[admissionParameterKey{group: groupVersion.Group, kind: kind, name: name}]
+	if !consumeCatalogNodes(remaining, len(candidates)) {
+		return false, false, false
+	}
+	for _, resource := range candidates {
+		if namespace != "" {
+			if resource.GetNamespace() == namespace {
+				return true, true, true
+			}
+			continue
+		}
+		if resource.GetNamespace() == "" {
+			return true, true, true
+		}
+		if !selectors.policyNamespacePresent && !selectors.bindingNamespacePresent {
+			return true, true, true
+		}
+		if complete, _ := r.collectionComplete(namespaceRequirement); !complete {
+			return false, false, true
+		}
+		namespaceResource := lookup.namespaces[resource.GetNamespace()]
+		if namespaceResource == nil {
+			return false, false, true
+		}
+		labels, found, err := unstructured.NestedStringMap(namespaceResource.GetObject(), "metadata", "labels")
+		if err != nil || (!found && (len(selectors.policyNamespaceLabels) > 0 || len(selectors.bindingNamespaceLabels) > 0)) {
+			return false, false, true
+		}
+		if labelsContainAll(labels, selectors.policyNamespaceLabels) && labelsContainAll(labels, selectors.bindingNamespaceLabels) {
+			return true, true, true
+		}
+	}
+	return false, false, true
+}
+
+func labelsContainAll(labels, required map[string]string) bool {
+	for key, value := range required {
+		if labels[key] != value {
+			return false
+		}
+	}
+	return true
+}
+
 func admissionRuleTargetsWorkload(operations, groups, resources []string) bool {
 	operationMatches := false
 	for _, operation := range operations {
@@ -945,33 +1592,177 @@ func admissionRuleTargetsWorkload(operations, groups, resources []string) bool {
 	return false
 }
 
+func (r *KubescapeRuntime) admissionWebhookRuleTargetsWorkload(operations, groups, versions, resources []string, matchPolicy string) (bool, bool) {
+	if !admissionRuleTargetsWorkload(operations, groups, resources) {
+		return false, true
+	}
+	if matchPolicy != "Exact" && matchPolicy != "Equivalent" {
+		return false, false
+	}
+	for gvr, listed := range r.session.ListedGVRs {
+		if !listed {
+			continue
+		}
+		group, version, resource, ok := parseCatalogGVR(gvr)
+		if !ok || !admissionResourceTargetsWorkload(group, resource) {
+			continue
+		}
+		for _, ruleGroup := range groups {
+			for _, ruleResource := range resources {
+				if matchPolicy == "Exact" {
+					if admissionValueMatches([]string{ruleGroup}, group) &&
+						admissionWebhookResourceServed(ruleResource, resource) &&
+						admissionValueMatches(versions, version) {
+						return true, true
+					}
+					continue
+				}
+				if admissionEquivalentWorkloadResource(ruleGroup, ruleResource, group, resource) &&
+					r.admissionWebhookRuleVersionServed(ruleGroup, ruleResource, versions) {
+					return true, true
+				}
+			}
+		}
+	}
+	// ListedGVRs records APIs that were actually queried, not the complete API
+	// discovery document. Absence therefore cannot prove that an otherwise
+	// workload-targeting version is not served.
+	return false, false
+}
+
+func (r *KubescapeRuntime) admissionWebhookRuleVersionServed(group, resource string, versions []string) bool {
+	for gvr, listed := range r.session.ListedGVRs {
+		if !listed {
+			continue
+		}
+		servedGroup, servedVersion, servedResource, ok := parseCatalogGVR(gvr)
+		if ok && admissionValueMatches([]string{group}, servedGroup) &&
+			admissionWebhookResourceServed(resource, servedResource) &&
+			admissionValueMatches(versions, servedVersion) &&
+			admissionResourceTargetsWorkload(servedGroup, servedResource) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseCatalogGVR(value string) (string, string, string, bool) {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if strings.HasPrefix(value, "/") {
+		parts := strings.Split(strings.TrimPrefix(value, "/"), "/")
+		if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+			return "", parts[0], parts[1], true
+		}
+		return "", "", "", false
+	}
+	parts := strings.Split(value, "/")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return "", "", "", false
+	}
+	return parts[0], parts[1], parts[2], true
+}
+
+func admissionEquivalentWorkloadResource(ruleGroup, ruleResource, actualGroup, actualResource string) bool {
+	if !admissionWebhookResourceServed(ruleResource, actualResource) {
+		return false
+	}
+	if ruleGroup == "*" || ruleGroup == actualGroup {
+		return true
+	}
+	if (ruleGroup == "apps" || ruleGroup == "extensions") &&
+		(actualGroup == "apps" || actualGroup == "extensions") {
+		return slices.Contains([]string{"deployments", "replicasets", "statefulsets", "daemonsets"}, actualResource)
+	}
+	return false
+}
+
+func admissionWebhookResourceServed(ruleResource, servedResource string) bool {
+	return ruleResource == "*" || ruleResource == "*/*" || ruleResource == servedResource ||
+		(ruleResource == "pods/ephemeralcontainers" && servedResource == "pods")
+}
+
 type admissionWorkloadRule struct {
 	operations []string
 	groups     []string
 	versions   []string
 	resources  []string
+	names      []string
 	exclusions []admissionWorkloadRule
 }
 
-var admissionWorkloadResources = map[string][]string{
-	"":           {"pods", "replicationcontrollers"},
-	"apps":       {"deployments", "replicasets", "statefulsets", "daemonsets"},
-	"extensions": {"deployments", "replicasets", "statefulsets", "daemonsets"},
-	"batch":      {"jobs", "cronjobs"},
+type admissionWorkloadResourceGroup struct {
+	group     string
+	resources []string
 }
 
-func admissionWorkloadRulesOverlap(left, right []admissionWorkloadRule) bool {
+var admissionWorkloadResourceGroups = []admissionWorkloadResourceGroup{
+	{group: "", resources: []string{"pods", "pods/ephemeralcontainers", "replicationcontrollers"}},
+	{group: "apps", resources: []string{"deployments", "replicasets", "statefulsets", "daemonsets"}},
+	{group: "extensions", resources: []string{"deployments", "replicasets", "statefulsets", "daemonsets"}},
+	{group: "batch", resources: []string{"jobs", "cronjobs"}},
+}
+
+func admissionWorkloadRulesOverlap(left, right []admissionWorkloadRule, remaining *int) (bool, bool) {
+	return admissionWorkloadRulesOverlapWithSelectors(left, right, admissionSelectorConstraints{}, remaining)
+}
+
+func admissionWorkloadRulesOverlapWithSelectors(left, right []admissionWorkloadRule, selectors admissionSelectorConstraints, remaining *int) (bool, bool) {
+	if selectors.namespaceDisjoint {
+		return false, true
+	}
 	for _, a := range left {
 		for _, b := range right {
+			if !consumeCatalogNodes(remaining, 1) {
+				return false, false
+			}
+			versions, complete := admissionVersionIntersection(a.versions, b.versions, remaining)
+			if !complete {
+				return false, false
+			}
+			if len(versions) == 0 {
+				continue
+			}
 			for _, operation := range []string{"CREATE", "UPDATE"} {
-				for group, resources := range admissionWorkloadResources {
-					for _, resource := range resources {
-						for _, version := range admissionVersionIntersection(a.versions, b.versions) {
-							if admissionRuleMatchesRequest(a, operation, group, version, resource) &&
-								admissionRuleMatchesRequest(b, operation, group, version, resource) &&
-								!admissionRequestExcluded(a.exclusions, operation, group, version, resource) &&
-								!admissionRequestExcluded(b.exclusions, operation, group, version, resource) {
-								return true
+				// Admission object selectors are tested against either oldObject or
+				// the new object. Conflicting selectors therefore remain compatible
+				// for an UPDATE that transitions between the two label sets, but not
+				// for CREATE, which has only the new object.
+				if selectors.objectDisjoint && operation != "UPDATE" {
+					continue
+				}
+				leftMatches, complete := admissionValueMatchesBounded(a.operations, operation, remaining)
+				if !complete {
+					return false, false
+				}
+				rightMatches, complete := admissionValueMatchesBounded(b.operations, operation, remaining)
+				if !complete {
+					return false, false
+				}
+				if !leftMatches || !rightMatches {
+					continue
+				}
+				for _, workloadGroup := range admissionWorkloadResourceGroups {
+					for _, resource := range workloadGroup.resources {
+						for _, version := range versions {
+							if !consumeCatalogNodes(remaining, 1) {
+								return false, false
+							}
+							leftMatches, complete := admissionRuleMatchesRequest(a, operation, workloadGroup.group, version, resource, remaining)
+							if !complete {
+								return false, false
+							}
+							rightMatches, complete := admissionRuleMatchesRequest(b, operation, workloadGroup.group, version, resource, remaining)
+							if !complete {
+								return false, false
+							}
+							if leftMatches && rightMatches {
+								nameExists, complete := admissionRequestNameExists(a, b, operation, workloadGroup.group, version, resource, remaining)
+								if !complete {
+									return false, false
+								}
+								if nameExists {
+									return true, true
+								}
 							}
 						}
 					}
@@ -979,18 +1770,70 @@ func admissionWorkloadRulesOverlap(left, right []admissionWorkloadRule) bool {
 			}
 		}
 	}
-	return false
+	return false, true
 }
 
-func admissionVersionIntersection(left, right []string) []string {
+func admissionRequestNameExists(a, b admissionWorkloadRule, operation, group, version, resource string, remaining *int) (bool, bool) {
+	if len(a.names) == 0 && len(b.names) == 0 {
+		leftExcludesAll, complete := admissionRequestNameExcluded(a.exclusions, operation, group, version, resource, "", remaining)
+		if !complete {
+			return false, false
+		}
+		rightExcludesAll, complete := admissionRequestNameExcluded(b.exclusions, operation, group, version, resource, "", remaining)
+		if !complete {
+			return false, false
+		}
+		// Finite named exclusions cannot exhaust the unbounded object-name domain.
+		return !leftExcludesAll && !rightExcludesAll, true
+	}
+	candidates, other := a.names, b.names
+	if len(candidates) == 0 || (len(other) > 0 && len(other) < len(candidates)) {
+		candidates, other = other, candidates
+	}
+	for _, name := range candidates {
+		if !consumeCatalogNodes(remaining, 1) {
+			return false, false
+		}
+		if len(other) > 0 {
+			if !consumeCatalogNodes(remaining, len(other)) {
+				return false, false
+			}
+			if !slices.Contains(other, name) {
+				continue
+			}
+		}
+		leftExcluded, complete := admissionRequestNameExcluded(a.exclusions, operation, group, version, resource, name, remaining)
+		if !complete {
+			return false, false
+		}
+		rightExcluded, complete := admissionRequestNameExcluded(b.exclusions, operation, group, version, resource, name, remaining)
+		if !complete {
+			return false, false
+		}
+		if !leftExcluded && !rightExcluded {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+func admissionVersionIntersection(left, right []string, remaining *int) ([]string, bool) {
+	if !consumeCatalogNodes(remaining, len(left)+len(right)) {
+		return nil, false
+	}
 	leftWildcard := slices.Contains(left, "*")
 	rightWildcard := slices.Contains(right, "*")
 	if leftWildcard && rightWildcard {
-		return []string{"v1"}
+		return []string{"v1"}, true
 	}
 	seen := map[string]bool{}
+	rightValues := make(map[string]struct{}, len(right))
+	for _, version := range right {
+		rightValues[version] = struct{}{}
+	}
 	for _, version := range left {
-		if version != "*" && (rightWildcard || slices.Contains(right, version)) {
+		_, inRight := rightValues[version]
+		if version != "*" && (rightWildcard || inRight) {
 			seen[version] = true
 		}
 	}
@@ -1001,27 +1844,55 @@ func admissionVersionIntersection(left, right []string) []string {
 			}
 		}
 	}
-	return slices.Sorted(maps.Keys(seen))
+	return slices.Sorted(maps.Keys(seen)), true
 }
 
-func admissionRuleMatchesRequest(rule admissionWorkloadRule, operation, group, version, resource string) bool {
+func admissionRuleMatchesRequest(rule admissionWorkloadRule, operation, group, version, resource string, remaining *int) (bool, bool) {
+	if !consumeCatalogNodes(remaining, len(rule.operations)+len(rule.groups)+len(rule.versions)+len(rule.resources)) {
+		return false, false
+	}
 	return admissionValueMatches(rule.operations, operation) &&
 		admissionValueMatches(rule.groups, group) &&
 		admissionValueMatches(rule.versions, version) &&
-		admissionResourceValueMatches(rule.resources, resource)
+		admissionResourceValueMatches(rule.resources, resource), true
 }
 
-func admissionRequestExcluded(exclusions []admissionWorkloadRule, operation, group, version, resource string) bool {
+func admissionRequestNameExcluded(exclusions []admissionWorkloadRule, operation, group, version, resource, name string, remaining *int) (bool, bool) {
 	for _, exclusion := range exclusions {
-		if admissionRuleMatchesRequest(exclusion, operation, group, version, resource) {
-			return true
+		if !consumeCatalogNodes(remaining, 1) {
+			return false, false
+		}
+		matches, complete := admissionRuleMatchesRequest(exclusion, operation, group, version, resource, remaining)
+		if !complete {
+			return false, false
+		}
+		if !matches {
+			continue
+		}
+		if len(exclusion.names) == 0 {
+			return true, true
+		}
+		if name != "" {
+			if !consumeCatalogNodes(remaining, len(exclusion.names)) {
+				return false, false
+			}
+			if slices.Contains(exclusion.names, name) {
+				return true, true
+			}
 		}
 	}
-	return false
+	return false, true
 }
 
 func admissionValueMatches(values []string, candidate string) bool {
 	return slices.Contains(values, "*") || slices.Contains(values, candidate)
+}
+
+func admissionValueMatchesBounded(values []string, candidate string, remaining *int) (bool, bool) {
+	if !consumeCatalogNodes(remaining, len(values)) {
+		return false, false
+	}
+	return admissionValueMatches(values, candidate), true
 }
 
 func admissionResourceValueMatches(values []string, candidate string) bool {
@@ -1034,7 +1905,6 @@ func admissionResourceValueMatches(values []string, candidate string) bool {
 }
 
 func admissionResourceTargetsWorkload(group, resource string) bool {
-	base := strings.SplitN(resource, "/", 2)[0]
 	if resource == "*" || resource == "*/*" {
 		switch group {
 		case "*", "", "apps", "batch", "extensions":
@@ -1044,15 +1914,15 @@ func admissionResourceTargetsWorkload(group, resource string) bool {
 		}
 	}
 	if group == "*" {
-		return slices.Contains([]string{"pods", "replicationcontrollers", "deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs"}, base)
+		return slices.Contains([]string{"pods", "pods/ephemeralcontainers", "replicationcontrollers", "deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs"}, resource)
 	}
 	switch group {
 	case "":
-		return base == "pods" || base == "replicationcontrollers"
+		return resource == "pods" || resource == "pods/ephemeralcontainers" || resource == "replicationcontrollers"
 	case "apps", "extensions":
-		return slices.Contains([]string{"deployments", "replicasets", "statefulsets", "daemonsets"}, base)
+		return slices.Contains([]string{"deployments", "replicasets", "statefulsets", "daemonsets"}, resource)
 	case "batch":
-		return base == "jobs" || base == "cronjobs"
+		return resource == "jobs" || resource == "cronjobs"
 	default:
 		return false
 	}
@@ -1088,14 +1958,11 @@ func admissionStringList(rule map[string]any, field string, remaining *int) ([]s
 	return values, true, true
 }
 
-// admissionResourceRulesTargetWorkload reports whether a MatchResources rule
-// set conclusively includes Kubernetes workload objects. Exclusions that can
-// cover workloads keep the answer unknown because proving their exact overlap
-// requires evaluating selectors and request attributes not present here.
-func admissionResourceRulesTargetWorkload(object map[string]any, remaining *int, missingMatchesAll bool, fields ...string) (bool, bool, bool) {
-	rules, conclusive, complete := admissionResourceRulesWorkloadConstraints(object, remaining, missingMatchesAll, fields...)
-	wildcard := []admissionWorkloadRule{{operations: []string{"*"}, groups: []string{"*"}, versions: []string{"*"}, resources: []string{"*"}}}
-	return conclusive && admissionWorkloadRulesOverlap(rules, wildcard), conclusive, complete
+func admissionOptionalStringList(rule map[string]any, field string, remaining *int) ([]string, bool, bool) {
+	if _, present := rule[field]; !present {
+		return nil, true, true
+	}
+	return admissionStringList(rule, field, remaining)
 }
 
 func admissionResourceRulesWorkloadConstraints(object map[string]any, remaining *int, missingMatchesAll bool, fields ...string) ([]admissionWorkloadRule, bool, bool) {
@@ -1144,7 +2011,11 @@ func admissionResourceRulesWorkloadConstraints(object map[string]any, remaining 
 			if _, present := rule["apiVersions"]; !present {
 				versions, versionsValid = []string{"*"}, true
 			}
-			if !valid || !groupsValid || !resourcesValid || !versionsValid {
+			names, complete, namesValid := admissionOptionalStringList(rule, "resourceNames", remaining)
+			if !complete {
+				return nil, false, false
+			}
+			if !valid || !groupsValid || !resourcesValid || !versionsValid || !namesValid {
 				conclusive = false
 				continue
 			}
@@ -1163,7 +2034,7 @@ func admissionResourceRulesWorkloadConstraints(object map[string]any, remaining 
 				}
 			}
 			if admissionRuleTargetsWorkload(operations, groups, resources) {
-				matched = append(matched, admissionWorkloadRule{operations: operations, groups: groups, versions: versions, resources: resources})
+				matched = append(matched, admissionWorkloadRule{operations: operations, groups: groups, versions: versions, resources: resources, names: names})
 			}
 		}
 	}
@@ -1211,7 +2082,11 @@ func admissionResourceRulesWorkloadConstraints(object map[string]any, remaining 
 		if _, present := rule["apiVersions"]; !present {
 			versions, versionsValid = []string{"*"}, true
 		}
-		if !valid || !groupsValid || !resourcesValid || !versionsValid {
+		names, complete, namesValid := admissionOptionalStringList(rule, "resourceNames", remaining)
+		if !complete {
+			return nil, false, false
+		}
+		if !valid || !groupsValid || !resourcesValid || !versionsValid || !namesValid {
 			return matched, false, true
 		}
 		if scope, present := rule["scope"]; present {
@@ -1227,7 +2102,7 @@ func admissionResourceRulesWorkloadConstraints(object map[string]any, remaining 
 			}
 		}
 		if admissionRuleTargetsWorkload(operations, groups, resources) {
-			exclusions = append(exclusions, admissionWorkloadRule{operations: operations, groups: groups, versions: versions, resources: resources})
+			exclusions = append(exclusions, admissionWorkloadRule{operations: operations, groups: groups, versions: versions, resources: resources, names: names})
 		}
 	}
 	for i := range matched {
@@ -1250,6 +2125,9 @@ func (r *KubescapeRuntime) templateServiceAccountReadsSecrets(namespace string, 
 	if name == "" {
 		name = "default"
 	}
+	if !r.rbac.HasServiceAccount(namespace, name) {
+		return false, 0, true
+	}
 	subject := rbacgraph.Subject{Kind: rbacgraph.KindServiceAccount, Namespace: namespace, Name: name}
 	rules, used, complete := catalogDirectRulesBounded(r.rbac, subject, maxWork)
 	if !complete {
@@ -1257,7 +2135,7 @@ func (r *KubescapeRuntime) templateServiceAccountReadsSecrets(namespace string, 
 	}
 	for _, rule := range rules {
 		base, nameMatch := policyRuleAllows(rule.Rule.Verbs, rule.Rule.APIGroups, rule.Rule.Resources, rule.Rule.ResourceNames, "get", "", "secrets", "")
-		if base && nameMatch {
+		if base && (nameMatch || len(rule.Rule.ResourceNames) > 0) {
 			return true, used, true
 		}
 	}

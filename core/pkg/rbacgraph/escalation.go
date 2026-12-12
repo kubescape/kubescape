@@ -378,6 +378,9 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 				}
 			}
 			if ruleGrants(scoped.Rule, "rbac.authorization.k8s.io", "roles", "bind") {
+				if scope.enabled && scoped.Namespace != "" && scoped.Namespace != scope.namespace {
+					continue
+				}
 				names, restricted := namedResources(scoped.Rule)
 				processTarget := func(target *rbacv1.Role) bool {
 					if !scope.allows(target.Namespace) {
@@ -1059,6 +1062,9 @@ func (idx *Index) bindVerbEdgesInScope(subject Subject, rules []ScopedRule, addi
 			continue
 		}
 		if scope.enabled && scope.namespace == "" {
+			continue
+		}
+		if scope.enabled && sr.Namespace != "" && sr.Namespace != scope.namespace {
 			continue
 		}
 		names, restricted := namedResources(sr.Rule)
