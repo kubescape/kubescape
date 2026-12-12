@@ -2089,14 +2089,41 @@ func applyFixToManifest(ctx context.Context, filePath string, content []byte, fi
 // a fix adds a field.
 func applyFixToFileContent(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, error) {
 	if isJSONSource(filePath) {
-		if patched, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes); err == nil && json.Valid([]byte(patched)) {
-			return patched, nil
+		bom, content := cutUTF8BOM(content)
+		fixed, err := applyFixToJSONFileContent(ctx, content, fixes)
+		if err != nil {
+			return "", err
 		}
-		expression := strings.Join(fileFixExpressions(fixes), " | ")
-		return applyFixToJSONContent(ctx, content, expression, fixes)
+		return bom + fixed, nil
 	}
 	patched, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
 	return patched, err
+}
+
+// applyFixToJSONFileContent is applyFixToFileContent for a JSON manifest
+// without a byte order mark.
+func applyFixToJSONFileContent(ctx context.Context, content string, fixes []ResourceFixInfo) (string, error) {
+	if patched, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes); err == nil && json.Valid([]byte(patched)) {
+		return patched, nil
+	}
+	expression := strings.Join(fileFixExpressions(fixes), " | ")
+	return applyFixToJSONContent(ctx, content, expression, fixes)
+}
+
+// utf8BOM is the UTF-8 byte order mark. Windows editors and PowerShell's
+// Out-File -Encoding utf8 start a file with it.
+const utf8BOM = "\ufeff"
+
+// cutUTF8BOM splits a leading UTF-8 byte order mark from content. The mark is
+// not part of the JSON text: the scan skips it (readJsonFile), but the JSON
+// validity check and yq's JSON decoder reject it at the first byte, so a fix
+// to a JSON manifest saved with one failed. The caller puts the mark back on
+// the fixed text, so the file keeps the encoding it was written in.
+func cutUTF8BOM(content string) (bom, rest string) {
+	if strings.HasPrefix(content, utf8BOM) {
+		return utf8BOM, content[len(utf8BOM):]
+	}
+	return "", content
 }
 
 // ApplyFixesInPlace patches content, read from filePath, in memory and returns
@@ -2105,12 +2132,18 @@ func applyFixToFileContent(ctx context.Context, filePath, content string, fixes 
 // adds a field, the in-place editor writes YAML flow syntax (unquoted keys and
 // strings), and the document is then re-encoded as JSON instead.
 func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, []string, error) {
+	if !isJSONSource(filePath) {
+		return (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
+	}
+	bom, content := cutUTF8BOM(content)
 	patched, expressions, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
-	if err != nil || !isJSONSource(filePath) || json.Valid([]byte(patched)) {
+	if err == nil && !json.Valid([]byte(patched)) {
+		patched, err = applyFixToJSONContent(ctx, content, strings.Join(expressions, " | "), fixes)
+	}
+	if err != nil {
 		return patched, expressions, err
 	}
-	patched, err = applyFixToJSONContent(ctx, content, strings.Join(expressions, " | "), fixes)
-	return patched, expressions, err
+	return bom + patched, expressions, nil
 }
 
 // plannedFix is one planned YAML edit's location and the value it writes
