@@ -159,6 +159,52 @@ in UTC. Once a policy expires, the scan warns and stops applying it, so its
 vulnerabilities are reported and counted by the failure gates again. A policy
 without `expirationDate` never expires.
 
+### Generating Exceptions from a Scan
+
+The `exceptions` output format writes the vulnerabilities an image scan
+reported as a file that `--exceptions` reads back. Use it to accept the
+vulnerabilities an image has today, so that only new ones are reported and
+fail the scan from then on.
+
+```bash
+# capture the vulnerabilities in the current image
+kubescape scan image "nginx:1.27" --format exceptions --output nginx
+
+# review the file, then scan against it
+kubescape scan image "nginx:1.27" --exceptions nginx.exceptions.json
+```
+
+The file holds one policy per image, listing the IDs of every vulnerability
+the scan reported for it. Platforms of the same image share one policy.
+Vulnerabilities that VEX marks as `not_affected` or `fixed` are left out, and
+so are vulnerabilities the scan already waived with `--exceptions`.
+
+Target attributes are escaped and anchored, so a policy matches only the
+image that was scanned. `"imageTag": "^1\\.27$"` covers `nginx:1.27` and
+nothing else. To keep the policy when the tag changes, replace the tag with a
+regular expression of your own, or with `""` to match any tag. Add an
+`expirationDate` to make the acceptance temporary.
+
+A policy for a tagged image follows the tag, not the image content. If
+`nginx:1.27` is later pushed to a different image, the policy applies to that
+image too: the vulnerabilities it lists stay waived there, and only
+vulnerabilities it does not list are reported. To pin a policy to one exact
+image, scan the digest reference instead, such as
+`nginx@sha256:<digest>`; the tag is then the digest and no other image
+matches it. A reference with both a tag and a digest
+(`nginx:1.27@sha256:<digest>`) is matched by its tag, so it is left out of
+the file with a warning rather than written as a tag-wide policy.
+
+Exceptions can only target registry images. An archive, directory or SBOM
+input is left out of the file with a warning. Like every other format, the file
+reflects the report the printers were given, so `--min-severity` narrows it to
+the vulnerabilities left in view.
+
+`exceptions` is a normal output format, so `--format json,exceptions --output
+nginx` writes `nginx.json` and `nginx.exceptions.json` from one scan. It is not
+supported for posture scans with `--scan-images`; run the image scan
+separately.
+
 ### Failing on Exploitable Vulnerabilities
 
 `--severity-threshold` fails a scan by severity alone. Two further gates fail

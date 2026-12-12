@@ -35,17 +35,13 @@ import (
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 )
 
 // Data structure to represent attributes
-type Attributes struct {
-	Registry     string `json:"registry"`
-	Organization string `json:"organization,omitempty"`
-	ImageName    string `json:"imageName"`
-	ImageTag     string `json:"imageTag,omitempty"`
-}
+type Attributes = cautils.ImageExceptionAttributes
 
 // Data structure for a target
 type Target struct {
@@ -1881,6 +1877,46 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	return exceedsSeverityThreshold, errors.Join(scanErr, staleDBErr, riskErr, handleErr, baselineErr)
 }
 
+func imageExceptionTarget(image string) *Attributes {
+	ref, registry := exceptionTargetReference(image)
+	if !registry {
+		logger.L().Warning("image left out of the exceptions file: exceptions can only target registry images", helpers.String("image", image))
+		return nil
+	}
+	named, err := reference.ParseNormalizedNamed(ref)
+	if err != nil {
+		logger.L().Warning("image left out of the exceptions file", helpers.String("image", image), helpers.Error(err))
+		return nil
+	}
+	_, tagged := named.(reference.Tagged)
+	_, digested := named.(reference.Digested)
+	if tagged && digested {
+		logger.L().Warning("image left out of the exceptions file: an exception matches a tag and digest reference by its tag, so it would cover every digest pushed to that tag; scan the digest-only reference to pin the exception", helpers.String("image", image))
+		return nil
+	}
+	attrs, err := getAttributesFromImage(ref)
+	if err != nil {
+		logger.L().Warning("image left out of the exceptions file", helpers.String("image", image), helpers.Error(err))
+		return nil
+	}
+	return &attrs
+}
+
+func exceptionTargetReference(image string) (string, bool) {
+	trimmed := strings.TrimSpace(image)
+	if isRawSBOMInput(trimmed) {
+		return "", false
+	}
+	if rest, _, ok := stripRegistrySelectorScheme(trimmed); ok {
+		return rest, rest != ""
+	}
+	if rest, _ := peelGenericImageSelector(trimmed); rest != "" {
+		return rest, !isImageRemainderLocal(rest)
+	}
+	registry, _, err := classifyRemainder(trimmed, osStatExists)
+	return trimmed, err == nil && registry
+}
+
 // buildImageScanJobs converts imgScanInfo.Images into per-image scan jobs.
 // Exceptions are resolved per image; resolution failures are stored on the
 // job (ExceptionErr) rather than aborting the whole run, so a non-registry
@@ -1893,6 +1929,7 @@ func buildImageScanJobs(imgScanInfo *ksmetav1.ImageScanInfo, scanInfo *cautils.S
 		Token:     imgScanInfo.Token,
 	}
 
+	writesExceptions := slices.Contains(scanInfo.Formats(), printer.ExceptionsFormat)
 	jobs := make([]ImageScanJob, 0, len(imgScanInfo.Images))
 	for _, image := range imgScanInfo.Images {
 		// Resolving exceptions parses the image as a registry reference, which
@@ -1913,6 +1950,10 @@ func buildImageScanJobs(imgScanInfo *ksmetav1.ImageScanInfo, scanInfo *cautils.S
 		if err := validateLocalImageInput(image); err != nil {
 			inputErr = err
 		}
+		var exceptionTarget *Attributes
+		if writesExceptions && inputErr == nil {
+			exceptionTarget = imageExceptionTarget(image)
+		}
 		jobs = append(jobs, ImageScanJob{
 			Image:                   image,
 			Platform:                imgScanInfo.Platform,
@@ -1920,6 +1961,7 @@ func buildImageScanJobs(imgScanInfo *ksmetav1.ImageScanInfo, scanInfo *cautils.S
 			VulnerabilityExceptions: vulnerabilityExceptions,
 			SeverityExceptions:      severityExceptions,
 			RegistryMapping:         scanInfo.RegistryMapping,
+			ExceptionTarget:         exceptionTarget,
 			InputErr:                inputErr,
 			ExceptionErr:            exceptionErr,
 		})
@@ -2148,6 +2190,7 @@ type ImageScanJob struct {
 	VulnerabilityExceptions []string
 	SeverityExceptions      []string
 	RegistryMapping         map[string]string
+	ExceptionTarget         *Attributes
 	// InputErr carries a local input validation error (non-regular file,
 	// oversized archive, etc.). Workers surface it without scanner dispatch.
 	InputErr error
@@ -2159,11 +2202,12 @@ type ImageScanJob struct {
 
 // ImageScanResult conveys the scan output and categorized errors from a worker.
 type ImageScanResult struct {
-	Image      string
-	Platform   string
-	ScanData   *cautils.ImageScanData
-	Error      error
-	SkipReason error
+	Image           string
+	Platform        string
+	ScanData        *cautils.ImageScanData
+	ExceptionTarget *Attributes
+	Error           error
+	SkipReason      error
 }
 
 func imageScanTarget(image, platform string) string {
@@ -2287,10 +2331,11 @@ func (o *ImageScanOrchestrator) ScanImages(ctx context.Context, jobs []ImageScan
 					}
 				}
 				resultChan <- ImageScanResult{
-					Image:    job.Image,
-					Platform: job.Platform,
-					ScanData: scanData,
-					Error:    err,
+					Image:           job.Image,
+					Platform:        job.Platform,
+					ScanData:        scanData,
+					ExceptionTarget: job.ExceptionTarget,
+					Error:           err,
 				}
 			}
 		}()
