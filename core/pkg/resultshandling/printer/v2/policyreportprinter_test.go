@@ -15,6 +15,7 @@ import (
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
 )
@@ -297,6 +298,69 @@ func TestBuildPolicyReports_TimestampMatchesCRDSchema(t *testing.T) {
 	require.NotNil(t, decoded.Results[0].Timestamp.Nanos, "the CRD requires results[].timestamp.nanos")
 	assert.Equal(t, built.Unix(), *decoded.Results[0].Timestamp.Seconds)
 	assert.NotContains(t, string(encoded), built.Format(time.RFC3339), "an RFC 3339 string is rejected by the PolicyReport CRD")
+}
+
+func TestBuildPolicyReports_ManifestResourceScope(t *testing.T) {
+	tests := []struct {
+		name          string
+		target        reporthandlingv2.ScanningTarget
+		apiVersion    string
+		kind          string
+		namespace     string
+		wantNamespace string
+	}{
+		{name: "file", target: reporthandlingv2.File, apiVersion: "v1", kind: "Pod", wantNamespace: "default"},
+		{name: "directory", target: reporthandlingv2.Directory, apiVersion: "apps/v1", kind: "Deployment", wantNamespace: "default"},
+		{name: "local repository", target: reporthandlingv2.GitLocal, apiVersion: "v1", kind: "Service", wantNamespace: "default"},
+		{name: "remote repository", target: reporthandlingv2.Repo, apiVersion: "batch/v1", kind: "Job", wantNamespace: "default"},
+		{name: "explicit namespace", target: reporthandlingv2.File, apiVersion: "v1", kind: "Pod", namespace: "team-a", wantNamespace: "team-a"},
+		{name: "cluster-scoped kind", target: reporthandlingv2.File, apiVersion: "v1", kind: "Namespace"},
+		{name: "custom kind distinguished by group", target: reporthandlingv2.File, apiVersion: "example.org/v1", kind: "Pod"},
+		{name: "modern HPA", target: reporthandlingv2.File, apiVersion: "autoscaling/v2", kind: "HorizontalPodAutoscaler", wantNamespace: "default"},
+		{name: "kind newer than the kyaml schema", target: reporthandlingv2.File, apiVersion: "resource.k8s.io/v1", kind: "ResourceClaim", wantNamespace: "default"},
+		{name: "cluster-scoped kind newer than the kyaml schema", target: reporthandlingv2.File, apiVersion: "resource.k8s.io/v1", kind: "DeviceClass"},
+		{name: "live cluster", target: reporthandlingv2.Cluster, apiVersion: "v1", kind: "Pod"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			metadata := map[string]any{"name": "demo"}
+			if tt.namespace != "" {
+				metadata["namespace"] = tt.namespace
+			}
+			workload := localworkload.NewLocalWorkload(map[string]any{
+				"apiVersion": tt.apiVersion,
+				"kind":       tt.kind,
+				"metadata":   metadata,
+			})
+			session := cautils.NewOPASessionObjMock()
+			session.Metadata.ScanMetadata.ScanningTarget = tt.target
+			session.AllResources["demo"] = workload
+			session.ResourcesResult["demo"] = resourcesresults.Result{
+				ResourceID: "demo",
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					{ControlID: "C-0017", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
+				},
+			}
+
+			wantKind := clusterPolicyReportKind
+			if tt.wantNamespace != "" {
+				wantKind = policyReportKind
+			}
+			reports := buildPolicyReports(session)
+			require.Len(t, reports, 1)
+			assert.Equal(t, wantKind, reports[0].Kind)
+			assert.Equal(t, tt.wantNamespace, reports[0].Metadata.Namespace)
+			assert.Equal(t, 1, reports[0].Summary.Fail)
+			require.Len(t, reports[0].Results, 1)
+			assert.Equal(t, []policyReportResourceRef{{
+				APIVersion: tt.apiVersion,
+				Kind:       tt.kind,
+				Name:       "demo",
+				Namespace:  tt.wantNamespace,
+			}}, reports[0].Results[0].Resources)
+			assert.Equal(t, tt.namespace, workload.GetNamespace())
+		})
+	}
 }
 
 // TestBuildPolicyReports_SurfacesClusterSkippedControls asserts that cluster-wide skipped controls
@@ -626,4 +690,24 @@ func TestPolicyReport_NilReceiverSafety(t *testing.T) {
 		pp.Score(100)
 		pp.PrintNextSteps()
 	})
+}
+
+// The built-in scope table agrees with well-known kinds of both scopes.
+func TestBuiltinKindScopes(t *testing.T) {
+	scopes := builtinKindScopes()
+	for gk, want := range map[schema.GroupKind]bool{
+		{Kind: "Pod"}:                       true,
+		{Kind: "ConfigMap"}:                 true,
+		{Kind: "Namespace"}:                 false,
+		{Kind: "Node"}:                      false,
+		{Group: "apps", Kind: "Deployment"}: true,
+		{Group: "rbac.authorization.k8s.io", Kind: "Role"}:                         true,
+		{Group: "rbac.authorization.k8s.io", Kind: "ClusterRole"}:                  false,
+		{Group: "storage.k8s.io", Kind: "StorageClass"}:                            false,
+		{Group: "admissionregistration.k8s.io", Kind: "ValidatingAdmissionPolicy"}: false,
+	} {
+		got, found := scopes[gk]
+		assert.True(t, found, "%s missing", gk)
+		assert.Equal(t, want, got, "%s namespaced", gk)
+	}
 }

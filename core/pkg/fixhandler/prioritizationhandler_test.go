@@ -39,6 +39,56 @@ func driftKinds(fixes []FixSuggestion) (rootfs, drop bool) {
 	return rootfs, drop
 }
 
+func TestDetectProfileDrift_ContainerLookup(t *testing.T) {
+	const podSpec = `{containers: [{name: app, image: busybox}],
+  initContainers: [{name: setup, image: busybox}, {name: sidecar, image: busybox, restartPolicy: Always}]}`
+
+	manifests := map[string]string{
+		"Pod":        "apiVersion: v1\nkind: Pod\nspec: " + podSpec,
+		"Deployment": "apiVersion: apps/v1\nkind: Deployment\nspec: {template: {spec: " + podSpec + "}}",
+		"CronJob":    "apiVersion: batch/v1\nkind: CronJob\nspec: {jobTemplate: {spec: {template: {spec: " + podSpec + "}}}}",
+	}
+	tests := []struct {
+		name      string
+		kind      string
+		container string
+		wantPath  string
+	}{
+		{name: "regular", kind: "Pod", container: "app", wantPath: "spec.containers[0]"},
+		{name: "pod_init", kind: "Pod", container: "setup", wantPath: "spec.initContainers[0]"},
+		{name: "deployment_init", kind: "Deployment", container: "setup", wantPath: "spec.template.spec.initContainers[0]"},
+		{name: "cronjob_init", kind: "CronJob", container: "setup", wantPath: "spec.jobTemplate.spec.template.spec.initContainers[0]"},
+		{name: "native_sidecar_at_index_one", kind: "Pod", container: "sidecar", wantPath: "spec.initContainers[1]"},
+		{name: "unknown", kind: "Pod", container: "unknown"},
+		{name: "unnamed_with_init", kind: "Pod", wantPath: "spec.containers[0]"},
+	}
+	completedFull := map[string]string{idhelpers.StatusMetadataKey: idhelpers.Completed, idhelpers.CompletionMetadataKey: idhelpers.Full}
+	profile := driftProfile(completedFull, nil, []string{"read"})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fixes := DetectProfileDrift([]byte(manifests[tt.kind]), profile, tt.kind, tt.container, 0)
+			if tt.wantPath == "" {
+				require.Empty(t, fixes)
+				return
+			}
+
+			rootFS := tt.wantPath + ".securityContext.readOnlyRootFilesystem"
+			drop := tt.wantPath + ".securityContext.capabilities.drop"
+			require.NotEmpty(t, fixes, "expected suggestions for %s", tt.wantPath)
+			require.Equal(t, []FixSuggestion{
+				{
+					YamlExpression: "select(di==0)." + rootFS + " |= true",
+					FixPath:        armotypes.FixPath{Path: rootFS, Value: "true"},
+				},
+				{
+					YamlExpression: "select(di==0)." + drop + ` |= ["ALL"]`,
+					FixPath:        armotypes.FixPath{Path: drop, Value: `["ALL"]`},
+				},
+			}, fixes)
+		})
+	}
+}
+
 func TestDetectProfileDrift_EvidencePolicy(t *testing.T) {
 	completedFull := map[string]string{idhelpers.StatusMetadataKey: idhelpers.Completed, idhelpers.CompletionMetadataKey: idhelpers.Full}
 	tests := []struct {
@@ -376,4 +426,51 @@ resources:
 	require.NoError(t, err)
 	assert.Contains(t, patchOut.Patch, "ALL")
 	assert.NotContains(t, patchOut.Patch, "SYS_ADMIN", "profile drift must not overwrite planned capabilities.drop: [\"ALL\"]")
+}
+
+func TestPrepareResourcesToFix_ProfileDropAllSurvivesIndexedControlFix(t *testing.T) {
+	dir := t.TempDir()
+	manifest := writeManifest(t, dir, "deploy.yaml", `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: nginx
+`)
+	res := buildWorkloadResource(t, dir, "deploy.yaml", "demo", "app", 0)
+	const dropPath = "spec.template.spec.containers[0].securityContext.capabilities.drop"
+	results := []resourcesresults.Result{{
+		ResourceID:  res.GetID(),
+		RawResource: res,
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			failedControl("C-0046", "Insecure capabilities", failedRuleWithFix(dropPath+"[0]", "NET_RAW")),
+		},
+	}}
+	h := newHandlerForResources(dir, results, nil, false)
+	h.containerProfile = driftProfile(map[string]string{
+		idhelpers.StatusMetadataKey:     idhelpers.Completed,
+		idhelpers.CompletionMetadataKey: idhelpers.Full,
+	}, nil, nil)
+	h.containerProfile.Labels = map[string]string{"kubescape.io/workload-container-name": "app"}
+
+	ctx := context.Background()
+	plan := h.PrepareResourcesToFix(ctx)
+	require.Len(t, plan, 1)
+	for _, fix := range plan[0].YamlExpressions {
+		assert.NotEqual(t, dropPath+"[0]", fix.Path, "drop ALL already covers the indexed edit")
+	}
+
+	count, errs := h.ApplyChanges(ctx, plan)
+	require.Empty(t, errs)
+	require.Equal(t, 1, count)
+	got, err := os.ReadFile(manifest)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), "drop:")
+	assert.Contains(t, string(got), "- ALL")
+	assert.NotContains(t, string(got), "NET_RAW")
 }

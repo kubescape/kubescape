@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -257,12 +258,13 @@ func TestQuayAdaptor_Login(t *testing.T) {
 	defer server.Close()
 
 	tests := []struct {
-		name        string
-		registry    string
-		credentials RegistryCredentials
-		options     []QuayAdaptorOption
-		wantErr     bool
-		errMsg      string
+		name          string
+		registry      string
+		credentials   RegistryCredentials
+		options       []QuayAdaptorOption
+		wantErr       bool
+		errMsg        string
+		omitAuthority bool
 	}{
 		{
 			name:        "valid registry with bearer token",
@@ -299,6 +301,13 @@ func TestQuayAdaptor_Login(t *testing.T) {
 			errMsg:      "registry host cannot be empty",
 		},
 		{
+			name:        "scheme without host",
+			registry:    "https://",
+			credentials: RegistryCredentials{},
+			wantErr:     true,
+			errMsg:      "registry host cannot be empty",
+		},
+		{
 			name:        "invalid bearer token returns unauthorized",
 			registry:    server.URL,
 			credentials: RegistryCredentials{Token: "bad-token"},
@@ -322,12 +331,13 @@ func TestQuayAdaptor_Login(t *testing.T) {
 			errMsg:      "failed to connect to quay registry",
 		},
 		{
-			name:        "rejects credentials when authority does not match registry host",
-			registry:    server.URL,
-			credentials: RegistryCredentials{Authority: "other-registry.com", Token: "valid-token"},
-			options:     []QuayAdaptorOption{WithInsecureHTTPCredentials()},
-			wantErr:     true,
-			errMsg:      "credentials authority \"other-registry.com\" does not match registry host",
+			name:          "rejects credentials when authority does not match registry host",
+			registry:      server.URL,
+			credentials:   RegistryCredentials{Authority: "other-registry.com", Token: "valid-token"},
+			options:       []QuayAdaptorOption{WithInsecureHTTPCredentials()},
+			wantErr:       true,
+			errMsg:        fmt.Sprintf("credentials authority does not match registry host %q", strings.TrimPrefix(server.URL, "http://")),
+			omitAuthority: true,
 		},
 		{
 			name:        "accepts credentials when authority matches registry host",
@@ -345,11 +355,76 @@ func TestQuayAdaptor_Login(t *testing.T) {
 			if tt.wantErr {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.errMsg)
+				if tt.omitAuthority {
+					assert.NotContains(t, err.Error(), tt.credentials.Authority)
+				}
 			} else {
 				require.NoError(t, err)
 			}
 		})
 	}
+
+	t.Run("accepts an uppercase URL scheme", func(t *testing.T) {
+		hostOnly := strings.TrimPrefix(server.URL, "http://")
+		adaptor := NewQuayAdaptor(WithInsecureHTTPCredentials())
+		err := adaptor.Login(context.Background(), "HTTP://"+hostOnly, RegistryCredentials{
+			Authority: "Http://" + hostOnly + "/",
+			Token:     "valid-token",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, hostOnly, adaptor.registryHost)
+	})
+
+	t.Run("uppercase http scheme still needs the plain http opt-in", func(t *testing.T) {
+		var hits int
+		plainServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer plainServer.Close()
+
+		hostOnly := strings.TrimPrefix(plainServer.URL, "http://")
+		adaptor := NewQuayAdaptor()
+		err := adaptor.Login(context.Background(), "HTTP://"+hostOnly, RegistryCredentials{Token: "valid-token"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refusing to send credentials over plain http")
+		assert.Zero(t, hits)
+	})
+
+	t.Run("rejects registry or authority containing URL userinfo before network call", func(t *testing.T) {
+		var hits int
+		userinfoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer userinfoServer.Close()
+
+		hostOnly := strings.TrimPrefix(userinfoServer.URL, "http://")
+		for _, opts := range [][]QuayAdaptorOption{nil, {WithInsecureHTTPCredentials()}} {
+			adaptor := NewQuayAdaptor(opts...)
+			for _, badRegistry := range []string{
+				"http://user:secret@" + hostOnly,
+				"https://user:secret@" + hostOnly,
+				"user:secret@" + hostOnly,
+			} {
+				for _, creds := range []RegistryCredentials{{}, {Token: "secret-token"}} {
+					err := adaptor.Login(context.Background(), badRegistry, creds)
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), "must not contain userinfo")
+					assert.NotContains(t, err.Error(), "secret")
+				}
+			}
+		}
+
+		adaptor := NewQuayAdaptor(WithInsecureHTTPCredentials())
+		err := adaptor.Login(context.Background(), userinfoServer.URL, RegistryCredentials{
+			Authority: "https://user:secret@" + hostOnly,
+			Token:     "secret-token",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not match registry host")
+		assert.Zero(t, hits)
+	})
 
 	t.Run("failed re-login invalidates previous authenticated session", func(t *testing.T) {
 		adaptor := NewQuayAdaptor(WithInsecureHTTPCredentials())
@@ -371,6 +446,29 @@ func TestQuayAdaptor_Login(t *testing.T) {
 		require.Error(t, scanErr)
 		assert.Contains(t, scanErr.Error(), "quay client not initialized")
 	})
+}
+
+func TestParseRegistryHostAndScheme_SchemeCase(t *testing.T) {
+	tests := []struct {
+		registry   string
+		wantScheme string
+	}{
+		{registry: "https://quay.example.com", wantScheme: "https"},
+		{registry: "HTTPS://quay.example.com", wantScheme: "https"},
+		{registry: "hTtPs://quay.example.com", wantScheme: "https"},
+		{registry: "HTTP://quay.example.com", wantScheme: "http"},
+		{registry: "hTtP://quay.example.com/", wantScheme: "http"},
+		{registry: "quay.example.com", wantScheme: "https"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.registry, func(t *testing.T) {
+			scheme, host, err := parseRegistryHostAndScheme(tt.registry)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantScheme, scheme)
+			assert.Equal(t, "quay.example.com", host)
+		})
+	}
 }
 
 func TestQuayAdaptor_GetImagesScanStatus(t *testing.T) {
@@ -3986,4 +4084,54 @@ func loadTestFixturesForBenchmark(b *testing.B) map[string]json.RawMessage {
 		b.Fatalf("failed to unmarshal test fixtures: %v", err)
 	}
 	return fixtures
+}
+
+func TestQuayAdaptor_GeneralRetryBackoffCapped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const maxRetries = 40
+		baseBackoff := 500 * time.Millisecond
+
+		var requestTimes []time.Time
+
+		wrapper := &quayAPIWrapper{
+			baseURL: "https://quay.io",
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					requestTimes = append(requestTimes, time.Now())
+
+					status := http.StatusServiceUnavailable
+					if len(requestTimes) == maxRetries+1 {
+						status = http.StatusOK
+					}
+
+					return &http.Response{
+						StatusCode: status,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("{}")),
+						Request:    req,
+					}, nil
+				}),
+			},
+			maxResponseSize: maxRegistryAPIResponseBytes,
+			maxRetries:      maxRetries,
+			retryBackoff:    baseBackoff,
+		}
+
+		_, _, err := wrapper.DoRequestWithHeaders(
+			context.Background(),
+			http.MethodGet,
+			"/test-backoff",
+			nil,
+		)
+
+		require.NoError(t, err)
+		require.Len(t, requestTimes, maxRetries+1)
+
+		for i := 1; i < len(requestTimes); i++ {
+			expected := quayExponentialBackoff(baseBackoff, i-1)
+			actual := requestTimes[i].Sub(requestTimes[i-1])
+
+			require.Equal(t, expected, actual, "retry %d", i)
+		}
+	})
 }

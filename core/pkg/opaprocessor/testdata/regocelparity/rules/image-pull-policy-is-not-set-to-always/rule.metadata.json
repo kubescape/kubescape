@@ -1,0 +1,57 @@
+{
+    "name": "image-pull-policy-is-not-set-to-always",
+    "attributes": {
+    },
+    "ruleLanguage": "Rego",
+    "match": [
+      {
+        "apiGroups": [
+          ""
+        ],
+        "apiVersions": [
+          "v1"
+        ],
+        "resources": [
+          "Pod"
+        ]
+      },
+      {
+        "apiGroups": [
+          "apps"
+        ],
+        "apiVersions": [
+          "v1"
+        ],
+        "resources": [
+            "Deployment",
+            "ReplicaSet",
+            "DaemonSet",
+            "StatefulSet"
+        ]
+      },
+      {
+        "apiGroups": [
+          "batch"
+        ],
+        "apiVersions": [
+          "*"
+        ],
+        "resources": [
+            "Job",
+            "CronJob"
+        ]
+      }
+    ],
+   "ruleDependencies": [],
+   "configInputs": ["settings.postureControlInputs.floatingImageTags"],
+   "controlConfigInputs": [
+    {
+      "path": "settings.postureControlInputs.floatingImageTags",
+      "name": "Floating image tags",
+      "description": "Additional image tags that should be treated as mutable and require imagePullPolicy Always."
+    }
+  ],
+    "description": "check imagePullPolicy filed, if imagePullPolicy = always pass, else fail.",
+    "remediation": "",
+    "ruleQuery": "armo_builtins"
+  }

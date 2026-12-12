@@ -2,21 +2,33 @@ package v1
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/armosec/armoapi-go/armotypes"
-	"github.com/kubescape/go-logger"
-	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	utilsmetav1 "github.com/kubescape/opa-utils/httpserver/meta/v1"
 )
 
-func ToScanInfo(scanRequest *utilsmetav1.PostScanRequest) (*cautils.ScanInfo, []cautils.PolicyIdentifier) {
+// errStageExceptions reports that the request carried exceptions the server
+// could not write for the scan to read. The request must then fail: scanning
+// without them would silently apply the default exceptions instead.
+var errStageExceptions = errors.New("failed to stage scan exceptions")
+
+// exceptionsStagingDirName is the OutputDir subdirectory request exceptions
+// are staged in. OutputDir is writable wherever the server can store results,
+// unlike the system temp dir, which is read-only in the operator deployment.
+// removeResultDirs keeps this subdirectory: a request stages its file before
+// it is admitted, so the file must survive a DELETE of all results.
+const exceptionsStagingDirName = ".exceptions"
+
+func ToScanInfo(scanRequest *utilsmetav1.PostScanRequest) (*cautils.ScanInfo, []cautils.PolicyIdentifier, error) {
 	scanInfo := defaultScanInfo()
 	scanInfo.ExcludeControls = append([]string(nil), scanRequest.ExcludeControls...)
 
@@ -74,16 +86,15 @@ func ToScanInfo(scanRequest *utilsmetav1.PostScanRequest) (*cautils.ScanInfo, []
 	}
 
 	if scanRequest.Exceptions != nil {
-		path, err := saveExceptions(scanRequest.Exceptions)
+		path, err := saveExceptions(filepath.Join(OutputDir, exceptionsStagingDirName), scanRequest.Exceptions)
 		if err != nil {
-			logger.L().Warning("failed to save exceptions, scanning without them", helpers.Error(err))
-		} else {
-			scanInfo.UseExceptions = path
-			scanInfo.AddCleanup(func() { _ = os.Remove(path) })
+			return nil, nil, fmt.Errorf("%w: %w", errStageExceptions, err)
 		}
+		scanInfo.UseExceptions = path
+		scanInfo.AddCleanup(func() { _ = os.Remove(path) })
 	}
 
-	return scanInfo, policyIdentifiers
+	return scanInfo, policyIdentifiers, nil
 }
 
 func setTargetInScanInfo(scanRequest *utilsmetav1.PostScanRequest, scanInfo *cautils.ScanInfo) []cautils.PolicyIdentifier {
@@ -109,12 +120,17 @@ func setTargetInScanInfo(scanRequest *utilsmetav1.PostScanRequest, scanInfo *cau
 	return nil
 }
 
-func saveExceptions(exceptions []armotypes.PostureExceptionPolicy) (string, error) {
+// saveExceptions writes exceptions to a new file in dir, creating dir if
+// needed, and returns the file's path. On error no file is left behind.
+func saveExceptions(dir string, exceptions []armotypes.PostureExceptionPolicy) (string, error) {
 	exceptionsJSON, err := json.Marshal(exceptions)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal exceptions: %w", err)
 	}
-	f, err := os.CreateTemp("", "kubescape-exceptions-*.json")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("failed to create exceptions directory: %w", err)
+	}
+	f, err := os.CreateTemp(dir, "kubescape-exceptions-*.json")
 	if err != nil {
 		return "", fmt.Errorf("failed to create exceptions file: %w", err)
 	}

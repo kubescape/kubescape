@@ -290,8 +290,10 @@ func TestCompareRealReportsPrependedDocument(t *testing.T) {
 
 	plain, err := diff.ComputeFromJSON(base, head, diff.Options{})
 	require.NoError(t, err)
-	require.Len(t, plain.New, 21, "raw positional IDs report every finding as new")
-	require.Len(t, plain.Resolved, 21, "and as resolved")
+	require.Empty(t, plain.New)
+	require.Empty(t, plain.Resolved)
+	require.Empty(t, plain.Incomparable)
+	require.Len(t, plain.Unchanged, 21)
 
 	got := compare(t, base, head)
 	assert.Empty(t, got.ChangeSet.New)
@@ -563,4 +565,36 @@ func TestCompareEmptyResultsArrayIsAValidEmptyScan(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"a.yaml::apps/v1::default::Deployment::web"}, resourceIDs(got.Removed))
+}
+
+func TestCompareObjectBuiltFromRelatedObjects(t *testing.T) {
+	base := addRelatedObjectsResource(t, buildReport(t, []fixtureResource{
+		deployment("path=10/web", "multi.yaml", "web"),
+		webService("path=11/svc"),
+	}), "multi.yaml:1", true)
+	// A ConfigMap is prepended: the Service is now the third document.
+	shifted := []fixtureResource{
+		{ID: "path=10/cm", File: "multi.yaml", APIVer: "v1", Kind: "ConfigMap", Namespace: "default", Name: "cm"},
+		deployment("path=11/web", "multi.yaml", "web"),
+		webService("path=12/svc"),
+	}
+
+	t.Run("unchanged", func(t *testing.T) {
+		got := compare(t, base, addRelatedObjectsResource(t, buildReport(t, shifted), "multi.yaml:2", true))
+		assert.Empty(t, got.ChangeSet.Warnings, "the resource is identified, so renamed files are looked for")
+		assert.Empty(t, got.ChangeSet.Incomparable)
+		assert.Empty(t, got.ChangeSet.New)
+		assert.Empty(t, got.ChangeSet.Resolved)
+		assert.Empty(t, got.Removed)
+		assert.Equal(t, 1, countControls(got.ChangeSet.Unchanged, relatedWebID))
+	})
+
+	t.Run("resolved", func(t *testing.T) {
+		got := compare(t, base, addRelatedObjectsResource(t, buildReport(t, shifted), "multi.yaml:2", false))
+		assert.Empty(t, got.ChangeSet.Warnings)
+		assert.Empty(t, got.ChangeSet.Incomparable)
+		assert.Empty(t, got.Removed)
+		require.Len(t, got.ChangeSet.Resolved, 1)
+		assert.Equal(t, relatedWebID, got.ChangeSet.Resolved[0].ResourceID)
+	})
 }

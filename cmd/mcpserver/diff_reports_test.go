@@ -75,7 +75,13 @@ func TestDiffReports_PostureComparison(t *testing.T) {
 	require.True(t, ok, "StructuredContent must be a diffReportsResult, got %T", result.StructuredContent)
 	assert.Equal(t, "posture", structured.Kind)
 	require.NotNil(t, structured.Posture)
-	assert.Equal(t, parsed.Posture, structured.Posture)
+	// Compare them as a client receives them. postureDiff hides the embedded
+	// unchanged bucket from JSON, so that field does not survive the round trip.
+	parsedJSON, err := json.Marshal(parsed.Posture)
+	require.NoError(t, err)
+	structuredJSON, err := json.Marshal(structured.Posture)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(parsedJSON), string(structuredJSON))
 }
 
 func TestDiffReports_VulnerabilityComparison(t *testing.T) {

@@ -24,9 +24,12 @@ type Scanner interface {
 
 // Options configures Serve.
 type Options struct {
-	// Debounce is how long after the last save a scan starts. Zero or less selects
-	// a default.
+	// Debounce is how long after the last save (or change when ScanOnChange is
+	// true) a scan starts. Zero or less selects a default.
 	Debounce time.Duration
+	// ScanOnChange triggers debounced scans on unsaved buffer edits as well as
+	// saves.
+	ScanOnChange bool
 }
 
 // Serve speaks LSP over in and out until the client exits, in closes or ctx
@@ -39,12 +42,21 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, scanner Scanner, op
 	if scanner == nil {
 		return 1, fmt.Errorf("no scanner")
 	}
-	return serve(ctx, in, out, scanWith(scanner), opts.Debounce)
+	return serveWithOptions(ctx, in, out, scanWith(scanner), opts)
 }
 
 // serve is Serve with the scan as a function, for tests.
 func serve(ctx context.Context, in io.Reader, out io.Writer, scan func(context.Context, []string) (scanFindings, error), debounce time.Duration) (int, error) {
-	srv := newServer(scan, debounce)
+	return serveWithOptions(ctx, in, out, scan, Options{Debounce: debounce})
+}
+
+func serveWithOptions(ctx context.Context, in io.Reader, out io.Writer, scan func(context.Context, []string) (scanFindings, error), opts Options) (int, error) {
+	srv := newServer(scan, opts.Debounce)
+	srv.scanOnChange = opts.ScanOnChange
+	return serveWithServer(ctx, in, out, srv)
+}
+
+func serveWithServer(ctx context.Context, in io.Reader, out io.Writer, srv *server) (int, error) {
 	// The coordinator can be blocked writing diagnostics to a client that stopped
 	// reading, and nothing interrupts that write: the wait for it is bounded, and
 	// made once, so the session still ends.
@@ -98,7 +110,17 @@ func scanWith(s Scanner) func(context.Context, []string) (scanFindings, error) {
 		if err != nil {
 			return scanFindings{}, err
 		}
-		return findingsOf(result.Session, result.Coverage), nil
+		out := findingsOf(result.Session, result.Coverage)
+		if len(out.findings) > 0 {
+			raw, jerr := result.JSON()
+			if jerr == nil {
+				out.reportBytes = raw
+			} else {
+				out.reportBytes = nil
+				out.reportErr = jerr
+			}
+		}
+		return out, nil
 	}
 	return func(ctx context.Context, paths []string) (scanFindings, error) {
 		findings, err := scan(ctx, paths)

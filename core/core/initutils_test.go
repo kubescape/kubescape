@@ -455,6 +455,28 @@ func Test_getUIPrinter(t *testing.T) {
 	}
 }
 
+func TestGetUIPrinterAttackScenarioFormattedStdoutIsSilent(t *testing.T) {
+	previousLevel := logger.L().GetLevel()
+	t.Cleanup(func() { logger.L().SetLevel(previousLevel) })
+	logger.L().SetLevel(helpers.InfoLevel.String())
+
+	for _, output := range []string{os.Stdout.Name(), "  " + os.Stdout.Name() + "  "} {
+		scanInfo := &cautils.ScanInfo{
+			View:   string(cautils.AttackScenarioViewType),
+			Format: "json",
+			Output: output,
+		}
+		assert.Equal(t, "*printer.SilentPrinter", reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String())
+	}
+
+	scanInfo := &cautils.ScanInfo{
+		View:   string(cautils.AttackScenarioViewType),
+		Format: "json",
+		Output: filepath.Join(t.TempDir(), "report.json"),
+	}
+	assert.Equal(t, "*printer.AttackScenarioPrinter", reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String())
+}
+
 func TestGetSensorHandler(t *testing.T) {
 	t.Parallel()
 
@@ -661,6 +683,25 @@ func TestSetSubmitBehavior(t *testing.T) {
 				isLocal:                 false,
 			},
 			want: true,
+		},
+		{
+			name: "Test SetSubmitBehavior attack-scenario view never auto-submits",
+			args: args{
+				scanInfo: &cautils.ScanInfo{
+					ScanType: cautils.ScanTypeCluster,
+					View:     string(cautils.AttackScenarioViewType),
+					Local:    false,
+				},
+				tenantConfig: &TenantConfigMock{
+					clusterName:    "test",
+					accountID:      "",
+					accessKey:      "",
+					cloudReportURL: "https://example.kubescape.com",
+				},
+				isScanTypeForSubmission: true,
+				isLocal:                 false,
+			},
+			want: false,
 		},
 		{
 			name: "Test SetSubmitBehavior CloudReportURL is set, Invalid AccountID",

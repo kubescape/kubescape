@@ -44,11 +44,25 @@ func (idx *Index) ruleVerdict(policyNamespace string, peers []networkingv1.Netwo
 // enough to allow the connection) -- this is how multiple NetworkPolicy
 // objects selecting the same pod compose in the real API.
 func (idx *Index) AllowsIngress(src, dst Endpoint, port *PortSpec) Decision {
-	return idx.applyUncertainty(idx.allowsIngress(src, dst, port), dst)
+	return idx.applyUncertainty(idx.allowsIngress(src, dst, port), dst, Ingress)
 }
 
 func (idx *Index) allowsIngress(src, dst Endpoint, port *PortSpec) Decision {
-	if idx == nil || !idx.IsIsolated(dst, Ingress) {
+	if idx == nil {
+		return allow("destination is not ingress-isolated by any NetworkPolicy (default allow)", "")
+	}
+	if d, hit := idx.calicoDecision(Ingress, dst, src, port); hit {
+		return d
+	}
+	cilium := idx.ciliumPolicies(dst, Ingress)
+	if d, hit := idx.ciliumDenied(cilium, Ingress, dst, src, port); hit {
+		return d
+	}
+	_, _, denyUnresolved := idx.ciliumVerdict(cilium, Ingress, true, dst, src, port)
+	if !idx.IsIsolated(dst, Ingress) && !ciliumIsolates(cilium, Ingress) {
+		if denyUnresolved {
+			return unknown("destination is not ingress-isolated, but a Cilium deny rule could not be fully resolved")
+		}
 		return allow("destination is not ingress-isolated by any NetworkPolicy (default allow)", "")
 	}
 
@@ -60,27 +74,71 @@ func (idx *Index) allowsIngress(src, dst Endpoint, port *PortSpec) Decision {
 		for _, rule := range cp.policy.Spec.Ingress {
 			v, reason := idx.ruleVerdict(cp.policy.Namespace, rule.From, rule.Ports, dst, src, port)
 			if v == Allowed {
-				return allow(reason, cp.policy.Namespace+"/"+cp.policy.Name)
+				return allowUnlessDenyUnresolved(denyUnresolved, reason, cp.policy.Namespace+"/"+cp.policy.Name)
 			}
 			if v == Unknown {
 				sawUnknown = true
 			}
 		}
 	}
+	if policy, reason, unresolved := idx.ciliumVerdict(cilium, Ingress, false, dst, src, port); policy != "" {
+		return allowUnlessDenyUnresolved(denyUnresolved, reason, policy)
+	} else if unresolved {
+		sawUnknown = true
+	}
 
-	if sawUnknown {
+	if sawUnknown || denyUnresolved {
 		return unknown("destination is ingress-isolated; no rule was confirmed to allow this traffic, but at least one rule could not be fully resolved" + hostNetworkNote(src, dst))
 	}
 	return denyUnlessHostNetwork(src, dst, "destination is ingress-isolated and no matching policy rule allows this traffic")
 }
 
+// ciliumDenied reports a Cilium deny rule that matches the traffic. Deny wins
+// over every allow, of a NetworkPolicy or of another Cilium policy.
+func (idx *Index) ciliumDenied(policies []*ciliumPolicy, dir Direction, selected, counterpart Endpoint, port *PortSpec) (Decision, bool) {
+	policy, reason, _ := idx.ciliumVerdict(policies, dir, true, selected, counterpart, port)
+	if policy == "" {
+		return Decision{}, false
+	}
+	if selected.HostNetwork || counterpart.HostNetwork {
+		// A hostNetwork pod's traffic carries its node's identity, and whether a
+		// deny rule overrides Cilium's allowance of local-host traffic depends on
+		// its allow-localhost setting, which a scan cannot see.
+		return unknown("a " + dir.String() + " deny rule of " + policy + " matches, but a pod uses the host network (hostNetwork: true) and whether Cilium applies the deny to the node's traffic depends on its allow-localhost setting"), true
+	}
+	return deny("denied by a " + dir.String() + " deny rule of " + policy + " (" + reason + "); a Cilium deny rule overrides every allow"), true
+}
+
+// allowUnlessDenyUnresolved is allow, except when a Cilium deny rule might
+// still apply to the traffic, which no allow can override.
+func allowUnlessDenyUnresolved(denyUnresolved bool, reason, policy string) Decision {
+	if denyUnresolved {
+		return unknown("allowed by " + policy + " (" + reason + "), but a Cilium deny rule could not be fully resolved and would override it")
+	}
+	return allow(reason, policy)
+}
+
 // AllowsEgress mirrors AllowsIngress for the source's egress policies.
 func (idx *Index) AllowsEgress(src, dst Endpoint, port *PortSpec) Decision {
-	return idx.applyUncertainty(idx.allowsEgress(src, dst, port), src)
+	return idx.applyUncertainty(idx.allowsEgress(src, dst, port), src, Egress)
 }
 
 func (idx *Index) allowsEgress(src, dst Endpoint, port *PortSpec) Decision {
-	if idx == nil || !idx.IsIsolated(src, Egress) {
+	if idx == nil {
+		return allow("source is not egress-isolated by any NetworkPolicy (default allow)", "")
+	}
+	if d, hit := idx.calicoDecision(Egress, src, dst, port); hit {
+		return d
+	}
+	cilium := idx.ciliumPolicies(src, Egress)
+	if d, hit := idx.ciliumDenied(cilium, Egress, src, dst, port); hit {
+		return d
+	}
+	_, _, denyUnresolved := idx.ciliumVerdict(cilium, Egress, true, src, dst, port)
+	if !idx.IsIsolated(src, Egress) && !ciliumIsolates(cilium, Egress) {
+		if denyUnresolved {
+			return unknown("source is not egress-isolated, but a Cilium deny rule could not be fully resolved")
+		}
 		return allow("source is not egress-isolated by any NetworkPolicy (default allow)", "")
 	}
 
@@ -92,15 +150,20 @@ func (idx *Index) allowsEgress(src, dst Endpoint, port *PortSpec) Decision {
 		for _, rule := range cp.policy.Spec.Egress {
 			v, reason := idx.ruleVerdict(cp.policy.Namespace, rule.To, rule.Ports, src, dst, port)
 			if v == Allowed {
-				return allow(reason, cp.policy.Namespace+"/"+cp.policy.Name)
+				return allowUnlessDenyUnresolved(denyUnresolved, reason, cp.policy.Namespace+"/"+cp.policy.Name)
 			}
 			if v == Unknown {
 				sawUnknown = true
 			}
 		}
 	}
+	if policy, reason, unresolved := idx.ciliumVerdict(cilium, Egress, false, src, dst, port); policy != "" {
+		return allowUnlessDenyUnresolved(denyUnresolved, reason, policy)
+	} else if unresolved {
+		sawUnknown = true
+	}
 
-	if sawUnknown {
+	if sawUnknown || denyUnresolved {
 		return unknown("source is egress-isolated; no rule was confirmed to allow this traffic, but at least one rule could not be fully resolved" + hostNetworkNote(src, dst))
 	}
 	return denyUnlessHostNetwork(src, dst, "source is egress-isolated and no matching policy rule allows this traffic")
@@ -243,6 +306,18 @@ func (idx *Index) reachabilityPorts(src, dst Endpoint) []int32 {
 			for _, rule := range cp.policy.Spec.Ingress {
 				collect(rule.Ports)
 			}
+		}
+	}
+	for _, entries := range ciliumPorts(idx.ciliumPolicies(src, Egress), Egress) {
+		collect(entries)
+	}
+	for _, entries := range ciliumPorts(idx.ciliumPolicies(dst, Ingress), Ingress) {
+		collect(entries)
+	}
+	for _, p := range append(calicoPorts(idx.calico.relevance(src, Egress).active, Egress), calicoPorts(idx.calico.relevance(dst, Ingress).active, Ingress)...) {
+		add(p.lo)
+		if p.hi < 65535 {
+			add(p.hi + 1)
 		}
 	}
 	slices.Sort(ports)

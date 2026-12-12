@@ -305,7 +305,7 @@ func validateAndResolvePrinters(scanInfo *cautils.ScanInfo, traverseDirs bool) (
 			continue
 		}
 
-		if path := resolvedOutputPath(format, scanInfo.Output); path != "" {
+		if path := resolvedScanOutputPath(format, scanInfo); path != "" {
 			if existing, collision := resolvedPaths[path]; collision {
 				return nil, fmt.Errorf("output path collision: formats %q and %q both resolve to %q; specify distinct output paths or use format-specific file extensions", existing, format, path)
 			}
@@ -393,6 +393,23 @@ func resolvedOutputPath(format, outputFile string) string {
 	return path
 }
 
+// resolvedScanOutputPath uses the same view-specific resolver as the printer
+// that will receive the report, so safety validation examines the actual
+// destination before SetWriter opens it.
+func resolvedScanOutputPath(format string, scanInfo *cautils.ScanInfo) string {
+	if scanInfo != nil && scanInfo.View == string(cautils.AttackScenarioViewType) {
+		path, explicit := printer.ResolveAttackScenarioOutputFile(format, scanInfo.Output)
+		if !explicit || path == "" || path == os.DevNull {
+			return ""
+		}
+		return path
+	}
+	if scanInfo == nil {
+		return ""
+	}
+	return resolvedOutputPath(format, scanInfo.Output)
+}
+
 // fileExtForFormat returns the extension the format's printer appends to
 // --output. An unknown format falls back to the pretty extension because
 // NewPrinter falls back to the pretty printer for it.
@@ -415,12 +432,18 @@ func isGenuineManifest(filePath string) (bool, error) {
 	if strings.TrimSpace(filePath) == "" {
 		return false, nil
 	}
+	statInfo, err := os.Stat(filePath)
+	if err != nil || statInfo.IsDir() || !statInfo.Mode().IsRegular() {
+		return false, nil
+	}
+	if filepath.Base(filePath) == ".helmignore" {
+		return true, nil
+	}
 	format := cautils.OutputCollisionFileFormat(filePath)
 	if format == "" {
 		return false, nil
 	}
-	statInfo, err := os.Stat(filePath)
-	if err != nil || statInfo.IsDir() || !statInfo.Mode().IsRegular() || statInfo.Size() == 0 {
+	if statInfo.Size() == 0 {
 		return false, nil
 	}
 
@@ -1154,7 +1177,7 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 		if cacheStore := loadIncrementalCacheIfEnabled(ctxOpa, scanInfo, scanData); cacheStore != nil {
 			reportResults.SetIncrementalCache(cacheStore)
 			defer func() {
-				if flushErr := cacheStore.Flush(); flushErr != nil {
+				if flushErr := cacheStore.FlushContext(ctxOpa); flushErr != nil {
 					logger.L().Ctx(ctxOpa).Warning("failed to persist incremental scan cache", helpers.Error(flushErr))
 				}
 			}()
@@ -1197,6 +1220,17 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	}
 	// ========================= results handling =====================
 	resultsHandling.SetData(scanData)
+	// Scenario evaluation must observe real resource identities. Keep it after
+	// every collector/analyzer (and optional image scan) has finished, but
+	// before --hide or encryption mutates the shared posture session.
+	if err := resultsHandling.PrepareAttackScenarioReport(scanInfo); err != nil {
+		return resultsHandling, err
+	}
+	if scanInfo != nil && scanInfo.View == string(cautils.AttackScenarioViewType) {
+		if err := attackScenarioEvaluationContextError(ctx); err != nil {
+			return resultsHandling, err
+		}
+	}
 
 	if scanInfo.EncryptionEnabled {
 
@@ -1250,6 +1284,13 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	return resultsHandling, nil
 }
 
+func attackScenarioEvaluationContextError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("scan stopped during attack-scenario evaluation: %w", err)
+	}
+	return nil
+}
+
 func resolveClusterContext(scanInfo *cautils.ScanInfo) error {
 	if scanInfo.GetScanningContext() != cautils.ContextCluster {
 		return nil
@@ -1262,14 +1303,14 @@ func resolveClusterContext(scanInfo *cautils.ScanInfo) error {
 
 func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx context.Context, resultsHandling *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, k8sApi *k8sinterface.KubernetesApi) error {
 	var scanningContext cautils.ScanningContext
+	var platformOverride string
+	var registryMapping map[string]string
 	if scanInfo != nil {
 		scanningContext = scanInfo.GetScanningContext()
-	}
-	platformOverride := ""
-	if scanInfo != nil {
 		platformOverride = scanInfo.ImagePlatform
+		registryMapping = scanInfo.RegistryMapping
 	}
-	imagesToScan, imageToCreds, containerErrors := collectImageScanTargets(scanType, scanData, ctx, scanningContext, k8sApi, platformOverride)
+	imagesToScan, imageToCreds, containerErrors := collectImageScanTargetsWithMapping(scanType, scanData, ctx, scanningContext, k8sApi, platformOverride, registryMapping)
 	if imagesToScan.IsEmpty() {
 		return errors.Join(containerErrors...)
 	}
@@ -1291,7 +1332,7 @@ func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx
 	// Deferred into the joined error so image results are still collected first.
 	staleDBErr := imagescan.EnforceDBAge(svc, shouldUpdate, failOnStale, maxDBAge)
 	defaultCreds := registryCredentialsFromScanInfo(scanInfo)
-	jobs := buildWorkloadImageScanJobs(imagesToScan, imageToCreds, defaultCreds, scanInfo.RegistryMapping)
+	jobs := buildWorkloadImageScanJobs(imagesToScan, imageToCreds, defaultCreds, registryMapping)
 
 	concurrency := scanInfo.ImageScanConcurrency
 	if concurrency <= 0 {
@@ -1303,9 +1344,10 @@ func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx
 
 // buildWorkloadImageScanJobs turns the collected targets into scan jobs, ordered by
 // image and then platform. Credentials resolved from a workload's
-// imagePullSecrets win, in the order collectImageScanTargets put them in, which
-// is the order the scan tries them; the CLI registry credentials are used only
-// when none resolved for the image.
+// imagePullSecrets win per registry host, in the order collectImageScanTargets
+// put them in, which is the order the scan tries them; the CLI registry
+// credentials are evaluated independently for the original and mapped mirror
+// hosts and added when no workload credential resolved for that host.
 func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageToCreds map[string][]imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, registryMapping map[string]string) []ImageScanJob {
 	jobs := make([]ImageScanJob, 0, imagesToScan.Cardinality())
 	for target := range imagesToScan.Iter() {
@@ -1315,7 +1357,7 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 			credsList = append(credsList, resolvedCreds...)
 		}
 
-		if len(credsList) == 0 && (defaultCreds.Token != "" || defaultCreds.Username != "" || defaultCreds.Password != "") {
+		if shouldAppendDefaultCreds(credsList, defaultCreds, img, registryMapping) {
 			credsList = append(credsList, defaultCreds)
 		}
 
@@ -1334,6 +1376,43 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 		return jobs[i].Platform < jobs[j].Platform
 	})
 	return jobs
+}
+
+func shouldAppendDefaultCreds(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, registryMapping map[string]string) bool {
+	if defaultCreds.Token == "" && defaultCreds.Username == "" && defaultCreds.Password == "" {
+		return false
+	}
+	if len(credsList) == 0 {
+		return true
+	}
+	if cliCredsFillRegistryGap(credsList, defaultCreds, image) {
+		return true
+	}
+	if len(registryMapping) == 0 {
+		return false
+	}
+	mappedImage, matched, err := applyRegistryMapping(image, registryMapping)
+	if err != nil || !matched {
+		return false
+	}
+	return cliCredsFillRegistryGap(credsList, defaultCreds, mappedImage)
+}
+
+func cliCredsFillRegistryGap(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string) bool {
+	host, ok := imageRegistryHost(image)
+	if !ok {
+		return false
+	}
+	return credentialsMatchRegistry(defaultCreds, host) && !hasCredentialsForRegistry(credsList, host)
+}
+
+func hasCredentialsForRegistry(credsList []imagescan.RegistryCredentials, host string) bool {
+	for _, creds := range credsList {
+		if credentialsMatchRegistry(creds, host) {
+			return true
+		}
+	}
+	return false
 }
 
 func scanImageJobsWithDiscoveryErrors(ctx context.Context, svc imageScanService, concurrency int, jobs []ImageScanJob, resultsHandling *resultshandling.ResultsHandler, discoveryErrors []error) error {
@@ -1375,8 +1454,20 @@ func scanImageJobs(ctx context.Context, svc imageScanService, concurrency int, j
 }
 
 func collectImageScanTargets(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx context.Context, scanningContext cautils.ScanningContext, k8sApi *k8sinterface.KubernetesApi, platformOverride string) (mapset.Set[ImageScanTarget], map[string][]imagescan.RegistryCredentials, []error) {
+	return collectImageScanTargetsWithMapping(scanType, scanData, ctx, scanningContext, k8sApi, platformOverride, nil)
+}
+
+func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx context.Context, scanningContext cautils.ScanningContext, k8sApi *k8sinterface.KubernetesApi, platformOverride string, registryMapping map[string]string) (mapset.Set[ImageScanTarget], map[string][]imagescan.RegistryCredentials, []error) {
 	imagesToScan := mapset.NewSet[ImageScanTarget]()
 	resolvedCreds := make(map[string][]registryCredential)
+	normalizedPlatformOverride := strings.TrimSpace(platformOverride)
+	if normalizedPlatformOverride != "" {
+		var err error
+		normalizedPlatformOverride, err = imagescan.NormalizePlatform(normalizedPlatformOverride)
+		if err != nil {
+			return imagesToScan, map[string][]imagescan.RegistryCredentials{}, []error{fmt.Errorf("invalid image platform override: %w", err)}
+		}
+	}
 	var containerErrors []error
 	var nodePlatforms map[string]string
 	if scanData != nil {
@@ -1396,10 +1487,25 @@ func collectImageScanTargets(scanType cautils.ScanTypes, scanData *cautils.OPASe
 			logger.L().Error("failed to collect image scan targets", helpers.Error(containerErr))
 			containerErrors = append(containerErrors, containerErr)
 		}
-		platforms := []string{platformOverride}
+		recordPlatforms := func(platforms []string) {
+			if scanData == nil {
+				return
+			}
+			if scanData.ImageScanPlatforms == nil {
+				scanData.ImageScanPlatforms = make(map[string][]string)
+			}
+			scanData.ImageScanPlatforms[wl.GetID()] = append([]string(nil), platforms...)
+		}
+
+		selection := selectWorkloadPlatforms(wl, nodePlatforms)
+		// Keep workload evidence separate from the scanner's default-platform
+		// fallback. An empty inferred selection is meaningful: it must not turn
+		// the unscoped scan job below into evidence for this workload.
+		recordPlatforms(selection.platforms)
+
+		platforms := []string{normalizedPlatformOverride}
 		skipUnavailable := false
-		if platformOverride == "" {
-			selection := selectWorkloadPlatforms(wl, nodePlatforms)
+		if normalizedPlatformOverride == "" {
 			platforms = selection.platforms
 			skipUnavailable = selection.skipUnavailable
 			if len(platforms) == 0 {
@@ -1422,6 +1528,11 @@ func collectImageScanTargets(scanType cautils.ScanTypes, scanData *cautils.OPASe
 				})
 			}
 			resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, wl, image)...)
+			if len(registryMapping) > 0 {
+				if mappedImage, matched, err := applyRegistryMapping(image, registryMapping); err == nil && matched {
+					resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, wl, mappedImage)...)
+				}
+			}
 		}
 	}
 
@@ -1618,7 +1729,7 @@ func loadIncrementalCacheIfEnabled(ctx context.Context, scanInfo *cautils.ScanIn
 		logger.L().Ctx(ctx).Warning("failed to derive incremental scan cache version, proceeding without cache", helpers.Error(versionErr))
 		return nil
 	}
-	cacheStore, cacheErr := scancache.Load(getter.DefaultLocalStore, cacheVersion)
+	cacheStore, cacheErr := scancache.LoadContext(ctx, getter.DefaultLocalStore, cacheVersion)
 	if cacheErr != nil {
 		logger.L().Ctx(ctx).Warning("failed to load incremental scan cache, proceeding without it", helpers.Error(cacheErr))
 		return nil
@@ -1654,7 +1765,7 @@ func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandle
 	if cacheStore := loadIncrementalCacheIfEnabled(ctx, scanInfo, scanData); cacheStore != nil {
 		reportResults.SetIncrementalCache(cacheStore)
 		defer func() {
-			if flushErr := cacheStore.Flush(); flushErr != nil {
+			if flushErr := cacheStore.FlushContext(ctx); flushErr != nil {
 				logger.L().Ctx(ctx).Warning("failed to persist incremental scan cache", helpers.Error(flushErr))
 			}
 		}()

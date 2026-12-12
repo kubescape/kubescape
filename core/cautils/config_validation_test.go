@@ -155,6 +155,7 @@ func TestValidateConfig_InvalidCloudAPIURL(t *testing.T) {
 	}{
 		{name: "not a url", value: "not a url", wantText: "must be a valid URL", wantField: "cloudAPIURL"},
 		{name: "missing host", value: "https://", wantText: "URL host must not be empty", wantField: "cloudAPIURL"},
+		{name: "port without host", value: "https://:8443", wantText: "URL host must not be empty", wantField: "cloudAPIURL"},
 		{name: "unsupported scheme", value: "ftp://api.example.com", wantText: "URL scheme must be http or https", wantField: "cloudAPIURL"},
 	}
 
@@ -181,6 +182,7 @@ func TestValidateConfig_InvalidCloudReportURL(t *testing.T) {
 	}{
 		{name: "not a url", value: "not a url", wantText: "must be a valid URL"},
 		{name: "missing host", value: "http://", wantText: "URL host must not be empty"},
+		{name: "port without host", value: "https://:8443", wantText: "URL host must not be empty"},
 		{name: "unsupported scheme", value: "ssh://report.example.com", wantText: "URL scheme must be http or https"},
 	}
 

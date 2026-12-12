@@ -191,6 +191,32 @@ func TestBuildNodePlatformIndex(t *testing.T) {
 	}, buildNodePlatformIndex(resources))
 }
 
+func TestBuildNodePlatformIndexIgnoresNonCoreNode(t *testing.T) {
+	coreNode := platformTestNode("worker", map[string]string{
+		stableOSLabel: "linux", stableArchLabel: "arm64",
+	}, "", "")
+	nonCoreNode := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "example.io/v1",
+		"kind":       "Node",
+		"metadata": map[string]any{
+			"name": "worker",
+			"labels": map[string]any{
+				stableOSLabel: "linux", stableArchLabel: "amd64",
+			},
+		},
+	})
+
+	assert.Empty(t, buildNodePlatformIndex(map[string]workloadinterface.IMetadata{
+		nonCoreNode.GetID(): nonCoreNode,
+	}))
+	assert.Equal(t, map[string]string{"worker": "linux/arm64"}, buildNodePlatformIndex(
+		map[string]workloadinterface.IMetadata{
+			coreNode.GetID():    coreNode,
+			nonCoreNode.GetID(): nonCoreNode,
+		},
+	))
+}
+
 func TestUniqueNodePlatforms(t *testing.T) {
 	assert.Equal(t,
 		[]string{"linux/amd64", "linux/arm64", "windows/amd64"},
@@ -463,13 +489,184 @@ func TestCollectImageScanTargetsUsesPlatformOverride(t *testing.T) {
 		context.Background(),
 		cautils.ContextFile,
 		nil,
-		"windows/amd64",
+		" windows/amd64 ",
 	)
 
 	require.Empty(t, errs)
 	assert.Equal(t, targetSet(ImageScanTarget{
 		Image: "example/app:latest", Platform: "windows/amd64",
 	}), collectedTargetSet(targets))
+	assert.Equal(t, []string{"linux/arm64"}, scanData.ImageScanPlatforms[pod.GetID()],
+		"the override controls the scan job but must not replace workload evidence")
+}
+
+func TestCollectImageScanTargetsMatchingOverrideKeepsWorkloadPlatform(t *testing.T) {
+	pod := platformTestPod("app", "example/app:latest", map[string]any{
+		"nodeSelector": map[string]any{stableOSLabel: "linux", stableArchLabel: "arm64"},
+	})
+	scanData := cautils.NewOPASessionObjMock()
+	scanData.AllResources[pod.GetID()] = pod
+
+	targets, _, errs := collectImageScanTargets(
+		cautils.ScanTypeFramework, scanData, context.Background(), cautils.ContextFile, nil, "linux/arm64",
+	)
+
+	require.Empty(t, errs)
+	assert.Equal(t, targetSet(ImageScanTarget{Image: "example/app:latest", Platform: "linux/arm64"}), collectedTargetSet(targets))
+	assert.Equal(t, []string{"linux/arm64"}, scanData.ImageScanPlatforms[pod.GetID()])
+}
+
+func TestCollectImageScanTargetsBlankOverrideUsesInference(t *testing.T) {
+	node := platformTestNode("arm-worker", map[string]string{
+		stableOSLabel: "linux", stableArchLabel: "arm64",
+	}, "", "")
+	pod := platformTestPod("app", "example/app:latest", map[string]any{"nodeName": "arm-worker"})
+	scanData := cautils.NewOPASessionObjMock()
+	scanData.AllResources[node.GetID()] = node
+	scanData.AllResources[pod.GetID()] = pod
+
+	targets, _, errs := collectImageScanTargets(
+		cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, nil, "   ",
+	)
+
+	require.Empty(t, errs)
+	assert.Equal(t, targetSet(ImageScanTarget{
+		Image: "example/app:latest", Platform: "linux/arm64",
+	}), collectedTargetSet(targets))
+	assert.Equal(t, []string{"linux/arm64"}, scanData.ImageScanPlatforms[pod.GetID()])
+}
+
+func TestCollectImageScanTargetsDoesNotRecordDefaultPlatformAsWorkloadEvidence(t *testing.T) {
+	pod := platformTestPod("app", "example/app:latest", nil)
+	scanData := cautils.NewOPASessionObjMock()
+	scanData.AllResources[pod.GetID()] = pod
+
+	targets, _, errs := collectImageScanTargets(
+		cautils.ScanTypeFramework, scanData, context.Background(), cautils.ContextFile, nil, "",
+	)
+
+	require.Empty(t, errs)
+	assert.Equal(t, targetSet(ImageScanTarget{
+		Image: "example/app:latest", Platform: "",
+	}), collectedTargetSet(targets), "the scanner may still use its default-platform target")
+	platforms, recorded := scanData.ImageScanPlatforms[pod.GetID()]
+	assert.True(t, recorded, "the collector must distinguish unknown workload platform evidence from an unvisited workload")
+	assert.Empty(t, platforms, "the scanner's empty-platform fallback is not workload evidence")
+}
+
+func TestCollectImageScanTargetsRejectsInvalidOverrideOnce(t *testing.T) {
+	first := platformTestPod("first", "example/first:latest", nil)
+	second := platformTestPod("second", "example/second:latest", nil)
+	scanData := cautils.NewOPASessionObjMock()
+	scanData.AllResources[first.GetID()] = first
+	scanData.AllResources[second.GetID()] = second
+
+	targets, _, errs := collectImageScanTargets(
+		cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, nil, "linux/amd64/variant/extra",
+	)
+
+	require.Len(t, errs, 1)
+	assert.Contains(t, errs[0].Error(), "invalid image platform override")
+	assert.Zero(t, targets.Cardinality())
+	assert.Empty(t, scanData.ImageScanPlatforms)
+}
+
+func TestCollectImageScanTargetsRecordsRejectedPlatformSelection(t *testing.T) {
+	linux := platformTestNode("linux-worker", map[string]string{
+		stableOSLabel: "linux", stableArchLabel: "amd64",
+	}, "", "")
+	pod := platformTestPod("app", "example/app:latest", map[string]any{
+		"nodeSelector": map[string]any{stableArchLabel: "arm64"},
+	})
+	scanData := cautils.NewOPASessionObjMock()
+	scanData.AllResources[linux.GetID()] = linux
+	scanData.AllResources[pod.GetID()] = pod
+
+	targets, _, errs := collectImageScanTargets(
+		cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, nil, "",
+	)
+
+	require.Len(t, errs, 1)
+	assert.Zero(t, targets.Cardinality())
+	platforms, recorded := scanData.ImageScanPlatforms[pod.GetID()]
+	assert.True(t, recorded, "a rejected selection must be distinguishable from an uncollected workload")
+	assert.Empty(t, platforms)
+}
+
+func TestCollectImageScanTargetsRejectsUnresolvedExplicitNode(t *testing.T) {
+	linux := platformTestNode("linux-worker", map[string]string{
+		stableOSLabel: "linux", stableArchLabel: "amd64",
+	}, "", "")
+	pod := platformTestPod("app", "example/app:latest", map[string]any{"nodeName": "not-collected"})
+	scanData := cautils.NewOPASessionObjMock()
+	scanData.AllResources[linux.GetID()] = linux
+	scanData.AllResources[pod.GetID()] = pod
+
+	targets, _, errs := collectImageScanTargets(
+		cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, nil, "",
+	)
+
+	require.Len(t, errs, 1)
+	assert.Zero(t, targets.Cardinality())
+	platforms, recorded := scanData.ImageScanPlatforms[pod.GetID()]
+	assert.True(t, recorded)
+	assert.Empty(t, platforms)
+}
+
+func TestCollectImageScanTargetsKeepsDefaultPlatformWithoutObservedNodePlatforms(t *testing.T) {
+	// A Pod exported with kubectl get pod -o yaml has spec.nodeName, and a
+	// file scan has no Nodes: rule 1 of docs/multi-architecture-image-scanning.md
+	// applies only when that Node was collected, and rule 6 keeps the image
+	// provider's default platform when no Node platform is available.
+	unlabelled := platformTestNode("worker-1", nil, "", "")
+	for name, tc := range map[string]struct {
+		scanContext cautils.ScanningContext
+		nodes       []*workloadinterface.Workload
+	}{
+		"file scan, no Nodes":                  {cautils.ContextFile, nil},
+		"cluster scan, no Nodes":               {cautils.ContextCluster, nil},
+		"the Node is collected without labels": {cautils.ContextCluster, []*workloadinterface.Workload{unlabelled}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := platformTestPod("app", "example/app:latest", map[string]any{"nodeName": "worker-1"})
+			scanData := cautils.NewOPASessionObjMock()
+			scanData.AllResources[pod.GetID()] = pod
+			for _, node := range tc.nodes {
+				scanData.AllResources[node.GetID()] = node
+			}
+
+			targets, _, errs := collectImageScanTargets(
+				cautils.ScanTypeFramework, scanData, context.Background(), tc.scanContext, nil, "",
+			)
+
+			require.Empty(t, errs)
+			assert.Equal(t, targetSet(ImageScanTarget{Image: "example/app:latest"}), collectedTargetSet(targets))
+		})
+	}
+}
+
+func TestCollectImageScanTargetsRejectsDeclaredOSWithoutObservedNodePlatforms(t *testing.T) {
+	// The default platform may not be the OS the Pod declares, so a scheduled
+	// Pod with spec.os.name and no architecture constraint stays an error when
+	// no Node platform is known, as before.
+	for _, osName := range []string{"windows", "linux"} {
+		t.Run(osName, func(t *testing.T) {
+			pod := platformTestPod("app", "example/app:latest", map[string]any{
+				"nodeName": "worker-1",
+				"os":       map[string]any{"name": osName},
+			})
+			scanData := cautils.NewOPASessionObjMock()
+			scanData.AllResources[pod.GetID()] = pod
+
+			targets, _, errs := collectImageScanTargets(
+				cautils.ScanTypeFramework, scanData, context.Background(), cautils.ContextFile, nil, "",
+			)
+
+			require.Len(t, errs, 1)
+			assert.Contains(t, errs[0].Error(), "no observed image platform satisfies the scheduling constraints")
+			assert.Zero(t, targets.Cardinality())
+		})
+	}
 }
 
 func TestCollectImageScanTargetsUsesScheduledNodePlatform(t *testing.T) {
@@ -496,6 +693,7 @@ func TestCollectImageScanTargetsUsesScheduledNodePlatform(t *testing.T) {
 	assert.Equal(t, targetSet(ImageScanTarget{
 		Image: "example/app:latest", Platform: "linux/arm64",
 	}), collectedTargetSet(targets))
+	assert.Equal(t, []string{"linux/arm64"}, scanData.ImageScanPlatforms[pod.GetID()])
 }
 
 func TestCollectImageScanTargetsCoversHeterogeneousCluster(t *testing.T) {

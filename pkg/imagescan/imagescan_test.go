@@ -1,11 +1,20 @@
 package imagescan
 
 import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +29,15 @@ import (
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/anchore/grype/grype/vulnerability/mock"
 	"github.com/anchore/stereoscope/pkg/image"
+	"github.com/anchore/syft/syft/artifact"
 	syftpkg "github.com/anchore/syft/syft/pkg"
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/stretchr/testify/assert"
@@ -1391,4 +1408,264 @@ func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 		assert.NotContains(t, logs, "dbCredValue99")
 		assert.NotContains(t, logs, "alice")
 	})
+}
+
+type staticTestKeychain struct{}
+
+func (staticTestKeychain) Resolve(authn.Resource) (authn.Authenticator, error) {
+	return authn.FromConfig(authn.AuthConfig{Username: "u", Password: "p"}), nil
+}
+
+type staticIdentityTokenKeychain struct{}
+
+func (staticIdentityTokenKeychain) Resolve(authn.Resource) (authn.Authenticator, error) {
+	return authn.FromConfig(authn.AuthConfig{IdentityToken: "secret-identity-token"}), nil
+}
+
+func TestHTTPOnlyCredentialGuard(t *testing.T) {
+	// 1. Plain-HTTP authenticated requests must be refused at the scanner transport without mutating http.DefaultTransport.
+	var plainSawAuth bool
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			plainSawAuth = true
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer plainSrv.Close()
+
+	guarded := &httpsOnlyAuthTransport{base: http.DefaultTransport.(*http.Transport).Clone()}
+	client := &http.Client{Transport: guarded}
+	req, err := http.NewRequest(http.MethodGet, plainSrv.URL+"/v2/", nil)
+	require.NoError(t, err)
+	req.SetBasicAuth("alice", "secret")
+	resp, err := client.Do(req)
+	require.Error(t, err)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	assert.Contains(t, err.Error(), "plain http")
+	assert.False(t, plainSawAuth, "plain-HTTP server must never receive Authorization header")
+
+	// 2. End-to-end HTTP bearer challenge with Docker keychain IdentityToken (refresh_token in POST body)
+	// must be refused before refresh_token is transmitted over plaintext HTTP.
+	var sawRefreshToken atomic.Bool
+	var bearerSrv *httptest.Server
+	bearerSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/":
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="registry",scope="repository:ns/img:pull"`, bearerSrv.URL))
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/token":
+			_ = r.ParseForm()
+			if r.Form.Get("refresh_token") != "" {
+				sawRefreshToken.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"token":"should-not-reach"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer bearerSrv.Close()
+
+	bearerHost := strings.TrimPrefix(bearerSrv.URL, "http://")
+	_, _, _, err = provideFromRegistryWithGuard(context.Background(), bearerHost+"/ns/img:v1", RegistryCredentials{}, ScanOptions{}, staticIdentityTokenKeychain{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "plain http")
+	assert.False(t, sawRefreshToken.Load(), "plaintext HTTP bearer realm must never receive keychain IdentityToken refresh_token")
+
+	// 3. Trusted HTTPS on a private IP (127.0.0.1) must preserve both explicit and keychain credentials,
+	// and concurrent requests using both guarded transport and http.DefaultClient must be race-free.
+	var mu sync.Mutex
+	var authHeaders []string
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tlsSrv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(tlsSrv.Certificate())
+	tlsBase := http.DefaultTransport.(*http.Transport).Clone()
+	tlsBase.TLSClientConfig.RootCAs = pool
+	tlsClient := &http.Client{Transport: &httpsOnlyAuthTransport{base: tlsBase}}
+
+	tlsHost := strings.TrimPrefix(tlsSrv.URL, "https://")
+	explicitCreds := sanitizeCredentialsForTransport(tlsHost+"/ns/img:v1", RegistryCredentials{
+		Authority: tlsHost,
+		Username:  "alice",
+		Password:  "secret",
+	})
+	require.True(t, explicitCreds.hasAuthenticator(), "explicit creds for private-IP HTTPS registry must be preserved")
+
+	regOpts := getRegistryOptions(explicitCreds, staticTestKeychain{})
+	explicitAuth := regOpts.Authenticator(tlsHost)
+	explicitCfg, err := explicitAuth.Authorization()
+	require.NoError(t, err)
+	reqExplicit, err := http.NewRequest(http.MethodGet, tlsSrv.URL+"/v2/", nil)
+	require.NoError(t, err)
+	reqExplicit.SetBasicAuth(explicitCfg.Username, explicitCfg.Password)
+	r1, err := tlsClient.Do(reqExplicit)
+	require.NoError(t, err)
+	_ = r1.Body.Close()
+
+	kcOpts := getRegistryOptions(RegistryCredentials{}, staticTestKeychain{})
+	kcAuth, err := kcOpts.Keychain.Resolve(stubResource{registry: tlsHost})
+	require.NoError(t, err)
+	kcCfg, err := kcAuth.Authorization()
+	require.NoError(t, err)
+	reqKC, err := http.NewRequest(http.MethodGet, tlsSrv.URL+"/v2/", nil)
+	require.NoError(t, err)
+	reqKC.SetBasicAuth(kcCfg.Username, kcCfg.Password)
+	r2, err := tlsClient.Do(reqKC)
+	require.NoError(t, err)
+	_ = r2.Body.Close()
+
+	// Concurrent requests against http.DefaultClient + guarded transport.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r, gErr := http.DefaultClient.Get(plainSrv.URL + "/v2/")
+			if gErr == nil {
+				_ = r.Body.Close()
+			}
+			tReq, _ := http.NewRequest(http.MethodGet, tlsSrv.URL+"/v2/", nil)
+			tReq.SetBasicAuth("alice", "secret")
+			tr, tErr := tlsClient.Do(tReq)
+			if tErr == nil {
+				_ = tr.Body.Close()
+			}
+		}()
+	}
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.GreaterOrEqual(t, len(authHeaders), 2)
+	assert.NotEmpty(t, authHeaders[0])
+	assert.NotEmpty(t, authHeaders[1])
+
+	// 4. Docker Hub aliases match, while unrelated authorities are filtered.
+	hubCreds := RegistryCredentials{
+		Authority: "docker.io",
+		Username:  "alice",
+		Password:  "secret",
+	}
+	assert.Equal(t, hubCreds, sanitizeCredentialsForTransport("python:3.11-slim", hubCreds))
+	assert.Equal(t, RegistryCredentials{}, sanitizeCredentialsForTransport("python:3.11-slim", RegistryCredentials{
+		Authority: "10.0.0.5:5000",
+		Username:  "alice",
+		Password:  "secret",
+	}))
+}
+
+func TestRemovePackagesByOverlap(t *testing.T) {
+	osPkg := syftpkg.Package{
+		Name:    "python3.9",
+		Version: "3.9.2-1",
+		Type:    syftpkg.DebPkg,
+	}
+	osPkg.SetID()
+
+	matchingBin := syftpkg.Package{
+		Name:    "python",
+		Version: "3.9.2",
+		Type:    syftpkg.BinaryPkg,
+	}
+	matchingBin.SetID()
+
+	mismatchedBin := syftpkg.Package{
+		Name:    "python-custom",
+		Version: "3.11.0",
+		Type:    syftpkg.BinaryPkg,
+	}
+	mismatchedBin.SetID()
+
+	independentBin := syftpkg.Package{
+		Name:    "jq",
+		Version: "1.6",
+		Type:    syftpkg.BinaryPkg,
+	}
+	independentBin.SetID()
+
+	catalog := syftpkg.NewCollection(osPkg, matchingBin, mismatchedBin, independentBin)
+	relationships := []artifact.Relationship{
+		{From: osPkg, To: matchingBin, Type: artifact.OwnershipByFileOverlapRelationship},
+		{From: osPkg, To: mismatchedBin, Type: artifact.OwnershipByFileOverlapRelationship},
+	}
+	dst := &distro.Distro{Type: distro.Debian}
+
+	filtered := removePackagesByOverlap(catalog, relationships, dst)
+	assert.NotNil(t, filtered.Package(osPkg.ID()))
+	assert.Nil(t, filtered.Package(matchingBin.ID()), "overlapping binary with matching version prefix must be dropped")
+	assert.NotNil(t, filtered.Package(mismatchedBin.ID()), "overlapping binary with non-matching version must be retained")
+	assert.NotNil(t, filtered.Package(independentBin.ID()), "non-overlapping binary must be retained")
+}
+
+func TestProvideFromRegistryWithGuard_LayeredImageAndPlatformMismatch(t *testing.T) {
+	srv := httptest.NewTLSServer(registry.New())
+	defer srv.Close()
+
+	prevBase := registryBaseTransport
+	registryBaseTransport = func() *http.Transport {
+		return srv.Client().Transport.(*http.Transport).Clone()
+	}
+	t.Cleanup(func() { registryBaseTransport = prevBase })
+
+	// Build a single-platform linux/amd64 image with an Alpine APK DB layer.
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	apkInstalled := "P:musl\nV:1.2.4-r2\nA:x86_64\n\n"
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name: "lib/apk/db/installed",
+		Mode: 0o644,
+		Size: int64(len(apkInstalled)),
+	}))
+	_, err := tw.Write([]byte(apkInstalled))
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+
+	layerBytes := tarBuf.Bytes()
+	layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(layerBytes)), nil
+	})
+	require.NoError(t, err)
+
+	img, err := mutate.AppendLayers(empty.Image, layer)
+	require.NoError(t, err)
+	cf, err := img.ConfigFile()
+	require.NoError(t, err)
+	cf.OS = "linux"
+	cf.Architecture = "amd64"
+	img, err = mutate.ConfigFile(img, cf)
+	require.NoError(t, err)
+
+	host := strings.TrimPrefix(srv.URL, "https://")
+	imageRef := host + "/ns/layered:v1"
+	parsedRef, err := name.ParseReference(imageRef)
+	require.NoError(t, err)
+	require.NoError(t, remote.Write(parsedRef, img, remote.WithTransport(srv.Client().Transport)))
+
+	// 1. Scanning the layered image with matching platform succeeds and catalogs musl from the layer.
+	pkgs, _, sbomDoc, err := provideFromRegistryWithGuard(context.Background(), imageRef, RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, sbomDoc)
+	require.NotEmpty(t, pkgs)
+	foundMusl := false
+	for _, p := range pkgs {
+		if p.Name == "musl" && p.Version == "1.2.4-r2" {
+			foundMusl = true
+			break
+		}
+	}
+	assert.True(t, foundMusl, "expected musl package to be cataloged from layered image")
+
+	// 2. Requesting linux/arm64 against a single linux/amd64 manifest must return ErrPlatformMismatch.
+	_, _, _, err = provideFromRegistryWithGuard(context.Background(), imageRef, RegistryCredentials{}, ScanOptions{Platform: "linux/arm64"}, nil)
+	var mismatchErr *image.ErrPlatformMismatch
+	require.ErrorAs(t, err, &mismatchErr)
 }

@@ -147,3 +147,26 @@ func TestAllowsNamespace(t *testing.T) {
 		assert.True(t, emptyInclude.AllowsNamespace(podGVR, "dev", nil))
 	})
 }
+
+func TestFieldSelectorsDistinguishCoreAndCustomNamespaces(t *testing.T) {
+	core := &schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
+	custom := &schema.GroupVersionResource{Group: "tenant.example.com", Version: "v1", Resource: "namespaces"}
+	clusterScoped, namespaced := false, true
+	include := NewIncludeSelector("team-a")
+	exclude := NewExcludeSelector("team-a")
+
+	assert.True(t, include.GetClusterScope(core))
+	assert.True(t, exclude.GetClusterScope(core))
+	assert.Empty(t, include.GetNamespaceScopedQueries(core, &clusterScoped))
+	assert.Equal(t, []string{"metadata.name==team-a"}, include.GetNamespacesSelectors(core, &clusterScoped))
+	assert.Equal(t, []string{"metadata.name!=team-a"}, exclude.GetNamespacesSelectors(core, &clusterScoped))
+	assert.False(t, include.AllowsNamespace(core, "team-b", &clusterScoped))
+	assert.False(t, exclude.AllowsNamespace(core, "team-a", &clusterScoped))
+
+	assert.False(t, include.GetClusterScope(custom))
+	assert.False(t, exclude.GetClusterScope(custom))
+	assert.Equal(t, []string{"team-a"}, include.GetNamespaceScopedQueries(custom, &namespaced))
+	assert.Equal(t, []string{"metadata.namespace==team-a"}, include.GetNamespacesSelectors(custom, &namespaced))
+	assert.Equal(t, []string{"metadata.namespace!=team-a"}, exclude.GetNamespacesSelectors(custom, &namespaced))
+	assert.Equal(t, []string{""}, include.GetNamespacesSelectors(custom, &clusterScoped))
+}

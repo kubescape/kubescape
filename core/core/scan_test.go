@@ -31,6 +31,23 @@ import (
 	"k8s.io/apimachinery/pkg/version"
 )
 
+func TestAttackScenarioEvaluationContextError(t *testing.T) {
+	assert.NoError(t, attackScenarioEvaluationContextError(context.Background()))
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := attackScenarioEvaluationContextError(cancelled)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Contains(t, err.Error(), "attack-scenario evaluation")
+
+	deadline, deadlineCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer deadlineCancel()
+	err = attackScenarioEvaluationContextError(deadline)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
 // buildBrokenRuleScanInfo writes a local, offline-loadable scan target (one
 // manifest, one framework with a deliberately invalid rego rule, and empty
 // controls-inputs/exceptions/attack-tracks so nothing needs a network call)
@@ -607,6 +624,20 @@ func TestResolvedOutputPath(t *testing.T) {
 			assert.Equal(t, test.want, resolvedOutputPath(test.format, test.outputFile))
 		})
 	}
+}
+
+func TestResolvedScanOutputPathUsesAttackScenarioPrinterDestination(t *testing.T) {
+	outputDir := "reports" + string(filepath.Separator)
+	scanInfo := &cautils.ScanInfo{
+		View:   string(cautils.AttackScenarioViewType),
+		Format: printer.JsonFormat,
+		Output: outputDir,
+	}
+
+	want, explicit := printer.ResolveAttackScenarioOutputFile(printer.JsonFormat, outputDir)
+	require.True(t, explicit)
+	assert.Equal(t, filepath.Join("reports", printer.AttackScenarioOutputBaseName+printer.JsonOutputExt), want)
+	assert.Equal(t, want, resolvedScanOutputPath(printer.JsonFormat, scanInfo))
 }
 
 // markdown writes report.md and pretty-printer writes report.txt, so sharing
@@ -2906,5 +2937,107 @@ func TestCheckDirectoryCollision_SymlinkedRootRespectsExclusions(t *testing.T) {
 		scanInfo := &cautils.ScanInfo{}
 		err := checkDirectoryCollision(linkDir, scanInfo, destInfo, manifest, nil, false)
 		assert.NoError(t, err)
+	})
+}
+func TestIsGenuineManifest_Helmignore(t *testing.T) {
+	dir := t.TempDir()
+	helmignore := filepath.Join(dir, ".helmignore")
+	require.NoError(t, os.WriteFile(helmignore, []byte("charts/\n"), 0o600))
+
+	isManifest, err := isGenuineManifest(helmignore)
+	require.NoError(t, err)
+	assert.True(t, isManifest)
+}
+func TestGetOutputPrinters_OutputSafetyRejectsHelmignoreOverwrite(t *testing.T) {
+	helmignoreContent := []byte("charts/\n*.tmp\n")
+	manifestContent := []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\ndata:\n  key: value\n")
+
+	t.Run("hardlink alias in scanned directory", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "src")
+		require.NoError(t, os.MkdirAll(src, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(src, ".helmignore"), helmignoreContent, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(src, "cm.yaml"), manifestContent, 0o600))
+
+		output := filepath.Join(dir, "out.json")
+		require.NoError(t, os.Link(filepath.Join(src, ".helmignore"), output))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.JsonFormat,
+			Output:        output,
+			InputPatterns: []string{src},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite")
+		assert.Nil(t, printers)
+
+		got, err := os.ReadFile(filepath.Join(src, ".helmignore"))
+		require.NoError(t, err)
+		assert.Equal(t, helmignoreContent, got)
+	})
+
+	t.Run("nested globstar with symlinked output", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink test skipped on Windows")
+		}
+		dir := t.TempDir()
+		chartDir := filepath.Join(dir, "group", "app", "chart")
+		require.NoError(t, os.MkdirAll(chartDir, 0o755))
+		helmignorePath := filepath.Join(chartDir, ".helmignore")
+		require.NoError(t, os.WriteFile(helmignorePath, helmignoreContent, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "cm.yaml"), manifestContent, 0o600))
+
+		output := filepath.Join(dir, "out.json")
+		require.NoError(t, os.Symlink(helmignorePath, output))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.JsonFormat,
+			Output:        output,
+			InputPatterns: []string{filepath.Join(dir, "**", ".helmignore")},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite")
+		assert.Nil(t, printers)
+
+		got, err := os.ReadFile(helmignorePath)
+		require.NoError(t, err)
+		assert.Equal(t, helmignoreContent, got)
+	})
+
+	t.Run("fixed-depth nested glob through symlinked directory with hardlink output", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink directory test skipped on Windows")
+		}
+		dir := t.TempDir()
+		realDir := filepath.Join(dir, "real")
+		appsDir := filepath.Join(dir, "apps")
+		require.NoError(t, os.MkdirAll(realDir, 0o755))
+		require.NoError(t, os.MkdirAll(appsDir, 0o755))
+		helmignorePath := filepath.Join(realDir, ".helmignore")
+		require.NoError(t, os.WriteFile(helmignorePath, helmignoreContent, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(realDir, "cm.yaml"), manifestContent, 0o600))
+		require.NoError(t, os.Symlink(realDir, filepath.Join(appsDir, "chart-link")))
+
+		output := filepath.Join(dir, "out.json")
+		require.NoError(t, os.Link(helmignorePath, output))
+
+		scanInfo := &cautils.ScanInfo{
+			ScanType:      cautils.ScanTypeControl,
+			Format:        printer.JsonFormat,
+			Output:        output,
+			InputPatterns: []string{filepath.Join(appsDir, "*", ".helmignore")},
+		}
+
+		printers, err := GetOutputPrinters(scanInfo, context.Background(), "test-cluster")
+		require.ErrorContains(t, err, "would overwrite")
+		assert.Nil(t, printers)
+
+		got, err := os.ReadFile(helmignorePath)
+		require.NoError(t, err)
+		assert.Equal(t, helmignoreContent, got)
 	})
 }

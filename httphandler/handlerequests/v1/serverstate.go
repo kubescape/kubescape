@@ -18,6 +18,31 @@ var (
 type scanEntry struct {
 	cancel    context.CancelFunc
 	cancelled bool
+	// metricsScan marks a scan admitted for /v1/metrics. No caller can poll
+	// its ID, so finish keeps no outcome for it.
+	metricsScan bool
+}
+
+// Terminal outcomes of a scan, as /v1/status reports them once the scan is no
+// longer busy. The operator completes a CRD-triggered scan only on
+// scanOutcomeSucceeded for its own scan ID.
+const (
+	scanOutcomeSucceeded = "succeeded"
+	scanOutcomeFailed    = "failed"
+	scanOutcomeCancelled = "cancelled"
+	// scanOutcomeUnknown is reported for an ID the server has no outcome for:
+	// it never ran here, or its outcome was evicted or lost in a restart.
+	scanOutcomeUnknown = "unknown"
+)
+
+// maxScanOutcomes bounds how many finished scans keep their outcome. Callers
+// poll a scan shortly after it finishes, so only recent outcomes are needed.
+const maxScanOutcomes = 100
+
+type scanOutcome struct {
+	outcome string
+	// err is the redacted error message of a failed or cancelled scan.
+	err string
 }
 
 type serverState struct {
@@ -26,7 +51,11 @@ type serverState struct {
 	latestID          string
 	latestUserScanID  string
 	runningUserScanID string
-	mtx               sync.RWMutex
+	// outcomes holds the outcome of the most recent finished scans, oldest
+	// first in outcomeOrder.
+	outcomes     map[string]scanOutcome
+	outcomeOrder []string
+	mtx          sync.RWMutex
 }
 
 // isBusy is server busy with ID, if id is empty will check for latest ID
@@ -58,7 +87,7 @@ func (s *serverState) admitScan(id string, cancel context.CancelFunc, userScan b
 	if s.shuttingDown {
 		return errShuttingDown
 	}
-	s.statusID[id] = &scanEntry{cancel: cancel}
+	s.statusID[id] = &scanEntry{cancel: cancel, metricsScan: !userScan}
 	s.latestID = id
 	if !enqueue() {
 		delete(s.statusID, id)
@@ -92,11 +121,68 @@ func (s *serverState) cancelAll() {
 
 func (s *serverState) setNotBusy(id string) {
 	s.mtx.Lock()
+	s.setNotBusyLocked(id)
+	s.mtx.Unlock()
+}
+
+func (s *serverState) setNotBusyLocked(id string) {
 	delete(s.statusID, id)
 	if s.runningUserScanID == id {
 		s.runningUserScanID = ""
 	}
-	s.mtx.Unlock()
+}
+
+// finish publishes the outcome of scan id, releases its CancelFunc and marks
+// it not busy, all under one lock, so Status never sees a finished scan that
+// is neither busy nor recorded. If DELETE /v1/scan accepted a cancellation
+// before this point, the scan is recorded as cancelled whatever outcome the
+// caller computed: the caller has already been told it was cancelled. finish
+// returns the recorded outcome, which the caller must use for its response
+// and callback so all of them agree. A /v1/metrics scan's outcome is returned
+// but not kept: no caller can poll its ID, and keeping it would push out the
+// outcomes of the scans callers do poll, such as the operator's.
+func (s *serverState) finish(id, outcome, errMsg string) scanOutcome {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	metricsScan := false
+	if entry, ok := s.statusID[id]; ok {
+		if entry.cancelled && outcome != scanOutcomeCancelled {
+			outcome, errMsg = scanOutcomeCancelled, fmt.Sprintf("scan '%s' was cancelled", id)
+		}
+		// Release without marking: the scan has stopped running.
+		entry.cancel()
+		metricsScan = entry.metricsScan
+	}
+	recorded := scanOutcome{outcome: outcome, err: errMsg}
+	if !metricsScan {
+		s.keepOutcomeLocked(id, recorded)
+	}
+	s.setNotBusyLocked(id)
+	return recorded
+}
+
+// keepOutcomeLocked keeps the outcome of scan id for Status, dropping the
+// oldest kept outcomes beyond maxScanOutcomes.
+func (s *serverState) keepOutcomeLocked(id string, recorded scanOutcome) {
+	if s.outcomes == nil {
+		s.outcomes = make(map[string]scanOutcome)
+	}
+	if _, seen := s.outcomes[id]; !seen {
+		s.outcomeOrder = append(s.outcomeOrder, id)
+	}
+	s.outcomes[id] = recorded
+	for len(s.outcomeOrder) > maxScanOutcomes {
+		delete(s.outcomes, s.outcomeOrder[0])
+		s.outcomeOrder = s.outcomeOrder[1:]
+	}
+}
+
+// outcome returns the recorded outcome of a finished scan.
+func (s *serverState) outcome(id string) (scanOutcome, bool) {
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+	o, ok := s.outcomes[id]
+	return o, ok
 }
 
 func (s *serverState) getLatestID() string {
@@ -188,9 +274,8 @@ func (s *serverState) cancel(id string) bool {
 }
 
 // releaseCancel invokes the CancelFunc for id, if present, without regard to
-// whether it was already cancelled. executeScan calls this on every
-// completion path (success, failure, or cancellation) so a scan's cancel
-// func is always released once it stops running.
+// whether it was already cancelled. Scans that finish through executeScan or
+// runQueuedScan are released by finish instead.
 func (s *serverState) releaseCancel(id string) {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
@@ -212,6 +297,7 @@ func (s *serverState) isCancelled(id string) bool {
 func newServerState() *serverState {
 	return &serverState{
 		statusID: make(map[string]*scanEntry),
+		outcomes: make(map[string]scanOutcome),
 		mtx:      sync.RWMutex{},
 	}
 }

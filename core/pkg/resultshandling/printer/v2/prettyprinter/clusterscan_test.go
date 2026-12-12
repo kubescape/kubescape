@@ -294,3 +294,34 @@ func TestSubPrinters_NilReceiverAndNilWriterSafety(t *testing.T) {
 		})
 	})
 }
+
+func TestClusterScan_printTopWorkloads_SkipsNilResource(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "print-top-workloads-nil-*.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	cp := &ClusterPrinter{writer: f}
+	resource := reporthandling.NewResource(map[string]interface{}{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": map[string]interface{}{
+			"name":      "api",
+			"namespace": "default",
+		},
+	})
+
+	assert.NotPanics(t, func() {
+		cp.printTopWorkloads([]reporthandling.IResource{nil, resource})
+	})
+
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Contains(t, string(got), "Deployment/api")
+}

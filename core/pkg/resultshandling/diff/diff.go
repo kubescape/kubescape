@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kubescape/opa-utils/reporthandling/apis"
@@ -219,7 +221,14 @@ func normalizeGranularity(value Granularity) (Granularity, error) {
 }
 
 func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet {
-	cs := &ChangeSet{}
+	// Start the always-present buckets empty rather than nil, as the image
+	// vulnerability diff does, so an empty bucket is written as [] in JSON and
+	// YAML instead of null.
+	cs := &ChangeSet{
+		New:       []ControlChange{},
+		Resolved:  []ControlChange{},
+		Unchanged: []ControlChange{},
+	}
 	baseMap := buildMap(base)
 	headMap := buildMap(head)
 	baseSeverity := buildSeverityMap(base)
@@ -233,8 +242,24 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 		return cs
 	}
 
+	baseToHead := matchLocalManifestIDs(base, head)
+	headToBase := make(map[string]string, len(baseToHead))
+	for baseID, headID := range baseToHead {
+		headToBase[headID] = baseID
+	}
+	for baseKey, control := range baseMap {
+		if headID, ok := baseToHead[baseKey.resourceID]; ok {
+			delete(baseMap, baseKey)
+			baseMap[key{resourceID: headID, controlID: baseKey.controlID}] = control
+		}
+	}
+
 	keys := unionKeys(baseMap, headMap)
 	for _, controlKey := range keys {
+		baseKey := controlKey
+		if baseID, ok := headToBase[controlKey.resourceID]; ok {
+			baseKey.resourceID = baseID
+		}
 		baseControl, inBase := baseMap[controlKey]
 		headControl, inHead := headMap[controlKey]
 		baseStatus := statusOf(baseControl, inBase)
@@ -242,17 +267,124 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 
 		switch {
 		case baseStatus == string(apis.StatusFailed) && headStatus == string(apis.StatusFailed):
-			compareFailedPair(cs, base, head, controlKey, baseControl, headControl, baseSeverity, headSeverity, granularity)
+			compareFailedPair(cs, base, head, baseKey, controlKey, baseControl, headControl, baseSeverity, headSeverity, granularity, baseToHead)
 		case headStatus == string(apis.StatusFailed):
 			classifyHeadFailure(cs, base, controlKey, baseControl, headControl, inBase, baseStatus, headSeverity, granularity)
 		case baseStatus == string(apis.StatusFailed):
-			classifyBaseFailure(cs, head, controlKey, baseControl, headControl, inHead, headStatus, baseSeverity, granularity)
+			classifyBaseFailure(cs, head, baseKey, baseControl, headControl, inHead, headStatus, baseSeverity, granularity)
 		}
 	}
 
 	populateSourcePaths(cs, base, head)
 	sortChangeSet(cs)
 	return cs
+}
+
+// matchLocalManifestIDs pairs shifted IDs only when both reports identify one
+// resource in the same file. Exact IDs take precedence over these matches.
+func matchLocalManifestIDs(base, head *scanReport) map[string]string {
+	if len(base.Resources) == 0 || len(head.Resources) == 0 {
+		return nil
+	}
+	headManifestIDs := localManifestIDs(head)
+	if len(headManifestIDs) == 0 {
+		return nil
+	}
+	matches := make(map[string]string)
+	for identity, baseID := range localManifestIDs(base) {
+		headID := headManifestIDs[identity]
+		if baseID != "" && headID != "" && baseID != headID {
+			matches[baseID] = headID
+		}
+	}
+	if len(matches) == 0 {
+		return nil
+	}
+
+	originalIDs := func(report *scanReport) map[string]int {
+		ids := make(map[string]int, len(report.Resources))
+		for _, resource := range report.Resources {
+			ids[resource.ResourceID]++
+		}
+		for _, result := range report.Results {
+			if ids[result.ResourceID] == 0 {
+				ids[result.ResourceID] = 1
+			}
+		}
+		return ids
+	}
+
+	baseIDs, headIDs := originalIDs(base), originalIDs(head)
+	for baseID, headID := range matches {
+		if baseIDs[baseID] > 1 || headIDs[headID] > 1 || baseIDs[headID] != 0 || headIDs[baseID] != 0 {
+			delete(matches, baseID)
+		}
+	}
+	return matches
+}
+
+func localManifestIDs(report *scanReport) map[[2]string]string {
+	ids := make(map[[2]string]string)
+	for _, resource := range report.Resources {
+		if resource.Source == nil {
+			continue
+		}
+		file, ok := normalizeRepoRelativePath(resource.Source.RelativePath)
+		if !ok {
+			continue
+		}
+		identity, ok := localManifestIdentity(resource)
+		if !ok {
+			continue
+		}
+		key := [2]string{file, identity}
+		if _, duplicate := ids[key]; duplicate {
+			ids[key] = ""
+		} else {
+			ids[key] = resource.ResourceID
+		}
+	}
+	return ids
+}
+
+// localManifestPathPattern matches the path hash a local manifest's resource
+// ID starts with; a subject's ID holds one per related object.
+var localManifestPathPattern = regexp.MustCompile(`(^|/)path=\d+/api=`)
+
+// localManifestIdentity returns what identifies a resource from a local
+// manifest without the path hashes, which include the document index.
+func localManifestIdentity(resource resourceEntry) (string, bool) {
+	// Only a subject's ID joins several local objects' IDs. Any other resource,
+	// a custom resource with its own relatedObjects field included, and a
+	// subject with a single related object keep the identity after the hash.
+	if subject := resource.Object; subject != nil && len(subject.RelatedObjects) > 0 && subject.Ref.Kind != "" && subject.Ref.Name != "" &&
+		len(localManifestPathPattern.FindAllStringIndex(resource.ResourceID, 2)) == 2 {
+		// The related objects' IDs are sorted with their path hashes. Use the
+		// subject and its related objects' API identities, sorted without them.
+		related := make([]string, 0, len(subject.RelatedObjects))
+		for _, object := range subject.RelatedObjects {
+			if object.Kind == "" || object.Name == "" {
+				return "", false
+			}
+			related = append(related, object.String())
+		}
+		sort.Strings(related)
+		return "subject=" + subject.Ref.String() + " related=" + strings.Join(related, ","), true
+	}
+	prefix, identity, ok := strings.Cut(resource.ResourceID, "/api=")
+	if !ok || !strings.Contains(identity, "/") || strings.HasSuffix(identity, "/") {
+		return "", false
+	}
+	hash, ok := strings.CutPrefix(prefix, "path=")
+	if !ok {
+		return "", false
+	}
+	if _, err := strconv.ParseUint(hash, 10, 32); err != nil {
+		return "", false
+	}
+	// The path hash includes the document index. The API suffix carries
+	// the object's identity, and the file keeps separate copies distinct.
+	return identity, true
 }
 
 func populateSourcePaths(cs *ChangeSet, base, head *scanReport) {
@@ -321,9 +453,9 @@ func normalizeRepoRelativePath(raw string) (string, bool) {
 	return cleaned, true
 }
 
-func compareFailedPair(cs *ChangeSet, base, head *scanReport, controlKey key, baseControl, headControl controlEntry, baseSeverity, headSeverity map[string]string, granularity Granularity) {
-	baseFindings := findingsForControl(controlKey, baseControl, baseSeverity[controlKey.controlID], granularity)
-	headFindings := findingsForControl(controlKey, headControl, headSeverity[controlKey.controlID], granularity)
+func compareFailedPair(cs *ChangeSet, base, head *scanReport, baseKey, headKey key, baseControl, headControl controlEntry, baseSeverity, headSeverity map[string]string, granularity Granularity, baseToHead map[string]string) {
+	baseFindings := findingsForControl(baseKey, baseControl, baseSeverity[baseKey.controlID], granularity)
+	headFindings := findingsForControl(headKey, headControl, headSeverity[headKey.controlID], granularity)
 
 	if granularity == GranularityEvidence && evidenceDetailMismatch(baseFindings, headFindings) {
 		reason := "reports use different failed evidence detail; aggregate, rule-level, and path-level failures cannot be compared safely"
@@ -332,13 +464,13 @@ func compareFailedPair(cs *ChangeSet, base, head *scanReport, controlKey key, ba
 		return
 	}
 
-	baseByFingerprint := indexFindings(baseFindings)
-	headByFingerprint := indexFindings(headFindings)
+	baseByFingerprint := indexFindings(baseFindings, baseToHead)
+	headByFingerprint := indexFindings(headFindings, nil)
 	for fingerprint, finding := range headByFingerprint {
 		if _, exists := baseByFingerprint[fingerprint]; exists {
 			cs.Unchanged = append(cs.Unchanged, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), ""))
 		} else {
-			if reason := existingFailureNewRisk(base, baseControl, controlKey.controlID, finding.fingerprint.ruleName); reason != "" {
+			if reason := existingFailureNewRisk(base, baseControl, headKey.controlID, finding.fingerprint.ruleName); reason != "" {
 				cs.Incomparable = append(cs.Incomparable, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), reason))
 				continue
 			}
@@ -347,7 +479,7 @@ func compareFailedPair(cs *ChangeSet, base, head *scanReport, controlKey key, ba
 	}
 	for fingerprint, finding := range baseByFingerprint {
 		if _, exists := headByFingerprint[fingerprint]; !exists {
-			if reason := existingFailureResolutionRisk(head, headControl, controlKey.controlID, finding.fingerprint.ruleName); reason != "" {
+			if reason := existingFailureResolutionRisk(head, headControl, headKey.controlID, finding.fingerprint.ruleName); reason != "" {
 				cs.Incomparable = append(cs.Incomparable, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), reason))
 				continue
 			}

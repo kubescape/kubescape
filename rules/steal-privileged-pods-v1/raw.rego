@@ -96,12 +96,12 @@ can_remove_pods(role, rolebinding) if {
 # update/patch on pods: rewrite a pod's labels so its controller treats it as
 # lost and schedules a replacement elsewhere. resourceNames does not blunt this
 # — the labels being rewritten belong to the named pod itself — as long as it
-# names a pod at all (see names_a_pod).
+# names a pod at all (see names_an_object).
 removes_pods(rule, _) if {
 	core_api_group(rule)
 	targets(rule, "pods")
 	update_patch_or_wildcard(rule.verbs)
-	names_a_pod(rule)
+	names_an_object(rule)
 }
 
 # update/patch on pods/status reaches the same labels through the subresource.
@@ -109,16 +109,17 @@ removes_pods(rule, _) if {
 	core_api_group(rule)
 	targets_subresource(rule, "pods/status")
 	update_patch_or_wildcard(rule.verbs)
-	names_a_pod(rule)
+	names_an_object(rule)
 }
 
-# The remaining verbs act on a whole object rather than its contents, so
-# resourceNames genuinely confines them and they are only reported unrestricted.
-
-# delete a pod outright.
+# delete a pod outright. A delete is authorized with the name of the pod it
+# removes, so an entry narrowed to a real pod still removes that pod, and its
+# controller schedules the replacement just as it does after the relabeling
+# above. The same goes for the eviction and node clauses below, which name the
+# pod or node they act on.
 removes_pods(rule, _) if {
 	core_api_group(rule)
-	unrestricted_rule(rule)
+	names_an_object(rule)
 	targets(rule, "pods")
 	verb_or_wildcard(rule.verbs, "delete")
 }
@@ -136,7 +137,7 @@ removes_pods(rule, _) if {
 # evict a pod through the eviction subresource.
 removes_pods(rule, _) if {
 	core_api_group(rule)
-	unrestricted_rule(rule)
+	names_an_object(rule)
 	targets_subresource(rule, "pods/eviction")
 	verb_or_wildcard(rule.verbs, "create")
 }
@@ -146,16 +147,27 @@ removes_pods(rule, _) if {
 removes_pods(rule, rolebinding) if {
 	rolebinding.kind == "ClusterRoleBinding"
 	core_api_group(rule)
-	unrestricted_rule(rule)
+	names_an_object(rule)
 	targets(rule, "nodes")
 	verb_or_wildcard(rule.verbs, "delete")
+}
+
+# deletecollection on nodes deletes every node the request selects, and with
+# them the pods they run. As with pods, the request carries an empty name, so an
+# entry listing "" admits it just as an unrestricted one does.
+removes_pods(rule, rolebinding) if {
+	rolebinding.kind == "ClusterRoleBinding"
+	core_api_group(rule)
+	admits_unnamed_requests(rule)
+	targets(rule, "nodes")
+	verb_or_wildcard(rule.verbs, "deletecollection")
 }
 
 # taint a node NoExecute, which evicts the pods already on it.
 removes_pods(rule, rolebinding) if {
 	rolebinding.kind == "ClusterRoleBinding"
 	core_api_group(rule)
-	unrestricted_rule(rule)
+	names_an_object(rule)
 	targets(rule, "nodes")
 	update_patch_or_wildcard(rule.verbs)
 }
@@ -206,13 +218,13 @@ unrestricted_rule(rule) if {
 	count(resource_names(rule)) == 0
 }
 
-# An update or patch is authorized with the name of the pod it changes, which is
-# never empty, and resourceNames is matched literally, with no wildcard, so "*"
-# only names a pod called "*", which no pod can be. An entry narrowed to those
-# two alone reaches no pod.
-names_a_pod(rule) if unrestricted_rule(rule)
+# Every removal above is authorized with the name of the pod or node it acts on,
+# which is never empty, and resourceNames is matched literally, with no
+# wildcard, so "*" only names an object called "*", which no pod or node can be.
+# An entry narrowed to those two alone reaches no object.
+names_an_object(rule) if unrestricted_rule(rule)
 
-names_a_pod(rule) if {
+names_an_object(rule) if {
 	some name in resource_names(rule)
 	not name in {"", "*"}
 }

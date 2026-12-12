@@ -388,6 +388,12 @@ func (ksServer *KubescapeMcpserver) getScanResults(ctx context.Context, argument
 	if offset < 0 || limit < 1 || limit > maxFailedResources {
 		return mcpToolError(ErrCodeInvalidArgument, "offset must be nonnegative and limit must be between 1 and 100", nil), nil
 	}
+	if data, handled, toolErr := ksServer.imageScans.page(scanResultOwner(ctx), id, offset, limit, time.Now()); handled {
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		return mcp.NewToolResultText(string(data)), nil
+	}
 	data, err := ksServer.scanResults.page(scanResultOwner(ctx), id, offset, limit, time.Now())
 	if errors.Is(err, errScanResultsUnavailable) {
 		return mcpToolError(ErrCodeScanResultsUnavailable, err.Error(), nil), nil

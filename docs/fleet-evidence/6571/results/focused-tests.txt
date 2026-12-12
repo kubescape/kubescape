@@ -1,0 +1,43 @@
+$ fleet.test -test.run ^(TestReadFleetChildStatus|TestCompactFleetChild|TestFleetE2E_Compact|TestFleetE2E_ParallelMatchesSequential|TestReadChildCluster_) -test.v -test.count=1
+=== RUN   TestReadFleetChildStatus
+=== RUN   TestReadFleetChildStatus/complete_after_retry
+=== RUN   TestReadFleetChildStatus/interrupted_before_scan
+=== RUN   TestReadFleetChildStatus/unreachable
+=== RUN   TestReadFleetChildStatus/wrong_context
+=== RUN   TestReadFleetChildStatus/missing_attempts
+=== RUN   TestReadFleetChildStatus/no_attempt_for_completed_scan
+=== RUN   TestReadFleetChildStatus/unknown_status
+=== RUN   TestReadFleetChildStatus/wrong_wire_format
+=== RUN   TestReadFleetChildStatus/malformed
+=== RUN   TestReadFleetChildStatus/trailing_document
+--- PASS: TestReadFleetChildStatus (0.01s)
+    --- PASS: TestReadFleetChildStatus/complete_after_retry (0.00s)
+    --- PASS: TestReadFleetChildStatus/interrupted_before_scan (0.00s)
+    --- PASS: TestReadFleetChildStatus/unreachable (0.00s)
+    --- PASS: TestReadFleetChildStatus/wrong_context (0.00s)
+    --- PASS: TestReadFleetChildStatus/missing_attempts (0.00s)
+    --- PASS: TestReadFleetChildStatus/no_attempt_for_completed_scan (0.00s)
+    --- PASS: TestReadFleetChildStatus/unknown_status (0.00s)
+    --- PASS: TestReadFleetChildStatus/wrong_wire_format (0.00s)
+    --- PASS: TestReadFleetChildStatus/malformed (0.00s)
+    --- PASS: TestReadFleetChildStatus/trailing_document (0.00s)
+=== RUN   TestCompactFleetChildAlreadyCancelled
+--- PASS: TestCompactFleetChildAlreadyCancelled (0.00s)
+=== RUN   TestFleetE2E_CompactChildExitAndOutput
+=== RUN   TestFleetE2E_CompactChildExitAndOutput/success
+=== RUN   TestFleetE2E_CompactChildExitAndOutput/gate
+=== RUN   TestFleetE2E_CompactChildExitAndOutput/failed_after_retry
+--- PASS: TestFleetE2E_CompactChildExitAndOutput (15.46s)
+    --- PASS: TestFleetE2E_CompactChildExitAndOutput/success (2.11s)
+    --- PASS: TestFleetE2E_CompactChildExitAndOutput/gate (7.09s)
+    --- PASS: TestFleetE2E_CompactChildExitAndOutput/failed_after_retry (6.26s)
+=== RUN   TestReadChildCluster_FIFOWithoutWriterIsRejectedPromptly
+--- PASS: TestReadChildCluster_FIFOWithoutWriterIsRejectedPromptly (0.00s)
+=== RUN   TestFleetE2E_ParallelMatchesSequential
+--- PASS: TestFleetE2E_ParallelMatchesSequential (3.66s)
+=== RUN   TestReadChildCluster_ReadsAResultOverTheFileSizeLimit
+--- PASS: TestReadChildCluster_ReadsAResultOverTheFileSizeLimit (0.00s)
+=== RUN   TestReadChildCluster_DirectoryRejected
+--- PASS: TestReadChildCluster_DirectoryRejected (0.00s)
+PASS
+exit=0

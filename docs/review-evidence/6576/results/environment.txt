@@ -1,0 +1,5 @@
+Linux 6.18.58.1-microsoft-standard-WSL2
+PRETTY_NAME="Ubuntu 22.04.5 LTS"
+Architecture:                            x86_64
+Model name:                              12th Gen Intel(R) Core(TM) i7-1255U
+go version go1.27.4 linux/amd64

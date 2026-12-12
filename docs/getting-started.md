@@ -136,7 +136,7 @@ Capabilities
 ## Misconfigurations Scanning
 Scan Kubernetes clusters, YAML files, Helm charts for misconfigurations.
 Kubescape will highlight the misconfigurations and provide remediation steps.
-The misconfigurations are based on multiple frameworks (including [NSA-CISA](https://www.armosec.io/blog/kubernetes-hardening-guidance-summary-by-armo/?utm_source=github&utm_medium=repository), [MITRE ATT&CK®](https://www.microsoft.com/security/blog/2021/03/23/secure-containerized-environments-with-updated-threat-matrix-for-kubernetes/) and the [CIS Benchmark](https://www.armosec.io/blog/cis-kubernetes-benchmark-framework-scanning-tools-comparison/?utm_source=github&utm_medium=repository)).
+The misconfigurations are based on multiple frameworks (including [NSA-CISA](https://www.nsa.gov/Press-Room/News-Highlights/Article/Article/2716980/nsa-cisa-release-kubernetes-hardening-guidance/), [MITRE ATT&CK®](https://www.microsoft.com/security/blog/2021/03/23/secure-containerized-environments-with-updated-threat-matrix-for-kubernetes/) and the [CIS Benchmark](https://www.cisecurity.org/benchmark/kubernetes)).
 
 ### Examples
 
@@ -147,7 +147,7 @@ kubescape scan
 ```
 
 > **Note**  
-> For certain controls, Kubescape collects node-level data from the cluster. By default it auto-detects node-agent CRDs and uses a CRD-based host sensor when available; run `kubescape scan --host-scan=false` to disable host data collection. The deprecated `--enable-host-scan` daemonset deployment is removed — use the [Kubescape operator](https://github.com/kubescape/helm-charts/tree/main/charts/kubescape-operator) for the managed alternative. [Read more about host scanning](https://hub.armosec.io/docs/host-sensor?utm_source=github&utm_medium=repository).
+> For certain controls, Kubescape collects node-level data from the cluster. By default it auto-detects node-agent CRDs and uses a CRD-based host sensor when available; run `kubescape scan --host-scan=false` to disable host data collection. The deprecated `--enable-host-scan` daemonset deployment is removed — use the [Kubescape operator](https://github.com/kubescape/helm-charts/tree/main/charts/kubescape-operator) for the managed alternative. [Read more about host scanning](https://kubescape.io/docs/components/host-sensor/).
 
 #### Scan NSA framework
 Scan a running Kubernetes cluster with the [NSA framework](https://www.nsa.gov/Press-Room/News-Highlights/Article/Article/2716980/nsa-cisa-release-kubernetes-hardening-guidance/):
@@ -451,11 +451,11 @@ We publish [a Helm chart](https://github.com/kubescape/helm-charts) for our in-c
 
 ![Visual Studio Marketplace Downloads](https://img.shields.io/visual-studio-marketplace/d/kubescape.kubescape?label=VScode) ![Open VSX](https://img.shields.io/open-vsx/dt/kubescape/kubescape?label=openVSX&color=yellowgreen)
 
-Scan your YAML files while writing them using our [VS Code extension](https://github.com/armosec/vscode-kubescape/blob/master/README.md).
+Scan your YAML files while writing them using our [VS Code extension](https://github.com/kubescape/vscode-kubescape).
 
 ### Lens Extension
 
-View Kubescape scan results directly in the [Lens IDE](https://k8slens.dev/) using the [Kubescape Lens extension](https://github.com/armosec/lens-kubescape/blob/master/README.md).
+View Kubescape scan results directly in the [Lens IDE](https://k8slens.dev/) using the [Kubescape Lens extension](https://github.com/kubescape/lens-extension).
 
 ## Playground
 

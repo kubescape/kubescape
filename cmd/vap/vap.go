@@ -132,6 +132,9 @@ func getCreatePolicyBindingCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := rejectEmptySelectorFlags(cmd, "namespace", "label", "resource-rule"); err != nil {
+				return err
+			}
 			result, err := BuildPolicyBinding(BindingOptions{
 				Name:               policyBindingName,
 				PolicyName:         policyName,
@@ -161,6 +164,8 @@ func getCreatePolicyBindingCmd() *cobra.Command {
 	createPolicyBindingCmd.Flags().StringSliceVar(&resourceRuleArr, "resource-rule", []string{}, "Restrict the binding to a group/version/resource the policy already matches, repeatable (e.g. apps/v1/deployments, /v1/pods). Omit to bind everything the policy matches")
 	createPolicyBindingCmd.Flags().StringVarP(&parameterReference, "parameter-reference", "r", "", "Name of the object the policy reads as params. Required for a policy declaring a paramKind, and rejected for one that declares none")
 	createPolicyBindingCmd.Flags().StringVarP(&outputFile, "output", "o", "", "Write output to file instead of stdout")
+
+	registerVapPolicyBindingCompletions(createPolicyBindingCmd)
 
 	return createPolicyBindingCmd
 }
@@ -193,6 +198,8 @@ func getGeneratePolicyCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&policyName, "policy", "p", "", "Name of the ValidatingAdmissionPolicy to generate")
 	cmd.Flags().StringVarP(&controlID, "control", "c", "", "Kubescape control ID to generate a ValidatingAdmissionPolicy for")
 	cmd.Flags().StringVarP(&outputFile, "output", "o", "", "Write output to file instead of stdout")
+
+	registerVapGeneratePolicyCompletions(cmd)
 
 	return cmd
 }
@@ -546,6 +553,28 @@ func writeOutput(content string, outputFile string, out ...io.Writer) (retErr er
 func isValidK8sObjectName(name string) error {
 	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
 		return fmt.Errorf("invalid name: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// rejectEmptySelectorFlags returns an error for a selector flag that was given
+// but holds no value, as with --namespace "" or --namespace "$NS" when NS is
+// unset. The flags are string slices, so an empty value parses to an empty
+// list, the same as leaving the flag out, and the binding would match
+// everything the policy matches instead of what the caller meant to narrow it
+// to.
+func rejectEmptySelectorFlags(cmd *cobra.Command, names ...string) error {
+	for _, name := range names {
+		if !cmd.Flags().Changed(name) {
+			continue
+		}
+		values, err := cmd.Flags().GetStringSlice(name)
+		if err != nil {
+			return err
+		}
+		if len(values) == 0 {
+			return fmt.Errorf("--%s was given an empty value; omit the flag to bind everything the policy matches", name)
+		}
 	}
 	return nil
 }

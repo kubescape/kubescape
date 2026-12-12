@@ -52,12 +52,11 @@ var rbacGVRs = []string{
 //     partial. A ServiceAccount, Role and binding record needs each RBAC
 //     resource in rbacGVRs that the scan listed to be listed in full.
 //
-// Storage ignores delete preconditions today, so a record that another scan
-// rewrites between the Get and the Delete is lost until the next scan writes it
-// again. The scanner runs one scan at a time and the sweep runs inside that
-// scan, so only a second scanner, for example a terminating pod during a
-// rollout, can do that. The caller therefore runs the sweep only when
-// KS_SWEEP_ORPHANED_POSTURE_RESULTS opts in.
+// The caller opts in with KS_SWEEP_ORPHANED_POSTURE_RESULTS and runs the
+// sweep inside its serialized scan. Delete preconditions protect each object
+// when enforced by storage. Another scanner can create a summary after the
+// absence check without changing the detail's version. The stale detail can
+// then be deleted, leaving a summary alone until a later scan reconciles it.
 //
 // Call it only after StorePostureReportResults returned nil, so that every
 // result of the report carries the report timestamp.
@@ -106,6 +105,10 @@ func (a *APIServerStore) SweepOrphanedPostureResults(ctx context.Context, pr *v2
 			deleted++
 		}
 	}
+
+	detailDeleted, err := a.sweepDetailOnly(ctx, scope)
+	deleted += detailDeleted
+	errs = append(errs, err)
 
 	if deleted > 0 {
 		logger.L().Ctx(ctx).Info("deleted posture records that the latest scan no longer reports",
@@ -181,13 +184,27 @@ func newCollectedKinds(collection Collection) (collectedKinds, bool) {
 
 func (c collectedKinds) covers(labels map[string]string) bool {
 	if labels[helpersv1.RbacResourceMetadataKey] == "true" {
+		// Core or RBAC discovery failure can omit RBAC or ServiceAccount resources from the listed resources.
+		if _, failed := c.groups[""]; failed {
+			return false
+		}
+		if _, incompleteDiscovery := c.groups["rbac.authorization.k8s.io"]; incompleteDiscovery {
+			return false
+		}
+		anyListed := false
 		for _, gvr := range rbacGVRs {
 			key := groupResource(gvr)
-			if _, listed := c.listed[key]; listed && !c.listedInFull(key) {
+			if _, ok := c.incomplete[key]; ok {
 				return false
 			}
+			if _, listed := c.listed[key]; listed {
+				if !c.listedInFull(key) {
+					return false
+				}
+				anyListed = true
+			}
 		}
-		return true
+		return anyListed
 	}
 	gvr, err := k8sinterface.GetGroupVersionResource(labels[helpersv1.RelatedKindMetadataKey])
 	if err != nil {
@@ -249,9 +266,83 @@ type sweepScope struct {
 // it, and its namespace and kind were scanned in full. A list response
 // carries no controls, so controlsEvaluated is checked on the full object.
 func (s sweepScope) inScope(meta metav1.ObjectMeta) bool {
-	return compareReportTimes(summaryReportTime(meta.Annotations), s.reportTime) == 1 &&
-		!slices.Contains(s.excluded, meta.Labels[helpersv1.RelatedNamespaceMetadataKey]) &&
-		s.collected.covers(meta.Labels)
+	return s.covers(meta.Labels, summaryReportTime(meta.Annotations))
+}
+
+func (s sweepScope) covers(labels map[string]string, reportTime time.Time) bool {
+	return compareReportTimes(reportTime, s.reportTime) == 1 &&
+		!s.inExcludedNamespace(labels) && s.collected.covers(labels)
+}
+
+func (s sweepScope) inExcludedNamespace(labels map[string]string) bool {
+	for _, key := range []string{
+		helpersv1.RelatedNamespaceMetadataKey,
+		helpersv1.RoleNamespaceMetadataKey,
+		helpersv1.RoleBindingNamespaceMetadataKey,
+	} {
+		if ns := labels[key]; ns != "" && slices.Contains(s.excluded, ns) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *APIServerStore) sweepDetailOnly(ctx context.Context, scope sweepScope) (int, error) {
+	scans := a.StorageClient.WorkloadConfigurationScans("")
+	opts := metav1.ListOptions{Limit: sweepListPageSize}
+	deleted := 0
+	var errs []error
+	for {
+		if err := ctx.Err(); err != nil {
+			return deleted, stderrors.Join(append(errs, err)...)
+		}
+		page, err := scans.List(ctx, opts)
+		if err != nil {
+			return deleted, stderrors.Join(append(errs, fmt.Errorf("failed to list workload configuration scans: %w", err))...)
+		}
+		for i := range page.Items {
+			candidate := &page.Items[i]
+			if !scope.covers(candidate.Labels, workloadScanReportTime(candidate)) {
+				continue
+			}
+			if ok, err := a.deleteDetailOnly(ctx, scope, candidate); err != nil {
+				errs = append(errs, fmt.Errorf("%s/%s: %w", candidate.Namespace, candidate.Name, err))
+			} else if ok {
+				deleted++
+			}
+		}
+		if page.Continue == "" {
+			return deleted, stderrors.Join(errs...)
+		}
+		opts.Continue = page.Continue
+	}
+}
+
+func (a *APIServerStore) deleteDetailOnly(ctx context.Context, scope sweepScope, candidate *v1beta1.WorkloadConfigurationScan) (bool, error) {
+	scans := a.StorageClient.WorkloadConfigurationScans(candidate.Namespace)
+	scan, err := scans.Get(ctx, candidate.Name, metav1.GetOptions{})
+	if errors.IsNotFound(err) || errors.IsConflict(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if scan.UID != candidate.UID || scan.ResourceVersion != candidate.ResourceVersion ||
+		!scope.covers(scan.Labels, workloadScanReportTime(scan)) || !controlsEvaluated(scan.Spec.Controls, scope.evaluated) {
+		return false, nil
+	}
+	_, err = a.StorageClient.WorkloadConfigurationScanSummaries(scan.Namespace).Get(ctx, scan.Name, metav1.GetOptions{})
+	if !errors.IsNotFound(err) {
+		if errors.IsConflict(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	err = scans.Delete(ctx, scan.Name, deleteUnchanged(scan.ObjectMeta))
+	if errors.IsNotFound(err) || errors.IsConflict(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (a *APIServerStore) deleteIfOrphaned(ctx context.Context, pr *v2.PostureReport, scope sweepScope, candidate *v1beta1.WorkloadConfigurationScanSummary) (bool, error) {
@@ -268,8 +359,7 @@ func (a *APIServerStore) deleteIfOrphaned(ctx context.Context, pr *v2.PostureRep
 		return false, nil
 	}
 
-	// The scan goes first: candidates are found through their summary, so a
-	// scan left behind by a failed delete could never be found again.
+	// Keep the summary if the detail delete fails, so the pair can be retried.
 	if deleted, err := a.deleteUnrefreshedScan(ctx, pr, summary.Namespace, summary.Name); !deleted || err != nil {
 		return false, err
 	}
@@ -323,7 +413,7 @@ func deleteUnchanged(meta metav1.ObjectMeta) metav1.DeleteOptions {
 // controlsEvaluated reports whether this scan evaluated every control of a
 // record. A record without controls is left alone, because no control of this
 // scan can say that its object is gone.
-func controlsEvaluated(controls map[string]v1beta1.ScannedControlSummary, evaluated map[string]struct{}) bool {
+func controlsEvaluated[T any](controls map[string]T, evaluated map[string]struct{}) bool {
 	if len(controls) == 0 {
 		return false
 	}

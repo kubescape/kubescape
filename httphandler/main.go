@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"os/signal"
@@ -90,13 +89,14 @@ func run(ctx context.Context) error {
 		defer flushOtel(ctx, logger.ShutdownOtel)
 	}
 
-	logger.L().Debug("setting cluster context name", helpers.String("context", os.Getenv("KS_CONTEXT")))
-	k8sinterface.SetClusterContextName(os.Getenv("KS_CONTEXT"))
+	kubeContext := os.Getenv("KS_CONTEXT")
+	logger.L().Debug("setting cluster context name", helpers.String("context", kubeContext))
+	k8sinterface.SetClusterContextName(kubeContext)
 
 	initializeLoggerName()
 	initializeLoggerLevel()
 	initializeSaaSEnv()
-	initializeStorage(clusterName, cfg)
+	initializeStorage(clusterName, cfg, kubeContext)
 	// traces will be created by otelmux.Middleware in SetupHTTPListener()
 
 	auth, err := listener.NewAPIAuth(ctx)
@@ -114,12 +114,12 @@ func flushOtel(ctx context.Context, shutdown func(context.Context)) {
 	shutdown(flushCtx)
 }
 
-func initializeStorage(clusterName string, cfg config.Config) {
+func initializeStorage(clusterName string, cfg config.Config, kubeContext string) {
 	namespace := getNamespace(cfg)
 	logger.L().Debug("initializing storage", helpers.String("namespace", namespace))
 
-	// Use shared ksinit logic for storage connection
-	ksClient, err := ksinit.CreateKsObjectConnection(namespace, 0)
+	// Use shared ksinit logic for storage connection, on the same context as the scans
+	ksClient, err := ksinit.CreateKsObjectConnection(namespace, 0, kubeContext)
 	if err != nil {
 		logger.L().Fatal("storage initialization error", helpers.Error(err))
 		return
@@ -172,7 +172,7 @@ func initializeSaaSEnv() {
 	if hasExplicitPath {
 		path = envPath
 	}
-	data, fileDiscoveryErr := readBoundedRegularFile(path, filesizelimit.GetMaxFileSize(), errServiceDiscoveryNotRegular, errServiceDiscoveryTooLarge)
+	data, fileDiscoveryErr := config.ReadBoundedRegularFile(path, filesizelimit.GetMaxFileSize(), errServiceDiscoveryNotRegular, errServiceDiscoveryTooLarge)
 	if fileDiscoveryErr != nil {
 		if !errors.Is(fileDiscoveryErr, os.ErrNotExist) {
 			logger.L().Warning("invalid service-discovery file - skipping SaaS wiring", helpers.String("path", path), helpers.Error(fileDiscoveryErr))
@@ -272,63 +272,6 @@ var (
 	errCredentialTooLarge         = errors.New("credential file exceeds maximum size limit")
 )
 
-func joinPreserveSymlinks(dir, name string) string {
-	if strings.TrimSpace(dir) == "" {
-		return ""
-	}
-	if os.IsPathSeparator(dir[len(dir)-1]) {
-		return dir + name
-	}
-	return dir + string(os.PathSeparator) + name
-}
-
-func readBoundedRegularFile(path string, limit int64, notRegularErr, tooLargeErr error) ([]byte, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, os.ErrNotExist
-	}
-	statInfo, err := os.Stat(path) //nolint:gosec // G703: path comes from trusted operator configuration (KS_SERVICE_DISCOVERY_FILE_PATH / KS_CREDENTIALS_SECRET_PATH)
-	if err != nil {
-		return nil, err
-	}
-	if statInfo.IsDir() {
-		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, notRegularErr)
-	}
-	if !statInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %q", notRegularErr, path)
-	}
-
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // G703: path comes from trusted operator configuration (KS_SERVICE_DISCOVERY_FILE_PATH / KS_CREDENTIALS_SECRET_PATH)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, notRegularErr)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %q", notRegularErr, path)
-	}
-	if info.Size() > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", tooLargeErr, path, limit)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
-		clear(data)
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		clear(data)
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", tooLargeErr, path, limit)
-	}
-	return data, nil
-}
-
 func loadCredentialsBounded(secretPath string) (*utils.Credentials, error) {
 	creds := &utils.Credentials{}
 	limit := filesizelimit.GetMaxFileSize()
@@ -342,7 +285,7 @@ func loadCredentialsBounded(secretPath string) (*utils.Credentials, error) {
 		{key: utils.AccountSecretKey, target: &creds.Account},
 	}
 	for _, field := range fields {
-		b, err := readBoundedRegularFile(joinPreserveSymlinks(secretPath, field.key), limit, errCredentialNotRegular, errCredentialTooLarge)
+		b, err := config.ReadBoundedRegularFile(config.JoinPreserveSymlinks(secretPath, field.key), limit, errCredentialNotRegular, errCredentialTooLarge)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue

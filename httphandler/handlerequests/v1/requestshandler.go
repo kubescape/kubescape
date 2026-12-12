@@ -2,6 +2,7 @@ package v1
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -216,10 +217,23 @@ func (handler *HTTPHandler) Status(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusOK)
-	if scanID == "" || !handler.state.isBusy(scanID) {
+	if scanID == "" {
 		response.Type = utilsapisv1.NotBusyScanResponseType
-		logger.L().Debug("status: not busy", helpers.String("ID", scanID))
+		logger.L().Debug("status: not busy, no scan")
 		w.Write(responseToBytes(&response))
+		return
+	}
+	if !handler.state.isBusy(scanID) {
+		// The scan finished (or never ran here): report its ID and outcome, so
+		// a caller can tell a successful scan from a failed one.
+		status := statusResponse{Outcome: scanOutcomeUnknown}
+		status.ID = scanID
+		status.Type = utilsapisv1.NotBusyScanResponseType
+		if o, ok := handler.state.outcome(scanID); ok {
+			status.Outcome, status.Error = o.outcome, o.err
+		}
+		logger.L().Debug("status: not busy", helpers.String("ID", scanID), helpers.String("outcome", status.Outcome))
+		w.Write(statusResponseToBytes(&status))
 		return
 	}
 
@@ -229,6 +243,24 @@ func (handler *HTTPHandler) Status(w http.ResponseWriter, r *http.Request) {
 
 	logger.L().Debug("status: busy", helpers.String("ID", scanID))
 	w.Write(responseToBytes(&response))
+}
+
+// statusResponse is the /v1/status response for a scan that is no longer
+// busy: the usual response, plus the scan's outcome and, for a failed or
+// cancelled scan, its redacted error message.
+type statusResponse struct {
+	utilsmetav1.Response
+	Outcome string `json:"outcome,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func statusResponseToBytes(res *statusResponse) []byte {
+	b, err := json.Marshal(res)
+	if err != nil {
+		logger.L().Error("failed to marshal status response", helpers.Error(err))
+		return []byte(`{"response":"internal error: failed to marshal response","type":"error"}`)
+	}
+	return b
 }
 
 // ============================================== SCAN ========================================================
@@ -252,6 +284,13 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 			handler.writeErrorWithStatus(w,
 				fmt.Errorf("scan request body exceeds the %d byte limit", handler.maxRequestBodyBytes),
 				"", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if errors.Is(err, errStageExceptions) {
+			// A server-side failure, not a bad request. The detail names
+			// server paths, so it is logged rather than returned.
+			logger.L().Error("failed to stage scan exceptions", helpers.String("scanID", scanID), helpers.Error(err))
+			handler.writeErrorWithStatus(w, errStageExceptions, "", http.StatusInternalServerError)
 			return
 		}
 		handler.writeError(w, err, "")

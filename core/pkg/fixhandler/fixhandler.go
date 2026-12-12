@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
@@ -1069,7 +1071,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 			// concrete fixes (if any) are still applied via rfi.YamlExpressions,
 			// but the control is not counted as fully fixed because rules under
 			// it remain unaddressed.
-			reason := "no auto-fix available for this control"
+			reason := noAutoFixReason
 			if len(skipped) > 0 {
 				reason = skipped[0]
 			}
@@ -1143,6 +1145,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 					if hasConcretePlannedFix(rfi.YamlExpressions, fix.FixPath.Path) {
 						continue
 					}
+					dropIndicesCoveredByDropAll(rfi.YamlExpressions, fix.FixPath)
 					rfi.YamlExpressions[fix.YamlExpression] = fix.FixPath
 				}
 			}
@@ -1163,7 +1166,11 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 				rfi.fixedControls = append(rfi.fixedControls, withoutReason(pu.entry))
 				continue
 			}
-			h.unfixedControls = append(h.unfixedControls, pu.entry)
+			entry := pu.entry
+			if !strings.HasPrefix(entry.Reason, partialReasonPrefix) && controlIsPartlyCoveredByPlannedPaths(h.failingRules(pu.ac), plannedPaths) {
+				entry.Reason = partlyCoveredReason(entry.Reason)
+			}
+			h.unfixedControls = append(h.unfixedControls, entry)
 		}
 
 		// Recorded for every resource, not only those that end up in
@@ -1485,40 +1492,18 @@ var (
 )
 
 // resolveColorLevel determines the ANSI color level to use for fix output.
-// It prioritizes NO_COLOR and FORCE_COLOR per standard specifications,
-// falling back to dual-stream (stdout + stderr) TTY detection.
+// NO_COLOR and FORCE_COLOR decide first (see termcolor.EnvLevel), then
+// TERM=dumb disables automatic color, and otherwise it falls back to
+// dual-stream (stdout + stderr) TTY detection.
 func resolveColorLevel() gchalk.ColorLevel {
-	// 1. NO_COLOR standard (https://no-color.org/):
-	// Non-empty NO_COLOR suppresses all color. An empty NO_COLOR="" must be treated as unset.
-	if val, set := os.LookupEnv("NO_COLOR"); set && val != "" {
+	if level, ok := termcolor.EnvLevel(); ok {
+		return level
+	}
+	if os.Getenv("TERM") == "dumb" {
 		return gchalk.LevelNone
 	}
 
-	// 2. FORCE_COLOR:
-	// Values of "0" or "false" disable color.
-	// Nonzero integer values (e.g. "1", "2", "3", "-1") or "true" force color.
-	if val, set := os.LookupEnv("FORCE_COLOR"); set && val != "" {
-		if strings.EqualFold(val, "true") {
-			return gchalk.LevelBasic
-		}
-		if strings.EqualFold(val, "false") {
-			return gchalk.LevelNone
-		}
-		if n, err := strconv.Atoi(val); err == nil || errors.Is(err, strconv.ErrRange) {
-			if n == 0 {
-				return gchalk.LevelNone
-			}
-			if n >= 3 {
-				return gchalk.LevelAnsi16m
-			} else if n == 2 {
-				return gchalk.LevelAnsi256
-			}
-			return gchalk.LevelBasic
-		}
-		return gchalk.LevelNone
-	}
-
-	// 3. Terminal detection: color is enabled only if both stdout and stderr are attached to a terminal.
+	// Terminal detection: color is enabled only if both stdout and stderr are attached to a terminal.
 	if (isTerminal(os.Stdout.Fd()) || isCygwinTerminal(os.Stdout.Fd())) &&
 		(isTerminal(os.Stderr.Fd()) || isCygwinTerminal(os.Stderr.Fd())) {
 		return gchalk.LevelBasic
@@ -1809,7 +1794,7 @@ func (h *FixHandler) ApplyChanges(ctx context.Context, resourcesToFix []Resource
 	}
 
 	for path, fixes := range fixesByFile {
-		if err := applyFileChanges(ctx, path, fixes, output, outputPaths[path]); err != nil {
+		if err := applyFileChanges(ctx, path, fixes, output, outputPaths[path], h.sourceRoot); err != nil {
 			errors = append(errors, fmt.Errorf("failed to fix file %s: %w", path, err))
 			continue
 		}
@@ -1831,13 +1816,30 @@ func (h *FixHandler) ApplyChanges(ctx context.Context, resourcesToFix []Resource
 	return len(updatedFiles), errors
 }
 
-func applyFileChanges(ctx context.Context, path string, fixes []ResourceFixInfo, output *outputTree, destination string) (err error) {
+func applyFileChanges(ctx context.Context, path string, fixes []ResourceFixInfo, output *outputTree, destination string, sourceRoot *os.Root) (err error) {
 	flags := os.O_RDONLY
 	if output == nil {
 		flags = os.O_RDWR
 	}
 	cleanPath := filepath.Clean(path)
-	preStat, err := os.Stat(cleanPath)
+	reportedPath := cleanPath
+	if absPath, absErr := filepath.Abs(cleanPath); absErr == nil {
+		reportedPath = absPath
+	}
+	var preStat os.FileInfo
+	var rel string
+	if sourceRoot != nil {
+		if err := verifyRootPath(sourceRoot); err != nil {
+			return fmt.Errorf("error opening manifest: %w", err)
+		}
+		rel, err = pathRelativeToRoot(sourceRoot, reportedPath)
+		if err != nil {
+			return fmt.Errorf("error opening manifest: %w", err)
+		}
+		preStat, err = sourceRoot.Stat(rel)
+	} else {
+		preStat, err = os.Stat(cleanPath)
+	}
 	if err != nil {
 		return fmt.Errorf("error opening manifest: %w", err)
 	}
@@ -1848,7 +1850,12 @@ func applyFileChanges(ctx context.Context, path string, fixes []ResourceFixInfo,
 		return fmt.Errorf("%w: %q", ErrManifestNotRegular, path)
 	}
 
-	file, err := os.OpenFile(cleanPath, flags|syscall.O_NONBLOCK, 0)
+	var file *os.File
+	if sourceRoot != nil {
+		file, err = sourceRoot.OpenFile(rel, flags|syscall.O_NONBLOCK, 0)
+	} else {
+		file, err = os.OpenFile(cleanPath, flags|syscall.O_NONBLOCK, 0)
+	}
 	if err != nil {
 		return fmt.Errorf("error opening manifest: %w", err)
 	}
@@ -1882,14 +1889,14 @@ func applyFileChanges(ctx context.Context, path string, fixes []ResourceFixInfo,
 		return fmt.Errorf("%w: %q exceeds the %d byte limit", ErrManifestTooLarge, path, limit)
 	}
 
-	fixedContent, err := applyFixToFileContent(ctx, path, string(content), fixes)
+	fixedContent, err := applyFixToManifest(ctx, path, content, fixes)
 	if err != nil {
 		return err
 	}
 	if output == nil {
-		return writeFixesToFile(file, snapshot, fixedContent)
+		return writeFixesToFileWithRoot(file, snapshot, fixedContent, sourceRoot, reportedPath)
 	}
-	if err := verifyManifestSnapshot(file, snapshot); err != nil {
+	if err := verifyManifestSnapshotWithRoot(file, snapshot, sourceRoot, reportedPath); err != nil {
 		return err
 	}
 	return output.write(destination, fixedContent, snapshot.Mode().Perm())
@@ -2059,6 +2066,21 @@ func isFixableSourceType(fileType string) bool {
 	return fileType == reporthandling.SourceTypeYaml || fileType == reporthandling.SourceTypeJson || fileType == reporthandling.SourceTypeKustomizeDirectory
 }
 
+// applyFixToManifest fixes a manifest as read from disk and returns it in the
+// encoding it came in. The scan decodes UTF-16 before reading a manifest, so
+// the editor has to work on the same text.
+func applyFixToManifest(ctx context.Context, filePath string, content []byte, fixes []ResourceFixInfo) (string, error) {
+	text, err := textencoding.DecodeUTF16(content)
+	if err != nil {
+		return "", fmt.Errorf("error decoding manifest %q: %w", filePath, err)
+	}
+	fixed, err := applyFixToFileContent(ctx, filePath, string(text), fixes)
+	if err != nil {
+		return "", err
+	}
+	return textencoding.EncodeLike(fixed, content)
+}
+
 // applyFixToFileContent rewrites one file, keeping it in the format it was
 // written in. Emitting YAML into a .json manifest would break every tool that
 // reads it back. A JSON manifest is edited in place first as well, so what the
@@ -2133,8 +2155,20 @@ func plannedPathsFromExpressions(exprs map[string]armotypes.FixPath) []plannedFi
 // "spec.…runAsNonRoot=true"). The reconciliation pass compares pure YAML
 // paths, so the suffix must not participate in the segment-boundary check.
 func normalizeFailedPath(p string) string {
-	if before, _, ok := strings.Cut(p, "="); ok {
-		return before
+	inQuotes := false
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '\\':
+			if inQuotes && i+1 < len(p) {
+				i++
+			}
+		case '"':
+			inQuotes = !inQuotes
+		case '=':
+			if !inQuotes {
+				return p[:i]
+			}
+		}
 	}
 	return p
 }
@@ -2143,12 +2177,24 @@ func normalizeFailedPath(p string) string {
 // like "spec.…runAsNonRoot=true" -- the same suffix normalizeFailedPath
 // discards. ok is false when p carries no "=" at all, meaning the check
 // recorded no specific expected value to compare against.
+// '=' characters inside quoted path components are not treated as separators.
 func expectedValueSuffix(p string) (value string, ok bool) {
-	_, after, found := strings.Cut(p, "=")
-	if !found {
-		return "", false
+	inQuotes := false
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '\\':
+			if inQuotes && i+1 < len(p) {
+				i++
+			}
+		case '"':
+			inQuotes = !inQuotes
+		case '=':
+			if !inQuotes {
+				return p[i+1:], true
+			}
+		}
 	}
-	return after, true
+	return "", false
 }
 
 // yamlValuesEqual reports whether two raw fix-value strings represent the
@@ -2170,18 +2216,8 @@ func yamlValuesEqual(a, b string) bool {
 	return reflect.DeepEqual(av, bv)
 }
 
-// dropShadowedPlaceholders removes user-value placeholder fixes (YOUR_...)
-// that would break or undo another planned fix for the same resource:
-//   - a fix under the placeholder's path: the placeholder is written as a
-//     scalar first, so "seccompProfile.type = RuntimeDefault" next to
-//     "seccompProfile = YOUR_VALUE" fails with "path requires a mapping" and
-//     the whole resource is left unfixed;
-//   - a concrete fix at the same path: expressions are applied one after
-//     another in sorted order, so the placeholder could overwrite the
-//     concrete value.
-//
-// Either way the other fix sets the path the placeholder asked the user to
-// fill in, so dropping the placeholder loses nothing.
+// hasConcretePlannedFix reports whether exprs already contains a non-placeholder
+// fix targeting path.
 func hasConcretePlannedFix(exprs map[string]armotypes.FixPath, path string) bool {
 	if path == "" {
 		return false
@@ -2194,6 +2230,39 @@ func hasConcretePlannedFix(exprs map[string]armotypes.FixPath, path string) bool
 	return false
 }
 
+// dropIndicesCoveredByDropAll removes element writes that could overwrite ALL
+// after the profile's whole-list fix is applied.
+func dropIndicesCoveredByDropAll(exprs map[string]armotypes.FixPath, profileFix armotypes.FixPath) {
+	if !strings.HasSuffix(profileFix.Path, ".capabilities.drop") {
+		return
+	}
+	var drops []string
+	if err := json.Unmarshal([]byte(profileFix.Value), &drops); err != nil || !slices.Contains(drops, "ALL") {
+		return
+	}
+	for expr, fix := range exprs {
+		index, ok := strings.CutPrefix(fix.Path, profileFix.Path+"[")
+		if !ok || !strings.HasSuffix(index, "]") {
+			continue
+		}
+		if _, err := strconv.ParseUint(strings.TrimSuffix(index, "]"), 10, 64); err == nil {
+			delete(exprs, expr)
+		}
+	}
+}
+
+// dropShadowedPlaceholders removes user-value placeholder fixes (YOUR_...)
+// that would break or undo another planned fix for the same resource:
+//   - a fix under the placeholder's path: the placeholder is written as a
+//     scalar first, so "seccompProfile.type = RuntimeDefault" next to
+//     "seccompProfile = YOUR_VALUE" fails with "path requires a mapping" and
+//     the whole resource is left unfixed;
+//   - a concrete fix at the same path: expressions are applied one after
+//     another in sorted order, so the placeholder could overwrite the
+//     concrete value.
+//
+// Either way the other fix sets the path the placeholder asked the user to
+// fill in, so dropping the placeholder loses nothing.
 func dropShadowedPlaceholders(exprs map[string]armotypes.FixPath) {
 	for expr, fp := range exprs {
 		if !strings.HasPrefix(fp.Value, UserValuePrefix) {
@@ -2308,6 +2377,29 @@ func controlIsCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociatedContr
 	return sawActionablePath
 }
 
+// controlIsPartlyCoveredByPlannedPaths reports whether some planned edit covers
+// at least one actionable path entry on the control's failed rules, with the
+// same value check as controlIsCoveredByPlannedPaths.
+func controlIsPartlyCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociatedControl, plannedPaths []plannedFix) bool {
+	for _, rule := range ac.ResourceAssociatedRules {
+		if !rule.GetStatus(nil).IsFailed() {
+			continue
+		}
+		for _, p := range rule.Paths {
+			loc, raw := actionableLocation(p)
+			if loc == "" {
+				continue
+			}
+			for _, planned := range plannedPaths {
+				if plannedFixCoversPath(planned, loc, raw) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // plannedFixCoversPath reports whether a planned edit satisfies the failed
 // location loc (raw is the same entry before its "=<expected>" suffix was
 // stripped): the edit is at loc or above it, and an edit at loc itself writes
@@ -2381,7 +2473,7 @@ func (rfi *ResourceFixInfo) addYamlExpressionsFromResourceAssociatedControl(docu
 		// A failed rule with no FixPath at all is a check we don't know how to
 		// remediate automatically — still surface it as needing manual work.
 		if !ruleHadFixPath {
-			skippedReasons = append(skippedReasons, "no auto-fix available for this control")
+			skippedReasons = append(skippedReasons, noAutoFixReason)
 		}
 	}
 	return added, skippedReasons
@@ -2613,6 +2705,10 @@ func (h *FixHandler) GetFileString(path string) (string, error) {
 var errManifestChanged = errors.New("manifest changed while applying fixes; re-scan and use the new report")
 
 func verifyManifestSnapshot(file *os.File, snapshot os.FileInfo) error {
+	return verifyManifestSnapshotWithRoot(file, snapshot, nil, "")
+}
+
+func verifyManifestSnapshotWithRoot(file *os.File, snapshot os.FileInfo, sourceRoot *os.Root, reportedPath string) error {
 	current, err := file.Stat()
 	if err != nil {
 		return fmt.Errorf("error checking manifest before writing: %w", err)
@@ -2621,11 +2717,46 @@ func verifyManifestSnapshot(file *os.File, snapshot os.FileInfo) error {
 		!snapshot.ModTime().Equal(current.ModTime()) {
 		return errManifestChanged
 	}
-	return verifyManifestPath(file, snapshot)
+	return verifyManifestPathWithRoot(file, snapshot, sourceRoot, reportedPath)
 }
 
 func verifyManifestPath(file *os.File, snapshot os.FileInfo) error {
-	current, err := os.Stat(file.Name())
+	return verifyManifestPathWithRoot(file, snapshot, nil, "")
+}
+
+func verifyRootPath(root *os.Root) error {
+	rootPath, err := filepath.Abs(root.Name())
+	if err != nil {
+		return err
+	}
+	openedInfo, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	currentInfo, err := os.Stat(rootPath)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(openedInfo, currentInfo) {
+		return errManifestChanged
+	}
+	return nil
+}
+
+func verifyManifestPathWithRoot(file *os.File, snapshot os.FileInfo, sourceRoot *os.Root, reportedPath string) error {
+	var current os.FileInfo
+	var err error
+	if sourceRoot != nil {
+		if err := verifyRootPath(sourceRoot); err != nil {
+			if errors.Is(err, errManifestChanged) {
+				return err
+			}
+			return fmt.Errorf("cannot verify the manifest path: %w; re-scan and use the new report", err)
+		}
+		current, err = statPathWithRoot(sourceRoot, reportedPath)
+	} else {
+		current, err = os.Stat(file.Name())
+	}
 	if err != nil {
 		return fmt.Errorf("cannot verify the manifest path: %w; re-scan and use the new report", err)
 	}
@@ -2639,10 +2770,14 @@ func verifyManifestPath(file *os.File, snapshot os.FileInfo) error {
 // redirect the write to the replacement. Check the path again after writing
 // so a fix written to a detached file does not count as applied.
 func writeFixesToFile(file *os.File, snapshot os.FileInfo, content string) error {
+	return writeFixesToFileWithRoot(file, snapshot, content, nil, "")
+}
+
+func writeFixesToFileWithRoot(file *os.File, snapshot os.FileInfo, content string, sourceRoot *os.Root, reportedPath string) error {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("error positioning manifest for writing: %w", err)
 	}
-	if err := verifyManifestSnapshot(file, snapshot); err != nil {
+	if err := verifyManifestSnapshotWithRoot(file, snapshot, sourceRoot, reportedPath); err != nil {
 		return err
 	}
 	if err := file.Truncate(0); err != nil {
@@ -2652,7 +2787,7 @@ func writeFixesToFile(file *os.File, snapshot os.FileInfo, content string) error
 		return fmt.Errorf("error writing fixes to file: %w", err)
 	}
 
-	return verifyManifestPath(file, snapshot)
+	return verifyManifestPathWithRoot(file, snapshot, sourceRoot, reportedPath)
 }
 
 // outputTree writes fixed copies under --output-dir.
@@ -2794,6 +2929,21 @@ func (h *FixHandler) DeclineResources(declined []ResourceFixInfo) {
 // partialReasonPrefix marks the reason of a control that some, but not all, of
 // whose failed paths produced an expression.
 const partialReasonPrefix = "partial: "
+
+// noAutoFixReason is the reason of a control none of whose failed paths
+// produced an expression of its own.
+const noAutoFixReason = "no auto-fix available for this control"
+
+// partlyCoveredReason is the reason of a control that is not fully covered,
+// but some of whose failed paths another control's planned edit covers: that
+// edit is applied, so the control is partially remediated.
+func partlyCoveredReason(reason string) string {
+	const covered = "another control's planned edit covers some failed paths; "
+	if reason == noAutoFixReason {
+		return partialReasonPrefix + covered + "no auto-fix available for the rest"
+	}
+	return partialReasonPrefix + covered + reason
+}
 
 // withoutReason copies an unfixed-control entry as the fixed record it would
 // have been, with no reason.

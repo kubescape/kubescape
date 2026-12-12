@@ -61,6 +61,18 @@ type Inputs struct {
 	// is not known here, so Sources is empty; a caller that listed these APIs
 	// itself records it there.
 	UnsupportedPolicies networkpolicy.UnsupportedPolicies
+	// CiliumPolicies are the Cilium policies found in the resource map, those
+	// the networkpolicy package can evaluate and those it cannot. Attach them
+	// with networkpolicy.Index.WithCiliumPolicies, together with
+	// UnsupportedPolicies in either order: a Cilium policy listed in both is
+	// evaluated or scoped by the former, not widened by the latter.
+	CiliumPolicies networkpolicy.CiliumPolicies
+	// CalicoPolicies are the Calico policies found in the resource map, those
+	// the networkpolicy package can evaluate and those it cannot. Attach them
+	// with networkpolicy.Index.WithCalicoPolicies, together with
+	// UnsupportedPolicies in either order: a Calico policy listed in both is
+	// evaluated or scoped by the former, not widened by the latter.
+	CalicoPolicies networkpolicy.CalicoPolicies
 
 	// RBAC engine. Callers MUST check RBACUnavailable before evaluation;
 	// conflicting definitions remain present for diagnosis, not authorization.
@@ -89,6 +101,9 @@ func CollectInputs(resources map[string]workloadinterface.IMetadata) Inputs {
 	for _, e := range unsupportedErrs {
 		inp.Warnings = append(inp.Warnings, "networkpolicy: "+e.Error())
 	}
+	// Its errors repeat the ones above, so they are not reported twice.
+	inp.CiliumPolicies, _ = networkpolicy.CiliumPoliciesFromResources(resources)
+	inp.CalicoPolicies = networkpolicy.CalicoPoliciesFromResources(resources)
 	resources = supportedInputResources(resources)
 	malformedNamespaces := make(map[string]bool)
 	for _, res := range resources {

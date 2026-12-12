@@ -2,9 +2,11 @@ package lsp
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -227,5 +229,273 @@ func TestAFindingAfterAnEmptyDocumentIsOnItsOwnResource(t *testing.T) {
 			assert.Contains(t, ds[0].Message, "(Pod/c)")
 			assert.GreaterOrEqual(t, int(ds[0].Range.Start.Line), podC, "the finding is on Pod/c's lines")
 		})
+	}
+}
+
+type externalScannerFunc func(context.Context, core.LocalInput) (*core.ScanResult, error)
+
+func (f externalScannerFunc) Scan(ctx context.Context, in core.LocalInput) (*core.ScanResult, error) {
+	return f(ctx, in)
+}
+
+func TestScanWith_ExternalScannerWithoutFinalizerRetainsDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(podManifest("a", false)), 0o600))
+
+	realRes, err := realScanner(t).Scan(context.Background(), core.LocalInput{Paths: []string{dir}})
+	require.NoError(t, err)
+
+	// Simulate an external Scanner implementation that returns a ScanResult
+	// with populated Session/Coverage without setting the unexported finalize.
+	custom := externalScannerFunc(func(context.Context, core.LocalInput) (*core.ScanResult, error) {
+		return &core.ScanResult{
+			Session:  realRes.Session,
+			Coverage: realRes.Coverage,
+		}, nil
+	})
+
+	out, err := scanWith(custom)(context.Background(), []string{dir})
+	require.NoError(t, err)
+	assert.NotEmpty(t, out.byFile[path], "diagnostics must be retained")
+	assert.NotEmpty(t, out.findings[path], "hover findings must be retained")
+	assert.Nil(t, out.reportBytes, "quick-fix report bytes must be omitted when serialization fails")
+	require.ErrorContains(t, out.reportErr, "missing finalizer")
+
+	_, jsonErr := (&core.ScanResult{Session: realRes.Session}).JSON()
+	require.ErrorContains(t, jsonErr, "missing finalizer")
+}
+
+func TestSession_ExternalScannerWithoutFinalizer_SurfacesWarningAndSkipsCodeActions(t *testing.T) {
+	scanner := realScanner(t)
+	custom := externalScannerFunc(func(ctx context.Context, in core.LocalInput) (*core.ScanResult, error) {
+		res, scanErr := scanner.Scan(ctx, in)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		return &core.ScanResult{
+			Session:  res.Session,
+			Coverage: res.Coverage,
+		}, nil
+	})
+
+	s := startSessionWith(t, scanWith(custom), nil)
+	s.start()
+	path, docURI := s.manifest("pod.yaml")
+	content := podManifest("a", false)
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	s.openWith(docURI, 1, content)
+	s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": docURI}})
+
+	var gotDiags, gotWarning bool
+	for !gotDiags || !gotWarning {
+		m := s.next()
+		switch m["method"] {
+		case "textDocument/publishDiagnostics":
+			params := m["params"].(map[string]any)
+			if params["uri"] == docURI {
+				diags := params["diagnostics"].([]any)
+				assert.NotEmpty(t, diags)
+				gotDiags = true
+			}
+		case "window/showMessage":
+			params := m["params"].(map[string]any)
+			assert.EqualValues(t, protocol.MessageTypeWarning, params["type"])
+			assert.Contains(t, params["message"], "quick fixes are unavailable")
+			assert.Contains(t, params["message"], "missing finalizer")
+			gotWarning = true
+		}
+	}
+
+	resp := s.call("textDocument/codeAction", map[string]any{
+		"textDocument": map[string]any{"uri": docURI},
+		"range": map[string]any{
+			"start": map[string]any{"line": 0, "character": 0},
+			"end":   map[string]any{"line": 0, "character": 0},
+		},
+		"context": map[string]any{"diagnostics": []any{}},
+	})
+	assert.Nil(t, resp["error"])
+	assert.Empty(t, resp["result"])
+}
+
+func TestSession_ExternalScannerWithoutFinalizer_WarnsOnceAcrossRepeatedScans(t *testing.T) {
+	scanner := realScanner(t)
+	custom := externalScannerFunc(func(ctx context.Context, in core.LocalInput) (*core.ScanResult, error) {
+		res, scanErr := scanner.Scan(ctx, in)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		return &core.ScanResult{
+			Session:  res.Session,
+			Coverage: res.Coverage,
+		}, nil
+	})
+	baseScan := scanWith(custom)
+
+	// Scans 1 and 2 return the same "missing finalizer" serialization error.
+	// Scan 3 returns a distinct serialization error; because the coordinator
+	// runs scans sequentially on one goroutine and notifications arrive FIFO,
+	// receiving scan 3's warning guarantees scan 2's warning decision has
+	// already completed and flushed before we assert.
+	var scanCount atomic.Int32
+	scanFn := func(ctx context.Context, paths []string) (scanFindings, error) {
+		out, err := baseScan(ctx, paths)
+		if err != nil {
+			return out, err
+		}
+		if scanCount.Add(1) >= 3 {
+			out.reportErr = errors.New("distinct serialization failure")
+		}
+		return out, nil
+	}
+
+	s := startSessionWith(t, scanFn, nil)
+	s.start()
+	path, docURI := s.manifest("pod.yaml")
+	content := podManifest("a", false)
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	s.openWith(docURI, 1, content)
+
+	// First save produces diagnostics and one "missing finalizer" warning.
+	s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": docURI}})
+	missingFinalizerWarnings := 0
+	var gotFirstDiags bool
+	for !gotFirstDiags || missingFinalizerWarnings == 0 {
+		m := s.next()
+		switch m["method"] {
+		case "textDocument/publishDiagnostics":
+			params := m["params"].(map[string]any)
+			if params["uri"] == docURI {
+				assert.NotEmpty(t, params["diagnostics"].([]any))
+				gotFirstDiags = true
+			}
+		case "window/showMessage":
+			params := m["params"].(map[string]any)
+			assert.EqualValues(t, protocol.MessageTypeWarning, params["type"])
+			assert.Contains(t, params["message"], "missing finalizer")
+			missingFinalizerWarnings++
+		}
+	}
+	require.Equal(t, 1, missingFinalizerWarnings)
+
+	// Second save hits the same "missing finalizer" error: diagnostics are
+	// republished, and no duplicate warning should be emitted.
+	s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": docURI}})
+	var gotSecondDiags bool
+	for !gotSecondDiags {
+		m := s.next()
+		switch m["method"] {
+		case "textDocument/publishDiagnostics":
+			params := m["params"].(map[string]any)
+			if params["uri"] == docURI {
+				assert.NotEmpty(t, params["diagnostics"].([]any))
+				gotSecondDiags = true
+			}
+		case "window/showMessage":
+			params := m["params"].(map[string]any)
+			if strings.Contains(params["message"].(string), "missing finalizer") {
+				missingFinalizerWarnings++
+			}
+		}
+	}
+
+	// Third save triggers a distinct serialization error to fence completion of
+	// scan 2's reportSerializationFailure before checking warning counts.
+	s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": docURI}})
+	var gotFenceWarning bool
+	for !gotFenceWarning {
+		m := s.next()
+		if m["method"] != "window/showMessage" {
+			continue
+		}
+		params := m["params"].(map[string]any)
+		msg := params["message"].(string)
+		switch {
+		case strings.Contains(msg, "missing finalizer"):
+			missingFinalizerWarnings++
+		case strings.Contains(msg, "distinct serialization failure"):
+			assert.EqualValues(t, protocol.MessageTypeWarning, params["type"])
+			gotFenceWarning = true
+		}
+	}
+	assert.Equal(t, 1, missingFinalizerWarnings, "repeated identical serialization errors must produce only one client warning")
+}
+
+func TestCoordinator_SerializationWarningDeduplicatedAndResetsAfterSuccess(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pod.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("kind: Pod\n"), 0o600))
+	docs := newDocumentStore()
+	docs.open(uriFromPath(path), path, 1, false)
+
+	diag := protocol.Diagnostic{
+		Range: protocol.Range{Start: protocol.Position{Line: 0, Character: 0}},
+		Code:  protocol.String("C-0017"),
+	}
+	steps := []scanFindings{
+		{
+			complete:  true,
+			byFile:    map[string][]protocol.Diagnostic{path: {diag}},
+			findings:  map[string][]fileFinding{path: {{Diagnostic: diag, ControlID: "C-0017"}}},
+			reportErr: errors.New("missing finalizer"),
+		},
+		{
+			complete:  true,
+			byFile:    map[string][]protocol.Diagnostic{path: {diag}},
+			findings:  map[string][]fileFinding{path: {{Diagnostic: diag, ControlID: "C-0017"}}},
+			reportErr: errors.New("missing finalizer"), // identical error: suppressed
+		},
+		{
+			complete:  true,
+			byFile:    map[string][]protocol.Diagnostic{path: {diag}},
+			findings:  map[string][]fileFinding{path: {{Diagnostic: diag, ControlID: "C-0017"}}},
+			reportErr: errors.New("marshal failed"), // distinct error: shown
+		},
+		{
+			complete:    true,
+			byFile:      map[string][]protocol.Diagnostic{path: {diag}},
+			findings:    map[string][]fileFinding{path: {{Diagnostic: diag, ControlID: "C-0017"}}},
+			reportBytes: []byte(`{}`), // finalized report succeeds: resets deduplication
+		},
+		{
+			complete:  true,
+			byFile:    map[string][]protocol.Diagnostic{path: {diag}},
+			findings:  map[string][]fileFinding{path: {{Diagnostic: diag, ControlID: "C-0017"}}},
+			reportErr: errors.New("marshal failed"), // recurs after success: shown again
+		},
+	}
+
+	var shown []*protocol.ShowMessageParams
+	idx := 0
+	coord := newCoordinator(docs, []string{filepath.Dir(path)}, func(context.Context, []string) (scanFindings, error) {
+		f := steps[idx]
+		idx++
+		return f, nil
+	}, func(context.Context, *protocol.PublishDiagnosticsParams) error { return nil })
+	coord.notify = func(_ context.Context, p *protocol.ShowMessageParams) error {
+		shown = append(shown, p)
+		return nil
+	}
+
+	want := []struct {
+		shown   bool
+		message string
+	}{
+		{true, "missing finalizer"},
+		{false, ""},
+		{true, "marshal failed"},
+		{false, ""},
+		{true, "marshal failed"},
+	}
+	for i, w := range want {
+		before := len(shown)
+		coord.scanOnce(context.Background())
+		if !w.shown {
+			assert.Len(t, shown, before, "scan %d: no duplicate warning should be shown", i)
+			continue
+		}
+		require.Len(t, shown, before+1, "scan %d: one warning should be shown", i)
+		assert.Equal(t, protocol.MessageTypeWarning, shown[before].Type, "scan %d", i)
+		assert.Contains(t, shown[before].Message, w.message, "scan %d", i)
 	}
 }

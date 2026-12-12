@@ -242,7 +242,7 @@ func TestResourceNames_BindRoleRespectsRestrictionAndScope(t *testing.T) {
 				{Namespace: "prod", Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"roles"}, []string{"bind"}, tt.names)},
 				{Namespace: "prod", Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"rolebindings"}, []string{"create"}, nil)},
 			}
-			edges := idx.bindVerbEdges(rules)
+			edges := idx.bindVerbEdges(Subject{}, rules, nil)
 			if len(edges) != tt.count {
 				t.Fatalf("edges = %+v, want %d", edges, tt.count)
 			}

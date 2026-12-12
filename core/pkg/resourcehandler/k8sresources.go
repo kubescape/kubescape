@@ -237,6 +237,13 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 		cautils.StopSpinner()
 		return nil, nil, nil, nil, err
 	}
+	// Context kinds were listed without --label-selector; the ones it does not
+	// match are evaluated but not reported.
+	context, err = applyLabelSelectorContext(allResources, scanInfo.LabelSelector, context)
+	if err != nil {
+		cautils.StopSpinner()
+		return nil, nil, nil, nil, err
+	}
 	sessionObj.KindFilterContext = context
 	metrics.UpdateKubernetesResourcesCount(ctx, int64(len(allResources)))
 	if needsSupplementalCELNamespaces(scanInfo, sessionObj.Policies) {
@@ -552,7 +559,7 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		// Partition each object as the pager yields it: cluster-scoped objects
 		// land in the resident batch, while namespaced objects are spilled to
 		// the partition store rather than held on the Go heap.
-		selectorErrs, sinkErr := k8sHandler.pullSingleResourceInto(ctx, &gvr, scanInfo.LabelSelector, qr.FieldSelectors, globalFieldSelectors, qr.Namespaced, func(obj *unstructured.Unstructured) error {
+		selectorErrs, sinkErr := k8sHandler.pullSingleResourceInto(ctx, &gvr, labelSelectorForQuery(qr, scanInfo.LabelSelector), qr.FieldSelectors, globalFieldSelectors, qr.Namespaced, func(obj *unstructured.Unstructured) error {
 			metaObj := objectsenvelopes.NewObject(obj.Object)
 			if metaObj == nil {
 				// Same drop as ConvertMapListToMeta: an object no envelope
@@ -688,6 +695,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 	}
 
 	residentContext, err := applyKindFilter(resident.K8SResources, resident.AllResources, scanInfo, sessionObj.SingleResourceScan)
+	if err != nil {
+		return err
+	}
+	residentContext, err = applyLabelSelectorContext(resident.AllResources, scanInfo.LabelSelector, residentContext)
 	if err != nil {
 		return err
 	}
@@ -841,6 +852,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		if err != nil {
 			return err
 		}
+		batchContext, err = applyLabelSelectorContext(batch.AllResources, scanInfo.LabelSelector, batchContext)
+		if err != nil {
+			return err
+		}
 		batch.KindFilterContext = batchContext
 
 		addNamespaceResourceCounts(ctx, batch.AllResources, mapNamespaceToNumberOfResources, residentCountedIDs, batchContext)
@@ -919,7 +934,7 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 	// not 'list') and respects RBAC resourceNames restrictions.
 	if !isNamespaced || resource.GetNamespace() != "" {
 		targetNS := resource.GetNamespace()
-		if targetNS == "" && gvr.Resource == "namespaces" {
+		if targetNS == "" && isCoreNamespaceResource(&gvr) {
 			targetNS = resource.GetName()
 		}
 		if globalFieldSelector != nil && !globalFieldSelector.AllowsNamespace(&gvr, targetNS, resolved[0].namespaced) {
@@ -935,7 +950,7 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 		if err == nil {
 			if globalFieldSelector != nil {
 				objNS := uObj.GetNamespace()
-				if objNS == "" && gvr.Resource == "namespaces" {
+				if objNS == "" && isCoreNamespaceResource(&gvr) {
 					objNS = uObj.GetName()
 				}
 				if !globalFieldSelector.AllowsNamespace(&gvr, objNS, resolved[0].namespaced) {
@@ -968,10 +983,14 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 	// For namespaced resources where namespace is omitted (cluster-wide search across all namespaces),
 	// or as a fallback if Get failed, search via List using field selectors.
 	fieldSelectors := getNameFieldSelectorString(resource.GetName(), FieldSelectorsEqualsOperator)
-	if resource.GetNamespace() != "" && isNamespaced {
-		fieldSelectors = combineFieldSelectors(fieldSelectors, getNamespaceFieldSelectorString(resource.GetNamespace(), FieldSelectorsEqualsOperator))
+	listSelector, listScope := globalFieldSelector, resolved[0].namespaced
+	if namespace := resource.GetNamespace(); namespace != "" && isNamespaced {
+		// The target passed the namespace eligibility check above. Use its
+		// namespaced endpoint so LIST is authorized in that namespace.
+		listSelector = NewIncludeSelector(namespace)
+		listScope = &isNamespaced
 	}
-	result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, "", fieldSelectors, globalFieldSelector, resolved[0].namespaced)
+	result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, "", fieldSelectors, listSelector, listScope)
 	if len(result) == 0 && len(selectorErrs) > 0 {
 		return nil, fmt.Errorf("failed to get resource %s, reason: %w", k8sinterface.GetReadableID(resource), selectorErrs[0].err)
 	}
@@ -1268,68 +1287,70 @@ func (k8sHandler *K8sResourceHandler) pullResources(ctx context.Context, queryab
 		wg sync.WaitGroup
 	)
 
-	sem := make(chan struct{}, k8sHandler.getMaxParallelPulls())
+	recordCanceled := func(qr QueryableResource, err error) {
+		mu.Lock()
+		failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{gvr: qr.GroupVersionResourceTriplet, err: err}
+		mu.Unlock()
+	}
+	pull := func(qr QueryableResource) {
+		if err := ctx.Err(); err != nil {
+			recordCanceled(qr, err)
+			return
+		}
+		apiGroup, apiVersion, resource := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
+		gvr := schema.GroupVersionResource{Group: apiGroup, Version: apiVersion, Resource: resource}
+		result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, labelSelectorForQuery(qr, labelSelector), qr.FieldSelectors, globalFieldSelectors, qr.Namespaced)
+		if err := ctx.Err(); err != nil {
+			recordCanceled(qr, err)
+			return
+		}
 
-	for key := range queryableResources {
-		qr := queryableResources[key]
-		wg.Add(1)
-		go func(qr QueryableResource) {
-			defer wg.Done()
-
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				mu.Lock()
-				failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{
-					gvr: qr.GroupVersionResourceTriplet,
-					err: ctx.Err(),
-				}
-				mu.Unlock()
-				return
-			}
-			defer func() { <-sem }()
-
-			apiGroup, apiVersion, resource := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
-			gvr := schema.GroupVersionResource{Group: apiGroup, Version: apiVersion, Resource: resource}
-			result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, labelSelector, qr.FieldSelectors, globalFieldSelectors, qr.Namespaced)
-			if err := ctx.Err(); err != nil {
-				mu.Lock()
-				failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{
-					gvr: qr.GroupVersionResourceTriplet,
-					err: err,
-				}
-				mu.Unlock()
-				return
-			}
-
-			if failures := classifySelectorFailures(qr.GroupVersionResourceTriplet, selectorErrs); len(failures) > 0 {
-				mu.Lock()
-				for k, v := range failures {
-					failedQueries[k] = v
-				}
-				mu.Unlock()
-			}
-
-			if len(result) == 0 && len(selectorErrs) > 0 {
-				return
-			}
-
-			metaObjs := ConvertMapListToMeta(k8sinterface.ConvertUnstructuredSliceToMap(result))
-			ids := workloadinterface.ListMetaIDs(metaObjs)
-
+		if failures := classifySelectorFailures(qr.GroupVersionResourceTriplet, selectorErrs); len(failures) > 0 {
 			mu.Lock()
-			for j := range metaObjs {
-				allResources[metaObjs[j].GetID()] = metaObjs[j]
-			}
-			gvrKey := qr.GroupVersionResourceTriplet
-			if _, ok := k8sResources[gvrKey]; !ok {
-				k8sResources[gvrKey] = ids
-			} else {
-				k8sResources[gvrKey] = append(k8sResources[gvrKey], ids...)
+			for k, v := range failures {
+				failedQueries[k] = v
 			}
 			mu.Unlock()
-		}(qr)
+		}
+
+		if len(result) == 0 && len(selectorErrs) > 0 {
+			return
+		}
+
+		metaObjs := ConvertMapListToMeta(k8sinterface.ConvertUnstructuredSliceToMap(result))
+		ids := workloadinterface.ListMetaIDs(metaObjs)
+
+		mu.Lock()
+		for j := range metaObjs {
+			allResources[metaObjs[j].GetID()] = metaObjs[j]
+		}
+		gvrKey := qr.GroupVersionResourceTriplet
+		if _, ok := k8sResources[gvrKey]; !ok {
+			k8sResources[gvrKey] = ids
+		} else {
+			k8sResources[gvrKey] = append(k8sResources[gvrKey], ids...)
+		}
+		mu.Unlock()
 	}
+
+	// Bound the workers as well as the simultaneous LIST calls. The unbuffered
+	// channel leaves queued resource types in the existing query map.
+	jobs := make(chan QueryableResource)
+	for range min(k8sHandler.getMaxParallelPulls(), len(queryableResources)) {
+		wg.Go(func() {
+			for qr := range jobs {
+				pull(qr)
+			}
+		})
+	}
+	for _, qr := range queryableResources {
+		select {
+		case jobs <- qr:
+		case <-ctx.Done():
+			recordCanceled(qr, ctx.Err())
+		}
+	}
+	close(jobs)
 
 	wg.Wait()
 	dedupeServedVersionAliases(k8sResources, allResources)
@@ -1517,6 +1538,9 @@ func (k8sHandler *K8sResourceHandler) pullSingleResourceInto(ctx context.Context
 	fieldSelectors := make([]string, len(queryNamespaces))
 	if len(queryNamespaces) == 0 {
 		fieldSelectors = fieldSelector.GetNamespacesSelectors(resource, namespaced)
+		if len(fieldSelectors) == 0 {
+			return []selectorFailure{{err: fmt.Errorf("cannot apply namespace filters to %s: unknown resource scope", resource)}}, nil
+		}
 	}
 
 	for i := range fieldSelectors {

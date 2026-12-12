@@ -3,12 +3,16 @@ package armo_builtins
 
 import rego.v1
 
-# creating a pod in a privileged namespace lets the subject set
+# creating a pod or job in a privileged namespace lets the subject set
 # spec.serviceAccountName to any SA in that namespace and inherit its token
 deny contains msga if {
+	workload := [
+		{"name": "pods", "api_groups": ["", "*"], "resources": ["pods", "*"]},
+		{"name": "jobs", "api_groups": ["batch", "*"], "resources": ["jobs", "*"]},
+	][_]
 	verbs := ["create", "*"]
-	api_groups := ["", "*"]
-	resources := ["pods", "*"]
+	api_groups := workload.api_groups
+	resources := workload.resources
 
 	subjectVector := input[_]
 	role := subjectVector.relatedObjects[i]
@@ -19,22 +23,22 @@ deny contains msga if {
 
 	# A top-level create is authorized with the empty name, since the object has
 	# no name at authorization time, so an entry narrowed to other names grants no
-	# plain pod creation. Server-side apply is the exception (see creates_pods).
-	# Updating an existing pod is no substitute: spec.serviceAccountName is
-	# immutable once the pod exists.
-	creates_pods(role, rule)
+	# plain creation. Server-side apply is the exception (see creates_workload).
+	# Updating an existing Pod or Job is no substitute: a Pod's serviceAccountName
+	# and a Job's pod template are immutable once created.
+	creates_workload(role, rule, workload)
 
 	subject := rolebinding.subjects[k]
 	is_same_subjects(subjectVector, subject)
 
 	create_paths := matched_paths(rule, i, j, k, p, verbs, api_groups, resources)
 	finalpath := array.concat(create_paths, [path |
-		some path in apply_patch_paths(role, rule, i)
+		some path in apply_patch_paths(role, rule, i, workload)
 		not path in create_paths
 	])
 
 	msga := {
-		"alertMessage": sprintf("Subject: %s-%s can create pods in privileged namespaces and assign them any service account", [subjectVector.kind, subjectVector.name]),
+		"alertMessage": sprintf("Subject: %s-%s can create %s in privileged namespaces and assign them any service account", [subjectVector.kind, subjectVector.name, workload.name]),
 		"alertScore": 9,
 		"packagename": "armo_builtins",
 		"reviewPaths": finalpath,
@@ -53,7 +57,7 @@ deny contains msga if {
 	# each API group is paired with the pod controllers it actually owns, so a
 	# rule such as apiGroups:[apps] + resources:[cronjobs] is not matched
 	controller := [
-		{"api_groups": ["batch", "*"], "resources": ["cronjobs", "jobs", "*"]},
+		{"api_groups": ["batch", "*"], "resources": ["cronjobs", "*"]},
 		{"api_groups": ["apps", "*"], "resources": ["daemonsets", "statefulsets", "deployments", "replicasets", "*"]},
 		{"api_groups": ["", "*"], "resources": ["replicationcontrollers", "*"]},
 	][_]
@@ -85,42 +89,42 @@ deny contains msga if {
 	}
 }
 
-# A pod is created either by a plain create, which needs an entry that admits
+# A Pod or Job is created either by a plain create, which needs an entry that admits
 # the empty name, or through server-side apply. Apply creates a missing object
 # with a patch request, and the API server authorizes that create with the
-# object's own name, so create and patch on pods reach a named pod even when
-# both are narrowed with resourceNames. The new pod can then name any service
-# account in the namespace. issue-token-secrets-v1, approve-csr-v1 and
+# object's own name, so create and patch on Pods or Jobs reach a named object even
+# when both are narrowed with resourceNames. The new Pod or Job can then name any
+# service account in the namespace. issue-token-secrets-v1, approve-csr-v1 and
 # create-persistentvolumes-v1 accept the same route. Only entries of this role
 # are paired, the same limitation those rules accept.
-creates_pods(_, rule) if grants_unnamed_requests(rule)
+creates_workload(_, rule, _) if grants_unnamed_requests(rule)
 
-creates_pods(role, rule) if {
+creates_workload(role, rule, workload) if {
 	some patch_rule in role.rules
-	pod_patch_rule(patch_rule)
+	workload_patch_rule(patch_rule, workload)
 	names_overlap(rule, patch_rule)
 }
 
-pod_patch_rule(rule) if {
-	rule.apiGroups[_] in {"", "*"}
-	rule.resources[_] in {"pods", "*"}
+workload_patch_rule(rule, workload) if {
+	rule.apiGroups[_] in workload.api_groups
+	rule.resources[_] in workload.resources
 	rule.verbs[_] in {"patch", "*"}
 }
 
 # The patch entries that make a narrowed create reachable are evidence too. A
 # plain create needs no patch, so none is reported then.
-apply_patch_paths(role, rule, i) := [] if {
+apply_patch_paths(role, rule, i, workload) := [] if {
 	grants_unnamed_requests(rule)
 } else := paths if {
 	paths := sort([path |
 		some q
 		patch_rule := role.rules[q]
-		pod_patch_rule(patch_rule)
+		workload_patch_rule(patch_rule, workload)
 		names_overlap(rule, patch_rule)
 		some field, values in {
-			"resources": {"pods", "*"},
+			"resources": workload.resources,
 			"verbs": {"patch", "*"},
-			"apiGroups": {"", "*"},
+			"apiGroups": workload.api_groups,
 		}
 		value := patch_rule[field][l]
 		value in values
@@ -128,28 +132,28 @@ apply_patch_paths(role, rule, i) := [] if {
 	])
 }
 
-# The create and the patch have to reach one common pod name: create on "a" and
-# patch on "b" cannot create either pod. An unrestricted patch reaches whatever
-# valid pod name the create admits. Names are literal, as RBAC has no wildcard
+# The create and the patch have to reach one common object name: create on "a" and
+# patch on "b" cannot create either object. An unrestricted patch reaches whatever
+# valid name the create admits. Names are literal, as RBAC has no wildcard
 # form for resourceNames. Candidate names must be valid RFC 1123 DNS subdomains
 # (e.g. not wildcard patterns like "debug-*", empty string, or uppercase), as
-# invalid names can never correspond to a pod created via server-side apply.
+# invalid names can never correspond to a Pod or Job created via server-side apply.
 names_overlap(create_rule, patch_rule) if {
 	unrestricted_rule(patch_rule)
 	some name in create_rule.resourceNames
-	is_valid_pod_name(name)
+	is_valid_object_name(name)
 }
 
 names_overlap(create_rule, patch_rule) if {
 	some name in create_rule.resourceNames
-	is_valid_pod_name(name)
+	is_valid_object_name(name)
 	name in patch_rule.resourceNames
 }
 
-# A valid Kubernetes pod name must conform to RFC 1123 DNS subdomain format:
+# A valid Kubernetes Pod or Job name must conform to RFC 1123 DNS subdomain format:
 # lower-case alphanumeric characters, '-' or '.', up to 253 characters,
 # and must start and end with an alphanumeric character.
-is_valid_pod_name(name) if {
+is_valid_object_name(name) if {
 	is_string(name)
 	count(name) > 0
 	count(name) <= 253
@@ -160,7 +164,7 @@ is_valid_pod_name(name) if {
 #
 # Narrowing an entry with resourceNames does not protect the named controller:
 # update/patch on it still reach spec.template.spec.serviceAccountName, so the
-# subject can repoint an existing Deployment/DaemonSet/Job at an
+# subject can repoint an existing Deployment/DaemonSet/CronJob at an
 # admin-equivalent SA. create is reachable only when the entry admits the empty
 # name a top-level create is authorized with, and update/patch only when it
 # admits the name of an object, which is never empty.

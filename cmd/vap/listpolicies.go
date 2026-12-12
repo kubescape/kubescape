@@ -12,9 +12,9 @@ import (
 
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
-	"github.com/jwalton/gchalk"
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/csvsafe"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/spf13/cobra"
 	"sigs.k8s.io/yaml"
 )
@@ -76,6 +76,8 @@ func getListPoliciesCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&format, "format", "f", formatPretty, fmt.Sprintf("output format. supported: %s", strings.Join(quoted(listPoliciesFormats), "/")))
 	cmd.Flags().BoolVar(&controlsOnly, "controls-only", false, "Only list policies that implement a Kubescape control")
 	cmd.Flags().StringVarP(&outputFile, "output", "o", "", "Write output to file instead of stdout")
+
+	registerVapListPoliciesCompletions(cmd)
 
 	return cmd
 }
@@ -155,7 +157,8 @@ func runListPolicies(out io.Writer, format string, controlsOnly bool) error {
 }
 
 func prettyPrintPolicies(out io.Writer, entries []policyListEntry) {
-	colored := shouldColor(out)
+	colored := termcolor.Enabled(out)
+	chalk := termcolor.Builder(colored)
 
 	policyTable := table.NewWriter()
 	policyTable.SetOutputMirror(out)
@@ -173,11 +176,11 @@ func prettyPrintPolicies(out io.Writer, entries []policyListEntry) {
 
 	if colored {
 		policyTable.AppendHeader(table.Row{
-			gchalk.WithBrightWhite().Bold("Control ID"),
-			gchalk.WithBrightWhite().Bold("Policy"),
-			gchalk.WithBrightWhite().Bold("Params"),
-			gchalk.WithBrightWhite().Bold("On error"),
-			gchalk.WithBrightWhite().Bold("Resources"),
+			chalk.WithBrightWhite().Bold("Control ID"),
+			chalk.WithBrightWhite().Bold("Policy"),
+			chalk.WithBrightWhite().Bold("Params"),
+			chalk.WithBrightWhite().Bold("On error"),
+			chalk.WithBrightWhite().Bold("Resources"),
 		})
 	} else {
 		policyTable.AppendHeader(table.Row{"Control ID", "Policy", "Params", "On error", "Resources"})
@@ -190,15 +193,15 @@ func prettyPrintPolicies(out io.Writer, entries []policyListEntry) {
 		if colored {
 			if entry.ControlID != "" {
 				if entry.DuplicateControl {
-					ctrlID = gchalk.WithBrightCyan().Bold(entry.ControlID) + " (duplicate)"
+					ctrlID = chalk.WithBrightCyan().Bold(entry.ControlID) + " (duplicate)"
 				} else {
-					ctrlID = gchalk.WithBrightCyan().Bold(entry.ControlID)
+					ctrlID = chalk.WithBrightCyan().Bold(entry.ControlID)
 				}
 			}
 			if entry.TakesParams {
-				params = gchalk.WithGreen().Bold("yes")
+				params = chalk.WithGreen().Bold("yes")
 			} else {
-				params = gchalk.WithRed().Bold("no")
+				params = chalk.WithRed().Bold("no")
 			}
 		}
 

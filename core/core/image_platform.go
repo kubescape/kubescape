@@ -50,7 +50,7 @@ func buildNodePlatformIndexFromCatalog(catalog cautils.ResourceCatalog) map[stri
 		return index
 	}
 	catalog.ForEach(func(_ string, resource workloadinterface.IMetadata) bool {
-		if resource == nil || !strings.EqualFold(resource.GetKind(), "Node") {
+		if resource == nil || resource.GetApiVersion() != "v1" || !strings.EqualFold(resource.GetKind(), "Node") {
 			return true
 		}
 		if platform := platformFromNode(resource); platform != "" {
@@ -140,8 +140,19 @@ func selectWorkloadPlatforms(workload *workloadinterface.Workload, nodePlatforms
 			platforms: platforms, constrained: true, skipUnavailable: len(platforms) > 1,
 		}
 	}
-
+	// An explicit nodeName is a hard scheduling decision. If that Node was not
+	// collected and the workload does not provide a complete platform fallback,
+	// do not substitute every other observed Node platform. With no observed
+	// Node platform at all (a file scan, or a scan that collected no labelled
+	// Node) there is nothing to substitute: keep the image provider's default
+	// platform, as for a Pod without nodeName. A Pod that declares its OS
+	// (spec.os.name) without a complete platform is the exception: the default
+	// platform may not be that OS, so it stays an error.
 	observed := uniqueNodePlatforms(nodePlatforms)
+	if podSpec.NodeName != "" && (len(observed) > 0 || podOSName(podSpec) != "") {
+		return workloadPlatformSelection{constrained: true}
+	}
+
 	filtered, constrained := filterObservedPlatforms(podSpec, nodePlatforms)
 	if constrained {
 		return workloadPlatformSelection{

@@ -207,6 +207,56 @@ func TestTransformSession_NamespaceSummariesRedacted(t *testing.T) {
 	assert.Equal(t, cautils.ClusterScopedNamespace, clusterScoped, "the cluster-scoped marker must not be pseudonymized")
 }
 
+// TestTransformSession_TerraformLocationsRekeyed covers the map printers use
+// to resolve a Terraform failing block. It is keyed by resource ID, so
+// anonymizing the resources without re-keying it makes every line/column
+// lookup miss - SARIF related locations read this map directly instead of
+// opening a manifest, so the location data would be lost even though it
+// carries no identity that --hide/--encrypt need to remove.
+func TestTransformSession_TerraformLocationsRekeyed(t *testing.T) {
+	pod := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "my-secret-pod",
+			"namespace": "my-secret-ns",
+		},
+	})
+	oldID := pod.GetID()
+	location := cautils.SourceLocation{Line: 12, Column: 3}
+
+	session := &cautils.OPASessionObj{
+		AllResources:             map[string]workloadinterface.IMetadata{oldID: pod},
+		ResourcesResult:          make(map[string]resourcesresults.Result),
+		ResourceSource:           make(map[string]reporthandling.Source),
+		ResourcesPrioritized:     make(map[string]prioritization.PrioritizedResource),
+		ResourceAttackTracks:     make(map[string][]v1alpha1.IAttackTrack),
+		TerraformSourceLocations: map[string]cautils.SourceLocation{oldID: location},
+	}
+
+	err := transformSession(session, NewMapping(), NewMappingTransformer())
+	require.NoError(t, err)
+
+	catalog := session.GetCatalog()
+	require.NotNil(t, catalog)
+
+	var newID string
+	catalog.ForEach(func(id string, _ workloadinterface.IMetadata) bool {
+		newID = id
+		return false
+	})
+	require.NotEmpty(t, newID)
+	assert.NotEqual(t, oldID, newID)
+
+	require.Len(t, session.TerraformSourceLocations, 1)
+
+	transformed, ok := session.TerraformSourceLocations[newID]
+	require.True(t, ok, "terraform location must follow the anonymized resource ID")
+	assert.Equal(t, location.Line, transformed.Line)
+	assert.Equal(t, location.Column, transformed.Column)
+	assert.NotContains(t, session.TerraformSourceLocations, oldID)
+}
+
 // TestTransformSession_PaddedNamespaceMatchesNamespaceSummary tests that a resource
 // with padded namespace (" prod ") gets the same pseudonym as the trimmed namespace
 // summary ("prod"), preserving the join contract.
@@ -854,6 +904,74 @@ func TestTransformSession_RepoContextMetadata(t *testing.T) {
 		assert.Contains(t, repo.LastCommit.CommitterName, "git-")
 		assert.Contains(t, repo.LastCommit.CommitterEmail, "git-")
 		assert.Contains(t, repo.LastCommit.Message, "git-")
+	}
+}
+
+// TestTransformSession_ScanMetadataRedacted covers the scope and policy files
+// a report records in scanMetadata. Everywhere else in a hidden report the
+// namespaces are pseudonymized and local paths (filePath, basePath) are
+// replaced, so scan metadata must not keep either in cleartext. The scan
+// contract restates the resolved namespace scope, so it must receive the same
+// pseudonyms rather than leaking the originals.
+func TestTransformSession_ScanMetadataRedacted(t *testing.T) {
+	scanMetadata := func() reporthandlingv2.ScanMetadata {
+		return reporthandlingv2.ScanMetadata{
+			ControlsInputs:     "/home/devjijo/.kubescape/controls-inputs.json",
+			UseExceptions:      "/home/devjijo/reports/exceptions.json",
+			IncludeNamespaces:  []string{"payments-prod"},
+			ExcludedNamespaces: []string{"kube-system"},
+			ScanContract: &reporthandlingv2.ScanContractMetadata{
+				Name: "repo-scan",
+				Effective: &reporthandlingv2.ScanContractEffectiveSettings{
+					Scope: &reporthandlingv2.ScanContractScope{
+						IncludeNamespaces: []string{"payments-prod"},
+						ExcludeNamespaces: []string{"kube-system"},
+					},
+				},
+			},
+		}
+	}
+
+	session := &cautils.OPASessionObj{
+		AllResources:         make(map[string]workloadinterface.IMetadata),
+		ResourcesResult:      make(map[string]resourcesresults.Result),
+		ResourceSource:       make(map[string]reporthandling.Source),
+		ResourcesPrioritized: make(map[string]prioritization.PrioritizedResource),
+		ResourceAttackTracks: make(map[string][]v1alpha1.IAttackTrack),
+
+		Metadata: &reporthandlingv2.Metadata{ScanMetadata: scanMetadata()},
+		Report: &reporthandlingv2.PostureReport{
+			Metadata: reporthandlingv2.Metadata{ScanMetadata: scanMetadata()},
+		},
+	}
+
+	err := transformSession(session, NewMapping(), NewMappingTransformer())
+	require.NoError(t, err)
+
+	for _, scan := range []*reporthandlingv2.ScanMetadata{
+		&session.Metadata.ScanMetadata,
+		&session.Report.Metadata.ScanMetadata,
+	} {
+		require.Len(t, scan.IncludeNamespaces, 1)
+		require.Len(t, scan.ExcludedNamespaces, 1)
+
+		assert.NotEqual(t, "payments-prod", scan.IncludeNamespaces[0])
+		assert.NotEqual(t, "kube-system", scan.ExcludedNamespaces[0])
+		assert.Contains(t, scan.IncludeNamespaces[0], "ns-")
+		assert.Contains(t, scan.ExcludedNamespaces[0], "ns-")
+
+		assert.NotEqual(t, "/home/devjijo/.kubescape/controls-inputs.json", scan.ControlsInputs)
+		assert.NotEqual(t, "/home/devjijo/reports/exceptions.json", scan.UseExceptions)
+		assert.Contains(t, scan.ControlsInputs, "file-")
+		assert.Contains(t, scan.UseExceptions, "file-")
+
+		require.NotNil(t, scan.ScanContract)
+		require.NotNil(t, scan.ScanContract.Effective)
+		require.NotNil(t, scan.ScanContract.Effective.Scope)
+
+		assert.Equal(t, scan.IncludeNamespaces, scan.ScanContract.Effective.Scope.IncludeNamespaces)
+		assert.Equal(t, scan.ExcludedNamespaces, scan.ScanContract.Effective.Scope.ExcludeNamespaces)
+		assert.Equal(t, "repo-scan", scan.ScanContract.Name)
 	}
 }
 

@@ -17,7 +17,6 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
-	"github.com/kubescape/storage/pkg/apis/softwarecomposition"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	spdxv1beta1 "github.com/kubescape/storage/pkg/generated/clientset/versioned/typed/softwarecomposition/v1beta1"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -36,7 +35,9 @@ import (
 // real connection attempt, while production always goes through this same
 // value instead of a per-call fallback.
 var newKsClient = func() (spdxv1beta1.SpdxV1beta1Interface, error) {
-	return CreateKsObjectConnection("default", 10*time.Second)
+	// The context the scan tools use (--kube-context), so storage reads come
+	// from the same cluster.
+	return CreateKsObjectConnection("default", 10*time.Second, k8sinterface.GetContextName())
 }
 
 var loadK8sConfig = k8sinterface.LoadK8sConfig
@@ -194,15 +195,22 @@ type KubescapeMcpserver struct {
 	ksClient    spdxv1beta1.SpdxV1beta1Interface
 	// ksClientInit overrides newKsClient for this server instance; used by
 	// tests. Nil means use newKsClient.
-	ksClientInit   func() (spdxv1beta1.SpdxV1beta1Interface, error)
-	k8sClientMu    sync.Mutex
-	k8sClient      *k8sinterface.KubernetesApi
-	policyGetterMu sync.Mutex
-	policyGetter   getter.IPolicyGetter
-	scanSemMu      sync.Mutex
-	scanSem        *semaphore.Weighted
-	scanCtxMu      sync.Mutex
-	scanCtxs       map[string]*scanCtxState
+	ksClientInit         func() (spdxv1beta1.SpdxV1beta1Interface, error)
+	k8sClientMu          sync.Mutex
+	k8sClient            *k8sinterface.KubernetesApi
+	policyGetterMu       sync.Mutex
+	policyGetter         getter.IPolicyGetter
+	scanSemMu            sync.Mutex
+	scanSem              *semaphore.Weighted
+	scanCtxMu            sync.Mutex
+	scanCtxs             map[string]*scanCtxState
+	imageScanMu          sync.Mutex
+	imageScanSvc         imageScanner
+	imageScanInit        func(ctx context.Context) (imageScanner, error)
+	imageScanInitState   *imageScanInitState
+	imageScans           imageScanStore
+	imageScanSyncGrace   time.Duration
+	imageScanInitTimeout time.Duration
 
 	// storageToolList holds storage's read tools; see storageTools.
 	storageToolsOnce sync.Once
@@ -438,24 +446,6 @@ func createVulnerabilityToolsAndResources(ksServer *KubescapeMcpserver) {
 }
 
 func createConfigurationsToolsAndResources(ksServer *KubescapeMcpserver) {
-	listConfigSummariesTool := mcp.NewTool(
-		"list_configuration_security_scan_summaries",
-		mcp.WithDescription("List configuration scan results per resource: the failed controls (ID and severity) and the number of controls by status. Summaries are stored on every install; the full manifests behind get_configuration_security_scan_manifest are stored only when continuous scanning is enabled. kind, name and workload_namespace identify the scanned resource; for RBAC subjects the exact name is not stored, so name_label gives the name as a label value instead (at most 63 characters, may differ from the real name). Use list_controls for what a control checks."),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithDestructiveHintAnnotation(false),
-		mcp.WithString("namespace",
-			mcp.Description("Filter by namespace (optional, default all namespaces). A workload's summary is stored in the workload's namespace; summaries of cluster-scoped and RBAC resources are in 'kubescape'"),
-		),
-		mcp.WithString("min_severity",
-			mcp.Description("Only list failed controls at or above this severity, and only resources that have one: Critical, High, Medium or Low (optional). A page can then be empty while continue is set"),
-		),
-		mcp.WithString("continue",
-			mcp.Description("Optional Kubernetes continuation token for pagination"),
-		),
-	)
-
-	ksServer.s.AddTool(listConfigSummariesTool, ksServer.toolHandler(listConfigSummariesTool.Name))
-
 	configManifestTemplate := mcp.NewResourceTemplate(
 		"kubescape://configuration-manifests/{namespace}/{manifest_name}",
 		"Configuration Security Scan Manifest",
@@ -587,6 +577,28 @@ func parseControlIDsNamed(argName string, raw any, present bool) ([]string, *mcp
 	return ids, nil
 }
 
+// parseSkipControlIDs parses skip_control_ids and expands comma-separated items
+// inside array elements so ["C-0013, C-0017"] behaves identically to
+// ["C-0013", "C-0017"] without altering atomic control-name parsing elsewhere.
+func parseSkipControlIDs(raw any, present bool) ([]string, *mcp.CallToolResult) {
+	rawIDs, toolErr := parseControlIDsNamed("skip_control_ids", raw, present)
+	if toolErr != nil {
+		return nil, toolErr
+	}
+	var ids []string
+	for _, entry := range rawIDs {
+		for _, part := range strings.Split(entry, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				ids = append(ids, part)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil, mcpToolError(ErrCodeInvalidArgument, "skip_control_ids must contain at least one control ID", map[string]any{"argument": "skip_control_ids"})
+	}
+	return ids, nil
+}
+
 // canonicalControlKey formats control IDs into a deterministic, query-escaped,
 // sorted and deduplicated string for tool cache keys.
 func canonicalControlKey(ids []string) string {
@@ -608,6 +620,30 @@ func canonicalControlKey(ids []string) string {
 	}
 	sort.Strings(sorted)
 	return url.QueryEscape(strings.Join(sorted, ","))
+}
+
+// canonicalControlListKey formats a list of control IDs into an unambiguous,
+// sorted, deduplicated key where each element is escaped before joining so
+// delimiter characters inside an element cannot collide with separate elements.
+func canonicalControlListKey(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(ids))
+	sorted := make([]string, 0, len(ids))
+	for _, id := range ids {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		escaped := url.QueryEscape(strings.ToUpper(trimmed))
+		if _, ok := seen[escaped]; !ok {
+			seen[escaped] = struct{}{}
+			sorted = append(sorted, escaped)
+		}
+	}
+	sort.Strings(sorted)
+	return strings.Join(sorted, ",")
 }
 
 // canonicalFrameworkName normalizes framework names to lowercase and applies
@@ -686,16 +722,7 @@ func parseControlIDs(raw any, present bool) ([]string, *mcp.CallToolResult) {
 // property that accepts either a comma-separated string or an array of strings.
 func withControlIDsProperty(desc string) mcp.ToolOption {
 	return func(t *mcp.Tool) {
-		t.InputSchema.Properties["control_ids"] = map[string]any{
-			"anyOf": []any{
-				map[string]any{"type": "string"},
-				map[string]any{
-					"type":  "array",
-					"items": map[string]any{"type": "string"},
-				},
-			},
-			"description": desc,
-		}
+		withOptionalNamedControlIDsProperty("control_ids", desc)(t)
 		t.InputSchema.Required = append(t.InputSchema.Required, "control_ids")
 	}
 }
@@ -703,8 +730,18 @@ func withControlIDsProperty(desc string) mcp.ToolOption {
 // withOptionalControlIDsProperty adds control_ids to the tool schema as an optional
 // property that accepts either a comma-separated string or an array of strings.
 func withOptionalControlIDsProperty(desc string) mcp.ToolOption {
+	return withOptionalNamedControlIDsProperty("control_ids", desc)
+}
+
+// withOptionalSkipControlIDsProperty adds skip_control_ids to the tool schema as an optional
+// property that accepts either a comma-separated string or an array of strings.
+func withOptionalSkipControlIDsProperty(desc string) mcp.ToolOption {
+	return withOptionalNamedControlIDsProperty("skip_control_ids", desc)
+}
+
+func withOptionalNamedControlIDsProperty(name, desc string) mcp.ToolOption {
 	return func(t *mcp.Tool) {
-		t.InputSchema.Properties["control_ids"] = map[string]any{
+		t.InputSchema.Properties[name] = map[string]any{
 			"anyOf": []any{
 				map[string]any{"type": "string"},
 				map[string]any{
@@ -957,19 +994,28 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if toolErr != nil {
 			return toolErr, nil
 		}
+		path, toolErr = ksServer.containToWorkspace("path", path)
+		if toolErr != nil {
+			return toolErr, nil
+		}
 		items, toolErr := parseVerifyItems(arguments)
 		if toolErr != nil {
 			return toolErr, nil
 		}
 		if len(items) == 0 {
 			// Nothing to verify, so there is nothing to scan for.
-			resBytes, err := json.MarshalIndent(verifyResponse{Results: []verifyResult{}}, "", "  ")
+			emptyResp := verifyResponse{Results: []verifyResult{}}
+			resBytes, err := json.MarshalIndent(emptyResp, "", "  ")
 			if err != nil {
 				return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to marshal result: %v", err), nil), nil
 			}
-			return mcp.NewToolResultText(string(resBytes)), nil
+			return mcp.NewToolResultStructured(emptyResp, string(resBytes)), nil
 		}
-		controlIDs := verifyControlIDs(items)
+		scanItems, toolErr := ksServer.resolveVerifyItems(ctx, items)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		controlIDs := verifyControlIDs(scanItems)
 		v, err := ksServer.doScanChan(ctx, verifyScanKey(path, controlIDs), func(scanCtx context.Context) (interface{}, error) {
 			return iacScanReportFn(ksServer, scanCtx, path, controlIDs)
 		})
@@ -978,11 +1024,11 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 			msg := fmt.Sprintf("failed to rescan for verification: %v", err)
 			return mcpToolError(code, msg, nil), nil
 		}
-		resBytes, err := verifyRemediationReport(v.(*iacScanOutcome), items)
+		resp, resBytes, err := verifyRemediationOutcomeForItems(v.(*iacScanOutcome), items, scanItems)
 		if err != nil {
 			return mcpToolError(ErrCodeScanFailed, err.Error(), nil), nil
 		}
-		return mcp.NewToolResultText(string(resBytes)), nil
+		return mcp.NewToolResultStructured(resp, string(resBytes)), nil
 	case webhookCoverageToolName:
 		return ksServer.callWebhookCoverage(ctx, arguments)
 	case "run_network_security_scan":
@@ -1005,36 +1051,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		}
 		responseBytes := v.([]byte)
 		return mcp.NewToolResultText(string(responseBytes)), nil
-	case "list_configuration_security_scan_summaries":
-		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		if namespaceStr == "" {
-			namespaceStr = metav1.NamespaceAll
-		}
-		minSeverity, toolErr := parseControlMinSeverity(arguments)
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		continueToken, toolErr := mcpStringArg(arguments, "continue")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		client, ksErr := ksServer.getKsClient()
-		if ksErr != nil {
-			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", ksErr), nil), nil
-		}
-		// Storage lists only metadata unless asked for the full spec.
-		chunk, err := client.WorkloadConfigurationScanSummaries(namespaceStr).List(ctx, metav1.ListOptions{ResourceVersion: softwarecomposition.ResourceVersionFullSpec, Limit: 100, Continue: continueToken})
-		if err != nil {
-			return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list configuration scan summaries: %v", err), nil), nil
-		}
-		responseJson, err := json.Marshal(configScanSummaryListResponse{Summaries: listConfigScanSummaryEntries(chunk.Items, minSeverity), Continue: chunk.GetContinue()})
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal configuration scan summaries: %w", err)
-		}
-		return mcp.NewToolResultText(string(responseJson)), nil
+	// list_configuration_security_scan_summaries is served by storage tools (storage_tools.go).
 	case "get_configuration_drift":
 		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
 		if toolErr != nil {
@@ -1264,6 +1281,11 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 			return toolErr, nil
 		}
 		result, err := ksServer.ListControlsConfig(ctx, search, controlID)
+		var ambiguous *ambiguousControlAliasError
+		if errors.As(err, &ambiguous) {
+			return mcpToolError(ErrCodeInvalidArgument, err.Error(),
+				map[string]any{"argument": "control_id", "matches": ambiguous.matches}), nil
+		}
 		if err != nil {
 			return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list controls config: %v", err), nil), nil
 		}
@@ -1317,6 +1339,8 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		return ksServer.GenerateVAP(ctx, arguments)
 	case "explain_control":
 		return ksServer.ExplainControl(ctx, arguments)
+	case "scan_image":
+		return ksServer.callScanImage(ctx, arguments)
 	default:
 		return nil, fmt.Errorf("unknown tool: %s", name)
 	}
@@ -1328,6 +1352,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 func registerTools(ksServer *KubescapeMcpserver) {
 	createScanResultsTool(ksServer)
 	createVulnerabilityToolsAndResources(ksServer)
+	createImageScanningTools(ksServer)
 	createConfigurationsToolsAndResources(ksServer)
 	createRuntimeToolsAndResources(ksServer)
 	createRBACScanningTools(ksServer)
@@ -1336,6 +1361,7 @@ func registerTools(ksServer *KubescapeMcpserver) {
 	createWebhookCoverageTools(ksServer)
 	createMutatingAdmissionPolicyTools(ksServer)
 	createVulnerabilityExposureTools(ksServer)
+	createWhatToFixFirstTool(ksServer)
 	createServiceExposureTools(ksServer)
 	createPSSPredictorTools(ksServer)
 	createRBACEscalationTools(ksServer)

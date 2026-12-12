@@ -13,7 +13,7 @@ import (
 // Invalid List members must fail before output is opened. A skipped member
 // used to turn this input into a successful, empty compliance prediction.
 func TestPSSListValidationCommandRejectsInvalidMembers(t *testing.T) {
-	for _, format := range []string{"json", "junit", "sarif", "table", "pretty-printer", "markdown", "github-actions"} {
+	for _, format := range []string{"json", "junit", "sarif", "table", "pretty-printer", "markdown", "github-actions", "gitlab-codequality"} {
 		t.Run(format, func(t *testing.T) {
 			dir := t.TempDir()
 			input := filepath.Join(dir, "invalid.yaml")

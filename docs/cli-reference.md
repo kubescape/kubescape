@@ -59,6 +59,7 @@ kubescape scan [target] [flags]
 | `--fail-on-degraded-config` | Fail the scan (exit code `1`) if control configurations or exceptions could not be loaded from their configured source and bundled defaults were used instead | `false` |
 | `--scan-contract <path>` | Path to an explicit repository scan contract. Posture scans only: `scan image` rejects it | - |
 | `--contract <name>` | Named contract to select from the `--scan-contract` file. Requires `--scan-contract` | `spec.defaultContract` |
+| `--contract-allow <sections>` | Comma-separated list of contract sections allowed to take effect: policy, scope, evaluation, failure, output | All |
 | `-f, --format <format>` | Output format: `pretty-printer`, `json`, `junit`, `prometheus`, `pdf`, `html`, `sarif`, `gitlab-sast`, `gitlab-codequality`, `gitlab-container-scanning`, `github-actions`, `yaml`, `csv`, `markdown`, `policyreport`, `exceptions`, `cyclonedx-json`, `spdx-json` — see [generating an exceptions baseline](#generating-an-exceptions-baseline) and [generating an SBOM](#generating-an-sbom). `github-actions` emits failed High/Critical controls as `::error` workflow commands for inline PR annotations; local file scans and `scan image` only, capped at GitHub's 10-annotations-per-step limit. `gitlab-codequality` writes a GitLab Code Quality report for merge request widgets; local file scans only | `pretty-printer` |
 | `--hide` | Replace sensitive report metadata with deterministic pseudonyms. Ignored when `--encrypt` is also specified. | `false` |
 | `--host-scan` | Enable host data collection from cluster nodes for certain controls. When not set, Kubescape auto-detects node-agent CRDs and uses a CRD-based host sensor if available. Use `--host-scan=false` to disable host data collection. See the [Kubescape operator](https://github.com/kubescape/helm-charts/tree/main/charts/kubescape-operator) for a managed alternative. | auto-detect |
@@ -73,6 +74,9 @@ kubescape scan [target] [flags]
 | `--notify <url>` | POST the scan summary to a webhook URL. Slack incoming webhooks receive Block Kit, Microsoft Teams webhooks an Adaptive Card, and other destinations generic JSON. Repeat for multiple endpoints. Delivery is best-effort and does not affect scan exit status. | - |
 | `--kubeconfig <path>` | Path to kubeconfig file | - |
 | `--kube-contexts <ctx,...>` | Scan each of these kube contexts in one run, one after another, writing one report per context named after `--output`. Requires `--output`. See [scanning a fleet of clusters](fleet-scanning.md). | - |
+| `--parallel <n>` | With `--kube-contexts`, how many contexts to scan at once. Above 1, each context is scanned in its own Kubescape process. See [scanning a fleet of clusters](fleet-scanning.md). | `1` |
+| `--max-parallel-pulls <n>` | Maximum number of parallel resource pulls from the Kubernetes API server | `8` (or `KUBESCAPE_MAX_PARALLEL_PULLS`) |
+| `--git-clone-depth <n>` | Clone depth for remote Git repository scans. Use `0` for full commit history or `1` for a shallow tip-only clone | `0` |
 | `--fleet-report <path>` | With `--kube-contexts`, also write one combined JSON report across every context. Not supported with `--hide` or `--encrypt`. | - |
 | `--reference-cluster <ctx>` | With `--fleet-report`, the context the other clusters are compared against. Must be one of `--kube-contexts`. | - |
 | `--retries <n>` | With `--kube-contexts`, how many more times to try a cluster whose API server never answered, waiting 2s, then 4s, doubling up to 30s. `0` disables retries. | `2` |
@@ -113,7 +117,7 @@ kubescape scan [target] [flags]
 | `-v, --verbose` | Display all resources, not just failed ones | `false` |
 | `-E, --show-evidence` | Show evidence paths with current field values for each failed control (`pretty-printer` only) | `false` |
 | `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence` | `false` |
-| `--view <type>` | View type: `security`, `control`, `resource` | `security` |
+| `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. In every view, `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field (the field is left out when the rollup is empty, and from the deprecated `--format-version v1` JSON), and formats such as `junit`, `sarif` and `html` do not include it. The view can also change the frameworks a scan runs, and so its results: `security` scans files with `workloadscan` and `allcontrols`, and the other views with `allcontrols`, `nsa` and `mitre` | `security` |
 | `--dry-run` | Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only | `false` |
 | `--scan-timeout <duration>` | Maximum duration of the scan, e.g. `5m`. When the timeout is reached the scan exits with a non-zero code. `0` means no timeout | `0` |
 | `--control-timeout <duration>` | Maximum duration for evaluating a single control, e.g. `30s`. Controls that exceed it are marked as not evaluated and the scan continues. Must be lower than `--scan-timeout` when both are set. `0` means no timeout | `0` |
@@ -636,20 +640,40 @@ kubescape scan --hide
 # Generate an anonymized JSON report
 kubescape scan --hide --format json --output report.json
 
-# The key is used as raw bytes and must be exactly 32 characters long.
-# Note: `openssl rand -base64 32` (44 chars) and `openssl rand -hex 32` (64 chars)
-# are NOT valid — they exceed 32 bytes once passed through as raw text.
-export KUBESCAPE_MASTER_KEY=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
+# Generate the master key once and keep it where only you can read it, since
+# decrypting needs exactly the same key. The key file is created empty and set
+# to mode 600 before the key is written, which also holds in a directory with
+# a default ACL. With noclobber, the command fails instead of overwriting a key
+# file that already exists. The key is a passphrase of at least 16 bytes. It is
+# stretched into an AES-256 key with Argon2id, so a longer, random value is
+# stronger. Keep the key file out of version control, for example outside the
+# repository.
+#
+# Then generate an encrypted JSON report. The scan runs only if the key file
+# was just created, and it reads the key from that file for this command only,
+# with the hex variable cleared, so a key exported earlier in the shell is
+# never used instead.
+(umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
+  openssl rand -base64 32 >> master-key.txt) &&
+  KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan --encrypt --format json --output encrypted-report.json
+# Hex-encoded key material works too, in the other variable:
+# (umask 077 && set -o noclobber && : > master-key.hex && chmod 600 master-key.hex &&
+#   openssl rand -hex 32 >> master-key.hex) &&
+#   KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+#   kubescape scan --encrypt --format json --output encrypted-report.json
 
-# Generate an encrypted JSON report
-kubescape scan --encrypt --format json --output encrypted-report.json
+# Encrypt another report with the key you already have
+KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan --encrypt --format json --output another-report.json
+# or, for a hex key:
+# KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+#   kubescape scan --encrypt --format json --output another-report.json
 
-# The key is used as raw bytes and must be exactly 32 characters long.
-# Note: `openssl rand -base64 32` (44 chars) and `openssl rand -hex 32` (64 chars)
-# are NOT valid — they exceed 32 bytes once passed through as raw text.
-export KUBESCAPE_MASTER_KEY=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
-
-# Decrypt an encrypted report
+# Decrypt the report later with the same key, in the same variable
+unset KUBESCAPE_MASTER_KEY_HEX; export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+# or, for a hex key (setting both variables is an error):
+# unset KUBESCAPE_MASTER_KEY; export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 kubescape decrypt encrypted-report.json > decrypted-report.json
 
 # Output to JSON file
@@ -728,6 +752,22 @@ Scan coverage gaps (skipped or unevaluated controls, missing GVR permissions, pa
 - **GitHub Actions (`--format github-actions`):** Emits workflow warnings for degraded scan coverage and annotates skipped controls with their failure or skip reasons.
 - **PDF (`--format pdf`):** Displays scan coverage metrics alongside the resource summary and appends a `Skipped controls` section detailing severity, control reference, control name, and skip reasons (omitted on 100% clean scans).
 - **CSV (`--format csv`):** Emits unevaluated and skipped controls as rows with status `skipped`, populating remediation with the diagnostic reason. With `--scan-images` and `--output`, image vulnerabilities go to a `<name>-vulnerabilities.csv` file next to the report.
+
+### PolicyReport namespaces
+
+For manifest scans, `--format policyreport` uses the manifest's
+`metadata.namespace` when set. If it is omitted, Kubescape uses `default`
+for kinds it recognizes as namespaced, such as `autoscaling/v2`
+`HorizontalPodAutoscaler`. Kubescape looks up built-in resources by API group
+and kind across versions using client-go's typed resource interfaces that
+expose a `Get` method. If that lookup misses, Kubescape checks kyaml's
+bundled Kubernetes OpenAPI schema.
+
+If neither source knows the scope, Kubescape leaves the namespace empty and
+includes the finding in a `ClusterPolicyReport`. This can happen with custom
+resources and with the create-only built-in `authorization.k8s.io/v1`
+`LocalSubjectAccessReview`. To get a `PolicyReport` for that resource, set
+`metadata.namespace` explicitly, even if the intended namespace is `default`.
 
 ### OpenTelemetry export
 
@@ -819,6 +859,12 @@ kubescape scan framework <framework-name> [target] [flags]
 | `pci-dss` | PCI DSS compliance |
 | `hipaa` | HIPAA compliance |
 
+### Flags
+
+| Flag | Description |
+|------|-------------|
+| `--file-path <path>` | Path to the YAML file. Cannot be used together with a positional `[target]`. |
+
 ### Examples
 
 ```bash
@@ -841,6 +887,12 @@ kubescape scan control <control-id> [target] [flags]
 ```
 
 A control is named by its ID (`C-0057`), by its name as `kubescape list controls` prints it (`"privileged container"`, case-insensitive) or, for a control that carries one, by its framework section number (`CIS-5.2.1`).
+
+### Flags
+
+| Flag | Description |
+|------|-------------|
+| `--file-path <path>` | Path to the YAML file. Cannot be used together with a positional `[target]`. |
 
 ### Examples
 
@@ -1135,6 +1187,7 @@ a config omits, so the live `envFrom` survives.
 | `--verify` | After the fixes are applied in place, rescan the scanned directories and report, for each fixed control, whether the finding is `resolved`, `still failing` or `unverified`. Exits with an error unless every fix is resolved. Cannot be combined with `--dry-run`, `--output-dir` or `--output-patch`; not for cluster scans | `false` |
 | `--controls-config` | With `--verify`, the controls-config file the rescan uses instead of the one the report records. `--verify` refuses to run, before anything is changed or written, if the file it would use cannot be read or holds no control inputs. Only applies to `--verify` | - |
 | `--output-kustomize` | Write a `kustomization.yaml` and JSON 6902 patch files for Helm-rendered resources into this directory. A non-empty directory is refused unless `--no-confirm` is passed | - |
+| `--output-post-renderer <dir>` | Write an executable Helm `--post-renderer` script into this directory. Requires `--output-kustomize` to also be set. Apply with: `helm install <release> <chart> --post-renderer <dir>/renderer.sh` | - |
 | `-f`, `--values` | Specify Helm values in a YAML file (can specify multiple) | - |
 | `--set` | Set Helm values on the command line (e.g. `key1=val1,key2=val2`) | - |
 | `--set-string` | Set Helm STRING values on the command line | - |
@@ -1456,13 +1509,14 @@ kubescape patch [flags]
 | `-t, --tag <tag>` | Output image tag | `<image>-patched` |
 | `-a, --address <address>` | BuildKit daemon address | none (auto-detects local docker daemon, falling back to `unix:///run/buildkit/buildkitd.sock`) |
 | `--timeout <duration>` | Patching timeout | `5m` |
-| `--ignore-errors` | Continue on errors | `false` |
 | `--push` | Push the patched image to the source registry. Sets `--output-mode` to `image`, so it cannot be combined with `--output-mode oci` or `local` | `false` |
 | `--output-mode <mode>` | Output mode for the patched image: `docker`, `image`, `oci` or `local` | `docker` |
 | `--output-path <path>` | Destination path for the `oci` and `local` output modes | - |
 | `-u, --username <user>` | Registry username | - |
 | `-p, --password <pass>` | Registry password | - |
 | `--grype-db-url <url>` | Grype vulnerability database URL | - |
+| `-s, --severity-threshold <sev>` | Severity threshold is the severity of a vulnerability at which the command fails and returns exit code 1. Vulnerabilities whose severity cannot be determined are counted as exceeding any threshold. When `--output-mode` is `oci` or `local`, the command returns before re-scanning and evaluating the severity threshold, so this threshold is not enforced. | - |
+| `--use-default-matchers` | Use the default vulnerability matchers (`true`) or CPE matchers (`false`) for image scanning | `true` |
 | `-f, --format <format>` | Output format: `pretty-printer`, `json`, `sarif` | - |
 | `-o, --output <path>` | Output file | stdout |
 | `-v, --verbose` | Verbose output | `false` |
@@ -1547,7 +1601,17 @@ kubescape scan [target] --encrypt [flags]
 Encrypts sensitive report metadata using the master key supplied through the
 `KUBESCAPE_MASTER_KEY` environment variable.
 
-The master key is used as raw bytes and must be exactly 32 characters long.
+The master key is a passphrase of at least 16 bytes. The minimum counts bytes,
+not characters, so a character outside ASCII counts as two or more. Kubescape
+stretches the key into the encryption key with Argon2id, and uses the value
+exactly as set, including any leading or trailing whitespace. You can also
+supply hex-encoded key material in `KUBESCAPE_MASTER_KEY_HEX`, which must be at
+least 16 bytes once decoded (32 hex digits). Set only one of the two variables.
+Setting both is an error.
+
+Generate the key once and keep it. `kubescape decrypt` needs exactly the same
+key, so a report encrypted with a key that was lost or replaced cannot be
+decrypted.
 
 Use `--format json` to produce a report that can later be decrypted with
 `kubescape decrypt`.
@@ -1557,26 +1621,49 @@ If both `--encrypt` and `--hide` are specified, `--encrypt` takes precedence.
 ### Examples
 
 ```bash
-# The key is used as raw bytes and must be exactly 32 characters long.
-# Note: `openssl rand -base64 32` (44 chars) and `openssl rand -hex 32` (64 chars)
-# are NOT valid — they exceed 32 bytes once passed through as raw text.
-export KUBESCAPE_MASTER_KEY=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
+# Generate the master key once and keep it where only you can read it, since
+# decrypting needs exactly the same key. The key file is created empty and set
+# to mode 600 before the key is written, which also holds in a directory with
+# a default ACL. With noclobber, the command fails instead of overwriting a key
+# file that already exists. The key is a passphrase of at least 16 bytes. It is
+# stretched into an AES-256 key with Argon2id, so a longer, random value is
+# stronger. Keep the key file out of version control, for example outside the
+# repository.
+#
+# Then scan the current cluster and generate an encrypted report. The scan
+# runs only if the key file was just created, and it reads the key from that
+# file for this command only, with the hex variable cleared, so a key exported
+# earlier in the shell is never used instead.
+(umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
+  openssl rand -base64 32 >> master-key.txt) &&
+  KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan \
+    --encrypt \
+    --format json \
+    --output encrypted-report.json
+# Hex-encoded key material works too, in the other variable:
+# (umask 077 && set -o noclobber && : > master-key.hex && chmod 600 master-key.hex &&
+#   openssl rand -hex 32 >> master-key.hex) &&
+#   KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+#   kubescape scan --encrypt --format json --output encrypted-report.json
 
-# Scan the current cluster and generate an encrypted report
-kubescape scan \
-  --encrypt \
-  --format json \
-  --output encrypted-report.json
-
-# Scan local manifests and generate an encrypted report
-kubescape scan /path/to/manifests \
-  --encrypt \
-  --format json \
-  --output encrypted-report.json
+# Scan local manifests and generate an encrypted report, with the key you
+# already have
+KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan /path/to/manifests \
+    --encrypt \
+    --format json \
+    --output encrypted-report.json
+# or, for a hex key:
+# KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+#   kubescape scan /path/to/manifests \
+#     --encrypt \
+#     --format json \
+#     --output encrypted-report.json
 ```
-> `--encrypt` requires the `KUBESCAPE_MASTER_KEY` environment variable.
-> The key must be exactly 32 characters long and the same key must be supplied
-> later when running `kubescape decrypt`.
+> `--encrypt` requires the `KUBESCAPE_MASTER_KEY` or `KUBESCAPE_MASTER_KEY_HEX`
+> environment variable. The key must be at least 16 bytes long and the same key
+> must be supplied later when running `kubescape decrypt`.
 
 ---
 
@@ -1614,10 +1701,11 @@ an error rather than silently treating the report as fully decrypted.
 ### Examples
 
 ```bash
-# The key is used as raw bytes and must be exactly 32 characters long.
-# Note: `openssl rand -base64 32` (44 chars) and `openssl rand -hex 32` (64 chars)
-# are NOT valid — they exceed 32 bytes once passed through as raw text.
-export KUBESCAPE_MASTER_KEY=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
+# Supply the same key that encrypted the report, in the same variable, for
+# example from the file it was saved to when it was generated
+unset KUBESCAPE_MASTER_KEY_HEX; export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+# or, for a hex key (setting both variables is an error):
+# unset KUBESCAPE_MASTER_KEY; export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
 
 # Decrypt an encrypted report
 kubescape decrypt encrypted-report.json
@@ -1897,6 +1985,44 @@ kubescape vap create-policy-binding \
 
 ---
 
+## kubescape lsp
+
+Start the Kubescape Language Server Protocol (LSP) server over stdio for editor integration.
+
+### Synopsis
+
+```bash
+kubescape lsp [flags]
+```
+
+### Description
+
+Starts an LSP server on standard input and output that scans local Kubernetes manifests (without contacting a cluster), publishes findings as inline diagnostics, and provides hover documentation and quick-fix code actions. Standard output carries only LSP JSON-RPC frames; logs are written to standard error.
+
+See the [Language Server (LSP) Guide](lsp.md) for Neovim, Zed, and VS Code configuration examples.
+
+### Flags
+
+| Flag | Description |
+|------|-------------|
+| `--debounce <duration>` | Debounce duration before scanning after a save or change (for example `500ms`). |
+| `--scan-on-change` | Trigger debounced scans on unsaved document edits in addition to saves. |
+| `--frameworks <list>` | Comma-separated frameworks to evaluate. Defaults to `workloadscan,allcontrols` when neither `--frameworks` nor `--controls` is supplied. When `--controls` is supplied without `--frameworks`, only those controls are evaluated. When both are supplied, the listed frameworks and controls are evaluated. |
+| `--controls <list>` | Comma-separated controls to evaluate. |
+| `--exclude-controls <list>` | Comma-separated control IDs to exclude. |
+
+### Examples
+
+```bash
+# Start the LSP server (save-triggered scanning)
+kubescape lsp
+
+# Scan unsaved edits as you type with a 300ms debounce
+kubescape lsp --scan-on-change --debounce 300ms --frameworks nsa
+```
+
+---
+
 ## kubescape mcpserver
 
 Start the MCP (Model Context Protocol) server for AI assistant integration.
@@ -1910,6 +2036,11 @@ kubescape mcpserver
 ### Description
 
 Starts an MCP server that exposes Kubescape data to AI assistants. The server communicates via stdio by default. With `--transport sse` it serves SSE on `127.0.0.1` instead, on the port given by `--port` (default `8080`).
+
+### Flags
+| Flag | Description |
+|------|-------------|
+| `--workspace <path>` | Path to the allowed workspace root directory for local IaC scans (or `$KUBESCAPE_WORKSPACE_DIR`). |
 
 ### Prerequisites
 
@@ -1958,10 +2089,11 @@ This answers the critical hardening question: *"What would break if I enforced B
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `-n, --namespace <string>` | Namespace to evaluate (required in cluster mode; filters by namespace if specified in local mode) | - |
+| `-n, --namespace <string>` | Namespace to evaluate (required in cluster mode unless `--all-namespaces` is set; filters by namespace if specified in local mode) | - |
+| `-A, --all-namespaces` | Evaluate workloads in every namespace of the live cluster and report readiness per namespace, including each namespace's `pod-security.kubernetes.io/enforce` label. Cannot be combined with `--namespace` or file paths | `false` |
 | `--level <string>` | Target PSS level to evaluate against: `Privileged`, `Baseline`, `Restricted` | `Restricted` |
 | `--workload <string>` | Filter evaluation to a specific workload (`Kind/Name` or bare `Name`) | - |
-| `-f, --format <string>` | Output format: `pretty-printer`, `json`, `table`, `sarif`, `junit` | `pretty-printer` |
+| `-f, --format <string>` | Output format: `pretty-printer`, `json`, `table`, `sarif`, `junit`, `markdown`, `github-actions`, `gitlab-codequality`. See [output formats](pss-predictor.md#output-formats) | `pretty-printer` |
 | `-o, --output <path>` | Write output to file instead of stdout | stdout |
 | `-v, --verbose` | Show passing workloads in addition to failing ones | `false` |
 
@@ -1976,6 +2108,9 @@ kubescape predict pss -n staging --level Baseline
 
 # Check a specific workload before applying hardening changes
 kubescape predict pss -n production --workload Deployment/web-api
+
+# Find which namespaces in the cluster are ready to enforce Restricted
+kubescape predict pss --all-namespaces --level Restricted
 
 # Predict compliance for local YAML manifest files
 kubescape predict pss ./manifests/
@@ -2117,7 +2252,8 @@ Kubescape respects the following environment variables:
 | `KS_LOGGER_NAME` | Logger name |
 | `KS_SKIP_UPDATE_CHECK` | Set to `true` to skip the version check that `scan` and `version` send to `version-check.ks-services.co` (see [Actors and actions](architecture.md#actors-and-actions) for what it sends). `update` checks regardless, since checking for a release is what it is for. `KUBESCAPE_SKIP_UPDATE_CHECK` is the deprecated name |
 | `KUBECONFIG` | Path to kubeconfig file |
-| `KUBESCAPE_MASTER_KEY` | 32-character master key used to encrypt and decrypt report metadata |
+| `KUBESCAPE_MASTER_KEY` | Master key passphrase (at least 16 bytes) used to encrypt and decrypt report metadata. Set either this or `KUBESCAPE_MASTER_KEY_HEX`, not both |
+| `KUBESCAPE_MASTER_KEY_HEX` | The same master key, hex-encoded (for example the output of `openssl rand -hex 32`). At least 16 bytes once decoded |
 | `KUBESCAPE_MAX_FILE_SIZE` | Maximum file size in bytes for local manifest, Kustomize, Terraform, cache, and Helm chart reads (default: `33554432` / 32 MiB). In Helm chart directories, it applies to every regular file not excluded by `.helmignore` (including non-template assets and packaged `.tgz` dependencies). It also applies to top-level `.tgz` chart archives and each of their entries. Helm also enforces a separate 100 MiB limit on the total decompressed chart size, even when every entry meets the configured limit. Helm rejects non-ignored loose files in chart directories and entries inside packaged `charts/*.tgz` dependencies over 5 MiB regardless of this setting, so repackage any dependency containing an oversized entry |
 | `HTTPS_PROXY` | HTTPS proxy URL |
 | `HTTP_PROXY` | HTTP proxy URL |

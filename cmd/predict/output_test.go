@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	gitv5 "github.com/go-git/go-git/v5"
 	"github.com/kubescape/backend/pkg/versioncheck"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/stretchr/testify/assert"
@@ -411,6 +413,278 @@ func TestWriteGitHubActions(t *testing.T) {
 		assert.LessOrEqual(t, len(afterPartial), githubActionsMaxStepSummaryBytes)
 		assert.True(t, utf8.Valid(afterPartial), "truncated summary must remain valid UTF-8")
 		assert.Contains(t, string(afterPartial), githubActionsSummaryTruncatedNote)
+	})
+
+	t.Run("strips ASCII control characters from workflow commands and omits file property when path has controls", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		res := pss.NamespaceResult{
+			Namespace:        "ns\x07one",
+			TargetLevel:      pss.Restricted,
+			TotalWorkloads:   1,
+			FailingWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Deployment",
+					Name:     "api\x1b[31m",
+					PassesAt: pss.Baseline,
+					Source:   &pss.Source{File: "manifests/\x1b[31mdeploy.yaml", Line: 9, Column: 3},
+					Violations: []pss.Violation{
+						{
+							Check:       "Cap\x00Check\x7f",
+							Container:   "app\x1b[0m",
+							Level:       pss.Restricted,
+							Description: "bad\x1b[31m\tvalue\r\nline2\x00",
+						},
+					},
+				},
+			},
+		}
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitHubActions(&buf, res))
+		out := buf.String()
+		assert.Equal(t, "::error title=PSS Restricted%3A CapCheck::nsone/Deployment/api[31m (container app[0m): bad[31m\tvalue%0D%0Aline2\n", out)
+		assert.NotContains(t, out, "file=")
+		assert.NotContains(t, out, "line=")
+		assert.NotContains(t, out, "col=")
+		for _, ctrl := range []string{"\x00", "\x07", "\x1b", "\x7f"} {
+			assert.NotContains(t, out, ctrl)
+		}
+	})
+
+	t.Run("omits file property when raw path has controls removed by path cleaning", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		res := pss.NamespaceResult{
+			Namespace:        "default",
+			TargetLevel:      pss.Restricted,
+			TotalWorkloads:   1,
+			FailingWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Pod",
+					Name:     "test-pod",
+					PassesAt: pss.Baseline,
+					Source:   &pss.Source{File: "bad\x1b/../pod.yaml", Line: 4, Column: 2},
+					Violations: []pss.Violation{
+						{
+							Check:       "RunAsNonRoot",
+							Level:       pss.Restricted,
+							Description: "must set runAsNonRoot",
+						},
+					},
+				},
+			},
+		}
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitHubActions(&buf, res))
+		out := buf.String()
+		assert.Equal(t, "::error title=PSS Restricted%3A RunAsNonRoot::default/Pod/test-pod: must set runAsNonRoot\n", out)
+		assert.NotContains(t, out, "file=")
+		assert.NotContains(t, out, "line=")
+		assert.NotContains(t, out, "col=")
+	})
+}
+
+func TestWriteGitLabCodeQuality(t *testing.T) {
+	t.Run("emits valid Code Quality issues with severities, locations, and unique fingerprints", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		res := pss.NamespaceResult{
+			Namespace:        "team-a",
+			TargetLevel:      pss.Restricted,
+			TotalWorkloads:   2,
+			PassingWorkloads: 1,
+			FailingWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Deployment",
+					Name:     "api",
+					PassesAt: pss.Privileged,
+					Source:   &pss.Source{File: "manifests/my app.yaml", Line: 14, Column: 3},
+					Violations: []pss.Violation{
+						{
+							Check:       "PrivilegedContainers",
+							Container:   "web",
+							Level:       pss.Baseline,
+							Description: "privileged mode is forbidden",
+						},
+						{
+							Check:       "RunAsNonRoot",
+							Container:   "web",
+							Level:       pss.Restricted,
+							Description: "must set runAsNonRoot",
+						},
+					},
+				},
+				{
+					Kind:     "Pod",
+					Name:     "safe",
+					PassesAt: pss.Restricted,
+				},
+			},
+		}
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitLabCodeQuality(&buf, res))
+
+		var issues []pssCodeQualityIssue
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &issues))
+		require.Len(t, issues, 2)
+
+		assert.Equal(t, "issue", issues[0].Type)
+		assert.Equal(t, "kubescape", issues[0].EngineName)
+		assert.Equal(t, []string{"Security"}, issues[0].Categories)
+		assert.Equal(t, "pss/Restricted/PrivilegedContainers", issues[0].CheckName)
+		assert.Equal(t, "major", issues[0].Severity)
+		assert.Equal(t, "manifests/my app.yaml", issues[0].Location.Path)
+		assert.Equal(t, 14, issues[0].Location.Lines.Begin)
+		assert.Contains(t, issues[0].Description, "team-a/Deployment/api (container web)")
+		assert.Contains(t, issues[0].Content.Body, "**Check:** PrivilegedContainers")
+		assert.NotEmpty(t, issues[0].Fingerprint)
+
+		assert.Equal(t, "pss/Restricted/RunAsNonRoot", issues[1].CheckName)
+		assert.Equal(t, "minor", issues[1].Severity)
+		assert.NotEqual(t, issues[0].Fingerprint, issues[1].Fingerprint)
+	})
+
+	t.Run("defaults missing source line to 1 and encodes empty slice when no violations", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		resNoLine := pss.NamespaceResult{
+			TargetLevel:      pss.Restricted,
+			TotalWorkloads:   1,
+			FailingWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Pod",
+					Name:     "no-line",
+					PassesAt: pss.Baseline,
+					Source:   &pss.Source{File: "manifests/pod.yaml"},
+					Violations: []pss.Violation{
+						{Check: "Capabilities", Level: pss.Restricted, Description: "drop ALL"},
+					},
+				},
+			},
+		}
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitLabCodeQuality(&buf, resNoLine))
+		var issues []pssCodeQualityIssue
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &issues))
+		require.Len(t, issues, 1)
+		assert.Equal(t, "manifests/pod.yaml", issues[0].Location.Path)
+		assert.Equal(t, 1, issues[0].Location.Lines.Begin)
+
+		passing := pss.NamespaceResult{TargetLevel: pss.Restricted, TotalWorkloads: 1, PassingWorkloads: 1}
+		buf.Reset()
+		require.NoError(t, writeGitLabCodeQuality(&buf, passing))
+		assert.Equal(t, "[]", strings.TrimSpace(buf.String()))
+	})
+
+	t.Run("rejects source-less and out-of-repository inputs without clobbering output file", func(t *testing.T) {
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+
+		outFile := filepath.Join(workDir, "existing.json")
+		require.NoError(t, os.WriteFile(outFile, []byte("keep"), 0o600))
+
+		// Source-less (cluster / stdin)
+		err := writeOutput(sampleResult(), "gitlab-codequality", outFile, false)
+		require.ErrorContains(t, err, "has no source file")
+
+		// Out-of-repository file path
+		outsideDir := t.TempDir()
+		outsideRes := pss.NamespaceResult{
+			TargetLevel:      pss.Restricted,
+			TotalWorkloads:   1,
+			FailingWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Pod",
+					Name:     "outside",
+					PassesAt: pss.Baseline,
+					Source:   &pss.Source{File: filepath.Join(outsideDir, "outside-pod.yaml"), Line: 3},
+					Violations: []pss.Violation{
+						{Check: "Capabilities", Level: pss.Restricted, Description: "drop ALL"},
+					},
+				},
+			},
+		}
+		err = writeOutput(outsideRes, "gitlab-codequality", outFile, false)
+		require.ErrorContains(t, err, "resolves outside the repository or working directory")
+
+		// Existing file must remain untouched on validation errors.
+		kept, readErr := os.ReadFile(outFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep", string(kept))
+
+		// Stdin and cluster invocations via runPSS are also rejected.
+		err = runPSS(t.Context(), &pssFlags{
+			level:  "Restricted",
+			format: "gitlab-codequality",
+			stdin:  strings.NewReader("apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n"),
+			stdout: io.Discard,
+		}, []string{"-"})
+		require.ErrorContains(t, err, "stdin has no repository file path")
+
+		err = runPSS(t.Context(), &pssFlags{
+			level:     "Restricted",
+			namespace: "default",
+			format:    "gitlab-codequality",
+			stdout:    io.Discard,
+		}, nil)
+		require.ErrorContains(t, err, "cluster scans have no repository file paths")
+	})
+
+	t.Run("rejects manifests across separate git checkouts without clobbering output file", func(t *testing.T) {
+		parentDir, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+
+		repoA := filepath.Join(parentDir, "A")
+		repoB := filepath.Join(parentDir, "B")
+		_, err = gitv5.PlainInit(repoA, false)
+		require.NoError(t, err)
+		_, err = gitv5.PlainInit(repoB, false)
+		require.NoError(t, err)
+
+		failingPod := `apiVersion: v1
+kind: Pod
+metadata:
+  name: privileged-pod
+spec:
+  containers:
+    - name: app
+      image: nginx:1.25
+      securityContext:
+        privileged: true
+`
+		require.NoError(t, os.WriteFile(filepath.Join(repoA, "pod.yaml"), []byte(failingPod), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(repoB, "pod.yaml"), []byte(failingPod), 0o600))
+
+		t.Chdir(repoA)
+		outFile := filepath.Join(repoA, "existing.json")
+		require.NoError(t, os.WriteFile(outFile, []byte("keep"), 0o600))
+
+		err = runPSS(t.Context(), &pssFlags{
+			level:  "Restricted",
+			format: "gitlab-codequality",
+			output: outFile,
+			stdout: io.Discard,
+		}, []string{"pod.yaml", filepath.Join("..", "B", "pod.yaml")})
+		require.ErrorContains(t, err, "resolves outside the repository or working directory")
+
+		kept, readErr := os.ReadFile(outFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep", string(kept))
+	})
+
+	t.Run("propagates write error", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		res := sampleResult()
+		res.Results[0].Source = &pss.Source{File: "manifests/app.yaml", Line: 5}
+		fw := &failAfterNWriter{remaining: 0, err: errors.New("disk full")}
+		err := writeGitLabCodeQuality(fw, res)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "disk full")
 	})
 }
 
@@ -828,10 +1102,17 @@ func TestWriteOutput_NestedDirectoryAndPermissions(t *testing.T) {
 	})
 
 	t.Run("supports all valid formats when writing to file", func(t *testing.T) {
-		formats := []string{"json", "table", "sarif", "junit", "pretty-printer", "markdown", "github-actions"}
+		t.Chdir(tmpDir)
+		glRes := sampleResult()
+		glRes.Results[0].Source = &pss.Source{File: "manifests/app.yaml", Line: 10}
+		formats := []string{"json", "table", "sarif", "junit", "pretty-printer", "markdown", "github-actions", "gitlab-codequality"}
 		for _, fmtName := range formats {
 			outPath := filepath.Join(tmpDir, fmtName+"-report.out")
-			err := writeOutput(res, fmtName, outPath, true)
+			inputRes := res
+			if fmtName == "gitlab-codequality" {
+				inputRes = glRes
+			}
+			err := writeOutput(inputRes, fmtName, outPath, true)
 			require.NoError(t, err, "format %s should succeed", fmtName)
 
 			info, err := os.Stat(outPath)

@@ -31,22 +31,63 @@ func normalizeControlIdentifier(id string) string {
 	return strings.ToLower(strings.TrimSpace(id))
 }
 
+// canonicalControlIDToken returns the zero-padding-collapsed form of a
+// Kubescape control ID token (e.g. "c-0013" -> "c-13"). ok is false when the
+// normalized token is not a C-<digits> control ID.
+func canonicalControlIDToken(id string) (string, bool) {
+	if len(id) < 3 || id[0] != 'c' || id[1] != '-' {
+		return "", false
+	}
+	n := id[2:]
+	for i := 0; i < len(n); i++ {
+		if n[i] < '0' || n[i] > '9' {
+			return "", false
+		}
+	}
+	n = strings.TrimLeft(n, "0")
+	if n == "" {
+		n = "0"
+	}
+	return "c-" + n, true
+}
+
 // offer considers one candidate. It reports true when the candidate's control
 // ID is the identifier, in which case the caller can stop searching.
 func (m *controlMatcher) offer(control *reporthandling.Control) bool {
-	if normalizeControlIdentifier(control.ControlID) == m.id {
+	controlIDNorm := normalizeControlIdentifier(control.ControlID)
+	if controlIDNorm == m.id {
 		return true
+	}
+	if matchesPaddedControlIDAlias(controlIDNorm, m.id) {
+		m.recordSectionCandidate(control)
+		return false
 	}
 	if normalizeControlIdentifier(control.Control_ID) != m.id && normalizeControlIdentifier(control.Name) != m.id {
 		return false
 	}
+	m.recordSectionCandidate(control)
+	return false
+}
+
+func matchesPaddedControlIDAlias(controlIDNorm, identifier string) bool {
+	controlCanonical, ok := canonicalControlIDToken(controlIDNorm)
+	if !ok {
+		return false
+	}
+	identifierCanonical, ok := canonicalControlIDToken(identifier)
+	if !ok {
+		return false
+	}
+	return controlCanonical == identifierCanonical
+}
+
+func (m *controlMatcher) recordSectionCandidate(control *reporthandling.Control) {
 	for i := range m.sections {
 		if strings.EqualFold(m.sections[i].ControlID, control.ControlID) {
-			return false
+			return
 		}
 	}
 	m.sections = append(m.sections, *control)
-	return false
 }
 
 // bySection returns the control the identifier names by section number or

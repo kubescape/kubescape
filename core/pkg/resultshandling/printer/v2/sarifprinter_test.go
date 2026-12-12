@@ -402,7 +402,7 @@ func TestAddResult_AnnotatesInitAndEphemeralContainerNames(t *testing.T) {
 	ac := makeControlWithPaths(privilegedInitAndEphemeralPaths(), nil)
 	ac.ControlID = "C-0057"
 
-	result := sp.createResult(control, "pod.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "apps/v1/Deployment/default/demo", privilegedInitAndEphemeralPod(), nil, nil)
+	result := sp.createResult(control, "pod.yaml", "pod.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "apps/v1/Deployment/default/demo", privilegedInitAndEphemeralPod(), nil, nil)
 	require.NotNil(t, result.Message)
 	require.NotNil(t, result.Message.Text)
 	for _, path := range privilegedInitAndEphemeralNamedPaths() {
@@ -437,7 +437,7 @@ func TestAddResult_RedactsSecretFixPathValueUnlessShowSecrets(t *testing.T) {
 
 	t.Run("redacted by default", func(t *testing.T) {
 		sp := NewSARIFPrinter(false)
-		result := sp.createResult(control, "secret.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "v1/Secret/default/demo", resource, nil, nil)
+		result := sp.createResult(control, "secret.yaml", "secret.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "v1/Secret/default/demo", resource, nil, nil)
 		require.NotNil(t, result.Message.Text)
 		assert.NotContains(t, *result.Message.Text, "s3cr3t-plaintext-password")
 		assert.Contains(t, *result.Message.Text, "[redacted]")
@@ -445,7 +445,7 @@ func TestAddResult_RedactsSecretFixPathValueUnlessShowSecrets(t *testing.T) {
 
 	t.Run("revealed with showSecrets", func(t *testing.T) {
 		sp := NewSARIFPrinter(true)
-		result := sp.createResult(control, "secret.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "v1/Secret/default/demo", resource, nil, nil)
+		result := sp.createResult(control, "secret.yaml", "secret.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "v1/Secret/default/demo", resource, nil, nil)
 		require.NotNil(t, result.Message.Text)
 		assert.Contains(t, *result.Message.Text, "s3cr3t-plaintext-password")
 	})
@@ -474,7 +474,7 @@ func TestSARIFCreateResult_PrioritizedResourceProperties(t *testing.T) {
 			},
 		}
 
-		result := sp.createResult(control, "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, prioritized.ResourceID, resource, nil, prioritized)
+		result := sp.createResult(control, "deploy.yaml", "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, prioritized.ResourceID, resource, nil, prioritized)
 		require.NotNil(t, result)
 		require.NotNil(t, result.Properties)
 		assert.Equal(t, "8.50", result.Properties["priority-score"])
@@ -483,7 +483,7 @@ func TestSARIFCreateResult_PrioritizedResourceProperties(t *testing.T) {
 	})
 
 	t.Run("omits priority properties when prioritized resource is nil", func(t *testing.T) {
-		result := sp.createResult(control, "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "apps/v1/Deployment/default/demo", resource, nil, nil)
+		result := sp.createResult(control, "deploy.yaml", "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "apps/v1/Deployment/default/demo", resource, nil, nil)
 		require.NotNil(t, result)
 		if result.Properties != nil {
 			assert.Nil(t, result.Properties["priority-score"])
@@ -499,7 +499,7 @@ func TestSARIFCreateResult_PrioritizedResourceProperties(t *testing.T) {
 			Severity:   apis.SeverityLow,
 		}
 
-		result := sp.createResult(control, "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, prioritized.ResourceID, resource, nil, prioritized)
+		result := sp.createResult(control, "deploy.yaml", "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, prioritized.ResourceID, resource, nil, prioritized)
 		require.NotNil(t, result)
 		require.NotNil(t, result.Properties)
 		assert.Equal(t, "3.20", result.Properties["priority-score"])
@@ -2419,4 +2419,65 @@ func TestSARIF_NilReceiverSafety(t *testing.T) {
 		sp.Score(100)
 		sp.PrintNextSteps()
 	})
+}
+
+func TestSARIFSortKeysPreserveEncodedOrder(t *testing.T) {
+	ac := fingerprintControlWithRules(
+		fingerprintRule("rule\nsuffix", "spec.z", ""),
+		fingerprintRule("rule\"", "spec.y", ""),
+		fingerprintRule("rule", "spec.x", ""),
+		fingerprintRule("rule", "spec.x", ""),
+		fingerprintRule("rule", "spec.a", ""),
+	)
+	fragments := sarifEvidenceIdentity(&ac)
+	require.Len(t, fragments, 5)
+	assertSARIFEncodedOrder(t, fragments)
+
+	locations := sarifLocationIdentities([]*sarif.Location{
+		imageSARIFLocation("pkg/x.json", 2, 1),
+		imageSARIFLocation("pkg/x.json", 10, 1),
+		nil,
+		imageSARIFLocation("pkg/<escaped>.json", 1, 1),
+		imageSARIFLocation("pkg/x.json", 2, 1),
+	})
+	require.Len(t, locations, 4)
+	assertSARIFEncodedOrder(t, locations)
+	require.Equal(t, 10, locations[1].StartLine, "JSON numeric order differs from numeric field order")
+}
+
+func assertSARIFEncodedOrder[T any](t *testing.T, values []T) {
+	t.Helper()
+	keys := make([]string, 0, len(values))
+	for _, value := range values {
+		encoded, err := json.Marshal(value)
+		require.NoError(t, err)
+		keys = append(keys, string(encoded))
+	}
+	require.True(t, slices.IsSorted(keys), "SARIF fingerprint inputs must retain their JSON order")
+}
+
+func BenchmarkSARIFFingerprintSort(b *testing.B) {
+	for _, size := range []int{1, 8, 64} {
+		b.Run(fmt.Sprintf("evidence-%d", size), func(b *testing.B) {
+			rules := make([]resourcesresults.ResourceAssociatedRule, size)
+			for i := range rules {
+				rules[i] = fingerprintRule(fmt.Sprintf("rule-%03d", size-i), "spec.template.spec.containers[0].image", "spec.ports[0].name")
+			}
+			control := fingerprintControlWithRules(rules...)
+			b.ReportAllocs()
+			for b.Loop() {
+				sarifEvidenceIdentity(&control)
+			}
+		})
+		b.Run(fmt.Sprintf("locations-%d", size), func(b *testing.B) {
+			locations := make([]*sarif.Location, size)
+			for i := range locations {
+				locations[i] = imageSARIFLocation(fmt.Sprintf("pkg/manifest-%03d.json", size-i), i+1, 3)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				sarifLocationIdentities(locations)
+			}
+		})
+	}
 }

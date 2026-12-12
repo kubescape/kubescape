@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -17,6 +18,8 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/spf13/cobra"
 )
+
+var validPatchTag = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
 
 var patchCmdExamples = fmt.Sprintf(`
   # Patch the nginx:1.22 image
@@ -49,6 +52,9 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 				trimmed := strings.TrimSpace(patchInfo.PatchedImageTag)
 				if trimmed == "" {
 					return errors.New("--tag cannot be empty or whitespace")
+				}
+				if !validPatchTag.MatchString(trimmed) {
+					return fmt.Errorf("--tag %q is not a valid image tag", trimmed)
 				}
 				patchInfo.PatchedImageTag = trimmed
 			}
@@ -101,7 +107,6 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 	patchCmd.PersistentFlags().StringVarP(&patchInfo.PatchedImageTag, "tag", "t", "", "Tag for the patched image. Defaults to '<image-tag>-patched' for tagged images and 'patched' for digest-only images")
 	patchCmd.PersistentFlags().StringVarP(&patchInfo.BuildkitAddress, "address", "a", "", "Address of buildkitd service, defaults to the local docker daemon with fallback to "+buildkit.DefaultAddr)
 	patchCmd.PersistentFlags().DurationVar(&patchInfo.Timeout, "timeout", 5*time.Minute, "Timeout for the operation, defaults to '5m'")
-	patchCmd.PersistentFlags().BoolVar(&patchInfo.IgnoreError, "ignore-errors", false, "Ignore errors and continue patching other images. Default to false")
 	patchCmd.PersistentFlags().BoolVar(&patchInfo.Push, "push", false, "Push the patched image to the source registry. Default to false (the patched image is only loaded into the local image store). If set, this overrides output-mode to 'image'.")
 	patchCmd.PersistentFlags().StringVar(&patchInfo.OutputMode, "output-mode", "docker", "Output mode for the patched image (docker, image, oci, local)")
 	patchCmd.PersistentFlags().StringVar(&patchInfo.OutputPath, "output-path", "", "Destination path for oci or local output mode")
@@ -203,6 +208,11 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 	if (patchInfo.OutputMode == "oci" || patchInfo.OutputMode == "local") && patchInfo.OutputPath == "" {
 		return fmt.Errorf("output-path is required when output-mode is %s", patchInfo.OutputMode)
 	}
+	if patchInfo.OutputMode == "oci" && patchInfo.OutputPath != "" {
+		if fi, err := os.Stat(patchInfo.OutputPath); err == nil && fi.IsDir() {
+			return fmt.Errorf("output path %q is a directory, not a file", patchInfo.OutputPath)
+		}
+	}
 
 	// Convert image to canonical format (required by copacetic for patching images)
 	patchInfoImage, err := cautils.NormalizeImageName(patchInfo.Image)
@@ -230,16 +240,21 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 		patchInfo.ImageTag = taggedName.Tag()
 	}
 
+	generatedTag := false
 	if patchInfo.PatchedImageTag != "" {
 		trimmed := strings.TrimSpace(patchInfo.PatchedImageTag)
 		if trimmed == "" {
 			return errors.New("tag cannot be empty or whitespace")
+		}
+		if !validPatchTag.MatchString(trimmed) {
+			return fmt.Errorf("tag %q is not a valid image tag", trimmed)
 		}
 		patchInfo.PatchedImageTag = trimmed
 	}
 
 	// If no patched image tag is provided, default to '<image-tag>-patched'
 	if patchInfo.PatchedImageTag == "" {
+		generatedTag = true
 		if taggedName, ok := named.(reference.Tagged); ok {
 			patchInfo.ImageTag = taggedName.Tag()
 			if patchInfo.ImageTag == "" {
@@ -253,6 +268,16 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 			patchInfo.PatchedImageTag = "patched"
 		} else {
 			return errors.New("unexpected error while parsing image tag")
+		}
+	}
+
+	// Named exports (docker, image, oci) pass the canonical "<name>:<tag>" to
+	// BuildKit, which rejects tags longer than 128 characters. Local filesystem
+	// exports only write to OutputPath and skip the image rescan, so an overlong
+	// generated default tag does not block them.
+	if generatedTag && patchInfo.OutputMode != "local" {
+		if _, err := reference.WithTag(reference.TrimNamed(named), patchInfo.PatchedImageTag); err != nil {
+			return fmt.Errorf("generated output tag %q is not a valid image tag (max 128 characters): supply a valid explicit --tag", patchInfo.PatchedImageTag)
 		}
 	}
 

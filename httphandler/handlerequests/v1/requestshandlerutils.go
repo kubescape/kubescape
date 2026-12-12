@@ -152,12 +152,16 @@ func (handler *HTTPHandler) executeScan(scanReq *scanRequestParams) {
 					responseMsg = persistErr.Error()
 				}
 			})
-			handler.state.releaseCancel(scanReq.scanID)
-			handler.state.setNotBusy(scanReq.scanID)
+			final := handler.state.finish(scanReq.scanID, scanOutcomeFailed, redactScanError(err))
 			response.Type = utilsapisv1.ErrorScanResponseType
 			response.Response = responseMsg
+			callbackErr := callbackErrPanicked
+			if final.outcome == scanOutcomeCancelled {
+				response.Response = final.err
+				callbackErr = "scan cancelled"
+			}
 			feedPanicResponse(scanReq, response)
-			deliverScanCallback(scanReq, callbackStatusFailed, callbackErrPanicked)
+			deliverScanCallback(scanReq, callbackStatusFailed, callbackErr)
 		}
 	}()
 
@@ -167,37 +171,54 @@ func (handler *HTTPHandler) executeScan(scanReq *scanRequestParams) {
 		scanCtx = withCanonicalResultPersistence(scanCtx)
 	}
 	_, err := scanImpl(scanCtx, scanReq.scanInfo, scanReq.policyIdentifiers, scanReq.scanID, scanReq.scanQueryParams.SkipPersistence)
+	outcome, outcomeErr := scanOutcomeSucceeded, ""
 	if err != nil {
 		if errors.Is(scanReq.ctx.Err(), context.Canceled) {
-			logger.L().Ctx(scanReq.ctx).Info("scan cancelled", helpers.String("ID", scanReq.scanID))
-			removeResultsFile(scanReq.scanID)
-			if scanReq.scanQueryParams.ReturnResults {
-				response.Type = utilsapisv1.ErrorScanResponseType
-				response.Response = fmt.Sprintf("scan '%s' was cancelled", scanReq.scanID)
-			}
+			outcome, outcomeErr = scanOutcomeCancelled, fmt.Sprintf("scan '%s' was cancelled", scanReq.scanID)
 		} else {
-			logger.L().Ctx(scanReq.ctx).Error("scanning failed", helpers.String("ID", scanReq.scanID), helpers.Error(err))
-			if scanReq.scanQueryParams.ReturnResults {
-				response.Type = utilsapisv1.ErrorScanResponseType
-				response.Response = err.Error()
-			}
+			outcome, outcomeErr = scanOutcomeFailed, redactScanError(err)
 		}
-	} else {
+	}
+
+	// Remove the results of a cancelled scan while it is still busy, so
+	// /v1/results never serves them.
+	removed := outcome == scanOutcomeCancelled || handler.state.isCancelled(scanReq.scanID)
+	if removed {
+		removeResultsFile(scanReq.scanID)
+	}
+
+	// finish decides the outcome under the state lock: a DELETE /v1/scan
+	// accepted before this point makes the scan cancelled even if scanImpl
+	// returned nil. The response, callback and results file follow it.
+	final := handler.state.finish(scanReq.scanID, outcome, outcomeErr)
+
+	switch final.outcome {
+	case scanOutcomeCancelled:
+		logger.L().Ctx(scanReq.ctx).Info("scan cancelled", helpers.String("ID", scanReq.scanID))
+		if !removed {
+			// The cancel was accepted after the check above.
+			removeResultsFile(scanReq.scanID)
+		}
+		if scanReq.scanQueryParams.ReturnResults {
+			response.Type = utilsapisv1.ErrorScanResponseType
+			response.Response = final.err
+		}
+		feedScanResponse(scanReq, response)
+		deliverScanCallback(scanReq, callbackStatusFailed, "scan cancelled")
+	case scanOutcomeFailed:
+		logger.L().Ctx(scanReq.ctx).Error("scanning failed", helpers.String("ID", scanReq.scanID), helpers.Error(err))
+		if scanReq.scanQueryParams.ReturnResults {
+			response.Type = utilsapisv1.ErrorScanResponseType
+			response.Response = err.Error()
+		}
+		feedScanResponse(scanReq, response)
+		deliverScanCallback(scanReq, callbackStatusFailed, "scan failed")
+	default:
 		logger.L().Ctx(scanReq.ctx).Success("done scanning", helpers.String("ID", scanReq.scanID))
 		if scanReq.scanQueryParams.ReturnResults {
 			response.Type = utilsapisv1.ResultsV1ScanResponseType
 		}
-	}
-
-	handler.state.releaseCancel(scanReq.scanID)
-	handler.state.setNotBusy(scanReq.scanID)
-
-	// return results, if someone's waiting for them; never block.
-	feedScanResponse(scanReq, response)
-
-	if err != nil {
-		deliverScanCallback(scanReq, callbackStatusFailed, "scan failed")
-	} else {
+		feedScanResponse(scanReq, response)
 		deliverScanCallback(scanReq, callbackStatusCompleted, "")
 	}
 }
@@ -242,8 +263,7 @@ func (handler *HTTPHandler) runQueuedScan(scanReq *scanRequestParams) {
 		// waiters or firing callbacks (matching executeScan) so callers never
 		// observe isBusy == true or lingering temp files after waking up.
 		scanReq.releaseScanInfo()
-		handler.state.releaseCancel(scanReq.scanID)
-		handler.state.setNotBusy(scanReq.scanID)
+		handler.state.finish(scanReq.scanID, scanOutcomeCancelled, fmt.Sprintf("scan '%s' was cancelled", scanReq.scanID))
 		feedScanResponse(scanReq, &utilsmetav1.Response{
 			ID:       scanReq.scanID,
 			Type:     utilsapisv1.ErrorScanResponseType,
@@ -481,8 +501,20 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 }
 
 func removeResultDirs() {
-	if err := os.RemoveAll(OutputDir); err != nil {
-		logger.L().Error("failed to remove output directory", helpers.String("path", OutputDir), helpers.Error(err))
+	// Keep the exceptions staging directory: it holds the files of requests
+	// that are parsed but not yet admitted, which removeAllIfIdle cannot see.
+	entries, err := os.ReadDir(OutputDir)
+	if err != nil && !os.IsNotExist(err) {
+		logger.L().Error("failed to read output directory", helpers.String("path", OutputDir), helpers.Error(err))
+	}
+	for _, entry := range entries {
+		if entry.Name() == exceptionsStagingDirName {
+			continue
+		}
+		path := filepath.Join(OutputDir, entry.Name())
+		if err := os.RemoveAll(path); err != nil {
+			logger.L().Error("failed to remove result file", helpers.String("path", path), helpers.Error(err))
+		}
 	}
 	if err := os.RemoveAll(FailedOutputDir); err != nil {
 		logger.L().Error("failed to remove failed output directory", helpers.String("path", FailedOutputDir), helpers.Error(err))
@@ -528,9 +560,12 @@ func removeResultsFile(fileID string) error {
 	return nil
 }
 
-func getScanCommand(scanRequest *utilsmetav1.PostScanRequest, scanID string) (*cautils.ScanInfo, []cautils.PolicyIdentifier) {
+func getScanCommand(scanRequest *utilsmetav1.PostScanRequest, scanID string) (*cautils.ScanInfo, []cautils.PolicyIdentifier, error) {
 
-	scanInfo, policyIdentifiers := ToScanInfo(scanRequest)
+	scanInfo, policyIdentifiers, err := ToScanInfo(scanRequest)
+	if err != nil {
+		return nil, nil, err
+	}
 	scanInfo.ScanID = scanID
 
 	// *** start ***
@@ -546,7 +581,7 @@ func getScanCommand(scanRequest *utilsmetav1.PostScanRequest, scanID string) (*c
 	scanInfo.Output = filepath.Join(OutputDir, scanID)
 	// *** end ***
 
-	return scanInfo, policyIdentifiers
+	return scanInfo, policyIdentifiers, nil
 }
 
 func defaultScanInfo() *cautils.ScanInfo {

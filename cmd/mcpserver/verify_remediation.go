@@ -1,13 +1,18 @@
 package mcpserver
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/remediationverify"
 )
 
@@ -136,13 +141,138 @@ func verifyControlIDs(items []verifyItem) []string {
 	return remediationverify.ControlIDs(items)
 }
 
+// resolveVerifyItems maps caller control IDs to exact catalog control IDs for
+// rescanning and report matching while preserving exact catalog identities.
+// A padding alias (for example "C-17" -> "C-0017") is resolved only when no
+// exact match exists and the catalog has a single unambiguous control with
+// the same canonical numeric ID; ambiguous aliases are rejected explicitly.
+func (ksServer *KubescapeMcpserver) resolveVerifyItems(ctx context.Context, items []verifyItem) ([]verifyItem, *mcp.CallToolResult) {
+	ksServer.policyGetterMu.Lock()
+	hasCatalog := ksServer.policyGetter != nil || ksServer.policyReady != nil
+	ksServer.policyGetterMu.Unlock()
+	if !hasCatalog {
+		return items, nil
+	}
+
+	pg, err := ksServer.readyPolicyGetter(ctx)
+	if err != nil {
+		return nil, mcpToolError(classifyScanError(err), fmt.Sprintf("failed to get policy getter: %v", err), nil)
+	}
+
+	var byCanonical map[string][]string
+	buildCanonicalIndex := func() (map[string][]string, error) {
+		if byCanonical != nil {
+			return byCanonical, nil
+		}
+		entries, listErr := pg.ListControls()
+		if listErr != nil {
+			return nil, listErr
+		}
+		seen := make(map[string]map[string]struct{})
+		for _, entry := range entries {
+			id := strings.TrimSpace(strings.SplitN(entry, "|", 2)[0])
+			if id == "" {
+				continue
+			}
+			canon := fixhandler.NormalizeControlID(id)
+			if seen[canon] == nil {
+				seen[canon] = make(map[string]struct{})
+			}
+			seen[canon][id] = struct{}{}
+		}
+		byCanonical = make(map[string][]string, len(seen))
+		for canon, idSet := range seen {
+			ids := make([]string, 0, len(idSet))
+			for id := range idSet {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			byCanonical[canon] = ids
+		}
+		return byCanonical, nil
+	}
+
+	resolved := make([]verifyItem, len(items))
+	copy(resolved, items)
+	// Cache per-call resolutions keyed by case/whitespace-normalized input (not
+	// padding-normalized) so distinct IDs like C-013 and C-0013 never collide.
+	resolvedByInput := make(map[string]string, len(items))
+	for i, item := range items {
+		cacheKey := remediationverify.NormalizeControlID(item.ControlID)
+		if cachedID, ok := resolvedByInput[cacheKey]; ok {
+			resolved[i].ControlID = cachedID
+			continue
+		}
+		ctrl, resolveErr := getter.ResolveControl(pg, item.ControlID)
+		var ambiguous *getter.AmbiguousControlError
+		switch {
+		case resolveErr == nil:
+			if ctrl != nil && ctrl.ControlID != "" {
+				resolved[i].ControlID = ctrl.ControlID
+			}
+			resolvedByInput[cacheKey] = resolved[i].ControlID
+		case errors.Is(resolveErr, getter.ErrControlNotFound):
+			canon := fixhandler.NormalizeControlID(item.ControlID)
+			index, indexErr := buildCanonicalIndex()
+			if indexErr != nil {
+				return nil, mcpToolError(classifyScanError(indexErr), fmt.Sprintf("items[%d]: failed to list catalog controls: %v", i, indexErr), nil)
+			}
+			matches := index[canon]
+			switch len(matches) {
+			case 1:
+				resolved[i].ControlID = matches[0]
+				resolvedByInput[cacheKey] = resolved[i].ControlID
+			case 0:
+				// Leave unknown control ID as-is so the rescan reports it consistently.
+				resolvedByInput[cacheKey] = resolved[i].ControlID
+			default:
+				return nil, mcpToolError(ErrCodeInvalidArgument,
+					fmt.Sprintf("items[%d]: control ID %q is ambiguous across catalog controls %s", i, item.ControlID, strings.Join(matches, ", ")),
+					map[string]any{"argument": "items", "index": i, "matches": matches})
+			}
+		case errors.As(resolveErr, &ambiguous):
+			return nil, mcpToolError(ErrCodeInvalidArgument,
+				fmt.Sprintf("items[%d]: %s", i, ambiguous.Error()),
+				map[string]any{"argument": "items", "index": i, "matches": ambiguous.Matches})
+		default:
+			return nil, mcpToolError(classifyScanError(resolveErr),
+				fmt.Sprintf("items[%d]: failed to resolve control %q: %v", i, item.ControlID, resolveErr), nil)
+		}
+	}
+	return resolved, nil
+}
+
+// verifyRemediationOutcome classifies every item against the fresh scan's
+// report and returns both the typed response and its indented JSON bytes.
+// A report that cannot be parsed is returned as an error; it is never turned
+// into verdicts.
+func verifyRemediationOutcome(outcome *iacScanOutcome, items []verifyItem) (verifyResponse, []byte, error) {
+	return verifyRemediationOutcomeForItems(outcome, items, items)
+}
+
+// verifyRemediationOutcomeForItems classifies scanItems against the fresh scan
+// report and restores each caller-provided control_id on the returned results.
+func verifyRemediationOutcomeForItems(outcome *iacScanOutcome, callerItems, scanItems []verifyItem) (verifyResponse, []byte, error) {
+	resp, err := remediationverify.ClassifyReportJSON(outcome.ReportJSON, outcome.Degraded, scanItems)
+	if err != nil {
+		return verifyResponse{}, nil, err
+	}
+	for i := range resp.Results {
+		if i < len(callerItems) {
+			resp.Results[i].ControlID = callerItems[i].ControlID
+		}
+	}
+	resBytes, err := json.MarshalIndent(resp, "", "  ")
+	if err != nil {
+		return verifyResponse{}, nil, err
+	}
+	return resp, resBytes, nil
+}
+
 // verifyRemediationReport classifies every item against the fresh scan's
 // report. A report that cannot be parsed is returned as an error; it is never
 // turned into verdicts.
 func verifyRemediationReport(outcome *iacScanOutcome, items []verifyItem) ([]byte, error) {
-	resp, err := remediationverify.ClassifyReportJSON(outcome.ReportJSON, outcome.Degraded, items)
-	if err != nil {
-		return nil, err
-	}
-	return json.MarshalIndent(resp, "", "  ")
+	_, resBytes, err := verifyRemediationOutcome(outcome, items)
+	return resBytes, err
 }

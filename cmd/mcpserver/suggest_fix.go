@@ -40,7 +40,8 @@ func createSuggestFixTools(ksServer *KubescapeMcpserver) {
 		mcp.WithString("base_path",
 			mcp.Description("Directory a file-backed report's files must stay inside. Required with report_path for a report of a file, directory or git scan, because the report itself names where those files are; ignored for a cluster report, which has none. Not allowed with path."),
 		),
-		withOptionalControlIDsProperty("Optional control IDs to remediate: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). If omitted, fixes are suggested for all failing controls."),
+		withOptionalControlIDsProperty("Optional control IDs to remediate: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). If omitted, fixes are suggested for all failing controls. With path, identifiers must resolve in the policy catalog (numeric C-<digits> IDs also match equivalent zero-padding when unambiguous, e.g. C-13 matches C-0013). With report_path, match findings by control ID, ignoring case and surrounding whitespace. Numeric C-<digits> IDs match regardless of zero-padding."),
+		withOptionalSkipControlIDsProperty("Optional control IDs to skip: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). Takes precedence over control_ids when selecting fixes in either mode. Matching ignores case and surrounding whitespace, and numeric C-<digits> IDs match regardless of zero-padding. With path, included IDs must still resolve in the policy catalog even if skipped."),
 	)
 	ksServer.s.AddTool(suggestFixTool, ksServer.toolHandler(suggestFixTool.Name))
 }

@@ -220,7 +220,8 @@ kubescape scan --severity-threshold high
 # Hide sensitive metadata using deterministic pseudonymization
 kubescape scan --hide
 
-# Set exactly one master key before encrypting and decrypting (at least 16 characters)
+# Set exactly one master key before encrypting and decrypting (at least 16 bytes).
+# Keep it: decrypting needs exactly the same key.
 export KUBESCAPE_MASTER_KEY="your-secure-passphrase"
 
 # Encrypt sensitive metadata into a JSON report
@@ -493,7 +494,7 @@ helm upgrade --install kubescape kubescape/kubescape-operator \
 | **Azure Pipelines** | [Documentation](docs/azure-pipelines.md) |
 | **CircleCI** | [Documentation](docs/circleci.md) |
 | **GitHub Code Scanning** | [Documentation](docs/github-code-scanning.md) |
-| **Harbor** | [Documentation](docs/harbor.md) |
+| **Harbor** | [Documentation](docs/harbor.md) — *(Community / Experimental, not officially supported)* |
 | **MegaLinter** | [Documentation](https://megalinter.io/latest/descriptors/kubernetes_kubescape/) — open-source linters aggregator that embeds Kubescape and runs it when Kubernetes files are detected |
 
 ### IDE Extensions
@@ -501,7 +502,7 @@ helm upgrade --install kubescape kubescape/kubescape-operator \
 | IDE | Extension |
 |-----|-----------|
 | **VS Code** | [Kubescape Extension](https://marketplace.visualstudio.com/items?itemName=kubescape.kubescape) |
-| **Lens** | [Kubescape Lens Extension](https://github.com/armosec/lens-kubescape) |
+| **Lens** | [Kubescape Lens Extension](https://github.com/kubescape/lens-extension) |
 
 ### AI Agents
 

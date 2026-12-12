@@ -7,6 +7,7 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 )
@@ -68,19 +69,18 @@ func filterQueryableResourcesByKind(queryableResources QueryableResources, scanI
 	}
 
 	skipped := make(map[string]struct{})
-	for key := range queryableResources {
-		kind := queryableResources[key].Kind
+	for key, query := range queryableResources {
+		kind := query.Kind
 		if kind == "" || filters.allows(kind) {
 			continue
 		}
-		// RBAC objects are still listed: a control such as C-0272 decides a
-		// workload's verdict from the ServiceAccount and bindings that grant it
-		// permissions. applyKindFilter keeps them as evaluation context and
-		// keeps them out of the report.
-		if _, context := kindFilterContextKinds[strings.ToLower(kind)]; context {
+		// List the RBAC and network policy context that workload controls need.
+		// applyKindFilter marks the excluded objects after collection.
+		group, _, _ := k8sinterface.StringToResourceGroup(query.GroupVersionResourceTriplet)
+		if isKindFilterContextKind(group, kind) {
 			continue
 		}
-		skipped[queryableResources[key].GroupVersionResourceTriplet] = struct{}{}
+		skipped[query.GroupVersionResourceTriplet] = struct{}{}
 		delete(queryableResources, key)
 	}
 	if len(skipped) == 0 {
@@ -135,13 +135,13 @@ func kindAllowed(kind string, include, exclude map[string]struct{}) bool {
 	return true
 }
 
-// kindFilterContextKinds lists the kinds a control may join on to decide a
+// kindFilterRBACContextKinds lists the kinds a control may join on to decide a
 // verdict about another resource: the ServiceAccount, role and binding objects
 // behind a workload's effective permissions. The kind filters narrow what is
 // scanned and reported, but dropping these objects makes controls such as
 // C-0272 pass a workload that can act as cluster admin. They are kept for
 // evaluation only; their own results are dropped before the report is built.
-var kindFilterContextKinds = map[string]struct{}{
+var kindFilterRBACContextKinds = map[string]struct{}{
 	"serviceaccount":     {},
 	"role":               {},
 	"clusterrole":        {},
@@ -149,15 +149,18 @@ var kindFilterContextKinds = map[string]struct{}{
 	"clusterrolebinding": {},
 }
 
+func isKindFilterContextKind(group, kind string) bool {
+	_, rbacContext := kindFilterRBACContextKinds[strings.ToLower(kind)]
+	return rbacContext || isLabelSelectorContextKind(group, kind)
+}
+
 // applyKindFilter removes resources that do not satisfy the kind filters
-// expressed by scanInfo.IncludeKinds and scanInfo.ExcludeKinds. It modifies
-// both allResources (the full object store) and k8sResources (the GVR→ID
-// index) so that downstream OPA evaluation never sees a filtered-out resource.
+// expressed by scanInfo.IncludeKinds and scanInfo.ExcludeKinds unless a
+// control may need them as evaluation context. It updates both the full
+// object store and the GVR index.
 //
 // The returned set holds the IDs of resources kept only as evaluation context
-// (see kindFilterContextKinds). Callers must keep it on the session so the
-// results produced for those resources can be dropped before reporting, and
-// so a kind the user filtered out never shows up as a scanned resource.
+// so callers can omit those objects from reports and resource counts.
 //
 // singleScan is the explicit workload targeted by a single-resource scan
 // (sessionObj.SingleResourceScan). When non-nil and its kind would be excluded
@@ -193,7 +196,8 @@ func applyKindFilter(
 		if filters.allows(res.GetKind()) {
 			continue
 		}
-		if _, kept := kindFilterContextKinds[strings.ToLower(res.GetKind())]; kept {
+		group, _ := k8sinterface.SplitApiVersion(res.GetApiVersion())
+		if isKindFilterContextKind(group, res.GetKind()) {
 			if context == nil {
 				context = make(map[string]struct{})
 			}

@@ -71,6 +71,9 @@ func (gp *GitHubActionsPrinter) PrintNextSteps() {}
 // — and honors an explicit --output path for users who want to cat the file in
 // a later step.
 func (gp *GitHubActionsPrinter) SetWriter(ctx context.Context, outputFile string) error {
+	if gp == nil {
+		return fmt.Errorf("failed to set writer: printer is nil")
+	}
 	outputFile, explicitOutput := printer.ResolveOutputFile(printer.GitHubActionsFormat, outputFile, githubActionsOutputFile)
 	if explicitOutput {
 		var err error
@@ -85,17 +88,24 @@ func (gp *GitHubActionsPrinter) SetWriter(ctx context.Context, outputFile string
 // vulnerabilities for an image scan, as workflow commands. A combined scan is
 // rejected so neither set of findings is silently dropped.
 func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OPASessionObj, imageScanData []cautils.ImageScanData) error {
+	if gp == nil {
+		return fmt.Errorf("failed to write github-actions results: printer is nil")
+	}
+	hasPosture := opaSessionObj != nil && opaSessionObj.Report != nil
+	if !hasPosture && len(imageScanData) == 0 {
+		return fmt.Errorf("github-actions output requires configuration or image scan results")
+	}
+	if hasPosture && len(imageScanData) > 0 {
+		return fmt.Errorf("github-actions requires separate posture and image scans; use json or sarif for a combined scan with --scan-images")
+	}
+	if gp.writer == nil {
+		return fmt.Errorf("failed to write github-actions results: output writer is nil")
+	}
 	if err := printer.PrepareOutput(gp.writer); err != nil {
 		return err
 	}
-	if opaSessionObj == nil || opaSessionObj.Report == nil {
-		if len(imageScanData) == 0 {
-			return fmt.Errorf("github-actions output requires configuration or image scan results")
-		}
+	if !hasPosture {
 		return gp.printImageScan(ctx, imageScanData)
-	}
-	if len(imageScanData) > 0 {
-		return fmt.Errorf("github-actions requires separate posture and image scans; use json or sarif for a combined scan with --scan-images")
 	}
 
 	annotations, belowThreshold := gp.collectAnnotations(ctx, opaSessionObj)
@@ -120,7 +130,7 @@ func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *
 		if emitted == githubActionsMaxAnnotations {
 			break
 		}
-		if annotation.file != "" && stripAnnotationControls(annotation.file) == annotation.file {
+		if annotation.file != "" && printer.StripWorkflowControls(annotation.file) == annotation.file {
 			fmt.Fprintf(&output, "::error file=%s,line=%d,title=%s::%s\n",
 				escapeAnnotationProperty(annotation.file),
 				annotation.line,
@@ -423,6 +433,11 @@ func writeStepSummary(ctx context.Context, summaryPath string, render func(maxBy
 		return nil
 	}
 
+	// The raw path is checked: filepath.Clean would remove a ".." component,
+	// which the guard rejects.
+	if err := cautils.RejectSymlinkInPath(summaryPath); err != nil {
+		return fmt.Errorf("refusing to write step summary to %q: %w", summaryPath, err)
+	}
 	cleanPath := filepath.Clean(summaryPath)
 	var existingSize int64
 	if stat, err := os.Stat(cleanPath); err == nil {
@@ -572,54 +587,23 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 	return annotations, belowThreshold
 }
 
-// stripAnnotationControls removes non-printable ASCII control characters (except tab, CR, and LF)
-// and DEL to prevent command truncation or terminal sequence injection (CWE-150).
-func stripAnnotationControls(s string) string {
-	hasControl := false
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			hasControl = true
-			break
-		}
-	}
-	if !hasControl {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
 // escapeAnnotationData escapes the message portion of a workflow command,
 // where only %, CR and LF break the command syntax.
 func escapeAnnotationData(s string) string {
-	s = stripAnnotationControls(s)
-	s = strings.ReplaceAll(s, "%", "%25")
-	s = strings.ReplaceAll(s, "\r", "%0D")
-	s = strings.ReplaceAll(s, "\n", "%0A")
-	return s
+	return printer.EscapeWorkflowData(s)
 }
 
 // escapeAnnotationProperty escapes a workflow-command property value, which in
 // addition to the data escapes must mask ',' and ':' — the property
 // delimiters.
 func escapeAnnotationProperty(s string) string {
-	s = escapeAnnotationData(s)
-	s = strings.ReplaceAll(s, ",", "%2C")
-	s = strings.ReplaceAll(s, ":", "%3A")
-	return s
+	return printer.EscapeWorkflowProperty(s)
 }
 
 // CloseWriter closes the annotations output writer, returning any error from
 // flushing or closing.
 func (gp *GitHubActionsPrinter) CloseWriter() error {
-	if gp.writer != nil && gp.writer != os.Stdout {
+	if gp != nil && gp.writer != nil && gp.writer != os.Stdout {
 		return printer.CloseOutput(gp.writer)
 	}
 	return nil

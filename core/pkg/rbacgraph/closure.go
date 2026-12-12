@@ -49,6 +49,11 @@ type EscalationResult struct {
 	// grants further escalation), and every rule directly held by each
 	// identity in Reached. Also truncated once ClusterAdmin is confirmed.
 	EffectiveRules []ScopedRule
+	// ClusterAdminPath, when non-nil, records the ordered chain of escalation
+	// hops and adopted grants (including any grants needed along the path and
+	// the confirming grant or edge) that established ClusterAdmin. It is nil
+	// when Start already holds cluster-admin-equivalent rules directly.
+	ClusterAdminPath *EscalationPath
 	// ClusterAdmin is true when EffectiveRules includes a cluster-wide
 	// */*/* rule, an Unbounded finding covers the whole cluster
 	// (Scope == "" and !ScopeUnknown and !PermissionsUnconfirmed, excluding User/ServiceAccount target
@@ -165,10 +170,12 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 	grantedSeen := map[Subject]map[grantKey]bool{start: {}}
 	unboundedSeen := map[unboundedKey]bool{}
 	pathTo := map[Subject][]EscalationEdge{}
+	provenanceTo := map[Subject][]EscalationEdge{}
 	visited := map[Subject]bool{start: true}
 	var order []Subject
 	var unbounded []UnboundedFinding
 	var granted []GrantedFinding
+	var clusterAdminPath *EscalationPath
 	clusterAdmin := IsClusterAdminEquivalent(subjectRules[start]) || superuserGroups[start.Name] && start.Kind == KindGroup
 
 	var rewrites []roleRewrite
@@ -191,7 +198,11 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 				continue
 			}
 			rewriteSeen[*edge.Target] = true
-			rewrites = append(rewrites, roleRewrite{subject: s, edge: edge})
+			rewrites = append(rewrites, roleRewrite{
+				subject:    s,
+				edge:       edge,
+				provenance: slices.Clone(provenanceTo[s]),
+			})
 			learnedRewrite = true
 		}
 		if learnedRewrite {
@@ -201,15 +212,19 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 				}
 			}
 		}
-		edges := idx.directEscalationEdges(s, subjectRules[s], rewrites)
+		candidates := idx.directEscalationCandidates(s, subjectRules[s], rewrites, nil)
+		baseProv := slices.Clone(provenanceTo[s])
 		grew := false
-		for _, e := range edges {
+		for _, cand := range candidates {
+			e := cand.edge
 			switch {
 			case e.ToSubject != nil:
 				t := *e.ToSubject
 				if t.Kind == KindGroup && superuserGroups[t.Name] {
 					clusterAdmin = true
 					pathTo[t] = append(append([]EscalationEdge{}, pathTo[s]...), e)
+					provenanceTo[t] = append(slices.Clone(baseProv), e)
+					clusterAdminPath = &EscalationPath{From: start, Edges: slices.Clone(provenanceTo[t])}
 					if !visited[t] {
 						visited[t] = true
 						order = append(order, t)
@@ -222,6 +237,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 				visited[t] = true
 				order = append(order, t)
 				pathTo[t] = append(append([]EscalationEdge{}, pathTo[s]...), e)
+				provenanceTo[t] = append(slices.Clone(baseProv), e)
 				subjectRules[t] = idx.DirectRules(t)
 				grantedSeen[t] = map[grantKey]bool{}
 				worklist = append(worklist, t)
@@ -243,6 +259,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 				}
 				if e.Scope == "" {
 					clusterAdmin = true
+					clusterAdminPath = &EscalationPath{From: start, Edges: append(mergeProvenance(cand.ownerProvenance, baseProv), e)}
 					break
 				}
 				// A namespace-scoped Unbounded finding proves s can grant
@@ -263,6 +280,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 						Rule:      rbacv1.PolicyRule{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"*"}},
 						Namespace: e.Scope,
 					})
+					provenanceTo[s] = append(mergeProvenance(cand.ownerProvenance, provenanceTo[s]), e)
 					grew = true
 				}
 			default:
@@ -273,18 +291,23 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 				grantedSeen[s][grant] = true
 				subjectRules[s] = append(subjectRules[s], e.GrantedRules...)
 				granted = append(granted, GrantedFinding{Subject: s, Edge: e})
+				provenanceTo[s] = append(provenanceTo[s], e)
 				grew = true
+				if IsClusterAdminEquivalent(subjectRules[s]) {
+					clusterAdmin = true
+					if IsClusterAdminEquivalent(e.GrantedRules) {
+						clusterAdminPath = &EscalationPath{From: start, Edges: append(slices.Clone(baseProv), e)}
+					} else {
+						clusterAdminPath = &EscalationPath{From: start, Edges: slices.Clone(provenanceTo[s])}
+					}
+				}
 			}
 			if clusterAdmin {
 				break
 			}
 		}
 		if grew && !clusterAdmin {
-			if IsClusterAdminEquivalent(subjectRules[s]) {
-				clusterAdmin = true
-			} else {
-				worklist = append(worklist, s)
-			}
+			worklist = append(worklist, s)
 		}
 	}
 
@@ -296,6 +319,15 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 	}
 
 	if !clusterAdmin {
+		for _, s := range order {
+			if IsClusterAdminEquivalent(subjectRules[s]) {
+				clusterAdmin = true
+				clusterAdminPath = &EscalationPath{From: start, Edges: slices.Clone(provenanceTo[s])}
+				break
+			}
+		}
+	}
+	if !clusterAdmin {
 		clusterAdmin = IsClusterAdminEquivalent(allRules)
 	}
 	if clusterAdmin {
@@ -303,13 +335,14 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 	}
 
 	return EscalationResult{
-		Start:          start,
-		Reached:        reached,
-		Unbounded:      unbounded,
-		Granted:        sortGranted(granted),
-		EffectiveRules: allRules,
-		ClusterAdmin:   clusterAdmin,
-		Truncated:      truncated,
+		Start:            start,
+		Reached:          reached,
+		Unbounded:        unbounded,
+		Granted:          sortGranted(granted),
+		EffectiveRules:   allRules,
+		ClusterAdminPath: clusterAdminPath,
+		ClusterAdmin:     clusterAdmin,
+		Truncated:        truncated,
 	}
 }
 
@@ -330,4 +363,34 @@ func sortGranted(granted []GrantedFinding) []GrantedFinding {
 		return strings.Compare(a.Edge.Detail, b.Edge.Detail)
 	})
 	return granted
+}
+
+// mergeProvenance combines a shared-rewrite owner's prerequisite provenance with
+// the acquiring subject's path, deduplicating shared prefix steps.
+func mergeProvenance(ownerProv, baseProv []EscalationEdge) []EscalationEdge {
+	if len(ownerProv) == 0 {
+		return slices.Clone(baseProv)
+	}
+	merged := slices.Clone(ownerProv)
+	for _, b := range baseProv {
+		if !slices.ContainsFunc(merged, func(a EscalationEdge) bool { return sameEscalationEdge(a, b) }) {
+			merged = append(merged, b)
+		}
+	}
+	return merged
+}
+
+func sameEscalationEdge(a, b EscalationEdge) bool {
+	if a.Primitive != b.Primitive || a.Detail != b.Detail || a.Scope != b.Scope ||
+		a.Unbounded != b.Unbounded || a.ScopeUnknown != b.ScopeUnknown ||
+		a.PermissionsUnconfirmed != b.PermissionsUnconfirmed || a.ImpersonatedKind != b.ImpersonatedKind {
+		return false
+	}
+	if (a.ToSubject == nil) != (b.ToSubject == nil) || (a.ToSubject != nil && *a.ToSubject != *b.ToSubject) {
+		return false
+	}
+	if (a.Target == nil) != (b.Target == nil) || (a.Target != nil && *a.Target != *b.Target) {
+		return false
+	}
+	return true
 }

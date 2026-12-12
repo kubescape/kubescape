@@ -181,13 +181,35 @@ Check if a scan is still in progress. Useful for polling without retrieving full
 
 **Response (complete):**
 
+Once the scan is no longer running, the response reports its ID and `outcome`:
+
 ```json
 {
   "id": "scan-12345",
   "type": "notBusy",
-  "response": "scanning completed"
+  "outcome": "succeeded"
 }
 ```
+
+A failed or cancelled scan also returns its error message, with file paths redacted:
+
+```json
+{
+  "id": "scan-12345",
+  "type": "notBusy",
+  "outcome": "failed",
+  "error": "open <path>: file does not exist"
+}
+```
+
+| `outcome` | Meaning |
+|-----------|---------|
+| `succeeded` | The scan finished without an error |
+| `failed` | The scan returned an error or panicked |
+| `cancelled` | The scan was cancelled with `DELETE /v1/scan` |
+| `unknown` | The server has no outcome for this ID: it never ran here, or its outcome was dropped (only the most recent scans keep their outcome, and a restart clears them) |
+
+Without an `id`, and before any scan has run, the response is `{"id": "", "type": "notBusy"}`.
 
 ---
 
@@ -362,15 +384,20 @@ Configure the HTTP handler using environment variables:
 | `KS_SWEEP_ORPHANED_POSTURE_RESULTS` | Enable sweeping of orphaned posture results | `true`, `false` |
 | `OTEL_COLLECTOR_SVC` | OpenTelemetry collector endpoint (host:port) enabling OTLP export | `otel-collector:4317` |
 | `KS_SUBMIT` | Submit scan results to the Kubescape SaaS backend | `true`, `false` |
+| `KS_KEEP_LOCAL` | Default for keeping scan results local. A scan request can override this (`keepLocal: false` may submit when other submission conditions are satisfied, such as a configured report endpoint and `KS_SUBMIT` not set to `false`) | `true`, `false` |
 | `KS_ACCOUNT_ID` | Kubescape SaaS account ID used for every scan | `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` |
 | `KS_ACCESS_KEY` | Kubescape SaaS access key used for every scan | `your-access-key` |
 | `KS_EXCLUDE_NAMESPACES` | Default namespaces to exclude | `kube-system,kube-public` |
 | `KS_INCLUDE_NAMESPACES` | Default namespaces to include | `production,staging` |
 | `KS_NAMESPACE_FILTERS_FILE` | Optional JSON file supplying live namespace defaults for scan and metrics requests | `/etc/namespace-filters/namespaceFilters.json` |
 | `KS_FORMAT` | Default output format | `json` |
+| `KS_FORMAT_VERSION` | Results format version (scan requests currently return v2; the scan handler forces v2) | `v2` |
 | `KS_LOGGER_NAME` | Logger name | `kubescape` |
 | `KS_LOGGER_LEVEL` | Log level | `info`, `debug`, `warning`, `error` |
+| `KS_REGO_PRINT` | Print rego rule evaluation output (logged at debug level; requires `KS_LOGGER_LEVEL=debug`) | `true`, `false` |
 | `KS_DOWNLOAD_ARTIFACTS` | Download artifacts on each scan | `true`, `false` |
+| `KS_ENABLE_HOST_SCANNER` | Default host-scanner setting (`true`/`false`). A scan request can override it with `hostScanner`. When unset, the CRD-based host sensor is used if a dynamic client can be created and the cluster lists at least one node | `true`, `false` |
+| `KS_HOST_SCAN_YAML` | Path to a host-sensor YAML manifest (checked only for output-path collisions if set; a nonexistent path is accepted; not used by the current CRD-based host sensor) | `/path/to/host-scanner.yaml` |
 | `KS_SCAN_QUEUE_CAPACITY` | Maximum number of scans waiting behind the active scan | `10` |
 | `KS_SCAN_REQUEST_MAX_BYTES` | Maximum size in bytes of a `POST /v1/scan` request body | `1048576` |
 | `KS_PPROF_ENABLED` | Enable the pprof debug server (off by default; binds to loopback only) | `true`, `false` |

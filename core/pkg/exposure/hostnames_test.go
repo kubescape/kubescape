@@ -35,6 +35,13 @@ func TestListenerRouteHostnameIntersection(t *testing.T) {
 		{"disjoint wildcards", "*.example.com", []string{"*.example.net"}, nil},
 		{"partial intersection", "*.example.com", []string{"a.example.net", "b.example.com", "c.example.com"}, []string{"b.example.com", "c.example.com"}},
 		{"no route hosts with wildcard listener", "*.example.com", nil, []string{"*.example.com"}},
+		{"case-insensitive exact match", "APP.Example.com", []string{"app.example.com"}, []string{"app.example.com"}},
+		{"case-insensitive listener wildcard", "*.Example.COM", []string{"API.example.com"}, []string{"api.example.com"}},
+		{"case-insensitive route wildcard", "App.Example.com", []string{"*.EXAMPLE.COM"}, []string{"app.example.com"}},
+		{"wildcard rejects empty prefix", "*.example.com", []string{".example.com"}, nil},
+		{"route wildcard rejects empty prefix", ".example.com", []string{"*.example.com"}, nil},
+		{"degenerate wildcard pattern rejected", "*.", []string{"."}, nil},
+		{"degenerate wildcard does not match trailing dot", "*.", []string{"app.example.com."}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := listenerRouteHostnames(tt.listener, tt.route); !reflect.DeepEqual(got, tt.want) {
@@ -60,6 +67,8 @@ func TestServiceExposure_GatewayHostnameAdmission(t *testing.T) {
 				{"unrestricted route narrowed", "app.example.com", nil, []string{"app.example.com"}},
 				{"both unrestricted", "", nil, []string{""}},
 				{"wildcard apex excluded", "*.example.com", []string{"example.com"}, nil},
+				{"case-insensitive matching host", "APP.Example.com", []string{"app.example.com"}, []string{"app.example.com"}},
+				{"wildcard empty prefix is not exposure", "*.example.com", []string{".example.com"}, nil},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					route := gatewayRoute{
@@ -275,6 +284,56 @@ func TestGatewayHostnames_UnstructuredScanBoundary(t *testing.T) {
 	}
 }
 
+func TestGatewayHostnames_UnstructuredScanBoundary_DefensiveHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		listener string
+		route    string
+		want     []string
+	}{
+		{"mixed-case wildcard normalized to lowercase", "*.Example.COM", "API.example.com", []string{"api.example.com"}},
+		{"empty wildcard prefix rejected", "*.example.com", ".example.com", nil},
+		{"degenerate wildcard pattern rejected", "*.", "app.example.com.", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := unstructuredResource(map[string]any{
+				"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+				"metadata": map[string]any{"namespace": "ns", "name": "route"},
+				"spec": map[string]any{
+					"parentRefs": []any{map[string]any{"name": "gw"}},
+					"hostnames":  []any{tc.route},
+					"rules":      []any{map[string]any{"backendRefs": []any{map[string]any{"name": "app"}}}},
+				},
+			})
+			gw := unstructuredResource(map[string]any{
+				"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+				"metadata": map[string]any{"namespace": "ns", "name": "gw"},
+				"spec": map[string]any{
+					"listeners": []any{map[string]any{"name": "web", "hostname": tc.listener}},
+				},
+			})
+			routes, gateways, errs := FromUnstructuredGatewayAPI(map[string]workloadinterface.IMetadata{
+				route.GetID(): route, gw.GetID(): gw,
+			})
+			if len(errs) != 0 || len(gateways) != 1 || len(routes) != 1 {
+				t.Fatalf("decode failed: gateways=%v routes=%v errs=%v", gateways, routes, errs)
+			}
+			idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, nil, routes, gateways, nil)
+			paths, unclear := idx.ServiceExposure(ref("ns", "app"))
+			if unclear {
+				t.Fatal("same-namespace exposure should be determinable")
+			}
+			var hosts []string
+			for _, p := range paths {
+				hosts = append(hosts, p.Host)
+			}
+			if !reflect.DeepEqual(hosts, tc.want) {
+				t.Fatalf("hosts = %v, want %v", hosts, tc.want)
+			}
+		})
+	}
+}
+
 func TestGatewayHostnames_RejectedRouteDoesNotHideDirectServiceExposure(t *testing.T) {
 	route := gatewayRoute{
 		Kind: "HTTPRoute", Namespace: "ns", Name: "route",
@@ -328,5 +387,33 @@ func TestGatewayHostnames_UnrestrictedListenerSupersedesNarrowerPath(t *testing.
 		if len(paths) != 1 || paths[0].Host != "" {
 			t.Fatalf("unrestricted listener should cover the narrower host: %+v", paths)
 		}
+	}
+}
+
+func TestGatewayHostnames_ConfirmedHostSurvivesPossibleAnyHostParent(t *testing.T) {
+	route := gatewayRoute{
+		Kind: "HTTPRoute", Namespace: "ns", Name: "route",
+		ParentRefs: []parentRef{{Name: "known"}, {Name: "not-collected"}},
+		Rules:      []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app", Port: int32Ptr(80)}}}},
+	}
+	known := gateway{
+		Namespace: "ns", Name: "known",
+		Listeners: []listener{{Name: "web", Protocol: "HTTP", Hostname: "app.example.com"}},
+	}
+	service := svc("ns", "app", corev1.ServiceTypeClusterIP)
+	service.Spec.Ports = []corev1.ServicePort{{Port: 80}}
+	idx := NewIndex(
+		[]corev1.Service{service},
+		nil, []gatewayRoute{route}, []gateway{known}, nil,
+	)
+	paths, unclear := idx.ServiceExposure(ref("ns", "app"))
+	if unclear || len(paths) != 2 {
+		t.Fatalf("mixed parent paths = %+v unclear=%v, want confirmed and possible paths", paths, unclear)
+	}
+	if paths[0].Host != "app.example.com" || paths[0].Possible {
+		t.Fatalf("confirmed hostname was not preserved: %+v", paths)
+	}
+	if paths[1].Host != "" || !paths[1].Possible {
+		t.Fatalf("uncollected parent should remain possible any-host: %+v", paths)
 	}
 }

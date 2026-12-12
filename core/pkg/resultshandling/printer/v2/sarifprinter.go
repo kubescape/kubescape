@@ -45,7 +45,7 @@ const (
 	sarifOutputFile = "report"
 
 	toolName    = "kubescape"
-	toolInfoURI = "https://armosec.io"
+	toolInfoURI = "https://kubescape.io"
 )
 
 // sarifSeverityLevel is a SARIF-specific severity level for Rules and Results
@@ -131,7 +131,7 @@ func (sp *SARIFPrinter) addRule(scanRun *sarif.Run, control reportsummary.IContr
 // reviewPathLocations, when non-empty, adds one relatedLocation per resolved ReviewPath so each
 // field that actually caused the failure gets its own precise location in the manifest, distinct
 // from the single primary location (which points at the fix, not necessarily at every failed field).
-func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, filepath string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl, resourceID string, resource workloadinterface.IMetadata, reviewPathLocations map[string]locationresolver.Location, prioritized *prioritization.PrioritizedResource, preserved ...map[string]string) *sarif.Result {
+func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, relPath, uri string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl, resourceID string, resource workloadinterface.IMetadata, reviewPathLocations map[string]locationresolver.Location, prioritized *prioritization.PrioritizedResource, preserved ...map[string]string) *sarif.Result {
 	msg := ctl.GetDescription()
 	if resource != nil {
 		if paths := AssistedRemediationPathsWithCurrentValuesFiltered(ac, resource, sp.showSecrets, preserved...); len(paths) > 0 {
@@ -145,14 +145,14 @@ func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, filepath
 			sarif.NewLocationWithPhysicalLocation(
 				sarif.NewPhysicalLocation().
 					WithArtifactLocation(
-						sarif.NewSimpleArtifactLocation(filepath),
+						sarif.NewSimpleArtifactLocation(uri),
 					).WithRegion(
 					sarif.NewRegion().WithStartLine(location.Line).WithStartColumn(location.Column),
 				),
 			),
 		})
 	result.WithPartialFingerPrints(map[string]interface{}{
-		"kubescapeFindingFingerprint": sarifFindingFingerprint(ctl.GetID(), resourceID, filepath, location, ac),
+		"kubescapeFindingFingerprint": sarifFindingFingerprint(ctl.GetID(), resourceID, relPath, location, ac),
 	})
 
 	if prioritized != nil {
@@ -181,7 +181,7 @@ func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, filepath
 				WithPhysicalLocation(
 					sarif.NewPhysicalLocation().
 						WithArtifactLocation(
-							sarif.NewSimpleArtifactLocation(filepath),
+							sarif.NewSimpleArtifactLocation(uri),
 						).WithRegion(
 						sarif.NewRegion().WithStartLine(loc.Line).WithStartColumn(loc.Column),
 					),
@@ -248,12 +248,30 @@ func sarifEvidenceIdentity(ac *resourcesresults.ResourceAssociatedControl) []sar
 		fragment.sortAndCompact()
 		fragments = append(fragments, fragment)
 	}
-	sort.SliceStable(fragments, func(i, j int) bool {
-		left, _ := json.Marshal(fragments[i])
-		right, _ := json.Marshal(fragments[j])
-		return string(left) < string(right)
-	})
+	sortSARIFIdentityByJSON(fragments)
 	return fragments
+}
+
+// Sort by the original JSON keys to preserve existing fingerprint inputs.
+func sortSARIFIdentityByJSON[T any](values []T) {
+	if len(values) < 2 {
+		return
+	}
+	type keyedIdentity struct {
+		value T
+		key   []byte
+	}
+	keyed := make([]keyedIdentity, len(values))
+	for i, value := range values {
+		key, _ := json.Marshal(value)
+		keyed[i] = keyedIdentity{value: value, key: key}
+	}
+	slices.SortStableFunc(keyed, func(a, b keyedIdentity) int {
+		return bytes.Compare(a.key, b.key)
+	})
+	for i := range keyed {
+		values[i] = keyed[i].value
+	}
 }
 
 func (f *sarifEvidenceFragment) sortAndCompact() {
@@ -359,11 +377,7 @@ func sarifLocationIdentities(locations []*sarif.Location) []sarifLocationIdentit
 		}
 		identities = append(identities, identity)
 	}
-	sort.SliceStable(identities, func(i, j int) bool {
-		left, _ := json.Marshal(identities[i])
-		right, _ := json.Marshal(identities[j])
-		return string(left) < string(right)
-	})
+	sortSARIFIdentityByJSON(identities)
 	return identities
 }
 
@@ -782,7 +796,12 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 			prioritized = &pr
 		}
 	}
-	r := sp.createResult(ctl, resource.relPath, location, &ac, resource.resourceID, rsrc, reviewPathLocations, prioritized, opaSessionObj.PreservedValuesForResource(resource.resourceID))
+	// Cluster scan paths are built already escaped.
+	uri := resource.relPath
+	if !resource.isVirtual {
+		uri = sarifFileURI(resource.relPath)
+	}
+	r := sp.createResult(ctl, resource.relPath, uri, location, &ac, resource.resourceID, rsrc, reviewPathLocations, prioritized, opaSessionObj.PreservedValuesForResource(resource.resourceID))
 	addRBACSubjectRelatedLocations(r, opaSessionObj, cache, &ac, resource.resourceID)
 	r.WithRuleIndex(ruleIndexes[ctl.GetID()])
 	// kind stays "" when rsrc is nil (the resource lookup missed) --
@@ -793,7 +812,7 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 		kind = rsrc.GetKind()
 	}
 	if !resource.isVirtual && cache != nil {
-		collectFixes(ctx, cache, r, ac, opaSessionObj, resource.resourceID, resource.relPath, resource.absPath, kind, sp.showSecrets)
+		collectFixes(ctx, cache, r, ac, opaSessionObj, resource.resourceID, uri, resource.absPath, kind, sp.showSecrets)
 	}
 	return r, true
 }
@@ -1007,6 +1026,30 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 				WithLevel(string(sarifSeverityLevelWarning)).
 				WithTextMessage(degradedMsg))
 
+		// Name each manifest file the scan skipped, as the GitLab SAST report does.
+		manifests := append([]cautils.SkippedManifest(nil), opaSessionObj.ScanCoverage.SkippedManifests...)
+		sort.Slice(manifests, func(i, j int) bool {
+			if manifests[i].Path != manifests[j].Path {
+				return manifests[i].Path < manifests[j].Path
+			}
+			return manifests[i].Reason < manifests[j].Reason
+		})
+		for _, m := range manifests {
+			notification := sarif.NewNotification().
+				WithLevel(string(sarifSeverityLevelWarning)).
+				WithTextMessage(fmt.Sprintf("Manifest %s was skipped: %s",
+					skippedManifestDisplayPath(m.Path, basePath), skippedManifestReason(m.Reason, sp.showSecrets)))
+			// Only a path under the scan root is a usable artifact location. One
+			// outside it, or an input pattern kept as typed, stays in the message.
+			if basePath != "" {
+				if rel, err := cautils.RelativeToRoot(basePath, m.Path); err == nil && isRepositoryRelative(rel) {
+					notification.AddLocation(sarif.NewLocationWithPhysicalLocation(
+						sarif.NewPhysicalLocation().WithArtifactLocation(sarif.NewSimpleArtifactLocation(sarifFileURI(rel)))))
+				}
+			}
+			inv.ToolExecutionNotifications = append(inv.ToolExecutionNotifications, notification)
+		}
+
 		for _, sc := range skippedControls {
 			msg := fmt.Sprintf("Control %s was not evaluated: %s", sc.controlID, sc.reason)
 			if sc.reason == "" {
@@ -1054,12 +1097,32 @@ func sortedSARIFControls(controls []resourcesresults.ResourceAssociatedControl) 
 	return ordered
 }
 
-// resolveFixLocation resolves a failed control's location in the manifest, falling back to line 1. Shared by the SARIF and GitLab SAST printers
+// resolveFixLocation resolves a failed control's location in the manifest, falling back to the
+// kind key of the resource's document, then to line 1. Shared by the SARIF and GitLab SAST printers
 func resolveFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) locationresolver.Location {
 	if location, ok := lookupFixLocation(opaSessionObj, locationResolver, ac, resourceID); ok {
 		return location
 	}
+	if location, ok := lookupDocumentLocation(opaSessionObj, locationResolver, resourceID); ok {
+		return location
+	}
 	return locationresolver.Location{Line: 1, Column: 1}
+}
+
+// lookupDocumentLocation returns the location of the kind key in the resource's own
+// document. A control with no failed or fix path, such as one about a naked pod,
+// flags the whole object; in a file with several documents, line 1 would belong to
+// the first of them, not to this resource.
+func lookupDocumentLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, resourceID string) (locationresolver.Location, bool) {
+	if opaSessionObj == nil || locationResolver == nil {
+		return locationresolver.Location{}, false
+	}
+	docIndex, ok := getDocIndex(opaSessionObj, resourceID)
+	if !ok {
+		return locationresolver.Location{}, false
+	}
+	location, _ := locationResolver.ResolveLocation("kind", docIndex)
+	return location, location.Line > 0
 }
 
 func lookupFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) (locationresolver.Location, bool) {
@@ -1445,7 +1508,7 @@ func addRBACSubjectRelatedLocations(result *sarif.Result, opaSessionObj *cautils
 				WithMessage(sarif.NewTextMessage(path)).
 				WithPhysicalLocation(
 					sarif.NewPhysicalLocation().
-						WithArtifactLocation(sarif.NewSimpleArtifactLocation(filepath.ToSlash(source.RelativePath))).
+						WithArtifactLocation(sarif.NewSimpleArtifactLocation(sarifFileURI(source.RelativePath))).
 						WithRegion(sarif.NewRegion().WithStartLine(location.Line).WithStartColumn(location.Column)),
 				),
 		)
@@ -1487,6 +1550,13 @@ func effectiveBasePath(resourceSource reporthandling.Source, basePath string) st
 		return resourceSource.Path
 	}
 	return basePath
+}
+
+// sarifFileURI writes a repository-relative path as a SARIF artifact URI. The
+// path is percent-encoded ("#" would otherwise start a fragment, and a space is
+// not allowed in a URI); "/" separators are kept.
+func sarifFileURI(relPath string) string {
+	return (&url.URL{Path: filepath.ToSlash(relPath)}).String()
 }
 
 // generateRemediationMessage generates a remediation message for the given control summary

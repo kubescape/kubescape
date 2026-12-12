@@ -18,6 +18,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/imageprinter"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
+	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
@@ -203,6 +204,7 @@ func buildPolicyReports(opaSessionObj *cautils.OPASessionObj) []policyReport {
 	byNamespace := map[string][]policyReportResult{}
 	summaries := map[string]policyReportSummary{}
 	emittedClusterControls := make(map[string]struct{})
+	manifestScan := opaSessionObj.Metadata != nil && opaSessionObj.Metadata.ScanMetadata.ScanningTarget != reporthandlingv2.Cluster
 
 	resourceIDs := make([]string, 0, len(opaSessionObj.ResourcesResult))
 	for resourceID := range opaSessionObj.ResourcesResult {
@@ -223,7 +225,13 @@ func buildPolicyReports(opaSessionObj *cautils.OPASessionObj) []policyReport {
 			Namespace:  resourceData.GetNamespace(),
 			Name:       resourceData.GetName(),
 		}
-		namespace := resourceData.GetNamespace()
+		if manifestScan && ref.Namespace == "" {
+			// A manifest can omit its namespace without changing the kind's scope.
+			if namespaced, _ := isNamespaceScopedKind(ref.APIVersion, ref.Kind); namespaced {
+				ref.Namespace = metav1.NamespaceDefault
+			}
+		}
+		namespace := ref.Namespace
 
 		for _, assocCtrl := range result.AssociatedControls {
 			ac := assocCtrl

@@ -2,12 +2,14 @@ package ghworkflows
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kubescape/kubescape/v4/internal/testutils"
 )
@@ -122,4 +124,119 @@ func replaceEnvValueForInstallTest(env []string, key, value string) []string {
 	}
 
 	return append(env, prefix+value)
+}
+
+const (
+	// pathUpdateMaxSuiteBudget caps total runtime of TestInstallScriptWindowsPathUpdate
+	// even when go test runs without a deadline (-timeout 0) or with a long timeout.
+	pathUpdateMaxSuiteBudget = 4 * time.Minute
+	// pathUpdateCleanupHeadroom reserves time before the go test package deadline
+	// for cmd.WaitDelay, HKCU\Environment restoration, and WM_SETTINGCHANGE broadcast.
+	pathUpdateCleanupHeadroom = 30 * time.Second
+	// pathUpdateCmdWaitDelay bounds waiting on stdio pipes after killing a timed-out child.
+	pathUpdateCmdWaitDelay = 5 * time.Second
+)
+
+// pathUpdateSuiteDeadline computes a deadline for the Windows PATH installer
+// test suite that always stops early enough for HKCU\Environment cleanup to
+// complete before go test terminates the package at testDeadline.
+func pathUpdateSuiteDeadline(now, testDeadline time.Time, hasDeadline bool) (time.Time, error) {
+	capped := now.Add(pathUpdateMaxSuiteBudget)
+	if !hasDeadline {
+		return capped, nil
+	}
+	safeDeadline := testDeadline.Add(-pathUpdateCleanupHeadroom)
+	if !safeDeadline.After(now.Add(pathUpdateCmdWaitDelay)) {
+		minBudget := pathUpdateCleanupHeadroom + pathUpdateCmdWaitDelay
+		return time.Time{}, fmt.Errorf(
+			"insufficient time before test deadline (%s remaining; need > %s so HKCU\\Environment can be safely restored before timeout)",
+			testDeadline.Sub(now).Round(time.Second),
+			minBudget,
+		)
+	}
+	if safeDeadline.Before(capped) {
+		return safeDeadline, nil
+	}
+	return capped, nil
+}
+
+func TestPathUpdateSuiteDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name         string
+		hasDeadline  bool
+		testDeadline time.Time
+		want         time.Time
+		wantErr      bool
+	}{
+		{
+			name:        "no package deadline uses suite budget cap",
+			hasDeadline: false,
+			want:        now.Add(pathUpdateMaxSuiteBudget),
+		},
+		{
+			name:         "5m package deadline caps at suite budget leaving 1m headroom",
+			hasDeadline:  true,
+			testDeadline: now.Add(5 * time.Minute),
+			want:         now.Add(pathUpdateMaxSuiteBudget),
+		},
+		{
+			name:         "10m package deadline caps at suite budget",
+			hasDeadline:  true,
+			testDeadline: now.Add(10 * time.Minute),
+			want:         now.Add(pathUpdateMaxSuiteBudget),
+		},
+		{
+			name:         "2m package deadline reserves cleanup headroom",
+			hasDeadline:  true,
+			testDeadline: now.Add(2 * time.Minute),
+			want:         now.Add(2*time.Minute - pathUpdateCleanupHeadroom),
+		},
+		{
+			name:         "barely above minimum budget reserves cleanup headroom",
+			hasDeadline:  true,
+			testDeadline: now.Add(pathUpdateCleanupHeadroom + pathUpdateCmdWaitDelay + time.Second),
+			want:         now.Add(pathUpdateCmdWaitDelay + time.Second),
+		},
+		{
+			name:         "deadline equal to headroom plus wait delay fails fast before touching registry",
+			hasDeadline:  true,
+			testDeadline: now.Add(pathUpdateCleanupHeadroom + pathUpdateCmdWaitDelay),
+			wantErr:      true,
+		},
+		{
+			name:         "tight 20s deadline fails fast before touching registry",
+			hasDeadline:  true,
+			testDeadline: now.Add(20 * time.Second),
+			wantErr:      true,
+		},
+		{
+			name:         "already expired deadline fails fast before touching registry",
+			hasDeadline:  true,
+			testDeadline: now.Add(-time.Second),
+			wantErr:      true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := pathUpdateSuiteDeadline(now, tt.testDeadline, tt.hasDeadline)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got deadline %v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !got.Equal(tt.want) {
+				t.Fatalf("pathUpdateSuiteDeadline() = %v, want %v", got, tt.want)
+			}
+			if tt.hasDeadline && !got.Add(pathUpdateCleanupHeadroom).Before(tt.testDeadline.Add(time.Nanosecond)) {
+				t.Fatalf("deadline %v does not leave %s cleanup headroom before %v", got, pathUpdateCleanupHeadroom, tt.testDeadline)
+			}
+		})
+	}
 }

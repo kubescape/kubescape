@@ -4,11 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/jwalton/gchalk"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"gopkg.in/yaml.v3"
 )
 
@@ -230,7 +231,7 @@ func validateRequiredURLConfigField(field, value, okMessage string) ConfigValida
 			Message: fmt.Sprintf("%s URL scheme must be http or https", field),
 		}
 	}
-	if parsed.Host == "" {
+	if parsed.Hostname() == "" {
 		return ConfigValidationCheck{
 			Field:   field,
 			Status:  ConfigValidationStatusInvalid,
@@ -278,16 +279,17 @@ func configValidationFieldOrder(field string) int {
 }
 
 func formatConfigValidationText(result ConfigValidationResult) []byte {
-	colored := shouldColor()
+	colored := termcolor.Enabled(os.Stdout)
+	chalk := termcolor.Builder(colored)
 
 	validStr := fmt.Sprintf("valid: %t", result.Valid)
 	profileStr := fmt.Sprintf("profile: %s", result.Profile)
 
 	if colored {
 		if result.Valid {
-			validStr = gchalk.WithGreen().Bold("valid: true")
+			validStr = chalk.WithGreen().Bold("valid: true")
 		} else {
-			validStr = gchalk.WithRed().Bold("valid: false")
+			validStr = chalk.WithRed().Bold("valid: false")
 		}
 	}
 
@@ -297,12 +299,12 @@ func formatConfigValidationText(result ConfigValidationResult) []byte {
 		status := string(check.Status)
 
 		if colored {
-			field = gchalk.BrightCyan(check.Field)
+			field = chalk.BrightCyan(check.Field)
 			switch check.Status {
 			case ConfigValidationStatusOK:
-				status = gchalk.WithGreen().Bold("ok")
+				status = chalk.WithGreen().Bold("ok")
 			case ConfigValidationStatusMissing, ConfigValidationStatusInvalid:
-				status = gchalk.WithRed().Bold(string(check.Status))
+				status = chalk.WithRed().Bold(string(check.Status))
 			}
 		}
 

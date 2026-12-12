@@ -138,6 +138,14 @@ func setPathAndFilename(downloadInfo *metav1.DownloadInfo) {
 	}
 
 	dir, file := filepath.Split(downloadInfo.Path)
+	// Only an existing .json directory overrides the legacy filename
+	// interpretation for artifact bundles.
+	if downloadInfo.Target == TargetArtifacts && strings.EqualFold(filepath.Ext(file), ".json") {
+		if info, err := os.Stat(downloadInfo.Path); err == nil && info.IsDir() {
+			downloadInfo.Path = filepath.Clean(downloadInfo.Path)
+			return
+		}
+	}
 	if dir == "" && file != "." && file != ".." && strings.EqualFold(filepath.Ext(file), ".json") {
 		// Bare .json file name (e.g. "nsa.json" passed straight to the API):
 		// save it to the current directory instead of misreading it as a

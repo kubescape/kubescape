@@ -6,12 +6,12 @@ import (
 	"io"
 	"math"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/spf13/cobra"
 )
 
@@ -53,11 +53,12 @@ func getMaxReportSize(flagVal int64) (int64, error) {
 // openReport opens path for reading and rejects non-regular files (such as FIFOs,
 // device nodes, or directories). O_NONBLOCK ensures that opening a FIFO without a writer
 // fails or returns immediately rather than blocking the process indefinitely.
+// Path is passed directly to preserve symlink traversal semantics for parent ".." components.
 func openReport(path string) (*os.File, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("report file path cannot be empty")
 	}
-	file, err := os.OpenFile(filepath.Clean(path), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -97,6 +98,12 @@ func readReportFile(path string, maxReportSize int64) ([]byte, error) {
 	}
 	if int64(len(data)) > maxReportSize {
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", errReportTooLarge, path, maxReportSize)
+	}
+	// A report saved from Windows PowerShell 5.1 can carry a UTF-8 or UTF-16
+	// byte order mark, which encoding/json rejects at the first byte.
+	data, err = textencoding.DecodeBOM(data)
+	if err != nil {
+		return nil, err
 	}
 	return data, nil
 }

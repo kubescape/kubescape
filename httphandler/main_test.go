@@ -566,7 +566,7 @@ func TestInitializeStorage_success(t *testing.T) {
 	}
 	t.Setenv("KUBECONFIG", kubeconfigPath)
 
-	initializeStorage("test-cluster", config.Config{Namespace: "ks-ns"})
+	initializeStorage("test-cluster", config.Config{Namespace: "ks-ns"}, "")
 
 	s := storage.GetStorage()
 	if s == nil {
@@ -574,6 +574,39 @@ func TestInitializeStorage_success(t *testing.T) {
 	}
 	if s.StorageClient == nil {
 		t.Fatal("expected storage client to be set from the valid kubeconfig")
+	}
+}
+
+// TestInitializeStorage_usesKSContext guards KS_CONTEXT: the storage client
+// must be built for the context the scans run against, not for the
+// kubeconfig's current-context.
+func TestInitializeStorage_usesKSContext(t *testing.T) {
+	origStorage := storage.GetStorage()
+	t.Cleanup(func() { storage.SetStorage(origStorage) })
+
+	kubeconfig := strings.Replace(fakeKubeconfig, "current-context:", `- context:
+    cluster: other-cluster
+    user: test-user
+  name: other-context
+current-context:`, 1)
+	kubeconfig = strings.Replace(kubeconfig, "contexts:", `- cluster:
+    server: https://other.example:6443
+  name: other-cluster
+contexts:`, 1)
+	kubeconfigPath := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kubeconfigPath, []byte(kubeconfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", kubeconfigPath)
+
+	initializeStorage("test-cluster", config.Config{Namespace: "ks-ns"}, "other-context")
+
+	s := storage.GetStorage()
+	if s == nil || s.StorageClient == nil {
+		t.Fatal("expected storage client to be set")
+	}
+	if got := s.StorageClient.RESTClient().Get().URL().Host; got != "other.example:6443" {
+		t.Fatalf("expected the storage client to use KS_CONTEXT's cluster other.example:6443, got %q", got)
 	}
 }
 
@@ -597,7 +630,7 @@ func TestInitializeStorage_connectionError(t *testing.T) {
 	t.Setenv("KUBERNETES_SERVICE_PORT", "")
 	os.Unsetenv("KUBERNETES_SERVICE_PORT")
 
-	initializeStorage("test-cluster", config.Config{Namespace: "ks-ns"})
+	initializeStorage("test-cluster", config.Config{Namespace: "ks-ns"}, "")
 
 	if got := storage.GetStorage(); got != origStorage {
 		t.Fatalf("expected storage to be left untouched after a connection error, got %v, want %v", got, origStorage)

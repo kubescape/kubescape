@@ -48,34 +48,55 @@ type coordinator struct {
 	// lastFailure is the error last reported, so the same failure is shown once,
 	// not on every save, until a scan succeeds. Only the run goroutine uses it.
 	lastFailure string
-	// roots are the workspace folders, with none contained in another. With none
-	// at all, the open documents are what is scanned.
-	roots []string
+	// lastReportErr is the report-serialization error last reported when a
+	// scanner retained diagnostics without a finalized report.
+	lastReportErr string
+	// registeredRoots are all workspace folders currently registered by the
+	// client (including nested children); roots is derived from registeredRoots
+	// via dedupeRoots so overlapping folders are never scanned twice while a
+	// nested child survives removal of its parent.
+	registeredRoots []string
+	roots           []string
 
-	mu         sync.Mutex
-	generation uint64
-	cancelScan context.CancelFunc   // of the scan in progress, if any
-	saves      map[string]docTarget // version and lifecycle at each document's latest save, by pathKey
-	wake       chan struct{}        // capacity one: a save signals without blocking
+	mu          sync.Mutex
+	generation  uint64
+	cancelScan  context.CancelFunc   // of the scan in progress, if any
+	saves       map[string]docTarget // version and lifecycle at each document's latest save, by pathKey
+	activeSaves map[string]docTarget // saves consumed by the scan currently in flight
+	wake        chan struct{}        // capacity one: a save signals without blocking
 
 	// pubMu orders publishing with a document's close: nothing is published for a
-	// document after the empty list that closed it.
-	pubMu     sync.Mutex
-	published map[string]struct{} // documents that have a non-empty list published
+	// document after the empty list that closed it. It also guards cached
+	// per-document findings used by hover and codeAction.
+	pubMu          sync.Mutex
+	published      map[string]struct{}           // documents that have a non-empty list published
+	cachedFindings map[string]cachedFileFindings // latest findings by pathKey
+
+	scanOnChange       bool
+	beforeExpectedHook func() // test hook invoked before building expected targets
 
 	wg sync.WaitGroup
 }
 
+type cachedFileFindings struct {
+	target      docTarget
+	findings    []fileFinding
+	reportBytes []byte
+}
+
 func newCoordinator(docs *documentStore, roots []string, scan func(context.Context, []string) (scanFindings, error), publish func(context.Context, *protocol.PublishDiagnosticsParams) error) *coordinator {
+	registered := dedupeExactRoots(roots)
 	return &coordinator{
-		debounce:  defaultDebounce,
-		scan:      scan,
-		docs:      docs,
-		publish:   publish,
-		roots:     dedupeRoots(roots),
-		saves:     make(map[string]docTarget),
-		wake:      make(chan struct{}, 1),
-		published: make(map[string]struct{}),
+		debounce:        defaultDebounce,
+		scan:            scan,
+		docs:            docs,
+		publish:         publish,
+		registeredRoots: registered,
+		roots:           dedupeRoots(registered),
+		saves:           make(map[string]docTarget),
+		wake:            make(chan struct{}, 1),
+		published:       make(map[string]struct{}),
+		cachedFindings:  make(map[string]cachedFileFindings),
 	}
 }
 
@@ -93,6 +114,58 @@ func (c *coordinator) stop() { c.wg.Wait() }
 
 // saved records the document as it was at save time and schedules a scan.
 func (c *coordinator) saved(d document) {
+	c.scheduleDoc(d)
+}
+
+// changed schedules a scan for an unsaved buffer when scan-on-change is enabled.
+func (c *coordinator) changed(d document) {
+	if !c.scanOnChange {
+		return
+	}
+	c.scheduleDoc(d)
+}
+
+// diskMismatch invalidates cached findings and pending disk saves when a
+// didSave without text finds different content on disk than in the editor
+// buffer, requeues any unrelated in-flight saves that were cancelled, and
+// triggers an overlay scan when scanOnChange is enabled.
+func (c *coordinator) diskMismatch(d document) {
+	key := pathKey(d.path)
+	c.pubMu.Lock()
+	delete(c.cachedFindings, key)
+
+	c.mu.Lock()
+	c.generation++
+	delete(c.saves, key)
+	delete(c.activeSaves, key)
+	requeued := false
+	if c.cancelScan != nil {
+		c.cancelScan()
+		for k, target := range c.activeSaves {
+			if k == key {
+				continue
+			}
+			if _, exists := c.saves[k]; !exists {
+				c.saves[k] = target
+				requeued = true
+			}
+		}
+	}
+	c.mu.Unlock()
+	c.pubMu.Unlock()
+
+	if requeued {
+		select {
+		case c.wake <- struct{}{}:
+		default:
+		}
+	}
+	if c.scanOnChange {
+		c.scheduleDoc(d)
+	}
+}
+
+func (c *coordinator) scheduleDoc(d document) {
 	c.mu.Lock()
 	c.generation++
 	c.saves[pathKey(d.path)] = docTarget{version: d.version, openID: d.openID}
@@ -113,7 +186,121 @@ func (c *coordinator) closed(d document) {
 	c.pubMu.Lock()
 	defer c.pubMu.Unlock()
 	delete(c.published, pathKey(d.path))
+	delete(c.cachedFindings, pathKey(d.path))
 	c.send(context.Background(), &protocol.PublishDiagnosticsParams{URI: uri.URI(d.uri), Diagnostics: []protocol.Diagnostic{}})
+}
+
+func (c *coordinator) findingsFor(path string, openID uint64, version int32) ([]fileFinding, bool) {
+	c.pubMu.Lock()
+	defer c.pubMu.Unlock()
+	entry, ok := c.cachedFindings[pathKey(path)]
+	if !ok || entry.target.openID != openID || entry.target.version != version {
+		return nil, false
+	}
+	return slices.Clone(entry.findings), true
+}
+
+func (c *coordinator) codeActionContext(path string, openID uint64, version int32) ([]fileFinding, []byte, bool) {
+	c.pubMu.Lock()
+	defer c.pubMu.Unlock()
+	entry, ok := c.cachedFindings[pathKey(path)]
+	if !ok || entry.target.openID != openID || entry.target.version != version {
+		return nil, nil, false
+	}
+	return slices.Clone(entry.findings), entry.reportBytes, true
+}
+
+func (c *coordinator) currentRoots() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.roots)
+}
+
+func (c *coordinator) updateRoots(added, removed []string) {
+	if len(added) == 0 && len(removed) == 0 {
+		return
+	}
+	removedKeys := make(map[string]struct{}, len(removed))
+	for _, r := range removed {
+		removedKeys[canonicalKey(r)] = struct{}{}
+	}
+	c.mu.Lock()
+	var nextRegistered []string
+	seen := make(map[string]struct{}, len(c.registeredRoots)+len(added))
+	for _, existingRoot := range c.registeredRoots {
+		k := canonicalKey(existingRoot)
+		if _, drop := removedKeys[k]; drop {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		nextRegistered = append(nextRegistered, existingRoot)
+	}
+	for _, add := range added {
+		cleaned := filepath.Clean(add)
+		k := canonicalKey(cleaned)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		nextRegistered = append(nextRegistered, cleaned)
+	}
+	c.registeredRoots = nextRegistered
+	deduped := dedupeRoots(nextRegistered)
+	rootsChanged := !slices.Equal(c.roots, deduped)
+	if rootsChanged {
+		c.roots = deduped
+		c.generation++
+		if c.cancelScan != nil {
+			c.cancelScan()
+		}
+	}
+	c.mu.Unlock()
+	if !rootsChanged {
+		return
+	}
+	c.clearOutOfScope(context.Background())
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+// clearOutOfScope clears cached findings and publishes empty diagnostics for
+// open documents that are no longer covered by any registered workspace root.
+func (c *coordinator) clearOutOfScope(ctx context.Context) {
+	c.pubMu.Lock()
+	defer c.pubMu.Unlock()
+	roots := c.currentRoots()
+	if len(roots) == 0 {
+		return
+	}
+	for _, d := range c.docs.snapshot() {
+		if inRoots(roots, d.path) {
+			continue
+		}
+		key := pathKey(d.path)
+		_, had := c.published[key]
+		delete(c.published, key)
+		delete(c.cachedFindings, key)
+		if had {
+			c.send(ctx, &protocol.PublishDiagnosticsParams{
+				URI:         uri.URI(d.uri),
+				Diagnostics: []protocol.Diagnostic{},
+			})
+		}
+	}
+}
+
+func (c *coordinator) rootFor(path string) string {
+	for _, root := range c.currentRoots() {
+		if within(root, path) {
+			return root
+		}
+	}
+	return filepath.Dir(path)
 }
 
 func (c *coordinator) run(ctx context.Context) {
@@ -155,37 +342,68 @@ func (c *coordinator) scanOnce(ctx context.Context) {
 
 	c.mu.Lock()
 	generation := c.generation
+	roots := slices.Clone(c.roots)
 	c.cancelScan = cancel
 	saves := c.saves
+	c.activeSaves = make(map[string]docTarget, len(saves))
+	for k, v := range saves {
+		c.activeSaves[k] = v
+	}
 	c.saves = make(map[string]docTarget)
 	c.mu.Unlock()
+
+	if c.beforeExpectedHook != nil {
+		c.beforeExpectedHook()
+	}
 
 	// The versions the result will be for: a clean document's, as of the scan's
 	// scheduling. A document with unsaved changes is not what is on disk, so it
 	// is left as it is. Keyed by pathKey so multiple open documents pointing to
 	// the same file (such as symlinks) do not collide.
+	docs := c.docs.snapshot()
 	expected := make(map[string]docTarget)
 	var paths []string
-	for _, d := range c.docs.snapshot() {
+	for _, d := range docs {
+		paths = append(paths, d.path)
 		if saved, ok := saves[pathKey(d.path)]; ok && saved.openID == d.openID {
 			expected[pathKey(d.path)] = saved
-		} else if !d.dirty {
+		} else if len(roots) > 0 {
+			if !d.dirty || c.scanOnChange {
+				expected[pathKey(d.path)] = docTarget{version: d.version, openID: d.openID}
+			}
+		} else if c.scanOnChange {
+			if d.dirty || fileExists(d.path) {
+				expected[pathKey(d.path)] = docTarget{version: d.version, openID: d.openID}
+			}
+		} else if !d.dirty && fileExists(d.path) {
 			expected[pathKey(d.path)] = docTarget{version: d.version, openID: d.openID}
 		}
-		paths = append(paths, d.path)
 	}
-	scanPaths := c.roots
+	scanPaths := roots
 	if len(scanPaths) == 0 {
 		scanPaths = existing(paths)
 	}
-	if len(scanPaths) == 0 {
+	if len(scanPaths) == 0 && (!c.scanOnChange || len(docs) == 0) {
+		c.mu.Lock()
+		c.cancelScan = nil
+		c.activeSaves = nil
+		c.mu.Unlock()
 		return
 	}
 
-	findings, err := c.scan(scanCtx, scanPaths)
+	var (
+		findings scanFindings
+		err      error
+	)
+	if c.scanOnChange {
+		findings, err = scanWithDirtyOverlay(scanCtx, c.scan, roots, docs)
+	} else {
+		findings, err = c.scan(scanCtx, scanPaths)
+	}
 
 	c.mu.Lock()
 	c.cancelScan = nil
+	c.activeSaves = nil
 	current := c.generation == generation && scanCtx.Err() == nil
 	c.mu.Unlock()
 	if err != nil {
@@ -200,6 +418,11 @@ func (c *coordinator) scanOnce(ctx context.Context) {
 		return
 	}
 	c.apply(ctx, generation, findings, expected)
+	if len(findings.findings) > 0 && findings.reportErr != nil {
+		c.reportSerializationFailure(ctx, findings.reportErr)
+	} else if len(findings.reportBytes) > 0 {
+		c.lastReportErr = ""
+	}
 }
 
 // apply publishes the findings for the open documents in scope.
@@ -207,6 +430,10 @@ func (c *coordinator) apply(ctx context.Context, generation uint64, findings sca
 	byFile := make(map[string][]protocol.Diagnostic, len(findings.byFile))
 	for path, ds := range findings.byFile {
 		byFile[canonicalKey(path)] = ds
+	}
+	richByFile := make(map[string][]fileFinding, len(findings.findings))
+	for path, fs := range findings.findings {
+		richByFile[canonicalKey(path)] = fs
 	}
 	unreliable := make(map[string]struct{}, len(findings.unreliable))
 	for path := range findings.unreliable {
@@ -245,8 +472,14 @@ func (c *coordinator) apply(ctx context.Context, generation uint64, findings sca
 		}
 		if len(diagnostics) == 0 {
 			delete(c.published, pathKey(d.path))
+			delete(c.cachedFindings, pathKey(d.path))
 		} else {
 			c.published[pathKey(d.path)] = struct{}{}
+			c.cachedFindings[pathKey(d.path)] = cachedFileFindings{
+				target:      exp,
+				findings:    richByFile[canonical],
+				reportBytes: findings.reportBytes,
+			}
 		}
 		c.send(ctx, &protocol.PublishDiagnosticsParams{
 			URI:         uri.URI(d.uri),
@@ -265,10 +498,30 @@ func (c *coordinator) send(ctx context.Context, params *protocol.PublishDiagnost
 // inScope reports whether a scan covered the document: it is below a workspace
 // folder, or, with no folders, one of the documents scanned.
 func (c *coordinator) inScope(path string) bool {
-	if len(c.roots) == 0 {
+	roots := c.currentRoots()
+	if len(roots) == 0 {
 		return true
 	}
-	return slices.ContainsFunc(c.roots, func(root string) bool { return within(root, path) })
+	return inRoots(roots, path)
+}
+
+func inRoots(roots []string, path string) bool {
+	return slices.ContainsFunc(roots, func(root string) bool { return within(root, path) })
+}
+
+func dedupeExactRoots(roots []string) []string {
+	seen := make(map[string]struct{}, len(roots))
+	var out []string
+	for _, r := range roots {
+		cleaned := filepath.Clean(r)
+		k := canonicalKey(cleaned)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, cleaned)
+	}
+	return out
 }
 
 // insideAny reports whether path is inside one of paths. A scan can skip a
@@ -341,20 +594,30 @@ func canonicalKey(path string) string { return pathKey(canonical(path)) }
 // reportFailure tells the user that a scan failed, unless that failure was the
 // last one reported.
 func (c *coordinator) reportFailure(ctx context.Context, err error) {
+	c.notifyOnce(ctx, &c.lastFailure, err, "Kubescape could not scan the workspace, so the findings shown may be out of date: ", "could not show the scan failure")
+}
+
+// reportSerializationFailure tells the user that diagnostics were published
+// without quick fixes because the scanner could not supply a finalized report.
+func (c *coordinator) reportSerializationFailure(ctx context.Context, err error) {
+	c.notifyOnce(ctx, &c.lastReportErr, err, "Kubescape diagnostics are available, but quick fixes are unavailable because the scanner could not serialize the report: ", "could not show the quick-fix unavailability warning")
+}
+
+func (c *coordinator) notifyOnce(ctx context.Context, last *string, err error, prefix, logMsg string) {
 	msg := err.Error()
-	if c.notify == nil || msg == c.lastFailure {
+	if c.notify == nil || msg == *last {
 		return
 	}
 	params := &protocol.ShowMessageParams{
 		Type:    protocol.MessageTypeWarning,
-		Message: "Kubescape could not scan the workspace, so the findings shown may be out of date: " + msg,
+		Message: prefix + msg,
 	}
 	if nerr := c.notify(ctx, params); nerr != nil {
-		// Not recorded as shown, so the next failed scan tries again.
+		// Not recorded as shown, so the next scan tries again.
 		if ctx.Err() == nil {
-			logger.L().Ctx(ctx).Warning("could not show the scan failure", helpers.Error(nerr))
+			logger.L().Ctx(ctx).Warning(logMsg, helpers.Error(nerr))
 		}
 		return
 	}
-	c.lastFailure = msg
+	*last = msg
 }
