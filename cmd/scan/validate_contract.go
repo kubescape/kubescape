@@ -61,13 +61,6 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 			var inputInfo os.FileInfo
 			if commandFlagChanged(cmd, "contract") && strings.TrimSpace(contractName) == "" {
 				validationErr = errors.New("--contract needs a contract name")
-				if normalizedFormat == validateContractFormatSARIF && scanInfo.Output != "" {
-					if fi, statErr := os.Stat(args[0]); statErr == nil {
-						inputInfo = fi
-					} else if !errors.Is(statErr, os.ErrNotExist) {
-						return fmt.Errorf("inspect input contract %q: %w", args[0], statErr)
-					}
-				}
 			} else {
 				selected, inputInfo, validationErr = contractv1alpha1.LoadFileWithInfo(args[0], contractv1alpha1.LoadOptions{
 					ContractName:        contractName,
@@ -183,13 +176,15 @@ func validateAnchoredContractOutput(input string, inputInfo os.FileInfo, output 
 		return false, fmt.Errorf("validation output %q is a directory", output)
 	}
 
+	currentInputInfo, currentStatErr := os.Stat(input)
+
 	if destination.Mode()&os.ModeSymlink != 0 {
-		// Check whether the symlink resolves to the loaded input file identity so
-		// callers still receive the specific input-overwrite diagnostic; refuse
-		// all destination symlinks regardless.
-		if inputInfo != nil {
-			if target, linkErr := anchored.Readlink(); linkErr == nil {
-				if targetInfo, statErr := statAnchoredSymlinkTarget(anchored, target); statErr == nil && os.SameFile(inputInfo, targetInfo) {
+		// Check whether the symlink resolves to the loaded or current input file
+		// identity so callers still receive the specific input-overwrite diagnostic;
+		// refuse all destination symlinks regardless.
+		if target, linkErr := anchored.Readlink(); linkErr == nil {
+			if targetInfo, statErr := statAnchoredSymlinkTarget(anchored, target); statErr == nil {
+				if (inputInfo != nil && os.SameFile(inputInfo, targetInfo)) || (currentStatErr == nil && os.SameFile(currentInputInfo, targetInfo)) {
 					return false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
 				}
 			}
@@ -200,6 +195,9 @@ func validateAnchoredContractOutput(input string, inputInfo os.FileInfo, output 
 	if inputInfo != nil && os.SameFile(inputInfo, destination) {
 		return false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
 	}
+	if currentStatErr == nil && os.SameFile(currentInputInfo, destination) {
+		return false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+	}
 
 	if isAnchoredNullDevice(destination) {
 		return true, nil
@@ -207,6 +205,10 @@ func validateAnchoredContractOutput(input string, inputInfo os.FileInfo, output 
 
 	if !destination.Mode().IsRegular() {
 		return false, fmt.Errorf("refusing to write validation output to non-regular file %q", output)
+	}
+
+	if currentStatErr != nil && !errors.Is(currentStatErr, os.ErrNotExist) {
+		return false, fmt.Errorf("cannot verify whether validation output %q would overwrite input contract %q: %w", output, input, currentStatErr)
 	}
 
 	return false, nil

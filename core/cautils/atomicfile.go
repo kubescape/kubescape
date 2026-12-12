@@ -307,12 +307,12 @@ func openAnchoredParent(parentRaw string) (*os.Root, error) {
 
 		ancestor, aerr := os.OpenRoot(cur)
 		if aerr == nil {
-			defer func() {
-				_ = ancestor.Close()
-			}()
 			if len(missing) == 0 {
 				return ancestor, nil
 			}
+			defer func() {
+				_ = ancestor.Close()
+			}()
 			slices.Reverse(missing)
 			rel := filepath.Join(missing...)
 			if mkErr := ancestor.MkdirAll(rel, atomicOutputDirPerm); mkErr != nil {

@@ -46,3 +46,107 @@ func TestValidateContractCommand_RejectsNonNullSpecialFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateContractCommand_WriteOnlyExistingInputSARIFCannotBeOverwritten(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses write-only file permissions")
+	}
+
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	t.Run("same path write-only input refuses overwrite", func(t *testing.T) {
+		directory := t.TempDir()
+		contractPath := filepath.Join(directory, "kubescape.yaml")
+		original := []byte("preserve write-only contract\n")
+		require.NoError(t, os.WriteFile(contractPath, original, 0o200))
+		t.Cleanup(func() { _ = os.Chmod(contractPath, 0o600) })
+
+		for _, outputPath := range []string{contractPath, filepath.Join(directory, ".", "kubescape.yaml")} {
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "sarif", "--output", outputPath})
+			err := cmd.Execute()
+			require.ErrorContains(t, err, "would overwrite input contract")
+		}
+
+		require.NoError(t, os.Chmod(contractPath, 0o600))
+		actual, readErr := os.ReadFile(contractPath)
+		require.NoError(t, readErr)
+		require.Equal(t, original, actual)
+	})
+
+	t.Run("distinct existing regular output receives sarif while input is write-only", func(t *testing.T) {
+		directory := t.TempDir()
+		contractPath := filepath.Join(directory, "kubescape.yaml")
+		reportPath := filepath.Join(directory, "report.sarif")
+		original := []byte("preserve write-only contract\n")
+		require.NoError(t, os.WriteFile(contractPath, original, 0o200))
+		t.Cleanup(func() { _ = os.Chmod(contractPath, 0o600) })
+		require.NoError(t, os.WriteFile(reportPath, []byte("stale"), 0o600))
+
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "sarif", "--output", reportPath})
+		err := cmd.Execute()
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "would overwrite input contract")
+
+		report, readErr := os.ReadFile(reportPath)
+		require.NoError(t, readErr)
+		require.Contains(t, string(report), `"runs"`)
+
+		require.NoError(t, os.Chmod(contractPath, 0o600))
+		actual, readErr := os.ReadFile(contractPath)
+		require.NoError(t, readErr)
+		require.Equal(t, original, actual)
+	})
+
+	t.Run("missing input still writes sarif to existing regular file", func(t *testing.T) {
+		directory := t.TempDir()
+		missingInput := filepath.Join(directory, "missing.yaml")
+		reportPath := filepath.Join(directory, "report.sarif")
+		require.NoError(t, os.WriteFile(reportPath, []byte("stale"), 0o600))
+
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", missingInput, "--format", "sarif", "--output", reportPath})
+		err := cmd.Execute()
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "would overwrite input contract")
+
+		report, readErr := os.ReadFile(reportPath)
+		require.NoError(t, readErr)
+		require.Contains(t, string(report), `"runs"`)
+	})
+
+	t.Run("unsearchable input parent directory refuses replacing existing output", func(t *testing.T) {
+		directory := t.TempDir()
+		lockedDir := filepath.Join(directory, "locked")
+		require.NoError(t, os.Mkdir(lockedDir, 0o700))
+		t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+
+		lockedInput := filepath.Join(lockedDir, "kubescape.yaml")
+		require.NoError(t, os.WriteFile(lockedInput, []byte("locked"), 0o600))
+		require.NoError(t, os.Chmod(lockedDir, 0o000))
+
+		reportPath := filepath.Join(directory, "existing.sarif")
+		sentinel := []byte("keep existing output\n")
+		require.NoError(t, os.WriteFile(reportPath, sentinel, 0o600))
+
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", lockedInput, "--format", "sarif", "--output", reportPath})
+		err := cmd.Execute()
+		require.ErrorContains(t, err, "cannot verify whether validation output")
+
+		actual, readErr := os.ReadFile(reportPath)
+		require.NoError(t, readErr)
+		require.Equal(t, sentinel, actual)
+	})
+}
