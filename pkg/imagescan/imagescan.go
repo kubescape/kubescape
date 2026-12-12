@@ -1080,10 +1080,15 @@ func (c *ctxDistributionClient) IsUpdateAvailable(current *v6.Description) (*dis
 		if c.ctx.Err() != nil {
 			return nil, c.ctx.Err()
 		}
-		if c.cfg.RequireUpdateCheck {
-			return nil, fmt.Errorf("check for vulnerability database update failed: %w", err)
+		// These errors have the URL in them. It can contain credentials, and the
+		// caller logs the error.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
 		}
-		return nil, nil
+		// Returned even when the check is not required: without it the curator
+		// records a successful check. The caller decides whether it is fatal.
+		return nil, fmt.Errorf("check for vulnerability database update failed: %w", err)
 	}
 	if latestDoc == nil {
 		return nil, nil
