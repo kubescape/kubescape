@@ -116,6 +116,9 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 		if op.document >= len(targets) {
 			return "", fmt.Errorf("YAML edit %d: document index %d out of range", i+1, op.document)
 		}
+		if targets[op.document].unsupportedErr != "" {
+			return "", fmt.Errorf("%s", targets[op.document].unsupportedErr)
+		}
 		s := newYAMLSource(source, docs)
 		root := docs[targets[op.document].sourceIndex].Content[0]
 		edits, err := s.walk(root, op.path, op)
@@ -153,22 +156,47 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 			continue
 		}
 		doc := manifestDocument{sourceIndex: i}
-		// The scanner reads every manifest in a sequence document, so the
-		// workload indexes stop matching documents. Refuse it like a List.
+		// The scanner reads every manifest in a sequence document, so reserve
+		// one wrapped target slot per manifest to keep subsequent workload
+		// indexes aligned with their YAML documents.
 		var items []any
 		if n.Kind == yaml.SequenceNode && n.Decode(&items) == nil && sequenceHoldsManifest(items) {
-			return nil, fmt.Errorf("unsupported YAML edit: resources inside a YAML list")
+			identities := collectSequenceIdentities(items)
+			for _, id := range identities {
+				workloads = append(workloads, manifestDocument{
+					sourceIndex:    i,
+					identity:       id,
+					unsupportedErr: "unsupported YAML edit: resources inside a YAML list",
+				})
+			}
+			if len(identities) == 0 {
+				nonempty = append(nonempty, manifestDocument{
+					sourceIndex:    i,
+					unsupportedErr: "unsupported YAML edit: resources inside a YAML list",
+				})
+			}
+			continue
 		}
 		var obj map[string]any
 		// Valid non-workload YAML may use complex keys. Keep it in nonempty
 		// without blocking workload documents.
 		if n.Kind == yaml.MappingNode && n.Decode(&obj) == nil {
-			kind, _ := obj["kind"].(string)
-			metadata, _ := obj["metadata"].(map[string]any)
-			name, _ := metadata["name"].(string)
-			generateName, _ := metadata["generateName"].(string)
-			if kind == "List" || (strings.HasSuffix(kind, "List") && name == "" && generateName == "") {
-				return nil, fmt.Errorf("unsupported YAML edit: resources inside a List wrapper")
+			if isListWrapperMap(obj) {
+				identities := collectListIdentities(obj)
+				for _, id := range identities {
+					workloads = append(workloads, manifestDocument{
+						sourceIndex:    i,
+						identity:       id,
+						unsupportedErr: "unsupported YAML edit: resources inside a List wrapper",
+					})
+				}
+				if len(identities) == 0 {
+					nonempty = append(nonempty, manifestDocument{
+						sourceIndex:    i,
+						unsupportedErr: "unsupported YAML edit: resources inside a List wrapper",
+					})
+				}
+				continue
 			}
 			if objectsenvelopes.NewObject(obj) != nil {
 				doc.identity = manifestIdentityOf(obj)
@@ -207,6 +235,99 @@ func sequenceHoldsManifest(items []any) bool {
 		}
 	}
 	return false
+}
+
+func isListWrapperMap(obj map[string]any) bool {
+	kind, _ := obj["kind"].(string)
+	if kind == "List" {
+		return true
+	}
+	if !strings.HasSuffix(kind, "List") {
+		return false
+	}
+	metadata, _ := obj["metadata"].(map[string]any)
+	name, _ := metadata["name"].(string)
+	generateName, _ := metadata["generateName"].(string)
+	return name == "" && generateName == ""
+}
+
+func collectListIdentities(obj map[string]any) []manifestIdentity {
+	items, _ := obj["items"].([]any)
+	listKind, _ := obj["kind"].(string)
+	listAPIVersion, _ := obj["apiVersion"].(string)
+	if listKind == "" || listKind == "List" || !strings.HasSuffix(listKind, "List") {
+		return collectSequenceIdentities(items)
+	}
+
+	itemKind := strings.TrimSuffix(listKind, "List")
+	normalized := make([]any, 0, len(items))
+	for _, raw := range items {
+		var m map[string]any
+		switch v := raw.(type) {
+		case map[string]any:
+			m = make(map[string]any, len(v)+2)
+			for k, val := range v {
+				m[k] = val
+			}
+		case map[any]any:
+			m = stringifyKeys(v)
+		default:
+			normalized = append(normalized, raw)
+			continue
+		}
+		if k, _ := m["kind"].(string); k == "" {
+			m["kind"] = itemKind
+		}
+		if av, _ := m["apiVersion"].(string); av == "" && listAPIVersion != "" {
+			m["apiVersion"] = listAPIVersion
+		}
+		normalized = append(normalized, m)
+	}
+	return collectSequenceIdentities(normalized)
+}
+
+func collectSequenceIdentities(items []any) []manifestIdentity {
+	var identities []manifestIdentity
+	for _, item := range items {
+		switch v := item.(type) {
+		case map[string]any:
+			if _, hasAPIVersion := v["apiVersion"]; !hasAPIVersion {
+				continue
+			}
+			if isListWrapperMap(v) {
+				identities = append(identities, collectListIdentities(v)...)
+				continue
+			}
+			if objectsenvelopes.NewObject(v) != nil {
+				identities = append(identities, manifestIdentityOf(v))
+			}
+		case map[any]any:
+			m := stringifyKeys(v)
+			if _, hasAPIVersion := m["apiVersion"]; !hasAPIVersion {
+				continue
+			}
+			if isListWrapperMap(m) {
+				identities = append(identities, collectListIdentities(m)...)
+				continue
+			}
+			if objectsenvelopes.NewObject(m) != nil {
+				identities = append(identities, manifestIdentityOf(m))
+			}
+		case []any:
+			identities = append(identities, collectSequenceIdentities(v)...)
+		}
+	}
+	return identities
+}
+
+func stringifyKeys(m map[any]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if ks, ok := k.(string); ok {
+			out[ks] = v
+		}
+	}
+	return out
 }
 
 func newYAMLSource(text string, docs []yaml.Node) *yamlSource {
