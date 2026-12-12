@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/kubescape/backend/pkg/versioncheck"
@@ -98,18 +99,43 @@ func TestValidateContractCommandWritesOutputFile(t *testing.T) {
 
 	temporaryDirectory := t.TempDir()
 	contractPath := filepath.Join(temporaryDirectory, "kubescape.yaml")
-	outputPath := filepath.Join(temporaryDirectory, "selected.json")
 	require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
 
-	cmd := GetScanCommand(core.NewKubescape(context.Background()))
-	cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", outputPath})
-	require.NoError(t, cmd.Execute())
+	checkOutput := func(t *testing.T, argument, destination string) {
+		t.Helper()
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", argument})
+		require.NoError(t, cmd.Execute())
 
-	contents, err := os.ReadFile(outputPath)
-	require.NoError(t, err)
-	var selected contractv1alpha1.SelectedContract
-	require.NoError(t, json.Unmarshal(contents, &selected))
-	assert.Equal(t, "developer", selected.ContractName)
+		contents, err := os.ReadFile(destination)
+		require.NoError(t, err)
+		var selected contractv1alpha1.SelectedContract
+		require.NoError(t, json.Unmarshal(contents, &selected))
+		assert.Equal(t, "developer", selected.ContractName)
+	}
+
+	t.Run("absolute", func(t *testing.T) {
+		outputPath := filepath.Join(temporaryDirectory, "selected.json")
+		checkOutput(t, outputPath, outputPath)
+	})
+
+	t.Run("Windows drive-letter paths", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("requires Windows path semantics")
+		}
+		volume := filepath.VolumeName(temporaryDirectory)
+		if len(volume) != 2 || volume[1] != ':' {
+			t.Skipf("requires a temporary directory on a drive with a letter, got %q", temporaryDirectory)
+		}
+		t.Chdir(temporaryDirectory)
+		t.Run("current-drive-rooted", func(t *testing.T) {
+			outputPath := filepath.Join(temporaryDirectory, "rooted.json")
+			checkOutput(t, outputPath[len(volume):], outputPath)
+		})
+		t.Run("drive-relative", func(t *testing.T) {
+			checkOutput(t, volume+"relative.json", filepath.Join(temporaryDirectory, "relative.json"))
+		})
+	})
 }
 
 func TestValidateContractCommandRejectsOutputOverwritingInput(t *testing.T) {
