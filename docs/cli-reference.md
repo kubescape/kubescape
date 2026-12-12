@@ -962,6 +962,7 @@ Scan one or more container images for vulnerabilities. For a detailed overview, 
 
 ```bash
 kubescape scan image <image>:<tag> [<image>:<tag>...] [flags]
+kubescape scan image --registry <provider> (--org <organization> | --user <user>) [flags]
 ```
 
 ### Flags
@@ -975,7 +976,31 @@ kubescape scan image <image>:<tag> [<image>:<tag>...] [flags]
 | `--platform <platform>` | OCI platform to scan, for example `linux/amd64`, `linux/arm64/v8`, or `windows/amd64`. Applies to every image in the run |
 | `-u, --username <user>` | Registry username |
 | `--use-default-matchers` | Use the default vulnerability matchers; `false` uses CPE matchers instead (default `true`) |
+| `--registry <provider>` | Registry provider to enumerate images from: `ghcr` or `quay`|
+| `--org <organization>` | Organization or namespace to enumerate when `--registry` is set |
+| `--user <user>` | User account to enumerate when `--registry` is set (GHCR only) |
+| `--package-filter <pattern>` | Glob pattern for package or repository names. Requires `--registry` |
+| `--tag-filter <pattern>` | Glob pattern for image tags. Requires `--registry` |
 
+### Filtering registry images
+
+Use `--registry` with `--org` or `--user` to enumerate tagged images from a registry. GHCR supports organizations and user accounts; Quay supports organizations or namespaces.
+
+Use `--package-filter` to restrict package or repository names and `--tag-filter` to restrict image tags. Both filters are optional and can be used independently or together.
+
+```bash
+# Scan matching GHCR packages and release tags
+kubescape scan image --registry ghcr --org acme --package-filter "backend-*" --tag-filter "v2.*"
+
+# Scan matching Quay repositories and release tags
+kubescape scan image --registry quay --org acme --package-filter "backend-*" --tag-filter "v2.*"
+```
+
+Filters use case-sensitive Go `path.Match` glob syntax. The `*` wildcard does not match `/` in nested package names. Empty filters preserve the default enumeration behavior.
+
+Package filtering is applied before fetching package versions or repository tags, avoiding unnecessary API requests. Tag filtering is applied before constructing image references.
+
+Explicitly supplied positional images are not affected by registry filters. Invalid patterns are rejected before registry enumeration. If no registry images match the supplied filters, the command returns an error.
 ### Scanning several images at once
 
 Passing several images scans them in a single run: the vulnerability database is
