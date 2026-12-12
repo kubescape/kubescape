@@ -19,15 +19,18 @@ const (
 )
 
 const findWorkloadsByPackageNote = "One row per workload container and package version. " +
+	"The tool reads the vulnerability reports Kubescape stored, which list packages with a recorded vulnerability, not every installed package: " +
+	"a package with no recorded vulnerability has no row, and an empty answer does not prove that no workload runs the package. " +
 	"vulnerabilities counts every vulnerability Kubescape stored for the package, whatever its severity. " +
 	"loaded is yes when at least one of them is in the container's filtered (relevancy) report, " +
-	"no when none is and runtime profiling is complete, and unknown when relevancy is off or profiling is still running."
+	"no when none is and runtime profiling is complete, and unknown when relevancy is off, the container has only its image's report, or profiling is still running."
 
 func createFindWorkloadsByPackageTool(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool("find_workloads_by_package",
 		mcp.WithDescription("Answer \"which workloads run package X, and is it loaded?\" from the vulnerability reports Kubescape has already stored, "+
 			"for example after a new advisory for a widely used library. "+
 			"Returns one row per workload container and package version, with the number of stored vulnerabilities in that package and whether the package is loaded at runtime. "+
+			"It only sees packages with a recorded vulnerability in those reports, so an empty answer does not prove that no workload runs the package. "+
 			"Read-only; it never starts a scan. Use namespace and version to narrow the answer rather than raising limit."),
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
