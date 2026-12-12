@@ -148,16 +148,78 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		}
 	}
 
+	logger.L().StopSuccess("Done accessing local objects")
+	// save input resource in resource maps
+	addSingleResourceToResourceMaps(k8sResources, allResources, selected, offlineResolver)
+
+	seenSkipped := make(map[string]struct{})
+	if selected != nil {
+		id := selected.GetID()
+		matched := false
+		for i := range mappedResources {
+			if _, ok := k8sResources[i]; !ok {
+				continue
+			}
+			for j := range mappedResources[i] {
+				if mappedResources[i][j].GetID() == id {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched && hasEmbeddedPodSpec(selected.GetObject()) && isKindInScopeForSkip(selected.GetKind(), scanInfo) && isNamespaceInScopeForSkip(selected.GetNamespace(), scanInfo) {
+			path := sessionObj.ResourceSource[id].RelativePath
+			if path == "" {
+				path = id
+			} else if len(inputs) > 1 {
+				path = fmt.Sprintf("%s (%s)", path, id)
+			}
+			sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, cautils.SkippedManifest{
+				Path:   path,
+				Reason: fmt.Sprintf("workload %s/%s embeds a PodSpec that is not evaluated by the selected policies", selected.GetApiVersion(), selected.GetKind()),
+			})
+		}
+	} else {
+		for i := range mappedResources {
+			for j := range mappedResources[i] {
+				wl := mappedResources[i][j]
+				id := wl.GetID()
+				if _, evaluated := allResources[id]; evaluated {
+					continue
+				}
+				if _, dup := seenSkipped[id]; dup {
+					continue
+				}
+				if !hasEmbeddedPodSpec(wl.GetObject()) {
+					continue
+				}
+				if !isKindInScopeForSkip(wl.GetKind(), scanInfo) || !isNamespaceInScopeForSkip(wl.GetNamespace(), scanInfo) {
+					continue
+				}
+				seenSkipped[id] = struct{}{}
+				path := sessionObj.ResourceSource[id].RelativePath
+				if path == "" {
+					path = id
+				} else if len(inputs) > 1 {
+					path = fmt.Sprintf("%s (%s)", path, id)
+				}
+				sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, cautils.SkippedManifest{
+					Path:   path,
+					Reason: fmt.Sprintf("workload %s/%s embeds a PodSpec that is not evaluated by the selected policies", wl.GetApiVersion(), wl.GetKind()),
+				})
+			}
+		}
+	}
+
 	if len(sessionObj.SkippedManifests) > 0 {
 		logger.L().Ctx(ctx).Warning(fmt.Sprintf("%d manifests skipped during scan", len(sessionObj.SkippedManifests)))
 		for _, sk := range sessionObj.SkippedManifests {
 			logger.L().Ctx(ctx).Warning(fmt.Sprintf("  %s: %s", sk.Path, sk.Reason))
 		}
 	}
-
-	logger.L().StopSuccess("Done accessing local objects")
-	// save input resource in resource maps
-	addSingleResourceToResourceMaps(k8sResources, allResources, selected, offlineResolver)
 
 	context, err := applyKindFilter(k8sResources, allResources, scanInfo, sessionObj.SingleResourceScan)
 	if err != nil {
@@ -979,4 +1041,95 @@ func extractGitRepo(path string) (string, *cautils.LocalGitRepository) {
 
 func (fileHandler *FileResourceHandler) GetClusterAPIServerInfo(_ context.Context) *version.Info {
 	return nil
+}
+
+func hasEmbeddedPodSpec(obj map[string]interface{}) bool {
+	if obj == nil {
+		return false
+	}
+	spec, _ := obj["spec"].(map[string]interface{})
+	if spec == nil {
+		return false
+	}
+	for _, tmplKey := range []string{"template", "jobTemplate", "jobTargetRef"} {
+		tmpl, _ := spec[tmplKey].(map[string]interface{})
+		if tmpl == nil {
+			continue
+		}
+		switch tmplKey {
+		case "jobTemplate":
+			if jtSpec, ok := tmpl["spec"].(map[string]interface{}); ok {
+				tmpl, _ = jtSpec["template"].(map[string]interface{})
+			}
+		case "jobTargetRef":
+			tmpl, _ = tmpl["template"].(map[string]interface{})
+		}
+		if tmpl == nil {
+			continue
+		}
+		if podSpec, ok := tmpl["spec"].(map[string]interface{}); ok {
+			for _, field := range []string{"containers", "initContainers", "ephemeralContainers"} {
+				if list, ok := podSpec[field].([]interface{}); ok && len(list) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isKindInScopeForSkip(kind string, scanInfo *cautils.ScanInfo) bool {
+	if scanInfo == nil {
+		return true
+	}
+	if inc := strings.TrimSpace(scanInfo.IncludeKinds); inc != "" {
+		matched := false
+		for _, k := range strings.Split(inc, ",") {
+			if strings.EqualFold(strings.TrimSpace(k), kind) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if exc := strings.TrimSpace(scanInfo.ExcludeKinds); exc != "" {
+		for _, k := range strings.Split(exc, ",") {
+			if strings.EqualFold(strings.TrimSpace(k), kind) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isNamespaceInScopeForSkip(namespace string, scanInfo *cautils.ScanInfo) bool {
+	if scanInfo == nil {
+		return true
+	}
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return true
+	}
+	if inc := strings.TrimSpace(scanInfo.IncludeNamespaces); inc != "" {
+		matched := false
+		for _, n := range strings.Split(inc, ",") {
+			if strings.TrimSpace(n) == ns {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if exc := strings.TrimSpace(scanInfo.ExcludedNamespaces); exc != "" {
+		for _, n := range strings.Split(exc, ",") {
+			if strings.TrimSpace(n) == ns {
+				return false
+			}
+		}
+	}
+	return true
 }
