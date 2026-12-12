@@ -78,6 +78,7 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 		clusterRoles:                 make(map[string]*rbacv1.ClusterRole, len(clusterRoles)),
 		serviceAccountsByNS:          make(map[string][]string),
 	}
+	namespaces := make(map[string]struct{})
 	for i := range roles {
 		r := &roles[i]
 		idx.roles[roleKey(r.Namespace, r.Name)] = r
@@ -95,18 +96,21 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	}
 	for i := range roleBindings {
 		binding := &roleBindings[i]
-		// A binding with no subjects can never grant a permission or contribute
-		// an impersonation target. Keeping it would make target enumeration revisit
-		// semantically empty input for every matching impersonation rule.
-		if len(binding.Subjects) == 0 {
-			continue
+		if binding.Namespace != "" {
+			namespaces[binding.Namespace] = struct{}{}
 		}
-		idx.roleBindings = append(idx.roleBindings, binding)
 		target := RoleTarget{Kind: binding.RoleRef.Kind, Name: binding.RoleRef.Name}
 		if target.Kind == "Role" {
 			target.Namespace = binding.Namespace
 		}
 		idx.roleBindingsByRole[target] = append(idx.roleBindingsByRole[target], binding)
+		// Subjectless bindings grant nothing and must not become impersonation
+		// targets. They do remain rewrite targets above: an actor that may bind the
+		// referenced role and edit this binding can add itself as its first subject.
+		if len(binding.Subjects) == 0 {
+			continue
+		}
+		idx.roleBindings = append(idx.roleBindings, binding)
 		for _, subject := range binding.Subjects {
 			if key, ok := indexedBindingSubject(subject, binding.Namespace); ok {
 				idx.roleBindingsBySubject[key] = append(idx.roleBindingsBySubject[key], binding)
@@ -115,13 +119,13 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	}
 	for i := range clusterRoleBindings {
 		binding := &clusterRoleBindings[i]
+		if binding.RoleRef.Kind == "ClusterRole" {
+			idx.clusterRoleBindingsByRole[binding.RoleRef.Name] = append(idx.clusterRoleBindingsByRole[binding.RoleRef.Name], binding)
+		}
 		if len(binding.Subjects) == 0 {
 			continue
 		}
 		idx.clusterRoleBindings = append(idx.clusterRoleBindings, binding)
-		if binding.RoleRef.Kind == "ClusterRole" {
-			idx.clusterRoleBindingsByRole[binding.RoleRef.Name] = append(idx.clusterRoleBindingsByRole[binding.RoleRef.Name], binding)
-		}
 		for _, subject := range binding.Subjects {
 			if key, ok := indexedBindingSubject(subject, ""); ok {
 				idx.clusterRoleBindingsBySubject[key] = append(idx.clusterRoleBindingsBySubject[key], binding)
@@ -142,7 +146,6 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 			return roleKey(idx.rolesByName[name][i].Namespace, idx.rolesByName[name][i].Name) < roleKey(idx.rolesByName[name][j].Namespace, idx.rolesByName[name][j].Name)
 		})
 	}
-	namespaces := make(map[string]struct{})
 	for namespace := range idx.serviceAccountsByNS {
 		if namespace != "" {
 			namespaces[namespace] = struct{}{}
@@ -151,11 +154,6 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	for _, role := range idx.roles {
 		if role.Namespace != "" {
 			namespaces[role.Namespace] = struct{}{}
-		}
-	}
-	for _, binding := range idx.roleBindings {
-		if binding.Namespace != "" {
-			namespaces[binding.Namespace] = struct{}{}
 		}
 	}
 	idx.knownNamespaceNames = make([]string, 0, len(namespaces))
