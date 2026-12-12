@@ -1,6 +1,7 @@
 package exposure
 
 import (
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -587,10 +588,6 @@ func TestNilIndex_SafeReceiverMethods(t *testing.T) {
 		t.Errorf("ServiceExposure on nil index = (%v, %v), want (nil, true)", paths, unclear)
 	}
 
-	if ns := idx.routeNamespacesFor(target); ns != nil {
-		t.Errorf("routeNamespacesFor on nil index = %v, want nil", ns)
-	}
-
 	route := &gatewayRoute{Kind: "HTTPRoute", Namespace: "ns", Name: "route"}
 	s := &corev1.Service{}
 	confirmed, possible, unresolved := idx.routeReferencesService(route, target, s)
@@ -658,3 +655,27 @@ func TestMissingServicePortsProduceOnlyPossibleGatewayPath(t *testing.T) {
 }
 
 func int32Ptr(value int32) *int32 { return &value }
+
+func TestRoutesByBackendDeduplicatesAndOrdersCandidates(t *testing.T) {
+	target := "target"
+	cross := backendRef{Name: "svc", Namespace: &target}
+	local := backendRef{Name: "svc"}
+	makeRoute := func(ns, name string, refs ...backendRef) gatewayRoute {
+		return gatewayRoute{Namespace: ns, Name: name, Rules: []gatewayRouteRule{{BackendRefs: refs}}}
+	}
+	routes := []gatewayRoute{
+		makeRoute("z", "last", cross),
+		makeRoute(target, "local-first", local, local),
+		makeRoute("a", "remote-first", cross),
+		makeRoute(target, "local-second", local),
+		makeRoute("a", "remote-second", cross),
+		makeRoute("a", "unrelated", backendRef{Name: "other"}),
+		makeRoute(target, "empty"),
+	}
+	idx := NewIndex(nil, nil, routes, nil, nil)
+	got := idx.routesByBackend[ServiceRef{Namespace: target, Name: "svc"}]
+	want := []*gatewayRoute{&routes[1], &routes[3], &routes[2], &routes[4], &routes[0]}
+	if !slices.Equal(got, want) {
+		t.Fatalf("indexed candidates = %v, want %v", got, want)
+	}
+}
