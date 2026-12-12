@@ -789,3 +789,86 @@ func TestValidateContractCommand_AllowsNullDeviceOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateContractCommand_EditorReplacedInputCannotBeOverwritten(t *testing.T) {
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	for _, format := range []string{"json", "sarif"} {
+		t.Run(format, func(t *testing.T) {
+			for _, alias := range []string{"same path", "parent traversal"} {
+				t.Run(alias, func(t *testing.T) {
+					directory := t.TempDir()
+					contractPath := filepath.Join(directory, "kubescape.yaml")
+					require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+
+					outputPath := contractPath
+					if alias == "parent traversal" {
+						subDirectory := filepath.Join(directory, "sub")
+						require.NoError(t, os.Mkdir(subDirectory, 0o700))
+						outputPath = filepath.Join(subDirectory, "..", "kubescape.yaml")
+					}
+
+					editedContract := []byte(commandContract + "\n# edited after load\n")
+					originalHook := beforeValidateContractOutputHook
+					t.Cleanup(func() { beforeValidateContractOutputHook = originalHook })
+					beforeValidateContractOutputHook = func() {
+						replacementPath := filepath.Join(directory, ".kubescape.yaml.tmp")
+						require.NoError(t, os.WriteFile(replacementPath, editedContract, 0o600))
+						require.NoError(t, os.Rename(replacementPath, contractPath))
+					}
+
+					cmd := GetScanCommand(core.NewKubescape(context.Background()))
+					cmd.SetOut(io.Discard)
+					cmd.SetErr(io.Discard)
+					cmd.SetArgs([]string{"validate-contract", contractPath, "--format", format, "--output", outputPath})
+					err := cmd.Execute()
+					require.ErrorContains(t, err, "would overwrite input contract")
+
+					actual, readErr := os.ReadFile(contractPath)
+					require.NoError(t, readErr)
+					assert.Equal(t, editedContract, actual)
+				})
+			}
+		})
+	}
+}
+
+func TestValidateContractCommand_BlankContractSARIFRespectsInputIdentity(t *testing.T) {
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	directory := t.TempDir()
+	contractPath := filepath.Join(directory, "kubescape.yaml")
+	original := []byte(commandContract)
+	require.NoError(t, os.WriteFile(contractPath, original, 0o600))
+
+	t.Run("distinct new output file receives sarif", func(t *testing.T) {
+		reportPath := filepath.Join(directory, "report.sarif")
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--contract", "", "--format", "sarif", "--output", reportPath})
+		err := cmd.Execute()
+		require.ErrorContains(t, err, "--contract needs a contract name")
+
+		report, readErr := os.ReadFile(reportPath)
+		require.NoError(t, readErr)
+		assert.Contains(t, string(report), "--contract needs a contract name")
+	})
+
+	t.Run("input path cannot be overwritten", func(t *testing.T) {
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--contract", "", "--format", "sarif", "--output", contractPath})
+		err := cmd.Execute()
+		require.ErrorContains(t, err, "would overwrite input contract")
+
+		actual, readErr := os.ReadFile(contractPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, original, actual)
+	})
+}
