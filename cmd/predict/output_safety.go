@@ -1,8 +1,10 @@
 package predict
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,8 +21,8 @@ func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
 	if output == "" {
 		return nil
 	}
-	destination, err := os.Stat(output)
-	if os.IsNotExist(err) {
+	destination, err := statPSSOutputDestination(output)
+	if isNotExistError(err) {
 		return nil
 	}
 	if err != nil {
@@ -83,4 +85,118 @@ func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
 		}
 	}
 	return nil
+}
+
+// statPSSOutputDestination inspects the destination that writeOutput will
+// actually open after creating missing parent directories. When output does not
+// exist yet because an intermediate component is absent and followed by "..",
+// direct os.Stat fails with ENOENT even though MkdirAll + open will resolve the
+// traversal onto an existing file (such as an input manifest).
+func statPSSOutputDestination(output string) (os.FileInfo, error) {
+	info, err := os.Stat(output)
+	if !isNotExistError(err) {
+		return info, err
+	}
+	resolved, err := resolveEffectivePSSOutputPath(output)
+	if err != nil {
+		return nil, err
+	}
+	return os.Stat(resolved)
+}
+
+func resolveEffectivePSSOutputPath(output string) (string, error) {
+	real, rest, err := resolvePSSBaseAnchor(output)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(real); err == nil {
+		real = resolved
+	} else if !isNotExistError(err) {
+		return "", err
+	}
+
+	segments := strings.FieldsFunc(rest, isPathSeparatorRune)
+	virtual := make([]string, 0)
+	for i, seg := range segments {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(virtual) > 0 {
+				virtual = virtual[:len(virtual)-1]
+				continue
+			}
+			parent := filepath.Join(real, "..")
+			if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+				real = resolved
+			} else if isNotExistError(err) {
+				real = parent
+			} else {
+				return "", err
+			}
+			continue
+		}
+		if len(virtual) > 0 {
+			virtual = append(virtual, seg)
+			continue
+		}
+		candidate := filepath.Join(real, seg)
+		if _, err := os.Lstat(candidate); err != nil {
+			if isNotExistError(err) {
+				virtual = append(virtual, seg)
+				continue
+			}
+			return "", err
+		}
+		resolved, err := filepath.EvalSymlinks(candidate)
+		if err == nil {
+			real = resolved
+			continue
+		}
+		if isNotExistError(err) {
+			// Candidate is a dangling symlink; keep remaining segments uncollapsed so
+			// os.Stat evaluates the unresolved target as the OS will.
+			return filepath.Join(append([]string{candidate}, segments[i+1:]...)...), nil
+		}
+		return "", err
+	}
+	return filepath.Join(append([]string{real}, virtual...)...), nil
+}
+
+func resolvePSSBaseAnchor(output string) (string, string, error) {
+	vol := filepath.VolumeName(output)
+	rest := output[len(vol):]
+	if vol != "" {
+		if len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+			return vol + string(filepath.Separator), strings.TrimLeftFunc(rest, isPathSeparatorRune), nil
+		}
+		// Drive-relative Windows path (e.g. C:foo): resolve the native drive working
+		// directory without discarding the volume.
+		base, err := filepath.Abs(vol + ".")
+		if err != nil {
+			return "", "", err
+		}
+		return base, rest, nil
+	}
+	if len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+		// Resolve "/" on Unix or "\" against the current drive root on Windows.
+		base, err := filepath.Abs(string(filepath.Separator))
+		if err != nil {
+			return "", "", err
+		}
+		return base, strings.TrimLeftFunc(rest, isPathSeparatorRune), nil
+	}
+	base, err := os.Getwd()
+	if err != nil {
+		return "", "", err
+	}
+	return base, rest, nil
+}
+
+func isNotExistError(err error) bool {
+	return err != nil && (os.IsNotExist(err) || errors.Is(err, fs.ErrNotExist))
+}
+
+func isPathSeparatorRune(r rune) bool {
+	return r == '/' || r == os.PathSeparator
 }
