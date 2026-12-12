@@ -97,6 +97,9 @@ func (ksServer *KubescapeMcpserver) callStorageTool(ctx context.Context, name st
 		if errors.As(err, &toolErr) {
 			return toolErr.result, true, nil
 		}
+		if name == "list_vulnerabilities_in_manifest" && err == nil {
+			addStorageVulnerabilitySummary(res)
+		}
 		res = addStorageReadErrorDetails(res, name, trimmed)
 		return res, true, err
 	}
