@@ -212,7 +212,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 				}
 			}
 		}
-		candidates := idx.directEscalationCandidates(s, subjectRules[s], rewrites)
+		candidates := idx.directEscalationCandidates(s, subjectRules[s], rewrites, nil)
 		baseProv := slices.Clone(provenanceTo[s])
 		grew := false
 		for _, cand := range candidates {

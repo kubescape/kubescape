@@ -47,6 +47,14 @@ const (
 	// aggregate traversal and adapter input before CollectInputs materializes it.
 	maxAttackScenarioResourceObjectTotalNodes  = maxAttackScenarioResources * 4
 	maxAttackScenarioRBACBindingSubjectEntries = 16384
+
+	// Direct escalation can expand named targets into one edge each. Bound the
+	// already-decoded RBAC input before invoking rbacgraph so one exceptionally
+	// wide rule cannot amplify into an unbounded temporary edge slice.
+	maxAttackScenarioRBACEscalationNodes = 16384
+	maxAttackScenarioRBACDomainSubjects  = 16384
+	maxRBACNameLimitedEvidence           = 16
+	maxRBACResourceNamesPerEvidenceItem  = 16
 )
 
 type gvrRequirement struct{ group, resource string }
@@ -74,18 +82,19 @@ var (
 // Provider and Binder interfaces. Construction is pure: it only indexes the
 // immutable objects already present in the session.
 type KubescapeRuntime struct {
-	session               *cautils.OPASessionObj
-	resources             map[string]workloadinterface.IMetadata
-	inputs                attackpath.Inputs
-	rbac                  *rbacgraph.Index
-	rbacUnavailableReason string
-	network               *networkpolicy.Index
-	networkErrs           []error
-	tokenBindings         map[string]attackpath.ServiceAccountBinding
-	readiness             map[string]ProviderReadiness
-	vulnerabilities       VulnerabilitySource
-	scanInfo              *cautils.ScanInfo
-	podInventoryComplete  bool
+	session                    *cautils.OPASessionObj
+	resources                  map[string]workloadinterface.IMetadata
+	inventoryUnavailableReason string
+	inputs                     attackpath.Inputs
+	rbac                       *rbacgraph.Index
+	rbacUnavailableReason      string
+	network                    *networkpolicy.Index
+	networkErrs                []error
+	tokenBindings              map[string]attackpath.ServiceAccountBinding
+	readiness                  map[string]ProviderReadiness
+	vulnerabilities            VulnerabilitySource
+	scanInfo                   *cautils.ScanInfo
+	podInventoryComplete       bool
 }
 
 type RuntimeInputs struct {
@@ -131,10 +140,12 @@ func NewKubescapeRuntimeWithInputs(session *cautils.OPASessionObj, inputs Runtim
 	// indexes its contents. Per-provider budgets cannot protect this boundary:
 	// CollectInputs fans the same map out into several engine-specific indexes.
 	if len(session.AllResources) > maxAttackScenarioResources {
+		r.inventoryUnavailableReason = "resource_inventory_too_wide"
 		r.setAllUnavailable("resource_inventory_too_wide")
 		return r
 	}
 	if !resourceObjectsWithinBudget(session.AllResources) {
+		r.inventoryUnavailableReason = "resource_object_inventory_too_wide"
 		r.setAllUnavailable("resource_object_inventory_too_wide")
 		return r
 	}
@@ -249,8 +260,86 @@ func visitResourceObject(value reflect.Value, objectRemaining, aggregateRemainin
 				return false
 			}
 		}
+	case reflect.Struct:
+		// GetObject normally exposes JSON-shaped maps, but callers and tests can
+		// retain typed Kubernetes values below those maps (for example PodSpec or
+		// ObjectMeta). Count their JSON-visible fields just like map entries so a
+		// typed wrapper cannot hide a wide nested slice or map from the boundary
+		// budget. Unexported fields are skipped without calling Interface, which
+		// also keeps reflection safe for types such as time.Time and Quantity.
+		fieldCount := 0
+		for i := 0; i < value.NumField(); i++ {
+			field := value.Type().Field(i)
+			fieldValue := value.Field(i)
+			if !resourceObjectStructFieldIncluded(field, fieldValue) || resourceObjectStructFieldInline(field) {
+				continue
+			}
+			fieldCount++
+		}
+		if fieldCount > *objectRemaining || fieldCount > *aggregateRemaining {
+			return false
+		}
+		*objectRemaining -= fieldCount
+		*aggregateRemaining -= fieldCount
+		for i := 0; i < value.NumField(); i++ {
+			field := value.Type().Field(i)
+			fieldValue := value.Field(i)
+			if !resourceObjectStructFieldIncluded(field, fieldValue) {
+				continue
+			}
+			nextDepth := depth + 1
+			if resourceObjectStructFieldInline(field) {
+				nextDepth = depth
+			}
+			if !visitResourceObject(fieldValue, objectRemaining, aggregateRemaining, nextDepth) {
+				return false
+			}
+		}
 	}
 	return true
+}
+
+func resourceObjectStructFieldIncluded(field reflect.StructField, value reflect.Value) bool {
+	if field.PkgPath != "" { // unexported
+		return false
+	}
+	tag := field.Tag.Get("json")
+	if tag == "-" {
+		return false
+	}
+	for _, option := range strings.Split(tag, ",")[1:] {
+		if option == "omitempty" && resourceObjectJSONEmpty(value) {
+			return false
+		}
+	}
+	return true
+}
+
+func resourceObjectStructFieldInline(field reflect.StructField) bool {
+	parts := strings.Split(field.Tag.Get("json"), ",")
+	for _, option := range parts[1:] {
+		if option == "inline" {
+			return true
+		}
+	}
+	return field.Anonymous && parts[0] == ""
+}
+
+// resourceObjectJSONEmpty mirrors encoding/json's Go 1.22 omitempty rules.
+// In particular, zero-valued structs are not empty; their visible fields are
+// still traversed and charged.
+func resourceObjectJSONEmpty(value reflect.Value) bool {
+	switch value.Kind() {
+	case reflect.Array, reflect.Map, reflect.Slice, reflect.String:
+		return value.Len() == 0
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Interface, reflect.Pointer:
+		return value.IsZero()
+	}
+	return false
 }
 
 func mergeUnsupportedPolicies(values ...networkpolicy.UnsupportedPolicies) networkpolicy.UnsupportedPolicies {
@@ -263,7 +352,7 @@ func mergeUnsupportedPolicies(values ...networkpolicy.UnsupportedPolicies) netwo
 }
 
 func (r *KubescapeRuntime) setAllUnavailable(reason string) {
-	for _, name := range []string{"rbac.directlyAllows", "identity.token", "exposure.service", "network.reaches", "posture.controlFailed", "crd.schemaField", "vulnerability.workload", "vulnerability.workloadAtOrAbove"} {
+	for _, name := range []string{"rbac.directlyAllows", "rbac.directEscalationAllows", "workload.templateServiceAccountAllows", "identity.token", "exposure.service", "network.reaches", "posture.controlFailed", "crd.schemaField", "vulnerability.workload", "vulnerability.workloadAtOrAbove"} {
 		r.readiness[name] = ProviderReadiness{Provider: name, Status: ProviderUnavailable, Reason: reason}
 	}
 }
@@ -276,6 +365,17 @@ func (r *KubescapeRuntime) computeReadiness() {
 		r.readiness["rbac.directlyAllows"] = ProviderReadiness{Provider: "rbac.directlyAllows", Status: ProviderUnavailable, Reason: r.rbacUnavailableReason}
 	} else if r.rbac == nil {
 		r.readiness["rbac.directlyAllows"] = ProviderReadiness{Provider: "rbac.directlyAllows", Status: ProviderUnavailable, Reason: "rbac_analysis_unavailable"}
+	}
+	directEscalationReadiness := r.require("rbac.directEscalationAllows", rbacRequirements...)
+	if directReadiness := r.readiness["rbac.directlyAllows"]; directReadiness.Status != ProviderReady {
+		directEscalationReadiness.Status = directReadiness.Status
+		directEscalationReadiness.Reason = directReadiness.Reason
+	}
+	r.readiness["rbac.directEscalationAllows"] = directEscalationReadiness
+	r.readiness["workload.templateServiceAccountAllows"] = ProviderReadiness{
+		Provider: "workload.templateServiceAccountAllows",
+		Status:   r.readiness["rbac.directlyAllows"].Status,
+		Reason:   r.readiness["rbac.directlyAllows"].Reason,
 	}
 	r.readiness["identity.token"] = r.require("identity.token", podRequirement, serviceAccountRequirement)
 	r.readiness["crd.schemaField"] = r.require("crd.schemaField", crdRequirement)
@@ -432,8 +532,22 @@ func isGVRKey(value string) bool {
 
 // Domain implements Binder using only the scan session's collected objects.
 func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
+	if r.inventoryUnavailableReason != "" {
+		return Domain{Complete: false, Truncated: true, Reason: r.inventoryUnavailableReason}
+	}
 	switch source {
+	case "rbac.subjectIdentities":
+		if r.rbacSubjectReferenceCount() > maxAttackScenarioRBACDomainSubjects {
+			return Domain{Complete: false, Truncated: true, Reason: "rbac_subject_domain_budget_reached"}
+		}
+		if !r.providerReady("rbac.directlyAllows") {
+			return r.incomplete("rbac.directlyAllows")
+		}
+		return r.rbacSubjectIdentityDomain(limit)
 	case "rbac.subjects":
+		if r.rbacSubjectReferenceCount() > maxAttackScenarioRBACDomainSubjects {
+			return Domain{Complete: false, Truncated: true, Reason: "rbac_subject_domain_budget_reached"}
+		}
 		if !r.providerReady("rbac.directlyAllows") {
 			return r.incomplete("rbac.directlyAllows")
 		}
@@ -445,6 +559,18 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 		values, complete := r.serviceAccountIdentities()
 		if !complete {
 			return Domain{Complete: false, Reason: "service_account_identity_invalid"}
+		}
+		return completeDomain(values, limit)
+	case "rbac.namespaces":
+		if state := r.require("rbac.namespaces", namespaceRequirement); state.Status != ProviderReady {
+			return Domain{Complete: false, Reason: state.Reason}
+		}
+		values := make([]any, 0)
+		for _, resource := range r.resourcesByKind("Namespace") {
+			if resource.GetName() == "" || !isAPIGroup(resource, "") {
+				continue
+			}
+			values = append(values, map[string]any{"namespace": resource.GetName()})
 		}
 		return completeDomain(values, limit)
 	case "crd.namespacedKinds":
@@ -650,6 +776,113 @@ func (r *KubescapeRuntime) rbacSubjects() []any {
 		}
 	}
 	return values
+}
+
+func (r *KubescapeRuntime) rbacSubjectReferenceCount() int {
+	total := 0
+	for _, binding := range r.inputs.RoleBindings {
+		if len(binding.Subjects) > maxAttackScenarioRBACDomainSubjects-total {
+			return maxAttackScenarioRBACDomainSubjects + 1
+		}
+		total += len(binding.Subjects)
+	}
+	for _, binding := range r.inputs.ClusterRoleBindings {
+		if len(binding.Subjects) > maxAttackScenarioRBACDomainSubjects-total {
+			return maxAttackScenarioRBACDomainSubjects + 1
+		}
+		total += len(binding.Subjects)
+	}
+	return total
+}
+
+func (r *KubescapeRuntime) rbacSubjectIdentityDomain(limit int) Domain {
+	identities := map[rbacgraph.Subject]struct{}{}
+	add := func(subject rbacgraph.Subject) {
+		if subject.Name == "" {
+			return
+		}
+		switch subject.Kind {
+		case rbacgraph.KindServiceAccount:
+			if subject.Namespace == "" {
+				return
+			}
+		case rbacgraph.KindUser, rbacgraph.KindGroup:
+			subject.Namespace = ""
+		default:
+			return
+		}
+		identities[subject] = struct{}{}
+	}
+	for _, binding := range r.inputs.RoleBindings {
+		for _, subject := range binding.Subjects {
+			namespace := subject.Namespace
+			if subject.Kind == "ServiceAccount" && namespace == "" {
+				namespace = binding.Namespace
+			}
+			add(rbacgraph.Subject{Kind: rbacgraph.SubjectKind(subject.Kind), Namespace: namespace, Name: subject.Name})
+		}
+	}
+	for _, binding := range r.inputs.ClusterRoleBindings {
+		for _, subject := range binding.Subjects {
+			add(rbacgraph.Subject{Kind: rbacgraph.SubjectKind(subject.Kind), Namespace: subject.Namespace, Name: subject.Name})
+		}
+	}
+	ordered := make([]rbacgraph.Subject, 0, len(identities))
+	for subject := range identities {
+		ordered = append(ordered, subject)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].Kind != ordered[j].Kind {
+			return ordered[i].Kind < ordered[j].Kind
+		}
+		if ordered[i].Namespace != ordered[j].Namespace {
+			return ordered[i].Namespace < ordered[j].Namespace
+		}
+		return ordered[i].Name < ordered[j].Name
+	})
+	total := len(ordered)
+	if limit > 0 && len(ordered) > limit {
+		ordered = ordered[:limit]
+	}
+	values := make([]any, 0, len(ordered))
+	for _, subject := range ordered {
+		values = append(values, map[string]any{"subject": subjectValue(string(subject.Kind), subject.Namespace, subject.Name)})
+	}
+	return Domain{Values: values, Complete: true, Truncated: len(values) < total, Total: total, SelectionStrategy: "all"}
+}
+
+func (r *KubescapeRuntime) hasCollectedNamespace(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, resource := range r.resources {
+		if resource != nil && resource.GetKind() == "Namespace" && resource.GetName() == name && isAPIGroup(resource, "") {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *KubescapeRuntime) hasRBACNamespace(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, role := range r.inputs.Roles {
+		if role.Namespace == name {
+			return true
+		}
+	}
+	for _, binding := range r.inputs.RoleBindings {
+		if binding.Namespace == name {
+			return true
+		}
+	}
+	for _, serviceAccount := range r.inputs.ServiceAccounts {
+		if serviceAccount.Namespace == name {
+			return true
+		}
+	}
+	return false
 }
 
 func subjectValue(kind, namespace, name string) map[string]any {
@@ -865,6 +1098,10 @@ func (r *KubescapeRuntime) Evaluate(name string, args map[string]any) FactResult
 	switch name {
 	case "rbac.directlyAllows":
 		return r.evaluateRBAC(args)
+	case "rbac.directEscalationAllows":
+		return r.evaluateDirectEscalation(args)
+	case "workload.templateServiceAccountAllows":
+		return r.evaluateWorkloadTemplateServiceAccount(args)
 	case "crd.schemaField":
 		return r.evaluateCRDSchema(args)
 	case "exposure.service":
@@ -887,6 +1124,316 @@ func (r *KubescapeRuntime) Evaluate(name string, args map[string]any) FactResult
 	}
 }
 
+type rbacPermissionQuery struct {
+	verb         string
+	group        string
+	resource     string
+	namespace    string
+	scope        string
+	resourceName string
+}
+
+type targetRuleNameConstraint struct {
+	resourceNames          []any
+	resourceNamesTruncated bool
+}
+
+type targetRuleQueryResult struct {
+	allows          bool
+	nameConstraints []targetRuleNameConstraint
+}
+
+func cachedTargetRuleQueryResult(cache map[rbacgraph.Subject]targetRuleQueryResult, subject rbacgraph.Subject, rules []rbacgraph.ScopedRule, query rbacPermissionQuery) targetRuleQueryResult {
+	if result, ok := cache[subject]; ok {
+		return result
+	}
+	result := targetRuleQueryResult{}
+	for _, rule := range rules {
+		allowed, nameRequired := scopedRuleAllowsQuery(rule, query)
+		if allowed {
+			result.allows = true
+			result.nameConstraints = nil
+			break
+		}
+		if nameRequired {
+			names, namesTruncated := jsonStringValuesLimited(rule.Rule.ResourceNames, maxRBACResourceNamesPerEvidenceItem)
+			result.nameConstraints = append(result.nameConstraints, targetRuleNameConstraint{
+				resourceNames:          names,
+				resourceNamesTruncated: namesTruncated,
+			})
+		}
+	}
+	cache[subject] = result
+	return result
+}
+
+func parseRBACPermissionQuery(args map[string]any) (rbacPermissionQuery, bool) {
+	verb, ok := stringArg(args, "verb")
+	if !ok {
+		return rbacPermissionQuery{}, false
+	}
+	group, resource, ok := resourceTarget(args["resource"])
+	if !ok {
+		return rbacPermissionQuery{}, false
+	}
+	namespace, namespaceOK := optionalStringArg(args, "namespace")
+	scope, scopeOK := optionalStringArg(args, "scope")
+	resourceName, resourceNameOK := optionalStringArg(args, "resource_name")
+	if !namespaceOK || !scopeOK || !resourceNameOK || (scope != "" && scope != "cluster") || (scope == "cluster" && namespace != "") {
+		return rbacPermissionQuery{}, false
+	}
+	return rbacPermissionQuery{
+		verb: verb, group: group, resource: resource, namespace: namespace,
+		scope: scope, resourceName: resourceName,
+	}, true
+}
+
+func scopedRuleAllowsQuery(scoped rbacgraph.ScopedRule, query rbacPermissionQuery) (allowed, resourceNameRequired bool) {
+	if query.scope == "cluster" && scoped.Namespace != "" {
+		return false, false
+	}
+	if query.namespace != "" && scoped.Namespace != "" && scoped.Namespace != query.namespace {
+		return false, false
+	}
+	baseMatch, nameMatch := policyRuleAllows(
+		scoped.Rule.Verbs, scoped.Rule.APIGroups, scoped.Rule.Resources, scoped.Rule.ResourceNames,
+		query.verb, query.group, query.resource, query.resourceName,
+	)
+	if baseMatch && nameMatch {
+		return true, false
+	}
+	return false, baseMatch && query.resourceName == "" && len(scoped.Rule.ResourceNames) > 0
+}
+
+func escalationScopeCovers(edge rbacgraph.EscalationEdge, query rbacPermissionQuery) bool {
+	if query.scope == "cluster" {
+		return edge.Scope == ""
+	}
+	if query.namespace != "" {
+		return edge.Scope == "" || edge.Scope == query.namespace
+	}
+	return true
+}
+
+// evaluateDirectEscalation reports whether one already-indexed RBAC escalation
+// primitive can grant the requested permission. It reuses rbacgraph's
+// Kubernetes-aware one-hop analysis and performs no API request or mutation.
+// Unresolved targets stay UNKNOWN rather than being promoted to a grant.
+func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactResult {
+	subject, ok := parseSubject(args["subject"])
+	if !ok {
+		return invalidFact("invalid_subject")
+	}
+	primitiveValue, ok := stringArg(args, "primitive")
+	if !ok {
+		return invalidFact("invalid_escalation_primitive")
+	}
+	primitive := rbacgraph.EscalationPrimitive(primitiveValue)
+	switch primitive {
+	case rbacgraph.PrimitiveImpersonate, rbacgraph.PrimitiveEscalateVerb, rbacgraph.PrimitiveBindVerb,
+		rbacgraph.PrimitiveAssignServiceAccount, rbacgraph.PrimitiveMintServiceAccountToken:
+	default:
+		return invalidFact("invalid_escalation_primitive")
+	}
+	if primitive == rbacgraph.PrimitiveImpersonate || primitive == rbacgraph.PrimitiveAssignServiceAccount || primitive == rbacgraph.PrimitiveMintServiceAccountToken {
+		if readiness := r.require("rbac.directEscalationAllows", serviceAccountRequirement); readiness.Status != ProviderReady {
+			return unknownFact(readiness.Reason, map[string]any{"fact": "rbac.directEscalationAllows"})
+		}
+	}
+	query, ok := parseRBACPermissionQuery(args)
+	if !ok {
+		return invalidFact("invalid_escalation_permission_query")
+	}
+	var uncertain []any
+	uncertainEvidenceTruncated := false
+	resourceNameRequired := false
+	directRules, truncated := r.rbac.DirectRulesForScopeBounded(subject, query.namespace, query.scope == "cluster", maxAttackScenarioRBACEscalationNodes)
+	if truncated {
+		return unknownFact("rbac_direct_rule_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
+	}
+	if !scopedRulesWithinBudget(directRules, maxAttackScenarioRBACEscalationNodes) {
+		return unknownFact("rbac_direct_rule_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
+	}
+	directRules = uniqueScopedRules(directRules)
+	var additionalNamespaces []string
+	namespaceCollectionReason := ""
+	if query.namespace != "" {
+		if r.hasCollectedNamespace(query.namespace) {
+			additionalNamespaces = []string{query.namespace}
+		} else if !r.hasRBACNamespace(query.namespace) {
+			if complete, reason := r.collectionComplete(namespaceRequirement); !complete {
+				namespaceCollectionReason = reason
+			}
+		}
+	}
+	edges, truncated := r.rbac.DirectEscalationEdgesForPrimitiveInScopeBounded(
+		subject, directRules, primitive, additionalNamespaces, query.namespace, query.scope == "cluster", maxAttackScenarioRBACEscalationNodes,
+	)
+	if truncated {
+		return unknownFact("rbac_escalation_edge_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
+	}
+	targetSubjectSet := make(map[rbacgraph.Subject]struct{})
+	for _, edge := range edges {
+		if edge.ToSubject != nil && !edge.ScopeUnknown && !edge.PermissionsUnconfirmed &&
+			escalationScopeCovers(edge, query) && !rbacgraph.IsSuperuserSubject(*edge.ToSubject) {
+			targetSubjectSet[*edge.ToSubject] = struct{}{}
+		}
+	}
+	targetSubjects := make([]rbacgraph.Subject, 0, len(targetSubjectSet))
+	for target := range targetSubjectSet {
+		targetSubjects = append(targetSubjects, target)
+	}
+	targetRuleBatch := r.rbac.DirectRulesBatchForScopeBounded(targetSubjects, query.namespace, query.scope == "cluster", maxAttackScenarioRBACEscalationNodes)
+	targetRuleBudgetReached := false
+	targetRuleQueryCache := make(map[rbacgraph.Subject]targetRuleQueryResult)
+	targetRuleEvidenceRecorded := make(map[rbacgraph.Subject]bool)
+	for _, edge := range edges {
+		evidence := map[string]any{
+			"subject": subject.String(), "primitive": string(edge.Primitive), "detail": edge.Detail,
+		}
+		if edge.Scope != "" {
+			evidence["scope"] = edge.Scope
+		}
+		// A known scope that cannot cover the requested permission is not an
+		// uncertainty about this query. Skip it before recording incomplete
+		// target evidence so an unrelated namespace cannot turn FALSE into
+		// UNKNOWN.
+		if !edge.ScopeUnknown && !escalationScopeCovers(edge, query) {
+			continue
+		}
+		if edge.ScopeUnknown || edge.PermissionsUnconfirmed {
+			if len(uncertain) < 16 {
+				uncertain = append(uncertain, evidence)
+			} else {
+				uncertainEvidenceTruncated = true
+			}
+			continue
+		}
+		if edge.ToSubject != nil {
+			evidence["targetSubject"] = edge.ToSubject.String()
+			if rbacgraph.IsSuperuserSubject(*edge.ToSubject) {
+				return trueFact("rbac_direct_escalation_reaches_superuser", []any{evidence})
+			}
+			targetObservation := targetRuleBatch[*edge.ToSubject]
+			targetRules := targetObservation.Rules
+			targetResult := cachedTargetRuleQueryResult(targetRuleQueryCache, *edge.ToSubject, targetRules, query)
+			if targetResult.allows {
+				return trueFact("rbac_direct_escalation_grants_permission", []any{evidence})
+			}
+			if targetObservation.Truncated {
+				targetRuleBudgetReached = true
+				continue
+			}
+			if len(targetResult.nameConstraints) > 0 {
+				resourceNameRequired = true
+			}
+			if !targetRuleEvidenceRecorded[*edge.ToSubject] {
+				for _, constraint := range targetResult.nameConstraints {
+					if len(uncertain) >= 16 {
+						uncertainEvidenceTruncated = true
+						break
+					}
+					item := map[string]any{
+						"subject": subject.String(), "primitive": string(edge.Primitive),
+						"targetSubject": edge.ToSubject.String(), "resourceNames": constraint.resourceNames,
+					}
+					if constraint.resourceNamesTruncated {
+						item["resourceNamesTruncated"] = true
+					}
+					uncertain = append(uncertain, item)
+				}
+				targetRuleEvidenceRecorded[*edge.ToSubject] = true
+			}
+		}
+		for _, rule := range edge.GrantedRules {
+			allowed, nameRequired := scopedRuleAllowsQuery(rule, query)
+			if allowed {
+				return trueFact("rbac_direct_escalation_grants_permission", []any{evidence})
+			}
+			if nameRequired {
+				resourceNameRequired = true
+				if len(uncertain) < 16 {
+					names, namesTruncated := jsonStringValuesLimited(rule.Rule.ResourceNames, maxRBACResourceNamesPerEvidenceItem)
+					item := map[string]any{
+						"subject": subject.String(), "primitive": string(edge.Primitive),
+						"resourceNames": names,
+					}
+					if namesTruncated {
+						item["resourceNamesTruncated"] = true
+					}
+					uncertain = append(uncertain, item)
+				} else {
+					uncertainEvidenceTruncated = true
+				}
+			}
+		}
+		if edge.Unbounded {
+			// An unbounded identity set does not prove that any uncollected
+			// identity has the requested permission. Unbounded permission grants
+			// do prove the permission within their known scope.
+			if edge.Primitive == rbacgraph.PrimitiveImpersonate && edge.ImpersonatedKind == rbacgraph.KindGroup {
+				evidence["targetSubject"] = (rbacgraph.Subject{Kind: rbacgraph.KindGroup, Name: "system:masters"}).String()
+				return trueFact("rbac_direct_escalation_reaches_superuser", []any{evidence})
+			}
+			if edge.Primitive == rbacgraph.PrimitiveImpersonate && edge.ImpersonatedKind != "" {
+				if len(uncertain) < 16 {
+					uncertain = append(uncertain, evidence)
+				} else {
+					uncertainEvidenceTruncated = true
+				}
+				continue
+			}
+			return trueFact("rbac_direct_escalation_grants_unbounded_permission", []any{evidence})
+		}
+	}
+	if len(uncertain) > 0 {
+		details := map[string]any{"providerEvidenceTruncated": uncertainEvidenceTruncated}
+		if resourceNameRequired {
+			return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_resource_name_required", Evidence: uncertain, Details: details}
+		}
+		return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_escalation_target_incomplete", Evidence: uncertain, Details: details}
+	}
+	if targetRuleBudgetReached {
+		return unknownFact("rbac_escalation_target_rule_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
+	}
+	if namespaceCollectionReason != "" && primitiveUsesAdditionalNamespaces(primitive) {
+		return unknownFact(namespaceCollectionReason, map[string]any{"fact": "rbac.directEscalationAllows", "namespace": query.namespace})
+	}
+	return falseFact("rbac_direct_escalation_not_found")
+}
+
+func uniqueScopedRules(rules []rbacgraph.ScopedRule) []rbacgraph.ScopedRule {
+	seen := make(map[string]struct{}, len(rules))
+	unique := make([]rbacgraph.ScopedRule, 0, len(rules))
+	for _, rule := range rules {
+		key := digest(rule)
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, rule)
+	}
+	return unique
+}
+
+func scopedRulesWithinBudget(rules []rbacgraph.ScopedRule, budget int) bool {
+	if budget < 0 {
+		return false
+	}
+	for _, rule := range rules {
+		cost := 1 + len(rule.Rule.Verbs) + len(rule.Rule.APIGroups) + len(rule.Rule.Resources) + len(rule.Rule.ResourceNames)
+		if cost > budget {
+			return false
+		}
+		budget -= cost
+	}
+	return true
+}
+
+func primitiveUsesAdditionalNamespaces(primitive rbacgraph.EscalationPrimitive) bool {
+	return primitive == rbacgraph.PrimitiveBindVerb || primitive == rbacgraph.PrimitiveEscalateVerb
+}
+
 func (r *KubescapeRuntime) evaluateRBAC(args map[string]any) FactResult {
 	subject, ok := parseSubject(args["subject"])
 	if !ok {
@@ -906,8 +1453,21 @@ func (r *KubescapeRuntime) evaluateRBAC(args map[string]any) FactResult {
 	if !namespaceOK || !scopeOK || !resourceNameOK || (scope != "" && scope != "cluster") || (scope == "cluster" && namespace != "") {
 		return invalidFact("invalid_rbac_query")
 	}
+	if rbacgraph.IsSuperuserSubject(subject) {
+		return trueFact("rbac_superuser_allows", []any{map[string]any{
+			"subject": subject.String(), "verb": verb, "apiGroup": group, "resource": resource, "namespace": namespace,
+		}})
+	}
+	directRules, truncated := r.rbac.DirectRulesForScopeBounded(subject, namespace, scope == "cluster", maxAttackScenarioRBACEscalationNodes)
+	if truncated {
+		return unknownFact("rbac_direct_rule_budget_reached", map[string]any{"fact": "rbac.directlyAllows"})
+	}
+	if !scopedRulesWithinBudget(directRules, maxAttackScenarioRBACEscalationNodes) {
+		return unknownFact("rbac_direct_rule_budget_reached", map[string]any{"fact": "rbac.directlyAllows"})
+	}
 	var nameLimitedEvidence []any
-	for _, scoped := range r.rbac.DirectRules(subject) {
+	nameLimitedTruncated := false
+	for _, scoped := range directRules {
 		if scope == "cluster" && scoped.Namespace != "" {
 			continue
 		}
@@ -921,13 +1481,19 @@ func (r *KubescapeRuntime) evaluateRBAC(args map[string]any) FactResult {
 			}})
 		}
 		if baseMatch && resourceName == "" && len(scoped.Rule.ResourceNames) > 0 {
+			if len(nameLimitedEvidence) >= maxRBACNameLimitedEvidence {
+				nameLimitedTruncated = true
+				continue
+			}
+			names, namesTruncated := jsonStringValuesLimited(scoped.Rule.ResourceNames, maxRBACResourceNamesPerEvidenceItem)
+			nameLimitedTruncated = nameLimitedTruncated || namesTruncated
 			nameLimitedEvidence = append(nameLimitedEvidence, map[string]any{
-				"namespace": scoped.Namespace, "resourceNames": jsonStringValues(scoped.Rule.ResourceNames),
+				"namespace": scoped.Namespace, "resourceNames": names,
 			})
 		}
 	}
 	if len(nameLimitedEvidence) > 0 {
-		return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_resource_name_required", Evidence: nameLimitedEvidence, Details: map[string]any{}}
+		return FactResult{Value: Unknown, Status: StatusInputMissing, Reason: "rbac_resource_name_required", Evidence: nameLimitedEvidence, Details: map[string]any{"nameLimitedEvidenceTruncated": nameLimitedTruncated}}
 	}
 	return falseFact("rbac_rule_not_found")
 }
@@ -1515,6 +2081,13 @@ func jsonStringValues(values []string) []any {
 		result[i] = value
 	}
 	return result
+}
+
+func jsonStringValuesLimited(values []string, limit int) ([]any, bool) {
+	if limit < 0 || len(values) <= limit {
+		return jsonStringValues(values), false
+	}
+	return jsonStringValues(values[:limit]), true
 }
 
 func schemaMatchesArg(args map[string]any) ([]string, [][]string, bool) {

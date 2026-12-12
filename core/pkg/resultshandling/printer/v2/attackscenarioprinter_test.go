@@ -100,6 +100,18 @@ func TestWriteAttackScenarioPrettyFailsClosedOnIncompleteCoverage(t *testing.T) 
 	assert.NotContains(t, text, "partially-observed  FALSE")
 }
 
+func TestWriteAttackScenarioPrettyShowsCoverageForUnknownOnlyReport(t *testing.T) {
+	report := attackscenario.Report{
+		Complete: true,
+		Results:  []attackscenario.Result{{Scenario: "unresolved", Verdict: attackscenario.Unknown.String()}},
+		Summary:  attackscenario.Summary{Unknown: 1, Total: 1},
+	}
+
+	var output bytes.Buffer
+	require.NoError(t, WriteAttackScenarioPretty(&output, report, false))
+	assert.Contains(t, output.String(), "Coverage: incomplete (1 unknown result(s)")
+}
+
 func TestAttackScenarioPresentationGlobalGapAffectsEveryRow(t *testing.T) {
 	report := attackscenario.Report{
 		Results: []attackscenario.Result{
