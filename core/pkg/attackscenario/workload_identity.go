@@ -68,7 +68,13 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 	if complete, reason := r.scopeComplete(); !complete {
 		return unknownFact(reason, map[string]any{"fact": "workload.templateServiceAccountAllows"})
 	}
-	requirements := append([]gvrRequirement{requirement, serviceAccountRequirement}, rbacRequirements...)
+	requirements := append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)
+	if workload == nil {
+		// A kind-wide search needs a complete LIST for that kind. A pinned
+		// workload has already been resolved from the retained snapshot and can
+		// be evaluated without claiming coverage of the unobserved remainder.
+		requirements = append([]gvrRequirement{requirement}, requirements...)
+	}
 	if readiness := r.require("workload.templateServiceAccountAllows", requirements...); readiness.Status != ProviderReady {
 		return unknownFact(readiness.Reason, map[string]any{"fact": "workload.templateServiceAccountAllows"})
 	}
