@@ -122,6 +122,48 @@ func TestCorrelate_FiltersBelowMinSeverity(t *testing.T) {
 	}
 }
 
+func TestCorrelate_DeduplicatesIdenticalWorkloadFindings(t *testing.T) {
+	web := Workload{Namespace: "prod", Kind: "Deployment", Name: "web"}
+	api := Workload{Namespace: "prod", Kind: "Deployment", Name: "api"}
+	endpoints := map[Workload]networkpolicy.Endpoint{
+		web: {Namespace: web.Namespace, Name: web.Name},
+		api: {Namespace: api.Namespace, Name: api.Name},
+	}
+	critical := vuln("CVE-1", "Critical", true)
+	otherDescription := critical
+	otherDescription.Description = "A different description"
+	findings, _ := Correlate(openIndex(t), endpoints, map[Workload][]storagev1beta1.Vulnerability{
+		web: {critical, critical, otherDescription, vuln("CVE-1", "High", true), vuln("CVE-1", "Critical", false)},
+		api: {critical},
+	}, SeverityLow, nil)
+
+	type summary struct {
+		workload    Workload
+		severity    string
+		description string
+		fixable     bool
+	}
+	counts := map[summary]int{}
+	for _, finding := range findings {
+		counts[summary{finding.Workload, finding.Vulnerability.Severity, finding.Vulnerability.Description, finding.FixAvailable}]++
+	}
+	want := []summary{
+		{web, "Critical", "", true},
+		{web, "Critical", otherDescription.Description, true},
+		{web, "High", "", true},
+		{web, "Critical", "", false},
+		{api, "Critical", "", true},
+	}
+	if len(findings) != len(want) {
+		t.Errorf("got %d findings, want %d", len(findings), len(want))
+	}
+	for _, key := range want {
+		if n := counts[key]; n != 1 {
+			t.Errorf("got %d findings for %+v, want 1", n, key)
+		}
+	}
+}
+
 func TestCorrelate_NegligibleThresholdExcludesUnknownSeverity(t *testing.T) {
 	idx := openIndex(t)
 	w := Workload{Namespace: "prod", Kind: "Deployment", Name: "web"}

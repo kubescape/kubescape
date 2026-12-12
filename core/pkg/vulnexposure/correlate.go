@@ -156,6 +156,12 @@ func exposureRank(f Finding) int {
 // then widest outbound egress exposure, then a stable ID/name tiebreak, so a
 // caller displaying only the top N never has to sort them itself.
 func Correlate(idx *networkpolicy.Index, endpoints map[Workload]networkpolicy.Endpoint, vulnerabilitiesByWorkload map[Workload][]storagev1beta1.Vulnerability, minSeverity Severity, externalExposure map[Workload][]exposure.ExposurePath) (findings []Finding, skipped []Workload) {
+	// Exposure is shared by all findings for a workload. Keep entries that
+	// differ in any of the vulnerability fields shown to the caller.
+	type findingKey struct {
+		id, severity, description string
+		fixAvailable              bool
+	}
 	for workload, vulns := range vulnerabilitiesByWorkload {
 		ep, ok := endpoints[workload]
 		if !ok {
@@ -166,14 +172,25 @@ func Correlate(idx *networkpolicy.Index, endpoints map[Workload]networkpolicy.En
 		npExposure := idx.IngressExposure(ep)
 		npEgressExposure := idx.EgressExposure(ep)
 		extPaths := externalExposure[workload]
+		seen := make(map[findingKey]struct{})
 		for _, v := range vulns {
 			if ParseSeverity(v.Severity) < minSeverity {
 				continue
 			}
+			key := findingKey{
+				id:           v.ID,
+				severity:     v.Severity,
+				description:  v.Description,
+				fixAvailable: FixAvailable(v),
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
 			findings = append(findings, Finding{
 				Workload:         workload,
 				Vulnerability:    v.VulnerabilityMetadata,
-				FixAvailable:     FixAvailable(v),
+				FixAvailable:     key.fixAvailable,
 				Exposure:         npExposure,
 				EgressExposure:   npEgressExposure,
 				ExternalExposure: extPaths,
