@@ -160,16 +160,79 @@ func countDocumentsWithRoot(ctx context.Context, filePath string, root *os.Root)
 }
 
 func countDocumentsInString(ctx context.Context, filePath, content string) (int, error) {
-	decoder := yqlib.NewYamlDecoder(yqlib.ConfiguredYamlPreferences)
-	if isJSONSource(filePath) {
-		decoder = yqlib.NewJSONDecoder()
+	total, _, err := inspectDocumentsInString(ctx, filePath, content)
+	return total, err
+}
+
+func inspectDocumentsWithRoot(ctx context.Context, filePath string, root *os.Root) (int, map[int]bool, error) {
+	var content string
+	if root == nil {
+		b, err := readManifestFile(filePath)
+		if err != nil {
+			return 0, nil, fmt.Errorf("error reading file %s: %w", filePath, err)
+		}
+		content = string(b)
+	} else {
+		b, err := readManifestFileFromRoot(root, filePath)
+		if err != nil {
+			return 0, nil, fmt.Errorf("error reading file %s: %w", filePath, err)
+		}
+		content = string(b)
+	}
+	return inspectDocumentsInString(ctx, filePath, content)
+}
+
+func inspectDocumentsInString(ctx context.Context, filePath, content string) (int, map[int]bool, error) {
+	if !isJSONSource(filePath) {
+		docs, err := decodeDocumentRoots(content)
+		if err != nil {
+			return 0, nil, err
+		}
+		targets, err := yamlWorkloadDocuments(docs)
+		if err != nil {
+			return 0, nil, err
+		}
+		wrapped := make(map[int]bool)
+		for i, target := range targets {
+			if target.unsupportedErr != "" {
+				wrapped[i] = true
+			}
+		}
+		return len(targets), wrapped, nil
 	}
 
+	decoder := yqlib.NewJSONDecoder()
 	documents, err := readDocuments(ctx, strings.NewReader(content), decoder)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return documents.Len(), nil
+	wrapped := make(map[int]bool)
+	idx := 0
+	for elem := documents.Front(); elem != nil; elem = elem.Next() {
+		if node, ok := elem.Value.(*yqlib.CandidateNode); ok && isWrappedDocumentNode(node) {
+			wrapped[idx] = true
+		}
+		idx++
+	}
+	return documents.Len(), wrapped, nil
+}
+
+func isWrappedDocumentNode(node *yqlib.CandidateNode) bool {
+	if node == nil {
+		return false
+	}
+	if node.Kind == yqlib.SequenceNode {
+		return true
+	}
+	if node.Kind != yqlib.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == "kind" && node.Content[i+1].Value == "List" {
+			return true
+		}
+	}
+	return false
 }
 
 // restoreJSONNumberLiterals gives every number of the decoded documents back
