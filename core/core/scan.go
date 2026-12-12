@@ -1108,8 +1108,8 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 			return resultsHandling, err
 		}
 		printPreflightResult(result)
-		if denied := result.Denied(); len(denied) > 0 {
-			return resultsHandling, fmt.Errorf("dry-run: %d required resource type(s) cannot be listed with the current credentials", len(denied))
+		if err := preflightError(result); err != nil {
+			return resultsHandling, err
 		}
 		// Nothing was collected or evaluated, so callers skip HandleResults
 		// for a dry run. Scan keeps ownership of the printers and closes them.
@@ -1827,6 +1827,17 @@ func getAllWorkloadImages(wl *workloadinterface.Workload) ([]string, []error) {
 		}
 	}
 	return images, containerErrors
+}
+
+// preflightError fails a dry run on any denial, or when not one access check got an answer.
+func preflightError(result *resourcehandler.PreflightResult) error {
+	if denied := result.Denied(); len(denied) > 0 {
+		return fmt.Errorf("dry-run: %d required resource type(s) cannot be listed with the current credentials", len(denied))
+	}
+	if errored := result.Errored(); len(errored) > 0 && len(errored) == len(result.Checks) {
+		return fmt.Errorf("dry-run: none of the %d required resource type(s) could be checked", len(errored))
+	}
+	return nil
 }
 
 // printPreflightResult prints the --dry-run RBAC check to stdout.
