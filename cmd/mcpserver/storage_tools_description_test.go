@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -10,8 +11,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The CLI also serves list_controls, so its configuration summaries tool asks
-// the client to use it. Storage's endpoint serves the same tool without
+// The CLI also serves list_controls, so its tools that name controls (the
+// configuration summaries and failing_resources_by_control) ask the client to
+// use it. Storage's endpoint serves the same tool without
 // list_controls, so the shared description must stay as storage defines it.
 func TestStorageToolsAddListControlsHint(t *testing.T) {
 	shared := tools.Tools(storageReader{}, storageToolOptions...)
@@ -25,8 +27,12 @@ func TestStorageToolsAddListControlsHint(t *testing.T) {
 	assert.True(t, strings.HasSuffix(cliSummary.Tool.Description, listControlsHint),
 		"the hint is appended to the shared description: %q", cliSummary.Tool.Description)
 
+	cliFailing := findTool(t, cliTools, "failing_resources_by_control")
+	assert.True(t, strings.HasSuffix(cliFailing.Tool.Description, listControlsHint),
+		"the hint is appended to the shared description: %q", cliFailing.Tool.Description)
+
 	for _, tool := range cliTools {
-		if tool.Tool.Name == "list_configuration_security_scan_summaries" {
+		if slices.Contains(listControlsHintTools, tool.Tool.Name) {
 			continue
 		}
 		assert.NotContains(t, tool.Tool.Description, "list_controls",
