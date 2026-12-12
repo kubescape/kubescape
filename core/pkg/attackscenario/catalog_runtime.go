@@ -863,17 +863,6 @@ func stringValuesBounded(value any, remaining *int) ([]string, bool) {
 	}
 }
 
-func containsAny(values []string, candidates ...string) bool {
-	for _, value := range values {
-		for _, candidate := range candidates {
-			if value == candidate {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func admissionRuleTargetsWorkload(operations, groups, resources []string) bool {
 	operationMatches := false
 	for _, operation := range operations {
