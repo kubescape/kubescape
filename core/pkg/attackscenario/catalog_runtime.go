@@ -1163,7 +1163,13 @@ func (r *KubescapeRuntime) evaluateGeneratedIdentity(_ map[string]any) FactResul
 	if !complete {
 		return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
 	}
+	resolverRemaining := remaining
+	ownerResolver, ownerResolverComplete := r.customControllerOwnerResolver(&resolverRemaining)
+	if ownerResolverComplete {
+		remaining = resolverRemaining
+	}
 	inventoryIncomplete := false
+	ownerInventoryIncompleteReason := ""
 	nameLimited := false
 	for i, serviceAccount := range serviceAccounts {
 		quota := fairCatalogQuota(remaining, len(serviceAccounts)-i)
@@ -1174,7 +1180,11 @@ func (r *KubescapeRuntime) evaluateGeneratedIdentity(_ map[string]any) FactResul
 			inventoryIncomplete = true
 			continue
 		}
-		if !found || !hasCustomControllerOwner(owners) {
+		if !found {
+			remaining -= quota - serviceAccountRemaining
+			continue
+		}
+		if !hasCustomControllerOwnerReference(owners) {
 			remaining -= quota - serviceAccountRemaining
 			continue
 		}
@@ -1186,19 +1196,39 @@ func (r *KubescapeRuntime) evaluateGeneratedIdentity(_ map[string]any) FactResul
 			continue
 		}
 		serviceAccountRemaining -= used
+		readsSecrets := false
 		for _, rule := range rules {
 			base, name := policyRuleAllows(rule.Rule.Verbs, rule.Rule.APIGroups, rule.Rule.Resources, rule.Rule.ResourceNames, "get", "", "secrets", "")
 			if base && (name || len(rule.Rule.ResourceNames) > 0) {
-				return trueFact("controller_owned_identity_reads_secrets", []any{catalogEvidence(serviceAccount)})
+				readsSecrets = true
+				break
 			}
 			if base {
 				nameLimited = true
+			}
+		}
+		if readsSecrets {
+			if !ownerResolverComplete {
+				if ownerInventoryIncompleteReason == "" {
+					ownerInventoryIncompleteReason = "controller_owner_inventory_too_wide"
+				}
+			} else {
+				owned, conclusive, reason := ownerResolver.resolvesCustomControllerOwner(r, owners, serviceAccount.GetNamespace())
+				if owned {
+					return trueFact("controller_owned_identity_reads_secrets", []any{catalogEvidence(serviceAccount)})
+				}
+				if !conclusive && ownerInventoryIncompleteReason == "" {
+					ownerInventoryIncompleteReason = reason
+				}
 			}
 		}
 		remaining -= quota - serviceAccountRemaining
 	}
 	if inventoryIncomplete {
 		return unknownFact("controller_identity_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
+	}
+	if ownerInventoryIncompleteReason != "" {
+		return unknownFact(ownerInventoryIncompleteReason, map[string]any{"fact": "controller.generatedIdentity"})
 	}
 	if nameLimited {
 		return unknownFact("rbac_resource_name_required", map[string]any{"fact": "controller.generatedIdentity"})
@@ -2566,7 +2596,21 @@ func referenceGranted(grants []workloadinterface.IMetadata, source workloadinter
 	return false, true
 }
 
-func hasCustomControllerOwner(owners []any) bool {
+type customOwnerDefinition struct {
+	requirement gvrRequirement
+	namespaced  bool
+}
+
+type customOwnerObjectKey struct {
+	group, kind, namespace, name, uid string
+}
+
+type customControllerOwnerResolver struct {
+	definitions map[string]customOwnerDefinition
+	objects     map[customOwnerObjectKey]struct{}
+}
+
+func hasCustomControllerOwnerReference(owners []any) bool {
 	for _, raw := range owners {
 		owner, ok := raw.(map[string]any)
 		if !ok {
@@ -2580,6 +2624,134 @@ func hasCustomControllerOwner(owners []any) bool {
 		}
 	}
 	return false
+}
+
+func (r *KubescapeRuntime) customControllerOwnerResolver(remaining *int) (*customControllerOwnerResolver, bool) {
+	crds, complete := r.catalogResourcesBounded("CustomResourceDefinition", "apiextensions.k8s.io", remaining)
+	if !complete {
+		return nil, false
+	}
+	resolver := &customControllerOwnerResolver{
+		definitions: make(map[string]customOwnerDefinition, len(crds)),
+		objects:     map[customOwnerObjectKey]struct{}{},
+	}
+	for _, crd := range crds {
+		group, groupFound, groupErr := unstructured.NestedString(crd.GetObject(), "spec", "group")
+		kind, kindFound, kindErr := unstructured.NestedString(crd.GetObject(), "spec", "names", "kind")
+		plural, pluralFound, pluralErr := unstructured.NestedString(crd.GetObject(), "spec", "names", "plural")
+		scope, scopeFound, scopeErr := unstructured.NestedString(crd.GetObject(), "spec", "scope")
+		if groupErr != nil || kindErr != nil || pluralErr != nil || scopeErr != nil ||
+			!groupFound || !kindFound || !pluralFound || !scopeFound || group == "" || kind == "" || plural == "" {
+			continue
+		}
+		var namespaced bool
+		switch scope {
+		case "Namespaced":
+			namespaced = true
+		case "Cluster":
+			namespaced = false
+		default:
+			continue
+		}
+		resolver.definitions[group+"\x00"+kind] = customOwnerDefinition{
+			requirement: gvrRequirement{group: group, resource: plural}, namespaced: namespaced,
+		}
+	}
+	resources, complete := r.filteredResourcesBounded(remaining, func(resource workloadinterface.IMetadata) bool {
+		apiVersion, ok := resource.GetObject()["apiVersion"].(string)
+		groupVersion, err := schema.ParseGroupVersion(apiVersion)
+		return ok && err == nil && customAPIGroup(groupVersion.Group)
+	})
+	if !complete {
+		return nil, false
+	}
+	resolver.objects = make(map[customOwnerObjectKey]struct{}, len(resources))
+	for _, resource := range resources {
+		apiVersion, _ := resource.GetObject()["apiVersion"].(string)
+		groupVersion, err := schema.ParseGroupVersion(apiVersion)
+		if err != nil {
+			continue
+		}
+		definition, found := resolver.definitions[groupVersion.Group+"\x00"+resource.GetKind()]
+		if !found {
+			continue
+		}
+		namespace := resource.GetNamespace()
+		if definition.namespaced != (namespace != "") {
+			continue
+		}
+		uid, found, err := unstructured.NestedString(resource.GetObject(), "metadata", "uid")
+		if err != nil || !found || uid == "" || resource.GetName() == "" {
+			continue
+		}
+		resolver.objects[customOwnerObjectKey{
+			group: groupVersion.Group, kind: resource.GetKind(), namespace: namespace,
+			name: resource.GetName(), uid: uid,
+		}] = struct{}{}
+	}
+	return resolver, true
+}
+
+func (r *customControllerOwnerResolver) resolvesCustomControllerOwner(runtime *KubescapeRuntime, owners []any, childNamespace string) (bool, bool, string) {
+	incompleteReason := ""
+	for _, raw := range owners {
+		owner, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		controller, found, err := unstructured.NestedBool(owner, "controller")
+		if err != nil || !found || !controller {
+			continue
+		}
+		apiVersion, apiVersionOK := owner["apiVersion"].(string)
+		kind, kindOK := owner["kind"].(string)
+		name, nameOK := owner["name"].(string)
+		uid, uidOK := owner["uid"].(string)
+		groupVersion, parseErr := schema.ParseGroupVersion(apiVersion)
+		if !apiVersionOK || parseErr != nil || !customAPIGroup(groupVersion.Group) {
+			continue
+		}
+		if !kindOK || !nameOK || !uidOK || kind == "" || name == "" || uid == "" {
+			if incompleteReason == "" {
+				incompleteReason = "controller_owner_reference_invalid"
+			}
+			continue
+		}
+		definition, exists := r.definitions[groupVersion.Group+"\x00"+kind]
+		if !exists {
+			// Only a complete CRD inventory proves that an absent definition is
+			// stale. A partial CRD snapshot cannot establish the owner's scope/GVR.
+			if complete, reason := runtime.collectionComplete(crdRequirement); !complete {
+				if incompleteReason == "" {
+					incompleteReason = reason
+				}
+			}
+			continue
+		}
+		if !definition.namespaced && childNamespace != "" {
+			// Kubernetes owner references cannot cross the namespaced/cluster
+			// boundary. A cluster-scoped custom resource cannot own a ServiceAccount.
+			continue
+		}
+		namespace := ""
+		if definition.namespaced {
+			namespace = childNamespace
+		}
+		if _, exists := r.objects[customOwnerObjectKey{
+			group: groupVersion.Group, kind: kind, namespace: namespace, name: name, uid: uid,
+		}]; exists {
+			return true, true, ""
+		}
+		if complete, reason := runtime.collectionComplete(definition.requirement); !complete {
+			if incompleteReason == "" {
+				incompleteReason = reason
+			}
+		}
+	}
+	if incompleteReason != "" {
+		return false, false, incompleteReason
+	}
+	return false, true, ""
 }
 
 func catalogCustomOrGateway(resource workloadinterface.IMetadata) bool {

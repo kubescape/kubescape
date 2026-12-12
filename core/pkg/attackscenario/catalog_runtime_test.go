@@ -172,7 +172,7 @@ func TestCatalogInfrastructureAndControllerProviders(t *testing.T) {
 		"spec": map[string]any{"group": "example.io", "version": "v1", "service": map[string]any{"namespace": "team", "name": "api"}},
 	})
 	custom := testResource(map[string]any{
-		"apiVersion": "example.io/v1", "kind": "Example", "metadata": map[string]any{"namespace": "team", "name": "sample"},
+		"apiVersion": "example.io/v1", "kind": "Example", "metadata": map[string]any{"namespace": "team", "name": "sample", "uid": "test"},
 		"spec": map[string]any{
 			"secretRef":  map[string]any{"namespace": "other", "name": "credentials", "kind": "Secret", "group": ""},
 			"configPath": "../etc/config",
@@ -190,8 +190,10 @@ func TestCatalogInfrastructureAndControllerProviders(t *testing.T) {
 	})
 	readerRole := testResource(clusterRoleObject("generated-reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
 	readerBinding := testResource(clusterRoleBindingObject("generated-reader", "generated-reader", "team", "generated"))
-	session := testSession(namespace, service, pod, apiService, custom, targetSecret, ownedReader, readerRole, readerBinding)
+	ownerCRD := testCustomOwnerCRD()
+	session := testSession(namespace, service, pod, apiService, ownerCRD, custom, targetSecret, ownedReader, readerRole, readerBinding)
 	markListed(session, serviceRequirement, namespaceRequirement, ingressRequirement, podRequirement, apiServiceRequirement, referenceGrantRequirement, secretRequirement, serviceAccountRequirement)
+	markListed(session, crdRequirement, gvrRequirement{group: "example.io", resource: "examples"})
 	markListed(session, rbacRequirements...)
 	runtime := newFullRuntime(session)
 	for provider, args := range map[string]map[string]any{
@@ -495,19 +497,20 @@ func TestCatalogGeneratedIdentityLaterMatchWinsWideOwner(t *testing.T) {
 		return testResource(map[string]any{
 			"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{
 				"namespace": "team", "name": name, "ownerReferences": []any{map[string]any{
-					"apiVersion": "example.io/v1", "kind": "Example", "name": "owner", "uid": name, "controller": true,
+					"apiVersion": "example.io/v1", "kind": "Example", "name": "owner-" + name, "uid": name, "controller": true,
 				}},
 			},
 		})
 	}
 	session := testSession(
+		testCustomOwnerCRD(), testCustomOwner("owner-a-wide", "a-wide"), testCustomOwner("owner-z-reader", "z-reader"),
 		owned("a-wide"), owned("z-reader"),
 		testResource(clusterRoleObject("wide", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, names)})),
 		testResource(clusterRoleBindingObject("wide", "wide", "team", "a-wide")),
 		testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)})),
 		testResource(clusterRoleBindingObject("reader", "reader", "team", "z-reader")),
 	)
-	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, crdRequirement, {group: "example.io", resource: "examples"}}, rbacRequirements...)...)
 	result := newFullRuntime(session).Evaluate("controller.generatedIdentity", map[string]any{})
 	if result.Value != True || result.Reason != "controller_owned_identity_reads_secrets" {
 		t.Fatalf("later generated identity = %#v, want TRUE", result)
@@ -526,13 +529,81 @@ func TestCatalogGeneratedIdentityAcceptsNamedSecretRead(t *testing.T) {
 		policyRule([]any{""}, []any{"secrets"}, []any{"get"}, []any{"credential"}),
 	}))
 	binding := testResource(clusterRoleBindingObject("named-reader", "named-reader", "team", "generated"))
-	session := testSession(owned, role, binding)
-	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	session := testSession(testCustomOwnerCRD(), testCustomOwner("owner", "owner"), owned, role, binding)
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement, crdRequirement, {group: "example.io", resource: "examples"}}, rbacRequirements...)...)
 
 	result := newFullRuntime(session).Evaluate("controller.generatedIdentity", map[string]any{})
 	if result.Value != True || result.Reason != "controller_owned_identity_reads_secrets" {
 		t.Fatalf("result = %#v, want named Secret read TRUE", result)
 	}
+}
+
+func TestCatalogGeneratedIdentityResolvesCustomControllerOwner(t *testing.T) {
+	readerRole := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+	readerBinding := testResource(clusterRoleBindingObject("reader", "reader", "team", "generated"))
+	serviceAccount := func(uid string) workloadinterface.IMetadata {
+		return testResource(map[string]any{
+			"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{
+				"namespace": "team", "name": "generated", "ownerReferences": []any{map[string]any{
+					"apiVersion": "example.io/v1", "kind": "Example", "name": "owner", "uid": uid, "controller": true,
+				}},
+			},
+		})
+	}
+	tests := []struct {
+		name         string
+		owner        workloadinterface.IMetadata
+		ownerUID     string
+		listOwnerGVR bool
+		wantValue    Value
+		wantReason   string
+	}{
+		{name: "matching owner", owner: testCustomOwner("owner", "owner-uid"), ownerUID: "owner-uid", listOwnerGVR: true, wantValue: True, wantReason: "controller_owned_identity_reads_secrets"},
+		{name: "matching owner in partial owner collection", owner: testCustomOwner("owner", "owner-uid"), ownerUID: "owner-uid", wantValue: True, wantReason: "controller_owned_identity_reads_secrets"},
+		{name: "same name stale uid", owner: testCustomOwner("owner", "new-uid"), ownerUID: "old-uid", listOwnerGVR: true, wantValue: False, wantReason: "controller_generated_privileged_identity_not_found"},
+		{name: "same identity different namespace", owner: testCustomOwnerInNamespace("other", "owner", "owner-uid"), ownerUID: "owner-uid", listOwnerGVR: true, wantValue: False, wantReason: "controller_generated_privileged_identity_not_found"},
+		{name: "missing owner", ownerUID: "missing-uid", listOwnerGVR: true, wantValue: False, wantReason: "controller_generated_privileged_identity_not_found"},
+		{name: "owner collection unavailable", ownerUID: "owner-uid", wantValue: Unknown, wantReason: "collection_not_listed:examples"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resources := []workloadinterface.IMetadata{testCustomOwnerCRD(), serviceAccount(test.ownerUID), readerRole, readerBinding}
+			if test.owner != nil {
+				resources = append(resources, test.owner)
+			}
+			session := testSession(resources...)
+			markListed(session, append([]gvrRequirement{serviceAccountRequirement, crdRequirement}, rbacRequirements...)...)
+			if test.listOwnerGVR {
+				markListed(session, gvrRequirement{group: "example.io", resource: "examples"})
+			}
+			result := newFullRuntime(session).Evaluate("controller.generatedIdentity", map[string]any{})
+			if result.Value != test.wantValue || result.Reason != test.wantReason {
+				t.Fatalf("result = %#v, want %s/%s", result, test.wantValue, test.wantReason)
+			}
+		})
+	}
+}
+
+func testCustomOwnerCRD() workloadinterface.IMetadata {
+	return testResource(map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+		"metadata": map[string]any{"name": "examples.example.io"},
+		"spec": map[string]any{
+			"group": "example.io", "scope": "Namespaced",
+			"names": map[string]any{"kind": "Example", "plural": "examples"},
+		},
+	})
+}
+
+func testCustomOwner(name, uid string) workloadinterface.IMetadata {
+	return testCustomOwnerInNamespace("team", name, uid)
+}
+
+func testCustomOwnerInNamespace(namespace, name, uid string) workloadinterface.IMetadata {
+	return testResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "Example",
+		"metadata": map[string]any{"namespace": namespace, "name": name, "uid": uid},
+	})
 }
 
 func TestCatalogWorkloadLaterReaderWinsWideEarlierIdentity(t *testing.T) {
