@@ -59,7 +59,7 @@ func CheckOperatorVersionWithClient(ctx context.Context, dyn dynamic.Interface, 
 		if listErr != nil && !apierrors.IsNotFound(listErr) {
 			return fmt.Errorf("listing operator deployments in namespace %q: %w", namespace, listErr)
 		}
-		if len(list.Items) > 0 {
+		if list != nil && len(list.Items) > 0 {
 			deploy = &list.Items[0]
 		} else {
 			list2, list2Err := dyn.Resource(operatorDeploymentGVR).Namespace(namespace).List(ctx, metav1.ListOptions{
@@ -68,7 +68,7 @@ func CheckOperatorVersionWithClient(ctx context.Context, dyn dynamic.Interface, 
 			if list2Err != nil && !apierrors.IsNotFound(list2Err) {
 				return fmt.Errorf("listing operator deployments in namespace %q: %w", namespace, list2Err)
 			}
-			if len(list2.Items) > 0 {
+			if list2 != nil && len(list2.Items) > 0 {
 				deploy = &list2.Items[0]
 			}
 		}

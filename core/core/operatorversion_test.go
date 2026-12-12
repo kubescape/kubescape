@@ -544,4 +544,59 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 		assert.Contains(t, err.Error(), "operator remediate patch requires Kubescape Operator >= v0.2.240")
 		assert.Contains(t, err.Error(), "found v0.2.224 in namespace \"kubescape\"")
 	})
+
+	t.Run("first label list NotFound falls back to app=operator without panicking", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+			operatorDeploymentGVR: "DeploymentList",
+		})
+
+		deploy := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata": map[string]interface{}{
+					"name":      "custom-operator",
+					"namespace": "kubescape",
+					"labels": map[string]interface{}{
+						"app":                       "operator",
+						"app.kubernetes.io/version": "v0.2.224",
+					},
+				},
+			},
+		}
+		_, err := dyn.Resource(operatorDeploymentGVR).Namespace("kubescape").Create(ctx, deploy, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		dyn.PrependReactor("list", "deployments", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			listAction := action.(clienttesting.ListAction)
+			if listAction.GetListRestrictions().Labels.String() == "app.kubernetes.io/name=operator" {
+				return true, nil, apierrors.NewNotFound(operatorDeploymentGVR.GroupResource(), "deployments")
+			}
+			return false, nil, nil
+		})
+
+		err = CheckOperatorVersionWithClient(ctx, dyn, "kubescape", "v0.2.240")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "operator remediate patch requires Kubescape Operator >= v0.2.240")
+		assert.Contains(t, err.Error(), "found v0.2.224 in namespace \"kubescape\"")
+	})
+
+	t.Run("second label list NotFound returns nil without panicking", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+			operatorDeploymentGVR: "DeploymentList",
+		})
+
+		var selectors []string
+		dyn.PrependReactor("list", "deployments", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			listAction := action.(clienttesting.ListAction)
+			selectors = append(selectors, listAction.GetListRestrictions().Labels.String())
+			return true, nil, apierrors.NewNotFound(operatorDeploymentGVR.GroupResource(), "deployments")
+		})
+
+		err := CheckOperatorVersionWithClient(ctx, dyn, "kubescape", "v0.2.240")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"app.kubernetes.io/name=operator", "app=operator"}, selectors)
+	})
 }
