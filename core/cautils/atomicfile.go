@@ -20,6 +20,11 @@ const atomicOutputDirPerm fs.FileMode = 0o750
 // renames or swaps.
 var ErrAnchoredOutputUnsupported = errors.New("anchored directory output operations are not supported on this platform")
 
+// ErrOutputPublishedCleanupFailed wraps an error removing the temporary staging
+// name after the destination file has already been published by an anchored
+// commit.
+var ErrOutputPublishedCleanupFailed = errors.New("output published but temporary file cleanup failed")
+
 // AnchoredOutputSupported reports whether the current platform supports
 // handle-anchored directory validation and atomic file replacement.
 func AnchoredOutputSupported() bool {
@@ -127,9 +132,10 @@ func (o *AnchoredOutput) Readlink() (string, error) {
 }
 
 // OpenWriteOnly opens the existing target entry inside the anchored directory
-// with O_WRONLY (and O_NOFOLLOW on Unix) without creating or truncating files.
+// with O_WRONLY (and O_NOFOLLOW|O_NONBLOCK on Unix) without creating,
+// truncating, or blocking on special files.
 func (o *AnchoredOutput) OpenWriteOnly() (*os.File, error) {
-	return o.root.OpenFile(o.baseName, os.O_WRONLY, 0)
+	return openAnchoredWriteOnlyNonBlock(o.root, o.baseName)
 }
 
 // WriteAtomically replaces the anchored destination with data without exposing
@@ -140,16 +146,51 @@ func (o *AnchoredOutput) OpenWriteOnly() (*os.File, error) {
 // Existing content remains untouched until all bytes have been written,
 // flushed, and closed successfully. A failure before the rename removes the
 // temporary file and leaves the prior destination in place. Replacing a
-// regular file preserves its permission bits; perm is used for a new path or
-// when the destination is a symlink that will itself be replaced.
-func (o *AnchoredOutput) WriteAtomically(data []byte, perm fs.FileMode) (err error) {
+// regular file preserves its permission bits and applicable access metadata
+// (such as POSIX ACLs on Linux or NTFS DACLs on Windows), or fails explicitly
+// without replacing the destination if that metadata cannot be read or
+// preserved; perm is used for a new path or when the destination is a symlink
+// that will itself be replaced.
+func (o *AnchoredOutput) WriteAtomically(data []byte, perm fs.FileMode) error {
+	return o.writeAtomically(data, perm, true)
+}
+
+// WriteAtomicallyIfNotExists publishes data to the anchored destination only
+// when no entry exists at that name at commit time. Unlike WriteAtomically, it
+// commits using an anchored no-replace operation and returns an error wrapping
+// os.ErrExist if an entry exists or appears before commit, leaving any existing
+// destination untouched.
+func (o *AnchoredOutput) WriteAtomicallyIfNotExists(data []byte, perm fs.FileMode) error {
+	return o.writeAtomically(data, perm, false)
+}
+
+func (o *AnchoredOutput) writeAtomically(data []byte, perm fs.FileMode, replaceExisting bool) (err error) {
 	mode := perm
-	if info, statErr := o.root.Lstat(o.baseName); statErr == nil {
-		if info.Mode().IsRegular() {
-			mode = info.Mode().Perm()
+	var accessMeta *existingAccessMetadata
+	var existingRegular bool
+	if replaceExisting {
+		if info, statErr := o.root.Lstat(o.baseName); statErr == nil {
+			if info.Mode().IsRegular() {
+				var openedMode fs.FileMode
+				accessMeta, openedMode, existingRegular, err = o.readExistingAccessMetadata(info)
+				if err != nil {
+					return err
+				}
+				if existingRegular {
+					mode = openedMode
+				} else {
+					mode = info.Mode().Perm()
+				}
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("inspect existing output %q: %w", o.rawPath, statErr)
 		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("inspect existing output %q: %w", o.rawPath, statErr)
+	} else {
+		if _, statErr := o.root.Lstat(o.baseName); statErr == nil {
+			return fmt.Errorf("create output %q: %w", o.rawPath, os.ErrExist)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("inspect existing output %q: %w", o.rawPath, statErr)
+		}
 	}
 
 	temp, tempName, err := createTempInRoot(o.root, ".kubescape-output-", ".tmp")
@@ -164,29 +205,103 @@ func (o *AnchoredOutput) WriteAtomically(data []byte, perm fs.FileMode) (err err
 		}
 	}()
 
-	if err := temp.Chmod(mode); err != nil {
-		return fmt.Errorf("set permissions on temporary output for %q: %w", o.rawPath, err)
-	}
 	if _, err := temp.Write(data); err != nil {
 		return fmt.Errorf("write temporary output for %q: %w", o.rawPath, err)
 	}
 	if err := temp.Sync(); err != nil {
 		return fmt.Errorf("flush temporary output for %q: %w", o.rawPath, err)
 	}
+	if err := prepareTempForModeAndMetadata(temp, o.rawPath, mode, existingRegular, accessMeta); err != nil {
+		return err
+	}
 	if err := temp.Close(); err != nil {
 		return fmt.Errorf("close temporary output for %q: %w", o.rawPath, err)
 	}
-	if err := o.root.Rename(tempName, o.baseName); err != nil {
-		return fmt.Errorf("replace output %q: %w", o.rawPath, err)
+	if atomicWriteBeforeCommitHook != nil {
+		atomicWriteBeforeCommitHook()
+	}
+	if replaceExisting {
+		if err := o.root.Rename(tempName, o.baseName); err != nil {
+			return fmt.Errorf("replace output %q: %w", o.rawPath, err)
+		}
+		committed = true
+		return nil
+	}
+
+	published, commitErr := commitNewFileInRoot(o.root, tempName, o.baseName)
+	if published {
+		committed = true
+	}
+	if commitErr != nil {
+		if published {
+			return fmt.Errorf("create output %q (%w): %w", o.rawPath, ErrOutputPublishedCleanupFailed, commitErr)
+		}
+		return fmt.Errorf("create output %q: %w", o.rawPath, commitErr)
 	}
 	committed = true
 	return nil
 }
 
-// atomicWriteAfterOpenHook is an optional test-only hook invoked inside
-// WriteFileAtomically after the parent directory handle is opened and before
-// writing begins, enabling deterministic parent-directory-swap regression tests.
-var atomicWriteAfterOpenHook func()
+func (o *AnchoredOutput) readExistingAccessMetadata(lstatInfo fs.FileInfo) (*existingAccessMetadata, fs.FileMode, bool, error) {
+	if atomicWriteBeforeMetadataOpenHook != nil {
+		atomicWriteBeforeMetadataOpenHook()
+	}
+	f, openErr := openAnchoredReadOnlyNonBlock(o.root, o.baseName)
+	if openErr != nil && errors.Is(openErr, os.ErrPermission) {
+		f, openErr = openAnchoredWriteOnlyNonBlock(o.root, o.baseName)
+	}
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return nil, 0, false, nil
+		}
+		return nil, 0, false, fmt.Errorf("inspect access metadata for %q: %w", o.rawPath, openErr)
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	openedInfo, statErr := f.Stat()
+	if statErr != nil {
+		return nil, 0, false, fmt.Errorf("inspect access metadata for %q: %w", o.rawPath, statErr)
+	}
+	if !openedInfo.Mode().IsRegular() {
+		return nil, 0, false, fmt.Errorf("refusing to inspect non-regular destination %q", o.rawPath)
+	}
+	if !os.SameFile(lstatInfo, openedInfo) {
+		if latest, lerr := o.root.Lstat(o.baseName); lerr == nil && !latest.Mode().IsRegular() {
+			return nil, 0, false, nil
+		}
+	}
+
+	meta, metaErr := readAccessMetadataFromFile(f, o.rawPath)
+	if metaErr != nil {
+		return nil, 0, false, metaErr
+	}
+	return meta, openedInfo.Mode().Perm(), true, nil
+}
+
+// Test-only hooks invoked inside WriteFileAtomically / writeAtomically to
+// simulate deterministic concurrent filesystem races and metadata preservation failures.
+var (
+	atomicWriteAfterOpenHook           func()
+	atomicWriteBeforeMetadataOpenHook  func()
+	atomicWriteBeforeCommitHook        func()
+	atomicWriteApplyAccessMetadataHook func() error
+	atomicCommitAfterLinkHook          func()
+)
+
+func linkAndRemoveTempInRoot(root *os.Root, tempName, targetName string) (published bool, err error) {
+	if err := root.Link(tempName, targetName); err != nil {
+		return false, err
+	}
+	if atomicCommitAfterLinkHook != nil {
+		atomicCommitAfterLinkHook()
+	}
+	if err := root.Remove(tempName); err != nil {
+		return true, err
+	}
+	return true, nil
+}
 
 // WriteFileAtomically replaces path with data without exposing a partially
 // written file. The parent directory is opened once as an anchored handle so

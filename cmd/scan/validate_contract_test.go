@@ -872,4 +872,133 @@ func TestValidateContractCommand_BlankContractSARIFRespectsInputIdentity(t *test
 		require.NoError(t, readErr)
 		assert.Equal(t, original, actual)
 	})
+
+	t.Run("parent rename after anchoring still refuses overwriting input", func(t *testing.T) {
+		for _, subtest := range []struct {
+			name        string
+			createDecoy bool
+		}{
+			{name: "parent renamed leaving input path missing"},
+			{name: "parent renamed and replaced with decoy file", createDecoy: true},
+		} {
+			t.Run(subtest.name, func(t *testing.T) {
+				root := t.TempDir()
+				shared := filepath.Join(root, "shared")
+				reports := filepath.Join(shared, "reports")
+				reportsMoved := filepath.Join(shared, "reports-moved")
+				require.NoError(t, os.MkdirAll(reports, 0o700))
+
+				inputContract := filepath.Join(reports, "kubescape.yaml")
+				require.NoError(t, os.WriteFile(inputContract, original, 0o600))
+
+				origHook := beforeValidateContractOutputHook
+				t.Cleanup(func() { beforeValidateContractOutputHook = origHook })
+				beforeValidateContractOutputHook = func() {
+					require.NoError(t, os.Rename(reports, reportsMoved))
+					if subtest.createDecoy {
+						require.NoError(t, os.MkdirAll(reports, 0o700))
+						require.NoError(t, os.WriteFile(inputContract, []byte("decoy"), 0o600))
+					}
+				}
+
+				cmd := GetScanCommand(core.NewKubescape(context.Background()))
+				cmd.SetOut(io.Discard)
+				cmd.SetErr(io.Discard)
+				cmd.SetArgs([]string{"validate-contract", inputContract, "--contract", "", "--format", "sarif", "--output", inputContract})
+				err := cmd.Execute()
+				require.ErrorContains(t, err, "would overwrite input contract")
+
+				actual, readErr := os.ReadFile(filepath.Join(reportsMoved, "kubescape.yaml"))
+				require.NoError(t, readErr)
+				assert.Equal(t, original, actual)
+			})
+		}
+	})
+
+	t.Run("missing or uninspectable input still writes sarif to new destination", func(t *testing.T) {
+		missingInput := filepath.Join(directory, "missing.yaml")
+		missingOut := filepath.Join(directory, "missing-sarif.json")
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", missingInput, "--contract", "", "--format", "sarif", "--output", missingOut})
+		err := cmd.Execute()
+		require.ErrorContains(t, err, "--contract needs a contract name")
+
+		report, readErr := os.ReadFile(missingOut)
+		require.NoError(t, readErr)
+		assert.Contains(t, string(report), "--contract needs a contract name")
+
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			lockedDir := filepath.Join(directory, "locked")
+			require.NoError(t, os.Mkdir(lockedDir, 0o700))
+			t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+			lockedInput := filepath.Join(lockedDir, "kubescape.yaml")
+			require.NoError(t, os.WriteFile(lockedInput, original, 0o600))
+			require.NoError(t, os.Chmod(lockedDir, 0o000))
+
+			lockedOut := filepath.Join(directory, "locked-sarif.json")
+			lockedCmd := GetScanCommand(core.NewKubescape(context.Background()))
+			lockedCmd.SetOut(io.Discard)
+			lockedCmd.SetErr(io.Discard)
+			lockedCmd.SetArgs([]string{"validate-contract", lockedInput, "--contract", "", "--format", "sarif", "--output", lockedOut})
+			lockedErr := lockedCmd.Execute()
+			require.ErrorContains(t, lockedErr, "--contract needs a contract name")
+
+			lockedReport, lockedReadErr := os.ReadFile(lockedOut)
+			require.NoError(t, lockedReadErr)
+			assert.Contains(t, string(lockedReport), "--contract needs a contract name")
+		}
+	})
+}
+
+func TestValidateContractCommand_NewlyAppearingReadOnlyReportIsNotOverwritten(t *testing.T) {
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+		t.Skip("root bypasses read-only file permissions")
+	}
+
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	for _, tc := range []struct {
+		name    string
+		format  string
+		invalid bool
+	}{
+		{name: "valid contract json", format: "json"},
+		{name: "invalid contract sarif", format: "sarif", invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			directory := t.TempDir()
+			contractPath := filepath.Join(directory, "kubescape.yaml")
+			contractBytes := []byte(commandContract)
+			if tc.invalid {
+				contractBytes = bytes.Replace(contractBytes, []byte("frameworks"), []byte("frameworkz"), 1)
+			}
+			require.NoError(t, os.WriteFile(contractPath, contractBytes, 0o600))
+
+			reportPath := filepath.Join(directory, "appearing-report.out")
+			sentinel := []byte("concurrently published read-only report\n")
+
+			origHook := afterValidateContractOutputHook
+			t.Cleanup(func() { afterValidateContractOutputHook = origHook })
+			afterValidateContractOutputHook = func() {
+				require.NoError(t, os.WriteFile(reportPath, sentinel, 0o600))
+				require.NoError(t, os.Chmod(reportPath, 0o400))
+				t.Cleanup(func() { _ = os.Chmod(reportPath, 0o600) })
+			}
+
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", contractPath, "--format", tc.format, "--output", reportPath})
+			err := cmd.Execute()
+			require.ErrorIs(t, err, os.ErrExist)
+
+			actual, readErr := os.ReadFile(reportPath)
+			require.NoError(t, readErr)
+			assert.Equal(t, sentinel, actual)
+		})
+	}
 }

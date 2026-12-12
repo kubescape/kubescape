@@ -136,6 +136,15 @@ func writeValidatedContractOutput(input string, inputInfo os.FileInfo, outputPat
 		return nullErr
 	}
 
+	var initialInputStatErr error
+	if inputInfo == nil {
+		if fi, statErr := os.Stat(input); statErr == nil {
+			inputInfo = fi
+		} else {
+			initialInputStatErr = statErr
+		}
+	}
+
 	anchored, err := cautils.OpenAnchoredOutput(outputPath)
 	if err != nil {
 		return fmt.Errorf("prepare validation output %q: %w", outputPath, err)
@@ -148,7 +157,7 @@ func writeValidatedContractOutput(input string, inputInfo os.FileInfo, outputPat
 	if beforeValidateContractOutputHook != nil {
 		beforeValidateContractOutputHook()
 	}
-	isNullDevice, err := validateAnchoredContractOutput(input, inputInfo, outputPath, anchored)
+	isNullDevice, destinationExists, err := validateAnchoredContractOutput(input, inputInfo, initialInputStatErr, outputPath, anchored)
 	if err != nil {
 		return err
 	}
@@ -158,22 +167,27 @@ func writeValidatedContractOutput(input string, inputInfo os.FileInfo, outputPat
 	if isNullDevice {
 		return writeAnchoredNullDevice(anchored, data)
 	}
-	if err := anchored.WriteAtomically(data, 0o600); err != nil {
+	if destinationExists {
+		err = anchored.WriteAtomically(data, 0o600)
+	} else {
+		err = anchored.WriteAtomicallyIfNotExists(data, 0o600)
+	}
+	if err != nil {
 		return fmt.Errorf("write validation output: %w", err)
 	}
 	return nil
 }
 
-func validateAnchoredContractOutput(input string, inputInfo os.FileInfo, output string, anchored *cautils.AnchoredOutput) (bool, error) {
+func validateAnchoredContractOutput(input string, inputInfo os.FileInfo, initialInputStatErr error, output string, anchored *cautils.AnchoredOutput) (bool, bool, error) {
 	destination, err := anchored.Lstat()
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("inspect validation output %q: %w", output, err)
+		return false, false, fmt.Errorf("inspect validation output %q: %w", output, err)
 	}
 	if destination.IsDir() {
-		return false, fmt.Errorf("validation output %q is a directory", output)
+		return false, false, fmt.Errorf("validation output %q is a directory", output)
 	}
 
 	currentInputInfo, currentStatErr := os.Stat(input)
@@ -185,30 +199,35 @@ func validateAnchoredContractOutput(input string, inputInfo os.FileInfo, output 
 		if target, linkErr := anchored.Readlink(); linkErr == nil {
 			if targetInfo, statErr := statAnchoredSymlinkTarget(anchored, target); statErr == nil {
 				if (inputInfo != nil && os.SameFile(inputInfo, targetInfo)) || (currentStatErr == nil && os.SameFile(currentInputInfo, targetInfo)) {
-					return false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+					return false, false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
 				}
 			}
 		}
-		return false, fmt.Errorf("refusing to write validation output through symlink %q", output)
+		return false, false, fmt.Errorf("refusing to write validation output through symlink %q", output)
 	}
 
 	if inputInfo != nil && os.SameFile(inputInfo, destination) {
-		return false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+		return false, false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
 	}
 	if currentStatErr == nil && os.SameFile(currentInputInfo, destination) {
-		return false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+		return false, false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
 	}
 
 	if isAnchoredNullDevice(destination) {
-		return true, nil
+		return true, true, nil
 	}
 
 	if !destination.Mode().IsRegular() {
-		return false, fmt.Errorf("refusing to write validation output to non-regular file %q", output)
+		return false, false, fmt.Errorf("refusing to write validation output to non-regular file %q", output)
 	}
 
-	if currentStatErr != nil && !errors.Is(currentStatErr, os.ErrNotExist) {
-		return false, fmt.Errorf("cannot verify whether validation output %q would overwrite input contract %q: %w", output, input, currentStatErr)
+	if (currentStatErr != nil && !errors.Is(currentStatErr, os.ErrNotExist)) ||
+		(inputInfo == nil && initialInputStatErr != nil && !errors.Is(initialInputStatErr, os.ErrNotExist)) {
+		statErr := currentStatErr
+		if statErr == nil || errors.Is(statErr, os.ErrNotExist) {
+			statErr = initialInputStatErr
+		}
+		return false, false, fmt.Errorf("cannot verify whether validation output %q would overwrite input contract %q: %w", output, input, statErr)
 	}
 
 	// Preserve os.WriteFile semantics for existing regular destinations:
@@ -218,26 +237,26 @@ func validateAnchoredContractOutput(input string, inputInfo os.FileInfo, output 
 	writable, openErr := anchored.OpenWriteOnly()
 	if openErr != nil {
 		if errors.Is(openErr, os.ErrNotExist) {
-			return false, nil
+			return false, false, nil
 		}
-		return false, fmt.Errorf("open validation output %q for writing: %w", output, openErr)
+		return false, false, fmt.Errorf("open validation output %q for writing: %w", output, openErr)
 	}
 	openedInfo, statErr := writable.Stat()
 	_ = writable.Close()
 	if statErr != nil {
-		return false, fmt.Errorf("inspect validation output %q: %w", output, statErr)
+		return false, false, fmt.Errorf("inspect validation output %q: %w", output, statErr)
 	}
 	if !openedInfo.Mode().IsRegular() {
-		return false, fmt.Errorf("refusing to write validation output to non-regular file %q", output)
+		return false, false, fmt.Errorf("refusing to write validation output to non-regular file %q", output)
 	}
 	if inputInfo != nil && os.SameFile(inputInfo, openedInfo) {
-		return false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+		return false, false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
 	}
 	if currentStatErr == nil && os.SameFile(currentInputInfo, openedInfo) {
-		return false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
+		return false, false, fmt.Errorf("validation output %q would overwrite input contract %q; choose a different output file", output, input)
 	}
 
-	return false, nil
+	return false, true, nil
 }
 
 func statAnchoredSymlinkTarget(anchored *cautils.AnchoredOutput, target string) (os.FileInfo, error) {

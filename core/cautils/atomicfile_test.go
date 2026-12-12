@@ -537,3 +537,103 @@ func TestWriteFileAtomically_PreservesSymlinkParentTraversal(t *testing.T) {
 	assert.Equal(t, "nested external", string(gotNestedExternal))
 	assert.NoFileExists(t, filepath.Join(work, "nested", "deep", "selected.json"))
 }
+
+func TestAnchoredOutput_WriteAtomicallyIfNotExists(t *testing.T) {
+	t.Run("writes absent destination including across parent rename", func(t *testing.T) {
+		root := t.TempDir()
+		shared := filepath.Join(root, "shared")
+		reports := filepath.Join(shared, "reports")
+		reportsMoved := filepath.Join(shared, "reports-moved")
+		require.NoError(t, os.MkdirAll(reports, 0o750))
+
+		anchored, err := OpenAnchoredOutput(filepath.Join(reports, "report.json"))
+		require.NoError(t, err)
+		defer func() { _ = anchored.Close() }()
+
+		if runtime.GOOS != "windows" {
+			require.NoError(t, os.Rename(reports, reportsMoved))
+		} else {
+			reportsMoved = reports
+		}
+
+		require.NoError(t, anchored.WriteAtomicallyIfNotExists([]byte("fresh report"), 0o600))
+		got, err := os.ReadFile(filepath.Join(reportsMoved, "report.json"))
+		require.NoError(t, err)
+		assert.Equal(t, "fresh report", string(got))
+	})
+
+	t.Run("refuses existing destination", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "existing.json")
+		require.NoError(t, os.WriteFile(target, []byte("keep me"), 0o600))
+		require.NoError(t, os.Chmod(target, 0o400))
+		t.Cleanup(func() { _ = os.Chmod(target, 0o600) })
+
+		anchored, err := OpenAnchoredOutput(target)
+		require.NoError(t, err)
+		defer func() { _ = anchored.Close() }()
+
+		err = anchored.WriteAtomicallyIfNotExists([]byte("overwrite"), 0o600)
+		require.ErrorIs(t, err, os.ErrExist)
+
+		got, readErr := os.ReadFile(target)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep me", string(got))
+		assert.Empty(t, atomicTempFiles(t, target))
+	})
+
+	t.Run("refuses destination created before commit", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "raced.json")
+		anchored, err := OpenAnchoredOutput(target)
+		require.NoError(t, err)
+		defer func() { _ = anchored.Close() }()
+
+		sentinel := []byte("raced read-only report")
+		origHook := atomicWriteBeforeCommitHook
+		t.Cleanup(func() { atomicWriteBeforeCommitHook = origHook })
+		atomicWriteBeforeCommitHook = func() {
+			require.NoError(t, os.WriteFile(target, sentinel, 0o600))
+			require.NoError(t, os.Chmod(target, 0o400))
+			t.Cleanup(func() { _ = os.Chmod(target, 0o600) })
+		}
+
+		err = anchored.WriteAtomicallyIfNotExists([]byte("new payload"), 0o600)
+		require.ErrorIs(t, err, os.ErrExist)
+
+		got, readErr := os.ReadFile(target)
+		require.NoError(t, readErr)
+		assert.Equal(t, sentinel, got)
+		assert.Empty(t, atomicTempFiles(t, target))
+	})
+}
+
+func TestWriteFileAtomically_PreservesMetadataFailureLeavesDestinationIntact(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "report.json")
+	original := []byte("original report")
+	require.NoError(t, os.WriteFile(target, original, 0o600))
+	if runtime.GOOS != "windows" {
+		require.NoError(t, os.Chmod(target, 0o640))
+	}
+
+	simulatedErr := errors.New("acl xattr unsupported")
+	origHook := atomicWriteApplyAccessMetadataHook
+	t.Cleanup(func() { atomicWriteApplyAccessMetadataHook = origHook })
+	atomicWriteApplyAccessMetadataHook = func() error {
+		return simulatedErr
+	}
+
+	err := WriteFileAtomically(target, []byte("new report"), 0o600)
+	require.ErrorIs(t, err, simulatedErr)
+
+	got, readErr := os.ReadFile(target)
+	require.NoError(t, readErr)
+	assert.Equal(t, original, got)
+	if runtime.GOOS != "windows" {
+		info, statErr := os.Stat(target)
+		require.NoError(t, statErr)
+		assert.Equal(t, os.FileMode(0o640), info.Mode().Perm())
+	}
+	assert.Empty(t, atomicTempFiles(t, target))
+}
