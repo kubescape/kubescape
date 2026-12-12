@@ -309,6 +309,9 @@ func (d *reportDecryptor) decryptResource(resource rawObject, context string) (s
 	if err := DecryptResourceAnnotations(workload, d.dek); err != nil {
 		return "", "", fmt.Errorf("failed to decrypt %s annotations: %w", context, err)
 	}
+	if err := DecryptNetworkIdentifiers(workload, d.dek); err != nil {
+		return "", "", fmt.Errorf("failed to decrypt %s network identifiers: %w", context, err)
+	}
 	if err := DecryptResourceObjectSourcePath(workload, d.dek); err != nil {
 		return "", "", fmt.Errorf("failed to decrypt %s sourcePath: %w", context, err)
 	}
