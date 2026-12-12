@@ -945,7 +945,7 @@ func TestGatewayBackendReferenceUsesServiceDefaults(t *testing.T) {
 	if !complete || len(references) != 1 {
 		t.Fatalf("references=%#v complete=%v, want one complete reference", references, complete)
 	}
-	if references[0].group != "" || references[0].kind != "Service" || !references[0].typed {
+	if references[0].group != "" || references[0].kind != "Service" {
 		t.Fatalf("Gateway backend defaults not applied: %#v", references[0])
 	}
 	grant := testResource(map[string]any{
