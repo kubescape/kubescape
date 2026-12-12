@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1058,6 +1059,44 @@ func TestDeclaredPortFlowLimitIgnoresSelfFlow(t *testing.T) {
 	}
 }
 
+func TestDeclaredPortFlowRejectsWideNestedInventoryBeforeAllocation(t *testing.T) {
+	a, b := testPod("a", "10.0.0.1"), testPod("b", "10.0.0.2")
+	ports := make([]any, maxAttackScenarioDomainEntries+1)
+	for i := range ports {
+		ports[i] = map[string]any{"containerPort": int64(1 + i%65535)}
+	}
+	b.GetObject()["spec"].(map[string]any)["containers"] = []any{map[string]any{
+		"name": "app", "image": "example.invalid/app", "ports": ports,
+	}}
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(namespace, a, b)
+	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
+	domain := newFullRuntime(session).Domain("network.podDeclaredPortFlows", 1)
+	if domain.Complete || !domain.Truncated || domain.Reason != "pod_declared_port_inventory_too_wide" || len(domain.Values) != 0 {
+		t.Fatalf("wide declared-port domain = %+v, want bounded incomplete result", domain)
+	}
+}
+
+func TestNamespaceDomainKeepsCanonicalLimitAndExactTotal(t *testing.T) {
+	session := testSession(
+		testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "c"}}),
+		testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "a"}}),
+		testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "b"}}),
+	)
+	markListed(session, namespaceRequirement)
+	runtime := newFullRuntime(session)
+	first := runtime.Domain("rbac.namespaces", 1)
+	if !first.Complete || !first.Truncated || first.Total != 3 || len(first.Values) != 1 {
+		t.Fatalf("limited namespace domain = %+v", first)
+	}
+	for i := 0; i < 20; i++ {
+		next := runtime.Domain("rbac.namespaces", 1)
+		if digest(next.Values) != digest(first.Values) || next.Total != first.Total || next.Truncated != first.Truncated {
+			t.Fatalf("namespace domain changed across map iteration: first=%+v next=%+v", first, next)
+		}
+	}
+}
+
 func TestPodDeclaredPortsAcceptsGoIntWithoutDeepCopy(t *testing.T) {
 	pod := testPod("app", "10.0.0.1")
 	pod.GetObject()["spec"].(map[string]any)["containers"] = []any{map[string]any{
@@ -1097,6 +1136,35 @@ func TestMissingPostureResultsMakesServiceControlDomainIncomplete(t *testing.T) 
 	domain = newFullRuntime(session).Domain("posture.serviceControls", 10)
 	if !domain.Complete || domain.Reason != "" || len(domain.Values) != 0 {
 		t.Fatalf("available empty posture domain = %+v, want complete empty domain", domain)
+	}
+}
+
+func TestPostureServiceControlDomainRejectsWideResultInventory(t *testing.T) {
+	service := testResource(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"}})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = make(map[string]resourcesresults.Result, maxAttackScenarioDomainEntries+1)
+	for i := 0; i <= maxAttackScenarioDomainEntries; i++ {
+		session.ResourcesResult[strconv.Itoa(i)] = resourcesresults.Result{}
+	}
+	markListed(session, serviceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 1)
+	if domain.Complete || !domain.Truncated || domain.Reason != "posture_control_domain_budget_reached" || len(domain.Values) != 0 {
+		t.Fatalf("wide posture result domain = %+v, want bounded incomplete result", domain)
+	}
+}
+
+func TestPostureServiceControlDomainRejectsWideControlInventory(t *testing.T) {
+	service := testResource(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"}})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{
+		service.GetID(): {AssociatedControls: make([]resourcesresults.ResourceAssociatedControl, maxAttackScenarioDomainEntries+1)},
+	}
+	markListed(session, serviceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 1)
+	if domain.Complete || !domain.Truncated || domain.Reason != "posture_control_domain_budget_reached" || len(domain.Values) != 0 {
+		t.Fatalf("wide posture control domain = %+v, want bounded incomplete result", domain)
 	}
 }
 
