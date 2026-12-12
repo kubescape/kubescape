@@ -218,6 +218,12 @@ func loadContainerProfile(path string, controls controlSelector) (*storagev1beta
 	if err != nil {
 		return nil, fmt.Errorf("failed to read --container-profile %q: %w", path, err)
 	}
+	// A profile saved from Windows PowerShell 5.1 can carry a UTF-8 or UTF-16
+	// byte order mark, which encoding/json rejects at the first byte.
+	data, err = textencoding.DecodeBOM(data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read --container-profile %q: %w", path, err)
+	}
 	var profile storagev1beta1.ContainerProfile
 	if err := json.Unmarshal(data, &profile); err != nil {
 		return nil, fmt.Errorf("failed to parse --container-profile %q as a ContainerProfile JSON document: %w", path, err)
