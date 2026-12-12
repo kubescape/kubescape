@@ -831,15 +831,24 @@ func TestAddImageScanTargetRequiredVariantWins(t *testing.T) {
 }
 
 func TestCollectImageScanTargetsPreservesProviderDefaultWithoutEvidence(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		spec map[string]any
-	}{
-		{name: "no platform constraints"},
-		{name: "declared OS only", spec: map[string]any{"os": map[string]any{"name": "linux"}}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			pod := platformTestPod("app", "example/app:latest", tt.spec)
+	pod := platformTestPod("app", "example/app:latest", nil)
+	scanData := cautils.NewOPASessionObjMock()
+	scanData.AllResources[pod.GetID()] = pod
+
+	targets, _, errs := collectImageScanTargets(
+		cautils.ScanTypeFramework, scanData, context.Background(), cautils.ContextFile, nil, "",
+	)
+
+	require.Empty(t, errs)
+	assert.Equal(t, targetSet(ImageScanTarget{Image: "example/app:latest"}), collectedTargetSet(targets))
+}
+
+func TestCollectImageScanTargetsRequiresPlatformForDeclaredOSOnly(t *testing.T) {
+	for _, osName := range []string{"windows", "linux"} {
+		t.Run(osName, func(t *testing.T) {
+			pod := platformTestPod("app", "example/app:latest", map[string]any{
+				"os": map[string]any{"name": osName},
+			})
 			scanData := cautils.NewOPASessionObjMock()
 			scanData.AllResources[pod.GetID()] = pod
 
@@ -847,8 +856,19 @@ func TestCollectImageScanTargetsPreservesProviderDefaultWithoutEvidence(t *testi
 				cautils.ScanTypeFramework, scanData, context.Background(), cautils.ContextFile, nil, "",
 			)
 
+			require.Len(t, errs, 1)
+			assert.ErrorContains(t, errs[0], "--image-platform")
+			assert.Zero(t, targets.Cardinality(), "the provider default may not match the declared OS")
+
+			platform := osName + "/amd64"
+			targets, _, errs = collectImageScanTargets(
+				cautils.ScanTypeFramework, scanData, context.Background(), cautils.ContextFile, nil, platform,
+			)
+
 			require.Empty(t, errs)
-			assert.Equal(t, targetSet(ImageScanTarget{Image: "example/app:latest"}), collectedTargetSet(targets))
+			assert.Equal(t, targetSet(ImageScanTarget{
+				Image: "example/app:latest", Platform: platform,
+			}), collectedTargetSet(targets))
 		})
 	}
 }
