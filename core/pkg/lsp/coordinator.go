@@ -51,9 +51,12 @@ type coordinator struct {
 	// lastReportErr is the report-serialization error last reported when a
 	// scanner retained diagnostics without a finalized report.
 	lastReportErr string
-	// roots are the workspace folders, with none contained in another. With none
-	// at all, the open documents are what is scanned.
-	roots []string
+	// registeredRoots are all workspace folders currently registered by the
+	// client (including nested children); roots is derived from registeredRoots
+	// via dedupeRoots so overlapping folders are never scanned twice while a
+	// nested child survives removal of its parent.
+	registeredRoots []string
+	roots           []string
 
 	mu          sync.Mutex
 	generation  uint64
@@ -82,16 +85,18 @@ type cachedFileFindings struct {
 }
 
 func newCoordinator(docs *documentStore, roots []string, scan func(context.Context, []string) (scanFindings, error), publish func(context.Context, *protocol.PublishDiagnosticsParams) error) *coordinator {
+	registered := dedupeExactRoots(roots)
 	return &coordinator{
-		debounce:       defaultDebounce,
-		scan:           scan,
-		docs:           docs,
-		publish:        publish,
-		roots:          dedupeRoots(roots),
-		saves:          make(map[string]docTarget),
-		wake:           make(chan struct{}, 1),
-		published:      make(map[string]struct{}),
-		cachedFindings: make(map[string]cachedFileFindings),
+		debounce:        defaultDebounce,
+		scan:            scan,
+		docs:            docs,
+		publish:         publish,
+		registeredRoots: registered,
+		roots:           dedupeRoots(registered),
+		saves:           make(map[string]docTarget),
+		wake:            make(chan struct{}, 1),
+		published:       make(map[string]struct{}),
+		cachedFindings:  make(map[string]cachedFileFindings),
 	}
 }
 
@@ -205,8 +210,92 @@ func (c *coordinator) codeActionContext(path string, openID uint64, version int3
 	return slices.Clone(entry.findings), entry.reportBytes, true
 }
 
+func (c *coordinator) currentRoots() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.roots)
+}
+
+func (c *coordinator) updateRoots(added, removed []string) {
+	if len(added) == 0 && len(removed) == 0 {
+		return
+	}
+	removedKeys := make(map[string]struct{}, len(removed))
+	for _, r := range removed {
+		removedKeys[canonicalKey(r)] = struct{}{}
+	}
+	c.mu.Lock()
+	var nextRegistered []string
+	seen := make(map[string]struct{}, len(c.registeredRoots)+len(added))
+	for _, existingRoot := range c.registeredRoots {
+		k := canonicalKey(existingRoot)
+		if _, drop := removedKeys[k]; drop {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		nextRegistered = append(nextRegistered, existingRoot)
+	}
+	for _, add := range added {
+		cleaned := filepath.Clean(add)
+		k := canonicalKey(cleaned)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		nextRegistered = append(nextRegistered, cleaned)
+	}
+	c.registeredRoots = nextRegistered
+	deduped := dedupeRoots(nextRegistered)
+	rootsChanged := !slices.Equal(c.roots, deduped)
+	if rootsChanged {
+		c.roots = deduped
+		c.generation++
+		if c.cancelScan != nil {
+			c.cancelScan()
+		}
+	}
+	c.mu.Unlock()
+	if !rootsChanged {
+		return
+	}
+	c.clearOutOfScope(context.Background())
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+// clearOutOfScope clears cached findings and publishes empty diagnostics for
+// open documents that are no longer covered by any registered workspace root.
+func (c *coordinator) clearOutOfScope(ctx context.Context) {
+	c.pubMu.Lock()
+	defer c.pubMu.Unlock()
+	roots := c.currentRoots()
+	if len(roots) == 0 {
+		return
+	}
+	for _, d := range c.docs.snapshot() {
+		if inRoots(roots, d.path) {
+			continue
+		}
+		key := pathKey(d.path)
+		_, had := c.published[key]
+		delete(c.published, key)
+		delete(c.cachedFindings, key)
+		if had {
+			c.send(ctx, &protocol.PublishDiagnosticsParams{
+				URI:         uri.URI(d.uri),
+				Diagnostics: []protocol.Diagnostic{},
+			})
+		}
+	}
+}
+
 func (c *coordinator) rootFor(path string) string {
-	for _, root := range c.roots {
+	for _, root := range c.currentRoots() {
 		if within(root, path) {
 			return root
 		}
@@ -253,6 +342,7 @@ func (c *coordinator) scanOnce(ctx context.Context) {
 
 	c.mu.Lock()
 	generation := c.generation
+	roots := slices.Clone(c.roots)
 	c.cancelScan = cancel
 	saves := c.saves
 	c.activeSaves = make(map[string]docTarget, len(saves))
@@ -277,7 +367,7 @@ func (c *coordinator) scanOnce(ctx context.Context) {
 		paths = append(paths, d.path)
 		if saved, ok := saves[pathKey(d.path)]; ok && saved.openID == d.openID {
 			expected[pathKey(d.path)] = saved
-		} else if len(c.roots) > 0 {
+		} else if len(roots) > 0 {
 			if !d.dirty || c.scanOnChange {
 				expected[pathKey(d.path)] = docTarget{version: d.version, openID: d.openID}
 			}
@@ -289,7 +379,7 @@ func (c *coordinator) scanOnce(ctx context.Context) {
 			expected[pathKey(d.path)] = docTarget{version: d.version, openID: d.openID}
 		}
 	}
-	scanPaths := c.roots
+	scanPaths := roots
 	if len(scanPaths) == 0 {
 		scanPaths = existing(paths)
 	}
@@ -306,7 +396,7 @@ func (c *coordinator) scanOnce(ctx context.Context) {
 		err      error
 	)
 	if c.scanOnChange {
-		findings, err = scanWithDirtyOverlay(scanCtx, c.scan, c.roots, docs)
+		findings, err = scanWithDirtyOverlay(scanCtx, c.scan, roots, docs)
 	} else {
 		findings, err = c.scan(scanCtx, scanPaths)
 	}
@@ -408,10 +498,30 @@ func (c *coordinator) send(ctx context.Context, params *protocol.PublishDiagnost
 // inScope reports whether a scan covered the document: it is below a workspace
 // folder, or, with no folders, one of the documents scanned.
 func (c *coordinator) inScope(path string) bool {
-	if len(c.roots) == 0 {
+	roots := c.currentRoots()
+	if len(roots) == 0 {
 		return true
 	}
-	return slices.ContainsFunc(c.roots, func(root string) bool { return within(root, path) })
+	return inRoots(roots, path)
+}
+
+func inRoots(roots []string, path string) bool {
+	return slices.ContainsFunc(roots, func(root string) bool { return within(root, path) })
+}
+
+func dedupeExactRoots(roots []string) []string {
+	seen := make(map[string]struct{}, len(roots))
+	var out []string
+	for _, r := range roots {
+		cleaned := filepath.Clean(r)
+		k := canonicalKey(cleaned)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, cleaned)
+	}
+	return out
 }
 
 // insideAny reports whether path is inside one of paths. A scan can skip a

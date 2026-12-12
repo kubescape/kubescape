@@ -42,11 +42,12 @@ type server struct {
 
 	docs *documentStore
 
-	mu    sync.Mutex
-	state state
-	roots []string
-	coord *coordinator
-	stop  context.CancelFunc // ends the coordinator
+	mu                      sync.Mutex
+	state                   state
+	roots                   []string
+	supportsDocumentChanges bool
+	coord                   *coordinator
+	stop                    context.CancelFunc // ends the coordinator
 
 	// life is the context of the session, which carries the client; the
 	// coordinator's lifetime is derived from it, not from a request's.
@@ -69,16 +70,20 @@ func newServer(scan func(context.Context, []string) (scanFindings, error), debou
 // its parameters are looked at: the server does not pretend to handle a method it
 // does not implement.
 var supported = map[string]bool{
-	protocol.MethodInitialize:             true,
-	protocol.MethodInitialized:            true,
-	protocol.MethodShutdown:               true,
-	protocol.MethodExit:                   true,
-	protocol.MethodTextDocumentDidOpen:    true,
-	protocol.MethodTextDocumentDidChange:  true,
-	protocol.MethodTextDocumentDidSave:    true,
-	protocol.MethodTextDocumentDidClose:   true,
-	protocol.MethodTextDocumentHover:      true,
-	protocol.MethodTextDocumentCodeAction: true,
+	protocol.MethodInitialize:                         true,
+	protocol.MethodInitialized:                        true,
+	protocol.MethodShutdown:                           true,
+	protocol.MethodExit:                               true,
+	protocol.MethodTextDocumentDidOpen:                true,
+	protocol.MethodTextDocumentDidChange:              true,
+	protocol.MethodTextDocumentDidSave:                true,
+	protocol.MethodTextDocumentDidClose:               true,
+	protocol.MethodTextDocumentHover:                  true,
+	protocol.MethodTextDocumentCodeAction:             true,
+	protocol.MethodWorkspaceDidChangeWorkspaceFolders: true,
+	protocol.MethodWorkspaceDidChangeConfiguration:    true,
+	protocol.MethodSetTrace:                           true,
+	protocol.MethodCancelRequest:                      true,
 }
 
 // handler is the handler of the connection: the protocol's dispatch, with the
@@ -93,6 +98,11 @@ func (s *server) handler() jsonrpc2.Handler {
 		method := req.Method()
 		if !supported[method] {
 			return jsonrpc2.MethodNotFoundHandler(ctx, req)
+		}
+		if method == protocol.MethodCancelRequest {
+			// Requests are answered synchronously; accept $/cancelRequest cleanly
+			// so editors like Neovim and Zed do not receive method-not-found noise.
+			return nil, nil
 		}
 		if req.IsCall() && method != protocol.MethodInitialize {
 			s.mu.Lock()
@@ -132,12 +142,14 @@ func (s *server) Initialize(_ context.Context, params *protocol.InitializeParams
 		return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, "the server is already initialized")
 	}
 	s.roots = workspaceRoots(params)
+	s.supportsDocumentChanges = clientSupportsDocumentChanges(params)
 	s.state = stateStarting
 
 	save := protocol.Boolean(true) // a save is reported, without its text
 	full := protocol.TextDocumentSyncKindFull
 	open := true
 	hover := protocol.Boolean(true)
+	foldersSupported := true
 	return &protocol.InitializeResult{
 		Capabilities: protocol.ServerCapabilities{
 			TextDocumentSync: &protocol.TextDocumentSyncOptions{
@@ -148,8 +160,14 @@ func (s *server) Initialize(_ context.Context, params *protocol.InitializeParams
 			HoverProvider: hover,
 			CodeActionProvider: &protocol.CodeActionOptions{
 				CodeActionKinds: []protocol.CodeActionKind{
-					protocol.CodeActionKindQuickFix,
-					protocol.CodeActionKindSourceFixAll,
+					codeActionKindQuickFixKubescape,
+					codeActionKindSourceFixAllKubescape,
+				},
+			},
+			Workspace: &protocol.WorkspaceOptions{
+				WorkspaceFolders: &protocol.WorkspaceFoldersServerCapabilities{
+					Supported:           &foldersSupported,
+					ChangeNotifications: protocol.Boolean(true),
 				},
 			},
 		},
@@ -178,7 +196,34 @@ func workspaceRoots(params *protocol.InitializeParams) []string {
 			roots = append(roots, p)
 		}
 	}
+	// rootPath is an older fallback used by minimal clients when neither
+	// workspaceFolders nor rootUri is set.
+	if len(roots) == 0 {
+		if rootPath, ok := params.RootPath.Get(); ok && rootPath != "" { //nolint:staticcheck // legacy client fallback
+			roots = append(roots, rootPath)
+		}
+	}
 	return roots
+}
+
+// clientSupportsDocumentChanges reports whether the client explicitly
+// advertised support for versioned WorkspaceEdit.documentChanges. Per LSP 3.17,
+// clients that omit workspaceEdit.documentChanges or set it to false only
+// support plain WorkspaceEdit.changes.
+func clientSupportsDocumentChanges(params *protocol.InitializeParams) bool {
+	if params == nil || params.Capabilities.Workspace == nil || params.Capabilities.Workspace.WorkspaceEdit == nil {
+		return false
+	}
+	if dc := params.Capabilities.Workspace.WorkspaceEdit.DocumentChanges; dc != nil {
+		return *dc
+	}
+	return false
+}
+
+func (s *server) useDocumentChanges() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.supportsDocumentChanges
 }
 
 func (s *server) Initialized(context.Context, *protocol.InitializedParams) error {
@@ -376,6 +421,34 @@ func (s *server) DidClose(_ context.Context, params *protocol.DidCloseTextDocume
 	if d, open := s.docs.close(path); open {
 		coord.closed(d)
 	}
+	return nil
+}
+
+func (s *server) DidChangeWorkspaceFolders(_ context.Context, params *protocol.DidChangeWorkspaceFoldersParams) error {
+	coord := s.ready()
+	if coord == nil || params == nil {
+		return nil
+	}
+	var added, removed []string
+	for _, f := range params.Event.Added {
+		if p, err := pathFromURI(string(f.URI)); err == nil {
+			added = append(added, p)
+		}
+	}
+	for _, f := range params.Event.Removed {
+		if p, err := pathFromURI(string(f.URI)); err == nil {
+			removed = append(removed, p)
+		}
+	}
+	coord.updateRoots(added, removed)
+	return nil
+}
+
+func (s *server) DidChangeConfiguration(_ context.Context, _ *protocol.DidChangeConfigurationParams) error {
+	return nil
+}
+
+func (s *server) SetTrace(_ context.Context, _ *protocol.SetTraceParams) error {
 	return nil
 }
 
