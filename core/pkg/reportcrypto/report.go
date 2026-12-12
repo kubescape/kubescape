@@ -1298,6 +1298,12 @@ func isBareMarker(tail string) bool {
 		return false
 	}
 	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
+	if fields := strings.Fields(text); len(fields) > 0 {
+		fragment := fields[0]
+		if matched, _ := regexp.MatchString(`^[A-Za-z0-9+/]+={1,2}(?:,[A-Za-z0-9+/]+={0,2}\]?)?$`, fragment); matched {
+			return false
+		}
+	}
 	if envelopeShape.MatchString(strings.Join(strings.Fields(text), "")) {
 		return false
 	}

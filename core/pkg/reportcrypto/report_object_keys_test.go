@@ -1,6 +1,7 @@
 package reportcrypto
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -59,6 +60,22 @@ func TestDecryptReportRejectsLeftoverCiphertextKeys(t *testing.T) {
 			key:  "ENC[AES256_GCM,truncated",
 		},
 		{
+			name: "truncated ciphertext with leading space",
+			key:  "ENC[AES256_GCM, bm9uY2U=",
+		},
+		{
+			name: "truncated ciphertext with leading tab",
+			key:  "ENC[AES256_GCM,\tbm9uY2U=",
+		},
+		{
+			name: "truncated ciphertext with leading newline",
+			key:  "ENC[AES256_GCM,\nbm9uY2U=",
+		},
+		{
+			name: "embedded truncated ciphertext with whitespace",
+			key:  "before ENC[AES256_GCM, bm9uY2U= after",
+		},
+		{
 			name: "damaged ciphertext",
 			key:  "ENC[AES256_GCM,bm9uY2U=,abc-def]",
 		},
@@ -92,7 +109,7 @@ func TestDecryptReportRejectsLeftoverCiphertextKeys(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "encrypted value remains")
 			assert.Contains(t, err.Error(), "futureObject")
-			assert.Contains(t, err.Error(), tt.key)
+			assert.Contains(t, err.Error(), strconv.Quote(tt.key))
 		})
 	}
 }
