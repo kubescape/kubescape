@@ -536,12 +536,22 @@ func profileImageNote(profileImage, liveImage, container string) string {
 
 // normalizedImage writes an image reference the way node-agent records it in
 // a profile's imageTag: with its registry and tag, docker.io for Docker Hub.
+// Only the registry is renamed, so a repository or tag that contains
+// "index.docker.io" stays as it is and names another image.
 func normalizedImage(image string) string {
 	ref, err := name.ParseReference(image)
 	if err != nil {
 		return image
 	}
-	return strings.Replace(ref.Name(), "index.docker.io", "docker.io", 1)
+	registry := ref.Context().RegistryStr()
+	if registry == name.DefaultRegistry {
+		registry = "docker.io"
+	}
+	separator := ":"
+	if _, ok := ref.(name.Digest); ok {
+		separator = "@"
+	}
+	return registry + "/" + ref.Context().RepositoryStr() + separator + ref.Identifier()
 }
 
 // breakdownFinding names the finding the score comes from, with the fields

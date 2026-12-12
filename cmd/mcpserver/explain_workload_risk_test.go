@@ -696,6 +696,21 @@ func TestExplainWorkloadRiskHardening(t *testing.T) {
 		out := callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{containerProfile("prod", "web", helpersv1.Completed, helpersv1.Full)}}, []runtime.Object{d}, explainArgs("prod", "web", nil))
 		require.Empty(t, out.Hardening.Profiles[0].Suggestions)
 		require.Contains(t, out.Hardening.Profiles[0].Note, "now runs \"nginx:1.27\"")
+
+		// Only the registry is Docker Hub's alias: a repository whose name
+		// contains it is another image, so its profile is not used.
+		for live, recorded := range map[string]string{
+			"ghcr.io/acme/index.docker.io-app:v1": "ghcr.io/acme/docker.io-app:v1",
+			"ghcr.io/acme/docker.io-app:v1":       "ghcr.io/acme/index.docker.io-app:v1",
+		} {
+			d := deploymentWithContainer("prod", "web")
+			_ = unstructured.SetNestedSlice(d.Object, []any{map[string]any{"name": "app", "image": live}}, "spec", "template", "spec", "containers")
+			p := containerProfile("prod", "web", helpersv1.Completed, helpersv1.Full)
+			p.Spec.ImageTag = recorded
+			out := callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{p}}, []runtime.Object{d}, explainArgs("prod", "web", nil))
+			require.Empty(t, out.Hardening.Profiles[0].Suggestions, live)
+			require.Contains(t, out.Hardening.Profiles[0].Note, "was recorded for image", live)
+		}
 	})
 
 	t.Run("no profile", func(t *testing.T) {
@@ -741,5 +756,24 @@ func TestExplainWorkloadRiskRejectsBadArguments(t *testing.T) {
 		result := callExplainRaw(t, f, nil, args)
 		require.True(t, result.IsError, args)
 		require.Equal(t, ErrCodeInvalidArgument, toolErrorOf(t, result).Code, args)
+	}
+}
+
+// normalizedImage renames only the registry, as node-agent's imageTag names
+// Docker Hub, and keeps the repository, tag and digest as written.
+func TestNormalizedImage(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	for in, want := range map[string]string{
+		"nginx":                               "docker.io/library/nginx:latest",
+		"nginx:1.27":                          "docker.io/library/nginx:1.27",
+		"index.docker.io/acme/app:v1":         "docker.io/acme/app:v1",
+		"docker.io/acme/index.docker.io-app":  "docker.io/acme/index.docker.io-app:latest",
+		"ghcr.io/acme/index.docker.io-app:v1": "ghcr.io/acme/index.docker.io-app:v1",
+		"ghcr.io/acme/docker.io-app:v1":       "ghcr.io/acme/docker.io-app:v1",
+		"registry.local:5000/team/app:v1":     "registry.local:5000/team/app:v1",
+		"nginx@" + digest:                     "docker.io/library/nginx@" + digest,
+		"not a reference":                     "not a reference",
+	} {
+		require.Equal(t, want, normalizedImage(in), in)
 	}
 }
