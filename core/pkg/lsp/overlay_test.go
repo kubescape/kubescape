@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -409,4 +410,80 @@ func TestDiskMismatch_NoDataRaceDuringExpectedConstruction(t *testing.T) {
 	coord.saved(docB)
 	coord.scanOnce(context.Background())
 	<-done
+}
+
+// TestScanOnChange_UnsavedNewFileOverlayToCodeAction exercises the full
+// end-to-end --scan-on-change path for a brand-new unsaved manifest that does
+// not exist on disk yet: didOpen -> didChange -> dirty overlay scan with the
+// real scanner -> publishDiagnostics -> textDocument/codeAction with the real
+// fixhandler -> patched text verified without creating any workspace files.
+func TestScanOnChange_UnsavedNewFileOverlayToCodeAction(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	unsavedPath := filepath.Join(dir, "sub", "new-pod.yaml")
+	unsavedYAML := podManifest("web", false)
+
+	s := startSessionWithOptions(t, scanWith(realScanner(t)), Options{
+		Debounce:     10 * time.Millisecond,
+		ScanOnChange: true,
+	}, nil)
+	s.dir = dir
+	s.start()
+
+	docURI := string(uri.File(unsavedPath))
+	s.notify("textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{
+			"uri":        docURI,
+			"languageId": "yaml",
+			"version":    1,
+			"text":       "",
+		},
+	})
+	s.notify("textDocument/didChange", map[string]any{
+		"textDocument":   map[string]any{"uri": docURI, "version": 2},
+		"contentChanges": []any{map[string]any{"text": unsavedYAML}},
+	})
+
+	diagParams := s.diagnostics()
+	assert.Equal(t, docURI, diagParams["uri"])
+	assert.EqualValues(t, 2, diagParams["version"])
+	ds := diagParams["diagnostics"].([]any)
+	require.NotEmpty(t, ds)
+
+	firstDiag := ds[0].(map[string]any)
+	assert.Equal(t, "C-0017", firstDiag["code"])
+	diagRange := firstDiag["range"].(map[string]any)
+
+	res := s.call("textDocument/codeAction", map[string]any{
+		"textDocument": map[string]any{"uri": docURI},
+		"range":        diagRange,
+		"context": map[string]any{
+			"diagnostics": []any{firstDiag},
+		},
+	})
+	require.Nil(t, res["error"])
+	actions, ok := res["result"].([]any)
+	require.True(t, ok, "expected codeAction array, got %T", res["result"])
+	require.NotEmpty(t, actions, "expected at least one quick-fix code action for unsaved buffer")
+
+	firstAction := actions[0].(map[string]any)
+	assert.Equal(t, string(protocol.CodeActionKindQuickFix), firstAction["kind"])
+	assert.Contains(t, firstAction["title"], "C-0017")
+
+	docChanges := firstAction["edit"].(map[string]any)["documentChanges"].([]any)
+	require.Len(t, docChanges, 1)
+	tdEdit := docChanges[0].(map[string]any)
+	td := tdEdit["textDocument"].(map[string]any)
+	assert.Equal(t, docURI, td["uri"])
+	assert.EqualValues(t, 2, td["version"])
+
+	var edits []protocol.TextEdit
+	rawEdits, err := json.Marshal(tdEdit["edits"])
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(rawEdits, &edits))
+	patched := applyTextEdits(t, unsavedYAML, edits)
+	assert.Contains(t, patched, "readOnlyRootFilesystem: true")
+
+	_, statErr := os.Stat(filepath.Join(dir, "sub"))
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "overlay scan and quick-fix planning must not create workspace files")
 }
