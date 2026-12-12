@@ -152,9 +152,9 @@ func TestCollectInputsRetainsTCPAndUDPRouteExposure(t *testing.T) {
 				}
 				resources := makeResources(
 					resource(map[string]any{
-						"apiVersion": "v1", "kind": "Service",
-						"metadata": map[string]any{"name": "app", "namespace": "apps"},
-						"spec": map[string]any{"ports": []any{map[string]any{"port": tc.port, "protocol": tc.protocol}}},
+						"apiVersion": "v1",  "kind": "Service",
+						"metadata":  map[string]any{"name": "app", "namespace": "apps"},
+						"spec":      map[string]any{"ports": []any{map[string]any{"port": tc.port, "protocol": tc.protocol}}},
 					}),
 					resource(map[string]any{
 						"apiVersion": "v1", "kind": "Namespace",
