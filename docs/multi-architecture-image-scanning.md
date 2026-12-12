@@ -47,11 +47,13 @@ Invalid or incomplete platforms are rejected before the vulnerability database o
 When `--scan-images` is used with a Kubernetes scan, Kubescape tries to identify the platform from hard scheduling information already present in the scan:
 
 1. If a Pod has `spec.nodeName` and that Node was collected, Kubescape uses the Node's `kubernetes.io/os` and `kubernetes.io/arch` labels.
-2. Otherwise, it evaluates exact OS and architecture values in `spec.nodeSelector`.
+2. Otherwise, it evaluates the OS declared in `spec.os.name` and exact OS and architecture values in `spec.nodeSelector`.
 3. It also evaluates platform expressions in `requiredDuringSchedulingIgnoredDuringExecution` node affinity.
 4. Partial and negative constraints such as `NotIn` filter the platforms observed on collected Nodes.
 5. If a workload can run on multiple platform variants in a heterogeneous cluster, each allowed observed variant is scanned once.
 6. If no platform constraint is present and no Node platform is available, Kubescape preserves the image provider's existing default behavior.
+
+If a workload has a platform constraint, such as `spec.os.name: windows` with no architecture, and no Node platform is available, Kubescape does not guess. It reports an error for that workload and skips its images. Use `--image-platform` to choose the platform.
 
 Preferred node affinity is not treated as a platform guarantee. The Kubernetes scheduler may ignore a preference, so narrowing a scan from preferred affinity could omit the image that actually runs.
 
@@ -202,6 +204,8 @@ It also recognizes their deprecated beta forms so older manifests and clusters r
 beta.kubernetes.io/os
 beta.kubernetes.io/arch
 ```
+
+The OS a Pod declares in `spec.os.name` is a hard constraint too.
 
 For required node affinity, `operator: In` provides an enumerable set of possible values. `NotIn` is evaluated against platforms observed on collected Nodes, so excluded architectures are not scanned. `Exists`, `DoesNotExist`, `Gt`, and `Lt` do not enumerate an OCI operating system or architecture and therefore do not narrow the observed platform set.
 
