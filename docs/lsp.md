@@ -33,7 +33,7 @@ kubescape lsp --help
 |------|---------|-------------|
 | `--debounce <duration>` | `500ms` | Wait time after the last save (or edit when `--scan-on-change` is set) before scanning. |
 | `--scan-on-change` | `false` | Trigger debounced scans on unsaved buffer edits in addition to file saves. |
-| `--frameworks <list>` | `workloadscan,allcontrols` *(when neither `--frameworks` nor `--controls` is set)* | Comma-separated frameworks to evaluate (for example `nsa,mitre`). If `--controls` is set without `--frameworks`, only the specified controls are evaluated. |
+| `--frameworks <list>` | `workloadscan,allcontrols` *(when neither `--frameworks` nor `--controls` is set)* | Comma-separated frameworks to evaluate (for example `nsa,mitre`). When `--controls` is supplied without `--frameworks`, only the specified controls are evaluated. When both `--frameworks` and `--controls` are supplied, both selections are evaluated. |
 | `--controls <list>` | *(none)* | Comma-separated control IDs to evaluate (for example `C-0017,C-0013`). |
 | `--exclude-controls <list>` | *(none)* | Comma-separated control IDs to exclude from scans. |
 
@@ -47,7 +47,7 @@ kubescape lsp --help
 
 #### Neovim 0.11+ (native `vim.lsp.config`)
 
-Add the following to your `init.lua` (or place the table in `~/.config/nvim/lsp/kubescape.lua` and call `vim.lsp.enable('kubescape')`):
+Add the following to your `init.lua`:
 
 ```lua
 vim.lsp.config('kubescape', {
@@ -59,7 +59,25 @@ vim.lsp.config('kubescape', {
 vim.lsp.enable('kubescape')
 ```
 
+Alternatively, place the server table in `~/.config/nvim/lsp/kubescape.lua` (which must `return` the table) and keep `vim.lsp.enable('kubescape')` in `init.lua`:
+
+```lua
+-- ~/.config/nvim/lsp/kubescape.lua
+return {
+  cmd = { 'kubescape', 'lsp', '--scan-on-change' },
+  filetypes = { 'yaml', 'yaml.docker-compose' },
+  root_markers = { '.git', 'kustomization.yaml', 'Chart.yaml' },
+}
+```
+
+```lua
+-- init.lua
+vim.lsp.enable('kubescape')
+```
+
 #### Neovim 0.10 (using `vim.lsp.start`)
+
+Neovim 0.10 does not include the built-in `gra` code-action mapping added in 0.11, so map `vim.lsp.buf.code_action` on attach (for example `<leader>ca`):
 
 ```lua
 vim.api.nvim_create_autocmd('FileType', {
@@ -70,14 +88,18 @@ vim.api.nvim_create_autocmd('FileType', {
       cmd = { 'kubescape', 'lsp', '--scan-on-change' },
       root_dir = vim.fs.root(args.buf, { '.git', 'kustomization.yaml', 'Chart.yaml' }),
     })
+    vim.keymap.set('n', '<leader>ca', vim.lsp.buf.code_action, {
+      buffer = args.buf,
+      desc = 'LSP code actions (Quick Fix)',
+    })
   end,
 })
 ```
 
 #### Useful Neovim keymaps
 
-- **Hover card:** `K` (`vim.lsp.buf.hover()`)
-- **Quick Fix menu:** `gra` or `<leader>ca` (`vim.lsp.buf.code_action()`)
+- **Hover card:** `K` (`vim.lsp.buf.hover()`, built-in default in Neovim 0.10+)
+- **Quick Fix menu:** `gra` (built-in default in Neovim 0.11+) or `<leader>ca` (`vim.lsp.buf.code_action()`, mapped in the 0.10 snippet above)
 - **Fix all auto-fixable Kubescape findings in the current file:**
 
 ```lua
@@ -193,21 +215,22 @@ After installing the extension above, you can optionally override the `kubescape
 
 ### VS Code
 
-Any generic stdio LSP client extension (or the Kubescape VS Code integration) can launch `kubescape lsp` with:
-
-- **Command:** `kubescape`
-- **Arguments:** `["lsp", "--scan-on-change"]`
-- **Document selector:** `yaml`
-
-To run Kubescape's Fix All action on save in VS Code `settings.json`:
+Install the [Generic LSP Client (`llllvvuu.llllvvuu-glspc`)](https://marketplace.visualstudio.com/items?itemName=llllvvuu.llllvvuu-glspc) extension ([source](https://github.com/llllvvuu/vscode-glspc)), then configure `kubescape lsp` in your User or Workspace `.vscode/settings.json`:
 
 ```json
 {
+  "glspc.serverCommand": "kubescape",
+  "glspc.serverCommandArguments": ["lsp", "--scan-on-change"],
+  "glspc.languageId": "yaml",
   "editor.codeActionsOnSave": {
     "source.fixAll.kubescape": "explicit"
   }
 }
 ```
+
+After configuring `glspc.serverCommand` for the first time, reload the VS Code window (**`Developer: Reload Window`** from the Command Palette, `Cmd+Shift+P` / `Ctrl+Shift+P`) so the extension starts `kubescape lsp`. For later setting changes while the client is already running, you can run **`Generic LSP Client: Restart server`**.
+
+> **Tip:** If VS Code cannot find `kubescape` on its inherited `PATH` (`spawn kubescape ENOENT`), either set `"glspc.serverCommand"` to the absolute path from `which kubescape` or add `"glspc.environmentVariables": { "PATH": "/usr/local/bin:$PATH" }`. Omit `"editor.codeActionsOnSave"` if you prefer applying Quick Fixes manually with `Cmd+.` / `Ctrl+.`.
 
 ---
 

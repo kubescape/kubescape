@@ -2007,7 +2007,7 @@ See the [Language Server (LSP) Guide](lsp.md) for Neovim, Zed, and VS Code confi
 |------|-------------|
 | `--debounce <duration>` | Debounce duration before scanning after a save or change (for example `500ms`). |
 | `--scan-on-change` | Trigger debounced scans on unsaved document edits in addition to saves. |
-| `--frameworks <list>` | Comma-separated frameworks to evaluate (defaults to `workloadscan,allcontrols` only when neither `--frameworks` nor `--controls` is supplied; passing `--controls` evaluates only those controls). |
+| `--frameworks <list>` | Comma-separated frameworks to evaluate. Defaults to `workloadscan,allcontrols` when neither `--frameworks` nor `--controls` is supplied. When `--controls` is supplied without `--frameworks`, only those controls are evaluated. When both are supplied, the listed frameworks and controls are evaluated. |
 | `--controls <list>` | Comma-separated controls to evaluate. |
 | `--exclude-controls <list>` | Comma-separated control IDs to exclude. |
 
