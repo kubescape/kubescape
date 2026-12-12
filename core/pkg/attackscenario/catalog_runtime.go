@@ -1,6 +1,7 @@
 package attackscenario
 
 import (
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -242,7 +243,11 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 		if !complete {
 			return unknownFact("catalog_resource_inventory_too_wide", map[string]any{"limit": maxAttackScenarioCatalogNodes})
 		}
-		policies := make(map[string]workloadinterface.IMetadata, len(policyResources))
+		type nativeMutationPolicy struct {
+			resource workloadinterface.IMetadata
+			rules    []admissionWorkloadRule
+		}
+		policies := make(map[string]nativeMutationPolicy, len(policyResources))
 		policyTargetUnknown := make(map[string]bool, len(policyResources))
 		inventoryIncomplete := false
 		for _, resource := range policyResources {
@@ -252,15 +257,26 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 				if !ok || len(values) == 0 {
 					continue
 				}
-				targetsWorkload, conclusive, withinBudget := admissionResourceRulesTargetWorkload(
+				applies, conclusive, withinBudget := admissionMatchConditionsApply(resource.GetObject(), &remaining)
+				if !withinBudget {
+					inventoryIncomplete = true
+					continue
+				}
+				if !applies {
+					if !conclusive {
+						policyTargetUnknown[resource.GetName()] = true
+					}
+					continue
+				}
+				rules, conclusive, withinBudget := admissionResourceRulesWorkloadConstraints(
 					resource.GetObject(), &remaining, false, "spec", "matchConstraints", "resourceRules",
 				)
 				if !withinBudget {
 					inventoryIncomplete = true
 					continue
 				}
-				if targetsWorkload {
-					policies[resource.GetName()] = resource
+				if len(rules) > 0 && conclusive {
+					policies[resource.GetName()] = nativeMutationPolicy{resource: resource, rules: rules}
 				} else if !conclusive {
 					policyTargetUnknown[resource.GetName()] = true
 				}
@@ -272,20 +288,20 @@ func (r *KubescapeRuntime) evaluateAdmissionMutationConfigured(args map[string]a
 			if err != nil || !found {
 				continue
 			}
-			policy := policies[name]
-			if policy == nil {
+			policy, found := policies[name]
+			if !found {
 				targetUnknown = targetUnknown || policyTargetUnknown[name]
 				continue
 			}
-			bindingTargetsWorkload, conclusive, withinBudget := admissionResourceRulesTargetWorkload(
+			bindingRules, conclusive, withinBudget := admissionResourceRulesWorkloadConstraints(
 				binding.GetObject(), &remaining, true, "spec", "matchResources", "resourceRules",
 			)
 			if !withinBudget {
 				inventoryIncomplete = true
 				continue
 			}
-			if bindingTargetsWorkload {
-				return trueFact("native_mutation_policy_bound", []any{catalogEvidence(policy), catalogEvidence(binding)})
+			if len(bindingRules) > 0 && conclusive && admissionWorkloadRulesOverlap(policy.rules, bindingRules) {
+				return trueFact("native_mutation_policy_bound", []any{catalogEvidence(policy.resource), catalogEvidence(binding)})
 			}
 			targetUnknown = targetUnknown || !conclusive
 		}
@@ -481,6 +497,10 @@ func (r *KubescapeRuntime) evaluateExposedServiceWithBackend(_ map[string]any) F
 	}
 	selectorInventoryIncomplete := false
 	for i, service := range services {
+		serviceType, _, _ := unstructured.NestedString(service.GetObject(), "spec", "type")
+		if serviceType == string(corev1.ServiceTypeExternalName) {
+			continue
+		}
 		exposed := r.evaluateExposure(map[string]any{"service": resourceValue(service)})
 		if exposed.Value == Unknown {
 			exposureUnknown = true
@@ -863,6 +883,47 @@ func stringValuesBounded(value any, remaining *int) ([]string, bool) {
 	}
 }
 
+func admissionMatchConditionsApply(object map[string]any, remaining *int) (bool, bool, bool) {
+	raw, found, err := unstructured.NestedFieldNoCopy(object, "spec", "matchConditions")
+	if err != nil {
+		return false, false, true
+	}
+	if !found {
+		return true, true, true
+	}
+	conditions, ok := raw.([]any)
+	if !ok {
+		return false, false, true
+	}
+	if !consumeCatalogNodes(remaining, len(conditions)) {
+		return false, false, false
+	}
+	unresolved := false
+	for _, rawCondition := range conditions {
+		condition, ok := rawCondition.(map[string]any)
+		if !ok {
+			unresolved = true
+			continue
+		}
+		expression, ok := condition["expression"].(string)
+		if !ok {
+			unresolved = true
+			continue
+		}
+		switch strings.TrimSpace(expression) {
+		case "false":
+			return false, true, true
+		case "true":
+		default:
+			unresolved = true
+		}
+	}
+	if unresolved {
+		return false, false, true
+	}
+	return true, true, true
+}
+
 func admissionRuleTargetsWorkload(operations, groups, resources []string) bool {
 	operationMatches := false
 	for _, operation := range operations {
@@ -879,6 +940,94 @@ func admissionRuleTargetsWorkload(operations, groups, resources []string) bool {
 			if admissionResourceTargetsWorkload(group, resource) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+type admissionWorkloadRule struct {
+	operations []string
+	groups     []string
+	versions   []string
+	resources  []string
+	exclusions []admissionWorkloadRule
+}
+
+var admissionWorkloadResources = map[string][]string{
+	"":           {"pods", "replicationcontrollers"},
+	"apps":       {"deployments", "replicasets", "statefulsets", "daemonsets"},
+	"extensions": {"deployments", "replicasets", "statefulsets", "daemonsets"},
+	"batch":      {"jobs", "cronjobs"},
+}
+
+func admissionWorkloadRulesOverlap(left, right []admissionWorkloadRule) bool {
+	for _, a := range left {
+		for _, b := range right {
+			for _, operation := range []string{"CREATE", "UPDATE"} {
+				for group, resources := range admissionWorkloadResources {
+					for _, resource := range resources {
+						for _, version := range admissionVersionIntersection(a.versions, b.versions) {
+							if admissionRuleMatchesRequest(a, operation, group, version, resource) &&
+								admissionRuleMatchesRequest(b, operation, group, version, resource) &&
+								!admissionRequestExcluded(a.exclusions, operation, group, version, resource) &&
+								!admissionRequestExcluded(b.exclusions, operation, group, version, resource) {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func admissionVersionIntersection(left, right []string) []string {
+	leftWildcard := slices.Contains(left, "*")
+	rightWildcard := slices.Contains(right, "*")
+	if leftWildcard && rightWildcard {
+		return []string{"v1"}
+	}
+	seen := map[string]bool{}
+	for _, version := range left {
+		if version != "*" && (rightWildcard || slices.Contains(right, version)) {
+			seen[version] = true
+		}
+	}
+	if leftWildcard {
+		for _, version := range right {
+			if version != "*" {
+				seen[version] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+func admissionRuleMatchesRequest(rule admissionWorkloadRule, operation, group, version, resource string) bool {
+	return admissionValueMatches(rule.operations, operation) &&
+		admissionValueMatches(rule.groups, group) &&
+		admissionValueMatches(rule.versions, version) &&
+		admissionResourceValueMatches(rule.resources, resource)
+}
+
+func admissionRequestExcluded(exclusions []admissionWorkloadRule, operation, group, version, resource string) bool {
+	for _, exclusion := range exclusions {
+		if admissionRuleMatchesRequest(exclusion, operation, group, version, resource) {
+			return true
+		}
+	}
+	return false
+}
+
+func admissionValueMatches(values []string, candidate string) bool {
+	return slices.Contains(values, "*") || slices.Contains(values, candidate)
+}
+
+func admissionResourceValueMatches(values []string, candidate string) bool {
+	for _, value := range values {
+		if value == "*" || value == "*/*" || value == candidate {
+			return true
 		}
 	}
 	return false
@@ -917,8 +1066,14 @@ func admissionStringList(rule map[string]any, field string, remaining *int) ([]s
 	var values []string
 	switch typed := raw.(type) {
 	case []string:
+		if !consumeCatalogNodes(remaining, len(typed)) {
+			return nil, false, false
+		}
 		values = typed
 	case []any:
+		if !consumeCatalogNodes(remaining, len(typed)) {
+			return nil, false, false
+		}
 		values = make([]string, 0, len(typed))
 		for _, value := range typed {
 			text, ok := value.(string)
@@ -930,9 +1085,6 @@ func admissionStringList(rule map[string]any, field string, remaining *int) ([]s
 	default:
 		return nil, true, false
 	}
-	if !consumeCatalogNodes(remaining, len(values)) {
-		return nil, false, false
-	}
 	return values, true, true
 }
 
@@ -941,87 +1093,147 @@ func admissionStringList(rule map[string]any, field string, remaining *int) ([]s
 // cover workloads keep the answer unknown because proving their exact overlap
 // requires evaluating selectors and request attributes not present here.
 func admissionResourceRulesTargetWorkload(object map[string]any, remaining *int, missingMatchesAll bool, fields ...string) (bool, bool, bool) {
+	rules, conclusive, complete := admissionResourceRulesWorkloadConstraints(object, remaining, missingMatchesAll, fields...)
+	wildcard := []admissionWorkloadRule{{operations: []string{"*"}, groups: []string{"*"}, versions: []string{"*"}, resources: []string{"*"}}}
+	return conclusive && admissionWorkloadRulesOverlap(rules, wildcard), conclusive, complete
+}
+
+func admissionResourceRulesWorkloadConstraints(object map[string]any, remaining *int, missingMatchesAll bool, fields ...string) ([]admissionWorkloadRule, bool, bool) {
 	raw, found, err := unstructured.NestedFieldNoCopy(object, fields...)
 	if err != nil {
-		return false, false, true
+		return nil, false, true
 	}
-	if !found {
-		return missingMatchesAll, missingMatchesAll, true
-	}
-	rules, ok := raw.([]any)
-	if !ok || len(rules) == 0 {
-		return false, false, true
-	}
-	if !consumeCatalogNodes(remaining, len(rules)) {
-		return false, false, false
-	}
-	matched := false
+	var matched []admissionWorkloadRule
 	conclusive := true
-	for _, rawRule := range rules {
-		rule, ok := rawRule.(map[string]any)
-		if !ok {
-			conclusive = false
-			continue
+	if !found {
+		if missingMatchesAll {
+			matched = []admissionWorkloadRule{{operations: []string{"*"}, groups: []string{"*"}, versions: []string{"*"}, resources: []string{"*"}}}
+		} else {
+			return nil, false, true
 		}
-		operations, complete, valid := admissionStringList(rule, "operations", remaining)
-		if !complete {
-			return false, false, false
+	} else {
+		rules, ok := raw.([]any)
+		if !ok || len(rules) == 0 {
+			return nil, false, true
 		}
-		groups, complete, groupsValid := admissionStringList(rule, "apiGroups", remaining)
-		if !complete {
-			return false, false, false
+		if !consumeCatalogNodes(remaining, len(rules)) {
+			return nil, false, false
 		}
-		resources, complete, resourcesValid := admissionStringList(rule, "resources", remaining)
-		if !complete {
-			return false, false, false
+		for _, rawRule := range rules {
+			rule, ok := rawRule.(map[string]any)
+			if !ok {
+				conclusive = false
+				continue
+			}
+			operations, complete, valid := admissionStringList(rule, "operations", remaining)
+			if !complete {
+				return nil, false, false
+			}
+			groups, complete, groupsValid := admissionStringList(rule, "apiGroups", remaining)
+			if !complete {
+				return nil, false, false
+			}
+			resources, complete, resourcesValid := admissionStringList(rule, "resources", remaining)
+			if !complete {
+				return nil, false, false
+			}
+			versions, complete, versionsValid := admissionStringList(rule, "apiVersions", remaining)
+			if !complete {
+				return nil, false, false
+			}
+			if _, present := rule["apiVersions"]; !present {
+				versions, versionsValid = []string{"*"}, true
+			}
+			if !valid || !groupsValid || !resourcesValid || !versionsValid {
+				conclusive = false
+				continue
+			}
+			if scope, present := rule["scope"]; present {
+				text, ok := scope.(string)
+				if !ok {
+					conclusive = false
+					continue
+				}
+				if text == "Cluster" {
+					continue
+				}
+				if text != "" && text != "*" && text != "Namespaced" {
+					conclusive = false
+					continue
+				}
+			}
+			if admissionRuleTargetsWorkload(operations, groups, resources) {
+				matched = append(matched, admissionWorkloadRule{operations: operations, groups: groups, versions: versions, resources: resources})
+			}
 		}
-		if !valid || !groupsValid || !resourcesValid {
-			conclusive = false
-			continue
-		}
-		matched = matched || admissionRuleTargetsWorkload(operations, groups, resources)
 	}
-	if !matched {
-		return false, conclusive, true
+	if len(matched) == 0 {
+		return nil, conclusive, true
 	}
 	excludeFields := append([]string(nil), fields...)
 	excludeFields[len(excludeFields)-1] = "excludeResourceRules"
 	rawExcluded, excludedFound, excludedErr := unstructured.NestedFieldNoCopy(object, excludeFields...)
 	if excludedErr != nil {
-		return false, false, true
+		return nil, false, true
 	}
 	if !excludedFound {
-		return true, true, true
+		return matched, conclusive, true
 	}
 	excluded, ok := rawExcluded.([]any)
 	if !ok {
-		return false, false, true
+		return nil, false, true
 	}
 	if !consumeCatalogNodes(remaining, len(excluded)) {
-		return false, false, false
+		return nil, false, false
 	}
+	var exclusions []admissionWorkloadRule
 	for _, rawRule := range excluded {
 		rule, ok := rawRule.(map[string]any)
 		if !ok {
-			return false, false, true
+			return nil, false, true
 		}
 		operations, complete, valid := admissionStringList(rule, "operations", remaining)
 		if !complete {
-			return false, false, false
+			return nil, false, false
 		}
 		groups, complete, groupsValid := admissionStringList(rule, "apiGroups", remaining)
 		if !complete {
-			return false, false, false
+			return nil, false, false
 		}
 		resources, complete, resourcesValid := admissionStringList(rule, "resources", remaining)
 		if !complete {
-			return false, false, false
+			return nil, false, false
 		}
-		if !valid || !groupsValid || !resourcesValid || admissionRuleTargetsWorkload(operations, groups, resources) {
-			return false, false, true
+		versions, complete, versionsValid := admissionStringList(rule, "apiVersions", remaining)
+		if !complete {
+			return nil, false, false
+		}
+		if _, present := rule["apiVersions"]; !present {
+			versions, versionsValid = []string{"*"}, true
+		}
+		if !valid || !groupsValid || !resourcesValid || !versionsValid {
+			return matched, false, true
+		}
+		if scope, present := rule["scope"]; present {
+			text, ok := scope.(string)
+			if !ok {
+				return matched, false, true
+			}
+			if text == "Cluster" {
+				continue
+			}
+			if text != "" && text != "*" && text != "Namespaced" {
+				return matched, false, true
+			}
+		}
+		if admissionRuleTargetsWorkload(operations, groups, resources) {
+			exclusions = append(exclusions, admissionWorkloadRule{operations: operations, groups: groups, versions: versions, resources: resources})
 		}
 	}
-	return true, true, true
+	for i := range matched {
+		matched[i].exclusions = exclusions
+	}
+	return matched, conclusive, true
 }
 
 func workloadPodSpec(resource workloadinterface.IMetadata) (*corev1.PodSpec, bool) {
