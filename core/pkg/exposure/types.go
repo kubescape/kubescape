@@ -1,7 +1,7 @@
 // Package exposure models which of a cluster's Service objects are reachable
 // from outside the cluster, and by what mechanism: a Service of type
 // LoadBalancer or NodePort is exposed directly; a networking.k8s.io/v1
-// Ingress or a Gateway API HTTPRoute/GRPCRoute exposes whatever Service it
+// Ingress or a Gateway API HTTPRoute/GRPCRoute/TCPRoute/UDPRoute exposes whatever Service it
 // names as a backend.
 //
 // This is the "outside-in" counterpart to core/pkg/networkpolicy's
@@ -23,37 +23,14 @@ import (
 type ExposureKind int
 
 const (
-	// ExposureLoadBalancer means the Service itself is type LoadBalancer:
-	// exposed directly via a cloud load balancer, no Ingress/Route needed.
 	ExposureLoadBalancer ExposureKind = iota
-	// ExposureNodePort means the Service itself is type NodePort: exposed
-	// directly on every node's IP, no Ingress/Route needed.
 	ExposureNodePort
-	// ExposureIngress means a networking.k8s.io/v1 Ingress names this
-	// Service as a backend (a rule's path backend, or the defaultBackend).
 	ExposureIngress
-	// ExposureHTTPRoute means a Gateway API HTTPRoute names this Service as
-	// a backend, and at least one of its parentRefs names a Gateway object
-	// this Index was given whose listener admits the route (per
-	// AllowedRoutes and hostname intersection). A listener
-	// whose admission can't be confirmed one way or the other is
-	// conservatively treated as admitting it.
 	ExposureHTTPRoute
-	// ExposureGRPCRoute means a Gateway API GRPCRoute names this Service as
-	// a backend. GRPCRoute has been a v1 core Gateway API kind since
-	// Gateway API v1.1 and carries the same parentRefs/hostnames/
-	// backendRefs shape as HTTPRoute, so the same admission model applies;
-	// only the wire protocol the Gateway serves differs, which is outside
-	// this package's concern.
 	ExposureGRPCRoute
-	// ExposureExternalIP means the Service has one or more spec.externalIPs
-	// set. kube-proxy programs these on every node for every Service it
-	// proxies (all but headless and ExternalName Services), so a ClusterIP
-	// Service with externalIPs set is reachable from off-cluster the same
-	// as a NodePort Service -- this is the
-	// mechanism behind CVE-2020-8554 (arbitrary externalIPs hijack via a
-	// Service create/update in a namespace an attacker controls).
 	ExposureExternalIP
+	ExposureTCPRoute
+	ExposureUDPRoute
 )
 
 func (k ExposureKind) String() string {
@@ -70,6 +47,10 @@ func (k ExposureKind) String() string {
 		return "GRPCRoute"
 	case ExposureExternalIP:
 		return "ExternalIP"
+	case ExposureTCPRoute:
+		return "TCPRoute"
+	case ExposureUDPRoute:
+		return "UDPRoute"
 	default:
 		return "unknown"
 	}
@@ -83,7 +64,7 @@ type ExposurePath struct {
 	// confirmed attachment. Its zero value preserves the meaning of existing
 	// paths; Gateway API routes whose parent/listener cannot be verified set it.
 	Possible bool
-	// Source names the object responsible: the Ingress/HTTPRoute/GRPCRoute
+	// Source names the object responsible: the Ingress/HTTPRoute/GRPCRoute/TCPRoute/UDPRoute
 	// (namespace/name) that names this Service as a backend, or the
 	// Service itself for LoadBalancer/NodePort.
 	Source string
@@ -117,8 +98,8 @@ type NamespaceInfo struct {
 // this package's adapter already reads for every other resource kind needs
 // nothing else from that module.
 type gatewayRoute struct {
-	// Kind is the object's Gateway API kind: "HTTPRoute" or "GRPCRoute".
-	// The spec fields below are identical across the two kinds, so all
+	// Kind is the object's Gateway API kind: "HTTPRoute", "GRPCRoute", "TCPRoute" or "UDPRoute".
+	// The spec fields below are share the parentRefs and backendRefs fields used here, so all
 	// route logic is kind-blind; only ExposurePath attribution differs.
 	Kind       string
 	Namespace  string

@@ -33,11 +33,14 @@ func newServiceExposureTestServer(t *testing.T, objects ...runtime.Object) *Kube
 		namespaceGVR:         "NamespaceList",
 		httpRouteGVR:         "HTTPRouteList",
 		grpcRouteGVR:         "GRPCRouteList",
+		tcpRouteGVR:          "TCPRouteList",
+		udpRouteGVR:          "UDPRouteList",
 		gatewayGVR:           "GatewayList",
 		httpRouteGVRv1beta1:  "HTTPRouteList",
 		grpcRouteGVRv1alpha2: "GRPCRouteList",
 		gatewayGVRv1beta1:    "GatewayList",
-		referenceGrantGVR:    "ReferenceGrantList", referenceGrantGVRv1beta1: "ReferenceGrantList",
+		referenceGrantGVR:        "ReferenceGrantList",
+		referenceGrantGVRv1beta1: "ReferenceGrantList",
 	}
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, objects...)
 
@@ -359,6 +362,62 @@ func TestAnalyzeServiceExposure_GRPCRouteV1alpha2OnlyClusterStillWorks(t *testin
 	paths := findingPaths(t, services, "app")
 	require.Len(t, paths, 1, "a v1alpha2-only GRPCRoute must still be found via the fallback")
 	require.Equal(t, "GRPCRoute", paths[0].(map[string]any)["kind"])
+}
+
+func TestAnalyzeServiceExposure_TCPAndUDPRoutesExposeService(t *testing.T) {
+	for _, tc := range []struct {
+		kind     string
+		protocol string
+		port     int
+		gvr      schema.GroupVersionResource
+	}{
+		{kind: "TCPRoute", protocol: "TCP", port: 8080, gvr: tcpRouteGVR},
+		{kind: "UDPRoute", protocol: "UDP", port: 53, gvr: udpRouteGVR},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			svc := unstructuredService("prod", "app", "ClusterIP")
+			svc.Object["spec"] = map[string]any{
+				"type":  "ClusterIP",
+				"ports": []any{map[string]any{"port": int64(tc.port), "protocol": tc.protocol}},
+			}
+			ksServer := newServiceExposureTestServer(t, svc)
+			dyn := ksServer.k8sClient.DynamicClient
+			route := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "gateway.networking.k8s.io/v1alpha2",
+				"kind":       tc.kind,
+				"metadata":   map[string]any{"name": "l4-route", "namespace": "prod"},
+				"spec": map[string]any{
+					"parentRefs": []any{map[string]any{"name": "gw"}},
+					"rules":      []any{map[string]any{"backendRefs": []any{map[string]any{"name": "app", "port": int64(tc.port)}}}},
+				},
+			}}
+			gw := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "gateway.networking.k8s.io/v1",
+				"kind":       "Gateway",
+				"metadata":   map[string]any{"name": "gw", "namespace": "prod"},
+				"spec": map[string]any{"listeners": []any{map[string]any{
+					"name": "l4", "protocol": tc.protocol, "port": int64(tc.port),
+				}}},
+			}}
+			_, err := dyn.Resource(tc.gvr).Namespace("prod").Create(context.Background(), route, metav1.CreateOptions{})
+			require.NoError(t, err)
+			_, err = dyn.Resource(gatewayGVR).Namespace("prod").Create(context.Background(), gw, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_service_exposure", map[string]any{
+				"namespace": "prod", "service_name": "app",
+			}))
+			require.False(t, result.IsError)
+			var parsed map[string]any
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &parsed))
+			services := parsed["services"].(map[string]any)
+			paths := findingPaths(t, services, "app")
+			require.Len(t, paths, 1)
+			path := paths[0].(map[string]any)
+			require.Equal(t, tc.kind, path["kind"])
+			require.Equal(t, "", path["host"], "L4 routes do not have HTTP host constraints")
+		})
+	}
 }
 
 // TestAnalyzeServiceExposure_CrossNamespaceGatewayWithAllowedRoutesFromAllExposesService

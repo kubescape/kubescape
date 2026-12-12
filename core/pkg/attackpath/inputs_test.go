@@ -131,6 +131,81 @@ func TestCollectInputsRetainsGatewayExposure(t *testing.T) {
 	}
 }
 
+func TestCollectInputsRetainsTCPAndUDPRouteExposure(t *testing.T) {
+	for _, tc := range []struct {
+		kind     string
+		protocol string
+		port     int64
+	}{
+		{kind: "TCPRoute", protocol: "TCP", port: 8080},
+		{kind: "UDPRoute", protocol: "UDP", port: 53},
+	} {
+		for _, admitted := range []bool{true, false} {
+			name := tc.kind + "/denied"
+			if admitted {
+				name = tc.kind + "/admitted"
+			}
+			t.Run(name, func(t *testing.T) {
+				env := "dev"
+				if admitted {
+					env = "prod"
+				}
+				resources := makeResources(
+					resource(map[string]any{
+						"apiVersion": "v1",
+						"kind":       "Service",
+						"metadata":   map[string]any{"name": "app", "namespace": "apps"},
+						"spec":       map[string]any{"ports": []any{map[string]any{"port": tc.port, "protocol": tc.protocol}}},
+					}),
+					resource(map[string]any{
+						"apiVersion": "v1", "kind": "Namespace",
+						"metadata": map[string]any{"name": "apps", "labels": map[string]any{"env": env}},
+					}),
+					resource(map[string]any{
+						"apiVersion": "gateway.networking.k8s.io/v1alpha2", "kind": tc.kind,
+						"metadata": map[string]any{"name": "route", "namespace": "apps"},
+						"spec": map[string]any{
+							"parentRefs": []any{map[string]any{"name": "gw", "namespace": "edge"}},
+							"rules":      []any{map[string]any{"backendRefs": []any{map[string]any{"name": "app", "port": tc.port}}}},
+						},
+					}),
+					resource(map[string]any{
+						"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+						"metadata": map[string]any{"name": "gw", "namespace": "edge"},
+						"spec": map[string]any{"listeners": []any{map[string]any{
+							"name": "l4", "protocol": tc.protocol, "port": tc.port,
+							"allowedRoutes": map[string]any{
+								"namespaces": map[string]any{"from": "Selector", "selector": map[string]any{"matchLabels": map[string]any{"env": "prod"}}},
+								"kinds": []any{map[string]any{"kind": tc.kind}},
+							},
+						}}},
+					}),
+				)
+				inputs := CollectInputs(resources)
+				if len(inputs.Warnings) != 0 {
+					t.Fatalf("unexpected warnings: %v", inputs.Warnings)
+				}
+				if inputs.ExposureIndex == nil {
+					t.Fatal("missing exposure index")
+				}
+				paths, unclear := inputs.ExposureIndex.ServiceExposure(exposurepkg.ServiceRef{Namespace: "apps", Name: "app"})
+				if unclear {
+					t.Fatal("same-namespace backend exposure should be determined")
+				}
+				if !admitted {
+					if len(paths) != 0 {
+						t.Fatalf("denied %s exposed service: %+v", tc.kind, paths)
+					}
+					return
+				}
+				if len(paths) != 1 || paths[0].Kind.String() != tc.kind || paths[0].Possible || paths[0].Source != "apps/route" || paths[0].Host != "" {
+					t.Fatalf("expected confirmed %s/Gateway exposure, got %+v", tc.kind, paths)
+				}
+			})
+		}
+	}
+}
+
 func TestCollectInputsGatewayHostnameDefensiveHandling(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -424,6 +499,7 @@ func TestSupportedInputResourcesGroups(t *testing.T) {
 		"Role":          {"rbac.authorization.k8s.io/v1"}, "ClusterRole": {"rbac.authorization.k8s.io/v1"},
 		"RoleBinding": {"rbac.authorization.k8s.io/v1"}, "ClusterRoleBinding": {"rbac.authorization.k8s.io/v1"},
 		"Gateway": {"gateway.networking.k8s.io/v1"}, "HTTPRoute": {"gateway.networking.k8s.io/v1"}, "GRPCRoute": {"gateway.networking.k8s.io/v1"},
+		"TCPRoute": {"gateway.networking.k8s.io/v1alpha2"}, "UDPRoute": {"gateway.networking.k8s.io/v1alpha2"},
 	} {
 		for _, version := range append(versions, "other.example/v1", "", "invalid/group/v1", "gateway.networking.k8s.io/") {
 			t.Run(kind+"/"+version, func(t *testing.T) {

@@ -58,5 +58,5 @@ func collectReferenceGrants(ctx context.Context, dynClient dynamic.Interface) (o
 // referenceGrantUnclearNote explains an unclear result. unavailable is the
 // collectReferenceGrants reason; it is non-empty whenever unclear is possible.
 func referenceGrantUnclearNote(unavailable string) string {
-	return "a cross-namespace Gateway API HTTPRoute/GRPCRoute backendRef (or request mirror) references this Service, and whether a ReferenceGrant authorizes it is unknown: " + unavailable + ". An empty paths here is not a confirmed all-clear"
+	return "a cross-namespace Gateway API HTTPRoute/GRPCRoute/TCPRoute/UDPRoute backendRef (or request mirror) references this Service, and whether a ReferenceGrant authorizes it is unknown: " + unavailable + ". An empty paths here is not a confirmed all-clear"
 }

@@ -1,6 +1,7 @@
 package exposure
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -86,6 +87,33 @@ func TestBackendPort_GatewayReferencesUseServiceNotTargetOrNodePorts(t *testing.
 				}
 			})
 		}
+	}
+}
+
+func TestBackendPort_GatewayRouteUsesMatchingServiceTransportProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		port int32
+		want bool
+	}{
+		{kind: "TCPRoute", port: 80, want: true},
+		{kind: "TCPRoute", port: 443, want: true},
+		{kind: "TCPRoute", port: 53, want: false},
+		{kind: "UDPRoute", port: 53, want: true},
+		{kind: "UDPRoute", port: 80, want: false},
+		{kind: "UDPRoute", port: 443, want: false},
+	} {
+		t.Run(tc.kind+"/"+fmt.Sprint(tc.port), func(t *testing.T) {
+			route := backendPortRoute(t, tc.kind, "ns", []any{map[string]any{"name": "app", "port": tc.port}})
+			idx := NewIndex([]corev1.Service{backendPortService()}, nil, []gatewayRoute{route}, nil, nil)
+			paths, unclear := idx.ServiceExposure(ref("ns", "app"))
+			require.Equal(t, tc.want, len(paths) > 0)
+			require.False(t, unclear)
+			if tc.want {
+				require.Equal(t, routeExposureKind(tc.kind), paths[0].Kind)
+				require.True(t, paths[0].Possible, "missing Gateway inventory keeps a valid backend as possible exposure")
+			}
+		})
 	}
 }
 

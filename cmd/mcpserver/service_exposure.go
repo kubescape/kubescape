@@ -22,6 +22,8 @@ var ingressGVR = schema.GroupVersionResource{Group: "networking.k8s.io", Version
 var httpRouteGVR = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
 var httpRouteGVRv1beta1 = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "httproutes"}
 var grpcRouteGVR = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "grpcroutes"}
+var tcpRouteGVR = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1alpha2", Resource: "tcproutes"}
+var udpRouteGVR = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1alpha2", Resource: "udproutes"}
 
 // grpcRouteGVRv1alpha2 is the legacy GRPCRoute candidate: upstream served
 // GRPCRoute as v1alpha2 through Gateway API v1.0 and promoted it directly
@@ -35,14 +37,14 @@ var gatewayGVRv1beta1 = schema.GroupVersionResource{Group: "gateway.networking.k
 // reports whether a Service (or every Service in a namespace) is reachable
 // from outside the cluster, and by what mechanism -- a Service of type
 // LoadBalancer/NodePort directly, or a networking.k8s.io/v1 Ingress or
-// Gateway API HTTPRoute/GRPCRoute naming it as a backend. See core/pkg/exposure for
+// Gateway API HTTPRoute/GRPCRoute/TCPRoute/UDPRoute naming it as a backend. See core/pkg/exposure for
 // the matching model and its documented trust model (existence of an
 // exposing object is treated as intent, the same way this repo's
 // NetworkPolicy reachability engine treats a NetworkPolicy's existence).
 func createServiceExposureTools(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool(
 		"analyze_service_exposure",
-		mcp.WithDescription("Determine whether a Service (or every Service in a namespace, if service_name is omitted) is reachable from outside the cluster, and by what mechanism: the Service itself being type LoadBalancer or NodePort, spec.externalIPs being set, a networking.k8s.io/v1 Ingress naming it as a backend, or a Gateway API HTTPRoute or GRPCRoute naming it as a backend through an attached Gateway. Existence of an exposing object is treated as intent to expose -- this does not verify an Ingress controller or Gateway implementation is actually running. Each Service's result carries an 'unclear' note when a cross-namespace HTTPRoute/GRPCRoute backendRef names it and its authorization cannot be determined (ReferenceGrant objects could not be collected); an empty paths list is then not a confirmed all-clear. Cross-namespace references are evaluated against the cluster's ReferenceGrants (requires list permission on referencegrants.gateway.networking.k8s.io): a matching grant makes the Service exposed, and without one the reference is not exposure."),
+		mcp.WithDescription("Determine whether a Service (or every Service in a namespace, if service_name is omitted) is reachable from outside the cluster, and by what mechanism: the Service itself being type LoadBalancer or NodePort, spec.externalIPs being set, a networking.k8s.io/v1 Ingress naming it as a backend, or a Gateway API HTTPRoute, GRPCRoute, TCPRoute or UDPRoute naming it as a backend through an attached Gateway. Existence of an exposing object is treated as intent to expose -- this does not verify an Ingress controller or Gateway implementation is actually running. Each Service's result carries an 'unclear' note when a cross-namespace HTTPRoute/GRPCRoute/TCPRoute/UDPRoute backendRef names it and its authorization cannot be determined (ReferenceGrant objects could not be collected); an empty paths list is then not a confirmed all-clear. Cross-namespace references are evaluated against the cluster's ReferenceGrants (requires list permission on referencegrants.gateway.networking.k8s.io): a matching grant makes the Service exposed, and without one the reference is not exposure."),
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace", mcp.Required(), mcp.Description("Namespace to analyze")),
@@ -131,6 +133,22 @@ func createServiceExposureTools(ksServer *KubescapeMcpserver) {
 				w := workloadinterface.NewWorkloadObj(grpcRouteList.Items[i].Object)
 				gatewayResources[w.GetID()] = w
 			}
+			tcpRouteList, tcpRouteErr := listGatewayKind(ctx, dynClient, tcpRouteGVR)
+			if tcpRouteErr != nil {
+				return mcpToolError(classifyScanError(tcpRouteErr), fmt.Sprintf("failed to list TCPRoute objects: %v", tcpRouteErr), map[string]any{"resource_type": "TCPRoute"})
+			}
+			for i := range tcpRouteList.Items {
+				w := workloadinterface.NewWorkloadObj(tcpRouteList.Items[i].Object)
+				gatewayResources[w.GetID()] = w
+			}
+			udpRouteList, udpRouteErr := listGatewayKind(ctx, dynClient, udpRouteGVR)
+			if udpRouteErr != nil {
+				return mcpToolError(classifyScanError(udpRouteErr), fmt.Sprintf("failed to list UDPRoute objects: %v", udpRouteErr), map[string]any{"resource_type": "UDPRoute"})
+			}
+			for i := range udpRouteList.Items {
+				w := workloadinterface.NewWorkloadObj(udpRouteList.Items[i].Object)
+				gatewayResources[w.GetID()] = w
+			}
 			// Gateways are listed cluster-wide, not scoped to namespace: the
 			// dominant real-world topology puts the Gateway in an infra
 			// namespace (e.g. istio-system) with a route in an app
@@ -204,9 +222,8 @@ func createServiceExposureTools(ksServer *KubescapeMcpserver) {
 }
 
 // listGatewayKind lists a Gateway API kind trying its candidate versions
-// in order (v1, then v1beta1 for clusters whose CRDs predate the kind's
-// graduation to v1) and returning the first list the API server actually
-// serves. Only a missing-API response moves the attempt to the next
+// in preferred-to-legacy order and returning the first list the API server
+// actually serves. Only a missing-API response moves the attempt to the next
 // candidate -- a genuine list failure (RBAC, connectivity) is returned
 // as-is rather than silently degrading. When no candidate is served at
 // all, an empty list is returned: that is the "CRDs not installed" case,

@@ -214,7 +214,7 @@ func (b *builder) addExposureEdges(from, to NodeID, paths []exposurepkg.Exposure
 		case exposurepkg.ExposureIngress:
 			ingressLike = true
 			b.g.addEdge(Edge{From: from, To: to, Kind: EdgeExposes, Evidence: exposureEvidence(ep), Certain: true})
-		case exposurepkg.ExposureHTTPRoute, exposurepkg.ExposureGRPCRoute:
+		case exposurepkg.ExposureHTTPRoute, exposurepkg.ExposureGRPCRoute, exposurepkg.ExposureTCPRoute, exposurepkg.ExposureUDPRoute:
 			ingressLike = true
 			// Gateway attachment is intentionally included when the parent Gateway
 			// is uncollected (exposure/index.go:344–347). ExposurePath carries no
