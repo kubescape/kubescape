@@ -620,7 +620,59 @@ func getRelatedObjects(resource *reporthandling.Resource) []workloadinterface.IM
 	if !objectsenvelopes.IsTypeRegoResponseVector(obj) {
 		return []workloadinterface.IMetadata{}
 	}
-	return objectsenvelopes.NewRegoResponseVectorObject(obj).GetRelatedObjects()
+	related := objectsenvelopes.NewRegoResponseVectorObject(obj).GetRelatedObjects()
+	if len(related) > 0 {
+		return related
+	}
+
+	// Rego response vectors use a compact related-object shape whose identity
+	// can live at the top level rather than under metadata. These objects were
+	// historically accepted through IsTypeWorkload. Preserve that wire format
+	// without widening IsTypeWorkload's new pod-specific contract.
+	raw, ok := obj[objectsenvelopes.RelatedObjectsKey]
+	if !ok {
+		return related
+	}
+	appendObject := func(item any) {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return
+		}
+		if envelope := relatedObjectEnvelope(m); envelope != nil {
+			related = append(related, envelope)
+		}
+	}
+	switch items := raw.(type) {
+	case []map[string]any:
+		for _, item := range items {
+			appendObject(item)
+		}
+	case []any:
+		for _, item := range items {
+			appendObject(item)
+		}
+	}
+	return related
+}
+
+func relatedObjectEnvelope(obj map[string]any) workloadinterface.IMetadata {
+	apiVersion, apiVersionOK := obj["apiVersion"].(string)
+	kind, kindOK := obj["kind"].(string)
+	name, nameOK := obj["name"].(string)
+	if !apiVersionOK || apiVersion == "" || !kindOK || kind == "" || !nameOK || name == "" {
+		return nil
+	}
+
+	normalized := make(map[string]any, len(obj)+1)
+	for key, value := range obj {
+		normalized[key] = value
+	}
+	metadata := map[string]any{"name": name}
+	if namespace, ok := obj["namespace"].(string); ok && namespace != "" {
+		metadata["namespace"] = namespace
+	}
+	normalized["metadata"] = metadata
+	return workloadinterface.NewBaseObject(normalized)
 }
 
 func getRoleAndRoleBindingFromRelatedObjects(relatedObjects []workloadinterface.IMetadata) (role workloadinterface.IMetadata, roleBinding workloadinterface.IMetadata, err error) {

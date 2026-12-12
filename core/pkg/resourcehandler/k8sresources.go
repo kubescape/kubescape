@@ -958,11 +958,11 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 					return nil, fmt.Errorf("resource %s was not found: %w", k8sinterface.GetReadableID(resource), ErrResourceNotFound)
 				}
 			}
-			if isTypeWorkload(uObj.Object) && workloadHasParent(uObj.Object) {
+			if isScannableResource(uObj.Object) && workloadHasParent(uObj.Object) {
 				// mcpserver-sentinel: ErrResourceHasParent — do not change without updating cmd/mcpserver/mcperror_classify.go
 				return nil, fmt.Errorf("resource %s has a parent and cannot be scanned: %w", k8sinterface.GetReadableID(resource), ErrResourceHasParent)
 			}
-			if !isTypeWorkload(uObj.Object) {
+			if !isScannableResource(uObj.Object) {
 				// mcpserver-sentinel: ErrNotWorkload — do not change without updating cmd/mcpserver/mcperror_classify.go
 				return nil, fmt.Errorf("%s is not a valid Kubernetes workload: %w", k8sinterface.GetReadableID(resource), ErrNotWorkload)
 			}
@@ -1017,7 +1017,7 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 		return nil, fmt.Errorf("more than one resource found for %s: %w", k8sinterface.GetReadableID(resource), ErrAmbiguousResource)
 	}
 
-	if !isTypeWorkload(metaObjs[0].GetObject()) {
+	if !isScannableResource(metaObjs[0].GetObject()) {
 		// mcpserver-sentinel: ErrNotWorkload — do not change without updating cmd/mcpserver/mcperror_classify.go
 		return nil, fmt.Errorf("%s is not a valid Kubernetes workload: %w", k8sinterface.GetReadableID(resource), ErrNotWorkload)
 	}
@@ -1026,12 +1026,18 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 	return wl, nil
 }
 
-func isTypeWorkload(obj map[string]interface{}) bool {
+func isScannableResource(obj map[string]interface{}) bool {
 	if k8sinterface.IsTypeWorkload(obj) {
 		return true
 	}
 	if obj == nil {
 		return false
+	}
+	// IsTypeWorkload now has the narrower, literal meaning of a pod-shaped
+	// workload. Single-resource scans also support ordinary Kubernetes API
+	// resources and CRDs, which are represented by BaseObject envelopes.
+	if workloadinterface.IsBaseObject(obj) {
+		return true
 	}
 	apiVersion, ok := obj["apiVersion"].(string)
 	if !ok {

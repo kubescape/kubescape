@@ -964,7 +964,7 @@ func removeData(obj workloadinterface.IMetadata) map[string]map[string]struct{} 
 		removeRelatedObjectsData(obj.GetObject())
 		return nil
 	}
-	if !k8sinterface.IsTypeWorkload(obj.GetObject()) {
+	if !isKubernetesObject(obj.GetObject()) {
 		return nil // remove data only from kubernetes objects
 	}
 	workload := workloadinterface.NewWorkloadObj(obj.GetObject())
@@ -977,8 +977,27 @@ func removeData(obj workloadinterface.IMetadata) map[string]map[string]struct{} 
 		removeConfigMapData(workload)
 		return nil
 	default:
-		return removePodData(workload)
+		if k8sinterface.IsTypeWorkload(obj.GetObject()) {
+			return removePodData(workload)
+		}
+		// Generic Kubernetes objects still carry fields that must not reach
+		// reports. Before IsTypeWorkload became pod-specific they took the same
+		// cleanup path as workloads, so keep the metadata/status guarantees
+		// without trying to inspect them for containers.
+		workload.RemoveAnnotation("kubectl.kubernetes.io/last-applied-configuration")
+		workloadinterface.RemoveFromMap(workload.GetObject(), "metadata", "managedFields")
+		workloadinterface.RemoveFromMap(workload.GetObject(), "status")
+		return nil
 	}
+}
+
+func isKubernetesObject(obj map[string]any) bool {
+	if obj == nil {
+		return false
+	}
+	apiVersion, apiVersionOK := obj["apiVersion"].(string)
+	kind, kindOK := obj["kind"].(string)
+	return apiVersionOK && apiVersion != "" && kindOK && kind != ""
 }
 
 // removeRelatedObjectsData cleans the objects a RegoResponseVectorObject
