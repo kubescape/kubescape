@@ -140,6 +140,7 @@ type ScanInfo struct {
 	UseFrom                   []string                               // Load framework from local file (instead of download). Use when running offline
 	UseDefault                bool                                   // Load framework from cached file (instead of download). Use when running offline
 	UseArtifactsFrom          string                                 // Load artifacts from local path. Use when running offline
+	ArtifactsFromCache        bool                                   // UseArtifactsFrom is a cache of downloaded artifacts, so the policies may be downloaded when it has no framework
 	ControlsVersion           string                                 // Pin the regolibrary release used to download policies (e.g. "v2.0.301"). Empty uses the latest release
 	ReleasedPolicyStore       *getter.DownloadReleasedPolicy         // Optional. A store of the released policies that the caller keeps across a series of scans, so that they, the control configuration, the exceptions and the attack tracks are downloaded once for the series and not once per scan. Used only by a scan of the release ControlsVersion names; any other scan makes its own
 	ScanContract              *reporthandlingv2.ScanContractMetadata // Selected repository scan contract provenance, populated only when --scan-contract is used
@@ -352,6 +353,11 @@ func (scanInfo *ScanInfo) Init(ctx context.Context, policyIdentifiers []PolicyId
 	// --use-artifacts-from both point at the local store on the offline HTTP handler path -
 	// and a repeated path costs an extra read and unmarshal per policy load.
 	scanInfo.UseFrom = unique(scanInfo.UseFrom)
+	// Without a local framework the scan would go on with a downloaded one, which
+	// is not what a directory of offline artifacts is for.
+	if scanInfo.UseArtifactsFrom != "" && !scanInfo.ArtifactsFromCache && len(scanInfo.UseFrom) == 0 {
+		return fmt.Errorf("no usable framework in artifacts directory %q: run 'kubescape download artifacts --output <dir>' to get one, or pass a framework file with --use-from", scanInfo.UseArtifactsFrom)
+	}
 	if scanInfo.ScanID == "" {
 		scanInfo.ScanID = uuid.NewString()
 	}
@@ -421,7 +427,15 @@ func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {
 		}
 		filePath := filepath.Join(scanInfo.UseArtifactsFrom, f.Name())
 		file, err := readArtifactFile(filePath)
-		if err == nil && isFrameworkFile(file) {
+		if err != nil {
+			// A mounted ConfigMap or Secret has a link to a directory next to its
+			// files, so only a regular file that cannot be read is worth a warning.
+			if !errors.Is(err, ErrArtifactFileNotRegular) {
+				logger.L().Ctx(ctx).Warning("skipping artifact file", helpers.String("path", filePath), helpers.Error(err))
+			}
+			continue
+		}
+		if isFrameworkFile(file) {
 			scanInfo.UseFrom = append(scanInfo.UseFrom, filePath)
 		}
 	}
@@ -443,7 +457,7 @@ func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {
 
 // isFrameworkFile reports whether data is a framework definition. A byte order
 // mark is accepted, as it is when the policy is loaded: skipping such a file
-// here would silently replace the user's framework with a downloaded one.
+// here would leave the user's framework out of the scan.
 func isFrameworkFile(data []byte) bool {
 	text, err := textencoding.DecodeBOM(data)
 	if err != nil {

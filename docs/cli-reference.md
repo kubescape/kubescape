@@ -110,7 +110,7 @@ kubescape scan [target] [flags]
 | `--max-db-age <duration>` | Maximum age of the vulnerability database before it is considered stale, e.g. `120h` or `168h`. Always warns; fails only with `--fail-on-stale-db`. `0` selects the default. An explicitly passed value, even `0`, wins over `KS_MAX_DB_AGE` | `120h` |
 | `--fail-on-stale-db` | Fail image scans when the vulnerability database is older than `--max-db-age` instead of only warning. When the database is updated, failing requires network access for the update check. An explicitly passed value, even `false`, wins over `KS_FAIL_ON_STALE_DB` | `false` |
 | `--submit` | Submit results to Kubescape SaaS | `false` |
-| `--use-artifacts-from <path>` | Load artifacts from local directory (offline mode) | - |
+| `--use-artifacts-from <path>` | Load artifacts from local directory (offline mode). The scan fails if the directory has no usable framework and `--use-from` does not name one. | - |
 | `--use-from <path>` | Load specific policy from path | - |
 | `--use-default` | Load the local policy object from the default path instead of downloading the latest | `false` |
 | `--values <path>` | Helm values file or URL to use when scanning a chart. Repeat, or separate with commas, for more than one | - |
