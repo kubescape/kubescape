@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
@@ -23,6 +24,7 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 	if err != nil {
 		return "", err
 	}
+	restoreJSONNumberLiterals(jsonAsString, documents)
 
 	if len(fixes) > 0 {
 		if documents.Len() != 1 {
@@ -50,34 +52,76 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 		return "", fmt.Errorf("error fixing JSON, %w", err)
 	}
 
+	layout := detectJSONLayout(jsonAsString)
+	indent := layout.indent
+	if layout.tabs {
+		// The encoder indents with spaces only: one space per level is turned
+		// into a tab below.
+		indent = 1
+	}
 	var fixed bytes.Buffer
 	printer := yqlib.NewPrinter(
-		yqlib.NewJSONEncoder(yqlib.JsonPreferences{Indent: detectJSONIndent(jsonAsString)}),
+		yqlib.NewJSONEncoder(yqlib.JsonPreferences{Indent: indent}),
 		yqlib.NewSinglePrinterWriter(&fixed),
 	)
 	if err := printer.PrintResults(fixedNodes); err != nil {
 		return "", fmt.Errorf("error encoding JSON, %w", err)
 	}
 
-	return fixed.String(), nil
+	return layout.apply(fixed.String()), nil
 }
 
-// detectJSONIndent reads the indentation of the first nested line so a fixed
-// file keeps the spacing it was written with. A minified document has none, and
-// re-encoding it pretty-printed is preferable to emitting a single line the
-// user then has to read.
-func detectJSONIndent(jsonAsString string) int {
+// jsonLayout is the whitespace a JSON manifest was written with: the indent
+// per nesting level, whether it is made of tabs, and the line break. JSON has
+// nothing else re-encoding could lose, so a fixed file keeps it all and only
+// the lines a fix changes differ from the original.
+type jsonLayout struct {
+	indent  int
+	tabs    bool
+	newline string
+}
+
+// detectJSONLayout reads the indentation of the first nested line and the
+// first line break. A minified document has neither, and re-encoding it
+// pretty-printed with LF line breaks is preferable to emitting a single line
+// the user then has to read.
+func detectJSONLayout(jsonAsString string) jsonLayout {
+	layout := jsonLayout{indent: defaultJSONIndent, newline: "\n"}
+	if i := strings.IndexByte(jsonAsString, '\n'); i > 0 && jsonAsString[i-1] == '\r' {
+		layout.newline = "\r\n"
+	}
 	for _, line := range strings.Split(jsonAsString, "\n") {
-		trimmed := strings.TrimLeft(line, " ")
+		line = strings.TrimSuffix(line, "\r")
+		trimmed := strings.TrimLeft(line, " \t")
 		if trimmed == "" || len(trimmed) == len(line) {
 			continue
 		}
-		if strings.HasPrefix(trimmed, "\t") {
-			return defaultJSONIndent
+		if line[0] == '\t' {
+			layout.tabs = true
+		} else if spaces := len(line) - len(strings.TrimLeft(line, " ")); spaces > 0 {
+			layout.indent = spaces
 		}
-		return len(line) - len(trimmed)
+		break
 	}
-	return defaultJSONIndent
+	return layout
+}
+
+// apply rewrites the encoder's output, indented with spaces (one per level
+// when the layout uses tabs) and broken with LF, in the layout. A JSON
+// encoder escapes line breaks inside strings, so every line break and every
+// line's leading spaces in its output are layout, never content.
+func (l jsonLayout) apply(encoded string) string {
+	if !l.tabs && l.newline == "\n" {
+		return encoded
+	}
+	lines := strings.Split(encoded, "\n")
+	if l.tabs {
+		for i, line := range lines {
+			trimmed := strings.TrimLeft(line, " ")
+			lines[i] = strings.Repeat("\t", len(line)-len(trimmed)) + trimmed
+		}
+	}
+	return strings.Join(lines, l.newline)
 }
 
 // isJSONSource reports whether a scanned file is JSON rather than YAML. The
@@ -126,4 +170,69 @@ func countDocumentsInString(ctx context.Context, filePath, content string) (int,
 		return 0, err
 	}
 	return documents.Len(), nil
+}
+
+// restoreJSONNumberLiterals gives every number of the decoded documents back
+// the text it has in the source. yq decodes a JSON number as a float64, which
+// rounds an integer above 2^53 (9007199254740993 becomes 9007199254740992) and
+// respells others (1e3 becomes 1000, 1.0 becomes 1), though no fix touches
+// them. Its JSON encoder writes an integer exactly and a fractional or
+// exponent literal verbatim, so with the source text the numbers a fix leaves
+// alone are written as they were.
+//
+// The source's numbers and the decoded tree's number nodes are both in
+// document order: mapping keys are strings, and yq keeps members and items in
+// source order. If the counts differ, the documents are left as decoded.
+func restoreJSONNumberLiterals(source string, documents *list.List) {
+	decoder := json.NewDecoder(strings.NewReader(source))
+	decoder.UseNumber()
+	var literals []string
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			break
+		}
+		if number, ok := token.(json.Number); ok {
+			literals = append(literals, number.String())
+		}
+	}
+
+	var numbers []*yqlib.CandidateNode
+	var collect func(node *yqlib.CandidateNode)
+	collect = func(node *yqlib.CandidateNode) {
+		switch node.Kind {
+		case yqlib.ScalarNode:
+			if node.Tag == "!!int" || node.Tag == "!!float" {
+				numbers = append(numbers, node)
+			}
+		case yqlib.MappingNode:
+			for i := 1; i < len(node.Content); i += 2 {
+				collect(node.Content[i])
+			}
+		case yqlib.SequenceNode:
+			for _, child := range node.Content {
+				collect(child)
+			}
+		}
+	}
+	for element := documents.Front(); element != nil; element = element.Next() {
+		collect(element.Value.(*yqlib.CandidateNode))
+	}
+	if len(numbers) != len(literals) {
+		return
+	}
+
+	for i, node := range numbers {
+		literal := literals[i]
+		if !strings.ContainsAny(literal, ".eE") {
+			// An integer beyond int64 can't be written exactly either way.
+			if _, err := strconv.ParseInt(literal, 10, 64); err != nil {
+				continue
+			}
+			node.Tag = "!!int"
+		} else {
+			node.Tag = "!!float"
+		}
+		node.Value = literal
+	}
 }

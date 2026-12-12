@@ -77,22 +77,24 @@ func TestApplyFixToJSONContentRejectsMalformedInput(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestDetectJSONIndent(t *testing.T) {
+func TestDetectJSONLayout(t *testing.T) {
 	tests := []struct {
 		name string
 		in   string
-		want int
+		want jsonLayout
 	}{
-		{name: "two spaces", in: "{\n  \"a\": 1\n}", want: 2},
-		{name: "four spaces", in: "{\n    \"a\": 1\n}", want: 4},
-		{name: "tabs fall back to the default", in: "{\n\t\"a\": 1\n}", want: defaultJSONIndent},
-		{name: "minified falls back to the default", in: `{"a":1}`, want: defaultJSONIndent},
-		{name: "empty falls back to the default", in: "", want: defaultJSONIndent},
+		{name: "two spaces", in: "{\n  \"a\": 1\n}", want: jsonLayout{indent: 2, newline: "\n"}},
+		{name: "four spaces", in: "{\n    \"a\": 1\n}", want: jsonLayout{indent: 4, newline: "\n"}},
+		{name: "tabs", in: "{\n\t\"a\": 1\n}", want: jsonLayout{indent: defaultJSONIndent, tabs: true, newline: "\n"}},
+		{name: "CRLF line breaks", in: "{\r\n    \"a\": 1\r\n}\r\n", want: jsonLayout{indent: 4, newline: "\r\n"}},
+		{name: "tabs and CRLF line breaks", in: "{\r\n\t\"a\": 1\r\n}", want: jsonLayout{indent: defaultJSONIndent, tabs: true, newline: "\r\n"}},
+		{name: "minified falls back to the default", in: `{"a":1}`, want: jsonLayout{indent: defaultJSONIndent, newline: "\n"}},
+		{name: "empty falls back to the default", in: "", want: jsonLayout{indent: defaultJSONIndent, newline: "\n"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, detectJSONIndent(tt.in))
+			assert.Equal(t, tt.want, detectJSONLayout(tt.in))
 		})
 	}
 }

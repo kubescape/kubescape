@@ -20,14 +20,19 @@ func (b fixtureBinder) Domain(source string, limit int) Domain {
 		return Domain{Complete: false, Reason: "fixture_collection_incomplete"}
 	}
 	actor := map[string]any{"subject": map[string]any{"username": "actor"}, "namespace": "tenant-a"}
-	operator := map[string]any{"resource_ref": map[string]any{"kind": "ServiceAccount", "namespace": "operators", "name": "controller"}}
+	operator := map[string]any{
+		"kind": "ServiceAccount", "namespace": "operators", "name": "controller",
+		"resource_ref": map[string]any{"kind": "ServiceAccount", "namespace": "operators", "name": "controller"},
+	}
 	crd := map[string]any{"resource_ref": map[string]any{"kind": "CustomResourceDefinition", "name": "widgets.example.io"}}
 	podA := map[string]any{"resource_ref": map[string]any{"kind": "Pod", "namespace": "app", "name": "a"}}
 	podB := map[string]any{"resource_ref": map[string]any{"kind": "Pod", "namespace": "app", "name": "b"}}
 	service := map[string]any{"resource_ref": map[string]any{"kind": "Service", "namespace": "app", "name": "public"}}
 	values := map[string][]any{
 		"rbac.subjects":                {actor},
+		"rbac.subjectIdentities":       {actor},
 		"rbac.serviceAccounts":         {operator},
+		"rbac.namespaces":              {map[string]any{"namespace": "tenant-a"}},
 		"crd.namespacedKinds":          {crd},
 		"network.podPairs":             {map[string]any{"source": podA, "target": podB}},
 		"network.podDeclaredPortFlows": {map[string]any{"source": podA, "target": podB, "port": int64(8443), "protocol": "TCP"}},

@@ -2,6 +2,7 @@ package attackscenario
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
@@ -23,6 +25,253 @@ func TestKubescapeRuntimeFailsClosedWithoutSession(t *testing.T) {
 	}
 	if domain := runtime.Domain("network.podPairs", 100); domain.Complete {
 		t.Fatalf("nil session domain unexpectedly complete: %+v", domain)
+	}
+}
+
+func TestKubescapeRuntimeRejectsWideResourceInventoryBeforeAdapters(t *testing.T) {
+	resources := make(map[string]workloadinterface.IMetadata, maxAttackScenarioResources+1)
+	for i := 0; i <= maxAttackScenarioResources; i++ {
+		resources[fmt.Sprintf("resource-%05d", i)] = nil
+	}
+
+	runtime := NewKubescapeRuntime(&cautils.OPASessionObj{AllResources: resources})
+	if len(runtime.resources) != 0 {
+		t.Fatalf("runtime retained %d oversized resources", len(runtime.resources))
+	}
+	if runtime.rbac != nil || runtime.network != nil || runtime.inputs.ExposureIndex != nil || len(runtime.tokenBindings) != 0 {
+		t.Fatalf("oversized snapshot initialized adapters: rbac=%v network=%v exposure=%v tokenBindings=%d", runtime.rbac != nil, runtime.network != nil, runtime.inputs.ExposureIndex != nil, len(runtime.tokenBindings))
+	}
+	for provider, readiness := range runtime.readiness {
+		if readiness.Status != ProviderUnavailable || readiness.Reason != "resource_inventory_too_wide" {
+			t.Fatalf("readiness[%q] = %+v, want unavailable oversized-inventory reason", provider, readiness)
+		}
+	}
+	got := runtime.Evaluate("rbac.directlyAllows", nil)
+	if got.Value != Unknown || got.Status != StatusInputMissing || got.Reason != "resource_inventory_too_wide" {
+		t.Fatalf("oversized snapshot result = %+v, want bounded UNKNOWN", got)
+	}
+}
+
+func TestKubescapeRuntimeRejectedInventoryCannotBecomeFalseNegative(t *testing.T) {
+	resources := make(map[string]workloadinterface.IMetadata, maxAttackScenarioResources+1)
+	for i := 0; i <= maxAttackScenarioResources; i++ {
+		resources[fmt.Sprintf("resource-%05d", i)] = nil
+	}
+	session := &cautils.OPASessionObj{AllResources: resources, ListedGVRs: map[string]bool{}}
+	assertRejectedInventoryDomainsAndScenario(t, session, "resource_inventory_too_wide")
+}
+
+func TestKubescapeRuntimeRejectedObjectInventoryCannotBecomeFalseNegative(t *testing.T) {
+	wide := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Namespace",
+		"metadata": map[string]any{"name": "wide"},
+		"payload":  make([]any, maxAttackScenarioResourceObjectNodes+1),
+	})
+	session := &cautils.OPASessionObj{
+		AllResources: map[string]workloadinterface.IMetadata{"wide": wide},
+		ListedGVRs:   map[string]bool{},
+	}
+	assertRejectedInventoryDomainsAndScenario(t, session, "resource_object_inventory_too_wide")
+}
+
+func assertRejectedInventoryDomainsAndScenario(t *testing.T, session *cautils.OPASessionObj, reason string) {
+	t.Helper()
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	runtime := newFullRuntime(session)
+
+	for _, source := range []string{"rbac.subjects", "rbac.serviceAccounts", "rbac.namespaces"} {
+		domain := runtime.Domain(source, 10)
+		if domain.Complete || !domain.Truncated || domain.Reason != reason || len(domain.Values) != 0 {
+			t.Fatalf("%s rejected-inventory domain = %#v, want bounded incomplete domain", source, domain)
+		}
+	}
+
+	definitions, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scenario *Definition
+	for i := range definitions {
+		if definitions[i].Name == "workload-creation-through-secret-reader" {
+			scenario = &definitions[i]
+			break
+		}
+	}
+	if scenario == nil {
+		t.Fatal("workload-creation-through-secret-reader scenario not found")
+	}
+	report := Evaluate([]Definition{*scenario}, runtime, runtime, Options{}, "", "")
+	if len(report.Results) != 1 || report.Results[0].Verdict != Unknown.String() || report.Results[0].Reason != "binding_domain_incomplete" {
+		t.Fatalf("rejected-inventory scenario results = %#v, want one UNKNOWN binding-domain result", report.Results)
+	}
+}
+
+func TestKubescapeRuntimeAcceptsResourceInventoryAtBoundary(t *testing.T) {
+	resources := make(map[string]workloadinterface.IMetadata, maxAttackScenarioResources)
+	for i := 0; i < maxAttackScenarioResources; i++ {
+		resources[fmt.Sprintf("resource-%05d", i)] = nil
+	}
+
+	runtime := NewKubescapeRuntime(&cautils.OPASessionObj{AllResources: resources})
+	if len(runtime.resources) != maxAttackScenarioResources {
+		t.Fatalf("runtime retained %d resources at boundary, want %d", len(runtime.resources), maxAttackScenarioResources)
+	}
+	for provider, readiness := range runtime.readiness {
+		if readiness.Reason == "resource_inventory_too_wide" {
+			t.Fatalf("readiness[%q] rejected boundary-sized inventory: %+v", provider, readiness)
+		}
+	}
+}
+
+func TestKubescapeRuntimeRejectsWideNamespaceLabelsBeforeAdapters(t *testing.T) {
+	labels := make(map[string]any, maxAttackScenarioResourceObjectNodes+1)
+	for i := 0; i <= maxAttackScenarioResourceObjectNodes; i++ {
+		labels[fmt.Sprintf("label-%05d", i)] = "value"
+	}
+	resource := testResource(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Namespace",
+		"metadata": map[string]any{
+			"name":   "wide-labels",
+			"labels": labels,
+		},
+	})
+	assertWideResourceObjectRejected(t, resource)
+}
+
+func TestKubescapeRuntimeRejectsWideSpecSliceBeforeAdapters(t *testing.T) {
+	containers := make([]any, maxAttackScenarioResourceObjectNodes+1)
+	resource := testResource(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]any{"namespace": "default", "name": "wide-spec"},
+		"spec":       map[string]any{"containers": containers},
+	})
+	assertWideResourceObjectRejected(t, resource)
+}
+
+func TestResourceObjectBudgetCountsNestedTypedStructsLikeMaps(t *testing.T) {
+	type typedSpec struct {
+		Containers []any `json:"containers"`
+		Ignored    []any `json:"ignored,omitempty"`
+		hidden     []any
+	}
+
+	wide := make([]any, maxAttackScenarioResourceObjectNodes+1)
+	typed := map[string]any{"spec": typedSpec{Containers: wide, hidden: wide}}
+	unstructured := map[string]any{"spec": map[string]any{"containers": wide}}
+	if resourceObjectWithinBudget(typed) || resourceObjectWithinBudget(unstructured) {
+		t.Fatal("typed and map forms must both reject the same wide nested slice")
+	}
+
+	smallTyped := map[string]any{"spec": typedSpec{Containers: []any{"one", "two"}}}
+	smallMap := map[string]any{"spec": map[string]any{"containers": []any{"one", "two"}}}
+	if !resourceObjectWithinBudget(smallTyped) || !resourceObjectWithinBudget(smallMap) {
+		t.Fatal("typed and map forms must both accept the same small nested slice")
+	}
+}
+
+func TestResourceObjectBudgetTraversesTypedKubernetesStructWithoutPanic(t *testing.T) {
+	typed := map[string]any{
+		"spec": corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "app",
+				Env:  make([]corev1.EnvVar, maxAttackScenarioResourceObjectNodes+1),
+			}},
+		},
+	}
+	if resourceObjectWithinBudget(typed) {
+		t.Fatal("typed PodSpec hid an oversized nested Env slice")
+	}
+}
+
+func TestKubescapeRuntimeAcceptsResourceObjectAtNodeBoundary(t *testing.T) {
+	resource := testResource(map[string]any{
+		"payload": make([]any, maxAttackScenarioResourceObjectNodes-1),
+	})
+	session := &cautils.OPASessionObj{AllResources: map[string]workloadinterface.IMetadata{"boundary": resource}}
+
+	runtime := NewKubescapeRuntime(session)
+	if len(runtime.resources) != 1 {
+		t.Fatalf("runtime retained %d boundary-sized objects, want 1", len(runtime.resources))
+	}
+	for provider, readiness := range runtime.readiness {
+		if readiness.Reason == "resource_object_inventory_too_wide" {
+			t.Fatalf("readiness[%q] rejected boundary-sized object: %+v", provider, readiness)
+		}
+	}
+}
+
+func TestResourceObjectBudgetRejectsCycleAndAcceptsSharedValue(t *testing.T) {
+	cycle := map[string]any{}
+	cycle["self"] = cycle
+	if resourceObjectWithinBudget(cycle) {
+		t.Fatal("cyclic resource object unexpectedly passed the depth bound")
+	}
+
+	shared := map[string]any{"value": "same"}
+	if !resourceObjectWithinBudget(map[string]any{"first": shared, "second": shared}) {
+		t.Fatal("small shared resource value unexpectedly exhausted the node budget")
+	}
+}
+
+func TestResourceObjectAggregateAcceptsMaximumMinimalInventory(t *testing.T) {
+	minimal := testResource(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ServiceAccount",
+		"metadata":   map[string]any{"name": "minimal"},
+	})
+	resources := make(map[string]workloadinterface.IMetadata, maxAttackScenarioResources)
+	for i := 0; i < maxAttackScenarioResources; i++ {
+		resources[fmt.Sprintf("resource-%05d", i)] = minimal
+	}
+	if !resourceObjectsWithinBudget(resources) {
+		t.Fatal("maximum-count minimal resource inventory unexpectedly exhausted the aggregate budget")
+	}
+}
+
+func TestKubescapeRuntimeRejectsTwoIndividuallyValidObjectsOneOverAggregate(t *testing.T) {
+	half := maxAttackScenarioResourceObjectTotalNodes / 2
+	first := testResource(map[string]any{"payload": make([]any, half-1)})
+	second := testResource(map[string]any{"payload": make([]any, half)})
+	if !resourceObjectWithinBudget(first.GetObject()) || !resourceObjectWithinBudget(second.GetObject()) {
+		t.Fatal("test objects must each fit the per-object budget")
+	}
+	assertWideResourceObjectsRejected(t, map[string]workloadinterface.IMetadata{"first": first, "second": second})
+}
+
+func TestResourceObjectAggregateCountsSharedValueAcrossResources(t *testing.T) {
+	shared := testResource(map[string]any{
+		"payload": make([]any, maxAttackScenarioResourceObjectTotalNodes/2),
+	})
+	resources := map[string]workloadinterface.IMetadata{"first": shared, "second": shared}
+	if resourceObjectsWithinBudget(resources) {
+		t.Fatal("shared resource object was not charged for each resource entry")
+	}
+}
+
+func assertWideResourceObjectRejected(t *testing.T, resource workloadinterface.IMetadata) {
+	t.Helper()
+	assertWideResourceObjectsRejected(t, map[string]workloadinterface.IMetadata{"wide": resource})
+}
+
+func assertWideResourceObjectsRejected(t *testing.T, resources map[string]workloadinterface.IMetadata) {
+	t.Helper()
+	runtime := NewKubescapeRuntime(&cautils.OPASessionObj{AllResources: resources})
+	if len(runtime.resources) != 0 {
+		t.Fatalf("runtime retained %d resources after oversized object", len(runtime.resources))
+	}
+	if runtime.rbac != nil || runtime.network != nil || runtime.inputs.ExposureIndex != nil || len(runtime.tokenBindings) != 0 {
+		t.Fatalf("oversized object initialized adapters: rbac=%v network=%v exposure=%v tokenBindings=%d", runtime.rbac != nil, runtime.network != nil, runtime.inputs.ExposureIndex != nil, len(runtime.tokenBindings))
+	}
+	for provider, readiness := range runtime.readiness {
+		if readiness.Status != ProviderUnavailable || readiness.Reason != "resource_object_inventory_too_wide" {
+			t.Fatalf("readiness[%q] = %+v, want unavailable oversized-object reason", provider, readiness)
+		}
+	}
+	got := runtime.Evaluate("rbac.directlyAllows", nil)
+	if got.Value != Unknown || got.Status != StatusInputMissing || got.Reason != "resource_object_inventory_too_wide" {
+		t.Fatalf("oversized object result = %+v, want bounded UNKNOWN", got)
 	}
 }
 
@@ -1425,6 +1674,115 @@ func TestPosturePassIsUnknownWithDegradedPolicyInputs(t *testing.T) {
 				t.Fatalf("degraded posture pass = %+v, want UNKNOWN", got)
 			}
 		})
+	}
+}
+
+func TestKubescapeRuntimeRejectsWideRBACSubjectInventoryBeforeIndexing(t *testing.T) {
+	subjects := func(count int) []any {
+		values := make([]any, count)
+		for i := range values {
+			values[i] = map[string]any{"kind": "User", "name": "duplicate"}
+		}
+		return values
+	}
+	binding := func(kind, name string, entries []any) workloadinterface.IMetadata {
+		object := map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1", "kind": kind,
+			"metadata": map[string]any{"name": name},
+			"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "reader"},
+			"subjects": entries,
+		}
+		if kind == "RoleBinding" {
+			object["metadata"].(map[string]any)["namespace"] = "team"
+		}
+		return testResource(object)
+	}
+
+	tests := []struct {
+		name      string
+		resources func() []workloadinterface.IMetadata
+	}{
+		{
+			name: "single binding duplicate subjects",
+			resources: func() []workloadinterface.IMetadata {
+				return []workloadinterface.IMetadata{binding("RoleBinding", "wide", subjects(maxAttackScenarioRBACBindingSubjectEntries+1))}
+			},
+		},
+		{
+			name: "many bindings aggregate subjects",
+			resources: func() []workloadinterface.IMetadata {
+				const subjectsPerBinding = 64
+				bindingCount := maxAttackScenarioRBACBindingSubjectEntries/subjectsPerBinding + 1
+				resources := make([]workloadinterface.IMetadata, 0, bindingCount)
+				for i := 0; i < bindingCount; i++ {
+					resources = append(resources, binding("ClusterRoleBinding", fmt.Sprintf("wide-%03d", i), subjects(subjectsPerBinding)))
+				}
+				return resources
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			session := testSession(test.resources()...)
+			markListed(session, rbacRequirements...)
+			runtime := newFullRuntime(session)
+
+			if runtime.rbac != nil {
+				t.Fatal("wide RBAC subject inventory constructed an index")
+			}
+			if runtime.rbacUnavailableReason != "rbac_subject_inventory_too_wide" {
+				t.Fatalf("RBAC unavailable reason = %q", runtime.rbacUnavailableReason)
+			}
+			result := runtime.Evaluate("rbac.directlyAllows", map[string]any{
+				"subject": map[string]any{"kind": "User", "name": "duplicate"},
+				"verb":    "get", "resource": "secrets",
+			})
+			if result.Value != Unknown || result.Status != StatusInputMissing || result.Reason != "rbac_subject_inventory_too_wide" {
+				t.Fatalf("wide RBAC fact = %#v, want bounded UNKNOWN", result)
+			}
+			directEscalation := runtime.Evaluate("rbac.directEscalationAllows", map[string]any{
+				"subject":   map[string]any{"kind": "User", "name": "duplicate"},
+				"primitive": "bind-verb", "verb": "get", "resource": "secrets",
+			})
+			if directEscalation.Value != Unknown || directEscalation.Status != StatusInputMissing || directEscalation.Reason != "rbac_subject_inventory_too_wide" {
+				t.Fatalf("wide RBAC direct-escalation fact = %#v, want inherited bounded UNKNOWN", directEscalation)
+			}
+			if readiness := runtime.readiness["rbac.directEscalationAllows"]; readiness.Status != ProviderUnavailable || readiness.Reason != "rbac_subject_inventory_too_wide" {
+				t.Fatalf("direct-escalation readiness = %#v, want inherited RBAC-index reason", readiness)
+			}
+			domain := runtime.Domain("rbac.subjects", 10)
+			if domain.Complete || !domain.Truncated || domain.Reason != "rbac_subject_domain_budget_reached" || len(domain.Values) != 0 {
+				t.Fatalf("wide RBAC domain = %#v, want bounded domain truncation", domain)
+			}
+		})
+	}
+}
+
+func TestKubescapeRuntimeRBACSubjectPreflightPreservesSmallSnapshot(t *testing.T) {
+	role := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+		"metadata": map[string]any{"namespace": "team", "name": "reader"},
+		"rules":    []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"secrets"}, "verbs": []any{"get"}}},
+	})
+	binding := testResource(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+		"metadata": map[string]any{"namespace": "team", "name": "reader"},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "reader"},
+		"subjects": []any{map[string]any{"kind": "User", "name": "reader"}},
+	})
+	session := testSession(role, binding)
+	markListed(session, rbacRequirements...)
+	runtime := newFullRuntime(session)
+	if runtime.rbac == nil || runtime.rbacUnavailableReason != "" {
+		t.Fatalf("small RBAC snapshot rejected: index=%v reason=%q", runtime.rbac, runtime.rbacUnavailableReason)
+	}
+	result := runtime.Evaluate("rbac.directlyAllows", map[string]any{
+		"subject": map[string]any{"kind": "User", "name": "reader"},
+		"verb":    "get", "resource": "secrets", "namespace": "team",
+	})
+	if result.Value != True {
+		t.Fatalf("small RBAC snapshot = %#v, want TRUE", result)
 	}
 }
 

@@ -42,6 +42,8 @@ kubectl get workloadconfigurationscansummaries -A
 
 Configuration scans are stored as summaries (`list_configuration_security_scan_summaries`). The full scan manifests (`list_configuration_security_scan_manifests`, `get_configuration_security_scan_manifest`) are stored only when continuous scanning is enabled with `--set capabilities.continuousScan=enable`.
 
+*(Note: `scan_image` runs on-demand container image vulnerability scans against remote registries without requiring a Kubernetes cluster or the Kubescape Operator.)*
+
 ## Starting the MCP Server
 
 ```bash
@@ -332,7 +334,9 @@ Each finding gets points for five signals, as described in the [Fix What Matters
 
 A workload's score is the score of its most urgent finding. Ties are broken by severity and then by namespace, kind and name, so the order is the same on every call. A signal that cannot be determined is `unknown`, gets middle points and carries a `reason`. It is never reported as safe. Known-exploited (KEV) and EPSS data are not stored in the cluster yet, so the response lists `exploited` under `signals_not_used`.
 
-"Loaded" pairs each workload container's filtered report with the full report of its image. A vulnerability is `yes` when the filtered report has it, `no` when only the full report has it and runtime profiling is complete, and `unknown` while profiling is still running or when relevancy is turned off. With relevancy off, and before a container's runtime profile is ready, Kubescape stores only the image's report, which names no workload; the workload's `VulnerabilityManifestSummary` links it to that report, and its findings are `unknown`. An `unknown` finding carries `loaded_reason`, which says which case applies.
+"Loaded" pairs each workload container's filtered report with the full report of its image. A vulnerability is `yes` when the filtered report has it, `no` when only the full report has it and runtime profiling is complete, and `unknown` while profiling is still running or when relevancy is turned off. A package is the same in both reports when its CVE, name, version, type and PURL match, so two packages that differ only in their PURL (two Maven artifacts in different groups, say) get their own findings. A vulnerability only the filtered report holds (from a scan with a newer database, say) is ranked as `yes`. If the two reports name a package with different PURLs, or one of them without a PURL, the filtered report's entry is `yes` and the full report's entry is `unknown`, because the reports may come from scans that write PURLs differently. With relevancy off, and before a container's runtime profile is ready, Kubescape stores only the image's report, which names no workload; the workload's `VulnerabilityManifestSummary` links it to that report, and its findings are `unknown`. An `unknown` finding carries `loaded_reason`, which says which of these cases applies.
+
+Three filters narrow the answer to findings the caller can act on now. `loaded_only` keeps findings whose package is loaded (`yes`) and `unknown`, and drops `no`: a running profile is not proof the package is unused. `fixable_only` keeps findings with a fixed version. `exposure` keeps only workloads whose exposure is one of the given values. Findings are filtered before ranking and workloads after, so `counts`, `total` and `top_findings` all describe the filtered result, and a workload left without findings drops out. A filter that matches nothing is an empty, successful answer. `scope` lists the filters that were used.
 
 Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked. A workload with a confirmed external path is `external` in both cases.
 
@@ -341,6 +345,9 @@ Exposure is `unknown`, with a `reason`, when a source of external exposure could
 |-----------|------|----------|-------------|
 | `namespace` | string | No | Only rank workloads in this namespace (default: cluster-wide) |
 | `min_severity` | string | No | Lowest severity to consider: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `exposure` | string | No | Only rank workloads with these exposure values, comma-separated: `external`, `open`, `unknown`, `isolated` |
+| `loaded_only` | boolean | No | Only count findings whose package is loaded; `unknown` is kept because it is not proof the package is unused |
+| `fixable_only` | boolean | No | Only count findings with a fixed version |
 | `limit` | number | No | Workloads to return, 1 to 50 (default 10) |
 | `top_findings` | number | No | Findings to list per workload, 0 to 20 (default 3). The `findings` counts always cover every finding. |
 
@@ -777,6 +784,21 @@ Scan a Kubernetes YAML or JSON manifest string in memory for security misconfigu
 | `exclude_kinds` | string | No | Comma-separated Kubernetes resource kinds to exclude (optional, case-insensitive; e.g. `"Job,CronJob"`) |
 | `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional, e.g. `"C-0012,C-0017"`) |
 | `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
+
+#### `scan_image`
+
+Run an on-demand container image vulnerability scan against a remote registry image without requiring a running Kubernetes cluster or the Kubescape Operator. Local filesystem paths and non-registry archive/SBOM/PURL/CPE inputs are rejected. Explicit registry credentials from server environment variables (`KUBESCAPE_REGISTRY_USERNAME`, `KUBESCAPE_REGISTRY_PASSWORD`, `KUBESCAPE_REGISTRY_TOKEN`) are only applied when bound to `KUBESCAPE_REGISTRY_AUTHORITY`; other registries use the Docker keychain or anonymous access. `KS_GRYPE_LISTING_URL` / `GRYPE_DB_LISTING_URL` can point to an air-gapped vulnerability DB mirror.
+
+When `async` is `true` (or when a scan exceeds the short synchronous wait window), `scan_image` returns `"status": "running"` with a `scan_id`. Pass that `scan_id` to `get_scan_results` with `offset` and `limit` to poll for completion and page through filtered vulnerabilities. Explicit `async: true` requests require an active MCP session (ownerless callers receive `INVALID_ARGUMENT` when `async` is `true`). If a scan result exceeds the 32 MiB result cache budget, `get_scan_results` returns summary totals and `pagination_warning` without vulnerability pages or `next_offset`; retry with a higher `min_severity` or with `only_fixable` enabled to narrow the result set.
+
+| Parameter | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `image` | string | Yes | Registry image reference (e.g. `"python:3.11-slim"`) |
+| `platform` | string | No | Target OCI platform (e.g. `"linux/amd64"`, `"linux/arm64"`, `"arm64"`) |
+| `min_severity` | string | No | Minimum vulnerability severity: `Critical`, `High`, `Medium`, `Low`, `Negligible` (default `High`) |
+| `only_fixable` | boolean | No | Only include vulnerabilities that have a fixed version (default `false`) |
+| `limit` | number | No | Maximum number of vulnerabilities to return in `scan_image`'s initial completed response, 1–100 (default `100`). When polling via `get_scan_results`, pass `limit` separately on every `get_scan_results` call (omitting it defaults to `100`). |
+| `async` | boolean | No | Return a `scan_id` immediately and retrieve results via `get_scan_results` (default `false`) |
 
 ### Live Scanning Tools
 

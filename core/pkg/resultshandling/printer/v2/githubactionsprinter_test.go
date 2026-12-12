@@ -150,7 +150,7 @@ func TestGitHubActionsPrinter_GoldenAnnotation(t *testing.T) {
 
 	lines := strings.Split(strings.TrimRight(output, "\n"), "\n")
 	require.NotEmpty(t, lines)
-	wantMsg := fmt.Sprintf("High severity finding on apps/v1/Deployment/default/demo. Remediation: https://hub.armosec.io/docs/c-0057%%0AFailed paths:%%0Aspec.template.spec.containers[0].securityContext.privileged=false")
+	wantMsg := fmt.Sprintf("High severity finding on apps/v1/Deployment/default/demo. Remediation: https://kubescape.io/docs/controls/c-0057/%%0AFailed paths:%%0Aspec.template.spec.containers[0].securityContext.privileged=false")
 	assert.Equal(t,
 		fmt.Sprintf("::error file=deploy.yaml,line=%d,title=C-0057 Privileged container::%s",
 			privilegedLine, wantMsg),

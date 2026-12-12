@@ -169,3 +169,54 @@ func TestGenerateImageStepSummary_TruncatesWithinBudget(t *testing.T) {
 	assert.Contains(t, truncated, "entries omitted")
 	assert.Empty(t, generateImageStepSummary(counts, findings, 0))
 }
+
+func TestGitHubActionsPrinter_ImageScanNilWriterReturnsError(t *testing.T) {
+	gp := NewGitHubActionsPrinter()
+	require.Nil(t, gp.writer)
+
+	var err error
+	require.NotPanics(t, func() {
+		err = gp.ActionPrint(context.Background(), nil, []cautils.ImageScanData{{Image: "app:1.0"}})
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "output writer is nil")
+}
+
+func TestGitHubActionsPrinter_ImageScanTruncatesExistingOutputFile(t *testing.T) {
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "github-actions.txt")
+	staleTail := strings.Repeat("STALE_BYTES_FROM_LONGER_PRIOR_REPORT\n", 20)
+	require.NoError(t, os.WriteFile(outPath, []byte(staleTail), 0o600))
+
+	gp := NewGitHubActionsPrinter()
+	gp.stepSummaryPath = ""
+	require.NoError(t, gp.SetWriter(context.Background(), outPath))
+	require.NoError(t, gp.ActionPrint(context.Background(), nil, []cautils.ImageScanData{{Image: "distroless:latest"}}))
+	require.NoError(t, gp.CloseWriter())
+
+	raw, err := os.ReadFile(outPath)
+	require.NoError(t, err)
+	got := string(raw)
+	assert.Contains(t, got, "Kubescape: 0 of 0 High/Critical vulnerability(ies) annotated")
+	assert.NotContains(t, got, "STALE_BYTES_FROM_LONGER_PRIOR_REPORT")
+}
+
+func TestGitHubActionsPrinter_CombinedScanPreservesExistingOutputFile(t *testing.T) {
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "github-actions.txt")
+	const originalContent = "EXISTING_REPORT_MUST_NOT_BE_TRUNCATED"
+	require.NoError(t, os.WriteFile(outPath, []byte(originalContent), 0o600))
+
+	gp := NewGitHubActionsPrinter()
+	require.NoError(t, gp.SetWriter(context.Background(), outPath))
+	t.Cleanup(func() { _ = gp.CloseWriter() })
+
+	session := ghSessionFixture(t, "C-0057", 9.0)
+	err := gp.ActionPrint(context.Background(), session, []cautils.ImageScanData{{Image: "nginx:1.27"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "github-actions requires separate posture and image scans")
+
+	raw, err := os.ReadFile(outPath)
+	require.NoError(t, err)
+	assert.Equal(t, originalContent, string(raw))
+}

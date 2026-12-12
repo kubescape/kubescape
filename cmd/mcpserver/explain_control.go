@@ -764,6 +764,14 @@ func getFilePathAndIndex(filePathWithIndex string) (string, int, error) {
 
 	filePath := filePathWithIndex[:lastColon]
 	indexStr := filePathWithIndex[lastColon+1:]
+	if indexStr == "" {
+		return "", 0, fmt.Errorf("empty document index in %q", filePathWithIndex)
+	}
+	for i := 0; i < len(indexStr); i++ {
+		if indexStr[i] < '0' || indexStr[i] > '9' {
+			return "", 0, fmt.Errorf("invalid document index %q", indexStr)
+		}
+	}
 
 	documentIndex, err := strconv.Atoi(indexStr)
 	if err != nil {

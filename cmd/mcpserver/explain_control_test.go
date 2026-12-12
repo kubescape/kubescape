@@ -1740,3 +1740,15 @@ func TestExplainControl_PreservesDistinctPaddedCatalogControlIDs(t *testing.T) {
 		}
 	})
 }
+
+func TestGetFilePathAndIndex(t *testing.T) {
+	path, idx, err := getFilePathAndIndex("deploy.yaml:0")
+	require.NoError(t, err)
+	assert.Equal(t, "deploy.yaml", path)
+	assert.Equal(t, 0, idx)
+
+	for _, invalid := range []string{"deploy.yaml:-1", "deploy.yaml:+0", "deploy.yaml:", "deploy.yaml"} {
+		_, _, err := getFilePathAndIndex(invalid)
+		require.Error(t, err, "expected error for %q", invalid)
+	}
+}

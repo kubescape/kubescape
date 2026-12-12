@@ -596,6 +596,15 @@ func (b *builder) addEscalationEdge(sa, clusterAdmin Node) {
 // AnalyzeEscalation counted, without assuming the result carries any
 // escalation steps.
 func escalationEvidence(idx *rbacgraph.Index, res rbacgraph.EscalationResult) string {
+	if res.ClusterAdminPath != nil && len(res.ClusterAdminPath.Edges) > 0 {
+		if len(res.ClusterAdminPath.Edges) == 1 {
+			e := res.ClusterAdminPath.Edges[0]
+			if e.Unbounded && provesClusterAdmin(e) {
+				return fmt.Sprintf("%s via %s: %s", res.Start, e.Primitive, e.Detail)
+			}
+		}
+		return "RBAC escalation: " + escalationSteps(res.ClusterAdminPath.Edges)
+	}
 	// An unbounded cluster-wide finding Start holds itself.
 	var reachedFinding *rbacgraph.UnboundedFinding
 	for i, u := range res.Unbounded {
@@ -624,6 +633,9 @@ func escalationEvidence(idx *rbacgraph.Index, res rbacgraph.EscalationResult) st
 			}
 		}
 		return fmt.Sprintf("%s via %s: %s", reachedFinding.Subject, reachedFinding.Edge.Primitive, reachedFinding.Edge.Detail)
+	}
+	if len(res.Granted) > 0 {
+		return fmt.Sprintf("%s via %s: %s", res.Granted[0].Subject, res.Granted[0].Edge.Primitive, res.Granted[0].Edge.Detail)
 	}
 	return "bound to cluster-admin-equivalent rules (directly or via granted rules)"
 }

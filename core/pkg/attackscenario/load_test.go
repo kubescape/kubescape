@@ -85,9 +85,17 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
+		"cluster-role-escalation-and-binding",
+		"constrained-impersonation-to-workload-execution",
 		"failed-control-on-exposed-service",
+		"high-privilege-binding-to-secret-read",
+		"multinode-workload-to-secret-read",
+		"role-rules-mutation-to-secret-read",
+		"scheduled-workload-to-secret-read",
 		"secret-read-via-operator",
+		"service-account-token-mint-to-secret-read",
 		"service-account-token-pivot",
+		"workload-creation-through-secret-reader",
 	}
 	if len(defs) != len(want) {
 		t.Fatalf("got %d builtins, want %d", len(defs), len(want))
@@ -102,8 +110,13 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("builtin names = %v, want %v", got, want)
 	}
-	if defs[1].Ceiling != Unknown || defs[0].Ceiling != True || defs[2].Ceiling != Unknown {
-		t.Fatalf("unexpected ceilings: %s, %s, %s", defs[0].Ceiling, defs[1].Ceiling, defs[2].Ceiling)
+	ceilings := map[string]Value{}
+	for _, def := range defs {
+		ceilings[def.Name] = def.Ceiling
+	}
+	if ceilings["secret-read-via-operator"] != Unknown || ceilings["service-account-token-pivot"] != Unknown ||
+		ceilings["cluster-role-escalation-and-binding"] != True || ceilings["workload-creation-through-secret-reader"] != True {
+		t.Fatalf("unexpected ceilings: %#v", ceilings)
 	}
 	var schema map[string]any
 	if err := json.Unmarshal(Schema(), &schema); err != nil {

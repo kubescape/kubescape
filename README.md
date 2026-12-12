@@ -502,7 +502,7 @@ helm upgrade --install kubescape kubescape/kubescape-operator \
 | IDE | Extension |
 |-----|-----------|
 | **VS Code** | [Kubescape Extension](https://marketplace.visualstudio.com/items?itemName=kubescape.kubescape) |
-| **Lens** | [Kubescape Lens Extension](https://github.com/armosec/lens-kubescape) |
+| **Lens** | [Kubescape Lens Extension](https://github.com/kubescape/lens-extension) |
 
 ### AI Agents
 

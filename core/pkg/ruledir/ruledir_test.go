@@ -5,8 +5,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/encoding/unicode"
 )
 
 const sampleMetadata = `{
@@ -213,4 +215,45 @@ func TestLoadOversizedRuleFile(t *testing.T) {
 		require.ErrorIs(t, err, ErrFileTooLarge, name)
 		assert.Contains(t, err.Error(), name)
 	}
+}
+
+// encodings are the ways Windows tools save a text file: with a UTF-8 byte
+// order mark, or as UTF-16.
+func encodings(t *testing.T, text string) map[string][]byte {
+	t.Helper()
+
+	encoded := map[string][]byte{"UTF-8 with a mark": append([]byte{0xEF, 0xBB, 0xBF}, text...)}
+	for name, order := range map[string]unicode.Endianness{"UTF-16 LE": unicode.LittleEndian, "UTF-16 BE": unicode.BigEndian} {
+		data, err := unicode.UTF16(order, unicode.UseBOM).NewEncoder().Bytes([]byte(text))
+		require.NoError(t, err)
+		encoded[name] = data
+	}
+	return encoded
+}
+
+func TestLoadDecodesByteOrderMarks(t *testing.T) {
+	for name, metadata := range encodings(t, sampleMetadata) {
+		t.Run(name, func(t *testing.T) {
+			dir := writeRule(t, t.TempDir(), "rule", map[string]string{
+				MetadataFileName: string(metadata),
+				RegoFileName:     string(encodings(t, "package armo_builtins")[name]),
+			})
+
+			rule, ok, err := Load(dir)
+
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, "approve-csr-v1", rule.Rule.Name)
+			assert.Equal(t, "package armo_builtins", rule.Rule.Rule)
+		})
+	}
+}
+
+func TestReadFileRejectsInvalidUTF16(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(path, []byte{0xFF, 0xFE, 'a'}, 0o600))
+
+	_, err := ReadFile(path)
+
+	assert.ErrorIs(t, err, textencoding.ErrInvalidUTF16)
 }

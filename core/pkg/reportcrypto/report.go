@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 
 	"github.com/kubescape/k8s-interface/cloudsupport"
@@ -1176,6 +1177,26 @@ func isRBACSubject(workload workloadinterface.IMetadata) bool {
 	return group == "rbac.authorization.k8s.io"
 }
 
+// sopsValueTail matches what follows the prefix in a complete SOPS value.
+var sopsValueTail = regexp.MustCompile(`^data:[A-Za-z0-9+/]*={0,2},iv:[A-Za-z0-9+/]+={0,2},tag:[A-Za-z0-9+/]+={0,2},type:[a-z]+\]`)
+
+// hasReportCiphertext fails closed on every occurrence of the envelope prefix,
+// unless it is a complete SOPS value or a bare mention in plain text.
+func hasReportCiphertext(value string) bool {
+	for _, tail := range strings.Split(value, prefix)[1:] {
+		if !sopsValueTail.MatchString(tail) && !isBareMarker(tail) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBareMarker reports whether the prefix is followed by nothing, or by
+// whitespace and text with no envelope punctuation.
+func isBareMarker(tail string) bool {
+	return tail == "" || (strings.TrimLeft(tail, " \t\r\n") != tail && !strings.ContainsAny(tail, ",]"))
+}
+
 // validateNoEncryptedValues fails closed if any ciphertext remains outside the
 // intentionally wrapped DEK after all supported fields have been restored.
 // decryptVulnerabilityImages restores the image names a --scan-images report
@@ -1267,7 +1288,7 @@ func findEncryptedValue(value any, path []any) (string, bool) {
 			}
 		}
 	case string:
-		if strings.Contains(current, prefix) {
+		if hasReportCiphertext(current) {
 			return formatReportPath(path), true
 		}
 	}
