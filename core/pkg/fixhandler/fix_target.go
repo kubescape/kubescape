@@ -9,6 +9,10 @@ import (
 type manifestDocument struct {
 	sourceIndex int
 	identity    manifestIdentity
+	// wrapped marks a workload that has no document of its own: a member of
+	// a List, or an item of a YAML list. Its fix paths would be written to the
+	// wrapper, so no edit may target it.
+	wrapped bool
 }
 
 type manifestIdentity struct {
@@ -49,6 +53,9 @@ func verifyFixTargets(fixes []ResourceFixInfo, documents []manifestDocument) err
 		}
 		if expected.apiVersion == "" || expected.kind == "" || expected.name == "" {
 			return fmt.Errorf("cannot verify resource identity at document index %d from the scan report; re-scan and use the new report", index)
+		}
+		if index >= 0 && index < len(documents) && documents[index].wrapped {
+			return fmt.Errorf("resource %q at document index %d is inside a List or YAML list, which cannot be edited", expected.name, index)
 		}
 		if index < 0 || index >= len(documents) || documents[index].identity != expected {
 			return fmt.Errorf("document index %d no longer matches the scan report (expected kind %q, name %q, apiVersion %q, namespace %q); re-scan and use the new report",

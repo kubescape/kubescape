@@ -17,6 +17,10 @@ func TestApplyChanges_RejectsStaleResourceTargets(t *testing.T) {
 	const original = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: original, namespace: production}\nspec:\n  replicas: 1\n"
 	const originalJSON = "{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",\"metadata\":{\"name\":\"original\"},\"spec\":{\"replicas\":1}}"
 	other := strings.Replace(original, "name: original", "name: other", 1)
+	// A different resource with the same identity as original, inside a List
+	// and inside a YAML list of manifests.
+	const wrappedDuplicate = "- apiVersion: apps/v1\n  kind: Deployment\n  metadata: {name: original, namespace: production}\n  spec:\n    replicas: 3\n"
+	const listWithDuplicate = "apiVersion: v1\nkind: List\nitems:\n" + wrappedDuplicate
 	tests := []struct {
 		name, extension, scanned, current string
 		afterPlanning, outputCopy         bool
@@ -27,6 +31,8 @@ func TestApplyChanges_RejectsStaleResourceTargets(t *testing.T) {
 		{name: "different API version", extension: ".yaml", scanned: original, current: strings.Replace(original, "apps/v1", "apps/v1beta1", 1)},
 		{name: "deleted document after planning", extension: ".yaml", scanned: other + "---\n" + original, current: other, afterPlanning: true},
 		{name: "duplicate identity", extension: ".yaml", scanned: original, current: original + "---\n" + original},
+		{name: "duplicate identity inside an appended List", extension: ".yaml", scanned: original, current: original + "---\n" + listWithDuplicate},
+		{name: "duplicate identity inside an appended YAML list", extension: ".yaml", scanned: original, current: original + "---\n" + wrappedDuplicate},
 		{name: "another fix in the same file", extension: ".yaml", scanned: other + "---\n" + original, current: other + "---\n" + strings.Replace(original, "production", "staging", 1)},
 		{name: "edit after planning for output copy", extension: ".yaml", scanned: original, current: other + "---\n" + original, afterPlanning: true, outputCopy: true},
 		{name: "replaced JSON resource", extension: ".json", scanned: originalJSON, current: strings.Replace(originalJSON, "original", "other", 1)},

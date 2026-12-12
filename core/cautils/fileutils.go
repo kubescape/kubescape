@@ -1787,6 +1787,13 @@ func hasGlobMeta(path string) bool {
 	return strings.ContainsAny(path, magicChars)
 }
 
+// LoadedWorkloads returns the workloads the loader reads from a manifest
+// file, in the order the scanner numbers them: entry i is the resource at
+// "<path>:i", the one WorkloadDocuments maps to a document at index i.
+func LoadedWorkloads(data []byte) ([]workloadinterface.IMetadata, error) {
+	return readYamlFile(data)
+}
+
 // WorkloadDocuments maps the workloads read from a YAML file, by the index the
 // loader gives them ("<path>:<n>"), to the documents they come from, numbered
 // as gopkg.in/yaml.v3 decodes the file. The two differ once a document yields
