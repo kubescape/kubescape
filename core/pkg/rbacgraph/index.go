@@ -88,6 +88,12 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	}
 	for i := range roleBindings {
 		binding := &roleBindings[i]
+		// A binding with no subjects can never grant a permission or contribute
+		// an impersonation target. Keeping it would make target enumeration revisit
+		// semantically empty input for every matching impersonation rule.
+		if len(binding.Subjects) == 0 {
+			continue
+		}
 		idx.roleBindings = append(idx.roleBindings, binding)
 		target := RoleTarget{Kind: binding.RoleRef.Kind, Name: binding.RoleRef.Name}
 		if target.Kind == "Role" {
@@ -102,6 +108,9 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	}
 	for i := range clusterRoleBindings {
 		binding := &clusterRoleBindings[i]
+		if len(binding.Subjects) == 0 {
+			continue
+		}
 		idx.clusterRoleBindings = append(idx.clusterRoleBindings, binding)
 		if binding.RoleRef.Kind == "ClusterRole" {
 			idx.clusterRoleBindingsByRole[binding.RoleRef.Name] = append(idx.clusterRoleBindingsByRole[binding.RoleRef.Name], binding)
