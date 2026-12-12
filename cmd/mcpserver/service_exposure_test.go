@@ -39,7 +39,8 @@ func newServiceExposureTestServer(t *testing.T, objects ...runtime.Object) *Kube
 		httpRouteGVRv1beta1:  "HTTPRouteList",
 		grpcRouteGVRv1alpha2: "GRPCRouteList",
 		gatewayGVRv1beta1:    "GatewayList",
-		referenceGrantGVR:    "ReferenceGrantList", referenceGrantGVRv1beta1: "ReferenceGrantList",
+		referenceGrantGVR:        "ReferenceGrantList",
+		referenceGrantGVRv1beta1: "ReferenceGrantList",
 	}
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, objects...)
 
