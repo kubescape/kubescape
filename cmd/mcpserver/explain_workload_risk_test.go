@@ -63,8 +63,8 @@ type explainFixture struct {
 	reports           []*storagev1.VulnerabilityManifest
 	summaries         []storagev1.VulnerabilityManifestSummary
 	profiles          []*storagev1.ContainerProfile
-	profileListStatus int
-	summaryListStatus int
+	profileListStatus int32
+	summaryListStatus int32
 
 	mu        sync.Mutex
 	selectors []string
@@ -82,8 +82,8 @@ func (f *explainFixture) serve(w http.ResponseWriter, r *http.Request) {
 		writeExposureManifestPage(w, page)
 	case r.URL.Path == group+"vulnerabilitymanifestsummaries":
 		if f.summaryListStatus != 0 {
-			w.WriteHeader(f.summaryListStatus)
-			_ = json.NewEncoder(w).Encode(metav1.Status{TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"}, Status: metav1.StatusFailure, Code: int32(f.summaryListStatus), Reason: metav1.StatusReasonForbidden, Message: "forbidden"})
+			w.WriteHeader(int(f.summaryListStatus))
+			_ = json.NewEncoder(w).Encode(metav1.Status{TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"}, Status: metav1.StatusFailure, Code: f.summaryListStatus, Reason: metav1.StatusReasonForbidden, Message: "forbidden"})
 			return
 		}
 		list := &storagev1.VulnerabilityManifestSummaryList{TypeMeta: metav1.TypeMeta{APIVersion: "spdx.softwarecomposition.kubescape.io/v1beta1", Kind: "VulnerabilityManifestSummaryList"}, Items: f.summaries}
@@ -100,8 +100,8 @@ func (f *explainFixture) serve(w http.ResponseWriter, r *http.Request) {
 				if f.profileListStatus == http.StatusForbidden {
 					reason = metav1.StatusReasonForbidden
 				}
-				w.WriteHeader(f.profileListStatus)
-				_ = json.NewEncoder(w).Encode(metav1.Status{TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"}, Status: metav1.StatusFailure, Code: int32(f.profileListStatus), Reason: reason, Message: string(reason)})
+				w.WriteHeader(int(f.profileListStatus))
+				_ = json.NewEncoder(w).Encode(metav1.Status{TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"}, Status: metav1.StatusFailure, Code: f.profileListStatus, Reason: reason, Message: string(reason)})
 				return
 			}
 			list := &storagev1.ContainerProfileList{TypeMeta: metav1.TypeMeta{APIVersion: "spdx.softwarecomposition.kubescape.io/v1beta1", Kind: "ContainerProfileList"}}
@@ -161,7 +161,9 @@ func deploymentWithContainer(ns, name string) *unstructured.Unstructured {
 }
 
 // containerProfile is the profile node-agent writes for container app of a
-// Deployment; status and completion are its annotations, omitted when empty.
+// Deployment running nginx (deploymentWithContainer), with the image written
+// as node-agent records it; status and completion are its annotations,
+// omitted when empty.
 func containerProfile(ns, workload, status, completion string, capabilities ...string) *storagev1.ContainerProfile {
 	p := &storagev1.ContainerProfile{
 		ObjectMeta: metav1.ObjectMeta{
@@ -174,7 +176,7 @@ func containerProfile(ns, workload, status, completion string, capabilities ...s
 			},
 			Annotations: map[string]string{},
 		},
-		Spec: storagev1.ContainerProfileSpec{Capabilities: capabilities},
+		Spec: storagev1.ContainerProfileSpec{ImageTag: "docker.io/library/nginx:latest", Capabilities: capabilities},
 	}
 	if status != "" {
 		p.Annotations[helpersv1.StatusMetadataKey] = status
@@ -633,6 +635,67 @@ func TestExplainWorkloadRiskHardening(t *testing.T) {
 		out = callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{renamed}}, objects, explainArgs("prod", "web", nil))
 		require.Empty(t, out.Hardening.Profiles[0].Suggestions)
 		require.Contains(t, out.Hardening.Profiles[0].Note, `container "old", which the workload does not have now`)
+	})
+
+	// During a rollout storage keeps the old pod template's profiles. A
+	// profile recorded for another image says nothing about what the live
+	// image needs, so only the profile of the live image is compared.
+	t.Run("rollout to a new image", func(t *testing.T) {
+		old := containerProfile("prod", "web", helpersv1.Completed, helpersv1.Full)
+		old.Name = "replicaset-web-4c7e-app"
+		old.Spec.ImageTag = "docker.io/library/nginx:1.26"
+		current := containerProfile("prod", "web", helpersv1.Completed, helpersv1.Full)
+
+		out := callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{old, current}}, objects, explainArgs("prod", "web", nil))
+		require.Len(t, out.Hardening.Profiles, 2)
+		stale, live := out.Hardening.Profiles[0], out.Hardening.Profiles[1]
+		require.Equal(t, "replicaset-web-4c7e-app", stale.Profile)
+		require.Equal(t, "docker.io/library/nginx:1.26", stale.Image)
+		require.Empty(t, stale.Suggestions)
+		require.Contains(t, stale.Note, `recorded for image "docker.io/library/nginx:1.26", but the container now runs "nginx"`)
+		require.Equal(t, "replicaset-web-5d8f-app", live.Profile)
+		require.Len(t, live.Suggestions, 2)
+		require.Empty(t, live.Note)
+
+		// Only the old image's profile is stored yet: no suggestion at all.
+		out = callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{old}}, objects, explainArgs("prod", "web", nil))
+		require.Empty(t, out.Hardening.Profiles[0].Suggestions)
+		require.Contains(t, out.Hardening.Profiles[0].Note, "has not been profiled yet")
+	})
+
+	t.Run("profile without its image", func(t *testing.T) {
+		p := containerProfile("prod", "web", helpersv1.Completed, helpersv1.Full)
+		p.Spec.ImageTag = ""
+		out := callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{p}}, objects, explainArgs("prod", "web", nil))
+		require.Empty(t, out.Hardening.Profiles[0].Suggestions)
+		require.Contains(t, out.Hardening.Profiles[0].Note, "does not record the image")
+	})
+
+	// The workload names the image as its author wrote it; node-agent
+	// records it with its registry and tag. Both forms are the same image.
+	t.Run("one image written two ways", func(t *testing.T) {
+		for live, recorded := range map[string]string{
+			"nginx":                                   "docker.io/library/nginx:latest",
+			"docker.io/library/nginx:latest":          "docker.io/library/nginx:latest",
+			"index.docker.io/library/nginx":           "docker.io/library/nginx:latest",
+			"ghcr.io/acme/api:v2":                     "ghcr.io/acme/api:v2",
+			"registry.local:5000/team/app:v1":         "registry.local:5000/team/app:v1",
+			"nginx@sha256:" + strings.Repeat("a", 64): "index.docker.io/library/nginx@sha256:" + strings.Repeat("a", 64),
+		} {
+			d := deploymentWithContainer("prod", "web")
+			_ = unstructured.SetNestedSlice(d.Object, []any{map[string]any{"name": "app", "image": live}}, "spec", "template", "spec", "containers")
+			p := containerProfile("prod", "web", helpersv1.Completed, helpersv1.Full)
+			p.Spec.ImageTag = recorded
+			out := callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{p}}, []runtime.Object{d}, explainArgs("prod", "web", nil))
+			require.Empty(t, out.Hardening.Profiles[0].Note, live)
+			require.Len(t, out.Hardening.Profiles[0].Suggestions, 2, live)
+		}
+		// Another tag of the same repository is another image.
+		d := deploymentWithContainer("prod", "web")
+		_ = unstructured.SetNestedSlice(d.Object, []any{map[string]any{"name": "app", "image": "nginx:1.27"}}, "spec", "template", "spec", "containers")
+		out := callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{containerProfile("prod", "web", helpersv1.Completed, helpersv1.Full)}}, []runtime.Object{d}, explainArgs("prod", "web", nil))
+		require.Empty(t, out.Hardening.Profiles[0].Suggestions)
+		require.Contains(t, out.Hardening.Profiles[0].Note, "now runs \"nginx:1.27\"")
 	})
 
 	t.Run("no profile", func(t *testing.T) {

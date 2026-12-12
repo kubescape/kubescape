@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/go-containerregistry/pkg/name"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
@@ -382,8 +383,10 @@ type explainHardening struct {
 }
 
 type explainProfileHardening struct {
-	Container   string              `json:"container,omitempty"`
-	Profile     string              `json:"profile"`
+	Container string `json:"container,omitempty"`
+	Profile   string `json:"profile"`
+	// Image is the image the profile was recorded for.
+	Image       string              `json:"image,omitempty"`
 	Status      string              `json:"status,omitempty"`
 	Completion  string              `json:"completion,omitempty"`
 	Suggestions []explainSuggestion `json:"suggestions"`
@@ -448,11 +451,16 @@ func (ksServer *KubescapeMcpserver) hardeningSuggestions(ctx context.Context, c 
 			out.Profiles = append(out.Profiles, h)
 			continue
 		}
+		h.Image = profile.Spec.ImageTag
 		h.Status = profile.Annotations[helpersv1.StatusMetadataKey]
 		h.Completion = profile.Annotations[helpersv1.CompletionMetadataKey]
 		// The comparison needs to know which container the profile describes;
 		// when it cannot, it returns nothing, which must not read as "no drift".
-		if note := uncomparedProfileNote(obj, w.Kind, h.Container); note != "" {
+		liveImage, note := profileTarget(obj, w.Kind, h.Container)
+		if note == "" {
+			note = profileImageNote(profile.Spec.ImageTag, liveImage, h.Container)
+		}
+		if note != "" {
 			h.Note = note
 			out.Profiles = append(out.Profiles, h)
 			continue
@@ -469,12 +477,13 @@ func (ksServer *KubescapeMcpserver) hardeningSuggestions(ctx context.Context, c 
 	return out, warnings
 }
 
-// uncomparedProfileNote says why a profile cannot be compared with the
-// workload, or returns "" when it can. The comparison
-// (fixhandler.DetectProfileDrift) finds the profile's container by the name
-// in its kubescape.io/workload-container-name label, or, without that label,
-// only when the workload has exactly one regular container.
-func uncomparedProfileNote(obj map[string]any, kind, container string) string {
+// profileTarget finds the live container a profile is compared with and
+// returns its image, or a note that says why the profile cannot be compared.
+// The comparison (fixhandler.DetectProfileDrift) finds the profile's
+// container by the name in its kubescape.io/workload-container-name label,
+// or, without that label, only when the workload has exactly one regular
+// container.
+func profileTarget(obj map[string]any, kind, container string) (image, note string) {
 	podSpecPath := []string{"spec", "template", "spec"}
 	switch strings.ToLower(kind) {
 	case "pod":
@@ -483,25 +492,56 @@ func uncomparedProfileNote(obj map[string]any, kind, container string) string {
 		podSpecPath = []string{"spec", "jobTemplate", "spec", "template", "spec"}
 	}
 	names := map[string][]string{}
+	images := map[string]string{}
 	for _, list := range []string{"containers", "initContainers"} {
 		items, _, _ := unstructured.NestedSlice(obj, append(append([]string(nil), podSpecPath...), list)...)
 		for _, item := range items {
 			if c, ok := item.(map[string]any); ok {
-				name, _ := c["name"].(string)
-				names[list] = append(names[list], name)
+				cname, _ := c["name"].(string)
+				names[list] = append(names[list], cname)
+				if _, seen := images[cname]; !seen {
+					images[cname], _ = c["image"].(string)
+				}
 			}
 		}
 	}
 	if container == "" {
 		if n := len(names["containers"]); n != 1 {
-			return fmt.Sprintf("the profile does not name its container (no %s label) and the workload has %d containers, so it was not compared", helpersv1.ContainerNameMetadataKey, n)
+			return "", fmt.Sprintf("the profile does not name its container (no %s label) and the workload has %d containers, so it was not compared", helpersv1.ContainerNameMetadataKey, n)
 		}
-		return ""
+		return images[names["containers"][0]], ""
 	}
 	if !slices.Contains(names["containers"], container) && !slices.Contains(names["initContainers"], container) {
-		return fmt.Sprintf("the profile is for container %q, which the workload does not have now (it may have changed since the profile was recorded), so it was not compared", container)
+		return "", fmt.Sprintf("the profile is for container %q, which the workload does not have now (it may have changed since the profile was recorded), so it was not compared", container)
+	}
+	return images[container], ""
+}
+
+// profileImageNote says why a profile's observations may not describe the
+// live container, or returns "" when the profile was recorded for the image
+// the container runs now. During a rollout, storage keeps the profiles of
+// the old pod template, which may come from another image: what that image
+// did not do says nothing about the new one.
+func profileImageNote(profileImage, liveImage, container string) string {
+	switch {
+	case profileImage == "":
+		return "the profile does not record the image it was learned from, so it may describe an earlier version of the workload; it was not compared"
+	case liveImage == "":
+		return fmt.Sprintf("container %q names no image in the live workload, so it is not known whether the profile describes it; it was not compared", container)
+	case normalizedImage(profileImage) != normalizedImage(liveImage):
+		return fmt.Sprintf("the profile was recorded for image %q, but the container now runs %q (a rollout may be in progress, or the new image has not been profiled yet), so it was not compared", profileImage, liveImage)
 	}
 	return ""
+}
+
+// normalizedImage writes an image reference the way node-agent records it in
+// a profile's imageTag: with its registry and tag, docker.io for Docker Hub.
+func normalizedImage(image string) string {
+	ref, err := name.ParseReference(image)
+	if err != nil {
+		return image
+	}
+	return strings.Replace(ref.Name(), "index.docker.io", "docker.io", 1)
 }
 
 // breakdownFinding names the finding the score comes from, with the fields
