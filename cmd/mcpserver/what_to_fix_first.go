@@ -30,10 +30,16 @@ const (
 	manifestContainerAnnotation = "kubescape.io/workload-container-name"
 	manifestCompletionAnnot     = "kubescape.io/completion"
 	manifestCompletionComplete  = "complete"
+	// manifestProfileStatusAnnot is the kubescape.io/status the container's
+	// profile had when kubevuln made the filtered report from it
+	// (kubescape/kubevuln#1311); storage's list_vulnerabilities_in_manifest
+	// reads the same annotation.
+	manifestProfileStatusAnnot = "kubescape.io/profile-status"
+	profileStatusCompleted     = "completed"
 
 	loadedReasonRelevancyOff = "the workload's report is not filtered (relevancy is off), so Kubescape does not know which packages are loaded"
 	loadedReasonImageOnly    = "Kubescape has only the image's full report for this container (relevancy is off, or its runtime profile is not ready yet), so it does not know which packages are loaded"
-	loadedReasonProfiling    = "runtime profiling of this container is not complete, so a package not seen loaded yet may still be loaded"
+	loadedReasonProfiling    = "the report does not show that it was made from this container's completed runtime profile, so a package not seen loaded yet may still be loaded"
 	loadedReasonPURL         = "the two reports name this package with different PURLs, or one of them without a PURL, so they cannot be matched for it"
 )
 
@@ -434,9 +440,16 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 			continue
 		}
 		pair := newReportPair(m.Spec.Payload.Matches, full.Spec.Payload.Matches)
-		notLoaded := prioritize.LoadedNo
-		if m.Annotations[manifestCompletionAnnot] != manifestCompletionComplete {
-			notLoaded = prioritize.LoadedUnknown
+		// A package only the full report has is not loaded only if the filtered
+		// report was made from a profile that had finished learning. Completion
+		// "complete" alone does not say that: node-agent sets it as soon as it
+		// starts watching a container, and kubevuln makes filtered reports from
+		// learning ("ready") profiles too. The live profile cannot tell either, as
+		// it may have completed after the report was made.
+		notLoaded := prioritize.LoadedUnknown
+		if m.Annotations[manifestCompletionAnnot] == manifestCompletionComplete &&
+			m.Annotations[manifestProfileStatusAnnot] == profileStatusCompleted {
+			notLoaded = prioritize.LoadedNo
 		}
 		for _, match := range full.Spec.Payload.Matches {
 			state, reason := pair.loadedState(match, notLoaded)
