@@ -8,10 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,6 +19,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/mitchellh/copystructure"
 )
@@ -126,19 +125,6 @@ func isInvalidCache(err error) bool {
 	return errors.As(err, &target) || errors.Is(err, ErrCacheTooLarge)
 }
 
-func getMaxCacheSize() int64 {
-	if v, ok := os.LookupEnv(cautils.MaxFileSizeEnvVar); ok {
-		trimmed := strings.TrimSpace(v)
-		if trimmed != "" {
-			if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil && parsed > 0 && parsed != math.MaxInt64 {
-				return parsed
-			}
-			logger.L().Warning("invalid KUBESCAPE_MAX_FILE_SIZE, using default", helpers.String("value", v), helpers.Int("default", int(cautils.DefaultMaxFileSize)))
-		}
-	}
-	return cautils.DefaultMaxFileSize
-}
-
 // openCacheFile opens path for reading and rejects anything but a regular file.
 // A pre-open stat check prevents opening device nodes (e.g. character devices).
 // O_NONBLOCK keeps opening a FIFO from waiting for a writer, and descriptor-based
@@ -180,8 +166,8 @@ func openCacheFile(path string) (*os.File, error) {
 }
 
 // readCacheFile returns the contents of the cache file at path, reading at most
-// getMaxCacheSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE, defaulting to
-// cautils.DefaultMaxFileSize) so that reading remains bounded.
+// filesizelimit.GetMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE,
+// defaulting to filesizelimit.DefaultMaxFileSize) so that reading remains bounded.
 func readCacheFile(path string) ([]byte, error) {
 	file, err := openCacheFile(path)
 	if err != nil {
@@ -189,7 +175,7 @@ func readCacheFile(path string) ([]byte, error) {
 	}
 	defer func() { _ = file.Close() }()
 
-	limit := getMaxCacheSize()
+	limit := filesizelimit.GetMaxFileSize()
 
 	info, err := file.Stat()
 	if err == nil && info.Size() > limit {
