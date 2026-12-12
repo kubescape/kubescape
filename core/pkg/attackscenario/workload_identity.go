@@ -16,8 +16,11 @@ const (
 )
 
 var workloadIdentityRequirements = map[string]gvrRequirement{
-	"CronJob":   {group: "batch", resource: "cronjobs"},
-	"DaemonSet": {group: "apps", resource: "daemonsets"},
+	"CronJob":     {group: "batch", resource: "cronjobs"},
+	"DaemonSet":   {group: "apps", resource: "daemonsets"},
+	"Deployment":  {group: "apps", resource: "deployments"},
+	"ReplicaSet":  {group: "apps", resource: "replicasets"},
+	"StatefulSet": {group: "apps", resource: "statefulsets"},
 }
 
 // evaluateWorkloadTemplateServiceAccount reports whether one collected
@@ -29,13 +32,34 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccount(args map[strin
 }
 
 func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(args map[string]any, ruleBudget int) FactResult {
-	kind, ok := stringArg(args, "kind")
-	if !ok {
+	allowSuspended := false
+	if raw, present := args["allow_suspended"]; present {
+		value, ok := raw.(bool)
+		if !ok {
+			return invalidFact("invalid_allow_suspended")
+		}
+		allowSuspended = value
+	}
+	kind, kindOK := optionalStringArg(args, "kind")
+	workloadValue, workloadPresent := args["workload"]
+	workload := r.findResource(workloadValue)
+	if workloadPresent && workload == nil {
+		return invalidFact("invalid_workload_reference")
+	}
+	if workload != nil {
+		if kindOK && kind != "" && workload.GetKind() != kind {
+			return invalidFact("workload_kind_mismatch")
+		}
+		kind = workload.GetKind()
+	} else if !kindOK || kind == "" {
 		return invalidFact("invalid_workload_kind")
 	}
 	requirement, supported := workloadIdentityRequirements[kind]
 	if !supported {
 		return invalidFact("unsupported_workload_kind")
+	}
+	if workload != nil && !isAPIGroup(workload, requirement.group) {
+		return invalidFact("unsupported_workload_group")
 	}
 	query, ok := parseRBACPermissionQuery(args)
 	if !ok || query.scope == "cluster" {
@@ -44,7 +68,13 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 	if complete, reason := r.scopeComplete(); !complete {
 		return unknownFact(reason, map[string]any{"fact": "workload.templateServiceAccountAllows"})
 	}
-	requirements := append([]gvrRequirement{requirement, serviceAccountRequirement}, rbacRequirements...)
+	requirements := append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)
+	if workload == nil {
+		// A kind-wide search needs a complete LIST for that kind. A pinned
+		// workload has already been resolved from the retained snapshot and can
+		// be evaluated without claiming coverage of the unobserved remainder.
+		requirements = append([]gvrRequirement{requirement}, requirements...)
+	}
 	if readiness := r.require("workload.templateServiceAccountAllows", requirements...); readiness.Status != ProviderReady {
 		return unknownFact(readiness.Reason, map[string]any{"fact": "workload.templateServiceAccountAllows"})
 	}
@@ -55,7 +85,8 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 	resources := make([]workloadinterface.IMetadata, 0)
 	serviceAccounts := map[string]struct{}{}
 	for _, resource := range r.resources {
-		if resource != nil && resource.GetKind() == kind && isAPIGroup(resource, requirement.group) {
+		if resource != nil && resource.GetKind() == kind && isAPIGroup(resource, requirement.group) &&
+			(workload == nil || resource.GetID() == workload.GetID()) {
 			resources = append(resources, resource)
 		}
 		if isCoreServiceAccount(resource) {
@@ -83,7 +114,7 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 		if query.namespace != "" && resource.GetNamespace() != query.namespace {
 			continue
 		}
-		if kind == "CronJob" {
+		if kind == "CronJob" && !allowSuspended {
 			suspended, found, err := unstructured.NestedBool(resource.GetObject(), "spec", "suspend")
 			if err != nil {
 				rememberCandidateUncertainty("workload_schedule_state_invalid", resource)
@@ -235,4 +266,44 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 		}
 	}
 	return falseFact("workload_service_account_rule_not_found")
+}
+
+func (r *KubescapeRuntime) controllerWorkloadDomain(limit int) Domain {
+	if complete, reason := r.scopeComplete(); !complete {
+		return Domain{Complete: false, Reason: reason}
+	}
+	requirements := []gvrRequirement{deploymentRequirement, statefulSetRequirement, daemonSetRequirement, replicaSetRequirement, cronJobRequirement}
+	incompleteReason := ""
+	for _, requirement := range requirements {
+		if complete, reason := r.collectionComplete(requirement); !complete && incompleteReason == "" {
+			incompleteReason = reason
+		}
+	}
+	if len(r.resources) > maxAttackScenarioWorkloadIdentityResources {
+		return Domain{Complete: false, Reason: "workload_identity_input_too_wide"}
+	}
+	values := make([]any, 0)
+	for _, resource := range r.resources {
+		if resource == nil {
+			continue
+		}
+		requirement, supported := workloadIdentityRequirements[resource.GetKind()]
+		if !supported || !isAPIGroup(resource, requirement.group) {
+			continue
+		}
+		values = append(values, map[string]any{
+			"workload": resourceValue(resource),
+			"resource": map[string]any{"group": requirement.group, "resource": requirement.resource},
+		})
+	}
+	domain := completeDomain(values, limit)
+	if domain.Complete {
+		domain.Complete = false
+		if incompleteReason != "" {
+			domain.Reason = incompleteReason
+		} else {
+			domain.Reason = "replicaset_inventory_may_be_filtered"
+		}
+	}
+	return domain
 }

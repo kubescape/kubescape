@@ -53,6 +53,7 @@ const (
 	// wide rule cannot amplify into an unbounded temporary edge slice.
 	maxAttackScenarioRBACEscalationNodes = 16384
 	maxAttackScenarioRBACDomainSubjects  = 16384
+	maxAttackScenarioDomainEntries       = 16384
 	maxRBACNameLimitedEvidence           = 16
 	maxRBACResourceNamesPerEvidenceItem  = 16
 )
@@ -352,7 +353,14 @@ func mergeUnsupportedPolicies(values ...networkpolicy.UnsupportedPolicies) netwo
 }
 
 func (r *KubescapeRuntime) setAllUnavailable(reason string) {
-	for _, name := range []string{"rbac.directlyAllows", "rbac.directEscalationAllows", "workload.templateServiceAccountAllows", "identity.token", "exposure.service", "network.reaches", "posture.controlFailed", "crd.schemaField", "vulnerability.workload", "vulnerability.workloadAtOrAbove"} {
+	for _, name := range []string{
+		"rbac.directlyAllows", "rbac.directEscalationAllows", "rbac.anySubjectAllows",
+		"workload.templateServiceAccountAllows",
+		"identity.token", "exposure.service", "exposure.serviceWithBackend", "network.reaches",
+		"posture.controlFailed", "crd.schemaField", "vulnerability.workload", "vulnerability.workloadAtOrAbove",
+		"admission.mutationConfigured", "workload.templateCapability", "apiregistration.serviceBackend",
+		"reference.crossNamespaceWithoutGrant", "controller.generatedIdentity", "controller.localResourceReference",
+	} {
 		r.readiness[name] = ProviderReadiness{Provider: name, Status: ProviderUnavailable, Reason: reason}
 	}
 }
@@ -377,6 +385,10 @@ func (r *KubescapeRuntime) computeReadiness() {
 		Status:   r.readiness["rbac.directlyAllows"].Status,
 		Reason:   r.readiness["rbac.directlyAllows"].Reason,
 	}
+	r.readiness["rbac.anySubjectAllows"] = r.require("rbac.anySubjectAllows", rbacRequirements...)
+	if r.inputs.RBACUnavailable {
+		r.readiness["rbac.anySubjectAllows"] = ProviderReadiness{Provider: "rbac.anySubjectAllows", Status: ProviderUnavailable, Reason: "rbac_analysis_unavailable"}
+	}
 	r.readiness["identity.token"] = r.require("identity.token", podRequirement, serviceAccountRequirement)
 	r.readiness["crd.schemaField"] = r.require("crd.schemaField", crdRequirement)
 	r.readiness["posture.controlFailed"] = r.require("posture.controlFailed", serviceRequirement)
@@ -388,6 +400,15 @@ func (r *KubescapeRuntime) computeReadiness() {
 	r.readiness["exposure.service"] = r.require("exposure.service", serviceRequirement, ingressRequirement, namespaceRequirement)
 	if r.inputs.ExposureIndex == nil {
 		r.readiness["exposure.service"] = ProviderReadiness{Provider: "exposure.service", Status: ProviderUnavailable, Reason: "exposure_analysis_unavailable"}
+	}
+	r.readiness["exposure.serviceWithBackend"] = ProviderReadiness{
+		Provider: "exposure.serviceWithBackend", Status: r.readiness["exposure.service"].Status, Reason: r.readiness["exposure.service"].Reason,
+	}
+	for _, provider := range []string{
+		"admission.mutationConfigured", "workload.templateCapability", "apiregistration.serviceBackend",
+		"reference.crossNamespaceWithoutGrant", "controller.generatedIdentity", "controller.localResourceReference",
+	} {
+		r.readiness[provider] = ProviderReadiness{Provider: provider, Status: ProviderReady}
 	}
 	r.readiness["network.reaches"] = r.require("network.reaches", podRequirement, namespaceRequirement, networkPolicyRequirement)
 	if r.readiness["network.reaches"].Status == ProviderReady && !r.podInventoryComplete {
@@ -556,34 +577,40 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 		if state := r.require("rbac.serviceAccounts", serviceAccountRequirement); state.Status != ProviderReady {
 			return Domain{Complete: false, Reason: state.Reason}
 		}
-		values, complete := r.serviceAccountIdentities()
-		if !complete {
-			return Domain{Complete: false, Reason: "service_account_identity_invalid"}
-		}
-		return completeDomain(values, limit)
+		return r.serviceAccountIdentityDomain(limit)
 	case "rbac.namespaces":
 		if state := r.require("rbac.namespaces", namespaceRequirement); state.Status != ProviderReady {
 			return Domain{Complete: false, Reason: state.Reason}
 		}
-		values := make([]any, 0)
-		for _, resource := range r.resourcesByKind("Namespace") {
-			if resource.GetName() == "" || !isAPIGroup(resource, "") {
+		values := newDomainAccumulator(limit, "domain_inventory_too_wide")
+		for _, resource := range r.resources {
+			if resource == nil || resource.GetName() == "" || !isAPIGroup(resource, "") {
 				continue
 			}
-			values = append(values, map[string]any{"namespace": resource.GetName()})
+			if resource.GetKind() == "Namespace" && !values.add(map[string]any{"namespace": resource.GetName()}) {
+				break
+			}
 		}
-		return completeDomain(values, limit)
+		return values.domain()
 	case "crd.namespacedKinds":
 		if !r.providerReady("crd.schemaField") {
 			return r.incomplete("crd.schemaField")
 		}
-		return completeDomain(r.namespacedCRDs(), limit)
+		return r.namespacedCRDDomain(limit)
+	case "workloads.controllers":
+		return r.controllerWorkloadDomain(limit)
 	case "network.podPairs":
 		if !r.providerReady("network.reaches") {
 			return r.incomplete("network.reaches")
 		}
 		pods := r.corePods()
 		total := len(pods) * max(0, len(pods)-1)
+		if total > maxAttackScenarioDomainEntries && limit <= 0 {
+			return Domain{
+				Complete: false, Truncated: true, Reason: "domain_inventory_too_wide",
+				Total: total, SelectionStrategy: "stable-round-robin",
+			}
+		}
 		capacity := total
 		if limit > 0 && capacity > limit {
 			capacity = limit
@@ -617,7 +644,10 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 		if !r.providerReady("posture.controlFailed") {
 			return r.incomplete("posture.controlFailed")
 		}
-		domain := completeDomain(r.failedServiceControls(), limit)
+		domain := r.failedServiceControlDomain(limit)
+		if !domain.Complete {
+			return domain
+		}
 		if reason := r.postureIncompleteReason(); reason != "" {
 			domain.Complete = false
 			domain.Reason = reason
@@ -630,6 +660,9 @@ func (r *KubescapeRuntime) Domain(source string, limit int) Domain {
 
 func (r *KubescapeRuntime) podDeclaredPortFlows(limit int) Domain {
 	pods := r.corePods()
+	if !podDeclaredPortInventoryWithinBudget(pods, maxAttackScenarioDomainEntries) {
+		return Domain{Complete: false, Truncated: true, Reason: "pod_declared_port_inventory_too_wide"}
+	}
 	type targetPort struct {
 		target   workloadinterface.IMetadata
 		port     int64
@@ -723,6 +756,41 @@ func podDeclaredPorts(resource workloadinterface.IMetadata) []declaredPort {
 	return out
 }
 
+// podDeclaredPortInventoryWithinBudget counts nested container and port
+// entries before podDeclaredPorts allocates its deduplication map or sorts any
+// keys. The slices themselves are owned by the immutable scan snapshot.
+func podDeclaredPortInventoryWithinBudget(pods []workloadinterface.IMetadata, budget int) bool {
+	remaining := budget
+	for _, resource := range pods {
+		if !isCorePod(resource) {
+			continue
+		}
+		for _, field := range []string{"containers", "initContainers"} {
+			rawContainers, found, _ := unstructured.NestedFieldNoCopy(resource.GetObject(), "spec", field)
+			containers, ok := rawContainers.([]any)
+			if !found || !ok {
+				continue
+			}
+			if len(containers) > remaining {
+				return false
+			}
+			remaining -= len(containers)
+			for _, rawContainer := range containers {
+				container, ok := rawContainer.(map[string]any)
+				if !ok {
+					continue
+				}
+				ports, _ := container["ports"].([]any)
+				if len(ports) > remaining {
+					return false
+				}
+				remaining -= len(ports)
+			}
+		}
+	}
+	return true
+}
+
 func (r *KubescapeRuntime) providerReady(name string) bool {
 	return r.readiness[name].Status == ProviderReady
 }
@@ -732,25 +800,69 @@ func (r *KubescapeRuntime) incomplete(name string) Domain {
 }
 
 func completeDomain(values []any, limit int) Domain {
-	byDigest := map[string]any{}
+	bounded := newDomainAccumulator(limit, "domain_inventory_too_wide")
 	for _, value := range values {
-		byDigest[digest(value)] = value
+		if !bounded.add(value) {
+			break
+		}
 	}
-	keys := make([]string, 0, len(byDigest))
-	for key := range byDigest {
+	return bounded.domain()
+}
+
+type domainAccumulator struct {
+	limit    int
+	reason   string
+	values   map[string]any
+	overflow bool
+}
+
+func newDomainAccumulator(limit int, reason string) *domainAccumulator {
+	capacity := limit
+	if capacity < 0 {
+		capacity = 0
+	} else if capacity > maxAttackScenarioDomainEntries {
+		capacity = maxAttackScenarioDomainEntries
+	}
+	return &domainAccumulator{
+		limit: limit, reason: reason, values: make(map[string]any, capacity),
+	}
+}
+
+func (a *domainAccumulator) add(value any) bool {
+	key := digest(value)
+	if _, found := a.values[key]; found {
+		return true
+	}
+	if len(a.values) >= maxAttackScenarioDomainEntries {
+		a.overflow = true
+		return false
+	}
+	a.values[key] = value
+	return true
+}
+
+func (a *domainAccumulator) domain() Domain {
+	if a.overflow {
+		return Domain{Complete: false, Truncated: true, Reason: a.reason, Total: len(a.values) + 1}
+	}
+	keys := make([]string, 0, len(a.values))
+	for key := range a.values {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	out := make([]any, 0, len(keys))
+	total := len(keys)
+	if a.limit > 0 && len(keys) > a.limit {
+		keys = keys[:a.limit]
+	}
+	values := make([]any, 0, len(keys))
 	for _, key := range keys {
-		out = append(out, byDigest[key])
+		values = append(values, a.values[key])
 	}
-	total := len(out)
-	truncated := limit > 0 && total > limit
-	if truncated {
-		out = out[:limit]
+	return Domain{
+		Values: values, Complete: true,
+		Truncated: a.limit > 0 && total > a.limit,
+		Total:     total, SelectionStrategy: "all",
 	}
-	return Domain{Values: out, Complete: true, Truncated: truncated, Total: total, SelectionStrategy: "all"}
 }
 
 func (r *KubescapeRuntime) rbacSubjects() []any {
@@ -889,9 +1001,12 @@ func subjectValue(kind, namespace, name string) map[string]any {
 	return map[string]any{"kind": kind, "namespace": namespace, "name": name}
 }
 
-func (r *KubescapeRuntime) namespacedCRDs() []any {
-	var values []any
-	for _, resource := range r.resourcesByKind("CustomResourceDefinition") {
+func (r *KubescapeRuntime) namespacedCRDDomain(limit int) Domain {
+	values := newDomainAccumulator(limit, "domain_inventory_too_wide")
+	for _, resource := range r.resources {
+		if resource == nil || resource.GetKind() != "CustomResourceDefinition" {
+			continue
+		}
 		if !isAPIGroup(resource, "apiextensions.k8s.io") {
 			continue
 		}
@@ -903,38 +1018,49 @@ func (r *KubescapeRuntime) namespacedCRDs() []any {
 		kind, _, _ := unstructured.NestedString(resource.GetObject(), "spec", "names", "kind")
 		value := resourceValue(resource)
 		value["group"], value["resource"], value["crd_kind"] = group, plural, kind
-		values = append(values, value)
+		if !values.add(value) {
+			break
+		}
 	}
-	return values
+	return values.domain()
 }
 
-func (r *KubescapeRuntime) failedServiceControls() []any {
-	var values []any
+func (r *KubescapeRuntime) failedServiceControlDomain(limit int) Domain {
 	if r.session == nil || r.session.Report == nil {
-		return values
+		return Domain{Complete: false, Reason: "posture_report_unavailable"}
 	}
-	ids := make([]string, 0, len(r.session.ResourcesResult))
-	for id := range r.session.ResourcesResult {
-		ids = append(ids, id)
+	if len(r.session.ResourcesResult) > maxAttackScenarioDomainEntries {
+		return Domain{Complete: false, Truncated: true, Reason: "posture_control_domain_budget_reached"}
 	}
-	sort.Strings(ids)
-	for _, id := range ids {
+	remaining := maxAttackScenarioDomainEntries
+	for id, result := range r.session.ResourcesResult {
+		if !isCoreService(r.resources[id]) {
+			continue
+		}
+		if len(result.AssociatedControls) > remaining {
+			return Domain{Complete: false, Truncated: true, Reason: "posture_control_domain_budget_reached"}
+		}
+		remaining -= len(result.AssociatedControls)
+	}
+	values := newDomainAccumulator(limit, "posture_control_domain_budget_reached")
+	for id, result := range r.session.ResourcesResult {
 		resource := r.resources[id]
 		if !isCoreService(resource) {
 			continue
 		}
-		result := r.session.ResourcesResult[id]
 		for i := range result.AssociatedControls {
 			control := &result.AssociatedControls[i]
 			if !cautils.ControlStatus(&r.session.Report.SummaryDetails, control).IsFailed() {
 				continue
 			}
-			values = append(values, map[string]any{
+			if !values.add(map[string]any{
 				"service": resourceValue(resource), "control_id": control.GetID(), "resource_id": id,
-			})
+			}) {
+				return values.domain()
+			}
 		}
 	}
-	return values
+	return values.domain()
 }
 
 func (r *KubescapeRuntime) postureIncompleteReason() string {
@@ -1037,18 +1163,20 @@ func isCoreServiceAccount(resource workloadinterface.IMetadata) bool {
 	return resource != nil && resource.GetKind() == "ServiceAccount" && isAPIGroup(resource, "")
 }
 
-func (r *KubescapeRuntime) serviceAccountIdentities() ([]any, bool) {
-	var values []any
-	for _, resource := range r.resourcesByKind("ServiceAccount") {
+func (r *KubescapeRuntime) serviceAccountIdentityDomain(limit int) Domain {
+	values := newDomainAccumulator(limit, "domain_inventory_too_wide")
+	for _, resource := range r.resources {
 		if !isCoreServiceAccount(resource) {
 			continue
 		}
 		if resource.GetNamespace() == "" || resource.GetName() == "" {
-			return nil, false
+			return Domain{Complete: false, Reason: "service_account_identity_invalid"}
 		}
-		values = append(values, subjectValue("ServiceAccount", resource.GetNamespace(), resource.GetName()))
+		if !values.add(subjectValue("ServiceAccount", resource.GetNamespace(), resource.GetName())) {
+			break
+		}
 	}
-	return values, true
+	return values.domain()
 }
 
 func (r *KubescapeRuntime) corePods() []workloadinterface.IMetadata {
@@ -1102,10 +1230,14 @@ func (r *KubescapeRuntime) Evaluate(name string, args map[string]any) FactResult
 		return r.evaluateDirectEscalation(args)
 	case "workload.templateServiceAccountAllows":
 		return r.evaluateWorkloadTemplateServiceAccount(args)
+	case "rbac.anySubjectAllows":
+		return r.evaluateAnySubjectAllows(args)
 	case "crd.schemaField":
 		return r.evaluateCRDSchema(args)
 	case "exposure.service":
 		return r.evaluateExposure(args)
+	case "exposure.serviceWithBackend":
+		return r.evaluateExposedServiceWithBackend(args)
 	case "network.reaches":
 		return r.evaluateNetwork(args)
 	case "identity.token":
@@ -1119,6 +1251,18 @@ func (r *KubescapeRuntime) Evaluate(name string, args map[string]any) FactResult
 			return invalidFact("invalid_vulnerability_query")
 		}
 		return EvaluateWorkloadVulnerability(r.vulnerabilities, workload.GetKind(), workload.GetNamespace(), workload.GetName(), minimum)
+	case "admission.mutationConfigured":
+		return r.evaluateAdmissionMutationConfigured(args)
+	case "workload.templateCapability":
+		return r.evaluateWorkloadTemplateCapability(args)
+	case "apiregistration.serviceBackend":
+		return r.evaluateAPIServiceBackend(args)
+	case "reference.crossNamespaceWithoutGrant":
+		return r.evaluateCrossNamespaceReference(args)
+	case "controller.generatedIdentity":
+		return r.evaluateGeneratedIdentity(args)
+	case "controller.localResourceReference":
+		return r.evaluateLocalResourceReference(args)
 	default:
 		return unknownFact("fact_unsupported", map[string]any{"fact": name})
 	}
@@ -1247,7 +1391,15 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 	var uncertain []any
 	uncertainEvidenceTruncated := false
 	resourceNameRequired := false
-	directRules, truncated := r.rbac.DirectRulesForScopeBounded(subject, query.namespace, query.scope == "cluster", maxAttackScenarioRBACEscalationNodes)
+	var directRules []rbacgraph.ScopedRule
+	var truncated bool
+	if primitive == rbacgraph.PrimitiveBindVerb || primitive == rbacgraph.PrimitiveEscalateVerb {
+		directRules, truncated = r.rbac.DirectRulesForScopeBounded(subject, query.namespace, query.scope == "cluster", maxAttackScenarioRBACEscalationNodes)
+	} else {
+		// Identity primitives can acquire a target whose relevant permission is
+		// granted in a namespace unrelated to the actor's primitive grant.
+		directRules, truncated = r.rbac.DirectRulesBounded(subject, maxAttackScenarioRBACEscalationNodes)
+	}
 	if truncated {
 		return unknownFact("rbac_direct_rule_budget_reached", map[string]any{"fact": "rbac.directEscalationAllows"})
 	}
