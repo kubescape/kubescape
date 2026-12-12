@@ -108,6 +108,16 @@ func parseEndpoint(raw string) (string, bool, error) {
 	if parsed.Host == "" {
 		return "", false, fmt.Errorf("invalid --otel-endpoint %q: missing host", raw)
 	}
+	// A URL may leave the port out, but one it names has to be usable. Port is
+	// empty for a colon with nothing after it too.
+	if strings.HasSuffix(parsed.Host, ":") {
+		return "", false, fmt.Errorf("invalid --otel-endpoint %q: missing port", raw)
+	}
+	if port := parsed.Port(); port != "" {
+		if err := validatePort(port); err != nil {
+			return "", false, fmt.Errorf("invalid --otel-endpoint %q: %w", raw, err)
+		}
+	}
 
 	switch parsed.Scheme {
 	case "http":
@@ -132,6 +142,10 @@ func validateHostPort(raw string) error {
 	if port == "" {
 		return fmt.Errorf("missing port")
 	}
+	return validatePort(port)
+}
+
+func validatePort(port string) error {
 	for i := 0; i < len(port); i++ {
 		if port[i] < '0' || port[i] > '9' {
 			return fmt.Errorf("port %q is not a valid port number", port)
