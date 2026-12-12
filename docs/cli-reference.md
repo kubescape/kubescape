@@ -971,8 +971,12 @@ kubescape scan image <image>:<tag> [<image>:<tag>...] [flags]
 | `--exceptions <path>` | Path to exceptions file. Targets are matched per image, so one file can carry rules for every image in the run |
 | `-f, --format <format>` | Output format: `pretty-printer`, `json`, `junit`, `prometheus`, `pdf`, `html`, `sarif`, `gitlab-sast`, `gitlab-container-scanning`, `github-actions`, `yaml`, `csv`, `markdown`, `cyclonedx-json`, `spdx-json`, `policyreport` — see [CSV export](image-scanning.md#csv-export) and [GitHub Actions annotations](image-scanning.md#github-actions-annotations) |
 | `--image-scan-concurrency <n>` | Number of images scanned in parallel (default `1`) |
+| `--org <name>` | Organization, namespace, or Harbor project to enumerate when `--registry` is set |
 | `-p, --password <pass>` | Registry password |
 | `--platform <platform>` | OCI platform to scan, for example `linux/amd64`, `linux/arm64/v8`, or `windows/amd64`. Applies to every image in the run |
+| `--registry <provider>` | Enumerate tagged images from a registry and scan them: `ghcr`, `quay`, or `harbor` |
+| `--registry-url <address>` | Registry address for self-hosted providers (required for `--registry harbor`), e.g. `harbor.example.com` or `https://harbor.example.com:8443`. Use `https`; plain `http` only works for localhost and private network addresses. For localhost, 127.0.0.1, ::1 and private IP addresses (10.x, 172.16-31.x, 192.168.x), image scans can fall back to plain http, so they only work without credentials (including saved docker credentials); use a DNS name for such a Harbor. A host without a dot needs a port (e.g. `harbor:443`) |
+| `--user <name>` | User account to enumerate when `--registry` is set (`ghcr` only) |
 | `-u, --username <user>` | Registry username |
 | `--use-default-matchers` | Use the default vulnerability matchers; `false` uses CPE matchers instead (default `true`) |
 
@@ -1037,6 +1041,9 @@ kubescape scan image myregistry.io/myimage:tag -u myuser -p mypass
 
 # Scan the amd64 variant even when Kubescape runs on an ARM machine
 kubescape scan image nginx:1.27 --platform linux/amd64
+
+# Scan every tagged image in a Harbor project
+kubescape scan image --registry harbor --registry-url harbor.example.com --org myproject
 ```
 
 See [multi-architecture image scanning](multi-architecture-image-scanning.md) for workload inference, heterogeneous clusters, and CI examples.
