@@ -374,6 +374,42 @@ When the ranking has more workloads than `limit`, `truncated` is `true` and `nar
 }
 ```
 
+#### `find_workloads_by_package`
+
+Answer "which workloads run package X, and is it loaded?" when a new advisory lands for a widely used library, using the vulnerability reports Kubescape has already stored. The tool is read-only and never starts a scan.
+
+It returns one row per workload container and package version: a workload that runs two versions of the same package, or runs it in more than one container, has more than one row. `vulnerabilities` counts each vulnerability Kubescape stored for the package in that container once, whatever its severity, so the row shows how much of a fresh advisory applies. Other packages are ignored.
+
+A package also matches under a source (upstream) package name: kubevuln records the source package in `artifact.upstreams`, so `openssl` finds the `libssl3` package that Debian and Ubuntu build from it. The row still describes the installed package, and `version` narrows its installed version.
+
+The tool reads vulnerability reports, which list packages with a recorded vulnerability, not every installed package. A package version with no recorded vulnerability has no row, including one whose advisory is not in the scanner database yet, and an empty answer does not prove that no workload runs the package. Every response, including an empty one, carries this in its `note` and lists only what the reports contain.
+
+`loaded` collapses the loaded signal of those vulnerabilities the same way [`what_to_fix_first`](#what_to_fix_first) pairs the workload's filtered report with its image's full report: `yes` when at least one is in the filtered (relevancy) report, `no` when none is and runtime profiling is complete, and `unknown` when relevancy is off, the container has only its image's report through a `VulnerabilityManifestSummary`, or profiling is still running. A vulnerability that only the filtered report names, because that report is newer than the image's full report, counts as `yes`. A package that is loaded somewhere scores the advisory's impact far higher, so filter on it before raising the priority of a workload.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `package` | string | Yes | Package name to look for, case-insensitive: the installed name or a source (upstream) package name, e.g. `openssl` also matches `libssl3` on Debian/Ubuntu |
+| `version` | string | No | Only this version or versions that start with it, e.g. `3.0` matches `3.0.7` |
+| `namespace` | string | No | Only search workloads in this namespace (default: cluster-wide) |
+| `limit` | number | No | Workload rows to return, 1 to 100 (default 20) |
+
+When more rows match than `limit`, `truncated` is `true` and `narrow_with` gives the number of rows per namespace, so a client can ask about one namespace instead of raising `limit`. `narrow_with` is absent when a namespace was given or every row is in one namespace, because then there is nothing to narrow to.
+
+**Example response (shortened):**
+```json
+{
+  "scope": {"package": "openssl", "version": "3.0", "namespace": "all namespaces"},
+  "counts": {"workloads": 2, "rows": 3, "by_loaded": {"yes": 2, "no": 1, "unknown": 0}},
+  "total": 3, "returned": 3, "truncated": false,
+  "items": [
+    {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "grafana", "version": "3.0.7", "loaded": "yes", "vulnerabilities": 4},
+    {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "sidecar", "version": "3.0.7", "loaded": "no", "vulnerabilities": 4},
+    {"namespace": "staging", "kind": "DaemonSet", "name": "agent", "container": "agent", "version": "3.0.2", "loaded": "yes", "vulnerabilities": 2}
+  ]
+}
+```
+
 ### Configuration Tools
 
 #### `list_configuration_security_scan_manifests`
