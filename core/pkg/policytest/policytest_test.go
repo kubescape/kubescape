@@ -311,3 +311,38 @@ func TestRunRuleIgnoresFixPathValueOrder(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, string(expected), string(actual))
 }
+
+func TestDiscover_MissingRuleMetadataReturnsError(t *testing.T) {
+	root := t.TempDir()
+	healthyDir := filepath.Join(root, "healthy")
+	_, err := Scaffold(context.Background(), healthyDir, ScaffoldOptions{})
+	require.NoError(t, err)
+
+	incompleteDir := filepath.Join(root, "incomplete")
+	_, err = Scaffold(context.Background(), incompleteDir, ScaffoldOptions{})
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(incompleteDir, "rule.metadata.json")))
+
+	// Unrelated directories without raw.rego or policy.yaml should still be ignored.
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "helpers"), 0o750))
+
+	_, err = Discover(root)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "incomplete")
+	assert.Contains(t, err.Error(), "rule.metadata.json")
+
+	_, err = DiscoverPath(incompleteDir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "incomplete")
+	assert.Contains(t, err.Error(), "rule.metadata.json")
+
+	metaOnlyDir := filepath.Join(root, "meta-only")
+	_, err = Scaffold(context.Background(), metaOnlyDir, ScaffoldOptions{})
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(metaOnlyDir, "raw.rego")))
+
+	_, err = DiscoverPath(metaOnlyDir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "meta-only")
+	assert.Contains(t, err.Error(), "raw.rego")
+}

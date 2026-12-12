@@ -196,3 +196,26 @@ func TestPolicyTestCmd_ReturnsOutputErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyTest_MissingRuleMetadataReturnsError(t *testing.T) {
+	root := t.TempDir()
+	_, err := runPolicyCmdWithOut(t, "policy", "init", filepath.Join(root, "healthy"))
+	require.NoError(t, err)
+
+	incomplete := filepath.Join(root, "incomplete")
+	_, err = runPolicyCmdWithOut(t, "policy", "init", incomplete)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(incomplete, "rule.metadata.json")))
+
+	cmd := getPolicyTestCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{root})
+	cmd.SilenceErrors = true
+
+	err = cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "incomplete")
+	assert.Contains(t, err.Error(), "rule.metadata.json")
+}
