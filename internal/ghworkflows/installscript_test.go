@@ -113,6 +113,62 @@ func TestInstallScriptReportsLatestVersionLookupFailure(t *testing.T) {
 	})
 }
 
+func TestInstallScriptRejectsInvalidArgumentsBeforeDownloading(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("install.sh requires bash")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash is required")
+	}
+
+	installScript := filepath.Join(testutils.CurrentDir(), "..", "..", "install.sh")
+	tempDir := t.TempDir()
+	bashEnv := filepath.Join(tempDir, "bash_env")
+	if err := os.WriteFile(bashEnv, []byte(`curl() {
+    echo "unexpected curl call" >&2
+    return 92
+}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"unknown option", []string{"-x"}, "Unknown option: -x"},
+		{"missing version", []string{"-v"}, "Option -v requires a version"},
+		{"unflagged version", []string{"v3.0.47"}, "Unexpected argument: v3.0.47"},
+		{"extra argument after version", []string{"-v", "v3.0.47", "extra"}, "Unexpected argument: extra"},
+		{"extra argument after separator", []string{"--", "extra"}, "Unexpected argument: extra"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			homeDir := t.TempDir()
+			cmd := exec.Command("bash", append([]string{installScript}, tt.args...)...)
+			cmd.Env = replaceEnvValueForInstallTest(os.Environ(), "BASH_ENV", bashEnv)
+			cmd.Env = replaceEnvValueForInstallTest(cmd.Env, "HOME", homeDir)
+
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 2 {
+				t.Errorf("expected argument error exit code 2, got %v; stderr: %q", err, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tt.want) {
+				t.Errorf("expected %q on stderr, got %q", tt.want, stderr.String())
+			}
+			if strings.Contains(stderr.String(), "unexpected curl call") {
+				t.Error("invalid arguments reached curl")
+			}
+			if _, err := os.Stat(filepath.Join(homeDir, ".kubescape")); !os.IsNotExist(err) {
+				t.Errorf("expected no installation directory, stat error: %v", err)
+			}
+		})
+	}
+}
+
 func replaceEnvValueForInstallTest(env []string, key, value string) []string {
 	prefix := key + "="
 
