@@ -320,30 +320,44 @@ func isAnchoredAST(re *syntax.Regexp) bool {
 	}
 }
 
-func startsWithAnchor(re *syntax.Regexp) bool {
+func hasEdgeAnchor(re *syntax.Regexp, checkStart bool) bool {
 	switch re.Op {
 	case syntax.OpBeginLine, syntax.OpBeginText:
+		return checkStart
+	case syntax.OpEndLine, syntax.OpEndText:
+		return !checkStart
+	case syntax.OpAlternate:
+		if len(re.Sub) == 0 {
+			return false
+		}
+		for _, sub := range re.Sub {
+			if !hasEdgeAnchor(sub, checkStart) {
+				return false
+			}
+		}
 		return true
 	case syntax.OpCapture:
-		return len(re.Sub) == 1 && startsWithAnchor(re.Sub[0])
+		return len(re.Sub) == 1 && hasEdgeAnchor(re.Sub[0], checkStart)
 	case syntax.OpConcat:
-		return len(re.Sub) > 0 && startsWithAnchor(re.Sub[0])
+		if len(re.Sub) == 0 {
+			return false
+		}
+		idx := len(re.Sub) - 1
+		if checkStart {
+			idx = 0
+		}
+		return hasEdgeAnchor(re.Sub[idx], checkStart)
 	default:
 		return false
 	}
 }
 
+func startsWithAnchor(re *syntax.Regexp) bool {
+	return hasEdgeAnchor(re, true)
+}
+
 func endsWithAnchor(re *syntax.Regexp) bool {
-	switch re.Op {
-	case syntax.OpEndLine, syntax.OpEndText:
-		return true
-	case syntax.OpCapture:
-		return len(re.Sub) == 1 && endsWithAnchor(re.Sub[0])
-	case syntax.OpConcat:
-		return len(re.Sub) > 0 && endsWithAnchor(re.Sub[len(re.Sub)-1])
-	default:
-		return false
-	}
+	return hasEdgeAnchor(re, false)
 }
 
 func findUnanchoredImageExceptionPatterns(policies []VulnerabilitiesIgnorePolicy, now time.Time) []unanchoredImageExceptionPattern {

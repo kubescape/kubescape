@@ -1599,7 +1599,7 @@ func TestFindUnanchoredImageExceptionPatterns(t *testing.T) {
 					Attributes: Attributes{
 						Registry:     "^docker\\.io$",
 						Organization: "^(nginx|redis)$",
-						ImageName:    "^nginx$",
+						ImageName:    "^(nginx$|redis$)",
 						ImageTag:     "",
 					},
 				},
