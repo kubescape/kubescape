@@ -146,3 +146,85 @@ func TestParseStatementRejectsTrailingData(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "followed by more data")
 }
+
+func TestNewStatementCarriesScanCoverage(t *testing.T) {
+	report := `{"results":[],"summaryDetails":{"controls":{}},"scanCoverage":{"resources":42,"namespaces":["prod"]}}`
+	st, err := NewStatement("report.json", []byte(report), StatementOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, st.Predicate.ScanCoverage)
+	assert.JSONEq(t, `{"resources":42,"namespaces":["prod"]}`, string(st.Predicate.ScanCoverage))
+
+	encoded, err := st.Marshal()
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"scan_coverage"`)
+
+	parsed, err := ParseStatement(encoded)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"resources":42,"namespaces":["prod"]}`, string(parsed.Predicate.ScanCoverage))
+}
+
+func TestNewStatementStatesMissingScanCoverage(t *testing.T) {
+	st, err := NewStatement("report.json", []byte(postureReport), StatementOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, st.Predicate.ScanCoverage)
+	encoded, err := st.Marshal()
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"scan_coverage":null`, "the predicate must still say that coverage is unknown")
+
+	_, err = ParseStatement(encoded)
+	require.NoError(t, err)
+}
+
+func TestParseStatementJudgesTheDecodedCoverageField(t *testing.T) {
+	// An escaped spelling of the field name is the same field, so the decoded
+	// document must be judged rather than its bytes.
+	escaped := `{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"report.json","digest":{"sha256":"abc"}}],` +
+		`"predicateType":"https://kubescape.io/attestation/posture/v1","predicate":{"report_digest":"sha256:abc","report_size":1,` +
+		`"report_kind":"posture","scan\u005fcoverage":null,"scanner":{"name":"kubescape","version":"v4.0.0"},"attested_at":"2026-12-14T10:00:00Z"}}`
+	_, err := ParseStatement([]byte(escaped))
+	require.NoError(t, err, "an explicit null coverage is a stated field")
+
+	// The same name in the subject is not the predicate field.
+	elsewhere := `{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"scan_coverage","digest":{"sha256":"abc"}}],` +
+		`"predicateType":"https://kubescape.io/attestation/posture/v1","predicate":{"report_digest":"sha256:abc","report_size":1,` +
+		`"report_kind":"posture","scanner":{"name":"kubescape","version":"v4.0.0"},"attested_at":"2026-12-14T10:00:00Z"}}`
+	_, err = ParseStatement([]byte(elsewhere))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no scan_coverage field")
+}
+
+func TestParseStatementRequiresScanCoverage(t *testing.T) {
+	payload := `{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"report.json","digest":{"sha256":"abc"}}],` +
+		`"predicateType":"https://kubescape.io/attestation/posture/v1","predicate":{"report_digest":"sha256:abc","report_size":1,"report_kind":"posture","scanner":{"name":"kubescape","version":"v4.0.0"},"attested_at":"2026-12-14T10:00:00Z"}}`
+
+	_, err := ParseStatement([]byte(payload))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no scan_coverage field")
+}
+
+func TestReportKindOfAttackScenarioReport(t *testing.T) {
+	// The real scenario report format is not "attack-scenario": it carries an
+	// object-valued summary, so the format must be matched before any summary
+	// fallback could misclassify it as a vulnerability report. It is rejected
+	// rather than signed with a guessed kind.
+	scenario := `{"format":"` + attackscenario.Format + `","results":[],"summary":{"true":0,"false":0,"unknown":0,"truncated":0,"total":0}}`
+	assert.Equal(t, "unknown", ReportKindOf([]byte(scenario)))
+	_, err := NewStatement("scenario.json", []byte(scenario), StatementOptions{})
+	require.Error(t, err)
+
+	// An arbitrary object with a summary but no report shape is not one either.
+	notReport := `{"matches":[],"summary":{"critical":0,"high":0}}`
+	assert.Equal(t, "unknown", ReportKindOf([]byte(notReport)))
+	assert.Equal(t, "unknown", ReportKindOf([]byte(`{"format":"attack-scenario/v1","results":[],"summary":{"true":0}}`)))
+}
+
+func TestReportKindOfV1FrameworkReports(t *testing.T) {
+	one := `{"name":"NSA","controlReports":[{"controlID":"C-0001"}]}`
+	assert.Equal(t, "posture", ReportKindOf([]byte(one)))
+
+	many := "[" + one + "," + one + "]"
+	assert.Equal(t, "posture", ReportKindOf([]byte(many)))
+	st, err := NewStatement("report.json", []byte(many), StatementOptions{})
+	require.NoError(t, err)
+	require.NoError(t, st.VerifyReport([]byte(many)))
+}
