@@ -39,8 +39,16 @@ func PrintGitHubActions(w io.Writer, cs *ChangeSet, threshold string) error {
 		}
 		// ControlChange.Path is an evidence location inside the resource (a
 		// field path or a fix command), not a repository file, so it belongs
-		// in the message. Diff reports do not keep source manifest paths, so
-		// no file= property is emitted.
+		// in the message. Emit file= when SourcePath carries a repository
+		// manifest path.
+		if sourcePath, ok := normalizeRepoRelativePath(f.Change.SourcePath); ok {
+			ew.printf("::error file=%s,title=%s::%s\n",
+				printer.EscapeWorkflowProperty(sourcePath),
+				printer.EscapeWorkflowProperty(title),
+				printer.EscapeWorkflowData(buildPostureAnnotationMessage(f)),
+			)
+			continue
+		}
 		ew.printf("::error title=%s::%s\n",
 			printer.EscapeWorkflowProperty(title),
 			printer.EscapeWorkflowData(buildPostureAnnotationMessage(f)),

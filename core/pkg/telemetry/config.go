@@ -129,8 +129,17 @@ func validateHostPort(raw string) error {
 	if host == "" {
 		return fmt.Errorf("missing host")
 	}
-	if _, err := strconv.Atoi(port); err != nil {
-		return fmt.Errorf("port %q is not a number", port)
+	if port == "" {
+		return fmt.Errorf("missing port")
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return fmt.Errorf("port %q is not a valid port number", port)
+		}
+	}
+	portNum, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || portNum == 0 {
+		return fmt.Errorf("port %q must be between 1 and 65535", port)
 	}
 	return nil
 }

@@ -90,7 +90,9 @@ func (combinedScanVulnerabilityProvider) Close() error { return nil }
 type SpyPrinter struct {
 	ActionPrintCalls     int
 	ScoreCalls           int
+	CloseCalls           int
 	ActionPrintErr       error
+	CloseErr             error
 	PrintedImageScanData []cautils.ImageScanData
 }
 
@@ -103,6 +105,10 @@ func (sp *SpyPrinter) ActionPrint(_ context.Context, _ *cautils.OPASessionObj, i
 }
 func (sp *SpyPrinter) Score(_ float32) {
 	sp.ScoreCalls += 1
+}
+func (sp *SpyPrinter) CloseWriter() error {
+	sp.CloseCalls++
+	return sp.CloseErr
 }
 
 func TestResultsHandlerHandleResultsPrintsResultsToUI(t *testing.T) {
@@ -797,6 +803,21 @@ func TestPrepareAttackScenarioReportSharesOneReportAcrossRenderers(t *testing.T)
 	assert.False(t, ui.report.ExecutionVerified)
 }
 
+func TestHandleResultsClosesPrintersWhenAttackScenarioRendererIsMissing(t *testing.T) {
+	ui := &SpyPrinter{}
+	output := &SpyPrinter{}
+	rh := NewResultsHandler(nil, []printer.IPrinter{output}, ui)
+	rh.ScanData = &cautils.OPASessionObj{}
+	rh.attackScenarioReport = &attackscenario.Report{Format: attackscenario.Format}
+
+	err := rh.HandleResults(t.Context(), &cautils.ScanInfo{View: string(cautils.AttackScenarioViewType)})
+	require.ErrorContains(t, err, "no attack-scenario renderer is configured")
+	assert.Zero(t, ui.ActionPrintCalls)
+	assert.Zero(t, output.ActionPrintCalls)
+	assert.Equal(t, 1, ui.CloseCalls)
+	assert.Equal(t, 1, output.CloseCalls)
+}
+
 func TestAttackScenarioVerdictsDoNotChangeHandleResultsExitStatus(t *testing.T) {
 	ui := &attackScenarioReceiver{}
 	rh := NewResultsHandler(nil, nil, ui)
@@ -985,6 +1006,20 @@ func TestSetDataGetData(t *testing.T) {
 	rh.SetData(data)
 	assert.Equal(t, data, rh.GetData())
 	assert.Equal(t, float32(55.0), rh.GetComplianceScore())
+}
+
+func TestSetDataInvalidatesPreparedAttackScenarioReportOnlyForNewSession(t *testing.T) {
+	first := &cautils.OPASessionObj{}
+	second := &cautils.OPASessionObj{}
+	rh := NewResultsHandler(nil, nil, &SpyPrinter{})
+	rh.SetData(first)
+	prepared := &attackscenario.Report{Format: attackscenario.Format}
+	rh.attackScenarioReport = prepared
+
+	rh.SetData(first)
+	assert.Same(t, prepared, rh.attackScenarioReport, "same scan session should reuse its prepared report")
+	rh.SetData(second)
+	assert.Nil(t, rh.attackScenarioReport, "a different scan session must not reuse a stale report")
 }
 
 func TestToJson(t *testing.T) {

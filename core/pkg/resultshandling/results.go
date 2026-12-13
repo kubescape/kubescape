@@ -84,6 +84,9 @@ func (rh *ResultsHandler) SetData(data *cautils.OPASessionObj) {
 	if rh == nil {
 		return
 	}
+	if rh.ScanData != data {
+		rh.attackScenarioReport = nil
+	}
 	rh.ScanData = data
 }
 
@@ -355,7 +358,8 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	// immutable report, so output selection cannot alter verdicts or duplicate
 	// evaluator work.
 	if err := rh.attachAttackScenarioReport(scanInfo); err != nil {
-		return err
+		closeErr := rh.closeConfiguredPrinters()
+		return errors.Join(err, closeErr)
 	}
 
 	// Snapshot Report.SummaryDetails.Controls, every
@@ -459,6 +463,27 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	}
 
 	return nil
+}
+
+func (rh *ResultsHandler) closeConfiguredPrinters() error {
+	if rh == nil {
+		return nil
+	}
+	var closeErr error
+	if rh.UiPrinter != nil {
+		if err := ClosePrinter(rh.UiPrinter); err != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("ui printer close: %w", err))
+		}
+	}
+	for _, configuredPrinter := range rh.PrinterObjs {
+		if configuredPrinter == nil {
+			continue
+		}
+		if err := ClosePrinter(configuredPrinter); err != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("output printer %T close: %w", configuredPrinter, err))
+		}
+	}
+	return closeErr
 }
 
 // PrepareAttackScenarioReport evaluates the Phase 4A report exactly once.

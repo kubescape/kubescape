@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -15,16 +16,14 @@ import (
 
 const defaultJSONIndent = 2
 
-// applyFixToJSONContent evaluates the same expression the YAML path uses and
-// re-encodes the document. The YAML path splices the fixed lines back into the
-// original text to keep comments and layout; JSON carries neither, so
-// re-encoding loses nothing but the original whitespace.
+// applyFixToJSONContent evaluates the expression used by the YAML path and
+// re-encodes the document while preserving untouched numeric literals.
 func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression string, fixes []ResourceFixInfo) (string, error) {
 	documents, err := readDocuments(ctx, strings.NewReader(jsonAsString), yqlib.NewJSONDecoder())
 	if err != nil {
 		return "", err
 	}
-	restoreJSONNumberLiterals(jsonAsString, documents)
+	integerLiterals := restoreJSONNumberLiterals(jsonAsString, documents)
 
 	if len(fixes) > 0 {
 		if documents.Len() != 1 {
@@ -68,7 +67,8 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 		return "", fmt.Errorf("error encoding JSON, %w", err)
 	}
 
-	return layout.apply(fixed.String()), nil
+	encoded := preserveJSONIntegerLiterals(fixed.String(), fixedNodes, integerLiterals)
+	return layout.apply(encoded), nil
 }
 
 // jsonLayout is the whitespace a JSON manifest was written with: the indent
@@ -160,30 +160,84 @@ func countDocumentsWithRoot(ctx context.Context, filePath string, root *os.Root)
 }
 
 func countDocumentsInString(ctx context.Context, filePath, content string) (int, error) {
-	decoder := yqlib.NewYamlDecoder(yqlib.ConfiguredYamlPreferences)
-	if isJSONSource(filePath) {
-		decoder = yqlib.NewJSONDecoder()
-	}
-
-	documents, err := readDocuments(ctx, strings.NewReader(content), decoder)
-	if err != nil {
-		return 0, err
-	}
-	return documents.Len(), nil
+	total, _, err := inspectDocumentsInString(ctx, filePath, content)
+	return total, err
 }
 
-// restoreJSONNumberLiterals gives every number of the decoded documents back
-// the text it has in the source. yq decodes a JSON number as a float64, which
-// rounds an integer above 2^53 (9007199254740993 becomes 9007199254740992) and
-// respells others (1e3 becomes 1000, 1.0 becomes 1), though no fix touches
-// them. Its JSON encoder writes an integer exactly and a fractional or
-// exponent literal verbatim, so with the source text the numbers a fix leaves
-// alone are written as they were.
-//
-// The source's numbers and the decoded tree's number nodes are both in
-// document order: mapping keys are strings, and yq keeps members and items in
-// source order. If the counts differ, the documents are left as decoded.
-func restoreJSONNumberLiterals(source string, documents *list.List) {
+func inspectDocumentsWithRoot(ctx context.Context, filePath string, root *os.Root) (int, map[int]bool, error) {
+	var content string
+	if root == nil {
+		b, err := readManifestFile(filePath)
+		if err != nil {
+			return 0, nil, fmt.Errorf("error reading file %s: %w", filePath, err)
+		}
+		content = string(b)
+	} else {
+		b, err := readManifestFileFromRoot(root, filePath)
+		if err != nil {
+			return 0, nil, fmt.Errorf("error reading file %s: %w", filePath, err)
+		}
+		content = string(b)
+	}
+	return inspectDocumentsInString(ctx, filePath, content)
+}
+
+func inspectDocumentsInString(ctx context.Context, filePath, content string) (int, map[int]bool, error) {
+	if !isJSONSource(filePath) {
+		docs, err := decodeDocumentRoots(content)
+		if err != nil {
+			return 0, nil, err
+		}
+		targets, err := yamlWorkloadDocuments(docs)
+		if err != nil {
+			return 0, nil, err
+		}
+		wrapped := make(map[int]bool)
+		for i, target := range targets {
+			if target.unsupportedErr != "" {
+				wrapped[i] = true
+			}
+		}
+		return len(targets), wrapped, nil
+	}
+
+	decoder := yqlib.NewJSONDecoder()
+	documents, err := readDocuments(ctx, strings.NewReader(content), decoder)
+	if err != nil {
+		return 0, nil, err
+	}
+	wrapped := make(map[int]bool)
+	idx := 0
+	for elem := documents.Front(); elem != nil; elem = elem.Next() {
+		if node, ok := elem.Value.(*yqlib.CandidateNode); ok && isWrappedDocumentNode(node) {
+			wrapped[idx] = true
+		}
+		idx++
+	}
+	return documents.Len(), wrapped, nil
+}
+
+func isWrappedDocumentNode(node *yqlib.CandidateNode) bool {
+	if node == nil {
+		return false
+	}
+	if node.Kind == yqlib.SequenceNode {
+		return true
+	}
+	if node.Kind != yqlib.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == "kind" && node.Content[i+1].Value == "List" {
+			return true
+		}
+	}
+	return false
+}
+
+// restoreJSONNumberLiterals recovers the source text after yq's float64 decode.
+// It returns bare integer literals that yq also respells when encoding.
+func restoreJSONNumberLiterals(source string, documents *list.List) map[string]struct{} {
 	decoder := json.NewDecoder(strings.NewReader(source))
 	decoder.UseNumber()
 	var literals []string
@@ -197,6 +251,36 @@ func restoreJSONNumberLiterals(source string, documents *list.List) {
 		}
 	}
 
+	numbers := jsonNumberNodes(documents)
+	if len(numbers) != len(literals) {
+		return nil
+	}
+
+	var integers map[string]struct{}
+	for i, node := range numbers {
+		literal := literals[i]
+		node.Value = literal
+		if strings.ContainsAny(literal, ".eE") {
+			node.Tag = "!!float"
+			continue
+		}
+		node.Tag = "!!int"
+		if _, err := strconv.ParseInt(literal, 10, 64); err != nil {
+			// Keep large integers numeric through evaluation and encoding.
+			node.Tag = "!!float"
+		} else if literal != "-0" {
+			continue
+		}
+		if integers == nil {
+			integers = make(map[string]struct{})
+		}
+		integers[literal] = struct{}{}
+	}
+	return integers
+}
+
+// The encoder writes mapping values and sequence items in document order.
+func jsonNumberNodes(documents *list.List) []*yqlib.CandidateNode {
 	var numbers []*yqlib.CandidateNode
 	var collect func(node *yqlib.CandidateNode)
 	collect = func(node *yqlib.CandidateNode) {
@@ -218,21 +302,45 @@ func restoreJSONNumberLiterals(source string, documents *list.List) {
 	for element := documents.Front(); element != nil; element = element.Next() {
 		collect(element.Value.(*yqlib.CandidateNode))
 	}
-	if len(numbers) != len(literals) {
-		return
-	}
+	return numbers
+}
 
-	for i, node := range numbers {
-		literal := literals[i]
-		if !strings.ContainsAny(literal, ".eE") {
-			// An integer beyond int64 can't be written exactly either way.
-			if _, err := strconv.ParseInt(literal, 10, 64); err != nil {
-				continue
-			}
-			node.Tag = "!!int"
-		} else {
-			node.Tag = "!!float"
+// yq writes -0 as 0 through int64 and rounds bare out-of-range integers
+// through float64. Use the evaluated nodes to restore just those number
+// tokens, so a fix's replacement values and numeric-looking strings survive.
+func preserveJSONIntegerLiterals(encoded string, documents *list.List, originals map[string]struct{}) string {
+	if len(originals) == 0 {
+		return encoded
+	}
+	numbers := jsonNumberNodes(documents)
+	decoder := json.NewDecoder(strings.NewReader(encoded))
+	decoder.UseNumber()
+	var restored strings.Builder
+	i, last := 0, 0
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF && i == len(numbers) && last != 0 {
+			restored.WriteString(encoded[last:])
+			return restored.String()
 		}
-		node.Value = literal
+		if err != nil {
+			return encoded
+		}
+		number, ok := token.(json.Number)
+		if !ok {
+			continue
+		}
+		if i == len(numbers) {
+			return encoded
+		}
+		literal := numbers[i].Value
+		i++
+		if _, ok := originals[literal]; !ok || number.String() == literal {
+			continue
+		}
+		end := int(decoder.InputOffset())
+		restored.WriteString(encoded[last : end-len(number.String())])
+		restored.WriteString(literal)
+		last = end
 	}
 }

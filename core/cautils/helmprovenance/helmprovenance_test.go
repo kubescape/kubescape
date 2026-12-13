@@ -315,6 +315,43 @@ data:
 	}
 }
 
+func TestExtract_WithBlockElseWithScopes(t *testing.T) {
+	c := newChart("app", tmpl("templates/cm.yaml", `
+apiVersion: v1
+kind: ConfigMap
+data:
+  {{- with .Values.primary }}
+  primary: {{ .first }}
+  {{- else with .Values.fallback }}
+  fallback: {{ .second }}
+  {{- end }}
+  {{- with .Values.outer }}
+    {{- with .left }}
+  left: {{ .one }}
+    {{- else with .right }}
+  right: {{ .two }}
+    {{- end }}
+  after: {{ .after }}
+  {{- end }}
+`))
+	got := Extract(c)["app/templates/cm.yaml"]
+	want := []string{
+		"fallback",
+		"fallback.second",
+		"outer",
+		"outer.after",
+		"outer.left",
+		"outer.left.one",
+		"outer.right",
+		"outer.right.two",
+		"primary",
+		"primary.first",
+	}
+	if !reflect.DeepEqual(got.ValuesPaths, want) {
+		t.Errorf("ValuesPaths = %v, want %v", got.ValuesPaths, want)
+	}
+}
+
 // Empty chart and nil chart should not panic.
 func TestExtract_NilAndEmpty(t *testing.T) {
 	if got := Extract(nil); got != nil {

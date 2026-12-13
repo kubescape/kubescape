@@ -1,6 +1,7 @@
 package prioritize
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/attackpath"
@@ -111,6 +112,31 @@ func TestTiesAreStable(t *testing.T) {
 		}
 		assert.Equal(t, []string{"x", "y", "z"}, []string{ranked[0].Workload.Name, ranked[1].Workload.Name, ranked[2].Workload.Name})
 		inputs[0], inputs[2] = inputs[2], inputs[0]
+	}
+}
+
+func TestRankBreaksFindingTiesByVersion(t *testing.T) {
+	finding := func(container, version string) Finding {
+		return Finding{ID: "CVE-1", Package: "parser", Severity: "High", Loaded: LoadedYes, Container: container, Version: version}
+	}
+	input := WorkloadInput{Workload: wl("ns", "app"), Findings: []Finding{
+		finding("app", "3.0"), finding("app", "1.0"), finding("sidecar", "0.5"), finding("app", "2.0"),
+	}}
+	want := []string{"app:1.0", "app:2.0", "app:3.0", "sidecar:0.5"}
+	for _, order := range []string{"original", "reversed"} {
+		t.Run(order, func(t *testing.T) {
+			for _, limit := range []int{len(want), 1} {
+				ranked := Rank([]WorkloadInput{input}, DefaultWeights(), limit)
+				require.Len(t, ranked, 1)
+				got := make([]string, 0, len(ranked[0].TopFindings))
+				for _, f := range ranked[0].TopFindings {
+					got = append(got, f.Container+":"+f.Version)
+				}
+				t.Logf("top_findings=%d: %v", limit, got)
+				assert.Equal(t, want[:limit], got)
+			}
+		})
+		slices.Reverse(input.Findings)
 	}
 }
 

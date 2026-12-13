@@ -40,7 +40,9 @@ kubectl -n kubescape get vulnerabilitymanifests
 kubectl get workloadconfigurationscansummaries -A
 ```
 
-Configuration scans are stored as summaries (`list_configuration_security_scan_summaries`). The full scan manifests (`list_configuration_security_scan_manifests`, `get_configuration_security_scan_manifest`) are stored only when continuous scanning is enabled with `--set capabilities.continuousScan=enable`.
+Configuration scans are stored as summaries (`list_configuration_security_scan_summaries`, `failing_resources_by_control`). The full scan manifests (`list_configuration_security_scan_manifests`, `get_configuration_security_scan_manifest`) are stored only when continuous scanning is enabled with `--set capabilities.continuousScan=enable`.
+
+*(Note: `scan_image` runs on-demand container image vulnerability scans against remote registries without requiring a Kubernetes cluster or the Kubescape Operator.)*
 
 ## Starting the MCP Server
 
@@ -148,6 +150,13 @@ Discover available vulnerability manifests at image and workload levels.
 
 List the vulnerabilities (CVEs) found in a specific manifest: one entry per CVE and affected package, most severe first. Results come in pages; long text fields are only included with `include_details`. The full records stay available through the `kubescape://vulnerability-manifests/{namespace}/{manifest_name}` resource.
 
+A workload's filtered report (`list_vulnerability_manifests` with `level: workload`) holds only the vulnerabilities in packages loaded at runtime. For one, the tool also reads the full report of the same image and:
+- counts every vulnerability of the image in `counts`, with how many are `loaded`, overall and per severity;
+- marks each entry `loaded`: `yes` (in the filtered report), `no` (not in it, and the report was made from the container's completed profile) or `unknown` (otherwise). The report says so itself: `kubescape.io/completion: complete` (the container was watched from its start) and `kubescape.io/profile-status: completed` (the profile had finished learning when kubevuln made the report). The completion alone is not enough, because kubevuln also makes filtered reports while the profile is still learning. `runtime.profiling_complete` shows which case applies;
+- names both reports in `runtime`, with a `note` when the image's report is not stored or cannot be listed.
+
+`loaded_only` defaults to `true` for such a report, so the entries are the loaded ones, as before. `loaded_only: false` also lists the image's other vulnerabilities. On any other report, `loaded_only: true` fails with a message that points to the workload reports.
+
 **Parameters:**
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -155,6 +164,7 @@ List the vulnerabilities (CVEs) found in a specific manifest: one entry per CVE 
 | `manifest_name` | string | Yes | Name of the manifest |
 | `min_severity` | string | No | Minimum severity: `Critical`, `High`, `Medium`, `Low` or `Negligible` (default: every severity) |
 | `fixable_only` | boolean | No | Only vulnerabilities with a fixed version (default: `false`) |
+| `loaded_only` | boolean | No | Only vulnerabilities in packages loaded at runtime. Needs a workload's filtered report, where it defaults to `true`; `false` also lists the image's other vulnerabilities |
 | `include_details` | boolean | No | Add `description`, `cvss`, `urls`, `advisories` and `data_source` to each entry (default: `false`) |
 | `limit` | number | No | Entries per page, 1–500 (default: `100`) |
 | `offset` | number | No | Entries to skip; pass the previous `next_offset` (default: `0`) |
@@ -201,6 +211,8 @@ Get detailed information about a specific CVE in a manifest, including affected 
 #### `analyze_vulnerability_exposure`
 
 Correlate known image vulnerabilities (from already-scanned `VulnerabilityManifest` objects) with how reachable each workload is: its NetworkPolicy ingress exposure and its external exposure through a Service, Ingress, or Gateway API route. With `include_identity` it also reports the ServiceAccount each vulnerable workload runs as and what the existing RBAC escalation analysis finds for it.
+
+A workload with no vulnerability report of its own (relevancy is off, or its runtime profile is not ready yet) is read from its image's full report, which its `VulnerabilityManifestSummary` names, as `what_to_fix_first` does; a warning lists these workloads, since such a report may include packages that are never loaded. When the summaries cannot be listed, or the report a summary names is missing, a warning says so.
 
 Both `analyze_network_reachability` and `analyze_vulnerability_exposure` discover and list supported Cilium and Calico policy kinds, and the cluster-scoped `policy.networking.k8s.io` kinds (`AdminNetworkPolicy`, `BaselineAdminNetworkPolicy` and `ClusterNetworkPolicy`), which are detected but not evaluated. When an unsupported policy may affect an endpoint, or a policy source could not be fully checked, the affected direction reports `unknown`. The uncertainty contains a reason code and the providers involved. Vulnerability findings retain the Kubernetes NetworkPolicy classification in `network_policy_exposure` or `network_policy_egress_exposure` when the corresponding exposure is uncertain.
 
@@ -446,6 +458,37 @@ List configuration scan results per resource: the failed controls, most severe f
       ],
       "status_counts": {"failed": 8, "passed": 7}
     }
+  ]
+}
+```
+
+#### `failing_resources_by_control`
+
+List the resources that fail one control, such as `C-0016`, read from the same configuration scan summaries. The answer starts with `counts` over every resource whose summary includes the control: `scanned`, `by_status`, and the failing ones by kind (`failed_by_kind`). Then it lists up to `limit` failing resources, sorted by kind, namespace and name, with the same identity fields as `list_configuration_security_scan_summaries`. When the list is cut (`truncated: true`), `narrow_with.kind` gives how many failing resources each kind would leave. A control that no summary includes is answered with zero counts and a `note`. Use `list_controls` to learn what the control checks.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `control_id` | string | Yes | The control's ID, for example `C-0016` (case is ignored) |
+| `namespace` | string | No | Namespace to read (default: all namespaces). Summaries of RBAC and cluster-scoped resources are in `kubescape` |
+| `kind` | string | No | Only list failing resources of this kind, for example `Deployment` (case is ignored). The counts still cover every kind |
+| `limit` | number | No | Failing resources to list, 1 to 500 (default: `50`) |
+
+**Example Response:**
+```json
+{
+  "control": {"id": "C-0016", "severity": "Medium"},
+  "counts": {
+    "scanned": 2,
+    "by_status": {"failed": 2},
+    "failed_by_kind": {"Deployment": 2}
+  },
+  "total": 2,
+  "returned": 2,
+  "truncated": false,
+  "resources": [
+    {"namespace": "default", "manifest_name": "deployment-cache", "kind": "Deployment", "name": "cache", "workload_namespace": "default"},
+    {"namespace": "default", "manifest_name": "deployment-web", "kind": "Deployment", "name": "web", "workload_namespace": "default"}
   ]
 }
 ```
@@ -782,6 +825,21 @@ Scan a Kubernetes YAML or JSON manifest string in memory for security misconfigu
 | `exclude_kinds` | string | No | Comma-separated Kubernetes resource kinds to exclude (optional, case-insensitive; e.g. `"Job,CronJob"`) |
 | `exclude_controls` | string, array of strings, or `null` | No | Control IDs to exclude from scan, as comma-separated string or array (optional, e.g. `"C-0012,C-0017"`) |
 | `limit` | number | No | Maximum number of failed resources to return on the initial page, 1–100 (optional, default 100). Use `get_scan_results` to retrieve subsequent pages |
+
+#### `scan_image`
+
+Run an on-demand container image vulnerability scan against a remote registry image without requiring a running Kubernetes cluster or the Kubescape Operator. Local filesystem paths and non-registry archive/SBOM/PURL/CPE inputs are rejected. Explicit registry credentials from server environment variables (`KUBESCAPE_REGISTRY_USERNAME`, `KUBESCAPE_REGISTRY_PASSWORD`, `KUBESCAPE_REGISTRY_TOKEN`) are only applied when bound to `KUBESCAPE_REGISTRY_AUTHORITY`; other registries use the Docker keychain or anonymous access. `KS_GRYPE_LISTING_URL` / `GRYPE_DB_LISTING_URL` can point to an air-gapped vulnerability DB mirror.
+
+When `async` is `true` (or when a scan exceeds the short synchronous wait window), `scan_image` returns `"status": "running"` with a `scan_id`. Pass that `scan_id` to `get_scan_results` with `offset` and `limit` to poll for completion and page through filtered vulnerabilities. Explicit `async: true` requests require an active MCP session (ownerless callers receive `INVALID_ARGUMENT` when `async` is `true`). If a scan result exceeds the 32 MiB result cache budget, `get_scan_results` returns summary totals and `pagination_warning` without vulnerability pages or `next_offset`; retry with a higher `min_severity` or with `only_fixable` enabled to narrow the result set.
+
+| Parameter | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `image` | string | Yes | Registry image reference (e.g. `"python:3.11-slim"`) |
+| `platform` | string | No | Target OCI platform (e.g. `"linux/amd64"`, `"linux/arm64"`, `"arm64"`) |
+| `min_severity` | string | No | Minimum vulnerability severity: `Critical`, `High`, `Medium`, `Low`, `Negligible` (default `High`) |
+| `only_fixable` | boolean | No | Only include vulnerabilities that have a fixed version (default `false`) |
+| `limit` | number | No | Maximum number of vulnerabilities to return in `scan_image`'s initial completed response, 1–100 (default `100`). When polling via `get_scan_results`, pass `limit` separately on every `get_scan_results` call (omitting it defaults to `100`). |
+| `async` | boolean | No | Return a `scan_id` immediately and retrieve results via `get_scan_results` (default `false`) |
 
 ### Live Scanning Tools
 

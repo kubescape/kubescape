@@ -467,6 +467,8 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 	scanCmd.PersistentFlags().IntVar(&scanInfo.MaxParallelResourcePulls, "max-parallel-pulls", 0, "Maximum number of parallel resource pulls from the Kubernetes API server (defaults to 8, or KUBESCAPE_MAX_PARALLEL_PULLS)")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.FleetChildResult, "fleet-child-result", "", "Internal: where a --parallel child process writes its context's result for the parent.")
 	_ = scanCmd.PersistentFlags().MarkHidden("fleet-child-result") // #nosec G104 -- flag defined on this command; MarkHidden only errors for an unknown flag
+	scanCmd.PersistentFlags().BoolVar(&scanInfo.FleetChildStatusOnly, "fleet-child-status-only", false, "Internal: write completion status and attempts without a posture report.")
+	_ = scanCmd.PersistentFlags().MarkHidden("fleet-child-status-only") // #nosec G104 -- flag defined on this command; MarkHidden only errors for an unknown flag
 	scanCmd.PersistentFlags().IntVar(&scanInfo.KubeContextRetries, "retries", 2, "With --kube-contexts, how many more times to try a cluster whose API server never answered, waiting 2s, then 4s, doubling up to 30s between attempts. A cluster that answered with an error, or whose scan was cancelled, is not retried. 0 disables retries.")
 
 	scanCmd.PersistentFlags().StringVar(&scanInfo.ReferenceCluster, "reference-cluster", "", "With --fleet-report, the kube context whose findings the other clusters are read against, so the combined report shows what that cluster found on every control they disagree on. Must be one of --kube-contexts. Without it the report simply says where the clusters disagree.")

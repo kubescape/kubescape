@@ -50,6 +50,15 @@ func TestAnalyzeEscalation_BindAppliesToUpdatesOfExistingBindings(t *testing.T) 
 			wantAdmin: true,
 		},
 		{
+			name:            "update a subjectless ClusterRoleBinding",
+			clusterBindings: []rbacv1.ClusterRoleBinding{clusterRoleBinding("admins", "power")},
+			clusterGrants: []rbacv1.PolicyRule{
+				bindClusterRole,
+				rule([]string{rbacv1.GroupName}, []string{"clusterrolebindings"}, []string{"update"}, []string{"admins"}),
+			},
+			wantAdmin: true,
+		},
+		{
 			name:         "update a RoleBinding of the ClusterRole confines it to that namespace",
 			roleBindings: []rbacv1.RoleBinding{roleBinding("prod", "admins", "ClusterRole", "reader", other)},
 			clusterGrants: []rbacv1.PolicyRule{
@@ -71,6 +80,17 @@ func TestAnalyzeEscalation_BindAppliesToUpdatesOfExistingBindings(t *testing.T) 
 			wantScope:  "prod",
 		},
 		{
+			name:         "patch a subjectless RoleBinding of a Role",
+			roles:        []rbacv1.Role{namespacedPower},
+			roleBindings: []rbacv1.RoleBinding{roleBinding("prod", "admins", "Role", "power")},
+			clusterGrants: []rbacv1.PolicyRule{
+				bindRole,
+				rule([]string{rbacv1.GroupName}, []string{"rolebindings"}, []string{"patch"}, []string{"admins"}),
+			},
+			wantTarget: "power",
+			wantScope:  "prod",
+		},
+		{
 			name:            "the editable binding must be the one that names the role",
 			clusterBindings: []rbacv1.ClusterRoleBinding{clusterRoleBinding("admins", "power", other)},
 			clusterGrants: []rbacv1.PolicyRule{
@@ -82,6 +102,17 @@ func TestAnalyzeEscalation_BindAppliesToUpdatesOfExistingBindings(t *testing.T) 
 			name:            "no binding of the role is writable",
 			clusterBindings: []rbacv1.ClusterRoleBinding{clusterRoleBinding("admins", "power", other)},
 			clusterGrants:   []rbacv1.PolicyRule{bindClusterRole},
+		},
+		{
+			name:            "subjectless ClusterRoleBinding is not usable without edit permission",
+			clusterBindings: []rbacv1.ClusterRoleBinding{clusterRoleBinding("admins", "power")},
+			clusterGrants:   []rbacv1.PolicyRule{bindClusterRole},
+		},
+		{
+			name:          "subjectless RoleBinding is not usable without edit permission",
+			roles:         []rbacv1.Role{namespacedPower},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "admins", "Role", "power")},
+			clusterGrants: []rbacv1.PolicyRule{bindRole},
 		},
 		{
 			name:            "editing the binding without bind does not authorize it",

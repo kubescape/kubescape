@@ -173,7 +173,7 @@ func WriteAttackScenarioPretty(w io.Writer, report attackscenario.Report, verbos
 	states := attackScenarioStateCounts(summaries)
 	fmt.Fprintf(ew, "\nScenario states: TRUE %d | UNKNOWN %d | FALSE %d | TOTAL %d\n", states.True, states.Unknown, states.False, states.Total)
 	fmt.Fprintf(ew, "Binding results: TRUE %d | UNKNOWN %d | FALSE %d | TOTAL %d\n", report.Summary.True, report.Summary.Unknown, report.Summary.False, report.Summary.Total)
-	if !report.Complete {
+	if !report.Complete || report.Summary.Unknown > 0 {
 		fmt.Fprintf(ew, "Coverage: incomplete (%d unknown result(s), %d gap(s), %d omitted scenario(s))\n", report.Summary.Unknown, len(report.CoverageGaps), len(report.OmittedScenarios))
 	}
 	if !verbose {

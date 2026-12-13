@@ -306,24 +306,7 @@ func addWithBlockPaths(data []byte, seen map[string]struct{}) {
 		case "with":
 			parent := scope
 			operand := strings.TrimSpace(string(body[len("with"):]))
-			if pathMatch := withValuesPathRe.FindStringSubmatch(operand); pathMatch != nil {
-				scope = strings.TrimPrefix(pathMatch[1], ".")
-			} else {
-				relativeMatch := withRelativePathRe.FindStringSubmatch(operand)
-				if relativeMatch != nil {
-					switch {
-					case operand == ".":
-						scope = parent
-					case relativeMatch[1] != "" && parent != "":
-						scope = parent + "." + relativeMatch[1]
-						seen[scope] = struct{}{}
-					default:
-						scope = ""
-					}
-				} else {
-					scope = ""
-				}
-			}
+			scope = resolveWithScope(parent, operand, seen)
 			stack = append(stack, scopeFrame{parent: parent})
 			continue
 		case "if", "range", "block":
@@ -341,14 +324,43 @@ func addWithBlockPaths(data []byte, seen map[string]struct{}) {
 			continue
 		case "else":
 			if len(stack) > 0 {
-				scope = stack[len(stack)-1].parent
-				if elseIf := strings.TrimSpace(string(body[len(kind):])); strings.HasPrefix(elseIf, "if ") {
-					addRelativePaths([]byte(strings.TrimSpace(strings.TrimPrefix(elseIf, "if "))), scope, seen)
+				parent := stack[len(stack)-1].parent
+				scope = parent
+				elseTail := strings.TrimSpace(string(body[len(kind):]))
+				if subKindMatch := actionKindRe.FindStringSubmatch(elseTail); subKindMatch != nil {
+					subKind := subKindMatch[1]
+					subOperand := strings.TrimSpace(elseTail[len(subKind):])
+					switch subKind {
+					case "if":
+						addRelativePaths([]byte(subOperand), scope, seen)
+					case "with":
+						scope = resolveWithScope(parent, subOperand, seen)
+					}
 				}
 			}
 			continue
 		}
 
+	}
+}
+
+func resolveWithScope(parent, operand string, seen map[string]struct{}) string {
+	if pathMatch := withValuesPathRe.FindStringSubmatch(operand); pathMatch != nil {
+		return strings.TrimPrefix(pathMatch[1], ".")
+	}
+	relativeMatch := withRelativePathRe.FindStringSubmatch(operand)
+	if relativeMatch == nil {
+		return ""
+	}
+	switch {
+	case operand == ".":
+		return parent
+	case relativeMatch[1] != "" && parent != "":
+		scope := parent + "." + relativeMatch[1]
+		seen[scope] = struct{}{}
+		return scope
+	default:
+		return ""
 	}
 }
 

@@ -228,6 +228,13 @@ func TestValidateCommonScanFlagsAttackScenarioRejectsUndefinedCombinations(t *te
 			cmd.Flags().StringSliceVar(&info.ExcludeControls, "exclude-controls", nil, "")
 			require.NoError(t, cmd.Flags().Set("exclude-controls", "C-0001"))
 		}, wantErr: "--exclude-controls changes posture collection"},
+		{name: "audit exceptions", use: "scan", setup: func(t *testing.T, cmd *cobra.Command, info *cautils.ScanInfo) {
+			cmd.Flags().BoolVar(&info.AuditExceptions, "audit-exceptions", false, "")
+			require.NoError(t, cmd.Flags().Set("audit-exceptions", "true"))
+		}, wantErr: "--audit-exceptions changes posture collection or report semantics"},
+		{name: "audit exceptions value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
+			info.AuditExceptions = true
+		}, wantErr: "--audit-exceptions changes posture report semantics"},
 		{name: "include controls value", use: "scan", setup: func(_ *testing.T, _ *cobra.Command, info *cautils.ScanInfo) {
 			info.IncludeControls = "C-0001"
 		}, wantErr: "--include-controls changes posture collection"},

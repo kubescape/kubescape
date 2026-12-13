@@ -321,3 +321,27 @@ func TestScaffold_ReportsEveryUnevaluableCase(t *testing.T) {
 	assert.Contains(t, err.Error(), "broken-one")
 	assert.Contains(t, err.Error(), "broken-two")
 }
+
+// Windows editors and PowerShell save JSON with a byte order mark, which
+// encoding/json rejects at the first byte.
+func TestRunRule_FilesSavedWithByteOrderMark(t *testing.T) {
+	dir := scaffoldRule(t, "check-bom", ScaffoldOptions{})
+	for _, file := range []string{
+		filepath.Join(dir, ruledir.MetadataFileName),
+		filepath.Join(dir, "test", flaggedCaseName, expectedFileName),
+		filepath.Join(dir, "test", cleanCaseName, expectedFileName),
+	} {
+		data, err := os.ReadFile(file)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(file, append([]byte{0xEF, 0xBB, 0xBF}, data...), 0o600)) //nolint:gosec // path is under t.TempDir()
+	}
+
+	rules, err := DiscoverPath(dir)
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+
+	for _, result := range RunRule(context.Background(), rules[0]) {
+		require.NoError(t, result.Err)
+		assert.True(t, result.Passed, result.Diff)
+	}
+}

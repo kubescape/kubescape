@@ -31,6 +31,23 @@ import (
 	"k8s.io/apimachinery/pkg/version"
 )
 
+func TestAttackScenarioEvaluationContextError(t *testing.T) {
+	assert.NoError(t, attackScenarioEvaluationContextError(context.Background()))
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := attackScenarioEvaluationContextError(cancelled)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Contains(t, err.Error(), "attack-scenario evaluation")
+
+	deadline, deadlineCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer deadlineCancel()
+	err = attackScenarioEvaluationContextError(deadline)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
 // buildBrokenRuleScanInfo writes a local, offline-loadable scan target (one
 // manifest, one framework with a deliberately invalid rego rule, and empty
 // controls-inputs/exceptions/attack-tracks so nothing needs a network call)
