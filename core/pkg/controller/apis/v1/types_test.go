@@ -77,3 +77,33 @@ func TestDeepCopyIsIndependent(t *testing.T) {
 		t.Error("DeepCopy on nil receiver must return nil")
 	}
 }
+
+func TestScanResultListDeepCopyIsIndependent(t *testing.T) {
+	original := &ScanResultList{Items: []ScanResult{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "result-1", Namespace: "kubescape"},
+			Spec: ScanResultSpec{
+				RequestRef:         &ScanResultReference{Name: "req-1", Namespace: "kubescape"},
+				ReportConfigMapRef: &ScanResultReference{Name: "report-1", Namespace: "kubescape"},
+			},
+		},
+	}}
+
+	copied := original.DeepCopy()
+	if copied.Items[0].Spec.RequestRef == nil || copied.Items[0].Spec.RequestRef.Name != "req-1" {
+		t.Fatalf("request ref mangled by copy: %+v", copied.Items[0].Spec.RequestRef)
+	}
+	copied.Items[0].ObjectMeta.Name = "mutated"
+	copied.Items[0].Spec.RequestRef.Name = "mutated"
+	copied.Items[0].Spec.ReportConfigMapRef.Name = "mutated"
+
+	if original.Items[0].ObjectMeta.Name != "result-1" {
+		t.Errorf("item metadata aliased: %v", original.Items[0].ObjectMeta.Name)
+	}
+	if original.Items[0].Spec.RequestRef.Name != "req-1" {
+		t.Errorf("request ref aliased or cleared: %+v", original.Items[0].Spec.RequestRef)
+	}
+	if original.Items[0].Spec.ReportConfigMapRef.Name != "report-1" {
+		t.Errorf("report ref aliased or cleared: %+v", original.Items[0].Spec.ReportConfigMapRef)
+	}
+}
