@@ -73,9 +73,9 @@ func workloadReport(ns, name, imageID string, filtered bool, completion string, 
 	m.Annotations[manifestContainerAnnotation] = "app"
 	if completion != "" {
 		m.Annotations[manifestCompletionAnnot] = completion
-	}
-	if completion == manifestCompletionComplete {
-		m.Annotations[manifestProfileStatusAnnot] = profileStatusCompleted
+		if completion == manifestCompletionComplete {
+			m.Annotations[manifestProfileStatusAnnot] = profileStatusCompleted
+		}
 	}
 	m.Labels = map[string]string{manifestContextLabel: "non-filtered"}
 	if filtered {

@@ -141,10 +141,19 @@ func packageArtifactOf(name, typ, purl string) packageArtifact {
 	return packageArtifact{name: strings.ToLower(name), typ: typ, purl: purl}
 }
 
-// artifactIdentity is a packageArtifact without the PURL: the package's name
-// and ecosystem.
-func artifactIdentity(a packageArtifact) packageArtifact {
-	return packageArtifact{name: a.name, typ: a.typ}
+// packageCopyKey identifies a finding's installed package within one workload
+// container, apart from its PURL. kubevuln can record the same installed
+// package under different PURLs in a container's image report and its
+// filtered report, so this is what makes one finding a copy of another.
+type packageCopyKey struct {
+	container string
+	name      string
+	typ       string
+	version   string
+}
+
+func packageCopyOf(f prioritize.Finding) packageCopyKey {
+	return packageCopyKey{container: f.Container, name: strings.ToLower(f.Package), typ: f.Type, version: f.Version}
 }
 
 // installedPackagesMatching returns the artifacts that the stored reports
@@ -248,20 +257,22 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 	notes = append(notes, manifestNotes...)
 
 	matchedArtifacts := installedPackagesMatching(manifests.Items, packageName)
-	matchedIdentities := map[packageArtifact]bool{}
-	for artifact := range matchedArtifacts {
-		matchedIdentities[artifactIdentity(artifact)] = true
-	}
 	rows := map[packageRowKey]*packageRow{}
 	for w, findings := range findingsByWorkload {
+		// Only a finding of a selected artifact creates a row at first, so an
+		// unrelated package that shares a name and ecosystem cannot slip in.
+		// A copy of a selected artifact in the same container (the same
+		// package, version and ecosystem under another PURL, as the image
+		// report and the filtered report may record it) is then admitted to
+		// attach its loaded state to that row.
+		matchedCopies := map[packageCopyKey]bool{}
 		for _, f := range findings {
-			// The image's report and the workload's filtered report can record
-			// the same installed package under different PURLs, one with the
-			// upstream and one without, so an exact match alone would drop the
-			// copy that carries the loaded state. The ecosystem keeps a deb and
-			// an npm package that share a name apart.
-			artifact := packageArtifactOf(f.Package, f.Type, f.PURL)
-			if !matchedArtifacts[artifact] && !matchedIdentities[artifactIdentity(artifact)] {
+			if matchedArtifacts[packageArtifactOf(f.Package, f.Type, f.PURL)] {
+				matchedCopies[packageCopyOf(f)] = true
+			}
+		}
+		for _, f := range findings {
+			if !matchedArtifacts[packageArtifactOf(f.Package, f.Type, f.PURL)] && !matchedCopies[packageCopyOf(f)] {
 				continue
 			}
 			if versionPrefix != "" && !versionMatchesPrefix(f.Version, versionPrefix) {

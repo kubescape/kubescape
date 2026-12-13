@@ -547,3 +547,43 @@ func TestFindWorkloadsByPackageSourceMatchKeepsLoadedState(t *testing.T) {
 	require.Equal(t, "yes", item.Loaded)
 	require.Equal(t, 1, item.Vulnerabilities)
 }
+
+// A source-package match must not admit an unrelated package that merely
+// shares the installed name and ecosystem: only the selected artifact and its
+// copies in the same container produce rows.
+func TestFindWorkloadsByPackageSourceMatchNeedsAGenuineCopy(t *testing.T) {
+	selected := wtffMatch("CVE-a", "High", "common", "")
+	selected.Artifact.Version = "1"
+	selected.Artifact.Type = "maven"
+	selected.Artifact.PURL = "pkg:maven/group-a/common@1"
+	selected.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-a"}}
+
+	foreign := wtffMatch("CVE-b", "High", "common", "")
+	foreign.Artifact.Version = "1"
+	foreign.Artifact.Type = "maven"
+	foreign.Artifact.PURL = "pkg:maven/group-b/common@1"
+
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "selected", "sha-a", false, "", selected),
+		workloadReport("prod", "same-name", "sha-b", false, "", foreign),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "source-a"})
+	require.Equal(t, 1, out.Total)
+	require.Equal(t, "selected", out.Items[0].Name)
+}
+
+// completion alone says the container was watched from its start, not that the
+// profile had finished learning, so a package missing from such a filtered
+// report stays unknown rather than being reported as not loaded.
+func TestFindWorkloadsByPackageCompleteReportsNeedACompletedProfile(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "learning", "sha-web", true, "complete"),
+		imageReport("sha-web", wtffMatch("CVE-2026-3000", "High", "openssl", "")),
+	}
+	reports[0].Annotations[manifestProfileStatusAnnot] = "ready"
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "openssl"})
+	item := findWorkloadByName(t, out, "learning")
+	require.Equal(t, "unknown", item.Loaded)
+}
