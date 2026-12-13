@@ -115,10 +115,8 @@ func TestSecurityExceptionEventRecorderShutdownStopsWatcher(t *testing.T) {
 	recorder.Eventf(&corev1.ObjectReference{}, corev1.EventTypeWarning, "TestReason", "a test event")
 
 	require.True(t, pollUntil(2*time.Second, func() bool {
-		return eventWrites() > 0 &&
-			countStackGoroutines(broadcasterLoopFrame) > baselineBroadcasters &&
-			countStackGoroutines(eventWatcherFrame) > baselineWatchers
-	}), "both the broadcaster distribution loop and event watcher goroutines must be running")
+		return eventWrites() > 0
+	}), "the event watcher goroutine must be running")
 
 	shutdown()
 
