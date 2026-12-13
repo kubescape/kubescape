@@ -11,11 +11,12 @@ on:
       - ".github/workflows/k8scveindex-feed.yaml"
 
 concurrency:
-  # Same grouping as 00-pr-scanner.yaml and rbac-parity.yaml: a PR's
-  # runs share its ref, so a new push supersedes the run it made
-  # obsolete and that run is cancelled. Every other trigger (schedule,
-  # workflow_dispatch) gets a group of its own, so a weekly feed check
-  # can neither cancel nor be replaced by a PR run.
+  # Same grouping as 00-pr-scanner.yaml and rbac-parity.yaml. PR runs
+  # already share refs/pull/<n>/merge, separate from master, and cancel
+  # their superseded predecessor. A schedule or workflow_dispatch run on
+  # master shares refs/heads/master with another run of the same trigger,
+  # so without run_id overlapping scheduled/manual runs would cancel or
+  # replace each other and lose a verdict.
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
