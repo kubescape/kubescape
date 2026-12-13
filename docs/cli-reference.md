@@ -1904,6 +1904,95 @@ kubescape decrypt encrypted-report.json > decrypted-report.json
 > deterministic pseudonymization produced by `--hide`.
 
 ---
+## kubescape attest
+
+Sign a scan report and write a verifiable attestation next to it.
+
+### Synopsis
+
+```bash
+kubescape attest <report.json> --key <private-key.pem> [--out <path>] [--cluster <name>] [--policy-version <release>]
+```
+
+### Description
+
+Signs an existing Kubescape posture or vulnerability report and writes an
+in-toto statement in a DSSE envelope. The default output is the report path
+with `.att.json` added, so `report.json` gets `report.json.att.json`. The report
+file itself is not changed.
+
+The statement records the report digest, the report kind, and the Kubescape
+version that produced the attestation. `--cluster` and `--policy-version`
+record what the report describes. Signing keys are Ed25519, ECDSA (P-256,
+P-384, P-521) or RSA private keys in PEM form. The signature covers both the
+statement and the payload type, so neither can be swapped without detection.
+
+Reports that are neither a posture report nor a vulnerability report are
+rejected: signing a file that carries no scan result proves nothing.
+
+### Flags
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--key` | Path to a PEM private key (Ed25519, ECDSA or RSA) | - |
+| `-o, --out` | Write the attestation here instead of `<report>.att.json` | - |
+| `--cluster` | Cluster name the report describes | - |
+| `--policy-version` | Policy release the report was evaluated against | - |
+| `--max-report-size` | Maximum report size to read, in bytes | 104857600 |
+| `-h, --help` | Help for attest | - |
+
+### Examples
+
+```bash
+# Write report.json.att.json
+kubescape attest report.json --key signing-key.pem
+
+# Record the cluster and policy release, and keep the attestation elsewhere
+kubescape attest report.json --key signing-key.pem \
+  --cluster prod --policy-version v2.0.301 --out evidence/report.att.json
+```
+
+---
+## kubescape verify
+
+Verify a report against its signed attestation.
+
+### Synopsis
+
+```bash
+kubescape verify <report.json> --key <public-key.pem> [--attestation <path>]
+```
+
+### Description
+
+Checks the DSSE signature of an attestation with the given public key, then
+compares the report digest in the statement with the file on disk. The command
+exits non-zero when the attestation was not signed by that key, when the
+payload is not a Kubescape posture statement, or when the report changed after
+it was signed. Public keys may be PKIX or PKCS#1 PEM, or a certificate.
+
+The default attestation path is `<report>.att.json`.
+
+### Flags
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--key` | Path to a PEM public key or certificate | - |
+| `--attestation` | Path to the attestation | `<report>.att.json` |
+| `--max-report-size` | Maximum report size to read, in bytes | 104857600 |
+| `-h, --help` | Help for verify | - |
+
+### Examples
+
+```bash
+# Verify the sidecar that attest wrote
+kubescape verify report.json --key signing-key.pub
+
+# Verify a report with an attestation stored elsewhere
+kubescape verify report.json --attestation evidence/report.att.json --key signing-key.pub
+```
+
+---
 ## kubescape list
 
 List available frameworks, controls and control configuration.
