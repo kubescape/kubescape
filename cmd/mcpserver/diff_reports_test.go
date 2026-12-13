@@ -2,8 +2,10 @@ package mcpserver
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/server"
@@ -411,4 +413,89 @@ func TestDiffReports_MinSeverity(t *testing.T) {
 			assert.Equal(t, "min_severity", te.Details["argument"])
 		}
 	})
+}
+
+// diffReportsPostureHeadWithFailures renders a posture report whose single
+// control fails on n distinct resources, so a comparison reports n new
+// changes.
+func diffReportsPostureHeadWithFailures(n int) string {
+	var b strings.Builder
+	b.WriteString(`{"results":[`)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"resourceID":"res%d","controls":[{"controlID":"C-HIGH","name":"High","status":{"status":"failed"}}]}`, i)
+	}
+	b.WriteString(`],"summaryDetails":{"controls":{"C-HIGH":{"scoreFactor":7.0}}}}`)
+	return b.String()
+}
+
+func TestDiffReports_PagingCutsEachBucket(t *testing.T) {
+	ksServer := newDiffReportsTestServer(t)
+	base := writeDiffReportFixture(t, diffReportsPostureBase)
+	head := writeDiffReportFixture(t, diffReportsPostureHeadWithFailures(150))
+
+	first := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "diff_reports", map[string]any{
+		"base_report": base,
+		"head_report": head,
+	}))
+	require.False(t, first.IsError, "unexpected tool error: %s", toolResultText(t, first))
+
+	var firstPage diffReportsResult
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, first)), &firstPage))
+	require.NotNil(t, firstPage.Posture)
+	assert.Equal(t, 150, firstPage.Counts.New, "counts must report the full bucket, not the page")
+	assert.Len(t, firstPage.Posture.New, defaultDiffChangesLimit)
+	assert.Equal(t, defaultDiffChangesLimit, firstPage.Paging.Limit)
+	assert.Equal(t, 0, firstPage.Paging.Offset)
+	assert.True(t, firstPage.Paging.Truncated)
+	require.NotNil(t, firstPage.Paging.NextOffset)
+	assert.Equal(t, defaultDiffChangesLimit, *firstPage.Paging.NextOffset)
+
+	second := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "diff_reports", map[string]any{
+		"base_report": base,
+		"head_report": head,
+		"offset":      *firstPage.Paging.NextOffset,
+	}))
+	require.False(t, second.IsError, "unexpected tool error: %s", toolResultText(t, second))
+
+	var secondPage diffReportsResult
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, second)), &secondPage))
+	require.NotNil(t, secondPage.Posture)
+	assert.Equal(t, 150, secondPage.Counts.New)
+	assert.Len(t, secondPage.Posture.New, 50)
+	assert.False(t, secondPage.Paging.Truncated)
+	assert.Nil(t, secondPage.Paging.NextOffset)
+	assert.NotEqual(t, firstPage.Posture.New[0].ControlID+firstPage.Posture.New[0].ResourceID,
+		secondPage.Posture.New[0].ControlID+secondPage.Posture.New[0].ResourceID,
+		"the second page must not repeat the first")
+}
+
+func TestDiffReports_PagingLimitMustBeInRange(t *testing.T) {
+	ksServer := newDiffReportsTestServer(t)
+	base := writeDiffReportFixture(t, diffReportsPostureBase)
+	head := writeDiffReportFixture(t, diffReportsPostureHead)
+
+	for _, limit := range []int{0, maxDiffChangesLimit + 1} {
+		result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "diff_reports", map[string]any{
+			"base_report": base,
+			"head_report": head,
+			"limit":       limit,
+		}))
+		assert.True(t, result.IsError, "limit %d must be rejected", limit)
+	}
+}
+
+func TestDiffReports_PagingOffsetMustNotBeNegative(t *testing.T) {
+	ksServer := newDiffReportsTestServer(t)
+	base := writeDiffReportFixture(t, diffReportsPostureBase)
+	head := writeDiffReportFixture(t, diffReportsPostureHead)
+
+	result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "diff_reports", map[string]any{
+		"base_report": base,
+		"head_report": head,
+		"offset":      -1,
+	}))
+	assert.True(t, result.IsError)
 }
