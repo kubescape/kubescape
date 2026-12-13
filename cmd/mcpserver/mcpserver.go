@@ -17,7 +17,6 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
-	"github.com/kubescape/storage/pkg/apis/softwarecomposition"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	spdxv1beta1 "github.com/kubescape/storage/pkg/generated/clientset/versioned/typed/softwarecomposition/v1beta1"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -196,15 +195,22 @@ type KubescapeMcpserver struct {
 	ksClient    spdxv1beta1.SpdxV1beta1Interface
 	// ksClientInit overrides newKsClient for this server instance; used by
 	// tests. Nil means use newKsClient.
-	ksClientInit   func() (spdxv1beta1.SpdxV1beta1Interface, error)
-	k8sClientMu    sync.Mutex
-	k8sClient      *k8sinterface.KubernetesApi
-	policyGetterMu sync.Mutex
-	policyGetter   getter.IPolicyGetter
-	scanSemMu      sync.Mutex
-	scanSem        *semaphore.Weighted
-	scanCtxMu      sync.Mutex
-	scanCtxs       map[string]*scanCtxState
+	ksClientInit         func() (spdxv1beta1.SpdxV1beta1Interface, error)
+	k8sClientMu          sync.Mutex
+	k8sClient            *k8sinterface.KubernetesApi
+	policyGetterMu       sync.Mutex
+	policyGetter         getter.IPolicyGetter
+	scanSemMu            sync.Mutex
+	scanSem              *semaphore.Weighted
+	scanCtxMu            sync.Mutex
+	scanCtxs             map[string]*scanCtxState
+	imageScanMu          sync.Mutex
+	imageScanSvc         imageScanner
+	imageScanInit        func(ctx context.Context) (imageScanner, error)
+	imageScanInitState   *imageScanInitState
+	imageScans           imageScanStore
+	imageScanSyncGrace   time.Duration
+	imageScanInitTimeout time.Duration
 
 	// storageToolList holds storage's read tools; see storageTools.
 	storageToolsOnce sync.Once
@@ -440,24 +446,6 @@ func createVulnerabilityToolsAndResources(ksServer *KubescapeMcpserver) {
 }
 
 func createConfigurationsToolsAndResources(ksServer *KubescapeMcpserver) {
-	listConfigSummariesTool := mcp.NewTool(
-		"list_configuration_security_scan_summaries",
-		mcp.WithDescription("List configuration scan results per resource: the failed controls (ID and severity) and the number of controls by status. Summaries are stored on every install; the full manifests behind get_configuration_security_scan_manifest are stored only when continuous scanning is enabled. kind, name and workload_namespace identify the scanned resource; for RBAC subjects the exact name is not stored, so name_label gives the name as a label value instead (at most 63 characters, may differ from the real name). Use list_controls for what a control checks."),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithDestructiveHintAnnotation(false),
-		mcp.WithString("namespace",
-			mcp.Description("Filter by namespace (optional, default all namespaces). A workload's summary is stored in the workload's namespace; summaries of cluster-scoped and RBAC resources are in 'kubescape'"),
-		),
-		mcp.WithString("min_severity",
-			mcp.Description("Only list failed controls at or above this severity, and only resources that have one: Critical, High, Medium or Low (optional). A page can then be empty while continue is set"),
-		),
-		mcp.WithString("continue",
-			mcp.Description("Optional Kubernetes continuation token for pagination"),
-		),
-	)
-
-	ksServer.s.AddTool(listConfigSummariesTool, ksServer.toolHandler(listConfigSummariesTool.Name))
-
 	configManifestTemplate := mcp.NewResourceTemplate(
 		"kubescape://configuration-manifests/{namespace}/{manifest_name}",
 		"Configuration Security Scan Manifest",
@@ -1063,36 +1051,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		}
 		responseBytes := v.([]byte)
 		return mcp.NewToolResultText(string(responseBytes)), nil
-	case "list_configuration_security_scan_summaries":
-		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		if namespaceStr == "" {
-			namespaceStr = metav1.NamespaceAll
-		}
-		minSeverity, toolErr := parseControlMinSeverity(arguments)
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		continueToken, toolErr := mcpStringArg(arguments, "continue")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		client, ksErr := ksServer.getKsClient()
-		if ksErr != nil {
-			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", ksErr), nil), nil
-		}
-		// Storage lists only metadata unless asked for the full spec.
-		chunk, err := client.WorkloadConfigurationScanSummaries(namespaceStr).List(ctx, metav1.ListOptions{ResourceVersion: softwarecomposition.ResourceVersionFullSpec, Limit: 100, Continue: continueToken})
-		if err != nil {
-			return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list configuration scan summaries: %v", err), nil), nil
-		}
-		responseJson, err := json.Marshal(configScanSummaryListResponse{Summaries: listConfigScanSummaryEntries(chunk.Items, minSeverity), Continue: chunk.GetContinue()})
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal configuration scan summaries: %w", err)
-		}
-		return mcp.NewToolResultText(string(responseJson)), nil
+	// list_configuration_security_scan_summaries is served by storage tools (storage_tools.go).
 	case "get_configuration_drift":
 		namespaceStr, toolErr := mcpStringArg(arguments, "namespace")
 		if toolErr != nil {
@@ -1380,6 +1339,8 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		return ksServer.GenerateVAP(ctx, arguments)
 	case "explain_control":
 		return ksServer.ExplainControl(ctx, arguments)
+	case "scan_image":
+		return ksServer.callScanImage(ctx, arguments)
 	default:
 		return nil, fmt.Errorf("unknown tool: %s", name)
 	}
@@ -1391,6 +1352,7 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 func registerTools(ksServer *KubescapeMcpserver) {
 	createScanResultsTool(ksServer)
 	createVulnerabilityToolsAndResources(ksServer)
+	createImageScanningTools(ksServer)
 	createConfigurationsToolsAndResources(ksServer)
 	createRuntimeToolsAndResources(ksServer)
 	createRBACScanningTools(ksServer)

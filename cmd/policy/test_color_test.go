@@ -153,14 +153,11 @@ func TestPolicy_NoColorEnvTakesPrecedence(t *testing.T) {
 }
 
 func TestPolicy_DestinationFileNotTerminal(t *testing.T) {
-	// Without FORCE_COLOR, writing to a file should not output ANSI
-	if _, set := os.LookupEnv("FORCE_COLOR"); set {
-		_ = os.Unsetenv("FORCE_COLOR")
-		t.Cleanup(func() { _ = os.Setenv("FORCE_COLOR", "1") })
-	}
-	if _, set := os.LookupEnv("NO_COLOR"); set {
-		_ = os.Unsetenv("NO_COLOR")
-	}
+	// The color decision treats an empty value as unset, and t.Setenv
+	// restores the original values when the test ends, so clearing color
+	// here cannot leak into other tests in this package.
+	t.Setenv("FORCE_COLOR", "")
+	t.Setenv("NO_COLOR", "")
 
 	dir := filepath.Join(t.TempDir(), "rule-file")
 	_, err := runPolicyCmdWithOut(t, "policy", "init", dir)

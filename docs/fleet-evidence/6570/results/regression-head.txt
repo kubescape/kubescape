@@ -1,0 +1,16 @@
+=== RUN   TestFleetWorkerPool
+=== RUN   TestFleetWorkerPool/ordered
+=== RUN   TestFleetWorkerPool/queued_cancellation
+=== RUN   TestFleetWorkerPool/already_cancelled
+=== RUN   TestFleetWorkerPool/one_context
+=== RUN   TestFleetWorkerPool/empty
+--- PASS: TestFleetWorkerPool (0.04s)
+    --- PASS: TestFleetWorkerPool/ordered (0.00s)
+    --- PASS: TestFleetWorkerPool/queued_cancellation (0.03s)
+    --- PASS: TestFleetWorkerPool/already_cancelled (0.00s)
+    --- PASS: TestFleetWorkerPool/one_context (0.00s)
+    --- PASS: TestFleetWorkerPool/empty (0.00s)
+=== RUN   TestFleetWorkerPoolCapsSubprocesses
+--- PASS: TestFleetWorkerPoolCapsSubprocesses (0.79s)
+PASS
+exit=0

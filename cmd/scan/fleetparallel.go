@@ -55,7 +55,7 @@ type fleetOutcome struct {
 // fleetOnlyFlags are set per child, or only make sense for the whole run.
 var fleetOnlyFlags = map[string]bool{
 	"kube-contexts": true, "fleet-report": true, "reference-cluster": true,
-	"retries": true, "fleet-config": true, "parallel": true, "output": true, "fleet-child-result": true,
+	"retries": true, "fleet-config": true, "parallel": true, "output": true, "fleet-child-result": true, "fleet-child-status-only": true,
 }
 
 // validateParallel rejects an explicit --parallel below 1, and one without --kube-contexts.
@@ -107,15 +107,28 @@ func fleetChildBaseArgs(invocation fleetCommandLine) []string {
 }
 
 // fleetChildArgs adds one context's fleet settings and the user's positional arguments to the base arguments.
-func fleetChildArgs(base, positional []string, kubeContext, output, result string, retries int) []string {
+func fleetChildArgs(base, positional []string, kubeContext, output, result string, retries int, statusOnly bool) []string {
 	args := slices.Clone(base)
 	args = append(args, "--kube-contexts="+csvField(kubeContext), "--output="+output, "--fleet-child-result="+result, fmt.Sprintf("--retries=%d", retries))
+	if statusOnly {
+		args = append(args, "--fleet-child-status-only")
+	}
 	return append(append(args, "--"), positional...)
 }
 
 // scanFleetInProcesses scans every context in its own process, at most KubeContextParallel at once.
 func scanFleetInProcesses(ctx context.Context, scanInfo *cautils.ScanInfo, outputPaths map[string]string) []fleetOutcome {
 	outcomes := make([]fleetOutcome, len(scanInfo.KubeContexts))
+	if len(outcomes) == 0 {
+		return outcomes
+	}
+	if err := ctx.Err(); err != nil {
+		for i, kubeContext := range scanInfo.KubeContexts {
+			outcomes[i] = failedOutcome(kubeContext, interruptedError{err: err}, 0)
+		}
+		return outcomes
+	}
+
 	dir, err := os.MkdirTemp("", "kubescape-fleet-")
 	if err != nil {
 		for i, kubeContext := range scanInfo.KubeContexts {
@@ -126,20 +139,36 @@ func scanFleetInProcesses(ctx context.Context, scanInfo *cautils.ScanInfo, outpu
 	defer os.RemoveAll(dir)
 
 	// Built once, since reading the command's flags is not safe from several goroutines.
+
 	base := fleetChildBaseArgs(fleetInvocation)
-	slots := make(chan struct{}, scanInfo.KubeContextParallel)
-	var wg sync.WaitGroup
-	for i, kubeContext := range scanInfo.KubeContexts {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			logger.L().Info("fleet scan: scanning context in its own process", helpers.String("context", kubeContext), helpers.String("output", outputPaths[kubeContext]))
-			outcomes[i] = runFleetChild(ctx, kubeContext, scanInfo, base, filepath.Join(dir, fmt.Sprint(i)))
-		}()
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	for range min(len(outcomes), scanInfo.KubeContextParallel) {
+		workers.Go(func() {
+			for i := range jobs {
+				kubeContext := scanInfo.KubeContexts[i]
+				logger.L().Info("fleet scan: scanning context in its own process", helpers.String("context", kubeContext), helpers.String("output", outputPaths[kubeContext]))
+				outcomes[i] = runFleetChild(ctx, kubeContext, scanInfo, base, filepath.Join(dir, fmt.Sprint(i)))
+			}
+		})
 	}
-	wg.Wait()
+
+	next := 0
+dispatch:
+	for ; next < len(outcomes) && ctx.Err() == nil; next++ {
+		select {
+		case jobs <- next:
+		case <-ctx.Done():
+			break dispatch
+		}
+	}
+	close(jobs)
+	// Workers own the dispatched indices. The dispatcher fills the remaining
+	// indices so the caller still sees one ordered outcome per context.
+	for i := next; i < len(outcomes); i++ {
+		outcomes[i] = failedOutcome(scanInfo.KubeContexts[i], interruptedError{err: ctx.Err()}, 0)
+	}
+	workers.Wait()
 	return outcomes
 }
 
@@ -150,7 +179,8 @@ func runFleetChild(ctx context.Context, kubeContext string, scanInfo *cautils.Sc
 		return failedOutcome(kubeContext, interruptedError{err: err}, time.Since(started))
 	}
 	resultPath, logPath := base+".json", base+".log"
-	command, err := fleetChildCommand(ctx, fleetChildArgs(baseArgs, fleetInvocation.args, kubeContext, scanInfo.Output, resultPath, scanInfo.KubeContextRetries))
+	statusOnly := !fleetReportRequested(scanInfo.FleetReport) && scanInfo.FleetChildResult == ""
+	command, err := fleetChildCommand(ctx, fleetChildArgs(baseArgs, fleetInvocation.args, kubeContext, scanInfo.Output, resultPath, scanInfo.KubeContextRetries, statusOnly))
 	if err != nil {
 		return failedOutcome(kubeContext, fmt.Errorf("start the scan: %w", err), time.Since(started))
 	}
@@ -165,7 +195,10 @@ func runFleetChild(ctx context.Context, kubeContext string, scanInfo *cautils.Sc
 	if ctx.Err() != nil {
 		return failedOutcome(kubeContext, interruptedError{err: ctx.Err()}, time.Since(started))
 	}
-	cluster, readErr := readChildCluster(resultPath, kubeContext)
+	outcome, readErr := readFleetChildOutcome(resultPath, kubeContext, statusOnly)
+	if statusOnly && readErr == nil && runErr == nil && !outcome.scanned {
+		readErr = errors.New("child exited successfully without completing the scan")
+	}
 	if readErr != nil {
 		err := fmt.Errorf("the scan wrote no result: %w", readErr)
 		if runErr != nil {
@@ -175,11 +208,6 @@ func runFleetChild(ctx context.Context, kubeContext string, scanInfo *cautils.Sc
 			err = fmt.Errorf("%w: %s", err, tail)
 		}
 		return failedOutcome(kubeContext, err, time.Since(started))
-	}
-	outcome := fleetOutcome{cluster: cluster, scanned: cluster.Scanned(), attempts: cluster.Attempts}
-	// Only a fleet report or a child result reads the cluster's report, so without one it is not kept until every child is done.
-	if !fleetReportRequested(scanInfo.FleetReport) && scanInfo.FleetChildResult == "" {
-		outcome.cluster.Report = nil
 	}
 	if runErr == nil {
 		return outcome
@@ -251,6 +279,44 @@ func openFleetChildFile(path string) (*os.File, error) {
 		return nil, fmt.Errorf("%w: %q", ErrFleetFileNotRegular, path)
 	}
 	return file, nil
+}
+
+// fleetChildStatus is the private wire format when the parent needs no posture report.
+type fleetChildStatus struct {
+	Context  string                  `json:"context"`
+	Status   fleet.ClusterScanStatus `json:"status"`
+	Attempts int                     `json:"attempts"`
+}
+
+func readFleetChildOutcome(path, kubeContext string, statusOnly bool) (fleetOutcome, error) {
+	if !statusOnly {
+		cluster, err := readChildCluster(path, kubeContext)
+		return fleetOutcome{cluster: cluster, scanned: cluster.Scanned(), attempts: cluster.Attempts}, err
+	}
+	file, err := openFleetChildFile(path)
+	if err != nil {
+		return fleetOutcome{}, err
+	}
+	defer func() { _ = file.Close() }()
+	status := fleetChildStatus{Attempts: -1}
+	decoder := json.NewDecoder(file)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&status); err != nil {
+		return fleetOutcome{}, err
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		return fleetOutcome{}, errors.New("unexpected data after the child status")
+	}
+	switch status.Status {
+	case fleet.ClusterScanned, fleet.ClusterCancelled, fleet.ClusterUnreachable, fleet.ClusterError:
+	default:
+		return fleetOutcome{}, fmt.Errorf("invalid child status %q", status.Status)
+	}
+	if status.Context != kubeContext || status.Attempts < 0 || (status.Attempts == 0 && status.Status != fleet.ClusterCancelled) {
+		return fleetOutcome{}, fmt.Errorf("inconsistent child status for %q", kubeContext)
+	}
+	cluster := fleet.ClusterResult{ClusterID: kubeContext, Context: kubeContext, Status: status.Status, Attempts: status.Attempts}
+	return fleetOutcome{cluster: cluster, scanned: status.Status == fleet.ClusterScanned, attempts: status.Attempts}, nil
 }
 
 // readChildCluster reads the one cluster a child's result holds.

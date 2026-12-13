@@ -51,7 +51,8 @@ func TestCollectUnsupportedPolicies(t *testing.T) {
 			lists := []*metav1.APIResourceList{{GroupVersion: "projectcalico.org/v3", APIResources: []metav1.APIResource{{Name: "networkpolicies", Kind: "NetworkPolicy", Namespaced: true, Verbs: metav1.Verbs{"list"}}}}}
 			err := &discovery.ErrGroupDiscoveryFailed{Groups: map[schema.GroupVersion]error{{Group: "cilium.io", Version: "v2"}: errors.New("discovery unavailable")}}
 			got := CollectUnsupportedPolicies(t.Context(), client, lists, err, "team")
-			require.Len(t, got.Sources, 6)
+			require.Len(t, got.Sources, len(knownSources))
+			require.Contains(t, got.Sources, SourceStatus{Source: adminNP, State: SourceAbsent})
 			require.Contains(t, got.Sources, SourceStatus{Source: calicoNP, State: tc.state})
 			require.Contains(t, got.Sources, SourceStatus{Source: calicoGNP, State: SourceAbsent})
 			require.Contains(t, got.Sources, SourceStatus{Source: ciliumNP, State: SourceFailed})
@@ -61,4 +62,25 @@ func TestCollectUnsupportedPolicies(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCollectUnsupportedPolicies_AdminNetworkPolicyIsListedClusterWide(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// A namespace restriction must not narrow a cluster-scoped kind.
+		if r.URL.Path != "/apis/policy.networking.k8s.io/v1alpha1/adminnetworkpolicies" {
+			t.Errorf("unexpected list %s", r.URL)
+			w.WriteHeader(404)
+			return
+		}
+		fmt.Fprint(w, `{"apiVersion":"policy.networking.k8s.io/v1alpha1","kind":"AdminNetworkPolicyList","metadata":{},"items":[{"metadata":{"name":"cluster-control"}}]}`)
+	}))
+	defer server.Close()
+	client := dynamic.NewForConfigOrDie(&rest.Config{Host: server.URL})
+	lists := []*metav1.APIResourceList{{GroupVersion: "policy.networking.k8s.io/v1alpha1", APIResources: []metav1.APIResource{{Name: "adminnetworkpolicies", Kind: "AdminNetworkPolicy", Namespaced: false, Verbs: metav1.Verbs{"list"}}}}}
+	got := CollectUnsupportedPolicies(t.Context(), client, lists, nil, "team")
+	require.Contains(t, got.Sources, SourceStatus{Source: adminNP, State: SourceChecked})
+	require.Contains(t, got.Sources, SourceStatus{Source: baselineNP, State: SourceAbsent})
+	require.Contains(t, got.Sources, SourceStatus{Source: clusterNP, State: SourceAbsent})
+	require.Equal(t, []UnsupportedPolicy{{Source: adminNP, Name: "cluster-control"}}, got.Policies)
 }

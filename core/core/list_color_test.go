@@ -62,7 +62,7 @@ func TestPrettyPrintControls_IDsAreCyan(t *testing.T) {
 	})
 
 	assert.Contains(t, got, gchalk.WithBrightCyan().Bold("C-0001"))
-	assert.Contains(t, got, gchalk.Cyan("https://hub.armosec.io/docs/c-0001"))
+	assert.Contains(t, got, gchalk.Cyan("https://kubescape.io/docs/controls/c-0001/"))
 }
 
 func TestPrettyPrintListFormat_FrameworksColored(t *testing.T) {
@@ -258,5 +258,5 @@ func TestShortFormatControlRows_Colored(t *testing.T) {
 
 	assert.Contains(t, formatted, gchalk.WithBrightWhite().Bold("Control ID"))
 	assert.Contains(t, formatted, gchalk.WithBrightCyan().Bold("C-0001"))
-	assert.Contains(t, formatted, gchalk.Cyan("https://hub.armosec.io/docs/c-0001"))
+	assert.Contains(t, formatted, gchalk.Cyan("https://kubescape.io/docs/controls/c-0001/"))
 }

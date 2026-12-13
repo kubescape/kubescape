@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
+	"unicode"
 
 	"github.com/jwalton/gchalk"
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -213,14 +214,14 @@ func renderPretty(w io.Writer, a *webhookcoverage.Analysis, verbose bool, chalk 
 	if reasons := incompleteReasons(a); len(reasons) > 0 {
 		fmt.Fprintln(w, "\n"+yellow("Incomplete Analysis:"))
 		for _, reason := range reasons {
-			fmt.Fprintf(w, "  - %s\n", reason)
+			fmt.Fprintf(w, "  - %s\n", sanitizeOutputText(reason))
 		}
 	}
 
 	if len(a.ConfigurationIssues) > 0 {
 		fmt.Fprintln(w, "\n"+yellow("Configuration Issues:"))
 		for _, issue := range a.ConfigurationIssues {
-			fmt.Fprintf(w, "  - %s\n", issue)
+			fmt.Fprintf(w, "  - %s\n", sanitizeOutputText(issue))
 		}
 	}
 
@@ -230,7 +231,7 @@ func renderPretty(w io.Writer, a *webhookcoverage.Analysis, verbose bool, chalk 
 		fmt.Fprintln(tw, "TYPE\tCONFIGURATION\tWEBHOOK\tMATCHED\tNOT_MATCHED\tINDETERMINATE")
 		for _, wh := range a.Webhooks {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%d\n",
-				wh.Type, wh.Configuration, wh.Webhook, wh.Matched, wh.NotMatched, wh.Indeterminate)
+				sanitizeOutputText(string(wh.Type)), sanitizeOutputText(wh.Configuration), sanitizeOutputText(wh.Webhook), wh.Matched, wh.NotMatched, wh.Indeterminate)
 		}
 		_ = tw.Flush()
 	}
@@ -242,13 +243,13 @@ func renderPretty(w io.Writer, a *webhookcoverage.Analysis, verbose bool, chalk 
 			if ns == "" {
 				ns = "<none>"
 			}
-			fmt.Fprintf(w, "  %s/%s (namespace: %s)\n", wl.Kind, wl.Name, ns)
+			fmt.Fprintf(w, "  %s/%s (namespace: %s)\n", sanitizeOutputText(wl.Kind), sanitizeOutputText(wl.Name), sanitizeOutputText(ns))
 			if len(wl.Results) == 0 {
 				fmt.Fprintln(w, "    (no webhook results)")
 				continue
 			}
 			for _, r := range wl.Results {
-				verdictStr := string(r.Verdict)
+				verdictStr := sanitizeOutputText(string(r.Verdict))
 				switch r.Verdict {
 				case webhookcoverage.Matched:
 					verdictStr = green(verdictStr)
@@ -257,9 +258,9 @@ func renderPretty(w io.Writer, a *webhookcoverage.Analysis, verbose bool, chalk 
 				case webhookcoverage.Indeterminate:
 					verdictStr = yellow(verdictStr)
 				}
-				fmt.Fprintf(w, "    - [%s] %s/%s: %s", r.Type, r.Configuration, r.Webhook, verdictStr)
+				fmt.Fprintf(w, "    - [%s] %s/%s: %s", sanitizeOutputText(string(r.Type)), sanitizeOutputText(r.Configuration), sanitizeOutputText(r.Webhook), verdictStr)
 				if len(r.Reasons) > 0 && (verbose || r.Verdict != webhookcoverage.Matched) {
-					fmt.Fprintf(w, " (%s)", joinReasons(r.Reasons))
+					fmt.Fprintf(w, " (%s)", sanitizeOutputText(joinReasons(r.Reasons)))
 				}
 				fmt.Fprintln(w)
 			}
@@ -269,7 +270,7 @@ func renderPretty(w io.Writer, a *webhookcoverage.Analysis, verbose bool, chalk 
 	if verbose && len(a.Skipped) > 0 {
 		fmt.Fprintln(w, "\n"+bold("Skipped Kinds:"))
 		for _, sk := range a.Skipped {
-			fmt.Fprintf(w, "  - %s %s (%s): %d\n", sk.APIVersion, sk.Kind, sk.Reason, sk.Count)
+			fmt.Fprintf(w, "  - %s %s (%s): %d\n", sanitizeOutputText(sk.APIVersion), sanitizeOutputText(sk.Kind), sanitizeOutputText(sk.Reason), sk.Count)
 		}
 	}
 
@@ -286,7 +287,8 @@ func writeTable(w io.Writer, a *webhookcoverage.Analysis, verbose bool) error {
 		if ns == "" {
 			ns = "-"
 		}
-		wlLabel := wl.Kind + "/" + wl.Name
+		wlLabel := sanitizeOutputText(wl.Kind + "/" + wl.Name)
+		ns = sanitizeOutputText(ns)
 		if len(wl.Results) == 0 {
 			fmt.Fprintf(tw, "%s\t%s\t-\t-\t-\t-\t-\n", wlLabel, ns)
 			continue
@@ -294,17 +296,18 @@ func writeTable(w io.Writer, a *webhookcoverage.Analysis, verbose bool) error {
 		for _, r := range wl.Results {
 			reasons := "-"
 			if len(r.Reasons) > 0 && (verbose || r.Verdict != webhookcoverage.Matched) {
-				reasons = joinReasons(r.Reasons)
+				reasons = sanitizeOutputText(joinReasons(r.Reasons))
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				wlLabel, ns, r.Type, r.Configuration, r.Webhook, r.Verdict, reasons)
+				wlLabel, ns, sanitizeOutputText(string(r.Type)), sanitizeOutputText(r.Configuration),
+				sanitizeOutputText(r.Webhook), sanitizeOutputText(string(r.Verdict)), reasons)
 		}
 	}
 	if err := tw.Flush(); err != nil {
 		return err
 	}
 	if reasons := incompleteReasons(a); len(reasons) > 0 {
-		fmt.Fprintf(w, "\nWARNING: incomplete analysis: %s\n", strings.Join(reasons, "; "))
+		fmt.Fprintf(w, "\nWARNING: incomplete analysis: %s\n", sanitizeOutputText(strings.Join(reasons, "; ")))
 	}
 	return nil
 }
@@ -462,7 +465,11 @@ func writeMarkdown(w io.Writer, a *webhookcoverage.Analysis, verbose bool) error
 		fmt.Fprintln(w, "### Incomplete Analysis")
 		fmt.Fprintln(w)
 		for _, reason := range reasons {
-			fmt.Fprintf(w, "- %s\n", escapeMD(reason))
+			// Bullets are plain Markdown, not a code span: wrapping the
+			// sanitized text in one keeps a manifest-controlled name from
+			// turning into an active link. escapeMD has already replaced any
+			// backticks, so a single fence cannot be terminated early.
+			fmt.Fprintf(w, "- `%s`\n", escapeMD(reason))
 		}
 		fmt.Fprintln(w)
 	}
@@ -474,7 +481,7 @@ func writeMarkdown(w io.Writer, a *webhookcoverage.Analysis, verbose bool) error
 		fmt.Fprintln(w, "| --- | --- | --- | ---: | ---: | ---: |")
 		for _, wh := range a.Webhooks {
 			fmt.Fprintf(w, "| %s | `%s` | `%s` | %d | %d | %d |\n",
-				wh.Type, escapeMD(wh.Configuration), escapeMD(wh.Webhook), wh.Matched, wh.NotMatched, wh.Indeterminate)
+				escapeMD(string(wh.Type)), escapeMD(wh.Configuration), escapeMD(wh.Webhook), wh.Matched, wh.NotMatched, wh.Indeterminate)
 		}
 		fmt.Fprintln(w)
 	}
@@ -492,12 +499,15 @@ func writeMarkdown(w io.Writer, a *webhookcoverage.Analysis, verbose bool) error
 			for _, r := range wl.Results {
 				reasons := "-"
 				if len(r.Reasons) > 0 && (verbose || r.Verdict != webhookcoverage.Matched) {
-					reasons = escapeMD(joinReasons(r.Reasons))
+					// The reasons column is plain Markdown too; a code span
+					// keeps reason text from becoming an active link. Pipes
+					// must still be escaped for the table row to stay intact.
+					reasons = "`" + escapeMD(joinReasons(r.Reasons)) + "`"
 				}
 				fmt.Fprintf(w, "| `%s/%s` | `%s` | `%s/%s` | `%s` | %s |\n",
 					escapeMD(wl.Kind), escapeMD(wl.Name), escapeMD(ns),
 					escapeMD(r.Configuration), escapeMD(r.Webhook),
-					r.Verdict, reasons)
+					escapeMD(string(r.Verdict)), reasons)
 			}
 		}
 	}
@@ -505,9 +515,26 @@ func writeMarkdown(w io.Writer, a *webhookcoverage.Analysis, verbose bool) error
 }
 
 func escapeMD(s string) string {
+	s = sanitizeOutputText(s)
 	s = strings.ReplaceAll(s, "|", "\\|")
-	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "`", "'")
 	return s
+}
+
+// sanitizeOutputText collapses line breaks to spaces and strips control
+// characters (C0, C1, and DEL) so manifest-controlled strings - kind, name,
+// namespace, webhook names, and reasons - cannot inject terminal escape
+// sequences, extra table columns, or new lines into any webhook output format
+// (CWE-150). Tabs are folded to spaces so they cannot shift tabwriter columns.
+func sanitizeOutputText(s string) string {
+	s = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "\t", " ").Replace(s)
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	return strings.TrimSpace(s)
 }
 
 // --- JUnit Printer ---

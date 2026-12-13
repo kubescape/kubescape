@@ -3,10 +3,10 @@ package lsp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
@@ -44,10 +44,39 @@ func planFixesWithFixHandler(ctx context.Context, req fixPlanRequest) (fixPlan, 
 	if root == "" {
 		root = filepath.Dir(req.filePath)
 	}
-	if !below(pathKey(canonical(root)), pathKey(canonical(req.filePath))) {
+	canonRoot := canonical(root)
+	canonFile := canonical(req.filePath)
+	if !below(pathKey(canonRoot), pathKey(canonFile)) {
 		return fixPlan{}, fmt.Errorf("file %q is outside workspace root %q", req.filePath, root)
 	}
 	scopedReport := scopeReportBaseToRoot(req.reportBytes, root, req.filePath)
+
+	effectiveRoot := root
+	targetPath := req.filePath
+	if _, statErr := os.Lstat(req.filePath); errors.Is(statErr, os.ErrNotExist) {
+		rel, relErr := filepath.Rel(canonRoot, canonFile)
+		if relErr != nil || rel == "." || !filepath.IsLocal(rel) {
+			return fixPlan{}, fmt.Errorf("file %q is outside workspace root %q", req.filePath, root)
+		}
+		stageRoot, err := os.MkdirTemp("", "kubescape-lsp-fix-stage-*")
+		if err != nil {
+			return fixPlan{}, fmt.Errorf("create stage dir: %w", err)
+		}
+		defer func() {
+			_ = os.RemoveAll(stageRoot)
+		}()
+		stageRoot = canonical(stageRoot)
+		stagedFile := filepath.Join(stageRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(stagedFile), 0o750); err != nil {
+			return fixPlan{}, fmt.Errorf("create stage parent dir: %w", err)
+		}
+		if err := os.WriteFile(stagedFile, []byte(req.documentText), 0o600); err != nil {
+			return fixPlan{}, fmt.Errorf("write staged buffer: %w", err)
+		}
+		scopedReport = rebaseReportRoot(scopedReport, stageRoot, stagedFile)
+		effectiveRoot = stageRoot
+		targetPath = stagedFile
+	}
 
 	tmpFile, err := os.CreateTemp("", "kubescape-lsp-report-*.json")
 	if err != nil {
@@ -65,7 +94,7 @@ func planFixesWithFixHandler(ctx context.Context, req fixPlanRequest) (fixPlan, 
 		return fixPlan{}, fmt.Errorf("close temp report: %w", err)
 	}
 
-	osRoot, err := os.OpenRoot(root)
+	osRoot, err := os.OpenRoot(effectiveRoot)
 	if err != nil {
 		return fixPlan{}, fmt.Errorf("open workspace root: %w", err)
 	}
@@ -76,7 +105,7 @@ func planFixesWithFixHandler(ctx context.Context, req fixPlanRequest) (fixPlan, 
 		ReportFile:      tmpName,
 		DryRun:          true,
 		NoConfirm:       true,
-		BasePath:        root,
+		BasePath:        effectiveRoot,
 		IncludeControls: req.controlIDs,
 	}
 	handler, err := fixhandler.NewFixHandlerWithRoot(fixInfo, osRoot)
@@ -84,7 +113,7 @@ func planFixesWithFixHandler(ctx context.Context, req fixPlanRequest) (fixPlan, 
 		return fixPlan{}, fmt.Errorf("init fix handler: %w", err)
 	}
 
-	targetKey := canonicalKey(req.filePath)
+	targetKey := canonicalKey(targetPath)
 	var matched []fixhandler.ResourceFixInfo
 	for _, rfi := range handler.PrepareResourcesToFix(ctx) {
 		if canonicalKey(rfi.FilePath) == targetKey {
@@ -132,6 +161,7 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 		planner = planFixesWithFixHandler
 	}
 	workspaceRoot := coord.rootFor(path)
+	useDocChanges := s.useDocumentChanges()
 
 	var actions []protocol.CommandOrCodeAction
 	if wantQuickFix {
@@ -169,22 +199,21 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 			if placeholder {
 				title += " (requires value)"
 			}
-			kind := protocol.CodeActionKindQuickFix
+			kind := codeActionKindQuickFixKubescape
 			preferred := !placeholder
 			actions = append(actions, &protocol.CodeAction{
 				Title:       title,
 				Kind:        &kind,
 				Diagnostics: matchingDiagnosticsForControl(findings, f.ControlID, params),
 				IsPreferred: &preferred,
-				Edit:        versionedWorkspaceEdit(doc.uri, doc.version, edits),
+				Edit:        workspaceEditForClient(doc.uri, doc.version, edits, useDocChanges),
 			})
 		}
 	}
 
 	if wantFixAll {
 		allControlIDs := uniqueControlIDs(findings)
-		explicitFixAll := slices.Contains(params.Context.Only, protocol.CodeActionKindSource) ||
-			slices.Contains(params.Context.Only, protocol.CodeActionKindSourceFixAll)
+		explicitFixAll := len(params.Context.Only) > 0 && actionKindMatchesOnly(codeActionKindSourceFixAllKubescape, params.Context.Only)
 		if len(allControlIDs) > 0 && (len(actions) > 1 || explicitFixAll) {
 			plan, err := planner(ctx, fixPlanRequest{
 				filePath:      doc.path,
@@ -198,11 +227,11 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 					if now, stillOpen := s.docs.get(path); !stillOpen || now.openID != doc.openID || now.version != doc.version {
 						return nil, nil
 					}
-					kind := protocol.CodeActionKindSourceFixAll
+					kind := codeActionKindSourceFixAllKubescape
 					actions = append(actions, &protocol.CodeAction{
 						Title: "Kubescape: Fix all auto-fixable issues",
 						Kind:  &kind,
-						Edit:  versionedWorkspaceEdit(doc.uri, doc.version, edits),
+						Edit:  workspaceEditForClient(doc.uri, doc.version, edits, useDocChanges),
 					})
 				}
 			}
@@ -210,6 +239,22 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 	}
 
 	return actions, nil
+}
+
+const (
+	codeActionKindQuickFixKubescape     protocol.CodeActionKind = protocol.CodeActionKindQuickFix + ".kubescape"
+	codeActionKindSourceFixAllKubescape protocol.CodeActionKind = protocol.CodeActionKindSourceFixAll + ".kubescape"
+)
+
+func workspaceEditForClient(docURI string, version int32, edits []protocol.TextEdit, useDocumentChanges bool) *protocol.WorkspaceEdit {
+	if useDocumentChanges {
+		return versionedWorkspaceEdit(docURI, version, edits)
+	}
+	return &protocol.WorkspaceEdit{
+		Changes: map[uri.URI][]protocol.TextEdit{
+			uri.URI(docURI): edits,
+		},
+	}
 }
 
 func versionedWorkspaceEdit(docURI string, version int32, edits []protocol.TextEdit) *protocol.WorkspaceEdit {
@@ -236,16 +281,22 @@ func requestedCodeActionKinds(only []protocol.CodeActionKind) (quickFix, fixAll 
 	if len(only) == 0 {
 		return true, true
 	}
+	return actionKindMatchesOnly(codeActionKindQuickFixKubescape, only),
+		actionKindMatchesOnly(codeActionKindSourceFixAllKubescape, only)
+}
+
+// actionKindMatchesOnly reports whether actionKind satisfies any requested LSP
+// hierarchical kind filter in only (exact match, empty filter, or descendant of
+// a requested parent kind such as "quickfix", "source", or "source.fixAll").
+func actionKindMatchesOnly(actionKind protocol.CodeActionKind, only []protocol.CodeActionKind) bool {
+	ks := string(actionKind)
 	for _, k := range only {
-		ks := string(k)
-		if ks == "" || ks == string(protocol.CodeActionKindQuickFix) || strings.HasPrefix(string(protocol.CodeActionKindQuickFix), ks+".") {
-			quickFix = true
-		}
-		if ks == string(protocol.CodeActionKindSource) || ks == string(protocol.CodeActionKindSourceFixAll) || strings.HasPrefix(string(protocol.CodeActionKindSourceFixAll), ks+".") {
-			fixAll = true
+		rs := string(k)
+		if rs == "" || ks == rs || strings.HasPrefix(ks, rs+".") {
+			return true
 		}
 	}
-	return quickFix, fixAll
+	return false
 }
 
 func selectCodeActionFindings(findings []fileFinding, params *protocol.CodeActionParams) []fileFinding {
@@ -469,6 +520,41 @@ func scopeReportBaseToRoot(reportBytes []byte, root, filePath string) []byte {
 
 	if !changed {
 		return reportBytes
+	}
+	marshaled, err := json.Marshal(&report)
+	if err != nil {
+		return reportBytes
+	}
+	return marshaled
+}
+
+// rebaseReportRoot rewrites a scoped report's base and resource source paths to
+// point at a temporary staging root for an unsaved buffer that does not yet
+// exist on disk.
+func rebaseReportRoot(reportBytes []byte, toRoot, toFile string) []byte {
+	var report reporthandlingv2.PostureReport
+	if err := json.Unmarshal(reportBytes, &report); err != nil {
+		return reportBytes
+	}
+	ctxMeta := &report.Metadata.ContextMetadata
+	if ctxMeta.DirectoryContextMetadata != nil && ctxMeta.DirectoryContextMetadata.BasePath != "" {
+		ctxMeta.DirectoryContextMetadata.BasePath = toRoot
+	}
+	if ctxMeta.RepoContextMetadata != nil && ctxMeta.RepoContextMetadata.LocalRootPath != "" {
+		ctxMeta.RepoContextMetadata.LocalRootPath = toRoot
+	}
+	if ctxMeta.FileContextMetadata != nil && ctxMeta.FileContextMetadata.FilePath != "" {
+		ctxMeta.FileContextMetadata.FilePath = toFile
+	}
+	for i := range report.Resources {
+		if report.Resources[i].Source != nil && report.Resources[i].Source.Path != "" {
+			report.Resources[i].Source.Path = toRoot
+		}
+	}
+	for i := range report.Results {
+		if report.Results[i].RawResource != nil && report.Results[i].RawResource.Source != nil && report.Results[i].RawResource.Source.Path != "" {
+			report.Results[i].RawResource.Source.Path = toRoot
+		}
 	}
 	marshaled, err := json.Marshal(&report)
 	if err != nil {

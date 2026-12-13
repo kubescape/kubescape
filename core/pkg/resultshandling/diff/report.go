@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -26,10 +27,88 @@ import (
 // makes finding identities incomparable without decrypting them first.
 var ErrEncryptedReport = errors.New("cannot diff encrypted report: decrypt first with 'kubescape decrypt'")
 
-type rawEncryptionMetadata struct {
-	EncryptionMetadata *struct {
-		EncryptedDEK string `json:"encryptedDEK"`
-	} `json:"encryptionMetadata,omitempty"`
+// encryptedValuePrefix starts every value kubescape scan --encrypt encrypts
+// with the report's data key (reportcrypto's ciphertext envelope). kubescape
+// decrypt deliberately keeps the wrapped data key in
+// metadata.encryptionMetadata.encryptedDEK, so that one field is not a sign
+// that a report is still encrypted: only a remaining ciphertext elsewhere is.
+// Current releases wrap the key in ENC[ARGON2ID_AES256_GCM,...], but releases
+// before the Argon2id key derivation wrapped it in this same envelope.
+const encryptedValuePrefix = "ENC[AES256_GCM,"
+
+// encryptedValue matches a whole ciphertext in that envelope, as reportcrypto
+// writes it: the prefix, a base64 nonce, a comma, base64 ciphertext and "]".
+// Plain text that only mentions the prefix, or another tool's value in the
+// same notation such as a SOPS "ENC[AES256_GCM,data:...,iv:...]" in scanned
+// content, doesn't match, so it doesn't make a report look encrypted.
+var encryptedValue = regexp.MustCompile(`ENC\[AES256_GCM,[A-Za-z0-9+/]+={0,2},[A-Za-z0-9+/]+={0,2}\]`)
+
+// containsCiphertext reports whether any JSON string in data, a key or a value,
+// still holds an encryptedValue ciphertext, other than the wrapped data
+// key at metadata.encryptionMetadata.encryptedDEK. A report holding neither the
+// prefix nor a \u escape can't hold one, since no shorter JSON escape stands
+// for any of its characters; any other report is decoded token by token, to
+// compare strings as they decode ("\u0045NC[...") and to know where each
+// string sits. A report that is not valid JSON is left to the parser to reject.
+func containsCiphertext(data []byte) bool {
+	if !bytes.Contains(data, []byte(encryptedValuePrefix)) && !bytes.Contains(data, []byte(`\u`)) {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	// Keep numbers as text: converting one such as 1e1000 to float64 fails,
+	// and that error would end the scan before a ciphertext further on.
+	decoder.UseNumber()
+	// path holds a frame for each open object or array; key is the name of the
+	// object member being read, and expectKey whether the next token is a name.
+	type frame struct {
+		object    bool
+		expectKey bool
+		key       string
+	}
+	var path []frame
+	valueDone := func() {
+		if n := len(path); n > 0 && path[n-1].object {
+			path[n-1].expectKey = true
+		}
+	}
+	isWrappedDEK := func() bool {
+		return len(path) == 3 &&
+			path[0].object && path[0].key == "metadata" &&
+			path[1].object && path[1].key == "encryptionMetadata" &&
+			path[2].object && path[2].key == "encryptedDEK"
+	}
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		switch t := token.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				path = append(path, frame{object: true, expectKey: true})
+			case '[':
+				path = append(path, frame{})
+			default:
+				path = path[:len(path)-1]
+				valueDone()
+			}
+		case string:
+			if n := len(path); n > 0 && path[n-1].object && path[n-1].expectKey {
+				if encryptedValue.MatchString(t) {
+					return true
+				}
+				path[n-1].key, path[n-1].expectKey = t, false
+				continue
+			}
+			if encryptedValue.MatchString(t) && !isWrappedDEK() {
+				return true
+			}
+			valueDone()
+		default:
+			valueDone()
+		}
+	}
 }
 
 // These intentionally small report types parse only fields that affect diff
@@ -326,19 +405,11 @@ func parseReport(data []byte) (*scanReport, error) {
 		return nil, fmt.Errorf("invalid report: expected a JSON object")
 	}
 
-	if metadataJSON, exists := topLevel["metadata"]; exists && !isJSONNull(metadataJSON) {
-		var encCheck rawEncryptionMetadata
-		if err := json.Unmarshal(metadataJSON, &encCheck); err == nil && encCheck.EncryptionMetadata != nil && strings.TrimSpace(encCheck.EncryptionMetadata.EncryptedDEK) != "" {
-			return nil, ErrEncryptedReport
-		}
-	}
-	if encJSON, exists := topLevel["encryptionMetadata"]; exists && !isJSONNull(encJSON) {
-		var encDek struct {
-			EncryptedDEK string `json:"encryptedDEK"`
-		}
-		if err := json.Unmarshal(encJSON, &encDek); err == nil && strings.TrimSpace(encDek.EncryptedDEK) != "" {
-			return nil, ErrEncryptedReport
-		}
+	// A report is encrypted while any of its values is still ciphertext. Its
+	// encryptionMetadata alone does not say so: a report kubescape decrypt has
+	// restored keeps the wrapped data key, and must still be comparable.
+	if containsCiphertext(data) {
+		return nil, ErrEncryptedReport
 	}
 
 	summaryJSON, hasSummary := topLevel["summaryDetails"]

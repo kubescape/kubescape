@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/meta"
@@ -18,11 +19,15 @@ func getDeleteCmd(ks meta.IKubescape) *cobra.Command {
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 			used := make(map[string]bool, len(args))
 			for _, a := range args {
-				used[a] = true
+				normalized := normalizeConfigKey(strings.TrimSpace(a))
+				if normalized == "account" {
+					normalized = "accountid"
+				}
+				used[normalized] = true
 			}
 			var remaining []string
 			for _, key := range stringKeysToSlice(supportConfigSet) {
-				if !used[key] {
+				if !used[normalizeConfigKey(key)] {
 					remaining = append(remaining, key)
 				}
 			}

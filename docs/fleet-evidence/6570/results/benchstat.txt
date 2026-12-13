@@ -1,0 +1,38 @@
+goos: linux
+goarch: amd64
+pkg: github.com/kubescape/kubescape/v4/cmd/scan
+cpu: 12th Gen Intel(R) Core(TM) i7-1255U
+                             │ bench-baseline.txt │            bench-head.txt            │
+                             │   cancel-sec/op    │ cancel-sec/op  vs base               │
+FleetSchedulerCancel/1000-4         3251.4µ ± ∞ ¹    500.0µ ± ∞ ¹  -84.62% (p=0.008 n=5)
+FleetSchedulerCancel/10000-4        27.353m ± ∞ ¹    2.977m ± ∞ ¹  -89.11% (p=0.008 n=5)
+geomean                              9.431m          1.220m        -87.06%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                             │ bench-baseline.txt │           bench-head.txt           │
+                             │     goroutines     │ goroutines   vs base               │
+FleetSchedulerCancel/1000-4        1001.000 ± ∞ ¹   9.000 ± ∞ ¹  -99.10% (p=0.008 n=5)
+FleetSchedulerCancel/10000-4      10001.000 ± ∞ ¹   9.000 ± ∞ ¹  -99.91% (p=0.008 n=5)
+geomean                              3.164k         9.000        -99.72%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                             │ bench-baseline.txt │             bench-head.txt             │
+                             │  runtime-stack-B   │ runtime-stack-B  vs base               │
+FleetSchedulerCancel/1000-4        2574.2Ki ± ∞ ¹     505.4Ki ± ∞ ¹  -80.37% (p=0.008 n=5)
+FleetSchedulerCancel/10000-4      21280.0Ki ± ∞ ¹     484.8Ki ± ∞ ¹  -97.72% (p=0.008 n=5)
+geomean                             7.228Mi           495.0Ki        -93.31%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                             │ bench-baseline.txt │            bench-head.txt            │
+                             │        B/op        │     B/op       vs base               │
+FleetSchedulerCancel/1000-4         517.2Ki ± ∞ ¹   216.6Ki ± ∞ ¹  -58.12% (p=0.008 n=5)
+FleetSchedulerCancel/10000-4        5.728Mi ± ∞ ¹   1.738Mi ± ∞ ¹  -69.66% (p=0.008 n=5)
+geomean                             1.701Mi         620.8Ki        -64.35%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                             │ bench-baseline.txt │           bench-head.txt            │
+                             │     allocs/op      │  allocs/op    vs base               │
+FleetSchedulerCancel/1000-4          9.943k ± ∞ ¹   3.167k ± ∞ ¹  -68.15% (p=0.008 n=5)
+FleetSchedulerCancel/10000-4        109.57k ± ∞ ¹   30.17k ± ∞ ¹  -72.47% (p=0.008 n=5)
+geomean                              33.01k         9.775k        -70.39%
+¹ need >= 6 samples for confidence interval at level 0.95

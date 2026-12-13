@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/kubescape/go-logger"
@@ -290,6 +291,15 @@ func setSubmitBehavior(scanInfo *cautils.ScanInfo, tenantConfig cautils.ITenantC
 
 	*/
 
+	// The attack-scenario view emits a ScenarioReport, while the backend
+	// submission path publishes a posture report. Keep this off even when cloud
+	// configuration would otherwise enable submission by default. The CLI
+	// validation separately rejects an explicit --submit request.
+	if scanInfo.View == string(cautils.AttackScenarioViewType) {
+		scanInfo.Submit.SetBool(false)
+		return
+	}
+
 	// respect an explicit opt-out - never auto-submit against the caller's wishes
 	if explicit := scanInfo.Submit.Get(); explicit != nil && !*explicit {
 		return
@@ -528,9 +538,20 @@ func getAttackTracksGetter(ctx context.Context, attackTracks, accountID string, 
 // GetUIPrinter returns a printer that will be used to print to the program’s UI (terminal)
 func GetUIPrinter(ctx context.Context, scanInfo *cautils.ScanInfo, clusterName string) printer.IPrinter {
 	var p printer.IPrinter
-	if helpers.ToLevel(logger.L().GetLevel()) >= helpers.WarningLevel || (scanInfo.Format != "" && scanInfo.Output == "") {
+	formattedAttackScenarioStdout := scanInfo.View == string(cautils.AttackScenarioViewType) &&
+		scanInfo.Format != "" && strings.TrimSpace(scanInfo.Output) == os.Stdout.Name()
+	if helpers.ToLevel(logger.L().GetLevel()) >= helpers.WarningLevel ||
+		(scanInfo.Format != "" && scanInfo.Output == "") || formattedAttackScenarioStdout {
 		p = &printerv2.SilentPrinter{}
 	} else {
+		if scanInfo.View == string(cautils.AttackScenarioViewType) {
+			p = printerv2.NewAttackScenarioPrinter(printer.PrettyFormat, scanInfo)
+			if err := p.SetWriter(ctx, os.Stdout.Name()); err != nil {
+				logger.L().Ctx(ctx).Warning("failed to configure terminal output", helpers.Error(err))
+				return &printerv2.SilentPrinter{}
+			}
+			return p
+		}
 		prettyPrinter := printerv2.NewPrettyPrinter(scanInfo.VerboseMode, scanInfo.FormatVersion, scanInfo.PrintAttackTree, cautils.ViewTypes(scanInfo.View), scanInfo.ScanType, scanInfo.InputPatterns, clusterName, scanInfo.ShowEvidence, scanInfo.ShowSecrets)
 		prettyPrinter.SetAnonymized(scanInfo.Hide || scanInfo.EncryptionEnabled)
 		prettyPrinter.SetKubeconfig(scanInfo.GetKubeconfigPath())

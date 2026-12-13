@@ -560,6 +560,28 @@ func TestPredictPSSCompliance_WorkloadNameWithKindPrefix(t *testing.T) {
 	assert.Equal(t, ErrCodeResourceNotFound, te.Code)
 }
 
+func TestPredictPSSCompliance_WorkloadNameWithKindAlias(t *testing.T) {
+	baseline := loadYAMLFixture(t, "testdata/pss/baseline-deployment.yaml")
+	ksServer := newPSSPredictorTestServer(t, baseline)
+
+	for _, name := range []string{"deploy/baseline-deployment", "deployments/baseline-deployment"} {
+		result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "predict_pss_compliance", map[string]any{
+			"namespace":     "test-pss",
+			"workload_name": name,
+		}))
+		summary := getSummary(t, parsePSSResult(t, result))
+		assert.Equal(t, float64(1), summary["total_workloads"], name)
+		assert.Equal(t, float64(1), summary["failing"], name)
+	}
+
+	// An alias for another kind still does not match
+	resultMismatch := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "predict_pss_compliance", map[string]any{
+		"namespace":     "test-pss",
+		"workload_name": "ds/baseline-deployment",
+	}))
+	assert.Equal(t, ErrCodeResourceNotFound, parsePSSToolError(t, resultMismatch).Code)
+}
+
 // 18. Decode failure records warning and does not count as passing
 func TestPredictPSSCompliance_DecodeFailureDoesNotCountAsPassing(t *testing.T) {
 	malformed := &unstructured.Unstructured{

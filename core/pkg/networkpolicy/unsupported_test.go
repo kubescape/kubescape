@@ -1,6 +1,7 @@
 package networkpolicy
 
 import (
+	"strings"
 	"sync"
 	"testing"
 
@@ -14,6 +15,9 @@ var (
 	ciliumCCNP = PolicySource{Provider: ProviderCilium, Group: "cilium.io", Kind: "CiliumClusterwideNetworkPolicy", ClusterScoped: true}
 	calicoNP   = PolicySource{Provider: ProviderCalico, Group: "projectcalico.org", Kind: "NetworkPolicy"}
 	calicoGNP  = PolicySource{Provider: ProviderCalico, Group: "projectcalico.org", Kind: "GlobalNetworkPolicy", ClusterScoped: true}
+	adminNP    = PolicySource{Provider: ProviderNetworkPolicyAPI, Group: "policy.networking.k8s.io", Kind: "AdminNetworkPolicy", ClusterScoped: true}
+	baselineNP = PolicySource{Provider: ProviderNetworkPolicyAPI, Group: "policy.networking.k8s.io", Kind: "BaselineAdminNetworkPolicy", ClusterScoped: true}
+	clusterNP  = PolicySource{Provider: ProviderNetworkPolicyAPI, Group: "policy.networking.k8s.io", Kind: "ClusterNetworkPolicy", ClusterScoped: true}
 )
 
 func denyAllIngress(ns string) *networkingv1.NetworkPolicy {
@@ -56,6 +60,11 @@ func TestUnsupportedPoliciesFromResources_Detection(t *testing.T) {
 		{"kubernetes NetworkPolicy is not Calico", rawResource("networking.k8s.io/v1", "NetworkPolicy", "prod", "p"), nil},
 		{"unrelated group with Cilium-like kind name", rawResource("example.com/v1", "CiliumNetworkPolicy", "prod", "p"), nil},
 		{"cluster scoped kind ignores a stray namespace", rawResource("cilium.io/v2", "CiliumClusterwideNetworkPolicy", "prod", "c"), []UnsupportedPolicy{{ciliumCCNP, "", "c"}}},
+		{"admin network policy", rawResource("policy.networking.k8s.io/v1alpha1", "AdminNetworkPolicy", "", "a"), []UnsupportedPolicy{{adminNP, "", "a"}}},
+		{"baseline admin network policy", rawResource("policy.networking.k8s.io/v1alpha1", "BaselineAdminNetworkPolicy", "", "default"), []UnsupportedPolicy{{baselineNP, "", "default"}}},
+		{"cluster network policy", rawResource("policy.networking.k8s.io/v1alpha2", "ClusterNetworkPolicy", "", "c"), []UnsupportedPolicy{{clusterNP, "", "c"}}},
+		{"admin network policy ignores a stray namespace", rawResource("policy.networking.k8s.io/v1alpha1", "AdminNetworkPolicy", "prod", "a"), []UnsupportedPolicy{{adminNP, "", "a"}}},
+		{"antrea ClusterNetworkPolicy is a different API", rawResource("crd.antrea.io/v1beta1", "ClusterNetworkPolicy", "", "c"), nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -96,6 +105,20 @@ func TestUnsupportedPoliciesFromResources_CiliumWithoutGroupIsReported(t *testin
 	got, errs := UnsupportedPoliciesFromResources(resourceMap(rawResource("", "CiliumNetworkPolicy", "prod", "p")))
 	if len(got.Policies) != 0 || len(errs) != 1 {
 		t.Fatalf("a Cilium kind with no group must be reported, not dropped or guessed: %+v %v", got, errs)
+	}
+}
+
+func TestUnsupportedPoliciesFromResources_AdminPolicyWithoutGroupIsReported(t *testing.T) {
+	for _, kind := range []string{"AdminNetworkPolicy", "BaselineAdminNetworkPolicy"} {
+		got, errs := UnsupportedPoliciesFromResources(resourceMap(rawResource("", kind, "", "a")))
+		if len(got.Policies) != 0 || len(errs) != 1 {
+			t.Errorf("%s with no group must be reported, not dropped or guessed: %+v %v", kind, got, errs)
+		}
+	}
+	// Antrea also defines ClusterNetworkPolicy, so the kind alone claims nothing.
+	got, errs := UnsupportedPoliciesFromResources(resourceMap(rawResource("", "ClusterNetworkPolicy", "", "c")))
+	if len(got.Policies) != 0 || len(errs) != 0 {
+		t.Errorf("a group-less ClusterNetworkPolicy must be ignored: %+v %v", got, errs)
 	}
 }
 
@@ -200,13 +223,28 @@ func TestReaches_NamespacedPolicyInUnrelatedNamespaceKeepsVerdict(t *testing.T) 
 }
 
 func TestReaches_ClusterScopedPolicyAppliesToEveryNamespace(t *testing.T) {
-	for _, src := range []PolicySource{ciliumCCNP, calicoGNP} {
+	for _, src := range []PolicySource{ciliumCCNP, calicoGNP, adminNP, baselineNP, clusterNP} {
 		idx := build(t, nil, UnsupportedPolicies{Policies: []UnsupportedPolicy{{src, "", "c"}}})
 		for _, dst := range []Endpoint{prodDst, otherDst} {
 			if v, _, _ := idx.Reaches(prodSrc, dst, port80); v != Unknown {
 				t.Errorf("%s: verdict to %s = %v, want unknown", src, dst.Namespace, v)
 			}
 		}
+	}
+}
+
+func TestReaches_AdminNetworkPolicyNamesItsProvider(t *testing.T) {
+	// A deny-all NetworkPolicy can be overridden by an AdminNetworkPolicy Allow,
+	// so the Denied verdict must not stay definitive.
+	idx := build(t, []*networkingv1.NetworkPolicy{denyAllIngress("prod")},
+		UnsupportedPolicies{Policies: []UnsupportedPolicy{{adminNP, "", "allow-monitoring"}}})
+	v, _, ingress := idx.Reaches(prodSrc, prodDst, port80)
+	want := Uncertainty{Code: UncertaintyUnsupportedPolicy, Providers: "network-policy-api"}
+	if v != Unknown || ingress.Uncertainty != want {
+		t.Fatalf("verdict = %v, uncertainty = %+v, want unknown with %+v", v, ingress.Uncertainty, want)
+	}
+	if !strings.Contains(ingress.Reason, "policy.networking.k8s.io/AdminNetworkPolicy allow-monitoring") {
+		t.Errorf("reason must name the policy: %q", ingress.Reason)
 	}
 }
 

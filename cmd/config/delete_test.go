@@ -203,6 +203,30 @@ func TestGetDeleteCmd_Completions(t *testing.T) {
 			expected: []string{"accessKey"},
 			excluded: []string{"accountID", "clusterName"},
 		},
+		{
+			name:     "excludes already specified keys when aliases are used",
+			args:     []string{"__complete", "delete", "account-id", "a"},
+			expected: []string{"accessKey"},
+			excluded: []string{"accountID"},
+		},
+		{
+			name:     "excludes account shorthand alias",
+			args:     []string{"__complete", "delete", "account", "a"},
+			expected: []string{"accessKey"},
+			excluded: []string{"accountID"},
+		},
+		{
+			name:     "excludes underscore and uppercase aliases",
+			args:     []string{"__complete", "delete", "ACCOUNT_ID", "a"},
+			expected: []string{"accessKey"},
+			excluded: []string{"accountID"},
+		},
+		{
+			name:     "excludes aliases with surrounding whitespace",
+			args:     []string{"__complete", "delete", " account-id ", "a"},
+			expected: []string{"accessKey"},
+			excluded: []string{"accountID"},
+		},
 	}
 
 	for _, tt := range tests {

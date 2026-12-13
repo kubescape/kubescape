@@ -1674,7 +1674,7 @@ func transformScanMetadata(scan *reporthandlingv2.ScanMetadata, transformer Tran
 		return err
 	}
 
-	if err := transformScanContractScope(scanCopy.ScanContract, transformer); err != nil {
+	if err := transformScanContract(scanCopy.ScanContract, transformer); err != nil {
 		return err
 	}
 
@@ -1706,33 +1706,92 @@ func transformNamespaceList(namespaces []string, transformer Transformer) ([]str
 	return transformed, nil
 }
 
-// transformScanContractScope hides the namespaces a scan contract resolved.
-// They restate the scan's own scope, so leaving them in cleartext would undo
-// the namespace transform above.
-func transformScanContractScope(contract *reporthandlingv2.ScanContractMetadata, transformer Transformer) error {
-	if contract == nil || contract.Effective == nil || contract.Effective.Scope == nil {
+// externalRunnerInputSource is the ScanContractRunnerInput.Source recorded for
+// a runner input outside the repository instead of its host path.
+const externalRunnerInputSource = "external"
+
+// transformScanContract hides the namespaces and paths a scan contract
+// records. The namespaces, resolved or given as CLI overrides, restate the
+// scan's own scope, and the runner input sources are the --controls-config and
+// --exceptions files that controlsInputs and useExceptions name, so leaving any
+// of them in cleartext would undo the transforms above. Source is the contract
+// file's own path.
+func transformScanContract(contract *reporthandlingv2.ScanContractMetadata, transformer Transformer) error {
+	if contract == nil {
 		return nil
 	}
 
 	contractCopy := *contract
-	effectiveCopy := *contract.Effective
-	scopeCopy := *contract.Effective.Scope
 
 	var err error
 
-	if scopeCopy.IncludeNamespaces, err = transformNamespaceList(scopeCopy.IncludeNamespaces, transformer); err != nil {
-		return err
+	if contractCopy.Source != externalRunnerInputSource {
+		if contractCopy.Source, err = transformValue(transformer, "file", contractCopy.Source); err != nil {
+			return err
+		}
 	}
 
-	if scopeCopy.ExcludeNamespaces, err = transformNamespaceList(scopeCopy.ExcludeNamespaces, transformer); err != nil {
-		return err
+	if len(contract.RunnerInputs) > 0 {
+		inputs := make([]reporthandlingv2.ScanContractRunnerInput, len(contract.RunnerInputs))
+		for i, input := range contract.RunnerInputs {
+			if input.Source != externalRunnerInputSource {
+				if input.Source, err = transformValue(transformer, "file", input.Source); err != nil {
+					return err
+				}
+			}
+			inputs[i] = input
+		}
+		contractCopy.RunnerInputs = inputs
 	}
 
-	effectiveCopy.Scope = &scopeCopy
-	contractCopy.Effective = &effectiveCopy
+	if contract.Effective != nil && contract.Effective.Scope != nil {
+		effectiveCopy := *contract.Effective
+		scopeCopy := *contract.Effective.Scope
+
+		if scopeCopy.IncludeNamespaces, err = transformNamespaceList(scopeCopy.IncludeNamespaces, transformer); err != nil {
+			return err
+		}
+
+		if scopeCopy.ExcludeNamespaces, err = transformNamespaceList(scopeCopy.ExcludeNamespaces, transformer); err != nil {
+			return err
+		}
+
+		effectiveCopy.Scope = &scopeCopy
+		contractCopy.Effective = &effectiveCopy
+	}
+
+	if contract.OrdinaryCLIOverrides != nil && contract.OrdinaryCLIOverrides.Scope != nil {
+		overridesCopy := *contract.OrdinaryCLIOverrides
+		scopeCopy := *contract.OrdinaryCLIOverrides.Scope
+
+		if scopeCopy.IncludeNamespaces, err = transformNamespaceListOverride(scopeCopy.IncludeNamespaces, transformer); err != nil {
+			return err
+		}
+
+		if scopeCopy.ExcludeNamespaces, err = transformNamespaceListOverride(scopeCopy.ExcludeNamespaces, transformer); err != nil {
+			return err
+		}
+
+		overridesCopy.Scope = &scopeCopy
+		contractCopy.OrdinaryCLIOverrides = &overridesCopy
+	}
+
 	*contract = contractCopy
 
 	return nil
+}
+
+// transformNamespaceListOverride transforms an override's namespace list,
+// keeping nil (not overridden) apart from an explicit empty list.
+func transformNamespaceListOverride(namespaces *[]string, transformer Transformer) (*[]string, error) {
+	if namespaces == nil {
+		return nil, nil
+	}
+	transformed, err := transformNamespaceList(*namespaces, transformer)
+	if err != nil {
+		return nil, err
+	}
+	return &transformed, nil
 }
 
 func transformDirectoryContextMetadata(directory *reporthandlingv2.DirectoryContextMetadata, transformer Transformer) error {

@@ -1,0 +1,85 @@
+package webhook
+
+import (
+	"testing"
+
+	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestFilterAnalysis_WorkloadFilter(t *testing.T) {
+	analysis := &webhookcoverage.Analysis{
+		SubjectsComplete: true,
+		Workloads: []webhookcoverage.WorkloadAnalysis{
+			{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "prod", Name: "web"},
+			{APIVersion: "apps/v1", Kind: "StatefulSet", Namespace: "prod", Name: "web"},
+			{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "prod", Name: "api"},
+		},
+	}
+
+	tests := []struct {
+		filter string
+		want   []string
+	}{
+		{"web", []string{"Deployment/web", "StatefulSet/web"}},
+		{"Deployment/web", []string{"Deployment/web"}},
+		{"deployment/web", []string{"Deployment/web"}},
+		// kubectl short names and plurals
+		{"deploy/web", []string{"Deployment/web"}},
+		{"deployments/web", []string{"Deployment/web"}},
+		{"sts/web", []string{"StatefulSet/web"}},
+		{" deploy / web ", []string{"Deployment/web"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.filter, func(t *testing.T) {
+			got, err := filterAnalysis(analysis, filterOptions{workload: tt.filter})
+			require.NoError(t, err)
+			var names []string
+			for _, wl := range got.Workloads {
+				names = append(names, wl.Kind+"/"+wl.Name)
+			}
+			assert.Equal(t, tt.want, names)
+		})
+	}
+}
+
+func TestFilterAnalysis_FilterThatSelectsNothingIsAnError(t *testing.T) {
+	analysis := &webhookcoverage.Analysis{
+		SubjectsComplete: true,
+		Webhooks: []webhookcoverage.WebhookSummary{
+			{Type: webhookcoverage.ValidatingWebhook, Configuration: "policy", Webhook: "validate.example.com"},
+		},
+		Workloads: []webhookcoverage.WorkloadAnalysis{
+			{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "prod", Name: "web"},
+		},
+	}
+
+	for _, tt := range []struct {
+		name string
+		opts filterOptions
+		want string
+	}{
+		{"unknown workload", filterOptions{workload: "wbe"}, `workload "wbe" not found`},
+		// an alias still has to name the right kind
+		{"alias for another kind", filterOptions{workload: "ds/web"}, `workload "ds/web" not found`},
+		{"workload in another namespace", filterOptions{namespace: "dev", workload: "web"}, `workload "web" not found in namespace "dev"`},
+		{"unknown webhook", filterOptions{webhook: "validate.exmaple.com"}, `webhook "validate.exmaple.com" not found`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := filterAnalysis(analysis, tt.opts)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+		})
+	}
+
+	// A namespace with no workloads is a legitimate, empty scope.
+	got, err := filterAnalysis(analysis, filterOptions{namespace: "dev"})
+	require.NoError(t, err)
+	assert.Empty(t, got.Workloads)
+
+	// Matching webhook by configuration name still works without workloads.
+	got, err = filterAnalysis(&webhookcoverage.Analysis{Webhooks: analysis.Webhooks}, filterOptions{webhook: "policy"})
+	require.NoError(t, err)
+	assert.Len(t, got.Webhooks, 1)
+}

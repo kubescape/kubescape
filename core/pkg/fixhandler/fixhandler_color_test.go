@@ -344,7 +344,9 @@ func TestShouldColor_EnvPrecedence(t *testing.T) {
 func TestShouldColor_AutoDetectTTY(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("FORCE_COLOR", "")
+	t.Setenv("TERM", "")
 	os.Unsetenv("FORCE_COLOR")
+	os.Unsetenv("TERM")
 	prevIsTerminal, prevIsCygwinTerminal := isTerminal, isCygwinTerminal
 	defer func() { isTerminal, isCygwinTerminal = prevIsTerminal, prevIsCygwinTerminal }()
 
@@ -352,6 +354,17 @@ func TestShouldColor_AutoDetectTTY(t *testing.T) {
 	isTerminal = func(uintptr) bool { return true }
 	isCygwinTerminal = func(uintptr) bool { return false }
 	assert.True(t, shouldColor(), "TTY stdout and stderr must enable color when no override is set")
+
+	// TERM=dumb suppresses automatic color even when both streams are terminals
+	t.Setenv("TERM", "dumb")
+	assert.False(t, shouldColor(), "TERM=dumb must disable automatic color on TTYs")
+	assert.Equal(t, gchalk.LevelNone, resolveColorLevel())
+
+	// FORCE_COLOR still overrides TERM=dumb, matching termcolor.Enabled
+	t.Setenv("FORCE_COLOR", "1")
+	assert.True(t, shouldColor(), "FORCE_COLOR=1 must win over TERM=dumb")
+	os.Unsetenv("FORCE_COLOR")
+	os.Unsetenv("TERM")
 
 	// Stdout is terminal, but stderr is redirected -> color disabled
 	isTerminal = func(fd uintptr) bool { return fd == os.Stdout.Fd() }
@@ -467,6 +480,23 @@ func TestColor_Subprocess(t *testing.T) {
 			stubTTY:   false,
 			wantColor: false,
 		},
+		{
+			name: "TERM=dumb suppresses color on simulated TTY in fresh process",
+			env: map[string]string{
+				"TERM": "dumb",
+			},
+			stubTTY:   true,
+			wantColor: false,
+		},
+		{
+			name: "FORCE_COLOR=1 wins over TERM=dumb in fresh process",
+			env: map[string]string{
+				"TERM":        "dumb",
+				"FORCE_COLOR": "1",
+			},
+			stubTTY:   false,
+			wantColor: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -480,7 +510,7 @@ func TestColor_Subprocess(t *testing.T) {
 			var env []string
 			for _, e := range os.Environ() {
 				key := strings.SplitN(e, "=", 2)[0]
-				if key == "NO_COLOR" || key == "FORCE_COLOR" || key == fixColorSubprocessEnv || key == fixColorStubTTYEnv {
+				if key == "NO_COLOR" || key == "FORCE_COLOR" || key == "TERM" || key == fixColorSubprocessEnv || key == fixColorStubTTYEnv {
 					continue
 				}
 				env = append(env, e)

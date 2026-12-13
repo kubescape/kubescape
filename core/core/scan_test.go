@@ -31,6 +31,23 @@ import (
 	"k8s.io/apimachinery/pkg/version"
 )
 
+func TestAttackScenarioEvaluationContextError(t *testing.T) {
+	assert.NoError(t, attackScenarioEvaluationContextError(context.Background()))
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := attackScenarioEvaluationContextError(cancelled)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Contains(t, err.Error(), "attack-scenario evaluation")
+
+	deadline, deadlineCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer deadlineCancel()
+	err = attackScenarioEvaluationContextError(deadline)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
 // buildBrokenRuleScanInfo writes a local, offline-loadable scan target (one
 // manifest, one framework with a deliberately invalid rego rule, and empty
 // controls-inputs/exceptions/attack-tracks so nothing needs a network call)
@@ -607,6 +624,20 @@ func TestResolvedOutputPath(t *testing.T) {
 			assert.Equal(t, test.want, resolvedOutputPath(test.format, test.outputFile))
 		})
 	}
+}
+
+func TestResolvedScanOutputPathUsesAttackScenarioPrinterDestination(t *testing.T) {
+	outputDir := "reports" + string(filepath.Separator)
+	scanInfo := &cautils.ScanInfo{
+		View:   string(cautils.AttackScenarioViewType),
+		Format: printer.JsonFormat,
+		Output: outputDir,
+	}
+
+	want, explicit := printer.ResolveAttackScenarioOutputFile(printer.JsonFormat, outputDir)
+	require.True(t, explicit)
+	assert.Equal(t, filepath.Join("reports", printer.AttackScenarioOutputBaseName+printer.JsonOutputExt), want)
+	assert.Equal(t, want, resolvedScanOutputPath(printer.JsonFormat, scanInfo))
 }
 
 // markdown writes report.md and pretty-printer writes report.txt, so sharing

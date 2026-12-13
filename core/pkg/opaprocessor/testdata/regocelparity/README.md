@@ -95,7 +95,7 @@ corrected, and a separate fixture isolates AppArmor.
   `rules/rule-privileged-container`. The harness requires the directory name to
   equal the rule's name, so it is vendored as `rules/rule-privilege-escalation`.
 
-Two cases are added rather than copied. A refresh does not remove them, because
+Three cases are added rather than copied. A refresh does not remove them, because
 `cp -r` only adds to the directory.
 
 - `container-hostPort/test/hostport-zero`, a Pod whose port sets `hostPort: 0`.
@@ -107,6 +107,12 @@ Two cases are added rather than copied. A refresh does not remove them, because
   Rego default leaves `imageRepositoryAllowList` empty and the CEL bundle allows
   `gcr.io`, but every vendored case uses another registry, which fails on both sides,
   so the harness could not see the difference. It is recorded as a gap on C-0078.
+- `automount-service-account/test/deployment-inherit-sa-false`, a Deployment that omits
+  `automountServiceAccountToken` next to a ServiceAccount that sets it to `false`.
+  regolibrary's cases only pair explicit workload settings with the ServiceAccount, so
+  the harness could not see how the two sides treat the inherited value. The Rego rule
+  honors it and passes the Deployment, while the CEL policy requires an explicit
+  `false` on the workload. It is recorded as a divergence on C-0034.
 
 ## Refreshing
 

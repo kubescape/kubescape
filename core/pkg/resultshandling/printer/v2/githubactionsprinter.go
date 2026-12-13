@@ -91,13 +91,11 @@ func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *
 	if gp == nil {
 		return fmt.Errorf("failed to write github-actions results: printer is nil")
 	}
-	if opaSessionObj == nil || opaSessionObj.Report == nil {
-		if len(imageScanData) == 0 {
-			return fmt.Errorf("github-actions output requires configuration or image scan results")
-		}
-		return gp.printImageScan(ctx, imageScanData)
+	hasPosture := opaSessionObj != nil && opaSessionObj.Report != nil
+	if !hasPosture && len(imageScanData) == 0 {
+		return fmt.Errorf("github-actions output requires configuration or image scan results")
 	}
-	if len(imageScanData) > 0 {
+	if hasPosture && len(imageScanData) > 0 {
 		return fmt.Errorf("github-actions requires separate posture and image scans; use json or sarif for a combined scan with --scan-images")
 	}
 	if gp.writer == nil {
@@ -105,6 +103,9 @@ func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *
 	}
 	if err := printer.PrepareOutput(gp.writer); err != nil {
 		return err
+	}
+	if !hasPosture {
+		return gp.printImageScan(ctx, imageScanData)
 	}
 
 	annotations, belowThreshold := gp.collectAnnotations(ctx, opaSessionObj)

@@ -1,7 +1,9 @@
 package reportcrypto_test
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -102,24 +104,71 @@ func TestEncryptedReportRoundTrip_SkippedManifestResources(t *testing.T) {
 	assert.False(t, hasResources)
 
 	t.Run("tampered ciphertext in resources fails with element context", func(t *testing.T) {
-		var envelope map[string]any
-		require.NoError(t, json.Unmarshal(encrypted, &envelope))
-		cov := envelope["scanCoverage"].(map[string]any)
-		entries := cov["skippedManifests"].([]any)
-		entry := entries[0].(map[string]any)
-		res := entry["resources"].([]any)
-		ct := res[0].(string)
-		// Flip the last character of the ciphertext envelope while keeping its prefix intact.
-		if strings.HasSuffix(ct, "A") {
-			res[0] = ct[:len(ct)-1] + "B"
-		} else {
-			res[0] = ct[:len(ct)-1] + "A"
-		}
-		tampered, err := json.Marshal(envelope)
-		require.NoError(t, err)
-
-		_, err = reportcrypto.DecryptReport(tampered, []byte(skippedResourcesTestMasterKey))
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "scanCoverage.skippedManifests[0].resources[0]")
+		// Flip the last character of the envelope so format validation rejects the closing bracket.
+		assertTamperedSkippedManifestResourceFails(t, encrypted, 0, 0, func(ct string) string {
+			if strings.HasSuffix(ct, "A") {
+				return ct[:len(ct)-1] + "B"
+			}
+			return ct[:len(ct)-1] + "A"
+		}, "invalid ciphertext format")
 	})
+
+	t.Run("tampered decoded ciphertext byte in resources fails authentication with element context", func(t *testing.T) {
+		// Flip a decoded ciphertext byte while keeping the ENC[AES256_GCM,<nonce>,<ciphertext>] envelope valid.
+		assertTamperedSkippedManifestResourceFails(t, encrypted, 0, 1, func(ct string) string {
+			return flipDecodedCiphertextByte(t, ct)
+		}, "message authentication failed")
+	})
+}
+
+func assertTamperedSkippedManifestResourceFails(
+	t *testing.T,
+	encrypted []byte,
+	manifestIdx int,
+	resourceIdx int,
+	mutate func(string) string,
+	wantErrSubstr string,
+) {
+	t.Helper()
+
+	var envelope map[string]any
+	require.NoError(t, json.Unmarshal(encrypted, &envelope))
+	cov := envelope["scanCoverage"].(map[string]any)
+	entries := cov["skippedManifests"].([]any)
+	entry := entries[manifestIdx].(map[string]any)
+	res := entry["resources"].([]any)
+
+	res[resourceIdx] = mutate(res[resourceIdx].(string))
+
+	tampered, err := json.Marshal(envelope)
+	require.NoError(t, err)
+
+	_, err = reportcrypto.DecryptReport(tampered, []byte(skippedResourcesTestMasterKey))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), fmt.Sprintf("scanCoverage.skippedManifests[%d].resources[%d]", manifestIdx, resourceIdx))
+	assert.Contains(t, err.Error(), wantErrSubstr)
+}
+
+func flipDecodedCiphertextByte(t *testing.T, envelope string) string {
+	t.Helper()
+
+	const (
+		prefix = "ENC[AES256_GCM,"
+		suffix = "]"
+	)
+	require.True(t, strings.HasPrefix(envelope, prefix))
+	require.True(t, strings.HasSuffix(envelope, suffix))
+
+	payload := strings.TrimSuffix(strings.TrimPrefix(envelope, prefix), suffix)
+	parts := strings.Split(payload, ",")
+	require.Len(t, parts, 2)
+
+	decoded, err := base64.StdEncoding.DecodeString(parts[1])
+	require.NoError(t, err)
+	require.NotEmpty(t, decoded)
+
+	decoded[0] ^= 0x01
+	mutated := prefix + parts[0] + "," + base64.StdEncoding.EncodeToString(decoded) + suffix
+	require.NotEqual(t, envelope, mutated)
+	return mutated
 }

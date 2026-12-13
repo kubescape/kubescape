@@ -15,7 +15,19 @@ import (
 // the username without looking up the object; pod and token operations still
 // use only the collected object inventory.
 func (idx *Index) serviceAccountImpersonationTargets(scope string, names []string) []Subject {
+	return idx.serviceAccountImpersonationTargetsMatching(scope, names, false)
+}
+
+func (idx *Index) serviceAccountImpersonationTargetsMatching(scope string, names []string, restricted bool) []Subject {
 	seen := map[Subject]bool{}
+	allowedNames := make(map[string]struct{}, len(names))
+	if restricted {
+		for _, name := range names {
+			if name != "" {
+				allowedNames[name] = struct{}{}
+			}
+		}
+	}
 	// A group binding proves permissions for any valid SA username in its
 	// namespace, whether or not an individual object or subject was collected.
 	groupNamespaces := map[string]bool{}
@@ -31,6 +43,11 @@ func (idx *Index) serviceAccountImpersonationTargets(scope string, names []strin
 		groupNamespaces[namespace] = true
 	}
 	add := func(namespace, name string) {
+		if restricted {
+			if _, allowed := allowedNames[name]; !allowed {
+				return
+			}
+		}
 		if namespace != "" && name != "" && (scope == "" || namespace == scope) {
 			seen[Subject{Kind: KindServiceAccount, Namespace: namespace, Name: name}] = true
 		}

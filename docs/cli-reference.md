@@ -68,6 +68,7 @@ kubescape scan [target] [flags]
 | `--exclude-kinds <kinds>` | Leave these Kubernetes resource kinds out of the scan (comma-separated, case-insensitive, kind name only, not group/version qualified), e.g. `Job,CronJob` | - |
 | `--exclude-path <pattern>` | Exclude paths from file, directory and repository scans, using gitignore syntax relative to the scan root, e.g. `'test/**'` or `'!test/prod.yaml'`. Repeat for more than one. Combined with the patterns in a `.kubescapeignore` file at the scan root. Helm charts, Kustomize configurations and Terraform modules are excluded as whole directories | - |
 | `--no-ignore-file` | Ignore the `.kubescapeignore` file at the scan root; only `--exclude-path` patterns apply | `false` |
+| `--enable-kustomize-remote-resources` | Allow a Kustomize build during a scan to fetch the remote resources, bases, components and Helm chart repositories the scanned configuration declares. Off by default because scanned input is untrusted; the fetched content is rendered and scanned. A Kustomization's Helm `configHome` is refused even with this flag, since it can make Helm run a plugin from the scanned repository | `false` |
 | `--label-selector <selector>` | Filter collected resources by Kubernetes label selector. Accepts any expression `kubectl -l` supports, e.g. `app=nginx,env!=dev` or `env in (prod,staging)`. Syntax is validated before scanning begins; filtering is applied during live cluster collection and ignored when scanning local files. | - |
 | `--labels-to-copy <labels>` | Workload labels to copy into scan reports for easy identification (comma-separated), e.g. `app,team,environment` | - |
 | `--keep-local` | Don't report results to backend | `false` |
@@ -859,6 +860,12 @@ kubescape scan framework <framework-name> [target] [flags]
 | `pci-dss` | PCI DSS compliance |
 | `hipaa` | HIPAA compliance |
 
+### Flags
+
+| Flag | Description |
+|------|-------------|
+| `--file-path <path>` | Path to the YAML file. Cannot be used together with a positional `[target]`. |
+
 ### Examples
 
 ```bash
@@ -881,6 +888,12 @@ kubescape scan control <control-id> [target] [flags]
 ```
 
 A control is named by its ID (`C-0057`), by its name as `kubescape list controls` prints it (`"privileged container"`, case-insensitive) or, for a control that carries one, by its framework section number (`CIS-5.2.1`).
+
+### Flags
+
+| Flag | Description |
+|------|-------------|
+| `--file-path <path>` | Path to the YAML file. Cannot be used together with a positional `[target]`. |
 
 ### Examples
 
@@ -1503,6 +1516,8 @@ kubescape patch [flags]
 | `-u, --username <user>` | Registry username | - |
 | `-p, --password <pass>` | Registry password | - |
 | `--grype-db-url <url>` | Grype vulnerability database URL | - |
+| `-s, --severity-threshold <sev>` | Severity threshold is the severity of a vulnerability at which the command fails and returns exit code 1. Vulnerabilities whose severity cannot be determined are counted as exceeding any threshold. When `--output-mode` is `oci` or `local`, the command returns before re-scanning and evaluating the severity threshold, so this threshold is not enforced. | - |
+| `--use-default-matchers` | Use the default vulnerability matchers (`true`) or CPE matchers (`false`) for image scanning | `true` |
 | `-f, --format <format>` | Output format: `pretty-printer`, `json`, `sarif` | - |
 | `-o, --output <path>` | Output file | stdout |
 | `-v, --verbose` | Verbose output | `false` |
@@ -1971,6 +1986,44 @@ kubescape vap create-policy-binding \
 
 ---
 
+## kubescape lsp
+
+Start the Kubescape Language Server Protocol (LSP) server over stdio for editor integration.
+
+### Synopsis
+
+```bash
+kubescape lsp [flags]
+```
+
+### Description
+
+Starts an LSP server on standard input and output that scans local Kubernetes manifests (without contacting a cluster), publishes findings as inline diagnostics, and provides hover documentation and quick-fix code actions. Standard output carries only LSP JSON-RPC frames; logs are written to standard error.
+
+See the [Language Server (LSP) Guide](lsp.md) for Neovim, Zed, and VS Code configuration examples.
+
+### Flags
+
+| Flag | Description |
+|------|-------------|
+| `--debounce <duration>` | Debounce duration before scanning after a save or change (for example `500ms`). |
+| `--scan-on-change` | Trigger debounced scans on unsaved document edits in addition to saves. |
+| `--frameworks <list>` | Comma-separated frameworks to evaluate. Defaults to `workloadscan,allcontrols` when neither `--frameworks` nor `--controls` is supplied. When `--controls` is supplied without `--frameworks`, only those controls are evaluated. When both are supplied, the listed frameworks and controls are evaluated. |
+| `--controls <list>` | Comma-separated controls to evaluate. |
+| `--exclude-controls <list>` | Comma-separated control IDs to exclude. |
+
+### Examples
+
+```bash
+# Start the LSP server (save-triggered scanning)
+kubescape lsp
+
+# Scan unsaved edits as you type with a 300ms debounce
+kubescape lsp --scan-on-change --debounce 300ms --frameworks nsa
+```
+
+---
+
 ## kubescape mcpserver
 
 Start the MCP (Model Context Protocol) server for AI assistant integration.
@@ -1984,6 +2037,11 @@ kubescape mcpserver
 ### Description
 
 Starts an MCP server that exposes Kubescape data to AI assistants. The server communicates via stdio by default. With `--transport sse` it serves SSE on `127.0.0.1` instead, on the port given by `--port` (default `8080`).
+
+### Flags
+| Flag | Description |
+|------|-------------|
+| `--workspace <path>` | Path to the allowed workspace root directory for local IaC scans (or `$KUBESCAPE_WORKSPACE_DIR`). |
 
 ### Prerequisites
 

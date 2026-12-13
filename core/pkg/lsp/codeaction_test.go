@@ -184,7 +184,19 @@ spec:
 		}, nil
 	}, nil)
 	s.dir = dir
-	s.start()
+	initRes := s.call("initialize", map[string]any{
+		"processId": nil,
+		"rootUri":   uriFromPath(dir),
+		"capabilities": map[string]any{
+			"workspace": map[string]any{
+				"workspaceEdit": map[string]any{
+					"documentChanges": true,
+				},
+			},
+		},
+	})
+	require.Nil(t, initRes["error"])
+	s.notify("initialized", map[string]any{})
 
 	docURI := string(uri.File(manifestPath))
 	s.notify("textDocument/didOpen", map[string]any{
@@ -214,11 +226,11 @@ spec:
 	var fixAll map[string]any
 	for _, raw := range actions {
 		a := raw.(map[string]any)
-		if a["kind"] == string(protocol.CodeActionKindSourceFixAll) {
+		if a["kind"] == "source.fixAll.kubescape" {
 			fixAll = a
 			continue
 		}
-		assert.Equal(t, string(protocol.CodeActionKindQuickFix), a["kind"])
+		assert.Equal(t, "quickfix.kubescape", a["kind"])
 		assert.Equal(t, true, a["isPreferred"])
 		edit := a["edit"].(map[string]any)
 		docChanges := edit["documentChanges"].([]any)
@@ -509,7 +521,7 @@ func TestCodeAction_SourceKindReturnsFixAll(t *testing.T) {
 	actions := res["result"].([]any)
 	require.Len(t, actions, 1)
 	a := actions[0].(map[string]any)
-	assert.Equal(t, "source.fixAll", a["kind"])
+	assert.Equal(t, "source.fixAll.kubescape", a["kind"])
 	assert.Equal(t, "Kubescape: Fix all auto-fixable issues", a["title"])
 }
 
@@ -748,4 +760,111 @@ func TestCodeAction_TwoFilesSameNameDoNotMergeOnRebase(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, plan.patchedText, "readOnlyRootFilesystem: true")
 	assert.NotContains(t, plan.patchedText, "allowPrivilegeEscalation", "findings from /w/pod.yaml must not merge into /w/prod/pod.yaml")
+}
+
+func TestCodeAction_RealFixHandler_UnsavedNonexistentBuffer(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	// Do not create "sub" or "new-pod.yaml" on disk — simulate a brand-new
+	// unsaved buffer scanned via --scan-on-change.
+	unsavedPath := filepath.Join(dir, "sub", "new-pod.yaml")
+	unsavedYAML := `apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+  - name: app
+    image: nginx:1.25
+`
+
+	lw := localworkload.NewLocalWorkload(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]any{"name": "web"},
+		"spec":       map[string]any{},
+	})
+	lw.SetPath("sub/new-pod.yaml:0")
+	resObj := &reporthandling.Resource{
+		ResourceID: lw.GetID(),
+		Object:     lw.GetObject(),
+		Source:     &reporthandling.Source{FileType: reporthandling.SourceTypeYaml, Path: dir, RelativePath: "sub/new-pod.yaml"},
+	}
+
+	report := &reporthandlingv2.PostureReport{
+		Metadata: reporthandlingv2.Metadata{
+			ScanMetadata: reporthandlingv2.ScanMetadata{
+				ScanningTarget: reporthandlingv2.Directory,
+			},
+			ContextMetadata: reporthandlingv2.ContextMetadata{
+				DirectoryContextMetadata: &reporthandlingv2.DirectoryContextMetadata{
+					BasePath: dir,
+				},
+			},
+		},
+		Resources: []reporthandling.Resource{*resObj},
+		Results: []resourcesresults.Result{
+			{
+				ResourceID:  resObj.GetID(),
+				RawResource: resObj,
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					{
+						ControlID: "C-0017",
+						Name:      "Immutable container filesystem",
+						Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+						ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+							{
+								Name:   "immutable-container-filesystem",
+								Status: apis.StatusFailed,
+								Paths: []armotypes.PosturePaths{
+									{
+										FixPath: armotypes.FixPath{
+											Path:  "spec.containers[0].securityContext.readOnlyRootFilesystem",
+											Value: "true",
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	reportBytes, err := json.Marshal(report)
+	require.NoError(t, err)
+
+	plan, err := planFixesWithFixHandler(context.Background(), fixPlanRequest{
+		filePath:      unsavedPath,
+		documentText:  unsavedYAML,
+		reportBytes:   reportBytes,
+		workspaceRoot: dir,
+		controlIDs:    []string{"C-0017"},
+	})
+	require.NoError(t, err)
+	assert.Contains(t, plan.patchedText, "readOnlyRootFilesystem: true")
+
+	_, statErr := os.Stat(filepath.Join(dir, "sub"))
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "quick-fix planning must not create directories or files in the workspace")
+}
+
+func TestCodeAction_RealFixHandler_UnsavedBufferSymlinkEscapeRejected(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	outside, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	escapeLink := filepath.Join(dir, "escape")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	_, err = planFixesWithFixHandler(context.Background(), fixPlanRequest{
+		filePath:      filepath.Join(escapeLink, "new-pod.yaml"),
+		documentText:  "apiVersion: v1\nkind: Pod\n",
+		reportBytes:   []byte(`{}`),
+		workspaceRoot: dir,
+		controlIDs:    []string{"C-0017"},
+	})
+	require.ErrorContains(t, err, "outside workspace root")
 }

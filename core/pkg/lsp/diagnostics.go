@@ -79,6 +79,9 @@ type scanFindings struct {
 	// reportBytes holds the serialized PostureReport for on-demand quick-fix
 	// planning without touching disk.
 	reportBytes []byte
+	// reportErr records why reportBytes could not be produced (for example,
+	// when a custom Scanner returns a ScanResult without a finalizer).
+	reportErr error
 }
 
 // findingsOf converts a scan's result into diagnostics by file.

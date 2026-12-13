@@ -124,11 +124,11 @@ func GetDownloadCmd(ks meta.IKubescape) *cobra.Command {
 				return err
 			}
 
-			if strings.EqualFold(filepath.Ext(downloadInfo.Path), ".json") {
+			downloadInfo.Target = normalizeDownloadTarget(args[0])
+			if downloadInfo.Target != core.TargetArtifacts && strings.EqualFold(filepath.Ext(downloadInfo.Path), ".json") {
 				downloadInfo.Path, downloadInfo.FileName = filepath.Split(downloadInfo.Path)
 			}
 
-			downloadInfo.Target = normalizeDownloadTarget(args[0])
 			if len(args) >= 2 {
 				identifier := strings.TrimSpace(args[1])
 				if identifier == "" && (downloadInfo.Target == core.TargetFramework || downloadInfo.Target == core.TargetControl) {

@@ -414,7 +414,7 @@ func TestPrintGitLabSAST_WritesGitLabSecurityReport(t *testing.T) {
 	require.Len(t, first.Identifiers, 1)
 	assert.Equal(t, diffControlType, first.Identifiers[0].Type)
 	assert.Equal(t, "C-INCOMPARABLE", first.Identifiers[0].Value)
-	assert.Equal(t, "https://hub.armosec.io/docs/C-INCOMPARABLE", first.Identifiers[0].URL)
+	assert.Equal(t, "https://kubescape.io/docs/controls/", first.Identifiers[0].URL)
 	assert.Contains(t, first.Solution, "Review scan coverage")
 
 	newVuln := report.Vulnerabilities[1]
@@ -535,7 +535,7 @@ func TestSeverityMappings(t *testing.T) {
 }
 
 func TestControlDocsURL(t *testing.T) {
-	assert.Equal(t, "https://hub.armosec.io/docs/C-0001", controlDocsURL(" C-0001 "))
+	assert.Equal(t, "https://kubescape.io/docs/controls/c-0001/", controlDocsURL(" C-0001 "))
 	assert.Equal(t, diffToolURI, controlDocsURL(" "))
 }
 
@@ -586,4 +586,35 @@ func decodeJUnit(t *testing.T, raw []byte) diffJUnitSuites {
 	var suites diffJUnitSuites
 	require.NoError(t, xml.Unmarshal(raw, &suites))
 	return suites
+}
+
+func TestPrintGitLabSAST_UsesManifestPath(t *testing.T) {
+	first := ciChange("C-0017", "path=3214788757/api=/v1/default/Pod/demo", "High")
+	first.SourcePath = "./deploy/demo.yaml"
+
+	second := ciChange("C-0017", "path=3214788757/api=/apps/v1/default/Deployment/demo", "High")
+	second.SourcePath = "./deploy/demo.yaml"
+
+	withoutSource := ciChange("C-0018", "apps/v1/default/Deployment/web", "Medium")
+
+	var output bytes.Buffer
+	require.NoError(t, PrintGitLabSAST(&output, &ChangeSet{New: []ControlChange{first, second, withoutSource}}, ""))
+
+	report := decodeJSON[diffGitLabReport](t, output.Bytes())
+	require.Len(t, report.Vulnerabilities, 3)
+
+	assert.Equal(t, "deploy/demo.yaml", report.Vulnerabilities[0].Location.File)
+	assert.Equal(t, "deploy/demo.yaml", report.Vulnerabilities[1].Location.File)
+	assert.Equal(t, "apps/v1/default/Deployment/web", report.Vulnerabilities[2].Location.File)
+
+	// GitLab SAST vulnerability signature uses report type, primary identifier
+	// (identifiers[0]), and location (file + start_line). Two resources in the
+	// same manifest failing the same control must have distinct signatures.
+	sig := func(v diffGitLabVuln) string {
+		require.NotEmpty(t, v.Identifiers)
+		return v.Category + "|" + v.Identifiers[0].Type + "|" + v.Identifiers[0].Value + "|" + v.Location.File
+	}
+	assert.NotEqual(t, sig(report.Vulnerabilities[0]), sig(report.Vulnerabilities[1]))
+	assert.Equal(t, "C-0017", report.Vulnerabilities[0].Identifiers[1].Value)
+	assert.Equal(t, "C-0017", report.Vulnerabilities[1].Identifiers[1].Value)
 }

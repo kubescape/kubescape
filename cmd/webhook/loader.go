@@ -189,8 +189,11 @@ func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[st
 	}
 	p.hasManifest = true
 
-	// Expand generic List and typed *List objects (e.g. v1/PodList).
-	if gvk.Kind == "List" || strings.HasSuffix(gvk.Kind, "List") {
+	// Expand generic List objects and typed *List objects (e.g. v1/PodList). A kind
+	// ending in "List" is expanded as a typed list only when it has no
+	// metadata.name or metadata.generateName.
+	isTypedList := strings.HasSuffix(gvk.Kind, "List") && u.GetName() == "" && u.GetGenerateName() == ""
+	if gvk.Kind == "List" || isTypedList {
 		if raw["items"] == nil {
 			return nil
 		}

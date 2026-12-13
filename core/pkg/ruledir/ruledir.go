@@ -11,6 +11,7 @@ import (
 	"sort"
 	"syscall"
 
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/reporthandling"
 )
 
@@ -81,8 +82,10 @@ func openRegular(path string) (*os.File, error) {
 	return file, nil
 }
 
-// ReadFile returns the contents of the rule file at path. It rejects anything
-// but a regular file, and a file larger than 32 MiB, rather than reading it.
+// ReadFile returns the text of the rule file at path as UTF-8, without a byte
+// order mark. Windows editors and PowerShell add one, or write UTF-16, which
+// neither the JSON nor the Rego parser accepts. It rejects anything but a
+// regular file, and a file larger than 32 MiB, rather than reading it.
 func ReadFile(path string) ([]byte, error) {
 	file, err := openRegular(path)
 	if err != nil {
@@ -99,7 +102,11 @@ func ReadFile(path string) ([]byte, error) {
 	if int64(len(data)) > maxRuleFileBytes {
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrFileTooLarge, path, maxRuleFileBytes)
 	}
-	return data, nil
+	text, err := textencoding.DecodeBOM(data)
+	if err != nil {
+		return nil, fmt.Errorf("decode %q: %w", path, err)
+	}
+	return text, nil
 }
 
 // Load reads dir as a rule directory. ok is false, with no error, when dir is

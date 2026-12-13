@@ -199,10 +199,13 @@ var regoCELParityControls = []regoCELControl{
 		rules:     []string{"automount-service-account"},
 		divergence: "the CEL policy also evaluates ServiceAccounts and fails any that does not set " +
 			"automountServiceAccountToken to false; the Rego rule only evaluates workloads, so a ServiceAccount is " +
-			"never a subject on that side and passes. The workloads in every case agree",
+			"never a subject on that side and passes. The two sides also treat an inherited setting differently: " +
+			"the Rego rule honors a ServiceAccount's automountServiceAccountToken=false for a workload that omits " +
+			"its own, while the CEL policy requires an explicit false on the workload",
 		expect: []string{
 			"automount-service-account/both-mount /v1/default/ServiceAccount/default: rego=passed cel=failed",
 			"automount-service-account/both-mount-default /v1/default/ServiceAccount/default: rego=passed cel=failed",
+			"automount-service-account/deployment-inherit-sa-false apps/v1/kubescape-test/Deployment/test-deploy: rego=passed cel=failed",
 			"automount-service-account/deployment-pod-false-sa-true /v1/kubescape-test/ServiceAccount/test-sa: rego=passed cel=failed",
 			"automount-service-account/deployment-pod-true-sa-true /v1/kubescape-test/ServiceAccount/test-sa: rego=passed cel=failed",
 			"automount-service-account/sa-mount /v1/default/ServiceAccount/default: rego=passed cel=failed",

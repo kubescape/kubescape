@@ -43,6 +43,23 @@ func DecodeUTF16(data []byte) ([]byte, error) {
 	return unicode.UTF16(unicode.LittleEndian, unicode.ExpectBOM).NewDecoder().Bytes(data)
 }
 
+// EncodeLike returns text, which is UTF-8, in UTF-16 with the byte order and
+// mark of original when original starts with a UTF-16 mark, so that a file read
+// with DecodeUTF16 can be written back as it was. Otherwise text is returned
+// unchanged.
+func EncodeLike(text string, original []byte) (string, error) {
+	var order unicode.Endianness
+	switch {
+	case bytes.HasPrefix(original, utf16LEBOM):
+		order = unicode.LittleEndian
+	case bytes.HasPrefix(original, utf16BEBOM):
+		order = unicode.BigEndian
+	default:
+		return text, nil
+	}
+	return unicode.UTF16(order, unicode.UseBOM).NewEncoder().String(text)
+}
+
 // wellFormed reports whether data is whole 16-bit units in which every surrogate
 // is part of a high and low pair.
 func wellFormed(data []byte, order binary.ByteOrder) bool {
