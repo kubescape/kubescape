@@ -494,9 +494,9 @@ Every call ranks the stored reports again; nothing is kept between calls. If a r
 
 Answer "which workloads run package X, and is it loaded?" when a new advisory lands for a widely used library, using the vulnerability reports Kubescape has already stored. The tool is read-only and never starts a scan.
 
-It returns one row per workload container and package version: a workload that runs two versions of the same package, or runs it in more than one container, has more than one row. `vulnerabilities` counts each vulnerability Kubescape stored for the package in that container once, whatever its severity, so the row shows how much of a fresh advisory applies. Other packages are ignored.
+It returns one row per workload container, installed package and package version: a workload that runs two versions of the same package, runs it in more than one container, or runs two packages that share a source (such as `openssl` and `libssl3`) has more than one row. Each row names the installed package in `package`. `vulnerabilities` counts each vulnerability Kubescape stored for the package in that container once, whatever its severity, so the row shows how much of a fresh advisory applies. Other packages are ignored.
 
-A package also matches under a source (upstream) package name: kubevuln records the source package in `artifact.upstreams`, so `openssl` finds the `libssl3` package that Debian and Ubuntu build from it. The row still describes the installed package, and `version` narrows its installed version.
+A package also matches under a source (upstream) package name: kubevuln records the source package in `artifact.upstreams`, so `openssl` finds the `libssl3` package that Debian and Ubuntu build from it. Matches are keyed by artifact identity (installed name, package type and PURL), so a source recorded for one package does not match an unrelated package that only shares its name, while a copy of the same artifact that omits its upstream metadata still matches. The row still describes the installed package, and `version` narrows its installed version.
 
 The tool reads vulnerability reports, which list packages with a recorded vulnerability, not every installed package. A package version with no recorded vulnerability has no row, including one whose advisory is not in the scanner database yet, and an empty answer does not prove that no workload runs the package. Every response, including an empty one, carries this in its `note` and lists only what the reports contain.
 
@@ -506,7 +506,7 @@ The tool reads vulnerability reports, which list packages with a recorded vulner
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `package` | string | Yes | Package name to look for, case-insensitive: the installed name or a source (upstream) package name, e.g. `openssl` also matches `libssl3` on Debian/Ubuntu |
-| `version` | string | No | Only this version or versions that start with it, e.g. `3.0` matches `3.0.7` |
+| `version` | string | No | Only this version or versions in the same release line, e.g. `3.0` matches `3.0.7` but `3.1` does not match `3.10.2` |
 | `namespace` | string | No | Only search workloads in this namespace (default: cluster-wide) |
 | `limit` | number | No | Workload rows to return, 1 to 100 (default 20) |
 
@@ -519,9 +519,9 @@ When more rows match than `limit`, `truncated` is `true` and `narrow_with` gives
   "counts": {"workloads": 2, "rows": 3, "by_loaded": {"yes": 2, "no": 1, "unknown": 0}},
   "total": 3, "returned": 3, "truncated": false,
   "items": [
-    {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "grafana", "version": "3.0.7", "loaded": "yes", "vulnerabilities": 4},
-    {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "sidecar", "version": "3.0.7", "loaded": "no", "vulnerabilities": 4},
-    {"namespace": "staging", "kind": "DaemonSet", "name": "agent", "container": "agent", "version": "3.0.2", "loaded": "yes", "vulnerabilities": 2}
+    {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "grafana", "package": "libssl3", "version": "3.0.7", "loaded": "yes", "vulnerabilities": 4},
+    {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "sidecar", "package": "libssl3", "version": "3.0.7", "loaded": "no", "vulnerabilities": 4},
+    {"namespace": "staging", "kind": "DaemonSet", "name": "agent", "container": "agent", "package": "openssl", "version": "3.0.2", "loaded": "yes", "vulnerabilities": 2}
   ]
 }
 ```

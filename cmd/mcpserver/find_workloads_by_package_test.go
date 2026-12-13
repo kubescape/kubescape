@@ -17,6 +17,7 @@ type findWorkloadsItem struct {
 	Kind            string `json:"kind"`
 	Name            string `json:"name"`
 	Container       string `json:"container"`
+	Package         string `json:"package"`
 	Version         string `json:"version"`
 	Loaded          string `json:"loaded"`
 	Vulnerabilities int    `json:"vulnerabilities"`
@@ -174,6 +175,62 @@ func TestFindWorkloadsByPackageGroupsByContainerAndVersion(t *testing.T) {
 		require.Len(t, out.Warnings, 1)
 		require.Contains(t, out.Warnings[0], "full image report is missing for 2 container(s)")
 	})
+}
+
+// A source-package match can put several installed packages in one answer:
+// Debian's openssl and libssl3 share a version. Each installed package is its
+// own row and names itself, so the two are not merged into one row.
+func TestFindWorkloadsByPackageSeparatesInstalledPackages(t *testing.T) {
+	libssl := wtffMatch("CVE-ssl", "Critical", "libssl3", "")
+	libssl.Artifact.Version = "3.0.11-1~deb12u2"
+	libssl.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "openssl", Version: "3.0.11-1~deb12u2"}}
+	openssl := wtffMatch("CVE-ossl", "High", "openssl", "")
+	openssl.Artifact.Version = "3.0.11-1~deb12u2"
+
+	out := callFindWorkloads(t, []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", false, "", libssl, openssl),
+	}, map[string]any{"package": "openssl"})
+
+	require.Equal(t, 2, out.Total)
+	require.Len(t, out.Items, 2)
+	require.Equal(t, "libssl3", out.Items[0].Package)
+	require.Equal(t, "openssl", out.Items[1].Package)
+	for _, it := range out.Items {
+		require.Equal(t, "3.0.11-1~deb12u2", it.Version)
+		require.Equal(t, 1, it.Vulnerabilities)
+	}
+}
+
+// version narrows to the release line: a prefix that a longer version merely
+// starts with is not the same line, so 0.3 does not match 0.30.0 and 3.1
+// does not match 3.10.2.
+func TestFindWorkloadsByPackageVersionBoundary(t *testing.T) {
+	match := func(id, version string) storagev1.Match {
+		m := wtffMatch(id, "Low", "curl", "")
+		m.Artifact.Version = version
+		return m
+	}
+	report := workloadReport("prod", "web", "sha-web", false, "",
+		match("CVE-030", "0.30.0"),
+		match("CVE-03", "0.3.0"),
+		match("CVE-3110", "3.10.2"),
+		match("CVE-31", "3.1"),
+		match("CVE-310", "3.1.0"),
+	)
+	reports := []*storagev1.VulnerabilityManifest{report}
+
+	versions := func(prefix string) []string {
+		out := callFindWorkloads(t, reports, map[string]any{"package": "curl", "version": prefix})
+		var got []string
+		for _, it := range out.Items {
+			got = append(got, it.Version)
+		}
+		return got
+	}
+
+	require.Equal(t, []string{"0.3.0"}, versions("0.3"))
+	require.Equal(t, []string{"3.1", "3.1.0"}, versions("3.1"))
+	require.Equal(t, []string{"3.10.2"}, versions("3.10"))
 }
 
 // namespace narrows the answer to one namespace; workloads elsewhere are not

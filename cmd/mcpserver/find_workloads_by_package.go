@@ -19,7 +19,7 @@ const (
 	findWorkloadsMaxLimit     = 100
 )
 
-const findWorkloadsByPackageNote = "One row per workload container and package version. " +
+const findWorkloadsByPackageNote = "One row per workload container, installed package and package version. " +
 	"A package matches by its installed name or by a source (upstream) package name, so openssl also finds libssl3 on Debian/Ubuntu. " +
 	"The tool reads the vulnerability reports Kubescape stored, which list packages with a recorded vulnerability, not every installed package: " +
 	"a package with no recorded vulnerability has no row, and an empty answer does not prove that no workload runs the package. " +
@@ -31,14 +31,14 @@ func createFindWorkloadsByPackageTool(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool("find_workloads_by_package",
 		mcp.WithDescription("Answer \"which workloads run package X, and is it loaded?\" from the vulnerability reports Kubescape has already stored, "+
 			"for example after a new advisory for a widely used library. "+
-			"Returns one row per workload container and package version, with the number of stored vulnerabilities in that package and whether the package is loaded at runtime. "+
+			"Returns one row per workload container, installed package and package version, with the number of stored vulnerabilities in that package and whether the package is loaded at runtime. "+
 			"It matches the installed package name or a source (upstream) package name, so openssl also finds libssl3 on Debian/Ubuntu. "+
 			"It only sees packages with a recorded vulnerability in those reports, so an empty answer does not prove that no workload runs the package. "+
 			"Read-only; it never starts a scan. Use namespace and version to narrow the answer rather than raising limit."),
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("package", mcp.Required(), mcp.Description("Package name to look for (case-insensitive): the installed package name or a source (upstream) package name, e.g. openssl also matches libssl3 on Debian/Ubuntu")),
-		mcp.WithString("version", mcp.Description("Only match this version or versions that start with it, e.g. 3.0 matches 3.0.7 (optional)")),
+		mcp.WithString("version", mcp.Description("Only match this version or versions in the same release line, e.g. 3.0 matches 3.0.7 but 3.1 does not match 3.10.2 (optional)")),
 		mcp.WithString("namespace", mcp.Description("Only search workloads in this namespace (optional; omit for the whole cluster)")),
 		mcp.WithNumber("limit", mcp.Description(fmt.Sprintf("How many workload rows to return, 1 to %d (default %d)", findWorkloadsMaxLimit, findWorkloadsDefaultLimit))),
 	)
@@ -77,14 +77,17 @@ func createFindWorkloadsByPackageTool(ksServer *KubescapeMcpserver) {
 	})
 }
 
-// packageRowKey identifies one workload container running one version of a
-// package. A workload can run several versions of the same package (say, two
-// Go binaries), so the version is part of the row.
+// packageRowKey identifies one workload container running one version of one
+// installed package. A workload can run several versions of the same package
+// (say, two Go binaries), and a source-package match can put several
+// installed packages in one answer (libssl3 and openssl share a version), so
+// the package name and version are part of the row.
 type packageRowKey struct {
 	namespace string
 	kind      string
 	name      string
 	container string
+	pkg       string
 	version   string
 }
 
@@ -166,6 +169,20 @@ func installedPackagesMatching(manifests []storagev1beta1.VulnerabilityManifest,
 	return packages
 }
 
+// versionMatchesPrefix reports whether version is the prefix itself or
+// extends it at a version boundary, so 3.0 matches 3.0.7 but 3.1 does not
+// match 3.10.2, which is a different release line.
+func versionMatchesPrefix(version, prefix string) bool {
+	if !strings.HasPrefix(version, prefix) {
+		return false
+	}
+	if len(version) == len(prefix) {
+		return true
+	}
+	next := version[len(prefix)]
+	return next < '0' || next > '9'
+}
+
 func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, packageName, versionPrefix, namespace string, limit int) *mcp.CallToolResult {
 	ksClient, err := ksServer.getKsClient()
 	if err != nil {
@@ -197,10 +214,10 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 			if !matchedArtifacts[packageArtifactOf(f.Package, f.Type, f.PURL)] {
 				continue
 			}
-			if versionPrefix != "" && !strings.HasPrefix(f.Version, versionPrefix) {
+			if versionPrefix != "" && !versionMatchesPrefix(f.Version, versionPrefix) {
 				continue
 			}
-			key := packageRowKey{namespace: w.Namespace, kind: w.Kind, name: w.Name, container: f.Container, version: f.Version}
+			key := packageRowKey{namespace: w.Namespace, kind: w.Kind, name: w.Name, container: f.Container, pkg: f.Package, version: f.Version}
 			row := rows[key]
 			if row == nil {
 				row = &packageRow{loadedByID: map[string]prioritize.Loaded{}}
@@ -241,6 +258,9 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 		if a.container != b.container {
 			return a.container < b.container
 		}
+		if a.pkg != b.pkg {
+			return a.pkg < b.pkg
+		}
 		return a.version < b.version
 	})
 
@@ -268,6 +288,7 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 			"kind":            key.kind,
 			"name":            key.name,
 			"container":       key.container,
+			"package":         key.pkg,
 			"version":         key.version,
 			"loaded":          row.loadedState(),
 			"vulnerabilities": len(row.loadedByID),
