@@ -28,6 +28,7 @@ Welcome to the Kubescape documentation. This directory contains detailed guides 
 
 | Document | Description |
 |----------|-------------|
+| [Language Server (LSP)](lsp.md) | Editor integration (Neovim, Zed, VS Code) with diagnostics, hover docs, and quick fixes |
 | [MCP Server](mcp-server.md) | AI assistant integration via Model Context Protocol |
 | [Providers](providers.md) | Backend services compatible with Kubescape |
 | [Image Scanning](image-scanning.md) | Scan container images for vulnerabilities 
@@ -106,6 +107,7 @@ We welcome contributions to improve our documentation! Please see the [Contribut
 | [getting-started.md](getting-started.md) | ✅ Current | Quick start and usage examples |
 | [cli-reference.md](cli-reference.md) | ✅ Current | Complete CLI command reference |
 | [architecture.md](architecture.md) | ✅ Current | Technical architecture documentation |
+| [lsp.md](lsp.md) | ✅ Current | Editor integration via Language Server Protocol (Neovim, Zed, VS Code) |
 | [mcp-server.md](mcp-server.md) | ✅ Current | AI assistant integration (MCP) |
 | [troubleshooting.md](troubleshooting.md) | ✅ Current | Common issues and solutions |
 | [providers.md](providers.md) | ✅ Current | Backend service providers |
@@ -139,6 +141,7 @@ We welcome contributions to improve our documentation! Please see the [Contribut
 | Install Kubescape | [Installation Guide](installation.md) |
 | Run my first scan | [Getting Started](getting-started.md#run-your-first-scan) |
 | See all CLI options | [CLI Reference](cli-reference.md) |
+| Use Kubescape in Neovim, Zed, or VS Code | [Language Server (LSP)](lsp.md) |
 | Use Kubescape with AI assistants | [MCP Server](mcp-server.md) |
 | Fix a problem | [Troubleshooting](troubleshooting.md) |
 | Understand the architecture | [Architecture](architecture.md) |

@@ -19,6 +19,7 @@ func TestParseKubernetesVersion(t *testing.T) {
 		{raw: "1.30.1", version: "1.30.1", assessment: Verified},
 		{raw: "v1.30.2+k3s1", version: "1.30.2", assessment: Verified},
 		{raw: "v1.30.2+rke2r1", version: "1.30.2", assessment: Verified},
+		{raw: "v1.33.4+k0s", version: "1.33.4", assessment: Verified},
 		{raw: "v1.29.3-eks-adc7111", version: "1.29.3", assessment: VendorBuild},
 		{raw: "v1.28.9-gke.1000", version: "1.28.9", assessment: VendorBuild},
 		{raw: "v1.27.10+28ed2d7", version: "1.27.10", assessment: VendorBuild},
@@ -30,6 +31,7 @@ func TestParseKubernetesVersion(t *testing.T) {
 		{raw: "latest", wantErr: true},
 		{raw: "v1.29.3+", wantErr: true},
 		{raw: "v1.29.3-dev", wantErr: true},
+		{raw: "v1.33.4+k0s.0", wantErr: true}, // a k0s release tag, not a component version
 	}
 
 	for _, tt := range tests {

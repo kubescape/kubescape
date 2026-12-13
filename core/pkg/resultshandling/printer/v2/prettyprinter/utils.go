@@ -70,6 +70,10 @@ func getTopWorkloadsTitle(topWLsLen int) string {
 func getSeverityToSummaryMap(summary imageprinter.ImageScanSummary, verboseMode bool) map[string]*imageprinter.SeveritySummary {
 	tempMap := map[string]*imageprinter.SeveritySummary{}
 	for severity, severitySummary := range summary.MapsSeverityToSummary {
+		if severitySummary == nil {
+			continue
+		}
+		severity = canonicalSeverity(severity)
 		if !verboseMode {
 			if severity == "Low" || severity == "Negligible" || severity == "Unknown" {
 				severity = "Other"
@@ -306,7 +310,7 @@ func printImageScanningSummary(writer *os.File, summary imageprinter.ImageScanSu
 
 	if len(summary.Images) == 1 {
 		cautils.SimpleDisplay(writer, "Image: %s\n\n", summary.Images[0])
-	} else if len(summary.Images) < 4 {
+	} else if len(summary.Images) > 1 && len(summary.Images) < 4 {
 		cautils.SimpleDisplay(writer, "Images: %s\n\n", strings.Join(summary.Images, ", "))
 	}
 

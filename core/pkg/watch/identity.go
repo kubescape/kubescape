@@ -145,7 +145,16 @@ func fileOfSourcePath(sourcePath string) string {
 		return sourcePath
 	}
 	colon += len(volume)
-	if _, err := strconv.Atoi(sourcePath[colon+1:]); err != nil {
+	suffix := sourcePath[colon+1:]
+	if suffix == "" {
+		return sourcePath
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return sourcePath
+		}
+	}
+	if _, err := strconv.Atoi(suffix); err != nil {
 		return sourcePath
 	}
 	return sourcePath[:colon]

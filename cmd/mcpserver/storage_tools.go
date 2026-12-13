@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
@@ -41,6 +42,8 @@ var storageToolOptions = []tools.Option{
 		"Namespace of the SBOM (optional, default kubescape)"),
 	tools.WithNamespaceDescription("list_configuration_security_scan_summaries",
 		"Filter by namespace (optional, default all namespaces). A workload's summary is stored in the workload's namespace; summaries of cluster-scoped and RBAC resources are in 'kubescape'"),
+	tools.WithNamespaceDescription("failing_resources_by_control",
+		"Namespace to read (optional, default all namespaces). A workload's summary is stored in the workload's namespace; summaries of cluster-scoped and RBAC resources are in 'kubescape'"),
 	tools.WithNamespaceDescription("list_configuration_security_scan_manifests",
 		"Namespace to list (optional, default all namespaces). A workload's scan is stored in the workload's namespace; scans of cluster-scoped resources are in 'kubescape'"),
 	tools.WithNamespaceDescription("get_configuration_security_scan_manifest",
@@ -57,12 +60,16 @@ var storageToolOptions = []tools.Option{
 // the hint to its own copy of the configuration summaries description.
 const listControlsHint = " Use list_controls for what a control checks."
 
-// withListControlsHint appends listControlsHint to the description of the
-// configuration scan summaries tool, whose failed controls the hint is about.
-// A description that already mentions the tool is left as it is.
+// listControlsHintTools are the storage tools that name controls: the hint
+// is added to their descriptions only.
+var listControlsHintTools = []string{"list_configuration_security_scan_summaries", "failing_resources_by_control"}
+
+// withListControlsHint appends listControlsHint to the descriptions of the
+// tools that name controls, which the hint is about. A description that
+// already mentions the tool is left as it is.
 func withListControlsHint(tools []server.ServerTool) []server.ServerTool {
 	for i := range tools {
-		if tools[i].Tool.Name != "list_configuration_security_scan_summaries" {
+		if !slices.Contains(listControlsHintTools, tools[i].Tool.Name) {
 			continue
 		}
 		if !strings.Contains(tools[i].Tool.Description, "list_controls") {

@@ -184,7 +184,19 @@ spec:
 		}, nil
 	}, nil)
 	s.dir = dir
-	s.start()
+	initRes := s.call("initialize", map[string]any{
+		"processId": nil,
+		"rootUri":   uriFromPath(dir),
+		"capabilities": map[string]any{
+			"workspace": map[string]any{
+				"workspaceEdit": map[string]any{
+					"documentChanges": true,
+				},
+			},
+		},
+	})
+	require.Nil(t, initRes["error"])
+	s.notify("initialized", map[string]any{})
 
 	docURI := string(uri.File(manifestPath))
 	s.notify("textDocument/didOpen", map[string]any{
@@ -214,11 +226,11 @@ spec:
 	var fixAll map[string]any
 	for _, raw := range actions {
 		a := raw.(map[string]any)
-		if a["kind"] == string(protocol.CodeActionKindSourceFixAll) {
+		if a["kind"] == "source.fixAll.kubescape" {
 			fixAll = a
 			continue
 		}
-		assert.Equal(t, string(protocol.CodeActionKindQuickFix), a["kind"])
+		assert.Equal(t, "quickfix.kubescape", a["kind"])
 		assert.Equal(t, true, a["isPreferred"])
 		edit := a["edit"].(map[string]any)
 		docChanges := edit["documentChanges"].([]any)
@@ -509,7 +521,7 @@ func TestCodeAction_SourceKindReturnsFixAll(t *testing.T) {
 	actions := res["result"].([]any)
 	require.Len(t, actions, 1)
 	a := actions[0].(map[string]any)
-	assert.Equal(t, "source.fixAll", a["kind"])
+	assert.Equal(t, "source.fixAll.kubescape", a["kind"])
 	assert.Equal(t, "Kubescape: Fix all auto-fixable issues", a["title"])
 }
 

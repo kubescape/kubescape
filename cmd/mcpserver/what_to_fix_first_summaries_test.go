@@ -150,3 +150,17 @@ func TestWhatToFixFirstUnlistableSummariesOnlyWarn(t *testing.T) {
 	require.Len(t, out.Warnings, 1)
 	require.Contains(t, out.Warnings[0], "VulnerabilityManifestSummary")
 }
+
+// When a container's first summary names a report that is gone and a later
+// one names a stored report, the container is ranked from that report and is
+// not listed as missing.
+func TestWhatToFixFirstUsesTheFirstSummaryWithAStoredReport(t *testing.T) {
+	image := kubevulnImageReport("registry-example-com-web-1-0-abc", "sha-web", wtffMatch("CVE-1", "Critical", "openssl", ""))
+	current := manifestSummary("prod", "deployment", "web", "app", image.Name, "")
+	current.Name += "-2"
+	out := whatToFixFirstWithSummaries(t, []*storagev1.VulnerabilityManifest{image},
+		summaryList(manifestSummary("prod", "deployment", "web", "app", "gone", ""), current),
+		[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{})
+	require.Equal(t, 1, out.Total)
+	require.Empty(t, out.Warnings)
+}

@@ -41,6 +41,9 @@ func TestParseRange(t *testing.T) {
 		{in: "v1.21.5 - v1.21", inside: []string{"1.21.9"}, outside: []string{"1.21.4"}},
 		{in: "v1.2.3 - v1.2.3", inside: []string{"1.2.3"}, outside: []string{"1.2.4"}},
 		{in: "<= v1", wantFail: true},
+		{in: "v-1.2.3", wantFail: true},
+		{in: "v+1.2.3", wantFail: true},
+		{in: "v1.-2.3", wantFail: true},
 		{in: "all versions", wantFail: true},
 	}
 
@@ -58,6 +61,15 @@ func TestParseRange(t *testing.T) {
 			for _, v := range tt.outside {
 				assert.False(t, r.contains(mustVersion(t, v)), "%s should not be in %s", v, tt.in)
 			}
+		})
+	}
+}
+
+func TestParseVersionRejectsSignedComponents(t *testing.T) {
+	for _, in := range []string{"v-1.2.3", "v+1.2.3", "1.-2.3", "1.2.+3", "-1.2.3", "+1.2.3"} {
+		t.Run(in, func(t *testing.T) {
+			_, _, err := parseVersion(in)
+			require.Error(t, err)
 		})
 	}
 }

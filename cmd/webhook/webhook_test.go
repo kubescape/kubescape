@@ -168,6 +168,30 @@ metadata:
 		require.NoError(t, cmd.Execute())
 		assert.Contains(t, out.String(), "1 matched, 0 not_matched, 0 indeterminate")
 	})
+
+	// A filter that selects nothing must not leave an empty scope for the
+	// gate to pass on: worker is not matched, so a typo must not hide it.
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"workload filter with a typo", []string{"--workload", "wroker"}, `workload "wroker" not found`},
+		{"workload in another namespace", []string{"--namespace", "prod", "--workload", "worker"}, `workload "worker" not found in namespace "prod"`},
+		{"webhook filter with a typo", []string{"--webhook", "no-such-webhook"}, `webhook "no-such-webhook" not found`},
+	} {
+		t.Run("fail-on-not-matched does not pass when "+tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			cmd := GetWebhookCmd()
+			cmd.SetIn(strings.NewReader(stdinYAML))
+			cmd.SetOut(&out)
+			cmd.SetArgs(append([]string{"coverage", "-", "--webhooks", whDir, "--fail-on-not-matched"}, tc.args...))
+
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
 }
 
 func TestCoverageCmd_ClusterModeStub(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
@@ -48,6 +50,60 @@ func TestKubescapeRuntimeRejectsWideResourceInventoryBeforeAdapters(t *testing.T
 	got := runtime.Evaluate("rbac.directlyAllows", nil)
 	if got.Value != Unknown || got.Status != StatusInputMissing || got.Reason != "resource_inventory_too_wide" {
 		t.Fatalf("oversized snapshot result = %+v, want bounded UNKNOWN", got)
+	}
+}
+
+func TestKubescapeRuntimeRejectedInventoryCannotBecomeFalseNegative(t *testing.T) {
+	resources := make(map[string]workloadinterface.IMetadata, maxAttackScenarioResources+1)
+	for i := 0; i <= maxAttackScenarioResources; i++ {
+		resources[fmt.Sprintf("resource-%05d", i)] = nil
+	}
+	session := &cautils.OPASessionObj{AllResources: resources, ListedGVRs: map[string]bool{}}
+	assertRejectedInventoryDomainsAndScenario(t, session, "resource_inventory_too_wide")
+}
+
+func TestKubescapeRuntimeRejectedObjectInventoryCannotBecomeFalseNegative(t *testing.T) {
+	wide := testResource(map[string]any{
+		"apiVersion": "v1", "kind": "Namespace",
+		"metadata": map[string]any{"name": "wide"},
+		"payload":  make([]any, maxAttackScenarioResourceObjectNodes+1),
+	})
+	session := &cautils.OPASessionObj{
+		AllResources: map[string]workloadinterface.IMetadata{"wide": wide},
+		ListedGVRs:   map[string]bool{},
+	}
+	assertRejectedInventoryDomainsAndScenario(t, session, "resource_object_inventory_too_wide")
+}
+
+func assertRejectedInventoryDomainsAndScenario(t *testing.T, session *cautils.OPASessionObj, reason string) {
+	t.Helper()
+	markListed(session, append([]gvrRequirement{serviceAccountRequirement}, rbacRequirements...)...)
+	runtime := newFullRuntime(session)
+
+	for _, source := range []string{"rbac.subjects", "rbac.serviceAccounts", "rbac.namespaces"} {
+		domain := runtime.Domain(source, 10)
+		if domain.Complete || !domain.Truncated || domain.Reason != reason || len(domain.Values) != 0 {
+			t.Fatalf("%s rejected-inventory domain = %#v, want bounded incomplete domain", source, domain)
+		}
+	}
+
+	definitions, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scenario *Definition
+	for i := range definitions {
+		if definitions[i].Name == "workload-creation-through-secret-reader" {
+			scenario = &definitions[i]
+			break
+		}
+	}
+	if scenario == nil {
+		t.Fatal("workload-creation-through-secret-reader scenario not found")
+	}
+	report := Evaluate([]Definition{*scenario}, runtime, runtime, Options{}, "", "")
+	if len(report.Results) != 1 || report.Results[0].Verdict != Unknown.String() || report.Results[0].Reason != "binding_domain_incomplete" {
+		t.Fatalf("rejected-inventory scenario results = %#v, want one UNKNOWN binding-domain result", report.Results)
 	}
 }
 
@@ -93,6 +149,41 @@ func TestKubescapeRuntimeRejectsWideSpecSliceBeforeAdapters(t *testing.T) {
 		"spec":       map[string]any{"containers": containers},
 	})
 	assertWideResourceObjectRejected(t, resource)
+}
+
+func TestResourceObjectBudgetCountsNestedTypedStructsLikeMaps(t *testing.T) {
+	type typedSpec struct {
+		Containers []any `json:"containers"`
+		Ignored    []any `json:"ignored,omitempty"`
+		hidden     []any
+	}
+
+	wide := make([]any, maxAttackScenarioResourceObjectNodes+1)
+	typed := map[string]any{"spec": typedSpec{Containers: wide, hidden: wide}}
+	unstructured := map[string]any{"spec": map[string]any{"containers": wide}}
+	if resourceObjectWithinBudget(typed) || resourceObjectWithinBudget(unstructured) {
+		t.Fatal("typed and map forms must both reject the same wide nested slice")
+	}
+
+	smallTyped := map[string]any{"spec": typedSpec{Containers: []any{"one", "two"}}}
+	smallMap := map[string]any{"spec": map[string]any{"containers": []any{"one", "two"}}}
+	if !resourceObjectWithinBudget(smallTyped) || !resourceObjectWithinBudget(smallMap) {
+		t.Fatal("typed and map forms must both accept the same small nested slice")
+	}
+}
+
+func TestResourceObjectBudgetTraversesTypedKubernetesStructWithoutPanic(t *testing.T) {
+	typed := map[string]any{
+		"spec": corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "app",
+				Env:  make([]corev1.EnvVar, maxAttackScenarioResourceObjectNodes+1),
+			}},
+		},
+	}
+	if resourceObjectWithinBudget(typed) {
+		t.Fatal("typed PodSpec hid an oversized nested Env slice")
+	}
 }
 
 func TestKubescapeRuntimeAcceptsResourceObjectAtNodeBoundary(t *testing.T) {
@@ -968,6 +1059,44 @@ func TestDeclaredPortFlowLimitIgnoresSelfFlow(t *testing.T) {
 	}
 }
 
+func TestDeclaredPortFlowRejectsWideNestedInventoryBeforeAllocation(t *testing.T) {
+	a, b := testPod("a", "10.0.0.1"), testPod("b", "10.0.0.2")
+	ports := make([]any, maxAttackScenarioDomainEntries+1)
+	for i := range ports {
+		ports[i] = map[string]any{"containerPort": int64(1 + i%65535)}
+	}
+	b.GetObject()["spec"].(map[string]any)["containers"] = []any{map[string]any{
+		"name": "app", "image": "example.invalid/app", "ports": ports,
+	}}
+	namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+	session := testSession(namespace, a, b)
+	markListed(session, podRequirement, namespaceRequirement, networkPolicyRequirement)
+	domain := newFullRuntime(session).Domain("network.podDeclaredPortFlows", 1)
+	if domain.Complete || !domain.Truncated || domain.Reason != "pod_declared_port_inventory_too_wide" || len(domain.Values) != 0 {
+		t.Fatalf("wide declared-port domain = %+v, want bounded incomplete result", domain)
+	}
+}
+
+func TestNamespaceDomainKeepsCanonicalLimitAndExactTotal(t *testing.T) {
+	session := testSession(
+		testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "c"}}),
+		testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "a"}}),
+		testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "b"}}),
+	)
+	markListed(session, namespaceRequirement)
+	runtime := newFullRuntime(session)
+	first := runtime.Domain("rbac.namespaces", 1)
+	if !first.Complete || !first.Truncated || first.Total != 3 || len(first.Values) != 1 {
+		t.Fatalf("limited namespace domain = %+v", first)
+	}
+	for i := 0; i < 20; i++ {
+		next := runtime.Domain("rbac.namespaces", 1)
+		if digest(next.Values) != digest(first.Values) || next.Total != first.Total || next.Truncated != first.Truncated {
+			t.Fatalf("namespace domain changed across map iteration: first=%+v next=%+v", first, next)
+		}
+	}
+}
+
 func TestPodDeclaredPortsAcceptsGoIntWithoutDeepCopy(t *testing.T) {
 	pod := testPod("app", "10.0.0.1")
 	pod.GetObject()["spec"].(map[string]any)["containers"] = []any{map[string]any{
@@ -1007,6 +1136,35 @@ func TestMissingPostureResultsMakesServiceControlDomainIncomplete(t *testing.T) 
 	domain = newFullRuntime(session).Domain("posture.serviceControls", 10)
 	if !domain.Complete || domain.Reason != "" || len(domain.Values) != 0 {
 		t.Fatalf("available empty posture domain = %+v, want complete empty domain", domain)
+	}
+}
+
+func TestPostureServiceControlDomainRejectsWideResultInventory(t *testing.T) {
+	service := testResource(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"}})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = make(map[string]resourcesresults.Result, maxAttackScenarioDomainEntries+1)
+	for i := 0; i <= maxAttackScenarioDomainEntries; i++ {
+		session.ResourcesResult[strconv.Itoa(i)] = resourcesresults.Result{}
+	}
+	markListed(session, serviceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 1)
+	if domain.Complete || !domain.Truncated || domain.Reason != "posture_control_domain_budget_reached" || len(domain.Values) != 0 {
+		t.Fatalf("wide posture result domain = %+v, want bounded incomplete result", domain)
+	}
+}
+
+func TestPostureServiceControlDomainRejectsWideControlInventory(t *testing.T) {
+	service := testResource(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"}})
+	session := testSession(service)
+	session.Report = &reporthandlingv2.PostureReport{}
+	session.ResourcesResult = map[string]resourcesresults.Result{
+		service.GetID(): {AssociatedControls: make([]resourcesresults.ResourceAssociatedControl, maxAttackScenarioDomainEntries+1)},
+	}
+	markListed(session, serviceRequirement)
+	domain := newFullRuntime(session).Domain("posture.serviceControls", 1)
+	if domain.Complete || !domain.Truncated || domain.Reason != "posture_control_domain_budget_reached" || len(domain.Values) != 0 {
+		t.Fatalf("wide posture control domain = %+v, want bounded incomplete result", domain)
 	}
 }
 
@@ -1651,9 +1809,19 @@ func TestKubescapeRuntimeRejectsWideRBACSubjectInventoryBeforeIndexing(t *testin
 			if result.Value != Unknown || result.Status != StatusInputMissing || result.Reason != "rbac_subject_inventory_too_wide" {
 				t.Fatalf("wide RBAC fact = %#v, want bounded UNKNOWN", result)
 			}
+			directEscalation := runtime.Evaluate("rbac.directEscalationAllows", map[string]any{
+				"subject":   map[string]any{"kind": "User", "name": "duplicate"},
+				"primitive": "bind-verb", "verb": "get", "resource": "secrets",
+			})
+			if directEscalation.Value != Unknown || directEscalation.Status != StatusInputMissing || directEscalation.Reason != "rbac_subject_inventory_too_wide" {
+				t.Fatalf("wide RBAC direct-escalation fact = %#v, want inherited bounded UNKNOWN", directEscalation)
+			}
+			if readiness := runtime.readiness["rbac.directEscalationAllows"]; readiness.Status != ProviderUnavailable || readiness.Reason != "rbac_subject_inventory_too_wide" {
+				t.Fatalf("direct-escalation readiness = %#v, want inherited RBAC-index reason", readiness)
+			}
 			domain := runtime.Domain("rbac.subjects", 10)
-			if domain.Complete || domain.Reason != "rbac_subject_inventory_too_wide" {
-				t.Fatalf("wide RBAC domain = %#v, want bounded incomplete domain", domain)
+			if domain.Complete || !domain.Truncated || domain.Reason != "rbac_subject_domain_budget_reached" || len(domain.Values) != 0 {
+				t.Fatalf("wide RBAC domain = %#v, want bounded domain truncation", domain)
 			}
 		})
 	}

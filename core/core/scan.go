@@ -1226,6 +1226,11 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	if err := resultsHandling.PrepareAttackScenarioReport(scanInfo); err != nil {
 		return resultsHandling, err
 	}
+	if scanInfo != nil && scanInfo.View == string(cautils.AttackScenarioViewType) {
+		if err := attackScenarioEvaluationContextError(ctx); err != nil {
+			return resultsHandling, err
+		}
+	}
 
 	if scanInfo.EncryptionEnabled {
 
@@ -1277,6 +1282,13 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 
 	printersOwnedByScan = false
 	return resultsHandling, nil
+}
+
+func attackScenarioEvaluationContextError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("scan stopped during attack-scenario evaluation: %w", err)
+	}
+	return nil
 }
 
 func resolveClusterContext(scanInfo *cautils.ScanInfo) error {
@@ -1499,7 +1511,7 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 			if len(platforms) == 0 {
 				if selection.constrained {
 					containerErrors = append(containerErrors, fmt.Errorf(
-						"no observed image platform satisfies the scheduling constraints for %s", wl.GetID()))
+						"no observed image platform satisfies the scheduling constraints for %s; use --image-platform to choose one", wl.GetID()))
 					return
 				}
 				platforms = []string{""}
