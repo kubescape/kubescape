@@ -2010,6 +2010,7 @@ See the [Language Server (LSP) Guide](lsp.md) for Neovim, Zed, and VS Code confi
 | `--frameworks <list>` | Comma-separated frameworks to evaluate. Defaults to `workloadscan,allcontrols` when neither `--frameworks` nor `--controls` is supplied. When `--controls` is supplied without `--frameworks`, only those controls are evaluated. When both are supplied, the listed frameworks and controls are evaluated. |
 | `--controls <list>` | Comma-separated controls to evaluate. |
 | `--exclude-controls <list>` | Comma-separated control IDs to exclude. |
+| `--exceptions <path>` | Path to a Kubescape exceptions JSON file (enables exception loading, automatic rescanning on change, and per-workload exclude quick-fix code actions). |
 
 ### Examples
 
@@ -2019,6 +2020,9 @@ kubescape lsp
 
 # Scan unsaved edits as you type with a 300ms debounce
 kubescape lsp --scan-on-change --debounce 300ms --frameworks nsa
+
+# Enable scoped per-workload exceptions backed by a local exceptions file
+kubescape lsp --exceptions exceptions.json
 ```
 
 ---

@@ -73,6 +73,7 @@ type coordinator struct {
 	cachedFindings map[string]cachedFileFindings // latest findings by pathKey
 
 	scanOnChange       bool
+	exceptionsPath     string
 	beforeExpectedHook func() // test hook invoked before building expected targets
 
 	wg sync.WaitGroup
@@ -107,6 +108,14 @@ func (c *coordinator) start(ctx context.Context) {
 		defer c.wg.Done()
 		c.run(ctx)
 	}()
+	if c.exceptionsPath != "" {
+		path := c.exceptionsPath
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			watchExceptionsFile(ctx, path, c.exceptionsChanged)
+		}()
+	}
 }
 
 // stop waits for the coordinator to end, after the context given to start has.
@@ -123,6 +132,30 @@ func (c *coordinator) changed(d document) {
 		return
 	}
 	c.scheduleDoc(d)
+}
+
+// exceptionsChanged schedules a workspace rescan after the configured
+// exceptions file is created, modified, or deleted so open documents reflect
+// the updated exceptions immediately.
+func (c *coordinator) exceptionsChanged() {
+	if len(c.docs.snapshot()) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.generation++
+	if c.cancelScan != nil {
+		c.cancelScan()
+		for k, target := range c.activeSaves {
+			if _, exists := c.saves[k]; !exists {
+				c.saves[k] = target
+			}
+		}
+	}
+	c.mu.Unlock()
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
 }
 
 // diskMismatch invalidates cached findings and pending disk saves when a

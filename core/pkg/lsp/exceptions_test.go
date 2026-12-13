@@ -1,0 +1,743 @@
+package lsp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/core"
+	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.lsp.dev/protocol"
+)
+
+func startSessionWithFixerAndOptions(
+	t *testing.T,
+	scan func(context.Context, []string) (scanFindings, error),
+	planner fixPlanner,
+	opts Options,
+) *session {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+
+	debounce := opts.Debounce
+	if debounce <= 0 {
+		debounce = 10 * time.Millisecond
+	}
+	srv := newServer(scan, debounce)
+	srv.fix = planner
+	srv.scanOnChange = opts.ScanOnChange
+	srv.exceptionsPath = strings.TrimSpace(opts.ExceptionsPath)
+
+	s := &session{
+		t:       t,
+		toSrv:   inW,
+		frames:  make(chan json.RawMessage, 64),
+		ended:   make(chan result, 1),
+		cancel:  cancel,
+		dir:     t.TempDir(),
+		scanned: make(chan []string, 32),
+	}
+
+	go func() {
+		defer close(s.ended)
+		code, err := serveWithServer(ctx, inR, outW, srv)
+		_ = outW.Close()
+		s.ended <- result{code: code, err: err}
+	}()
+	go func() {
+		r := bufio.NewReader(outR)
+		for {
+			frame, err := readFrame(r)
+			if err != nil {
+				close(s.frames)
+				return
+			}
+			s.frames <- frame
+		}
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		_ = inW.Close()
+		_ = outR.Close()
+		<-s.ended
+	})
+	return s
+}
+
+func openDocText(s *session, docURI string, version int, text string) {
+	s.t.Helper()
+	s.notify("textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{
+			"uri":        docURI,
+			"languageId": "yaml",
+			"version":    version,
+			"text":       text,
+		},
+	})
+}
+
+func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
+	t.Run("creates scoped policy from empty input", func(t *testing.T) {
+		f := fileFinding{
+			ControlID:         "C-0017",
+			ResourceKind:      "Pod",
+			ResourceName:      "redis",
+			ResourceNamespace: "default",
+		}
+		got, added, err := appendExceptionEntry(nil, f)
+		require.NoError(t, err)
+		require.True(t, added)
+
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(got), &policies))
+		require.Len(t, policies, 1)
+		assert.Equal(t, "exclude-c-0017-default-pod-redis", policies[0].Name)
+		assert.Equal(t, "postureExceptionPolicy", policies[0].PolicyType)
+		assert.Equal(t, []armotypes.PostureExceptionPolicyActions{armotypes.Disable}, policies[0].Actions)
+		require.NotNil(t, policies[0].Reason)
+		assert.Equal(t, defaultExceptionReason, *policies[0].Reason)
+		require.Len(t, policies[0].Resources, 1)
+		assert.Equal(t, map[string]string{
+			"kind":      "Pod",
+			"name":      "redis",
+			"namespace": "default",
+		}, policies[0].Resources[0].Attributes)
+		require.Len(t, policies[0].PosturePolicies, 1)
+		assert.Equal(t, "C-0017", policies[0].PosturePolicies[0].ControlID)
+	})
+
+	t.Run("escapes regex metacharacters and pins empty namespace to ^$", func(t *testing.T) {
+		f := fileFinding{
+			ControlID:    "C-0017",
+			ResourceKind: "CustomResourceDefinition",
+			ResourceName: "widgets.example.com",
+		}
+		got, added, err := appendExceptionEntry([]byte("[]\n"), f)
+		require.NoError(t, err)
+		require.True(t, added)
+
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(got), &policies))
+		require.Len(t, policies, 1)
+		assert.Equal(t, map[string]string{
+			"kind":      "CustomResourceDefinition",
+			"name":      `widgets\.example\.com`,
+			"namespace": "^$",
+		}, policies[0].Resources[0].Attributes)
+	})
+
+	t.Run("pins Namespace kind to its own name on namespace axis", func(t *testing.T) {
+		f := fileFinding{
+			ControlID:    "C-0013",
+			ResourceKind: "Namespace",
+			ResourceName: "team.alpha",
+		}
+		got, added, err := appendExceptionEntry([]byte("[]"), f)
+		require.NoError(t, err)
+		require.True(t, added)
+
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(got), &policies))
+		require.Len(t, policies, 1)
+		assert.Equal(t, map[string]string{
+			"kind":      "Namespace",
+			"name":      `team\.alpha`,
+			"namespace": `team\.alpha`,
+		}, policies[0].Resources[0].Attributes)
+	})
+
+	t.Run("preserves existing entries with unknown fields, BOM, and indentation", func(t *testing.T) {
+		existing := "\ufeff[\n    {\n        \"name\": \"custom-existing\",\n        \"policyType\": \"postureExceptionPolicy\",\n        \"customVendorField\": \"keep-me\",\n        \"actions\": [\n            \"disable\"\n        ],\n        \"resources\": [\n            {\n                \"designatorType\": \"Attributes\",\n                \"attributes\": {\n                    \"kind\": \"Deployment\",\n                    \"name\": \"other\",\n                    \"namespace\": \"prod\"\n                }\n            }\n        ],\n        \"posturePolicies\": [\n            {\n                \"frameworkName\": \"NSA\"\n            }\n        ]\n    }\n]\n"
+		f := fileFinding{
+			ControlID:         "C-0017",
+			ResourceKind:      "Pod",
+			ResourceName:      "redis",
+			ResourceNamespace: "default",
+		}
+		got, added, err := appendExceptionEntry([]byte(existing), f)
+		require.NoError(t, err)
+		require.True(t, added)
+		assert.Contains(t, got, `"customVendorField": "keep-me"`, "existing extra fields must be preserved losslessly")
+		assert.Contains(t, got, `"frameworkName": "NSA"`)
+		assert.Contains(t, got, "\n    {", "4-space indentation from existing file should be preserved")
+
+		// Re-running for the same finding deduplicates instead of appending twice.
+		_, addedAgain, err := appendExceptionEntry([]byte(got), f)
+		require.NoError(t, err)
+		assert.False(t, addedAgain, "duplicate exception should not be appended")
+	})
+
+	t.Run("generates unique name on slug collision with different scope", func(t *testing.T) {
+		existing := `[
+  {
+    "name": "exclude-c-0017-default-pod-redis",
+    "policyType": "postureExceptionPolicy",
+    "actions": ["disable"],
+    "resources": [
+      {
+        "designatorType": "Attributes",
+        "attributes": {
+          "kind": "Deployment",
+          "name": "other",
+          "namespace": "default"
+        }
+      }
+    ],
+    "posturePolicies": [{"controlID": "C-0017"}]
+  }
+]`
+		f := fileFinding{
+			ControlID:         "C-0017",
+			ResourceKind:      "Pod",
+			ResourceName:      "redis",
+			ResourceNamespace: "default",
+		}
+		got, added, err := appendExceptionEntry([]byte(existing), f)
+		require.NoError(t, err)
+		require.True(t, added)
+
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(got), &policies))
+		require.Len(t, policies, 2)
+		assert.Equal(t, "exclude-c-0017-default-pod-redis-2", policies[1].Name)
+	})
+
+	t.Run("rejects invalid JSON without mutating", func(t *testing.T) {
+		_, added, err := appendExceptionEntry([]byte(`{"not":"an-array"}`), fileFinding{
+			ControlID:    "C-0017",
+			ResourceKind: "Pod",
+			ResourceName: "redis",
+		})
+		require.Error(t, err)
+		assert.False(t, added)
+	})
+}
+
+func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
+	diag := protocol.Diagnostic{
+		Range: protocol.Range{
+			Start: protocol.Position{Line: 0, Character: 0},
+			End:   protocol.Position{Line: 0, Character: 0},
+		},
+		Code:    protocol.String("C-0017"),
+		Message: protocol.String("Immutable container filesystem (Pod/redis)"),
+	}
+
+	makeFinding := func() fileFinding {
+		return fileFinding{
+			Diagnostic:        diag,
+			ControlID:         "C-0017",
+			ControlName:       "Immutable container filesystem",
+			ResourceKind:      "Pod",
+			ResourceName:      "redis",
+			ResourceNamespace: "default",
+		}
+	}
+
+	t.Run("missing exceptions file uses CreateFile when client supports documentChanges + create", func(t *testing.T) {
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				// Empty reportBytes verifies Exclude still appears even when Fix
+				// cannot run (e.g., non-fixable controls or external scanner).
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {makeFinding()}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{
+						"documentChanges":    true,
+						"resourceOperations": []string{"create", "rename", "delete"},
+					},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		resp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, resp["error"])
+		actions, ok := resp["result"].([]any)
+		require.True(t, ok)
+		require.Len(t, actions, 1)
+
+		action := actions[0].(map[string]any)
+		assert.Equal(t, "Kubescape: Exclude C-0017 for Pod/redis (default)", action["title"])
+		assert.Equal(t, string(codeActionKindQuickFixKubescape), action["kind"])
+		assert.Equal(t, false, action["isPreferred"])
+
+		edit := action["edit"].(map[string]any)
+		docChanges := edit["documentChanges"].([]any)
+		require.Len(t, docChanges, 2)
+
+		createOp := docChanges[0].(map[string]any)
+		assert.Equal(t, "create", createOp["kind"])
+		assert.Equal(t, uriFromPath(exceptionsPath), createOp["uri"])
+
+		textOp := docChanges[1].(map[string]any)
+		textDoc := textOp["textDocument"].(map[string]any)
+		assert.Equal(t, uriFromPath(exceptionsPath), textDoc["uri"])
+		assert.Nil(t, textDoc["version"], "unopened/newly created document must carry null version per LSP 3.17")
+
+		edits := textOp["edits"].([]any)
+		require.Len(t, edits, 1)
+		newText := edits[0].(map[string]any)["newText"].(string)
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(newText), &policies))
+		require.Len(t, policies, 1)
+		assert.Equal(t, "C-0017", policies[0].PosturePolicies[0].ControlID)
+	})
+
+	t.Run("missing exceptions file omits action when client lacks create capability", func(t *testing.T) {
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {makeFinding()}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+
+		initRes := s.call("initialize", map[string]any{
+			"processId":    nil,
+			"rootUri":      uriFromPath(dir),
+			"capabilities": map[string]any{},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		resp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, resp["error"])
+		assert.Empty(t, resp["result"])
+	})
+
+	t.Run("existing exceptions file uses plain changes for minimal client and never appears in source.fixAll", func(t *testing.T) {
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete:    true,
+				reportBytes: []byte(`{"stub":true}`),
+				byFile:      map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings:    map[string][]fileFinding{manifestPath: {makeFinding()}},
+			}, nil
+		}, func(_ context.Context, req fixPlanRequest) (fixPlan, error) {
+			return fixPlan{patchedText: req.documentText + "  readOnlyRootFilesystem: true\n"}, nil
+		}, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+
+		initRes := s.call("initialize", map[string]any{
+			"processId":    nil,
+			"rootUri":      uriFromPath(dir),
+			"capabilities": map[string]any{},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		// Unfiltered request returns Fix + Exclude (and NOT FixAll since only 1 fix exists).
+		resp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, resp["error"])
+		actions := resp["result"].([]any)
+		require.Len(t, actions, 2, "must return Fix and Exclude without triggering FixAll for a single fixable control")
+		assert.Contains(t, actions[0].(map[string]any)["title"], "Kubescape: Fix C-0017")
+		assert.Equal(t, true, actions[0].(map[string]any)["isPreferred"])
+
+		excludeAction := actions[1].(map[string]any)
+		assert.Equal(t, "Kubescape: Exclude C-0017 for Pod/redis (default)", excludeAction["title"])
+		edit := excludeAction["edit"].(map[string]any)
+		changes, ok := edit["changes"].(map[string]any)
+		require.True(t, ok, "client without documentChanges must receive plain WorkspaceEdit.changes")
+		assert.Contains(t, changes, uriFromPath(exceptionsPath))
+		assert.Nil(t, edit["documentChanges"])
+
+		// source.fixAll.kubescape must NEVER return Exclude actions.
+		fixAllResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context": map[string]any{
+				"only":        []string{string(codeActionKindSourceFixAllKubescape)},
+				"diagnostics": []any{diag},
+			},
+		})
+		require.Nil(t, fixAllResp["error"])
+		fixAllActions := fixAllResp["result"].([]any)
+		require.Len(t, fixAllActions, 1)
+		assert.Equal(t, "Kubescape: Fix all auto-fixable issues", fixAllActions[0].(map[string]any)["title"])
+	})
+
+	t.Run("reads unsaved open exceptions.json buffer and carries exact version", func(t *testing.T) {
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {makeFinding()}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{"documentChanges": true},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		exceptionsURI := uriFromPath(exceptionsPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		// Open exceptions.json with an unsaved in-memory entry for another control.
+		unsavedExceptions := `[
+  {
+    "name": "already-in-buffer",
+    "policyType": "postureExceptionPolicy",
+    "actions": ["disable"],
+    "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod", "name": "redis", "namespace": "default"}}],
+    "posturePolicies": [{"controlID": "C-0013"}]
+  }
+]
+`
+		openDocText(s, exceptionsURI, 7, unsavedExceptions)
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		resp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, resp["error"])
+		actions := resp["result"].([]any)
+		require.Len(t, actions, 1)
+
+		docChanges := actions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
+		require.Len(t, docChanges, 1)
+		textDoc := docChanges[0].(map[string]any)["textDocument"].(map[string]any)
+		assert.Equal(t, float64(7), textDoc["version"], "open exceptions buffer must use its synchronized editor version")
+		patched := applyTestEdits(unsavedExceptions, docChanges[0].(map[string]any)["edits"].([]any))
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(patched), &policies))
+		require.Len(t, policies, 2, "must preserve unsaved C-0013 entry while appending C-0017")
+		assert.Equal(t, "already-in-buffer", policies[0].Name)
+		assert.Equal(t, "C-0017", policies[1].PosturePolicies[0].ControlID)
+	})
+}
+
+func TestExceptionsFileTriggersRescan(t *testing.T) {
+	t.Run("didSave and didChangeWatchedFiles on exceptions.json rescan open documents", func(t *testing.T) {
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+
+		var s *session
+		s = startSessionWithFixerAndOptions(t, func(_ context.Context, paths []string) (scanFindings, error) {
+			s.scanned <- append([]string(nil), paths...)
+			return findingsFor(true, nil), nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+		s.start()
+
+		openDocText(s, uriFromPath(manifestPath), 1, "kind: Pod\n")
+
+		// didSave on exceptions.json (even when never opened via didOpen) triggers rescan.
+		s.notify("textDocument/didSave", map[string]any{
+			"textDocument": map[string]any{"uri": uriFromPath(exceptionsPath)},
+		})
+		_ = awaitScan(t, s.scanned)
+
+		// workspace/didChangeWatchedFiles for exceptions.json triggers rescan.
+		s.notify("workspace/didChangeWatchedFiles", map[string]any{
+			"changes": []map[string]any{
+				{"uri": uriFromPath(exceptionsPath), "type": 2},
+			},
+		})
+		_ = awaitScan(t, s.scanned)
+	})
+
+	t.Run("watcher detects exceptions file created inside a newly created subdirectory", func(t *testing.T) {
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		exceptionsPath := filepath.Join(dir, ".kubescape", "exceptions.json")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		changed := make(chan struct{}, 8)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			watchExceptionsFile(ctx, exceptionsPath, func() {
+				select {
+				case changed <- struct{}{}:
+				default:
+				}
+			})
+		}()
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+
+		// Give the watcher a brief moment to attach to dir before creating .kubescape/.
+		time.Sleep(50 * time.Millisecond)
+		require.NoError(t, os.MkdirAll(filepath.Dir(exceptionsPath), 0o750))
+		time.Sleep(50 * time.Millisecond)
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+
+		select {
+		case <-changed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for exceptions watcher callback after creating subdirectory and file")
+		}
+	})
+}
+
+func TestEndToEnd_ExcludeCodeActionClearsOnlyTargetedWorkload(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	exceptionsPath := filepath.Join(dir, "exceptions.json")
+	require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+
+	manifestPath := filepath.Join(dir, "workloads.yaml")
+	workloadsYAML := podManifest("redis", false) + "---\n" + podManifest("web-api", false)
+	require.NoError(t, os.WriteFile(manifestPath, []byte(workloadsYAML), 0o600))
+
+	abs := func(parts ...string) string {
+		p, absErr := filepath.Abs(filepath.Join(parts...))
+		require.NoError(t, absErr)
+		return p
+	}
+	info := &cautils.ScanInfo{
+		UseFrom:         []string{abs("..", "..", "cautils", "getter", "testdata", "NSA.json")},
+		UseExceptions:   exceptionsPath,
+		ControlsInputs:  abs("..", "..", "cautils", "getter", "testdata", "controls-inputs.json"),
+		Local:           true,
+		NoClusterAccess: true,
+	}
+	info.SetScanType(cautils.ScanTypeControl)
+	realScn, err := (&core.Kubescape{Ctx: context.Background()}).NewLocalScanner(info, cautils.BuildPolicyIdentifiers([]string{"C-0017"}, apisv1.KindControl))
+	require.NoError(t, err)
+
+	s := startSessionWithFixerAndOptions(t, scanWith(realScn), nil, Options{
+		Debounce:       20 * time.Millisecond,
+		ExceptionsPath: exceptionsPath,
+	})
+	s.dir = dir
+
+	initRes := s.call("initialize", map[string]any{
+		"processId": nil,
+		"rootUri":   uriFromPath(dir),
+		"capabilities": map[string]any{
+			"workspace": map[string]any{
+				"workspaceEdit": map[string]any{
+					"documentChanges":    true,
+					"resourceOperations": []string{"create", "rename", "delete"},
+				},
+			},
+		},
+	})
+	require.Nil(t, initRes["error"])
+	s.notify("initialized", map[string]any{})
+
+	manifestURI := uriFromPath(manifestPath)
+	openDocText(s, manifestURI, 1, workloadsYAML)
+	s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+
+	// Step 1: Initial scan reports C-0017 on both Pod/redis and Pod/web-api.
+	initial := s.diagnostics()
+	require.Equal(t, manifestURI, initial["uri"])
+	initialDiags := initial["diagnostics"].([]any)
+	require.Len(t, initialDiags, 2, "both Pod/redis and Pod/web-api must fail C-0017 initially")
+
+	var redisDiag map[string]any
+	for _, raw := range initialDiags {
+		d := raw.(map[string]any)
+		if strings.Contains(d["message"].(string), "(Pod/redis)") {
+			redisDiag = d
+			break
+		}
+	}
+	require.NotNil(t, redisDiag, "expected diagnostic for Pod/redis")
+
+	// Step 2: Request Code Actions on Pod/redis's diagnostic.
+	caResp := s.call("textDocument/codeAction", map[string]any{
+		"textDocument": map[string]any{"uri": manifestURI},
+		"range":        redisDiag["range"],
+		"context":      map[string]any{"diagnostics": []any{redisDiag}},
+	})
+	require.Nil(t, caResp["error"])
+	actions := caResp["result"].([]any)
+
+	var excludeAction map[string]any
+	for _, raw := range actions {
+		a := raw.(map[string]any)
+		if a["title"] == "Kubescape: Exclude C-0017 for Pod/redis (default)" {
+			excludeAction = a
+			break
+		}
+	}
+	require.NotNil(t, excludeAction, "expected Exclude code action for Pod/redis")
+
+	// Step 3: Apply the LSP WorkspaceEdit to exceptions.json on disk (without
+	// saving workloads.yaml!) and verify the watcher triggers an automatic rescan.
+	docChanges := excludeAction["edit"].(map[string]any)["documentChanges"].([]any)
+	require.Len(t, docChanges, 1)
+	edits := docChanges[0].(map[string]any)["edits"].([]any)
+	updatedExceptions := applyTestEdits("[]\n", edits)
+	require.NoError(t, os.WriteFile(exceptionsPath, []byte(updatedExceptions), 0o600))
+
+	// Step 4: Automatically published diagnostics clear Pod/redis while keeping Pod/web-api protected.
+	after := s.diagnostics()
+	require.Equal(t, manifestURI, after["uri"])
+	afterDiags := after["diagnostics"].([]any)
+	require.Len(t, afterDiags, 1, "only Pod/web-api should still fail C-0017 after excluding Pod/redis")
+	assert.Contains(t, afterDiags[0].(map[string]any)["message"], "(Pod/web-api)")
+}
+
+func TestEndToEnd_NamespacelessExceptionDoesNotCoverNamespacedPod(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	exceptionsPath := filepath.Join(dir, "exceptions.json")
+	manifestPath := filepath.Join(dir, "pods.yaml")
+
+	podNoNS := "apiVersion: v1\nkind: Pod\nmetadata:\n  name: redis\nspec:\n  containers:\n  - name: c\n    image: nginx\n"
+	podProd := "apiVersion: v1\nkind: Pod\nmetadata:\n  name: redis\n  namespace: prod\nspec:\n  containers:\n  - name: c\n    image: nginx\n"
+	require.NoError(t, os.WriteFile(manifestPath, []byte(podNoNS+"---\n"+podProd), 0o600))
+
+	// Exclude the namespaceless Pod/redis; namespace must be pinned to "^$".
+	updated, added, err := appendExceptionEntry([]byte("[]\n"), fileFinding{
+		ControlID:         "C-0017",
+		ResourceKind:      "Pod",
+		ResourceName:      "redis",
+		ResourceNamespace: "",
+	})
+	require.NoError(t, err)
+	require.True(t, added)
+	require.NoError(t, os.WriteFile(exceptionsPath, []byte(updated), 0o600))
+
+	abs := func(parts ...string) string {
+		p, absErr := filepath.Abs(filepath.Join(parts...))
+		require.NoError(t, absErr)
+		return p
+	}
+	info := &cautils.ScanInfo{
+		UseFrom:         []string{abs("..", "..", "cautils", "getter", "testdata", "NSA.json")},
+		UseExceptions:   exceptionsPath,
+		ControlsInputs:  abs("..", "..", "cautils", "getter", "testdata", "controls-inputs.json"),
+		Local:           true,
+		NoClusterAccess: true,
+	}
+	info.SetScanType(cautils.ScanTypeControl)
+	realScn, err := (&core.Kubescape{Ctx: context.Background()}).NewLocalScanner(info, cautils.BuildPolicyIdentifiers([]string{"C-0017"}, apisv1.KindControl))
+	require.NoError(t, err)
+
+	out, err := scanWith(realScn)(context.Background(), []string{dir})
+	require.NoError(t, err)
+	require.True(t, out.complete)
+	findings := out.findings[manifestPath]
+	require.Len(t, findings, 1, "excluding namespaceless Pod/redis must NOT suppress Pod/redis in namespace prod")
+	assert.Equal(t, "prod", findings[0].ResourceNamespace)
+}
+
+func applyTestEdits(orig string, rawEdits []any) string {
+	lines := splitLinesWithOffsets(orig)
+	out := orig
+	// Apply edits in reverse order (LSP convention).
+	for i := len(rawEdits) - 1; i >= 0; i-- {
+		e := rawEdits[i].(map[string]any)
+		r := e["range"].(map[string]any)
+		start := r["start"].(map[string]any)
+		end := r["end"].(map[string]any)
+		startOff := offsetForPos(lines, int(start["line"].(float64)), int(start["character"].(float64)))
+		endOff := offsetForPos(lines, int(end["line"].(float64)), int(end["character"].(float64)))
+		out = out[:startOff] + e["newText"].(string) + out[endOff:]
+		lines = splitLinesWithOffsets(out)
+	}
+	return out
+}
+
+func offsetForPos(lines []lineSpan, line, char int) int {
+	off := 0
+	for i := 0; i < line && i < len(lines); i++ {
+		off += len(lines[i].raw)
+	}
+	if line < len(lines) {
+		if char > len(lines[line].content) {
+			char = len(lines[line].content)
+		}
+		off += char
+	}
+	return off
+}

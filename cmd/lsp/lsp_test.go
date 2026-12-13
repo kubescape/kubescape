@@ -1,8 +1,10 @@
 package lsp
 
 import (
+	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -183,4 +185,109 @@ func TestGetLSPCmd_FlagsAndPolicySelection(t *testing.T) {
 		require.ErrorContains(t, err, "invalid --debounce")
 		assert.False(t, factory.called)
 	})
+
+	t.Run("wires --exceptions as absolute path into ScanInfo.UseExceptions", func(t *testing.T) {
+		wantErr := errors.New("stop after init")
+		factory := &stubScannerFactory{err: wantErr}
+
+		relPath := filepath.Join("testdata", "exceptions.json")
+		wantAbs, err := filepath.Abs(relPath)
+		require.NoError(t, err)
+
+		cmd := GetLSPCmd(factory)
+		cmd.SetArgs([]string{"--exceptions", relPath})
+
+		err = cmd.Execute()
+		require.ErrorIs(t, err, wantErr)
+		require.True(t, factory.called)
+		assert.Equal(t, wantAbs, factory.scanInfo.UseExceptions)
+	})
+
+	t.Run("rejects empty or whitespace --exceptions", func(t *testing.T) {
+		factory := &stubScannerFactory{}
+		cmd := GetLSPCmd(factory)
+		cmd.SetArgs([]string{"--exceptions", "   "})
+
+		err := cmd.Execute()
+		require.ErrorContains(t, err, "--exceptions needs a file path")
+		assert.False(t, factory.called)
+	})
+
+	t.Run("rejects directory path for --exceptions", func(t *testing.T) {
+		factory := &stubScannerFactory{}
+		dir := t.TempDir()
+		cmd := GetLSPCmd(factory)
+		cmd.SetArgs([]string{"--exceptions", dir})
+
+		err := cmd.Execute()
+		require.ErrorContains(t, err, "must be a file, not a directory")
+		assert.False(t, factory.called)
+	})
+}
+
+type recordingScanner struct {
+	calls int
+}
+
+func (r *recordingScanner) Scan(context.Context, core.LocalInput) (*core.ScanResult, error) {
+	r.calls++
+	return &core.ScanResult{}, nil
+}
+
+func TestExceptionsFallbackScanner(t *testing.T) {
+	dir := t.TempDir()
+	exceptionsPath := filepath.Join(dir, "exceptions.json")
+
+	primary := &recordingScanner{}
+	absTestdata := func(parts ...string) string {
+		p, err := filepath.Abs(filepath.Join(parts...))
+		require.NoError(t, err)
+		return p
+	}
+	baseInfo := &cautils.ScanInfo{
+		UseFrom:         []string{absTestdata("..", "..", "core", "cautils", "getter", "testdata", "NSA.json")},
+		ControlsInputs:  absTestdata("..", "..", "core", "cautils", "getter", "testdata", "controls-inputs.json"),
+		UseExceptions:   exceptionsPath,
+		Local:           true,
+		NoClusterAccess: true,
+	}
+	baseInfo.SetScanType(cautils.ScanTypeControl)
+	ids := cautils.BuildPolicyIdentifiers([]string{"C-0017"}, v1.KindControl)
+
+	ks := &core.Kubescape{Ctx: context.Background()}
+	fb := newExceptionsFallbackScanner(exceptionsPath, primary, ks, baseInfo, ids)
+	t.Cleanup(fb.close)
+
+	podPath := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(podPath, []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: app\n  namespace: default\nspec:\n  containers:\n  - name: c\n    image: nginx\n"), 0o600))
+
+	// Before exceptions.json exists, fallback uses an empty local exceptions file
+	// so scans succeed without degradation and primary is not called.
+	res, err := fb.Scan(context.Background(), core.LocalInput{Paths: []string{dir}})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	assert.False(t, res.Degraded, "missing exceptions file should fall back to empty local exceptions cleanly")
+	assert.Equal(t, 0, primary.calls)
+	require.NotEmpty(t, fb.emptyFilePath)
+	_, statErr := os.Stat(fb.emptyFilePath)
+	require.NoError(t, statErr)
+
+	// Once exceptions.json is created on disk, Scan immediately switches to primary.
+	require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+	_, err = fb.Scan(context.Background(), core.LocalInput{Paths: []string{dir}})
+	require.NoError(t, err)
+	assert.Equal(t, 1, primary.calls)
+
+	// Broken symlink is NOT treated as missing — it delegates to primary so the
+	// broken link error surfaces instead of being silently masked.
+	require.NoError(t, os.Remove(exceptionsPath))
+	require.NoError(t, os.Symlink(filepath.Join(dir, "does-not-exist.json"), exceptionsPath))
+	_, err = fb.Scan(context.Background(), core.LocalInput{Paths: []string{dir}})
+	require.NoError(t, err)
+	assert.Equal(t, 2, primary.calls)
+
+	tmpPath := fb.emptyFilePath
+	fb.close()
+	_, statErr = os.Stat(tmpPath)
+	assert.True(t, os.IsNotExist(statErr), "close must remove temporary empty exceptions file")
 }

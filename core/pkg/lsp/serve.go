@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +31,10 @@ type Options struct {
 	// ScanOnChange triggers debounced scans on unsaved buffer edits as well as
 	// saves.
 	ScanOnChange bool
+	// ExceptionsPath is the path to a Kubescape PostureExceptionPolicy JSON file.
+	// When set, changes to this file trigger workspace rescans and code actions
+	// offer per-workload exclude quick fixes targeting it.
+	ExceptionsPath string
 }
 
 // Serve speaks LSP over in and out until the client exits, in closes or ctx
@@ -53,6 +58,7 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, scan func(context.C
 func serveWithOptions(ctx context.Context, in io.Reader, out io.Writer, scan func(context.Context, []string) (scanFindings, error), opts Options) (int, error) {
 	srv := newServer(scan, opts.Debounce)
 	srv.scanOnChange = opts.ScanOnChange
+	srv.exceptionsPath = strings.TrimSpace(opts.ExceptionsPath)
 	return serveWithServer(ctx, in, out, srv)
 }
 
