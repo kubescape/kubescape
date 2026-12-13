@@ -57,7 +57,7 @@ func callFindWorkloadsRaw(t *testing.T, reports []*storagev1.VulnerabilityManife
 // makes listing them fail.
 func callFindWorkloadsWithSummaries(t *testing.T, reports []*storagev1.VulnerabilityManifest, summaries *storagev1.VulnerabilityManifestSummaryList, args map[string]any) *mcp.CallToolResult {
 	t.Helper()
-	ksServer := newHTTPVulnerabilityExposureServer(t, func(w http.ResponseWriter, r *http.Request) {
+	ksServer := newHTTPStorageServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/vulnerabilitymanifests":
 			page := &storagev1.VulnerabilityManifestList{}
