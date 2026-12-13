@@ -1,0 +1,15 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: webhook-mutation-to-multinode-impact
+spec:
+  description: A configured workload-targeting webhook is visible statically, but its placement behavior and resulting multinode impact are external; without independent runtime evidence this scenario remains UNKNOWN.
+  impact: node-control
+  steps:
+    - id: webhook-targets-workloads
+      require:
+        fact: admission.mutationConfigured
+        mechanism: webhook
+    - id: webhook-influences-multinode-placement
+      require:
+        fact: external.webhookMultinodePlacement

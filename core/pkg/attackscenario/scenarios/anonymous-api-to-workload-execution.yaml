@@ -1,0 +1,24 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: anonymous-api-to-workload-execution
+spec:
+  description: The anonymous API identity can create Pods, while whether anonymous authentication is enabled requires control-plane evidence.
+  impact: code-execution
+  bind:
+    actor:
+      values:
+        - subject:
+            kind: User
+            namespace: ""
+            name: system:anonymous
+  steps:
+    - id: anonymous-creates-pods
+      require:
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
+        verb: create
+        resource: pods
+    - id: anonymous-auth-enabled
+      require:
+        fact: external.anonymousAuthenticationConfiguration

@@ -85,8 +85,11 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
+		"anonymous-api-to-workload-execution",
 		"cluster-role-escalation-and-binding",
 		"constrained-impersonation-to-workload-execution",
+		"controller-recreation-to-credential-access",
+		"csr-approval-to-workload-execution",
 		"existing-webhook-control-to-workload-mutation",
 		"failed-control-on-exposed-service",
 		"high-privilege-binding-to-secret-read",
@@ -98,6 +101,9 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 		"secret-read-via-operator",
 		"service-account-token-mint-to-secret-read",
 		"service-account-token-pivot",
+		"webhook-mutation-to-multinode-impact",
+		"webhook-mutation-to-scheduled-execution",
+		"webhook-mutation-to-secret-reader",
 		"workload-creation-through-secret-reader",
 	}
 	if len(defs) != len(want) {

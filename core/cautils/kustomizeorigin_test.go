@@ -168,7 +168,7 @@ func TestKustomizeWorkloadsMatchThePlainBuild(t *testing.T) {
 
 	original := originRenderer
 	t.Cleanup(func() { originRenderer = original })
-	originRenderer = func(func() *krusty.Kustomizer, string, []string) ([]byte, string, bool) { return nil, "", false }
+	originRenderer = func(func() *krusty.Kustomizer, string, []string, bool) ([]byte, string, bool) { return nil, "", false }
 	plain, origins := renderedKustomizeWorkloads(t, overlay)
 
 	assert.Empty(t, origins, "the plain build records no origin")
@@ -324,7 +324,7 @@ func TestTakeKustomizeOrigin(t *testing.T) {
 func TestRenderWithOriginsReportsFailureInsteadOfGuessing(t *testing.T) {
 	newKustomizer := func() *krusty.Kustomizer { return krusty.MakeKustomizer(krusty.MakeDefaultOptions()) }
 
-	_, _, ok := renderWithOrigins(newKustomizer, filepath.Join(t.TempDir(), "does-not-exist"), nil)
+	_, _, ok := renderWithOrigins(newKustomizer, filepath.Join(t.TempDir(), "does-not-exist"), nil, true)
 	assert.False(t, ok, "a directory that is not there cannot be rendered")
 }
 
@@ -397,7 +397,7 @@ func TestKustomizeKeepsTheManagedByLabelItAsked(t *testing.T) {
 	// Identical to what the plain build gives.
 	original := originRenderer
 	t.Cleanup(func() { originRenderer = original })
-	originRenderer = func(func() *krusty.Kustomizer, string, []string) ([]byte, string, bool) { return nil, "", false }
+	originRenderer = func(func() *krusty.Kustomizer, string, []string, bool) ([]byte, string, bool) { return nil, "", false }
 	plain, _ := renderedKustomizeWorkloads(t, dir)
 	assert.Equal(t, plain["Deployment/demo"].GetObject(), deployment.GetObject())
 }
@@ -427,7 +427,7 @@ func TestKustomizeWithTransformerAnnotationsIsRenderedAsBefore(t *testing.T) {
 	called := false
 	original := originRenderer
 	t.Cleanup(func() { originRenderer = original })
-	originRenderer = func(func() *krusty.Kustomizer, string, []string) ([]byte, string, bool) {
+	originRenderer = func(func() *krusty.Kustomizer, string, []string, bool) ([]byte, string, bool) {
 		called = true
 		return nil, "", false
 	}
@@ -461,7 +461,7 @@ patches:
 
 	// The scenario is real: the wrapper's own build skips the patch.
 	newKustomizer := func() *krusty.Kustomizer { return krusty.MakeKustomizer(krusty.MakeDefaultOptions()) }
-	rendered, _, ok := renderWithOrigins(newKustomizer, root, nil)
+	rendered, _, ok := renderWithOrigins(newKustomizer, root, nil, true)
 	require.True(t, ok)
 	wrapped, err := ReadFile(rendered, YAML_FILE_FORMAT)
 	require.NoError(t, err)
@@ -507,7 +507,7 @@ patches:
 `), 0o600))
 
 	newKustomizer := func() *krusty.Kustomizer { return krusty.MakeKustomizer(krusty.MakeDefaultOptions()) }
-	rendered, base, ok := renderWithOrigins(newKustomizer, root, nil)
+	rendered, base, ok := renderWithOrigins(newKustomizer, root, nil, true)
 	require.True(t, ok)
 	wrapped, err := ReadFile(rendered, YAML_FILE_FORMAT)
 	require.NoError(t, err)
@@ -1152,7 +1152,7 @@ patches:
 
 		// 1. Show that in the raw wrapper build, annotationSelector matches and carries swapped origins
 		newKustomizer := func() *krusty.Kustomizer { return krusty.MakeKustomizer(krusty.MakeDefaultOptions()) }
-		rawWrapperYml, _, ok := renderWithOrigins(newKustomizer, swapDir, nil)
+		rawWrapperYml, _, ok := renderWithOrigins(newKustomizer, swapDir, nil, true)
 		require.True(t, ok, "raw wrapper build can render")
 		rawWls, err := ReadFile(rawWrapperYml, YAML_FILE_FORMAT)
 		require.NoError(t, err)

@@ -41,6 +41,11 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		return nil, nil, nil, nil, fmt.Errorf("missing input")
 	}
 
+	// A scanned repository is untrusted input: by default a Kustomize build does
+	// not fetch the remote resources or Helm chart repositories it declares, and
+	// never honours a Helm configHome. The flag opts into the remote fetches only.
+	ctx = cautils.WithKustomizeRemoteResourcesAllowed(ctx, scanInfo.EnableKustomizeRemote)
+
 	logger.L().Start("Accessing local objects...")
 
 	// load resources from all input paths

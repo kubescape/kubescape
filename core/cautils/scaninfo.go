@@ -160,6 +160,7 @@ type ScanInfo struct {
 	LabelSelector             string                       // filter collected resources by Kubernetes label selector (e.g. "app=nginx,env!=dev")
 	ExcludePaths              []string                     // gitignore-style patterns excluding paths from file, directory and repository scans
 	NoIgnoreFile              bool                         // do not read the .kubescapeignore file at the scan root
+	EnableKustomizeRemote     bool                         // allow Kustomize builds during a scan to fetch remote resources, bases, components and Helm chart repositories declared by the scanned configuration. Use with caution (off by default; a Helm configHome is always rejected)
 	Namespace                 string                       // target namespace for workload scans
 	NamespaceDefaulted        bool                         // true when target namespace for workload scans was defaulted to "default"
 	WorkspaceDir              string                       // Workspace root directory for containment enforcement
