@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"sync"
@@ -288,12 +289,69 @@ type unanchoredImageExceptionPattern struct {
 }
 
 func isAnchoredRegex(pattern string) bool {
-	return strings.HasPrefix(pattern, "^") && strings.HasSuffix(pattern, "$")
+	re, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return false
+	}
+	return isAnchoredAST(re)
 }
 
-func findUnanchoredImageExceptionPatterns(policies []VulnerabilitiesIgnorePolicy) []unanchoredImageExceptionPattern {
+func isAnchoredAST(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpAlternate:
+		if len(re.Sub) == 0 {
+			return false
+		}
+		for _, sub := range re.Sub {
+			if !isAnchoredAST(sub) {
+				return false
+			}
+		}
+		return true
+	case syntax.OpCapture:
+		return len(re.Sub) == 1 && isAnchoredAST(re.Sub[0])
+	case syntax.OpConcat:
+		if len(re.Sub) < 2 {
+			return false
+		}
+		return startsWithAnchor(re.Sub[0]) && endsWithAnchor(re.Sub[len(re.Sub)-1])
+	default:
+		return false
+	}
+}
+
+func startsWithAnchor(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpBeginLine, syntax.OpBeginText:
+		return true
+	case syntax.OpCapture:
+		return len(re.Sub) == 1 && startsWithAnchor(re.Sub[0])
+	case syntax.OpConcat:
+		return len(re.Sub) > 0 && startsWithAnchor(re.Sub[0])
+	default:
+		return false
+	}
+}
+
+func endsWithAnchor(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpEndLine, syntax.OpEndText:
+		return true
+	case syntax.OpCapture:
+		return len(re.Sub) == 1 && endsWithAnchor(re.Sub[0])
+	case syntax.OpConcat:
+		return len(re.Sub) > 0 && endsWithAnchor(re.Sub[len(re.Sub)-1])
+	default:
+		return false
+	}
+}
+
+func findUnanchoredImageExceptionPatterns(policies []VulnerabilitiesIgnorePolicy, now time.Time) []unanchoredImageExceptionPattern {
 	var warnings []unanchoredImageExceptionPattern
 	for policyIndex := range policies {
+		if expiry, ok, _ := policies[policyIndex].expiresAt(); ok && !expiry.After(now) {
+			continue
+		}
 		policyName := imageExceptionPolicyName(policies, policyIndex)
 		for targetIndex := range policies[policyIndex].Targets {
 			for _, field := range imageExceptionTargetFields(policies[policyIndex].Targets[targetIndex].Attributes) {
@@ -1782,12 +1840,14 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 			logger.L().StopError(fmt.Sprintf("Failed to load exceptions from file: %s", imgScanInfo.Exceptions))
 			return false, err
 		}
+		now := time.Now()
+		unanchored := findUnanchoredImageExceptionPatterns(exceptionPolicies, now)
 		var expired []string
-		exceptionPolicies, expired = splitExpiredImageExceptions(exceptionPolicies, time.Now())
+		exceptionPolicies, expired = splitExpiredImageExceptions(exceptionPolicies, now)
 		for _, name := range expired {
 			logger.L().Warning("image exception policy has expired; its vulnerabilities are reported again", helpers.String("policy", name), helpers.String("exceptions", imgScanInfo.Exceptions))
 		}
-		for _, w := range findUnanchoredImageExceptionPatterns(exceptionPolicies) {
+		for _, w := range unanchored {
 			logger.L().Warning("image exception target pattern is unanchored and matches substrings; anchor with ^...$ for an exact match",
 				helpers.String("policy", w.policy),
 				helpers.Int("target", w.targetIndex),

@@ -1566,7 +1566,15 @@ func TestExpiredImageExceptionNoLongerWaivesVulnerability(t *testing.T) {
 }
 
 func TestFindUnanchoredImageExceptionPatterns(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	policies := []VulnerabilitiesIgnorePolicy{
+		{
+			Kind:           "VulnerabilitiesIgnorePolicy",
+			ExpirationDate: "2026-06-01",
+			Targets: []Target{
+				{DesignatorType: "Attributes", Attributes: Attributes{ImageName: "expired-ignored"}},
+			},
+		},
 		{
 			Metadata: Metadata{Name: "unanchored"},
 			Kind:     "VulnerabilitiesIgnorePolicy",
@@ -1589,9 +1597,23 @@ func TestFindUnanchoredImageExceptionPatterns(t *testing.T) {
 				{
 					DesignatorType: "Attributes",
 					Attributes: Attributes{
-						Registry:  "^docker\\.io$",
-						ImageName: "^nginx$",
-						ImageTag:  "",
+						Registry:     "^docker\\.io$",
+						Organization: "^(nginx|redis)$",
+						ImageName:    "^nginx$",
+						ImageTag:     "",
+					},
+				},
+			},
+		},
+		{
+			Metadata: Metadata{Name: "regex-tricky"},
+			Kind:     "VulnerabilitiesIgnorePolicy",
+			Targets: []Target{
+				{
+					DesignatorType: "Attributes",
+					Attributes: Attributes{
+						Registry:  "^nginx$|redis$",
+						ImageName: "^nginx\\$",
 					},
 				},
 			},
@@ -1609,11 +1631,13 @@ func TestFindUnanchoredImageExceptionPatterns(t *testing.T) {
 		},
 	}
 
-	got := findUnanchoredImageExceptionPatterns(policies)
+	got := findUnanchoredImageExceptionPatterns(policies, now)
 	assert.Equal(t, []unanchoredImageExceptionPattern{
 		{policy: "unanchored", targetIndex: 0, field: "registry", pattern: "docker.io"},
 		{policy: "unanchored", targetIndex: 0, field: "imageName", pattern: "nginx"},
 		{policy: "unanchored", targetIndex: 0, field: "imageTag", pattern: "^1.27"},
-		{policy: "#2", targetIndex: 0, field: "imageTag", pattern: "latest$"},
+		{policy: "regex-tricky", targetIndex: 0, field: "registry", pattern: "^nginx$|redis$"},
+		{policy: "regex-tricky", targetIndex: 0, field: "imageName", pattern: "^nginx\\$"},
+		{policy: "#4", targetIndex: 0, field: "imageTag", pattern: "latest$"},
 	}, got)
 }
