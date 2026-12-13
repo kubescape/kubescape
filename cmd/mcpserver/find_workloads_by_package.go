@@ -124,15 +124,30 @@ func loadedRank(l prioritize.Loaded) int {
 	return 0
 }
 
-// installedPackagesMatching returns the lowercased names of the packages that
-// the stored reports record as the queried package, either under that name
-// themselves or as a source (upstream) package. kubevuln records the source
-// package in artifact.upstreams: on Debian/Ubuntu the OpenSSL library is the
-// libssl3 package, built from the openssl source package, so "openssl" must
-// find it. Matching collects installed names from every report, so a copy of
-// the artifact that omits the upstream still matches once any report names it.
-func installedPackagesMatching(manifests []storagev1beta1.VulnerabilityManifest, packageName string) map[string]bool {
-	packages := map[string]bool{}
+// packageArtifact identifies an installed package beyond its name: the same
+// name can name different packages in different ecosystems, such as a deb and
+// an npm package both called "common", so a source package recorded for one
+// must not match the other.
+type packageArtifact struct {
+	name string
+	typ  string
+	purl string
+}
+
+func packageArtifactOf(name, typ, purl string) packageArtifact {
+	return packageArtifact{name: strings.ToLower(name), typ: typ, purl: purl}
+}
+
+// installedPackagesMatching returns the artifacts that the stored reports
+// record as the queried package, either under that name themselves or as a
+// source (upstream) package. kubevuln records the source package in
+// artifact.upstreams: on Debian/Ubuntu the OpenSSL library is the libssl3
+// package, built from the openssl source package, so "openssl" must find it.
+// Matching collects artifacts from every report, so a copy that omits the
+// upstream still matches once any report names it, while an unrelated
+// artifact that only shares the installed name does not.
+func installedPackagesMatching(manifests []storagev1beta1.VulnerabilityManifest, packageName string) map[packageArtifact]bool {
+	packages := map[packageArtifact]bool{}
 	for i := range manifests {
 		for _, match := range manifests[i].Spec.Payload.Matches {
 			artifact := match.Artifact
@@ -144,7 +159,7 @@ func installedPackagesMatching(manifests []storagev1beta1.VulnerabilityManifest,
 				}
 			}
 			if matched {
-				packages[strings.ToLower(artifact.Name)] = true
+				packages[packageArtifactOf(artifact.Name, string(artifact.Type), artifact.PURL)] = true
 			}
 		}
 	}
@@ -175,11 +190,11 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 	findingsByWorkload, manifestNotes := findingsFromManifests(manifests.Items, summaries, namespace, vulnexposure.SeverityUnknown)
 	notes = append(notes, manifestNotes...)
 
-	matchedPackages := installedPackagesMatching(manifests.Items, packageName)
+	matchedArtifacts := installedPackagesMatching(manifests.Items, packageName)
 	rows := map[packageRowKey]*packageRow{}
 	for w, findings := range findingsByWorkload {
 		for _, f := range findings {
-			if !matchedPackages[strings.ToLower(f.Package)] {
+			if !matchedArtifacts[packageArtifactOf(f.Package, f.Type, f.PURL)] {
 				continue
 			}
 			if versionPrefix != "" && !strings.HasPrefix(f.Version, versionPrefix) {

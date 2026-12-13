@@ -392,3 +392,42 @@ func TestFindWorkloadsByPackageMatchesSourcePackage(t *testing.T) {
 	require.Equal(t, 1, callFindWorkloads(t, reports, map[string]any{"package": "libssl3"}).Total)
 	require.Equal(t, 0, callFindWorkloads(t, reports, map[string]any{"package": "zlib"}).Total)
 }
+
+// The same installed name can name different packages in different
+// ecosystems. A source package recorded for the deb "common" must not match
+// an npm package that happens to share the name, while a copy of the deb
+// package that omits its upstream metadata still matches.
+func TestFindWorkloadsByPackageSourceMatchKeepsArtifactIdentity(t *testing.T) {
+	deb := wtffMatch("CVE-deb", "Critical", "common", "")
+	deb.Artifact.Version = "1"
+	deb.Artifact.Type = "deb"
+	deb.Artifact.PURL = "pkg:deb/debian/common@1"
+	deb.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-a"}}
+
+	debCopy := wtffMatch("CVE-deb", "Critical", "common", "")
+	debCopy.Artifact.Version = "1"
+	debCopy.Artifact.Type = "deb"
+	debCopy.Artifact.PURL = "pkg:deb/debian/common@1"
+
+	npm := wtffMatch("CVE-npm", "High", "common", "")
+	npm.Artifact.Version = "2"
+	npm.Artifact.Type = "npm"
+	npm.Artifact.PURL = "pkg:npm/common@2"
+	npm.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-b"}}
+
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "with-upstream", "sha-a", false, "", deb),
+		workloadReport("prod", "no-upstream", "sha-b", false, "", debCopy),
+		workloadReport("dev", "npm", "sha-c", false, "", npm),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "source-a"})
+	require.Equal(t, 2, out.Total)
+	require.Equal(t, "no-upstream", out.Items[0].Name)
+	require.Equal(t, "with-upstream", out.Items[1].Name)
+
+	out = callFindWorkloads(t, reports, map[string]any{"package": "source-b"})
+	require.Equal(t, 1, out.Total)
+	require.Equal(t, "npm", out.Items[0].Name)
+	require.Equal(t, "dev", out.Items[0].Namespace)
+}
