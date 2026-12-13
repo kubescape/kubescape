@@ -38,7 +38,7 @@ func createFindWorkloadsByPackageTool(ksServer *KubescapeMcpserver) {
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("package", mcp.Required(), mcp.Description("Package name to look for (case-insensitive): the installed package name or a source (upstream) package name, e.g. openssl also matches libssl3 on Debian/Ubuntu")),
-		mcp.WithString("version", mcp.Description("Only match this version or versions in the same release line, e.g. 3.0 matches 3.0.7 but 3.1 does not match 3.10.2 (optional)")),
+		mcp.WithString("version", mcp.Description("Only match this version or versions in the same release line, e.g. 3.0 matches 3.0.7 but 3.1 does not match 3.10.2; a prefix that ends at a separator, like 3.0., also matches, and a Debian epoch (1:) or a leading v or go is ignored, so 3.0 matches 1:3.0.11 and 0.17 matches v0.17.0 (optional)")),
 		mcp.WithString("namespace", mcp.Description("Only search workloads in this namespace (optional; omit for the whole cluster)")),
 		mcp.WithNumber("limit", mcp.Description(fmt.Sprintf("How many workload rows to return, 1 to %d (default %d)", findWorkloadsMaxLimit, findWorkloadsDefaultLimit))),
 	)
@@ -171,16 +171,50 @@ func installedPackagesMatching(manifests []storagev1beta1.VulnerabilityManifest,
 
 // versionMatchesPrefix reports whether version is the prefix itself or
 // extends it at a version boundary, so 3.0 matches 3.0.7 but 3.1 does not
-// match 3.10.2, which is a different release line.
+// match 3.10.2, which is a different release line. A prefix that already ends
+// at a separator names the next component, so 3.0. also matches 3.0.7.
 func versionMatchesPrefix(version, prefix string) bool {
+	version, prefix = versionReleaseLine(version), versionReleaseLine(prefix)
+	if prefix == "" {
+		return false
+	}
 	if !strings.HasPrefix(version, prefix) {
 		return false
 	}
 	if len(version) == len(prefix) {
 		return true
 	}
+	if last := prefix[len(prefix)-1]; last < '0' || last > '9' {
+		return true
+	}
 	next := version[len(prefix)]
 	return next < '0' || next > '9'
+}
+
+// versionReleaseLine drops what is not part of the release line a caller
+// names: a Debian epoch (1:3.0.11 is release 3.0.11) and a leading v or go on
+// ecosystem versions (v0.17.0, go1.20.4).
+func versionReleaseLine(version string) string {
+	if colon := strings.IndexByte(version, ':'); colon > 0 && allDigits(version[:colon]) {
+		version = version[colon+1:]
+	}
+	for _, prefix := range []string{"go", "v"} {
+		if strings.HasPrefix(version, prefix) && len(version) > len(prefix) && isDigit(version[len(prefix)]) {
+			return version[len(prefix):]
+		}
+	}
+	return version
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isDigit(s[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, packageName, versionPrefix, namespace string, limit int) *mcp.CallToolResult {

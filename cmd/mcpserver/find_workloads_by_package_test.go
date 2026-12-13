@@ -213,9 +213,13 @@ func TestFindWorkloadsByPackageVersionBoundary(t *testing.T) {
 	report := workloadReport("prod", "web", "sha-web", false, "",
 		match("CVE-030", "0.30.0"),
 		match("CVE-03", "0.3.0"),
+		match("CVE-307", "3.0.7"),
 		match("CVE-3110", "3.10.2"),
 		match("CVE-31", "3.1"),
 		match("CVE-310", "3.1.0"),
+		match("CVE-epoch", "1:3.0.11-1~deb12u2"),
+		match("CVE-v", "v0.17.0"),
+		match("CVE-go", "go1.20.4"),
 	)
 	reports := []*storagev1.VulnerabilityManifest{report}
 
@@ -228,9 +232,29 @@ func TestFindWorkloadsByPackageVersionBoundary(t *testing.T) {
 		return got
 	}
 
-	require.Equal(t, []string{"0.3.0"}, versions("0.3"))
-	require.Equal(t, []string{"3.1", "3.1.0"}, versions("3.1"))
-	require.Equal(t, []string{"3.10.2"}, versions("3.10"))
+	for _, tc := range []struct {
+		prefix string
+		want   []string
+	}{
+		{"0.3", []string{"0.3.0"}},
+		{"3.1", []string{"3.1", "3.1.0"}},
+		{"3.10", []string{"3.10.2"}},
+		// A prefix that already ends at a separator names the next component.
+		{"3.0.", []string{"1:3.0.11-1~deb12u2", "3.0.7"}},
+		// A Debian epoch and a leading v or go are dropped on both sides before
+		// comparing, so they are not part of the release line.
+		{"3.0", []string{"1:3.0.11-1~deb12u2", "3.0.7"}},
+		{"3.0.11", []string{"1:3.0.11-1~deb12u2"}},
+		{"1:3.0", []string{"1:3.0.11-1~deb12u2", "3.0.7"}},
+		{"0.17", []string{"v0.17.0"}},
+		{"v0.17", []string{"v0.17.0"}},
+		{"1.20", []string{"go1.20.4"}},
+		{"go1.20", []string{"go1.20.4"}},
+	} {
+		t.Run(tc.prefix, func(t *testing.T) {
+			require.Equal(t, tc.want, versions(tc.prefix))
+		})
+	}
 }
 
 // namespace narrows the answer to one namespace; workloads elsewhere are not

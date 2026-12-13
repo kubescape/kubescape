@@ -506,7 +506,7 @@ The tool reads vulnerability reports, which list packages with a recorded vulner
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `package` | string | Yes | Package name to look for, case-insensitive: the installed name or a source (upstream) package name, e.g. `openssl` also matches `libssl3` on Debian/Ubuntu |
-| `version` | string | No | Only this version or versions in the same release line, e.g. `3.0` matches `3.0.7` but `3.1` does not match `3.10.2` |
+| `version` | string | No | Only this version or versions in the same release line, e.g. `3.0` matches `3.0.7` but `3.1` does not match `3.10.2`. A prefix that ends at a separator, like `3.0.`, also matches; a Debian epoch (`1:`) and a leading `v` or `go` are ignored, so `3.0` matches `1:3.0.11` and `0.17` matches `v0.17.0` |
 | `namespace` | string | No | Only search workloads in this namespace (default: cluster-wide) |
 | `limit` | number | No | Workload rows to return, 1 to 100 (default 20) |
 
