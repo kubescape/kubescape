@@ -53,6 +53,10 @@ type Predicate struct {
 	PolicyVersion string  `json:"policy_version,omitempty"`
 	Cluster       string  `json:"cluster,omitempty"`
 	AttestedAt    string  `json:"attested_at"`
+	// ScanCoverage is the report's own scanCoverage block, recorded verbatim so
+	// the statement states what the scan covered, and null when the report has
+	// none. The report digest still covers the original bytes.
+	ScanCoverage json.RawMessage `json:"scan_coverage"`
 }
 
 // Statement is an in-toto statement carrying a Kubescape posture predicate.
@@ -139,7 +143,7 @@ func reportKindOfDocument(report []byte) string {
 	if err := json.Unmarshal(report, &probe); err != nil {
 		return "unknown"
 	}
-	if probe.Format == attackScenarioReportFormat {
+	if probe.Format == attackScenarioReportFormat || strings.HasPrefix(probe.Format, "kubescape.attackscenario-report.") || strings.HasPrefix(probe.Format, "attack-scenario") {
 		return "unknown"
 	}
 	switch {
@@ -257,8 +261,25 @@ func NewStatement(reportName string, report []byte, opts StatementOptions) (*Sta
 			PolicyVersion: opts.PolicyVersion,
 			Cluster:       opts.Cluster,
 			AttestedAt:    now().UTC().Format(time.RFC3339),
+			ScanCoverage:  scanCoverageOf(report),
 		},
 	}, nil
+}
+
+// scanCoverageOf returns the report's scanCoverage block, or nil when the
+// report carries none. A report without coverage is still attestable; the
+// predicate then simply has no coverage to state.
+func scanCoverageOf(report []byte) json.RawMessage {
+	var probe struct {
+		ScanCoverage json.RawMessage `json:"scanCoverage"`
+	}
+	if err := json.Unmarshal(report, &probe); err != nil {
+		return nil
+	}
+	if len(probe.ScanCoverage) == 0 || string(probe.ScanCoverage) == "null" {
+		return nil
+	}
+	return probe.ScanCoverage
 }
 
 // Marshal encodes the statement as the JSON a DSSE payload carries.
@@ -292,7 +313,48 @@ func ParseStatement(payload []byte) (*Statement, error) {
 	if len(st.Subject) == 0 {
 		return nil, errors.New("attestation statement has no subject")
 	}
+	// The predicate must state what the scan covered, even when it has no
+	// coverage to report: an absent field would let a statement say nothing
+	// about coverage while looking complete. Check the decoded predicate, so a
+	// field name that only appears elsewhere, or an escaped spelling of it that
+	// a text search misses, is judged by what the document actually says.
+	var probe struct {
+		Predicate map[string]json.RawMessage `json:"predicate"`
+	}
+	if err := json.Unmarshal(payload, &probe); err != nil {
+		return nil, fmt.Errorf("decode attestation statement: %w", err)
+	}
+	if _, ok := probe.Predicate["scan_coverage"]; !ok {
+		return nil, errors.New("attestation statement has no scan_coverage field")
+	}
 	return &st, nil
+}
+
+// SignReport signs report and returns the DSSE envelope bytes, so a caller
+// that just wrote the report (a scan) can attest it without re-reading the
+// file it wrote. The envelope is indented JSON with a trailing newline, the
+// same form the attest command writes.
+func SignReport(reportName string, report []byte, signer *Signer, opts StatementOptions) ([]byte, error) {
+	if signer == nil {
+		return nil, errors.New("signer is nil")
+	}
+	statement, err := NewStatement(reportName, report, opts)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := statement.Marshal()
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode attestation statement: %w", err)
+	}
+	envelope, err := signer.Sign(payload)
+	if err != nil {
+		return nil, fmt.Errorf("failed to sign attestation: %w", err)
+	}
+	encoded, err := json.MarshalIndent(envelope, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode attestation envelope: %w", err)
+	}
+	return append(encoded, '\n'), nil
 }
 
 // VerifyReport checks that report is the file this statement was made for. A
