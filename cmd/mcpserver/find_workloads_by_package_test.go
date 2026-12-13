@@ -512,3 +512,38 @@ func TestFindWorkloadsByPackageSourceMatchKeepsArtifactIdentity(t *testing.T) {
 	require.Equal(t, "npm", out.Items[0].Name)
 	require.Equal(t, "dev", out.Items[0].Namespace)
 }
+
+// The image's full report and the workload's filtered report can record the
+// same installed package under different PURLs, with the upstream only on one
+// copy. A source-name query must still see the filtered copy's loaded state
+// instead of reporting "unknown" from the image copy alone.
+func TestFindWorkloadsByPackageSourceMatchKeepsLoadedState(t *testing.T) {
+	imageCopy := wtffMatch("CVE-2026-2000", "Critical", "libssl3", "")
+	imageCopy.Artifact.Version = "3.0.11-1~deb12u2"
+	imageCopy.Artifact.Type = "deb"
+	imageCopy.Artifact.PURL = "pkg:deb/debian/libssl3@3.0.11-1~deb12u2?arch=amd64"
+	imageCopy.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "openssl", Version: "3.0.11-1~deb12u2"}}
+
+	filteredCopy := wtffMatch("CVE-2026-2000", "Critical", "libssl3", "")
+	filteredCopy.Artifact.Version = "3.0.11-1~deb12u2"
+	filteredCopy.Artifact.Type = "deb"
+	filteredCopy.Artifact.PURL = "pkg:deb/debian/libssl3@3.0.11-1~deb12u2"
+
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", filteredCopy),
+		imageReport("sha-web", imageCopy),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "openssl"})
+	require.Equal(t, 1, out.Total)
+	item := findWorkloadByName(t, out, "web")
+	require.Equal(t, "yes", item.Loaded)
+	require.Equal(t, 1, item.Vulnerabilities)
+
+	// the installed name reports the same package the same way.
+	out = callFindWorkloads(t, reports, map[string]any{"package": "libssl3"})
+	require.Equal(t, 1, out.Total)
+	item = findWorkloadByName(t, out, "web")
+	require.Equal(t, "yes", item.Loaded)
+	require.Equal(t, 1, item.Vulnerabilities)
+}

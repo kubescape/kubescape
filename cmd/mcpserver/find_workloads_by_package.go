@@ -141,6 +141,12 @@ func packageArtifactOf(name, typ, purl string) packageArtifact {
 	return packageArtifact{name: strings.ToLower(name), typ: typ, purl: purl}
 }
 
+// artifactIdentity is a packageArtifact without the PURL: the package's name
+// and ecosystem.
+func artifactIdentity(a packageArtifact) packageArtifact {
+	return packageArtifact{name: a.name, typ: a.typ}
+}
+
 // installedPackagesMatching returns the artifacts that the stored reports
 // record as the queried package, either under that name themselves or as a
 // source (upstream) package. kubevuln records the source package in
@@ -242,10 +248,20 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 	notes = append(notes, manifestNotes...)
 
 	matchedArtifacts := installedPackagesMatching(manifests.Items, packageName)
+	matchedIdentities := map[packageArtifact]bool{}
+	for artifact := range matchedArtifacts {
+		matchedIdentities[artifactIdentity(artifact)] = true
+	}
 	rows := map[packageRowKey]*packageRow{}
 	for w, findings := range findingsByWorkload {
 		for _, f := range findings {
-			if !matchedArtifacts[packageArtifactOf(f.Package, f.Type, f.PURL)] {
+			// The image's report and the workload's filtered report can record
+			// the same installed package under different PURLs, one with the
+			// upstream and one without, so an exact match alone would drop the
+			// copy that carries the loaded state. The ecosystem keeps a deb and
+			// an npm package that share a name apart.
+			artifact := packageArtifactOf(f.Package, f.Type, f.PURL)
+			if !matchedArtifacts[artifact] && !matchedIdentities[artifactIdentity(artifact)] {
 				continue
 			}
 			if versionPrefix != "" && !versionMatchesPrefix(f.Version, versionPrefix) {
