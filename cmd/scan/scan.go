@@ -96,6 +96,7 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 	var fleetConfigPath string
 	var watchMode bool
 	var selectedContract *contractv1alpha1.SelectedContract
+	var scanAttest scanAttestOptions
 	var gitCloneDepth = cautils.DefaultGitCloneDepth
 	scanInfo.GitCloneDepth = &gitCloneDepth
 
@@ -109,6 +110,13 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.Name() == "validate-contract" {
 				return nil
+			}
+			// --attest/--attest-key are persistent flags, so every subcommand
+			// inherits them, but only `scan` itself signs the report it writes.
+			// Refuse them here, before the subcommand scans anything, rather
+			// than scan successfully and leave no sidecar.
+			if cmd.Name() != "scan" && (scanAttest.enabled || strings.TrimSpace(scanAttest.keyPath) != "") {
+				return fmt.Errorf("--attest and --attest-key are supported on '%[1]s scan' only, not on '%[1]s scan %[2]s': drop the attestation flags, or run '%[1]s scan %[2]s' and then '%[1]s attest <report> --key <key>'", cautils.ExecName(), cmd.Name())
 			}
 			if cmd.Name() == "image" {
 				if scanContractPath != "" || commandFlagChanged(cmd, "scan-contract") {
@@ -144,6 +152,14 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 			fleetInvocation = fleetCommandLine{cmd: cmd, args: args}
 			if err := applyFleetConfig(cmd, &scanInfo, fleetConfigPath); err != nil {
 				return err
+			}
+			// Validate attestation against the settings that will be used: a
+			// scan contract can select the JSON format and the output path, so
+			// checking before it is applied would reject a valid scan.
+			if cmd.Name() == "scan" && (scanAttest.enabled || strings.TrimSpace(scanAttest.keyPath) != "") {
+				if err := validateScanAttest(cmd, scanAttest, &scanInfo); err != nil {
+					return err
+				}
 			}
 			// runs for the bare scan command and all subcommands (framework, control, workload, image)
 			if scanInfo.FormatVersion != "v1" && scanInfo.FormatVersion != "v2" {
@@ -221,6 +237,9 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 					return err
 				}
 			}
+			if err := validateScanAttest(cmd, scanAttest, &scanInfo); err != nil {
+				return err
+			}
 			if err := shared.ValidateCommonScanFlags(cmd, &scanInfo, shared.ScanFormats); err != nil {
 				return err
 			}
@@ -273,7 +292,10 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 						warnIgnoredComplianceThreshold()
 					}
 				}
-				return securityScanWith(scanInfo, ks, policyIdentifiers, run)
+				if err := securityScanWith(scanInfo, ks, policyIdentifiers, run); err != nil {
+					return err
+				}
+				return attestScanReport(scanAttest, &scanInfo)
 			}
 
 			if scanInfo.View == string(cautils.SecurityViewType) {
@@ -306,6 +328,9 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 				if err := securityScan(scanInfo, ks, policyIdentifiers); err != nil {
 					return err
 				}
+				if err := attestScanReport(scanAttest, &scanInfo); err != nil {
+					return err
+				}
 			} else {
 				filePath := scanInfo.FilePath
 				frameworkCmd := getFrameworkCmd(
@@ -325,6 +350,9 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 						args...,
 					),
 				); err != nil {
+					return err
+				}
+				if err := attestScanReport(scanAttest, &scanInfo); err != nil {
 					return err
 				}
 			}
@@ -391,6 +419,8 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 	scanCmd.PersistentFlags().StringVar(&scanInfo.LabelSelector, "label-selector", "", "Filter collected Kubernetes resources by label selector. Accepts any selector that kubectl -l supports, e.g: --label-selector app=nginx,env!=dev")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.Local, "keep-local", "", false, "If you do not want your Kubescape results reported to configured backend.")
 	scanCmd.PersistentFlags().StringVarP(&scanInfo.Output, "output", "o", "", "Output file. Print output to file and not stdout")
+	scanCmd.PersistentFlags().BoolVar(&scanAttest.enabled, "attest", false, "Sign the JSON report written to --output with an in-toto DSSE attestation at <output>.att.json. Requires --output, --format json and --attest-key")
+	scanCmd.PersistentFlags().StringVar(&scanAttest.keyPath, "attest-key", "", "Path to a PEM private key (Ed25519, ECDSA or RSA) used with --attest")
 	scanCmd.PersistentFlags().StringArrayVar(&scanInfo.NotifyURLs, "notify", nil, "POST the scan summary to this webhook URL; Slack incoming webhooks use Block Kit and Microsoft Teams webhooks an Adaptive Card; repeat for multiple destinations")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.VerboseMode, "verbose", "v", false, "Display detailed results (all input resources in posture views; scenario bindings and steps in attack-scenario view)")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.ShowEvidence, "show-evidence", "E", false, "Show evidence paths with current field values for each failed control (pretty-printer only)")

@@ -89,27 +89,14 @@ Use "kubescape verify" to check an attestation against the public key.`,
 				return fmt.Errorf("failed to load private key %q: %w", keyPath, err)
 			}
 
-			statement, err := attestation.NewStatement(filepath.Base(reportPath), report, attestation.StatementOptions{
-				ScannerVersion: scannerVersion(ksVersion),
+			encoded, err := attestation.SignReport(filepath.Base(reportPath), report, signer, attestation.StatementOptions{
+				ScannerVersion: ScannerVersion(ksVersion),
 				PolicyVersion:  policyVersion,
 				Cluster:        cluster,
 			})
 			if err != nil {
 				return err
 			}
-			payload, err := statement.Marshal()
-			if err != nil {
-				return fmt.Errorf("failed to encode attestation statement: %w", err)
-			}
-			envelope, err := signer.Sign(payload)
-			if err != nil {
-				return fmt.Errorf("failed to sign attestation: %w", err)
-			}
-			encoded, err := json.MarshalIndent(envelope, "", "  ")
-			if err != nil {
-				return fmt.Errorf("failed to encode attestation envelope: %w", err)
-			}
-			encoded = append(encoded, '\n')
 
 			target := outPath
 			if strings.TrimSpace(target) == "" {
@@ -118,7 +105,7 @@ Use "kubescape verify" to check an attestation against the public key.`,
 			if err := ensureDistinctTargets(reportPath, keyPath, target); err != nil {
 				return err
 			}
-			if err := writeAttestation(target, encoded); err != nil {
+			if err := WriteAttestation(target, encoded); err != nil {
 				return fmt.Errorf("failed to write attestation %q: %w", target, err)
 			}
 
@@ -296,9 +283,11 @@ func sameFile(a, b string) bool {
 	return os.SameFile(infoA, infoB)
 }
 
-// writeAttestation writes the envelope beside its destination and renames it
-// into place, so a link at the destination is replaced instead of followed.
-func writeAttestation(target string, data []byte) error {
+// WriteAttestation writes the envelope beside its destination and renames it
+// into place, so a link at the destination is replaced instead of followed:
+// os.WriteFile would write through a symbolic link and overwrite whatever it
+// names.
+func WriteAttestation(target string, data []byte) error {
 	dir := filepath.Dir(target)
 	temp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".tmp-*")
 	if err != nil {
@@ -320,9 +309,10 @@ func writeAttestation(target string, data []byte) error {
 	return os.Rename(tempName, target)
 }
 
-// scannerVersion prefers the version the release build injects through linker
-// flags; debug.ReadBuildInfo keeps "(devel)" for such builds.
-func scannerVersion(injected string) string {
+// ScannerVersion returns the version a statement records: the release version
+// the build injected through linker flags when there is one, because
+// debug.ReadBuildInfo keeps "(devel)" for such builds.
+func ScannerVersion(injected string) string {
 	if version := strings.TrimSpace(injected); version != "" {
 		return version
 	}
