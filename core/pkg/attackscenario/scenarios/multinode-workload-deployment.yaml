@@ -1,0 +1,20 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: multinode-workload-deployment
+spec:
+  description: A collected subject can create DaemonSets and therefore request workload placement across eligible nodes.
+  impact: code-execution
+  maxBindings: 512
+  bind:
+    actor:
+      from: rbac.subjects
+  steps:
+    - id: subject-creates-daemonsets
+      require:
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
+        verb: create
+        resource:
+          group: apps
+          resource: daemonsets

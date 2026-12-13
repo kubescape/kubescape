@@ -10,8 +10,8 @@ func TestBuiltinCatalogFactsAndBindingsAreWiredToRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(definitions) != 20 {
-		t.Fatalf("built-in definitions = %d, want 20", len(definitions))
+	if len(definitions) != 23 {
+		t.Fatalf("built-in definitions = %d, want 23", len(definitions))
 	}
 	runtime := newFullRuntime(testSession())
 	for _, definition := range definitions {

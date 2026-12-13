@@ -141,3 +141,12 @@ func TestCatalogIdentityAndControllerTransitionScenarios(t *testing.T) {
 		"scheduled-workload-to-secret-read":          false,
 	})
 }
+
+func TestCatalogWorkloadAndNodeScenarios(t *testing.T) {
+	assertCatalogScenarioVerdicts(t, map[string]bool{
+		"multinode-workload-deployment":            false,
+		"multinode-workload-to-secret-read":        false,
+		"static-pod-manifest-write-potential":      true,
+		"workload-host-capability-to-node-control": true,
+	})
+}

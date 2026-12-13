@@ -93,6 +93,7 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 		"existing-webhook-control-to-workload-mutation",
 		"failed-control-on-exposed-service",
 		"high-privilege-binding-to-secret-read",
+		"multinode-workload-deployment",
 		"multinode-workload-to-secret-read",
 		"native-mutation-policy-to-workload-change",
 		"new-webhook-creation-to-workload-mutation",
@@ -101,10 +102,12 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 		"secret-read-via-operator",
 		"service-account-token-mint-to-secret-read",
 		"service-account-token-pivot",
+		"static-pod-manifest-write-potential",
 		"webhook-mutation-to-multinode-impact",
 		"webhook-mutation-to-scheduled-execution",
 		"webhook-mutation-to-secret-reader",
 		"workload-creation-through-secret-reader",
+		"workload-host-capability-to-node-control",
 	}
 	if len(defs) != len(want) {
 		t.Fatalf("got %d builtins, want %d", len(defs), len(want))

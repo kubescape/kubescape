@@ -507,6 +507,7 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateCapability(args map[string]an
 	rulesIncomplete := false
 	var podSpecUncertainty *FactResult
 	var scheduleUncertainty *FactResult
+	staticManifestMountUnresolved := false
 	for i, resource := range resources {
 		if mode == "scheduled" || mode == "scheduled-secret-reader" {
 			suspended, found, err := unstructured.NestedBool(resource.GetObject(), "spec", "suspend")
@@ -545,7 +546,9 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateCapability(args map[string]an
 			}
 			remaining -= used
 		case "static-manifest-writer":
-			matched = templateWritesStaticManifest(spec)
+			var unresolved bool
+			matched, unresolved = templateWritesStaticManifest(spec)
+			staticManifestMountUnresolved = staticManifestMountUnresolved || unresolved
 		case "host-control":
 			matched = templateHasHostControl(spec)
 		}
@@ -561,6 +564,9 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateCapability(args map[string]an
 	}
 	if scheduleUncertainty != nil {
 		return *scheduleUncertainty
+	}
+	if staticManifestMountUnresolved {
+		return unknownFact("static_manifest_mount_subpath_unresolved", map[string]any{})
 	}
 	if (mode == "static-manifest-writer" || mode == "host-control") && !r.podInventoryComplete {
 		return unknownFact("pod_inventory_completeness_unverified", map[string]any{})
@@ -2177,34 +2183,66 @@ func templateHasHostControl(spec *corev1.PodSpec) bool {
 	return false
 }
 
-func templateWritesStaticManifest(spec *corev1.PodSpec) bool {
-	staticVolumes := map[string]bool{}
+func templateWritesStaticManifest(spec *corev1.PodSpec) (bool, bool) {
+	hostPaths := map[string]string{}
 	for i := range spec.Volumes {
 		volume := spec.Volumes[i]
-		if volume.HostPath != nil && pathContainsStaticManifestDirectory(volume.HostPath.Path) {
-			staticVolumes[volume.Name] = true
+		if volume.HostPath != nil {
+			hostPaths[volume.Name] = volume.HostPath.Path
 		}
 	}
-	if len(staticVolumes) == 0 {
-		return false
+	if len(hostPaths) == 0 {
+		return false, false
+	}
+	unresolved := false
+	checkMount := func(mount corev1.VolumeMount) bool {
+		hostPath, found := hostPaths[mount.Name]
+		if !found || mount.ReadOnly {
+			return false
+		}
+		if mount.SubPathExpr != "" {
+			unresolved = unresolved || pathContainsStaticManifestDirectory(hostPath)
+			return false
+		}
+		effective, ok := literalSubPath(hostPath, mount.SubPath)
+		if !ok {
+			unresolved = true
+			return false
+		}
+		return pathContainsStaticManifestDirectory(effective)
 	}
 	for _, containers := range [][]corev1.Container{spec.Containers, spec.InitContainers} {
 		for i := range containers {
 			for _, mount := range containers[i].VolumeMounts {
-				if staticVolumes[mount.Name] && !mount.ReadOnly {
-					return true
+				if checkMount(mount) {
+					return true, unresolved
 				}
 			}
 		}
 	}
 	for i := range spec.EphemeralContainers {
 		for _, mount := range spec.EphemeralContainers[i].VolumeMounts {
-			if staticVolumes[mount.Name] && !mount.ReadOnly {
-				return true
+			if checkMount(mount) {
+				return true, unresolved
 			}
 		}
 	}
-	return false
+	return false, unresolved
+}
+
+func literalSubPath(hostPath, subPath string) (string, bool) {
+	if subPath == "" {
+		return path.Clean(hostPath), true
+	}
+	if path.IsAbs(subPath) {
+		return "", false
+	}
+	for _, element := range strings.Split(subPath, "/") {
+		if element == ".." {
+			return "", false
+		}
+	}
+	return path.Join(hostPath, subPath), true
 }
 
 func pathContainsStaticManifestDirectory(hostPath string) bool {
