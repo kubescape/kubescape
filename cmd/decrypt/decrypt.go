@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/spf13/cobra"
@@ -117,11 +118,12 @@ var decryptCmdExamples = `
   kubescape decrypt encrypted-report.json
 
   # Save the decrypted report to a file
-  kubescape decrypt encrypted-report.json > decrypted-report.json
+  kubescape decrypt encrypted-report.json -o decrypted-report.json
 `
 
 func GetDecryptCommand() *cobra.Command {
 	var maxReportSize int64
+	var outputPath string
 
 	cmd := &cobra.Command{
 		Use:          "decrypt <report.json>",
@@ -132,13 +134,32 @@ func GetDecryptCommand() *cobra.Command {
 
 The command restores metadata, resources, result raw resources, resource
 labels, and resource ID references. The decrypted report is written to
-standard output and can be redirected to a file.`,
+standard output by default, or to a file using --output.`,
 		Example: decryptCmdExamples,
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			reportPath := strings.TrimSpace(args[0])
 			if reportPath == "" {
 				return errors.New("report file path cannot be empty")
+			}
+			if cmd.Flags().Changed("output") {
+				if strings.TrimSpace(outputPath) == "" {
+					return errors.New("output file path cannot be empty")
+				}
+
+				inputInfo, err := os.Stat(reportPath)
+				if err != nil {
+					return fmt.Errorf("failed to inspect input report: %w", err)
+				}
+
+				outputInfo, err := os.Stat(outputPath)
+				if err == nil {
+					if os.SameFile(inputInfo, outputInfo) {
+						return errors.New("output file must not overwrite the input report")
+					}
+				} else if !os.IsNotExist(err) {
+					return fmt.Errorf("failed to inspect output file: %w", err)
+				}
 			}
 
 			if cmd.Flags().Changed("max-report-size") && maxReportSize <= 0 {
@@ -158,6 +179,12 @@ standard output and can be redirected to a file.`,
 			if err != nil {
 				return err
 			}
+			if cmd.Flags().Changed("output") {
+				if err := cautils.WriteFileAtomicallySecure(outputPath, decrypted, 0o600); err != nil {
+					return fmt.Errorf("failed to write decrypted report: %w", err)
+				}
+				return nil
+			}
 
 			if _, err := fmt.Fprintln(cmd.OutOrStdout(), string(decrypted)); err != nil {
 				return fmt.Errorf("failed to write decrypted report: %w", err)
@@ -169,5 +196,6 @@ standard output and can be redirected to a file.`,
 
 	cmd.Flags().Int64Var(&maxReportSize, "max-report-size", 0, "Maximum allowed report file size in bytes (defaults to 100 MiB; can also be overridden with KUBESCAPE_MAX_REPORT_SIZE)")
 
+	cmd.Flags().StringVarP(&outputPath, "output", "o", "", "Write the decrypted report to a file")
 	return cmd
 }
