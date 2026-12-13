@@ -600,7 +600,7 @@ var originRenderer = renderWithOrigins
 // relative path leads from the temporary directory to the scanned one (on
 // Windows, a different drive), and the caller then does the plain build as
 // before. A failure here must never make a scan worse than it was.
-func renderWithOrigins(newKustomizer func() *krusty.Kustomizer, directory string, preserved []string) ([]byte, string, bool) {
+func renderWithOrigins(newKustomizer func() *krusty.Kustomizer, directory string, preserved []string, allowRemote bool) ([]byte, string, bool) {
 	wrapperDir, err := os.MkdirTemp("", "kubescape-kustomize-origin-")
 	if err != nil {
 		return nil, "", false
@@ -638,7 +638,7 @@ func renderWithOrigins(newKustomizer func() *krusty.Kustomizer, directory string
 		return nil, "", false
 	}
 
-	fSys := &kustomizeHelmFileSystem{FileSystem: &boundedOnDiskFileSystem{FileSystem: filesys.MakeFsOnDisk()}}
+	fSys := &kustomizeHelmFileSystem{FileSystem: &boundedOnDiskFileSystem{FileSystem: filesys.MakeFsOnDisk()}, allowRemote: allowRemote}
 	resMap, err := newKustomizer().Run(fSys, wrapperDir)
 	if err != nil || fSys.recordedValidationErr() != nil {
 		return nil, "", false
@@ -663,7 +663,7 @@ func renderWithOrigins(newKustomizer func() *krusty.Kustomizer, directory string
 // annotation removed, it is the same as the plain build's resource for resource.
 // Otherwise nothing is attributed and the resources are reported against their
 // directory, exactly as the plain build alone would have.
-func originFilesFor(newKustomizer func() *krusty.Kustomizer, directory string, plan originPlan, plain []workloadinterface.IMetadata) []string {
+func originFilesFor(newKustomizer func() *krusty.Kustomizer, directory string, plan originPlan, plain []workloadinterface.IMetadata, allowRemote bool) []string {
 	switch plan.mode {
 	case originOwn:
 		// The kustomization asked for origin annotations, so the plain build
@@ -674,7 +674,7 @@ func originFilesFor(newKustomizer func() *krusty.Kustomizer, directory string, p
 		}
 		return files
 	case originWrapper:
-		return wrapperOriginFiles(newKustomizer, directory, plan, plain)
+		return wrapperOriginFiles(newKustomizer, directory, plan, plain, allowRemote)
 	}
 	return nil
 }
@@ -682,8 +682,8 @@ func originFilesFor(newKustomizer func() *krusty.Kustomizer, directory string, p
 // wrapperOriginFiles is originFilesFor for a kustomization that did not ask for
 // origin annotations: render it through the wrapper, take the files from there,
 // and trust them only if the wrapper rendered the same resources.
-func wrapperOriginFiles(newKustomizer func() *krusty.Kustomizer, directory string, plan originPlan, plain []workloadinterface.IMetadata) []string {
-	rendered, base, ok := originRenderer(newKustomizer, directory, plan.preserved)
+func wrapperOriginFiles(newKustomizer func() *krusty.Kustomizer, directory string, plan originPlan, plain []workloadinterface.IMetadata, allowRemote bool) []string {
+	rendered, base, ok := originRenderer(newKustomizer, directory, plan.preserved, allowRemote)
 	if !ok {
 		return nil
 	}
