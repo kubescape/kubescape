@@ -871,109 +871,109 @@ func TestDecryptCommandRejectsInvalidUTF16BOM(t *testing.T) {
 	assert.ErrorIs(t, err, textencoding.ErrInvalidUTF16)
 }
 func TestDecryptCommandSecureOutput(t *testing.T) {
-    dek, err := reportcrypto.GenerateDEK()
-    require.NoError(t, err)
+	dek, err := reportcrypto.GenerateDEK()
+	require.NoError(t, err)
 
-    masterKey := []byte("12345678901234567890123456789012")
+	masterKey := []byte("12345678901234567890123456789012")
 
-    wrappedDEK, err := reportcrypto.WrapReportKey(
-        reportcrypto.UnboundReportKey(dek), masterKey,
-    )
-    require.NoError(t, err)
+	wrappedDEK, err := reportcrypto.WrapReportKey(
+		reportcrypto.UnboundReportKey(dek), masterKey,
+	)
+	require.NoError(t, err)
 
-    report := map[string]any{
-        "metadata": map[string]any{
-            "encryptionMetadata": map[string]any{
-                "encryptedDEK": wrappedDEK,
-            },
-        },
-    }
+	report := map[string]any{
+		"metadata": map[string]any{
+			"encryptionMetadata": map[string]any{
+				"encryptedDEK": wrappedDEK,
+			},
+		},
+	}
 
-    data, err := json.Marshal(report)
-    require.NoError(t, err)
+	data, err := json.Marshal(report)
+	require.NoError(t, err)
 
-    t.Setenv("KUBESCAPE_MASTER_KEY", string(masterKey))
+	t.Setenv("KUBESCAPE_MASTER_KEY", string(masterKey))
 
-    dir := t.TempDir()
-    inputPath := filepath.Join(dir, "encrypted.json")
-    require.NoError(t, os.WriteFile(inputPath, data, 0o600))
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "encrypted.json")
+	require.NoError(t, os.WriteFile(inputPath, data, 0o600))
 
-    expected, err := reportcrypto.DecryptReportFromEnv(data)
-    require.NoError(t, err)
+	expected, err := reportcrypto.DecryptReportFromEnv(data)
+	require.NoError(t, err)
 
-    for _, tc := range []struct {
-        name     string
-        flag     string
-        existing bool
-    }{
-        {"new_file", "-o", false},
-        {"existing_file", "--output", true},
-    } {
-        t.Run(tc.name, func(t *testing.T) {
-            outputPath := filepath.Join(t.TempDir(), "decrypted.json")
+	for _, tc := range []struct {
+		name     string
+		flag     string
+		existing bool
+	}{
+		{"new_file", "-o", false},
+		{"existing_file", "--output", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outputPath := filepath.Join(t.TempDir(), "decrypted.json")
 
-            if tc.existing {
-                require.NoError(t, os.WriteFile(
-                    outputPath, []byte("old content"), 0o644,
-                ))
-                require.NoError(t, os.Chmod(outputPath, 0o644))
-            }
+			if tc.existing {
+				require.NoError(t, os.WriteFile(
+					outputPath, []byte("old content"), 0o644,
+				))
+				require.NoError(t, os.Chmod(outputPath, 0o644))
+			}
 
-            cmd := GetDecryptCommand()
-            var out bytes.Buffer
-            cmd.SetOut(&out)
-            cmd.SetArgs([]string{inputPath, tc.flag, outputPath})
+			cmd := GetDecryptCommand()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetArgs([]string{inputPath, tc.flag, outputPath})
 
-            require.NoError(t, cmd.Execute())
+			require.NoError(t, cmd.Execute())
 
-            result, err := os.ReadFile(outputPath)
-            require.NoError(t, err)
-            assert.JSONEq(t, string(expected), string(result))
+			result, err := os.ReadFile(outputPath)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(expected), string(result))
 
-            info, err := os.Stat(outputPath)
-            require.NoError(t, err)
-            assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+			info, err := os.Stat(outputPath)
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 
-            assert.Empty(t, out.String())
+			assert.Empty(t, out.String())
 
-            original, err := os.ReadFile(inputPath)
-            require.NoError(t, err)
-            assert.Equal(t, data, original)
-        })
-    }
+			original, err := os.ReadFile(inputPath)
+			require.NoError(t, err)
+			assert.Equal(t, data, original)
+		})
+	}
 }
 func TestDecryptCommandRejectsInputOverwrite(t *testing.T) {
-    dir := t.TempDir()
-    inputPath := filepath.Join(dir, "report.json")
-    original := []byte(`{"test":"original report"}`)
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "report.json")
+	original := []byte(`{"test":"original report"}`)
 
-    require.NoError(t, os.WriteFile(inputPath, original, 0o600))
+	require.NoError(t, os.WriteFile(inputPath, original, 0o600))
 
-    symlinkPath := filepath.Join(dir, "symlink.json")
-    require.NoError(t, os.Symlink(inputPath, symlinkPath))
+	symlinkPath := filepath.Join(dir, "symlink.json")
+	require.NoError(t, os.Symlink(inputPath, symlinkPath))
 
-    hardlinkPath := filepath.Join(dir, "hardlink.json")
-    require.NoError(t, os.Link(inputPath, hardlinkPath))
+	hardlinkPath := filepath.Join(dir, "hardlink.json")
+	require.NoError(t, os.Link(inputPath, hardlinkPath))
 
-    for _, outputPath := range []string{
-        inputPath,
-        symlinkPath,
-        hardlinkPath,
-    } {
-        t.Run(filepath.Base(outputPath), func(t *testing.T) {
-            cmd := GetDecryptCommand()
-            cmd.SetArgs([]string{inputPath, "-o", outputPath})
+	for _, outputPath := range []string{
+		inputPath,
+		symlinkPath,
+		hardlinkPath,
+	} {
+		t.Run(filepath.Base(outputPath), func(t *testing.T) {
+			cmd := GetDecryptCommand()
+			cmd.SetArgs([]string{inputPath, "-o", outputPath})
 
-            err := cmd.Execute()
-            require.Error(t, err)
-            assert.Contains(t, err.Error(),
-                "output file must not overwrite the input report")
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(),
+				"output file must not overwrite the input report")
 
-            content, err := os.ReadFile(inputPath)
-            require.NoError(t, err)
-            assert.Equal(t, original, content)
-        })
-    }
+			content, err := os.ReadFile(inputPath)
+			require.NoError(t, err)
+			assert.Equal(t, original, content)
+		})
+	}
 }
 func makeEncryptedSecretReportJSON(t *testing.T, masterKey []byte, secretValue string) []byte {
 	t.Helper()
