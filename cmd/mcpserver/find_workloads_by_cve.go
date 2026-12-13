@@ -18,10 +18,16 @@ const (
 	findWorkloadsByCVEMaxLimit     = 50
 )
 
+type cveWorkloadIdentity struct {
+	Namespace string `json:"namespace"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+}
+
 type cveWorkloadMatch struct {
-	Workload vulnexposure.Workload `json:"workload"`
-	Loaded   prioritize.Loaded     `json:"loaded"`
-	Findings []prioritize.Finding  `json:"findings"`
+	Workload cveWorkloadIdentity  `json:"workload"`
+	Loaded   prioritize.Loaded    `json:"loaded"`
+	Findings []prioritize.Finding `json:"findings"`
 }
 
 func createFindWorkloadsByCVETool(ksServer *KubescapeMcpserver) {
@@ -103,7 +109,11 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByCVE(ctx context.Context, cveI
 			loadedCount++
 		}
 		items = append(items, cveWorkloadMatch{
-			Workload: w,
+			Workload: cveWorkloadIdentity{
+				Namespace: w.Namespace,
+				Kind:      w.Kind,
+				Name:      w.Name,
+			},
 			Loaded:   workloadLoaded,
 			Findings: matched,
 		})
@@ -200,7 +210,7 @@ func sortCVEFindingMatches(findings []prioritize.Finding) {
 	})
 }
 
-func compareWorkloads(a, b vulnexposure.Workload) int {
+func compareWorkloads(a, b cveWorkloadIdentity) int {
 	if a.Namespace != b.Namespace {
 		return strings.Compare(a.Namespace, b.Namespace)
 	}

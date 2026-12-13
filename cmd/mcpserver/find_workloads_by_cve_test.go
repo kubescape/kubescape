@@ -222,3 +222,28 @@ func TestFindWorkloadsByCVELimitBounds(t *testing.T) {
 		require.Len(t, out.Items, findWorkloadsByCVEMaxLimit)
 	})
 }
+
+func TestFindWorkloadsByCVERawJSONKeys(t *testing.T) {
+	full := imageReport("sha-json", wtffMatch("CVE-2024-5555", "High", "openssl", "3.0.1"))
+	filtered := workloadReport("prod", "web", "sha-json", true, "complete", wtffMatch("CVE-2024-5555", "High", "openssl", "3.0.1"))
+
+	res := callFindWorkloadsByCVERaw(t, []*storagev1.VulnerabilityManifest{full, filtered}, &storagev1.VulnerabilityManifestSummaryList{}, map[string]any{
+		"cve_id": "CVE-2024-5555",
+	})
+	require.False(t, res.IsError, toolResultText(t, res))
+
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &raw))
+	items, ok := raw["items"].([]any)
+	require.True(t, ok)
+	require.Len(t, items, 1)
+
+	item := items[0].(map[string]any)
+	workload := item["workload"].(map[string]any)
+	require.Equal(t, "prod", workload["namespace"])
+	require.Equal(t, "Deployment", workload["kind"])
+	require.Equal(t, "web", workload["name"])
+	require.NotContains(t, workload, "Namespace")
+	require.NotContains(t, workload, "Kind")
+	require.NotContains(t, workload, "Name")
+}
