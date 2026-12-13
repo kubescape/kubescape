@@ -266,21 +266,56 @@ func GetImageExceptionsFromFile(filePath string) ([]VulnerabilitiesIgnorePolicy,
 	return policies, nil
 }
 
+type imageExceptionTargetField struct {
+	name  string
+	value string
+}
+
+func imageExceptionTargetFields(attributes Attributes) []imageExceptionTargetField {
+	return []imageExceptionTargetField{
+		{name: "registry", value: attributes.Registry},
+		{name: "organization", value: attributes.Organization},
+		{name: "imageName", value: attributes.ImageName},
+		{name: "imageTag", value: attributes.ImageTag},
+	}
+}
+
+type unanchoredImageExceptionPattern struct {
+	policy      string
+	targetIndex int
+	field       string
+	pattern     string
+}
+
+func isAnchoredRegex(pattern string) bool {
+	return strings.HasPrefix(pattern, "^") && strings.HasSuffix(pattern, "$")
+}
+
+func findUnanchoredImageExceptionPatterns(policies []VulnerabilitiesIgnorePolicy) []unanchoredImageExceptionPattern {
+	var warnings []unanchoredImageExceptionPattern
+	for policyIndex := range policies {
+		policyName := imageExceptionPolicyName(policies, policyIndex)
+		for targetIndex := range policies[policyIndex].Targets {
+			for _, field := range imageExceptionTargetFields(policies[policyIndex].Targets[targetIndex].Attributes) {
+				if field.value != "" && !isAnchoredRegex(field.value) {
+					warnings = append(warnings, unanchoredImageExceptionPattern{
+						policy:      policyName,
+						targetIndex: targetIndex,
+						field:       field.name,
+						pattern:     field.value,
+					})
+				}
+			}
+		}
+	}
+	return warnings
+}
+
 func validateImageExceptionTargetRegexes(policies []VulnerabilitiesIgnorePolicy) error {
 	for policyIndex := range policies {
 		policyName := imageExceptionPolicyName(policies, policyIndex)
 		for targetIndex := range policies[policyIndex].Targets {
-			attributes := policies[policyIndex].Targets[targetIndex].Attributes
-			fields := []struct {
-				name  string
-				value string
-			}{
-				{name: "registry", value: attributes.Registry},
-				{name: "organization", value: attributes.Organization},
-				{name: "imageName", value: attributes.ImageName},
-				{name: "imageTag", value: attributes.ImageTag},
-			}
-			for _, field := range fields {
+			for _, field := range imageExceptionTargetFields(policies[policyIndex].Targets[targetIndex].Attributes) {
 				if _, err := regexp.Compile(field.value); err != nil {
 					return fmt.Errorf("image exception policy %q target %d field %s contains an invalid regular expression: %w", policyName, targetIndex, field.name, err)
 				}
@@ -1751,6 +1786,15 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 		exceptionPolicies, expired = splitExpiredImageExceptions(exceptionPolicies, time.Now())
 		for _, name := range expired {
 			logger.L().Warning("image exception policy has expired; its vulnerabilities are reported again", helpers.String("policy", name), helpers.String("exceptions", imgScanInfo.Exceptions))
+		}
+		for _, w := range findUnanchoredImageExceptionPatterns(exceptionPolicies) {
+			logger.L().Warning("image exception target pattern is unanchored and matches substrings; anchor with ^...$ for an exact match",
+				helpers.String("policy", w.policy),
+				helpers.Int("target", w.targetIndex),
+				helpers.String("field", w.field),
+				helpers.String("pattern", w.pattern),
+				helpers.String("exceptions", imgScanInfo.Exceptions),
+			)
 		}
 	}
 

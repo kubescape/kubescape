@@ -1564,3 +1564,56 @@ func TestExpiredImageExceptionNoLongerWaivesVulnerability(t *testing.T) {
 	assert.NotContains(t, vulns, "CVE-2024-0001")
 	assert.Empty(t, severities)
 }
+
+func TestFindUnanchoredImageExceptionPatterns(t *testing.T) {
+	policies := []VulnerabilitiesIgnorePolicy{
+		{
+			Metadata: Metadata{Name: "unanchored"},
+			Kind:     "VulnerabilitiesIgnorePolicy",
+			Targets: []Target{
+				{
+					DesignatorType: "Attributes",
+					Attributes: Attributes{
+						Registry:     "docker.io",
+						Organization: "^library$",
+						ImageName:    "nginx",
+						ImageTag:     "^1.27",
+					},
+				},
+			},
+		},
+		{
+			Metadata: Metadata{Name: "anchored"},
+			Kind:     "VulnerabilitiesIgnorePolicy",
+			Targets: []Target{
+				{
+					DesignatorType: "Attributes",
+					Attributes: Attributes{
+						Registry:  "^docker\\.io$",
+						ImageName: "^nginx$",
+						ImageTag:  "",
+					},
+				},
+			},
+		},
+		{
+			Kind: "VulnerabilitiesIgnorePolicy",
+			Targets: []Target{
+				{
+					DesignatorType: "Attributes",
+					Attributes: Attributes{
+						ImageTag: "latest$",
+					},
+				},
+			},
+		},
+	}
+
+	got := findUnanchoredImageExceptionPatterns(policies)
+	assert.Equal(t, []unanchoredImageExceptionPattern{
+		{policy: "unanchored", targetIndex: 0, field: "registry", pattern: "docker.io"},
+		{policy: "unanchored", targetIndex: 0, field: "imageName", pattern: "nginx"},
+		{policy: "unanchored", targetIndex: 0, field: "imageTag", pattern: "^1.27"},
+		{policy: "#2", targetIndex: 0, field: "imageTag", pattern: "latest$"},
+	}, got)
+}
