@@ -1375,8 +1375,23 @@ func extractImageReferenceAndSelector(imgName string) (imageRef string, sourcePr
 }
 
 func imageRegistryHost(imgName string) (string, bool) {
-	imageReference, _, nonRegistry := extractImageReferenceAndSelector(imgName)
-	if nonRegistry || imageReference == "" {
+	return imageRegistryHostWithSelectorMode(imgName, true)
+}
+
+func workloadImageRegistryHost(imgName string) (string, bool) {
+	return imageRegistryHostWithSelectorMode(imgName, false)
+}
+
+func imageRegistryHostWithSelectorMode(imgName string, allowSourceSelectors bool) (string, bool) {
+	imageReference := strings.TrimSpace(imgName)
+	if allowSourceSelectors {
+		var nonRegistry bool
+		imageReference, _, nonRegistry = extractImageReferenceAndSelector(imgName)
+		if nonRegistry {
+			return "", false
+		}
+	}
+	if imageReference == "" {
 		return "", false
 	}
 	ref, err := reference.ParseNormalizedNamed(imageReference)
@@ -1386,13 +1401,44 @@ func imageRegistryHost(imgName string) (string, bool) {
 	return reference.Domain(ref), true
 }
 
+func lookupRegistryMapping(registryMapping map[string]string, registry string) (string, bool) {
+	if altRegistry, ok := registryMapping[registry]; ok {
+		return altRegistry, true
+	}
+	targetCanonical := canonicalDockerAuthority(registry)
+	var matchedKeys []string
+	for key := range registryMapping {
+		if canonicalDockerAuthority(key) == targetCanonical {
+			matchedKeys = append(matchedKeys, key)
+		}
+	}
+	if len(matchedKeys) == 0 {
+		return "", false
+	}
+	slices.Sort(matchedKeys)
+	return registryMapping[matchedKeys[0]], true
+}
+
 func applyRegistryMapping(imgName string, registryMapping map[string]string) (string, bool, error) {
+	return applyRegistryMappingWithSelectorMode(imgName, registryMapping, true)
+}
+
+func applyWorkloadRegistryMapping(imgName string, registryMapping map[string]string) (string, bool, error) {
+	return applyRegistryMappingWithSelectorMode(imgName, registryMapping, false)
+}
+
+func applyRegistryMappingWithSelectorMode(imgName string, registryMapping map[string]string, allowSourceSelectors bool) (string, bool, error) {
 	if len(registryMapping) == 0 {
 		return imgName, false, nil
 	}
-	imageReference, sourcePrefix, nonRegistry := extractImageReferenceAndSelector(imgName)
-	if nonRegistry {
-		return imgName, false, nil
+	imageReference := strings.TrimSpace(imgName)
+	sourcePrefix := ""
+	if allowSourceSelectors {
+		var nonRegistry bool
+		imageReference, sourcePrefix, nonRegistry = extractImageReferenceAndSelector(imgName)
+		if nonRegistry {
+			return imgName, false, nil
+		}
 	}
 	canonicalImageName, err := cautils.NormalizeImageName(imageReference)
 	if err != nil {
@@ -1400,7 +1446,7 @@ func applyRegistryMapping(imgName string, registryMapping map[string]string) (st
 	}
 	tokens := strings.Split(canonicalImageName, "/")
 	registry := tokens[0]
-	if altRegistry, ok := registryMapping[registry]; ok {
+	if altRegistry, ok := lookupRegistryMapping(registryMapping, registry); ok {
 		tokens[0] = altRegistry
 		mappedName := strings.Join(tokens, "/")
 		if _, err := reference.ParseNormalizedNamed(mappedName); err != nil {
@@ -1459,8 +1505,22 @@ func scanImageForPlatform(
 	vulnExceptions, sevExceptions []string,
 	platform string,
 ) (*cautils.ImageScanData, error) {
-	if err := validateLocalImageInput(img); err != nil {
-		return nil, err
+	return scanTargetForPlatform(ctx, svc, img, creds, vulnExceptions, sevExceptions, platform, true)
+}
+
+func scanTargetForPlatform(
+	ctx context.Context,
+	svc imageScanService,
+	img string,
+	creds imagescan.RegistryCredentials,
+	vulnExceptions, sevExceptions []string,
+	platform string,
+	validateLocal bool,
+) (*cautils.ImageScanData, error) {
+	if validateLocal {
+		if err := validateLocalImageInput(img); err != nil {
+			return nil, err
+		}
 	}
 	if platform == "" {
 		return svc.Scan(ctx, img, creds, vulnExceptions, sevExceptions)
@@ -1508,7 +1568,21 @@ func credentialsForImage(image string, credsList []imagescan.RegistryCredentials
 	if !ok {
 		return credsList
 	}
+	return credentialsForRegistryHost(host, credsList)
+}
 
+func credentialsForImageWithSelectorMode(image string, credsList []imagescan.RegistryCredentials, allowSourceSelectors bool) []imagescan.RegistryCredentials {
+	if len(credsList) == 0 {
+		return []imagescan.RegistryCredentials{{}}
+	}
+	host, ok := imageRegistryHostWithSelectorMode(image, allowSourceSelectors)
+	if !ok {
+		return credsList
+	}
+	return credentialsForRegistryHost(host, credsList)
+}
+
+func credentialsForRegistryHost(host string, credsList []imagescan.RegistryCredentials) []imagescan.RegistryCredentials {
 	var specific, wildcard []imagescan.RegistryCredentials
 	seen := make(map[imagescan.RegistryCredentials]struct{}, len(credsList))
 	for _, creds := range credsList {
@@ -1553,11 +1627,26 @@ func scanWithRegistryMapping(
 	vulnExceptions, sevExceptions []string,
 	platform string,
 ) (*cautils.ImageScanData, error) {
-	if err := validateLocalImageInput(img); err != nil {
-		return nil, err
+	return scanWithRegistryMappingWithSelectorMode(ctx, svc, img, credsList, registryMapping, vulnExceptions, sevExceptions, platform, true)
+}
+
+func scanWithRegistryMappingWithSelectorMode(
+	ctx context.Context,
+	svc imageScanService,
+	img string,
+	credsList []imagescan.RegistryCredentials,
+	registryMapping map[string]string,
+	vulnExceptions, sevExceptions []string,
+	platform string,
+	allowSourceSelectors bool,
+) (*cautils.ImageScanData, error) {
+	if allowSourceSelectors {
+		if err := validateLocalImageInput(img); err != nil {
+			return nil, err
+		}
 	}
 
-	origCreds := credentialsForImage(img, credsList)
+	origCreds := credentialsForImageWithSelectorMode(img, credsList, allowSourceSelectors)
 	var lastErr error
 	var scanData *cautils.ImageScanData
 
@@ -1570,7 +1659,7 @@ func scanWithRegistryMapping(
 		default:
 		}
 
-		scanData, lastErr = scanImageForPlatform(ctx, svc, img, creds, vulnExceptions, sevExceptions, platform)
+		scanData, lastErr = scanTargetForPlatform(ctx, svc, img, creds, vulnExceptions, sevExceptions, platform, allowSourceSelectors)
 		if lastErr == nil {
 			return scanData, nil
 		}
@@ -1578,12 +1667,12 @@ func scanWithRegistryMapping(
 		if len(registryMapping) > 0 && isResolutionError(lastErr) {
 			logger.L().Warning(fmt.Sprintf("Failed to scan image %s: %s. Trying registry mapping...", img, lastErr))
 
-			mappedImage, matched, mapErr := applyRegistryMapping(img, registryMapping)
+			mappedImage, matched, mapErr := applyRegistryMappingWithSelectorMode(img, registryMapping, allowSourceSelectors)
 			if mapErr != nil {
 				return nil, fmt.Errorf("scan failed for %s (%w) and failed to construct mapped image: %w", img, lastErr, mapErr)
 			}
 			if matched {
-				return scanMappedImage(ctx, svc, img, mappedImage, lastErr, credsList, vulnExceptions, sevExceptions, platform)
+				return scanMappedImageWithSelectorMode(ctx, svc, img, mappedImage, lastErr, credsList, vulnExceptions, sevExceptions, platform, allowSourceSelectors)
 			}
 		}
 	}
@@ -1591,7 +1680,7 @@ func scanWithRegistryMapping(
 	return nil, lastErr
 }
 
-func scanMappedImage(
+func scanMappedImageWithSelectorMode(
 	ctx context.Context,
 	svc imageScanService,
 	origImg, mappedImage string,
@@ -1599,10 +1688,11 @@ func scanMappedImage(
 	credsList []imagescan.RegistryCredentials,
 	vulnExceptions, sevExceptions []string,
 	platform string,
+	allowSourceSelectors bool,
 ) (*cautils.ImageScanData, error) {
 	logger.L().Info(fmt.Sprintf("Scanning mapped image %s (original: %s)...", mappedImage, origImg))
 
-	mappedCreds := credentialsForImage(mappedImage, credsList)
+	mappedCreds := credentialsForImageWithSelectorMode(mappedImage, credsList, allowSourceSelectors)
 	var fallbackErrs []error
 	for _, creds := range mappedCreds {
 		select {
@@ -1611,7 +1701,7 @@ func scanMappedImage(
 		default:
 		}
 
-		scanData, fallbackErr := scanImageForPlatform(ctx, svc, mappedImage, creds, vulnExceptions, sevExceptions, platform)
+		scanData, fallbackErr := scanTargetForPlatform(ctx, svc, mappedImage, creds, vulnExceptions, sevExceptions, platform, allowSourceSelectors)
 		if fallbackErr == nil {
 			return scanData, nil
 		}
@@ -2262,6 +2352,11 @@ type ImageScanJob struct {
 	Image                   string
 	Platform                string
 	SkipUnavailablePlatform bool
+	// LiteralImageRef indicates Image came from a Kubernetes workload spec
+	// rather than CLI input, so names like "registry:2", "docker:27-dind", or
+	// "dir:1.0" must not be stripped as Syft source selectors or validated as
+	// local files.
+	LiteralImageRef         bool
 	RegistryCredentials     []imagescan.RegistryCredentials
 	VulnerabilityExceptions []string
 	SeverityExceptions      []string
@@ -2354,7 +2449,7 @@ func (o *ImageScanOrchestrator) ScanImages(ctx context.Context, jobs []ImageScan
 					continue
 				}
 				inputErr := job.InputErr
-				if inputErr == nil {
+				if inputErr == nil && !job.LiteralImageRef {
 					inputErr = validateLocalImageInput(job.Image)
 				}
 				if inputErr != nil {
@@ -2383,9 +2478,9 @@ func (o *ImageScanOrchestrator) ScanImages(ctx context.Context, jobs []ImageScan
 				default:
 				}
 
-				scanData, err := scanWithRegistryMapping(
+				scanData, err := scanWithRegistryMappingWithSelectorMode(
 					ctx, o.svc, job.Image, job.RegistryCredentials,
-					job.RegistryMapping, job.VulnerabilityExceptions, job.SeverityExceptions, job.Platform,
+					job.RegistryMapping, job.VulnerabilityExceptions, job.SeverityExceptions, job.Platform, !job.LiteralImageRef,
 				)
 				if scanData != nil {
 					scanData.RequestedImage = job.Image

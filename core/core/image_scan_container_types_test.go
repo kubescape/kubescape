@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"net"
 	"testing"
 
 	mapset "github.com/deckarep/golang-set/v2"
@@ -334,9 +335,9 @@ func TestBuildWorkloadImageScanJobsCoversAllContainerTypes(t *testing.T) {
 
 	// One job per image, ordered by image reference.
 	assert.Equal(t, []ImageScanJob{
-		{Image: containerTypesRegularImage, RegistryCredentials: []imagescan.RegistryCredentials{}, RegistryMapping: registryMapping},
-		{Image: containerTypesInitImage, RegistryCredentials: []imagescan.RegistryCredentials{}, RegistryMapping: registryMapping},
-		{Image: containerTypesEphemeralImage, RegistryCredentials: []imagescan.RegistryCredentials{}, RegistryMapping: registryMapping},
+		{Image: containerTypesRegularImage, LiteralImageRef: true, RegistryCredentials: []imagescan.RegistryCredentials{}, RegistryMapping: registryMapping},
+		{Image: containerTypesInitImage, LiteralImageRef: true, RegistryCredentials: []imagescan.RegistryCredentials{}, RegistryMapping: registryMapping},
+		{Image: containerTypesEphemeralImage, LiteralImageRef: true, RegistryCredentials: []imagescan.RegistryCredentials{}, RegistryMapping: registryMapping},
 	}, jobs)
 }
 
@@ -557,4 +558,88 @@ func TestBuildWorkloadImageScanJobsRegistryMappingCredentials(t *testing.T) {
 		require.Len(t, jobsWithDockerSecret, 1)
 		assert.Len(t, jobsWithDockerSecret[0].RegistryCredentials, 2)
 	})
+}
+
+func TestWorkloadRegistryMappingAndSecrets_SelectorNamedImages(t *testing.T) {
+	const mirrorHost = "mirror.example.com"
+	mapping := map[string]string{"docker.io": mirrorHost}
+
+	pod := newContainerTypesPod(containerTypesPodSpec{
+		name:       "ci-runner",
+		pullSecret: "mirror-pull",
+		regular:    []string{"registry:2", "docker:27-dind", "dir:1.0"},
+	})
+	secret := newContainerTypesSecret("mirror-pull",
+		containerTypesAuth(mirrorHost+"/library/registry", "registry-secret-user")+","+
+			containerTypesAuth(mirrorHost+"/library/docker", "docker-secret-user"),
+	)
+	k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(secret)}
+	scanData := cautils.NewOPASessionObjMock()
+	scanData.AllResources[pod.GetID()] = pod
+
+	targets, imageToCreds, errs := collectImageScanTargetsWithMapping(
+		cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "", mapping,
+	)
+	require.Empty(t, errs)
+	assert.Equal(t, []imagescan.RegistryCredentials{{
+		Authority: mirrorHost,
+		Username:  "registry-secret-user",
+		Password:  containerTypesPlaceholderPassword,
+	}}, imageToCreds["registry:2"])
+	assert.Equal(t, []imagescan.RegistryCredentials{{
+		Authority: mirrorHost,
+		Username:  "docker-secret-user",
+		Password:  containerTypesPlaceholderPassword,
+	}}, imageToCreds["docker:27-dind"])
+
+	cliMirrorCreds := imagescan.RegistryCredentials{
+		Authority: mirrorHost,
+		Username:  "cli-dir-user",
+		Password:  containerTypesPlaceholderPassword,
+	}
+	jobs := buildWorkloadImageScanJobs(targets, imageToCreds, cliMirrorCreds, mapping)
+	require.Len(t, jobs, 3)
+
+	dnsErr := &net.DNSError{Err: "no such host", Name: "docker.io"}
+	svc := &workloadSelectorMirrorScanService{
+		resolutionErr: map[string]error{
+			"registry:2":     dnsErr,
+			"docker:27-dind": dnsErr,
+			"dir:1.0":        dnsErr,
+		},
+		expectedCreds: map[string]string{
+			mirrorHost + "/library/registry:2":     "registry-secret-user",
+			mirrorHost + "/library/docker:27-dind": "docker-secret-user",
+			mirrorHost + "/library/dir:1.0":        "cli-dir-user",
+		},
+	}
+
+	orchestrator := NewImageScanOrchestrator(svc, 1)
+	results := orchestrator.ScanImages(context.Background(), jobs)
+	require.Len(t, results, 3)
+	for _, res := range results {
+		require.NoError(t, res.Error, "workload image %q should fall back cleanly to mirror", res.Image)
+		require.NotNil(t, res.ScanData)
+		assert.Equal(t, res.Image, res.ScanData.RequestedImage)
+		assert.Contains(t, res.ScanData.Image, mirrorHost+"/library/")
+	}
+}
+
+type workloadSelectorMirrorScanService struct {
+	resolutionErr map[string]error
+	expectedCreds map[string]string
+}
+
+func (s *workloadSelectorMirrorScanService) Scan(_ context.Context, img string, creds imagescan.RegistryCredentials, _, _ []string) (*cautils.ImageScanData, error) {
+	if err, ok := s.resolutionErr[img]; ok {
+		return nil, err
+	}
+	wantUser, ok := s.expectedCreds[img]
+	if !ok {
+		return nil, assert.AnError
+	}
+	if creds.Authority != "mirror.example.com" || creds.Username != wantUser {
+		return nil, assert.AnError
+	}
+	return &cautils.ImageScanData{Image: img}, nil
 }

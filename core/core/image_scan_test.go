@@ -1089,6 +1089,57 @@ func TestApplyRegistryMappingSelectorReferenceDetails(t *testing.T) {
 	}
 }
 
+func TestApplyRegistryMapping_DockerAliasesAndMixedCaseKeys(t *testing.T) {
+	tests := []struct {
+		name            string
+		image           string
+		registryMapping map[string]string
+		want            string
+		wantMatched     bool
+	}{
+		{
+			name:            "index.docker.io mapping key matches short Docker Hub image",
+			image:           "nginx:1.25",
+			registryMapping: map[string]string{"index.docker.io": "mirror.example.com"},
+			want:            "mirror.example.com/library/nginx:1.25",
+			wantMatched:     true,
+		},
+		{
+			name:            "registry-1.docker.io mapping key matches Docker Hub image",
+			image:           "docker.io/team/app:v2",
+			registryMapping: map[string]string{"registry-1.docker.io": "mirror.example.com"},
+			want:            "mirror.example.com/team/app:v2",
+			wantMatched:     true,
+		},
+		{
+			name:            "mixed-case mapping key matches canonical lowercase host",
+			image:           "quay.io/kubescape/kubescape:latest",
+			registryMapping: map[string]string{"Quay.IO": "internal.quay.local"},
+			want:            "internal.quay.local/kubescape/kubescape:latest",
+			wantMatched:     true,
+		},
+		{
+			name:  "exact canonical docker.io key takes precedence over Docker Hub alias",
+			image: "nginx:1.25",
+			registryMapping: map[string]string{
+				"docker.io":       "preferred.mirror.example.com",
+				"index.docker.io": "alias.mirror.example.com",
+			},
+			want:        "preferred.mirror.example.com/library/nginx:1.25",
+			wantMatched: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, matched, err := applyRegistryMapping(tt.image, tt.registryMapping)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantMatched, matched)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestIsResolutionError(t *testing.T) {
 	tests := []struct {
 		name     string
