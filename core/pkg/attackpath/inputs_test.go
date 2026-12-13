@@ -176,7 +176,7 @@ func TestCollectInputsRetainsTCPAndUDPRouteExposure(t *testing.T) {
 							"name": "l4", "protocol": tc.protocol, "port": tc.port,
 							"allowedRoutes": map[string]any{
 								"namespaces": map[string]any{"from": "Selector", "selector": map[string]any{"matchLabels": map[string]any{"env": "prod"}}},
-								"kinds": []any{map[string]any{"kind": tc.kind}},
+								"kinds":      []any{map[string]any{"kind": tc.kind}},
 							},
 						}}},
 					}),
