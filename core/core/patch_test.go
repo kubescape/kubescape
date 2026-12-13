@@ -16,6 +16,7 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/moby/buildkit/client"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	log "github.com/sirupsen/logrus"
@@ -832,5 +833,94 @@ func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
 		got, readErr := os.ReadFile(exportPath)
 		require.NoError(t, readErr)
 		assert.Equal(t, "replacement-content", string(got), "replaced target file must not be truncated")
+	})
+}
+
+func TestPatch_EarlyValidationRejectsInvalidOutputBeforeScan(t *testing.T) {
+	var scanInitCalled bool
+	origHook := onBeforePatchScanInit
+	onBeforePatchScanInit = func() {
+		scanInitCalled = true
+	}
+	t.Cleanup(func() { onBeforePatchScanInit = origHook })
+
+	t.Run("rejects multi-format output path collision before scanning or patching", func(t *testing.T) {
+		scanInitCalled = false
+		outputPath := filepath.Join(t.TempDir(), "report.json")
+		ks := NewKubescape(context.Background())
+
+		patched, err := ks.Patch(
+			&ksmetav1.PatchInfo{Image: "nginx:1.23"},
+			&cautils.ScanInfo{
+				Format: printer.JsonFormat + "," + printer.GitLabSASTFormat,
+				Output: outputPath,
+			},
+		)
+
+		assert.False(t, patched)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output path collision")
+		assert.False(t, scanInitCalled, "patch must not initialize scanner on output collision")
+		assert.NoFileExists(t, outputPath, "upfront validation must not create output files")
+	})
+
+	t.Run("rejects unsupported image scan format before scanning or patching", func(t *testing.T) {
+		scanInitCalled = false
+		ks := NewKubescape(context.Background())
+
+		patched, err := ks.Patch(
+			&ksmetav1.PatchInfo{Image: "nginx:1.23"},
+			&cautils.ScanInfo{Format: printer.ExceptionsFormat},
+		)
+
+		assert.False(t, patched)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not supported for image scanning")
+		assert.False(t, scanInitCalled, "patch must not initialize scanner for unsupported format")
+	})
+
+	t.Run("rejects output path aliasing input baseline before scanning or patching", func(t *testing.T) {
+		scanInitCalled = false
+		baselinePath := filepath.Join(t.TempDir(), "baseline.json")
+		original := []byte(`{"matches":[]}`)
+		require.NoError(t, os.WriteFile(baselinePath, original, 0o600))
+		ks := NewKubescape(context.Background())
+
+		patched, err := ks.Patch(
+			&ksmetav1.PatchInfo{Image: "nginx:1.23"},
+			&cautils.ScanInfo{
+				Format:   printer.JsonFormat,
+				Output:   baselinePath,
+				Baseline: baselinePath,
+			},
+		)
+
+		assert.False(t, patched)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "would overwrite baseline report")
+		assert.False(t, scanInitCalled, "patch must not initialize scanner on unsafe output path")
+
+		got, readErr := os.ReadFile(baselinePath)
+		require.NoError(t, readErr)
+		assert.Equal(t, original, got, "existing baseline report must remain untouched")
+	})
+
+	t.Run("valid distinct multi-format output proceeds to scanner setup", func(t *testing.T) {
+		scanInitCalled = false
+		outputBase := filepath.Join(t.TempDir(), "report")
+		ks := NewKubescape(context.Background())
+
+		patched, err := ks.Patch(
+			&ksmetav1.PatchInfo{Image: "nginx:1.23"},
+			&cautils.ScanInfo{
+				Format:     printer.JsonFormat + "," + printer.SARIFFormat,
+				Output:     outputBase,
+				ListingURL: "http://127.0.0.1/invalid\x7f",
+			},
+		)
+
+		assert.False(t, patched)
+		require.Error(t, err)
+		assert.True(t, scanInitCalled, "valid printer configuration should proceed past upfront validation")
 	})
 }

@@ -45,12 +45,27 @@ const (
 	copaProduct = "copa"
 )
 
+// onBeforePatchScanInit is an internal test hook invoked right before patch
+// vulnerability DB initialization and scanning begin.
+var onBeforePatchScanInit func()
+
 func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.ScanInfo) (bool, error) {
 	if patchInfo == nil {
 		return false, errors.New("uninitialized patch parameters")
 	}
 	if scanInfo == nil {
 		return false, errors.New("uninitialized scan parameters")
+	}
+
+	// Validate output printer compatibility, multi-format path collisions, and
+	// destination safety upfront before Grype DB updates, scanning, BuildKit
+	// patching/pushing, or re-scanning.
+	scanInfo.SetScanType(cautils.ScanTypeImage)
+	if err := ValidateOutputPrinters(scanInfo); err != nil {
+		return false, err
+	}
+	if onBeforePatchScanInit != nil {
+		onBeforePatchScanInit()
 	}
 
 	// ===================== Scan the image =====================
@@ -176,7 +191,6 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 
 	// ===================== Results Handling =====================
 
-	scanInfo.SetScanType(cautils.ScanTypeImage)
 	outputPrinters, err := GetOutputPrinters(scanInfo, ks.Context(), "")
 	if err != nil {
 		return false, err
