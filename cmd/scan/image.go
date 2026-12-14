@@ -454,15 +454,24 @@ func isNumericHost(h string) bool {
 	return true
 }
 
-// validateHarborRegistryPort rejects a port outside 1-65535.
+// validateHarborRegistryPort rejects a port that is not an unsigned decimal number from 1 to 65535.
 func validateHarborRegistryPort(host string) error {
 	i := strings.LastIndex(host, ":")
 	if i < 0 || strings.HasSuffix(host, "]") || (!strings.HasPrefix(host, "[") && strings.Count(host, ":") > 1) {
 		return nil
 	}
-	port, err := strconv.Atoi(host[i+1:])
+	portStr := host[i+1:]
+	if portStr == "" {
+		return fmt.Errorf("port %q must be a number from 1 to 65535", portStr)
+	}
+	for j := 0; j < len(portStr); j++ {
+		if portStr[j] < '0' || portStr[j] > '9' {
+			return fmt.Errorf("port %q must be a number from 1 to 65535", portStr)
+		}
+	}
+	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("port %q must be a number from 1 to 65535", host[i+1:])
+		return fmt.Errorf("port %q must be a number from 1 to 65535", portStr)
 	}
 	return nil
 }
