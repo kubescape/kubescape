@@ -142,14 +142,8 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-// deadServerURL is the address of a server that has already stopped, so nothing answers there.
-func deadServerURL(t *testing.T) string {
-	t.Helper()
-	server := httptest.NewServer(http.NotFoundHandler())
-	url := server.URL
-	server.Close()
-	return url
-}
+// deadServerURL is an address nothing can answer on: a server can't listen on port 0, while a freed port can be taken by another one.
+const deadServerURL = "http://127.0.0.1:0"
 
 // fleetRun is what one fleet scan produced.
 type fleetRun struct {
@@ -288,11 +282,10 @@ func TestFleetE2E_HealthyFleet(t *testing.T) {
 
 // TestFleetE2E_FailuresAreTold pins that a dead and a refusing cluster each get their own status, and the rest of the fleet is still scanned.
 func TestFleetE2E_FailuresAreTold(t *testing.T) {
-	// The dead address comes last, so no live server started after it can take over its freed port.
 	servers := map[string]string{
 		"prod":     newFakeAPIServer(t, 0, false).URL,
 		"badcreds": newFakeAPIServer(t, 0, true).URL,
-		"dead":     deadServerURL(t),
+		"dead":     deadServerURL,
 	}
 
 	run := runFleetE2E(t, servers, "--kube-contexts=prod,dead,badcreds", "--retries=1")
@@ -337,7 +330,7 @@ func TestFleetE2E_SlowClusterIsCancelledBeforeCollection(t *testing.T) {
 
 // TestFleetE2E_EveryClusterFailing pins that a fleet with nothing scanned still writes its report and summary, and exits 2.
 func TestFleetE2E_EveryClusterFailing(t *testing.T) {
-	servers := map[string]string{"dead-a": deadServerURL(t), "dead-b": deadServerURL(t)}
+	servers := map[string]string{"dead-a": deadServerURL, "dead-b": deadServerURL}
 
 	run := runFleetE2E(t, servers, "--kube-contexts=dead-a,dead-b", "--retries=0")
 
@@ -351,7 +344,7 @@ func TestFleetE2E_EveryClusterFailing(t *testing.T) {
 
 // TestFleetE2E_FleetConfigFile pins that a real scan driven by a fleet config uses the file's contexts and retries.
 func TestFleetE2E_FleetConfigFile(t *testing.T) {
-	servers := map[string]string{"prod": newFakeAPIServer(t, 0, false).URL, "dead": deadServerURL(t)}
+	servers := map[string]string{"prod": newFakeAPIServer(t, 0, false).URL, "dead": deadServerURL}
 	config := filepath.Join(t.TempDir(), "fleet.yaml")
 	require.NoError(t, os.WriteFile(config, []byte("apiVersion: config.kubescape.io/v1alpha1\nkind: FleetConfig\nspec:\n  contexts: [prod, dead]\n  retries: 0\n"), 0o600))
 
