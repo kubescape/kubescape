@@ -430,6 +430,10 @@ func exceptionsWorkspaceEdit(
 // atomic editor saves, target writes, symlink retargeting, and newly created
 // files/directories all invoke onChange. It stops cleanly when ctx is cancelled.
 func watchExceptionsFile(ctx context.Context, exceptionsPath string, onChange func()) {
+	watchExceptionsFileReady(ctx, exceptionsPath, nil, onChange)
+}
+
+func watchExceptionsFileReady(ctx context.Context, exceptionsPath string, onReady, onChange func()) {
 	if exceptionsPath == "" || onChange == nil {
 		return
 	}
@@ -446,7 +450,7 @@ func watchExceptionsFile(ctx context.Context, exceptionsPath string, onChange fu
 	linkDir := filepath.Dir(cleanLink)
 	linkBaseKey := pathKey(filepath.Base(cleanLink))
 
-	watchedDirs := make(map[string]struct{})
+	watchedDirs := make(map[string]os.FileInfo)
 	var (
 		linkOnParent   bool
 		hasTarget      bool
@@ -457,7 +461,7 @@ func watchExceptionsFile(ctx context.Context, exceptionsPath string, onChange fu
 	)
 
 	syncWatches := func() bool {
-		desired := make(map[string]struct{}, 2)
+		desired := make(map[string]os.FileInfo, 2)
 
 		prevLinkOnParent := linkOnParent
 		prevTargetOnParent := targetOnParent
@@ -466,7 +470,10 @@ func watchExceptionsFile(ctx context.Context, exceptionsPath string, onChange fu
 		linkWatchDir, lOnParent := closestExistingDir(linkDir)
 		linkOnParent = lOnParent
 		if linkWatchDir != "" {
-			desired[canonical(linkWatchDir)] = struct{}{}
+			canonLinkWatchDir := canonical(linkWatchDir)
+			if info, statErr := os.Stat(canonLinkWatchDir); statErr == nil {
+				desired[canonLinkWatchDir] = info
+			}
 		}
 
 		resolved := resolveExceptionsTarget(cleanLink)
@@ -478,7 +485,10 @@ func watchExceptionsFile(ctx context.Context, exceptionsPath string, onChange fu
 			targetWatchDir, tOnParent := closestExistingDir(targetDir)
 			targetOnParent = tOnParent
 			if targetWatchDir != "" {
-				desired[canonical(targetWatchDir)] = struct{}{}
+				canonTargetWatchDir := canonical(targetWatchDir)
+				if info, statErr := os.Stat(canonTargetWatchDir); statErr == nil {
+					desired[canonTargetWatchDir] = info
+				}
 			}
 		} else {
 			hasTarget = false
@@ -494,24 +504,36 @@ func watchExceptionsFile(ctx context.Context, exceptionsPath string, onChange fu
 				delete(watchedDirs, dir)
 			}
 		}
-		for dir := range desired {
-			if _, already := watchedDirs[dir]; !already {
-				if err := watcher.Add(dir); err == nil {
-					watchedDirs[dir] = struct{}{}
+		reattachedDir := false
+		for dir, info := range desired {
+			if prevInfo, already := watchedDirs[dir]; already {
+				// If a watched directory was removed/recreated before this event was
+				// processed, replace the stale native watch bound to the old inode.
+				if prevInfo != nil && info != nil && os.SameFile(prevInfo, info) {
+					continue
 				}
+				_ = watcher.Remove(dir)
+				delete(watchedDirs, dir)
+				reattachedDir = true
+			}
+			if err := watcher.Add(dir); err == nil {
+				watchedDirs[dir] = info
 			}
 		}
 
 		newlyAttachedLink := !prevLinkOnParent && linkOnParent
 		newlyAttachedTarget := hasTarget && !prevTargetOnParent && targetOnParent
 		targetChanged := prevTargetPath != targetPath
-		return targetChanged || ((newlyAttachedLink || newlyAttachedTarget) && fileExists(cleanLink))
+		return targetChanged || ((newlyAttachedLink || newlyAttachedTarget || reattachedDir) && fileExists(cleanLink))
 	}
 
 	syncWatches()
 	if len(watchedDirs) == 0 {
 		logger.L().Ctx(ctx).Warning("could not find an existing ancestor directory to watch for exceptions file", helpers.String("path", exceptionsPath))
 		return
+	}
+	if onReady != nil {
+		onReady()
 	}
 
 	matchesFile := func(evName string) bool {

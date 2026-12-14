@@ -421,9 +421,14 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		// 2. Race: another process creates exceptions.json before the edit applies.
 		require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
 
+		root, err := os.OpenRoot(dir)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = root.Close() })
+		exceptionsURI := uriFromPath(exceptionsPath)
+
 		// 3. Per LSP 3.17, applying CreateFile without ignoreIfExists/overwrite on an
 		// existing file MUST fail and abort the WorkspaceEdit so the file is untouched.
-		err := applyWorkspaceDocumentChanges(t, staleDocChanges)
+		err = applyWorkspaceDocumentChanges(t, root, exceptionsURI, staleDocChanges)
 		require.Error(t, err, "stale CreateFile must fail when file already exists instead of concatenating JSON arrays")
 		afterAbort, readErr := os.ReadFile(exceptionsPath)
 		require.NoError(t, readErr)
@@ -441,7 +446,7 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		freshDocChanges := freshActions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
 		require.Len(t, freshDocChanges, 1, "recomputed edit for existing file must not emit CreateFile")
 
-		require.NoError(t, applyWorkspaceDocumentChanges(t, freshDocChanges))
+		require.NoError(t, applyWorkspaceDocumentChanges(t, root, exceptionsURI, freshDocChanges))
 		finalBytes, readErr := os.ReadFile(exceptionsPath)
 		require.NoError(t, readErr)
 		var policies []armotypes.PostureExceptionPolicy
@@ -633,7 +638,9 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		realExceptionsPath := filepath.Join(targetDir, "real-exceptions.json")
 		require.NoError(t, os.WriteFile(realExceptionsPath, []byte("[]\n"), 0o600))
 		linkExceptionsPath := filepath.Join(dir, "exceptions.json")
-		require.NoError(t, os.Symlink(realExceptionsPath, linkExceptionsPath))
+		if err := os.Symlink(realExceptionsPath, linkExceptionsPath); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
 
 		// Configure the LSP server with the symlink path while the editor opens the
 		// real target path with unsaved changes.
@@ -738,11 +745,14 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 		exceptionsPath := filepath.Join(dir, ".kubescape", "exceptions.json")
 
 		ctx, cancel := context.WithCancel(context.Background())
+		ready := make(chan struct{})
 		changed := make(chan struct{}, 8)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			watchExceptionsFile(ctx, exceptionsPath, func() {
+			watchExceptionsFileReady(ctx, exceptionsPath, func() {
+				close(ready)
+			}, func() {
 				select {
 				case changed <- struct{}{}:
 				default:
@@ -754,16 +764,41 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 			<-done
 		})
 
-		// Give the watcher a brief moment to attach to dir before creating .kubescape/.
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for exceptions watcher to attach")
+		}
 		require.NoError(t, os.MkdirAll(filepath.Dir(exceptionsPath), 0o750))
-		time.Sleep(50 * time.Millisecond)
 		require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
 
 		select {
 		case <-changed:
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for exceptions watcher callback after creating subdirectory and file")
+		}
+
+		// Remove .kubescape/, wait for the watcher event, then immediately recreate
+		// .kubescape/ and write exceptions.json to verify directory watches re-attach
+		// cleanly after removal and subsequent writes still trigger callbacks.
+		for len(changed) > 0 {
+			<-changed
+		}
+		require.NoError(t, os.RemoveAll(filepath.Dir(exceptionsPath)))
+		select {
+		case <-changed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for watcher callback after removing exceptions directory")
+		}
+		for len(changed) > 0 {
+			<-changed
+		}
+		require.NoError(t, os.MkdirAll(filepath.Dir(exceptionsPath), 0o750))
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte("[ ]\n"), 0o600))
+		select {
+		case <-changed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for watcher callback after writing exceptions.json inside recreated directory")
 		}
 	})
 
@@ -781,14 +816,19 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 		require.NoError(t, os.WriteFile(targetB, []byte("[]\n"), 0o600))
 
 		linkPath := filepath.Join(linkDir, "exceptions.json")
-		require.NoError(t, os.Symlink(targetA, linkPath))
+		if err := os.Symlink(targetA, linkPath); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
 
 		ctx, cancel := context.WithCancel(context.Background())
+		ready := make(chan struct{})
 		changed := make(chan struct{}, 16)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			watchExceptionsFile(ctx, linkPath, func() {
+			watchExceptionsFileReady(ctx, linkPath, func() {
+				close(ready)
+			}, func() {
 				select {
 				case changed <- struct{}{}:
 				default:
@@ -800,6 +840,12 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 			<-done
 		})
 
+		select {
+		case <-ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for exceptions symlink watcher to attach")
+		}
+
 		drain := func() {
 			for {
 				select {
@@ -809,9 +855,6 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 				}
 			}
 		}
-
-		time.Sleep(50 * time.Millisecond)
-		drain()
 
 		// 1. Direct write to the symlink target in another directory triggers callback.
 		require.NoError(t, os.WriteFile(targetA, []byte("[ ]\n"), 0o600))
@@ -823,19 +866,23 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 
 		// 2. Retarget the symlink to targetB in a third directory (atomic temp-link
 		// rename, as `ln -sfn` / editors do on POSIX filesystems).
-		time.Sleep(50 * time.Millisecond)
 		drain()
 		tmpLink := filepath.Join(linkDir, "exceptions.json.tmp")
 		require.NoError(t, os.Symlink(targetB, tmpLink))
-		require.NoError(t, os.Rename(tmpLink, linkPath))
+		if err := os.Rename(tmpLink, linkPath); err != nil {
+			// On Windows, replacing an existing symlink via Rename may fail;
+			// remove the old link first and then rename.
+			require.NoError(t, os.Remove(linkPath))
+			require.NoError(t, os.Rename(tmpLink, linkPath))
+		}
 		select {
 		case <-changed:
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for watcher callback after retargeting symlink")
 		}
 
-		// 3. Writing to the newly retargeted targetB also triggers callback.
-		time.Sleep(50 * time.Millisecond)
+		// 3. Writing to the newly retargeted targetB also triggers callback
+		// (syncWatches runs before onChange, so targetDirB is already watched).
 		drain()
 		require.NoError(t, os.WriteFile(targetB, []byte("[] \n"), 0o600))
 		select {
@@ -1027,24 +1074,23 @@ func offsetForPos(lines []lineSpan, line, char int) int {
 }
 
 // applyWorkspaceDocumentChanges simulates an LSP 3.17 client applying
-// WorkspaceEdit.documentChanges atomically: CreateFile fails if the file
-// already exists and neither overwrite nor ignoreIfExists is true, aborting
-// subsequent TextDocumentEdits.
-func applyWorkspaceDocumentChanges(t *testing.T, docChanges []any) error {
+// WorkspaceEdit.documentChanges atomically to exceptions.json inside root:
+// CreateFile fails if the file already exists and neither overwrite nor
+// ignoreIfExists is true, aborting subsequent TextDocumentEdits.
+func applyWorkspaceDocumentChanges(t *testing.T, root *os.Root, wantURI string, docChanges []any) error {
 	t.Helper()
+	const fileName = "exceptions.json"
 	for _, raw := range docChanges {
 		op := raw.(map[string]any)
 		if op["kind"] == "create" {
-			p, err := pathFromURI(op["uri"].(string))
-			if err != nil {
-				return err
-			}
+			require.Equal(t, wantURI, op["uri"])
 			opts, _ := op["options"].(map[string]any)
 			overwrite, _ := opts["overwrite"].(bool)
 			ignoreIfExists, _ := opts["ignoreIfExists"].(bool)
-			if fileExists(p) {
+			_, statErr := root.Stat(fileName)
+			if statErr == nil {
 				if overwrite {
-					if err := os.WriteFile(p, nil, 0o600); err != nil {
+					if err := root.WriteFile(fileName, nil, 0o600); err != nil {
 						return err
 					}
 					continue
@@ -1054,22 +1100,19 @@ func applyWorkspaceDocumentChanges(t *testing.T, docChanges []any) error {
 				}
 				return os.ErrExist
 			}
-			if err := os.WriteFile(p, nil, 0o600); err != nil {
+			if err := root.WriteFile(fileName, nil, 0o600); err != nil {
 				return err
 			}
 			continue
 		}
 		textDoc := op["textDocument"].(map[string]any)
-		p, err := pathFromURI(textDoc["uri"].(string))
-		if err != nil {
-			return err
-		}
-		data, err := os.ReadFile(p)
+		require.Equal(t, wantURI, textDoc["uri"])
+		data, err := root.ReadFile(fileName)
 		if err != nil {
 			return err
 		}
 		updated := applyTestEdits(string(data), op["edits"].([]any))
-		if err := os.WriteFile(p, []byte(updated), 0o600); err != nil {
+		if err := root.WriteFile(fileName, []byte(updated), 0o600); err != nil {
 			return err
 		}
 	}
