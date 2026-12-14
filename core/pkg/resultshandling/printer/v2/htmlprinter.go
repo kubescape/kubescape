@@ -113,6 +113,29 @@ func (hp *HtmlPrinter) PrintNextSteps() {
 
 }
 
+func newHTMLReportTemplate() *template.Template {
+	tplFuncMap := template.FuncMap{
+		"sum": func(nums ...int) int {
+			total := 0
+			for _, n := range nums {
+				total += n
+			}
+			return total
+		},
+		"riskScoreToInt":          cautils.RiskScoreToInt,
+		"lower":                   strings.ToLower,
+		"sortByNamespace":         sortHTMLResourceTableView,
+		"controlSeverityToString": apis.ControlSeverityToString,
+		"sortBySeverityName":      sortHTMLControlsBySeverityName,
+		"sortCVEsByRisk":          imageprinter.SortedCVEs,
+		"formatKEV":               imageprinter.FormatKEV,
+		"formatEPSS":              imageprinter.FormatEPSS,
+	}
+	return template.Must(
+		template.New("htmlReport").Funcs(tplFuncMap).Parse(reportTemplate),
+	)
+}
+
 // sortHTMLResourceTableView returns a copy of resourceTableView sorted deterministically:
 // primarily by Namespace ascending, then by Kind ascending, Name ascending, and ID ascending.
 func sortHTMLResourceTableView(resourceTableView ResourceTableView) ResourceTableView {
@@ -195,26 +218,7 @@ func (hp *HtmlPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.O
 		return fmt.Errorf("failed to print results, missing data")
 	}
 
-	tplFuncMap := template.FuncMap{
-		"sum": func(nums ...int) int {
-			total := 0
-			for _, n := range nums {
-				total += n
-			}
-			return total
-		},
-		"riskScoreToInt":          cautils.RiskScoreToInt,
-		"lower":                   strings.ToLower,
-		"sortByNamespace":         sortHTMLResourceTableView,
-		"controlSeverityToString": apis.ControlSeverityToString,
-		"sortBySeverityName":      sortHTMLControlsBySeverityName,
-		"sortCVEsByRisk":          imageprinter.SortedCVEs,
-		"formatKEV":               imageprinter.FormatKEV,
-		"formatEPSS":              imageprinter.FormatEPSS,
-	}
-	tpl := template.Must(
-		template.New("htmlReport").Funcs(tplFuncMap).Parse(reportTemplate),
-	)
+	tpl := newHTMLReportTemplate()
 
 	var resourceTableView ResourceTableView
 	var imageScanSummary *imageprinter.ImageScanSummary
