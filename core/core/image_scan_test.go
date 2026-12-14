@@ -1564,3 +1564,80 @@ func TestExpiredImageExceptionNoLongerWaivesVulnerability(t *testing.T) {
 	assert.NotContains(t, vulns, "CVE-2024-0001")
 	assert.Empty(t, severities)
 }
+
+func TestFindUnanchoredImageExceptionPatterns(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	policies := []VulnerabilitiesIgnorePolicy{
+		{
+			Kind:           "VulnerabilitiesIgnorePolicy",
+			ExpirationDate: "2026-06-01",
+			Targets: []Target{
+				{DesignatorType: "Attributes", Attributes: Attributes{ImageName: "expired-ignored"}},
+			},
+		},
+		{
+			Metadata: Metadata{Name: "unanchored"},
+			Kind:     "VulnerabilitiesIgnorePolicy",
+			Targets: []Target{
+				{
+					DesignatorType: "Attributes",
+					Attributes: Attributes{
+						Registry:     "docker.io",
+						Organization: "^library$",
+						ImageName:    "nginx",
+						ImageTag:     "^1.27",
+					},
+				},
+			},
+		},
+		{
+			Metadata: Metadata{Name: "anchored"},
+			Kind:     "VulnerabilitiesIgnorePolicy",
+			Targets: []Target{
+				{
+					DesignatorType: "Attributes",
+					Attributes: Attributes{
+						Registry:     "^docker\\.io$",
+						Organization: "^(nginx|redis)$",
+						ImageName:    "^(nginx$|redis$)",
+						ImageTag:     "",
+					},
+				},
+			},
+		},
+		{
+			Metadata: Metadata{Name: "regex-tricky"},
+			Kind:     "VulnerabilitiesIgnorePolicy",
+			Targets: []Target{
+				{
+					DesignatorType: "Attributes",
+					Attributes: Attributes{
+						Registry:  "^nginx$|redis$",
+						ImageName: "^nginx\\$",
+					},
+				},
+			},
+		},
+		{
+			Kind: "VulnerabilitiesIgnorePolicy",
+			Targets: []Target{
+				{
+					DesignatorType: "Attributes",
+					Attributes: Attributes{
+						ImageTag: "latest$",
+					},
+				},
+			},
+		},
+	}
+
+	got := findUnanchoredImageExceptionPatterns(policies, now)
+	assert.Equal(t, []unanchoredImageExceptionPattern{
+		{policy: "unanchored", targetIndex: 0, field: "registry", pattern: "docker.io"},
+		{policy: "unanchored", targetIndex: 0, field: "imageName", pattern: "nginx"},
+		{policy: "unanchored", targetIndex: 0, field: "imageTag", pattern: "^1.27"},
+		{policy: "regex-tricky", targetIndex: 0, field: "registry", pattern: "^nginx$|redis$"},
+		{policy: "regex-tricky", targetIndex: 0, field: "imageName", pattern: "^nginx\\$"},
+		{policy: "#4", targetIndex: 0, field: "imageTag", pattern: "latest$"},
+	}, got)
+}
