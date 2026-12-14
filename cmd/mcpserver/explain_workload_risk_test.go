@@ -661,6 +661,16 @@ func TestExplainWorkloadRiskHardening(t *testing.T) {
 		out = callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{old}}, objects, explainArgs("prod", "web", nil))
 		require.Empty(t, out.Hardening.Profiles[0].Suggestions)
 		require.Contains(t, out.Hardening.Profiles[0].Note, "has not been profiled yet")
+
+		// The old pods ran index.index.docker.io/acme/app:v1, which node-agent
+		// records as index.docker.io/acme/app:v1: the same name as the new
+		// Docker Hub image docker.io/acme/app:v1, written another way.
+		old.Spec.ImageTag = "index.docker.io/acme/app:v1"
+		d := deploymentWithContainer("prod", "web")
+		_ = unstructured.SetNestedSlice(d.Object, []any{map[string]any{"name": "app", "image": "docker.io/acme/app:v1"}}, "spec", "template", "spec", "containers")
+		out = callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{old}}, []runtime.Object{d}, explainArgs("prod", "web", nil))
+		require.Empty(t, out.Hardening.Profiles[0].Suggestions)
+		require.Contains(t, out.Hardening.Profiles[0].Note, "may have been learned from another image")
 	})
 
 	t.Run("profile without its image", func(t *testing.T) {
@@ -723,6 +733,8 @@ func TestExplainWorkloadRiskHardening(t *testing.T) {
 		for recordedFrom, recorded := range map[string]string{
 			"ghcr.io/acme/index.docker.io-app:v1": "ghcr.io/acme/docker.io-app:v1",
 			"ghcr.io/acme/app:index.docker.io":    "ghcr.io/acme/app:docker.io",
+			"index.index.docker.io/acme/app:v1":   "index.docker.io/acme/app:v1",
+			"index.docker.io:5000/acme/app:v1":    "docker.io:5000/acme/app:v1",
 		} {
 			live := recorded
 			d := deploymentWithContainer("prod", "web")
@@ -751,6 +763,16 @@ func TestExplainWorkloadRiskHardening(t *testing.T) {
 		out = callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{p}}, []runtime.Object{d}, explainArgs("prod", "web", nil))
 		require.Empty(t, out.Hardening.Profiles[0].Suggestions)
 		require.Contains(t, out.Hardening.Profiles[0].Note, "may have been learned from another image")
+
+		// Without an imageID, the digest in the recorded image is used.
+		p.Spec.ImageID = ""
+		out = callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{p}}, []runtime.Object{d}, explainArgs("prod", "web", nil))
+		require.Empty(t, out.Hardening.Profiles[0].Note)
+		require.Len(t, out.Hardening.Profiles[0].Suggestions, 2)
+		p.Spec.ImageTag = "ghcr.io/acme/docker.io-app@sha256:" + strings.Repeat("c", 64)
+		out = callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{p}}, []runtime.Object{d}, explainArgs("prod", "web", nil))
+		require.Empty(t, out.Hardening.Profiles[0].Suggestions)
+		require.NotEmpty(t, out.Hardening.Profiles[0].Note)
 	})
 
 	t.Run("no profile", func(t *testing.T) {

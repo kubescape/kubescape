@@ -530,35 +530,42 @@ func profileImageNote(profileImage, profileImageID, liveImage, container string)
 		return fmt.Sprintf("container %q names no image in the live workload, so it is not known whether the profile describes it; it was not compared", container)
 	case normalizedImage(profileImage) != normalizedImage(liveImage):
 		return fmt.Sprintf("the profile was recorded for image %q, but the container now runs %q (a rollout may be in progress, or the new image has not been profiled yet), so it was not compared", profileImage, liveImage)
-	case imageTagMayBeRewritten(profileImage) && !sameDigest(profileImageID, liveImage):
-		return fmt.Sprintf("the profile's image %q may have been learned from another image: node-agent records \"index.docker.io\" anywhere in an image name as \"docker.io\", so two images can be recorded the same way; it was not compared (an image pinned by digest is compared by the profile's imageID)", profileImage)
+	case imageTagMayBeRewritten(profileImage) && !sameDigest(profileImageID, profileImage, liveImage):
+		return fmt.Sprintf("the profile's image %q may have been learned from another image: node-agent versions before kubescape/node-agent#1286 record \"index.docker.io\" anywhere in an image name as \"docker.io\", so two images can be recorded the same way; it was not compared (an image pinned by digest is compared by its digest)", profileImage)
 	}
 	return ""
 }
 
 // imageTagMayBeRewritten says whether a profile's imageTag can name another
-// image than the one it was learned from. node-agent records an image as its
+// image than the one it was learned from. node-agent recorded an image as its
 // full name with the first "index.docker.io" written as "docker.io", wherever
-// it is, so a tag with "docker.io" after its registry may come from an image
-// that had "index.docker.io" there (kubescape/node-agent normalizeImageName).
-// A tag that starts with Docker Hub's registry had its rename there, so the
-// rest of it is as written.
+// it was (normalizeImageName before kubescape/node-agent#1286, which renames
+// only the registry; profiles recorded earlier keep their tags). A Docker Hub
+// image's full name starts with "index.docker.io/", so it is recorded as
+// "docker.io/..." with the rest as written, and no other image is recorded
+// that way. Any other tag with "docker.io" in it, "index.docker.io/..."
+// included (recorded from "index.index.docker.io/..."), may come from an
+// image that had "index.docker.io" there.
 func imageTagMayBeRewritten(tag string) bool {
-	if strings.HasPrefix(tag, "docker.io/") || strings.HasPrefix(tag, "index.docker.io/") {
-		return false
-	}
-	return strings.Contains(tag, "docker.io")
+	return !strings.HasPrefix(tag, "docker.io/") && strings.Contains(tag, "docker.io")
 }
 
-// sameDigest says whether the live image is pinned by a digest that the
-// profile's imageID, as the container runtime reported it, ends with.
-func sameDigest(profileImageID, liveImage string) bool {
+// sameDigest says whether the live image is pinned by the digest the
+// profile was learned from: the digest its imageID, as the container
+// runtime reported it, ends with, or, without an imageID, the digest its
+// recorded image ends with. A digest names an image's contents, whatever
+// name they had.
+func sameDigest(profileImageID, profileImage, liveImage string) bool {
 	ref, err := name.NewDigest(liveImage)
-	if err != nil || profileImageID == "" {
+	if err != nil {
 		return false
 	}
+	recorded := profileImageID
+	if recorded == "" {
+		recorded = profileImage
+	}
 	digest := ref.DigestStr()
-	return profileImageID == digest || strings.HasSuffix(profileImageID, "@"+digest)
+	return recorded == digest || strings.HasSuffix(recorded, "@"+digest)
 }
 
 // normalizedImage writes an image reference the way node-agent records it in
