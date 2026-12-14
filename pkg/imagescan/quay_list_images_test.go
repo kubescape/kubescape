@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -121,7 +122,167 @@ func TestQuayAdaptor_ListImages_Pagination(t *testing.T) {
 		host + "/testorg/zeta:v2",
 	}, images)
 }
+func TestQuayAdaptor_ListImagesWithFilters(t *testing.T) {
+	tests := []struct {
+		name         string
+		filters      RegistryFilters
+		wantImages   []string
+		wantBackend  int32
+		wantFrontend int32
+	}{
+		{
+			name: "no filters",
+			wantImages: []string{
+				"/testorg/backend-api:latest",
+				"/testorg/backend-api:v1.0",
+				"/testorg/backend-api:v2.0",
+				"/testorg/frontend-web:latest",
+				"/testorg/frontend-web:v2.1",
+			},
+			wantBackend:  2,
+			wantFrontend: 1,
+		},
+		{
+			name:    "package filter only",
+			filters: RegistryFilters{Package: "backend-*"},
+			wantImages: []string{
+				"/testorg/backend-api:latest",
+				"/testorg/backend-api:v1.0",
+				"/testorg/backend-api:v2.0",
+			},
+			wantBackend: 2,
+		},
+		{
+			name:    "tag filter only",
+			filters: RegistryFilters{Tag: "v2.*"},
+			wantImages: []string{
+				"/testorg/backend-api:v2.0",
+				"/testorg/frontend-web:v2.1",
+			},
+			wantBackend:  2,
+			wantFrontend: 1,
+		},
+		{
+			name: "combined filters",
+			filters: RegistryFilters{
+				Package: "backend-*",
+				Tag:     "v2.*",
+			},
+			wantImages: []string{
+				"/testorg/backend-api:v2.0",
+			},
+			wantBackend: 2,
+		},
+		{
+			name:    "no matching packages",
+			filters: RegistryFilters{Package: "missing-*"},
+		},
+		{
+			name:         "no matching tags",
+			filters:      RegistryFilters{Tag: "v9.*"},
+			wantBackend:  2,
+			wantFrontend: 1,
+		},
+	}
 
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var repositoryRequests atomic.Int32
+			var backendRequests atomic.Int32
+			var frontendRequests atomic.Int32
+
+			adaptor, host := newQuayListTestAdaptor(t,
+				func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/api/v1/repository":
+						repositoryRequests.Add(1)
+
+						switch r.URL.Query().Get("next_page") {
+						case "":
+							_, _ = w.Write([]byte(`{
+								"repositories":[{"name":"frontend-web"}],
+								"next_page":"next-token"
+							}`))
+						case "next-token":
+							_, _ = w.Write([]byte(`{
+								"repositories":[{"name":"backend-api"}],
+								"next_page":""
+							}`))
+						default:
+							http.Error(w, "unexpected repository page", 400)
+						}
+
+					case "/api/v1/repository/testorg/backend-api/tag/":
+						backendRequests.Add(1)
+
+						switch r.URL.Query().Get("page") {
+						case "1":
+							_, _ = w.Write([]byte(`{
+								"tags":[
+									{"name":"latest"},
+									{"name":"v1.0"},
+									{"name":""}
+								],
+								"has_additional":true
+							}`))
+						case "2":
+							_, _ = w.Write([]byte(`{
+								"tags":[
+									{"name":"v2.0"},
+									{"name":"v2.0"},
+									{"name":"latest"}
+								],
+								"has_additional":false
+							}`))
+						default:
+							http.Error(w, "unexpected tag page", 400)
+						}
+
+					case "/api/v1/repository/testorg/frontend-web/tag/":
+						frontendRequests.Add(1)
+
+						assert.Equal(t, "1", r.URL.Query().Get("page"))
+
+						_, _ = w.Write([]byte(`{
+							"tags":[
+								{"name":"v2.1"},
+								{"name":"latest"}
+							],
+							"has_additional":false
+						}`))
+
+					default:
+						http.NotFound(w, r)
+					}
+				},
+			)
+			defer func() { _ = adaptor.Destroy() }()
+
+			images, err := adaptor.ListImagesWithFilters(
+				context.Background(),
+				"testorg",
+				tt.filters,
+			)
+
+			require.NoError(t, err)
+
+			var expected []string
+			for _, image := range tt.wantImages {
+				expected = append(expected, host+image)
+			}
+
+			if len(expected) == 0 {
+				assert.Empty(t, images)
+			} else {
+				assert.Equal(t, expected, images)
+			}
+
+			assert.Equal(t, int32(2), repositoryRequests.Load())
+			assert.Equal(t, tt.wantBackend, backendRequests.Load())
+			assert.Equal(t, tt.wantFrontend, frontendRequests.Load())
+		})
+	}
+}
 func TestQuayAdaptor_ListImages_RepositoryFailure(t *testing.T) {
 	adaptor, _ := newQuayListTestAdaptor(t,
 		func(w http.ResponseWriter, r *http.Request) {

@@ -25,7 +25,11 @@ var (
 
   # Scan several images in a single run, sharing one vulnerability database load
   %[1]s scan image "nginx:1.27" "redis:7" "postgres:16"
+  # Scan matching packages and tags from a GHCR organization
+  %[1]s scan image --registry ghcr --org acme --package-filter "backend-*" --tag-filter "v2.*"
 
+  # Scan matching repositories and tags from a Quay organization
+  %[1]s scan image --registry quay --org acme --package-filter "backend-*" --tag-filter "v2.*"
   # Scan several images with four concurrent workers
   %[1]s scan image "nginx:1.27" "redis:7" --image-scan-concurrency 4
 
@@ -50,11 +54,15 @@ var (
 // getImageCmd returns the scan image command
 func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command {
 	var registryProvider, registryOrg, registryUser string
+	var registryFilters imagescan.RegistryFilters
 	cmd := &cobra.Command{
 		Use:     "image <image>:<tag> [<image>:<tag>...] [flags]",
 		Short:   "Scan one or more images for vulnerabilities",
 		Example: imageExample,
 		Args: func(cmd *cobra.Command, args []string) error {
+			if err := validateRegistryFilters(registryProvider, registryFilters); err != nil {
+				return err
+			}
 			return validateImageCmdInputs(args, registryProvider, registryOrg, registryUser)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -66,6 +74,9 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			defer cancel()
 
 			if err := validateImageCmdInputs(args, registryProvider, registryOrg, registryUser); err != nil {
+				return err
+			}
+			if err := validateRegistryFilters(registryProvider, registryFilters); err != nil {
 				return err
 			}
 
@@ -228,7 +239,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 
 			images := normalizeImageArgs(args)
 			if strings.TrimSpace(registryProvider) != "" {
-				enumerated, err := enumerateRegistryImages(ctx, registryProvider, registryOrg, registryUser, credentials)
+				enumerated, err := enumerateRegistryImages(ctx, registryProvider, registryOrg, registryUser, credentials, registryFilters)
 				if err != nil {
 					return err
 				}
@@ -273,10 +284,18 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 	cmd.Flags().StringVar(&registryProvider, "registry", "", "Container registry provider to enumerate images from (e.g. ghcr)")
 	cmd.Flags().StringVar(&registryOrg, "org", "", "Organization or namespace to enumerate when --registry is set")
 	cmd.Flags().StringVar(&registryUser, "user", "", "User account to enumerate when --registry is set")
-
+	cmd.Flags().StringVar(&registryFilters.Package, "package-filter", "", "Glob pattern for package names when --registry is set")
+	cmd.Flags().StringVar(&registryFilters.Tag, "tag-filter", "", "Glob pattern for image tags when --registry is set")
 	return cmd
 }
+func validateRegistryFilters(provider string, filters imagescan.RegistryFilters) error {
+	if strings.TrimSpace(provider) == "" &&
+		(filters.Package != "" || filters.Tag != "") {
+		return errors.New("--package-filter and --tag-filter require --registry")
+	}
 
+	return filters.Validate()
+}
 func validateImageCmdInputs(args []string, registryProvider, registryOrg, registryUser string) error {
 	reg := strings.TrimSpace(registryProvider)
 	org := strings.TrimSpace(registryOrg)
@@ -346,7 +365,7 @@ func isGHCRProvider(provider string) bool {
 	}
 }
 
-func enumerateRegistryImages(ctx context.Context, provider, org, user string, credentials shared.ImageCredentials) ([]string, error) {
+func enumerateRegistryImages(ctx context.Context, provider, org, user string, credentials shared.ImageCredentials, filters imagescan.RegistryFilters) ([]string, error) {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "ghcr", "ghcr.io":
 		adaptor := ghcrAdaptorFactory()
@@ -363,11 +382,14 @@ func enumerateRegistryImages(ctx context.Context, provider, org, user string, cr
 		if owner == "" {
 			owner, isOrg = strings.TrimSpace(user), false
 		}
-		images, err := adaptor.ListImages(ctx, owner, isOrg)
+		images, err := adaptor.ListImagesWithFilters(ctx, owner, isOrg, filters)
 		if err != nil {
 			return nil, err
 		}
 		if len(images) == 0 {
+			if filters.Package != "" || filters.Tag != "" {
+				return nil, fmt.Errorf("no images match the supplied filters in ghcr for %q (package-filter=%q, tag-filter=%q)", owner, filters.Package, filters.Tag)
+			}
 			return nil, fmt.Errorf("no tagged images found in ghcr for %q", owner)
 		}
 		return images, nil
@@ -382,11 +404,14 @@ func enumerateRegistryImages(ctx context.Context, provider, org, user string, cr
 		}); err != nil {
 			return nil, err
 		}
-		images, err := adaptor.ListImages(ctx, strings.TrimSpace(org))
+		images, err := adaptor.ListImagesWithFilters(ctx, strings.TrimSpace(org), filters)
 		if err != nil {
 			return nil, err
 		}
 		if len(images) == 0 {
+			if filters.Package != "" || filters.Tag != "" {
+				return nil, fmt.Errorf("no images match the supplied filters in quay for %q (package-filter=%q, tag-filter=%q)", strings.TrimSpace(org), filters.Package, filters.Tag)
+			}
 			return nil, fmt.Errorf("no tagged images found in quay for %q", strings.TrimSpace(org))
 		}
 		return images, nil

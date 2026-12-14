@@ -28,6 +28,14 @@ type quayTagListResponse struct {
 // ListImages enumerates all active tagged container image references
 // (e.g. quay.io/org/repo:tag) for the given Quay organization/namespace.
 func (a *QuayAdaptor) ListImages(ctx context.Context, org string) ([]string, error) {
+	return a.ListImagesWithFilters(ctx, org, RegistryFilters{})
+}
+
+// ListImagesWithFilters enumerates active tagged images matching the supplied filters.
+func (a *QuayAdaptor) ListImagesWithFilters(ctx context.Context, org string, filters RegistryFilters) ([]string, error) {
+	if err := filters.Validate(); err != nil {
+		return nil, err
+	}
 	a.mu.RLock()
 	client := a.client
 	host := a.registryHost
@@ -76,6 +84,9 @@ func (a *QuayAdaptor) ListImages(ctx context.Context, org string) ([]string, err
 	seen := make(map[string]struct{})
 	var images []string
 	for _, repo := range repos {
+		if !filters.MatchesPackage(repo) {
+			continue
+		}
 		for page := 1; ; page++ {
 			path := fmt.Sprintf("/api/v1/repository/%s/%s/tag/?onlyActiveTags=true&limit=100&page=%d",
 				url.PathEscape(org), url.PathEscape(repo), page)
@@ -89,7 +100,7 @@ func (a *QuayAdaptor) ListImages(ctx context.Context, org string) ([]string, err
 			}
 			for _, t := range resp.Tags {
 				tag := strings.TrimSpace(t.Name)
-				if tag == "" {
+				if tag == "" || !filters.MatchesTag(tag) {
 					continue
 				}
 				ref := fmt.Sprintf("%s/%s/%s:%s", host, org, repo, tag)

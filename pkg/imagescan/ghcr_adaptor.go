@@ -332,6 +332,15 @@ func (a *GHCRAdaptor) isAuthenticatedUserWithSession(ctx context.Context, sess g
 // ListImages enumerates all tagged container image references (e.g. ghcr.io/org/pkg:tag)
 // for the given organization or user, skipping untagged versions.
 func (a *GHCRAdaptor) ListImages(ctx context.Context, owner string, isOrg bool) ([]string, error) {
+	return a.ListImagesWithFilters(ctx, owner, isOrg, RegistryFilters{})
+}
+
+// ListImagesWithFilters enumerates tagged images matching the supplied filters.
+func (a *GHCRAdaptor) ListImagesWithFilters(ctx context.Context, owner string, isOrg bool, filters RegistryFilters) ([]string, error) {
+	if err := filters.Validate(); err != nil {
+		return nil, err
+	}
+
 	sess, err := a.sessionSnapshot()
 	if err != nil {
 		return nil, err
@@ -355,6 +364,9 @@ func (a *GHCRAdaptor) ListImages(ctx context.Context, owner string, isOrg bool) 
 	seen := make(map[string]struct{})
 	var images []string
 	for _, pkg := range pkgs {
+		if !filters.MatchesPackage(pkg.Name) {
+			continue
+		}
 		versions, err := a.listPackageVersionsWithSession(ctx, sess, owner, isOrg, pkg.Name, useAuthUserRoute)
 		if err != nil {
 			return nil, err
@@ -362,7 +374,7 @@ func (a *GHCRAdaptor) ListImages(ctx context.Context, owner string, isOrg bool) 
 		for _, ver := range versions {
 			for _, tag := range ver.Metadata.Container.Tags {
 				tag = strings.TrimSpace(tag)
-				if tag == "" {
+				if tag == "" || !filters.MatchesTag(tag) {
 					continue
 				}
 				ref := fmt.Sprintf("%s/%s/%s:%s", sess.registryHost, owner, pkg.Name, tag)
