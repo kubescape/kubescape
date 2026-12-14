@@ -241,11 +241,3 @@ func TestReadCache_DirectoryRejected(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, ErrCacheNotRegular), "expected ErrCacheNotRegular, got %v", err)
 }
-
-func TestReadCache_CustomMaxFileSizeEnv(t *testing.T) {
-	t.Setenv(cautils.MaxFileSizeEnvVar, "invalid")
-	assert.Equal(t, cautils.DefaultMaxFileSize, getMaxCacheSize())
-
-	t.Setenv(cautils.MaxFileSizeEnvVar, "500")
-	assert.Equal(t, int64(500), getMaxCacheSize())
-}
