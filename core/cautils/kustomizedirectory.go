@@ -350,6 +350,11 @@ func collectKustomizeInputOwnership(
 		if !ok {
 			continue
 		}
+		// Resource files may be named Kustomization without being builds.
+		if !isDir(candidate) {
+			appendUniquePath(normalizePath(candidate), seenSourcePaths, &ownership.SourcePaths)
+			continue
+		}
 		childKustomization := selectedKustomizationFile(candidate)
 		if childKustomization == "" {
 			appendUniquePath(normalizePath(candidate), seenSourcePaths, &ownership.SourcePaths)

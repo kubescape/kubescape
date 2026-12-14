@@ -2,6 +2,7 @@ package cautils
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -134,6 +135,59 @@ fieldSpecs:
 	require.Len(t, result.Skipped, 1)
 	assert.Equal(t, nested, result.Skipped[0].Path)
 	assert.True(t, result.OwnsPlainFile(filepath.Join(nested, "Kustomization")))
+}
+
+func TestLoadResourcesFromKustomizeDirectories_TransformerDirectoryOwnsResourceFile(t *testing.T) {
+	root := t.TempDir()
+	scan := filepath.Join(root, "scan")
+	app := filepath.Join(scan, "app")
+	transformer := filepath.Join(root, "transformer")
+	plugin := filepath.Join(transformer, "nested", "Kustomization")
+	writeKustomizeFixture(t, app, "deployment.yaml", kustomizeSkipDeployment)
+	writeKustomizeFixture(t, app, "kustomization.yaml", "resources:\n- deployment.yaml\ntransformers:\n- ../../transformer\n")
+	writeKustomizeFixture(t, transformer, "kustomization.yaml", "resources:\n- nested/Kustomization\n")
+	writeKustomizeFixture(t, filepath.Dir(plugin), filepath.Base(plugin), `apiVersion: builtin
+kind: PrefixTransformer
+metadata:
+  name: prefix
+prefix: prod-
+fieldSpecs:
+- path: metadata/name
+`)
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		scan func() (KustomizeRenderResult, error)
+	}{
+		{"folder", func() (KustomizeRenderResult, error) { return LoadResourcesFromKustomizeDirectories(ctx, scan) }},
+		{"filtered folder", func() (KustomizeRenderResult, error) {
+			return LoadResourcesFromKustomizeDirectoriesFiltered(ctx, scan, nil, root)
+		}},
+		{"explicit workspace app", func() (KustomizeRenderResult, error) {
+			return LoadResourcesFromKustomizeDirectoriesFiltered(ctx, app, nil, root)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := tc.scan()
+			output := struct {
+				Names      []string `json:"workloads"`
+				Skipped    int      `json:"skipped"`
+				OwnsPlugin bool     `json:"ownsPluginFile"`
+				ScanError  bool     `json:"scanError"`
+			}{Names: []string{}, Skipped: len(result.Skipped), OwnsPlugin: result.OwnsPlainFile(plugin), ScanError: err != nil}
+			for _, workload := range result.SourceToWorkloads[app] {
+				output.Names = append(output.Names, workload.GetName())
+			}
+			evidence, marshalErr := json.Marshal(output)
+			require.NoError(t, marshalErr)
+			t.Log(string(evidence))
+			assert.NoError(t, err)
+			assert.Equal(t, []string{"prod-web"}, output.Names)
+			assert.Empty(t, result.Skipped)
+			assert.True(t, output.OwnsPlugin, "the transformer plugin is a source file, not a build")
+		})
+	}
 }
 
 func TestLoadResourcesFromKustomizeDirectories_GeneratorDataDoesNotCoverNestedFailure(t *testing.T) {
