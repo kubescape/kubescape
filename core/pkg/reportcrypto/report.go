@@ -1199,6 +1199,11 @@ var (
 	// valid or not, a word and a comma with no space after it, or one or two
 	// words and the closing bracket.
 	payloadStart = regexp.MustCompile(`^(?:[A-Za-z0-9+/]+=+(?:[^A-Za-z0-9+/=]|$)|[^\s,\]]+,[^\s]|[\w+/=-]+\s*(?:,\s*[\w+/=-]+\s*)?\])`)
+	// wrappedPayload matches a payload that had spaces or line breaks in it, once
+	// they are removed: a padded word and a comma or the end, or text with one
+	// comma or padding and the closing bracket. Padding further on in plain text,
+	// such as "a = b, c", does not match.
+	wrappedPayload = regexp.MustCompile("^(?:[A-Za-z0-9+/]+=+(?:,|$)|[^,\\[\\]\"'`]+[,=][^,\\[\\]\"'`]*\\])")
 	// spacedPayload matches the start of a payload that had spaces or line breaks
 	// in it, once they are removed, and captures its nonce. An encoded nonce is
 	// always 16 characters.
@@ -1224,7 +1229,11 @@ func isBareMarker(tail string) bool {
 	if payloadStart.MatchString(text) {
 		return false
 	}
-	spaced := spacedPayload.FindStringSubmatch(strings.Join(strings.Fields(text), ""))
+	joined := strings.Join(strings.Fields(text), "")
+	if wrappedPayload.MatchString(joined) {
+		return false
+	}
+	spaced := spacedPayload.FindStringSubmatch(joined)
 	// The nonce decides on its own, so text after it cannot hide it. The rest
 	// counts too, because a random nonce can look like a word.
 	return spaced == nil || !looksRandom(spaced[1]) && !looksRandom(spaced[0])

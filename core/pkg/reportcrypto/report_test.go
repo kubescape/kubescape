@@ -336,6 +336,11 @@ func TestDecryptReportRejectsLeftoverCiphertext(t *testing.T) {
 			value: "ENC[AES256_GCM, bm9uY2U===]",
 		},
 		{
+			name:  "padded ciphertext wrapped within the nonce",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, bm9u\nY2U=,YWJj]",
+		},
+		{
 			name:  "ciphertext with whitespace and a nonce with few digits",
 			field: "futureEncryptedField",
 			value: "ENC[AES256_GCM, abcdefghijklmn1A, abcdefghijklmnopqrstuv]",
@@ -1229,6 +1234,15 @@ func TestHasReportCiphertextRejectsDamagedValuesAfterPlainText(t *testing.T) {
 		{"comma missing", " " + nonce + "Zm9vYmFyMTIzNDU2Nzg5MGFi]"},
 		{"comma missing, wrapped", "\nq83vEj\nRWeJCr\nze8BZm\n9vYmFy]"},
 		{"characters after the padding", " bm9uY2U=YWJj]"},
+		{"padded value, wrapped in the nonce", " bm9u\nY2U=,YWJj]"},
+		{"padded value, wrapped in every part", "\r\nbm\r\n9uY2\r\nU=\r\n,YW\r\nJj\r\n]"},
+		{"padded value, wrapped before the padding", " bm9uY2U\n=,YWJj]"},
+		{"padded value, wrapped and cut off", " bm9u\nY2U="},
+		{"padded value, wrapped and cut off in the ciphertext", " bm9u\nY2U=,YW"},
+		{"excess padding, wrapped", " bm9u\nY2U===]"},
+		{"characters after the padding, wrapped", " bm9u\nY2U=YWJj]"},
+		{"short damaged value, wrapped", " bm9u\nY2U,abc-def]"},
+		{"invalid character, wrapped", " bm9u\nY2*U=,YWJj]"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1317,6 +1331,18 @@ func TestHasReportCiphertextAcceptsPlaintextAndSOPSValues(t *testing.T) {
 		{
 			name:  "marker followed by a field and value",
 			value: "ENC[AES256_GCM, marker readOnlyRootFilesystem=true, and more",
+		},
+		{
+			name:  "marker followed by spaces around an equals sign",
+			value: "ENC[AES256_GCM,\nmarker with replicas = 3, and more",
+		},
+		{
+			name:  "marker followed by text, a comma and a bracket pair",
+			value: "ENC[AES256_GCM,\nplain text, more [docs]",
+		},
+		{
+			name:  "marker in a list of strings",
+			value: `args ["ENC[AES256_GCM,", "x=y"]`,
 		},
 		{
 			name:  "marker followed by 16 letters and a comma",
