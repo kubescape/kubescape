@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/mocks"
+	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/resources"
@@ -455,9 +456,19 @@ func TestProcess_WholeClusterControl_NoMatchers_FailsClosed(t *testing.T) {
 
 	t.Run("process projected policy", func(t *testing.T) {
 		k8sResources, allResources := saTokenBindingFixture()
+		var serviceObject map[string]any
+		require.NoError(t, json.Unmarshal([]byte(`{"apiVersion":"v1","kind":"Service","metadata":{"name":"app","namespace":"ns-a"},"spec":{"selector":{"app":"app"},"ports":[{"port":80}]}}`), &serviceObject))
+		service := workloadinterface.NewWorkloadObj(serviceObject)
+		allResources[service.GetID()] = service
+		k8sResources["/v1/services"] = []string{service.GetID()}
+
 		sessionObj := cautils.NewOPASessionObjMock()
 		sessionObj.K8SResources = k8sResources
 		sessionObj.AllResources = allResources
+		if sessionObj.ListedGVRs == nil {
+			sessionObj.ListedGVRs = map[string]bool{}
+		}
+		sessionObj.ListedGVRs["/v1/services"] = true
 		opap := NewOPAProcessor(sessionObj, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
 		opap.AllPolicies = policies
 		opap.SetWholeClusterPolicy(cautils.WholeClusterPolicyProjected)
@@ -476,6 +487,11 @@ func TestProcess_WholeClusterControl_NoMatchers_FailsClosed(t *testing.T) {
 			}
 		}
 		assert.True(t, found, "control without matchers must be in NotEvaluatedControls (fail closed)")
+
+		runtime := attackscenario.NewKubescapeRuntimeWithInputs(sessionObj, attackscenario.RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
+		domain := runtime.Domain("posture.serviceControls", 10)
+		assert.False(t, domain.Complete, "matcher-less applicability must remain unknown to the runtime")
+		assert.Equal(t, "posture_service_control_not_evaluated", domain.Reason)
 	})
 
 	t.Run("process verify policy", func(t *testing.T) {

@@ -3,6 +3,7 @@ package patch
 import (
 	"bytes"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -140,6 +141,10 @@ func Test_validateImagePatchInfo_Image(t *testing.T) {
 }
 
 func Test_validateImagePatchInfo_OutputModeNormalization(t *testing.T) {
+	// Output validation rejects an OCI path that is an existing directory, so
+	// the success case must not use a fixed path an unrelated /tmp/out.tar
+	// directory on the host could shadow.
+	ociPath := filepath.Join(t.TempDir(), "out.tar")
 	tests := []struct {
 		name        string
 		mode        string
@@ -156,7 +161,7 @@ func Test_validateImagePatchInfo_OutputModeNormalization(t *testing.T) {
 		{
 			name:     "oci uppercase",
 			mode:     "OCI",
-			path:     "/tmp/out.tar",
+			path:     ociPath,
 			wantMode: "oci",
 		},
 		{
@@ -583,6 +588,19 @@ func Test_validateImagePatchInfo_PaddedTagTrimmed(t *testing.T) {
 	assert.Equal(t, "custom-tag", patchInfo.PatchedImageTag)
 }
 
+func Test_validateImagePatchInfo_InvalidTagCharset(t *testing.T) {
+	patchInfo := &metav1.PatchInfo{
+		Image:           "nginx:1.22",
+		Timeout:         testPatchTimeout,
+		PatchedImageTag: "my tag",
+		OutputMode:      "docker",
+	}
+
+	err := validateImagePatchInfo(patchInfo)
+
+	assert.EqualError(t, err, `tag "my tag" is not a valid image tag`)
+}
+
 func Test_validateImagePatchInfo_GeneratedTagLengthBoundary(t *testing.T) {
 	t.Run("accepts_120_char_source_tag_yielding_128_char_default_tag", func(t *testing.T) {
 		sourceTag := strings.Repeat("0", 120)
@@ -860,6 +878,14 @@ func TestGetPatchCmd_WhitespaceFlags(t *testing.T) {
 		err := cmd.Execute()
 		require.Error(t, err)
 		assert.Equal(t, "--tag cannot be empty or whitespace", err.Error())
+	})
+
+	t.Run("rejects_tag_with_invalid_charset", func(t *testing.T) {
+		cmd := GetPatchCmd(mockKubescape)
+		cmd.SetArgs([]string{"--image", "nginx:1.22", "--tag", "my tag"})
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Equal(t, `--tag "my tag" is not a valid image tag`, err.Error())
 	})
 
 	t.Run("retains_default_when_tag_is_omitted", func(t *testing.T) {

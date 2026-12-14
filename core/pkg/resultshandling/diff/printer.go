@@ -4,44 +4,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/jwalton/gchalk"
 	tableprinterutils "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/utils"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
-	"github.com/mattn/go-isatty"
 	"sigs.k8s.io/yaml"
 )
 
-var (
-	isTerminal       = isatty.IsTerminal
-	isCygwinTerminal = isatty.IsCygwinTerminal
-)
-
-func shouldColor(w io.Writer) bool {
-	if _, set := os.LookupEnv("NO_COLOR"); set {
-		return false
-	}
-	if gchalk.GetLevel() == gchalk.LevelNone {
-		return false
-	}
-	if f, ok := w.(*os.File); ok {
-		if os.Getenv("FORCE_COLOR") != "" && os.Getenv("FORCE_COLOR") != "0" {
-			return true
-		}
-		return isTerminal(f.Fd()) || isCygwinTerminal(f.Fd())
-	}
-	return true
-}
-
 // PrintPretty writes a human-readable diff summary to w.
 func PrintPretty(w io.Writer, cs *ChangeSet) error {
-	colored := shouldColor(w)
+	colored := termcolor.Enabled(w)
+	chalk := termcolor.Builder(colored)
 	for _, warning := range cs.Warnings {
 		warnLabel := "WARNING:"
 		if colored {
-			warnLabel = gchalk.WithBrightYellow().Bold("WARNING:")
+			warnLabel = chalk.WithBrightYellow().Bold("WARNING:")
 		}
 		if _, err := fmt.Fprintf(w, "%s %s\n", warnLabel, warning); err != nil {
 			return err
@@ -74,19 +53,20 @@ func PrintPretty(w io.Writer, cs *ChangeSet) error {
 }
 
 func formatSummaryCount(count int, prefix string, colored bool) string {
+	chalk := termcolor.Builder(colored)
 	formatted := fmt.Sprintf("%d", count)
 	if !colored {
 		return formatted
 	}
 	switch prefix {
 	case "+":
-		return gchalk.WithBrightRed().Bold(formatted)
+		return chalk.WithBrightRed().Bold(formatted)
 	case "-":
-		return gchalk.WithBrightGreen().Bold(formatted)
+		return chalk.WithBrightGreen().Bold(formatted)
 	case "?":
-		return gchalk.WithBrightYellow().Bold(formatted)
+		return chalk.WithBrightYellow().Bold(formatted)
 	default:
-		return gchalk.Bold(formatted)
+		return chalk.Bold(formatted)
 	}
 }
 
@@ -97,30 +77,31 @@ func formatSeverity(severity string, colored bool) string {
 	if !colored {
 		return severity
 	}
-	colorFn := severityColor(severity)
+	colorFn := severityColor(termcolor.Builder(colored), severity)
 	return colorFn(severity)
 }
 
-func severityColor(severity string) func(...string) string {
+func severityColor(chalk *gchalk.Builder, severity string) func(...string) string {
 	switch strings.ToLower(strings.TrimSpace(severity)) {
 	case "critical":
-		return tableprinterutils.GetColorForVulnerabilitySeverity(apis.SeverityCriticalString)
+		return tableprinterutils.GetColorForVulnerabilitySeverityWith(chalk, apis.SeverityCriticalString)
 	case "high":
-		return tableprinterutils.GetColorForVulnerabilitySeverity(apis.SeverityHighString)
+		return tableprinterutils.GetColorForVulnerabilitySeverityWith(chalk, apis.SeverityHighString)
 	case "medium":
-		return tableprinterutils.GetColorForVulnerabilitySeverity(apis.SeverityMediumString)
+		return tableprinterutils.GetColorForVulnerabilitySeverityWith(chalk, apis.SeverityMediumString)
 	case "low":
-		return tableprinterutils.GetColorForVulnerabilitySeverity(apis.SeverityLowString)
+		return tableprinterutils.GetColorForVulnerabilitySeverityWith(chalk, apis.SeverityLowString)
 	case "negligible":
-		return tableprinterutils.GetColorForVulnerabilitySeverity(apis.SeverityNegligibleString)
+		return tableprinterutils.GetColorForVulnerabilitySeverityWith(chalk, apis.SeverityNegligibleString)
 	case "unknown":
-		return tableprinterutils.GetColorForVulnerabilitySeverity(apis.SeverityUnknownString)
+		return tableprinterutils.GetColorForVulnerabilitySeverityWith(chalk, apis.SeverityUnknownString)
 	default:
-		return tableprinterutils.GetColorForVulnerabilitySeverity(severity)
+		return tableprinterutils.GetColorForVulnerabilitySeverityWith(chalk, severity)
 	}
 }
 
 func printSection(w io.Writer, title string, changes []ControlChange, prefix string, colored bool) error {
+	chalk := termcolor.Builder(colored)
 	if len(changes) == 0 {
 		return nil
 	}
@@ -131,14 +112,14 @@ func printSection(w io.Writer, title string, changes []ControlChange, prefix str
 	if colored {
 		switch prefix {
 		case "+":
-			styledHeader = gchalk.WithBrightRed().Bold(header)
-			styledPrefix = gchalk.WithBrightRed().Bold("+")
+			styledHeader = chalk.WithBrightRed().Bold(header)
+			styledPrefix = chalk.WithBrightRed().Bold("+")
 		case "-":
-			styledHeader = gchalk.WithBrightGreen().Bold(header)
-			styledPrefix = gchalk.WithBrightGreen().Bold("-")
+			styledHeader = chalk.WithBrightGreen().Bold(header)
+			styledPrefix = chalk.WithBrightGreen().Bold("-")
 		case "?":
-			styledHeader = gchalk.WithBrightYellow().Bold(header)
-			styledPrefix = gchalk.WithBrightYellow().Bold("?")
+			styledHeader = chalk.WithBrightYellow().Bold(header)
+			styledPrefix = chalk.WithBrightYellow().Bold("?")
 		}
 	}
 

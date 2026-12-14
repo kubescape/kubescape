@@ -187,6 +187,12 @@ kubescape scan https://github.com/kubescape/kubescape
 kubescape scan /path/to/kustomize/directory/
 ```
 
+A Kustomize scan renders only local inputs by default. A Kustomization that sets
+a Helm `configHome` is refused (it can make Helm run a plugin from the scanned
+repository), and remote resources, bases, components and Helm chart repositories
+are not fetched. Pass `--enable-kustomize-remote-resources` to allow the remote
+fetches on source you trust; `configHome` stays refused.
+
 Helm scans use only dependencies already vendored in `charts/` and do not
 fetch dependencies or modify the chart directory. Missing dependencies produce
 a warning; rendering is attempted, but a missing dependency can prevent the entire
@@ -220,7 +226,8 @@ kubescape scan --severity-threshold high
 # Hide sensitive metadata using deterministic pseudonymization
 kubescape scan --hide
 
-# Set exactly one master key before encrypting and decrypting (at least 16 characters)
+# Set exactly one master key before encrypting and decrypting (at least 16 bytes).
+# Keep it: decrypting needs exactly the same key.
 export KUBESCAPE_MASTER_KEY="your-secure-passphrase"
 
 # Encrypt sensitive metadata into a JSON report
@@ -501,7 +508,7 @@ helm upgrade --install kubescape kubescape/kubescape-operator \
 | IDE | Extension |
 |-----|-----------|
 | **VS Code** | [Kubescape Extension](https://marketplace.visualstudio.com/items?itemName=kubescape.kubescape) |
-| **Lens** | [Kubescape Lens Extension](https://github.com/armosec/lens-kubescape) |
+| **Lens** | [Kubescape Lens Extension](https://github.com/kubescape/lens-extension) |
 
 ### AI Agents
 

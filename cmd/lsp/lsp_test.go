@@ -135,3 +135,52 @@ func TestGetLSPCmd_ScannerFactoryWiringAndErrorPropagation(t *testing.T) {
 	expectedIDs := cautils.BuildPolicyIdentifiers([]string{"workloadscan", "allcontrols"}, v1.KindFramework)
 	assert.Equal(t, expectedIDs, factory.ids)
 }
+
+func TestGetLSPCmd_FlagsAndPolicySelection(t *testing.T) {
+	t.Run("custom controls, frameworks, and exclude-controls", func(t *testing.T) {
+		wantErr := errors.New("stop after init")
+		factory := &stubScannerFactory{err: wantErr}
+
+		cmd := GetLSPCmd(factory)
+		cmd.SetArgs([]string{
+			"--debounce", "250ms",
+			"--scan-on-change",
+			"--frameworks", "nsa",
+			"--controls", "C-0013,C-0017",
+			"--exclude-controls", "C-0001, C-0002",
+		})
+
+		err := cmd.Execute()
+		require.ErrorIs(t, err, wantErr)
+		require.True(t, factory.called)
+		assert.Equal(t, []string{"C-0001", "C-0002"}, factory.scanInfo.ExcludeControls)
+
+		expected := append(
+			cautils.BuildPolicyIdentifiers([]string{"nsa"}, v1.KindFramework),
+			cautils.BuildPolicyIdentifiers([]string{"C-0013", "C-0017"}, v1.KindControl)...,
+		)
+		assert.Equal(t, expected, factory.ids)
+	})
+
+	t.Run("controls without frameworks omits default frameworks", func(t *testing.T) {
+		wantErr := errors.New("stop after init")
+		factory := &stubScannerFactory{err: wantErr}
+
+		cmd := GetLSPCmd(factory)
+		cmd.SetArgs([]string{"--controls", "C-0017"})
+
+		err := cmd.Execute()
+		require.ErrorIs(t, err, wantErr)
+		assert.Equal(t, cautils.BuildPolicyIdentifiers([]string{"C-0017"}, v1.KindControl), factory.ids)
+	})
+
+	t.Run("rejects negative debounce", func(t *testing.T) {
+		factory := &stubScannerFactory{}
+		cmd := GetLSPCmd(factory)
+		cmd.SetArgs([]string{"--debounce", "-1s"})
+
+		err := cmd.Execute()
+		require.ErrorContains(t, err, "invalid --debounce")
+		assert.False(t, factory.called)
+	})
+}

@@ -2,6 +2,7 @@ package printer
 
 import (
 	"encoding/json"
+	"fmt"
 	"sort"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/anchore/grype/grype/match"
 	"github.com/anchore/grype/grype/pkg"
 	"github.com/anchore/grype/grype/vulnerability"
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -21,6 +23,7 @@ import (
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 )
 
 func minimalPostureReport() *reporthandlingv2.PostureReport {
@@ -1728,5 +1731,108 @@ func TestBestSourcePath(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, BestSourcePath(tt.src))
 		})
+	}
+}
+
+func typedContainerResultFixture(numControls int) (resourcesresults.Result, *reportsummary.SummaryDetails, workloadinterface.IMetadata) {
+	privileged := true
+	resource := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "typed-pod",
+			"namespace": "default",
+		},
+		"spec": map[string]any{
+			"hostNetwork": true,
+			"containers": []corev1.Container{
+				{
+					Name:  "app",
+					Image: "nginx:1.25",
+					SecurityContext: &corev1.SecurityContext{
+						Privileged: &privileged,
+					},
+				},
+			},
+		},
+	})
+
+	summary := &reportsummary.SummaryDetails{
+		Controls: reportsummary.ControlSummaries{},
+	}
+	result := resourcesresults.Result{ResourceID: resource.GetID()}
+	for i := 0; i < numControls; i++ {
+		id := fmt.Sprintf("C-%04d", i)
+		summary.Controls[id] = reportsummary.ControlSummary{
+			ControlID:   id,
+			Name:        "Test control",
+			ScoreFactor: 7,
+		}
+		path := "spec.containers[0].securityContext.privileged"
+		if i%2 == 1 {
+			path = "spec.hostNetwork"
+		}
+		result.AssociatedControls = append(result.AssociatedControls, resourcesresults.ResourceAssociatedControl{
+			ControlID: id,
+			Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name:   "test-rule",
+				Status: apis.StatusFailed,
+				Paths:  []armotypes.PosturePaths{{DeletePath: path}},
+			}},
+		})
+	}
+	return result, summary, resource
+}
+
+type countingWorkload struct {
+	workloadinterface.IMetadata
+	getObjectCalls int
+}
+
+func (c *countingWorkload) GetObject() map[string]any {
+	c.getObjectCalls++
+	return c.IMetadata.GetObject()
+}
+
+func TestEnrichResultWithSeverity_ReusesNormalizedResourceAcrossControls(t *testing.T) {
+	t.Run("normalizes once across multiple controls with paths", func(t *testing.T) {
+		result, summary, resource := typedContainerResultFixture(4)
+		counted := &countingWorkload{IMetadata: resource}
+
+		enriched := enrichResultWithSeverity(result, summary, counted)
+		require.Len(t, enriched.AssociatedControls, 4)
+		assert.Equal(t, 1, counted.getObjectCalls)
+
+		for i, ac := range enriched.AssociatedControls {
+			wantPath := "spec.containers[0].securityContext.privileged"
+			if i%2 == 1 {
+				wantPath = "spec.hostNetwork"
+			}
+			assert.Equal(t, []PathValue{{Path: wantPath, Value: "true"}}, ac.Evidence)
+		}
+	})
+
+	t.Run("skips normalization when controls have no paths", func(t *testing.T) {
+		result, summary, resource := typedContainerResultFixture(2)
+		for i := range result.AssociatedControls {
+			result.AssociatedControls[i].ResourceAssociatedRules[0].Paths = nil
+		}
+		counted := &countingWorkload{IMetadata: resource}
+
+		enriched := enrichResultWithSeverity(result, summary, counted)
+		require.Len(t, enriched.AssociatedControls, 2)
+		assert.Equal(t, 0, counted.getObjectCalls)
+		for _, ac := range enriched.AssociatedControls {
+			assert.Empty(t, ac.Evidence)
+		}
+	})
+}
+
+func BenchmarkEnrichResultWithSeverity_TypedContainers(b *testing.B) {
+	result, summary, resource := typedContainerResultFixture(20)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = enrichResultWithSeverity(result, summary, resource)
 	}
 }

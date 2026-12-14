@@ -889,3 +889,38 @@ func TestGitLabAdvisoryIdentifier(t *testing.T) {
 		})
 	}
 }
+
+func TestGitLabSASTActionPrint_PreservesExistingOutputOnError(t *testing.T) {
+	const existing = `{"version":"15.0.0","sentinel":true}`
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name    string
+		session *cautils.OPASessionObj
+		images  []cautils.ImageScanData
+	}{
+		{
+			name: "no data provided",
+		},
+		{
+			name:    "combined scan rejected",
+			session: gitLabSessionFixture(t, "C-0057", 8.0),
+			images:  []cautils.ImageScanData{buildSeverityExceptionImageScanData()},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outPath := filepath.Join(t.TempDir(), "gl-sast.json")
+			require.NoError(t, os.WriteFile(outPath, []byte(existing), 0o600))
+
+			gp := NewGitLabSASTPrinter(false)
+			require.NoError(t, gp.SetWriter(ctx, outPath))
+			err := gp.ActionPrint(ctx, tc.session, tc.images)
+			require.Error(t, err)
+			require.NoError(t, gp.CloseWriter())
+
+			got, err := os.ReadFile(outPath)
+			require.NoError(t, err)
+			assert.Equal(t, existing, string(got), "error path must not truncate existing output file")
+		})
+	}
+}

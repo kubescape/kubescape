@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
+
 	"github.com/jwalton/gchalk"
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/stretchr/testify/assert"
@@ -503,7 +505,7 @@ func TestListPoliciesCommand_StdoutWriteError(t *testing.T) {
 	}
 }
 
-func TestShouldColor_NoColorWriter_OverridesForceColor(t *testing.T) {
+func TestNoColorWriter_OverridesForceColor(t *testing.T) {
 	t.Setenv("FORCE_COLOR", "1")
 	if orig, ok := os.LookupEnv("NO_COLOR"); ok {
 		os.Unsetenv("NO_COLOR")
@@ -513,9 +515,9 @@ func TestShouldColor_NoColorWriter_OverridesForceColor(t *testing.T) {
 	}
 	buf := &bytes.Buffer{}
 	nc := &noColorWriter{w: buf}
-	assert.False(t, shouldColor(nc), "noColorWriter must disable color even when FORCE_COLOR=1")
+	assert.False(t, termcolor.Enabled(nc), "noColorWriter must disable color even when FORCE_COLOR=1")
 	rec := &errorRecordingWriter{w: nc}
-	assert.False(t, shouldColor(rec), "wrapped noColorWriter must also disable color even when FORCE_COLOR=1")
+	assert.False(t, termcolor.Enabled(rec), "wrapped noColorWriter must also disable color even when FORCE_COLOR=1")
 }
 
 func TestErrorRecordingWriter_Unwrap(t *testing.T) {

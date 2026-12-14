@@ -531,6 +531,7 @@ func TestGetDiffCmd_RejectsEncryptedReports(t *testing.T) {
 		"results": [{"resourceID": "pod-1", "controls": [{"controlID": "C-0001", "status": {"status": "failed"}}]}],
 		"summaryDetails": {"controls": {"C-0001": {"scoreFactor": 0.5, "severity": "Medium"}}},
 		"metadata": {
+			"targetMetadata": {"gitRepoContextMetadata": {"repo": "ENC[AES256_GCM,nonce,ciphertext]"}},
 			"encryptionMetadata": {
 				"version": "v1",
 				"dekAlgorithm": "AES256_GCM",
@@ -569,6 +570,22 @@ func TestGetDiffCmd_RejectsEncryptedReports(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "cannot diff encrypted report")
 		assert.Contains(t, err.Error(), "decrypt first with 'kubescape decrypt'")
+	})
+
+	// kubescape decrypt keeps the wrapped data key, so a decrypted report still
+	// has encryptionMetadata but no ciphertext, and must be compared.
+	t.Run("decrypted report is accepted", func(t *testing.T) {
+		decPath := filepath.Join(tempDir, "dec.json")
+		require.NoError(t, os.WriteFile(decPath, []byte(strings.Replace(encContent,
+			`"repo": "ENC[AES256_GCM,nonce,ciphertext]"`, `"repo": "kubescape"`, 1)), 0o600))
+
+		cmd := GetDiffCmd(ks)
+		cmd.SilenceErrors = true
+		cmd.SilenceUsage = true
+		cmd.SetOut(io.Discard)
+		cmd.SetArgs([]string{decPath, validPath, "--format", "json"})
+
+		require.NoError(t, cmd.Execute())
 	})
 }
 

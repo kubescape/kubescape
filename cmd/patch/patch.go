@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -17,6 +18,8 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/spf13/cobra"
 )
+
+var validPatchTag = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
 
 var patchCmdExamples = fmt.Sprintf(`
   # Patch the nginx:1.22 image
@@ -49,6 +52,9 @@ func GetPatchCmd(ks meta.IKubescape) *cobra.Command {
 				trimmed := strings.TrimSpace(patchInfo.PatchedImageTag)
 				if trimmed == "" {
 					return errors.New("--tag cannot be empty or whitespace")
+				}
+				if !validPatchTag.MatchString(trimmed) {
+					return fmt.Errorf("--tag %q is not a valid image tag", trimmed)
 				}
 				patchInfo.PatchedImageTag = trimmed
 			}
@@ -239,6 +245,9 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 		trimmed := strings.TrimSpace(patchInfo.PatchedImageTag)
 		if trimmed == "" {
 			return errors.New("tag cannot be empty or whitespace")
+		}
+		if !validPatchTag.MatchString(trimmed) {
+			return fmt.Errorf("tag %q is not a valid image tag", trimmed)
 		}
 		patchInfo.PatchedImageTag = trimmed
 	}

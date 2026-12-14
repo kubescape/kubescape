@@ -335,3 +335,33 @@ func TestAppendStepSummary_TruncatesAtUTF8RuneBoundary(t *testing.T) {
 	assert.LessOrEqual(t, len(got), githubActionsMaxStepSummaryBytes)
 	assert.Equal(t, existing+"€"+githubActionsSummaryTruncatedNote, string(got))
 }
+
+func TestPrintGitHubActions_EmitsFilePropertyWhenSourcePathPresent(t *testing.T) {
+	t.Setenv(githubActionsStepSummaryEnvVar, "")
+	cs := &ChangeSet{
+		New: []ControlChange{
+			{
+				ResourceID: "apps/v1/default/Deployment/web",
+				ControlID:  "C-0017",
+				Severity:   "High",
+				BaseStatus: "passed",
+				HeadStatus: "failed",
+				SourcePath: "./deploy/web.yaml",
+			},
+			{
+				ResourceID: "apps/v1/default/Deployment/api",
+				ControlID:  "C-0018",
+				Severity:   "Medium",
+				BaseStatus: "passed",
+				HeadStatus: "failed",
+			},
+		},
+	}
+
+	var out bytes.Buffer
+	require.NoError(t, PrintGitHubActions(&out, cs, "Medium"))
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	require.Len(t, lines, 2)
+	assert.True(t, strings.HasPrefix(lines[0], "::error file=deploy/web.yaml,title="), "expected file= property, got %q", lines[0])
+	assert.True(t, strings.HasPrefix(lines[1], "::error title="), "expected no file= property when SourcePath is empty, got %q", lines[1])
+}

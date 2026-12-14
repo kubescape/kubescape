@@ -70,30 +70,38 @@ func mirrorBackends(filters []gatewayFilterWire) []backendRef {
 // A parent whose cross-namespace reference no collected ReferenceGrant allows
 // receives no requests, so its filters never run either; an undetermined
 // reference stays possible.
-func (idx *Index) mirrorParentCanForward(mirror backendRef, route *gatewayRoute) bool {
+func (idx *Index) mirrorParentForwardState(mirror backendRef, route *gatewayRoute) referenceVerdict {
 	if idx == nil {
-		return false
+		return referenceUndetermined
 	}
 	parent := mirror.Parent
 	if parent == nil {
-		return true
+		return referencePermitted
 	}
 	if parent.Weight != nil && *parent.Weight == 0 {
-		return false
+		return referenceDenied
 	}
 	if !isServiceBackendRef(*parent) {
-		return true
+		return referenceUndetermined
 	}
 	namespace := route.Namespace
 	if parent.Namespace != nil {
 		namespace = *parent.Namespace
 	}
 	parentRef := ServiceRef{Namespace: namespace, Name: parent.Name}
-	if idx.authorizeServiceReference(route, parentRef) == referenceDenied {
-		return false
+	authorization := idx.authorizeServiceReference(route, parentRef)
+	if authorization == referenceDenied {
+		return referenceDenied
 	}
 	service := idx.services[parentRef]
-	return gatewayBackendPortMatches(*parent, service)
+	portState := gatewayBackendPortMatchState(*parent, service)
+	if portState == backendPortDenied {
+		return referenceDenied
+	}
+	if authorization == referenceUndetermined || portState == backendPortUndetermined {
+		return referenceUndetermined
+	}
+	return referencePermitted
 }
 
 // redirectsRequest recognizes a configured HTTP RequestRedirect, rather than

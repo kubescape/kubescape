@@ -1,0 +1,15 @@
+goos: linux
+goarch: amd64
+pkg: github.com/kubescape/kubescape/v4/cmd/scan
+cpu: 12th Gen Intel(R) Core(TM) i7-1255U
+BenchmarkFleetSchedulerCancel/1000-4         	      94	    510675 cancel-ns/op	         9.000 goroutines	    514527 runtime-stack-B	  222734 B/op	    3171 allocs/op
+BenchmarkFleetSchedulerCancel/1000-4         	     100	    481010 cancel-ns/op	         9.000 goroutines	    516096 runtime-stack-B	  221824 B/op	    3167 allocs/op
+BenchmarkFleetSchedulerCancel/1000-4         	      92	    499968 cancel-ns/op	         9.000 goroutines	    517521 runtime-stack-B	  221753 B/op	    3167 allocs/op
+BenchmarkFleetSchedulerCancel/1000-4         	     111	    458235 cancel-ns/op	         9.000 goroutines	    529897 runtime-stack-B	  221775 B/op	    3167 allocs/op
+BenchmarkFleetSchedulerCancel/1000-4         	      98	    534518 cancel-ns/op	         9.000 goroutines	    519941 runtime-stack-B	  221763 B/op	    3167 allocs/op
+BenchmarkFleetSchedulerCancel/10000-4        	      24	   3578918 cancel-ns/op	         9.000 goroutines	    535211 runtime-stack-B	 1822343 B/op	   30169 allocs/op
+BenchmarkFleetSchedulerCancel/10000-4        	      52	   2263447 cancel-ns/op	         9.000 goroutines	    521767 runtime-stack-B	 1822261 B/op	   30168 allocs/op
+BenchmarkFleetSchedulerCancel/10000-4        	      32	   2977459 cancel-ns/op	         9.000 goroutines	    494592 runtime-stack-B	 1822358 B/op	   30169 allocs/op
+BenchmarkFleetSchedulerCancel/10000-4        	      33	   2832354 cancel-ns/op	         9.000 goroutines	    496485 runtime-stack-B	 1822259 B/op	   30168 allocs/op
+BenchmarkFleetSchedulerCancel/10000-4        	      28	   3366501 cancel-ns/op	         9.000 goroutines	    496201 runtime-stack-B	 1822413 B/op	   30170 allocs/op
+PASS

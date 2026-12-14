@@ -226,14 +226,17 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 		if flags.allNamespaces {
 			result.AllNamespaces = true
 			if flags.workload == "" {
-				levels, err := fetchNamespaceEnforceLevelsFn(ctx)
+				levels, warnings, err := fetchNamespaceEnforceLevelsFn(ctx)
+				stderr := flags.stderr
+				if stderr == nil {
+					stderr = os.Stderr
+				}
 				if err != nil {
-					stderr := flags.stderr
-					if stderr == nil {
-						stderr = os.Stderr
-					}
 					fmt.Fprintf(stderr, "Warning: cannot read namespace pod-security labels; enforced levels are omitted: %v\n", err)
 				} else {
+					for _, w := range warnings {
+						fmt.Fprintf(stderr, "Warning: %s\n", w)
+					}
 					result.ApplyEnforceLevels(levels)
 				}
 			}
@@ -315,15 +318,20 @@ func parseLocalInputs(stdin io.Reader, paths []string) ([]pss.LocalWorkload, err
 }
 
 func fetchNamespaceEnforceLevels(ctx context.Context) (map[string]pss.Level, error) {
+	levels, _, err := fetchNamespaceEnforceLevelsWithWarnings(ctx)
+	return levels, err
+}
+
+func fetchNamespaceEnforceLevelsWithWarnings(ctx context.Context) (map[string]pss.Level, []string, error) {
 	config := clusterConfigFn()
 	if config == nil {
-		return nil, errors.New("no cluster connection")
+		return nil, nil, errors.New("no cluster connection")
 	}
 	dynClient, err := dynamic.NewForConfig(config)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return pss.FetchNamespaceEnforceLevels(ctx, dynClient)
+	return pss.FetchNamespaceEnforceLevelsWithWarnings(ctx, dynClient)
 }
 
 // fetchClusterWorkloads connects to the cluster and lists workloads.
@@ -338,7 +346,7 @@ func fetchClusterWorkloads(ctx context.Context, namespace, workloadFilter string
 	var filterKind string
 	if workloadFilter != "" && strings.Contains(workloadFilter, "/") {
 		parts := strings.SplitN(workloadFilter, "/", 2)
-		filterKind = strings.TrimSpace(parts[0])
+		filterKind = normalizeFilterKind(parts[0])
 		if filterKind != "" {
 			if filtered := pss.FilterTargetsByKind(targets, filterKind); filtered != nil {
 				targets = filtered
@@ -386,7 +394,7 @@ func workloadMatches(w *unstructured.Unstructured, filter string) bool {
 	var filterKind, filterName string
 	if strings.Contains(filter, "/") {
 		parts := strings.SplitN(filter, "/", 2)
-		filterKind = strings.TrimSpace(parts[0])
+		filterKind = normalizeFilterKind(parts[0])
 		filterName = strings.TrimSpace(parts[1])
 	} else {
 		filterName = strings.TrimSpace(filter)
@@ -395,6 +403,13 @@ func workloadMatches(w *unstructured.Unstructured, filter string) bool {
 	nameMatches := w.GetName() == filterName
 	kindMatches := filterKind == "" || strings.EqualFold(w.GetKind(), filterKind)
 	return nameMatches && kindMatches
+}
+
+// normalizeFilterKind maps the kind in a "Kind/Name" filter to its canonical
+// form, so the short names and plurals kubectl accepts (deploy/api,
+// deployments/api, sts/db) select the same workloads as Deployment/api.
+func normalizeFilterKind(kind string) string {
+	return cautils.NormalizeWorkloadKind(strings.TrimSpace(kind))
 }
 
 // workloadLess orders workloads by Kind, then Name.

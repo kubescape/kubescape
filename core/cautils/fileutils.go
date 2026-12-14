@@ -800,6 +800,7 @@ func loadKustomizeDirectory(ctx context.Context, basePath string) (map[string][]
 	sourceToWorkloads := map[string][]workloadinterface.IMetadata{}
 	kustomizeDirectory := NewKustomizeDirectory(basePath)
 	kustomizeDirectory.onDependency, _ = ctx.Value(kustomizeDependencyObserverKey{}).(func(string, bool))
+	kustomizeDirectory.allowRemote = kustomizeRemoteResourcesAllowed(ctx)
 
 	var newBasePath string
 
@@ -2563,6 +2564,10 @@ func OutputCollisionFileFormat(filePath string) FileFormat {
 	}
 }
 
+func isCollisionProtectedInput(path string) bool {
+	return OutputCollisionFileFormat(path) != "" || filepath.Base(path) == ".helmignore"
+}
+
 func glob(root, pattern string, kind globPathKind, filter *PathFilter) ([]string, error) {
 	var matches, rendererDirs []string
 	// Basename-only patterns have historically matched at every depth.
@@ -2641,7 +2646,7 @@ func glob(root, pattern string, kind globPathKind, filter *PathFilter) ([]string
 			if checkSymlink {
 				matches = append(matches, globFilesThroughSymlink(path, name, pattern, filter)...)
 			}
-			if excluded || !isDirectory && OutputCollisionFileFormat(path) == "" {
+			if excluded || (!isDirectory && !isCollisionProtectedInput(path)) {
 				return next
 			}
 		} else if isDirectory != (kind == globDirectories) || (!isDirectory && !IsYaml(path) && !IsJson(path)) {
@@ -2750,7 +2755,7 @@ func globFilesAtFixedDepth(dir, pattern string, filter *PathFilter) []string {
 			if !filter.Excluded(path, true) && (entry.IsDir() || entry.Type()&os.ModeSymlink != 0 && isDir(path)) {
 				matches = append(matches, globFilesAtFixedDepth(path, remaining, filter)...)
 			}
-		} else if OutputCollisionFileFormat(path) != "" && !filter.Excluded(path, false) && isGlobRegularFile(path, entry) {
+		} else if isCollisionProtectedInput(path) && !filter.Excluded(path, false) && isGlobRegularFile(path, entry) {
 			matches = append(matches, path)
 		}
 	}

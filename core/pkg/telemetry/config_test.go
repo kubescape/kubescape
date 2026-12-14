@@ -100,6 +100,10 @@ func TestResolveConfigRejectsMalformedEndpoints(t *testing.T) {
 		{name: "unsupported scheme", endpoint: "grpc://localhost:4317"},
 		{name: "missing host", endpoint: "http://"},
 		{name: "port only", endpoint: ":4317"},
+		{name: "zero port", endpoint: "localhost:0"},
+		{name: "negative port", endpoint: "localhost:-1"},
+		{name: "plus-signed port", endpoint: "localhost:+4317"},
+		{name: "port above 65535", endpoint: "localhost:70000"},
 	}
 
 	for _, tt := range tests {

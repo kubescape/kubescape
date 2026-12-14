@@ -121,7 +121,7 @@ func TestFleetE2E_ParallelKeepsExitCodes(t *testing.T) {
 	useTestBinaryForChildren(t)
 
 	t.Run("unreachable cluster", func(t *testing.T) {
-		servers := map[string]string{"alpha": newFakeAPIServerWithPods(t, 3).URL, "dead": deadServerURL(t)}
+		servers := map[string]string{"alpha": newFakeAPIServerWithPods(t, 3).URL, "dead": deadServerURL}
 		run := runFleetE2E(t, servers, "--kube-contexts=alpha,dead", "--parallel=2", "--retries=0")
 		assert.Equal(t, exitIncomplete, run.exitCode)
 		assert.Equal(t, fleet.ClusterScanned, clusterNamed(t, run.report, "alpha").Status)
@@ -202,7 +202,7 @@ func TestFleetChildArgs(t *testing.T) {
 		"--submit=false", "--compliance-threshold=80",
 	)
 
-	args := fleetChildArgs(fleetChildBaseArgs(invocation), invocation.args, "prod", "report.json", "/tmp/0.json", 3)
+	args := fleetChildArgs(fleetChildBaseArgs(invocation), invocation.args, "prod", "report.json", "/tmp/0.json", 3, false)
 
 	assert.Equal(t, "framework", args[0])
 	assert.Subset(t, args, []string{
@@ -225,7 +225,7 @@ func TestFleetChildArgsRoundTrip(t *testing.T) {
 		"--registry-mapping=a.io=b,c", `--registry-mapping="k=a=b,c"`, `--registry-mapping=q.io=x"y`,
 	)
 
-	args := fleetChildArgs(fleetChildBaseArgs(invocation), invocation.args, "prod,eu", "report.json", "/tmp/0.json", 0)
+	args := fleetChildArgs(fleetChildBaseArgs(invocation), invocation.args, "prod,eu", "report.json", "/tmp/0.json", 0, false)
 	child := frameworkInvocation(t, args[1:len(args)-2]...)
 
 	parent, parsed := invocation.cmd.Flags(), child.cmd.Flags()
@@ -323,12 +323,12 @@ func TestRunFleetChild_ReportAndLogDiagnostics(t *testing.T) {
 		},
 		{
 			name: "failed child with a summary in the log tail", fail: true,
-			report:  `{"clusters":[{"context":"alpha"}]}`,
+			report:  `{"context":"alpha","status":"error","attempts":2}`,
 			logTail: "alpha: check credentials (after 2 attempts)", wantDetail: "check credentials",
 		},
 		{
 			name: "failed child without a summary in the log tail", fail: true,
-			report:  `{"clusters":[{"context":"alpha"}]}`,
+			report:  `{"context":"alpha","status":"error","attempts":2}`,
 			logTail: logTail, wantDetail: "the scan failed: retry started | retry failed | check credentials",
 		},
 	} {

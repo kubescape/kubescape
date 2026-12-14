@@ -117,7 +117,12 @@ func (a *AzureAdaptor) Login(ctx context.Context, registry string, credentials R
 		return fmt.Errorf("explicit credentials are intentionally unsupported for Azure; use DefaultAzureCredential")
 	}
 
-	cloudConfig, err := resolveAzureCloudConfig(registry)
+	// The scheme is ignored: Azure queries go to Resource Graph, never to the registry.
+	_, host, err := parseRegistryHostAndScheme(registry)
+	if err != nil {
+		return fmt.Errorf("invalid azure registry: %w", err)
+	}
+	cloudConfig, err := resolveAzureCloudConfig(host)
 	if err != nil {
 		return err
 	}
@@ -147,7 +152,7 @@ func (a *AzureAdaptor) Login(ctx context.Context, registry string, credentials R
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.client = c
-	a.registryHost = strings.ToLower(registry)
+	a.registryHost = strings.ToLower(host)
 	return nil
 }
 
@@ -431,6 +436,14 @@ func (a *AzureAdaptor) GetImagesInformation(ctx context.Context, imageIDs []Cont
 
 // Destroy cleans up any persistent resources used by the adaptor.
 func (a *AzureAdaptor) Destroy() error {
+	// Wait for any earlier Login to finish publishing before clearing it.
+	// Active scans retain their client/host snapshot; new calls require Login.
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.client = nil
+	a.registryHost = ""
 	return nil
 }
 

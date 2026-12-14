@@ -103,6 +103,11 @@ func cloneSessionForTransform(session *cautils.OPASessionObj) (*sessionTransform
 		working.ResourceAttackTracks[resourceID] = append([]v1alpha1.IAttackTrack(nil), tracks...)
 	}
 
+	// Terraform locations are re-keyed by resource ID during anonymization.
+	// Their values are read-only, so a map copy is enough to keep the caller
+	// untouched until commit.
+	working.TerraformSourceLocations = maps.Clone(session.TerraformSourceLocations)
+
 	metadata, err := cloneJSON(session.Metadata)
 	if err != nil {
 		return nil, fmt.Errorf("clone report metadata: %w", err)
@@ -430,6 +435,7 @@ func commitTransformedSession(session *cautils.OPASessionObj, transaction *sessi
 	session.PreservedEvidenceValues = working.PreservedEvidenceValues
 	session.ResourcesPrioritized = working.ResourcesPrioritized
 	session.ResourceAttackTracks = working.ResourceAttackTracks
+	session.TerraformSourceLocations = working.TerraformSourceLocations
 	session.Metadata = working.Metadata
 	session.Report = working.Report
 	session.NamespaceSummaries = working.NamespaceSummaries
@@ -626,6 +632,20 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 	}
 	session.ResourceAttackTracks = newResourceAttackTracks
 
+	// Printers look Terraform locations up by the resource ID they are about
+	// to report, so the keys must move with the resources. The line/column
+	// values carry no identity and are what a hidden report still needs to
+	// point at the failing block.
+	newTerraformSourceLocations := make(map[string]cautils.SourceLocation, len(session.TerraformSourceLocations))
+	for oldID, location := range session.TerraformSourceLocations {
+		newID, err := resolveMappedID(transformer, idMapping, oldID, "ref")
+		if err != nil {
+			return err
+		}
+		newTerraformSourceLocations[newID] = location
+	}
+	session.TerraformSourceLocations = newTerraformSourceLocations
+
 	if len(session.PreservedEvidenceValues) > 0 {
 		newPreserved := make(map[string]map[string]string, len(session.PreservedEvidenceValues))
 		for oldID, vals := range session.PreservedEvidenceValues {
@@ -688,6 +708,9 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		if err := transformClusterMetadata(&session.Metadata.ClusterMetadata, transformer); err != nil {
 			return err
 		}
+		if err := transformScanMetadata(&session.Metadata.ScanMetadata, transformer); err != nil {
+			return err
+		}
 	}
 
 	if session.Report != nil {
@@ -709,6 +732,10 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		}
 
 		if err := transformClusterMetadata(&session.Report.Metadata.ClusterMetadata, transformer); err != nil {
+			return err
+		}
+
+		if err := transformScanMetadata(&session.Report.Metadata.ScanMetadata, transformer); err != nil {
 			return err
 		}
 
@@ -1611,6 +1638,162 @@ func transformClusterMetadata(cluster *reporthandlingv2.ClusterMetadata, transfo
 // the one, a single-file scan the other, and both survive into a report whose
 // whole purpose is to be shareable. The host uses a shared prefix so the same
 // machine reads as the same pseudonym either way.
+// transformScanMetadata hides the identifiers scan metadata carries: the
+// namespaces a scan was scoped to and the local policy files it loaded. Both
+// would otherwise survive --hide/--encrypt in cleartext even though the same
+// namespaces and paths are pseudonymized everywhere else in the report.
+//
+// Namespace entries use the "ns" prefix so that under --hide they match the
+// pseudonyms transformResourceMetadata and transformClusterMetadata write, and
+// policy paths use "file" to match the file context. A scan contract records
+// the same namespaces it resolved, so its scope is transformed too.
+func transformScanMetadata(scan *reporthandlingv2.ScanMetadata, transformer Transformer) error {
+	if scan == nil {
+		return nil
+	}
+
+	scanCopy := *scan
+
+	var err error
+
+	if scanCopy.IncludeNamespaces, err = transformNamespaceList(scanCopy.IncludeNamespaces, transformer); err != nil {
+		return err
+	}
+
+	if scanCopy.ExcludedNamespaces, err = transformNamespaceList(scanCopy.ExcludedNamespaces, transformer); err != nil {
+		return err
+	}
+
+	scanCopy.ControlsInputs, err = transformValue(transformer, "file", scanCopy.ControlsInputs)
+	if err != nil {
+		return err
+	}
+
+	scanCopy.UseExceptions, err = transformValue(transformer, "file", scanCopy.UseExceptions)
+	if err != nil {
+		return err
+	}
+
+	if err := transformScanContract(scanCopy.ScanContract, transformer); err != nil {
+		return err
+	}
+
+	*scan = scanCopy
+
+	return nil
+}
+
+// transformNamespaceList trims and transforms each namespace, dropping empty
+// entries the same way splitNamespaceList does when the scan is prepared.
+func transformNamespaceList(namespaces []string, transformer Transformer) ([]string, error) {
+	if len(namespaces) == 0 {
+		return namespaces, nil
+	}
+
+	transformed := make([]string, 0, len(namespaces))
+	for _, namespace := range namespaces {
+		trimmed := strings.TrimSpace(namespace)
+		if trimmed == "" {
+			continue
+		}
+		value, err := transformValue(transformer, "ns", trimmed)
+		if err != nil {
+			return nil, err
+		}
+		transformed = append(transformed, value)
+	}
+
+	return transformed, nil
+}
+
+// externalRunnerInputSource is the ScanContractRunnerInput.Source recorded for
+// a runner input outside the repository instead of its host path.
+const externalRunnerInputSource = "external"
+
+// transformScanContract hides the namespaces and paths a scan contract
+// records. The namespaces, resolved or given as CLI overrides, restate the
+// scan's own scope, and the runner input sources are the --controls-config and
+// --exceptions files that controlsInputs and useExceptions name, so leaving any
+// of them in cleartext would undo the transforms above. Source is the contract
+// file's own path.
+func transformScanContract(contract *reporthandlingv2.ScanContractMetadata, transformer Transformer) error {
+	if contract == nil {
+		return nil
+	}
+
+	contractCopy := *contract
+
+	var err error
+
+	if contractCopy.Source != externalRunnerInputSource {
+		if contractCopy.Source, err = transformValue(transformer, "file", contractCopy.Source); err != nil {
+			return err
+		}
+	}
+
+	if len(contract.RunnerInputs) > 0 {
+		inputs := make([]reporthandlingv2.ScanContractRunnerInput, len(contract.RunnerInputs))
+		for i, input := range contract.RunnerInputs {
+			if input.Source != externalRunnerInputSource {
+				if input.Source, err = transformValue(transformer, "file", input.Source); err != nil {
+					return err
+				}
+			}
+			inputs[i] = input
+		}
+		contractCopy.RunnerInputs = inputs
+	}
+
+	if contract.Effective != nil && contract.Effective.Scope != nil {
+		effectiveCopy := *contract.Effective
+		scopeCopy := *contract.Effective.Scope
+
+		if scopeCopy.IncludeNamespaces, err = transformNamespaceList(scopeCopy.IncludeNamespaces, transformer); err != nil {
+			return err
+		}
+
+		if scopeCopy.ExcludeNamespaces, err = transformNamespaceList(scopeCopy.ExcludeNamespaces, transformer); err != nil {
+			return err
+		}
+
+		effectiveCopy.Scope = &scopeCopy
+		contractCopy.Effective = &effectiveCopy
+	}
+
+	if contract.OrdinaryCLIOverrides != nil && contract.OrdinaryCLIOverrides.Scope != nil {
+		overridesCopy := *contract.OrdinaryCLIOverrides
+		scopeCopy := *contract.OrdinaryCLIOverrides.Scope
+
+		if scopeCopy.IncludeNamespaces, err = transformNamespaceListOverride(scopeCopy.IncludeNamespaces, transformer); err != nil {
+			return err
+		}
+
+		if scopeCopy.ExcludeNamespaces, err = transformNamespaceListOverride(scopeCopy.ExcludeNamespaces, transformer); err != nil {
+			return err
+		}
+
+		overridesCopy.Scope = &scopeCopy
+		contractCopy.OrdinaryCLIOverrides = &overridesCopy
+	}
+
+	*contract = contractCopy
+
+	return nil
+}
+
+// transformNamespaceListOverride transforms an override's namespace list,
+// keeping nil (not overridden) apart from an explicit empty list.
+func transformNamespaceListOverride(namespaces *[]string, transformer Transformer) (*[]string, error) {
+	if namespaces == nil {
+		return nil, nil
+	}
+	transformed, err := transformNamespaceList(*namespaces, transformer)
+	if err != nil {
+		return nil, err
+	}
+	return &transformed, nil
+}
+
 func transformDirectoryContextMetadata(directory *reporthandlingv2.DirectoryContextMetadata, transformer Transformer) error {
 	if directory == nil {
 		return nil

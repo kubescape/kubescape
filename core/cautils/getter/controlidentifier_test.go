@@ -171,3 +171,44 @@ func TestControlMatcherBySection(t *testing.T) {
 		assert.Equal(t, "C-0286", control.ControlID)
 	})
 }
+func TestControlMatcherOfferPaddedControlIDAlias(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unpadded identifier resolves padded control id", func(t *testing.T) {
+		t.Parallel()
+		m := newControlMatcher("C-13")
+		assert.False(t, m.offer(&reporthandling.Control{ControlID: "C-0013"}))
+		control, err := m.bySection()
+		require.NoError(t, err)
+		require.NotNil(t, control)
+		assert.Equal(t, "C-0013", control.ControlID)
+	})
+
+	t.Run("padded identifier resolves unpadded control id", func(t *testing.T) {
+		t.Parallel()
+		m := newControlMatcher("C-0013")
+		assert.False(t, m.offer(&reporthandling.Control{ControlID: "C-13"}))
+		control, err := m.bySection()
+		require.NoError(t, err)
+		require.NotNil(t, control)
+		assert.Equal(t, "C-13", control.ControlID)
+	})
+
+	t.Run("exact id still wins", func(t *testing.T) {
+		t.Parallel()
+		m := newControlMatcher("C-0013")
+		assert.True(t, m.offer(&reporthandling.Control{ControlID: "C-0013"}))
+	})
+
+	t.Run("ambiguous padded alias", func(t *testing.T) {
+		t.Parallel()
+		m := newControlMatcher("C-13")
+		m.offer(&reporthandling.Control{ControlID: "C-0013"})
+		m.offer(&reporthandling.Control{ControlID: "C-00013"})
+		control, err := m.bySection()
+		assert.Nil(t, control)
+		require.Error(t, err)
+		var ambiguous *AmbiguousControlError
+		require.ErrorAs(t, err, &ambiguous)
+	})
+}

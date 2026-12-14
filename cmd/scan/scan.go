@@ -52,15 +52,30 @@ var scanCmdExamples = fmt.Sprintf(`
   # Generate an anonymized report
   %[1]s scan --hide --format json -o report.json
 
-  # The key is a passphrase of at least 16 characters. It is stretched into an
+  # Generate the master key once and keep it, since decrypting needs exactly
+  # the same key. The key file is made private before the key is written, and
+  # with noclobber an existing key file is never overwritten: the command fails
+  # and the scan after it does not run.
+  # The key is a passphrase of at least 16 bytes. It is stretched into an
   # AES-256 key with Argon2id under a per-report salt, so length is what buys
   # you security here — prefer a long passphrase or generated key material.
-  export KUBESCAPE_MASTER_KEY="$(openssl rand -base64 32)"
-  # Hex-encoded key material works too, via a separate variable:
-  # export KUBESCAPE_MASTER_KEY_HEX="$(openssl rand -hex 32)"
-  %[1]s scan --encrypt --format json -o encrypted-report.json
+  # Keep the key file out of version control, for example outside the repository.
+  # The scan reads the key from the file for this command only, with the hex
+  # variable cleared, so a key exported earlier in the shell is not used instead.
+  (umask 077 && set -o noclobber && : > master-key.txt && chmod 600 master-key.txt &&
+    openssl rand -base64 32 >> master-key.txt) &&
+    KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+    %[1]s scan --encrypt --format json -o encrypted-report.json
+  # Hex-encoded key material works too, in the other variable:
+  # (umask 077 && set -o noclobber && : > master-key.hex && chmod 600 master-key.hex &&
+  #   openssl rand -hex 32 >> master-key.hex) &&
+  #   KUBESCAPE_MASTER_KEY= KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)" \
+  #   %[1]s scan --encrypt --format json -o encrypted-report.json
 
-  # Decrypt an encrypted report
+  # Decrypt an encrypted report later with the same key, in the same variable
+  unset KUBESCAPE_MASTER_KEY_HEX; export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+  # or, for a hex key (setting both variables is an error):
+  # unset KUBESCAPE_MASTER_KEY; export KUBESCAPE_MASTER_KEY_HEX="$(cat master-key.hex)"
   %[1]s decrypt encrypted-report.json > decrypted-report.json
 
   # Scan different clusters from the kubectl context
@@ -326,7 +341,7 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 
 	scanCmd.PersistentFlags().StringVarP(&scanInfo.AccountID, "account", "", "", "Kubescape SaaS account ID. Default will load account ID from cache")
 	scanCmd.PersistentFlags().StringVarP(&scanInfo.AccessKey, "access-key", "", "", "Kubescape SaaS access key. Default will load access key from cache")
-	scanCmd.PersistentFlags().StringVar(&scanInfo.ControlsInputs, "controls-config", "", "Path to an controls-config obj. If not set will download controls-config from ARMO management portal")
+	scanCmd.PersistentFlags().StringVar(&scanInfo.ControlsInputs, "controls-config", "", "Path to a controls-config obj. If not set will download controls-config from ARMO management portal")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.UseExceptions, "exceptions", "", "Path to an exceptions obj. If not set will download exceptions from ARMO management portal")
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.AuditExceptions, "audit-exceptions", false, "Include an exception usage audit in supported scan outputs")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.UseArtifactsFrom, "use-artifacts-from", "", "Load artifacts from local directory. If not used will download them")
@@ -372,14 +387,15 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 	scanCmd.PersistentFlags().StringVar(&scanInfo.ExcludeKinds, "exclude-kinds", "", "exclude the specified Kubernetes resource kinds from the scan (case-insensitive, Kind name only — not group/version qualified). e.g: --exclude-kinds Job,CronJob")
 	scanCmd.PersistentFlags().StringArrayVar(&scanInfo.ExcludePaths, "exclude-path", nil, fmt.Sprintf("Exclude paths from file, directory and repository scans (repeat for more than one). Patterns use gitignore syntax and are relative to the scan root, e.g: --exclude-path 'test/**' --exclude-path '!test/prod.yaml'. Combined with the patterns in a %s file at the scan root. Helm charts, Kustomize configurations and Terraform modules are excluded as whole directories", cautils.IgnoreFileName))
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.NoIgnoreFile, "no-ignore-file", false, fmt.Sprintf("Ignore the %s file at the scan root; only --exclude-path patterns apply", cautils.IgnoreFileName))
+	scanCmd.PersistentFlags().BoolVar(&scanInfo.EnableKustomizeRemote, "enable-kustomize-remote-resources", false, "Allow a Kustomize build during a scan to fetch the remote resources, bases, components and Helm chart repositories that the scanned configuration declares. Off by default because scanned input is untrusted. A Kustomization's Helm configHome is rejected even with this flag, since it can make Helm run a plugin from the scanned repository")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.LabelSelector, "label-selector", "", "Filter collected Kubernetes resources by label selector. Accepts any selector that kubectl -l supports, e.g: --label-selector app=nginx,env!=dev")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.Local, "keep-local", "", false, "If you do not want your Kubescape results reported to configured backend.")
 	scanCmd.PersistentFlags().StringVarP(&scanInfo.Output, "output", "o", "", "Output file. Print output to file and not stdout")
 	scanCmd.PersistentFlags().StringArrayVar(&scanInfo.NotifyURLs, "notify", nil, "POST the scan summary to this webhook URL; Slack incoming webhooks use Block Kit and Microsoft Teams webhooks an Adaptive Card; repeat for multiple destinations")
-	scanCmd.PersistentFlags().BoolVarP(&scanInfo.VerboseMode, "verbose", "v", false, "Display all of the input resources and not only failed resources")
+	scanCmd.PersistentFlags().BoolVarP(&scanInfo.VerboseMode, "verbose", "v", false, "Display detailed results (all input resources in posture views; scenario bindings and steps in attack-scenario view)")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.ShowEvidence, "show-evidence", "E", false, "Show evidence paths with current field values for each failed control (pretty-printer only)")
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.ShowSecrets, "show-secrets", false, "Show secret field values in evidence output. By default secret values are redacted. Only effective with --show-evidence")
-	scanCmd.PersistentFlags().StringVar(&scanInfo.View, "view", string(cautils.SecurityViewType), fmt.Sprintf("View results based on the %s/%s/%s/%s. default is --view=%s", cautils.ResourceViewType, cautils.ControlViewType, cautils.SecurityViewType, cautils.NamespaceViewType, cautils.SecurityViewType))
+	scanCmd.PersistentFlags().StringVar(&scanInfo.View, "view", string(cautils.SecurityViewType), fmt.Sprintf("View results as %s. default is --view=%s", strings.Join(shared.SupportedViews, "/"), cautils.SecurityViewType))
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.UseDefault, "use-default", false, "Load local policy object from default path. If not used will download latest")
 	scanCmd.PersistentFlags().StringSliceVar(&scanInfo.UseFrom, "use-from", nil, "Load local policy object from specified path. If not used will download latest")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.FormatVersion, "format-version", "v2", "Output object can be different between versions, this is for maintaining backward and forward compatibility. Supported:'v1'/'v2'")
@@ -452,6 +468,8 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 	scanCmd.PersistentFlags().IntVar(&scanInfo.MaxParallelResourcePulls, "max-parallel-pulls", 0, "Maximum number of parallel resource pulls from the Kubernetes API server (defaults to 8, or KUBESCAPE_MAX_PARALLEL_PULLS)")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.FleetChildResult, "fleet-child-result", "", "Internal: where a --parallel child process writes its context's result for the parent.")
 	_ = scanCmd.PersistentFlags().MarkHidden("fleet-child-result") // #nosec G104 -- flag defined on this command; MarkHidden only errors for an unknown flag
+	scanCmd.PersistentFlags().BoolVar(&scanInfo.FleetChildStatusOnly, "fleet-child-status-only", false, "Internal: write completion status and attempts without a posture report.")
+	_ = scanCmd.PersistentFlags().MarkHidden("fleet-child-status-only") // #nosec G104 -- flag defined on this command; MarkHidden only errors for an unknown flag
 	scanCmd.PersistentFlags().IntVar(&scanInfo.KubeContextRetries, "retries", 2, "With --kube-contexts, how many more times to try a cluster whose API server never answered, waiting 2s, then 4s, doubling up to 30s between attempts. A cluster that answered with an error, or whose scan was cancelled, is not retried. 0 disables retries.")
 
 	scanCmd.PersistentFlags().StringVar(&scanInfo.ReferenceCluster, "reference-cluster", "", "With --fleet-report, the kube context whose findings the other clusters are read against, so the combined report shows what that cluster found on every control they disagree on. Must be one of --kube-contexts. Without it the report simply says where the clusters disagree.")

@@ -53,13 +53,12 @@ func findingsForControl(controlKey key, control controlEntry, severity string, g
 		return []finding{aggregateFinding(controlKey, control, severity)}
 	}
 
-	findings := make([]finding, 0)
+	var findings []finding
 	for _, rule := range control.Rules {
 		if rule.Status != string(apis.StatusFailed) {
 			continue
 		}
-		failedRuleFindings := findingsForRule(controlKey, control, rule, severity)
-		findings = append(findings, failedRuleFindings...)
+		findings = appendRuleFindings(findings, controlKey, control, rule, severity)
 	}
 	if len(findings) == 0 {
 		return []finding{aggregateFinding(controlKey, control, severity)}
@@ -79,8 +78,8 @@ func aggregateFinding(controlKey key, control controlEntry, severity string) fin
 	}
 }
 
-func findingsForRule(controlKey key, control controlEntry, rule ruleEntry, severity string) []finding {
-	findings := make([]finding, 0, len(rule.Paths)*5)
+func appendRuleFindings(findings []finding, controlKey key, control controlEntry, rule ruleEntry, severity string) []finding {
+	start := len(findings)
 	for _, path := range rule.Paths {
 		failedPath := normalizeEvidencePath(path.FailedPath)
 		if failedPath != "" {
@@ -103,7 +102,7 @@ func findingsForRule(controlKey key, control controlEntry, rule ruleEntry, sever
 			findings = append(findings, makeEvidenceFinding(controlKey, control, rule.Name, evidenceTypeFixCommand, fixCommand, path.ResourceID, severity))
 		}
 	}
-	if len(findings) == 0 {
+	if len(findings) == start {
 		findings = append(findings, makeEvidenceFinding(controlKey, control, rule.Name, evidenceTypeRule, "", "", severity))
 	}
 	return findings
@@ -142,6 +141,9 @@ func normalizeEvidenceCommand(value string) string {
 }
 
 func deduplicateFindings(findings []finding) []finding {
+	if len(findings) < 2 {
+		return findings
+	}
 	byFingerprint := indexFindings(findings, nil)
 	result := make([]finding, 0, len(byFingerprint))
 	for _, item := range byFingerprint {

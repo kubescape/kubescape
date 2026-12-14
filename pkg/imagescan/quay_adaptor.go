@@ -305,7 +305,7 @@ func (w *quayAPIWrapper) DoRequestWithHeaders(ctx context.Context, method, path 
 	var attemptToken string
 	for attempt := 0; attempt <= w.maxRetries; attempt++ {
 		if attempt > 0 && !rateLimitSlept {
-			backoff := w.retryBackoff * time.Duration(1<<(attempt-1))
+			backoff := quayExponentialBackoff(w.retryBackoff, attempt-1)
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
@@ -508,12 +508,17 @@ func parseRetryAfter(header string, defaultBackoff time.Duration) time.Duration 
 	if header == "" {
 		return defaultBackoff
 	}
-	if seconds, err := strconv.Atoi(header); err == nil && seconds > 0 {
-		d := time.Duration(seconds) * time.Second
-		if d > maxQuayRetryAfter {
+	maxSeconds := int(maxQuayRetryAfter / time.Second)
+	if seconds, err := strconv.Atoi(header); err == nil {
+		if seconds <= 0 {
+			return defaultBackoff
+		}
+		if seconds > maxSeconds {
 			return maxQuayRetryAfter
 		}
-		return d
+		return time.Duration(seconds) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(strings.TrimSpace(header), "-") {
+		return maxQuayRetryAfter
 	}
 	if t, err := http.ParseTime(header); err == nil {
 		if d := time.Until(t); d > 0 {

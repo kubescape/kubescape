@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -28,6 +29,10 @@ const (
 	// identity is unknown. Neither can equal the identity of a real resource.
 	withheldMarker     = "#"
 	unidentifiedPrefix = "unidentified#"
+	// relatedPrefix names the identity of an object a control built from
+	// several others (see relatedObjectsIdentity). It cannot equal the identity
+	// of a resource read from a file either.
+	relatedPrefix = "related#"
 )
 
 // ErrNoResourceIdentity is returned when a report holds results but none of the
@@ -78,6 +83,83 @@ func Identity(relativePath string, object map[string]any) string {
 	return strings.Join([]string{relativePath, apiVersion, namespace, kind, name}, identitySeparator)
 }
 
+// resourceIdentity returns the identity of a resource of a report: that of the
+// file and object it was read from, or else that of the objects a control
+// built it from.
+func resourceIdentity(relativePath string, object map[string]any) string {
+	if identity := Identity(relativePath, object); identity != "" {
+		return identity
+	}
+	return relatedObjectsIdentity(object)
+}
+
+// relatedObjectsIdentity returns the identity of an object that a control
+// built from several others, or "" when the object is not one or one of the
+// others cannot be identified. Such an object, like an RBAC subject with the
+// role and binding that grant it, or a workload with the Service in front of
+// it, has its kind, name and namespace at the top level instead of in
+// metadata, and the objects it was built from in relatedObjects, each with the
+// sourcePath of its file. It is identified by those and by its related
+// objects, so it keeps its identity when a document moves within its file.
+func relatedObjectsIdentity(object map[string]any) string {
+	kind, _ := object["kind"].(string)
+	name, _ := object["name"].(string)
+	namespace, _ := object["namespace"].(string)
+	if kind == "" || name == "" {
+		return ""
+	}
+	var related []any
+	switch value := object["relatedObjects"].(type) {
+	case []any:
+		related = value
+	case map[string]any:
+		related = []any{value}
+	}
+	if len(related) == 0 {
+		return ""
+	}
+	identities := make([]string, 0, len(related))
+	for _, raw := range related {
+		relatedObject, _ := raw.(map[string]any)
+		sourcePath, _ := relatedObject["sourcePath"].(string)
+		identity := Identity(fileOfSourcePath(sourcePath), relatedObject)
+		if identity == "" {
+			return ""
+		}
+		identities = append(identities, identity)
+	}
+	sort.Strings(identities)
+	if namespace == "" {
+		namespace = emptyNamespace
+	}
+	return relatedPrefix + strings.Join(append([]string{namespace, kind, name}, identities...), identitySeparator)
+}
+
+// fileOfSourcePath returns the file of a sourcePath, which the scanner writes
+// as the file and the index of the document in it, as in "app.yaml:2". The
+// index is left out, as it changes when a document moves within its file.
+func fileOfSourcePath(sourcePath string) string {
+	volume := filepath.VolumeName(sourcePath)
+	colon := strings.LastIndex(sourcePath[len(volume):], ":")
+	if colon == -1 {
+		return sourcePath
+	}
+	colon += len(volume)
+	suffix := sourcePath[colon+1:]
+	if suffix == "" {
+		return sourcePath
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return sourcePath
+		}
+	}
+	if _, err := strconv.Atoi(suffix); err != nil {
+		return sourcePath
+	}
+	return sourcePath[:colon]
+}
+
 // Canonicalize rewrites the resource IDs of a scan report in JSON form to
 // stable identities. Resource IDs are rewritten everywhere they feed finding
 // comparison: results[].resourceID, resources[].resourceID, the evidence
@@ -114,7 +196,7 @@ func Canonicalize(reportJSON []byte) (*CanonicalReport, error) {
 		source, _ := resource["source"].(map[string]any)
 		relativePath, _ := source["relativePath"].(string)
 		object, _ := resource["object"].(map[string]any)
-		identity := Identity(relativePath, object)
+		identity := resourceIdentity(relativePath, object)
 		if identity == "" {
 			continue
 		}

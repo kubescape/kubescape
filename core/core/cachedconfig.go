@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 )
@@ -18,7 +19,15 @@ func (ks *Kubescape) SetCachedConfig(setConfig *metav1.SetConfig) error {
 	tenant := cautils.NewLocalConfigFromCache()
 
 	if setConfig.Account != "" {
-		tenant.GetConfigObj().AccountID = setConfig.Account
+		configObj := tenant.GetConfigObj()
+		if configObj.AccountID != "" && configObj.AccountID != setConfig.Account &&
+			configObj.AccessKey != "" && setConfig.AccessKey == "" {
+			// The cached access key is bound to the previous account; keeping it
+			// would pair the new account ID with a credential that does not belong to it.
+			configObj.AccessKey = ""
+			logger.L().Warning(fmt.Sprintf("the cached access key belonged to the previous account %q and was removed; set the access key for account %q with 'kubescape config set accessKey <key>'", configObj.AccountID, setConfig.Account))
+		}
+		configObj.AccountID = setConfig.Account
 	}
 	if setConfig.AccessKey != "" {
 		tenant.GetConfigObj().AccessKey = setConfig.AccessKey

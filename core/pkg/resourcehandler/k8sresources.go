@@ -237,6 +237,13 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 		cautils.StopSpinner()
 		return nil, nil, nil, nil, err
 	}
+	// Context kinds were listed without --label-selector; the ones it does not
+	// match are evaluated but not reported.
+	context, err = applyLabelSelectorContext(allResources, scanInfo.LabelSelector, context)
+	if err != nil {
+		cautils.StopSpinner()
+		return nil, nil, nil, nil, err
+	}
 	sessionObj.KindFilterContext = context
 	sessionObj.ControllerCandidates = make(map[string]string)
 	recordControllerCandidates(sessionObj.ControllerCandidates, allResources, queryableResources.workloadRules())
@@ -554,7 +561,7 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		// Partition each object as the pager yields it: cluster-scoped objects
 		// land in the resident batch, while namespaced objects are spilled to
 		// the partition store rather than held on the Go heap.
-		selectorErrs, sinkErr := k8sHandler.pullSingleResourceInto(ctx, &gvr, scanInfo.LabelSelector, qr.FieldSelectors, globalFieldSelectors, qr.Namespaced, func(obj *unstructured.Unstructured) error {
+		selectorErrs, sinkErr := k8sHandler.pullSingleResourceInto(ctx, &gvr, labelSelectorForQuery(qr, scanInfo.LabelSelector), qr.FieldSelectors, globalFieldSelectors, qr.Namespaced, func(obj *unstructured.Unstructured) error {
 			if sessionObj.SingleResourceScan != nil && isOwnedScanWorkload(obj) {
 				return nil
 			}
@@ -693,6 +700,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 	}
 
 	residentContext, err := applyKindFilter(resident.K8SResources, resident.AllResources, scanInfo, sessionObj.SingleResourceScan)
+	if err != nil {
+		return err
+	}
+	residentContext, err = applyLabelSelectorContext(resident.AllResources, scanInfo.LabelSelector, residentContext)
 	if err != nil {
 		return err
 	}
@@ -845,6 +856,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 
 		dedupeServedVersionAliases(batch.K8SResources, batch.AllResources)
 		batchContext, err := applyKindFilter(batch.K8SResources, batch.AllResources, scanInfo, sessionObj.SingleResourceScan)
+		if err != nil {
+			return err
+		}
+		batchContext, err = applyLabelSelectorContext(batch.AllResources, scanInfo.LabelSelector, batchContext)
 		if err != nil {
 			return err
 		}
@@ -1295,72 +1310,74 @@ func (k8sHandler *K8sResourceHandler) pullResourcesForScan(ctx context.Context, 
 		wg sync.WaitGroup
 	)
 
-	sem := make(chan struct{}, k8sHandler.getMaxParallelPulls())
+	recordCanceled := func(qr QueryableResource, err error) {
+		mu.Lock()
+		failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{gvr: qr.GroupVersionResourceTriplet, err: err}
+		mu.Unlock()
+	}
+	pull := func(qr QueryableResource) {
+		if err := ctx.Err(); err != nil {
+			recordCanceled(qr, err)
+			return
+		}
+		apiGroup, apiVersion, resource := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
+		gvr := schema.GroupVersionResource{Group: apiGroup, Version: apiVersion, Resource: resource}
+		result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, labelSelectorForQuery(qr, labelSelector), qr.FieldSelectors, globalFieldSelectors, qr.Namespaced)
+		if err := ctx.Err(); err != nil {
+			recordCanceled(qr, err)
+			return
+		}
 
-	for key := range queryableResources {
-		qr := queryableResources[key]
-		wg.Add(1)
-		go func(qr QueryableResource) {
-			defer wg.Done()
-
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				mu.Lock()
-				failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{
-					gvr: qr.GroupVersionResourceTriplet,
-					err: ctx.Err(),
-				}
-				mu.Unlock()
-				return
-			}
-			defer func() { <-sem }()
-
-			apiGroup, apiVersion, resource := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
-			gvr := schema.GroupVersionResource{Group: apiGroup, Version: apiVersion, Resource: resource}
-			result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, labelSelector, qr.FieldSelectors, globalFieldSelectors, qr.Namespaced)
-			if err := ctx.Err(); err != nil {
-				mu.Lock()
-				failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{
-					gvr: qr.GroupVersionResourceTriplet,
-					err: err,
-				}
-				mu.Unlock()
-				return
-			}
-
-			if failures := classifySelectorFailures(qr.GroupVersionResourceTriplet, selectorErrs); len(failures) > 0 {
-				mu.Lock()
-				for k, v := range failures {
-					failedQueries[k] = v
-				}
-				mu.Unlock()
-			}
-
-			if len(result) == 0 && len(selectorErrs) > 0 {
-				return
-			}
-
-			if namedScan {
-				result = slices.DeleteFunc(result, func(obj unstructured.Unstructured) bool { return isOwnedScanWorkload(&obj) })
-			}
-
-			metaObjs := ConvertMapListToMeta(k8sinterface.ConvertUnstructuredSliceToMap(result))
-			ids := workloadinterface.ListMetaIDs(metaObjs)
-
+		if failures := classifySelectorFailures(qr.GroupVersionResourceTriplet, selectorErrs); len(failures) > 0 {
 			mu.Lock()
-			for j := range metaObjs {
-				allResources[metaObjs[j].GetID()] = metaObjs[j]
-			}
-			gvrKey := qr.GroupVersionResourceTriplet
-			if _, ok := k8sResources[gvrKey]; !ok {
-				k8sResources[gvrKey] = ids
-			} else {
-				k8sResources[gvrKey] = append(k8sResources[gvrKey], ids...)
+			for k, v := range failures {
+				failedQueries[k] = v
 			}
 			mu.Unlock()
-		}(qr)
+		}
+
+		if len(result) == 0 && len(selectorErrs) > 0 {
+			return
+		}
+
+		if namedScan {
+			result = slices.DeleteFunc(result, func(obj unstructured.Unstructured) bool { return isOwnedScanWorkload(&obj) })
+		}
+
+		metaObjs := ConvertMapListToMeta(k8sinterface.ConvertUnstructuredSliceToMap(result))
+		ids := workloadinterface.ListMetaIDs(metaObjs)
+
+		mu.Lock()
+		for j := range metaObjs {
+			allResources[metaObjs[j].GetID()] = metaObjs[j]
+		}
+		gvrKey := qr.GroupVersionResourceTriplet
+		if _, ok := k8sResources[gvrKey]; !ok {
+			k8sResources[gvrKey] = ids
+		} else {
+			k8sResources[gvrKey] = append(k8sResources[gvrKey], ids...)
+		}
+		mu.Unlock()
 	}
+
+	// Bound the workers as well as the simultaneous LIST calls. The unbuffered
+	// channel leaves queued resource types in the existing query map.
+	jobs := make(chan QueryableResource)
+	for range min(k8sHandler.getMaxParallelPulls(), len(queryableResources)) {
+		wg.Go(func() {
+			for qr := range jobs {
+				pull(qr)
+			}
+		})
+	}
+	for _, qr := range queryableResources {
+		select {
+		case jobs <- qr:
+		case <-ctx.Done():
+			recordCanceled(qr, ctx.Err())
+		}
+	}
+	close(jobs)
 
 	wg.Wait()
 	dedupeServedVersionAliases(k8sResources, allResources)

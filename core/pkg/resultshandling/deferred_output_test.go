@@ -2,10 +2,13 @@ package resultshandling
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/anchore/syft/syft/sbom"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/stretchr/testify/assert"
@@ -53,7 +56,7 @@ func TestPrinters_KeepOldFileUntilActionPrintThenReplaceIt(t *testing.T) {
 				got, err = os.ReadFile(path)
 				require.NoError(t, err)
 				switch format {
-				case printer.GitHubActionsFormat, printer.GitLabContainerScanningFormat, printer.PolicyReportFormat:
+				case printer.GitHubActionsFormat, printer.GitLabContainerScanningFormat, printer.PolicyReportFormat, printer.GitLabSASTFormat, printer.GitLabCodeQualityFormat, printer.CycloneDXFormat, printer.SPDXFormat:
 					assert.Equal(t, old, string(got), "no-data ActionPrint must keep the old report")
 				default:
 					assert.NotContains(t, string(got), old, "ActionPrint must replace the old report")
@@ -82,5 +85,64 @@ func TestPrinters_NilWriterDoesNotPanic(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// TestPrinters_SBOMFormatsReplaceLongerExistingFile verifies that a successful
+// CycloneDX or SPDX ActionPrint through SetWriter still truncates and cleanly
+// replaces a pre-existing longer report instead of leaving trailing bytes.
+func TestPrinters_SBOMFormatsReplaceLongerExistingFile(t *testing.T) {
+	old := strings.Repeat("OLD-SBOM-REPORT-CONTENT-", 1000)
+	imageScanData := []cautils.ImageScanData{{
+		Image: "test-image:latest",
+		SBOM:  &sbom.SBOM{},
+	}}
+
+	for _, tc := range []struct {
+		format    string
+		checkJSON func(t *testing.T, doc map[string]interface{})
+	}{
+		{
+			format: printer.CycloneDXFormat,
+			checkJSON: func(t *testing.T, doc map[string]interface{}) {
+				t.Helper()
+				assert.Equal(t, "CycloneDX", doc["bomFormat"])
+			},
+		},
+		{
+			format: printer.SPDXFormat,
+			checkJSON: func(t *testing.T, doc map[string]interface{}) {
+				t.Helper()
+				version, ok := doc["spdxVersion"].(string)
+				require.True(t, ok, "expected spdxVersion field")
+				assert.True(t, strings.HasPrefix(version, "SPDX-"))
+			},
+		},
+	} {
+		t.Run(tc.format, func(t *testing.T) {
+			ctx := context.Background()
+			outPath := filepath.Join(t.TempDir(), "sbom"+printer.FormatOutputExt[tc.format])
+			require.NoError(t, os.WriteFile(outPath, []byte(old), 0o600))
+
+			p := NewPrinter(ctx, tc.format, &cautils.ScanInfo{}, "cluster")
+			require.NoError(t, p.SetWriter(ctx, outPath))
+
+			beforePrint, err := os.ReadFile(outPath)
+			require.NoError(t, err)
+			require.Equal(t, old, string(beforePrint), "SetWriter must preserve existing report until ActionPrint")
+
+			require.NoError(t, p.ActionPrint(ctx, nil, imageScanData))
+			require.NoError(t, ClosePrinter(p))
+
+			got, err := os.ReadFile(outPath)
+			require.NoError(t, err)
+			require.NotEmpty(t, got)
+			require.Less(t, len(got), len(old), "existing fixture must be strictly longer than printed SBOM output")
+			assert.NotContains(t, string(got), "OLD-SBOM-REPORT-CONTENT-", "PrepareOutput must truncate pre-existing longer report")
+
+			var doc map[string]interface{}
+			require.NoError(t, json.Unmarshal(got, &doc), "replaced file must contain only complete valid SBOM JSON")
+			tc.checkJSON(t, doc)
+		})
 	}
 }

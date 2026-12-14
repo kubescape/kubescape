@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/kubescape/kubescape/v4/core/meta"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 
 	"github.com/kubescape/backend/pkg/versioncheck"
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -94,8 +95,8 @@ func GetUpdateCmd(ks meta.IKubescape) *cobra.Command {
 
 			// Checking the user's version of kubescape to the latest release
 			out := cmd.OutOrStdout()
-			useColor := shouldColor(out)
-			chalk := colorBuilder(useColor)
+			useColor := termcolor.Enabled(out)
+			chalk := termcolor.Builder(useColor)
 
 			if isDevelopmentBuild(versioncheck.BuildNumber) {
 				msg := "Nothing to update: you are running the development version"

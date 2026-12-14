@@ -1,0 +1,6 @@
+--- PASS: TestFleetE2E_CompactChildExitAndOutput (5.54s)
+--- PASS: TestFleetE2E_ParallelMatchesSequential (0.67s)
+--- PASS: TestFleetWorkerPool (0.02s)
+--- PASS: TestFleetWorkerPoolCapsSubprocesses (0.29s)
+ok  	github.com/kubescape/kubescape/v4/cmd/scan	6.597s
+exit=0

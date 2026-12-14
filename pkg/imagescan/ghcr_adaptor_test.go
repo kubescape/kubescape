@@ -74,7 +74,155 @@ func TestGHCRAdaptor_ListImagesSkipsUntaggedAndDeduplicates(t *testing.T) {
 		"ghcr.io/my-org/app-b:v2.0",
 	}, images)
 }
+func TestGHCRAdaptor_ListImagesWithFilters(t *testing.T) {
+	tests := []struct {
+		name         string
+		filters      RegistryFilters
+		wantImages   []string
+		wantBackend  int32
+		wantFrontend int32
+	}{
+		{
+			name: "no filters",
+			wantImages: []string{
+				"ghcr.io/my-org/backend-api:latest",
+				"ghcr.io/my-org/backend-api:v1.0",
+				"ghcr.io/my-org/backend-api:v2.0",
+				"ghcr.io/my-org/frontend-web:latest",
+				"ghcr.io/my-org/frontend-web:v2.1",
+			},
+			wantBackend:  1,
+			wantFrontend: 1,
+		},
+		{
+			name:    "package filter only",
+			filters: RegistryFilters{Package: "backend-*"},
+			wantImages: []string{
+				"ghcr.io/my-org/backend-api:latest",
+				"ghcr.io/my-org/backend-api:v1.0",
+				"ghcr.io/my-org/backend-api:v2.0",
+			},
+			wantBackend: 1,
+		},
+		{
+			name:    "tag filter only",
+			filters: RegistryFilters{Tag: "v2.*"},
+			wantImages: []string{
+				"ghcr.io/my-org/backend-api:v2.0",
+				"ghcr.io/my-org/frontend-web:v2.1",
+			},
+			wantBackend:  1,
+			wantFrontend: 1,
+		},
+		{
+			name: "combined filters",
+			filters: RegistryFilters{
+				Package: "backend-*",
+				Tag:     "v2.*",
+			},
+			wantImages: []string{
+				"ghcr.io/my-org/backend-api:v2.0",
+			},
+			wantBackend: 1,
+		},
+		{
+			name:    "no matching packages",
+			filters: RegistryFilters{Package: "missing-*"},
+		},
+		{
+			name:         "no matching tags",
+			filters:      RegistryFilters{Tag: "v9.*"},
+			wantBackend:  1,
+			wantFrontend: 1,
+		},
+	}
 
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var backendRequests atomic.Int32
+			var frontendRequests atomic.Int32
+
+			srv := httptest.NewServer(http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+
+					switch r.URL.Path {
+					case "/orgs/my-org/packages":
+						_ = json.NewEncoder(w).Encode([]GHCRPackage{
+							{ID: 1, Name: "frontend-web", Visibility: "public"},
+							{ID: 2, Name: "backend-api", Visibility: "public"},
+						})
+
+					case "/orgs/my-org/packages/container/backend-api/versions":
+						backendRequests.Add(1)
+						_, _ = w.Write([]byte(`[
+							{
+								"id": 10,
+								"name": "sha256:111",
+								"metadata": {
+									"package_type": "container",
+									"container": {
+										"tags": ["v2.0", "latest", "v1.0", "v2.0", ""]
+									}
+								}
+							}
+						]`))
+
+					case "/orgs/my-org/packages/container/frontend-web/versions":
+						frontendRequests.Add(1)
+						_, _ = w.Write([]byte(`[
+							{
+								"id": 20,
+								"name": "sha256:222",
+								"metadata": {
+									"package_type": "container",
+									"container": {
+										"tags": ["v2.1", "latest"]
+									}
+								}
+							}
+						]`))
+
+					default:
+						http.NotFound(w, r)
+					}
+				},
+			))
+			defer srv.Close()
+
+			adaptor := NewGHCRAdaptor(
+				WithGHCRAPIBaseURL(srv.URL),
+				WithGHCRInsecureHTTPCredentials(),
+				WithGHCRMaxRetries(0),
+			)
+			defer func() { _ = adaptor.Destroy() }()
+
+			require.NoError(t, adaptor.Login(
+				context.Background(),
+				"ghcr.io",
+				RegistryCredentials{Token: "ghp_testtoken"},
+			))
+
+			images, err := adaptor.ListImagesWithFilters(
+				context.Background(),
+				"my-org",
+				true,
+				tt.filters,
+			)
+
+			require.NoError(t, err)
+
+			if len(tt.wantImages) == 0 {
+				assert.Empty(t, images)
+			} else {
+				assert.Equal(t, tt.wantImages, images)
+			}
+
+			assert.Equal(t, tt.wantBackend, backendRequests.Load())
+			assert.Equal(t, tt.wantFrontend, frontendRequests.Load())
+		})
+	}
+}
 func TestGHCRAdaptor_EmptyOrgAndPagination(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -378,4 +526,77 @@ func TestGHCRAdaptor_FailedReloginClearsSession(t *testing.T) {
 			assert.Zero(t, oldTokenRequests.Load(), "old token must not be sent after failed re-login")
 		})
 	}
+}
+
+func TestGHCRAdaptor_RetryAfterBehavior(t *testing.T) {
+	t.Run("does not double sleep when Retry-After is honored", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]GHCRPackage{})
+		}))
+		defer srv.Close()
+
+		adaptor := NewGHCRAdaptor(
+			WithGHCRAPIBaseURL(srv.URL),
+			WithGHCRInsecureHTTPCredentials(),
+			WithGHCRMaxRetries(1),
+			WithGHCRRetryBackoff(3*time.Second),
+		)
+		require.NoError(t, adaptor.Login(context.Background(), "ghcr.io", RegistryCredentials{
+			Authority: "ghcr.io",
+			Token:     "test-auth-" + t.Name(),
+		}))
+
+		start := time.Now()
+		pkgs, err := adaptor.ListOrgPackages(context.Background(), "retry-after-org")
+		elapsed := time.Since(start)
+
+		require.NoError(t, err)
+		assert.Empty(t, pkgs)
+		assert.Equal(t, int32(2), attempts.Load())
+		assert.GreaterOrEqual(t, elapsed, 900*time.Millisecond)
+		assert.Less(t, elapsed, 2500*time.Millisecond)
+	})
+
+	t.Run("caps ordinary and overflow Retry-After values through GHCR path", func(t *testing.T) {
+		for _, header := range []string{"86400", "18446744074", "99999999999999999999999"} {
+			t.Run(header, func(t *testing.T) {
+				assert.Equal(t, maxQuayRetryAfter, parseRetryAfter(header, 0))
+
+				var attempts atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					attempts.Add(1)
+					w.Header().Set("Retry-After", header)
+					w.WriteHeader(http.StatusTooManyRequests)
+				}))
+				defer srv.Close()
+
+				adaptor := NewGHCRAdaptor(
+					WithGHCRAPIBaseURL(srv.URL),
+					WithGHCRInsecureHTTPCredentials(),
+					WithGHCRMaxRetries(1),
+					WithGHCRRetryBackoff(time.Millisecond),
+				)
+				require.NoError(t, adaptor.Login(context.Background(), "ghcr.io", RegistryCredentials{
+					Authority: "ghcr.io",
+					Token:     "test-auth-" + t.Name(),
+				}))
+
+				// 400ms exceeds the ~290ms wrapped duration of 18446744074*time.Second,
+				// so only a properly capped 60s wait hits context.DeadlineExceeded before attempt 2.
+				ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+				defer cancel()
+
+				_, err := adaptor.ListOrgPackages(ctx, "overflow-org")
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.Equal(t, int32(1), attempts.Load())
+			})
+		}
+	})
 }

@@ -44,15 +44,18 @@ func ResolveContainedPath(baseDir, target string) (string, error) {
 		return filepath.Clean(target), nil
 	}
 
+	// Both steps share one limit on the links they follow.
+	walk := newLinkWalk()
+
 	// Canonicalize baseDir preserving symlink/.. semantics
-	canonicalBase, err := resolveBaseDir(baseDir)
+	canonicalBase, err := resolveBaseDir(baseDir, walk)
 	if err != nil {
 		return "", err
 	}
 
 	// Resolve target component by component to ensure symlinks are evaluated
 	// before any parent ("..") directory traversal occurs.
-	resolvedTarget, err := resolveComponentsPreservingSymlinks(canonicalBase, target)
+	resolvedTarget, err := resolveComponentsPreservingSymlinks(canonicalBase, target, walk)
 	if err != nil {
 		return "", err
 	}
@@ -82,7 +85,8 @@ func splitPath(p string) []string {
 // It resolves symbolic links component by component so that parent traversal ("..")
 // operates on the physical parent of a symlink target rather than lexically collapsing.
 // All components in p must exist on disk.
-func resolveExistingPath(p string) (string, error) {
+// walk is shared by every step of one resolution.
+func resolveExistingPath(p string, walk *linkWalk) (string, error) {
 	if p == "" || strings.ContainsRune(p, 0) {
 		return "", ErrInvalidPath
 	}
@@ -98,7 +102,15 @@ func resolveExistingPath(p string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("failed to get current working directory: %w", err)
 		}
-		canonWd, err := filepath.EvalSymlinks(wd)
+		var canonWd string
+		if walkLinkTargets {
+			// The working directory may be, or lie under, a junction, which
+			// filepath.EvalSymlinks leaves unresolved, so walk it like any
+			// other path.
+			canonWd, err = resolveExistingPath(wd, walk)
+		} else {
+			canonWd, err = filepath.EvalSymlinks(wd)
+		}
 		if err != nil {
 			return "", fmt.Errorf("failed to resolve symlinks for working directory %q: %w", wd, err)
 		}
@@ -129,15 +141,11 @@ func resolveExistingPath(p string) (string, error) {
 		if lstatErr != nil {
 			return "", fmt.Errorf("failed to stat path %q: %w", p, lstatErr)
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			resolvedSymlink, evalErr := filepath.EvalSymlinks(next)
-			if evalErr != nil {
-				return "", fmt.Errorf("failed to resolve symlink %q: %w", next, evalErr)
-			}
-			cur = resolvedSymlink
-		} else {
-			cur = next
+		resolved, err := resolveLink(next, fi, walk)
+		if err != nil {
+			return "", err
 		}
+		cur = resolved
 	}
 
 	canonicalPath, err := filepath.EvalSymlinks(cur)
@@ -156,15 +164,15 @@ func resolveExistingPath(p string) (string, error) {
 // operates on the physical parent of a symlink target rather than lexically collapsing.
 // All components in baseDir must exist and the final resolved path must be a directory.
 func ResolveBaseDir(baseDir string) (string, error) {
-	return resolveBaseDir(baseDir)
+	return resolveBaseDir(baseDir, newLinkWalk())
 }
 
 // resolveBaseDir resolves baseDir to a canonical, absolute directory path.
 // It resolves symbolic links component by component so that parent traversal ("..")
 // operates on the physical parent of a symlink target rather than lexically collapsing.
 // All components in baseDir must exist and the final resolved path must be a directory.
-func resolveBaseDir(baseDir string) (string, error) {
-	canonicalBase, err := resolveExistingPath(baseDir)
+func resolveBaseDir(baseDir string, walk *linkWalk) (string, error) {
+	canonicalBase, err := resolveExistingPath(baseDir, walk)
 	if err != nil {
 		return "", err
 	}
@@ -183,7 +191,7 @@ func resolveBaseDir(baseDir string) (string, error) {
 // Symlinks are evaluated immediately as they are encountered, so that ".." operates
 // on the actual filesystem parent of the resolved directory rather than being
 // lexically collapsed.
-func resolveComponentsPreservingSymlinks(canonicalBase, target string) (string, error) {
+func resolveComponentsPreservingSymlinks(canonicalBase, target string, walk *linkWalk) (string, error) {
 	vol := filepath.VolumeName(target)
 	var cur string
 	var rest string
@@ -229,15 +237,11 @@ func resolveComponentsPreservingSymlinks(canonicalBase, target string) (string, 
 		next := filepath.Join(cur, seg)
 		fi, lstatErr := os.Lstat(next)
 		if lstatErr == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
-				resolvedSymlink, evalErr := filepath.EvalSymlinks(next)
-				if evalErr != nil {
-					return "", fmt.Errorf("failed to resolve symlink %q: %w", next, evalErr)
-				}
-				cur = resolvedSymlink
-			} else {
-				cur = next
+			resolved, err := resolveLink(next, fi, walk)
+			if err != nil {
+				return "", err
 			}
+			cur = resolved
 		} else if errors.Is(lstatErr, fs.ErrNotExist) || os.IsNotExist(lstatErr) {
 			missingTail = append(missingTail, seg)
 		} else {
@@ -251,6 +255,101 @@ func resolveComponentsPreservingSymlinks(canonicalBase, target string) (string, 
 		return filepath.Join(all...), nil
 	}
 	return cur, nil
+}
+
+// maxLinks bounds the links followed to resolve one path, as
+// filepath.EvalSymlinks does. Every link read counts, so neither links that
+// point at each other nor targets that name the same link many times can make
+// resolution loop or grow without bound.
+const maxLinks = 255
+
+// linkWalk is the state shared by every step of one resolution.
+type linkWalk struct {
+	remaining int // links that may still be followed
+	depth     int // links being resolved inside one another
+}
+
+func newLinkWalk() *linkWalk {
+	return &linkWalk{remaining: maxLinks}
+}
+
+// readlink is os.Readlink, replaceable in tests.
+var readlink = os.Readlink
+
+// reparseTagNameSurrogate is set in the tag of a Windows reparse point that
+// stands for another named entry, such as a junction or a symlink, rather than
+// holding its own data, such as a cloud file placeholder.
+const reparseTagNameSurrogate = 0x20000000
+
+// resolveLink returns the path the existing entry next leads to, or next
+// itself when it is not a link.
+//
+// Outside Windows a symlink is resolved with filepath.EvalSymlinks. On Windows
+// that is not enough: since Go 1.23 a directory junction reports
+// os.ModeIrregular rather than os.ModeSymlink, and filepath.EvalSymlinks
+// follows neither a junction nor a symlink whose destination passes through
+// one. There the target of a symlink or junction is read and walked like any
+// other path, so a chain mixing both resolves to a real location, under the
+// same limit.
+func resolveLink(next string, fi os.FileInfo, walk *linkWalk) (string, error) {
+	kind := "symlink"
+	switch {
+	case fi.Mode()&os.ModeSymlink != 0:
+		if !walkLinkTargets {
+			resolved, err := filepath.EvalSymlinks(next)
+			if err != nil {
+				return "", fmt.Errorf("failed to resolve symlink %q: %w", next, err)
+			}
+			return resolved, nil
+		}
+	case walkLinkTargets && fi.Mode()&os.ModeIrregular != 0:
+		tag, err := reparseTag(next)
+		if err != nil {
+			return "", fmt.Errorf("failed to inspect reparse point %q: %w", next, err)
+		}
+		if tag&reparseTagNameSurrogate == 0 {
+			// The entry holds its own data and is used as it is.
+			return next, nil
+		}
+		kind = "junction"
+	default:
+		return next, nil
+	}
+
+	if walk.remaining == 0 {
+		return "", fmt.Errorf("failed to resolve %s %q: too many links", kind, next)
+	}
+	walk.remaining--
+	target, err := readlink(next)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve %s %q: %w", kind, next, err)
+	}
+	walk.depth++
+	resolved, err := resolveExistingPath(linkTargetPath(next, target), walk)
+	walk.depth--
+	if err != nil {
+		if walk.depth > 0 {
+			// Name only the first link, not every one in a chain.
+			return "", err
+		}
+		return "", fmt.Errorf("failed to resolve %s %q: %w", kind, next, err)
+	}
+	return resolved, nil
+}
+
+// linkTargetPath returns the target read from the link at next as a path to
+// walk. A relative target is not cleaned, so that ".." in it is walked after
+// the links before it are resolved, as filepath.EvalSymlinks does.
+func linkTargetPath(next, target string) string {
+	switch {
+	case filepath.IsAbs(target):
+		return target
+	case filepath.VolumeName(target) == "" && target != "" && os.IsPathSeparator(target[0]):
+		// Rooted on the link's own volume, such as \dir on Windows.
+		return filepath.VolumeName(next) + target
+	default:
+		return filepath.Dir(next) + string(filepath.Separator) + target
+	}
 }
 
 // canonicalSpelling returns the existing path p spelled the way
@@ -274,11 +373,12 @@ func canonicalSpelling(p string) string {
 // Returns false if resolution fails (e.g. nonexistent file, dangling symlink,
 // permission error) or if target escapes base.
 func IsPathContained(base, target string) bool {
-	resolvedBase, err := resolveBaseDir(base)
+	walk := newLinkWalk()
+	resolvedBase, err := resolveBaseDir(base, walk)
 	if err != nil {
 		return false
 	}
-	resolvedTarget, err := resolveExistingPath(target)
+	resolvedTarget, err := resolveExistingPath(target, walk)
 	if err != nil {
 		return false
 	}

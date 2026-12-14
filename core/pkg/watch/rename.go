@@ -130,7 +130,7 @@ func newSnapshot(reportJSON []byte) (*snapshot, error) {
 		if resource.ResourceID == "" {
 			continue
 		}
-		if Identity(resource.Source.RelativePath, resource.Object) == "" {
+		if resourceIdentity(resource.Source.RelativePath, resource.Object) == "" {
 			snap.unidentified = true
 			break
 		}
@@ -158,6 +158,12 @@ func keyOfObject(object map[string]any) objectKey {
 	metadata, _ := object["metadata"].(map[string]any)
 	name, _ := metadata["name"].(string)
 	namespace, _ := metadata["namespace"].(string)
+	if metadata == nil {
+		// An object a control built from others has these at the top level (see
+		// relatedObjectsIdentity).
+		name, _ = object["name"].(string)
+		namespace, _ = object["namespace"].(string)
+	}
 	if namespace == "" {
 		namespace = emptyNamespace
 	}
@@ -167,7 +173,16 @@ func keyOfObject(object map[string]any) objectKey {
 // keyOfIdentity reads the key out of an identity, which ends in
 // apiVersion::namespace::kind::name after the path of the file. The path is
 // taken from the front, as it is the part that could itself hold the separator.
+// The identity of an object a control built from others starts with its
+// namespace, kind and name instead, and it has no apiVersion.
 func keyOfIdentity(identity string) (objectKey, bool) {
+	if rest, ok := strings.CutPrefix(identity, relatedPrefix); ok {
+		parts := strings.SplitN(rest, identitySeparator, 4)
+		if len(parts) < 4 {
+			return objectKey{}, false
+		}
+		return objectKey{namespace: parts[0], kind: parts[1], name: parts[2]}, true
+	}
 	parts := strings.Split(identity, identitySeparator)
 	if len(parts) < 5 {
 		return objectKey{}, false
@@ -179,10 +194,22 @@ func keyOfIdentity(identity string) (objectKey, bool) {
 // contentFingerprint digests an object without the field that says where it
 // came from. The encoding sorts keys, so equal content gives an equal digest.
 func contentFingerprint(object map[string]any) (string, error) {
-	content := make(map[string]any, len(object))
-	for field, value := range object {
-		if field != "sourcePath" {
-			content[field] = value
+	content := withoutSourcePath(object)
+	if _, read := object["metadata"]; !read {
+		// An object a control built from others holds them, each with where it
+		// was read from (see relatedObjectsIdentity), which is not content either.
+		switch related := content["relatedObjects"].(type) {
+		case []any:
+			objects := make([]any, len(related))
+			for i, value := range related {
+				objects[i] = value
+				if relatedObject, ok := value.(map[string]any); ok {
+					objects[i] = withoutSourcePath(relatedObject)
+				}
+			}
+			content["relatedObjects"] = objects
+		case map[string]any:
+			content["relatedObjects"] = withoutSourcePath(related)
 		}
 	}
 	encoded, err := json.Marshal(content)
@@ -191,6 +218,17 @@ func contentFingerprint(object map[string]any) (string, error) {
 	}
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// withoutSourcePath returns a shallow copy of an object without its sourcePath.
+func withoutSourcePath(object map[string]any) map[string]any {
+	content := make(map[string]any, len(object))
+	for field, value := range object {
+		if field != "sourcePath" {
+			content[field] = value
+		}
+	}
+	return content
 }
 
 // detectRenames finds the resources that moved between two scans, and says why

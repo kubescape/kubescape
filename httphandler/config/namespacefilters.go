@@ -82,7 +82,7 @@ func readNamespaceFilters(path string) (NamespaceFilters, error) {
 	// ConfigMaps are limited to 1 MiB; reject oversized standalone files too.
 	const maxBytes = 1 << 20
 
-	data, err := readBoundedRegularFile(path, maxBytes, ErrNamespaceFiltersNotRegular, ErrNamespaceFiltersTooLarge)
+	data, err := ReadBoundedRegularFile(path, maxBytes, ErrNamespaceFiltersNotRegular, ErrNamespaceFiltersTooLarge)
 	if err != nil {
 		return NamespaceFilters{}, err
 	}

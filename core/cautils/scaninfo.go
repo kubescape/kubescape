@@ -22,6 +22,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -117,6 +118,11 @@ const (
 	// score, so namespaces are ranked worst-first and stay comparable to one
 	// another and to the cluster-wide score.
 	NamespaceViewType ViewTypes = "namespace"
+
+	// AttackScenarioViewType composes evidence already produced by a scan into
+	// reviewed declarative attack scenarios. It performs no extra collection
+	// and does not claim that an attack was executed.
+	AttackScenarioViewType ViewTypes = "attack-scenario"
 )
 
 type PolicyIdentifier struct {
@@ -134,6 +140,7 @@ type ScanInfo struct {
 	UseFrom                   []string                               // Load framework from local file (instead of download). Use when running offline
 	UseDefault                bool                                   // Load framework from cached file (instead of download). Use when running offline
 	UseArtifactsFrom          string                                 // Load artifacts from local path. Use when running offline
+	ArtifactsFromCache        bool                                   // UseArtifactsFrom is a cache of downloaded artifacts, so the policies may be downloaded when it has no framework
 	ControlsVersion           string                                 // Pin the regolibrary release used to download policies (e.g. "v2.0.301"). Empty uses the latest release
 	ReleasedPolicyStore       *getter.DownloadReleasedPolicy         // Optional. A store of the released policies that the caller keeps across a series of scans, so that they, the control configuration, the exceptions and the attack tracks are downloaded once for the series and not once per scan. Used only by a scan of the release ControlsVersion names; any other scan makes its own
 	ScanContract              *reporthandlingv2.ScanContractMetadata // Selected repository scan contract provenance, populated only when --scan-contract is used
@@ -154,6 +161,7 @@ type ScanInfo struct {
 	LabelSelector             string                       // filter collected resources by Kubernetes label selector (e.g. "app=nginx,env!=dev")
 	ExcludePaths              []string                     // gitignore-style patterns excluding paths from file, directory and repository scans
 	NoIgnoreFile              bool                         // do not read the .kubescapeignore file at the scan root
+	EnableKustomizeRemote     bool                         // allow Kustomize builds during a scan to fetch remote resources, bases, components and Helm chart repositories declared by the scanned configuration. Use with caution (off by default; a Helm configHome is always rejected)
 	Namespace                 string                       // target namespace for workload scans
 	NamespaceDefaulted        bool                         // true when target namespace for workload scans was defaulted to "default"
 	WorkspaceDir              string                       // Workspace root directory for containment enforcement
@@ -242,6 +250,7 @@ type ScanInfo struct {
 	KubeContextRetries        int                         // --retries: with --kube-contexts, how many more times to try a cluster whose API server never answered
 	KubeContextParallel       int                         // --parallel: with --kube-contexts, how many contexts to scan at once, each in its own process
 	FleetChildResult          string                      // internal: where a --parallel child writes its context's result for the parent to read back
+	FleetChildStatusOnly      bool                        // internal: send only completion status and attempts to the parent
 	WholeClusterPolicy        WholeClusterExecutionPolicy // Execution policy for whole-cluster controls (projected, fallback, skip, verify)
 	GitCloneDepth             *int                        // Clone depth for remote Git repository scans (default: 0 for full commit history; set > 0 e.g. 1 for shallow tip-only clone; nil defaults to 0)
 }
@@ -345,6 +354,11 @@ func (scanInfo *ScanInfo) Init(ctx context.Context, policyIdentifiers []PolicyId
 	// --use-artifacts-from both point at the local store on the offline HTTP handler path -
 	// and a repeated path costs an extra read and unmarshal per policy load.
 	scanInfo.UseFrom = unique(scanInfo.UseFrom)
+	// Without a local framework the scan would go on with a downloaded one, which
+	// is not what a directory of offline artifacts is for.
+	if scanInfo.UseArtifactsFrom != "" && !scanInfo.ArtifactsFromCache && len(scanInfo.UseFrom) == 0 {
+		return fmt.Errorf("no usable framework in artifacts directory %q: run 'kubescape download artifacts --output <dir>' to get one, or pass a framework file with --use-from", scanInfo.UseArtifactsFrom)
+	}
 	if scanInfo.ScanID == "" {
 		scanInfo.ScanID = uuid.NewString()
 	}
@@ -414,11 +428,16 @@ func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {
 		}
 		filePath := filepath.Join(scanInfo.UseArtifactsFrom, f.Name())
 		file, err := readArtifactFile(filePath)
-		if err == nil {
-			var framework reporthandling.Framework
-			if err := json.Unmarshal(file, &framework); err == nil && framework.Name != "" {
-				scanInfo.UseFrom = append(scanInfo.UseFrom, filePath)
+		if err != nil {
+			// A mounted ConfigMap or Secret has a link to a directory next to its
+			// files, so only a regular file that cannot be read is worth a warning.
+			if !errors.Is(err, ErrArtifactFileNotRegular) {
+				logger.L().Ctx(ctx).Warning("skipping artifact file", helpers.String("path", filePath), helpers.Error(err))
 			}
+			continue
+		}
+		if isFrameworkFile(file) {
+			scanInfo.UseFrom = append(scanInfo.UseFrom, filePath)
 		}
 	}
 	// set config-inputs file
@@ -435,6 +454,18 @@ func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {
 		scanInfo.AttackTracks = filepath.Join(scanInfo.UseArtifactsFrom, LocalAttackTracksFilename)
 	}
 	return nil
+}
+
+// isFrameworkFile reports whether data is a framework definition. A byte order
+// mark is accepted, as it is when the policy is loaded: skipping such a file
+// here would leave the user's framework out of the scan.
+func isFrameworkFile(data []byte) bool {
+	text, err := textencoding.DecodeBOM(data)
+	if err != nil {
+		return false
+	}
+	var framework reporthandling.Framework
+	return json.Unmarshal(text, &framework) == nil && framework.Name != ""
 }
 
 var (

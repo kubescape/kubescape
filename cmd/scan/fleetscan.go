@@ -74,7 +74,7 @@ func validateKubeContextsSupported(cmd *cobra.Command, scanInfo *cautils.ScanInf
 	}
 	switch cmd.Name() {
 	case "scan":
-		if scanInfo.View != string(cautils.SecurityViewType) {
+		if shared.NormalizeView(scanInfo.View) != string(cautils.SecurityViewType) {
 			return fmt.Errorf("--kube-contexts is not yet supported with --view=%s; only the default security view (no --view, or --view=%s) supports scanning multiple contexts in one run", scanInfo.View, cautils.SecurityViewType)
 		}
 	case "framework", "control", "workload":
@@ -480,7 +480,12 @@ func fleetScan(baseScanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifi
 	// A plain --kube-contexts run keeps its memory profile: each context's
 	// results are released as soon as that context is done, exactly as before.
 	wantFleetReport := fleetReportRequested(baseScanInfo.FleetReport)
-	keepClusters := wantFleetReport || baseScanInfo.FleetChildResult != ""
+	statusOnly := baseScanInfo.FleetChildStatusOnly
+	if statusOnly && (baseScanInfo.FleetChildResult == "" || len(baseScanInfo.KubeContexts) != 1 || baseScanInfo.KubeContextParallel > 1 || wantFleetReport) {
+		return errors.New("status-only child results require one in-process context and a child-result path")
+	}
+	keepClusters := wantFleetReport || (baseScanInfo.FleetChildResult != "" && !statusOnly)
+	var childStatus fleetChildStatus
 
 	var failed []string
 	incomplete := false
@@ -504,6 +509,8 @@ func fleetScan(baseScanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifi
 			if keepClusters {
 				outcome.cluster = newClusterResult(kubeContext, results, err, elapsed)
 				outcome.cluster.Attempts = attempts
+			} else if statusOnly {
+				childStatus = fleetChildStatus{kubeContext, clusterResultStatus(results, err), attempts}
 			}
 		}
 		attempts, err := outcome.attempts, outcome.err
@@ -526,7 +533,11 @@ func fleetScan(baseScanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifi
 		logger.L().Success("fleet scan: context completed", helpers.String("context", kubeContext))
 	}
 
-	if baseScanInfo.FleetChildResult != "" {
+	if statusOnly {
+		if err := writeFleetJSON(baseScanInfo.FleetChildResult, childStatus); err != nil {
+			logger.L().Error("fleet scan: result for the parent not written", helpers.Error(err))
+		}
+	} else if baseScanInfo.FleetChildResult != "" {
 		writeFleetChildResult(baseScanInfo.FleetChildResult, clusters)
 	}
 
@@ -713,10 +724,10 @@ func newClusterResult(kubeContext string, results *resultshandling.ResultsHandle
 		ClusterID: kubeContext,
 		Context:   kubeContext,
 		Duration:  elapsed.String(),
+		Status:    clusterResultStatus(results, err),
 	}
 
-	if results == nil || results.GetData() == nil || results.GetData().Report == nil {
-		cluster.Status = failureStatus(err)
+	if cluster.Status != fleet.ClusterScanned {
 		if err != nil {
 			cluster.Error = err.Error()
 		}
@@ -729,7 +740,6 @@ func newClusterResult(kubeContext string, results *resultshandling.ResultsHandle
 	score := results.GetComplianceScore()
 	coverage := results.GetData().ScanCoverage
 
-	cluster.Status = fleet.ClusterScanned
 	cluster.Report = report
 	cluster.ComplianceScore = &score
 	cluster.Coverage = &coverage
@@ -737,6 +747,13 @@ func newClusterResult(kubeContext string, results *resultshandling.ResultsHandle
 }
 
 // failureStatus classifies a context whose scan produced no results.
+func clusterResultStatus(results *resultshandling.ResultsHandler, err error) fleet.ClusterScanStatus {
+	if results != nil && results.GetData() != nil && results.GetData().Report != nil {
+		return fleet.ClusterScanned
+	}
+	return failureStatus(err)
+}
+
 func failureStatus(err error) fleet.ClusterScanStatus {
 	var interrupted interruptedError
 	switch {
@@ -815,6 +832,10 @@ func networkFailure(err error) bool {
 // encoded and flushed, so a failed write cannot destroy a previous good
 // report or leave a truncated report that still looks like the latest run.
 func writeFleetReport(path string, report *fleet.FleetReport) error {
+	return writeFleetJSON(path, report)
+}
+
+func writeFleetJSON(path string, report any) error {
 	// A discard sink has no report to publish. In particular, do not pass
 	// it to the atomic writer, which would try to replace the device.
 	if strings.TrimSpace(path) == os.DevNull {

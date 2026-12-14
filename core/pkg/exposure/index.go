@@ -17,7 +17,7 @@ import (
 type Index struct {
 	services         map[ServiceRef]*corev1.Service
 	ingressesByNS    map[string][]*networkingv1.Ingress
-	routesByNS       map[string][]*gatewayRoute
+	routesByBackend  map[ServiceRef][]*gatewayRoute
 	gateways         map[ServiceRef]*gateway // keyed the same shape as ServiceRef: namespace+name
 	namespacesByName map[string]NamespaceInfo
 
@@ -62,7 +62,7 @@ func NewIndex(services []corev1.Service, ingresses []networkingv1.Ingress, route
 	idx := &Index{
 		services:         make(map[ServiceRef]*corev1.Service, len(services)),
 		ingressesByNS:    make(map[string][]*networkingv1.Ingress),
-		routesByNS:       make(map[string][]*gatewayRoute),
+		routesByBackend:  make(map[ServiceRef][]*gatewayRoute),
 		gateways:         make(map[ServiceRef]*gateway, len(gateways)),
 		namespacesByName: make(map[string]NamespaceInfo, len(namespaces)),
 	}
@@ -77,7 +77,25 @@ func NewIndex(services []corev1.Service, ingresses []networkingv1.Ingress, route
 	}
 	for i := range routes {
 		r := &routes[i]
-		idx.routesByNS[r.Namespace] = append(idx.routesByNS[r.Namespace], r)
+		for _, rule := range r.Rules {
+			for _, backend := range rule.BackendRefs {
+				if !isServiceBackendRef(backend) {
+					continue
+				}
+				ref := routeBackendService(r, backend)
+				candidates := idx.routesByBackend[ref]
+				// All references from this route are visited before the next route.
+				if len(candidates) == 0 || candidates[len(candidates)-1] != r {
+					idx.routesByBackend[ref] = append(candidates, r)
+				}
+			}
+		}
+	}
+	for ref, candidates := range idx.routesByBackend {
+		sort.SliceStable(candidates, func(i, j int) bool {
+			a, b := candidates[i].Namespace, candidates[j].Namespace
+			return a != b && (a == ref.Namespace || (b != ref.Namespace && a < b))
+		})
 	}
 	for i := range gateways {
 		g := &gateways[i]
@@ -130,28 +148,43 @@ func (idx *Index) ServiceExposure(ref ServiceRef) (paths []ExposurePath, unclear
 		paths = append(paths, ingressPathsFor(ing, svc)...)
 	}
 
-	// A route may live in any namespace and reach this Service through a
-	// cross-namespace backendRef, so every route is examined. The Service's own
-	// namespace comes first, then the rest in name order, keeping the result
-	// independent of map iteration order.
-	for _, ns := range idx.routeNamespacesFor(ref) {
-		for _, route := range idx.routesByNS[ns] {
-			permitted, undetermined := idx.routeReferencesService(route, ref, svc)
-			if !permitted && !undetermined {
-				continue
-			}
-			hosts := idx.attachedRouteHostnames(route)
-			if len(hosts) == 0 {
-				continue
-			}
-			if !permitted {
-				unclear = true
-				continue
-			}
-			source := fmt.Sprintf("%s/%s", route.Namespace, route.Name)
+	for _, route := range idx.routesByBackend[ref] {
+		confirmedReference, possibleReference, unresolvedAuthorization := idx.routeReferencesService(route, ref, svc)
+		if !confirmedReference && !possibleReference && !unresolvedAuthorization {
+			continue
+		}
+		hosts := idx.attachedRouteHostnames(route)
+		if len(hosts) == 0 {
+			continue
+		}
+		if !confirmedReference && !possibleReference {
+			unclear = true
+			continue
+		}
+		source := fmt.Sprintf("%s/%s", route.Namespace, route.Name)
+		if !confirmedReference {
 			for _, host := range hosts {
-				paths = append(paths, ExposurePath{Kind: routeExposureKind(route.Kind), Source: source, Host: host})
+				paths = append(paths, ExposurePath{
+					Kind: routeExposureKind(route.Kind), Possible: true,
+					Source: source, Host: host,
+				})
 			}
+			continue
+		}
+		confirmedHosts := idx.confirmedRouteHostnames(route)
+		for _, host := range confirmedHosts {
+			paths = append(paths, ExposurePath{
+				Kind: routeExposureKind(route.Kind), Source: source, Host: host,
+			})
+		}
+		for _, host := range hosts {
+			if slices.Contains(confirmedHosts, host) {
+				continue
+			}
+			paths = append(paths, ExposurePath{
+				Kind: routeExposureKind(route.Kind), Possible: true,
+				Source: source, Host: host,
+			})
 		}
 	}
 
@@ -166,22 +199,12 @@ func isProxiedService(svc *corev1.Service) bool {
 	return svc.Spec.Type != corev1.ServiceTypeExternalName && svc.Spec.ClusterIP != corev1.ClusterIPNone
 }
 
-// routeNamespacesFor lists the namespaces holding routes, ref's own first.
-func (idx *Index) routeNamespacesFor(ref ServiceRef) []string {
-	if idx == nil {
-		return nil
+func routeBackendService(route *gatewayRoute, backend backendRef) ServiceRef {
+	namespace := route.Namespace
+	if backend.Namespace != nil {
+		namespace = *backend.Namespace
 	}
-	namespaces := make([]string, 0, len(idx.routesByNS))
-	for ns := range idx.routesByNS {
-		if ns != ref.Namespace {
-			namespaces = append(namespaces, ns)
-		}
-	}
-	sort.Strings(namespaces)
-	if _, ok := idx.routesByNS[ref.Namespace]; ok {
-		namespaces = append([]string{ref.Namespace}, namespaces...)
-	}
-	return namespaces
+	return ServiceRef{Namespace: namespace, Name: backend.Name}
 }
 
 // routeExposureKind maps a Gateway API route kind to the ExposureKind that
@@ -236,37 +259,39 @@ func backendNamesService(backend *networkingv1.IngressBackend, svc *corev1.Servi
 // another kind must not produce a Service exposure path however closely its
 // name matches). A backendRef with no Namespace defaults to the route's own
 // namespace, per Gateway API's own defaulting rules.
-func (idx *Index) routeReferencesService(route *gatewayRoute, ref ServiceRef, svc *corev1.Service) (permitted, undetermined bool) {
+func (idx *Index) routeReferencesService(route *gatewayRoute, ref ServiceRef, svc *corev1.Service) (confirmed, possible, unresolvedAuthorization bool) {
 	if idx == nil {
-		return false, false
+		return false, false, false
 	}
 	for _, rule := range route.Rules {
 		for _, backend := range rule.BackendRefs {
 			if !isServiceBackendRef(backend) || (backend.Weight != nil && *backend.Weight == 0) {
 				continue
 			}
-			if !idx.mirrorParentCanForward(backend, route) {
+			parentState := idx.mirrorParentForwardState(backend, route)
+			if parentState == referenceDenied {
 				continue
 			}
-			if !gatewayBackendPortMatches(backend, svc) {
+			portState := gatewayBackendPortMatchState(backend, svc)
+			if portState == backendPortDenied {
 				continue
 			}
-			ns := route.Namespace
-			if backend.Namespace != nil {
-				ns = *backend.Namespace
-			}
-			if ns != ref.Namespace || backend.Name != ref.Name {
+			if routeBackendService(route, backend) != ref {
 				continue
 			}
 			switch idx.authorizeServiceReference(route, ref) {
 			case referencePermitted:
-				return true, false
+				if parentState == referencePermitted && portState == backendPortMatched {
+					confirmed = true
+				} else {
+					possible = true
+				}
 			case referenceUndetermined:
-				undetermined = true
+				unresolvedAuthorization = true
 			}
 		}
 	}
-	return false, undetermined
+	return confirmed, possible, unresolvedAuthorization
 }
 
 // referenceVerdict is the outcome of authorizing a route's reference to a
@@ -392,6 +417,58 @@ func (idx *Index) attachedRouteHostnames(route *gatewayRoute) []string {
 	return hosts
 }
 
+// confirmedRouteHostnames is the strict counterpart to
+// attachedRouteHostnames. It excludes a missing parent Gateway and any
+// listener whose namespace admission cannot be decided from the collected
+// Namespace inventory. Callers can therefore distinguish a useful
+// possible-exposure path from a confirmed one without discarding either.
+func (idx *Index) confirmedRouteHostnames(route *gatewayRoute) []string {
+	if idx == nil {
+		return nil
+	}
+	var hosts []string
+	add := func(candidates []string) {
+		for _, host := range candidates {
+			if host == "" {
+				hosts = []string{""}
+				return
+			}
+			if !slices.Contains(hosts, "") && !slices.Contains(hosts, host) {
+				hosts = append(hosts, host)
+			}
+		}
+	}
+	for _, ref := range route.ParentRefs {
+		if !isGatewayParentRef(ref) {
+			continue
+		}
+		ns := route.Namespace
+		if ref.Namespace != nil {
+			ns = *ref.Namespace
+		}
+		gw, ok := idx.gateways[ServiceRef{Namespace: ns, Name: ref.Name}]
+		if !ok {
+			continue
+		}
+		for _, listener := range gw.Listeners {
+			if ref.SectionName != nil && listener.Name != *ref.SectionName {
+				continue
+			}
+			if ref.Port != nil && listener.Port != *ref.Port {
+				continue
+			}
+			if !idx.listenerConfirmsRouteKind(listener, route.Kind) {
+				continue
+			}
+			admits, determinable := idx.gatewayAdmitsRouteNamespace(listener, route.Namespace, gw.Namespace)
+			if admits && determinable {
+				add(listenerRouteHostnames(listener.Hostname, route.Hostnames))
+			}
+		}
+	}
+	return hosts
+}
+
 // listenerAdmitsRouteKind checks protocol compatibility and allowedRoutes.kinds.
 // Unlike namespace admission, these checks never depend on uncollected labels.
 // An omitted kinds list adds no restriction beyond protocol compatibility.
@@ -410,6 +487,28 @@ func (idx *Index) listenerAdmitsRouteKind(l listener, routeKind string) bool {
 		return true
 	}
 	return l.AllowedRoutes.admitsRouteKind(routeKind)
+}
+
+func (idx *Index) listenerConfirmsRouteKind(l listener, routeKind string) bool {
+	compatible, known := listenerProtocolCompatibility(l.Protocol, routeKind)
+	if !compatible || !known {
+		return false
+	}
+	return l.AllowedRoutes == nil || l.AllowedRoutes.admitsRouteKind(routeKind)
+}
+
+func listenerProtocolCompatibility(protocol, routeKind string) (compatible, known bool) {
+	if routeKind != "HTTPRoute" && routeKind != "GRPCRoute" {
+		return false, true
+	}
+	switch protocol {
+	case "HTTP", "HTTPS":
+		return true, true
+	case "TCP", "UDP", "TLS":
+		return false, true
+	default:
+		return true, false
+	}
 }
 
 // gatewayAdmitsRouteNamespace evaluates one listener's AllowedRoutes against

@@ -12,12 +12,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
 )
 
@@ -87,6 +89,8 @@ type PathLocationResolver struct {
 	yqlibEvaluator yqlib.Evaluator
 	yamlPath       string
 	yamlNodes      []*yqlib.CandidateNode
+	identityOnce   sync.Once
+	identities     map[[2]string][]documentIdentity
 	// workloadDocuments maps the index the scanner gives a workload to its
 	// document in yamlNodes, -1 for one in a List; see IndexedByWorkload.
 	workloadDocuments []int
@@ -151,6 +155,11 @@ func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationReso
 	}
 	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrManifestTooLarge, yamlPath, limit)
+	}
+	// The scanner reads a UTF-16 file as text, so the same is done here: the
+	// JSON stream check below looks for "{" in the raw bytes.
+	if data, err = textencoding.DecodeUTF16(data); err != nil {
+		return nil, fmt.Errorf("error reading manifest %s: %w", yamlPath, err)
 	}
 
 	// Leading-content preprocessing swallows leading "---" markers, which would
@@ -419,8 +428,29 @@ func (l *PathLocationResolver) FindDocumentIndex(kind, name, namespace string) (
 	if len(l.yamlNodes) == 0 || kind == "" || name == "" {
 		return 0, false
 	}
+	l.identityOnce.Do(l.indexDocumentIdentities)
 	matched := -1
-	count := 0
+	for _, candidate := range l.identities[[2]string{kind, name}] {
+		if namespace == "" || candidate.namespace == "" || candidate.namespace == namespace {
+			if matched != -1 {
+				return 0, false
+			}
+			matched = candidate.index
+		}
+	}
+	if matched == -1 {
+		return 0, false
+	}
+	return matched, true
+}
+
+type documentIdentity struct {
+	namespace string
+	index     int
+}
+
+func (l *PathLocationResolver) indexDocumentIdentities() {
+	l.identities = make(map[[2]string][]documentIdentity)
 	for i, node := range l.yamlNodes {
 		var doc struct {
 			Kind     string `yaml:"kind"`
@@ -432,17 +462,9 @@ func (l *PathLocationResolver) FindDocumentIndex(kind, name, namespace string) (
 		if err := decodeCandidateNode(node, &doc); err != nil {
 			continue
 		}
-		if doc.Kind == kind && doc.Metadata.Name == name {
-			if namespace == "" || doc.Metadata.Namespace == "" || doc.Metadata.Namespace == namespace {
-				matched = i
-				count++
-			}
-		}
+		key := [2]string{doc.Kind, doc.Metadata.Name}
+		l.identities[key] = append(l.identities[key], documentIdentity{namespace: doc.Metadata.Namespace, index: i})
 	}
-	if count == 1 {
-		return matched, true
-	}
-	return 0, false
 }
 
 // RawDocument decodes and returns the document at docIndex as a map.

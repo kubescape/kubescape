@@ -5,7 +5,6 @@ import rego.v1
 deny contains msga if {
 	verbs := ["escalate", "*"]
 	api_groups := ["rbac.authorization.k8s.io", "*"]
-	resources := ["roles", "clusterroles", "*"]
 	subjectVector := input[_]
 	role := subjectVector.relatedObjects[i]
 	rolebinding := subjectVector.relatedObjects[j]
@@ -14,6 +13,7 @@ deny contains msga if {
 	rolebinding.roleRef.kind == role.kind
 	rolebinding.roleRef.name == role.metadata.name
 	is_same_namespace(role, rolebinding)
+	resources := escalatable_resources(rolebinding)
 	rule := role.rules[p]
 
 	names_a_role(rule)
@@ -55,6 +55,15 @@ is_same_namespace(role, rolebinding) if {
 	role.kind == "Role"
 	role.metadata.namespace == rolebinding.metadata.namespace
 }
+
+# The API server authorizes escalate with the namespace of the request, and a
+# ClusterRole is cluster scoped, so a ClusterRole write is checked with no
+# namespace. The authorizer only reads RoleBindings for a request in their own
+# namespace, so escalate on clusterroles granted through a RoleBinding allows
+# nothing. Through a RoleBinding only roles, or "*" which includes them, count.
+escalatable_resources(rolebinding) := ["roles", "clusterroles", "*"] if {
+	rolebinding.kind == "ClusterRoleBinding"
+} else := ["roles", "*"]
 
 # The escalate check runs when a Role or ClusterRole is created or updated with
 # rights the subject does not hold, and it is authorized with the name of the

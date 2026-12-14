@@ -28,6 +28,7 @@ var SupportedViews = []string{
 	string(cautils.ControlViewType),
 	string(cautils.SecurityViewType),
 	string(cautils.NamespaceViewType),
+	string(cautils.AttackScenarioViewType),
 }
 
 var ErrUnknownSeverity = fmt.Errorf("unknown severity. Supported severities are: %s", strings.Join(reporthandlingapis.GetSupportedSeverities(), ", "))
@@ -133,9 +134,14 @@ func NormalizeScanFormats(format string) string {
 	return strings.Join(entries, ",")
 }
 
+// NormalizeView returns view trimmed and lowercased.
+func NormalizeView(view string) string {
+	return strings.ToLower(strings.TrimSpace(view))
+}
+
 // ValidateView returns an error if view is not one of the supported views.
 func ValidateView(view string) error {
-	trimmed := strings.ToLower(strings.TrimSpace(view))
+	trimmed := NormalizeView(view)
 	if trimmed == "" {
 		return fmt.Errorf("view cannot be empty, supported views: %s", strings.Join(SupportedViews, ", "))
 	}
@@ -212,7 +218,12 @@ func ValidateCommonScanFlags(cmd *cobra.Command, scanInfo *cautils.ScanInfo, sup
 			if err := ValidateView(scanInfo.View); err != nil {
 				return err
 			}
-			scanInfo.View = strings.ToLower(strings.TrimSpace(scanInfo.View))
+			scanInfo.View = NormalizeView(scanInfo.View)
+		}
+	}
+	if scanInfo.View == string(cautils.AttackScenarioViewType) {
+		if err := validateAttackScenarioViewFlags(cmd, scanInfo); err != nil {
+			return err
 		}
 	}
 	if scanInfo.ScanImages && scanInfo.ScanType != cautils.ScanTypeImage {
@@ -311,6 +322,124 @@ func ValidateCommonScanFlags(cmd *cobra.Command, scanInfo *cautils.ScanInfo, sup
 	}
 
 	ApplyDBAgeGatePresence(cmd, scanInfo)
+	return nil
+}
+
+// validateAttackScenarioViewFlags keeps the first CLI integration explicit:
+// it renders one versioned ScenarioReport from a root posture scan. Features
+// that still operate on or publish the posture report are rejected instead of
+// silently receiving different semantics.
+func validateAttackScenarioViewFlags(cmd *cobra.Command, scanInfo *cautils.ScanInfo) error {
+	if cmd == nil || cmd.Name() != "scan" {
+		return fmt.Errorf("--view=%s is currently supported only by the root 'kubescape scan' command", cautils.AttackScenarioViewType)
+	}
+	if len(cmd.Flags().Args()) > 0 || len(scanInfo.InputPatterns) > 0 || scanInfo.InMemoryManifest || scanInfo.FilePath != "" || scanInfo.ChartPath != "" {
+		return fmt.Errorf("--view=%s currently requires a live root cluster scan; file, directory, stdin, Helm, and Git inputs are not supported", cautils.AttackScenarioViewType)
+	}
+	for _, format := range strings.Split(scanInfo.Format, ",") {
+		switch strings.TrimSpace(format) {
+		case printer.PrettyFormat, printer.JsonFormat:
+		default:
+			return fmt.Errorf("--view=%s currently supports only %s and %s output", cautils.AttackScenarioViewType, printer.PrettyFormat, printer.JsonFormat)
+		}
+	}
+
+	if scanInfo.Submit.GetBool() {
+		return fmt.Errorf("--view=%s cannot be combined with --submit: submission currently publishes a posture report, not ScenarioReport", cautils.AttackScenarioViewType)
+	}
+	if len(scanInfo.NotifyURLs) > 0 {
+		return fmt.Errorf("--view=%s cannot be combined with --notify: notifications currently publish a posture summary, not ScenarioReport", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.ScanContract != nil {
+		return fmt.Errorf("--view=%s does not yet define scan-contract output and gate semantics", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.UseArtifactsFrom != "" || commandFlagChanged(cmd, "use-artifacts-from") {
+		return fmt.Errorf("--use-artifacts-from is not supported with --view=%s because artifact defaults can change policies, control inputs, exceptions, and attack tracks", cautils.AttackScenarioViewType)
+	}
+	if len(scanInfo.KubeContexts) > 0 {
+		return fmt.Errorf("--view=%s does not yet support multi-context fleet scans", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.DryRun {
+		return fmt.Errorf("--view=%s cannot be combined with --dry-run because a dry run does not collect or evaluate evidence", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.EncryptionEnabled {
+		return fmt.Errorf("--view=%s does not yet support the encrypted posture-report envelope", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.PrintAttackTree || commandFlagChanged(cmd, "print-attack-tree") {
+		return fmt.Errorf("--print-attack-tree is a separate posture attack-track view and cannot be combined with --view=%s", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.ShowEvidence || commandFlagChanged(cmd, "show-evidence") {
+		return fmt.Errorf("--show-evidence is not supported with --view=%s; use --verbose for bounded scenario reasons", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.ShowSecrets || commandFlagChanged(cmd, "show-secrets") {
+		return fmt.Errorf("--show-secrets is not supported with --view=%s because raw evidence values are never printed", cautils.AttackScenarioViewType)
+	}
+	if commandFlagChanged(cmd, "format-version") {
+		return fmt.Errorf("--format-version is not supported with --view=%s; ScenarioReport carries its own versioned format field", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.FormatVersion != "" && scanInfo.FormatVersion != "v2" {
+		return fmt.Errorf("--view=%s emits a self-versioned ScenarioReport and cannot use posture format version %q", cautils.AttackScenarioViewType, scanInfo.FormatVersion)
+	}
+	if commandFlagChanged(cmd, "watch") {
+		return fmt.Errorf("--watch is not supported with --view=%s because each refresh would need an explicit ScenarioReport diff contract", cautils.AttackScenarioViewType)
+	}
+
+	for _, flagName := range []string{
+		"min-severity", "max-severity", "severity-threshold", "fail-threshold",
+		"compliance-threshold", "fail-coverage-below", "fail-on-degraded-config",
+		"baseline", "baseline-fail-on-new", "baseline-severity-threshold", "baseline-granularity",
+		"fail-on-kev", "epss-threshold", "only-fixable",
+	} {
+		if commandFlagChanged(cmd, flagName) {
+			return fmt.Errorf("--%s is a result filter or exit gate and is not defined for --view=%s", flagName, cautils.AttackScenarioViewType)
+		}
+	}
+	for _, flagName := range []string{
+		"include-controls", "skip-controls", "exclude-controls", "include-namespaces", "exclude-namespaces", "exceptions", "audit-exceptions", "omit-raw-resources",
+	} {
+		if commandFlagChanged(cmd, flagName) {
+			return fmt.Errorf("--%s changes posture collection or report semantics and is not supported with --view=%s", flagName, cautils.AttackScenarioViewType)
+		}
+	}
+	for _, filter := range []struct {
+		name  string
+		value string
+	}{
+		{name: "include-kinds", value: scanInfo.IncludeKinds},
+		{name: "exclude-kinds", value: scanInfo.ExcludeKinds},
+		{name: "label-selector", value: scanInfo.LabelSelector},
+	} {
+		if filter.value != "" || commandFlagChanged(cmd, filter.name) {
+			return fmt.Errorf("--%s changes posture collection semantics and is not supported with --view=%s", filter.name, cautils.AttackScenarioViewType)
+		}
+	}
+	if scanInfo.IncludeNamespaces != "" {
+		return fmt.Errorf("--include-namespaces changes posture collection semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.ExcludedNamespaces != "" {
+		return fmt.Errorf("--exclude-namespaces changes posture collection semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.IncludeControls != "" {
+		return fmt.Errorf("--include-controls changes posture collection semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.SkipControls != "" {
+		return fmt.Errorf("--skip-controls changes posture collection semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
+	if len(scanInfo.ExcludeControls) > 0 {
+		return fmt.Errorf("--exclude-controls changes posture collection semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.UseExceptions != "" {
+		return fmt.Errorf("--exceptions changes posture result semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.AuditExceptions {
+		return fmt.Errorf("--audit-exceptions changes posture report semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.HonorInlineExceptions.GetBool() || commandFlagChanged(cmd, "honor-inline-exceptions") {
+		return fmt.Errorf("--honor-inline-exceptions changes posture result semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
+	if scanInfo.OmitRawResources {
+		return fmt.Errorf("--omit-raw-resources changes posture report semantics and is not supported with --view=%s", cautils.AttackScenarioViewType)
+	}
 	return nil
 }
 

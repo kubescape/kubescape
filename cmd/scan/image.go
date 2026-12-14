@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/meta"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	resultsdiff "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
+	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 	"github.com/spf13/cobra"
 )
 
@@ -23,7 +25,11 @@ var (
 
   # Scan several images in a single run, sharing one vulnerability database load
   %[1]s scan image "nginx:1.27" "redis:7" "postgres:16"
+  # Scan matching packages and tags from a GHCR organization
+  %[1]s scan image --registry ghcr --org acme --package-filter "backend-*" --tag-filter "v2.*"
 
+  # Scan matching repositories and tags from a Quay organization
+  %[1]s scan image --registry quay --org acme --package-filter "backend-*" --tag-filter "v2.*"
   # Scan several images with four concurrent workers
   %[1]s scan image "nginx:1.27" "redis:7" --image-scan-concurrency 4
 
@@ -47,12 +53,17 @@ var (
 
 // getImageCmd returns the scan image command
 func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command {
+	var registryProvider, registryOrg, registryUser string
+	var registryFilters imagescan.RegistryFilters
 	cmd := &cobra.Command{
 		Use:     "image <image>:<tag> [<image>:<tag>...] [flags]",
 		Short:   "Scan one or more images for vulnerabilities",
 		Example: imageExample,
 		Args: func(cmd *cobra.Command, args []string) error {
-			return validateImageArgs(args)
+			if err := validateRegistryFilters(registryProvider, registryFilters); err != nil {
+				return err
+			}
+			return validateImageCmdInputs(args, registryProvider, registryOrg, registryUser)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if ks == nil {
@@ -62,7 +73,10 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			ctx, cancel := deriveTimeoutContext(scanInfo, ks)
 			defer cancel()
 
-			if err := validateImageArgs(args); err != nil {
+			if err := validateImageCmdInputs(args, registryProvider, registryOrg, registryUser); err != nil {
+				return err
+			}
+			if err := validateRegistryFilters(registryProvider, registryFilters); err != nil {
 				return err
 			}
 
@@ -219,9 +233,22 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 				return err
 			}
 
+			// The invocation is valid from this point on. Runtime and result-gate
+			// failures should not print command usage.
+			cmd.SilenceUsage = true
+
+			images := normalizeImageArgs(args)
+			if strings.TrimSpace(registryProvider) != "" {
+				enumerated, err := enumerateRegistryImages(ctx, registryProvider, registryOrg, registryUser, credentials, registryFilters)
+				if err != nil {
+					return err
+				}
+				images = mergeEnumeratedImages(images, enumerated)
+			}
+
 			imgScanInfo := &metav1.ImageScanInfo{
 				Authority:          credentials.Authority,
-				Images:             normalizeImageArgs(args),
+				Images:             images,
 				Platform:           scanInfo.ImagePlatform,
 				Username:           credentials.Username,
 				Password:           credentials.Password,
@@ -229,11 +256,12 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 				Exceptions:         scanInfo.UseExceptions,
 				UseDefaultMatchers: scanInfo.UseDefaultMatchers,
 			}
-			scanInfo.InputPatterns = normalizeImageArgs(args)
-
-			// The invocation is valid from this point on. Runtime and result-gate
-			// failures should not print command usage.
-			cmd.SilenceUsage = true
+			if isGHCRProvider(registryProvider) && imgScanInfo.Token != "" && imgScanInfo.Username == "" && imgScanInfo.Password == "" {
+				imgScanInfo.Username = "oauth2"
+				imgScanInfo.Password = imgScanInfo.Token
+				imgScanInfo.Token = ""
+			}
+			scanInfo.InputPatterns = images
 
 			exceedsSeverityThreshold, err := ks.ScanImageContext(ctx, imgScanInfo, scanInfo)
 			if !exceedsSeverityThreshold {
@@ -253,8 +281,143 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 	cmd.PersistentFlags().StringVarP(&scanInfo.RegistryUsername, "username", "u", "", "Username for registry login")
 	cmd.PersistentFlags().StringVarP(&scanInfo.RegistryPassword, "password", "p", "", "Password for registry login")
 	cmd.PersistentFlags().StringVar(&scanInfo.ImagePlatform, "platform", "", "OCI platform to scan, for example linux/amd64 or linux/arm64/v8")
-
+	cmd.Flags().StringVar(&registryProvider, "registry", "", "Container registry provider to enumerate images from (e.g. ghcr)")
+	cmd.Flags().StringVar(&registryOrg, "org", "", "Organization or namespace to enumerate when --registry is set")
+	cmd.Flags().StringVar(&registryUser, "user", "", "User account to enumerate when --registry is set")
+	cmd.Flags().StringVar(&registryFilters.Package, "package-filter", "", "Glob pattern for package names when --registry is set")
+	cmd.Flags().StringVar(&registryFilters.Tag, "tag-filter", "", "Glob pattern for image tags when --registry is set")
 	return cmd
+}
+func validateRegistryFilters(provider string, filters imagescan.RegistryFilters) error {
+	if strings.TrimSpace(provider) == "" &&
+		(filters.Package != "" || filters.Tag != "") {
+		return errors.New("--package-filter and --tag-filter require --registry")
+	}
+
+	return filters.Validate()
+}
+func validateImageCmdInputs(args []string, registryProvider, registryOrg, registryUser string) error {
+	reg := strings.TrimSpace(registryProvider)
+	org := strings.TrimSpace(registryOrg)
+	user := strings.TrimSpace(registryUser)
+	if reg == "" {
+		if org != "" || user != "" {
+			return errors.New("--org and --user require --registry")
+		}
+		return validateImageArgs(args)
+	}
+	if org == "" && user == "" {
+		return errors.New("--registry requires --org or --user")
+	}
+	if org != "" && user != "" {
+		return errors.New("--org and --user cannot be used together")
+	}
+	switch strings.ToLower(reg) {
+	case "ghcr", "ghcr.io":
+	case "quay", "quay.io":
+		if user != "" {
+			return errors.New("--user is not supported for --registry quay (use --org)")
+		}
+	default:
+		return fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay)", registryProvider)
+	}
+	for _, arg := range args {
+		if strings.TrimSpace(arg) == "" {
+			return fmt.Errorf("image name cannot be empty")
+		}
+	}
+	return nil
+}
+
+func mergeEnumeratedImages(existing, enumerated []string) []string {
+	merged := make([]string, 0, len(existing)+len(enumerated))
+	seen := make(map[string]struct{}, len(existing)+len(enumerated))
+	for _, img := range existing {
+		if _, dup := seen[img]; !dup {
+			seen[img] = struct{}{}
+			merged = append(merged, img)
+		}
+	}
+	for _, img := range enumerated {
+		img = strings.TrimSpace(img)
+		if img == "" {
+			continue
+		}
+		if _, dup := seen[img]; !dup {
+			seen[img] = struct{}{}
+			merged = append(merged, img)
+		}
+	}
+	return merged
+}
+
+var (
+	ghcrAdaptorFactory = imagescan.NewGHCRAdaptor
+	quayAdaptorFactory = imagescan.NewQuayAdaptor
+)
+
+func isGHCRProvider(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "ghcr", "ghcr.io":
+		return true
+	default:
+		return false
+	}
+}
+
+func enumerateRegistryImages(ctx context.Context, provider, org, user string, credentials shared.ImageCredentials, filters imagescan.RegistryFilters) ([]string, error) {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "ghcr", "ghcr.io":
+		adaptor := ghcrAdaptorFactory()
+		defer func() { _ = adaptor.Destroy() }()
+		if err := adaptor.Login(ctx, "ghcr.io", imagescan.RegistryCredentials{
+			Authority: credentials.Authority,
+			Username:  credentials.Username,
+			Password:  credentials.Password,
+			Token:     credentials.Token,
+		}); err != nil {
+			return nil, err
+		}
+		owner, isOrg := strings.TrimSpace(org), true
+		if owner == "" {
+			owner, isOrg = strings.TrimSpace(user), false
+		}
+		images, err := adaptor.ListImagesWithFilters(ctx, owner, isOrg, filters)
+		if err != nil {
+			return nil, err
+		}
+		if len(images) == 0 {
+			if filters.Package != "" || filters.Tag != "" {
+				return nil, fmt.Errorf("no images match the supplied filters in ghcr for %q (package-filter=%q, tag-filter=%q)", owner, filters.Package, filters.Tag)
+			}
+			return nil, fmt.Errorf("no tagged images found in ghcr for %q", owner)
+		}
+		return images, nil
+	case "quay", "quay.io":
+		adaptor := quayAdaptorFactory()
+		defer func() { _ = adaptor.Destroy() }()
+		if err := adaptor.Login(ctx, "quay.io", imagescan.RegistryCredentials{
+			Authority: credentials.Authority,
+			Username:  credentials.Username,
+			Password:  credentials.Password,
+			Token:     credentials.Token,
+		}); err != nil {
+			return nil, err
+		}
+		images, err := adaptor.ListImagesWithFilters(ctx, strings.TrimSpace(org), filters)
+		if err != nil {
+			return nil, err
+		}
+		if len(images) == 0 {
+			if filters.Package != "" || filters.Tag != "" {
+				return nil, fmt.Errorf("no images match the supplied filters in quay for %q (package-filter=%q, tag-filter=%q)", strings.TrimSpace(org), filters.Package, filters.Tag)
+			}
+			return nil, fmt.Errorf("no tagged images found in quay for %q", strings.TrimSpace(org))
+		}
+		return images, nil
+	default:
+		return nil, fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay)", provider)
+	}
 }
 
 func validateImageArgs(args []string) error {

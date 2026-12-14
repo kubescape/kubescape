@@ -6,7 +6,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -54,11 +53,12 @@ func getMaxReportSize(flagVal int64) (int64, error) {
 // openReport opens path for reading and rejects non-regular files (such as FIFOs,
 // device nodes, or directories). O_NONBLOCK ensures that opening a FIFO without a writer
 // fails or returns immediately rather than blocking the process indefinitely.
+// Path is passed directly to preserve symlink traversal semantics for parent ".." components.
 func openReport(path string) (*os.File, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("report file path cannot be empty")
 	}
-	file, err := os.OpenFile(filepath.Clean(path), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

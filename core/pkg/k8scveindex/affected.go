@@ -63,6 +63,14 @@ func parseVersion(s string) (v semver, full bool, err error) {
 	}
 	nums := make([]int, 3)
 	for i, p := range parts {
+		if p == "" {
+			return semver{}, false, fmt.Errorf("invalid version %q", s)
+		}
+		for j := 0; j < len(p); j++ {
+			if p[j] < '0' || p[j] > '9' {
+				return semver{}, false, fmt.Errorf("invalid version %q", s)
+			}
+		}
 		if nums[i], err = strconv.Atoi(p); err != nil {
 			return semver{}, false, fmt.Errorf("invalid version %q", s)
 		}

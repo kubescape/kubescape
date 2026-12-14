@@ -1,0 +1,128 @@
+=== baseline/per-context/stdout ===
+=== baseline/per-context/stderr ===
+{"level":"info","ts":"2026-12-11T22:06:21+05:30","msg":"fleet scan: scanning context in its own process","context":"delta","output":"report.delta.json"}
+{"level":"info","ts":"2026-12-11T22:06:21+05:30","msg":"fleet scan: scanning context in its own process","context":"beta","output":"report.beta.json"}
+{"level":"info","ts":"2026-12-11T22:06:22+05:30","msg":"fleet scan: scanning context in its own process","context":"alpha","output":"report.alpha.json"}
+{"level":"info","ts":"2026-12-11T22:06:22+05:30","msg":"fleet scan: scanning context in its own process","context":"gamma","output":"report.gamma.json"}
+{"level":"info","ts":"2026-12-11T22:06:23+05:30","msg":"fleet scan: context completed","context":"alpha"}
+{"level":"info","ts":"2026-12-11T22:06:23+05:30","msg":"fleet scan: context completed","context":"beta"}
+{"level":"info","ts":"2026-12-11T22:06:23+05:30","msg":"fleet scan: context completed","context":"gamma"}
+{"level":"info","ts":"2026-12-11T22:06:23+05:30","msg":"fleet scan: context completed","context":"delta"}
+=== baseline/per-context/exit ===
+0
+=== baseline/gate/stdout ===
+=== baseline/gate/stderr ===
+{"level":"info","ts":"2026-12-11T22:06:24+05:30","msg":"fleet scan: scanning context in its own process","context":"delta","output":"report.delta.json"}
+{"level":"info","ts":"2026-12-11T22:06:24+05:30","msg":"fleet scan: scanning context in its own process","context":"beta","output":"report.beta.json"}
+{"level":"info","ts":"2026-12-11T22:06:25+05:30","msg":"fleet scan: scanning context in its own process","context":"gamma","output":"report.gamma.json"}
+{"level":"info","ts":"2026-12-11T22:06:25+05:30","msg":"fleet scan: scanning context in its own process","context":"alpha","output":"report.alpha.json"}
+{"level":"error","ts":"2026-12-11T22:06:26+05:30","msg":"fleet scan: context failed","context":"alpha","error":"scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)"}
+{"level":"error","ts":"2026-12-11T22:06:26+05:30","msg":"fleet scan: context failed","context":"beta","error":"scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)"}
+{"level":"error","ts":"2026-12-11T22:06:26+05:30","msg":"fleet scan: context failed","context":"gamma","error":"scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)"}
+{"level":"error","ts":"2026-12-11T22:06:26+05:30","msg":"fleet scan: context failed","context":"delta","error":"scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)"}
+Error: fleet scan: 4 of 4 context(s) failed:
+alpha: scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)
+beta: scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)
+gamma: scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)
+delta: scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)
+=== baseline/gate/exit ===
+1
+=== baseline/fleet-report/stdout ===
+
+Fleet summary
+╭─────────┬─────────┬────────────┬──────────────┬──────────────╮
+│ Cluster │ Status  │ Compliance │ Coverage     │ Duration     │
+├─────────┼─────────┼────────────┼──────────────┼──────────────┤
+│ alpha   │ scanned │ 50%        │ 86% degraded │ 562.670998ms │
+│ beta    │ scanned │ 50%        │ 86% degraded │ 627.501896ms │
+│ gamma   │ scanned │ 50%        │ 86% degraded │ 604.214251ms │
+│ delta   │ scanned │ 50%        │ 86% degraded │ 540.357725ms │
+╰─────────┴─────────┴────────────┴──────────────┴──────────────╯
+
+
+Fleet compliance: 50%  (from 4 of 4 clusters)
+
+╭───────────┬────────────┬──────────╮
+│ Framework │ Compliance │ Clusters │
+├───────────┼────────────┼──────────┤
+│ NSA       │ 50%        │ 4 of 4   │
+╰───────────┴────────────┴──────────╯
+
+Every cluster agreed on every control it ran.
+
+=== baseline/fleet-report/stderr ===
+{"level":"info","ts":"2026-12-11T22:06:26+05:30","msg":"fleet scan: scanning context in its own process","context":"delta","output":"report.delta.json"}
+{"level":"info","ts":"2026-12-11T22:06:26+05:30","msg":"fleet scan: scanning context in its own process","context":"beta","output":"report.beta.json"}
+{"level":"info","ts":"2026-12-11T22:06:27+05:30","msg":"fleet scan: scanning context in its own process","context":"alpha","output":"report.alpha.json"}
+{"level":"info","ts":"2026-12-11T22:06:27+05:30","msg":"fleet scan: scanning context in its own process","context":"gamma","output":"report.gamma.json"}
+{"level":"info","ts":"2026-12-11T22:06:27+05:30","msg":"fleet scan: context completed","context":"alpha"}
+{"level":"info","ts":"2026-12-11T22:06:27+05:30","msg":"fleet scan: context completed","context":"beta"}
+{"level":"info","ts":"2026-12-11T22:06:27+05:30","msg":"fleet scan: context completed","context":"gamma"}
+{"level":"info","ts":"2026-12-11T22:06:27+05:30","msg":"fleet scan: context completed","context":"delta"}
+{"level":"info","ts":"2026-12-11T22:06:27+05:30","msg":"fleet scan: fleet report written","output":"fleet.json"}
+=== baseline/fleet-report/exit ===
+0
+=== head/per-context/stdout ===
+=== head/per-context/stderr ===
+{"level":"info","ts":"2026-12-11T22:06:27+05:30","msg":"fleet scan: scanning context in its own process","context":"delta","output":"report.delta.json"}
+{"level":"info","ts":"2026-12-11T22:06:27+05:30","msg":"fleet scan: scanning context in its own process","context":"beta","output":"report.beta.json"}
+{"level":"info","ts":"2026-12-11T22:06:28+05:30","msg":"fleet scan: scanning context in its own process","context":"alpha","output":"report.alpha.json"}
+{"level":"info","ts":"2026-12-11T22:06:28+05:30","msg":"fleet scan: scanning context in its own process","context":"gamma","output":"report.gamma.json"}
+{"level":"info","ts":"2026-12-11T22:06:29+05:30","msg":"fleet scan: context completed","context":"alpha"}
+{"level":"info","ts":"2026-12-11T22:06:29+05:30","msg":"fleet scan: context completed","context":"beta"}
+{"level":"info","ts":"2026-12-11T22:06:29+05:30","msg":"fleet scan: context completed","context":"gamma"}
+{"level":"info","ts":"2026-12-11T22:06:29+05:30","msg":"fleet scan: context completed","context":"delta"}
+=== head/per-context/exit ===
+0
+=== head/gate/stdout ===
+=== head/gate/stderr ===
+{"level":"info","ts":"2026-12-11T22:06:30+05:30","msg":"fleet scan: scanning context in its own process","context":"delta","output":"report.delta.json"}
+{"level":"info","ts":"2026-12-11T22:06:30+05:30","msg":"fleet scan: scanning context in its own process","context":"beta","output":"report.beta.json"}
+{"level":"info","ts":"2026-12-11T22:06:31+05:30","msg":"fleet scan: scanning context in its own process","context":"gamma","output":"report.gamma.json"}
+{"level":"info","ts":"2026-12-11T22:06:31+05:30","msg":"fleet scan: scanning context in its own process","context":"alpha","output":"report.alpha.json"}
+{"level":"error","ts":"2026-12-11T22:06:33+05:30","msg":"fleet scan: context failed","context":"alpha","error":"scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)"}
+{"level":"error","ts":"2026-12-11T22:06:33+05:30","msg":"fleet scan: context failed","context":"beta","error":"scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)"}
+{"level":"error","ts":"2026-12-11T22:06:33+05:30","msg":"fleet scan: context failed","context":"gamma","error":"scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)"}
+{"level":"error","ts":"2026-12-11T22:06:33+05:30","msg":"fleet scan: context failed","context":"delta","error":"scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)"}
+Error: fleet scan: 4 of 4 context(s) failed:
+alpha: scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)
+beta: scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)
+gamma: scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)
+delta: scan compliance-score is below permitted threshold: 50.00 (compliance-threshold: 100.00)
+=== head/gate/exit ===
+1
+=== head/fleet-report/stdout ===
+
+Fleet summary
+╭─────────┬─────────┬────────────┬──────────────┬──────────────╮
+│ Cluster │ Status  │ Compliance │ Coverage     │ Duration     │
+├─────────┼─────────┼────────────┼──────────────┼──────────────┤
+│ alpha   │ scanned │ 50%        │ 86% degraded │ 727.509041ms │
+│ beta    │ scanned │ 50%        │ 86% degraded │ 998.857813ms │
+│ gamma   │ scanned │ 50%        │ 86% degraded │ 778.468631ms │
+│ delta   │ scanned │ 50%        │ 86% degraded │ 874.944625ms │
+╰─────────┴─────────┴────────────┴──────────────┴──────────────╯
+
+
+Fleet compliance: 50%  (from 4 of 4 clusters)
+
+╭───────────┬────────────┬──────────╮
+│ Framework │ Compliance │ Clusters │
+├───────────┼────────────┼──────────┤
+│ NSA       │ 50%        │ 4 of 4   │
+╰───────────┴────────────┴──────────╯
+
+Every cluster agreed on every control it ran.
+
+=== head/fleet-report/stderr ===
+{"level":"info","ts":"2026-12-11T22:06:33+05:30","msg":"fleet scan: scanning context in its own process","context":"delta","output":"report.delta.json"}
+{"level":"info","ts":"2026-12-11T22:06:33+05:30","msg":"fleet scan: scanning context in its own process","context":"beta","output":"report.beta.json"}
+{"level":"info","ts":"2026-12-11T22:06:35+05:30","msg":"fleet scan: scanning context in its own process","context":"gamma","output":"report.gamma.json"}
+{"level":"info","ts":"2026-12-11T22:06:35+05:30","msg":"fleet scan: scanning context in its own process","context":"alpha","output":"report.alpha.json"}
+{"level":"info","ts":"2026-12-11T22:06:37+05:30","msg":"fleet scan: context completed","context":"alpha"}
+{"level":"info","ts":"2026-12-11T22:06:37+05:30","msg":"fleet scan: context completed","context":"beta"}
+{"level":"info","ts":"2026-12-11T22:06:37+05:30","msg":"fleet scan: context completed","context":"gamma"}
+{"level":"info","ts":"2026-12-11T22:06:37+05:30","msg":"fleet scan: context completed","context":"delta"}
+{"level":"info","ts":"2026-12-11T22:06:37+05:30","msg":"fleet scan: fleet report written","output":"fleet.json"}
+=== head/fleet-report/exit ===
+0

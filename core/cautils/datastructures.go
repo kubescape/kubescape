@@ -38,9 +38,13 @@ type VexStatus struct {
 }
 
 type ImageScanData struct {
-	Context               pkg.Context
-	IgnoredMatches        []match.IgnoredMatch
-	Image                 string
+	Context        pkg.Context
+	IgnoredMatches []match.IgnoredMatch
+	Image          string
+	// RequestedImage is the image reference from the scan job. Image can name a
+	// resolved mirror after registry fallback; keeping both prevents consumers
+	// from attributing a separately scanned mirror result to the wrong job.
+	RequestedImage        string `json:"-"`
 	Platform              string
 	Matches               match.Matches
 	Packages              []pkg.Package
@@ -112,6 +116,11 @@ type OPASessionObj struct {
 	catalogMu           sync.RWMutex                           // guards lazy initialization and catalog swaps
 	catalog             ResourceCatalog                        // accessor abstraction over scan resources; access via GetCatalog/SetCatalog
 	AllResources        map[string]workloadinterface.IMetadata // all scanned resources, map[<resource ID>]<resource>
+	// ImageScanPlatforms records the exact platform variants selected for each
+	// workload by the image-scan target collector. It is transient adapter
+	// state: reports must not expose it, and no additional registry or cluster
+	// request is made to populate it.
+	ImageScanPlatforms  map[string][]string                    `json:"-"`
 	CELNamespaceContext map[string]workloadinterface.IMetadata // supplemental Namespaces for CEL; not scanned resources
 	// KindFilterContext holds the IDs of resources kept only so kind-filtered
 	// scans can still evaluate the objects a control joins on (ServiceAccounts,

@@ -122,7 +122,7 @@ Local manifests are evaluated when their kind carries a pod spec: `Pod`, `PodTem
 
 ## Output Formats
 
-The CLI supports five output formats via the `-f, --format` flag:
+The CLI supports eight output formats via the `-f, --format` flag:
 
 | Format | Description | Primary Use Case |
 |--------|-------------|------------------|
@@ -131,6 +131,9 @@ The CLI supports five output formats via the `-f, --format` flag:
 | `json` | Structured JSON matching the MCP predictor schema | Automation, scripting, custom dashboards |
 | `sarif` | Standard Static Analysis Results Interchange Format | Repository-level GitHub Code Scanning alerts |
 | `junit` | JUnit XML test suites and cases | CI/CD pipeline gating (Jenkins, GitLab CI, CircleCI) |
+| `markdown` | GitHub-flavored Markdown report with a summary table and the failing workloads | Pull request comments, wikis and job summaries |
+| `github-actions` | `::error` workflow annotations for PSS violations (at most 10 per step, then a `::warning`), plus a Markdown summary appended to `GITHUB_STEP_SUMMARY` when it is set | Inline annotations in GitHub Actions |
+| `gitlab-codequality` | GitLab Code Quality JSON report. Local manifest files inside a repository only, not stdin or cluster scans | Merge request code quality widget in GitLab CI |
 
 ### Examples by Format
 
@@ -162,6 +165,27 @@ kubescape predict pss ./manifests/ -f sarif -o pss.sarif
 #### CI/CD Test Results (JUnit)
 ```bash
 kubescape predict pss ./manifests/ -f junit -o pss-results.xml
+```
+
+#### GitHub Actions Annotations
+```bash
+kubescape predict pss ./manifests/ -f github-actions
+```
+
+> [!NOTE]
+> GitHub shows an annotation inline on a file only when the annotation has a file location. A workload read from a local manifest file gets one: the file's path and the line and column where the workload's YAML document or JSON object starts. A workload inside a `List` points at the `List`. The path is relative to the root of the git worktree holding the file. A file outside any worktree is given relative to the working directory when it is under it, and as an absolute path otherwise. A path with a control character other than a tab or a line break gets no location. Workloads read from a live cluster or from stdin have no file, so their annotations carry no location and are listed only with the workflow run, not on a file.
+
+#### GitLab Code Quality
+```bash
+kubescape predict pss ./manifests/ -f gitlab-codequality -o gl-code-quality-report.json
+```
+
+> [!NOTE]
+> Code Quality paths are relative to one root, so every failing workload must come from a manifest file under it. The root is the git repository holding the working directory. When the working directory is not inside a repository, it is the repository holding the first failing manifest, or else the working directory. If a failing manifest resolves outside that root, for example when manifests from two repositories are scanned together, the command fails. Scan each repository separately, from inside it.
+
+#### Markdown Report
+```bash
+kubescape predict pss -n production -f markdown -o pss-report.md
 ```
 
 ---
@@ -221,5 +245,5 @@ Add PSS prediction to your CI pipeline to prevent non-compliant workloads from e
 |------------|--------------------------------|--------------------------------------|
 | **Interface** | Terminal / Shell / CI/CD scripts | AI Assistant prompt (Claude, ChatGPT) |
 | **Local Manifests** | Supported (`kubescape predict pss ./path`, or `-` for stdin) | Cluster only (reads via dynamic client) |
-| **Output Formats** | Pretty, Table, JSON, SARIF, JUnit | JSON text payload for AI reasoning |
+| **Output Formats** | Pretty, Table, JSON, SARIF, JUnit, Markdown, GitHub Actions, GitLab Code Quality | JSON text payload for AI reasoning |
 | **Automation** | Direct integration into GitOps & GitHub Actions | Conversational hardening planning & audit |

@@ -41,6 +41,11 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		return nil, nil, nil, nil, fmt.Errorf("missing input")
 	}
 
+	// A scanned repository is untrusted input: by default a Kustomize build does
+	// not fetch the remote resources or Helm chart repositories it declares, and
+	// never honours a Helm configHome. The flag opts into the remote fetches only.
+	ctx = cautils.WithKustomizeRemoteResourcesAllowed(ctx, scanInfo.EnableKustomizeRemote)
+
 	logger.L().Start("Accessing local objects...")
 
 	// load resources from all input paths
@@ -148,16 +153,105 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		}
 	}
 
+	logger.L().StopSuccess("Done accessing local objects")
+	skipControls, includeControls := sessionObj.SkipControls, sessionObj.IncludeControls
+	if scanInfo != nil {
+		if skipControls == "" {
+			skipControls = scanInfo.SkipControls
+		}
+		if includeControls == "" {
+			includeControls = scanInfo.IncludeControls
+		}
+	}
+	effectivePolicies := sessionObj.Policies
+	if skipControls != "" || includeControls != "" {
+		if filtered, filterErr := cautils.FilterFrameworkControls(sessionObj.Policies, strings.Split(skipControls, ","), strings.Split(includeControls, ",")); filterErr == nil {
+			effectivePolicies = filtered
+		}
+	}
+	effectiveK8sResources := k8sResources
+	if selected != nil || skipControls != "" || includeControls != "" {
+		effectiveResourceToQuery, _ := getQueryableResourceMapFromPolicies(effectivePolicies, nil, scanningScope, offlineResolver)
+		effectiveK8sResources = effectiveResourceToQuery.ToK8sResourceMap()
+	}
+
+	// Determine policy applicability for the selected target from the effective control set
+	// before addSingleResourceToResourceMaps inserts its resolved key into k8sResources.
+	selectedMatched := false
+	if selected != nil {
+		id := selected.GetID()
+		for i := range mappedResources {
+			if _, ok := effectiveK8sResources[i]; !ok {
+				continue
+			}
+			for j := range mappedResources[i] {
+				if mappedResources[i][j].GetID() == id {
+					selectedMatched = true
+					break
+				}
+			}
+			if selectedMatched {
+				break
+			}
+		}
+	}
+	// save input resource in resource maps
+	addSingleResourceToResourceMaps(k8sResources, allResources, selected, offlineResolver)
+
+	seenSkipped := make(map[string]struct{})
+	if selected != nil {
+		id := selected.GetID()
+		if !selectedMatched && hasEmbeddedPodSpec(selected.GetObject()) && isKindInScopeForSkip(selected.GetKind(), scanInfo) && isNamespaceInScopeForSkip(selected.GetNamespace(), scanInfo) {
+			path := skippedManifestPath(sessionObj, scanInfo, id, len(inputs), 1)
+			sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, cautils.SkippedManifest{
+				Path:   path,
+				Reason: fmt.Sprintf("workload %s/%s embeds a PodSpec that is not evaluated by the selected policies", selected.GetApiVersion(), selected.GetKind()),
+			})
+		}
+	} else {
+		evaluatedIDs := make(map[string]struct{})
+		for i := range mappedResources {
+			if _, evaluated := effectiveK8sResources[i]; !evaluated {
+				continue
+			}
+			for j := range mappedResources[i] {
+				evaluatedIDs[mappedResources[i][j].GetID()] = struct{}{}
+			}
+		}
+		skippedIdx := 0
+		for i := range mappedResources {
+			for j := range mappedResources[i] {
+				wl := mappedResources[i][j]
+				id := wl.GetID()
+				if _, evaluated := evaluatedIDs[id]; evaluated {
+					continue
+				}
+				if _, dup := seenSkipped[id]; dup {
+					continue
+				}
+				if !hasEmbeddedPodSpec(wl.GetObject()) {
+					continue
+				}
+				if !isKindInScopeForSkip(wl.GetKind(), scanInfo) || !isNamespaceInScopeForSkip(wl.GetNamespace(), scanInfo) {
+					continue
+				}
+				seenSkipped[id] = struct{}{}
+				skippedIdx++
+				path := skippedManifestPath(sessionObj, scanInfo, id, len(inputs), skippedIdx)
+				sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, cautils.SkippedManifest{
+					Path:   path,
+					Reason: fmt.Sprintf("workload %s/%s embeds a PodSpec that is not evaluated by the selected policies", wl.GetApiVersion(), wl.GetKind()),
+				})
+			}
+		}
+	}
+
 	if len(sessionObj.SkippedManifests) > 0 {
 		logger.L().Ctx(ctx).Warning(fmt.Sprintf("%d manifests skipped during scan", len(sessionObj.SkippedManifests)))
 		for _, sk := range sessionObj.SkippedManifests {
 			logger.L().Ctx(ctx).Warning(fmt.Sprintf("  %s: %s", sk.Path, sk.Reason))
 		}
 	}
-
-	logger.L().StopSuccess("Done accessing local objects")
-	// save input resource in resource maps
-	addSingleResourceToResourceMaps(k8sResources, allResources, selected, offlineResolver)
 
 	context, err := applyKindFilter(k8sResources, allResources, scanInfo, sessionObj.SingleResourceScan)
 	if err != nil {
@@ -979,4 +1073,115 @@ func extractGitRepo(path string) (string, *cautils.LocalGitRepository) {
 
 func (fileHandler *FileResourceHandler) GetClusterAPIServerInfo(_ context.Context) *version.Info {
 	return nil
+}
+
+func hasEmbeddedPodSpec(obj map[string]interface{}) bool {
+	if obj == nil {
+		return false
+	}
+	spec, _ := obj["spec"].(map[string]interface{})
+	if spec == nil {
+		return false
+	}
+	for _, tmplKey := range []string{"template", "jobTemplate", "jobTargetRef"} {
+		tmpl, _ := spec[tmplKey].(map[string]interface{})
+		if tmpl == nil {
+			continue
+		}
+		switch tmplKey {
+		case "jobTemplate":
+			if jtSpec, ok := tmpl["spec"].(map[string]interface{}); ok {
+				tmpl, _ = jtSpec["template"].(map[string]interface{})
+			}
+		case "jobTargetRef":
+			tmpl, _ = tmpl["template"].(map[string]interface{})
+		}
+		if tmpl == nil {
+			continue
+		}
+		if podSpec, ok := tmpl["spec"].(map[string]interface{}); ok {
+			for _, field := range []string{"containers", "initContainers", "ephemeralContainers"} {
+				if list, ok := podSpec[field].([]interface{}); ok && len(list) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isKindInScopeForSkip(kind string, scanInfo *cautils.ScanInfo) bool {
+	if scanInfo == nil {
+		return true
+	}
+	if inc := strings.TrimSpace(scanInfo.IncludeKinds); inc != "" {
+		matched := false
+		for _, k := range strings.Split(inc, ",") {
+			if strings.EqualFold(strings.TrimSpace(k), kind) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if exc := strings.TrimSpace(scanInfo.ExcludeKinds); exc != "" {
+		for _, k := range strings.Split(exc, ",") {
+			if strings.EqualFold(strings.TrimSpace(k), kind) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isNamespaceInScopeForSkip(namespace string, scanInfo *cautils.ScanInfo) bool {
+	if scanInfo == nil {
+		return true
+	}
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return true
+	}
+	if inc := strings.TrimSpace(scanInfo.IncludeNamespaces); inc != "" {
+		matched := false
+		for _, n := range strings.Split(inc, ",") {
+			if strings.TrimSpace(n) == ns {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if exc := strings.TrimSpace(scanInfo.ExcludedNamespaces); exc != "" {
+		for _, n := range strings.Split(exc, ",") {
+			if strings.TrimSpace(n) == ns {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func skippedManifestPath(sessionObj *cautils.OPASessionObj, scanInfo *cautils.ScanInfo, id string, inputCount, index int) string {
+	path := sessionObj.ResourceSource[id].RelativePath
+	if scanInfo != nil && (scanInfo.Hide || scanInfo.EncryptionEnabled) {
+		if path == "" {
+			return fmt.Sprintf("workload-%d", index)
+		}
+		if inputCount > 1 {
+			return fmt.Sprintf("%s (workload-%d)", path, index)
+		}
+		return path
+	}
+	if path == "" {
+		return id
+	}
+	if inputCount > 1 {
+		return fmt.Sprintf("%s (%s)", path, id)
+	}
+	return path
 }

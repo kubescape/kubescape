@@ -1,0 +1,20 @@
+=== RUN   TestFleetWorkerPool
+=== RUN   TestFleetWorkerPool/ordered
+=== RUN   TestFleetWorkerPool/queued_cancellation
+    fleetworkers_test.go:89:
+            Error Trace:	cmd/scan/fleetworkers_test.go:89
+            Error:      	"257" is not less than or equal to "5"
+            Test:       	TestFleetWorkerPool/queued_cancellation
+=== RUN   TestFleetWorkerPool/already_cancelled
+=== RUN   TestFleetWorkerPool/one_context
+=== RUN   TestFleetWorkerPool/empty
+--- FAIL: TestFleetWorkerPool (0.05s)
+    --- PASS: TestFleetWorkerPool/ordered (0.00s)
+    --- FAIL: TestFleetWorkerPool/queued_cancellation (0.03s)
+    --- PASS: TestFleetWorkerPool/already_cancelled (0.00s)
+    --- PASS: TestFleetWorkerPool/one_context (0.00s)
+    --- PASS: TestFleetWorkerPool/empty (0.00s)
+=== RUN   TestFleetWorkerPoolCapsSubprocesses
+--- PASS: TestFleetWorkerPoolCapsSubprocesses (0.79s)
+FAIL
+exit=1

@@ -1,29 +1,33 @@
 package scancache
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/gofrs/flock"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/mitchellh/copystructure"
 )
 
 const cacheFileName = "incremental-scan-cache.json"
+
+// Retry contended locks until the scan context ends.
+const cacheLockRetryInterval = 50 * time.Millisecond
 
 type Entry struct {
 	Hash    string                                     `json:"hash"`
@@ -41,6 +45,11 @@ type Store struct {
 }
 
 func Load(cacheDir, controlsConfigVersion string) (*Store, error) {
+	return LoadContext(context.Background(), cacheDir, controlsConfigVersion)
+}
+
+// LoadContext loads the cache and stops waiting for its file lock when ctx ends.
+func LoadContext(ctx context.Context, cacheDir, controlsConfigVersion string) (*Store, error) {
 	path := filepath.Join(cacheDir, cacheFileName)
 	s := &Store{
 		path:    path,
@@ -63,7 +72,7 @@ func Load(cacheDir, controlsConfigVersion string) (*Store, error) {
 	// violation unless that read is coordinated with the publisher. The shared
 	// sidecar lock also gives every platform one read/merge/write contract.
 	fileLock := flock.New(path + ".lock")
-	if err := fileLock.RLock(); err != nil {
+	if _, err := fileLock.TryRLockContext(ctx, cacheLockRetryInterval); err != nil {
 		return nil, fmt.Errorf("read-lock incremental scan cache: %w", err)
 	}
 	defer func() { _ = fileLock.Unlock() }()
@@ -116,19 +125,6 @@ func isInvalidCache(err error) bool {
 	return errors.As(err, &target) || errors.Is(err, ErrCacheTooLarge)
 }
 
-func getMaxCacheSize() int64 {
-	if v, ok := os.LookupEnv(cautils.MaxFileSizeEnvVar); ok {
-		trimmed := strings.TrimSpace(v)
-		if trimmed != "" {
-			if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil && parsed > 0 && parsed != math.MaxInt64 {
-				return parsed
-			}
-			logger.L().Warning("invalid KUBESCAPE_MAX_FILE_SIZE, using default", helpers.String("value", v), helpers.Int("default", int(cautils.DefaultMaxFileSize)))
-		}
-	}
-	return cautils.DefaultMaxFileSize
-}
-
 // openCacheFile opens path for reading and rejects anything but a regular file.
 // A pre-open stat check prevents opening device nodes (e.g. character devices).
 // O_NONBLOCK keeps opening a FIFO from waiting for a writer, and descriptor-based
@@ -170,8 +166,8 @@ func openCacheFile(path string) (*os.File, error) {
 }
 
 // readCacheFile returns the contents of the cache file at path, reading at most
-// getMaxCacheSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE, defaulting to
-// cautils.DefaultMaxFileSize) so that reading remains bounded.
+// filesizelimit.GetMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE,
+// defaulting to filesizelimit.DefaultMaxFileSize) so that reading remains bounded.
 func readCacheFile(path string) ([]byte, error) {
 	file, err := openCacheFile(path)
 	if err != nil {
@@ -179,7 +175,7 @@ func readCacheFile(path string) ([]byte, error) {
 	}
 	defer func() { _ = file.Close() }()
 
-	limit := getMaxCacheSize()
+	limit := filesizelimit.GetMaxFileSize()
 
 	info, err := file.Stat()
 	if err == nil && info.Size() > limit {
@@ -266,6 +262,11 @@ func (s *Store) Put(controlID, resourceID, hash string, verdict resourcesresults
 }
 
 func (s *Store) Flush() error {
+	return s.FlushContext(context.Background())
+}
+
+// FlushContext publishes pending changes and stops waiting for the file lock when ctx ends.
+func (s *Store) FlushContext(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.dirty {
@@ -279,7 +280,7 @@ func (s *Store) Flush() error {
 		return fmt.Errorf("create incremental scan cache directory: %w", err)
 	}
 	fileLock := flock.New(s.path + ".lock")
-	if err := fileLock.Lock(); err != nil {
+	if _, err := fileLock.TryLockContext(ctx, cacheLockRetryInterval); err != nil {
 		return fmt.Errorf("lock incremental scan cache: %w", err)
 	}
 	defer func() { _ = fileLock.Unlock() }()
@@ -306,6 +307,9 @@ func (s *Store) Flush() error {
 	b, err := json.Marshal(diskCache{Version: s.version, Entries: merged})
 	if err != nil {
 		return err
+	}
+	if limit := filesizelimit.GetMaxFileSize(); int64(len(b)) > limit {
+		return fmt.Errorf("%w: cache generation is %d bytes, limit is %d", ErrCacheTooLarge, len(b), limit)
 	}
 	if err := cautils.WriteFileAtomically(s.path, b, 0o600); err != nil {
 		return err

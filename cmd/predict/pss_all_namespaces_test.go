@@ -58,8 +58,8 @@ func stubAllNamespacesCluster(t *testing.T, levels map[string]pss.Level, levelsE
 			allNamespacesPod("worker", "payments", false),
 		}, nil
 	}
-	fetchNamespaceEnforceLevelsFn = func(context.Context) (map[string]pss.Level, error) {
-		return levels, levelsErr
+	fetchNamespaceEnforceLevelsFn = func(context.Context) (map[string]pss.Level, []string, error) {
+		return levels, nil, levelsErr
 	}
 	return &requested
 }
@@ -262,9 +262,9 @@ func TestFetchNamespaceEnforceLevelsWithoutConnection(t *testing.T) {
 
 func TestRunPSS_AllNamespacesWithWorkloadFilterOmitsReadiness(t *testing.T) {
 	stubAllNamespacesCluster(t, nil, nil)
-	fetchNamespaceEnforceLevelsFn = func(context.Context) (map[string]pss.Level, error) {
+	fetchNamespaceEnforceLevelsFn = func(context.Context) (map[string]pss.Level, []string, error) {
 		t.Fatal("enforce labels must not be read for a single-workload scan")
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	var out bytes.Buffer
@@ -330,4 +330,24 @@ func TestWriteOutput_NamespacePartialEvaluation(t *testing.T) {
 	assert.Contains(t, md.String(), "| mixed-fail | - | Privileged | NOT READY | 0 | 1 | 1 |")
 	assert.Contains(t, md.String(), "| mixed-pass | - | Restricted | INCOMPLETE | 1 | 0 | 1 |")
 	assert.Contains(t, md.String(), "| none-eval | - | - | INCOMPLETE | 0 | 0 | 1 |")
+}
+
+func TestRunPSS_AllNamespacesSurfacesInvalidEnforceLabelWarning(t *testing.T) {
+	stubAllNamespacesCluster(t, nil, nil)
+	fetchNamespaceEnforceLevelsFn = func(context.Context) (map[string]pss.Level, []string, error) {
+		return map[string]pss.Level{"payments": pss.Restricted},
+			[]string{`namespace "payments" has invalid pod-security.kubernetes.io/enforce label "Baseline" (enforcing Restricted fail-closed)`},
+			nil
+	}
+
+	var out, errBuf bytes.Buffer
+	flags := &pssFlags{allNamespaces: true, level: "Restricted", format: "json", stdout: &out, stderr: &errBuf}
+	require.ErrorContains(t, runPSS(context.Background(), flags, nil), "PSS compliance check failed")
+
+	assert.Contains(t, errBuf.String(), `Warning: namespace "payments" has invalid pod-security.kubernetes.io/enforce label "Baseline"`)
+
+	var report jsonOutput
+	require.NoError(t, json.Unmarshal(out.Bytes(), &report))
+	require.Len(t, report.Namespaces, 2)
+	assert.Equal(t, "Restricted", report.Namespaces[1].EnforceLevel)
 }

@@ -84,14 +84,13 @@ func SetupHTTPListener(ctx context.Context, auth func(http.Handler) http.Handler
 
 	logger.L().Info("Started Kubescape server", helpers.String("port", getPort()), helpers.String("version", versioncheck.BuildNumber))
 
-	servePprof()
-
-	return serveUntilShutdown(ctx, server, ln, httpHandler, scanDrainPeriod, applicationShutdownTimeout)
+	pprofServer := servePprof()
+	return serveUntilShutdown(ctx, server, ln, httpHandler, scanDrainPeriod, applicationShutdownTimeout, pprofServer)
 }
 
 // serveUntilShutdown joins both HTTP draining and the application-owned worker.
 // Durations are internal policy, passed explicitly for deterministic tests.
-func serveUntilShutdown(ctx context.Context, server *http.Server, ln net.Listener, handler *handlerequestsv1.HTTPHandler, drainPeriod, shutdownTimeout time.Duration) error {
+func serveUntilShutdown(ctx context.Context, server *http.Server, ln net.Listener, handler *handlerequestsv1.HTTPHandler, drainPeriod, shutdownTimeout time.Duration, pprofServer *http.Server) error {
 	served := make(chan error, 1)
 	go func() {
 		if server.TLSConfig != nil {
@@ -118,6 +117,17 @@ func serveUntilShutdown(ctx context.Context, server *http.Server, ln net.Listene
 	go func() {
 		workerResult <- handler.Shutdown(shutdownCtx, time.Until(shutdownStarted.Add(drainPeriod)))
 	}()
+	var pprofResult chan error
+	if pprofServer != nil {
+		pprofResult = make(chan error, 1)
+		go func() {
+			err := pprofServer.Shutdown(shutdownCtx)
+			if err != nil {
+				err = errors.Join(err, pprofServer.Close())
+			}
+			pprofResult <- err
+		}()
+	}
 	httpErr := server.Shutdown(shutdownCtx)
 	if httpErr != nil {
 		httpErr = errors.Join(httpErr, server.Close())
@@ -128,6 +138,9 @@ func serveUntilShutdown(ctx context.Context, server *http.Server, ln net.Listene
 	}
 	if expectedClose && errors.Is(serveErr, http.ErrServerClosed) {
 		serveErr = nil
+	}
+	if pprofResult != nil {
+		httpErr = errors.Join(httpErr, <-pprofResult)
 	}
 	err := errors.Join(serveErr, httpErr, workerErr)
 	if err == nil {
@@ -415,19 +428,20 @@ func getPprofAddr() string {
 // mux does not undo that. It's inert here because SetupHTTPListener always
 // sets server.Handler, so no server in this binary falls back to the global
 // mux - but a future handler-less http.Server would expose them.
-func servePprof() {
+func servePprof() *http.Server {
 	if !getPprofEnabled() {
-		return
+		return nil
 	}
 	addr := getPprofAddr()
 	srv := newPprofServer(addr)
 
 	go func() {
 		logger.L().Info("starting pprof server", helpers.String("address", addr))
-		if err := srv.ListenAndServe(); err != nil {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.L().Error("pprof server stopped", helpers.Error(err))
 		}
 	}()
+	return srv
 }
 
 // newPprofServer builds the pprof debug *http.Server on its own dedicated

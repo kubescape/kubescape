@@ -28,6 +28,7 @@ import (
 	"github.com/kubescape/kubescape/v4/cmd/update"
 	"github.com/kubescape/kubescape/v4/cmd/vap"
 	"github.com/kubescape/kubescape/v4/cmd/version"
+	"github.com/kubescape/kubescape/v4/cmd/webhook"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/core"
@@ -177,6 +178,7 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 	rootCmd.AddCommand(mcpserver.GetMCPServerCmd())
 	rootCmd.AddCommand(lsp.GetLSPCmd(ks))
 	rootCmd.AddCommand(predict.GetPredictCmd())
+	rootCmd.AddCommand(webhook.GetWebhookCmd())
 
 	// deprecated commands
 	rootCmd.AddCommand(&cobra.Command{

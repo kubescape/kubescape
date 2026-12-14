@@ -5,9 +5,9 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/jwalton/gchalk"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/policytest"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/spf13/cobra"
 )
 
@@ -73,7 +73,8 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 	ctx := cmd.Context()
 	changed, failed := 0, 0
 	out := cmd.OutOrStdout()
-	colored := shouldColor(out)
+	colored := termcolor.Enabled(out)
+	chalk := termcolor.Builder(colored)
 
 	for _, rule := range rules {
 		if err := ctx.Err(); err != nil {
@@ -82,7 +83,7 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 		if len(rule.Cases) == 0 {
 			msg := fmt.Sprintf("%s: no test cases\n", rule.Name)
 			if colored {
-				msg = fmt.Sprintf("%s: %s\n", gchalk.WithBrightCyan().Bold(rule.Name), gchalk.BrightYellow("no test cases"))
+				msg = fmt.Sprintf("%s: %s\n", chalk.WithBrightCyan().Bold(rule.Name), chalk.BrightYellow("no test cases"))
 			}
 			if _, err := fmt.Fprint(out, msg); err != nil {
 				return fmt.Errorf("write policy test output: %w", err)
@@ -99,8 +100,8 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 				failed++
 				badge := "ERROR"
 				if colored {
-					badge = gchalk.WithBrightRed().Bold("ERROR")
-					ruleCase = gchalk.WithBrightCyan().Bold(ruleCase)
+					badge = chalk.WithBrightRed().Bold("ERROR")
+					ruleCase = chalk.WithBrightCyan().Bold(ruleCase)
 				}
 				if _, err := fmt.Fprintf(out, "%s %s: %v\n", badge, ruleCase, result.Err); err != nil {
 					return fmt.Errorf("write policy test output: %w", err)
@@ -109,8 +110,8 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 				changed++
 				badge := "UPDATED"
 				if colored {
-					badge = gchalk.WithBrightYellow().Bold("UPDATED")
-					ruleCase = gchalk.WithBrightCyan().Bold(ruleCase)
+					badge = chalk.WithBrightYellow().Bold("UPDATED")
+					ruleCase = chalk.WithBrightCyan().Bold(ruleCase)
 				}
 				if _, err := fmt.Fprintf(out, "%s %s\n", badge, ruleCase); err != nil {
 					return fmt.Errorf("write policy test output: %w", err)
@@ -118,8 +119,8 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 			default:
 				badge := "UNCHANGED"
 				if colored {
-					badge = gchalk.Bold("UNCHANGED")
-					ruleCase = gchalk.WithBrightCyan().Bold(ruleCase)
+					badge = chalk.Bold("UNCHANGED")
+					ruleCase = chalk.WithBrightCyan().Bold(ruleCase)
 				}
 				if _, err := fmt.Fprintf(out, "%s %s\n", badge, ruleCase); err != nil {
 					return fmt.Errorf("write policy test output: %w", err)
@@ -129,9 +130,9 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 	}
 
 	if colored {
-		changedStr := gchalk.Bold(fmt.Sprintf("%d", changed))
+		changedStr := chalk.Bold(fmt.Sprintf("%d", changed))
 		if changed > 0 {
-			changedStr = gchalk.WithBrightYellow().Bold(fmt.Sprintf("%d", changed))
+			changedStr = chalk.WithBrightYellow().Bold(fmt.Sprintf("%d", changed))
 		}
 		if _, err := fmt.Fprintf(out, "\n%s case(s) updated\n", changedStr); err != nil {
 			return fmt.Errorf("write policy test output: %w", err)
@@ -182,7 +183,8 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 	ctx := cmd.Context()
 	total, failed := 0, 0
 	out := cmd.OutOrStdout()
-	colored := shouldColor(out)
+	colored := termcolor.Enabled(out)
+	chalk := termcolor.Builder(colored)
 	var results []policytest.CaseResult
 
 	for _, rule := range rules {
@@ -192,7 +194,7 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 		if len(rule.Cases) == 0 {
 			msg := fmt.Sprintf("%s: no test cases\n", rule.Name)
 			if colored {
-				msg = fmt.Sprintf("%s: %s\n", gchalk.WithBrightCyan().Bold(rule.Name), gchalk.BrightYellow("no test cases"))
+				msg = fmt.Sprintf("%s: %s\n", chalk.WithBrightCyan().Bold(rule.Name), chalk.BrightYellow("no test cases"))
 			}
 			if _, err := fmt.Fprint(out, msg); err != nil {
 				return fmt.Errorf("write policy test output: %w", err)
@@ -211,8 +213,8 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 				failed++
 				badge := "FAIL"
 				if colored {
-					badge = gchalk.WithBrightRed().Bold("FAIL")
-					ruleCase = gchalk.WithBrightCyan().Bold(ruleCase)
+					badge = chalk.WithBrightRed().Bold("FAIL")
+					ruleCase = chalk.WithBrightCyan().Bold(ruleCase)
 				}
 				if _, err := fmt.Fprintf(out, "%s %s: %v\n", badge, ruleCase, result.Err); err != nil {
 					return fmt.Errorf("write policy test output: %w", err)
@@ -221,8 +223,8 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 				failed++
 				badge := "FAIL"
 				if colored {
-					badge = gchalk.WithBrightRed().Bold("FAIL")
-					ruleCase = gchalk.WithBrightCyan().Bold(ruleCase)
+					badge = chalk.WithBrightRed().Bold("FAIL")
+					ruleCase = chalk.WithBrightCyan().Bold(ruleCase)
 				}
 				if _, err := fmt.Fprintf(out, "%s %s\n%s\n", badge, ruleCase, result.Diff); err != nil {
 					return fmt.Errorf("write policy test output: %w", err)
@@ -230,8 +232,8 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 			default:
 				badge := "PASS"
 				if colored {
-					badge = gchalk.WithBrightGreen().Bold("PASS")
-					ruleCase = gchalk.WithBrightCyan().Bold(ruleCase)
+					badge = chalk.WithBrightGreen().Bold("PASS")
+					ruleCase = chalk.WithBrightCyan().Bold(ruleCase)
 				}
 				if _, err := fmt.Fprintf(out, "%s %s\n", badge, ruleCase); err != nil {
 					return fmt.Errorf("write policy test output: %w", err)
@@ -242,11 +244,11 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 
 	passedCount := total - failed
 	if colored {
-		passedStr := gchalk.WithBrightGreen().Bold(fmt.Sprintf("%d", passedCount))
+		passedStr := chalk.WithBrightGreen().Bold(fmt.Sprintf("%d", passedCount))
 		if passedCount == 0 && total > 0 {
-			passedStr = gchalk.WithBrightRed().Bold(fmt.Sprintf("%d", passedCount))
+			passedStr = chalk.WithBrightRed().Bold(fmt.Sprintf("%d", passedCount))
 		}
-		totalStr := gchalk.Bold(fmt.Sprintf("%d", total))
+		totalStr := chalk.Bold(fmt.Sprintf("%d", total))
 		if _, err := fmt.Fprintf(out, "\n%s/%s cases passed\n", passedStr, totalStr); err != nil {
 			return fmt.Errorf("write policy test output: %w", err)
 		}

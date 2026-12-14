@@ -67,10 +67,14 @@ type PathValue struct {
 // as the table printer does, so container fields that earlier stages stored as
 // typed structs can still be resolved.
 func failedPathValues(control *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata) []PathValue {
+	out, _ := failedPathValuesWithNormalized(control, resource, nil)
+	return out
+}
+
+func failedPathValuesWithNormalized(control *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, obj map[string]any) ([]PathValue, map[string]any) {
 	if control == nil || resource == nil {
-		return nil
+		return nil, obj
 	}
-	var obj map[string]any
 	kind := resource.GetKind()
 	var out []PathValue
 	seen := map[string]struct{}{}
@@ -94,7 +98,7 @@ func failedPathValues(control *resourcesresults.ResourceAssociatedControl, resou
 			}
 		}
 	}
-	return out
+	return out, obj
 }
 
 // ResultWithSeverity wraps Result to include severity in associated controls
@@ -177,6 +181,7 @@ func enrichResultWithSeverity(result resourcesresults.Result, summary *reportsum
 	if summary != nil {
 		controlSummaries = summary.Controls
 	}
+	var normalizedObj map[string]any
 	enrichedControls := make([]ResourceAssociatedControlWithSeverity, len(result.AssociatedControls))
 	for j, control := range result.AssociatedControls {
 		// Get the severity from the control summary
@@ -187,7 +192,8 @@ func enrichResultWithSeverity(result resourcesresults.Result, summary *reportsum
 			}
 		}
 		displayed := cautils.EvidenceControl(summary, control)
-		evidence := failedPathValues(&displayed, resource)
+		var evidence []PathValue
+		evidence, normalizedObj = failedPathValuesWithNormalized(&displayed, resource, normalizedObj)
 		cautils.SettleControlStatus(summary, &control)
 		enrichedControls[j] = ResourceAssociatedControlWithSeverity{
 			ResourceAssociatedControl: control,
