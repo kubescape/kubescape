@@ -48,9 +48,6 @@ func (cp *CycloneDXPrinter) ActionPrint(ctx context.Context, opaSessionObj *caut
 	if cp == nil {
 		return fmt.Errorf("failed to write cyclonedx-json results: printer is nil")
 	}
-	if err := printer.PrepareOutput(cp.writer); err != nil {
-		return err
-	}
 	if len(imageScanData) == 0 {
 		logger.L().Ctx(ctx).Error("cyclonedx-json output requires scanned images")
 		return fmt.Errorf("cyclonedx-json output requires scanned images")
@@ -97,6 +94,9 @@ func (cp *CycloneDXPrinter) ActionPrint(ctx context.Context, opaSessionObj *caut
 		}
 	}
 
+	if err := printer.PrepareOutput(cp.writer); err != nil {
+		return err
+	}
 	if _, err := cp.writer.Write(outputBytes); err != nil {
 		logger.L().Ctx(ctx).Error("failed to write cyclonedx-json output", helpers.Error(err))
 		return err
