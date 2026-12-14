@@ -250,16 +250,16 @@ func (gp *GitLabSASTPrinter) printImageScan(imageScanData []cautils.ImageScanDat
 // isn't in that list — passed through unmapped, one Negligible CVE invalidates the entire
 // report (#2782 review).
 func mapGitLabSeverity(severity string) string {
-	switch severity {
-	case apis.SeverityCriticalString:
+	switch strings.ToLower(strings.TrimSpace(severity)) {
+	case strings.ToLower(apis.SeverityCriticalString):
 		return "Critical"
-	case apis.SeverityHighString:
+	case strings.ToLower(apis.SeverityHighString):
 		return "High"
-	case apis.SeverityMediumString:
+	case strings.ToLower(apis.SeverityMediumString):
 		return "Medium"
-	case apis.SeverityLowString:
+	case strings.ToLower(apis.SeverityLowString):
 		return "Low"
-	case apis.SeverityNegligibleString:
+	case strings.ToLower(apis.SeverityNegligibleString):
 		return "Info"
 	default:
 		return "Unknown"
