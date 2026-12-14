@@ -380,8 +380,18 @@ func TestRedactArg_ClientPasswordFlags(t *testing.T) {
 		{"/opt/mssql-tools18/bin/sqlcmd -S db -U sa -P " + fake + " -Q 'SELECT 1'", "/opt/mssql-tools18/bin/sqlcmd -S db -U sa -P XXXXXX -Q 'SELECT 1'"},
 		{"bcp dbo.t out t.dat -S db -U sa -P " + fake, "bcp dbo.t out t.dat -S db -U sa -P XXXXXX"},
 		{"until sqlcmd -U sa -P -" + fake + " -Q 'SELECT 1'; do sleep 1; done", "until sqlcmd -U sa -P XXXXXX -Q 'SELECT 1'; do sleep 1; done"},
+		// Attached and grouped forms, as the clients' option parsers read them.
+		{"sshpass -vp " + fake + " ssh host", "sshpass -vp XXXXXX ssh host"},
+		{"sshpass -vp" + fake + " ssh host", "sshpass -vpXXXXXX ssh host"},
+		{"sh -c 'sshpass -vep " + fake + " scp f host:/tmp'", "sh -c 'sshpass -vep XXXXXX scp f host:/tmp'"},
+		{"ldapsearch -x -w" + fake + " -b dc=example,dc=org", "ldapsearch -x -wXXXXXX -b dc=example,dc=org"},
+		{"sh -c 'ldapwhoami -x -w" + fake + "'", "sh -c 'ldapwhoami -x -wXXXXXX'"},
+		{"sqlcmd -S db -U sa -P" + fake + " -Q 'SELECT 1'", "sqlcmd -S db -U sa -PXXXXXX -Q 'SELECT 1'"},
+		{"bcp dbo.t out t.dat -U sa -P" + fake, "bcp dbo.t out t.dat -U sa -PXXXXXX"},
 		// The command sshpass runs keeps its own flags: -p is ssh's port.
 		{"sshpass -p " + fake + " ssh -p 2222 host", "sshpass -p XXXXXX ssh -p 2222 host"},
+		{"sshpass -vp " + fake + " ssh -p2222 host", "sshpass -vp XXXXXX ssh -p2222 host"},
+		{"sshpass -vf /etc/pw ssh -p 2222 host", "sshpass -vf /etc/pw ssh -p 2222 host"},
 		{"sshpass -f /etc/pw ssh -p 2222 host", "sshpass -f /etc/pw ssh -p 2222 host"},
 		{"sshpass -e ssh -p2222 host", "sshpass -e ssh -p2222 host"},
 		// The same short flags of other programs stay as they are.
@@ -389,6 +399,10 @@ func TestRedactArg_ClientPasswordFlags(t *testing.T) {
 		{"grep -w word file", "grep -w word file"},
 		{"psql -P pager=off", "psql -P pager=off"},
 		{"ldapsearch -W -b dc=example,dc=org", "ldapsearch -W -b dc=example,dc=org"},
+		{"ldapsearch -x -b dc=x; grep -wfoo file", "ldapsearch -x -b dc=x; grep -wfoo file"},
+		{"grep -wfoo file", "grep -wfoo file"},
+		// redis-cli reads -a only as a separate word.
+		{"redis-cli -askpass ping", "redis-cli -askpass ping"},
 		{"ldapsearch -w; echo ready", "ldapsearch -w; echo ready"},
 		{"sqlcmd -Q 'SELECT 1'; grep -P x file", "sqlcmd -Q 'SELECT 1'; grep -P x file"},
 	}
@@ -405,6 +419,11 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 	}{
 		{[]string{"sshpass", "-p", fake, "ssh", "-p", "2222", "host"}, []string{"sshpass", "-p", "XXXXXX", "ssh", "-p", "2222", "host"}},
 		{[]string{"sshpass", "-p" + fake, "ssh", "host"}, []string{"sshpass", "-pXXXXXX", "ssh", "host"}},
+		{[]string{"sshpass", "-vp", fake, "ssh", "-p", "2222", "host"}, []string{"sshpass", "-vp", "XXXXXX", "ssh", "-p", "2222", "host"}},
+		{[]string{"sshpass", "-vp" + fake, "ssh", "-p2222", "host"}, []string{"sshpass", "-vpXXXXXX", "ssh", "-p2222", "host"}},
+		{[]string{"ldapsearch", "-x", "-w" + fake, "-b", "dc=example,dc=org"}, []string{"ldapsearch", "-x", "-wXXXXXX", "-b", "dc=example,dc=org"}},
+		{[]string{"ldapsearch", "-x", "-W", "-b", "dc=example,dc=org"}, []string{"ldapsearch", "-x", "-W", "-b", "dc=example,dc=org"}},
+		{[]string{"/opt/mssql-tools18/bin/sqlcmd", "-U", "sa", "-P" + fake}, []string{"/opt/mssql-tools18/bin/sqlcmd", "-U", "sa", "-PXXXXXX"}},
 		{[]string{"ldapsearch", "-x", "-w", fake, "-b", "dc=example,dc=org"}, []string{"ldapsearch", "-x", "-w", "XXXXXX", "-b", "dc=example,dc=org"}},
 		{[]string{"sqlcmd", "-S", "db", "-U", "sa", "-P", "-" + fake}, []string{"sqlcmd", "-S", "db", "-U", "sa", "-P", "XXXXXX"}},
 		// A -P with nothing after it has no value to mask.
