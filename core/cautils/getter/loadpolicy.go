@@ -25,10 +25,12 @@ import (
 // =======================================================================================================================
 // ============================================== LoadPolicy =============================================================
 // =======================================================================================================================
-// maxPolicyFileBytes is the maximum allowed size for local policy files (32 MiB),
+// MaxPolicyFileBytes is the maximum allowed size for local policy files (32 MiB),
 // matching cautils.DefaultMaxFileSize to prevent uncontrolled resource consumption
 // from oversized inputs or decompression bombs (CWE-400).
-const maxPolicyFileBytes int64 = 32 * 1024 * 1024
+const MaxPolicyFileBytes int64 = 32 * 1024 * 1024
+
+const maxPolicyFileBytes = MaxPolicyFileBytes
 
 var (
 	DefaultLocalStore = getCacheDir()

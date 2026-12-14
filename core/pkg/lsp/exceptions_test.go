@@ -3,6 +3,7 @@ package lsp
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -704,6 +706,120 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		assert.Equal(t, "unsaved-via-real-path", policies[0].Name)
 		assert.Equal(t, "C-0017", policies[1].PosturePolicies[0].ControlID)
 	})
+
+	t.Run("decodes unopened UTF-16LE exceptions file before building edit", func(t *testing.T) {
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+		require.NoError(t, os.WriteFile(exceptionsPath, encodeUTF16LEWithBOM("[]\n"), 0o600))
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {makeFinding()}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{"documentChanges": true},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		resp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, resp["error"])
+		actions := resp["result"].([]any)
+		require.Len(t, actions, 1, "Exclude action must be offered for scanner-supported UTF-16LE exceptions files")
+
+		docChanges := actions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
+		require.Len(t, docChanges, 1)
+		patched := applyTestEdits("[]\n", docChanges[0].(map[string]any)["edits"].([]any))
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(patched), &policies))
+		require.Len(t, policies, 1)
+		assert.Equal(t, "C-0017", policies[0].PosturePolicies[0].ControlID)
+	})
+
+	t.Run("enforces scanner policy size limit for exclude edits", func(t *testing.T) {
+		origLimit := maxExceptionsFileBytes
+		t.Cleanup(func() { maxExceptionsFileBytes = origLimit })
+
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+
+		// Compute exact expected output size for one appended entry.
+		expectedOut, added, err := appendExceptionEntry([]byte("[]\n"), makeFinding())
+		require.NoError(t, err)
+		require.True(t, added)
+		exactUTF8Size := int64(len(expectedOut))
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {makeFinding()}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+		s.start()
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		// 1. One byte below output size: reject the edit so saving cannot exceed the scanner limit.
+		maxExceptionsFileBytes = exactUTF8Size - 1
+		overResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, overResp["error"])
+		assert.Empty(t, overResp["result"], "Exclude edit exceeding scanner policy size limit must be withheld")
+
+		// 2. At the exact output size: edit fits and must still be offered.
+		maxExceptionsFileBytes = exactUTF8Size
+		fitResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, fitResp["error"])
+		assert.Len(t, fitResp["result"].([]any), 1, "Exclude edit fitting within scanner policy size limit must be offered")
+
+		// 3. UTF-16LE file takes 2 bytes per code unit + 2-byte BOM when saved back;
+		// the UTF-8 size limit is too small for the UTF-16 output, so withhold it.
+		require.NoError(t, os.WriteFile(exceptionsPath, encodeUTF16LEWithBOM("[]\n"), 0o600))
+		utf16OverResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, utf16OverResp["error"])
+		assert.Empty(t, utf16OverResp["result"], "UTF-16 Exclude edit exceeding limit after UTF-16 encoding must be withheld")
+	})
 }
 
 func TestExceptionsFileTriggersRescan(t *testing.T) {
@@ -823,14 +939,20 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		ready := make(chan struct{})
 		changed := make(chan struct{}, 16)
+		matchedEvents := make(chan string, 32)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			watchExceptionsFileReady(ctx, linkPath, func() {
+			watchExceptionsFileWithHooks(ctx, linkPath, nil, func() {
 				close(ready)
 			}, func() {
 				select {
 				case changed <- struct{}{}:
+				default:
+				}
+			}, func(evPath string) {
+				select {
+				case matchedEvents <- evPath:
 				default:
 				}
 			})
@@ -850,19 +972,34 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 			for {
 				select {
 				case <-changed:
+				case <-matchedEvents:
 				default:
 					return
 				}
 			}
 		}
 
+		waitForEventOn := func(wantPath, desc string) {
+			t.Helper()
+			// Compare lexical event paths (parent dirs are already canonicalized)
+			// so a queued event on linkPath cannot resolve to targetB and falsely pass.
+			wantKey := pathKey(wantPath)
+			deadline := time.After(2 * time.Second)
+			for {
+				select {
+				case evPath := <-matchedEvents:
+					if pathKey(evPath) == wantKey {
+						return
+					}
+				case <-deadline:
+					t.Fatalf("timed out waiting for watcher event specifically on %s (%s)", wantPath, desc)
+				}
+			}
+		}
+
 		// 1. Direct write to the symlink target in another directory triggers callback.
 		require.NoError(t, os.WriteFile(targetA, []byte("[ ]\n"), 0o600))
-		select {
-		case <-changed:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for watcher callback after writing symlink target in another directory")
-		}
+		waitForEventOn(targetA, "writing symlink targetA in another directory")
 
 		// 2. Retarget the symlink to targetB in a third directory (atomic temp-link
 		// rename, as `ln -sfn` / editors do on POSIX filesystems).
@@ -881,16 +1018,220 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 			t.Fatal("timed out waiting for watcher callback after retargeting symlink")
 		}
 
-		// 3. Writing to the newly retargeted targetB also triggers callback
-		// (syncWatches runs before onChange, so targetDirB is already watched).
+		// 3. Writing to the newly retargeted targetB must specifically emit an
+		// fsnotify event for targetB (cannot falsely pass on a queued linkDir event).
 		drain()
 		require.NoError(t, os.WriteFile(targetB, []byte("[] \n"), 0o600))
+		waitForEventOn(targetB, "writing retargeted symlink targetB")
+	})
+
+	t.Run("watcher detects ancestor directory symlink retargeting and writes to new target", func(t *testing.T) {
+		qDir, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		pDirA, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		pDirB, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+
+		excA := filepath.Join(pDirA, "exceptions.json")
+		excB := filepath.Join(pDirB, "exceptions.json")
+		require.NoError(t, os.WriteFile(excA, []byte("[]\n"), 0o600))
+		require.NoError(t, os.WriteFile(excB, []byte("[]\n"), 0o600))
+
+		currentLink := filepath.Join(qDir, "current")
+		if err := os.Symlink(pDirA, currentLink); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		exceptionsPath := filepath.Join(currentLink, "exceptions.json")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		ready := make(chan struct{})
+		changed := make(chan struct{}, 16)
+		matchedEvents := make(chan string, 32)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			watchExceptionsFileWithHooks(ctx, exceptionsPath, nil, func() {
+				close(ready)
+			}, func() {
+				select {
+				case changed <- struct{}{}:
+				default:
+				}
+			}, func(evPath string) {
+				select {
+				case matchedEvents <- evPath:
+				default:
+				}
+			})
+		}()
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+
+		select {
+		case <-ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for ancestor-symlink watcher to attach")
+		}
+
+		// 1. Retarget /q/current from /p/a to /p/b.
+		tmpLink := filepath.Join(qDir, "current.tmp")
+		require.NoError(t, os.Symlink(pDirB, tmpLink))
+		if err := os.Rename(tmpLink, currentLink); err != nil {
+			require.NoError(t, os.Remove(currentLink))
+			require.NoError(t, os.Rename(tmpLink, currentLink))
+		}
 		select {
 		case <-changed:
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for watcher callback after writing retargeted symlink target")
+			t.Fatal("timed out waiting for watcher callback after retargeting ancestor symlink /q/current")
+		}
+
+		// 2. Subsequent write to /p/b/exceptions.json must specifically emit an
+		// fsnotify event for /p/b/exceptions.json.
+		for len(matchedEvents) > 0 {
+			<-matchedEvents
+		}
+		require.NoError(t, os.WriteFile(excB, []byte("[ ]\n"), 0o600))
+		wantKey := pathKey(excB)
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case evPath := <-matchedEvents:
+				if pathKey(evPath) == wantKey {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for watcher event specifically on %s after ancestor symlink retarget", excB)
+			}
 		}
 	})
+}
+
+func TestExceptionsWatcher_StartupRaceGatedOnWatcherReady(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	exceptionsPath := filepath.Join(dir, "exceptions.json")
+	require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+
+	manifestPath := filepath.Join(dir, "pod.yaml")
+	manifestText := podManifest("redis", false)
+	require.NoError(t, os.WriteFile(manifestPath, []byte(manifestText), 0o600))
+
+	abs := func(parts ...string) string {
+		p, absErr := filepath.Abs(filepath.Join(parts...))
+		require.NoError(t, absErr)
+		return p
+	}
+	info := &cautils.ScanInfo{
+		UseFrom:         []string{abs("..", "..", "cautils", "getter", "testdata", "NSA.json")},
+		UseExceptions:   exceptionsPath,
+		ControlsInputs:  abs("..", "..", "cautils", "getter", "testdata", "controls-inputs.json"),
+		Local:           true,
+		NoClusterAccess: true,
+	}
+	info.SetScanType(cautils.ScanTypeControl)
+	realScn, err := (&core.Kubescape{Ctx: context.Background()}).NewLocalScanner(info, cautils.BuildPolicyIdentifiers([]string{"C-0017"}, apisv1.KindControl))
+	require.NoError(t, err)
+
+	hookEntered := make(chan struct{})
+	releaseAttach := make(chan struct{})
+	scanStarted := make(chan struct{}, 8)
+	scanFindingsCount := make(chan int, 8)
+	published := make(chan []protocol.Diagnostic, 8)
+
+	docs := newDocumentStore()
+	manifestURI := uriFromPath(manifestPath)
+	docs.openWithText(manifestURI, manifestPath, manifestText, 1, false)
+
+	baseScan := scanWith(realScn)
+	coord := newCoordinator(docs, []string{dir}, func(ctx context.Context, paths []string) (scanFindings, error) {
+		select {
+		case scanStarted <- struct{}{}:
+		default:
+		}
+		res, scanErr := baseScan(ctx, paths)
+		if scanErr == nil {
+			scanFindingsCount <- len(res.byFile[manifestPath])
+		}
+		return res, scanErr
+	}, func(_ context.Context, params *protocol.PublishDiagnosticsParams) error {
+		published <- params.Diagnostics
+		return nil
+	})
+	coord.debounce = 5 * time.Millisecond
+	coord.exceptionsPath = exceptionsPath
+	coord.beforeWatcherAttachHook = func() {
+		close(hookEntered)
+		<-releaseAttach
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	coord.start(ctx)
+	t.Cleanup(func() {
+		select {
+		case <-releaseAttach:
+		default:
+			close(releaseAttach)
+		}
+		cancel()
+		coord.stop()
+	})
+
+	// Wait until the watcher goroutine is paused right before watcher.Add.
+	select {
+	case <-hookEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for beforeWatcherAttachHook")
+	}
+
+	// Trigger a save while watcher attachment is still in progress.
+	doc, ok := docs.get(manifestPath)
+	require.True(t, ok)
+	coord.saved(doc)
+
+	// Verify the first scan does NOT start before initial watcher attachment completes.
+	select {
+	case <-scanStarted:
+		t.Fatal("scan must not start before exceptions watcher finishes initial attachment")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Externally update exceptions.json to exclude Pod/redis BEFORE watcher attaches.
+	updated, added, err := appendExceptionEntry([]byte("[]\n"), fileFinding{
+		ControlID:         "C-0017",
+		ResourceKind:      "Pod",
+		ResourceName:      "redis",
+		ResourceNamespace: "default",
+	})
+	require.NoError(t, err)
+	require.True(t, added)
+	require.NoError(t, os.WriteFile(exceptionsPath, []byte(updated), 0o600))
+
+	// Release watcher attachment; the gated first scan must read the updated policy
+	// and observe 0 findings for Pod/redis (never stale pre-write diagnostics).
+	close(releaseAttach)
+	select {
+	case count := <-scanFindingsCount:
+		assert.Equal(t, 0, count, "gated first scan must read exceptions written before watcher attached")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first scan after watcher attached")
+	}
+	assert.Empty(t, published, "no stale diagnostic should be published for excluded Pod/redis")
+
+	// Now revert exceptions.json back to [] — because the watch is attached,
+	// this external write must automatically trigger a rescan and publish C-0017.
+	require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+	select {
+	case ds := <-published:
+		require.Len(t, ds, 1, "reverting exceptions.json after attachment must restore C-0017 diagnostic")
+		assert.Contains(t, messageString(ds[0]), "(Pod/redis)")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for post-attach rescan diagnostics after reverting exceptions.json")
+	}
 }
 
 func TestEndToEnd_ExcludeCodeActionClearsOnlyTargetedWorkload(t *testing.T) {
@@ -1117,4 +1458,15 @@ func applyWorkspaceDocumentChanges(t *testing.T, root *os.Root, wantURI string, 
 		}
 	}
 	return nil
+}
+
+func encodeUTF16LEWithBOM(s string) []byte {
+	units := utf16.Encode([]rune(s))
+	buf := make([]byte, 2+2*len(units))
+	buf[0] = 0xff
+	buf[1] = 0xfe
+	for i, u := range units {
+		binary.LittleEndian.PutUint16(buf[2+2*i:], u)
+	}
+	return buf
 }

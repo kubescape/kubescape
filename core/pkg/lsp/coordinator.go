@@ -72,9 +72,10 @@ type coordinator struct {
 	published      map[string]struct{}           // documents that have a non-empty list published
 	cachedFindings map[string]cachedFileFindings // latest findings by pathKey
 
-	scanOnChange       bool
-	exceptionsPath     string
-	beforeExpectedHook func() // test hook invoked before building expected targets
+	scanOnChange            bool
+	exceptionsPath          string
+	beforeExpectedHook      func() // test hook invoked before building expected targets
+	beforeWatcherAttachHook func() // test hook invoked before initial exceptions watch attaches
 
 	wg sync.WaitGroup
 }
@@ -103,19 +104,34 @@ func newCoordinator(docs *documentStore, roots []string, scan func(context.Conte
 
 // start runs the coordinator until ctx ends.
 func (c *coordinator) start(ctx context.Context) {
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		c.run(ctx)
-	}()
+	var watcherReady chan struct{}
 	if c.exceptionsPath != "" {
 		path := c.exceptionsPath
+		beforeAttach := c.beforeWatcherAttachHook
+		watcherReady = make(chan struct{})
 		c.wg.Add(1)
 		go func() {
 			defer c.wg.Done()
-			watchExceptionsFile(ctx, path, c.exceptionsChanged)
+			watchExceptionsFileWithHooks(ctx, path, beforeAttach, func() {
+				close(watcherReady)
+			}, c.exceptionsChanged, nil)
 		}()
 	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		// Gate scans on initial exceptions-watcher attachment so an external
+		// policy write during startup cannot slip between a first scan and
+		// watcher.Add and leave stale diagnostics published indefinitely.
+		if watcherReady != nil {
+			select {
+			case <-watcherReady:
+			case <-ctx.Done():
+				return
+			}
+		}
+		c.run(ctx)
+	}()
 }
 
 // stop waits for the coordinator to end, after the context given to start has.

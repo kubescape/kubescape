@@ -9,17 +9,27 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf16"
 
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/armosec/armoapi-go/identifiers"
 	"github.com/fsnotify/fsnotify"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"go.lsp.dev/protocol"
 	"go.lsp.dev/uri"
 )
+
+// maxExceptionsFileBytes matches the scanner's local policy file size limit
+// (32 MiB) so Exclude quick fixes never produce an exceptions file that the
+// scanner would reject on save. Overridable in tests.
+var maxExceptionsFileBytes = getter.MaxPolicyFileBytes
 
 const (
 	exceptionPolicyType    = "postureExceptionPolicy"
@@ -127,6 +137,7 @@ func buildExcludeCodeActions(
 		targetURI string
 		version   *int32
 		exists    bool
+		isUTF16   bool
 	)
 	if open, ok := openDoc(exceptionsPath); ok {
 		origText = open.text
@@ -135,9 +146,14 @@ func buildExcludeCodeActions(
 		version = &v
 		exists = true
 	} else {
-		data, err := readBounded(exceptionsPath)
+		data, err := getter.ReadPolicyFile(exceptionsPath)
 		if err == nil {
-			origText = string(data)
+			isUTF16 = hasUTF16BOM(data)
+			decoded, decErr := textencoding.DecodeUTF16(data)
+			if decErr != nil {
+				return nil
+			}
+			origText = string(decoded)
 			targetURI = uriFromPath(exceptionsPath)
 			exists = true
 		} else if errors.Is(err, os.ErrNotExist) {
@@ -175,6 +191,9 @@ func buildExcludeCodeActions(
 
 		updatedText, added, err := appendExceptionEntry([]byte(origText), f)
 		if err != nil || !added {
+			continue
+		}
+		if savedExceptionsByteSize(updatedText, isUTF16) > maxExceptionsFileBytes {
 			continue
 		}
 		edit, ok := exceptionsWorkspaceEdit(targetURI, origText, updatedText, version, exists, useDocChanges, supportsCreate)
@@ -425,17 +444,39 @@ func exceptionsWorkspaceEdit(
 	}, true
 }
 
-// watchExceptionsFile watches exceptionsPath (both its own parent directory and,
-// when exceptionsPath is a symlink, its resolved target's parent directory) so
-// atomic editor saves, target writes, symlink retargeting, and newly created
-// files/directories all invoke onChange. It stops cleanly when ctx is cancelled.
-func watchExceptionsFile(ctx context.Context, exceptionsPath string, onChange func()) {
-	watchExceptionsFileReady(ctx, exceptionsPath, nil, onChange)
+// watchExceptionsFileReady watches exceptionsPath (its own parent directory,
+// any parent directories containing symlink ancestor components, and its
+// resolved target's parent directory) and invokes onReady once initial watches
+// are attached, then onChange on file/symlink updates.
+func watchExceptionsFileReady(ctx context.Context, exceptionsPath string, onReady, onChange func()) {
+	watchExceptionsFileWithHooks(ctx, exceptionsPath, nil, onReady, onChange, nil)
 }
 
-func watchExceptionsFileReady(ctx context.Context, exceptionsPath string, onReady, onChange func()) {
+type symlinkAnchor struct {
+	parentDir string
+	baseKey   string
+}
+
+func watchExceptionsFileWithHooks(
+	ctx context.Context,
+	exceptionsPath string,
+	beforeAttach func(),
+	onReady func(),
+	onChange func(),
+	onMatchedEvent func(evPath string),
+) {
+	signalReady := sync.OnceFunc(func() {
+		if onReady != nil {
+			onReady()
+		}
+	})
+	defer signalReady()
+
 	if exceptionsPath == "" || onChange == nil {
 		return
+	}
+	if beforeAttach != nil {
+		beforeAttach()
 	}
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -452,31 +493,55 @@ func watchExceptionsFileReady(ctx context.Context, exceptionsPath string, onRead
 
 	watchedDirs := make(map[string]os.FileInfo)
 	var (
-		linkOnParent   bool
-		hasTarget      bool
-		targetPath     string
-		targetDir      string
-		targetBaseKey  string
-		targetOnParent bool
+		linkOnParent     bool
+		hasTarget        bool
+		targetPath       string
+		targetDir        string
+		targetBaseKey    string
+		targetOnParent   bool
+		symlinkAncestors []symlinkAnchor
 	)
 
 	syncWatches := func() bool {
-		desired := make(map[string]os.FileInfo, 2)
+		desired := make(map[string]os.FileInfo, 4)
 
 		prevLinkOnParent := linkOnParent
 		prevTargetOnParent := targetOnParent
 		prevTargetPath := targetPath
 
-		linkWatchDir, lOnParent := closestExistingDir(linkDir)
-		linkOnParent = lOnParent
-		if linkWatchDir != "" {
-			canonLinkWatchDir := canonical(linkWatchDir)
-			if info, statErr := os.Stat(canonLinkWatchDir); statErr == nil {
-				desired[canonLinkWatchDir] = info
+		addDesired := func(dir string) {
+			if dir == "" {
+				return
+			}
+			canonDir := canonical(dir)
+			if _, ok := desired[canonDir]; ok {
+				return
+			}
+			if info, statErr := os.Stat(canonDir); statErr == nil && info.IsDir() {
+				desired[canonDir] = info
 			}
 		}
 
+		linkWatchDir, lOnParent := closestExistingDir(linkDir)
+		linkOnParent = lOnParent
+		addDesired(linkWatchDir)
+
+		// Watch every directory that contains a symlink component along the
+		// configured path (for example /q for /q/current/exceptions.json when
+		// current -> /p/a) so atomic retargeting of an ancestor symlink fires
+		// an event and re-attaches the target watch. resolvedFromAncestors also
+		// resolves dangling ancestor symlinks so their closest existing parent
+		// directory is watched until the destination appears.
+		var resolvedFromAncestors string
+		symlinkAncestors, resolvedFromAncestors = collectSymlinkAncestors(cleanLink)
+		for _, anchor := range symlinkAncestors {
+			addDesired(anchor.parentDir)
+		}
+
 		resolved := resolveExceptionsTarget(cleanLink)
+		if resolvedFromAncestors != "" && pathKey(resolvedFromAncestors) != pathKey(cleanLink) && pathKey(resolved) == pathKey(cleanLink) {
+			resolved = resolvedFromAncestors
+		}
 		if resolved != "" && pathKey(resolved) != pathKey(cleanLink) {
 			hasTarget = true
 			targetPath = resolved
@@ -484,12 +549,7 @@ func watchExceptionsFileReady(ctx context.Context, exceptionsPath string, onRead
 			targetBaseKey = pathKey(filepath.Base(resolved))
 			targetWatchDir, tOnParent := closestExistingDir(targetDir)
 			targetOnParent = tOnParent
-			if targetWatchDir != "" {
-				canonTargetWatchDir := canonical(targetWatchDir)
-				if info, statErr := os.Stat(canonTargetWatchDir); statErr == nil {
-					desired[canonTargetWatchDir] = info
-				}
-			}
+			addDesired(targetWatchDir)
 		} else {
 			hasTarget = false
 			targetPath = ""
@@ -527,14 +587,16 @@ func watchExceptionsFileReady(ctx context.Context, exceptionsPath string, onRead
 		return targetChanged || ((newlyAttachedLink || newlyAttachedTarget || reattachedDir) && fileExists(cleanLink))
 	}
 
-	syncWatches()
+	// Converge initial watches before opening the scan gate so a symlink
+	// retarget that occurs before its containing directory is watched is
+	// picked up before readiness is signaled.
+	for attempts := 0; attempts < 3 && syncWatches(); attempts++ {
+	}
 	if len(watchedDirs) == 0 {
 		logger.L().Ctx(ctx).Warning("could not find an existing ancestor directory to watch for exceptions file", helpers.String("path", exceptionsPath))
 		return
 	}
-	if onReady != nil {
-		onReady()
-	}
+	signalReady()
 
 	matchesFile := func(evName string) bool {
 		evBase := pathKey(filepath.Base(evName))
@@ -544,6 +606,11 @@ func watchExceptionsFileReady(ctx context.Context, exceptionsPath string, onRead
 		}
 		if hasTarget && targetOnParent && evBase == targetBaseKey && evDirKey == canonicalKey(targetDir) {
 			return true
+		}
+		for _, anchor := range symlinkAncestors {
+			if evBase == anchor.baseKey && evDirKey == canonicalKey(anchor.parentDir) {
+				return true
+			}
 		}
 		if canonicalKey(evName) == canonicalKey(cleanLink) {
 			return true
@@ -583,6 +650,9 @@ func watchExceptionsFileReady(ctx context.Context, exceptionsPath string, onRead
 			matched := matchesFile(ev.Name) || matchesWatchedParentRemoval(ev)
 			newlyReady := syncWatches()
 			if matched || newlyReady {
+				if onMatchedEvent != nil {
+					onMatchedEvent(ev.Name)
+				}
 				onChange()
 			}
 		case err, ok := <-watcher.Errors:
@@ -592,6 +662,100 @@ func watchExceptionsFileReady(ctx context.Context, exceptionsPath string, onRead
 			logger.L().Ctx(ctx).Warning("exceptions file watcher error", helpers.Error(err))
 		}
 	}
+}
+
+func hasUTF16BOM(data []byte) bool {
+	if len(data) < 2 {
+		return false
+	}
+	return (data[0] == 0xff && data[1] == 0xfe) || (data[0] == 0xfe && data[1] == 0xff)
+}
+
+func savedExceptionsByteSize(text string, utf16Encoded bool) int64 {
+	if !utf16Encoded {
+		return int64(len(text))
+	}
+	// UTF-16 BOM (2 bytes) + 2 bytes per UTF-16 code unit.
+	var units int64
+	for _, r := range text {
+		units += int64(utf16.RuneLen(r))
+	}
+	return 2 + 2*units
+}
+
+// collectSymlinkAncestors walks path components top-down (following symlink
+// hops up to a bounded depth) and returns every directory containing a symlink
+// component together with the final resolved path (including unresolved
+// destinations of dangling ancestor symlinks) so both symlink retargeting and
+// dangling-destination creation can be watched directly.
+func collectSymlinkAncestors(cleanPath string) ([]symlinkAnchor, string) {
+	const maxSymlinkHops = 16
+	var anchors []symlinkAnchor
+	seen := make(map[symlinkAnchor]struct{})
+
+	curPath := filepath.Clean(cleanPath)
+	for hop := 0; hop < maxSymlinkHops; hop++ {
+		var chain []string
+		for p := curPath; ; {
+			chain = append(chain, p)
+			parent := filepath.Dir(p)
+			if parent == p {
+				break
+			}
+			p = parent
+		}
+
+		followed := false
+		// chain[len(chain)-1] is the root ("/" or volume root); walk its children
+		// top-down toward curPath.
+		for i := len(chain) - 2; i >= 0; i-- {
+			comp := chain[i]
+			info, err := os.Lstat(comp)
+			if err != nil {
+				break
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				continue
+			}
+			parentDir := canonical(filepath.Dir(comp))
+			// Skip watching "/" on macOS (where /var -> private/var and
+			// /tmp -> private/tmp are system symlinks under SIP root) while
+			// still following the symlink hop.
+			if runtime.GOOS != "darwin" || parentDir != "/" {
+				anchor := symlinkAnchor{
+					parentDir: parentDir,
+					baseKey:   pathKey(filepath.Base(comp)),
+				}
+				if _, dup := seen[anchor]; !dup {
+					seen[anchor] = struct{}{}
+					anchors = append(anchors, anchor)
+				}
+			}
+			linkTarget, rerr := os.Readlink(comp)
+			if rerr != nil {
+				break
+			}
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(comp), linkTarget)
+			}
+			linkTarget = filepath.Clean(linkTarget)
+			if i > 0 {
+				rel, relErr := filepath.Rel(comp, curPath)
+				if relErr != nil {
+					break
+				}
+				curPath = filepath.Join(linkTarget, rel)
+			} else {
+				curPath = linkTarget
+			}
+			followed = true
+			break
+		}
+		if !followed {
+			break
+		}
+	}
+	return anchors, canonical(curPath)
 }
 
 func resolveExceptionsTarget(cleanLink string) string {
