@@ -505,10 +505,8 @@ func extractFailingResourcesWithMatcher(report *reporthandlingv2.PostureReport, 
 					var sourcePathFile string
 					if obj := rawRes.GetObject(); obj != nil {
 						if sp, ok := obj["sourcePath"].(string); ok && sp != "" {
-							if idx := strings.LastIndex(sp, ":"); idx != -1 {
-								if _, err := strconv.Atoi(sp[idx+1:]); err == nil {
-									sp = sp[:idx]
-								}
+							if filePath, _, err := getFilePathAndIndex(sp); err == nil {
+								sp = filePath
 							}
 							sourcePathFile = sp
 						}

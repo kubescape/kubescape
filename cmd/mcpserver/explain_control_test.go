@@ -1752,3 +1752,47 @@ func TestGetFilePathAndIndex(t *testing.T) {
 		require.Error(t, err, "expected error for %q", invalid)
 	}
 }
+
+func TestExtractFailingResources_SourcePathDocumentIndex(t *testing.T) {
+	cases := []struct {
+		name       string
+		sourcePath string
+		wantFile   string
+	}{
+		{name: "unsigned index stripped", sourcePath: "deploy.yaml:0", wantFile: "deploy.yaml"},
+		{name: "plus sign index preserved", sourcePath: "deploy.yaml:+0", wantFile: "deploy.yaml:+0"},
+		{name: "negative index preserved", sourcePath: "deploy.yaml:-1", wantFile: "deploy.yaml:-1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := &reporthandlingv2.PostureReport{
+				Results: []resourcesresults.Result{
+					{
+						ResourceID: "res-1",
+						RawResource: &reporthandling.Resource{
+							ResourceID: "res-1",
+							Object: map[string]interface{}{
+								"kind":       "Deployment",
+								"metadata":   map[string]interface{}{"name": "app", "namespace": "default"},
+								"sourcePath": tc.sourcePath,
+							},
+						},
+						AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+							{
+								ControlID: "C-0001",
+								ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+									{Name: "rule-1", Status: apis.StatusFailed},
+								},
+							},
+						},
+					},
+				},
+			}
+
+			got, _, _ := extractFailingResources(report, "C-0001", "")
+			require.Len(t, got, 1)
+			assert.Equal(t, tc.wantFile, got[0].FilePath)
+		})
+	}
+}
