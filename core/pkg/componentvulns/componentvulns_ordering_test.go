@@ -18,10 +18,11 @@ func TestBuildOrdersEqualSeverityByEPSS(t *testing.T) {
 	}
 	m := &fakeMatcher{advisories: map[string][]advisory{
 		"github.com/containerd/containerd@v1.7.11": {
-			{id: "CVE-2024-1000", severity: "High", epss: 0.04},
-			{id: "CVE-2024-2000", severity: "High", epss: 0.97},
+			{id: "CVE-2024-1000", severity: "High", epss: epssPtr(0.04)},
+			{id: "CVE-2024-2000", severity: "High", epss: epssPtr(0.97)},
 			{id: "CVE-2024-3000", severity: "High"},
-			{id: "CVE-2024-4000", severity: "High", epss: 0.04},
+			{id: "CVE-2024-4000", severity: "High", epss: epssPtr(0.04)},
+			{id: "CVE-2024-5000", severity: "High", epss: epssPtr(0)},
 		},
 	}}
 
@@ -31,6 +32,7 @@ func TestBuildOrdersEqualSeverityByEPSS(t *testing.T) {
 		"CVE-2024-2000", // EPSS 0.97
 		"CVE-2024-1000", // EPSS 0.04, the lower ID of the tie
 		"CVE-2024-4000", // EPSS 0.04
+		"CVE-2024-5000", // a present score of 0 outranks a missing one, even with a higher ID
 		"CVE-2024-3000", // no EPSS
 	}, vulnIDs(t, res, ContainerRuntimeVulnerabilities, "a"))
 }
