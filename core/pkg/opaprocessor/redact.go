@@ -33,6 +33,12 @@ var (
 	// almost always a token.
 	urlTokenPattern = regexp.MustCompile(`(?i)(https?://)[^/?#\s:@"]+@`)
 
+	// A key=value parameter in a URL's query, or in the ;-separated
+	// properties of a JDBC URL such as jdbc:sqlserver://db;password=X. The
+	// value stops at quotes and spaces, so masking a whole script can't swallow
+	// the quote that closes the URL.
+	urlParamPattern = regexp.MustCompile("([?&;])([A-Za-z0-9_.-]+)=([^&;#\\s'\"`]*)")
+
 	assignmentNamePattern = regexp.MustCompile(`^-{0,2}[A-Za-z_][A-Za-z0-9_.-]*$`)
 	headerPattern         = regexp.MustCompile(`^([A-Za-z0-9_-]+):\s*\S`)
 
@@ -86,14 +92,28 @@ func redactWord(word string) string {
 	return redactURLPasswords(word)
 }
 
-// redactURLPasswords masks URL passwords before any shell splitting, since a
-// password may contain ;, & or | that would otherwise break the URL apart.
+// redactURLPasswords masks URL passwords and secret URL parameters before
+// any shell splitting, since a password may contain ;, & or | that would
+// otherwise break the URL apart.
 func redactURLPasswords(s string) string {
 	if !strings.Contains(s, "://") {
 		return s
 	}
 	s = urlPasswordPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
-	return urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
+	s = urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
+	return redactURLParams(s)
+}
+
+// redactURLParams masks the secret parameters of a URL, as in
+// jdbc:mysql://db/app?user=u&password=X or https://api/x?access_token=X.
+func redactURLParams(s string) string {
+	return urlParamPattern.ReplaceAllStringFunc(s, func(param string) string {
+		m := urlParamPattern.FindStringSubmatch(param)
+		if m[3] == "" || isBool(m[3]) || !isSecretName(m[2]) {
+			return param
+		}
+		return m[1] + m[2] + "=" + redactedValue
+	})
 }
 
 // Clients that take the password in an attached short flag, as in

@@ -257,6 +257,38 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 	}
 }
 
+func TestRedactArg_URLParameters(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"jdbc:mysql://db:3306/app?user=app&password=" + fake, "jdbc:mysql://db:3306/app?user=app&password=XXXXXX"},
+		{"jdbc:postgresql://db/app?password=" + fake + "&sslmode=require", "jdbc:postgresql://db/app?password=XXXXXX&sslmode=require"},
+		{"jdbc:sqlserver://db:1433;databaseName=app;user=sa;password=" + fake, "jdbc:sqlserver://db:1433;databaseName=app;user=sa;password=XXXXXX"},
+		{"--jdbc-url=jdbc:mysql://db/app?password=" + fake, "--jdbc-url=jdbc:mysql://db/app?password=XXXXXX"},
+		{"https://api.example.com/v1/x?access_token=" + fake + "#top", "https://api.example.com/v1/x?access_token=XXXXXX#top"},
+		{"https://api.example.com/v1/x?api_key=" + fake, "https://api.example.com/v1/x?api_key=XXXXXX"},
+		{"mongodb://db/app?authSource=admin&tlsCertificateKeyFilePassword=" + fake, "mongodb://db/app?authSource=admin&tlsCertificateKeyFilePassword=XXXXXX"},
+		{"sh -c 'curl \"https://x/hook?token=" + fake + "\" && echo ok'", "sh -c 'curl \"https://x/hook?token=XXXXXX\" && echo ok'"},
+		// Parameters that are not secrets, or name a file, stay as they are.
+		{"postgres://db/app?sslmode=require&connect_timeout=10", "postgres://db/app?sslmode=require&connect_timeout=10"},
+		{"https://x/?token_file=/var/run/token&pass=true", "https://x/?token_file=/var/run/token&pass=true"},
+		{"https://x/?password=", "https://x/?password="},
+		// Outside a URL, a ?key=value is left to the other rules.
+		{"echo a?password=b", "echo a?password=b"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
+func TestRedactCommandLine_URLParameters(t *testing.T) {
+	argv := []string{"java", "-jar", "app.jar", "--spring.datasource.url", "jdbc:mysql://db/app?user=u&password=" + fake}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"java", "-jar", "app.jar", "--spring.datasource.url", "jdbc:mysql://db/app?user=u&password=XXXXXX"}, argv)
+}
+
 func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
 	mysql := []string{"mysql", "-uroot", "-p" + fake, "app"}
 	redis := []string{"/usr/local/bin/redis-cli", "-a", fake, "ping"}
