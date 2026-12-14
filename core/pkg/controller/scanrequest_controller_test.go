@@ -390,3 +390,17 @@ func TestScanRequestReconciler_PrunesEarlierGenerations(t *testing.T) {
 	var current corev1.ConfigMap
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("regenerated", 2, 0)}, &current))
 }
+
+// A chunk size smaller than one rune must still make progress without losing
+// bytes: the adjusted end is where the next chunk starts.
+func TestChunkReport_SizeSmallerThanRune(t *testing.T) {
+	report := []byte("aéx")
+	chunks := chunkReport(report, 2)
+	var joined []byte
+	for i, chunk := range chunks {
+		assert.True(t, utf8.Valid(chunk), "chunk %d splits a rune", i)
+		joined = append(joined, chunk...)
+	}
+	assert.Equal(t, report, joined)
+	assert.Equal(t, [][]byte{[]byte("a"), []byte("é"), []byte("x")}, chunks)
+}

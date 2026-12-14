@@ -169,17 +169,27 @@ func (r *ScanRequestReconciler) finish(ctx context.Context, request *controllerv
 		}
 		meta.SetStatusCondition(&result.Status.Conditions, condition)
 
+		var prune *reportSet
 		if len(execution.Report) > 0 {
 			first, err := r.writeReport(ctx, request, execution.Report)
 			if err != nil {
 				return err
 			}
 			result.Spec.ReportConfigMapRef = first
+			prune = &reportSet{identity: scanRequestIdentity(request.Name), chunks: len(chunkReport(execution.Report, reportChunkSize))}
 		}
 		if err := r.upsertResult(ctx, result); err != nil {
 			return err
 		}
 		request.Status.ResultRef = &controllerv1.ScanResultReference{Name: result.Name, Namespace: result.Namespace}
+		// The older set is removed only after the result and the request both
+		// point at the new one: deleting first would leave the published
+		// reference dangling if either write failed.
+		if prune != nil {
+			if err := r.pruneStaleChunks(ctx, request, prune); err != nil {
+				return err
+			}
+		}
 	}
 
 	if err := r.Status().Update(ctx, request); err != nil {
@@ -242,6 +252,13 @@ func reportConfigMapName(requestName string, generation int64, index int) string
 	return base + suffix
 }
 
+// reportSet is the storage identity of one published report: the request
+// label value its chunks carry and how many chunks it has.
+type reportSet struct {
+	identity string
+	chunks   int
+}
+
 // writeReport stores the report in as many ConfigMaps as its size needs, in
 // order, and returns a reference to the first chunk. Each chunk records the
 // chunk count, so a reader can reassemble without listing.
@@ -290,11 +307,6 @@ func (r *ScanRequestReconciler) writeReport(ctx context.Context, request *contro
 			}
 		}
 	}
-	// Only now that the whole set exists is the older one removed; a failure
-	// above leaves the previously published report readable.
-	if err := r.pruneStaleChunks(ctx, request, identity, len(chunks)); err != nil {
-		return nil, err
-	}
 	return ref, nil
 }
 
@@ -302,18 +314,18 @@ func (r *ScanRequestReconciler) writeReport(ctx context.Context, request *contro
 // of this one, so a reader that trusts the chunk count cannot pick up stale
 // data. Chunks of the current generation that are still part of the set are
 // kept.
-func (r *ScanRequestReconciler) pruneStaleChunks(ctx context.Context, request *controllerv1.ScanRequest, identity string, chunkCount int) error {
+func (r *ScanRequestReconciler) pruneStaleChunks(ctx context.Context, request *controllerv1.ScanRequest, set *reportSet) error {
 	var owned corev1.ConfigMapList
 	if err := r.List(ctx, &owned, client.InNamespace(request.Namespace), client.MatchingLabels{
 		managedByLabel:   managedByValue,
-		scanRequestLabel: identity,
+		scanRequestLabel: set.identity,
 	}); err != nil {
 		return fmt.Errorf("failed to list the stored scan report chunks for %s/%s: %w", request.Namespace, request.Name, err)
 	}
 	for i := range owned.Items {
 		configMap := owned.Items[i]
 		generation, index, ok := parseReportChunkName(configMap.Name)
-		if ok && generation == request.Generation && index < chunkCount {
+		if ok && generation == request.Generation && index < set.chunks {
 			continue
 		}
 		if err := r.Delete(ctx, &configMap); err != nil && !apierrors.IsNotFound(err) {
@@ -356,7 +368,7 @@ func chunkReport(report []byte, size int) [][]byte {
 		return [][]byte{report}
 	}
 	chunks := make([][]byte, 0, (len(report)+size-1)/size)
-	for start := 0; start < len(report); start += size {
+	for start := 0; start < len(report); {
 		end := start + size
 		if end > len(report) {
 			end = len(report)
@@ -367,7 +379,16 @@ func chunkReport(report []byte, size int) [][]byte {
 		for end > start && end < len(report) && report[end]&0xC0 == 0x80 {
 			end--
 		}
+		if end == start {
+			// size is smaller than this rune: take the whole rune so the loop
+			// always advances and no byte is skipped.
+			end = start + 1
+			for end < len(report) && report[end]&0xC0 == 0x80 {
+				end++
+			}
+		}
 		chunks = append(chunks, report[start:end])
+		start = end
 	}
 	return chunks
 }
