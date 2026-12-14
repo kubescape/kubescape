@@ -2123,3 +2123,120 @@ func TestGetResources_IgnoreFileError(t *testing.T) {
 		})
 	}
 }
+
+func TestGetResources_SelectedWorkloadPolicyApplicability(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	rolloutPath := filepath.Join(dir, "rollout.yaml")
+	require.NoError(t, os.WriteFile(rolloutPath, []byte(`apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: web-rollout
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.27
+`), 0o600))
+
+	deployPath := filepath.Join(dir, "deployment.yaml")
+	require.NoError(t, os.WriteFile(deployPath, []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-deploy
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.27
+`), 0o600))
+
+	deploymentOnlyFramework := *mockFramework("deploy-only-framework", []reporthandling.Control{
+		mockControl("deploy-control", []reporthandling.PolicyRule{
+			mockRule("deploy-rule", []reporthandling.RuleMatchObjects{
+				{
+					APIGroups:   []string{"apps"},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"deployments"},
+				},
+			}, ""),
+		}),
+	})
+
+	t.Run("unmatched selected target records skipped manifest while populating evaluation maps", func(t *testing.T) {
+		scanInfo := &cautils.ScanInfo{
+			InputPatterns: []string{rolloutPath},
+			ScanObject:    scanObject("argoproj.io/v1alpha1", "Rollout", "default", "web-rollout"),
+		}
+		session := cautils.NewOPASessionObj(ctx, []reporthandling.Framework{deploymentOnlyFramework}, nil, scanInfo, nil)
+
+		k8sResources, allResources, _, _, err := NewFileResourceHandler().GetResources(ctx, session, scanInfo)
+		require.NoError(t, err)
+		require.NotNil(t, session.SingleResourceScan)
+		assert.Equal(t, "web-rollout", session.SingleResourceScan.GetName())
+		require.Len(t, allResources, 1)
+		assert.NotEmpty(t, k8sResources)
+		require.Len(t, session.SkippedManifests, 1)
+		assert.Equal(t, "rollout.yaml", session.SkippedManifests[0].Path)
+		assert.Contains(t, session.SkippedManifests[0].Reason, "argoproj.io/v1alpha1/Rollout")
+	})
+
+	t.Run("matching selected target does not record skipped manifest", func(t *testing.T) {
+		scanInfo := &cautils.ScanInfo{
+			InputPatterns: []string{deployPath},
+			ScanObject:    scanObject("apps/v1", "Deployment", "default", "web-deploy"),
+		}
+		session := cautils.NewOPASessionObj(ctx, []reporthandling.Framework{deploymentOnlyFramework}, nil, scanInfo, nil)
+
+		k8sResources, allResources, _, _, err := NewFileResourceHandler().GetResources(ctx, session, scanInfo)
+		require.NoError(t, err)
+		require.NotNil(t, session.SingleResourceScan)
+		assert.Equal(t, "web-deploy", session.SingleResourceScan.GetName())
+		require.Len(t, allResources, 1)
+		assert.NotEmpty(t, k8sResources)
+		assert.Empty(t, session.SkippedManifests)
+	})
+
+	t.Run("control filter excludes rollout control and records skipped manifest", func(t *testing.T) {
+		deployCtrl := mockControl("deploy-control", []reporthandling.PolicyRule{
+			mockRule("deploy-rule", []reporthandling.RuleMatchObjects{
+				{
+					APIGroups:   []string{"apps"},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"deployments"},
+				},
+			}, ""),
+		})
+		deployCtrl.ControlID = "C-DEPLOY"
+		rolloutCtrl := mockControl("rollout-control", []reporthandling.PolicyRule{
+			mockRule("rollout-rule", []reporthandling.RuleMatchObjects{
+				{
+					APIGroups:   []string{"argoproj.io"},
+					APIVersions: []string{"v1alpha1"},
+					Resources:   []string{"rollouts"},
+				},
+			}, ""),
+		})
+		rolloutCtrl.ControlID = "C-ROLLOUT"
+		mixedFramework := *mockFramework("mixed-framework", []reporthandling.Control{deployCtrl, rolloutCtrl})
+
+		scanInfo := &cautils.ScanInfo{
+			InputPatterns:   []string{dir},
+			IncludeControls: "C-DEPLOY",
+		}
+		session := cautils.NewOPASessionObj(ctx, []reporthandling.Framework{mixedFramework}, nil, scanInfo, nil)
+
+		k8sResources, allResources, _, _, err := NewFileResourceHandler().GetResources(ctx, session, scanInfo)
+		require.NoError(t, err)
+		assert.NotEmpty(t, k8sResources)
+		assert.NotEmpty(t, allResources)
+		require.Len(t, session.SkippedManifests, 1)
+		assert.Contains(t, session.SkippedManifests[0].Path, "rollout.yaml")
+		assert.Contains(t, session.SkippedManifests[0].Reason, "argoproj.io/v1alpha1/Rollout")
+	})
+}
