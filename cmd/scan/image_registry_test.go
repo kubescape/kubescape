@@ -1263,3 +1263,39 @@ func TestScanImageCmd_InvalidRegistryFilters(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateHarborRegistryPort(t *testing.T) {
+	validHosts := []string{
+		"harbor.example.com",
+		"harbor.example.com:1",
+		"harbor.example.com:443",
+		"harbor.example.com:65535",
+		"[2001:db8::1]",
+		"[2001:db8::1]:8443",
+	}
+	for _, host := range validHosts {
+		t.Run("valid_"+host, func(t *testing.T) {
+			require.NoError(t, validateHarborRegistryPort(host))
+		})
+	}
+
+	invalidHosts := []string{
+		"harbor.example.com:",
+		"harbor.example.com:0",
+		"harbor.example.com:-1",
+		"harbor.example.com:+443",
+		"[2001:db8::1]:+443",
+		"harbor.example.com:65536",
+		"harbor.example.com:999999999999999999999",
+		"harbor.example.com:abc",
+	}
+	for _, host := range invalidHosts {
+		t.Run("invalid_"+host, func(t *testing.T) {
+			err := validateHarborRegistryPort(host)
+			require.ErrorContains(t, err, "must be a number from 1 to 65535")
+		})
+	}
+
+	err := validateHarborRegistryURL("https://harbor.example.com:+443", false)
+	require.ErrorContains(t, err, `port "+443" must be a number from 1 to 65535`)
+}
