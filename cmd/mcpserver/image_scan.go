@@ -72,6 +72,7 @@ type imageVulnerabilityEntry struct {
 }
 
 type imageScanResponse struct {
+	VulnerabilitySummary    *vulnerabilitySummary     `json:"vulnerability_summary,omitempty"`
 	Status                  string                    `json:"status"`
 	Image                   string                    `json:"image"`
 	Platform                string                    `json:"platform,omitempty"`
@@ -1050,6 +1051,14 @@ func applyImageScanPage(resp imageScanResponse, scanID string, expiresAt *time.T
 	end := offset + count
 	resp.Vulnerabilities = resp.Vulnerabilities[offset:end]
 	resp.ReturnedVulnerabilities = count
+	severity := resp.SeverityCounts
+	resp.VulnerabilitySummary = &vulnerabilitySummary{
+		WholeTotal:     severity.Critical + severity.High + severity.Medium + severity.Low + severity.Negligible + severity.Unknown,
+		FilteredTotal:  resp.TotalVulnerabilities,
+		Returned:       count,
+		SeverityCounts: severity,
+		FixableCount:   resp.FixableCount,
+	}
 	resp.Truncated = count < total || (resp.PaginationWarning != "" && resp.TotalVulnerabilities > 0)
 	resp.NextOffset = nil
 	resp.ScanID = ""
