@@ -744,6 +744,69 @@ func TestWritePretty_Empty(t *testing.T) {
 	assert.Contains(t, buf.String(), "No workloads found.")
 }
 
+func TestPSSCodeQualityFingerprint_StableAcrossDescriptionChanges(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	build := func(description string) []pssCodeQualityIssue {
+		t.Helper()
+		res := pss.NamespaceResult{
+			TargetLevel:      pss.Restricted,
+			TotalWorkloads:   1,
+			FailingWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Pod",
+					Name:     "app",
+					PassesAt: pss.Privileged,
+					Source:   &pss.Source{File: "manifests/pod.yaml", Line: 10},
+					Violations: []pss.Violation{
+						{
+							Check:       "HostPorts",
+							Container:   "web",
+							Level:       pss.Baseline,
+							Description: description,
+						},
+					},
+				},
+			},
+		}
+		issues, err := buildGitLabCodeQualityIssues(res)
+		require.NoError(t, err)
+		require.Len(t, issues, 1)
+		return issues
+	}
+
+	port80 := build(`pod "app" binds hostPort 80`)
+	port8080 := build(`pod "app" binds hostPort 8080`)
+	assert.Equal(t, port80[0].Fingerprint, port8080[0].Fingerprint)
+
+	otherWorkload := pss.NamespaceResult{
+		TargetLevel:      pss.Restricted,
+		TotalWorkloads:   1,
+		FailingWorkloads: 1,
+		Results: []pss.WorkloadResult{
+			{
+				Kind:     "Pod",
+				Name:     "other",
+				PassesAt: pss.Privileged,
+				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 10},
+				Violations: []pss.Violation{
+					{
+						Check:       "HostPorts",
+						Container:   "web",
+						Level:       pss.Baseline,
+						Description: `pod "other" binds hostPort 80`,
+					},
+				},
+			},
+		},
+	}
+	otherIssues, err := buildGitLabCodeQualityIssues(otherWorkload)
+	require.NoError(t, err)
+	require.Len(t, otherIssues, 1)
+	assert.NotEqual(t, port80[0].Fingerprint, otherIssues[0].Fingerprint)
+}
+
 // TestWriteSARIF verifies SARIF report generation for sample prediction results.
 func TestWriteSARIF(t *testing.T) {
 	res := sampleResult()

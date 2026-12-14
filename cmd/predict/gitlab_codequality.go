@@ -94,7 +94,7 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 				Content:     pssCodeQualityContent{Body: buildCodeQualityBody(targetLevel, identity, v)},
 				Categories:  []string{gitLabCodeQualityCategory},
 				Severity:    pssCodeQualitySeverity(v.Level),
-				Fingerprint: pssCodeQualityFingerprint(targetLevel, v.Check, identity, v.Container, filePath, v.Description),
+				Fingerprint: pssCodeQualityFingerprint(targetLevel, v.Check, identity, v.Container, filePath),
 				EngineName:  gitLabCodeQualityEngine,
 				Location: pssCodeQualityLocation{
 					Path:  filePath,
@@ -179,8 +179,8 @@ func resolveRealPath(p string) string {
 	}
 }
 
-func pssCodeQualityFingerprint(targetLevel, check, identity, container, filePath, description string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s",
-		targetLevel, check, identity, container, filePath, description)))
+func pssCodeQualityFingerprint(targetLevel, check, identity, container, filePath string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s",
+		targetLevel, check, identity, container, filePath)))
 	return hex.EncodeToString(sum[:])
 }
