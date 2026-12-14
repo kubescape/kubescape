@@ -17,6 +17,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
 	"github.com/kubescape/opa-utils/exceptions"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -170,6 +171,13 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 	// Compare completed verdicts, including resource-specific exceptions,
 	// before the summary and score count a child alongside its controller.
 	if dropped := opap.representedControllerChildren(); len(dropped) > 0 {
+		if opap.WebhookConfigurations != nil {
+			for id := range dropped {
+				if resource, ok := opap.GetResource(id); ok && resource != nil {
+					opap.WebhookDeduplicatedSubjects = append(opap.WebhookDeduplicatedSubjects, webhookcoverage.SubjectFromResource(resource))
+				}
+			}
+		}
 		opap.dropResourceIDs(dropped)
 		summarized = slices.DeleteFunc(summarized, func(result *resourcesresults.Result) bool {
 			_, removed := dropped[result.ResourceID]

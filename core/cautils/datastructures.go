@@ -177,6 +177,8 @@ type OPASessionObj struct {
 	// the client could not list at all); an empty list is only ever a list that
 	// was read and was empty.
 	WebhookConfigurations *webhookcoverage.Collection
+	// WebhookDeduplicatedSubjects holds workloads omitted only from compliance results.
+	WebhookDeduplicatedSubjects []webhookcoverage.Subject
 	// WebhookCoverage is the webhook matching analysis of the collected
 	// workloads, populated by resultshandling. It is neutral analysis data, not
 	// a finding: see core/pkg/webhookcoverage.
