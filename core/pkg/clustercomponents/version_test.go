@@ -20,6 +20,10 @@ func TestParseKubernetesVersion(t *testing.T) {
 		{raw: "v1.30.2+k3s1", version: "1.30.2", assessment: Verified},
 		{raw: "v1.30.2+rke2r1", version: "1.30.2", assessment: Verified},
 		{raw: "v1.33.4+k0s", version: "1.33.4", assessment: Verified},
+		{raw: "v1.29.15+vmware.1", version: "1.29.15", assessment: VendorBuild},
+		{raw: "v1.26.5+vmware.2", version: "1.26.5", assessment: VendorBuild},
+		{raw: "v1.33.1+vmware.1-tkg.1", wantErr: true}, // a TKr release name, not a component version
+		{raw: "v1.29.15+vmware", wantErr: true},
 		{raw: "v1.29.3-eks-adc7111", version: "1.29.3", assessment: VendorBuild},
 		{raw: "v1.28.9-gke.1000", version: "1.28.9", assessment: VendorBuild},
 		{raw: "v1.27.10+28ed2d7", version: "1.27.10", assessment: VendorBuild},

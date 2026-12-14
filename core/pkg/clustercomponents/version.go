@@ -43,7 +43,8 @@ var (
 		{regexp.MustCompile(`^\+[0-9a-f]{7,40}$`), VendorBuild}, // OpenShift
 		{regexp.MustCompile(`^\+k3s\d+$`), Verified},
 		{regexp.MustCompile(`^\+rke2r\d+$`), Verified},
-		{regexp.MustCompile(`^\+k0s$`), Verified}, // k0s builds the upstream tag with KUBE_GIT_VERSION=v<version>+k0s
+		{regexp.MustCompile(`^\+k0s$`), Verified},            // k0s builds the upstream tag with KUBE_GIT_VERSION=v<version>+k0s
+		{regexp.MustCompile(`^\+vmware\.\d+$`), VendorBuild}, // VMware Tanzu (TKG / vSphere Supervisor) builds, e.g. v1.29.15+vmware.1
 	}
 
 	runtimeSuffixes = []knownSuffix{
