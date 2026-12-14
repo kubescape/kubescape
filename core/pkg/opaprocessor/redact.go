@@ -99,10 +99,37 @@ var attachedPasswordTools = map[string]struct{}{
 	"mysqladmin": {},
 }
 
+// Clients whose password flag does not look like a password, so isSecretFlag
+// can't find it. Each flag always takes the password as its value.
+var clientPasswordFlags = map[string]string{
+	"redis-cli":   "-a",
+	"ldapsearch":  "-w",
+	"ldapmodify":  "-w",
+	"ldapadd":     "-w",
+	"ldapdelete":  "-w",
+	"ldapmodrdn":  "-w",
+	"ldappasswd":  "-w",
+	"ldapwhoami":  "-w",
+	"ldapcompare": "-w",
+	"ldapexop":    "-w",
+	"sqlcmd":      "-P",
+	"bcp":         "-P",
+}
+
+// sshpass options that take a value. sshpass runs the command that follows
+// its options, so its -p is the password only before that command starts:
+// in sshpass -p SECRET ssh -p 2222 host, the second -p is a port.
+var sshpassValueFlags = map[string]struct{}{
+	"-p": {},
+	"-f": {},
+	"-d": {},
+	"-P": {},
+}
+
 // argState is what the words of a command line seen so far say about the
 // next one: the clients it may be running, and whether the next word is a
 // secret flag value, a script for sh -c, or a curl user:password. A client
-// flag that always takes a value (redis-cli -a, curl -u) sets
+// flag that always takes a value (redis-cli -a, ldapsearch -w, curl -u) sets
 // pendingClientValue, so the next word is its value even when it starts with
 // '-'.
 //
@@ -111,7 +138,9 @@ var attachedPasswordTools = map[string]struct{}{
 // counts, so an option value can't hide the client that really runs. A client
 // right after the wrapper name, as in sudo mysql, is the command itself.
 type argState struct {
-	mysql, redis, curl                        bool
+	mysql, curl                               bool
+	passwordFlags                             map[string]struct{}
+	sshpassOptions, sshpassValue              bool
 	started, mysqlFirst, afterWrapper         bool
 	pendingSecret, pendingScript, pendingUser bool
 	pendingClientValue                        bool
@@ -134,11 +163,15 @@ func (s *argState) next(word string) {
 	if !assignment {
 		name := word[strings.LastIndex(word, "/")+1:]
 		switch name {
-		case "redis-cli":
-			s.redis = true
 		case "curl":
 			s.curl = true
 		default:
+			if flag, ok := clientPasswordFlags[name]; ok {
+				if s.passwordFlags == nil {
+					s.passwordFlags = map[string]struct{}{}
+				}
+				s.passwordFlags[flag] = struct{}{}
+			}
 			if _, ok := attachedPasswordTools[name]; ok {
 				s.mysql = true
 				s.mysqlFirst = s.mysqlFirst || !s.started || afterWrapper
@@ -148,14 +181,24 @@ func (s *argState) next(word string) {
 		_, wrapper := wrapperCommands[name]
 		s.afterWrapper = wrapper && (!s.started || afterWrapper)
 	}
+	// The first word after sshpass's options is the command it runs.
+	if s.sshpassOptions && !s.sshpassValue && !strings.HasPrefix(word, "-") {
+		s.sshpassOptions = false
+	}
+	_, sshpassValue := sshpassValueFlags[word]
+	s.sshpassValue = s.sshpassOptions && sshpassValue
+	if !assignment && word[strings.LastIndex(word, "/")+1:] == "sshpass" {
+		s.sshpassOptions = true
+	}
 	s.started = s.started || strings.HasPrefix(word, "-") || !assignment
-	redisPassword := s.redis && word == "-a"
+	_, clientPassword := s.passwordFlags[word]
+	clientPassword = clientPassword || s.sshpassValue && word == "-p"
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
-	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || redisPassword
+	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || clientPassword
 	s.pendingScript = isScriptFlag(word)
 	s.pendingUser = s.curl && (word == "-u" || word == "--user")
-	s.pendingClientValue = redisPassword || s.pendingUser
+	s.pendingClientValue = clientPassword || s.pendingUser
 }
 
 // newCommand forgets everything about a command that has ended. A flag at
@@ -170,11 +213,11 @@ func (s *argState) isAttachedPassword(word string) bool {
 	return s.mysql && len(word) > 2 && strings.HasPrefix(word, "-p")
 }
 
-// redactToolArg masks the password flags of a few common clients, mysql
-// -pSECRET and curl -uuser:SECRET or --user=user:SECRET, and otherwise
-// redacts word like any other argument.
+// redactToolArg masks the password flags of a few common clients, mysql or
+// sshpass -pSECRET and curl -uuser:SECRET or --user=user:SECRET, and
+// otherwise redacts word like any other argument.
 func (s *argState) redactToolArg(word string) string {
-	if s.isAttachedPassword(word) {
+	if s.isAttachedPassword(word) || s.sshpassOptions && !s.sshpassValue && len(word) > 2 && strings.HasPrefix(word, "-p") {
 		return "-p" + redactedValue
 	}
 	if s.curl {

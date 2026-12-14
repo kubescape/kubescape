@@ -364,3 +364,61 @@ func TestIsSecretName_AnnotationNames(t *testing.T) {
 		assert.False(t, isSecretName(name), name)
 	}
 }
+
+func TestRedactArg_ClientPasswordFlags(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"sshpass -p " + fake + " ssh host", "sshpass -p XXXXXX ssh host"},
+		{"sshpass -p" + fake + " ssh host", "sshpass -pXXXXXX ssh host"},
+		{"sshpass -v -p " + fake + " rsync -a /src host:/dst", "sshpass -v -p XXXXXX rsync -a /src host:/dst"},
+		{"sh -c 'sshpass -p " + fake + " scp f host:/tmp'", "sh -c 'sshpass -p XXXXXX scp f host:/tmp'"},
+		{"/usr/bin/sshpass -p -" + fake + " ssh host", "/usr/bin/sshpass -p XXXXXX ssh host"},
+		{"ldapsearch -x -D cn=admin,dc=example,dc=org -w " + fake + " -b dc=example,dc=org", "ldapsearch -x -D cn=admin,dc=example,dc=org -w XXXXXX -b dc=example,dc=org"},
+		{"ldapmodify -D cn=admin -w " + fake + " -f change.ldif", "ldapmodify -D cn=admin -w XXXXXX -f change.ldif"},
+		{"ldapwhoami -x -w " + fake, "ldapwhoami -x -w XXXXXX"},
+		{"/opt/mssql-tools18/bin/sqlcmd -S db -U sa -P " + fake + " -Q 'SELECT 1'", "/opt/mssql-tools18/bin/sqlcmd -S db -U sa -P XXXXXX -Q 'SELECT 1'"},
+		{"bcp dbo.t out t.dat -S db -U sa -P " + fake, "bcp dbo.t out t.dat -S db -U sa -P XXXXXX"},
+		{"until sqlcmd -U sa -P -" + fake + " -Q 'SELECT 1'; do sleep 1; done", "until sqlcmd -U sa -P XXXXXX -Q 'SELECT 1'; do sleep 1; done"},
+		// The command sshpass runs keeps its own flags: -p is ssh's port.
+		{"sshpass -p " + fake + " ssh -p 2222 host", "sshpass -p XXXXXX ssh -p 2222 host"},
+		{"sshpass -f /etc/pw ssh -p 2222 host", "sshpass -f /etc/pw ssh -p 2222 host"},
+		{"sshpass -e ssh -p2222 host", "sshpass -e ssh -p2222 host"},
+		// The same short flags of other programs stay as they are.
+		{"ssh -p 2222 host", "ssh -p 2222 host"},
+		{"grep -w word file", "grep -w word file"},
+		{"psql -P pager=off", "psql -P pager=off"},
+		{"ldapsearch -W -b dc=example,dc=org", "ldapsearch -W -b dc=example,dc=org"},
+		{"ldapsearch -w; echo ready", "ldapsearch -w; echo ready"},
+		{"sqlcmd -Q 'SELECT 1'; grep -P x file", "sqlcmd -Q 'SELECT 1'; grep -P x file"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
+func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
+	tests := []struct {
+		in, want []string
+	}{
+		{[]string{"sshpass", "-p", fake, "ssh", "-p", "2222", "host"}, []string{"sshpass", "-p", "XXXXXX", "ssh", "-p", "2222", "host"}},
+		{[]string{"sshpass", "-p" + fake, "ssh", "host"}, []string{"sshpass", "-pXXXXXX", "ssh", "host"}},
+		{[]string{"ldapsearch", "-x", "-w", fake, "-b", "dc=example,dc=org"}, []string{"ldapsearch", "-x", "-w", "XXXXXX", "-b", "dc=example,dc=org"}},
+		{[]string{"sqlcmd", "-S", "db", "-U", "sa", "-P", "-" + fake}, []string{"sqlcmd", "-S", "db", "-U", "sa", "-P", "XXXXXX"}},
+		// A -P with nothing after it has no value to mask.
+		{[]string{"/opt/mssql-tools18/bin/sqlcmd", "-P"}, []string{"/opt/mssql-tools18/bin/sqlcmd", "-P"}},
+	}
+	for _, tc := range tests {
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
+
+	command := []string{"/opt/mssql-tools18/bin/sqlcmd", "-S", "db", "-P"}
+	args := []string{fake, "-Q", "SELECT 1"}
+	redactCommandLine(command, args)
+	assert.Equal(t, []string{"XXXXXX", "-Q", "SELECT 1"}, args)
+}
