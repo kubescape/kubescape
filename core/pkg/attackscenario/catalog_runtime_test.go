@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -350,6 +351,66 @@ func TestCrossNamespaceReferenceLaterDefiniteMatchWinsTargetUncertainty(t *testi
 	})
 }
 
+func TestCrossNamespaceReferencePreservesUntypedReferenceUncertainty(t *testing.T) {
+	crd := testResource(map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+		"metadata": map[string]any{"name": "examples.example.io"},
+		"spec": map[string]any{
+			"group": "example.io", "scope": "Namespaced",
+			"names": map[string]any{"plural": "examples", "kind": "Example"},
+		},
+	})
+	custom := func(spec map[string]any) workloadinterface.IMetadata {
+		return testResource(map[string]any{
+			"apiVersion": "example.io/v1", "kind": "Example",
+			"metadata": map[string]any{"namespace": "source", "name": "sample"},
+			"spec":     spec,
+		})
+	}
+	completeSession := func(resources ...workloadinterface.IMetadata) *cautils.OPASessionObj {
+		session := testSession(append(resources, crd)...)
+		markListed(session, referenceGrantRequirement, secretRequirement, crdRequirement,
+			gvrRequirement{group: "example.io", resource: "examples"}, httpRouteRequirement, grpcRouteRequirement)
+		return session
+	}
+
+	t.Run("untyped targetRef is unknown", func(t *testing.T) {
+		source := custom(map[string]any{"targetRef": map[string]any{
+			"namespace": "other", "name": "credentials",
+		}})
+		result := newFullRuntime(completeSession(source)).Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
+		if result.Value != Unknown || result.Reason != "reference_target_type_unknown" {
+			t.Fatalf("result = %#v, want untyped target UNKNOWN", result)
+		}
+	})
+
+	t.Run("later definite witness wins", func(t *testing.T) {
+		source := custom(map[string]any{
+			"a": map[string]any{"targetRef": map[string]any{
+				"namespace": "other", "name": "untyped",
+			}},
+			"z": map[string]any{"secretRef": map[string]any{
+				"namespace": "other", "name": "credentials",
+			}},
+		})
+		target := testResource(map[string]any{
+			"apiVersion": "v1", "kind": "Secret",
+			"metadata": map[string]any{"namespace": "other", "name": "credentials"},
+		})
+		result := newFullRuntime(completeSession(source, target)).Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
+		if result.Value != True || result.Reason != "cross_namespace_reference_has_no_grant" {
+			t.Fatalf("result = %#v, want later definite TRUE", result)
+		}
+	})
+
+	t.Run("complete source without reference is false", func(t *testing.T) {
+		result := newFullRuntime(completeSession(custom(map[string]any{}))).Evaluate("reference.crossNamespaceWithoutGrant", map[string]any{})
+		if result.Value != False || result.Reason != "cross_namespace_reference_without_grant_not_found" {
+			t.Fatalf("result = %#v, want complete negative FALSE", result)
+		}
+	})
+}
+
 func TestCatalogProvidersPreserveMissingCollectionAsUnknown(t *testing.T) {
 	runtime := newFullRuntime(testSession())
 	for provider, args := range map[string]map[string]any{
@@ -568,6 +629,63 @@ func TestCatalogGeneratedIdentityResolvesCustomControllerOwner(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			resources := []workloadinterface.IMetadata{testCustomOwnerCRD(), serviceAccount(test.ownerUID), readerRole, readerBinding}
+			if test.owner != nil {
+				resources = append(resources, test.owner)
+			}
+			session := testSession(resources...)
+			markListed(session, append([]gvrRequirement{serviceAccountRequirement, crdRequirement}, rbacRequirements...)...)
+			if test.listOwnerGVR {
+				markListed(session, gvrRequirement{group: "example.io", resource: "examples"})
+			}
+			result := newFullRuntime(session).Evaluate("controller.generatedIdentity", map[string]any{})
+			if result.Value != test.wantValue || result.Reason != test.wantReason {
+				t.Fatalf("result = %#v, want %s/%s", result, test.wantValue, test.wantReason)
+			}
+		})
+	}
+}
+
+func TestCatalogGeneratedIdentityResolvesClusterScopedCustomControllerOwner(t *testing.T) {
+	readerRole := testResource(clusterRoleObject("reader", []any{policyRule([]any{""}, []any{"secrets"}, []any{"get"}, nil)}))
+	readerBinding := testResource(clusterRoleBindingObject("reader", "reader", "team", "generated"))
+	serviceAccount := func(uid string) workloadinterface.IMetadata {
+		return testResource(map[string]any{
+			"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{
+				"namespace": "team", "name": "generated", "ownerReferences": []any{map[string]any{
+					"apiVersion": "example.io/v1", "kind": "Example", "name": "owner", "uid": uid, "controller": true,
+				}},
+			},
+		})
+	}
+	clusterOwnerCRD := testResource(map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+		"metadata": map[string]any{"name": "examples.example.io"},
+		"spec": map[string]any{
+			"group": "example.io", "scope": "Cluster",
+			"names": map[string]any{"kind": "Example", "plural": "examples"},
+		},
+	})
+	clusterOwner := func(uid string) workloadinterface.IMetadata {
+		return testResource(map[string]any{
+			"apiVersion": "example.io/v1", "kind": "Example",
+			"metadata": map[string]any{"name": "owner", "uid": uid},
+		})
+	}
+	tests := []struct {
+		name         string
+		owner        workloadinterface.IMetadata
+		ownerUID     string
+		listOwnerGVR bool
+		wantValue    Value
+		wantReason   string
+	}{
+		{name: "matching cluster-scoped owner", owner: clusterOwner("owner-uid"), ownerUID: "owner-uid", listOwnerGVR: true, wantValue: True, wantReason: "controller_owned_identity_reads_secrets"},
+		{name: "cluster-scoped owner stale uid", owner: clusterOwner("new-uid"), ownerUID: "old-uid", listOwnerGVR: true, wantValue: False, wantReason: "controller_generated_privileged_identity_not_found"},
+		{name: "cluster-scoped owner collection unavailable", ownerUID: "owner-uid", wantValue: Unknown, wantReason: "collection_not_listed:examples"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resources := []workloadinterface.IMetadata{clusterOwnerCRD, serviceAccount(test.ownerUID), readerRole, readerBinding}
 			if test.owner != nil {
 				resources = append(resources, test.owner)
 			}

@@ -1005,6 +1005,15 @@ func (r *KubescapeRuntime) evaluateCrossNamespaceReference(_ map[string]any) Fac
 		}
 		resourceComplete := true
 		for _, reference := range references {
+			if reference.kind == "" {
+				if targetInventoryIncompleteReason == "" {
+					targetInventoryIncompleteReason = "reference_target_type_unknown"
+					targetInventoryIncompleteDetails = map[string]any{
+						"targetNamespace": reference.namespace, "targetName": reference.name,
+					}
+				}
+				continue
+			}
 			requirement, supported := referenceTargetRequirement(reference)
 			if !supported {
 				if targetInventoryIncompleteReason == "" {
@@ -2486,7 +2495,7 @@ func crossNamespaceReferencesAt(value any, sourceNamespace, field string, remain
 				kind, _ := value["kind"].(string)
 				group, _ := value["group"].(string)
 				kind, group = referenceDefaults(field, kind, group)
-				if kind != "" {
+				if kind != "" || !referenceUsesNonGrantAuthorization(field) {
 					references = append(references, crossNamespaceReference{namespace: namespace, name: name, kind: kind, group: group})
 				}
 			}
@@ -2528,7 +2537,7 @@ func referenceDefaults(field, kind, group string) (string, string) {
 	field = strings.ToLower(strings.TrimSpace(field))
 	// Gateway parentRefs are authorized by the target Gateway listener's
 	// allowedRoutes policy, not by ReferenceGrant.
-	if field == "parentref" || field == "parentrefs" || field == "parents" {
+	if referenceUsesNonGrantAuthorization(field) {
 		return "", group
 	}
 	if kind != "" {
@@ -2544,6 +2553,11 @@ func referenceDefaults(field, kind, group string) (string, string) {
 	default:
 		return "", group
 	}
+}
+
+func referenceUsesNonGrantAuthorization(field string) bool {
+	field = strings.ToLower(strings.TrimSpace(field))
+	return field == "parentref" || field == "parentrefs" || field == "parents"
 }
 
 func referenceGranted(grants []workloadinterface.IMetadata, source workloadinterface.IMetadata, reference crossNamespaceReference, remaining *int) (bool, bool) {
@@ -2726,11 +2740,6 @@ func (r *customControllerOwnerResolver) resolvesCustomControllerOwner(runtime *K
 					incompleteReason = reason
 				}
 			}
-			continue
-		}
-		if !definition.namespaced && childNamespace != "" {
-			// Kubernetes owner references cannot cross the namespaced/cluster
-			// boundary. A cluster-scoped custom resource cannot own a ServiceAccount.
 			continue
 		}
 		namespace := ""
