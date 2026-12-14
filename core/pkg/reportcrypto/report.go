@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/kubescape/k8s-interface/cloudsupport"
@@ -95,6 +96,9 @@ func DecryptReport(data, masterKey []byte) ([]byte, error) {
 		return nil, err
 	}
 	if err := decryptor.decryptVulnerabilityImages(); err != nil {
+		return nil, err
+	}
+	if err := decryptor.decryptSummaryControls(); err != nil {
 		return nil, err
 	}
 	if err := decryptor.validateNoEncryptedValues(); err != nil {
@@ -504,6 +508,9 @@ func (d *reportDecryptor) remapResult(result rawObject, resultIndex int) error {
 		if err := d.remapStringField(prioritized, "resourceID", context+".prioritizedResource.resourceID"); err != nil {
 			return err
 		}
+		if err := d.decryptPrioritizedControlIDs(prioritized, context+".prioritizedResource"); err != nil {
+			return err
+		}
 		result["prioritizedResource"], err = json.Marshal(prioritized)
 		if err != nil {
 			return fmt.Errorf("failed to marshal %s.prioritizedResource: %w", context, err)
@@ -535,6 +542,11 @@ func (d *reportDecryptor) remapResult(result rawObject, resultIndex int) error {
 
 	for controlIndex := range controls {
 		controlContext := fmt.Sprintf("%s.controls[%d]", context, controlIndex)
+		for _, field := range []string{"controlID", "name"} {
+			if err := d.decryptStringField(controls[controlIndex], field, controlContext+"."+field, decryptIfEncrypted); err != nil {
+				return err
+			}
+		}
 		if err := d.decryptControlEvidence(controls[controlIndex], controlContext); err != nil {
 			return err
 		}
@@ -721,6 +733,28 @@ func (d *reportDecryptor) decryptRuleExceptions(rule rawObject, context string) 
 				return fmt.Errorf("failed to marshal %s: %w", fieldContext, err)
 			}
 		}
+
+		policiesRaw, ok := exceptions[i]["posturePolicies"]
+		if !ok || isJSONNull(policiesRaw) {
+			continue
+		}
+		policiesContext := fmt.Sprintf("%s[%d].posturePolicies", exceptionsContext, i)
+		policies, err := decodeObjectArray(policiesRaw, policiesContext)
+		if err != nil {
+			return err
+		}
+		for j := range policies {
+			policyContext := fmt.Sprintf("%s[%d]", policiesContext, j)
+			for _, field := range []string{"controlID", "controlName"} {
+				if err := d.decryptStringField(policies[j], field, policyContext+"."+field, decryptIfEncrypted); err != nil {
+					return err
+				}
+			}
+		}
+		exceptions[i]["posturePolicies"], err = json.Marshal(policies)
+		if err != nil {
+			return fmt.Errorf("failed to marshal %s: %w", policiesContext, err)
+		}
 	}
 	rule["exception"], err = json.Marshal(exceptions)
 	if err != nil {
@@ -753,6 +787,11 @@ func (d *reportDecryptor) decryptExceptionAudit() error {
 		if err := d.decryptStringField(items[i], "name", itemContext+".name", decryptEmbeddedCiphertexts); err != nil {
 			return err
 		}
+		for _, field := range []string{"controlIDs", "invalidControls"} {
+			if err := d.decryptStringSliceField(items[i], field, itemContext+"."+field, decryptIfEncrypted); err != nil {
+				return err
+			}
+		}
 
 		matchesRaw, ok := items[i]["matchedResources"]
 		if !ok || isJSONNull(matchesRaw) {
@@ -768,7 +807,7 @@ func (d *reportDecryptor) decryptExceptionAudit() error {
 			if err := d.remapStringField(matches[j], "resourceID", matchContext+".resourceID"); err != nil {
 				return err
 			}
-			for _, field := range []string{"namespace", "name"} {
+			for _, field := range []string{"namespace", "name", "controlID"} {
 				if err := d.decryptStringField(matches[j], field, matchContext+"."+field, decryptIfEncrypted); err != nil {
 					return err
 				}
@@ -801,6 +840,30 @@ func (d *reportDecryptor) decryptStringField(object rawObject, field, context st
 	}
 	if object[field], err = json.Marshal(restored); err != nil {
 		return fmt.Errorf("failed to marshal %s: %w", context, err)
+	}
+	return nil
+}
+
+// decryptCoverageControls restores the control IDs listed on failed GVR pulls
+// while retaining unknown fields in each entry.
+func (d *reportDecryptor) decryptCoverageControls(coverage rawObject) error {
+	raw, ok := coverage["failedGVRPulls"]
+	if !ok || isJSONNull(raw) {
+		return nil
+	}
+	entries, err := decodeObjectArray(raw, "scanCoverage.failedGVRPulls")
+	if err != nil {
+		return err
+	}
+	for i := range entries {
+		context := fmt.Sprintf("scanCoverage.failedGVRPulls[%d].controls", i)
+		if err := d.decryptStringSliceField(entries[i], "controls", context, decryptIfEncrypted); err != nil {
+			return err
+		}
+	}
+	coverage["failedGVRPulls"], err = json.Marshal(entries)
+	if err != nil {
+		return fmt.Errorf("failed to marshal scanCoverage.failedGVRPulls: %w", err)
 	}
 	return nil
 }
@@ -857,13 +920,16 @@ func (d *reportDecryptor) decryptScanCoverage() error {
 		{field: "failedGVRPulls", fields: []string{"error"}},
 		{field: "partialGVRPulls", fields: []string{"selector", "error"}},
 		{field: "policyDegradations", fields: []string{"reason"}},
-		{field: "notEvaluatedControls", fields: []string{"reason"}},
+		{field: "notEvaluatedControls", fields: []string{"controlID", "reason"}},
 	}
 
 	for _, item := range coverageArrays {
 		if err := d.decryptCoverageStringArray(coverage, item.field, item.fields...); err != nil {
 			return err
 		}
+	}
+	if err := d.decryptCoverageControls(coverage); err != nil {
+		return err
 	}
 
 	d.report["scanCoverage"], err = json.Marshal(coverage)
@@ -1240,6 +1306,144 @@ func (d *reportDecryptor) decryptVulnerabilityImages() error {
 	}
 	if d.report["summaryDetails"], err = json.Marshal(summary); err != nil {
 		return fmt.Errorf("failed to marshal summaryDetails: %w", err)
+	}
+	return nil
+}
+
+// decryptSummaryControls restores control IDs and names wherever they appear:
+// the summary/framework control map keys, each ControlSummary's controlID and
+// name, associated control results, priority vectors, exception policies and
+// exception audit entries. Fields unknown to this version are preserved.
+func (d *reportDecryptor) decryptSummaryControls() error {
+	summaryRaw, ok := d.report["summaryDetails"]
+	if !ok || isJSONNull(summaryRaw) {
+		return nil
+	}
+	summary, err := decodeObject(summaryRaw, "summaryDetails")
+	if err != nil {
+		return err
+	}
+
+	changed := false
+	if controlsRaw, ok := summary["controls"]; ok && !isJSONNull(controlsRaw) {
+		controls, err := d.decryptControlSummaries(controlsRaw, "summaryDetails.controls")
+		if err != nil {
+			return err
+		}
+		if summary["controls"], err = json.Marshal(controls); err != nil {
+			return fmt.Errorf("failed to marshal summaryDetails.controls: %w", err)
+		}
+		changed = true
+	}
+
+	if frameworksRaw, ok := summary["frameworks"]; ok && !isJSONNull(frameworksRaw) {
+		frameworks, err := decodeObjectArray(frameworksRaw, "summaryDetails.frameworks")
+		if err != nil {
+			return err
+		}
+		frameworksChanged := false
+		for i := range frameworks {
+			controlsRaw, ok := frameworks[i]["controls"]
+			if !ok || isJSONNull(controlsRaw) {
+				continue
+			}
+			context := fmt.Sprintf("summaryDetails.frameworks[%d].controls", i)
+			controls, err := d.decryptControlSummaries(controlsRaw, context)
+			if err != nil {
+				return err
+			}
+			if frameworks[i]["controls"], err = json.Marshal(controls); err != nil {
+				return fmt.Errorf("failed to marshal %s: %w", context, err)
+			}
+			frameworksChanged = true
+		}
+		if frameworksChanged {
+			if summary["frameworks"], err = json.Marshal(frameworks); err != nil {
+				return fmt.Errorf("failed to marshal summaryDetails.frameworks: %w", err)
+			}
+			changed = true
+		}
+	}
+
+	if !changed {
+		return nil
+	}
+	if d.report["summaryDetails"], err = json.Marshal(summary); err != nil {
+		return fmt.Errorf("failed to marshal summaryDetails: %w", err)
+	}
+	return nil
+}
+
+func (d *reportDecryptor) decryptControlSummaries(raw json.RawMessage, context string) (rawObject, error) {
+	controls, err := decodeObject(raw, context)
+	if err != nil {
+		return nil, err
+	}
+
+	keys := make([]string, 0, len(controls))
+	for key := range controls {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	restored := make(rawObject, len(controls))
+	for _, key := range keys {
+		entryContext := fmt.Sprintf("%s[%q]", context, key)
+		entry, err := decodeObject(controls[key], entryContext)
+		if err != nil {
+			return nil, err
+		}
+		for _, field := range []string{"controlID", "name"} {
+			if err := d.decryptStringField(entry, field, entryContext+"."+field, decryptIfEncrypted); err != nil {
+				return nil, err
+			}
+		}
+		newKey, err := decryptIfEncrypted(key, d.dek)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decrypt %s control ID key: %w", context, err)
+		}
+		if _, exists := restored[newKey]; exists {
+			return nil, fmt.Errorf("%s entries restored to duplicate control ID %q", context, newKey)
+		}
+		restored[newKey], err = json.Marshal(entry)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal %s: %w", entryContext, err)
+		}
+	}
+	return restored, nil
+}
+
+func (d *reportDecryptor) decryptPrioritizedControlIDs(prioritized rawObject, context string) error {
+	vectorsRaw, ok := prioritized["priorityVector"]
+	if !ok || isJSONNull(vectorsRaw) {
+		return nil
+	}
+	vectors, err := decodeObjectArray(vectorsRaw, context+".priorityVector")
+	if err != nil {
+		return err
+	}
+	for i := range vectors {
+		vectorRaw, ok := vectors[i]["vector"]
+		if !ok || isJSONNull(vectorRaw) {
+			continue
+		}
+		vectorContext := fmt.Sprintf("%s.priorityVector[%d].vector", context, i)
+		entries, err := decodeObjectArray(vectorRaw, vectorContext)
+		if err != nil {
+			return err
+		}
+		for j := range entries {
+			entryContext := fmt.Sprintf("%s[%d].controlID", vectorContext, j)
+			if err := d.decryptStringField(entries[j], "controlID", entryContext, decryptIfEncrypted); err != nil {
+				return err
+			}
+		}
+		if vectors[i]["vector"], err = json.Marshal(entries); err != nil {
+			return fmt.Errorf("failed to marshal %s: %w", vectorContext, err)
+		}
+	}
+	if prioritized["priorityVector"], err = json.Marshal(vectors); err != nil {
+		return fmt.Errorf("failed to marshal %s.priorityVector: %w", context, err)
 	}
 	return nil
 }

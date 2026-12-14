@@ -307,7 +307,14 @@ func TestTransformSessionPreservesFrameworkControlResourceIDs(t *testing.T) {
 	for resourceID := range session.AllResources {
 		newID = resourceID
 	}
-	frameworkControl := session.Report.SummaryDetails.Frameworks[0].Controls["C-framework"]
+	controls := session.Report.SummaryDetails.Frameworks[0].Controls
+	require.Len(t, controls, 1)
+	var frameworkControl reportsummary.ControlSummary
+	for controlID, control := range controls {
+		assert.NotEqual(t, "C-framework", controlID)
+		assert.NotEqual(t, "C-framework", control.ControlID)
+		frameworkControl = control
+	}
 	require.NotNil(t, frameworkControl.ResourceIDs.All())
 	assert.Equal(t, apis.StatusFailed, frameworkControl.ResourceIDs.All()[newID])
 	assert.NotContains(t, frameworkControl.ResourceIDs.All(), oldID)

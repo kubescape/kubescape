@@ -20,7 +20,6 @@ import (
 	"github.com/kubescape/opa-utils/objectsenvelopes/hostsensor"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
-	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/attacktrack/v1alpha1"
 	helpersv1 "github.com/kubescape/opa-utils/reporthandling/helpers/v1"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/prioritization"
@@ -141,6 +140,9 @@ func cloneSessionForTransform(session *cautils.OPASessionObj) (*sessionTransform
 	// a copy with its own slice is enough to keep the caller untouched.
 	working.ScanCoverage = session.ScanCoverage
 	working.ScanCoverage.FailedGVRPulls = slices.Clone(session.ScanCoverage.FailedGVRPulls)
+	for i := range working.ScanCoverage.FailedGVRPulls {
+		working.ScanCoverage.FailedGVRPulls[i].Controls = slices.Clone(working.ScanCoverage.FailedGVRPulls[i].Controls)
+	}
 	working.ScanCoverage.PartialGVRPulls = slices.Clone(session.ScanCoverage.PartialGVRPulls)
 	working.ScanCoverage.NotEvaluatedControls = slices.Clone(session.ScanCoverage.NotEvaluatedControls)
 	working.ScanCoverage.PolicyDegradations = slices.Clone(session.ScanCoverage.PolicyDegradations)
@@ -520,7 +522,8 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 	}
 	session.SetCatalog(newCatalog)
 
-	exceptionAnonymizer := newExceptionTransformer(transformer)
+	controlTransformer := newControlIdentityTransformer(transformer)
+	exceptionAnonymizer := newExceptionTransformerWithControls(transformer, controlTransformer)
 	newResourcesResult := make(map[string]resourcesresults.Result, len(session.ResourcesResult))
 	for oldID, result := range session.ResourcesResult {
 		newID, err := resolveMappedID(transformer, idMapping, oldID, "ref")
@@ -531,10 +534,20 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 
 		if result.PrioritizedResource != nil {
 			result.PrioritizedResource.ResourceID = newID
+			if err := transformPrioritizedControlIDs(result.PrioritizedResource, controlTransformer); err != nil {
+				return err
+			}
 		}
 
 		for controlIndex := range result.AssociatedControls {
-			for ruleIndex := range result.AssociatedControls[controlIndex].ResourceAssociatedRules {
+			associated := &result.AssociatedControls[controlIndex]
+			if associated.ControlID, err = controlTransformer.controlID(associated.ControlID); err != nil {
+				return err
+			}
+			if associated.Name, err = controlTransformer.controlName(associated.Name); err != nil {
+				return err
+			}
+			for ruleIndex := range associated.ResourceAssociatedRules {
 				rule := &result.AssociatedControls[controlIndex].ResourceAssociatedRules[ruleIndex]
 
 				anonymizedExceptions, err := exceptionAnonymizer.policies(rule.Exception)
@@ -581,7 +594,7 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 	}
 	session.ResourcesResult = newResourcesResult
 
-	if err := transformExceptionAudit(session.ExceptionAudit, exceptionAnonymizer, transformer, idMapping); err != nil {
+	if err := transformExceptionAudit(session.ExceptionAudit, exceptionAnonymizer, controlTransformer, transformer, idMapping); err != nil {
 		return err
 	}
 
@@ -618,6 +631,9 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 			return err
 		}
 		prioritized.ResourceID = newID
+		if err := transformPrioritizedControlIDs(&prioritized, controlTransformer); err != nil {
+			return err
+		}
 		newResourcesPrioritized[newID] = prioritized
 	}
 	session.ResourcesPrioritized = newResourcesPrioritized
@@ -747,13 +763,27 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 			session.Report.ClusterName = transformedClusterName
 		}
 
-		if err := remapControlResourceIDs(session.Report.SummaryDetails.Controls, transformer, idMapping); err != nil {
+		controls, err := transformControlSummaries(
+			session.Report.SummaryDetails.Controls,
+			transformer,
+			controlTransformer,
+			idMapping,
+		)
+		if err != nil {
 			return err
 		}
+		session.Report.SummaryDetails.Controls = controls
 		for frameworkIndex := range session.Report.SummaryDetails.Frameworks {
-			if err := remapControlResourceIDs(session.Report.SummaryDetails.Frameworks[frameworkIndex].Controls, transformer, idMapping); err != nil {
+			frameworkControls, err := transformControlSummaries(
+				session.Report.SummaryDetails.Frameworks[frameworkIndex].Controls,
+				transformer,
+				controlTransformer,
+				idMapping,
+			)
+			if err != nil {
 				return err
 			}
+			session.Report.SummaryDetails.Frameworks[frameworkIndex].Controls = frameworkControls
 		}
 	}
 
@@ -765,6 +795,9 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		return err
 	}
 	if err := transformSkippedManifests(session.ScanCoverage.SkippedManifests, transformer); err != nil {
+		return err
+	}
+	if err := transformScanCoverageControls(&session.ScanCoverage, controlTransformer); err != nil {
 		return err
 	}
 
@@ -871,23 +904,97 @@ func ignoreFileReplacements(skipped cautils.SkippedManifest, transformedInput st
 	return []string{quoted, strconv.Quote(replacement), ignoreFile, replacement}, nil
 }
 
-func remapControlResourceIDs(controls reportsummary.ControlSummaries, transformer Transformer, idMapping map[string]string) error {
-	for controlID, control := range controls {
-		remappedResourceIDs := control.ResourceIDs
-		originalResourceIDs := make(map[string]apis.ScanningStatus, len(control.ResourceIDs.All()))
-		maps.Copy(originalResourceIDs, control.ResourceIDs.All())
-		remappedResourceIDs.Clear()
+func transformControlSummaries(controls reportsummary.ControlSummaries, transformer Transformer, controlTransformer *controlIdentityTransformer, idMapping map[string]string) (reportsummary.ControlSummaries, error) {
+	if controls == nil {
+		return nil, nil
+	}
+	transformed := make(reportsummary.ControlSummaries, len(controls))
+	for oldKey, control := range controls {
+		newKey, err := controlTransformer.controlID(oldKey)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := transformed[newKey]; exists {
+			return nil, fmt.Errorf("control summary keys collide after anonymization at %q", newKey)
+		}
+		if control.ControlID, err = controlTransformer.controlID(control.ControlID); err != nil {
+			return nil, err
+		}
+		if control.Name, err = controlTransformer.controlName(control.Name); err != nil {
+			return nil, err
+		}
 
+		originalResourceIDs := control.ResourceIDs.All()
+		remappedResourceIDs := helpersv1.AllLists{}
+		remappedResourceIDs.Initialize(len(originalResourceIDs))
 		for oldID, status := range originalResourceIDs {
 			newID, err := resolveMappedID(transformer, idMapping, oldID, "ref")
 			if err != nil {
-				return err
+				return nil, err
 			}
 			remappedResourceIDs.Append(status, newID)
 		}
-
 		control.ResourceIDs = remappedResourceIDs
-		controls[controlID] = control
+		transformed[newKey] = control
+	}
+	return transformed, nil
+}
+
+func transformPrioritizedControlIDs(prioritized *prioritization.PrioritizedResource, controls *controlIdentityTransformer) error {
+	if prioritized == nil {
+		return nil
+	}
+	for i := range prioritized.PriorityVector {
+		entries := prioritized.PriorityVector[i].Vector
+		if len(entries) == 0 {
+			continue
+		}
+		transformed := make([]prioritization.PriorityVectorControl, len(entries))
+		for j, entry := range entries {
+			controlID, err := controls.controlID(entry.ControlID)
+			if err != nil {
+				return err
+			}
+			entry.ControlID = controlID
+			transformed[j] = entry
+		}
+		prioritized.PriorityVector[i].Vector = transformed
+	}
+	return nil
+}
+
+func transformControlIDSlice(ids []string, controls *controlIdentityTransformer) ([]string, error) {
+	if len(ids) == 0 {
+		return ids, nil
+	}
+	transformed := make([]string, len(ids))
+	for i, id := range ids {
+		value, err := controls.controlID(id)
+		if err != nil {
+			return nil, err
+		}
+		transformed[i] = value
+	}
+	return transformed, nil
+}
+
+func transformScanCoverageControls(coverage *cautils.ScanCoverage, controls *controlIdentityTransformer) error {
+	if coverage == nil {
+		return nil
+	}
+	for i := range coverage.FailedGVRPulls {
+		transformed, err := transformControlIDSlice(coverage.FailedGVRPulls[i].Controls, controls)
+		if err != nil {
+			return err
+		}
+		coverage.FailedGVRPulls[i].Controls = transformed
+	}
+	for i := range coverage.NotEvaluatedControls {
+		controlID, err := controls.controlID(coverage.NotEvaluatedControls[i].ControlID)
+		if err != nil {
+			return err
+		}
+		coverage.NotEvaluatedControls[i].ControlID = controlID
 	}
 	return nil
 }
@@ -898,9 +1005,10 @@ func remapControlResourceIDs(controls reportsummary.ControlSummaries, transforme
 // name goes through the same memoized transformer as the exceptions attached
 // to rules, so an item and the exception it audits keep the same value, and
 // each resource ID is remapped through idMapping so it still points at the
-// resource's result. Status, counts, kinds and control and rule IDs carry no
-// identity and are kept.
-func transformExceptionAudit(audit *cautils.ExceptionAudit, exceptions *exceptionTransformer, transformer Transformer, idMapping map[string]string) error {
+// resource's result. Control IDs use the shared control transformer so they
+// match the anonymized summaries and results; status, counts, kinds and rule
+// IDs carry no identity and are kept.
+func transformExceptionAudit(audit *cautils.ExceptionAudit, exceptions *exceptionTransformer, controls *controlIdentityTransformer, transformer Transformer, idMapping map[string]string) error {
 	if audit == nil {
 		return nil
 	}
@@ -911,8 +1019,17 @@ func transformExceptionAudit(audit *cautils.ExceptionAudit, exceptions *exceptio
 			return err
 		}
 		item.Name = name
+		if item.ControlIDs, err = transformControlIDSlice(item.ControlIDs, controls); err != nil {
+			return err
+		}
+		if item.InvalidControls, err = transformControlIDSlice(item.InvalidControls, controls); err != nil {
+			return err
+		}
 		for j := range item.MatchedResources {
 			match := &item.MatchedResources[j]
+			if match.ControlID, err = controls.controlID(match.ControlID); err != nil {
+				return err
+			}
 			if match.ResourceID != "" {
 				if match.ResourceID, err = resolveMappedID(transformer, idMapping, match.ResourceID, "ref"); err != nil {
 					return err
