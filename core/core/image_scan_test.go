@@ -21,6 +21,7 @@ import (
 	"github.com/anchore/grype/grype/match"
 	"github.com/anchore/grype/grype/pkg"
 	"github.com/anchore/grype/grype/vulnerability"
+	"github.com/klauspost/compress/zstd"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/stretchr/testify/assert"
@@ -1680,6 +1681,7 @@ func buildSyntheticOCITarball(t testing.TB, outPath string, layers [][]byte) {
 	}
 	f, err := os.Create(outPath)
 	require.NoError(t, err)
+	defer func() { _ = f.Close() }()
 	tw := tar.NewWriter(f)
 	for _, m := range members {
 		require.NoError(t, tw.WriteHeader(&tar.Header{
@@ -1761,21 +1763,44 @@ func TestWalkLayerTar_ExceedsMaxEntriesBudget(t *testing.T) {
 
 func TestValidateLayerStream_ZstdHugeWindowRejected(t *testing.T) {
 	// Zstandard frame header: magic (0x28b52ffd), FHD=0x00 (window descriptor present),
-	// Window_Descriptor=0xf8 (exponent=31 => 4 TiB window, exceeding 128 MiB cap).
-	hugeWindowFrame := []byte{
+	// Window_Descriptor=0x90 (exponent=18 => 256 MiB window, between our 128 MiB cap
+	// and klauspost/zstd's default 512 MiB limit), followed by a valid empty last raw block.
+	window256MiBFrame := []byte{
 		0x28, 0xb5, 0x2f, 0xfd,
 		0x00,
-		0xf8,
+		0x90,
 		0x01, 0x00, 0x00,
 	}
+
+	// Default zstd decoder (512 MiB window limit) must accept this frame.
+	defaultDec, err := zstd.NewReader(bytes.NewReader(window256MiBFrame))
+	require.NoError(t, err)
+	_, readErr := io.ReadAll(defaultDec)
+	defaultDec.Close()
+	require.NoError(t, readErr, "default zstd decoder must accept 256 MiB window frame")
+
 	budget, cancel := newImageClassifyBudget(context.Background(), 0)
 	defer cancel()
 
-	err := validateLayerStreamWithBudget(bytes.NewReader(hugeWindowFrame), budget)
+	err = validateLayerStreamWithBudget(bytes.NewReader(window256MiBFrame), budget)
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "window size exceeded")
+}
+
+func TestValidateLayerStream_GzipTrailingMemberRejected(t *testing.T) {
+	layer := buildSyntheticTarLayer(t, "a.txt", []byte("one"))
+	trailing := append(append([]byte{}, layer...), layer...)
+
+	budget, cancel := newImageClassifyBudget(context.Background(), 0)
+	defer cancel()
+
+	err := validateLayerStreamWithBudget(bytes.NewReader(trailing), budget)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "trailing data")
 }
 
 func TestIsOCILayoutTarball_50LayersOpenedOnce(t *testing.T) {
+	t.Setenv(envImageClassifyMaxBytes, "104857600")
 	layers := make([][]byte, 50)
 	for i := range layers {
 		layers[i] = buildSyntheticTarLayer(t, "file-"+strconv.Itoa(i)+".txt", []byte("layer-"+strconv.Itoa(i)))
@@ -1799,6 +1824,7 @@ func TestIsOCILayoutTarball_50LayersOpenedOnce(t *testing.T) {
 }
 
 func TestIsOCILayoutTarball_DuplicateLayerOverlayAndBudgetCap(t *testing.T) {
+	t.Setenv(envImageClassifyMaxBytes, "104857600")
 	layer := buildSyntheticTarLayer(t, "hello.txt", []byte("hello-world"))
 	indexBody, _, _, _, _, blobs := ociLayoutContentWithLayers(layer)
 
@@ -1838,6 +1864,7 @@ func TestIsOCILayoutTarball_DuplicateLayerOverlayAndBudgetCap(t *testing.T) {
 }
 
 func TestImageClassifyCache_MemoizesByPathSizeMtime(t *testing.T) {
+	t.Setenv(envImageClassifyMaxBytes, "104857600")
 	layer := buildSyntheticTarLayer(t, "hello.txt", []byte("cached-layer"))
 	archivePath := filepath.Join(t.TempDir(), "cached.tar")
 	buildSyntheticOCITarball(t, archivePath, [][]byte{layer})
@@ -1867,6 +1894,7 @@ func TestImageClassifyCache_MemoizesByPathSizeMtime(t *testing.T) {
 }
 
 func BenchmarkIsOCILayoutTarball_20Layers(b *testing.B) {
+	b.Setenv(envImageClassifyMaxBytes, "104857600")
 	layers := make([][]byte, 20)
 	for i := range layers {
 		layers[i] = buildSyntheticTarLayer(b, "file-"+strconv.Itoa(i)+".txt", []byte("benchmark-layer-"+strconv.Itoa(i)))
