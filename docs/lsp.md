@@ -230,7 +230,7 @@ Install the [Generic LSP Client (`llllvvuu.llllvvuu-glspc`)](https://marketplace
 
 After configuring `glspc.serverCommand` for the first time, reload the VS Code window (**`Developer: Reload Window`** from the Command Palette, `Cmd+Shift+P` / `Ctrl+Shift+P`) so the extension starts `kubescape lsp`. For later setting changes while the client is already running, you can run **`Generic LSP Client: Restart server`**.
 
-> **Tip:** If VS Code cannot find `kubescape` on its inherited `PATH` (`spawn kubescape ENOENT`), either set `"glspc.serverCommand"` to the absolute path from `which kubescape` or add `"glspc.environmentVariables": { "PATH": "/usr/local/bin:$PATH" }`. Omit `"editor.codeActionsOnSave"` if you prefer applying Quick Fixes manually with `Cmd+.` / `Ctrl+.`.
+> **Tip:** If VS Code cannot find `kubescape` on its inherited `PATH` (`spawn kubescape ENOENT`), either set `"glspc.serverCommand"` to the absolute path from `which kubescape` or add `"glspc.environmentVariables": { "PATH": "/path/to/kubescape-directory:$PATH" }`. Replace `/path/to/kubescape-directory` with the directory that contains `kubescape`, which is the output of `which kubescape` without the final `/kubescape` (for example `/opt/homebrew/bin`), and keep `:$PATH` so the existing entries stay. Omit `"editor.codeActionsOnSave"` if you prefer applying Quick Fixes manually with `Cmd+.` / `Ctrl+.`.
 
 ---
 
