@@ -150,8 +150,9 @@ func (handler *HTTPHandler) executeScan(scanReq *scanRequestParams) {
 			// never serve truncated output from the panicked scan (mirrors
 			// cancel). removeResultsFile also covers FailedOutputDir, so this
 			// must precede the error-file write below.
+			var cleanupErr error
 			runGuarded(panicLog(scanReq), "removing partial results", scanID, func() {
-				_ = removeResultsFile(scanID)
+				cleanupErr = removeResultsFile(scanID)
 			})
 			runGuarded(panicLog(scanReq), "persisting panic error", scanID, func() {
 				if persistErr := writeScanErrorToFile(err, scanID); persistErr != nil {
@@ -160,7 +161,7 @@ func (handler *HTTPHandler) executeScan(scanReq *scanRequestParams) {
 					responseMsg = persistErr.Error()
 				}
 			})
-			final := handler.state.finish(scanReq.scanID, scanOutcomeFailed, redactScanError(err), nil)
+			final := handler.state.finish(scanReq.scanID, scanOutcomeFailed, redactScanError(err), func() error { return cleanupErr })
 			response.Type = utilsapisv1.ErrorScanResponseType
 			response.Response = responseMsg
 			callbackErr := callbackErrPanicked
@@ -196,8 +197,8 @@ func (handler *HTTPHandler) executeScan(scanReq *scanRequestParams) {
 	// accepted before this point makes the scan cancelled even if scanImpl
 	// returned nil. It removes a cancelled scan's results before the scan
 	// stops being busy, and the response and callback follow its outcome.
-	final := handler.state.finish(scanReq.scanID, outcome, outcomeErr, func() {
-		removeResultsFile(scanReq.scanID)
+	final := handler.state.finish(scanReq.scanID, outcome, outcomeErr, func() error {
+		return removeResultsFile(scanReq.scanID)
 	})
 
 	if testHookAfterFinish != nil {
@@ -556,16 +557,18 @@ func removeResultsFile(fileID string) error {
 		printer.ExceptionsOutputExt,
 	}
 
+	var removalErr error
 	for _, dir := range dirs {
 		for _, ext := range extensions {
 			path := filepath.Join(dir, cleanID+ext)
 			err := os.Remove(path)
 			if err != nil && !os.IsNotExist(err) {
 				logger.L().Warning("failed to remove result file", helpers.String("path", path), helpers.Error(err))
+				removalErr = errors.Join(removalErr, err)
 			}
 		}
 	}
-	return nil
+	return removalErr
 }
 
 func getScanCommand(scanRequest *utilsmetav1.PostScanRequest, scanID string) (*cautils.ScanInfo, []cautils.PolicyIdentifier, error) {
