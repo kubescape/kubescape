@@ -453,6 +453,10 @@ func isKustomizeDirectorySource(source *resourceSourceInfo) bool {
 	}
 	clean := func(p string) string { return path.Clean(strings.ReplaceAll(p, "\\", "/")) }
 	root, directory, relative := clean(source.Path), clean(source.KustomizeDirectoryName), clean(source.RelativePath)
+	if relative == "." {
+		// The directory is the scan root itself.
+		return true
+	}
 	if strings.HasPrefix(directory, strings.TrimSuffix(root, "/")+"/") {
 		return directory == path.Join(root, relative)
 	}

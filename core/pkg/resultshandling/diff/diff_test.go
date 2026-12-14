@@ -987,20 +987,32 @@ func TestCompute_KustomizeDirectoryIsNotASourcePath(t *testing.T) {
 
 func TestPopulateSourcePaths_KustomizeDirectoryDoesNotTakeTheOtherReportsFile(t *testing.T) {
 	const id = "path=1/api=/v1//Pod/web"
-	report := func(relativePath string) *scanReport {
-		return &scanReport{Resources: []resourceEntry{{ResourceID: id, Source: &resourceSourceInfo{
-			Path: "/repo", RelativePath: relativePath, FileType: "Kustomize Directory", KustomizeDirectoryName: "/repo/overlay",
-		}}}}
+	tests := []struct {
+		name, root, directory, relative string
+	}{
+		{"directory under the scan root", "/repo", "/repo/overlay", "overlay"},
+		{"directory is the scan root", "/repo", "/repo", "."},
+		{"directory is the scan root on Windows", `C:\repo`, `C:\repo`, "."},
+		{"directory is the scan root reached through a symlink", "/private/tmp/repo", "/tmp/repo", "."},
 	}
-	directory, file := report("overlay"), report("base/pod.yaml")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report := func(relativePath string) *scanReport {
+				return &scanReport{Resources: []resourceEntry{{ResourceID: id, Source: &resourceSourceInfo{
+					Path: tt.root, RelativePath: relativePath, FileType: "Kustomize Directory", KustomizeDirectoryName: tt.directory,
+				}}}}
+			}
+			directory, file := report(tt.relative), report("base/pod.yaml")
 
-	changes := &ChangeSet{New: []ControlChange{{ResourceID: id}}, Resolved: []ControlChange{{ResourceID: id}}}
-	populateSourcePaths(changes, file, directory)
-	assert.Empty(t, changes.New[0].SourcePath, "a new finding is about the head, which does not know the file")
-	assert.Equal(t, "base/pod.yaml", changes.Resolved[0].SourcePath)
+			changes := &ChangeSet{New: []ControlChange{{ResourceID: id}}, Resolved: []ControlChange{{ResourceID: id}}}
+			populateSourcePaths(changes, file, directory)
+			assert.Empty(t, changes.New[0].SourcePath, "a new finding is about the head, which does not know the file")
+			assert.Equal(t, "base/pod.yaml", changes.Resolved[0].SourcePath)
 
-	changes = &ChangeSet{New: []ControlChange{{ResourceID: id}}, Resolved: []ControlChange{{ResourceID: id}}}
-	populateSourcePaths(changes, directory, file)
-	assert.Equal(t, "base/pod.yaml", changes.New[0].SourcePath)
-	assert.Empty(t, changes.Resolved[0].SourcePath, "a resolved finding is about the base, which does not know the file")
+			changes = &ChangeSet{New: []ControlChange{{ResourceID: id}}, Resolved: []ControlChange{{ResourceID: id}}}
+			populateSourcePaths(changes, directory, file)
+			assert.Equal(t, "base/pod.yaml", changes.New[0].SourcePath)
+			assert.Empty(t, changes.Resolved[0].SourcePath, "a resolved finding is about the base, which does not know the file")
+		})
+	}
 }
