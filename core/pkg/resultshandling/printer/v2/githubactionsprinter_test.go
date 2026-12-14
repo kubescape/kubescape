@@ -23,7 +23,7 @@ import (
 // ghSessionFixture builds a session with one failed control on a real
 // manifest, so the location resolver has a file to read. It mirrors the
 // gitlab-sast fixture.
-func ghSessionFixture(t *testing.T, controlID string, scoreFactor float32) *cautils.OPASessionObj {
+func ghSessionFixture(t testing.TB, controlID string, scoreFactor float32) *cautils.OPASessionObj {
 	t.Helper()
 	t.Setenv("GITHUB_STEP_SUMMARY", "")
 
