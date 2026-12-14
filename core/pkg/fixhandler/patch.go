@@ -78,7 +78,7 @@ func (h *FixHandler) BuildPatch(ctx context.Context, resourcesToFix []ResourceFi
 			failures = append(failures, fmt.Errorf("failed to fix file %s: %w", source, err))
 			continue
 		}
-		fixed, err := applyFixToFileContent(ctx, source, original, fixesByFile[source])
+		fixed, err := applyFixToManifest(ctx, source, []byte(original), fixesByFile[source])
 		if err != nil {
 			failures = append(failures, fmt.Errorf("failed to fix file %s: %w", source, err))
 			continue
@@ -182,7 +182,7 @@ func changedResources(ctx context.Context, source, original string, fixes []Reso
 		if err := ctx.Err(); err != nil {
 			return 0, fmt.Errorf("patch export cancelled: %w", err)
 		}
-		fixed, err := applyFixToFileContent(ctx, source, original, documentFixes)
+		fixed, err := applyFixToManifest(ctx, source, []byte(original), documentFixes)
 		if err != nil {
 			return 0, err
 		}
