@@ -330,6 +330,61 @@ The assessment is made from the workload object as it is stored. For a controlle
 }
 ```
 
+#### `top_vulnerabilities`
+
+Answer "what are the worst CVEs in the cluster?" from the vulnerability reports Kubescape has already stored. The tool returns one item per CVE, over every workload that has a report, and is read-only: it never starts a scan. `what_to_fix_first` ranks workloads; this tool ranks CVEs.
+
+Items are ordered by severity, then by how many workloads load the vulnerable package at runtime, then by how many workloads have the CVE, fixable first, and then by ID, so the order is the same on every call. A CVE that one source rates Critical and another High is Critical. The findings, and whether each package is loaded (`yes`, `no` or `unknown`), are read as `what_to_fix_first` reads them (see below). A workload that has the CVE in several packages counts once, with the most certain value among them: `yes`, then `unknown`, then `no`. An item's `loaded` is the most certain value among its workloads.
+
+Each item gives:
+- `workloads`: how many workloads have the CVE (`total`), and how many of them load it (`loaded`), may load it (`unknown`) or do not (`not_loaded`).
+- `example_workloads`: up to 3 of them, the ones that load it first.
+- `packages`: up to 3 of the packages that carry it (name, version and type), and `packages_total`.
+- `fixable`, and `fixed_in` with every fixed version the reports name.
+
+`counts` cover every CVE that matched, not only the items returned: by severity, by `loaded`, how many are fixable, and how many workloads have at least one of them. `loaded_only` (which keeps `unknown`), `fixable_only`, `namespace` and `min_severity` work as in `what_to_fix_first`, and are applied to findings before they are grouped, so the counts describe the filtered result. When there are more CVEs than `limit`, `truncated` is `true`, `next_offset` gives the next item, and, without `namespace`, `narrow_with` gives the number of CVEs per namespace. An agent should narrow the question rather than read the next page; `offset` is for programs that read every item. Each call reads the reports again, so if a report changes between two calls, a CVE can be listed twice or not at all, and `total` is the count at the latest call.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `namespace` | string | No | Only count workloads in this namespace (default: cluster-wide) |
+| `min_severity` | string | No | Lowest severity to consider: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `loaded_only` | boolean | No | Only count findings whose package is loaded; `unknown` is kept because it is not proof the package is unused |
+| `fixable_only` | boolean | No | Only count findings with a fixed version |
+| `limit` | number | No | CVEs to return, 1 to 100 (default 20) |
+| `offset` | number | No | CVEs to skip (default 0) |
+
+**Example response** (`{"limit": 1}` on a kind cluster, `note` left out):
+```json
+{
+  "scope": {"min_severity": "High", "namespace": "all namespaces"},
+  "counts": {"cves": 4602, "workloads": 27, "by_severity": {"Critical": 530, "High": 4072}, "by_loaded": {"unknown": 3748, "yes": 854}, "fixable": 4283},
+  "total": 4602, "returned": 1, "truncated": true, "next_offset": 1,
+  "narrow_with": {"namespace": {"bench": 4540, "default": 194, "demo": 206, "pr-explain": 198}},
+  "items": [
+    {
+      "id": "CVE-2024-24790",
+      "severity": "Critical",
+      "loaded": "yes",
+      "workloads": {"total": 12, "loaded": 12, "unknown": 0, "not_loaded": 0},
+      "example_workloads": [
+        {"namespace": "bench", "kind": "Deployment", "name": "caddy", "loaded": "yes"},
+        {"namespace": "bench", "kind": "Deployment", "name": "grafana", "loaded": "yes"},
+        {"namespace": "bench", "kind": "Deployment", "name": "mariadb", "loaded": "yes"}
+      ],
+      "packages": [
+        {"name": "stdlib", "version": "go1.16.7", "type": "go-module"},
+        {"name": "stdlib", "version": "go1.18.2", "type": "go-module"},
+        {"name": "stdlib", "version": "go1.19.12", "type": "go-module"}
+      ],
+      "packages_total": 8,
+      "fixable": true,
+      "fixed_in": ["1.21.11", "1.22.4"]
+    }
+  ]
+}
+```
+
 #### `what_to_fix_first`
 
 Answer "what should I fix first, and why?" from the vulnerability reports Kubescape has already stored. The tool ranks workloads by their most urgent vulnerability and says, for each one, why it is ranked where it is. It is read-only and never starts a scan.
