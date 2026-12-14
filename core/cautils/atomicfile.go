@@ -147,10 +147,10 @@ func (o *AnchoredOutput) OpenWriteOnly() (*os.File, error) {
 // flushed, and closed successfully. A failure before the rename removes the
 // temporary file and leaves the prior destination in place. Replacing a
 // regular file preserves its permission bits and applicable access metadata
-// (such as POSIX ACLs on Linux or NTFS DACLs on Windows), or fails explicitly
-// without replacing the destination if that metadata cannot be read or
-// preserved; perm is used for a new path or when the destination is a symlink
-// that will itself be replaced.
+// (such as POSIX ACLs on Linux, extended ACLs on macOS, or NTFS DACLs on
+// Windows), or fails explicitly without replacing the destination if that
+// metadata cannot be read or preserved; perm is used for a new path or when the
+// destination is a symlink that will itself be replaced.
 func (o *AnchoredOutput) WriteAtomically(data []byte, perm fs.FileMode) error {
 	return o.writeAtomically(data, perm, true)
 }
