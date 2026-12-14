@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -83,10 +84,10 @@ func TestScanRequestReconciler_RecordsSucceededScan(t *testing.T) {
 
 	require.NotNil(t, result.Spec.ReportConfigMapRef, "the result must point at the stored report")
 	var report corev1.ConfigMap
-	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("daily", 0)}, &report))
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("daily", 1, 0)}, &report))
 	assert.Equal(t, `{"summary":"ok"}`, report.Data["report.json"])
 	assert.Equal(t, "1", report.Data["chunkCount"])
-	assert.Equal(t, "daily", report.Labels[scanRequestLabel])
+	assert.Equal(t, scanRequestIdentity("daily"), report.Labels[scanRequestLabel])
 	assert.Equal(t, managedByValue, report.Labels[managedByLabel])
 	assert.Zero(t, r.Limiter.InUse(), "the scan slot must be released")
 }
@@ -233,7 +234,7 @@ func TestScanRequestReconciler_ChunksLargeReports(t *testing.T) {
 	var reassembled []byte
 	for i := 0; i < 2; i++ {
 		var chunk corev1.ConfigMap
-		require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("big", i)}, &chunk))
+		require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("big", 1, i)}, &chunk))
 		assert.Equal(t, "2", chunk.Data["chunkCount"])
 		reassembled = append(reassembled, chunk.Data["report.json"]...)
 	}
@@ -244,11 +245,11 @@ func TestScanRequestReconciler_PrunesStaleChunks(t *testing.T) {
 	request := newRequest("shrinking", controllerv1.ScanRequestSpec{Targets: []string{"cluster"}})
 	stale := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      reportConfigMapName("shrinking", 3),
+			Name:      reportConfigMapName("shrinking", 1, 3),
 			Namespace: "kubescape",
 			Labels: map[string]string{
 				managedByLabel:   managedByValue,
-				scanRequestLabel: "shrinking",
+				scanRequestLabel: scanRequestIdentity("shrinking"),
 			},
 		},
 		Data: map[string]string{"report.json": "stale"},
@@ -260,16 +261,16 @@ func TestScanRequestReconciler_PrunesStaleChunks(t *testing.T) {
 	reconcileOnce(t, r, builder, "shrinking")
 
 	var leftover corev1.ConfigMap
-	err := r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("shrinking", 3)}, &leftover)
+	err := r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("shrinking", 1, 3)}, &leftover)
 	assert.Error(t, err, "a chunk beyond the current report is removed")
 	var chunk corev1.ConfigMap
-	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("shrinking", 0)}, &chunk))
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("shrinking", 1, 0)}, &chunk))
 }
 
 func TestScanRequestReconciler_RefusesToReplaceAForeignConfigMap(t *testing.T) {
 	request := newRequest("taken", controllerv1.ScanRequestSpec{Targets: []string{"cluster"}})
 	foreign := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: reportConfigMapName("taken", 0), Namespace: "kubescape"},
+		ObjectMeta: metav1.ObjectMeta{Name: reportConfigMapName("taken", 1, 0), Namespace: "kubescape"},
 		Data:       map[string]string{"app": "someone else"},
 	}
 	executor := ExecutorFunc(func(context.Context, *controllerv1.ScanRequest) (ExecutionResult, error) {
@@ -282,7 +283,7 @@ func TestScanRequestReconciler_RefusesToReplaceAForeignConfigMap(t *testing.T) {
 	assert.Contains(t, err.Error(), "not owned by this controller")
 
 	var stored corev1.ConfigMap
-	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("taken", 0)}, &stored))
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("taken", 1, 0)}, &stored))
 	assert.Equal(t, "someone else", stored.Data["app"], "the other object's data must survive")
 }
 
@@ -325,15 +326,67 @@ func TestScanRequestReconciler_RerunsARequestLeftRunning(t *testing.T) {
 
 func TestReportConfigMapName_ReservesTheSuffix(t *testing.T) {
 	long := strings.Repeat("a", 250)
-	name := reportConfigMapName(long, 12)
+	name := reportConfigMapName(long, 7, 12)
 	assert.LessOrEqual(t, len(name), maxConfigMapNameLength)
-	assert.True(t, strings.HasSuffix(name, "-report-12"))
+	assert.True(t, strings.HasSuffix(name, "-g7-report-12"))
 }
 
-func TestChunkIndex(t *testing.T) {
-	index, ok := chunkIndex(reportConfigMapName("daily", 3))
+func TestScanRequestIdentity_IsLabelSafe(t *testing.T) {
+	long := strings.Repeat("a", 253)
+	identity := scanRequestIdentity(long)
+	assert.LessOrEqual(t, len(identity), 63, "a label value is limited to 63 characters")
+	assert.NotEqual(t, scanRequestIdentity("other"), identity)
+	assert.Equal(t, identity, scanRequestIdentity(long), "the identity must be deterministic")
+}
+
+func TestParseReportChunkName(t *testing.T) {
+	generation, index, ok := parseReportChunkName(reportConfigMapName("daily", 3, 4))
 	require.True(t, ok)
-	assert.Equal(t, 3, index)
-	_, ok = chunkIndex("daily-report")
-	assert.False(t, ok, "a name without an index is not a chunk")
+	assert.Equal(t, int64(3), generation)
+	assert.Equal(t, 4, index)
+	_, _, ok = parseReportChunkName("daily-report")
+	assert.False(t, ok, "a name without a generation is not a chunk")
+}
+
+// A chunk boundary must not split a multibyte character: ConfigMap data is a
+// string, and a broken rune corrupts the report when it is serialized.
+func TestChunkReport_KeepsRunesWhole(t *testing.T) {
+	report := []byte(strings.Repeat("é", 5))
+	chunks := chunkReport(report, 4)
+	require.Len(t, chunks, 3)
+	for i, chunk := range chunks {
+		assert.True(t, utf8.Valid(chunk), "chunk %d splits a rune", i)
+	}
+	var joined []byte
+	for _, chunk := range chunks {
+		joined = append(joined, chunk...)
+	}
+	assert.Equal(t, report, joined)
+}
+
+func TestScanRequestReconciler_PrunesEarlierGenerations(t *testing.T) {
+	request := newRequest("regenerated", controllerv1.ScanRequestSpec{Targets: []string{"cluster"}})
+	request.Generation = 2
+	old := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      reportConfigMapName("regenerated", 1, 0),
+			Namespace: "kubescape",
+			Labels: map[string]string{
+				managedByLabel:   managedByValue,
+				scanRequestLabel: scanRequestIdentity("regenerated"),
+			},
+		},
+		Data: map[string]string{"report.json": "old"},
+	}
+	executor := ExecutorFunc(func(context.Context, *controllerv1.ScanRequest) (ExecutionResult, error) {
+		return ExecutionResult{Report: []byte("{}")}, nil
+	})
+	r, builder := newReconciler(t, newTestScheme(t), mustLimiter(t, 1), executor, request, old)
+	reconcileOnce(t, r, builder, "regenerated")
+
+	var leftover corev1.ConfigMap
+	err := r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("regenerated", 1, 0)}, &leftover)
+	assert.Error(t, err, "the previous generation's chunk is removed once the new set is stored")
+	var current corev1.ConfigMap
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("regenerated", 2, 0)}, &current))
 }

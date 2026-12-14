@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -209,12 +211,30 @@ func (r *ScanRequestReconciler) upsertResult(ctx context.Context, result *contro
 	return nil
 }
 
-// reportConfigMapName is where one chunk of a request's report is stored. The
-// name is derived from the request, so a retry rewrites the same chunks
-// instead of accumulating new ones, and the suffix is reserved before
-// truncating so a maximum-length request name still yields a legal name.
-func reportConfigMapName(requestName string, index int) string {
-	suffix := fmt.Sprintf("-report-%d", index)
+// scanRequestIdentity is the label value that ties a stored chunk back to its
+// request. A ScanRequest name can be longer than the 63-character label value
+// limit, so the identity is a bounded, hashed form of it rather than the raw
+// name.
+func scanRequestIdentity(requestName string) string {
+	sum := sha256.Sum256([]byte(requestName))
+	prefix := requestName
+	if len(prefix) > 20 {
+		prefix = prefix[:20]
+	}
+	prefix = strings.TrimRight(prefix, "-.")
+	if prefix == "" {
+		prefix = "scan"
+	}
+	return prefix + "-" + hex.EncodeToString(sum[:])[:16]
+}
+
+// reportConfigMapName is where one chunk of one generation's report is
+// stored. The generation is part of the name so a retried or re-specified
+// request writes a new set of chunks and leaves the published set intact
+// until the whole new set exists. The suffix is reserved before truncating so
+// a maximum-length request name still yields a legal object name.
+func reportConfigMapName(requestName string, generation int64, index int) string {
+	suffix := fmt.Sprintf("-g%d-report-%d", generation, index)
 	base := requestName
 	if max := maxConfigMapNameLength - len(suffix); len(base) > max {
 		base = strings.TrimRight(base[:max], "-.")
@@ -227,25 +247,26 @@ func reportConfigMapName(requestName string, index int) string {
 // chunk count, so a reader can reassemble without listing.
 func (r *ScanRequestReconciler) writeReport(ctx context.Context, request *controllerv1.ScanRequest, report []byte) (*controllerv1.ScanResultReference, error) {
 	chunks := chunkReport(report, reportChunkSize)
+	identity := scanRequestIdentity(request.Name)
 	ref := &controllerv1.ScanResultReference{
-		Name:      reportConfigMapName(request.Name, 0),
+		Name:      reportConfigMapName(request.Name, request.Generation, 0),
 		Namespace: request.Namespace,
 	}
 	for i, chunk := range chunks {
 		configMap := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      reportConfigMapName(request.Name, i),
+				Name:      reportConfigMapName(request.Name, request.Generation, i),
 				Namespace: request.Namespace,
 				Labels: map[string]string{
 					managedByLabel:   managedByValue,
-					scanRequestLabel: request.Name,
+					scanRequestLabel: identity,
 				},
 			},
-		}
-		configMap.Data = map[string]string{
-			"report.json": string(chunk),
-			"chunkIndex":  strconv.Itoa(i),
-			"chunkCount":  strconv.Itoa(len(chunks)),
+			Data: map[string]string{
+				"report.json": string(chunk),
+				"chunkIndex":  strconv.Itoa(i),
+				"chunkCount":  strconv.Itoa(len(chunks)),
+			},
 		}
 		var existing corev1.ConfigMap
 		err := r.Get(ctx, types.NamespacedName{Namespace: configMap.Namespace, Name: configMap.Name}, &existing)
@@ -259,7 +280,7 @@ func (r *ScanRequestReconciler) writeReport(ctx context.Context, request *contro
 		default:
 			// An object with this name that this controller did not write is
 			// someone else's data: refuse instead of replacing it.
-			if existing.Labels[scanRequestLabel] != request.Name || existing.Labels[managedByLabel] != managedByValue {
+			if existing.Labels[scanRequestLabel] != identity || existing.Labels[managedByLabel] != managedByValue {
 				return nil, fmt.Errorf("refusing to replace ConfigMap %s/%s with the scan report: it is not owned by this controller", request.Namespace, configMap.Name)
 			}
 			existing.Data = configMap.Data
@@ -269,26 +290,30 @@ func (r *ScanRequestReconciler) writeReport(ctx context.Context, request *contro
 			}
 		}
 	}
-	if err := r.pruneStaleChunks(ctx, request, len(chunks)); err != nil {
+	// Only now that the whole set exists is the older one removed; a failure
+	// above leaves the previously published report readable.
+	if err := r.pruneStaleChunks(ctx, request, identity, len(chunks)); err != nil {
 		return nil, err
 	}
 	return ref, nil
 }
 
-// pruneStaleChunks removes chunks a previous, larger report left behind, so a
-// reader that trusts the chunk count cannot pick up stale data.
-func (r *ScanRequestReconciler) pruneStaleChunks(ctx context.Context, request *controllerv1.ScanRequest, keep int) error {
+// pruneStaleChunks removes chunks of earlier generations and higher indices
+// of this one, so a reader that trusts the chunk count cannot pick up stale
+// data. Chunks of the current generation that are still part of the set are
+// kept.
+func (r *ScanRequestReconciler) pruneStaleChunks(ctx context.Context, request *controllerv1.ScanRequest, identity string, chunkCount int) error {
 	var owned corev1.ConfigMapList
 	if err := r.List(ctx, &owned, client.InNamespace(request.Namespace), client.MatchingLabels{
 		managedByLabel:   managedByValue,
-		scanRequestLabel: request.Name,
+		scanRequestLabel: identity,
 	}); err != nil {
 		return fmt.Errorf("failed to list the stored scan report chunks for %s/%s: %w", request.Namespace, request.Name, err)
 	}
 	for i := range owned.Items {
 		configMap := owned.Items[i]
-		index, ok := chunkIndex(configMap.Name)
-		if ok && index < keep {
+		generation, index, ok := parseReportChunkName(configMap.Name)
+		if ok && generation == request.Generation && index < chunkCount {
 			continue
 		}
 		if err := r.Delete(ctx, &configMap); err != nil && !apierrors.IsNotFound(err) {
@@ -298,19 +323,28 @@ func (r *ScanRequestReconciler) pruneStaleChunks(ctx context.Context, request *c
 	return nil
 }
 
-// chunkIndex reads the chunk index out of a ConfigMap name this controller
-// wrote. It reports false for a name it does not recognise, which keeps an
-// unrelated labelled object from being swept by the prune step.
-func chunkIndex(name string) (int, bool) {
-	i := strings.LastIndex(name, "-report-")
+// parseReportChunkName reads the generation and index out of a chunk name
+// this controller wrote. It reports false for a name it does not recognise,
+// which keeps an unrelated labelled object from being swept by the prune step.
+func parseReportChunkName(name string) (int64, int, bool) {
+	i := strings.LastIndex(name, "-g")
 	if i < 0 {
-		return 0, false
+		return 0, 0, false
 	}
-	index, err := strconv.Atoi(name[i+len("-report-"):])
+	rest := name[i+len("-g"):]
+	genPart, indexPart, ok := strings.Cut(rest, "-report-")
+	if !ok {
+		return 0, 0, false
+	}
+	generation, err := strconv.ParseInt(genPart, 10, 64)
 	if err != nil {
-		return 0, false
+		return 0, 0, false
 	}
-	return index, true
+	index, err := strconv.Atoi(indexPart)
+	if err != nil {
+		return 0, 0, false
+	}
+	return generation, index, true
 }
 
 // chunkReport splits report into chunks of at most size bytes.
@@ -326,6 +360,12 @@ func chunkReport(report []byte, size int) [][]byte {
 		end := start + size
 		if end > len(report) {
 			end = len(report)
+		}
+		// ConfigMap.Data holds strings, so a chunk must end on a rune
+		// boundary: splitting a multibyte character would corrupt the report
+		// through JSON serialization.
+		for end > start && end < len(report) && report[end]&0xC0 == 0x80 {
+			end--
 		}
 		chunks = append(chunks, report[start:end])
 	}
