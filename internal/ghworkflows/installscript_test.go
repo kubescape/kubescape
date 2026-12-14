@@ -146,7 +146,8 @@ func TestInstallScriptRejectsInvalidArgumentsBeforeDownloading(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			homeDir := t.TempDir()
-			cmd := exec.Command("bash", append([]string{installScript}, tt.args...)...)
+			//nolint:gosec // G204: the installer path comes from the checkout and arguments are fixed test fixtures.
+			cmd := exec.CommandContext(t.Context(), "bash", append([]string{installScript}, tt.args...)...)
 			cmd.Env = replaceEnvValueForInstallTest(os.Environ(), "BASH_ENV", bashEnv)
 			cmd.Env = replaceEnvValueForInstallTest(cmd.Env, "HOME", homeDir)
 
