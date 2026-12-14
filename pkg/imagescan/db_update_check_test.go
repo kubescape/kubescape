@@ -149,3 +149,43 @@ func TestNewVulnerabilityDBWithContext_FailedUpdateCheckDoesNotLogTheURL(t *test
 		})
 	}
 }
+
+func TestNewVulnerabilityDBWithContext_FailedRedirectDoesNotShowItsTarget(t *testing.T) {
+	const credentials = "user-token:pass-token@"
+	tests := []struct {
+		name     string
+		location string
+		reason   string
+	}{
+		{"path does not parse", "https://" + credentials + "example.test/%zz?token=query-token", "status 302"},
+		{"port does not parse", "https://" + credentials + "example.test:port-token/latest.json", "status 302"},
+		{"target is not http", "ftp://" + credentials + "example.test/latest.json?token=query-token", "unsupported protocol scheme"},
+		{"target does not answer", "http://" + credentials + "127.0.0.1:0/latest.json?token=query-token", "127.0.0.1:0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", tt.location)
+				w.WriteHeader(http.StatusFound)
+			}))
+			defer mirror.Close()
+			installCfg, _ := cachedVulnerabilityDB(t)
+			distCfg := distribution.Config{LatestURL: mirror.URL + "/latest.json"}
+			logs := captureImagescanLogs(t)
+
+			provider, _, err := NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, true)
+			require.NoError(t, err, "an optional check only warns")
+			require.NoError(t, provider.Close())
+			assert.Contains(t, logs(), updateFailedWarning)
+			assert.Contains(t, logs(), tt.reason)
+			assert.NotContains(t, logs(), "-token")
+
+			distCfg.RequireUpdateCheck = true
+			_, _, err = NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, true)
+			require.ErrorContains(t, err, "unable to update db")
+			assert.ErrorContains(t, err, tt.reason)
+			assert.NotContains(t, err.Error(), "-token")
+			assert.False(t, checkRecorded(t, installCfg))
+		})
+	}
+}

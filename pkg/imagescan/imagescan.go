@@ -1040,8 +1040,27 @@ func buildDBHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, 
 	}
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: redirectCheckTransport{transport},
 	}, nil
+}
+
+// redirectCheckTransport rejects a redirect whose Location is not a valid URL.
+// http.Client would reject it too, but with the whole Location in the text of
+// the error, and that can contain credentials.
+type redirectCheckTransport struct {
+	http.RoundTripper
+}
+
+func (t redirectCheckTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if err != nil || resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return resp, err
+	}
+	if _, err := req.URL.Parse(resp.Header.Get("Location")); err != nil {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("redirect with HTTP status %d has an invalid Location header", resp.StatusCode)
+	}
+	return resp, nil
 }
 
 func (c *ctxDistributionClient) latestURL() string {
