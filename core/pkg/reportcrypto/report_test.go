@@ -331,6 +331,16 @@ func TestDecryptReportRejectsLeftoverCiphertext(t *testing.T) {
 			value: "ENC[AES256_GCM, bm9uY2U=",
 		},
 		{
+			name:  "ciphertext with leading whitespace and excess padding",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, bm9uY2U===]",
+		},
+		{
+			name:  "ciphertext with whitespace and a nonce with few digits",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, abcdefghijklmn1A, abcdefghijklmnopqrstuv]",
+		},
+		{
 			name:  "SOPS mixed with truncated ciphertext",
 			field: "futureEncryptedField",
 			value: "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str] ENC[AES256_GCM,truncated",
@@ -1210,6 +1220,15 @@ func TestHasReportCiphertextRejectsDamagedValuesAfterPlainText(t *testing.T) {
 		{"cut off padded value in quotes", ` bm9uY2U="`},
 		{"short damaged value", " bm9uY2U,abc-def]"},
 		{"plain text in the shape of a payload", " a,b"},
+		{"excess padding", " bm9uY2U===]"},
+		{"excess padding, cut off", " bm9uY2U==="},
+		{"nonce with few digits", " abcdefghijklmn1A, abcdefghijklmnopqrstuv]"},
+		{"nonce with few digits, cut off", " abcdefghijklmn1A, abcdefghijklmnopqrstuv"},
+		{"nonce like a word, wrapped", "\nabcdefgh\nijklmnop\n,Zm9vYmFy\nMTIzNDU2\nNzg5MGFi]"},
+		{"nonce missing a character", " " + nonce[1:] + ", " + sealed + "]"},
+		{"comma missing", " " + nonce + "Zm9vYmFyMTIzNDU2Nzg5MGFi]"},
+		{"comma missing, wrapped", "\nq83vEj\nRWeJCr\nze8BZm\n9vYmFy]"},
+		{"characters after the padding", " bm9uY2U=YWJj]"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1306,6 +1325,10 @@ func TestHasReportCiphertextAcceptsPlaintextAndSOPSValues(t *testing.T) {
 		{
 			name:  "marker followed by a value cut off within its nonce",
 			value: "ENC[AES256_GCM, abc",
+		},
+		{
+			name:  "marker followed by a word and text in brackets",
+			value: "ENC[AES256_GCM, see [docs], then the rest",
 		},
 		{
 			name:  "two markers in plain text",

@@ -1689,7 +1689,9 @@ a partially restored report.
 Text that only mentions the `ENC[AES256_GCM,` marker is kept as it is. If what
 follows the marker looks like a damaged encrypted value, decryption fails. A
 value cut off after a space and a few characters cannot be told apart from a
-word, so it is kept as text.
+word, so it is kept as text. This is for fields the command does not restore. In
+a field it does restore, such as an error or reason in `scanCoverage`, text with
+the marker can still make decryption fail.
 
 Only fields encrypted by `kubescape scan --encrypt` are restored.
 Metadata pseudonymized with `--hide` cannot be recovered by `kubescape decrypt`.

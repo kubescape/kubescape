@@ -1196,11 +1196,13 @@ var (
 	// a space, the end of a quotation or an ellipsis.
 	plainTextStart = regexp.MustCompile("^(?:\\s|[\"'`)](?:[^A-Za-z0-9+/]|$)|\\.\\.\\.)")
 	// payloadStart matches the start of a payload: a word with base64 padding,
-	// or a word and a comma with no space after it.
-	payloadStart = regexp.MustCompile(`^(?:[A-Za-z0-9+/]+={1,2}(?:[^A-Za-z0-9+/=]|$)|[^\s,\]]+,[^\s])`)
+	// valid or not, a word and a comma with no space after it, or one or two
+	// words and the closing bracket.
+	payloadStart = regexp.MustCompile(`^(?:[A-Za-z0-9+/]+=+(?:[^A-Za-z0-9+/=]|$)|[^\s,\]]+,[^\s]|[\w+/=-]+\s*(?:,\s*[\w+/=-]+\s*)?\])`)
 	// spacedPayload matches the start of a payload that had spaces or line breaks
-	// in it, once they are removed. An encoded nonce is always 16 characters.
-	spacedPayload = regexp.MustCompile(`^[A-Za-z0-9+/_-]{16}(?:,[A-Za-z0-9+/_-]{0,22}|\]|$)`)
+	// in it, once they are removed, and captures its nonce. An encoded nonce is
+	// always 16 characters.
+	spacedPayload = regexp.MustCompile(`^([\w+/-]{16})(?:,[\w+/-]{0,22}|[\w+/-]*=*\]|$)`)
 )
 
 // isBareMarker reports whether the prefix is followed by nothing or by plain
@@ -1219,8 +1221,13 @@ func isBareMarker(tail string) bool {
 		return false
 	}
 	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
-	return !payloadStart.MatchString(text) &&
-		!looksRandom(spacedPayload.FindString(strings.Join(strings.Fields(text), "")))
+	if payloadStart.MatchString(text) {
+		return false
+	}
+	spaced := spacedPayload.FindStringSubmatch(strings.Join(strings.Fields(text), ""))
+	// The nonce decides on its own, so text after it cannot hide it. The rest
+	// counts too, because a random nonce can look like a word.
+	return spaced == nil || !looksRandom(spaced[1]) && !looksRandom(spaced[0])
 }
 
 // looksRandom tells base64 of random bytes from words that are as long. Inside
@@ -1239,7 +1246,7 @@ func looksRandom(text string) bool {
 			changes++
 		}
 	}
-	return text != "" && changes*10 >= len(text)
+	return changes*10 >= len(text)
 }
 
 // validateNoEncryptedValues fails closed if any ciphertext remains outside the
