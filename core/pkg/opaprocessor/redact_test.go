@@ -392,6 +392,14 @@ func TestRedactArg_ClientPasswordFlags(t *testing.T) {
 		{"sshpass -p " + fake + " ssh -p 2222 host", "sshpass -p XXXXXX ssh -p 2222 host"},
 		{"sshpass -vp " + fake + " ssh -p2222 host", "sshpass -vp XXXXXX ssh -p2222 host"},
 		{"sshpass -vf /etc/pw ssh -p 2222 host", "sshpass -vf /etc/pw ssh -p 2222 host"},
+		// An option's value is only that value, even when it looks like options.
+		{"sshpass -P -vf -p" + fake + " ssh host", "sshpass -P -vf -pXXXXXX ssh host"},
+		{"sh -c 'sshpass -P -vf -p " + fake + " ssh host'", "sh -c 'sshpass -P -vf -p XXXXXX ssh host'"},
+		{"sshpass -p -p ssh host", "sshpass -p XXXXXX ssh host"},
+		{"sshpass -p -ab1P ssh -p 2222 host", "sshpass -p XXXXXX ssh -p 2222 host"},
+		{"sshpass -f -p ssh -p 2222 host", "sshpass -f -p ssh -p 2222 host"},
+		// -- ends sshpass's options.
+		{"sshpass -e -- ssh -p 2222 host", "sshpass -e -- ssh -p 2222 host"},
 		{"sshpass -f /etc/pw ssh -p 2222 host", "sshpass -f /etc/pw ssh -p 2222 host"},
 		{"sshpass -e ssh -p2222 host", "sshpass -e ssh -p2222 host"},
 		// The same short flags of other programs stay as they are.
@@ -421,6 +429,10 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 		{[]string{"sshpass", "-p" + fake, "ssh", "host"}, []string{"sshpass", "-pXXXXXX", "ssh", "host"}},
 		{[]string{"sshpass", "-vp", fake, "ssh", "-p", "2222", "host"}, []string{"sshpass", "-vp", "XXXXXX", "ssh", "-p", "2222", "host"}},
 		{[]string{"sshpass", "-vp" + fake, "ssh", "-p2222", "host"}, []string{"sshpass", "-vpXXXXXX", "ssh", "-p2222", "host"}},
+		{[]string{"sshpass", "-P", "-vf", "-p" + fake, "ssh", "host"}, []string{"sshpass", "-P", "-vf", "-pXXXXXX", "ssh", "host"}},
+		{[]string{"sshpass", "-p", "-ab1P", "ssh", "-p", "2222", "host"}, []string{"sshpass", "-p", "XXXXXX", "ssh", "-p", "2222", "host"}},
+		{[]string{"sshpass", "-p", "-p", "ssh", "host"}, []string{"sshpass", "-p", "XXXXXX", "ssh", "host"}},
+		{[]string{"sshpass", "-e", "--", "ssh", "-p", "2222", "host"}, []string{"sshpass", "-e", "--", "ssh", "-p", "2222", "host"}},
 		{[]string{"ldapsearch", "-x", "-w" + fake, "-b", "dc=example,dc=org"}, []string{"ldapsearch", "-x", "-wXXXXXX", "-b", "dc=example,dc=org"}},
 		{[]string{"ldapsearch", "-x", "-W", "-b", "dc=example,dc=org"}, []string{"ldapsearch", "-x", "-W", "-b", "dc=example,dc=org"}},
 		{[]string{"/opt/mssql-tools18/bin/sqlcmd", "-U", "sa", "-P" + fake}, []string{"/opt/mssql-tools18/bin/sqlcmd", "-U", "sa", "-PXXXXXX"}},

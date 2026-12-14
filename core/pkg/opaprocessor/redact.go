@@ -199,12 +199,16 @@ func (s *argState) next(word string) {
 		_, wrapper := wrapperCommands[name]
 		s.afterWrapper = wrapper && (!s.started || afterWrapper)
 	}
-	// The first word after sshpass's options is the command it runs.
-	if s.sshpassOptions && !s.sshpassValue && !strings.HasPrefix(word, "-") {
+	// A word that is the value of an sshpass option, as the prompt in
+	// sshpass -P -vf, is only that value: it is not read as options too.
+	// Otherwise the first word after sshpass's options, or after --, is the
+	// command it runs.
+	wasSSHPassValue := s.sshpassValue
+	if s.sshpassOptions && !wasSSHPassValue && (!strings.HasPrefix(word, "-") || word == "--") {
 		s.sshpassOptions = false
 	}
 	sshpassOpt, sshpassAttached, sshpassValue := sshpassOption(word)
-	s.sshpassValue = s.sshpassOptions && sshpassValue && sshpassAttached == ""
+	s.sshpassValue = s.sshpassOptions && !wasSSHPassValue && sshpassValue && sshpassAttached == ""
 	if !assignment && word[strings.LastIndex(word, "/")+1:] == "sshpass" {
 		s.sshpassOptions = true
 	}
@@ -232,7 +236,8 @@ func (s *argState) isAttachedPassword(word string) bool {
 }
 
 // redactToolArg masks the password flags of a few common clients, mysql or
-// sshpass -pSECRET, ldapsearch -wSECRET, sqlcmd -PSECRET and curl -uuser:SECRET or --user=user:SECRET, and
+// sshpass -pSECRET, ldapsearch -wSECRET, sqlcmd -PSECRET and curl
+// -uuser:SECRET or --user=user:SECRET, and
 // otherwise redacts word like any other argument.
 func (s *argState) redactToolArg(word string) string {
 	if s.isAttachedPassword(word) {
