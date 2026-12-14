@@ -553,7 +553,8 @@ func fullImageIndexFixture(shared bool) []storagev1.VulnerabilityManifest {
 	const workloads, matches = 32, 128
 	full := []storagev1.Match{mavenMatch("org.full")}
 	for i := 1; i < matches; i++ {
-		full = append(full, wtffMatch(fmt.Sprintf("CVE-%d", i), "Critical", "openssl", ""))
+		// Distinct package identities exercise reuse of the full package index.
+		full = append(full, wtffMatch(fmt.Sprintf("CVE-%d", i), "Critical", fmt.Sprintf("fixture-package-%d", i), ""))
 	}
 	items := []storagev1.VulnerabilityManifest{*imageReport("image-0", full...)}
 	for i := range workloads {
@@ -595,5 +596,34 @@ func BenchmarkFindingsSharedFullImage(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		findingsFromManifests(items, nil, "prod", vulnexposure.SeverityHigh)
+	}
+}
+
+func TestWhatToFixFirstLoadedAcrossReportVersions(t *testing.T) {
+	for _, tc := range []struct{ name, scanner, db, absent string }{
+		{"aligned", "v1", "db1", "no"},
+		{"scanner changed", "v2", "db1", "unknown"},
+		{"database changed", "v1", "db2", "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			known := wtffMatch("CVE-known", "High", "example-package", "")
+			known.Artifact.PURL = "pkg:deb/example-package"
+			added := known
+			added.Vulnerability.ID = "CVE-added"
+			unrelated := wtffMatch("CVE-unrelated", "High", "other-package", "")
+			full := imageReport("sha-web", known, added, unrelated)
+			filtered := workloadReport("prod", "web", "sha-web", true, "complete", known)
+			filtered.Spec.Metadata.Tool.Version, filtered.Spec.Metadata.Tool.DatabaseVersion = "v1", "db1"
+			full.Spec.Metadata.Tool.Version, full.Spec.Metadata.Tool.DatabaseVersion = tc.scanner, tc.db
+			out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{filtered, full},
+				[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{"top_findings": 5})
+			require.Len(t, out.Items, 1)
+			got := map[string]string{}
+			for _, f := range out.Items[0].TopFindings {
+				got[f.ID] = f.Loaded
+			}
+			t.Logf("loaded: known=%s added=%s unrelated=%s", got["CVE-known"], got["CVE-added"], got["CVE-unrelated"])
+			require.Equal(t, map[string]string{"CVE-known": "yes", "CVE-added": "yes", "CVE-unrelated": tc.absent}, got)
+		})
 	}
 }
