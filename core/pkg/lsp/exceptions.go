@@ -338,7 +338,10 @@ func exceptionAlreadyCovers(policies []armotypes.PostureExceptionPolicy, f fileF
 
 func policyMatchesControl(posturePolicies []armotypes.PosturePolicy, rawControlID, escapedControlID string) bool {
 	for _, pp := range posturePolicies {
-		if pp.RuleName != "" {
+		if strings.TrimSpace(pp.FrameworkName) != "" ||
+			strings.TrimSpace(pp.RuleName) != "" ||
+			strings.TrimSpace(pp.ControlName) != "" ||
+			pp.SeverityScore != 0 {
 			continue
 		}
 		if pp.ControlID == escapedControlID || pp.ControlID == rawControlID {
@@ -390,7 +393,13 @@ func exceptionsWorkspaceEdit(
 	if !useDocChanges || !supportsCreate {
 		return nil, false
 	}
-	ignoreIfExists := true
+	// Do not set IgnoreIfExists: true (nor Overwrite: true). If another process
+	// creates the file after this action was computed, CreateFile must fail so
+	// the following insert at offset 0:0 is aborted instead of concatenating a
+	// second JSON array onto an existing file; recomputing the action will then
+	// read and append to the existing file cleanly.
+	overwrite := false
+	ignoreIfExists := false
 	insert := protocol.TextEdit{
 		Range:   protocol.Range{},
 		NewText: updatedText,
@@ -398,9 +407,12 @@ func exceptionsWorkspaceEdit(
 	return &protocol.WorkspaceEdit{
 		DocumentChanges: []protocol.DocumentChange{
 			&protocol.CreateFile{
-				Kind:    string(protocol.ResourceOperationKindCreate),
-				URI:     uri.URI(targetURI),
-				Options: &protocol.CreateFileOptions{IgnoreIfExists: &ignoreIfExists},
+				Kind: string(protocol.ResourceOperationKindCreate),
+				URI:  uri.URI(targetURI),
+				Options: &protocol.CreateFileOptions{
+					Overwrite:      &overwrite,
+					IgnoreIfExists: &ignoreIfExists,
+				},
 			},
 			&protocol.TextDocumentEdit{
 				TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
@@ -413,10 +425,10 @@ func exceptionsWorkspaceEdit(
 	}, true
 }
 
-// watchExceptionsFile watches exceptionsPath (via its parent directory so
-// atomic editor saves and newly created files are caught) and invokes onChange
-// whenever the file is created, modified, renamed, or deleted. It stops cleanly
-// when ctx is cancelled.
+// watchExceptionsFile watches exceptionsPath (both its own parent directory and,
+// when exceptionsPath is a symlink, its resolved target's parent directory) so
+// atomic editor saves, target writes, symlink retargeting, and newly created
+// files/directories all invoke onChange. It stops cleanly when ctx is cancelled.
 func watchExceptionsFile(ctx context.Context, exceptionsPath string, onChange func()) {
 	if exceptionsPath == "" || onChange == nil {
 		return
@@ -430,13 +442,108 @@ func watchExceptionsFile(ctx context.Context, exceptionsPath string, onChange fu
 		_ = watcher.Close()
 	}()
 
-	targetDir := filepath.Dir(filepath.Clean(exceptionsPath))
-	targetBaseKey := pathKey(filepath.Base(exceptionsPath))
+	cleanLink := filepath.Clean(exceptionsPath)
+	linkDir := filepath.Dir(cleanLink)
+	linkBaseKey := pathKey(filepath.Base(cleanLink))
 
-	watchedDir, watchingParent := addClosestExistingDir(watcher, targetDir)
-	if watchedDir == "" {
+	watchedDirs := make(map[string]struct{})
+	var (
+		linkOnParent   bool
+		hasTarget      bool
+		targetPath     string
+		targetDir      string
+		targetBaseKey  string
+		targetOnParent bool
+	)
+
+	syncWatches := func() bool {
+		desired := make(map[string]struct{}, 2)
+
+		prevLinkOnParent := linkOnParent
+		prevTargetOnParent := targetOnParent
+		prevTargetPath := targetPath
+
+		linkWatchDir, lOnParent := closestExistingDir(linkDir)
+		linkOnParent = lOnParent
+		if linkWatchDir != "" {
+			desired[canonical(linkWatchDir)] = struct{}{}
+		}
+
+		resolved := resolveExceptionsTarget(cleanLink)
+		if resolved != "" && pathKey(resolved) != pathKey(cleanLink) {
+			hasTarget = true
+			targetPath = resolved
+			targetDir = filepath.Dir(resolved)
+			targetBaseKey = pathKey(filepath.Base(resolved))
+			targetWatchDir, tOnParent := closestExistingDir(targetDir)
+			targetOnParent = tOnParent
+			if targetWatchDir != "" {
+				desired[canonical(targetWatchDir)] = struct{}{}
+			}
+		} else {
+			hasTarget = false
+			targetPath = ""
+			targetDir = ""
+			targetBaseKey = ""
+			targetOnParent = false
+		}
+
+		for dir := range watchedDirs {
+			if _, keep := desired[dir]; !keep {
+				_ = watcher.Remove(dir)
+				delete(watchedDirs, dir)
+			}
+		}
+		for dir := range desired {
+			if _, already := watchedDirs[dir]; !already {
+				if err := watcher.Add(dir); err == nil {
+					watchedDirs[dir] = struct{}{}
+				}
+			}
+		}
+
+		newlyAttachedLink := !prevLinkOnParent && linkOnParent
+		newlyAttachedTarget := hasTarget && !prevTargetOnParent && targetOnParent
+		targetChanged := prevTargetPath != targetPath
+		return targetChanged || ((newlyAttachedLink || newlyAttachedTarget) && fileExists(cleanLink))
+	}
+
+	syncWatches()
+	if len(watchedDirs) == 0 {
 		logger.L().Ctx(ctx).Warning("could not find an existing ancestor directory to watch for exceptions file", helpers.String("path", exceptionsPath))
 		return
+	}
+
+	matchesFile := func(evName string) bool {
+		evBase := pathKey(filepath.Base(evName))
+		evDirKey := canonicalKey(filepath.Dir(evName))
+		if linkOnParent && evBase == linkBaseKey && evDirKey == canonicalKey(linkDir) {
+			return true
+		}
+		if hasTarget && targetOnParent && evBase == targetBaseKey && evDirKey == canonicalKey(targetDir) {
+			return true
+		}
+		if canonicalKey(evName) == canonicalKey(cleanLink) {
+			return true
+		}
+		if hasTarget && canonicalKey(evName) == canonicalKey(targetPath) {
+			return true
+		}
+		return false
+	}
+
+	matchesWatchedParentRemoval := func(ev fsnotify.Event) bool {
+		if ev.Op&(fsnotify.Remove|fsnotify.Rename) == 0 {
+			return false
+		}
+		evKey := canonicalKey(ev.Name)
+		if linkOnParent && evKey == canonicalKey(linkDir) {
+			return true
+		}
+		if hasTarget && targetOnParent && evKey == canonicalKey(targetDir) {
+			return true
+		}
+		return false
 	}
 
 	for {
@@ -451,26 +558,9 @@ func watchExceptionsFile(ctx context.Context, exceptionsPath string, onChange fu
 			if ev.Op&relevantOps == 0 {
 				continue
 			}
-			if !watchingParent {
-				// Parent directory did not exist when watching started; step
-				// closer as intermediate directories appear until we attach to
-				// targetDir itself.
-				nextDir, isTarget := addClosestExistingDir(watcher, targetDir)
-				if nextDir != "" && nextDir != watchedDir {
-					_ = watcher.Remove(watchedDir)
-					watchedDir = nextDir
-					watchingParent = isTarget
-					if watchingParent && fileExists(exceptionsPath) {
-						onChange()
-					}
-				}
-				continue
-			}
-			if pathKey(filepath.Base(ev.Name)) == targetBaseKey || canonicalKey(ev.Name) == canonicalKey(exceptionsPath) {
-				onChange()
-			} else if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 && canonicalKey(ev.Name) == canonicalKey(targetDir) {
-				_ = watcher.Remove(watchedDir)
-				watchedDir, watchingParent = addClosestExistingDir(watcher, targetDir)
+			matched := matchesFile(ev.Name) || matchesWatchedParentRemoval(ev)
+			newlyReady := syncWatches()
+			if matched || newlyReady {
 				onChange()
 			}
 		case err, ok := <-watcher.Errors:
@@ -482,14 +572,25 @@ func watchExceptionsFile(ctx context.Context, exceptionsPath string, onChange fu
 	}
 }
 
-func addClosestExistingDir(watcher *fsnotify.Watcher, targetDir string) (watched string, isTarget bool) {
-	dir := filepath.Clean(targetDir)
+func resolveExceptionsTarget(cleanLink string) string {
+	if resolved, err := filepath.EvalSymlinks(cleanLink); err == nil {
+		return resolved
+	}
+	if linkTarget, err := os.Readlink(cleanLink); err == nil {
+		if !filepath.IsAbs(linkTarget) {
+			linkTarget = filepath.Join(filepath.Dir(cleanLink), linkTarget)
+		}
+		return canonical(linkTarget)
+	}
+	return canonical(cleanLink)
+}
+
+func closestExistingDir(targetDir string) (watched string, isTarget bool) {
+	cleanTarget := filepath.Clean(targetDir)
+	dir := cleanTarget
 	for {
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
-			if err := watcher.Add(dir); err == nil {
-				return dir, dir == filepath.Clean(targetDir)
-			}
-			return "", false
+			return dir, dir == cleanTarget
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {

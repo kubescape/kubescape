@@ -224,6 +224,53 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 		require.Error(t, err)
 		assert.False(t, added)
 	})
+
+	t.Run("does not treat a framework-scoped policy as an equivalent framework-agnostic exclusion", func(t *testing.T) {
+		existing := `[
+  {
+    "name": "exclude-c-0017-mitre-only",
+    "policyType": "postureExceptionPolicy",
+    "actions": ["disable"],
+    "resources": [
+      {
+        "designatorType": "Attributes",
+        "attributes": {
+          "kind": "Pod",
+          "name": "redis",
+          "namespace": "default"
+        }
+      }
+    ],
+    "posturePolicies": [
+      {
+        "frameworkName": "MITRE",
+        "controlID": "C-0017"
+      }
+    ]
+  }
+]`
+		f := fileFinding{
+			ControlID:         "C-0017",
+			ResourceKind:      "Pod",
+			ResourceName:      "redis",
+			ResourceNamespace: "default",
+		}
+		got, added, err := appendExceptionEntry([]byte(existing), f)
+		require.NoError(t, err)
+		require.True(t, added, "framework-scoped MITRE policy must not suppress framework-agnostic Exclude action")
+
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(got), &policies))
+		require.Len(t, policies, 2)
+		assert.Equal(t, "MITRE", policies[0].PosturePolicies[0].FrameworkName)
+		assert.Equal(t, "", policies[1].PosturePolicies[0].FrameworkName)
+		assert.Equal(t, "C-0017", policies[1].PosturePolicies[0].ControlID)
+
+		// Once the framework-agnostic policy exists, a second call deduplicates.
+		_, addedAgain, err := appendExceptionEntry([]byte(got), f)
+		require.NoError(t, err)
+		assert.False(t, addedAgain, "framework-agnostic generated entry must still deduplicate")
+	})
 }
 
 func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
@@ -306,6 +353,10 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		createOp := docChanges[0].(map[string]any)
 		assert.Equal(t, "create", createOp["kind"])
 		assert.Equal(t, uriFromPath(exceptionsPath), createOp["uri"])
+		createOpts, ok := createOp["options"].(map[string]any)
+		require.True(t, ok, "CreateFile must include explicit options forbidding silent overwrite/ignore")
+		assert.Equal(t, false, createOpts["overwrite"])
+		assert.Equal(t, false, createOpts["ignoreIfExists"])
 
 		textOp := docChanges[1].(map[string]any)
 		textDoc := textOp["textDocument"].(map[string]any)
@@ -317,6 +368,84 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		newText := edits[0].(map[string]any)["newText"].(string)
 		var policies []armotypes.PostureExceptionPolicy
 		require.NoError(t, json.Unmarshal([]byte(newText), &policies))
+		require.Len(t, policies, 1)
+		assert.Equal(t, "C-0017", policies[0].PosturePolicies[0].ControlID)
+	})
+
+	t.Run("file creation race fails CreateFile cleanly and recomputed action appends validly", func(t *testing.T) {
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {makeFinding()}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{
+						"documentChanges":    true,
+						"resourceOperations": []string{"create"},
+					},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		// 1. Compute Exclude action while exceptions.json does not exist yet.
+		staleResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, staleResp["error"])
+		staleActions := staleResp["result"].([]any)
+		require.Len(t, staleActions, 1)
+		staleDocChanges := staleActions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
+
+		// 2. Race: another process creates exceptions.json before the edit applies.
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+
+		// 3. Per LSP 3.17, applying CreateFile without ignoreIfExists/overwrite on an
+		// existing file MUST fail and abort the WorkspaceEdit so the file is untouched.
+		err := applyWorkspaceDocumentChanges(t, staleDocChanges)
+		require.Error(t, err, "stale CreateFile must fail when file already exists instead of concatenating JSON arrays")
+		afterAbort, readErr := os.ReadFile(exceptionsPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, "[]\n", string(afterAbort), "existing exceptions.json must remain uncorrupted")
+
+		// 4. Recomputing the action now reads the existing file and appends cleanly.
+		freshResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, freshResp["error"])
+		freshActions := freshResp["result"].([]any)
+		require.Len(t, freshActions, 1)
+		freshDocChanges := freshActions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
+		require.Len(t, freshDocChanges, 1, "recomputed edit for existing file must not emit CreateFile")
+
+		require.NoError(t, applyWorkspaceDocumentChanges(t, freshDocChanges))
+		finalBytes, readErr := os.ReadFile(exceptionsPath)
+		require.NoError(t, readErr)
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal(finalBytes, &policies))
 		require.Len(t, policies, 1)
 		assert.Equal(t, "C-0017", policies[0].PosturePolicies[0].ControlID)
 	})
@@ -491,6 +620,83 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		assert.Equal(t, "already-in-buffer", policies[0].Name)
 		assert.Equal(t, "C-0017", policies[1].PosturePolicies[0].ControlID)
 	})
+
+	t.Run("resolves unsaved open exceptions buffer through symlink alias", func(t *testing.T) {
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		targetDir, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+
+		realExceptionsPath := filepath.Join(targetDir, "real-exceptions.json")
+		require.NoError(t, os.WriteFile(realExceptionsPath, []byte("[]\n"), 0o600))
+		linkExceptionsPath := filepath.Join(dir, "exceptions.json")
+		require.NoError(t, os.Symlink(realExceptionsPath, linkExceptionsPath))
+
+		// Configure the LSP server with the symlink path while the editor opens the
+		// real target path with unsaved changes.
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {makeFinding()}},
+			}, nil
+		}, nil, Options{ExceptionsPath: linkExceptionsPath})
+		s.dir = dir
+
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{"documentChanges": true},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		realURI := uriFromPath(realExceptionsPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		unsavedReal := `[
+  {
+    "name": "unsaved-via-real-path",
+    "policyType": "postureExceptionPolicy",
+    "actions": ["disable"],
+    "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod", "name": "redis", "namespace": "default"}}],
+    "posturePolicies": [{"controlID": "C-0013"}]
+  }
+]
+`
+		openDocText(s, realURI, 5, unsavedReal)
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		resp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, resp["error"])
+		actions := resp["result"].([]any)
+		require.Len(t, actions, 1)
+
+		docChanges := actions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
+		require.Len(t, docChanges, 1)
+		textDoc := docChanges[0].(map[string]any)["textDocument"].(map[string]any)
+		assert.Equal(t, realURI, textDoc["uri"], "edit must target the open alias document's URI")
+		assert.Equal(t, float64(5), textDoc["version"], "edit must carry the open alias document's version")
+
+		patched := applyTestEdits(unsavedReal, docChanges[0].(map[string]any)["edits"].([]any))
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(patched), &policies))
+		require.Len(t, policies, 2, "must preserve unsaved entry from the symlink target buffer")
+		assert.Equal(t, "unsaved-via-real-path", policies[0].Name)
+		assert.Equal(t, "C-0017", policies[1].PosturePolicies[0].ControlID)
+	})
 }
 
 func TestExceptionsFileTriggersRescan(t *testing.T) {
@@ -558,6 +764,84 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 		case <-changed:
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for exceptions watcher callback after creating subdirectory and file")
+		}
+	})
+
+	t.Run("watcher detects external writes to symlink target in another directory and symlink retargeting", func(t *testing.T) {
+		linkDir, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		targetDirA, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		targetDirB, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+
+		targetA := filepath.Join(targetDirA, "shared-exceptions.json")
+		targetB := filepath.Join(targetDirB, "retargeted-exceptions.json")
+		require.NoError(t, os.WriteFile(targetA, []byte("[]\n"), 0o600))
+		require.NoError(t, os.WriteFile(targetB, []byte("[]\n"), 0o600))
+
+		linkPath := filepath.Join(linkDir, "exceptions.json")
+		require.NoError(t, os.Symlink(targetA, linkPath))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		changed := make(chan struct{}, 16)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			watchExceptionsFile(ctx, linkPath, func() {
+				select {
+				case changed <- struct{}{}:
+				default:
+				}
+			})
+		}()
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+
+		drain := func() {
+			for {
+				select {
+				case <-changed:
+				default:
+					return
+				}
+			}
+		}
+
+		time.Sleep(50 * time.Millisecond)
+		drain()
+
+		// 1. Direct write to the symlink target in another directory triggers callback.
+		require.NoError(t, os.WriteFile(targetA, []byte("[ ]\n"), 0o600))
+		select {
+		case <-changed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for watcher callback after writing symlink target in another directory")
+		}
+
+		// 2. Retarget the symlink to targetB in a third directory (atomic temp-link
+		// rename, as `ln -sfn` / editors do on POSIX filesystems).
+		time.Sleep(50 * time.Millisecond)
+		drain()
+		tmpLink := filepath.Join(linkDir, "exceptions.json.tmp")
+		require.NoError(t, os.Symlink(targetB, tmpLink))
+		require.NoError(t, os.Rename(tmpLink, linkPath))
+		select {
+		case <-changed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for watcher callback after retargeting symlink")
+		}
+
+		// 3. Writing to the newly retargeted targetB also triggers callback.
+		time.Sleep(50 * time.Millisecond)
+		drain()
+		require.NoError(t, os.WriteFile(targetB, []byte("[] \n"), 0o600))
+		select {
+		case <-changed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for watcher callback after writing retargeted symlink target")
 		}
 	})
 }
@@ -740,4 +1024,54 @@ func offsetForPos(lines []lineSpan, line, char int) int {
 		off += char
 	}
 	return off
+}
+
+// applyWorkspaceDocumentChanges simulates an LSP 3.17 client applying
+// WorkspaceEdit.documentChanges atomically: CreateFile fails if the file
+// already exists and neither overwrite nor ignoreIfExists is true, aborting
+// subsequent TextDocumentEdits.
+func applyWorkspaceDocumentChanges(t *testing.T, docChanges []any) error {
+	t.Helper()
+	for _, raw := range docChanges {
+		op := raw.(map[string]any)
+		if op["kind"] == "create" {
+			p, err := pathFromURI(op["uri"].(string))
+			if err != nil {
+				return err
+			}
+			opts, _ := op["options"].(map[string]any)
+			overwrite, _ := opts["overwrite"].(bool)
+			ignoreIfExists, _ := opts["ignoreIfExists"].(bool)
+			if fileExists(p) {
+				if overwrite {
+					if err := os.WriteFile(p, nil, 0o600); err != nil {
+						return err
+					}
+					continue
+				}
+				if ignoreIfExists {
+					continue
+				}
+				return os.ErrExist
+			}
+			if err := os.WriteFile(p, nil, 0o600); err != nil {
+				return err
+			}
+			continue
+		}
+		textDoc := op["textDocument"].(map[string]any)
+		p, err := pathFromURI(textDoc["uri"].(string))
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		updated := applyTestEdits(string(data), op["edits"].([]any))
+		if err := os.WriteFile(p, []byte(updated), 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
 }

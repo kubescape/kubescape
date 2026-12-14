@@ -137,6 +137,30 @@ func (s *documentStore) get(path string) (document, bool) {
 	return d, ok
 }
 
+// getByCanonical looks up an open document by lexical path first, and if not
+// found, matches any open document whose path resolves to the same canonical
+// (symlink-resolved) path. When multiple aliases are open, the most recently
+// opened buffer is returned deterministically.
+func (s *documentStore) getByCanonical(path string) (document, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d, ok := s.docs[pathKey(path)]; ok {
+		return d, true
+	}
+	target := canonicalKey(path)
+	var matched document
+	found := false
+	for _, d := range s.docs {
+		if canonicalKey(d.path) == target {
+			if !found || d.openID > matched.openID {
+				matched = d
+				found = true
+			}
+		}
+	}
+	return matched, found
+}
+
 // snapshot returns the open documents.
 func (s *documentStore) snapshot() []document {
 	s.mu.Lock()

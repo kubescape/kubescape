@@ -221,7 +221,7 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 				findings,
 				params,
 				s.exceptionsPath,
-				s.docs.get,
+				s.docs.getByCanonical,
 				useDocChanges,
 				supportsCreate,
 			)
