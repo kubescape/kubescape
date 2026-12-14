@@ -3,14 +3,17 @@ package core
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -1640,4 +1643,241 @@ func TestFindUnanchoredImageExceptionPatterns(t *testing.T) {
 		{policy: "regex-tricky", targetIndex: 0, field: "imageName", pattern: "^nginx\\$"},
 		{policy: "#4", targetIndex: 0, field: "imageTag", pattern: "latest$"},
 	}, got)
+}
+
+func buildSyntheticTarLayer(t testing.TB, filename string, payload []byte) []byte {
+	t.Helper()
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name: filename,
+		Mode: 0o600,
+		Size: int64(len(payload)),
+	}))
+	if len(payload) > 0 {
+		_, err := tw.Write(payload)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, err := gw.Write(tarBuf.Bytes())
+	require.NoError(t, err)
+	require.NoError(t, gw.Close())
+	return gzBuf.Bytes()
+}
+
+func buildSyntheticOCITarball(t testing.TB, outPath string, layers [][]byte) {
+	t.Helper()
+	indexBody, _, _, _, _, blobs := ociLayoutContentWithLayers(layers...)
+	members := []tarMember{
+		{name: "oci-layout", body: []byte(`{"imageLayoutVersion":"1.0.0"}`)},
+		{name: "index.json", body: indexBody},
+	}
+	for digest, body := range blobs {
+		members = append(members, tarMember{name: blobEntry(digest), body: body})
+	}
+	f, err := os.Create(outPath)
+	require.NoError(t, err)
+	tw := tar.NewWriter(f)
+	for _, m := range members {
+		require.NoError(t, tw.WriteHeader(&tar.Header{
+			Name: m.name,
+			Mode: 0o644,
+			Size: int64(len(m.body)),
+		}))
+		_, err := tw.Write(m.body)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	require.NoError(t, f.Close())
+}
+
+func TestValidateLayerStream_GzipBombExceedsBudget(t *testing.T) {
+	// 2 MiB of zeros compresses to a few KiB in gzip, simulating a decompression bomb.
+	zeros := make([]byte, 2<<20)
+	layer := buildSyntheticTarLayer(t, "zeros.bin", zeros)
+	require.Less(t, len(layer), 32<<10)
+
+	budget := &imageClassifyBudget{
+		ctx:        context.Background(),
+		maxBytes:   1 << 20, // 1 MiB budget < 2 MiB payload
+		maxEntries: defaultImageClassifyMaxEntries,
+		maxLayers:  defaultImageClassifyMaxLayers,
+	}
+	err := validateLayerStreamWithBudget(bytes.NewReader(layer), budget)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "budget exceeded")
+}
+
+type repeatingTarEntriesReader struct {
+	block     [512]byte
+	remaining int
+	offset    int
+}
+
+func newRepeatingTarEntriesReader(count int) *repeatingTarEntriesReader {
+	var hdrBuf bytes.Buffer
+	tw := tar.NewWriter(&hdrBuf)
+	_ = tw.WriteHeader(&tar.Header{Name: "a", Mode: 0o644, Size: 0})
+	// Grab only the 512-byte header block (without EOF zero blocks).
+	var block [512]byte
+	copy(block[:], hdrBuf.Bytes()[:512])
+	return &repeatingTarEntriesReader{
+		block:     block,
+		remaining: count,
+	}
+}
+
+func (r *repeatingTarEntriesReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := 0
+	for len(p) > 0 && r.remaining > 0 {
+		chunk := copy(p, r.block[r.offset:])
+		p = p[chunk:]
+		n += chunk
+		r.offset += chunk
+		if r.offset == len(r.block) {
+			r.offset = 0
+			r.remaining--
+		}
+	}
+	return n, nil
+}
+
+func TestWalkLayerTar_ExceedsMaxEntriesBudget(t *testing.T) {
+	// Stream 2,000,000 zero-byte tar entries without allocating a large buffer;
+	// walkLayerTarWithBudget must abort as soon as defaultImageClassifyMaxEntries (1M) is exceeded.
+	budget, cancel := newImageClassifyBudget(context.Background(), 0)
+	defer cancel()
+
+	err := walkLayerTarWithBudget(newRepeatingTarEntriesReader(2_000_000), budget)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "tar entry budget exceeded")
+}
+
+func TestValidateLayerStream_ZstdHugeWindowRejected(t *testing.T) {
+	// Zstandard frame header: magic (0x28b52ffd), FHD=0x00 (window descriptor present),
+	// Window_Descriptor=0xf8 (exponent=31 => 4 TiB window, exceeding 128 MiB cap).
+	hugeWindowFrame := []byte{
+		0x28, 0xb5, 0x2f, 0xfd,
+		0x00,
+		0xf8,
+		0x01, 0x00, 0x00,
+	}
+	budget, cancel := newImageClassifyBudget(context.Background(), 0)
+	defer cancel()
+
+	err := validateLayerStreamWithBudget(bytes.NewReader(hugeWindowFrame), budget)
+	require.Error(t, err)
+}
+
+func TestIsOCILayoutTarball_50LayersOpenedOnce(t *testing.T) {
+	layers := make([][]byte, 50)
+	for i := range layers {
+		layers[i] = buildSyntheticTarLayer(t, "file-"+strconv.Itoa(i)+".txt", []byte("layer-"+strconv.Itoa(i)))
+	}
+	archivePath := filepath.Join(t.TempDir(), "oci-50-layers.tar")
+	buildSyntheticOCITarball(t, archivePath, layers)
+
+	origOpen := openLocalRegularFileFunc
+	t.Cleanup(func() { openLocalRegularFileFunc = origOpen })
+
+	openCount := 0
+	openLocalRegularFileFunc = func(p string) (*os.File, error) {
+		if filepath.Clean(p) == filepath.Clean(archivePath) {
+			openCount++
+		}
+		return origOpen(p)
+	}
+
+	assert.True(t, isOCILayoutTarball(archivePath))
+	assert.Equal(t, 1, openCount, "50-layer OCI tarball must be opened exactly once")
+}
+
+func TestIsOCILayoutTarball_DuplicateLayerOverlayAndBudgetCap(t *testing.T) {
+	layer := buildSyntheticTarLayer(t, "hello.txt", []byte("hello-world"))
+	indexBody, _, _, _, _, blobs := ociLayoutContentWithLayers(layer)
+
+	var layerDigest string
+	for digest := range blobs {
+		if len(blobs[digest]) == len(layer) && bytes.Equal(blobs[digest], layer) {
+			layerDigest = digest
+			break
+		}
+	}
+	require.NotEmpty(t, layerDigest)
+
+	// Write a shorter invalid prefix first, then overlay the valid layer on top
+	// (no-truncate overlay replaces it completely when len(valid) >= len(prefix)).
+	archivePath := filepath.Join(t.TempDir(), "dup-layer.tar")
+	members := []tarMember{
+		{name: "oci-layout", body: []byte(`{"imageLayoutVersion":"1.0.0"}`)},
+		{name: "index.json", body: indexBody},
+	}
+	for digest, body := range blobs {
+		if digest == layerDigest {
+			members = append(members,
+				tarMember{name: blobEntry(digest), body: []byte("corrupt")},
+				tarMember{name: blobEntry(digest), body: body},
+			)
+		} else {
+			members = append(members, tarMember{name: blobEntry(digest), body: body})
+		}
+	}
+	writeTarOrdered(t, archivePath, members)
+
+	assert.True(t, isOCILayoutTarball(archivePath), "duplicate layer overlay must succeed")
+
+	// With KS_IMAGE_CLASSIFY_MAX_BYTES smaller than the layer, duplicate handling must fail closed.
+	t.Setenv(envImageClassifyMaxBytes, "16")
+	assert.False(t, isOCILayoutTarball(archivePath), "duplicate layer exceeding budget must fail closed")
+}
+
+func TestImageClassifyCache_MemoizesByPathSizeMtime(t *testing.T) {
+	layer := buildSyntheticTarLayer(t, "hello.txt", []byte("cached-layer"))
+	archivePath := filepath.Join(t.TempDir(), "cached.tar")
+	buildSyntheticOCITarball(t, archivePath, [][]byte{layer})
+
+	origOpen := openLocalRegularFileFunc
+	t.Cleanup(func() { openLocalRegularFileFunc = origOpen })
+
+	openCount := 0
+	openLocalRegularFileFunc = func(p string) (*os.File, error) {
+		if filepath.Clean(p) == filepath.Clean(archivePath) {
+			openCount++
+		}
+		return origOpen(p)
+	}
+
+	ctx := withImageClassifyCache(context.Background())
+	assert.True(t, isOCILayoutTarballWithCtx(ctx, archivePath))
+	assert.True(t, isOCILayoutTarballWithCtx(ctx, archivePath))
+	assert.True(t, isOCILayoutTarballWithCtx(ctx, filepath.Clean(archivePath)))
+	assert.Equal(t, 1, openCount, "repeated classification within same ScanImageContext must hit memoization cache")
+
+	// Updating mtime invalidates the cache key.
+	future := time.Now().Add(time.Minute)
+	require.NoError(t, os.Chtimes(archivePath, future, future))
+	assert.True(t, isOCILayoutTarballWithCtx(ctx, archivePath))
+	assert.Equal(t, 2, openCount, "mtime change must invalidate memoization cache")
+}
+
+func BenchmarkIsOCILayoutTarball_20Layers(b *testing.B) {
+	layers := make([][]byte, 20)
+	for i := range layers {
+		layers[i] = buildSyntheticTarLayer(b, "file-"+strconv.Itoa(i)+".txt", []byte("benchmark-layer-"+strconv.Itoa(i)))
+	}
+	archivePath := filepath.Join(b.TempDir(), "bench-20-layers.tar")
+	buildSyntheticOCITarball(b, archivePath, layers)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !isOCILayoutTarball(archivePath) {
+			b.Fatal("expected valid 20-layer OCI tarball")
+		}
+	}
 }
