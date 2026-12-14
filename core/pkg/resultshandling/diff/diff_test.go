@@ -963,6 +963,8 @@ func TestCompute_KustomizeDirectoryIsNotASourcePath(t *testing.T) {
 		{"file in the directory", resourceSourceInfo{Path: "/repo", RelativePath: "overlay/pod.yaml", FileType: kustomize, KustomizeDirectoryName: "/repo/overlay"}, "overlay/pod.yaml"},
 		{"file in a base", resourceSourceInfo{Path: "/repo", RelativePath: "base/pod.yaml", FileType: kustomize, KustomizeDirectoryName: "/repo/overlay"}, "base/pod.yaml"},
 		{"file named like the directory", resourceSourceInfo{Path: "/repo", RelativePath: "overlay", FileType: kustomize, KustomizeDirectoryName: "/repo/apps/overlay"}, "overlay"},
+		{"file whose path is how the directory ends", resourceSourceInfo{Path: "/real/repo", RelativePath: "base/pod.yaml", FileType: kustomize, KustomizeDirectoryName: "/real/repo/apps/base/pod.yaml"}, "base/pod.yaml"},
+		{"file whose path is how a directory reached through a symlink ends", resourceSourceInfo{Path: "/real/repo", RelativePath: "base/pod.yaml", FileType: kustomize, KustomizeDirectoryName: "/alias/repo/apps/base/pod.yaml"}, "base/pod.yaml"},
 		{"file with no directory recorded", resourceSourceInfo{Path: "/repo", RelativePath: "base/pod.yaml", FileType: kustomize}, "base/pod.yaml"},
 		{"plain manifest", resourceSourceInfo{Path: "/repo", RelativePath: "pod.yaml", FileType: "YAML"}, "pod.yaml"},
 	}

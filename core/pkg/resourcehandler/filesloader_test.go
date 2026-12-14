@@ -2241,6 +2241,32 @@ spec:
 	})
 }
 
+// The root has its symlinks resolved and the scan path does not. The directory is
+// recorded under the same root as the relative path, or kubescape diff could not
+// tell the directory apps/base/pod.yaml from the file base/pod.yaml in it.
+func TestGetResourcesFromPath_KustomizeDirectoryReachedThroughSymlink(t *testing.T) {
+	repoRoot := newRepoWithUnusableGitMetadata(t, "base/pod.yaml")
+	const overlay = "apps/base/pod.yaml"
+	overlayDir := filepath.Join(repoRoot, filepath.FromSlash(overlay))
+	require.NoError(t, os.MkdirAll(overlayDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "base", "kustomization.yaml"), []byte("resources:\n- pod.yaml\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "kustomization.yaml"), []byte("resources:\n- ../../../base\n"), 0o600))
+
+	link := filepath.Join(t.TempDir(), "linked-repo")
+	if err := os.Symlink(repoRoot, link); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	sources, workloads, _, err := getResourcesFromPath(context.Background(), filepath.Join(link, filepath.FromSlash(overlay)), cautils.HelmValueOptions{}, nil)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	source := sources[workloads[0].GetID()]
+	assert.Equal(t, repoRoot, source.Path)
+	assert.Equal(t, "base/pod.yaml", filepath.ToSlash(source.RelativePath))
+	assert.Equal(t, overlayDir, source.KustomizeDirectoryName)
+}
+
 // kubescape diff recognizes a resource with no known file by these fields.
 func TestGetResourcesFromPath_KustomizeResourceWithNoOriginFileReportsItsDirectory(t *testing.T) {
 	for _, directory := range []string{"overlay", "."} {
