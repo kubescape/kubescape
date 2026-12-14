@@ -600,6 +600,59 @@ func TestFindWorkloadsByPackageSourceMatchSeparatesSameContainerNamespaces(t *te
 	require.Equal(t, "yes", item.Loaded)
 }
 
+// A selected copy whose PURL omits the namespace, as a report may record it,
+// must not admit every same-name package in the container: a finding that
+// names a different namespace is still a different package, not a copy.
+func TestFindWorkloadsByPackageSourceMatchOmittedNamespaceStaysNarrow(t *testing.T) {
+	selected := wtffMatch("CVE-a", "High", "common", "")
+	selected.Artifact.Version = "1"
+	selected.Artifact.Type = "maven"
+	selected.Artifact.PURL = "pkg:maven/common@1"
+	selected.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-a"}}
+
+	foreign := wtffMatch("CVE-b", "High", "common", "")
+	foreign.Artifact.Version = "1"
+	foreign.Artifact.Type = "maven"
+	foreign.Artifact.PURL = "pkg:maven/group-b/common@1"
+	foreign.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-b"}}
+
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", selected, foreign),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "source-a"})
+	require.Equal(t, 1, out.Total)
+	item := findWorkloadByName(t, out, "web")
+	require.Equal(t, 1, item.Vulnerabilities, "the other namespace's package is not a copy")
+}
+
+// The filtered report can record the same installed package without a PURL
+// namespace where the image report names one. That copy must still attach its
+// loaded state to the selected package's row.
+func TestFindWorkloadsByPackageSourceMatchAdmitsNamespaceOmittedCopy(t *testing.T) {
+	imageCopy := wtffMatch("CVE-2026-2000", "Critical", "libssl3", "")
+	imageCopy.Artifact.Version = "3.0.11"
+	imageCopy.Artifact.Type = "deb"
+	imageCopy.Artifact.PURL = "pkg:deb/debian/libssl3@3.0.11"
+	imageCopy.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "openssl"}}
+
+	filteredCopy := wtffMatch("CVE-2026-2000", "Critical", "libssl3", "")
+	filteredCopy.Artifact.Version = "3.0.11"
+	filteredCopy.Artifact.Type = "deb"
+	filteredCopy.Artifact.PURL = "pkg:deb/libssl3@3.0.11"
+
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", filteredCopy),
+		imageReport("sha-web", imageCopy),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "openssl"})
+	require.Equal(t, 1, out.Total)
+	item := findWorkloadByName(t, out, "web")
+	require.Equal(t, "yes", item.Loaded)
+	require.Equal(t, 1, item.Vulnerabilities)
+}
+
 // completion alone says the container was watched from its start, not that the
 // profile had finished learning, so a package missing from such a filtered
 // report stays unknown rather than being reported as not loaded.

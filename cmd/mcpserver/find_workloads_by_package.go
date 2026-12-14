@@ -182,12 +182,18 @@ func purlNamespace(purl string) string {
 }
 
 // copyNamespaces tracks the purl namespaces of the selected artifacts that a
-// finding with the same package copy key may correspond to. A finding with an
-// empty namespace is admitted when any selected copy also lacks one, so a
-// report that only names the package can still attach its loaded state.
+// finding with the same package copy key may correspond to. A finding whose
+// PURL names no namespace is admitted when any selected copy exists, so a
+// report that only names the package can still attach its loaded state; one
+// that names a different namespace is a different package, not a copy.
 func copyNamespacesAdmit(selected map[string]bool, purl string) bool {
-	ns := purlNamespace(purl)
-	return selected[ns] || selected[""]
+	if len(selected) == 0 {
+		return false
+	}
+	if ns := purlNamespace(purl); ns != "" {
+		return selected[ns]
+	}
+	return true
 }
 
 // installedPackagesMatching returns the artifacts that the stored reports
