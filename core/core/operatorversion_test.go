@@ -545,3 +545,33 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 		assert.Contains(t, err.Error(), "found v0.2.224 in namespace \"kubescape\"")
 	})
 }
+
+func TestCheckOperatorVersionWithClient_ListNotFoundBypassesCheck(t *testing.T) {
+	ctx := context.Background()
+	dyn := newFakeDeployClient().(*dynamicfake.FakeDynamicClient)
+	_, err := dyn.Resource(operatorDeploymentGVR).Namespace("kubescape").Create(ctx, &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":      "op",
+				"namespace": "kubescape",
+				"labels": map[string]any{
+					"app":                       "operator",
+					"app.kubernetes.io/version": "v0.1.0",
+				},
+			},
+		},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	calls := 0
+	dyn.PrependReactor("list", "deployments", func(clienttesting.Action) (bool, runtime.Object, error) {
+		calls++
+		return calls == 1, nil, apierrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "deployments"}, "")
+	})
+
+	err = CheckOperatorVersionWithClient(ctx, dyn, "kubescape", "v0.2.240")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "found v0.1.0")
+}
