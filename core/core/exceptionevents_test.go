@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,11 +44,8 @@ func allowAll(string) authorizationv1.SubjectAccessReviewStatus {
 	return authorizationv1.SubjectAccessReviewStatus{Allowed: true}
 }
 
-// pollGoroutineCount waits until cond returns true, giving the scheduler and
-// background goroutines time to settle. A plain poll loop is used instead of
-// require.Eventually because the latter's internal timer goroutines perturb the
-// goroutine count this test asserts on.
-func pollGoroutineCount(timeout time.Duration, cond func() bool) bool {
+// pollUntil waits up to timeout for cond to return true.
+func pollUntil(timeout time.Duration, cond func() bool) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if cond() {
@@ -58,33 +56,85 @@ func pollGoroutineCount(timeout time.Duration, cond func() bool) bool {
 	return cond()
 }
 
+const (
+	broadcasterLoopFrame = "k8s.io/apimachinery/pkg/watch.(*Broadcaster).loop"
+	eventWatcherFrame    = "k8s.io/client-go/tools/record.(*eventBroadcasterImpl).StartEventWatcher"
+)
+
+// countStackGoroutines counts active goroutines whose stack trace contains
+// frame. Unlike runtime.NumGoroutine(), it ignores unrelated goroutines
+// started or winding down in other tests within the same package process.
+func countStackGoroutines(frame string) int {
+	buf := make([]byte, 1<<18)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), frame)
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
 // TestSecurityExceptionEventRecorderShutdownStopsWatcher verifies that the
 // event broadcaster created by newSecurityExceptionEventRecorderWithClient is
 // shut down when the caller invokes the returned shutdown closure. Before the
-// shutdown closure existed, the broadcaster's StartEventWatcher goroutine was
-// leaked on every scan against a live cluster, growing unbounded in
-// long-running modes like httphandler.
+// shutdown closure existed, the broadcaster's StartEventWatcher and
+// Broadcaster.loop goroutines were leaked on every scan against a live cluster,
+// growing unbounded in long-running modes like httphandler.
+//
+// The assertions observe both sink writes and scoped goroutine stacks rather
+// than process-wide runtime.NumGoroutine(), so unrelated goroutines left over
+// from earlier tests cannot flake the count, while still catching partial
+// cleanup that stops only the sink watcher without shutting down the
+// broadcaster's distribution loop.
 func TestSecurityExceptionEventRecorderShutdownStopsWatcher(t *testing.T) {
-	baseline := runtime.NumGoroutine()
+	baselineBroadcasters := countStackGoroutines(broadcasterLoopFrame)
+	baselineWatchers := countStackGoroutines(eventWatcherFrame)
 
-	recorder, shutdown := newSecurityExceptionEventRecorderWithClient(context.Background(), fakeClientWithEventsAccess(allowAll, nil, nil))
+	client := fakeClientWithEventsAccess(allowAll, nil, nil)
+
+	recorder, shutdown := newSecurityExceptionEventRecorderWithClient(context.Background(), client)
 	require.NotNil(t, recorder, "a recorder must be returned for a valid client")
 	require.NotNil(t, shutdown, "a shutdown closure must be returned for a valid client")
 
+	// Events reach the fake client only after the broadcaster's watcher
+	// goroutine consumes them, so a write proves the watcher is running.
+	eventWrites := func() int {
+		writes := 0
+		for _, action := range client.Actions() {
+			if action.GetResource().Resource != "events" {
+				continue
+			}
+			if verb := action.GetVerb(); verb == "create" || verb == "patch" {
+				writes++
+			}
+		}
+		return writes
+	}
+
 	recorder.Eventf(&corev1.ObjectReference{}, corev1.EventTypeWarning, "TestReason", "a test event")
 
-	// The broadcaster runs a distribution loop and a StartEventWatcher
-	// goroutine, so the count must rise above the baseline.
-	require.True(t, pollGoroutineCount(2*time.Second, func() bool {
-		return runtime.NumGoroutine() > baseline
+	require.True(t, pollUntil(2*time.Second, func() bool {
+		return eventWrites() > 0
 	}), "the event watcher goroutine must be running")
 
 	shutdown()
 
-	// Both goroutines must terminate after Shutdown, restoring the baseline.
-	require.True(t, pollGoroutineCount(2*time.Second, func() bool {
-		return runtime.NumGoroutine() <= baseline
+	require.True(t, pollUntil(2*time.Second, func() bool {
+		return countStackGoroutines(broadcasterLoopFrame) <= baselineBroadcasters
+	}), "the broadcaster distribution goroutine must stop after shutdown")
+	require.True(t, pollUntil(2*time.Second, func() bool {
+		return countStackGoroutines(eventWatcherFrame) <= baselineWatchers
 	}), "the event watcher goroutine must stop after shutdown")
+
+	// A watcher that was not stopped would still deliver the next event.
+	writesAtShutdown := eventWrites()
+	recorder.Eventf(&corev1.ObjectReference{}, corev1.EventTypeWarning, "AfterShutdown", "an event after shutdown")
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		require.Equal(t, writesAtShutdown, eventWrites(), "the event watcher goroutine must stop after shutdown")
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func TestSecurityExceptionEventRecorderWithNilClient(t *testing.T) {

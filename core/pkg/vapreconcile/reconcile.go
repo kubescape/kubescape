@@ -50,6 +50,10 @@ var ErrForbidden = errors.New("not permitted to list ValidatingAdmissionPolicy r
 // selector is needed. A cluster without the API returns ErrUnsupported, and
 // credentials that may not list it ErrForbidden.
 func Collect(ctx context.Context, k8s *k8sinterface.KubernetesApi) ([]unstructured.Unstructured, []unstructured.Unstructured, error) {
+	if k8s == nil || k8s.DynamicClient == nil {
+		return nil, nil, ErrUnsupported
+	}
+
 	version, err := resolveVersion(k8s.DiscoveryClient)
 	if err != nil {
 		return nil, nil, err
