@@ -166,16 +166,32 @@ func filterAnalysis(a *webhookcoverage.Analysis, opts filterOptions) (*webhookco
 	return out, nil
 }
 
-// matchesWorkloadFilter reports whether wl matches a "Name" or "Kind/Name"
-// filter. The kind may be any short name or plural kubectl accepts (deploy/web,
-// deployments/web), so it selects the same workloads as Deployment/web.
+// matchesWorkloadFilter reports whether wl matches a "Name",
+// "Kind/Name", or "Kind.Group/Name" filter.
+// The kind may be a supported kubectl short name or plural.
 func matchesWorkloadFilter(wl webhookcoverage.WorkloadAnalysis, filterLower string) bool {
 	kind, name, hasKind := strings.Cut(filterLower, "/")
 	if !hasKind {
 		return strings.ToLower(wl.Name) == strings.TrimSpace(filterLower)
 	}
-	kind = cautils.NormalizeWorkloadKind(strings.TrimSpace(kind))
-	return strings.EqualFold(wl.Kind, kind) && strings.ToLower(wl.Name) == strings.TrimSpace(name)
+
+	kind = strings.TrimSpace(kind)
+	kind, group, hasGroup := strings.Cut(kind, ".")
+
+	if hasGroup {
+		if group == "" {
+			return false
+		}
+
+		apiGroup, _, hasVersion := strings.Cut(wl.APIVersion, "/")
+		if !hasVersion || !strings.EqualFold(apiGroup, group) {
+			return false
+		}
+	}
+
+	kind = cautils.NormalizeWorkloadKind(kind)
+	return strings.EqualFold(wl.Kind, kind) &&
+		strings.ToLower(wl.Name) == strings.TrimSpace(name)
 }
 
 func matchesWebhookFilter(config, webhook, filterLower string) bool {

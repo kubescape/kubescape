@@ -102,7 +102,7 @@ func newCoverageCmd() *cobra.Command {
 	cmd.Flags().StringSliceVarP(&flags.webhooks, "webhooks", "w", nil, "Additional YAML/JSON files or directories containing webhook configurations and Namespace manifests")
 	cmd.Flags().BoolVar(&flags.cluster, "cluster", false, "Collect webhook configurations, namespaces, and workloads from the active Kubernetes cluster")
 	cmd.Flags().StringVarP(&flags.namespace, "namespace", "n", "", "Filter workloads to a specific namespace")
-	cmd.Flags().StringVar(&flags.workload, "workload", "", "Filter workloads by name or kind/name (e.g. Deployment/web)")
+	cmd.Flags().StringVar(&flags.workload, "workload", "", "Filter workloads by name, kind/name, or kind.group/name (e.g. Deployment/web, deployment.apps/web)")
 	cmd.Flags().StringVar(&flags.webhook, "webhook", "", "Filter results by configuration name, webhook name, or config/webhook")
 	cmd.Flags().StringVar(&flags.verdict, "verdict", "", fmt.Sprintf("Filter displayed results by verdict: %s (does not suppress --fail-on-* gates)", strings.Join(validVerdicts, ", ")))
 	cmd.Flags().BoolVar(&flags.failOnNotMatched, "fail-on-not-matched", false, "Exit non-zero if any result in scope has verdict not_matched (evaluated before --verdict display filtering)")

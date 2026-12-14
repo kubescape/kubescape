@@ -83,3 +83,66 @@ func TestFilterAnalysis_FilterThatSelectsNothingIsAnError(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, got.Webhooks, 1)
 }
+
+func TestFilterAnalysis_GroupQualifiedWorkloadFilter(t *testing.T) {
+	analysis := &webhookcoverage.Analysis{
+		SubjectsComplete: true,
+		Workloads: []webhookcoverage.WorkloadAnalysis{
+			{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "prod", Name: "web"},
+			{APIVersion: "apps/v1", Kind: "StatefulSet", Namespace: "prod", Name: "web"},
+			{APIVersion: "batch/v1", Kind: "Job", Namespace: "prod", Name: "web"},
+			{APIVersion: "v1", Kind: "Pod", Namespace: "prod", Name: "web"},
+			{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "prod", Name: "api"},
+			{APIVersion: "example.com/v1", Kind: "Deployment", Namespace: "prod", Name: "web"},
+		},
+	}
+
+	tests := []struct {
+		filter string
+		want   []string
+	}{
+		{"deployment.apps/web", []string{"apps/v1/Deployment/web"}},
+		{"deploy.apps/web", []string{"apps/v1/Deployment/web"}},
+		{"deployments.apps/web", []string{"apps/v1/Deployment/web"}},
+		{"Deployment.APPS/web", []string{"apps/v1/Deployment/web"}},
+		{"sts.apps/web", []string{"apps/v1/StatefulSet/web"}},
+		{"jobs.batch/web", []string{"batch/v1/Job/web"}},
+		{"deployment.example.com/web", []string{"example.com/v1/Deployment/web"}},
+		{"deployment.batch/web", nil},
+		{"deployment./web", nil},
+		{"deployment.apps.v1/web", nil},
+		{"deployment.unknown/web", nil},
+		{"pod.apps/web", nil},
+		{"deployment.apps/missing", nil},
+		{"deployment.apps/api", []string{"apps/v1/Deployment/api"}},
+		{" deploy.apps / web ", []string{"apps/v1/Deployment/web"}},
+		{"deployment/web", []string{
+			"apps/v1/Deployment/web",
+			"example.com/v1/Deployment/web",
+		}},
+		{"pod/web", []string{"v1/Pod/web"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.filter, func(t *testing.T) {
+			got, err := filterAnalysis(
+				analysis,
+				filterOptions{workload: tt.filter},
+			)
+			if tt.want == nil {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "not found")
+				return
+			}
+			require.NoError(t, err)
+
+			var names []string
+			for _, wl := range got.Workloads {
+				names = append(names,
+					wl.APIVersion+"/"+wl.Kind+"/"+wl.Name)
+			}
+
+			assert.Equal(t, tt.want, names)
+		})
+	}
+}
