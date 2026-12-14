@@ -91,6 +91,9 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}
+			if k8sClient == nil || k8sClient.DynamicClient == nil {
+				return mcpToolError(ErrCodeK8sClientError, "failed to get k8s client: kubernetes dynamic client is nil", nil)
+			}
 
 			resources, err := listRBACResources(ctx, k8sClient.DynamicClient)
 			if err != nil {

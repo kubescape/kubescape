@@ -25,6 +25,9 @@ var namespaceGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resourc
 var podGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
 
 func withLiveCNIPolicies(ctx context.Context, idx *networkpolicy.Index, client *k8sinterface.KubernetesApi, namespace string) *networkpolicy.Index {
+	if client == nil {
+		return idx.WithUnsupportedPolicies(networkpolicy.CollectUnsupportedPolicies(ctx, nil, nil, fmt.Errorf("kubernetes discovery client unavailable"), namespace))
+	}
 	var lists []*metav1.APIResourceList
 	var err error
 	if client.DiscoveryClient == nil {
@@ -124,6 +127,9 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 			k8sClient, err := ksServer.getK8sClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
+			}
+			if k8sClient == nil || k8sClient.DynamicClient == nil {
+				return mcpToolError(ErrCodeK8sClientError, "failed to get k8s client: kubernetes dynamic client is nil", nil)
 			}
 			dynClient := k8sClient.DynamicClient
 
