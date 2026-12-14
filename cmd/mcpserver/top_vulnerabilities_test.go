@@ -43,7 +43,7 @@ type topVulnOutput struct {
 
 // callTopVulnerabilitiesRaw serves reports and summaries from a fake storage;
 // a nil summaries list makes listing them fail.
-func callTopVulnerabilitiesRaw(t *testing.T, reports []*storagev1.VulnerabilityManifest, summaries *storagev1.VulnerabilityManifestSummaryList, args map[string]any) *mcp.CallToolResult {
+func callTopVulnerabilitiesRaw(t *testing.T, reports []*storagev1.VulnerabilityManifest, summaries *storagev1.VulnerabilityManifestSummaryList, args any) *mcp.CallToolResult {
 	t.Helper()
 	ksServer := newHTTPStorageServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/vulnerabilitymanifestsummaries" {
@@ -166,6 +166,26 @@ func TestTopVulnerabilitiesOneWorkloadManyPackages(t *testing.T) {
 	require.Equal(t, []string{"3.0.9", "3.1.1"}, x.FixedIn)
 }
 
+// Two packages with the same name, version and type but another PURL (two
+// Maven artifacts in different groups) are two packages; the same package
+// seen twice is one.
+func TestTopVulnerabilitiesTellsPackagesApartByPURL(t *testing.T) {
+	first := wtffMatch("CVE-J", "Critical", "parser", "")
+	first.Artifact.Type, first.Artifact.PURL = "java-archive", "pkg:maven/org.first/parser@1.0"
+	second := first
+	second.Artifact.PURL = "pkg:maven/org.second/parser@1.0"
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", false, "", first, second),
+		workloadReport("prod", "api", "sha-api", false, "", first),
+	}
+	out := callTopVulnerabilities(t, reports, nil)
+	require.Len(t, out.Items, 1)
+	require.Equal(t, 2, out.Items[0].PackagesN)
+	require.Equal(t, "pkg:maven/org.first/parser@1.0", out.Items[0].Packages[0]["purl"])
+	require.Equal(t, "pkg:maven/org.second/parser@1.0", out.Items[0].Packages[1]["purl"])
+	require.Equal(t, 2, out.Items[0].Workloads["total"])
+}
+
 func TestTopVulnerabilitiesFilters(t *testing.T) {
 	t.Run("loaded_only drops the workloads that do not load it", func(t *testing.T) {
 		out := callTopVulnerabilities(t, topVulnReports(), map[string]any{"loaded_only": true})
@@ -252,14 +272,15 @@ func TestTopVulnerabilitiesWarnsWhenSummariesCannotBeListed(t *testing.T) {
 }
 
 func TestTopVulnerabilitiesRejectsBadArguments(t *testing.T) {
-	for name, args := range map[string]map[string]any{
-		"limit 0":          {"limit": 0},
-		"limit too large":  {"limit": 101},
-		"limit fraction":   {"limit": 1.5},
-		"negative offset":  {"offset": -1},
-		"unknown severity": {"min_severity": "Severe"},
-		"loaded_only text": {"loaded_only": "yes"},
-		"namespace number": {"namespace": 3},
+	for name, args := range map[string]any{
+		"arguments array":  []any{map[string]any{"namespace": "prod"}},
+		"limit 0":          map[string]any{"limit": 0},
+		"limit too large":  map[string]any{"limit": 101},
+		"limit fraction":   map[string]any{"limit": 1.5},
+		"negative offset":  map[string]any{"offset": -1},
+		"unknown severity": map[string]any{"min_severity": "Severe"},
+		"loaded_only text": map[string]any{"loaded_only": "yes"},
+		"namespace number": map[string]any{"namespace": 3},
 	} {
 		t.Run(name, func(t *testing.T) {
 			result := callTopVulnerabilitiesRaw(t, topVulnReports(), &storagev1.VulnerabilityManifestSummaryList{}, args)

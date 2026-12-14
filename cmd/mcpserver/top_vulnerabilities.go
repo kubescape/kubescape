@@ -48,7 +48,12 @@ func createTopVulnerabilitiesTool(ksServer *KubescapeMcpserver) {
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
+		if !ok && request.Params.Arguments != nil {
+			// Treating another JSON shape as no arguments would drop the
+			// caller's filters and widen the query.
+			return mcpToolError(ErrCodeInvalidArgument, "arguments must be a JSON object", nil), nil
+		}
+		if args == nil {
 			args = map[string]any{}
 		}
 		namespace, toolErr := mcpStringArg(args, "namespace")
@@ -140,14 +145,14 @@ func mostLoaded(a, b prioritize.Loaded) prioritize.Loaded {
 // tool's order.
 func groupByCVE(findingsByWorkload map[vulnexposure.Workload][]prioritize.Finding) []*cveEntry {
 	byID := map[string]*cveEntry{}
-	seenPackage := map[string]map[[3]string]bool{}
+	seenPackage := map[string]map[[4]string]bool{}
 	for w, findings := range findingsByWorkload {
 		for _, f := range findings {
 			e := byID[f.ID]
 			if e == nil {
 				e = &cveEntry{id: f.ID, workloads: map[vulnexposure.Workload]prioritize.Loaded{}}
 				byID[f.ID] = e
-				seenPackage[f.ID] = map[[3]string]bool{}
+				seenPackage[f.ID] = map[[4]string]bool{}
 			}
 			// Sources can disagree on a CVE's severity; keep the highest.
 			e.severity = max(e.severity, vulnexposure.ParseSeverity(f.Severity))
@@ -160,9 +165,15 @@ func groupByCVE(findingsByWorkload map[vulnexposure.Workload][]prioritize.Findin
 					}
 				}
 			}
-			if k := [3]string{f.Package, f.Version, f.Type}; !seenPackage[f.ID][k] {
+			// The PURL tells apart packages with the same name, version and
+			// type, such as two Maven artifacts in different groups.
+			if k := [4]string{f.Package, f.Version, f.Type, f.PURL}; !seenPackage[f.ID][k] {
 				seenPackage[f.ID][k] = true
-				e.packages = append(e.packages, map[string]string{"name": f.Package, "version": f.Version, "type": f.Type})
+				p := map[string]string{"name": f.Package, "version": f.Version, "type": f.Type}
+				if f.PURL != "" {
+					p["purl"] = f.PURL
+				}
+				e.packages = append(e.packages, p)
 			}
 			if prev, ok := e.workloads[w]; ok {
 				e.workloads[w] = mostLoaded(prev, f.Loaded)
@@ -180,7 +191,7 @@ func groupByCVE(findingsByWorkload map[vulnexposure.Workload][]prioritize.Findin
 		}
 		slices.Sort(e.fixedIn)
 		slices.SortFunc(e.packages, func(a, b map[string]string) int {
-			return cmp.Or(cmp.Compare(a["name"], b["name"]), cmp.Compare(a["version"], b["version"]), cmp.Compare(a["type"], b["type"]))
+			return cmp.Or(cmp.Compare(a["name"], b["name"]), cmp.Compare(a["version"], b["version"]), cmp.Compare(a["type"], b["type"]), cmp.Compare(a["purl"], b["purl"]))
 		})
 		entries = append(entries, e)
 	}
