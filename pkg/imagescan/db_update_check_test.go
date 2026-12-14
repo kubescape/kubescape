@@ -153,20 +153,29 @@ func TestNewVulnerabilityDBWithContext_FailedUpdateCheckDoesNotLogTheURL(t *test
 func TestNewVulnerabilityDBWithContext_FailedRedirectDoesNotShowItsTarget(t *testing.T) {
 	const credentials = "user-token:pass-token@"
 	tests := []struct {
-		name     string
-		location string
-		reason   string
+		name       string
+		location   string
+		reason     string
+		statusLine string
 	}{
-		{"path does not parse", "https://" + credentials + "example.test/%zz?token=query-token", "status 302"},
-		{"port does not parse", "https://" + credentials + "example.test:port-token/latest.json", "status 302"},
-		{"target is not http", "ftp://" + credentials + "example.test/latest.json?token=query-token", "unsupported protocol scheme"},
-		{"target does not answer", "http://" + credentials + "127.0.0.1:0/latest.json?token=query-token", "127.0.0.1:0"},
+		{"path does not parse", "https://" + credentials + "example.test/%zz?token=query-token", "status 302", "HTTP/1.1 302 Found\r\n"},
+		{"port does not parse", "https://" + credentials + "example.test:port-token/latest.json", "status 302", "HTTP/1.1 302 Found\r\n"},
+		{"target is not http", "ftp://" + credentials + "example.test/latest.json?token=query-token", "unsupported protocol scheme", "HTTP/1.1 302 Found\r\n"},
+		{"target does not answer", "http://" + credentials + "127.0.0.1:0/latest.json?token=query-token", "127.0.0.1:0", "HTTP/1.1 302 Found\r\n"},
+		{"header is not valid", "https://" + credentials + "example.test/\x00?token=query-token", "malformed HTTP response", "HTTP/1.1 302 Found\r\n"},
+		{"status line is missing", "https://" + credentials + "example.test/latest.json?token=query-token", "malformed HTTP response", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Location", tt.location)
-				w.WriteHeader(http.StatusFound)
+				// Written as it is, because the server would clean the header.
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if !assert.NoError(t, err) {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_, err = conn.Write([]byte(tt.statusLine + "Location: " + tt.location + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+				assert.NoError(t, err)
 			}))
 			defer mirror.Close()
 			installCfg, _ := cachedVulnerabilityDB(t)

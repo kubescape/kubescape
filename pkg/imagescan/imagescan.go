@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1044,17 +1045,26 @@ func buildDBHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, 
 	}, nil
 }
 
-// redirectCheckTransport rejects a redirect whose Location is not a valid URL.
-// http.Client would reject it too, but with the whole Location in the text of
-// the error, and that can contain credentials.
+// redirectCheckTransport rejects a redirect whose Location is not a valid URL,
+// and a response that is not valid HTTP. They would be rejected without it too,
+// but with the whole Location or response line in the text of the error, and
+// that can contain credentials.
 type redirectCheckTransport struct {
 	http.RoundTripper
 }
 
 func (t redirectCheckTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.RoundTripper.RoundTrip(req)
-	if err != nil || resp.StatusCode < 300 || resp.StatusCode >= 400 {
-		return resp, err
+	if err != nil {
+		// Errors about the status line have no type of their own.
+		var headerErr textproto.ProtocolError
+		if errors.As(err, &headerErr) || strings.Contains(err.Error(), "malformed HTTP") {
+			return nil, errors.New("malformed HTTP response")
+		}
+		return nil, err
+	}
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return resp, nil
 	}
 	if _, err := req.URL.Parse(resp.Header.Get("Location")); err != nil {
 		_ = resp.Body.Close()
