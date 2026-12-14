@@ -573,6 +573,33 @@ func TestFindWorkloadsByPackageSourceMatchNeedsAGenuineCopy(t *testing.T) {
 	require.Equal(t, "selected", out.Items[0].Name)
 }
 
+// A copy must keep the PURL namespace apart: two maven packages can share the
+// installed name, type and version in the same container while being different
+// packages. A source match on one must not fold the other's vulnerabilities
+// into its row.
+func TestFindWorkloadsByPackageSourceMatchSeparatesSameContainerNamespaces(t *testing.T) {
+	selected := wtffMatch("CVE-a", "High", "common", "")
+	selected.Artifact.Version = "1"
+	selected.Artifact.Type = "maven"
+	selected.Artifact.PURL = "pkg:maven/group-a/common@1"
+	selected.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-a"}}
+
+	foreign := wtffMatch("CVE-b", "High", "common", "")
+	foreign.Artifact.Version = "1"
+	foreign.Artifact.Type = "maven"
+	foreign.Artifact.PURL = "pkg:maven/group-b/common@1"
+
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", selected, foreign),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "source-a"})
+	require.Equal(t, 1, out.Total)
+	item := findWorkloadByName(t, out, "web")
+	require.Equal(t, 1, item.Vulnerabilities, "only the selected package's vulnerability is counted")
+	require.Equal(t, "yes", item.Loaded)
+}
+
 // completion alone says the container was watched from its start, not that the
 // profile had finished learning, so a package missing from such a filtered
 // report stays unknown rather than being reported as not loaded.

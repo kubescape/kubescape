@@ -145,6 +145,9 @@ func packageArtifactOf(name, typ, purl string) packageArtifact {
 // container, apart from its PURL. kubevuln can record the same installed
 // package under different PURLs in a container's image report and its
 // filtered report, so this is what makes one finding a copy of another.
+// PURL namespaces are compared separately: two ecosystems can share an
+// installed name, type and version, so findings with different namespaces are
+// not copies of each other.
 type packageCopyKey struct {
 	container string
 	name      string
@@ -154,6 +157,37 @@ type packageCopyKey struct {
 
 func packageCopyOf(f prioritize.Finding) packageCopyKey {
 	return packageCopyKey{container: f.Container, name: strings.ToLower(f.Package), typ: f.Type, version: f.Version}
+}
+
+// purlNamespace returns the namespace segment of a purl, the part between the
+// type and the package name ("debian" in pkg:deb/debian/libssl3@3.0.11, and
+// "github.com/foo" in pkg:golang/github.com/foo/bar@v1.2.3). It is empty when
+// the purl has none or is unparseable.
+func purlNamespace(purl string) string {
+	rest, ok := strings.CutPrefix(purl, "pkg:")
+	if !ok {
+		return ""
+	}
+	if i := strings.IndexAny(rest, "?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	if i := strings.LastIndexByte(rest, '@'); i >= 0 {
+		rest = rest[:i]
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) < 3 {
+		return ""
+	}
+	return strings.Join(parts[1:len(parts)-1], "/")
+}
+
+// copyNamespaces tracks the purl namespaces of the selected artifacts that a
+// finding with the same package copy key may correspond to. A finding with an
+// empty namespace is admitted when any selected copy also lacks one, so a
+// report that only names the package can still attach its loaded state.
+func copyNamespacesAdmit(selected map[string]bool, purl string) bool {
+	ns := purlNamespace(purl)
+	return selected[ns] || selected[""]
 }
 
 // installedPackagesMatching returns the artifacts that the stored reports
@@ -265,14 +299,18 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 		// package, version and ecosystem under another PURL, as the image
 		// report and the filtered report may record it) is then admitted to
 		// attach its loaded state to that row.
-		matchedCopies := map[packageCopyKey]bool{}
+		matchedCopies := map[packageCopyKey]map[string]bool{}
 		for _, f := range findings {
 			if matchedArtifacts[packageArtifactOf(f.Package, f.Type, f.PURL)] {
-				matchedCopies[packageCopyOf(f)] = true
+				key := packageCopyOf(f)
+				if matchedCopies[key] == nil {
+					matchedCopies[key] = map[string]bool{}
+				}
+				matchedCopies[key][purlNamespace(f.PURL)] = true
 			}
 		}
 		for _, f := range findings {
-			if !matchedArtifacts[packageArtifactOf(f.Package, f.Type, f.PURL)] && !matchedCopies[packageCopyOf(f)] {
+			if !matchedArtifacts[packageArtifactOf(f.Package, f.Type, f.PURL)] && !copyNamespacesAdmit(matchedCopies[packageCopyOf(f)], f.PURL) {
 				continue
 			}
 			if versionPrefix != "" && !versionMatchesPrefix(f.Version, versionPrefix) {
