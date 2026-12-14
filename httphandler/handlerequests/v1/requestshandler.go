@@ -463,7 +463,11 @@ func (handler *HTTPHandler) validateScanID(w http.ResponseWriter, resultsQueryPa
 		return false, false
 	}
 
-	if handler.state.isBusy(resultsQueryParams.ScanID) { // if requested ID is still scanning
+	lookupID := resultsQueryParams.ScanID
+	if id, err := uuid.Parse(lookupID); err == nil {
+		lookupID = id.String()
+	}
+	if handler.state.isBusy(lookupID) { // if requested ID is still scanning
 		logger.L().Info("scan in process", helpers.String("ID", resultsQueryParams.ScanID))
 		w.WriteHeader(http.StatusOK)
 		response := utilsmetav1.Response{
@@ -491,6 +495,17 @@ func (handler *HTTPHandler) GetResults(w http.ResponseWriter, r *http.Request) {
 
 	isLatestFallback, ok := handler.validateScanID(w, resultsQueryParams)
 	if !ok {
+		return
+	}
+
+	// File lookup canonicalizes UUIDs, so use the same identity here.
+	id, parseErr := uuid.Parse(resultsQueryParams.ScanID)
+	if parseErr == nil && handler.state.blocksResults(id.String()) {
+		w.WriteHeader(http.StatusNoContent)
+		w.Write(responseToBytes(&utilsmetav1.Response{
+			ID:       resultsQueryParams.ScanID,
+			Response: "scan results not found",
+		}))
 		return
 	}
 
