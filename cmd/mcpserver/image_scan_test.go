@@ -906,3 +906,46 @@ func TestScanImage_SyncEvictedAndOversizedOmitContinuation(t *testing.T) {
 		assert.NotEmpty(t, got.PaginationWarning)
 	})
 }
+
+func TestImageScanStore_FailedJobRefreshesTTLOnCompletion(t *testing.T) {
+	t.Run("promoted job keeps failure outcome for full TTL after completion", func(t *testing.T) {
+		var store imageScanStore
+		admittedAt := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+		id, _, err := store.admitJob("alice", "python:3.11-slim", "", admittedAt)
+		require.NoError(t, err)
+		require.NotNil(t, store.promoteToPollable(id, admittedAt))
+
+		failedAt := admittedAt.Add(scanResultsTTL + time.Minute)
+		store.completeJob(id, nil, context.DeadlineExceeded, failedAt)
+
+		_, found, toolErr := store.page("alice", id, 0, 100, failedAt)
+		require.True(t, found, "failed promoted scan must remain pollable immediately after failure")
+		require.NotNil(t, toolErr)
+		assert.True(t, toolErr.IsError)
+
+		var got ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, toolErr)), &got))
+		assert.Equal(t, ErrCodeTimeout, got.Code)
+
+		_, stillFound, _ := store.page("alice", id, 0, 100, failedAt.Add(scanResultsTTL))
+		assert.False(t, stillFound, "failed scan entry must expire once TTL elapses after completion")
+	})
+
+	t.Run("inflight failed job keeps failure outcome when promoted at completion time", func(t *testing.T) {
+		var store imageScanStore
+		admittedAt := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+		id, _, err := store.admitJob("alice", "python:3.11-slim", "", admittedAt)
+		require.NoError(t, err)
+
+		failedAt := admittedAt.Add(scanResultsTTL + time.Minute)
+		store.completeJob(id, nil, context.DeadlineExceeded, failedAt)
+		exp := store.promoteToPollable(id, failedAt)
+		require.NotNil(t, exp)
+		assert.Equal(t, failedAt.Add(scanResultsTTL), *exp)
+
+		_, found, toolErr := store.page("alice", id, 0, 100, failedAt)
+		require.True(t, found)
+		require.NotNil(t, toolErr)
+		assert.True(t, toolErr.IsError)
+	})
+}
