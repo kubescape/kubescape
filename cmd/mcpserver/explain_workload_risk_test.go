@@ -128,7 +128,7 @@ func (f *explainFixture) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func callExplainRaw(t *testing.T, f *explainFixture, objects []runtime.Object, args map[string]any) *mcp.CallToolResult {
+func callExplainRaw(t *testing.T, f *explainFixture, objects []runtime.Object, args any) *mcp.CallToolResult {
 	t.Helper()
 	ksServer := newHTTPStorageServer(t, f.serve, objects...)
 	createExplainWorkloadRiskTool(ksServer)
@@ -819,6 +819,12 @@ func TestExplainWorkloadRiskRejectsBadArguments(t *testing.T) {
 		require.True(t, result.IsError, args)
 		require.Equal(t, ErrCodeInvalidArgument, toolErrorOf(t, result).Code, args)
 	}
+	// Arguments in another JSON shape are an error that says so, not a call
+	// without them.
+	result := callExplainRaw(t, f, nil, []any{explainArgs("prod", "web", nil)})
+	require.True(t, result.IsError)
+	require.Equal(t, ErrCodeInvalidArgument, toolErrorOf(t, result).Code)
+	require.Contains(t, toolResultText(t, result), "arguments must be a JSON object")
 }
 
 // normalizedImage renames only the registry, as node-agent's imageTag names
