@@ -2,6 +2,7 @@ package cautils
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -73,6 +74,120 @@ spec:
 
 	assert.Empty(t, result.Skipped, "the component is scanned through the overlay")
 	assert.True(t, result.OwnsPlainFile(filepath.Join(component, "priv.yaml")))
+}
+
+func TestLoadResourcesFromKustomizeDirectories_ComponentUsedByTransformerIsNotReported(t *testing.T) {
+	root := t.TempDir()
+	scan := filepath.Join(root, "scan")
+	app := filepath.Join(scan, "app")
+	component := filepath.Join(scan, "component")
+	// Only the app and component are discovered. The app builds the shared
+	// transformer, which supplies the patch target missing from the component.
+	transformer := filepath.Join(root, "transformer")
+	writeKustomizeFixture(t, app, "deployment.yaml", kustomizeSkipDeployment)
+	writeKustomizeFixture(t, app, "kustomization.yaml", "resources:\n- deployment.yaml\ntransformers:\n- ../../transformer\n")
+	writeKustomizeFixture(t, transformer, "kustomization.yaml", "resources:\n- prefix.yaml\ncomponents:\n- ../scan/component\n")
+	writeKustomizeFixture(t, transformer, "prefix.yaml", `apiVersion: builtin
+kind: PrefixSuffixTransformer
+metadata:
+  name: prefix
+fieldSpecs:
+- path: metadata/name
+`)
+	writeKustomizeFixture(t, component, "kustomization.yaml", `apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+- patch: |-
+    apiVersion: builtin
+    kind: PrefixSuffixTransformer
+    metadata:
+      name: prefix
+    prefix: prod-
+`)
+
+	result, err := LoadResourcesFromKustomizeDirectories(context.Background(), scan)
+	require.NoError(t, err)
+	require.Len(t, result.SourceToWorkloads[app], 1)
+	assert.Equal(t, "prod-web", result.SourceToWorkloads[app][0].GetName())
+	assert.Empty(t, result.Skipped)
+}
+
+func TestLoadResourcesFromKustomizeDirectories_TransformerFileDoesNotCoverNestedFailure(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	nested := filepath.Join(app, "nested")
+	writeKustomizeFixture(t, app, "deployment.yaml", kustomizeSkipDeployment)
+	writeKustomizeFixture(t, app, "kustomization.yaml", "resources:\n- deployment.yaml\ntransformers:\n- nested/Kustomization\n")
+	// This file configures a transformer despite having a Kustomization filename.
+	writeKustomizeFixture(t, nested, "Kustomization", `apiVersion: builtin
+kind: PrefixTransformer
+metadata:
+  name: prefix
+prefix: prod-
+fieldSpecs:
+- path: metadata/name
+`)
+
+	result, err := LoadResourcesFromKustomizeDirectories(context.Background(), root)
+	require.NoError(t, err)
+	require.Len(t, result.SourceToWorkloads[app], 1)
+	assert.Equal(t, "prod-web", result.SourceToWorkloads[app][0].GetName())
+	require.Len(t, result.Skipped, 1)
+	assert.Equal(t, nested, result.Skipped[0].Path)
+	assert.True(t, result.OwnsPlainFile(filepath.Join(nested, "Kustomization")))
+}
+
+func TestLoadResourcesFromKustomizeDirectories_TransformerDirectoryOwnsResourceFile(t *testing.T) {
+	root := t.TempDir()
+	scan := filepath.Join(root, "scan")
+	app := filepath.Join(scan, "app")
+	transformer := filepath.Join(root, "transformer")
+	plugin := filepath.Join(transformer, "nested", "Kustomization")
+	writeKustomizeFixture(t, app, "deployment.yaml", kustomizeSkipDeployment)
+	writeKustomizeFixture(t, app, "kustomization.yaml", "resources:\n- deployment.yaml\ntransformers:\n- ../../transformer\n")
+	writeKustomizeFixture(t, transformer, "kustomization.yaml", "resources:\n- nested/Kustomization\n")
+	writeKustomizeFixture(t, filepath.Dir(plugin), filepath.Base(plugin), `apiVersion: builtin
+kind: PrefixTransformer
+metadata:
+  name: prefix
+prefix: prod-
+fieldSpecs:
+- path: metadata/name
+`)
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		scan func() (KustomizeRenderResult, error)
+	}{
+		{"folder", func() (KustomizeRenderResult, error) { return LoadResourcesFromKustomizeDirectories(ctx, scan) }},
+		{"filtered folder", func() (KustomizeRenderResult, error) {
+			return LoadResourcesFromKustomizeDirectoriesFiltered(ctx, scan, nil, root)
+		}},
+		{"explicit workspace app", func() (KustomizeRenderResult, error) {
+			return LoadResourcesFromKustomizeDirectoriesFiltered(ctx, app, nil, root)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := tc.scan()
+			output := struct {
+				Names      []string `json:"workloads"`
+				Skipped    int      `json:"skipped"`
+				OwnsPlugin bool     `json:"ownsPluginFile"`
+				ScanError  bool     `json:"scanError"`
+			}{Names: []string{}, Skipped: len(result.Skipped), OwnsPlugin: result.OwnsPlainFile(plugin), ScanError: err != nil}
+			for _, workload := range result.SourceToWorkloads[app] {
+				output.Names = append(output.Names, workload.GetName())
+			}
+			evidence, marshalErr := json.Marshal(output)
+			require.NoError(t, marshalErr)
+			t.Log(string(evidence))
+			assert.NoError(t, err)
+			assert.Equal(t, []string{"prod-web"}, output.Names)
+			assert.Empty(t, result.Skipped)
+			assert.True(t, output.OwnsPlugin, "the transformer plugin is a source file, not a build")
+		})
+	}
 }
 
 func TestLoadResourcesFromKustomizeDirectories_GeneratorDataDoesNotCoverNestedFailure(t *testing.T) {
