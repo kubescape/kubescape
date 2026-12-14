@@ -3,6 +3,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -20,6 +22,21 @@ import (
 const (
 	// ConditionCompleted is the condition that reports how a request ended.
 	ConditionCompleted = "Completed"
+
+	// reportChunkSize keeps each report ConfigMap under the API server's 1 MiB
+	// object limit. Kubescape reports on a large cluster are routinely several
+	// megabytes, so one ConfigMap per report would fail on exactly the scans
+	// that matter.
+	reportChunkSize = 900 << 10
+	// maxConfigMapNameLength is the DNS-subdomain limit for object names.
+	maxConfigMapNameLength = 253
+
+	// managedByLabel marks the ConfigMaps this controller writes. The
+	// reconciler refuses to replace a ConfigMap without it: a name alone does
+	// not prove the object is ours.
+	managedByLabel   = "kubescape.io/managed-by"
+	managedByValue   = "kubescape-scan-controller"
+	scanRequestLabel = "kubescape.io/scan-request"
 
 	reasonSucceeded    = "ScanSucceeded"
 	reasonPartial      = "PartialScan"
@@ -44,6 +61,11 @@ type ScanRequestReconciler struct {
 }
 
 // Reconcile drives one ScanRequest to a terminal phase.
+//
+// A request found in Running is run again rather than skipped: controller-
+// runtime runs one worker per key at a time, so a second sighting means the
+// previous attempt died. Re-running costs a scan, while skipping leaves the
+// request stuck in Running with nothing left to move it, which is worse.
 func (r *ScanRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var request controllerv1.ScanRequest
 	if err := r.Get(ctx, req.NamespacedName, &request); err != nil {
@@ -53,16 +75,9 @@ func (r *ScanRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if isTerminal(&request) {
 		return ctrl.Result{}, nil
 	}
-	// A request picked up by a previous reconcile whose status write failed
-	// must not be scanned twice: the Running phase with this generation means
-	// a scan is in flight or its outcome was lost, and re-running a scan costs
-	// a cluster-wide query.
-	if request.Status.Phase == controllerv1.ScanPhaseRunning && request.Status.ObservedGeneration == request.Generation {
-		return ctrl.Result{}, nil
-	}
 
 	if err := validateScanRequest(&request); err != nil {
-		return ctrl.Result{}, r.finish(ctx, &request, controllerv1.ScanPhaseFailed, reasonInvalid, err.Error(), nil, nil)
+		return ctrl.Result{}, r.finish(ctx, &request, controllerv1.ScanPhaseFailed, reasonInvalid, err.Error(), nil)
 	}
 
 	if !r.Limiter.TryAcquire() {
@@ -91,20 +106,26 @@ func (r *ScanRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	execution, execErr := r.Executor.Execute(ctx, &request)
 	if execErr != nil {
-		return ctrl.Result{}, r.finish(ctx, &request, controllerv1.ScanPhaseFailed, reasonFailed, execErr.Error(), nil, nil)
+		return ctrl.Result{}, r.finish(ctx, &request, controllerv1.ScanPhaseFailed, reasonFailed, execErr.Error(), nil)
 	}
 	if execution.CompletedAt.IsZero() {
 		execution.CompletedAt = time.Now()
 	}
-	return ctrl.Result{}, r.finish(ctx, &request, controllerv1.ScanPhaseSucceeded, reasonSucceeded, "", &execution, nil)
+	return ctrl.Result{}, r.finish(ctx, &request, controllerv1.ScanPhaseSucceeded, reasonSucceeded, "", &execution)
 }
 
 // finish records the terminal phase, writes the ScanResult, and links it from
 // the request. A failed scan gets no ScanResult: an object that says "failed"
 // carries nothing a reader can act on, and the reason is on the request.
-func (r *ScanRequestReconciler) finish(ctx context.Context, request *controllerv1.ScanRequest, phase controllerv1.ScanPhase, reason, message string, execution *ExecutionResult, _ error) error {
+func (r *ScanRequestReconciler) finish(ctx context.Context, request *controllerv1.ScanRequest, phase controllerv1.ScanPhase, reason, message string, execution *ExecutionResult) error {
 	request.Status.Phase = phase
 	request.Status.ObservedGeneration = request.Generation
+	// A previous generation's result is not this generation's outcome: leaving
+	// the reference in place would let a Failed request point at a Succeeded
+	// result from an older spec.
+	if execution == nil {
+		request.Status.ResultRef = nil
+	}
 
 	condition := metav1.Condition{
 		Type:               ConditionCompleted,
@@ -145,16 +166,18 @@ func (r *ScanRequestReconciler) finish(ctx context.Context, request *controllerv
 			},
 		}
 		meta.SetStatusCondition(&result.Status.Conditions, condition)
+
+		if len(execution.Report) > 0 {
+			first, err := r.writeReport(ctx, request, execution.Report)
+			if err != nil {
+				return err
+			}
+			result.Spec.ReportConfigMapRef = first
+		}
 		if err := r.upsertResult(ctx, result); err != nil {
 			return err
 		}
 		request.Status.ResultRef = &controllerv1.ScanResultReference{Name: result.Name, Namespace: result.Namespace}
-		if len(execution.Report) > 0 {
-			if err := r.writeReportConfigMap(ctx, request, execution.Report); err != nil {
-				return err
-			}
-			request.Status.ResultRef = &controllerv1.ScanResultReference{Name: result.Name, Namespace: result.Namespace}
-		}
 	}
 
 	if err := r.Status().Update(ctx, request); err != nil {
@@ -186,37 +209,127 @@ func (r *ScanRequestReconciler) upsertResult(ctx context.Context, result *contro
 	return nil
 }
 
-// reportConfigMapName is where a request's report JSON is stored. The name is
-// derived from the request so the ConfigMap is rewritten, not duplicated, when
-// a request is retried.
-func reportConfigMapName(request *controllerv1.ScanRequest) string {
-	return request.Name + "-report"
+// reportConfigMapName is where one chunk of a request's report is stored. The
+// name is derived from the request, so a retry rewrites the same chunks
+// instead of accumulating new ones, and the suffix is reserved before
+// truncating so a maximum-length request name still yields a legal name.
+func reportConfigMapName(requestName string, index int) string {
+	suffix := fmt.Sprintf("-report-%d", index)
+	base := requestName
+	if max := maxConfigMapNameLength - len(suffix); len(base) > max {
+		base = strings.TrimRight(base[:max], "-.")
+	}
+	return base + suffix
 }
 
-func (r *ScanRequestReconciler) writeReportConfigMap(ctx context.Context, request *controllerv1.ScanRequest, report []byte) error {
-	configMap := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      reportConfigMapName(request),
-			Namespace: request.Namespace,
-		},
-		Data: map[string]string{"report.json": string(report)},
+// writeReport stores the report in as many ConfigMaps as its size needs, in
+// order, and returns a reference to the first chunk. Each chunk records the
+// chunk count, so a reader can reassemble without listing.
+func (r *ScanRequestReconciler) writeReport(ctx context.Context, request *controllerv1.ScanRequest, report []byte) (*controllerv1.ScanResultReference, error) {
+	chunks := chunkReport(report, reportChunkSize)
+	ref := &controllerv1.ScanResultReference{
+		Name:      reportConfigMapName(request.Name, 0),
+		Namespace: request.Namespace,
 	}
-	var existing corev1.ConfigMap
-	err := r.Get(ctx, types.NamespacedName{Namespace: configMap.Namespace, Name: configMap.Name}, &existing)
-	if apierrors.IsNotFound(err) {
-		if err := r.Create(ctx, configMap); err != nil {
-			return fmt.Errorf("failed to store the scan report for %s/%s: %w", request.Namespace, request.Name, err)
+	for i, chunk := range chunks {
+		configMap := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      reportConfigMapName(request.Name, i),
+				Namespace: request.Namespace,
+				Labels: map[string]string{
+					managedByLabel:   managedByValue,
+					scanRequestLabel: request.Name,
+				},
+			},
 		}
-		return nil
+		configMap.Data = map[string]string{
+			"report.json": string(chunk),
+			"chunkIndex":  strconv.Itoa(i),
+			"chunkCount":  strconv.Itoa(len(chunks)),
+		}
+		var existing corev1.ConfigMap
+		err := r.Get(ctx, types.NamespacedName{Namespace: configMap.Namespace, Name: configMap.Name}, &existing)
+		switch {
+		case apierrors.IsNotFound(err):
+			if err := r.Create(ctx, configMap); err != nil {
+				return nil, fmt.Errorf("failed to store the scan report for %s/%s: %w", request.Namespace, request.Name, err)
+			}
+		case err != nil:
+			return nil, fmt.Errorf("failed to read the scan report for %s/%s: %w", request.Namespace, request.Name, err)
+		default:
+			// An object with this name that this controller did not write is
+			// someone else's data: refuse instead of replacing it.
+			if existing.Labels[scanRequestLabel] != request.Name || existing.Labels[managedByLabel] != managedByValue {
+				return nil, fmt.Errorf("refusing to replace ConfigMap %s/%s with the scan report: it is not owned by this controller", request.Namespace, configMap.Name)
+			}
+			existing.Data = configMap.Data
+			existing.Labels = configMap.Labels
+			if err := r.Update(ctx, &existing); err != nil {
+				return nil, fmt.Errorf("failed to update the scan report for %s/%s: %w", request.Namespace, request.Name, err)
+			}
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("failed to read the scan report for %s/%s: %w", request.Namespace, request.Name, err)
+	if err := r.pruneStaleChunks(ctx, request, len(chunks)); err != nil {
+		return nil, err
 	}
-	existing.Data = configMap.Data
-	if err := r.Update(ctx, &existing); err != nil {
-		return fmt.Errorf("failed to update the scan report for %s/%s: %w", request.Namespace, request.Name, err)
+	return ref, nil
+}
+
+// pruneStaleChunks removes chunks a previous, larger report left behind, so a
+// reader that trusts the chunk count cannot pick up stale data.
+func (r *ScanRequestReconciler) pruneStaleChunks(ctx context.Context, request *controllerv1.ScanRequest, keep int) error {
+	var owned corev1.ConfigMapList
+	if err := r.List(ctx, &owned, client.InNamespace(request.Namespace), client.MatchingLabels{
+		managedByLabel:   managedByValue,
+		scanRequestLabel: request.Name,
+	}); err != nil {
+		return fmt.Errorf("failed to list the stored scan report chunks for %s/%s: %w", request.Namespace, request.Name, err)
+	}
+	for i := range owned.Items {
+		configMap := owned.Items[i]
+		index, ok := chunkIndex(configMap.Name)
+		if ok && index < keep {
+			continue
+		}
+		if err := r.Delete(ctx, &configMap); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("failed to remove the stale scan report chunk %s/%s: %w", configMap.Namespace, configMap.Name, err)
+		}
 	}
 	return nil
+}
+
+// chunkIndex reads the chunk index out of a ConfigMap name this controller
+// wrote. It reports false for a name it does not recognise, which keeps an
+// unrelated labelled object from being swept by the prune step.
+func chunkIndex(name string) (int, bool) {
+	i := strings.LastIndex(name, "-report-")
+	if i < 0 {
+		return 0, false
+	}
+	index, err := strconv.Atoi(name[i+len("-report-"):])
+	if err != nil {
+		return 0, false
+	}
+	return index, true
+}
+
+// chunkReport splits report into chunks of at most size bytes.
+func chunkReport(report []byte, size int) [][]byte {
+	if size < 1 {
+		size = reportChunkSize
+	}
+	if len(report) <= size {
+		return [][]byte{report}
+	}
+	chunks := make([][]byte, 0, (len(report)+size-1)/size)
+	for start := 0; start < len(report); start += size {
+		end := start + size
+		if end > len(report) {
+			end = len(report)
+		}
+		chunks = append(chunks, report[start:end])
+	}
+	return chunks
 }
 
 // isTerminal reports whether the request already reached a phase the

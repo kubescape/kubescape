@@ -1,8 +1,10 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -79,9 +81,13 @@ func TestScanRequestReconciler_RecordsSucceededScan(t *testing.T) {
 	require.NotNil(t, result.Spec.RequestRef)
 	assert.Equal(t, "daily", result.Spec.RequestRef.Name)
 
+	require.NotNil(t, result.Spec.ReportConfigMapRef, "the result must point at the stored report")
 	var report corev1.ConfigMap
-	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName(&stored)}, &report))
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("daily", 0)}, &report))
 	assert.Equal(t, `{"summary":"ok"}`, report.Data["report.json"])
+	assert.Equal(t, "1", report.Data["chunkCount"])
+	assert.Equal(t, "daily", report.Labels[scanRequestLabel])
+	assert.Equal(t, managedByValue, report.Labels[managedByLabel])
 	assert.Zero(t, r.Limiter.InUse(), "the scan slot must be released")
 }
 
@@ -209,4 +215,125 @@ func TestNewScanLimiter_RejectsNonPositiveLimit(t *testing.T) {
 	_, err := NewScanLimiter(0)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "must be at least 1")
+}
+
+func TestScanRequestReconciler_ChunksLargeReports(t *testing.T) {
+	request := newRequest("big", controllerv1.ScanRequestSpec{Targets: []string{"cluster"}})
+	report := bytes.Repeat([]byte("x"), reportChunkSize+10)
+	executor := ExecutorFunc(func(context.Context, *controllerv1.ScanRequest) (ExecutionResult, error) {
+		return ExecutionResult{Report: report}, nil
+	})
+	r, builder := newReconciler(t, newTestScheme(t), mustLimiter(t, 1), executor, request)
+	reconcileOnce(t, r, builder, "big")
+
+	var result controllerv1.ScanResult
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: "big"}, &result))
+	require.NotNil(t, result.Spec.ReportConfigMapRef)
+
+	var reassembled []byte
+	for i := 0; i < 2; i++ {
+		var chunk corev1.ConfigMap
+		require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("big", i)}, &chunk))
+		assert.Equal(t, "2", chunk.Data["chunkCount"])
+		reassembled = append(reassembled, chunk.Data["report.json"]...)
+	}
+	assert.Equal(t, report, reassembled, "the chunks must reassemble to the report")
+}
+
+func TestScanRequestReconciler_PrunesStaleChunks(t *testing.T) {
+	request := newRequest("shrinking", controllerv1.ScanRequestSpec{Targets: []string{"cluster"}})
+	stale := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      reportConfigMapName("shrinking", 3),
+			Namespace: "kubescape",
+			Labels: map[string]string{
+				managedByLabel:   managedByValue,
+				scanRequestLabel: "shrinking",
+			},
+		},
+		Data: map[string]string{"report.json": "stale"},
+	}
+	executor := ExecutorFunc(func(context.Context, *controllerv1.ScanRequest) (ExecutionResult, error) {
+		return ExecutionResult{Report: []byte("{}")}, nil
+	})
+	r, builder := newReconciler(t, newTestScheme(t), mustLimiter(t, 1), executor, request, stale)
+	reconcileOnce(t, r, builder, "shrinking")
+
+	var leftover corev1.ConfigMap
+	err := r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("shrinking", 3)}, &leftover)
+	assert.Error(t, err, "a chunk beyond the current report is removed")
+	var chunk corev1.ConfigMap
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("shrinking", 0)}, &chunk))
+}
+
+func TestScanRequestReconciler_RefusesToReplaceAForeignConfigMap(t *testing.T) {
+	request := newRequest("taken", controllerv1.ScanRequestSpec{Targets: []string{"cluster"}})
+	foreign := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: reportConfigMapName("taken", 0), Namespace: "kubescape"},
+		Data:       map[string]string{"app": "someone else"},
+	}
+	executor := ExecutorFunc(func(context.Context, *controllerv1.ScanRequest) (ExecutionResult, error) {
+		return ExecutionResult{Report: []byte("{}")}, nil
+	})
+	r, builder := newReconciler(t, newTestScheme(t), mustLimiter(t, 1), executor, request, foreign)
+	r.Client = builder.Build()
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "kubescape", Name: "taken"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not owned by this controller")
+
+	var stored corev1.ConfigMap
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: reportConfigMapName("taken", 0)}, &stored))
+	assert.Equal(t, "someone else", stored.Data["app"], "the other object's data must survive")
+}
+
+func TestScanRequestReconciler_ClearsResultRefWhenANewerGenerationFails(t *testing.T) {
+	request := newRequest("rerun", controllerv1.ScanRequestSpec{Targets: []string{"cluster"}})
+	request.Generation = 2
+	request.Status.Phase = controllerv1.ScanPhaseSucceeded
+	request.Status.ObservedGeneration = 1
+	request.Status.ResultRef = &controllerv1.ScanResultReference{Name: "rerun", Namespace: "kubescape"}
+	executor := ExecutorFunc(func(context.Context, *controllerv1.ScanRequest) (ExecutionResult, error) {
+		return ExecutionResult{}, errors.New("policy download failed")
+	})
+	r, builder := newReconciler(t, newTestScheme(t), mustLimiter(t, 1), executor, request)
+	reconcileOnce(t, r, builder, "rerun")
+
+	var stored controllerv1.ScanRequest
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: "rerun"}, &stored))
+	assert.Equal(t, controllerv1.ScanPhaseFailed, stored.Status.Phase)
+	assert.Nil(t, stored.Status.ResultRef, "a failed generation must not point at the previous generation's result")
+}
+
+func TestScanRequestReconciler_RerunsARequestLeftRunning(t *testing.T) {
+	request := newRequest("stuck", controllerv1.ScanRequestSpec{Targets: []string{"cluster"}})
+	request.Status.Phase = controllerv1.ScanPhaseRunning
+	request.Status.ObservedGeneration = request.Generation
+
+	var calls atomic.Int32
+	executor := ExecutorFunc(func(context.Context, *controllerv1.ScanRequest) (ExecutionResult, error) {
+		calls.Add(1)
+		return ExecutionResult{Summary: controllerv1.ScanResultSummary{TotalControls: 1}}, nil
+	})
+	r, builder := newReconciler(t, newTestScheme(t), mustLimiter(t, 1), executor, request)
+	reconcileOnce(t, r, builder, "stuck")
+
+	assert.Equal(t, int32(1), calls.Load(), "an abandoned Running request must recover")
+	var stored controllerv1.ScanRequest
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "kubescape", Name: "stuck"}, &stored))
+	assert.Equal(t, controllerv1.ScanPhaseSucceeded, stored.Status.Phase)
+}
+
+func TestReportConfigMapName_ReservesTheSuffix(t *testing.T) {
+	long := strings.Repeat("a", 250)
+	name := reportConfigMapName(long, 12)
+	assert.LessOrEqual(t, len(name), maxConfigMapNameLength)
+	assert.True(t, strings.HasSuffix(name, "-report-12"))
+}
+
+func TestChunkIndex(t *testing.T) {
+	index, ok := chunkIndex(reportConfigMapName("daily", 3))
+	require.True(t, ok)
+	assert.Equal(t, 3, index)
+	_, ok = chunkIndex("daily-report")
+	assert.False(t, ok, "a name without an index is not a chunk")
 }
