@@ -458,7 +458,7 @@ func (ksServer *KubescapeMcpserver) hardeningSuggestions(ctx context.Context, c 
 		// when it cannot, it returns nothing, which must not read as "no drift".
 		liveImage, note := profileTarget(obj, w.Kind, h.Container)
 		if note == "" {
-			note = profileImageNote(profile.Spec.ImageTag, liveImage, h.Container)
+			note = profileImageNote(profile.Spec.ImageTag, profile.Spec.ImageID, liveImage, h.Container)
 		}
 		if note != "" {
 			h.Note = note
@@ -522,7 +522,7 @@ func profileTarget(obj map[string]any, kind, container string) (image, note stri
 // the container runs now. During a rollout, storage keeps the profiles of
 // the old pod template, which may come from another image: what that image
 // did not do says nothing about the new one.
-func profileImageNote(profileImage, liveImage, container string) string {
+func profileImageNote(profileImage, profileImageID, liveImage, container string) string {
 	switch {
 	case profileImage == "":
 		return "the profile does not record the image it was learned from, so it may describe an earlier version of the workload; it was not compared"
@@ -530,8 +530,35 @@ func profileImageNote(profileImage, liveImage, container string) string {
 		return fmt.Sprintf("container %q names no image in the live workload, so it is not known whether the profile describes it; it was not compared", container)
 	case normalizedImage(profileImage) != normalizedImage(liveImage):
 		return fmt.Sprintf("the profile was recorded for image %q, but the container now runs %q (a rollout may be in progress, or the new image has not been profiled yet), so it was not compared", profileImage, liveImage)
+	case imageTagMayBeRewritten(profileImage) && !sameDigest(profileImageID, liveImage):
+		return fmt.Sprintf("the profile's image %q may have been learned from another image: node-agent records \"index.docker.io\" anywhere in an image name as \"docker.io\", so two images can be recorded the same way; it was not compared (an image pinned by digest is compared by the profile's imageID)", profileImage)
 	}
 	return ""
+}
+
+// imageTagMayBeRewritten says whether a profile's imageTag can name another
+// image than the one it was learned from. node-agent records an image as its
+// full name with the first "index.docker.io" written as "docker.io", wherever
+// it is, so a tag with "docker.io" after its registry may come from an image
+// that had "index.docker.io" there (kubescape/node-agent normalizeImageName).
+// A tag that starts with Docker Hub's registry had its rename there, so the
+// rest of it is as written.
+func imageTagMayBeRewritten(tag string) bool {
+	if strings.HasPrefix(tag, "docker.io/") || strings.HasPrefix(tag, "index.docker.io/") {
+		return false
+	}
+	return strings.Contains(tag, "docker.io")
+}
+
+// sameDigest says whether the live image is pinned by a digest that the
+// profile's imageID, as the container runtime reported it, ends with.
+func sameDigest(profileImageID, liveImage string) bool {
+	ref, err := name.NewDigest(liveImage)
+	if err != nil || profileImageID == "" {
+		return false
+	}
+	digest := ref.DigestStr()
+	return profileImageID == digest || strings.HasSuffix(profileImageID, "@"+digest)
 }
 
 // normalizedImage writes an image reference the way node-agent records it in
