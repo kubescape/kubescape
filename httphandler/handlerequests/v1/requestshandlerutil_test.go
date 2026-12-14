@@ -50,6 +50,26 @@ func TestDefaultScanInfo(t *testing.T) {
 	assert.Nil(t, s.Submit.Get(), "Submit must not be marked explicitly set by default")
 }
 
+// The handler's artifacts directory is a cache: when it has no framework yet, the
+// scan has to be able to download one.
+func TestScanInfoMarksArtifactsAsCached(t *testing.T) {
+	t.Setenv("KS_DOWNLOAD_ARTIFACTS", "false")
+	s := defaultScanInfo()
+	assert.NotEmpty(t, s.UseArtifactsFrom)
+	assert.True(t, s.ArtifactsFromCache)
+
+	t.Setenv("KS_DOWNLOAD_ARTIFACTS", "true")
+	s = defaultScanInfo()
+	assert.Empty(t, s.UseArtifactsFrom)
+	assert.False(t, s.ArtifactsFromCache)
+
+	useCached := true
+	s, _, err := ToScanInfo(&utilsmetav1.PostScanRequest{UseCachedArtifacts: &useCached})
+	require.NoError(t, err)
+	assert.NotEmpty(t, s.UseArtifactsFrom)
+	assert.True(t, s.ArtifactsFromCache)
+}
+
 func TestDefaultScanInfo_SubmitExplicitlySetFromEnv(t *testing.T) {
 	t.Setenv("KS_SUBMIT", "false")
 
