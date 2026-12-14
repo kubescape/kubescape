@@ -10,10 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A link target change that kqueue does not report, such as an atomic
-// replacement of the link with the same name, has to be caught by the timed
-// readlink check: a Helm chart selected through "charts/current" must be
-// reread when that link points elsewhere.
+// A retargeted link that kqueue does not report has to be caught by the
+// timed readlink check: a Helm chart selected through "charts/current" must
+// be reread when that link points elsewhere. The retarget below replaces the
+// link under the same name with rename, so the test does not rely on a gap
+// between a removal and a new link.
 func TestCheckDependencyLinksNoticesRetargetedSymlink(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
@@ -34,8 +35,10 @@ func TestCheckDependencyLinksNoticesRetargetedSymlink(t *testing.T) {
 	require.Equal(t, first, watcher.dependencyLinks[link])
 	require.NotNil(t, watcher.dependencyLinkCheck, "the check is timed again after it runs")
 
-	require.NoError(t, os.Remove(link))
-	require.NoError(t, os.Symlink(second, link))
+	// rename replaces the link atomically: there is no moment without a link.
+	replacement := filepath.Join(dir, "current-new")
+	require.NoError(t, os.Symlink(second, replacement))
+	require.NoError(t, os.Rename(replacement, link))
 	watcher.checkDependencyLinks()
 	require.Equal(t, []string{link}, notified, "the retargeted link is reported once")
 	require.Equal(t, second, watcher.dependencyLinks[link])
