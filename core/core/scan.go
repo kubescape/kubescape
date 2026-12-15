@@ -1382,10 +1382,6 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 	return jobs
 }
 
-func shouldAppendDefaultCreds(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, registryMapping map[string]string) bool {
-	return shouldAppendDefaultCredsWithSelectorMode(credsList, defaultCreds, image, registryMapping, true)
-}
-
 func shouldAppendDefaultCredsWithSelectorMode(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, registryMapping map[string]string, allowSourceSelectors bool) bool {
 	if defaultCreds.Token == "" && defaultCreds.Username == "" && defaultCreds.Password == "" {
 		return false
@@ -1404,10 +1400,6 @@ func shouldAppendDefaultCredsWithSelectorMode(credsList []imagescan.RegistryCred
 		return false
 	}
 	return cliCredsFillRegistryGapWithSelectorMode(credsList, defaultCreds, mappedImage, allowSourceSelectors)
-}
-
-func cliCredsFillRegistryGap(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string) bool {
-	return cliCredsFillRegistryGapWithSelectorMode(credsList, defaultCreds, image, true)
 }
 
 func cliCredsFillRegistryGapWithSelectorMode(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, allowSourceSelectors bool) bool {

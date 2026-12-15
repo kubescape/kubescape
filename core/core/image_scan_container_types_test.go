@@ -2,10 +2,13 @@ package core
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	grypepkg "github.com/anchore/grype/grype/pkg"
 	"github.com/anchore/grype/grype/vulnerability"
@@ -714,6 +717,7 @@ func TestWorkloadLiteralImageRefThroughRealScanner(t *testing.T) {
 
 	t.Run("existing local SBOM file is read when selectors enabled but never read when LiteralImageRef=true", func(t *testing.T) {
 		tmpDir := t.TempDir()
+		sbomFile := filepath.Join(tmpDir, "1.0")
 		localSBOM := `{
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
@@ -727,17 +731,29 @@ func TestWorkloadLiteralImageRefThroughRealScanner(t *testing.T) {
     }
   ]
 }`
-		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "1.0"), []byte(localSBOM), 0o600))
+		require.NoError(t, os.WriteFile(sbomFile, []byte(localSBOM), 0o600))
 		origWD, err := os.Getwd()
 		require.NoError(t, err)
 		require.NoError(t, os.Chdir(tmpDir))
-		t.Cleanup(func() { _ = os.Chdir(origWD) })
+		// Registered after t.TempDir() so LIFO cleanup restores WD and collects any
+		// unclosed *os.File opened by Grype's syftSBOMProvider before TempDir RemoveAll (Windows).
+		t.Cleanup(func() {
+			_ = os.Chdir(origWD)
+			for i := 0; i < 10; i++ {
+				runtime.GC()
+				if err := os.Remove(sbomFile); err == nil || errors.Is(err, os.ErrNotExist) {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
 
 		cliData, cliErr := scanTargetForPlatform(cancelledCtx, realSvc, "sbom:1.0", imagescan.RegistryCredentials{}, nil, nil, "", true)
 		require.NoError(t, cliErr)
 		require.NotNil(t, cliData)
 		require.Len(t, cliData.Packages, 1)
 		assert.Equal(t, "local-sbom-package", cliData.Packages[0].Name)
+		cliData = nil
 
 		workloadData, workloadErr := scanTargetForPlatform(cancelledCtx, realSvc, "sbom:1.0", imagescan.RegistryCredentials{}, nil, nil, "", false)
 		assert.Nil(t, workloadData)

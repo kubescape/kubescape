@@ -1559,20 +1559,6 @@ func credentialsMatchRegistry(creds imagescan.RegistryCredentials, host string) 
 	return authority == host
 }
 
-// credentialsForImage returns the deduplicated subset of credsList that applies
-// to image's registry host, ordered with host-scoped entries before wildcard
-// (empty-authority) entries, or a single empty anonymous credential if none match.
-func credentialsForImage(image string, credsList []imagescan.RegistryCredentials) []imagescan.RegistryCredentials {
-	if len(credsList) == 0 {
-		return []imagescan.RegistryCredentials{{}}
-	}
-	host, ok := imageRegistryHost(image)
-	if !ok {
-		return credsList
-	}
-	return credentialsForRegistryHost(host, credsList)
-}
-
 func credentialsForImageWithSelectorMode(image string, credsList []imagescan.RegistryCredentials, allowSourceSelectors bool) []imagescan.RegistryCredentials {
 	if len(credsList) == 0 {
 		return []imagescan.RegistryCredentials{{}}
