@@ -136,7 +136,7 @@ Helm charts are rendered as a new installation (`.Release.IsInstall` is `true`,
 
 `--watch` keeps a scan of local manifests running while you edit them. It scans
 the given files or directories once, then scans again each time one of them
-changes, and compares each scan with the last good one:
+changes. When a baseline exists, it compares successful scans against it:
 
 ```bash
 kubescape scan ./manifests --watch
@@ -166,10 +166,10 @@ findings before saying how many more there are.
   instead of the files that match it now: unquoted, a file added later is
   neither watched nor scanned. A kustomization or a Terraform file is watched
   through its directory, since it is rendered with the files around it.
-- A scan that fails keeps the previous baseline. A scan that could not read
-  every manifest is compared with the baseline, if there is one, but does not
-  become the baseline. If the first scan is incomplete, there is nothing to
-  compare it with, and the next complete scan becomes the first baseline.
+- A failed scan keeps the baseline and prints no comparison, including when
+  every manifest is invalid. A successful but incomplete scan compares with an
+  existing baseline without replacing it. An initial incomplete scan has no
+  baseline to compare with. The first complete scan establishes the baseline.
 - If the first scan finds no manifest, cannot parse one, or finds no Kubernetes
   object to scan, the watch keeps running and scans again after the next
   change. Any other failure of the first scan, such as policies that cannot be
