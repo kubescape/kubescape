@@ -497,7 +497,7 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 			// is nil for a resource whose removeData pass found no reference-backed
 			// env vars; transformTypedEnv/transformUnstructuredEnv treat that the
 			// same as "no additional names to anonymize", which is correct.
-			if err := transformContainerMetadata(resource, session.EnvVarSecretRefs[oldID], transformer); err != nil {
+			if err := transformResourceContainers(resource, session.EnvVarSecretRefs, oldID, transformer); err != nil {
 				transformErr = err
 				return false
 			}
