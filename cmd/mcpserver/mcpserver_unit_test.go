@@ -220,6 +220,10 @@ func TestReadResourceWithFakeClient(t *testing.T) {
 		Spec: storagev1beta1.VulnerabilityManifestSpec{Payload: storagev1beta1.GrypeDocument{Matches: []storagev1beta1.Match{
 			{Vulnerability: storagev1beta1.Vulnerability{VulnerabilityMetadata: storagev1beta1.VulnerabilityMetadata{ID: "CVE-1"}}},
 			{Vulnerability: storagev1beta1.Vulnerability{VulnerabilityMetadata: storagev1beta1.VulnerabilityMetadata{ID: "CVE-2"}}},
+			{
+				Vulnerability:          storagev1beta1.Vulnerability{VulnerabilityMetadata: storagev1beta1.VulnerabilityMetadata{ID: "GHSA-3"}},
+				RelatedVulnerabilities: []storagev1beta1.VulnerabilityMetadata{{ID: "CVE-3"}},
+			},
 		}}},
 	}
 	client := storagefake.NewClientset(manifest)
@@ -231,9 +235,12 @@ func TestReadResourceWithFakeClient(t *testing.T) {
 		wantIDs []string
 		details bool
 	}{
-		{name: "default CVE list", uri: "kubescape://vulnerability-manifests/security/manifest", wantIDs: []string{"CVE-1", "CVE-2"}},
-		{name: "explicit CVE list", uri: "kubescape://vulnerability-manifests/security/manifest/cve_list", wantIDs: []string{"CVE-1", "CVE-2"}},
+		{name: "default CVE list", uri: "kubescape://vulnerability-manifests/security/manifest", wantIDs: []string{"CVE-1", "CVE-2", "GHSA-3"}},
+		{name: "explicit CVE list", uri: "kubescape://vulnerability-manifests/security/manifest/cve_list", wantIDs: []string{"CVE-1", "CVE-2", "GHSA-3"}},
 		{name: "CVE details", uri: "kubescape://vulnerability-manifests/security/manifest/cve_details/CVE-2", wantIDs: []string{"CVE-2"}, details: true},
+		{name: "CVE details ignore case", uri: "kubescape://vulnerability-manifests/security/manifest/cve_details/cve-2", wantIDs: []string{"CVE-2"}, details: true},
+		{name: "CVE details by related CVE", uri: "kubescape://vulnerability-manifests/security/manifest/cve_details/CVE-3", wantIDs: []string{"GHSA-3"}, details: true},
+		{name: "CVE details by advisory ID", uri: "kubescape://vulnerability-manifests/security/manifest/cve_details/GHSA-3", wantIDs: []string{"GHSA-3"}, details: true},
 		{name: "missing CVE details", uri: "kubescape://vulnerability-manifests/security/manifest/cve_details/CVE-999", wantIDs: nil, details: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {

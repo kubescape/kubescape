@@ -795,7 +795,7 @@ func (ksServer *KubescapeMcpserver) ReadResource(ctx context.Context, request mc
 		// CVE details
 		var match []v1beta1.Match
 		for i := range matches {
-			if matches[i].Vulnerability.ID == cveID {
+			if matchHasVulnerabilityID(&matches[i], cveID) {
 				match = append(match, matches[i])
 			}
 		}
@@ -809,6 +809,22 @@ func (ksServer *KubescapeMcpserver) ReadResource(ctx context.Context, request mc
 		URI:  uri,
 		Text: string(responseJson),
 	}}, nil
+}
+
+// matchHasVulnerabilityID reports whether a match is the given vulnerability,
+// under its own ID or a related one, ignoring case. Grype names a package
+// matched through the GitHub advisory database by its GHSA ID and lists the
+// CVE as related.
+func matchHasVulnerabilityID(m *v1beta1.Match, id string) bool {
+	if strings.EqualFold(m.Vulnerability.ID, id) {
+		return true
+	}
+	for _, related := range m.RelatedVulnerabilities {
+		if related.ID != "" && strings.EqualFold(related.ID, id) {
+			return true
+		}
+	}
+	return false
 }
 
 func (ksServer *KubescapeMcpserver) ReadConfigurationResource(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
