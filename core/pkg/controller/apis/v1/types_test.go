@@ -51,7 +51,7 @@ func TestDeepCopyIsIndependent(t *testing.T) {
 	copied.Spec.Policies[0] = "mutated"
 	*copied.Spec.FailThresholds.Critical = 99
 	copied.Status.ResultRef.Name = "mutated"
-	copied.ObjectMeta.Name = "mutated"
+	copied.Name = "mutated"
 
 	if original.Spec.Targets[0] != "cluster" {
 		t.Errorf("targets aliased: %v", original.Spec.Targets)
@@ -65,8 +65,8 @@ func TestDeepCopyIsIndependent(t *testing.T) {
 	if original.Status.ResultRef.Name != "nightly-1" {
 		t.Errorf("result ref aliased: %v", original.Status.ResultRef)
 	}
-	if original.ObjectMeta.Name != "nightly" {
-		t.Errorf("metadata aliased: %v", original.ObjectMeta.Name)
+	if original.Name != "nightly" {
+		t.Errorf("metadata aliased: %v", original.Name)
 	}
 	if copied.DeepCopyObject() == nil {
 		t.Error("DeepCopyObject returned nil")
@@ -93,12 +93,12 @@ func TestScanResultListDeepCopyIsIndependent(t *testing.T) {
 	if copied.Items[0].Spec.RequestRef == nil || copied.Items[0].Spec.RequestRef.Name != "req-1" {
 		t.Fatalf("request ref mangled by copy: %+v", copied.Items[0].Spec.RequestRef)
 	}
-	copied.Items[0].ObjectMeta.Name = "mutated"
+	copied.Items[0].Name = "mutated"
 	copied.Items[0].Spec.RequestRef.Name = "mutated"
 	copied.Items[0].Spec.ReportConfigMapRef.Name = "mutated"
 
-	if original.Items[0].ObjectMeta.Name != "result-1" {
-		t.Errorf("item metadata aliased: %v", original.Items[0].ObjectMeta.Name)
+	if original.Items[0].Name != "result-1" {
+		t.Errorf("item metadata aliased: %v", original.Items[0].Name)
 	}
 	if original.Items[0].Spec.RequestRef.Name != "req-1" {
 		t.Errorf("request ref aliased or cleared: %+v", original.Items[0].Spec.RequestRef)
