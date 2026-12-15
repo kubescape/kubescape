@@ -147,7 +147,7 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 		return nil, nil
 	}
 	findings, reportBytes, ok := coord.codeActionContext(path, doc.openID, doc.version)
-	if !ok || len(findings) == 0 || len(reportBytes) == 0 {
+	if !ok || len(findings) == 0 {
 		return nil, nil
 	}
 
@@ -162,59 +162,82 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 	}
 	workspaceRoot := coord.rootFor(path)
 	useDocChanges := s.useDocumentChanges()
+	supportsCreate := s.canCreateFiles()
 
 	var actions []protocol.CommandOrCodeAction
+	fixActionCount := 0
 	if wantQuickFix {
 		targetFindings := selectCodeActionFindings(findings, params)
-		seenControls := make(map[string]struct{})
-		for _, f := range targetFindings {
-			if f.ControlID == "" {
-				continue
-			}
-			if _, dup := seenControls[f.ControlID]; dup {
-				continue
-			}
-			seenControls[f.ControlID] = struct{}{}
+		if len(reportBytes) > 0 {
+			seenControls := make(map[string]struct{})
+			for _, f := range targetFindings {
+				if f.ControlID == "" {
+					continue
+				}
+				if _, dup := seenControls[f.ControlID]; dup {
+					continue
+				}
+				seenControls[f.ControlID] = struct{}{}
 
-			plan, err := planner(ctx, fixPlanRequest{
-				filePath:      doc.path,
-				documentText:  doc.text,
-				reportBytes:   reportBytes,
-				workspaceRoot: workspaceRoot,
-				controlIDs:    []string{f.ControlID},
-			})
-			if err != nil || plan.patchedText == "" || plan.patchedText == doc.text {
-				continue
+				plan, err := planner(ctx, fixPlanRequest{
+					filePath:      doc.path,
+					documentText:  doc.text,
+					reportBytes:   reportBytes,
+					workspaceRoot: workspaceRoot,
+					controlIDs:    []string{f.ControlID},
+				})
+				if err != nil || plan.patchedText == "" || plan.patchedText == doc.text {
+					continue
+				}
+				edits := computeTextEdits(doc.text, plan.patchedText)
+				if len(edits) == 0 {
+					continue
+				}
+				// Re-verify the document did not change while planning fixes.
+				if now, stillOpen := s.docs.get(path); !stillOpen || now.openID != doc.openID || now.version != doc.version {
+					return nil, nil
+				}
+				placeholder := hasFixPlaceholder(plan.patchedText)
+				title := fmt.Sprintf("Kubescape: Fix %s (%s)", f.ControlID, f.ControlName)
+				if placeholder {
+					title += " (requires value)"
+				}
+				kind := codeActionKindQuickFixKubescape
+				preferred := !placeholder
+				actions = append(actions, &protocol.CodeAction{
+					Title:       title,
+					Kind:        &kind,
+					Diagnostics: matchingDiagnosticsForControl(findings, f.ControlID, params),
+					IsPreferred: &preferred,
+					Edit:        workspaceEditForClient(doc.uri, doc.version, edits, useDocChanges),
+				})
+				fixActionCount++
 			}
-			edits := computeTextEdits(doc.text, plan.patchedText)
-			if len(edits) == 0 {
-				continue
+		}
+
+		if s.exceptionsPath != "" {
+			excludeActions := buildExcludeCodeActions(
+				targetFindings,
+				findings,
+				params,
+				s.exceptionsPath,
+				s.docs.getByCanonical,
+				useDocChanges,
+				supportsCreate,
+			)
+			if len(excludeActions) > 0 {
+				if now, stillOpen := s.docs.get(path); !stillOpen || now.openID != doc.openID || now.version != doc.version {
+					return nil, nil
+				}
+				actions = append(actions, excludeActions...)
 			}
-			// Re-verify the document did not change while planning fixes.
-			if now, stillOpen := s.docs.get(path); !stillOpen || now.openID != doc.openID || now.version != doc.version {
-				return nil, nil
-			}
-			placeholder := hasFixPlaceholder(plan.patchedText)
-			title := fmt.Sprintf("Kubescape: Fix %s (%s)", f.ControlID, f.ControlName)
-			if placeholder {
-				title += " (requires value)"
-			}
-			kind := codeActionKindQuickFixKubescape
-			preferred := !placeholder
-			actions = append(actions, &protocol.CodeAction{
-				Title:       title,
-				Kind:        &kind,
-				Diagnostics: matchingDiagnosticsForControl(findings, f.ControlID, params),
-				IsPreferred: &preferred,
-				Edit:        workspaceEditForClient(doc.uri, doc.version, edits, useDocChanges),
-			})
 		}
 	}
 
-	if wantFixAll {
+	if wantFixAll && len(reportBytes) > 0 {
 		allControlIDs := uniqueControlIDs(findings)
 		explicitFixAll := len(params.Context.Only) > 0 && actionKindMatchesOnly(codeActionKindSourceFixAllKubescape, params.Context.Only)
-		if len(allControlIDs) > 0 && (len(actions) > 1 || explicitFixAll) {
+		if len(allControlIDs) > 0 && (fixActionCount > 1 || explicitFixAll) {
 			plan, err := planner(ctx, fixPlanRequest{
 				filePath:      doc.path,
 				documentText:  doc.text,
