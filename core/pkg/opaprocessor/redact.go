@@ -101,27 +101,55 @@ var attachedPasswordTools = map[string]struct{}{
 
 // passwordFlag is a client's password flag. Each one always takes the
 // password as its value. attached is true when the client also reads a
-// password attached to the flag, as in ldapsearch -wSECRET.
+// password attached to the flag, as in ldapsearch -wSECRET. options is the
+// client's getopt option string when it reads short options in groups, as
+// in ldapsearch -xw SECRET or -xwSECRET.
 type passwordFlag struct {
 	flag     string
 	attached bool
+	options  string
 }
+
+// ldapOptions are the getopt options every OpenLDAP client tool reads, after
+// its own. -h and -p are those of OpenLDAP before 2.6.
+const ldapOptions = "Cd:D:e:f:h:H:IMnNO:o:p:P:QR:U:vVw:WxX:y:Y:Z"
 
 // Clients whose password flag does not look like a password, so isSecretFlag
 // can't find it. redis-cli reads -a only as a separate word.
 var clientPasswordFlags = map[string]passwordFlag{
-	"redis-cli":   {"-a", false},
-	"ldapsearch":  {"-w", true},
-	"ldapmodify":  {"-w", true},
-	"ldapadd":     {"-w", true},
-	"ldapdelete":  {"-w", true},
-	"ldapmodrdn":  {"-w", true},
-	"ldappasswd":  {"-w", true},
-	"ldapwhoami":  {"-w", true},
-	"ldapcompare": {"-w", true},
-	"ldapexop":    {"-w", true},
-	"sqlcmd":      {"-P", true},
-	"bcp":         {"-P", true},
+	"redis-cli":   {"-a", false, ""},
+	"ldapsearch":  {"-w", true, "a:Ab:cE:F:l:Ls:S:tT:uz:" + ldapOptions},
+	"ldapmodify":  {"-w", true, "aE:rS:" + ldapOptions},
+	"ldapadd":     {"-w", true, "aE:rS:" + ldapOptions},
+	"ldapdelete":  {"-w", true, "r" + ldapOptions},
+	"ldapmodrdn":  {"-w", true, "rs:" + ldapOptions},
+	"ldappasswd":  {"-w", true, "Ea:As:St:T:" + ldapOptions},
+	"ldapwhoami":  {"-w", true, ldapOptions},
+	"ldapcompare": {"-w", true, "z" + ldapOptions},
+	"ldapexop":    {"-w", true, ldapOptions},
+	"sqlcmd":      {"-P", true, ""},
+	"bcp":         {"-P", true, ""},
+}
+
+// getoptValue reads word as a group of short options of a getopt option
+// string, such as -xw or -xwSECRET, and reports whether the group ends in
+// option, with the value attached to it. A group in which another option
+// takes the rest as its value, as -bw for ldapsearch -b w, does not.
+func getoptValue(word, options string, option byte) (attached string, ok bool) {
+	if len(word) < 2 || word[0] != '-' || word[1] == '-' {
+		return "", false
+	}
+	for i := 1; i < len(word); i++ {
+		c := word[i]
+		j := strings.IndexByte(options, c)
+		if c == ':' || j < 0 {
+			return "", false
+		}
+		if j+1 < len(options) && options[j+1] == ':' {
+			return word[i+1:], c == option
+		}
+	}
+	return "", false
 }
 
 // sshpassOption reads a group of sshpass short options, such as -v, -vp or
@@ -162,6 +190,9 @@ type argState struct {
 	// passwordFlags maps the password flags of the clients seen so far to
 	// whether a password attached to the flag is read too.
 	passwordFlags map[string]bool
+	// groupedFlags are those password flags of the clients seen so far
+	// that their getopt also reads within a group of options.
+	groupedFlags []passwordFlag
 }
 
 // Commands that run the command given after them.
@@ -191,6 +222,9 @@ func (s *argState) next(word string) {
 					s.passwordFlags = map[string]bool{}
 				}
 				s.passwordFlags[pf.flag] = s.passwordFlags[pf.flag] || pf.attached
+				if pf.options != "" {
+					s.groupedFlags = append(s.groupedFlags, pf)
+				}
 			}
 			if _, ok := attachedPasswordTools[name]; ok {
 				s.mysql = true
@@ -216,6 +250,11 @@ func (s *argState) next(word string) {
 	}
 	s.started = s.started || strings.HasPrefix(word, "-") || !assignment
 	_, clientPassword := s.passwordFlags[word]
+	for _, pf := range s.groupedFlags {
+		if attached, ok := getoptValue(word, pf.options, pf.flag[1]); ok && attached == "" {
+			clientPassword = true
+		}
+	}
 	clientPassword = clientPassword || s.sshpassValue && sshpassOpt == 'p'
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
@@ -268,6 +307,11 @@ func (s *argState) redactToolArg(word string) string {
 	for flag, attached := range s.passwordFlags {
 		if attached && len(word) > len(flag) && strings.HasPrefix(word, flag) {
 			return flag + redactedValue
+		}
+	}
+	for _, pf := range s.groupedFlags {
+		if attached, ok := getoptValue(word, pf.options, pf.flag[1]); ok && attached != "" {
+			return word[:len(word)-len(attached)] + redactedValue
 		}
 	}
 	if s.curl {
