@@ -155,7 +155,7 @@ func TestPrivacyModesPreserveVAPEnrichment(t *testing.T) {
 				"apiVersion": "admissionregistration.k8s.io/v1",
 				"kind":       "ValidatingAdmissionPolicy",
 				"metadata": map[string]any{
-					"name":   "custom-policy",
+					"name":   "custom-vap-policy",
 					"labels": map[string]any{"controlId": customPolicyControlID},
 				},
 				"spec": map[string]any{"failurePolicy": "Fail"},
@@ -165,7 +165,7 @@ func TestPrivacyModesPreserveVAPEnrichment(t *testing.T) {
 				"kind":       "ValidatingAdmissionPolicyBinding",
 				"metadata":   map[string]any{"name": "custom-binding"},
 				"spec": map[string]any{
-					"policyName":        "custom-policy",
+					"policyName":        "custom-vap-policy",
 					"validationActions": []any{"Deny"},
 				},
 			}}
@@ -188,16 +188,20 @@ func TestPrivacyModesPreserveVAPEnrichment(t *testing.T) {
 			enforcement := session.Report.SummaryDetails.Controls[transformedID].VAPEnforcement
 			require.NotNil(t, enforcement)
 			assert.True(t, enforcement.Bound)
-			assert.Equal(t, "custom-policy", enforcement.PolicyName)
+			assert.NotEqual(t, "custom-vap-policy", enforcement.PolicyName)
+			assert.Equal(t, []string{"Deny"}, enforcement.Actions)
 
 			require.NoError(t, handler.HandleResults(context.Background(), &cautils.ScanInfo{}))
 			enforcement = session.Report.SummaryDetails.Controls[transformedID].VAPEnforcement
 			require.NotNil(t, enforcement)
 			assert.True(t, enforcement.Bound)
+			assert.NotEqual(t, "custom-vap-policy", enforcement.PolicyName)
+			assert.Equal(t, []string{"Deny"}, enforcement.Actions)
 
 			serialized, err := handler.ToJson()
 			require.NoError(t, err)
 			assert.NotContains(t, string(serialized), customPolicyControlID)
+			assert.NotContains(t, string(serialized), "custom-vap-policy")
 
 			var output map[string]any
 			require.NoError(t, json.Unmarshal(serialized, &output))
@@ -208,6 +212,7 @@ func TestPrivacyModesPreserveVAPEnrichment(t *testing.T) {
 			vapOutput, ok := controlOutput["vapEnforcement"].(map[string]any)
 			require.True(t, ok, "privacy report must retain vapEnforcement")
 			assert.Equal(t, true, vapOutput["bound"])
+			assert.NotEqual(t, "custom-vap-policy", vapOutput["policyName"])
 
 			if !encrypt {
 				return
@@ -222,7 +227,11 @@ func TestPrivacyModesPreserveVAPEnrichment(t *testing.T) {
 			require.NoError(t, json.Unmarshal(decrypted, &restored))
 			restoredControl, ok := restored.SummaryDetails.Controls[customPolicyControlID]
 			require.True(t, ok)
-			require.NotNil(t, restoredControl["vapEnforcement"])
+			vapEnforcement, ok := restoredControl["vapEnforcement"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, "custom-vap-policy", vapEnforcement["policyName"])
+			assert.Equal(t, true, vapEnforcement["bound"])
+			assert.Equal(t, []any{"Deny"}, vapEnforcement["actions"])
 		})
 	}
 }

@@ -7,6 +7,7 @@ type controlIdentityTransformer struct {
 	transformer Transformer
 	ids         map[string]string
 	names       map[string]string
+	policies    map[string]string
 }
 
 func newControlIdentityTransformer(transformer Transformer) *controlIdentityTransformer {
@@ -14,6 +15,7 @@ func newControlIdentityTransformer(transformer Transformer) *controlIdentityTran
 		transformer: transformer,
 		ids:         make(map[string]string),
 		names:       make(map[string]string),
+		policies:    make(map[string]string),
 	}
 }
 
@@ -23,6 +25,10 @@ func (t *controlIdentityTransformer) controlID(value string) (string, error) {
 
 func (t *controlIdentityTransformer) controlName(value string) (string, error) {
 	return t.transform(t.names, "control-name", value)
+}
+
+func (t *controlIdentityTransformer) vapPolicyName(value string) (string, error) {
+	return t.transform(t.policies, "vap-policy", value)
 }
 
 func (t *controlIdentityTransformer) transform(memo map[string]string, prefix, value string) (string, error) {

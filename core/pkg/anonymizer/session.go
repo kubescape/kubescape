@@ -931,6 +931,14 @@ func transformControlSummaries(controls reportsummary.ControlSummaries, transfor
 		if control.Name, err = controlTransformer.controlName(control.Name); err != nil {
 			return nil, err
 		}
+		if control.VAPEnforcement != nil {
+			vapEnforcement := *control.VAPEnforcement
+			vapEnforcement.Actions = slices.Clone(vapEnforcement.Actions)
+			if vapEnforcement.PolicyName, err = controlTransformer.vapPolicyName(vapEnforcement.PolicyName); err != nil {
+				return nil, err
+			}
+			control.VAPEnforcement = &vapEnforcement
+		}
 
 		originalResourceIDs := control.ResourceIDs.All()
 		remappedResourceIDs := helpersv1.AllLists{}

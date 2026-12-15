@@ -1398,6 +1398,19 @@ func (d *reportDecryptor) decryptControlSummaries(raw json.RawMessage, context s
 				return nil, err
 			}
 		}
+		if vapRaw, ok := entry["vapEnforcement"]; ok && !isJSONNull(vapRaw) {
+			vapContext := entryContext + ".vapEnforcement"
+			vapEnforcement, err := decodeObject(vapRaw, vapContext)
+			if err != nil {
+				return nil, err
+			}
+			if err := d.decryptStringField(vapEnforcement, "policyName", vapContext+".policyName", decryptIfEncrypted); err != nil {
+				return nil, err
+			}
+			if entry["vapEnforcement"], err = json.Marshal(vapEnforcement); err != nil {
+				return nil, fmt.Errorf("failed to marshal %s: %w", vapContext, err)
+			}
+		}
 		newKey, err := decryptIfEncrypted(key, d.dek)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decrypt %s control ID key: %w", context, err)
