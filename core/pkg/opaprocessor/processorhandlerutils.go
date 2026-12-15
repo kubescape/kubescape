@@ -1063,23 +1063,24 @@ func removePodData(workload workloadinterface.IWorkload) map[string]map[string]s
 		}
 	}
 
+	obj, kind := workload.GetObject(), workload.GetKind()
+
 	// containers
-	if containers, err := workload.GetContainers(); err == nil && len(containers) > 0 {
+	if containers, err := podContainers[corev1.Container](obj, kind, "containers"); err == nil && len(containers) > 0 {
 		addRefsByContainer(removeContainersData(containers))
-		workloadinterface.SetInMap(workload.GetObject(), workloadinterface.PodSpec(workload.GetKind()), "containers", containers)
+		workloadinterface.SetInMap(obj, podSpecPath(kind), "containers", containers)
 	}
 
 	// init containers
-
-	if initContainers, err := workload.GetInitContainers(); err == nil && len(initContainers) > 0 {
+	if initContainers, err := podContainers[corev1.Container](obj, kind, "initContainers"); err == nil && len(initContainers) > 0 {
 		addRefsByContainer(removeContainersData(initContainers))
-		workloadinterface.SetInMap(workload.GetObject(), workloadinterface.PodSpec(workload.GetKind()), "initContainers", initContainers)
+		workloadinterface.SetInMap(obj, podSpecPath(kind), "initContainers", initContainers)
 	}
 
 	// ephemeral containers
-	if ephemeralContainers, err := workload.GetEphemeralContainers(); err == nil && len(ephemeralContainers) > 0 {
+	if ephemeralContainers, err := podContainers[corev1.EphemeralContainer](obj, kind, "ephemeralContainers"); err == nil && len(ephemeralContainers) > 0 {
 		addRefsByContainer(removeEphemeralContainersData(ephemeralContainers))
-		workloadinterface.SetInMap(workload.GetObject(), workloadinterface.PodSpec(workload.GetKind()), "ephemeralContainers", ephemeralContainers)
+		workloadinterface.SetInMap(obj, podSpecPath(kind), "ephemeralContainers", ephemeralContainers)
 	}
 
 	return refsByContainer
