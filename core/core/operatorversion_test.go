@@ -27,9 +27,10 @@ func newFakeDeployClient() dynamic.Interface {
 func TestCheckOperatorVersionWithClient(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("nil client returns nil", func(t *testing.T) {
+	t.Run("nil client returns ErrOperatorClusterUnavailable", func(t *testing.T) {
 		err := CheckOperatorVersionWithClient(ctx, nil, "kubescape", "v0.2.240")
-		require.NoError(t, err)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOperatorClusterUnavailable)
 	})
 
 	t.Run("deployment version older than min version returns error", func(t *testing.T) {
@@ -53,6 +54,7 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 
 		err = CheckOperatorVersionWithClient(ctx, dyn, "kubescape", "v0.2.240")
 		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOperatorTooOld)
 		assert.Contains(t, err.Error(), "operator remediate patch requires Kubescape Operator >= v0.2.240")
 		assert.Contains(t, err.Error(), "found v0.2.224 in namespace \"kubescape\"")
 	})
@@ -139,7 +141,7 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 		assert.Contains(t, err.Error(), "operator remediate patch requires Kubescape Operator >= v0.2.240")
 	})
 
-	t.Run("deployment image tag latest is allowed", func(t *testing.T) {
+	t.Run("deployment image tag latest returns ErrOperatorVersionUnknown", func(t *testing.T) {
 		dyn := newFakeDeployClient()
 
 		deploy := &unstructured.Unstructured{
@@ -168,14 +170,68 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 		require.NoError(t, err)
 
 		err = CheckOperatorVersionWithClient(ctx, dyn, "kubescape", "v0.2.240")
-		require.NoError(t, err)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOperatorVersionUnknown)
+		assert.Contains(t, err.Error(), "latest")
 	})
 
-	t.Run("no deployment found is allowed", func(t *testing.T) {
+	t.Run("no deployment found returns ErrOperatorNotFound", func(t *testing.T) {
 		dyn := newFakeDeployClient()
 
 		err := CheckOperatorVersionWithClient(ctx, dyn, "kubescape", "v0.2.240")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOperatorNotFound)
+	})
+
+	t.Run("get and list returning NotFound returns ErrOperatorNotFound without panicking", func(t *testing.T) {
+		dynFake := newFakeDeployClient().(*dynamicfake.FakeDynamicClient)
+		dynFake.PrependReactor("get", "deployments", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "deployments"}, "operator")
+		})
+		dynFake.PrependReactor("list", "deployments", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "deployments"}, "")
+		})
+
+		err := CheckOperatorVersionWithClient(ctx, dynFake, "kubescape", "v0.2.240")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOperatorNotFound)
+	})
+
+	t.Run("list returns deployment with v0.1.0 against minimum v0.2.0 returns ErrOperatorTooOld", func(t *testing.T) {
+		dyn := newFakeDeployClient()
+
+		deploy := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata": map[string]interface{}{
+					"name":      "custom-op",
+					"namespace": "kubescape",
+					"labels": map[string]interface{}{
+						"app": "operator",
+					},
+				},
+				"spec": map[string]interface{}{
+					"template": map[string]interface{}{
+						"spec": map[string]interface{}{
+							"containers": []interface{}{
+								map[string]interface{}{
+									"name":  "operator",
+									"image": "quay.io/kubescape/operator:v0.1.0",
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		_, err := dyn.Resource(operatorDeploymentGVR).Namespace("kubescape").Create(ctx, deploy, metav1.CreateOptions{})
 		require.NoError(t, err)
+
+		err = CheckOperatorVersionWithClient(ctx, dyn, "kubescape", "v0.2.0")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOperatorTooOld)
+		assert.Contains(t, err.Error(), "found v0.1.0 in namespace \"kubescape\"")
 	})
 
 	t.Run("deployment image tag with digest older than min version returns error", func(t *testing.T) {
@@ -288,6 +344,7 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 
 		err = CheckOperatorVersionWithClient(ctx, dyn, "kubescape", "v0.2.240")
 		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOperatorTooOld)
 		assert.Contains(t, err.Error(), "operator remediate patch requires Kubescape Operator >= v0.2.240")
 		assert.Contains(t, err.Error(), "found v0.2.224 in namespace \"kubescape\"")
 	})
@@ -327,7 +384,7 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	t.Run("development tag latest preferred over chart version label", func(t *testing.T) {
+	t.Run("development tag latest preferred over chart version label returns ErrOperatorVersionUnknown", func(t *testing.T) {
 		dyn := newFakeDeployClient()
 
 		deploy := &unstructured.Unstructured{
@@ -359,7 +416,8 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 		require.NoError(t, err)
 
 		err = CheckOperatorVersionWithClient(ctx, dyn, "kubescape", "v0.2.240")
-		require.NoError(t, err)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOperatorVersionUnknown)
 	})
 
 	t.Run("explicitly named operator container preferred over sidecar with operator in image", func(t *testing.T) {
@@ -396,6 +454,7 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 
 		err = CheckOperatorVersionWithClient(ctx, dyn, "kubescape", "v0.2.240")
 		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOperatorTooOld)
 		assert.Contains(t, err.Error(), "operator remediate patch requires Kubescape Operator >= v0.2.240")
 		assert.Contains(t, err.Error(), "found v0.2.224 in namespace \"kubescape\"")
 	})
@@ -465,6 +524,7 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 
 		err = CheckOperatorVersionWithClient(ctx, dyn, "kubescape", "v0.2.240")
 		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOperatorTooOld)
 		assert.Contains(t, err.Error(), "operator remediate patch requires Kubescape Operator >= v0.2.240")
 		assert.Contains(t, err.Error(), "found v0.2.224 in namespace \"kubescape\"")
 	})
@@ -541,6 +601,7 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 
 		err = CheckOperatorVersionWithClient(ctx, dyn, "kubescape", "v0.2.240")
 		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOperatorTooOld)
 		assert.Contains(t, err.Error(), "operator remediate patch requires Kubescape Operator >= v0.2.240")
 		assert.Contains(t, err.Error(), "found v0.2.224 in namespace \"kubescape\"")
 	})

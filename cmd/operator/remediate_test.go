@@ -438,7 +438,7 @@ func TestOperatorRemediateCmd_OperatorVersionEnforcement(t *testing.T) {
 	t.Cleanup(func() { checkOperatorVersion = prevCheck })
 
 	checkOperatorVersion = func(ctx context.Context, namespace string, minVersion string) error {
-		return fmt.Errorf("operator remediate patch requires Kubescape Operator >= %s (found v0.2.224 in namespace %q)", minVersion, namespace)
+		return fmt.Errorf("%w: operator remediate patch requires Kubescape Operator >= %s (found v0.2.224 in namespace %q)", core.ErrOperatorTooOld, minVersion, namespace)
 	}
 
 	// 1. Patch action fails when operator version is below minimum.
@@ -449,12 +449,44 @@ func TestOperatorRemediateCmd_OperatorVersionEnforcement(t *testing.T) {
 
 	err := cmd.Execute()
 	require.Error(t, err)
+	assert.ErrorIs(t, err, core.ErrOperatorTooOld)
 	assert.Contains(t, err.Error(), "operator remediate patch requires Kubescape Operator >= v0.2.240")
 	assert.Contains(t, err.Error(), "found v0.2.224 in namespace \"kubescape\"")
 
-	// 2. Non-patch actions (e.g. revert) do not invoke or fail on operator version check.
+	// 2. Unknown version (e.g. "latest") warns and continues.
 	op := newFakeOperator(t, "")
 	op.install(t)
+	checkOperatorVersion = func(ctx context.Context, namespace string, minVersion string) error {
+		return fmt.Errorf("%w in namespace %q (non-semver version %q)", core.ErrOperatorVersionUnknown, namespace, "latest")
+	}
+	cmdUnknown := getOperatorRemediateCmd(&mocks.MockIKubescape{}, cautils.OperatorInfo{})
+	cmdUnknown.SetArgs([]string{"patch", "--kind", "Deployment", "--name", "api", "--target-namespace", "default", "--patch", `{"spec":{"replicas":1}}`})
+	cmdUnknown.SetOut(io.Discard)
+	cmdUnknown.SetErr(io.Discard)
+	require.NoError(t, cmdUnknown.Execute())
+
+	// 3. NotFound warns and continues by default, but fails with --strict-operator-version.
+	checkOperatorVersion = func(ctx context.Context, namespace string, minVersion string) error {
+		return fmt.Errorf("%w in namespace %q", core.ErrOperatorNotFound, namespace)
+	}
+	cmdNotFound := getOperatorRemediateCmd(&mocks.MockIKubescape{}, cautils.OperatorInfo{})
+	cmdNotFound.SetArgs([]string{"patch", "--kind", "Deployment", "--name", "api", "--target-namespace", "default", "--patch", `{"spec":{"replicas":1}}`})
+	cmdNotFound.SetOut(io.Discard)
+	cmdNotFound.SetErr(io.Discard)
+	require.NoError(t, cmdNotFound.Execute())
+
+	cmdStrict := getOperatorRemediateCmd(&mocks.MockIKubescape{}, cautils.OperatorInfo{})
+	cmdStrict.SetArgs([]string{"patch", "--kind", "Deployment", "--name", "api", "--target-namespace", "default", "--patch", `{"spec":{"replicas":1}}`, "--strict-operator-version"})
+	cmdStrict.SetOut(io.Discard)
+	cmdStrict.SetErr(io.Discard)
+	strictErr := cmdStrict.Execute()
+	require.Error(t, strictErr)
+	assert.ErrorIs(t, strictErr, core.ErrOperatorNotFound)
+
+	// 4. Non-patch actions (e.g. revert) do not invoke or fail on operator version check.
+	checkOperatorVersion = func(ctx context.Context, namespace string, minVersion string) error {
+		return fmt.Errorf("%w: unexpected call", core.ErrOperatorTooOld)
+	}
 
 	cmdNonPatch := getOperatorRemediateCmd(&mocks.MockIKubescape{}, cautils.OperatorInfo{})
 	cmdNonPatch.SetArgs([]string{"revert", "--kind", "Deployment", "--name", "api", "--target-namespace", "default"})
