@@ -26,7 +26,22 @@ func texts(n *node.Node[core.Structure]) []string {
 	return out
 }
 
+// textDetails returns the properties of the first text component with value.
+func textDetails(n *node.Node[core.Structure], value string) map[string]any {
+	if d := n.GetData(); d.Type == "text" && fmt.Sprint(d.Value) == value {
+		return d.Details
+	}
+	for _, next := range n.GetNexts() {
+		if found := textDetails(next, value); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
 func black(string) *props.Color { return &props.BlackColor }
+
+func red(string) *props.Color { return &props.RedColor }
 
 func TestGenerateSectionTitle(t *testing.T) {
 	template := pdf.NewReportTemplate().GenerateSectionTitle("Skipped controls")
@@ -57,7 +72,7 @@ func TestGenerateImageTable(t *testing.T) {
 
 func TestGenerateSkippedControlsTable(t *testing.T) {
 	rows := []pdf.SkippedControlTableObject{
-		*pdf.NewSkippedControlTableRow("High", "C-0057", "Privileged container", "excluded by --skip-controls", black),
+		*pdf.NewSkippedControlTableRow("High", "C-0057", "Privileged container", "excluded by --skip-controls", red),
 		// A row without a color function falls back to black instead of panicking.
 		*pdf.NewSkippedControlTableRow("Medium", "C-0017", "Immutable container filesystem", "timed out", nil),
 	}
@@ -72,6 +87,13 @@ func TestGenerateSkippedControlsTable(t *testing.T) {
 	} {
 		assert.Contains(t, got, want)
 	}
+
+	// The severity takes the color the row's function gives, or black without one.
+	structure := template.GetStructure()
+	require.NotNil(t, textDetails(structure, "High"))
+	assert.Equal(t, props.RedColor.ToString(), textDetails(structure, "High")["prop_color"])
+	require.NotNil(t, textDetails(structure, "Medium"))
+	assert.Equal(t, props.BlackColor.ToString(), textDetails(structure, "Medium")["prop_color"])
 
 	_, err := template.GetPdf()
 	assert.NoError(t, err)
