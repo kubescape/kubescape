@@ -949,6 +949,41 @@ func TestRedactArg_UserPasswordPairs(t *testing.T) {
 	}
 }
 
+func TestRedactArg_CurlCookie(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"curl -fsS -b session=" + fake + " https://app.example.com/health", "curl -fsS -b XXXXXX https://app.example.com/health"},
+		{"curl --cookie sid=" + fake + " https://app.example.com/sync", "curl --cookie XXXXXX https://app.example.com/sync"},
+		{"curl --cookie=sid=" + fake + " https://x", "curl --cookie=XXXXXX https://x"},
+		{"curl -bsid=" + fake + " https://x", "curl -bXXXXXX https://x"},
+		{`curl -b "sid=` + fake + `; theme=dark" https://x`, "curl -b XXXXXX https://x"},
+		{"curl -b -sid=" + fake + " https://x", "curl -b XXXXXX https://x"},
+		{"sh -c 'curl -fsS -b session=" + fake + " https://app.example.com/health'", "sh -c 'curl -fsS -b XXXXXX https://app.example.com/health'"},
+		{"sudo curl -b sid=" + fake + " https://x", "sudo curl -b XXXXXX https://x"},
+		// Cookie jar paths (no '=') and empty cookie values stay intact.
+		{"curl -b cookies.txt https://x", "curl -b cookies.txt https://x"},
+		{"curl --cookie /tmp/cookies.txt https://x", "curl --cookie /tmp/cookies.txt https://x"},
+		{"curl --cookie=cookies.txt https://x", "curl --cookie=cookies.txt https://x"},
+		{"curl -bcookies.txt https://x", "curl -bcookies.txt https://x"},
+		{"curl -b - https://x", "curl -b - https://x"},
+		{"curl -b sid= https://x", "curl -b sid= https://x"},
+		{"curl --cookie= https://x", "curl --cookie= https://x"},
+		// Non-curl tools, client-specific flags, and subsequent commands.
+		{"grep -b foo=bar file", "grep -b foo=bar file"},
+		{"sqlcmd -S curl -U sa -b -P" + fake, "sqlcmd -S curl -U sa -b -PXXXXXX"},
+		{"sqlcmd -S curl -U sa -b -P" + fake + "=1", "sqlcmd -S curl -U sa -b -PXXXXXX"},
+		{"curl -b \\\n  sid=" + fake + " https://x", "curl -b \\\n  XXXXXX https://x"},
+		{"curl -b; echo sid=" + fake, "curl -b; echo sid=" + fake},
+		{"curl http://x; ls -bsid=" + fake, "curl http://x; ls -bsid=" + fake},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
 func TestLftpCommand(t *testing.T) {
 	tests := []struct {
 		name, want string
@@ -1013,4 +1048,33 @@ func TestRedactCommandLine_UserPasswordPairs(t *testing.T) {
 	args := []string{"admin%" + fake, "-c", "ls"}
 	redactCommandLine(command, args)
 	assert.Equal(t, []string{"admin%XXXXXX", "-c", "ls"}, args)
+}
+
+func TestRedactCommandLine_CurlCookie(t *testing.T) {
+	tests := []struct {
+		in, want []string
+	}{
+		{[]string{"curl", "--cookie", "sid=" + fake, "https://app.example.com/sync"}, []string{"curl", "--cookie", "XXXXXX", "https://app.example.com/sync"}},
+		{[]string{"curl", "-b", "sid=" + fake, "https://x"}, []string{"curl", "-b", "XXXXXX", "https://x"}},
+		{[]string{"curl", "--cookie=sid=" + fake, "https://x"}, []string{"curl", "--cookie=XXXXXX", "https://x"}},
+		{[]string{"curl", "-bsid=" + fake, "https://x"}, []string{"curl", "-bXXXXXX", "https://x"}},
+		{[]string{"curl", "-b", "-sid=" + fake, "https://x"}, []string{"curl", "-b", "XXXXXX", "https://x"}},
+		{[]string{"curl", "-b", "cookies.txt", "https://x"}, []string{"curl", "-b", "cookies.txt", "https://x"}},
+		{[]string{"curl", "--cookie", "/tmp/cookies.txt", "https://x"}, []string{"curl", "--cookie", "/tmp/cookies.txt", "https://x"}},
+		{[]string{"curl", "--cookie=cookies.txt", "https://x"}, []string{"curl", "--cookie=cookies.txt", "https://x"}},
+		{[]string{"curl", "-b", "sid=", "https://x"}, []string{"curl", "-b", "sid=", "https://x"}},
+		{[]string{"sqlcmd", "-S", "curl", "-U", "sa", "-b", "-P" + fake}, []string{"sqlcmd", "-S", "curl", "-U", "sa", "-b", "-PXXXXXX"}},
+	}
+	for _, tc := range tests {
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
+
+	command := []string{"curl", "-b"}
+	args := []string{"sid=" + fake, "https://x"}
+	redactCommandLine(command, args)
+	assert.Equal(t, []string{"curl", "-b"}, command)
+	assert.Equal(t, []string{"XXXXXX", "https://x"}, args)
 }
