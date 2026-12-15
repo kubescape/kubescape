@@ -154,6 +154,21 @@ var _ ITenantConfig = &LocalConfig{}
 
 type LocalConfig struct {
 	configObj *ConfigObj
+	// loadErr is why the saved config file could not be read, if it exists but was not loaded.
+	loadErr error
+}
+
+// ErrCachedConfigUnreadable is returned when the saved config file exists but cannot be read or parsed.
+var ErrCachedConfigUnreadable = errors.New("saved configuration file cannot be read")
+
+// LoadError reports why the saved config file was not loaded. It is nil when the file loaded or does not exist.
+// Writing the config back after such a failure would replace the file's unread contents, such as the account ID
+// and access key, so callers that persist changes should check it first.
+func (lc *LocalConfig) LoadError() error {
+	if lc == nil || lc.loadErr == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %s: %w; fix or remove the file (kubescape config delete removes it) and try again", ErrCachedConfigUnreadable, ConfigFileFullPath(), lc.loadErr)
 }
 
 // NewLocalConfigFromCache loads only the saved local configuration.
@@ -163,7 +178,8 @@ func NewLocalConfigFromCache() *LocalConfig {
 	}
 	if existsConfigFile() {
 		if err := loadConfigFromFile(lc.configObj); err != nil {
-			logger.L().Debug("failed to load cached config file", helpers.Error(err))
+			lc.loadErr = err
+			logger.L().Warning("failed to load cached config file, its saved settings are ignored", helpers.String("path", ConfigFileFullPath()), helpers.Error(err))
 		}
 	}
 	return lc
@@ -285,7 +301,7 @@ func NewClusterConfig(ctx context.Context, k8s *k8sinterface.KubernetesApi, acco
 	// first, load from file
 	if existsConfigFile() { // get from file
 		if err := loadConfigFromFile(c.configObj); err != nil {
-			logger.L().Debug("failed to load cached config file", helpers.Error(err))
+			logger.L().Warning("failed to load cached config file, its saved settings are ignored", helpers.String("path", ConfigFileFullPath()), helpers.Error(err))
 		}
 	}
 
