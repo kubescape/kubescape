@@ -356,7 +356,7 @@ func (report *ReportEventReceiver) sendReport(ctx context.Context, postureReport
 		helpers.Int("reportNumber", counter),
 	)
 
-	strResponse, err := report.client.SubmitReport(postureReport)
+	strResponse, err := report.client.SubmitReportWithContext(ctx, postureReport)
 	if err != nil {
 		return fmt.Errorf("%w:%s", err, strResponse)
 	}
