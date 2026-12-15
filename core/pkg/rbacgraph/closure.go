@@ -171,7 +171,13 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 	unboundedSeen := map[unboundedKey]bool{}
 	pathTo := map[Subject][]EscalationEdge{}
 	provenanceTo := map[Subject][]EscalationEdge{}
-	visited := map[Subject]bool{start: true}
+	// Keep queue membership and discovery in the same per-subject map.
+	const (
+		subjectUnseen uint8 = iota
+		subjectSeen
+		subjectPending
+	)
+	subjectState := map[Subject]uint8{start: subjectPending}
 	var order []Subject
 	var unbounded []UnboundedFinding
 	var granted []GrantedFinding
@@ -180,16 +186,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 
 	var rewrites []roleRewrite
 	rewriteSeen := map[RoleTarget]bool{}
-	var worklist []Subject
-	pending := make(map[Subject]struct{})
-	enqueue := func(subject Subject) {
-		if _, queued := pending[subject]; queued {
-			return
-		}
-		pending[subject] = struct{}{}
-		worklist = append(worklist, subject)
-	}
-	enqueue(start)
+	worklist := []Subject{start}
 	truncated := false
 	for i := 0; len(worklist) > 0 && !clusterAdmin; i++ {
 		if i >= maxEscalationHops {
@@ -198,7 +195,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 		}
 		s := worklist[0]
 		worklist = worklist[1:]
-		delete(pending, s)
+		subjectState[s] = subjectSeen
 
 		// A rewrite can benefit identities reached before or after its owner.
 		// Revisit known identities only when a genuinely new target is learned.
@@ -217,8 +214,9 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 		}
 		if learnedRewrite {
 			for _, known := range append([]Subject{start}, order...) {
-				if known != s {
-					enqueue(known)
+				if known != s && subjectState[known] != subjectPending {
+					subjectState[known] = subjectPending
+					worklist = append(worklist, known)
 				}
 			}
 		}
@@ -235,22 +233,22 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 					pathTo[t] = append(append([]EscalationEdge{}, pathTo[s]...), e)
 					provenanceTo[t] = append(slices.Clone(baseProv), e)
 					clusterAdminPath = &EscalationPath{From: start, Edges: slices.Clone(provenanceTo[t])}
-					if !visited[t] {
-						visited[t] = true
+					if subjectState[t] == subjectUnseen {
+						subjectState[t] = subjectSeen
 						order = append(order, t)
 					}
 					break
 				}
-				if visited[t] {
+				if subjectState[t] != subjectUnseen {
 					continue
 				}
-				visited[t] = true
+				subjectState[t] = subjectPending
 				order = append(order, t)
 				pathTo[t] = append(append([]EscalationEdge{}, pathTo[s]...), e)
 				provenanceTo[t] = append(slices.Clone(baseProv), e)
 				subjectRules[t] = idx.DirectRules(t)
 				grantedSeen[t] = map[grantKey]bool{}
-				enqueue(t)
+				worklist = append(worklist, t)
 			case e.Unbounded:
 				key := unboundedKey{subject: s, grant: grantKeyOf(e)}
 				if !unboundedSeen[key] {
@@ -317,7 +315,8 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 			}
 		}
 		if grew && !clusterAdmin {
-			enqueue(s)
+			subjectState[s] = subjectPending
+			worklist = append(worklist, s)
 		}
 	}
 
