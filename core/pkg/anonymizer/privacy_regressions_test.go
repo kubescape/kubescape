@@ -188,6 +188,7 @@ func TestPrivacyModesPreserveVAPEnrichment(t *testing.T) {
 			enforcement := session.Report.SummaryDetails.Controls[transformedID].VAPEnforcement
 			require.NotNil(t, enforcement)
 			assert.True(t, enforcement.Bound)
+			require.NotEmpty(t, enforcement.PolicyName)
 			assert.NotEqual(t, "custom-vap-policy", enforcement.PolicyName)
 			assert.Equal(t, []string{"Deny"}, enforcement.Actions)
 
@@ -195,6 +196,7 @@ func TestPrivacyModesPreserveVAPEnrichment(t *testing.T) {
 			enforcement = session.Report.SummaryDetails.Controls[transformedID].VAPEnforcement
 			require.NotNil(t, enforcement)
 			assert.True(t, enforcement.Bound)
+			require.NotEmpty(t, enforcement.PolicyName)
 			assert.NotEqual(t, "custom-vap-policy", enforcement.PolicyName)
 			assert.Equal(t, []string{"Deny"}, enforcement.Actions)
 
@@ -212,6 +214,7 @@ func TestPrivacyModesPreserveVAPEnrichment(t *testing.T) {
 			vapOutput, ok := controlOutput["vapEnforcement"].(map[string]any)
 			require.True(t, ok, "privacy report must retain vapEnforcement")
 			assert.Equal(t, true, vapOutput["bound"])
+			require.NotEmpty(t, vapOutput["policyName"])
 			assert.NotEqual(t, "custom-vap-policy", vapOutput["policyName"])
 
 			if !encrypt {
