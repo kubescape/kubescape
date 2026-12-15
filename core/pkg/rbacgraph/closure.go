@@ -180,7 +180,16 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 
 	var rewrites []roleRewrite
 	rewriteSeen := map[RoleTarget]bool{}
-	worklist := []Subject{start}
+	var worklist []Subject
+	pending := make(map[Subject]struct{})
+	enqueue := func(subject Subject) {
+		if _, queued := pending[subject]; queued {
+			return
+		}
+		pending[subject] = struct{}{}
+		worklist = append(worklist, subject)
+	}
+	enqueue(start)
 	truncated := false
 	for i := 0; len(worklist) > 0 && !clusterAdmin; i++ {
 		if i >= maxEscalationHops {
@@ -189,6 +198,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 		}
 		s := worklist[0]
 		worklist = worklist[1:]
+		delete(pending, s)
 
 		// A rewrite can benefit identities reached before or after its owner.
 		// Revisit known identities only when a genuinely new target is learned.
@@ -207,8 +217,8 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 		}
 		if learnedRewrite {
 			for _, known := range append([]Subject{start}, order...) {
-				if known != s && !slices.Contains(worklist, known) {
-					worklist = append(worklist, known)
+				if known != s {
+					enqueue(known)
 				}
 			}
 		}
@@ -240,7 +250,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 				provenanceTo[t] = append(slices.Clone(baseProv), e)
 				subjectRules[t] = idx.DirectRules(t)
 				grantedSeen[t] = map[grantKey]bool{}
-				worklist = append(worklist, t)
+				enqueue(t)
 			case e.Unbounded:
 				key := unboundedKey{subject: s, grant: grantKeyOf(e)}
 				if !unboundedSeen[key] {
@@ -307,7 +317,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 			}
 		}
 		if grew && !clusterAdmin {
-			worklist = append(worklist, s)
+			enqueue(s)
 		}
 	}
 
