@@ -160,12 +160,19 @@ Findings are compared by failed path, so the counts after a change can be
 higher than the number of failing controls. Each kind of change lists up to 20
 findings before saying how many more there are.
 
-- A glob input such as `./manifests/*.yaml` is watched through the directory it
-  is listed from. A kustomization or a Terraform file is watched through its
-  directory, since it is rendered with the files around it.
+- A glob input such as `'./manifests/*.yaml'` is watched through the directory
+  it is listed from. Quote it, so that the shell passes the pattern to Kubescape
+  instead of the files that match it now: unquoted, a file added later is
+  neither watched nor scanned. A kustomization or a Terraform file is watched
+  through its directory, since it is rendered with the files around it.
 - A scan that fails keeps the previous baseline. A scan that could not read
-  every manifest is compared, but does not become the baseline. If the first
-  scan fails, the watch ends.
+  every manifest is compared with the baseline, if there is one, but does not
+  become the baseline. If the first scan is incomplete, there is nothing to
+  compare it with, and the next complete scan becomes the first baseline.
+- If the first scan finds no manifest, cannot parse one, or finds no Kubernetes
+  object to scan, the watch keeps running and scans again after the next
+  change. Any other failure of the first scan, such as policies that cannot be
+  loaded, ends the watch.
 - The watch prints its comparison instead of writing a report, so it refuses
   flags that shape a report or an exit code, or that send results elsewhere:
   `--format`, `--output`, `--notify`, `--submit`, `--min-severity`,
