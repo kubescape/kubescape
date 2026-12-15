@@ -75,6 +75,7 @@ func cloneSessionForTransform(session *cautils.OPASessionObj) (*sessionTransform
 		ShowSecrets:             session.ShowSecrets,
 		PreservedEvidenceValues: maps.Clone(session.PreservedEvidenceValues),
 		SourcePathsAnonymized:   session.SourcePathsAnonymized,
+		ZeroScoredControls:      maps.Clone(session.ZeroScoredControls),
 	}
 
 	resourcesResult, err := cloneJSON(session.ResourcesResult)
@@ -444,6 +445,7 @@ func commitTransformedSession(session *cautils.OPASessionObj, transaction *sessi
 	session.ExceptionAudit = working.ExceptionAudit
 	session.SkippedManifests = working.SkippedManifests
 	session.ScanCoverage = working.ScanCoverage
+	session.ZeroScoredControls = working.ZeroScoredControls
 	return nil
 }
 
@@ -787,6 +789,12 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		}
 	}
 
+	zeroScoredControls, err := transformZeroScoredControls(session.ZeroScoredControls, controlTransformer)
+	if err != nil {
+		return err
+	}
+	session.ZeroScoredControls = zeroScoredControls
+
 	if err := transformNamespaceSummaries(session.NamespaceSummaries, transformer); err != nil {
 		return err
 	}
@@ -978,6 +986,24 @@ func transformControlIDSlice(ids []string, controls *controlIdentityTransformer)
 	return transformed, nil
 }
 
+func transformZeroScoredControls(controlIDs map[string]struct{}, controls *controlIdentityTransformer) (map[string]struct{}, error) {
+	if controlIDs == nil {
+		return nil, nil
+	}
+	transformed := make(map[string]struct{}, len(controlIDs))
+	for controlID := range controlIDs {
+		transformedID, err := controls.controlID(controlID)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := transformed[transformedID]; exists {
+			return nil, fmt.Errorf("zero-scored control IDs collide after anonymization at %q", transformedID)
+		}
+		transformed[transformedID] = struct{}{}
+	}
+	return transformed, nil
+}
+
 func transformScanCoverageControls(coverage *cautils.ScanCoverage, controls *controlIdentityTransformer) error {
 	if coverage == nil {
 		return nil
@@ -990,11 +1016,19 @@ func transformScanCoverageControls(coverage *cautils.ScanCoverage, controls *con
 		coverage.FailedGVRPulls[i].Controls = transformed
 	}
 	for i := range coverage.NotEvaluatedControls {
-		controlID, err := controls.controlID(coverage.NotEvaluatedControls[i].ControlID)
+		originalControlID := coverage.NotEvaluatedControls[i].ControlID
+		transformedControlID, err := controls.controlID(originalControlID)
 		if err != nil {
 			return err
 		}
-		coverage.NotEvaluatedControls[i].ControlID = controlID
+		coverage.NotEvaluatedControls[i].ControlID = transformedControlID
+		if originalControlID != "" && coverage.NotEvaluatedControls[i].Reason != "" {
+			coverage.NotEvaluatedControls[i].Reason = strings.ReplaceAll(
+				coverage.NotEvaluatedControls[i].Reason,
+				originalControlID,
+				transformedControlID,
+			)
+		}
 	}
 	return nil
 }

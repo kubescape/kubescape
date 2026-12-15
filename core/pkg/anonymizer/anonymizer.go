@@ -22,6 +22,10 @@ func applyWithTransformer(
 		return nil
 	}
 
+	// VAP reconciliation joins original policy controlId labels to summary
+	// control IDs, so it must run before anonymization rekeys them.
+	resultsHandler.PrepareVAPReport()
+
 	mapping := NewMapping()
 
 	// transformSession guards a nil session itself. The nil-ScanData check

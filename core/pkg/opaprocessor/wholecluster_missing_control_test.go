@@ -197,6 +197,7 @@ func TestProcess_C0261ShapedControlCatchesCrossNamespaceBinding(t *testing.T) {
 			assert.True(t, ctrl.GetStatus().IsSkipped(), "control must have skipped status")
 			assert.Equal(t, apis.SubStatusNotEvaluated, ctrl.GetStatus().GetSubStatus())
 			assert.Contains(t, ctrl.GetStatus().Info(), "skipped by execution policy")
+			assert.NotContains(t, ctrl.GetStatus().Info(), "C-0261")
 		}
 		if res, ok := opap.ResourcesResult[podID]; ok {
 			assert.False(t, res.GetStatus(nil).IsFailed(), "pod must not fail for skipped whole-cluster control")
@@ -317,6 +318,7 @@ func TestProcessWithStreaming_WholeClusterPolicies(t *testing.T) {
 			if ne.ControlID == "C-0261" {
 				found = true
 				assert.Contains(t, ne.Reason, "policy: skip")
+				assert.NotContains(t, ne.Reason, "C-0261")
 			}
 		}
 		assert.True(t, found, "C-0261 must be in NotEvaluatedControls when skipped")
@@ -484,6 +486,7 @@ func TestProcess_WholeClusterControl_NoMatchers_FailsClosed(t *testing.T) {
 				found = true
 				assert.Contains(t, ne.Reason, "no Match or DynamicMatch declared for projected evaluation")
 				assert.Contains(t, ne.Reason, "policy: projected")
+				assert.NotContains(t, ne.Reason, controlID)
 			}
 		}
 		assert.True(t, found, "control without matchers must be in NotEvaluatedControls (fail closed)")
@@ -514,6 +517,7 @@ func TestProcess_WholeClusterControl_NoMatchers_FailsClosed(t *testing.T) {
 				found = true
 				assert.Contains(t, ne.Reason, "no Match or DynamicMatch declared for projected evaluation")
 				assert.Contains(t, ne.Reason, "policy: verify")
+				assert.NotContains(t, ne.Reason, controlID)
 			}
 		}
 		assert.True(t, found, "control without matchers must be in NotEvaluatedControls under verify policy")
@@ -548,6 +552,7 @@ func TestProcess_WholeClusterControl_NoMatchers_FailsClosed(t *testing.T) {
 			if ne.ControlID == controlID {
 				found = true
 				assert.Contains(t, ne.Reason, "no Match or DynamicMatch declared for projected evaluation")
+				assert.NotContains(t, ne.Reason, controlID)
 			}
 		}
 		assert.True(t, found, "control without matchers must be in NotEvaluatedControls for streaming")
