@@ -512,27 +512,30 @@ type Service struct {
 	keychain authn.Keychain
 }
 
-func getIgnoredMatches(vulnerabilityExceptions []string, vp vulnerability.Provider, packages []pkg.Package, pkgContext pkg.Context, useDefaultMatchers bool) (*match.Matches, []match.IgnoredMatch, error) {
-	if vulnerabilityExceptions == nil {
-		vulnerabilityExceptions = []string{}
-	}
-
+// vulnerabilityIgnoreRules turns vulnerability exceptions into grype ignore
+// rules. A rule also matches the IDs grype relates to a match: grype names a
+// package matched through the GitHub advisory database by its GHSA ID and
+// lists the CVE as related, and an exception names the CVE.
+func vulnerabilityIgnoreRules(vulnerabilityExceptions []string) []match.IgnoreRule {
 	var ignoreRules []match.IgnoreRule
 	for _, exception := range vulnerabilityExceptions {
 		trimmed := strings.TrimSpace(exception)
 		if trimmed == "" {
 			continue
 		}
-		rule := match.IgnoreRule{
-			Vulnerability: trimmed,
-		}
-		ignoreRules = append(ignoreRules, rule)
+		ignoreRules = append(ignoreRules, match.IgnoreRule{
+			Vulnerability:  trimmed,
+			IncludeAliases: true,
+		})
 	}
+	return ignoreRules
+}
 
+func getIgnoredMatches(vulnerabilityExceptions []string, vp vulnerability.Provider, packages []pkg.Package, pkgContext pkg.Context, useDefaultMatchers bool) (*match.Matches, []match.IgnoredMatch, error) {
 	vulnMatcher := grype.VulnerabilityMatcher{
 		VulnerabilityProvider: vp,
 		Matchers:              getMatchers(useDefaultMatchers),
-		IgnoreRules:           ignoreRules,
+		IgnoreRules:           vulnerabilityIgnoreRules(vulnerabilityExceptions),
 	}
 
 	remainingMatches, ignoredMatches, err := vulnMatcher.FindMatches(packages, pkgContext)
