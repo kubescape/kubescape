@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -39,11 +40,21 @@ const (
 	managedByLabel   = "kubescape.io/managed-by"
 	managedByValue   = "kubescape-scan-controller"
 	scanRequestLabel = "kubescape.io/scan-request"
+	// scanRequestUIDLabel ties a ScanResult and its report chunks to the exact
+	// request object that produced them. A recreated request with the same
+	// name has a new UID, so nothing left by the old request is overwritten,
+	// reused or pruned by the new one.
+	scanRequestUIDLabel = "kubescape.io/scan-request-uid"
+	// reportIDLabel identifies one written report set. A retry of the same
+	// generation writes a new set under a new id, so the published set is
+	// never modified in place while its result is still being updated.
+	reportIDLabel = "kubescape.io/report-id"
 
 	reasonSucceeded    = "ScanSucceeded"
 	reasonPartial      = "PartialScan"
 	reasonFailed       = "ScanFailed"
 	reasonInvalid      = "InvalidRequest"
+	reasonConflict     = "ResultNameConflict"
 	reasonRunning      = "ScanRunning"
 	defaultRequeueWait = 15 * time.Second
 )
@@ -75,11 +86,27 @@ func (r *ScanRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if isTerminal(&request) {
-		return ctrl.Result{}, nil
+		// Completion is recorded before stale-chunk cleanup. If cleanup
+		// failed, retry it from the published result; never run the scan
+		// again for an already completed request.
+		return ctrl.Result{}, r.cleanupPublishedReport(ctx, &request)
 	}
 
 	if err := validateScanRequest(&request); err != nil {
 		return ctrl.Result{}, r.finish(ctx, &request, controllerv1.ScanPhaseFailed, reasonInvalid, err.Error(), nil)
+	}
+
+	// A recreated request with the same name cannot own the ScanResult the
+	// deleted request left behind. Fail terminally before scanning or writing
+	// chunks: retrying would scan again and leave an orphaned chunk set on
+	// every attempt while the result name stays occupied. A transient read
+	// failure is not a conflict: return it so the workqueue retries instead
+	// of recording a permanent failure.
+	if err := r.checkResultNameAvailable(ctx, &request); err != nil {
+		if errors.Is(err, ErrResultNameConflict) {
+			return ctrl.Result{}, r.finish(ctx, &request, controllerv1.ScanPhaseFailed, reasonConflict, err.Error(), nil)
+		}
+		return ctrl.Result{}, err
 	}
 
 	if !r.Limiter.TryAcquire() {
@@ -152,11 +179,18 @@ func (r *ScanRequestReconciler) finish(ctx context.Context, request *controllerv
 	}
 	meta.SetStatusCondition(&request.Status.Conditions, condition)
 
+	prune := &reportSet{
+		identity: scanRequestIdentity(request.Name),
+		uid:      string(request.UID),
+	}
 	if execution != nil {
 		result := &controllerv1.ScanResult{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      request.Name,
 				Namespace: request.Namespace,
+				Labels: map[string]string{
+					scanRequestUIDLabel: string(request.UID),
+				},
 			},
 			Spec: controllerv1.ScanResultSpec{
 				RequestRef: &controllerv1.ScanResultReference{Name: request.Name, Namespace: request.Namespace},
@@ -169,31 +203,110 @@ func (r *ScanRequestReconciler) finish(ctx context.Context, request *controllerv
 		}
 		meta.SetStatusCondition(&result.Status.Conditions, condition)
 
-		var prune *reportSet
 		if len(execution.Report) > 0 {
-			first, err := r.writeReport(ctx, request, execution.Report)
+			reportID := reportIDForReport(execution.Report)
+			first, err := r.writeReport(ctx, request, execution.Report, reportID)
 			if err != nil {
 				return err
 			}
 			result.Spec.ReportConfigMapRef = first
-			prune = &reportSet{identity: scanRequestIdentity(request.Name), chunks: len(chunkReport(execution.Report, reportChunkSize))}
+			prune.reportID = reportID
+			prune.chunks = len(chunkReport(execution.Report, reportChunkSize))
 		}
 		if err := r.upsertResult(ctx, result); err != nil {
 			return err
 		}
 		request.Status.ResultRef = &controllerv1.ScanResultReference{Name: result.Name, Namespace: result.Namespace}
-		// The older set is removed only after the result and the request both
-		// point at the new one: deleting first would leave the published
-		// reference dangling if either write failed.
-		if prune != nil {
-			if err := r.pruneStaleChunks(ctx, request, prune); err != nil {
-				return err
-			}
-		}
 	}
 
+	// Persist the terminal phase before deleting stale chunks. If cleanup
+	// fails, the request is already terminal and the next reconcile retries
+	// cleanup from the published result instead of running the scan again.
 	if err := r.Status().Update(ctx, request); err != nil {
 		return fmt.Errorf("failed to record the %s phase for %s/%s: %w", phase, request.Namespace, request.Name, err)
+	}
+
+	if execution != nil {
+		// The older set is removed only after the result and the request both
+		// point at the new one: deleting first would leave the published
+		// reference dangling if either write failed. An empty replacement
+		// prunes too, so old chunks do not outlive the result that referenced
+		// them.
+		if err := r.pruneStaleChunks(ctx, request, prune); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cleanupPublishedReport retries stale-chunk cleanup for a terminal request
+// from its published ReportConfigMapRef. It is a no-op when no result was
+// published, so a terminal failed request is never scanned again.
+func (r *ScanRequestReconciler) cleanupPublishedReport(ctx context.Context, request *controllerv1.ScanRequest) error {
+	if request.Status.ResultRef == nil {
+		return nil
+	}
+	resultKey := types.NamespacedName{
+		Namespace: request.Status.ResultRef.Namespace,
+		Name:      request.Status.ResultRef.Name,
+	}
+	if resultKey.Namespace == "" {
+		resultKey.Namespace = request.Namespace
+	}
+	var result controllerv1.ScanResult
+	if err := r.Get(ctx, resultKey, &result); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to read published scan result %s/%s: %w", resultKey.Namespace, resultKey.Name, err)
+	}
+
+	set := &reportSet{
+		identity: scanRequestIdentity(request.Name),
+		uid:      string(request.UID),
+	}
+	if ref := result.Spec.ReportConfigMapRef; ref != nil {
+		chunkKey := types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}
+		if chunkKey.Namespace == "" {
+			chunkKey.Namespace = request.Namespace
+		}
+		var first corev1.ConfigMap
+		if err := r.Get(ctx, chunkKey, &first); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return fmt.Errorf("failed to read published scan report chunk %s/%s: %w", chunkKey.Namespace, chunkKey.Name, err)
+		}
+		chunks, err := strconv.Atoi(first.Data["chunkCount"])
+		if err != nil || chunks < 1 {
+			return fmt.Errorf("published scan report chunk %s/%s has an invalid chunk count %q", chunkKey.Namespace, chunkKey.Name, first.Data["chunkCount"])
+		}
+		set.reportID = first.Labels[reportIDLabel]
+		set.chunks = chunks
+	}
+	return r.pruneStaleChunks(ctx, request, set)
+}
+
+// ErrResultNameConflict marks a confirmed conflict with an earlier request's
+// ScanResult. It is distinct from a transient read error, so the reconciler
+// can tell the two apart and only record a terminal failure for the former.
+var ErrResultNameConflict = errors.New("scan result is owned by an earlier ScanRequest")
+
+// checkResultNameAvailable reports whether this request can own the ScanResult
+// named after it. An existing result with another request's UID stays in place;
+// the caller records the conflict and stops. A read error is returned as-is so
+// the workqueue retries instead of treating it as a conflict.
+func (r *ScanRequestReconciler) checkResultNameAvailable(ctx context.Context, request *controllerv1.ScanRequest) error {
+	var existing controllerv1.ScanResult
+	err := r.Get(ctx, types.NamespacedName{Namespace: request.Namespace, Name: request.Name}, &existing)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read scan result %s/%s: %w", request.Namespace, request.Name, err)
+	}
+	if existing.Labels[scanRequestUIDLabel] != string(request.UID) {
+		return fmt.Errorf("scan result %s/%s is not owned by request %s/%s: it belongs to an earlier ScanRequest; delete the result or use a different request name: %w", existing.Namespace, existing.Name, request.Namespace, request.Name, ErrResultNameConflict)
 	}
 	return nil
 }
@@ -205,18 +318,34 @@ func (r *ScanRequestReconciler) upsertResult(ctx context.Context, result *contro
 	var existing controllerv1.ScanResult
 	err := r.Get(ctx, types.NamespacedName{Namespace: result.Namespace, Name: result.Name}, &existing)
 	if apierrors.IsNotFound(err) {
+		status := result.Status
+		// A status subresource ignores status on create; the conditions and
+		// observedGeneration are written in a second call with the resource
+		// version the create returned.
+		result.Status = controllerv1.ScanResultStatus{}
 		if err := r.Create(ctx, result); err != nil {
 			return fmt.Errorf("failed to create scan result %s/%s: %w", result.Namespace, result.Name, err)
+		}
+		result.Status = status
+		if err := r.Status().Update(ctx, result); err != nil {
+			return fmt.Errorf("failed to record the status of scan result %s/%s: %w", result.Namespace, result.Name, err)
 		}
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("failed to read scan result %s/%s: %w", result.Namespace, result.Name, err)
 	}
+	if existing.Labels[scanRequestUIDLabel] != result.Labels[scanRequestUIDLabel] {
+		return fmt.Errorf("scan result %s/%s is not owned by request %s/%s", existing.Namespace, existing.Name, result.Namespace, result.Name)
+	}
+	status := result.Status
 	existing.Spec = result.Spec
-	existing.Status = result.Status
 	if err := r.Update(ctx, &existing); err != nil {
 		return fmt.Errorf("failed to update scan result %s/%s: %w", existing.Namespace, existing.Name, err)
+	}
+	existing.Status = status
+	if err := r.Status().Update(ctx, &existing); err != nil {
+		return fmt.Errorf("failed to record the status of scan result %s/%s: %w", existing.Namespace, existing.Name, err)
 	}
 	return nil
 }
@@ -238,45 +367,68 @@ func scanRequestIdentity(requestName string) string {
 	return prefix + "-" + hex.EncodeToString(sum[:])[:16]
 }
 
-// reportConfigMapName is where one chunk of one generation's report is
-// stored. The generation is part of the name so a retried or re-specified
-// request writes a new set of chunks and leaves the published set intact
-// until the whole new set exists. The suffix is reserved before truncating so
-// a maximum-length request name still yields a legal object name.
-func reportConfigMapName(requestName string, generation int64, index int) string {
-	suffix := fmt.Sprintf("-g%d-report-%d", generation, index)
+// reportIDForReport gives a written report set its stable identity. A retry
+// that produces different bytes gets a different id, so its chunks have new
+// names and the previously published set is not modified in place.
+func reportIDForReport(report []byte) string {
+	sum := sha256.Sum256(report)
+	return hex.EncodeToString(sum[:])[:12]
+}
+
+// reportConfigMapName is where one chunk of one report set is stored. The name
+// includes a hash of request name and UID, and the report id, so:
+//   - two long request names sharing a prefix do not collide after truncation,
+//   - a recreated request with the same name and generation writes new names
+//     and cannot overwrite the old request's chunks,
+//   - a same-generation retry with a changed report writes a new set and
+//     leaves the published set intact until the new one is referenced.
+//
+// The generation and chunk index suffix is reserved before truncating so a
+// maximum-length request name still yields a legal object name.
+func reportConfigMapName(requestName, requestUID, reportID string, generation int64, index int) string {
+	suffix := fmt.Sprintf("-%s-g%d-report-%d", reportID, generation, index)
+	sum := sha256.Sum256([]byte(requestName + "\x00" + requestUID))
+	key := hex.EncodeToString(sum[:])[:12]
 	base := requestName
-	if max := maxConfigMapNameLength - len(suffix); len(base) > max {
+	if max := maxConfigMapNameLength - len(suffix) - len(key) - 1; len(base) > max {
 		base = strings.TrimRight(base[:max], "-.")
 	}
-	return base + suffix
+	if base == "" {
+		base = "scan"
+	}
+	return base + "-" + key + suffix
 }
 
 // reportSet is the storage identity of one published report: the request
-// label value its chunks carry and how many chunks it has.
+// label values its chunks carry, the report id, and how many chunks it has.
 type reportSet struct {
 	identity string
+	uid      string
+	reportID string
 	chunks   int
 }
 
 // writeReport stores the report in as many ConfigMaps as its size needs, in
 // order, and returns a reference to the first chunk. Each chunk records the
 // chunk count, so a reader can reassemble without listing.
-func (r *ScanRequestReconciler) writeReport(ctx context.Context, request *controllerv1.ScanRequest, report []byte) (*controllerv1.ScanResultReference, error) {
+func (r *ScanRequestReconciler) writeReport(ctx context.Context, request *controllerv1.ScanRequest, report []byte, reportID string) (*controllerv1.ScanResultReference, error) {
 	chunks := chunkReport(report, reportChunkSize)
 	identity := scanRequestIdentity(request.Name)
+	uid := string(request.UID)
 	ref := &controllerv1.ScanResultReference{
-		Name:      reportConfigMapName(request.Name, request.Generation, 0),
+		Name:      reportConfigMapName(request.Name, uid, reportID, request.Generation, 0),
 		Namespace: request.Namespace,
 	}
 	for i, chunk := range chunks {
 		configMap := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      reportConfigMapName(request.Name, request.Generation, i),
+				Name:      reportConfigMapName(request.Name, uid, reportID, request.Generation, i),
 				Namespace: request.Namespace,
 				Labels: map[string]string{
-					managedByLabel:   managedByValue,
-					scanRequestLabel: identity,
+					managedByLabel:      managedByValue,
+					scanRequestLabel:    identity,
+					scanRequestUIDLabel: uid,
+					reportIDLabel:       reportID,
 				},
 			},
 			Data: map[string]string{
@@ -295,13 +447,17 @@ func (r *ScanRequestReconciler) writeReport(ctx context.Context, request *contro
 		case err != nil:
 			return nil, fmt.Errorf("failed to read the scan report for %s/%s: %w", request.Namespace, request.Name, err)
 		default:
-			// An object with this name that this controller did not write is
-			// someone else's data: refuse instead of replacing it.
-			if existing.Labels[scanRequestLabel] != identity || existing.Labels[managedByLabel] != managedByValue {
+			// An object with this name that this controller did not write for
+			// this exact request and report set is someone else's data: refuse
+			// instead of replacing it. A recreated request has a different UID
+			// and therefore different names, but check the labels too.
+			if existing.Labels[managedByLabel] != managedByValue ||
+				existing.Labels[scanRequestLabel] != identity ||
+				existing.Labels[scanRequestUIDLabel] != uid ||
+				existing.Labels[reportIDLabel] != reportID {
 				return nil, fmt.Errorf("refusing to replace ConfigMap %s/%s with the scan report: it is not owned by this controller", request.Namespace, configMap.Name)
 			}
 			existing.Data = configMap.Data
-			existing.Labels = configMap.Labels
 			if err := r.Update(ctx, &existing); err != nil {
 				return nil, fmt.Errorf("failed to update the scan report for %s/%s: %w", request.Namespace, request.Name, err)
 			}
@@ -310,22 +466,28 @@ func (r *ScanRequestReconciler) writeReport(ctx context.Context, request *contro
 	return ref, nil
 }
 
-// pruneStaleChunks removes chunks of earlier generations and higher indices
-// of this one, so a reader that trusts the chunk count cannot pick up stale
-// data. Chunks of the current generation that are still part of the set are
-// kept.
+// pruneStaleChunks removes report sets this request no longer references:
+// earlier genarations, earlier retries of the same generation, and higher
+// indices than the published count. Only chunks of this exact request UID are
+// listed, so a recreated request never removes the old request's chunks.
+// Objects with an unrecognised name are kept: a labelled object that does not
+// parse as a chunk is not something this controller can prove it wrote.
 func (r *ScanRequestReconciler) pruneStaleChunks(ctx context.Context, request *controllerv1.ScanRequest, set *reportSet) error {
 	var owned corev1.ConfigMapList
 	if err := r.List(ctx, &owned, client.InNamespace(request.Namespace), client.MatchingLabels{
-		managedByLabel:   managedByValue,
-		scanRequestLabel: set.identity,
+		managedByLabel:      managedByValue,
+		scanRequestLabel:    set.identity,
+		scanRequestUIDLabel: set.uid,
 	}); err != nil {
 		return fmt.Errorf("failed to list the stored scan report chunks for %s/%s: %w", request.Namespace, request.Name, err)
 	}
 	for i := range owned.Items {
 		configMap := owned.Items[i]
 		generation, index, ok := parseReportChunkName(configMap.Name)
-		if ok && generation == request.Generation && index < set.chunks {
+		if !ok {
+			continue
+		}
+		if configMap.Labels[reportIDLabel] == set.reportID && generation == request.Generation && index < set.chunks {
 			continue
 		}
 		if err := r.Delete(ctx, &configMap); err != nil && !apierrors.IsNotFound(err) {
