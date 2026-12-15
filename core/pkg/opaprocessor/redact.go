@@ -178,7 +178,9 @@ func (s *argState) next(word string) {
 	assignment := isAssignment(word)
 	afterWrapper := s.afterWrapper
 	s.afterWrapper = false
-	if !assignment {
+	// The value of an sshpass option, as the password in sshpass -p mysql,
+	// names no client.
+	if !assignment && !s.sshpassValue {
 		name := word[strings.LastIndex(word, "/")+1:]
 		switch name {
 		case "curl":
