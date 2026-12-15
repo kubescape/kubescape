@@ -346,7 +346,7 @@ Each finding gets points for five signals, as described in the [Fix What Matters
 
 A workload's score is the score of its most urgent finding. Ties are broken by severity and then by namespace, kind and name, so the order is the same on every call. A signal that cannot be determined is `unknown`, gets middle points and carries a `reason`. It is never reported as safe. Known-exploited (KEV) and EPSS data are not stored in the cluster yet, so the response lists `exploited` under `signals_not_used`.
 
-"Loaded" pairs each workload container's filtered report with the full report of its image. A vulnerability is `yes` when the filtered report has it, `no` when only the full report has it and the filtered report was made from the container's completed runtime profile, and `unknown` otherwise: while profiling is still running, or when relevancy is turned off. The filtered report shows that with `kubescape.io/completion: complete` (the container was watched from its start) and `kubescape.io/profile-status: completed` (the status of the profile kubevuln made it from, kubescape/kubevuln#1311). The completion alone is not enough: node-agent sets it as soon as it starts watching, and kubevuln makes filtered reports while the profile is still learning (`ready`), so a report without the profile status gives `unknown`. A package is the same in both reports when its CVE, name, version, type and PURL match, so two packages that differ only in their PURL (two Maven artifacts in different groups, say) get their own findings. A vulnerability only the filtered report holds (from a scan with a newer database, say) is ranked as `yes`. If the two reports name a package with different PURLs, or one of them without a PURL, the filtered report's entry is `yes` and the full report's entry is `unknown`, because the reports may come from scans that write PURLs differently. With relevancy off, and before a container's runtime profile is ready, Kubescape stores only the image's report, which names no workload; the workload's `VulnerabilityManifestSummary` links it to that report, and its findings are `unknown`. An `unknown` finding carries `loaded_reason`, which says which of these cases applies.
+"Loaded" pairs each workload container's filtered report with the full report of its image. A vulnerability is `yes` when the filtered report has it, `no` when only the full report has it and the filtered report was made from the container's completed runtime profile, and `unknown` otherwise: when relevancy is turned off, when the container has only its image's report, or when the filtered report was written before runtime profiling completed. The filtered report shows that with `kubescape.io/completion: complete` (the container was watched from its start) and `kubescape.io/profile-status: completed` (the status of the profile kubevuln made it from, kubescape/kubevuln#1311). The completion alone is not enough: node-agent sets it as soon as it starts watching, and kubevuln makes filtered reports while the profile is still learning (`ready`), so a report without the profile status gives `unknown`. The report's own status is what counts: a filtered report written before runtime profiling completed stays `unknown` even after the live profile completes. A package is the same in both reports when its CVE, name, version, type and PURL match, so two packages that differ only in their PURL (two Maven artifacts in different groups, say) get their own findings. A vulnerability only the filtered report holds (from a scan with a newer database, say) is ranked as `yes`. If the two reports name a package with different PURLs, or one of them without a PURL, the filtered report's entry is `yes` and the full report's entry is `unknown`, because the reports may come from scans that write PURLs differently. With relevancy off, and before a container's runtime profile is ready, Kubescape stores only the image's report, which names no workload; the workload's `VulnerabilityManifestSummary` links it to that report, and its findings are `unknown`. An `unknown` finding carries `loaded_reason`, which says which of these cases applies.
 
 Three filters narrow the answer to findings the caller can act on now. `loaded_only` keeps findings whose package is loaded (`yes`) and `unknown`, and drops `no`: a running profile is not proof the package is unused. `fixable_only` keeps findings with a fixed version. `exposure` keeps only workloads whose exposure is one of the given values. Findings are filtered before ranking and workloads after, so `counts`, `total` and `top_findings` all describe the filtered result, and a workload left without findings drops out. A filter that matches nothing is an empty, successful answer. `scope` lists the filters that were used.
 
@@ -486,6 +486,45 @@ Every call ranks the stored reports again; nothing is kept between calls. If a r
     {"id": "CVE-2026-0101", "package": "libxml2", "version": "2.9.14+dfsg-1.3~deb12u1", "package_type": "deb", "purl": "pkg:deb/debian/libxml2@2.9.14%2Bdfsg-1.3~deb12u1?arch=amd64&distro=debian-12", "severity": "Critical", "fixable": true, "fixed_in": "2.9.14+dfsg-1.3~deb12u2", "loaded": "yes", "container": "nginx", "score": 130},
     {"id": "CVE-2026-0110", "package": "parser", "version": "1.0", "package_type": "java-archive", "purl": "pkg:maven/org.second/parser@1.0", "severity": "Critical", "fixable": true, "fixed_in": "1.1", "loaded": "yes", "container": "nginx", "score": 130},
     {"id": "CVE-2026-0110", "package": "parser", "version": "1.0", "package_type": "java-archive", "purl": "pkg:maven/org.first/parser@1.0", "severity": "Critical", "fixable": true, "fixed_in": "1.1", "loaded": "no", "container": "nginx", "score": 100}
+  ]
+}
+```
+
+#### `find_workloads_by_package`
+
+Answer "which workloads run package X, and is it loaded?" when a new advisory lands for a widely used library, using the vulnerability reports Kubescape has already stored. The tool is read-only and never starts a scan.
+
+It returns one row per workload container, installed package and package version: a workload that runs two versions of the same package, runs it in more than one container, or runs two packages that share a source (such as `openssl` and `libssl3`) has more than one row. Each row names the installed package in `package`. `vulnerabilities` counts each vulnerability Kubescape stored for the package in that container once, whatever its severity, so the row shows how much of a fresh advisory applies. Other packages are ignored.
+
+A package also matches under a source (upstream) package name: kubevuln records the source package in `artifact.upstreams`, so `openssl` finds the `libssl3` package that Debian and Ubuntu build from it. Matches are keyed by artifact identity (installed name, package type and PURL), so a source recorded for one package does not match an unrelated package that only shares its name, while a copy of the same artifact that omits its upstream metadata still matches. The row still describes the installed package, and `version` narrows its installed version.
+
+The tool reads vulnerability reports, which list packages with a recorded vulnerability, not every installed package. A package version with no recorded vulnerability has no row, including one whose advisory is not in the scanner database yet, and an empty answer does not prove that no workload runs the package. Every response, including an empty one, carries this in its `note` and lists only what the reports contain.
+
+`loaded` collapses the loaded signal of those vulnerabilities the same way [`what_to_fix_first`](#what_to_fix_first) pairs the workload's filtered report with its image's full report: `yes` when at least one is in the filtered (relevancy) report, `no` when none is and that report was made from the container's completed runtime profile, and `unknown` when relevancy is off, the container has only its image's report through a `VulnerabilityManifestSummary`, or the filtered report was written before runtime profiling completed. A vulnerability that only the filtered report names, because that report is newer than the image's full report, counts as `yes`. A package that is loaded somewhere scores the advisory's impact far higher, so filter on it before raising the priority of a workload.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `package` | string | Yes | Package name to look for, case-insensitive: the installed name or a source (upstream) package name, e.g. `openssl` also matches `libssl3` on Debian/Ubuntu |
+| `version` | string | No | Only this version or versions in the same release line, e.g. `3.0` matches `3.0.7` but `3.1` does not match `3.10.2`. A prefix that ends at a separator, like `3.0.`, also matches; a Debian epoch (`1:`) and a leading `v` or `go` are ignored, so `3.0` matches `1:3.0.11` and `0.17` matches `v0.17.0` |
+| `namespace` | string | No | Only search workloads in this namespace (default: cluster-wide) |
+| `limit` | number | No | Workload rows to return, 1 to 100 (default 20) |
+
+When more rows match than `limit`, `truncated` is `true` and `narrow_with` gives the number of rows per namespace, so a client can ask about one namespace instead of raising `limit`. `narrow_with` is absent when a namespace was given or every row is in one namespace, because then there is nothing to narrow to.
+
+**Example response (shortened):**
+```json
+{
+  "scope": {"package": "openssl", "version": "3.0", "namespace": "all namespaces"},
+  "counts": {"workloads": 2, "rows": 3, "by_loaded": {"yes": 2, "no": 1, "unknown": 0}},
+  "total": 3, "returned": 3, "truncated": false,
+  "items": [
+    {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "grafana", "package": "libssl3", "version": "3.0.7", "loaded": "yes", "vulnerabilities": 4},
+    {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "sidecar", "package": "libssl3", "version": "3.0.7", "loaded": "no", "vulnerabilities": 4},
+    {"namespace": "staging", "kind": "DaemonSet", "name": "agent", "container": "agent", "package": "openssl", "version": "3.0.2", "loaded": "yes", "vulnerabilities": 2}
+  ]
+}
+```
   ]
 }
 ```
