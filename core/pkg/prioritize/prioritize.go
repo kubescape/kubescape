@@ -165,17 +165,36 @@ type RankedWorkload struct {
 	bestSeverity vulnexposure.Severity
 }
 
+// Points are the points one finding gets for each signal; Total is its score.
+type Points struct {
+	Severity    int `json:"severity"`
+	Loaded      int `json:"loaded"`
+	Exposure    int `json:"exposure"`
+	BlastRadius int `json:"blast_radius"`
+	Fixable     int `json:"fixable"`
+	Total       int `json:"total"`
+}
+
+// ScorePoints gives the points of one finding on a workload with the given
+// exposure and blast radius, signal by signal.
+func ScorePoints(f Finding, exposure Exposure, blast BlastRadius, w Weights) Points {
+	p := Points{
+		Severity:    w.Severity[vulnexposure.ParseSeverity(f.Severity)],
+		Loaded:      w.Loaded[normalizeLoaded(f.Loaded)],
+		Exposure:    w.Exposure[normalizeExposure(exposure)],
+		BlastRadius: w.BlastRadius[normalizeBlast(blast)],
+	}
+	if f.Fixable {
+		p.Fixable = w.Fixable
+	}
+	p.Total = p.Severity + p.Loaded + p.Exposure + p.BlastRadius + p.Fixable
+	return p
+}
+
 // ScoreFinding adds up the points of one finding on a workload with the
 // given exposure and blast radius.
 func ScoreFinding(f Finding, exposure Exposure, blast BlastRadius, w Weights) int {
-	score := w.Severity[vulnexposure.ParseSeverity(f.Severity)]
-	score += w.Loaded[normalizeLoaded(f.Loaded)]
-	score += w.Exposure[normalizeExposure(exposure)]
-	score += w.BlastRadius[normalizeBlast(blast)]
-	if f.Fixable {
-		score += w.Fixable
-	}
-	return score
+	return ScorePoints(f, exposure, blast, w).Total
 }
 
 // Rank scores every finding and ranks workloads by their best finding's
