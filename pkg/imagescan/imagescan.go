@@ -1106,9 +1106,10 @@ func redactDBError(err error) error {
 		err = inner
 	}
 	// A bad trailer is only found while the body is read, and a proxy's answer
-	// is not seen by redirectCheckTransport.
+	// and an HTTP/2 header are found before redirectCheckTransport sees a
+	// response. The standard library has no type for them.
 	var headerErr textproto.ProtocolError
-	if errors.As(err, &headerErr) || strings.Contains(err.Error(), "malformed HTTP") {
+	if errors.As(err, &headerErr) || strings.Contains(err.Error(), "malformed HTTP") || quotedResponseError.MatchString(err.Error()) {
 		return errMalformedDBResponse
 	}
 	// An error with no cause inside can still name a URL, such as a checksum
@@ -1118,6 +1119,10 @@ func redactDBError(err error) error {
 	}
 	return err
 }
+
+// quotedResponseError matches the errors of net/http and its HTTP/2 client
+// that quote a header, a trailer or a transfer encoding of the response.
+var quotedResponseError = regexp.MustCompile(`(?i)(?:bad|invalid empty) Content-Length|multiple Content-Length|transfer encodings?\b|invalid header field|(?:bad|invalid) Trailer key`)
 
 var dbURLInText = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://\S*`)
 
