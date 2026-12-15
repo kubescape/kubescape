@@ -221,6 +221,11 @@ func (s *argState) next(word string) {
 	s.pendingScript = isScriptFlag(word)
 	s.pendingUser = s.curl && (word == "-u" || word == "--user")
 	s.pendingClientValue = clientPassword || s.pendingUser
+	// The value of an sshpass option is not a flag of its own, so it gives the
+	// next word no meaning: in sshpass -P -c -pSECRET, -c is the prompt.
+	if wasSSHPassValue {
+		s.pendingSecret, s.pendingScript, s.pendingUser, s.pendingClientValue = false, false, false, false
+	}
 }
 
 // newCommand forgets everything about a command that has ended. A flag at
