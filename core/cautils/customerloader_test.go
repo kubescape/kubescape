@@ -15,6 +15,8 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -196,12 +198,10 @@ func TestReadConfigDecodesByteOrderMark(t *testing.T) {
 	plain, err := json.Marshal(want) // #nosec G117 -- test fixture; marshals a mock config object
 	assert.NoError(t, err)
 
-	utf16le := []byte{0xFF, 0xFE}
-	utf16be := []byte{0xFE, 0xFF}
-	for _, r := range string(plain) {
-		utf16le = append(utf16le, byte(r), 0)
-		utf16be = append(utf16be, 0, byte(r))
-	}
+	utf16le, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewEncoder(), plain)
+	assert.NoError(t, err)
+	utf16be, _, err := transform.Bytes(unicode.UTF16(unicode.BigEndian, unicode.UseBOM).NewEncoder(), plain)
+	assert.NoError(t, err)
 
 	tests := map[string][]byte{
 		"utf-8 bom": append([]byte{0xEF, 0xBB, 0xBF}, plain...),
