@@ -19,13 +19,14 @@ var (
 	// setting or a reference, not the secret itself.
 	nonSecretNameSuffix = regexp.MustCompile(`[-_.](file|path|dir|name|ttl|expiration|lifetime|duration)$`)
 
-	// The password in scheme://user:password@host. The password may itself
-	// contain '@', so it runs to the last '@' before the path, query or fragment.
-	urlPasswordPattern = regexp.MustCompile(`(://[^/?#\s:@]*:)[^/?#\s]*@`)
+	// The password in scheme://user:password@host. The user and the password
+	// may contain '@', so it runs to the last '@' before the path, query or
+	// fragment. A double quote ends the URL, as in a JSON value.
+	urlPasswordPattern = regexp.MustCompile(`(://[^/?#\s:"]*:)[^/?#\s"]*@`)
 
 	// A lone user info in an http(s) URL, as in https://TOKEN@github.com, is
 	// almost always a token.
-	urlTokenPattern = regexp.MustCompile(`(?i)(https?://)[^/?#\s:@]+@`)
+	urlTokenPattern = regexp.MustCompile(`(?i)(https?://)[^/?#\s:@"]+@`)
 
 	assignmentNamePattern = regexp.MustCompile(`^-{0,2}[A-Za-z_][A-Za-z0-9_.-]*$`)
 	headerPattern         = regexp.MustCompile(`^([A-Za-z0-9_-]+):\s*\S`)
@@ -413,7 +414,8 @@ func redactContainerSecrets(command, args []string, lifecycle *corev1.Lifecycle,
 }
 
 // redactAnnotations masks annotation values whose key looks like it names a
-// secret, on the object itself and on its pod template.
+// secret, and the password of a URL in any other value, on the object itself
+// and on its pod template.
 func redactAnnotations(workload workloadinterface.IWorkload) {
 	obj := workload.GetObject()
 	paths := [][]string{{"metadata", "annotations"}}
@@ -433,6 +435,8 @@ func redactAnnotations(workload workloadinterface.IWorkload) {
 			name := key[strings.LastIndex(key, "/")+1:]
 			if v, ok := value.(string); ok && !isBool(v) && isSecretName(name) {
 				annotations[key] = redactedValue
+			} else if ok {
+				annotations[key] = redactURLPasswords(v)
 			}
 		}
 	}
