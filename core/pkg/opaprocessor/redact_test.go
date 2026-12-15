@@ -400,6 +400,12 @@ func TestRedactArg_ClientPasswordFlags(t *testing.T) {
 		{"sshpass -f -p ssh -p 2222 host", "sshpass -f -p ssh -p 2222 host"},
 		{"sshpass -P -c -p" + fake + " ssh host", "sshpass -P -c -pXXXXXX ssh host"},
 		{"sshpass -P --password -p" + fake + " ssh host", "sshpass -P --password -pXXXXXX ssh host"},
+		// A client's own -c takes no script.
+		{"ldapsearch -x -c -w" + fake + " -b dc=x", "ldapsearch -x -c -wXXXXXX -b dc=x"},
+		{"ldapsearch -c -w " + fake + " -b dc=x", "ldapsearch -c -w XXXXXX -b dc=x"},
+		{"mysql -c -p" + fake + " db", "mysql -c -pXXXXXX db"},
+		{"sh -c 'ldapsearch -c -w" + fake + "'", "sh -c 'ldapsearch -c -wXXXXXX'"},
+		{"sh -c 'TOKEN=abc ./run'", "sh -c 'TOKEN=XXXXXX ./run'"},
 		// A password that is a client name runs no client.
 		{"sshpass -p mysql ssh -p2222 host", "sshpass -p XXXXXX ssh -p2222 host"},
 		{"sshpass -p redis-cli ssh -a host", "sshpass -p XXXXXX ssh -a host"},
@@ -440,6 +446,8 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 		{[]string{"sshpass", "-p", "-p", "ssh", "host"}, []string{"sshpass", "-p", "XXXXXX", "ssh", "host"}},
 		{[]string{"sshpass", "-P", "-c", "-p" + fake, "ssh", "host"}, []string{"sshpass", "-P", "-c", "-pXXXXXX", "ssh", "host"}},
 		{[]string{"sshpass", "-p", "-c", "ssh", "host"}, []string{"sshpass", "-p", "XXXXXX", "ssh", "host"}},
+		{[]string{"ldapsearch", "-c", "-w" + fake, "-b", "dc=x"}, []string{"ldapsearch", "-c", "-wXXXXXX", "-b", "dc=x"}},
+		{[]string{"mysql", "-c", "-p" + fake, "db"}, []string{"mysql", "-c", "-pXXXXXX", "db"}},
 		{[]string{"sshpass", "-p", "mysql", "ssh", "-p2222", "host"}, []string{"sshpass", "-p", "XXXXXX", "ssh", "-p2222", "host"}},
 		{[]string{"sshpass", "-vp", "-p", "ssh", "-p", "2222", "host"}, []string{"sshpass", "-vp", "XXXXXX", "ssh", "-p", "2222", "host"}},
 		{[]string{"sshpass", "-e", "--", "ssh", "-p", "2222", "host"}, []string{"sshpass", "-e", "--", "ssh", "-p", "2222", "host"}},

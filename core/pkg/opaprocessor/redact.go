@@ -246,6 +246,16 @@ func (s *argState) isAttachedPassword(word string) bool {
 // sshpass -pSECRET, ldapsearch -wSECRET, sqlcmd -PSECRET and curl
 // -uuser:SECRET or --user=user:SECRET, and
 // otherwise redacts word like any other argument.
+// redactScriptArg redacts the word after a -c flag. That is a script for sh -c,
+// but a client's own -c, as in ldapsearch -c or mysql -c, takes no script,
+// so a client password flag such as -wSECRET after it is masked first.
+func (s *argState) redactScriptArg(word string) string {
+	if masked := s.redactToolArg(word); masked != redactArg(word) {
+		return masked
+	}
+	return redactShell(word)
+}
+
 func (s *argState) redactToolArg(word string) string {
 	if s.isAttachedPassword(word) {
 		return "-p" + redactedValue
@@ -325,7 +335,7 @@ func redactShell(script string) string {
 		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingScript:
-			masked = redactShell(word)
+			masked = state.redactScriptArg(word)
 		case state.pendingUser:
 			masked = redactUserPassword(word)
 		default:
@@ -432,7 +442,7 @@ func redactCommandLine(parts ...[]string) {
 			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg)):
 				argv[i] = redactedValue
 			case state.pendingScript:
-				argv[i] = redactShell(arg)
+				argv[i] = state.redactScriptArg(arg)
 			case state.pendingUser:
 				argv[i] = redactUserPassword(arg)
 			default:
