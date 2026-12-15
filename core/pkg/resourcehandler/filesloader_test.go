@@ -2240,3 +2240,67 @@ spec:
 		assert.Contains(t, session.SkippedManifests[0].Reason, "argoproj.io/v1alpha1/Rollout")
 	})
 }
+
+// The root has its symlinks resolved and the scan path does not. The directory is
+// recorded under the same root as the relative path, or kubescape diff could not
+// tell the directory apps/base/pod.yaml from the file base/pod.yaml in it.
+func TestGetResourcesFromPath_KustomizeDirectoryReachedThroughSymlink(t *testing.T) {
+	repoRoot := newRepoWithUnusableGitMetadata(t, "base/pod.yaml")
+	const overlay = "apps/base/pod.yaml"
+	overlayDir := filepath.Join(repoRoot, filepath.FromSlash(overlay))
+	require.NoError(t, os.MkdirAll(overlayDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "base", "kustomization.yaml"), []byte("resources:\n- pod.yaml\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "kustomization.yaml"), []byte("resources:\n- ../../../base\n"), 0o600))
+
+	link := filepath.Join(t.TempDir(), "linked-repo")
+	if err := os.Symlink(repoRoot, link); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	sources, workloads, _, err := getResourcesFromPath(context.Background(), filepath.Join(link, filepath.FromSlash(overlay)), cautils.HelmValueOptions{}, nil)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	source := sources[workloads[0].GetID()]
+	assert.Equal(t, repoRoot, source.Path)
+	assert.Equal(t, "base/pod.yaml", filepath.ToSlash(source.RelativePath))
+	assert.Equal(t, overlayDir, source.KustomizeDirectoryName)
+}
+
+// kubescape diff recognizes a resource with no known file by these fields.
+func TestGetResourcesFromPath_KustomizeResourceWithNoOriginFileReportsItsDirectory(t *testing.T) {
+	for _, directory := range []string{"overlay", "."} {
+		t.Run(directory, func(t *testing.T) {
+			root := t.TempDir()
+			overlay := filepath.Join(root, directory)
+			require.NoError(t, os.MkdirAll(overlay, 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(overlay, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n"), 0o600))
+			// With replacements, Kustomize does not say which file a resource is from.
+			require.NoError(t, os.WriteFile(filepath.Join(overlay, "kustomization.yaml"), []byte(`apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- pod.yaml
+replacements:
+- source:
+    kind: Pod
+    fieldPath: metadata.name
+  targets:
+  - select:
+      kind: Pod
+    fieldPaths:
+    - metadata.labels.app
+    options:
+      create: true
+`), 0o600))
+
+			sources, workloads, _, err := getResourcesFromPath(context.Background(), root, cautils.HelmValueOptions{}, nil)
+
+			require.NoError(t, err)
+			require.Len(t, workloads, 1)
+			source := sources[workloads[0].GetID()]
+			assert.Equal(t, reporthandling.SourceTypeKustomizeDirectory, source.FileType)
+			assert.Equal(t, directory, source.RelativePath)
+			assert.Equal(t, source.KustomizeDirectoryName, filepath.Join(source.Path, source.RelativePath))
+		})
+	}
+}
