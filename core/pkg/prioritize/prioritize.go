@@ -252,6 +252,19 @@ func Rank(inputs []WorkloadInput, w Weights, topFindings int) []RankedWorkload {
 // Retaining the earlier winners before appending the next batch preserves
 // stable ordering when a new finding ties with an existing one.
 func trimFindings(scored []ScoredFinding, keep int) []ScoredFinding {
+	if len(scored) < 2 {
+		return scored
+	}
+	if keep == 1 {
+		for _, candidate := range scored[1:] {
+			if findingRanksBefore(candidate, scored[0]) {
+				scored[0] = candidate
+			}
+		}
+		clear(scored[1:])
+		return scored[:1]
+	}
+
 	sortFindings(scored)
 	if keep < len(scored) {
 		clear(scored[keep:])
@@ -264,33 +277,36 @@ func trimFindings(scored []ScoredFinding, keep int) []ScoredFinding {
 // then ID, package, container, version, package type and PURL.
 func sortFindings(f []ScoredFinding) {
 	sort.SliceStable(f, func(i, j int) bool {
-		a, b := f[i], f[j]
-		if a.Score != b.Score {
-			return a.Score > b.Score
-		}
-		// Identical severity strings always have the same parsed rank.
-		if a.Severity != b.Severity {
-			if sa, sb := vulnexposure.ParseSeverity(a.Severity), vulnexposure.ParseSeverity(b.Severity); sa != sb {
-				return sa > sb
-			}
-		}
-		if a.ID != b.ID {
-			return a.ID < b.ID
-		}
-		if a.Package != b.Package {
-			return a.Package < b.Package
-		}
-		if a.Container != b.Container {
-			return a.Container < b.Container
-		}
-		if a.Version != b.Version {
-			return a.Version < b.Version
-		}
-		if a.Type != b.Type {
-			return a.Type < b.Type
-		}
-		return a.PURL < b.PURL
+		return findingRanksBefore(f[i], f[j])
 	})
+}
+
+func findingRanksBefore(a, b ScoredFinding) bool {
+	if a.Score != b.Score {
+		return a.Score > b.Score
+	}
+	// Identical severity strings always have the same parsed rank.
+	if a.Severity != b.Severity {
+		if sa, sb := vulnexposure.ParseSeverity(a.Severity), vulnexposure.ParseSeverity(b.Severity); sa != sb {
+			return sa > sb
+		}
+	}
+	if a.ID != b.ID {
+		return a.ID < b.ID
+	}
+	if a.Package != b.Package {
+		return a.Package < b.Package
+	}
+	if a.Container != b.Container {
+		return a.Container < b.Container
+	}
+	if a.Version != b.Version {
+		return a.Version < b.Version
+	}
+	if a.Type != b.Type {
+		return a.Type < b.Type
+	}
+	return a.PURL < b.PURL
 }
 
 // dedupe drops repeated findings (same CVE, package, version, type, PURL and

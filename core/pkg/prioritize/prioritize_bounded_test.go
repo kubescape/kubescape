@@ -80,6 +80,34 @@ func TestRankBoundedSelectionRandomized(t *testing.T) {
 	}
 }
 
+func TestRankSingleWinnerMatchesFullSort(t *testing.T) {
+	findings := []Finding{
+		{Version: "2", Type: "deb", PURL: "pkg:deb/example@2"},
+		{Version: "2", Type: "apk", PURL: "pkg:apk/example@2"},
+		{Version: "1", Type: "deb", PURL: "pkg:deb/example@1"},
+		{Version: "1", Type: "apk", PURL: "pkg:apk/z@1"},
+		{Version: "1", Type: "apk", PURL: "pkg:apk/a@1"},
+	}
+	for i := range findings {
+		findings[i].ID = "CVE-shared"
+		findings[i].Package = "example"
+		findings[i].Container = "app"
+		findings[i].Severity = "High"
+	}
+	inputs := []WorkloadInput{{Workload: wl("ns", "app"), Findings: findings}}
+	weights := DefaultWeights()
+	full := Rank(inputs, weights, math.MaxInt)
+	require.Len(t, full, 1)
+	require.Equal(t, findings[len(findings)-1].PURL, full[0].TopFindings[0].PURL)
+	for _, limit := range []int{-1, 0, 1} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			want := full[0]
+			want.TopFindings = want.TopFindings[:max(0, limit)]
+			require.Equal(t, []RankedWorkload{want}, Rank(inputs, weights, limit))
+		})
+	}
+}
+
 func BenchmarkRankTopFindings(b *testing.B) {
 	for _, n := range []int{1000, 10000} {
 		findings := make([]Finding, n)
