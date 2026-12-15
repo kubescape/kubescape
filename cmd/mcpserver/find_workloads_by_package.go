@@ -100,7 +100,7 @@ type packageRow struct {
 }
 
 func (r packageRow) add(id string, state prioritize.Loaded) {
-	if prev, seen := r.loadedByID[id]; !seen || loadedRank(state) > loadedRank(prev) {
+	if prev, seen := r.loadedByID[id]; !seen || loadedStrength(state) > loadedStrength(prev) {
 		r.loadedByID[id] = state
 	}
 }
@@ -111,14 +111,14 @@ func (r packageRow) add(id string, state prioritize.Loaded) {
 func (r packageRow) loadedState() prioritize.Loaded {
 	state := prioritize.LoadedNo
 	for _, l := range r.loadedByID {
-		if loadedRank(l) > loadedRank(state) {
+		if loadedStrength(l) > loadedStrength(state) {
 			state = l
 		}
 	}
 	return state
 }
 
-func loadedRank(l prioritize.Loaded) int {
+func loadedStrength(l prioritize.Loaded) int {
 	switch l {
 	case prioritize.LoadedYes:
 		return 2
