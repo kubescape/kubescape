@@ -1751,15 +1751,38 @@ func (r *repeatingTarEntriesReader) Read(p []byte) (int, error) {
 }
 
 func TestWalkLayerTar_ExceedsMaxEntriesBudget(t *testing.T) {
-	t.Setenv(envImageClassifyMaxBytes, "4294967296")
-	// Stream 2,000,000 zero-byte tar entries without allocating a large buffer;
-	// walkLayerTarWithBudget must abort as soon as defaultImageClassifyMaxEntries (1M) is exceeded.
-	budget, cancel := newImageClassifyBudget(context.Background(), 0)
+	assert.Equal(t, 1_000_000, defaultImageClassifyMaxEntries)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	err := walkLayerTarWithBudget(newRepeatingTarEntriesReader(2_000_000), budget)
+	// Use a deterministic injected entry limit so slower CI runners never hit
+	// the wall-clock deadline before reaching the entry cap.
+	budget := &imageClassifyBudget{
+		ctx:          ctx,
+		maxBytes:     defaultImageClassifyMinBytes,
+		maxTempBytes: defaultImageClassifyMinBytes,
+		maxEntries:   1_000,
+		maxLayers:    defaultImageClassifyMaxLayers,
+	}
+
+	err := walkLayerTarWithBudget(newRepeatingTarEntriesReader(2_000), budget)
 	require.Error(t, err)
+	assert.ErrorIs(t, err, errImageClassifyBudgetExceeded)
 	assert.Contains(t, err.Error(), "tar entry budget exceeded")
+}
+
+func TestWalkLayerTar_DeadlineExceeded(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Millisecond))
+	defer cancel()
+
+	budget, budgetCancel := newImageClassifyBudget(ctx, 0)
+	defer budgetCancel()
+
+	err := walkLayerTarWithBudget(newRepeatingTarEntriesReader(10), budget)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errImageClassifyBudgetExceeded)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestValidateLayerStream_ZstdHugeWindowRejected(t *testing.T) {
