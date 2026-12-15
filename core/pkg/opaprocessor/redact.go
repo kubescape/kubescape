@@ -1,6 +1,7 @@
 package opaprocessor
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 
@@ -135,6 +136,117 @@ func redactURLPasswords(s string) string {
 	}
 	s = urlPasswordPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
 	return urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
+}
+
+// redactJSONSecrets masks the string value of each inline JSON pair whose key
+// names a secret, keeping the rest of the JSON readable. It reads the strings
+// in order, so a closing quote is never taken for an opening one, as in
+// {"items":[":"],"password":"x"}. A quoted "true" is a string and may be a
+// password; an unquoted JSON true is not a string and stays.
+func redactJSONSecrets(s string) string {
+	if !strings.Contains(s, `"`) {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(s); {
+		if s[i] != '"' {
+			i++
+			continue
+		}
+		keyEnd := jsonStringEnd(s, i)
+		if keyEnd < 0 {
+			break
+		}
+		v := jsonValueStart(s, keyEnd+1)
+		if v < 0 {
+			i = keyEnd + 1
+			continue
+		}
+		valueEnd := jsonStringEnd(s, v)
+		if valueEnd < 0 {
+			break
+		}
+		// The key is judged by its decoded name, so "pass\u0077ord" counts.
+		name := s[i+1 : keyEnd]
+		_ = json.Unmarshal([]byte(s[i:keyEnd+1]), &name)
+		if valueEnd > v+1 && isSecretName(name) {
+			b.WriteString(s[last : v+1])
+			b.WriteString(redactedValue)
+			last = valueEnd
+		}
+		i = valueEnd + 1
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// jsonStringEnd returns the index of the quote that closes the JSON string
+// opened at s[start], or -1 if it is never closed.
+func jsonStringEnd(s string, start int) int {
+	for i := start + 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			return i
+		}
+	}
+	return -1
+}
+
+// jsonValueStart returns the index of the quote that opens a string value
+// after a key that ends just before s[i], or -1 if no ':' and string follow.
+func jsonValueStart(s string, i int) int {
+	i = skipJSONSpace(s, i)
+	if i >= len(s) || s[i] != ':' {
+		return -1
+	}
+	i = skipJSONSpace(s, i+1)
+	if i >= len(s) || s[i] != '"' {
+		return -1
+	}
+	return i
+}
+
+// jsonKeyPattern matches a JSON key at the end of a shell word, with or
+// without its ':', as in {"password": or "password".
+var jsonKeyPattern = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"(:?)$`)
+
+// jsonKeyState reads one shell word of a script for a secret JSON key whose
+// value is in a later word, as in a heredoc body {"password": "x"}. It
+// returns 2 when the next word is that value, after "password": or after a
+// lone ':' that follows "password", 1 after "password" alone, and 0 otherwise.
+func jsonKeyState(raw string, prev int) int {
+	if raw == ":" {
+		if prev == 1 {
+			return 2
+		}
+		return 0
+	}
+	m := jsonKeyPattern.FindStringSubmatch(raw)
+	if m == nil {
+		return 0
+	}
+	name := m[1]
+	_ = json.Unmarshal([]byte(`"`+m[1]+`"`), &name)
+	if !isSecretName(name) {
+		return 0
+	}
+	if m[2] == "" {
+		return 1
+	}
+	return 2
+}
+
+func skipJSONSpace(s string, i int) int {
+	for i < len(s) && strings.IndexByte(" \t\n\r", s[i]) >= 0 {
+		i++
+	}
+	return i
 }
 
 // Clients that take the password in an attached short flag, as in
@@ -591,8 +703,12 @@ func isQuoted(raw string) bool {
 // any other element with whitespace is treated as a shell script.
 func redactArg(arg string) string {
 	arg = redactURLPasswords(arg)
+	// A JSON arg, as in {"api_key": "x"}, is data, not a script, even with spaces.
+	if trimmed := strings.TrimLeft(arg, " \t\n"); strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		arg = redactJSONSecrets(arg)
+	}
 	if strings.HasPrefix(arg, "-") || headerPattern.MatchString(arg) || isAssignment(arg) || !strings.ContainsAny(arg, shellSeparators) {
-		return redactWord(arg)
+		return redactWord(redactJSONSecrets(arg))
 	}
 	if spans := shellWords(arg); len(spans) == 1 && spans[0][0] == 0 && spans[0][1] == len(arg) && shellUnquote(arg) == arg {
 		return redactWord(arg)
@@ -617,12 +733,17 @@ func redactShellState(script string, state argState) string {
 	script = redactURLPasswords(script)
 	var b strings.Builder
 	last := 0
+	jsonKey := 0
 	for _, span := range shellWords(script) {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
 		}
-		raw := script[span[0]:span[1]]
+		// JSON in one word, as in '{"token":"x y"}', is masked as written,
+		// before unquoting drops the quotes that mark it. The client tracking
+		// below still sees the word as written.
+		original := shellUnquote(script[span[0]:span[1]])
+		raw := redactJSONSecrets(script[span[0]:span[1]])
 		word := shellUnquote(raw)
 		redacted := raw
 		var masked string
@@ -642,7 +763,27 @@ func redactShellState(script string, state argState) string {
 				redacted = raw[:1] + masked + raw[:1]
 			}
 		}
-		state.next(word)
+		// A JSON key and its string value can be separate words, as in a
+		// heredoc body {"password": "x"} or {"password" :"x"}. Only the
+		// output changes, so the client tracking never depends on where a
+		// heredoc starts or ends.
+		written := script[span[0]:span[1]]
+		value := -1
+		switch {
+		case jsonKey == 2:
+			value = 0
+		case jsonKey == 1 && strings.HasPrefix(written, ":"):
+			value = 1
+		}
+		// The value is masked in redacted, so masking done above, as a later
+		// pair in the same word, is kept.
+		if value >= 0 && len(redacted) > value && strings.HasPrefix(redacted[value:], `"`) {
+			if end := jsonStringEnd(redacted, value); end > value+1 {
+				redacted = redacted[:value+1] + redactedValue + redacted[end:]
+			}
+		}
+		jsonKey = jsonKeyState(written, jsonKey)
+		state.next(original)
 		b.WriteString(script[last:span[0]])
 		b.WriteString(redacted)
 		last = span[1]

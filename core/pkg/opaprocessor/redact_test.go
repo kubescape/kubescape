@@ -303,6 +303,63 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 	}
 }
 
+func TestRedactArg_InlineJSON(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{`--config={"user":"app","password":"` + fake + `"}`, `--config={"user":"app","password":"XXXXXX"}`},
+		{`{"api_key": "` + fake + `"}`, `{"api_key": "XXXXXX"}`},
+		{`app --config '{"token":"` + fake + `"}'`, `app --config '{"token":"XXXXXX"}'`},
+		// An escaped key is judged by its decoded name and kept as written.
+		{`--config={"pass\u0077ord1":"` + fake + `"}`, `--config={"pass\u0077ord1":"XXXXXX"}`},
+		// A value with spaces is masked whole, with its quotes kept.
+		{`{"password":"hello TOKEN=` + fake + ` world"}`, `{"password":"XXXXXX"}`},
+		// A closing quote is never read as an opening one.
+		{`--config={"items":[":"],"password":"` + fake + `"}`, `--config={"items":[":"],"password":"XXXXXX"}`},
+		{`--config={"":":","password":"` + fake + `"}`, `--config={"":":","password":"XXXXXX"}`},
+		// A quoted boolean is a string, and may be the password itself.
+		{`--config={"password":"true","token":"false"}`, `--config={"password":"XXXXXX","token":"XXXXXX"}`},
+		// Keys that are not secrets, empty values and unquoted booleans stay.
+		{`--config={"user":"app","password_file":"/etc/pw","enabled":"true"}`, `--config={"user":"app","password_file":"/etc/pw","enabled":"true"}`},
+		{`--config={"password":"","token":false,"secret":true}`, `--config={"password":"","token":false,"secret":true}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+
+	scripts := []struct {
+		in, want string
+	}{
+		{`app --config '{"token":"hello TOKEN=` + fake + ` world"}'`, `app --config '{"token":"XXXXXX"}'`},
+		// Compact JSON in a heredoc is one shell word.
+		{"cat <<'EOF' > /etc/app.json\n{\"password\":\"" + fake + "\"}\nEOF\n./run", "cat <<'EOF' > /etc/app.json\n{\"password\":\"XXXXXX\"}\nEOF\n./run"},
+		// Formatted JSON in a heredoc, where a key and its value are
+		// separate words.
+		{"cat <<'EOF' > /etc/app.json\n{\"password\": \"" + fake + "\"}\nEOF\n./run", "cat <<'EOF' > /etc/app.json\n{\"password\": \"XXXXXX\"}\nEOF\n./run"},
+		{"cat <<EOF > /etc/app.json\n{\n  \"user\": \"app\",\n  \"api_key\" : \"" + fake + "\",\n  \"token\": \"hello " + fake + " world\"\n}\nEOF", "cat <<EOF > /etc/app.json\n{\n  \"user\": \"app\",\n  \"api_key\" : \"XXXXXX\",\n  \"token\": \"XXXXXX\"\n}\nEOF"},
+		{"cat <<'EOF'\n{\"password\": \"" + fake + "1\",\"token\":\"" + fake + "2\"}\nEOF", "cat <<'EOF'\n{\"password\": \"XXXXXX\",\"token\":\"XXXXXX\"}\nEOF"},
+		{"cat <<'123'\n{\"api.key\" :\"" + fake + "\"}\n123", "cat <<'123'\n{\"api.key\" :\"XXXXXX\"}\n123"},
+		{"cat <<EOF > /etc/app.json\n{\"password_file\": \"/etc/pw\", \"password\": true}\nEOF", "cat <<EOF > /etc/app.json\n{\"password_file\": \"/etc/pw\", \"password\": true}\nEOF"},
+		// Quotes in other shell text are never paired with JSON quotes.
+		{"echo '\"'; cat <<'EOF' > /c.json\n{\"password\":\"" + fake + "\"}\nEOF", "echo '\"'; cat <<'EOF' > /c.json\n{\"password\":\"XXXXXX\"}\nEOF"},
+		{`echo '"password":"'; ls /data; echo "done"`, `echo '"password":"'; ls /data; echo "done"`},
+		// Text that only looks like JSON, or like a heredoc, must not hide a
+		// client from the word pass.
+		{`echo '{"token":"' && mysql -u root -p"` + fake + `" db`, `echo '{"token":"' && mysql -u root -pXXXXXX db`},
+		{"cat <<'EOF-JSON'\n{}\nEOF-JSON\necho '\"api.key\":\"' && mysql -u root -p\"" + fake + "\" db", "cat <<'EOF-JSON'\n{}\nEOF-JSON\necho '\"api.key\":\"' && mysql -u root -pXXXXXX db"},
+		{"echo '<<EOF'\necho '\"api.key\":\"' && mysql -u root -p\"" + fake + "\" db", "echo '<<EOF'\necho '\"api.key\":\"' && mysql -u root -pXXXXXX db"},
+	}
+	for _, tc := range scripts {
+		t.Run(tc.in, func(t *testing.T) {
+			cmd := []string{"sh", "-c", tc.in}
+			redactCommandLine(cmd)
+			assert.Equal(t, tc.want, cmd[2])
+		})
+	}
+}
+
 func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
 	mysql := []string{"mysql", "-uroot", "-p" + fake, "app"}
 	redis := []string{"/usr/local/bin/redis-cli", "-a", fake, "ping"}
