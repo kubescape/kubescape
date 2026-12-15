@@ -1751,6 +1751,7 @@ func (r *repeatingTarEntriesReader) Read(p []byte) (int, error) {
 }
 
 func TestWalkLayerTar_ExceedsMaxEntriesBudget(t *testing.T) {
+	t.Setenv(envImageClassifyMaxBytes, "4294967296")
 	// Stream 2,000,000 zero-byte tar entries without allocating a large buffer;
 	// walkLayerTarWithBudget must abort as soon as defaultImageClassifyMaxEntries (1M) is exceeded.
 	budget, cancel := newImageClassifyBudget(context.Background(), 0)
@@ -1788,6 +1789,7 @@ func TestValidateLayerStream_ZstdHugeWindowRejected(t *testing.T) {
 }
 
 func TestValidateLayerStream_GzipTrailingMemberRejected(t *testing.T) {
+	t.Setenv(envImageClassifyMaxBytes, "104857600")
 	layer := buildSyntheticTarLayer(t, "a.txt", []byte("one"))
 	trailing := append(append([]byte{}, layer...), layer...)
 
@@ -1799,7 +1801,34 @@ func TestValidateLayerStream_GzipTrailingMemberRejected(t *testing.T) {
 	assert.Contains(t, err.Error(), "trailing data")
 }
 
+func TestValidateLayerStream_GzipTarSpanningMembersAccepted(t *testing.T) {
+	t.Setenv(envImageClassifyMaxBytes, "104857600")
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	payload := bytes.Repeat([]byte("a"), 2048)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "a.txt", Mode: 0o600, Size: int64(len(payload))}))
+	_, err := tw.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+
+	rawTar := tarBuf.Bytes()
+	mid := len(rawTar) / 2
+	var multiGzip bytes.Buffer
+	for _, chunk := range [][]byte{rawTar[:mid], rawTar[mid:]} {
+		gw := gzip.NewWriter(&multiGzip)
+		_, wErr := gw.Write(chunk)
+		require.NoError(t, wErr)
+		require.NoError(t, gw.Close())
+	}
+
+	budget, cancel := newImageClassifyBudget(context.Background(), 0)
+	defer cancel()
+
+	require.NoError(t, validateLayerStreamWithBudget(bytes.NewReader(multiGzip.Bytes()), budget))
+}
+
 func TestValidateLayerStream_GzipZeroPaddingAccepted(t *testing.T) {
+	t.Setenv(envImageClassifyMaxBytes, "104857600")
 	// Valid single-member gzipped tar with extra zero padding inside the member.
 	var tarBuf bytes.Buffer
 	tw := tar.NewWriter(&tarBuf)

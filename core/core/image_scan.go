@@ -550,7 +550,10 @@ func (c *imageClassifyCache) storeKind(path string, info os.FileInfo, generic bo
 	c.entries[key] = local
 }
 
-var errImageClassifyBudgetExceeded = errors.New("image classification budget exceeded")
+var (
+	errImageClassifyBudgetExceeded = errors.New("image classification budget exceeded")
+	errImageClassifyOperational    = errors.New("image classification operational failure")
+)
 
 // imageClassifyBudget bounds total decompressed bytes, temporary writes, tar
 // entries, layer count, and wall-clock time while classifying whether an input
@@ -873,11 +876,11 @@ func isImageRemainderLocalState(ctx context.Context, rest string) (local bool, i
 		}
 		return true, false
 	}
-	ociLocal, ociInconclusive := isOCILayoutTarballState(classifyCtx, rest)
-	if !ociInconclusive && cache != nil {
+	ociLocal, ociRetryable := isOCILayoutTarballState(classifyCtx, rest)
+	if !ociRetryable && cache != nil {
 		cache.storeKind(rest, info, true, ociLocal)
 	}
-	return ociLocal, ociInconclusive
+	return ociLocal, ociRetryable
 }
 
 type tarManifestEntry struct {
@@ -1007,66 +1010,66 @@ func isOCILayoutDirState(ctx context.Context, path string) (local bool, inconclu
 		}
 	}
 
-	ok, budgetExceeded := isOCILayoutDirUncached(ctx, path)
+	ok, limitErr := isOCILayoutDirUncached(ctx, path)
 	// Only cache positive directory verdicts so repaired child blobs are
 	// re-evaluated on subsequent checks within the same ScanImageContext.
 	if ok && cache != nil && dirInfo != nil {
 		cache.store(path, dirInfo, true)
 	}
-	return ok, budgetExceeded
+	return ok, limitErr != nil
 }
 
-func isOCILayoutDirUncached(ctx context.Context, path string) (local bool, inconclusive bool) {
+func isOCILayoutDirUncached(ctx context.Context, path string) (local bool, limitErr error) {
 	budget, cancel := newImageClassifyBudget(ctx, 0)
 	defer cancel()
 
 	if err := budget.checkContext(); err != nil {
-		return false, true
+		return false, err
 	}
 	if _, err := readBoundedBlob(filepath.Join(path, "index.json")); err != nil {
-		return false, false
+		return false, nil
 	}
 	pathObj, err := layout.FromPath(path)
 	if err != nil {
-		return false, false
+		return false, nil
 	}
 	index, err := layout.ImageIndexFromPath(path)
 	if err != nil {
-		return false, false
+		return false, nil
 	}
 	manifest, err := index.IndexManifest()
 	if err != nil || len(manifest.Manifests) == 0 {
-		return false, false
+		return false, nil
 	}
 	first := manifest.Manifests[0].Digest
 	for _, m := range manifest.Manifests[1:] {
 		if m.Digest != first {
-			return false, false
+			return false, nil
 		}
 	}
 	manifestRaw, err := readBoundedBlob(filepath.Join(path, "blobs", digestPath(first.String())))
 	if err != nil {
-		return false, false
+		return false, nil
 	}
 	var desc ociManifestBlobDescriptor
 	if err := json.Unmarshal(manifestRaw, &desc); err != nil {
-		return false, false
+		return false, nil
 	}
 	// Keep layout.Image check to match directoryImageProvider's validation.
 	if _, err := pathObj.Image(first); err != nil {
-		return false, false
+		return false, nil
 	}
 	if err := budget.checkLayers(len(desc.Layers)); err != nil {
 		logger.L().Debug("OCI layout directory classification exceeded budget; falling back to registry/daemon path", helpers.String("path", path), helpers.Error(err))
-		return false, true
+		return false, err
 	}
 	configBody, err := readBoundedBlob(filepath.Join(path, "blobs", digestPath(desc.Config.Digest)))
 	if err != nil {
-		return false, false
+		return false, nil
 	}
 	var config v1.ConfigFile
 	if err := json.Unmarshal(configBody, &config); err != nil {
-		return false, false
+		return false, nil
 	}
 
 	var totalCompressed int64
@@ -1087,19 +1090,22 @@ func isOCILayoutDirUncached(ctx context.Context, path string) (local bool, incon
 	for _, layer := range desc.Layers {
 		f, err := openLocalRegularFileFunc(filepath.Join(path, "blobs", digestPath(layer.Digest)))
 		if err != nil {
-			return false, false
+			return false, nil
 		}
 		err = validateLayerStreamWithBudget(f, budget)
 		_ = f.Close()
 		if err != nil {
 			logger.L().Debug("OCI layout directory layer validation failed; falling back to registry/daemon path", helpers.String("path", path), helpers.Error(err))
-			return false, errors.Is(err, errImageClassifyBudgetExceeded)
+			if errors.Is(err, errImageClassifyBudgetExceeded) {
+				return false, err
+			}
+			return false, nil
 		}
 	}
 	if err := budget.checkContext(); err != nil {
-		return false, true
+		return false, err
 	}
-	return true, false
+	return true, nil
 }
 
 // validateLayerStream validates one layer the way the provider's layer Read
@@ -1132,16 +1138,16 @@ func validateLayerStreamWithBudget(r io.Reader, budget *imageClassifyBudget) err
 		}
 		gz.Multistream(false)
 		defer func() { _ = gz.Close() }()
-		if err := walkLayerTarWithBudget(gz, budget); err != nil {
+		mr := &multiMemberGzipReader{br: br, gz: gz}
+		if err := walkLayerTarWithBudget(mr, budget); err != nil {
 			return err
 		}
-		// Drain the remainder of the first gzip member (e.g. zero padding after
-		// tar end blocks) through the byte budget so gzip validates its trailer
-		// without accepting a second member.
+		// Drain any remaining padding in the current gzip member (Multistream
+		// stays false so gz validates its trailer without advancing into a
+		// trailing member), then require compressed EOF.
 		if _, err := io.Copy(io.Discard, &budgetReader{r: gz, budget: budget}); err != nil {
 			return err
 		}
-		// Require compressed EOF so trailing gzip members or data are rejected.
 		if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
 			if err != nil {
 				return err
@@ -1163,6 +1169,37 @@ func validateLayerStreamWithBudget(r io.Reader, budget *imageClassifyBudget) err
 		body = decoder
 	}
 	return walkLayerTarWithBudget(body, budget)
+}
+
+type multiMemberGzipReader struct {
+	br *bufio.Reader
+	gz *gzip.Reader
+}
+
+func (m *multiMemberGzipReader) Read(p []byte) (int, error) {
+	for {
+		n, err := m.gz.Read(p)
+		if !errors.Is(err, io.EOF) {
+			return n, err
+		}
+		if n > 0 {
+			return n, nil
+		}
+		// Current gzip member ended; advance only if another member follows.
+		if _, peekErr := m.br.ReadByte(); peekErr != nil {
+			if errors.Is(peekErr, io.EOF) {
+				return 0, io.EOF
+			}
+			return 0, peekErr
+		}
+		if unreadErr := m.br.UnreadByte(); unreadErr != nil {
+			return 0, unreadErr
+		}
+		if resetErr := m.gz.Reset(m.br); resetErr != nil {
+			return 0, resetErr
+		}
+		m.gz.Multistream(false)
+	}
 }
 
 // layerReadLimit bounds one layer-entry stream the way the provider bounds
@@ -1300,14 +1337,14 @@ func isOCILayoutTarballState(ctx context.Context, path string) (local bool, inco
 		}
 	}
 
-	ok, budgetExceeded := isOCILayoutTarballUncached(ctx, path)
-	if !budgetExceeded && cache != nil && fileInfo != nil {
+	ok, retryable := isOCILayoutTarballUncached(ctx, path)
+	if !retryable && cache != nil && fileInfo != nil {
 		cache.store(path, fileInfo, ok)
 	}
-	return ok, budgetExceeded
+	return ok, retryable
 }
 
-func isOCILayoutTarballUncached(ctx context.Context, path string) (local bool, inconclusive bool) {
+func isOCILayoutTarballUncached(ctx context.Context, path string) (local bool, retryable bool) {
 	f, err := openLocalRegularFileFunc(path)
 	if err != nil {
 		return false, false
@@ -1367,7 +1404,7 @@ func isOCILayoutTarballUncached(ctx context.Context, path string) (local bool, i
 		layerRel := "blobs/" + digestPath(layer.Digest)
 		if err := validateTarLayerSpans(f, entries[layerRel], layerRel, budget); err != nil {
 			logger.L().Debug("OCI layout tarball layer validation failed; falling back to registry/daemon path", helpers.String("path", path), helpers.String("layer", layerRel), helpers.Error(err))
-			return false, errors.Is(err, errImageClassifyBudgetExceeded)
+			return false, errors.Is(err, errImageClassifyBudgetExceeded) || errors.Is(err, errImageClassifyOperational)
 		}
 	}
 	if err := budget.checkContext(); err != nil {
@@ -1437,7 +1474,7 @@ func readOverlayFromSpans(f *os.File, spans []tarEntrySpan, rel string, limit in
 			if err := budget.checkContext(); err != nil {
 				return err
 			}
-			chunk, err := io.ReadAll(io.LimitReader(contextAwareReader{ctx: budget.ctx, r: body}, limit+1))
+			chunk, err := io.ReadAll(io.LimitReader(&budgetReader{r: contextAwareReader{ctx: budget.ctx, r: body}, budget: budget}, limit+1))
 			if err != nil {
 				return err
 			}
@@ -1461,12 +1498,15 @@ func readOverlayFromSpans(f *os.File, spans []tarEntrySpan, rel string, limit in
 			return nil, fmt.Errorf("%w: entry %q exceeds the %d byte limit", ErrImageBlobTooLarge, rel, limit)
 		}
 		sr := io.NewSectionReader(f, span.offset, span.size)
-		chunk, err := io.ReadAll(io.LimitReader(contextAwareReader{ctx: budget.ctx, r: sr}, limit+1))
+		chunk, err := io.ReadAll(io.LimitReader(&budgetReader{r: contextAwareReader{ctx: budget.ctx, r: sr}, budget: budget}, limit+1))
 		if err != nil {
 			return nil, err
 		}
 		if int64(len(chunk)) > limit {
 			return nil, fmt.Errorf("%w: entry %q exceeds the %d byte limit", ErrImageBlobTooLarge, rel, limit)
+		}
+		if int64(len(chunk)) != span.size {
+			return nil, fmt.Errorf("incomplete read of entry %q: got %d bytes, want %d", rel, len(chunk), span.size)
 		}
 		final = overlayNoTruncate(final, chunk)
 	}
@@ -1488,14 +1528,14 @@ func validateTarLayerSpans(f *os.File, spans []tarEntrySpan, rel string, budget 
 	}
 	tmpDir, err := os.MkdirTemp("", "oci-classify-layer-")
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errImageClassifyOperational, err)
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	tmpPath := filepath.Join(tmpDir, "layer")
 	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errImageClassifyOperational, err)
 	}
 	defer func() { _ = tmp.Close() }()
 
@@ -1503,7 +1543,7 @@ func validateTarLayerSpans(f *os.File, spans []tarEntrySpan, rel string, budget 
 		err = streamTarEntryBodiesBounded(f, rel, len(spans), budget, func(body io.Reader) error {
 			rem := budget.remainingTempBytes()
 			if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
-				return seekErr
+				return fmt.Errorf("%w: %w", errImageClassifyOperational, seekErr)
 			}
 			r := contextAwareReader{ctx: budget.ctx, r: body}
 			n, copyErr := io.Copy(tmp, io.LimitReader(r, rem))
@@ -1535,12 +1575,15 @@ func validateTarLayerSpans(f *os.File, spans []tarEntrySpan, rel string, budget 
 				return budget.consumeTempBytes(span.size)
 			}
 			if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", errImageClassifyOperational, err)
 			}
 			sr := io.NewSectionReader(f, span.offset, span.size)
 			n, err := io.Copy(tmp, contextAwareReader{ctx: budget.ctx, r: sr})
 			if err != nil {
 				return err
+			}
+			if n != span.size {
+				return fmt.Errorf("incomplete copy of layer %q: copied %d bytes, want %d", rel, n, span.size)
 			}
 			if err := budget.consumeTempBytes(n); err != nil {
 				return err
@@ -1548,7 +1591,7 @@ func validateTarLayerSpans(f *os.File, spans []tarEntrySpan, rel string, budget 
 		}
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errImageClassifyOperational, err)
 	}
 	return validateLayerStreamWithBudget(tmp, budget)
 }
@@ -1590,6 +1633,9 @@ func streamTarEntryBodiesBounded(f *os.File, rel string, expectedOccurrences int
 	}
 	if seen == 0 {
 		return fmt.Errorf("entry not found: %q", rel)
+	}
+	if expectedOccurrences > 0 && seen != expectedOccurrences {
+		return fmt.Errorf("incomplete replay of %q: got %d occurrences, want %d", rel, seen, expectedOccurrences)
 	}
 	return nil
 }
@@ -1945,12 +1991,14 @@ func imageAttributesForExceptionsWithCtx(ctx context.Context, image string, stat
 		}
 		return Attributes{}, scheme, fmt.Errorf("image exceptions cannot target non-registry input %q (detected %q): scan by registry reference or remove --exceptions", image, scheme)
 	}
-	if rest, _ := peelGenericImageSelector(trimmed); rest != "" {
+	if rest, scheme := peelGenericImageSelector(trimmed); rest != "" {
 		if rest == "" {
 			return Attributes{}, "", fmt.Errorf("image name cannot be empty")
 		}
 		if local, inconclusive := isImageRemainderLocalState(ctx, rest); local || inconclusive {
-			_, scheme, _ := classifyImageInputWithCtx(ctx, image, stat)
+			if inconclusive {
+				return Attributes{}, scheme, fmt.Errorf("image classification did not finish for %q (detected %q): cannot apply image exceptions without completing local input check", image, scheme)
+			}
 			return Attributes{}, scheme, fmt.Errorf("image exceptions cannot target non-registry input %q (detected %q): scan by registry reference or remove --exceptions", image, scheme)
 		}
 		if attrs, err := getAttributesFromImage(rest); err == nil {
@@ -2613,10 +2661,13 @@ func validateLocalImageInputWithCtx(ctx context.Context, image string) error {
 			return fmt.Errorf("%q is not a directory: %w", localPath, ErrImageInputNotRegular)
 		}
 		if scheme == "oci-dir" {
-			ok, inconclusive := isOCILayoutDirUncached(ctx, localPath)
+			ok, limitErr := isOCILayoutDirUncached(ctx, localPath)
 			if !ok {
-				if inconclusive && ctx != nil && ctx.Err() != nil {
-					return fmt.Errorf("scan canceled: %w", ctx.Err())
+				if limitErr != nil {
+					if ctx != nil && ctx.Err() != nil {
+						return fmt.Errorf("scan canceled: %w", ctx.Err())
+					}
+					return fmt.Errorf("OCI layout directory classification limit exceeded for %q: %w", localPath, limitErr)
 				}
 				return fmt.Errorf("invalid OCI layout directory: %q", localPath)
 			}
