@@ -191,6 +191,36 @@ func TestReadConfig(t *testing.T) {
 	assert.Equal(t, com.CloudAPIURL, co.CloudAPIURL)
 }
 
+func TestReadConfigDecodesByteOrderMark(t *testing.T) {
+	want := mockConfigObj()
+	plain, err := json.Marshal(want) // #nosec G117 -- test fixture; marshals a mock config object
+	assert.NoError(t, err)
+
+	utf16le := []byte{0xFF, 0xFE}
+	utf16be := []byte{0xFE, 0xFF}
+	for _, r := range string(plain) {
+		utf16le = append(utf16le, byte(r), 0)
+		utf16be = append(utf16be, 0, byte(r))
+	}
+
+	tests := map[string][]byte{
+		"utf-8 bom": append([]byte{0xEF, 0xBB, 0xBF}, plain...),
+		"utf-16 le": utf16le,
+		"utf-16 be": utf16be,
+		"no mark":   plain,
+	}
+	for name, data := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := &ConfigObj{}
+			assert.NoError(t, readConfig(data, got))
+			assert.Equal(t, want.AccountID, got.AccountID)
+			assert.Equal(t, want.ClusterName, got.ClusterName)
+			assert.Equal(t, want.CloudReportURL, got.CloudReportURL)
+			assert.Equal(t, want.CloudAPIURL, got.CloudAPIURL)
+		})
+	}
+}
+
 func TestAdoptClusterName(t *testing.T) {
 	tests := []struct {
 		name        string
