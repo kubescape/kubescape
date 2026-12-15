@@ -100,9 +100,12 @@ func DefaultWeights() Weights {
 
 // Finding is one vulnerability in one container of a workload.
 type Finding struct {
-	ID      string `json:"id"`
-	Package string `json:"package"`
-	Version string `json:"version,omitempty"`
+	ID string `json:"id"`
+	// Aliases are the other IDs the scanner lists for the same
+	// vulnerability, such as the CVE behind a GHSA advisory.
+	Aliases []string `json:"aliases,omitempty"`
+	Package string   `json:"package"`
+	Version string   `json:"version,omitempty"`
 	// Type and PURL tell apart packages with the same name and version,
 	// such as two Maven artifacts with different group IDs.
 	Type     string `json:"package_type,omitempty"`

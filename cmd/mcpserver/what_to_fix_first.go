@@ -574,6 +574,7 @@ func findingFromMatch(match storagev1beta1.Match, minSeverity vulnexposure.Sever
 	}
 	f := prioritize.Finding{
 		ID:        match.Vulnerability.ID,
+		Aliases:   vulnerabilityAliases(match),
 		Package:   match.Artifact.Name,
 		Version:   match.Artifact.Version,
 		Type:      string(match.Artifact.Type),
@@ -587,6 +588,20 @@ func findingFromMatch(match storagev1beta1.Match, minSeverity vulnexposure.Sever
 		f.FixedIn = strings.Join(match.Vulnerability.Fix.Versions, ", ")
 	}
 	return f, true
+}
+
+// vulnerabilityAliases lists the IDs grype relates to a match's
+// vulnerability, other than its own. For packages matched through the GitHub
+// advisory database grype reports the GHSA ID and lists the CVE here.
+func vulnerabilityAliases(m storagev1beta1.Match) []string {
+	var aliases []string
+	for _, r := range m.RelatedVulnerabilities {
+		if r.ID == "" || strings.EqualFold(r.ID, m.Vulnerability.ID) || slices.ContainsFunc(aliases, func(a string) bool { return strings.EqualFold(a, r.ID) }) {
+			continue
+		}
+		aliases = append(aliases, r.ID)
+	}
+	return aliases
 }
 
 // weightsTable spells the points out by name, so the answer says which
