@@ -481,6 +481,7 @@ type imageClassifyCacheKey struct {
 	size    int64
 	modTime int64
 	isDir   bool
+	generic bool
 }
 
 type imageClassifyCache struct {
@@ -509,6 +510,14 @@ func imageClassifyCacheFromContext(ctx context.Context) *imageClassifyCache {
 }
 
 func (c *imageClassifyCache) lookup(path string, info os.FileInfo) (bool, bool) {
+	return c.lookupKind(path, info, false)
+}
+
+func (c *imageClassifyCache) store(path string, info os.FileInfo, local bool) {
+	c.storeKind(path, info, false, local)
+}
+
+func (c *imageClassifyCache) lookupKind(path string, info os.FileInfo, generic bool) (bool, bool) {
 	if c == nil || info == nil {
 		return false, false
 	}
@@ -517,6 +526,7 @@ func (c *imageClassifyCache) lookup(path string, info os.FileInfo) (bool, bool) 
 		size:    info.Size(),
 		modTime: info.ModTime().UnixNano(),
 		isDir:   info.IsDir(),
+		generic: generic,
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -524,7 +534,7 @@ func (c *imageClassifyCache) lookup(path string, info os.FileInfo) (bool, bool) 
 	return v, ok
 }
 
-func (c *imageClassifyCache) store(path string, info os.FileInfo, local bool) {
+func (c *imageClassifyCache) storeKind(path string, info os.FileInfo, generic bool, local bool) {
 	if c == nil || info == nil {
 		return
 	}
@@ -533,6 +543,7 @@ func (c *imageClassifyCache) store(path string, info os.FileInfo, local bool) {
 		size:    info.Size(),
 		modTime: info.ModTime().UnixNano(),
 		isDir:   info.IsDir(),
+		generic: generic,
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -553,6 +564,7 @@ type imageClassifyBudget struct {
 	maxEntries        int
 	entries           int
 	maxLayers         int
+	hasByteOverride   bool
 }
 
 func newImageClassifyBudget(ctx context.Context, compressedSize int64) (*imageClassifyBudget, context.CancelFunc) {
@@ -569,22 +581,25 @@ func newImageClassifyBudget(ctx context.Context, compressedSize int64) (*imageCl
 			maxBytes = scaled
 		}
 	}
+	hasByteOverride := false
 	if raw, ok := os.LookupEnv(envImageClassifyMaxBytes); ok {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed != "" {
 			if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil && parsed > 0 {
 				maxBytes = parsed
+				hasByteOverride = true
 			} else {
 				logger.L().Warning(fmt.Sprintf("ignoring invalid %s=%q (want positive integer bytes)", envImageClassifyMaxBytes, raw))
 			}
 		}
 	}
 	return &imageClassifyBudget{
-		ctx:          ctx,
-		maxBytes:     maxBytes,
-		maxTempBytes: maxBytes,
-		maxEntries:   defaultImageClassifyMaxEntries,
-		maxLayers:    defaultImageClassifyMaxLayers,
+		ctx:             ctx,
+		maxBytes:        maxBytes,
+		maxTempBytes:    maxBytes,
+		maxEntries:      defaultImageClassifyMaxEntries,
+		maxLayers:       defaultImageClassifyMaxLayers,
+		hasByteOverride: hasByteOverride,
 	}, cancel
 }
 
@@ -596,6 +611,17 @@ func (b *imageClassifyBudget) checkContext() error {
 		return fmt.Errorf("%w: %w", errImageClassifyBudgetExceeded, err)
 	}
 	return nil
+}
+
+func (b *imageClassifyBudget) remainingBytes() int64 {
+	if b == nil {
+		return layerReadLimit
+	}
+	rem := b.maxBytes - b.decompressedBytes
+	if rem < 0 {
+		return 0
+	}
+	return rem
 }
 
 func (b *imageClassifyBudget) remainingTempBytes() int64 {
@@ -692,10 +718,24 @@ func (br *budgetReader) Read(p []byte) (int, error) {
 	if err := br.budget.checkContext(); err != nil {
 		return 0, err
 	}
+	if br.budget != nil {
+		rem := br.budget.remainingBytes()
+		if rem == 0 {
+			var probe [1]byte
+			n, err := br.r.Read(probe[:])
+			if n > 0 {
+				return 0, br.budget.consumeBytes(1)
+			}
+			return 0, err
+		}
+		if int64(len(p)) > rem {
+			p = p[:int(rem)]
+		}
+	}
 	n, err := br.r.Read(p)
 	if n > 0 {
 		if bErr := br.budget.consumeBytes(int64(n)); bErr != nil {
-			return n, bErr
+			return 0, bErr
 		}
 	}
 	return n, err
@@ -804,17 +844,45 @@ func isImageRemainderLocalState(ctx context.Context, rest string) (local bool, i
 	if !info.Mode().IsRegular() {
 		return false, false
 	}
+	cache := imageClassifyCacheFromContext(ctx)
+	if cache != nil {
+		if cached, ok := cache.lookupKind(rest, info, true); ok {
+			return cached, false
+		}
+	}
+	// Share one 30s deadline across the Docker precheck and OCI tarball scan.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	classifyCtx, cancel := context.WithTimeout(ctx, defaultImageClassifyTimeout)
+	defer cancel()
+
 	// Bound the Docker archive probe before calling tarball.ImageFromPath so a
 	// pure OCI tarball (which lacks manifest.json) is not walked unboundedly.
-	if hasManifest, probeInconclusive := hasDockerManifestInTar(ctx, rest); probeInconclusive {
+	if hasManifest, probeInconclusive := hasDockerManifestInTar(classifyCtx, rest); probeInconclusive {
 		return false, true
 	} else if hasManifest && isTarballFile(rest) {
+		if cache != nil {
+			cache.storeKind(rest, info, true, true)
+		}
 		return true, false
 	}
 	if isSIFFile(rest) {
+		if cache != nil {
+			cache.storeKind(rest, info, true, true)
+		}
 		return true, false
 	}
-	return isOCILayoutTarballState(ctx, rest)
+	ociLocal, ociInconclusive := isOCILayoutTarballState(classifyCtx, rest)
+	if !ociInconclusive && cache != nil {
+		cache.storeKind(rest, info, true, ociLocal)
+	}
+	return ociLocal, ociInconclusive
+}
+
+type tarManifestEntry struct {
+	typeflag byte
+	linkname string
 }
 
 func hasDockerManifestInTar(ctx context.Context, path string) (found bool, inconclusive bool) {
@@ -831,6 +899,7 @@ func hasDockerManifestInTar(ctx context.Context, path string) (found bool, incon
 	budget, cancel := newImageClassifyBudget(ctx, archiveSize)
 	defer cancel()
 
+	members := make(map[string]tarManifestEntry)
 	tr := tar.NewReader(&budgetSeekReader{f: f, budget: budget})
 	for {
 		if err := budget.checkContext(); err != nil {
@@ -838,7 +907,7 @@ func hasDockerManifestInTar(ctx context.Context, path string) (found bool, incon
 		}
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
-			return false, false
+			break
 		}
 		if err != nil {
 			return false, errors.Is(err, errImageClassifyBudgetExceeded)
@@ -846,10 +915,67 @@ func hasDockerManifestInTar(ctx context.Context, path string) (found bool, incon
 		if err := budget.consumeEntry(); err != nil {
 			return false, true
 		}
-		if rel, ok := tarEntryRelPath(hdr.Name); ok && hdr.Typeflag == tar.TypeReg && rel == "manifest.json" {
-			return true, false
+		rel, ok := tarEntryRelPath(hdr.Name)
+		if !ok {
+			return false, false
+		}
+		switch hdr.Typeflag {
+		case tar.TypeReg:
+			if rel == "manifest.json" {
+				return true, false
+			}
+			members[rel] = tarManifestEntry{typeflag: tar.TypeReg}
+		case tar.TypeSymlink, tar.TypeLink:
+			members[rel] = tarManifestEntry{typeflag: hdr.Typeflag, linkname: hdr.Linkname}
 		}
 	}
+	return resolveManifestInTar(members, "manifest.json"), false
+}
+
+func resolveManifestInTar(members map[string]tarManifestEntry, name string) bool {
+	cur := name
+	seen := make(map[string]struct{}, 8)
+	for range 16 {
+		if _, dup := seen[cur]; dup {
+			return false
+		}
+		seen[cur] = struct{}{}
+		entry, ok := members[cur]
+		if !ok {
+			return false
+		}
+		if entry.typeflag == tar.TypeReg {
+			return true
+		}
+		var target string
+		switch entry.typeflag {
+		case tar.TypeLink:
+			var valid bool
+			target, valid = tarEntryRelPath(entry.linkname)
+			if !valid {
+				return false
+			}
+		case tar.TypeSymlink:
+			link := entry.linkname
+			if strings.HasPrefix(link, "/") {
+				return false
+			}
+			dir := filepath.ToSlash(filepath.Dir(cur))
+			var valid bool
+			if dir == "." {
+				target, valid = tarEntryRelPath(link)
+			} else {
+				target, valid = tarEntryRelPath(dir + "/" + link)
+			}
+			if !valid {
+				return false
+			}
+		default:
+			return false
+		}
+		cur = target
+	}
+	return false
 }
 
 // isOCILayoutDir mirrors the OCI directory provider's acceptance gate
@@ -951,7 +1077,7 @@ func isOCILayoutDirUncached(ctx context.Context, path string) (local bool, incon
 	}
 	if totalCompressed > 0 && totalCompressed <= math.MaxInt64/defaultImageClassifySizeMultiplier {
 		if scaled := totalCompressed * defaultImageClassifySizeMultiplier; scaled > budget.maxBytes {
-			if _, hasOverride := os.LookupEnv(envImageClassifyMaxBytes); !hasOverride {
+			if !budget.hasByteOverride {
 				budget.maxBytes = scaled
 				budget.maxTempBytes = scaled
 			}
@@ -1007,6 +1133,12 @@ func validateLayerStreamWithBudget(r io.Reader, budget *imageClassifyBudget) err
 		gz.Multistream(false)
 		defer func() { _ = gz.Close() }()
 		if err := walkLayerTarWithBudget(gz, budget); err != nil {
+			return err
+		}
+		// Drain the remainder of the first gzip member (e.g. zero padding after
+		// tar end blocks) through the byte budget so gzip validates its trailer
+		// without accepting a second member.
+		if _, err := io.Copy(io.Discard, &budgetReader{r: gz, budget: budget}); err != nil {
 			return err
 		}
 		// Require compressed EOF so trailing gzip members or data are rejected.
@@ -1195,7 +1327,7 @@ func isOCILayoutTarballUncached(ctx context.Context, path string) (local bool, i
 		return false, errors.Is(err, errImageClassifyBudgetExceeded)
 	}
 	limit := filesizelimit.GetMaxFileSize()
-	indexBody, err := readOverlayFromSpans(path, f, entries["index.json"], "index.json", limit, budget)
+	indexBody, err := readOverlayFromSpans(f, entries["index.json"], "index.json", limit, budget)
 	if err != nil {
 		return false, errors.Is(err, errImageClassifyBudgetExceeded)
 	}
@@ -1210,7 +1342,7 @@ func isOCILayoutTarballUncached(ctx context.Context, path string) (local bool, i
 		}
 	}
 	manifestRel := "blobs/" + digestPath(first)
-	manifestBody, err := readOverlayFromSpans(path, f, entries[manifestRel], manifestRel, limit, budget)
+	manifestBody, err := readOverlayFromSpans(f, entries[manifestRel], manifestRel, limit, budget)
 	if err != nil {
 		return false, errors.Is(err, errImageClassifyBudgetExceeded)
 	}
@@ -1223,7 +1355,7 @@ func isOCILayoutTarballUncached(ctx context.Context, path string) (local bool, i
 		return false, true
 	}
 	configRel := "blobs/" + digestPath(blobDesc.Config.Digest)
-	configBody, err := readOverlayFromSpans(path, f, entries[configRel], configRel, limit, budget)
+	configBody, err := readOverlayFromSpans(f, entries[configRel], configRel, limit, budget)
 	if err != nil {
 		return false, errors.Is(err, errImageClassifyBudgetExceeded)
 	}
@@ -1233,7 +1365,7 @@ func isOCILayoutTarballUncached(ctx context.Context, path string) (local bool, i
 	}
 	for _, layer := range blobDesc.Layers {
 		layerRel := "blobs/" + digestPath(layer.Digest)
-		if err := validateTarLayerSpans(path, f, entries[layerRel], layerRel, budget); err != nil {
+		if err := validateTarLayerSpans(f, entries[layerRel], layerRel, budget); err != nil {
 			logger.L().Debug("OCI layout tarball layer validation failed; falling back to registry/daemon path", helpers.String("path", path), helpers.String("layer", layerRel), helpers.Error(err))
 			return false, errors.Is(err, errImageClassifyBudgetExceeded)
 		}
@@ -1271,7 +1403,7 @@ func indexTarEntries(f *os.File, budget *imageClassifyBudget) (map[string][]tarE
 			return nil, fmt.Errorf("entry escapes extraction root: %q", hdr.Name)
 		}
 		sparse := isSparseTarHeader(hdr)
-		if hdr.Typeflag != tar.TypeReg && !sparse {
+		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
 		offset, seekErr := f.Seek(0, io.SeekCurrent)
@@ -1295,13 +1427,13 @@ func hasSparseSpan(spans []tarEntrySpan) bool {
 	return false
 }
 
-func readOverlayFromSpans(path string, ra io.ReaderAt, spans []tarEntrySpan, rel string, limit int64, budget *imageClassifyBudget) ([]byte, error) {
+func readOverlayFromSpans(f *os.File, spans []tarEntrySpan, rel string, limit int64, budget *imageClassifyBudget) ([]byte, error) {
 	if len(spans) == 0 {
 		return nil, fmt.Errorf("entry not found: %q", rel)
 	}
 	if hasSparseSpan(spans) {
 		var final []byte
-		err := streamTarEntryBodies(path, rel, func(body io.Reader) error {
+		err := streamTarEntryBodiesBounded(f, rel, len(spans), budget, func(body io.Reader) error {
 			if err := budget.checkContext(); err != nil {
 				return err
 			}
@@ -1328,7 +1460,7 @@ func readOverlayFromSpans(path string, ra io.ReaderAt, spans []tarEntrySpan, rel
 		if span.size > limit {
 			return nil, fmt.Errorf("%w: entry %q exceeds the %d byte limit", ErrImageBlobTooLarge, rel, limit)
 		}
-		sr := io.NewSectionReader(ra, span.offset, span.size)
+		sr := io.NewSectionReader(f, span.offset, span.size)
 		chunk, err := io.ReadAll(io.LimitReader(contextAwareReader{ctx: budget.ctx, r: sr}, limit+1))
 		if err != nil {
 			return nil, err
@@ -1341,16 +1473,16 @@ func readOverlayFromSpans(path string, ra io.ReaderAt, spans []tarEntrySpan, rel
 	return final, nil
 }
 
-func validateTarLayerSpans(path string, ra io.ReaderAt, spans []tarEntrySpan, rel string, budget *imageClassifyBudget) error {
+func validateTarLayerSpans(f *os.File, spans []tarEntrySpan, rel string, budget *imageClassifyBudget) error {
 	if len(spans) == 0 {
 		return fmt.Errorf("entry not found: %q", rel)
 	}
 	if len(spans) == 1 && !spans[0].sparse {
-		sr := io.NewSectionReader(ra, spans[0].offset, spans[0].size)
+		sr := io.NewSectionReader(f, spans[0].offset, spans[0].size)
 		return validateLayerStreamWithBudget(sr, budget)
 	}
 	if len(spans) == 1 && spans[0].sparse {
-		return streamTarEntryBodies(path, rel, func(body io.Reader) error {
+		return streamTarEntryBodiesBounded(f, rel, 1, budget, func(body io.Reader) error {
 			return validateLayerStreamWithBudget(body, budget)
 		})
 	}
@@ -1368,19 +1500,30 @@ func validateTarLayerSpans(path string, ra io.ReaderAt, spans []tarEntrySpan, re
 	defer func() { _ = tmp.Close() }()
 
 	if hasSparseSpan(spans) {
-		err = streamTarEntryBodies(path, rel, func(body io.Reader) error {
+		err = streamTarEntryBodiesBounded(f, rel, len(spans), budget, func(body io.Reader) error {
 			rem := budget.remainingTempBytes()
 			if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
 				return seekErr
 			}
-			n, copyErr := io.Copy(tmp, io.LimitReader(contextAwareReader{ctx: budget.ctx, r: body}, rem+1))
+			r := contextAwareReader{ctx: budget.ctx, r: body}
+			n, copyErr := io.Copy(tmp, io.LimitReader(r, rem))
 			if copyErr != nil {
 				return copyErr
 			}
-			if n > rem {
-				return budget.consumeTempBytes(n)
+			if err := budget.consumeTempBytes(n); err != nil {
+				return err
 			}
-			return budget.consumeTempBytes(n)
+			if n == rem {
+				var extra [1]byte
+				extraN, extraErr := r.Read(extra[:])
+				if extraN > 0 {
+					return budget.consumeTempBytes(1)
+				}
+				if extraErr != nil && !errors.Is(extraErr, io.EOF) {
+					return extraErr
+				}
+			}
+			return nil
 		})
 		if err != nil {
 			return err
@@ -1394,8 +1537,8 @@ func validateTarLayerSpans(path string, ra io.ReaderAt, spans []tarEntrySpan, re
 			if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 				return err
 			}
-			sr := io.NewSectionReader(ra, span.offset, span.size)
-			n, err := io.Copy(tmp, io.LimitReader(contextAwareReader{ctx: budget.ctx, r: sr}, rem+1))
+			sr := io.NewSectionReader(f, span.offset, span.size)
+			n, err := io.Copy(tmp, contextAwareReader{ctx: budget.ctx, r: sr})
 			if err != nil {
 				return err
 			}
@@ -1408,6 +1551,47 @@ func validateTarLayerSpans(path string, ra io.ReaderAt, spans []tarEntrySpan, re
 		return err
 	}
 	return validateLayerStreamWithBudget(tmp, budget)
+}
+
+func streamTarEntryBodiesBounded(f *os.File, rel string, expectedOccurrences int, budget *imageClassifyBudget, fn func(io.Reader) error) error {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	tr := tar.NewReader(&budgetSeekReader{f: f, budget: budget})
+	seen := 0
+	for {
+		if err := budget.checkContext(); err != nil {
+			return err
+		}
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if err := budget.consumeEntry(); err != nil {
+			return err
+		}
+		entryRel, ok := tarEntryRelPath(hdr.Name)
+		if !ok {
+			return fmt.Errorf("entry escapes extraction root: %q", hdr.Name)
+		}
+		if entryRel != rel || hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		seen++
+		if err := fn(tr); err != nil {
+			return err
+		}
+		if expectedOccurrences > 0 && seen >= expectedOccurrences {
+			return nil
+		}
+	}
+	if seen == 0 {
+		return fmt.Errorf("entry not found: %q", rel)
+	}
+	return nil
 }
 
 // digestPath maps an "algo:hex" digest to its layout-relative blob path.
@@ -2429,7 +2613,11 @@ func validateLocalImageInputWithCtx(ctx context.Context, image string) error {
 			return fmt.Errorf("%q is not a directory: %w", localPath, ErrImageInputNotRegular)
 		}
 		if scheme == "oci-dir" {
-			if !isOCILayoutDirWithCtx(ctx, localPath) {
+			ok, inconclusive := isOCILayoutDirUncached(ctx, localPath)
+			if !ok {
+				if inconclusive && ctx != nil && ctx.Err() != nil {
+					return fmt.Errorf("scan canceled: %w", ctx.Err())
+				}
 				return fmt.Errorf("invalid OCI layout directory: %q", localPath)
 			}
 		}

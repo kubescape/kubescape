@@ -1799,6 +1799,46 @@ func TestValidateLayerStream_GzipTrailingMemberRejected(t *testing.T) {
 	assert.Contains(t, err.Error(), "trailing data")
 }
 
+func TestValidateLayerStream_GzipZeroPaddingAccepted(t *testing.T) {
+	// Valid single-member gzipped tar with extra zero padding inside the member.
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "a.txt", Mode: 0o600, Size: 3}))
+	_, err := tw.Write([]byte("one"))
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+	tarBuf.Write(make([]byte, 4096))
+
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, err = gw.Write(tarBuf.Bytes())
+	require.NoError(t, err)
+	require.NoError(t, gw.Close())
+
+	budget, cancel := newImageClassifyBudget(context.Background(), 0)
+	defer cancel()
+
+	require.NoError(t, validateLayerStreamWithBudget(bytes.NewReader(gzBuf.Bytes()), budget))
+}
+
+func TestBudgetReader_DoesNotExposeOverBudgetBytes(t *testing.T) {
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "empty.txt", Mode: 0o600, Size: 0}))
+	require.NoError(t, tw.Close())
+	exactSize := int64(tarBuf.Len())
+
+	// Exact fit must succeed.
+	exactBudget := &imageClassifyBudget{ctx: context.Background(), maxBytes: exactSize, maxTempBytes: exactSize, maxEntries: 100, maxLayers: 10}
+	require.NoError(t, walkLayerTarWithBudget(bytes.NewReader(tarBuf.Bytes()), exactBudget))
+
+	// One byte below must fail with budget exceeded rather than returning EOF.
+	shortBudget := &imageClassifyBudget{ctx: context.Background(), maxBytes: exactSize - 1, maxTempBytes: exactSize - 1, maxEntries: 100, maxLayers: 10}
+	err := walkLayerTarWithBudget(bytes.NewReader(tarBuf.Bytes()), shortBudget)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errImageClassifyBudgetExceeded)
+}
+
 func TestIsOCILayoutTarball_50LayersOpenedOnce(t *testing.T) {
 	t.Setenv(envImageClassifyMaxBytes, "104857600")
 	layers := make([][]byte, 50)
@@ -1861,6 +1901,60 @@ func TestIsOCILayoutTarball_DuplicateLayerOverlayAndBudgetCap(t *testing.T) {
 	// With KS_IMAGE_CLASSIFY_MAX_BYTES smaller than the layer, duplicate handling must fail closed.
 	t.Setenv(envImageClassifyMaxBytes, "16")
 	assert.False(t, isOCILayoutTarball(archivePath), "duplicate layer exceeding budget must fail closed")
+
+	// Cumulative temporary writes exceeding maxTempBytes must fail specifically with
+	// temporary write budget exceeded even when the final layer fits maxBytes.
+	var uncompBuf bytes.Buffer
+	tw := tar.NewWriter(&uncompBuf)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "a.txt", Mode: 0o600, Size: 1}))
+	_, err := tw.Write([]byte("x"))
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+	uncompLayer := uncompBuf.Bytes() // 2048 bytes
+
+	dupArchivePath := filepath.Join(t.TempDir(), "dup-temp-cap.tar")
+	dupIdx, _, _, _, _, dupBlobs := ociLayoutContentWithLayers(uncompLayer)
+	var dupLayerDigest string
+	for digest, body := range dupBlobs {
+		if len(body) == len(uncompLayer) && bytes.Equal(body, uncompLayer) {
+			dupLayerDigest = digest
+			break
+		}
+	}
+	require.NotEmpty(t, dupLayerDigest)
+	dupMembers := []tarMember{
+		{name: "oci-layout", body: []byte(`{"imageLayoutVersion":"1.0.0"}`)},
+		{name: "index.json", body: dupIdx},
+	}
+	for digest, body := range dupBlobs {
+		if digest == dupLayerDigest {
+			dupMembers = append(dupMembers,
+				tarMember{name: blobEntry(digest), body: body},
+				tarMember{name: blobEntry(digest), body: body},
+			)
+		} else {
+			dupMembers = append(dupMembers, tarMember{name: blobEntry(digest), body: body})
+		}
+	}
+	writeTarOrdered(t, dupArchivePath, dupMembers)
+
+	layerSize := int64(len(uncompLayer))
+	tempBudget := &imageClassifyBudget{
+		ctx:          context.Background(),
+		maxBytes:     layerSize + 512,
+		maxTempBytes: layerSize + 512, // single layer fits, 2 copies (2*layerSize) exceed
+		maxEntries:   100,
+		maxLayers:    10,
+	}
+	f, err := os.Open(dupArchivePath)
+	require.NoError(t, err)
+	defer func() { _ = f.Close() }()
+	err = validateTarLayerSpans(f, []tarEntrySpan{
+		{offset: 0, size: layerSize},
+		{offset: 0, size: layerSize},
+	}, "blobs/test", tempBudget)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "temporary write budget exceeded")
 }
 
 func TestImageClassifyCache_MemoizesByPathSizeMtime(t *testing.T) {
