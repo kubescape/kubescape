@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -140,7 +139,7 @@ func buildExcludeCodeActions(
 		targetURI  string
 		version    *int32
 		exists     bool
-		isUTF16    bool
+		encoding   exceptionsEncoding
 		hasUTF8BOM bool
 	)
 	if open, ok := openDoc(exceptionsPath); ok {
@@ -151,32 +150,38 @@ func buildExcludeCodeActions(
 		exists = true
 		// Detect the persisted file's encoding from disk without replacing the
 		// editor's unsaved buffer text, URI, or version.
-		// - If the file is missing on disk (ENOENT), an editor may still retain
-		//   UTF-16 encoding from before deletion and recreate a UTF-16 file on
-		//   save, so size the open buffer conservatively as UTF-16.
+		// - If the file is missing on disk (ENOENT), an editor may have kept
+		//   either UTF-8 or UTF-16 encoding from before deletion, so check both
+		//   sizes conservatively (encodingUnknown).
 		// - If probing fails for any other reason, withhold Exclude actions
-		//   rather than assuming UTF-8 and risking a >32 MiB UTF-16 file on save.
+		//   rather than risking a >32 MiB file on save.
 		if prefix, err := getter.ReadPolicyFilePrefix(exceptionsPath, 3); err == nil {
-			isUTF16 = hasUTF16BOM(prefix)
-			hasUTF8BOM = !isUTF16 && hasUTF8BOMPrefix(prefix)
+			if hasUTF16BOM(prefix) {
+				encoding = encodingUTF16
+			} else {
+				encoding = encodingUTF8
+				hasUTF8BOM = hasUTF8BOMPrefix(prefix)
+			}
 		} else if errors.Is(err, os.ErrNotExist) {
-			isUTF16 = true
+			encoding = encodingUnknown
 		} else {
 			return nil
 		}
 	} else {
 		data, err := getter.ReadPolicyFile(exceptionsPath)
 		if err == nil {
-			isUTF16 = hasUTF16BOM(data)
-			hasUTF8BOM = !isUTF16 && hasUTF8BOMPrefix(data)
+			isUTF16 := hasUTF16BOM(data)
 			var decoded []byte
 			var decErr error
 			if isUTF16 {
+				encoding = encodingUTF16
 				// Decode only the UTF-16 encoding BOM so any literal U+FEFF
 				// character in the payload remains part of editor coordinates
 				// and saved byte accounting.
 				decoded, decErr = textencoding.DecodeUTF16(data)
 			} else {
+				encoding = encodingUTF8
+				hasUTF8BOM = hasUTF8BOMPrefix(data)
 				decoded, decErr = textencoding.DecodeBOM(data)
 			}
 			if decErr != nil {
@@ -201,7 +206,7 @@ func buildExcludeCodeActions(
 		}
 	}
 
-	doc, err := prepareExceptionsDocument(origText, isUTF16, hasUTF8BOM)
+	doc, err := prepareExceptionsDocument(origText, encoding, hasUTF8BOM)
 	if err != nil {
 		return nil
 	}
@@ -266,6 +271,14 @@ func matchingDiagnosticsForFinding(findings []fileFinding, target fileFinding, p
 	return out
 }
 
+type exceptionsEncoding uint8
+
+const (
+	encodingUTF8 exceptionsEncoding = iota
+	encodingUTF16
+	encodingUnknown
+)
+
 // exceptionsDocument holds a single-parse view of an exceptions file together
 // with the precomputed JSON array insertion boundary so multiple Exclude
 // actions can each emit a small O(1) TextEdit without re-parsing, re-encoding,
@@ -274,6 +287,7 @@ type exceptionsDocument struct {
 	policies            []armotypes.PostureExceptionPolicy
 	usedNames           map[string]struct{}
 	emptyFile           bool
+	replaceNull         bool
 	hasElements         bool
 	emptyArrayMultiline bool
 	compact             bool
@@ -287,8 +301,8 @@ type exceptionsDocument struct {
 	replacedBytes       int64
 	origUTF16Units      int64
 	replacedUTF16Units  int64
-	isUTF16             bool
-	extraBOMBytes       int64
+	encoding            exceptionsEncoding
+	extraUTF8BOMBytes   int64
 }
 
 type jsonArrayLayout struct {
@@ -299,21 +313,29 @@ type jsonArrayLayout struct {
 	hasElements    bool
 }
 
-func prepareExceptionsDocument(origText string, isUTF16, hasUTF8BOM bool) (*exceptionsDocument, error) {
-	// Skip a single leading U+FEFF only in the JSON parse view (matching
-	// getter.unmarshalPolicy), while keeping origText intact for LSP
-	// coordinates and saved byte accounting.
+func prepareExceptionsDocument(origText string, encoding exceptionsEncoding, hasUTF8BOM bool) (*exceptionsDocument, error) {
+	// Match getter.unmarshalPolicy BOM handling:
+	// - When UTF-8 encoding BOM has already been accounted for (hasUTF8BOM), do
+	//   not skip a second U+FEFF; the scanner strips at most one UTF-8 BOM.
+	// - For UTF-16 (where DecodeUTF16 already stripped the encoding BOM) or
+	//   UTF-8 without an on-disk BOM, skip at most one leading U+FEFF in the
+	//   JSON parse view while keeping origText intact for LSP coordinates and
+	//   saved byte accounting.
 	parseOffset := 0
-	if strings.HasPrefix(origText, "\ufeff") {
+	if !hasUTF8BOM && strings.HasPrefix(origText, "\ufeff") {
 		parseOffset = len("\ufeff")
 	}
 
 	body := origText[parseOffset:]
+	leadingSpace := 0
+	for leadingSpace < len(body) && isJSONSpace(body[leadingSpace]) {
+		leadingSpace++
+	}
 	trimmed := trimJSONSpace(body)
 
 	doc := &exceptionsDocument{
 		eol:       detectJSONEOL(body),
-		isUTF16:   isUTF16,
+		encoding:  encoding,
 		usedNames: make(map[string]struct{}),
 	}
 
@@ -325,69 +347,73 @@ func prepareExceptionsDocument(origText string, isUTF16, hasUTF8BOM bool) (*exce
 		doc.insertEnd = len(origText)
 	} else {
 		var parsed []armotypes.PostureExceptionPolicy
-		dec := json.NewDecoder(strings.NewReader(trimmed))
-		if err := dec.Decode(&parsed); err != nil {
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
 			return nil, fmt.Errorf("decode exception policies: %w", err)
 		}
-		var trailing any
-		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-			return nil, errors.New("decode exception policies: unexpected trailing data")
-		}
-		layout, err := locateJSONArrayInsertion(origText, parseOffset)
-		if err != nil {
-			return nil, err
-		}
-		doc.policies = parsed
-		doc.usedNames = make(map[string]struct{}, len(parsed))
-		for _, p := range parsed {
-			if p.Name != "" {
-				doc.usedNames[p.Name] = struct{}{}
-			}
-		}
-		doc.hasElements = layout.hasElements
-		hasNewlineInArray := strings.ContainsAny(origText[layout.openBracket:layout.closeBracket], "\r\n")
-		doc.compact = layout.hasElements && !hasNewlineInArray
-
-		switch {
-		case !doc.hasElements:
-			doc.insertStart = layout.openBracket + 1
-			doc.insertEnd = layout.openBracket + 1
-			doc.emptyArrayMultiline = hasNewlineInArray
-			closingIndent := boundJSONIndent(lineIndentBefore(origText, layout.openBracket, layout.closeBracket), "")
+		if trimmed == "null" {
+			doc.replaceNull = true
+			doc.elemIndent = "  "
 			doc.stepIndent = "  "
-			doc.elemIndent = boundJSONIndent(closingIndent+doc.stepIndent, doc.stepIndent)
-		case doc.compact:
-			doc.insertStart = layout.lastElemEnd
-			doc.insertEnd = layout.lastElemEnd
-		default:
-			doc.insertStart = layout.lastElemEnd
-			doc.insertEnd = layout.lastElemEnd
-			closingIndent := boundJSONIndent(lineIndentBefore(origText, layout.openBracket, layout.closeBracket), "")
-			doc.elemIndent = boundJSONIndent(lineIndentBefore(origText, layout.openBracket, layout.firstElemStart), "")
-			if doc.elemIndent == "" {
-				doc.stepIndent = detectJSONIndent(body)
+			doc.insertStart = parseOffset + leadingSpace
+			doc.insertEnd = doc.insertStart + len("null")
+		} else {
+			layout, err := locateJSONArrayInsertion(origText, parseOffset)
+			if err != nil {
+				return nil, err
+			}
+			doc.policies = parsed
+			doc.usedNames = make(map[string]struct{}, len(parsed))
+			for _, p := range parsed {
+				if p.Name != "" {
+					doc.usedNames[p.Name] = struct{}{}
+				}
+			}
+			doc.hasElements = layout.hasElements
+			hasNewlineInArray := strings.ContainsAny(origText[layout.openBracket:layout.closeBracket], "\r\n")
+			doc.compact = layout.hasElements && !hasNewlineInArray
+
+			switch {
+			case !doc.hasElements:
+				doc.insertStart = layout.openBracket + 1
+				doc.insertEnd = layout.openBracket + 1
+				doc.emptyArrayMultiline = hasNewlineInArray
+				closingIndent := boundJSONIndent(lineIndentBefore(origText, layout.openBracket, layout.closeBracket), "")
+				doc.stepIndent = "  "
 				doc.elemIndent = boundJSONIndent(closingIndent+doc.stepIndent, doc.stepIndent)
-			} else if strings.HasPrefix(doc.elemIndent, closingIndent) && len(doc.elemIndent) > len(closingIndent) {
-				doc.stepIndent = boundJSONIndent(doc.elemIndent[len(closingIndent):], "  ")
-			} else {
-				doc.stepIndent = detectJSONIndent(body)
+			case doc.compact:
+				doc.insertStart = layout.lastElemEnd
+				doc.insertEnd = layout.lastElemEnd
+			default:
+				doc.insertStart = layout.lastElemEnd
+				doc.insertEnd = layout.lastElemEnd
+				closingIndent := boundJSONIndent(lineIndentBefore(origText, layout.openBracket, layout.closeBracket), "")
+				doc.elemIndent = boundJSONIndent(lineIndentBefore(origText, layout.openBracket, layout.firstElemStart), "")
+				if doc.elemIndent == "" {
+					doc.stepIndent = detectJSONIndent(body)
+					doc.elemIndent = boundJSONIndent(closingIndent+doc.stepIndent, doc.stepIndent)
+				} else if strings.HasPrefix(doc.elemIndent, closingIndent) && len(doc.elemIndent) > len(closingIndent) {
+					doc.stepIndent = boundJSONIndent(doc.elemIndent[len(closingIndent):], "  ")
+				} else {
+					doc.stepIndent = detectJSONIndent(body)
+				}
 			}
 		}
 	}
 
-	startPos, endPos, totalUTF16, replacedUTF16 := scanInsertionMetrics(origText, doc.insertStart, doc.insertEnd, isUTF16)
+	startPos, endPos, totalUTF16, replacedUTF16 := scanInsertionMetrics(origText, doc.insertStart, doc.insertEnd, encoding != encodingUTF8)
 	doc.insertRange = protocol.Range{Start: startPos, End: endPos}
 	doc.origBytes = int64(len(origText))
 	doc.replacedBytes = int64(doc.insertEnd - doc.insertStart)
 	doc.origUTF16Units = totalUTF16
 	doc.replacedUTF16Units = replacedUTF16
 
-	if isUTF16 {
-		// UTF-16 files always carry a 2-byte encoding BOM on disk (stripped
-		// separately from any literal U+FEFF inside origText).
-		doc.extraBOMBytes = 2
-	} else if hasUTF8BOM && parseOffset == 0 {
-		doc.extraBOMBytes = 3
+	if encoding == encodingUTF8 {
+		if hasUTF8BOM && parseOffset == 0 {
+			doc.extraUTF8BOMBytes = 3
+		}
+	} else if encoding == encodingUnknown && !strings.HasPrefix(origText, "\ufeff") {
+		// An absent open buffer saved as UTF-8 could still write a 3-byte BOM.
+		doc.extraUTF8BOMBytes = 3
 	}
 
 	return doc, nil
@@ -437,6 +463,8 @@ func (d *exceptionsDocument) buildInsertion(f fileFinding) (string, bool, error)
 	switch {
 	case d.emptyFile:
 		return "[" + d.eol + formatted + d.eol + "]" + d.eol, true, nil
+	case d.replaceNull:
+		return "[" + d.eol + formatted + d.eol + "]", true, nil
 	case !d.hasElements && d.emptyArrayMultiline:
 		return d.eol + formatted, true, nil
 	case !d.hasElements:
@@ -447,20 +475,27 @@ func (d *exceptionsDocument) buildInsertion(f fileFinding) (string, bool, error)
 }
 
 func (d *exceptionsDocument) finalSavedByteSize(insertText string) int64 {
-	if d.isUTF16 {
-		finalUnits := d.origUTF16Units - d.replacedUTF16Units + countUTF16Units(insertText)
-		return d.extraBOMBytes + 2*finalUnits
+	utf8Size := d.extraUTF8BOMBytes + d.origBytes - d.replacedBytes + int64(len(insertText))
+	if d.encoding == encodingUTF8 {
+		return utf8Size
 	}
-	return d.extraBOMBytes + d.origBytes - d.replacedBytes + int64(len(insertText))
+	// UTF-16 files carry a 2-byte encoding BOM plus 2 bytes per UTF-16 code unit.
+	finalUnits := d.origUTF16Units - d.replacedUTF16Units + countUTF16Units(insertText)
+	utf16Size := 2 + 2*finalUnits
+	if d.encoding == encodingUTF16 {
+		return utf16Size
+	}
+	return max(utf8Size, utf16Size)
 }
 
 // appendExceptionEntry checks for an existing equivalent exclusion, inserts a
 // scoped PostureExceptionPolicy for f at the JSON array boundary without
 // rewriting existing entries, and returns the updated JSON document.
 func appendExceptionEntry(existing []byte, f fileFinding) (string, bool, error) {
+	hasUTF8BOM := hasUTF8BOMPrefix(existing)
 	cleaned := bytes.TrimPrefix(existing, []byte{0xef, 0xbb, 0xbf})
 	origText := string(cleaned)
-	doc, err := prepareExceptionsDocument(origText, false, false)
+	doc, err := prepareExceptionsDocument(origText, encodingUTF8, hasUTF8BOM)
 	if err != nil {
 		return "", false, err
 	}
@@ -620,9 +655,13 @@ func detectJSONEOL(s string) string {
 func detectJSONIndent(s string) string {
 	for len(s) > 0 {
 		var line string
-		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+		if nl := strings.IndexAny(s, "\r\n"); nl >= 0 {
 			line = s[:nl]
-			s = s[nl+1:]
+			if s[nl] == '\r' && nl+1 < len(s) && s[nl+1] == '\n' {
+				s = s[nl+2:]
+			} else {
+				s = s[nl+1:]
+			}
 		} else {
 			line = s
 			s = ""

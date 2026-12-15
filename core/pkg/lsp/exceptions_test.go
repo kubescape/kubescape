@@ -220,7 +220,7 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 	})
 
 	t.Run("rejects invalid JSON without mutating", func(t *testing.T) {
-		for _, bad := range []string{`{"not":"an-array"}`, `null`, `[] trailing`, "[]\u00a0", "\u00a0[]"} {
+		for _, bad := range []string{`{"not":"an-array"}`, `[] trailing`, `null []`, "[]\u00a0", "\u00a0[]", "\ufeff\ufeff[]"} {
 			_, added, err := appendExceptionEntry([]byte(bad), fileFinding{
 				ControlID:    "C-0017",
 				ResourceKind: "Pod",
@@ -229,6 +229,37 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 			require.Error(t, err, "input %q must be rejected", bad)
 			assert.False(t, added)
 		}
+	})
+
+	t.Run("replaces standalone null token with a one-entry array", func(t *testing.T) {
+		existing := "  null\n"
+		doc, err := prepareExceptionsDocument(existing, encodingUTF8, false)
+		require.NoError(t, err)
+		insertText, added, err := doc.buildInsertion(fileFinding{
+			ControlID:         "C-0017",
+			ResourceKind:      "Pod",
+			ResourceName:      "redis",
+			ResourceNamespace: "default",
+		})
+		require.NoError(t, err)
+		require.True(t, added)
+
+		patched := applyTestEdits(existing, []any{
+			map[string]any{
+				"range": map[string]any{
+					"start": map[string]any{"line": float64(doc.insertRange.Start.Line), "character": float64(doc.insertRange.Start.Character)},
+					"end":   map[string]any{"line": float64(doc.insertRange.End.Line), "character": float64(doc.insertRange.End.Character)},
+				},
+				"newText": insertText,
+			},
+		})
+		assert.True(t, strings.HasPrefix(patched, "  ["), "leading whitespace before null should remain untouched")
+		assert.True(t, strings.HasSuffix(patched, "]\n"), "trailing newline after null should remain untouched")
+
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(patched), &policies))
+		require.Len(t, policies, 1)
+		assert.Equal(t, "exclude-c-0017-default-pod-redis", policies[0].Name)
 	})
 
 	t.Run("appends compactly to single-line array with brackets, quotes, and emoji in strings", func(t *testing.T) {
@@ -272,23 +303,31 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 		require.Len(t, policies, 2)
 	})
 
-	t.Run("preserves lone-CR line endings when appending", func(t *testing.T) {
-		existing := "[\r  {\r    \"name\": \"existing\",\r    \"policyType\": \"postureExceptionPolicy\",\r    \"actions\": [\"disable\"],\r    \"resources\": [],\r    \"posturePolicies\": []\r  }\r]\r"
-		f := fileFinding{
-			ControlID:         "C-0017",
-			ResourceKind:      "Pod",
-			ResourceName:      "redis",
-			ResourceNamespace: "default",
-		}
-		got, added, err := appendExceptionEntry([]byte(existing), f)
-		require.NoError(t, err)
-		require.True(t, added)
-		assert.Contains(t, got, "},\r  {\r")
-		assert.NotContains(t, got, "\n", "lone-CR file must not introduce LF characters")
+	t.Run("preserves lone-CR line endings and infers CR-separated indentation", func(t *testing.T) {
+		for _, existing := range []string{
+			"[\r  {\r    \"name\": \"existing\",\r    \"policyType\": \"postureExceptionPolicy\",\r    \"actions\": [\"disable\"],\r    \"resources\": [],\r    \"posturePolicies\": []\r  }\r]\r",
+			"[{\r\t\"name\": \"existing\",\r\t\"policyType\": \"postureExceptionPolicy\",\r\t\"actions\": [\"disable\"],\r\t\"resources\": [],\r\t\"posturePolicies\": []\r}]\r",
+		} {
+			f := fileFinding{
+				ControlID:         "C-0017",
+				ResourceKind:      "Pod",
+				ResourceName:      "redis",
+				ResourceNamespace: "default",
+			}
+			got, added, err := appendExceptionEntry([]byte(existing), f)
+			require.NoError(t, err)
+			require.True(t, added)
+			assert.NotContains(t, got, "\n", "lone-CR file must not introduce LF characters")
+			if strings.Contains(existing, "\r\t") {
+				assert.Contains(t, got, "},\r\t{\r\t\t", "lone-CR tab indentation must be inferred when first '{' is on line 0")
+			} else {
+				assert.Contains(t, got, "},\r  {\r")
+			}
 
-		var policies []armotypes.PostureExceptionPolicy
-		require.NoError(t, json.Unmarshal([]byte(got), &policies))
-		require.Len(t, policies, 2)
+			var policies []armotypes.PostureExceptionPolicy
+			require.NoError(t, json.Unmarshal([]byte(got), &policies))
+			require.Len(t, policies, 2)
+		}
 	})
 
 	t.Run("preserves blank lines and trailing whitespace with zero-width edits", func(t *testing.T) {
@@ -309,7 +348,7 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				doc, err := prepareExceptionsDocument(tc.existing, false, false)
+				doc, err := prepareExceptionsDocument(tc.existing, encodingUTF8, false)
 				require.NoError(t, err)
 				assert.Equal(t, doc.insertRange.Start, doc.insertRange.End, "edit range must be zero-width")
 				assert.Equal(t, int64(0), doc.replacedBytes, "zero-width edit must not subtract retained whitespace")
@@ -1337,6 +1376,124 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		require.Nil(t, overResp["error"])
 		assert.Empty(t, overResp["result"], "size guard must account for both encoding BOM and literal U+FEFF")
 	})
+
+	t.Run("checks larger of UTF-8 and UTF-16 save sizes when deleted open buffer contains 3-byte CJK runes", func(t *testing.T) {
+		origLimit := maxExceptionsFileBytes
+		t.Cleanup(func() { maxExceptionsFileBytes = origLimit })
+
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+
+		// 3-byte UTF-8 rune '界' takes 3 bytes in UTF-8 vs 2 bytes in UTF-16.
+		cjkBuf := fmt.Sprintf(`[{"name":"cjk","policyType":"postureExceptionPolicy","actions":["disable"],"resources":[],"posturePolicies":[],"reason":"%s"}]`, strings.Repeat("界", 600))
+		updatedCJK, added, err := appendExceptionEntry([]byte(cjkBuf), finding)
+		require.NoError(t, err)
+		require.True(t, added)
+		utf8WithBOM := int64(3 + len(updatedCJK))
+		utf16WithBOM := int64(len(encodeUTF16LEWithBOM(updatedCJK)))
+		require.Greater(t, utf8WithBOM, utf16WithBOM, "3-byte CJK runes must make UTF-8 size strictly larger than UTF-16 size")
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {finding}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{
+						"documentChanges": true,
+					},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		// Buffer is open while file on disk does not exist (ENOENT / deleted).
+		s.notify("textDocument/didOpen", map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uriFromPath(exceptionsPath),
+				"languageId": "json",
+				"version":    1,
+				"text":       cjkBuf,
+			},
+		})
+
+		// Limit fits UTF-16 size + margin, but is 1 byte below UTF-8+BOM size: must withhold.
+		maxExceptionsFileBytes = utf8WithBOM - 1
+		overResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, overResp["error"])
+		assert.Empty(t, overResp["result"], "unknown-encoding ENOENT buffer must withhold when UTF-8 save size exceeds limit even if UTF-16 fits")
+
+		maxExceptionsFileBytes = utf8WithBOM
+		fitResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, fitResp["error"])
+		require.Len(t, fitResp["result"].([]any), 1)
+	})
+
+	t.Run("rejects closed double-BOM UTF-8 file consistently with scanner", func(t *testing.T) {
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte("\ufeff\ufeff[{}]\n"), 0o600))
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {finding}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{
+						"documentChanges": true,
+					},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		resp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, resp["error"])
+		assert.Empty(t, resp["result"], "double UTF-8 BOM cannot be loaded by scanner and must not be offered Exclude")
+	})
 }
 
 func TestCodeAction_ExcludeAction_LargeCompactPolicyBoundedEdits(t *testing.T) {
@@ -1505,7 +1662,7 @@ func TestCodeAction_ExcludeAction_LargeCompactPolicyBoundedEdits(t *testing.T) {
 	t.Run("bounds edit size when existing file has pathological wide indentation", func(t *testing.T) {
 		wideIndent := strings.Repeat(" ", 128*1024)
 		wideJSON := "[\n" + wideIndent + "{\"name\":\"wide\",\"policyType\":\"postureExceptionPolicy\",\"actions\":[\"disable\"],\"resources\":[],\"posturePolicies\":[]}\n]\n"
-		doc, err := prepareExceptionsDocument(wideJSON, false, false)
+		doc, err := prepareExceptionsDocument(wideJSON, encodingUTF8, false)
 		require.NoError(t, err)
 
 		insertText, added, err := doc.buildInsertion(fileFinding{
