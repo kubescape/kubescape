@@ -191,3 +191,63 @@ func TestReplaceKnownIdentities_TrailingPeriodBoundary(t *testing.T) {
 	got = transformer.replaceKnownIdentities("failed to inspect foo.bar")
 	require.Equal(t, "failed to inspect foo.bar", got)
 }
+
+func TestTransformScanCoverage_AnonymizesLabelSelectorInDiagnostics(t *testing.T) {
+	transformer := newRecordingTransformer(
+		&recordingTransformerTestDelegate{},
+	)
+
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls: []cautils.FailedGVRPull{
+			{
+				Error: "failed to get resource: pods, labelSelector: , " +
+					"fieldSelector: metadata.namespace==production, reason: forbidden",
+			},
+		},
+		PartialGVRPulls: []cautils.PartialGVRPull{
+			{
+				Selector: "metadata.namespace==staging",
+				Error: "failed to get resource: pods, " +
+					"labelSelector: app=production,team!=staging, " +
+					"fieldSelector: metadata.name==secret-pod,metadata.namespace==production, " +
+					"reason: forbidden",
+			},
+		},
+	}
+
+	err := transformScanCoverage(coverage, transformer)
+	require.NoError(t, err)
+
+	// The field selector's resource and namespace identities become
+	// pseudonyms, and the label selector's values use the label namespace, so
+	// no original selector value survives.
+	require.Contains(t, coverage.PartialGVRPulls[0].Selector, "metadata.namespace==masked-ns")
+	require.Contains(t, coverage.PartialGVRPulls[0].Error, "fieldSelector: metadata.name==masked-res,metadata.namespace==masked-ns")
+	require.NotContains(t, coverage.PartialGVRPulls[0].Error, "secret-pod")
+	require.Contains(t, coverage.FailedGVRPulls[0].Error, "fieldSelector: metadata.namespace==masked-ns")
+	require.Contains(t, coverage.PartialGVRPulls[0].Error, "labelSelector: app=masked-lbl,team!=masked-lbl")
+	require.NotContains(t, coverage.PartialGVRPulls[0].Error, "production")
+	require.NotContains(t, coverage.PartialGVRPulls[0].Error, "staging")
+}
+
+func TestTransformScanCoverage_MasksUnregisteredLabelSelectorValues(t *testing.T) {
+	transformer := newRecordingTransformer(&recordingTransformerTestDelegate{})
+
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls: []cautils.FailedGVRPull{
+			{
+				Error: "failed to get resource: pods, labelSelector: app=private-name,env in (prod,staging), " +
+					"fieldSelector: metadata.name==secret-pod, reason: forbidden",
+			},
+		},
+	}
+	require.NoError(t, transformScanCoverage(coverage, transformer))
+
+	errText := coverage.FailedGVRPulls[0].Error
+	require.NotContains(t, errText, "private-name")
+	require.NotContains(t, errText, "prod")
+	require.NotContains(t, errText, "staging")
+	require.NotContains(t, errText, "secret-pod")
+	require.Contains(t, errText, "labelSelector: app=masked-lbl,env in (masked-lbl,masked-lbl)")
+	require.Contains(t, errText, "fieldSelector: metadata.name==masked-res")
+}
