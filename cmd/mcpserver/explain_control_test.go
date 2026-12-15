@@ -1058,7 +1058,74 @@ func TestExplainControl_BasePathEnforcement(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, callRes)), &resp))
 		require.NotNil(t, resp.FailingResources)
 		require.Len(t, *resp.FailingResources, 1)
-		assert.Equal(t, filepath.Join("apps", "web", "deploy.yaml"), (*resp.FailingResources)[0].FilePath)
+		assert.Equal(t, "apps/web/deploy.yaml", (*resp.FailingResources)[0].FilePath)
+	})
+
+	t.Run("keeps a sub-root whose name starts with dots under base_path", func(t *testing.T) {
+		subDir := filepath.Join(baseDir, "..cache", "nested")
+		require.NoError(t, os.MkdirAll(subDir, 0o755))
+		resSub := remediationClusterResource("Deployment", "nginx-dots", "default")
+		resSub.Source = &reporthandling.Source{
+			FileType:     reporthandling.SourceTypeYaml,
+			Path:         subDir,
+			RelativePath: "deploy.yaml",
+		}
+		subReport := &reporthandlingv2.PostureReport{
+			Results: []resourcesresults.Result{
+				remediationClusterResult(resSub, ctrl),
+			},
+			Resources: []reporthandling.Resource{*resSub},
+		}
+		subReportPath := filepath.Join(baseDir, "dots_report.json")
+		b, err := json.Marshal(subReport)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(subReportPath, b, 0o600))
+
+		callRes, err := ks.CallTool(context.Background(), "explain_control", map[string]any{
+			"control_id":  "C-0017",
+			"report_path": subReportPath,
+			"base_path":   baseDir,
+		})
+		require.NoError(t, err)
+		assert.False(t, callRes.IsError, toolResultText(t, callRes))
+
+		var resp explainControlResponse
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, callRes)), &resp))
+		require.NotNil(t, resp.FailingResources)
+		require.Len(t, *resp.FailingResources, 1)
+		assert.Equal(t, "..cache/nested/deploy.yaml", (*resp.FailingResources)[0].FilePath)
+	})
+
+	t.Run("returns forward slashes without base_path too", func(t *testing.T) {
+		// A directory scan records the path with the OS separator.
+		resNative := remediationClusterResource("Deployment", "nginx-native", "default")
+		resNative.Source = &reporthandling.Source{
+			FileType:     reporthandling.SourceTypeYaml,
+			RelativePath: filepath.Join("apps", "web", "deploy.yaml"),
+		}
+		nativeReport := &reporthandlingv2.PostureReport{
+			Results: []resourcesresults.Result{
+				remediationClusterResult(resNative, ctrl),
+			},
+			Resources: []reporthandling.Resource{*resNative},
+		}
+		nativeReportPath := filepath.Join(baseDir, "native_report.json")
+		b, err := json.Marshal(nativeReport)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(nativeReportPath, b, 0o600))
+
+		callRes, err := ks.CallTool(context.Background(), "explain_control", map[string]any{
+			"control_id":  "C-0017",
+			"report_path": nativeReportPath,
+		})
+		require.NoError(t, err)
+		assert.False(t, callRes.IsError, toolResultText(t, callRes))
+
+		var resp explainControlResponse
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, callRes)), &resp))
+		require.NotNil(t, resp.FailingResources)
+		require.Len(t, *resp.FailingResources, 1)
+		assert.Equal(t, "apps/web/deploy.yaml", (*resp.FailingResources)[0].FilePath)
 	})
 }
 
