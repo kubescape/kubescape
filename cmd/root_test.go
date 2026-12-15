@@ -296,3 +296,47 @@ func TestRootCmd_PersistentPreRunE_ServerDiscoveryUsesCacheDir(t *testing.T) {
 		runDiscovery(t, customStore, []string{"--server", srv.URL, "version", "--format", "json"})
 	})
 }
+
+// TestRootCmd_ServerDiscoveryKeepsUnreadableConfig checks that service discovery
+// does not rewrite a config.json it cannot read, so 'config set' still refuses
+// to run instead of working on a file whose saved values were already dropped.
+func TestRootCmd_ServerDiscoveryKeepsUnreadableConfig(t *testing.T) {
+	sdServer := sdClientV2.NewServiceDiscoveryServerV2(sdClientV2.ServicesV2{
+		ApiServerUrl:         "https://api.discovered.example.com",
+		EventReceiverHttpUrl: "https://report.discovered.example.com",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != sdClientV2.ServiceDiscoveryPathV2 {
+			http.NotFound(w, r)
+			return
+		}
+		servicediscovery.WriteServiceDiscoveryResponse(w, sdServer)
+	}))
+	defer srv.Close()
+
+	prevRootInfo := rootInfo
+	prevStore := getter.DefaultLocalStore
+	prevConnector := getter.GetKSCloudAPIConnector()
+	t.Cleanup(func() {
+		rootInfo = prevRootInfo
+		getter.DefaultLocalStore = prevStore
+		getter.SetKSCloudAPIConnector(prevConnector)
+	})
+	t.Setenv("KS_SKIP_UPDATE_CHECK", "true")
+
+	store := t.TempDir()
+	configPath := filepath.Join(store, "config.json")
+	malformed := []byte(`{"accountID": "acc-123", "accessKey": "secret",`)
+	require.NoError(t, os.WriteFile(configPath, malformed, 0600))
+
+	cmd := NewDefaultKubescapeCommand(context.Background(), "v3.0.0", "abc1234", "2026-01-01")
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	cmd.SetArgs([]string{"--server", srv.URL, "--cache-dir", store, "config", "set", "clusterName", "other"})
+
+	require.Error(t, cmd.Execute())
+
+	data, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	assert.Equal(t, malformed, data)
+}
