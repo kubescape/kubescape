@@ -96,7 +96,7 @@ func (ks *Kubescape) ViewCachedConfig(viewConfig *metav1.ViewConfig) error {
 		return nil
 	}
 
-	outputFormat := viewConfig.OutputFormat
+	outputFormat := strings.ToLower(strings.TrimSpace(viewConfig.OutputFormat))
 	if outputFormat == "" {
 		outputFormat = "text"
 	}
