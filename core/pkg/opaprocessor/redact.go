@@ -34,10 +34,10 @@ var (
 	urlTokenPattern = regexp.MustCompile(`(?i)(https?://)[^/?#\s:@"]+@`)
 
 	// A key=value parameter in a URL's query, or in the ;-separated
-	// properties of a JDBC URL such as jdbc:sqlserver://db;password=X. The
-	// value stops at quotes and spaces, so masking a whole script can't swallow
-	// the quote that closes the URL.
-	urlParamPattern = regexp.MustCompile("([?&;])([A-Za-z0-9_.-]+)=([^&;#\\s'\"`]*)")
+	// properties of a JDBC URL such as jdbc:sqlserver://db;password=X. It is
+	// matched within one argument or shell word, where quotes are part of the
+	// value, so the value runs to the next parameter or the fragment.
+	urlParamPattern = regexp.MustCompile(`([?&;])([A-Za-z0-9_.-]+)=([^&;#]*)`)
 
 	assignmentNamePattern = regexp.MustCompile(`^-{0,2}[A-Za-z_][A-Za-z0-9_.-]*$`)
 	headerPattern         = regexp.MustCompile(`^([A-Za-z0-9_-]+):\s*\S`)
@@ -89,24 +89,27 @@ func redactWord(word string) string {
 			return name + "=" + redactArg(value)
 		}
 	}
-	return redactURLPasswords(word)
+	return redactURLParams(redactURLPasswords(word))
 }
 
-// redactURLPasswords masks URL passwords and secret URL parameters before
-// any shell splitting, since a password may contain ;, & or | that would
-// otherwise break the URL apart.
+// redactURLPasswords masks URL passwords before any shell splitting, since a
+// password may contain ;, & or | that would otherwise break the URL apart.
 func redactURLPasswords(s string) string {
 	if !strings.Contains(s, "://") {
 		return s
 	}
 	s = urlPasswordPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
-	s = urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
-	return redactURLParams(s)
+	return urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
 }
 
 // redactURLParams masks the secret parameters of a URL, as in
 // jdbc:mysql://db/app?user=u&password=X or https://api/x?access_token=X.
+// It runs on a single argument or shell word, after a script has been split,
+// so a value can't swallow a pipeline or the command after it.
 func redactURLParams(s string) string {
+	if !strings.Contains(s, "://") {
+		return s
+	}
 	return urlParamPattern.ReplaceAllStringFunc(s, func(param string) string {
 		m := urlParamPattern.FindStringSubmatch(param)
 		if m[3] == "" || isBool(m[3]) || !isSecretName(m[2]) {

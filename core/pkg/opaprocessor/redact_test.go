@@ -284,9 +284,41 @@ func TestRedactArg_URLParameters(t *testing.T) {
 }
 
 func TestRedactCommandLine_URLParameters(t *testing.T) {
-	argv := []string{"java", "-jar", "app.jar", "--spring.datasource.url", "jdbc:mysql://db/app?user=u&password=" + fake}
-	redactCommandLine(argv)
-	assert.Equal(t, []string{"java", "-jar", "app.jar", "--spring.datasource.url", "jdbc:mysql://db/app?user=u&password=XXXXXX"}, argv)
+	tests := []struct {
+		name     string
+		in, want []string
+	}{
+		{"datasource flag",
+			[]string{"java", "-jar", "app.jar", "--spring.datasource.url", "jdbc:mysql://db/app?user=u&password=" + fake},
+			[]string{"java", "-jar", "app.jar", "--spring.datasource.url", "jdbc:mysql://db/app?user=u&password=XXXXXX"}},
+		// In a script, a value ends at a shell operator, so the command after
+		// it is still seen and its own credential masked.
+		{"pipeline after the URL",
+			[]string{"sh", "-c", "curl https://x/?token=" + fake + "|mysql -p" + fake},
+			[]string{"sh", "-c", "curl https://x/?token=XXXXXX|mysql -pXXXXXX"}},
+		{"list after the URL",
+			[]string{"sh", "-c", "curl https://x/?token=" + fake + ";mysql -p" + fake},
+			[]string{"sh", "-c", "curl https://x/?token=XXXXXX;mysql -pXXXXXX"}},
+		{"quoted URL in a pipeline",
+			[]string{"sh", "-c", "curl 'https://x/?a=1&token=" + fake + "' | mysql -p" + fake},
+			[]string{"sh", "-c", "curl 'https://x/?a=1&token=XXXXXX' | mysql -pXXXXXX"}},
+		// In argv, quotes are part of the value, not shell quoting.
+		{"literal apostrophe in the value",
+			[]string{"curl", "https://x/?token=" + fake + "'def"},
+			[]string{"curl", "https://x/?token=XXXXXX"}},
+		{"value wrapped in literal apostrophes",
+			[]string{"curl", "https://x/?token='" + fake + "'"},
+			[]string{"curl", "https://x/?token=XXXXXX"}},
+		{"literal quote after another parameter",
+			[]string{"curl", "https://x/?a=1&token=" + fake + "\"x"},
+			[]string{"curl", "https://x/?a=1&token=XXXXXX"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
 }
 
 func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
