@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1040,8 +1041,36 @@ func buildDBHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, 
 	}
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: redirectCheckTransport{transport},
 	}, nil
+}
+
+// redirectCheckTransport rejects a redirect whose Location is not a valid URL,
+// and a response that is not valid HTTP. They would be rejected without it too,
+// but with the whole Location or response line in the text of the error, and
+// that can contain credentials.
+type redirectCheckTransport struct {
+	http.RoundTripper
+}
+
+func (t redirectCheckTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if err != nil {
+		// Errors about the status line have no type of their own.
+		var headerErr textproto.ProtocolError
+		if errors.As(err, &headerErr) || strings.Contains(err.Error(), "malformed HTTP") {
+			return nil, errors.New("malformed HTTP response")
+		}
+		return nil, err
+	}
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return resp, nil
+	}
+	if _, err := req.URL.Parse(resp.Header.Get("Location")); err != nil {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("redirect with HTTP status %d has an invalid Location header", resp.StatusCode)
+	}
+	return resp, nil
 }
 
 func (c *ctxDistributionClient) latestURL() string {
@@ -1080,10 +1109,15 @@ func (c *ctxDistributionClient) IsUpdateAvailable(current *v6.Description) (*dis
 		if c.ctx.Err() != nil {
 			return nil, c.ctx.Err()
 		}
-		if c.cfg.RequireUpdateCheck {
-			return nil, fmt.Errorf("check for vulnerability database update failed: %w", err)
+		// These errors have the URL in them. It can contain credentials, and the
+		// caller logs the error.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
 		}
-		return nil, nil
+		// Returned even when the check is not required: without it the curator
+		// records a successful check. The caller decides whether it is fatal.
+		return nil, fmt.Errorf("check for vulnerability database update failed: %w", err)
 	}
 	if latestDoc == nil {
 		return nil, nil
