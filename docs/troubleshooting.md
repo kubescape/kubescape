@@ -503,6 +503,13 @@ diff. The build needs the [Kustomize path fix](https://github.com/kubescape/kube
    kubescape diff base.json head.json --format sarif --output diff.sarif
    ```
 
+   The SARIF report lists only new and incomparable findings. To also see unchanged
+   findings, with their `sourcePath` where one is known, write the JSON diff:
+
+   ```sh
+   kubescape diff base.json head.json --format json --output diff.json
+   ```
+
 Open `diff.sarif` in your SARIF viewer or use it in place of the old report in
 your CI upload. A finding with a known manifest uses its path relative to the
 repository. When Kustomize only identifies the directory, the SARIF location uses
