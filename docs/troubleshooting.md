@@ -480,6 +480,29 @@ kubescape scan --format sarif --output results.sarif  # cluster scan
 
 GitLab SAST, GitLab Code Quality and GitHub Actions output are still only supported for file and repository scans.
 
+### A diff finding links to a Kustomize directory
+
+Older JSON reports from scans through a symlink can record the resolved checkout
+root alongside the symlinked Kustomize directory. A directory fallback and a
+real manifest can then have the same saved path. `kubescape diff` keeps that
+path because clearing it could remove a valid file location.
+
+To regenerate the reports, use the same Kubescape build for both scans and the
+diff. The build needs the [Kustomize path fix](https://github.com/kubescape/kubescape/pull/6654).
+
+1. Check out the original base revision and scan from the resolved checkout path.
+   Use the original scan inputs and policy settings, and address local inputs
+   through the resolved path. Use `--format json --output /path/to/reports/base.json`
+   to save the report outside the checkout. Leave `--hide` off so the report keeps
+   its source paths.
+2. Check out the original head revision in the same location. Repeat the scan and
+   use `--format json --output /path/to/reports/head.json`.
+3. From the report directory, run `kubescape diff base.json head.json`.
+
+The regenerated reports let the diff leave the source path blank for directory
+fallbacks and keep known manifest paths. If either revision is unavailable, the
+saved report alone cannot reliably recover its file locations.
+
 ### HTML/PDF report generation fails
 
 **Symptom:** Report generation fails or produces empty files.
