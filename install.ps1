@@ -54,6 +54,10 @@ for ($i = 0; $i -lt $args.Count; $i++) {
         "-n" { $skipPathPrompt = $true }
         "-No" { $skipPathPrompt = $true }
         "--no" { $skipPathPrompt = $true }
+        default {
+            Write-Host "Error: Unknown argument: $($args[$i])" -ForegroundColor Red
+            exit 1
+        }
     }
 }
 
