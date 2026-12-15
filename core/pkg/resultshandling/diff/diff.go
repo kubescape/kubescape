@@ -457,14 +457,9 @@ func isKustomizeDirectorySource(source *resourceSourceInfo) bool {
 		// The directory is the scan root itself.
 		return true
 	}
-	if strings.HasPrefix(directory, strings.TrimSuffix(root, "/")+"/") {
-		return directory == path.Join(root, relative)
-	}
 	// Older reports of a scan through a symlink have it resolved in the root only.
-	// Without the relative path, the directory is then that root by another path.
-	// A file can also be how the directory ends, but what is left is not the root.
-	alias, ok := strings.CutSuffix(directory, "/"+relative)
-	return ok && path.Base(alias) == path.Base(root)
+	// They can't tell the directory from a file, so they keep the path.
+	return directory == path.Join(root, relative)
 }
 
 func normalizeRepoRelativePath(raw string) (string, bool) {
