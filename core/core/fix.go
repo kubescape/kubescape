@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/kubescape/go-logger"
@@ -57,6 +58,9 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 	if err := fixInfo.ValidatePostRendererDir(); err != nil {
 		return err
 	}
+	if err := fixInfo.ValidateHelmValuesFile(); err != nil {
+		return err
+	}
 	if err := fixInfo.ValidateContainerProfilePath(); err != nil {
 		return err
 	}
@@ -77,6 +81,7 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 	fixInfo.OutputPatch = strings.TrimSpace(fixInfo.OutputPatch)
 	fixInfo.KustomizeDir = strings.TrimSpace(fixInfo.KustomizeDir)
 	fixInfo.PostRendererDir = strings.TrimSpace(fixInfo.PostRendererDir)
+	fixInfo.HelmValuesFile = strings.TrimSpace(fixInfo.HelmValuesFile)
 	fixInfo.BasePath = strings.TrimSpace(fixInfo.BasePath)
 	fixInfo.ContainerProfilePath = strings.TrimSpace(fixInfo.ContainerProfilePath)
 	fixInfo.ControlsConfig = strings.TrimSpace(fixInfo.ControlsConfig)
@@ -94,6 +99,11 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 	helmSuggestions := handler.PrepareHelmSuggestions(ks.Context())
 
 	if len(resourcesToFix) == 0 && len(helmSuggestions) == 0 {
+		// An export was asked for but there is nothing to export: say so
+		// rather than leaving the user to discover the missing file.
+		if fixInfo.HelmValuesFile != "" {
+			return fmt.Errorf("no correlated Helm values to write to %q: the report holds no fixes to export", fixInfo.HelmValuesFile)
+		}
 		logger.L().Info(noResourcesToFix)
 		// Without this a report whose resources were all skipped reads as a
 		// clean bill of health rather than a set of findings nothing handled.
@@ -116,14 +126,70 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 	// path below, since we do not auto-edit chart templates or values.yaml.
 	handler.PrintHelmSuggestions(helmSuggestions)
 
-	// A report can hold both manifests and Helm resources, so the Kustomize
-	// output below can be written before writePatch runs. Refuse an unusable
-	// patch destination first, so nothing is written when the export is going
-	// to fail. writePatch checks it again; it does not rely on this.
+	// Refuse an unusable patch destination before writing any companion
+	// output: a report can hold both manifests and Helm resources, so the
+	// Kustomize/Helm-values output below can be written before writePatch
+	// runs, and nothing must be written when the export is going to fail.
+	// writePatch checks it again; it does not rely on this.
 	if fixInfo.OutputPatch != "" && len(resourcesToFix) > 0 && !handler.IsClusterReport() {
 		if err := handler.CheckPatchDestination(fixInfo.OutputPatch, resourcesToFix, fixInfo.NoConfirm); err != nil {
 			return err
 		}
+	}
+	// One run can write several files: the Helm values file, the patch, the
+	// Kustomize documents, the post-renderer script, and the fixed copies
+	// --output-dir writes. Plan them all before the first write and refuse any
+	// two that would replace each other; a later writer's own guard does not
+	// see the files the earlier writers made.
+	var outputPaths map[string]string
+	outputDirChecked := false
+	if !fixInfo.DryRun {
+		if fixInfo.OutputDir != "" && len(resourcesToFix) > 0 && !handler.IsClusterReport() {
+			outputPaths, err = handler.OutputPaths(resourcesToFix)
+			if err != nil {
+				return err
+			}
+		}
+		if err := checkCompanionCollisions(fixInfo, helmSuggestions, outputPaths); err != nil {
+			return err
+		}
+		// A values file or a Kustomize document can land inside --output-dir,
+		// and the fixed copies are written after them: accept the directory's
+		// initial state here, not the entries this run adds to it.
+		if outputPaths != nil {
+			if err := prepareOutputDir(fixInfo.OutputDir, fixInfo.NoConfirm); err != nil {
+				return err
+			}
+			outputDirChecked = true
+		}
+	}
+
+	if fixInfo.HelmValuesFile != "" {
+		if fixInfo.BasePath != "" {
+			for i := range helmSuggestions {
+				if helmSuggestions[i].AllowedBasePath == "" {
+					helmSuggestions[i].AllowedBasePath = fixInfo.BasePath
+				}
+			}
+		}
+		if !fixInfo.HelmValueOptions.IsEmpty() {
+			for i := range helmSuggestions {
+				if helmSuggestions[i].HelmValueOptions.IsEmpty() {
+					helmSuggestions[i].HelmValueOptions = fixInfo.HelmValueOptions
+				}
+			}
+		}
+		if err := handler.CheckHelmValuesDestination(fixInfo.HelmValuesFile, resourcesToFix, fixInfo.NoConfirm); err != nil {
+			return err
+		}
+		if err := fixhandler.WriteHelmValuesFile(helmSuggestions, fixInfo.HelmValuesFile, fixInfo.NoConfirm); err != nil {
+			logger.L().Error("failed to write Helm values file", helpers.Error(err))
+			return fmt.Errorf("failed to write Helm values file: %w", err)
+		}
+		logger.L().Info(fmt.Sprintf(
+			"Correlated Helm values written to %q\n  Review it, then copy the entries into your chart's values.yaml (or pass it with helm --values).",
+			fixInfo.HelmValuesFile,
+		))
 	}
 
 	// Emit Kustomize JSON 6902 patches when --output-kustomize is given.
@@ -264,7 +330,7 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 		if fixInfo.Interactive {
 			handler.PrintExpectedChanges(resourcesToFix)
 		}
-		return ks.writeFixedCopies(handler, resourcesToFix, fixInfo)
+		return ks.writeFixedCopies(handler, resourcesToFix, fixInfo, outputPaths, outputDirChecked)
 	}
 
 	// --output-patch exports the same fixes as one unified diff. It sits before
@@ -357,21 +423,83 @@ func skipVerification(fixInfo *metav1.FixInfo) {
 	}
 }
 
+// namedOutput is one file a run writes, with the flag that asked for it.
+type namedOutput struct {
+	path string
+	what string
+}
+
+// plannedCompanionOutputs lists the files a run writes besides the fixed
+// copies: the Helm values file, the patch, the Kustomize documents and the
+// post-renderer script.
+func plannedCompanionOutputs(fixInfo *metav1.FixInfo, helmSuggestions []fixhandler.HelmFixSuggestion) []namedOutput {
+	if fixInfo == nil {
+		return nil
+	}
+	var outputs []namedOutput
+	if fixInfo.HelmValuesFile != "" {
+		outputs = append(outputs, namedOutput{path: fixInfo.HelmValuesFile, what: "--output-helm-values"})
+	}
+	if fixInfo.OutputPatch != "" {
+		outputs = append(outputs, namedOutput{path: fixInfo.OutputPatch, what: "--output-patch"})
+	}
+	if fixInfo.KustomizeDir != "" {
+		// The plan already holds kustomization.yaml, base.yaml and every
+		// generated patch; naming them again here would collide with itself.
+		for _, name := range fixhandler.PlannedKustomizeFiles(helmSuggestions) {
+			outputs = append(outputs, namedOutput{path: filepath.Join(fixInfo.KustomizeDir, name), what: "--output-kustomize"})
+		}
+	}
+	if fixInfo.KustomizeDir != "" && fixInfo.PostRendererDir != "" {
+		for _, name := range []string{"renderer.sh", "renderer.bat"} {
+			outputs = append(outputs, namedOutput{path: filepath.Join(fixInfo.PostRendererDir, name), what: "--output-post-renderer"})
+		}
+	}
+	return outputs
+}
+
+// checkCompanionCollisions refuses two outputs of one run that name the same
+// file. fixedCopies are the destinations --output-dir writes.
+func checkCompanionCollisions(fixInfo *metav1.FixInfo, helmSuggestions []fixhandler.HelmFixSuggestion, fixedCopies map[string]string) error {
+	companions := plannedCompanionOutputs(fixInfo, helmSuggestions)
+	for i := range companions {
+		for j := i + 1; j < len(companions); j++ {
+			if fixhandler.OutputPathsCollide(companions[i].path, companions[j].path) {
+				return fmt.Errorf("%s and %s name the same file (%q): the two outputs would overwrite each other, give them different paths", companions[i].what, companions[j].what, companions[i].path)
+			}
+		}
+		for _, destination := range fixedCopies {
+			if fixhandler.OutputPathsCollide(companions[i].path, destination) {
+				return fmt.Errorf("%s names %q, which --output-dir writes as a fixed copy: give it a different path", companions[i].what, companions[i].path)
+			}
+		}
+	}
+	return nil
+}
+
 // writeFixedCopies fixes a file-based report into --output-dir instead of in
 // place: every manifest that would have been rewritten is written, fixed, to
 // the same relative path under the directory, and the originals are left alone.
-func (ks *Kubescape) writeFixedCopies(handler *fixhandler.FixHandler, resourcesToFix []fixhandler.ResourceFixInfo, fixInfo *metav1.FixInfo) error {
+func (ks *Kubescape) writeFixedCopies(handler *fixhandler.FixHandler, resourcesToFix []fixhandler.ResourceFixInfo, fixInfo *metav1.FixInfo, outputPaths map[string]string, outputDirChecked bool) error {
 	// Planned before the directory is touched. An output directory that is the
 	// scanned one is refused here with the reason; checked after
 	// prepareOutputDir it would be reported as "not empty; pass --no-confirm",
 	// advice that leads straight to overwriting the originals.
-	outputPaths, err := handler.OutputPaths(resourcesToFix)
-	if err != nil {
-		return err
+	if outputPaths == nil {
+		var err error
+		outputPaths, err = handler.OutputPaths(resourcesToFix)
+		if err != nil {
+			return err
+		}
 	}
 
-	if err := prepareOutputDir(fixInfo.OutputDir, fixInfo.NoConfirm); err != nil {
-		return err
+	// A caller that already accepted the directory did so before it wrote the
+	// Helm values file into it: those entries are this run's own output, not
+	// pre-existing files, so checking again would refuse them.
+	if !outputDirChecked {
+		if err := prepareOutputDir(fixInfo.OutputDir, fixInfo.NoConfirm); err != nil {
+			return err
+		}
 	}
 
 	writtenFilesCount, errors := handler.ApplyChanges(ks.Context(), resourcesToFix)

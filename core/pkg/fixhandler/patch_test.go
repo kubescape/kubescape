@@ -812,3 +812,73 @@ func TestBuildPatch_CRLFManifest(t *testing.T) {
 	viaPatch := roundTrip(t, applyWithPatch, "pods.yaml", crlf, result.Patch)
 	assert.Equal(t, patched, viaPatch, "patch and git must produce the same file")
 }
+
+func TestCheckHelmValuesDestination(t *testing.T) {
+	dir := t.TempDir()
+	report := filepath.Join(dir, "report.json")
+	require.NoError(t, os.WriteFile(report, []byte("{}"), 0600))
+	manifest := filepath.Join(dir, "deploy.yaml")
+	require.NoError(t, os.WriteFile(manifest, []byte("apiVersion: v1\nkind: Pod\n"), 0600))
+
+	h := patchHandler(dir, report)
+	fixes := []ResourceFixInfo{{FilePath: manifest}}
+
+	// The report itself and a scanned manifest are refused, including via a
+	// symlink alias; an ordinary values file path is accepted.
+	assert.Error(t, h.CheckHelmValuesDestination(report, fixes, false))
+	assert.Error(t, h.CheckHelmValuesDestination(manifest, fixes, false))
+	assert.NoError(t, h.CheckHelmValuesDestination(filepath.Join(dir, "values.yaml"), fixes, false))
+
+	link := filepath.Join(dir, "values-link.yaml")
+	if err := os.Symlink(manifest, link); err == nil {
+		assert.Error(t, h.CheckHelmValuesDestination(link, fixes, false))
+	}
+
+	// An existing values file is refused unless --no-confirm is set.
+	existingValues := filepath.Join(dir, "existing-values.yaml")
+	require.NoError(t, os.WriteFile(existingValues, []byte("original: true\n"), 0600))
+	assert.Error(t, h.CheckHelmValuesDestination(existingValues, fixes, false))
+	assert.NoError(t, h.CheckHelmValuesDestination(existingValues, fixes, true))
+}
+
+func TestOutputPathsCollide(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "out.yaml")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0600))
+
+	assert.True(t, OutputPathsCollide(file, file))
+	assert.True(t, OutputPathsCollide(file, filepath.Join(dir, ".", "out.yaml")))
+	assert.False(t, OutputPathsCollide(file, filepath.Join(dir, "other.yaml")))
+	assert.False(t, OutputPathsCollide("", file))
+	assert.False(t, OutputPathsCollide(file, ""))
+
+	// Symlink creation needs privileges on Windows, so the alias check is its
+	// own subtest: a run without them still covers the ordinary paths above.
+	t.Run("symlink alias", func(t *testing.T) {
+		link := filepath.Join(dir, "link.yaml")
+		if err := os.Symlink(file, link); err != nil {
+			t.Skipf("symlinks are not available: %v", err)
+		}
+		assert.True(t, OutputPathsCollide(file, link), "a symlink alias is the same file")
+	})
+}
+
+// TestOutputPathsCollide_ResolvesAnAliasedMissingParent covers two output
+// paths that do not exist yet but reach the same file through a symlinked
+// directory: the collision is visible before either file is written.
+func TestOutputPathsCollide_ResolvesAnAliasedMissingParent(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "out")
+	require.NoError(t, os.MkdirAll(real, 0o755))
+	alias := filepath.Join(root, "alias")
+
+	assert.False(t, OutputPathsCollide(filepath.Join(real, "values.yaml"), filepath.Join(real, "other.yaml")))
+
+	t.Run("aliased parent", func(t *testing.T) {
+		if err := os.Symlink(real, alias); err != nil {
+			t.Skipf("symlinks are not available: %v", err)
+		}
+		assert.True(t, OutputPathsCollide(filepath.Join(real, "values.yaml"), filepath.Join(alias, "values.yaml")))
+		assert.False(t, OutputPathsCollide(filepath.Join(real, "values.yaml"), filepath.Join(alias, "other.yaml")))
+	})
+}
