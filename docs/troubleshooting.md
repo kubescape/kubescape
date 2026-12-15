@@ -497,11 +497,17 @@ diff. The build needs the [Kustomize path fix](https://github.com/kubescape/kube
    its source paths.
 2. Check out the original head revision in the same location. Repeat the scan and
    use `--format json --output /path/to/reports/head.json`.
-3. From the report directory, run `kubescape diff base.json head.json`.
+3. From the report directory, generate a fresh SARIF report:
 
-The regenerated reports let the diff leave the source path blank for directory
-fallbacks and keep known manifest paths. If either revision is unavailable, the
-saved report alone cannot reliably recover its file locations.
+   ```sh
+   kubescape diff base.json head.json --format sarif --output diff.sarif
+   ```
+
+Open `diff.sarif` in your SARIF viewer or use it in place of the old report in
+your CI upload. A finding with a known manifest uses its path relative to the
+repository. When Kustomize only identifies the directory, the SARIF location uses
+the resource ID. If either revision is unavailable, the saved report alone
+cannot reliably recover its file locations.
 
 ### HTML/PDF report generation fails
 
