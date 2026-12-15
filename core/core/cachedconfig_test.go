@@ -863,3 +863,33 @@ func TestDeleteCachedConfig_ReportsRemovalOnlyAfterPersist(t *testing.T) {
 		})
 	}
 }
+
+// A config.json that cannot be parsed must not be replaced by a config built
+// from scratch, which would drop the saved account ID and access key.
+func TestCachedConfigChanges_RefuseUnreadableConfigFile(t *testing.T) {
+	const unreadable = `{"accountID":"11111111-2222-3333-4444-555555555555","clusterName":"demo-cluster","accessKey":"KEEPME",}`
+
+	tests := map[string]func(ks *Kubescape) error{
+		"set": func(ks *Kubescape) error {
+			return ks.SetCachedConfig(&metav1.SetConfig{ClusterName: "other"})
+		},
+		"delete key": func(ks *Kubescape) error {
+			return ks.DeleteCachedConfig(&metav1.DeleteConfig{Keys: []string{"clusterName"}})
+		},
+	}
+	for name, change := range tests {
+		t.Run(name, func(t *testing.T) {
+			isolateCachedConfigTest(t)
+			require.NoError(t, os.MkdirAll(getter.DefaultLocalStore, 0o700))
+			require.NoError(t, os.WriteFile(cautils.ConfigFileFullPath(), []byte(unreadable), 0o600))
+
+			err := change(NewKubescape(context.Background()))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), cautils.ConfigFileFullPath())
+
+			data, err := os.ReadFile(cautils.ConfigFileFullPath())
+			require.NoError(t, err)
+			assert.Equal(t, unreadable, string(data))
+		})
+	}
+}
