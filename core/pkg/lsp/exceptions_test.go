@@ -220,7 +220,7 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 	})
 
 	t.Run("rejects invalid JSON without mutating", func(t *testing.T) {
-		for _, bad := range []string{`{"not":"an-array"}`, `null`, `[] trailing`} {
+		for _, bad := range []string{`{"not":"an-array"}`, `null`, `[] trailing`, "[]\u00a0", "\u00a0[]"} {
 			_, added, err := appendExceptionEntry([]byte(bad), fileFinding{
 				ControlID:    "C-0017",
 				ResourceKind: "Pod",
@@ -270,6 +270,76 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 		var policies []armotypes.PostureExceptionPolicy
 		require.NoError(t, json.Unmarshal([]byte(got), &policies))
 		require.Len(t, policies, 2)
+	})
+
+	t.Run("preserves lone-CR line endings when appending", func(t *testing.T) {
+		existing := "[\r  {\r    \"name\": \"existing\",\r    \"policyType\": \"postureExceptionPolicy\",\r    \"actions\": [\"disable\"],\r    \"resources\": [],\r    \"posturePolicies\": []\r  }\r]\r"
+		f := fileFinding{
+			ControlID:         "C-0017",
+			ResourceKind:      "Pod",
+			ResourceName:      "redis",
+			ResourceNamespace: "default",
+		}
+		got, added, err := appendExceptionEntry([]byte(existing), f)
+		require.NoError(t, err)
+		require.True(t, added)
+		assert.Contains(t, got, "},\r  {\r")
+		assert.NotContains(t, got, "\n", "lone-CR file must not introduce LF characters")
+
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(got), &policies))
+		require.Len(t, policies, 2)
+	})
+
+	t.Run("preserves blank lines and trailing whitespace with zero-width edits", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			existing string
+			wantSub  string
+		}{
+			{
+				name:     "empty multiline array with blank line",
+				existing: "[\n\n]\n",
+				wantSub:  "\n  }\n\n]\n",
+			},
+			{
+				name:     "nonempty multiline array with blank line before closing bracket",
+				existing: "[\n  {\n    \"name\": \"existing\",\n    \"policyType\": \"postureExceptionPolicy\",\n    \"actions\": [\"disable\"],\n    \"resources\": [],\n    \"posturePolicies\": []\n  }\n\n]\n",
+				wantSub:  "\n  }\n\n]\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				doc, err := prepareExceptionsDocument(tc.existing, false, false)
+				require.NoError(t, err)
+				assert.Equal(t, doc.insertRange.Start, doc.insertRange.End, "edit range must be zero-width")
+				assert.Equal(t, int64(0), doc.replacedBytes, "zero-width edit must not subtract retained whitespace")
+
+				insertText, added, err := doc.buildInsertion(fileFinding{
+					ControlID:         "C-0017",
+					ResourceKind:      "Pod",
+					ResourceName:      "redis",
+					ResourceNamespace: "default",
+				})
+				require.NoError(t, err)
+				require.True(t, added)
+
+				patched := applyTestEdits(tc.existing, []any{
+					map[string]any{
+						"range": map[string]any{
+							"start": map[string]any{"line": float64(doc.insertRange.Start.Line), "character": float64(doc.insertRange.Start.Character)},
+							"end":   map[string]any{"line": float64(doc.insertRange.End.Line), "character": float64(doc.insertRange.End.Character)},
+						},
+						"newText": insertText,
+					},
+				})
+				assert.Contains(t, patched, tc.wantSub, "existing blank line before closing bracket must be preserved")
+				assert.Equal(t, int64(len(patched)), doc.finalSavedByteSize(insertText), "saved byte size must include retained whitespace")
+
+				var policies []armotypes.PostureExceptionPolicy
+				require.NoError(t, json.Unmarshal([]byte(patched), &policies))
+				require.NotEmpty(t, policies)
+			})
+		}
 	})
 
 	t.Run("does not treat a framework-scoped policy as an equivalent framework-agnostic exclusion", func(t *testing.T) {
@@ -1121,6 +1191,151 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		})
 		require.Nil(t, resp["error"])
 		assert.Empty(t, resp["result"], "Exclude action must be withheld when persisted encoding probe fails with a non-ENOENT error")
+	})
+
+	t.Run("conservatively sizes deleted open buffer as UTF-16 when disk file is ENOENT", func(t *testing.T) {
+		origLimit := maxExceptionsFileBytes
+		t.Cleanup(func() { maxExceptionsFileBytes = origLimit })
+
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+		require.NoError(t, os.WriteFile(exceptionsPath, encodeUTF16LEWithBOM("[]\n"), 0o600))
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {finding}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{
+						"documentChanges": true,
+					},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		exceptionsURI := uriFromPath(exceptionsPath)
+		s.notify("textDocument/didOpen", map[string]any{
+			"textDocument": map[string]any{
+				"uri":        exceptionsURI,
+				"languageId": "json",
+				"version":    3,
+				"text":       unsavedBuffer,
+			},
+		})
+
+		// Delete the UTF-16 file on disk while the editor keeps the buffer open.
+		require.NoError(t, os.Remove(exceptionsPath))
+
+		// Limit allows UTF-8 size but is 1 byte below the UTF-16 size: must withhold.
+		maxExceptionsFileBytes = exactUTF16Size - 1
+		overResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, overResp["error"])
+		assert.Empty(t, overResp["result"], "deleted open buffer exceeding UTF-16 limit must withhold Exclude action")
+
+		// At exact UTF-16 size: action is offered with versioned open buffer edit.
+		maxExceptionsFileBytes = exactUTF16Size
+		fitResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, fitResp["error"])
+		require.Len(t, fitResp["result"].([]any), 1)
+	})
+
+	t.Run("preserves literal U+FEFF coordinates and size in closed UTF-16LE file", func(t *testing.T) {
+		origLimit := maxExceptionsFileBytes
+		t.Cleanup(func() { maxExceptionsFileBytes = origLimit })
+
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+
+		// Closed UTF-16LE file with encoding BOM followed by a literal U+FEFF and "[{}]".
+		editorText := "\ufeff[{}]"
+		require.NoError(t, os.WriteFile(exceptionsPath, encodeUTF16LEWithBOM(editorText), 0o600))
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {finding}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{
+						"documentChanges": true,
+					},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		resp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, resp["error"])
+		actions := resp["result"].([]any)
+		require.Len(t, actions, 1)
+
+		edits := actions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)[0].(map[string]any)["edits"].([]any)
+		require.Len(t, edits, 1)
+		startChar := edits[0].(map[string]any)["range"].(map[string]any)["start"].(map[string]any)["character"].(float64)
+		assert.Equal(t, float64(4), startChar, "insertion must land after literal U+FEFF + '[{}]' at column 4, not column 3 before '}'")
+
+		patched := applyTestEdits(editorText, edits)
+		assert.True(t, strings.HasPrefix(patched, "\ufeff[{},"), "literal U+FEFF and existing '{}' must remain intact")
+
+		var policies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(patched, "\ufeff")), &policies))
+		require.Len(t, policies, 2)
+		assert.Equal(t, "exclude-c-0017-default-pod-redis", policies[1].Name)
+
+		// Verify saved size includes both the 2-byte encoding BOM and the 2-byte literal U+FEFF.
+		exactDiskSize := int64(len(encodeUTF16LEWithBOM(patched)))
+		maxExceptionsFileBytes = exactDiskSize - 1
+		overResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, overResp["error"])
+		assert.Empty(t, overResp["result"], "size guard must account for both encoding BOM and literal U+FEFF")
 	})
 }
 
