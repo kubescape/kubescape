@@ -1196,31 +1196,22 @@ func hasReportCiphertext(value string) bool {
 
 var (
 	// plainTextStart matches what follows a mention of the prefix in plain text:
-	// a space, the end of a quotation or an ellipsis.
+	// a space, the end of a quotation or an ellipsis. A report never has any of
+	// them right after the prefix.
 	plainTextStart = regexp.MustCompile("^(?:\\s|[\"'`)](?:[^A-Za-z0-9+/]|$)|\\.\\.\\.)")
-	// payloadStart matches the start of a payload: a word with base64 padding,
-	// valid or not, a word and a comma with no space after it, or one or two
-	// words and the closing bracket.
-	payloadStart = regexp.MustCompile(`^(?:[A-Za-z0-9+/]+=+(?:[^A-Za-z0-9+/=]|$)|[^\s,\]]+,[^\s]|[\w+/=-]+\s*(?:,\s*[\w+/=-]+\s*)?\])`)
-	// wrappedPayload matches a payload that had spaces or line breaks in it, once
-	// they are removed: a padded word and a comma or the end, or text with one
-	// comma or padding and the closing bracket. Padding further on in plain text,
-	// such as "a = b, c", does not match.
-	wrappedPayload = regexp.MustCompile("^(?:[A-Za-z0-9+/]+=+(?:,|$)|[^,\\[\\]\"'`]+[,=][^,\\[\\]\"'`]*\\])")
-	// spacedPayload matches the start of a payload that had spaces or line breaks
-	// in it, once they are removed, and captures its nonce. An encoded nonce is
-	// always 16 characters.
-	spacedPayload = regexp.MustCompile(`^([\w+/-]{16})(?:,[\w+/-]{0,22}|[\w+/-]*=*\]|$)`)
+	// envelopeShape matches a 16 character nonce, a comma, and a body with at
+	// least 22 base64 characters, the minimum for a 16 byte tag. The body can
+	// end with a closing bracket or at the end of a truncated value.
+	envelopeShape = regexp.MustCompile(`^[A-Za-z0-9+/]{16},[A-Za-z0-9+/]{22,}={0,2}(?:\]|$)`)
 )
 
 // isBareMarker reports whether the prefix is followed by nothing or by plain
-// text, which may have commas and brackets of its own. Only the text right after
-// the prefix counts.
+// text, which may have commas and brackets of its own.
 //
-// The two cannot always be told apart. An envelope with a space after the prefix
-// that is cut off within its nonce, such as "ENC[AES256_GCM, abc", reads like
-// plain text and is accepted. Plain text in the shape of a payload, such as
-// "ENC[AES256_GCM, a,b", is rejected.
+// Reports do not write whitespace or quotes after the prefix. When the text
+// starts like a mention, remove spaces and line breaks to check for a
+// recognizable envelope, even if the closing bracket is missing. Values with
+// a shorter or damaged nonce or body can still look like plain text.
 func isBareMarker(tail string) bool {
 	if tail == "" {
 		return true
@@ -1229,36 +1220,7 @@ func isBareMarker(tail string) bool {
 		return false
 	}
 	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
-	if payloadStart.MatchString(text) {
-		return false
-	}
-	joined := strings.Join(strings.Fields(text), "")
-	if wrappedPayload.MatchString(joined) {
-		return false
-	}
-	spaced := spacedPayload.FindStringSubmatch(joined)
-	// The nonce decides on its own, so text after it cannot hide it. The rest
-	// counts too, because a random nonce can look like a word.
-	return spaced == nil || !looksRandom(spaced[1]) && !looksRandom(spaced[0])
-}
-
-// looksRandom tells base64 of random bytes from words that are as long. Inside
-// words it is rare for a capital to follow a small letter, or for a letter and a
-// digit to meet. In random base64 it happens every two or three characters.
-func looksRandom(text string) bool {
-	isLower := func(c byte) bool { return c >= 'a' && c <= 'z' }
-	isUpper := func(c byte) bool { return c >= 'A' && c <= 'Z' }
-	isDigit := func(c byte) bool { return c >= '0' && c <= '9' }
-	changes := 0
-	for i := 1; i < len(text); i++ {
-		previous, current := text[i-1], text[i]
-		if isLower(previous) && isUpper(current) ||
-			isDigit(previous) && (isLower(current) || isUpper(current)) ||
-			isDigit(current) && (isLower(previous) || isUpper(previous)) {
-			changes++
-		}
-	}
-	return changes*10 >= len(text)
+	return !envelopeShape.MatchString(strings.Join(strings.Fields(text), ""))
 }
 
 // validateNoEncryptedValues fails closed if any ciphertext remains outside the
