@@ -126,10 +126,65 @@ kubescape scan [target] [flags]
 | `--enable-streaming` | Process cluster resources in batches instead of loading them all at once, to reduce memory use on large clusters | `false` (on automatically above 2,500 resources) |
 | `--whole-cluster-policy <policy>` | How to run the whole-cluster controls (C-0261, C-0266, C-0267, C-0272): `projected` (incremental projection of matching resources), `fallback` (materialize the full cluster in memory), `skip` (skip them, for minimum memory) or `verify` (debug check that `projected` and `fallback` agree; a mismatch fails the scan). Without the flag, `KUBESCAPE_WHOLE_CLUSTER_POLICY` applies if it is set, and otherwise `KUBESCAPE_WHOLE_CLUSTER_PARITY_CHECK=true` selects `verify` | `projected` |
 | `--enable-rego-prints` | Send Rego `print` output to the logs; use with `-l debug` | `false` |
+| `--watch` | Scan local files or directories, then scan them again whenever they change, and print which findings are new, resolved or unchanged, until interrupted — see [watch mode](#watch-mode) | `false` |
 
 Helm charts are rendered as a new installation (`.Release.IsInstall` is `true`,
 `.Release.IsUpgrade` is `false`, and `.Release.Revision` is `1`), matching
 `helm template`. This includes installation-only templates in the scan.
+
+### Watch mode
+
+`--watch` keeps a scan of local manifests running while you edit them. It scans
+the given files or directories once, then scans again each time one of them
+changes, and compares each scan with the last good one:
+
+```bash
+kubescape scan ./manifests --watch
+```
+
+```text
+Watching ./manifests for changes. Press Ctrl+C to stop.
+Running the initial scan...
+Initial scan complete: 15 failing control(s) on 1 resource(s). Later scans are compared with it.
+Change detected, scanning again...
+Findings: 2 new, 0 resolved, 0 changed, 0 removed, 0 renamed, 25 existing, 0 not comparable.
+New:
+  + [C-0057] Privileged container (High) on redis.yaml::apps/v1::_::Deployment::redis-cart at spec.template.spec.containers[0].securityContext.privileged
+  + [C-0211] Apply Security Context to Your Pods and Containers (High) on redis.yaml::apps/v1::_::Deployment::redis-cart at spec.template.spec.containers[0].securityContext.privileged
+Watch stopped.
+```
+
+Here `securityContext.privileged: true` was added to the container while the
+watch was running.
+
+Findings are compared by failed path, so the counts after a change can be
+higher than the number of failing controls. Each kind of change lists up to 20
+findings before saying how many more there are.
+
+- A glob input such as `'./manifests/*.yaml'` is watched through the directory
+  it is listed from. Quote it, so that the shell passes the pattern to Kubescape
+  instead of the files that match it now: unquoted, a file added later is
+  neither watched nor scanned. A kustomization or a Terraform file is watched
+  through its directory, since it is rendered with the files around it.
+- A scan that fails keeps the previous baseline. A scan that could not read
+  every manifest is compared with the baseline, if there is one, but does not
+  become the baseline. If the first scan is incomplete, there is nothing to
+  compare it with, and the next complete scan becomes the first baseline.
+- If the first scan finds no manifest, cannot parse one, or finds no Kubernetes
+  object to scan, the watch keeps running and scans again after the next
+  change. Any other failure of the first scan, such as policies that cannot be
+  loaded, ends the watch.
+- The watch prints its comparison instead of writing a report, so it refuses
+  flags that shape a report or an exit code, or that send results elsewhere:
+  `--format`, `--output`, `--notify`, `--submit`, `--min-severity`,
+  `--max-severity`, the `--baseline*` flags, `--compliance-threshold`,
+  `--severity-threshold`, `--fail-coverage-below`, `--fail-on-degraded-config`
+  and `--omit-raw-resources`. Only the default `--view=security` is supported.
+- It watches local manifests only. It refuses a cluster (`--kube-context`,
+  `--kube-contexts`, `--fleet-config`, `--fleet-report`), a remote repository
+  URL, `--scan-images`, `--dry-run`, `--encrypt` and standard input (`-`).
+- It is a flag of `kubescape scan` itself, not of `scan framework`,
+  `scan control`, `scan workload` or `scan image`.
 
 ### Framework-scoped exceptions
 
@@ -1727,6 +1782,7 @@ an error rather than silently treating the report as fully decrypted.
 
 | Flag | Description | Default |
 |------|-------------|---------|
+| `--max-report-size <bytes>` | Largest report file, in bytes, that the command reads. A larger report is refused before it is decrypted. Without the flag, `KUBESCAPE_MAX_REPORT_SIZE` applies if it is set. Must be a positive integer | `104857600` (100 MiB) |
 | `-h, --help` | Help for decrypt | - |
 
 ### Examples
