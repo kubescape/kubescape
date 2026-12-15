@@ -108,28 +108,13 @@ func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *
 		return gp.printImageScan(ctx, imageScanData)
 	}
 
-	annotations, belowThreshold := gp.collectAnnotations(ctx, opaSessionObj)
-
-	// Critical before High, then stable ControlID/ResourceID order, so the
-	// ten most severe findings are the ones that survive the runner's cap.
-	sort.SliceStable(annotations, func(i, j int) bool {
-		if annotations[i].severityRank != annotations[j].severityRank {
-			return annotations[i].severityRank > annotations[j].severityRank
-		}
-		if annotations[i].controlID != annotations[j].controlID {
-			return annotations[i].controlID < annotations[j].controlID
-		}
-		return annotations[i].resourceID < annotations[j].resourceID
-	})
+	annotations, eligible, belowThreshold := gp.collectAnnotations(ctx, opaSessionObj)
 
 	// Assemble the bounded annotation output before writing so every output
 	// path shares the same error check.
 	var output strings.Builder
 	emitted := 0
 	for _, annotation := range annotations {
-		if emitted == githubActionsMaxAnnotations {
-			break
-		}
 		if annotation.file != "" && printer.StripWorkflowControls(annotation.file) == annotation.file {
 			fmt.Fprintf(&output, "::error file=%s,line=%d,title=%s::%s\n",
 				escapeAnnotationProperty(annotation.file),
@@ -145,7 +130,7 @@ func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *
 	}
 
 	fmt.Fprintf(&output, "Kubescape: %d of %d High/Critical finding(s) annotated; %d suppressed by GitHub's 10-annotation step limit; %d finding(s) below the High severity threshold. Use --format json for the complete report.\n",
-		emitted, len(annotations), len(annotations)-emitted, belowThreshold)
+		emitted, eligible, eligible-emitted, belowThreshold)
 
 	if opaSessionObj.ScanCoverage.Degraded {
 		scoreStr := cautils.ComplianceScoreToString(opaSessionObj.ScanCoverage.CoverageScore, 2)
@@ -478,16 +463,12 @@ func writeStepSummary(ctx context.Context, summaryPath string, render func(maxBy
 	return nil
 }
 
-// ghAnnotation is one candidate workflow command before the per-step cap.
+// ghAnnotation is one rendered workflow command.
 type ghAnnotation struct {
-	severityRank int
-	severity     string
-	controlID    string
-	resourceID   string
-	file         string
-	line         int
-	title        string
-	message      string
+	file    string
+	line    int
+	title   string
+	message string
 }
 
 // collectAnnotations resolves every failed High/Critical control on every
@@ -496,7 +477,7 @@ type ghAnnotation struct {
 // repository-relative manifest path cannot be anchored to a PR line and are
 // skipped with a warning. belowThreshold counts failed findings at severities
 // the format deliberately does not annotate.
-func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessionObj *cautils.OPASessionObj) (annotations []ghAnnotation, belowThreshold int) {
+func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessionObj *cautils.OPASessionObj) (annotations []ghAnnotation, eligible, belowThreshold int) {
 	basePath := getBasePathFromMetadata(opaSessionObj)
 
 	var withoutFilePath, outsideRepository int
@@ -538,6 +519,13 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 			helpers.Int("excludedResources", withoutFilePath))
 	}
 
+	// Keep the best candidates in order, placing equal keys after earlier ones.
+	type candidate struct {
+		rank                  int
+		controlID, resourceID string
+		render                func() ghAnnotation
+	}
+	shortlist := make([]candidate, 0, githubActionsMaxAnnotations)
 	var caches manifestCache
 	for _, resource := range groupByManifest(failed) {
 		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitHub Actions")
@@ -560,31 +548,50 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 				continue
 			}
 
-			// the location and the message must come from the same evidence, or the
-			// annotation could point at a field that an exception removed from the message
-			evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
-			location := resolveFixLocation(opaSessionObj, locationResolver, &evidence, resource.resourceID)
-			msg := fmt.Sprintf("%s severity finding on %s. Remediation: %s",
-				apis.ControlSeverityToString(ctl.GetScoreFactor()), resource.resourceID, cautils.GetControlLink(ctl.GetID()))
-			if res, ok := opaSessionObj.GetResource(resource.resourceID); ok && res != nil {
-				if paths := AssistedRemediationPathsWithCurrentValuesFiltered(&evidence, res, false); len(paths) > 0 {
-					msg += "\nFailed paths:\n" + strings.Join(paths, "\n")
+			eligible++
+			pos := sort.Search(len(shortlist), func(i int) bool {
+				old := shortlist[i]
+				if severityRank != old.rank {
+					return severityRank > old.rank
 				}
-			}
-			annotations = append(annotations, ghAnnotation{
-				severityRank: severityRank,
-				severity:     apis.ControlSeverityToString(ctl.GetScoreFactor()),
-				controlID:    ctl.GetID(),
-				resourceID:   resource.resourceID,
-				file:         resource.relPath,
-				line:         location.Line,
-				title:        fmt.Sprintf("%s %s", ctl.GetID(), ctl.GetName()),
-				message:      msg,
+				if ctl.GetID() != old.controlID {
+					return ctl.GetID() < old.controlID
+				}
+				return resource.resourceID < old.resourceID
 			})
+			if pos == githubActionsMaxAnnotations {
+				continue
+			}
+			if len(shortlist) < githubActionsMaxAnnotations {
+				shortlist = append(shortlist, candidate{})
+			}
+			copy(shortlist[pos+1:], shortlist[pos:])
+			shortlist[pos] = candidate{severityRank, ctl.GetID(), resource.resourceID, func() ghAnnotation {
+				// the location and the message must come from the same evidence, or the
+				// annotation could point at a field that an exception removed from the message
+				evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
+				location := resolveFixLocation(opaSessionObj, locationResolver, &evidence, resource.resourceID)
+				msg := fmt.Sprintf("%s severity finding on %s. Remediation: %s",
+					apis.ControlSeverityToString(ctl.GetScoreFactor()), resource.resourceID, cautils.GetControlLink(ctl.GetID()))
+				if res, ok := opaSessionObj.GetResource(resource.resourceID); ok && res != nil {
+					if paths := AssistedRemediationPathsWithCurrentValuesFiltered(&evidence, res, false); len(paths) > 0 {
+						msg += "\nFailed paths:\n" + strings.Join(paths, "\n")
+					}
+				}
+				return ghAnnotation{
+					file:    resource.relPath,
+					line:    location.Line,
+					title:   fmt.Sprintf("%s %s", ctl.GetID(), ctl.GetName()),
+					message: msg,
+				}
+			}}
 		}
 	}
 
-	return annotations, belowThreshold
+	for _, selected := range shortlist {
+		annotations = append(annotations, selected.render())
+	}
+	return annotations, eligible, belowThreshold
 }
 
 // escapeAnnotationData escapes the message portion of a workflow command,
