@@ -3,6 +3,7 @@ package fixhandler
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -200,7 +201,7 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 		if absenceEvidenceUsable && !existingDrops["ALL"] {
 			var finalDrops []string
 			for k := range existingDrops {
-				finalDrops = append(finalDrops, "\""+k+"\"")
+				finalDrops = append(finalDrops, strconv.Quote(k))
 			}
 			sort.Strings(finalDrops)
 			finalDrops = append(finalDrops, "\"ALL\"")
@@ -234,7 +235,7 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 		if len(dropsToAdd) > 0 {
 			var finalDrops []string
 			for k := range existingDrops {
-				finalDrops = append(finalDrops, "\""+k+"\"")
+				finalDrops = append(finalDrops, strconv.Quote(k))
 			}
 			sort.Strings(finalDrops)
 			dropsValue := "[" + strings.Join(finalDrops, ",") + "]"
