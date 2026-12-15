@@ -388,6 +388,48 @@ When the ranking has more workloads than `limit`, `truncated` is `true` and `nar
 }
 ```
 
+#### `find_workloads_by_cve`
+
+Find every workload whose stored vulnerability reports contain a given CVE, and report whether the vulnerable package is loaded at runtime (`yes`, `no`, or `unknown`). It is read-only and never starts a scan.
+
+`loaded` uses the same report-pairing logic as `what_to_fix_first` (comparing each workload container's filtered relevancy report against its image's full report, and falling back to `VulnerabilityManifestSummary` links when only the image report exists). Counts (`total` workloads found, and how many are `loaded`) come first; `items` is capped at `limit` with `truncated: true` and `narrow_with` namespace counts when cluster-wide. A CVE not present in any report returns a successful response with zero counts.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `cve_id` | string | Yes | CVE identifier to search for (case-insensitive, e.g. `CVE-2023-24531`) |
+| `namespace` | string | No | Only return workloads in this namespace (default: cluster-wide) |
+| `limit` | number | No | Workloads to return, 1 to 50 (default 10) |
+
+**Example response:**
+```json
+{
+  "scope": {"cve_id": "CVE-2023-24531", "namespace": "all namespaces"},
+  "total": 1,
+  "loaded": 1,
+  "returned": 1,
+  "truncated": false,
+  "items": [
+    {
+      "workload": {"namespace": "bench", "kind": "Deployment", "name": "grafana"},
+      "loaded": "yes",
+      "findings": [
+        {
+          "id": "CVE-2023-24531",
+          "package": "stdlib",
+          "version": "go1.20.4",
+          "severity": "Critical",
+          "fixable": true,
+          "fixed_in": "1.21.0-0",
+          "loaded": "yes",
+          "container": "grafana"
+        }
+      ]
+    }
+  ]
+}
+```
+
 ### Configuration Tools
 
 #### `list_configuration_security_scan_manifests`
