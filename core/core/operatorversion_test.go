@@ -197,6 +197,49 @@ func TestCheckOperatorVersionWithClient(t *testing.T) {
 		assert.ErrorIs(t, err, ErrOperatorNotFound)
 	})
 
+	t.Run("first list returning NotFound falls back to second list with old operator", func(t *testing.T) {
+		dynFake := newFakeDeployClient().(*dynamicfake.FakeDynamicClient)
+		deploy := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata": map[string]interface{}{
+					"name":      "custom-op",
+					"namespace": "kubescape",
+					"labels": map[string]interface{}{
+						"app": "operator",
+					},
+				},
+				"spec": map[string]interface{}{
+					"template": map[string]interface{}{
+						"spec": map[string]interface{}{
+							"containers": []interface{}{
+								map[string]interface{}{
+									"name":  "operator",
+									"image": "quay.io/kubescape/operator:v0.1.0",
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		_, err := dynFake.Resource(operatorDeploymentGVR).Namespace("kubescape").Create(ctx, deploy, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		dynFake.PrependReactor("list", "deployments", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			if listAction, ok := action.(clienttesting.ListAction); ok && listAction.GetListRestrictions().Labels.String() == "app.kubernetes.io/name=operator" {
+				return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "deployments"}, "")
+			}
+			return false, nil, nil
+		})
+
+		err = CheckOperatorVersionWithClient(ctx, dynFake, "kubescape", "v0.2.0")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOperatorTooOld)
+		assert.Contains(t, err.Error(), "found v0.1.0 in namespace \"kubescape\"")
+	})
+
 	t.Run("list returns deployment with v0.1.0 against minimum v0.2.0 returns ErrOperatorTooOld", func(t *testing.T) {
 		dyn := newFakeDeployClient()
 
