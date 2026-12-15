@@ -51,7 +51,7 @@ func TestDeepCopyIsIndependent(t *testing.T) {
 	copied.Spec.Policies[0] = "mutated"
 	*copied.Spec.FailThresholds.Critical = 99
 	copied.Status.ResultRef.Name = "mutated"
-	copied.ObjectMeta.Name = "mutated"
+	copied.Name = "mutated"
 
 	if original.Spec.Targets[0] != "cluster" {
 		t.Errorf("targets aliased: %v", original.Spec.Targets)
@@ -65,8 +65,8 @@ func TestDeepCopyIsIndependent(t *testing.T) {
 	if original.Status.ResultRef.Name != "nightly-1" {
 		t.Errorf("result ref aliased: %v", original.Status.ResultRef)
 	}
-	if original.ObjectMeta.Name != "nightly" {
-		t.Errorf("metadata aliased: %v", original.ObjectMeta.Name)
+	if original.Name != "nightly" {
+		t.Errorf("metadata aliased: %v", original.Name)
 	}
 	if copied.DeepCopyObject() == nil {
 		t.Error("DeepCopyObject returned nil")
