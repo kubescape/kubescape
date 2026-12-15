@@ -100,7 +100,8 @@ func DefaultWeights() Weights {
 
 // Finding is one vulnerability in one container of a workload.
 type Finding struct {
-	ID string `json:"id"`
+	Upstreams []string `json:"-"`
+	ID        string   `json:"id"`
 	// Aliases are the other IDs the scanner lists for the same
 	// vulnerability, such as the CVE behind a GHSA advisory.
 	Aliases []string `json:"aliases,omitempty"`
