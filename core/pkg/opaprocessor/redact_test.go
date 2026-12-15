@@ -227,6 +227,10 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 		{"app -dsn root:" + fake + "@tcp(db:3306)/app", "app -dsn XXXXXX"},
 		{"app --db-dsn root:" + fake + "@tcp(db)/app", "app --db-dsn XXXXXX"},
 		{"sh -c 'app --dsn root:" + fake + "@tcp(db:3306)/app'", "sh -c 'app --dsn XXXXXX'"},
+		{"app --data-source-name root:" + fake + "@tcp(db:3306)/app", "app --data-source-name XXXXXX"},
+		{"app --data-source-name=root:" + fake + "@tcp(db:3306)/app", "app --data-source-name=XXXXXX"},
+		{"app --data_source_name root:" + fake + "@tcp(db:3306)/app", "app --data_source_name XXXXXX"},
+		{"sh -c 'app --data-source-name root:" + fake + "@tcp(db:3306)/app'", "sh -c 'app --data-source-name XXXXXX'"},
 		// Look-alikes that are not secrets stay as they are.
 		{"--bypass=on", "--bypass=on"},
 		{"--passthrough=yes", "--passthrough=yes"},
@@ -234,6 +238,9 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 		{"--authorization-mode=Node,RBAC", "--authorization-mode=Node,RBAC"},
 		{"--dsn-file=/etc/app/dsn", "--dsn-file=/etc/app/dsn"},
 		{"--readSnapshot=latest", "--readSnapshot=latest"},
+		{"--secret-name=db-creds", "--secret-name=db-creds"},
+		{"--datasource-name=prometheus", "--datasource-name=prometheus"},
+		{"--data-source-name-file=/etc/app/dsn", "--data-source-name-file=/etc/app/dsn"},
 		{"https://github.com/org/repo.git", "https://github.com/org/repo.git"},
 		{"ssh://git@github.com/org/repo.git", "ssh://git@github.com/org/repo.git"},
 		{"ssh -p 2222 host", "ssh -p 2222 host"},
@@ -255,14 +262,17 @@ func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
 	redis := []string{"/usr/local/bin/redis-cli", "-a", fake, "ping"}
 	curl := []string{"curl", "-u", "admin:" + fake, "http://x"}
 	dsn := []string{"app", "--dsn", "root:" + fake + "@tcp(db:3306)/app"}
+	dataSourceName := []string{"app", "--data-source-name", "root:" + fake + "@tcp(db:3306)/app"}
 	redactCommandLine(mysql)
 	redactCommandLine(redis)
 	redactCommandLine(curl)
 	redactCommandLine(dsn)
+	redactCommandLine(dataSourceName)
 	assert.Equal(t, []string{"mysql", "-uroot", "-pXXXXXX", "app"}, mysql)
 	assert.Equal(t, []string{"/usr/local/bin/redis-cli", "-a", "XXXXXX", "ping"}, redis)
 	assert.Equal(t, []string{"curl", "-u", "admin:XXXXXX", "http://x"}, curl)
 	assert.Equal(t, []string{"app", "--dsn", "XXXXXX"}, dsn)
+	assert.Equal(t, []string{"app", "--data-source-name", "XXXXXX"}, dataSourceName)
 }
 
 func TestRedactArg_ClientEdgeCases(t *testing.T) {

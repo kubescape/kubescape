@@ -20,6 +20,10 @@ var (
 	// setting or a reference, not the secret itself.
 	nonSecretNameSuffix = regexp.MustCompile(`[-_.](file|path|dir|name|ttl|expiration|lifetime|duration)$`)
 
+	// A data source name, as in --data-source-name, is a DSN with its password
+	// despite the -name ending.
+	dataSourceNamePattern = regexp.MustCompile(`(^|[-_.])data[-_.]source[-_.]name$`)
+
 	// The password in scheme://user:password@host. The user and the password
 	// may contain '@', so it runs to the last '@' before the path, query or
 	// fragment. A double quote ends the URL, as in a JSON value.
@@ -46,7 +50,7 @@ func isBool(value string) bool {
 
 func isSecretName(name string) bool {
 	name = strings.ToLower(strings.TrimLeft(name, "-"))
-	return secretNamePattern.MatchString(name) && !nonSecretNameSuffix.MatchString(name)
+	return dataSourceNamePattern.MatchString(name) || secretNamePattern.MatchString(name) && !nonSecretNameSuffix.MatchString(name)
 }
 
 // isSecretFlag reports whether word is a flag such as --password whose value
