@@ -124,12 +124,9 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 			params.Set("protocol", string(port.Protocol))
 		}
 		return ksServer.doAnalysis(ctx, "analyze_network_reachability", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			k8sClient, err := ksServer.getDynamicK8sClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
-			}
-			if k8sClient == nil || k8sClient.DynamicClient == nil {
-				return mcpToolError(ErrCodeK8sClientError, "failed to get k8s client: kubernetes dynamic client is nil", nil)
 			}
 			dynClient := k8sClient.DynamicClient
 

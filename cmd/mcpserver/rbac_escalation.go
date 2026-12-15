@@ -87,15 +87,12 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 			"name":         {name},
 		}
 		return ksServer.doAnalysis(ctx, "analyze_rbac_escalation_paths", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			dynClient, err := ksServer.getDynamicClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}
-			if k8sClient == nil || k8sClient.DynamicClient == nil {
-				return mcpToolError(ErrCodeK8sClientError, "failed to get k8s client: kubernetes dynamic client is nil", nil)
-			}
 
-			resources, err := listRBACResources(ctx, k8sClient.DynamicClient)
+			resources, err := listRBACResources(ctx, dynClient)
 			if err != nil {
 				code := classifyScanError(err)
 				return mcpToolError(code, classifyScanErrorMessage(code, "RBAC escalation", err), nil)

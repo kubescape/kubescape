@@ -439,3 +439,28 @@ func BenchmarkReadResource_CVEList(b *testing.B) {
 		})
 	}
 }
+
+func TestGetConfigurationDrift_NilKubernetesClientReturnsError(t *testing.T) {
+	profile := &storagev1beta1.ContainerProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-profile", Namespace: "default"},
+	}
+	ksClient := storagefake.NewClientset(profile)
+	ksServer := &KubescapeMcpserver{
+		ksClient:  ksClient.SpdxV1beta1(),
+		k8sClient: &k8sinterface.KubernetesApi{},
+	}
+
+	require.NotPanics(t, func() {
+		result, err := ksServer.CallTool(context.Background(), "get_configuration_drift", map[string]any{
+			"profile_name":  "test-profile",
+			"workload_name": "test-workload",
+			"workload_kind": "pod",
+		})
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.True(t, result.IsError)
+		var toolErr ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+		assert.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+	})
+}

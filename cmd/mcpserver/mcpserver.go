@@ -23,6 +23,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/spf13/cobra"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic"
 
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
@@ -400,8 +401,35 @@ func (ksServer *KubescapeMcpserver) getK8sClient() (*k8sinterface.KubernetesApi,
 		return nil, fmt.Errorf("no reachable kubernetes cluster: ensure KUBECONFIG is set or the server is running inside a cluster: %w", err)
 	}
 	setConnectedToCluster(true)
-	ksServer.k8sClient = newK8sClient()
+	client := newK8sClient()
+	if client == nil {
+		return nil, fmt.Errorf("kubernetes client initialization returned nil")
+	}
+	ksServer.k8sClient = client
 	return ksServer.k8sClient, nil
+}
+
+// getDynamicK8sClient returns the initialized Kubernetes client after ensuring
+// both the client wrapper and its DynamicClient are non-nil.
+func (ksServer *KubescapeMcpserver) getDynamicK8sClient() (*k8sinterface.KubernetesApi, error) {
+	k8sClient, err := ksServer.getK8sClient()
+	if err != nil {
+		return nil, err
+	}
+	if k8sClient.DynamicClient == nil {
+		return nil, fmt.Errorf("kubernetes dynamic client is nil")
+	}
+	return k8sClient, nil
+}
+
+// getDynamicClient returns the initialized Kubernetes dynamic client or an
+// error if cluster connectivity is unavailable or DynamicClient is nil.
+func (ksServer *KubescapeMcpserver) getDynamicClient() (dynamic.Interface, error) {
+	k8sClient, err := ksServer.getDynamicK8sClient()
+	if err != nil {
+		return nil, err
+	}
+	return k8sClient.DynamicClient, nil
 }
 
 // toolHandler binds a registered tool to its declared name and normalizes an
@@ -1095,6 +1123,9 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		k8sClient, k8sErr := ksServer.getK8sClient()
 		if k8sErr != nil {
 			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", k8sErr), nil), nil
+		}
+		if k8sClient.KubernetesClient == nil {
+			return mcpToolError(ErrCodeK8sClientError, "failed to connect to Kubernetes cluster: kubernetes client is nil", nil), nil
 		}
 		switch strings.ToLower(workloadKindStr) {
 		case "pod":

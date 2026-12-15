@@ -114,7 +114,7 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 				map[string]any{"kind": kind, "supported_kinds": supportedAdvancedWorkloadKinds}), nil
 		}
 
-		k8sClient, err := ksServer.getK8sClient()
+		dynClient, err := ksServer.getDynamicClient()
 		if err != nil {
 			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil), nil
 		}
@@ -123,8 +123,6 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 			Limit:    limit,
 			Continue: continueToken,
 		}
-
-		dynClient := k8sClient.DynamicClient
 		var list *unstructured.UnstructuredList
 		if namespace != "" {
 			list, err = dynClient.Resource(gvr).Namespace(namespace).List(ctx, listOpts)
@@ -351,12 +349,10 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 				map[string]any{"kind": kind, "supported_kinds": supportedAdvancedWorkloadKinds}), nil
 		}
 
-		k8sClient, err := ksServer.getK8sClient()
+		dynClient, err := ksServer.getDynamicClient()
 		if err != nil {
 			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil), nil
 		}
-
-		dynClient := k8sClient.DynamicClient
 
 		var patchedObj *unstructured.Unstructured
 		patchOptions := metav1.PatchOptions{

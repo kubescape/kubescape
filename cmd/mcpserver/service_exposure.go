@@ -69,11 +69,10 @@ func createServiceExposureTools(ksServer *KubescapeMcpserver) {
 			"service_name": {serviceName},
 		}
 		return ksServer.doAnalysis(ctx, "analyze_service_exposure", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			dynClient, err := ksServer.getDynamicClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}
-			dynClient := k8sClient.DynamicClient
 
 			serviceList, err := dynClient.Resource(serviceGVR).Namespace(namespace).List(ctx, metav1.ListOptions{})
 			if err != nil {
