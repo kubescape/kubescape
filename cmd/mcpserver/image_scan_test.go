@@ -927,6 +927,14 @@ func TestImageScanStore_FailedJobRefreshesTTLOnCompletion(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, toolErr)), &got))
 		assert.Equal(t, ErrCodeTimeout, got.Code)
 
+		_, foundBeforeExpiry, toolErrBeforeExpiry := store.page("alice", id, 0, 100, failedAt.Add(scanResultsTTL-time.Nanosecond))
+		require.True(t, foundBeforeExpiry, "failed promoted scan must remain pollable for the full TTL after completion")
+		require.NotNil(t, toolErrBeforeExpiry)
+		assert.True(t, toolErrBeforeExpiry.IsError)
+		var gotBeforeExpiry ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, toolErrBeforeExpiry)), &gotBeforeExpiry))
+		assert.Equal(t, ErrCodeTimeout, gotBeforeExpiry.Code)
+
 		_, stillFound, _ := store.page("alice", id, 0, 100, failedAt.Add(scanResultsTTL))
 		assert.False(t, stillFound, "failed scan entry must expire once TTL elapses after completion")
 	})
