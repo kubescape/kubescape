@@ -455,11 +455,11 @@ func rankingPreamble(namespace string, minSeverity vulnexposure.Severity, filter
 // filtered) holding only vulnerabilities in packages loaded at runtime, and,
 // per image, a full report with every vulnerability. A vulnerability in the
 // full report is "yes" when the filtered report has it, "no" when it does not
-// and that report was made from a completed profile, and "unknown" while the
-// container is still being profiled. A vulnerability only the filtered report
-// holds (from a scan
-// with a newer database, say) is ranked as "yes". A workload report that is
-// not filtered gives "unknown" for all its findings.
+// and that report was made from a completed profile, and "unknown" otherwise,
+// including when the filtered report was written before runtime profiling
+// completed. A vulnerability only the filtered report holds (from a scan with
+// a newer database, say) is ranked as "yes". A workload report that is not
+// filtered gives "unknown" for all its findings.
 //
 // A package is the same in both reports when its CVE, name, version, type and
 // PURL match (see loadedState).

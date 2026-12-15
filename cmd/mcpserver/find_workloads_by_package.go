@@ -25,7 +25,8 @@ const findWorkloadsByPackageNote = "One row per workload container, installed pa
 	"a package with no recorded vulnerability has no row, and an empty answer does not prove that no workload runs the package. " +
 	"vulnerabilities counts each vulnerability Kubescape stored for the package once, whatever its severity. " +
 	"loaded is yes when at least one of them is in the container's filtered (relevancy) report, " +
-	"no when none is and runtime profiling is complete, and unknown when relevancy is off, the container has only its image's report, or profiling is still running."
+	"no when none is and that report was made from the container's completed runtime profile, " +
+	"and unknown when relevancy is off, the container has only its image's report, or the filtered report was written before runtime profiling completed."
 
 func createFindWorkloadsByPackageTool(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool("find_workloads_by_package",
@@ -186,6 +187,9 @@ func purlNamespace(purl string) string {
 // PURL names no namespace is admitted when any selected copy exists, so a
 // report that only names the package can still attach its loaded state; one
 // that names a different namespace is a different package, not a copy.
+// Known limitation: when a container has selected copies in more than one
+// namespace, such a namespace-less finding cannot be attributed to one of
+// them, so it is attached to whichever was selected.
 func copyNamespacesAdmit(selected map[string]bool, purl string) bool {
 	if len(selected) == 0 {
 		return false

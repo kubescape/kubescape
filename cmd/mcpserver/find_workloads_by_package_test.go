@@ -106,8 +106,9 @@ func findWorkloadByName(t *testing.T, out findWorkloadsOutput, name string) find
 
 // The loaded signal is per workload container and package version, and comes
 // from pairing the workload's filtered report with its image's full report:
-// "yes" when the package is in the filtered report, "no" once profiling is
-// complete and it is not, "unknown" while profiling is still running.
+// "yes" when the package is in the filtered report, "no" once that report was
+// made from a completed profile and the package is not in it, "unknown" while
+// profiling is still running or the filtered report was written before it completed.
 func TestFindWorkloadsByPackageLoadedStates(t *testing.T) {
 	reports := []*storagev1.VulnerabilityManifest{
 		workloadReport("prod", "yes", "sha-yes", true, "complete", wtffMatch("CVE-yes", "Critical", "openssl", "3.0.5")),
