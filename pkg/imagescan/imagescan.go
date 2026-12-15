@@ -8,13 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/adrg/xdg"
@@ -1053,13 +1057,22 @@ type redirectCheckTransport struct {
 	http.RoundTripper
 }
 
+var errMalformedDBResponse = errors.New("malformed HTTP response")
+
 func (t redirectCheckTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.RoundTripper.RoundTrip(req)
+	var answered atomic.Bool
+	ctx := httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GotFirstResponseByte: func() { answered.Store(true) },
+	})
+	resp, err := t.RoundTripper.RoundTrip(req.WithContext(ctx))
 	if err != nil {
-		// Errors about the status line have no type of their own.
-		var headerErr textproto.ProtocolError
-		if errors.As(err, &headerErr) || strings.Contains(err.Error(), "malformed HTTP") {
-			return nil, errors.New("malformed HTTP response")
+		// Most errors about a response that can't be read have no type of their
+		// own, and quote it. A lost connection, a timeout or a connection closed
+		// inside the headers is not one of them.
+		var netErr net.Error
+		closed := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+		if answered.Load() && !closed && !errors.As(err, &netErr) {
+			return nil, errMalformedDBResponse
 		}
 		return nil, err
 	}
@@ -1072,6 +1085,38 @@ func (t redirectCheckTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 	return resp, nil
 }
+
+// redactDBError removes the database URL and the text of a malformed response
+// from err. They can contain credentials, and the caller logs the error.
+func redactDBError(err error) error {
+	for {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+			continue
+		}
+		// go-getter adds the URL to some errors itself.
+		inner := errors.Unwrap(err)
+		if inner == nil || !strings.Contains(err.Error(), "://") {
+			break
+		}
+		err = inner
+	}
+	// A bad trailer is only found while the body is read, and a proxy's answer
+	// is not seen by redirectCheckTransport.
+	var headerErr textproto.ProtocolError
+	if errors.As(err, &headerErr) || strings.Contains(err.Error(), "malformed HTTP") {
+		return errMalformedDBResponse
+	}
+	// An error with no cause inside can still name a URL, such as a checksum
+	// file that has no checksum in it. Keep the reason.
+	if text := err.Error(); dbURLInText.MatchString(text) {
+		return errors.New(dbURLInText.ReplaceAllString(text, "<url>"))
+	}
+	return err
+}
+
+var dbURLInText = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://\S*`)
 
 func (c *ctxDistributionClient) latestURL() string {
 	u := c.cfg.LatestURL
@@ -1109,15 +1154,9 @@ func (c *ctxDistributionClient) IsUpdateAvailable(current *v6.Description) (*dis
 		if c.ctx.Err() != nil {
 			return nil, c.ctx.Err()
 		}
-		// These errors have the URL in them. It can contain credentials, and the
-		// caller logs the error.
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err
-		}
 		// Returned even when the check is not required: without it the curator
 		// records a successful check. The caller decides whether it is fatal.
-		return nil, fmt.Errorf("check for vulnerability database update failed: %w", err)
+		return nil, fmt.Errorf("check for vulnerability database update failed: %w", redactDBError(err))
 	}
 	if latestDoc == nil {
 		return nil, nil
@@ -1160,7 +1199,7 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 	}
 	if err := client.Get(); err != nil {
 		_ = os.RemoveAll(tempDir)
-		return "", fmt.Errorf("unable to download db: %w", err)
+		return "", fmt.Errorf("unable to download db: %w", redactDBError(err))
 	}
 	return tempDir, nil
 }
