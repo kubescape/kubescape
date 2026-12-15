@@ -840,7 +840,7 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 		pkgContext pkg.Context
 		syftSBOM   *sbom.SBOM
 	)
-	if len(s.sources) > 0 {
+	if len(s.sources) > 0 || options.LiteralImageRef {
 		packages, pkgContext, syftSBOM, err = provideFromRegistryWithGuard(ctx, userInput, creds, options, s.keychain)
 	} else {
 		packages, pkgContext, syftSBOM, err = pkg.Provide(userInput, getProviderConfig(creds, s.sources, options, s.keychain))
@@ -1288,6 +1288,17 @@ func NewScanServiceWithMatchersAndSources(distCfg distribution.Config, installCf
 		sources:            sources,
 		keychain:           newRegistryKeychain(),
 	}, nil
+}
+
+// NewScanServiceWithVulnerabilityProvider creates a Service backed by a caller-supplied
+// vulnerability provider while wiring the standard VEX client and registry keychain.
+func NewScanServiceWithVulnerabilityProvider(vp vulnerability.Provider, useDefaultMatchers bool) *Service {
+	return &Service{
+		vp:                 vp,
+		useDefaultMatchers: useDefaultMatchers,
+		vexClient:          NewVexClient(),
+		keychain:           newRegistryKeychain(),
+	}
 }
 
 // wrapDBLoadError adds a hint when the database update was skipped and the

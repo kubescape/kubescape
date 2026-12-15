@@ -1378,10 +1378,6 @@ func imageRegistryHost(imgName string) (string, bool) {
 	return imageRegistryHostWithSelectorMode(imgName, true)
 }
 
-func workloadImageRegistryHost(imgName string) (string, bool) {
-	return imageRegistryHostWithSelectorMode(imgName, false)
-}
-
 func imageRegistryHostWithSelectorMode(imgName string, allowSourceSelectors bool) (string, bool) {
 	imageReference := strings.TrimSpace(imgName)
 	if allowSourceSelectors {
@@ -1515,22 +1511,28 @@ func scanTargetForPlatform(
 	creds imagescan.RegistryCredentials,
 	vulnExceptions, sevExceptions []string,
 	platform string,
-	validateLocal bool,
+	allowSourceSelectors bool,
 ) (*cautils.ImageScanData, error) {
-	if validateLocal {
+	if allowSourceSelectors {
 		if err := validateLocalImageInput(img); err != nil {
 			return nil, err
 		}
-	}
-	if platform == "" {
-		return svc.Scan(ctx, img, creds, vulnExceptions, sevExceptions)
+		if platform == "" {
+			return svc.Scan(ctx, img, creds, vulnExceptions, sevExceptions)
+		}
 	}
 
 	platformSvc, ok := svc.(platformImageScanService)
 	if !ok {
-		return nil, fmt.Errorf("image scanner does not support target platform %q", platform)
+		if allowSourceSelectors || platform != "" {
+			return nil, fmt.Errorf("image scanner does not support target platform %q", platform)
+		}
+		return svc.Scan(ctx, img, creds, vulnExceptions, sevExceptions)
 	}
-	return platformSvc.ScanWithOptions(ctx, img, creds, vulnExceptions, sevExceptions, imagescan.ScanOptions{Platform: platform})
+	return platformSvc.ScanWithOptions(ctx, img, creds, vulnExceptions, sevExceptions, imagescan.ScanOptions{
+		Platform:        platform,
+		LiteralImageRef: !allowSourceSelectors,
+	})
 }
 
 func canonicalDockerAuthority(host string) string {

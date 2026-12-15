@@ -3,8 +3,12 @@ package core
 import (
 	"context"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 
+	grypepkg "github.com/anchore/grype/grype/pkg"
+	"github.com/anchore/grype/grype/vulnerability"
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -642,4 +646,101 @@ func (s *workloadSelectorMirrorScanService) Scan(_ context.Context, img string, 
 		return nil, assert.AnError
 	}
 	return &cautils.ImageScanData{Image: img}, nil
+}
+
+type stubCoreVulnProvider struct{}
+
+func (stubCoreVulnProvider) PackageSearchNames(grypepkg.Package) []string { return nil }
+func (stubCoreVulnProvider) FindVulnerabilities(...vulnerability.Criteria) ([]vulnerability.Vulnerability, error) {
+	return nil, nil
+}
+func (stubCoreVulnProvider) VulnerabilityMetadata(vulnerability.Reference) (*vulnerability.Metadata, error) {
+	return nil, nil
+}
+func (stubCoreVulnProvider) Close() error { return nil }
+
+type recordingLiteralOptionsScanService struct {
+	recorded []imagescan.ScanOptions
+}
+
+func (s *recordingLiteralOptionsScanService) Scan(context.Context, string, imagescan.RegistryCredentials, []string, []string) (*cautils.ImageScanData, error) {
+	return nil, assert.AnError
+}
+
+func (s *recordingLiteralOptionsScanService) ScanWithOptions(_ context.Context, img string, _ imagescan.RegistryCredentials, _, _ []string, options imagescan.ScanOptions) (*cautils.ImageScanData, error) {
+	s.recorded = append(s.recorded, options)
+	return &cautils.ImageScanData{Image: img}, nil
+}
+
+func TestWorkloadLiteralImageRefThroughRealScanner(t *testing.T) {
+	t.Run("ImageScanOrchestrator propagates LiteralImageRef=true to ScanWithOptions even without Platform", func(t *testing.T) {
+		for _, img := range []string{"sbom:1.0", "dir:1.0"} {
+			targets := mapset.NewSet(ImageScanTarget{Image: img})
+			jobs := buildWorkloadImageScanJobs(targets, nil, imagescan.RegistryCredentials{}, nil)
+			require.Len(t, jobs, 1)
+			assert.True(t, jobs[0].LiteralImageRef)
+
+			recSvc := &recordingLiteralOptionsScanService{}
+			orchestrator := NewImageScanOrchestrator(recSvc, 1)
+			results := orchestrator.ScanImages(context.Background(), jobs)
+			require.Len(t, results, 1)
+			require.NoError(t, results[0].Error)
+			require.Equal(t, []imagescan.ScanOptions{{Platform: "", LiteralImageRef: true}}, recSvc.recorded)
+		}
+	})
+
+	// Test the core/core -> imagescan.Service -> Grype boundary directly with a real
+	// *imagescan.Service for both missing and existing local SBOM files.
+	realSvc := imagescan.NewScanServiceWithVulnerabilityProvider(stubCoreVulnProvider{}, true)
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t.Run("missing local file reaches Grype when selectors enabled but bypasses Grype when LiteralImageRef=true", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		origWD, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(tmpDir))
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		_, cliErr := scanTargetForPlatform(cancelledCtx, realSvc, "sbom:1.0", imagescan.RegistryCredentials{}, nil, nil, "", true)
+		require.Error(t, cliErr)
+		assert.ErrorIs(t, cliErr, os.ErrNotExist, "CLI selector mode should reach Grype syftSBOMProvider and fail opening missing 1.0")
+
+		_, workloadErr := scanTargetForPlatform(cancelledCtx, realSvc, "sbom:1.0", imagescan.RegistryCredentials{}, nil, nil, "", false)
+		require.Error(t, workloadErr)
+		assert.ErrorIs(t, workloadErr, context.Canceled, "workload literal mode must bypass Grype syftSBOMProvider and hit registry provider")
+		assert.NotErrorIs(t, workloadErr, os.ErrNotExist)
+	})
+
+	t.Run("existing local SBOM file is read when selectors enabled but never read when LiteralImageRef=true", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		localSBOM := `{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "components": [
+    {
+      "type": "library",
+      "name": "local-sbom-package",
+      "version": "9.9.9",
+      "purl": "pkg:golang/example.com/local-sbom-package@9.9.9"
+    }
+  ]
+}`
+		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "1.0"), []byte(localSBOM), 0o600))
+		origWD, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(tmpDir))
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		cliData, cliErr := scanTargetForPlatform(cancelledCtx, realSvc, "sbom:1.0", imagescan.RegistryCredentials{}, nil, nil, "", true)
+		require.NoError(t, cliErr)
+		require.NotNil(t, cliData)
+		require.Len(t, cliData.Packages, 1)
+		assert.Equal(t, "local-sbom-package", cliData.Packages[0].Name)
+
+		workloadData, workloadErr := scanTargetForPlatform(cancelledCtx, realSvc, "sbom:1.0", imagescan.RegistryCredentials{}, nil, nil, "", false)
+		assert.Nil(t, workloadData)
+		require.ErrorIs(t, workloadErr, context.Canceled, "workload literal mode must ignore existing local file 1.0 and hit registry provider")
+	})
 }

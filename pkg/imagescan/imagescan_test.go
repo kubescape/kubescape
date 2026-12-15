@@ -4,10 +4,17 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,6 +41,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
+	containerregistryV1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -1606,17 +1614,9 @@ func TestRemovePackagesByOverlap(t *testing.T) {
 	assert.NotNil(t, filtered.Package(independentBin.ID()), "non-overlapping binary must be retained")
 }
 
-func TestProvideFromRegistryWithGuard_LayeredImageAndPlatformMismatch(t *testing.T) {
-	srv := httptest.NewTLSServer(registry.New())
-	defer srv.Close()
+func buildAlpineMuslTestImage(t *testing.T) containerregistryV1.Image {
+	t.Helper()
 
-	prevBase := registryBaseTransport
-	registryBaseTransport = func() *http.Transport {
-		return srv.Client().Transport.(*http.Transport).Clone()
-	}
-	t.Cleanup(func() { registryBaseTransport = prevBase })
-
-	// Build a single-platform linux/amd64 image with an Alpine APK DB layer.
 	var tarBuf bytes.Buffer
 	tw := tar.NewWriter(&tarBuf)
 	apkInstalled := "P:musl\nV:1.2.4-r2\nA:x86_64\n\n"
@@ -1643,6 +1643,20 @@ func TestProvideFromRegistryWithGuard_LayeredImageAndPlatformMismatch(t *testing
 	cf.Architecture = "amd64"
 	img, err = mutate.ConfigFile(img, cf)
 	require.NoError(t, err)
+	return img
+}
+
+func TestProvideFromRegistryWithGuard_LayeredImageAndPlatformMismatch(t *testing.T) {
+	srv := httptest.NewTLSServer(registry.New())
+	defer srv.Close()
+
+	prevBase := registryBaseTransport
+	registryBaseTransport = func() *http.Transport {
+		return srv.Client().Transport.(*http.Transport).Clone()
+	}
+	t.Cleanup(func() { registryBaseTransport = prevBase })
+
+	img := buildAlpineMuslTestImage(t)
 
 	host := strings.TrimPrefix(srv.URL, "https://")
 	imageRef := host + "/ns/layered:v1"
@@ -1668,4 +1682,191 @@ func TestProvideFromRegistryWithGuard_LayeredImageAndPlatformMismatch(t *testing
 	_, _, _, err = provideFromRegistryWithGuard(context.Background(), imageRef, RegistryCredentials{}, ScanOptions{Platform: "linux/arm64"}, nil)
 	var mismatchErr *image.ErrPlatformMismatch
 	require.ErrorAs(t, err, &mismatchErr)
+}
+
+func newOfflineTLSRegistryForHosts(t *testing.T, dnsNames []string, handler http.Handler) (*httptest.Server, *http.Transport) {
+	t.Helper()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: dnsNames[0]},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     dnsNames,
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	require.NoError(t, err)
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+	parsedCert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	pool := x509.NewCertPool()
+	pool.AddCert(parsedCert)
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	targetAddr := srv.Listener.Addr().String()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    pool,
+	}
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, targetAddr)
+	}
+	return srv, transport
+}
+
+func TestScanWithOptions_LiteralImageRefBypassesGrypeSelectors(t *testing.T) {
+	regHandler := registry.New()
+	var mu sync.Mutex
+	var requestedPaths []string
+	_, transport := newOfflineTLSRegistryForHosts(t,
+		[]string{"index.docker.io", "registry-1.docker.io"},
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			requestedPaths = append(requestedPaths, r.URL.Path)
+			mu.Unlock()
+			regHandler.ServeHTTP(w, r)
+		}),
+	)
+
+	prevBase := registryBaseTransport
+	registryBaseTransport = func() *http.Transport { return transport.Clone() }
+	t.Cleanup(func() { registryBaseTransport = prevBase })
+
+	img := buildAlpineMuslTestImage(t)
+	for _, refStr := range []string{"index.docker.io/library/sbom:1.0", "index.docker.io/library/dir:dir1"} {
+		parsedRef, err := name.ParseReference(refStr)
+		require.NoError(t, err)
+		require.NoError(t, remote.Write(parsedRef, img, remote.WithTransport(transport)))
+	}
+
+	const localCycloneDXSBOM = `{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "components": [
+    {
+      "type": "library",
+      "name": "local-sbom-package",
+      "version": "9.9.9",
+      "purl": "pkg:golang/example.com/local-sbom-package@9.9.9"
+    }
+  ]
+}`
+
+	svc := &Service{
+		vp:        stubVulnerabilityProvider{},
+		vexClient: NewVexClient(),
+		sources:   nil, // mirrors workload image scan Service (core/core/scan.go)
+	}
+
+	assertPkgNames := func(t *testing.T, data *cautils.ImageScanData) []string {
+		t.Helper()
+		names := make([]string, 0, len(data.Packages))
+		for _, p := range data.Packages {
+			names = append(names, p.Name)
+		}
+		return names
+	}
+
+	t.Run("missing local file fails in Grype selector mode but resolves registry image in literal mode", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		origWD, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(tmpDir))
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		mu.Lock()
+		requestedPaths = nil
+		mu.Unlock()
+
+		_, err = svc.ScanWithOptions(context.Background(), "sbom:1.0", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: false})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		mu.Lock()
+		assert.Empty(t, requestedPaths, "non-literal sbom:1.0 must fail opening local file without hitting registry")
+		mu.Unlock()
+
+		res, err := svc.ScanWithOptions(context.Background(), "sbom:1.0", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, "sbom:1.0", res.Image)
+		assert.Contains(t, assertPkgNames(t, res), "musl")
+		mu.Lock()
+		assert.Contains(t, requestedPaths, "/v2/library/sbom/manifests/1.0")
+		mu.Unlock()
+	})
+
+	t.Run("existing local SBOM file hijacks selector mode but literal mode pulls OCI registry image", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "1.0"), []byte(localCycloneDXSBOM), 0o600))
+		origWD, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(tmpDir))
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		mu.Lock()
+		requestedPaths = nil
+		mu.Unlock()
+
+		localRes, err := svc.ScanWithOptions(context.Background(), "sbom:1.0", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: false})
+		require.NoError(t, err)
+		assert.Contains(t, assertPkgNames(t, localRes), "local-sbom-package")
+		mu.Lock()
+		assert.Empty(t, requestedPaths, "CLI selector sbom:1.0 must still read local SBOM file")
+		mu.Unlock()
+
+		literalRes, err := svc.ScanWithOptions(context.Background(), "sbom:1.0", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.NoError(t, err)
+		pkgNames := assertPkgNames(t, literalRes)
+		assert.Contains(t, pkgNames, "musl")
+		assert.NotContains(t, pkgNames, "local-sbom-package", "literal mode must never ingest local SBOM file 1.0")
+		mu.Lock()
+		assert.Contains(t, requestedPaths, "/v2/library/sbom/manifests/1.0")
+		mu.Unlock()
+	})
+
+	t.Run("existing local directory is ignored when scanning dir:dir1 in literal mode", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		apkDir := filepath.Join(tmpDir, "dir1", "lib", "apk", "db")
+		require.NoError(t, os.MkdirAll(apkDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(apkDir, "installed"), []byte("P:local-dir-pkg\nV:2.0.0\nA:x86_64\n\n"), 0o600))
+		origWD, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(tmpDir))
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		mu.Lock()
+		requestedPaths = nil
+		mu.Unlock()
+
+		localRes, err := svc.ScanWithOptions(context.Background(), "dir:dir1", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: false})
+		require.NoError(t, err)
+		assert.Contains(t, assertPkgNames(t, localRes), "local-dir-pkg")
+		mu.Lock()
+		assert.Empty(t, requestedPaths, "CLI selector dir:dir1 must scan local directory")
+		mu.Unlock()
+
+		literalRes, err := svc.ScanWithOptions(context.Background(), "dir:dir1", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.NoError(t, err)
+		pkgNames := assertPkgNames(t, literalRes)
+		assert.Contains(t, pkgNames, "musl")
+		assert.NotContains(t, pkgNames, "local-dir-pkg")
+		mu.Lock()
+		assert.Contains(t, requestedPaths, "/v2/library/dir/manifests/dir1")
+		mu.Unlock()
+	})
 }
