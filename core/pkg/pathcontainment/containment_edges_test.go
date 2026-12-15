@@ -11,6 +11,7 @@ import (
 )
 
 func TestResolveBaseDir_CanonicalizesAndRejectsInvalidTargets(t *testing.T) {
+	skipOnWindowsSymlink(t)
 	root := t.TempDir()
 	realParent := filepath.Join(root, "real")
 	realChild := filepath.Join(realParent, "child")
