@@ -443,7 +443,8 @@ func buildImagePolicyReports(imageScanData []cautils.ImageScanData, clusterName 
 
 func imageVulnerabilityResult(cve imageprinter.CVE, platform string, timestamp metav1.Timestamp) policyReportResult {
 	result := policyReportResultFail
-	if cve.VexStatus == "not_affected" || cve.VexStatus == "fixed" {
+	vexStatus := strings.ToLower(strings.TrimSpace(cve.VexStatus))
+	if vexStatus == "not_affected" || vexStatus == "fixed" {
 		result = policyReportResultSkip
 	}
 
