@@ -834,3 +834,34 @@ func TestBuildResourceDesignators_NamespaceSelector(t *testing.T) {
 		})
 	}
 }
+
+type nilListDynamicClient struct {
+	dynamic.Interface
+	listFunc func(context.Context, metav1.ListOptions) (*unstructured.UnstructuredList, error)
+}
+
+func (c *nilListDynamicClient) Resource(resource schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	return &nilListDynamicResource{listFunc: c.listFunc}
+}
+
+type nilListDynamicResource struct {
+	dynamic.NamespaceableResourceInterface
+	listFunc func(context.Context, metav1.ListOptions) (*unstructured.UnstructuredList, error)
+}
+
+func (r *nilListDynamicResource) List(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+	return r.listFunc(ctx, opts)
+}
+
+func TestCRDExceptionsGetter_NilListPage(t *testing.T) {
+	client := &nilListDynamicClient{
+		listFunc: func(context.Context, metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+			return nil, nil
+		},
+	}
+
+	getter := NewCRDExceptionsGetterWithClients(client, nil)
+	policies, err := getter.GetExceptions(context.Background(), "cluster-a")
+	require.NoError(t, err)
+	assert.Empty(t, policies)
+}
