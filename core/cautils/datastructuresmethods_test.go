@@ -2,14 +2,17 @@ package cautils
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/opa-utils/reporthandling"
+	"github.com/kubescape/opa-utils/reporthandling/apis"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -753,4 +756,126 @@ func TestShouldSkipRuleWithWarned_NilWarnedMap(t *testing.T) {
 		assert.True(t, ShouldSkipRuleWithWarned(reporthandling.Control{}, ruleNonStringUntil, reporthandling.ScopeCluster, nil))
 		assert.True(t, ShouldSkipRuleWithWarned(reporthandling.Control{}, ruleNonStringFrom, reporthandling.ScopeCluster, nil))
 	})
+}
+
+func TestCheckRequestedControlsScope(t *testing.T) {
+	control := func(id string, matches ...reporthandling.ScanningScopeType) reporthandling.Control {
+		c := reporthandling.Control{ControlID: id, Rules: []reporthandling.PolicyRule{{PortalBase: armotypes.PortalBase{Name: "rule-" + id}}}}
+		if matches != nil {
+			c.ScanningScope = &reporthandling.ScanningScope{Matches: matches}
+		}
+		return c
+	}
+	eks := control("C-EKS", reporthandling.ScopeCloudEKS)
+	multi := control("C-MULTI", reporthandling.ScopeCloudAKS, reporthandling.ScopeCloudGKE)
+	cluster := control("C-CLUSTER", reporthandling.ScopeCluster)
+	unscoped := control("C-UNSCOPED")
+	emptyScope := control("C-EMPTY")
+	emptyScope.ScanningScope = &reporthandling.ScanningScope{}
+	manual := control("C-MANUAL", reporthandling.ScopeCloudAKS)
+	manual.Attributes = map[string]any{reporthandling.ActionRequiredAttribute: string(apis.SubStatusManualReview)}
+
+	requested := func(controls ...reporthandling.Control) []reporthandling.Framework {
+		return []reporthandling.Framework{{Controls: controls}}
+	}
+	named := reporthandling.Framework{PortalBase: armotypes.PortalBase{Name: "cis"}, Controls: []reporthandling.Control{eks, cluster}}
+
+	tests := []struct {
+		name         string
+		frameworks   []reporthandling.Framework
+		fileScan     bool
+		provider     string
+		scanAll      bool
+		wantWarnings []string
+		wantErr      string
+	}{
+		{name: "no policies"},
+		{name: "in scope", frameworks: requested(cluster, unscoped, emptyScope)},
+		{name: "in scope on its cloud provider", frameworks: requested(eks), provider: "EKS"},
+		{
+			name:         "one of several is out of scope",
+			frameworks:   requested(eks, cluster),
+			wantWarnings: []string{`control C-EKS applies only to scope EKS, this target is scanned as "cluster": skipped`},
+		},
+		{
+			name:       "none apply",
+			frameworks: requested(eks, multi),
+			wantWarnings: []string{
+				`control C-EKS applies only to scope EKS, this target is scanned as "cluster": skipped`,
+				`control C-MULTI applies only to scope AKS, GKE, this target is scanned as "cluster": skipped`,
+			},
+			wantErr: `none of the requested controls apply to this target, which is scanned as "cluster": C-EKS (EKS), C-MULTI (AKS, GKE)`,
+		},
+		{
+			name:         "cluster control on a file scan",
+			frameworks:   requested(cluster),
+			fileScan:     true,
+			wantWarnings: []string{`control C-CLUSTER applies only to scope cluster, this target is scanned as "file": skipped`},
+			wantErr:      `none of the requested controls apply to this target, which is scanned as "file": C-CLUSTER (cluster)`,
+		},
+		{name: "manual review control stays in the report", frameworks: requested(manual, cluster)},
+		{
+			name:       "manual review control alone",
+			frameworks: requested(manual),
+			wantErr:    `none of the requested controls apply to this target, which is scanned as "cluster": C-MANUAL (AKS)`,
+		},
+		{name: "named framework is silent", frameworks: []reporthandling.Framework{named}},
+		{
+			name:         "named framework keeps the scan going",
+			frameworks:   append(requested(eks), named),
+			wantWarnings: []string{`control C-EKS applies only to scope EKS, this target is scanned as "cluster": skipped`},
+		},
+		{name: "scan all is silent", frameworks: requested(eks), scanAll: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, err := os.Create(filepath.Join(t.TempDir(), "log"))
+			require.NoError(t, err)
+			defer f.Close()
+			prev := logger.L().GetWriter()
+			logger.L().SetWriter(f)
+			defer logger.L().SetWriter(prev)
+
+			session := &OPASessionObj{Metadata: &reporthandlingv2.Metadata{}, Policies: tt.frameworks}
+			if !tt.fileScan {
+				session.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{}
+				if tt.provider != "" {
+					session.Metadata.ContextMetadata.ClusterContextMetadata.CloudMetadata = &reporthandlingv2.CloudMetadata{CloudProvider: apis.CloudProviderName(tt.provider)}
+				}
+			}
+
+			err = CheckRequestedControlsScope(context.Background(), session, &ScanInfo{ScanAll: tt.scanAll})
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, f.Sync())
+			b, err := os.ReadFile(f.Name())
+			require.NoError(t, err)
+			log := string(b)
+			assert.Equal(t, len(tt.wantWarnings), strings.Count(log, "applies only to scope"), log)
+			for _, want := range tt.wantWarnings {
+				assert.Contains(t, log, want)
+			}
+
+			// The warnings must name exactly the requested controls Policies.Set drops.
+			if tt.scanAll {
+				return
+			}
+			for _, framework := range tt.frameworks {
+				if framework.Name != "" {
+					continue
+				}
+				policies := NewPolicies()
+				policies.Set([]reporthandling.Framework{framework}, nil, GetScanningScope(session.Metadata.ContextMetadata))
+				for _, c := range framework.Controls {
+					_, kept := policies.Controls[c.ControlID]
+					assert.Equal(t, !kept, strings.Contains(log, "control "+c.ControlID+" applies"), c.ControlID)
+				}
+			}
+		})
+	}
 }
