@@ -168,7 +168,11 @@ func (lc *LocalConfig) LoadError() error {
 	if lc == nil || lc.loadErr == nil {
 		return nil
 	}
-	return fmt.Errorf("%w: %s: %w; fix or remove the file (kubescape config delete removes it) and try again", ErrCachedConfigUnreadable, ConfigFileFullPath(), lc.loadErr)
+	return unreadableConfigError(lc.loadErr)
+}
+
+func unreadableConfigError(loadErr error) error {
+	return fmt.Errorf("%w: %s: %w; fix or remove the file (kubescape config delete removes it) and try again", ErrCachedConfigUnreadable, ConfigFileFullPath(), loadErr)
 }
 
 // NewLocalConfigFromCache loads only the saved local configuration.
@@ -258,6 +262,9 @@ func (lc *LocalConfig) UpdateCachedConfig() error {
 	if lc == nil || lc.configObj == nil {
 		return errors.New("uninitialized local config")
 	}
+	if err := lc.LoadError(); err != nil {
+		return err
+	}
 	logger.L().Debug("updating cached config", helpers.Interface("configObj", lc.configObj))
 	return updateConfigFile(lc.configObj)
 }
@@ -289,6 +296,8 @@ type ClusterConfig struct {
 	k8s                *k8sinterface.KubernetesApi
 	configObj          *ConfigObj
 	configMapNamespace string
+	// loadErr is why the saved config file could not be read, if it exists but was not loaded.
+	loadErr error
 }
 
 func NewClusterConfig(ctx context.Context, k8s *k8sinterface.KubernetesApi, accountID, accessKey, clusterName, customClusterName string) *ClusterConfig {
@@ -301,6 +310,7 @@ func NewClusterConfig(ctx context.Context, k8s *k8sinterface.KubernetesApi, acco
 	// first, load from file
 	if existsConfigFile() { // get from file
 		if err := loadConfigFromFile(c.configObj); err != nil {
+			c.loadErr = err
 			logger.L().Warning("failed to load cached config file, its saved settings are ignored", helpers.String("path", ConfigFileFullPath()), helpers.Error(err))
 		}
 	}
@@ -380,6 +390,9 @@ func (c *ClusterConfig) GetAccessKey() string {
 func (c *ClusterConfig) UpdateCachedConfig() error {
 	if c == nil || c.configObj == nil {
 		return errors.New("uninitialized cluster config")
+	}
+	if c.loadErr != nil {
+		return unreadableConfigError(c.loadErr)
 	}
 	logger.L().Debug("updating cached config", helpers.Interface("configObj", c.configObj))
 	return updateConfigFile(c.configObj)

@@ -791,6 +791,8 @@ func TestViewCachedConfig_EmptyTextSaysNothingIsSet(t *testing.T) {
 		var output bytes.Buffer
 		require.NoError(t, ks.ViewCachedConfig(&metav1.ViewConfig{Writer: &output}))
 		assert.Equal(t, "clusterName: dev\n", output.String())
+	})
+}
 
 func TestCachedConfigUpdatesRefuseAnUnreadableFile(t *testing.T) {
 	const unreadable = `{"accountID":"11111111-2222-3333-4444-555555555555","accessKey":"keep-me",}`
