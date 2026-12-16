@@ -2368,6 +2368,12 @@ func TestCollectAndProcessResourcesWithStreaming_RequestedControlsScope(t *testi
 	mockHandler, err = run(eksControl, reporthandling.Control{ControlID: "C-0016"})
 	require.NoError(t, err)
 	assert.NotNil(t, mockHandler.passedCtx, "streaming must start when one requested control applies")
+
+	manualControl := eksControl
+	manualControl.Attributes = map[string]any{reporthandling.ActionRequiredAttribute: string(apis.SubStatusManualReview)}
+	mockHandler, err = run(manualControl)
+	require.NoError(t, err)
+	assert.NotNil(t, mockHandler.passedCtx, "streaming must start for a manual review control, which is reported in every scope")
 }
 
 func TestCollectAndProcessResourcesWithStreaming_CancelsProducerContext(t *testing.T) {

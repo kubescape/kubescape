@@ -217,24 +217,30 @@ func isControlFitToScanScope(control reporthandling.Control, scanScopeMatches re
 
 // CheckRequestedControlsScope warns about every control the user named that
 // Policies.Set drops because it does not apply to the scan target, and returns
-// an error when none of the named controls apply. Call it once the cluster
+// an error when nothing that was requested can be reported. Call it once the cluster
 // metadata is collected: the scanning scope depends on the cloud provider.
 func CheckRequestedControlsScope(ctx context.Context, sessionObj *OPASessionObj, scanInfo *ScanInfo) error {
 	if scanInfo.ScanAll { // the controls were listed by Kubescape, not named by the user
 		return nil
 	}
 	scanningScope := GetScanningScope(sessionObj.Metadata.ContextMetadata)
+	// Policies.Set keeps manual review controls in the report in every scope
+	isReported := func(control reporthandling.Control) bool {
+		return isControlFitToScanScope(control, scanningScope) || control.GetActionRequiredAttribute() == string(apis.SubStatusManualReview)
+	}
 	var outOfScope []string
 	applicable := false
 	for _, framework := range sessionObj.Policies {
 		// Controls requested by ID are grouped in a framework without a name.
 		// Out-of-scope controls inside a named framework are expected.
 		if framework.Name != "" {
-			applicable = true
+			if isFrameworkFitToScanScope(framework, scanningScope) && slices.ContainsFunc(framework.Controls, isReported) {
+				applicable = true
+			}
 			continue
 		}
 		for _, control := range framework.Controls {
-			if isControlFitToScanScope(control, scanningScope) {
+			if isReported(control) {
 				applicable = true
 				continue
 			}
@@ -244,10 +250,7 @@ func CheckRequestedControlsScope(ctx context.Context, sessionObj *OPASessionObj,
 			}
 			controlScope := strings.Join(matches, ", ")
 			outOfScope = append(outOfScope, fmt.Sprintf("%s (%s)", control.ControlID, controlScope))
-			// Policies.Set keeps manual review controls in the report in every scope
-			if control.GetActionRequiredAttribute() != string(apis.SubStatusManualReview) {
-				logger.L().Ctx(ctx).Warning(fmt.Sprintf("control %s applies only to scope %s, this target is scanned as %q: skipped", control.ControlID, controlScope, scanningScope))
-			}
+			logger.L().Ctx(ctx).Warning(fmt.Sprintf("control %s applies only to scope %s, this target is scanned as %q: skipped", control.ControlID, controlScope, scanningScope))
 		}
 	}
 	if len(outOfScope) > 0 && !applicable {

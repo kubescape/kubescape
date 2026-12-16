@@ -779,6 +779,10 @@ func TestCheckRequestedControlsScope(t *testing.T) {
 		return []reporthandling.Framework{{Controls: controls}}
 	}
 	named := reporthandling.Framework{PortalBase: armotypes.PortalBase{Name: "cis"}, Controls: []reporthandling.Control{eks, cluster}}
+	eksFramework := named
+	eksFramework.ScanningScope = &reporthandling.ScanningScope{Matches: []reporthandling.ScanningScopeType{reporthandling.ScopeCloudEKS}}
+	noneApply := named
+	noneApply.Controls = []reporthandling.Control{eks}
 
 	tests := []struct {
 		name         string
@@ -814,10 +818,11 @@ func TestCheckRequestedControlsScope(t *testing.T) {
 			wantErr:      `none of the requested controls apply to this target, which is scanned as "file": C-CLUSTER (cluster)`,
 		},
 		{name: "manual review control stays in the report", frameworks: requested(manual, cluster)},
+		{name: "manual review control alone stays in the report", frameworks: requested(manual)},
 		{
-			name:       "manual review control alone",
-			frameworks: requested(manual),
-			wantErr:    `none of the requested controls apply to this target, which is scanned as "cluster": C-MANUAL (AKS)`,
+			name:         "manual review control keeps the scan going",
+			frameworks:   requested(eks, manual),
+			wantWarnings: []string{`control C-EKS applies only to scope EKS, this target is scanned as "cluster": skipped`},
 		},
 		{name: "named framework is silent", frameworks: []reporthandling.Framework{named}},
 		{
@@ -825,6 +830,19 @@ func TestCheckRequestedControlsScope(t *testing.T) {
 			frameworks:   append(requested(eks), named),
 			wantWarnings: []string{`control C-EKS applies only to scope EKS, this target is scanned as "cluster": skipped`},
 		},
+		{
+			name:         "named framework out of scope does not count",
+			frameworks:   append(requested(eks), eksFramework),
+			wantWarnings: []string{`control C-EKS applies only to scope EKS, this target is scanned as "cluster": skipped`},
+			wantErr:      `none of the requested controls apply to this target, which is scanned as "cluster": C-EKS (EKS)`,
+		},
+		{
+			name:         "named framework without applicable controls does not count",
+			frameworks:   append(requested(eks), noneApply),
+			wantWarnings: []string{`control C-EKS applies only to scope EKS, this target is scanned as "cluster": skipped`},
+			wantErr:      `none of the requested controls apply to this target, which is scanned as "cluster": C-EKS (EKS)`,
+		},
+		{name: "named frameworks alone are silent when nothing applies", frameworks: []reporthandling.Framework{eksFramework, noneApply}},
 		{name: "scan all is silent", frameworks: requested(eks), scanAll: true},
 	}
 
