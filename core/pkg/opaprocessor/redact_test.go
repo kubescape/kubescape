@@ -770,3 +770,30 @@ func TestRemoveData_RedactsPodTemplateVolumeSecrets(t *testing.T) {
 	assert.Equal(t, "https://bot:XXXXXX@git.example.com/org/app.git", volumes[0].(map[string]any)["gitRepo"].(map[string]any)["repository"])
 	assert.Equal(t, map[string]any{"username": "svc", "password": "XXXXXX", "token": "XXXXXX", "readonly": "false"}, volumes[1].(map[string]any)["flexVolume"].(map[string]any)["options"])
 }
+
+func TestRedactShellContinuations(t *testing.T) {
+	const continuation = "\\\n"
+	tests := []struct {
+		name, input, want string
+	}{
+		{"pending curl user", "curl -u " + continuation + "  user:" + fake + " https://example.com/", "curl -u " + continuation + "  user:XXXXXX https://example.com/"},
+		{"pending quoted password", "app --password " + continuation + "  '-" + fake + "' --port 80", "app --password " + continuation + "  XXXXXX --port 80"},
+		{"split client and flag", "cu" + continuation + "rl --us" + continuation + "er user:" + fake, "cu" + continuation + "rl --us" + continuation + "er user:XXXXXX"},
+		{"split double quoted value", "curl -u \"user:fa" + continuation + "ke\" --verbose", "curl -u \"user:XXXXXX\" --verbose"},
+		{"literal single quoted continuation", "app --password 'true" + continuation + "' --verbose", "app --password XXXXXX --verbose"},
+		{"preserve ordinary words", "echo a" + continuation + "b \"c" + continuation + "d\" 'e" + continuation + "f'", "echo a" + continuation + "b \"c" + continuation + "d\" 'e" + continuation + "f'"},
+		{"real newline after continuation", "curl -u " + continuation + "\necho ready", "curl -u " + continuation + "\necho ready"},
+		{"semicolon after continuation", "curl -u " + continuation + "; echo ready", "curl -u " + continuation + "; echo ready"},
+		{"pipe after continuation", "curl -u " + continuation + "| echo ready", "curl -u " + continuation + "| echo ready"},
+		{"ampersand after continuation", "curl -u " + continuation + "&& echo ready", "curl -u " + continuation + "&& echo ready"},
+		{"escaped backslash then newline", "echo path\\\\\napp --password " + fake, "echo path\\\\\napp --password XXXXXX"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			argv := []string{"sh", "-c", tc.input}
+			redactCommandLine(argv)
+			t.Logf("sanitized synthetic command: %q", argv[2])
+			assert.Equal(t, tc.want, argv[2])
+		})
+	}
+}
