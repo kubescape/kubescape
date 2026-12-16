@@ -2,6 +2,9 @@ package rbacgraph
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -24,7 +27,14 @@ func wideRewriteIndex(width int) *Index {
 
 func TestAnalyzeEscalationWidePendingRewrite(t *testing.T) {
 	const width = 128
-	result := wideRewriteIndex(width).AnalyzeEscalation(sa("dev", "start"))
+	// The initial subject and every reachable account run once. Only the
+	// initial subject needs a second visit after the rewrite is learned.
+	originalBudget := maxEscalationHops
+	t.Cleanup(func() { maxEscalationHops = originalBudget })
+	index := wideRewriteIndex(width)
+	start := sa("dev", "start")
+	maxEscalationHops = width + 3
+	result := index.AnalyzeEscalation(start)
 	if result.ClusterAdmin || result.Truncated || len(result.Reached) != width+1 {
 		t.Fatalf("admin=%t truncated=%t reached=%d, want false, false, %d", result.ClusterAdmin, result.Truncated, len(result.Reached), width+1)
 	}
@@ -37,6 +47,45 @@ func TestAnalyzeEscalationWidePendingRewrite(t *testing.T) {
 			t.Fatalf("path %d = %+v, want direct path to %+v", i, path, want)
 		}
 	}
+
+	maxEscalationHops--
+	if !index.AnalyzeEscalation(start).Truncated {
+		t.Fatal("expected truncation with one fewer hop than the exact budget")
+	}
+}
+
+// A source-level guard catches reintroduction of the original linear scan
+// independently of timing and of the observable traversal result.
+func TestAnalyzeEscalationDoesNotScanPendingQueue(t *testing.T) {
+	files := token.NewFileSet()
+	file, err := parser.ParseFile(files, "closure.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "AnalyzeEscalation" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok || len(call.Args) == 0 {
+				return true
+			}
+			fn, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || fn.Sel.Name != "Contains" {
+				return true
+			}
+			pkg, isPackage := fn.X.(*ast.Ident)
+			queue, isQueue := call.Args[0].(*ast.Ident)
+			if isPackage && pkg.Name == "slices" && isQueue && queue.Name == "worklist" {
+				t.Errorf("%s: linear pending-queue membership check", files.Position(call.Pos()))
+			}
+			return true
+		})
+		return
+	}
+	t.Fatal("AnalyzeEscalation declaration not found")
 }
 
 func BenchmarkAnalyzeEscalationWidePendingRewrite(b *testing.B) {
