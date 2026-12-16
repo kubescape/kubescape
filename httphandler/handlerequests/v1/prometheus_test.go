@@ -715,3 +715,74 @@ func TestSplitAndTrim(t *testing.T) {
 		})
 	}
 }
+
+func TestMetrics_ContentTypeAndErrorResponses(t *testing.T) {
+	t.Run("200 OK sets Prometheus text Content-Type", func(t *testing.T) {
+		withTempOutputDirs(t)
+
+		defer func(o scanner) { scanImpl = o }(scanImpl)
+		scanImpl = func(_ context.Context, scanInfo *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+			resolved, _ := printer.ResolveOutputFile(printer.PrometheusFormat, scanInfo.Output, "")
+			require.NoError(t, os.WriteFile(resolved, []byte("# HELP kubescape_score score\nkubescape_score 100\n"), 0o600))
+			return nil, nil
+		}
+
+		h := NewHTTPHandler(false)
+		t.Cleanup(func() {
+			require.NoError(t, h.Shutdown(context.Background(), time.Second))
+		})
+
+		rq := httptest.NewRequest(http.MethodGet, "/v1/metrics", nil)
+		w := httptest.NewRecorder()
+		h.Metrics(w, rq)
+
+		resp := w.Result()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "text/plain; version=0.0.4; charset=utf-8", resp.Header.Get("Content-Type"))
+		assert.Contains(t, w.Body.String(), "kubescape_score 100")
+	})
+
+	t.Run("500 scan error sets JSON Content-Type", func(t *testing.T) {
+		withTempOutputDirs(t)
+
+		defer func(o scanner) { scanImpl = o }(scanImpl)
+		scanImpl = func(_ context.Context, _ *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+			return nil, fmt.Errorf("scan boom")
+		}
+
+		h := NewHTTPHandler(false)
+		t.Cleanup(func() {
+			require.NoError(t, h.Shutdown(context.Background(), time.Second))
+		})
+
+		rq := httptest.NewRequest(http.MethodGet, "/v1/metrics", nil)
+		w := httptest.NewRecorder()
+		h.Metrics(w, rq)
+
+		resp := w.Result()
+		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	})
+
+	t.Run("500 missing metrics file sets JSON Content-Type", func(t *testing.T) {
+		withTempOutputDirs(t)
+
+		defer func(o scanner) { scanImpl = o }(scanImpl)
+		scanImpl = func(_ context.Context, _ *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+			return &reporthandlingv2.PostureReport{}, nil
+		}
+
+		h := NewHTTPHandler(false)
+		t.Cleanup(func() {
+			require.NoError(t, h.Shutdown(context.Background(), time.Second))
+		})
+
+		rq := httptest.NewRequest(http.MethodGet, "/v1/metrics", nil)
+		w := httptest.NewRecorder()
+		h.Metrics(w, rq)
+
+		resp := w.Result()
+		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	})
+}
