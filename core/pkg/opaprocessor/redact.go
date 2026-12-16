@@ -380,7 +380,7 @@ func redactShell(script string) string {
 	var state argState
 	for _, span := range shellWords(script) {
 		// A new command in a list or pipeline runs another client.
-		if strings.ContainsAny(script[last:span[0]], ";&|\n") {
+		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
 		}
 		raw := script[span[0]:span[1]]
@@ -416,6 +416,25 @@ func redactShell(script string) string {
 // of command lists and pipelines.
 const shellSeparators = " \t\n;&|"
 
+func isShellContinuation(s string, i int) bool {
+	return s[i] == '\\' && i+1 < len(s) && s[i+1] == '\n'
+}
+
+// shellCommandBoundary checks the gap between words for a real separator.
+func shellCommandBoundary(gap string) bool {
+	for i := 0; i < len(gap); i++ {
+		if isShellContinuation(gap, i) {
+			i++
+			continue
+		}
+		switch gap[i] {
+		case ';', '&', '|', '\n':
+			return true
+		}
+	}
+	return false
+}
+
 // shellWords splits script on unquoted separators and returns the byte span
 // of each word. Quotes and backslash escapes are kept inside the word.
 func shellWords(script string) [][2]int {
@@ -429,6 +448,9 @@ func shellWords(script string) [][2]int {
 			if c == '\'' {
 				quote = 0
 			}
+		case isShellContinuation(script, i):
+			// A continuation alone does not start a shell word.
+			i++
 		case c == '\\':
 			if start < 0 {
 				start = i
@@ -470,6 +492,9 @@ func shellUnquote(word string) string {
 				quote = 0
 				continue
 			}
+		case isShellContinuation(word, i):
+			i++
+			continue
 		case c == '\\' && i+1 < len(word):
 			i++
 			c = word[i]
