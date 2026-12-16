@@ -1842,11 +1842,14 @@ a line break or a quotation mark follows the marker, because `kubescape scan
 --encrypt` never writes one there. Decryption still fails if the text starts
 with a recognizable nonce, comma, and encrypted body, even if the value has
 spaces or line breaks or is missing its closing bracket. It also fails for a
-value that was cut off early, as long as only line breaks, or spaces around the
-comma, were added inside it. With spaces next to the comma, the nonce also has to
-contain a digit, `+` or `/`, so that a long word before a comma is kept. More
-heavily damaged values can look like ordinary text and be kept. Ciphertext
-directly after the marker still fails decryption.
+value that was cut off early, including when the short body ends with a closing
+bracket. With spaces next to the comma, an intact nonce must contain a digit,
+`+` or `/`, which preserves prose containing a long word before a comma. A
+nonce split by spaces or tabs can also match when it still has 16 base64
+characters and the comma directly joins it to a short base64 body. Without a
+complete authentication tag, plaintext with the same shape can be rejected
+and more heavily damaged values can be kept as text. Ciphertext directly
+after the marker still fails decryption.
 These rules apply to fields the command does not restore. In a field it does
 restore, such as an error or reason in `scanCoverage`, text with the marker can
 still make decryption fail.
