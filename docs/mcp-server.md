@@ -332,7 +332,9 @@ The assessment is made from the workload object as it is stored. For a controlle
 
 #### `top_vulnerabilities`
 
-Answer "what are the worst CVEs in the cluster?" from the vulnerability reports Kubescape has already stored. The tool returns one item per CVE, over every workload that has a report, and is read-only: it never starts a scan. `what_to_fix_first` ranks workloads; this tool ranks CVEs.
+Answer "what are the worst CVEs in the cluster?" from the vulnerability reports Kubescape has already stored. The tool returns one item per CVE, across workloads it can associate with stored reports, and is read-only: it never starts a scan. `what_to_fix_first` ranks workloads; this tool ranks CVEs.
+
+If the tool cannot list `VulnerabilityManifestSummary` objects, it can still return a successful response with a `warnings` entry. Workloads with only an image report are omitted because their reports cannot be linked to them. Clients should check `warnings` on every page and surface this warning as partial coverage. `counts` and `total` describe the available matches, and `truncated` and `next_offset` paginate those matches. Even `truncated: false` can accompany partial coverage. If complete coverage is required, restore access to the summaries and rerun from `offset: 0`.
 
 Items are ordered by severity, then by how many workloads load the vulnerable package at runtime, then by how many workloads have the CVE, fixable first, and then by ID, so the order is the same on every call. A CVE that one source rates Critical and another High is Critical. The findings, and whether each package is loaded (`yes`, `no` or `unknown`), are read as `what_to_fix_first` reads them (see below). A workload that has the CVE in several packages counts once, with the most certain value among them: `yes`, then `unknown`, then `no`. An item's `loaded` is the most certain value among its workloads.
 
