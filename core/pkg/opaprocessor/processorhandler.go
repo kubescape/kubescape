@@ -1019,7 +1019,7 @@ func (opap *OPAProcessor) filterControlsWithMatcherEvidence(
 			if progressListener != nil {
 				progressListener.ProgressJob(1, fmt.Sprintf("Control: %s (skipped)", id))
 			}
-			reason := fmt.Sprintf("whole-cluster control %s skipped: no Match or DynamicMatch declared for projected evaluation (policy: %s)", id, policy)
+			reason := fmt.Sprintf("whole-cluster control skipped: no Match or DynamicMatch declared for projected evaluation (policy: %s)", policy)
 			opap.skippedWholeClusterControls[id] = reason
 			opap.setControlStatus(id, &apis.StatusInfo{
 				InnerStatus: apis.StatusSkipped,
@@ -1054,7 +1054,7 @@ func (opap *OPAProcessor) evaluateWholeClusterControls(
 			if progressListener != nil {
 				progressListener.ProgressJob(1, fmt.Sprintf("Control: %s (skipped)", id))
 			}
-			reason := fmt.Sprintf("whole-cluster control %s skipped by execution policy (policy: %s)", id, policy)
+			reason := fmt.Sprintf("whole-cluster control skipped by execution policy (policy: %s)", policy)
 			if opap.skippedWholeClusterControls == nil {
 				opap.skippedWholeClusterControls = make(map[string]string)
 			}
