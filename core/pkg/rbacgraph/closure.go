@@ -171,7 +171,13 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 	unboundedSeen := map[unboundedKey]bool{}
 	pathTo := map[Subject][]EscalationEdge{}
 	provenanceTo := map[Subject][]EscalationEdge{}
-	visited := map[Subject]bool{start: true}
+	// Keep queue membership and discovery in the same per-subject map.
+	const (
+		subjectUnseen uint8 = iota
+		subjectSeen
+		subjectPending
+	)
+	subjectState := map[Subject]uint8{start: subjectPending}
 	var order []Subject
 	var unbounded []UnboundedFinding
 	var granted []GrantedFinding
@@ -189,6 +195,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 		}
 		s := worklist[0]
 		worklist = worklist[1:]
+		subjectState[s] = subjectSeen
 
 		// A rewrite can benefit identities reached before or after its owner.
 		// Revisit known identities only when a genuinely new target is learned.
@@ -207,7 +214,8 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 		}
 		if learnedRewrite {
 			for _, known := range append([]Subject{start}, order...) {
-				if known != s && !slices.Contains(worklist, known) {
+				if known != s && subjectState[known] != subjectPending {
+					subjectState[known] = subjectPending
 					worklist = append(worklist, known)
 				}
 			}
@@ -225,16 +233,16 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 					pathTo[t] = append(append([]EscalationEdge{}, pathTo[s]...), e)
 					provenanceTo[t] = append(slices.Clone(baseProv), e)
 					clusterAdminPath = &EscalationPath{From: start, Edges: slices.Clone(provenanceTo[t])}
-					if !visited[t] {
-						visited[t] = true
+					if subjectState[t] == subjectUnseen {
+						subjectState[t] = subjectSeen
 						order = append(order, t)
 					}
 					break
 				}
-				if visited[t] {
+				if subjectState[t] != subjectUnseen {
 					continue
 				}
-				visited[t] = true
+				subjectState[t] = subjectPending
 				order = append(order, t)
 				pathTo[t] = append(append([]EscalationEdge{}, pathTo[s]...), e)
 				provenanceTo[t] = append(slices.Clone(baseProv), e)
@@ -307,6 +315,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 			}
 		}
 		if grew && !clusterAdmin {
+			subjectState[s] = subjectPending
 			worklist = append(worklist, s)
 		}
 	}

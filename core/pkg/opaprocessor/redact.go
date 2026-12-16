@@ -20,6 +20,10 @@ var (
 	// setting or a reference, not the secret itself.
 	nonSecretNameSuffix = regexp.MustCompile(`[-_.](file|path|dir|name|ttl|expiration|lifetime|duration)$`)
 
+	// A data source name, as in --data-source-name, is a DSN with its password
+	// despite the -name ending.
+	dataSourceNamePattern = regexp.MustCompile(`(^|[-_.])data[-_.]source[-_.]name$`)
+
 	// The password in scheme://user:password@host. The user and the password
 	// may contain '@', so it runs to the last '@' before the path, query or
 	// fragment. A double quote ends the URL, as in a JSON value.
@@ -31,6 +35,9 @@ var (
 
 	assignmentNamePattern = regexp.MustCompile(`^-{0,2}[A-Za-z_][A-Za-z0-9_.-]*$`)
 	headerPattern         = regexp.MustCompile(`^([A-Za-z0-9_-]+):\s*\S`)
+
+	// What a flag looks like: --debug, --port=80, -v, - or --.
+	flagPattern = regexp.MustCompile(`^(--?|-[A-Za-z]|--[A-Za-z][A-Za-z0-9._-]*(=.*)?)$`)
 
 	secretHeaders = map[string]struct{}{
 		"authorization":       {},
@@ -46,7 +53,7 @@ func isBool(value string) bool {
 
 func isSecretName(name string) bool {
 	name = strings.ToLower(strings.TrimLeft(name, "-"))
-	return secretNamePattern.MatchString(name) && !nonSecretNameSuffix.MatchString(name)
+	return dataSourceNamePattern.MatchString(name) || secretNamePattern.MatchString(name) && !nonSecretNameSuffix.MatchString(name)
 }
 
 // isSecretFlag reports whether word is a flag such as --password whose value
@@ -60,8 +67,11 @@ func isSecretHeader(name string) bool {
 	return ok || isSecretName(name)
 }
 
+// isFlagValue reports whether word, coming after a secret flag, is its value.
+// A value may start with '-', as -s3cret does, so only words that look like a
+// flag are kept. A secret shaped like a long flag (--abc) is still kept.
 func isFlagValue(word string) bool {
-	return !strings.HasPrefix(word, "-") && !isBool(word)
+	return !flagPattern.MatchString(word) && !isBool(word)
 }
 
 // redactWord masks the secret part of a single argument: the value of a
@@ -575,6 +585,34 @@ func redactAnnotations(workload workloadinterface.IWorkload) {
 				annotations[key] = redactedValue
 			} else if ok {
 				annotations[key] = redactURLPasswords(v)
+			}
+		}
+	}
+}
+
+// redactVolumes masks the inline credentials a pod volume can carry: the
+// password in a gitRepo volume's URL and the secret-named options of a
+// flexVolume, such as a CIFS driver's password. The options are strings, so
+// a "true" or "false" password is masked too.
+func redactVolumes(workload workloadinterface.IWorkload) {
+	raw, ok := workloadinterface.InspectMap(workload.GetObject(), append(podSpecPath(workload.GetKind()), "volumes")...)
+	if !ok {
+		return
+	}
+	volumes, _ := raw.([]any)
+	for _, v := range volumes {
+		volume, _ := v.(map[string]any)
+		if gitRepo, ok := volume["gitRepo"].(map[string]any); ok {
+			if repository, ok := gitRepo["repository"].(string); ok {
+				gitRepo["repository"] = redactURLPasswords(repository)
+			}
+		}
+		if flexVolume, ok := volume["flexVolume"].(map[string]any); ok {
+			options, _ := flexVolume["options"].(map[string]any)
+			for key, value := range options {
+				if s, ok := value.(string); ok && s != "" && isSecretName(key) {
+					options[key] = redactedValue
+				}
 			}
 		}
 	}

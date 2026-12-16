@@ -348,6 +348,22 @@ func (s *server) DidOpen(_ context.Context, params *protocol.DidOpenTextDocument
 	// is not left observed as clean while differing from disk.
 	if !dirty && !matchesDisk(path, item.Text) {
 		s.docs.changeWithText(path, item.Text, item.Version)
+		dirty = true
+	}
+	if s.isExceptionsPath(path) {
+		// If the opened buffer differs from disk (initially or on reverify),
+		// its original save encoding cannot be inferred safely from disk; mark
+		// it unknown so size checks bound both UTF-8 and UTF-16 on save.
+		if dirty {
+			s.docs.setExceptionsEncoding(path, encodingUnknown, false)
+		} else {
+			enc, utf8BOM, err := probeExceptionsEncoding(s.exceptionsPath)
+			if err != nil {
+				enc = encodingUnknown
+				utf8BOM = false
+			}
+			s.docs.setExceptionsEncoding(path, enc, utf8BOM)
+		}
 	}
 	return nil
 }
@@ -419,11 +435,29 @@ func (s *server) DidSave(_ context.Context, params *protocol.DidSaveTextDocument
 		return nil
 	}
 	if s.isExceptionsPath(path) {
+		savedMatchesDisk := false
 		if params.Text != nil {
-			s.docs.savedWithText(path, params.Text)
+			_, savedMatchesDisk = s.docs.savedWithText(path, params.Text)
 		} else {
 			data, readErr := readBounded(path)
-			s.docs.savedWithDiskCheck(path, string(data), readErr == nil)
+			diskText := ""
+			diskOK := readErr == nil
+			if diskOK {
+				if decoded, decErr := textencoding.DecodeUTF16(data); decErr == nil {
+					diskText = string(decoded)
+				} else {
+					diskOK = false
+				}
+			}
+			_, _, savedMatchesDisk = s.docs.savedWithDiskCheck(path, diskText, diskOK)
+		}
+		if savedMatchesDisk {
+			enc, utf8BOM, err := probeExceptionsEncoding(s.exceptionsPath)
+			if err != nil {
+				enc = encodingUnknown
+				utf8BOM = false
+			}
+			s.docs.setExceptionsEncoding(path, enc, utf8BOM)
 		}
 		coord.exceptionsChanged()
 		return nil

@@ -48,6 +48,12 @@ func TestRedactArg(t *testing.T) {
 		{`sh -c "server --password '-` + fake + `'"`, `sh -c "server --password XXXXXX"`},
 		{`server --password "-` + fake + `" --port 80`, "server --password XXXXXX --port 80"},
 		{"server --password --port 80", "server --password --port 80"},
+		{"server --password -" + fake + " --port 80", "server --password XXXXXX --port 80"},
+		{"server --password -1" + fake, "server --password XXXXXX"},
+		{"app --connection-string -user:" + fake + "@tcp(db)/app", "app --connection-string XXXXXX"},
+		{"server --password -v", "server --password -v"},
+		{"server --password --port=80", "server --password --port=80"},
+		{"server --password --token " + fake, "server --password --token XXXXXX"},
 		{`server --token 'true'`, `server --token 'true'`},
 		{"Authorization: Bearer " + fake, "Authorization: XXXXXX"},
 		{"X-Api-Key: " + fake, "X-Api-Key: XXXXXX"},
@@ -77,6 +83,12 @@ func TestRedactCommandLine(t *testing.T) {
 	argv := []string{"server", "--password", fake, "--secret", "--verbose", "--port", "80", "--token=" + fake, "--enable-token-auth", "true"}
 	redactCommandLine(argv)
 	assert.Equal(t, []string{"server", "--password", "XXXXXX", "--secret", "--verbose", "--port", "80", "--token=XXXXXX", "--enable-token-auth", "true"}, argv)
+}
+
+func TestRedactCommandLine_DashPrefixedValue(t *testing.T) {
+	argv := []string{"server", "--password", "-" + fake, "--secret", "--debug", "--token", "-v"}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"server", "--password", "XXXXXX", "--secret", "--debug", "--token", "-v"}, argv)
 }
 
 func TestRedactCommandLine_FlagValueSpansCommandAndArgs(t *testing.T) {
@@ -227,6 +239,10 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 		{"app -dsn root:" + fake + "@tcp(db:3306)/app", "app -dsn XXXXXX"},
 		{"app --db-dsn root:" + fake + "@tcp(db)/app", "app --db-dsn XXXXXX"},
 		{"sh -c 'app --dsn root:" + fake + "@tcp(db:3306)/app'", "sh -c 'app --dsn XXXXXX'"},
+		{"app --data-source-name root:" + fake + "@tcp(db:3306)/app", "app --data-source-name XXXXXX"},
+		{"app --data-source-name=root:" + fake + "@tcp(db:3306)/app", "app --data-source-name=XXXXXX"},
+		{"app --data_source_name root:" + fake + "@tcp(db:3306)/app", "app --data_source_name XXXXXX"},
+		{"sh -c 'app --data-source-name root:" + fake + "@tcp(db:3306)/app'", "sh -c 'app --data-source-name XXXXXX'"},
 		// Look-alikes that are not secrets stay as they are.
 		{"--bypass=on", "--bypass=on"},
 		{"--passthrough=yes", "--passthrough=yes"},
@@ -234,6 +250,9 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 		{"--authorization-mode=Node,RBAC", "--authorization-mode=Node,RBAC"},
 		{"--dsn-file=/etc/app/dsn", "--dsn-file=/etc/app/dsn"},
 		{"--readSnapshot=latest", "--readSnapshot=latest"},
+		{"--secret-name=db-creds", "--secret-name=db-creds"},
+		{"--datasource-name=prometheus", "--datasource-name=prometheus"},
+		{"--data-source-name-file=/etc/app/dsn", "--data-source-name-file=/etc/app/dsn"},
 		{"https://github.com/org/repo.git", "https://github.com/org/repo.git"},
 		{"ssh://git@github.com/org/repo.git", "ssh://git@github.com/org/repo.git"},
 		{"ssh -p 2222 host", "ssh -p 2222 host"},
@@ -255,14 +274,17 @@ func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
 	redis := []string{"/usr/local/bin/redis-cli", "-a", fake, "ping"}
 	curl := []string{"curl", "-u", "admin:" + fake, "http://x"}
 	dsn := []string{"app", "--dsn", "root:" + fake + "@tcp(db:3306)/app"}
+	dataSourceName := []string{"app", "--data-source-name", "root:" + fake + "@tcp(db:3306)/app"}
 	redactCommandLine(mysql)
 	redactCommandLine(redis)
 	redactCommandLine(curl)
 	redactCommandLine(dsn)
+	redactCommandLine(dataSourceName)
 	assert.Equal(t, []string{"mysql", "-uroot", "-pXXXXXX", "app"}, mysql)
 	assert.Equal(t, []string{"/usr/local/bin/redis-cli", "-a", "XXXXXX", "ping"}, redis)
 	assert.Equal(t, []string{"curl", "-u", "admin:XXXXXX", "http://x"}, curl)
 	assert.Equal(t, []string{"app", "--dsn", "XXXXXX"}, dsn)
+	assert.Equal(t, []string{"app", "--data-source-name", "XXXXXX"}, dataSourceName)
 }
 
 func TestRedactArg_ClientEdgeCases(t *testing.T) {
@@ -538,4 +560,68 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 	args := []string{fake, "-Q", "SELECT 1"}
 	redactCommandLine(command, args)
 	assert.Equal(t, []string{"XXXXXX", "-Q", "SELECT 1"}, args)
+}
+
+func TestRemoveData_RedactsVolumeSecrets(t *testing.T) {
+	obj := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "app"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{map[string]any{"name": "app", "image": "app:1"}},
+					"volumes": []any{
+						map[string]any{"name": "src", "gitRepo": map[string]any{"repository": "https://bot:" + fake + "@git.example.com/org/app.git"}},
+						map[string]any{"name": "share", "flexVolume": map[string]any{
+							"driver":  "example.com/cifs",
+							"options": map[string]any{"username": "svc", "password": fake, "readonly": "true"},
+						}},
+						map[string]any{"name": "data", "emptyDir": map[string]any{}},
+					},
+				},
+			},
+		},
+	}
+	w := workloadinterface.NewWorkloadObj(obj)
+	removeData(w)
+
+	raw, ok := workloadinterface.InspectMap(w.GetObject(), "spec", "template", "spec", "volumes")
+	require.True(t, ok)
+	volumes := raw.([]any)
+	require.Len(t, volumes, 3)
+	assert.Equal(t, "https://bot:XXXXXX@git.example.com/org/app.git", volumes[0].(map[string]any)["gitRepo"].(map[string]any)["repository"])
+	assert.Equal(t, map[string]any{"username": "svc", "password": "XXXXXX", "readonly": "true"}, volumes[1].(map[string]any)["flexVolume"].(map[string]any)["options"])
+	assert.Equal(t, map[string]any{"name": "data", "emptyDir": map[string]any{}}, volumes[2])
+}
+
+// A PodTemplate keeps its pod spec at template.spec, and a password option
+// spelled like a boolean is still a password.
+func TestRemoveData_RedactsPodTemplateVolumeSecrets(t *testing.T) {
+	obj := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "PodTemplate",
+		"metadata":   map[string]any{"name": "app"},
+		"template": map[string]any{
+			"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "app", "image": "app:1"}},
+				"volumes": []any{
+					map[string]any{"name": "src", "gitRepo": map[string]any{"repository": "https://bot:" + fake + "@git.example.com/org/app.git"}},
+					map[string]any{"name": "share", "flexVolume": map[string]any{
+						"driver":  "example.com/cifs",
+						"options": map[string]any{"username": "svc", "password": "true", "token": "false", "readonly": "false"},
+					}},
+				},
+			},
+		},
+	}
+	w := workloadinterface.NewWorkloadObj(obj)
+	removeData(w)
+
+	raw, ok := workloadinterface.InspectMap(w.GetObject(), "template", "spec", "volumes")
+	require.True(t, ok)
+	volumes := raw.([]any)
+	require.Len(t, volumes, 2)
+	assert.Equal(t, "https://bot:XXXXXX@git.example.com/org/app.git", volumes[0].(map[string]any)["gitRepo"].(map[string]any)["repository"])
+	assert.Equal(t, map[string]any{"username": "svc", "password": "XXXXXX", "token": "XXXXXX", "readonly": "false"}, volumes[1].(map[string]any)["flexVolume"].(map[string]any)["options"])
 }

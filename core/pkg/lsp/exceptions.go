@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/armosec/armoapi-go/identifiers"
@@ -36,6 +37,7 @@ const (
 	emptyNamespacePattern  = "^$"
 	namespaceKind          = "Namespace"
 	defaultExceptionReason = "TODO: explain why this exception is required"
+	maxJSONIndentLen       = 64
 )
 
 // lspExceptionPolicy is the minimal JSON shape appended to a Kubescape
@@ -133,11 +135,12 @@ func buildExcludeCodeActions(
 	}
 
 	var (
-		origText  string
-		targetURI string
-		version   *int32
-		exists    bool
-		isUTF16   bool
+		origText   string
+		targetURI  string
+		version    *int32
+		exists     bool
+		encoding   exceptionsEncoding
+		hasUTF8BOM bool
 	)
 	if open, ok := openDoc(exceptionsPath); ok {
 		origText = open.text
@@ -145,11 +148,41 @@ func buildExcludeCodeActions(
 		v := open.version
 		version = &v
 		exists = true
+		// Detect the persisted file's encoding from disk without replacing the
+		// editor's unsaved buffer text, URI, or version.
+		// - If the file is missing on disk (ENOENT), or if disk encoding changed
+		//   after the buffer was opened, size conservatively against both
+		//   UTF-8 and UTF-16 (encodingUnknown) since the editor still saves in
+		//   its original encoding.
+		// - If probing fails for any other reason, withhold Exclude actions
+		//   rather than risking a >32 MiB file on save.
+		diskEnc, diskBOM, probeErr := probeExceptionsEncoding(exceptionsPath)
+		if probeErr != nil {
+			return nil
+		}
+		if open.exceptionsEncoding != encodingUnset && (open.exceptionsEncoding != diskEnc || open.exceptionsEncoding == encodingUnknown) {
+			encoding = encodingUnknown
+		} else {
+			encoding = diskEnc
+			hasUTF8BOM = diskBOM || open.exceptionsUTF8BOM
+		}
 	} else {
 		data, err := getter.ReadPolicyFile(exceptionsPath)
 		if err == nil {
-			isUTF16 = hasUTF16BOM(data)
-			decoded, decErr := textencoding.DecodeUTF16(data)
+			isUTF16 := hasUTF16BOM(data)
+			var decoded []byte
+			var decErr error
+			if isUTF16 {
+				encoding = encodingUTF16
+				// Decode only the UTF-16 encoding BOM so any literal U+FEFF
+				// character in the payload remains part of editor coordinates
+				// and saved byte accounting.
+				decoded, decErr = textencoding.DecodeUTF16(data)
+			} else {
+				encoding = encodingUTF8
+				hasUTF8BOM = hasUTF8BOMPrefix(data)
+				decoded, decErr = textencoding.DecodeBOM(data)
+			}
 			if decErr != nil {
 				return nil
 			}
@@ -172,6 +205,11 @@ func buildExcludeCodeActions(
 		}
 	}
 
+	doc, err := prepareExceptionsDocument(origText, encoding, hasUTF8BOM)
+	if err != nil {
+		return nil
+	}
+
 	var actions []protocol.CommandOrCodeAction
 	seen := make(map[excludeTargetKey]struct{})
 	for _, f := range targetFindings {
@@ -189,14 +227,14 @@ func buildExcludeCodeActions(
 		}
 		seen[key] = struct{}{}
 
-		updatedText, added, err := appendExceptionEntry([]byte(origText), f)
+		insertText, added, err := doc.buildInsertion(f)
 		if err != nil || !added {
 			continue
 		}
-		if savedExceptionsByteSize(updatedText, isUTF16) > maxExceptionsFileBytes {
+		if doc.finalSavedByteSize(insertText) > maxExceptionsFileBytes {
 			continue
 		}
-		edit, ok := exceptionsWorkspaceEdit(targetURI, origText, updatedText, version, exists, useDocChanges, supportsCreate)
+		edit, ok := exceptionsWorkspaceEdit(targetURI, doc.insertRange, insertText, version, exists, useDocChanges, supportsCreate)
 		if !ok {
 			continue
 		}
@@ -232,41 +270,183 @@ func matchingDiagnosticsForFinding(findings []fileFinding, target fileFinding, p
 	return out
 }
 
-// appendExceptionEntry decodes existing JSON array entries losslessly, checks
-// for an existing equivalent exclusion, appends a scoped PostureExceptionPolicy
-// for f, and returns the formatted JSON document.
-func appendExceptionEntry(existing []byte, f fileFinding) (string, bool, error) {
+type exceptionsEncoding uint8
+
+const (
+	encodingUnset exceptionsEncoding = iota
+	encodingUTF8
+	encodingUTF16
+	encodingUnknown
+)
+
+func probeExceptionsEncoding(exceptionsPath string) (encoding exceptionsEncoding, hasUTF8BOM bool, err error) {
+	prefix, err := getter.ReadPolicyFilePrefix(exceptionsPath, 3)
+	if err == nil {
+		if hasUTF16BOM(prefix) {
+			return encodingUTF16, false, nil
+		}
+		return encodingUTF8, hasUTF8BOMPrefix(prefix), nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return encodingUnknown, false, nil
+	}
+	return encodingUnset, false, err
+}
+
+// exceptionsDocument holds a single-parse view of an exceptions file together
+// with the precomputed JSON array insertion boundary so multiple Exclude
+// actions can each emit a small O(1) TextEdit without re-parsing, re-encoding,
+// or diffing the existing file body.
+type exceptionsDocument struct {
+	policies             []armotypes.PostureExceptionPolicy
+	usedNames            map[string]struct{}
+	emptyFile            bool
+	replaceNull          bool
+	hasElements          bool
+	emptyArrayMultiline  bool
+	compact              bool
+	eol                  string
+	elemIndent           string
+	stepIndent           string
+	insertStart          int
+	insertEnd            int
+	insertRange          protocol.Range
+	origBytes            int64
+	replacedBytes        int64
+	origUTF16Units       int64
+	replacedUTF16Units   int64
+	retainedNonCRLFUnits int64
+	mixedEOL             bool
+	encoding             exceptionsEncoding
+	extraUTF8BOMBytes    int64
+}
+
+type jsonArrayLayout struct {
+	openBracket    int
+	closeBracket   int
+	firstElemStart int
+	lastElemEnd    int
+	hasElements    bool
+}
+
+func prepareExceptionsDocument(origText string, encoding exceptionsEncoding, hasUTF8BOM bool) (*exceptionsDocument, error) {
+	// Match getter.unmarshalPolicy BOM handling:
+	// - When UTF-8 encoding BOM has already been accounted for (hasUTF8BOM), do
+	//   not skip a second U+FEFF; the scanner strips at most one UTF-8 BOM.
+	// - For UTF-16 (where DecodeUTF16 already stripped the encoding BOM) or
+	//   UTF-8 without an on-disk BOM, skip at most one leading U+FEFF in the
+	//   JSON parse view while keeping origText intact for LSP coordinates and
+	//   saved byte accounting.
+	parseOffset := 0
+	if !hasUTF8BOM && strings.HasPrefix(origText, "\ufeff") {
+		parseOffset = len("\ufeff")
+	}
+
+	body := origText[parseOffset:]
+	leadingSpace := 0
+	for leadingSpace < len(body) && isJSONSpace(body[leadingSpace]) {
+		leadingSpace++
+	}
+	trimmed := trimJSONSpace(body)
+
+	doc := &exceptionsDocument{
+		eol:       detectJSONEOL(body),
+		encoding:  encoding,
+		usedNames: make(map[string]struct{}),
+	}
+
+	if len(trimmed) == 0 {
+		doc.emptyFile = true
+		doc.elemIndent = "  "
+		doc.stepIndent = "  "
+		doc.insertStart = parseOffset
+		doc.insertEnd = len(origText)
+	} else {
+		var parsed []armotypes.PostureExceptionPolicy
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+			return nil, fmt.Errorf("decode exception policies: %w", err)
+		}
+		if trimmed == "null" {
+			doc.replaceNull = true
+			doc.elemIndent = "  "
+			doc.stepIndent = "  "
+			doc.insertStart = parseOffset + leadingSpace
+			doc.insertEnd = doc.insertStart + len("null")
+		} else {
+			layout, err := locateJSONArrayInsertion(origText, parseOffset)
+			if err != nil {
+				return nil, err
+			}
+			doc.policies = parsed
+			doc.usedNames = make(map[string]struct{}, len(parsed))
+			for _, p := range parsed {
+				if p.Name != "" {
+					doc.usedNames[p.Name] = struct{}{}
+				}
+			}
+			doc.hasElements = layout.hasElements
+			hasNewlineInArray := strings.ContainsAny(origText[layout.openBracket:layout.closeBracket], "\r\n")
+			doc.compact = layout.hasElements && !hasNewlineInArray
+
+			switch {
+			case !doc.hasElements:
+				doc.insertStart = layout.openBracket + 1
+				doc.insertEnd = layout.openBracket + 1
+				doc.emptyArrayMultiline = hasNewlineInArray
+				closingIndent := boundJSONIndent(lineIndentBefore(origText, layout.openBracket, layout.closeBracket), "")
+				doc.stepIndent = "  "
+				doc.elemIndent = boundJSONIndent(closingIndent+doc.stepIndent, doc.stepIndent)
+			case doc.compact:
+				doc.insertStart = layout.lastElemEnd
+				doc.insertEnd = layout.lastElemEnd
+			default:
+				doc.insertStart = layout.lastElemEnd
+				doc.insertEnd = layout.lastElemEnd
+				closingIndent := boundJSONIndent(lineIndentBefore(origText, layout.openBracket, layout.closeBracket), "")
+				doc.elemIndent = boundJSONIndent(lineIndentBefore(origText, layout.openBracket, layout.firstElemStart), "")
+				if doc.elemIndent == "" {
+					doc.stepIndent = detectJSONIndent(body)
+					doc.elemIndent = boundJSONIndent(closingIndent+doc.stepIndent, doc.stepIndent)
+				} else if strings.HasPrefix(doc.elemIndent, closingIndent) && len(doc.elemIndent) > len(closingIndent) {
+					doc.stepIndent = boundJSONIndent(doc.elemIndent[len(closingIndent):], "  ")
+				} else {
+					doc.stepIndent = detectJSONIndent(body)
+				}
+			}
+		}
+	}
+
+	startPos, endPos, totalUTF16, replacedUTF16, nonCRLFUnits, mixedEOL := scanInsertionMetrics(origText, doc.insertStart, doc.insertEnd)
+	doc.insertRange = protocol.Range{Start: startPos, End: endPos}
+	doc.origBytes = int64(len(origText))
+	doc.replacedBytes = int64(doc.insertEnd - doc.insertStart)
+	doc.origUTF16Units = totalUTF16
+	doc.replacedUTF16Units = replacedUTF16
+	doc.retainedNonCRLFUnits = nonCRLFUnits
+	doc.mixedEOL = mixedEOL
+
+	if encoding == encodingUTF8 {
+		if hasUTF8BOM && parseOffset == 0 {
+			doc.extraUTF8BOMBytes = 3
+		}
+	} else if encoding == encodingUnknown && !strings.HasPrefix(origText, "\ufeff") {
+		// An absent open buffer saved as UTF-8 could still write a 3-byte BOM.
+		doc.extraUTF8BOMBytes = 3
+	}
+
+	return doc, nil
+}
+
+func (d *exceptionsDocument) buildInsertion(f fileFinding) (string, bool, error) {
 	if f.ControlID == "" || f.ResourceKind == "" || f.ResourceName == "" {
 		return "", false, errors.New("finding lacks control ID, kind, or name")
 	}
-
-	cleaned := bytes.TrimPrefix(existing, []byte{0xef, 0xbb, 0xbf})
-	trimmed := bytes.TrimSpace(cleaned)
-
-	var rawEntries []json.RawMessage
-	var parsed []armotypes.PostureExceptionPolicy
-	if len(trimmed) > 0 {
-		if err := json.Unmarshal(trimmed, &rawEntries); err != nil {
-			return "", false, fmt.Errorf("parse exceptions array: %w", err)
-		}
-		if err := json.Unmarshal(trimmed, &parsed); err != nil {
-			return "", false, fmt.Errorf("decode exception policies: %w", err)
-		}
-	}
-
-	if exceptionAlreadyCovers(parsed, f) {
+	if exceptionAlreadyCovers(d.policies, f) {
 		return "", false, nil
 	}
 
-	usedNames := make(map[string]struct{}, len(parsed))
-	for _, p := range parsed {
-		if p.Name != "" {
-			usedNames[p.Name] = struct{}{}
-		}
-	}
-
 	entry := lspExceptionPolicy{
-		Name:       exceptionNameFor(f, usedNames),
+		Name:       exceptionNameFor(f, d.usedNames),
 		PolicyType: exceptionPolicyType,
 		Actions:    []armotypes.PostureExceptionPolicyActions{armotypes.Disable},
 		Resources: []identifiers.PortalDesignator{
@@ -285,26 +465,252 @@ func appendExceptionEntry(existing []byte, f fileFinding) (string, bool, error) 
 		Reason: defaultExceptionReason,
 	}
 
-	entryBytes, err := json.Marshal(entry)
+	if d.compact {
+		compactEntry, err := marshalCompactJSON(entry)
+		if err != nil {
+			return "", false, fmt.Errorf("marshal exception policy: %w", err)
+		}
+		return "," + compactEntry, true, nil
+	}
+
+	formatted, err := marshalIndentedJSON(entry, d.elemIndent, d.stepIndent, d.eol)
 	if err != nil {
 		return "", false, fmt.Errorf("marshal exception policy: %w", err)
 	}
-	rawEntries = append(rawEntries, json.RawMessage(entryBytes))
 
-	indent := detectJSONIndent(cleaned)
+	switch {
+	case d.emptyFile:
+		return "[" + d.eol + formatted + d.eol + "]" + d.eol, true, nil
+	case d.replaceNull:
+		return "[" + d.eol + formatted + d.eol + "]", true, nil
+	case !d.hasElements && d.emptyArrayMultiline:
+		return d.eol + formatted, true, nil
+	case !d.hasElements:
+		return d.eol + formatted + d.eol, true, nil
+	default:
+		return "," + d.eol + formatted, true, nil
+	}
+}
+
+func (d *exceptionsDocument) finalSavedByteSize(insertText string) int64 {
+	// If the existing file mixes line endings, an editor (e.g. VS Code) may
+	// normalize lone LF/CR line endings to CRLF upon opening and saving.
+	var retainedNormUnits, insertNormUnits int64
+	if d.mixedEOL {
+		retainedNormUnits = d.retainedNonCRLFUnits
+		if d.eol != "\r\n" {
+			insertNormUnits = countNonCRLFNewlines(insertText)
+		}
+	}
+	utf8Size := d.extraUTF8BOMBytes + d.origBytes - d.replacedBytes + int64(len(insertText)) + retainedNormUnits + insertNormUnits
+	if d.encoding == encodingUTF8 {
+		return utf8Size
+	}
+	// UTF-16 files carry a 2-byte encoding BOM plus 2 bytes per UTF-16 code unit.
+	finalUnits := d.origUTF16Units - d.replacedUTF16Units + countUTF16Units(insertText) + retainedNormUnits + insertNormUnits
+	utf16Size := 2 + 2*finalUnits
+	if d.encoding == encodingUTF16 {
+		return utf16Size
+	}
+	return max(utf8Size, utf16Size)
+}
+
+func countNonCRLFNewlines(s string) int64 {
+	var count int64
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\n':
+			count++
+		case '\r':
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i++
+			} else {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// appendExceptionEntry checks for an existing equivalent exclusion, inserts a
+// scoped PostureExceptionPolicy for f at the JSON array boundary without
+// rewriting existing entries, and returns the updated JSON document.
+func appendExceptionEntry(existing []byte, f fileFinding) (string, bool, error) {
+	hasUTF8BOM := hasUTF8BOMPrefix(existing)
+	cleaned := bytes.TrimPrefix(existing, []byte{0xef, 0xbb, 0xbf})
+	origText := string(cleaned)
+	doc, err := prepareExceptionsDocument(origText, encodingUTF8, hasUTF8BOM)
+	if err != nil {
+		return "", false, err
+	}
+	insertText, added, err := doc.buildInsertion(f)
+	if err != nil || !added {
+		return "", added, err
+	}
+	return origText[:doc.insertStart] + insertText + origText[doc.insertEnd:], true, nil
+}
+
+func marshalCompactJSON(v any) (string, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	enc.SetIndent("", indent)
-	if err := enc.Encode(rawEntries); err != nil {
-		return "", false, fmt.Errorf("encode exceptions array: %w", err)
+	if err := enc.Encode(v); err != nil {
+		return "", err
 	}
-	return buf.String(), true, nil
+	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
-func detectJSONIndent(data []byte) string {
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "\t") {
+func marshalIndentedJSON(v any, elemIndent, stepIndent, eol string) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent(elemIndent, stepIndent)
+	if err := enc.Encode(v); err != nil {
+		return "", err
+	}
+	out := elemIndent + strings.TrimSuffix(buf.String(), "\n")
+	if eol != "\n" {
+		out = strings.ReplaceAll(out, "\n", eol)
+	}
+	return out, nil
+}
+
+// locateJSONArrayInsertion locates the top-level JSON array brackets and element
+// bounds in a previously validated JSON array string without allocating.
+func locateJSONArrayInsertion(s string, startOffset int) (jsonArrayLayout, error) {
+	i := startOffset
+	for i < len(s) && isJSONSpace(s[i]) {
+		i++
+	}
+	if i >= len(s) || s[i] != '[' {
+		return jsonArrayLayout{}, errors.New("parse exceptions array: expected JSON array")
+	}
+	layout := jsonArrayLayout{
+		openBracket:    i,
+		firstElemStart: -1,
+		lastElemEnd:    -1,
+	}
+
+	depth := 1
+	inString := false
+	escaped := false
+	for i++; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			layout.lastElemEnd = i + 1
+			continue
+		}
+		if isJSONSpace(c) {
+			continue
+		}
+		switch c {
+		case '"':
+			if layout.firstElemStart == -1 {
+				layout.firstElemStart = i
+			}
+			inString = true
+			layout.lastElemEnd = i + 1
+		case '[', '{':
+			if layout.firstElemStart == -1 {
+				layout.firstElemStart = i
+			}
+			depth++
+			layout.lastElemEnd = i + 1
+		case ']':
+			depth--
+			if depth == 0 {
+				layout.closeBracket = i
+				layout.hasElements = layout.firstElemStart != -1
+				return layout, nil
+			}
+			layout.lastElemEnd = i + 1
+		case '}':
+			depth--
+			if depth <= 0 {
+				return jsonArrayLayout{}, errors.New("parse exceptions array: mismatched closing brace")
+			}
+			layout.lastElemEnd = i + 1
+		default:
+			if layout.firstElemStart == -1 {
+				layout.firstElemStart = i
+			}
+			layout.lastElemEnd = i + 1
+		}
+	}
+	return jsonArrayLayout{}, errors.New("parse exceptions array: unterminated JSON array")
+}
+
+func trimJSONSpace(s string) string {
+	start := 0
+	for start < len(s) && isJSONSpace(s[start]) {
+		start++
+	}
+	end := len(s)
+	for end > start && isJSONSpace(s[end-1]) {
+		end--
+	}
+	return s[start:end]
+}
+
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+func boundJSONIndent(indent, fallback string) string {
+	if len(indent) > maxJSONIndentLen {
+		return fallback
+	}
+	return indent
+}
+
+func lineIndentBefore(s string, minIdx, pos int) string {
+	i := pos
+	for i > minIdx && (s[i-1] == ' ' || s[i-1] == '\t') {
+		i--
+	}
+	if i > minIdx && (s[i-1] == '\n' || s[i-1] == '\r') {
+		return s[i:pos]
+	}
+	return ""
+}
+
+func detectJSONEOL(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\r' {
+			if i+1 < len(s) && s[i+1] == '\n' {
+				return "\r\n"
+			}
+			return "\r"
+		}
+		if s[i] == '\n' {
+			return "\n"
+		}
+	}
+	return "\n"
+}
+
+func detectJSONIndent(s string) string {
+	for len(s) > 0 {
+		var line string
+		if nl := strings.IndexAny(s, "\r\n"); nl >= 0 {
+			line = s[:nl]
+			if s[nl] == '\r' && nl+1 < len(s) && s[nl+1] == '\n' {
+				s = s[nl+2:]
+			} else {
+				s = s[nl+1:]
+			}
+		} else {
+			line = s
+			s = ""
+		}
+		if len(line) > 0 && line[0] == '\t' {
 			return "\t"
 		}
 		if strings.HasPrefix(line, "    ") {
@@ -315,6 +721,104 @@ func detectJSONIndent(data []byte) string {
 		}
 	}
 	return "  "
+}
+
+// scanInsertionMetrics computes the LSP UTF-16 positions for [startOff, endOff],
+// the document's total and replaced UTF-16 code-unit counts, and mixed-EOL
+// CRLF-normalization growth across retained text in a single pass.
+func scanInsertionMetrics(text string, startOff, endOff int) (startPos, endPos protocol.Position, totalUTF16, replacedUTF16, retainedNonCRLFUnits int64, mixedEOL bool) {
+	var line uint32
+	var col uint32
+	var totalUnits int64
+	var startUnits int64
+	var endUnits int64
+	var gotStart, gotEnd bool
+	var hasCRLF, hasLoneLF, hasLoneCR bool
+	var nonCRLF int64
+
+	recordPos := func(off int) {
+		if !gotStart && off == startOff {
+			startPos = protocol.Position{Line: line, Character: col}
+			startUnits = totalUnits
+			gotStart = true
+		}
+		if !gotEnd && off == endOff {
+			endPos = protocol.Position{Line: line, Character: col}
+			endUnits = totalUnits
+			gotEnd = true
+		}
+	}
+
+	for i := 0; i < len(text); {
+		recordPos(i)
+		retained := i < startOff || i >= endOff
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if b == '\n' {
+				if retained {
+					hasLoneLF = true
+					nonCRLF++
+				}
+				line++
+				col = 0
+				totalUnits++
+				i++
+				continue
+			}
+			if b == '\r' {
+				line++
+				col = 0
+				if i+1 < len(text) && text[i+1] == '\n' {
+					if retained {
+						hasCRLF = true
+					}
+					totalUnits += 2
+					i += 2
+					continue
+				}
+				if retained {
+					hasLoneCR = true
+					nonCRLF++
+				}
+				totalUnits++
+				i++
+				continue
+			}
+			col++
+			totalUnits++
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if utf16.RuneLen(r) == 2 {
+			col += 2
+			totalUnits += 2
+		} else {
+			col++
+			totalUnits++
+		}
+		i += size
+	}
+	recordPos(len(text))
+	if !gotStart {
+		startPos = protocol.Position{Line: line, Character: col}
+		startUnits = totalUnits
+	}
+	if !gotEnd {
+		endPos = protocol.Position{Line: line, Character: col}
+		endUnits = totalUnits
+	}
+	kinds := 0
+	if hasCRLF {
+		kinds++
+	}
+	if hasLoneLF {
+		kinds++
+	}
+	if hasLoneCR {
+		kinds++
+	}
+	return startPos, endPos, totalUnits, endUnits - startUnits, nonCRLF, kinds > 1
 }
 
 func exceptionAlreadyCovers(policies []armotypes.PostureExceptionPolicy, f fileFinding) bool {
@@ -372,24 +876,19 @@ func policyMatchesControl(posturePolicies []armotypes.PosturePolicy, rawControlI
 
 func exceptionsWorkspaceEdit(
 	targetURI string,
-	origText string,
-	updatedText string,
+	insertRange protocol.Range,
+	insertText string,
 	version *int32,
 	exists bool,
 	useDocChanges bool,
 	supportsCreate bool,
 ) (*protocol.WorkspaceEdit, bool) {
 	if exists {
-		edits := computeTextEdits(origText, updatedText)
-		if len(edits) == 0 {
-			return nil, false
+		edit := protocol.TextEdit{
+			Range:   insertRange,
+			NewText: insertText,
 		}
 		if useDocChanges {
-			docEdits := make([]protocol.TextDocumentEditElement, len(edits))
-			for i := range edits {
-				e := edits[i]
-				docEdits[i] = &e
-			}
 			return &protocol.WorkspaceEdit{
 				DocumentChanges: []protocol.DocumentChange{
 					&protocol.TextDocumentEdit{
@@ -397,14 +896,14 @@ func exceptionsWorkspaceEdit(
 							TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: uri.URI(targetURI)},
 							Version:                version,
 						},
-						Edits: docEdits,
+						Edits: []protocol.TextDocumentEditElement{&edit},
 					},
 				},
 			}, true
 		}
 		return &protocol.WorkspaceEdit{
 			Changes: map[uri.URI][]protocol.TextEdit{
-				uri.URI(targetURI): edits,
+				uri.URI(targetURI): {edit},
 			},
 		}, true
 	}
@@ -421,7 +920,7 @@ func exceptionsWorkspaceEdit(
 	ignoreIfExists := false
 	insert := protocol.TextEdit{
 		Range:   protocol.Range{},
-		NewText: updatedText,
+		NewText: insertText,
 	}
 	return &protocol.WorkspaceEdit{
 		DocumentChanges: []protocol.DocumentChange{
@@ -671,16 +1170,27 @@ func hasUTF16BOM(data []byte) bool {
 	return (data[0] == 0xff && data[1] == 0xfe) || (data[0] == 0xfe && data[1] == 0xff)
 }
 
-func savedExceptionsByteSize(text string, utf16Encoded bool) int64 {
-	if !utf16Encoded {
-		return int64(len(text))
-	}
-	// UTF-16 BOM (2 bytes) + 2 bytes per UTF-16 code unit.
+func hasUTF8BOMPrefix(data []byte) bool {
+	return len(data) >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf
+}
+
+func countUTF16Units(s string) int64 {
 	var units int64
-	for _, r := range text {
-		units += int64(utf16.RuneLen(r))
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			units++
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if utf16.RuneLen(r) == 2 {
+			units += 2
+		} else {
+			units++
+		}
+		i += size
 	}
-	return 2 + 2*units
+	return units
 }
 
 // collectSymlinkAncestors walks path components top-down (following symlink

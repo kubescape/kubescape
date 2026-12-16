@@ -1837,12 +1837,19 @@ copies in results, and recoverable resource ID references. If ciphertext or an
 irreversible legacy resource ID remains, decryption fails instead of returning
 a partially restored report.
 
-Text that only mentions the `ENC[AES256_GCM,` marker is kept as it is. If what
-follows the marker looks like a damaged encrypted value, decryption fails. A
-value cut off after a space and a few characters cannot be told apart from a
-word, so it is kept as text. This is for fields the command does not restore. In
-a field it does restore, such as an error or reason in `scanCoverage`, text with
-the marker can still make decryption fail.
+Text that mentions the `ENC[AES256_GCM,` marker is kept as it is when a space,
+a line break or a quotation mark follows the marker, because `kubescape scan
+--encrypt` never writes one there. Decryption still fails if the text starts
+with a recognizable nonce, comma, and encrypted body, even if the value has
+spaces or line breaks or is missing its closing bracket. It also fails for a
+value that was cut off early, as long as only line breaks, or spaces around the
+comma, were added inside it. With spaces next to the comma, the nonce also has to
+contain a digit, `+` or `/`, so that a long word before a comma is kept. More
+heavily damaged values can look like ordinary text and be kept. Ciphertext
+directly after the marker still fails decryption.
+These rules apply to fields the command does not restore. In a field it does
+restore, such as an error or reason in `scanCoverage`, text with the marker can
+still make decryption fail.
 
 Only fields encrypted by `kubescape scan --encrypt` are restored.
 Metadata pseudonymized with `--hide` cannot be recovered by `kubescape decrypt`.

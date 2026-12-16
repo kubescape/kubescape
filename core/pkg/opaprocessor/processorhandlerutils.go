@@ -1063,6 +1063,7 @@ func removePodData(workload workloadinterface.IWorkload) map[string]map[string]s
 	workload.RemoveAnnotation("kubectl.kubernetes.io/last-applied-configuration")
 	workloadinterface.RemoveFromMap(workload.GetObject(), "metadata", "managedFields")
 	workloadinterface.RemoveFromMap(workload.GetObject(), "status")
+	redactVolumes(workload)
 
 	var refsByContainer map[string]map[string]struct{}
 	addRefsByContainer := func(byContainer map[string]map[string]struct{}) {
