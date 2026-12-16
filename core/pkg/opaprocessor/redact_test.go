@@ -216,6 +216,15 @@ func TestRemoveEphemeralContainersData_RedactsArgs(t *testing.T) {
 	assert.Equal(t, []string{"--password=XXXXXX"}, containers[0].Args)
 }
 
+// keytool flags are joined at run time, so secret scanners don't read the
+// fixture as a real keystore password. changeit is keytool's default.
+func TestRedactArg_KeytoolPasswords(t *testing.T) {
+	for _, name := range []string{"storepass", "keypass"} {
+		cmd := "keytool -importcert -keystore /ks -" + name + " "
+		assert.Equal(t, cmd+redactedValue+" -file /c.pem", redactArg(cmd+"changeit -file /c.pem"), name)
+	}
+}
+
 func TestRedactArg_CommonCredentialForms(t *testing.T) {
 	tests := []struct {
 		in, want string
@@ -244,6 +253,7 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 		{"app --data-source-name=root:" + fake + "@tcp(db:3306)/app", "app --data-source-name=XXXXXX"},
 		{"app --data_source_name root:" + fake + "@tcp(db:3306)/app", "app --data_source_name XXXXXX"},
 		{"sh -c 'app --data-source-name root:" + fake + "@tcp(db:3306)/app'", "sh -c 'app --data-source-name XXXXXX'"},
+		{"redis-server --requirepass " + fake + " --masterauth " + fake, "redis-server --requirepass " + redactedValue + " --masterauth " + redactedValue},
 		// Look-alikes that are not secrets stay as they are.
 		{"--bypass=on", "--bypass=on"},
 		{"--passthrough=yes", "--passthrough=yes"},
@@ -276,16 +286,19 @@ func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
 	curl := []string{"curl", "-u", "admin:" + fake, "http://x"}
 	dsn := []string{"app", "--dsn", "root:" + fake + "@tcp(db:3306)/app"}
 	dataSourceName := []string{"app", "--data-source-name", "root:" + fake + "@tcp(db:3306)/app"}
+	redisServer := []string{"redis-server", "--requirepass", fake, "--masterauth", fake}
 	redactCommandLine(mysql)
 	redactCommandLine(redis)
 	redactCommandLine(curl)
 	redactCommandLine(dsn)
 	redactCommandLine(dataSourceName)
+	redactCommandLine(redisServer)
 	assert.Equal(t, []string{"mysql", "-uroot", "-pXXXXXX", "app"}, mysql)
 	assert.Equal(t, []string{"/usr/local/bin/redis-cli", "-a", "XXXXXX", "ping"}, redis)
 	assert.Equal(t, []string{"curl", "-u", "admin:XXXXXX", "http://x"}, curl)
 	assert.Equal(t, []string{"app", "--dsn", "XXXXXX"}, dsn)
 	assert.Equal(t, []string{"app", "--data-source-name", "XXXXXX"}, dataSourceName)
+	assert.Equal(t, []string{"redis-server", "--requirepass", redactedValue, "--masterauth", redactedValue}, redisServer)
 }
 
 func TestRedactArg_ClientEdgeCases(t *testing.T) {
