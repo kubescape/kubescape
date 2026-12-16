@@ -1243,7 +1243,10 @@ func diffRegions(dmp *diffmatchpatch.DiffMatchPatch, diffs []diffmatchpatch.Diff
 		switch seg[0] {
 		case '+':
 			var err error
-			text, err = url.QueryUnescape(seg[1:])
+			// DiffToDelta turns an escaped "+" back into a literal one, which
+			// QueryUnescape would read as a space. Escape it first, as go-diff's
+			// own DiffFromDelta does.
+			text, err = url.QueryUnescape(strings.ReplaceAll(seg[1:], "+", "%2b"))
 			if err != nil {
 				logger.L().Debug("failed to unescape string", helpers.Error(err))
 				continue
