@@ -1400,6 +1400,7 @@ func registerTools(ksServer *KubescapeMcpserver) {
 	createPSSPredictorTools(ksServer)
 	createRBACEscalationTools(ksServer)
 	createDiffReportsTools(ksServer)
+	createTopVulnerabilitiesTool(ksServer)
 	createFrameworkScanningTools(ksServer)
 	createIaCScanningTools(ksServer)
 	createIaCControlScanningTool(ksServer)
