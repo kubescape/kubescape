@@ -39,6 +39,15 @@ var (
 	// What a flag looks like: --debug, --port=80, -v, - or --.
 	flagPattern = regexp.MustCompile(`^(--?|-[A-Za-z]|--[A-Za-z][A-Za-z0-9._-]*(=.*)?)$`)
 
+	// modifierFlagPattern is a flag with an :env or :file modifier. It holds
+	// no secret itself, and headerPattern would read it as a header.
+	modifierFlagPattern = regexp.MustCompile(`^-{1,2}[A-Za-z0-9_.-]+:(env|file)$`)
+	// keytoolReferencePattern is a keytool or jarsigner password option that
+	// takes a variable name (:env) or a file name (:file) instead of the
+	// password, as in -storepass:env STOREPASS.
+	keytoolReferencePattern = regexp.MustCompile(`^-(storepass|keypass|new|srcstorepass|deststorepass|srckeypass|destkeypass):(env|file)$`)
+	envNamePattern          = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 	secretHeaders = map[string]struct{}{
 		"authorization":       {},
 		"proxy-authorization": {},
@@ -74,10 +83,27 @@ func isFlagValue(word string) bool {
 	return !flagPattern.MatchString(word) && !isBool(word)
 }
 
+// isReferenceValue reports whether word is a plain variable name after an
+// :env option or a plain file name after a :file option. Any other word is
+// masked as the password.
+func isReferenceValue(kind, word string) bool {
+	switch kind {
+	case "env":
+		return envNamePattern.MatchString(word)
+	case "file":
+		// With $ or ` the word may run a command.
+		return isFlagValue(word) && !strings.ContainsAny(word, "$`")
+	}
+	return false
+}
+
 // redactWord masks the secret part of a single argument: the value of a
 // secret NAME=value or --name=value, the value of an "Authorization: ..."
 // style header, and the password of a URL.
 func redactWord(word string) string {
+	if modifierFlagPattern.MatchString(word) {
+		return word
+	}
 	if m := headerPattern.FindStringSubmatch(word); m != nil && isSecretHeader(m[1]) {
 		return m[1] + ": " + redactedValue
 	}
@@ -194,11 +220,13 @@ func sshpassOption(word string) (option byte, attached string, ok bool) {
 // counts, so an option value can't hide the client that really runs. A client
 // right after the wrapper name, as in sudo mysql, is the command itself.
 type argState struct {
-	mysql, curl                               bool
+	mysql, curl, keytool                      bool
 	sshpassOptions, sshpassValue              bool
 	started, mysqlFirst, afterWrapper         bool
 	pendingSecret, pendingScript, pendingUser bool
 	pendingClientValue                        bool
+	// pendingRef is "env" or "file" after a keytool option like -storepass:env.
+	pendingRef string
 	// passwordFlags maps the password flags of the clients seen so far to
 	// whether a password attached to the flag is read too.
 	passwordFlags map[string]bool
@@ -228,6 +256,8 @@ func (s *argState) next(word string) {
 		switch name {
 		case "curl":
 			s.curl = true
+		case "keytool", "jarsigner":
+			s.keytool = true
 		default:
 			if pf, ok := clientPasswordFlags[name]; ok {
 				if s.passwordFlags == nil {
@@ -271,13 +301,21 @@ func (s *argState) next(word string) {
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
 	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || clientPassword
+	// After --, a word is an argument, not a keytool option.
+	s.keytool = s.keytool && word != "--"
+	s.pendingRef = ""
+	if m := keytoolReferencePattern.FindStringSubmatch(word); m != nil && s.keytool && !s.pendingScript {
+		s.pendingRef = m[2]
+		// A value that is not a plain name is masked as the password.
+		s.pendingSecret = true
+	}
 	s.pendingScript = isScriptFlag(word)
 	s.pendingUser = s.curl && (word == "-u" || word == "--user")
 	s.pendingClientValue = clientPassword || s.pendingUser
 	// The value of an sshpass option is not a flag of its own, so it gives the
 	// next word no meaning: in sshpass -P -c -pSECRET, -c is the prompt.
 	if wasSSHPassValue {
-		s.pendingSecret, s.pendingScript, s.pendingUser, s.pendingClientValue = false, false, false, false
+		s.pendingSecret, s.pendingScript, s.pendingUser, s.pendingClientValue, s.pendingRef = false, false, false, false, ""
 	}
 }
 
@@ -388,6 +426,9 @@ func redactShell(script string) string {
 		redacted := raw
 		var masked string
 		switch {
+		case isReferenceValue(state.pendingRef, word):
+			// A file name may look like NAME=value, so only URL passwords go.
+			masked = redactURLPasswords(word)
 		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingScript:
@@ -404,6 +445,10 @@ func redactShell(script string) string {
 			}
 		}
 		state.next(word)
+		// A masked word was a secret, not a keytool option.
+		if masked != word {
+			state.pendingRef = ""
+		}
 		b.WriteString(script[last:span[0]])
 		b.WriteString(redacted)
 		last = span[1]
@@ -495,6 +540,8 @@ func redactCommandLine(parts ...[]string) {
 	for _, argv := range parts {
 		for i, arg := range argv {
 			switch {
+			case isReferenceValue(state.pendingRef, arg):
+				argv[i] = redactURLPasswords(arg)
 			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg)):
 				argv[i] = redactedValue
 			case state.pendingScript:
@@ -505,6 +552,10 @@ func redactCommandLine(parts ...[]string) {
 				argv[i] = state.redactToolArg(arg)
 			}
 			state.next(arg)
+			// A masked word was a secret, not a keytool option.
+			if argv[i] != arg {
+				state.pendingRef = ""
+			}
 		}
 	}
 }
