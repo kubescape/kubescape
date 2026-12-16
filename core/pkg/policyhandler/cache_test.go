@@ -152,3 +152,24 @@ func TestTimedCache_NilReceiverSafety(t *testing.T) {
 	c.Invalidate()
 	c.Stop()
 }
+
+func TestTimedCacheInvalidateReleasesPayload(t *testing.T) {
+	cache := NewTimedCache[*int](time.Hour)
+	t.Cleanup(cache.Stop)
+	first, second := 1, 2
+	cache.Set(&first)
+	cache.mutex.RLock()
+	before := cache.value != nil
+	cache.mutex.RUnlock()
+	cache.Invalidate()
+	_, hit := cache.Get()
+	cache.mutex.RLock()
+	after := cache.value != nil
+	cache.mutex.RUnlock()
+	cache.Set(&second)
+	value, hitAfterSet := cache.Get()
+	t.Logf("stored reference before=%t after=%t, hit after invalidate=%t, hit after set=%t", before, after, hit, hitAfterSet)
+	if !before || after || hit || !hitAfterSet || value != &second {
+		t.Fatal("expected invalidation to clear the payload and permit a subsequent cache hit")
+	}
+}
