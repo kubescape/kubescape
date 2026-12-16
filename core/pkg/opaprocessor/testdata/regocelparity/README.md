@@ -117,9 +117,10 @@ Three cases are added rather than copied. A refresh does not remove them, becaus
 Six more cases are added the same way, two each for the CPU controls C-0050, C-0268
 and C-0270: `pod-below-minimum` (a 50m request and a 400m limit) and
 `pod-above-maximum` (a 6 CPU request and an 8 CPU limit). regolibrary's CPU cases only
-use values inside the CEL bundle's bounds (0.1 and 0.5 minimums, 5 maximum), so the
-harness could not see that the Rego default config has no bounds. They are recorded as
-gaps, as the memory controls were.
+use values inside the CEL bundle's old bounds (0.1 and 0.5 minimums, 5 maximum), so the
+harness could not see that the Rego default config has no bounds. They were recorded as
+gaps, as the memory controls were, until cel-admission-library v0.17 matched the Rego
+defaults. Both sides now agree on them and they stay as regression cases.
 
 ## Refreshing
 

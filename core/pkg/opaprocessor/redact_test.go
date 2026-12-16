@@ -48,6 +48,12 @@ func TestRedactArg(t *testing.T) {
 		{`sh -c "server --password '-` + fake + `'"`, `sh -c "server --password XXXXXX"`},
 		{`server --password "-` + fake + `" --port 80`, "server --password XXXXXX --port 80"},
 		{"server --password --port 80", "server --password --port 80"},
+		{"server --password -" + fake + " --port 80", "server --password XXXXXX --port 80"},
+		{"server --password -1" + fake, "server --password XXXXXX"},
+		{"app --connection-string -user:" + fake + "@tcp(db)/app", "app --connection-string XXXXXX"},
+		{"server --password -v", "server --password -v"},
+		{"server --password --port=80", "server --password --port=80"},
+		{"server --password --token " + fake, "server --password --token XXXXXX"},
 		{`server --token 'true'`, `server --token 'true'`},
 		{"Authorization: Bearer " + fake, "Authorization: XXXXXX"},
 		{"X-Api-Key: " + fake, "X-Api-Key: XXXXXX"},
@@ -77,6 +83,12 @@ func TestRedactCommandLine(t *testing.T) {
 	argv := []string{"server", "--password", fake, "--secret", "--verbose", "--port", "80", "--token=" + fake, "--enable-token-auth", "true"}
 	redactCommandLine(argv)
 	assert.Equal(t, []string{"server", "--password", "XXXXXX", "--secret", "--verbose", "--port", "80", "--token=XXXXXX", "--enable-token-auth", "true"}, argv)
+}
+
+func TestRedactCommandLine_DashPrefixedValue(t *testing.T) {
+	argv := []string{"server", "--password", "-" + fake, "--secret", "--debug", "--token", "-v"}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"server", "--password", "XXXXXX", "--secret", "--debug", "--token", "-v"}, argv)
 }
 
 func TestRedactCommandLine_FlagValueSpansCommandAndArgs(t *testing.T) {
@@ -222,11 +234,25 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 		{"--bearer=" + fake, "--bearer=XXXXXX"},
 		{"server --db-pass " + fake, "server --db-pass XXXXXX"},
 		{"--header=X-Vault-Token: " + fake, "--header=X-Vault-Token: XXXXXX"},
+		{"app --dsn root:" + fake + "@tcp(db:3306)/app", "app --dsn XXXXXX"},
+		{"app --dsn=root:" + fake + "@tcp(db:3306)/app", "app --dsn=XXXXXX"},
+		{"app -dsn root:" + fake + "@tcp(db:3306)/app", "app -dsn XXXXXX"},
+		{"app --db-dsn root:" + fake + "@tcp(db)/app", "app --db-dsn XXXXXX"},
+		{"sh -c 'app --dsn root:" + fake + "@tcp(db:3306)/app'", "sh -c 'app --dsn XXXXXX'"},
+		{"app --data-source-name root:" + fake + "@tcp(db:3306)/app", "app --data-source-name XXXXXX"},
+		{"app --data-source-name=root:" + fake + "@tcp(db:3306)/app", "app --data-source-name=XXXXXX"},
+		{"app --data_source_name root:" + fake + "@tcp(db:3306)/app", "app --data_source_name XXXXXX"},
+		{"sh -c 'app --data-source-name root:" + fake + "@tcp(db:3306)/app'", "sh -c 'app --data-source-name XXXXXX'"},
 		// Look-alikes that are not secrets stay as they are.
 		{"--bypass=on", "--bypass=on"},
 		{"--passthrough=yes", "--passthrough=yes"},
 		{"--author=me", "--author=me"},
 		{"--authorization-mode=Node,RBAC", "--authorization-mode=Node,RBAC"},
+		{"--dsn-file=/etc/app/dsn", "--dsn-file=/etc/app/dsn"},
+		{"--readSnapshot=latest", "--readSnapshot=latest"},
+		{"--secret-name=db-creds", "--secret-name=db-creds"},
+		{"--datasource-name=prometheus", "--datasource-name=prometheus"},
+		{"--data-source-name-file=/etc/app/dsn", "--data-source-name-file=/etc/app/dsn"},
 		{"https://github.com/org/repo.git", "https://github.com/org/repo.git"},
 		{"ssh://git@github.com/org/repo.git", "ssh://git@github.com/org/repo.git"},
 		{"ssh -p 2222 host", "ssh -p 2222 host"},
@@ -247,12 +273,18 @@ func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
 	mysql := []string{"mysql", "-uroot", "-p" + fake, "app"}
 	redis := []string{"/usr/local/bin/redis-cli", "-a", fake, "ping"}
 	curl := []string{"curl", "-u", "admin:" + fake, "http://x"}
+	dsn := []string{"app", "--dsn", "root:" + fake + "@tcp(db:3306)/app"}
+	dataSourceName := []string{"app", "--data-source-name", "root:" + fake + "@tcp(db:3306)/app"}
 	redactCommandLine(mysql)
 	redactCommandLine(redis)
 	redactCommandLine(curl)
+	redactCommandLine(dsn)
+	redactCommandLine(dataSourceName)
 	assert.Equal(t, []string{"mysql", "-uroot", "-pXXXXXX", "app"}, mysql)
 	assert.Equal(t, []string{"/usr/local/bin/redis-cli", "-a", "XXXXXX", "ping"}, redis)
 	assert.Equal(t, []string{"curl", "-u", "admin:XXXXXX", "http://x"}, curl)
+	assert.Equal(t, []string{"app", "--dsn", "XXXXXX"}, dsn)
+	assert.Equal(t, []string{"app", "--data-source-name", "XXXXXX"}, dataSourceName)
 }
 
 func TestRedactArg_ClientEdgeCases(t *testing.T) {
@@ -356,6 +388,48 @@ func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
 	}
 }
 
+func TestRedactAnnotations_URLPasswords(t *testing.T) {
+	obj := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": map[string]any{
+			"name": "app",
+			"annotations": map[string]any{
+				"example.com/git-repo":                 "https://bot:" + fake + "@git.example.com/org/app.git",
+				"nginx.ingress.kubernetes.io/auth-url": "https://user:" + fake + "@auth.example.com/check",
+				"example.com/docs":                     "https://example.com/docs",
+				"example.com/owner":                    "team-a",
+				"example.com/at-user":                  "https://alice@example.com:" + fake + "@git.example.com/org/app.git",
+				"example.com/config":                   `{"url":"https://user:` + fake + `@host","email":"admin@example.com"}`,
+				"example.com/quote":                    "https://user:pa'" + fake + "@host/repo",
+				"example.com/list":                     `["https://example.com","admin@example.com"]`,
+			},
+		},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"annotations": map[string]any{"example.com/mirror": "https://" + fake + "@git.example.com/org/app.git"},
+				},
+			},
+		},
+	}
+	w := workloadinterface.NewWorkloadObj(obj)
+	redactAnnotations(w)
+
+	annotations := w.GetAnnotations()
+	assert.Equal(t, "https://bot:XXXXXX@git.example.com/org/app.git", annotations["example.com/git-repo"])
+	assert.Equal(t, "https://user:XXXXXX@auth.example.com/check", annotations["nginx.ingress.kubernetes.io/auth-url"])
+	assert.Equal(t, "https://example.com/docs", annotations["example.com/docs"])
+	assert.Equal(t, "team-a", annotations["example.com/owner"])
+	assert.Equal(t, "https://XXXXXX@example.com:XXXXXX@git.example.com/org/app.git", annotations["example.com/at-user"])
+	assert.Equal(t, `{"url":"https://user:XXXXXX@host","email":"admin@example.com"}`, annotations["example.com/config"])
+	assert.Equal(t, "https://user:XXXXXX@host/repo", annotations["example.com/quote"])
+	assert.Equal(t, `["https://example.com","admin@example.com"]`, annotations["example.com/list"])
+	templateAnnotations, ok := workloadinterface.InspectMap(w.GetObject(), "spec", "template", "metadata", "annotations")
+	require.True(t, ok)
+	assert.Equal(t, "https://XXXXXX@git.example.com/org/app.git", templateAnnotations.(map[string]any)["example.com/mirror"])
+}
+
 func TestIsSecretName_AnnotationNames(t *testing.T) {
 	for _, name := range []string{"db-pass", "pwd", "auth", "connection-string", "passphrase"} {
 		assert.True(t, isSecretName(name), name)
@@ -363,4 +437,191 @@ func TestIsSecretName_AnnotationNames(t *testing.T) {
 	for _, name := range []string{"bypass", "author", "passthrough", "auth-mode", "owner"} {
 		assert.False(t, isSecretName(name), name)
 	}
+}
+
+func TestRedactArg_ClientPasswordFlags(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"sshpass -p " + fake + " ssh host", "sshpass -p XXXXXX ssh host"},
+		{"sshpass -p" + fake + " ssh host", "sshpass -pXXXXXX ssh host"},
+		{"sshpass -v -p " + fake + " rsync -a /src host:/dst", "sshpass -v -p XXXXXX rsync -a /src host:/dst"},
+		{"sh -c 'sshpass -p " + fake + " scp f host:/tmp'", "sh -c 'sshpass -p XXXXXX scp f host:/tmp'"},
+		{"/usr/bin/sshpass -p -" + fake + " ssh host", "/usr/bin/sshpass -p XXXXXX ssh host"},
+		{"ldapsearch -x -D cn=admin,dc=example,dc=org -w " + fake + " -b dc=example,dc=org", "ldapsearch -x -D cn=admin,dc=example,dc=org -w XXXXXX -b dc=example,dc=org"},
+		{"ldapmodify -D cn=admin -w " + fake + " -f change.ldif", "ldapmodify -D cn=admin -w XXXXXX -f change.ldif"},
+		{"ldapwhoami -x -w " + fake, "ldapwhoami -x -w XXXXXX"},
+		{"/opt/mssql-tools18/bin/sqlcmd -S db -U sa -P " + fake + " -Q 'SELECT 1'", "/opt/mssql-tools18/bin/sqlcmd -S db -U sa -P XXXXXX -Q 'SELECT 1'"},
+		{"bcp dbo.t out t.dat -S db -U sa -P " + fake, "bcp dbo.t out t.dat -S db -U sa -P XXXXXX"},
+		{"until sqlcmd -U sa -P -" + fake + " -Q 'SELECT 1'; do sleep 1; done", "until sqlcmd -U sa -P XXXXXX -Q 'SELECT 1'; do sleep 1; done"},
+		// Attached and grouped forms, as the clients' option parsers read them.
+		{"sshpass -vp " + fake + " ssh host", "sshpass -vp XXXXXX ssh host"},
+		{"sshpass -vp" + fake + " ssh host", "sshpass -vpXXXXXX ssh host"},
+		{"sh -c 'sshpass -vep " + fake + " scp f host:/tmp'", "sh -c 'sshpass -vep XXXXXX scp f host:/tmp'"},
+		{"ldapsearch -x -w" + fake + " -b dc=example,dc=org", "ldapsearch -x -wXXXXXX -b dc=example,dc=org"},
+		{"sh -c 'ldapwhoami -x -w" + fake + "'", "sh -c 'ldapwhoami -x -wXXXXXX'"},
+		{"sqlcmd -S db -U sa -P" + fake + " -Q 'SELECT 1'", "sqlcmd -S db -U sa -PXXXXXX -Q 'SELECT 1'"},
+		{"bcp dbo.t out t.dat -U sa -P" + fake, "bcp dbo.t out t.dat -U sa -PXXXXXX"},
+		// The command sshpass runs keeps its own flags: -p is ssh's port.
+		{"sshpass -p " + fake + " ssh -p 2222 host", "sshpass -p XXXXXX ssh -p 2222 host"},
+		{"sshpass -vp " + fake + " ssh -p2222 host", "sshpass -vp XXXXXX ssh -p2222 host"},
+		{"sshpass -vf /etc/pw ssh -p 2222 host", "sshpass -vf /etc/pw ssh -p 2222 host"},
+		// An option's value is only that value, even when it looks like options.
+		{"sshpass -P -vf -p" + fake + " ssh host", "sshpass -P -vf -pXXXXXX ssh host"},
+		{"sh -c 'sshpass -P -vf -p " + fake + " ssh host'", "sh -c 'sshpass -P -vf -p XXXXXX ssh host'"},
+		{"sshpass -p -p ssh host", "sshpass -p XXXXXX ssh host"},
+		{"sshpass -p -ab1P ssh -p 2222 host", "sshpass -p XXXXXX ssh -p 2222 host"},
+		{"sshpass -f -p ssh -p 2222 host", "sshpass -f -p ssh -p 2222 host"},
+		{"sshpass -P -c -p" + fake + " ssh host", "sshpass -P -c -pXXXXXX ssh host"},
+		{"sshpass -P --password -p" + fake + " ssh host", "sshpass -P --password -pXXXXXX ssh host"},
+		// A client's own -c takes no script.
+		{"ldapsearch -x -c -w" + fake + " -b dc=x", "ldapsearch -x -c -wXXXXXX -b dc=x"},
+		{"ldapsearch -c -w " + fake + " -b dc=x", "ldapsearch -c -w XXXXXX -b dc=x"},
+		{"mysql -c -p" + fake + " db", "mysql -c -pXXXXXX db"},
+		{"sh -c 'ldapsearch -c -w" + fake + "'", "sh -c 'ldapsearch -c -wXXXXXX'"},
+		{"sh -c 'TOKEN=abc ./run'", "sh -c 'TOKEN=XXXXXX ./run'"},
+		// A password that is a client name runs no client.
+		{"sshpass -p mysql ssh -p2222 host", "sshpass -p XXXXXX ssh -p2222 host"},
+		{"sshpass -p redis-cli ssh -a host", "sshpass -p XXXXXX ssh -a host"},
+		{"sshpass -vp -p ssh -p 2222 host", "sshpass -vp XXXXXX ssh -p 2222 host"},
+		// -- ends sshpass's options.
+		{"sshpass -e -- ssh -p 2222 host", "sshpass -e -- ssh -p 2222 host"},
+		{"sshpass -f /etc/pw ssh -p 2222 host", "sshpass -f /etc/pw ssh -p 2222 host"},
+		{"sshpass -e ssh -p2222 host", "sshpass -e ssh -p2222 host"},
+		// The same short flags of other programs stay as they are.
+		{"ssh -p 2222 host", "ssh -p 2222 host"},
+		{"grep -w word file", "grep -w word file"},
+		{"psql -P pager=off", "psql -P pager=off"},
+		{"ldapsearch -W -b dc=example,dc=org", "ldapsearch -W -b dc=example,dc=org"},
+		{"ldapsearch -x -b dc=x; grep -wfoo file", "ldapsearch -x -b dc=x; grep -wfoo file"},
+		{"grep -wfoo file", "grep -wfoo file"},
+		// OpenLDAP reads its options in getopt groups.
+		{"ldapsearch -xw " + fake + " -b dc=x", "ldapsearch -xw XXXXXX -b dc=x"},
+		{"ldapsearch -xw" + fake + " -b dc=x", "ldapsearch -xwXXXXXX -b dc=x"},
+		{"ldapsearch -LLLxw " + fake + " uid=a", "ldapsearch -LLLxw XXXXXX uid=a"},
+		{"ldapmodify -axw " + fake + " -f a.ldif", "ldapmodify -axw XXXXXX -f a.ldif"},
+		{"sh -c 'ldapwhoami -xZw" + fake + "'", "sh -c 'ldapwhoami -xZwXXXXXX'"},
+		// Look-alikes: another option takes the rest, or -W prompts.
+		{"ldapsearch -bw -x", "ldapsearch -bw -x"},
+		{"ldapsearch -xbw -s base", "ldapsearch -xbw -s base"},
+		{"ldapsearch -xW -b dc=x", "ldapsearch -xW -b dc=x"},
+		{"ldapsearch -x -b dc=x; grep -xw foo file", "ldapsearch -x -b dc=x; grep -xw foo file"},
+		{"grep -xw foo file", "grep -xw foo file"},
+		// redis-cli reads -a only as a separate word.
+		{"redis-cli -askpass ping", "redis-cli -askpass ping"},
+		{"ldapsearch -w; echo ready", "ldapsearch -w; echo ready"},
+		{"sqlcmd -Q 'SELECT 1'; grep -P x file", "sqlcmd -Q 'SELECT 1'; grep -P x file"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
+func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
+	tests := []struct {
+		in, want []string
+	}{
+		{[]string{"sshpass", "-p", fake, "ssh", "-p", "2222", "host"}, []string{"sshpass", "-p", "XXXXXX", "ssh", "-p", "2222", "host"}},
+		{[]string{"sshpass", "-p" + fake, "ssh", "host"}, []string{"sshpass", "-pXXXXXX", "ssh", "host"}},
+		{[]string{"sshpass", "-vp", fake, "ssh", "-p", "2222", "host"}, []string{"sshpass", "-vp", "XXXXXX", "ssh", "-p", "2222", "host"}},
+		{[]string{"sshpass", "-vp" + fake, "ssh", "-p2222", "host"}, []string{"sshpass", "-vpXXXXXX", "ssh", "-p2222", "host"}},
+		{[]string{"sshpass", "-P", "-vf", "-p" + fake, "ssh", "host"}, []string{"sshpass", "-P", "-vf", "-pXXXXXX", "ssh", "host"}},
+		{[]string{"sshpass", "-p", "-ab1P", "ssh", "-p", "2222", "host"}, []string{"sshpass", "-p", "XXXXXX", "ssh", "-p", "2222", "host"}},
+		{[]string{"sshpass", "-p", "-p", "ssh", "host"}, []string{"sshpass", "-p", "XXXXXX", "ssh", "host"}},
+		{[]string{"sshpass", "-P", "-c", "-p" + fake, "ssh", "host"}, []string{"sshpass", "-P", "-c", "-pXXXXXX", "ssh", "host"}},
+		{[]string{"sshpass", "-p", "-c", "ssh", "host"}, []string{"sshpass", "-p", "XXXXXX", "ssh", "host"}},
+		{[]string{"ldapsearch", "-xw", fake, "-b", "dc=x"}, []string{"ldapsearch", "-xw", "XXXXXX", "-b", "dc=x"}},
+		{[]string{"ldapsearch", "-xw" + fake, "-b", "dc=x"}, []string{"ldapsearch", "-xwXXXXXX", "-b", "dc=x"}},
+		{[]string{"ldapsearch", "-xbw", "-s", "base"}, []string{"ldapsearch", "-xbw", "-s", "base"}},
+		{[]string{"grep", "-xw", "foo", "file"}, []string{"grep", "-xw", "foo", "file"}},
+		{[]string{"ldapsearch", "-c", "-w" + fake, "-b", "dc=x"}, []string{"ldapsearch", "-c", "-wXXXXXX", "-b", "dc=x"}},
+		{[]string{"mysql", "-c", "-p" + fake, "db"}, []string{"mysql", "-c", "-pXXXXXX", "db"}},
+		{[]string{"sshpass", "-p", "mysql", "ssh", "-p2222", "host"}, []string{"sshpass", "-p", "XXXXXX", "ssh", "-p2222", "host"}},
+		{[]string{"sshpass", "-vp", "-p", "ssh", "-p", "2222", "host"}, []string{"sshpass", "-vp", "XXXXXX", "ssh", "-p", "2222", "host"}},
+		{[]string{"sshpass", "-e", "--", "ssh", "-p", "2222", "host"}, []string{"sshpass", "-e", "--", "ssh", "-p", "2222", "host"}},
+		{[]string{"ldapsearch", "-x", "-w" + fake, "-b", "dc=example,dc=org"}, []string{"ldapsearch", "-x", "-wXXXXXX", "-b", "dc=example,dc=org"}},
+		{[]string{"ldapsearch", "-x", "-W", "-b", "dc=example,dc=org"}, []string{"ldapsearch", "-x", "-W", "-b", "dc=example,dc=org"}},
+		{[]string{"/opt/mssql-tools18/bin/sqlcmd", "-U", "sa", "-P" + fake}, []string{"/opt/mssql-tools18/bin/sqlcmd", "-U", "sa", "-PXXXXXX"}},
+		{[]string{"ldapsearch", "-x", "-w", fake, "-b", "dc=example,dc=org"}, []string{"ldapsearch", "-x", "-w", "XXXXXX", "-b", "dc=example,dc=org"}},
+		{[]string{"sqlcmd", "-S", "db", "-U", "sa", "-P", "-" + fake}, []string{"sqlcmd", "-S", "db", "-U", "sa", "-P", "XXXXXX"}},
+		// A -P with nothing after it has no value to mask.
+		{[]string{"/opt/mssql-tools18/bin/sqlcmd", "-P"}, []string{"/opt/mssql-tools18/bin/sqlcmd", "-P"}},
+	}
+	for _, tc := range tests {
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
+
+	command := []string{"/opt/mssql-tools18/bin/sqlcmd", "-S", "db", "-P"}
+	args := []string{fake, "-Q", "SELECT 1"}
+	redactCommandLine(command, args)
+	assert.Equal(t, []string{"XXXXXX", "-Q", "SELECT 1"}, args)
+}
+
+func TestRemoveData_RedactsVolumeSecrets(t *testing.T) {
+	obj := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "app"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{map[string]any{"name": "app", "image": "app:1"}},
+					"volumes": []any{
+						map[string]any{"name": "src", "gitRepo": map[string]any{"repository": "https://bot:" + fake + "@git.example.com/org/app.git"}},
+						map[string]any{"name": "share", "flexVolume": map[string]any{
+							"driver":  "example.com/cifs",
+							"options": map[string]any{"username": "svc", "password": fake, "readonly": "true"},
+						}},
+						map[string]any{"name": "data", "emptyDir": map[string]any{}},
+					},
+				},
+			},
+		},
+	}
+	w := workloadinterface.NewWorkloadObj(obj)
+	removeData(w)
+
+	raw, ok := workloadinterface.InspectMap(w.GetObject(), "spec", "template", "spec", "volumes")
+	require.True(t, ok)
+	volumes := raw.([]any)
+	require.Len(t, volumes, 3)
+	assert.Equal(t, "https://bot:XXXXXX@git.example.com/org/app.git", volumes[0].(map[string]any)["gitRepo"].(map[string]any)["repository"])
+	assert.Equal(t, map[string]any{"username": "svc", "password": "XXXXXX", "readonly": "true"}, volumes[1].(map[string]any)["flexVolume"].(map[string]any)["options"])
+	assert.Equal(t, map[string]any{"name": "data", "emptyDir": map[string]any{}}, volumes[2])
+}
+
+// A PodTemplate keeps its pod spec at template.spec, and a password option
+// spelled like a boolean is still a password.
+func TestRemoveData_RedactsPodTemplateVolumeSecrets(t *testing.T) {
+	obj := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "PodTemplate",
+		"metadata":   map[string]any{"name": "app"},
+		"template": map[string]any{
+			"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "app", "image": "app:1"}},
+				"volumes": []any{
+					map[string]any{"name": "src", "gitRepo": map[string]any{"repository": "https://bot:" + fake + "@git.example.com/org/app.git"}},
+					map[string]any{"name": "share", "flexVolume": map[string]any{
+						"driver":  "example.com/cifs",
+						"options": map[string]any{"username": "svc", "password": "true", "token": "false", "readonly": "false"},
+					}},
+				},
+			},
+		},
+	}
+	w := workloadinterface.NewWorkloadObj(obj)
+	removeData(w)
+
+	raw, ok := workloadinterface.InspectMap(w.GetObject(), "template", "spec", "volumes")
+	require.True(t, ok)
+	volumes := raw.([]any)
+	require.Len(t, volumes, 2)
+	assert.Equal(t, "https://bot:XXXXXX@git.example.com/org/app.git", volumes[0].(map[string]any)["gitRepo"].(map[string]any)["repository"])
+	assert.Equal(t, map[string]any{"username": "svc", "password": "XXXXXX", "token": "XXXXXX", "readonly": "false"}, volumes[1].(map[string]any)["flexVolume"].(map[string]any)["options"])
 }

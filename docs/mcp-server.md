@@ -330,6 +330,63 @@ The assessment is made from the workload object as it is stored. For a controlle
 }
 ```
 
+#### `top_vulnerabilities`
+
+Answer "what are the worst CVEs in the cluster?" from the vulnerability reports Kubescape has already stored. The tool returns one item per CVE, across workloads it can associate with stored reports, and is read-only: it never starts a scan. `what_to_fix_first` ranks workloads; this tool ranks CVEs.
+
+If the tool cannot list `VulnerabilityManifestSummary` objects, it can still return a successful response with a `warnings` entry. Workloads with only an image report are omitted because their reports cannot be linked to them. Clients should check `warnings` on every page and surface this warning as partial coverage. `counts` and `total` describe the available matches, and `truncated` and `next_offset` paginate those matches. Even `truncated: false` can accompany partial coverage. If complete coverage is required, restore access to the summaries and rerun from `offset: 0`.
+
+Items are ordered by severity, then by how many workloads load the vulnerable package at runtime, then by how many workloads have the CVE, fixable first, and then by ID, so the order is the same on every call. A CVE that one source rates Critical and another High is Critical. The findings, and whether each package is loaded (`yes`, `no` or `unknown`), are read as `what_to_fix_first` reads them (see below). A workload that has the CVE in several packages counts once, with the most certain value among them: `yes`, then `unknown`, then `no`. An item's `loaded` is the most certain value among its workloads.
+
+Each item gives:
+- `workloads`: how many workloads have the CVE (`total`), and how many of them load it (`loaded`), may load it (`unknown`) or do not (`not_loaded`).
+- `example_workloads`: up to 3 of them, the ones that load it first.
+- `packages`: up to 3 of the packages that carry it (name, version, type and `purl`), and `packages_total`. The package object omits `purl` when unavailable. Two packages that differ only in their PURL (two Maven artifacts in different groups, say) are two packages.
+- `fixable`, and `fixed_in` with every fixed version the reports name.
+
+`counts` cover every CVE that matched, not only the items returned: by severity, by `loaded`, how many are fixable, and how many workloads have at least one of them. `loaded_only` (which keeps `unknown`), `fixable_only`, `namespace` and `min_severity` work as in `what_to_fix_first`, and are applied to findings before they are grouped, so the counts describe the filtered result. `truncated` is `true` when entries remain after the current page, and `next_offset` gives the offset of the next item. The final page has `truncated: false` and omits `next_offset`, even if `total` exceeds `limit`. When `truncated` is `true` and `namespace` is unset, `narrow_with` gives the number of CVEs per namespace when they are in more than one namespace (as in `what_to_fix_first`, it is left out when one namespace has them all, since narrowing to it would not cut the answer). An agent should narrow the question rather than read the next page; `offset` is for programs that read every item. Each call reads the reports again, so if a report changes between two calls, a CVE can be listed twice or not at all, and `total` is the count at the latest call.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `namespace` | string | No | Only count workloads in this namespace (default: cluster-wide) |
+| `min_severity` | string | No | Lowest severity to consider: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `loaded_only` | boolean | No | Only count findings whose package is loaded; `unknown` is kept because it is not proof the package is unused |
+| `fixable_only` | boolean | No | Only count findings with a fixed version |
+| `limit` | number | No | CVEs to return, 1 to 100 (default 20) |
+| `offset` | number | No | CVEs to skip (default 0) |
+
+**Example response** (`{"limit": 1}` on a kind cluster, `note` left out):
+```json
+{
+  "scope": {"min_severity": "High", "namespace": "all namespaces"},
+  "counts": {"cves": 4602, "workloads": 27, "by_severity": {"Critical": 530, "High": 4072}, "by_loaded": {"unknown": 3748, "yes": 854}, "fixable": 4283},
+  "total": 4602, "returned": 1, "truncated": true, "next_offset": 1,
+  "narrow_with": {"namespace": {"bench": 4540, "default": 194, "demo": 206, "pr-explain": 198}},
+  "items": [
+    {
+      "id": "CVE-2024-24790",
+      "severity": "Critical",
+      "loaded": "yes",
+      "workloads": {"total": 12, "loaded": 12, "unknown": 0, "not_loaded": 0},
+      "example_workloads": [
+        {"namespace": "bench", "kind": "Deployment", "name": "caddy", "loaded": "yes"},
+        {"namespace": "bench", "kind": "Deployment", "name": "grafana", "loaded": "yes"},
+        {"namespace": "bench", "kind": "Deployment", "name": "mariadb", "loaded": "yes"}
+      ],
+      "packages": [
+        {"name": "stdlib", "version": "go1.16.7", "type": "go-module", "purl": "pkg:golang/stdlib@1.16.7"},
+        {"name": "stdlib", "version": "go1.18.2", "type": "go-module", "purl": "pkg:golang/stdlib@1.18.2"},
+        {"name": "stdlib", "version": "go1.19.12", "type": "go-module", "purl": "pkg:golang/stdlib@1.19.12"}
+      ],
+      "packages_total": 8,
+      "fixable": true,
+      "fixed_in": ["1.21.11", "1.22.4"]
+    }
+  ]
+}
+```
+
 #### `what_to_fix_first`
 
 Answer "what should I fix first, and why?" from the vulnerability reports Kubescape has already stored. The tool ranks workloads by their most urgent vulnerability and says, for each one, why it is ranked where it is. It is read-only and never starts a scan.
@@ -392,7 +449,7 @@ When the ranking has more workloads than `limit`, `truncated` is `true` and `nar
 
 Find every workload whose stored vulnerability reports contain a given CVE, and report whether the vulnerable package is loaded at runtime (`yes`, `no`, or `unknown`). It is read-only and never starts a scan.
 
-`loaded` uses the same report-pairing logic as `what_to_fix_first` (comparing each workload container's filtered relevancy report against its image's full report, and falling back to `VulnerabilityManifestSummary` links when only the image report exists). Counts (`total` workloads found, and how many are `loaded`) come first; `items` is capped at `limit` with `truncated: true` and `narrow_with` namespace counts when cluster-wide. A CVE not present in any report returns a successful response with zero counts.
+`loaded` uses the same report-pairing logic as `what_to_fix_first` (comparing each workload container's filtered relevancy report against its image's full report, and falling back to `VulnerabilityManifestSummary` links when only the image report exists). Counts (`total` workloads found, and how many are `loaded`) come first; `items` is capped at `limit` with `truncated: true` and `narrow_with` namespace counts when cluster-wide. A CVE not present in any report returns a successful response with zero counts. A finding matches by its own ID or by one of its `aliases`: for packages matched through the GitHub advisory database the report names the GHSA advisory and lists the CVE as related, so the finding shows the GHSA as `id` and the CVE in `aliases`.
 
 **Parameters:**
 | Parameter | Type | Required | Description |

@@ -92,11 +92,10 @@ func createPSSPredictorTools(ksServer *KubescapeMcpserver) {
 			"workload_name": {workloadName},
 		}
 		return ksServer.doAnalysis(ctx, "predict_pss_compliance", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			dynClient, err := ksServer.getDynamicClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}
-			dynClient := k8sClient.DynamicClient
 
 			listTargets := pssWorkloadTargets
 			var filterKind, filterName string

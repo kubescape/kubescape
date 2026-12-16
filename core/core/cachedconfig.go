@@ -107,12 +107,20 @@ func (ks *Kubescape) ViewCachedConfig(viewConfig *metav1.ViewConfig) error {
 	}
 
 	if viewConfig.Writer != nil {
+		// Text output with nothing set is empty, which looks like the command
+		// failed silently. JSON and YAML keep printing an empty object.
+		if outputFormat == "text" && len(strings.TrimSpace(string(formatted))) == 0 {
+			_, err = fmt.Fprintln(viewConfig.Writer, emptyCachedConfigMessage)
+			return err
+		}
 		_, err = fmt.Fprint(viewConfig.Writer, string(formatted))
 		return err
 	}
 
 	return nil
 }
+
+const emptyCachedConfigMessage = "No configuration values are set. Set one with 'kubescape config set', or pass --include-empty to list every key."
 
 func (ks *Kubescape) ValidateCachedConfig(validateConfig *metav1.ValidateConfig) error {
 	if validateConfig == nil {

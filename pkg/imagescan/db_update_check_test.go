@@ -198,3 +198,116 @@ func TestNewVulnerabilityDBWithContext_FailedRedirectDoesNotShowItsTarget(t *tes
 		})
 	}
 }
+
+// assertFailureHidesTokens loads the database with an optional and then a
+// required update. Both have to say what failed without any of the tokens.
+func assertFailureHidesTokens(t *testing.T, listingURL, reason string) {
+	t.Helper()
+	installCfg, _ := cachedVulnerabilityDB(t)
+	distCfg := distribution.Config{LatestURL: listingURL}
+	logs := captureImagescanLogs(t)
+
+	provider, _, err := NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, true)
+	require.NoError(t, err, "an optional update only warns")
+	require.NoError(t, provider.Close())
+	assert.Contains(t, logs(), updateFailedWarning)
+	assert.Contains(t, logs(), reason)
+	assert.NotContains(t, logs(), "-token")
+
+	distCfg.RequireUpdateCheck = true
+	_, _, err = NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, true)
+	require.ErrorContains(t, err, "unable to update db")
+	assert.ErrorContains(t, err, reason)
+	assert.NotContains(t, err.Error(), "-token")
+}
+
+// writeRawResponse sends response as it is, because the server would fix it.
+func writeRawResponse(t *testing.T, w http.ResponseWriter, response string) {
+	t.Helper()
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if !assert.NoError(t, err) {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	_, err = conn.Write([]byte(response))
+	assert.NoError(t, err)
+}
+
+func TestNewVulnerabilityDBWithContext_FailedDownloadDoesNotShowTheURL(t *testing.T) {
+	tests := []struct {
+		name        string
+		archivePath string
+		response    string
+		reason      string
+	}{
+		{"connection is closed", "db.tar.zst", "", "unable to download db: EOF"},
+		{"archive is missing", "db.tar.zst", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "bad response code: 404"},
+		{"path is not an archive", "db", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "bad response code: 404"},
+		{"length is not valid", "db.tar.zst", "HTTP/1.1 200 OK\r\nContent-Length: length-token\r\n\r\n", "malformed HTTP response"},
+		{"trailer is not valid", "db.tar.zst", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: trailer-token\x00\r\n\r\n", "malformed HTTP response"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, description := cachedVulnerabilityDB(t)
+			description.Built.Time = description.Built.Add(time.Hour)
+			mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/latest.json" {
+					writeRawResponse(t, w, tt.response)
+					return
+				}
+				// Encoded here because Write wants a checksum.
+				latest := distribution.LatestDocument{Archive: distribution.Archive{Description: description, Path: tt.archivePath}}
+				assert.NoError(t, json.NewEncoder(w).Encode(latest))
+			}))
+			defer mirror.Close()
+			host := strings.TrimPrefix(mirror.URL, "http://")
+
+			assertFailureHidesTokens(t, "http://user-token:pass-token@"+host+"/latest.json?key=query-token&x=.json", tt.reason)
+		})
+	}
+}
+
+func TestNewVulnerabilityDBWithContext_MalformedListingResponseIsNotShown(t *testing.T) {
+	for name, response := range map[string]string{
+		"length":              "HTTP/1.1 302 Found\r\nContent-Length: query-token\r\n\r\n",
+		"conflicting lengths": "HTTP/1.1 200 OK\r\nContent-Length: 1-token\r\nContent-Length: 2-token\r\n\r\n",
+		"transfer encoding":   "HTTP/1.1 302 Found\r\nTransfer-Encoding: query-token\r\n\r\n",
+		"trailer":             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: query-token\x00\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeRawResponse(t, w, response)
+			}))
+			defer mirror.Close()
+
+			assertFailureHidesTokens(t, mirror.URL+"/latest.json", "malformed HTTP response")
+		})
+	}
+}
+
+func TestNewVulnerabilityDBWithContext_ConnectionClosedInsideHeadersIsReported(t *testing.T) {
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeRawResponse(t, w, "HTTP/1.1 200 OK\r\n")
+	}))
+	defer mirror.Close()
+
+	assertFailureHidesTokens(t, mirror.URL+"/latest.json", "unexpected EOF")
+}
+
+func TestNewVulnerabilityDBWithContext_EmptyChecksumFileDoesNotShowItsURL(t *testing.T) {
+	_, description := cachedVulnerabilityDB(t)
+	description.Built.Time = description.Built.Add(time.Hour)
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/latest.json" {
+			latest := distribution.LatestDocument{Archive: distribution.Archive{Description: description, Path: "db.tar.zst"}}
+			assert.NoError(t, json.NewEncoder(w).Encode(latest))
+			return
+		}
+		// An empty body has no checksum in it.
+	}))
+	defer mirror.Close()
+	host := strings.TrimPrefix(mirror.URL, "http://")
+	sums := "http://user-token:pass-token@" + host + "/sums?key=query-token"
+
+	assertFailureHidesTokens(t, "http://"+host+"/latest.json?checksum=file:"+sums+"&x=.json", "no checksum found")
+}

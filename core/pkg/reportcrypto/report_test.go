@@ -1241,6 +1241,7 @@ func TestHasReportCiphertextRejectsDamagedValuesAfterPlainText(t *testing.T) {
 		{"cut off in the ciphertext", " " + nonce + ",Zm9v"},
 		{"cut off after a spaced comma", " " + nonce + ", Zm9v"},
 		{"cut off with spaces around the comma", " " + nonce + " , Zm9v"},
+		{"wrapped and cut off, lowercase nonce", "\nabcdefgh\nijklmnop,Zm9v"},
 		{"wrapped and cut off in the ciphertext", wrapped(nonce+",Zm9v", 4)},
 		{"indented lines and cut off in the ciphertext", "\n  " + nonce[:8] + "\n  " + nonce[8:] + ",Zm9v\n"},
 		{"quote before the nonce", `"` + nonce + "," + sealed + "]"},
@@ -1293,6 +1294,9 @@ func TestDecryptReportPreservesPlainTextMarkerWithPunctuation(t *testing.T) {
 		"ENC[AES256_GCM, q83vEj RWeJCrze8B, Zm9v]",
 		"ENC[AES256_GCM, q83vEj RWeJCrze8,Zm9v]",
 		"ENC[AES256_GCM, internationalize, localize]",
+		"ENC[AES256_GCM, INTERNATIONALIZE, localize",
+		"ENC[AES256_GCM, INTERNATIONALIZE, localize]",
+		"ENC[AES256_GCM, PersistentVolume, namespaced",
 		`The prefix "ENC[AES256_GCM," means encrypted data; see https://example.com?a=b]`,
 	} {
 		t.Run(text, func(t *testing.T) {

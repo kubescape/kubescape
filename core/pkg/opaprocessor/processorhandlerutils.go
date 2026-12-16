@@ -854,12 +854,25 @@ func (opap *OPAProcessor) cleanProcessedResource(resourceID string, res workload
 		opap.preserveEvidenceValues(resourceID, res)
 	}
 
-	if refsByContainer := removeData(res); len(refsByContainer) > 0 {
+	refs := map[string]map[string]map[string]struct{}{}
+	if objectsenvelopes.IsTypeRegoResponseVector(res.GetObject()) {
+		// A related object's reference-backed env var names are kept per
+		// object, so --hide can still anonymize them once removeData has
+		// cleared their references.
+		for path, refsByContainer := range removeRelatedObjectsData(res.GetObject()) {
+			refs[cautils.RelatedObjectEnvVarSecretRefsKey(resourceID, path)] = refsByContainer
+		}
+	} else if refsByContainer := removeData(res); len(refsByContainer) > 0 {
+		refs[resourceID] = refsByContainer
+	}
+	if len(refs) > 0 {
 		opap.mu.Lock()
 		if opap.EnvVarSecretRefs == nil {
 			opap.EnvVarSecretRefs = make(map[string]map[string]map[string]struct{})
 		}
-		opap.EnvVarSecretRefs[resourceID] = refsByContainer
+		for key, refsByContainer := range refs {
+			opap.EnvVarSecretRefs[key] = refsByContainer
+		}
 		opap.mu.Unlock()
 	}
 }
@@ -988,21 +1001,26 @@ func removeData(obj workloadinterface.IMetadata) map[string]map[string]struct{} 
 // vector, so each is cleaned as removeData cleans a reported object. Rules
 // attach either one object or a list of them, and a related object may itself
 // be a vector.
-func removeRelatedObjectsData(vector map[string]any) {
-	switch related := vector[objectsenvelopes.RelatedObjectsKey].(type) {
-	case map[string]any:
-		removeData(workloadinterface.NewWorkloadObj(related))
-	case []map[string]any:
-		for _, object := range related {
-			removeData(workloadinterface.NewWorkloadObj(object))
-		}
-	case []any:
-		for _, item := range related {
-			if object, ok := item.(map[string]any); ok {
-				removeData(workloadinterface.NewWorkloadObj(object))
+//
+// It returns the reference-backed env var names removeData found in each
+// related object, keyed by the object's path within the vector (see
+// cautils.ForEachRelatedObject), so that same-named containers of two related
+// objects stay apart.
+func removeRelatedObjectsData(vector map[string]any) map[string]map[string]map[string]struct{} {
+	refs := map[string]map[string]map[string]struct{}{}
+	_ = cautils.ForEachRelatedObject(vector, func(path string, object map[string]any) error {
+		if objectsenvelopes.IsTypeRegoResponseVector(object) {
+			for nested, refsByContainer := range removeRelatedObjectsData(object) {
+				refs[cautils.JoinRelatedObjectPath(path, nested)] = refsByContainer
 			}
+			return nil
 		}
-	}
+		if refsByContainer := removeData(workloadinterface.NewWorkloadObj(object)); len(refsByContainer) > 0 {
+			refs[path] = refsByContainer
+		}
+		return nil
+	})
+	return refs
 }
 
 func removeConfigMapData(workload workloadinterface.IWorkload) {
@@ -1045,6 +1063,7 @@ func removePodData(workload workloadinterface.IWorkload) map[string]map[string]s
 	workload.RemoveAnnotation("kubectl.kubernetes.io/last-applied-configuration")
 	workloadinterface.RemoveFromMap(workload.GetObject(), "metadata", "managedFields")
 	workloadinterface.RemoveFromMap(workload.GetObject(), "status")
+	redactVolumes(workload)
 
 	var refsByContainer map[string]map[string]struct{}
 	addRefsByContainer := func(byContainer map[string]map[string]struct{}) {
@@ -1063,23 +1082,24 @@ func removePodData(workload workloadinterface.IWorkload) map[string]map[string]s
 		}
 	}
 
+	obj, kind := workload.GetObject(), workload.GetKind()
+
 	// containers
-	if containers, err := workload.GetContainers(); err == nil && len(containers) > 0 {
+	if containers, err := podContainers[corev1.Container](obj, kind, "containers"); err == nil && len(containers) > 0 {
 		addRefsByContainer(removeContainersData(containers))
-		workloadinterface.SetInMap(workload.GetObject(), workloadinterface.PodSpec(workload.GetKind()), "containers", containers)
+		workloadinterface.SetInMap(obj, podSpecPath(kind), "containers", containers)
 	}
 
 	// init containers
-
-	if initContainers, err := workload.GetInitContainers(); err == nil && len(initContainers) > 0 {
+	if initContainers, err := podContainers[corev1.Container](obj, kind, "initContainers"); err == nil && len(initContainers) > 0 {
 		addRefsByContainer(removeContainersData(initContainers))
-		workloadinterface.SetInMap(workload.GetObject(), workloadinterface.PodSpec(workload.GetKind()), "initContainers", initContainers)
+		workloadinterface.SetInMap(obj, podSpecPath(kind), "initContainers", initContainers)
 	}
 
 	// ephemeral containers
-	if ephemeralContainers, err := workload.GetEphemeralContainers(); err == nil && len(ephemeralContainers) > 0 {
+	if ephemeralContainers, err := podContainers[corev1.EphemeralContainer](obj, kind, "ephemeralContainers"); err == nil && len(ephemeralContainers) > 0 {
 		addRefsByContainer(removeEphemeralContainersData(ephemeralContainers))
-		workloadinterface.SetInMap(workload.GetObject(), workloadinterface.PodSpec(workload.GetKind()), "ephemeralContainers", ephemeralContainers)
+		workloadinterface.SetInMap(obj, podSpecPath(kind), "ephemeralContainers", ephemeralContainers)
 	}
 
 	return refsByContainer

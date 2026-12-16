@@ -131,7 +131,10 @@ kubescape scan image "nginx" --exceptions exceptions.json
 
 The file is a JSON array of policies. Each policy waives the listed
 vulnerability IDs, or every vulnerability of the listed severities, in the
-images its targets match. Target attributes (`registry`, `organization`,
+images its targets match. A CVE also waives a finding reported under an advisory
+ID, such as a GHSA. An advisory that covers several CVEs, as Oracle's ELSA and
+Amazon's ALAS advisories can, is waived only when all of its CVEs, or the
+advisory ID itself, are listed. Target attributes (`registry`, `organization`,
 `imageName`, `imageTag`) are evaluated as **unanchored Go regular expressions**
 by default, and an empty attribute matches anything.
 

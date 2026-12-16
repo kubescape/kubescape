@@ -255,7 +255,7 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 	if err != nil {
 		return nil, mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubescape storage: %v", err), nil)
 	}
-	k8sClient, err := ksServer.getK8sClient()
+	k8sClient, err := ksServer.getDynamicK8sClient()
 	if err != nil {
 		return nil, mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 	}
@@ -472,9 +472,13 @@ func rankingPreamble(namespace string, minSeverity vulnexposure.Severity, filter
 // its image's report, with "unknown" for every finding.
 func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
 	fullByImage := map[string]*storagev1beta1.VulnerabilityManifest{}
+	filteredByImage := map[string]int{}
 	for i := range items {
 		m := &items[i]
-		if _, isWorkload := workloadFromManifest(m); isWorkload {
+		if w, isWorkload := workloadFromManifest(m); isWorkload {
+			if (namespace == "" || w.Namespace == namespace) && m.Labels[manifestContextLabel] == manifestContextFiltered {
+				filteredByImage[m.Annotations[manifestImageIDAnnotation]]++
+			}
 			continue
 		}
 		if id := m.Annotations[manifestImageIDAnnotation]; id != "" {
@@ -489,6 +493,7 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 	out := map[vulnexposure.Workload][]prioritize.Finding{}
 	covered := map[containerKey]bool{}
 	var missingFull []string
+	sharedFullIndexes := map[*storagev1beta1.VulnerabilityManifest]fullReportIndex{}
 	for i := range items {
 		m := &items[i]
 		w, isWorkload := workloadFromManifest(m)
@@ -520,7 +525,14 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 			}
 			continue
 		}
-		pair := newReportPair(m.Spec.Payload.Matches, full.Spec.Payload.Matches)
+		fullIndex, indexed := sharedFullIndexes[full]
+		if !indexed {
+			fullIndex = indexFullReport(full.Spec.Payload.Matches)
+			if filteredByImage[m.Annotations[manifestImageIDAnnotation]] > 1 {
+				sharedFullIndexes[full] = fullIndex
+			}
+		}
+		pair := newReportPair(m.Spec.Payload.Matches, fullIndex)
 		// A package only the full report has is not loaded only if the filtered
 		// report was made from a profile that had finished learning. Completion
 		// "complete" alone does not say that: node-agent sets it as soon as it
@@ -594,22 +606,34 @@ func packageKey(m storagev1beta1.Match) [4]string {
 // report.
 type reportPair struct {
 	loaded       map[[5]string]bool
-	inFull       map[[5]string]bool
 	filteredPURL map[[4]string][]string
-	fullPURL     map[[4]string]map[string]bool
+	fullReportIndex
 }
 
-func newReportPair(filtered, full []storagev1beta1.Match) reportPair {
+// fullReportIndex is read-only after construction and can be shared by report pairs.
+type fullReportIndex struct {
+	inFull   map[[5]string]bool
+	fullPURL map[[4]string]map[string]bool
+}
+
+func newReportPair(filtered []storagev1beta1.Match, full fullReportIndex) reportPair {
 	p := reportPair{
-		loaded:       make(map[[5]string]bool, len(filtered)),
-		inFull:       make(map[[5]string]bool, len(full)),
-		filteredPURL: map[[4]string][]string{},
-		fullPURL:     map[[4]string]map[string]bool{},
+		loaded:          make(map[[5]string]bool, len(filtered)),
+		filteredPURL:    map[[4]string][]string{},
+		fullReportIndex: full,
 	}
 	for _, m := range filtered {
 		p.loaded[loadedKey(m)] = true
 		k := packageKey(m)
 		p.filteredPURL[k] = append(p.filteredPURL[k], m.Artifact.PURL)
+	}
+	return p
+}
+
+func indexFullReport(full []storagev1beta1.Match) fullReportIndex {
+	p := fullReportIndex{
+		inFull:   make(map[[5]string]bool, len(full)),
+		fullPURL: make(map[[4]string]map[string]bool),
 	}
 	for _, m := range full {
 		p.inFull[loadedKey(m)] = true
@@ -655,6 +679,7 @@ func findingFromMatch(match storagev1beta1.Match, minSeverity vulnexposure.Sever
 	}
 	f := prioritize.Finding{
 		ID:        match.Vulnerability.ID,
+		Aliases:   vulnerabilityAliases(match),
 		Package:   match.Artifact.Name,
 		Version:   match.Artifact.Version,
 		Type:      string(match.Artifact.Type),
@@ -668,6 +693,20 @@ func findingFromMatch(match storagev1beta1.Match, minSeverity vulnexposure.Sever
 		f.FixedIn = strings.Join(match.Vulnerability.Fix.Versions, ", ")
 	}
 	return f, true
+}
+
+// vulnerabilityAliases lists the IDs grype relates to a match's
+// vulnerability, other than its own. For packages matched through the GitHub
+// advisory database grype reports the GHSA ID and lists the CVE here.
+func vulnerabilityAliases(m storagev1beta1.Match) []string {
+	var aliases []string
+	for _, r := range m.RelatedVulnerabilities {
+		if r.ID == "" || strings.EqualFold(r.ID, m.Vulnerability.ID) || slices.ContainsFunc(aliases, func(a string) bool { return strings.EqualFold(a, r.ID) }) {
+			continue
+		}
+		aliases = append(aliases, r.ID)
+	}
+	return aliases
 }
 
 // weightsTable spells the points out by name, so the answer says which

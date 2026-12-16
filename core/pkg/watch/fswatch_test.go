@@ -1454,3 +1454,27 @@ func TestFileWatcherKeepsADependencyThatCannotBeInspected(t *testing.T) {
 	assert.True(t, w.mayBeDependency(dep), "its removal counts")
 	assert.NotContains(t, w.depFiles, dep, "and once it is known to be gone it is forgotten")
 }
+
+func TestNewFileWatcherCancelsInitialRegistration(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"a", "b", "c"} {
+		require.NoError(t, os.Mkdir(filepath.Join(root, dir), 0o700))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var visits []string
+	watcher, err := NewFileWatcher(ctx, root, FileWatcherOptions{Exclude: func(path string, isDir bool) bool {
+		if isDir {
+			visits = append(visits, filepath.Base(path))
+			cancel()
+		}
+		return false
+	}})
+	if watcher != nil {
+		require.NoError(t, watcher.Close())
+	}
+	t.Logf("visits=%v canceled=%t watcher returned=%t", visits, errors.Is(err, context.Canceled), watcher != nil)
+	assert.Equal(t, []string{"a"}, visits)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, watcher)
+}

@@ -545,9 +545,15 @@ func TestTransformSession_IDConsistencyAcrossMaps(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, newID, prioritized.ResourceID)
 
-	control := session.Report.SummaryDetails.Controls["C-0001"]
-	_, found := control.ResourceIDs.All()[newID]
-	assert.True(t, found)
+	controlFound := false
+	for controlID, control := range session.Report.SummaryDetails.Controls {
+		assert.NotEqual(t, "C-0001", controlID)
+		assert.NotEqual(t, "C-0001", control.ControlID)
+		if _, found := control.ResourceIDs.All()[newID]; found {
+			controlFound = true
+		}
+	}
+	assert.True(t, controlFound)
 
 	_, ok = session.ResourceAttackTracks[newID]
 	assert.True(t, ok)

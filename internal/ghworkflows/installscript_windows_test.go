@@ -791,3 +791,182 @@ func broadcastUserEnvironmentChange() error {
 	}
 	return nil
 }
+
+func TestInstallScriptWindowsArgumentValidation(t *testing.T) {
+	powershell, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		t.Skip("Windows PowerShell is required")
+	}
+
+	repoRoot := filepath.Clean(filepath.Join(testutils.CurrentDir(), "..", ".."))
+	source, err := os.ReadFile(filepath.Join(repoRoot, "install.ps1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	marker := "# Get version (use provided or fetch latest)"
+	markerIndex := strings.Index(string(source), marker)
+	if markerIndex < 0 {
+		t.Fatal("could not find version resolution marker")
+	}
+
+	script := string(source[:markerIndex]) + `
+Write-Output "Argument parsing completed"
+Write-Output "Version=$version"
+Write-Output "AutoConfirmPath=$autoConfirmPath"
+Write-Output "SkipPathPrompt=$skipPathPrompt"
+exit 0
+`
+
+	tests := []struct {
+		name     string
+		args     []string
+		wantExit int
+		want     []string
+	}{
+		{
+			name:     "unknown flag",
+			args:     []string{"--unknown"},
+			wantExit: 1,
+			want:     []string{"Error: Unknown argument: --unknown"},
+		},
+		{
+			name:     "misspelled version flag",
+			args:     []string{"--versoin", "v3.0.47"},
+			wantExit: 1,
+			want:     []string{"Error: Unknown argument: --versoin"},
+		},
+		{
+			name:     "unexpected positional argument",
+			args:     []string{"unexpected"},
+			wantExit: 1,
+			want:     []string{"Error: Unknown argument: unexpected"},
+		},
+		{
+			name:     "unknown flag after valid arguments",
+			args:     []string{"--version", "v3.0.47", "--unknown"},
+			wantExit: 1,
+			want:     []string{"Error: Unknown argument: --unknown"},
+		},
+		{
+			name:     "unknown flag before valid arguments",
+			args:     []string{"--unknown", "--yes"},
+			wantExit: 1,
+			want:     []string{"Error: Unknown argument: --unknown"},
+		},
+		{
+			name: "no arguments",
+			want: []string{"Argument parsing completed", "Version=", "AutoConfirmPath=False", "SkipPathPrompt=False"},
+		},
+		{
+			name: "short version flag",
+			args: []string{"-v", "3.0.47"},
+			want: []string{"Argument parsing completed", "Version=3.0.47"},
+		},
+		{
+			name: "long version flag",
+			args: []string{"--version", "v3.0.47"},
+			want: []string{"Argument parsing completed", "Version=v3.0.47"},
+		},
+		{
+			name:     "missing short version value",
+			args:     []string{"-v"},
+			wantExit: 1,
+			want:     []string{"Error: -v requires a version argument"},
+		},
+		{
+			name:     "missing long version value",
+			args:     []string{"--version"},
+			wantExit: 1,
+			want:     []string{"Error: --version requires a version argument"},
+		},
+		{
+			name:     "flag instead of version value",
+			args:     []string{"--version", "--yes"},
+			wantExit: 1,
+			want:     []string{"Error: --version requires a version argument"},
+		},
+		{
+			name:     "conflicting path flags",
+			args:     []string{"--yes", "--no"},
+			wantExit: 1,
+			want:     []string{"Error: Conflicting options provided."},
+		},
+	}
+
+	for _, flag := range []string{"-y", "-Yes", "--yes", "-NonInteractive", "--non-interactive"} {
+		tests = append(tests, struct {
+			name     string
+			args     []string
+			wantExit int
+			want     []string
+		}{
+			name: "affirmative flag " + flag,
+			args: []string{flag},
+			want: []string{"Argument parsing completed", "AutoConfirmPath=True", "SkipPathPrompt=False"},
+		})
+	}
+
+	for _, flag := range []string{"-n", "-No", "--no"} {
+		tests = append(tests, struct {
+			name     string
+			args     []string
+			wantExit int
+			want     []string
+		}{
+			name: "negative flag " + flag,
+			args: []string{flag},
+			want: []string{"Argument parsing completed", "AutoConfirmPath=False", "SkipPathPrompt=True"},
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testScript := filepath.Join(t.TempDir(), "install-args-test.ps1")
+			if err := os.WriteFile(testScript, []byte(script), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			args := append([]string{
+				"-NoProfile",
+				"-NonInteractive",
+				"-ExecutionPolicy", "Bypass",
+				"-File", testScript,
+			}, tt.args...)
+
+			cmd := exec.CommandContext(ctx, powershell, args...)
+			cmd.WaitDelay = 10 * time.Second
+			output, runErr := cmd.CombinedOutput()
+
+			if ctx.Err() != nil {
+				t.Fatalf("PowerShell execution timed out: %v\n%s", ctx.Err(), output)
+			}
+
+			exitCode := 0
+			if runErr != nil {
+				var exitErr *exec.ExitError
+				if !errors.As(runErr, &exitErr) {
+					t.Fatalf("could not execute installer: %v\n%s", runErr, output)
+				}
+				exitCode = exitErr.ExitCode()
+			}
+
+			if exitCode != tt.wantExit {
+				t.Errorf("exit code = %d, want %d\n%s", exitCode, tt.wantExit, output)
+			}
+
+			for _, want := range tt.want {
+				if !strings.Contains(string(output), want) {
+					t.Errorf("expected output to contain %q, got:\n%s", want, output)
+				}
+			}
+
+			if tt.wantExit != 0 && strings.Contains(string(output), "Argument parsing completed") {
+				t.Errorf("argument parsing continued after invalid input:\n%s", output)
+			}
+		})
+	}
+}

@@ -464,3 +464,49 @@ func TestAnalyzeRBACEscalationPaths_UnboundRewriteDoesNotConfirmAdmin(t *testing
 	require.Equal(t, true, findings[0].(map[string]any)["permissions_unconfirmed"])
 	require.Empty(t, parsed["reached"])
 }
+
+func TestAnalyzeRBACEscalationPaths_NilK8sClientOrDynamicClientReturnsError(t *testing.T) {
+	t.Run("nil DynamicClient returns K8S_CLIENT_ERROR without panic", func(t *testing.T) {
+		ksServer := newRBACEscalationTestServer(t)
+		ksServer.k8sClient = &k8sinterface.KubernetesApi{}
+
+		require.NotPanics(t, func() {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_rbac_escalation_paths", map[string]any{
+				"subject_kind": "ServiceAccount",
+				"namespace":    "prod",
+				"name":         "app",
+			}))
+			te := toolErrorOf(t, result)
+			require.Equal(t, ErrCodeK8sClientError, te.Code)
+		})
+	})
+
+	t.Run("nil KubernetesApi returned by getK8sClient returns K8S_CLIENT_ERROR without panic", func(t *testing.T) {
+		origLoad := loadK8sConfig
+		origNew := newK8sClient
+		origConn := setConnectedToCluster
+		t.Cleanup(func() {
+			loadK8sConfig = origLoad
+			newK8sClient = origNew
+			setConnectedToCluster = origConn
+		})
+		loadK8sConfig = func() error { return nil }
+		newK8sClient = func() *k8sinterface.KubernetesApi { return nil }
+		setConnectedToCluster = func(bool) {}
+
+		ksServer := &KubescapeMcpserver{
+			s: server.NewMCPServer("kubescape-test", "test", server.WithToolCapabilities(false)),
+		}
+		createRBACEscalationTools(ksServer)
+
+		require.NotPanics(t, func() {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_rbac_escalation_paths", map[string]any{
+				"subject_kind": "ServiceAccount",
+				"namespace":    "prod",
+				"name":         "app",
+			}))
+			te := toolErrorOf(t, result)
+			require.Equal(t, ErrCodeK8sClientError, te.Code)
+		})
+	})
+}

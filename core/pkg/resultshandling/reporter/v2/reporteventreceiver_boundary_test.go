@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,15 @@ import (
 )
 
 func TestSubmitSplitsBeforeFirstResultExceedsReportLimit(t *testing.T) {
+	testSubmitReportChunkSizes(t, 850*1024, "", []int{2, 0})
+}
+
+func TestSubmitCountsCompleteReportBody(t *testing.T) {
+	testSubmitReportChunkSizes(t, 1023*1024, strings.Repeat("x", 8*1024), []int{1, 1, 0})
+}
+
+func testSubmitReportChunkSizes(t *testing.T, payloadSize int, controlsInputs string, resourcesPerChunk []int) {
+	t.Helper()
 	var (
 		mu        sync.Mutex
 		bodySizes []int
@@ -72,15 +82,16 @@ func TestSubmitSplitsBeforeFirstResultExceedsReportLimit(t *testing.T) {
 				"namespace": "default",
 			},
 			// Each individual ConfigMap stays below Kubernetes' 1 MiB limit.
-			"data": map[string]any{"payload": strings.Repeat("x", 850*1024)},
+			"data": map[string]any{"payload": strings.Repeat("x", payloadSize)},
 		})
 		resources[resource.GetID()] = resource
 	}
 
-	var resultResourceID string
-	for resourceID := range resources {
-		resultResourceID = resourceID
-		break
+	resultResourceID := "v1/default/ConfigMap/first"
+	for id, resource := range resources {
+		if resource.GetName() == "first" {
+			resultResourceID = id
+		}
 	}
 	session := &cautils.OPASessionObj{
 		AllResources: resources,
@@ -90,7 +101,7 @@ func TestSubmitSplitsBeforeFirstResultExceedsReportLimit(t *testing.T) {
 		ResourceSource: map[string]reporthandling.Source{},
 		Report:         &reporthandlingv2.PostureReport{},
 		Metadata: &reporthandlingv2.Metadata{
-			ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.File},
+			ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.File, ControlsInputs: controlsInputs},
 		},
 	}
 
@@ -104,13 +115,30 @@ func TestSubmitSplitsBeforeFirstResultExceedsReportLimit(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	require.Len(t, bodySizes, 2, "resources must be flushed before the first result is appended")
-	require.Len(t, reports, 2)
-	require.Len(t, reports[0].Resources, 2)
-	require.Empty(t, reports[0].Results)
-	require.Empty(t, reports[1].Resources)
-	require.Len(t, reports[1].Results, 1)
+	t.Logf("HTTP body sizes: %v", bodySizes)
 	for _, size := range bodySizes {
 		require.Less(t, size, MAX_REPORT_SIZE, "submitted request exceeded the report-size limit")
 	}
+
+	require.Len(t, reports, len(resourcesPerChunk))
+	var resourceIDs, resultIDs []string
+	for i, chunk := range reports {
+		require.Len(t, chunk.Resources, resourcesPerChunk[i])
+		require.Equal(t, i, chunk.PaginationInfo.ReportNumber)
+		require.Equal(t, i == len(reports)-1, chunk.PaginationInfo.IsLastReport)
+		require.Equal(t, controlsInputs, chunk.Metadata.ScanMetadata.ControlsInputs)
+		for _, resource := range chunk.Resources {
+			resourceIDs = append(resourceIDs, resource.GetID())
+		}
+		for _, result := range chunk.Results {
+			resultIDs = append(resultIDs, result.GetResourceID())
+		}
+	}
+	var wantResourceIDs []string
+	for id := range resources {
+		wantResourceIDs = append(wantResourceIDs, id)
+	}
+	sort.Strings(wantResourceIDs)
+	require.Equal(t, wantResourceIDs, resourceIDs)
+	require.Equal(t, []string{resultResourceID}, resultIDs)
 }

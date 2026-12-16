@@ -642,14 +642,14 @@ func policyReportClusterScope(clusterName string) *policyReportScope {
 }
 
 func mapPolicyReportSeverity(severity string) string {
-	switch severity {
-	case apis.SeverityCriticalString:
+	switch strings.ToLower(strings.TrimSpace(severity)) {
+	case strings.ToLower(apis.SeverityCriticalString):
 		return "critical"
-	case apis.SeverityHighString:
+	case strings.ToLower(apis.SeverityHighString):
 		return "high"
-	case apis.SeverityMediumString:
+	case strings.ToLower(apis.SeverityMediumString):
 		return "medium"
-	case apis.SeverityLowString:
+	case strings.ToLower(apis.SeverityLowString):
 		return "low"
 	default:
 		return "info"

@@ -247,3 +247,45 @@ func TestFindWorkloadsByCVERawJSONKeys(t *testing.T) {
 	require.NotContains(t, workload, "Kind")
 	require.NotContains(t, workload, "Name")
 }
+
+// Grype names a package matched through the GitHub advisory database by its
+// GHSA ID and lists the CVE under related vulnerabilities; the workload must
+// still be found by the CVE.
+func TestFindWorkloadsByCVEMatchesRelatedCVE(t *testing.T) {
+	ghsa := wtffMatch("GHSA-xxxx-yyyy-zzzz", "High", "golang.org/x/net", "0.17.0")
+	ghsa.RelatedVulnerabilities = []storagev1.VulnerabilityMetadata{
+		{ID: "GHSA-xxxx-yyyy-zzzz"},
+		{ID: "CVE-2023-44487"},
+	}
+	full := imageReport("sha-ghsa", ghsa)
+	filtered := workloadReport("prod", "api", "sha-ghsa", true, "complete", ghsa)
+	other := imageReport("sha-other", wtffMatch("CVE-2023-99999", "High", "openssl", ""))
+	otherFiltered := workloadReport("prod", "web", "sha-other", true, "complete")
+
+	out := callFindWorkloadsByCVE(t, []*storagev1.VulnerabilityManifest{full, filtered, other, otherFiltered}, &storagev1.VulnerabilityManifestSummaryList{}, map[string]any{
+		"cve_id": "cve-2023-44487",
+	})
+	require.Equal(t, 1, out.Total)
+	require.Equal(t, 1, out.Loaded)
+	require.Len(t, out.Items, 1)
+	require.Equal(t, "api", out.Items[0].Workload.Name)
+	require.Equal(t, prioritize.LoadedYes, out.Items[0].Loaded)
+	require.Len(t, out.Items[0].Findings, 1)
+	require.Equal(t, "GHSA-xxxx-yyyy-zzzz", out.Items[0].Findings[0].ID)
+	require.Equal(t, []string{"CVE-2023-44487"}, out.Items[0].Findings[0].Aliases)
+
+	// The advisory's own ID still finds it.
+	out = callFindWorkloadsByCVE(t, []*storagev1.VulnerabilityManifest{full, filtered}, &storagev1.VulnerabilityManifestSummaryList{}, map[string]any{
+		"cve_id": "ghsa-xxxx-yyyy-zzzz",
+	})
+	require.Equal(t, 1, out.Total)
+}
+
+func TestVulnerabilityAliases(t *testing.T) {
+	m := wtffMatch("GHSA-1", "High", "pkg", "")
+	m.RelatedVulnerabilities = []storagev1.VulnerabilityMetadata{
+		{ID: "ghsa-1"}, {ID: "CVE-1"}, {ID: ""}, {ID: "cve-1"}, {ID: "CVE-2"},
+	}
+	require.Equal(t, []string{"CVE-1", "CVE-2"}, vulnerabilityAliases(m))
+	require.Nil(t, vulnerabilityAliases(wtffMatch("CVE-1", "High", "pkg", "")))
+}
