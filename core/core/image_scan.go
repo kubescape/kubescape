@@ -993,11 +993,6 @@ func isOCILayoutDir(path string) bool {
 	return ok
 }
 
-func isOCILayoutDirWithCtx(ctx context.Context, path string) bool {
-	ok, _ := isOCILayoutDirState(ctx, path)
-	return ok
-}
-
 func isOCILayoutDirState(ctx context.Context, path string) (local bool, inconclusive bool) {
 	cache := imageClassifyCacheFromContext(ctx)
 	var dirInfo os.FileInfo
