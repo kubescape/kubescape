@@ -1312,3 +1312,35 @@ func TestMarkdownPrinter_ActionPrint_ClusterScopedAndNamespacedResources(t *test
 	assert.Contains(t, out, "| cluster-admin | ClusterRole | \\<cluster-scoped\\> |")
 	assert.Contains(t, out, "| nginx | Deployment | default |")
 }
+
+func TestMarkdownPrinter_ImageNilSeverityAndPackageEntries(t *testing.T) {
+	severities := map[string]*imageprinter.SeveritySummary{
+		"Critical": {NumberOfCVEs: 2, NumberOfFixableCVEs: 1},
+		"High":     nil,
+	}
+	var sevBuf strings.Builder
+	require.NotPanics(t, func() {
+		err := mdWriteImageSeveritySummary(&sevBuf, severities)
+		require.NoError(t, err)
+	})
+	assert.Contains(t, sevBuf.String(), "| Critical | 2 | 1 |")
+	assert.Contains(t, sevBuf.String(), "| **Total** | **2** | **1** |")
+
+	packages := map[string]*imageprinter.PackageScore{
+		"openssl@3.0.0": {
+			Name:    "openssl",
+			Version: "3.0.0",
+			Score:   10,
+			MapSeverityToCVEsNumber: map[string]int{
+				"Critical": 2,
+			},
+		},
+		"nil-pkg": nil,
+	}
+	var pkgBuf strings.Builder
+	require.NotPanics(t, func() {
+		err := mdWriteImagePackageSummary(&pkgBuf, packages)
+		require.NoError(t, err)
+	})
+	assert.Contains(t, pkgBuf.String(), "| openssl | 3.0.0 | 10 |")
+}
