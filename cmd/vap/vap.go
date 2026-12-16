@@ -806,10 +806,12 @@ func validateRuleSegment(kind string, value string, validate func(string) []stri
 // on its binding to be functional, so emitting a binding without one is silently
 // broken.
 //
-// The refusal names the paramKind because the library no longer takes only one:
-// most policies want the ControlConfiguration it ships, but C-0281 wants an
-// ate.dev WorkerPool. "uses params" alone sent the caller to the wrong object,
-// which the apiserver accepts and then resolves to nothing.
+// The refusal names the paramKind because the library's paramKind is not
+// always its ControlConfiguration: a policy may declare any other kind, and
+// a --parameter-reference naming the wrong object is accepted by the
+// apiserver and then resolves to nothing. The name in the error is guidance
+// for choosing an object of the declared kind; this check compares presence,
+// not the kind of the object the caller named.
 //
 // The reverse is refused too. A policy declaring no paramKind has the apiserver
 // ignore the binding's ParamRef outright and evaluate the rules without params,
