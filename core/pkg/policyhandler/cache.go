@@ -150,4 +150,6 @@ func (c *TimedCache[T]) invalidateLocked() {
 		return
 	}
 	c.isSet = false
+	var zero T
+	c.value = zero
 }

@@ -152,3 +152,35 @@ func TestTimedCache_NilReceiverSafety(t *testing.T) {
 	c.Invalidate()
 	c.Stop()
 }
+
+func TestTimedCacheInvalidateReleasesStoredPayload(t *testing.T) {
+	type payload struct {
+		secret string
+	}
+
+	cache := NewTimedCache[*payload](time.Hour)
+	defer cache.Stop()
+
+	original := &payload{secret: "policy"}
+	cache.Set(original)
+	got, ok := cache.Get()
+	if !ok || got != original {
+		t.Fatalf("expected cached payload, got %v (hit=%v)", got, ok)
+	}
+
+	cache.Invalidate()
+
+	if _, ok := cache.Get(); ok {
+		t.Fatal("expected cache miss after invalidation")
+	}
+	if cache.value != nil {
+		t.Fatal("invalidated payload is still referenced by the cache")
+	}
+
+	fresh := &payload{secret: "updated"}
+	cache.Set(fresh)
+	got, ok = cache.Get()
+	if !ok || got != fresh {
+		t.Fatalf("expected refreshed payload after rewrite, got %v (hit=%v)", got, ok)
+	}
+}
