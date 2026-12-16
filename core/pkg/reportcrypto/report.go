@@ -1209,6 +1209,10 @@ var (
 	// as in "internationalize, localize".
 	cutOffShape = regexp.MustCompile(`^[A-Za-z0-9+/]([A-Za-z0-9+/]{15})[ \t]*,[ \t]*[A-Za-z0-9+/]+={0,2}$`)
 	lowercase   = regexp.MustCompile(`^[a-z]+$`)
+
+	// splitNonceCutOffShape requires an internal space or tab in the nonce,
+	// an adjacent comma, and a short base64 body at the end of the value.
+	splitNonceCutOffShape = regexp.MustCompile(`^([A-Za-z0-9+/]+(?:[ \t]+[A-Za-z0-9+/]+)+),[A-Za-z0-9+/]{1,21}={0,2}$`)
 	// lineBreaks matches a line break and the indentation around it.
 	lineBreaks = regexp.MustCompile(`\s*[\r\n]\s*`)
 )
@@ -1219,9 +1223,9 @@ var (
 // Reports do not write whitespace or quotes after the prefix. When the text
 // starts like a mention, remove spaces and line breaks to check for a
 // recognizable envelope, even if the closing bracket is missing. A value cut
-// off early is recognized when line breaks, or spaces around the comma, were
-// added to it, since text has spaces between its words. Values with a damaged
-// nonce or body can still look like plain text.
+// off early can also match a split nonce of the exact encoded length followed
+// immediately by a comma and short base64 body. This is a shape check: a cut
+// off authentication tag cannot distinguish that shape from identical prose.
 func isBareMarker(tail string) bool {
 	if tail == "" {
 		return true
@@ -1233,6 +1237,11 @@ func isBareMarker(tail string) bool {
 	if envelopeShape.MatchString(strings.Join(strings.Fields(text), "")) {
 		return false
 	}
+	splitNonce := splitNonceCutOffShape.FindStringSubmatch(strings.TrimSpace(tail))
+	if splitNonce != nil && len(strings.Join(strings.Fields(splitNonce[1]), "")) == 16 {
+		return false
+	}
+
 	cutOff := cutOffShape.FindStringSubmatch(strings.TrimRight(lineBreaks.ReplaceAllString(text, ""), " \t\"'`"))
 	return cutOff == nil || lowercase.MatchString(cutOff[1])
 }

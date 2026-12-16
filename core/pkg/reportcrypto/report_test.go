@@ -301,6 +301,16 @@ func TestDecryptReportRejectsLeftoverCiphertext(t *testing.T) {
 			value: "ENC[AES256_GCM, q83vEjRWeJCrze8B,Zm9v",
 		},
 		{
+			name:  "truncated ciphertext with a split nonce",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, q83vEj RWeJCrze8B,Zm9v",
+		},
+		{
+			name:  "truncated ciphertext with a tab in the nonce",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, q83vEj\tRWeJCrze8B,Zm9",
+		},
+		{
 			name:  "damaged ciphertext",
 			field: "futureEncryptedField",
 			value: "ENC[AES256_GCM,bm9uY2U=,abc-def]",
@@ -1261,6 +1271,10 @@ func TestDecryptReportPreservesPlainTextMarkerWithPunctuation(t *testing.T) {
 		"ENC[AES256_GCM, plain text, more]",
 		"ENC[AES256_GCM, use Kubernetes API",
 		"ENC[AES256_GCM, internationalize, localize",
+		"ENC[AES256_GCM, Kubernetes API v10, docs",
+		"ENC[AES256_GCM, Kubernetes API v10: docs",
+		"ENC[AES256_GCM, q83vEj RWeJCrze8B, Zm9v",
+		"ENC[AES256_GCM, q83vEj RWeJCrze8,Zm9v",
 		`The prefix "ENC[AES256_GCM," means encrypted data; see https://example.com?a=b]`,
 	} {
 		t.Run(text, func(t *testing.T) {
