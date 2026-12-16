@@ -89,7 +89,7 @@ func redactWord(word string) string {
 			return name + "=" + redactArg(value)
 		}
 	}
-	return redactURLPasswords(word)
+	return redactSubstitutions(redactURLPasswords(word))
 }
 
 // redactURLPasswords masks URL passwords before any shell splitting, since a
@@ -362,6 +362,9 @@ func redactArg(arg string) string {
 	if strings.HasPrefix(arg, "-") || headerPattern.MatchString(arg) || isAssignment(arg) || !strings.ContainsAny(arg, shellSeparators) {
 		return redactWord(arg)
 	}
+	if spans := shellWords(arg); len(spans) == 1 && spans[0][0] == 0 && spans[0][1] == len(arg) && shellUnquote(arg) == arg {
+		return redactWord(arg)
+	}
 	return redactShell(arg)
 }
 
@@ -417,7 +420,8 @@ func redactShell(script string) string {
 const shellSeparators = " \t\n;&|"
 
 // shellWords splits script on unquoted separators and returns the byte span
-// of each word. Quotes and backslash escapes are kept inside the word.
+// of each word. Quotes, backslash escapes, and command substitutions are kept
+// inside the word.
 func shellWords(script string) [][2]int {
 	var spans [][2]int
 	start := -1
@@ -437,7 +441,14 @@ func shellWords(script string) [][2]int {
 		case quote == '"':
 			if c == '"' {
 				quote = 0
+			} else if end, ok := scanSubstitution(script, i); ok {
+				i = end
 			}
+		case isSubstitutionStart(script, i):
+			if start < 0 {
+				start = i
+			}
+			i, _ = scanSubstitution(script, i)
 		case strings.IndexByte(shellSeparators, c) >= 0:
 			if start >= 0 {
 				spans = append(spans, [2]int{start, i})
@@ -458,7 +469,123 @@ func shellWords(script string) [][2]int {
 	return spans
 }
 
-// shellUnquote removes the quoting from a shell word.
+func isSubstitutionStart(s string, i int) bool {
+	return s[i] == '`' || (s[i] == '$' && i+1 < len(s) && s[i+1] == '(')
+}
+
+func scanSubstitution(s string, i int) (int, bool) {
+	if s[i] == '$' && i+1 < len(s) && s[i+1] == '(' {
+		return scanCommandSubstitution(s, i), true
+	}
+	if s[i] == '`' {
+		return scanBacktickSubstitution(s, i), true
+	}
+	return i, false
+}
+
+// scanCommandSubstitution starts at the '$' of "$(" and returns the index of
+// the matching ')' (or len(s) if unclosed). Quotes and nested substitutions
+// inside "$(...)" have their own quoting scope, matching POSIX sh rules.
+func scanCommandSubstitution(s string, i int) int {
+	depth := 1
+	var quote byte
+	for i += 2; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\':
+			i++
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			} else if end, ok := scanSubstitution(s, i); ok {
+				i = end
+			}
+		case c == '\'' || c == '"':
+			quote = c
+		case isSubstitutionStart(s, i):
+			i, _ = scanSubstitution(s, i)
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(s)
+}
+
+// scanBacktickSubstitution starts at the opening '`' and returns the index of
+// the matching unescaped '`' (or len(s) if unclosed).
+func scanBacktickSubstitution(s string, i int) int {
+	for i++; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == '`' {
+			return i
+		}
+	}
+	return len(s)
+}
+
+// redactSubstitutions masks secrets inside any $(...) or `...` command
+// substitutions embedded in a single word.
+func redactSubstitutions(word string) string {
+	if !strings.Contains(word, "$(") && !strings.ContainsRune(word, '`') {
+		return word
+	}
+	var b strings.Builder
+	var quote byte
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+			b.WriteByte(c)
+		case c == '\\' && i+1 < len(word):
+			b.WriteString(word[i : i+2])
+			i++
+		case isSubstitutionStart(word, i):
+			end, _ := scanSubstitution(word, i)
+			if word[i] == '$' {
+				b.WriteString("$(")
+				b.WriteString(redactShell(word[i+2 : end]))
+				if end < len(word) {
+					b.WriteByte(')')
+				}
+			} else {
+				b.WriteByte('`')
+				b.WriteString(redactShell(word[i+1 : end]))
+				if end < len(word) {
+					b.WriteByte('`')
+				}
+			}
+			i = end
+		case c == '"' || c == '\'':
+			if quote == c {
+				quote = 0
+			} else if quote == 0 {
+				quote = c
+			}
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// shellUnquote removes the quoting from a shell word while keeping command
+// substitutions intact so inner quotes remain part of the nested command.
 func shellUnquote(word string) string {
 	var b strings.Builder
 	var quote byte
@@ -473,6 +600,15 @@ func shellUnquote(word string) string {
 		case c == '\\' && i+1 < len(word):
 			i++
 			c = word[i]
+		case isSubstitutionStart(word, i):
+			end, _ := scanSubstitution(word, i)
+			if end < len(word) {
+				b.WriteString(word[i : end+1])
+			} else {
+				b.WriteString(word[i:])
+			}
+			i = end
+			continue
 		case c == '"' || c == '\'':
 			if quote == c {
 				quote = 0

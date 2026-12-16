@@ -430,6 +430,91 @@ func TestRedactAnnotations_URLPasswords(t *testing.T) {
 	assert.Equal(t, "https://XXXXXX@git.example.com/org/app.git", templateAnnotations.(map[string]any)["example.com/mirror"])
 }
 
+func TestRedactArg_ShellCommandSubstitutions(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		// Unquoted command substitutions (with spaces, assignments, and client flags)
+		{"app --password $(printf " + fake + ")", "app --password XXXXXX"},
+		{"app --password $(printf " + fake + ") --port 80", "app --password XXXXXX --port 80"},
+		{"app --password=$(printf " + fake + ") --port 80", "app --password=XXXXXX --port 80"},
+		{"export TOKEN=$(printf " + fake + ") && ./run", "export TOKEN=XXXXXX && ./run"},
+		{"app --password prefix-$(printf " + fake + ")-suffix --port 80", "app --password XXXXXX --port 80"},
+		{"app --password `printf " + fake + "` --port 80", "app --password XXXXXX --port 80"},
+		{"redis-cli -a $(printf " + fake + ") ping", "redis-cli -a XXXXXX ping"},
+		{"mysql -uroot -p$(printf " + fake + ") app", "mysql -uroot -pXXXXXX app"},
+		{"curl -u admin:$(printf " + fake + ") http://x", "curl -u admin:XXXXXX http://x"},
+		{"app --password $(printf " + fake, "app --password XXXXXX"},
+
+		// Quoted command substitutions, including inner quotes and nested parentheses
+		{`app --password "$(printf ` + fake + `)"`, "app --password XXXXXX"},
+		{"app --password '$(printf " + fake + ")'", "app --password XXXXXX"},
+		{`app --password "$(printf "` + fake + ` part2")" --port 80`, "app --password XXXXXX --port 80"},
+		{`app --password "$(printf '` + fake + ` ) part2')" --port 80`, "app --password XXXXXX --port 80"},
+		{"app --password \"`printf " + fake + "`\" --port 80", "app --password XXXXXX --port 80"},
+		{"sh -c 'app --password $(printf " + fake + ")'", "sh -c 'app --password XXXXXX'"},
+		{`bash -c "app --password $(printf '` + fake + ` b')"`, `bash -c "app --password XXXXXX"`},
+
+		// Nested command substitutions, subshells, and escaped parentheses
+		{"app --password $(printf %s $(echo " + fake + "))", "app --password XXXXXX"},
+		{`app --password $(printf "$(echo "` + fake + ` ) inner")") --port 80`, "app --password XXXXXX --port 80"},
+		{"app --password $( (printf " + fake + ") ) --port 80", "app --password XXXXXX --port 80"},
+		{`app --password $(printf ` + fake + `\)tail) --port 80`, "app --password XXXXXX --port 80"},
+		{"app --password `printf \\`echo " + fake + "\\`` --port 80", "app --password XXXXXX --port 80"},
+
+		// Secrets inside substitutions passed to non-secret commands/flags
+		{"echo $(app --password $(printf " + fake + "))", "echo $(app --password XXXXXX)"},
+		{`echo "$(app --password "` + fake + ` 2")"`, `echo "$(app --password XXXXXX)"`},
+		{"curl -d $(sudo mysql -p" + fake + " app) http://x", "curl -d $(sudo mysql -pXXXXXX app) http://x"},
+		{"curl -d `sudo mysql -p" + fake + " app` http://x", "curl -d `sudo mysql -pXXXXXX app` http://x"},
+		{"app --note=$(app --password " + fake + ")", "app --note=$(app --password XXXXXX)"},
+
+		// Ordinary shell command separators inside and outside command substitutions
+		{"app --password $(printf " + fake + "); echo ready", "app --password XXXXXX; echo ready"},
+		{"app --password $(printf " + fake + ") && echo ready", "app --password XXXXXX && echo ready"},
+		{"app --password $(printf " + fake + ")|cat", "app --password XXXXXX|cat"},
+		{"app --password $(printf " + fake + ")\necho ready", "app --password XXXXXX\necho ready"},
+		{"app --password $(echo a; printf " + fake + ") && echo ready", "app --password XXXXXX && echo ready"},
+		{"app --password $(echo a | tr a b && printf " + fake + "); ls -la", "app --password XXXXXX; ls -la"},
+		{"app --password; echo $(printf ok)", "app --password; echo $(printf ok)"},
+		{"echo $(echo hello world); echo done", "echo $(echo hello world); echo done"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			got := redactArg(tc.in)
+			assert.Equal(t, tc.want, got)
+			if strings.Contains(tc.in, fake) {
+				assert.NotContains(t, got, fake)
+			}
+		})
+	}
+}
+
+func TestRedactCommandLine_ShellCommandSubstitutions(t *testing.T) {
+	tests := []struct {
+		in, want []string
+	}{
+		{
+			[]string{"sh", "-c", "app --password $(printf " + fake + "); echo ready"},
+			[]string{"sh", "-c", "app --password XXXXXX; echo ready"},
+		},
+		{
+			[]string{"sh", "-c", `app --password "$(printf "$(echo "` + fake + ` ) inner")")" && ./run`},
+			[]string{"sh", "-c", "app --password XXXXXX && ./run"},
+		},
+		{
+			[]string{"echo", "$(app --password $(printf " + fake + "))"},
+			[]string{"echo", "$(app --password XXXXXX)"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
+}
+
 func TestIsSecretName_AnnotationNames(t *testing.T) {
 	for _, name := range []string{"db-pass", "pwd", "auth", "connection-string", "passphrase"} {
 		assert.True(t, isSecretName(name), name)
