@@ -153,9 +153,16 @@ func list(ctx context.Context, client dynamic.Interface, version, resource strin
 // can hide a real, currently-running mutation, so the caller must be able to
 // see that something was dropped rather than have it disappear silently.
 func Collect(ctx context.Context, k8s *k8sinterface.KubernetesApi) (policies []admissionregistrationv1alpha1.MutatingAdmissionPolicy, bindings []admissionregistrationv1alpha1.MutatingAdmissionPolicyBinding, decodeErrs []error, err error) {
+	if k8s == nil {
+		return nil, nil, nil, ErrDiscoveryRequired
+	}
+
 	version, err := resolveVersion(k8s.DiscoveryClient)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if k8s.DynamicClient == nil {
+		return nil, nil, nil, ErrUnsupported
 	}
 
 	rawPolicies, err := list(ctx, k8s.DynamicClient, version, mapResource)

@@ -959,3 +959,49 @@ func TestPredictPSSCompliance_UserNamespaceRootPodMatchesDeclaredPolicyVersion(t
 	assert.Contains(t, checks, "RunAsNonRoot")
 	assert.Contains(t, checks, "RunAsUser")
 }
+
+func TestPredictPSSCompliance_NilK8sClientOrDynamicClientReturnsError(t *testing.T) {
+	t.Run("nil DynamicClient returns K8S_CLIENT_ERROR without panic", func(t *testing.T) {
+		ksServer := newPSSPredictorTestServer(t)
+		ksServer.k8sClient = &k8sinterface.KubernetesApi{}
+
+		require.NotPanics(t, func() {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "predict_pss_compliance", map[string]any{
+				"namespace": "test-pss",
+			}))
+			require.True(t, result.IsError)
+			var toolErr ToolError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+			assert.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+		})
+	})
+
+	t.Run("nil KubernetesApi returned by getK8sClient returns K8S_CLIENT_ERROR without panic", func(t *testing.T) {
+		origLoad := loadK8sConfig
+		origNew := newK8sClient
+		origConn := setConnectedToCluster
+		t.Cleanup(func() {
+			loadK8sConfig = origLoad
+			newK8sClient = origNew
+			setConnectedToCluster = origConn
+		})
+		loadK8sConfig = func() error { return nil }
+		newK8sClient = func() *k8sinterface.KubernetesApi { return nil }
+		setConnectedToCluster = func(bool) {}
+
+		ksServer := &KubescapeMcpserver{
+			s: server.NewMCPServer("kubescape-test", "test", server.WithToolCapabilities(false)),
+		}
+		createPSSPredictorTools(ksServer)
+
+		require.NotPanics(t, func() {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "predict_pss_compliance", map[string]any{
+				"namespace": "test-pss",
+			}))
+			require.True(t, result.IsError)
+			var toolErr ToolError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+			assert.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+		})
+	})
+}

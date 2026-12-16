@@ -629,3 +629,17 @@ func TestHarborAdaptor_Destroy(t *testing.T) {
 	adaptor := NewHarborAdaptor()
 	assert.NoError(t, adaptor.Destroy())
 }
+
+func TestHarborAdaptor_LoginUsesHTTPClientOption(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2.0/systeminfo" {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	require.Error(t, NewHarborAdaptor().Login(context.Background(), srv.URL, RegistryCredentials{}))
+	require.NoError(t, NewHarborAdaptor(WithHarborHTTPClient(srv.Client())).Login(context.Background(), srv.URL, RegistryCredentials{}))
+}

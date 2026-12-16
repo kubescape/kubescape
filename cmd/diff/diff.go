@@ -24,11 +24,11 @@ var diffCmdExamples = fmt.Sprintf(`
   3) %[1]s scan --format json --output head.json .
   4) %[1]s diff base.json head.json
 
-	# Fail CI when new high-severity or above failures are introduced
-	%[1]s diff base.json head.json --fail-on-new --severity-threshold high
+  # Fail CI when new high-severity or above failures are introduced
+  %[1]s diff base.json head.json --fail-on-new --severity-threshold high
 
-	# Compare resource-and-control aggregates while keeping safety checks
-	%[1]s diff base.json head.json --granularity control
+  # Compare resource-and-control aggregates while keeping safety checks
+  %[1]s diff base.json head.json --granularity control
 
   # Output only new and incomparable regressions as SARIF for GitHub Code Scanning
   %[1]s diff base.json head.json --format sarif --output kubescape-diff

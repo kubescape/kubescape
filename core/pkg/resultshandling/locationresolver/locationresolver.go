@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unicode/utf8"
 
@@ -88,6 +89,8 @@ type PathLocationResolver struct {
 	yqlibEvaluator yqlib.Evaluator
 	yamlPath       string
 	yamlNodes      []*yqlib.CandidateNode
+	identityOnce   sync.Once
+	identities     map[[2]string][]documentIdentity
 	// workloadDocuments maps the index the scanner gives a workload to its
 	// document in yamlNodes, -1 for one in a List; see IndexedByWorkload.
 	workloadDocuments []int
@@ -425,8 +428,29 @@ func (l *PathLocationResolver) FindDocumentIndex(kind, name, namespace string) (
 	if len(l.yamlNodes) == 0 || kind == "" || name == "" {
 		return 0, false
 	}
+	l.identityOnce.Do(l.indexDocumentIdentities)
 	matched := -1
-	count := 0
+	for _, candidate := range l.identities[[2]string{kind, name}] {
+		if namespace == "" || candidate.namespace == "" || candidate.namespace == namespace {
+			if matched != -1 {
+				return 0, false
+			}
+			matched = candidate.index
+		}
+	}
+	if matched == -1 {
+		return 0, false
+	}
+	return matched, true
+}
+
+type documentIdentity struct {
+	namespace string
+	index     int
+}
+
+func (l *PathLocationResolver) indexDocumentIdentities() {
+	l.identities = make(map[[2]string][]documentIdentity)
 	for i, node := range l.yamlNodes {
 		var doc struct {
 			Kind     string `yaml:"kind"`
@@ -438,17 +462,9 @@ func (l *PathLocationResolver) FindDocumentIndex(kind, name, namespace string) (
 		if err := decodeCandidateNode(node, &doc); err != nil {
 			continue
 		}
-		if doc.Kind == kind && doc.Metadata.Name == name {
-			if namespace == "" || doc.Metadata.Namespace == "" || doc.Metadata.Namespace == namespace {
-				matched = i
-				count++
-			}
-		}
+		key := [2]string{doc.Kind, doc.Metadata.Name}
+		l.identities[key] = append(l.identities[key], documentIdentity{namespace: doc.Metadata.Namespace, index: i})
 	}
-	if count == 1 {
-		return matched, true
-	}
-	return 0, false
 }
 
 // RawDocument decodes and returns the document at docIndex as a map.

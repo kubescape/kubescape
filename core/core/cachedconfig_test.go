@@ -743,3 +743,46 @@ func TestViewCachedConfig_NilParam(t *testing.T) {
 		assert.NoError(t, err)
 	})
 }
+
+func TestViewCachedConfig_EmptyTextSaysNothingIsSet(t *testing.T) {
+	isolateCachedConfigTest(t)
+
+	originalConnected := k8sinterface.IsConnectedToCluster()
+	k8sinterface.SetConnectedToCluster(false)
+	t.Cleanup(func() { k8sinterface.SetConnectedToCluster(originalConnected) })
+
+	originalKubernetesAPIFunc := kubernetesAPIFunc
+	kubernetesAPIFunc = func() *k8sinterface.KubernetesApi { return nil }
+	t.Cleanup(func() { kubernetesAPIFunc = originalKubernetesAPIFunc })
+
+	ks := NewKubescape(context.Background())
+
+	t.Run("text says nothing is set", func(t *testing.T) {
+		var output bytes.Buffer
+		require.NoError(t, ks.ViewCachedConfig(&metav1.ViewConfig{Writer: &output}))
+		assert.Equal(t, emptyCachedConfigMessage+"\n", output.String())
+	})
+
+	t.Run("json stays an empty object", func(t *testing.T) {
+		var output bytes.Buffer
+		require.NoError(t, ks.ViewCachedConfig(&metav1.ViewConfig{OutputFormat: "json", Writer: &output}))
+		assert.NotContains(t, output.String(), emptyCachedConfigMessage)
+		var rendered map[string]string
+		require.NoError(t, json.Unmarshal(output.Bytes(), &rendered))
+		assert.Empty(t, rendered)
+	})
+
+	t.Run("include-empty lists the keys instead", func(t *testing.T) {
+		var output bytes.Buffer
+		require.NoError(t, ks.ViewCachedConfig(&metav1.ViewConfig{IncludeEmpty: true, Writer: &output}))
+		assert.NotContains(t, output.String(), emptyCachedConfigMessage)
+		assert.Contains(t, output.String(), "clusterName")
+	})
+
+	t.Run("a set value is printed as before", func(t *testing.T) {
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{ClusterName: "dev"}))
+		var output bytes.Buffer
+		require.NoError(t, ks.ViewCachedConfig(&metav1.ViewConfig{Writer: &output}))
+		assert.Equal(t, "clusterName: dev\n", output.String())
+	})
+}

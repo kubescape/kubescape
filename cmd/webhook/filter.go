@@ -6,6 +6,7 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 var validVerdicts = []string{"matched", "not-matched", "indeterminate"}
@@ -166,16 +167,54 @@ func filterAnalysis(a *webhookcoverage.Analysis, opts filterOptions) (*webhookco
 	return out, nil
 }
 
-// matchesWorkloadFilter reports whether wl matches a "Name" or "Kind/Name"
-// filter. The kind may be any short name or plural kubectl accepts (deploy/web,
-// deployments/web), so it selects the same workloads as Deployment/web.
+// matchesWorkloadFilter reports whether wl matches a "Name",
+// "Kind/Name", "Kind.Group/Name", or "Kind.Version.Group/Name" filter.
+// The kind may be a supported kubectl short name or plural.
 func matchesWorkloadFilter(wl webhookcoverage.WorkloadAnalysis, filterLower string) bool {
-	kind, name, hasKind := strings.Cut(filterLower, "/")
+	rawKind, name, hasKind := strings.Cut(filterLower, "/")
 	if !hasKind {
 		return strings.ToLower(wl.Name) == strings.TrimSpace(filterLower)
 	}
-	kind = cautils.NormalizeWorkloadKind(strings.TrimSpace(kind))
-	return strings.EqualFold(wl.Kind, kind) && strings.ToLower(wl.Name) == strings.TrimSpace(name)
+
+	rawKind = strings.TrimSpace(rawKind)
+	if rawKind == "" || strings.ToLower(wl.Name) != strings.TrimSpace(name) {
+		return false
+	}
+
+	gvr, gr := schema.ParseResourceArg(rawKind)
+	if !strings.EqualFold(wl.Kind, gr.Resource) && !strings.EqualFold(wl.Kind, cautils.NormalizeWorkloadKind(gr.Resource)) {
+		return false
+	}
+	if !strings.Contains(rawKind, ".") {
+		return true
+	}
+
+	apiGroup, apiVersion, ok := splitAPIVersion(wl.APIVersion)
+	if !ok {
+		return false
+	}
+
+	// Group-qualified selector: kind.group/name (including dotted groups such as example.com).
+	if gr.Group != "" && apiGroup != "" && strings.EqualFold(apiGroup, gr.Group) {
+		return true
+	}
+	// Version-qualified selector: kind.version.group/name (kubectl GVR syntax, including core kind.v1./name).
+	if gvr != nil && gvr.Version != "" && strings.EqualFold(apiVersion, gvr.Version) && strings.EqualFold(apiGroup, gvr.Group) {
+		return true
+	}
+	return false
+}
+
+func splitAPIVersion(apiVersion string) (group, version string, ok bool) {
+	apiVersion = strings.TrimSpace(apiVersion)
+	if apiVersion == "" || strings.HasPrefix(apiVersion, "/") {
+		return "", "", false
+	}
+	gv, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil || gv.Version == "" {
+		return "", "", false
+	}
+	return gv.Group, gv.Version, true
 }
 
 func matchesWebhookFilter(config, webhook, filterLower string) bool {

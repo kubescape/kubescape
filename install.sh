@@ -140,12 +140,25 @@ verify_checksum() {
 
 # Parse command-line arguments
 VERSION=""
-while getopts v: option; do
-    case ${option} in
+# Use silent getopts mode so argument errors can stop before any network call.
+while getopts ":v:" option; do
+    case "${option}" in
         v) VERSION="${OPTARG}";;
-        *) ;;
+        \?)
+            printf 'Error: Unknown option: -%s\n' "$OPTARG" >&2
+            exit 2
+            ;;
+        :)
+            printf 'Error: Option -%s requires a version\n' "$OPTARG" >&2
+            exit 2
+            ;;
     esac
 done
+shift "$((OPTIND - 1))"
+if [ "$#" -gt 0 ]; then
+    printf 'Error: Unexpected argument: %s\n' "$1" >&2
+    exit 2
+fi
 
 echo -e "\033[0;36mInstalling Kubescape..."
 

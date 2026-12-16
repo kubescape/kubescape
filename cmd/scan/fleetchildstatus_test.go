@@ -75,7 +75,7 @@ func TestFleetE2E_CompactChildExitAndOutput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			beta := newFakeAPIServerWithPods(t, 11).URL
 			if tc.unreachable {
-				beta = deadServerURL(t)
+				beta = deadServerURL
 			}
 			servers := map[string]string{"alpha": newFakeAPIServerWithPods(t, 3).URL, "beta": beta}
 			for _, compact := range []bool{false, true} {

@@ -450,6 +450,12 @@ func csvControlsFormat(entries []metav1.ControlListEntry, writers ...io.Writer) 
 // prettyPrintControls renders control entries as a formatted table to the destination writer.
 func prettyPrintControls(ctx context.Context, entries []metav1.ControlListEntry, writers ...io.Writer) error {
 	w := resolveWriter(writers...)
+	// An empty table with only its header gives no hint that --framework or
+	// --search left nothing to show, so say so instead.
+	if len(entries) == 0 {
+		_, err := fmt.Fprintln(w, "No controls match the given filters.")
+		return err
+	}
 	colored := termcolor.Enabled(w)
 	chalk := termcolor.Builder(colored)
 

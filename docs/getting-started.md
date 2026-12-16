@@ -285,11 +285,28 @@ kubescape scan /path/to/kustomize/directory
 > **Note**  
 > Kubescape will generate Kubernetes YAML objects using the 
 > `kustomization.yaml` file and scan them for security.
-> A broader directory scan also builds nested Kustomizations. Kustomize may
-> follow references outside the scan root, and a nested `helmCharts.repo` may
-> fetch remote chart content, so scan only source you trust to build.
+> A broader directory scan also builds nested Kustomizations.
 > If a directory contains both `Chart.yaml` and 
 > `kustomization.yaml`, Kubescape will treat it as a Helm chart.
+
+A scanned Kustomization is untrusted input, so a scan confines the Kustomize
+build:
+
+- A Kustomization that sets `helmGlobals.configHome` (or the deprecated
+  `helmHome`) is refused. Kustomize passes that value to Helm as its config and
+  data home, which lets the scanned repository ship a Helm downloader plugin and
+  have `helm pull` run it. With no `configHome`, Helm runs with a throwaway
+  temporary home that no repository file can populate.
+- Remote `resources`, `bases` and `components` (http(s) URLs or Git references),
+  and remote `helmCharts[].repo` repositories, are not fetched. A nested
+  Kustomization that needs one is skipped with a warning and the rest of the scan
+  continues; an explicitly scanned Kustomization that needs one fails.
+
+To allow a scan to fetch the remote resources, bases, components and Helm chart
+repositories a Kustomization declares, pass
+`--enable-kustomize-remote-resources`. Use it only on source you trust to build,
+since the fetched content is rendered and scanned. `helmGlobals.configHome` stays
+refused even with this flag.
 
 #### Trigger in cluster components for scanning your cluster
 

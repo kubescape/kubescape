@@ -45,12 +45,37 @@ const (
 	copaProduct = "copa"
 )
 
+// onBeforePatchScanInit is an internal test hook invoked right before patch
+// vulnerability DB initialization and scanning begin.
+var onBeforePatchScanInit func()
+
+// patchRendersVulnerabilityReport reports whether Patch re-scans the patched
+// image and renders vulnerability report printers for patchInfo.OutputMode.
+// Both upfront printer validation and the post-patch early return use this
+// helper so OCI/local export modes stay exempt from unused printer checks.
+func patchRendersVulnerabilityReport(patchInfo *ksmetav1.PatchInfo) bool {
+	return patchInfo != nil && patchInfo.OutputMode != "oci" && patchInfo.OutputMode != "local"
+}
+
 func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.ScanInfo) (bool, error) {
 	if patchInfo == nil {
 		return false, errors.New("uninitialized patch parameters")
 	}
 	if scanInfo == nil {
 		return false, errors.New("uninitialized scan parameters")
+	}
+
+	if patchRendersVulnerabilityReport(patchInfo) {
+		// Validate output printer compatibility, multi-format path collisions, and
+		// destination safety upfront before Grype DB updates, scanning, BuildKit
+		// patching/pushing, or re-scanning.
+		scanInfo.SetScanType(cautils.ScanTypeImage)
+		if err := ValidateOutputPrinters(scanInfo); err != nil {
+			return false, err
+		}
+	}
+	if onBeforePatchScanInit != nil {
+		onBeforePatchScanInit()
 	}
 
 	// ===================== Scan the image =====================
@@ -160,7 +185,7 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 	// Re-scan and vulnerability report are not applicable for these output modes.
 	// Skipping them avoids a nil-pointer panic in JSON/SARIF printers and prevents
 	// a misleading empty vulnerability report with default formatting.
-	if patchInfo.OutputMode == "oci" || patchInfo.OutputMode == "local" {
+	if !patchRendersVulnerabilityReport(patchInfo) {
 		logger.L().Warning("Re-scan not applicable for OCI/Local exports; skipping vulnerability report")
 		return false, nil
 	}
@@ -176,7 +201,6 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 
 	// ===================== Results Handling =====================
 
-	scanInfo.SetScanType(cautils.ScanTypeImage)
 	outputPrinters, err := GetOutputPrinters(scanInfo, ks.Context(), "")
 	if err != nil {
 		return false, err

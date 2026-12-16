@@ -48,14 +48,14 @@ func TestFinish_MetricsScanOutcomeIsReturnedNotKept(t *testing.T) {
 	s := newServerState()
 	enqueue := func() bool { return true }
 	require.NoError(t, s.admitScan("user", func() {}, true, enqueue))
-	s.finish("user", scanOutcomeSucceeded, "")
+	s.finish("user", scanOutcomeSucceeded, "", nil)
 
 	require.NoError(t, s.admitScan("metrics", func() {}, false, enqueue))
-	assert.Equal(t, scanOutcome{outcome: scanOutcomeFailed, err: "boom"}, s.finish("metrics", scanOutcomeFailed, "boom"))
+	assert.Equal(t, scanOutcome{outcome: scanOutcomeFailed, err: "boom"}, s.finish("metrics", scanOutcomeFailed, "boom", nil))
 
 	require.NoError(t, s.admitScan("metrics-cancelled", func() {}, false, enqueue))
 	s.statusID["metrics-cancelled"].cancelled = true
-	got := s.finish("metrics-cancelled", scanOutcomeSucceeded, "")
+	got := s.finish("metrics-cancelled", scanOutcomeSucceeded, "", nil)
 	assert.Equal(t, scanOutcomeCancelled, got.outcome)
 
 	for _, id := range []string{"metrics", "metrics-cancelled"} {

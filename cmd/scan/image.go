@@ -4,9 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/distribution/reference"
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/meta"
@@ -25,7 +30,11 @@ var (
 
   # Scan several images in a single run, sharing one vulnerability database load
   %[1]s scan image "nginx:1.27" "redis:7" "postgres:16"
+  # Scan matching packages and tags from a GHCR organization
+  %[1]s scan image --registry ghcr --org acme --package-filter "backend-*" --tag-filter "v2.*"
 
+  # Scan matching repositories and tags from a Quay organization
+  %[1]s scan image --registry quay --org acme --package-filter "backend-*" --tag-filter "v2.*"
   # Scan several images with four concurrent workers
   %[1]s scan image "nginx:1.27" "redis:7" --image-scan-concurrency 4
 
@@ -49,13 +58,18 @@ var (
 
 // getImageCmd returns the scan image command
 func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command {
-	var registryProvider, registryOrg, registryUser string
+	var registryProvider, registryOrg, registryUser, registryURL string
+	var registryFilters imagescan.RegistryFilters
+	var allowHTTPRegistry bool
 	cmd := &cobra.Command{
 		Use:     "image <image>:<tag> [<image>:<tag>...] [flags]",
 		Short:   "Scan one or more images for vulnerabilities",
 		Example: imageExample,
 		Args: func(cmd *cobra.Command, args []string) error {
-			return validateImageCmdInputs(args, registryProvider, registryOrg, registryUser)
+			if err := validateRegistryFilters(registryProvider, registryFilters); err != nil {
+				return err
+			}
+			return validateImageCmdInputs(args, registryProvider, registryOrg, registryUser, registryURL, allowHTTPRegistry)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if ks == nil {
@@ -65,7 +79,10 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			ctx, cancel := deriveTimeoutContext(scanInfo, ks)
 			defer cancel()
 
-			if err := validateImageCmdInputs(args, registryProvider, registryOrg, registryUser); err != nil {
+			if err := validateImageCmdInputs(args, registryProvider, registryOrg, registryUser, registryURL, allowHTTPRegistry); err != nil {
+				return err
+			}
+			if err := validateRegistryFilters(registryProvider, registryFilters); err != nil {
 				return err
 			}
 
@@ -221,6 +238,18 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			if err := shared.ValidateImageCredentials(credentials); err != nil {
 				return err
 			}
+			if strings.EqualFold(strings.TrimSpace(registryProvider), "harbor") {
+				if err := validateHarborRegistryMapping(registryURL, scanInfo.RegistryMapping, allowHTTPRegistry); err != nil {
+					return err
+				}
+				// Harbor image references use the lowercased host, and the scanner matches the authority exactly;
+				// credentials without an authority are scoped to Harbor so they are not sent to other images.
+				_, harborHost := splitHarborRegistryURL(registryURL)
+				hasAuthenticator := credentials.Token != "" || (credentials.Username != "" && credentials.Password != "")
+				if strings.EqualFold(credentials.Authority, harborHost) || (credentials.Authority == "" && hasAuthenticator) {
+					credentials.Authority = harborHost
+				}
+			}
 
 			// The invocation is valid from this point on. Runtime and result-gate
 			// failures should not print command usage.
@@ -228,7 +257,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 
 			images := normalizeImageArgs(args)
 			if strings.TrimSpace(registryProvider) != "" {
-				enumerated, err := enumerateRegistryImages(ctx, registryProvider, registryOrg, registryUser, credentials)
+				enumerated, err := enumerateRegistryImages(ctx, registryProvider, registryOrg, registryUser, registryURL, allowHTTPRegistry, credentials, registryFilters)
 				if err != nil {
 					return err
 				}
@@ -273,17 +302,36 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 	cmd.Flags().StringVar(&registryProvider, "registry", "", "Container registry provider to enumerate images from (e.g. ghcr)")
 	cmd.Flags().StringVar(&registryOrg, "org", "", "Organization or namespace to enumerate when --registry is set")
 	cmd.Flags().StringVar(&registryUser, "user", "", "User account to enumerate when --registry is set")
+	cmd.Flags().StringVar(&registryFilters.Package, "package-filter", "", "Glob pattern for package names when --registry is set")
+	cmd.Flags().StringVar(&registryFilters.Tag, "tag-filter", "", "Glob pattern for image tags when --registry is set")
+	cmd.Flags().StringVar(&registryURL, "registry-url", "", "Registry address for self-hosted providers (required for --registry harbor), e.g. harbor.example.com or https://harbor.example.com:8443")
+	cmd.Flags().BoolVar(&allowHTTPRegistry, "allow-http-registry", false, "Allow a localhost, loopback or private-network --registry-url for --registry harbor; image pulls and the Harbor login may then use plain http and send credentials unencrypted")
 
 	return cmd
 }
+func validateRegistryFilters(provider string, filters imagescan.RegistryFilters) error {
+	if strings.TrimSpace(provider) == "" &&
+		(filters.Package != "" || filters.Tag != "") {
+		return errors.New("--package-filter and --tag-filter require --registry")
+	}
 
-func validateImageCmdInputs(args []string, registryProvider, registryOrg, registryUser string) error {
+	return filters.Validate()
+}
+
+func validateImageCmdInputs(args []string, registryProvider, registryOrg, registryUser, registryURL string, allowHTTPRegistry bool) error {
 	reg := strings.TrimSpace(registryProvider)
 	org := strings.TrimSpace(registryOrg)
 	user := strings.TrimSpace(registryUser)
+	regURL := strings.TrimSpace(registryURL)
+	if allowHTTPRegistry && !strings.EqualFold(reg, "harbor") {
+		return errors.New("--allow-http-registry is only supported for --registry harbor")
+	}
 	if reg == "" {
 		if org != "" || user != "" {
 			return errors.New("--org and --user require --registry")
+		}
+		if regURL != "" {
+			return errors.New("--registry-url requires --registry")
 		}
 		return validateImageArgs(args)
 	}
@@ -295,16 +343,172 @@ func validateImageCmdInputs(args []string, registryProvider, registryOrg, regist
 	}
 	switch strings.ToLower(reg) {
 	case "ghcr", "ghcr.io":
+		if regURL != "" {
+			return errors.New("--registry-url is not supported for --registry ghcr")
+		}
 	case "quay", "quay.io":
 		if user != "" {
 			return errors.New("--user is not supported for --registry quay (use --org)")
 		}
+		if regURL != "" {
+			return errors.New("--registry-url is not supported for --registry quay")
+		}
+	case "harbor":
+		if user != "" {
+			return errors.New("--user is not supported for --registry harbor (use --org)")
+		}
+		if regURL == "" {
+			return errors.New("--registry harbor requires --registry-url")
+		}
+		if err := validateHarborRegistryURL(regURL, allowHTTPRegistry); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay)", registryProvider)
+		return fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay, harbor)", registryProvider)
 	}
 	for _, arg := range args {
 		if strings.TrimSpace(arg) == "" {
 			return fmt.Errorf("image name cannot be empty")
+		}
+	}
+	return nil
+}
+
+// validateHarborRegistryURL rejects addresses whose image references the scanner would resolve elsewhere or may reach over plain http.
+func validateHarborRegistryURL(raw string, allowHTTP bool) error {
+	scheme, host := splitHarborRegistryURL(raw)
+	if host == "" {
+		return errors.New("--registry-url must include a host")
+	}
+	if strings.ContainsAny(host, "/?#@ ") {
+		return fmt.Errorf("--registry-url %q must be only a host and optional port, without a path, query or user", raw)
+	}
+	if err := validateHarborRegistryPort(host); err != nil {
+		return fmt.Errorf("invalid --registry-url %q: %w", raw, err)
+	}
+	fallback := fallbackCapableHost(host)
+	if fallback && !allowHTTP {
+		return fmt.Errorf("--registry-url %s is a localhost, loopback, private or numeric IP address; image pulls from such addresses may use plain http and send registry credentials unencrypted, so they are refused; use a DNS name for this Harbor, or add --allow-http-registry for a local or test Harbor", host)
+	}
+	ref, err := reference.ParseNormalizedNamed(host + "/project/image")
+	if err != nil || reference.Domain(ref) != host {
+		if strings.ContainsAny(host, ".:") {
+			return fmt.Errorf("invalid --registry-url %q: not a valid registry host", raw)
+		}
+		if err != nil {
+			return fmt.Errorf("invalid --registry-url %q: %w", raw, err)
+		}
+		return fmt.Errorf("--registry-url %q has no dot or port, so image names built from it would point to Docker Hub; add the port, for example %s:443", raw, host)
+	}
+	reg, err := name.NewRegistry(host)
+	if err != nil {
+		return fmt.Errorf("invalid --registry-url %q: %w", raw, err)
+	}
+	if scheme == "http" && (!fallback || reg.Scheme() != "http") {
+		return fmt.Errorf("image scans of %s use HTTPS, so use https:// in --registry-url", host)
+	}
+	return nil
+}
+
+// fallbackCapableHost reports whether host is a localhost, loopback, private, link-local, unspecified or numeric address; registry clients and container runtimes disagree about which of these get plain http, so all of them are treated as unsafe.
+func fallbackCapableHost(host string) bool {
+	if reg, err := name.NewRegistry(host); err == nil && reg.Scheme() == "http" {
+		return true
+	}
+	h := strings.ToLower(host)
+	if strings.HasPrefix(h, "[") {
+		if end := strings.Index(h, "]"); end > 0 {
+			h = h[1:end]
+		}
+	} else if strings.Count(h, ":") == 1 {
+		h, _, _ = strings.Cut(h, ":")
+	}
+	h = strings.TrimSuffix(h, ".")
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsUnspecified()
+	}
+	return isNumericHost(h)
+}
+
+// isNumericHost reports whether h is a non-canonical numeric IPv4 form such as 127.1, 2130706433 or 0x7f000001.
+func isNumericHost(h string) bool {
+	labels := strings.Split(h, ".")
+	if h == "" || len(labels) > 4 {
+		return false
+	}
+	for _, label := range labels {
+		digits, base := label, "0123456789"
+		if strings.HasPrefix(label, "0x") {
+			digits, base = label[2:], "0123456789abcdef"
+		} else if label == "" {
+			return false
+		}
+		if strings.Trim(digits, base) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// validateHarborRegistryPort rejects a port that is not an unsigned decimal number from 1 to 65535.
+func validateHarborRegistryPort(host string) error {
+	i := strings.LastIndex(host, ":")
+	if i < 0 || strings.HasSuffix(host, "]") || (!strings.HasPrefix(host, "[") && strings.Count(host, ":") > 1) {
+		return nil
+	}
+	portStr := host[i+1:]
+	if portStr == "" {
+		return fmt.Errorf("port %q must be a number from 1 to 65535", portStr)
+	}
+	for j := 0; j < len(portStr); j++ {
+		if portStr[j] < '0' || portStr[j] > '9' {
+			return fmt.Errorf("port %q must be a number from 1 to 65535", portStr)
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("port %q must be a number from 1 to 65535", portStr)
+	}
+	return nil
+}
+
+func splitHarborRegistryURL(raw string) (scheme, host string) {
+	host = strings.TrimSpace(raw)
+	lower := strings.ToLower(host)
+	scheme = "https"
+	if strings.HasPrefix(lower, "http://") {
+		scheme = "http"
+		host = host[len("http://"):]
+	} else if strings.HasPrefix(lower, "https://") {
+		host = host[len("https://"):]
+	}
+	// Registry hosts are case-insensitive and a trailing dot names the same host, so every later check uses this one form.
+	host = strings.ToLower(strings.TrimRight(host, "/"))
+	if i := strings.LastIndex(host, ":"); i > 0 && host[i-1] == '.' {
+		host = host[:i-1] + host[i:]
+	} else {
+		host = strings.TrimSuffix(host, ".")
+	}
+	return scheme, host
+}
+
+// validateHarborRegistryMapping rejects a mapping that would send Harbor images to a localhost, loopback, private or numeric IP address, where image pulls may use plain http.
+func validateHarborRegistryMapping(registryURL string, mapping map[string]string, allowHTTP bool) error {
+	if allowHTTP {
+		return nil
+	}
+	_, host := splitHarborRegistryURL(registryURL)
+	for from, to := range mapping {
+		if !strings.EqualFold(strings.TrimSpace(from), host) {
+			continue
+		}
+		toHost, _, _ := strings.Cut(strings.TrimSpace(to), "/")
+		if fallbackCapableHost(toHost) {
+			return fmt.Errorf("--registry-mapping %s=%s maps the Harbor registry to a localhost, loopback, private or numeric IP address, where image pulls may use plain http; map it to a DNS name, or add --allow-http-registry for a local or test Harbor", from, to)
 		}
 	}
 	return nil
@@ -324,17 +528,27 @@ func mergeEnumeratedImages(existing, enumerated []string) []string {
 		if img == "" {
 			continue
 		}
-		if _, dup := seen[img]; !dup {
-			seen[img] = struct{}{}
-			merged = append(merged, img)
+		if _, dup := seen[img]; dup {
+			continue
 		}
+		seen[img] = struct{}{}
+		// An enumerated registry:<ref> also duplicates a positional <ref>; it replaces it so the
+		// image is scanned once and still only through the registry provider.
+		if bare := strings.TrimPrefix(img, "registry:"); bare != img {
+			if i := slices.Index(merged, bare); i >= 0 {
+				merged[i] = img
+				continue
+			}
+		}
+		merged = append(merged, img)
 	}
 	return merged
 }
 
 var (
-	ghcrAdaptorFactory = imagescan.NewGHCRAdaptor
-	quayAdaptorFactory = imagescan.NewQuayAdaptor
+	ghcrAdaptorFactory   = imagescan.NewGHCRAdaptor
+	quayAdaptorFactory   = imagescan.NewQuayAdaptor
+	harborAdaptorFactory = imagescan.NewHarborAdaptor
 )
 
 func isGHCRProvider(provider string) bool {
@@ -346,7 +560,7 @@ func isGHCRProvider(provider string) bool {
 	}
 }
 
-func enumerateRegistryImages(ctx context.Context, provider, org, user string, credentials shared.ImageCredentials) ([]string, error) {
+func enumerateRegistryImages(ctx context.Context, provider, org, user, registryURL string, allowHTTP bool, credentials shared.ImageCredentials, filters imagescan.RegistryFilters) ([]string, error) {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "ghcr", "ghcr.io":
 		adaptor := ghcrAdaptorFactory()
@@ -363,11 +577,14 @@ func enumerateRegistryImages(ctx context.Context, provider, org, user string, cr
 		if owner == "" {
 			owner, isOrg = strings.TrimSpace(user), false
 		}
-		images, err := adaptor.ListImages(ctx, owner, isOrg)
+		images, err := adaptor.ListImagesWithFilters(ctx, owner, isOrg, filters)
 		if err != nil {
 			return nil, err
 		}
 		if len(images) == 0 {
+			if filters.Package != "" || filters.Tag != "" {
+				return nil, fmt.Errorf("no images match the supplied filters in ghcr for %q (package-filter=%q, tag-filter=%q)", owner, filters.Package, filters.Tag)
+			}
 			return nil, fmt.Errorf("no tagged images found in ghcr for %q", owner)
 		}
 		return images, nil
@@ -382,16 +599,50 @@ func enumerateRegistryImages(ctx context.Context, provider, org, user string, cr
 		}); err != nil {
 			return nil, err
 		}
-		images, err := adaptor.ListImages(ctx, strings.TrimSpace(org))
+		images, err := adaptor.ListImagesWithFilters(ctx, strings.TrimSpace(org), filters)
 		if err != nil {
 			return nil, err
 		}
 		if len(images) == 0 {
+			if filters.Package != "" || filters.Tag != "" {
+				return nil, fmt.Errorf("no images match the supplied filters in quay for %q (package-filter=%q, tag-filter=%q)", strings.TrimSpace(org), filters.Package, filters.Tag)
+			}
 			return nil, fmt.Errorf("no tagged images found in quay for %q", strings.TrimSpace(org))
 		}
 		return images, nil
+	case "harbor":
+		var opts []imagescan.HarborAdaptorOption
+		if allowHTTP {
+			opts = append(opts, imagescan.WithHarborInsecureHTTPCredentials())
+		}
+		adaptor := harborAdaptorFactory(opts...)
+		defer func() { _ = adaptor.Destroy() }()
+		scheme, host := splitHarborRegistryURL(registryURL)
+		if err := adaptor.Login(ctx, scheme+"://"+host, imagescan.RegistryCredentials{
+			Authority: credentials.Authority,
+			Username:  credentials.Username,
+			Password:  credentials.Password,
+			Token:     credentials.Token,
+		}); err != nil {
+			return nil, err
+		}
+		images, err := adaptor.ListImagesWithFilters(ctx, strings.TrimSpace(org), filters)
+		if err != nil {
+			return nil, err
+		}
+		if len(images) == 0 {
+			if filters.Package != "" || filters.Tag != "" {
+				return nil, fmt.Errorf("no images match the supplied filters in harbor for %q (package-filter=%q, tag-filter=%q)", strings.TrimSpace(org), filters.Package, filters.Tag)
+			}
+			return nil, fmt.Errorf("no tagged images found in harbor for %q", strings.TrimSpace(org))
+		}
+		// The registry: selector keeps container daemons, which have their own http fallback rules, from pulling these images.
+		for i, img := range images {
+			images[i] = "registry:" + img
+		}
+		return images, nil
 	default:
-		return nil, fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay)", provider)
+		return nil, fmt.Errorf("unsupported --registry provider %q (supported: ghcr, quay, harbor)", provider)
 	}
 }
 

@@ -480,6 +480,42 @@ kubescape scan --format sarif --output results.sarif  # cluster scan
 
 GitLab SAST, GitLab Code Quality and GitHub Actions output are still only supported for file and repository scans.
 
+### A diff finding links to a Kustomize directory
+
+Older JSON reports from scans through a symlink can record the resolved checkout
+root alongside the symlinked Kustomize directory. A directory fallback and a
+real manifest can then have the same saved path. `kubescape diff` keeps that
+path because clearing it could remove a valid file location.
+
+To regenerate the reports, use the same Kubescape build for both scans and the
+diff. The build needs the [Kustomize path fix](https://github.com/kubescape/kubescape/pull/6654).
+
+1. Check out the original base revision and scan from the resolved checkout path.
+   Use the original scan inputs and policy settings, and address local inputs
+   through the resolved path. Use `--format json --output /path/to/reports/base.json`
+   to save the report outside the checkout. Leave `--hide` off so the report keeps
+   its source paths.
+2. Check out the original head revision in the same location. Repeat the scan and
+   use `--format json --output /path/to/reports/head.json`.
+3. From the report directory, generate a fresh SARIF report:
+
+   ```sh
+   kubescape diff base.json head.json --format sarif --output diff.sarif
+   ```
+
+   The SARIF report lists only new and incomparable findings. To also see unchanged
+   findings, with their `sourcePath` where one is known, write the JSON diff:
+
+   ```sh
+   kubescape diff base.json head.json --format json --output diff.json
+   ```
+
+Open `diff.sarif` in your SARIF viewer or use it in place of the old report in
+your CI upload. A finding with a known manifest uses its path relative to the
+repository. When Kustomize only identifies the directory, the SARIF location uses
+the resource ID. If either revision is unavailable, the saved report alone
+cannot reliably recover its file locations.
+
 ### HTML/PDF report generation fails
 
 **Symptom:** Report generation fails or produces empty files.

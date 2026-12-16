@@ -768,9 +768,16 @@ type resourceSource struct {
 // only reads the report to decide which edits to make. The cluster path has no
 // file, so it has to decline these instead.
 //
-// Everything else removeData strips — the last-applied annotation,
-// managedFields and status — this package removes deliberately anyway, so a
-// resource that passes this check is byte-faithful in every field that matters.
+// removeData also masks secret-looking values outside env: flag values in
+// container args and commands, probe and lifecycle HTTP headers, URL
+// passwords and annotations with secret-looking keys (opaprocessor/redact.go).
+// The placeholder there is often only part of a string, as in
+// "--db-password=XXXXXX", so the last check searches every string in the
+// object for it rather than comparing whole values. Searching everything also
+// covers masking added to the scanner later.
+//
+// What removeData strips besides these — the last-applied annotation,
+// managedFields and status — this package removes deliberately anyway.
 //
 // Known gap: a container using only envFrom is undetectable here, because
 // envFrom is deleted outright rather than replaced with a marker. Such a
@@ -812,7 +819,36 @@ func redactedContentReason(obj map[string]any) string {
 		}
 	}
 
+	if containsRedactedValue(obj) {
+		return "skipped: manifest contains scanner-redacted values that cannot be safely restored"
+	}
+
 	return ""
+}
+
+// containsRedactedValue recursively checks whether an object contains
+// scanner-redacted values, even when they appear inside larger strings.
+func containsRedactedValue(v any) bool {
+	switch v := v.(type) {
+	case string:
+		return strings.Contains(v, "XXXXXX")
+
+	case map[string]any:
+		for _, value := range v {
+			if containsRedactedValue(value) {
+				return true
+			}
+		}
+
+	case []any:
+		for _, item := range v {
+			if containsRedactedValue(item) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // clusterResourceLocation stands in for the file path a cluster resource does
@@ -2129,14 +2165,41 @@ func applyFixToManifest(ctx context.Context, filePath string, content []byte, fi
 // a fix adds a field.
 func applyFixToFileContent(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, error) {
 	if isJSONSource(filePath) {
-		if patched, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes); err == nil && json.Valid([]byte(patched)) {
-			return patched, nil
+		bom, content := cutUTF8BOM(content)
+		fixed, err := applyFixToJSONFileContent(ctx, content, fixes)
+		if err != nil {
+			return "", err
 		}
-		expression := strings.Join(fileFixExpressions(fixes), " | ")
-		return applyFixToJSONContent(ctx, content, expression, fixes)
+		return bom + fixed, nil
 	}
 	patched, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
 	return patched, err
+}
+
+// applyFixToJSONFileContent is applyFixToFileContent for a JSON manifest
+// without a byte order mark.
+func applyFixToJSONFileContent(ctx context.Context, content string, fixes []ResourceFixInfo) (string, error) {
+	if patched, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes); err == nil && json.Valid([]byte(patched)) {
+		return patched, nil
+	}
+	expression := strings.Join(fileFixExpressions(fixes), " | ")
+	return applyFixToJSONContent(ctx, content, expression, fixes)
+}
+
+// utf8BOM is the UTF-8 byte order mark. Windows editors and PowerShell's
+// Out-File -Encoding utf8 start a file with it.
+const utf8BOM = "\ufeff"
+
+// cutUTF8BOM splits a leading UTF-8 byte order mark from content. The mark is
+// not part of the JSON text: the scan skips it (readJsonFile), but the JSON
+// validity check and yq's JSON decoder reject it at the first byte, so a fix
+// to a JSON manifest saved with one failed. The caller puts the mark back on
+// the fixed text, so the file keeps the encoding it was written in.
+func cutUTF8BOM(content string) (bom, rest string) {
+	if strings.HasPrefix(content, utf8BOM) {
+		return utf8BOM, content[len(utf8BOM):]
+	}
+	return "", content
 }
 
 // ApplyFixesInPlace patches content, read from filePath, in memory and returns
@@ -2145,12 +2208,18 @@ func applyFixToFileContent(ctx context.Context, filePath, content string, fixes 
 // adds a field, the in-place editor writes YAML flow syntax (unquoted keys and
 // strings), and the document is then re-encoded as JSON instead.
 func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, []string, error) {
+	if !isJSONSource(filePath) {
+		return (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
+	}
+	bom, content := cutUTF8BOM(content)
 	patched, expressions, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
-	if err != nil || !isJSONSource(filePath) || json.Valid([]byte(patched)) {
+	if err == nil && !json.Valid([]byte(patched)) {
+		patched, err = applyFixToJSONContent(ctx, content, strings.Join(expressions, " | "), fixes)
+	}
+	if err != nil {
 		return patched, expressions, err
 	}
-	patched, err = applyFixToJSONContent(ctx, content, strings.Join(expressions, " | "), fixes)
-	return patched, expressions, err
+	return bom + patched, expressions, nil
 }
 
 // plannedFix is one planned YAML edit's location and the value it writes

@@ -11,6 +11,7 @@ All scanning runs locally against your workspace files (or unsaved editor buffer
 - **Inline diagnostics**: Failed Kubescape controls appear directly on the offending YAML lines with severity mapped from Kubescape control scores (Critical/High → Error, Medium → Warning, Low → Info).
 - **Hover documentation**: Hovering over a finding displays a Markdown card with the control ID and documentation link, severity, workload, failed/fix paths, and remediation guidance.
 - **Quick Fixes & Fix All**: Supports `quickfix` (and `quickfix.kubescape`) for individual controls as well as `source.fixAll` (and `source.fixAll.kubescape`) to apply all auto-fixable remediations in memory without silently mutating files on disk.
+- **Scoped Security Exceptions (`--exceptions`)**: Loads a standard Kubescape `PostureExceptionPolicy` JSON file (staying in sync with `kubescape scan --exceptions`), automatically rescans open manifests when the file changes on disk, and offers a per-workload **`Kubescape: Exclude <controlID> for <Kind>/<name>`** quick fix that creates or appends a scoped exception entry via standard LSP `WorkspaceEdit`.
 - **Live scanning while typing (`--scan-on-change`)**: Stages unsaved edits into a temporary overlay and scans on a debounce timer without writing to your workspace.
 - **Dynamic multi-root workspaces**: Supports `workspaceFolders`, `rootUri`, `rootPath`, and `workspace/didChangeWorkspaceFolders` notifications.
 
@@ -36,6 +37,7 @@ kubescape lsp --help
 | `--frameworks <list>` | `workloadscan,allcontrols` *(when neither `--frameworks` nor `--controls` is set)* | Comma-separated frameworks to evaluate (for example `nsa,mitre`). When `--controls` is supplied without `--frameworks`, only the specified controls are evaluated. When both `--frameworks` and `--controls` are supplied, both selections are evaluated. |
 | `--controls <list>` | *(none)* | Comma-separated control IDs to evaluate (for example `C-0017,C-0013`). |
 | `--exclude-controls <list>` | *(none)* | Comma-separated control IDs to exclude from scans. |
+| `--exceptions <path>` | *(none)* | Path to a Kubescape exceptions JSON file. Loads exceptions during scans, rescans automatically when the file changes, and enables per-workload `Kubescape: Exclude ...` quick-fix code actions targeting that file. If the file does not exist yet, scans still run with no local exceptions until the first exception is created. |
 
 > **Protocol note:** Standard output (`stdout`) carries only LSP JSON-RPC frames. All Kubescape logs are redirected to standard error (`stderr`).
 
@@ -230,7 +232,7 @@ Install the [Generic LSP Client (`llllvvuu.llllvvuu-glspc`)](https://marketplace
 
 After configuring `glspc.serverCommand` for the first time, reload the VS Code window (**`Developer: Reload Window`** from the Command Palette, `Cmd+Shift+P` / `Ctrl+Shift+P`) so the extension starts `kubescape lsp`. For later setting changes while the client is already running, you can run **`Generic LSP Client: Restart server`**.
 
-> **Tip:** If VS Code cannot find `kubescape` on its inherited `PATH` (`spawn kubescape ENOENT`), either set `"glspc.serverCommand"` to the absolute path from `which kubescape` or add `"glspc.environmentVariables": { "PATH": "/usr/local/bin:$PATH" }`. Omit `"editor.codeActionsOnSave"` if you prefer applying Quick Fixes manually with `Cmd+.` / `Ctrl+.`.
+> **Tip:** If VS Code cannot find `kubescape` on its inherited `PATH` (`spawn kubescape ENOENT`), either set `"glspc.serverCommand"` to the absolute path from `which kubescape` or add `"glspc.environmentVariables": { "PATH": "/path/to/kubescape-directory:$PATH" }`. Replace `/path/to/kubescape-directory` with the directory that contains `kubescape`, which is the output of `which kubescape` without the final `/kubescape` (for example `/opt/homebrew/bin`), and keep `:$PATH` so the existing entries stay. Omit `"editor.codeActionsOnSave"` if you prefer applying Quick Fixes manually with `Cmd+.` / `Ctrl+.`.
 
 ---
 
@@ -239,5 +241,5 @@ After configuring `glspc.serverCommand` for the first time, reload the VS Code w
 - **No diagnostics appear after opening a file**: Opening a file (`textDocument/didOpen`) does not schedule a scan, even with `--scan-on-change`. Save the file (`textDocument/didSave`), or make an edit after enabling `--scan-on-change`, to trigger diagnostics.
 - **Server fails to start in Zed / Neovim**: Check that the `kubescape` binary is executable and either on `PATH` (Neovim) or referenced by its full absolute path in `settings.json` (Zed).
 - **Inspecting server logs**: Because `stdout` is reserved for LSP JSON-RPC traffic, all logs are written to `stderr` (in Neovim, inspect `:LspLog`; in Zed, open `Zed: Open Log`).
-- **Limiting noisy controls**: Pass `--frameworks nsa` or `--exclude-controls C-0017` in the server arguments to tailor findings to your policy set.
+- **Limiting noisy controls**: Pass `--frameworks nsa` or `--exclude-controls C-0017` in the server arguments to tailor findings to your policy set, or pass `--exceptions exceptions.json` to suppress individual controls per workload via Quick Fix while keeping them active on all other workloads.
 

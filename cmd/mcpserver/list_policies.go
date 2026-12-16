@@ -69,8 +69,8 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 	}
 
 	var values map[string][]string
-	if k8sClient, err := ksServer.getK8sClient(); err == nil && k8sClient != nil {
-		crdInputs, err := getter.NewCRDControlInputsWithClient(k8sClient.DynamicClient)
+	if dynClient, err := ksServer.getDynamicClient(); err == nil {
+		crdInputs, err := getter.NewCRDControlInputsWithClient(dynClient)
 		if err != nil {
 			return nil, err
 		}

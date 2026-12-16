@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -528,12 +529,13 @@ func annotatePathLines(paths *[]string, control *resourcesresults.ResourceAssoci
 	}
 
 	renderings := []struct {
-		paths   []string
-		matches func(entry, path string) bool
+		paths    []string
+		matches  func(entry, path string) bool
+		suffixes []string
 	}{
-		{paths: fixPathsToString(control, true), matches: renderedAsFixPath},
-		{paths: deletePathsToString(control), matches: renderedAsBarePath},
-		{paths: reviewPathsToString(control), matches: renderedAsBarePath},
+		{fixPathsToString(control, true), renderedAsFixPath, []string{"="}},
+		{deletePathsToString(control), renderedAsBarePath, []string{"", " ("}},
+		{reviewPathsToString(control), renderedAsBarePath, []string{"", " ("}},
 	}
 
 	// Each entry is annotated at most once. The rendered list is deduplicated
@@ -560,9 +562,33 @@ func annotatePathLines(paths *[]string, control *resourcesresults.ResourceAssoci
 		return line, ok
 	}
 
+	// Keep the search keys stable as annotations change the displayed strings.
+	original := slices.Clone(*paths)
+	order := make([]int, len(original))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int { return strings.Compare(original[a], original[b]) })
+	candidates := func(path string, suffixes []string) func(func(int) bool) {
+		return func(yield func(int) bool) {
+			for _, suffix := range suffixes {
+				key := path + suffix
+				start, _ := slices.BinarySearchFunc(order, key, func(i int, key string) int { return strings.Compare(original[i], key) })
+				for _, i := range order[start:] {
+					if !strings.HasPrefix(original[i], key) || suffix == "" && original[i] != key {
+						break
+					}
+					if !yield(i) {
+						return
+					}
+				}
+			}
+		}
+	}
 	for _, rendering := range renderings {
 		for _, path := range rendering.paths {
-			for i, entry := range *paths {
+			for i := range candidates(path, rendering.suffixes) {
+				entry := (*paths)[i]
 				if annotated[i] || !rendering.matches(entry, path) {
 					continue
 				}

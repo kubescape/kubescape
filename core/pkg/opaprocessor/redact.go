@@ -11,21 +11,27 @@ import (
 const redactedValue = "XXXXXX"
 
 var (
-	// Short names like pass, pwd, auth and bearer count only as the last part
-	// of a name, so --db-pass is a secret but --bypass and --auth-mode are not.
-	secretNamePattern = regexp.MustCompile(`password|passwd|passphrase|secret|token|api[-_.]?key|access[-_.]?key|private[-_.]?key|credential|connection[-_.]?string|(^|[-_.])(pass|pwd|auth|bearer)$`)
+	// Short names like pass, pwd, auth, bearer and dsn count only as the last
+	// part of a name, so --db-pass is a secret but --bypass, --auth-mode and
+	// --readSnapshot are not.
+	secretNamePattern = regexp.MustCompile(`password|passwd|passphrase|secret|token|api[-_.]?key|access[-_.]?key|private[-_.]?key|credential|connection[-_.]?string|(^|[-_.])(pass|pwd|auth|bearer|dsn)$`)
 
 	// Names like --token-auth-file or --tls-secret-name carry a path, a
 	// setting or a reference, not the secret itself.
 	nonSecretNameSuffix = regexp.MustCompile(`[-_.](file|path|dir|name|ttl|expiration|lifetime|duration)$`)
 
-	// The password in scheme://user:password@host. The password may itself
-	// contain '@', so it runs to the last '@' before the path, query or fragment.
-	urlPasswordPattern = regexp.MustCompile(`(://[^/?#\s:@]*:)[^/?#\s]*@`)
+	// A data source name, as in --data-source-name, is a DSN with its password
+	// despite the -name ending.
+	dataSourceNamePattern = regexp.MustCompile(`(^|[-_.])data[-_.]source[-_.]name$`)
+
+	// The password in scheme://user:password@host. The user and the password
+	// may contain '@', so it runs to the last '@' before the path, query or
+	// fragment. A double quote ends the URL, as in a JSON value.
+	urlPasswordPattern = regexp.MustCompile(`(://[^/?#\s:"]*:)[^/?#\s"]*@`)
 
 	// A lone user info in an http(s) URL, as in https://TOKEN@github.com, is
 	// almost always a token.
-	urlTokenPattern = regexp.MustCompile(`(?i)(https?://)[^/?#\s:@]+@`)
+	urlTokenPattern = regexp.MustCompile(`(?i)(https?://)[^/?#\s:@"]+@`)
 
 	assignmentNamePattern = regexp.MustCompile(`^-{0,2}[A-Za-z_][A-Za-z0-9_.-]*$`)
 	headerPattern         = regexp.MustCompile(`^([A-Za-z0-9_-]+):\s*\S`)
@@ -44,7 +50,7 @@ func isBool(value string) bool {
 
 func isSecretName(name string) bool {
 	name = strings.ToLower(strings.TrimLeft(name, "-"))
-	return secretNamePattern.MatchString(name) && !nonSecretNameSuffix.MatchString(name)
+	return dataSourceNamePattern.MatchString(name) || secretNamePattern.MatchString(name) && !nonSecretNameSuffix.MatchString(name)
 }
 
 // isSecretFlag reports whether word is a flag such as --password whose value
@@ -99,10 +105,81 @@ var attachedPasswordTools = map[string]struct{}{
 	"mysqladmin": {},
 }
 
+// passwordFlag is a client's password flag. Each one always takes the
+// password as its value. attached is true when the client also reads a
+// password attached to the flag, as in ldapsearch -wSECRET. options is the
+// client's getopt option string when it reads short options in groups, as
+// in ldapsearch -xw SECRET or -xwSECRET.
+type passwordFlag struct {
+	flag     string
+	attached bool
+	options  string
+}
+
+// ldapOptions are the getopt options every OpenLDAP client tool reads, after
+// its own. -h and -p are those of OpenLDAP before 2.6.
+const ldapOptions = "Cd:D:e:f:h:H:IMnNO:o:p:P:QR:U:vVw:WxX:y:Y:Z"
+
+// Clients whose password flag does not look like a password, so isSecretFlag
+// can't find it. redis-cli reads -a only as a separate word.
+var clientPasswordFlags = map[string]passwordFlag{
+	"redis-cli":   {"-a", false, ""},
+	"ldapsearch":  {"-w", true, "a:Ab:cE:F:l:Ls:S:tT:uz:" + ldapOptions},
+	"ldapmodify":  {"-w", true, "aE:rS:" + ldapOptions},
+	"ldapadd":     {"-w", true, "aE:rS:" + ldapOptions},
+	"ldapdelete":  {"-w", true, "r" + ldapOptions},
+	"ldapmodrdn":  {"-w", true, "rs:" + ldapOptions},
+	"ldappasswd":  {"-w", true, "Ea:As:St:T:" + ldapOptions},
+	"ldapwhoami":  {"-w", true, ldapOptions},
+	"ldapcompare": {"-w", true, "z" + ldapOptions},
+	"ldapexop":    {"-w", true, ldapOptions},
+	"sqlcmd":      {"-P", true, ""},
+	"bcp":         {"-P", true, ""},
+}
+
+// getoptValue reads word as a group of short options of a getopt option
+// string, such as -xw or -xwSECRET, and reports whether the group ends in
+// option, with the value attached to it. A group in which another option
+// takes the rest as its value, as -bw for ldapsearch -b w, does not.
+func getoptValue(word, options string, option byte) (attached string, ok bool) {
+	if len(word) < 2 || word[0] != '-' || word[1] == '-' {
+		return "", false
+	}
+	for i := 1; i < len(word); i++ {
+		c := word[i]
+		j := strings.IndexByte(options, c)
+		if c == ':' || j < 0 {
+			return "", false
+		}
+		if j+1 < len(options) && options[j+1] == ':' {
+			return word[i+1:], c == option
+		}
+	}
+	return "", false
+}
+
+// sshpassOption reads a group of sshpass short options, such as -v, -vp or
+// -vpSECRET, the way sshpass's getopt does. It returns the first option that
+// takes a value, and the value when it is attached. sshpass runs the command
+// that follows its options, so its -p is the password only before that
+// command starts: in sshpass -p SECRET ssh -p 2222 host, the second -p is a
+// port.
+func sshpassOption(word string) (option byte, attached string, ok bool) {
+	if len(word) < 2 || word[0] != '-' || word[1] == '-' {
+		return 0, "", false
+	}
+	for i := 1; i < len(word); i++ {
+		if strings.IndexByte("fdpP", word[i]) >= 0 {
+			return word[i], word[i+1:], true
+		}
+	}
+	return 0, "", false
+}
+
 // argState is what the words of a command line seen so far say about the
 // next one: the clients it may be running, and whether the next word is a
 // secret flag value, a script for sh -c, or a curl user:password. A client
-// flag that always takes a value (redis-cli -a, curl -u) sets
+// flag that always takes a value (redis-cli -a, ldapsearch -w, curl -u) sets
 // pendingClientValue, so the next word is its value even when it starts with
 // '-'.
 //
@@ -111,10 +188,17 @@ var attachedPasswordTools = map[string]struct{}{
 // counts, so an option value can't hide the client that really runs. A client
 // right after the wrapper name, as in sudo mysql, is the command itself.
 type argState struct {
-	mysql, redis, curl                        bool
+	mysql, curl                               bool
+	sshpassOptions, sshpassValue              bool
 	started, mysqlFirst, afterWrapper         bool
 	pendingSecret, pendingScript, pendingUser bool
 	pendingClientValue                        bool
+	// passwordFlags maps the password flags of the clients seen so far to
+	// whether a password attached to the flag is read too.
+	passwordFlags map[string]bool
+	// groupedFlags are those password flags of the clients seen so far
+	// that their getopt also reads within a group of options.
+	groupedFlags []passwordFlag
 }
 
 // Commands that run the command given after them.
@@ -131,14 +215,23 @@ func (s *argState) next(word string) {
 	assignment := isAssignment(word)
 	afterWrapper := s.afterWrapper
 	s.afterWrapper = false
-	if !assignment {
+	// The value of an sshpass option, as the password in sshpass -p mysql,
+	// names no client.
+	if !assignment && !s.sshpassValue {
 		name := word[strings.LastIndex(word, "/")+1:]
 		switch name {
-		case "redis-cli":
-			s.redis = true
 		case "curl":
 			s.curl = true
 		default:
+			if pf, ok := clientPasswordFlags[name]; ok {
+				if s.passwordFlags == nil {
+					s.passwordFlags = map[string]bool{}
+				}
+				s.passwordFlags[pf.flag] = s.passwordFlags[pf.flag] || pf.attached
+				if pf.options != "" {
+					s.groupedFlags = append(s.groupedFlags, pf)
+				}
+			}
 			if _, ok := attachedPasswordTools[name]; ok {
 				s.mysql = true
 				s.mysqlFirst = s.mysqlFirst || !s.started || afterWrapper
@@ -148,14 +241,38 @@ func (s *argState) next(word string) {
 		_, wrapper := wrapperCommands[name]
 		s.afterWrapper = wrapper && (!s.started || afterWrapper)
 	}
+	// A word that is the value of an sshpass option, as the prompt in
+	// sshpass -P -vf, is only that value: it is not read as options too.
+	// Otherwise the first word after sshpass's options, or after --, is the
+	// command it runs.
+	wasSSHPassValue := s.sshpassValue
+	if s.sshpassOptions && !wasSSHPassValue && (!strings.HasPrefix(word, "-") || word == "--") {
+		s.sshpassOptions = false
+	}
+	sshpassOpt, sshpassAttached, sshpassValue := sshpassOption(word)
+	s.sshpassValue = s.sshpassOptions && !wasSSHPassValue && sshpassValue && sshpassAttached == ""
+	if !assignment && word[strings.LastIndex(word, "/")+1:] == "sshpass" {
+		s.sshpassOptions = true
+	}
 	s.started = s.started || strings.HasPrefix(word, "-") || !assignment
-	redisPassword := s.redis && word == "-a"
+	_, clientPassword := s.passwordFlags[word]
+	for _, pf := range s.groupedFlags {
+		if attached, ok := getoptValue(word, pf.options, pf.flag[1]); ok && attached == "" {
+			clientPassword = true
+		}
+	}
+	clientPassword = clientPassword || s.sshpassValue && sshpassOpt == 'p'
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
-	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || redisPassword
+	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || clientPassword
 	s.pendingScript = isScriptFlag(word)
 	s.pendingUser = s.curl && (word == "-u" || word == "--user")
-	s.pendingClientValue = redisPassword || s.pendingUser
+	s.pendingClientValue = clientPassword || s.pendingUser
+	// The value of an sshpass option is not a flag of its own, so it gives the
+	// next word no meaning: in sshpass -P -c -pSECRET, -c is the prompt.
+	if wasSSHPassValue {
+		s.pendingSecret, s.pendingScript, s.pendingUser, s.pendingClientValue = false, false, false, false
+	}
 }
 
 // newCommand forgets everything about a command that has ended. A flag at
@@ -170,12 +287,38 @@ func (s *argState) isAttachedPassword(word string) bool {
 	return s.mysql && len(word) > 2 && strings.HasPrefix(word, "-p")
 }
 
-// redactToolArg masks the password flags of a few common clients, mysql
-// -pSECRET and curl -uuser:SECRET or --user=user:SECRET, and otherwise
-// redacts word like any other argument.
+// redactToolArg masks the password flags of a few common clients, mysql or
+// sshpass -pSECRET, ldapsearch -wSECRET, sqlcmd -PSECRET and curl
+// -uuser:SECRET or --user=user:SECRET, and
+// otherwise redacts word like any other argument.
+// redactScriptArg redacts the word after a -c flag. That is a script for sh -c,
+// but a client's own -c, as in ldapsearch -c or mysql -c, takes no script,
+// so a client password flag such as -wSECRET after it is masked first.
+func (s *argState) redactScriptArg(word string) string {
+	if masked := s.redactToolArg(word); masked != redactArg(word) {
+		return masked
+	}
+	return redactShell(word)
+}
+
 func (s *argState) redactToolArg(word string) string {
 	if s.isAttachedPassword(word) {
 		return "-p" + redactedValue
+	}
+	if s.sshpassOptions && !s.sshpassValue {
+		if option, attached, ok := sshpassOption(word); ok && option == 'p' && attached != "" {
+			return word[:len(word)-len(attached)] + redactedValue
+		}
+	}
+	for flag, attached := range s.passwordFlags {
+		if attached && len(word) > len(flag) && strings.HasPrefix(word, flag) {
+			return flag + redactedValue
+		}
+	}
+	for _, pf := range s.groupedFlags {
+		if attached, ok := getoptValue(word, pf.options, pf.flag[1]); ok && attached != "" {
+			return word[:len(word)-len(attached)] + redactedValue
+		}
 	}
 	if s.curl {
 		if value, ok := strings.CutPrefix(word, "--user="); ok {
@@ -242,7 +385,7 @@ func redactShell(script string) string {
 		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingScript:
-			masked = redactShell(word)
+			masked = state.redactScriptArg(word)
 		case state.pendingUser:
 			masked = redactUserPassword(word)
 		default:
@@ -349,7 +492,7 @@ func redactCommandLine(parts ...[]string) {
 			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg)):
 				argv[i] = redactedValue
 			case state.pendingScript:
-				argv[i] = redactShell(arg)
+				argv[i] = state.redactScriptArg(arg)
 			case state.pendingUser:
 				argv[i] = redactUserPassword(arg)
 			default:
@@ -413,11 +556,12 @@ func redactContainerSecrets(command, args []string, lifecycle *corev1.Lifecycle,
 }
 
 // redactAnnotations masks annotation values whose key looks like it names a
-// secret, on the object itself and on its pod template.
+// secret, and the password of a URL in any other value, on the object itself
+// and on its pod template.
 func redactAnnotations(workload workloadinterface.IWorkload) {
 	obj := workload.GetObject()
 	paths := [][]string{{"metadata", "annotations"}}
-	if podMetadata := workloadinterface.PodMetadata(workload.GetKind()); len(podMetadata) > 1 {
+	if podMetadata := podMetadataPath(workload.GetKind()); len(podMetadata) > 1 {
 		paths = append(paths, append(podMetadata, "annotations"))
 	}
 	for _, path := range paths {
@@ -433,6 +577,8 @@ func redactAnnotations(workload workloadinterface.IWorkload) {
 			name := key[strings.LastIndex(key, "/")+1:]
 			if v, ok := value.(string); ok && !isBool(v) && isSecretName(name) {
 				annotations[key] = redactedValue
+			} else if ok {
+				annotations[key] = redactURLPasswords(v)
 			}
 		}
 	}

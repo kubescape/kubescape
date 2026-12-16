@@ -37,6 +37,7 @@ type ResultsHandler struct {
 	// before anonymization mutates ScanData. HandleResults only distributes
 	// this immutable report to renderers.
 	attackScenarioReport *attackscenario.Report
+	vapPrepared          bool
 	scanError            error
 }
 
@@ -86,6 +87,7 @@ func (rh *ResultsHandler) SetData(data *cautils.OPASessionObj) {
 	}
 	if rh.ScanData != data {
 		rh.attackScenarioReport = nil
+		rh.vapPrepared = false
 	}
 	rh.ScanData = data
 }
@@ -333,21 +335,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 		telemetry.RecordScan(ctx, buildScanOutcome(rh.ScanData, rh.ImageScanData, scanInfo))
 	}()
 
-	if rh.ScanData != nil && len(rh.ScanData.VAPPolicies) > 0 {
-		var summary *reportsummary.SummaryDetails
-		if rh.ScanData.Report != nil {
-			summary = &rh.ScanData.Report.SummaryDetails
-			index := vapreconcile.BuildIndex(rh.ScanData.VAPPolicies, rh.ScanData.VAPBindings)
-			vapreconcile.EnrichSummary(rh.ScanData.Report.SummaryDetails.Controls, index)
-		}
-
-		// Refine that coarse per-control Bound signal with per-resource
-		// binding-scope matching, before ApplySeverityFilters below narrows
-		// which resources/controls are considered.
-		failing := vapreconcile.CollectFailingResourcesByControlFromCatalog(summary, rh.ScanData.ResourcesResult, rh.ScanData.GetCatalog())
-		namespaceLabels := vapreconcile.CollectNamespaceLabelsFromCatalog(rh.ScanData.GetCatalog())
-		rh.ScanData.VAPCoverage = vapreconcile.BuildCoverage(rh.ScanData.VAPPolicies, rh.ScanData.VAPBindings, failing, namespaceLabels)
-	}
+	rh.PrepareVAPReport()
 
 	if rh.ScanData != nil {
 		rh.ScanData.WebhookCoverage = buildWebhookCoverage(rh.ScanData, scanInfo)
@@ -484,6 +472,31 @@ func (rh *ResultsHandler) closeConfiguredPrinters() error {
 		}
 	}
 	return closeErr
+}
+
+// PrepareVAPReport reconciles collected ValidatingAdmissionPolicies and bindings
+// against the report once. Core calls it before anonymization mutates control
+// IDs, since policy controlId labels are original identifiers. HandleResults
+// reuses the prepared result instead of joining transformed control IDs.
+func (rh *ResultsHandler) PrepareVAPReport() {
+	if rh == nil || rh.ScanData == nil || len(rh.ScanData.VAPPolicies) == 0 || rh.vapPrepared {
+		return
+	}
+	rh.vapPrepared = true
+
+	var summary *reportsummary.SummaryDetails
+	if rh.ScanData.Report != nil {
+		summary = &rh.ScanData.Report.SummaryDetails
+		index := vapreconcile.BuildIndex(rh.ScanData.VAPPolicies, rh.ScanData.VAPBindings)
+		vapreconcile.EnrichSummary(summary.Controls, index)
+	}
+
+	// Refine that coarse per-control Bound signal with per-resource
+	// binding-scope matching before severity filtering narrows which
+	// resources/controls are considered.
+	failing := vapreconcile.CollectFailingResourcesByControlFromCatalog(summary, rh.ScanData.ResourcesResult, rh.ScanData.GetCatalog())
+	namespaceLabels := vapreconcile.CollectNamespaceLabelsFromCatalog(rh.ScanData.GetCatalog())
+	rh.ScanData.VAPCoverage = vapreconcile.BuildCoverage(rh.ScanData.VAPPolicies, rh.ScanData.VAPBindings, failing, namespaceLabels)
 }
 
 // PrepareAttackScenarioReport evaluates the Phase 4A report exactly once.

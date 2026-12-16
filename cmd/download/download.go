@@ -80,7 +80,7 @@ func GetDownloadCmd(ks meta.IKubescape) *cobra.Command {
 
 	downloadCmd := &cobra.Command{
 		Use:     "download <policy> <policy name>",
-		Short:   fmt.Sprintf("Download %s", strings.Join(core.DownloadSupportCommands(), ",")),
+		Short:   fmt.Sprintf("Download %s", strings.Join(core.DownloadSupportCommands(), ", ")),
 		Long:    ``,
 		Example: downloadExample,
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {

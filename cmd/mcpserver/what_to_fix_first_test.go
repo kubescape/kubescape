@@ -3,13 +3,17 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
 	storagev1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
+	storagefake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -63,13 +67,18 @@ func wtffMatch(id, severity, pkg, fixedIn string) storagev1.Match {
 }
 
 // workloadReport is the per-container report kubevuln writes for a
-// workload; filtered marks a relevancy (loaded-only) report.
+// workload; filtered marks a relevancy (loaded-only) report. Completion
+// "complete" is a report made from the container's finished profile: watched
+// from its start, and status completed when the report was made.
 func workloadReport(ns, name, imageID string, filtered bool, completion string, matches ...storagev1.Match) *storagev1.VulnerabilityManifest {
 	m := vulnerabilityManifest("kubescape", "deployment-"+name+"-app", "wlid://cluster-test/namespace-"+ns+"/deployment-"+name, matches...)
 	m.Annotations[manifestImageIDAnnotation] = imageID
 	m.Annotations[manifestContainerAnnotation] = "app"
 	if completion != "" {
 		m.Annotations[manifestCompletionAnnot] = completion
+		if completion == manifestCompletionComplete {
+			m.Annotations[manifestProfileStatusAnnot] = profileStatusCompleted
+		}
 	}
 	m.Labels = map[string]string{manifestContextLabel: "non-filtered"}
 	if filtered {
@@ -134,22 +143,29 @@ func callWhatToFixFirstWithSummaries(t *testing.T, reports []*storagev1.Vulnerab
 }
 
 // The loaded signal pairs a workload's filtered report with its image's full
-// report: in the filtered report = yes; only in the full report = no once
-// profiling is complete, unknown while it is still running.
+// report: in the filtered report = yes; only in the full report = no when the
+// filtered report was made from the container's completed profile, unknown
+// otherwise. Completion "complete" alone is not enough: node-agent sets it as
+// soon as it starts watching, and kubevuln makes reports from learning
+// ("ready") profiles too.
 func TestWhatToFixFirstLoadedComesFromPairingReports(t *testing.T) {
 	full := imageReport("sha-web",
 		wtffMatch("CVE-loaded", "Critical", "openssl", "3.0.1"),
 		wtffMatch("CVE-not-loaded", "Critical", "curl", ""))
 	for _, tc := range []struct {
-		completion string
-		notLoaded  string
+		name        string
+		annotations map[string]string
+		notLoaded   string
 	}{
-		{"complete", "no"},
-		{"partial", "unknown"},
-		{"", "unknown"},
+		{"made from the completed profile", map[string]string{manifestCompletionAnnot: "complete", manifestProfileStatusAnnot: "completed"}, "no"},
+		{"made while the profile was learning", map[string]string{manifestCompletionAnnot: "complete", manifestProfileStatusAnnot: "ready"}, "unknown"},
+		{"profile status not recorded", map[string]string{manifestCompletionAnnot: "complete"}, "unknown"},
+		{"completed, not watched from the start", map[string]string{manifestCompletionAnnot: "partial", manifestProfileStatusAnnot: "completed"}, "unknown"},
+		{"no annotations", nil, "unknown"},
 	} {
-		t.Run("completion="+tc.completion, func(t *testing.T) {
-			filtered := workloadReport("prod", "web", "sha-web", true, tc.completion, wtffMatch("CVE-loaded", "Critical", "openssl", "3.0.1"))
+		t.Run(tc.name, func(t *testing.T) {
+			filtered := workloadReport("prod", "web", "sha-web", true, "", wtffMatch("CVE-loaded", "Critical", "openssl", "3.0.1"))
+			maps.Copy(filtered.Annotations, tc.annotations)
 			out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{filtered, full},
 				[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{"top_findings": 5})
 			require.Len(t, out.Items, 1)
@@ -511,5 +527,22 @@ func TestWhatToFixFirstStatefulSetPodIndexFallback(t *testing.T) {
 	t.Run("ingress both cases agree on is kept", func(t *testing.T) {
 		item := exposure(t, denyIngress(map[string]any{"app": "kafka"}))
 		require.Equal(t, "isolated", item.Exposure.Value)
+	})
+}
+
+func TestWhatToFixFirst_NilDynamicClientReturnsError(t *testing.T) {
+	ksServer := &KubescapeMcpserver{
+		s:         server.NewMCPServer("kubescape-test", "test", server.WithToolCapabilities(false)),
+		ksClient:  storagefake.NewClientset().SpdxV1beta1(),
+		k8sClient: &k8sinterface.KubernetesApi{},
+	}
+	createWhatToFixFirstTool(ksServer)
+
+	require.NotPanics(t, func() {
+		result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "what_to_fix_first", map[string]any{}))
+		require.True(t, result.IsError)
+		var toolErr ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+		require.Equal(t, ErrCodeK8sClientError, toolErr.Code)
 	})
 }

@@ -68,6 +68,7 @@ kubescape scan [target] [flags]
 | `--exclude-kinds <kinds>` | Leave these Kubernetes resource kinds out of the scan (comma-separated, case-insensitive, kind name only, not group/version qualified), e.g. `Job,CronJob` | - |
 | `--exclude-path <pattern>` | Exclude paths from file, directory and repository scans, using gitignore syntax relative to the scan root, e.g. `'test/**'` or `'!test/prod.yaml'`. Repeat for more than one. Combined with the patterns in a `.kubescapeignore` file at the scan root. Helm charts, Kustomize configurations and Terraform modules are excluded as whole directories | - |
 | `--no-ignore-file` | Ignore the `.kubescapeignore` file at the scan root; only `--exclude-path` patterns apply | `false` |
+| `--enable-kustomize-remote-resources` | Allow a Kustomize build during a scan to fetch the remote resources, bases, components and Helm chart repositories the scanned configuration declares. Off by default because scanned input is untrusted; the fetched content is rendered and scanned. A Kustomization's Helm `configHome` is refused even with this flag, since it can make Helm run a plugin from the scanned repository | `false` |
 | `--label-selector <selector>` | Filter collected resources by Kubernetes label selector. Accepts any expression `kubectl -l` supports, e.g. `app=nginx,env!=dev` or `env in (prod,staging)`. Syntax is validated before scanning begins; filtering is applied during live cluster collection and ignored when scanning local files. | - |
 | `--labels-to-copy <labels>` | Workload labels to copy into scan reports for easy identification (comma-separated), e.g. `app,team,environment` | - |
 | `--keep-local` | Don't report results to backend | `false` |
@@ -110,7 +111,7 @@ kubescape scan [target] [flags]
 | `--max-db-age <duration>` | Maximum age of the vulnerability database before it is considered stale, e.g. `120h` or `168h`. Always warns; fails only with `--fail-on-stale-db`. `0` selects the default. An explicitly passed value, even `0`, wins over `KS_MAX_DB_AGE` | `120h` |
 | `--fail-on-stale-db` | Fail image scans when the vulnerability database is older than `--max-db-age` instead of only warning. When the database is updated, failing requires network access for the update check. An explicitly passed value, even `false`, wins over `KS_FAIL_ON_STALE_DB` | `false` |
 | `--submit` | Submit results to Kubescape SaaS | `false` |
-| `--use-artifacts-from <path>` | Load artifacts from local directory (offline mode) | - |
+| `--use-artifacts-from <path>` | Load artifacts from local directory (offline mode). The scan fails if the directory has no usable framework and `--use-from` does not name one. | - |
 | `--use-from <path>` | Load specific policy from path | - |
 | `--use-default` | Load the local policy object from the default path instead of downloading the latest | `false` |
 | `--values <path>` | Helm values file or URL to use when scanning a chart. Repeat, or separate with commas, for more than one | - |
@@ -119,16 +120,72 @@ kubescape scan [target] [flags]
 | `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence` | `false` |
 | `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. In every view, `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field (the field is left out when the rollup is empty, and from the deprecated `--format-version v1` JSON), and formats such as `junit`, `sarif` and `html` do not include it. The view can also change the frameworks a scan runs, and so its results: `security` scans files with `workloadscan` and `allcontrols`, and the other views with `allcontrols`, `nsa` and `mitre` | `security` |
 | `--dry-run` | Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only | `false` |
+| `--watch` | Scan the given local files or directories, then scan again whenever they change, saying which findings are new, resolved or unchanged, until the command is interrupted. Local manifests only: not for a cluster, an image scan, a remote repository or standard input. The command refuses flags a watch cannot honour: `--format`, `--output`, `--notify`, `--submit`, `--baseline` and the other `--baseline-*` flags, `--scan-images`, `--dry-run`, `--encrypt`, `--kube-context`, `--kube-contexts`, `--fleet-config`, `--fleet-report`, `--omit-raw-resources`, the `--min-severity`/`--max-severity` pair, `--severity-threshold`, `--compliance-threshold`, `--fail-coverage-below`, `--fail-on-degraded-config`, and any `--view` other than the default `security` | `false` |
 | `--scan-timeout <duration>` | Maximum duration of the scan, e.g. `5m`. When the timeout is reached the scan exits with a non-zero code. `0` means no timeout | `0` |
 | `--control-timeout <duration>` | Maximum duration for evaluating a single control, e.g. `30s`. Controls that exceed it are marked as not evaluated and the scan continues. Must be lower than `--scan-timeout` when both are set. `0` means no timeout | `0` |
 | `--incremental` | Cache each resource's verdict, keyed by a hash of its spec and metadata plus the controls-config version, and skip re-evaluating unchanged resources on the next scan. Scan output is unaffected. The cache is invalidated when the controls-config version changes; clear it with `kubescape config delete cache` | `false` |
 | `--enable-streaming` | Process cluster resources in batches instead of loading them all at once, to reduce memory use on large clusters | `false` (on automatically above 2,500 resources) |
 | `--whole-cluster-policy <policy>` | How to run the whole-cluster controls (C-0261, C-0266, C-0267, C-0272): `projected` (incremental projection of matching resources), `fallback` (materialize the full cluster in memory), `skip` (skip them, for minimum memory) or `verify` (debug check that `projected` and `fallback` agree; a mismatch fails the scan). Without the flag, `KUBESCAPE_WHOLE_CLUSTER_POLICY` applies if it is set, and otherwise `KUBESCAPE_WHOLE_CLUSTER_PARITY_CHECK=true` selects `verify` | `projected` |
 | `--enable-rego-prints` | Send Rego `print` output to the logs; use with `-l debug` | `false` |
+| `--watch` | Scan local files or directories, then scan them again whenever they change, and print which findings are new, resolved or unchanged, until interrupted — see [watch mode](#watch-mode) | `false` |
 
 Helm charts are rendered as a new installation (`.Release.IsInstall` is `true`,
 `.Release.IsUpgrade` is `false`, and `.Release.Revision` is `1`), matching
 `helm template`. This includes installation-only templates in the scan.
+
+### Watch mode
+
+`--watch` keeps a scan of local manifests running while you edit them. It scans
+the given files or directories once, then scans again each time one of them
+changes. When a baseline exists, it compares successful scans against it:
+
+```bash
+kubescape scan ./manifests --watch
+```
+
+```text
+Watching ./manifests for changes. Press Ctrl+C to stop.
+Running the initial scan...
+Initial scan complete: 15 failing control(s) on 1 resource(s). Later scans are compared with it.
+Change detected, scanning again...
+Findings: 2 new, 0 resolved, 0 changed, 0 removed, 0 renamed, 25 existing, 0 not comparable.
+New:
+  + [C-0057] Privileged container (High) on redis.yaml::apps/v1::_::Deployment::redis-cart at spec.template.spec.containers[0].securityContext.privileged
+  + [C-0211] Apply Security Context to Your Pods and Containers (High) on redis.yaml::apps/v1::_::Deployment::redis-cart at spec.template.spec.containers[0].securityContext.privileged
+Watch stopped.
+```
+
+Here `securityContext.privileged: true` was added to the container while the
+watch was running.
+
+Findings are compared by failed path, so the counts after a change can be
+higher than the number of failing controls. Each kind of change lists up to 20
+findings before saying how many more there are.
+
+- A glob input such as `'./manifests/*.yaml'` is watched through the directory
+  it is listed from. Quote it, so that the shell passes the pattern to Kubescape
+  instead of the files that match it now: unquoted, a file added later is
+  neither watched nor scanned. A kustomization or a Terraform file is watched
+  through its directory, since it is rendered with the files around it.
+- A failed scan keeps the baseline and prints no comparison, including when
+  every manifest is invalid. A successful but incomplete scan compares with an
+  existing baseline without replacing it. An initial incomplete scan has no
+  baseline to compare with. The first complete scan establishes the baseline.
+- If the first scan finds no manifest, cannot parse one, or finds no Kubernetes
+  object to scan, the watch keeps running and scans again after the next
+  change. Any other failure of the first scan, such as policies that cannot be
+  loaded, ends the watch.
+- The watch prints its comparison instead of writing a report, so it refuses
+  flags that shape a report or an exit code, or that send results elsewhere:
+  `--format`, `--output`, `--notify`, `--submit`, `--min-severity`,
+  `--max-severity`, the `--baseline*` flags, `--compliance-threshold`,
+  `--severity-threshold`, `--fail-coverage-below`, `--fail-on-degraded-config`
+  and `--omit-raw-resources`. Only the default `--view=security` is supported.
+- It watches local manifests only. It refuses a cluster (`--kube-context`,
+  `--kube-contexts`, `--fleet-config`, `--fleet-report`), a remote repository
+  URL, `--scan-images`, `--dry-run`, `--encrypt` and standard input (`-`).
+- It is a flag of `kubescape scan` itself, not of `scan framework`,
+  `scan control`, `scan workload` or `scan image`.
 
 ### Framework-scoped exceptions
 
@@ -962,20 +1019,47 @@ Scan one or more container images for vulnerabilities. For a detailed overview, 
 
 ```bash
 kubescape scan image <image>:<tag> [<image>:<tag>...] [flags]
+kubescape scan image --registry <provider> (--org <organization> | --user <user>) [flags]
 ```
 
 ### Flags
 
 | Flag | Description |
 |------|-------------|
+| `--allow-http-registry` | Allow a localhost, loopback or private-network `--registry-url` for `--registry harbor`; image pulls and the Harbor login may then use plain http and send credentials unencrypted. Use it only for local or test registries |
 | `--exceptions <path>` | Path to exceptions file. Targets are matched per image, so one file can carry rules for every image in the run |
 | `-f, --format <format>` | Output format: `pretty-printer`, `json`, `junit`, `prometheus`, `pdf`, `html`, `sarif`, `gitlab-sast`, `gitlab-container-scanning`, `github-actions`, `yaml`, `csv`, `markdown`, `cyclonedx-json`, `spdx-json`, `policyreport` — see [CSV export](image-scanning.md#csv-export) and [GitHub Actions annotations](image-scanning.md#github-actions-annotations) |
 | `--image-scan-concurrency <n>` | Number of images scanned in parallel (default `1`) |
 | `-p, --password <pass>` | Registry password |
 | `--platform <platform>` | OCI platform to scan, for example `linux/amd64`, `linux/arm64/v8`, or `windows/amd64`. Applies to every image in the run |
+| `--registry-url <address>` | Registry address for self-hosted providers (required for `--registry harbor`), e.g. `harbor.example.com` or `https://harbor.example.com:8443`. `--registry-url` must be a host reached over https, with no path; localhost, loopback, link-local, private and unspecified addresses (10.x, 172.16-31.x, 192.168.x, fc00::/7, 0.0.0.0, ::) and numeric forms such as `127.1` are rejected unless `--allow-http-registry` is set, because image pulls from them may use plain http. With `--allow-http-registry`, image pulls and the Harbor login may use plain http and send credentials unencrypted, so use it only for local or test registries. A host without a dot needs a port (e.g. `harbor:443`). Enumerated images are pulled straight from the registry, never through a local docker, podman or containerd daemon |
 | `-u, --username <user>` | Registry username |
 | `--use-default-matchers` | Use the default vulnerability matchers; `false` uses CPE matchers instead (default `true`) |
+| `--registry <provider>` | Container registry provider to enumerate images from: `ghcr`, `quay` or `harbor` (Harbor also needs `--registry-url`). The enumerated images are added to the image arguments, and duplicates are scanned once, so `nginx:1.27 --registry ghcr --org acme` scans both |
+| `--org <organization>` | Organization, namespace or Harbor project to enumerate when `--registry` is set. Exactly one of `--org` or `--user` is required |
+| `--user <user>` | User account to enumerate when `--registry` is set (GHCR only). Cannot be combined with `--org` and is rejected by `--registry quay` and `--registry harbor` |
+| `--package-filter <pattern>` | Glob pattern for package or repository names. Requires `--registry` |
+| `--tag-filter <pattern>` | Glob pattern for image tags. Requires `--registry` |
 
+### Filtering registry images
+
+Use `--registry` with `--org` or `--user` to enumerate tagged images from a registry. GHCR supports organizations and user accounts; Quay supports organizations or namespaces; Harbor supports projects (with `--registry-url`).
+
+Use `--package-filter` to restrict package or repository names and `--tag-filter` to restrict image tags. Both filters are optional and can be used independently or together.
+
+```bash
+# Scan matching GHCR packages and release tags
+kubescape scan image --registry ghcr --org acme --package-filter "backend-*" --tag-filter "v2.*"
+
+# Scan matching Quay repositories and release tags
+kubescape scan image --registry quay --org acme --package-filter "backend-*" --tag-filter "v2.*"
+```
+
+Filters use case-sensitive Go `path.Match` glob syntax. The `*` wildcard does not match `/` in nested package names. Empty filters preserve the default enumeration behavior.
+
+Package filtering is applied before fetching package versions or repository tags, avoiding unnecessary API requests. Tag filtering is applied before constructing image references.
+
+Explicitly supplied positional images are not affected by registry filters. Invalid patterns are rejected before registry enumeration. If no registry images match the supplied filters, the command returns an error.
 ### Scanning several images at once
 
 Passing several images scans them in a single run: the vulnerability database is
@@ -1037,6 +1121,9 @@ kubescape scan image myregistry.io/myimage:tag -u myuser -p mypass
 
 # Scan the amd64 variant even when Kubescape runs on an ARM machine
 kubescape scan image nginx:1.27 --platform linux/amd64
+
+# Scan every tagged image in a Harbor project
+kubescape scan image --registry harbor --registry-url harbor.example.com --org myproject
 ```
 
 See [multi-architecture image scanning](multi-architecture-image-scanning.md) for workload inference, heterogeneous clusters, and CI examples.
@@ -1544,6 +1631,61 @@ sudo kubescape patch --image myregistry.example.com/team/app:1.2.3 --push
 
 ---
 
+## kubescape diff
+
+Compare a base scan report with a head scan report to show new failures, resolved findings, unchanged evidence, and results that cannot be compared safely.
+
+### Synopsis
+
+```bash
+kubescape diff <base-report.json> <head-report.json> [flags]
+```
+
+### Description
+
+By default, failed rules and paths are compared, so a regression inside an
+already-failing control is detected. Image reports written by
+`kubescape scan image --format json` are compared by vulnerability instead: a
+CVE is identified by its ID, package name, package type and the versionless
+package URL, so upgrading a package that still carries the same CVE counts as
+unchanged, while the same package name in a different package namespace is a
+different finding. Findings are pooled across all images of a multi-image
+report. Both reports must be of the same
+kind.
+
+### Flags
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--fail-on-new` | Exit with code `1` when new or incomparable failures are found, or new vulnerabilities for image reports. Combine with `--severity-threshold` to limit the gate | `false` |
+| `--severity-threshold <sev>` | Count only new and incomparable failures at or above this severity: `low`, `medium`, `high`, `critical`. It also filters the SARIF, JUnit, GitLab, Markdown, GitHub Actions, CSV and summary diff output, with or without `--fail-on-new`; without that flag it changes only the output, not the exit code. A finding whose severity cannot be resolved, such as a control with a missing base score, is kept at every threshold and can fail the gate even at `high` | - |
+| `--granularity <unit>` | Comparison unit for posture reports: `evidence` or `control` | `evidence` |
+| `-f, --format <format>` | `pretty-printer`, `summary-json`, `summary-yaml`, `summary-csv`, `json`, `yaml`, `sarif`, `junit`, `gitlab-sast`, `markdown`, `github-actions`, `gitlab-codequality`, `csv`. `gitlab-container-scanning` is image-only and is rejected for a posture diff. Image reports support `pretty-printer`, `json`, `yaml`, `markdown`, `junit`, `sarif`, `github-actions`, `csv`, `gitlab-container-scanning`, `summary-json`, `summary-yaml` and `summary-csv` | `pretty-printer` |
+| `-o, --output <path>` | Output file path, or a base name. Formats with a fixed extension get it appended when the path does not already end with it, so `--format sarif --output result` writes `result.sarif`; the directory part is kept as given | stdout |
+
+### Examples
+
+```bash
+# Scan the base and head branches, then compare them. Each scan reads the
+# working tree, so select the branch (or use a separate worktree) before it
+git checkout base-branch
+kubescape scan --format json --output base.json .
+git checkout head-branch
+kubescape scan --format json --output head.json .
+kubescape diff base.json head.json
+
+# Fail CI when new high or critical failures are introduced
+kubescape diff base.json head.json --fail-on-new --severity-threshold high
+
+# Compare whole controls instead of single evidence entries
+kubescape diff base.json head.json --granularity control
+
+# Write only the regressions as SARIF for GitHub Code Scanning
+kubescape diff base.json head.json --format sarif --output kubescape-diff
+```
+
+---
+
 ## Hiding sensitive metadata
 
 Generate a report with anonymized sensitive report metadata.
@@ -1576,6 +1718,15 @@ kubescape scan /path/to/manifests \
   --format json \
   --output report.json
 ```
+`--hide` and `--encrypt` also cover node names, hostnames and IP addresses in
+resource objects: `nodeName`, `hostname`, `subdomain`, `hostAliases` and
+`dnsConfig` in pod specs, Service addresses and `externalName`, Ingress hosts,
+and NetworkPolicy `ipBlock` ranges. Values that name no particular machine, such
+as `0.0.0.0/0`, `127.0.0.1` and `None`, are kept. A pod's `nodeName` gets the same
+pseudonym as the `metadata.name` of its Node. Under `--hide` an address or range
+becomes a text pseudonym such as `ip-<hash>`, which is not a valid IP address or
+CIDR, and `--encrypt` cannot keep the format either.
+
 > `--hide` replaces sensitive values with deterministic pseudonyms derived from an
 > unsalted hash of the original value. Values drawn from a small or guessable set —
 > such as common namespace names — can be recovered by hashing candidate values and
@@ -1681,10 +1832,17 @@ kubescape decrypt <report-file>
 
 Decrypts a JSON report that was protected with `kubescape scan --encrypt`.
 The command restores encrypted repository metadata, Kubernetes resource
-metadata, source paths, container fields, copied resource labels, raw resource
+metadata, source paths, container fields, network identifiers, copied resource labels, raw resource
 copies in results, and recoverable resource ID references. If ciphertext or an
 irreversible legacy resource ID remains, decryption fails instead of returning
 a partially restored report.
+
+Text that only mentions the `ENC[AES256_GCM,` marker is kept as it is. If what
+follows the marker looks like a damaged encrypted value, decryption fails. A
+value cut off after a space and a few characters cannot be told apart from a
+word, so it is kept as text. This is for fields the command does not restore. In
+a field it does restore, such as an error or reason in `scanCoverage`, text with
+the marker can still make decryption fail.
 
 Only fields encrypted by `kubescape scan --encrypt` are restored.
 Metadata pseudonymized with `--hide` cannot be recovered by `kubescape decrypt`.
@@ -1696,6 +1854,7 @@ an error rather than silently treating the report as fully decrypted.
 
 | Flag | Description | Default |
 |------|-------------|---------|
+| `--max-report-size <bytes>` | Largest report file, in bytes, that the command reads. A larger report is refused before it is decrypted. Without the flag, `KUBESCAPE_MAX_REPORT_SIZE` applies if it is set. Must be a positive integer | `104857600` (100 MiB) |
 | `-h, --help` | Help for decrypt | - |
 
 ### Examples
@@ -1840,8 +1999,28 @@ Manage Kubescape configuration.
 | Subcommand | Description |
 |------------|-------------|
 | `view` | View current configuration |
+| `validate` | Validate cached configuration and render diagnostics |
 | `set` | Set configuration value |
 | `delete` | Delete cached configuration |
+
+### Flags
+
+`config view`:
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `-e, --include-empty` | Include keys with empty values in the rendered output | `false` |
+| `-f, --format <format>` | Output format: `text`, `json` or `yaml` | `text` |
+| `-o, --output <format>` | Alias for `--format`: `text`, `json` or `yaml`. It is a format, not a file path, so `-o out.json` fails with an unsupported-format error. Redirect stdout to write a file | `text` |
+
+`config validate`:
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--include-ok` | Include passing validation checks in the rendered output | `false` |
+| `--profile <profile>` | Validation profile: `cloud` or `offline` | `cloud` |
+| `-f, --format <format>` | Output format: `text`, `json` or `yaml` | `text` |
+| `-o, --output <format>` | Alias for `--format`: `text`, `json` or `yaml`. It is a format, not a file path, so `-o out.json` fails with an unsupported-format error. Redirect stdout to write a file | `text` |
 
 ### Examples
 
@@ -1888,11 +2067,109 @@ kubescape operator scan <type> [flags]
 
 The command has up to 10 minutes to create all `OperatorCommand` objects (`kubescape.io/v1alpha1`), one per scan request in the operator's namespace. Once creation succeeds, it waits up to another 10 minutes for the operator to report that all commands have completed. It reports an error if the operator marks a command as failed. Your kubeconfig identity needs permission to create and get `operatorcommands.kubescape.io` in that namespace. No port-forward to the operator is used.
 
+### Flags
+
+`operator scan configurations`:
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--enable-host-scan` | Deploy the Kubescape host-sensor daemonset in the scanned cluster and delete it after the data is collected. Required to collect node data for certain controls | `false` |
+| `--exclude-namespaces <ns>` | Namespaces to exclude from scanning, comma-separated. When set, cluster-scoped objects are not scanned. Cannot be combined with `--include-namespaces` | - |
+| `--include-namespaces <ns>` | Scan these namespaces only, comma-separated. Cannot be combined with `--exclude-namespaces` | all |
+| `--frameworks <names>` | Frameworks to load for the configuration scan, comma-separated | `all` |
+
 ### Examples
 
 ```bash
 kubescape operator scan configurations
 kubescape operator scan vulnerabilities
+```
+
+#### remediate
+
+Act on scan findings through the operator. The actions are `annotate`, `patch`,
+`quarantine` and `revert`. Every action is a dry-run preview unless `--confirm`
+is given, which performs the cluster write.
+
+```bash
+kubescape operator remediate <action> [flags]
+```
+
+**Flags:**
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--confirm` | Perform the real cluster write; without it the action is a dry-run preview | `false` |
+| `--kind <kind>` | Target workload kind: `Deployment`, `StatefulSet`, `DaemonSet` or `Pod`. Needs `--name` and `--target-namespace` | - |
+| `--name <name>` | Name of the target workload | - |
+| `--target-namespace <ns>` | Namespace of the target workload. Only for an explicit `--kind`/`--name` target: a `--control`/`--min-severity` findings selector is resolved cluster-wide and the operator cannot scope it to a namespace, so combining them is rejected | - |
+| `--control <id>` | Act on workloads failing this control, e.g. `C-0016`, resolved from stored scan results. Cannot be combined with `--kind`/`--name` | - |
+| `--min-severity <sev>` | Act on workloads with a failing finding at or above this severity: `Critical`, `High`, `Medium`, `Low` or `Unknown`. Cannot be combined with `--kind`/`--name` | - |
+| `--reason <text>` | Human-readable justification recorded in the audit trail | - |
+| `--finding-ref <ref>` | Scan-result reference that justifies the action, e.g. `workloadconfigurationscansummaries/payments/api` | - |
+| `--patch <json>` | Patch body to apply, as a JSON object. Required for the `patch` action. Requires Kubescape Operator v0.2.240 or later | - |
+| `--patch-type <type>` | Patch type for the `patch` action: `strategic` or `merge`. Requires Kubescape Operator v0.2.240 or later | `strategic` |
+| `--namespace <ns>` | Namespace of the Kubescape Operator | `kubescape` |
+
+```bash
+# Preview quarantining a workload: creates a deny-all NetworkPolicy for its pods
+kubescape operator remediate quarantine --kind Deployment --target-namespace payments --name api --reason C-0016
+
+# Apply the quarantine
+kubescape operator remediate quarantine --kind Deployment --target-namespace payments --name api --reason C-0016 --confirm
+
+# Apply a JSON Merge Patch
+kubescape operator remediate patch --kind Deployment --target-namespace payments --name api \
+  --patch '{"metadata":{"labels":{"remediated":"true"}}}' --patch-type merge --confirm
+
+# Undo a previously applied action
+kubescape operator remediate revert --kind Deployment --target-namespace payments --name api --confirm
+```
+
+---
+
+## kubescape webhook
+
+Inspect `ValidatingWebhookConfiguration` and `MutatingWebhookConfiguration`
+objects and check which workloads their rules match.
+
+### Subcommands
+
+| Subcommand | Description |
+|------------|-------------|
+| `coverage` | Analyze admission webhook matching coverage for workloads |
+
+### coverage
+
+```bash
+kubescape webhook coverage [<path>...|-] [flags]
+```
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--cluster` | Collect webhook configurations, namespaces and workloads from the active Kubernetes cluster | `false` |
+| `-w, --webhooks <path>` | Additional YAML or JSON files, or directories, that contain webhook configurations and `Namespace` manifests. Repeat for more than one | - |
+| `-n, --namespace <ns>` | Filter workloads to one namespace | - |
+| `--workload <name>` | Filter workloads by name, or by `kind/name` such as `Deployment/web` | - |
+| `--webhook <name>` | Filter results by configuration name, webhook name, or `config/webhook` | - |
+| `--verdict <verdict>` | Show only results with this verdict: `matched`, `not-matched` or `indeterminate`. Does not suppress the `--fail-on-*` gates | all |
+| `--fail-on-not-matched` | Exit non-zero when any result in scope has the `not_matched` verdict, evaluated before `--verdict` filtering | `false` |
+| `--fail-on-indeterminate` | Exit non-zero when any result in scope has the `indeterminate` verdict, evaluated before `--verdict` filtering | `false` |
+| `-f, --format <format>` | Output format: `pretty-printer`, `table`, `json`, `markdown`, `junit` or `sarif` | `pretty-printer` |
+| `-o, --output <path>` | Write the output to a file instead of stdout | stdout |
+| `-v, --verbose` | Include the reasons a result matched and the resource kinds that were skipped | `false` |
+
+```bash
+# Check local manifests against the webhooks in ./webhooks
+kubescape webhook coverage ./manifests --webhooks ./webhooks
+
+# Cluster mode: workloads, namespaces and webhooks all come from the cluster,
+# so --cluster cannot be combined with --webhooks
+kubescape webhook coverage --cluster
+
+# Fail CI when any result in scope has the not_matched verdict, in a workload
+# that one webhook matches and another does not match as well
+kubescape webhook coverage ./manifests --webhooks ./webhooks --fail-on-not-matched
 ```
 
 ---
@@ -2010,6 +2287,7 @@ See the [Language Server (LSP) Guide](lsp.md) for Neovim, Zed, and VS Code confi
 | `--frameworks <list>` | Comma-separated frameworks to evaluate. Defaults to `workloadscan,allcontrols` when neither `--frameworks` nor `--controls` is supplied. When `--controls` is supplied without `--frameworks`, only those controls are evaluated. When both are supplied, the listed frameworks and controls are evaluated. |
 | `--controls <list>` | Comma-separated controls to evaluate. |
 | `--exclude-controls <list>` | Comma-separated control IDs to exclude. |
+| `--exceptions <path>` | Path to a Kubescape exceptions JSON file (enables exception loading, automatic rescanning on change, and per-workload exclude quick-fix code actions). |
 
 ### Examples
 
@@ -2019,6 +2297,9 @@ kubescape lsp
 
 # Scan unsaved edits as you type with a 300ms debounce
 kubescape lsp --scan-on-change --debounce 300ms --frameworks nsa
+
+# Enable scoped per-workload exceptions backed by a local exceptions file
+kubescape lsp --exceptions exceptions.json
 ```
 
 ---

@@ -45,7 +45,7 @@ func (catalogActorProvider) Evaluate(name string, args map[string]any) FactResul
 
 func assertCatalogScenarioVerdicts(t *testing.T, scenarios map[string]bool) {
 	t.Helper()
-	for name, externalCeiling := range scenarios {
+	for name, staticCeiling := range scenarios {
 		for _, input := range []Value{True, False, Unknown} {
 			t.Run(name+"/"+input.String(), func(t *testing.T) {
 				report := Evaluate([]Definition{builtInDefinition(t, name)}, catalogDefinitionProvider{value: input}, fixtureBinder{}, Options{}, "", "")
@@ -53,13 +53,27 @@ func assertCatalogScenarioVerdicts(t *testing.T, scenarios map[string]bool) {
 					t.Fatalf("results = %#v", report.Results)
 				}
 				want := input
-				if input == True && externalCeiling {
+				if input == True && staticCeiling {
 					want = Unknown
 				}
-				if report.Results[0].Verdict != want.String() {
-					t.Fatalf("verdict = %s, want %s; result=%#v", report.Results[0].Verdict, want, report.Results[0])
+				result := report.Results[0]
+				if result.Verdict != want.String() {
+					t.Fatalf("verdict = %s, want %s; result=%#v", result.Verdict, want, result)
 				}
-				if report.Results[0].ExecutionVerified {
+				if input == True && staticCeiling {
+					foundExternalGap := false
+					for _, step := range result.Steps {
+						if step.Verdict == Unknown.String() && step.Status == StatusInputMissing && step.Reason == "outside_static_snapshot" &&
+							len(step.Missing) == 1 && strings.HasPrefix(step.Missing[0], "external.") {
+							foundExternalGap = true
+							break
+						}
+					}
+					if !foundExternalGap {
+						t.Fatalf("static ceiling lost its external evidence gap: %#v", result)
+					}
+				}
+				if result.ExecutionVerified {
 					t.Fatal("static catalog scenario claimed execution verification")
 				}
 			})
@@ -109,4 +123,46 @@ func TestNewWebhookCreationKeepsPermissionBoundToOneActor(t *testing.T) {
 	if verdicts["allowed"] != True.String() || verdicts["denied"] != False.String() {
 		t.Fatalf("actor verdicts = %#v, want allowed TRUE and denied FALSE", verdicts)
 	}
+}
+
+func TestCatalogAdmissionConsequenceScenarios(t *testing.T) {
+	assertCatalogScenarioVerdicts(t, map[string]bool{
+		"webhook-mutation-to-secret-reader":       true,
+		"webhook-mutation-to-scheduled-execution": true,
+		"webhook-mutation-to-multinode-impact":    true,
+	})
+}
+
+func TestCatalogIdentityAndControllerTransitionScenarios(t *testing.T) {
+	assertCatalogScenarioVerdicts(t, map[string]bool{
+		"anonymous-api-to-workload-execution":        true,
+		"csr-approval-to-workload-execution":         true,
+		"controller-recreation-to-credential-access": false,
+		"scheduled-workload-to-secret-read":          false,
+	})
+}
+
+func TestCatalogWorkloadAndNodeScenarios(t *testing.T) {
+	assertCatalogScenarioVerdicts(t, map[string]bool{
+		"multinode-workload-deployment":            false,
+		"multinode-workload-to-secret-read":        false,
+		"static-pod-manifest-write-potential":      true,
+		"workload-host-capability-to-node-control": true,
+	})
+}
+
+func TestCatalogImpactAndControlPlaneScenarios(t *testing.T) {
+	assertCatalogScenarioVerdicts(t, map[string]bool{
+		"role-binding-to-availability-impact":      true,
+		"service-exposure-to-backend-reachability": false,
+		"aggregated-api-backend-control":           false,
+	})
+}
+
+func TestCatalogControllerDelegationScenarios(t *testing.T) {
+	assertCatalogScenarioVerdicts(t, map[string]bool{
+		"controller-generated-overprivileged-identity":       false,
+		"cross-namespace-reference-without-delegation-grant": false,
+		"controller-user-input-to-local-resource-read":       true,
+	})
 }

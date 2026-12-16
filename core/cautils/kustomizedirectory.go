@@ -34,7 +34,127 @@ var (
 	ErrKustomizationFileNotRegular = errors.New("kustomization file is not a regular file")
 	// ErrKustomizationFileTooLarge is returned when a Kustomization file exceeds the maximum allowed size.
 	ErrKustomizationFileTooLarge = errors.New("kustomization file exceeds maximum size limit")
+
+	// ErrKustomizeHelmConfigHome rejects a Kustomization that sets a Helm
+	// configHome. Kustomize passes it to Helm as HELM_CONFIG_HOME/HELM_DATA_HOME,
+	// so the scanned repository could point Helm at a downloader plugin it ships
+	// and have `helm pull` execute it. With no configHome the Helm inflator uses
+	// a throwaway temporary home instead, which no repository file can populate.
+	ErrKustomizeHelmConfigHome = errors.New("kustomization sets a Helm configHome, which a scan does not allow because it can make Helm run a plugin from the scanned repository")
+	// ErrKustomizeRemoteResource rejects a remote resources/bases/components entry
+	// during a scan unless remote resources are explicitly enabled.
+	ErrKustomizeRemoteResource = errors.New("kustomization references a remote resource, base or component, which a scan does not fetch unless remote resources are enabled")
+	// ErrKustomizeRemoteHelmRepo rejects a remote Helm chart repository during a
+	// scan unless remote resources are explicitly enabled.
+	ErrKustomizeRemoteHelmRepo = errors.New("kustomization uses a remote Helm chart repository, which a scan does not fetch unless remote resources are enabled")
 )
+
+// scpStyleGitUser matches the "user@host" part of an scp-style git URL
+// (user@host:path), which Kustomize accepts as a remote base without a scheme.
+var scpStyleGitUser = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9-]*@[a-zA-Z0-9.-]+$`)
+
+type kustomizeRemoteAllowedKey struct{}
+
+// WithKustomizeRemoteResourcesAllowed records whether a Kustomize build may fetch
+// remote resources, bases, components and Helm chart repositories declared by the
+// scanned configuration. It is off unless the caller opts in, because the scanned
+// configuration is untrusted. A Helm configHome is never allowed, whatever this
+// value is.
+func WithKustomizeRemoteResourcesAllowed(ctx context.Context, allowed bool) context.Context {
+	return context.WithValue(ctx, kustomizeRemoteAllowedKey{}, allowed)
+}
+
+// kustomizeRemoteResourcesAllowed reports the opt-in recorded by
+// WithKustomizeRemoteResourcesAllowed, defaulting to false.
+func kustomizeRemoteResourcesAllowed(ctx context.Context) bool {
+	allowed, _ := ctx.Value(kustomizeRemoteAllowedKey{}).(bool)
+	return allowed
+}
+
+// helmRepoIsRemote reports whether a helmCharts[].repo makes Helm fetch a chart
+// over the network. A non-empty repo is always a remote fetch; an empty one
+// renders a chart already vendored under the chart home.
+func helmRepoIsRemote(repo string) bool {
+	return strings.TrimSpace(repo) != ""
+}
+
+// kustomizeRefLooksRemote reports whether a resources/bases/components entry would
+// make Kustomize fetch over the network or clone a repository rather than read a
+// local path. It is deliberately broad: anything that is not plainly a local path
+// is treated as remote, since a scan renders only local inputs by default. This
+// also blocks a file:// git base, the transport the Kustomize remote-ref argument
+// injection (Argo CD GHSA-9v9p-x54c-58gc) needs.
+func kustomizeRefLooksRemote(ref string) bool {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return false
+	}
+	// Any URL scheme (http, https, ssh, file, oci, git) is remote.
+	if strings.Contains(ref, "://") {
+		return true
+	}
+	// Kustomize strips a leading git:: and treats the rest as a git URL.
+	if len(ref) >= 5 && strings.EqualFold(ref[:5], "git::") {
+		return true
+	}
+	// scp-style git URL: user@host:path, with the colon before any slash.
+	if colon := strings.IndexByte(ref, ':'); colon > 0 {
+		if slash := strings.IndexByte(ref, '/'); slash == -1 || colon < slash {
+			if scpStyleGitUser.MatchString(ref[:colon]) {
+				return true
+			}
+		}
+	}
+	// Kustomize accepts github.com/org/repo and github.com:org/repo with no scheme.
+	lower := strings.ToLower(ref)
+	if strings.HasPrefix(lower, "github.com/") || strings.HasPrefix(lower, "github.com:") {
+		return true
+	}
+	return false
+}
+
+// validateScannedKustomizationSecurity confines the Helm-enabled Kustomize build
+// to what a scan of untrusted input may do. FixKustomization must already have run
+// on config, so the deprecated helmHome and helmChartInflationGenerator fields are
+// folded into HelmGlobals/HelmCharts and bases into Resources. A Helm configHome is
+// refused unconditionally; remote resources and Helm repositories are refused
+// unless allowRemote is set.
+func validateScannedKustomizationSecurity(config *types.Kustomization, allowRemote bool) error {
+	if config.HelmGlobals != nil && strings.TrimSpace(config.HelmGlobals.ConfigHome) != "" {
+		return fmt.Errorf("%w: configHome=%q", ErrKustomizeHelmConfigHome, config.HelmGlobals.ConfigHome)
+	}
+	if allowRemote {
+		return nil
+	}
+	for _, chart := range config.HelmCharts {
+		if helmRepoIsRemote(chart.Repo) {
+			return fmt.Errorf("%w: chart %q repo %q", ErrKustomizeRemoteHelmRepo, chart.Name, chart.Repo)
+		}
+	}
+	for _, ref := range config.Resources {
+		if kustomizeRefLooksRemote(ref) {
+			return fmt.Errorf("%w: %q", ErrKustomizeRemoteResource, ref)
+		}
+	}
+	for _, ref := range config.Components {
+		if kustomizeRefLooksRemote(ref) {
+			return fmt.Errorf("%w: %q", ErrKustomizeRemoteResource, ref)
+		}
+	}
+	return nil
+}
+
+// validateScannedHelmGeneratorSecurity applies the configHome and remote-repository
+// confinement to a HelmChartInflationGenerator selected through generators:.
+func validateScannedHelmGeneratorSecurity(globals types.HelmGlobals, chart types.HelmChart, allowRemote bool) error {
+	if strings.TrimSpace(globals.ConfigHome) != "" {
+		return fmt.Errorf("%w: configHome=%q", ErrKustomizeHelmConfigHome, globals.ConfigHome)
+	}
+	if !allowRemote && helmRepoIsRemote(chart.Repo) {
+		return fmt.Errorf("%w: chart %q repo %q", ErrKustomizeRemoteHelmRepo, chart.Name, chart.Repo)
+	}
+	return nil
+}
 
 // openKustomizationFile opens path for reading and rejects anything but a regular file.
 // A pre-open stat check prevents opening device nodes (e.g. tape or character devices).
@@ -122,6 +242,7 @@ func readKustomizationFile(path string) ([]byte, error) {
 type KustomizeDirectory struct {
 	path         string
 	helmCommand  string
+	allowRemote  bool
 	onDependency func(path string, chart bool)
 	// origins maps the ID of each rendered workload to the local file it came
 	// from, as far as Kustomize could tell. It is filled by GetWorkloads.
@@ -333,15 +454,26 @@ func collectKustomizeInputOwnership(
 		}
 	}
 
-	// A selected Kustomize build can compose local bases and components that carry
-	// their own helmCharts. Follow only those explicit local graph edges; do not
-	// discover unrelated Kustomizations elsewhere below the scan root.
+	// Follow only explicit references to local builds.
 	references := make([]string, 0, len(kustomization.Resources)+len(kustomization.Components))
 	references = append(references, kustomization.Resources...)
 	references = append(references, kustomization.Components...)
+	// Transformer files are read as plugin configuration, but Kustomize builds
+	// transformer directories to produce that configuration.
+	for _, transformer := range kustomization.Transformers {
+		candidate, ok := localKustomizeReference(filepath.Dir(absKustomizationPath), transformer)
+		if ok && isDir(candidate) {
+			references = append(references, transformer)
+		}
+	}
 	for _, reference := range references {
 		candidate, ok := localKustomizeReference(filepath.Dir(absKustomizationPath), reference)
 		if !ok {
+			continue
+		}
+		// Resource files may be named Kustomization without being builds.
+		if !isDir(candidate) {
+			appendUniquePath(normalizePath(candidate), seenSourcePaths, &ownership.SourcePaths)
 			continue
 		}
 		childKustomization := selectedKustomizationFile(candidate)
@@ -531,6 +663,7 @@ func selectedKustomizationFile(path string) string {
 type kustomizeHelmFileSystem struct {
 	filesys.FileSystem
 	usesHelm           bool
+	allowRemote        bool
 	kustomizationFiles map[string]string
 	generatorFiles     map[string]string // requested or resolved generator path to loader root
 	generatorFactory   *resmap.Factory
@@ -618,6 +751,10 @@ func (fs *kustomizeHelmFileSystem) ReadFile(path string) ([]byte, error) {
 		var config types.Kustomization
 		if config.Unmarshal(contents) == nil {
 			config.FixKustomization()
+			if secErr := validateScannedKustomizationSecurity(&config, fs.allowRemote); secErr != nil {
+				fs.recordValidationErr(secErr)
+				return nil, secErr
+			}
 			for _, chart := range config.HelmCharts {
 				fs.usesHelm = true
 				if chartErr := fs.observeChart(root, config.HelmGlobals, chart); chartErr != nil {
@@ -806,6 +943,9 @@ func (fs *kustomizeHelmFileSystem) observeGenerators(contents []byte, loaderRoot
 				types.HelmChart
 			}
 			if data, err := generator.AsYAML(); err == nil && yaml.Unmarshal(data, &config) == nil {
+				if secErr := validateScannedHelmGeneratorSecurity(config.HelmGlobals, config.HelmChart, fs.allowRemote); secErr != nil {
+					return true, secErr
+				}
 				if chartErr := fs.observeChart(loaderRoot, &config.HelmGlobals, config.HelmChart); chartErr != nil {
 					return true, chartErr
 				}
@@ -941,7 +1081,7 @@ func (kd *KustomizeDirectory) GetWorkloads(kustomizeDirectoryPath string) (map[s
 	// right files either way, since the OS follows the symlink itself.
 	kustomizeDirectoryPath = lexicalAbsPath(kustomizeDirectoryPath)
 
-	fSys := &kustomizeHelmFileSystem{FileSystem: kustomizeDisk()}
+	fSys := &kustomizeHelmFileSystem{FileSystem: kustomizeDisk(), allowRemote: kd.allowRemote}
 	if kd.onDependency != nil {
 		fSys.dependencies = make(map[string]bool)
 		fSys.dependencyRoot = kustomizeDirectoryPath
@@ -1017,7 +1157,7 @@ func (kd *KustomizeDirectory) GetWorkloads(kustomizeDirectoryPath string) (map[s
 	// between the two inspections are not caught.
 	var originFiles []string
 	if e == nil {
-		originFiles = originFilesFor(newKustomizer, kustomizeDirectoryPath, plan, wls)
+		originFiles = originFilesFor(newKustomizer, kustomizeDirectoryPath, plan, wls, kd.allowRemote)
 		if originFiles != nil && !plan.sameAs(originModeFor(kustomizeDirectoryPath)) {
 			originFiles = nil
 		}

@@ -8,12 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/adrg/xdg"
@@ -511,27 +516,30 @@ type Service struct {
 	keychain authn.Keychain
 }
 
-func getIgnoredMatches(vulnerabilityExceptions []string, vp vulnerability.Provider, packages []pkg.Package, pkgContext pkg.Context, useDefaultMatchers bool) (*match.Matches, []match.IgnoredMatch, error) {
-	if vulnerabilityExceptions == nil {
-		vulnerabilityExceptions = []string{}
-	}
-
+// vulnerabilityIgnoreRules turns vulnerability exceptions into grype ignore
+// rules. A rule also matches the IDs grype relates to a match: grype names a
+// package matched through the GitHub advisory database by its GHSA ID and
+// lists the CVE as related, and an exception names the CVE.
+func vulnerabilityIgnoreRules(vulnerabilityExceptions []string) []match.IgnoreRule {
 	var ignoreRules []match.IgnoreRule
 	for _, exception := range vulnerabilityExceptions {
 		trimmed := strings.TrimSpace(exception)
 		if trimmed == "" {
 			continue
 		}
-		rule := match.IgnoreRule{
-			Vulnerability: trimmed,
-		}
-		ignoreRules = append(ignoreRules, rule)
+		ignoreRules = append(ignoreRules, match.IgnoreRule{
+			Vulnerability:  trimmed,
+			IncludeAliases: true,
+		})
 	}
+	return ignoreRules
+}
 
+func getIgnoredMatches(vulnerabilityExceptions []string, vp vulnerability.Provider, packages []pkg.Package, pkgContext pkg.Context, useDefaultMatchers bool) (*match.Matches, []match.IgnoredMatch, error) {
 	vulnMatcher := grype.VulnerabilityMatcher{
 		VulnerabilityProvider: vp,
 		Matchers:              getMatchers(useDefaultMatchers),
-		IgnoreRules:           ignoreRules,
+		IgnoreRules:           vulnerabilityIgnoreRules(vulnerabilityExceptions),
 	}
 
 	remainingMatches, ignoredMatches, err := vulnMatcher.FindMatches(packages, pkgContext)
@@ -1040,9 +1048,78 @@ func buildDBHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, 
 	}
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: redirectCheckTransport{transport},
 	}, nil
 }
+
+// redirectCheckTransport rejects a redirect whose Location is not a valid URL,
+// and a response that is not valid HTTP. They would be rejected without it too,
+// but with the whole Location or response line in the text of the error, and
+// that can contain credentials.
+type redirectCheckTransport struct {
+	http.RoundTripper
+}
+
+var errMalformedDBResponse = errors.New("malformed HTTP response")
+
+func (t redirectCheckTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	var answered atomic.Bool
+	ctx := httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GotFirstResponseByte: func() { answered.Store(true) },
+	})
+	resp, err := t.RoundTripper.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		// Most errors about a response that can't be read have no type of their
+		// own, and quote it. A lost connection, a timeout or a connection closed
+		// inside the headers is not one of them.
+		var netErr net.Error
+		closed := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+		if answered.Load() && !closed && !errors.As(err, &netErr) {
+			return nil, errMalformedDBResponse
+		}
+		return nil, err
+	}
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return resp, nil
+	}
+	if _, err := req.URL.Parse(resp.Header.Get("Location")); err != nil {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("redirect with HTTP status %d has an invalid Location header", resp.StatusCode)
+	}
+	return resp, nil
+}
+
+// redactDBError removes the database URL and the text of a malformed response
+// from err. They can contain credentials, and the caller logs the error.
+func redactDBError(err error) error {
+	for {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+			continue
+		}
+		// go-getter adds the URL to some errors itself.
+		inner := errors.Unwrap(err)
+		if inner == nil || !strings.Contains(err.Error(), "://") {
+			break
+		}
+		err = inner
+	}
+	// A bad trailer is only found while the body is read, and a proxy's answer
+	// is not seen by redirectCheckTransport.
+	var headerErr textproto.ProtocolError
+	if errors.As(err, &headerErr) || strings.Contains(err.Error(), "malformed HTTP") {
+		return errMalformedDBResponse
+	}
+	// An error with no cause inside can still name a URL, such as a checksum
+	// file that has no checksum in it. Keep the reason.
+	if text := err.Error(); dbURLInText.MatchString(text) {
+		return errors.New(dbURLInText.ReplaceAllString(text, "<url>"))
+	}
+	return err
+}
+
+var dbURLInText = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://\S*`)
 
 func (c *ctxDistributionClient) latestURL() string {
 	u := c.cfg.LatestURL
@@ -1080,10 +1157,9 @@ func (c *ctxDistributionClient) IsUpdateAvailable(current *v6.Description) (*dis
 		if c.ctx.Err() != nil {
 			return nil, c.ctx.Err()
 		}
-		if c.cfg.RequireUpdateCheck {
-			return nil, fmt.Errorf("check for vulnerability database update failed: %w", err)
-		}
-		return nil, nil
+		// Returned even when the check is not required: without it the curator
+		// records a successful check. The caller decides whether it is fatal.
+		return nil, fmt.Errorf("check for vulnerability database update failed: %w", redactDBError(err))
 	}
 	if latestDoc == nil {
 		return nil, nil
@@ -1126,7 +1202,7 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 	}
 	if err := client.Get(); err != nil {
 		_ = os.RemoveAll(tempDir)
-		return "", fmt.Errorf("unable to download db: %w", err)
+		return "", fmt.Errorf("unable to download db: %w", redactDBError(err))
 	}
 	return tempDir, nil
 }

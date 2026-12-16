@@ -93,3 +93,128 @@ func TestGHCRAdaptor_PackageVersionPaginationTerminalAndBeyond100Pages(t *testin
 	assert.Len(t, versions, 10001)
 	assert.Equal(t, int32(101), requests.Load())
 }
+
+func TestGHCRAdaptor_ListImagesWithFilters_Pagination(t *testing.T) {
+	var packageRequests atomic.Int32
+	var versionRequests atomic.Int32
+	var skippedRequests atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			page := r.URL.Query().Get("page")
+
+			switch r.URL.Path {
+			case "/orgs/acme/packages":
+				packageRequests.Add(1)
+
+				switch page {
+				case "1":
+					w.Header().Set("Link",
+						`<https://api.github.com/orgs/acme/packages?page=2>; rel="next"`)
+
+					batch := make([]GHCRPackage, ghcrPerPage)
+					for i := range batch {
+						batch[i] = GHCRPackage{
+							ID:   int64(i + 1),
+							Name: fmt.Sprintf("frontend-%03d", i),
+						}
+					}
+					_ = json.NewEncoder(w).Encode(batch)
+
+				case "2":
+					_ = json.NewEncoder(w).Encode([]GHCRPackage{
+						{ID: 101, Name: "backend-api"},
+					})
+
+				default:
+					http.Error(w, "unexpected package page", 400)
+				}
+
+			case "/orgs/acme/packages/container/backend-api/versions":
+				versionRequests.Add(1)
+
+				switch page {
+				case "1":
+					w.Header().Set("Link",
+						`<https://api.github.com/orgs/acme/packages/container/backend-api/versions?page=2>; rel="next"`)
+
+					batch := make([]map[string]any, ghcrPerPage)
+					for i := range batch {
+						batch[i] = map[string]any{
+							"id":   int64(i + 1),
+							"name": fmt.Sprintf("sha256:%d", i),
+							"metadata": map[string]any{
+								"package_type": "container",
+								"container": map[string]any{
+									"tags": []string{
+										fmt.Sprintf("v1.%d", i),
+									},
+								},
+							},
+						}
+					}
+					_ = json.NewEncoder(w).Encode(batch)
+
+				case "2":
+					_, _ = w.Write([]byte(`[
+						{
+							"id":101,
+							"name":"sha256:abc",
+							"metadata":{
+								"package_type":"container",
+								"container":{
+									"tags":["v2.1","latest","v2.0","v2.1"]
+								}
+							}
+						}
+					]`))
+
+				default:
+					http.Error(w, "unexpected version page", 400)
+				}
+
+			default:
+				skippedRequests.Add(1)
+				http.NotFound(w, r)
+			}
+		},
+	))
+	defer srv.Close()
+
+	adaptor := NewGHCRAdaptor(
+		WithGHCRAPIBaseURL(srv.URL),
+		WithGHCRInsecureHTTPCredentials(),
+		WithGHCRMaxRetries(0),
+	)
+
+	require.NoError(t, adaptor.Login(
+		context.Background(),
+		"ghcr.io",
+		RegistryCredentials{
+			Authority: "ghcr.io",
+			Token:     "test-token",
+		},
+	))
+
+	images, err := adaptor.ListImagesWithFilters(
+		context.Background(),
+		"acme",
+		true,
+		RegistryFilters{
+			Package: "backend-*",
+			Tag:     "v2.*",
+		},
+	)
+
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{
+		"ghcr.io/acme/backend-api:v2.0",
+		"ghcr.io/acme/backend-api:v2.1",
+	}, images)
+
+	assert.Equal(t, int32(2), packageRequests.Load())
+	assert.Equal(t, int32(2), versionRequests.Load())
+	assert.Zero(t, skippedRequests.Load())
+}

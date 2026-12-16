@@ -64,6 +64,8 @@ Reusable workflows — the ones invoked by another workflow through `on: workflo
 
 `osps-baseline.yml` is one of those standalone workflows. It runs the OSPS Baseline scanner against this repository on every push to `master`, weekly, and on manual dispatch, using the `osps-baseline-2026-08` catalog. Results appear in the run summary and in the `osps-baseline-results` artifact, kept for 30 days; nothing is published outside the repository. The Security Insights file at the repository root lists it under `repository.security.tools`.
 
+`codeql.yml` is standalone too. It runs GitHub CodeQL static analysis over the Go code on every PR against `master`, on every push to `master`, weekly, and on manual dispatch, building every package with `go build ./...` and `CGO_ENABLED=0` as the release does. Because it runs on a Linux runner, Windows-only files (`//go:build windows`) are not analysed. Findings appear under the repository's Security > Code scanning tab. The workflow itself does not fail on findings, but GitHub's separate CodeQL check on a PR can fail on new high-severity alerts; it blocks merging only if branch protection requires it. It has no `paths-ignore`, because OpenSSF Scorecard's SAST check counts the merged commits that a SAST tool ran on. CodeQL default setup must stay off in the repository settings (the "Advanced" option), because GitHub rejects results from a workflow while default setup is on.
+
 ## Screenshot
 
 <img width="1469" alt="image" src="https://user-images.githubusercontent.com/64066841/212532727-e82ec9e7-263d-408b-b4b0-a8c943f0109a.png">

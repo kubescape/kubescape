@@ -182,3 +182,31 @@ func TestCollect_MalformedPolicyIsSkippedNotFatal(t *testing.T) {
 	require.Len(t, policies, 1)
 	assert.Equal(t, "good", policies[0].Name)
 }
+
+func TestCollect_WithoutClientsReturnsErrorWithoutPanic(t *testing.T) {
+	tests := []struct {
+		name    string
+		k8s     *k8sinterface.KubernetesApi
+		wantErr error
+	}{
+		{name: "nil KubernetesApi", wantErr: ErrDiscoveryRequired},
+		{name: "nil DynamicClient with DiscoveryClient", k8s: &k8sinterface.KubernetesApi{DiscoveryClient: discoveryServing("v1alpha1")}, wantErr: ErrUnsupported},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				policies   []admissionregistrationv1alpha1.MutatingAdmissionPolicy
+				bindings   []admissionregistrationv1alpha1.MutatingAdmissionPolicyBinding
+				decodeErrs []error
+				err        error
+			)
+			require.NotPanics(t, func() {
+				policies, bindings, decodeErrs, err = Collect(context.Background(), tt.k8s)
+			})
+			assert.ErrorIs(t, err, tt.wantErr)
+			assert.Nil(t, policies)
+			assert.Nil(t, bindings)
+			assert.Nil(t, decodeErrs)
+		})
+	}
+}

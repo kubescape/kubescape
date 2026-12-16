@@ -1133,3 +1133,43 @@ func TestListControlsConfig_MixedCaseDuplicateAliases(t *testing.T) {
 		assert.Equal(t, "param0013", entries0013[0].Name)
 	})
 }
+
+func TestListControlsConfig_NilDynamicClientFallsBackToPolicyDefaults(t *testing.T) {
+	ks := &KubescapeMcpserver{
+		s:         server.NewMCPServer("test", "test"),
+		k8sClient: &k8sinterface.KubernetesApi{},
+	}
+	cfg := &fakeControlsConfigGetter{
+		frameworks: []reporthandling.Framework{
+			{
+				Controls: []reporthandling.Control{
+					{
+						ControlID: "C-0050",
+						Rules: []reporthandling.PolicyRule{
+							{
+								ControlConfigInputs: []reporthandling.ControlConfigInputs{
+									{
+										Path: "settings.postureControlInputs.cpu_limit_max",
+										Name: "cpu_limit_max",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		controlInputs: map[string][]string{
+			"cpu_limit_max": {"2"},
+		},
+	}
+	ks.startPolicyLoad(func() getter.IPolicyGetter { return cfg })
+
+	data, err := ks.ListControlsConfig(context.Background(), "", "")
+	require.NoError(t, err)
+	var entries []metav1.ControlConfigEntry
+	require.NoError(t, json.Unmarshal(data, &entries))
+	require.Len(t, entries, 1)
+	assert.Equal(t, "cpu_limit_max", entries[0].Name)
+	assert.Equal(t, []string{"2"}, entries[0].Values)
+}

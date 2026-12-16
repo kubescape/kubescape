@@ -681,3 +681,33 @@ func TestHtml_NilReceiverSafety(t *testing.T) {
 		hp.PrintNextSteps()
 	})
 }
+
+func TestHtmlPrinter_Render_NilResourceRow(t *testing.T) {
+	tpl := newHTMLReportTemplate()
+
+	ctx := HTMLReportingCtx{
+		OPASessionObj: cautils.NewOPASessionObjMock(),
+		ResourceTableView: ResourceTableView{
+			{
+				Resource: nil,
+				ControlsResult: []ResourceControlResult{
+					{
+						Severity: "High",
+						Name:     "Run as non-root user",
+						ID:       "C-0013",
+						URL:      "https://kubescape.io/docs/controls/c-0013",
+					},
+				},
+			},
+		},
+	}
+
+	var buf strings.Builder
+	require.NotPanics(t, func() {
+		err := tpl.Execute(&buf, ctx)
+		require.NoError(t, err)
+	})
+	rendered := buf.String()
+	assert.Contains(t, rendered, "Run as non-root user")
+	assert.Contains(t, rendered, "C-0013")
+}
