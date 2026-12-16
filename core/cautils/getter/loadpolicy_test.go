@@ -629,6 +629,41 @@ func TestReadPolicyFile(t *testing.T) {
 	})
 }
 
+func TestReadPolicyFilePrefix(t *testing.T) {
+	writeBytes := func(t *testing.T, body []byte) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "policy.json")
+		require.NoError(t, os.WriteFile(p, body, 0o600))
+		return p
+	}
+
+	t.Run("reads only requested prefix bytes", func(t *testing.T) {
+		p := writeBytes(t, []byte{0xff, 0xfe, '[', 0x00, ']', 0x00})
+		got, err := ReadPolicyFilePrefix(p, 3)
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0xff, 0xfe, '['}, got)
+	})
+	t.Run("reads shorter files without error", func(t *testing.T) {
+		p := writeBytes(t, []byte{0xff, 0xfe})
+		got, err := ReadPolicyFilePrefix(p, 3)
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0xff, 0xfe}, got)
+	})
+	t.Run("reads prefix of oversized file without loading whole file", func(t *testing.T) {
+		p := writeBytes(t, []byte{0xfe, 0xff, 0x00, '['})
+		require.NoError(t, os.Truncate(p, maxPolicyFileBytes+1024))
+		got, err := ReadPolicyFilePrefix(p, 3)
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0xfe, 0xff, 0x00}, got)
+	})
+	t.Run("rejects missing file and directory", func(t *testing.T) {
+		_, err := ReadPolicyFilePrefix(filepath.Join(t.TempDir(), "missing.json"), 3)
+		require.Error(t, err)
+		_, err = ReadPolicyFilePrefix(t.TempDir(), 3)
+		require.ErrorContains(t, err, "is a directory, not a file")
+	})
+}
+
 func writeTempJSONControlInputs(t testing.TB) (string, map[string][]string) {
 	fileName := testFrameworkFile("control-inputs")
 	mock := map[string][]string{
