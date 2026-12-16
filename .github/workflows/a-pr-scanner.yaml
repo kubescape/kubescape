@@ -102,7 +102,6 @@ jobs:
         name: Installing go
         with:
           go-version-file: go.mod
-          cache: false
 
       - name: Test Windows installer upgrade safety
         run: go test -v -count=1 -timeout 5m ./internal/ghworkflows -run '^TestInstallScriptWindowsUpgradeSafety$'
@@ -113,26 +112,26 @@ jobs:
         timeout-minutes: 6
 
       - name: Test Windows core package suite
-        run: go test -v -count=1 ./core/core
+        run: go test -v ./core/core
 
       - name: Test Windows policy getter
-        run: go test -v -count=1 ./core/cautils/getter
+        run: go test -v ./core/cautils/getter
 
       - name: Test Windows path containment
-        run: go test -v -count=1 ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop|MixedLinkChains|BoundsRepeatedJunctionTargets|ReparsePointClassification|WorkingDirectoryJunction|LongPathJunction)|IsPathContainedJunctions|ExtendedLengthPath)$'
+        run: go test -v ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop|MixedLinkChains|BoundsRepeatedJunctionTargets|ReparsePointClassification|WorkingDirectoryJunction|LongPathJunction)|IsPathContainedJunctions|ExtendedLengthPath)$'
 
       - name: Test Windows Terraform module source case and config output color
-        run: go test -v -count=1 ./core/cautils -run '^(TestTerraformModuleCallWithSourceInOtherCase|TestFormatConfigOutputText_WindowsRedirectedStdout_.*)$'
+        run: go test -v ./core/cautils -run '^(TestTerraformModuleCallWithSourceInOtherCase|TestFormatConfigOutputText_WindowsRedirectedStdout_.*)$'
 
       - name: Test Windows fixhandler locks
-        run: go test -v -count=1 ./core/pkg/fixhandler -run '^TestWindowsLock_'
+        run: go test -v ./core/pkg/fixhandler -run '^TestWindowsLock_'
 
       - name: Test Windows partitionstore disk errors
-        run: go test -v -count=1 ./core/pkg/resourcehandler/partitionstore -run '^TestIsDiskFull_WindowsErrors$'
+        run: go test -v ./core/pkg/resourcehandler/partitionstore -run '^TestIsDiskFull_WindowsErrors$'
 
       - name: Test Windows file watcher
         # A hang fails here with every goroutine's stack, not at the job timeout.
         run: go test -v -count=1 -timeout 5m ./core/pkg/watch -run '^TestFileWatcher'
 
       - name: Test Windows terminal color and webhook coverage
-        run: go test -v -count=1 ./internal/termcolor ./cmd/webhook
+        run: go test -v ./internal/termcolor ./cmd/webhook
