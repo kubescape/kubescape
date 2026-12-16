@@ -418,7 +418,7 @@ func redactContainerSecrets(command, args []string, lifecycle *corev1.Lifecycle,
 func redactAnnotations(workload workloadinterface.IWorkload) {
 	obj := workload.GetObject()
 	paths := [][]string{{"metadata", "annotations"}}
-	if podMetadata := workloadinterface.PodMetadata(workload.GetKind()); len(podMetadata) > 1 {
+	if podMetadata := podMetadataPath(workload.GetKind()); len(podMetadata) > 1 {
 		paths = append(paths, append(podMetadata, "annotations"))
 	}
 	for _, path := range paths {
