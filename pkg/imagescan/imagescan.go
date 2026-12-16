@@ -516,30 +516,58 @@ type Service struct {
 	keychain authn.Keychain
 }
 
-// vulnerabilityIgnoreRules turns vulnerability exceptions into grype ignore
-// rules. A rule also matches the IDs grype relates to a match: grype names a
-// package matched through the GitHub advisory database by its GHSA ID and
-// lists the CVE as related, and an exception names the CVE.
-func vulnerabilityIgnoreRules(vulnerabilityExceptions []string) []match.IgnoreRule {
-	var ignoreRules []match.IgnoreRule
+// vulnerabilityExceptionFilter is a grype ignore filter for the vulnerability IDs
+// that exceptions waive.
+type vulnerabilityExceptionFilter map[string]struct{}
+
+func newVulnerabilityExceptionFilter(vulnerabilityExceptions []string) vulnerabilityExceptionFilter {
+	waived := vulnerabilityExceptionFilter{}
 	for _, exception := range vulnerabilityExceptions {
-		trimmed := strings.TrimSpace(exception)
-		if trimmed == "" {
+		if trimmed := strings.TrimSpace(exception); trimmed != "" {
+			waived[trimmed] = struct{}{}
+		}
+	}
+	return waived
+}
+
+// IgnoreMatch ignores a match whose own ID is waived, or whose related IDs are.
+// Grype names a package matched through the GitHub advisory database by its GHSA
+// ID and lists the CVE as related, and an exception names the CVE. A distro's
+// advisory (an Oracle ELSA, an Amazon ALAS) can fix several CVEs and lists them
+// all: waiving one of them says nothing about the others, so the match is ignored
+// only when every CVE is waived.
+func (waived vulnerabilityExceptionFilter) IgnoreMatch(m match.Match) []match.IgnoreRule {
+	if _, ok := waived[m.Vulnerability.ID]; ok {
+		return []match.IgnoreRule{{Vulnerability: m.Vulnerability.ID}}
+	}
+	var applied []match.IgnoreRule
+	seen, openCVEs, cves := map[string]struct{}{}, 0, 0
+	for _, related := range m.Vulnerability.RelatedVulnerabilities {
+		if _, ok := seen[related.ID]; ok {
 			continue
 		}
-		ignoreRules = append(ignoreRules, match.IgnoreRule{
-			Vulnerability:  trimmed,
-			IncludeAliases: true,
-		})
+		seen[related.ID] = struct{}{}
+		_, isWaived := waived[related.ID]
+		if isWaived {
+			applied = append(applied, match.IgnoreRule{Vulnerability: related.ID, IncludeAliases: true})
+		}
+		if strings.HasPrefix(related.ID, "CVE-") {
+			cves++
+			if !isWaived {
+				openCVEs++
+			}
+		}
 	}
-	return ignoreRules
+	if cves > 1 && openCVEs > 0 {
+		return nil
+	}
+	return applied
 }
 
 func getIgnoredMatches(vulnerabilityExceptions []string, vp vulnerability.Provider, packages []pkg.Package, pkgContext pkg.Context, useDefaultMatchers bool) (*match.Matches, []match.IgnoredMatch, error) {
 	vulnMatcher := grype.VulnerabilityMatcher{
 		VulnerabilityProvider: vp,
 		Matchers:              getMatchers(useDefaultMatchers),
-		IgnoreRules:           vulnerabilityIgnoreRules(vulnerabilityExceptions),
 	}
 
 	remainingMatches, ignoredMatches, err := vulnMatcher.FindMatches(packages, pkgContext)
@@ -549,7 +577,13 @@ func getIgnoredMatches(vulnerabilityExceptions []string, vp vulnerability.Provid
 		}
 	}
 
-	return remainingMatches, ignoredMatches, nil
+	waived := newVulnerabilityExceptionFilter(vulnerabilityExceptions)
+	if len(waived) == 0 || remainingMatches == nil {
+		return remainingMatches, ignoredMatches, nil
+	}
+	kept, excepted := match.ApplyIgnoreFilters(remainingMatches.Sorted(), waived)
+	remaining := match.NewMatches(kept...)
+	return &remaining, append(ignoredMatches, excepted...), nil
 }
 
 // Filter the remaining matches based on severity exceptions.
