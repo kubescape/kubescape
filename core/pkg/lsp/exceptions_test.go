@@ -1655,6 +1655,215 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		require.Nil(t, afterDidSaveResp["error"])
 		assert.Empty(t, afterDidSaveResp["result"], "mismatched didSave must preserve conservative encoding bound for dirty open buffer")
 	})
+
+	t.Run("bounds restored dirty buffer across encodings even when disk holds UTF-8", func(t *testing.T) {
+		origLimit := maxExceptionsFileBytes
+		t.Cleanup(func() { maxExceptionsFileBytes = origLimit })
+
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+		// Disk already holds UTF-8 "[]\n" when editor restores unsaved dirty buffer (originally UTF-16).
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {finding}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{
+						"documentChanges": true,
+					},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		// Editor restores dirty unsavedBuffer (UTF-8 disk differs from buffer).
+		s.notify("textDocument/didOpen", map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uriFromPath(exceptionsPath),
+				"languageId": "json",
+				"version":    9,
+				"text":       unsavedBuffer,
+			},
+		})
+
+		maxExceptionsFileBytes = exactUTF16Size - 1
+		overResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, overResp["error"])
+		assert.Empty(t, overResp["result"], "restored dirty buffer exceeding UTF-16 save size must withhold Exclude even when disk holds UTF-8")
+
+		maxExceptionsFileBytes = exactUTF16Size
+		fitResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, fitResp["error"])
+		require.Len(t, fitResp["result"].([]any), 1)
+	})
+
+	t.Run("marks DidOpen exceptions encoding unknown when reverified disk check detects external write", func(t *testing.T) {
+		origLimit := maxExceptionsFileBytes
+		origHook := didOpenBeforeReverifyHook
+		t.Cleanup(func() {
+			maxExceptionsFileBytes = origLimit
+			didOpenBeforeReverifyHook = origHook
+		})
+
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte(unsavedBuffer), 0o600))
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {finding}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{
+						"documentChanges": true,
+					},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		// Between initial matchesDisk (true) and reverify, an external writer changes
+		// exceptions.json on disk while keeping UTF-8 encoding.
+		didOpenBeforeReverifyHook = func(p string) {
+			if pathKey(p) == pathKey(exceptionsPath) {
+				_ = os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600)
+			}
+		}
+
+		s.notify("textDocument/didOpen", map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uriFromPath(exceptionsPath),
+				"languageId": "json",
+				"version":    1,
+				"text":       unsavedBuffer,
+			},
+		})
+
+		maxExceptionsFileBytes = exactUTF16Size - 1
+		overResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, overResp["error"])
+		assert.Empty(t, overResp["result"], "reverified DidOpen mismatch must treat buffer encoding as unknown")
+	})
+
+	t.Run("retains initial UTF-8 BOM size accounting after disk BOM is removed externally", func(t *testing.T) {
+		origLimit := maxExceptionsFileBytes
+		t.Cleanup(func() { maxExceptionsFileBytes = origLimit })
+
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte("\xef\xbb\xbf[]\n"), 0o600))
+
+		expectedOut, added, err := appendExceptionEntry([]byte("[]\n"), finding)
+		require.NoError(t, err)
+		require.True(t, added)
+		utf8WithBOMSize := int64(3 + len(expectedOut))
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {finding}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{
+						"documentChanges": true,
+					},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		// Open cleanly from disk UTF-8 BOM file (editor strips BOM from buffer text).
+		s.notify("textDocument/didOpen", map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uriFromPath(exceptionsPath),
+				"languageId": "json",
+				"version":    1,
+				"text":       "[]\n",
+			},
+		})
+		// Sync before mutating disk so DidOpen captures exceptionsUTF8BOM = true.
+		maxExceptionsFileBytes = utf8WithBOMSize
+		fitResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, fitResp["error"])
+		require.Len(t, fitResp["result"].([]any), 1)
+
+		// External writer removes the BOM from disk while the editor keeps its buffer.
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+
+		maxExceptionsFileBytes = utf8WithBOMSize - 1
+		overResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, overResp["error"])
+		assert.Empty(t, overResp["result"], "open buffer must continue accounting for its initial UTF-8 BOM even after disk BOM is removed")
+	})
 }
 
 func TestCodeAction_ExcludeAction_LargeCompactPolicyBoundedEdits(t *testing.T) {

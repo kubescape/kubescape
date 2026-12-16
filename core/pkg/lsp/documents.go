@@ -19,6 +19,7 @@ type document struct {
 	dirty              bool // changed in the editor since it was last saved
 	openID             uint64
 	exceptionsEncoding exceptionsEncoding
+	exceptionsUTF8BOM  bool
 }
 
 // documentStore tracks the open documents. It is safe for concurrent use.
@@ -122,7 +123,7 @@ func (s *documentStore) savedWithDiskCheck(path, diskText string, diskOK bool) (
 	return d, true, true
 }
 
-func (s *documentStore) setExceptionsEncoding(path string, enc exceptionsEncoding) {
+func (s *documentStore) setExceptionsEncoding(path string, enc exceptionsEncoding, utf8BOM bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.docs[pathKey(path)]
@@ -130,6 +131,7 @@ func (s *documentStore) setExceptionsEncoding(path string, enc exceptionsEncodin
 		return
 	}
 	d.exceptionsEncoding = enc
+	d.exceptionsUTF8BOM = utf8BOM
 	s.docs[pathKey(path)] = d
 }
 

@@ -160,11 +160,11 @@ func buildExcludeCodeActions(
 		if probeErr != nil {
 			return nil
 		}
-		if open.exceptionsEncoding != encodingUnset && open.exceptionsEncoding != diskEnc {
+		if open.exceptionsEncoding != encodingUnset && (open.exceptionsEncoding != diskEnc || open.exceptionsEncoding == encodingUnknown) {
 			encoding = encodingUnknown
 		} else {
 			encoding = diskEnc
-			hasUTF8BOM = diskBOM
+			hasUTF8BOM = diskBOM || open.exceptionsUTF8BOM
 		}
 	} else {
 		data, err := getter.ReadPolicyFile(exceptionsPath)
