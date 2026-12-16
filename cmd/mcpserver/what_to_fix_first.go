@@ -472,9 +472,13 @@ func rankingPreamble(namespace string, minSeverity vulnexposure.Severity, filter
 // its image's report, with "unknown" for every finding.
 func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
 	fullByImage := map[string]*storagev1beta1.VulnerabilityManifest{}
+	filteredByImage := map[string]int{}
 	for i := range items {
 		m := &items[i]
-		if _, isWorkload := workloadFromManifest(m); isWorkload {
+		if w, isWorkload := workloadFromManifest(m); isWorkload {
+			if (namespace == "" || w.Namespace == namespace) && m.Labels[manifestContextLabel] == manifestContextFiltered {
+				filteredByImage[m.Annotations[manifestImageIDAnnotation]]++
+			}
 			continue
 		}
 		if id := m.Annotations[manifestImageIDAnnotation]; id != "" {
@@ -489,6 +493,7 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 	out := map[vulnexposure.Workload][]prioritize.Finding{}
 	covered := map[containerKey]bool{}
 	var missingFull []string
+	sharedFullIndexes := map[*storagev1beta1.VulnerabilityManifest]fullReportIndex{}
 	for i := range items {
 		m := &items[i]
 		w, isWorkload := workloadFromManifest(m)
@@ -520,7 +525,14 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 			}
 			continue
 		}
-		pair := newReportPair(m.Spec.Payload.Matches, full.Spec.Payload.Matches)
+		fullIndex, indexed := sharedFullIndexes[full]
+		if !indexed {
+			fullIndex = indexFullReport(full.Spec.Payload.Matches)
+			if filteredByImage[m.Annotations[manifestImageIDAnnotation]] > 1 {
+				sharedFullIndexes[full] = fullIndex
+			}
+		}
+		pair := newReportPair(m.Spec.Payload.Matches, fullIndex)
 		// A package only the full report has is not loaded only if the filtered
 		// report was made from a profile that had finished learning. Completion
 		// "complete" alone does not say that: node-agent sets it as soon as it
@@ -594,22 +606,34 @@ func packageKey(m storagev1beta1.Match) [4]string {
 // report.
 type reportPair struct {
 	loaded       map[[5]string]bool
-	inFull       map[[5]string]bool
 	filteredPURL map[[4]string][]string
-	fullPURL     map[[4]string]map[string]bool
+	fullReportIndex
 }
 
-func newReportPair(filtered, full []storagev1beta1.Match) reportPair {
+// fullReportIndex is read-only after construction and can be shared by report pairs.
+type fullReportIndex struct {
+	inFull   map[[5]string]bool
+	fullPURL map[[4]string]map[string]bool
+}
+
+func newReportPair(filtered []storagev1beta1.Match, full fullReportIndex) reportPair {
 	p := reportPair{
-		loaded:       make(map[[5]string]bool, len(filtered)),
-		inFull:       make(map[[5]string]bool, len(full)),
-		filteredPURL: map[[4]string][]string{},
-		fullPURL:     map[[4]string]map[string]bool{},
+		loaded:          make(map[[5]string]bool, len(filtered)),
+		filteredPURL:    map[[4]string][]string{},
+		fullReportIndex: full,
 	}
 	for _, m := range filtered {
 		p.loaded[loadedKey(m)] = true
 		k := packageKey(m)
 		p.filteredPURL[k] = append(p.filteredPURL[k], m.Artifact.PURL)
+	}
+	return p
+}
+
+func indexFullReport(full []storagev1beta1.Match) fullReportIndex {
+	p := fullReportIndex{
+		inFull:   make(map[[5]string]bool, len(full)),
+		fullPURL: make(map[[4]string]map[string]bool),
 	}
 	for _, m := range full {
 		p.inFull[loadedKey(m)] = true
