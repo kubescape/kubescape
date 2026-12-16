@@ -137,7 +137,15 @@ var regoCELParityControls = []regoCELControl{
 			"rule-identify-blocklisted-image-registries/workloads apps/v1//Deployment/my-deployment: rego=passed cel=failed",
 		},
 	},
-	{controlID: "C-0004", rules: []string{"resources-memory-limit-and-request"}},
+	{
+		controlID: "C-0004",
+		rules:     []string{"resources-memory-limit-and-request"},
+		expectedPasses: map[string][]string{
+			"pod_pass":              {"/v1//Pod/frontend"},
+			"workload-exceeded":     {"apps/v1/default/Deployment/test"},
+			"workload-milli-suffix": {"apps/v1/default/Deployment/milli"},
+		},
+	},
 	{controlID: "C-0009", rules: []string{"resource-policies"}},
 	{
 		controlID: "C-0012",
@@ -229,7 +237,14 @@ var regoCELParityControls = []regoCELControl{
 	{controlID: "C-0045", rules: []string{"alert-rw-hostpath"}},
 	{controlID: "C-0046", rules: []string{"insecure-capabilities"}},
 	{controlID: "C-0048", rules: []string{"alert-any-hostpath"}},
-	{controlID: "C-0050", rules: []string{"resources-cpu-limit-and-request"}},
+	{
+		controlID: "C-0050",
+		rules:     []string{"resources-cpu-limit-and-request"},
+		expectedPasses: map[string][]string{
+			"pod-above-maximum": {"/v1//Pod/cpu-above-max"},
+			"pod-below-minimum": {"/v1//Pod/cpu-below-min"},
+		},
+	},
 	{
 		controlID: "C-0055",
 		rules:     []string{"linux-hardening"},
@@ -346,10 +361,36 @@ var regoCELParityControls = []regoCELControl{
 	{controlID: "C-0234", rules: []string{"ensure-external-secrets-storage-is-in-use"}},
 	{controlID: "C-0262", rules: []string{"anonymous-access-enabled"}},
 	{controlID: "C-0263", rules: []string{"ingress-no-tls"}},
-	{controlID: "C-0268", rules: []string{"resources-cpu-requests"}},
-	{controlID: "C-0269", rules: []string{"resources-memory-requests"}},
-	{controlID: "C-0270", rules: []string{"resources-cpu-limits"}},
-	{controlID: "C-0271", rules: []string{"resources-memory-limits"}},
+	{
+		controlID: "C-0268",
+		rules:     []string{"resources-cpu-requests"},
+		expectedPasses: map[string][]string{
+			"pod-above-maximum": {"/v1//Pod/cpu-above-max"},
+			"pod-below-minimum": {"/v1//Pod/cpu-below-min"},
+		},
+	},
+	{
+		controlID: "C-0269",
+		rules:     []string{"resources-memory-requests"},
+		expectedPasses: map[string][]string{
+			"pod_pass": {"/v1//Pod/frontend"},
+		},
+	},
+	{
+		controlID: "C-0270",
+		rules:     []string{"resources-cpu-limits"},
+		expectedPasses: map[string][]string{
+			"pod-above-maximum": {"/v1//Pod/cpu-above-max"},
+			"pod-below-minimum": {"/v1//Pod/cpu-below-min"},
+		},
+	},
+	{
+		controlID: "C-0271",
+		rules:     []string{"resources-memory-limits"},
+		expectedPasses: map[string][]string{
+			"pod_pass": {"/v1//Pod/frontend"},
+		},
+	},
 	{controlID: "C-0275", rules: []string{"host-pid-privileges"}},
 	{controlID: "C-0276", rules: []string{"host-ipc-privileges"}},
 	{
