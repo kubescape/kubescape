@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -840,4 +841,299 @@ func TestGitlabAPIWrapperErrorSnippetKeepsValidUTF8(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, utf8.ValidString(err.Error()), "error message must stay valid UTF-8: %q", err.Error())
 	assert.True(t, strings.HasSuffix(err.Error(), strings.Repeat("a", 199)+"..."))
+}
+
+func TestGitlabAdaptor_GetImagesVulnerabilities_StateFilterAndSinglePaginationPerProject(t *testing.T) {
+	type graphQLReq struct {
+		Query     string                 `json:"query"`
+		Variables map[string]interface{} `json:"variables"`
+	}
+
+	var vulnCalls atomic.Int32
+	var recordedReqs []graphQLReq
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/api/graphql", r.URL.Path)
+
+		var req graphQLReq
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "currentUser") {
+			_, _ = w.Write([]byte(`{"data":{"currentUser":{"username":"testuser"}}}`))
+			return
+		}
+		if strings.Contains(req.Query, "ResolveRegistryProject") {
+			fullPath, _ := req.Variables["fullPath"].(string)
+			resp, err := json.Marshal(map[string]any{
+				"data": map[string]any{
+					"project": map[string]any{"fullPath": fullPath},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(resp)
+			return
+		}
+
+		recordedReqs = append(recordedReqs, req)
+		vulnCalls.Add(1)
+
+		// Verify the GraphQL query includes the state filter and defaults to active states.
+		assert.Contains(t, req.Query, "state: $states")
+		rawStates, ok := req.Variables["states"].([]interface{})
+		require.True(t, ok, "expected states variable in GraphQL request")
+
+		states := make([]string, 0, len(rawStates))
+		for _, s := range rawStates {
+			str, ok := s.(string)
+			require.True(t, ok)
+			states = append(states, str)
+		}
+
+		after, _ := req.Variables["after"].(string)
+		if after == "" {
+			// Page 1: active findings for v1, plus a dismissed finding that only appears if DISMISSED is requested.
+			nodes := []map[string]any{
+				{
+					"title":    "CVE-2025-0001",
+					"severity": "HIGH",
+					"location": map[string]any{"image": "registry.gitlab.com/group/app:v1"},
+				},
+			}
+			for _, st := range states {
+				if st == GitlabVulnerabilityStateDismissed {
+					nodes = append(nodes, map[string]any{
+						"title":    "CVE-2025-9999",
+						"severity": "CRITICAL",
+						"location": map[string]any{"image": "registry.gitlab.com/group/app:v1"},
+					})
+				}
+			}
+			resp, err := json.Marshal(map[string]any{
+				"data": map[string]any{
+					"project": map[string]any{
+						"vulnerabilities": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "page-2"},
+							"nodes":    nodes,
+						},
+					},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(resp)
+			return
+		}
+
+		if after == "page-2" {
+			// Page 2: active findings for v2 and v3.
+			resp, err := json.Marshal(map[string]any{
+				"data": map[string]any{
+					"project": map[string]any{
+						"vulnerabilities": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{
+								{
+									"title":    "CVE-2025-0002",
+									"severity": "CRITICAL",
+									"location": map[string]any{"image": "registry.gitlab.com/group/app:v2"},
+								},
+								{
+									"title":    "CVE-2025-0003",
+									"severity": "MEDIUM",
+									"location": map[string]any{"image": "registry.gitlab.com/group/app:v3"},
+								},
+							},
+						},
+					},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(resp)
+			return
+		}
+
+		t.Fatalf("unexpected cursor %q", after)
+	}))
+	defer server.Close()
+
+	images := []ContainerImageIdentifier{
+		{Repository: "group/app", Tag: "v1"},
+		{Repository: "group/app", Tag: "v2"},
+		{Repository: "group/app", Tag: "v3"},
+	}
+
+	t.Run("default active states and single pagination run for 3 images in one project", func(t *testing.T) {
+		vulnCalls.Store(0)
+		recordedReqs = nil
+
+		adaptor := NewGitlabAdaptor(WithGitlabInsecureHTTPCredentials())
+		require.NoError(t, adaptor.Login(context.Background(), server.URL, RegistryCredentials{Token: "token"}))
+
+		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images)
+		require.NoError(t, err)
+		require.Len(t, reports, 3)
+
+		// Exactly 1 pagination run (2 pages) for all 3 images in the same project.
+		assert.Equal(t, int32(2), vulnCalls.Load())
+		require.Len(t, recordedReqs, 2)
+		for _, req := range recordedReqs {
+			assert.Equal(t, []interface{}{GitlabVulnerabilityStateDetected, GitlabVulnerabilityStateConfirmed}, req.Variables["states"])
+		}
+
+		assert.Len(t, reports[0].Vulnerabilities, 1)
+		assert.Equal(t, "CVE-2025-0001", reports[0].Vulnerabilities[0].ID)
+		assert.Len(t, reports[1].Vulnerabilities, 1)
+		assert.Equal(t, "CVE-2025-0002", reports[1].Vulnerabilities[0].ID)
+		assert.Len(t, reports[2].Vulnerabilities, 1)
+		assert.Equal(t, "CVE-2025-0003", reports[2].Vulnerabilities[0].ID)
+	})
+
+	t.Run("custom states option overrides default active states", func(t *testing.T) {
+		vulnCalls.Store(0)
+		recordedReqs = nil
+
+		adaptor := NewGitlabAdaptor(
+			WithGitlabInsecureHTTPCredentials(),
+			WithGitlabVulnerabilityStates("detected", "dismissed", "DETECTED"),
+		)
+		require.NoError(t, adaptor.Login(context.Background(), server.URL, RegistryCredentials{Token: "token"}))
+
+		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images[:1])
+		require.NoError(t, err)
+		require.Len(t, reports, 1)
+		require.Len(t, recordedReqs, 2)
+		assert.Equal(t, []interface{}{GitlabVulnerabilityStateDetected, GitlabVulnerabilityStateDismissed}, recordedReqs[0].Variables["states"])
+		assert.Len(t, reports[0].Vulnerabilities, 2)
+	})
+
+	t.Run("empty custom states falls back to default active states", func(t *testing.T) {
+		vulnCalls.Store(0)
+		recordedReqs = nil
+
+		adaptor := NewGitlabAdaptor(
+			WithGitlabInsecureHTTPCredentials(),
+			WithGitlabVulnerabilityStates("  ", ""),
+		)
+		require.NoError(t, adaptor.Login(context.Background(), server.URL, RegistryCredentials{Token: "token"}))
+
+		_, err := adaptor.GetImagesVulnerabilities(context.Background(), images[:1])
+		require.NoError(t, err)
+		require.Len(t, recordedReqs, 2)
+		assert.Equal(t, []interface{}{GitlabVulnerabilityStateDetected, GitlabVulnerabilityStateConfirmed}, recordedReqs[0].Variables["states"])
+	})
+}
+
+func TestGitlabAdaptor_GetImagesVulnerabilities_PreservesScannedStatusForResolvedOrDismissedOnly(t *testing.T) {
+	type graphQLReq struct {
+		Query     string                 `json:"query"`
+		Variables map[string]interface{} `json:"variables"`
+	}
+
+	type findingFixture struct {
+		title    string
+		severity string
+		state    string
+		image    string
+	}
+
+	fixtures := []findingFixture{
+		{
+			title:    "CVE-2025-1001",
+			severity: "HIGH",
+			state:    "DISMISSED",
+			image:    "registry.gitlab.com/group/app:dismissed-only",
+		},
+		{
+			title:    "CVE-2025-1002",
+			severity: "CRITICAL",
+			state:    "RESOLVED",
+			image:    "registry.gitlab.com/group/app:resolved-only",
+		},
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLReq
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "currentUser") {
+			_, _ = w.Write([]byte(`{"data":{"currentUser":{"username":"testuser"}}}`))
+			return
+		}
+		if strings.Contains(req.Query, "ResolveRegistryProject") {
+			fullPath, _ := req.Variables["fullPath"].(string)
+			resp, err := json.Marshal(map[string]any{
+				"data": map[string]any{
+					"project": map[string]any{"fullPath": fullPath},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(resp)
+			return
+		}
+
+		var requestedStates []string
+		if rawStates, ok := req.Variables["states"].([]interface{}); ok {
+			for _, s := range rawStates {
+				if str, ok := s.(string); ok {
+					requestedStates = append(requestedStates, str)
+				}
+			}
+		}
+
+		var nodes []map[string]any
+		for _, f := range fixtures {
+			if len(requestedStates) > 0 && !slicesContains(requestedStates, f.state) {
+				continue
+			}
+			nodes = append(nodes, map[string]any{
+				"title":    f.title,
+				"severity": f.severity,
+				"location": map[string]any{"image": f.image},
+			})
+		}
+
+		resp, err := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"project": map[string]any{
+					"vulnerabilities": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+						"nodes":    nodes,
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		_, _ = w.Write(resp)
+	}))
+	defer server.Close()
+
+	adaptor := NewGitlabAdaptor(WithGitlabInsecureHTTPCredentials())
+	require.NoError(t, adaptor.Login(context.Background(), server.URL, RegistryCredentials{Token: "token"}))
+
+	reports, err := adaptor.GetImagesVulnerabilities(context.Background(), []ContainerImageIdentifier{
+		{Repository: "group/app", Tag: "dismissed-only"},
+		{Repository: "group/app", Tag: "resolved-only"},
+		{Repository: "group/app", Tag: "unscanned-control"},
+	})
+	require.NoError(t, err)
+	require.Len(t, reports, 3)
+
+	assert.Empty(t, reports[0].Vulnerabilities)
+	assert.Equal(t, ScanStatusScanned, reports[0].Status)
+
+	assert.Empty(t, reports[1].Vulnerabilities)
+	assert.Equal(t, ScanStatusScanned, reports[1].Status)
+
+	assert.Empty(t, reports[2].Vulnerabilities)
+	assert.Empty(t, reports[2].Status)
+}
+
+func slicesContains(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
 }
