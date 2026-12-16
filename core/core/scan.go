@@ -1360,7 +1360,7 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 			credsList = append(credsList, resolvedCreds...)
 		}
 
-		if shouldAppendDefaultCreds(credsList, defaultCreds, img, registryMapping) {
+		if shouldAppendDefaultCredsWithSelectorMode(credsList, defaultCreds, img, registryMapping, false) {
 			credsList = append(credsList, defaultCreds)
 		}
 
@@ -1368,6 +1368,7 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 			Image:                   img,
 			Platform:                target.Platform,
 			SkipUnavailablePlatform: target.SkipUnavailable,
+			LiteralImageRef:         true,
 			RegistryCredentials:     credsList,
 			RegistryMapping:         registryMapping,
 		})
@@ -1381,28 +1382,28 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 	return jobs
 }
 
-func shouldAppendDefaultCreds(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, registryMapping map[string]string) bool {
+func shouldAppendDefaultCredsWithSelectorMode(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, registryMapping map[string]string, allowSourceSelectors bool) bool {
 	if defaultCreds.Token == "" && defaultCreds.Username == "" && defaultCreds.Password == "" {
 		return false
 	}
 	if len(credsList) == 0 {
 		return true
 	}
-	if cliCredsFillRegistryGap(credsList, defaultCreds, image) {
+	if cliCredsFillRegistryGapWithSelectorMode(credsList, defaultCreds, image, allowSourceSelectors) {
 		return true
 	}
 	if len(registryMapping) == 0 {
 		return false
 	}
-	mappedImage, matched, err := applyRegistryMapping(image, registryMapping)
+	mappedImage, matched, err := applyRegistryMappingWithSelectorMode(image, registryMapping, allowSourceSelectors)
 	if err != nil || !matched {
 		return false
 	}
-	return cliCredsFillRegistryGap(credsList, defaultCreds, mappedImage)
+	return cliCredsFillRegistryGapWithSelectorMode(credsList, defaultCreds, mappedImage, allowSourceSelectors)
 }
 
-func cliCredsFillRegistryGap(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string) bool {
-	host, ok := imageRegistryHost(image)
+func cliCredsFillRegistryGapWithSelectorMode(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, allowSourceSelectors bool) bool {
+	host, ok := imageRegistryHostWithSelectorMode(image, allowSourceSelectors)
 	if !ok {
 		return false
 	}
@@ -1532,7 +1533,7 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 			}
 			resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, wl, image)...)
 			if len(registryMapping) > 0 {
-				if mappedImage, matched, err := applyRegistryMapping(image, registryMapping); err == nil && matched {
+				if mappedImage, matched, err := applyWorkloadRegistryMapping(image, registryMapping); err == nil && matched {
 					resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, wl, mappedImage)...)
 				}
 			}

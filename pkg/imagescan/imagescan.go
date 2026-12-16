@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -50,6 +51,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	containerregistryV1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	containerregistryV1Types "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/hashicorp/go-getter"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -630,6 +632,10 @@ var registryBaseTransport = func() *http.Transport {
 	return http.DefaultTransport.(*http.Transport).Clone()
 }
 
+var hostArch = func() string {
+	return runtime.GOARCH
+}
+
 // provideFromRegistryWithGuard pulls a remote registry image using a
 // scanner-owned httpsOnlyAuthTransport (without mutating http.DefaultTransport)
 // and catalogs packages via Syft with full context cancellation support.
@@ -639,12 +645,19 @@ func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds R
 		return nil, pkg.Context{}, nil, fmt.Errorf("invalid registry reference %q: %w", userInput, err)
 	}
 
-	var platform *image.Platform
+	var explicitPlatform *image.Platform
 	if options.Platform != "" {
-		platform, err = image.NewPlatform(options.Platform)
+		explicitPlatform, err = image.NewPlatform(options.Platform)
 		if err != nil {
 			return nil, pkg.Context{}, nil, err
 		}
+	}
+	fetchPlatform := explicitPlatform
+	if fetchPlatform == nil {
+		// Mirror stereoscope's oci.defaultPlatformIfNil: resolve multi-arch indexes
+		// to the host architecture under linux, then clear the default below for
+		// single-manifest images so they never fail with a host-arch mismatch.
+		fetchPlatform, _ = image.NewPlatform(fmt.Sprintf("linux/%s", hostArch()))
 	}
 
 	regOpts := getRegistryOptions(creds, keychain)
@@ -669,11 +682,11 @@ func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds R
 	} else {
 		remoteOpts = append(remoteOpts, remote.WithAuthFromKeychain(authn.DefaultKeychain))
 	}
-	if platform != nil {
+	if fetchPlatform != nil {
 		remoteOpts = append(remoteOpts, remote.WithPlatform(containerregistryV1.Platform{
-			OS:           platform.OS,
-			Architecture: platform.Architecture,
-			Variant:      platform.Variant,
+			OS:           fetchPlatform.OS,
+			Architecture: fetchPlatform.Architecture,
+			Variant:      fetchPlatform.Variant,
 		}))
 	}
 
@@ -681,16 +694,34 @@ func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds R
 	if err != nil {
 		return nil, pkg.Context{}, nil, err
 	}
+	if explicitPlatform == nil {
+		switch descriptor.MediaType {
+		case containerregistryV1Types.OCIManifestSchema1, containerregistryV1Types.DockerManifestSchema1, containerregistryV1Types.DockerManifestSchema1Signed, containerregistryV1Types.DockerManifestSchema2:
+			fetchPlatform = nil
+			descriptor.Platform = nil
+		}
+	}
 	v1Img, err := descriptor.Image()
-	if err != nil {
+	if errors.Is(err, remote.ErrSchema1) {
+		if fetchPlatform != nil {
+			descriptor.Platform = &containerregistryV1.Platform{
+				Architecture: fetchPlatform.Architecture,
+				OS:           fetchPlatform.OS,
+			}
+		}
+		v1Img, err = descriptor.Schema1()
+		if err != nil {
+			return nil, pkg.Context{}, nil, fmt.Errorf("failed to get image from registry (schemav1 fallback): %w", err)
+		}
+	} else if err != nil {
 		return nil, pkg.Context{}, nil, err
 	}
-	if platform != nil {
+	if explicitPlatform != nil {
 		cfgFile, cfgErr := v1Img.ConfigFile()
 		if cfgErr != nil {
 			return nil, pkg.Context{}, nil, fmt.Errorf("failed to get image config from registry: %w", cfgErr)
 		}
-		if err := validateRequestedPlatform(platform, cfgFile.OS, cfgFile.Architecture, cfgFile.Variant); err != nil {
+		if err := validateRequestedPlatform(explicitPlatform, cfgFile.OS, cfgFile.Architecture, cfgFile.Variant); err != nil {
 			return nil, pkg.Context{}, nil, err
 		}
 	}
@@ -711,10 +742,10 @@ func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds R
 	if manifestBytes, mErr := v1Img.RawManifest(); mErr == nil {
 		metadata = append(metadata, image.WithManifest(manifestBytes))
 	}
-	if platform != nil {
+	if fetchPlatform != nil {
 		metadata = append(metadata,
-			image.WithArchitecture(platform.Architecture, platform.Variant),
-			image.WithOS(platform.OS),
+			image.WithArchitecture(fetchPlatform.Architecture, fetchPlatform.Variant),
+			image.WithOS(fetchPlatform.OS),
 		)
 	}
 
@@ -725,7 +756,7 @@ func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds R
 
 	src := stereoscopesource.New(img, stereoscopesource.ImageConfig{
 		Reference:       userInput,
-		Platform:        platform,
+		Platform:        fetchPlatform,
 		RegistryOptions: regOpts,
 	})
 	defer func() {
@@ -874,7 +905,7 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 		pkgContext pkg.Context
 		syftSBOM   *sbom.SBOM
 	)
-	if len(s.sources) > 0 {
+	if len(s.sources) > 0 || options.LiteralImageRef {
 		packages, pkgContext, syftSBOM, err = provideFromRegistryWithGuard(ctx, userInput, creds, options, s.keychain)
 	} else {
 		packages, pkgContext, syftSBOM, err = pkg.Provide(userInput, getProviderConfig(creds, s.sources, options, s.keychain))
@@ -1327,6 +1358,17 @@ func NewScanServiceWithMatchersAndSources(distCfg distribution.Config, installCf
 		sources:            sources,
 		keychain:           newRegistryKeychain(),
 	}, nil
+}
+
+// NewScanServiceWithVulnerabilityProvider creates a Service backed by a caller-supplied
+// vulnerability provider while wiring the standard VEX client and registry keychain.
+func NewScanServiceWithVulnerabilityProvider(vp vulnerability.Provider, useDefaultMatchers bool) *Service {
+	return &Service{
+		vp:                 vp,
+		useDefaultMatchers: useDefaultMatchers,
+		vexClient:          NewVexClient(),
+		keychain:           newRegistryKeychain(),
+	}
 }
 
 // wrapDBLoadError adds a hint when the database update was skipped and the

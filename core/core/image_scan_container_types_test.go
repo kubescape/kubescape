@@ -2,8 +2,16 @@ package core
 
 import (
 	"context"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
+	grypepkg "github.com/anchore/grype/grype/pkg"
+	"github.com/anchore/grype/grype/vulnerability"
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -334,9 +342,9 @@ func TestBuildWorkloadImageScanJobsCoversAllContainerTypes(t *testing.T) {
 
 	// One job per image, ordered by image reference.
 	assert.Equal(t, []ImageScanJob{
-		{Image: containerTypesRegularImage, RegistryCredentials: []imagescan.RegistryCredentials{}, RegistryMapping: registryMapping},
-		{Image: containerTypesInitImage, RegistryCredentials: []imagescan.RegistryCredentials{}, RegistryMapping: registryMapping},
-		{Image: containerTypesEphemeralImage, RegistryCredentials: []imagescan.RegistryCredentials{}, RegistryMapping: registryMapping},
+		{Image: containerTypesRegularImage, LiteralImageRef: true, RegistryCredentials: []imagescan.RegistryCredentials{}, RegistryMapping: registryMapping},
+		{Image: containerTypesInitImage, LiteralImageRef: true, RegistryCredentials: []imagescan.RegistryCredentials{}, RegistryMapping: registryMapping},
+		{Image: containerTypesEphemeralImage, LiteralImageRef: true, RegistryCredentials: []imagescan.RegistryCredentials{}, RegistryMapping: registryMapping},
 	}, jobs)
 }
 
@@ -556,5 +564,199 @@ func TestBuildWorkloadImageScanJobsRegistryMappingCredentials(t *testing.T) {
 		}, cliIndexDocker, dockerMapping)
 		require.Len(t, jobsWithDockerSecret, 1)
 		assert.Len(t, jobsWithDockerSecret[0].RegistryCredentials, 2)
+	})
+}
+
+func TestWorkloadRegistryMappingAndSecrets_SelectorNamedImages(t *testing.T) {
+	const mirrorHost = "mirror.example.com"
+	mapping := map[string]string{"docker.io": mirrorHost}
+
+	pod := newContainerTypesPod(containerTypesPodSpec{
+		name:       "ci-runner",
+		pullSecret: "mirror-pull",
+		regular:    []string{"registry:2", "docker:27-dind", "dir:1.0"},
+	})
+	secret := newContainerTypesSecret("mirror-pull",
+		containerTypesAuth(mirrorHost+"/library/registry", "registry-secret-user")+","+
+			containerTypesAuth(mirrorHost+"/library/docker", "docker-secret-user"),
+	)
+	k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(secret)}
+	scanData := cautils.NewOPASessionObjMock()
+	scanData.AllResources[pod.GetID()] = pod
+
+	targets, imageToCreds, errs := collectImageScanTargetsWithMapping(
+		cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "", mapping,
+	)
+	require.Empty(t, errs)
+	assert.Equal(t, []imagescan.RegistryCredentials{{
+		Authority: mirrorHost,
+		Username:  "registry-secret-user",
+		Password:  containerTypesPlaceholderPassword,
+	}}, imageToCreds["registry:2"])
+	assert.Equal(t, []imagescan.RegistryCredentials{{
+		Authority: mirrorHost,
+		Username:  "docker-secret-user",
+		Password:  containerTypesPlaceholderPassword,
+	}}, imageToCreds["docker:27-dind"])
+
+	cliMirrorCreds := imagescan.RegistryCredentials{
+		Authority: mirrorHost,
+		Username:  "cli-dir-user",
+		Password:  containerTypesPlaceholderPassword,
+	}
+	jobs := buildWorkloadImageScanJobs(targets, imageToCreds, cliMirrorCreds, mapping)
+	require.Len(t, jobs, 3)
+
+	dnsErr := &net.DNSError{Err: "no such host", Name: "docker.io"}
+	svc := &workloadSelectorMirrorScanService{
+		resolutionErr: map[string]error{
+			"registry:2":     dnsErr,
+			"docker:27-dind": dnsErr,
+			"dir:1.0":        dnsErr,
+		},
+		expectedCreds: map[string]string{
+			mirrorHost + "/library/registry:2":     "registry-secret-user",
+			mirrorHost + "/library/docker:27-dind": "docker-secret-user",
+			mirrorHost + "/library/dir:1.0":        "cli-dir-user",
+		},
+	}
+
+	orchestrator := NewImageScanOrchestrator(svc, 1)
+	results := orchestrator.ScanImages(context.Background(), jobs)
+	require.Len(t, results, 3)
+	for _, res := range results {
+		require.NoError(t, res.Error, "workload image %q should fall back cleanly to mirror", res.Image)
+		require.NotNil(t, res.ScanData)
+		assert.Equal(t, res.Image, res.ScanData.RequestedImage)
+		assert.Contains(t, res.ScanData.Image, mirrorHost+"/library/")
+	}
+}
+
+type workloadSelectorMirrorScanService struct {
+	resolutionErr map[string]error
+	expectedCreds map[string]string
+}
+
+func (s *workloadSelectorMirrorScanService) Scan(_ context.Context, img string, creds imagescan.RegistryCredentials, _, _ []string) (*cautils.ImageScanData, error) {
+	if err, ok := s.resolutionErr[img]; ok {
+		return nil, err
+	}
+	wantUser, ok := s.expectedCreds[img]
+	if !ok {
+		return nil, assert.AnError
+	}
+	if creds.Authority != "mirror.example.com" || creds.Username != wantUser {
+		return nil, assert.AnError
+	}
+	return &cautils.ImageScanData{Image: img}, nil
+}
+
+type stubCoreVulnProvider struct{}
+
+func (stubCoreVulnProvider) PackageSearchNames(grypepkg.Package) []string { return nil }
+func (stubCoreVulnProvider) FindVulnerabilities(...vulnerability.Criteria) ([]vulnerability.Vulnerability, error) {
+	return nil, nil
+}
+func (stubCoreVulnProvider) VulnerabilityMetadata(vulnerability.Reference) (*vulnerability.Metadata, error) {
+	return nil, nil
+}
+func (stubCoreVulnProvider) Close() error { return nil }
+
+type recordingLiteralOptionsScanService struct {
+	recorded []imagescan.ScanOptions
+}
+
+func (s *recordingLiteralOptionsScanService) Scan(context.Context, string, imagescan.RegistryCredentials, []string, []string) (*cautils.ImageScanData, error) {
+	return nil, assert.AnError
+}
+
+func (s *recordingLiteralOptionsScanService) ScanWithOptions(_ context.Context, img string, _ imagescan.RegistryCredentials, _, _ []string, options imagescan.ScanOptions) (*cautils.ImageScanData, error) {
+	s.recorded = append(s.recorded, options)
+	return &cautils.ImageScanData{Image: img}, nil
+}
+
+func TestWorkloadLiteralImageRefThroughRealScanner(t *testing.T) {
+	t.Run("ImageScanOrchestrator propagates LiteralImageRef=true to ScanWithOptions even without Platform", func(t *testing.T) {
+		for _, img := range []string{"sbom:1.0", "dir:1.0"} {
+			targets := mapset.NewSet(ImageScanTarget{Image: img})
+			jobs := buildWorkloadImageScanJobs(targets, nil, imagescan.RegistryCredentials{}, nil)
+			require.Len(t, jobs, 1)
+			assert.True(t, jobs[0].LiteralImageRef)
+
+			recSvc := &recordingLiteralOptionsScanService{}
+			orchestrator := NewImageScanOrchestrator(recSvc, 1)
+			results := orchestrator.ScanImages(context.Background(), jobs)
+			require.Len(t, results, 1)
+			require.NoError(t, results[0].Error)
+			require.Equal(t, []imagescan.ScanOptions{{Platform: "", LiteralImageRef: true}}, recSvc.recorded)
+		}
+	})
+
+	// Test the core/core -> imagescan.Service -> Grype boundary directly with a real
+	// *imagescan.Service for both missing and existing local SBOM files.
+	realSvc := imagescan.NewScanServiceWithVulnerabilityProvider(stubCoreVulnProvider{}, true)
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t.Run("missing local file reaches Grype when selectors enabled but bypasses Grype when LiteralImageRef=true", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		origWD, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(tmpDir))
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		_, cliErr := scanTargetForPlatform(cancelledCtx, realSvc, "sbom:1.0", imagescan.RegistryCredentials{}, nil, nil, "", true)
+		require.Error(t, cliErr)
+		assert.ErrorIs(t, cliErr, os.ErrNotExist, "CLI selector mode should reach Grype syftSBOMProvider and fail opening missing 1.0")
+
+		_, workloadErr := scanTargetForPlatform(cancelledCtx, realSvc, "sbom:1.0", imagescan.RegistryCredentials{}, nil, nil, "", false)
+		require.Error(t, workloadErr)
+		assert.ErrorIs(t, workloadErr, context.Canceled, "workload literal mode must bypass Grype syftSBOMProvider and hit registry provider")
+		assert.NotErrorIs(t, workloadErr, os.ErrNotExist)
+	})
+
+	t.Run("existing local SBOM file is read when selectors enabled but never read when LiteralImageRef=true", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sbomFile := filepath.Join(tmpDir, "1.0")
+		localSBOM := `{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "components": [
+    {
+      "type": "library",
+      "name": "local-sbom-package",
+      "version": "9.9.9",
+      "purl": "pkg:golang/example.com/local-sbom-package@9.9.9"
+    }
+  ]
+}`
+		require.NoError(t, os.WriteFile(sbomFile, []byte(localSBOM), 0o600))
+		origWD, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(tmpDir))
+		// Registered after t.TempDir() so LIFO cleanup restores WD and collects any
+		// unclosed *os.File opened by Grype's syftSBOMProvider before TempDir RemoveAll (Windows).
+		t.Cleanup(func() {
+			_ = os.Chdir(origWD)
+			for i := 0; i < 10; i++ {
+				runtime.GC()
+				if err := os.Remove(sbomFile); err == nil || errors.Is(err, os.ErrNotExist) {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+
+		cliData, cliErr := scanTargetForPlatform(cancelledCtx, realSvc, "sbom:1.0", imagescan.RegistryCredentials{}, nil, nil, "", true)
+		require.NoError(t, cliErr)
+		require.NotNil(t, cliData)
+		require.Len(t, cliData.Packages, 1)
+		assert.Equal(t, "local-sbom-package", cliData.Packages[0].Name)
+		cliData = nil
+
+		workloadData, workloadErr := scanTargetForPlatform(cancelledCtx, realSvc, "sbom:1.0", imagescan.RegistryCredentials{}, nil, nil, "", false)
+		assert.Nil(t, workloadData)
+		require.ErrorIs(t, workloadErr, context.Canceled, "workload literal mode must ignore existing local file 1.0 and hit registry provider")
 	})
 }
