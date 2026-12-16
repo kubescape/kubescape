@@ -30,6 +30,10 @@ on:
         description: 'Skip the build, e.g. for a PR that changes no code'
         type: boolean
         default: false
+      CHECK_WINDOWS_WORKFLOW:
+        description: 'Run Windows tests when the scanner workflow changes'
+        type: boolean
+        default: false
 jobs:
   unit-tests:
     if: ${{ github.actor != 'kubescape' && !inputs.SKIP }}
@@ -89,7 +93,7 @@ jobs:
           only-new-issues: true
 
   windows-tests:
-    if: ${{ github.actor != 'kubescape' && !inputs.SKIP }}
+    if: ${{ github.actor != 'kubescape' && (!inputs.SKIP || inputs.CHECK_WINDOWS_WORKFLOW) }}
     name: Windows core tests
     runs-on: windows-latest
     timeout-minutes: 20
