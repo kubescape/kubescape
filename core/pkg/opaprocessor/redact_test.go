@@ -549,3 +549,67 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 	redactCommandLine(command, args)
 	assert.Equal(t, []string{"XXXXXX", "-Q", "SELECT 1"}, args)
 }
+
+func TestRemoveData_RedactsVolumeSecrets(t *testing.T) {
+	obj := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "app"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{map[string]any{"name": "app", "image": "app:1"}},
+					"volumes": []any{
+						map[string]any{"name": "src", "gitRepo": map[string]any{"repository": "https://bot:" + fake + "@git.example.com/org/app.git"}},
+						map[string]any{"name": "share", "flexVolume": map[string]any{
+							"driver":  "example.com/cifs",
+							"options": map[string]any{"username": "svc", "password": fake, "readonly": "true"},
+						}},
+						map[string]any{"name": "data", "emptyDir": map[string]any{}},
+					},
+				},
+			},
+		},
+	}
+	w := workloadinterface.NewWorkloadObj(obj)
+	removeData(w)
+
+	raw, ok := workloadinterface.InspectMap(w.GetObject(), "spec", "template", "spec", "volumes")
+	require.True(t, ok)
+	volumes := raw.([]any)
+	require.Len(t, volumes, 3)
+	assert.Equal(t, "https://bot:XXXXXX@git.example.com/org/app.git", volumes[0].(map[string]any)["gitRepo"].(map[string]any)["repository"])
+	assert.Equal(t, map[string]any{"username": "svc", "password": "XXXXXX", "readonly": "true"}, volumes[1].(map[string]any)["flexVolume"].(map[string]any)["options"])
+	assert.Equal(t, map[string]any{"name": "data", "emptyDir": map[string]any{}}, volumes[2])
+}
+
+// A PodTemplate keeps its pod spec at template.spec, and a password option
+// spelled like a boolean is still a password.
+func TestRemoveData_RedactsPodTemplateVolumeSecrets(t *testing.T) {
+	obj := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "PodTemplate",
+		"metadata":   map[string]any{"name": "app"},
+		"template": map[string]any{
+			"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "app", "image": "app:1"}},
+				"volumes": []any{
+					map[string]any{"name": "src", "gitRepo": map[string]any{"repository": "https://bot:" + fake + "@git.example.com/org/app.git"}},
+					map[string]any{"name": "share", "flexVolume": map[string]any{
+						"driver":  "example.com/cifs",
+						"options": map[string]any{"username": "svc", "password": "true", "token": "false", "readonly": "false"},
+					}},
+				},
+			},
+		},
+	}
+	w := workloadinterface.NewWorkloadObj(obj)
+	removeData(w)
+
+	raw, ok := workloadinterface.InspectMap(w.GetObject(), "template", "spec", "volumes")
+	require.True(t, ok)
+	volumes := raw.([]any)
+	require.Len(t, volumes, 2)
+	assert.Equal(t, "https://bot:XXXXXX@git.example.com/org/app.git", volumes[0].(map[string]any)["gitRepo"].(map[string]any)["repository"])
+	assert.Equal(t, map[string]any{"username": "svc", "password": "XXXXXX", "token": "XXXXXX", "readonly": "false"}, volumes[1].(map[string]any)["flexVolume"].(map[string]any)["options"])
+}

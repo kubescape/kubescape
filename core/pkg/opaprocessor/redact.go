@@ -583,3 +583,31 @@ func redactAnnotations(workload workloadinterface.IWorkload) {
 		}
 	}
 }
+
+// redactVolumes masks the inline credentials a pod volume can carry: the
+// password in a gitRepo volume's URL and the secret-named options of a
+// flexVolume, such as a CIFS driver's password. The options are strings, so
+// a "true" or "false" password is masked too.
+func redactVolumes(workload workloadinterface.IWorkload) {
+	raw, ok := workloadinterface.InspectMap(workload.GetObject(), append(podSpecPath(workload.GetKind()), "volumes")...)
+	if !ok {
+		return
+	}
+	volumes, _ := raw.([]any)
+	for _, v := range volumes {
+		volume, _ := v.(map[string]any)
+		if gitRepo, ok := volume["gitRepo"].(map[string]any); ok {
+			if repository, ok := gitRepo["repository"].(string); ok {
+				gitRepo["repository"] = redactURLPasswords(repository)
+			}
+		}
+		if flexVolume, ok := volume["flexVolume"].(map[string]any); ok {
+			options, _ := flexVolume["options"].(map[string]any)
+			for key, value := range options {
+				if s, ok := value.(string); ok && s != "" && isSecretName(key) {
+					options[key] = redactedValue
+				}
+			}
+		}
+	}
+}
