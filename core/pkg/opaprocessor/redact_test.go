@@ -366,6 +366,48 @@ func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
 	}
 }
 
+func TestRedactAnnotations_URLPasswords(t *testing.T) {
+	obj := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": map[string]any{
+			"name": "app",
+			"annotations": map[string]any{
+				"example.com/git-repo":                 "https://bot:" + fake + "@git.example.com/org/app.git",
+				"nginx.ingress.kubernetes.io/auth-url": "https://user:" + fake + "@auth.example.com/check",
+				"example.com/docs":                     "https://example.com/docs",
+				"example.com/owner":                    "team-a",
+				"example.com/at-user":                  "https://alice@example.com:" + fake + "@git.example.com/org/app.git",
+				"example.com/config":                   `{"url":"https://user:` + fake + `@host","email":"admin@example.com"}`,
+				"example.com/quote":                    "https://user:pa'" + fake + "@host/repo",
+				"example.com/list":                     `["https://example.com","admin@example.com"]`,
+			},
+		},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"annotations": map[string]any{"example.com/mirror": "https://" + fake + "@git.example.com/org/app.git"},
+				},
+			},
+		},
+	}
+	w := workloadinterface.NewWorkloadObj(obj)
+	redactAnnotations(w)
+
+	annotations := w.GetAnnotations()
+	assert.Equal(t, "https://bot:XXXXXX@git.example.com/org/app.git", annotations["example.com/git-repo"])
+	assert.Equal(t, "https://user:XXXXXX@auth.example.com/check", annotations["nginx.ingress.kubernetes.io/auth-url"])
+	assert.Equal(t, "https://example.com/docs", annotations["example.com/docs"])
+	assert.Equal(t, "team-a", annotations["example.com/owner"])
+	assert.Equal(t, "https://XXXXXX@example.com:XXXXXX@git.example.com/org/app.git", annotations["example.com/at-user"])
+	assert.Equal(t, `{"url":"https://user:XXXXXX@host","email":"admin@example.com"}`, annotations["example.com/config"])
+	assert.Equal(t, "https://user:XXXXXX@host/repo", annotations["example.com/quote"])
+	assert.Equal(t, `["https://example.com","admin@example.com"]`, annotations["example.com/list"])
+	templateAnnotations, ok := workloadinterface.InspectMap(w.GetObject(), "spec", "template", "metadata", "annotations")
+	require.True(t, ok)
+	assert.Equal(t, "https://XXXXXX@git.example.com/org/app.git", templateAnnotations.(map[string]any)["example.com/mirror"])
+}
+
 func TestIsSecretName_AnnotationNames(t *testing.T) {
 	for _, name := range []string{"db-pass", "pwd", "auth", "connection-string", "passphrase"} {
 		assert.True(t, isSecretName(name), name)
