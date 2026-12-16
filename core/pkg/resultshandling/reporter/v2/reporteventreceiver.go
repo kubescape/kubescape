@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"time"
@@ -190,6 +191,11 @@ func (report *ReportEventReceiver) setResults(ctx context.Context, reportObj *re
 }
 
 func (report *ReportEventReceiver) setResultsFromCatalog(ctx context.Context, reportObj *reporthandlingv2.PostureReport, results map[string]resourcesresults.Result, catalog cautils.ResourceCatalog, resourcesSource map[string]reporthandling.Source, prioritizedResources map[string]prioritization.PrioritizedResource, counter, reportCounter *int) error {
+	itemLimit, err := reportItemLimit(reportObj)
+	if err != nil {
+		return fmt.Errorf("size posture report envelope: %w", err)
+	}
+
 	// Chunk boundaries depend on iteration order, so keep the input order stable.
 	resourceIDs := make([]string, 0, len(results))
 	for resourceID := range results {
@@ -232,7 +238,7 @@ func (report *ReportEventReceiver) setResultsFromCatalog(ctx context.Context, re
 			continue
 		}
 
-		if *counter+encodedSize >= MAX_REPORT_SIZE && (len(reportObj.Results) > 0 || len(reportObj.Resources) > 0) {
+		if *counter+encodedSize+1 >= itemLimit && (len(reportObj.Results) > 0 || len(reportObj.Resources) > 0) {
 
 			// send report
 			if err := report.sendReport(ctx, reportObj, *reportCounter, false); err != nil {
@@ -248,7 +254,7 @@ func (report *ReportEventReceiver) setResultsFromCatalog(ctx context.Context, re
 			*counter = 0
 		}
 
-		*counter += encodedSize
+		*counter += encodedSize + 1
 		reportObj.Results = append(reportObj.Results, v)
 	}
 	return nil
@@ -262,6 +268,11 @@ func (report *ReportEventReceiver) setResourcesFromCatalog(ctx context.Context, 
 	if catalog == nil {
 		return nil
 	}
+	itemLimit, err := reportItemLimit(reportObj)
+	if err != nil {
+		return fmt.Errorf("size posture report envelope: %w", err)
+	}
+
 	// Chunk boundaries depend on iteration order, so keep the input order stable.
 	resourceIDs := catalog.ListIDs()
 	sort.Strings(resourceIDs)
@@ -297,7 +308,7 @@ func (report *ReportEventReceiver) setResourcesFromCatalog(ctx context.Context, 
 			continue
 		}
 
-		if *counter+encodedSize >= MAX_REPORT_SIZE && len(reportObj.Resources) > 0 {
+		if *counter+encodedSize+1 >= itemLimit && len(reportObj.Resources) > 0 {
 
 			// send report
 			if err := report.sendReport(ctx, reportObj, *reportCounter, false); err != nil {
@@ -313,10 +324,25 @@ func (report *ReportEventReceiver) setResourcesFromCatalog(ctx context.Context, 
 			*counter = 0
 		}
 
-		*counter += encodedSize
+		*counter += encodedSize + 1
 		reportObj.Resources = append(reportObj.Resources, *resource)
 	}
 	return nil
+}
+
+// reportItemLimit reserves the report envelope once per collection. The
+// largest page number and false final flag cover every page. Empty arrays
+// are omitted by PostureReport, so reserve both field wrappers separately.
+func reportItemLimit(report *reporthandlingv2.PostureReport) (int, error) {
+	envelope := *report
+	envelope.Resources = nil
+	envelope.Results = nil
+	envelope.PaginationInfo = apis.PaginationMarks{ReportNumber: math.MaxInt}
+	size, err := encodedJSONSize(&envelope)
+	if err != nil {
+		return 0, err
+	}
+	return MAX_REPORT_SIZE - size - len(`,"resources":[],"results":[]`), nil
 }
 
 // countingWriter counts bytes written without retaining or allocating an output buffer.
