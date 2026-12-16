@@ -11,9 +11,10 @@ import (
 const redactedValue = "XXXXXX"
 
 var (
-	// Short names like pass, pwd, auth and bearer count only as the last part
-	// of a name, so --db-pass is a secret but --bypass and --auth-mode are not.
-	secretNamePattern = regexp.MustCompile(`password|passwd|passphrase|secret|token|api[-_.]?key|access[-_.]?key|private[-_.]?key|credential|connection[-_.]?string|(^|[-_.])(pass|pwd|auth|bearer)$`)
+	// Short names like pass, pwd, auth, bearer and dsn count only as the last
+	// part of a name, so --db-pass is a secret but --bypass, --auth-mode and
+	// --readSnapshot are not.
+	secretNamePattern = regexp.MustCompile(`password|passwd|passphrase|secret|token|api[-_.]?key|access[-_.]?key|private[-_.]?key|credential|connection[-_.]?string|(^|[-_.])(pass|pwd|auth|bearer|dsn)$`)
 
 	// Names like --token-auth-file or --tls-secret-name carry a path, a
 	// setting or a reference, not the secret itself.
