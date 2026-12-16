@@ -50,6 +50,7 @@ jobs:
         outputs:
             # A skipped or failed filter counts as a code change, so nothing is skipped by mistake.
             code: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.code == 'true' }}
+            scanner_workflow: ${{ steps.filter.outputs.scanner_workflow }}
         steps:
             - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
               id: filter
@@ -69,6 +70,8 @@ jobs:
                           - "!docs/*"
                           - "!build/*"
                           - "!.github/*"
+                      scanner_workflow:
+                          - ".github/workflows/{00-pr-scanner,a-pr-scanner}.yaml"
 
     pr-scanner:
         needs: changes
@@ -96,6 +99,7 @@ jobs:
             CGO_ENABLED: 0
             GO111MODULE: ""
             SKIP: ${{ needs.changes.outputs.code != 'true' }}
+            CHECK_WINDOWS_WORKFLOW: ${{ needs.changes.outputs.scanner_workflow == 'true' }}
         secrets: inherit
 
     wf-preparation:
