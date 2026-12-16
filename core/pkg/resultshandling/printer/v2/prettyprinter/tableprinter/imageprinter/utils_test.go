@@ -395,6 +395,29 @@ func TestSummaryHasVEX(t *testing.T) {
 	assert.True(t, summaryHasVEX(ImageScanSummary{CVEs: []CVE{{ID: "CVE-1", VexJustification: "component_not_present"}}}))
 }
 
+func TestGenerateRow_CaseInsensitiveFixedState(t *testing.T) {
+	fixedRow := rowToStrings(generateRow(CVE{
+		Severity:    "High",
+		ID:          "CVE-2026-0001",
+		Package:     "openssl",
+		Version:     "3.0.0",
+		FixedState:  " Fixed ",
+		FixVersions: []string{"3.0.1", "3.0.2"},
+		Image:       "nginx:1.25",
+	}))
+	assert.Equal(t, "3.0.1,3.0.2", fixedRow[imageColumnFixedIn])
+
+	wontFixRow := rowToStrings(generateRow(CVE{
+		Severity:   "Low",
+		ID:         "CVE-2026-0002",
+		Package:    "zlib",
+		Version:    "1.2.11",
+		FixedState: " Wont-Fix ",
+		Image:      "nginx:1.25",
+	}))
+	assert.Equal(t, "Wont-Fix", wontFixRow[imageColumnFixedIn])
+}
+
 func rowToStrings(row []interface{}) []string {
 	out := make([]string, 0, len(row))
 	for _, cell := range row {
