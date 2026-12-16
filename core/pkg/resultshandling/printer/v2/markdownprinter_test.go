@@ -1344,3 +1344,29 @@ func TestMarkdownPrinter_ImageNilSeverityAndPackageEntries(t *testing.T) {
 	})
 	assert.Contains(t, pkgBuf.String(), "| openssl | 3.0.0 | 10 |")
 }
+
+func TestMarkdownPrinter_CaseInsensitiveFixedStateAndPackageSeverity(t *testing.T) {
+	assert.Equal(t, "1.2.3", mdFixedIn(imageprinter.CVE{FixedState: "Fixed", FixVersions: []string{"1.2.3"}}))
+	assert.Equal(t, "fixed", mdFixedIn(imageprinter.CVE{FixedState: " fixed "}))
+	assert.Equal(t, "Wont-Fix", mdFixedIn(imageprinter.CVE{FixedState: "Wont-Fix"}))
+
+	packages := map[string]*imageprinter.PackageScore{
+		"curl@8.0.0": {
+			Name:    "curl",
+			Version: "8.0.0",
+			Score:   10,
+			MapSeverityToCVEsNumber: map[string]int{
+				" critical ": 2,
+				"high":       1,
+				"MEDIUM":     3,
+				" low ":      4,
+				"Negligible": 1,
+				"unknown":    2,
+			},
+		},
+	}
+
+	var buf strings.Builder
+	require.NoError(t, mdWriteImagePackageSummary(&buf, packages))
+	assert.Contains(t, buf.String(), "| curl | 8.0.0 | 10 | 2 | 1 | 3 | 4 | 3 |")
+}

@@ -363,15 +363,16 @@ func mdWriteImagePackageSummary(w io.Writer, packages map[string]*imageprinter.P
 	ew.printf("| Package | Version | Score | Critical | High | Medium | Low | Unknown |\n")
 	ew.printf("|---|---|---:|---:|---:|---:|---:|---:|\n")
 	for _, pkg := range mdSortedImagePackages(packages) {
+		critical, high, medium, low, unknown := mdPackageSeverityCounts(pkg.MapSeverityToCVEsNumber)
 		ew.printf("| %s | %s | %d | %d | %d | %d | %d | %d |\n",
 			mdEscapeCell(pkg.Name),
 			mdEscapeCell(pkg.Version),
 			pkg.Score,
-			pkg.MapSeverityToCVEsNumber["Critical"],
-			pkg.MapSeverityToCVEsNumber["High"],
-			pkg.MapSeverityToCVEsNumber["Medium"],
-			pkg.MapSeverityToCVEsNumber["Low"],
-			mdUnknownSeverityCount(pkg.MapSeverityToCVEsNumber),
+			critical,
+			high,
+			medium,
+			low,
+			unknown,
 		)
 	}
 	ew.printf("\n")
@@ -442,31 +443,39 @@ func mdSortedImagePackages(packages map[string]*imageprinter.PackageScore) []*im
 	return out
 }
 
-func mdUnknownSeverityCount(counts map[string]int) int {
-	known := map[string]struct{}{
-		"Critical": {},
-		"High":     {},
-		"Medium":   {},
-		"Low":      {},
-	}
-	total := 0
+func mdPackageSeverityCounts(counts map[string]int) (critical, high, medium, low, unknown int) {
 	for severity, count := range counts {
-		if _, ok := known[severity]; !ok {
-			total += count
+		switch strings.ToLower(strings.TrimSpace(severity)) {
+		case "critical":
+			critical += count
+		case "high":
+			high += count
+		case "medium":
+			medium += count
+		case "low":
+			low += count
+		default:
+			unknown += count
 		}
 	}
-	return total
+	return critical, high, medium, low, unknown
+}
+
+func mdUnknownSeverityCount(counts map[string]int) int {
+	_, _, _, _, unknown := mdPackageSeverityCounts(counts)
+	return unknown
 }
 
 func mdFixedIn(cve imageprinter.CVE) string {
-	switch cve.FixedState {
-	case string(v5.FixedState):
+	trimmed := strings.TrimSpace(cve.FixedState)
+	switch strings.ToLower(trimmed) {
+	case strings.ToLower(string(v5.FixedState)):
 		if len(cve.FixVersions) == 0 {
 			return "fixed"
 		}
 		return strings.Join(cve.FixVersions, ", ")
-	case string(v5.WontFixState):
-		return cve.FixedState
+	case strings.ToLower(string(v5.WontFixState)):
+		return trimmed
 	default:
 		return ""
 	}
