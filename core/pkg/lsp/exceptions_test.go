@@ -1506,9 +1506,7 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 
 		// Compact array followed by mostly CRLF lines and 5 lone LF lines in trailing JSON whitespace.
 		mixedText := "[{}]\r\n\r\n\r\n\n\n\n\n\n"
-		uniformCRLFText := strings.ReplaceAll(mixedText, "\n", "\r\n")
-		// Wait: ReplaceAll turned existing "\r\n" into "\r\r\n" if done naively, so build explicitly:
-		uniformCRLFText = "[{}]\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
+		uniformCRLFText := "[{}]\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
 
 		updatedMixed, added, err := appendExceptionEntry([]byte(mixedText), finding)
 		require.NoError(t, err)
@@ -1642,6 +1640,20 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		})
 		require.Nil(t, overResp["error"])
 		assert.Empty(t, overResp["result"], "open UTF-16 buffer must still be bounded by UTF-16 size even after disk encoding changes to UTF-8")
+
+		// A didSave without text whose buffer still differs from the externally replaced
+		// UTF-8 disk file must keep the conservative size fallback instead of overwriting
+		// the open-time encoding baseline.
+		s.notify("textDocument/didSave", map[string]any{
+			"textDocument": map[string]any{"uri": uriFromPath(exceptionsPath)},
+		})
+		afterDidSaveResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, afterDidSaveResp["error"])
+		assert.Empty(t, afterDidSaveResp["result"], "mismatched didSave must preserve conservative encoding bound for dirty open buffer")
 	})
 }
 
