@@ -255,7 +255,7 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 	if err != nil {
 		return nil, mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubescape storage: %v", err), nil)
 	}
-	k8sClient, err := ksServer.getK8sClient()
+	k8sClient, err := ksServer.getDynamicK8sClient()
 	if err != nil {
 		return nil, mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 	}

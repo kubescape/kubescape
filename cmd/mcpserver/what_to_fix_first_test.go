@@ -8,9 +8,12 @@ import (
 	"testing"
 
 	"github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
 	storagev1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
+	storagefake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -524,5 +527,22 @@ func TestWhatToFixFirstStatefulSetPodIndexFallback(t *testing.T) {
 	t.Run("ingress both cases agree on is kept", func(t *testing.T) {
 		item := exposure(t, denyIngress(map[string]any{"app": "kafka"}))
 		require.Equal(t, "isolated", item.Exposure.Value)
+	})
+}
+
+func TestWhatToFixFirst_NilDynamicClientReturnsError(t *testing.T) {
+	ksServer := &KubescapeMcpserver{
+		s:         server.NewMCPServer("kubescape-test", "test", server.WithToolCapabilities(false)),
+		ksClient:  storagefake.NewClientset().SpdxV1beta1(),
+		k8sClient: &k8sinterface.KubernetesApi{},
+	}
+	createWhatToFixFirstTool(ksServer)
+
+	require.NotPanics(t, func() {
+		result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "what_to_fix_first", map[string]any{}))
+		require.True(t, result.IsError)
+		var toolErr ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+		require.Equal(t, ErrCodeK8sClientError, toolErr.Code)
 	})
 }
