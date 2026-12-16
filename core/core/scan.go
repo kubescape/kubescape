@@ -1745,6 +1745,9 @@ func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandle
 	// processor. Do the same here because the cloud provider is a policy input,
 	// not only report metadata.
 	resourcehandler.CollectClusterMetadata(ctx, resourceHandler, scanData)
+	if err := cautils.CheckRequestedControlsScope(ctx, scanData, scanInfo); err != nil {
+		return err
+	}
 
 	// Construct the processor before starting the producer goroutine. The
 	// producer does not touch scanData's resource maps (it carries them on the

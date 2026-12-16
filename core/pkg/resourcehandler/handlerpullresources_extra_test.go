@@ -7,6 +7,7 @@ import (
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/reporthandling"
 	reportv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -136,4 +137,41 @@ func TestCollectResources(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCollectResources_RequestedControlsScope(t *testing.T) {
+	eksControl := reporthandling.Control{ControlID: "C-0225", ScanningScope: &reporthandling.ScanningScope{Matches: []reporthandling.ScanningScopeType{reporthandling.ScopeCloudEKS}}}
+	handler := collectResourcesMock{
+		k8sResources: cautils.K8SResources{"v1/pods": []string{"pod-1"}},
+		allResources: map[string]workloadinterface.IMetadata{"pod-1": nil},
+	}
+	newSession := func(controls ...reporthandling.Control) *cautils.OPASessionObj {
+		return &cautils.OPASessionObj{
+			Metadata: &reportv2.Metadata{ContextMetadata: reportv2.ContextMetadata{ClusterContextMetadata: &reportv2.ClusterMetadata{}}},
+			Report:   &reportv2.PostureReport{},
+			Policies: []reporthandling.Framework{{Controls: controls}},
+		}
+	}
+
+	t.Run("stops before collecting when no requested control applies", func(t *testing.T) {
+		session := newSession(eksControl)
+		err := CollectResources(context.Background(), handler, session, &cautils.ScanInfo{})
+		require.ErrorContains(t, err, "none of the requested controls apply")
+		require.ErrorContains(t, err, "C-0225 (EKS)")
+		assert.Empty(t, session.AllResources)
+	})
+
+	t.Run("collects when one requested control applies", func(t *testing.T) {
+		session := newSession(eksControl, reporthandling.Control{ControlID: "C-0016"})
+		require.NoError(t, CollectResources(context.Background(), handler, session, &cautils.ScanInfo{}))
+		assert.Contains(t, session.AllResources, "pod-1")
+	})
+
+	t.Run("uses the detected cloud provider", func(t *testing.T) {
+		eksHandler := handler
+		eksHandler.cloudProvider = "eks"
+		session := newSession(eksControl)
+		session.Metadata.ContextMetadata.ClusterContextMetadata.ContextName = "arn:aws:eks:us-east-1:123456789012:cluster/production"
+		require.NoError(t, CollectResources(context.Background(), eksHandler, session, &cautils.ScanInfo{}))
+	})
 }
