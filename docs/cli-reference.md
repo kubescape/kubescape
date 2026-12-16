@@ -1785,9 +1785,10 @@ Text that mentions the `ENC[AES256_GCM,` marker is kept as it is when a space,
 a line break or a quotation mark follows the marker, because `kubescape scan
 --encrypt` never writes one there. Decryption still fails if the text starts
 with a recognizable nonce, comma, and encrypted body, even if the value has
-spaces or line breaks or is missing its closing bracket. More heavily damaged
-values can look like ordinary text and be kept. Ciphertext directly after the
-marker still fails decryption. These rules apply to fields the command does not
+spaces or line breaks or is missing its closing bracket. It also fails for a
+value that was cut off early, as long as nothing but line breaks was added inside
+it. More heavily damaged values can look like ordinary text and be kept.
+Ciphertext directly after the marker still fails decryption. These rules apply to fields the command does not
 restore. In a field it does restore, such as an error or reason in
 `scanCoverage`, text with the marker can still make decryption fail.
 

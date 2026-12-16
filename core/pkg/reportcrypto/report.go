@@ -1203,6 +1203,11 @@ var (
 	// least 22 base64 characters, the minimum for a 16 byte tag. The body can
 	// end with a closing bracket or at the end of a truncated value.
 	envelopeShape = regexp.MustCompile(`^[A-Za-z0-9+/]{16},[A-Za-z0-9+/]{22,}={0,2}(?:\]|$)`)
+	// cutOffShape matches a nonce, a comma and base64 that runs to the end of
+	// the value, so a body cut off before 22 characters.
+	cutOffShape = regexp.MustCompile(`^[A-Za-z0-9+/]{16},[A-Za-z0-9+/]+={0,2}$`)
+	// lineBreaks matches a line break and the indentation around it.
+	lineBreaks = regexp.MustCompile(`\s*[\r\n]\s*`)
 )
 
 // isBareMarker reports whether the prefix is followed by nothing or by plain
@@ -1210,8 +1215,10 @@ var (
 //
 // Reports do not write whitespace or quotes after the prefix. When the text
 // starts like a mention, remove spaces and line breaks to check for a
-// recognizable envelope, even if the closing bracket is missing. Values with
-// a shorter or damaged nonce or body can still look like plain text.
+// recognizable envelope, even if the closing bracket is missing. A value cut
+// off early is recognized when only line breaks were added to it, since text
+// has spaces between its words. Values with a damaged nonce or body can still
+// look like plain text.
 func isBareMarker(tail string) bool {
 	if tail == "" {
 		return true
@@ -1220,7 +1227,8 @@ func isBareMarker(tail string) bool {
 		return false
 	}
 	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
-	return !envelopeShape.MatchString(strings.Join(strings.Fields(text), ""))
+	return !envelopeShape.MatchString(strings.Join(strings.Fields(text), "")) &&
+		!cutOffShape.MatchString(strings.TrimRight(lineBreaks.ReplaceAllString(text, ""), " \t\"'`"))
 }
 
 // validateNoEncryptedValues fails closed if any ciphertext remains outside the

@@ -296,6 +296,11 @@ func TestDecryptReportRejectsLeftoverCiphertext(t *testing.T) {
 			value: "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str] " + fixture.encryptedLabel,
 		},
 		{
+			name:  "ciphertext cut off after a space",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, q83vEjRWeJCrze8B,Zm9v",
+		},
+		{
 			name:  "damaged ciphertext",
 			field: "futureEncryptedField",
 			value: "ENC[AES256_GCM,bm9uY2U=,abc-def]",
@@ -1208,6 +1213,9 @@ func TestHasReportCiphertextRejectsDamagedValuesAfterPlainText(t *testing.T) {
 		{"cut off before the bracket", " " + nonce + "," + sealed},
 		{"wrapped and cut off before the bracket", wrapped(nonce+","+sealed, 4)},
 		{"spaces around the comma", " " + nonce + " , " + sealed + " ]"},
+		{"cut off in the ciphertext", " " + nonce + ",Zm9v"},
+		{"wrapped and cut off in the ciphertext", wrapped(nonce+",Zm9v", 4)},
+		{"indented lines and cut off in the ciphertext", "\n  " + nonce[:8] + "\n  " + nonce[8:] + ",Zm9v\n"},
 		{"quote before the nonce", `"` + nonce + "," + sealed + "]"},
 		{"wrapped at 4 characters", wrapped(nonce+","+sealed+"]", 4)},
 		{"wrapped at 15 characters", wrapped(nonce+","+sealed+"]", 15)},
@@ -1225,11 +1233,11 @@ func TestHasReportCiphertextRejectsDamagedValuesAfterPlainText(t *testing.T) {
 	}
 }
 
-// After a space or line break, an incomplete nonce or body can look like text.
+// After a space or line break, a damaged nonce or body can look like text.
 func TestHasReportCiphertextAcceptsUnrecognizableSpacedEnvelopes(t *testing.T) {
 	const nonce, sealed = "q83vEjRWeJCrze8B", "Zm9vYmFyMTIzNDU2Nzg5MGFiY2RlZg=="
 	for name, tail := range map[string]string{
-		"cut off in the ciphertext":      " " + nonce + ", Zm9v",
+		"cut off after a spaced comma":   " " + nonce + ", Zm9v",
 		"cut off after the comma":        " " + nonce + ",",
 		"cut off after the nonce":        " " + nonce,
 		"short nonce":                    " bm9uY2U=,abc-def]",
