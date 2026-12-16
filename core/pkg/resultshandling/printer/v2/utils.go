@@ -531,7 +531,7 @@ func setSeverityToSummaryMap(cves []imageprinter.CVE, mapSeverityToSummary map[s
 
 		mapSeverityToSummary[sev].NumberOfCVEs += 1
 
-		if cve.FixedState == string(v5.FixedState) {
+		if strings.EqualFold(strings.TrimSpace(cve.FixedState), string(v5.FixedState)) {
 			mapSeverityToSummary[sev].NumberOfFixableCVEs = mapSeverityToSummary[sev].NumberOfFixableCVEs + 1
 		}
 	}
