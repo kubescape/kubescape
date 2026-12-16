@@ -471,6 +471,10 @@ func rankingPreamble(namespace string, minSeverity vulnexposure.Severity, filter
 // workload container with a summary and no report of its own is ranked from
 // its image's report, with "unknown" for every finding.
 func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
+	return findingsWithFullReportIndexer(items, summaries, namespace, minSeverity, indexFullReport)
+}
+
+func findingsWithFullReportIndexer(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity, buildIndex func(*storagev1beta1.VulnerabilityManifest) fullReportIndex) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
 	fullByImage := map[string]*storagev1beta1.VulnerabilityManifest{}
 	filteredByImage := map[string]int{}
 	for i := range items {
@@ -527,7 +531,7 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 		}
 		fullIndex, indexed := sharedFullIndexes[full]
 		if !indexed {
-			fullIndex = indexFullReport(full.Spec.Payload.Matches)
+			fullIndex = buildIndex(full)
 			if filteredByImage[m.Annotations[manifestImageIDAnnotation]] > 1 {
 				sharedFullIndexes[full] = fullIndex
 			}
@@ -630,7 +634,8 @@ func newReportPair(filtered []storagev1beta1.Match, full fullReportIndex) report
 	return p
 }
 
-func indexFullReport(full []storagev1beta1.Match) fullReportIndex {
+func indexFullReport(report *storagev1beta1.VulnerabilityManifest) fullReportIndex {
+	full := report.Spec.Payload.Matches
 	p := fullReportIndex{
 		inFull:   make(map[[5]string]bool, len(full)),
 		fullPURL: make(map[[4]string]map[string]bool),

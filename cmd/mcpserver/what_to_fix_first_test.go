@@ -590,6 +590,72 @@ func TestFindingsReuseFullImageIndex(t *testing.T) {
 	require.Less(t, sharedAllocs, distinctAllocs*0.75)
 }
 
+func TestFindingsFullImageIndexConstructionAndClassification(t *testing.T) {
+	first, second, unmatched := mavenMatch("org.first"), mavenMatch("org.second"), mavenMatch("org.unmatched")
+	unique := wtffMatch("CVE-unique", "Critical", "openssl", "")
+	learning := workloadReport("prod", "learning", "shared", true, "complete", second)
+	learning.Annotations[manifestProfileStatusAnnot] = "ready"
+	shared := []storagev1.VulnerabilityManifest{
+		*imageReport("shared", first, second, unique),
+		*workloadReport("prod", "completed", "shared", true, "complete", first),
+		*learning,
+		*workloadReport("prod", "mismatch", "shared", true, "complete", unmatched),
+	}
+
+	type classification struct {
+		loaded prioritize.Loaded
+		reason string
+	}
+	yes := classification{loaded: prioritize.LoadedYes}
+	no := classification{loaded: prioritize.LoadedNo}
+	profiling := classification{prioritize.LoadedUnknown, loadedReasonProfiling}
+	purl := classification{prioritize.LoadedUnknown, loadedReasonPURL}
+	want := map[string]map[string]classification{
+		"completed": {first.Artifact.PURL: yes, second.Artifact.PURL: no, unique.Vulnerability.ID: no},
+		"learning":  {first.Artifact.PURL: profiling, second.Artifact.PURL: yes, unique.Vulnerability.ID: profiling},
+		"mismatch":  {first.Artifact.PURL: purl, second.Artifact.PURL: purl, unique.Vulnerability.ID: no, unmatched.Artifact.PURL: yes},
+	}
+	check := func(items []storagev1.VulnerabilityManifest) (map[string]map[string]classification, map[string]int) {
+		builds := make(map[string]int)
+		findings, notes := findingsWithFullReportIndexer(items, nil, "prod", vulnexposure.SeverityHigh, func(report *storagev1.VulnerabilityManifest) fullReportIndex {
+			builds[report.Name]++
+			return indexFullReport(report)
+		})
+		require.Empty(t, notes)
+		got := make(map[string]map[string]classification, len(findings))
+		for workload, values := range findings {
+			got[workload.Name] = make(map[string]classification, len(values))
+			for _, f := range values {
+				key := f.PURL
+				if key == "" {
+					key = f.ID
+				}
+				require.NotContains(t, got[workload.Name], key)
+				got[workload.Name][key] = classification{f.Loaded, f.LoadedReason}
+			}
+		}
+		return got, builds
+	}
+
+	got, builds := check(shared)
+	require.Equal(t, want, got)
+	require.Equal(t, map[string]int{"image-shared": 1}, builds)
+	for _, name := range []string{"completed", "learning", "mismatch"} {
+		t.Logf("%s loaded classifications and reasons: %v", name, got[name])
+	}
+
+	_, distinctBuilds := check(fullImageIndexFixture(false))
+	require.Len(t, distinctBuilds, 32)
+	for i := range 32 {
+		require.Equal(t, 1, distinctBuilds[fmt.Sprintf("image-image-%d", i)])
+	}
+
+	again, freshBuilds := check(shared)
+	require.Equal(t, want, again)
+	require.Equal(t, builds, freshBuilds)
+	t.Logf("shared builds=%d, distinct reports built once=%d, fresh shared builds=%d", builds["image-shared"], len(distinctBuilds), freshBuilds["image-shared"])
+}
+
 func BenchmarkFindingsSharedFullImage(b *testing.B) {
 	items := fullImageIndexFixture(true)
 	b.ReportAllocs()
