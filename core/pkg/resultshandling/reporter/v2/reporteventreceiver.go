@@ -215,7 +215,7 @@ func (report *ReportEventReceiver) setResultsFromCatalog(ctx context.Context, re
 			continue
 		}
 		resource := reporthandling.NewResourceIMetadata(resMeta)
-		if r, ok := resourcesSource[resourceID]; ok {
+		if r, ok := cautils.ResolveResourceSource(resMeta, resourceID, resourcesSource); ok {
 			resource.SetSource(&r)
 		}
 		v.RawResource = resource
@@ -292,7 +292,7 @@ func (report *ReportEventReceiver) setResourcesFromCatalog(ctx context.Context, 
 		*/
 
 		resource := reporthandling.NewResourceIMetadata(v)
-		if r, ok := resourcesSource[resourceID]; ok {
+		if r, ok := cautils.ResolveResourceSource(v, resourceID, resourcesSource); ok {
 			resource.SetSource(&r)
 		}
 		sourcePath := ""
