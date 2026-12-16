@@ -1454,3 +1454,46 @@ func TestFileWatcherKeepsADependencyThatCannotBeInspected(t *testing.T) {
 	assert.True(t, w.mayBeDependency(dep), "its removal counts")
 	assert.NotContains(t, w.depFiles, dep, "and once it is known to be gone it is forgotten")
 }
+
+func TestNewFileWatcherHonorsCancellationDuringInitialRegistration(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for _, name := range []string{"a", "b", "c"} {
+		write(t, filepath.Join(root, name, "manifest.yaml"), "kind: Pod\n")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var (
+		mu      sync.Mutex
+		visited []string
+	)
+	w, err := NewFileWatcher(ctx, root, FileWatcherOptions{Exclude: func(path string, isDir bool) bool {
+		if !isDir {
+			return false
+		}
+		base := filepath.Base(path)
+		mu.Lock()
+		visited = append(visited, base)
+		mu.Unlock()
+		if base == "a" {
+			cancel()
+		}
+		return true
+	}})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, w, "a watcher was returned for a cancelled startup")
+	mu.Lock()
+	gotVisited := append([]string(nil), visited...)
+	mu.Unlock()
+	require.Equal(t, []string{"a"}, gotVisited, "initial registration continued after cancellation")
+}
+
+func TestNewFileWatcherHonorsCanceledContextBeforeAllocating(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w, err := NewFileWatcher(ctx, filepath.Join(t.TempDir(), "missing"), FileWatcherOptions{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, w)
+}

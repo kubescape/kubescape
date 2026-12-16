@@ -162,7 +162,7 @@ type FileWatcher struct {
 // when the watch cannot be established, including when an OS limit is reached,
 // so a watcher never claims to be watching what it could not register.
 func NewFileWatcher(ctx context.Context, root string, opts FileWatcherOptions) (*FileWatcher, error) {
-	w, err := newFileWatcher(root, opts)
+	w, err := newFileWatcherContext(ctx, root, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -173,12 +173,22 @@ func NewFileWatcher(ctx context.Context, root string, opts FileWatcherOptions) (
 // newFileWatcher registers the watches without starting the goroutine that reads
 // events, which a test can then drive step by step.
 func newFileWatcher(root string, opts FileWatcherOptions) (*FileWatcher, error) {
+	return newFileWatcherContext(context.Background(), root, opts)
+}
+
+func newFileWatcherContext(ctx context.Context, root string, opts FileWatcherOptions) (*FileWatcher, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("watch %q: %w", root, err)
+	}
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, fmt.Errorf("watch %q: %w", root, err)
 	}
 	info, err := os.Stat(abs)
 	if err != nil {
+		return nil, fmt.Errorf("watch %q: %w", root, err)
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("watch %q: %w", root, err)
 	}
 
@@ -202,7 +212,7 @@ func newFileWatcher(root string, opts FileWatcherOptions) (*FileWatcher, error) 
 	}
 
 	if info.IsDir() {
-		_, err = w.registerTree(abs, true)
+		_, err = w.registerTreeContext(ctx, abs, true)
 	} else {
 		// A file is watched through its directory: an editor that saves by
 		// writing another file and renaming it over this one replaces the file,
@@ -213,6 +223,12 @@ func newFileWatcher(root string, opts FileWatcherOptions) (*FileWatcher, error) 
 	}
 	if err != nil {
 		_ = w.fs.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("watch %q: %w", abs, err)
+		}
 		return nil, err
 	}
 	if w.file != "" {
@@ -683,6 +699,13 @@ func (w *FileWatcher) armSettle() {
 // are errors: a subdirectory that cannot be watched or read is reported through
 // OnError and left out, and one that vanished is simply gone.
 func (w *FileWatcher) registerTree(dir string, isRoot bool) (found bool, err error) {
+	return w.registerTreeContext(context.Background(), dir, isRoot)
+}
+
+func (w *FileWatcher) registerTreeContext(ctx context.Context, dir string, isRoot bool) (found bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("watch %q: %w", dir, err)
+	}
 	if err := w.addDir(dir); err != nil {
 		if isRoot || isLimit(err) {
 			return false, err
@@ -703,12 +726,18 @@ func (w *FileWatcher) registerTree(dir string, isRoot bool) (found bool, err err
 		return false, nil
 	}
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return false, fmt.Errorf("watch %q: %w", dir, err)
+		}
 		path := filepath.Join(dir, entry.Name())
 		if entry.IsDir() { // false for a link, which is not followed
 			if w.skipDir(path) {
+				if err := ctx.Err(); err != nil {
+					return false, fmt.Errorf("watch %q: %w", dir, err)
+				}
 				continue
 			}
-			sub, err := w.registerTree(path, false)
+			sub, err := w.registerTreeContext(ctx, path, false)
 			if err != nil {
 				return false, err
 			}
@@ -717,6 +746,9 @@ func (w *FileWatcher) registerTree(dir string, isRoot bool) (found bool, err err
 		}
 		if w.relevantFile(path) {
 			found = true
+		}
+		if err := ctx.Err(); err != nil {
+			return false, fmt.Errorf("watch %q: %w", dir, err)
 		}
 	}
 	return found, nil
