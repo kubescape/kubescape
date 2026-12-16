@@ -918,6 +918,11 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 		}
 	})
 
+	type watchedEvent struct {
+		evPath     string
+		targetPath string
+	}
+
 	t.Run("watcher detects external writes to symlink target in another directory and symlink retargeting", func(t *testing.T) {
 		linkDir, err := filepath.EvalSymlinks(t.TempDir())
 		require.NoError(t, err)
@@ -939,7 +944,7 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		ready := make(chan struct{})
 		changed := make(chan struct{}, 16)
-		matchedEvents := make(chan string, 32)
+		matchedEvents := make(chan watchedEvent, 32)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -950,9 +955,9 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 				case changed <- struct{}{}:
 				default:
 				}
-			}, func(evPath string) {
+			}, func(evPath, currentTarget string) {
 				select {
-				case matchedEvents <- evPath:
+				case matchedEvents <- watchedEvent{evPath: evPath, targetPath: currentTarget}:
 				default:
 				}
 			})
@@ -987,12 +992,28 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 			deadline := time.After(2 * time.Second)
 			for {
 				select {
-				case evPath := <-matchedEvents:
-					if pathKey(evPath) == wantKey {
+				case ev := <-matchedEvents:
+					if pathKey(ev.evPath) == wantKey {
 						return
 					}
 				case <-deadline:
 					t.Fatalf("timed out waiting for watcher event specifically on %s (%s)", wantPath, desc)
+				}
+			}
+		}
+
+		waitForTarget := func(wantTarget, desc string) {
+			t.Helper()
+			wantKey := pathKey(wantTarget)
+			deadline := time.After(2 * time.Second)
+			for {
+				select {
+				case ev := <-matchedEvents:
+					if pathKey(ev.targetPath) == wantKey {
+						return
+					}
+				case <-deadline:
+					t.Fatalf("timed out waiting for watcher target %s (%s)", wantTarget, desc)
 				}
 			}
 		}
@@ -1012,10 +1033,11 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 			require.NoError(t, os.Remove(linkPath))
 			require.NoError(t, os.Rename(tmpLink, linkPath))
 		}
+		waitForTarget(targetB, "retargeting symlink to targetB")
 		select {
 		case <-changed:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for watcher callback after retargeting symlink")
+		default:
+			t.Fatal("expected watcher callback after retargeting symlink")
 		}
 
 		// 3. Writing to the newly retargeted targetB must specifically emit an
@@ -1047,7 +1069,7 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		ready := make(chan struct{})
 		changed := make(chan struct{}, 16)
-		matchedEvents := make(chan string, 32)
+		matchedEvents := make(chan watchedEvent, 32)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -1058,9 +1080,9 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 				case changed <- struct{}{}:
 				default:
 				}
-			}, func(evPath string) {
+			}, func(evPath, currentTarget string) {
 				select {
-				case matchedEvents <- evPath:
+				case matchedEvents <- watchedEvent{evPath: evPath, targetPath: currentTarget}:
 				default:
 				}
 			})
@@ -1083,10 +1105,23 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 			require.NoError(t, os.Remove(currentLink))
 			require.NoError(t, os.Rename(tmpLink, currentLink))
 		}
+		wantTargetKey := pathKey(excB)
+		targetDeadline := time.After(2 * time.Second)
+	waitTarget:
+		for {
+			select {
+			case ev := <-matchedEvents:
+				if pathKey(ev.targetPath) == wantTargetKey {
+					break waitTarget
+				}
+			case <-targetDeadline:
+				t.Fatalf("timed out waiting for watcher target %s after retargeting ancestor symlink /q/current", excB)
+			}
+		}
 		select {
 		case <-changed:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for watcher callback after retargeting ancestor symlink /q/current")
+		default:
+			t.Fatal("expected watcher callback after retargeting ancestor symlink /q/current")
 		}
 
 		// 2. Subsequent write to /p/b/exceptions.json must specifically emit an
@@ -1099,8 +1134,8 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 		deadline := time.After(2 * time.Second)
 		for {
 			select {
-			case evPath := <-matchedEvents:
-				if pathKey(evPath) == wantKey {
+			case ev := <-matchedEvents:
+				if pathKey(ev.evPath) == wantKey {
 					return
 				}
 			case <-deadline:

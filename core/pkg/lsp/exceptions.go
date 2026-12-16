@@ -463,7 +463,7 @@ func watchExceptionsFileWithHooks(
 	beforeAttach func(),
 	onReady func(),
 	onChange func(),
-	onMatchedEvent func(evPath string),
+	onMatchedEvent func(evPath, currentTarget string),
 ) {
 	signalReady := sync.OnceFunc(func() {
 		if onReady != nil {
@@ -650,10 +650,10 @@ func watchExceptionsFileWithHooks(
 			matched := matchesFile(ev.Name) || matchesWatchedParentRemoval(ev)
 			newlyReady := syncWatches()
 			if matched || newlyReady {
-				if onMatchedEvent != nil {
-					onMatchedEvent(ev.Name)
-				}
 				onChange()
+				if onMatchedEvent != nil {
+					onMatchedEvent(ev.Name, targetPath)
+				}
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {
