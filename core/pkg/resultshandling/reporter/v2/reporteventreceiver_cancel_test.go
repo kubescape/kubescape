@@ -25,6 +25,10 @@ func TestSendReportCancelsInFlightUpload(t *testing.T) {
 		select {
 		case <-r.Context().Done():
 			disconnected <- struct{}{}
+			// Wait for test cleanup instead of returning normally, which would let
+			// net/http flush an implicit 200 OK onto the half-closed TLS connection
+			// after close_notify before the client's TCP fd closes.
+			<-release
 		case <-release:
 			_, _ = w.Write([]byte("{}"))
 		}

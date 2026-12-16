@@ -1382,16 +1382,7 @@ func getDocIndex(opaSessionObj *cautils.OPASessionObj, resourceID string) (int, 
 // a role, so the subject has no manifest of its own: it is reported where the
 // binding names it.
 func rbacSubjectBinding(resource workloadinterface.IMetadata) (workloadinterface.IMetadata, int, bool) {
-	subject, ok := resource.(*objectsenvelopes.RegoResponseVectorObject)
-	if !ok {
-		return nil, 0, false
-	}
-	for i, related := range subject.GetRelatedObjects() {
-		if strings.HasSuffix(related.GetKind(), "Binding") {
-			return related, i, true
-		}
-	}
-	return nil, 0, false
+	return cautils.RBACSubjectBinding(resource)
 }
 
 // reportedSource returns the manifest a failed resource is reported in. An RBAC
@@ -1400,14 +1391,8 @@ func reportedSource(opaSessionObj *cautils.OPASessionObj, resourceID string) rep
 	if opaSessionObj == nil || opaSessionObj.ResourceSource == nil {
 		return reporthandling.Source{}
 	}
-	source := opaSessionObj.ResourceSource[resourceID]
-	if source.RelativePath != "" {
-		return source
-	}
 	resource, _ := opaSessionObj.GetResource(resourceID)
-	if binding, _, ok := rbacSubjectBinding(resource); ok {
-		return opaSessionObj.ResourceSource[binding.GetID()]
-	}
+	source, _ := cautils.ResolveResourceSource(resource, resourceID, opaSessionObj.ResourceSource)
 	return source
 }
 
