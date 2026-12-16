@@ -347,3 +347,27 @@ func TestGitLabContainerScanning_NilReceiverSafety(t *testing.T) {
 		cp.PrintNextSteps()
 	})
 }
+
+func TestGitLabContainerScanningPrinter_CaseInsensitiveSeverity(t *testing.T) {
+	report := printContainerScanning(t, []cautils.ImageScanData{{
+		Image: "app:1.0",
+		Matches: match.NewMatches(
+			containerScanningMatch("CVE-2026-0001", "critical", "openssl", "a"),
+			containerScanningMatch("CVE-2026-0002", "HIGH", "curl", "a"),
+			containerScanningMatch("CVE-2026-0003", " Medium ", "zlib", "a"),
+			containerScanningMatch("CVE-2026-0004", "LOW", "busybox", "a"),
+			containerScanningMatch("CVE-2026-0005", "negligible", "musl", "a"),
+		),
+	}})
+
+	require.Len(t, report.Vulnerabilities, 5)
+	got := make(map[string]string, len(report.Vulnerabilities))
+	for _, v := range report.Vulnerabilities {
+		got[v.Identifiers[0].Value] = v.Severity
+	}
+	assert.Equal(t, "Critical", got["CVE-2026-0001"])
+	assert.Equal(t, "High", got["CVE-2026-0002"])
+	assert.Equal(t, "Medium", got["CVE-2026-0003"])
+	assert.Equal(t, "Low", got["CVE-2026-0004"])
+	assert.Equal(t, "Info", got["CVE-2026-0005"])
+}
