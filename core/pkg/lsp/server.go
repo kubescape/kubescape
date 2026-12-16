@@ -349,6 +349,13 @@ func (s *server) DidOpen(_ context.Context, params *protocol.DidOpenTextDocument
 	if !dirty && !matchesDisk(path, item.Text) {
 		s.docs.changeWithText(path, item.Text, item.Version)
 	}
+	if s.isExceptionsPath(path) {
+		enc, _, err := probeExceptionsEncoding(s.exceptionsPath)
+		if err != nil {
+			enc = encodingUnknown
+		}
+		s.docs.setExceptionsEncoding(path, enc)
+	}
 	return nil
 }
 
@@ -425,6 +432,11 @@ func (s *server) DidSave(_ context.Context, params *protocol.DidSaveTextDocument
 			data, readErr := readBounded(path)
 			s.docs.savedWithDiskCheck(path, string(data), readErr == nil)
 		}
+		enc, _, err := probeExceptionsEncoding(s.exceptionsPath)
+		if err != nil {
+			enc = encodingUnknown
+		}
+		s.docs.setExceptionsEncoding(path, enc)
 		coord.exceptionsChanged()
 		return nil
 	}

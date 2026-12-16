@@ -1494,6 +1494,155 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		require.Nil(t, resp["error"])
 		assert.Empty(t, resp["result"], "double UTF-8 BOM cannot be loaded by scanner and must not be offered Exclude")
 	})
+
+	t.Run("accounts for CRLF normalization on closed mixed-EOL files while keeping uniform CRLF exact", func(t *testing.T) {
+		origLimit := maxExceptionsFileBytes
+		t.Cleanup(func() { maxExceptionsFileBytes = origLimit })
+
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+
+		// Compact array followed by mostly CRLF lines and 5 lone LF lines in trailing JSON whitespace.
+		mixedText := "[{}]\r\n\r\n\r\n\n\n\n\n\n"
+		uniformCRLFText := strings.ReplaceAll(mixedText, "\n", "\r\n")
+		// Wait: ReplaceAll turned existing "\r\n" into "\r\r\n" if done naively, so build explicitly:
+		uniformCRLFText = "[{}]\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
+
+		updatedMixed, added, err := appendExceptionEntry([]byte(mixedText), finding)
+		require.NoError(t, err)
+		require.True(t, added)
+		rawMixedLen := int64(len(updatedMixed))
+		normalizedMixedLen := rawMixedLen + 5 // 5 lone '\n's normalized to "\r\n"
+
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte(mixedText), 0o600))
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {finding}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{
+						"documentChanges": true,
+					},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		// 1. Limit fits raw mixed bytes, but CRLF normalization adds 5 bytes and would exceed limit: withhold.
+		maxExceptionsFileBytes = normalizedMixedLen - 1
+		overResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, overResp["error"])
+		assert.Empty(t, overResp["result"], "mixed-EOL file exceeding limit after CRLF normalization must withhold Exclude action")
+
+		// 2. At exact CRLF-normalized size: Exclude action is offered.
+		maxExceptionsFileBytes = normalizedMixedLen
+		fitResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, fitResp["error"])
+		require.Len(t, fitResp["result"].([]any), 1)
+
+		// 3. Uniform CRLF file of the exact same normalized size uses exact sizing without extra headroom.
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte(uniformCRLFText), 0o600))
+		uniformFitResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, uniformFitResp["error"])
+		require.Len(t, uniformFitResp["result"].([]any), 1, "uniform CRLF file must remain exact at normalizedMixedLen")
+	})
+
+	t.Run("withholds Exclude when disk encoding changes from UTF-16 to UTF-8 while buffer stays open", func(t *testing.T) {
+		origLimit := maxExceptionsFileBytes
+		t.Cleanup(func() { maxExceptionsFileBytes = origLimit })
+
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+		require.NoError(t, os.WriteFile(exceptionsPath, encodeUTF16LEWithBOM("[]\n"), 0o600))
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {finding}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{
+						"documentChanges": true,
+					},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		// Open the UTF-16LE file in the editor (editor retains UTF-16 encoding).
+		s.notify("textDocument/didOpen", map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uriFromPath(exceptionsPath),
+				"languageId": "json",
+				"version":    2,
+				"text":       unsavedBuffer,
+			},
+		})
+		// Flush the didOpen notification through the JSON-RPC loop before mutating disk.
+		maxExceptionsFileBytes = exactUTF16Size - 1
+		syncResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, syncResp["error"])
+		assert.Empty(t, syncResp["result"])
+
+		// External writer replaces the disk file with UTF-8 while buffer remains open.
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte("[]\n"), 0o600))
+
+		overResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, overResp["error"])
+		assert.Empty(t, overResp["result"], "open UTF-16 buffer must still be bounded by UTF-16 size even after disk encoding changes to UTF-8")
+	})
 }
 
 func TestCodeAction_ExcludeAction_LargeCompactPolicyBoundedEdits(t *testing.T) {

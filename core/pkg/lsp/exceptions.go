@@ -150,22 +150,21 @@ func buildExcludeCodeActions(
 		exists = true
 		// Detect the persisted file's encoding from disk without replacing the
 		// editor's unsaved buffer text, URI, or version.
-		// - If the file is missing on disk (ENOENT), an editor may have kept
-		//   either UTF-8 or UTF-16 encoding from before deletion, so check both
-		//   sizes conservatively (encodingUnknown).
+		// - If the file is missing on disk (ENOENT), or if disk encoding changed
+		//   after the buffer was opened, size conservatively against both
+		//   UTF-8 and UTF-16 (encodingUnknown) since the editor still saves in
+		//   its original encoding.
 		// - If probing fails for any other reason, withhold Exclude actions
 		//   rather than risking a >32 MiB file on save.
-		if prefix, err := getter.ReadPolicyFilePrefix(exceptionsPath, 3); err == nil {
-			if hasUTF16BOM(prefix) {
-				encoding = encodingUTF16
-			} else {
-				encoding = encodingUTF8
-				hasUTF8BOM = hasUTF8BOMPrefix(prefix)
-			}
-		} else if errors.Is(err, os.ErrNotExist) {
+		diskEnc, diskBOM, probeErr := probeExceptionsEncoding(exceptionsPath)
+		if probeErr != nil {
+			return nil
+		}
+		if open.exceptionsEncoding != encodingUnset && open.exceptionsEncoding != diskEnc {
 			encoding = encodingUnknown
 		} else {
-			return nil
+			encoding = diskEnc
+			hasUTF8BOM = diskBOM
 		}
 	} else {
 		data, err := getter.ReadPolicyFile(exceptionsPath)
@@ -274,35 +273,52 @@ func matchingDiagnosticsForFinding(findings []fileFinding, target fileFinding, p
 type exceptionsEncoding uint8
 
 const (
-	encodingUTF8 exceptionsEncoding = iota
+	encodingUnset exceptionsEncoding = iota
+	encodingUTF8
 	encodingUTF16
 	encodingUnknown
 )
+
+func probeExceptionsEncoding(exceptionsPath string) (encoding exceptionsEncoding, hasUTF8BOM bool, err error) {
+	prefix, err := getter.ReadPolicyFilePrefix(exceptionsPath, 3)
+	if err == nil {
+		if hasUTF16BOM(prefix) {
+			return encodingUTF16, false, nil
+		}
+		return encodingUTF8, hasUTF8BOMPrefix(prefix), nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return encodingUnknown, false, nil
+	}
+	return encodingUnset, false, err
+}
 
 // exceptionsDocument holds a single-parse view of an exceptions file together
 // with the precomputed JSON array insertion boundary so multiple Exclude
 // actions can each emit a small O(1) TextEdit without re-parsing, re-encoding,
 // or diffing the existing file body.
 type exceptionsDocument struct {
-	policies            []armotypes.PostureExceptionPolicy
-	usedNames           map[string]struct{}
-	emptyFile           bool
-	replaceNull         bool
-	hasElements         bool
-	emptyArrayMultiline bool
-	compact             bool
-	eol                 string
-	elemIndent          string
-	stepIndent          string
-	insertStart         int
-	insertEnd           int
-	insertRange         protocol.Range
-	origBytes           int64
-	replacedBytes       int64
-	origUTF16Units      int64
-	replacedUTF16Units  int64
-	encoding            exceptionsEncoding
-	extraUTF8BOMBytes   int64
+	policies             []armotypes.PostureExceptionPolicy
+	usedNames            map[string]struct{}
+	emptyFile            bool
+	replaceNull          bool
+	hasElements          bool
+	emptyArrayMultiline  bool
+	compact              bool
+	eol                  string
+	elemIndent           string
+	stepIndent           string
+	insertStart          int
+	insertEnd            int
+	insertRange          protocol.Range
+	origBytes            int64
+	replacedBytes        int64
+	origUTF16Units       int64
+	replacedUTF16Units   int64
+	retainedNonCRLFUnits int64
+	mixedEOL             bool
+	encoding             exceptionsEncoding
+	extraUTF8BOMBytes    int64
 }
 
 type jsonArrayLayout struct {
@@ -400,12 +416,14 @@ func prepareExceptionsDocument(origText string, encoding exceptionsEncoding, has
 		}
 	}
 
-	startPos, endPos, totalUTF16, replacedUTF16 := scanInsertionMetrics(origText, doc.insertStart, doc.insertEnd, encoding != encodingUTF8)
+	startPos, endPos, totalUTF16, replacedUTF16, nonCRLFUnits, mixedEOL := scanInsertionMetrics(origText, doc.insertStart, doc.insertEnd)
 	doc.insertRange = protocol.Range{Start: startPos, End: endPos}
 	doc.origBytes = int64(len(origText))
 	doc.replacedBytes = int64(doc.insertEnd - doc.insertStart)
 	doc.origUTF16Units = totalUTF16
 	doc.replacedUTF16Units = replacedUTF16
+	doc.retainedNonCRLFUnits = nonCRLFUnits
+	doc.mixedEOL = mixedEOL
 
 	if encoding == encodingUTF8 {
 		if hasUTF8BOM && parseOffset == 0 {
@@ -475,17 +493,43 @@ func (d *exceptionsDocument) buildInsertion(f fileFinding) (string, bool, error)
 }
 
 func (d *exceptionsDocument) finalSavedByteSize(insertText string) int64 {
-	utf8Size := d.extraUTF8BOMBytes + d.origBytes - d.replacedBytes + int64(len(insertText))
+	// If the existing file mixes line endings, an editor (e.g. VS Code) may
+	// normalize lone LF/CR line endings to CRLF upon opening and saving.
+	var retainedNormUnits, insertNormUnits int64
+	if d.mixedEOL {
+		retainedNormUnits = d.retainedNonCRLFUnits
+		if d.eol != "\r\n" {
+			insertNormUnits = countNonCRLFNewlines(insertText)
+		}
+	}
+	utf8Size := d.extraUTF8BOMBytes + d.origBytes - d.replacedBytes + int64(len(insertText)) + retainedNormUnits + insertNormUnits
 	if d.encoding == encodingUTF8 {
 		return utf8Size
 	}
 	// UTF-16 files carry a 2-byte encoding BOM plus 2 bytes per UTF-16 code unit.
-	finalUnits := d.origUTF16Units - d.replacedUTF16Units + countUTF16Units(insertText)
+	finalUnits := d.origUTF16Units - d.replacedUTF16Units + countUTF16Units(insertText) + retainedNormUnits + insertNormUnits
 	utf16Size := 2 + 2*finalUnits
 	if d.encoding == encodingUTF16 {
 		return utf16Size
 	}
 	return max(utf8Size, utf16Size)
+}
+
+func countNonCRLFNewlines(s string) int64 {
+	var count int64
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\n':
+			count++
+		case '\r':
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i++
+			} else {
+				count++
+			}
+		}
+	}
+	return count
 }
 
 // appendExceptionEntry checks for an existing equivalent exclusion, inserts a
@@ -679,16 +723,18 @@ func detectJSONIndent(s string) string {
 	return "  "
 }
 
-// scanInsertionMetrics computes the LSP UTF-16 positions for [startOff, endOff]
-// and (when needTotalUTF16 is true) the document's total and replaced UTF-16
-// code-unit counts in a single zero-allocation pass.
-func scanInsertionMetrics(text string, startOff, endOff int, needTotalUTF16 bool) (startPos, endPos protocol.Position, totalUTF16, replacedUTF16 int64) {
+// scanInsertionMetrics computes the LSP UTF-16 positions for [startOff, endOff],
+// the document's total and replaced UTF-16 code-unit counts, and mixed-EOL
+// CRLF-normalization growth across retained text in a single pass.
+func scanInsertionMetrics(text string, startOff, endOff int) (startPos, endPos protocol.Position, totalUTF16, replacedUTF16, retainedNonCRLFUnits int64, mixedEOL bool) {
 	var line uint32
 	var col uint32
 	var totalUnits int64
 	var startUnits int64
 	var endUnits int64
 	var gotStart, gotEnd bool
+	var hasCRLF, hasLoneLF, hasLoneCR bool
+	var nonCRLF int64
 
 	recordPos := func(off int) {
 		if !gotStart && off == startOff {
@@ -703,16 +749,16 @@ func scanInsertionMetrics(text string, startOff, endOff int, needTotalUTF16 bool
 		}
 	}
 
-	limit := len(text)
-	if !needTotalUTF16 {
-		limit = endOff
-	}
-
-	for i := 0; i < limit; {
+	for i := 0; i < len(text); {
 		recordPos(i)
+		retained := i < startOff || i >= endOff
 		b := text[i]
 		if b < utf8.RuneSelf {
 			if b == '\n' {
+				if retained {
+					hasLoneLF = true
+					nonCRLF++
+				}
 				line++
 				col = 0
 				totalUnits++
@@ -723,9 +769,16 @@ func scanInsertionMetrics(text string, startOff, endOff int, needTotalUTF16 bool
 				line++
 				col = 0
 				if i+1 < len(text) && text[i+1] == '\n' {
+					if retained {
+						hasCRLF = true
+					}
 					totalUnits += 2
 					i += 2
 					continue
+				}
+				if retained {
+					hasLoneCR = true
+					nonCRLF++
 				}
 				totalUnits++
 				i++
@@ -746,7 +799,7 @@ func scanInsertionMetrics(text string, startOff, endOff int, needTotalUTF16 bool
 		}
 		i += size
 	}
-	recordPos(limit)
+	recordPos(len(text))
 	if !gotStart {
 		startPos = protocol.Position{Line: line, Character: col}
 		startUnits = totalUnits
@@ -755,7 +808,17 @@ func scanInsertionMetrics(text string, startOff, endOff int, needTotalUTF16 bool
 		endPos = protocol.Position{Line: line, Character: col}
 		endUnits = totalUnits
 	}
-	return startPos, endPos, totalUnits, endUnits - startUnits
+	kinds := 0
+	if hasCRLF {
+		kinds++
+	}
+	if hasLoneLF {
+		kinds++
+	}
+	if hasLoneCR {
+		kinds++
+	}
+	return startPos, endPos, totalUnits, endUnits - startUnits, nonCRLF, kinds > 1
 }
 
 func exceptionAlreadyCovers(policies []armotypes.PostureExceptionPolicy, f fileFinding) bool {
