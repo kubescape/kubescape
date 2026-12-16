@@ -1478,3 +1478,37 @@ func TestNewFileWatcherCancelsInitialRegistration(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, watcher)
 }
+
+func TestNewFileWatcherChecksCancellationAfterFileAccess(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "pod.yaml")
+	require.NoError(t, os.WriteFile(file, []byte("kind: Pod"), 0o600))
+
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var backend *fsnotify.Watcher
+		w, err := newFileWatcherWithAccess(ctx, file, FileWatcherOptions{}, func(w *FileWatcher) bool {
+			backend = w.fs
+			t.Cleanup(func() { _ = backend.Close() })
+			readableChanged := w.refreshDirectFileAccess()
+			cancel()
+			return readableChanged
+		})
+		require.NotNil(t, backend)
+		addErr := backend.Add(filepath.Dir(file))
+		t.Logf("canceled=%t watcher returned=%t backend closed=%t", errors.Is(err, context.Canceled), w != nil, errors.Is(addErr, fsnotify.ErrClosed))
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, w)
+		assert.ErrorIs(t, addErr, fsnotify.ErrClosed)
+	})
+
+	t.Run("active", func(t *testing.T) {
+		w, err := newFileWatcherContext(context.Background(), file, FileWatcherOptions{})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = w.fs.Close() })
+		watched := w.fs.WatchList()
+		t.Logf("file readable=%t watched directories=%d", w.fileReadable, len(watched))
+		require.True(t, w.fileReadable)
+		require.Equal(t, []string{filepath.Dir(file)}, watched)
+	})
+}
