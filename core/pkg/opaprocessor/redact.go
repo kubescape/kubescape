@@ -36,8 +36,11 @@ var (
 	// A key=value parameter in a URL's query, or in the ;-separated
 	// properties of a JDBC URL such as jdbc:sqlserver://db;password=X. It is
 	// matched within one argument or shell word, where quotes are part of the
-	// value, so the value runs to the next parameter or the fragment.
-	urlParamPattern = regexp.MustCompile(`([?&;])([A-Za-z0-9_.-]+)=([^&;#]*)`)
+	// value, so the value runs to the next parameter or the fragment. The name
+	// runs to the =, so names like token[] are checked too. SQL Server JDBC
+	// lets a value hold ; when it is in braces, with }} for a literal }, as in
+	// password={a;b}; a brace that is never closed runs to the end of the word.
+	urlParamPattern = regexp.MustCompile(`([?&;])([^=&;#?/]+)=(\{(?:[^}]|\}\})*(?:\}[^&;#]*|$)|[^&;#]*)`)
 
 	assignmentNamePattern = regexp.MustCompile(`^-{0,2}[A-Za-z_][A-Za-z0-9_.-]*$`)
 	headerPattern         = regexp.MustCompile(`^([A-Za-z0-9_-]+):\s*\S`)

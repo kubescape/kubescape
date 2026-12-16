@@ -264,6 +264,15 @@ func TestRedactArg_URLParameters(t *testing.T) {
 		{"jdbc:mysql://db:3306/app?user=app&password=" + fake, "jdbc:mysql://db:3306/app?user=app&password=XXXXXX"},
 		{"jdbc:postgresql://db/app?password=" + fake + "&sslmode=require", "jdbc:postgresql://db/app?password=XXXXXX&sslmode=require"},
 		{"jdbc:sqlserver://db:1433;databaseName=app;user=sa;password=" + fake, "jdbc:sqlserver://db:1433;databaseName=app;user=sa;password=XXXXXX"},
+		// SQL Server JDBC values in braces may hold ; and use }} for a }.
+		{"jdbc:sqlserver://db;password={alpha;bravo}", "jdbc:sqlserver://db;password=XXXXXX"},
+		{"jdbc:sqlserver://db;password={alpha;bravo};user=sa", "jdbc:sqlserver://db;password=XXXXXX;user=sa"},
+		{"jdbc:sqlserver://db;password={al}}pha;bravo}}};user=sa", "jdbc:sqlserver://db;password=XXXXXX;user=sa"},
+		{"jdbc:sqlserver://db;password={alpha;bravo", "jdbc:sqlserver://db;password=XXXXXX"},
+		{"jdbc:sqlserver://db;applicationName={my;app};user=sa", "jdbc:sqlserver://db;applicationName={my;app};user=sa"},
+		// Parameter names with brackets are checked too.
+		{"https://x/?token[]=" + fake + "&a=1", "https://x/?token[]=XXXXXX&a=1"},
+		{"https://x/?auth[password]=" + fake, "https://x/?auth[password]=XXXXXX"},
 		{"--jdbc-url=jdbc:mysql://db/app?password=" + fake, "--jdbc-url=jdbc:mysql://db/app?password=XXXXXX"},
 		{"https://api.example.com/v1/x?access_token=" + fake + "#top", "https://api.example.com/v1/x?access_token=XXXXXX#top"},
 		{"https://api.example.com/v1/x?api_key=" + fake, "https://api.example.com/v1/x?api_key=XXXXXX"},
