@@ -471,6 +471,10 @@ func rankingPreamble(namespace string, minSeverity vulnexposure.Severity, filter
 // workload container with a summary and no report of its own is ranked from
 // its image's report, with "unknown" for every finding.
 func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
+	return findingsFromManifestsWithFullIndex(items, summaries, namespace, minSeverity, newFullReportIndex)
+}
+
+func findingsFromManifestsWithFullIndex(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity, buildFullIndex func([]storagev1beta1.Match) fullReportIndex) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
 	fullByImage := map[string]*storagev1beta1.VulnerabilityManifest{}
 	for i := range items {
 		m := &items[i]
@@ -486,6 +490,7 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 		workload  vulnexposure.Workload
 		container string
 	}
+	fullIndexes := map[*storagev1beta1.VulnerabilityManifest]fullReportIndex{}
 	out := map[vulnexposure.Workload][]prioritize.Finding{}
 	covered := map[containerKey]bool{}
 	var missingFull []string
@@ -520,7 +525,12 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 			}
 			continue
 		}
-		pair := newReportPair(m.Spec.Payload.Matches, full.Spec.Payload.Matches)
+		fullIndex, ok := fullIndexes[full]
+		if !ok {
+			fullIndex = buildFullIndex(full.Spec.Payload.Matches)
+			fullIndexes[full] = fullIndex
+		}
+		pair := newReportPairForFull(m.Spec.Payload.Matches, fullIndex)
 		// A package only the full report has is not loaded only if the filtered
 		// report was made from a profile that had finished learning. Completion
 		// "complete" alone does not say that: node-agent sets it as soon as it
@@ -543,7 +553,7 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 		// CVE, or a package the full report names under another PURL (whose
 		// own entry is then "unknown").
 		for _, match := range m.Spec.Payload.Matches {
-			if pair.inFull[loadedKey(match)] {
+			if pair.full.inFull[loadedKey(match)] {
 				continue
 			}
 			if f, ok := findingFromMatch(match, minSeverity, container, prioritize.LoadedYes); ok {
@@ -590,34 +600,47 @@ func packageKey(m storagev1beta1.Match) [4]string {
 	return [4]string{m.Vulnerability.ID, m.Artifact.Name, m.Artifact.Version, string(m.Artifact.Type)}
 }
 
-// reportPair indexes a workload's filtered report against its image's full
-// report.
-type reportPair struct {
-	loaded       map[[5]string]bool
-	inFull       map[[5]string]bool
-	filteredPURL map[[4]string][]string
-	fullPURL     map[[4]string]map[string]bool
+// fullReportIndex holds the immutable indexes of an image's full report, so
+// workloads that share the image share them too.
+type fullReportIndex struct {
+	inFull   map[[5]string]bool
+	fullPURL map[[4]string]map[string]bool
 }
 
-func newReportPair(filtered, full []storagev1beta1.Match) reportPair {
+func newFullReportIndex(full []storagev1beta1.Match) fullReportIndex {
+	idx := fullReportIndex{
+		inFull:   make(map[[5]string]bool, len(full)),
+		fullPURL: map[[4]string]map[string]bool{},
+	}
+	for _, m := range full {
+		idx.inFull[loadedKey(m)] = true
+		k := packageKey(m)
+		if idx.fullPURL[k] == nil {
+			idx.fullPURL[k] = map[string]bool{}
+		}
+		idx.fullPURL[k][m.Artifact.PURL] = true
+	}
+	return idx
+}
+
+// reportPair indexes a workload's filtered report against the immutable
+// indexes of its image's full report.
+type reportPair struct {
+	loaded       map[[5]string]bool
+	filteredPURL map[[4]string][]string
+	full         fullReportIndex
+}
+
+func newReportPairForFull(filtered []storagev1beta1.Match, full fullReportIndex) reportPair {
 	p := reportPair{
 		loaded:       make(map[[5]string]bool, len(filtered)),
-		inFull:       make(map[[5]string]bool, len(full)),
 		filteredPURL: map[[4]string][]string{},
-		fullPURL:     map[[4]string]map[string]bool{},
+		full:         full,
 	}
 	for _, m := range filtered {
 		p.loaded[loadedKey(m)] = true
 		k := packageKey(m)
 		p.filteredPURL[k] = append(p.filteredPURL[k], m.Artifact.PURL)
-	}
-	for _, m := range full {
-		p.inFull[loadedKey(m)] = true
-		k := packageKey(m)
-		if p.fullPURL[k] == nil {
-			p.fullPURL[k] = map[string]bool{}
-		}
-		p.fullPURL[k][m.Artifact.PURL] = true
 	}
 	return p
 }
@@ -638,7 +661,7 @@ func (p reportPair) loadedState(m storagev1beta1.Match, notLoaded prioritize.Loa
 			return prioritize.LoadedUnknown, loadedReasonPURL
 		}
 		for _, purl := range purls {
-			if purl == "" || !p.fullPURL[k][purl] {
+			if purl == "" || !p.full.fullPURL[k][purl] {
 				return prioritize.LoadedUnknown, loadedReasonPURL
 			}
 		}
