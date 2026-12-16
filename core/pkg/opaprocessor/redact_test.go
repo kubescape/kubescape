@@ -3,6 +3,7 @@ package opaprocessor
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/stretchr/testify/assert"
@@ -506,6 +507,18 @@ func TestRedactCommandLine_ShellCommandSubstitutions(t *testing.T) {
 			[]string{"echo", "$(app --password $(printf " + fake + "))"},
 			[]string{"echo", "$(app --password XXXXXX)"},
 		},
+		{
+			[]string{"ldapsearch", "-c", "-w$(printf " + fake + ")", "-b", "dc=x"},
+			[]string{"ldapsearch", "-c", "-wXXXXXX", "-b", "dc=x"},
+		},
+		{
+			[]string{"mysql", "-c", "-p$(printf " + fake + ")", "db"},
+			[]string{"mysql", "-c", "-pXXXXXX", "db"},
+		},
+		{
+			[]string{"curl", "-c", "-uadmin:$(printf " + fake + ")", "http://x"},
+			[]string{"curl", "-c", "-uadmin:XXXXXX", "http://x"},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
@@ -513,6 +526,40 @@ func TestRedactCommandLine_ShellCommandSubstitutions(t *testing.T) {
 			assert.Equal(t, tc.want, tc.in)
 		})
 	}
+}
+
+func TestRedactCommandLine_NestedScriptSubstitutionsBoundedWork(t *testing.T) {
+	wrap := func(inner string, depth int) string {
+		s := inner
+		for range depth {
+			s = "echo -c $(" + s + ")"
+		}
+		return s
+	}
+
+	const depth = 25
+
+	t.Run("nested echo -c without secrets stays bounded", func(t *testing.T) {
+		script := wrap("echo ok", depth)
+		argv := []string{"sh", "-c", script}
+		start := time.Now()
+		redactCommandLine(argv)
+		elapsed := time.Since(start)
+		assert.Equal(t, script, argv[2])
+		assert.Less(t, elapsed, 2*time.Second)
+	})
+
+	t.Run("nested echo -c with innermost secret redacts in bounded time", func(t *testing.T) {
+		inScript := wrap("app --password $(printf "+fake+")", depth)
+		wantScript := wrap("app --password XXXXXX", depth)
+		argv := []string{"sh", "-c", inScript}
+		start := time.Now()
+		redactCommandLine(argv)
+		elapsed := time.Since(start)
+		assert.Equal(t, wantScript, argv[2])
+		assert.NotContains(t, argv[2], fake)
+		assert.Less(t, elapsed, 2*time.Second)
+	})
 }
 
 func TestIsSecretName_AnnotationNames(t *testing.T) {

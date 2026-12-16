@@ -301,40 +301,47 @@ func (s *argState) isAttachedPassword(word string) bool {
 // but a client's own -c, as in ldapsearch -c or mysql -c, takes no script,
 // so a client password flag such as -wSECRET after it is masked first.
 func (s *argState) redactScriptArg(word string) string {
-	if masked := s.redactToolArg(word); masked != redactArg(word) {
+	if masked, ok := s.redactClientFlag(word); ok {
 		return masked
 	}
 	return redactShell(word)
 }
 
 func (s *argState) redactToolArg(word string) string {
+	if masked, ok := s.redactClientFlag(word); ok {
+		return masked
+	}
+	return redactArg(word)
+}
+
+func (s *argState) redactClientFlag(word string) (string, bool) {
 	if s.isAttachedPassword(word) {
-		return "-p" + redactedValue
+		return "-p" + redactedValue, true
 	}
 	if s.sshpassOptions && !s.sshpassValue {
 		if option, attached, ok := sshpassOption(word); ok && option == 'p' && attached != "" {
-			return word[:len(word)-len(attached)] + redactedValue
+			return word[:len(word)-len(attached)] + redactedValue, true
 		}
 	}
 	for flag, attached := range s.passwordFlags {
 		if attached && len(word) > len(flag) && strings.HasPrefix(word, flag) {
-			return flag + redactedValue
+			return flag + redactedValue, true
 		}
 	}
 	for _, pf := range s.groupedFlags {
 		if attached, ok := getoptValue(word, pf.options, pf.flag[1]); ok && attached != "" {
-			return word[:len(word)-len(attached)] + redactedValue
+			return word[:len(word)-len(attached)] + redactedValue, true
 		}
 	}
 	if s.curl {
 		if value, ok := strings.CutPrefix(word, "--user="); ok {
-			return "--user=" + redactUserPassword(value)
+			return "--user=" + redactUserPassword(value), true
 		}
 		if len(word) > 2 && strings.HasPrefix(word, "-u") {
-			return "-u" + redactUserPassword(word[2:])
+			return "-u" + redactUserPassword(word[2:]), true
 		}
 	}
-	return redactArg(word)
+	return "", false
 }
 
 // redactUserPassword masks the password of a user:password pair. The value of
@@ -571,9 +578,10 @@ func redactSubstitutions(word string) string {
 			}
 			i = end
 		case c == '"' || c == '\'':
-			if quote == c {
+			switch quote {
+			case c:
 				quote = 0
-			} else if quote == 0 {
+			case 0:
 				quote = c
 			}
 			b.WriteByte(c)
