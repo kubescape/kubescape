@@ -435,6 +435,12 @@ func (s *server) DidSave(_ context.Context, params *protocol.DidSaveTextDocument
 		return nil
 	}
 	data, err := readBounded(path)
+	if err == nil {
+		// Keep malformed UTF-16 as raw bytes so it cannot match editor text.
+		if decoded, decodeErr := textencoding.DecodeUTF16(data); decodeErr == nil {
+			data = decoded
+		}
+	}
 	if d, open, matches := s.docs.savedWithDiskCheck(path, string(data), err == nil); open {
 		if matches {
 			coord.saved(d)
