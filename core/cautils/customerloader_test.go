@@ -15,6 +15,8 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -189,6 +191,34 @@ func TestReadConfig(t *testing.T) {
 	assert.Equal(t, com.ClusterName, co.ClusterName)
 	assert.Equal(t, com.CloudReportURL, co.CloudReportURL)
 	assert.Equal(t, com.CloudAPIURL, co.CloudAPIURL)
+}
+
+func TestReadConfigDecodesByteOrderMark(t *testing.T) {
+	want := mockConfigObj()
+	plain, err := json.Marshal(want) // #nosec G117 -- test fixture; marshals a mock config object
+	assert.NoError(t, err)
+
+	utf16le, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewEncoder(), plain)
+	assert.NoError(t, err)
+	utf16be, _, err := transform.Bytes(unicode.UTF16(unicode.BigEndian, unicode.UseBOM).NewEncoder(), plain)
+	assert.NoError(t, err)
+
+	tests := map[string][]byte{
+		"utf-8 bom": append([]byte{0xEF, 0xBB, 0xBF}, plain...),
+		"utf-16 le": utf16le,
+		"utf-16 be": utf16be,
+		"no mark":   plain,
+	}
+	for name, data := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := &ConfigObj{}
+			assert.NoError(t, readConfig(data, got))
+			assert.Equal(t, want.AccountID, got.AccountID)
+			assert.Equal(t, want.ClusterName, got.ClusterName)
+			assert.Equal(t, want.CloudReportURL, got.CloudReportURL)
+			assert.Equal(t, want.CloudAPIURL, got.CloudAPIURL)
+		})
+	}
 }
 
 func TestAdoptClusterName(t *testing.T) {
