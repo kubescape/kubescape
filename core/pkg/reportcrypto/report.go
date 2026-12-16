@@ -1203,16 +1203,16 @@ var (
 	// least 22 base64 characters, the minimum for a 16 byte tag. The body can
 	// end with a closing bracket or at the end of a truncated value.
 	envelopeShape = regexp.MustCompile(`^[A-Za-z0-9+/]{16},[A-Za-z0-9+/]{22,}={0,2}(?:\]|$)`)
-	// cutOffShape matches a nonce, a comma and base64 that runs to the end of
-	// the value, so a body cut off before 22 characters. The nonce has more
+	// cutOffShape matches a nonce, a comma and base64 ending at a closing
+	// bracket or the end of the value. The nonce has more
 	// than lowercase letters after its first one, which tells it from a word
 	// as in "internationalize, localize".
-	cutOffShape = regexp.MustCompile(`^[A-Za-z0-9+/]([A-Za-z0-9+/]{15})[ \t]*,[ \t]*[A-Za-z0-9+/]+={0,2}$`)
+	cutOffShape = regexp.MustCompile(`^[A-Za-z0-9+/]([A-Za-z0-9+/]{15})[ \t]*,[ \t]*[A-Za-z0-9+/]+={0,2}(?:\]|$)`)
 	lowercase   = regexp.MustCompile(`^[a-z]+$`)
 
 	// splitNonceCutOffShape requires an internal space or tab in the nonce,
-	// an adjacent comma, and a short base64 body at the end of the value.
-	splitNonceCutOffShape = regexp.MustCompile(`^([A-Za-z0-9+/]+(?:[ \t]+[A-Za-z0-9+/]+)+),[A-Za-z0-9+/]{1,21}={0,2}$`)
+	// an adjacent comma, and a short base64 body with the same terminators.
+	splitNonceCutOffShape = regexp.MustCompile(`^([A-Za-z0-9+/]+(?:[ \t]+[A-Za-z0-9+/]+)+),[A-Za-z0-9+/]{1,21}={0,2}(?:\]|$)`)
 	// lineBreaks matches a line break and the indentation around it.
 	lineBreaks = regexp.MustCompile(`\s*[\r\n]\s*`)
 )
