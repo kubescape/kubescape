@@ -56,6 +56,9 @@ func validateEndpoint(endpoint string) (*url.URL, error) {
 // Send POSTs already-marshaled JSON to endpoint. Errors never include secrets
 // from endpoint paths, queries, fragments, or userinfo.
 func Send(ctx context.Context, client Doer, endpoint string, payload []byte) error {
+	if client == nil {
+		return fmt.Errorf("notification client is nil")
+	}
 	u, err := validateEndpoint(endpoint)
 	if err != nil {
 		return err
@@ -70,8 +73,13 @@ func Send(ctx context.Context, client Doer, endpoint string, payload []byte) err
 	if err != nil {
 		return fmt.Errorf("send notification to %s failed", SafeTarget(endpoint))
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBody))
+	if resp == nil {
+		return fmt.Errorf("send notification to %s failed: empty HTTP response", SafeTarget(endpoint))
+	}
+	if resp.Body != nil {
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBody))
+	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return fmt.Errorf("notification endpoint %s returned %s", SafeTarget(endpoint), strings.TrimSpace(resp.Status))
 	}
