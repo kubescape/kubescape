@@ -16,7 +16,7 @@ test:
 # it stays reproducible instead of hand-maintained. Bump CEL_LIBRARY_VERSION to
 # vendor a newer bundle.
 CEL_VAPDATA_DIR := core/pkg/opaprocessor/cel/vapdata
-CEL_LIBRARY_VERSION := v0.16
+CEL_LIBRARY_VERSION := v0.17
 CEL_LIBRARY_BASE_URL := https://github.com/kubescape/cel-admission-library/releases/download/$(CEL_LIBRARY_VERSION)
 CEL_VAP_FILES := \
 	kubescape-validating-admission-policies.yaml \
@@ -33,8 +33,8 @@ CEL_VAP_FILES := \
 # `make sync-vap-digests`, check the values against the upstream release, then
 # paste them below in the same commit as the version bump.
 CEL_VAP_DIGESTS := \
-	kubescape-validating-admission-policies.yaml=a4bae21b827faa1459dfb9986f49adaa19d8589b7aadfcc909a9d04c00dc8578 \
-	basic-control-configuration.yaml=e6ff3c18cfb60d8eaf463049dbfea9eae69891d32304193df727cebad2f8a285 \
+	kubescape-validating-admission-policies.yaml=650cdda6575249fe6ca79d1196c156e15f1879bc9c2b6ae9aae1b407346a8233 \
+	basic-control-configuration.yaml=815a3d21eb4bec7276c43d27dff65f7f0868c2a99ca1e5e0c3cd381c1d5dfff1 \
 	policy-configuration-definition.yaml=04c872af48fa6d8c43b7969b742b32a9438ce1d77558f4c3efe50963a365df5d
 
 # sha256sum on GNU coreutils, shasum on macOS; both print "<digest>  <file>".
