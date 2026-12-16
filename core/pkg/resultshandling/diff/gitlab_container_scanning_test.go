@@ -79,6 +79,37 @@ func TestPrintVulnerabilityGitLabContainerScanning_MultiImageProvenanceAndGHSA(t
 	assert.Equal(t, "ghsa", v.Identifiers[0].Type)
 }
 
+func TestPrintVulnerabilityGitLabContainerScanning_KeepsHighestSeverityFindingTogether(t *testing.T) {
+	base := writeJSONReport(t, imageDocument("base:1"))
+	low := json.RawMessage(`{"source":{"target":"example/worker:a"},"matches":[{"artifact":{"name":"sample","version":"1","type":"deb","purl":"pkg:deb/sample@1"},"vulnerability":{"id":"DEMO-1","severity":"Low","fix":{"versions":["1.1"]}}}]}`)
+	critical := json.RawMessage(`{"source":{"target":"example/api:b"},"matches":[{"artifact":{"name":"sample","version":"2","type":"deb","purl":"pkg:deb/sample@2"},"vulnerability":{"id":"DEMO-1","severity":"Critical","fix":{"versions":["2.1"]}}}]}`)
+
+	for _, tt := range []struct {
+		name string
+		head []json.RawMessage
+	}{
+		{"low first", []json.RawMessage{low, critical}},
+		{"critical first", []json.RawMessage{critical, low}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cs, err := ComputeVulnerabilities(base, writeJSONReport(t, tt.head))
+			require.NoError(t, err)
+
+			var out bytes.Buffer
+			require.NoError(t, PrintVulnerabilityGitLabContainerScanning(&out, cs, "critical"))
+			var report diffGitLabContainerScanningReport
+			require.NoError(t, json.Unmarshal(out.Bytes(), &report))
+			require.Len(t, report.Vulnerabilities, 1)
+
+			finding := report.Vulnerabilities[0]
+			assert.Equal(t, "Critical", finding.Severity)
+			assert.Equal(t, "example/api:b", finding.Location.Image)
+			assert.Equal(t, "2", finding.Location.Dependency.Version)
+			assert.Equal(t, "Upgrade sample to 2.1", finding.Solution)
+		})
+	}
+}
+
 func TestPrintVulnerabilityGitLabContainerScanning_BackfillsDuplicateImage(t *testing.T) {
 	base := writeJSONReport(t, imageDocument("nginx:1.26"))
 	finding := testMatch{"CVE-TEST", "High", "curl", "1.0", "apk", nil}
