@@ -86,14 +86,19 @@ func GetKSCloudAPIConnector() *v1.KSCloudAPI {
 
 	// we return a shallow clone that may be freely modified by the caller.
 	client := *globalKSCloudAPIConnector
-	options := *globalKSCloudAPIConnector.KsCloudOptions
-	client.KsCloudOptions = &options
+	if globalKSCloudAPIConnector.KsCloudOptions != nil {
+		options := *globalKSCloudAPIConnector.KsCloudOptions
+		client.KsCloudOptions = &options
+	}
 
 	return &client
 }
 
 // HTTPPost provides a low-level utility that sends a POST request to a given url
 func HTTPPost(client *http.Client, fullURL string, body []byte, headers map[string]string) (io.ReadCloser, int64, error) {
+	if client == nil {
+		return nil, 0, fmt.Errorf("http client is nil")
+	}
 
 	req, err := http.NewRequest(http.MethodPost, fullURL, bytes.NewBuffer(body))
 	if err != nil {
@@ -105,23 +110,30 @@ func HTTPPost(client *http.Client, fullURL string, body []byte, headers map[stri
 	if err != nil {
 		return nil, 0, err
 	}
+	if resp == nil {
+		return nil, 0, fmt.Errorf("http response is nil")
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body := resp.Body
+		var bodyBytes []byte
+		if resp.Body != nil {
+			body := resp.Body
 
-		// Read up to 1024 bytes (the max ErrAPI processes) so it can format the error message.
-		bodyBytes, readErr := io.ReadAll(io.LimitReader(body, 1024))
-		if readErr != nil {
-			logger.L().Warning("failed to fully read error response body", helpers.Error(readErr))
-		}
+			// Read up to 1024 bytes (the max ErrAPI processes) so it can format the error message.
+			var readErr error
+			bodyBytes, readErr = io.ReadAll(io.LimitReader(body, 1024))
+			if readErr != nil {
+				logger.L().Warning("failed to fully read error response body", helpers.Error(readErr))
+			}
 
-		// Drain a bounded remainder of the response body so small error responses still reuse
-		// the TCP connection while oversized or unbounded error streams cannot stall the client.
-		if _, err := io.Copy(io.Discard, io.LimitReader(body, maxHTTPPostErrorDrainBytes)); err != nil {
-			logger.L().Debug("failed to drain error response body", helpers.Error(err))
-		}
-		if err := resp.Body.Close(); err != nil {
-			logger.L().Debug("failed to close error response body", helpers.Error(err))
+			// Drain a bounded remainder of the response body so small error responses still reuse
+			// the TCP connection while oversized or unbounded error streams cannot stall the client.
+			if _, err := io.Copy(io.Discard, io.LimitReader(body, maxHTTPPostErrorDrainBytes)); err != nil {
+				logger.L().Debug("failed to drain error response body", helpers.Error(err))
+			}
+			if err := resp.Body.Close(); err != nil {
+				logger.L().Debug("failed to close error response body", helpers.Error(err))
+			}
 		}
 
 		// Restore the body for utils.ErrAPI so it can format the error message
@@ -130,6 +142,6 @@ func HTTPPost(client *http.Client, fullURL string, body []byte, headers map[stri
 		return nil, 0, utils.ErrAPI(resp)
 	}
 
-	return resp.Body, resp.ContentLength, err
+	return resp.Body, resp.ContentLength, nil
 
 }

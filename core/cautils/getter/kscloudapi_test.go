@@ -322,3 +322,64 @@ func TestHTTPPost_BoundsErrorResponseDrain(t *testing.T) {
 		})
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestKSCloudAPIConnector_NilGuards(t *testing.T) {
+	t.Run("GetKSCloudAPIConnector handles nil KsCloudOptions", func(t *testing.T) {
+		globalMx.Lock()
+		defer globalMx.Unlock()
+
+		globalKSCloudAPIConnectorMutex.Lock()
+		prev := globalKSCloudAPIConnector
+		globalKSCloudAPIConnector = &v1.KSCloudAPI{}
+		globalKSCloudAPIConnectorMutex.Unlock()
+		t.Cleanup(func() {
+			globalKSCloudAPIConnectorMutex.Lock()
+			globalKSCloudAPIConnector = prev
+			globalKSCloudAPIConnectorMutex.Unlock()
+		})
+
+		got := GetKSCloudAPIConnector()
+		require.NotNil(t, got)
+		assert.Nil(t, got.KsCloudOptions)
+	})
+
+	t.Run("HTTPPost handles nil client", func(t *testing.T) {
+		_, _, err := HTTPPost(nil, "https://example.com/api", []byte("{}"), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "client is nil")
+	})
+
+	t.Run("HTTPPost handles error response with nil body", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusBadGateway,
+					Status:     "502 Bad Gateway",
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			}),
+		}
+
+		_, _, err := HTTPPost(client, "https://example.com/api", []byte("{}"), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "502 Bad Gateway")
+	})
+
+	t.Run("HTTPPost handles nil response without error", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return nil, nil
+			}),
+		}
+
+		_, _, err := HTTPPost(client, "https://example.com/api", []byte("{}"), nil)
+		require.Error(t, err)
+	})
+}
