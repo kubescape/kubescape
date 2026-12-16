@@ -48,6 +48,12 @@ func TestRedactArg(t *testing.T) {
 		{`sh -c "server --password '-` + fake + `'"`, `sh -c "server --password XXXXXX"`},
 		{`server --password "-` + fake + `" --port 80`, "server --password XXXXXX --port 80"},
 		{"server --password --port 80", "server --password --port 80"},
+		{"server --password -" + fake + " --port 80", "server --password XXXXXX --port 80"},
+		{"server --password -1" + fake, "server --password XXXXXX"},
+		{"app --connection-string -user:" + fake + "@tcp(db)/app", "app --connection-string XXXXXX"},
+		{"server --password -v", "server --password -v"},
+		{"server --password --port=80", "server --password --port=80"},
+		{"server --password --token " + fake, "server --password --token XXXXXX"},
 		{`server --token 'true'`, `server --token 'true'`},
 		{"Authorization: Bearer " + fake, "Authorization: XXXXXX"},
 		{"X-Api-Key: " + fake, "X-Api-Key: XXXXXX"},
@@ -77,6 +83,12 @@ func TestRedactCommandLine(t *testing.T) {
 	argv := []string{"server", "--password", fake, "--secret", "--verbose", "--port", "80", "--token=" + fake, "--enable-token-auth", "true"}
 	redactCommandLine(argv)
 	assert.Equal(t, []string{"server", "--password", "XXXXXX", "--secret", "--verbose", "--port", "80", "--token=XXXXXX", "--enable-token-auth", "true"}, argv)
+}
+
+func TestRedactCommandLine_DashPrefixedValue(t *testing.T) {
+	argv := []string{"server", "--password", "-" + fake, "--secret", "--debug", "--token", "-v"}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"server", "--password", "XXXXXX", "--secret", "--debug", "--token", "-v"}, argv)
 }
 
 func TestRedactCommandLine_FlagValueSpansCommandAndArgs(t *testing.T) {

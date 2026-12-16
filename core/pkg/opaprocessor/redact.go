@@ -36,6 +36,9 @@ var (
 	assignmentNamePattern = regexp.MustCompile(`^-{0,2}[A-Za-z_][A-Za-z0-9_.-]*$`)
 	headerPattern         = regexp.MustCompile(`^([A-Za-z0-9_-]+):\s*\S`)
 
+	// What a flag looks like: --debug, --port=80, -v, - or --.
+	flagPattern = regexp.MustCompile(`^(--?|-[A-Za-z]|--[A-Za-z][A-Za-z0-9._-]*(=.*)?)$`)
+
 	secretHeaders = map[string]struct{}{
 		"authorization":       {},
 		"proxy-authorization": {},
@@ -64,8 +67,11 @@ func isSecretHeader(name string) bool {
 	return ok || isSecretName(name)
 }
 
+// isFlagValue reports whether word, coming after a secret flag, is its value.
+// A value may start with '-', as -s3cret does, so only words that look like a
+// flag are kept. A secret shaped like a long flag (--abc) is still kept.
 func isFlagValue(word string) bool {
-	return !strings.HasPrefix(word, "-") && !isBool(word)
+	return !flagPattern.MatchString(word) && !isBool(word)
 }
 
 // redactWord masks the secret part of a single argument: the value of a
