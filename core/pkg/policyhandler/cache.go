@@ -149,5 +149,7 @@ func (c *TimedCache[T]) invalidateLocked() {
 	if c.stopped.Load() != cacheStateActive {
 		return
 	}
+	var zero T
+	c.value = zero
 	c.isSet = false
 }
