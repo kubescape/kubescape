@@ -1204,8 +1204,11 @@ var (
 	// end with a closing bracket or at the end of a truncated value.
 	envelopeShape = regexp.MustCompile(`^[A-Za-z0-9+/]{16},[A-Za-z0-9+/]{22,}={0,2}(?:\]|$)`)
 	// cutOffShape matches a nonce, a comma and base64 that runs to the end of
-	// the value, so a body cut off before 22 characters.
-	cutOffShape = regexp.MustCompile(`^[A-Za-z0-9+/]{16},[A-Za-z0-9+/]+={0,2}$`)
+	// the value, so a body cut off before 22 characters. The nonce has more
+	// than lowercase letters after its first one, which tells it from a word
+	// as in "internationalize, localize".
+	cutOffShape = regexp.MustCompile(`^[A-Za-z0-9+/]([A-Za-z0-9+/]{15})[ \t]*,[ \t]*[A-Za-z0-9+/]+={0,2}$`)
+	lowercase   = regexp.MustCompile(`^[a-z]+$`)
 	// lineBreaks matches a line break and the indentation around it.
 	lineBreaks = regexp.MustCompile(`\s*[\r\n]\s*`)
 )
@@ -1216,9 +1219,9 @@ var (
 // Reports do not write whitespace or quotes after the prefix. When the text
 // starts like a mention, remove spaces and line breaks to check for a
 // recognizable envelope, even if the closing bracket is missing. A value cut
-// off early is recognized when only line breaks were added to it, since text
-// has spaces between its words. Values with a damaged nonce or body can still
-// look like plain text.
+// off early is recognized when line breaks, or spaces around the comma, were
+// added to it, since text has spaces between its words. Values with a damaged
+// nonce or body can still look like plain text.
 func isBareMarker(tail string) bool {
 	if tail == "" {
 		return true
@@ -1227,8 +1230,11 @@ func isBareMarker(tail string) bool {
 		return false
 	}
 	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
-	return !envelopeShape.MatchString(strings.Join(strings.Fields(text), "")) &&
-		!cutOffShape.MatchString(strings.TrimRight(lineBreaks.ReplaceAllString(text, ""), " \t\"'`"))
+	if envelopeShape.MatchString(strings.Join(strings.Fields(text), "")) {
+		return false
+	}
+	cutOff := cutOffShape.FindStringSubmatch(strings.TrimRight(lineBreaks.ReplaceAllString(text, ""), " \t\"'`"))
+	return cutOff == nil || lowercase.MatchString(cutOff[1])
 }
 
 // validateNoEncryptedValues fails closed if any ciphertext remains outside the

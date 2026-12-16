@@ -1214,6 +1214,8 @@ func TestHasReportCiphertextRejectsDamagedValuesAfterPlainText(t *testing.T) {
 		{"wrapped and cut off before the bracket", wrapped(nonce+","+sealed, 4)},
 		{"spaces around the comma", " " + nonce + " , " + sealed + " ]"},
 		{"cut off in the ciphertext", " " + nonce + ",Zm9v"},
+		{"cut off after a spaced comma", " " + nonce + ", Zm9v"},
+		{"cut off with spaces around the comma", " " + nonce + " , Zm9v"},
 		{"wrapped and cut off in the ciphertext", wrapped(nonce+",Zm9v", 4)},
 		{"indented lines and cut off in the ciphertext", "\n  " + nonce[:8] + "\n  " + nonce[8:] + ",Zm9v\n"},
 		{"quote before the nonce", `"` + nonce + "," + sealed + "]"},
@@ -1237,7 +1239,6 @@ func TestHasReportCiphertextRejectsDamagedValuesAfterPlainText(t *testing.T) {
 func TestHasReportCiphertextAcceptsUnrecognizableSpacedEnvelopes(t *testing.T) {
 	const nonce, sealed = "q83vEjRWeJCrze8B", "Zm9vYmFyMTIzNDU2Nzg5MGFiY2RlZg=="
 	for name, tail := range map[string]string{
-		"cut off after a spaced comma":   " " + nonce + ", Zm9v",
 		"cut off after the comma":        " " + nonce + ",",
 		"cut off after the nonce":        " " + nonce,
 		"short nonce":                    " bm9uY2U=,abc-def]",
@@ -1259,6 +1260,7 @@ func TestDecryptReportPreservesPlainTextMarkerWithPunctuation(t *testing.T) {
 		"ENC[AES256_GCM, the padding symbol is =",
 		"ENC[AES256_GCM, plain text, more]",
 		"ENC[AES256_GCM, use Kubernetes API",
+		"ENC[AES256_GCM, internationalize, localize",
 		`The prefix "ENC[AES256_GCM," means encrypted data; see https://example.com?a=b]`,
 	} {
 		t.Run(text, func(t *testing.T) {
