@@ -39,6 +39,7 @@ type topVulnOutput struct {
 	NarrowWith map[string]any `json:"narrow_with"`
 	Items      []topVulnItem  `json:"items"`
 	Warnings   []string       `json:"warnings"`
+	Note       string         `json:"note"`
 }
 
 // callTopVulnerabilitiesRaw serves reports and summaries from a fake storage;
@@ -269,6 +270,9 @@ func TestTopVulnerabilitiesWarnsWhenSummariesCannotBeListed(t *testing.T) {
 	require.Equal(t, 3, out.Total)
 	require.Len(t, out.Warnings, 1)
 	require.Contains(t, out.Warnings[0], "could not list VulnerabilityManifestSummary objects")
+	t.Logf("total=%d truncated=%t note=%q warnings=%q", out.Total, out.Truncated, out.Note, out.Warnings)
+	require.Contains(t, out.Note, "across workloads Kubescape can associate with stored reports")
+	require.Contains(t, out.Note, "Check warnings for incomplete coverage.")
 }
 
 func TestTopVulnerabilitiesRejectsBadArguments(t *testing.T) {
