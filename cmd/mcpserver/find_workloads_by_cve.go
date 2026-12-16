@@ -96,7 +96,7 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByCVE(ctx context.Context, cveI
 	for w, findings := range findingsByWorkload {
 		matched := make([]prioritize.Finding, 0)
 		for _, f := range findings {
-			if strings.EqualFold(f.ID, cveID) {
+			if findingHasID(f, cveID) {
 				matched = append(matched, f)
 			}
 		}
@@ -159,6 +159,21 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByCVE(ctx context.Context, cveI
 		result["warnings"] = warnings
 	}
 	return marshalToolResult(result)
+}
+
+// findingHasID reports whether a finding is the given vulnerability, under
+// its own ID or one of its aliases: grype names a package matched through
+// the GitHub advisory database by its GHSA ID and lists the CVE as related.
+func findingHasID(f prioritize.Finding, id string) bool {
+	if strings.EqualFold(f.ID, id) {
+		return true
+	}
+	for _, alias := range f.Aliases {
+		if strings.EqualFold(alias, id) {
+			return true
+		}
+	}
+	return false
 }
 
 // aggregateLoadedState summarizes the loaded state across all matching packages
