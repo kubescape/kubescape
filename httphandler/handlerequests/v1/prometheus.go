@@ -117,9 +117,16 @@ func (handler *HTTPHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 	defer os.Remove(resultsFile)    // remove prometheus format results file
 
 	// handle response
+	if results == nil {
+		writeMetricsJSONError(w, &utilsmetav1.Response{
+			ID:       scanID,
+			Type:     utilsapisv1.ErrorScanResponseType,
+			Response: "metrics scan returned empty response",
+		})
+		return
+	}
 	if results.Type == utilsapisv1.ErrorScanResponseType {
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write(responseToBytes(results))
+		writeMetricsJSONError(w, results)
 		return
 	}
 
@@ -127,15 +134,21 @@ func (handler *HTTPHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 	resolvedFile, _ := printer.ResolveOutputFile(printer.PrometheusFormat, resultsFile, "")
 	f, err := openBoundedResultFile(resolvedFile, cautils.GetMaxFileSize())
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
 		results.Type = utilsapisv1.ErrorScanResponseType
 		results.Response = fmt.Sprintf("failed read results from file. reason: %s", err.Error())
-		w.Write(responseToBytes(results))
+		writeMetricsJSONError(w, results)
 		return
 	}
 
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	w.Write(f)
+}
+
+func writeMetricsJSONError(w http.ResponseWriter, results *utilsmetav1.Response) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusInternalServerError)
+	w.Write(responseToBytes(results))
 }
 
 func getPrometheusDefaultScanCommand(scanID, resultsFile, frameworksParam string) (*cautils.ScanInfo, []cautils.PolicyIdentifier) {
