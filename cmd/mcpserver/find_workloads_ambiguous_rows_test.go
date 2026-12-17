@@ -48,6 +48,8 @@ func TestFindWorkloadsByPackageMarksRowsWithAmbiguousExcludedFindings(t *testing
 
 	result := callFindWorkloadsRaw(t, reports, map[string]any{"package": "source-a"})
 	require.False(t, result.IsError, toolResultText(t, result))
+	// Printed with -v, so the same command shows the response on any branch.
+	t.Logf("response: %s", toolResultText(t, result))
 	var out struct {
 		Items []map[string]any `json:"items"`
 	}
