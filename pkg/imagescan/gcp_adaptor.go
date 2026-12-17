@@ -108,7 +108,10 @@ func (a *GCPAdaptor) Login(ctx context.Context, registry string, credentials Reg
 		return fmt.Errorf("explicit credentials are intentionally unsupported for gcp; use Application Default Credentials or Workload Identity")
 	}
 
-	parts := strings.Split(strings.TrimSpace(registry), "/")
+	// The scheme is ignored: GCP queries go to the Container Analysis API, never to the registry.
+	// parseRegistryHostAndScheme is not used here: it rejects "@", which a path may contain.
+	_, address := stripRegistryScheme(registry)
+	parts := strings.Split(address, "/")
 	if len(parts) < 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
 		return fmt.Errorf("invalid gcp registry format: expected location-docker.pkg.dev/project/repository, got %s", registry)
 	}
