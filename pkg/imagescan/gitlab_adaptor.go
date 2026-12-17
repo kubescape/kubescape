@@ -73,11 +73,27 @@ func (w *gitlabAPIWrapper) DoGraphQL(ctx context.Context, query string, variable
 	return bodyBytes, nil
 }
 
+// Default active vulnerability states queried from GitLab GraphQL API.
+const (
+	GitlabVulnerabilityStateDetected  = "DETECTED"
+	GitlabVulnerabilityStateConfirmed = "CONFIRMED"
+	GitlabVulnerabilityStateResolved  = "RESOLVED"
+	GitlabVulnerabilityStateDismissed = "DISMISSED"
+)
+
+var defaultGitLabVulnerabilityStates = []string{
+	GitlabVulnerabilityStateDetected,
+	GitlabVulnerabilityStateConfirmed,
+}
+
 // GitlabAdaptorConfig configures optional behavior for GitlabAdaptor.
 type GitlabAdaptorConfig struct {
 	// AllowInsecureHTTPCredentials allows transmitting credentials over plain HTTP.
 	// This should only be used in local test environments.
 	AllowInsecureHTTPCredentials bool
+	// VulnerabilityStates restricts which GitLab vulnerability states are fetched.
+	// When empty, only active states (DETECTED, CONFIRMED) are queried.
+	VulnerabilityStates []string
 }
 
 // GitlabAdaptorOption configures optional settings on GitlabAdaptor.
@@ -87,6 +103,21 @@ type GitlabAdaptorOption func(*GitlabAdaptorConfig)
 func WithGitlabInsecureHTTPCredentials() GitlabAdaptorOption {
 	return func(c *GitlabAdaptorConfig) {
 		c.AllowInsecureHTTPCredentials = true
+	}
+}
+
+// WithGitlabVulnerabilityStates overrides the GitLab vulnerability states queried by GetImagesVulnerabilities.
+// Empty values are ignored; if no non-empty states are provided, the default active states (DETECTED, CONFIRMED) are used.
+func WithGitlabVulnerabilityStates(states ...string) GitlabAdaptorOption {
+	return func(c *GitlabAdaptorConfig) {
+		normalized := make([]string, 0, len(states))
+		for _, s := range states {
+			trimmed := strings.ToUpper(strings.TrimSpace(s))
+			if trimmed != "" && !slices.Contains(normalized, trimmed) {
+				normalized = append(normalized, trimmed)
+			}
+		}
+		c.VulnerabilityStates = normalized
 	}
 }
 
@@ -367,6 +398,108 @@ func imageMatches(locationImage string, imageID ContainerImageIdentifier) bool {
 	return gitLabLocationMatches(locationImage, imageID)
 }
 
+func (a *GitlabAdaptor) vulnerabilityStates() []string {
+	if len(a.config.VulnerabilityStates) == 0 {
+		return slices.Clone(defaultGitLabVulnerabilityStates)
+	}
+	return slices.Clone(a.config.VulnerabilityStates)
+}
+
+func inactiveGitLabVulnerabilityStates(active []string) []string {
+	var missing []string
+	for _, candidate := range []string{GitlabVulnerabilityStateResolved, GitlabVulnerabilityStateDismissed} {
+		if !slices.Contains(active, candidate) {
+			missing = append(missing, candidate)
+		}
+	}
+	return missing
+}
+
+func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
+	ctx context.Context,
+	client GitlabAPI,
+	fullPath string,
+	query string,
+	states []string,
+	keepPartialOnGraphQLError bool,
+) ([]gitlabVulnerabilityNode, error) {
+	var nodes []gitlabVulnerabilityNode
+	var afterCursor string
+	hasNextPage := true
+	var fetchErr error
+	seenCursors := make(map[string]struct{})
+	pagesFetched := 0
+
+	for hasNextPage {
+		variables := map[string]interface{}{
+			"fullPath": fullPath,
+			"states":   states,
+		}
+		if afterCursor != "" {
+			variables["after"] = afterCursor
+		}
+
+		data, err := client.DoGraphQL(ctx, query, variables)
+		if err != nil {
+			fetchErr = fmt.Errorf("failed to query vulnerabilities for repository %s: %w", fullPath, err)
+			logger.L().Warning("image scan error, result may be incomplete", helpers.Error(fetchErr))
+			break
+		}
+
+		var resp gitlabGraphQLResponse
+		if err := json.Unmarshal(data, &resp); err != nil {
+			fetchErr = fmt.Errorf("failed to parse vulnerability payload: %w", err)
+			logger.L().Warning("failed to parse vulnerability payload, result may be incomplete", helpers.Error(fetchErr))
+			break
+		}
+
+		if len(resp.Errors) > 0 {
+			// Execution errors may accompany usable partial data. Keep
+			// this page's findings, but stop and return the error so the
+			// result cannot be mistaken for a complete scan.
+			if keepPartialOnGraphQLError && resp.Data.Project != nil && resp.Data.Project.Vulnerabilities != nil {
+				for _, node := range resp.Data.Project.Vulnerabilities.Nodes {
+					if node.Title != "" {
+						nodes = append(nodes, node)
+					}
+				}
+			}
+			fetchErr = fmt.Errorf("graphql error: %s", resp.Errors[0].Message)
+			logger.L().Warning("failed to fetch vulnerabilities due to graphql error, result may be incomplete", helpers.Error(fetchErr))
+			break
+		}
+
+		if resp.Data.Project == nil {
+			fetchErr = fmt.Errorf("project not found or permission denied (project is null)")
+			logger.L().Warning("failed to fetch vulnerabilities due to missing project, result may be incomplete", helpers.Error(fetchErr))
+			break
+		}
+
+		// A null connection may mean the report is inaccessible. Keep
+		// earlier pages, but never silently treat it as the final page.
+		if resp.Data.Project.Vulnerabilities == nil {
+			fetchErr = fmt.Errorf("missing vulnerability connection for repository %s", fullPath)
+			break
+		}
+
+		nodes = append(nodes, resp.Data.Project.Vulnerabilities.Nodes...)
+		pagesFetched++
+
+		afterCursor, hasNextPage, fetchErr = nextGitLabVulnerabilityCursor(
+			resp.Data.Project.Vulnerabilities.PageInfo.HasNextPage,
+			resp.Data.Project.Vulnerabilities.PageInfo.EndCursor,
+			seenCursors,
+			pagesFetched,
+		)
+		if fetchErr != nil {
+			logger.L().Warning("stopping invalid gitlab vulnerability pagination, result may be incomplete", helpers.Error(fetchErr))
+			break
+		}
+	}
+
+	return nodes, fetchErr
+}
+
 // GetImagesVulnerabilities retrieves the vulnerability reports for a list of image identifiers.
 func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs []ContainerImageIdentifier) ([]ContainerImageVulnerabilityReport, error) {
 	a.mu.RLock()
@@ -380,7 +513,10 @@ func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 	var reports []ContainerImageVulnerabilityReport
 	var aggErr error
 	cache := make(map[string]vulnCacheEntry)
+	inactiveCache := make(map[string]vulnCacheEntry)
 	projectCache := make(map[string]gitLabProjectResolution)
+	states := a.vulnerabilityStates()
+	inactiveStates := inactiveGitLabVulnerabilityStates(states)
 
 	for _, imageID := range imageIDs {
 		report := ContainerImageVulnerabilityReport{
@@ -398,17 +534,19 @@ func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 		}
 
 		var projectNodes []gitlabVulnerabilityNode
+		var projectFetchErr error
 
 		if entry, ok := cache[fullPath]; ok {
 			projectNodes = entry.nodes
+			projectFetchErr = entry.err
 			if entry.err != nil {
 				aggErr = errors.Join(aggErr, entry.err)
 			}
 		} else {
 			query := `
-				query($fullPath: ID!, $after: String) {
+				query($fullPath: ID!, $after: String, $states: [VulnerabilityState!]) {
 					project(fullPath: $fullPath) {
-						vulnerabilities(reportType: [CONTAINER_SCANNING], after: $after) {
+						vulnerabilities(reportType: [CONTAINER_SCANNING], state: $states, after: $after) {
 							pageInfo {
 								hasNextPage
 								endCursor
@@ -431,81 +569,10 @@ func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 				}
 			`
 
-			var afterCursor string
-			hasNextPage := true
-			var fetchErr error
-			seenCursors := make(map[string]struct{})
-			pagesFetched := 0
-
-			for hasNextPage {
-				variables := map[string]interface{}{
-					"fullPath": fullPath,
-				}
-				if afterCursor != "" {
-					variables["after"] = afterCursor
-				}
-
-				data, err := client.DoGraphQL(ctx, query, variables)
-				if err != nil {
-					fetchErr = fmt.Errorf("failed to query vulnerabilities for repository %s: %w", fullPath, err)
-					logger.L().Warning("image scan error, result may be incomplete", helpers.Error(fetchErr))
-					break
-				}
-
-				var resp gitlabGraphQLResponse
-				if err := json.Unmarshal(data, &resp); err != nil {
-					fetchErr = fmt.Errorf("failed to parse vulnerability payload: %w", err)
-					logger.L().Warning("failed to parse vulnerability payload, result may be incomplete", helpers.Error(fetchErr))
-					break
-				}
-
-				if len(resp.Errors) > 0 {
-					// Execution errors may accompany usable partial data. Keep
-					// this page's findings, but stop and return the error so the
-					// result cannot be mistaken for a complete scan.
-					if resp.Data.Project != nil && resp.Data.Project.Vulnerabilities != nil {
-						for _, node := range resp.Data.Project.Vulnerabilities.Nodes {
-							if node.Title != "" {
-								projectNodes = append(projectNodes, node)
-							}
-						}
-					}
-					fetchErr = fmt.Errorf("graphql error: %s", resp.Errors[0].Message)
-					logger.L().Warning("failed to fetch vulnerabilities due to graphql error, result may be incomplete", helpers.Error(fetchErr))
-					break
-				}
-
-				if resp.Data.Project == nil {
-					fetchErr = fmt.Errorf("project not found or permission denied (project is null)")
-					logger.L().Warning("failed to fetch vulnerabilities due to missing project, result may be incomplete", helpers.Error(fetchErr))
-					break
-				}
-
-				// A null connection may mean the report is inaccessible. Keep
-				// earlier pages, but never silently treat it as the final page.
-				if resp.Data.Project.Vulnerabilities == nil {
-					fetchErr = fmt.Errorf("missing vulnerability connection for repository %s", fullPath)
-					break
-				}
-
-				projectNodes = append(projectNodes, resp.Data.Project.Vulnerabilities.Nodes...)
-				pagesFetched++
-
-				afterCursor, hasNextPage, fetchErr = nextGitLabVulnerabilityCursor(
-					resp.Data.Project.Vulnerabilities.PageInfo.HasNextPage,
-					resp.Data.Project.Vulnerabilities.PageInfo.EndCursor,
-					seenCursors,
-					pagesFetched,
-				)
-				if fetchErr != nil {
-					logger.L().Warning("stopping invalid gitlab vulnerability pagination, result may be incomplete", helpers.Error(fetchErr))
-					break
-				}
-			}
-
-			cache[fullPath] = vulnCacheEntry{nodes: projectNodes, err: fetchErr}
-			if fetchErr != nil {
-				aggErr = errors.Join(aggErr, fetchErr)
+			projectNodes, projectFetchErr = a.fetchGitLabVulnerabilityPages(ctx, client, fullPath, query, states, true)
+			cache[fullPath] = vulnCacheEntry{nodes: projectNodes, err: projectFetchErr}
+			if projectFetchErr != nil {
+				aggErr = errors.Join(aggErr, projectFetchErr)
 			}
 		}
 
@@ -536,6 +603,41 @@ func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 
 		if len(report.Vulnerabilities) > 0 {
 			report.Status = ScanStatusScanned
+		} else if projectFetchErr == nil && len(inactiveStates) > 0 {
+			inactiveEntry, ok := inactiveCache[fullPath]
+			if !ok {
+				inactiveQuery := `
+					query($fullPath: ID!, $after: String, $states: [VulnerabilityState!]) {
+						project(fullPath: $fullPath) {
+							vulnerabilities(reportType: [CONTAINER_SCANNING], state: $states, after: $after) {
+								pageInfo {
+									hasNextPage
+									endCursor
+								}
+								nodes {
+									location {
+										... on VulnerabilityLocationContainerScanning {
+											image
+										}
+									}
+								}
+							}
+						}
+					}
+				`
+				inactiveNodes, inactiveErr := a.fetchGitLabVulnerabilityPages(ctx, client, fullPath, inactiveQuery, inactiveStates, false)
+				inactiveEntry = vulnCacheEntry{nodes: inactiveNodes, err: inactiveErr}
+				inactiveCache[fullPath] = inactiveEntry
+			}
+			if inactiveEntry.err != nil {
+				aggErr = errors.Join(aggErr, inactiveEntry.err)
+			}
+			for _, node := range inactiveEntry.nodes {
+				if imageMatches(node.Location.Image, imageID) {
+					report.Status = ScanStatusScanned
+					break
+				}
+			}
 		}
 
 		reports = append(reports, report)

@@ -176,6 +176,46 @@ func (t *recordingTransformer) replaceKnownIdentitiesInPlaintext(value string) s
 	return result.String()
 }
 
+// In a valid Kubernetes label selector, < and > only occur as comparison
+// operators. Capture just the operand to preserve key spelling and whitespace.
+var numericLabelOperand = regexp.MustCompile(`[<>]\s*([0-9]+)`)
+
+func (t *recordingTransformer) replacePullDiagnostic(diagnostic string) (string, error) {
+	diagnostic, err := t.replaceDiagnosticIdentities(diagnostic)
+	if err != nil {
+		return "", err
+	}
+
+	const labelMarker = "labelSelector: "
+	const fieldMarker = ", fieldSelector: "
+	before, rest, ok := strings.Cut(diagnostic, labelMarker)
+	if !ok {
+		return diagnostic, nil
+	}
+	selector, after, ok := strings.Cut(rest, fieldMarker)
+	if !ok {
+		return diagnostic, nil
+	}
+
+	var out strings.Builder
+	last := 0
+	for _, match := range numericLabelOperand.FindAllStringSubmatchIndex(selector, -1) {
+		start, end := match[2], match[3]
+		value, err := t.Transform("lbl", selector[start:end])
+		if err != nil {
+			return "", fmt.Errorf("failed to transform numeric label operand: %w", err)
+		}
+		out.WriteString(selector[last:start])
+		out.WriteString(value)
+		last = end
+	}
+	if last == 0 {
+		return diagnostic, nil
+	}
+	out.WriteString(selector[last:])
+	return before + labelMarker + out.String() + fieldMarker + after, nil
+}
+
 // replaceSelectorIdentities uses the selector field to select the appropriate
 // mapping instead of guessing whether a value is a resource name or namespace.
 func (t *recordingTransformer) replaceSelectorIdentities(
@@ -317,9 +357,9 @@ func transformScanCoverage(
 		coverage.PartialGVRPulls[i].Selector = selector
 	}
 
-	// Then register identities embedded in every diagnostic field selector.
+	// Transform pull diagnostics before the general identity replacement pass.
 	for i := range coverage.FailedGVRPulls {
-		diagnostic, err := transformer.replaceDiagnosticIdentities(
+		diagnostic, err := transformer.replacePullDiagnostic(
 			coverage.FailedGVRPulls[i].Error,
 		)
 		if err != nil {
@@ -333,7 +373,7 @@ func transformScanCoverage(
 	}
 
 	for i := range coverage.PartialGVRPulls {
-		diagnostic, err := transformer.replaceDiagnosticIdentities(
+		diagnostic, err := transformer.replacePullDiagnostic(
 			coverage.PartialGVRPulls[i].Error,
 		)
 		if err != nil {
