@@ -96,6 +96,8 @@ func TestAttributeNameFor(t *testing.T) {
 	assert.Equal(t, "protocol", attributeNameFor("protocol"))
 	assert.Equal(t, "diskURI", attributeNameFor("data_disk_uri"))
 	assert.Equal(t, "targetWWNs", attributeNameFor("target_ww_ns"))
+	assert.Equal(t, "runAsUserName", attributeNameFor("run_as_username"))
+	assert.Equal(t, "endpoints", attributeNameFor("endpoints_name"))
 }
 
 func TestAttributeValueFor(t *testing.T) {
@@ -492,6 +494,54 @@ resource "kubernetes_pod_v1" "host" {
 	assert.Equal(t, true, spec["hostIPC"])
 	ports := spec["containers"].([]interface{})[0].(map[string]interface{})["ports"].([]interface{})
 	assert.Equal(t, "0.0.0.0", ports[0].(map[string]interface{})["hostIP"])
+}
+
+// The provider's windows_options.run_as_username is runAsUserName in
+// Kubernetes, and glusterfs.endpoints_name is endpoints. Camel-casing alone
+// gives runAsUsername and endpointsName, so C-0211 (set-runasusername-value)
+// reported a Windows pod that sets the user name as not setting it. The keys
+// are checked directly: encoding/json matches field names case-insensitively,
+// so decoding into corev1.Pod would accept runAsUsername.
+func TestExtractTypedResourcesRenamedProviderFields(t *testing.T) {
+	src := `
+resource "kubernetes_pod_v1" "win" {
+  metadata {
+    name = "win"
+  }
+  spec {
+    security_context {
+      windows_options {
+        run_as_username = "ContainerUser"
+      }
+    }
+    volume {
+      name = "data"
+      glusterfs {
+        endpoints_name = "glusterfs-cluster"
+        path           = "kube_vol"
+      }
+    }
+    container {
+      name  = "app"
+      image = "mcr.microsoft.com/windows/nanoserver:ltsc2022"
+    }
+  }
+}
+`
+	manifests, errs := extractTypedResources(parseTypedHCL(t, src), &hcl.EvalContext{})
+
+	require.Empty(t, errs)
+	require.Len(t, manifests, 1)
+	spec, ok := manifests[0]["spec"].(map[string]interface{})
+	require.True(t, ok)
+
+	windowsOptions, ok := spec["securityContext"].(map[string]interface{})["windowsOptions"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, map[string]interface{}{"runAsUserName": "ContainerUser"}, windowsOptions)
+
+	glusterfs, ok := spec["volumes"].([]interface{})[0].(map[string]interface{})["glusterfs"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, map[string]interface{}{"endpoints": "glusterfs-cluster", "path": "kube_vol"}, glusterfs)
 }
 
 // A downward API volume is downwardAPI in the pod spec. Controls key on it: the
