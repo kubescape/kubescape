@@ -54,7 +54,15 @@ type ImageScanData struct {
 	// VulnDBBuilt is the build timestamp of the vulnerability DB used for this
 	// scan. It lets users (especially air-gapped ones) see how fresh the data
 	// was. Nil when the DB status is unknown.
-	VulnDBBuilt *time.Time `json:"vulnDBBuilt,omitempty"`
+	VulnDBBuilt     *time.Time `json:"vulnDBBuilt,omitempty"`
+	ExceptionTarget *ImageExceptionAttributes
+}
+
+type ImageExceptionAttributes struct {
+	Registry     string `json:"registry"`
+	Organization string `json:"organization,omitempty"`
+	ImageName    string `json:"imageName"`
+	ImageTag     string `json:"imageTag,omitempty"`
 }
 
 // Target identifies the exact image variant represented by these results.

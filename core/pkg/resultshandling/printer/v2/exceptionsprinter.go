@@ -75,18 +75,28 @@ func (ep *ExceptionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *cau
 		return err
 	}
 	if opaSessionObj == nil {
-		return fmt.Errorf("failed to write exceptions: no data provided")
+		if len(imageScanData) == 0 {
+			return fmt.Errorf("failed to write exceptions: no data provided")
+		}
+		policies := imageExceptionPolicies(imageScanData)
+		if len(policies) == 0 {
+			logger.L().Ctx(ctx).Warning("no vulnerabilities to write as exceptions")
+		}
+		return ep.writeDocument(ctx, policies)
 	}
 	if len(imageScanData) > 0 {
-		return fmt.Errorf("exceptions cannot carry image vulnerabilities; use json or sarif for a combined scan with --scan-images")
+		return fmt.Errorf("exceptions requires separate posture and image scans; use json or sarif for a combined scan with --scan-images")
 	}
 
 	policies := buildExceptionPolicies(ctx, opaSessionObj)
 	if len(policies) == 0 {
 		logger.L().Ctx(ctx).Warning("no failed controls to write as exceptions")
 	}
+	return ep.writeDocument(ctx, exceptionDocuments(policies))
+}
 
-	encoded, err := json.MarshalIndent(exceptionDocuments(policies), "", "    ")
+func (ep *ExceptionsPrinter) writeDocument(ctx context.Context, document any) error {
+	encoded, err := json.MarshalIndent(document, "", "    ")
 	if err != nil {
 		logger.L().Ctx(ctx).Error("failed to encode exceptions", helpers.Error(err))
 		return fmt.Errorf("failed to encode exceptions: %w", err)

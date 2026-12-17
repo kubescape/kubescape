@@ -551,7 +551,7 @@ func TestExceptionsPrinter_RejectsImageScanData(t *testing.T) {
 
 	err = ep.ActionPrint(context.Background(), session, images)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "exceptions cannot carry image vulnerabilities; use json or sarif for a combined scan with --scan-images")
+	assert.Contains(t, err.Error(), "exceptions requires separate posture and image scans; use json or sarif for a combined scan with --scan-images")
 
 	raw, err := os.ReadFile(tmp.Name())
 	require.NoError(t, err)
