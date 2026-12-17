@@ -201,17 +201,17 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	addSingleResourceToResourceMaps(k8sResources, allResources, selected, offlineResolver)
 
 	seenSkipped := make(map[string]struct{})
-	readWorkloads := policiesReadWorkloadTemplates(effectivePolicies, scanningScope)
+	readPodTemplates := policiesReadPodTemplates(effectivePolicies, scanningScope, mappedResources)
 	if selected != nil {
 		id := selected.GetID()
-		if readWorkloads && !selectedMatched && isUnknownWorkload(selected) && isKindInScopeForSkip(selected.GetKind(), scanInfo) && isNamespaceInScopeForSkip(selected.GetNamespace(), scanInfo) {
+		if readPodTemplates && !selectedMatched && isUnknownWorkload(selected) && isKindInScopeForSkip(selected.GetKind(), scanInfo) && isNamespaceInScopeForSkip(selected.GetNamespace(), scanInfo) {
 			path := skippedManifestPath(sessionObj, scanInfo, id, len(inputs), 1)
 			sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, cautils.SkippedManifest{
 				Path:   path,
 				Reason: fmt.Sprintf("workload %s/%s embeds a PodSpec that is not evaluated by the selected policies", selected.GetApiVersion(), selected.GetKind()),
 			})
 		}
-	} else if readWorkloads {
+	} else if readPodTemplates {
 		evaluatedIDs := make(map[string]struct{})
 		for i := range mappedResources {
 			if _, evaluated := effectiveK8sResources[i]; !evaluated {
@@ -1083,39 +1083,67 @@ func (fileHandler *FileResourceHandler) GetClusterAPIServerInfo(_ context.Contex
 	return nil
 }
 
-// templatedWorkloadKinds are the built-in kinds with a pod template that rules read.
-var templatedWorkloadKinds = []string{"deployment", "replicaset", "statefulset", "daemonset", "job", "cronjob"}
+type groupKind struct {
+	group, kind string
+}
+
+// podTemplateKinds are Kubernetes' own kinds with a pod template.
+var podTemplateKinds = []groupKind{
+	{"", "ReplicationController"},
+	{"apps", "DaemonSet"},
+	{"apps", "Deployment"},
+	{"apps", "ReplicaSet"},
+	{"apps", "StatefulSet"},
+	{"batch", "CronJob"},
+	{"batch", "Job"},
+}
 
 // isUnknownWorkload reports whether a resource embeds a PodSpec in a kind that rules
-// for workloads don't know, such as an Argo Rollout. Rules name the built-in kinds they
-// read, so a Deployment that no selected rule reads is out of their scope, not skipped.
+// for workloads can miss, such as an Argo Rollout. Rules name the apps/v1 and batch/v1
+// kinds they read, so a Deployment that no selected rule reads is out of their scope, not
+// skipped. That doesn't hold for a ReplicationController, which few rules name, or for a
+// removed API version such as apps/v1beta1, which rules for Deployments don't match.
 func isUnknownWorkload(resource workloadinterface.IMetadata) bool {
-	group, _ := k8sinterface.SplitApiVersion(resource.GetApiVersion())
-	// A CRD's group always has a dot, so "apps" and "batch" are Kubernetes' own.
-	if !strings.Contains(group, ".") && slices.Contains(templatedWorkloadKinds, strings.ToLower(resource.GetKind())) {
-		return false
+	if apiVersion := resource.GetApiVersion(); apiVersion == "apps/v1" || apiVersion == "batch/v1" {
+		group, _ := k8sinterface.SplitApiVersion(apiVersion)
+		if slices.Contains(podTemplateKinds, groupKind{group, resource.GetKind()}) {
+			return false
+		}
 	}
 	return hasEmbeddedPodSpec(resource.GetObject())
 }
 
-// policiesReadWorkloadTemplates reports whether a rule of the policies reads a built-in
-// kind with a pod template. Only then does a workload of an unknown kind leave a gap: a
-// control that reads only RBAC objects, or only the API server's Pod, has nothing to say
-// about it.
-func policiesReadWorkloadTemplates(frameworks []reporthandling.Framework, scanningScope reporthandling.ScanningScopeType) bool {
+// policiesReadPodTemplates reports whether a rule of the policies reads a kind with a pod
+// template: one of Kubernetes' own, or that of a loaded manifest. Only then does a workload
+// of an unknown kind leave a gap: a control that reads only RBAC objects, or only the API
+// server's Pod, has nothing to say about it. API versions are left out, because a rule for
+// another version of a kind reads its pod template too.
+func policiesReadPodTemplates(frameworks []reporthandling.Framework, scanningScope reporthandling.ScanningScopeType, mappedResources map[string][]workloadinterface.IMetadata) bool {
+	kinds := slices.Clone(podTemplateKinds)
+	for _, resources := range mappedResources {
+		for _, resource := range resources {
+			group, _ := k8sinterface.SplitApiVersion(resource.GetApiVersion())
+			if kind := (groupKind{group, resource.GetKind()}); !slices.Contains(kinds, kind) && hasEmbeddedPodSpec(resource.GetObject()) {
+				kinds = append(kinds, kind)
+			}
+		}
+	}
+	reads := func(match reporthandling.RuleMatchObjects) bool {
+		return slices.ContainsFunc(kinds, func(kind groupKind) bool {
+			return slices.ContainsFunc(match.APIGroups, func(group string) bool {
+				return matchesOfflineManifestValue(normalizeAPIGroup(group), kind.group)
+			}) && slices.ContainsFunc(match.Resources, func(resource string) bool {
+				return matchesOfflineManifestResource(resource, kind.kind)
+			})
+		})
+	}
+
 	warned := make(map[string]struct{})
 	for _, framework := range frameworks {
 		for _, control := range framework.Controls {
 			for _, rule := range control.Rules {
-				if cautils.ShouldSkipRuleWithWarned(control, rule, scanningScope, warned) {
-					continue
-				}
-				for _, match := range rule.Match {
-					for _, resource := range match.Resources {
-						if resource == "*" || slices.Contains(templatedWorkloadKinds, strings.TrimSuffix(strings.ToLower(resource), "s")) {
-							return true
-						}
-					}
+				if !cautils.ShouldSkipRuleWithWarned(control, rule, scanningScope, warned) && slices.ContainsFunc(rule.Match, reads) {
+					return true
 				}
 			}
 		}

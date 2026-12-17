@@ -2311,6 +2311,7 @@ replacements:
 // would lower the coverage of a control that was evaluated in full.
 func TestGetResources_SkipsOnlyWorkloadsOfUnknownKinds(t *testing.T) {
 	ctx := context.Background()
+	const rbac = "rbac.authorization.k8s.io"
 	template := "spec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: nginx:1.27\n"
 	workload := func(apiVersion, kind, name string) string {
 		return "apiVersion: " + apiVersion + "\nkind: " + kind + "\nmetadata:\n  name: " + name + "\n  namespace: default\n" + template
@@ -2321,14 +2322,16 @@ func TestGetResources_SkipsOnlyWorkloadsOfUnknownKinds(t *testing.T) {
 		"db.yaml":      workload("apps/v1", "StatefulSet", "db"),
 		"rc.yaml":      workload("v1", "ReplicationController", "rc"),
 		"rollout.yaml": workload("argoproj.io/v1alpha1", "Rollout", "canary"),
+		"clone.yaml":   workload("apps.kruise.io/v1alpha1", "CloneSet", "clone"),
+		"old.yaml":     workload("apps/v1beta1", "Deployment", "old"),
 		"report.yaml": "apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: report\n  namespace: default\nspec:\n  jobTemplate:\n" +
 			"    spec:\n      template:\n        spec:\n          containers:\n            - name: app\n              image: nginx:1.27\n",
 		"binding.yaml": "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: readers\nroleRef:\n" +
 			"  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: view\n",
 	}
-	reads := func(group string, resources ...string) reporthandling.Framework {
+	reads := func(group, version string, resources ...string) reporthandling.Framework {
 		return *mockFramework("framework", []reporthandling.Control{mockControl("control", []reporthandling.PolicyRule{
-			mockRule("rule", []reporthandling.RuleMatchObjects{{APIGroups: []string{group}, APIVersions: []string{"v1"}, Resources: resources}}, ""),
+			mockRule("rule", []reporthandling.RuleMatchObjects{{APIGroups: []string{group}, APIVersions: []string{version}, Resources: resources}}, ""),
 		})})
 	}
 
@@ -2339,14 +2342,21 @@ func TestGetResources_SkipsOnlyWorkloadsOfUnknownKinds(t *testing.T) {
 		target    *objectsenvelopes.ScanObject
 		skipped   []string
 	}{
-		{"an RBAC control and Deployments", reads("rbac.authorization.k8s.io", "ClusterRoleBinding"), []string{"binding.yaml", "web.yaml", "api.yaml"}, nil, nil},
-		{"an RBAC control and a Rollout", reads("rbac.authorization.k8s.io", "ClusterRoleBinding"), []string{"binding.yaml", "rollout.yaml"}, nil, nil},
-		{"an RBAC control and a selected Deployment", reads("rbac.authorization.k8s.io", "ClusterRoleBinding"), []string{"web.yaml"}, scanObject("apps/v1", "Deployment", "default", "web"), nil},
-		{"a control for Pods and a Rollout", reads("", "Pod"), []string{"rollout.yaml"}, nil, nil},
-		{"a control for Deployments and other built-in workloads", reads("apps", "Deployment"), []string{"web.yaml", "db.yaml", "report.yaml"}, nil, nil},
-		{"a control for Deployments and a Rollout", reads("apps", "Deployment"), []string{"web.yaml", "rollout.yaml"}, nil, []string{"rollout.yaml"}},
-		{"a control for Deployments and only a Rollout", reads("apps", "deployments"), []string{"rollout.yaml"}, nil, []string{"rollout.yaml"}},
-		{"a control for CronJobs and a ReplicationController", reads("batch", "CronJob"), []string{"rc.yaml"}, nil, []string{"rc.yaml"}},
+		{"an RBAC control and Deployments", reads(rbac, "v1", "ClusterRoleBinding"), []string{"binding.yaml", "web.yaml", "api.yaml"}, nil, nil},
+		{"an RBAC control and a Rollout", reads(rbac, "v1", "ClusterRoleBinding"), []string{"binding.yaml", "rollout.yaml"}, nil, nil},
+		{"a control for every RBAC kind and a Rollout", reads(rbac, "v1", "*"), []string{"binding.yaml", "rollout.yaml"}, nil, nil},
+		{"an RBAC control and a selected Deployment", reads(rbac, "v1", "ClusterRoleBinding"), []string{"web.yaml"}, scanObject("apps/v1", "Deployment", "default", "web"), nil},
+		{"a control for Pods and a Rollout", reads("", "v1", "Pod"), []string{"rollout.yaml"}, nil, nil},
+		{"a control for Deployments and other built-in workloads", reads("apps", "v1", "Deployment"), []string{"web.yaml", "db.yaml", "report.yaml"}, nil, nil},
+		{"a control for every kind", reads("*", "*", "*"), []string{"web.yaml", "rc.yaml", "rollout.yaml"}, nil, nil},
+		{"a control for Deployments and a Rollout", reads("apps", "v1", "Deployment"), []string{"web.yaml", "rollout.yaml"}, nil, []string{"rollout.yaml"}},
+		{"a control for Deployments and only a Rollout", reads("apps", "v1", "deployments"), []string{"rollout.yaml"}, nil, []string{"rollout.yaml"}},
+		{"a control for every apps kind and a Rollout", reads("apps", "v1", "*"), []string{"web.yaml", "rollout.yaml"}, nil, []string{"rollout.yaml"}},
+		{"a control for Deployments and one with a removed API version", reads("apps", "v1", "Deployment"), []string{"web.yaml", "old.yaml"}, nil, []string{"old.yaml"}},
+		{"a control for CronJobs and a ReplicationController", reads("batch", "v1", "CronJob"), []string{"rc.yaml"}, nil, []string{"rc.yaml"}},
+		{"a control for ReplicationControllers and a Rollout", reads("", "v1", "ReplicationController"), []string{"rc.yaml", "rollout.yaml"}, nil, []string{"rollout.yaml"}},
+		{"a control for ReplicationControllers and a selected Rollout", reads("core", "v1", "ReplicationController"), []string{"rollout.yaml"}, scanObject("argoproj.io/v1alpha1", "Rollout", "default", "canary"), []string{"rollout.yaml"}},
+		{"a control for Rollouts and a CloneSet", reads("argoproj.io", "v1alpha1", "Rollout"), []string{"rollout.yaml", "clone.yaml"}, nil, []string{"clone.yaml"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
