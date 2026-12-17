@@ -86,14 +86,19 @@ func GetKSCloudAPIConnector() *v1.KSCloudAPI {
 
 	// we return a shallow clone that may be freely modified by the caller.
 	client := *globalKSCloudAPIConnector
-	options := *globalKSCloudAPIConnector.KsCloudOptions
-	client.KsCloudOptions = &options
+	if globalKSCloudAPIConnector.KsCloudOptions != nil {
+		options := *globalKSCloudAPIConnector.KsCloudOptions
+		client.KsCloudOptions = &options
+	}
 
 	return &client
 }
 
 // HTTPPost provides a low-level utility that sends a POST request to a given url
 func HTTPPost(client *http.Client, fullURL string, body []byte, headers map[string]string) (io.ReadCloser, int64, error) {
+	if client == nil {
+		return nil, 0, fmt.Errorf("http client is nil")
+	}
 
 	req, err := http.NewRequest(http.MethodPost, fullURL, bytes.NewBuffer(body))
 	if err != nil {
