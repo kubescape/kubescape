@@ -13,9 +13,10 @@ import (
 )
 
 // bucketControlsByCategory groups every control by the category it carries in
-// its own metadata (sub-category preferred when present). Unlike the previous
-// hardcoded-ID approach this never silently drops controls added to the rego
-// library after the printer was last updated.
+// its own metadata (sub-category preferred when present), or under
+// otherCategoryID when it carries none, as custom rules and some released
+// controls do. Unlike the previous hardcoded-ID approach this never silently
+// drops controls added to the rego library after the printer was last updated.
 func bucketControlsByCategory(controlSummaries []reportsummary.IControlSummary) map[string]CategoryControls {
 	mapCategoriesToCtrlSummary := map[string][]reportsummary.IControlSummary{}
 	mapCategoryIDToName := make(map[string]string)
@@ -24,13 +25,12 @@ func bucketControlsByCategory(controlSummaries []reportsummary.IControlSummary) 
 		if controlSummaries[i] == nil {
 			continue
 		}
-		cat := controlSummaries[i].GetCategory()
-		if cat == nil {
-			continue
-		}
-		catID, catName := cat.ID, cat.Name
-		if cat.SubCategory != nil && cat.SubCategory.ID != "" {
-			catID, catName = cat.SubCategory.ID, cat.SubCategory.Name
+		catID, catName := otherCategoryID, otherCategoryName
+		if cat := controlSummaries[i].GetCategory(); cat != nil {
+			catID, catName = cat.ID, cat.Name
+			if cat.SubCategory != nil && cat.SubCategory.ID != "" {
+				catID, catName = cat.SubCategory.ID, cat.SubCategory.Name
+			}
 		}
 		if _, ok := mapCategoriesToCtrlSummary[catID]; !ok {
 			mapCategoryIDToName[catID] = catName
