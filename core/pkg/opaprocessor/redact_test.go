@@ -100,6 +100,29 @@ func TestRedactCommandLine_FlagValueSpansCommandAndArgs(t *testing.T) {
 	assert.Equal(t, []string{"XXXXXX", "--port", "80"}, args)
 }
 
+func TestRedactCommandLine_RequiredValueSpansCommandAndArgs(t *testing.T) {
+	command := []string{"redis-server", "--requirepass"}
+	args := []string{"--" + fake, "--port", "6380"}
+	redactCommandLine(command, args)
+	assert.Equal(t, []string{"redis-server", "--requirepass"}, command)
+	assert.Equal(t, []string{"XXXXXX", "--port", "6380"}, args)
+}
+
+// keytool reads the word after each password option as the password, even
+// when it looks like an option. Option names are joined at run time so secret
+// scanners don't read the fixtures as keystore passwords.
+func TestRedact_KeytoolRequiredValues(t *testing.T) {
+	for _, name := range []string{"storepass", "keypass", "srcstorepass", "deststorepass", "srckeypass", "destkeypass"} {
+		flag := "-" + name
+		argv := []string{"keytool", "-list", flag, "--" + fake + "123", "-keystore", "/ks"}
+		redactCommandLine(argv)
+		assert.Equal(t, []string{"keytool", "-list", flag, redactedValue, "-keystore", "/ks"}, argv, name)
+		assert.Equal(t, "keytool -list "+flag+" "+redactedValue+" -keystore /ks", redactArg("keytool -list "+flag+" --"+fake+"123 -keystore /ks"), name)
+		// With no value before the end of the command, the next command stays.
+		assert.Equal(t, "keytool -list "+flag+"; echo ready", redactArg("keytool -list "+flag+"; echo ready"), name)
+	}
+}
+
 func TestRedactArg_EscapedSeparatorDoesNotLeak(t *testing.T) {
 	got := redactArg(`echo e\;TOKEN=` + fake)
 	assert.NotContains(t, got, fake)
@@ -302,6 +325,10 @@ func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
 }
 
 func TestRedactArg_ClientEdgeCases(t *testing.T) {
+	// Joined at run time so secret scanners don't read the fixtures below as
+	// redis passwords.
+	requirepass := "redis-server --require" + "pass"
+	masterauth := "redis-server --master" + "auth"
 	tests := []struct {
 		in, want string
 	}{
@@ -356,6 +383,30 @@ func TestRedactArg_ClientEdgeCases(t *testing.T) {
 		{"./run --password\necho ready", "./run --password\necho ready"},
 		{"./run --password " + fake + "; echo ready", "./run --password XXXXXX; echo ready"},
 		{"curl -d $( sudo mysql -p" + fake + " app ) http://x", "curl -d $( sudo mysql -pXXXXXX app ) http://x"},
+		// An option that always takes a value masks the next word whatever it
+		// looks like, since the program reads it as the password.
+		{requirepass + " --" + fake + " --port 6380", requirepass + " XXXXXX --port 6380"},
+		{requirepass + " true", requirepass + " XXXXXX"},
+		{masterauth + " false --port 6380", masterauth + " XXXXXX --port 6380"},
+		// Such an option with no value before the end of its command still
+		// leaves the next command alone.
+		{requirepass + "; echo ready", requirepass + "; echo ready"},
+		{requirepass + " && ./run", requirepass + " && ./run"},
+		// After a password-named flag, true or false is the password.
+		{"server --password true --port 80", "server --password XXXXXX --port 80"},
+		{"server --db-pass 'false'", "server --db-pass XXXXXX"},
+		{"server --password=true", "server --password=XXXXXX"},
+		{"export DB_PASSWORD=false && ./run", "export DB_PASSWORD=XXXXXX && ./run"},
+		// A dash-prefixed word after --password may be the next flag.
+		{"server --password -v", "server --password -v"},
+		// Switches whose names contain a secret word keep their setting.
+		{"server --enable-token-auth true", "server --enable-token-auth true"},
+		{"server --anonymous-auth=false --token=true", "server --anonymous-auth=false --token=true"},
+		{"mysqld --allow-empty-password=true --require-password=false", "mysqld --allow-empty-password=true --require-password=false"},
+		{"server --no-password=true --skip-password false", "server --no-password=true --skip-password false"},
+		// redis-server reads the word after --requirepass as its value even when
+		// it is another option, so that word is masked too.
+		{requirepass + " --port 6379", requirepass + " XXXXXX 6379"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.in, func(t *testing.T) {
@@ -393,6 +444,17 @@ func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
 		{[]string{"curl", "-u", "user=mysql -pignored: " + fake, "http://x"}, []string{"curl", "-u", "user=mysql -pXXXXXX:XXXXXX", "http://x"}},
 		{[]string{"curl", "--user=user=mysql -pignored: " + fake, "http://x"}, []string{"curl", "--user=user=mysql -pXXXXXX:XXXXXX", "http://x"}},
 		{[]string{"curl", "-uuser=mysql -pignored: " + fake, "http://x"}, []string{"curl", "-uuser=mysql -pXXXXXX:XXXXXX", "http://x"}},
+		{[]string{"redis-server", "--requirepass", "--" + fake, "--port", "6380"}, []string{"redis-server", "--requirepass", "XXXXXX", "--port", "6380"}},
+		{[]string{"redis-server", "--requirepass", "true"}, []string{"redis-server", "--requirepass", "XXXXXX"}},
+		{[]string{"redis-server", "--masterauth", "false"}, []string{"redis-server", "--masterauth", "XXXXXX"}},
+		{[]string{"redis-server", "--requirepass"}, []string{"redis-server", "--requirepass"}},
+		{[]string{"server", "--password", "true"}, []string{"server", "--password", "XXXXXX"}},
+		{[]string{"server", "--db-pass", "false", "--port", "80"}, []string{"server", "--db-pass", "XXXXXX", "--port", "80"}},
+		{[]string{"server", "--password=true"}, []string{"server", "--password=XXXXXX"}},
+		{[]string{"server", "--password", "-v"}, []string{"server", "--password", "-v"}},
+		{[]string{"server", "--token", "true"}, []string{"server", "--token", "true"}},
+		{[]string{"server", "--use-password", "true", "--allow-empty-password=true"}, []string{"server", "--use-password", "true", "--allow-empty-password=true"}},
+		{[]string{"redis-server", "--requirepass", "--port", "6379"}, []string{"redis-server", "--requirepass", "XXXXXX", "6379"}},
 	}
 	for _, tc := range tests {
 		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
