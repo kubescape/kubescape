@@ -123,6 +123,18 @@ var sensitive = []struct {
 	{"rbac.authorization.k8s.io", "clusterrolebindings", []string{"create", "update", "patch"}},
 }
 
+// clusterScoped lists the sensitive resources that have no namespace. A
+// RoleBinding grants only inside its namespace, so a namespaced rule cannot
+// grant them: "*/proxy" in a Role does not grant nodes/proxy. clusterroles is
+// left out because binding a ClusterRole with a RoleBinding is authorized in
+// the RoleBinding's namespace.
+var clusterScoped = map[string]bool{
+	"nodes/proxy":         true,
+	"users":               true,
+	"groups":              true,
+	"clusterrolebindings": true,
+}
+
 // sensitiveRules returns, as short sentences, the sensitive permissions in
 // rules, split into cluster-wide (Namespace "") and namespaced ones.
 func sensitiveRules(rules []rbacgraph.ScopedRule) (clusterWide, namespaced []string) {
@@ -130,6 +142,9 @@ func sensitiveRules(rules []rbacgraph.ScopedRule) (clusterWide, namespaced []str
 	for _, r := range rules {
 		for _, s := range sensitive {
 			if !matches(r.Rule.APIGroups, s.group) || !matchesResource(r.Rule.Resources, s.resource) {
+				continue
+			}
+			if r.Namespace != "" && clusterScoped[s.resource] {
 				continue
 			}
 			if len(r.Rule.ResourceNames) > 0 && s.resource != "secrets" {
