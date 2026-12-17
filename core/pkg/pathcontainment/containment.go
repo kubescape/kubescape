@@ -97,6 +97,14 @@ func resolveExistingPath(p string, walk *linkWalk) (string, error) {
 	if filepath.IsAbs(p) {
 		cur = filepath.Clean(vol + string(filepath.Separator))
 		rest = p[len(vol):]
+	} else if vol == "" && os.IsPathSeparator(p[0]) {
+		// Rooted on the current working directory's volume, such as \dir on Windows.
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("failed to get current working directory: %w", err)
+		}
+		cur = filepath.Clean(filepath.VolumeName(wd) + string(filepath.Separator))
+		rest = p
 	} else {
 		wd, err := os.Getwd()
 		if err != nil {
