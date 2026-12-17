@@ -98,6 +98,10 @@ type packageRowKey struct {
 type packageRow struct {
 	loadedByID      map[string]prioritize.Loaded
 	ambiguousLoaded bool
+	// ambiguousExcluded marks a row whose package copy has a namespace-less
+	// finding that could not be attributed to one package and was left out of
+	// its count, whatever that finding's loaded state.
+	ambiguousExcluded bool
 }
 
 func (r packageRow) add(id string, state prioritize.Loaded) {
@@ -306,6 +310,7 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 	for w, findings := range findingsByWorkload {
 		rowCopies := map[packageRowKey]map[packageCopyKey]bool{}
 		ambiguousCopies := map[packageCopyKey]bool{}
+		excludedCopies := map[packageCopyKey]bool{}
 		// Only a finding of a selected artifact creates a row at first, so an
 		// unrelated package that shares a name and ecosystem cannot slip in.
 		// A copy of a selected artifact in the same container (the same
@@ -350,6 +355,7 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 			if !localUpstreamMatch && !strings.EqualFold(f.Package, packageName) && purlNamespace(f.PURL) == "" &&
 				len(matchedCopies[copyKey]) > 0 && len(knownNamespaces[copyKey]) > 1 {
 				ambiguityDetected = true
+				excludedCopies[copyKey] = true
 				if f.Loaded != prioritize.LoadedNo {
 					ambiguousCopies[copyKey] = true
 				}
@@ -374,7 +380,9 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 			for copyKey := range copies {
 				if ambiguousCopies[copyKey] {
 					rows[key].ambiguousLoaded = true
-					break
+				}
+				if excludedCopies[copyKey] {
+					rows[key].ambiguousExcluded = true
 				}
 			}
 		}
@@ -439,7 +447,7 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 	items := make([]map[string]any, 0, len(shown))
 	for _, key := range shown {
 		row := rows[key]
-		items = append(items, map[string]any{
+		item := map[string]any{
 			"namespace":       key.namespace,
 			"kind":            key.kind,
 			"name":            key.name,
@@ -448,7 +456,13 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 			"version":         key.version,
 			"loaded":          row.loadedState(),
 			"vulnerabilities": len(row.loadedByID),
-		})
+		}
+		if row.ambiguousExcluded {
+			// The count may be missing a finding that could belong to this
+			// package or to another copy of it; which one is not known.
+			item["ambiguous_findings_excluded"] = true
+		}
+		items = append(items, item)
 	}
 	result["counts"] = map[string]any{"workloads": len(workloads), "rows": len(keys), "by_loaded": byLoaded}
 	result["total"] = len(keys)
