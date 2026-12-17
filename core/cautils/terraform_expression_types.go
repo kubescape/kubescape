@@ -123,6 +123,9 @@ func (c *terraformReferenceChecker) expressionType(expr hcl.Expression, ctx *hcl
 		}
 		if e.Name == "try" || e.Name == "coalesce" {
 			result := cty.NilType
+			// coalesce unifies its candidate types, as evaluateCoalesce does;
+			// try returns one alternative, so its candidates must be equal.
+			var coalesceTypes []cty.Type
 			for _, arg := range e.Args {
 				constant := len(arg.Variables()) == 0 && !hasUnavailableTerraformFunctions(arg, ctx)
 				candidate := cty.NilType
@@ -141,6 +144,15 @@ func (c *terraformReferenceChecker) expressionType(expr hcl.Expression, ctx *hcl
 				if !skipped {
 					candidate = c.expressionType(arg, ctx)
 				}
+				if e.Name == "coalesce" {
+					if candidate != cty.NilType {
+						if candidate.HasDynamicTypes() {
+							return cty.DynamicPseudoType
+						}
+						coalesceTypes = append(coalesceTypes, candidate)
+					}
+					continue
+				}
 				if candidate != cty.NilType {
 					if result != cty.NilType && !result.Equals(candidate) {
 						return cty.DynamicPseudoType
@@ -155,6 +167,13 @@ func (c *terraformReferenceChecker) expressionType(expr hcl.Expression, ctx *hcl
 						break
 					}
 				}
+			}
+			if e.Name == "coalesce" && len(coalesceTypes) > 0 {
+				// Types that cannot unify make coalesce fail, so its type is unknown.
+				if unified, _ := convert.UnifyUnsafe(coalesceTypes); unified != cty.NilType {
+					return unified
+				}
+				return cty.DynamicPseudoType
 			}
 			if result != cty.NilType {
 				return result

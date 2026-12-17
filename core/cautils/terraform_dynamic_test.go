@@ -256,6 +256,11 @@ func TestTerraformDirectoryDynamicControlDependencies(t *testing.T) {
 		// The inner typed null makes the inner result a string once var.enabled is supplied, and the outer result "true".
 		{"coalesce nested skipped argument type", `coalesce(true, try(coalesce(tostring(null), var.enabled), false)) == true ? [1] : []`, true, false},
 		{"coalesce nested untyped null", `coalesce(true, try(coalesce(null, var.enabled), false)) == true ? [1] : []`, false, true},
+		// The inner coalesce unifies string and number to string, so the outer result is always "fixed".
+		{"coalesce nested fixed result", `coalesce("fixed", try(coalesce(tostring(null), var.n), "fallback")) == "fixed" ? [1] : []`, false, true},
+		// Once var.n is supplied, the inner result is a string, the outer result "1", and "1" == 1 is false.
+		{"coalesce nested typed null changes result", `coalesce(1, try(coalesce(tostring(null), var.n), 2)) == 1 ? [1] : []`, true, false},
+		{"coalesce nested empty string changes result", `coalesce(1, try(coalesce("", var.n), 2)) == 1 ? [1] : []`, true, false},
 		// The skipped string makes the result a string whether or not var.enabled is supplied.
 		{"coalesce skipped argument type", `coalesce(tostring(null), 1, try(var.enabled, null)) == "1" ? [1] : []`, false, true},
 		{"coalesce unused local boolean", `coalesce(true, local.boolean) ? [1] : []`, false, true},
@@ -337,6 +342,7 @@ variable "include" { type = bool }
 variable "other" { type = list(bool) }
 variable "untyped" { type = any }
 variable "text" { type = string }
+variable "n" { type = number }
 variable "known" { default = 1 }
 variable "numbers" {
   type = list(number)
