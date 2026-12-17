@@ -180,13 +180,30 @@ func NewLocalConfigFromCache() *LocalConfig {
 	lc := &LocalConfig{
 		configObj: &ConfigObj{},
 	}
-	if existsConfigFile() {
-		if err := loadConfigFromFile(lc.configObj); err != nil {
-			lc.loadErr = err
-			logger.L().Warning("failed to load cached config file, its saved settings are ignored", helpers.String("path", ConfigFileFullPath()), helpers.Error(err))
-		}
+	if err := loadCachedConfigFile(lc.configObj); err != nil {
+		lc.loadErr = err
+		logger.L().Warning("failed to load cached config file, its saved settings are ignored", helpers.String("path", ConfigFileFullPath()), helpers.Error(err))
 	}
 	return lc
+}
+
+// loadCachedConfigFile loads the saved config file into configObj. A missing
+// file, or a path that is not a regular file, is not an error. Any other
+// failure is returned, including a failure to even look the file up (for
+// example a cache directory the user cannot search): treating that as "no file"
+// would let a later write replace a config that is really there.
+func loadCachedConfigFile(configObj *ConfigObj) error {
+	info, err := os.Stat(ConfigFileFullPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.IsDir() || !info.Mode().IsRegular() {
+		return nil
+	}
+	return loadConfigFromFile(configObj)
 }
 
 func NewLocalConfig(accountID, accessKey, clusterName, customClusterName string) *LocalConfig {
@@ -308,11 +325,9 @@ func NewClusterConfig(ctx context.Context, k8s *k8sinterface.KubernetesApi, acco
 	}
 
 	// first, load from file
-	if existsConfigFile() { // get from file
-		if err := loadConfigFromFile(c.configObj); err != nil {
-			c.loadErr = err
-			logger.L().Warning("failed to load cached config file, its saved settings are ignored", helpers.String("path", ConfigFileFullPath()), helpers.Error(err))
-		}
+	if err := loadCachedConfigFile(c.configObj); err != nil {
+		c.loadErr = err
+		logger.L().Warning("failed to load cached config file, its saved settings are ignored", helpers.String("path", ConfigFileFullPath()), helpers.Error(err))
 	}
 
 	if err := loadUrlsFromFile(c.configObj); err != nil {
