@@ -129,8 +129,8 @@ jobs:
       - name: Test Windows path containment
         run: go test -v -count=1 ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop|MixedLinkChains|BoundsRepeatedJunctionTargets|ReparsePointClassification|WorkingDirectoryJunction|LongPathJunction)|IsPathContainedJunctions|ExtendedLengthPath)$'
 
-      - name: Test Windows Terraform module source case, config output color, and atomic output DACL
-        run: go test -v -count=1 ./core/cautils -run '^(TestTerraformModuleCallWithSourceInOtherCase|TestFormatConfigOutputText_WindowsRedirectedStdout_.*|TestWriteFileAtomically_PreservesDACLOnWindows)$'
+      - name: Test Windows Terraform module source case, config output color, atomic output DACL, and scan input paths
+        run: go test -v -count=1 ./core/cautils -run '^(TestTerraformModuleCallWithSourceInOtherCase|TestFormatConfigOutputText_WindowsRedirectedStdout_.*|TestWriteFileAtomically_PreservesDACLOnWindows|TestScanInputResolvesWindowsRootedAndDriveRelativePaths)$'
 
       - name: Test Windows fixhandler locks
         run: go test -v -count=1 ./core/pkg/fixhandler -run '^TestWindowsLock_'
