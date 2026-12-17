@@ -303,6 +303,78 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 	}
 }
 
+func TestRedactArg_URLParameters(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"jdbc:mysql://db:3306/app?user=app&password=" + fake, "jdbc:mysql://db:3306/app?user=app&password=XXXXXX"},
+		{"jdbc:postgresql://db/app?password=" + fake + "&sslmode=require", "jdbc:postgresql://db/app?password=XXXXXX&sslmode=require"},
+		{"jdbc:sqlserver://db:1433;databaseName=app;user=sa;password=" + fake, "jdbc:sqlserver://db:1433;databaseName=app;user=sa;password=XXXXXX"},
+		// SQL Server JDBC values in braces may hold ; and use }} for a }.
+		{"jdbc:sqlserver://db;password={alpha;bravo}", "jdbc:sqlserver://db;password=XXXXXX"},
+		{"jdbc:sqlserver://db;password={alpha;bravo};user=sa", "jdbc:sqlserver://db;password=XXXXXX;user=sa"},
+		{"jdbc:sqlserver://db;password={al}}pha;bravo}}};user=sa", "jdbc:sqlserver://db;password=XXXXXX;user=sa"},
+		{"jdbc:sqlserver://db;password={alpha;bravo", "jdbc:sqlserver://db;password=XXXXXX"},
+		{"jdbc:sqlserver://db;applicationName={my;app};user=sa", "jdbc:sqlserver://db;applicationName={my;app};user=sa"},
+		// Parameter names with brackets are checked too.
+		{"https://x/?token[]=" + fake + "&a=1", "https://x/?token[]=XXXXXX&a=1"},
+		{"https://x/?auth[password]=" + fake, "https://x/?auth[password]=XXXXXX"},
+		{"--jdbc-url=jdbc:mysql://db/app?password=" + fake, "--jdbc-url=jdbc:mysql://db/app?password=XXXXXX"},
+		{"https://api.example.com/v1/x?access_token=" + fake + "#top", "https://api.example.com/v1/x?access_token=XXXXXX#top"},
+		{"https://api.example.com/v1/x?api_key=" + fake, "https://api.example.com/v1/x?api_key=XXXXXX"},
+		{"mongodb://db/app?authSource=admin&tlsCertificateKeyFilePassword=" + fake, "mongodb://db/app?authSource=admin&tlsCertificateKeyFilePassword=XXXXXX"},
+		{"sh -c 'curl \"https://x/hook?token=" + fake + "\" && echo ok'", "sh -c 'curl \"https://x/hook?token=XXXXXX\" && echo ok'"},
+		// Parameters that are not secrets, or name a file, stay as they are.
+		{"postgres://db/app?sslmode=require&connect_timeout=10", "postgres://db/app?sslmode=require&connect_timeout=10"},
+		{"https://x/?token_file=/var/run/token&use_token=true", "https://x/?token_file=/var/run/token&use_token=true"},
+		{"https://x/?password=", "https://x/?password="},
+		// Outside a URL, a ?key=value is left to the other rules.
+		{"echo a?password=b", "echo a?password=b"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+func TestRedactCommandLine_URLParameters(t *testing.T) {
+	tests := []struct {
+		name     string
+		in, want []string
+	}{
+		{"datasource flag",
+			[]string{"java", "-jar", "app.jar", "--spring.datasource.url", "jdbc:mysql://db/app?user=u&password=" + fake},
+			[]string{"java", "-jar", "app.jar", "--spring.datasource.url", "jdbc:mysql://db/app?user=u&password=XXXXXX"}},
+		// In a script, a value ends at a shell operator, so the command after
+		// it is still seen and its own credential masked.
+		{"pipeline after the URL",
+			[]string{"sh", "-c", "curl https://x/?token=" + fake + "|mysql -p" + fake},
+			[]string{"sh", "-c", "curl https://x/?token=XXXXXX|mysql -pXXXXXX"}},
+		{"list after the URL",
+			[]string{"sh", "-c", "curl https://x/?token=" + fake + ";mysql -p" + fake},
+			[]string{"sh", "-c", "curl https://x/?token=XXXXXX;mysql -pXXXXXX"}},
+		{"quoted URL in a pipeline",
+			[]string{"sh", "-c", "curl 'https://x/?a=1&token=" + fake + "' | mysql -p" + fake},
+			[]string{"sh", "-c", "curl 'https://x/?a=1&token=XXXXXX' | mysql -pXXXXXX"}},
+		// In argv, quotes are part of the value, not shell quoting.
+		{"literal apostrophe in the value",
+			[]string{"curl", "https://x/?token=" + fake + "'def"},
+			[]string{"curl", "https://x/?token=XXXXXX"}},
+		{"value wrapped in literal apostrophes",
+			[]string{"curl", "https://x/?token='" + fake + "'"},
+			[]string{"curl", "https://x/?token=XXXXXX"}},
+		{"literal quote after another parameter",
+			[]string{"curl", "https://x/?a=1&token=" + fake + "\"x"},
+			[]string{"curl", "https://x/?a=1&token=XXXXXX"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
+}
+
 func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
 	mysql := []string{"mysql", "-uroot", "-p" + fake, "app"}
 	redis := []string{"/usr/local/bin/redis-cli", "-a", fake, "ping"}
