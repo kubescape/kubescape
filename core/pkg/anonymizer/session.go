@@ -534,6 +534,10 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 	session.SetCatalog(newCatalog)
 
 	controlTransformer := newControlIdentityTransformer(transformer)
+	var scannedControls reportsummary.ControlSummaries
+	if session.Report != nil {
+		scannedControls = session.Report.SummaryDetails.Controls
+	}
 	exceptionAnonymizer := newExceptionTransformerWithControls(transformer, controlTransformer)
 	newResourcesResult := make(map[string]resourcesresults.Result, len(session.ResourcesResult))
 	for oldID, result := range session.ResourcesResult {
@@ -735,7 +739,7 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		if err := transformClusterMetadata(&session.Metadata.ClusterMetadata, transformer); err != nil {
 			return err
 		}
-		if err := transformScanMetadata(&session.Metadata.ScanMetadata, transformer, controlTransformer); err != nil {
+		if err := transformScanMetadata(&session.Metadata.ScanMetadata, transformer, controlTransformer, scannedControls); err != nil {
 			return err
 		}
 	}
@@ -762,7 +766,7 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 			return err
 		}
 
-		if err := transformScanMetadata(&session.Report.Metadata.ScanMetadata, transformer, controlTransformer); err != nil {
+		if err := transformScanMetadata(&session.Report.Metadata.ScanMetadata, transformer, controlTransformer, scannedControls); err != nil {
 			return err
 		}
 
@@ -1821,7 +1825,7 @@ func transformClusterMetadata(cluster *reporthandlingv2.ClusterMetadata, transfo
 //
 // The targets of a control scan are control IDs, which get the same value as in
 // the control summaries. Framework names stay readable there, so they do here.
-func transformScanMetadata(scan *reporthandlingv2.ScanMetadata, transformer Transformer, controls *controlIdentityTransformer) error {
+func transformScanMetadata(scan *reporthandlingv2.ScanMetadata, transformer Transformer, controls *controlIdentityTransformer, scanned reportsummary.ControlSummaries) error {
 	if scan == nil {
 		return nil
 	}
@@ -1848,13 +1852,13 @@ func transformScanMetadata(scan *reporthandlingv2.ScanMetadata, transformer Tran
 		return err
 	}
 
-	if scanCopy.TargetType == string(apisv1.KindControl) {
-		if scanCopy.TargetNames, err = transformControlIDSlice(scanCopy.TargetNames, controls); err != nil {
+	if scanCopy.TargetType == string(apisv1.KindControl) && len(scanCopy.TargetNames) > 0 {
+		if scanCopy.TargetNames, err = controls.requestedControlIDs(scanCopy.TargetNames, scanned); err != nil {
 			return err
 		}
 	}
 
-	if err := transformScanContract(scanCopy.ScanContract, transformer, controls); err != nil {
+	if err := transformScanContract(scanCopy.ScanContract, transformer, controls, scanned); err != nil {
 		return err
 	}
 
@@ -1896,7 +1900,7 @@ const externalRunnerInputSource = "external"
 // --exceptions files that controlsInputs and useExceptions name, so leaving any
 // of them in cleartext would undo the transforms above. Source is the contract
 // file's own path.
-func transformScanContract(contract *reporthandlingv2.ScanContractMetadata, transformer Transformer, controls *controlIdentityTransformer) error {
+func transformScanContract(contract *reporthandlingv2.ScanContractMetadata, transformer Transformer, controls *controlIdentityTransformer, scanned reportsummary.ControlSummaries) error {
 	if contract == nil {
 		return nil
 	}
@@ -1956,11 +1960,11 @@ func transformScanContract(contract *reporthandlingv2.ScanContractMetadata, tran
 		contractCopy.OrdinaryCLIOverrides = &overridesCopy
 	}
 
-	if effective := contractCopy.Effective; effective != nil && effective.Policy != nil {
+	if effective := contractCopy.Effective; effective != nil && effective.Policy != nil && len(effective.Policy.Controls) > 0 {
 		effectiveCopy := *effective
 		policyCopy := *effective.Policy
 
-		if policyCopy.Controls, err = transformControlIDSlice(policyCopy.Controls, controls); err != nil {
+		if policyCopy.Controls, err = controls.requestedControlIDs(policyCopy.Controls, scanned); err != nil {
 			return err
 		}
 

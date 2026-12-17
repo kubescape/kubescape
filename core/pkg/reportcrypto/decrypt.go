@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
@@ -199,8 +200,10 @@ func decryptScanMetadata(metadata *reporthandlingv2.Metadata, dek *ReportKey) er
 		return fmt.Errorf("failed to decrypt excludedNamespaces: %w", err)
 	}
 
-	if scan.TargetNames, err = decryptStringList(scan.TargetNames, dek); err != nil {
-		return fmt.Errorf("failed to decrypt targetNames: %w", err)
+	if scan.TargetType == string(apisv1.KindControl) {
+		if scan.TargetNames, err = decryptStringList(scan.TargetNames, dek); err != nil {
+			return fmt.Errorf("failed to decrypt targetNames: %w", err)
+		}
 	}
 
 	contract := scan.ScanContract

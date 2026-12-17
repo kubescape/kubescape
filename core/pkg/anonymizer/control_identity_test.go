@@ -419,20 +419,27 @@ func controlScanMetadata(controlID string) reporthandlingv2.ScanMetadata {
 func TestApplyTransformsControlIDsInScanMetadata(t *testing.T) {
 	const masterKey = "01234567890123456789012345678901"
 
-	for mode, apply := range map[string]func(*resultshandling.ResultsHandler) error{
-		"hide": Apply,
-		"encrypt": func(handler *resultshandling.ResultsHandler) error {
-			dek, err := reportcrypto.GenerateDEK()
-			require.NoError(t, err)
-			return ApplyEncrypted(handler, dek, []byte(masterKey))
-		},
+	encrypt := func(handler *resultshandling.ResultsHandler) error {
+		dek, err := reportcrypto.GenerateDEK()
+		require.NoError(t, err)
+		return ApplyEncrypted(handler, dek, []byte(masterKey))
+	}
+	for _, tc := range []struct {
+		name, requested string
+		apply           func(*resultshandling.ResultsHandler) error
+		encrypted       bool
+	}{
+		{"hide", customPolicyControlID, Apply, false},
+		{"hide, requested in another case", strings.ToLower(customPolicyControlID), Apply, false},
+		{"encrypt", customPolicyControlID, encrypt, true},
+		{"encrypt, requested in another case", strings.ToLower(customPolicyControlID), encrypt, true},
 	} {
-		t.Run(mode, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			session, _ := customControlSession(t)
-			session.Metadata.ScanMetadata = controlScanMetadata(customPolicyControlID)
-			session.Report.Metadata.ScanMetadata = controlScanMetadata(customPolicyControlID)
+			session.Metadata.ScanMetadata = controlScanMetadata(tc.requested)
+			session.Report.Metadata.ScanMetadata = controlScanMetadata(tc.requested)
 			handler := &resultshandling.ResultsHandler{ScanData: session}
-			require.NoError(t, apply(handler))
+			require.NoError(t, tc.apply(handler))
 
 			require.Len(t, session.Report.SummaryDetails.Controls, 1)
 			for transformedID := range session.Report.SummaryDetails.Controls {
@@ -446,9 +453,9 @@ func TestApplyTransformsControlIDsInScanMetadata(t *testing.T) {
 
 			serialized, err := handler.ToJson()
 			require.NoError(t, err)
-			assert.NotContains(t, string(serialized), customPolicyControlID)
+			assert.NotContains(t, strings.ToLower(string(serialized)), strings.ToLower(customPolicyControlID))
 
-			if mode != "encrypt" {
+			if !tc.encrypted {
 				return
 			}
 			decryptedJSON, err := reportcrypto.DecryptReport(serialized, []byte(masterKey))
