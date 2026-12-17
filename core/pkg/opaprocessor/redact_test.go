@@ -871,8 +871,12 @@ func TestRedactArg_UserPasswordPairs(t *testing.T) {
 		{"sort -u a,b", "sort -u a,b"},
 		{"smbclient -L fs -N; psql -U admin%x db", "smbclient -L fs -N; psql -U admin%x db"},
 		{"lftp -e mirror sftp://h; sort -u a,b", "lftp -e mirror sftp://h; sort -u a,b"},
-		// open -u is lftp's only inside an lftp script.
+		// open -u is lftp's only inside an lftp script, and only as the
+		// command: quoted or not, a word that echo prints is text.
 		{"open -u a,b", "open -u a,b"},
+		{"lftp -c 'echo \"(open\" -u a,b'", "lftp -c 'echo \"(open\" -u a,b'"},
+		{"lftp -c 'echo open -u a,b; echo (connect -u a,b'", "lftp -c 'echo open -u a,b; echo (connect -u a,b'"},
+		{"lftp -c '( open -u deploy," + fake + " sftp://h )'", "lftp -c '( open -u deploy,XXXXXX sftp://h )'"},
 		{"sh -c 'open -u a,b; ls'", "sh -c 'open -u a,b; ls'"},
 		{"lftp -f job.lftp; sed -e 's/open -u a,b//' f", "lftp -f job.lftp; sed -e 's/open -u a,b//' f"},
 	}
@@ -930,6 +934,9 @@ func TestRedactCommandLine_UserPasswordPairs(t *testing.T) {
 		{[]string{"lftp", "--execute", "connec -u deploy," + fake + " sftp://h"}, []string{"lftp", "--execute", "connec -u deploy,XXXXXX sftp://h"}},
 		{[]string{"lftp", "-c", "user deploy " + fake + "; mirror a b"}, []string{"lftp", "-c", "user deploy XXXXXX; mirror a b"}},
 		{[]string{"user", "deploy", "x"}, []string{"user", "deploy", "x"}},
+		{[]string{"lftp", "-c", "echo \"(open\" -u a,b"}, []string{"lftp", "-c", "echo \"(open\" -u a,b"}},
+		{[]string{"lftp", "-c", "echo open -u a,b"}, []string{"lftp", "-c", "echo open -u a,b"}},
+		{[]string{"lftp", "-c", "( OPEN -u deploy," + fake + " sftp://h )"}, []string{"lftp", "-c", "( OPEN -u deploy,XXXXXX sftp://h )"}},
 		{[]string{"curl", "-u", "admin:" + fake, "http://x"}, []string{"curl", "-u", "admin:XXXXXX", "http://x"}},
 		{[]string{"psql", "-U", "admin%x"}, []string{"psql", "-U", "admin%x"}},
 	}

@@ -269,19 +269,18 @@ func (s *argState) next(word string) {
 	if !assignment && !s.sshpassValue {
 		name := word[strings.LastIndex(word, "/")+1:]
 		lftpCommandName := false
-		if s.lftpScript {
+		if s.lftpScript && !s.started {
 			// An lftp script groups commands in (), as in (open -u ...),
-			// and names a command in any case or by a unique prefix.
-			name = strings.TrimLeft(name, "(")
-			if !s.started {
-				name, lftpCommandName = lftpCommand(name)
-			}
+			// and names a command in any case or by a unique prefix. Only
+			// the first word of a command names it: in echo open -u a,b,
+			// open is text.
+			name, lftpCommandName = lftpCommand(strings.TrimLeft(name, "("))
 		}
 		switch name {
 		case "open", "connect":
 			// open in an lftp script, or its alias connect, is lftp's: it
 			// takes -u user,password, and its -e runs lftp commands.
-			if s.lftpScript {
+			if lftpCommandName {
 				s.lftp = true
 				s.addUserFlags(userPasswordClients["lftp"])
 			}
@@ -325,7 +324,10 @@ func (s *argState) next(word string) {
 	if !assignment && word[strings.LastIndex(word, "/")+1:] == "sshpass" {
 		s.sshpassOptions = true
 	}
-	s.started = s.started || strings.HasPrefix(word, "-") || !assignment
+	// A lone ( opens a group of lftp commands, as in ( open -u ... ), so
+	// the word after it still names the command.
+	lftpGroup := s.lftpScript && !s.started && word != "" && strings.Trim(word, "(") == ""
+	s.started = !lftpGroup && (s.started || strings.HasPrefix(word, "-") || !assignment)
 	_, clientPassword := s.passwordFlags[word]
 	for _, pf := range s.groupedFlags {
 		if attached, ok := getoptValue(word, pf.options, pf.flag[1]); ok && attached == "" {
