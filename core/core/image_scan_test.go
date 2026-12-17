@@ -522,7 +522,7 @@ func TestIsTargetImage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.attributes.Registry+"/"+tt.attributes.ImageName, func(t *testing.T) {
-			assert.Equal(t, tt.expected, isTargetImage(tt.targets, tt.attributes))
+			assert.Equal(t, tt.expected, isTargetImage(imageExceptionRegexCache{}, tt.targets, tt.attributes))
 		})
 	}
 }
@@ -592,7 +592,7 @@ func TestIsTargetImage_DigestPinnedImage(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			targets := []Target{{Attributes: tt.target}}
-			assert.Equal(t, tt.expected, isTargetImage(targets, attributes))
+			assert.Equal(t, tt.expected, isTargetImage(imageExceptionRegexCache{}, targets, attributes))
 		})
 	}
 }
