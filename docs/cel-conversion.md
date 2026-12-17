@@ -83,7 +83,11 @@ per-resource verdicts and proves verdict parity only for cases that produced
 verdicts on both sides without a recorded disagreement: a loaded case can
 produce no verdict, and a green control-level check does not prove that every
 case was evaluated, so contributors should confirm that intended cases
-produced verdicts. A `divergence`/`expect` entry makes the harness *accept* a
+produced verdicts. Every case directory has to be loadable: the harness reads
+a case's manifests from `input/` or a single `input.yaml`, and it fails on a
+case directory it cannot read or a manifest kept beside them, rather than
+skipping it, so a control cannot pass on its other cases while an intended
+fixture never ran. A `divergence`/`expect` entry makes the harness *accept* a
 known mismatch (for example C-0001's recorded `rego=passed cel=failed`), so a
 green harness means "every disagreement is accounted for", not "the engines
 agree everywhere". It deliberately does **not** compare:
@@ -169,7 +173,10 @@ Notes on the non-agreeing rows (full text is in the harness entries):
   them: registry config drift (C-0001, C-0078), credentials-in-env/config
   (C-0012), non-root also requiring `allowPrivilegeEscalation=false` (C-0013),
   AppArmor counting as hardening where Rego requires seccomp (C-0055),
-  image-pull-policy defaults (C-0075), seccomp Localhost vs RuntimeDefault
+  floating-tag classification (C-0075: the CEL policy treats a tag made only
+  of letters, such as `redis:alpine`, as latest while the Rego default
+  `floatingImageTags` is empty, so `redis:alpine` with `IfNotPresent` passes
+  Rego and fails CEL), seccomp Localhost vs RuntimeDefault
   (C-0210), and the agent runtime image registry allow-list (C-0313,
   `agentRegistryDrift`). cel-admission-library v0.17 resolved the CPU and
   memory resource-bound drift, so C-0004, C-0050, C-0268, C-0269, C-0270 and

@@ -74,7 +74,8 @@ corrected, and a separate fixture isolates AppArmor.
   `resources-memory-requests` keeps its manifest (`deployment1.yaml`) directly in
   the case directory. The harness reads a case from `input/` or from `input.yaml`,
   so it skipped these without saying so and they never ran. They are in `input/`
-  now.
+  now, and the harness fails on a case directory it cannot read or a manifest
+  left beside `input/`, so this layout cannot come back quietly.
 - **Three multi-document manifests split.** `linux-hardening/test/passed/input`
   held `cronjob.yaml` (five CronJobs), `deployment.yaml` (four Deployments) and
   `pod.yaml` (four Pods), every document in a file sharing one name. The harness
@@ -136,7 +137,8 @@ find rules -name data.json -delete
 A refresh puts back whatever the edits above changed, so re-apply them; a `git diff`
 against the previous copy shows each one. For the three `workload_passed` cases that
 means moving `deployment1.yaml` into `input/` again and deleting the root-level copy
-that `cp -r` re-creates, since a manifest left beside `input/` is stale and never read.
+that `cp -r` re-creates, since a manifest left beside `input/` is stale and never read
+(the harness names it if it is left there).
 C-0057's rule is copied from `rules/rule-privileged-container` in regolibrary into
 `rules/rule-privilege-escalation` here.
 
