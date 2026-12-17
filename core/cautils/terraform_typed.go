@@ -272,6 +272,12 @@ func attributeNameFor(name string) string {
 		return "targetWWNs"
 	case "timezone":
 		return "timeZone"
+	case "run_as_username":
+		// windows_options in a pod security_context.
+		return "runAsUserName"
+	case "endpoints_name":
+		// glusterfs volume source.
+		return "endpoints"
 	}
 	if name == "storage_provisioner" {
 		return "provisioner"
