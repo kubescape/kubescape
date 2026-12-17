@@ -327,6 +327,17 @@ func TestRedactArg_URLParameters(t *testing.T) {
 		// Parameters that are not secrets, or name a file, stay as they are.
 		{"postgres://db/app?sslmode=require&connect_timeout=10", "postgres://db/app?sslmode=require&connect_timeout=10"},
 		{"https://x/?token_file=/var/run/token&use_token=true", "https://x/?token_file=/var/run/token&use_token=true"},
+		// A password-named value is masked even when it reads true or false.
+		{"https://x/?password=true", "https://x/?password=XXXXXX"},
+		// A percent-encoded name is checked as the server decodes it.
+		{"https://x/?%74oken=" + fake, "https://x/?%74oken=XXXXXX"},
+		{"https://x/?access%5Ftoken=" + fake + "&a=1", "https://x/?access%5Ftoken=XXXXXX&a=1"},
+		// Braces are only special in SQL Server JDBC URLs; elsewhere & still
+		// ends a value, so the token after a { is masked on its own.
+		{"https://x/?filter={&token=" + fake, "https://x/?filter={&token=XXXXXX"},
+		{"https://x/?filter={a;b}&token=" + fake, "https://x/?filter={a;b}&token=XXXXXX"},
+		{"jdbc:mysql://db/app?q={&password=" + fake, "jdbc:mysql://db/app?q={&password=XXXXXX"},
+		{"--url=JDBC:SQLSERVER://db;Password={alpha;bravo};user=sa", "--url=JDBC:SQLSERVER://db;Password=XXXXXX;user=sa"},
 		{"https://x/?password=", "https://x/?password="},
 		// Outside a URL, a ?key=value is left to the other rules.
 		{"echo a?password=b", "echo a?password=b"},
@@ -363,6 +374,9 @@ func TestRedactCommandLine_URLParameters(t *testing.T) {
 		{"value wrapped in literal apostrophes",
 			[]string{"curl", "https://x/?token='" + fake + "'"},
 			[]string{"curl", "https://x/?token=XXXXXX"}},
+		{"command substitution next to a URL",
+			[]string{"sh", "-c", "curl https://x/?token=" + fake + " $(mysql -p" + fake + ")"},
+			[]string{"sh", "-c", "curl https://x/?token=XXXXXX $(mysql -pXXXXXX)"}},
 		{"literal quote after another parameter",
 			[]string{"curl", "https://x/?a=1&token=" + fake + "\"x"},
 			[]string{"curl", "https://x/?a=1&token=XXXXXX"}},
