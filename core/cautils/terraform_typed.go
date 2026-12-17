@@ -1519,6 +1519,8 @@ func (c *terraformReferenceChecker) hasUnresolvableSelection(expr hcl.Expression
 	}
 
 	if call, ok := expr.(*hclsyntax.FunctionCallExpr); ok && call.Name == "coalesce" {
+		// Types of the skipped arguments, which still shape the result type.
+		var skippedTypes []cty.Type
 		for i, rawArg := range call.Args {
 			arg := unwrapParentheses(rawArg)
 			val, diags := c.expressionValue(arg, evalCtx)
@@ -1535,9 +1537,12 @@ func (c *terraformReferenceChecker) hasUnresolvableSelection(expr hcl.Expression
 				if c.hasUnresolvableVariables(arg, evalCtx) {
 					return true
 				}
+				if ty := terraformCoalesceArgumentType(val); ty != cty.NilType {
+					skippedTypes = append(skippedTypes, ty)
+				}
 				continue
 			}
-			if !c.coalesceTypesIndependent(call.Args[i+1:], evalCtx, val.Type()) {
+			if !c.coalesceTypesIndependent(call.Args[i+1:], evalCtx, val.Type(), skippedTypes) {
 				return true
 			}
 			return c.hasUnresolvableSelection(arg, evalCtx, selection)

@@ -130,6 +130,9 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 	}
 	var selectedVal cty.Value
 	var selectedIdx = -1
+	// Like Terraform, the result type unifies every argument's type, including
+	// the typed nulls and empty strings skipped before and after the selected value.
+	var types []cty.Type
 	for i, arg := range args {
 		closure := customdecode.ExpressionClosureFromVal(arg)
 		v, moreDiags := closure.Value()
@@ -138,6 +141,9 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 		}
 		if !v.IsKnown() {
 			return v, nil
+		}
+		if ty := terraformCoalesceArgumentType(v); ty != cty.NilType {
+			types = append(types, ty)
 		}
 		if v.IsNull() || (v.Type() == cty.String && v.AsString() == "") {
 			continue
@@ -150,7 +156,6 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 		return cty.NilVal, fmt.Errorf("no non-null, non-empty-string arguments")
 	}
 
-	types := []cty.Type{selectedVal.Type()}
 	for _, arg := range args[selectedIdx+1:] {
 		closure := customdecode.ExpressionClosureFromVal(arg)
 		v, moreDiags := closure.Value()
@@ -189,8 +194,13 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 	return selectedVal, nil
 }
 
+// terraformCoalesceArgumentType returns the type an argument contributes to
+// coalesce's result type, or cty.NilType if it contributes none. A typed null
+// or an empty string still contributes its type, as in Terraform: in
+// coalesce("", 123) the result is the string "123". An untyped null and an
+// unknown value contribute none.
 func terraformCoalesceArgumentType(value cty.Value) cty.Type {
-	if !value.IsKnown() || value.IsNull() || (value.Type() == cty.String && value.AsString() == "") {
+	if !value.IsKnown() || value.Type() == cty.DynamicPseudoType {
 		return cty.NilType
 	}
 	return value.Type()

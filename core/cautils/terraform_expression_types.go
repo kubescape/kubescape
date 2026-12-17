@@ -560,7 +560,10 @@ func (c *terraformReferenceChecker) guaranteedCoalesceTypes(args []hclsyntax.Exp
 	return guaranteed
 }
 
-func (c *terraformReferenceChecker) coalesceTypesIndependent(args []hclsyntax.Expression, ctx *hcl.EvalContext, selected cty.Type) bool {
+// coalesceTypesIndependent reports whether supplying the unresolved inputs of
+// args, the arguments after the selected one, cannot change the result type.
+// skipped holds the types of the arguments before it, which take part too.
+func (c *terraformReferenceChecker) coalesceTypesIndependent(args []hclsyntax.Expression, ctx *hcl.EvalContext, selected cty.Type, skipped []cty.Type) bool {
 	needsTypeCheck := false
 	for _, arg := range args {
 		if c.hasUnresolvableVariables(arg, ctx) {
@@ -571,7 +574,13 @@ func (c *terraformReferenceChecker) coalesceTypesIndependent(args []hclsyntax.Ex
 	if !needsTypeCheck {
 		return true
 	}
-	observed := []cty.Type{selected}
+	resolved := []cty.Type{selected}
+	for _, ty := range skipped {
+		if !slices.ContainsFunc(resolved, ty.Equals) {
+			resolved = append(resolved, ty)
+		}
+	}
+	observed := slices.Clone(resolved)
 	var argumentCandidates [][]cty.Type
 	for _, arg := range args {
 		value, diags := c.expressionValue(arg, ctx)
@@ -613,7 +622,7 @@ func (c *terraformReferenceChecker) coalesceTypesIndependent(args []hclsyntax.Ex
 	if terraformCoalesceTypesInvariant(selected, observed, argumentCandidates) {
 		return true
 	}
-	possibilities := [][]cty.Type{{selected}}
+	possibilities := [][]cty.Type{resolved}
 	for _, candidates := range argumentCandidates {
 		var next [][]cty.Type
 		for _, types := range possibilities {
@@ -745,6 +754,6 @@ func (c *terraformReferenceChecker) visitCoalesceTypes(expr hcl.Expression, ctx 
 	if ty == cty.NilType || ty.HasDynamicTypes() {
 		return false
 	}
-	// An unresolved argument may become null, empty, or fail evaluation.
+	// An unresolved argument contributes its type, or none if it fails evaluation.
 	return visit(cty.NilType) && visit(ty)
 }
