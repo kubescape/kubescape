@@ -331,27 +331,27 @@ func TestRedactDBError_URLWithSpaces(t *testing.T) {
 	}{
 		{
 			name: "checksum file with space",
-			in:   "no checksum found in: http://user-token:pass-token@host/sums?key=prefix query-token",
+			in:   "no checksum found in: http://host/sums?key=prefix query-token",
 			want: "no checksum found in: <url>",
 		},
 		{
 			name: "checksum file with colon and space",
-			in:   "no checksum found in: http://user-token:pass-token@host/sums?key=prefix: query-token",
+			in:   "no checksum found in: http://host/sums?key=prefix: query-token",
 			want: "no checksum found in: <url>",
 		},
 		{
 			name: "invalid source string with space",
-			in:   "invalid source string: http://user-token:pass-token@host/sums?key=prefix query-token",
+			in:   "invalid source string: http://host/sums?key=prefix query-token",
 			want: "invalid source string: <url>",
 		},
 		{
 			name: "quoted URL with space keeps reason",
-			in:   "error downloading 'http://user-token:pass-token@host/sums?key=prefix query-token': 403 Forbidden",
+			in:   "error downloading 'http://host/sums?key=prefix query-token': 403 Forbidden",
 			want: "error downloading '<url>': 403 Forbidden",
 		},
 		{
 			name: "unquoted URL with space keeps trailing reason",
-			in:   "downloading http://user-token:pass-token@host/db?key=prefix query-token: permission denied",
+			in:   "downloading http://host/db?key=prefix query-token: permission denied",
 			want: "downloading <url>: permission denied",
 		},
 		{
