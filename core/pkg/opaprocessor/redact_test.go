@@ -3,6 +3,7 @@ package opaprocessor
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/stretchr/testify/assert"
@@ -48,6 +49,12 @@ func TestRedactArg(t *testing.T) {
 		{`sh -c "server --password '-` + fake + `'"`, `sh -c "server --password XXXXXX"`},
 		{`server --password "-` + fake + `" --port 80`, "server --password XXXXXX --port 80"},
 		{"server --password --port 80", "server --password --port 80"},
+		{"server --password -" + fake + " --port 80", "server --password XXXXXX --port 80"},
+		{"server --password -1" + fake, "server --password XXXXXX"},
+		{"app --connection-string -user:" + fake + "@tcp(db)/app", "app --connection-string XXXXXX"},
+		{"server --password -v", "server --password -v"},
+		{"server --password --port=80", "server --password --port=80"},
+		{"server --password --token " + fake, "server --password --token XXXXXX"},
 		{`server --token 'true'`, `server --token 'true'`},
 		{"Authorization: Bearer " + fake, "Authorization: XXXXXX"},
 		{"X-Api-Key: " + fake, "X-Api-Key: XXXXXX"},
@@ -77,6 +84,12 @@ func TestRedactCommandLine(t *testing.T) {
 	argv := []string{"server", "--password", fake, "--secret", "--verbose", "--port", "80", "--token=" + fake, "--enable-token-auth", "true"}
 	redactCommandLine(argv)
 	assert.Equal(t, []string{"server", "--password", "XXXXXX", "--secret", "--verbose", "--port", "80", "--token=XXXXXX", "--enable-token-auth", "true"}, argv)
+}
+
+func TestRedactCommandLine_DashPrefixedValue(t *testing.T) {
+	argv := []string{"server", "--password", "-" + fake, "--secret", "--debug", "--token", "-v"}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"server", "--password", "XXXXXX", "--secret", "--debug", "--token", "-v"}, argv)
 }
 
 func TestRedactCommandLine_FlagValueSpansCommandAndArgs(t *testing.T) {
@@ -203,6 +216,15 @@ func TestRemoveEphemeralContainersData_RedactsArgs(t *testing.T) {
 	assert.Equal(t, []string{"--password=XXXXXX"}, containers[0].Args)
 }
 
+// keytool flags are joined at run time, so secret scanners don't read the
+// fixture as a real keystore password. changeit is keytool's default.
+func TestRedactArg_KeytoolPasswords(t *testing.T) {
+	for _, name := range []string{"storepass", "keypass"} {
+		cmd := "keytool -importcert -keystore /ks -" + name + " "
+		assert.Equal(t, cmd+redactedValue+" -file /c.pem", redactArg(cmd+"changeit -file /c.pem"), name)
+	}
+}
+
 func TestRedactArg_CommonCredentialForms(t *testing.T) {
 	tests := []struct {
 		in, want string
@@ -231,6 +253,7 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 		{"app --data-source-name=root:" + fake + "@tcp(db:3306)/app", "app --data-source-name=XXXXXX"},
 		{"app --data_source_name root:" + fake + "@tcp(db:3306)/app", "app --data_source_name XXXXXX"},
 		{"sh -c 'app --data-source-name root:" + fake + "@tcp(db:3306)/app'", "sh -c 'app --data-source-name XXXXXX'"},
+		{"redis-server --requirepass " + fake + " --masterauth " + fake, "redis-server --requirepass " + redactedValue + " --masterauth " + redactedValue},
 		// Look-alikes that are not secrets stay as they are.
 		{"--bypass=on", "--bypass=on"},
 		{"--passthrough=yes", "--passthrough=yes"},
@@ -336,16 +359,19 @@ func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
 	curl := []string{"curl", "-u", "admin:" + fake, "http://x"}
 	dsn := []string{"app", "--dsn", "root:" + fake + "@tcp(db:3306)/app"}
 	dataSourceName := []string{"app", "--data-source-name", "root:" + fake + "@tcp(db:3306)/app"}
+	redisServer := []string{"redis-server", "--requirepass", fake, "--masterauth", fake}
 	redactCommandLine(mysql)
 	redactCommandLine(redis)
 	redactCommandLine(curl)
 	redactCommandLine(dsn)
 	redactCommandLine(dataSourceName)
+	redactCommandLine(redisServer)
 	assert.Equal(t, []string{"mysql", "-uroot", "-pXXXXXX", "app"}, mysql)
 	assert.Equal(t, []string{"/usr/local/bin/redis-cli", "-a", "XXXXXX", "ping"}, redis)
 	assert.Equal(t, []string{"curl", "-u", "admin:XXXXXX", "http://x"}, curl)
 	assert.Equal(t, []string{"app", "--dsn", "XXXXXX"}, dsn)
 	assert.Equal(t, []string{"app", "--data-source-name", "XXXXXX"}, dataSourceName)
+	assert.Equal(t, []string{"redis-server", "--requirepass", redactedValue, "--masterauth", redactedValue}, redisServer)
 }
 
 func TestRedactArg_ClientEdgeCases(t *testing.T) {
@@ -491,6 +517,137 @@ func TestRedactAnnotations_URLPasswords(t *testing.T) {
 	assert.Equal(t, "https://XXXXXX@git.example.com/org/app.git", templateAnnotations.(map[string]any)["example.com/mirror"])
 }
 
+func TestRedactArg_ShellCommandSubstitutions(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		// Unquoted command substitutions (with spaces, assignments, and client flags)
+		{"app --password $(printf " + fake + ")", "app --password XXXXXX"},
+		{"app --password $(printf " + fake + ") --port 80", "app --password XXXXXX --port 80"},
+		{"app --password=$(printf " + fake + ") --port 80", "app --password=XXXXXX --port 80"},
+		{"export TOKEN=$(printf " + fake + ") && ./run", "export TOKEN=XXXXXX && ./run"},
+		{"app --password prefix-$(printf " + fake + ")-suffix --port 80", "app --password XXXXXX --port 80"},
+		{"app --password `printf " + fake + "` --port 80", "app --password XXXXXX --port 80"},
+		{"redis-cli -a $(printf " + fake + ") ping", "redis-cli -a XXXXXX ping"},
+		{"mysql -uroot -p$(printf " + fake + ") app", "mysql -uroot -pXXXXXX app"},
+		{"curl -u admin:$(printf " + fake + ") http://x", "curl -u admin:XXXXXX http://x"},
+		{"app --password $(printf " + fake, "app --password XXXXXX"},
+
+		// Quoted command substitutions, including inner quotes and nested parentheses
+		{`app --password "$(printf ` + fake + `)"`, "app --password XXXXXX"},
+		{"app --password '$(printf " + fake + ")'", "app --password XXXXXX"},
+		{`app --password "$(printf "` + fake + ` part2")" --port 80`, "app --password XXXXXX --port 80"},
+		{`app --password "$(printf '` + fake + ` ) part2')" --port 80`, "app --password XXXXXX --port 80"},
+		{"app --password \"`printf " + fake + "`\" --port 80", "app --password XXXXXX --port 80"},
+		{"sh -c 'app --password $(printf " + fake + ")'", "sh -c 'app --password XXXXXX'"},
+		{`bash -c "app --password $(printf '` + fake + ` b')"`, `bash -c "app --password XXXXXX"`},
+
+		// Nested command substitutions, subshells, and escaped parentheses
+		{"app --password $(printf %s $(echo " + fake + "))", "app --password XXXXXX"},
+		{`app --password $(printf "$(echo "` + fake + ` ) inner")") --port 80`, "app --password XXXXXX --port 80"},
+		{"app --password $( (printf " + fake + ") ) --port 80", "app --password XXXXXX --port 80"},
+		{`app --password $(printf ` + fake + `\)tail) --port 80`, "app --password XXXXXX --port 80"},
+		{"app --password `printf \\`echo " + fake + "\\`` --port 80", "app --password XXXXXX --port 80"},
+
+		// Secrets inside substitutions passed to non-secret commands/flags
+		{"echo $(app --password $(printf " + fake + "))", "echo $(app --password XXXXXX)"},
+		{`echo "$(app --password "` + fake + ` 2")"`, `echo "$(app --password XXXXXX)"`},
+		{"curl -d $(sudo mysql -p" + fake + " app) http://x", "curl -d $(sudo mysql -pXXXXXX app) http://x"},
+		{"curl -d `sudo mysql -p" + fake + " app` http://x", "curl -d `sudo mysql -pXXXXXX app` http://x"},
+		{"app --note=$(app --password " + fake + ")", "app --note=$(app --password XXXXXX)"},
+
+		// Ordinary shell command separators inside and outside command substitutions
+		{"app --password $(printf " + fake + "); echo ready", "app --password XXXXXX; echo ready"},
+		{"app --password $(printf " + fake + ") && echo ready", "app --password XXXXXX && echo ready"},
+		{"app --password $(printf " + fake + ")|cat", "app --password XXXXXX|cat"},
+		{"app --password $(printf " + fake + ")\necho ready", "app --password XXXXXX\necho ready"},
+		{"app --password $(echo a; printf " + fake + ") && echo ready", "app --password XXXXXX && echo ready"},
+		{"app --password $(echo a | tr a b && printf " + fake + "); ls -la", "app --password XXXXXX; ls -la"},
+		{"app --password; echo $(printf ok)", "app --password; echo $(printf ok)"},
+		{"echo $(echo hello world); echo done", "echo $(echo hello world); echo done"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			got := redactArg(tc.in)
+			assert.Equal(t, tc.want, got)
+			if strings.Contains(tc.in, fake) {
+				assert.NotContains(t, got, fake)
+			}
+		})
+	}
+}
+
+func TestRedactCommandLine_ShellCommandSubstitutions(t *testing.T) {
+	tests := []struct {
+		in, want []string
+	}{
+		{
+			[]string{"sh", "-c", "app --password $(printf " + fake + "); echo ready"},
+			[]string{"sh", "-c", "app --password XXXXXX; echo ready"},
+		},
+		{
+			[]string{"sh", "-c", `app --password "$(printf "$(echo "` + fake + ` ) inner")")" && ./run`},
+			[]string{"sh", "-c", "app --password XXXXXX && ./run"},
+		},
+		{
+			[]string{"echo", "$(app --password $(printf " + fake + "))"},
+			[]string{"echo", "$(app --password XXXXXX)"},
+		},
+		{
+			[]string{"ldapsearch", "-c", "-w$(printf " + fake + ")", "-b", "dc=x"},
+			[]string{"ldapsearch", "-c", "-wXXXXXX", "-b", "dc=x"},
+		},
+		{
+			[]string{"mysql", "-c", "-p$(printf " + fake + ")", "db"},
+			[]string{"mysql", "-c", "-pXXXXXX", "db"},
+		},
+		{
+			[]string{"curl", "-c", "-uadmin:$(printf " + fake + ")", "http://x"},
+			[]string{"curl", "-c", "-uadmin:XXXXXX", "http://x"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
+}
+
+func TestRedactCommandLine_NestedScriptSubstitutionsBoundedWork(t *testing.T) {
+	wrap := func(inner string, depth int) string {
+		s := inner
+		for range depth {
+			s = "echo -c $(" + s + ")"
+		}
+		return s
+	}
+
+	const depth = 25
+
+	t.Run("nested echo -c without secrets stays bounded", func(t *testing.T) {
+		script := wrap("echo ok", depth)
+		argv := []string{"sh", "-c", script}
+		start := time.Now()
+		redactCommandLine(argv)
+		elapsed := time.Since(start)
+		assert.Equal(t, script, argv[2])
+		assert.Less(t, elapsed, 2*time.Second)
+	})
+
+	t.Run("nested echo -c with innermost secret redacts in bounded time", func(t *testing.T) {
+		inScript := wrap("app --password $(printf "+fake+")", depth)
+		wantScript := wrap("app --password XXXXXX", depth)
+		argv := []string{"sh", "-c", inScript}
+		start := time.Now()
+		redactCommandLine(argv)
+		elapsed := time.Since(start)
+		assert.Equal(t, wantScript, argv[2])
+		assert.NotContains(t, argv[2], fake)
+		assert.Less(t, elapsed, 2*time.Second)
+	})
+}
+
 func TestIsSecretName_AnnotationNames(t *testing.T) {
 	for _, name := range []string{"db-pass", "pwd", "auth", "connection-string", "passphrase"} {
 		assert.True(t, isSecretName(name), name)
@@ -621,4 +778,250 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 	args := []string{fake, "-Q", "SELECT 1"}
 	redactCommandLine(command, args)
 	assert.Equal(t, []string{"XXXXXX", "-Q", "SELECT 1"}, args)
+}
+
+func TestRemoveData_RedactsVolumeSecrets(t *testing.T) {
+	obj := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "app"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{map[string]any{"name": "app", "image": "app:1"}},
+					"volumes": []any{
+						map[string]any{"name": "src", "gitRepo": map[string]any{"repository": "https://bot:" + fake + "@git.example.com/org/app.git"}},
+						map[string]any{"name": "share", "flexVolume": map[string]any{
+							"driver":  "example.com/cifs",
+							"options": map[string]any{"username": "svc", "password": fake, "readonly": "true"},
+						}},
+						map[string]any{"name": "data", "emptyDir": map[string]any{}},
+					},
+				},
+			},
+		},
+	}
+	w := workloadinterface.NewWorkloadObj(obj)
+	removeData(w)
+
+	raw, ok := workloadinterface.InspectMap(w.GetObject(), "spec", "template", "spec", "volumes")
+	require.True(t, ok)
+	volumes := raw.([]any)
+	require.Len(t, volumes, 3)
+	assert.Equal(t, "https://bot:XXXXXX@git.example.com/org/app.git", volumes[0].(map[string]any)["gitRepo"].(map[string]any)["repository"])
+	assert.Equal(t, map[string]any{"username": "svc", "password": "XXXXXX", "readonly": "true"}, volumes[1].(map[string]any)["flexVolume"].(map[string]any)["options"])
+	assert.Equal(t, map[string]any{"name": "data", "emptyDir": map[string]any{}}, volumes[2])
+}
+
+// A PodTemplate keeps its pod spec at template.spec, and a password option
+// spelled like a boolean is still a password.
+func TestRemoveData_RedactsPodTemplateVolumeSecrets(t *testing.T) {
+	obj := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "PodTemplate",
+		"metadata":   map[string]any{"name": "app"},
+		"template": map[string]any{
+			"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "app", "image": "app:1"}},
+				"volumes": []any{
+					map[string]any{"name": "src", "gitRepo": map[string]any{"repository": "https://bot:" + fake + "@git.example.com/org/app.git"}},
+					map[string]any{"name": "share", "flexVolume": map[string]any{
+						"driver":  "example.com/cifs",
+						"options": map[string]any{"username": "svc", "password": "true", "token": "false", "readonly": "false"},
+					}},
+				},
+			},
+		},
+	}
+	w := workloadinterface.NewWorkloadObj(obj)
+	removeData(w)
+
+	raw, ok := workloadinterface.InspectMap(w.GetObject(), "template", "spec", "volumes")
+	require.True(t, ok)
+	volumes := raw.([]any)
+	require.Len(t, volumes, 2)
+	assert.Equal(t, "https://bot:XXXXXX@git.example.com/org/app.git", volumes[0].(map[string]any)["gitRepo"].(map[string]any)["repository"])
+	assert.Equal(t, map[string]any{"username": "svc", "password": "XXXXXX", "token": "XXXXXX", "readonly": "false"}, volumes[1].(map[string]any)["flexVolume"].(map[string]any)["options"])
+}
+
+func TestRedactShellContinuations(t *testing.T) {
+	const continuation = "\\\n"
+	tests := []struct {
+		name, input, want string
+	}{
+		{"pending curl user", "curl -u " + continuation + "  user:" + fake + " https://example.com/", "curl -u " + continuation + "  user:XXXXXX https://example.com/"},
+		{"pending quoted password", "app --password " + continuation + "  '-" + fake + "' --port 80", "app --password " + continuation + "  XXXXXX --port 80"},
+		{"split client and flag", "cu" + continuation + "rl --us" + continuation + "er user:" + fake, "cu" + continuation + "rl --us" + continuation + "er user:XXXXXX"},
+		{"split double quoted value", "curl -u \"user:fa" + continuation + "ke\" --verbose", "curl -u \"user:XXXXXX\" --verbose"},
+		{"literal single quoted continuation", "app --password 'true" + continuation + "' --verbose", "app --password XXXXXX --verbose"},
+		{"preserve ordinary words", "echo a" + continuation + "b \"c" + continuation + "d\" 'e" + continuation + "f'", "echo a" + continuation + "b \"c" + continuation + "d\" 'e" + continuation + "f'"},
+		{"real newline after continuation", "curl -u " + continuation + "\necho ready", "curl -u " + continuation + "\necho ready"},
+		{"semicolon after continuation", "curl -u " + continuation + "; echo ready", "curl -u " + continuation + "; echo ready"},
+		{"pipe after continuation", "curl -u " + continuation + "| echo ready", "curl -u " + continuation + "| echo ready"},
+		{"ampersand after continuation", "curl -u " + continuation + "&& echo ready", "curl -u " + continuation + "&& echo ready"},
+		{"escaped backslash then newline", "echo path\\\\\napp --password " + fake, "echo path\\\\\napp --password XXXXXX"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			argv := []string{"sh", "-c", tc.input}
+			redactCommandLine(argv)
+			t.Logf("sanitized synthetic command: %q", argv[2])
+			assert.Equal(t, tc.want, argv[2])
+		})
+	}
+}
+
+func TestRedactArg_UserPasswordPairs(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"smbclient //fs/share -U admin%" + fake + " -c ls", "smbclient //fs/share -U admin%XXXXXX -c ls"},
+		{"smbclient //fs/share -Uadmin%" + fake, "smbclient //fs/share -Uadmin%XXXXXX"},
+		{"smbclient //fs/share --user=admin%" + fake, "smbclient //fs/share --user=admin%XXXXXX"},
+		{"smbclient //fs/share --user 'CORP\\admin%" + fake + "'", "smbclient //fs/share --user 'CORP\\admin%XXXXXX'"},
+		{"rpcclient -U admin%" + fake + " dc", "rpcclient -U admin%XXXXXX dc"},
+		{"net ads join -U Administrator%" + fake, "net ads join -U Administrator%XXXXXX"},
+		{"sh -c 'smbget -U admin%" + fake + " smb://fs/share/f'", "sh -c 'smbget -U admin%XXXXXX smb://fs/share/f'"},
+		{"lftp -u deploy," + fake + " sftp://host", "lftp -u deploy,XXXXXX sftp://host"},
+		{"lftp -udeploy," + fake + " sftp://host", "lftp -udeploy,XXXXXX sftp://host"},
+		{"lftp -u deploy,-" + fake + " sftp://host", "lftp -u deploy,XXXXXX sftp://host"},
+		// lftp scripts log in with open -u, in every command of the script.
+		{"lftp -c 'open -u deploy," + fake + " sftp://h; mirror a b'", "lftp -c 'open -u deploy,XXXXXX sftp://h; mirror a b'"},
+		{"lftp -e 'set net:timeout 5; open -u deploy," + fake + " sftp://h; bye'", "lftp -e 'set net:timeout 5; open -u deploy,XXXXXX sftp://h; bye'"},
+		{"sh -c \"lftp -c 'open -u deploy," + fake + " sftp://h && mirror a b'\"", "sh -c \"lftp -c 'open -u deploy,XXXXXX sftp://h && mirror a b'\""},
+		{"lftp -c 'open -u deploy sftp://h; mirror a b'", "lftp -c 'open -u deploy sftp://h; mirror a b'"},
+		// lftp also splits at a space, then at ':'.
+		{"lftp -u deploy:" + fake + " sftp://host", "lftp -u deploy:XXXXXX sftp://host"},
+		{"lftp -udeploy:" + fake + " sftp://host", "lftp -udeploy:XXXXXX sftp://host"},
+		{"lftp -u 'deploy " + fake + "' sftp://host", "lftp -u 'deploy XXXXXX' sftp://host"},
+		{"lftp -c 'open -u deploy:" + fake + " sftp://h'", "lftp -c 'open -u deploy:XXXXXX sftp://h'"},
+		{"lftp -u deploy," + fake + ":x sftp://host", "lftp -u deploy,XXXXXX sftp://host"},
+		// open -e in an lftp script runs lftp commands too.
+		{"lftp -c 'open -e \"open -u deploy," + fake + " sftp://h\" sftp://outer'", "lftp -c 'open -e \"open -u deploy,XXXXXX sftp://h\" sftp://outer'"},
+		{"lftp -e 'open -e \"open -u deploy:" + fake + " sftp://h\" sftp://outer'", "lftp -e 'open -e \"open -u deploy:XXXXXX sftp://h\" sftp://outer'"},
+		// lftp option groups and attached values, as getopt reads them.
+		{"lftp -du deploy," + fake + " sftp://host", "lftp -du deploy,XXXXXX sftp://host"},
+		{"lftp -dudeploy," + fake + " sftp://host", "lftp -dudeploy,XXXXXX sftp://host"},
+		{"lftp '-eopen -u deploy," + fake + " sftp://h'", "lftp '-eopen -u deploy,XXXXXX sftp://h'"},
+		{"lftp -dc 'open -u deploy," + fake + " sftp://h'", "lftp -dc 'open -u deploy,XXXXXX sftp://h'"},
+		{"lftp -c 'open -du deploy," + fake + " sftp://h'", "lftp -c 'open -du deploy,XXXXXX sftp://h'"},
+		{"lftp -p 2222 -u deploy sftp://host", "lftp -p 2222 -u deploy sftp://host"},
+		{"sort -du a,b", "sort -du a,b"},
+		// connect is lftp's alias of open; --execute is the long -e; () groups.
+		{"lftp -c 'connect -u deploy," + fake + " sftp://h; ls'", "lftp -c 'connect -u deploy,XXXXXX sftp://h; ls'"},
+		{"lftp --execute 'open -u deploy," + fake + " sftp://h'", "lftp --execute 'open -u deploy,XXXXXX sftp://h'"},
+		{"lftp '--execute=open -u deploy," + fake + " sftp://h'", "lftp '--execute=open -u deploy,XXXXXX sftp://h'"},
+		{"lftp -c '(open -u deploy," + fake + " sftp://h; ls) & wait'", "lftp -c '(open -u deploy,XXXXXX sftp://h; ls) & wait'"},
+		{"connect -u a,b", "connect -u a,b"},
+		{"(open -u a,b)", "(open -u a,b)"},
+		// lftp reads a command name in any case, or a unique prefix of it.
+		{"lftp -c 'OPEN -u deploy," + fake + " sftp://h'", "lftp -c 'OPEN -u deploy,XXXXXX sftp://h'"},
+		{"lftp -c 'connec -u deploy," + fake + " sftp://h'", "lftp -c 'connec -u deploy,XXXXXX sftp://h'"},
+		{"lftp -c 'o -u deploy," + fake + " sftp://h; ls'", "lftp -c 'o -u deploy,XXXXXX sftp://h; ls'"},
+		{"lftp -e 'set net:timeout 5; Op -u deploy:" + fake + " sftp://h'", "lftp -e 'set net:timeout 5; Op -u deploy:XXXXXX sftp://h'"},
+		{"sh -c \"lftp -c '(CONNECT -u deploy," + fake + " sftp://h)'\"", "sh -c \"lftp -c '(CONNECT -u deploy,XXXXXX sftp://h)'\""},
+		// co is both command and connect, so it runs neither.
+		{"lftp -c 'co -u a,b'", "lftp -c 'co -u a,b'"},
+		{"OPEN -u a,b", "OPEN -u a,b"},
+		{"o -u a,b", "o -u a,b"},
+		// lftp's user command, or login, takes the password after the user.
+		{"lftp -c 'user deploy " + fake + "; open sftp://h'", "lftp -c 'user deploy XXXXXX; open sftp://h'"},
+		{"lftp -e 'USER deploy " + fake + "' sftp://h", "lftp -e 'USER deploy XXXXXX' sftp://h"},
+		{"lftp -c 'login deploy " + fake + "; logi deploy " + fake + "'", "lftp -c 'login deploy XXXXXX; logi deploy XXXXXX'"},
+		{"lftp -c 'user deploy; open sftp://h'", "lftp -c 'user deploy; open sftp://h'"},
+		{"lftp -c 'echo user deploy x'", "lftp -c 'echo user deploy x'"},
+		{"user deploy x", "user deploy x"},
+		{"sh -c 'login deploy x'", "sh -c 'login deploy x'"},
+		// curl keeps splitting at ':'.
+		{"curl -u admin:" + fake + " http://x", "curl -u admin:XXXXXX http://x"},
+		{"curl -u admin%40corp:" + fake + " http://x", "curl -u admin%40corp:XXXXXX http://x"},
+		// A user without a password stays as it is.
+		{"smbclient //fs/share -U admin -N", "smbclient //fs/share -U admin -N"},
+		{"lftp -u deploy sftp://host", "lftp -u deploy sftp://host"},
+		{"smbclient //fs/share -U admin%", "smbclient //fs/share -U admin%"},
+		// Other programs' -U and -u stay as they are.
+		{"psql -U admin%x db", "psql -U admin%x db"},
+		{"sort -u a,b", "sort -u a,b"},
+		{"smbclient -L fs -N; psql -U admin%x db", "smbclient -L fs -N; psql -U admin%x db"},
+		{"lftp -e mirror sftp://h; sort -u a,b", "lftp -e mirror sftp://h; sort -u a,b"},
+		// open -u is lftp's only inside an lftp script, and only as the
+		// command: quoted or not, a word that echo prints is text.
+		{"open -u a,b", "open -u a,b"},
+		{"lftp -c 'echo \"(open\" -u a,b'", "lftp -c 'echo \"(open\" -u a,b'"},
+		{"lftp -c 'echo open -u a,b; echo (connect -u a,b'", "lftp -c 'echo open -u a,b; echo (connect -u a,b'"},
+		{"lftp -c '( open -u deploy," + fake + " sftp://h )'", "lftp -c '( open -u deploy,XXXXXX sftp://h )'"},
+		{"sh -c 'open -u a,b; ls'", "sh -c 'open -u a,b; ls'"},
+		{"lftp -f job.lftp; sed -e 's/open -u a,b//' f", "lftp -f job.lftp; sed -e 's/open -u a,b//' f"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
+func TestLftpCommand(t *testing.T) {
+	tests := []struct {
+		name, want string
+		ok         bool
+	}{
+		{"open", "open", true},
+		{"OPEN", "open", true},
+		{"o", "open", true},
+		{"connec", "connect", true},
+		{"u", "user", true},
+		{"logi", "login", true},
+		{"co", "co", false},
+		{"lo", "lo", false},
+		{"opened", "opened", false},
+		{"", "", false},
+	}
+	for _, tc := range tests {
+		got, ok := lftpCommand(tc.name)
+		assert.Equal(t, tc.want, got, tc.name)
+		assert.Equal(t, tc.ok, ok, tc.name)
+	}
+}
+
+func TestRedactCommandLine_UserPasswordPairs(t *testing.T) {
+	tests := []struct {
+		in, want []string
+	}{
+		{[]string{"smbclient", "//fs/share", "-U", `CORP\admin%` + fake}, []string{"smbclient", "//fs/share", "-U", `CORP\admin%XXXXXX`}},
+		{[]string{"/usr/bin/smbclient", "//fs/share", "--user=admin%" + fake}, []string{"/usr/bin/smbclient", "//fs/share", "--user=admin%XXXXXX"}},
+		{[]string{"lftp", "-u", "deploy," + fake, "sftp://host"}, []string{"lftp", "-u", "deploy,XXXXXX", "sftp://host"}},
+		{[]string{"lftp", "-c", "open -u deploy," + fake + " sftp://h; mirror a b"}, []string{"lftp", "-c", "open -u deploy,XXXXXX sftp://h; mirror a b"}},
+		{[]string{"/usr/bin/lftp", "-e", "open -u deploy," + fake + " sftp://h"}, []string{"/usr/bin/lftp", "-e", "open -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "-u", "deploy:" + fake, "sftp://host"}, []string{"lftp", "-u", "deploy:XXXXXX", "sftp://host"}},
+		{[]string{"lftp", "-u", "deploy " + fake, "sftp://host"}, []string{"lftp", "-u", "deploy XXXXXX", "sftp://host"}},
+		{[]string{"lftp", "-c", "open -e 'open -u deploy," + fake + " sftp://h' sftp://outer"}, []string{"lftp", "-c", "open -e 'open -u deploy,XXXXXX sftp://h' sftp://outer"}},
+		{[]string{"lftp", "-du", "deploy," + fake, "sftp://host"}, []string{"lftp", "-du", "deploy,XXXXXX", "sftp://host"}},
+		{[]string{"lftp", "-eopen -u deploy," + fake + " sftp://h"}, []string{"lftp", "-eopen -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "-dcopen -u deploy:" + fake + " sftp://h"}, []string{"lftp", "-dcopen -u deploy:XXXXXX sftp://h"}},
+		{[]string{"sort", "-du", "a,b"}, []string{"sort", "-du", "a,b"}},
+		{[]string{"lftp", "-econnect -u deploy," + fake + " sftp://h"}, []string{"lftp", "-econnect -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "--execute", "open -u deploy," + fake + " sftp://h"}, []string{"lftp", "--execute", "open -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "--execute=open -u deploy," + fake + " sftp://h"}, []string{"lftp", "--execute=open -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "-e(open -u deploy," + fake + " sftp://h)"}, []string{"lftp", "-e(open -u deploy,XXXXXX sftp://h)"}},
+		{[]string{"lftp", "-c", "OPEN -u deploy," + fake + " sftp://h"}, []string{"lftp", "-c", "OPEN -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "--execute", "connec -u deploy," + fake + " sftp://h"}, []string{"lftp", "--execute", "connec -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "-c", "user deploy " + fake + "; mirror a b"}, []string{"lftp", "-c", "user deploy XXXXXX; mirror a b"}},
+		{[]string{"user", "deploy", "x"}, []string{"user", "deploy", "x"}},
+		{[]string{"lftp", "-c", "echo \"(open\" -u a,b"}, []string{"lftp", "-c", "echo \"(open\" -u a,b"}},
+		{[]string{"lftp", "-c", "echo open -u a,b"}, []string{"lftp", "-c", "echo open -u a,b"}},
+		{[]string{"lftp", "-c", "( OPEN -u deploy," + fake + " sftp://h )"}, []string{"lftp", "-c", "( OPEN -u deploy,XXXXXX sftp://h )"}},
+		{[]string{"curl", "-u", "admin:" + fake, "http://x"}, []string{"curl", "-u", "admin:XXXXXX", "http://x"}},
+		{[]string{"psql", "-U", "admin%x"}, []string{"psql", "-U", "admin%x"}},
+	}
+	for _, tc := range tests {
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
+
+	command := []string{"smbclient", "//fs/share", "-U"}
+	args := []string{"admin%" + fake, "-c", "ls"}
+	redactCommandLine(command, args)
+	assert.Equal(t, []string{"admin%XXXXXX", "-c", "ls"}, args)
 }

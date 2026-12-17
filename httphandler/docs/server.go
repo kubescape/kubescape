@@ -22,8 +22,17 @@ var specJSONBytes []byte
 
 // ServeOpenAPISpec returns the OpenAPI specification file
 func ServeOpenAPISpec(w http.ResponseWriter, r *http.Request) {
+	if r != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", http.MethodGet+", "+http.MethodHead)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	w.Write(specJSONBytes)
+	if r != nil && r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(specJSONBytes)
 }
 
 // NewOpenAPIUIHandler returns a handler that serves OpenAPI specs via UI

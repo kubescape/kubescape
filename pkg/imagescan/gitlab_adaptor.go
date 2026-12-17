@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -60,7 +61,11 @@ func (w *gitlabAPIWrapper) DoGraphQL(ctx context.Context, query string, variable
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet := string(bodyBytes)
 		if len(snippet) > 200 {
-			snippet = snippet[:200] + "..."
+			end := 200
+			for end > 0 && !utf8.RuneStart(snippet[end]) {
+				end--
+			}
+			snippet = snippet[:end] + "..."
 		}
 		return nil, fmt.Errorf("gitlab graphql api returned status %d: %s", resp.StatusCode, snippet)
 	}

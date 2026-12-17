@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -441,7 +440,7 @@ func (a *DockerAdaptor) getJSONWithSession(ctx context.Context, sess dockerSessi
 	var lastErr error
 	for attempt := 0; attempt <= a.config.MaxRetries; attempt++ {
 		if attempt > 0 {
-			backoff := a.config.RetryBackoff * time.Duration(1<<(attempt-1))
+			backoff := quayExponentialBackoff(a.config.RetryBackoff, attempt-1)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -474,12 +473,7 @@ func (a *DockerAdaptor) getJSONWithSession(ctx context.Context, sess dockerSessi
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("docker hub api %s returned status %d", path, resp.StatusCode)
 			if retryAfter := resp.Header.Get("Retry-After"); attempt < a.config.MaxRetries && retryAfter != "" {
-				var wait time.Duration
-				if secs, convErr := strconv.Atoi(retryAfter); convErr == nil && secs > 0 {
-					wait = time.Duration(secs) * time.Second
-				} else if retryAt, timeErr := http.ParseTime(retryAfter); timeErr == nil {
-					wait = time.Until(retryAt)
-				}
+				wait := parseRetryAfter(retryAfter, 0)
 				if wait > 0 {
 					select {
 					case <-ctx.Done():

@@ -36,6 +36,10 @@ The code is merged, no other actions are needed.
 
 The E2E system tests do **not** run on merge — `run-system-tests` is gated on `github.event_name != 'push'`. Each push run gets a concurrency group of its own (`github.run_id`) and is never cancelled, so a burst of merges cannot cancel or replace another merge's run; pull request runs are still grouped by ref and superseded by the next push to the PR. `internal/ghworkflows/masterbuild_test.go` asserts all of this.
 
+### Managing concurrent PR runs
+
+Every workflow that runs on a pull request uses the same concurrency grouping: a PR's runs share one group keyed on its ref, so a new push cancels the run it made obsolete (`cancel-in-progress` on pull request events only), while runs from any other trigger — a push to `master`, a schedule, a manual dispatch — each get a group of their own and are never cancelled or replaced by a pending run (`github.run_id`). That is the whole of the CI-load control this repository applies, and it is applied per pull request by choice, not per contributor: grouping by PR author is expressible (`github.event.pull_request.user.login` is available in a concurrency group), but it would only serialize or cancel one contributor's PRs against each other — it does not cap how many PRs a contributor may hold open, and cancelling a legitimate second PR because a first is still running is worse than running both. Capping open PRs per contributor, or gating first-time contributors behind an approval label, remains an organization-level policy outside these workflow files; the tradeoff is recorded in issue #3020 and deliberately not implemented here, because a hard cap blocks legitimate parallel work (a fix, its test, and its docs change are often three PRs) while the per-ref grouping already removes the wasteful kind of run — superseded ones.
+
 
 ## Release process
 

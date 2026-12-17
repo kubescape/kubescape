@@ -137,6 +137,21 @@ func ReadPolicyFile(path string) ([]byte, error) {
 	return readPolicyFile(path)
 }
 
+// ReadPolicyFilePrefix returns up to maxBytes leading bytes from the policy
+// file at path without loading the entire file into memory.
+func ReadPolicyFilePrefix(path string, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, nil
+	}
+	file, err := openPolicyFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	return io.ReadAll(io.LimitReader(file, int64(maxBytes)))
+}
+
 // fileDigest streams path into a SHA-256 hash, rejecting non-regular files and
 // files exceeding maxPolicyFileBytes without buffering the full contents into memory.
 func fileDigest(path string) (string, error) {

@@ -1454,3 +1454,61 @@ func TestFileWatcherKeepsADependencyThatCannotBeInspected(t *testing.T) {
 	assert.True(t, w.mayBeDependency(dep), "its removal counts")
 	assert.NotContains(t, w.depFiles, dep, "and once it is known to be gone it is forgotten")
 }
+
+func TestNewFileWatcherCancelsInitialRegistration(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"a", "b", "c"} {
+		require.NoError(t, os.Mkdir(filepath.Join(root, dir), 0o700))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var visits []string
+	watcher, err := NewFileWatcher(ctx, root, FileWatcherOptions{Exclude: func(path string, isDir bool) bool {
+		if isDir {
+			visits = append(visits, filepath.Base(path))
+			cancel()
+		}
+		return false
+	}})
+	if watcher != nil {
+		require.NoError(t, watcher.Close())
+	}
+	t.Logf("visits=%v canceled=%t watcher returned=%t", visits, errors.Is(err, context.Canceled), watcher != nil)
+	assert.Equal(t, []string{"a"}, visits)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, watcher)
+}
+
+func TestNewFileWatcherChecksCancellationAfterFileAccess(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "pod.yaml")
+	require.NoError(t, os.WriteFile(file, []byte("kind: Pod"), 0o600))
+
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var backend *fsnotify.Watcher
+		w, err := newFileWatcherWithAccess(ctx, file, FileWatcherOptions{}, func(w *FileWatcher) bool {
+			backend = w.fs
+			t.Cleanup(func() { _ = backend.Close() })
+			readableChanged := w.refreshDirectFileAccess()
+			cancel()
+			return readableChanged
+		})
+		require.NotNil(t, backend)
+		addErr := backend.Add(filepath.Dir(file))
+		t.Logf("canceled=%t watcher returned=%t backend closed=%t", errors.Is(err, context.Canceled), w != nil, errors.Is(addErr, fsnotify.ErrClosed))
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, w)
+		assert.ErrorIs(t, addErr, fsnotify.ErrClosed)
+	})
+
+	t.Run("active", func(t *testing.T) {
+		w, err := newFileWatcherContext(context.Background(), file, FileWatcherOptions{})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = w.fs.Close() })
+		watched := w.fs.WatchList()
+		t.Logf("file readable=%t watched directories=%d", w.fileReadable, len(watched))
+		require.True(t, w.fileReadable)
+		require.Equal(t, []string{filepath.Dir(file)}, watched)
+	})
+}

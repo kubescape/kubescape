@@ -65,6 +65,25 @@ type imageStats struct {
 	imagesStr  string
 }
 
+func normalizeNotificationSeverity(sev string) string {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "critical":
+		return "Critical"
+	case "high":
+		return "High"
+	case "medium":
+		return "Medium"
+	case "low":
+		return "Low"
+	case "negligible":
+		return "Negligible"
+	case "unknown":
+		return "Unknown"
+	default:
+		return strings.TrimSpace(sev)
+	}
+}
+
 func summarizeImageScan(summary *imageprinter.ImageScanSummary) imageStats {
 	stats := imageStats{
 		bySeverity: make(map[string]int),
@@ -74,7 +93,7 @@ func summarizeImageScan(summary *imageprinter.ImageScanSummary) imageStats {
 		if sevSummary != nil {
 			stats.total += sevSummary.NumberOfCVEs
 			stats.fixable += sevSummary.NumberOfFixableCVEs
-			stats.bySeverity[sev] += sevSummary.NumberOfCVEs
+			stats.bySeverity[normalizeNotificationSeverity(sev)] += sevSummary.NumberOfCVEs
 		}
 	}
 

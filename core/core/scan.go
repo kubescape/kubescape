@@ -1485,6 +1485,8 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 	pullSecrets := newPullSecretCache(k8sApi)
 
 	collectWorkload := func(wl *workloadinterface.Workload) {
+		// Read the pod spec where the kind keeps it; wl still names the workload.
+		pod := podSpecView(wl)
 		images, workloadContainerErrors := getAllWorkloadImages(wl)
 		for _, containerErr := range workloadContainerErrors {
 			logger.L().Error("failed to collect image scan targets", helpers.Error(containerErr))
@@ -1500,7 +1502,7 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 			scanData.ImageScanPlatforms[wl.GetID()] = append([]string(nil), platforms...)
 		}
 
-		selection := selectWorkloadPlatforms(wl, nodePlatforms)
+		selection := selectWorkloadPlatforms(pod, nodePlatforms)
 		// Keep workload evidence separate from the scanner's default-platform
 		// fallback. An empty inferred selection is meaningful: it must not turn
 		// the unscoped scan job below into evidence for this workload.
@@ -1530,10 +1532,10 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 					Image: image, Platform: platform, SkipUnavailable: skipUnavailable,
 				})
 			}
-			resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, wl, image)...)
+			resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, pod, image)...)
 			if len(registryMapping) > 0 {
 				if mappedImage, matched, err := applyRegistryMapping(image, registryMapping); err == nil && matched {
-					resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, wl, mappedImage)...)
+					resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, pod, mappedImage)...)
 				}
 			}
 		}
@@ -1745,6 +1747,9 @@ func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandle
 	// processor. Do the same here because the cloud provider is a policy input,
 	// not only report metadata.
 	resourcehandler.CollectClusterMetadata(ctx, resourceHandler, scanData)
+	if err := cautils.CheckRequestedControlsScope(ctx, scanData, scanInfo); err != nil {
+		return err
+	}
 
 	// Construct the processor before starting the producer goroutine. The
 	// producer does not touch scanData's resource maps (it carries them on the
@@ -1801,8 +1806,9 @@ func getAllWorkloadImages(wl *workloadinterface.Workload) ([]string, []error) {
 	addContainerError := func(containerClass string, err error) {
 		containerErrors = append(containerErrors, fmt.Errorf("failed to get %s for kind: %s, name: %s, namespace: %s: %w", containerClass, wl.GetKind(), wl.GetName(), wl.GetNamespace(), err))
 	}
+	pod := podSpecView(wl)
 
-	if containers, err := wl.GetContainers(); err != nil {
+	if containers, err := pod.GetContainers(); err != nil {
 		addContainerError("containers", err)
 	} else {
 		for _, c := range containers {
@@ -1811,7 +1817,7 @@ func getAllWorkloadImages(wl *workloadinterface.Workload) ([]string, []error) {
 			}
 		}
 	}
-	if initContainers, err := wl.GetInitContainers(); err != nil {
+	if initContainers, err := pod.GetInitContainers(); err != nil {
 		addContainerError("init containers", err)
 	} else {
 		for _, c := range initContainers {
@@ -1820,7 +1826,7 @@ func getAllWorkloadImages(wl *workloadinterface.Workload) ([]string, []error) {
 			}
 		}
 	}
-	if ephemeralContainers, err := wl.GetEphemeralContainers(); err != nil {
+	if ephemeralContainers, err := pod.GetEphemeralContainers(); err != nil {
 		addContainerError("ephemeral containers", err)
 	} else {
 		for _, c := range ephemeralContainers {

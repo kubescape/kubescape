@@ -940,16 +940,14 @@ func fleetOutputFile(output string, formats []string) string {
 // perContextOutputPath derives context's own report path from the
 // --output the user gave for the fleet as a whole, by inserting a
 // filesystem-safe form of context before the final extension: report.json +
-// "kind-fleet-test-a" -> report.kind-fleet-test-a.json. Path separators in
-// context (which kube context names can technically contain, e.g. some
-// cloud-provider-generated names) are replaced so the result can't escape
-// the output directory or be misread as one. Callers scanning a batch of
+// "kind-fleet-test-a" -> report.kind-fleet-test-a.json. Path separators
+// retain their existing underscore mapping. Windows-invalid characters,
+// control characters, percent signs, and trailing dots and spaces are
+// escaped to preserve distinguishable report names. Callers scanning a batch of
 // contexts should use perContextOutputPaths instead, which also rejects
 // collisions between two different contexts' derived paths.
 func perContextOutputPath(output, kubeContext string) (string, error) {
-	sanitized := strings.NewReplacer("/", "_", "\\", "_", string(filepath.Separator), "_").Replace(kubeContext)
-	sanitized = strings.TrimSpace(sanitized)
-	if sanitized == "" {
+	if strings.TrimSpace(kubeContext) == "" {
 		return "", fmt.Errorf("empty kube context name")
 	}
 
@@ -961,6 +959,26 @@ func perContextOutputPath(output, kubeContext string) (string, error) {
 	if strings.TrimSpace(output) == os.DevNull {
 		return os.DevNull, nil
 	}
+
+	// Preserve the existing path-separator mapping, but escape newly
+	// sanitized characters instead of collapsing them into underscores.
+	// Escape the percent marker itself so literal escape sequences cannot
+	// collide with encoded characters in a separate fleet invocation.
+	trailingStart := len(strings.TrimRight(kubeContext, ". "))
+	var encoded strings.Builder
+	for i, r := range kubeContext {
+		switch {
+		case r == '/' || r == '\\':
+			encoded.WriteByte('_')
+		case r < 32 || strings.ContainsRune(`<>:"|?*%`, r):
+			fmt.Fprintf(&encoded, "%%%02x", r)
+		case i >= trailingStart && (r == '.' || r == ' '):
+			fmt.Fprintf(&encoded, "%%%02x", r)
+		default:
+			encoded.WriteRune(r)
+		}
+	}
+	sanitized := encoded.String()
 
 	dir, base := filepath.Split(output)
 	ext := filepath.Ext(base)

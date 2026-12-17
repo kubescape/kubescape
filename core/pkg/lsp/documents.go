@@ -12,12 +12,14 @@ import (
 // latest in-memory text so hover, code actions, and optional live-buffer scans
 // can inspect the exact version the editor holds.
 type document struct {
-	uri     string // as the client sent it, used when publishing
-	path    string
-	text    string
-	version int32
-	dirty   bool // changed in the editor since it was last saved
-	openID  uint64
+	uri                string // as the client sent it, used when publishing
+	path               string
+	text               string
+	version            int32
+	dirty              bool // changed in the editor since it was last saved
+	openID             uint64
+	exceptionsEncoding exceptionsEncoding
+	exceptionsUTF8BOM  bool
 }
 
 // documentStore tracks the open documents. It is safe for concurrent use.
@@ -119,6 +121,18 @@ func (s *documentStore) savedWithDiskCheck(path, diskText string, diskOK bool) (
 	d.dirty = false
 	s.docs[pathKey(path)] = d
 	return d, true, true
+}
+
+func (s *documentStore) setExceptionsEncoding(path string, enc exceptionsEncoding, utf8BOM bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.docs[pathKey(path)]
+	if !ok {
+		return
+	}
+	d.exceptionsEncoding = enc
+	d.exceptionsUTF8BOM = utf8BOM
+	s.docs[pathKey(path)] = d
 }
 
 // close forgets the document and returns it.

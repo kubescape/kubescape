@@ -19,6 +19,9 @@ func CollectResources(ctx context.Context, rsrcHandler IResourceHandler, opaSess
 	ctx, span := otel.Tracer("").Start(ctx, "resourcehandler.CollectResources")
 	defer span.End()
 	CollectClusterMetadata(ctx, rsrcHandler, opaSessionObj)
+	if err := cautils.CheckRequestedControlsScope(ctx, opaSessionObj, scanInfo); err != nil {
+		return err
+	}
 
 	resourcesMap, allResources, externalResources, excludedRulesMap, getErr := rsrcHandler.GetResources(ctx, opaSessionObj, scanInfo)
 
