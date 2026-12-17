@@ -61,9 +61,33 @@ func encodeGitLabCodeQualityIssues(w io.Writer, issues []pssCodeQualityIssue) er
 	return enc.Encode(issues)
 }
 
+type violationGroupKey struct {
+	targetLevel string
+	check       string
+	identity    string
+	container   string
+	filePath    string
+	level       pss.Level
+}
+
+type violationGroup struct {
+	identity  string
+	check     string
+	container string
+	filePath  string
+	level     pss.Level
+	line      int
+	details   []string
+}
+
+// buildGitLabCodeQualityIssues groups violations by the complete fingerprint
+// identity across all workload results. Repeated records in one file can carry
+// the same workload identity; GitLab deduplicates by fingerprint alone, so all
+// details for one identity must be represented by one issue.
 func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityIssue, error) {
-	issues := make([]pssCodeQualityIssue, 0)
 	targetLevel := result.TargetLevel.String()
+	order := make([]violationGroupKey, 0)
+	groups := make(map[violationGroupKey]*violationGroup)
 	var reportRoot string
 
 	for _, r := range result.FailingResults() {
@@ -86,47 +110,52 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 			line = r.Source.Line
 		}
 
-		type violationGroupKey struct {
-			check     string
-			container string
-			level     pss.Level
-		}
-		type violationGroup struct {
-			check     string
-			container string
-			level     pss.Level
-			details   []string
-		}
-		order := make([]violationGroupKey, 0, len(r.Violations))
-		groups := make(map[violationGroupKey]*violationGroup, len(r.Violations))
 		for _, v := range r.Violations {
-			k := violationGroupKey{check: v.Check, container: v.Container, level: v.Level}
+			k := violationGroupKey{
+				targetLevel: targetLevel,
+				check:       v.Check,
+				identity:    identity,
+				container:   v.Container,
+				filePath:    filePath,
+				level:       v.Level,
+			}
 			g, ok := groups[k]
 			if !ok {
-				g = &violationGroup{check: v.Check, container: v.Container, level: v.Level}
+				g = &violationGroup{
+					identity:  identity,
+					check:     v.Check,
+					container: v.Container,
+					filePath:  filePath,
+					level:     v.Level,
+					line:      line,
+				}
 				groups[k] = g
 				order = append(order, k)
 			}
+			if line < g.line {
+				g.line = line
+			}
 			g.details = append(g.details, v.Description)
 		}
+	}
 
-		for _, k := range order {
-			g := groups[k]
-			issues = append(issues, pssCodeQualityIssue{
-				Type:        gitLabCodeQualityType,
-				CheckName:   fmt.Sprintf("pss/%s/%s", targetLevel, g.check),
-				Description: buildCodeQualityDescription(targetLevel, identity, g.check, g.container, g.details),
-				Content:     pssCodeQualityContent{Body: buildCodeQualityBody(targetLevel, identity, g.check, g.container, g.level, g.details)},
-				Categories:  []string{gitLabCodeQualityCategory},
-				Severity:    pssCodeQualitySeverity(g.level),
-				Fingerprint: pssCodeQualityFingerprint(targetLevel, g.check, identity, g.container, filePath, g.level.String()),
-				EngineName:  gitLabCodeQualityEngine,
-				Location: pssCodeQualityLocation{
-					Path:  filePath,
-					Lines: pssCodeQualityLines{Begin: line},
-				},
-			})
-		}
+	issues := make([]pssCodeQualityIssue, 0, len(order))
+	for _, k := range order {
+		g := groups[k]
+		issues = append(issues, pssCodeQualityIssue{
+			Type:        gitLabCodeQualityType,
+			CheckName:   fmt.Sprintf("pss/%s/%s", k.targetLevel, g.check),
+			Description: buildCodeQualityDescription(k.targetLevel, g.identity, g.check, g.container, g.details),
+			Content:     pssCodeQualityContent{Body: buildCodeQualityBody(k.targetLevel, g.identity, g.check, g.container, g.level, g.details)},
+			Categories:  []string{gitLabCodeQualityCategory},
+			Severity:    pssCodeQualitySeverity(g.level),
+			Fingerprint: pssCodeQualityFingerprint(k.targetLevel, g.check, g.identity, g.container, g.filePath, k.level.String()),
+			EngineName:  gitLabCodeQualityEngine,
+			Location: pssCodeQualityLocation{
+				Path:  g.filePath,
+				Lines: pssCodeQualityLines{Begin: g.line},
+			},
+		})
 	}
 
 	return issues, nil

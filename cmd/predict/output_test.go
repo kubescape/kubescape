@@ -863,6 +863,71 @@ func TestPSSCodeQualityFingerprint_AggregatesMultipleViolations(t *testing.T) {
 	assert.Equal(t, issues[0].Fingerprint, changedIssues[0].Fingerprint)
 }
 
+func TestPSSCodeQualityFingerprint_AggregatesAcrossRepeatedWorkloadRecords(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	res := pss.NamespaceResult{
+		TargetLevel:      pss.Restricted,
+		TotalWorkloads:   2,
+		FailingWorkloads: 2,
+		Results: []pss.WorkloadResult{
+			{
+				Kind:     "Pod",
+				Name:     "app",
+				PassesAt: pss.Privileged,
+				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 1},
+				Violations: []pss.Violation{
+					{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 80`},
+				},
+			},
+			{
+				Kind:     "Pod",
+				Name:     "app",
+				PassesAt: pss.Privileged,
+				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 9},
+				Violations: []pss.Violation{
+					{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 443`},
+				},
+			},
+		},
+	}
+
+	issues, err := buildGitLabCodeQualityIssues(res)
+	require.NoError(t, err)
+	require.Len(t, issues, 1)
+	assert.Contains(t, issues[0].Description, "hostPort 80")
+	assert.Contains(t, issues[0].Description, "hostPort 443")
+	assert.Contains(t, issues[0].Content.Body, "hostPort 80")
+	assert.Contains(t, issues[0].Content.Body, "hostPort 443")
+	assert.Equal(t, 1, issues[0].Location.Lines.Begin)
+
+	changed := res
+	changed.Results = []pss.WorkloadResult{
+		{
+			Kind:     "Pod",
+			Name:     "app",
+			PassesAt: pss.Privileged,
+			Source:   &pss.Source{File: "manifests/pod.yaml", Line: 1},
+			Violations: []pss.Violation{
+				{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 8080`},
+			},
+		},
+		{
+			Kind:     "Pod",
+			Name:     "app",
+			PassesAt: pss.Privileged,
+			Source:   &pss.Source{File: "manifests/pod.yaml", Line: 9},
+			Violations: []pss.Violation{
+				{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 8443`},
+			},
+		},
+	}
+	changedIssues, err := buildGitLabCodeQualityIssues(changed)
+	require.NoError(t, err)
+	require.Len(t, changedIssues, 1)
+	assert.Equal(t, issues[0].Fingerprint, changedIssues[0].Fingerprint)
+}
+
 func TestPSSCodeQualityFingerprint_DistinguishesViolationLevel(t *testing.T) {
 	t.Chdir(t.TempDir())
 
