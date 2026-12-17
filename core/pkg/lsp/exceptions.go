@@ -1027,20 +1027,17 @@ func watchExceptionsFileWithHooks(
 
 		// Watch every directory that contains a symlink component along the
 		// configured path (for example /q for /q/current/exceptions.json when
-		// current -> /p/a) so atomic retargeting of an ancestor symlink fires
-		// an event and re-attaches the target watch. resolvedFromAncestors also
-		// resolves dangling ancestor symlinks so their closest existing parent
-		// directory is watched until the destination appears.
+		// current -> /p/a, or every hop in /a/exceptions.json -> /b/link.json ->
+		// /c/real.json) so atomic retargeting fires an event and re-attaches
+		// the target watch. resolvedFromAncestors resolves both dangling ancestor
+		// symlinks and multi-hop dangling symlink chains to their final target.
 		var resolvedFromAncestors string
 		symlinkAncestors, resolvedFromAncestors = collectSymlinkAncestors(cleanLink)
 		for _, anchor := range symlinkAncestors {
 			addDesired(anchor.parentDir)
 		}
 
-		resolved := resolveExceptionsTarget(cleanLink)
-		if resolvedFromAncestors != "" && pathKey(resolvedFromAncestors) != pathKey(cleanLink) && pathKey(resolved) == pathKey(cleanLink) {
-			resolved = resolvedFromAncestors
-		}
+		resolved := resolveExceptionsTarget(cleanLink, resolvedFromAncestors)
 		if resolved != "" && pathKey(resolved) != pathKey(cleanLink) {
 			hasTarget = true
 			targetPath = resolved
@@ -1268,9 +1265,15 @@ func collectSymlinkAncestors(cleanPath string) ([]symlinkAnchor, string) {
 	return anchors, canonical(curPath)
 }
 
-func resolveExceptionsTarget(cleanLink string) string {
+func resolveExceptionsTarget(cleanLink, resolvedFromAncestors string) string {
 	if resolved, err := filepath.EvalSymlinks(cleanLink); err == nil {
 		return resolved
+	}
+	// When EvalSymlinks fails (e.g. a dangling symlink chain /a -> /b -> /c/real.json),
+	// prefer the final destination resolved across all hops by collectSymlinkAncestors
+	// instead of falling back only to the first hop from os.Readlink(cleanLink).
+	if resolvedFromAncestors != "" && pathKey(resolvedFromAncestors) != pathKey(cleanLink) {
+		return resolvedFromAncestors
 	}
 	if linkTarget, err := os.Readlink(cleanLink); err == nil {
 		if !filepath.IsAbs(linkTarget) {
