@@ -3,6 +3,7 @@ package prioritize
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/attackpath"
 	"github.com/kubescape/kubescape/v4/core/pkg/exposure"
@@ -128,7 +129,7 @@ func sensitiveRules(rules []rbacgraph.ScopedRule) (clusterWide, namespaced []str
 	seen := map[string]bool{}
 	for _, r := range rules {
 		for _, s := range sensitive {
-			if !matches(r.Rule.APIGroups, s.group) || !matches(r.Rule.Resources, s.resource) {
+			if !matches(r.Rule.APIGroups, s.group) || !matchesResource(r.Rule.Resources, s.resource) {
 				continue
 			}
 			if len(r.Rule.ResourceNames) > 0 && s.resource != "secrets" {
@@ -166,6 +167,25 @@ func sensitiveRules(rules []rbacgraph.ScopedRule) (clusterWide, namespaced []str
 func matches(values []string, want string) bool {
 	for _, v := range values {
 		if v == "*" || v == want {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesResource is matches for RBAC resources. A rule can also grant a
+// subresource on every resource with "*/<subresource>", e.g. "*/exec" grants
+// pods/exec.
+func matchesResource(values []string, want string) bool {
+	if matches(values, want) {
+		return true
+	}
+	_, subresource, ok := strings.Cut(want, "/")
+	if !ok || subresource == "" {
+		return false
+	}
+	for _, v := range values {
+		if v == "*/"+subresource {
 			return true
 		}
 	}
