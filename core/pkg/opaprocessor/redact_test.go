@@ -797,3 +797,158 @@ func TestRedactShellContinuations(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactArg_UserPasswordPairs(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"smbclient //fs/share -U admin%" + fake + " -c ls", "smbclient //fs/share -U admin%XXXXXX -c ls"},
+		{"smbclient //fs/share -Uadmin%" + fake, "smbclient //fs/share -Uadmin%XXXXXX"},
+		{"smbclient //fs/share --user=admin%" + fake, "smbclient //fs/share --user=admin%XXXXXX"},
+		{"smbclient //fs/share --user 'CORP\\admin%" + fake + "'", "smbclient //fs/share --user 'CORP\\admin%XXXXXX'"},
+		{"rpcclient -U admin%" + fake + " dc", "rpcclient -U admin%XXXXXX dc"},
+		{"net ads join -U Administrator%" + fake, "net ads join -U Administrator%XXXXXX"},
+		{"sh -c 'smbget -U admin%" + fake + " smb://fs/share/f'", "sh -c 'smbget -U admin%XXXXXX smb://fs/share/f'"},
+		{"lftp -u deploy," + fake + " sftp://host", "lftp -u deploy,XXXXXX sftp://host"},
+		{"lftp -udeploy," + fake + " sftp://host", "lftp -udeploy,XXXXXX sftp://host"},
+		{"lftp -u deploy,-" + fake + " sftp://host", "lftp -u deploy,XXXXXX sftp://host"},
+		// lftp scripts log in with open -u, in every command of the script.
+		{"lftp -c 'open -u deploy," + fake + " sftp://h; mirror a b'", "lftp -c 'open -u deploy,XXXXXX sftp://h; mirror a b'"},
+		{"lftp -e 'set net:timeout 5; open -u deploy," + fake + " sftp://h; bye'", "lftp -e 'set net:timeout 5; open -u deploy,XXXXXX sftp://h; bye'"},
+		{"sh -c \"lftp -c 'open -u deploy," + fake + " sftp://h && mirror a b'\"", "sh -c \"lftp -c 'open -u deploy,XXXXXX sftp://h && mirror a b'\""},
+		{"lftp -c 'open -u deploy sftp://h; mirror a b'", "lftp -c 'open -u deploy sftp://h; mirror a b'"},
+		// lftp also splits at a space, then at ':'.
+		{"lftp -u deploy:" + fake + " sftp://host", "lftp -u deploy:XXXXXX sftp://host"},
+		{"lftp -udeploy:" + fake + " sftp://host", "lftp -udeploy:XXXXXX sftp://host"},
+		{"lftp -u 'deploy " + fake + "' sftp://host", "lftp -u 'deploy XXXXXX' sftp://host"},
+		{"lftp -c 'open -u deploy:" + fake + " sftp://h'", "lftp -c 'open -u deploy:XXXXXX sftp://h'"},
+		{"lftp -u deploy," + fake + ":x sftp://host", "lftp -u deploy,XXXXXX sftp://host"},
+		// open -e in an lftp script runs lftp commands too.
+		{"lftp -c 'open -e \"open -u deploy," + fake + " sftp://h\" sftp://outer'", "lftp -c 'open -e \"open -u deploy,XXXXXX sftp://h\" sftp://outer'"},
+		{"lftp -e 'open -e \"open -u deploy:" + fake + " sftp://h\" sftp://outer'", "lftp -e 'open -e \"open -u deploy:XXXXXX sftp://h\" sftp://outer'"},
+		// lftp option groups and attached values, as getopt reads them.
+		{"lftp -du deploy," + fake + " sftp://host", "lftp -du deploy,XXXXXX sftp://host"},
+		{"lftp -dudeploy," + fake + " sftp://host", "lftp -dudeploy,XXXXXX sftp://host"},
+		{"lftp '-eopen -u deploy," + fake + " sftp://h'", "lftp '-eopen -u deploy,XXXXXX sftp://h'"},
+		{"lftp -dc 'open -u deploy," + fake + " sftp://h'", "lftp -dc 'open -u deploy,XXXXXX sftp://h'"},
+		{"lftp -c 'open -du deploy," + fake + " sftp://h'", "lftp -c 'open -du deploy,XXXXXX sftp://h'"},
+		{"lftp -p 2222 -u deploy sftp://host", "lftp -p 2222 -u deploy sftp://host"},
+		{"sort -du a,b", "sort -du a,b"},
+		// connect is lftp's alias of open; --execute is the long -e; () groups.
+		{"lftp -c 'connect -u deploy," + fake + " sftp://h; ls'", "lftp -c 'connect -u deploy,XXXXXX sftp://h; ls'"},
+		{"lftp --execute 'open -u deploy," + fake + " sftp://h'", "lftp --execute 'open -u deploy,XXXXXX sftp://h'"},
+		{"lftp '--execute=open -u deploy," + fake + " sftp://h'", "lftp '--execute=open -u deploy,XXXXXX sftp://h'"},
+		{"lftp -c '(open -u deploy," + fake + " sftp://h; ls) & wait'", "lftp -c '(open -u deploy,XXXXXX sftp://h; ls) & wait'"},
+		{"connect -u a,b", "connect -u a,b"},
+		{"(open -u a,b)", "(open -u a,b)"},
+		// lftp reads a command name in any case, or a unique prefix of it.
+		{"lftp -c 'OPEN -u deploy," + fake + " sftp://h'", "lftp -c 'OPEN -u deploy,XXXXXX sftp://h'"},
+		{"lftp -c 'connec -u deploy," + fake + " sftp://h'", "lftp -c 'connec -u deploy,XXXXXX sftp://h'"},
+		{"lftp -c 'o -u deploy," + fake + " sftp://h; ls'", "lftp -c 'o -u deploy,XXXXXX sftp://h; ls'"},
+		{"lftp -e 'set net:timeout 5; Op -u deploy:" + fake + " sftp://h'", "lftp -e 'set net:timeout 5; Op -u deploy:XXXXXX sftp://h'"},
+		{"sh -c \"lftp -c '(CONNECT -u deploy," + fake + " sftp://h)'\"", "sh -c \"lftp -c '(CONNECT -u deploy,XXXXXX sftp://h)'\""},
+		// co is both command and connect, so it runs neither.
+		{"lftp -c 'co -u a,b'", "lftp -c 'co -u a,b'"},
+		{"OPEN -u a,b", "OPEN -u a,b"},
+		{"o -u a,b", "o -u a,b"},
+		// lftp's user command, or login, takes the password after the user.
+		{"lftp -c 'user deploy " + fake + "; open sftp://h'", "lftp -c 'user deploy XXXXXX; open sftp://h'"},
+		{"lftp -e 'USER deploy " + fake + "' sftp://h", "lftp -e 'USER deploy XXXXXX' sftp://h"},
+		{"lftp -c 'login deploy " + fake + "; logi deploy " + fake + "'", "lftp -c 'login deploy XXXXXX; logi deploy XXXXXX'"},
+		{"lftp -c 'user deploy; open sftp://h'", "lftp -c 'user deploy; open sftp://h'"},
+		{"lftp -c 'echo user deploy x'", "lftp -c 'echo user deploy x'"},
+		{"user deploy x", "user deploy x"},
+		{"sh -c 'login deploy x'", "sh -c 'login deploy x'"},
+		// curl keeps splitting at ':'.
+		{"curl -u admin:" + fake + " http://x", "curl -u admin:XXXXXX http://x"},
+		{"curl -u admin%40corp:" + fake + " http://x", "curl -u admin%40corp:XXXXXX http://x"},
+		// A user without a password stays as it is.
+		{"smbclient //fs/share -U admin -N", "smbclient //fs/share -U admin -N"},
+		{"lftp -u deploy sftp://host", "lftp -u deploy sftp://host"},
+		{"smbclient //fs/share -U admin%", "smbclient //fs/share -U admin%"},
+		// Other programs' -U and -u stay as they are.
+		{"psql -U admin%x db", "psql -U admin%x db"},
+		{"sort -u a,b", "sort -u a,b"},
+		{"smbclient -L fs -N; psql -U admin%x db", "smbclient -L fs -N; psql -U admin%x db"},
+		{"lftp -e mirror sftp://h; sort -u a,b", "lftp -e mirror sftp://h; sort -u a,b"},
+		// open -u is lftp's only inside an lftp script, and only as the
+		// command: quoted or not, a word that echo prints is text.
+		{"open -u a,b", "open -u a,b"},
+		{"lftp -c 'echo \"(open\" -u a,b'", "lftp -c 'echo \"(open\" -u a,b'"},
+		{"lftp -c 'echo open -u a,b; echo (connect -u a,b'", "lftp -c 'echo open -u a,b; echo (connect -u a,b'"},
+		{"lftp -c '( open -u deploy," + fake + " sftp://h )'", "lftp -c '( open -u deploy,XXXXXX sftp://h )'"},
+		{"sh -c 'open -u a,b; ls'", "sh -c 'open -u a,b; ls'"},
+		{"lftp -f job.lftp; sed -e 's/open -u a,b//' f", "lftp -f job.lftp; sed -e 's/open -u a,b//' f"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
+func TestLftpCommand(t *testing.T) {
+	tests := []struct {
+		name, want string
+		ok         bool
+	}{
+		{"open", "open", true},
+		{"OPEN", "open", true},
+		{"o", "open", true},
+		{"connec", "connect", true},
+		{"u", "user", true},
+		{"logi", "login", true},
+		{"co", "co", false},
+		{"lo", "lo", false},
+		{"opened", "opened", false},
+		{"", "", false},
+	}
+	for _, tc := range tests {
+		got, ok := lftpCommand(tc.name)
+		assert.Equal(t, tc.want, got, tc.name)
+		assert.Equal(t, tc.ok, ok, tc.name)
+	}
+}
+
+func TestRedactCommandLine_UserPasswordPairs(t *testing.T) {
+	tests := []struct {
+		in, want []string
+	}{
+		{[]string{"smbclient", "//fs/share", "-U", `CORP\admin%` + fake}, []string{"smbclient", "//fs/share", "-U", `CORP\admin%XXXXXX`}},
+		{[]string{"/usr/bin/smbclient", "//fs/share", "--user=admin%" + fake}, []string{"/usr/bin/smbclient", "//fs/share", "--user=admin%XXXXXX"}},
+		{[]string{"lftp", "-u", "deploy," + fake, "sftp://host"}, []string{"lftp", "-u", "deploy,XXXXXX", "sftp://host"}},
+		{[]string{"lftp", "-c", "open -u deploy," + fake + " sftp://h; mirror a b"}, []string{"lftp", "-c", "open -u deploy,XXXXXX sftp://h; mirror a b"}},
+		{[]string{"/usr/bin/lftp", "-e", "open -u deploy," + fake + " sftp://h"}, []string{"/usr/bin/lftp", "-e", "open -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "-u", "deploy:" + fake, "sftp://host"}, []string{"lftp", "-u", "deploy:XXXXXX", "sftp://host"}},
+		{[]string{"lftp", "-u", "deploy " + fake, "sftp://host"}, []string{"lftp", "-u", "deploy XXXXXX", "sftp://host"}},
+		{[]string{"lftp", "-c", "open -e 'open -u deploy," + fake + " sftp://h' sftp://outer"}, []string{"lftp", "-c", "open -e 'open -u deploy,XXXXXX sftp://h' sftp://outer"}},
+		{[]string{"lftp", "-du", "deploy," + fake, "sftp://host"}, []string{"lftp", "-du", "deploy,XXXXXX", "sftp://host"}},
+		{[]string{"lftp", "-eopen -u deploy," + fake + " sftp://h"}, []string{"lftp", "-eopen -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "-dcopen -u deploy:" + fake + " sftp://h"}, []string{"lftp", "-dcopen -u deploy:XXXXXX sftp://h"}},
+		{[]string{"sort", "-du", "a,b"}, []string{"sort", "-du", "a,b"}},
+		{[]string{"lftp", "-econnect -u deploy," + fake + " sftp://h"}, []string{"lftp", "-econnect -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "--execute", "open -u deploy," + fake + " sftp://h"}, []string{"lftp", "--execute", "open -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "--execute=open -u deploy," + fake + " sftp://h"}, []string{"lftp", "--execute=open -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "-e(open -u deploy," + fake + " sftp://h)"}, []string{"lftp", "-e(open -u deploy,XXXXXX sftp://h)"}},
+		{[]string{"lftp", "-c", "OPEN -u deploy," + fake + " sftp://h"}, []string{"lftp", "-c", "OPEN -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "--execute", "connec -u deploy," + fake + " sftp://h"}, []string{"lftp", "--execute", "connec -u deploy,XXXXXX sftp://h"}},
+		{[]string{"lftp", "-c", "user deploy " + fake + "; mirror a b"}, []string{"lftp", "-c", "user deploy XXXXXX; mirror a b"}},
+		{[]string{"user", "deploy", "x"}, []string{"user", "deploy", "x"}},
+		{[]string{"lftp", "-c", "echo \"(open\" -u a,b"}, []string{"lftp", "-c", "echo \"(open\" -u a,b"}},
+		{[]string{"lftp", "-c", "echo open -u a,b"}, []string{"lftp", "-c", "echo open -u a,b"}},
+		{[]string{"lftp", "-c", "( OPEN -u deploy," + fake + " sftp://h )"}, []string{"lftp", "-c", "( OPEN -u deploy,XXXXXX sftp://h )"}},
+		{[]string{"curl", "-u", "admin:" + fake, "http://x"}, []string{"curl", "-u", "admin:XXXXXX", "http://x"}},
+		{[]string{"psql", "-U", "admin%x"}, []string{"psql", "-U", "admin%x"}},
+	}
+	for _, tc := range tests {
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
+
+	command := []string{"smbclient", "//fs/share", "-U"}
+	args := []string{"admin%" + fake, "-c", "ls"}
+	redactCommandLine(command, args)
+	assert.Equal(t, []string{"admin%XXXXXX", "-c", "ls"}, args)
+}

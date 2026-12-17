@@ -183,29 +183,68 @@ func sshpassOption(word string) (option byte, attached string, ok bool) {
 	return 0, "", false
 }
 
+// userPasswordFlags are the flags of a client that take a user and its
+// password in one value, and the character that separates them.
+type userPasswordFlags struct {
+	flags []string
+	sep   string
+}
+
+// Clients that take the password together with the user, as in
+// curl -u user:SECRET, smbclient -U user%SECRET or lftp -u user,SECRET.
+// sep lists the characters that may end the user.
+var userPasswordClients = map[string]userPasswordFlags{
+	"curl": {[]string{"-u", "--user"}, ":"},
+	// The Samba clients take [DOMAIN\]user[%password].
+	"smbclient":  {[]string{"-U", "--user"}, "%"},
+	"smbget":     {[]string{"-U", "--user"}, "%"},
+	"smbcacls":   {[]string{"-U", "--user"}, "%"},
+	"smbcquotas": {[]string{"-U", "--user"}, "%"},
+	"smbtree":    {[]string{"-U", "--user"}, "%"},
+	"rpcclient":  {[]string{"-U", "--user"}, "%"},
+	"net":        {[]string{"-U", "--user"}, "%"},
+	// lftp splits user and password at the first ',', or failing that the
+	// first space, or failing that the first ':'. Masking from the first of
+	// any of them still hides the whole password.
+	"lftp": {[]string{"-u"}, ", :"},
+}
+
 // argState is what the words of a command line seen so far say about the
 // next one: the clients it may be running, and whether the next word is a
-// secret flag value, a script for sh -c, or a curl user:password. A client
-// flag that always takes a value (redis-cli -a, ldapsearch -w, curl -u) sets
-// pendingClientValue, so the next word is its value even when it starts with
-// '-'.
+// secret flag value, a script for sh -c or lftp -c, or a user and password
+// such as curl's user:password. A client flag that always takes a value
+// (redis-cli -a, ldapsearch -w, curl -u) sets pendingClientValue, so the next
+// word is its value even when it starts with '-'.
 //
 // Behind a wrapper such as sudo or env, a client name can be the client or the
 // value of one of the wrapper's options. Every client named in the command
 // counts, so an option value can't hide the client that really runs. A client
 // right after the wrapper name, as in sudo mysql, is the command itself.
 type argState struct {
-	mysql, curl                               bool
-	sshpassOptions, sshpassValue              bool
-	started, mysqlFirst, afterWrapper         bool
-	pendingSecret, pendingScript, pendingUser bool
-	pendingClientValue                        bool
+	mysql, lftp                       bool
+	sshpassOptions, sshpassValue      bool
+	started, mysqlFirst, afterWrapper bool
+	pendingSecret, pendingScript      bool
+	pendingClientValue                bool
 	// passwordFlags maps the password flags of the clients seen so far to
 	// whether a password attached to the flag is read too.
 	passwordFlags map[string]bool
 	// groupedFlags are those password flags of the clients seen so far
 	// that their getopt also reads within a group of options.
 	groupedFlags []passwordFlag
+	// lftpScript is set while reading the commands given to lftp -c or -e,
+	// where open -u takes user,password like lftp -u does. It lasts across
+	// the commands of the script.
+	lftpScript, pendingLftpScript bool
+	// lftpUser is set when the next word is the user of lftp's user
+	// command, whose next word is then its password.
+	lftpUser bool
+	// userSeps maps each user flag of the clients seen so far, such as
+	// curl's -u, to the characters that may end the user in its value.
+	userSeps map[string]string
+	// pendingUser holds those characters when the next word is the value
+	// of a user flag.
+	pendingUser string
 }
 
 // Commands that run the command given after them.
@@ -222,14 +261,38 @@ func (s *argState) next(word string) {
 	assignment := isAssignment(word)
 	afterWrapper := s.afterWrapper
 	s.afterWrapper = false
+	// This word is the user of lftp's user command, so the next is its password.
+	userOfLftpLogin := s.lftpUser
+	s.lftpUser = false
 	// The value of an sshpass option, as the password in sshpass -p mysql,
 	// names no client.
 	if !assignment && !s.sshpassValue {
 		name := word[strings.LastIndex(word, "/")+1:]
+		lftpCommandName := false
+		if s.lftpScript && !s.started {
+			// An lftp script groups commands in (), as in (open -u ...),
+			// and names a command in any case or by a unique prefix. Only
+			// the first word of a command names it: in echo open -u a,b,
+			// open is text.
+			name, lftpCommandName = lftpCommand(strings.TrimLeft(name, "("))
+		}
 		switch name {
-		case "curl":
-			s.curl = true
+		case "open", "connect":
+			// open in an lftp script, or its alias connect, is lftp's: it
+			// takes -u user,password, and its -e runs lftp commands.
+			if lftpCommandName {
+				s.lftp = true
+				s.addUserFlags(userPasswordClients["lftp"])
+			}
+		case "user", "login":
+			// lftp's user command, or its alias login, takes the user and
+			// then the password: user deploy SECRET.
+			s.lftpUser = lftpCommandName
 		default:
+			s.lftp = s.lftp || name == "lftp"
+			if client, ok := userPasswordClients[name]; ok {
+				s.addUserFlags(client)
+			}
 			if pf, ok := clientPasswordFlags[name]; ok {
 				if s.passwordFlags == nil {
 					s.passwordFlags = map[string]bool{}
@@ -261,7 +324,10 @@ func (s *argState) next(word string) {
 	if !assignment && word[strings.LastIndex(word, "/")+1:] == "sshpass" {
 		s.sshpassOptions = true
 	}
-	s.started = s.started || strings.HasPrefix(word, "-") || !assignment
+	// A lone ( opens a group of lftp commands, as in ( open -u ... ), so
+	// the word after it still names the command.
+	lftpGroup := s.lftpScript && !s.started && word != "" && strings.Trim(word, "(") == ""
+	s.started = !lftpGroup && (s.started || strings.HasPrefix(word, "-") || !assignment)
 	_, clientPassword := s.passwordFlags[word]
 	for _, pf := range s.groupedFlags {
 		if attached, ok := getoptValue(word, pf.options, pf.flag[1]); ok && attached == "" {
@@ -272,20 +338,109 @@ func (s *argState) next(word string) {
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
 	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || clientPassword
-	s.pendingScript = isScriptFlag(word)
-	s.pendingUser = s.curl && (word == "-u" || word == "--user")
-	s.pendingClientValue = clientPassword || s.pendingUser
+	// An lftp option group ending in c, e or u, such as -du, takes the next
+	// word as its value.
+	var lftpOpt byte
+	if option, attached, ok := lftpOption(word); s.lftp && ok && attached == "" {
+		lftpOpt = option
+	}
+	s.pendingLftpScript = lftpOpt == 'c' || lftpOpt == 'e' || s.lftp && word == "--execute"
+	s.pendingScript = isScriptFlag(word) || s.pendingLftpScript
+	s.pendingUser = s.userSeps[word]
+	if lftpOpt == 'u' {
+		s.pendingUser = userPasswordClients["lftp"].sep
+	}
+	s.pendingClientValue = clientPassword || s.pendingUser != ""
+	if userOfLftpLogin {
+		s.pendingSecret = true
+		s.pendingClientValue = true
+	}
 	// The value of an sshpass option is not a flag of its own, so it gives the
 	// next word no meaning: in sshpass -P -c -pSECRET, -c is the prompt.
 	if wasSSHPassValue {
-		s.pendingSecret, s.pendingScript, s.pendingUser, s.pendingClientValue = false, false, false, false
+		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue = false, false, false, false
+		s.pendingUser = ""
 	}
+}
+
+// lftpCommands are the commands of lftp 4.8, in the order of its command table.
+var lftpCommands = []string{
+	"!", "(", "?", "alias", "anon", "at", "bookmark", "bye", "cache", "cat",
+	"cd", "chmod", "close", "cls", "connect", "command", "debug", "du",
+	"echo", "edit", "eval", "exit", "fg", "find", "get", "get1", "glob",
+	"help", "jobs", "kill", "lcd", "lftp", "ln", "lpwd", "local", "login",
+	"ls", "mget", "mirror", "mkdir", "module", "more", "mput", "mrm", "mv",
+	"mmv", "nlist", "open", "pget", "put", "pwd", "queue", "quit", "quote",
+	"recls", "reget", "rels", "renlist", "repeat", "reput", "rm", "rmdir",
+	"scache", "set", "shell", "site", "sleep", "slot", "source", "suspend",
+	"torrent", "user", "version", "wait", "zcat", "zmore", "bzcat",
+	"bzmore", ".tasks", ".empty", ".notempty", ".true", ".false", ".mplist",
+}
+
+// lftpCommand returns the lftp command that name runs in an lftp script, as
+// lftp finds it: the command of that name in any case, or else the only one
+// that name, in any case, is a prefix of, as OP or connec. ok is false, and
+// name is returned as it is, when name runs no command or several.
+func lftpCommand(name string) (command string, ok bool) {
+	matches := 0
+	for _, c := range lftpCommands {
+		if strings.EqualFold(c, name) {
+			return c, true
+		}
+		if len(name) <= len(c) && strings.EqualFold(c[:len(name)], name) {
+			matches++
+			command = c
+		}
+	}
+	if matches != 1 {
+		return name, false
+	}
+	return command, true
+}
+
+// addUserFlags records the user flags of a client named in the command.
+func (s *argState) addUserFlags(client userPasswordFlags) {
+	if s.userSeps == nil {
+		s.userSeps = map[string]string{}
+	}
+	for _, flag := range client.flags {
+		if !strings.Contains(s.userSeps[flag], client.sep) {
+			s.userSeps[flag] += client.sep
+		}
+	}
+}
+
+// lftpOptions are the short options of lftp and of open in an lftp script
+// that take a value; lftpFlags are those that take none.
+const (
+	lftpOptions = "fcupes"
+	lftpFlags   = "vhdB"
+)
+
+// lftpOption reads word as a group of lftp short options, as getopt does,
+// such as -du or -eCMDS. It returns the option that takes a value and the
+// value attached to it, if any.
+func lftpOption(word string) (option byte, attached string, ok bool) {
+	if len(word) < 2 || word[0] != '-' || word[1] == '-' {
+		return 0, "", false
+	}
+	for i := 1; i < len(word); i++ {
+		switch c := word[i]; {
+		case strings.IndexByte(lftpFlags, c) >= 0:
+		case strings.IndexByte(lftpOptions, c) >= 0:
+			return c, word[i+1:], true
+		default:
+			return 0, "", false
+		}
+	}
+	return 0, "", false
 }
 
 // newCommand forgets everything about a command that has ended. A flag at
 // its end has no value, so it must not mask the first word of the next one.
+// The next command of an lftp script is still an lftp command.
 func (s *argState) newCommand() {
-	*s = argState{}
+	*s = argState{lftpScript: s.lftpScript}
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
@@ -294,20 +449,24 @@ func (s *argState) isAttachedPassword(word string) bool {
 	return s.mysql && len(word) > 2 && strings.HasPrefix(word, "-p")
 }
 
-// redactToolArg masks the password flags of a few common clients, mysql or
-// sshpass -pSECRET, ldapsearch -wSECRET, sqlcmd -PSECRET and curl
-// -uuser:SECRET or --user=user:SECRET, and
-// otherwise redacts word like any other argument.
-// redactScriptArg redacts the word after a -c flag. That is a script for sh -c,
-// but a client's own -c, as in ldapsearch -c or mysql -c, takes no script,
-// so a client password flag such as -wSECRET after it is masked first.
+// redactScriptArg redacts the word after a -c flag. For lftp -c and -e that is
+// a list of lftp commands. Otherwise it is a script for sh -c, but a client's
+// own -c, as in ldapsearch -c or mysql -c, takes no script, so a client
+// password flag such as -wSECRET after it is masked first.
 func (s *argState) redactScriptArg(word string) string {
+	if s.pendingLftpScript {
+		return redactShellState(word, argState{lftpScript: true})
+	}
 	if masked, ok := s.redactClientFlag(word); ok {
 		return masked
 	}
 	return redactShell(word)
 }
 
+// redactToolArg masks the password flags of a few common clients, mysql or
+// sshpass -pSECRET, ldapsearch -wSECRET, sqlcmd -PSECRET and the password in
+// a user flag such as curl -uuser:SECRET, --user=user:SECRET or smbclient
+// -Uuser%SECRET, and otherwise redacts word like any other argument.
 func (s *argState) redactToolArg(word string) string {
 	if masked, ok := s.redactClientFlag(word); ok {
 		return masked
@@ -334,26 +493,42 @@ func (s *argState) redactClientFlag(word string) (string, bool) {
 			return word[:len(word)-len(attached)] + redactedValue, true
 		}
 	}
-	if s.curl {
-		if value, ok := strings.CutPrefix(word, "--user="); ok {
-			return "--user=" + redactUserPassword(value), true
+	if s.lftp {
+		if value, ok := strings.CutPrefix(word, "--execute="); ok {
+			return "--execute=" + redactShellState(value, argState{lftpScript: true}), true
 		}
-		if len(word) > 2 && strings.HasPrefix(word, "-u") {
-			return "-u" + redactUserPassword(word[2:]), true
+		if option, value, ok := lftpOption(word); ok && value != "" {
+			prefix := word[:len(word)-len(value)]
+			switch option {
+			case 'u':
+				return prefix + redactUserPassword(value, userPasswordClients["lftp"].sep), true
+			case 'c', 'e':
+				return prefix + redactShellState(value, argState{lftpScript: true}), true
+			}
+		}
+	}
+	for flag, seps := range s.userSeps {
+		if strings.HasPrefix(flag, "--") {
+			if value, ok := strings.CutPrefix(word, flag+"="); ok {
+				return flag + "=" + redactUserPassword(value, seps), true
+			}
+		} else if len(word) > len(flag) && strings.HasPrefix(word, flag) {
+			return flag + redactUserPassword(word[len(flag):], seps), true
 		}
 	}
 	return "", false
 }
 
-// redactUserPassword masks the password of a user:password pair. The value of
-// another program's -u can hold other secrets, such as TOKEN=SECRET, so the
-// rest is redacted like any other argument.
-func redactUserPassword(value string) string {
-	user, password, ok := strings.Cut(value, ":")
-	if !ok || password == "" {
+// redactUserPassword masks the password of a user and password pair, such as
+// user:password, that the first of seps splits. The value of another
+// program's -u can hold other secrets, such as TOKEN=SECRET, so the rest is
+// redacted like any other argument.
+func redactUserPassword(value, seps string) string {
+	i := strings.IndexAny(value, seps)
+	if i < 0 || i == len(value)-1 {
 		return redactArg(value)
 	}
-	return redactArg(user) + ":" + redactedValue
+	return redactArg(value[:i]) + value[i:i+1] + redactedValue
 }
 
 // isQuoted reports whether a raw shell word starts with a quote, which makes
@@ -385,10 +560,14 @@ func isAssignment(arg string) bool {
 // values with spaces or escaped quotes are masked whole. The script passed to
 // a -c flag, as in sh -c 'TOKEN=x && ./run', is redacted as a script itself.
 func redactShell(script string) string {
+	return redactShellState(script, argState{})
+}
+
+// redactShellState is redactShell starting from state.
+func redactShellState(script string, state argState) string {
 	script = redactURLPasswords(script)
 	var b strings.Builder
 	last := 0
-	var state argState
 	for _, span := range shellWords(script) {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
@@ -403,8 +582,8 @@ func redactShell(script string) string {
 			masked = redactedValue
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
-		case state.pendingUser:
-			masked = redactUserPassword(word)
+		case state.pendingUser != "":
+			masked = redactUserPassword(word, state.pendingUser)
 		default:
 			masked = state.redactToolArg(word)
 		}
@@ -669,8 +848,8 @@ func redactCommandLine(parts ...[]string) {
 				argv[i] = redactedValue
 			case state.pendingScript:
 				argv[i] = state.redactScriptArg(arg)
-			case state.pendingUser:
-				argv[i] = redactUserPassword(arg)
+			case state.pendingUser != "":
+				argv[i] = redactUserPassword(arg, state.pendingUser)
 			default:
 				argv[i] = state.redactToolArg(arg)
 			}
