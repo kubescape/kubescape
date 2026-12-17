@@ -34,6 +34,14 @@ var (
 	// almost always a token.
 	urlTokenPattern = regexp.MustCompile(`(?i)(https?://)[^/?#\s:@"]+@`)
 
+	// Names that hold a password itself. Their value is the password even when
+	// it reads true or false, unlike a switch such as --enable-token-auth.
+	passwordNamePattern = regexp.MustCompile(`(^|[-_.])(password|passwd|passphrase|pass|pwd)$`)
+
+	// Words that make a password-named flag an on/off switch, as in
+	// --allow-empty-password=true or --skip-password false.
+	passwordSwitchPattern = regexp.MustCompile(`(^|[-_.])(no|skip|allow|empty|require|required|use|ask|prompt|enable|disable|force|show|hide|with|without)[-_.]`)
+
 	assignmentNamePattern = regexp.MustCompile(`^-{0,2}[A-Za-z_][A-Za-z0-9_.-]*$`)
 	headerPattern         = regexp.MustCompile(`^([A-Za-z0-9_-]+):\s*\S`)
 
@@ -50,6 +58,32 @@ var (
 
 func isBool(value string) bool {
 	return value == "true" || value == "false"
+}
+
+// isPasswordName reports whether name, such as --password or DB_PASS, holds a
+// password rather than an on/off setting.
+func isPasswordName(name string) bool {
+	name = strings.ToLower(strings.TrimLeft(name, "-"))
+	return isSecretName(name) && passwordNamePattern.MatchString(name) && !passwordSwitchPattern.MatchString(name)
+}
+
+// Options whose program always reads the next word as the password, even
+// when it is true or false or starts with '-': redis-server --requirepass and
+// --masterauth, and the keytool password options.
+var valueRequiredFlags = map[string]struct{}{
+	"--requirepass":  {},
+	"--masterauth":   {},
+	"-storepass":     {},
+	"-keypass":       {},
+	"-srcstorepass":  {},
+	"-deststorepass": {},
+	"-srckeypass":    {},
+	"-destkeypass":   {},
+}
+
+func isValueRequiredFlag(word string) bool {
+	_, ok := valueRequiredFlags[strings.ToLower(word)]
+	return ok && isSecretFlag(word)
 }
 
 func isSecretName(name string) bool {
@@ -83,7 +117,7 @@ func redactWord(word string) string {
 		return m[1] + ": " + redactedValue
 	}
 	if name, value, ok := strings.Cut(word, "="); ok && assignmentNamePattern.MatchString(name) {
-		if value != "" && !isBool(value) && isSecretName(name) {
+		if value != "" && (!isBool(value) || isPasswordName(name)) && isSecretName(name) {
 			return name + "=" + redactedValue
 		}
 		if value != "" {
@@ -221,11 +255,11 @@ var userPasswordClients = map[string]userPasswordFlags{
 // counts, so an option value can't hide the client that really runs. A client
 // right after the wrapper name, as in sudo mysql, is the command itself.
 type argState struct {
-	mysql, lftp                       bool
-	sshpassOptions, sshpassValue      bool
-	started, mysqlFirst, afterWrapper bool
-	pendingSecret, pendingScript      bool
-	pendingClientValue                bool
+	mysql, lftp                         bool
+	sshpassOptions, sshpassValue        bool
+	started, mysqlFirst, afterWrapper   bool
+	pendingSecret, pendingScript        bool
+	pendingClientValue, pendingPassword bool
 	// passwordFlags maps the password flags of the clients seen so far to
 	// whether a password attached to the flag is read too.
 	passwordFlags map[string]bool
@@ -335,6 +369,7 @@ func (s *argState) next(word string) {
 		}
 	}
 	clientPassword = clientPassword || s.sshpassValue && sshpassOpt == 'p'
+	valueRequired := isValueRequiredFlag(word)
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
 	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || clientPassword
@@ -350,7 +385,10 @@ func (s *argState) next(word string) {
 	if lftpOpt == 'u' {
 		s.pendingUser = userPasswordClients["lftp"].sep
 	}
-	s.pendingClientValue = clientPassword || s.pendingUser != ""
+	s.pendingClientValue = clientPassword || s.pendingUser != "" || valueRequired
+	// After --password, true or false is the password. A word starting with
+	// '-' may still be the next flag, as in --password --port 80.
+	s.pendingPassword = s.pendingSecret && isPasswordName(word)
 	if userOfLftpLogin {
 		s.pendingSecret = true
 		s.pendingClientValue = true
@@ -358,7 +396,7 @@ func (s *argState) next(word string) {
 	// The value of an sshpass option is not a flag of its own, so it gives the
 	// next word no meaning: in sshpass -P -c -pSECRET, -c is the prompt.
 	if wasSSHPassValue {
-		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue = false, false, false, false
+		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword = false, false, false, false, false
 		s.pendingUser = ""
 	}
 }
@@ -578,7 +616,7 @@ func redactShellState(script string, state argState) string {
 		redacted := raw
 		var masked string
 		switch {
-		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || isQuoted(raw) && !isBool(word)):
+		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
@@ -844,7 +882,7 @@ func redactCommandLine(parts ...[]string) {
 	for _, argv := range parts {
 		for i, arg := range argv {
 			switch {
-			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg)):
+			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg) || state.pendingPassword && isBool(arg)):
 				argv[i] = redactedValue
 			case state.pendingScript:
 				argv[i] = state.redactScriptArg(arg)
