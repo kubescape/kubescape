@@ -25,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 
+	"github.com/kubescape/kubescape/v4/cmd/lsp"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
@@ -1530,7 +1531,7 @@ func mcpServerEntrypoint(ctx context.Context, transport string, port int, worksp
 		}
 		return nil
 	case "stdio":
-		if err := server.ServeStdio(s); err != nil {
+		if err := server.NewStdioServer(s).Listen(ctx, os.Stdin, lsp.ProtocolOut()); err != nil {
 			return fmt.Errorf("server error: %w", err)
 		}
 		return nil
@@ -1742,10 +1743,11 @@ func GetMCPServerCmd() *cobra.Command {
 	var port int
 	var workspace string
 	cmd := &cobra.Command{
-		Use:   "mcpserver",
-		Short: "Start the Kubescape MCP server",
-		Long:  `Start the Kubescape MCP server`,
-		Args:  cobra.NoArgs,
+		Use:         "mcpserver",
+		Short:       "Start the Kubescape MCP server",
+		Long:        `Start the Kubescape MCP server`,
+		Annotations: map[string]string{lsp.StdoutAnnotation: "true"},
+		Args:        cobra.NoArgs,
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			norm, err := validateMCPOptions(transport, port)
 			if err != nil {

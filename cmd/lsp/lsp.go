@@ -240,8 +240,15 @@ func normalizeCSVList(vals []string) []string {
 // protocolOut is the process's real standard output, kept for the protocol.
 var protocolOut = os.Stdout
 
-// stdoutAnnotation marks the command whose standard output is a protocol channel.
-const stdoutAnnotation = "kubescape.io/stdout-is-protocol"
+// StdoutAnnotation marks a command whose standard output is a protocol channel.
+const StdoutAnnotation = "kubescape.io/stdout-is-protocol"
+
+const stdoutAnnotation = StdoutAnnotation
+
+// ProtocolOut returns the process's original standard output saved by ClaimStdout.
+func ProtocolOut() *os.File {
+	return protocolOut
+}
 
 // ClaimStdout keeps everything but the protocol off standard output, when cmd is
 // the language server. The root command calls it before it does anything that
