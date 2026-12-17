@@ -214,7 +214,8 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 
 	// Compare completed verdicts, including resource-specific exceptions,
 	// before the summary and score count a child alongside its controller.
-	if dropped := opap.representedControllerChildren(); len(dropped) > 0 {
+	dropped := opap.representedControllerChildren()
+	if len(dropped) > 0 {
 		if opap.WebhookConfigurations != nil {
 			for id := range dropped {
 				if resource, ok := opap.GetResource(id); ok && resource != nil {
@@ -225,7 +226,6 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 		for id := range dropped {
 			opap.RetainDeduplicatedVAPResource(id)
 		}
-		opap.dropResourceIDs(dropped)
 		summarized = slices.DeleteFunc(summarized, func(result *resourcesresults.Result) bool {
 			_, removed := dropped[result.ResourceID]
 			return removed
@@ -246,6 +246,13 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 	if opap.AuditExceptions {
 		opap.ExceptionAudit = buildExceptionAudit(loadedExceptions, opap.Exceptions, opap.ResourcesResult, opap.GetCatalog(), opap.AllPolicies, processor, manualControlMatches, &opap.Report.SummaryDetails)
 		opap.untagExceptionAuditSources(originalExceptions)
+	}
+
+	// Keep the evaluated results and their resource identities available until
+	// the audit has recorded each applied exception. They were already omitted
+	// from the compliance summary above.
+	if len(dropped) > 0 {
+		opap.dropResourceIDs(dropped)
 	}
 }
 
