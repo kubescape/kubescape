@@ -1231,3 +1231,73 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_PropagatesInactiveStateLookupErr
 	assert.Equal(t, ScanStatusScanned, reports[0].Status)
 	assert.Empty(t, reports[1].Status)
 }
+
+type scriptedGitLabLookup struct {
+	mockGitlabAPI
+	fetch func(states []string) []byte
+}
+
+func (s *scriptedGitLabLookup) DoGraphQL(ctx context.Context, query string, variables map[string]interface{}) ([]byte, error) {
+	if strings.Contains(query, "ResolveRegistryProject") {
+		return s.mockGitlabAPI.DoGraphQL(ctx, query, variables)
+	}
+	states, _ := variables["states"].([]string)
+	return s.fetch(states), nil
+}
+
+func TestGitlabAdaptor_GetImagesVulnerabilities_ReconcilesScanEvidence(t *testing.T) {
+	const empty = `{"data":{"project":{"vulnerabilities":{"nodes":[]}}}}`
+	const reopened = `{"data":{"project":{"vulnerabilities":{"nodes":[{"title":"TEST-REOPENED","location":{"image":"registry.gitlab.com/example/app:v1"}}]}}}}`
+	const recheckMixed = `{"errors":[{"message":"incomplete fixture page"}],"data":{"project":{"vulnerabilities":{"nodes":[{"title":"TEST-REOPENED","location":{"image":"registry.gitlab.com/example/app:v1"}},{"location":{"image":"registry.gitlab.com/example/app:v2"}}]}}}}`
+	const mixed = `{"errors":[{"message":"incomplete fixture page"}],"data":{"project":{"vulnerabilities":{"nodes":[null,{"location":{"image":"registry.gitlab.com/example/app:v1"}},{"location":{"image":"registry.gitlab.com/example/other:v2"}}]}}}}`
+	for _, tc := range []struct {
+		name         string
+		inactive     string
+		recheck      string
+		wantStates   []string
+		wantScanned  bool
+		wantFindings int
+		wantErr      bool
+	}{
+		{name: "reopened", inactive: empty, recheck: reopened, wantStates: []string{"active", "inactive", "active"}, wantScanned: true, wantFindings: 1},
+		{name: "partial inactive evidence", inactive: mixed, wantStates: []string{"active", "inactive"}, wantScanned: true, wantErr: true},
+		{name: "partial active recheck", inactive: empty, recheck: recheckMixed, wantStates: []string{"active", "inactive", "active"}, wantScanned: true, wantFindings: 1, wantErr: true},
+		{name: "no evidence", inactive: empty, recheck: empty, wantStates: []string{"active", "inactive", "active"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			adaptor := NewGitlabAdaptor()
+			adaptor.client = &scriptedGitLabLookup{
+				mockGitlabAPI: mockGitlabAPI{responses: map[string][]byte{"example/app": nil}},
+				fetch: func(states []string) []byte {
+					if slicesContains(states, GitlabVulnerabilityStateResolved) {
+						calls = append(calls, "inactive")
+						return []byte(tc.inactive)
+					}
+					calls = append(calls, "active")
+					if len(calls) == 1 {
+						return []byte(empty)
+					}
+					return []byte(tc.recheck)
+				},
+			}
+			reports, err := adaptor.GetImagesVulnerabilities(context.Background(), []ContainerImageIdentifier{
+				{Repository: "example/app", Tag: "v1"},
+				{Repository: "example/app", Tag: "v2"},
+			})
+			require.Len(t, reports, 2)
+			t.Logf("requests=%v scoped_status=%q findings=%d unmatched_status=%q error=%v",
+				calls, reports[0].Status, len(reports[0].Vulnerabilities), reports[1].Status, err != nil)
+			assert.Equal(t, tc.wantStates, calls)
+			assert.Equal(t, tc.wantScanned, reports[0].Status == ScanStatusScanned)
+			assert.Len(t, reports[0].Vulnerabilities, tc.wantFindings)
+			assert.Empty(t, reports[1].Status)
+			assert.Empty(t, reports[1].Vulnerabilities)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "incomplete fixture page")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

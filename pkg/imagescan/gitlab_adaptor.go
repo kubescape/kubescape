@@ -421,7 +421,7 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 	fullPath string,
 	query string,
 	states []string,
-	keepPartialOnGraphQLError bool,
+	requireTitleForPartial bool,
 ) ([]gitlabVulnerabilityNode, error) {
 	var nodes []gitlabVulnerabilityNode
 	var afterCursor string
@@ -457,9 +457,9 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 			// Execution errors may accompany usable partial data. Keep
 			// this page's findings, but stop and return the error so the
 			// result cannot be mistaken for a complete scan.
-			if keepPartialOnGraphQLError && resp.Data.Project != nil && resp.Data.Project.Vulnerabilities != nil {
+			if resp.Data.Project != nil && resp.Data.Project.Vulnerabilities != nil {
 				for _, node := range resp.Data.Project.Vulnerabilities.Nodes {
-					if node.Title != "" {
+					if strings.TrimSpace(node.Location.Image) != "" && (!requireTitleForPartial || strings.TrimSpace(node.Title) != "") {
 						nodes = append(nodes, node)
 					}
 				}
@@ -500,6 +500,62 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 	return nodes, fetchErr
 }
 
+const gitLabActiveVulnerabilityQuery = `
+	query($fullPath: ID!, $after: String, $states: [VulnerabilityState!]) {
+		project(fullPath: $fullPath) {
+			vulnerabilities(reportType: [CONTAINER_SCANNING], state: $states, after: $after) {
+				pageInfo {
+					hasNextPage
+					endCursor
+				}
+				nodes {
+					title
+					severity
+					description
+					location {
+						... on VulnerabilityLocationContainerScanning {
+							image
+						}
+					}
+					links {
+						url
+					}
+				}
+			}
+		}
+	}
+`
+
+func gitLabVulnerabilitiesForImage(nodes []gitlabVulnerabilityNode, imageID ContainerImageIdentifier) []Vulnerability {
+	vulnerabilities := []Vulnerability{}
+	for _, node := range nodes {
+		if !imageMatches(node.Location.Image, imageID) {
+			if imageID.Tag == "" && imageID.Hash != "" && strings.Contains(node.Location.Image, imageID.Repository) {
+				logger.L().Debug("skipped vulnerability because gitlab location lacked matching digest (API limitation?)", helpers.String("image", node.Location.Image), helpers.String("digest", imageID.Hash))
+			}
+			continue
+		}
+
+		var links []string
+		for _, l := range node.Links {
+			u := strings.TrimSpace(l.URL)
+			if u != "" && !slices.Contains(links, u) {
+				links = append(links, u)
+			}
+		}
+
+		vuln := Vulnerability{
+			ID:          strings.TrimSpace(node.Title),
+			Severity:    normalizeGitLabSeverity(node.Severity),
+			Description: node.Description,
+			Links:       links,
+		}
+		vulnerabilities = append(vulnerabilities, vuln)
+	}
+
+	return vulnerabilities
+}
+
 // GetImagesVulnerabilities retrieves the vulnerability reports for a list of image identifiers.
 func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs []ContainerImageIdentifier) ([]ContainerImageVulnerabilityReport, error) {
 	a.mu.RLock()
@@ -514,6 +570,7 @@ func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 	var aggErr error
 	cache := make(map[string]vulnCacheEntry)
 	inactiveCache := make(map[string]vulnCacheEntry)
+	recheckCache := make(map[string]vulnCacheEntry)
 	projectCache := make(map[string]gitLabProjectResolution)
 	states := a.vulnerabilityStates()
 	inactiveStates := inactiveGitLabVulnerabilityStates(states)
@@ -543,63 +600,14 @@ func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 				aggErr = errors.Join(aggErr, entry.err)
 			}
 		} else {
-			query := `
-				query($fullPath: ID!, $after: String, $states: [VulnerabilityState!]) {
-					project(fullPath: $fullPath) {
-						vulnerabilities(reportType: [CONTAINER_SCANNING], state: $states, after: $after) {
-							pageInfo {
-								hasNextPage
-								endCursor
-							}
-							nodes {
-								title
-								severity
-								description
-								location {
-									... on VulnerabilityLocationContainerScanning {
-										image
-									}
-								}
-								links {
-									url
-								}
-							}
-						}
-					}
-				}
-			`
-
-			projectNodes, projectFetchErr = a.fetchGitLabVulnerabilityPages(ctx, client, fullPath, query, states, true)
+			projectNodes, projectFetchErr = a.fetchGitLabVulnerabilityPages(ctx, client, fullPath, gitLabActiveVulnerabilityQuery, states, true)
 			cache[fullPath] = vulnCacheEntry{nodes: projectNodes, err: projectFetchErr}
 			if projectFetchErr != nil {
 				aggErr = errors.Join(aggErr, projectFetchErr)
 			}
 		}
 
-		for _, node := range projectNodes {
-			if !imageMatches(node.Location.Image, imageID) {
-				if imageID.Tag == "" && imageID.Hash != "" && strings.Contains(node.Location.Image, imageID.Repository) {
-					logger.L().Debug("skipped vulnerability because gitlab location lacked matching digest (API limitation?)", helpers.String("image", node.Location.Image), helpers.String("digest", imageID.Hash))
-				}
-				continue
-			}
-
-			var links []string
-			for _, l := range node.Links {
-				u := strings.TrimSpace(l.URL)
-				if u != "" && !slices.Contains(links, u) {
-					links = append(links, u)
-				}
-			}
-
-			vuln := Vulnerability{
-				ID:          strings.TrimSpace(node.Title),
-				Severity:    normalizeGitLabSeverity(node.Severity),
-				Description: node.Description,
-				Links:       links,
-			}
-			report.Vulnerabilities = append(report.Vulnerabilities, vuln)
-		}
+		report.Vulnerabilities = gitLabVulnerabilitiesForImage(projectNodes, imageID)
 
 		if len(report.Vulnerabilities) > 0 {
 			report.Status = ScanStatusScanned
@@ -636,6 +644,24 @@ func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 				if imageMatches(node.Location.Image, imageID) {
 					report.Status = ScanStatusScanned
 					break
+				}
+			}
+			if report.Status != ScanStatusScanned && inactiveEntry.err == nil {
+				// A finding reopened between the first two lookups could
+				// have missed both filters. Try the active filter once more
+				// per project. This is reconciliation, not a snapshot.
+				entry, ok := recheckCache[fullPath]
+				if !ok {
+					nodes, err := a.fetchGitLabVulnerabilityPages(ctx, client, fullPath, gitLabActiveVulnerabilityQuery, states, true)
+					entry = vulnCacheEntry{nodes: nodes, err: err}
+					recheckCache[fullPath] = entry
+				}
+				if entry.err != nil {
+					aggErr = errors.Join(aggErr, entry.err)
+				}
+				report.Vulnerabilities = gitLabVulnerabilitiesForImage(entry.nodes, imageID)
+				if len(report.Vulnerabilities) > 0 {
+					report.Status = ScanStatusScanned
 				}
 			}
 		}
