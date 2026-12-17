@@ -57,15 +57,47 @@ func TestBucketControlsByCategory_UsesControlOwnCategory(t *testing.T) {
 	}
 }
 
-func TestBucketControlsByCategory_NilCategorySkipped(t *testing.T) {
+func TestBucketControlsByCategory_NilCategoryIsBucketedAsOther(t *testing.T) {
 	sd := reportsummary.SummaryDetails{
 		Controls: map[string]reportsummary.ControlSummary{
 			"C-1": {ControlID: "C-1", Status: apis.StatusFailed},
 		},
 	}
 	got := bucketControlsByCategory(sd.ListControls())
-	if len(got) != 0 {
-		t.Errorf("expected nil-category controls to be skipped, got %v", got)
+	if len(got) != 1 || got[otherCategoryID].CategoryName != otherCategoryName || len(got[otherCategoryID].controlSummaries) != 1 {
+		t.Errorf("expected the control to be bucketed under %q, got %v", otherCategoryName, got)
+	}
+	if got[otherCategoryID].Status != apis.StatusFailed {
+		t.Errorf("expected a failed control to fail its bucket, got %q", got[otherCategoryID].Status)
+	}
+}
+
+// A failed control without a category used to be dropped, and a path scan where
+// it was the only failure reported "All controls passed".
+func TestPrintCategoriesTables_ShowsFailedControlWithoutCategory(t *testing.T) {
+	passed := failedCtrl("C-0013", "Non-root containers", "Cat-5", "Workload", "", "")
+	passed.Status = apis.StatusPassed
+	passed.StatusCounters = reportsummary.StatusCounters{PassedResources: 1}
+	uncategorized := failedCtrl("C-0263", "Ingress uses TLS", "", "", "", "")
+	uncategorized.Category = nil
+	sd := &reportsummary.SummaryDetails{Controls: map[string]reportsummary.ControlSummary{
+		"C-0013": passed,
+		"C-0263": uncategorized,
+	}}
+
+	printers := map[string]TablePrinter{
+		"repo":     NewRepoPrinter([]string{"ingress.yaml"}),
+		"cluster":  NewClusterPrinter(),
+		"workload": NewWorkloadPrinter(),
+	}
+	for name, printer := range printers {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			printer.PrintCategoriesTables(&buf, sd, nil)
+			assert.Contains(t, buf.String(), otherCategoryName)
+			assert.Contains(t, buf.String(), "Ingress uses TLS")
+			assert.NotContains(t, buf.String(), "All controls passed")
+		})
 	}
 }
 
