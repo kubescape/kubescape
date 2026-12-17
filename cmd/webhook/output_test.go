@@ -509,3 +509,126 @@ webhooks: "not-a-list"
 	stripped := codeSpanPattern.ReplaceAllString(md, "")
 	assert.NotContains(t, stripped, injectedLink, "decode-error link survived outside a markdown code span")
 }
+
+func TestWriteWebhookOutput_SymlinkAndMissingParentOverwriteProtection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves \"..\" lexically before following symlinks")
+	}
+
+	const originalPod = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n"
+	const originalWebhook = "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingWebhookConfiguration\n"
+
+	t.Run("refuses overwrite when output reaches input manifest via symlink, .., and missing parent", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := filepath.Join(root, "real")
+		childDir := filepath.Join(realDir, "child")
+		workDir := filepath.Join(root, "work")
+		require.NoError(t, os.MkdirAll(childDir, 0o755))
+		require.NoError(t, os.MkdirAll(workDir, 0o755))
+
+		realPod := filepath.Join(realDir, "pod.yaml")
+		require.NoError(t, os.WriteFile(realPod, []byte(originalPod), 0o600))
+		linkPath := filepath.Join(workDir, "link")
+		if err := os.Symlink(childDir, linkPath); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+
+		rep := sampleReport(root)
+		outAlias := linkPath + "/../missing/../pod.yaml"
+		err := writeWebhookOutput(rep, "json", outAlias, false, []string{realPod}, nil, nil)
+		require.ErrorContains(t, err, "refusing to overwrite input manifest")
+
+		_, statErr := os.Stat(filepath.Join(realDir, "missing"))
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+
+		kept, readErr := os.ReadFile(realPod)
+		require.NoError(t, readErr)
+		assert.Equal(t, originalPod, string(kept))
+	})
+
+	t.Run("refuses overwrite when output reaches webhook input via symlink, .., and missing parent", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := filepath.Join(root, "real")
+		childDir := filepath.Join(realDir, "child")
+		workDir := filepath.Join(root, "work")
+		require.NoError(t, os.MkdirAll(childDir, 0o755))
+		require.NoError(t, os.MkdirAll(workDir, 0o755))
+
+		realWh := filepath.Join(realDir, "wh.yaml")
+		require.NoError(t, os.WriteFile(realWh, []byte(originalWebhook), 0o600))
+		linkPath := filepath.Join(workDir, "link")
+		if err := os.Symlink(childDir, linkPath); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+
+		rep := sampleReport(root)
+		outAlias := linkPath + "/../missing/../wh.yaml"
+		err := writeWebhookOutput(rep, "json", outAlias, false, []string{realWh}, nil, nil)
+		require.ErrorContains(t, err, "refusing to overwrite input manifest")
+
+		_, statErr := os.Stat(filepath.Join(realDir, "missing"))
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+
+		kept, readErr := os.ReadFile(realWh)
+		require.NoError(t, readErr)
+		assert.Equal(t, originalWebhook, string(kept))
+	})
+
+	t.Run("refuses overwrite when output reaches stdin input file via symlink, .., and missing parent", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := filepath.Join(root, "real")
+		childDir := filepath.Join(realDir, "child")
+		workDir := filepath.Join(root, "work")
+		require.NoError(t, os.MkdirAll(childDir, 0o755))
+		require.NoError(t, os.MkdirAll(workDir, 0o755))
+
+		realPod := filepath.Join(realDir, "pod.yaml")
+		require.NoError(t, os.WriteFile(realPod, []byte(originalPod), 0o600))
+		linkPath := filepath.Join(workDir, "link")
+		if err := os.Symlink(childDir, linkPath); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+
+		stdinFile, err := os.Open(realPod)
+		require.NoError(t, err)
+		defer stdinFile.Close()
+
+		rep := sampleReport(root)
+		outAlias := linkPath + "/../missing/../pod.yaml"
+		err = writeWebhookOutput(rep, "json", outAlias, false, nil, stdinFile, nil)
+		require.ErrorContains(t, err, "refusing to overwrite input file read from stdin")
+
+		kept, readErr := os.ReadFile(realPod)
+		require.NoError(t, readErr)
+		assert.Equal(t, originalPod, string(kept))
+	})
+
+	t.Run("allows writing distinct file via missing parent traversal through symlink", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := filepath.Join(root, "real")
+		childDir := filepath.Join(realDir, "child")
+		workDir := filepath.Join(root, "work")
+		require.NoError(t, os.MkdirAll(childDir, 0o755))
+		require.NoError(t, os.MkdirAll(workDir, 0o755))
+
+		realPod := filepath.Join(realDir, "pod.yaml")
+		require.NoError(t, os.WriteFile(realPod, []byte(originalPod), 0o600))
+		linkPath := filepath.Join(workDir, "link")
+		if err := os.Symlink(childDir, linkPath); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+
+		rep := sampleReport(root)
+		distinctOut := linkPath + "/../missing/../report.json"
+		err := writeWebhookOutput(rep, "json", distinctOut, false, []string{realPod}, nil, nil)
+		require.NoError(t, err)
+
+		outBytes, readErr := os.ReadFile(filepath.Join(realDir, "report.json"))
+		require.NoError(t, readErr)
+		assert.Contains(t, string(outBytes), `"operation": "CREATE"`)
+
+		kept, readErr := os.ReadFile(realPod)
+		require.NoError(t, readErr)
+		assert.Equal(t, originalPod, string(kept))
+	})
+}
