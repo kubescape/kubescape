@@ -166,9 +166,10 @@ func decryptClusterMetadata(metadata *reporthandlingv2.Metadata, dek *ReportKey)
 	return nil
 }
 
-// decryptScanMetadata restores the namespace scope and local policy file paths
-// the anonymizer encrypted in scan metadata. The scan contract restates the
-// same namespaces, so its resolved scope is restored as well.
+// decryptScanMetadata restores the namespace scope, local policy file paths and
+// targeted control IDs the anonymizer encrypted in scan metadata. The scan
+// contract restates the same namespaces and control IDs, so they are restored
+// there as well.
 func decryptScanMetadata(metadata *reporthandlingv2.Metadata, dek *ReportKey) error {
 	if metadata == nil {
 		return fmt.Errorf("metadata is nil")
@@ -190,12 +191,16 @@ func decryptScanMetadata(metadata *reporthandlingv2.Metadata, dek *ReportKey) er
 		}
 	}
 
-	if scan.IncludeNamespaces, err = decryptNamespaceList(scan.IncludeNamespaces, dek); err != nil {
+	if scan.IncludeNamespaces, err = decryptStringList(scan.IncludeNamespaces, dek); err != nil {
 		return fmt.Errorf("failed to decrypt includeNamespaces: %w", err)
 	}
 
-	if scan.ExcludedNamespaces, err = decryptNamespaceList(scan.ExcludedNamespaces, dek); err != nil {
+	if scan.ExcludedNamespaces, err = decryptStringList(scan.ExcludedNamespaces, dek); err != nil {
 		return fmt.Errorf("failed to decrypt excludedNamespaces: %w", err)
+	}
+
+	if scan.TargetNames, err = decryptStringList(scan.TargetNames, dek); err != nil {
+		return fmt.Errorf("failed to decrypt targetNames: %w", err)
 	}
 
 	contract := scan.ScanContract
@@ -216,11 +221,11 @@ func decryptScanMetadata(metadata *reporthandlingv2.Metadata, dek *ReportKey) er
 	if contract.Effective != nil && contract.Effective.Scope != nil {
 		scope := contract.Effective.Scope
 
-		if scope.IncludeNamespaces, err = decryptNamespaceList(scope.IncludeNamespaces, dek); err != nil {
+		if scope.IncludeNamespaces, err = decryptStringList(scope.IncludeNamespaces, dek); err != nil {
 			return fmt.Errorf("failed to decrypt scan contract includeNamespaces: %w", err)
 		}
 
-		if scope.ExcludeNamespaces, err = decryptNamespaceList(scope.ExcludeNamespaces, dek); err != nil {
+		if scope.ExcludeNamespaces, err = decryptStringList(scope.ExcludeNamespaces, dek); err != nil {
 			return fmt.Errorf("failed to decrypt scan contract excludedNamespaces: %w", err)
 		}
 	}
@@ -232,23 +237,31 @@ func decryptScanMetadata(metadata *reporthandlingv2.Metadata, dek *ReportKey) er
 			if namespaces == nil {
 				continue
 			}
-			if *namespaces, err = decryptNamespaceList(*namespaces, dek); err != nil {
+			if *namespaces, err = decryptStringList(*namespaces, dek); err != nil {
 				return fmt.Errorf("failed to decrypt scan contract override namespaces: %w", err)
 			}
+		}
+	}
+
+	if contract.Effective != nil && contract.Effective.Policy != nil {
+		policy := contract.Effective.Policy
+
+		if policy.Controls, err = decryptStringList(policy.Controls, dek); err != nil {
+			return fmt.Errorf("failed to decrypt scan contract controls: %w", err)
 		}
 	}
 
 	return nil
 }
 
-func decryptNamespaceList(namespaces []string, dek *ReportKey) ([]string, error) {
-	if len(namespaces) == 0 {
-		return namespaces, nil
+func decryptStringList(values []string, dek *ReportKey) ([]string, error) {
+	if len(values) == 0 {
+		return values, nil
 	}
 
-	decrypted := make([]string, len(namespaces))
-	for i, namespace := range namespaces {
-		value, err := decryptIfEncrypted(namespace, dek)
+	decrypted := make([]string, len(values))
+	for i, encrypted := range values {
+		value, err := decryptIfEncrypted(encrypted, dek)
 		if err != nil {
 			return nil, err
 		}

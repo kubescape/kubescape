@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
+	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	helpersv1 "github.com/kubescape/opa-utils/reporthandling/helpers/v1"
@@ -398,4 +399,80 @@ func TestApplyEncryptedCustomControlIdentitiesRoundTrip(t *testing.T) {
 	objectMetadata := resource["object"].(map[string]any)["metadata"].(map[string]any)
 	assert.Equal(t, "payments-api", objectMetadata["name"])
 	assert.Equal(t, "finance-prod", objectMetadata["namespace"])
+}
+
+// controlScanMetadata is what `kubescape scan control <id>` with a scan contract
+// records: the ID is in the targets and in the contract's effective policy.
+func controlScanMetadata(controlID string) reporthandlingv2.ScanMetadata {
+	return reporthandlingv2.ScanMetadata{
+		TargetType:  string(apisv1.KindControl),
+		TargetNames: []string{controlID},
+		ScanContract: &reporthandlingv2.ScanContractMetadata{
+			Effective: &reporthandlingv2.ScanContractEffectiveSettings{
+				Policy: &reporthandlingv2.ScanContractPolicy{Controls: []string{controlID}},
+				Scope:  &reporthandlingv2.ScanContractScope{IncludeNamespaces: []string{"finance-prod"}},
+			},
+		},
+	}
+}
+
+func TestApplyTransformsControlIDsInScanMetadata(t *testing.T) {
+	const masterKey = "01234567890123456789012345678901"
+
+	for mode, apply := range map[string]func(*resultshandling.ResultsHandler) error{
+		"hide": Apply,
+		"encrypt": func(handler *resultshandling.ResultsHandler) error {
+			dek, err := reportcrypto.GenerateDEK()
+			require.NoError(t, err)
+			return ApplyEncrypted(handler, dek, []byte(masterKey))
+		},
+	} {
+		t.Run(mode, func(t *testing.T) {
+			session, _ := customControlSession(t)
+			session.Metadata.ScanMetadata = controlScanMetadata(customPolicyControlID)
+			session.Report.Metadata.ScanMetadata = controlScanMetadata(customPolicyControlID)
+			handler := &resultshandling.ResultsHandler{ScanData: session}
+			require.NoError(t, apply(handler))
+
+			require.Len(t, session.Report.SummaryDetails.Controls, 1)
+			for transformedID := range session.Report.SummaryDetails.Controls {
+				require.NotEqual(t, customPolicyControlID, transformedID)
+				for _, scan := range []reporthandlingv2.ScanMetadata{session.Metadata.ScanMetadata, session.Report.Metadata.ScanMetadata} {
+					assert.Equal(t, []string{transformedID}, scan.TargetNames)
+					assert.Equal(t, []string{transformedID}, scan.ScanContract.Effective.Policy.Controls)
+					assert.NotEqual(t, []string{"finance-prod"}, scan.ScanContract.Effective.Scope.IncludeNamespaces)
+				}
+			}
+
+			serialized, err := handler.ToJson()
+			require.NoError(t, err)
+			assert.NotContains(t, string(serialized), customPolicyControlID)
+
+			if mode != "encrypt" {
+				return
+			}
+			decryptedJSON, err := reportcrypto.DecryptReport(serialized, []byte(masterKey))
+			require.NoError(t, err)
+			var report struct {
+				Metadata reporthandlingv2.Metadata `json:"metadata"`
+			}
+			require.NoError(t, json.Unmarshal(decryptedJSON, &report))
+			assert.Equal(t, controlScanMetadata(customPolicyControlID), report.Metadata.ScanMetadata)
+		})
+	}
+}
+
+// Framework names stay readable in the summary, so a framework scan's targets do too.
+func TestApplyKeepsFrameworkNamesInScanMetadata(t *testing.T) {
+	session, _ := customControlSession(t)
+	session.Metadata.ScanMetadata = reporthandlingv2.ScanMetadata{
+		TargetType:  string(apisv1.KindFramework),
+		TargetNames: []string{customPolicyFrameworkName},
+	}
+
+	require.NoError(t, Apply(&resultshandling.ResultsHandler{ScanData: session}))
+
+	assert.Equal(t, []string{customPolicyFrameworkName}, session.Metadata.ScanMetadata.TargetNames)
+	require.Len(t, session.Report.SummaryDetails.Frameworks, 1)
+	assert.Equal(t, customPolicyFrameworkName, session.Report.SummaryDetails.Frameworks[0].Name)
 }
