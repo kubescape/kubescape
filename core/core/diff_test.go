@@ -872,6 +872,160 @@ func TestDiff_OutputSafety(t *testing.T) {
 		require.NoError(t, readErr)
 		assert.Equal(t, imageReportHead, string(content))
 	})
+
+	t.Run("output reaching base report via missing parent directory and .. is rejected", func(t *testing.T) {
+		tempDir := t.TempDir()
+		basePath := filepath.Join(tempDir, "base.json")
+		headPath := filepath.Join(tempDir, "head.json")
+		require.NoError(t, os.WriteFile(basePath, []byte(baseContent), 0o600))
+		require.NoError(t, os.WriteFile(headPath, []byte(headContent), 0o600))
+
+		missingDir := filepath.Join(tempDir, "missing")
+		aliasBase := missingDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "base.json"
+
+		count, err := ks.Diff(&metav1.DiffInfo{
+			BaseFile: basePath,
+			HeadFile: headPath,
+			Format:   "json",
+			Output:   aliasBase,
+		})
+		require.Error(t, err)
+		assert.Equal(t, 0, count)
+		assert.Contains(t, err.Error(), "would overwrite base report")
+
+		_, statErr := os.Stat(missingDir)
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "missing directory must not be created when output is rejected")
+
+		content, readErr := os.ReadFile(basePath)
+		require.NoError(t, readErr)
+		assert.Equal(t, baseContent, string(content))
+	})
+
+	t.Run("output reaching head report via missing parent directory without extension is rejected", func(t *testing.T) {
+		tempDir := t.TempDir()
+		basePath := filepath.Join(tempDir, "base.json")
+		headPath := filepath.Join(tempDir, "head.json")
+		require.NoError(t, os.WriteFile(basePath, []byte(baseContent), 0o600))
+		require.NoError(t, os.WriteFile(headPath, []byte(headContent), 0o600))
+
+		missingDir := filepath.Join(tempDir, "missing")
+		aliasNoExtHead := missingDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "head"
+
+		count, err := ks.Diff(&metav1.DiffInfo{
+			BaseFile: basePath,
+			HeadFile: headPath,
+			Format:   "json",
+			Output:   aliasNoExtHead,
+		})
+		require.Error(t, err)
+		assert.Equal(t, 0, count)
+		assert.Contains(t, err.Error(), "would overwrite head report")
+
+		_, statErr := os.Stat(missingDir)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+
+		content, readErr := os.ReadFile(headPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, headContent, string(content))
+	})
+
+	t.Run("output reaching base report via symlinked parent, .., and missing parent is rejected", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows resolves \"..\" lexically before following symlinks")
+		}
+		tempDir := t.TempDir()
+		realDir := filepath.Join(tempDir, "real")
+		childDir := filepath.Join(realDir, "child")
+		workDir := filepath.Join(tempDir, "work")
+		require.NoError(t, os.MkdirAll(childDir, 0o755))
+		require.NoError(t, os.MkdirAll(workDir, 0o755))
+
+		basePath := filepath.Join(realDir, "base.json")
+		headPath := filepath.Join(realDir, "head.json")
+		require.NoError(t, os.WriteFile(basePath, []byte(baseContent), 0o600))
+		require.NoError(t, os.WriteFile(headPath, []byte(headContent), 0o600))
+
+		linkPath := filepath.Join(workDir, "link")
+		if err := os.Symlink(childDir, linkPath); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+
+		aliasThroughLink := filepath.Join(workDir, "link") + "/../missing/../base.json"
+		count, err := ks.Diff(&metav1.DiffInfo{
+			BaseFile: basePath,
+			HeadFile: headPath,
+			Format:   "json",
+			Output:   aliasThroughLink,
+		})
+		require.Error(t, err)
+		assert.Equal(t, 0, count)
+		assert.Contains(t, err.Error(), "would overwrite base report")
+
+		_, statErr := os.Stat(filepath.Join(realDir, "missing"))
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+
+		content, readErr := os.ReadFile(basePath)
+		require.NoError(t, readErr)
+		assert.Equal(t, baseContent, string(content))
+	})
+
+	t.Run("vulnerability report diff reaching head report via missing parent directory and .. is rejected", func(t *testing.T) {
+		tempDir := t.TempDir()
+		basePath := filepath.Join(tempDir, "base.json")
+		headPath := filepath.Join(tempDir, "head.json")
+		require.NoError(t, os.WriteFile(basePath, []byte(imageReportBase), 0o600))
+		require.NoError(t, os.WriteFile(headPath, []byte(imageReportHead), 0o600))
+
+		missingDir := filepath.Join(tempDir, "missing")
+		aliasHead := missingDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "head.json"
+
+		count, err := ks.Diff(&metav1.DiffInfo{
+			BaseFile: basePath,
+			HeadFile: headPath,
+			Format:   "json",
+			Output:   aliasHead,
+		})
+		require.Error(t, err)
+		assert.Equal(t, 0, count)
+		assert.Contains(t, err.Error(), "would overwrite head report")
+
+		_, statErr := os.Stat(missingDir)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+
+		content, readErr := os.ReadFile(headPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, imageReportHead, string(content))
+	})
+
+	t.Run("output via missing parent directory to distinct file succeeds and preserves inputs", func(t *testing.T) {
+		tempDir := t.TempDir()
+		basePath := filepath.Join(tempDir, "base.json")
+		headPath := filepath.Join(tempDir, "head.json")
+		require.NoError(t, os.WriteFile(basePath, []byte(baseContent), 0o600))
+		require.NoError(t, os.WriteFile(headPath, []byte(headContent), 0o600))
+
+		distinctOut := filepath.Join(tempDir, "missing") + string(filepath.Separator) + ".." + string(filepath.Separator) + "diff-out.json"
+		count, err := ks.Diff(&metav1.DiffInfo{
+			BaseFile: basePath,
+			HeadFile: headPath,
+			Format:   "json",
+			Output:   distinctOut,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, count)
+
+		outBytes, readErr := os.ReadFile(filepath.Join(tempDir, "diff-out.json"))
+		require.NoError(t, readErr)
+		assert.Contains(t, string(outBytes), `"controlID": "C-HIGH"`)
+
+		gotBase, err := os.ReadFile(basePath)
+		require.NoError(t, err)
+		assert.Equal(t, baseContent, string(gotBase))
+
+		gotHead, err := os.ReadFile(headPath)
+		require.NoError(t, err)
+		assert.Equal(t, headContent, string(gotHead))
+	})
 }
 
 func TestDiff_NilDiffInfoReturnsError(t *testing.T) {

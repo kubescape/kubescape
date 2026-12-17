@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -258,7 +259,7 @@ func validateDiffOutputSafety(outputFile, baseFile, headFile string) error {
 	if outputFile == "" {
 		return nil
 	}
-	destInfo, err := os.Stat(outputFile)
+	destInfo, err := statDiffOutputDestination(outputFile)
 	if err != nil {
 		// If the destination file does not exist (or cannot be stat-ed as an existing file),
 		// it cannot overwrite the input reports. Any path or creation errors are left to
@@ -284,4 +285,118 @@ func validateDiffOutputSafety(outputFile, baseFile, headFile string) error {
 		}
 	}
 	return nil
+}
+
+// statDiffOutputDestination inspects the file that printer.GetWriterNoFallback
+// will actually open after creating missing parent directories. When an
+// intermediate segment does not exist yet and is followed by "..", direct
+// os.Stat returns ENOENT even though MkdirAll + OpenFile will resolve the
+// traversal onto an existing report file.
+func statDiffOutputDestination(outputFile string) (os.FileInfo, error) {
+	info, err := os.Stat(outputFile)
+	if !isDiffNotExistError(err) {
+		return info, err
+	}
+	resolved, resolveErr := resolveEffectiveDiffOutputPath(outputFile)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+	return os.Stat(resolved)
+}
+
+// resolveEffectiveDiffOutputPath resolves outputFile segment-by-segment using
+// filesystem semantics for existing components (including symlinks) while
+// collapsing ".." across nonexistent virtual parent segments that MkdirAll
+// would create before opening the target file.
+func resolveEffectiveDiffOutputPath(outputFile string) (string, error) {
+	realPath, rest, err := resolveDiffBaseAnchor(outputFile)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(realPath); err == nil {
+		realPath = resolved
+	} else if !isDiffNotExistError(err) {
+		return "", err
+	}
+
+	segments := strings.FieldsFunc(rest, isDiffPathSeparatorRune)
+	virtual := make([]string, 0)
+	for i, seg := range segments {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(virtual) > 0 {
+				virtual = virtual[:len(virtual)-1]
+				continue
+			}
+			parent := filepath.Join(realPath, "..")
+			if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+				realPath = resolved
+			} else if isDiffNotExistError(err) {
+				realPath = parent
+			} else {
+				return "", err
+			}
+			continue
+		}
+		if len(virtual) > 0 {
+			virtual = append(virtual, seg)
+			continue
+		}
+		candidate := filepath.Join(realPath, seg)
+		if _, err := os.Lstat(candidate); err != nil {
+			if isDiffNotExistError(err) {
+				virtual = append(virtual, seg)
+				continue
+			}
+			return "", err
+		}
+		resolved, err := filepath.EvalSymlinks(candidate)
+		if err == nil {
+			realPath = resolved
+			continue
+		}
+		if isDiffNotExistError(err) {
+			// Preserve dangling symlinks so os.Stat observes the unresolved target.
+			return filepath.Join(append([]string{candidate}, segments[i+1:]...)...), nil
+		}
+		return "", err
+	}
+	return filepath.Join(append([]string{realPath}, virtual...)...), nil
+}
+
+func resolveDiffBaseAnchor(outputFile string) (string, string, error) {
+	vol := filepath.VolumeName(outputFile)
+	rest := outputFile[len(vol):]
+	if vol != "" {
+		if len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+			return vol + string(filepath.Separator), strings.TrimLeftFunc(rest, isDiffPathSeparatorRune), nil
+		}
+		base, err := filepath.Abs(vol + ".")
+		if err != nil {
+			return "", "", err
+		}
+		return base, rest, nil
+	}
+	if len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+		base, err := filepath.Abs(string(filepath.Separator))
+		if err != nil {
+			return "", "", err
+		}
+		return base, strings.TrimLeftFunc(rest, isDiffPathSeparatorRune), nil
+	}
+	base, err := os.Getwd()
+	if err != nil {
+		return "", "", err
+	}
+	return base, rest, nil
+}
+
+func isDiffNotExistError(err error) bool {
+	return err != nil && (os.IsNotExist(err) || errors.Is(err, fs.ErrNotExist))
+}
+
+func isDiffPathSeparatorRune(r rune) bool {
+	return r == '/' || r == os.PathSeparator
 }
