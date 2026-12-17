@@ -75,6 +75,21 @@ type ConfigObj struct {
 	CloudAPIURL         string `json:"cloudAPIURL,omitempty"`
 	AccessKey           string `json:"accessKey,omitempty"`
 	ExplicitClusterName bool   `json:"-"`
+
+	// savedClusterName is the explicitly configured name that overrideClusterName
+	// replaced for the current run. It is what gets written back to the file.
+	savedClusterName string
+}
+
+// overrideClusterName sets the cluster name for the current run only. A name
+// loaded from the configuration file is kept aside, so that saving the
+// configuration later does not replace it with the name of this run.
+func (co *ConfigObj) overrideClusterName(name string) {
+	if co.ExplicitClusterName {
+		co.savedClusterName = co.ClusterName
+		co.ExplicitClusterName = false
+	}
+	co.ClusterName = name
 }
 
 // Config - convert ConfigObj to config file
@@ -166,9 +181,9 @@ func NewLocalConfig(accountID, accessKey, clusterName, customClusterName string)
 
 	// If a custom cluster name is provided then set that name, else use the cluster's original name
 	if customClusterName != "" {
-		lc.configObj.ClusterName = AdoptClusterName(customClusterName)
+		lc.configObj.overrideClusterName(AdoptClusterName(customClusterName))
 	} else if clusterName != "" {
-		lc.configObj.ClusterName = AdoptClusterName(clusterName) // override config clusterName
+		lc.configObj.overrideClusterName(AdoptClusterName(clusterName)) // override config clusterName
 	}
 
 	return lc
@@ -295,15 +310,15 @@ func NewClusterConfig(ctx context.Context, k8s *k8sinterface.KubernetesApi, acco
 
 	// If a custom cluster name is provided then set that name, else use the cluster's original name
 	if customClusterName != "" {
-		c.configObj.ClusterName = AdoptClusterName(customClusterName)
+		c.configObj.overrideClusterName(AdoptClusterName(customClusterName))
 	} else if clusterName != "" {
-		c.configObj.ClusterName = AdoptClusterName(clusterName) // override config clusterName
+		c.configObj.overrideClusterName(AdoptClusterName(clusterName)) // override config clusterName
 	}
 
 	if c.configObj.ClusterName == "" {
 		c.configObj.ClusterName = AdoptClusterName(k8sinterface.GetContextName())
 	} else { // override the cluster name if it has unwanted characters
-		c.configObj.ClusterName = AdoptClusterName(c.configObj.ClusterName)
+		c.configObj.overrideClusterName(AdoptClusterName(c.configObj.ClusterName))
 	}
 	initializeCloudAPI(c)
 	return c
@@ -452,14 +467,15 @@ var configMarshal = func(v any) ([]byte, error) {
 	return json.MarshalIndent(v, "", "  ") //nolint:gosec,nolintlint // G117: AccessKey is intentionally persisted to the local config file
 }
 
-// marshalConfigObj serializes co for persistence, stripping ClusterName from a
-// snapshot unless it was explicitly configured, because auto-derived runtime
-// cluster contexts must not be saved to the configuration file. Serializing the
+// marshalConfigObj serializes co for persistence. Unless ClusterName was
+// explicitly configured, the snapshot gets the name that was saved before this
+// run overrode it, or none, because auto-derived runtime cluster contexts must
+// not be saved to the configuration file. Serializing the
 // snapshot keeps the shared runtime config unchanged for concurrent readers.
 func marshalConfigObj(co *ConfigObj) ([]byte, error) {
 	snapshot := *co
 	if !snapshot.ExplicitClusterName {
-		snapshot.ClusterName = ""
+		snapshot.ClusterName = snapshot.savedClusterName
 	}
 	return configMarshal(&snapshot)
 }
