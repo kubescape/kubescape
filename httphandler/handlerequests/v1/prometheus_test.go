@@ -723,7 +723,9 @@ func TestMetrics_ContentTypeAndErrorResponses(t *testing.T) {
 		defer func(o scanner) { scanImpl = o }(scanImpl)
 		scanImpl = func(_ context.Context, scanInfo *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
 			resolved, _ := printer.ResolveOutputFile(printer.PrometheusFormat, scanInfo.Output, "")
-			require.NoError(t, os.WriteFile(resolved, []byte("# HELP kubescape_score score\nkubescape_score 100\n"), 0o600))
+			if err := os.WriteFile(resolved, []byte("# HELP kubescape_score score\nkubescape_score 100\n"), 0o600); err != nil {
+				return nil, err
+			}
 			return nil, nil
 		}
 
