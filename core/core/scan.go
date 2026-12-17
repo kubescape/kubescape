@@ -1223,6 +1223,7 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	// VAP policy labels carry original control IDs, so reconcile them before
 	// --hide or encryption rekeys summary controls.
 	resultsHandling.PrepareVAPReport()
+	resultsHandling.PrepareWebhookReport(scanInfo)
 	// Scenario evaluation must observe real resource identities. Keep it after
 	// every collector/analyzer (and optional image scan) has finished, but
 	// before --hide or encryption mutates the shared posture session.

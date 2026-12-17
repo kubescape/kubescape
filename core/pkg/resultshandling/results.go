@@ -38,6 +38,7 @@ type ResultsHandler struct {
 	// this immutable report to renderers.
 	attackScenarioReport *attackscenario.Report
 	vapPrepared          bool
+	webhookPrepared      bool
 	scanError            error
 }
 
@@ -88,6 +89,7 @@ func (rh *ResultsHandler) SetData(data *cautils.OPASessionObj) {
 	if rh.ScanData != data {
 		rh.attackScenarioReport = nil
 		rh.vapPrepared = false
+		rh.webhookPrepared = false
 	}
 	rh.ScanData = data
 }
@@ -337,9 +339,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 
 	rh.PrepareVAPReport()
 
-	if rh.ScanData != nil {
-		rh.ScanData.WebhookCoverage = buildWebhookCoverage(rh.ScanData, scanInfo)
-	}
+	rh.PrepareWebhookReport(scanInfo)
 
 	// The report was evaluated from the complete scan session before any
 	// anonymizer could mutate ScanData. Every renderer receives that same
@@ -494,7 +494,7 @@ func (rh *ResultsHandler) PrepareVAPReport() {
 	// Refine that coarse per-control Bound signal with per-resource
 	// binding-scope matching before severity filtering narrows which
 	// resources/controls are considered.
-	failing := vapreconcile.CollectFailingResourcesByControlFromCatalog(summary, rh.ScanData.ResourcesResult, rh.ScanData.GetCatalog())
+	failing := rh.ScanData.CollectFailingVAPResources(summary)
 	namespaceLabels := vapreconcile.CollectNamespaceLabelsFromCatalog(rh.ScanData.GetCatalog())
 	rh.ScanData.VAPCoverage = vapreconcile.BuildCoverage(rh.ScanData.VAPPolicies, rh.ScanData.VAPBindings, failing, namespaceLabels)
 }
