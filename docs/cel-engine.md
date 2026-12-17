@@ -414,6 +414,13 @@ A policy that fails to load is what marks the whole control skipped.
 - reading VAP resources already deployed to a live cluster
 - policies using `authorizer` or `request.userInfo`
 
+## Converting a control
+
+The migration of an individual regolibrary control to CEL is tracked by
+[#2002](https://github.com/kubescape/kubescape/issues/2002); the procedure,
+the parity criteria and the per-control log live in
+[`cel-conversion.md`](cel-conversion.md).
+
 ## Related
 
 - [#2001](https://github.com/kubescape/kubescape/issues/2001) tracks the engine
