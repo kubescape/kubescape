@@ -164,6 +164,48 @@ func TestUpdateResults_ExceptionAuditCountsManualControlMatch(t *testing.T) {
 	assert.Equal(t, apis.StatusPassed, ctrl.GetStatus().Status(), "sanity check: the exception did actually suppress the manual control")
 }
 
+func TestUpdateResults_ExceptionAuditIncludesRepresentedChild(t *testing.T) {
+	const controlID = "C-0001"
+	parent := mustWorkload(t, `{"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"parent","namespace":"demo"}}`)
+	child := mustWorkload(t, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"child","namespace":"demo"}}`)
+	session := cautils.NewOPASessionObjMock()
+	session.AuditExceptions = true
+	session.Exceptions = []armotypes.PostureExceptionPolicy{auditException("shared-fixture", controlID, nil)}
+	session.ControllerCandidates = map[string]string{child.GetID(): parent.GetID()}
+	session.Report.SummaryDetails.Controls = reportsummary.ControlSummaries{controlID: {ControlID: controlID}}
+	for _, resource := range []workloadinterface.IMetadata{parent, child} {
+		session.SetResource(resource)
+		session.ResourcesResult[resource.GetID()] = resourcesresults.Result{
+			ResourceID: resource.GetID(),
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+				ControlID:               controlID,
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{Name: "fixture-rule", Status: apis.StatusFailed}},
+			}},
+		}
+	}
+	processor := &OPAProcessor{OPASessionObj: session}
+	processor.AllPolicies = &cautils.Policies{Controls: map[string]reporthandling.Control{controlID: {ControlID: controlID}}}
+	processor.updateResults(context.Background())
+
+	require.Len(t, processor.ResourcesResult, 1)
+	require.Contains(t, processor.ResourcesResult, parent.GetID())
+	_, childStillInCatalog := processor.GetResource(child.GetID())
+	require.False(t, childStillInCatalog)
+	summary := processor.Report.SummaryDetails.Controls[controlID]
+	count := summary.StatusCounters.PassedResources + summary.StatusCounters.FailedResources + summary.StatusCounters.SkippedResources
+	require.NotNil(t, processor.ExceptionAudit)
+	require.Len(t, processor.ExceptionAudit.Items, 1)
+	item := processor.ExceptionAudit.Items[0]
+	var auditIDs []string
+	for _, entry := range item.MatchedResources {
+		auditIDs = append(auditIDs, entry.ResourceID)
+	}
+	t.Logf("compliance count: %d; audit count: %d; audit resources: %v", count, item.MatchCount, auditIDs)
+	assert.Equal(t, 1, count)
+	assert.Equal(t, 2, item.MatchCount)
+	assert.ElementsMatch(t, []string{parent.GetID(), child.GetID()}, auditIDs)
+}
+
 func TestBuildExceptionAuditTreatsRegexControlAsValid(t *testing.T) {
 	regexException := auditException("regex-exception", "C-000[12]", nil)
 
