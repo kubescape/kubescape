@@ -570,6 +570,7 @@ func TestDeleteCachedConfig_SelectiveKeyDeletion(t *testing.T) {
 			keys: []string{"account"},
 			wantConfig: func(initial cautils.ConfigObj) cautils.ConfigObj {
 				initial.AccountID = ""
+				initial.AccessKey = ""
 				return initial
 			},
 		},
@@ -578,6 +579,7 @@ func TestDeleteCachedConfig_SelectiveKeyDeletion(t *testing.T) {
 			keys: []string{"account_id"},
 			wantConfig: func(initial cautils.ConfigObj) cautils.ConfigObj {
 				initial.AccountID = ""
+				initial.AccessKey = ""
 				return initial
 			},
 		},
@@ -586,6 +588,7 @@ func TestDeleteCachedConfig_SelectiveKeyDeletion(t *testing.T) {
 			keys: []string{"ACCOUNT-ID"},
 			wantConfig: func(initial cautils.ConfigObj) cautils.ConfigObj {
 				initial.AccountID = ""
+				initial.AccessKey = ""
 				return initial
 			},
 		},
@@ -602,6 +605,7 @@ func TestDeleteCachedConfig_SelectiveKeyDeletion(t *testing.T) {
 			keys: []string{"Account"},
 			wantConfig: func(initial cautils.ConfigObj) cautils.ConfigObj {
 				initial.AccountID = ""
+				initial.AccessKey = ""
 				return initial
 			},
 		},

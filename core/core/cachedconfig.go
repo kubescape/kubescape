@@ -165,6 +165,12 @@ func (ks *Kubescape) DeleteCachedConfig(deleteConfig *metav1.DeleteConfig) error
 		normalizedKey := getNormalizedKey(key)
 		switch normalizedKey {
 		case "accountid":
+			if configObj.AccessKey != "" {
+				// The cached access key is bound to the deleted account; keeping it
+				// would pair it with the next account ID that gets configured.
+				logger.L().Warning(fmt.Sprintf("the cached access key belonged to the deleted account %q and was removed", configObj.AccountID))
+				configObj.AccessKey = ""
+			}
 			configObj.AccountID = ""
 		case "clustername":
 			configObj.ClusterName = ""
