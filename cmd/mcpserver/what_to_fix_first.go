@@ -533,6 +533,14 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 			}
 		}
 		pair := newReportPair(m.Spec.Payload.Matches, fullIndex)
+
+		filteredUpstreams := map[[5]string][]string{}
+		for _, match := range m.Spec.Payload.Matches {
+			key := loadedKey(match)
+			for _, upstream := range match.Artifact.Upstreams {
+				filteredUpstreams[key] = append(filteredUpstreams[key], upstream.Name)
+			}
+		}
 		// A package only the full report has is not loaded only if the filtered
 		// report was made from a profile that had finished learning. Completion
 		// "complete" alone does not say that: node-agent sets it as soon as it
@@ -548,6 +556,11 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 			state, reason := pair.loadedState(match, notLoaded)
 			if f, ok := findingFromMatch(match, minSeverity, container, state); ok {
 				f.LoadedReason = reason
+				for _, upstream := range filteredUpstreams[loadedKey(match)] {
+					if !slices.Contains(f.Upstreams, upstream) {
+						f.Upstreams = append(f.Upstreams, upstream)
+					}
+				}
 				out[w] = append(out[w], f)
 			}
 		}
@@ -688,6 +701,9 @@ func findingFromMatch(match storagev1beta1.Match, minSeverity vulnexposure.Sever
 		Fixable:   vulnexposure.FixAvailable(match.Vulnerability),
 		Loaded:    loaded,
 		Container: container,
+	}
+	for _, upstream := range match.Artifact.Upstreams {
+		f.Upstreams = append(f.Upstreams, upstream.Name)
 	}
 	if f.Fixable {
 		f.FixedIn = strings.Join(match.Vulnerability.Fix.Versions, ", ")
