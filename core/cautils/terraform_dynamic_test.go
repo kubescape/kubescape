@@ -253,6 +253,9 @@ func TestTerraformDirectoryDynamicControlDependencies(t *testing.T) {
 		{"coalesce unused null fallback", `coalesce(true, try(var.enabled, null)) ? [1] : []`, false, true},
 		// A typed null still contributes its type: without var.enabled the result is "true", a string.
 		{"coalesce typed null fallback type", `coalesce(true, try(var.enabled, tostring(null))) ? [1] : []`, true, false},
+		// The inner typed null makes the inner result a string once var.enabled is supplied, and the outer result "true".
+		{"coalesce nested skipped argument type", `coalesce(true, try(coalesce(tostring(null), var.enabled), false)) == true ? [1] : []`, true, false},
+		{"coalesce nested untyped null", `coalesce(true, try(coalesce(null, var.enabled), false)) == true ? [1] : []`, false, true},
 		// The skipped string makes the result a string whether or not var.enabled is supplied.
 		{"coalesce skipped argument type", `coalesce(tostring(null), 1, try(var.enabled, null)) == "1" ? [1] : []`, false, true},
 		{"coalesce unused local boolean", `coalesce(true, local.boolean) ? [1] : []`, false, true},

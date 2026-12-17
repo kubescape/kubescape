@@ -125,13 +125,22 @@ func (c *terraformReferenceChecker) expressionType(expr hcl.Expression, ctx *hcl
 			result := cty.NilType
 			for _, arg := range e.Args {
 				constant := len(arg.Variables()) == 0 && !hasUnavailableTerraformFunctions(arg, ctx)
+				candidate := cty.NilType
+				skipped := false
 				if constant {
 					value, diags := c.expressionValue(arg, ctx)
-					if diags.HasErrors() || (e.Name == "coalesce" && (value.IsNull() || (value.Type() == cty.String && value.AsString() == ""))) {
+					if diags.HasErrors() {
 						continue
 					}
+					if e.Name == "coalesce" && (value.IsNull() || (value.Type() == cty.String && value.AsString() == "")) {
+						// coalesce skips this value but, as in evaluateCoalesce, its type still counts.
+						candidate = terraformCoalesceArgumentType(value)
+						skipped = true
+					}
 				}
-				candidate := c.expressionType(arg, ctx)
+				if !skipped {
+					candidate = c.expressionType(arg, ctx)
+				}
 				if candidate != cty.NilType {
 					if result != cty.NilType && !result.Equals(candidate) {
 						return cty.DynamicPseudoType
