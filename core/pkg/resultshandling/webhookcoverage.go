@@ -9,6 +9,16 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
 )
 
+// PrepareWebhookReport matches the original labels and namespaces once, before
+// the anonymizer maps them. Later printers must reuse these match decisions.
+func (rh *ResultsHandler) PrepareWebhookReport(scanInfo *cautils.ScanInfo) {
+	if rh == nil || rh.ScanData == nil || rh.webhookPrepared {
+		return
+	}
+	rh.webhookPrepared = true
+	rh.ScanData.WebhookCoverage = buildWebhookCoverage(rh.ScanData, scanInfo)
+}
+
 // BuildWebhookCoverage runs the resources collected in scanData through the
 // admission webhook matcher, exactly as HandleResults does, so a caller that
 // does not go through HandleResults (such as the MCP server) gets the same

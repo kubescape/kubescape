@@ -38,6 +38,7 @@ type ResultsHandler struct {
 	// this immutable report to renderers.
 	attackScenarioReport *attackscenario.Report
 	vapPrepared          bool
+	webhookPrepared      bool
 	scanError            error
 }
 
@@ -88,6 +89,7 @@ func (rh *ResultsHandler) SetData(data *cautils.OPASessionObj) {
 	if rh.ScanData != data {
 		rh.attackScenarioReport = nil
 		rh.vapPrepared = false
+		rh.webhookPrepared = false
 	}
 	rh.ScanData = data
 }
@@ -337,9 +339,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 
 	rh.PrepareVAPReport()
 
-	if rh.ScanData != nil {
-		rh.ScanData.WebhookCoverage = buildWebhookCoverage(rh.ScanData, scanInfo)
-	}
+	rh.PrepareWebhookReport(scanInfo)
 
 	// The report was evaluated from the complete scan session before any
 	// anonymizer could mutate ScanData. Every renderer receives that same

@@ -10,7 +10,6 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
-	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
 	reportv2 "github.com/kubescape/opa-utils/reporthandling/v2"
@@ -20,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 )
@@ -63,11 +63,31 @@ func TestControllerChildReviewReport(t *testing.T) {
 						&unstructured.Unstructured{Object: sibling.GetObject()},
 					}
 				}
-				client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), objects...)
+				admissionGV := schema.GroupVersion{Group: "admissionregistration.k8s.io", Version: "v1"}
+				if scope == "admission-inputs" {
+					objects = append(objects, &unstructured.Unstructured{Object: map[string]any{
+						"apiVersion": admissionGV.String(),
+						"kind":       "ValidatingAdmissionPolicy",
+						"metadata":   map[string]any{"name": "fixture"},
+					}})
+				}
+				client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+					{Version: "v1", Resource: "pods"}:                             "PodList",
+					{Version: "v1", Resource: "replicationcontrollers"}:           "ReplicationControllerList",
+					admissionGV.WithResource("validatingadmissionpolicies"):       "ValidatingAdmissionPolicyList",
+					admissionGV.WithResource("validatingadmissionpolicybindings"): "ValidatingAdmissionPolicyBindingList",
+					admissionGV.WithResource("validatingwebhookconfigurations"):   "ValidatingWebhookConfigurationList",
+					admissionGV.WithResource("mutatingwebhookconfigurations"):     "MutatingWebhookConfigurationList",
+				}, objects...)
 				typed := kubefake.NewClientset()
 				typed.Resources = []*metav1.APIResourceList{{GroupVersion: "v1", APIResources: []metav1.APIResource{
 					{Name: "pods", Kind: "Pod", Namespaced: true, Verbs: metav1.Verbs{"list"}},
 					{Name: "replicationcontrollers", Kind: "ReplicationController", Namespaced: true, Verbs: metav1.Verbs{"get", "list"}},
+				}}, {GroupVersion: admissionGV.String(), APIResources: []metav1.APIResource{
+					{Name: "validatingadmissionpolicies", Kind: "ValidatingAdmissionPolicy", Verbs: metav1.Verbs{"list"}},
+					{Name: "validatingadmissionpolicybindings", Kind: "ValidatingAdmissionPolicyBinding", Verbs: metav1.Verbs{"list"}},
+					{Name: "validatingwebhookconfigurations", Kind: "ValidatingWebhookConfiguration", Verbs: metav1.Verbs{"list"}},
+					{Name: "mutatingwebhookconfigurations", Kind: "MutatingWebhookConfiguration", Verbs: metav1.Verbs{"list"}},
 				}}}
 				handler := resourcehandler.NewK8sResourceHandler(ctx, &k8sinterface.KubernetesApi{KubernetesClient: typed, DynamicClient: client, DiscoveryClient: typed.Discovery(), Context: ctx}, nil, nil, "test")
 				info := &cautils.ScanInfo{IncludeNamespaces: "default"}
@@ -93,19 +113,11 @@ func TestControllerChildReviewReport(t *testing.T) {
 				progress := cautils.NewProgressHandler("")
 				if mode == "eager" {
 					require.NoError(t, resourcehandler.CollectResources(ctx, handler, session, info))
-					session.WebhookConfigurations = &webhookcoverage.Collection{}
-					if scope == "admission-inputs" {
-						session.VAPPolicies = []unstructured.Unstructured{{}}
-					}
 					processor := NewOPAProcessor(session, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
 					require.NoError(t, processor.ProcessRulesListener(ctx, progress))
 				} else {
 					batches, failures, count, err := handler.StreamResourcesBatches(ctx, session, info)
 					require.NoError(t, err)
-					session.WebhookConfigurations = &webhookcoverage.Collection{}
-					if scope == "admission-inputs" {
-						session.VAPPolicies = []unstructured.Unstructured{{}}
-					}
 					processor := NewOPAProcessor(session, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
 					require.NoError(t, processor.ProcessWithStreaming(ctx, batches, failures, progress, count))
 				}

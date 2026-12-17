@@ -25,6 +25,9 @@ func applyWithTransformer(
 	// VAP reconciliation joins original policy controlId labels to summary
 	// control IDs, so it must run before anonymization rekeys them.
 	resultsHandler.PrepareVAPReport()
+	// The scanner prepares matching with its scan options. Standalone callers
+	// can still preserve the decisions, with completeness left unknown.
+	resultsHandler.PrepareWebhookReport(nil)
 
 	mapping := NewMapping()
 
