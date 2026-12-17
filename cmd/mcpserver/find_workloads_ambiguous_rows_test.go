@@ -51,9 +51,16 @@ func TestFindWorkloadsByPackageMarksRowsWithAmbiguousExcludedFindings(t *testing
 	// Printed with -v, so the same command shows the response on any branch.
 	t.Logf("response: %s", toolResultText(t, result))
 	var out struct {
-		Items []map[string]any `json:"items"`
+		Note     string           `json:"note"`
+		Warnings []string         `json:"warnings"`
+		Items    []map[string]any `json:"items"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &out))
+	assert.Equal(t, findWorkloadsByPackageNote, out.Note)
+	assert.Contains(t, out.Note, "warnings")
+	assert.Contains(t, out.Note, "ambiguous_findings_excluded")
+	assert.Contains(t, out.Note, "might belong")
+	assert.NotEmpty(t, out.Warnings)
 	rows := map[string]map[string]any{}
 	for _, item := range out.Items {
 		rows[item["name"].(string)] = item
