@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/go-logger/prettylogger"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
@@ -789,4 +792,74 @@ func TestViewCachedConfig_EmptyTextSaysNothingIsSet(t *testing.T) {
 		require.NoError(t, ks.ViewCachedConfig(&metav1.ViewConfig{Writer: &output}))
 		assert.Equal(t, "clusterName: dev\n", output.String())
 	})
+}
+
+func TestDeleteCachedConfig_ReportsRemovalOnlyAfterPersist(t *testing.T) {
+	const warning = "was removed"
+	const accountID = "test-account"
+	const accessKey = "synthetic-key"
+
+	for _, tc := range []struct {
+		name       string
+		keys       []string
+		blockWrite bool
+	}{
+		{name: "invalid mixed keys", keys: []string{"accountID", "invalid_key"}},
+		{name: "failed write", keys: []string{"accountID"}, blockWrite: true},
+		{name: "successful write", keys: []string{"accountID"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateCachedConfigTest(t)
+			ks := NewKubescape(context.Background())
+			require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{Account: accountID, AccessKey: accessKey}))
+			originalLogger := logger.L().LoggerName()
+			originalLevel := logger.L().GetLevel()
+			originalWriter := logger.L().GetWriter()
+			logger.InitLogger(prettylogger.LoggerName)
+			t.Cleanup(func() {
+				logger.InitLogger(originalLogger)
+				_ = logger.L().SetLevel(originalLevel)
+				logger.L().SetWriter(originalWriter)
+			})
+			require.NoError(t, logger.L().SetLevel(helpers.WarningLevel.String()))
+			logFile, err := os.CreateTemp(t.TempDir(), "delete-warning")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = logFile.Close() })
+			logger.L().SetWriter(logFile)
+
+			if tc.blockWrite {
+				// Block an atomic rename after loading the original config.
+				// A directory at the destination fails even when run as root.
+				tenant := cautils.NewLocalConfigFromCache()
+				blockedStore := t.TempDir()
+				err = deleteCachedConfigKeys(tenant.GetConfigObj(), tc.keys, func() error {
+					originalStore := getter.DefaultLocalStore
+					getter.DefaultLocalStore = blockedStore
+					defer func() { getter.DefaultLocalStore = originalStore }()
+					require.NoError(t, os.Mkdir(cautils.ConfigFileFullPath(), 0o700))
+					return tenant.UpdateCachedConfig()
+				})
+				var linkErr *os.LinkError
+				require.ErrorAs(t, err, &linkErr)
+				require.Equal(t, "rename", linkErr.Op)
+			} else {
+				err = ks.DeleteCachedConfig(&metav1.DeleteConfig{Keys: tc.keys})
+			}
+			got, readErr := os.ReadFile(logFile.Name())
+			require.NoError(t, readErr)
+			persisted := readPersistedConfig(t)
+			switch tc.name {
+			case "successful write":
+				require.NoError(t, err)
+				require.Contains(t, string(got), warning)
+				require.Empty(t, persisted.AccountID)
+				require.Empty(t, persisted.AccessKey)
+			default:
+				require.Error(t, err)
+				require.NotContains(t, string(got), warning)
+				require.Equal(t, accountID, persisted.AccountID)
+				require.Equal(t, accessKey, persisted.AccessKey)
+			}
+		})
+	}
 }
