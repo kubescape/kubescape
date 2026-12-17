@@ -86,15 +86,40 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 			line = r.Source.Line
 		}
 
+		type violationGroupKey struct {
+			check     string
+			container string
+			level     pss.Level
+		}
+		type violationGroup struct {
+			check     string
+			container string
+			level     pss.Level
+			details   []string
+		}
+		order := make([]violationGroupKey, 0, len(r.Violations))
+		groups := make(map[violationGroupKey]*violationGroup, len(r.Violations))
 		for _, v := range r.Violations {
+			k := violationGroupKey{check: v.Check, container: v.Container, level: v.Level}
+			g, ok := groups[k]
+			if !ok {
+				g = &violationGroup{check: v.Check, container: v.Container, level: v.Level}
+				groups[k] = g
+				order = append(order, k)
+			}
+			g.details = append(g.details, v.Description)
+		}
+
+		for _, k := range order {
+			g := groups[k]
 			issues = append(issues, pssCodeQualityIssue{
 				Type:        gitLabCodeQualityType,
-				CheckName:   fmt.Sprintf("pss/%s/%s", targetLevel, v.Check),
-				Description: buildCodeQualityDescription(targetLevel, identity, v),
-				Content:     pssCodeQualityContent{Body: buildCodeQualityBody(targetLevel, identity, v)},
+				CheckName:   fmt.Sprintf("pss/%s/%s", targetLevel, g.check),
+				Description: buildCodeQualityDescription(targetLevel, identity, g.check, g.container, g.details),
+				Content:     pssCodeQualityContent{Body: buildCodeQualityBody(targetLevel, identity, g.check, g.container, g.level, g.details)},
 				Categories:  []string{gitLabCodeQualityCategory},
-				Severity:    pssCodeQualitySeverity(v.Level),
-				Fingerprint: pssCodeQualityFingerprint(targetLevel, v.Check, identity, v.Container, filePath),
+				Severity:    pssCodeQualitySeverity(g.level),
+				Fingerprint: pssCodeQualityFingerprint(targetLevel, g.check, identity, g.container, filePath, g.level.String()),
 				EngineName:  gitLabCodeQualityEngine,
 				Location: pssCodeQualityLocation{
 					Path:  filePath,
@@ -107,24 +132,32 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 	return issues, nil
 }
 
-func buildCodeQualityDescription(targetLevel, identity string, v pss.Violation) string {
-	if v.Container != "" {
-		return fmt.Sprintf("PSS %s (%s): %s (container %s) - %s", targetLevel, v.Check, identity, v.Container, v.Description)
+func buildCodeQualityDescription(targetLevel, identity, check, container string, details []string) string {
+	detail := strings.Join(details, "; ")
+	if container != "" {
+		return fmt.Sprintf("PSS %s (%s): %s (container %s) - %s", targetLevel, check, identity, container, detail)
 	}
-	return fmt.Sprintf("PSS %s (%s): %s - %s", targetLevel, v.Check, identity, v.Description)
+	return fmt.Sprintf("PSS %s (%s): %s - %s", targetLevel, check, identity, detail)
 }
 
-func buildCodeQualityBody(targetLevel, identity string, v pss.Violation) string {
+func buildCodeQualityBody(targetLevel, identity, check, container string, level pss.Level, details []string) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "**Workload:** `%s`\n\n", identity)
 	fmt.Fprintf(&sb, "**Target Level:** %s\n\n", targetLevel)
-	fmt.Fprintf(&sb, "**Violation Level:** %s\n\n", v.Level.String())
-	if v.Container != "" {
-		fmt.Fprintf(&sb, "**Container:** `%s`\n\n", v.Container)
+	fmt.Fprintf(&sb, "**Violation Level:** %s\n\n", level.String())
+	if container != "" {
+		fmt.Fprintf(&sb, "**Container:** `%s`\n\n", container)
 	}
-	fmt.Fprintf(&sb, "**Check:** %s\n\n", v.Check)
-	fmt.Fprintf(&sb, "**Details:** %s", v.Description)
-	return sb.String()
+	fmt.Fprintf(&sb, "**Check:** %s\n\n", check)
+	if len(details) == 1 {
+		fmt.Fprintf(&sb, "**Details:** %s", details[0])
+		return sb.String()
+	}
+	fmt.Fprintf(&sb, "**Details:**\n")
+	for _, d := range details {
+		fmt.Fprintf(&sb, "- %s\n", d)
+	}
+	return strings.TrimRight(sb.String(), "\n")
 }
 
 func pssCodeQualitySeverity(level pss.Level) string {
@@ -179,8 +212,8 @@ func resolveRealPath(p string) string {
 	}
 }
 
-func pssCodeQualityFingerprint(targetLevel, check, identity, container, filePath string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s",
-		targetLevel, check, identity, container, filePath)))
+func pssCodeQualityFingerprint(targetLevel, check, identity, container, filePath, violationLevel string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s",
+		targetLevel, check, identity, container, filePath, violationLevel)))
 	return hex.EncodeToString(sum[:])
 }

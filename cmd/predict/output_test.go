@@ -807,6 +807,89 @@ func TestPSSCodeQualityFingerprint_StableAcrossDescriptionChanges(t *testing.T) 
 	assert.NotEqual(t, port80[0].Fingerprint, otherIssues[0].Fingerprint)
 }
 
+func TestPSSCodeQualityFingerprint_AggregatesMultipleViolations(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	res := pss.NamespaceResult{
+		TargetLevel:      pss.Restricted,
+		TotalWorkloads:   1,
+		FailingWorkloads: 1,
+		Results: []pss.WorkloadResult{
+			{
+				Kind:     "Pod",
+				Name:     "app",
+				PassesAt: pss.Privileged,
+				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 10},
+				Violations: []pss.Violation{
+					{
+						Check:       "HostPorts",
+						Container:   "web",
+						Level:       pss.Baseline,
+						Description: `pod "app" binds hostPort 80`,
+					},
+					{
+						Check:       "HostPorts",
+						Container:   "web",
+						Level:       pss.Baseline,
+						Description: `pod "app" binds hostPort 443`,
+					},
+				},
+			},
+		},
+	}
+
+	issues, err := buildGitLabCodeQualityIssues(res)
+	require.NoError(t, err)
+	require.Len(t, issues, 1)
+	assert.Contains(t, issues[0].Description, "hostPort 80")
+	assert.Contains(t, issues[0].Description, "hostPort 443")
+	assert.Contains(t, issues[0].Content.Body, "hostPort 80")
+	assert.Contains(t, issues[0].Content.Body, "hostPort 443")
+
+	changed := res
+	changed.Results = []pss.WorkloadResult{{
+		Kind:     "Pod",
+		Name:     "app",
+		PassesAt: pss.Privileged,
+		Source:   &pss.Source{File: "manifests/pod.yaml", Line: 10},
+		Violations: []pss.Violation{
+			{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 8080`},
+			{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 8443`},
+		},
+	}}
+	changedIssues, err := buildGitLabCodeQualityIssues(changed)
+	require.NoError(t, err)
+	require.Len(t, changedIssues, 1)
+	assert.Equal(t, issues[0].Fingerprint, changedIssues[0].Fingerprint)
+}
+
+func TestPSSCodeQualityFingerprint_DistinguishesViolationLevel(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	res := pss.NamespaceResult{
+		TargetLevel:      pss.Restricted,
+		TotalWorkloads:   1,
+		FailingWorkloads: 1,
+		Results: []pss.WorkloadResult{
+			{
+				Kind:     "Pod",
+				Name:     "app",
+				PassesAt: pss.Privileged,
+				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 10},
+				Violations: []pss.Violation{
+					{Check: "SomeCheck", Container: "web", Level: pss.Baseline, Description: "baseline detail"},
+					{Check: "SomeCheck", Container: "web", Level: pss.Restricted, Description: "restricted detail"},
+				},
+			},
+		},
+	}
+
+	issues, err := buildGitLabCodeQualityIssues(res)
+	require.NoError(t, err)
+	require.Len(t, issues, 2)
+	assert.NotEqual(t, issues[0].Fingerprint, issues[1].Fingerprint)
+}
+
 // TestWriteSARIF verifies SARIF report generation for sample prediction results.
 func TestWriteSARIF(t *testing.T) {
 	res := sampleResult()
