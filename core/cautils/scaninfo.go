@@ -947,11 +947,7 @@ func (scanInfo *ScanInfo) getScanningContext(input string) ScanningContext {
 		return ContextDir
 	}
 
-	if !filepath.IsAbs(input) { // parse path
-		if o, err := os.Getwd(); err == nil {
-			input = filepath.Join(o, input)
-		}
-	}
+	input = getAbsPath(input)
 
 	// local git repo. A glob is probed through the directory it reads from: on
 	// Windows a path containing '*' cannot be opened, so go-git cannot walk up from it.
@@ -1133,11 +1129,16 @@ func getHostname() string {
 	return ""
 }
 
+// getAbsPath returns p as an absolute path, resolved the way the OS opens it.
+// On Windows, \dir\f.yaml starts at the root of the current drive and
+// C:f.yaml at drive C's current directory: neither is absolute, but joining
+// them to the working directory names a path that does not exist.
 func getAbsPath(p string) string {
-	if !filepath.IsAbs(p) { // parse path
-		if o, err := os.Getwd(); err == nil {
-			return filepath.Join(o, p)
-		}
+	if filepath.IsAbs(p) {
+		return p
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
 	}
 	return p
 }
