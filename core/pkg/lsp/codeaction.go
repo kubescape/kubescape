@@ -161,8 +161,13 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 		planner = planFixesWithFixHandler
 	}
 	workspaceRoot := coord.rootFor(path)
-	useDocChanges := s.useDocumentChanges()
-	supportsCreate := s.canCreateFiles()
+	excludeCaps := excludeCapabilities{
+		useDocChanges:     s.useDocumentChanges(),
+		supportsCreate:    s.canCreateFiles(),
+		supportsApplyEdit: s.canApplyEdit(),
+		supportsResolve:   s.canResolveCodeActionEdit(),
+	}
+	useDocChanges := excludeCaps.useDocChanges
 
 	var actions []protocol.CommandOrCodeAction
 	fixActionCount := 0
@@ -222,8 +227,7 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 				params,
 				s.exceptionsPath,
 				s.docs.getByCanonical,
-				useDocChanges,
-				supportsCreate,
+				excludeCaps,
 			)
 			if len(excludeActions) > 0 {
 				if now, stillOpen := s.docs.get(path); !stillOpen || now.openID != doc.openID || now.version != doc.version {

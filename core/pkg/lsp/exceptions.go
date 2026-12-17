@@ -23,6 +23,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
+	"go.lsp.dev/jsonrpc2"
 	"go.lsp.dev/protocol"
 	"go.lsp.dev/uri"
 )
@@ -38,7 +39,57 @@ const (
 	namespaceKind          = "Namespace"
 	defaultExceptionReason = "TODO: explain why this exception is required"
 	maxJSONIndentLen       = 64
+	commandExcludeWorkload = "kubescape.excludeWorkload"
 )
+
+var errCannotCreateExceptionsFile = errors.New("client does not support creating exceptions file")
+
+type excludeCapabilities struct {
+	useDocChanges     bool
+	supportsCreate    bool
+	supportsApplyEdit bool
+	supportsResolve   bool
+}
+
+type excludeActionFinding struct {
+	ControlID         string `json:"controlID"`
+	ControlName       string `json:"controlName,omitempty"`
+	ResourceKind      string `json:"resourceKind"`
+	ResourceName      string `json:"resourceName"`
+	ResourceNamespace string `json:"resourceNamespace,omitempty"`
+}
+
+func (f excludeActionFinding) toFinding() fileFinding {
+	return fileFinding{
+		ControlID:         f.ControlID,
+		ControlName:       f.ControlName,
+		ResourceKind:      f.ResourceKind,
+		ResourceName:      f.ResourceName,
+		ResourceNamespace: f.ResourceNamespace,
+	}
+}
+
+func excludeActionFindingFromFinding(f fileFinding) excludeActionFinding {
+	return excludeActionFinding{
+		ControlID:         f.ControlID,
+		ControlName:       f.ControlName,
+		ResourceKind:      f.ResourceKind,
+		ResourceName:      f.ResourceName,
+		ResourceNamespace: f.ResourceNamespace,
+	}
+}
+
+type excludeActionPayload struct {
+	ExceptionsPath string               `json:"exceptionsPath"`
+	Finding        excludeActionFinding `json:"finding"`
+}
+
+type exceptionsSnapshot struct {
+	doc       *exceptionsDocument
+	targetURI string
+	version   *int32
+	exists    bool
+}
 
 // lspExceptionPolicy is the minimal JSON shape appended to a Kubescape
 // exceptions file by the LSP exclude quick-fix action. It matches the schema
@@ -120,20 +171,96 @@ func slugifyExceptionName(raw string) string {
 
 // buildExcludeCodeActions builds per-workload quick-fix actions that append a
 // tightly scoped PostureExceptionPolicy entry into exceptionsPath via a
-// standard LSP WorkspaceEdit.
+// standard LSP WorkspaceEdit, or defers closed-file edits via command /
+// codeAction/resolve so stale unversioned edits are recomputed at apply time.
 func buildExcludeCodeActions(
 	targetFindings []fileFinding,
 	allFindings []fileFinding,
 	params *protocol.CodeActionParams,
 	exceptionsPath string,
 	openDoc func(string) (document, bool),
-	useDocChanges bool,
-	supportsCreate bool,
+	caps excludeCapabilities,
 ) []protocol.CommandOrCodeAction {
 	if exceptionsPath == "" || len(targetFindings) == 0 {
 		return nil
 	}
 
+	snap, err := loadExceptionsSnapshot(exceptionsPath, openDoc, caps.useDocChanges, caps.supportsCreate)
+	if err != nil {
+		return nil
+	}
+
+	var actions []protocol.CommandOrCodeAction
+	seen := make(map[excludeTargetKey]struct{})
+	for _, f := range targetFindings {
+		if f.ControlID == "" || f.ResourceKind == "" || f.ResourceName == "" {
+			continue
+		}
+		key := excludeTargetKey{
+			controlID: f.ControlID,
+			kind:      f.ResourceKind,
+			namespace: f.ResourceNamespace,
+			name:      f.ResourceName,
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
+		insertText, added, err := snap.doc.buildInsertion(f)
+		if err != nil || !added {
+			continue
+		}
+		if snap.doc.finalSavedByteSize(insertText) > maxExceptionsFileBytes {
+			continue
+		}
+		edit, ok := exceptionsWorkspaceEdit(snap.targetURI, snap.doc.insertRange, insertText, snap.version, snap.exists, caps.useDocChanges, caps.supportsCreate)
+		if !ok {
+			continue
+		}
+		title := excludeActionTitle(f)
+		kind := codeActionKindQuickFixKubescape
+		preferred := false
+		action := &protocol.CodeAction{
+			Title:       title,
+			Kind:        &kind,
+			Diagnostics: matchingDiagnosticsForFinding(allFindings, f, params),
+			IsPreferred: &preferred,
+		}
+		// Retain direct versioned edits for open buffers; for closed/missing
+		// policy files without an LSP document version, defer edit construction
+		// until executeCommand or codeAction/resolve when the client supports it.
+		if snap.version == nil && (caps.supportsApplyEdit || caps.supportsResolve) {
+			rawPayload, err := json.Marshal(excludeActionPayload{
+				ExceptionsPath: exceptionsPath,
+				Finding:        excludeActionFindingFromFinding(f),
+			})
+			if err != nil {
+				continue
+			}
+			if caps.supportsApplyEdit {
+				action.Command = protocol.Command{
+					Title:     title,
+					Command:   commandExcludeWorkload,
+					Arguments: []protocol.LSPAny{protocol.LSPAny(rawPayload)},
+				}
+			} else {
+				action.Data = protocol.LSPAny(rawPayload)
+			}
+		} else {
+			action.Edit = edit
+		}
+		actions = append(actions, action)
+	}
+	return actions
+}
+
+func loadExceptionsSnapshot(
+	exceptionsPath string,
+	openDoc func(string) (document, bool),
+	useDocChanges bool,
+	supportsCreate bool,
+) (exceptionsSnapshot, error) {
 	var (
 		origText   string
 		targetURI  string
@@ -158,7 +285,7 @@ func buildExcludeCodeActions(
 		//   rather than risking a >32 MiB file on save.
 		diskEnc, diskBOM, probeErr := probeExceptionsEncoding(exceptionsPath)
 		if probeErr != nil {
-			return nil
+			return exceptionsSnapshot{}, probeErr
 		}
 		if open.exceptionsEncoding != encodingUnset && (open.exceptionsEncoding != diskEnc || open.exceptionsEncoding == encodingUnknown) {
 			encoding = encodingUnknown
@@ -184,7 +311,7 @@ func buildExcludeCodeActions(
 				decoded, decErr = textencoding.DecodeBOM(data)
 			}
 			if decErr != nil {
-				return nil
+				return exceptionsSnapshot{}, decErr
 			}
 			origText = string(decoded)
 			targetURI = uriFromPath(exceptionsPath)
@@ -192,63 +319,178 @@ func buildExcludeCodeActions(
 		} else if errors.Is(err, os.ErrNotExist) {
 			if _, lstatErr := os.Lstat(exceptionsPath); !errors.Is(lstatErr, os.ErrNotExist) {
 				// Broken symlink: do not offer CreateFile over an existing link.
-				return nil
+				return exceptionsSnapshot{}, errors.New("exceptions path is an existing dangling symlink")
 			}
 			if !useDocChanges || !supportsCreate {
-				return nil
+				return exceptionsSnapshot{}, errCannotCreateExceptionsFile
 			}
 			targetURI = uriFromPath(exceptionsPath)
 			exists = false
 		} else {
 			// Unreadable, non-regular, or oversized file: skip safely.
-			return nil
+			return exceptionsSnapshot{}, err
 		}
 	}
 
 	doc, err := prepareExceptionsDocument(origText, encoding, hasUTF8BOM)
 	if err != nil {
-		return nil
+		return exceptionsSnapshot{}, err
+	}
+	return exceptionsSnapshot{
+		doc:       doc,
+		targetURI: targetURI,
+		version:   version,
+		exists:    exists,
+	}, nil
+}
+
+func computeFreshExcludeEdit(
+	exceptionsPath string,
+	openDoc func(string) (document, bool),
+	f fileFinding,
+	useDocChanges bool,
+	supportsCreate bool,
+) (*protocol.WorkspaceEdit, bool, error) {
+	snap, err := loadExceptionsSnapshot(exceptionsPath, openDoc, useDocChanges, supportsCreate)
+	if err != nil {
+		return nil, false, err
+	}
+	insertText, added, err := snap.doc.buildInsertion(f)
+	if err != nil {
+		return nil, false, err
+	}
+	if !added {
+		return nil, false, nil
+	}
+	if snap.doc.finalSavedByteSize(insertText) > maxExceptionsFileBytes {
+		return nil, false, fmt.Errorf("exceptions file would exceed maximum size (%d bytes)", maxExceptionsFileBytes)
+	}
+	edit, ok := exceptionsWorkspaceEdit(snap.targetURI, snap.doc.insertRange, insertText, snap.version, snap.exists, useDocChanges, supportsCreate)
+	if !ok {
+		return nil, false, errCannotCreateExceptionsFile
+	}
+	return edit, true, nil
+}
+
+func (s *server) parseExcludePayload(raw protocol.LSPAny) (excludeActionPayload, error) {
+	var payload excludeActionPayload
+	if len(raw) == 0 {
+		return payload, jsonrpc2.Errorf(jsonrpc2.InvalidParams, "missing exclude payload")
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return payload, jsonrpc2.Errorf(jsonrpc2.InvalidParams, "invalid exclude payload: %v", err)
+	}
+	if s.exceptionsPath == "" || !s.isExceptionsPath(payload.ExceptionsPath) {
+		return payload, jsonrpc2.Errorf(jsonrpc2.InvalidParams, "payload exceptionsPath does not match server configuration")
+	}
+	if payload.Finding.ControlID == "" || payload.Finding.ResourceKind == "" || payload.Finding.ResourceName == "" {
+		return payload, jsonrpc2.Errorf(jsonrpc2.InvalidParams, "incomplete exclude finding in payload")
+	}
+	return payload, nil
+}
+
+func (s *server) ExecuteCommand(ctx context.Context, params *protocol.ExecuteCommandParams) (protocol.LSPAny, error) {
+	if s.ready() == nil {
+		return nil, notInitialized()
+	}
+	if params == nil {
+		return nil, jsonrpc2.Errorf(jsonrpc2.InvalidParams, "missing executeCommand params")
+	}
+	if params.Command != commandExcludeWorkload {
+		return nil, jsonrpc2.Errorf(jsonrpc2.InvalidParams, "unknown command %q", params.Command)
+	}
+	if !s.canApplyEdit() {
+		return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, "client does not support workspace/applyEdit")
+	}
+	if len(params.Arguments) != 1 {
+		return nil, jsonrpc2.Errorf(jsonrpc2.InvalidParams, "command %q expects 1 argument", params.Command)
+	}
+	payload, err := s.parseExcludePayload(params.Arguments[0])
+	if err != nil {
+		return nil, err
+	}
+	client, ok := protocol.ClientFromContext(ctx)
+	if !ok && s.life != nil {
+		client, ok = protocol.ClientFromContext(s.life)
+	}
+	if !ok {
+		return nil, errors.New("no client to apply workspace edit")
 	}
 
-	var actions []protocol.CommandOrCodeAction
-	seen := make(map[excludeTargetKey]struct{})
-	for _, f := range targetFindings {
-		if f.ControlID == "" || f.ResourceKind == "" || f.ResourceName == "" {
-			continue
-		}
-		key := excludeTargetKey{
-			controlID: f.ControlID,
-			kind:      f.ResourceKind,
-			namespace: f.ResourceNamespace,
-			name:      f.ResourceName,
-		}
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
+	// Release the connection read loop before sending workspace/applyEdit so the
+	// client's response frame can be read without deadlocking.
+	jsonrpc2.Async(ctx)
 
-		insertText, added, err := doc.buildInsertion(f)
-		if err != nil || !added {
-			continue
-		}
-		if doc.finalSavedByteSize(insertText) > maxExceptionsFileBytes {
-			continue
-		}
-		edit, ok := exceptionsWorkspaceEdit(targetURI, doc.insertRange, insertText, version, exists, useDocChanges, supportsCreate)
-		if !ok {
-			continue
-		}
-		kind := codeActionKindQuickFixKubescape
-		preferred := false
-		actions = append(actions, &protocol.CodeAction{
-			Title:       excludeActionTitle(f),
-			Kind:        &kind,
-			Diagnostics: matchingDiagnosticsForFinding(allFindings, f, params),
-			IsPreferred: &preferred,
-			Edit:        edit,
-		})
+	s.excludeMu.Lock()
+	defer s.excludeMu.Unlock()
+
+	if s.ready() == nil {
+		return nil, notInitialized()
 	}
-	return actions
+	finding := payload.Finding.toFinding()
+	edit, added, err := computeFreshExcludeEdit(
+		s.exceptionsPath,
+		s.docs.getByCanonical,
+		finding,
+		s.useDocumentChanges(),
+		s.canCreateFiles(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if !added {
+		return nil, nil
+	}
+	label := excludeActionTitle(finding)
+	res, err := client.ApplyEdit(ctx, &protocol.ApplyWorkspaceEditParams{
+		Label: &label,
+		Edit:  *edit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || !res.Applied {
+		reason := "workspace edit rejected by client"
+		if res != nil && res.FailureReason != nil && *res.FailureReason != "" {
+			reason = *res.FailureReason
+		}
+		return nil, errors.New(reason)
+	}
+	return nil, nil
+}
+
+func (s *server) CodeActionResolve(_ context.Context, params *protocol.CodeAction) (*protocol.CodeAction, error) {
+	if s.ready() == nil {
+		return nil, notInitialized()
+	}
+	if params == nil {
+		return nil, jsonrpc2.Errorf(jsonrpc2.InvalidParams, "missing code action")
+	}
+	if len(params.Data) == 0 {
+		return params, nil
+	}
+	payload, err := s.parseExcludePayload(params.Data)
+	if err != nil {
+		return nil, err
+	}
+	finding := payload.Finding.toFinding()
+	edit, added, err := computeFreshExcludeEdit(
+		s.exceptionsPath,
+		s.docs.getByCanonical,
+		finding,
+		s.useDocumentChanges(),
+		s.canCreateFiles(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if !added {
+		return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, "finding is already excluded")
+	}
+	resolved := *params
+	resolved.Edit = edit
+	resolved.Data = nil
+	return &resolved, nil
 }
 
 func matchingDiagnosticsForFinding(findings []fileFinding, target fileFinding, params *protocol.CodeActionParams) []protocol.Diagnostic {
