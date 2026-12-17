@@ -854,14 +854,73 @@ func (r *nilListDynamicResource) List(ctx context.Context, opts metav1.ListOptio
 }
 
 func TestCRDExceptionsGetter_NilListPage(t *testing.T) {
-	client := &nilListDynamicClient{
-		listFunc: func(context.Context, metav1.ListOptions) (*unstructured.UnstructuredList, error) {
-			return nil, nil
-		},
-	}
+	t.Run("initial nil list page returns error", func(t *testing.T) {
+		client := &nilListDynamicClient{
+			listFunc: func(context.Context, metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+				return nil, nil
+			},
+		}
 
-	getter := NewCRDExceptionsGetterWithClients(client, nil)
-	policies, err := getter.GetExceptions(context.Background(), "cluster-a")
-	require.NoError(t, err)
-	assert.Empty(t, policies)
+		getter := NewCRDExceptionsGetterWithClients(client, nil)
+		policies, err := getter.GetExceptions(context.Background(), "cluster-a")
+		require.Error(t, err)
+		assert.Nil(t, policies)
+		assert.Contains(t, err.Error(), "nil list page")
+	})
+
+	t.Run("nil continuation page after non-empty first page returns error", func(t *testing.T) {
+		calls := 0
+		client := &nilListDynamicClient{
+			listFunc: func(_ context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+				calls++
+				if calls == 1 {
+					return &unstructured.UnstructuredList{
+						Object: map[string]any{
+							"metadata": map[string]any{
+								"continue": "page-2",
+							},
+						},
+						Items: []unstructured.Unstructured{
+							{
+								Object: map[string]any{
+									"apiVersion": "kubescape.io/v1beta1",
+									"kind":       "SecurityException",
+									"metadata": map[string]any{
+										"name":      "se-a",
+										"namespace": "team-a",
+									},
+									"spec": map[string]any{
+										"posture": []any{
+											map[string]any{"controlID": "C-0001", "action": "ignore"},
+										},
+									},
+								},
+							},
+						},
+					}, nil
+				}
+				assert.Equal(t, "page-2", opts.Continue)
+				return nil, nil
+			},
+		}
+
+		getter := NewCRDExceptionsGetterWithClients(client, nil)
+		policies, err := getter.GetExceptions(context.Background(), "cluster-a")
+		require.Error(t, err)
+		assert.Nil(t, policies)
+		assert.Contains(t, err.Error(), `continuation token "page-2"`)
+	})
+
+	t.Run("actual empty list without continuation succeeds", func(t *testing.T) {
+		client := &nilListDynamicClient{
+			listFunc: func(context.Context, metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+				return &unstructured.UnstructuredList{}, nil
+			},
+		}
+
+		getter := NewCRDExceptionsGetterWithClients(client, nil)
+		policies, err := getter.GetExceptions(context.Background(), "cluster-a")
+		require.NoError(t, err)
+		assert.Empty(t, policies)
+	})
 }
