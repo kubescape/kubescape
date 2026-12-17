@@ -296,13 +296,77 @@ func TestBoundedTerraformFunctions_CoalesceMixedTypes(t *testing.T) {
 			expr: `coalesce(123, local.missing)`,
 			want: cty.NumberIntVal(123),
 		},
+		// Skipped null and empty-string arguments still contribute their types,
+		// wherever they appear, as in Terraform.
+		{
+			name: "empty string before number unifies to string",
+			expr: `coalesce("", 123)`,
+			want: cty.StringVal("123"),
+		},
+		{
+			name: "typed null before number unifies to string",
+			expr: `coalesce(tostring(null), 123)`,
+			want: cty.StringVal("123"),
+		},
+		{
+			name: "typed null variable before number unifies to string",
+			expr: `coalesce(local.null_string, 123)`,
+			want: cty.StringVal("123"),
+		},
+		{
+			name: "empty string after number unifies to string",
+			expr: `coalesce(123, "")`,
+			want: cty.StringVal("123"),
+		},
+		{
+			name: "typed null after number unifies to string",
+			expr: `coalesce(123, tostring(null))`,
+			want: cty.StringVal("123"),
+		},
+		{
+			name: "empty string before bool unifies to string",
+			expr: `coalesce("", true)`,
+			want: cty.StringVal("true"),
+		},
+		{
+			name: "typed null list before tuple unifies to list",
+			expr: `coalesce(tolist(null), ["a"])`,
+			want: cty.ListVal([]cty.Value{cty.StringVal("a")}),
+		},
+		{
+			name: "untyped null keeps number",
+			expr: `coalesce(null, 123)`,
+			want: cty.NumberIntVal(123),
+		},
+		{
+			name: "typed null number keeps number",
+			expr: `coalesce(tonumber(null), 0)`,
+			want: cty.NumberIntVal(0),
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, diags := evalBoundedTerraformExpr(t, tt.expr, map[string]cty.Value{})
+			got, diags := evalBoundedTerraformExpr(t, tt.expr, map[string]cty.Value{"null_string": cty.NullVal(cty.String)})
 			require.False(t, diags.HasErrors(), diags.Error())
 			assert.True(t, got.RawEquals(tt.want), "got %#v, want %#v", got, tt.want)
+		})
+	}
+}
+
+func TestBoundedTerraformFunctions_CoalesceSkippedArgumentTypeMismatch(t *testing.T) {
+	// Terraform rejects these: the skipped argument's type does not unify with
+	// the selected value's.
+	for _, expr := range []string{
+		`coalesce(tonumber(null), true)`,
+		`coalesce(tobool(null), 1)`,
+		`coalesce("", [1])`,
+		`coalesce(tolist(null), "x")`,
+	} {
+		t.Run(expr, func(t *testing.T) {
+			_, diags := evalBoundedTerraformExpr(t, expr, map[string]cty.Value{})
+			require.True(t, diags.HasErrors(), "coalesce with incompatible argument types must fail")
+			assert.Contains(t, diags.Error(), "all arguments must have the same type")
 		})
 	}
 }

@@ -1309,3 +1309,48 @@ resource "kubernetes_service_account_v1" "missing_key" {
 	assert.NotContains(t, byName["missing_key"]["metadata"].(map[string]interface{}), "namespace",
 		"an object key from an unresolvable variable should not receive the provider default")
 }
+
+func TestExtractTypedResourcesCoalesceNamespaceUnifiesSkippedArgumentTypes(t *testing.T) {
+	// A skipped null or empty-string argument still makes coalesce's result a
+	// string, wherever it appears, so the namespace must not become a number.
+	src := `
+resource "kubernetes_service_account_v1" "typed_null_first" {
+  metadata {
+    name      = "typed_null_first"
+    namespace = coalesce(var.null_ns, 123)
+  }
+}
+
+resource "kubernetes_service_account_v1" "empty_string_first" {
+  metadata {
+    name      = "empty_string_first"
+    namespace = coalesce(var.empty_ns, 123)
+  }
+}
+
+resource "kubernetes_service_account_v1" "empty_string_after" {
+  metadata {
+    name      = "empty_string_after"
+    namespace = coalesce(123, var.empty_ns)
+  }
+}
+`
+	evalCtx := &hcl.EvalContext{
+		Variables: map[string]cty.Value{
+			"var": cty.ObjectVal(map[string]cty.Value{
+				"null_ns":  cty.NullVal(cty.String),
+				"empty_ns": cty.StringVal(""),
+			}),
+		},
+		Functions: terraformFunctions,
+	}
+	manifests, errs := extractTypedResources(parseTypedHCL(t, src), evalCtx)
+	require.Empty(t, errs)
+	require.Len(t, manifests, 3)
+
+	for _, m := range manifests {
+		metadata := m["metadata"].(map[string]interface{})
+		assert.IsType(t, "", metadata["namespace"], "namespace of %s", metadata["name"])
+		assert.Equal(t, "123", metadata["namespace"], "namespace of %s", metadata["name"])
+	}
+}
