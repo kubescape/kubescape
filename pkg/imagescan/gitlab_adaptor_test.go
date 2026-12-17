@@ -1137,3 +1137,97 @@ func slicesContains(items []string, target string) bool {
 	}
 	return false
 }
+
+func TestGitlabAdaptor_GetImagesVulnerabilities_PropagatesInactiveStateLookupErrors(t *testing.T) {
+	type graphQLReq struct {
+		Query     string                 `json:"query"`
+		Variables map[string]interface{} `json:"variables"`
+	}
+
+	var inactiveCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLReq
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "currentUser") {
+			_, _ = w.Write([]byte(`{"data":{"currentUser":{"username":"testuser"}}}`))
+			return
+		}
+		if strings.Contains(req.Query, "ResolveRegistryProject") {
+			fullPath, _ := req.Variables["fullPath"].(string)
+			resp, err := json.Marshal(map[string]any{
+				"data": map[string]any{
+					"project": map[string]any{"fullPath": fullPath},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(resp)
+			return
+		}
+
+		rawStates, _ := req.Variables["states"].([]interface{})
+		var states []string
+		for _, s := range rawStates {
+			if str, ok := s.(string); ok {
+				states = append(states, str)
+			}
+		}
+
+		if slicesContains(states, GitlabVulnerabilityStateDetected) {
+			resp, err := json.Marshal(map[string]any{
+				"data": map[string]any{
+					"project": map[string]any{
+						"vulnerabilities": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{},
+						},
+					},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(resp)
+			return
+		}
+
+		inactiveCalls.Add(1)
+		after, _ := req.Variables["after"].(string)
+		if after == "" {
+			// Page 1 returns a matching resolved/dismissed node and a next page.
+			resp, err := json.Marshal(map[string]any{
+				"data": map[string]any{
+					"project": map[string]any{
+						"vulnerabilities": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "inactive-p2"},
+							"nodes": []map[string]any{
+								{"location": map[string]any{"image": "registry.gitlab.com/group/app:dismissed-only"}},
+							},
+						},
+					},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(resp)
+			return
+		}
+
+		// Page 2 fails with a GraphQL error.
+		_, _ = w.Write([]byte(`{"errors":[{"message":"inactive probe failed"}]}`))
+	}))
+	defer server.Close()
+
+	adaptor := NewGitlabAdaptor(WithGitlabInsecureHTTPCredentials())
+	require.NoError(t, adaptor.Login(context.Background(), server.URL, RegistryCredentials{Token: "token"}))
+
+	reports, err := adaptor.GetImagesVulnerabilities(context.Background(), []ContainerImageIdentifier{
+		{Repository: "group/app", Tag: "dismissed-only"},
+		{Repository: "group/app", Tag: "unknown-other"},
+	})
+	require.ErrorContains(t, err, "inactive probe failed")
+	require.Len(t, reports, 2)
+	// Inactive query was cached per project (2 pages total, not repeated for the second image).
+	assert.Equal(t, int32(2), inactiveCalls.Load())
+	// Preserved partial match for the first image while second remains unset.
+	assert.Equal(t, ScanStatusScanned, reports[0].Status)
+	assert.Empty(t, reports[1].Status)
+}

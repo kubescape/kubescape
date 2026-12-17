@@ -629,6 +629,9 @@ func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 				inactiveEntry = vulnCacheEntry{nodes: inactiveNodes, err: inactiveErr}
 				inactiveCache[fullPath] = inactiveEntry
 			}
+			if inactiveEntry.err != nil {
+				aggErr = errors.Join(aggErr, inactiveEntry.err)
+			}
 			for _, node := range inactiveEntry.nodes {
 				if imageMatches(node.Location.Image, imageID) {
 					report.Status = ScanStatusScanned
