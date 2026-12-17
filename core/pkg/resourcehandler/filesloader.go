@@ -1089,6 +1089,7 @@ type groupKind struct {
 
 // podTemplateKinds are Kubernetes' own kinds with a pod template.
 var podTemplateKinds = []groupKind{
+	{"", "PodTemplate"},
 	{"", "ReplicationController"},
 	{"apps", "DaemonSet"},
 	{"apps", "Deployment"},

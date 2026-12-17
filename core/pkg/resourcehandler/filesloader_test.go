@@ -2317,10 +2317,12 @@ func TestGetResources_SkipsOnlyWorkloadsOfUnknownKinds(t *testing.T) {
 		return "apiVersion: " + apiVersion + "\nkind: " + kind + "\nmetadata:\n  name: " + name + "\n  namespace: default\n" + template
 	}
 	manifests := map[string]string{
-		"web.yaml":     workload("apps/v1", "Deployment", "web"),
-		"api.yaml":     workload("apps/v1", "Deployment", "api"),
-		"db.yaml":      workload("apps/v1", "StatefulSet", "db"),
-		"rc.yaml":      workload("v1", "ReplicationController", "rc"),
+		"web.yaml": workload("apps/v1", "Deployment", "web"),
+		"api.yaml": workload("apps/v1", "Deployment", "api"),
+		"db.yaml":  workload("apps/v1", "StatefulSet", "db"),
+		"rc.yaml":  workload("v1", "ReplicationController", "rc"),
+		"template.yaml": "apiVersion: v1\nkind: PodTemplate\nmetadata:\n  name: template\n  namespace: default\n" +
+			"template:\n  spec:\n    containers:\n      - name: app\n        image: nginx:1.27\n",
 		"rollout.yaml": workload("argoproj.io/v1alpha1", "Rollout", "canary"),
 		"clone.yaml":   workload("apps.kruise.io/v1alpha1", "CloneSet", "clone"),
 		"old.yaml":     workload("apps/v1beta1", "Deployment", "old"),
@@ -2356,6 +2358,7 @@ func TestGetResources_SkipsOnlyWorkloadsOfUnknownKinds(t *testing.T) {
 		{"a control for CronJobs and a ReplicationController", reads("batch", "v1", "CronJob"), []string{"rc.yaml"}, nil, []string{"rc.yaml"}},
 		{"a control for ReplicationControllers and a Rollout", reads("", "v1", "ReplicationController"), []string{"rc.yaml", "rollout.yaml"}, nil, []string{"rollout.yaml"}},
 		{"a control for ReplicationControllers and a selected Rollout", reads("core", "v1", "ReplicationController"), []string{"rollout.yaml"}, scanObject("argoproj.io/v1alpha1", "Rollout", "default", "canary"), []string{"rollout.yaml"}},
+		{"a control for PodTemplates and a Rollout", reads("", "v1", "PodTemplate"), []string{"template.yaml", "rollout.yaml"}, nil, []string{"rollout.yaml"}},
 		{"a control for Rollouts and a CloneSet", reads("argoproj.io", "v1alpha1", "Rollout"), []string{"rollout.yaml", "clone.yaml"}, nil, []string{"clone.yaml"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
