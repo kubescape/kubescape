@@ -2015,11 +2015,11 @@ func imageAttributesForExceptionsWithCtx(ctx context.Context, image string, stat
 	return attrs, "", nil
 }
 
-func matchPolicies(policies []VulnerabilitiesIgnorePolicy, attrs Attributes) ([]string, []string) {
+func matchPolicies(cache imageExceptionRegexCache, policies []VulnerabilitiesIgnorePolicy, attrs Attributes) ([]string, []string) {
 	uniqueVulns := make(map[string][]string)
 	uniqueSevers := make(map[string][]string)
 	for _, policy := range policies {
-		if isTargetImage(policy.Targets, attrs) {
+		if isTargetImage(cache, policy.Targets, attrs) {
 			for _, vulnerability := range policy.Vulnerabilities {
 				// grype's IgnoreRule matching is case-sensitive and advisory
 				// sources do not share a single casing convention: CVE IDs
@@ -2161,24 +2161,30 @@ func getAttributesFromImage(imgName string) (Attributes, error) {
 // matching is intentional (exception targets use partial regexes); an
 // invalid pattern logs and returns false rather than panicking.
 func regexStringMatch(pattern, target string) bool {
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		logger.L().StopError(fmt.Sprintf("Failed to generate regular expression: %s", err))
-		return false
-	}
+	return imageExceptionRegexCache{}.match(pattern, target)
+}
 
-	if re.MatchString(target) {
-		return true
-	}
+// imageExceptionRegexCache keeps each valid target pattern compiled for one scan.
+type imageExceptionRegexCache map[string]*regexp.Regexp
 
-	return false
+func (c imageExceptionRegexCache) match(pattern, target string) bool {
+	re, ok := c[pattern]
+	if !ok {
+		var err error
+		if re, err = regexp.Compile(pattern); err != nil {
+			logger.L().StopError(fmt.Sprintf("Failed to generate regular expression: %s", err))
+			return false
+		}
+		c[pattern] = re
+	}
+	return re.MatchString(target)
 }
 
 // isTargetImage reports whether the image attributes match any exception
 // policy target (registry, organization, image name, tag — all regex).
-func isTargetImage(targets []Target, attributes Attributes) bool {
+func isTargetImage(cache imageExceptionRegexCache, targets []Target, attributes Attributes) bool {
 	for _, target := range targets {
-		if regexStringMatch(target.Attributes.Registry, attributes.Registry) && regexStringMatch(target.Attributes.Organization, attributes.Organization) && regexStringMatch(target.Attributes.ImageName, attributes.ImageName) && regexStringMatch(target.Attributes.ImageTag, attributes.ImageTag) {
+		if cache.match(target.Attributes.Registry, attributes.Registry) && cache.match(target.Attributes.Organization, attributes.Organization) && cache.match(target.Attributes.ImageName, attributes.ImageName) && cache.match(target.Attributes.ImageTag, attributes.ImageTag) {
 			return true
 		}
 	}
@@ -2196,10 +2202,10 @@ func isTargetImage(targets []Target, attributes Attributes) bool {
 // but empty file (valid [] or null) must still reject non-registry inputs,
 // while an unconfigured run keeps the old lenient path.
 func getUniqueVulnerabilitiesAndSeverities(policies []VulnerabilitiesIgnorePolicy, image string, exceptionsConfigured bool) ([]string, []string, error) {
-	return getUniqueVulnerabilitiesAndSeveritiesWithCtx(context.Background(), policies, image, exceptionsConfigured)
+	return getUniqueVulnerabilitiesAndSeveritiesWithCtx(context.Background(), imageExceptionRegexCache{}, policies, image, exceptionsConfigured)
 }
 
-func getUniqueVulnerabilitiesAndSeveritiesWithCtx(ctx context.Context, policies []VulnerabilitiesIgnorePolicy, image string, exceptionsConfigured bool) ([]string, []string, error) {
+func getUniqueVulnerabilitiesAndSeveritiesWithCtx(ctx context.Context, cache imageExceptionRegexCache, policies []VulnerabilitiesIgnorePolicy, image string, exceptionsConfigured bool) ([]string, []string, error) {
 	if len(policies) == 0 && !exceptionsConfigured {
 		return nil, nil, nil
 	}
@@ -2214,7 +2220,7 @@ func getUniqueVulnerabilitiesAndSeveritiesWithCtx(ctx context.Context, policies 
 
 	// Iterate over each policy and its vulnerabilities/severities.
 	// Include the exceptions only if the image is one of the targets.
-	vulns, severs := matchPolicies(policies, imageAttributes)
+	vulns, severs := matchPolicies(cache, policies, imageAttributes)
 
 	return vulns, severs, nil
 }
@@ -2906,6 +2912,9 @@ func buildImageScanJobsWithCtx(ctx context.Context, imgScanInfo *ksmetav1.ImageS
 		Token:     imgScanInfo.Token,
 	}
 
+	// Each exception target pattern is compiled once for the run, not per image.
+	regexCache := imageExceptionRegexCache{}
+
 	jobs := make([]ImageScanJob, 0, len(imgScanInfo.Images))
 	for _, image := range imgScanInfo.Images {
 		// Resolving exceptions parses the image as a registry reference, which
@@ -2917,7 +2926,7 @@ func buildImageScanJobsWithCtx(ctx context.Context, imgScanInfo *ksmetav1.ImageS
 		var vulnerabilityExceptions, severityExceptions []string
 		var exceptionErr error
 		if imgScanInfo.Exceptions != "" {
-			vulnerabilityExceptions, severityExceptions, exceptionErr = getUniqueVulnerabilitiesAndSeveritiesWithCtx(ctx, exceptionPolicies, image, true)
+			vulnerabilityExceptions, severityExceptions, exceptionErr = getUniqueVulnerabilitiesAndSeveritiesWithCtx(ctx, regexCache, exceptionPolicies, image, true)
 			if exceptionErr != nil {
 				exceptionErr = fmt.Errorf("%w (exceptions from %q)", exceptionErr, imgScanInfo.Exceptions)
 			}
