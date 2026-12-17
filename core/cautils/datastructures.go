@@ -188,6 +188,11 @@ type OPASessionObj struct {
 	WebhookConfigurations *webhookcoverage.Collection
 	// WebhookDeduplicatedSubjects holds workloads omitted only from compliance results.
 	WebhookDeduplicatedSubjects []webhookcoverage.Subject
+
+	// Admission coverage uses these transient inputs even when compliance reports
+	// collapse a child. They are not part of the serialized session.
+	vapDeduplicatedResources map[string]workloadinterface.IMetadata
+	vapDeduplicatedResults   map[string]resourcesresults.Result
 	// WebhookCoverage is the webhook matching analysis of the collected
 	// workloads, populated by resultshandling. It is neutral analysis data, not
 	// a finding: see core/pkg/webhookcoverage.

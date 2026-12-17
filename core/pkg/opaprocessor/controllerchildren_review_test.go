@@ -46,7 +46,7 @@ func TestControllerChildReviewReport(t *testing.T) {
 	framework := reporthandling.Framework{Controls: []reporthandling.Control{control}}
 	framework.Name = "custom"
 	for _, mode := range []string{"eager", "streaming"} {
-		for _, scope := range []string{"named", "webhook"} {
+		for _, scope := range []string{"named", "webhook", "admission-inputs"} {
 			t.Run(mode+"/"+scope, func(t *testing.T) {
 				controller := mustWorkload(t, `{"apiVersion":"v1","kind":"ReplicationController","metadata":{"name":"parent","namespace":"default","uid":"rc-uid"},"spec":{"template":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"}]}}}}`)
 				sibling := mustWorkload(t, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"equivalent","namespace":"default","ownerReferences":[{"apiVersion":"v1","kind":"ReplicationController","name":"parent","uid":"rc-uid","controller":true}]},"spec":{"containers":[{"name":"app","image":"example.invalid/app"}]}}`)
@@ -56,6 +56,12 @@ func TestControllerChildReviewReport(t *testing.T) {
 				if scope == "webhook" {
 					unrelatedObj.SetOwnerReferences(nil)
 					objects = append(objects, &unstructured.Unstructured{Object: sibling.GetObject()})
+				}
+				if scope == "admission-inputs" {
+					objects = []runtime.Object{
+						&unstructured.Unstructured{Object: controller.GetObject()},
+						&unstructured.Unstructured{Object: sibling.GetObject()},
+					}
 				}
 				client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), objects...)
 				typed := kubefake.NewClientset()
@@ -68,18 +74,38 @@ func TestControllerChildReviewReport(t *testing.T) {
 				if scope == "named" {
 					info.ScanObject = &objectsenvelopes.ScanObject{ApiVersion: "v1", Kind: "ReplicationController", Metadata: objectsenvelopes.ScanObjectMetadata{Name: "parent", Namespace: "default"}}
 				}
-				session := cautils.NewOPASessionObj(ctx, []reporthandling.Framework{framework}, nil, info, nil)
+				scanFramework := framework
+				if scope == "admission-inputs" {
+					uniformRule := rule
+					uniformRule.Rule = `package armo_builtins
+						import rego.v1
+						deny contains result if {
+							workload := input[_]
+							result := {"alertMessage": "fixture finding", "alertScore": 5, "packagename": "armo_builtins",
+								"alertObject": {"k8sApiObjects": [workload]}}
+						}`
+					uniformControl := control
+					uniformControl.Rules = []reporthandling.PolicyRule{uniformRule}
+					scanFramework.Controls = []reporthandling.Control{uniformControl}
+				}
+				session := cautils.NewOPASessionObj(ctx, []reporthandling.Framework{scanFramework}, nil, info, nil)
 				session.Metadata.ContextMetadata.ClusterContextMetadata = &reportv2.ClusterMetadata{}
 				progress := cautils.NewProgressHandler("")
 				if mode == "eager" {
 					require.NoError(t, resourcehandler.CollectResources(ctx, handler, session, info))
 					session.WebhookConfigurations = &webhookcoverage.Collection{}
+					if scope == "admission-inputs" {
+						session.VAPPolicies = []unstructured.Unstructured{{}}
+					}
 					processor := NewOPAProcessor(session, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
 					require.NoError(t, processor.ProcessRulesListener(ctx, progress))
 				} else {
 					batches, failures, count, err := handler.StreamResourcesBatches(ctx, session, info)
 					require.NoError(t, err)
 					session.WebhookConfigurations = &webhookcoverage.Collection{}
+					if scope == "admission-inputs" {
+						session.VAPPolicies = []unstructured.Unstructured{{}}
+					}
 					processor := NewOPAProcessor(session, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
 					require.NoError(t, processor.ProcessWithStreaming(ctx, batches, failures, progress, count))
 				}
@@ -87,6 +113,17 @@ func TestControllerChildReviewReport(t *testing.T) {
 				if scope == "named" {
 					t.Logf("named scan reported: %v", reported)
 					assert.Equal(t, []string{controller.GetID()}, reported)
+					return
+				}
+				if scope == "admission-inputs" {
+					coverageInputs := session.CollectFailingVAPResources(&session.Report.SummaryDetails)["C-TEST"]
+					ids := make([]string, 0, len(coverageInputs))
+					for _, item := range coverageInputs {
+						ids = append(ids, item.ResourceID)
+					}
+					t.Logf("compliance reported: %v; admission inputs: %v", reported, ids)
+					require.Equal(t, []string{controller.GetID()}, reported)
+					require.ElementsMatch(t, []string{controller.GetID(), sibling.GetID()}, ids)
 					return
 				}
 				coverage := resultshandling.BuildWebhookCoverage(session, info)

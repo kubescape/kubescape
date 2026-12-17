@@ -494,7 +494,7 @@ func (rh *ResultsHandler) PrepareVAPReport() {
 	// Refine that coarse per-control Bound signal with per-resource
 	// binding-scope matching before severity filtering narrows which
 	// resources/controls are considered.
-	failing := vapreconcile.CollectFailingResourcesByControlFromCatalog(summary, rh.ScanData.ResourcesResult, rh.ScanData.GetCatalog())
+	failing := rh.ScanData.CollectFailingVAPResources(summary)
 	namespaceLabels := vapreconcile.CollectNamespaceLabelsFromCatalog(rh.ScanData.GetCatalog())
 	rh.ScanData.VAPCoverage = vapreconcile.BuildCoverage(rh.ScanData.VAPPolicies, rh.ScanData.VAPBindings, failing, namespaceLabels)
 }

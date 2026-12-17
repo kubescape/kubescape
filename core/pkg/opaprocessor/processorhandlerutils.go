@@ -222,6 +222,9 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 				}
 			}
 		}
+		for id := range dropped {
+			opap.RetainDeduplicatedVAPResource(id)
+		}
 		opap.dropResourceIDs(dropped)
 		summarized = slices.DeleteFunc(summarized, func(result *resourcesresults.Result) bool {
 			_, removed := dropped[result.ResourceID]

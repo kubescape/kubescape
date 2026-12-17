@@ -84,6 +84,11 @@ func cloneSessionForTransform(session *cautils.OPASessionObj) (*sessionTransform
 		return nil, fmt.Errorf("clone resource results: %w", err)
 	}
 	working.ResourcesResult = resourcesResult
+	working.WebhookDeduplicatedSubjects = slices.Clone(session.WebhookDeduplicatedSubjects)
+	for i := range working.WebhookDeduplicatedSubjects {
+		subject := &working.WebhookDeduplicatedSubjects[i]
+		subject.Labels = maps.Clone(subject.Labels)
+	}
 
 	resourceSource, err := cloneJSON(session.ResourceSource)
 	if err != nil {
@@ -434,6 +439,8 @@ func commitTransformedSession(session *cautils.OPASessionObj, transaction *sessi
 	}
 	session.SetCatalog(cautils.NewMapResourceCatalog(committedResources))
 	session.ResourcesResult = working.ResourcesResult
+	session.WebhookDeduplicatedSubjects = working.WebhookDeduplicatedSubjects
+	session.ClearDeduplicatedVAPResources()
 	session.ResourceSource = working.ResourceSource
 	session.SourcePathsAnonymized = working.SourcePathsAnonymized
 	session.PreservedEvidenceValues = working.PreservedEvidenceValues
@@ -531,6 +538,26 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		return transformErr
 	}
 	session.SetCatalog(newCatalog)
+
+	for i := range session.WebhookDeduplicatedSubjects {
+		subject := &session.WebhookDeduplicatedSubjects[i]
+		var err error
+		subject.Name, err = transformValue(transformer, "res", subject.Name)
+		if err != nil {
+			return err
+		}
+		subject.Namespace, err = transformValue(transformer, "ns", strings.TrimSpace(subject.Namespace))
+		if err != nil {
+			return err
+		}
+		for _, key := range slices.Sorted(maps.Keys(subject.Labels)) {
+			value, err := transformValue(transformer, "lbl", subject.Labels[key])
+			if err != nil {
+				return err
+			}
+			subject.Labels[key] = value
+		}
+	}
 
 	controlTransformer := newControlIdentityTransformer(transformer)
 	exceptionAnonymizer := newExceptionTransformerWithControls(transformer, controlTransformer)

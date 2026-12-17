@@ -1,11 +1,12 @@
 package resultshandling
 
 import (
+	"slices"
+
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/vapreconcile"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
-	"slices"
 )
 
 // BuildWebhookCoverage runs the resources collected in scanData through the
