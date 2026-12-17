@@ -369,16 +369,15 @@ func TestDetectRenames(t *testing.T) {
 		}
 		head := &snapshot{
 			infos: map[string]resourceInfo{
-				"keep/web.yaml::apps/v1::default::Deployment::web": {key: webKey, fingerprint: "fp-other"},
-				"new/web.yaml::apps/v1::default::Deployment::web":  {key: webKey, fingerprint: "fp-web"},
+				"new/web.yaml::apps/v1::default::Deployment::web": {key: webKey, fingerprint: "fp-web"},
 			},
-			keys: map[objectKey]int{webKey: 2},
+			keys: map[objectKey]int{webKey: 1},
 		}
 
 		renames, warnings := detectRenames(base, head)
 		assert.Empty(t, renames)
 		require.Len(t, warnings, 1)
-		assert.Contains(t, warnings[0], "among 2 and 2 resources of that name")
+		assert.Contains(t, warnings[0], "among 2 and 1 resources of that name")
 	})
 }
 
