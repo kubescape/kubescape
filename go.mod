@@ -1,6 +1,6 @@
 module github.com/kubescape/kubescape/v4
 
-go 1.27.4
+go 1.27.5
 
 require (
 	cloud.google.com/go/containeranalysis v0.21.1
