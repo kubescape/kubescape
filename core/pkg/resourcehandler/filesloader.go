@@ -8,12 +8,14 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
 	giturl "github.com/kubescape/go-git-url"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
@@ -199,16 +201,17 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	addSingleResourceToResourceMaps(k8sResources, allResources, selected, offlineResolver)
 
 	seenSkipped := make(map[string]struct{})
+	readWorkloads := policiesReadWorkloadTemplates(effectivePolicies, scanningScope)
 	if selected != nil {
 		id := selected.GetID()
-		if !selectedMatched && hasEmbeddedPodSpec(selected.GetObject()) && isKindInScopeForSkip(selected.GetKind(), scanInfo) && isNamespaceInScopeForSkip(selected.GetNamespace(), scanInfo) {
+		if readWorkloads && !selectedMatched && isUnknownWorkload(selected) && isKindInScopeForSkip(selected.GetKind(), scanInfo) && isNamespaceInScopeForSkip(selected.GetNamespace(), scanInfo) {
 			path := skippedManifestPath(sessionObj, scanInfo, id, len(inputs), 1)
 			sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, cautils.SkippedManifest{
 				Path:   path,
 				Reason: fmt.Sprintf("workload %s/%s embeds a PodSpec that is not evaluated by the selected policies", selected.GetApiVersion(), selected.GetKind()),
 			})
 		}
-	} else {
+	} else if readWorkloads {
 		evaluatedIDs := make(map[string]struct{})
 		for i := range mappedResources {
 			if _, evaluated := effectiveK8sResources[i]; !evaluated {
@@ -229,7 +232,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				if _, dup := seenSkipped[id]; dup {
 					continue
 				}
-				if !hasEmbeddedPodSpec(wl.GetObject()) {
+				if !isUnknownWorkload(wl) {
 					continue
 				}
 				if !isKindInScopeForSkip(wl.GetKind(), scanInfo) || !isNamespaceInScopeForSkip(wl.GetNamespace(), scanInfo) {
@@ -1078,6 +1081,46 @@ func extractGitRepo(path string) (string, *cautils.LocalGitRepository) {
 
 func (fileHandler *FileResourceHandler) GetClusterAPIServerInfo(_ context.Context) *version.Info {
 	return nil
+}
+
+// templatedWorkloadKinds are the built-in kinds with a pod template that rules read.
+var templatedWorkloadKinds = []string{"deployment", "replicaset", "statefulset", "daemonset", "job", "cronjob"}
+
+// isUnknownWorkload reports whether a resource embeds a PodSpec in a kind that rules
+// for workloads don't know, such as an Argo Rollout. Rules name the built-in kinds they
+// read, so a Deployment that no selected rule reads is out of their scope, not skipped.
+func isUnknownWorkload(resource workloadinterface.IMetadata) bool {
+	group, _ := k8sinterface.SplitApiVersion(resource.GetApiVersion())
+	// A CRD's group always has a dot, so "apps" and "batch" are Kubernetes' own.
+	if !strings.Contains(group, ".") && slices.Contains(templatedWorkloadKinds, strings.ToLower(resource.GetKind())) {
+		return false
+	}
+	return hasEmbeddedPodSpec(resource.GetObject())
+}
+
+// policiesReadWorkloadTemplates reports whether a rule of the policies reads a built-in
+// kind with a pod template. Only then does a workload of an unknown kind leave a gap: a
+// control that reads only RBAC objects, or only the API server's Pod, has nothing to say
+// about it.
+func policiesReadWorkloadTemplates(frameworks []reporthandling.Framework, scanningScope reporthandling.ScanningScopeType) bool {
+	warned := make(map[string]struct{})
+	for _, framework := range frameworks {
+		for _, control := range framework.Controls {
+			for _, rule := range control.Rules {
+				if cautils.ShouldSkipRuleWithWarned(control, rule, scanningScope, warned) {
+					continue
+				}
+				for _, match := range rule.Match {
+					for _, resource := range match.Resources {
+						if resource == "*" || slices.Contains(templatedWorkloadKinds, strings.TrimSuffix(strings.ToLower(resource), "s")) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func hasEmbeddedPodSpec(obj map[string]interface{}) bool {

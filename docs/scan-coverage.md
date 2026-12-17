@@ -68,7 +68,7 @@ Where penalties reflect data-quality degradations:
 - **Silent Failed GVR Pulls** ($P_{\text{failedGVR}} = 3\%$ per silent failed GVR pull): Required Kubernetes API resources could not be retrieved at all.
 - **Partial GVR Pulls** ($P_{\text{partialGVR}} = 2\%$ per partial pull): Resources were only partially retrievable (e.g. scoped selector or namespace listing failure).
 - **Policy Input Degradations** ($P_{\text{policy}} = 5\%$ per degraded policy input): A configured policy input (exceptions, control inputs) failed to load from its source and fell back to defaults.
-- **Skipped Manifests** ($P_{\text{manifest}} = 5\%$ per skipped manifest): Manifest files that failed parsing or schema validation.
+- **Skipped Manifests** ($P_{\text{manifest}} = 5\%$ per skipped manifest): Manifest files that failed parsing or schema validation, and, in a file scan, workloads of a kind that the selected controls don't know, such as an Argo `Rollout`, when those controls do read workloads. A Deployment is never counted because a control, for example one about RBAC, doesn't read it.
 
 Because penalties are applied for partial data collection and degraded policy inputs, evaluating every control in scope does not necessarily result in a 100% score if data collection was incomplete or degraded. A 100% Coverage Score requires that all applicable controls were evaluated with complete resource discovery, successful GVR pulls, intact policy inputs, and valid manifests.
 
