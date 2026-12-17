@@ -627,3 +627,32 @@ func TestWhatToFixFirstLoadedAcrossReportVersions(t *testing.T) {
 		})
 	}
 }
+
+func TestWhatToFixFirstLoadedWithoutPURLPreservesOnlyDirectEvidence(t *testing.T) {
+	for _, overlap := range []bool{true, false} {
+		t.Run(fmt.Sprintf("filtered_finding_in_full=%t", overlap), func(t *testing.T) {
+			known := mavenMatch("")
+			other := known
+			other.Vulnerability.ID = "CVE-other-parser"
+			matches := []storagev1.Match{other}
+			if overlap {
+				matches = append(matches, known)
+			}
+			full := imageReport("sha-web", matches...)
+			filtered := workloadReport("prod", "web", "sha-web", true, "complete", known)
+			out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{filtered, full},
+				[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{"top_findings": 5})
+			require.Len(t, out.Items, 1)
+			got, reasons := map[string]string{}, map[string]string{}
+			for _, f := range out.Items[0].TopFindings {
+				got[f.ID] = f.Loaded
+				reasons[f.ID] = f.LoadedReason
+			}
+			t.Logf("loaded: filtered=%s full_only=%s total=%d loaded_count=%d", got[known.Vulnerability.ID], got[other.Vulnerability.ID], out.Items[0].Findings.Total, out.Items[0].Findings.Loaded)
+			require.Equal(t, map[string]string{known.Vulnerability.ID: "yes", other.Vulnerability.ID: "unknown"}, got)
+			require.Equal(t, map[string]string{known.Vulnerability.ID: "", other.Vulnerability.ID: loadedReasonPURL}, reasons)
+			require.Equal(t, 2, out.Items[0].Findings.Total)
+			require.Equal(t, 1, out.Items[0].Findings.Loaded)
+		})
+	}
+}

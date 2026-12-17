@@ -41,7 +41,7 @@ const (
 	loadedReasonImageOnly    = "Kubescape has only the image's full report for this container (relevancy is off, or its runtime profile is not ready yet), so it does not know which packages are loaded"
 	loadedReasonProfiling    = "the report does not show that it was made from this container's completed runtime profile, so a package not seen loaded yet may still be loaded"
 	loadedReasonScanVersion  = "the filtered and full reports were generated with different scanner or vulnerability database versions"
-	loadedReasonPURL         = "the two reports name this package with different PURLs, or one of them without a PURL, so they cannot be matched for it"
+	loadedReasonPURL         = "the reports list different PURLs for this package or at least one is missing, so the package cannot be matched confidently"
 )
 
 const whatToFixFirstNote = "The score adds points per signal (proposal Fix What Matters, section 7.3). " +
@@ -603,14 +603,15 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 	return out, notes
 }
 
-// loadedKey identifies a package independently of the CVEs each report found. kubevuln builds
-// the filtered report from packages of the image's SBOM, so a package keeps
-// its PURL in both. Two copies of a package (say, Go's stdlib in two
-// binaries) can carry the same CVE at different versions, and two Maven
-// artifacts can share a name and version under different group IDs; only the
-// loaded one is "yes".
-func loadedKey(m storagev1beta1.Match) [4]string {
-	return [4]string{m.Artifact.Name, m.Artifact.Version, string(m.Artifact.Type), m.Artifact.PURL}
+// loadedKey identifies the package across findings when the PURL is present.
+// Without a PURL, two packages may share a name, version and type; retain
+// only the filtered finding's own evidence, not evidence for other CVEs.
+func loadedKey(m storagev1beta1.Match) [5]string {
+	findingID := ""
+	if m.Artifact.PURL == "" {
+		findingID = m.Vulnerability.ID
+	}
+	return [5]string{m.Artifact.Name, m.Artifact.Version, string(m.Artifact.Type), m.Artifact.PURL, findingID}
 }
 
 // findingKey keeps distinct CVEs for a package when combining both reports.
@@ -618,7 +619,7 @@ func findingKey(m storagev1beta1.Match) [5]string {
 	return [5]string{m.Vulnerability.ID, m.Artifact.Name, m.Artifact.Version, string(m.Artifact.Type), m.Artifact.PURL}
 }
 
-// packageKey is loadedKey without the PURL.
+// packageKey identifies the fields available even when a PURL is missing.
 func packageKey(m storagev1beta1.Match) [3]string {
 	return [3]string{m.Artifact.Name, m.Artifact.Version, string(m.Artifact.Type)}
 }
@@ -626,7 +627,7 @@ func packageKey(m storagev1beta1.Match) [3]string {
 // reportPair indexes a workload's filtered report against its image's full
 // report.
 type reportPair struct {
-	loaded       map[[4]string]bool
+	loaded       map[[5]string]bool
 	filteredPURL map[[3]string][]string
 	fullReportIndex
 }
@@ -639,7 +640,7 @@ type fullReportIndex struct {
 
 func newReportPair(filtered []storagev1beta1.Match, full fullReportIndex) reportPair {
 	p := reportPair{
-		loaded:          make(map[[4]string]bool, len(filtered)),
+		loaded:          make(map[[5]string]bool, len(filtered)),
 		filteredPURL:    map[[3]string][]string{},
 		fullReportIndex: full,
 	}
