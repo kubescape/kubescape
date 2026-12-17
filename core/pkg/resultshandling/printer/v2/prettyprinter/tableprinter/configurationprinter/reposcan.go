@@ -121,5 +121,8 @@ func (rp *RepoPrinter) generateTableNextSteps(controlSummary reportsummary.ICont
 	if controlSummary == nil {
 		return ""
 	}
+	if isCustomControlID(controlSummary.GetID()) {
+		return customRuleNextStep
+	}
 	return fmt.Sprintf("$ kubescape scan control %s %s -v", controlSummary.GetID(), strings.Join(inputPatterns, ","))
 }

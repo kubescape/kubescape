@@ -2,14 +2,18 @@ package configurationprinter
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/jedib0t/go-pretty/v6/table"
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // failedCtrl is a tiny helper that returns a ControlSummary that the rendering
@@ -309,4 +313,45 @@ func TestSortControlSummaries_DeterministicTieBreaking(t *testing.T) {
 	sortControlSummaries(ctrls)
 	assert.Equal(t, "C-0010", ctrls[0].GetID())
 	assert.Equal(t, "C-0020", ctrls[1].GetID())
+}
+
+func TestCategoryRenderOrder_OtherLast(t *testing.T) {
+	categories := map[string]CategoryControls{
+		"Cat-1": {}, "Cat-2": {}, "A-custom": {}, "Z-custom": {}, otherCategoryID: {},
+	}
+	got := categoryRenderOrder([]string{"Cat-2", "Cat-1"}, categories)
+	t.Logf("category order: %v", got)
+	assert.Equal(t, []string{"Cat-2", "Cat-1", "A-custom", "Z-custom", otherCategoryID}, got)
+}
+
+func TestPrintCategoriesTables_CustomRuleGuidance(t *testing.T) {
+	policy := filepath.Join(t.TempDir(), "require-owner.rego")
+	require.NoError(t, os.WriteFile(policy, []byte("package armo_builtins\n\nimport rego.v1\n\ndeny contains msg if {\n not input.metadata.labels.owner\n msg := \"set an owner label\"\n}\n"), 0600))
+	framework, err := getter.LoadCustomRules(policy)
+	require.NoError(t, err)
+	require.Len(t, framework.Controls, 1)
+	ctrl := failedCtrl(framework.Controls[0].ControlID, "Require owner label", "", "", "", "")
+	ctrl.Category = nil
+	sd := &reportsummary.SummaryDetails{Controls: map[string]reportsummary.ControlSummary{ctrl.ControlID: ctrl}}
+	for _, tc := range []struct {
+		name        string
+		printer     TablePrinter
+		hasNextStep bool
+	}{
+		{"repo", NewRepoPrinter([]string{"deployment.yaml"}), true},
+		{"cluster", NewClusterPrinter(), true},
+		{"workload", NewWorkloadPrinter(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			tc.printer.PrintCategoriesTables(&out, sd, nil)
+			t.Logf("rendered:\n%s", out.String())
+			assert.Contains(t, out.String(), ctrl.Name)
+			assert.NotContains(t, out.String(), "scan control "+ctrl.ControlID)
+			assert.NotContains(t, out.String(), docsPrefix+"/"+ctrl.ControlID)
+			if tc.hasNextStep {
+				assert.Contains(t, out.String(), "Rerun this scan with -v and the same --custom-rules path")
+			}
+		})
+	}
 }

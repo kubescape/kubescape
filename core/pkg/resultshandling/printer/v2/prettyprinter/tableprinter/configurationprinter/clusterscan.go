@@ -97,5 +97,8 @@ func (cp *ClusterPrinter) generateTableNextSteps(controlSummary reportsummary.IC
 	if controlSummary == nil {
 		return ""
 	}
+	if isCustomControlID(controlSummary.GetID()) {
+		return customRuleNextStep
+	}
 	return fmt.Sprintf("%s %s -v", scanControlPrefix, controlSummary.GetID())
 }
