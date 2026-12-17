@@ -15,7 +15,8 @@ func TestFindDocumentIndexConcurrentIdentity(t *testing.T) {
 		"kind: Deployment\nmetadata: {name: unscoped}\n---\n" +
 		"kind: Deployment\nmetadata: invalid\n---\n" +
 		"kind: Deployment\nmetadata: {name: duplicate}\n---\n" +
-		"kind: Deployment\nmetadata: {name: duplicate, namespace: prod}\n"
+		"kind: Deployment\nmetadata: {name: duplicate, namespace: prod}\n---\n" +
+		"kind: Deployment\nmetadata: {name: broken, namespace: [prod]}\n"
 	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -35,6 +36,8 @@ func TestFindDocumentIndexConcurrentIdentity(t *testing.T) {
 		{"unscoped", "other", 2, true},
 		{"duplicate", "prod", 0, false},
 		{"duplicate", "dev", 4, true},
+		{"broken", "", 0, false},
+		{"broken", "prod", 0, false},
 		{"missing", "", 0, false},
 	} {
 		t.Run(tc.name+"/"+tc.namespace, func(t *testing.T) {

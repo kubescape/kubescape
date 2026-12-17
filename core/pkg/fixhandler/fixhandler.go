@@ -768,9 +768,16 @@ type resourceSource struct {
 // only reads the report to decide which edits to make. The cluster path has no
 // file, so it has to decline these instead.
 //
-// Everything else removeData strips — the last-applied annotation,
-// managedFields and status — this package removes deliberately anyway, so a
-// resource that passes this check is byte-faithful in every field that matters.
+// removeData also masks secret-looking values outside env: flag values in
+// container args and commands, probe and lifecycle HTTP headers, URL
+// passwords and annotations with secret-looking keys (opaprocessor/redact.go).
+// The placeholder there is often only part of a string, as in
+// "--db-password=XXXXXX", so the last check searches every string in the
+// object for it rather than comparing whole values. Searching everything also
+// covers masking added to the scanner later.
+//
+// What removeData strips besides these — the last-applied annotation,
+// managedFields and status — this package removes deliberately anyway.
 //
 // Known gap: a container using only envFrom is undetectable here, because
 // envFrom is deleted outright rather than replaced with a marker. Such a
@@ -812,7 +819,36 @@ func redactedContentReason(obj map[string]any) string {
 		}
 	}
 
+	if containsRedactedValue(obj) {
+		return "skipped: manifest contains scanner-redacted values that cannot be safely restored"
+	}
+
 	return ""
+}
+
+// containsRedactedValue recursively checks whether an object contains
+// scanner-redacted values, even when they appear inside larger strings.
+func containsRedactedValue(v any) bool {
+	switch v := v.(type) {
+	case string:
+		return strings.Contains(v, "XXXXXX")
+
+	case map[string]any:
+		for _, value := range v {
+			if containsRedactedValue(value) {
+				return true
+			}
+		}
+
+	case []any:
+		for _, item := range v {
+			if containsRedactedValue(item) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // clusterResourceLocation stands in for the file path a cluster resource does

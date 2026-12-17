@@ -150,3 +150,19 @@ func TestCatalogWorkloadAndNodeScenarios(t *testing.T) {
 		"workload-host-capability-to-node-control": true,
 	})
 }
+
+func TestCatalogImpactAndControlPlaneScenarios(t *testing.T) {
+	assertCatalogScenarioVerdicts(t, map[string]bool{
+		"role-binding-to-availability-impact":      true,
+		"service-exposure-to-backend-reachability": false,
+		"aggregated-api-backend-control":           false,
+	})
+}
+
+func TestCatalogControllerDelegationScenarios(t *testing.T) {
+	assertCatalogScenarioVerdicts(t, map[string]bool{
+		"controller-generated-overprivileged-identity":       false,
+		"cross-namespace-reference-without-delegation-grant": false,
+		"controller-user-input-to-local-resource-read":       true,
+	})
+}

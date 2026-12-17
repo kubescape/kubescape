@@ -48,8 +48,14 @@ on:
       - "KREW_RELEASE.md"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Same grouping as 00-pr-scanner.yaml and rbac-parity.yaml. PR runs
+  # already share refs/pull/<n>/merge, separate from master, and cancel
+  # their superseded predecessor. A schedule or workflow_dispatch run on
+  # master shares refs/heads/master with another run of the same trigger,
+  # so without run_id overlapping scheduled/manual runs would cancel or
+  # replace each other and lose a verdict.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   validate-config:

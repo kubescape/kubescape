@@ -59,6 +59,9 @@ type exposureCorrelation struct {
 // with the workload's vulnerabilities. analyze_vulnerability_exposure and
 // what_to_fix_first share it, so both read exposure the same way.
 func correlateExposure(ctx context.Context, k8sClient *k8sinterface.KubernetesApi, namespace string, vulnsByWorkload map[vulnexposure.Workload][]storagev1beta1.Vulnerability, minSeverity vulnexposure.Severity) (*exposureCorrelation, *mcp.CallToolResult) {
+	if k8sClient == nil || k8sClient.DynamicClient == nil {
+		return nil, mcpToolError(ErrCodeK8sClientError, "failed to get k8s client: kubernetes dynamic client is nil", nil)
+	}
 	dynClient := k8sClient.DynamicClient
 	endpoints := make(map[vulnexposure.Workload]networkpolicy.Endpoint, len(vulnsByWorkload))
 	var unresolvedWorkloads []vulnexposure.Workload

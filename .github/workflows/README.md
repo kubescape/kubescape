@@ -36,6 +36,10 @@ The code is merged, no other actions are needed.
 
 The E2E system tests do **not** run on merge — `run-system-tests` is gated on `github.event_name != 'push'`. Each push run gets a concurrency group of its own (`github.run_id`) and is never cancelled, so a burst of merges cannot cancel or replace another merge's run; pull request runs are still grouped by ref and superseded by the next push to the PR. `internal/ghworkflows/masterbuild_test.go` asserts all of this.
 
+### Managing concurrent PR runs
+
+Every workflow that runs on a pull request uses the same concurrency grouping: a PR's runs share one group keyed on its ref, so a new push cancels the run it made obsolete (`cancel-in-progress` on pull request events only), while runs from any other trigger — a push to `master`, a schedule, a manual dispatch — each get a group of their own and are never cancelled or replaced by a pending run (`github.run_id`). That is the whole of the CI-load control this repository applies, and it is applied per pull request by choice, not per contributor: grouping by PR author is expressible (`github.event.pull_request.user.login` is available in a concurrency group), but it would only serialize or cancel one contributor's PRs against each other — it does not cap how many PRs a contributor may hold open, and cancelling a legitimate second PR because a first is still running is worse than running both. Capping open PRs per contributor, or gating first-time contributors behind an approval label, remains an organization-level policy outside these workflow files; the tradeoff is recorded in issue #3020 and deliberately not implemented here, because a hard cap blocks legitimate parallel work (a fix, its test, and its docs change are often three PRs) while the per-ref grouping already removes the wasteful kind of run — superseded ones.
+
 
 ## Release process
 
@@ -63,6 +67,8 @@ The workflow can also be started manually via `workflow_dispatch`, which exposes
 Reusable workflows — the ones invoked by another workflow through `on: workflow_call` — carry an alphabetic prefix (`a-pr-scanner.yaml`). A workflow that invokes one carries a numeric prefix (`00-pr-scanner.yaml`). `02-release.yaml` also carries a numeric prefix, but it invokes nothing: it is an event-triggered entrypoint that does its work inline. Workflows that are neither reusable nor callers, such as `scorecard.yml`, sit outside the convention.
 
 `osps-baseline.yml` is one of those standalone workflows. It runs the OSPS Baseline scanner against this repository on every push to `master`, weekly, and on manual dispatch, using the `osps-baseline-2026-08` catalog. Results appear in the run summary and in the `osps-baseline-results` artifact, kept for 30 days; nothing is published outside the repository. The Security Insights file at the repository root lists it under `repository.security.tools`.
+
+`codeql.yml` is standalone too. It runs GitHub CodeQL static analysis over the Go code on every PR against `master`, on every push to `master`, weekly, and on manual dispatch, building every package with `go build ./...` and `CGO_ENABLED=0` as the release does. Because it runs on a Linux runner, Windows-only files (`//go:build windows`) are not analysed. Findings appear under the repository's Security > Code scanning tab. The workflow itself does not fail on findings, but GitHub's separate CodeQL check on a PR can fail on new high-severity alerts; it blocks merging only if branch protection requires it. It has no `paths-ignore`, because OpenSSF Scorecard's SAST check counts the merged commits that a SAST tool ran on. CodeQL default setup must stay off in the repository settings (the "Advanced" option), because GitHub rejects results from a workflow while default setup is on.
 
 ## Screenshot
 

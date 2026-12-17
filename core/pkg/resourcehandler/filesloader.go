@@ -954,6 +954,11 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 
 		if err == nil {
 			source = relSource
+			// The scan may have reached the root through a symlink. Naming the
+			// directory under the same root lets consumers compare the two.
+			if repoRoot != "" && filepath.IsLocal(relSource) {
+				kustomizeDirectoryName = filepath.Join(repoRoot, relSource)
+			}
 		}
 
 		// Path carries the root RelativePath was computed against, so consumers can

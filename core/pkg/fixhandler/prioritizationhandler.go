@@ -1,8 +1,10 @@
 package fixhandler
 
 import (
+	"encoding/json"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -42,12 +44,12 @@ var fsMutatingSyscalls = map[string]bool{
 	"mount": true,
 }
 
-// profileMarkedIncomplete reports whether the profile's annotations explicitly
+// ProfileMarkedIncomplete reports whether the profile's annotations explicitly
 // say it is still learning or was only partially observed. Missing annotations
 // are not treated as incomplete, which keeps unannotated profiles (for example
 // hand-written ones) on the pre-existing behavior. A completed/full profile is
 // not proof of complete coverage; it only means no such marker is present.
-func profileMarkedIncomplete(profile *storagev1beta1.ContainerProfile) bool {
+func ProfileMarkedIncomplete(profile *storagev1beta1.ContainerProfile) bool {
 	annotations := profile.GetAnnotations()
 	if status, ok := annotations[idhelpers.StatusMetadataKey]; ok && status != idhelpers.Completed {
 		return true
@@ -138,7 +140,7 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 	// Both the read-only rootfs and the drop-ALL suggestions are inferred from
 	// something not having been observed, so they are withheld when the profile
 	// says its observations are not complete.
-	absenceEvidenceUsable := !profileMarkedIncomplete(profile)
+	absenceEvidenceUsable := !ProfileMarkedIncomplete(profile)
 	if !absenceEvidenceUsable {
 		logger.L().Debug("skipping absence-based profile drift suggestions: container profile is marked incomplete",
 			helpers.String("profile", profile.GetName()))
@@ -198,13 +200,9 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 
 	if len(profile.Spec.Capabilities) == 0 {
 		if absenceEvidenceUsable && !existingDrops["ALL"] {
-			var finalDrops []string
-			for k := range existingDrops {
-				finalDrops = append(finalDrops, "\""+k+"\"")
-			}
-			sort.Strings(finalDrops)
-			finalDrops = append(finalDrops, "\"ALL\"")
-			dropsValue := "[" + strings.Join(finalDrops, ",") + "]"
+			finalDrops := slices.Sorted(maps.Keys(existingDrops))
+			finalDrops = append(finalDrops, "ALL")
+			dropsValue := capabilityDropList(finalDrops)
 			path := baseContextPath + ".capabilities.drop"
 			expr := FixPathToValidYamlExpression(path, dropsValue, documentIndexInYaml)
 			fixes = append(fixes, FixSuggestion{
@@ -221,23 +219,16 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 			exercised[cap] = true
 		}
 
-		var dropsToAdd []string
-		if !exercised["SYS_ADMIN"] && !existingDrops["SYS_ADMIN"] {
-			dropsToAdd = append(dropsToAdd, "\"SYS_ADMIN\"")
-			existingDrops["SYS_ADMIN"] = true
-		}
-		if !exercised["NET_ADMIN"] && !existingDrops["NET_ADMIN"] {
-			dropsToAdd = append(dropsToAdd, "\"NET_ADMIN\"")
-			existingDrops["NET_ADMIN"] = true
+		added := false
+		for _, c := range []string{"SYS_ADMIN", "NET_ADMIN"} {
+			if !exercised[c] && !existingDrops[c] {
+				existingDrops[c] = true
+				added = true
+			}
 		}
 
-		if len(dropsToAdd) > 0 {
-			var finalDrops []string
-			for k := range existingDrops {
-				finalDrops = append(finalDrops, "\""+k+"\"")
-			}
-			sort.Strings(finalDrops)
-			dropsValue := "[" + strings.Join(finalDrops, ",") + "]"
+		if added {
+			dropsValue := capabilityDropList(slices.Sorted(maps.Keys(existingDrops)))
 			path := baseContextPath + ".capabilities.drop"
 			expr := FixPathToValidYamlExpression(path, dropsValue, documentIndexInYaml)
 			fixes = append(fixes, FixSuggestion{
@@ -248,4 +239,13 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 	}
 
 	return fixes
+}
+
+// capabilityDropList writes capability names as a JSON list, the value of a
+// capabilities.drop fix. json.Marshal quotes and escapes each name, so the
+// value stays one well-formed list whatever the names hold.
+func capabilityDropList(names []string) string {
+	// A []string always marshals.
+	b, _ := json.Marshal(names)
+	return string(b)
 }

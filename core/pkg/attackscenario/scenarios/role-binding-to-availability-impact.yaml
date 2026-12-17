@@ -1,0 +1,23 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: role-binding-to-availability-impact
+spec:
+  description: A collected subject can delete workload controllers, while actual availability impact requires runtime evidence.
+  impact: service-availability
+  maxBindings: 512
+  bind:
+    actor:
+      from: rbac.subjects
+  steps:
+    - id: subject-deletes-controllers
+      require:
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
+        verb: delete
+        resource:
+          group: apps
+          resource: deployments
+    - id: availability-impact-observed
+      require:
+        fact: external.availabilityImpactObservation

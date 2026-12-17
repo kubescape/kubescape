@@ -183,6 +183,40 @@ func TestDetectProfileDrift_DropAllAlreadyPresent(t *testing.T) {
 	}
 }
 
+// The drop list keeps the capabilities the container already drops, in
+// order, adds what the profile allows, and is written as a JSON list.
+func TestDetectProfileDrift_DropListValue(t *testing.T) {
+	manifest := driftTestManifest + `    securityContext:
+      capabilities:
+        drop: ["NET_RAW", "CHOWN"]
+`
+	complete := map[string]string{idhelpers.StatusMetadataKey: idhelpers.Completed, idhelpers.CompletionMetadataKey: idhelpers.Full}
+	for name, tc := range map[string]struct {
+		caps []string
+		want string
+	}{
+		"profile without capabilities": {nil, `["CHOWN","NET_RAW","ALL"]`},
+		"profile using CHOWN":          {[]string{"CHOWN"}, `["CHOWN","NET_ADMIN","NET_RAW","SYS_ADMIN"]`},
+		"profile using SYS_ADMIN":      {[]string{"SYS_ADMIN"}, `["CHOWN","NET_ADMIN","NET_RAW"]`},
+		"profile using both admin":     {[]string{"SYS_ADMIN", "NET_ADMIN"}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got []string
+			for _, f := range DetectProfileDrift([]byte(manifest), driftProfile(complete, tc.caps, nil), "Pod", "app", 0) {
+				if strings.HasSuffix(f.FixPath.Path, ".capabilities.drop") {
+					got = append(got, f.FixPath.Value)
+					assert.True(t, strings.HasSuffix(f.YamlExpression, " |= "+f.FixPath.Value), f.YamlExpression)
+				}
+			}
+			if tc.want == "" {
+				assert.Empty(t, got)
+				return
+			}
+			assert.Equal(t, []string{tc.want}, got)
+		})
+	}
+}
+
 // A suppressed suggestion must not reach the application list of the CLI path.
 func TestPrepareResourcesToFix_IncompleteProfileSuppressesDrift(t *testing.T) {
 	dir := t.TempDir()

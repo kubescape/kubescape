@@ -1,6 +1,7 @@
 package vapreconcile
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -510,7 +511,11 @@ func BuildCoverage(
 				result.Bound = true
 				result.PolicyName = name
 			}
-			for _, b := range rawBindings {
+			sortedBindings := slices.Clone(rawBindings)
+			slices.SortStableFunc(sortedBindings, func(a, b unstructured.Unstructured) int {
+				return cmp.Compare(a.GetName(), b.GetName())
+			})
+			for _, b := range sortedBindings {
 				scope, err := resolveBindingScope(b)
 				if err != nil {
 					// A binding this malformed cannot be evaluated for scope;
@@ -528,7 +533,13 @@ func BuildCoverage(
 			if result.Bound {
 				reason = "no binding's scope covers this resource"
 			policyLoop:
-				for name, scopes := range scopesByPolicy {
+				// Iterate policyNames rather than scopesByPolicy so multi-policy
+				// rejection reasons do not depend on Go map iteration order.
+				for _, name := range policyNames {
+					scopes := scopesByPolicy[name]
+					if len(scopes) == 0 {
+						continue
+					}
 					policyScope := policyScopes[name]
 					if policyScope == nil {
 						reason = "policy selectors could not be evaluated"
@@ -677,6 +688,11 @@ func CollectFailingResourcesByControlFromCatalog(
 			}
 			byControl[ac.ControlID] = append(byControl[ac.ControlID], info)
 		}
+	}
+	for controlID := range byControl {
+		slices.SortFunc(byControl[controlID], func(a, b ResourceInfo) int {
+			return cmp.Compare(a.ResourceID, b.ResourceID)
+		})
 	}
 	return byControl
 }

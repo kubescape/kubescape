@@ -505,10 +505,8 @@ func extractFailingResourcesWithMatcher(report *reporthandlingv2.PostureReport, 
 					var sourcePathFile string
 					if obj := rawRes.GetObject(); obj != nil {
 						if sp, ok := obj["sourcePath"].(string); ok && sp != "" {
-							if idx := strings.LastIndex(sp, ":"); idx != -1 {
-								if _, err := strconv.Atoi(sp[idx+1:]); err == nil {
-									sp = sp[:idx]
-								}
+							if filePath, _, err := getFilePathAndIndex(sp); err == nil {
+								sp = filePath
 							}
 							sourcePathFile = sp
 						}
@@ -557,10 +555,16 @@ func extractFailingResourcesWithMatcher(report *reporthandlingv2.PostureReport, 
 							rejectedResourceIDs[resResult.ResourceID] = true
 							break
 						}
-						if rel, err := filepath.Rel(basePath, resolved); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+						if rel, err := filepath.Rel(basePath, resolved); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 							entry.FilePath = rel
 						}
 					}
+				}
+
+				// Scans store relative paths with the OS separator, so answer with '/'
+				// on every OS, with or without base_path.
+				if !filepath.IsAbs(entry.FilePath) {
+					entry.FilePath = filepath.ToSlash(entry.FilePath)
 				}
 
 				byResourceID[resResult.ResourceID] = entry

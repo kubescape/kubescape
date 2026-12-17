@@ -3,14 +3,19 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
+	"github.com/kubescape/kubescape/v4/core/pkg/vulnexposure"
 	storagev1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
+	storagefake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -73,9 +78,9 @@ func workloadReport(ns, name, imageID string, filtered bool, completion string, 
 	m.Annotations[manifestContainerAnnotation] = "app"
 	if completion != "" {
 		m.Annotations[manifestCompletionAnnot] = completion
-	}
-	if completion == manifestCompletionComplete {
-		m.Annotations[manifestProfileStatusAnnot] = profileStatusCompleted
+		if completion == manifestCompletionComplete {
+			m.Annotations[manifestProfileStatusAnnot] = profileStatusCompleted
+		}
 	}
 	m.Labels = map[string]string{manifestContextLabel: "non-filtered"}
 	if filtered {
@@ -525,4 +530,70 @@ func TestWhatToFixFirstStatefulSetPodIndexFallback(t *testing.T) {
 		item := exposure(t, denyIngress(map[string]any{"app": "kafka"}))
 		require.Equal(t, "isolated", item.Exposure.Value)
 	})
+}
+
+func TestWhatToFixFirst_NilDynamicClientReturnsError(t *testing.T) {
+	ksServer := &KubescapeMcpserver{
+		s:         server.NewMCPServer("kubescape-test", "test", server.WithToolCapabilities(false)),
+		ksClient:  storagefake.NewClientset().SpdxV1beta1(),
+		k8sClient: &k8sinterface.KubernetesApi{},
+	}
+	createWhatToFixFirstTool(ksServer)
+
+	require.NotPanics(t, func() {
+		result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "what_to_fix_first", map[string]any{}))
+		require.True(t, result.IsError)
+		var toolErr ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+		require.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+	})
+}
+
+func fullImageIndexFixture(shared bool) []storagev1.VulnerabilityManifest {
+	const workloads, matches = 32, 128
+	full := []storagev1.Match{mavenMatch("org.full")}
+	for i := 1; i < matches; i++ {
+		full = append(full, wtffMatch(fmt.Sprintf("CVE-%d", i), "Critical", "openssl", ""))
+	}
+	items := []storagev1.VulnerabilityManifest{*imageReport("image-0", full...)}
+	for i := range workloads {
+		image := "image-0"
+		if !shared && i > 0 {
+			image = fmt.Sprintf("image-%d", i)
+			items = append(items, *imageReport(image, full...))
+		}
+		items = append(items, *workloadReport("prod", fmt.Sprintf("app-%d", i), image, true, "complete", mavenMatch("org.filtered")))
+	}
+	return items
+}
+
+func TestFindingsReuseFullImageIndex(t *testing.T) {
+	shared, distinct := fullImageIndexFixture(true), fullImageIndexFixture(false)
+	findings, notes := findingsFromManifests(shared, nil, "prod", vulnexposure.SeverityHigh)
+	want, wantNotes := findingsFromManifests(distinct, nil, "prod", vulnexposure.SeverityHigh)
+	require.Equal(t, want, findings)
+	require.Equal(t, wantNotes, notes)
+	require.Len(t, findings, 32)
+	for _, workloadFindings := range findings {
+		require.Len(t, workloadFindings, 129)
+		require.Equal(t, prioritize.LoadedUnknown, workloadFindings[0].Loaded)
+		require.Equal(t, loadedReasonPURL, workloadFindings[0].LoadedReason)
+		require.Equal(t, prioritize.LoadedYes, workloadFindings[128].Loaded)
+	}
+	allocs := func(items []storagev1.VulnerabilityManifest) float64 {
+		return testing.AllocsPerRun(5, func() {
+			findingsFromManifests(items, nil, "prod", vulnexposure.SeverityHigh)
+		})
+	}
+	sharedAllocs, distinctAllocs := allocs(shared), allocs(distinct)
+	t.Logf("workloads=32, full matches=128, shared allocs=%.0f, distinct allocs=%.0f, findings per workload=129", sharedAllocs, distinctAllocs)
+	require.Less(t, sharedAllocs, distinctAllocs*0.75)
+}
+
+func BenchmarkFindingsSharedFullImage(b *testing.B) {
+	items := fullImageIndexFixture(true)
+	b.ReportAllocs()
+	for b.Loop() {
+		findingsFromManifests(items, nil, "prod", vulnexposure.SeverityHigh)
+	}
 }

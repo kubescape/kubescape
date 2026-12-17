@@ -1136,6 +1136,26 @@ func TestSetSeverityToSummaryMap(t *testing.T) {
 	}
 }
 
+func TestSetSeverityToSummaryMap_CaseInsensitiveFixedState(t *testing.T) {
+	summary := make(map[string]*imageprinter.SeveritySummary)
+	cves := []imageprinter.CVE{
+		{ID: "CVE-2024-0001", Severity: "critical", FixedState: "Fixed"},
+		{ID: "CVE-2024-0002", Severity: "Critical", FixedState: " FIXED "},
+		{ID: "CVE-2024-0003", Severity: "HIGH", FixedState: "fixed"},
+		{ID: "CVE-2024-0004", Severity: "high", FixedState: string(v5.NotFixedState)},
+	}
+
+	setSeverityToSummaryMap(cves, summary)
+
+	require.Contains(t, summary, "Critical")
+	assert.Equal(t, 2, summary["Critical"].NumberOfCVEs)
+	assert.Equal(t, 2, summary["Critical"].NumberOfFixableCVEs)
+
+	require.Contains(t, summary, "High")
+	assert.Equal(t, 2, summary["High"].NumberOfCVEs)
+	assert.Equal(t, 1, summary["High"].NumberOfFixableCVEs)
+}
+
 func createWorkloadWithLabels(name, namespace string, labels map[string]string) workloadinterface.IMetadata {
 	// Convert labels to map[string]interface{} for JSON marshaling
 	labelsInterface := make(map[string]any)

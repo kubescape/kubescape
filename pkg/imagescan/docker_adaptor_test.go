@@ -336,3 +336,28 @@ func TestDockerAdaptor_ShortNonFinalPageWithNextContinues(t *testing.T) {
 		"docker.io/short-ns/repo-2:latest",
 	}, images)
 }
+
+func TestDockerAdaptor_HugeRetryAfterIsCappedNotIgnored(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		// 1e10 seconds overflows time.Duration when multiplied by time.Second.
+		w.Header().Set("Retry-After", "10000000000")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	adaptor := NewDockerAdaptor(
+		WithDockerAPIBaseURL(srv.URL),
+		WithDockerInsecureHTTPCredentials(),
+		WithDockerMaxRetries(2),
+		WithDockerRetryBackoff(time.Millisecond),
+	)
+	require.NoError(t, adaptor.Login(context.Background(), "docker.io", RegistryCredentials{Token: "dckr_pat_" + t.Name()}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := adaptor.ListRepositories(ctx, "ns")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, int32(1), attempts.Load(), "the server asked the client to back off, so no retry should have been sent yet")
+}

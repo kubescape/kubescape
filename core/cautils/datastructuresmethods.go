@@ -1,7 +1,10 @@
 package cautils
 
 import (
+	"context"
+	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/kubescape/backend/pkg/versioncheck"
 	"github.com/kubescape/go-logger"
@@ -210,6 +213,50 @@ func isControlFitToScanScope(control reporthandling.Control, scanScopeMatches re
 		}
 	}
 	return false
+}
+
+// CheckRequestedControlsScope warns about every control the user named that
+// Policies.Set drops because it does not apply to the scan target, and returns
+// an error when nothing that was requested can be reported. Call it once the cluster
+// metadata is collected: the scanning scope depends on the cloud provider.
+func CheckRequestedControlsScope(ctx context.Context, sessionObj *OPASessionObj, scanInfo *ScanInfo) error {
+	if scanInfo.ScanAll { // the controls were listed by Kubescape, not named by the user
+		return nil
+	}
+	scanningScope := GetScanningScope(sessionObj.Metadata.ContextMetadata)
+	// Policies.Set keeps manual review controls in the report in every scope
+	isReported := func(control reporthandling.Control) bool {
+		return isControlFitToScanScope(control, scanningScope) || control.GetActionRequiredAttribute() == string(apis.SubStatusManualReview)
+	}
+	var outOfScope []string
+	applicable := false
+	for _, framework := range sessionObj.Policies {
+		// Controls requested by ID are grouped in a framework without a name.
+		// Out-of-scope controls inside a named framework are expected.
+		if framework.Name != "" {
+			if isFrameworkFitToScanScope(framework, scanningScope) && slices.ContainsFunc(framework.Controls, isReported) {
+				applicable = true
+			}
+			continue
+		}
+		for _, control := range framework.Controls {
+			if isReported(control) {
+				applicable = true
+				continue
+			}
+			matches := make([]string, 0, len(control.ScanningScope.Matches))
+			for _, match := range control.ScanningScope.Matches {
+				matches = append(matches, string(match))
+			}
+			controlScope := strings.Join(matches, ", ")
+			outOfScope = append(outOfScope, fmt.Sprintf("%s (%s)", control.ControlID, controlScope))
+			logger.L().Ctx(ctx).Warning(fmt.Sprintf("control %s applies only to scope %s, this target is scanned as %q: skipped", control.ControlID, controlScope, scanningScope))
+		}
+	}
+	if len(outOfScope) > 0 && !applicable {
+		return fmt.Errorf("none of the requested controls apply to this target, which is scanned as %q: %s", scanningScope, strings.Join(outOfScope, ", "))
+	}
+	return nil
 }
 
 func isFrameworkFitToScanScope(framework reporthandling.Framework, scanScopeMatches reporthandling.ScanningScopeType) bool {

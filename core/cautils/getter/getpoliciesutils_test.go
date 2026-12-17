@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	beClient "github.com/kubescape/backend/pkg/client/v1"
 	"github.com/stretchr/testify/assert"
@@ -494,4 +495,22 @@ func TestSetHeaders(t *testing.T) {
 		assert.NotPanics(t, func() { setHeaders(req, nil) })
 		assert.Empty(t, req.Header)
 	})
+}
+
+func TestHttpRespToString_ErrorBodyTruncationKeepsValidUTF8(t *testing.T) {
+	t.Parallel()
+
+	// 1023 ASCII bytes then a 3-byte rune: the 1024-byte cut lands inside it.
+	body := strings.Repeat("a", 1023) + "世" + strings.Repeat("b", 10)
+	resp := &http.Response{
+		Status:     "502 Bad Gateway",
+		StatusCode: http.StatusBadGateway,
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+
+	_, err := httpRespToString(resp)
+
+	require.Error(t, err)
+	assert.True(t, utf8.ValidString(err.Error()), "error message must stay valid UTF-8")
+	assert.Equal(t, "http-error: '502 Bad Gateway', reason: '"+strings.Repeat("a", 1023)+"'", err.Error())
 }

@@ -375,6 +375,7 @@ func (s *imageScanStore) completeJob(id string, resp *imageScanResponse, err err
 		if err != nil {
 			snap.status = "failed"
 			snap.err = err
+			snap.expires = now.Add(scanResultsTTL)
 		} else {
 			snap.status = "completed"
 			snap.response = resp
@@ -393,6 +394,7 @@ func (s *imageScanStore) completeJob(id string, resp *imageScanResponse, err err
 	if err != nil {
 		snap.status = "failed"
 		snap.err = err
+		snap.expires = now.Add(scanResultsTTL)
 		close(snap.done)
 		s.mu.Unlock()
 		return

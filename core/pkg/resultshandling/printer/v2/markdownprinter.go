@@ -341,6 +341,9 @@ func mdWriteImageSeveritySummary(w io.Writer, severities map[string]*imageprinte
 	totalFixable := 0
 	for _, severity := range mdImageSeverityOrder(severities) {
 		summary := severities[severity]
+		if summary == nil {
+			continue
+		}
 		totalCVEs += summary.NumberOfCVEs
 		totalFixable += summary.NumberOfFixableCVEs
 		ew.printf("| %s | %d | %d |\n", mdEscapeCell(severity), summary.NumberOfCVEs, summary.NumberOfFixableCVEs)
@@ -402,7 +405,10 @@ func mdWriteImageVulnerabilities(w io.Writer, cves []imageprinter.CVE) error {
 
 func mdImageSeverityOrder(severities map[string]*imageprinter.SeveritySummary) []string {
 	out := make([]string, 0, len(severities))
-	for severity := range severities {
+	for severity, summary := range severities {
+		if summary == nil {
+			continue
+		}
 		out = append(out, severity)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -419,6 +425,9 @@ func mdImageSeverityOrder(severities map[string]*imageprinter.SeveritySummary) [
 func mdSortedImagePackages(packages map[string]*imageprinter.PackageScore) []*imageprinter.PackageScore {
 	out := make([]*imageprinter.PackageScore, 0, len(packages))
 	for _, pkg := range packages {
+		if pkg == nil {
+			continue
+		}
 		out = append(out, pkg)
 	}
 	sort.SliceStable(out, func(i, j int) bool {

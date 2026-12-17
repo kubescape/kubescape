@@ -7,9 +7,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestRegoCELParityAgentSandboxEdgeCases reproduces and pins the five
-// Agent Sandbox Rego-vs-CEL disagreements tracked in #6257 (first observed in
-// #6227) for null, empty, type-mismatched, and missing manifest fields.
+// TestRegoCELParityAgentSandboxEdgeCases reproduces the five Agent Sandbox
+// Rego-vs-CEL disagreements tracked in #6257 (first observed in #6227) for null,
+// empty, type-mismatched, and missing manifest fields. Three are still pinned as
+// divergences. The two owned by cel-admission-library#223 (C-0309 null and
+// C-0311 empty string) were fixed in cel-admission-library v0.17, so those cases
+// now assert that the two sides agree.
 //
 // Kubescape scans local manifests offline without a live API server normalizing
 // or rejecting schema-invalid objects, so each case loads the shared vendored
@@ -43,13 +46,14 @@ func TestRegoCELParityAgentSandboxEdgeCases(t *testing.T) {
 		// true and null == false evaluates to false.
 		// Expected offline file-scan verdict: passed.
 		// Owning library: cel-admission-library (kubescape/cel-admission-library#223).
+		// Fixed in cel-admission-library v0.17: the two sides agree.
 		{
 			name:          "C-0309/sandboxtemplate-automount-null",
 			controlID:     "C-0309",
 			ruleName:      "agent-sandbox-service-account-token",
 			resourceID:    "extensions.agents.x-k8s.io/v1beta1/default/SandboxTemplate/null-automount",
 			wantRego:      parityVerdict(apis.StatusPassed),
-			wantCEL:       parityVerdict(apis.StatusFailed),
+			wantCEL:       parityVerdict(apis.StatusPassed),
 			expectedScan:  parityVerdict(apis.StatusPassed),
 			owningLibrary: "cel-admission-library",
 			trackingIssue: "kubescape/cel-admission-library#223",
@@ -117,13 +121,14 @@ func TestRegoCELParityAgentSandboxEdgeCases(t *testing.T) {
 		// passes.
 		// Expected offline file-scan verdict: failed.
 		// Owning library: cel-admission-library (kubescape/cel-admission-library#223).
+		// Fixed in cel-admission-library v0.17: the two sides agree.
 		{
 			name:          "C-0311/container-cpu-limit-empty-string",
 			controlID:     "C-0311",
 			ruleName:      "agent-sandbox-container-limits",
 			resourceID:    "agents.x-k8s.io/v1beta1/default/Sandbox/empty-cpu-limit",
 			wantRego:      parityVerdict(apis.StatusFailed),
-			wantCEL:       parityVerdict(apis.StatusPassed),
+			wantCEL:       parityVerdict(apis.StatusFailed),
 			expectedScan:  parityVerdict(apis.StatusFailed),
 			owningLibrary: "cel-admission-library",
 			trackingIssue: "kubescape/cel-admission-library#223",
@@ -254,6 +259,14 @@ func TestRegoCELParityAgentSandboxEdgeCases(t *testing.T) {
 				tc.name, tc.expectedScan, tc.owningLibrary, tc.trackingIssue, tc.schemaDecision)
 
 			diff := compareVerdicts(rego, cel)
+			if tc.wantRego == tc.wantCEL {
+				require.Empty(t, diff,
+					"%s: Rego and CEL should agree on the expected offline scan verdict %s (owner=%s, tracking=%s)",
+					tc.name, tc.expectedScan, tc.owningLibrary, tc.trackingIssue)
+				t.Logf("agreement %s (rego=%s cel=%s; expected offline=%s, owner=%s, tracking=%s)",
+					tc.name, tc.wantRego, tc.wantCEL, tc.expectedScan, tc.owningLibrary, tc.trackingIssue)
+				return
+			}
 			require.Equal(t,
 				[]string{tc.resourceID + ": rego=" + string(tc.wantRego) + " cel=" + string(tc.wantCEL)},
 				diff,

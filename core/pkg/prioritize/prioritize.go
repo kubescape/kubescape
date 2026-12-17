@@ -100,9 +100,13 @@ func DefaultWeights() Weights {
 
 // Finding is one vulnerability in one container of a workload.
 type Finding struct {
-	ID      string `json:"id"`
-	Package string `json:"package"`
-	Version string `json:"version,omitempty"`
+	Upstreams []string `json:"-"`
+	ID        string   `json:"id"`
+	// Aliases are the other IDs the scanner lists for the same
+	// vulnerability, such as the CVE behind a GHSA advisory.
+	Aliases []string `json:"aliases,omitempty"`
+	Package string   `json:"package"`
+	Version string   `json:"version,omitempty"`
 	// Type and PURL tell apart packages with the same name and version,
 	// such as two Maven artifacts with different group IDs.
 	Type     string `json:"package_type,omitempty"`
@@ -165,17 +169,36 @@ type RankedWorkload struct {
 	bestSeverity vulnexposure.Severity
 }
 
+// Points are the points one finding gets for each signal; Total is its score.
+type Points struct {
+	Severity    int `json:"severity"`
+	Loaded      int `json:"loaded"`
+	Exposure    int `json:"exposure"`
+	BlastRadius int `json:"blast_radius"`
+	Fixable     int `json:"fixable"`
+	Total       int `json:"total"`
+}
+
+// ScorePoints gives the points of one finding on a workload with the given
+// exposure and blast radius, signal by signal.
+func ScorePoints(f Finding, exposure Exposure, blast BlastRadius, w Weights) Points {
+	p := Points{
+		Severity:    w.Severity[vulnexposure.ParseSeverity(f.Severity)],
+		Loaded:      w.Loaded[normalizeLoaded(f.Loaded)],
+		Exposure:    w.Exposure[normalizeExposure(exposure)],
+		BlastRadius: w.BlastRadius[normalizeBlast(blast)],
+	}
+	if f.Fixable {
+		p.Fixable = w.Fixable
+	}
+	p.Total = p.Severity + p.Loaded + p.Exposure + p.BlastRadius + p.Fixable
+	return p
+}
+
 // ScoreFinding adds up the points of one finding on a workload with the
 // given exposure and blast radius.
 func ScoreFinding(f Finding, exposure Exposure, blast BlastRadius, w Weights) int {
-	score := w.Severity[vulnexposure.ParseSeverity(f.Severity)]
-	score += w.Loaded[normalizeLoaded(f.Loaded)]
-	score += w.Exposure[normalizeExposure(exposure)]
-	score += w.BlastRadius[normalizeBlast(blast)]
-	if f.Fixable {
-		score += w.Fixable
-	}
-	return score
+	return ScorePoints(f, exposure, blast, w).Total
 }
 
 // Rank scores every finding and ranks workloads by their best finding's
@@ -192,11 +215,20 @@ func Rank(inputs []WorkloadInput, w Weights, topFindings int) []RankedWorkload {
 		exposure := normalizeExposure(in.Exposure)
 		blast := normalizeBlast(in.Blast)
 
-		scored := make([]ScoredFinding, 0, len(findings))
+		// Keep the best finding even when the caller requests no details.
+		keep := max(1, topFindings)
+		capacity := len(findings)
+		if keep <= capacity/2 {
+			capacity = 2 * keep
+		}
+		scored := make([]ScoredFinding, 0, capacity)
 		var counts Counts
 		for _, f := range findings {
 			f.Loaded = normalizeLoaded(f.Loaded)
 			scored = append(scored, ScoredFinding{Finding: f, Score: ScoreFinding(f, exposure, blast, w)})
+			if len(scored) == capacity && keep < capacity {
+				scored = trimFindings(scored, keep)
+			}
 			counts.Total++
 			if sev := vulnexposure.ParseSeverity(f.Severity); sev >= vulnexposure.SeverityHigh {
 				counts.CriticalHigh++
@@ -208,11 +240,10 @@ func Rank(inputs []WorkloadInput, w Weights, topFindings int) []RankedWorkload {
 				}
 			}
 		}
-		sortFindings(scored)
-
+		scored = trimFindings(scored, keep)
 		top := scored
-		if topFindings < len(top) {
-			top = top[:max(topFindings, 0)]
+		if topFindings <= 0 {
+			top = []ScoredFinding{}
 		}
 		ranked = append(ranked, RankedWorkload{
 			Score:        scored[0].Score,
@@ -241,34 +272,64 @@ func Rank(inputs []WorkloadInput, w Weights, topFindings int) []RankedWorkload {
 	return ranked
 }
 
+// Retaining the earlier winners before appending the next batch preserves
+// stable ordering when a new finding ties with an existing one.
+func trimFindings(scored []ScoredFinding, keep int) []ScoredFinding {
+	if len(scored) < 2 {
+		return scored
+	}
+	if keep == 1 {
+		for _, candidate := range scored[1:] {
+			if findingRanksBefore(candidate, scored[0]) {
+				scored[0] = candidate
+			}
+		}
+		clear(scored[1:])
+		return scored[:1]
+	}
+
+	sortFindings(scored)
+	if keep < len(scored) {
+		clear(scored[keep:])
+		return scored[:keep]
+	}
+	return scored
+}
+
 // sortFindings orders a workload's findings: highest score, then severity,
 // then ID, package, container, version, package type and PURL.
 func sortFindings(f []ScoredFinding) {
 	sort.SliceStable(f, func(i, j int) bool {
-		a, b := f[i], f[j]
-		if a.Score != b.Score {
-			return a.Score > b.Score
-		}
+		return findingRanksBefore(f[i], f[j])
+	})
+}
+
+func findingRanksBefore(a, b ScoredFinding) bool {
+	if a.Score != b.Score {
+		return a.Score > b.Score
+	}
+	// Identical severity strings always have the same parsed rank.
+	if a.Severity != b.Severity {
 		if sa, sb := vulnexposure.ParseSeverity(a.Severity), vulnexposure.ParseSeverity(b.Severity); sa != sb {
 			return sa > sb
 		}
-		if a.ID != b.ID {
-			return a.ID < b.ID
-		}
-		if a.Package != b.Package {
-			return a.Package < b.Package
-		}
-		if a.Container != b.Container {
-			return a.Container < b.Container
-		}
-		if a.Version != b.Version {
-			return a.Version < b.Version
-		}
-		if a.Type != b.Type {
-			return a.Type < b.Type
-		}
-		return a.PURL < b.PURL
-	})
+	}
+	if a.ID != b.ID {
+		return a.ID < b.ID
+	}
+	if a.Package != b.Package {
+		return a.Package < b.Package
+	}
+	if a.Container != b.Container {
+		return a.Container < b.Container
+	}
+	if a.Version != b.Version {
+		return a.Version < b.Version
+	}
+	if a.Type != b.Type {
+		return a.Type < b.Type
+	}
+	return a.PURL < b.PURL
 }
 
 // dedupe drops repeated findings (same CVE, package, version, type, PURL and

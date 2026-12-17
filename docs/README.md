@@ -22,6 +22,7 @@ Welcome to the Kubescape documentation. This directory contains detailed guides 
 | [CLI Reference](cli-reference.md) | Complete command-line reference for all Kubescape commands |
 | [Architecture](architecture.md) | Technical architecture of Kubescape CLI and Operator |
 | [CEL Rule Engine](cel-engine.md) | Evaluating ValidatingAdmissionPolicy rules offline, and how scan and admission stay equivalent |
+| [CEL Conversion Guide](cel-conversion.md) | Migrating a regolibrary control from Rego to CEL: procedure, parity criteria and migration log |
 | [Evidence of Finding](evidence-contract.md) | What a rule must emit for `--show-evidence` to show a path, a value and a line, and the ways evidence goes missing |
 
 ### Features
@@ -114,6 +115,7 @@ We welcome contributions to improve our documentation! Please see the [Contribut
 | [environment-dependencies-policy.md](environment-dependencies-policy.md) | ✅ Current | Dependency policies |
 | [ics-ot-workloads.md](ics-ot-workloads.md) | ✅ Current | Scanning ICS/OT workloads on Kubernetes |
 | [cel-engine.md](cel-engine.md) | ✅ Current | CEL rule engine: offline VAP evaluation and scan/admission equivalence |
+| [cel-conversion.md](cel-conversion.md) | ✅ Current | Rego-to-CEL migration guide: procedure, divergence handling and log |
 | [image-scanning.md](image-scanning.md) | ✅ Current | Scanning container images for vulnerabilities |
 | [evidence-contract.md](evidence-contract.md) | ✅ Current | Evidence of Finding: path kinds, syntax, resolution and redaction for rule authors |
 | [security/self-assessment.md](security/self-assessment.md) | 🟡 Incomplete | Security self-assessment pending maintainer review |

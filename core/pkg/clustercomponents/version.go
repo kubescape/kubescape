@@ -40,10 +40,13 @@ var (
 	kubernetesSuffixes = []knownSuffix{
 		{regexp.MustCompile(`^-eks-[0-9a-f]+$`), VendorBuild},
 		{regexp.MustCompile(`^-gke\.\d+$`), VendorBuild},
+		{regexp.MustCompile(`^-aliyun\.\d+$`), VendorBuild},     // Alibaba Cloud ACK, e.g. v1.34.1-aliyun.1
+		{regexp.MustCompile(`^-tke\.\d+$`), VendorBuild},        // Tencent Cloud TKE, e.g. v1.34.1-tke.1
 		{regexp.MustCompile(`^\+[0-9a-f]{7,40}$`), VendorBuild}, // OpenShift
 		{regexp.MustCompile(`^\+k3s\d+$`), Verified},
 		{regexp.MustCompile(`^\+rke2r\d+$`), Verified},
-		{regexp.MustCompile(`^\+k0s$`), Verified}, // k0s builds the upstream tag with KUBE_GIT_VERSION=v<version>+k0s
+		{regexp.MustCompile(`^\+k0s$`), Verified},            // k0s builds the upstream tag with KUBE_GIT_VERSION=v<version>+k0s
+		{regexp.MustCompile(`^\+vmware\.\d+$`), VendorBuild}, // VMware Tanzu (TKG / vSphere Supervisor) builds, e.g. v1.29.15+vmware.1
 	}
 
 	runtimeSuffixes = []knownSuffix{

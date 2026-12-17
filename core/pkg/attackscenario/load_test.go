@@ -85,10 +85,14 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
+		"aggregated-api-backend-control",
 		"anonymous-api-to-workload-execution",
 		"cluster-role-escalation-and-binding",
 		"constrained-impersonation-to-workload-execution",
+		"controller-generated-overprivileged-identity",
 		"controller-recreation-to-credential-access",
+		"controller-user-input-to-local-resource-read",
+		"cross-namespace-reference-without-delegation-grant",
 		"csr-approval-to-workload-execution",
 		"existing-webhook-control-to-workload-mutation",
 		"failed-control-on-exposed-service",
@@ -97,11 +101,13 @@ func TestLoadBuiltinsAndEmbeddedSchema(t *testing.T) {
 		"multinode-workload-to-secret-read",
 		"native-mutation-policy-to-workload-change",
 		"new-webhook-creation-to-workload-mutation",
+		"role-binding-to-availability-impact",
 		"role-rules-mutation-to-secret-read",
 		"scheduled-workload-to-secret-read",
 		"secret-read-via-operator",
 		"service-account-token-mint-to-secret-read",
 		"service-account-token-pivot",
+		"service-exposure-to-backend-reachability",
 		"static-pod-manifest-write-potential",
 		"webhook-mutation-to-multinode-impact",
 		"webhook-mutation-to-scheduled-execution",

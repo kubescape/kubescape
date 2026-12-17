@@ -21,6 +21,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -604,6 +605,12 @@ func readConfig(dat []byte, configObj *ConfigObj) error {
 		return nil
 	}
 
+	// A file saved by Windows PowerShell or Notepad starts with a byte order
+	// mark, which encoding/json rejects, so the saved account would be ignored.
+	dat, err := textencoding.DecodeBOM(dat)
+	if err != nil {
+		return err
+	}
 	if err := json.Unmarshal(dat, configObj); err != nil {
 		return err
 	}

@@ -469,3 +469,55 @@ func TestAnalyzeNetworkReachability_WhitespaceArgumentsRejected(t *testing.T) {
 		})
 	}
 }
+
+func TestAnalyzeNetworkReachability_NilK8sClientOrDynamicClientReturnsError(t *testing.T) {
+	t.Run("nil DynamicClient returns K8S_CLIENT_ERROR without panic", func(t *testing.T) {
+		ksServer := newReachabilityTestServer()
+		ksServer.k8sClient = &k8sinterface.KubernetesApi{}
+
+		require.NotPanics(t, func() {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_network_reachability", map[string]any{
+				"source_namespace":      "prod",
+				"source_pod":            "client",
+				"destination_namespace": "prod",
+				"destination_pod":       "server",
+			}))
+			require.True(t, result.IsError)
+			var toolErr ToolError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+			assert.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+		})
+	})
+
+	t.Run("nil KubernetesApi returned by getK8sClient returns K8S_CLIENT_ERROR without panic", func(t *testing.T) {
+		origLoad := loadK8sConfig
+		origNew := newK8sClient
+		origConn := setConnectedToCluster
+		t.Cleanup(func() {
+			loadK8sConfig = origLoad
+			newK8sClient = origNew
+			setConnectedToCluster = origConn
+		})
+		loadK8sConfig = func() error { return nil }
+		newK8sClient = func() *k8sinterface.KubernetesApi { return nil }
+		setConnectedToCluster = func(bool) {}
+
+		ksServer := &KubescapeMcpserver{
+			s: server.NewMCPServer("kubescape-test", "test", server.WithToolCapabilities(false)),
+		}
+		createNetworkReachabilityTools(ksServer)
+
+		require.NotPanics(t, func() {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_network_reachability", map[string]any{
+				"source_namespace":      "prod",
+				"source_pod":            "client",
+				"destination_namespace": "prod",
+				"destination_pod":       "server",
+			}))
+			require.True(t, result.IsError)
+			var toolErr ToolError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+			assert.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+		})
+	})
+}

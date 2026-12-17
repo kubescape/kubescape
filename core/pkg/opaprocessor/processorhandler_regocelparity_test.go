@@ -140,14 +140,10 @@ var regoCELParityControls = []regoCELControl{
 	{
 		controlID: "C-0004",
 		rules:     []string{"resources-memory-limit-and-request"},
-		gap:       true,
-		divergence: "regolibrary's default config sets no memory bounds (memory_*_min is 0 and the maxima are empty) " +
-			"while the CEL bundle ships memoryRequestMin 0.125Gi, memoryLimitMin 0.25Gi and 4Gi maxima, so a " +
-			"container whose request is below 128Mi passes the Rego and fails the policy",
-		expect: []string{
-			"resources-memory-limit-and-request/pod_pass /v1//Pod/frontend: rego=passed cel=failed",
-			"resources-memory-limit-and-request/workload-exceeded apps/v1/default/Deployment/test: rego=passed cel=failed",
-			"resources-memory-limit-and-request/workload-milli-suffix apps/v1/default/Deployment/milli: rego=passed cel=failed",
+		expectedPasses: map[string][]string{
+			"pod_pass":              {"/v1//Pod/frontend"},
+			"workload-exceeded":     {"apps/v1/default/Deployment/test"},
+			"workload-milli-suffix": {"apps/v1/default/Deployment/milli"},
 		},
 	},
 	{controlID: "C-0009", rules: []string{"resource-policies"}},
@@ -241,7 +237,14 @@ var regoCELParityControls = []regoCELControl{
 	{controlID: "C-0045", rules: []string{"alert-rw-hostpath"}},
 	{controlID: "C-0046", rules: []string{"insecure-capabilities"}},
 	{controlID: "C-0048", rules: []string{"alert-any-hostpath"}},
-	{controlID: "C-0050", rules: []string{"resources-cpu-limit-and-request"}},
+	{
+		controlID: "C-0050",
+		rules:     []string{"resources-cpu-limit-and-request"},
+		expectedPasses: map[string][]string{
+			"pod-above-maximum": {"/v1//Pod/cpu-above-max"},
+			"pod-below-minimum": {"/v1//Pod/cpu-below-min"},
+		},
+	},
 	{
 		controlID: "C-0055",
 		rules:     []string{"linux-hardening"},
@@ -339,36 +342,53 @@ var regoCELParityControls = []regoCELControl{
 			"poddisruptionbudget-in-default-namespace",
 			"resources-secret-in-default-namespace",
 		}},
-	{controlID: "C-0225", rules: []string{
-		"ensure-default-service-accounts-has-only-default-roles",
-		"automount-default-service-account",
-	}},
+	{
+		controlID: "C-0225",
+		rules: []string{
+			"ensure-default-service-accounts-has-only-default-roles",
+			"automount-default-service-account",
+		},
+		divergence: "the Rego exempts a binding labelled kubernetes.io/bootstrapping=rbac-defaults; since " +
+			"cel-admission-library v0.17 the policy also requires the authenticated API server identity " +
+			"(system:apiserver in system:masters) before it honours that label, and an offline scan has no " +
+			"request identity, so a labelled binding to the default ServiceAccount passes the Rego and fails " +
+			"the policy",
+		expect: []string{
+			"ensure-default-service-accounts-has-only-default-roles/passed_rolebinding_one_subject rbac.authorization.k8s.io/v1/default/RoleBinding/pod: rego=passed cel=failed",
+		},
+	},
 	{controlID: "C-0231", rules: []string{"ensure-https-loadbalancers-encrypted-with-tls-aws"}},
 	{controlID: "C-0234", rules: []string{"ensure-external-secrets-storage-is-in-use"}},
 	{controlID: "C-0262", rules: []string{"anonymous-access-enabled"}},
 	{controlID: "C-0263", rules: []string{"ingress-no-tls"}},
-	{controlID: "C-0268", rules: []string{"resources-cpu-requests"}},
+	{
+		controlID: "C-0268",
+		rules:     []string{"resources-cpu-requests"},
+		expectedPasses: map[string][]string{
+			"pod-above-maximum": {"/v1//Pod/cpu-above-max"},
+			"pod-below-minimum": {"/v1//Pod/cpu-below-min"},
+		},
+	},
 	{
 		controlID: "C-0269",
 		rules:     []string{"resources-memory-requests"},
-		gap:       true,
-		divergence: "the Rego rule only checks that requests.memory is set; the CEL policy also enforces the " +
-			"bundle's memoryRequestMin (0.125Gi) and memoryRequestMax (4Gi), so a 64Mi request passes the " +
-			"Rego and fails the policy",
-		expect: []string{
-			"resources-memory-requests/pod_pass /v1//Pod/frontend: rego=passed cel=failed",
+		expectedPasses: map[string][]string{
+			"pod_pass": {"/v1//Pod/frontend"},
 		},
 	},
-	{controlID: "C-0270", rules: []string{"resources-cpu-limits"}},
+	{
+		controlID: "C-0270",
+		rules:     []string{"resources-cpu-limits"},
+		expectedPasses: map[string][]string{
+			"pod-above-maximum": {"/v1//Pod/cpu-above-max"},
+			"pod-below-minimum": {"/v1//Pod/cpu-below-min"},
+		},
+	},
 	{
 		controlID: "C-0271",
 		rules:     []string{"resources-memory-limits"},
-		gap:       true,
-		divergence: "the Rego rule only checks that limits.memory is set; the CEL policy also enforces the " +
-			"bundle's memoryLimitMin (0.25Gi) and memoryLimitMax (4Gi), so a 128Mi limit passes the " +
-			"Rego and fails the policy",
-		expect: []string{
-			"resources-memory-limits/pod_pass /v1//Pod/frontend: rego=passed cel=failed",
+		expectedPasses: map[string][]string{
+			"pod_pass": {"/v1//Pod/frontend"},
 		},
 	},
 	{controlID: "C-0275", rules: []string{"host-pid-privileges"}},

@@ -1,0 +1,11 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: service-exposure-to-backend-reachability
+spec:
+  description: An externally exposed Service has at least one selected Pod backend in the completed snapshot.
+  impact: service-availability
+  steps:
+    - id: exposed-service-has-backend
+      require:
+        fact: exposure.serviceWithBackend

@@ -360,3 +360,27 @@ func TestLoadFile_NonRegularFileRejected(t *testing.T) {
 		assert.ErrorIs(t, err, ErrContractNotRegular)
 	}
 }
+
+func TestLoadFileWithInfo_RecordsOpenedIdentityAcrossInvalidAndMissingInputs(t *testing.T) {
+	t.Run("records identity for invalid existing contract", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "invalid.yaml")
+		invalid := strings.Replace(validContract, "frameworks", "frameworkz", 1)
+		require.NoError(t, os.WriteFile(path, []byte(invalid), 0o600))
+		wantInfo, err := os.Stat(path)
+		require.NoError(t, err)
+
+		selected, info, loadErr := LoadFileWithInfo(path, testOptions())
+		require.Error(t, loadErr)
+		assert.Nil(t, selected)
+		require.NotNil(t, info)
+		assert.True(t, os.SameFile(wantInfo, info))
+	})
+
+	t.Run("returns nil identity for missing input", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "missing.yaml")
+		selected, info, loadErr := LoadFileWithInfo(path, testOptions())
+		require.ErrorIs(t, loadErr, os.ErrNotExist)
+		assert.Nil(t, selected)
+		assert.Nil(t, info)
+	})
+}

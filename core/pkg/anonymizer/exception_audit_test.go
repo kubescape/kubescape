@@ -110,13 +110,22 @@ func TestApplyHidesExceptionAudit(t *testing.T) {
 	for i := range original.Items {
 		assert.Equal(t, original.Items[i].Status, audit.Items[i].Status)
 		assert.Equal(t, original.Items[i].MatchCount, audit.Items[i].MatchCount)
-		assert.Equal(t, original.Items[i].ControlIDs, audit.Items[i].ControlIDs)
-		assert.Equal(t, original.Items[i].InvalidControls, audit.Items[i].InvalidControls)
+		require.Len(t, audit.Items[i].ControlIDs, len(original.Items[i].ControlIDs))
+		for j, want := range original.Items[i].ControlIDs {
+			assert.NotEqual(t, want, audit.Items[i].ControlIDs[j])
+			assert.NotEmpty(t, audit.Items[i].ControlIDs[j])
+		}
+		require.Len(t, audit.Items[i].InvalidControls, len(original.Items[i].InvalidControls))
+		for j, want := range original.Items[i].InvalidControls {
+			assert.NotEqual(t, want, audit.Items[i].InvalidControls[j])
+			assert.NotEmpty(t, audit.Items[i].InvalidControls[j])
+		}
 		require.Len(t, audit.Items[i].MatchedResources, len(original.Items[i].MatchedResources))
 		for j, want := range original.Items[i].MatchedResources {
 			got := audit.Items[i].MatchedResources[j]
 			assert.Equal(t, want.Kind, got.Kind)
-			assert.Equal(t, want.ControlID, got.ControlID)
+			assert.NotEqual(t, want.ControlID, got.ControlID)
+			assert.NotEmpty(t, got.ControlID)
 			assert.Equal(t, want.RuleName, got.RuleName)
 		}
 	}
@@ -137,10 +146,16 @@ func TestApplyHidesExceptionAudit(t *testing.T) {
 	// A resource outside the catalog is still pseudonymized, not dropped.
 	assert.NotEmpty(t, matches[2].ResourceID)
 
-	// The audit names the exception the same way the results do.
+	// The audit names the exception and control the same way the results do.
 	rule := session.ResourcesResult[matches[0].ResourceID].AssociatedControls[0].ResourceAssociatedRules[0]
 	require.Len(t, rule.Exception, 1)
 	assert.Equal(t, rule.Exception[0].Name, audit.Items[0].Name)
+	associatedControlID := session.ResourcesResult[matches[0].ResourceID].AssociatedControls[0].ControlID
+	for _, match := range matches[:2] {
+		assert.Contains(t, audit.Items[0].ControlIDs, match.ControlID)
+		assert.Equal(t, associatedControlID, match.ControlID)
+		assert.Equal(t, match.ControlID, rule.Exception[0].PosturePolicies[0].ControlID)
+	}
 }
 
 func TestApplyExceptionAudit_PaddedNamespaceNormalized(t *testing.T) {
@@ -177,6 +192,10 @@ func TestApplyEncryptedEncryptsExceptionAudit(t *testing.T) {
 	rule := session.ResourcesResult[matches[0].ResourceID].AssociatedControls[0].ResourceAssociatedRules[0]
 	assert.Equal(t, rule.Exception[0].Name, session.ExceptionAudit.Items[0].Name,
 		"one exception must carry one ciphertext, so readers can tell it is the same exception")
+	assert.NotEqual(t, "C-0016", matches[0].ControlID)
+	assert.Equal(t, session.ResourcesResult[matches[0].ResourceID].AssociatedControls[0].ControlID, matches[0].ControlID)
+	assert.Equal(t, matches[0].ControlID, session.ExceptionAudit.Items[0].ControlIDs[0])
+	assert.Equal(t, matches[0].ControlID, rule.Exception[0].PosturePolicies[0].ControlID)
 }
 
 func TestApplyLeavesAbsentExceptionAuditAbsent(t *testing.T) {

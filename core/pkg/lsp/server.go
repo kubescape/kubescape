@@ -9,6 +9,7 @@ package lsp
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,10 +36,11 @@ const (
 type server struct {
 	protocol.UnimplementedServer
 
-	scan         func(ctx context.Context, paths []string) (scanFindings, error)
-	fix          fixPlanner
-	debounce     time.Duration
-	scanOnChange bool
+	scan           func(ctx context.Context, paths []string) (scanFindings, error)
+	fix            fixPlanner
+	debounce       time.Duration
+	scanOnChange   bool
+	exceptionsPath string
 
 	docs *documentStore
 
@@ -46,6 +48,7 @@ type server struct {
 	state                   state
 	roots                   []string
 	supportsDocumentChanges bool
+	supportsCreateFile      bool
 	coord                   *coordinator
 	stop                    context.CancelFunc // ends the coordinator
 
@@ -82,6 +85,7 @@ var supported = map[string]bool{
 	protocol.MethodTextDocumentCodeAction:             true,
 	protocol.MethodWorkspaceDidChangeWorkspaceFolders: true,
 	protocol.MethodWorkspaceDidChangeConfiguration:    true,
+	protocol.MethodWorkspaceDidChangeWatchedFiles:     true,
 	protocol.MethodSetTrace:                           true,
 	protocol.MethodCancelRequest:                      true,
 }
@@ -143,6 +147,7 @@ func (s *server) Initialize(_ context.Context, params *protocol.InitializeParams
 	}
 	s.roots = workspaceRoots(params)
 	s.supportsDocumentChanges = clientSupportsDocumentChanges(params)
+	s.supportsCreateFile = clientSupportsCreateFile(params)
 	s.state = stateStarting
 
 	save := protocol.Boolean(true) // a save is reported, without its text
@@ -226,6 +231,26 @@ func (s *server) useDocumentChanges() bool {
 	return s.supportsDocumentChanges
 }
 
+func clientSupportsCreateFile(params *protocol.InitializeParams) bool {
+	if params == nil || params.Capabilities.Workspace == nil || params.Capabilities.Workspace.WorkspaceEdit == nil {
+		return false
+	}
+	return slices.Contains(params.Capabilities.Workspace.WorkspaceEdit.ResourceOperations, protocol.ResourceOperationKindCreate)
+}
+
+func (s *server) canCreateFiles() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.supportsCreateFile
+}
+
+func (s *server) isExceptionsPath(path string) bool {
+	if s.exceptionsPath == "" || path == "" {
+		return false
+	}
+	return canonicalKey(path) == canonicalKey(s.exceptionsPath)
+}
+
 func (s *server) Initialized(context.Context, *protocol.InitializedParams) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -243,6 +268,7 @@ func (s *server) Initialized(context.Context, *protocol.InitializedParams) error
 	s.coord = newCoordinator(s.docs, s.roots, s.scan, client.PublishDiagnostics)
 	s.coord.notify = client.ShowMessage
 	s.coord.scanOnChange = s.scanOnChange
+	s.coord.exceptionsPath = s.exceptionsPath
 	if s.debounce > 0 {
 		s.coord.debounce = s.debounce
 	}
@@ -322,6 +348,22 @@ func (s *server) DidOpen(_ context.Context, params *protocol.DidOpenTextDocument
 	// is not left observed as clean while differing from disk.
 	if !dirty && !matchesDisk(path, item.Text) {
 		s.docs.changeWithText(path, item.Text, item.Version)
+		dirty = true
+	}
+	if s.isExceptionsPath(path) {
+		// If the opened buffer differs from disk (initially or on reverify),
+		// its original save encoding cannot be inferred safely from disk; mark
+		// it unknown so size checks bound both UTF-8 and UTF-16 on save.
+		if dirty {
+			s.docs.setExceptionsEncoding(path, encodingUnknown, false)
+		} else {
+			enc, utf8BOM, err := probeExceptionsEncoding(s.exceptionsPath)
+			if err != nil {
+				enc = encodingUnknown
+				utf8BOM = false
+			}
+			s.docs.setExceptionsEncoding(path, enc, utf8BOM)
+		}
 	}
 	return nil
 }
@@ -392,6 +434,34 @@ func (s *server) DidSave(_ context.Context, params *protocol.DidSaveTextDocument
 	if err != nil {
 		return nil
 	}
+	if s.isExceptionsPath(path) {
+		savedMatchesDisk := false
+		if params.Text != nil {
+			_, savedMatchesDisk = s.docs.savedWithText(path, params.Text)
+		} else {
+			data, readErr := readBounded(path)
+			diskText := ""
+			diskOK := readErr == nil
+			if diskOK {
+				if decoded, decErr := textencoding.DecodeUTF16(data); decErr == nil {
+					diskText = string(decoded)
+				} else {
+					diskOK = false
+				}
+			}
+			_, _, savedMatchesDisk = s.docs.savedWithDiskCheck(path, diskText, diskOK)
+		}
+		if savedMatchesDisk {
+			enc, utf8BOM, err := probeExceptionsEncoding(s.exceptionsPath)
+			if err != nil {
+				enc = encodingUnknown
+				utf8BOM = false
+			}
+			s.docs.setExceptionsEncoding(path, enc, utf8BOM)
+		}
+		coord.exceptionsChanged()
+		return nil
+	}
 	if params.Text != nil {
 		if d, open := s.docs.savedWithText(path, params.Text); open {
 			coord.saved(d)
@@ -399,6 +469,12 @@ func (s *server) DidSave(_ context.Context, params *protocol.DidSaveTextDocument
 		return nil
 	}
 	data, err := readBounded(path)
+	if err == nil {
+		// Keep malformed UTF-16 as raw bytes so it cannot match editor text.
+		if decoded, decodeErr := textencoding.DecodeUTF16(data); decodeErr == nil {
+			data = decoded
+		}
+	}
 	if d, open, matches := s.docs.savedWithDiskCheck(path, string(data), err == nil); open {
 		if matches {
 			coord.saved(d)
@@ -445,6 +521,20 @@ func (s *server) DidChangeWorkspaceFolders(_ context.Context, params *protocol.D
 }
 
 func (s *server) DidChangeConfiguration(_ context.Context, _ *protocol.DidChangeConfigurationParams) error {
+	return nil
+}
+
+func (s *server) DidChangeWatchedFiles(_ context.Context, params *protocol.DidChangeWatchedFilesParams) error {
+	coord := s.ready()
+	if coord == nil || params == nil || s.exceptionsPath == "" {
+		return nil
+	}
+	for _, change := range params.Changes {
+		if p, err := pathFromURI(string(change.URI)); err == nil && s.isExceptionsPath(p) {
+			coord.exceptionsChanged()
+			break
+		}
+	}
 	return nil
 }
 

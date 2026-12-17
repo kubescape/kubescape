@@ -82,6 +82,36 @@ func TestReaches_PodSelectorPeerIsSameNamespaceOnly(t *testing.T) {
 	}
 }
 
+func TestReaches_PodSelectorPeerWithUnknownNamespace(t *testing.T) {
+	allow := policy("ns", "allow-client", selector("app", "server"),
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+		[]networkingv1.NetworkPolicyIngressRule{
+			{From: []networkingv1.NetworkPolicyPeer{{PodSelector: podSelectorPtr(selector("app", "client"))}}},
+		}, nil)
+	idx, err := NewIndex([]*networkingv1.NetworkPolicy{allow}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dst := Endpoint{Namespace: "ns", Name: "server", Labels: map[string]string{"app": "server"}}
+	for _, tt := range []struct {
+		name string
+		app  string
+		want Verdict
+	}{
+		{name: "matching labels", app: "client", want: Unknown},
+		{name: "mismatching labels", app: "other", want: Denied},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			src := Endpoint{Name: "source", Labels: map[string]string{"app": tt.app}}
+			got, _, ingress := idx.Reaches(src, dst, portSpec(80))
+			if got != tt.want || ingress.Verdict != tt.want {
+				t.Errorf("reachability = %v, ingress = %v, want both %v", got, ingress.Verdict, tt.want)
+			}
+		})
+	}
+}
+
 func TestReaches_NamespaceSelectorPeerAllowsAnyNamespaceMatchingLabels(t *testing.T) {
 	allow := policy("ns", "allow-from-prod-ns", selector("app", "server"),
 		[]networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
