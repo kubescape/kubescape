@@ -172,3 +172,25 @@ func TestSendHonorsClientTimeout(t *testing.T) {
 	assert.Less(t, time.Since(started), time.Second)
 	assert.NotContains(t, err.Error(), "/secret")
 }
+
+func TestSend_NilClientAndNilResponseBody(t *testing.T) {
+	t.Run("nil client returns error without panicking", func(t *testing.T) {
+		err := Send(context.Background(), nil, "https://example.com/webhook?token=secret", []byte(`{}`))
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "secret")
+	})
+
+	t.Run("nil response returns error without panicking", func(t *testing.T) {
+		err := Send(context.Background(), staticDoer{response: nil}, "https://example.com/webhook?token=secret", []byte(`{}`))
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "secret")
+	})
+
+	t.Run("204 No Content with nil body succeeds without panicking", func(t *testing.T) {
+		err := Send(context.Background(), staticDoer{response: &http.Response{
+			StatusCode: http.StatusNoContent,
+			Body:       nil,
+		}}, "https://example.com/webhook?token=secret", []byte(`{}`))
+		require.NoError(t, err)
+	})
+}
