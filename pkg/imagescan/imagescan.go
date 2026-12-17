@@ -1148,17 +1148,55 @@ func redactDBError(err error) error {
 	}
 	// An error with no cause inside can still name a URL, such as a checksum
 	// file that has no checksum in it. Keep the reason.
-	if text := err.Error(); dbURLInText.MatchString(text) {
-		return errors.New(dbURLInText.ReplaceAllString(text, "<url>"))
+	if redacted, ok := redactDBURLs(err.Error()); ok {
+		return errors.New(redacted)
 	}
 	return err
 }
 
 // quotedResponseError matches the errors of net/http and its HTTP/2 client
-// that quote a header, a trailer or a transfer encoding of the response.
-var quotedResponseError = regexp.MustCompile(`(?i)(?:bad|invalid empty) Content-Length|multiple Content-Length|transfer encodings?\b|invalid header field|(?:bad|invalid) Trailer key`)
+// that quote a header, a pseudo-header, a trailer or a transfer encoding of
+// the response.
+var quotedResponseError = regexp.MustCompile(`(?i)(?:bad|invalid empty) Content-Length|multiple Content-Length|transfer encodings?\b|invalid header field|(?:invalid|duplicate) pseudo-header|(?:bad|invalid) Trailer key`)
 
-var dbURLInText = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://\S*`)
+var (
+	dbURLScheme       = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://`)
+	dbQuotedURLInText = regexp.MustCompile(`(?s)'[A-Za-z][A-Za-z0-9+.-]*://[^']*'|"[A-Za-z][A-Za-z0-9+.-]*://[^"]*"`)
+)
+
+func redactDBURLs(text string) (string, bool) {
+	// go-getter decodes checksum=file: and source URLs before formatting them
+	// at the end of these errors, so decoded spaces or ": " sequences belong
+	// to the URL itself.
+	for _, prefix := range []string{"no checksum found in: ", "invalid source string: "} {
+		if strings.HasPrefix(text, prefix) {
+			if loc := dbURLScheme.FindStringIndex(text[len(prefix):]); loc != nil {
+				return text[:len(prefix)+loc[0]] + "<url>", true
+			}
+		}
+	}
+	if !dbURLScheme.MatchString(text) {
+		return text, false
+	}
+	redacted := dbQuotedURLInText.ReplaceAllStringFunc(text, func(match string) string {
+		quote := match[:1]
+		return quote + "<url>" + quote
+	})
+	for {
+		loc := dbURLScheme.FindStringIndex(redacted)
+		if loc == nil {
+			break
+		}
+		rest := redacted[loc[0]:]
+		if sep := strings.Index(rest, ": "); sep >= 0 {
+			redacted = redacted[:loc[0]] + "<url>" + rest[sep:]
+			continue
+		}
+		redacted = redacted[:loc[0]] + "<url>"
+		break
+	}
+	return redacted, true
+}
 
 func (c *ctxDistributionClient) latestURL() string {
 	u := c.cfg.LatestURL
