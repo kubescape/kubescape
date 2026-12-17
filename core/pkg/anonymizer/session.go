@@ -17,6 +17,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/objectsenvelopes/hostsensor"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
@@ -533,6 +534,10 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 	session.SetCatalog(newCatalog)
 
 	controlTransformer := newControlIdentityTransformer(transformer)
+	var scannedControls reportsummary.ControlSummaries
+	if session.Report != nil {
+		scannedControls = session.Report.SummaryDetails.Controls
+	}
 	exceptionAnonymizer := newExceptionTransformerWithControls(transformer, controlTransformer)
 	newResourcesResult := make(map[string]resourcesresults.Result, len(session.ResourcesResult))
 	for oldID, result := range session.ResourcesResult {
@@ -734,7 +739,7 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		if err := transformClusterMetadata(&session.Metadata.ClusterMetadata, transformer); err != nil {
 			return err
 		}
-		if err := transformScanMetadata(&session.Metadata.ScanMetadata, transformer); err != nil {
+		if err := transformScanMetadata(&session.Metadata.ScanMetadata, transformer, controlTransformer, scannedControls); err != nil {
 			return err
 		}
 	}
@@ -761,7 +766,7 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 			return err
 		}
 
-		if err := transformScanMetadata(&session.Report.Metadata.ScanMetadata, transformer); err != nil {
+		if err := transformScanMetadata(&session.Report.Metadata.ScanMetadata, transformer, controlTransformer, scannedControls); err != nil {
 			return err
 		}
 
@@ -1817,7 +1822,10 @@ func transformClusterMetadata(cluster *reporthandlingv2.ClusterMetadata, transfo
 // pseudonyms transformResourceMetadata and transformClusterMetadata write, and
 // policy paths use "file" to match the file context. A scan contract records
 // the same namespaces it resolved, so its scope is transformed too.
-func transformScanMetadata(scan *reporthandlingv2.ScanMetadata, transformer Transformer) error {
+//
+// The targets of a control scan are control IDs, which get the same value as in
+// the control summaries. Framework names stay readable there, so they do here.
+func transformScanMetadata(scan *reporthandlingv2.ScanMetadata, transformer Transformer, controls *controlIdentityTransformer, scanned reportsummary.ControlSummaries) error {
 	if scan == nil {
 		return nil
 	}
@@ -1844,7 +1852,13 @@ func transformScanMetadata(scan *reporthandlingv2.ScanMetadata, transformer Tran
 		return err
 	}
 
-	if err := transformScanContract(scanCopy.ScanContract, transformer); err != nil {
+	if scanCopy.TargetType == string(apisv1.KindControl) && len(scanCopy.TargetNames) > 0 {
+		if scanCopy.TargetNames, err = controls.requestedControlIDs(scanCopy.TargetNames, scanned); err != nil {
+			return err
+		}
+	}
+
+	if err := transformScanContract(scanCopy.ScanContract, transformer, controls, scanned); err != nil {
 		return err
 	}
 
@@ -1880,13 +1894,13 @@ func transformNamespaceList(namespaces []string, transformer Transformer) ([]str
 // a runner input outside the repository instead of its host path.
 const externalRunnerInputSource = "external"
 
-// transformScanContract hides the namespaces and paths a scan contract
-// records. The namespaces, resolved or given as CLI overrides, restate the
-// scan's own scope, and the runner input sources are the --controls-config and
+// transformScanContract hides the namespaces, control IDs and paths a scan
+// contract records. The namespaces, resolved or given as CLI overrides, restate the
+// scan's own scope, the control IDs its targets, and the runner input sources are the --controls-config and
 // --exceptions files that controlsInputs and useExceptions name, so leaving any
 // of them in cleartext would undo the transforms above. Source is the contract
 // file's own path.
-func transformScanContract(contract *reporthandlingv2.ScanContractMetadata, transformer Transformer) error {
+func transformScanContract(contract *reporthandlingv2.ScanContractMetadata, transformer Transformer, controls *controlIdentityTransformer, scanned reportsummary.ControlSummaries) error {
 	if contract == nil {
 		return nil
 	}
@@ -1944,6 +1958,18 @@ func transformScanContract(contract *reporthandlingv2.ScanContractMetadata, tran
 
 		overridesCopy.Scope = &scopeCopy
 		contractCopy.OrdinaryCLIOverrides = &overridesCopy
+	}
+
+	if effective := contractCopy.Effective; effective != nil && effective.Policy != nil && len(effective.Policy.Controls) > 0 {
+		effectiveCopy := *effective
+		policyCopy := *effective.Policy
+
+		if policyCopy.Controls, err = controls.requestedControlIDs(policyCopy.Controls, scanned); err != nil {
+			return err
+		}
+
+		effectiveCopy.Policy = &policyCopy
+		contractCopy.Effective = &effectiveCopy
 	}
 
 	*contract = contractCopy
