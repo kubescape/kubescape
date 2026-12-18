@@ -154,6 +154,101 @@ func TestRedactCommandLine_NestedScript(t *testing.T) {
 	assert.Equal(t, []string{"sh", "-c", "su app -c 'export TOKEN=XXXXXX && ./run'"}, argv)
 }
 
+func TestRedactCommandLine_GitConfigHeader(t *testing.T) {
+	for _, tc := range []struct{ in, want []string }{
+		{
+			[]string{"sh", "-c", "git -c http.extraheader='Authorization: Bearer " + fake + "' clone https://git.example.com/app.git"},
+			[]string{"sh", "-c", "git -c http.extraheader=Authorization: XXXXXX clone https://git.example.com/app.git"},
+		},
+		// The image's entrypoint is git, and the key is scoped to a URL.
+		{
+			[]string{"-c", "http.https://git.example.com/.extraheader=AUTHORIZATION: basic " + fake, "fetch", "origin"},
+			[]string{"-c", "http.https://git.example.com/.extraheader=AUTHORIZATION: XXXXXX", "fetch", "origin"},
+		},
+		{
+			[]string{"git", "-c", "user.name=ci", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"git", "-c", "user.name=ci", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		// A ; in the URL is part of the key, and so is a space after git.
+		{
+			[]string{"git", "-c", "http.https://git.example.com/a;b/.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"git", "-c", "http.https://git.example.com/a;b/.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"git", "-c", "http.https://git.example.com/a b/.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"git", "-c", "http.https://git.example.com/a b/.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		// The image's entrypoint is git, also with an option value such as
+		// -C's directory before -c, and with a space or %20 in the URL.
+		{
+			[]string{"-c", "user.name=ci", "-C", "/workspace", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"-c", "user.name=ci", "-C", "/workspace", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"-c", "http.https://git.example.com/a b/.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"-c", "http.https://git.example.com/a b/.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"-c", "http.https://git.example.com/a%20b/.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"-c", "http.https://git.example.com/a%20b/.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"sh", "-c", "sudo git -c 'http.https://git.example.com/a b/.extraheader=Authorization: Bearer " + fake + "' fetch"},
+			[]string{"sh", "-c", "sudo git -c 'http.https://git.example.com/a b/.extraheader=Authorization: XXXXXX' fetch"},
+		},
+		// Other git -c values, and scripts that start with an assignment, are
+		// read as before.
+		{
+			[]string{"git", "-c", "http.extraheader=Accept: text/plain", "fetch"},
+			[]string{"git", "-c", "http.extraheader=Accept: text/plain", "fetch"},
+		},
+		{
+			[]string{"sh", "-c", "MODE=prod ./run --token " + fake},
+			[]string{"sh", "-c", "MODE=prod ./run --token XXXXXX"},
+		},
+		{
+			[]string{"sh", "-c", "MODE=Authorization: ./run --token " + fake},
+			[]string{"sh", "-c", "MODE=Authorization: ./run --token XXXXXX"},
+		},
+		{
+			[]string{"sh", "-c", "./run=Authorization: --token " + fake},
+			[]string{"sh", "-c", "./run=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		// A script that only looks like a key keeps its secrets masked, when
+		// git is only a wrapper's option value or the entrypoint is a shell.
+		{
+			[]string{"sudo", "-u", "git", "sh", "-c", "x. --token " + fake + " a.b=Authorization: x"},
+			[]string{"sudo", "-u", "git", "sh", "-c", "x. --token XXXXXX a.b=Authorization: XXXXXX"},
+		},
+		{
+			[]string{"-c", "x. --token " + fake + " a.b=Authorization: x"},
+			[]string{"-c", "x. --token XXXXXX a.b=Authorization: XXXXXX"},
+		},
+		// An = inside a URL password does not end a key.
+		{
+			[]string{"wget", "-c", "https://user:" + fake + ".part=Authorization:x@example.com/file"},
+			[]string{"wget", "-c", "https://user:XXXXXX@example.com/file"},
+		},
+		// A URL password in the key, and a client's own password flag after
+		// its -c, are still masked.
+		{
+			[]string{"git", "-c", "http.https://user:" + fake + "@git.example.com/.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"git", "-c", "http.https://user:XXXXXX@git.example.com/.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"mysql", "-c", "-p" + fake + "=Authorization: x", "db"},
+			[]string{"mysql", "-c", "-pXXXXXX", "db"},
+		},
+	} {
+		redactCommandLine(tc.in)
+		assert.Equal(t, tc.want, tc.in)
+	}
+}
+
 func TestRedactCommandLine_CurlHeader(t *testing.T) {
 	argv := []string{"curl", "-H", "Authorization: Bearer " + fake, "-H", "X_API_KEY: " + fake, "--header", "Accept: text/plain", "https://api"}
 	redactCommandLine(argv)

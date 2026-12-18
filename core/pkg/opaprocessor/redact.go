@@ -266,6 +266,10 @@ type argState struct {
 	// groupedFlags are those password flags of the clients seen so far
 	// that their getopt also reads within a group of options.
 	groupedFlags []passwordFlag
+	// git is set once the command names git, and named when its first word
+	// is not an option, so a -c value is read as git's or as a script. Args
+	// that start with an option are run by the image's entrypoint.
+	git, named bool
 	// lftpScript is set while reading the commands given to lftp -c or -e,
 	// where open -u takes user,password like lftp -u does. It lasts across
 	// the commands of the script.
@@ -309,6 +313,10 @@ func (s *argState) next(word string) {
 			// the first word of a command names it: in echo open -u a,b,
 			// open is text.
 			name, lftpCommandName = lftpCommand(strings.TrimLeft(name, "("))
+		}
+		s.git = s.git || name == "git"
+		if !s.started {
+			s.named = !strings.HasPrefix(word, "-")
 		}
 		switch name {
 		case "open", "connect":
@@ -487,6 +495,12 @@ func (s *argState) isAttachedPassword(word string) bool {
 	return s.mysql && len(word) > 2 && strings.HasPrefix(word, "-p")
 }
 
+// gitConfigKeyPattern matches a git config key, section.key or
+// section.subsection.key, as in http.https://host/a b/.extraheader. The
+// section and key are letters, digits and '-'; the subsection, often a URL,
+// may hold spaces and ';' as git's own subsections may.
+var gitConfigKeyPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]*\.([^\n]*\.)?[A-Za-z][A-Za-z0-9-]*$`)
+
 // redactScriptArg redacts the word after a -c flag. For lftp -c and -e that is
 // a list of lftp commands. Otherwise it is a script for sh -c, but a client's
 // own -c, as in ldapsearch -c or mysql -c, takes no script, so a client
@@ -497,6 +511,19 @@ func (s *argState) redactScriptArg(word string) string {
 	}
 	if masked, ok := s.redactClientFlag(word); ok {
 		return masked
+	}
+	// git -c takes section.key=value, not a script, and a header in the value
+	// is one value even with spaces: http.extraheader=Authorization: Bearer
+	// SECRET. That holds after git, and with no command named, as when the
+	// image's entrypoint is git; after any other command, such as sh, the
+	// word is a script. URL passwords are masked first, so an '=' inside one
+	// is not read as the end of a key. The key is still masked as a script,
+	// so a script that only looks like a key, as x. --token SECRET a.b, keeps
+	// its secrets masked; a real key has nothing to mask.
+	if name, value, ok := strings.Cut(redactURLPasswords(word), "="); ok && (s.git || !s.named) && gitConfigKeyPattern.MatchString(name) {
+		if m := headerPattern.FindStringSubmatch(value); m != nil && isSecretHeader(m[1]) {
+			return redactShell(name) + "=" + redactWord(value)
+		}
 	}
 	return redactShell(word)
 }
