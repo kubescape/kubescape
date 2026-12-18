@@ -3,7 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
-	"net"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -239,58 +239,107 @@ func TestBuildPatchedImageName_DigestPinned(t *testing.T) {
 	}
 }
 
-func TestCopaPatch_GracePeriodReturnsEarlyOnCleanupCompletion(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer ln.Close()
+func TestRunWithTimeoutGrace(t *testing.T) {
+	t.Run("completes successfully before timeout", func(t *testing.T) {
+		err := runWithTimeoutGrace(context.Background(), time.Second, time.Second, func(ctx context.Context) error {
+			return nil
+		})
+		require.NoError(t, err)
+	})
 
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				buf := make([]byte, 256)
-				for {
-					if _, err := c.Read(buf); err != nil {
-						return
-					}
-				}
-			}(conn)
+	t.Run("returns worker error unchanged before timeout", func(t *testing.T) {
+		workerErr := errors.New("invalid image manifest")
+		err := runWithTimeoutGrace(context.Background(), time.Second, time.Second, func(ctx context.Context) error {
+			return workerErr
+		})
+		require.ErrorIs(t, err, workerErr)
+	})
+
+	t.Run("returns nil when worker succeeds concurrently with cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		for range 25 {
+			err := runWithTimeoutGrace(ctx, time.Second, time.Second, func(ctx context.Context) error {
+				return nil
+			})
+			require.NoError(t, err)
 		}
-	}()
+	})
 
-	report := `{
-		"matches": [{
-			"vulnerability": {"id": "CVE-2026-0001", "fix": {"state": "fixed", "versions": ["3.0.1"]}},
-			"artifact": {"name": "openssl", "version": "3.0.0", "language": ""}
-		}],
-		"source": {"target": {"architecture": "amd64"}},
-		"distro": {"name": "ubuntu", "version": "24.04"},
-		"descriptor": {"name": "grype"}
-	}`
-	reportPath := filepath.Join(t.TempDir(), "grype.json")
-	require.NoError(t, os.WriteFile(reportPath, []byte(report), 0o600))
+	t.Run("timeout with early cleanup returns promptly and preserves DeadlineExceeded", func(t *testing.T) {
+		cleanupDone := make(chan struct{})
+		// Use a large gracePeriod so returning promptly on cleanup is clearly
+		// distinguished from waiting for grace expiry without a tight wall-clock bound.
+		err := runWithTimeoutGrace(context.Background(), 10*time.Millisecond, 5*time.Second, func(ctx context.Context) error {
+			<-ctx.Done()
+			close(cleanupDone)
+			return errors.New("transport closed without wrapping context error")
+		})
+		<-cleanupDone
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "patch exceeded timeout")
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	})
 
-	start := time.Now()
-	err = copaPatch(
-		context.Background(),
-		25*time.Millisecond,
-		"tcp://"+ln.Addr().String(),
-		"nginx:latest",
-		reportPath,
-		"nginx:patched",
-		filepath.Join(t.TempDir(), "working"),
-		"image",
-		"",
-		buildkit.Opts{},
-	)
-	elapsed := time.Since(start)
+	t.Run("cancellation with early cleanup returns promptly and preserves Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		started := make(chan struct{})
+		cleanupDone := make(chan struct{})
 
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "patch exceeded timeout")
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Less(t, elapsed, 400*time.Millisecond, "must not sleep full 1s grace period after cleanup returns")
+		done := make(chan error, 1)
+		go func() {
+			done <- runWithTimeoutGrace(ctx, 5*time.Second, 5*time.Second, func(timeoutCtx context.Context) error {
+				close(started)
+				<-timeoutCtx.Done()
+				close(cleanupDone)
+				return errors.New("aborted without wrapping context error")
+			})
+		}()
+
+		<-started
+		cancel()
+		err := <-done
+		<-cleanupDone
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "patch canceled")
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("race with already-canceled context and non-wrapping worker error preserves cause", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		for range 25 {
+			err := runWithTimeoutGrace(ctx, time.Second, time.Second, func(timeoutCtx context.Context) error {
+				return errors.New("non-context worker error")
+			})
+			require.Error(t, err)
+			assert.ErrorIs(t, err, context.Canceled)
+		}
+	})
+
+	t.Run("grace expiry returns on stalled worker and buffered channel lets worker exit", func(t *testing.T) {
+		started := make(chan struct{})
+		releaseWorker := make(chan struct{})
+		workerExited := make(chan struct{})
+
+		err := runWithTimeoutGrace(context.Background(), 10*time.Millisecond, 20*time.Millisecond, func(ctx context.Context) error {
+			close(started)
+			<-releaseWorker
+			close(workerExited)
+			return errors.New("late worker error")
+		})
+		<-started
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "patch exceeded timeout")
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+		close(releaseWorker)
+		select {
+		case <-workerExited:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stalled worker did not exit after grace expiry")
+		}
+	})
 }

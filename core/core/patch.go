@@ -315,6 +315,13 @@ func runWithTimeoutGrace(ctx context.Context, timeout, gracePeriod time.Duration
 
 	select {
 	case err := <-ch:
+		// If the worker completed successfully, return nil even if the context
+		// reached its deadline/cancellation concurrently. If it failed after
+		// timeout/cancellation, return the wrapped context cause so callers can
+		// reliably inspect context.DeadlineExceeded / context.Canceled.
+		if err != nil && timeoutCtx.Err() != nil {
+			return formatTimeoutOrCancelError(timeout, timeoutCtx.Err())
+		}
 		return err
 	case <-timeoutCtx.Done():
 		// Give deferred cleanup up to gracePeriod to finish, but return immediately if it completes earlier.
@@ -322,14 +329,26 @@ func runWithTimeoutGrace(ctx context.Context, timeout, gracePeriod time.Duration
 		defer graceTimer.Stop()
 
 		select {
-		case <-ch:
+		case err := <-ch:
+			if err == nil {
+				return nil
+			}
 		case <-graceTimer.C:
 		}
 
-		err := fmt.Errorf("patch exceeded timeout %v: %w", timeout, timeoutCtx.Err())
-		log.Error(err)
-		return err
+		return formatTimeoutOrCancelError(timeout, timeoutCtx.Err())
 	}
+}
+
+func formatTimeoutOrCancelError(timeout time.Duration, ctxErr error) error {
+	var err error
+	if errors.Is(ctxErr, context.Canceled) {
+		err = fmt.Errorf("patch canceled: %w", ctxErr)
+	} else {
+		err = fmt.Errorf("patch exceeded timeout %v: %w", timeout, ctxErr)
+	}
+	log.Error(err)
+	return err
 }
 
 // resolveBuildkitOpts fills Addr from the --address flag unless a caller
