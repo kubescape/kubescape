@@ -255,12 +255,19 @@ func diffOutputPath(format, outputFile string) (string, bool) {
 	return outputFile + ext, true
 }
 
+const maxDiffSymlinkHops = 255
+
+var errDiffOutputSymlinkLoop = errors.New("too many levels of symbolic links")
+
 func validateDiffOutputSafety(outputFile, baseFile, headFile string) error {
 	if outputFile == "" {
 		return nil
 	}
 	destInfo, err := statDiffOutputDestination(outputFile)
 	if err != nil {
+		if isDiffSymlinkLoopError(err) {
+			return fmt.Errorf("diff output %q cannot be resolved safely: %w", outputFile, err)
+		}
 		// If the destination file does not exist (or cannot be stat-ed as an existing file),
 		// it cannot overwrite the input reports. Any path or creation errors are left to
 		// printer.GetWriterNoFallback to report.
@@ -289,13 +296,17 @@ func validateDiffOutputSafety(outputFile, baseFile, headFile string) error {
 
 // statDiffOutputDestination inspects the file that printer.GetWriterNoFallback
 // will actually open after creating missing parent directories. When an
-// intermediate segment does not exist yet and is followed by "..", direct
-// os.Stat returns ENOENT even though MkdirAll + OpenFile will resolve the
-// traversal onto an existing report file.
+// intermediate segment does not exist yet and is followed by "..", or when a
+// symlink target only becomes valid after MkdirAll creates missing directories,
+// direct os.Stat returns ENOENT even though MkdirAll + OpenFile will resolve
+// the traversal onto an existing report file.
 func statDiffOutputDestination(outputFile string) (os.FileInfo, error) {
 	info, err := os.Stat(outputFile)
-	if !isDiffNotExistError(err) {
-		return info, err
+	if err == nil {
+		return info, nil
+	}
+	if isDiffSymlinkLoopError(err) || !isDiffNotExistError(err) {
+		return nil, err
 	}
 	resolved, resolveErr := resolveEffectiveDiffOutputPath(outputFile)
 	if resolveErr != nil {
@@ -305,9 +316,10 @@ func statDiffOutputDestination(outputFile string) (os.FileInfo, error) {
 }
 
 // resolveEffectiveDiffOutputPath resolves outputFile segment-by-segment using
-// filesystem semantics for existing components (including symlinks) while
-// collapsing ".." across nonexistent virtual parent segments that MkdirAll
-// would create before opening the target file.
+// filesystem semantics for existing components (including symlinks whose
+// targets only become valid after MkdirAll creates missing directories) while
+// collapsing ".." across nonexistent virtual parent segments. Symlink expansion
+// is bounded by maxDiffSymlinkHops to reject symlink loops without hanging.
 func resolveEffectiveDiffOutputPath(outputFile string) (string, error) {
 	realPath, rest, err := resolveDiffBaseAnchor(outputFile)
 	if err != nil {
@@ -321,7 +333,10 @@ func resolveEffectiveDiffOutputPath(outputFile string) (string, error) {
 
 	segments := strings.FieldsFunc(rest, isDiffPathSeparatorRune)
 	virtual := make([]string, 0)
-	for i, seg := range segments {
+	hopsRemaining := maxDiffSymlinkHops
+
+	for i := 0; i < len(segments); i++ {
+		seg := segments[i]
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -345,25 +360,70 @@ func resolveEffectiveDiffOutputPath(outputFile string) (string, error) {
 			continue
 		}
 		candidate := filepath.Join(realPath, seg)
-		if _, err := os.Lstat(candidate); err != nil {
+		linfo, err := os.Lstat(candidate)
+		if err != nil {
 			if isDiffNotExistError(err) {
 				virtual = append(virtual, seg)
 				continue
 			}
 			return "", err
 		}
-		resolved, err := filepath.EvalSymlinks(candidate)
-		if err == nil {
-			realPath = resolved
+		if linfo.Mode()&os.ModeSymlink == 0 {
+			realPath = candidate
 			continue
 		}
-		if isDiffNotExistError(err) {
-			// Preserve dangling symlinks so os.Stat observes the unresolved target.
-			return filepath.Join(append([]string{candidate}, segments[i+1:]...)...), nil
+		if hopsRemaining == 0 {
+			return "", errDiffOutputSymlinkLoop
 		}
-		return "", err
+		target, err := os.Readlink(candidate)
+		if err != nil {
+			return "", err
+		}
+		hopsRemaining--
+
+		remaining := segments[i+1:]
+		var targetRest string
+		if isAnchoredDiffPath(target) {
+			nextBase, restTarget, err := resolveDiffBaseAnchor(target)
+			if err != nil {
+				return "", err
+			}
+			if resolved, err := filepath.EvalSymlinks(nextBase); err == nil {
+				realPath = resolved
+			} else if isDiffNotExistError(err) {
+				realPath = nextBase
+			} else {
+				return "", err
+			}
+			targetRest = restTarget
+		} else {
+			targetRest = target
+		}
+
+		targetSegs := strings.FieldsFunc(targetRest, isDiffPathSeparatorRune)
+		nextSegments := make([]string, 0, len(targetSegs)+len(remaining))
+		nextSegments = append(nextSegments, targetSegs...)
+		nextSegments = append(nextSegments, remaining...)
+		segments = nextSegments
+		i = -1
 	}
 	return filepath.Join(append([]string{realPath}, virtual...)...), nil
+}
+
+func isAnchoredDiffPath(path string) bool {
+	if filepath.VolumeName(path) != "" || filepath.IsAbs(path) {
+		return true
+	}
+	return len(path) > 0 && isDiffPathSeparatorRune(rune(path[0]))
+}
+
+func isDiffSymlinkLoopError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errDiffOutputSymlinkLoop) ||
+		isOSSymlinkLoop(err) ||
+		strings.Contains(err.Error(), "too many links")
 }
 
 func resolveDiffBaseAnchor(outputFile string) (string, string, error) {

@@ -1026,6 +1026,184 @@ func TestDiff_OutputSafety(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, headContent, string(gotHead))
 	})
+
+	t.Run("output reaching dangling symlink resolved after missing parent creation is rejected", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows resolves \"..\" lexically before following symlinks")
+		}
+		tempDir := t.TempDir()
+		basePath := filepath.Join(tempDir, "base.json")
+		headPath := filepath.Join(tempDir, "head.json")
+		require.NoError(t, os.WriteFile(basePath, []byte(baseContent), 0o600))
+		require.NoError(t, os.WriteFile(headPath, []byte(headContent), 0o600))
+
+		linkPath := filepath.Join(tempDir, "link.json")
+		// Dangling target becomes valid once missing/ is created by the writer.
+		if err := os.Symlink("missing/../base.json", linkPath); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+
+		missingDir := filepath.Join(tempDir, "missing")
+		outputPath := missingDir + "/../link.json"
+
+		count, err := ks.Diff(&metav1.DiffInfo{
+			BaseFile: basePath,
+			HeadFile: headPath,
+			Format:   "json",
+			Output:   outputPath,
+		})
+		require.Error(t, err)
+		assert.Equal(t, 0, count)
+		assert.Contains(t, err.Error(), "would overwrite base report")
+
+		_, statErr := os.Stat(missingDir)
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "missing directory must not be created when dangling symlink resolves to input")
+
+		content, readErr := os.ReadFile(basePath)
+		require.NoError(t, readErr)
+		assert.Equal(t, baseContent, string(content))
+	})
+
+	t.Run("chained dangling directory and file symlinks resolving to head report are rejected", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows resolves \"..\" lexically before following symlinks")
+		}
+		tempDir := t.TempDir()
+		realDir := filepath.Join(tempDir, "real")
+		require.NoError(t, os.MkdirAll(realDir, 0o755))
+		basePath := filepath.Join(realDir, "base.json")
+		headPath := filepath.Join(realDir, "head.json")
+		require.NoError(t, os.WriteFile(basePath, []byte(baseContent), 0o600))
+		require.NoError(t, os.WriteFile(headPath, []byte(headContent), 0o600))
+
+		dirLink := filepath.Join(tempDir, "dirlink")
+		if err := os.Symlink("missing/../real", dirLink); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+		fileLink := filepath.Join(tempDir, "chain.json")
+		require.NoError(t, os.Symlink("dirlink/head.json", fileLink))
+
+		missingDir := filepath.Join(tempDir, "missing")
+		outputPath := missingDir + "/../chain.json"
+
+		count, err := ks.Diff(&metav1.DiffInfo{
+			BaseFile: basePath,
+			HeadFile: headPath,
+			Format:   "json",
+			Output:   outputPath,
+		})
+		require.Error(t, err)
+		assert.Equal(t, 0, count)
+		assert.Contains(t, err.Error(), "would overwrite head report")
+
+		_, statErr := os.Stat(missingDir)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+
+		content, readErr := os.ReadFile(headPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, headContent, string(content))
+	})
+
+	t.Run("symlink loop through missing parent terminates safely and rejects output", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows resolves \"..\" lexically before following symlinks")
+		}
+		tempDir := t.TempDir()
+		basePath := filepath.Join(tempDir, "base.json")
+		headPath := filepath.Join(tempDir, "head.json")
+		require.NoError(t, os.WriteFile(basePath, []byte(baseContent), 0o600))
+		require.NoError(t, os.WriteFile(headPath, []byte(headContent), 0o600))
+
+		loopA := filepath.Join(tempDir, "loop-a.json")
+		loopB := filepath.Join(tempDir, "loop-b.json")
+		if err := os.Symlink("missing/../loop-b.json", loopA); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+		require.NoError(t, os.Symlink("missing/../loop-a.json", loopB))
+
+		missingDir := filepath.Join(tempDir, "missing")
+		outputPath := missingDir + "/../loop-a.json"
+
+		count, err := ks.Diff(&metav1.DiffInfo{
+			BaseFile: basePath,
+			HeadFile: headPath,
+			Format:   "json",
+			Output:   outputPath,
+		})
+		require.Error(t, err)
+		assert.Equal(t, 0, count)
+
+		_, statErr := os.Stat(missingDir)
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "missing directory must not be created on symlink loop")
+
+		gotBase, err := os.ReadFile(basePath)
+		require.NoError(t, err)
+		assert.Equal(t, baseContent, string(gotBase))
+	})
+
+	t.Run("vulnerability report diff reaching dangling symlink resolved after missing parent creation is rejected", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows resolves \"..\" lexically before following symlinks")
+		}
+		tempDir := t.TempDir()
+		basePath := filepath.Join(tempDir, "base.json")
+		headPath := filepath.Join(tempDir, "head.json")
+		require.NoError(t, os.WriteFile(basePath, []byte(imageReportBase), 0o600))
+		require.NoError(t, os.WriteFile(headPath, []byte(imageReportHead), 0o600))
+
+		linkPath := filepath.Join(tempDir, "link.json")
+		if err := os.Symlink("missing/../head.json", linkPath); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+
+		missingDir := filepath.Join(tempDir, "missing")
+		outputPath := missingDir + "/../link.json"
+
+		count, err := ks.Diff(&metav1.DiffInfo{
+			BaseFile: basePath,
+			HeadFile: headPath,
+			Format:   "json",
+			Output:   outputPath,
+		})
+		require.Error(t, err)
+		assert.Equal(t, 0, count)
+		assert.Contains(t, err.Error(), "would overwrite head report")
+
+		_, statErr := os.Stat(missingDir)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+
+		gotHead, readErr := os.ReadFile(headPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, imageReportHead, string(gotHead))
+	})
+
+	t.Run("direct symlink loop output is rejected safely", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require admin privileges on windows")
+		}
+		tempDir := t.TempDir()
+		basePath := filepath.Join(tempDir, "base.json")
+		headPath := filepath.Join(tempDir, "head.json")
+		require.NoError(t, os.WriteFile(basePath, []byte(baseContent), 0o600))
+		require.NoError(t, os.WriteFile(headPath, []byte(headContent), 0o600))
+
+		loopA := filepath.Join(tempDir, "loop-a.json")
+		loopB := filepath.Join(tempDir, "loop-b.json")
+		if err := os.Symlink(loopB, loopA); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+		require.NoError(t, os.Symlink(loopA, loopB))
+
+		count, err := ks.Diff(&metav1.DiffInfo{
+			BaseFile: basePath,
+			HeadFile: headPath,
+			Format:   "json",
+			Output:   loopA,
+		})
+		require.Error(t, err)
+		assert.Equal(t, 0, count)
+		assert.Contains(t, err.Error(), "cannot be resolved safely")
+	})
 }
 
 func TestDiff_NilDiffInfoReturnsError(t *testing.T) {
