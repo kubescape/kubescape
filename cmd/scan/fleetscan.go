@@ -320,6 +320,7 @@ func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[stri
 	if err != nil {
 		return fmt.Errorf("--fleet-report %q: %w", fleetReport, err)
 	}
+	targetKey := outputCollisionKey(target)
 	fleetInfo, fleetExists := existingFileTarget(fleetReport)
 
 	for kubeContext, path := range outputPaths {
@@ -328,7 +329,7 @@ func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[stri
 			if err != nil {
 				return fmt.Errorf("--output for %q: %w", kubeContext, err)
 			}
-			if resolved == target {
+			if outputCollisionKey(resolved) == targetKey {
 				return fmt.Errorf("--fleet-report %q resolves to the per-context report for %q; the fleet report would overwrite it", fleetReport, kubeContext)
 			}
 			if !fleetExists {
@@ -867,7 +868,6 @@ func perContextOutputPaths(output string, kubeContexts, formats []string, scanIm
 	paths := make(map[string]string, len(kubeContexts))
 	collisions := make(map[string][]string)   // comparison key -> contexts that derived it
 	collisionPaths := make(map[string]string) // comparison key -> first original spelling
-	caseFolder := cases.Fold()
 
 	for _, kubeContext := range kubeContexts {
 		path, err := perContextOutputPath(output, kubeContext)
@@ -885,10 +885,7 @@ func perContextOutputPaths(output string, kubeContexts, formats []string, scanIm
 		// such as "report.prod" and "report.prod.json" under --format json,
 		// are still caught.
 		for _, destination := range printerDestinations(path, formats, scanImages) {
-			// Normalize around case folding so names that differ in case or
-			// Unicode composition share a key.
-			folded := caseFolder.String(norm.NFD.String(destination))
-			key := norm.NFD.String(folded)
+			key := outputCollisionKey(destination)
 			collisions[key] = append(collisions[key], kubeContext)
 			if _, ok := collisionPaths[key]; !ok {
 				collisionPaths[key] = destination // keep the first spelling for the error message
@@ -910,6 +907,14 @@ func perContextOutputPaths(output string, kubeContexts, formats []string, scanIm
 	}
 
 	return paths, nil
+}
+
+// outputCollisionKey is the form two report paths are compared in. Case and
+// Unicode composition are folded, because the default filesystems on Windows
+// and macOS open the same file for names that differ only in those, so
+// "REPORT.prod.json" there replaces "report.prod.json".
+func outputCollisionKey(path string) string {
+	return norm.NFD.String(cases.Fold().String(norm.NFD.String(path)))
 }
 
 // fleetOutputFile gives an --output that names a directory (a trailing
