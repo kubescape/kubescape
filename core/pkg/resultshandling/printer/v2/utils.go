@@ -344,13 +344,17 @@ func extractResourceLabelsFromCatalog(catalog cautils.ResourceCatalog, labelsToC
 }
 
 func extractResourceLabelsForResource(resource workloadinterface.IMetadata, labelsToCopy []string) map[string]string {
-	// IMetadata doesn't have GetLabels, need to cast to IBasicWorkload
-	basicWorkload, ok := resource.(workloadinterface.IBasicWorkload)
-	if !ok {
-		return nil
+	var labels map[string]string
+	// IMetadata doesn't have GetLabels. Cluster resources implement
+	// IBasicWorkload, but resources loaded from files, Helm charts and Kustomize
+	// directories are LocalWorkloads, which do not, so read them from the object.
+	if basicWorkload, ok := resource.(workloadinterface.IBasicWorkload); ok {
+		labels = basicWorkload.GetLabels()
+	} else if resource != nil {
+		if object := resource.GetObject(); object != nil {
+			labels = workloadinterface.NewWorkloadObj(object).GetLabels()
+		}
 	}
-
-	labels := basicWorkload.GetLabels()
 	if labels == nil {
 		return nil
 	}
