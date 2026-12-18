@@ -123,6 +123,10 @@ jobs:
       - name: Test Windows core package suite
         run: go test -v -count=1 ./core/core
 
+      - name: Test Windows fleet report paths
+        run: go test -v -count=1 -timeout 4m ./cmd/scan -run '^(TestWindowsReportSpellings|TestResolvePath_WindowsRootedAndDriveRelativePaths|TestFleetScan_(RejectsWindowsRootedFleetReportBeforeScanning|WindowsRootedFleetReportWithFailedContextWritesNothing))$'
+        timeout-minutes: 5
+
       - name: Test Windows policy getter
         run: go test -v -count=1 ./core/cautils/getter
 

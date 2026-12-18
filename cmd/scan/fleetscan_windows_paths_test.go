@@ -13,10 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// windowsSpellings returns the per-context report path in dir as an absolute
-// path, rooted on the current drive (\dir\report.prod.json) and relative to
-// the current drive's current directory (C:report.prod.json). dir is the
-// working directory, so all three name the same file.
+const windowsFleetReportName = "report.prod.json"
+
+// windowsSpellings returns spellings of the same report in the working
+// directory. Only drive-letter volumes have rooted and drive-relative cases.
 func windowsSpellings(t *testing.T) (dir string, spellings map[string]string) {
 	t.Helper()
 	if runtime.GOOS != "windows" {
@@ -24,18 +24,52 @@ func windowsSpellings(t *testing.T) (dir string, spellings map[string]string) {
 	}
 	dir = t.TempDir()
 	t.Chdir(dir)
-	abs := filepath.Join(dir, "report.prod.json")
-	volume := filepath.VolumeName(abs)
-	return dir, map[string]string{
-		"absolute":       abs,
-		"rooted":         strings.TrimPrefix(abs, volume),
-		"drive-relative": volume + "report.prod.json",
+	abs := filepath.Join(dir, windowsFleetReportName)
+	return dir, windowsReportSpellings(abs, filepath.VolumeName(abs))
+}
+
+func windowsReportSpellings(abs, volume string) map[string]string {
+	spellings := map[string]string{
+		"absolute": abs,
+		"relative": windowsFleetReportName,
 	}
+	if len(volume) == 2 && volume[1] == ':' &&
+		('A' <= volume[0] && volume[0] <= 'Z' || 'a' <= volume[0] && volume[0] <= 'z') {
+		spellings["rooted"] = strings.TrimPrefix(abs, volume)
+		spellings["drive-relative"] = volume + windowsFleetReportName
+	}
+	return spellings
+}
+
+func TestWindowsReportSpellings(t *testing.T) {
+	t.Run("drive-letter", func(t *testing.T) {
+		assert.Equal(t, map[string]string{
+			"absolute":       `c:\work\report.prod.json`,
+			"relative":       windowsFleetReportName,
+			"rooted":         `\work\report.prod.json`,
+			"drive-relative": `c:report.prod.json`,
+		}, windowsReportSpellings(`c:\work\report.prod.json`, "c:"))
+	})
+	t.Run("UNC", func(t *testing.T) {
+		assert.Equal(t, map[string]string{
+			"absolute": `\\server\share\work\report.prod.json`,
+			"relative": windowsFleetReportName,
+		}, windowsReportSpellings(`\\server\share\work\report.prod.json`, `\\server\share`))
+	})
+}
+
+func requireWindowsReportSpelling(t *testing.T, spellings map[string]string, name string) string {
+	t.Helper()
+	path, ok := spellings[name]
+	if !ok {
+		t.Skipf("%s path requires a drive-letter working directory", name)
+	}
+	return path
 }
 
 func TestResolvePath_WindowsRootedAndDriveRelativePaths(t *testing.T) {
 	_, spellings := windowsSpellings(t)
-	want, err := resolvePath("report.prod.json")
+	want, err := resolvePath(windowsFleetReportName)
 	require.NoError(t, err)
 	for name, path := range spellings {
 		t.Run(name, func(t *testing.T) {
@@ -47,14 +81,14 @@ func TestResolvePath_WindowsRootedAndDriveRelativePaths(t *testing.T) {
 }
 
 func TestFleetScan_RejectsWindowsRootedFleetReportBeforeScanning(t *testing.T) {
-	for _, name := range []string{"rooted"} {
+	for _, name := range []string{"rooted", "drive-relative"} {
 		t.Run(name, func(t *testing.T) {
 			_, spellings := windowsSpellings(t)
 			ks := &fleetFileWritingKubescape{}
 			scanInfo := cautils.ScanInfo{
 				KubeContexts: []string{"prod", "dev"},
 				Output:       "report.json",
-				FleetReport:  spellings[name],
+				FleetReport:  requireWindowsReportSpelling(t, spellings, name),
 				ScanType:     cautils.ScanTypeCluster,
 			}
 
@@ -67,7 +101,7 @@ func TestFleetScan_RejectsWindowsRootedFleetReportBeforeScanning(t *testing.T) {
 }
 
 func TestFleetScan_WindowsRootedFleetReportWithFailedContextWritesNothing(t *testing.T) {
-	for _, name := range []string{"rooted"} {
+	for _, name := range []string{"rooted", "drive-relative"} {
 		t.Run(name, func(t *testing.T) {
 			dir, spellings := windowsSpellings(t)
 			ks := &fleetOutcomeKubescape{outcomes: map[string]func() (*resultshandling.ResultsHandler, error){
@@ -76,14 +110,14 @@ func TestFleetScan_WindowsRootedFleetReportWithFailedContextWritesNothing(t *tes
 			scanInfo := cautils.ScanInfo{
 				KubeContexts: []string{"prod"},
 				Output:       "report.json",
-				FleetReport:  spellings[name],
+				FleetReport:  requireWindowsReportSpelling(t, spellings, name),
 				ScanType:     cautils.ScanTypeCluster,
 			}
 
 			err := fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
 
 			require.ErrorContains(t, err, "resolves to the per-context report")
-			assert.NoFileExists(t, filepath.Join(dir, "report.prod.json"), "fleet JSON must not be written at the per-context path")
+			assert.NoFileExists(t, filepath.Join(dir, windowsFleetReportName), "fleet JSON must not be written at the per-context path")
 		})
 	}
 }
