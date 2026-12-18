@@ -2374,6 +2374,166 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("watcher watches final destination of dangling symlink chain and link directories", func(t *testing.T) {
+		dirA, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		dirB, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		dirC, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		dirD, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+
+		realC := filepath.Join(dirC, "real.json")
+		otherD := filepath.Join(dirD, "other.json")
+		linkB := filepath.Join(dirB, "link.json")
+		linkA := filepath.Join(dirA, "exceptions.json")
+
+		// Build a 2-hop dangling chain: linkA -> linkB -> realC (not yet created).
+		if err := os.Symlink(realC, linkB); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		require.NoError(t, os.Symlink(linkB, linkA))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		ready := make(chan struct{})
+		changed := make(chan struct{}, 16)
+		matchedEvents := make(chan watchedEvent, 32)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			watchExceptionsFileWithHooks(ctx, linkA, nil, func() {
+				close(ready)
+			}, func() {
+				select {
+				case changed <- struct{}{}:
+				default:
+				}
+			}, func(evPath, currentTarget string) {
+				select {
+				case matchedEvents <- watchedEvent{evPath: evPath, targetPath: currentTarget}:
+				default:
+				}
+			})
+		}()
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+
+		select {
+		case <-ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for dangling symlink chain watcher to attach")
+		}
+
+		waitForEventOn := func(wantPath, desc string) {
+			t.Helper()
+			wantKey := pathKey(wantPath)
+			deadline := time.After(2 * time.Second)
+			for {
+				select {
+				case ev := <-matchedEvents:
+					if pathKey(ev.evPath) == wantKey {
+						return
+					}
+				case <-deadline:
+					t.Fatalf("timed out waiting for watcher event specifically on %s (%s)", wantPath, desc)
+				}
+			}
+		}
+
+		waitForTarget := func(wantTarget, desc string) {
+			t.Helper()
+			wantKey := pathKey(wantTarget)
+			deadline := time.After(2 * time.Second)
+			for {
+				select {
+				case ev := <-matchedEvents:
+					if pathKey(ev.targetPath) == wantKey {
+						return
+					}
+				case <-deadline:
+					t.Fatalf("timed out waiting for watcher target %s (%s)", wantTarget, desc)
+				}
+			}
+		}
+
+		// 1. Creating the final missing target realC must trigger a rescan and emit
+		// an event specifically for realC.
+		require.NoError(t, os.WriteFile(realC, []byte("[]\n"), 0o600))
+		waitForEventOn(realC, "creating final target realC of dangling symlink chain")
+		select {
+		case <-changed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for watcher callback after creating final target realC")
+		}
+
+		// 2. Retargeting intermediate hop linkB to missing otherD still works because
+		// dirB remained watched, and creating otherD also triggers a rescan.
+		for len(changed) > 0 {
+			<-changed
+		}
+		for len(matchedEvents) > 0 {
+			<-matchedEvents
+		}
+		tmpLinkB := filepath.Join(dirB, "link.json.tmp")
+		require.NoError(t, os.Symlink(otherD, tmpLinkB))
+		if err := os.Rename(tmpLinkB, linkB); err != nil {
+			require.NoError(t, os.Remove(linkB))
+			require.NoError(t, os.Rename(tmpLinkB, linkB))
+		}
+		waitForTarget(otherD, "retargeting intermediate linkB to missing otherD")
+		select {
+		case <-changed:
+		default:
+			t.Fatal("expected watcher callback after retargeting intermediate linkB")
+		}
+
+		for len(changed) > 0 {
+			<-changed
+		}
+		for len(matchedEvents) > 0 {
+			<-matchedEvents
+		}
+		require.NoError(t, os.WriteFile(otherD, []byte("[ ]\n"), 0o600))
+		waitForEventOn(otherD, "creating new final target otherD after retargeting intermediate linkB")
+		select {
+		case <-changed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for watcher callback after creating otherD")
+		}
+	})
+}
+
+func TestResolveExceptionsTarget_DanglingSymlinkChain(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	dirA := filepath.Join(base, "a")
+	dirB := filepath.Join(base, "b")
+	dirC := filepath.Join(base, "c")
+	require.NoError(t, os.MkdirAll(dirA, 0o750))
+	require.NoError(t, os.MkdirAll(dirB, 0o750))
+	require.NoError(t, os.MkdirAll(dirC, 0o750))
+
+	realC := filepath.Join(dirC, "nested", "real.json")
+	linkB := filepath.Join(dirB, "link.json")
+	linkA := filepath.Join(dirA, "exceptions.json")
+
+	// Relative multi-hop dangling chain whose final parent directory ("nested")
+	// and target file ("real.json") do not exist yet.
+	if err := os.Symlink(filepath.Join("..", "c", "nested", "real.json"), linkB); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	require.NoError(t, os.Symlink(filepath.Join("..", "b", "link.json"), linkA))
+
+	anchors, resolvedFromAncestors := collectSymlinkAncestors(linkA)
+	resolved := resolveExceptionsTarget(linkA, resolvedFromAncestors)
+	assert.Equal(t, pathKey(realC), pathKey(resolved), "dangling chain must resolve to final missing destination")
+	assert.Contains(t, anchors, symlinkAnchor{parentDir: dirA, baseKey: pathKey("exceptions.json")})
+	assert.Contains(t, anchors, symlinkAnchor{parentDir: dirB, baseKey: pathKey("link.json")})
 }
 
 func TestExceptionsWatcher_StartupRaceGatedOnWatcherReady(t *testing.T) {
