@@ -946,11 +946,134 @@ func collectPolicies(ctx context.Context, clusterName string, policyIdentifiers 
 // migrated to passing their own context explicitly; see ScanContext's
 // documentation for why that matters when a *Kubescape instance is reused
 // or scan operations can overlap.
+// ScanCompletion describes how far a scan got before it returned, so a
+// caller can tell a finished scan from a finalized partial result without
+// guessing from whether an error came back.
+type ScanCompletion string
+
+const (
+	// ScanComplete means the scan finished every stage it was asked to run.
+	ScanComplete ScanCompletion = "complete"
+	// ScanPartial means useful results were finalized and are attached to
+	// the outcome, but the scan stopped before finishing: the error in Err
+	// is the reason, and the results must not be read as a complete scan.
+	ScanPartial ScanCompletion = "partial"
+	// ScanFailed means no trustworthy evaluation state exists: either no
+	// results are attached, or the attached handler was never given scan
+	// data. Err holds the failure.
+	ScanFailed ScanCompletion = "failed"
+)
+
+// ScanStage names a stage of the scan pipeline. An outcome reports the
+// stage it stopped at so a caller can tell, for example, a collection
+// failure from an evaluation failure without parsing the error text.
+type ScanStage string
+
+const (
+	StageInitialization ScanStage = "initialization"
+	StagePolicies       ScanStage = "policies"
+	StagePreflight      ScanStage = "preflight"
+	StageResources      ScanStage = "resources"
+	StageProcessing     ScanStage = "processing"
+	StagePrioritization ScanStage = "prioritization"
+	StageResults        ScanStage = "results"
+)
+
+// ScanOutcome is the typed result of ScanWithOutcome: the results handler
+// (when the scan got far enough to build one), how far the scan got, which
+// stage it stopped at (empty for a complete scan), and the error that
+// stopped it, if any. It exists so a caller does not have to infer
+// completion from the (handler, error) pair, where a partial result and a
+// total failure both arrive as a non-nil error.
+type ScanOutcome struct {
+	Results    *resultshandling.ResultsHandler
+	Completion ScanCompletion
+	Stage      ScanStage
+	Err        error
+}
+
+// ScanWithOutcome runs the scan like ScanContext but returns the typed
+// outcome instead of discarding the distinction between a finalized
+// partial result and a total failure. Scan and ScanContext remain
+// compatibility wrappers with their established behaviour.
+func (ks *Kubescape) ScanWithOutcome(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdentifiers []cautils.PolicyIdentifier) ScanOutcome {
+	results, stage, finalized, err := ks.scanContext(ctx, scanInfo, policyIdentifiers)
+	return classifyScanOutcome(results, stage, err, finalized)
+}
+
+// classifyScanOutcome is the single place that decides completion: a scan
+// with an error is partial only when finalized results are attached to the
+// handler, because a handler that was never given scan data holds no
+// trustworthy evaluation state. A complete scan reports no stage.
+func classifyScanOutcome(results *resultshandling.ResultsHandler, stage ScanStage, err error, finalized bool) ScanOutcome {
+	// Some failures are stored on the handler instead of returned (image
+	// scanning records its error via SetScanError and the scan continues to
+	// a results handler). Fold a stored error in so such a scan can never
+	// read as complete; with finalized posture data attached it is partial.
+	if err == nil && results != nil {
+		if stored := results.GetScanError(); stored != nil {
+			err = stored
+		}
+	}
+	if err == nil {
+		// A dry run that passed preflight finished everything it was asked to
+		// run; it evaluated nothing and must expose no typed results, while the
+		// legacy handler keeps its preflight data for Scan/ScanContext callers.
+		if stage == StagePreflight {
+			return ScanOutcome{Completion: ScanComplete}
+		}
+		return ScanOutcome{Results: results, Completion: ScanComplete}
+	}
+	if !finalized || stage == StagePreflight {
+		// Preflight has collected nothing yet, and a handler whose data is
+		// only legacy state (policy selection failed before evaluation) holds
+		// no finalized evaluation state.
+		return ScanOutcome{Completion: ScanFailed, Stage: stage, Err: err}
+	}
+	if results != nil && results.GetData() != nil {
+		// Every ScanPartial returned by ScanWithOutcome must carry the partial
+		// marker so HandleResults never publishes it as a complete scan, even
+		// when the failure was stored on the handler (e.g. an image-scan error)
+		// rather than returned by scanContext.
+		if !results.IsPartial() {
+			results.MarkPartial(err)
+		}
+		return ScanOutcome{Results: results, Completion: ScanPartial, Stage: stage, Err: err}
+	}
+	// A failed outcome exposes no public handler: the proposal contract says
+	// callers cannot accidentally use an invalid result. ScanContext keeps its
+	// legacy return behavior.
+	return ScanOutcome{Completion: ScanFailed, Stage: stage, Err: err}
+}
+
 func (ks *Kubescape) Scan(scanInfo *cautils.ScanInfo, policyIdentifiers []cautils.PolicyIdentifier) (*resultshandling.ResultsHandler, error) {
 	return ks.ScanContext(ks.Context(), scanInfo, policyIdentifiers)
 }
 
-// ScanContext runs a scan bound to the given ctx for its complete execution
+// ScanContext runs a scan and returns its results handler and error,
+// discarding the typed outcome. Prefer ScanWithOutcome when the caller
+// needs to distinguish a finalized partial result from a total failure.
+func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdentifiers []cautils.PolicyIdentifier) (scanResult *resultshandling.ResultsHandler, scanErr error) {
+	results, _, finalized, err := ks.scanContext(ctx, scanInfo, policyIdentifiers)
+	// Legacy dry runs treated an access review that did not reach a verdict as
+	// non-fatal; keep that for compatibility wrappers while ScanWithOutcome
+	// reports the inconclusive preflight as a failure.
+	if errors.Is(err, errPreflightInconclusive) {
+		err = nil
+	}
+	if err != nil && results != nil && finalized {
+		// A finalized partial result returns with printer ownership transferred
+		// for ScanWithOutcome callers. Legacy callers discard the handler on
+		// error, so close its printers here. Unfinalized returns were already
+		// closed by scanContext's deferred cleanup.
+		if closeErr := results.ClosePrinters(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close printers after scan failure: %w", closeErr))
+		}
+	}
+	return results, err
+}
+
+// scanContext runs a scan bound to the given ctx for its complete execution
 // (initialization, policy/resource collection, OPA evaluation, image
 // scanning, prioritization, and teardown all observe this same ctx), rather
 // than re-reading ks.Context() at each stage. Callers that need a deadline
@@ -960,13 +1083,14 @@ func (ks *Kubescape) Scan(scanInfo *cautils.ScanInfo, policyIdentifiers []cautil
 // reused or another operation could run concurrently against it, since a
 // mid-operation ks.Context() read could observe a different deadline than
 // the one that started the operation, or an already-restored/canceled one.
-func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdentifiers []cautils.PolicyIdentifier) (scanResult *resultshandling.ResultsHandler, scanErr error) {
+func (ks *Kubescape) scanContext(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdentifiers []cautils.PolicyIdentifier) (scanResult *resultshandling.ResultsHandler, outcomeStage ScanStage, resultsFinalized bool, scanErr error) {
+	outcomeStage = StageInitialization
 	if scanInfo == nil {
-		return nil, errors.New("uninitialized scan parameters")
+		return nil, outcomeStage, false, errors.New("uninitialized scan parameters")
 	}
 	if scanInfo.ScanImages {
 		if err := registryCredentialsFromScanInfo(scanInfo).ValidateWorkloadAuthority(); err != nil {
-			return nil, err
+			return nil, outcomeStage, false, err
 		}
 	}
 
@@ -1071,9 +1195,10 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	}()
 	defer scanInfo.Cleanup()
 	if err != nil {
-		return nil, err
+		return nil, outcomeStage, false, err
 	}
 
+	outcomeStage = StagePolicies
 	// ===================== policies =====================
 	var scanData *cautils.OPASessionObj
 	err = func() error {
@@ -1094,28 +1219,40 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 		return nil
 	}()
 	if err != nil {
-		return resultsHandling, err
+		return resultsHandling, outcomeStage, false, err
 	}
 
 	// A dry run and collection both start with discovery calls that take no context, so a deadline that already passed stops the scan here.
 	if err := ctx.Err(); err != nil {
-		return resultsHandling, fmt.Errorf("scan stopped before collecting resources: %w", err)
+		return resultsHandling, outcomeStage, false, fmt.Errorf("scan stopped before collecting resources: %w", err)
 	}
+	outcomeStage = StagePreflight
 	if scanInfo.DryRun {
+		// Keep the legacy handler state identical to before: Scan/ScanContext
+		// callers can still read the scan data after preflight. The typed
+		// outcome classifies a dry run by its stage, not by attached data.
 		resultsHandling.SetData(scanData)
 		result, err := interfaces.resourceHandler.Preflight(ctx, scanData, scanInfo)
 		if err != nil {
-			return resultsHandling, err
+			return resultsHandling, outcomeStage, false, err
 		}
 		printPreflightResult(result)
 		if denied := result.Denied(); len(denied) > 0 {
-			return resultsHandling, fmt.Errorf("dry-run: %d required resource type(s) cannot be listed with the current credentials", len(denied))
+			return resultsHandling, outcomeStage, false, fmt.Errorf("dry-run: %d required resource type(s) cannot be listed with the current credentials", len(denied))
+		}
+		if errored := result.Errored(); len(errored) > 0 {
+			reason := errored[0].Reason
+			if reason == "" {
+				reason = "no access decision obtained"
+			}
+			return resultsHandling, outcomeStage, false, fmt.Errorf("%w: %d required resource type(s) could not be checked (%s: %s)", errPreflightInconclusive, len(errored), errored[0].GVR, reason)
 		}
 		// Nothing was collected or evaluated, so callers skip HandleResults
 		// for a dry run. Scan keeps ownership of the printers and closes them.
-		return resultsHandling, nil
+		return resultsHandling, outcomeStage, false, nil
 	}
 
+	outcomeStage = StageResources
 	// ===================== resources =====================
 	// Determine if streaming should be enabled
 	enableStreaming := scanInfo.EnableStreaming
@@ -1145,10 +1282,12 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 		err = func() error {
 			ctxResources, spanResources := otel.Tracer("").Start(ctx, "resources")
 			defer spanResources.End()
-			return collectAndProcessResourcesWithStreaming(ctxResources, interfaces.resourceHandler, scanData, scanInfo, interfaces.tenantConfig.GetContextName(), scanInfo.ExcludedNamespaces, scanInfo.IncludeNamespaces, scanInfo.EnableRegoPrint, scanInfo.ControlTimeout, estimatedClusterSize)
+			streamStage, streamErr := collectAndProcessResourcesWithStreaming(ctxResources, interfaces.resourceHandler, scanData, scanInfo, interfaces.tenantConfig.GetContextName(), scanInfo.ExcludedNamespaces, scanInfo.IncludeNamespaces, scanInfo.EnableRegoPrint, scanInfo.ControlTimeout, estimatedClusterSize)
+			outcomeStage = streamStage
+			return streamErr
 		}()
 		if err != nil {
-			return resultsHandling, err
+			return resultsHandling, outcomeStage, false, err
 		}
 	} else {
 		// Use traditional approach for small clusters
@@ -1158,7 +1297,7 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 			return resourcehandler.CollectResources(ctxResources, interfaces.resourceHandler, scanData, scanInfo)
 		}()
 		if err != nil {
-			return resultsHandling, err
+			return resultsHandling, outcomeStage, false, err
 		}
 
 		k8sConfig := k8sinterface.GetK8sConfig()
@@ -1182,15 +1321,50 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 				}
 			}()
 		}
+		outcomeStage = StageProcessing
 		if err = reportResults.ProcessRulesListener(ctxOpa, cautils.NewProgressHandler("")); err != nil {
 			logger.L().Ctx(ctxOpa).Error("failed to process rules", helpers.Error(err))
-			// The eager listener finalizes its accumulated results before returning
-			// an error. Streaming errors can return before that invariant holds.
-			resultsHandling.SetData(scanData)
-			return resultsHandling, fmt.Errorf("%w", err)
+			// The eager listener finalizes its accumulated results before
+			// returning an evaluation error, but a policy-selection error
+			// (for example an --include-controls name that matches nothing)
+			// returns before any evaluation or finalization, so attaching
+			// scanData there would dress a scan that evaluated nothing as
+			// a partial result. Only attach when finalization ran (the
+			// listener builds the summary/coverage state), keeping the
+			// selection failure a ScanFailed outcome.
+			if reportResults.HasEvaluated() {
+				resultsHandling.SetData(scanData)
+				// Prepare before protection because the report needs the original
+				// resource identities, and partial results may still be rendered.
+				prepareErr := resultsHandling.PrepareAttackScenarioReport(scanInfo)
+				// ScanWithOutcome exposes this handler as a partial result, so the
+				// requested --hide/--encrypt protection must run before the return.
+				protected, protectErr := protectResults(scanInfo, resultsHandling)
+				if protectErr != nil {
+					return nil, outcomeStage, false, errors.Join(err, prepareErr, protectErr)
+				}
+				resultsHandling = protected
+				resultsFinalized = true
+				// A partial handler may be rendered by its caller, so it owns the
+				// printers from here on instead of the scan's deferred close.
+				printersOwnedByScan = false
+				if prepareErr != nil {
+					err = errors.Join(err, prepareErr)
+				}
+				// Carry the partial state to the rendering/submission boundary so
+				// HandleResults never presents or uploads this as a complete scan.
+				resultsHandling.MarkPartial(err)
+			} else {
+				// Legacy Scan/ScanContext callers always received scanData on
+				// this path; keep that data on the legacy handler while the
+				// typed outcome reports ScanFailed because nothing was finalized.
+				resultsHandling.SetData(scanData)
+			}
+			return resultsHandling, outcomeStage, resultsFinalized, fmt.Errorf("%w", err)
 		}
 	}
 
+	outcomeStage = StagePrioritization
 	// ======================== prioritization ===================
 	if scanInfo.PrintAttackTree || isPrioritizationScanType(scanInfo.ScanType) {
 		err := func() error {
@@ -1208,7 +1382,7 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 			return nil
 		}()
 		if err != nil {
-			return resultsHandling, err
+			return resultsHandling, outcomeStage, false, err
 		}
 		if isPrioritizationScanType(scanInfo.ScanType) {
 			scanData.SetTopWorkloads()
@@ -1218,6 +1392,7 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	if scanInfo.ScanImages {
 		resultsHandling.SetScanError(scanImages(scanInfo.ScanType, scanData, ctx, resultsHandling, scanInfo, interfaces.k8s))
 	}
+	outcomeStage = StageResults
 	// ========================= results handling =====================
 	resultsHandling.SetData(scanData)
 	// VAP policy labels carry original control IDs, so reconcile them before
@@ -1228,16 +1403,47 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	// every collector/analyzer (and optional image scan) has finished, but
 	// before --hide or encryption mutates the shared posture session.
 	if err := resultsHandling.PrepareAttackScenarioReport(scanInfo); err != nil {
-		return resultsHandling, err
+		protected, protectErr := protectResults(scanInfo, resultsHandling)
+		if protectErr != nil {
+			return nil, outcomeStage, false, errors.Join(err, protectErr)
+		}
+		resultsFinalized = true
+		printersOwnedByScan = false
+		protected.MarkPartial(err)
+		return protected, outcomeStage, resultsFinalized, err
 	}
 	if scanInfo != nil && scanInfo.View == string(cautils.AttackScenarioViewType) {
 		if err := attackScenarioEvaluationContextError(ctx); err != nil {
-			return resultsHandling, err
+			protected, protectErr := protectResults(scanInfo, resultsHandling)
+			if protectErr != nil {
+				return nil, outcomeStage, false, errors.Join(err, protectErr)
+			}
+			resultsFinalized = true
+			printersOwnedByScan = false
+			protected.MarkPartial(err)
+			return protected, outcomeStage, resultsFinalized, err
 		}
 	}
 
-	if scanInfo.EncryptionEnabled {
+	resultsHandling, err = protectResults(scanInfo, resultsHandling)
+	if err != nil {
+		return nil, outcomeStage, false, err
+	}
 
+	resultsFinalized = true
+	printersOwnedByScan = false
+	return resultsHandling, outcomeStage, resultsFinalized, nil
+}
+
+// protectResults applies the scan's requested privacy transform to results
+// before they are exposed, including a partial result returned after an
+// evaluation error. A failed transform returns no handler so unprotected data
+// cannot be published as a partial outcome.
+func protectResults(scanInfo *cautils.ScanInfo, resultsHandling *resultshandling.ResultsHandler) (*resultshandling.ResultsHandler, error) {
+	if scanInfo == nil || resultsHandling == nil {
+		return resultsHandling, nil
+	}
+	if scanInfo.EncryptionEnabled {
 		masterKey, err := reportcrypto.GetMasterKeyFromEnv("encryption")
 		if err != nil {
 			return nil, err
@@ -1271,22 +1477,23 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 				err,
 			)
 		}
-
-	} else if scanInfo.Hide {
-
-		if err := anonymizer.Apply(
-			resultsHandling,
-		); err != nil {
+		return resultsHandling, nil
+	}
+	if scanInfo.Hide {
+		if err := anonymizer.Apply(resultsHandling); err != nil {
 			return nil, fmt.Errorf(
 				"failed to hide sensitive fields: %w",
 				err,
 			)
 		}
 	}
-
-	printersOwnedByScan = false
 	return resultsHandling, nil
 }
+
+// errPreflightInconclusive marks a dry run whose access review did not reach a
+// verdict for at least one required resource type. The typed outcome reports
+// it as a failed preflight; legacy Scan/ScanContext ignore it as before.
+var errPreflightInconclusive = errors.New("dry-run: could not determine access for required resource type(s)")
 
 func attackScenarioEvaluationContextError(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -1743,13 +1950,13 @@ func loadIncrementalCacheIfEnabled(ctx context.Context, scanInfo *cautils.ScanIn
 	return cacheStore
 }
 
-func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandler resourcehandler.IResourceHandler, scanData *cautils.OPASessionObj, scanInfo *cautils.ScanInfo, clusterName string, excludedNamespaces string, includeNamespaces string, enableRegoPrint bool, controlTimeout time.Duration, estimatedClusterSize int) error {
+func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandler resourcehandler.IResourceHandler, scanData *cautils.OPASessionObj, scanInfo *cautils.ScanInfo, clusterName string, excludedNamespaces string, includeNamespaces string, enableRegoPrint bool, controlTimeout time.Duration, estimatedClusterSize int) (ScanStage, error) {
 	// The eager collector initializes this metadata before constructing the OPA
 	// processor. Do the same here because the cloud provider is a policy input,
 	// not only report metadata.
 	resourcehandler.CollectClusterMetadata(ctx, resourceHandler, scanData)
 	if err := cautils.CheckRequestedControlsScope(ctx, scanData, scanInfo); err != nil {
-		return err
+		return StageResources, err
 	}
 
 	// Construct the processor before starting the producer goroutine. The
@@ -1786,7 +1993,7 @@ func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandle
 
 	batchChan, errChan, expectedNamespaceBatches, err := resourceHandler.StreamResourcesBatches(streamCtx, scanData, scanInfo)
 	if err != nil {
-		return fmt.Errorf("failed to start resource streaming: %w", err)
+		return StageResources, fmt.Errorf("failed to start resource streaming: %w", err)
 	}
 	// AllResources is still empty here — the producer goroutine fills it only
 	// after the resident batch is sent — so the frozen bucketing count must
@@ -1795,10 +2002,26 @@ func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandle
 
 	// Process batches with streaming
 	if err := reportResults.ProcessWithStreaming(streamCtx, batchChan, errChan, cautils.NewProgressHandler(""), expectedNamespaceBatches); err != nil {
-		return fmt.Errorf("failed to process rules with streaming: %w", err)
+		// Producer failures collected resources, so they are resource-stage
+		// failures like an eager collection error. Evaluation failures belong
+		// to the processing stage, matching the eager path's ProcessRulesListener.
+		if streamingFailureStage(err) == StageResources {
+			return StageResources, fmt.Errorf("failed to collect resources with streaming: %w", err)
+		}
+		return StageProcessing, fmt.Errorf("failed to process rules with streaming: %w", err)
 	}
 
-	return nil
+	return StageProcessing, nil
+}
+
+// streamingFailureStage reports whether a ProcessWithStreaming error came from
+// the asynchronous resource producer or from evaluation.
+func streamingFailureStage(err error) ScanStage {
+	var streamErr *opaprocessor.ResourceStreamError
+	if errors.As(err, &streamErr) {
+		return StageResources
+	}
+	return StageProcessing
 }
 
 func getAllWorkloadImages(wl *workloadinterface.Workload) ([]string, []error) {
