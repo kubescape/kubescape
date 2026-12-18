@@ -369,6 +369,8 @@ func TestVAPAppliesToScopedExclusionNeedsProvenScope(t *testing.T) {
 		{"Cluster exclusion keeps an object of unknown scope", admissionregistrationv1.ClusterScope, unknownKind, true},
 		{"Namespaced exclusion keeps a ClusterRole", admissionregistrationv1.NamespacedScope, clusterRole, true},
 		{"Namespaced exclusion keeps a Namespace", admissionregistrationv1.NamespacedScope, namespace, true},
+		{"Namespaced exclusion keeps a ClusterRole that sets metadata.namespace", admissionregistrationv1.NamespacedScope, inNamespace(clusterRole, "prod"), true},
+		{"Cluster exclusion exempts a ClusterRole that sets metadata.namespace", admissionregistrationv1.ClusterScope, inNamespace(clusterRole, "prod"), false},
 		{"Namespaced exclusion exempts a Deployment that omits its namespace", admissionregistrationv1.NamespacedScope, deployment, false},
 		{"Namespaced exclusion exempts a namespaced Deployment", admissionregistrationv1.NamespacedScope, inNamespace(deployment, "prod"), false},
 		{"Namespaced exclusion keeps an object of unknown scope", admissionregistrationv1.NamespacedScope, unknownKind, true},

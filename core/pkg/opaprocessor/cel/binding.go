@@ -160,16 +160,16 @@ const (
 	scopeCluster
 )
 
-// resolveObjectScope establishes obj's scope from what the scan has: an object
-// with metadata.namespace is namespaced; a Namespace is cluster-scoped, as the
-// apiserver's matchers treat it; otherwise the kind's scope comes from the
-// cluster's discovery (or k8s-interface's built-in resource list offline). An
+// resolveObjectScope establishes obj's scope from what the scan has: a
+// Namespace is cluster-scoped, as the apiserver's matchers treat it; a known
+// kind takes its scope from the cluster's discovery (or k8s-interface's
+// built-in resource list offline); and an object of any other kind is
+// namespaced when it carries metadata.namespace. The kind is consulted before
+// the field because the apiserver clears metadata.namespace on a cluster-scoped
+// object, so a ClusterRole manifest that sets one is still cluster-scoped. An
 // offline manifest commonly omits metadata.namespace, so a missing namespace
 // alone proves nothing.
 func resolveObjectScope(obj map[string]any, target scopedObject) objectScope {
-	if isNamespaced(obj) {
-		return scopeNamespaced
-	}
 	if isNamespaceObject(obj) {
 		return scopeCluster
 	}
@@ -187,6 +187,9 @@ func resolveObjectScope(obj map[string]any, target scopedObject) objectScope {
 			return scopeNamespaced
 		}
 		return scopeCluster
+	}
+	if isNamespaced(obj) {
+		return scopeNamespaced
 	}
 	return scopeUnknown
 }
