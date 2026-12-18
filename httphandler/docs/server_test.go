@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func TestServeOpenAPISpec(t *testing.T) {
@@ -81,4 +82,40 @@ func TestServeOpenAPISpec_HeadersAndMethods(t *testing.T) {
 			assert.Empty(t, response.Body.String())
 		})
 	}
+}
+
+func TestServeOpenAPISpec_MetricsEndpointContract(t *testing.T) {
+	var spec struct {
+		Paths map[string]struct {
+			Get *struct {
+				Parameters []struct {
+					Name string `yaml:"name"`
+					In   string `yaml:"in"`
+					Type string `yaml:"type"`
+				} `yaml:"parameters"`
+				Produces  []string               `yaml:"produces"`
+				Responses map[string]interface{} `yaml:"responses"`
+			} `yaml:"get"`
+		} `yaml:"paths"`
+	}
+	require.NoError(t, yaml.Unmarshal(specJSONBytes, &spec))
+
+	metricsPath, ok := spec.Paths["/v1/metrics"]
+	require.True(t, ok, "spec must define /v1/metrics")
+	require.NotNil(t, metricsPath.Get, "/v1/metrics must define GET")
+
+	paramTypes := make(map[string]string, len(metricsPath.Get.Parameters))
+	for _, p := range metricsPath.Get.Parameters {
+		if p.In == "query" {
+			paramTypes[p.Name] = p.Type
+		}
+	}
+	assert.Equal(t, "string", paramTypes["frameworks"])
+	assert.Equal(t, "boolean", paramTypes["skipPersistence"])
+
+	assert.Contains(t, metricsPath.Get.Produces, "text/plain; version=0.0.4; charset=utf-8")
+	assert.Contains(t, metricsPath.Get.Responses, "200")
+	assert.Contains(t, metricsPath.Get.Responses, "400")
+	assert.Contains(t, metricsPath.Get.Responses, "429")
+	assert.Contains(t, metricsPath.Get.Responses, "500")
 }

@@ -237,10 +237,35 @@ paths:
       description: Enables support for Prometheus metrics, runs a scan and returns
         its result in Prometheus metrics format.
       operationId: getMetrics
+      parameters:
+      - description: Comma-separated list of frameworks to scan (e.g. "nsa,mitre,cis-v1.10.0").
+          If omitted, all available frameworks are scanned.
+        in: query
+        name: frameworks
+        type: string
+        x-go-name: Frameworks
+      - default: true
+        description: Deprecated compatibility parameter; metrics scrapes are always
+          read-only.
+        in: query
+        name: skipPersistence
+        type: boolean
+        x-go-name: SkipPersistence
+      produces:
+      - text/plain; version=0.0.4; charset=utf-8
+      - application/json
       security: []
       responses:
         "200":
           $ref: '#/responses/enableMetricsResponse'
+        "400":
+          $ref: '#/responses/scanResponseBadRequest'
+        "429":
+          description: A metrics scan is already in progress
+          schema:
+            $ref: '#/definitions/Response'
+        "500":
+          $ref: '#/responses/scanResponseInternalServerError'
       summary: Returns current scan metrics in Prometheus format
       tags:
       - metrics
