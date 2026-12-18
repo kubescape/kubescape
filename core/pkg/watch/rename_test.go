@@ -239,8 +239,8 @@ func TestDetectRenames(t *testing.T) {
 			{name: "head unidentified", headUn: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				base := &snapshot{unidentified: tc.baseUnid, infos: map[string]resourceInfo{}, keys: map[objectKey]int{}}
-				head := &snapshot{unidentified: tc.headUn, infos: map[string]resourceInfo{}, keys: map[objectKey]int{}}
+				base := &snapshot{unidentified: tc.baseUnid, infos: map[string]resourceInfo{"old/web.yaml::apps/v1::default::Deployment::web": {key: webKey, fingerprint: "fp-web"}}, keys: map[objectKey]int{webKey: 1}}
+				head := &snapshot{unidentified: tc.headUn, infos: map[string]resourceInfo{"new/web.yaml::apps/v1::default::Deployment::web": {key: webKey, fingerprint: "fp-web"}}, keys: map[objectKey]int{webKey: 1}}
 
 				renames, warnings := detectRenames(base, head)
 				assert.Nil(t, renames)
@@ -261,8 +261,8 @@ func TestDetectRenames(t *testing.T) {
 			{name: "both scans", baseSkipped: true, headSkip: true, wantPhrase: "in the base and head scan"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				base := &snapshot{skippedManifests: tc.baseSkipped, infos: map[string]resourceInfo{}, keys: map[objectKey]int{}}
-				head := &snapshot{skippedManifests: tc.headSkip, infos: map[string]resourceInfo{}, keys: map[objectKey]int{}}
+				base := &snapshot{skippedManifests: tc.baseSkipped, infos: map[string]resourceInfo{"old/web.yaml::apps/v1::default::Deployment::web": {key: webKey, fingerprint: "fp-web"}}, keys: map[objectKey]int{webKey: 1}}
+				head := &snapshot{skippedManifests: tc.headSkip, infos: map[string]resourceInfo{"new/web.yaml::apps/v1::default::Deployment::web": {key: webKey, fingerprint: "fp-web"}}, keys: map[objectKey]int{webKey: 1}}
 
 				renames, warnings := detectRenames(base, head)
 				assert.Nil(t, renames)
