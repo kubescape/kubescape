@@ -666,10 +666,26 @@ Use `--audit-exceptions` with `--format json` or `--format yaml` to include an `
 | Field | Description |
 |-------|-------------|
 | `summary` | Counts for total, active, expired, matched, unused, and invalid-control exceptions |
-| `items` | One entry per loaded exception, including name, status, match count, control IDs, invalid controls, and matched resources when present |
+| `items` | One entry per loaded exception, including name, status, match count, control IDs, unmatched control selectors (`invalidControls`), and matched resources when present |
 | `generated` | Indicates that the audit was requested and generated |
 
 Item `status` values are `matched`, `unused`, `expired`, and `invalid-control`.
+
+`invalidControls` is **relative to this scan**, not a full-catalog validation:
+it lists the exception's control selectors that matched no selected control ID.
+It cannot distinguish an unknown ID from a valid control that the scan did not
+select. This also applies to custom controls and offline scans. Do not use this
+field alone to decide whether to remove an exception from a shared file.
+
+For example, if this scan selects only `C-0016`:
+
+| Exception selects | Finding matched? | `status` | `invalidControls` |
+|---|---|---|---|
+| `C-0016` and `C-0018` | Yes, for `C-0016` | `matched` | `["C-0018"]` |
+| `C-0018` only | No | `invalid-control` | `["C-0018"]` |
+
+Expired exceptions retain `expired` status. If there are no selected controls
+to compare against, the audit does not populate `invalidControls`.
 
 ### Examples
 
