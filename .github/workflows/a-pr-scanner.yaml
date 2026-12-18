@@ -127,7 +127,7 @@ jobs:
         run: go test -v -count=1 ./core/cautils/getter
 
       - name: Test Windows path containment
-        run: go test -v -count=1 ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop|MixedLinkChains|BoundsRepeatedJunctionTargets|ReparsePointClassification|WorkingDirectoryJunction|LongPathJunction)|IsPathContainedJunctions|ExtendedLengthPath)$'
+        run: go test -v -count=1 ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop|MixedLinkChains|BoundsRepeatedJunctionTargets|ReparsePointClassification|WorkingDirectoryJunction|LongPathJunction)|IsPathContainedJunctions|IsPathContained_DriveRootedPath|ExtendedLengthPath)$'
 
       - name: Test Windows Terraform module source case, config output color, atomic output DACL, and scan input paths
         run: go test -v -count=1 ./core/cautils -run '^(TestTerraformModuleCallWithSourceInOtherCase|TestFormatConfigOutputText_WindowsRedirectedStdout_.*|TestWriteFileAtomically_PreservesDACLOnWindows|TestScanInputResolvesWindowsRootedAndDriveRelativePaths)$'
