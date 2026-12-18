@@ -959,6 +959,8 @@ func TestRedactArg_CurlCookie(t *testing.T) {
 		{"curl -bsid=" + fake + " https://x", "curl -bXXXXXX https://x"},
 		{`curl -b "sid=` + fake + `; theme=dark" https://x`, "curl -b XXXXXX https://x"},
 		{"curl -b -sid=" + fake + " https://x", "curl -b XXXXXX https://x"},
+		{"curl -b '-usid=" + fake + ":tail' https://x", "curl -b XXXXXX https://x"},
+		{"curl --cookie --user=sid=" + fake + ":tail https://x", "curl --cookie XXXXXX https://x"},
 		{"sh -c 'curl -fsS -b session=" + fake + " https://app.example.com/health'", "sh -c 'curl -fsS -b XXXXXX https://app.example.com/health'"},
 		{"sudo curl -b sid=" + fake + " https://x", "sudo curl -b XXXXXX https://x"},
 		// Cookie jar paths (no '=') and empty cookie values stay intact.
@@ -1059,6 +1061,8 @@ func TestRedactCommandLine_CurlCookie(t *testing.T) {
 		{[]string{"curl", "--cookie=sid=" + fake, "https://x"}, []string{"curl", "--cookie=XXXXXX", "https://x"}},
 		{[]string{"curl", "-bsid=" + fake, "https://x"}, []string{"curl", "-bXXXXXX", "https://x"}},
 		{[]string{"curl", "-b", "-sid=" + fake, "https://x"}, []string{"curl", "-b", "XXXXXX", "https://x"}},
+		{[]string{"curl", "-b", "-usid=" + fake + ":tail", "https://x"}, []string{"curl", "-b", "XXXXXX", "https://x"}},
+		{[]string{"curl", "--cookie", "--user=sid=" + fake + ":tail", "https://x"}, []string{"curl", "--cookie", "XXXXXX", "https://x"}},
 		{[]string{"curl", "-b", "cookies.txt", "https://x"}, []string{"curl", "-b", "cookies.txt", "https://x"}},
 		{[]string{"curl", "--cookie", "/tmp/cookies.txt", "https://x"}, []string{"curl", "--cookie", "/tmp/cookies.txt", "https://x"}},
 		{[]string{"curl", "--cookie=cookies.txt", "https://x"}, []string{"curl", "--cookie=cookies.txt", "https://x"}},

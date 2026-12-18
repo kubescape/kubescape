@@ -571,11 +571,12 @@ func (s *argState) redactClientFlag(word string) (string, bool) {
 
 // redactCookie masks a curl -b or --cookie value when it sets a cookie
 // (name=value). Client-specific flags such as sqlcmd -PSECRET are checked
-// first when another client was also seen, and values without '=' fall back
-// to redactArg so cookie file paths stay readable.
+// first when another client was also seen, then passed through
+// redactCookieValue so nonempty cookie assignments are masked in full while
+// values without '=' keep the client-masked text or fall back to redactArg.
 func (s *argState) redactCookie(value string) string {
 	if masked, ok := s.redactClientFlag(value); ok && masked != value {
-		return masked
+		return redactCookieValue(masked)
 	}
 	return redactCookieValue(value)
 }
