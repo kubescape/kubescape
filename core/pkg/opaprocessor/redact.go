@@ -758,8 +758,16 @@ func redactShell(script string) string {
 
 // redactShellState is redactShell starting from state.
 func redactShellState(script string, state argState) string {
+	if !state.lftpScript {
+		script = mapLftpInput(script, lftpScriptEdits)
+	}
 	script = redactURLPasswords(script)
-	var b strings.Builder
+	return applyLftpEdits(script, redactShellWords(script, state))
+}
+
+// redactShellWords records changes against the original token positions.
+func redactShellWords(script string, state argState) []lftpEdit {
+	var edits []lftpEdit
 	last := 0
 	for _, span := range shellWords(script) {
 		// A new command in a list or pipeline runs another client.
@@ -789,12 +797,12 @@ func redactShellState(script string, state argState) string {
 			}
 		}
 		state.next(word)
-		b.WriteString(script[last:span[0]])
-		b.WriteString(redacted)
+		if raw != redacted {
+			edits = append(edits, lftpEdit{span[0], span[1], redacted})
+		}
 		last = span[1]
 	}
-	b.WriteString(script[last:])
-	return b.String()
+	return edits
 }
 
 // shellSeparators end an unquoted shell word: whitespace and the ;, & and |
