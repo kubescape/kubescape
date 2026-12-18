@@ -67,7 +67,10 @@ func createWhatToFixFirstTool(ksServer *KubescapeMcpserver) {
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
+		if !ok && request.Params.Arguments != nil {
+			return mcpToolError(ErrCodeInvalidArgument, "arguments must be a JSON object", nil), nil
+		}
+		if args == nil {
 			args = map[string]any{}
 		}
 		namespace, toolErr := mcpStringArg(args, "namespace")
