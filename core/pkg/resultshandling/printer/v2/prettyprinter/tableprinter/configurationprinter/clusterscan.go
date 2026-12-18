@@ -94,7 +94,8 @@ func (cp *ClusterPrinter) generateCountingCategoryRow(controlSummary reportsumma
 }
 
 func (cp *ClusterPrinter) generateTableNextSteps(controlSummary reportsummary.IControlSummary) string {
-	if controlSummary == nil {
+	// Custom controls cannot be looked up by the standalone scan control command.
+	if controlSummary == nil || isCustomControlID(controlSummary.GetID()) {
 		return ""
 	}
 	return fmt.Sprintf("%s %s -v", scanControlPrefix, controlSummary.GetID())
