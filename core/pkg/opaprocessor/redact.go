@@ -1,6 +1,7 @@
 package opaprocessor
 
 import (
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -33,6 +34,20 @@ var (
 	// A lone user info in an http(s) URL, as in https://TOKEN@github.com, is
 	// almost always a token.
 	urlTokenPattern = regexp.MustCompile(`(?i)(https?://)[^/?#\s:@"]+@`)
+
+	// A key=value parameter in a URL's query, or in the ;-separated
+	// properties of a JDBC URL such as jdbc:mysql://db/app;password=X. It is
+	// matched within one argument or shell word, where quotes are part of the
+	// value, so the value runs to the next parameter or the fragment. The name
+	// runs to the =, so names like token[] are checked too.
+	urlParamPattern = regexp.MustCompile(`([?&;])([^=&;#?/]+)=([^&;#]*)`)
+
+	// The ;-separated properties of a SQL Server JDBC URL. Only there can a
+	// value hold ; by putting it in braces, with }} for a literal }, as in
+	// jdbc:sqlserver://db;password={a;b}. A brace that is never closed runs to
+	// the end of the word. & and # are not separators here.
+	sqlServerURLPattern   = regexp.MustCompile(`(?i)^(.*?jdbc:sqlserver:)(.*)$`)
+	sqlServerParamPattern = regexp.MustCompile(`(;)([^=;]+)=(\{(?:[^}]|\}\})*(?:\}[^;]*|$)|[^;]*)`)
 
 	// Names that hold a password itself. Their value is the password even when
 	// it reads true or false, unlike a switch such as --enable-token-auth.
@@ -124,7 +139,7 @@ func redactWord(word string) string {
 			return name + "=" + redactArg(value)
 		}
 	}
-	return redactSubstitutions(redactURLPasswords(word))
+	return redactURLParams(redactSubstitutions(redactURLPasswords(word)))
 }
 
 // redactURLPasswords masks URL passwords before any shell splitting, since a
@@ -135,6 +150,35 @@ func redactURLPasswords(s string) string {
 	}
 	s = urlPasswordPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
 	return urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
+}
+
+// redactURLParams masks the secret parameters of a URL, as in
+// jdbc:mysql://db/app?user=u&password=X or https://api/x?access_token=X.
+// It runs on a single argument or shell word, after a script has been split,
+// so a value can't swallow a pipeline or the command after it.
+func redactURLParams(s string) string {
+	if !strings.Contains(s, "://") {
+		return s
+	}
+	if m := sqlServerURLPattern.FindStringSubmatch(s); m != nil {
+		return m[1] + maskURLParams(sqlServerParamPattern, m[2])
+	}
+	return maskURLParams(urlParamPattern, s)
+}
+
+func maskURLParams(pattern *regexp.Regexp, s string) string {
+	return pattern.ReplaceAllStringFunc(s, func(param string) string {
+		m := pattern.FindStringSubmatch(param)
+		// Check the name as the server reads it, so %74oken is token.
+		name := m[2]
+		if decoded, err := url.QueryUnescape(name); err == nil {
+			name = decoded
+		}
+		if m[3] == "" || isBool(m[3]) && !isPasswordName(name) || !isSecretName(name) {
+			return param
+		}
+		return m[1] + m[2] + "=" + redactedValue
+	})
 }
 
 // Clients that take the password in an attached short flag, as in
