@@ -60,6 +60,22 @@ kubescape mcpserver --workspace /path/to/project
 
 When workspace containment is enabled, local scanning tools (`scan_local_iac`, `scan_local_iac_controls`, and `scan_workload` with `path`) validate that all scanned files and targets remain within the workspace boundary. Any attempt to traverse out of the workspace via parent directory references (`../`) or escaping symlinks is immediately rejected with an `INVALID_ARGUMENT` error. If omitted, the server operates in unconstrained mode and logs a warning on startup.
 
+### Windows workspace paths when upgrading
+
+A workspace path that starts with a single slash or backslash and has no drive
+letter is relative to the root of the process's current drive, not its current
+directory. An older version could select a different directory for this
+spelling. The MCP server warns at startup if it sees this setting.
+
+Before upgrading, check which directory you intend to allow. Update
+`--workspace` or `KUBESCAPE_WORKSPACE_DIR` to that directory's
+drive-qualified absolute path, then restart the server. For example, in
+PowerShell:
+
+```powershell
+kubescape mcpserver --workspace 'C:\Projects\my-app'
+```
+
 To serve clients over HTTP instead, use the SSE transport. It listens on `127.0.0.1` only, on port 8080 unless `--port` says otherwise, and answers `403` to a request whose `Origin` header names another site. Clients that send no `Origin`, such as CLIs, are unaffected:
 
 ```bash

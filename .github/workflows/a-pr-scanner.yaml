@@ -126,6 +126,10 @@ jobs:
       - name: Test Windows policy getter
         run: go test -v -count=1 ./core/cautils/getter
 
+      - name: Test Windows MCP workspace migration
+        run: go test -v -count=1 -timeout 4m ./cmd/mcpserver -run '^(TestMCPWorkspaceStartupWarning|TestMCPWorkspaceDriveQualifiedSelection)$'
+        timeout-minutes: 5
+
       - name: Test Windows path containment
         run: go test -v -count=1 ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop|MixedLinkChains|BoundsRepeatedJunctionTargets|ReparsePointClassification|WorkingDirectoryJunction|LongPathJunction)|IsPathContainedJunctions|IsPathContained_DriveRootedPath|ExtendedLengthPath)$'
 
