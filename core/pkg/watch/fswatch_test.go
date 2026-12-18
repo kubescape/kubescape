@@ -548,89 +548,124 @@ func TestFileWatcherOnASingleFile(t *testing.T) {
 // buffer (50) is full, so a burst of events while a directory is registered
 // must not leave each waiting on the other: Close would never return.
 func TestFileWatcherSurvivesAnEventBurstWhileRegisteringDirectories(t *testing.T) {
-	root := t.TempDir()
-	w, err := newFileWatcher(root, FileWatcherOptions{})
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	w.start(ctx)
-
-	stop := make(chan struct{})
-	burst := make(chan struct{})
-	go func() {
-		defer close(burst)
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			dir := filepath.Join(root, fmt.Sprintf("d%03d", i%200))
-			_ = os.MkdirAll(dir, 0o755)
-			for j := 0; j < 5; j++ {
-				_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%d.yaml", j)), []byte("kind: Pod"), 0o600)
-			}
-		}
-	}()
-	time.Sleep(time.Second)
-	close(stop)
-	<-burst
-
-	closed := make(chan struct{})
-	go func() {
-		_ = w.Close()
-		close(closed)
-	}()
-	select {
-	case <-closed:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close did not return: the watcher's goroutine is stuck")
-	}
+	testFileWatcherEventBurst(t, false)
 }
 
 // Close while a burst is still going must not hang either: the pump keeps
 // draining fsnotify until the backend is closed, so a run that is in Add or
 // Remove when the context is cancelled can still get out.
 func TestFileWatcherClosesDuringAnEventBurst(t *testing.T) {
+	testFileWatcherEventBurst(t, true)
+}
+
+func testFileWatcherEventBurst(t *testing.T, closeDuringBurst bool) {
+	t.Helper()
 	root := t.TempDir()
 	w, err := newFileWatcher(root, FileWatcherOptions{})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	w.start(ctx)
 
-	stop := make(chan struct{})
-	burst := make(chan struct{})
-	go func() {
-		defer close(burst)
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			dir := filepath.Join(root, fmt.Sprintf("d%03d", i%200))
-			_ = os.MkdirAll(dir, 0o755)
-			for j := 0; j < 5; j++ {
-				_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%d.yaml", j)), []byte("kind: Pod"), 0o600)
-			}
+	late := filepath.Join(root, "late")
+	adding := make(chan struct{})
+	proceed := make(chan struct{})
+	release := sync.OnceFunc(func() { close(proceed) })
+	defer release()
+	added := make(chan error, 1)
+	addWatch := w.addWatch
+	w.addWatch = func(path string) error {
+		if path != late {
+			return addWatch(path)
 		}
-	}()
-	defer func() {
-		close(stop)
-		<-burst
-	}()
-	time.Sleep(300 * time.Millisecond)
+		w.addWatch = addWatch // only hold the first registration of late
+		close(adding)
+		<-proceed
+		err := addWatch(path)
+		added <- err
+		return err
+	}
+
+	w.start(ctx)
+	require.NoError(t, os.Mkdir(late, 0o755))
+	select {
+	case <-adding:
+	case <-time.After(waitTimeout):
+		t.Fatal("the watcher did not try to register the new directory")
+	}
+
+	// Generate distinct events on the watched root while its run goroutine
+	// cannot drain the queue. More than 50 must get through fsnotify's buffer
+	// before we let the real Add proceed.
+	const burstSize = 64
+	paths := make([]string, burstSize)
+	for i := range paths {
+		paths[i] = filepath.Join(root, fmt.Sprintf("burst-%02d.yaml", i))
+		require.NoError(t, os.WriteFile(paths[i], []byte("kind: Pod"), 0o600))
+	}
+	require.Eventually(t, func() bool {
+		w.qmu.Lock()
+		defer w.qmu.Unlock()
+		return len(w.queue) >= burstSize
+	}, waitTimeout, time.Millisecond, "the pump did not drain the burst while registration was pending")
+
+	if closeDuringBurst {
+		stop := make(chan struct{})
+		writing := make(chan struct{})
+		written := make(chan error, 1)
+		go func() {
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					written <- nil
+					return
+				default:
+				}
+				if err := os.WriteFile(paths[i%len(paths)], []byte("kind: Service"), 0o600); err != nil {
+					written <- err
+					return
+				}
+				if i == 0 {
+					close(writing)
+				}
+			}
+		}()
+		defer func() {
+			close(stop)
+			require.NoError(t, <-written)
+		}()
+		select {
+		case <-writing:
+		case <-time.After(waitTimeout):
+			t.Fatal("the burst writer did not resume")
+		}
+
+		// run is blocked in addWatch. Release it only after Close has
+		// cancelled the watcher, while the burst writer is still running.
+		cancelWatch := w.cancel
+		w.cancel = sync.OnceFunc(func() {
+			cancelWatch()
+			release()
+		})
+	}
 
 	closed := make(chan struct{})
+	if !closeDuringBurst {
+		release()
+		select {
+		case err := <-added:
+			require.NoError(t, err)
+		case <-time.After(waitTimeout):
+			t.Fatal("registration did not finish after the burst")
+		}
+	}
 	go func() {
 		_ = w.Close()
 		close(closed)
 	}()
 	select {
 	case <-closed:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close did not return while events were still arriving")
+	case <-time.After(waitTimeout):
+		t.Fatal("Close did not return after registration and the event burst")
 	}
 }
 
