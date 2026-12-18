@@ -421,9 +421,9 @@ func isDiffSymlinkLoopError(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, errDiffOutputSymlinkLoop) ||
-		isOSSymlinkLoop(err) ||
-		strings.Contains(err.Error(), "too many links")
+	// Match the error, never its text: an *os.PathError's message includes
+	// the path, so a name such as "too many links.json" must not read as a loop.
+	return errors.Is(err, errDiffOutputSymlinkLoop) || isOSSymlinkLoop(err)
 }
 
 func resolveDiffBaseAnchor(outputFile string) (string, string, error) {
