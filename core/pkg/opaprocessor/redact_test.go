@@ -769,6 +769,123 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 	assert.Equal(t, []string{"XXXXXX", "-Q", "SELECT 1"}, args)
 }
 
+func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
+	for _, tc := range []struct{ in, want []string }{
+		{
+			[]string{"sh", "-c", "docker login -u ci -p " + fake + " registry.example.com && docker push registry.example.com/app"},
+			[]string{"sh", "-c", "docker login -u ci -p XXXXXX registry.example.com && docker push registry.example.com/app"},
+		},
+		{
+			[]string{"podman", "login", "-u", "ci", "-p", fake, "quay.io"},
+			[]string{"podman", "login", "-u", "ci", "-p", "XXXXXX", "quay.io"},
+		},
+		{
+			[]string{"helm", "registry", "login", "registry.example.com", "-u", "ci", "-p", fake},
+			[]string{"helm", "registry", "login", "registry.example.com", "-u", "ci", "-p", "XXXXXX"},
+		},
+		{
+			[]string{"sudo", "buildah", "login", "-u", "ci", "-p" + fake, "quay.io"},
+			[]string{"sudo", "buildah", "login", "-u", "ci", "-pXXXXXX", "quay.io"},
+		},
+		{
+			[]string{"sh", "-c", "oras login r.example.com -u ci -p " + fake + "; crane auth login r.example.com -u ci -p " + fake},
+			[]string{"sh", "-c", "oras login r.example.com -u ci -p XXXXXX; crane auth login r.example.com -u ci -p XXXXXX"},
+		},
+		// Global options before login, with a value or without one.
+		{
+			[]string{"docker", "-H", "tcp://build:2375", "login", "-u", "ci", "-p", fake, "r.example.com"},
+			[]string{"docker", "-H", "tcp://build:2375", "login", "-u", "ci", "-p", "XXXXXX", "r.example.com"},
+		},
+		{
+			[]string{"docker", "--debug", "login", "-u", "ci", "-p", fake, "r.example.com"},
+			[]string{"docker", "--debug", "login", "-u", "ci", "-p", "XXXXXX", "r.example.com"},
+		},
+		{
+			[]string{"podman", "--root", "/var/lib/ci", "login", "-u", "ci", "-p", fake, "quay.io"},
+			[]string{"podman", "--root", "/var/lib/ci", "login", "-u", "ci", "-p", "XXXXXX", "quay.io"},
+		},
+		// An option's value is only that value, also with an '=' in it or
+		// when it looks like another option.
+		{
+			[]string{"podman", "--storage-opt", "overlay.mount_program=/usr/bin/fuse-overlayfs", "login", "-u", "ci", "-p", fake, "quay.io"},
+			[]string{"podman", "--storage-opt", "overlay.mount_program=/usr/bin/fuse-overlayfs", "login", "-u", "ci", "-p", "XXXXXX", "quay.io"},
+		},
+		{
+			[]string{"docker", "--config", "--context", "login", "-u", "ci", "-p", fake, "r.example.com"},
+			[]string{"docker", "--config", "--context", "login", "-u", "ci", "-p", "XXXXXX", "r.example.com"},
+		},
+		// A value option at the end of a group, as -c in -Dc, and podman's
+		// --max-workers.
+		{
+			[]string{"docker", "-Dc", "default", "login", "-u", "ci", "-p", fake, "r.example.com"},
+			[]string{"docker", "-Dc", "default", "login", "-u", "ci", "-p", "XXXXXX", "r.example.com"},
+		},
+		// An attached value is the option's own, so the next word is read.
+		{
+			[]string{"docker", "-cproduction", "login", "-u", "ci", "-p", fake, "r.example.com"},
+			[]string{"docker", "-cproduction", "login", "-u", "ci", "-p", "XXXXXX", "r.example.com"},
+		},
+		{
+			[]string{"docker", "-Dcproduction", "login", "-u", "ci", "-p" + fake, "r.example.com"},
+			[]string{"docker", "-Dcproduction", "login", "-u", "ci", "-pXXXXXX", "r.example.com"},
+		},
+		{
+			[]string{"docker", "-D", "-c", "default", "login", "-u", "ci", "-p", fake, "r.example.com"},
+			[]string{"docker", "-D", "-c", "default", "login", "-u", "ci", "-p", "XXXXXX", "r.example.com"},
+		},
+		{
+			[]string{"podman", "--max-workers", "4", "login", "-u", "ci", "-p" + fake, "quay.io"},
+			[]string{"podman", "--max-workers", "4", "login", "-u", "ci", "-pXXXXXX", "quay.io"},
+		},
+		// A registry client run inside a container still logs in.
+		{
+			[]string{"docker", "run", "alpine", "docker", "login", "-u", "ci", "-p", fake, "r.example.com"},
+			[]string{"docker", "run", "alpine", "docker", "login", "-u", "ci", "-p", "XXXXXX", "r.example.com"},
+		},
+		{
+			[]string{"helm", "--kube-context", "prod", "registry", "login", "r.example.com", "-u", "ci", "-p", fake},
+			[]string{"helm", "--kube-context", "prod", "registry", "login", "r.example.com", "-u", "ci", "-p", "XXXXXX"},
+		},
+		// -p outside login is a port, also in the command after a login, and
+		// when login is only a value, as a container's name.
+		{
+			[]string{"docker", "run", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "-p", "8080:80", "nginx"},
+		},
+		{
+			[]string{"docker", "run", "--name", "login", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "--name", "login", "-p", "8080:80", "nginx"},
+		},
+		{
+			[]string{"sh", "-c", "sudo podman run --name login -p8080:80 nginx"},
+			[]string{"sh", "-c", "sudo podman run --name login -p8080:80 nginx"},
+		},
+		{
+			[]string{"docker", "--context", "login", "run", "-p", "8080:80", "nginx"},
+			[]string{"docker", "--context", "login", "run", "-p", "8080:80", "nginx"},
+		},
+		{
+			[]string{"docker", "run", "--name", "docker", "--label", "login", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "--name", "docker", "--label", "login", "-p", "8080:80", "nginx"},
+		},
+		{
+			[]string{"sh", "-c", "docker --context login run -p8080:80 nginx"},
+			[]string{"sh", "-c", "docker --context login run -p8080:80 nginx"},
+		},
+		{
+			[]string{"docker", "--debug", "run", "-it", "--rm", "alpine", "login", "-p", "8080:80"},
+			[]string{"docker", "--debug", "run", "-it", "--rm", "alpine", "login", "-p", "8080:80"},
+		},
+		{
+			[]string{"sh", "-c", "docker login -u ci -p " + fake + " r.example.com && docker run -p 8080:80 nginx"},
+			[]string{"sh", "-c", "docker login -u ci -p XXXXXX r.example.com && docker run -p 8080:80 nginx"},
+		},
+	} {
+		redactCommandLine(tc.in)
+		assert.Equal(t, tc.want, tc.in)
+	}
+}
+
 func TestRemoveData_RedactsVolumeSecrets(t *testing.T) {
 	obj := map[string]any{
 		"apiVersion": "apps/v1",

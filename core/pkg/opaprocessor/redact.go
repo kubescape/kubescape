@@ -273,12 +273,77 @@ type argState struct {
 	// lftpUser is set when the next word is the user of lftp's user
 	// command, whose next word is then its password.
 	lftpUser bool
+	// registry is set when the command names a registry client, whose login
+	// takes -p as the password. registryOther is set once another subcommand
+	// comes first, as run in docker run --name login, and registryValue when
+	// the word before was a global option that takes a value, as --context.
+	registry, registryOther, registryValue bool
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
 	// pendingUser holds those characters when the next word is the value
 	// of a user flag.
 	pendingUser string
+}
+
+// registryClients log in to a registry with -p as the password, but only in
+// their login command: docker run -p is a port.
+var registryClients = map[string]struct{}{
+	"docker":  {},
+	"podman":  {},
+	"buildah": {},
+	"helm":    {},
+	"oras":    {},
+	"crane":   {},
+}
+
+// registryValueOptions are the global options of those clients, and a few run
+// options, that take the next word as their value, as in docker --context
+// login run, so that word is not their subcommand. Any other option, such as
+// --debug, takes none.
+var registryValueOptions = map[string]struct{}{
+	// docker
+	"-c": {}, "--context": {}, "-H": {}, "--host": {}, "--config": {},
+	"-l": {}, "--log-level": {}, "--tlscacert": {}, "--tlscert": {}, "--tlskey": {},
+	// podman and buildah
+	"--connection": {}, "--url": {}, "--identity": {}, "--root": {}, "--runroot": {},
+	"--storage-driver": {}, "--storage-opt": {}, "--registries-conf": {},
+	"--registries-conf-dir": {}, "--cgroup-manager": {}, "--events-backend": {},
+	"--runtime": {}, "--runtime-flag": {}, "--tmpdir": {}, "--conmon": {},
+	"--hooks-dir": {}, "--module": {}, "--network-config-dir": {}, "--imagestore": {},
+	"--volumepath": {}, "--cdi-spec-dir": {}, "--out": {}, "--ssh": {},
+	"--tls-ca": {}, "--tls-cert": {}, "--tls-key": {}, "--tls-details": {},
+	"--userns-uid-map": {}, "--userns-gid-map": {}, "--short-name-alias-conf": {},
+	"--max-workers": {}, "--db-backend": {}, "--network-cmd-path": {},
+	"--network-backend": {}, "--default-mounts-file": {}, "--cpu-profile": {},
+	"--memory-profile": {},
+	// helm
+	"-n": {}, "--namespace": {}, "--kube-context": {}, "--kubeconfig": {},
+	"--kube-apiserver": {}, "--kube-as-user": {}, "--kube-as-group": {},
+	"--kube-token": {}, "--kube-ca-file": {}, "--kube-tls-server-name": {},
+	"--burst-limit": {}, "--qps": {}, "--registry-config": {},
+	"--repository-config": {}, "--repository-cache": {}, "--content-cache": {},
+	"--color": {}, "--colour": {},
+	// crane
+	"--platform": {},
+	// docker run and podman run, whose name or label may be login or docker
+	"--name": {}, "--label": {},
+}
+
+// takesNextValue reports whether a group of short options, such as -Dc,
+// takes the next word as a value. It reads the group left to right and stops
+// at the first option that takes a value: in -cproduction the rest is -c's
+// value, so the next word is not.
+func takesNextValue(word string) bool {
+	if len(word) < 3 || word[0] != '-' || word[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(word); i++ {
+		if _, ok := registryValueOptions["-"+word[i:i+1]]; ok {
+			return i == len(word)-1
+		}
+	}
+	return false
 }
 
 // Commands that run the command given after them.
@@ -298,6 +363,13 @@ func (s *argState) next(word string) {
 	// This word is the user of lftp's user command, so the next is its password.
 	userOfLftpLogin := s.lftpUser
 	s.lftpUser = false
+	// This word is the value of a registry client's global option, also
+	// when it holds '=' as in --storage-opt a=b, so it is not an option or
+	// a subcommand itself.
+	registryValue := s.registryValue
+	_, valueOption := registryValueOptions[word]
+	valueOption = valueOption || takesNextValue(word)
+	s.registryValue = valueOption && !registryValue
 	// The value of an sshpass option, as the password in sshpass -p mysql,
 	// names no client.
 	if !assignment && !s.sshpassValue {
@@ -340,6 +412,20 @@ func (s *argState) next(word string) {
 				s.mysql = true
 				s.mysqlFirst = s.mysqlFirst || !s.started || afterWrapper
 			}
+		}
+		switch _, client := registryClients[name]; {
+		case client && !registryValue:
+			s.registry, s.registryOther = true, false
+		case !s.registry || s.registryOther || registryValue || strings.HasPrefix(word, "-"):
+		case name == "login":
+			if s.passwordFlags == nil {
+				s.passwordFlags = map[string]bool{}
+			}
+			s.passwordFlags["-p"] = true
+		case name == "registry" || name == "auth":
+			// The group of helm registry login and crane auth login.
+		default:
+			s.registryOther = true
 		}
 		// Only a wrapper at the command position runs the next word.
 		_, wrapper := wrapperCommands[name]
