@@ -145,8 +145,6 @@ func buildCategoryToControlsMap(mapCategoriesToCtrlSummary map[string][]reportsu
 	return mapCategoryToControls
 }
 
-const customRuleNextStep = "Rerun this scan with -v and the same --custom-rules path"
-
 // The custom rule loader gives user-authored rules a reserved custom- ID.
 func isCustomControlID(id string) bool {
 	return strings.HasPrefix(id, "custom-")

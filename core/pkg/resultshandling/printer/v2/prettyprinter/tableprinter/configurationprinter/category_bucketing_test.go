@@ -324,7 +324,7 @@ func TestCategoryRenderOrder_OtherLast(t *testing.T) {
 	assert.Equal(t, []string{"Cat-2", "Cat-1", "A-custom", "Z-custom", otherCategoryID}, got)
 }
 
-func TestPrintCategoriesTables_CustomRuleGuidance(t *testing.T) {
+func TestPrintCategoriesTables_OmitsUnsupportedCustomRuleGuidance(t *testing.T) {
 	policy := filepath.Join(t.TempDir(), "require-owner.rego")
 	require.NoError(t, os.WriteFile(policy, []byte("package armo_builtins\n\nimport rego.v1\n\ndeny contains msg if {\n not input.metadata.labels.owner\n msg := \"set an owner label\"\n}\n"), 0600))
 	framework, err := getter.LoadCustomRules(policy)
@@ -334,13 +334,12 @@ func TestPrintCategoriesTables_CustomRuleGuidance(t *testing.T) {
 	ctrl.Category = nil
 	sd := &reportsummary.SummaryDetails{Controls: map[string]reportsummary.ControlSummary{ctrl.ControlID: ctrl}}
 	for _, tc := range []struct {
-		name        string
-		printer     TablePrinter
-		hasNextStep bool
+		name    string
+		printer TablePrinter
 	}{
-		{"repo", NewRepoPrinter([]string{"deployment.yaml"}), true},
-		{"cluster", NewClusterPrinter(), true},
-		{"workload", NewWorkloadPrinter(), false},
+		{"repo", NewRepoPrinter([]string{"deployment.yaml"})},
+		{"cluster", NewClusterPrinter()},
+		{"workload", NewWorkloadPrinter()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
@@ -349,9 +348,14 @@ func TestPrintCategoriesTables_CustomRuleGuidance(t *testing.T) {
 			assert.Contains(t, out.String(), ctrl.Name)
 			assert.NotContains(t, out.String(), "scan control "+ctrl.ControlID)
 			assert.NotContains(t, out.String(), docsPrefix+"/"+ctrl.ControlID)
-			if tc.hasNextStep {
-				assert.Contains(t, out.String(), "Rerun this scan with -v and the same --custom-rules path")
-			}
+			assert.NotContains(t, out.String(), "Rerun this scan")
 		})
 	}
+}
+
+func TestGenerateTableNextSteps_PreservesBuiltInControlGuidance(t *testing.T) {
+	ctrl := failedCtrl("C-0016", "Built-in control", "", "", "", "")
+	input := []string{"deployment.yaml"}
+	assert.Equal(t, "$ kubescape scan control C-0016 deployment.yaml -v", NewRepoPrinter(input).generateTableNextSteps(&ctrl, input))
+	assert.Equal(t, scanControlPrefix+" C-0016 -v", NewClusterPrinter().generateTableNextSteps(&ctrl))
 }
