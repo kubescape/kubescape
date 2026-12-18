@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -174,6 +175,11 @@ func TestCollectResources(t *testing.T) {
 			err := CollectResources(context.Background(), tt.handler, session, scanInfo)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
+				if strings.Contains(tt.wantErr, "namespace filter") {
+					require.ErrorIs(t, err, ErrNamespaceFilterLeftNothing)
+				} else {
+					require.NotErrorIs(t, err, ErrNamespaceFilterLeftNothing)
+				}
 			} else {
 				require.NoError(t, err)
 			}
@@ -255,6 +261,7 @@ func TestFileResourceHandlerStreamRejectsNamespaceFilterThatLeavesNothing(t *tes
 			batches, streamErrs := drainFileResourceStream(batchChan, errChan, err)
 			if tc.wantErr {
 				require.ErrorContains(t, err, "the namespace filter (--include-namespaces prdo) left nothing to evaluate")
+				require.ErrorIs(t, err, ErrNamespaceFilterLeftNothing)
 				assert.Empty(t, batches)
 				return
 			}
