@@ -16,6 +16,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/hostsensorutils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -932,4 +933,35 @@ func TestClusterConnectionError_CarriesTheReason(t *testing.T) {
 	err := clusterConnectionError()
 	require.ErrorIs(t, err, ErrClusterConnection)
 	assert.Contains(t, err.Error(), loadErr.Error(), "the reason the kubeconfig could not be loaded has to reach the operator")
+}
+
+// --label-selector only filters resources collected from a cluster. A file,
+// directory or repository scan ignores it, so the scan warns instead of
+// silently reporting every resource, as it does for --exclude-path on a
+// cluster scan.
+func TestGetResourceHandlerWarnsLabelSelectorOnFileScan(t *testing.T) {
+	const warning = "--label-selector has no effect on a file, directory or repository scan"
+	cases := []struct {
+		name          string
+		labelSelector string
+		wantWarning   bool
+	}{
+		{name: "label selector", labelSelector: "app=web", wantWarning: true},
+		{name: "no label selector", labelSelector: "", wantWarning: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			readLog := captureLoggerOutput(t)
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{"app.yaml"}, LabelSelector: tc.labelSelector}
+
+			handler := getResourceHandler(context.Background(), scanInfo, &TenantConfigMock{}, nil, nil)
+
+			assert.IsType(t, &resourcehandler.FileResourceHandler{}, handler)
+			if tc.wantWarning {
+				assert.Contains(t, readLog(), warning)
+			} else {
+				assert.NotContains(t, readLog(), "--label-selector")
+			}
+		})
+	}
 }
