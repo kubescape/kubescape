@@ -1461,6 +1461,10 @@ func workspaceMigrationWarning(goos, workspace string) string {
 }
 
 func mcpServerEntrypoint(ctx context.Context, transport string, port int, workspaceOpt ...string) error {
+	return mcpServerEntrypointForOS(ctx, runtime.GOOS, transport, port, workspaceOpt...)
+}
+
+func mcpServerEntrypointForOS(ctx context.Context, goos, transport string, port int, workspaceOpt ...string) error {
 	normTransport, err := validateMCPOptions(transport, port)
 	if err != nil {
 		return err
@@ -1475,7 +1479,7 @@ func mcpServerEntrypoint(ctx context.Context, transport string, port int, worksp
 		workspace = envWorkspace
 	}
 	if workspace != "" {
-		if warning := workspaceMigrationWarning(runtime.GOOS, workspace); warning != "" {
+		if warning := workspaceMigrationWarning(goos, workspace); warning != "" {
 			logger.L().Warning(warning)
 		}
 		canonWorkspace, err := pathcontainment.ResolveBaseDir(workspace)

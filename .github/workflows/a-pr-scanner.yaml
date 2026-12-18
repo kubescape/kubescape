@@ -127,7 +127,7 @@ jobs:
         run: go test -v -count=1 ./core/cautils/getter
 
       - name: Test Windows MCP workspace migration
-        run: go test -v -count=1 -timeout 4m ./cmd/mcpserver -run '^(TestMCPWorkspaceStartupWarning|TestMCPWorkspaceDriveQualifiedSelection)$'
+        run: go test -v -count=1 -timeout 4m ./cmd/mcpserver -run '^(TestMCPWorkspaceStartupWarning|TestMCPWorkspaceDriveQualifiedSelection|TestMCPWorkspaceStartupLogs)$'
         timeout-minutes: 5
 
       - name: Test Windows path containment
