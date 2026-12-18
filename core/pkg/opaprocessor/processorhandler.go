@@ -3058,39 +3058,10 @@ func (opap *OPAProcessor) makeRegoDeps(configInputs []reporthandling.ControlConf
 	}
 }
 
-// skipObject reports whether the namespace selectors leave obj out of the scan.
-// A namespaced object is judged by its namespace. A Namespace object has none in
-// its metadata, so it is judged by its own name, as the cluster collector does
-// with a metadata.name field selector. Any other cluster-scoped object is never
-// filtered.
+// skipObject reports whether the namespace selectors leave obj out of the scan;
+// see cautils.NamespaceFilterSkips.
 func (opap *OPAProcessor) skipObject(obj workloadinterface.IMetadata) bool {
-	if ns := obj.GetNamespace(); ns != "" {
-		return opap.skipNamespace(ns)
-	}
-	if obj.GetKind() == "Namespace" && obj.GetApiVersion() == "v1" {
-		return opap.skipNamespace(obj.GetName())
-	}
-	return false
-}
-
-func (opap *OPAProcessor) skipNamespace(ns string) bool {
-	if ns == "" {
-		// Cluster-scoped resources are never filtered by namespace selectors.
-		return false
-	}
-
-	if includeNamespaces := opap.includeNamespaces; len(includeNamespaces) > 0 {
-		if !slices.Contains(includeNamespaces, ns) {
-			// skip ns not in IncludeNamespaces
-			return true
-		}
-	} else if excludeNamespaces := opap.excludeNamespaces; len(excludeNamespaces) > 0 {
-		if slices.Contains(excludeNamespaces, ns) {
-			// skip ns in ExcludeNamespaces
-			return true
-		}
-	}
-	return false
+	return cautils.NamespaceFilterSkips(obj, opap.includeNamespaces, opap.excludeNamespaces)
 }
 
 func split(namespaces string) []string {

@@ -451,6 +451,9 @@ func (fileHandler *FileResourceHandler) StreamResourcesBatches(ctx context.Conte
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	if hint := namespaceFilterLeftNothing(scanInfo, allResources, sessionObj.KindFilterContext); hint != "" {
+		return nil, nil, 0, fmt.Errorf("no resources found to scan: the namespace filter (%s) left nothing to evaluate", hint)
+	}
 	sessionObj.ExcludedRules = excludedRulesMap
 
 	go func() {

@@ -3,11 +3,13 @@ package resourcehandler
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	cloudsupportv1 "github.com/kubescape/k8s-interface/cloudsupport/v1"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	helpersv1 "github.com/kubescape/opa-utils/reporthandling/helpers/v1"
@@ -48,8 +50,44 @@ func CollectResources(ctx context.Context, rsrcHandler IResourceHandler, opaSess
 		}
 		return fmt.Errorf("no resources found to scan")
 	}
+	if hint := namespaceFilterLeftNothing(scanInfo, opaSessionObj.AllResources, opaSessionObj.KindFilterContext); hint != "" {
+		return fmt.Errorf("no resources found to scan: the namespace filter (%s) left nothing to evaluate", hint)
+	}
 
 	return nil
+}
+
+// namespaceFilterLeftNothing returns the active namespace filter flags when they
+// leave out every scan target in resources, and "" otherwise. A cluster scan
+// applies the filters while collecting, so the check above already sees an
+// empty scan. A file scan collects every manifest and applies the filters only
+// while evaluating, so without this check every control would pass vacuously.
+func namespaceFilterLeftNothing(scanInfo *cautils.ScanInfo, resources map[string]workloadinterface.IMetadata, contextOnly map[string]struct{}) string {
+	if scanInfo == nil {
+		return ""
+	}
+	include := splitNamespaces(scanInfo.IncludeNamespaces)
+	exclude := splitNamespaces(scanInfo.ExcludedNamespaces)
+	if len(include) == 0 && len(exclude) == 0 {
+		return ""
+	}
+	targets := 0
+	for id, obj := range resources {
+		if _, ok := contextOnly[id]; ok || obj == nil {
+			continue
+		}
+		if !cautils.NamespaceFilterSkips(obj, include, exclude) {
+			return ""
+		}
+		targets++
+	}
+	if targets == 0 {
+		return ""
+	}
+	if len(include) > 0 {
+		return "--include-namespaces " + strings.TrimSpace(scanInfo.IncludeNamespaces)
+	}
+	return "--exclude-namespaces " + strings.TrimSpace(scanInfo.ExcludedNamespaces)
 }
 
 // CollectClusterMetadata initializes the report metadata that is also used as
