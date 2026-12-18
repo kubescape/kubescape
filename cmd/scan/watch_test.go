@@ -19,6 +19,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
 	"github.com/kubescape/kubescape/v4/core/mocks"
+	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
 	"github.com/kubescape/kubescape/v4/core/pkg/watch"
 	v1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
@@ -1269,6 +1270,56 @@ resources:
 	writeFile(t, pod, podManifest("web", true))
 	out.waitFor(t, "0 new, 1 resolved")
 	require.NoError(t, stop())
+}
+
+// deploymentManifest is a Deployment named web in namespace. Its container
+// does not set readOnlyRootFilesystem unless readOnly is true.
+func deploymentManifest(namespace string, readOnly bool) string {
+	manifest := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: " + namespace + "\nspec:\n  selector:\n    matchLabels: {app: web}\n  template:\n    metadata:\n      labels: {app: web}\n    spec:\n      containers:\n      - name: c\n        image: nginx\n"
+	if readOnly {
+		manifest += "        securityContext:\n          readOnlyRootFilesystem: true\n"
+	}
+	return manifest
+}
+
+// A namespace filter that leaves nothing to scan is an input error: moving the
+// manifest into the namespace mends it, so the watch outlives the first scan
+// and scans the edit, and its watchers stay open for the edits after it.
+func TestWatchOutlivesAnInitialScanOutsideTheIncludedNamespaces(t *testing.T) {
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "deployment.yaml")
+	writeFile(t, manifest, deploymentManifest("dev", false))
+	info := localWatchScanInfo(t, dir)
+	info.IncludeNamespaces = "prod"
+	out, stop := startSecurityWatchOutput(t, info)
+
+	out.waitFor(t, "the watch waits for a change")
+	assert.Contains(t, out.String(), "the namespace filter (--include-namespaces prod) left nothing to evaluate")
+	writeFile(t, manifest, deploymentManifest("prod", false))
+	out.waitFor(t, "Initial scan complete: 1 failing control(s) on 1 resource(s)")
+	writeFile(t, manifest, deploymentManifest("prod", true))
+	out.waitFor(t, "0 new, 1 resolved")
+	require.NoError(t, stop())
+	assert.NotContains(t, out.String(), "the initial scan failed")
+}
+
+// Without --watch, the same scan still fails on the namespace filter.
+func TestSecurityScanFailsWhenTheIncludedNamespacesLeaveNothing(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "deployment.yaml"), deploymentManifest("dev", false))
+	info := localWatchScanInfo(t, dir)
+	info.IncludeNamespaces = "prod"
+
+	err := securityScan(*info, core.NewKubescape(context.Background()), readOnlyRootFilesystem)
+
+	require.ErrorIs(t, err, resourcehandler.ErrNamespaceFilterLeftNothing)
+	assert.ErrorContains(t, err, "the namespace filter (--include-namespaces prod) left nothing to evaluate")
+}
+
+func TestIsInputErrorRecognizesAnEmptyNamespaceScope(t *testing.T) {
+	err := fmt.Errorf("scan: %w", fmt.Errorf("%w: the namespace filter (--include-namespaces prod) left nothing to evaluate", resourcehandler.ErrNamespaceFilterLeftNothing))
+	assert.True(t, isInputError(err))
+	assert.False(t, isInputError(errors.New("no resources found to scan")), "only the sentinel is recognized, not its text")
 }
 
 // startSecurityWatchOutput is startSecurityWatch with the command's error output
