@@ -1,0 +1,387 @@
+package opaprocessor
+
+import (
+	"cmp"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+
+	"mvdan.cc/sh/v3/expand"
+	"mvdan.cc/sh/v3/syntax"
+)
+
+// mapLftpInput passes literal stdin scripts to the same redactor as lftp -c.
+// Use shell syntax for the plumbing only: never evaluate expansions or run a
+// command. If the text isn't shell syntax the normal redactor still runs.
+func mapLftpInput(script string, mask func(string) []lftpEdit) string {
+	if !strings.Contains(script, "lftp") || !strings.Contains(script, "|") && !strings.Contains(script, "<<") {
+		return script
+	}
+	file, err := syntax.NewParser().Parse(strings.NewReader(script), "")
+	if err != nil {
+		return script
+	}
+
+	var inputs []lftpEdit
+	syntax.Walk(file, func(node syntax.Node) bool {
+		switch n := node.(type) {
+		case *syntax.Stmt:
+			if name, _ := shellCall(script, n); name == "lftp" {
+				if r := lftpRedirect(n, "0"); r != nil && r.Hdoc != nil {
+					inputs = append(inputs, lftpHeredocEdits(script, r, mask)...)
+				}
+			}
+		case *syntax.BinaryCmd:
+			if r, rendered := lftpPipeInput(script, n); r != nil {
+				inputs = append(inputs, lftpHeredocEdits(script, r, mask)...)
+			} else if rendered != nil {
+				inputs = append(inputs, rendered.edits(script, mask)...)
+			}
+		}
+		return true
+	})
+	return applyLftpEdits(script, inputs)
+}
+
+// lftpHeredocEdits applies only literal shell transformations. Quoting any
+// part of the delimiter disables backslash processing, but <<- still strips
+// leading tabs. Never expand variables or execute substitutions.
+func lftpHeredocEdits(script string, r *syntax.Redirect, mask func(string) []lftpEdit) []lftpEdit {
+	start := int(r.Hdoc.Pos().Offset())
+	body := lftpWordSource(script, r.Hdoc)
+	// The parser's source span includes the closing delimiter.
+	body = body[:strings.LastIndexByte(body, '\n')+1]
+	quoted := strings.ContainsAny(lftpWordSource(script, r.Word), "'\"\\")
+	stripTabs := r.Op == syntax.DashHdoc
+
+	var offsets []int
+	if stripTabs || !quoted && strings.Contains(body, "\\") {
+		// Each emitted byte points to its first source byte, including
+		// the backslash of an escape. One extra offset maps the end.
+		var text strings.Builder
+		offsets = make([]int, 0, len(body)+1)
+		lineStart := true
+		for i := 0; i < len(body); i++ {
+			if stripTabs && lineStart && body[i] == '\t' {
+				continue
+			}
+			pos := i
+			if !quoted && body[i] == '\\' && i+1 < len(body) {
+				switch body[i+1] {
+				case '\n':
+					i++
+					continue
+				case '\\', '$', '`':
+					i++
+				}
+			}
+			offsets = append(offsets, pos)
+			text.WriteByte(body[i])
+			lineStart = body[i] == '\n'
+		}
+		offsets = append(offsets, len(body))
+		body = text.String()
+	}
+
+	edits := mask(body)
+	for i, edit := range edits {
+		if offsets != nil {
+			edit.start, edit.end = offsets[edit.start], offsets[edit.end]
+		}
+		edits[i] = lftpEdit{start + edit.start, start + edit.end, edit.value}
+	}
+	return edits
+}
+
+func applyLftpEdits(script string, inputs []lftpEdit) string {
+	if len(inputs) == 0 {
+		return script
+	}
+	// Heredoc bodies can occur after later commands on the same line.
+	slices.SortFunc(inputs, func(a, b lftpEdit) int { return cmp.Compare(a.start, b.start) })
+	var out strings.Builder
+	last := 0
+	for _, in := range inputs {
+		if in.start < last || in.end > len(script) || in.start >= in.end {
+			continue
+		}
+		out.WriteString(script[last:in.start])
+		out.WriteString(in.value)
+		last = in.end
+	}
+	if last == 0 {
+		return script
+	}
+	out.WriteString(script[last:])
+	return out.String()
+}
+
+type lftpEdit struct {
+	start, end int
+	value      string
+}
+
+type lftpOutputSpan struct {
+	start, end int // byte range in emitted stdin
+	word       *syntax.Word
+}
+
+type lftpOutput struct {
+	text   strings.Builder
+	spans  []lftpOutputSpan
+	opaque []*syntax.Word
+}
+
+func (o *lftpOutput) write(value string, word *syntax.Word) {
+	start := o.text.Len()
+	o.text.WriteString(value)
+	if start != o.text.Len() {
+		o.spans = append(o.spans, lftpOutputSpan{start, o.text.Len(), word})
+	}
+}
+
+// lftpScriptEdits uses actual token positions, not a diff of the rendered
+// and redacted strings. Protect URL matches before finding shell boundaries,
+// while keeping offsets unchanged for the mapping back to source.
+func lftpScriptEdits(input string) []lftpEdit {
+	var urlEdits []lftpEdit
+	protected := []byte(input)
+	for _, pattern := range []*regexp.Regexp{urlPasswordPattern, urlTokenPattern} {
+		for _, match := range pattern.FindAllSubmatchIndex(protected, -1) {
+			start, end := match[3], match[1]-1
+			if end <= start {
+				continue
+			}
+			urlEdits = append(urlEdits, lftpEdit{start, end, redactedValue})
+			copy(protected[start:end], strings.Repeat("X", end-start))
+		}
+	}
+	tokens := redactShellWords(string(protected), argState{lftpScript: true})
+	// A token edit supersedes a contained URL edit: only project each
+	// original byte range once.
+	result := slices.Clone(tokens)
+	for _, edit := range urlEdits {
+		if !slices.ContainsFunc(tokens, func(tok lftpEdit) bool { return edit.start >= tok.start && edit.end <= tok.end }) {
+			result = append(result, edit)
+		}
+	}
+	slices.SortFunc(result, func(a, b lftpEdit) int { return cmp.Compare(a.start, b.start) })
+	return result
+}
+
+// Map each independent edit to its source word. If rendering changed the
+// bytes within that word, mask the whole word rather than slicing escapes.
+func (o *lftpOutput) edits(script string, mask func(string) []lftpEdit) []lftpEdit {
+	var edits []lftpEdit
+	if len(o.opaque) > 0 {
+		for _, word := range o.opaque {
+			edits = append(edits, lftpEdit{int(word.Pos().Offset()), int(word.End().Offset()), redactedValue})
+		}
+		return edits
+	}
+	before := o.text.String()
+	precise := map[*syntax.Word][]lftpEdit{}
+	atomics := map[*syntax.Word]lftpEdit{}
+	first := 0
+	for _, change := range mask(before) {
+		for first < len(o.spans) && o.spans[first].end <= change.start {
+			first++
+		}
+		for _, span := range o.spans[first:] {
+			if span.start >= change.end {
+				break
+			}
+			start, stop := int(span.word.Pos().Offset()), int(span.word.End().Offset())
+			raw := script[start:stop]
+			if len(raw) > 1 && isQuoted(raw) && raw[0] == raw[len(raw)-1] && len(shellWords(raw)) == 1 {
+				start++
+				stop--
+			}
+			if change.start >= span.start && change.end <= span.end && script[start:stop] == before[span.start:span.end] {
+				precise[span.word] = append(precise[span.word], lftpEdit{start + change.start - span.start, start + change.end - span.start, change.value})
+			} else {
+				atomics[span.word] = lftpEdit{start, stop, redactedValue}
+			}
+		}
+	}
+	for word, projected := range precise {
+		if _, opaque := atomics[word]; !opaque {
+			edits = append(edits, projected...)
+		}
+	}
+	for _, edit := range atomics {
+		edits = append(edits, edit)
+	}
+	return edits
+}
+
+// lftpPipeInput considers only the immediate producer, not earlier stages.
+func lftpPipeInput(script string, n *syntax.BinaryCmd) (*syntax.Redirect, *lftpOutput) {
+	if n.Op != syntax.Pipe && n.Op != syntax.PipeAll {
+		return nil, nil
+	}
+	name, _ := shellCall(script, n.Y)
+	if name != "lftp" || lftpRedirect(n.Y, "0") != nil {
+		return nil, nil
+	}
+	src := n.X
+	for {
+		prev, ok := src.Cmd.(*syntax.BinaryCmd)
+		if !ok || prev.Op != syntax.Pipe && prev.Op != syntax.PipeAll {
+			break
+		}
+		src = prev.Y
+	}
+	if lftpRedirect(src, "1") != nil {
+		return nil, nil
+	}
+	producer, args := shellCall(script, src)
+	if producer == "cat" && (len(args) == 0 || len(args) == 1 && args[0].Lit() == "-") {
+		if r := lftpRedirect(src, "0"); r != nil && r.Hdoc != nil {
+			return r, nil
+		}
+	}
+	if producer != "echo" && producer != "printf" || len(args) == 0 {
+		return nil, nil
+	}
+	words := make([]string, len(args))
+	for i, w := range args {
+		// No expansion, command execution, globbing, or dynamic values.
+		if !literalShellWord(w.Parts) {
+			return nil, nil
+		}
+		value, err := expand.Literal(nil, w)
+		if err != nil {
+			return nil, nil
+		}
+		words[i] = value
+	}
+	if producer == "printf" {
+		return nil, formatLftpInput(args, words)
+	}
+	out := new(lftpOutput)
+	escapes := false
+	for len(words) > 0 && len(words[0]) > 1 && words[0][0] == '-' && strings.Trim(words[0][1:], "neE") == "" {
+		for _, option := range words[0][1:] {
+			if option != 'n' {
+				escapes = option == 'e'
+			}
+		}
+		words, args = words[1:], args[1:]
+	}
+	for i, word := range words {
+		if i > 0 {
+			out.text.WriteByte(' ')
+		}
+		if escapes {
+			value, _, err := expand.Format(nil, word, nil)
+			if err != nil {
+				return nil, nil
+			}
+			word = value
+		}
+		out.write(word, args[i])
+	}
+	return nil, out
+}
+
+func literalShellWord(parts []syntax.WordPart) bool {
+	for _, part := range parts {
+		switch p := part.(type) {
+		case *syntax.Lit, *syntax.SglQuoted:
+		case *syntax.DblQuoted:
+			if !literalShellWord(p.Parts) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// Support literal format bytes, %%, and %s without interpreting shell
+// expansions or shell-dependent format directives.
+func formatLftpInput(args []*syntax.Word, words []string) *lftpOutput {
+	out := new(lftpOutput)
+	format := words[0]
+	// Reusing a long format once per argument can amplify a small command.
+	// If rendering would exceed the budget, mask the producer's arguments
+	// without materializing the rest of its emitted text.
+	budget := 4096 + 4*int(args[len(args)-1].End().Offset()-args[0].Pos().Offset())
+	idx := 1
+	for {
+		for len(format) > 0 {
+			if out.text.Len() > budget {
+				return &lftpOutput{opaque: args}
+			}
+			split := strings.IndexByte(format, '%')
+			if split < 0 {
+				split = len(format)
+			}
+			if split > 0 {
+				value, _, err := expand.Format(nil, format[:split], nil)
+				if err != nil {
+					return nil
+				}
+				out.write(value, args[0])
+			}
+			format = format[split:]
+			if len(format) == 0 {
+				break
+			}
+			if len(format) < 2 {
+				return nil
+			}
+			switch format[1] {
+			case '%':
+				out.write("%", args[0])
+			case 's':
+				if idx < len(args) {
+					out.write(words[idx], args[idx])
+					idx++
+				}
+			default:
+				return nil
+			}
+			format = format[2:]
+		}
+		if idx == 1 || idx == len(args) {
+			break
+		}
+		format = words[0]
+	}
+	return out
+}
+
+func lftpWordSource(script string, w *syntax.Word) string {
+	return script[w.Pos().Offset():w.End().Offset()]
+}
+
+func shellCall(script string, stmt *syntax.Stmt) (string, []*syntax.Word) {
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		return "", nil
+	}
+	return path.Base(shellUnquote(lftpWordSource(script, call.Args[0]))), call.Args[1:]
+}
+
+// The last redirect for a given descriptor wins. A bare input redirect
+// targets stdin; a bare output redirect targets stdout.
+func lftpRedirect(stmt *syntax.Stmt, fd string) *syntax.Redirect {
+	for _, r := range slices.Backward(stmt.Redirs) {
+		target := "1"
+		switch r.Op {
+		case syntax.RdrIn, syntax.RdrInOut, syntax.DplIn, syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+			target = "0"
+		}
+		if r.N != nil {
+			target = r.N.Value
+		}
+		if target == fd {
+			return r
+		}
+	}
+	return nil
+}
