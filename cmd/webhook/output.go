@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -106,12 +107,7 @@ func writeWebhookOutput(report *analysisReport, format, outputFile string, verbo
 }
 
 func ensureOutputNotInputManifest(outputFile string, inputFiles []string, stdinFile *os.File) error {
-	outAbs, err := filepath.Abs(filepath.Clean(outputFile))
-	if err != nil {
-		return nil
-	}
-	outReal := canonicalPath(outAbs)
-	outInfo, outStatErr := os.Stat(outputFile)
+	outInfo, outStatErr := statWebhookOutputDestination(outputFile)
 
 	if outStatErr == nil && stdinFile != nil {
 		if stdinInfo, err := stdinFile.Stat(); err == nil && stdinInfo.Mode().IsRegular() && os.SameFile(outInfo, stdinInfo) {
@@ -119,16 +115,26 @@ func ensureOutputNotInputManifest(outputFile string, inputFiles []string, stdinF
 		}
 	}
 
+	outResolved, resolveErr := resolveEffectiveWebhookOutputPath(outputFile)
+	var outAbs, outReal string
+	if resolveErr == nil {
+		if abs, err := filepath.Abs(outResolved); err == nil {
+			outAbs = abs
+		} else {
+			outAbs = outResolved
+		}
+		outReal = canonicalPath(outAbs)
+	}
+
 	for _, in := range inputFiles {
-		inAbs, err := filepath.Abs(filepath.Clean(in))
-		if err != nil {
-			continue
-		}
-		if outAbs == inAbs || outReal == canonicalPath(inAbs) {
-			return fmt.Errorf("refusing to overwrite input manifest %q", outputFile)
-		}
 		if outStatErr == nil {
 			if inInfo, err := os.Stat(in); err == nil && os.SameFile(outInfo, inInfo) {
+				return fmt.Errorf("refusing to overwrite input manifest %q", outputFile)
+			}
+		}
+		if resolveErr == nil {
+			inReal := canonicalFileKey(in)
+			if outAbs == inReal || outReal == inReal {
 				return fmt.Errorf("refusing to overwrite input manifest %q", outputFile)
 			}
 		}
@@ -136,8 +142,117 @@ func ensureOutputNotInputManifest(outputFile string, inputFiles []string, stdinF
 	return nil
 }
 
+// statWebhookOutputDestination inspects the path openSafeOutputFile will open
+// after writeWebhookOutput creates missing parent directories. When an
+// intermediate directory does not exist yet and is followed by "..", direct
+// os.Stat returns ENOENT even though MkdirAll + open resolves onto an existing file.
+func statWebhookOutputDestination(outputFile string) (os.FileInfo, error) {
+	info, err := os.Stat(outputFile)
+	if !isNotExistError(err) {
+		return info, err
+	}
+	resolved, resolveErr := resolveEffectiveWebhookOutputPath(outputFile)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+	return os.Stat(resolved)
+}
+
+func resolveEffectiveWebhookOutputPath(outputFile string) (string, error) {
+	outputFile = normalizePathForOS(outputFile)
+	realPath, rest, err := resolveWebhookBaseAnchor(outputFile)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(realPath); err == nil {
+		realPath = resolved
+	} else if !isNotExistError(err) {
+		return "", err
+	}
+
+	segments := strings.FieldsFunc(rest, isPathSeparatorRune)
+	virtual := make([]string, 0)
+	for i, seg := range segments {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(virtual) > 0 {
+				virtual = virtual[:len(virtual)-1]
+				continue
+			}
+			parent := filepath.Join(realPath, "..")
+			if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+				realPath = resolved
+			} else if isNotExistError(err) {
+				realPath = parent
+			} else {
+				return "", err
+			}
+			continue
+		}
+		if len(virtual) > 0 {
+			virtual = append(virtual, seg)
+			continue
+		}
+		candidate := filepath.Join(realPath, seg)
+		if _, err := os.Lstat(candidate); err != nil {
+			if isNotExistError(err) {
+				virtual = append(virtual, seg)
+				continue
+			}
+			return "", err
+		}
+		resolved, err := filepath.EvalSymlinks(candidate)
+		if err == nil {
+			realPath = resolved
+			continue
+		}
+		if isNotExistError(err) {
+			return filepath.Join(append([]string{candidate}, segments[i+1:]...)...), nil
+		}
+		return "", err
+	}
+	return filepath.Join(append([]string{realPath}, virtual...)...), nil
+}
+
+func resolveWebhookBaseAnchor(outputFile string) (string, string, error) {
+	vol := filepath.VolumeName(outputFile)
+	rest := outputFile[len(vol):]
+	if vol != "" {
+		if len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+			return vol + string(filepath.Separator), strings.TrimLeftFunc(rest, isPathSeparatorRune), nil
+		}
+		base, err := filepath.Abs(vol + ".")
+		if err != nil {
+			return "", "", err
+		}
+		return base, rest, nil
+	}
+	if len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+		base, err := filepath.Abs(string(filepath.Separator))
+		if err != nil {
+			return "", "", err
+		}
+		return base, strings.TrimLeftFunc(rest, isPathSeparatorRune), nil
+	}
+	base, err := os.Getwd()
+	if err != nil {
+		return "", "", err
+	}
+	return base, rest, nil
+}
+
+func isNotExistError(err error) bool {
+	return err != nil && (os.IsNotExist(err) || errors.Is(err, fs.ErrNotExist))
+}
+
+func isPathSeparatorRune(r rune) bool {
+	return r == '/' || r == os.PathSeparator
+}
+
 func canonicalPath(p string) string {
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+	if resolved, err := filepath.EvalSymlinks(normalizePathForOS(p)); err == nil {
 		return resolved
 	}
 	return p
@@ -809,18 +924,31 @@ func joinReasons(reasons []webhookcoverage.Reason) string {
 }
 
 func sarifURI(path string) string {
-	clean := filepath.Clean(path)
+	clean := filepath.Clean(resolveActualPathForOS(path))
 	if abs, err := filepath.Abs(clean); err == nil {
 		if root, err := cautils.GetGitRootDir(filepath.Dir(abs)); err == nil {
-			if rel, err := filepath.Rel(root, abs); err == nil && filepath.IsLocal(rel) {
+			if rel, ok := localRelativePath(root, abs); ok {
 				clean = rel
 			}
 		} else if wd, err := os.Getwd(); err == nil {
-			if rel, err := filepath.Rel(wd, abs); err == nil && filepath.IsLocal(rel) {
+			if rel, ok := localRelativePath(wd, abs); ok {
 				clean = rel
 			}
 		}
 	}
 	u := url.URL{Path: filepath.ToSlash(clean)}
 	return u.String()
+}
+
+func localRelativePath(base, target string) (string, bool) {
+	if rel, err := filepath.Rel(base, target); err == nil && filepath.IsLocal(rel) {
+		return rel, true
+	}
+	resolvedBase := canonicalPath(base)
+	if resolvedBase != base {
+		if rel, err := filepath.Rel(resolvedBase, target); err == nil && filepath.IsLocal(rel) {
+			return rel, true
+		}
+	}
+	return "", false
 }
