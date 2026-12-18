@@ -113,6 +113,55 @@ func TestValidateContractCommandWritesOutputFile(t *testing.T) {
 	assert.Equal(t, "developer", selected.ContractName)
 }
 
+func TestValidateContractCommandRejectsEmptyOrWhitespaceOutput(t *testing.T) {
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	for _, output := range []string{"", "   "} {
+		name := "empty"
+		if output != "" {
+			name = "whitespace-only"
+		}
+		t.Run(name, func(t *testing.T) {
+			workspace := t.TempDir()
+			t.Chdir(workspace)
+			contractPath := filepath.Join(workspace, "kubescape.yaml")
+			require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", contractPath, "--output", output})
+			require.ErrorContains(t, cmd.Execute(), "output file path cannot be empty")
+
+			if output != "" {
+				_, err := os.Stat(filepath.Join(workspace, output))
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
+		})
+	}
+}
+
+func TestValidateContractCommandTrimsOutputPath(t *testing.T) {
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	workspace := t.TempDir()
+	contractPath := filepath.Join(workspace, "kubescape.yaml")
+	outputPath := filepath.Join(workspace, "selected.json")
+	require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+
+	paddedOutput := "  " + outputPath + "  "
+	cmd := GetScanCommand(core.NewKubescape(context.Background()))
+	cmd.SetArgs([]string{"validate-contract", contractPath, "--output", paddedOutput})
+	require.NoError(t, cmd.Execute())
+
+	require.FileExists(t, outputPath)
+	_, err := os.Stat(paddedOutput)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestValidateContractCommandRejectsOutputOverwritingInput(t *testing.T) {
 	originalBuildNumber := versioncheck.BuildNumber
 	versioncheck.BuildNumber = "v4.1.0"
