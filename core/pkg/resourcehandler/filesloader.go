@@ -52,6 +52,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	mappedResources := map[string][]workloadinterface.IMetadata{}
 	var inputs []loadedInput
 	var inputErrors []error
+	helmRendered := false
 	for path := range scanInfo.InputPatterns {
 		var input loadedInput
 		var skipped []cautils.SkippedManifest
@@ -63,6 +64,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		if scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
 			// A chart-and-file input names one workload, leaving nothing to narrow.
 			input.sources, input.workloads, err = getWorkloadFromHelmChart(ctx, scanInfo.InputPatterns[path], scanInfo.ChartPath, scanInfo.FilePath, helmValueOpts, cloneDepth, scanInfo.WorkspaceDir)
+			helmRendered = helmRendered || err == nil
 		} else {
 			pathFilter, filterErr := pathFilterFromScanInfo(ctx, scanInfo.InputPatterns[path], scanInfo)
 			if filterErr != nil {
@@ -76,7 +78,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				}
 			} else {
 				input.terraformLocations = map[string]cautils.SourceLocation{}
-				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, scanInfo.WorkspaceDir)
+				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &helmRendered, scanInfo.WorkspaceDir)
 				input.remote = remoteName(scanInfo.InputPatterns[path], cloneDepth)
 			}
 		}
@@ -118,6 +120,9 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 
 		// map all resources: map["/apiVersion/version/kind"][]<k8s workloads>
 		addWorkloadsToResourcesMap(mappedResources, input.workloads)
+	}
+	if !helmRendered {
+		warnHelmFlagsWithoutChart(ctx, scanInfo)
 	}
 
 	sessionObj.SingleResourceScan = nil
@@ -500,6 +505,43 @@ func helmValueOptionsFromScanInfo(scanInfo *cautils.ScanInfo) cautils.HelmValueO
 	}
 }
 
+// setHelmValueFlags returns the Helm rendering flags set on scanInfo, in the
+// order the scan command declares them.
+func setHelmValueFlags(scanInfo *cautils.ScanInfo) []string {
+	if scanInfo == nil {
+		return nil
+	}
+	var flags []string
+	for _, f := range []struct {
+		name string
+		set  bool
+	}{
+		{"--values", len(scanInfo.HelmValueFiles) > 0},
+		{"--set", len(scanInfo.HelmSetValues) > 0},
+		{"--set-string", len(scanInfo.HelmSetStringValues) > 0},
+		{"--set-file", len(scanInfo.HelmSetFileValues) > 0},
+		{"--release-name", scanInfo.HelmReleaseName != ""},
+		{"--release-namespace", scanInfo.HelmReleaseNamespace != ""},
+		{"--kube-version", scanInfo.HelmKubeVersion != ""},
+		{"--api-versions", len(scanInfo.HelmAPIVersions) > 0},
+	} {
+		if f.set {
+			flags = append(flags, f.name)
+		}
+	}
+	return flags
+}
+
+// warnHelmFlagsWithoutChart warns about the Helm rendering flags set on a scan
+// that rendered no Helm chart. Plain manifests, Kustomize builds and Terraform
+// files never read these flags, so the scan would otherwise report its input as
+// if the overrides had applied.
+func warnHelmFlagsWithoutChart(ctx context.Context, scanInfo *cautils.ScanInfo) {
+	if flags := setHelmValueFlags(scanInfo); len(flags) > 0 {
+		logger.L().Ctx(ctx).Warning("Helm flags have no effect, as no Helm chart was rendered from the scan input: " + strings.Join(flags, ", "))
+	}
+}
+
 // pathFilterFromScanInfo compiles the exclusions that apply to a single scan input, from the
 // ignore file at its root and from --exclude-path. It returns nil when nothing is excluded.
 func pathFilterFromScanInfo(ctx context.Context, input string, scanInfo *cautils.ScanInfo) (*cautils.PathFilter, error) {
@@ -679,7 +721,7 @@ func excludeFilesUnderDirectories(sourceToWorkloads map[string][]workloadinterfa
 // source file it came from. When workspace containment is configured via workspaceOpt,
 // external references and symlinks outside the workspace are contained or skipped.
 func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, workspaceOpt ...string) (map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
-	_, workloadIDToSource, workloads, skips, err := getResourcesFromInput(ctx, path, helmValueOpts, pathFilter, cautils.DefaultGitCloneDepth, nil, workspaceOpt...)
+	_, workloadIDToSource, workloads, skips, err := getResourcesFromInput(ctx, path, helmValueOpts, pathFilter, cautils.DefaultGitCloneDepth, nil, nil, workspaceOpt...)
 	return workloadIDToSource, workloads, skips, err
 }
 
@@ -687,8 +729,9 @@ func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautil
 // input's paths are reported against, or "" for a cloned remote repository, whose
 // temporary checkout must not leak into resource IDs. When terraformLocations
 // is not nil, it is filled with the Terraform resource block of each resource
-// converted from a .tf file, by resource ID.
-func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
+// converted from a .tf file, by resource ID. When helmRendered is not nil, it
+// is set to true if a Helm chart was rendered.
+func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
 		workspaceDir = workspaceOpt[0]
@@ -741,6 +784,10 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	helmSourceToWorkloads, helmSourceToChart, renderedCharts, err := cautils.LoadResourcesFromHelmChartsFiltered(ctx, path, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir)
 	if err != nil {
 		return "", nil, nil, nil, err
+	}
+	// A rendered chart counts even when its values leave it no resources.
+	if helmRendered != nil && len(renderedCharts) > 0 {
+		*helmRendered = true
 	}
 
 	// load resource from local file system
