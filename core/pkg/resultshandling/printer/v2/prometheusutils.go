@@ -610,6 +610,17 @@ func (m *Metrics) setResourcesCountersFromCatalog(
 
 // setImageVulnerabilities builds per-image, per-severity CVE counters for an image scan (#2782)
 func (m *Metrics) setImageVulnerabilities(imageScanData []cautils.ImageScanData) {
+	type imageSeriesKey struct{ image, platform, severity string }
+	seriesIndex := make(map[imageSeriesKey]int, len(m.listImages))
+	for idx, entry := range m.listImages {
+		key := imageSeriesKey{
+			escapePrometheusLabelValue(entry.image),
+			escapePrometheusLabelValue(entry.platform),
+			escapePrometheusLabelValue(entry.severity),
+		}
+		seriesIndex[key] = idx
+	}
+
 	for i := range imageScanData {
 		scanData := &imageScanData[i]
 		target := scanData.Target()
@@ -641,13 +652,29 @@ func (m *Metrics) setImageVulnerabilities(imageScanData []cautils.ImageScanData)
 			if summary == nil {
 				continue
 			}
+			canonSeverity := canonicalSeverity(severity)
+			kevCount := severityToKEV[canonSeverity]
+			delete(severityToKEV, canonSeverity)
+
+			key := imageSeriesKey{
+				escapePrometheusLabelValue(imageName),
+				escapePrometheusLabelValue(platformName),
+				escapePrometheusLabelValue(canonSeverity),
+			}
+			if idx, exists := seriesIndex[key]; exists {
+				m.listImages[idx].cveCount += summary.NumberOfCVEs
+				m.listImages[idx].fixableCVECount += summary.NumberOfFixableCVEs
+				m.listImages[idx].kevCVECount += kevCount
+				continue
+			}
+			seriesIndex[key] = len(m.listImages)
 			m.listImages = append(m.listImages, mImageVulnerability{
 				image:           imageName,
 				platform:        platformName,
-				severity:        canonicalSeverity(severity),
+				severity:        canonSeverity,
 				cveCount:        summary.NumberOfCVEs,
 				fixableCVECount: summary.NumberOfFixableCVEs,
-				kevCVECount:     severityToKEV[severity],
+				kevCVECount:     kevCount,
 			})
 		}
 	}
