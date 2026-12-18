@@ -2,10 +2,13 @@ package scan
 
 import (
 	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
@@ -120,4 +123,213 @@ func TestFleetScan_WindowsRootedFleetReportWithFailedContextWritesNothing(t *tes
 			assert.NoFileExists(t, filepath.Join(dir, windowsFleetReportName), "fleet JSON must not be written at the per-context path")
 		})
 	}
+}
+
+type fakeSymlinkInfo struct{ name string }
+
+func (f fakeSymlinkInfo) Name() string       { return f.name }
+func (f fakeSymlinkInfo) Size() int64        { return 0 }
+func (f fakeSymlinkInfo) Mode() fs.FileMode  { return fs.ModeSymlink | 0o777 }
+func (f fakeSymlinkInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeSymlinkInfo) IsDir() bool        { return false }
+func (f fakeSymlinkInfo) Sys() any           { return nil }
+
+func stubSymlinks(t *testing.T, links map[string]string) {
+	t.Helper()
+	origLstat, origReadlink := lstatPath, readlinkPath
+	lstatPath = func(path string) (os.FileInfo, error) {
+		if _, ok := links[path]; ok {
+			return fakeSymlinkInfo{name: filepath.Base(path)}, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	readlinkPath = func(path string) (string, error) {
+		if target, ok := links[path]; ok {
+			return target, nil
+		}
+		return "", os.ErrNotExist
+	}
+	t.Cleanup(func() {
+		lstatPath = origLstat
+		readlinkPath = origReadlink
+	})
+}
+
+func stubDriveWorkingDir(t *testing.T, dirs map[string]string) {
+	t.Helper()
+	orig := driveWorkingDir
+	driveWorkingDir = func(volume string) (string, error) {
+		if dir, ok := dirs[volume]; ok {
+			return dir, nil
+		}
+		return orig(volume)
+	}
+	t.Cleanup(func() { driveWorkingDir = orig })
+}
+
+func otherDriveVolume(dir string) string {
+	if strings.EqualFold(filepath.VolumeName(dir), "Z:") {
+		return "Y:"
+	}
+	return "Z:"
+}
+
+func TestResolvePath_WindowsDifferentDriveRelativePaths(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("drive-relative paths exist only on Windows")
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	otherDrive := otherDriveVolume(dir)
+
+	t.Run("defaults different drive without active cwd to its drive root", func(t *testing.T) {
+		want := otherDrive + `\` + windowsFleetReportName
+		for _, input := range []string{
+			otherDrive + windowsFleetReportName,
+			otherDrive + `sub\..\` + windowsFleetReportName,
+		} {
+			got, err := resolvePath(input)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+			assert.NotEqual(t, filepath.Join(dir, windowsFleetReportName), got)
+		}
+	})
+
+	t.Run("uses that drives working directory rather than the process cwd", func(t *testing.T) {
+		stubDriveWorkingDir(t, map[string]string{
+			"E:": `E:\team\reports`,
+		})
+		got, err := resolvePath("E:" + windowsFleetReportName)
+		require.NoError(t, err)
+		assert.Equal(t, `E:\team\reports\`+windowsFleetReportName, got)
+
+		gotParent, err := resolvePath(`E:..\` + windowsFleetReportName)
+		require.NoError(t, err)
+		assert.Equal(t, `E:\team\`+windowsFleetReportName, gotParent)
+	})
+}
+
+func TestResolvePath_WindowsRootedSymlinkTargets(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows rooted symlink volume semantics exist only on Windows")
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	t.Run("rooted target starts at the links own drive root", func(t *testing.T) {
+		stubSymlinks(t, map[string]string{
+			`D:\links\myLink`: `\real\sub`,
+		})
+
+		got, err := resolvePath(`D:\links\myLink\` + windowsFleetReportName)
+		require.NoError(t, err)
+		assert.Equal(t, `D:\real\sub\`+windowsFleetReportName, got)
+
+		gotParent, err := resolvePath(`D:\links\myLink\..\` + windowsFleetReportName)
+		require.NoError(t, err)
+		assert.Equal(t, `D:\real\`+windowsFleetReportName, gotParent)
+	})
+
+	t.Run("rooted target on a UNC link resolves on that share", func(t *testing.T) {
+		stubSymlinks(t, map[string]string{
+			`\\server\share\links\myLink`: `\real\sub`,
+		})
+
+		got, err := resolvePath(`\\server\share\links\myLink\` + windowsFleetReportName)
+		require.NoError(t, err)
+		assert.Equal(t, `\\server\share\real\sub\`+windowsFleetReportName, got)
+	})
+
+	t.Run("cross-drive symlink chain ending in rooted target", func(t *testing.T) {
+		stubSymlinks(t, map[string]string{
+			`C:\entry\hop`:    `D:\links\myLink`,
+			`D:\links\myLink`: `\real\sub`,
+		})
+
+		got, err := resolvePath(`C:\entry\hop\..\` + windowsFleetReportName)
+		require.NoError(t, err)
+		assert.Equal(t, `D:\real\`+windowsFleetReportName, got)
+	})
+
+	t.Run("real rooted symlink when host permits symlink creation", func(t *testing.T) {
+		vol := filepath.VolumeName(dir)
+		if len(vol) != 2 || vol[1] != ':' {
+			t.Skip("rooted drive-volume symlink test requires a drive-letter temp directory")
+		}
+		link := filepath.Join(dir, "realRootedLink")
+		targetTail := filepath.Join(strings.TrimPrefix(dir, vol), "target", "sub")
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "target", "sub"), 0o750))
+		rootedTarget := `\` + strings.TrimPrefix(targetTail, `\`)
+		if err := os.Symlink(rootedTarget, link); err != nil {
+			t.Skipf("symlink creation not permitted in this environment: %v", err)
+		}
+
+		got, err := resolvePath(link + `\..\` + windowsFleetReportName)
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(dir, "target", windowsFleetReportName), got)
+	})
+}
+
+func TestFleetScan_RejectsWindowsDifferentDriveAndRootedSymlinkFleetReport(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows drive-relative and rooted symlink paths exist only on Windows")
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	otherDrive := otherDriveVolume(dir)
+
+	t.Run("different drive relative does not collide with cwd output", func(t *testing.T) {
+		err := validateFleetReportPath(
+			otherDrive+windowsFleetReportName,
+			map[string]string{"prod": filepath.Join(dir, windowsFleetReportName)},
+			[]string{"json"},
+			false,
+		)
+		require.NoError(t, err)
+	})
+
+	t.Run("rejects different drive relative colliding with output on that drive", func(t *testing.T) {
+		ks := &fleetFileWritingKubescape{}
+		scanInfo := cautils.ScanInfo{
+			KubeContexts: []string{"prod", "dev"},
+			Output:       otherDrive + `\report.json`,
+			FleetReport:  otherDrive + windowsFleetReportName,
+			ScanType:     cautils.ScanTypeCluster,
+		}
+		err := fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
+		require.ErrorContains(t, err, "resolves to the per-context report")
+		assert.Empty(t, ks.callsOutputs)
+	})
+
+	t.Run("rejects different drive relative with active drive cwd before scanning", func(t *testing.T) {
+		stubDriveWorkingDir(t, map[string]string{
+			"E:": `E:\team\reports`,
+		})
+		ks := &fleetFileWritingKubescape{}
+		scanInfo := cautils.ScanInfo{
+			KubeContexts: []string{"prod", "dev"},
+			Output:       `E:\team\reports\report.json`,
+			FleetReport:  "E:" + windowsFleetReportName,
+			ScanType:     cautils.ScanTypeCluster,
+		}
+		err := fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
+		require.ErrorContains(t, err, "resolves to the per-context report")
+		assert.Empty(t, ks.callsOutputs)
+	})
+
+	t.Run("rejects rooted symlink fleet report before scanning", func(t *testing.T) {
+		stubSymlinks(t, map[string]string{
+			`D:\links\myLink`: `\real\sub`,
+		})
+		ks := &fleetFileWritingKubescape{}
+		scanInfo := cautils.ScanInfo{
+			KubeContexts: []string{"prod", "dev"},
+			Output:       `D:\real\report.json`,
+			FleetReport:  `D:\links\myLink\..\` + windowsFleetReportName,
+			ScanType:     cautils.ScanTypeCluster,
+		}
+		err := fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
+		require.ErrorContains(t, err, "resolves to the per-context report")
+		assert.Empty(t, ks.callsOutputs)
+	})
 }
