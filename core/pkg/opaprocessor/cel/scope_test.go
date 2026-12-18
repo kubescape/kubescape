@@ -337,6 +337,50 @@ func TestVAPAppliesToScope(t *testing.T) {
 
 func scopePtr(s admissionregistrationv1.ScopeType) *admissionregistrationv1.ScopeType { return &s }
 
+// TestVAPAppliesToScopedExclusionNeedsProvenScope pins that a scoped
+// excludeResourceRules entry exempts an object only when the object's scope is
+// proven. An exclusion that matched on an unknown scope would drop the object
+// from the policy, and the scan would report a pass the cluster never makes: a
+// Deployment manifest with no metadata.namespace is namespaced once admitted,
+// and a ClusterRole is never namespaced.
+func TestVAPAppliesToScopedExclusionNeedsProvenScope(t *testing.T) {
+	everything := rule([]string{"*"}, []string{"*"}, []string{"*"})
+	excluding := func(scope admissionregistrationv1.ScopeType) *VAP {
+		return &VAP{matchConstraints: &admissionregistrationv1.MatchResources{
+			ResourceRules:        []admissionregistrationv1.NamedRuleWithOperations{everything},
+			ExcludeResourceRules: []admissionregistrationv1.NamedRuleWithOperations{withScope(everything, scope)},
+		}}
+	}
+	deployment := obj("apps/v1", "Deployment")
+	clusterRole := obj("rbac.authorization.k8s.io/v1", "ClusterRole")
+	namespace := obj("v1", "Namespace")
+	unknownKind := obj("example.com/v1", "Widget")
+
+	cases := []struct {
+		name  string
+		scope admissionregistrationv1.ScopeType
+		obj   map[string]any
+		want  bool
+	}{
+		{"Cluster exclusion keeps a Deployment that omits its namespace", admissionregistrationv1.ClusterScope, deployment, true},
+		{"Cluster exclusion keeps a namespaced Deployment", admissionregistrationv1.ClusterScope, inNamespace(deployment, "prod"), true},
+		{"Cluster exclusion exempts a ClusterRole", admissionregistrationv1.ClusterScope, clusterRole, false},
+		{"Cluster exclusion exempts a Namespace", admissionregistrationv1.ClusterScope, namespace, false},
+		{"Cluster exclusion keeps an object of unknown scope", admissionregistrationv1.ClusterScope, unknownKind, true},
+		{"Namespaced exclusion keeps a ClusterRole", admissionregistrationv1.NamespacedScope, clusterRole, true},
+		{"Namespaced exclusion keeps a Namespace", admissionregistrationv1.NamespacedScope, namespace, true},
+		{"Namespaced exclusion exempts a Deployment that omits its namespace", admissionregistrationv1.NamespacedScope, deployment, false},
+		{"Namespaced exclusion exempts a namespaced Deployment", admissionregistrationv1.NamespacedScope, inNamespace(deployment, "prod"), false},
+		{"Namespaced exclusion keeps an object of unknown scope", admissionregistrationv1.NamespacedScope, unknownKind, true},
+		{"Namespaced exclusion exempts an object of unknown kind with a namespace", admissionregistrationv1.NamespacedScope, inNamespace(unknownKind, "prod"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, excluding(tc.scope).AppliesTo(tc.obj))
+		})
+	}
+}
+
 // TestBundleControlRulesAllMatchModeledCreate is the safety case for honoring
 // operations, and it is the assertion the kind sweep cannot make: that sweep
 // skips subresources, which is exactly where the bundle's non-CREATE rules
