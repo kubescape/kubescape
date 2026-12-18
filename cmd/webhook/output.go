@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"text/tabwriter"
 	"unicode"
@@ -134,7 +135,7 @@ func ensureOutputNotInputManifest(outputFile string, inputFiles []string, stdinF
 		}
 		if resolveErr == nil {
 			inReal := canonicalFileKey(in)
-			if outAbs == inReal || outReal == inReal {
+			if samePathForOS(outAbs, inReal) || samePathForOS(outReal, inReal) {
 				return fmt.Errorf("refusing to overwrite input manifest %q", outputFile)
 			}
 		}
@@ -158,7 +159,15 @@ func statWebhookOutputDestination(outputFile string) (os.FileInfo, error) {
 	return os.Stat(resolved)
 }
 
+func samePathForOS(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
 func resolveEffectiveWebhookOutputPath(outputFile string) (string, error) {
+	outputFile = normalizePathForOS(outputFile)
 	realPath, rest, err := resolveWebhookBaseAnchor(outputFile)
 	if err != nil {
 		return "", err
@@ -251,7 +260,7 @@ func isPathSeparatorRune(r rune) bool {
 }
 
 func canonicalPath(p string) string {
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+	if resolved, err := filepath.EvalSymlinks(normalizePathForOS(p)); err == nil {
 		return resolved
 	}
 	return p
@@ -923,18 +932,31 @@ func joinReasons(reasons []webhookcoverage.Reason) string {
 }
 
 func sarifURI(path string) string {
-	clean := filepath.Clean(path)
+	clean := filepath.Clean(resolveActualPathForOS(path))
 	if abs, err := filepath.Abs(clean); err == nil {
 		if root, err := cautils.GetGitRootDir(filepath.Dir(abs)); err == nil {
-			if rel, err := filepath.Rel(root, abs); err == nil && filepath.IsLocal(rel) {
+			if rel, ok := localRelativePath(root, abs); ok {
 				clean = rel
 			}
 		} else if wd, err := os.Getwd(); err == nil {
-			if rel, err := filepath.Rel(wd, abs); err == nil && filepath.IsLocal(rel) {
+			if rel, ok := localRelativePath(wd, abs); ok {
 				clean = rel
 			}
 		}
 	}
 	u := url.URL{Path: filepath.ToSlash(clean)}
 	return u.String()
+}
+
+func localRelativePath(base, target string) (string, bool) {
+	if rel, err := filepath.Rel(base, target); err == nil && filepath.IsLocal(rel) {
+		return rel, true
+	}
+	resolvedBase := canonicalPath(base)
+	if resolvedBase != base {
+		if rel, err := filepath.Rel(resolvedBase, target); err == nil && filepath.IsLocal(rel) {
+			return rel, true
+		}
+	}
+	return "", false
 }

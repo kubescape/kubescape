@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -433,16 +434,17 @@ func collectManifestFiles(inputs []string) ([]string, error) {
 		}
 		if !info.IsDir() {
 			if isSupportedManifestExt(in) {
-				if !isDuplicate(in, info) {
-					files = append(files, in)
+				resolvedIn := resolveActualPathForOS(in)
+				if !isDuplicate(resolvedIn, info) {
+					files = append(files, resolvedIn)
 				}
 			} else {
 				return nil, fmt.Errorf("unsupported file extension %q (expected .yaml, .yml, or .json)", in)
 			}
 			continue
 		}
-		walkRoot := in
-		lstatPath := stripTrailingSeparators(in)
+		walkRoot := normalizePathForOS(in)
+		lstatPath := stripTrailingSeparators(walkRoot)
 		linfo, lerr := os.Lstat(lstatPath)
 		if lerr != nil {
 			return nil, fmt.Errorf("cannot access %q: %w", in, lerr)
@@ -453,7 +455,7 @@ func collectManifestFiles(inputs []string) ([]string, error) {
 				return nil, fmt.Errorf("cannot resolve symlink directory %q: %w", in, err)
 			}
 			walkRoot = resolved
-		} else if resolved, err := filepath.EvalSymlinks(in); err == nil {
+		} else if resolved, err := filepath.EvalSymlinks(walkRoot); err == nil {
 			// Resolve symlinked parent + ".." segments so WalkDir does not
 			// walk a path that later helpers might clean lexically.
 			walkRoot = resolved
@@ -469,8 +471,9 @@ func collectManifestFiles(inputs []string) ([]string, error) {
 				return nil
 			}
 			if isSupportedManifestExt(path) {
-				if !isDuplicate(path, nil) {
-					files = append(files, path)
+				resolvedPath := resolveActualPathForOS(path)
+				if !isDuplicate(resolvedPath, nil) {
+					files = append(files, resolvedPath)
 				}
 			}
 			return nil
@@ -492,20 +495,53 @@ func stripTrailingSeparators(path string) string {
 	return vol + rest
 }
 
-func canonicalFileKey(path string) string {
-	// Evaluate symlinks before calling filepath.Abs/filepath.Clean so "link/.."
-	// resolves via the filesystem rather than lexical dotdot elimination.
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		if abs, err := filepath.Abs(resolved); err == nil {
-			return canonicalPath(abs)
+// normalizePathForOS aligns paths with OS kernel normalization order before
+// symlink resolution. On Windows, Win32 collapses "." and ".." lexically
+// before following reparse points; on POSIX, symlinks are resolved per
+// component before parent traversal.
+func normalizePathForOS(path string) string {
+	if goruntime.GOOS == "windows" {
+		if abs, err := filepath.Abs(path); err == nil {
+			return abs
 		}
+		return filepath.Clean(path)
+	}
+	return path
+}
+
+// resolveActualPathForOS resolves path to the filesystem target actually
+// accessed by the OS, falling back to the OS-normalized path if symlink
+// evaluation fails.
+func resolveActualPathForOS(path string) string {
+	normalized := normalizePathForOS(path)
+	if resolved, err := filepath.EvalSymlinks(normalized); err == nil {
 		return resolved
 	}
-	cleaned := filepath.Clean(path)
-	if abs, err := filepath.Abs(cleaned); err == nil {
-		cleaned = abs
+	return normalized
+}
+
+func canonicalFileKey(path string) string {
+	// Normalize lexically on Windows (matching Win32 open/stat) and follow
+	// symlinks first on POSIX before calling Abs/Clean.
+	normalized := normalizePathForOS(path)
+	var key string
+	if resolved, err := filepath.EvalSymlinks(normalized); err == nil {
+		if abs, err := filepath.Abs(resolved); err == nil {
+			key = canonicalPath(abs)
+		} else {
+			key = resolved
+		}
+	} else {
+		cleaned := filepath.Clean(normalized)
+		if abs, err := filepath.Abs(cleaned); err == nil {
+			cleaned = abs
+		}
+		key = canonicalPath(cleaned)
 	}
-	return canonicalPath(cleaned)
+	if goruntime.GOOS == "windows" {
+		return strings.ToLower(key)
+	}
+	return key
 }
 
 func isSupportedManifestExt(path string) bool {
