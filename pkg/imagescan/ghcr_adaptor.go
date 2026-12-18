@@ -21,6 +21,7 @@ const (
 	defaultGHCRRetryBackoff  = 500 * time.Millisecond
 	ghcrPerPage              = 100
 	maxGHCRPaginatedPackages = 10000
+	maxGHCRPaginationPages   = 10000
 )
 
 // GHCRAdaptorConfig configures a GHCRAdaptor instance.
@@ -236,11 +237,14 @@ func fetchGHCRPages[T any](ctx context.Context, a *GHCRAdaptor, sess ghcrSession
 			return nil, err
 		}
 		all = append(all, batch...)
-		if len(batch) < ghcrPerPage || !hasNextPage(headers.Get("Link")) {
+		if len(batch) < ghcrPerPage || !hasNextLink(headers.Values("Link")) {
 			break
 		}
 		if maxItems > 0 && page*ghcrPerPage >= maxItems {
 			return nil, errors.New(limitErrMsg)
+		}
+		if page >= maxGHCRPaginationPages {
+			return nil, fmt.Errorf("GHCR pagination exceeded %d pages", maxGHCRPaginationPages)
 		}
 	}
 	return all, nil
@@ -269,8 +273,91 @@ func (a *GHCRAdaptor) listPackagesWithSession(ctx context.Context, sess ghcrSess
 	)
 }
 
-func hasNextPage(linkHeader string) bool {
-	return strings.Contains(linkHeader, `rel="next"`)
+func hasNextLink(linkHeaders []string) bool {
+	_, ok := nextLinkURL(linkHeaders)
+	return ok
+}
+
+func nextLinkURL(linkHeaders []string) (string, bool) {
+	for _, header := range linkHeaders {
+		for _, entry := range splitRFC8288Header(header, ',') {
+			entry = strings.TrimSpace(entry)
+			if !strings.HasPrefix(entry, "<") {
+				continue
+			}
+			gtIdx := strings.IndexByte(entry, '>')
+			if gtIdx <= 1 {
+				continue
+			}
+			target := strings.TrimSpace(entry[1:gtIdx])
+			if target == "" {
+				continue
+			}
+			if hasNextRel(entry[gtIdx+1:]) {
+				return target, true
+			}
+		}
+	}
+	return "", false
+}
+
+func hasNextRel(paramsPart string) bool {
+	for _, param := range splitRFC8288Header(paramsPart, ';') {
+		name, rawVal, ok := strings.Cut(param, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "rel") {
+			continue
+		}
+		val := strings.TrimSpace(rawVal)
+		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+			val = strings.ReplaceAll(val[1:len(val)-1], `\"`, `"`)
+		}
+		for _, rel := range strings.Fields(val) {
+			if strings.EqualFold(rel, "next") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func splitRFC8288Header(s string, sep byte) []string {
+	var parts []string
+	start := 0
+	inAngles := false
+	inQuotes := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuotes {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inQuotes = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			if !inAngles {
+				inQuotes = true
+			}
+		case '<':
+			inAngles = true
+		case '>':
+			inAngles = false
+		case sep:
+			if !inAngles {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
 }
 
 // ListPackageVersions lists all versions for a container package.
