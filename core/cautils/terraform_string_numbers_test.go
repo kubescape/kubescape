@@ -250,6 +250,47 @@ func TestAttributeValueForSecurityContextIDs(t *testing.T) {
 	}
 }
 
+// replicas and toleration_seconds are parsed with strconv.ParseInt and the
+// rolling update limits with intstr.Parse, so, as in the provider, a leading
+// sign is accepted and the value is written in canonical form. A value that
+// does not parse, such as a percentage, stays a string.
+func TestAttributeValueForProviderIntFields(t *testing.T) {
+	const (
+		deploymentSpec = "kubernetes_deployment_v1.web.spec"
+		rollingUpdate  = "kubernetes_deployment_v1.web.spec.strategy.rolling_update"
+		toleration     = "kubernetes_deployment_v1.web.spec.template.spec.toleration"
+	)
+	cases := []struct {
+		name     string
+		path     string
+		attrName string
+		in       interface{}
+		want     interface{}
+	}{
+		{"replicas", deploymentSpec, "replicas", "3", json.Number("3")},
+		{"replicas with plus sign", deploymentSpec, "replicas", "+3", json.Number("3")},
+		{"replicas with leading zeros", deploymentSpec, "replicas", "003", json.Number("3")},
+		{"negative replicas", deploymentSpec, "replicas", "-1", json.Number("-1")},
+		{"replicas beyond int32 stays a string", deploymentSpec, "replicas", "2147483648", "2147483648"},
+		{"stateful set replicas with plus sign", "kubernetes_stateful_set_v1.db.spec", "replicas", "+2", json.Number("2")},
+		{"replicas in a pod template spec is untouched", "kubernetes_deployment_v1.web.spec.template.spec", "replicas", "+3", "+3"},
+		{"max_surge with plus sign", rollingUpdate, "max_surge", "+1", json.Number("1")},
+		{"negative max_unavailable", rollingUpdate, "max_unavailable", "-1", json.Number("-1")},
+		{"percentage max_unavailable stays a string", rollingUpdate, "max_unavailable", "25%", "25%"},
+		{"daemon set max_unavailable", "kubernetes_daemon_set_v1.agent.spec.strategy.rolling_update", "max_unavailable", "+2", json.Number("2")},
+		{"toleration_seconds", toleration, "toleration_seconds", "300", json.Number("300")},
+		{"negative toleration_seconds", toleration, "toleration_seconds", "-1", json.Number("-1")},
+		{"toleration_seconds with plus sign", toleration, "toleration_seconds", "+300", json.Number("300")},
+		{"number literal is untouched", deploymentSpec, "replicas", json.Number("3"), json.Number("3")},
+		{"security context ID keeps digit-only parsing", "kubernetes_pod_v1.web.spec.security_context", "run_as_user", "+5", "+5"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, attributeValueFor(tc.path, tc.attrName, tc.in))
+		})
+	}
+}
+
 const quotedSecurityContextTerraform = `
 resource "kubernetes_deployment_v1" "root" {
   metadata {

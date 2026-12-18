@@ -548,6 +548,57 @@ func isJobTTLField(path, name string) bool {
 	return strings.HasPrefix(path, "kubernetes_job") || strings.HasPrefix(path, "kubernetes_cron_job")
 }
 
+// isReplicasField reports whether name is replicas in a Deployment or
+// StatefulSet spec. The provider declares it as a string, so that 0 can be
+// told apart from unset, and parses it with strconv.ParseInt; "" leaves it
+// unset.
+func isReplicasField(path, name string) bool {
+	if name != "replicas" || !strings.HasSuffix(path, ".spec") || strings.Count(path, ".") != 2 {
+		return false
+	}
+	return strings.HasPrefix(path, "kubernetes_deployment") || strings.HasPrefix(path, "kubernetes_stateful_set")
+}
+
+// isRollingUpdateIntOrStringField reports whether name is max_surge or
+// max_unavailable in the rolling_update block of a Deployment or DaemonSet
+// strategy. The provider declares them as strings and converts them with
+// intstr.Parse, so "1" is the number 1 and "25%" stays a string.
+func isRollingUpdateIntOrStringField(path, name string) bool {
+	if name != "max_surge" && name != "max_unavailable" {
+		return false
+	}
+	return strings.HasSuffix(path, ".spec.strategy.rolling_update")
+}
+
+// isTolerationSecondsField reports whether name is toleration_seconds in a
+// pod toleration. The provider declares it as a string and parses it with
+// strconv.ParseInt; "" leaves it unset.
+func isTolerationSecondsField(path, name string) bool {
+	return name == "toleration_seconds" && (strings.HasSuffix(path, ".toleration") || path == "toleration")
+}
+
+// isEmptyUnsetField covers the string-typed numeric fields whose empty value
+// the provider treats as unset.
+func isEmptyUnsetField(path, name string) bool {
+	return isSecurityContextIDField(path, name) || isReplicasField(path, name) || isTolerationSecondsField(path, name)
+}
+
+// providerIntBits reports the bit size of the integer the provider parses
+// replicas, the rolling update limits and toleration seconds into. It parses
+// replicas and toleration seconds with strconv.ParseInt and the rolling update
+// limits with intstr.Parse, which holds an int32; both accept a leading sign,
+// so "+3" is 3 and "-1" is -1, and anything else, such as "25%", is not a
+// number.
+func providerIntBits(path, name string) (int, bool) {
+	switch {
+	case isReplicasField(path, name), isRollingUpdateIntOrStringField(path, name):
+		return 32, true
+	case isTolerationSecondsField(path, name):
+		return 64, true
+	}
+	return 0, false
+}
+
 // isStringTypedNumberField covers the provider's string-typed fields that hold
 // a number: int-or-string ports, where a value made of digits only is a port
 // number and anything else a port name, as intstr.Parse reads it, and the
@@ -637,15 +688,23 @@ func terraformBoolString(s string) (bool, bool) {
 }
 
 func attributeValueFor(path, name string, val interface{}) interface{} {
-	// The provider keeps the security context IDs in strings so that "" can
-	// leave them unset: it sets runAsUser, runAsGroup and fsGroup only from a
-	// non-empty value.
-	if s, ok := val.(string); ok && s == "" && isSecurityContextIDField(path, name) {
+	// The provider keeps the security context IDs, replicas and toleration
+	// seconds in strings so that "" can leave them unset: it sets them only
+	// from a non-empty value.
+	if s, ok := val.(string); ok && s == "" && isEmptyUnsetField(path, name) {
 		return nil
 	}
 	if s, ok := val.(string); ok && isVolumeFileModeField(path, name) {
 		if mode, err := strconv.ParseInt(s, 8, 32); err == nil {
 			return json.Number(strconv.FormatInt(mode, 10))
+		}
+	}
+	if s, ok := val.(string); ok {
+		if bits, ok := providerIntBits(path, name); ok {
+			if n, err := strconv.ParseInt(s, 10, bits); err == nil {
+				return json.Number(strconv.FormatInt(n, 10))
+			}
+			return val
 		}
 	}
 	if s, ok := val.(string); ok && (isConvertiblePortField(path, name) || isStringTypedNumberField(path, name) || isPDBIntOrStringField(path, name) || isEndpointSlicePortField(path, name)) && isDigitOnly(s) {

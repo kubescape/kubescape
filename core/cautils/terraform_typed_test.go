@@ -587,6 +587,131 @@ resource "kubernetes_pod_v1" "info" {
 	assert.NotContains(t, volume, "downwardApi")
 }
 
+// The provider declares replicas, the rolling update max_surge and
+// max_unavailable, and toleration_seconds as strings and parses them into
+// numbers: replicas and toleration_seconds with strconv.ParseInt, leaving them
+// unset when "", and the rolling update limits with intstr.Parse, which keeps
+// a percentage as a string. terraform show and imported configurations write
+// them quoted.
+func TestExtractTypedResourcesStringTypedNumberFields(t *testing.T) {
+	src := `
+resource "kubernetes_deployment_v1" "app" {
+  metadata {
+    name = "app"
+  }
+  spec {
+    replicas = "3"
+    selector {
+      match_labels = { app = "app" }
+    }
+    strategy {
+      type = "RollingUpdate"
+      rolling_update {
+        max_surge       = "1"
+        max_unavailable = "25%"
+      }
+    }
+    template {
+      metadata {
+        labels = { app = "app" }
+      }
+      spec {
+        toleration {
+          key                = "node.kubernetes.io/unreachable"
+          operator           = "Exists"
+          effect             = "NoExecute"
+          toleration_seconds = "300"
+        }
+        toleration {
+          key                = "dedicated"
+          operator           = "Exists"
+          toleration_seconds = ""
+        }
+        container {
+          name  = "app"
+          image = "nginx"
+        }
+      }
+    }
+  }
+}
+
+resource "kubernetes_stateful_set_v1" "db" {
+  metadata {
+    name = "db"
+  }
+  spec {
+    replicas     = ""
+    service_name = "db"
+    selector {
+      match_labels = { app = "db" }
+    }
+    template {
+      metadata {
+        labels = { app = "db" }
+      }
+      spec {
+        container {
+          name  = "db"
+          image = "postgres"
+        }
+      }
+    }
+  }
+}
+
+resource "kubernetes_daemon_set_v1" "agent" {
+  metadata {
+    name = "agent"
+  }
+  spec {
+    selector {
+      match_labels = { app = "agent" }
+    }
+    strategy {
+      type = "RollingUpdate"
+      rolling_update {
+        max_unavailable = "2"
+      }
+    }
+    template {
+      metadata {
+        labels = { app = "agent" }
+      }
+      spec {
+        container {
+          name  = "agent"
+          image = "busybox"
+        }
+      }
+    }
+  }
+}
+`
+	manifests, errs := extractTypedResources(parseTypedHCL(t, src), &hcl.EvalContext{})
+	require.Empty(t, errs)
+	require.Len(t, manifests, 3)
+	byKind := map[string]map[string]interface{}{}
+	for _, m := range manifests {
+		byKind[m["kind"].(string)] = m["spec"].(map[string]interface{})
+	}
+
+	deployment := byKind["Deployment"]
+	assert.Equal(t, json.Number("3"), deployment["replicas"])
+	rollingUpdate := deployment["strategy"].(map[string]interface{})["rollingUpdate"].(map[string]interface{})
+	assert.Equal(t, json.Number("1"), rollingUpdate["maxSurge"])
+	assert.Equal(t, "25%", rollingUpdate["maxUnavailable"])
+	tolerations := deployment["template"].(map[string]interface{})["spec"].(map[string]interface{})["tolerations"].([]interface{})
+	require.Len(t, tolerations, 2)
+	assert.Equal(t, json.Number("300"), tolerations[0].(map[string]interface{})["tolerationSeconds"])
+	assert.NotContains(t, tolerations[1].(map[string]interface{}), "tolerationSeconds")
+
+	assert.NotContains(t, byKind["StatefulSet"], "replicas")
+
+	daemonSetRollingUpdate := byKind["DaemonSet"]["updateStrategy"].(map[string]interface{})["rollingUpdate"].(map[string]interface{})
+	assert.Equal(t, json.Number("2"), daemonSetRollingUpdate["maxUnavailable"])
+}
+
 func TestExtractTypedResourcesVersionedRBAC(t *testing.T) {
 	src := `
 resource "kubernetes_role_v1" "reader" {
