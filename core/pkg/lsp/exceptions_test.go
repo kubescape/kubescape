@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -19,19 +18,17 @@ import (
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
-	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.lsp.dev/protocol"
 )
 
-func startSessionWithServer(
+func startSessionWithFixerAndOptions(
 	t *testing.T,
 	scan func(context.Context, []string) (scanFindings, error),
 	planner fixPlanner,
 	opts Options,
-	configure func(*server),
 ) *session {
 	t.Helper()
 	inR, inW := io.Pipe()
@@ -46,9 +43,6 @@ func startSessionWithServer(
 	srv.fix = planner
 	srv.scanOnChange = opts.ScanOnChange
 	srv.exceptionsPath = strings.TrimSpace(opts.ExceptionsPath)
-	if configure != nil {
-		configure(srv)
-	}
 
 	s := &session{
 		t:       t,
@@ -85,15 +79,6 @@ func startSessionWithServer(
 		<-s.ended
 	})
 	return s
-}
-
-func startSessionWithFixerAndOptions(
-	t *testing.T,
-	scan func(context.Context, []string) (scanFindings, error),
-	planner fixPlanner,
-	opts Options,
-) *session {
-	return startSessionWithServer(t, scan, planner, opts, nil)
 }
 
 func openDocText(s *session, docURI string, version int, text string) {
@@ -705,7 +690,7 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
 		_ = s.diagnostics()
 
-		// Closed existing file must be withheld for a minimal client without applyEdit/command guard.
+		// Closed existing file must be withheld for a minimal client without documentChanges version guard.
 		closedResp := s.call("textDocument/codeAction", map[string]any{
 			"textDocument": map[string]any{"uri": manifestURI},
 			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
@@ -713,11 +698,11 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		})
 		require.Nil(t, closedResp["error"])
 		closedActions := closedResp["result"].([]any)
-		require.Len(t, closedActions, 1, "minimal client without applyEdit must only receive Fix when exceptions.json is closed")
+		require.Len(t, closedActions, 1, "minimal client must only receive Fix when exceptions.json is closed")
 		assert.Contains(t, closedActions[0].(map[string]any)["title"], "Kubescape: Fix C-0017")
 
-		// Once exceptions.json is open in the editor, minimal client without documentChanges
-		// receives Fix + Exclude (via plain WorkspaceEdit.changes) and NOT FixAll.
+		// Even when exceptions.json is opened, a client without documentChanges
+		// cannot enforce a version guard, so unversioned Exclude is withheld.
 		openDocText(s, uriFromPath(exceptionsPath), 1, "[]\n")
 		resp := s.call("textDocument/codeAction", map[string]any{
 			"textDocument": map[string]any{"uri": manifestURI},
@@ -726,17 +711,9 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		})
 		require.Nil(t, resp["error"])
 		actions := resp["result"].([]any)
-		require.Len(t, actions, 2, "must return Fix and Exclude without triggering FixAll for a single fixable control")
+		require.Len(t, actions, 1, "client without documentChanges must withhold unversioned Exclude and not trigger FixAll")
 		assert.Contains(t, actions[0].(map[string]any)["title"], "Kubescape: Fix C-0017")
 		assert.Equal(t, true, actions[0].(map[string]any)["isPreferred"])
-
-		excludeAction := actions[1].(map[string]any)
-		assert.Equal(t, "Kubescape: Exclude C-0017 for Pod/redis (default)", excludeAction["title"])
-		edit := excludeAction["edit"].(map[string]any)
-		changes, ok := edit["changes"].(map[string]any)
-		require.True(t, ok, "client without documentChanges must receive plain WorkspaceEdit.changes")
-		assert.Contains(t, changes, uriFromPath(exceptionsPath))
-		assert.Nil(t, edit["documentChanges"])
 
 		// source.fixAll.kubescape must NEVER return Exclude actions.
 		fixAllResp := s.call("textDocument/codeAction", map[string]any{
@@ -899,12 +876,27 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		assert.Equal(t, "C-0017", policies[1].PosturePolicies[0].ControlID)
 	})
 
-	t.Run("decodes unopened UTF-16LE exceptions file before building edit", func(t *testing.T) {
+	t.Run("decodes unopened UTF-16LE exceptions file and requires open document for LSP edit", func(t *testing.T) {
 		dir := t.TempDir()
 		manifestPath := filepath.Join(dir, "pod.yaml")
 		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
 		exceptionsPath := filepath.Join(dir, "exceptions.json")
 		require.NoError(t, os.WriteFile(exceptionsPath, encodeUTF16LEWithBOM("[]\n"), 0o600))
+
+		// Verify snapshot loader decodes unopened UTF-16LE cleanly while LSP withholds unversioned closed edits.
+		snap, snapErr := loadExceptionsSnapshot(exceptionsPath, func(string) (document, bool) { return document{}, false }, true, true)
+		require.NoError(t, snapErr)
+		insertText, added, insErr := snap.doc.buildInsertion(makeFinding())
+		require.NoError(t, insErr)
+		require.True(t, added)
+		patchedClosed := applyTestEdits("[]\n", []any{map[string]any{
+			"range":   map[string]any{"start": map[string]any{"line": float64(snap.doc.insertRange.Start.Line), "character": float64(snap.doc.insertRange.Start.Character)}, "end": map[string]any{"line": float64(snap.doc.insertRange.End.Line), "character": float64(snap.doc.insertRange.End.Character)}},
+			"newText": insertText,
+		}})
+		var closedPolicies []armotypes.PostureExceptionPolicy
+		require.NoError(t, json.Unmarshal([]byte(patchedClosed), &closedPolicies))
+		require.Len(t, closedPolicies, 1)
+		assert.Equal(t, "C-0017", closedPolicies[0].PosturePolicies[0].ControlID)
 
 		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
 			return scanFindings{
@@ -920,7 +912,6 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 			"rootUri":   uriFromPath(dir),
 			"capabilities": map[string]any{
 				"workspace": map[string]any{
-					"applyEdit":     true,
 					"workspaceEdit": map[string]any{"documentChanges": true},
 				},
 			},
@@ -933,6 +924,16 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
 		_ = s.diagnostics()
 
+		closedResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, closedResp["error"])
+		assert.Empty(t, closedResp["result"], "closed existing UTF-16LE file must withhold unversioned Exclude action")
+
+		// Once opened in the editor, LSP probes UTF-16LE BOM and returns a versioned edit.
+		openDocText(s, uriFromPath(exceptionsPath), 2, "[]\n")
 		resp := s.call("textDocument/codeAction", map[string]any{
 			"textDocument": map[string]any{"uri": manifestURI},
 			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
@@ -940,21 +941,13 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		})
 		require.Nil(t, resp["error"])
 		actions := resp["result"].([]any)
-		require.Len(t, actions, 1, "Exclude action must be offered for scanner-supported UTF-16LE exceptions files")
-
-		root, rootErr := os.OpenRoot(dir)
-		require.NoError(t, rootErr)
-		t.Cleanup(func() { _ = root.Close() })
-		cmdResp, _ := applyExcludeAction(t, s, root, exceptionsPath, actions[0].(map[string]any))
-		require.Nil(t, cmdResp["error"])
-
-		savedRaw, readErr := os.ReadFile(exceptionsPath)
-		require.NoError(t, readErr)
-		assert.True(t, hasUTF16BOM(savedRaw), "closed UTF-16LE exceptions file must keep its UTF-16 BOM after command write")
-		decoded, decErr := textencoding.DecodeUTF16(savedRaw)
-		require.NoError(t, decErr)
+		require.Len(t, actions, 1)
+		docChanges := actions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
+		require.Len(t, docChanges, 1)
+		assert.EqualValues(t, 2, docChanges[0].(map[string]any)["textDocument"].(map[string]any)["version"])
+		patched := applyTestEdits("[]\n", docChanges[0].(map[string]any)["edits"].([]any))
 		var policies []armotypes.PostureExceptionPolicy
-		require.NoError(t, json.Unmarshal(decoded, &policies))
+		require.NoError(t, json.Unmarshal([]byte(patched), &policies))
 		require.Len(t, policies, 1)
 		assert.Equal(t, "C-0017", policies[0].PosturePolicies[0].ControlID)
 	})
@@ -988,7 +981,6 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 			"rootUri":   uriFromPath(dir),
 			"capabilities": map[string]any{
 				"workspace": map[string]any{
-					"applyEdit":     true,
 					"workspaceEdit": map[string]any{"documentChanges": true},
 				},
 			},
@@ -1000,6 +992,8 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		openDocText(s, manifestURI, 1, "kind: Pod\n")
 		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
 		_ = s.diagnostics()
+		exceptionsURI := uriFromPath(exceptionsPath)
+		openDocText(s, exceptionsURI, 1, "[]\n")
 
 		// 1. One byte below output size: reject the edit so saving cannot exceed the scanner limit.
 		maxExceptionsFileBytes = exactUTF8Size - 1
@@ -1024,6 +1018,8 @@ func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 		// 3. UTF-16LE file takes 2 bytes per code unit + 2-byte BOM when saved back;
 		// the UTF-8 size limit is too small for the UTF-16 output, so withhold it.
 		require.NoError(t, os.WriteFile(exceptionsPath, encodeUTF16LEWithBOM("[]\n"), 0o600))
+		s.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": exceptionsURI}})
+		openDocText(s, exceptionsURI, 2, "[]\n")
 		utf16OverResp := s.call("textDocument/codeAction", map[string]any{
 			"textDocument": map[string]any{"uri": manifestURI},
 			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
@@ -1374,9 +1370,19 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		editorText := "\ufeff[{}]"
 		require.NoError(t, os.WriteFile(exceptionsPath, encodeUTF16LEWithBOM(editorText), 0o600))
 
-		parsedDoc, prepErr := prepareExceptionsDocument(editorText, encodingUTF16, false)
-		require.NoError(t, prepErr)
-		assert.Equal(t, uint32(4), parsedDoc.insertRange.Start.Character, "insertion must land after literal U+FEFF + '[{}]' at column 4, not column 3 before '}'")
+		// Verify closed snapshot preserves literal U+FEFF column 4 and BOM+literal size accounting.
+		closedSnap, snapErr := loadExceptionsSnapshot(exceptionsPath, func(string) (document, bool) { return document{}, false }, true, true)
+		require.NoError(t, snapErr)
+		assert.Equal(t, uint32(4), closedSnap.doc.insertRange.Start.Character, "insertion must land after literal U+FEFF + '[{}]' at column 4, not column 3 before '}'")
+		closedInsert, closedAdded, insErr := closedSnap.doc.buildInsertion(finding)
+		require.NoError(t, insErr)
+		require.True(t, closedAdded)
+		patchedClosed := applyTestEdits(editorText, []any{map[string]any{
+			"range":   map[string]any{"start": map[string]any{"line": float64(closedSnap.doc.insertRange.Start.Line), "character": float64(closedSnap.doc.insertRange.Start.Character)}, "end": map[string]any{"line": float64(closedSnap.doc.insertRange.End.Line), "character": float64(closedSnap.doc.insertRange.End.Character)}},
+			"newText": closedInsert,
+		}})
+		exactDiskSize := int64(len(encodeUTF16LEWithBOM(patchedClosed)))
+		assert.Equal(t, exactDiskSize, closedSnap.doc.finalSavedByteSize(closedInsert), "saved size must include both 2-byte encoding BOM and 2-byte literal U+FEFF")
 
 		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
 			return scanFindings{
@@ -1391,7 +1397,6 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 			"rootUri":   uriFromPath(dir),
 			"capabilities": map[string]any{
 				"workspace": map[string]any{
-					"applyEdit": true,
 					"workspaceEdit": map[string]any{
 						"documentChanges": true,
 					},
@@ -1406,6 +1411,17 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
 		_ = s.diagnostics()
 
+		// While closed, LSP withholds unversioned edits.
+		closedResp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, closedResp["error"])
+		assert.Empty(t, closedResp["result"])
+
+		// Once opened in the editor, versioned LSP edit preserves literal U+FEFF coordinates and size guard.
+		openDocText(s, uriFromPath(exceptionsPath), 1, editorText)
 		resp := s.call("textDocument/codeAction", map[string]any{
 			"textDocument": map[string]any{"uri": manifestURI},
 			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
@@ -1415,17 +1431,12 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		actions := resp["result"].([]any)
 		require.Len(t, actions, 1)
 
-		root, rootErr := os.OpenRoot(dir)
-		require.NoError(t, rootErr)
-		t.Cleanup(func() { _ = root.Close() })
-		cmdResp, _ := applyExcludeAction(t, s, root, exceptionsPath, actions[0].(map[string]any))
-		require.Nil(t, cmdResp["error"])
+		edits := actions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)[0].(map[string]any)["edits"].([]any)
+		require.Len(t, edits, 1)
+		startChar := edits[0].(map[string]any)["range"].(map[string]any)["start"].(map[string]any)["character"].(float64)
+		assert.Equal(t, float64(4), startChar, "insertion must land after literal U+FEFF + '[{}]' at column 4, not column 3 before '}'")
 
-		savedRaw, readErr := os.ReadFile(exceptionsPath)
-		require.NoError(t, readErr)
-		decoded, decErr := textencoding.DecodeUTF16(savedRaw)
-		require.NoError(t, decErr)
-		patched := string(decoded)
+		patched := applyTestEdits(editorText, edits)
 		assert.True(t, strings.HasPrefix(patched, "\ufeff[{},"), "literal U+FEFF and existing '{}' must remain intact")
 
 		var policies []armotypes.PostureExceptionPolicy
@@ -1433,9 +1444,6 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		require.Len(t, policies, 2)
 		assert.Equal(t, "exclude-c-0017-default-pod-redis", policies[1].Name)
 
-		// Restore original 1-entry content and verify saved size includes both BOM and literal U+FEFF.
-		require.NoError(t, os.WriteFile(exceptionsPath, encodeUTF16LEWithBOM(editorText), 0o600))
-		exactDiskSize := int64(len(encodeUTF16LEWithBOM(patched)))
 		maxExceptionsFileBytes = exactDiskSize - 1
 		overResp := s.call("textDocument/codeAction", map[string]any{
 			"textDocument": map[string]any{"uri": manifestURI},
@@ -1585,6 +1593,14 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 
 		require.NoError(t, os.WriteFile(exceptionsPath, []byte(mixedText), 0o600))
 
+		// Verify closed snapshot size accounting directly for mixed-EOL vs uniform CRLF.
+		mixedSnap, snapErr := loadExceptionsSnapshot(exceptionsPath, func(string) (document, bool) { return document{}, false }, true, true)
+		require.NoError(t, snapErr)
+		mixedInsert, mixedAdded, insErr := mixedSnap.doc.buildInsertion(finding)
+		require.NoError(t, insErr)
+		require.True(t, mixedAdded)
+		assert.Equal(t, normalizedMixedLen, mixedSnap.doc.finalSavedByteSize(mixedInsert))
+
 		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
 			return scanFindings{
 				complete: true,
@@ -1598,7 +1614,6 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 			"rootUri":   uriFromPath(dir),
 			"capabilities": map[string]any{
 				"workspace": map[string]any{
-					"applyEdit": true,
 					"workspaceEdit": map[string]any{
 						"documentChanges": true,
 					},
@@ -1612,6 +1627,9 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		openDocText(s, manifestURI, 1, "kind: Pod\n")
 		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
 		_ = s.diagnostics()
+
+		exceptionsURI := uriFromPath(exceptionsPath)
+		openDocText(s, exceptionsURI, 1, mixedText)
 
 		// 1. Limit fits raw mixed bytes, but CRLF normalization adds 5 bytes and would exceed limit: withhold.
 		maxExceptionsFileBytes = normalizedMixedLen - 1
@@ -1635,6 +1653,8 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 
 		// 3. Uniform CRLF file of the exact same normalized size uses exact sizing without extra headroom.
 		require.NoError(t, os.WriteFile(exceptionsPath, []byte(uniformCRLFText), 0o600))
+		s.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": exceptionsURI}})
+		openDocText(s, exceptionsURI, 2, uniformCRLFText)
 		uniformFitResp := s.call("textDocument/codeAction", map[string]any{
 			"textDocument": map[string]any{"uri": manifestURI},
 			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
@@ -2025,7 +2045,6 @@ func TestCodeAction_ExcludeAction_LargeCompactPolicyBoundedEdits(t *testing.T) {
 				"rootUri":   uriFromPath(dir),
 				"capabilities": map[string]any{
 					"workspace": map[string]any{
-						"applyEdit": true,
 						"workspaceEdit": map[string]any{
 							"documentChanges": true,
 						},
@@ -2066,9 +2085,9 @@ func TestCodeAction_ExcludeAction_LargeCompactPolicyBoundedEdits(t *testing.T) {
 			require.Nil(t, resp["error"])
 			actions, ok := resp["result"].([]any)
 			require.True(t, ok)
-			require.Len(t, actions, numFindings)
 
 			if tc.openBuf {
+				require.Len(t, actions, numFindings)
 				totalEditBytes := 0
 				for i, rawAction := range actions {
 					action := rawAction.(map[string]any)
@@ -2097,37 +2116,38 @@ func TestCodeAction_ExcludeAction_LargeCompactPolicyBoundedEdits(t *testing.T) {
 					assert.Equal(t, fmt.Sprintf("exclude-c-0017-default-pod-app-%02d", idx), policies[1].Name)
 				}
 			} else {
-				for i, rawAction := range actions {
-					action := rawAction.(map[string]any)
-					require.Nil(t, action["edit"], "closed 2 MiB action %d must use command rather than unversioned edit", i)
-					cmd := action["command"].(map[string]any)
-					assert.Equal(t, commandExcludeWorkload, cmd["command"])
+				// Closed existing 2 MiB file withholds unversioned edits via LSP, while snapshot
+				// parsing + insertion still computes bounded O(1) edits across all 64 findings.
+				assert.Empty(t, actions, "closed existing file must withhold unversioned Exclude actions")
+
+				snap, snapErr := loadExceptionsSnapshot(exceptionsPath, func(string) (document, bool) { return document{}, false }, true, true)
+				require.NoError(t, snapErr)
+				totalBytes := 0
+				for i, f := range findings {
+					insertText, added, insErr := snap.doc.buildInsertion(f)
+					require.NoError(t, insErr)
+					require.True(t, added)
+					assert.Less(t, len(insertText), maxSingleEdit, "finding %d insertion must stay bounded", i)
+					totalBytes += len(insertText)
 				}
-				root, rootErr := os.OpenRoot(dir)
-				require.NoError(t, rootErr)
-				t.Cleanup(func() { _ = root.Close() })
+				assert.Less(t, totalBytes, numFindings*maxSingleEdit)
 
-				cmdResp, applyCount := applyExcludeAction(t, s, root, exceptionsPath, actions[0].(map[string]any))
-				require.Nil(t, cmdResp["error"])
-				assert.Equal(t, 0, applyCount)
+				for _, idx := range []int{0, numFindings - 1} {
+					insertText, _, insErr := snap.doc.buildInsertion(findings[idx])
+					require.NoError(t, insErr)
+					patched := applyTestEdits(compactText, []any{map[string]any{
+						"range":   map[string]any{"start": map[string]any{"line": float64(snap.doc.insertRange.Start.Line), "character": float64(snap.doc.insertRange.Start.Character)}, "end": map[string]any{"line": float64(snap.doc.insertRange.End.Line), "character": float64(snap.doc.insertRange.End.Character)}},
+						"newText": insertText,
+					}})
+					assert.True(t, strings.HasPrefix(patched, compactText[:len(compactText)-1]+","), "existing 2 MiB compact prefix must remain untouched")
 
-				savedRaw, readErr := os.ReadFile(exceptionsPath)
-				require.NoError(t, readErr)
-				decoded := savedRaw
-				if hasUTF16BOM(savedRaw) {
-					var decErr error
-					decoded, decErr = textencoding.DecodeUTF16(savedRaw)
-					require.NoError(t, decErr)
+					var policies []armotypes.PostureExceptionPolicy
+					require.NoError(t, json.Unmarshal([]byte(patched), &policies))
+					require.Len(t, policies, 2)
+					require.NotNil(t, policies[0].Reason)
+					assert.Equal(t, largeReason, *policies[0].Reason)
+					assert.Equal(t, fmt.Sprintf("exclude-c-0017-default-pod-app-%02d", idx), policies[1].Name)
 				}
-				patched := string(decoded)
-				assert.True(t, strings.HasPrefix(patched, compactText[:len(compactText)-1]+","), "existing 2 MiB compact prefix must remain untouched")
-
-				var policies []armotypes.PostureExceptionPolicy
-				require.NoError(t, json.Unmarshal([]byte(patched), &policies))
-				require.Len(t, policies, 2)
-				require.NotNil(t, policies[0].Reason)
-				assert.Equal(t, largeReason, *policies[0].Reason)
-				assert.Equal(t, "exclude-c-0017-default-pod-app-00", policies[1].Name)
 			}
 		})
 	}
@@ -2672,7 +2692,9 @@ func TestEndToEnd_ExcludeCodeActionClearsOnlyTargetedWorkload(t *testing.T) {
 	}
 	require.NotNil(t, redisDiag, "expected diagnostic for Pod/redis")
 
-	// Step 2: Request Code Actions on Pod/redis's diagnostic.
+	// Step 2: Open exceptions.json so Exclude returns a versioned WorkspaceEdit
+	// guarded against concurrent unversioned edits.
+	openDocText(s, uriFromPath(exceptionsPath), 1, "[]\n")
 	caResp := s.call("textDocument/codeAction", map[string]any{
 		"textDocument": map[string]any{"uri": manifestURI},
 		"range":        redisDiag["range"],
@@ -2691,15 +2713,15 @@ func TestEndToEnd_ExcludeCodeActionClearsOnlyTargetedWorkload(t *testing.T) {
 	}
 	require.NotNil(t, excludeAction, "expected Exclude code action for Pod/redis")
 
-	// Step 3: Execute the Exclude command against closed exceptions.json on disk
-	// (without saving workloads.yaml!) and verify the rescan clears only Pod/redis.
-	root, err := os.OpenRoot(dir)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = root.Close() })
-	cmdResp, applyCount := applyExcludeAction(t, s, root, exceptionsPath, excludeAction)
-	require.NotNil(t, cmdResp)
-	require.Nil(t, cmdResp["error"])
-	assert.Equal(t, 0, applyCount)
+	// Step 3: Apply the versioned LSP WorkspaceEdit to exceptions.json on disk (without
+	// saving workloads.yaml!) and verify the watcher triggers an automatic rescan.
+	docChanges := excludeAction["edit"].(map[string]any)["documentChanges"].([]any)
+	require.Len(t, docChanges, 1)
+	textDoc := docChanges[0].(map[string]any)["textDocument"].(map[string]any)
+	assert.EqualValues(t, 1, textDoc["version"])
+	edits := docChanges[0].(map[string]any)["edits"].([]any)
+	updatedExceptions := applyTestEdits("[]\n", edits)
+	require.NoError(t, os.WriteFile(exceptionsPath, []byte(updatedExceptions), 0o600))
 
 	// Step 4: Automatically published diagnostics clear Pod/redis while keeping Pod/web-api protected.
 	after := s.diagnostics()
@@ -2866,98 +2888,43 @@ func encodeUTF16BEWithBOM(s string) []byte {
 	return buf
 }
 
-// applyExcludeAction exercises an LSP client executing or applying a returned
-// Exclude CodeAction:
-//   - If action carries "command", invokes workspace/executeCommand and handles
-//     any server-initiated workspace/applyEdit against exceptions.json on disk.
-//   - Else if action carries "edit" directly, applies it to exceptions.json.
-//   - Else resolves the action via codeAction/resolve and applies the resolved edit.
-func applyExcludeAction(
+// applyVersionedWorkspaceDocumentChanges enforces LSP 3.17 document version
+// preconditions (when non-nil) and CreateFile non-overwrite options before
+// applying edits against exceptions.json.
+func applyVersionedWorkspaceDocumentChanges(
 	t *testing.T,
-	s *session,
 	root *os.Root,
-	exceptionsPath string,
-	action map[string]any,
-) (resp map[string]any, applyEditCount int) {
+	wantURI string,
+	docChanges []any,
+	openVersion *int32,
+	openText *string,
+) error {
 	t.Helper()
-	exceptionsURI := uriFromPath(exceptionsPath)
-
-	applyWorkspaceEditMap := func(editMap map[string]any) error {
-		if docChanges, ok := editMap["documentChanges"].([]any); ok {
-			return applyWorkspaceDocumentChanges(t, root, exceptionsURI, docChanges)
-		}
-		if changes, ok := editMap["changes"].(map[string]any); ok {
-			rawEdits, hasTarget := changes[exceptionsURI].([]any)
-			if !hasTarget {
-				return fmt.Errorf("missing changes entry for %s", exceptionsURI)
-			}
-			data, err := root.ReadFile("exceptions.json")
-			if err != nil {
+	for _, raw := range docChanges {
+		op := raw.(map[string]any)
+		if op["kind"] == "create" {
+			if err := applyWorkspaceDocumentChanges(t, root, wantURI, []any{op}); err != nil {
 				return err
 			}
-			updated := applyTestEdits(string(data), rawEdits)
-			return root.WriteFile("exceptions.json", []byte(updated), 0o600)
+			continue
 		}
-		return fmt.Errorf("WorkspaceEdit contained neither documentChanges nor changes: %v", editMap)
-	}
-
-	if cmd, ok := action["command"].(map[string]any); ok && cmd["command"] != nil {
-		s.nextID++
-		id := s.nextID
-		req := map[string]any{
-			"jsonrpc": "2.0",
-			"id":      id,
-			"method":  "workspace/executeCommand",
-			"params": map[string]any{
-				"command":   cmd["command"],
-				"arguments": cmd["arguments"],
-			},
-		}
-		b, err := json.Marshal(req)
-		require.NoError(t, err)
-		s.sendRaw(string(b))
-
-		for {
-			m := s.next()
-			if method, _ := m["method"].(string); method != "" {
-				if method == "workspace/applyEdit" {
-					applyEditCount++
-					params := m["params"].(map[string]any)
-					editMap := params["edit"].(map[string]any)
-					applyErr := applyWorkspaceEditMap(editMap)
-					resPayload := map[string]any{"applied": applyErr == nil}
-					if applyErr != nil {
-						resPayload["failureReason"] = applyErr.Error()
-					}
-					reply, err := json.Marshal(map[string]any{
-						"jsonrpc": "2.0",
-						"id":      m["id"],
-						"result":  resPayload,
-					})
-					require.NoError(t, err)
-					s.sendRaw(string(reply))
-				}
-				continue
+		textDoc := op["textDocument"].(map[string]any)
+		require.Equal(t, wantURI, textDoc["uri"])
+		if openVersion != nil {
+			ver, hasVer := textDoc["version"].(float64)
+			if !hasVer || int32(ver) != *openVersion {
+				return fmt.Errorf("stale document version: edit=%v current=%d", textDoc["version"], *openVersion)
 			}
-			if fmt.Sprint(m["id"]) == fmt.Sprint(id) {
-				return m, applyEditCount
-			}
+			updated := applyTestEdits(*openText, op["edits"].([]any))
+			*openText = updated
+			*openVersion++
+			continue
+		}
+		if err := applyWorkspaceDocumentChanges(t, root, wantURI, []any{op}); err != nil {
+			return err
 		}
 	}
-
-	if editMap, ok := action["edit"].(map[string]any); ok && editMap != nil {
-		require.NoError(t, applyWorkspaceEditMap(editMap))
-		return nil, 1
-	}
-
-	resolveResp := s.call("codeAction/resolve", action)
-	if resolveResp["error"] != nil {
-		return resolveResp, 0
-	}
-	resolved := resolveResp["result"].(map[string]any)
-	editMap := resolved["edit"].(map[string]any)
-	require.NoError(t, applyWorkspaceEditMap(editMap))
-	return resolveResp, 1
+	return nil
 }
 
 func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
@@ -2981,7 +2948,7 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 
 	otherPolicyJSON := `[{"name":"other-exception","policyType":"postureExceptionPolicy","actions":["alertOnly"],"resources":[{"designatorType":"Attributes","attributes":{"kind":"Deployment","name":"api","namespace":"default"}}],"posturePolicies":[{"controlID":"C-0012"}]}]` + "\n"
 
-	setupWithConfig := func(t *testing.T, initialPolicy *string, capabilities map[string]any, configure func(*server)) (*session, *os.Root, string, string) {
+	setup := func(t *testing.T, initialPolicy *string, capabilities map[string]any) (*session, *os.Root, string, string) {
 		t.Helper()
 		dir := t.TempDir()
 		manifestPath := filepath.Join(dir, "pod.yaml")
@@ -2991,13 +2958,13 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 			require.NoError(t, os.WriteFile(exceptionsPath, []byte(*initialPolicy), 0o600))
 		}
 
-		s := startSessionWithServer(t, func(_ context.Context, _ []string) (scanFindings, error) {
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
 			return scanFindings{
 				complete: true,
 				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
 				findings: map[string][]fileFinding{manifestPath: {finding}},
 			}, nil
-		}, nil, Options{ExceptionsPath: exceptionsPath}, configure)
+		}, nil, Options{ExceptionsPath: exceptionsPath})
 		s.dir = dir
 
 		initRes := s.call("initialize", map[string]any{
@@ -3019,11 +2986,7 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 		return s, root, manifestURI, exceptionsPath
 	}
 
-	setup := func(t *testing.T, initialPolicy *string, capabilities map[string]any) (*session, *os.Root, string, string) {
-		return setupWithConfig(t, initialPolicy, capabilities, nil)
-	}
-
-	requestExcludeAction := func(t *testing.T, s *session, manifestURI string) map[string]any {
+	requestActions := func(t *testing.T, s *session, manifestURI string) []any {
 		t.Helper()
 		resp := s.call("textDocument/codeAction", map[string]any{
 			"textDocument": map[string]any{"uri": manifestURI},
@@ -3031,17 +2994,17 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 			"context":      map[string]any{"diagnostics": []any{diag}},
 		})
 		require.Nil(t, resp["error"])
+		if resp["result"] == nil {
+			return nil
+		}
 		actions, ok := resp["result"].([]any)
 		require.True(t, ok)
-		require.Len(t, actions, 1)
-		return actions[0].(map[string]any)
+		return actions
 	}
 
-	t.Run("applyEdit client recomputes stale closed-file edit when [] changes to [{}] after snapshot and before commit", func(t *testing.T) {
+	t.Run("withholds closed existing exceptions file even for full-capability client so concurrent saves cannot be lost or corrupted", func(t *testing.T) {
 		empty := "[]\n"
-		var hookFired atomic.Bool
-		var exceptionsPath string
-		s, root, manifestURI, p := setupWithConfig(t, &empty, map[string]any{
+		s, root, manifestURI, exceptionsPath := setup(t, &empty, map[string]any{
 			"workspace": map[string]any{
 				"applyEdit": true,
 				"workspaceEdit": map[string]any{
@@ -3055,32 +3018,48 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 					"resolveSupport": map[string]any{"properties": []string{"edit"}},
 				},
 			},
-		}, func(srv *server) {
-			srv.beforeClosedPolicyCommit = func() {
-				// Simulate another writer changing [] -> [{}] AFTER the server
-				// read its closed-file snapshot and computed the edit, right
-				// before committing on disk.
-				if hookFired.CompareAndSwap(false, true) {
-					require.NoError(t, os.WriteFile(exceptionsPath, []byte(otherPolicyJSON), 0o600))
-				}
-			}
 		})
-		exceptionsPath = p
 
-		action := requestExcludeAction(t, s, manifestURI)
-		require.Nil(t, action["edit"], "closed-file action for applyEdit client must not carry a precomputed unversioned edit")
-		require.NotNil(t, action["command"])
+		actions := requestActions(t, s, manifestURI)
+		require.Empty(t, actions, "closed existing policy file must not emit an unversioned edit")
 
-		cmdResp, applyCount := applyExcludeAction(t, s, root, exceptionsPath, action)
-		require.NotNil(t, cmdResp)
-		require.Nil(t, cmdResp["error"], "unexpected executeCommand error: %v", cmdResp["error"])
-		assert.True(t, hookFired.Load(), "pre-commit race hook must have fired")
-		assert.Equal(t, 0, applyCount, "closed-file executeCommand must commit directly with snapshot guard instead of sending unversioned workspace/applyEdit")
+		// Another writer saves [{}] safely without any stale unversioned edit or rename race.
+		require.NoError(t, os.WriteFile(exceptionsPath, []byte(otherPolicyJSON), 0o600))
 
-		finalBytes, err := os.ReadFile(exceptionsPath)
-		require.NoError(t, err)
+		// Once opened in the editor, Exclude is offered with a version guard; if
+		// the buffer changes before application, the stale edit is rejected cleanly
+		// and a fresh action against [{}] appends validly.
+		exceptionsURI := uriFromPath(exceptionsPath)
+		openText := empty
+		var openVersion int32 = 1
+		openDocText(s, exceptionsURI, int(openVersion), openText)
+
+		staleActions := requestActions(t, s, manifestURI)
+		require.Len(t, staleActions, 1)
+		staleDocChanges := staleActions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
+		require.Len(t, staleDocChanges, 1)
+		assert.EqualValues(t, 1, staleDocChanges[0].(map[string]any)["textDocument"].(map[string]any)["version"])
+
+		// Simulate concurrent edit changing [] -> [{}] (version 1 -> 2) before application.
+		openText = otherPolicyJSON
+		openVersion = 2
+		s.notify("textDocument/didChange", map[string]any{
+			"textDocument":   map[string]any{"uri": exceptionsURI, "version": int(openVersion)},
+			"contentChanges": []any{map[string]any{"text": openText}},
+		})
+
+		err := applyVersionedWorkspaceDocumentChanges(t, root, exceptionsURI, staleDocChanges, &openVersion, &openText)
+		require.Error(t, err, "stale versioned edit must be rejected instead of overwriting [{}]")
+		assert.Equal(t, otherPolicyJSON, openText, "concurrently updated policy must remain intact")
+
+		// Recomputing against version 2 succeeds cleanly and preserves both entries.
+		freshActions := requestActions(t, s, manifestURI)
+		require.Len(t, freshActions, 1)
+		freshDocChanges := freshActions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
+		require.NoError(t, applyVersionedWorkspaceDocumentChanges(t, root, exceptionsURI, freshDocChanges, &openVersion, &openText))
+
 		var policies []armotypes.PostureExceptionPolicy
-		require.NoError(t, json.Unmarshal(finalBytes, &policies), "resulting exceptions.json must be valid JSON, got:\n%s", string(finalBytes))
+		require.NoError(t, json.Unmarshal([]byte(openText), &policies), "resulting JSON must be valid, got:\n%s", openText)
 		require.Len(t, policies, 2)
 		assert.Equal(t, "other-exception", policies[0].Name)
 		assert.Equal(t, "C-0017", policies[1].PosturePolicies[0].ControlID)
@@ -3088,7 +3067,7 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 
 	t.Run("resolve-only client withholds closed existing file and rejects missing->existing race on resolve", func(t *testing.T) {
 		empty := "[]\n"
-		s, _, manifestURI, _ := setup(t, &empty, map[string]any{
+		s, root, manifestURI, exceptionsPath := setup(t, &empty, map[string]any{
 			"workspace": map[string]any{
 				"workspaceEdit": map[string]any{
 					"documentChanges": true,
@@ -3102,18 +3081,11 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 			},
 		})
 
-		closedResp := s.call("textDocument/codeAction", map[string]any{
-			"textDocument": map[string]any{"uri": manifestURI},
-			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
-			"context":      map[string]any{"diagnostics": []any{diag}},
-		})
-		require.Nil(t, closedResp["error"])
-		assert.Empty(t, closedResp["result"], "resolve-only client without command/applyEdit must withhold closed existing exceptions edits")
+		assert.Empty(t, requestActions(t, s, manifestURI), "resolve-only client must withhold closed existing exceptions edits")
 
-		// For a missing file (guarded by CreateFile), action defers to resolve,
-		// and if another writer creates the file before codeAction/resolve runs,
-		// resolve must reject instead of returning an unversioned edit.
-		sMissing, _, manifestMissingURI, missingExceptionsPath := setup(t, nil, map[string]any{
+		// For a missing file (guarded by CreateFile), action defers via Data.
+		// If another writer creates the file before codeAction/resolve, resolve rejects.
+		sMissing, rootMissing, manifestMissingURI, missingExceptionsPath := setup(t, nil, map[string]any{
 			"workspace": map[string]any{
 				"workspaceEdit": map[string]any{
 					"documentChanges":    true,
@@ -3127,13 +3099,48 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 				},
 			},
 		})
-		action := requestExcludeAction(t, sMissing, manifestMissingURI)
+		missingActions := requestActions(t, sMissing, manifestMissingURI)
+		require.Len(t, missingActions, 1)
+		action := missingActions[0].(map[string]any)
 		require.Nil(t, action["edit"])
 		require.NotNil(t, action["data"])
 
 		require.NoError(t, os.WriteFile(missingExceptionsPath, []byte(otherPolicyJSON), 0o600))
 		resolveResp := sMissing.call("codeAction/resolve", action)
-		require.NotNil(t, resolveResp["error"], "codeAction/resolve must reject when missing policy became an existing closed file before resolve")
+		require.NotNil(t, resolveResp["error"], "codeAction/resolve must reject when missing policy became a closed existing file")
+
+		// Also verify if the file stays missing through resolve and is created right
+		// after resolve (before application), CreateFile(ignoreIfExists:false) fails safely.
+		sMissing2, rootMissing2, manifestMissingURI2, missingExceptionsPath2 := setup(t, nil, map[string]any{
+			"workspace": map[string]any{
+				"workspaceEdit": map[string]any{
+					"documentChanges":    true,
+					"resourceOperations": []string{"create"},
+				},
+			},
+			"textDocument": map[string]any{
+				"codeAction": map[string]any{
+					"dataSupport":    true,
+					"resolveSupport": map[string]any{"properties": []string{"edit"}},
+				},
+			},
+		})
+		missingActions2 := requestActions(t, sMissing2, manifestMissingURI2)
+		require.Len(t, missingActions2, 1)
+		resolveResp2 := sMissing2.call("codeAction/resolve", missingActions2[0])
+		require.Nil(t, resolveResp2["error"])
+		resolvedDocChanges := resolveResp2["result"].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
+
+		require.NoError(t, os.WriteFile(missingExceptionsPath2, []byte(otherPolicyJSON), 0o600))
+		err := applyWorkspaceDocumentChanges(t, rootMissing2, uriFromPath(missingExceptionsPath2), resolvedDocChanges)
+		require.Error(t, err, "resolved CreateFile must fail safely when created concurrently after resolve")
+		afterBytes, readErr := os.ReadFile(missingExceptionsPath2)
+		require.NoError(t, readErr)
+		assert.Equal(t, otherPolicyJSON, string(afterBytes))
+
+		_ = root
+		_ = exceptionsPath
+		_ = rootMissing
 	})
 
 	t.Run("client with resolveSupport without dataSupport retains guarded inline CreateFile fallback", func(t *testing.T) {
@@ -3152,7 +3159,9 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 			},
 		})
 
-		action := requestExcludeAction(t, s, manifestURI)
+		actions := requestActions(t, s, manifestURI)
+		require.Len(t, actions, 1)
+		action := actions[0].(map[string]any)
 		require.NotNil(t, action["edit"], "without dataSupport, server must retain inline CreateFile edit instead of emitting Data that the client drops")
 		require.Nil(t, action["data"])
 
@@ -3171,14 +3180,17 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 				},
 			},
 		})
-		dataAction := requestExcludeAction(t, sData, manifestDataURI)
+		dataActions := requestActions(t, sData, manifestDataURI)
+		require.Len(t, dataActions, 1)
+		dataAction := dataActions[0].(map[string]any)
 		require.Nil(t, dataAction["edit"])
 		require.NotNil(t, dataAction["data"])
 
-		resolveResp, applyCount := applyExcludeAction(t, sData, rootData, exceptionsDataPath, dataAction)
-		require.NotNil(t, resolveResp)
+		resolveResp := sData.call("codeAction/resolve", dataAction)
 		require.Nil(t, resolveResp["error"])
-		assert.Equal(t, 1, applyCount)
+		resolvedDocChanges := resolveResp["result"].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
+		require.NoError(t, applyWorkspaceDocumentChanges(t, rootData, uriFromPath(exceptionsDataPath), resolvedDocChanges))
+
 		finalBytes, err := os.ReadFile(exceptionsDataPath)
 		require.NoError(t, err)
 		var policies []armotypes.PostureExceptionPolicy
@@ -3206,208 +3218,15 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 		})
 
 		openDocText(s, uriFromPath(exceptionsPath), 7, empty)
-		action := requestExcludeAction(t, s, manifestURI)
-		require.Nil(t, action["command"], "open document must keep direct versioned Edit instead of command")
+		actions := requestActions(t, s, manifestURI)
+		require.Len(t, actions, 1)
+		action := actions[0].(map[string]any)
+		require.Nil(t, action["command"])
+		require.Nil(t, action["data"])
 		edit := action["edit"].(map[string]any)
 		docChanges := edit["documentChanges"].([]any)
 		require.Len(t, docChanges, 1)
 		textDoc := docChanges[0].(map[string]any)["textDocument"].(map[string]any)
-		assert.EqualValues(t, 7, textDoc["version"], "open document must retain version guard")
-	})
-
-	t.Run("executeCommand transitions to versioned applyEdit when opened concurrently", func(t *testing.T) {
-		empty := "[]\n"
-		s, root, manifestURI, exceptionsPath := setup(t, &empty, map[string]any{
-			"workspace": map[string]any{
-				"applyEdit":     true,
-				"workspaceEdit": map[string]any{"documentChanges": true},
-			},
-		})
-
-		action := requestExcludeAction(t, s, manifestURI)
-		require.NotNil(t, action["command"])
-
-		// User opens exceptions.json and edits it to [{}] before executing the command.
-		openDocText(s, uriFromPath(exceptionsPath), 4, otherPolicyJSON)
-		require.NoError(t, os.WriteFile(exceptionsPath, []byte(otherPolicyJSON), 0o600))
-
-		cmdResp, applyCount := applyExcludeAction(t, s, root, exceptionsPath, action)
-		require.NotNil(t, cmdResp)
-		require.Nil(t, cmdResp["error"])
-		assert.Equal(t, 1, applyCount, "opened buffer must be edited via versioned workspace/applyEdit")
-
-		finalBytes, err := os.ReadFile(exceptionsPath)
-		require.NoError(t, err)
-		var policies []armotypes.PostureExceptionPolicy
-		require.NoError(t, json.Unmarshal(finalBytes, &policies))
-		require.Len(t, policies, 2)
-		assert.Equal(t, "other-exception", policies[0].Name)
-		assert.Equal(t, "C-0017", policies[1].PosturePolicies[0].ControlID)
-	})
-
-	t.Run("executeCommand cancels queued wait via $/cancelRequest and bounds hung applyEdit", func(t *testing.T) {
-		empty := "[]\n"
-		s, root, manifestURI, exceptionsPath := setupWithConfig(t, &empty, map[string]any{
-			"workspace": map[string]any{
-				"applyEdit":     true,
-				"workspaceEdit": map[string]any{"documentChanges": true},
-			},
-		}, func(srv *server) {
-			srv.applyEditTimeout = 60 * time.Millisecond
-		})
-
-		action := requestExcludeAction(t, s, manifestURI)
-		cmd := action["command"].(map[string]any)
-
-		// Open exceptions.json so executeCommand invokes client.ApplyEdit, and do NOT answer it.
-		openDocText(s, uriFromPath(exceptionsPath), 1, empty)
-
-		s.nextID++
-		hungID := s.nextID
-		hungReq, err := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      hungID,
-			"method":  "workspace/executeCommand",
-			"params": map[string]any{
-				"command":   cmd["command"],
-				"arguments": cmd["arguments"],
-			},
-		})
-		require.NoError(t, err)
-		s.sendRaw(string(hungReq))
-
-		// Wait until server sends workspace/applyEdit (so it owns excludeSem).
-		for {
-			m := s.next()
-			if m["method"] == "workspace/applyEdit" {
-				break
-			}
-		}
-
-		// Enqueue a second command, then cancel it while it waits on excludeSem.
-		s.nextID++
-		queuedID := s.nextID
-		queuedReq, err := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      queuedID,
-			"method":  "workspace/executeCommand",
-			"params": map[string]any{
-				"command":   cmd["command"],
-				"arguments": cmd["arguments"],
-			},
-		})
-		require.NoError(t, err)
-		s.sendRaw(string(queuedReq))
-		s.notify("$/cancelRequest", map[string]any{"id": queuedID})
-
-		var hungResp, queuedResp map[string]any
-		for hungResp == nil || queuedResp == nil {
-			m := s.next()
-			if m["method"] != nil {
-				continue
-			}
-			switch fmt.Sprint(m["id"]) {
-			case fmt.Sprint(queuedID):
-				queuedResp = m
-			case fmt.Sprint(hungID):
-				hungResp = m
-			}
-		}
-		require.NotNil(t, queuedResp["error"], "canceled queued command must fail cleanly without waiting indefinitely")
-		require.NotNil(t, hungResp["error"], "unanswered workspace/applyEdit must time out cleanly")
-
-		// Close document and confirm the exclude slot is released so subsequent closed command succeeds.
-		s.notify("textDocument/didClose", map[string]any{
-			"textDocument": map[string]any{"uri": uriFromPath(exceptionsPath)},
-		})
-		okResp, applyCount := applyExcludeAction(t, s, root, exceptionsPath, action)
-		require.NotNil(t, okResp)
-		require.Nil(t, okResp["error"])
-		assert.Equal(t, 0, applyCount)
-	})
-
-	t.Run("concurrent duplicate exclusion leaves file unchanged without writing", func(t *testing.T) {
-		empty := "[]\n"
-		s, root, manifestURI, exceptionsPath := setup(t, &empty, map[string]any{
-			"workspace": map[string]any{
-				"applyEdit":     true,
-				"workspaceEdit": map[string]any{"documentChanges": true},
-			},
-		})
-
-		action := requestExcludeAction(t, s, manifestURI)
-		alreadyExcluded := `[{"name":"existing-redis-exclusion","policyType":"postureExceptionPolicy","actions":["disable"],"resources":[{"designatorType":"Attributes","attributes":{"kind":"Pod","name":"redis","namespace":"default"}}],"posturePolicies":[{"controlID":"C-0017"}]}]` + "\n"
-		require.NoError(t, os.WriteFile(exceptionsPath, []byte(alreadyExcluded), 0o600))
-
-		cmdResp, applyCount := applyExcludeAction(t, s, root, exceptionsPath, action)
-		require.NotNil(t, cmdResp)
-		require.Nil(t, cmdResp["error"])
-		assert.Equal(t, 0, applyCount, "must not apply a duplicate exclusion")
-
-		finalBytes, err := os.ReadFile(exceptionsPath)
-		require.NoError(t, err)
-		assert.Equal(t, alreadyExcluded, string(finalBytes))
-	})
-
-	t.Run("concurrent corruption rejects executeCommand cleanly without modifying file", func(t *testing.T) {
-		empty := "[]\n"
-		s, root, manifestURI, exceptionsPath := setup(t, &empty, map[string]any{
-			"workspace": map[string]any{
-				"applyEdit":     true,
-				"workspaceEdit": map[string]any{"documentChanges": true},
-			},
-		})
-
-		action := requestExcludeAction(t, s, manifestURI)
-		const corruptContent = "{not-valid-json\n"
-		require.NoError(t, os.WriteFile(exceptionsPath, []byte(corruptContent), 0o600))
-
-		cmdResp, applyCount := applyExcludeAction(t, s, root, exceptionsPath, action)
-		require.NotNil(t, cmdResp)
-		require.NotNil(t, cmdResp["error"], "corrupt policy file must fail validation cleanly")
-		assert.Equal(t, 0, applyCount)
-
-		finalBytes, err := os.ReadFile(exceptionsPath)
-		require.NoError(t, err)
-		assert.Equal(t, corruptContent, string(finalBytes))
-	})
-
-	t.Run("missing exceptions file created concurrently during commit appends instead of overwriting", func(t *testing.T) {
-		var hookFired atomic.Bool
-		var exceptionsPath string
-		s, root, manifestURI, p := setupWithConfig(t, nil, map[string]any{
-			"workspace": map[string]any{
-				"applyEdit": true,
-				"workspaceEdit": map[string]any{
-					"documentChanges":    true,
-					"resourceOperations": []string{"create"},
-				},
-			},
-		}, func(srv *server) {
-			srv.beforeClosedPolicyCommit = func() {
-				if hookFired.CompareAndSwap(false, true) {
-					require.NoError(t, os.WriteFile(exceptionsPath, []byte(otherPolicyJSON), 0o600))
-				}
-			}
-		})
-		exceptionsPath = p
-
-		action := requestExcludeAction(t, s, manifestURI)
-		require.Nil(t, action["edit"])
-		require.NotNil(t, action["command"])
-
-		cmdResp, applyCount := applyExcludeAction(t, s, root, exceptionsPath, action)
-		require.NotNil(t, cmdResp)
-		require.Nil(t, cmdResp["error"])
-		assert.True(t, hookFired.Load())
-		assert.Equal(t, 0, applyCount)
-
-		finalBytes, err := os.ReadFile(exceptionsPath)
-		require.NoError(t, err)
-		var policies []armotypes.PostureExceptionPolicy
-		require.NoError(t, json.Unmarshal(finalBytes, &policies), "resulting exceptions.json must be valid JSON, got:\n%s", string(finalBytes))
-		require.Len(t, policies, 2)
-		assert.Equal(t, "other-exception", policies[0].Name)
-		assert.Equal(t, "C-0017", policies[1].PosturePolicies[0].ControlID)
+		assert.EqualValues(t, 7, textDoc["version"], "open document must retain direct version guard")
 	})
 }

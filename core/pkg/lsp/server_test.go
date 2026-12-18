@@ -266,7 +266,7 @@ func TestInitializeAdvertisesOnlyWhatIsImplemented(t *testing.T) {
 	result := res["result"].(map[string]any)
 
 	caps := result["capabilities"].(map[string]any)
-	assert.ElementsMatch(t, []string{"textDocumentSync", "hoverProvider", "codeActionProvider", "executeCommandProvider", "workspace"}, keys(caps), "advertised capabilities")
+	assert.ElementsMatch(t, []string{"textDocumentSync", "hoverProvider", "codeActionProvider", "workspace"}, keys(caps), "advertised capabilities")
 	sync := caps["textDocumentSync"].(map[string]any)
 	assert.Equal(t, true, sync["openClose"])
 	assert.EqualValues(t, 1, sync["change"], "full document synchronization")
@@ -275,8 +275,6 @@ func TestInitializeAdvertisesOnlyWhatIsImplemented(t *testing.T) {
 	ca := caps["codeActionProvider"].(map[string]any)
 	assert.Equal(t, []any{"quickfix.kubescape", "source.fixAll.kubescape"}, ca["codeActionKinds"])
 	assert.Equal(t, true, ca["resolveProvider"])
-	exec := caps["executeCommandProvider"].(map[string]any)
-	assert.Equal(t, []any{commandExcludeWorkload}, exec["commands"])
 	ws := caps["workspace"].(map[string]any)["workspaceFolders"].(map[string]any)
 	assert.Equal(t, true, ws["supported"])
 	assert.Equal(t, true, ws["changeNotifications"])

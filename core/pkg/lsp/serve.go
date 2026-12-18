@@ -74,8 +74,9 @@ func serveWithServer(ctx context.Context, in io.Reader, out io.Writer, srv *serv
 	conn := jsonrpc2.NewConn(jsonrpc2.NewStream(stdio{in, out}), jsonrpc2.WithCodec(codec{}))
 	ctx = protocol.WithClient(ctx, protocol.ClientDispatcher(conn))
 	srv.life = ctx
-	// Request cancellation for async workspace/executeCommand is handled inside
-	// server.handler() after materializing ctx.Done() cleanly before recycling.
+	// Not wrapped in protocol.CancelHandler: the server's requests are all
+	// answered at once, so there is nothing to cancel, and it derives a context
+	// from the request's that outlives the request.
 	conn.Go(ctx, srv.handler())
 	defer closeWithin(conn, closeLimit)
 

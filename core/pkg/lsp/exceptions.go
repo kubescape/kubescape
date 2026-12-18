@@ -3,8 +3,6 @@ package lsp
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,27 +34,22 @@ import (
 var maxExceptionsFileBytes = getter.MaxPolicyFileBytes
 
 const (
-	exceptionPolicyType           = "postureExceptionPolicy"
-	emptyNamespacePattern         = "^$"
-	namespaceKind                 = "Namespace"
-	defaultExceptionReason        = "TODO: explain why this exception is required"
-	maxJSONIndentLen              = 64
-	commandExcludeWorkload        = "kubescape.excludeWorkload"
-	maxClosedPolicyCommitAttempts = 8
-	defaultApplyEditTimeout       = 10 * time.Second
+	exceptionPolicyType    = "postureExceptionPolicy"
+	emptyNamespacePattern  = "^$"
+	namespaceKind          = "Namespace"
+	defaultExceptionReason = "TODO: explain why this exception is required"
+	maxJSONIndentLen       = 64
 )
 
 var (
 	errCannotCreateExceptionsFile    = errors.New("client does not support creating exceptions file")
-	errClosedDocumentBecameOpen      = errors.New("exceptions document opened concurrently")
-	errClosedExistingRequiresCommand = errors.New("cannot safely resolve unversioned edit for closed existing exceptions file")
+	errClosedExistingRequiresVersion = errors.New("existing exceptions file requires an open document with documentChanges support")
 )
 
 type excludeCapabilities struct {
-	useDocChanges     bool
-	supportsCreate    bool
-	supportsApplyEdit bool
-	supportsResolve   bool
+	useDocChanges   bool
+	supportsCreate  bool
+	supportsResolve bool
 }
 
 type excludeActionFinding struct {
@@ -93,17 +86,10 @@ type excludeActionPayload struct {
 }
 
 type exceptionsSnapshot struct {
-	doc        *exceptionsDocument
-	origText   string
-	origDigest [sha256.Size]byte
-	targetURI  string
-	commitPath string
-	fileMode   os.FileMode
-	encoding   exceptionsEncoding
-	hasUTF8BOM bool
-	isUTF16BE  bool
-	version    *int32
-	exists     bool
+	doc       *exceptionsDocument
+	targetURI string
+	version   *int32
+	exists    bool
 }
 
 // lspExceptionPolicy is the minimal JSON shape appended to a Kubescape
@@ -186,8 +172,10 @@ func slugifyExceptionName(raw string) string {
 
 // buildExcludeCodeActions builds per-workload quick-fix actions that append a
 // tightly scoped PostureExceptionPolicy entry into exceptionsPath via a
-// standard LSP WorkspaceEdit, or defers closed-file edits via command /
-// codeAction/resolve so stale unversioned edits are recomputed at apply time.
+// versioned WorkspaceEdit (for open policy documents) or CreateFile (for missing
+// policy files). Existing closed policy files are withheld because POSIX rename
+// and unversioned LSP edits cannot enforce a snapshot precondition across
+// uncoordinated writers.
 func buildExcludeCodeActions(
 	targetFindings []fileFinding,
 	allFindings []fileFinding,
@@ -204,10 +192,7 @@ func buildExcludeCodeActions(
 	if err != nil {
 		return nil
 	}
-	// Closed existing policy files have no LSP document version; only offer
-	// them through kubescape.excludeWorkload (which recomputes and commits with
-	// an on-disk snapshot guard) so clients cannot apply a stale unversioned edit.
-	if snap.version == nil && snap.exists && !caps.supportsApplyEdit {
+	if snap.exists && (snap.version == nil || !caps.useDocChanges) {
 		return nil
 	}
 
@@ -248,12 +233,10 @@ func buildExcludeCodeActions(
 			Diagnostics: matchingDiagnosticsForFinding(allFindings, f, params),
 			IsPreferred: &preferred,
 		}
-		// Retain direct versioned edits for open buffers. For closed/missing
-		// policy files without an LSP document version, route through
-		// executeCommand when supported, or codeAction/resolve (missing files
-		// with CreateFile guard) when both dataSupport and resolveSupport match;
-		// otherwise keep the guarded inline fallback.
-		if snap.version == nil && (caps.supportsApplyEdit || caps.supportsResolve) {
+		// Retain direct versioned edits for open buffers; for missing files
+		// (guarded by CreateFile), defer via codeAction/resolve when the client
+		// supports both data preservation and edit resolution.
+		if snap.version == nil && !snap.exists && caps.supportsResolve {
 			rawPayload, err := json.Marshal(excludeActionPayload{
 				ExceptionsPath: exceptionsPath,
 				Finding:        excludeActionFindingFromFinding(f),
@@ -261,33 +244,13 @@ func buildExcludeCodeActions(
 			if err != nil {
 				continue
 			}
-			if caps.supportsApplyEdit {
-				action.Command = protocol.Command{
-					Title:     title,
-					Command:   commandExcludeWorkload,
-					Arguments: []protocol.LSPAny{protocol.LSPAny(rawPayload)},
-				}
-			} else {
-				action.Data = protocol.LSPAny(rawPayload)
-			}
+			action.Data = protocol.LSPAny(rawPayload)
 		} else {
 			action.Edit = edit
 		}
 		actions = append(actions, action)
 	}
 	return actions
-}
-
-func resolveClosedWritePath(exceptionsPath string, exists bool) (string, error) {
-	if exists {
-		return filepath.EvalSymlinks(exceptionsPath)
-	}
-	dir := filepath.Dir(exceptionsPath)
-	resolvedDir, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(resolvedDir, filepath.Base(exceptionsPath)), nil
 }
 
 func loadExceptionsSnapshot(
@@ -298,15 +261,11 @@ func loadExceptionsSnapshot(
 ) (exceptionsSnapshot, error) {
 	var (
 		origText   string
-		origDigest [sha256.Size]byte
 		targetURI  string
-		commitPath string
-		fileMode   os.FileMode
 		version    *int32
 		exists     bool
 		encoding   exceptionsEncoding
 		hasUTF8BOM bool
-		isUTF16BE  bool
 	)
 	if open, ok := openDoc(exceptionsPath); ok {
 		origText = open.text
@@ -335,9 +294,7 @@ func loadExceptionsSnapshot(
 	} else {
 		data, err := getter.ReadPolicyFile(exceptionsPath)
 		if err == nil {
-			origDigest = sha256.Sum256(data)
 			isUTF16 := hasUTF16BOM(data)
-			isUTF16BE = len(data) >= 2 && data[0] == 0xfe && data[1] == 0xff
 			var decoded []byte
 			var decErr error
 			if isUTF16 {
@@ -354,14 +311,6 @@ func loadExceptionsSnapshot(
 			if decErr != nil {
 				return exceptionsSnapshot{}, decErr
 			}
-			commitPath, err = resolveClosedWritePath(exceptionsPath, true)
-			if err != nil {
-				return exceptionsSnapshot{}, err
-			}
-			fileMode = 0o600
-			if info, statErr := os.Stat(commitPath); statErr == nil && info.Mode().Perm() != 0 {
-				fileMode = info.Mode().Perm()
-			}
 			origText = string(decoded)
 			targetURI = uriFromPath(exceptionsPath)
 			exists = true
@@ -373,11 +322,6 @@ func loadExceptionsSnapshot(
 			if !useDocChanges || !supportsCreate {
 				return exceptionsSnapshot{}, errCannotCreateExceptionsFile
 			}
-			commitPath, err = resolveClosedWritePath(exceptionsPath, false)
-			if err != nil {
-				return exceptionsSnapshot{}, err
-			}
-			fileMode = 0o600
 			targetURI = uriFromPath(exceptionsPath)
 			exists = false
 		} else {
@@ -391,63 +335,11 @@ func loadExceptionsSnapshot(
 		return exceptionsSnapshot{}, err
 	}
 	return exceptionsSnapshot{
-		doc:        doc,
-		origText:   origText,
-		origDigest: origDigest,
-		targetURI:  targetURI,
-		commitPath: commitPath,
-		fileMode:   fileMode,
-		encoding:   encoding,
-		hasUTF8BOM: hasUTF8BOM,
-		isUTF16BE:  isUTF16BE,
-		version:    version,
-		exists:     exists,
+		doc:       doc,
+		targetURI: targetURI,
+		version:   version,
+		exists:    exists,
 	}, nil
-}
-
-func encodeExceptionsBytes(text string, encoding exceptionsEncoding, hasUTF8BOM, isUTF16BE bool) []byte {
-	if encoding == encodingUTF16 {
-		units := utf16.Encode([]rune(text))
-		buf := make([]byte, 2+2*len(units))
-		if isUTF16BE {
-			buf[0], buf[1] = 0xfe, 0xff
-			for i, u := range units {
-				binary.BigEndian.PutUint16(buf[2+2*i:], u)
-			}
-		} else {
-			buf[0], buf[1] = 0xff, 0xfe
-			for i, u := range units {
-				binary.LittleEndian.PutUint16(buf[2+2*i:], u)
-			}
-		}
-		return buf
-	}
-	if hasUTF8BOM {
-		out := make([]byte, 3+len(text))
-		out[0], out[1], out[2] = 0xef, 0xbb, 0xbf
-		copy(out[3:], text)
-		return out
-	}
-	return []byte(text)
-}
-
-func buildClosedExceptionsOutput(snap exceptionsSnapshot, f fileFinding) ([]byte, bool, error) {
-	insertText, added, err := snap.doc.buildInsertion(f)
-	if err != nil || !added {
-		return nil, added, err
-	}
-	if snap.doc.finalSavedByteSize(insertText) > maxExceptionsFileBytes {
-		return nil, false, fmt.Errorf("exceptions file would exceed maximum size (%d bytes)", maxExceptionsFileBytes)
-	}
-	updatedText := snap.origText[:snap.doc.insertStart] + insertText + snap.origText[snap.doc.insertEnd:]
-	if _, err := prepareExceptionsDocument(updatedText, snap.encoding, snap.hasUTF8BOM); err != nil {
-		return nil, false, fmt.Errorf("validate updated exceptions file: %w", err)
-	}
-	out := encodeExceptionsBytes(updatedText, snap.encoding, snap.hasUTF8BOM, snap.isUTF16BE)
-	if int64(len(out)) > maxExceptionsFileBytes {
-		return nil, false, fmt.Errorf("exceptions file would exceed maximum size (%d bytes)", maxExceptionsFileBytes)
-	}
-	return out, true, nil
 }
 
 func computeFreshExcludeEdit(
@@ -461,8 +353,8 @@ func computeFreshExcludeEdit(
 	if err != nil {
 		return nil, false, err
 	}
-	if snap.version == nil && snap.exists {
-		return nil, false, errClosedExistingRequiresCommand
+	if snap.exists && (snap.version == nil || !useDocChanges) {
+		return nil, false, errClosedExistingRequiresVersion
 	}
 	insertText, added, err := snap.doc.buildInsertion(f)
 	if err != nil {
@@ -481,240 +373,6 @@ func computeFreshExcludeEdit(
 	return edit, true, nil
 }
 
-func (s *server) acquireExcludeSlot(ctx context.Context) error {
-	if s.excludeSem == nil {
-		return nil
-	}
-	select {
-	case s.excludeSem <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (s *server) releaseExcludeSlot() {
-	if s.excludeSem == nil {
-		return
-	}
-	<-s.excludeSem
-}
-
-func (s *server) applyEditWaitLimit() time.Duration {
-	if s.applyEditTimeout > 0 {
-		return s.applyEditTimeout
-	}
-	return defaultApplyEditTimeout
-}
-
-func (s *server) applyOpenExceptionsUpdate(ctx context.Context, client protocol.Client, finding fileFinding) error {
-	if !s.canApplyEdit() || !s.useDocumentChanges() {
-		return errors.New("client cannot apply version-guarded edit to open exceptions document")
-	}
-	edit, added, err := computeFreshExcludeEdit(
-		s.exceptionsPath,
-		s.docs.getByCanonical,
-		finding,
-		true,
-		s.canCreateFiles(),
-	)
-	if err != nil {
-		return err
-	}
-	if !added {
-		return nil
-	}
-	label := excludeActionTitle(finding)
-	applyCtx, cancel := context.WithTimeout(ctx, s.applyEditWaitLimit())
-	defer cancel()
-	res, err := client.ApplyEdit(applyCtx, &protocol.ApplyWorkspaceEditParams{
-		Label: &label,
-		Edit:  *edit,
-	})
-	if err != nil {
-		return err
-	}
-	if res == nil || !res.Applied {
-		reason := "workspace edit rejected by client"
-		if res != nil && res.FailureReason != nil && *res.FailureReason != "" {
-			reason = *res.FailureReason
-		}
-		return errors.New(reason)
-	}
-	return nil
-}
-
-func writeNewClosedExceptionsFile(commitPath string, mode os.FileMode, out []byte) error {
-	f, err := os.OpenFile(commitPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode) //nolint:gosec // commitPath is resolved from server-configured exceptionsPath
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(out); err != nil {
-		_ = f.Close()
-		_ = os.Remove(commitPath)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(commitPath)
-		return err
-	}
-	return f.Close()
-}
-
-func writeStagedClosedExceptionsFile(commitPath string, mode os.FileMode, out []byte) (string, error) {
-	tmp, err := os.CreateTemp(filepath.Dir(commitPath), ".kubescape-exceptions-*.tmp")
-	if err != nil {
-		return "", err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if mode != 0 {
-		if err := tmp.Chmod(mode); err != nil {
-			_ = tmp.Close()
-			return "", err
-		}
-	}
-	if _, err := tmp.Write(out); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-	cleanup = false
-	return tmpPath, nil
-}
-
-func (s *server) applyClosedExceptionsUpdate(ctx context.Context, finding fileFinding, useDocChanges, supportsCreate bool) (bool, error) {
-	noOpenDoc := func(string) (document, bool) { return document{}, false }
-	for attempt := 0; attempt < maxClosedPolicyCommitAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if _, isOpen := s.docs.getByCanonical(s.exceptionsPath); isOpen {
-			return false, errClosedDocumentBecameOpen
-		}
-		snap, err := loadExceptionsSnapshot(s.exceptionsPath, noOpenDoc, useDocChanges, supportsCreate)
-		if err != nil {
-			return false, err
-		}
-		out, added, err := buildClosedExceptionsOutput(snap, finding)
-		if err != nil {
-			return false, err
-		}
-		if !added {
-			return false, nil
-		}
-
-		if s.beforeClosedPolicyCommit != nil {
-			s.beforeClosedPolicyCommit()
-		}
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if _, isOpen := s.docs.getByCanonical(s.exceptionsPath); isOpen {
-			return false, errClosedDocumentBecameOpen
-		}
-
-		if !snap.exists {
-			if _, lstatErr := os.Lstat(s.exceptionsPath); !errors.Is(lstatErr, os.ErrNotExist) {
-				// Target or symlink was created concurrently; recompute on next attempt.
-				continue
-			}
-			err := writeNewClosedExceptionsFile(snap.commitPath, snap.fileMode, out)
-			if errors.Is(err, os.ErrExist) {
-				continue
-			}
-			if err != nil {
-				return false, err
-			}
-			return true, nil
-		}
-
-		tmpPath, err := writeStagedClosedExceptionsFile(snap.commitPath, snap.fileMode, out)
-		if err != nil {
-			return false, err
-		}
-		curData, readErr := getter.ReadPolicyFile(s.exceptionsPath)
-		curCommitPath, resErr := resolveClosedWritePath(s.exceptionsPath, true)
-		if errors.Is(readErr, os.ErrNotExist) || resErr != nil || curCommitPath != snap.commitPath || (readErr == nil && sha256.Sum256(curData) != snap.origDigest) {
-			_ = os.Remove(tmpPath)
-			if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-				return false, readErr
-			}
-			// Snapshot changed or file/symlink changed before commit; recompute cleanly.
-			continue
-		}
-		if readErr != nil {
-			_ = os.Remove(tmpPath)
-			return false, readErr
-		}
-		if err := os.Rename(tmpPath, snap.commitPath); err != nil {
-			_ = os.Remove(tmpPath)
-			return false, err
-		}
-		return true, nil
-	}
-	return false, errors.New("exceptions file modified concurrently; please retry exclude action")
-}
-
-func (s *server) registerCancel(id jsonrpc2.ID, cancel context.CancelFunc) {
-	if !id.IsValid() || cancel == nil {
-		return
-	}
-	s.cancelsMu.Lock()
-	if s.inflightCancels == nil {
-		s.inflightCancels = make(map[jsonrpc2.ID]context.CancelFunc)
-	}
-	s.inflightCancels[id] = cancel
-	s.cancelsMu.Unlock()
-}
-
-func (s *server) unregisterCancel(id jsonrpc2.ID) {
-	if !id.IsValid() {
-		return
-	}
-	s.cancelsMu.Lock()
-	delete(s.inflightCancels, id)
-	s.cancelsMu.Unlock()
-}
-
-func (s *server) handleCancelRequest(raw jsonrpc2.RawMessage) {
-	var params struct {
-		ID json.RawMessage `json:"id"`
-	}
-	if len(raw) == 0 || json.Unmarshal(raw, &params) != nil || len(params.ID) == 0 {
-		return
-	}
-	var id jsonrpc2.ID
-	var num int64
-	if err := json.Unmarshal(params.ID, &num); err == nil {
-		id = jsonrpc2.NewNumberID(num)
-	} else {
-		var str string
-		if err := json.Unmarshal(params.ID, &str); err != nil {
-			return
-		}
-		id = jsonrpc2.NewStringID(str)
-	}
-	s.cancelsMu.Lock()
-	cancel := s.inflightCancels[id]
-	s.cancelsMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
 func (s *server) parseExcludePayload(raw protocol.LSPAny) (excludeActionPayload, error) {
 	var payload excludeActionPayload
 	if len(raw) == 0 {
@@ -730,67 +388,6 @@ func (s *server) parseExcludePayload(raw protocol.LSPAny) (excludeActionPayload,
 		return payload, jsonrpc2.Errorf(jsonrpc2.InvalidParams, "incomplete exclude finding in payload")
 	}
 	return payload, nil
-}
-
-func (s *server) ExecuteCommand(ctx context.Context, params *protocol.ExecuteCommandParams) (protocol.LSPAny, error) {
-	if s.ready() == nil {
-		return nil, notInitialized()
-	}
-	if params == nil {
-		return nil, jsonrpc2.Errorf(jsonrpc2.InvalidParams, "missing executeCommand params")
-	}
-	if params.Command != commandExcludeWorkload {
-		return nil, jsonrpc2.Errorf(jsonrpc2.InvalidParams, "unknown command %q", params.Command)
-	}
-	if !s.canApplyEdit() {
-		return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, "client does not support workspace/applyEdit")
-	}
-	if len(params.Arguments) != 1 {
-		return nil, jsonrpc2.Errorf(jsonrpc2.InvalidParams, "command %q expects 1 argument", params.Command)
-	}
-	payload, err := s.parseExcludePayload(params.Arguments[0])
-	if err != nil {
-		return nil, err
-	}
-	client, ok := protocol.ClientFromContext(ctx)
-	if !ok && s.life != nil {
-		client, ok = protocol.ClientFromContext(s.life)
-	}
-	if !ok {
-		return nil, errors.New("no client to apply workspace edit")
-	}
-
-	// Release the connection read loop before waiting on the exclude queue or
-	// sending workspace/applyEdit so responses and $/cancelRequest can be read
-	// without deadlocking.
-	jsonrpc2.Async(ctx)
-
-	if err := s.acquireExcludeSlot(ctx); err != nil {
-		return nil, err
-	}
-	defer s.releaseExcludeSlot()
-
-	if s.ready() == nil {
-		return nil, notInitialized()
-	}
-	finding := payload.Finding.toFinding()
-	if _, isOpen := s.docs.getByCanonical(s.exceptionsPath); isOpen {
-		return nil, s.applyOpenExceptionsUpdate(ctx, client, finding)
-	}
-
-	wrote, err := s.applyClosedExceptionsUpdate(ctx, finding, s.useDocumentChanges(), s.canCreateFiles())
-	if errors.Is(err, errClosedDocumentBecameOpen) {
-		return nil, s.applyOpenExceptionsUpdate(ctx, client, finding)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if wrote {
-		if coord := s.ready(); coord != nil {
-			coord.exceptionsChanged()
-		}
-	}
-	return nil, nil
 }
 
 func (s *server) CodeActionResolve(_ context.Context, params *protocol.CodeAction) (*protocol.CodeAction, error) {

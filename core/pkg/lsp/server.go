@@ -45,17 +45,11 @@ type server struct {
 	docs *documentStore
 
 	mu                            sync.Mutex
-	excludeSem                    chan struct{} // serializes workspace/executeCommand exclude runs cancellably
-	cancelsMu                     sync.Mutex
-	inflightCancels               map[jsonrpc2.ID]context.CancelFunc
 	state                         state
 	roots                         []string
 	supportsDocumentChanges       bool
 	supportsCreateFile            bool
-	supportsApplyEdit             bool
 	supportsResolveCodeActionEdit bool
-	beforeClosedPolicyCommit      func()        // test hook invoked after snapshot and before closed-file commit
-	applyEditTimeout              time.Duration // optional override in tests; 0 selects defaultApplyEditTimeout
 	coord                         *coordinator
 	stop                          context.CancelFunc // ends the coordinator
 
@@ -68,12 +62,10 @@ type server struct {
 
 func newServer(scan func(context.Context, []string) (scanFindings, error), debounce time.Duration) *server {
 	return &server{
-		scan:            scan,
-		debounce:        debounce,
-		docs:            newDocumentStore(),
-		excludeSem:      make(chan struct{}, 1),
-		inflightCancels: make(map[jsonrpc2.ID]context.CancelFunc),
-		exit:            make(chan int, 1),
+		scan:     scan,
+		debounce: debounce,
+		docs:     newDocumentStore(),
+		exit:     make(chan int, 1),
 	}
 }
 
@@ -93,7 +85,6 @@ var supported = map[string]bool{
 	protocol.MethodTextDocumentHover:                  true,
 	protocol.MethodTextDocumentCodeAction:             true,
 	protocol.MethodCodeActionResolve:                  true,
-	protocol.MethodWorkspaceExecuteCommand:            true,
 	protocol.MethodWorkspaceDidChangeWorkspaceFolders: true,
 	protocol.MethodWorkspaceDidChangeConfiguration:    true,
 	protocol.MethodWorkspaceDidChangeWatchedFiles:     true,
@@ -115,7 +106,8 @@ func (s *server) handler() jsonrpc2.Handler {
 			return jsonrpc2.MethodNotFoundHandler(ctx, req)
 		}
 		if method == protocol.MethodCancelRequest {
-			s.handleCancelRequest(req.Params())
+			// Requests are answered synchronously; accept $/cancelRequest cleanly
+			// so editors like Neovim and Zed do not receive method-not-found noise.
 			return nil, nil
 		}
 		if req.IsCall() && method != protocol.MethodInitialize {
@@ -128,19 +120,6 @@ func (s *server) handler() jsonrpc2.Handler {
 			case stateShutdown:
 				return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, "the server is shut down: only exit is accepted")
 			}
-		}
-		if req.IsCall() && method == protocol.MethodWorkspaceExecuteCommand {
-			// Materialize ctx.Done() synchronously before jsonrpc2 can recycle the
-			// request context, and register per-ID cancellation for $/cancelRequest.
-			_ = ctx.Done()
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithCancel(ctx)
-			reqID := req.ID()
-			s.registerCancel(reqID, cancel)
-			defer func() {
-				s.unregisterCancel(reqID)
-				cancel()
-			}()
 		}
 		result, err := dispatch(ctx, req)
 		if err != nil && !req.IsCall() {
@@ -171,7 +150,6 @@ func (s *server) Initialize(_ context.Context, params *protocol.InitializeParams
 	s.roots = workspaceRoots(params)
 	s.supportsDocumentChanges = clientSupportsDocumentChanges(params)
 	s.supportsCreateFile = clientSupportsCreateFile(params)
-	s.supportsApplyEdit = clientSupportsApplyEdit(params)
 	s.supportsResolveCodeActionEdit = clientSupportsResolveCodeActionEdit(params)
 	s.state = stateStarting
 
@@ -195,9 +173,6 @@ func (s *server) Initialize(_ context.Context, params *protocol.InitializeParams
 					codeActionKindSourceFixAllKubescape,
 				},
 				ResolveProvider: &resolveProvider,
-			},
-			ExecuteCommandProvider: protocol.ExecuteCommandOptions{
-				Commands: []string{commandExcludeWorkload},
 			},
 			Workspace: &protocol.WorkspaceOptions{
 				WorkspaceFolders: &protocol.WorkspaceFoldersServerCapabilities{
@@ -272,19 +247,6 @@ func (s *server) canCreateFiles() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.supportsCreateFile
-}
-
-func clientSupportsApplyEdit(params *protocol.InitializeParams) bool {
-	if params == nil || params.Capabilities.Workspace == nil || params.Capabilities.Workspace.ApplyEdit == nil {
-		return false
-	}
-	return *params.Capabilities.Workspace.ApplyEdit
-}
-
-func (s *server) canApplyEdit() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.supportsApplyEdit
 }
 
 func clientSupportsResolveCodeActionEdit(params *protocol.InitializeParams) bool {

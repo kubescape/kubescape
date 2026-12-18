@@ -162,10 +162,9 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 	}
 	workspaceRoot := coord.rootFor(path)
 	excludeCaps := excludeCapabilities{
-		useDocChanges:     s.useDocumentChanges(),
-		supportsCreate:    s.canCreateFiles(),
-		supportsApplyEdit: s.canApplyEdit(),
-		supportsResolve:   s.canResolveCodeActionEdit(),
+		useDocChanges:   s.useDocumentChanges(),
+		supportsCreate:  s.canCreateFiles(),
+		supportsResolve: s.canResolveCodeActionEdit(),
 	}
 	useDocChanges := excludeCaps.useDocChanges
 
