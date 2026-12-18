@@ -161,6 +161,30 @@ definitions:
           type: string
       type: object
     description: The status of a scan. Same fields as a Scan Response, plus the outcome of a scan that is no longer busy.
+  ErrorResponse:
+    description: An error response returned by /v1/metrics
+    properties:
+      id:
+        description: ID of the scan (empty when the request fails before scan execution)
+        example: ""
+        type: string
+        x-go-name: ID
+      response:
+        description: Error message describing the failure
+        example: metrics scan already in progress
+        type: string
+        x-go-name: Response
+      type:
+        description: Type of this response
+        enum:
+        - error
+        example: error
+        type: string
+        x-go-name: Type
+    required:
+    - response
+    - type
+    type: object
   Response:
     description: A Scan Response object
     properties:
@@ -259,13 +283,17 @@ paths:
         "200":
           $ref: '#/responses/enableMetricsResponse'
         "400":
-          $ref: '#/responses/scanResponseBadRequest'
+          description: Malformed query parameters
+          schema:
+            $ref: '#/definitions/ErrorResponse'
         "429":
           description: A metrics scan is already in progress
           schema:
-            $ref: '#/definitions/Response'
+            $ref: '#/definitions/ErrorResponse'
         "500":
-          $ref: '#/responses/scanResponseInternalServerError'
+          description: Metrics scan failed or returned an invalid result
+          schema:
+            $ref: '#/definitions/ErrorResponse'
       summary: Returns current scan metrics in Prometheus format
       tags:
       - metrics
