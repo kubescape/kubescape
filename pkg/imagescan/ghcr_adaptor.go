@@ -333,9 +333,10 @@ func splitRFC8288Header(s string, sep byte) []string {
 			continue
 		}
 		if inQuotes {
-			if c == '\\' {
+			switch c {
+			case '\\':
 				escaped = true
-			} else if c == '"' {
+			case '"':
 				inQuotes = false
 			}
 			continue
