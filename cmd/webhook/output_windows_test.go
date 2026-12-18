@@ -272,3 +272,76 @@ func TestWriteWebhookOutput_WindowsLexicalParentOutputSafety(t *testing.T) {
 		assert.NotContains(t, buf.String(), `"uri": "real/pod.yaml"`)
 	})
 }
+
+func TestWriteWebhookOutput_WindowsCaseSensitiveDirectoryOutputSafety(t *testing.T) {
+	const originalUpper = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: upper-pod\n"
+	const originalLower = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: lower-pod\n"
+
+	t.Run("allows writing existing distinct pod.yaml when Pod.yaml is input in case-sensitive directory", func(t *testing.T) {
+		root := t.TempDir()
+		csDir := filepath.Join(root, "case-sensitive")
+		require.NoError(t, os.MkdirAll(csDir, 0o755))
+		enableWindowsCaseSensitiveDir(t, csDir)
+
+		upperPod := filepath.Join(csDir, "Pod.yaml")
+		lowerPod := filepath.Join(csDir, "pod.yaml")
+		require.NoError(t, os.WriteFile(upperPod, []byte(originalUpper), 0o600))
+		require.NoError(t, os.WriteFile(lowerPod, []byte(originalLower), 0o600))
+
+		rep := sampleReport(root)
+		require.NoError(t, writeWebhookOutput(rep, "json", lowerPod, false, []string{upperPod}, nil, nil))
+
+		writtenLower, err := os.ReadFile(lowerPod)
+		require.NoError(t, err)
+		assert.Contains(t, string(writtenLower), `"operation": "CREATE"`)
+
+		keptUpper, err := os.ReadFile(upperPod)
+		require.NoError(t, err)
+		assert.Equal(t, originalUpper, string(keptUpper))
+	})
+
+	t.Run("allows creating nonexistent pod.yaml when Pod.yaml is input in case-sensitive directory", func(t *testing.T) {
+		root := t.TempDir()
+		csDir := filepath.Join(root, "case-sensitive")
+		require.NoError(t, os.MkdirAll(csDir, 0o755))
+		enableWindowsCaseSensitiveDir(t, csDir)
+
+		upperPod := filepath.Join(csDir, "Pod.yaml")
+		lowerPod := filepath.Join(csDir, "pod.yaml")
+		require.NoError(t, os.WriteFile(upperPod, []byte(originalUpper), 0o600))
+
+		rep := sampleReport(root)
+		require.NoError(t, writeWebhookOutput(rep, "json", lowerPod, false, []string{upperPod}, nil, nil))
+
+		writtenLower, err := os.ReadFile(lowerPod)
+		require.NoError(t, err)
+		assert.Contains(t, string(writtenLower), `"operation": "CREATE"`)
+
+		keptUpper, err := os.ReadFile(upperPod)
+		require.NoError(t, err)
+		assert.Equal(t, originalUpper, string(keptUpper))
+	})
+
+	t.Run("still refuses genuine overwrite of Pod.yaml in case-sensitive directory", func(t *testing.T) {
+		root := t.TempDir()
+		csDir := filepath.Join(root, "case-sensitive")
+		require.NoError(t, os.MkdirAll(csDir, 0o755))
+		enableWindowsCaseSensitiveDir(t, csDir)
+
+		upperPod := filepath.Join(csDir, "Pod.yaml")
+		require.NoError(t, os.WriteFile(upperPod, []byte(originalUpper), 0o600))
+
+		rep := sampleReport(root)
+		for _, alias := range []string{
+			upperPod,
+			csDir + `\missing\..\Pod.yaml`,
+		} {
+			err := writeWebhookOutput(rep, "json", alias, false, []string{upperPod}, nil, nil)
+			require.ErrorContains(t, err, "refusing to overwrite input manifest", alias)
+		}
+
+		keptUpper, err := os.ReadFile(upperPod)
+		require.NoError(t, err)
+		assert.Equal(t, originalUpper, string(keptUpper))
+	})
+}

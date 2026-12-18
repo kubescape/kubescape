@@ -4,12 +4,22 @@ package webhook
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func enableWindowsCaseSensitiveDir(t *testing.T, dir string) {
+	t.Helper()
+	out, err := exec.Command("fsutil.exe", "file", "setCaseSensitiveInfo", dir, "enable").CombinedOutput() //nolint:gosec // G204: fixed fsutil invocation on test directory
+	if err != nil {
+		t.Skipf("Windows per-directory case sensitivity unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+}
 
 func TestAnalyzeLocalInputs_WindowsLexicalParentIdentityAndWalkRoot(t *testing.T) {
 	requireWindowsSymlink := func(t *testing.T, target, link string) {
@@ -113,4 +123,72 @@ func TestAnalyzeLocalInputs_WindowsLexicalParentIdentityAndWalkRoot(t *testing.T
 		require.Len(t, rep.Analysis.Workloads, 1)
 		assert.Equal(t, "work-web", rep.Analysis.Workloads[0].Name)
 	})
+}
+
+func TestAnalyzeLocalInputs_WindowsCaseSensitiveDirectoryPreservesDistinctFiles(t *testing.T) {
+	root := t.TempDir()
+	csDir := filepath.Join(root, "case-sensitive")
+	require.NoError(t, os.MkdirAll(csDir, 0o755))
+	enableWindowsCaseSensitiveDir(t, csDir)
+
+	upperPod := filepath.Join(csDir, "Pod.yaml")
+	lowerPod := filepath.Join(csDir, "pod.yaml")
+	whFile := filepath.Join(root, "wh.yaml")
+	require.NoError(t, os.WriteFile(upperPod, []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: upper-pod\n  namespace: default\n"), 0o600))
+	require.NoError(t, os.WriteFile(lowerPod, []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: lower-pod\n  namespace: default\n"), 0o600))
+	require.NoError(t, os.WriteFile(whFile, []byte(sampleMutatingWebhook), 0o600))
+
+	entries, err := os.ReadDir(csDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 2, "expected case-sensitive directory to preserve both Pod.yaml and pod.yaml")
+
+	t.Run("explicit Pod.yaml and pod.yaml inputs are both retained and analyzed", func(t *testing.T) {
+		rep, files, err := analyzeLocalInputs(nil, []string{upperPod, lowerPod}, []string{whFile})
+		require.NoError(t, err)
+		assert.Len(t, files, 3)
+		require.Len(t, rep.Analysis.Workloads, 2)
+		assert.ElementsMatch(t, []string{"upper-pod", "lower-pod"}, []string{
+			rep.Analysis.Workloads[0].Name,
+			rep.Analysis.Workloads[1].Name,
+		})
+	})
+
+	t.Run("walking case-sensitive directory retains both Pod.yaml and pod.yaml", func(t *testing.T) {
+		rep, files, err := analyzeLocalInputs(nil, []string{csDir}, []string{whFile})
+		require.NoError(t, err)
+		assert.Len(t, files, 3)
+		require.Len(t, rep.Analysis.Workloads, 2)
+		assert.ElementsMatch(t, []string{"upper-pod", "lower-pod"}, []string{
+			rep.Analysis.Workloads[0].Name,
+			rep.Analysis.Workloads[1].Name,
+		})
+	})
+}
+
+func TestAnalyzeLocalInputs_WindowsOrdinaryDirAliasDeduplication(t *testing.T) {
+	root := t.TempDir()
+	subDir := filepath.Join(root, "sub")
+	require.NoError(t, os.MkdirAll(subDir, 0o755))
+
+	podPath := filepath.Join(root, "pod.yaml")
+	whFile := filepath.Join(root, "wh.yaml")
+	require.NoError(t, os.WriteFile(podPath, []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: ordinary-web\n  namespace: default\n"), 0o600))
+	require.NoError(t, os.WriteFile(whFile, []byte(sampleMutatingWebhook), 0o600))
+
+	inputs := []string{
+		podPath,
+		filepath.Join(root, "POD.YAML"),
+		subDir + `\..\pod.yaml`,
+		strings.ToUpper(podPath),
+	}
+	linkAlias := filepath.Join(root, "pod-link.yaml")
+	if err := os.Symlink(podPath, linkAlias); err == nil {
+		inputs = append(inputs, linkAlias)
+	}
+
+	rep, files, err := analyzeLocalInputs(nil, inputs, []string{whFile})
+	require.NoError(t, err)
+	assert.Len(t, files, 2)
+	require.Len(t, rep.Analysis.Workloads, 1)
+	assert.Equal(t, "ordinary-web", rep.Analysis.Workloads[0].Name)
 }

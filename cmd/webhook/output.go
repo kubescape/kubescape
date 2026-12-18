@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"text/tabwriter"
 	"unicode"
@@ -135,7 +134,7 @@ func ensureOutputNotInputManifest(outputFile string, inputFiles []string, stdinF
 		}
 		if resolveErr == nil {
 			inReal := canonicalFileKey(in)
-			if samePathForOS(outAbs, inReal) || samePathForOS(outReal, inReal) {
+			if outAbs == inReal || outReal == inReal {
 				return fmt.Errorf("refusing to overwrite input manifest %q", outputFile)
 			}
 		}
@@ -157,13 +156,6 @@ func statWebhookOutputDestination(outputFile string) (os.FileInfo, error) {
 		return nil, resolveErr
 	}
 	return os.Stat(resolved)
-}
-
-func samePathForOS(a, b string) bool {
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
 }
 
 func resolveEffectiveWebhookOutputPath(outputFile string) (string, error) {

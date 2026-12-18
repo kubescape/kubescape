@@ -522,26 +522,22 @@ func resolveActualPathForOS(path string) string {
 
 func canonicalFileKey(path string) string {
 	// Normalize lexically on Windows (matching Win32 open/stat) and follow
-	// symlinks first on POSIX before calling Abs/Clean.
+	// symlinks first on POSIX before calling Abs/Clean. Preserve on-disk
+	// casing so Windows case-sensitive directories keep distinct keys; on
+	// case-insensitive directories EvalSymlinks (toNorm) normalizes casing
+	// and isDuplicate falls back to os.SameFile.
 	normalized := normalizePathForOS(path)
-	var key string
 	if resolved, err := filepath.EvalSymlinks(normalized); err == nil {
 		if abs, err := filepath.Abs(resolved); err == nil {
-			key = canonicalPath(abs)
-		} else {
-			key = resolved
+			return canonicalPath(abs)
 		}
-	} else {
-		cleaned := filepath.Clean(normalized)
-		if abs, err := filepath.Abs(cleaned); err == nil {
-			cleaned = abs
-		}
-		key = canonicalPath(cleaned)
+		return resolved
 	}
-	if goruntime.GOOS == "windows" {
-		return strings.ToLower(key)
+	cleaned := filepath.Clean(normalized)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
 	}
-	return key
+	return canonicalPath(cleaned)
 }
 
 func isSupportedManifestExt(path string) bool {
