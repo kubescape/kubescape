@@ -296,3 +296,31 @@ func TestNumericLabelMappingPrecedence(t *testing.T) {
 	require.Equal(t, "labelSelector: size > masked-lbl, fieldSelector: , reason: retry",
 		coverage.FailedGVRPulls[0].Error)
 }
+
+// A generated label pseudonym can itself be the name of a resource elsewhere
+// in the report. The final identity pass must not rewrite it as a resource
+// identity in either failed or partial pull diagnostics.
+func TestNumericLabelPseudonymSurvivesFinalIdentityPass(t *testing.T) {
+	transformer := newRecordingTransformer(NewMappingTransformer())
+
+	labelPseudonym, err := transformer.Transform("lbl", "2")
+	require.NoError(t, err)
+	// The numeric operand is also a resource name: label precedence still wins.
+	_, err = transformer.Transform("res", "2")
+	require.NoError(t, err)
+	// A resource named exactly like the generated label pseudonym must not
+	// capture the pseudonym during the final identity pass.
+	_, err = transformer.Transform("res", labelPseudonym)
+	require.NoError(t, err)
+
+	const diagnostic = "labelSelector: size > 2, fieldSelector: , reason: retry"
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls:  []cautils.FailedGVRPull{{Error: diagnostic}},
+		PartialGVRPulls: []cautils.PartialGVRPull{{Error: diagnostic}},
+	}
+	require.NoError(t, transformScanCoverage(coverage, transformer))
+
+	want := "labelSelector: size > " + labelPseudonym + ", fieldSelector: , reason: retry"
+	require.Equal(t, want, coverage.FailedGVRPulls[0].Error)
+	require.Equal(t, want, coverage.PartialGVRPulls[0].Error)
+}
