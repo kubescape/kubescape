@@ -266,11 +266,12 @@ var userPasswordClients = map[string]userPasswordFlags{
 // counts, so an option value can't hide the client that really runs. A client
 // right after the wrapper name, as in sudo mysql, is the command itself.
 type argState struct {
-	mysql, lftp                         bool
+	mysql, curl, lftp                   bool
 	sshpassOptions, sshpassValue        bool
 	started, mysqlFirst, afterWrapper   bool
 	pendingSecret, pendingScript        bool
 	pendingClientValue, pendingPassword bool
+	pendingCookie                       bool
 	// passwordFlags maps the password flags of the clients seen so far to
 	// whether a password attached to the flag is read too.
 	passwordFlags map[string]bool
@@ -414,6 +415,7 @@ func (s *argState) next(word string) {
 			// then the password: user deploy SECRET.
 			s.lftpUser = lftpCommandName
 		default:
+			s.curl = s.curl || name == "curl"
 			s.lftp = s.lftp || name == "lftp"
 			if client, ok := userPasswordClients[name]; ok {
 				s.addUserFlags(client)
@@ -490,6 +492,7 @@ func (s *argState) next(word string) {
 	if lftpOpt == 'u' {
 		s.pendingUser = userPasswordClients["lftp"].sep
 	}
+	s.pendingCookie = s.curl && (word == "-b" || word == "--cookie")
 	s.pendingClientValue = clientPassword || s.pendingUser != "" || valueRequired
 	// After --password, true or false is the password. A word starting with
 	// '-' may still be the next flag, as in --password --port 80.
@@ -501,7 +504,7 @@ func (s *argState) next(word string) {
 	// The value of an sshpass option is not a flag of its own, so it gives the
 	// next word no meaning: in sshpass -P -c -pSECRET, -c is the prompt.
 	if wasSSHPassValue {
-		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword = false, false, false, false, false
+		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie = false, false, false, false, false, false
 		s.pendingUser = ""
 	}
 }
@@ -625,10 +628,11 @@ func (s *argState) redactScriptArg(word string) string {
 	return redactShell(word)
 }
 
-// redactToolArg masks the password flags of a few common clients, mysql or
-// sshpass -pSECRET, ldapsearch -wSECRET, sqlcmd -PSECRET and the password in
-// a user flag such as curl -uuser:SECRET, --user=user:SECRET or smbclient
-// -Uuser%SECRET, and otherwise redacts word like any other argument.
+// redactToolArg masks the password and cookie flags of a few common clients,
+// mysql or sshpass -pSECRET, ldapsearch -wSECRET, sqlcmd -PSECRET, curl -b or
+// --cookie=name=SECRET, and the password in a user flag such as curl
+// -uuser:SECRET, --user=user:SECRET or smbclient -Uuser%SECRET, and otherwise
+// redacts word like any other argument.
 func (s *argState) redactToolArg(word string) string {
 	if masked, ok := s.redactClientFlag(word); ok {
 		return masked
@@ -678,7 +682,34 @@ func (s *argState) redactClientFlag(word string) (string, bool) {
 			return flag + redactUserPassword(word[len(flag):], seps), true
 		}
 	}
+	if s.curl {
+		if value, ok := strings.CutPrefix(word, "--cookie="); ok {
+			return "--cookie=" + redactCookieValue(value), true
+		}
+		if len(word) > 2 && strings.HasPrefix(word, "-b") {
+			return "-b" + redactCookieValue(word[2:]), true
+		}
+	}
 	return "", false
+}
+
+// redactCookie masks a curl -b or --cookie value when it sets a cookie
+// (name=value). Client-specific flags such as sqlcmd -PSECRET are checked
+// first when another client was also seen, then passed through
+// redactCookieValue so nonempty cookie assignments are masked in full while
+// values without '=' keep the client-masked text or fall back to redactArg.
+func (s *argState) redactCookie(value string) string {
+	if masked, ok := s.redactClientFlag(value); ok && masked != value {
+		return redactCookieValue(masked)
+	}
+	return redactCookieValue(value)
+}
+
+func redactCookieValue(value string) string {
+	if _, cookieVal, ok := strings.Cut(value, "="); ok && cookieVal != "" {
+		return redactedValue
+	}
+	return redactArg(value)
 }
 
 // redactUserPassword masks the password of a user and password pair, such as
@@ -746,6 +777,8 @@ func redactShellState(script string, state argState) string {
 			masked = state.redactScriptArg(word)
 		case state.pendingUser != "":
 			masked = redactUserPassword(word, state.pendingUser)
+		case state.pendingCookie:
+			masked = state.redactCookie(word)
 		default:
 			masked = state.redactToolArg(word)
 		}
@@ -1012,6 +1045,8 @@ func redactCommandLine(parts ...[]string) {
 				argv[i] = state.redactScriptArg(arg)
 			case state.pendingUser != "":
 				argv[i] = redactUserPassword(arg, state.pendingUser)
+			case state.pendingCookie:
+				argv[i] = state.redactCookie(arg)
 			default:
 				argv[i] = state.redactToolArg(arg)
 			}
