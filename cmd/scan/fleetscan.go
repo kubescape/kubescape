@@ -368,11 +368,15 @@ func resolvePath(path string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		// The components are concatenated rather than the paths, because
+		anchor = cwd
+		// On Windows, \reports\fleet.json starts at the root of the current
+		// drive: only the volume comes from the working directory. Otherwise the
+		// components are concatenated rather than the paths, because
 		// filepath.Join would clean the result and undo the very distinction
 		// this function exists to preserve.
-		anchor = cwd
-		remaining = append(splitPath(cwd), remaining...)
+		if !rootedOnCurrentVolume(path) {
+			remaining = append(splitPath(cwd), remaining...)
+		}
 	}
 
 	resolved := rootOf(anchor)
@@ -414,6 +418,13 @@ func resolvePath(path string) (string, error) {
 	}
 
 	return resolved, nil
+}
+
+// rootedOnCurrentVolume reports whether path names the root of the current
+// volume without saying which volume, as \reports\fleet.json does on Windows.
+// Elsewhere such a path is absolute and never reaches here.
+func rootedOnCurrentVolume(path string) bool {
+	return filepath.VolumeName(path) == "" && path != "" && os.IsPathSeparator(path[0])
 }
 
 // splitPath breaks path into its components, dropping the leading root and any
