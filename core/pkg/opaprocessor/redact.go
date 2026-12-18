@@ -300,6 +300,9 @@ type argState struct {
 	// pendingUser holds those characters when the next word is the value
 	// of a user flag.
 	pendingUser string
+	// groupDepth counts the ( groups opened by the words so far and not yet
+	// closed, so a ) ending a masked value is kept.
+	groupDepth int
 }
 
 // registryClients log in to a registry with -p as the password, but only in
@@ -373,6 +376,8 @@ var wrapperCommands = map[string]struct{}{
 }
 
 func (s *argState) next(word string) {
+	s.groupDepth += len(word) - len(strings.TrimLeft(word, "("))
+	s.groupDepth -= min(s.groupDepth, len(word)-len(strings.TrimRight(word, ")")))
 	assignment := isAssignment(word)
 	afterWrapper := s.afterWrapper
 	s.afterWrapper = false
@@ -390,6 +395,8 @@ func (s *argState) next(word string) {
 	// names no client.
 	if !assignment && !s.sshpassValue {
 		name := word[strings.LastIndex(word, "/")+1:]
+		// A command that opens a group, as (docker login ...), is still named.
+		name = strings.TrimLeft(name, "(")
 		lftpCommandName := false
 		if s.lftpScript && !s.started {
 			// An lftp script groups commands in (), as in (open -u ...),
@@ -586,7 +593,7 @@ func lftpOption(word string) (option byte, attached string, ok bool) {
 // its end has no value, so it must not mask the first word of the next one.
 // The next command of an lftp script is still an lftp command.
 func (s *argState) newCommand() {
-	*s = argState{lftpScript: s.lftpScript}
+	*s = argState{lftpScript: s.lftpScript, groupDepth: s.groupDepth}
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
@@ -781,6 +788,10 @@ func redactShellState(script string, state argState) string {
 			masked = state.redactCookie(word)
 		default:
 			masked = state.redactToolArg(word)
+		}
+		if masked == redactedValue && !isQuoted(raw) {
+			// A group closed right after the value keeps its ).
+			masked += strings.Repeat(")", min(state.groupDepth, len(word)-len(strings.TrimRight(word, ")"))))
 		}
 		if masked != word {
 			redacted = masked

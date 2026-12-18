@@ -940,6 +940,29 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 			[]string{"podman", "--max-workers", "4", "login", "-u", "ci", "-p" + fake, "quay.io"},
 			[]string{"podman", "--max-workers", "4", "login", "-u", "ci", "-pXXXXXX", "quay.io"},
 		},
+		// A client named right after a ( group opener still logs in, and the
+		// ) that closes the group stays.
+		{
+			[]string{"sh", "-c", "(docker login -p " + fake + " r)"},
+			[]string{"sh", "-c", "(docker login -p XXXXXX r)"},
+		},
+		{
+			[]string{"sh", "-c", "(docker login -u ci -p " + fake + ")"},
+			[]string{"sh", "-c", "(docker login -u ci -p XXXXXX)"},
+		},
+		{
+			[]string{"sh", "-c", "true && (sudo docker login -p " + fake + " r) && echo done"},
+			[]string{"sh", "-c", "true && (sudo docker login -p XXXXXX r) && echo done"},
+		},
+		{
+			[]string{"sh", "-c", "(true && docker login -p " + fake + ")"},
+			[]string{"sh", "-c", "(true && docker login -p XXXXXX)"},
+		},
+		// Text that is not a group is left as written.
+		{
+			[]string{"sh", "-c", "echo (docker) login -p 8080:80"},
+			[]string{"sh", "-c", "echo (docker) login -p 8080:80"},
+		},
 		// A registry client run inside a container still logs in.
 		{
 			[]string{"docker", "run", "alpine", "docker", "login", "-u", "ci", "-p", fake, "r.example.com"},
