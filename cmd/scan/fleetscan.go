@@ -886,6 +886,14 @@ func perContextOutputPaths(output string, kubeContexts, formats []string, scanIm
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", kubeContext, err)
 		}
+		// The printers add a format extension or a CSV companion suffix to
+		// this name, so the bound has to cover what they write.
+		if suffix := printerSuffixBytes(path, formats, scanImages); suffix > 0 {
+			path, err = perContextOutputPathWithSuffix(output, kubeContext, suffix)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", kubeContext, err)
+			}
+		}
 		paths[kubeContext] = path
 		if path == os.DevNull {
 			// Every context discarding to the same sink is what was asked
@@ -919,6 +927,19 @@ func perContextOutputPaths(output string, kubeContexts, formats []string, scanIm
 	}
 
 	return paths, nil
+}
+
+// printerSuffixBytes returns how many bytes the longest file name the printers
+// write for path has beyond path's own name.
+func printerSuffixBytes(path string, formats []string, scanImages bool) int {
+	own := len(filepath.Base(path))
+	suffix := 0
+	for _, destination := range printerDestinations(path, formats, scanImages) {
+		if extra := len(filepath.Base(destination)) - own; extra > suffix {
+			suffix = extra
+		}
+	}
+	return suffix
 }
 
 // outputCollisionKey is the form two report paths are compared in. Case and
@@ -964,6 +985,13 @@ func fleetOutputFile(output string, formats []string) string {
 // contexts should use perContextOutputPaths instead, which also rejects
 // collisions between two different contexts' derived paths.
 func perContextOutputPath(output, kubeContext string) (string, error) {
+	return perContextOutputPathWithSuffix(output, kubeContext, 0)
+}
+
+// perContextOutputPathWithSuffix is perContextOutputPath for a report whose
+// printer appends suffix more bytes to the file name, as a format extension
+// or the CSV image companion does. They count toward the filename limit.
+func perContextOutputPathWithSuffix(output, kubeContext string, suffix int) (string, error) {
 	if strings.TrimSpace(kubeContext) == "" {
 		return "", fmt.Errorf("empty kube context name")
 	}
@@ -1004,14 +1032,14 @@ func perContextOutputPath(output, kubeContext string) (string, error) {
 	// A 255-byte budget also conservatively bounds Windows UTF-16 components.
 	const maxFilenameBytes = 255
 
-	if len(stem)+1+len(sanitized)+len(ext) > maxFilenameBytes {
+	if len(stem)+1+len(sanitized)+len(ext)+suffix > maxFilenameBytes {
 		// Use the original context for a stable, collision-resistant identity.
 		// "%h" cannot occur in a normally encoded context because literal
 		// percent characters are escaped and encoded bytes use hexadecimal.
 		digest := sha256.Sum256([]byte(kubeContext))
 		sanitized = fmt.Sprintf("%%h%x", digest)
 
-		if len(stem)+1+len(sanitized)+len(ext) > maxFilenameBytes {
+		if len(stem)+1+len(sanitized)+len(ext)+suffix > maxFilenameBytes {
 			return "", fmt.Errorf(
 				"output filename %q leaves insufficient space for a bounded per-context report filename (maximum %d bytes); use a shorter output basename",
 				base, maxFilenameBytes,
