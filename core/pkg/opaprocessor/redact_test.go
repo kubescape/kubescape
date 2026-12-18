@@ -661,6 +661,9 @@ func TestRedactArg_ClientPasswordFlags(t *testing.T) {
 		{"/opt/mssql-tools18/bin/sqlcmd -S db -U sa -P " + fake + " -Q 'SELECT 1'", "/opt/mssql-tools18/bin/sqlcmd -S db -U sa -P XXXXXX -Q 'SELECT 1'"},
 		{"bcp dbo.t out t.dat -S db -U sa -P " + fake, "bcp dbo.t out t.dat -S db -U sa -P XXXXXX"},
 		{"until sqlcmd -U sa -P -" + fake + " -Q 'SELECT 1'; do sleep 1; done", "until sqlcmd -U sa -P XXXXXX -Q 'SELECT 1'; do sleep 1; done"},
+		{"mongodump --host db -u admin -p " + fake + " --authenticationDatabase admin --out /backup", "mongodump --host db -u admin -p XXXXXX --authenticationDatabase admin --out /backup"},
+		{"mongosh --host db --port 27017 -u admin -p " + fake + " --eval 'db.stats()'", "mongosh --host db --port 27017 -u admin -p XXXXXX --eval 'db.stats()'"},
+		{"/usr/bin/mongorestore -u admin -p " + fake + " /backup", "/usr/bin/mongorestore -u admin -p XXXXXX /backup"},
 		// Attached and grouped forms, as the clients' option parsers read them.
 		{"sshpass -vp " + fake + " ssh host", "sshpass -vp XXXXXX ssh host"},
 		{"sshpass -vp" + fake + " ssh host", "sshpass -vpXXXXXX ssh host"},
@@ -669,6 +672,8 @@ func TestRedactArg_ClientPasswordFlags(t *testing.T) {
 		{"sh -c 'ldapwhoami -x -w" + fake + "'", "sh -c 'ldapwhoami -x -wXXXXXX'"},
 		{"sqlcmd -S db -U sa -P" + fake + " -Q 'SELECT 1'", "sqlcmd -S db -U sa -PXXXXXX -Q 'SELECT 1'"},
 		{"bcp dbo.t out t.dat -U sa -P" + fake, "bcp dbo.t out t.dat -U sa -PXXXXXX"},
+		{"mongoexport -u admin -p=" + fake + " -d db -c c", "mongoexport -u admin -pXXXXXX -d db -c c"},
+		{"mongo -u admin -p" + fake + " db", "mongo -u admin -pXXXXXX db"},
 		// The command sshpass runs keeps its own flags: -p is ssh's port.
 		{"sshpass -p " + fake + " ssh -p 2222 host", "sshpass -p XXXXXX ssh -p 2222 host"},
 		{"sshpass -vp " + fake + " ssh -p2222 host", "sshpass -vp XXXXXX ssh -p2222 host"},
@@ -753,6 +758,9 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 		{[]string{"/opt/mssql-tools18/bin/sqlcmd", "-U", "sa", "-P" + fake}, []string{"/opt/mssql-tools18/bin/sqlcmd", "-U", "sa", "-PXXXXXX"}},
 		{[]string{"ldapsearch", "-x", "-w", fake, "-b", "dc=example,dc=org"}, []string{"ldapsearch", "-x", "-w", "XXXXXX", "-b", "dc=example,dc=org"}},
 		{[]string{"sqlcmd", "-S", "db", "-U", "sa", "-P", "-" + fake}, []string{"sqlcmd", "-S", "db", "-U", "sa", "-P", "XXXXXX"}},
+		{[]string{"mongosh", "--host", "db", "-u", "admin", "-p", fake}, []string{"mongosh", "--host", "db", "-u", "admin", "-p", "XXXXXX"}},
+		// A -p after another command is not mongo's: docker run -p is a port.
+		{[]string{"sh", "-c", "mongosh --eval 'db.stats()' && docker run -p 8080:80 nginx"}, []string{"sh", "-c", "mongosh --eval 'db.stats()' && docker run -p 8080:80 nginx"}},
 		// A -P with nothing after it has no value to mask.
 		{[]string{"/opt/mssql-tools18/bin/sqlcmd", "-P"}, []string{"/opt/mssql-tools18/bin/sqlcmd", "-P"}},
 	}

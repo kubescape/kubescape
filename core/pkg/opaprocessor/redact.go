@@ -176,6 +176,17 @@ var clientPasswordFlags = map[string]passwordFlag{
 	"ldapexop":    {"-w", true, ldapOptions},
 	"sqlcmd":      {"-P", true, ""},
 	"bcp":         {"-P", true, ""},
+	// The MongoDB shells and tools take -p as the password, -p=SECRET too;
+	// their port is --port.
+	"mongosh":      {"-p", true, ""},
+	"mongo":        {"-p", true, ""},
+	"mongodump":    {"-p", true, ""},
+	"mongorestore": {"-p", true, ""},
+	"mongoexport":  {"-p", true, ""},
+	"mongoimport":  {"-p", true, ""},
+	"mongostat":    {"-p", true, ""},
+	"mongotop":     {"-p", true, ""},
+	"mongofiles":   {"-p", true, ""},
 }
 
 // getoptValue reads word as a group of short options of a getopt option
