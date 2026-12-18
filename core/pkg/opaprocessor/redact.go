@@ -294,6 +294,10 @@ type argState struct {
 	// comes first, as run in docker run --name login, and registryValue when
 	// the word before was a global option that takes a value, as --context.
 	registry, registryOther, registryValue bool
+	// runValue is set when the word before was an option of a container
+	// run that takes a value, as in the -e of an env option, so that word
+	// is not a registry client.
+	runValue bool
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
@@ -346,6 +350,19 @@ var registryValueOptions = map[string]struct{}{
 	"--name": {}, "--label": {},
 }
 
+// runValueOptions are options of a container run, after another subcommand
+// such as run, that take the next word as their value. They are kept apart
+// from registryValueOptions because the same letters are boolean flags of
+// wrappers, as in xargs -p.
+var runValueOptions = map[string]struct{}{
+	"-e": {}, "--env": {}, "-v": {}, "--volume": {}, "-p": {}, "--publish": {},
+	"-u": {}, "--user": {}, "-w": {}, "--workdir": {}, "-h": {}, "--hostname": {},
+	"--env-file": {}, "--entrypoint": {}, "--network": {}, "--net": {},
+	"--mount": {}, "--add-host": {}, "--dns": {}, "--device": {}, "--expose": {},
+	"--cap-add": {}, "--cap-drop": {}, "--label-file": {}, "--annotation": {},
+	"--tmpfs": {}, "--restart": {}, "--pull": {}, "--memory": {}, "-m": {}, "--cpus": {},
+}
+
 // takesNextValue reports whether a group of short options, such as -Dc,
 // takes the next word as a value. It reads the group left to right and stops
 // at the first option that takes a value: in -cproduction the rest is -c's
@@ -386,6 +403,11 @@ func (s *argState) next(word string) {
 	_, valueOption := registryValueOptions[word]
 	valueOption = valueOption || takesNextValue(word)
 	s.registryValue = valueOption && !registryValue
+	// Only after the subcommand of a registry client can a word be the value
+	// of a run option.
+	runValue := s.runValue
+	_, runOption := runValueOptions[word]
+	s.runValue = s.registry && s.registryOther && runOption && !runValue
 	// The value of an sshpass option, as the password in sshpass -p mysql,
 	// names no client.
 	if !assignment && !s.sshpassValue {
@@ -435,7 +457,7 @@ func (s *argState) next(word string) {
 			}
 		}
 		switch _, client := registryClients[name]; {
-		case client && !registryValue:
+		case client && !registryValue && !runValue:
 			s.registry, s.registryOther = true, false
 		case !s.registry || s.registryOther || registryValue || strings.HasPrefix(word, "-"):
 		case name == "login":

@@ -979,6 +979,28 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 			[]string{"docker", "--debug", "run", "-it", "--rm", "alpine", "login", "-p", "8080:80"},
 			[]string{"docker", "--debug", "run", "-it", "--rm", "alpine", "login", "-p", "8080:80"},
 		},
+		// The value of a run option can be named docker or login: it is not a
+		// registry client, so the port stays, and a real nested login is masked.
+		{
+			[]string{"docker", "run", "-e", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "-e", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+		},
+		{
+			[]string{"sh", "-c", "docker run -e docker -e login -p 8080:80 nginx"},
+			[]string{"sh", "-c", "docker run -e docker -e login -p 8080:80 nginx"},
+		},
+		{
+			[]string{"podman", "run", "--env", "docker", "-p", "8080:80", "nginx"},
+			[]string{"podman", "run", "--env", "docker", "-p", "8080:80", "nginx"},
+		},
+		{
+			[]string{"docker", "run", "-e", "A=1", "alpine", "docker", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "-e", "A=1", "alpine", "docker", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"sudo", "-u", "root", "docker", "login", "-p", fake, "registry"},
+			[]string{"sudo", "-u", "root", "docker", "login", "-p", "XXXXXX", "registry"},
+		},
 		{
 			[]string{"sh", "-c", "docker login -u ci -p " + fake + " r.example.com && docker run -p 8080:80 nginx"},
 			[]string{"sh", "-c", "docker login -u ci -p XXXXXX r.example.com && docker run -p 8080:80 nginx"},
