@@ -632,9 +632,17 @@ func parityRunnables(cases []parityCase) []parityRunnable {
 }
 
 // parityCheck compares one run and applies the exception registry.
-func parityCheck(t *testing.T, r parityRunnable, seen map[string]bool) {
+func parityCheck(t *testing.T, r parityRunnable, seen map[string]bool, budgetWant *parityGateBudgetExpectation) {
 	t.Helper()
 	upstream, kubescape := parityRun(t, r)
+	if budgetWant != nil {
+		require.Equal(t, budgetWant.upstream, upstream.String(), "upstream")
+		require.Equal(t, budgetWant.kubescape, kubescape.String(), "kubescape")
+		require.Equal(t, !budgetWant.withinOnly, upstream.GateBudgetSpent, "upstream's gate budget")
+		if !budgetWant.withinOnly {
+			require.Equal(t, parityErrBudget, kubescape.GateErr, "kubescape must report an exhausted budget")
+		}
+	}
 	id := r.id()
 	exc, known := parityExceptions[id]
 	if known {
@@ -737,16 +745,20 @@ func TestUpstreamParity(t *testing.T) {
 	// that crashes the process.
 	TestUpstreamParityCasesHaveNoVariableCycle(t)
 	runs := parityRunnables(parityAllCases())
+	budgetWants := parityGateBudgetExpectations()
 	seen := make(map[string]bool, len(parityExceptions))
 	ids := make(map[string]bool, len(runs))
 	for _, r := range runs {
 		id := r.id()
 		require.False(t, ids[id], "duplicate parity case %s", id)
 		ids[id] = true
-		t.Run(id, func(t *testing.T) { parityCheck(t, r, seen) })
+		t.Run(id, func(t *testing.T) { parityCheck(t, r, seen, budgetWants[id]) })
 	}
 	for id := range parityExceptions {
 		require.True(t, ids[id], "exception %s names no case", id)
+	}
+	for id := range budgetWants {
+		require.True(t, ids[id], "no gate budget case %s", id)
 	}
 }
 
@@ -942,9 +954,8 @@ func parityUpstreamCost(t *testing.T, exprs ...string) int64 {
 // TestUpstreamParityGateBudgetFixtures pins what the gate budget fixtures are
 // meant to do before their outcomes are compared: that each condition fits the
 // per-call limit, that the conditions together run past the matchConditions
-// budget, and that upstream reaches the outcome the fixture's name claims. A
-// fixture that stopped exhausting the budget would otherwise keep passing as an
-// ordinary skip or match.
+// budget. TestUpstreamParity checks the exact outcomes on both engines so that
+// an ordinary skip or match cannot stand in for budget exhaustion.
 func TestUpstreamParityGateBudgetFixtures(t *testing.T) {
 	costly := parityCostly(parityGateCostlyN)
 	one := parityUpstreamCost(t, costly)
@@ -962,38 +973,27 @@ func TestUpstreamParityGateBudgetFixtures(t *testing.T) {
 	require.LessOrEqual(t, four, limit, "four conditions must still fit, so the fifth is what runs the budget out")
 	require.Greater(t, five, limit, "five conditions must run past the gate budget")
 
-	cases := map[string]parityCase{}
-	for _, c := range parityGateCases() {
-		cases[strings.TrimPrefix(c.ID, parityCatBudget+"/")] = c
-	}
-	for _, tc := range []struct {
-		id         string
-		upstream   string
-		kubescape  string
-		withinOnly bool
-	}{
+}
+
+type parityGateBudgetExpectation struct {
+	upstream   string
+	kubescape  string
+	withinOnly bool
+}
+
+// These assertions run on the same outcomes as the parity comparison.
+func parityGateBudgetExpectations() map[string]*parityGateBudgetExpectation {
+	return map[string]*parityGateBudgetExpectation{
 		// Exhausted under Fail: the matcher fails, and the request is denied.
-		{"gate-budget-exhausted-fail", "gate=gate-error(error:budget) vals=[] deny=true", "gate=gate-error(error:budget) vals=[] deny=false", false},
+		parityCatBudget + "/gate-budget-exhausted-fail@raw": {"gate=gate-error(error:budget) vals=[] deny=true", "gate=gate-error(error:budget) vals=[] deny=false", false},
 		// Exhausted under Ignore: the matcher skips the policy.
-		{"gate-budget-exhausted-ignore", "gate=skipped vals=[] deny=false", "gate=gate-error(error:budget) vals=[] deny=false", false},
+		parityCatBudget + "/gate-budget-exhausted-ignore@raw": {"gate=skipped vals=[] deny=false", "gate=gate-error(error:budget) vals=[] deny=false", false},
 		// A leading false does not stop the later conditions from being
 		// evaluated, so the exhaustion is reported and not the skip.
-		{"gate-budget-false-first", "gate=gate-error(error:budget) vals=[] deny=true", "gate=gate-error(error:budget) vals=[] deny=false", false},
+		parityCatBudget + "/gate-budget-false-first@raw": {"gate=gate-error(error:budget) vals=[] deny=true", "gate=gate-error(error:budget) vals=[] deny=false", false},
 		// The same leading false with the budget intact skips the policy.
-		{"gate-false-first-within-budget", "gate=skipped vals=[] deny=false", "gate=skipped vals=[] deny=false", true},
+		parityCatBudget + "/gate-false-first-within-budget@raw": {"gate=skipped vals=[] deny=false", "gate=skipped vals=[] deny=false", true},
 		// Four conditions fit, so the policy is matched and its validation runs.
-		{"gate-just-within-budget", `gate=matched vals=[deny] deny=true msg[0]="failed expression: false"`, `gate=matched vals=[deny] deny=true msg[0]="failed expression: false"`, true},
-	} {
-		t.Run(tc.id, func(t *testing.T) {
-			c, ok := cases[tc.id]
-			require.True(t, ok, "no gate case %s", tc.id)
-			upstream, kubescape := parityRun(t, parityRunnable{c: c, in: parityRaw})
-			require.Equal(t, tc.upstream, upstream.String(), "upstream")
-			require.Equal(t, tc.kubescape, kubescape.String(), "kubescape")
-			require.Equal(t, !tc.withinOnly, upstream.GateBudgetSpent, "upstream's gate budget")
-			if !tc.withinOnly {
-				require.Equal(t, parityErrBudget, kubescape.GateErr, "kubescape must report an exhausted budget")
-			}
-		})
+		parityCatBudget + "/gate-just-within-budget@raw": {`gate=matched vals=[deny] deny=true msg[0]="failed expression: false"`, `gate=matched vals=[deny] deny=true msg[0]="failed expression: false"`, true},
 	}
 }
