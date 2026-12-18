@@ -2,6 +2,7 @@ package scan
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -999,5 +1000,24 @@ func perContextOutputPath(output, kubeContext string) (string, error) {
 	dir, base := filepath.Split(output)
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
+	// Bound the complete filename component, not just the encoded context.
+	// A 255-byte budget also conservatively bounds Windows UTF-16 components.
+	const maxFilenameBytes = 255
+
+	if len(stem)+1+len(sanitized)+len(ext) > maxFilenameBytes {
+		// Use the original context for a stable, collision-resistant identity.
+		// "%h" cannot occur in a normally encoded context because literal
+		// percent characters are escaped and encoded bytes use hexadecimal.
+		digest := sha256.Sum256([]byte(kubeContext))
+		sanitized = fmt.Sprintf("%%h%x", digest)
+
+		if len(stem)+1+len(sanitized)+len(ext) > maxFilenameBytes {
+			return "", fmt.Errorf(
+				"output filename %q leaves insufficient space for a bounded per-context report filename (maximum %d bytes); use a shorter output basename",
+				base, maxFilenameBytes,
+			)
+		}
+	}
+
 	return filepath.Join(dir, stem+"."+sanitized+ext), nil
 }
