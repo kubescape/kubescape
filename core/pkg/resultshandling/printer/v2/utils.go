@@ -569,14 +569,13 @@ func setPkgNameToScoreMap(matches match.Matches, pkgScores map[string]*imageprin
 
 		severity := ""
 		if m.Vulnerability.Metadata != nil {
-			severity = m.Vulnerability.Metadata.Severity
+			severity = strings.TrimSpace(m.Vulnerability.Metadata.Severity)
+		}
+		if severity != "" {
+			severity = canonicalSeverity(severity)
 		}
 
-		if _, ok := pkgScores[key].MapSeverityToCVEsNumber[severity]; !ok {
-			pkgScores[key].MapSeverityToCVEsNumber[severity] = 1
-		} else {
-			pkgScores[key].MapSeverityToCVEsNumber[severity] += 1
-		}
+		pkgScores[key].MapSeverityToCVEsNumber[severity]++
 
 		pkgScores[key].Score += utils.ImageSeverityToInt(severity)
 	}

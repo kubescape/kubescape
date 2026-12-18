@@ -16,6 +16,7 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/imageprinter"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/utils"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
@@ -1855,4 +1856,32 @@ func BenchmarkEnrichResultWithSeverity_TypedContainers(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = enrichResultWithSeverity(result, summary, resource)
 	}
+}
+
+func TestSetPkgNameToScoreMap_CanonicalizesSeverityKeys(t *testing.T) {
+	matches := match.NewMatches(
+		match.Match{
+			Package:       pkg.Package{ID: "1", Name: "openssl", Version: "3.0.0"},
+			Vulnerability: vulnerability.Vulnerability{Metadata: &vulnerability.Metadata{Severity: "high"}},
+		},
+		match.Match{
+			Package:       pkg.Package{ID: "2", Name: "openssl", Version: "3.0.0"},
+			Vulnerability: vulnerability.Vulnerability{Metadata: &vulnerability.Metadata{Severity: " HIGH "}},
+		},
+		match.Match{
+			Package:       pkg.Package{ID: "3", Name: "openssl", Version: "3.0.0"},
+			Vulnerability: vulnerability.Vulnerability{Metadata: &vulnerability.Metadata{Severity: " unknown "}},
+		},
+	)
+
+	pkgScores := map[string]*imageprinter.PackageScore{}
+	setPkgNameToScoreMap(matches, pkgScores)
+
+	got := pkgScores["openssl@3.0.0"]
+	require.NotNil(t, got)
+	assert.Equal(t, map[string]int{
+		"High":    2,
+		"Unknown": 1,
+	}, got.MapSeverityToCVEsNumber)
+	assert.Equal(t, 2*utils.ImageSeverityToInt("High")+utils.ImageSeverityToInt("Unknown"), got.Score)
 }
