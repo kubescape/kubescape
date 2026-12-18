@@ -1061,6 +1061,18 @@ func TestResourceTableWithoutEvidenceRendersEmptyRemediationCells(t *testing.T) 
 		},
 	}
 
+	// CheckShortTerminalWidth reads the terminal width from stdin. Pin stdin to
+	// os.DevNull so running the test binary in a narrow terminal can't switch
+	// the table to the short layout.
+	devNull, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	stdin := os.Stdin
+	os.Stdin = devNull
+	t.Cleanup(func() {
+		os.Stdin = stdin
+		_ = devNull.Close()
+	})
+
 	for _, showEvidence := range []bool{false, true} {
 		t.Run(fmt.Sprintf("showEvidence=%v", showEvidence), func(t *testing.T) {
 			f, err := os.CreateTemp(t.TempDir(), "resource-table-*.txt")
