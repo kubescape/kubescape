@@ -1,15 +1,14 @@
 package mcpserver
 
 import (
-	"context"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
-	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/prettylogger"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/stretchr/testify/require"
 )
@@ -59,45 +58,42 @@ func TestMCPWorkspaceDriveQualifiedSelection(t *testing.T) {
 	require.Empty(t, workspaceMigrationWarning(runtime.GOOS, workspace))
 }
 
-// Exercise real startup and logging in a subprocess, so its logger
-// configuration does not affect any other package tests. A temp file used as
-// the workspace makes startup stop at directory validation before serving.
+// Exercise real startup and capture its warning with a private logger.
+// Using a temp file as the workspace stops startup at directory validation.
 func TestMCPWorkspaceStartupLogs(t *testing.T) {
-	const fixtureEnv = "KUBESCAPE_TEST_MCP_WORKSPACE_LOG_FIXTURE"
-	if fixture := os.Getenv(fixtureEnv); fixture != "" {
-		logger.InitLogger("pretty")
-		logger.DisableColor(true)
-		require.NoError(t, logger.L().SetLevel("info"))
-		opts := []string{fixture}
-		if os.Getenv("KUBESCAPE_WORKSPACE_DIR") == fixture {
-			opts = nil
-		}
-		err := mcpServerEntrypointForOS(context.Background(), "windows", "stdio", 8080, opts...)
-		require.ErrorContains(t, err, "is not a directory")
-		return
-	}
-
-	p := filepath.Join(t.TempDir(), "workspace-file")
+	dir := t.TempDir()
+	p := filepath.Join(dir, "workspace-file")
 	require.NoError(t, os.WriteFile(p, nil, 0600))
 	volume := filepath.VolumeName(p)
 	if runtime.GOOS == "windows" && (len(volume) != 2 || volume[1] != ':') {
 		t.Skip("drive-letter temp directory required")
 	}
+	// Windows volume-less paths start on the working directory's drive.
+	t.Chdir(dir)
 	fixture := strings.TrimPrefix(p, volume)
 	for _, source := range []string{"flag", "environment"} {
 		t.Run(source, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestMCPWorkspaceStartupLogs$")
-			// On Windows a volume-less path uses the child process's current
-			// drive. Start it on the fixture's drive.
-			cmd.Dir = filepath.Dir(p)
+			opts := []string{fixture}
 			envWorkspace := ""
 			if source == "environment" {
+				opts = nil
 				envWorkspace = fixture
 			}
-			cmd.Env = append(cmd.Environ(), fixtureEnv+"="+fixture, "KUBESCAPE_WORKSPACE_DIR="+envWorkspace)
-			output, err := cmd.CombinedOutput()
-			require.NoError(t, err, "%s", output)
-			t.Logf("startup output:\n%s", output)
+			t.Setenv("KUBESCAPE_WORKSPACE_DIR", envWorkspace)
+
+			logFile, err := os.CreateTemp(t.TempDir(), "startup-log-*")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, logFile.Close()) })
+			startupLogger := prettylogger.NewPrettyLogger()
+			startupLogger.SetWriter(logFile)
+			err = mcpServerEntrypointForOS(t.Context(), startupLogger, "windows", "stdio", 8080, opts...)
+			require.ErrorContains(t, err, "is not a directory")
+
+			_, err = logFile.Seek(0, io.SeekStart)
+			require.NoError(t, err)
+			output, err := io.ReadAll(logFile)
+			require.NoError(t, err)
+			t.Logf("startup output: %q", output)
 			require.Contains(t, string(output), "Windows MCP workspace is root-relative without a drive")
 			require.Contains(t, string(output), "use a drive-qualified absolute path")
 		})
