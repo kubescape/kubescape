@@ -44,13 +44,14 @@ type server struct {
 
 	docs *documentStore
 
-	mu                      sync.Mutex
-	state                   state
-	roots                   []string
-	supportsDocumentChanges bool
-	supportsCreateFile      bool
-	coord                   *coordinator
-	stop                    context.CancelFunc // ends the coordinator
+	mu                            sync.Mutex
+	state                         state
+	roots                         []string
+	supportsDocumentChanges       bool
+	supportsCreateFile            bool
+	supportsResolveCodeActionEdit bool
+	coord                         *coordinator
+	stop                          context.CancelFunc // ends the coordinator
 
 	// life is the context of the session, which carries the client; the
 	// coordinator's lifetime is derived from it, not from a request's.
@@ -83,6 +84,7 @@ var supported = map[string]bool{
 	protocol.MethodTextDocumentDidClose:               true,
 	protocol.MethodTextDocumentHover:                  true,
 	protocol.MethodTextDocumentCodeAction:             true,
+	protocol.MethodCodeActionResolve:                  true,
 	protocol.MethodWorkspaceDidChangeWorkspaceFolders: true,
 	protocol.MethodWorkspaceDidChangeConfiguration:    true,
 	protocol.MethodWorkspaceDidChangeWatchedFiles:     true,
@@ -148,12 +150,14 @@ func (s *server) Initialize(_ context.Context, params *protocol.InitializeParams
 	s.roots = workspaceRoots(params)
 	s.supportsDocumentChanges = clientSupportsDocumentChanges(params)
 	s.supportsCreateFile = clientSupportsCreateFile(params)
+	s.supportsResolveCodeActionEdit = clientSupportsResolveCodeActionEdit(params)
 	s.state = stateStarting
 
 	save := protocol.Boolean(true) // a save is reported, without its text
 	full := protocol.TextDocumentSyncKindFull
 	open := true
 	hover := protocol.Boolean(true)
+	resolveProvider := true
 	foldersSupported := true
 	return &protocol.InitializeResult{
 		Capabilities: protocol.ServerCapabilities{
@@ -168,6 +172,7 @@ func (s *server) Initialize(_ context.Context, params *protocol.InitializeParams
 					codeActionKindQuickFixKubescape,
 					codeActionKindSourceFixAllKubescape,
 				},
+				ResolveProvider: &resolveProvider,
 			},
 			Workspace: &protocol.WorkspaceOptions{
 				WorkspaceFolders: &protocol.WorkspaceFoldersServerCapabilities{
@@ -242,6 +247,23 @@ func (s *server) canCreateFiles() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.supportsCreateFile
+}
+
+func clientSupportsResolveCodeActionEdit(params *protocol.InitializeParams) bool {
+	if params == nil || params.Capabilities.TextDocument == nil || params.Capabilities.TextDocument.CodeAction == nil {
+		return false
+	}
+	ca := params.Capabilities.TextDocument.CodeAction
+	if ca.DataSupport == nil || !*ca.DataSupport {
+		return false
+	}
+	return slices.Contains(ca.ResolveSupport.Properties, "edit")
+}
+
+func (s *server) canResolveCodeActionEdit() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.supportsResolveCodeActionEdit
 }
 
 func (s *server) isExceptionsPath(path string) bool {
