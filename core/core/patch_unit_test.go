@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -236,4 +237,60 @@ func TestBuildPatchedImageName_DigestPinned(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCopaPatch_GracePeriodReturnsEarlyOnCleanupCompletion(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 256)
+				for {
+					if _, err := c.Read(buf); err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	report := `{
+		"matches": [{
+			"vulnerability": {"id": "CVE-2026-0001", "fix": {"state": "fixed", "versions": ["3.0.1"]}},
+			"artifact": {"name": "openssl", "version": "3.0.0", "language": ""}
+		}],
+		"source": {"target": {"architecture": "amd64"}},
+		"distro": {"name": "ubuntu", "version": "24.04"},
+		"descriptor": {"name": "grype"}
+	}`
+	reportPath := filepath.Join(t.TempDir(), "grype.json")
+	require.NoError(t, os.WriteFile(reportPath, []byte(report), 0o600))
+
+	start := time.Now()
+	err = copaPatch(
+		context.Background(),
+		25*time.Millisecond,
+		"tcp://"+ln.Addr().String(),
+		"nginx:latest",
+		reportPath,
+		"nginx:patched",
+		filepath.Join(t.TempDir(), "working"),
+		"image",
+		"",
+		buildkit.Opts{},
+	)
+	elapsed := time.Since(start)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "patch exceeded timeout")
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, elapsed, 400*time.Millisecond, "must not sleep full 1s grace period after cleanup returns")
 }

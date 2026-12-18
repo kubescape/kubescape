@@ -42,7 +42,8 @@ import (
 )
 
 const (
-	copaProduct = "copa"
+	copaProduct           = "copa"
+	copaPatchTimeoutGrace = 1 * time.Second
 )
 
 // onBeforePatchScanInit is an internal test hook invoked right before patch
@@ -298,22 +299,34 @@ func runWithCopaLoggerMuted(debug bool, fn func() error) error {
 // copaPatch is a slightly modified copy of the Patch function from the original "project-copacetic/copacetic" repo
 // https://github.com/project-copacetic/copacetic/blob/main/pkg/patch/patch.go
 func copaPatch(ctx context.Context, timeout time.Duration, buildkitAddr, image, reportFile, patchedImageName, workingFolder string, outputMode, outputPath string, bkOpts buildkit.Opts) error {
+	return runWithTimeoutGrace(ctx, timeout, copaPatchTimeoutGrace, func(timeoutCtx context.Context) error {
+		return patchWithContext(timeoutCtx, buildkitAddr, image, reportFile, patchedImageName, workingFolder, outputMode, outputPath, bkOpts)
+	})
+}
+
+func runWithTimeoutGrace(ctx context.Context, timeout, gracePeriod time.Duration, fn func(context.Context) error) error {
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	ch := make(chan error, 1)
 	go func() {
-		ch <- patchWithContext(timeoutCtx, buildkitAddr, image, reportFile, patchedImageName, workingFolder, outputMode, outputPath, bkOpts)
+		ch <- fn(timeoutCtx)
 	}()
 
 	select {
 	case err := <-ch:
 		return err
 	case <-timeoutCtx.Done():
-		// add a grace period for long running deferred cleanup functions to complete
-		<-time.After(1 * time.Second)
+		// Give deferred cleanup up to gracePeriod to finish, but return immediately if it completes earlier.
+		graceTimer := time.NewTimer(gracePeriod)
+		defer graceTimer.Stop()
 
-		err := fmt.Errorf("patch exceeded timeout %v", timeout)
+		select {
+		case <-ch:
+		case <-graceTimer.C:
+		}
+
+		err := fmt.Errorf("patch exceeded timeout %v: %w", timeout, timeoutCtx.Err())
 		log.Error(err)
 		return err
 	}
