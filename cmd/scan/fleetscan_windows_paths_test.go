@@ -183,6 +183,14 @@ func TestResolvePath_WindowsDifferentDriveRelativePaths(t *testing.T) {
 	otherDrive := otherDriveVolume(dir)
 
 	t.Run("defaults different drive without active cwd to its drive root", func(t *testing.T) {
+		liveDir, err := driveWorkingDir(otherDrive)
+		require.NoError(t, err)
+		assert.True(t, strings.HasPrefix(strings.ToUpper(liveDir), strings.ToUpper(otherDrive+`\`)),
+			"expected real driveWorkingDir(%q) to stay on %s, got %q", otherDrive, otherDrive, liveDir)
+
+		stubDriveWorkingDir(t, map[string]string{
+			otherDrive: otherDrive + `\`,
+		})
 		want := otherDrive + `\` + windowsFleetReportName
 		for _, input := range []string{
 			otherDrive + windowsFleetReportName,
@@ -279,6 +287,9 @@ func TestFleetScan_RejectsWindowsDifferentDriveAndRootedSymlinkFleetReport(t *te
 	otherDrive := otherDriveVolume(dir)
 
 	t.Run("different drive relative does not collide with cwd output", func(t *testing.T) {
+		stubDriveWorkingDir(t, map[string]string{
+			otherDrive: otherDrive + `\`,
+		})
 		err := validateFleetReportPath(
 			otherDrive+windowsFleetReportName,
 			map[string]string{"prod": filepath.Join(dir, windowsFleetReportName)},
@@ -289,6 +300,9 @@ func TestFleetScan_RejectsWindowsDifferentDriveAndRootedSymlinkFleetReport(t *te
 	})
 
 	t.Run("rejects different drive relative colliding with output on that drive", func(t *testing.T) {
+		stubDriveWorkingDir(t, map[string]string{
+			otherDrive: otherDrive + `\`,
+		})
 		ks := &fleetFileWritingKubescape{}
 		scanInfo := cautils.ScanInfo{
 			KubeContexts: []string{"prod", "dev"},
@@ -332,4 +346,23 @@ func TestFleetScan_RejectsWindowsDifferentDriveAndRootedSymlinkFleetReport(t *te
 		require.ErrorContains(t, err, "resolves to the per-context report")
 		assert.Empty(t, ks.callsOutputs)
 	})
+}
+
+func TestExistingFileTarget_RejectsDotDotAfterRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	notADir := filepath.Join(dir, "notadir")
+	target := filepath.Join(dir, windowsFleetReportName)
+	require.NoError(t, os.WriteFile(notADir, []byte("file"), 0o600))
+	require.NoError(t, os.WriteFile(target, []byte("{}"), 0o600))
+
+	viaFile := notADir + string(filepath.Separator) + ".." + string(filepath.Separator) + windowsFleetReportName
+	_, err := resolvePath(viaFile)
+	require.ErrorContains(t, err, "not a directory")
+
+	_, ok := existingFileTarget(viaFile)
+	assert.False(t, ok)
+
+	info, ok := existingFileTarget(target)
+	assert.True(t, ok)
+	assert.NotNil(t, info)
 }

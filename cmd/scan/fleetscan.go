@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -392,6 +393,9 @@ func resolvePath(path string) (string, error) {
 		case ".", "":
 			continue
 		case "..":
+			if info, err := lstatPath(resolved); err == nil && info.Mode().IsRegular() {
+				return "", fmt.Errorf("%q is not a directory", resolved)
+			}
 			resolved = filepath.Dir(resolved)
 			continue
 		}
@@ -484,7 +488,17 @@ func rootOf(path string) string {
 // dangling link, a parent that is not a directory, means the same thing to the
 // identity check: there is no existing file here to compare against.
 func existingFileTarget(path string) (os.FileInfo, bool) {
-	resolved, err := resolvePath(path)
+	var (
+		resolved string
+		err      error
+	)
+	if runtime.GOOS == "windows" {
+		resolved, err = resolvePath(path)
+	} else {
+		// Keep filepath.EvalSymlinks on POSIX so relative lookups continue to
+		// work if an ancestor directory loses search (+x) permission.
+		resolved, err = filepath.EvalSymlinks(path)
+	}
 	if err != nil {
 		return nil, false
 	}
