@@ -1,6 +1,7 @@
 package printer
 
 import (
+	"fmt"
 	"os"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAssistedRemediationPathsToString(t *testing.T) {
@@ -1028,4 +1030,52 @@ func TestResourceTableStripsControlCharacters(t *testing.T) {
 	assert.Contains(t, string(out), "metadata.name (current: a]52;c;ZWNobw==b)")
 	assert.NotContains(t, string(out), "\x1b]")
 	assert.NotContains(t, string(out), "\x07")
+}
+
+// Without --show-evidence the assisted remediation column has no paths to show.
+// Its cells must render empty, not as the "<nil>" of an unset table cell.
+func TestResourceTableWithoutEvidenceRendersEmptyRemediationCells(t *testing.T) {
+	const resourceID = "/apps/v1/prod/Deployment/web"
+	session := cautils.NewOPASessionObjMock()
+	session.AllResources[resourceID] = workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "web", "namespace": "prod"},
+	})
+	session.ResourcesResult[resourceID] = resourcesresults.Result{
+		ResourceID: resourceID,
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+			ControlID: "C-0004",
+			Name:      "Resources memory limit and request",
+			Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name:   "rule-1",
+				Status: "failed",
+				Paths:  []armotypes.PosturePaths{{FixPath: armotypes.FixPath{Path: "spec.template.spec.containers[0].resources.limits.memory", Value: "YOUR_VALUE"}}},
+			}},
+		}},
+	}
+	session.Report.SummaryDetails = reportsummary.SummaryDetails{
+		Controls: reportsummary.ControlSummaries{
+			"C-0004": {ControlID: "C-0004", Name: "Resources memory limit and request", ScoreFactor: 8.0},
+		},
+	}
+
+	for _, showEvidence := range []bool{false, true} {
+		t.Run(fmt.Sprintf("showEvidence=%v", showEvidence), func(t *testing.T) {
+			f, err := os.CreateTemp(t.TempDir(), "resource-table-*.txt")
+			require.NoError(t, err)
+			(&PrettyPrinter{writer: f, showEvidence: showEvidence}).resourceTable(session)
+			require.NoError(t, f.Close())
+			out, err := os.ReadFile(f.Name())
+			require.NoError(t, err)
+
+			assert.Contains(t, string(out), "Assisted remediation")
+			assert.Contains(t, string(out), "Resources memory limit and request")
+			assert.NotContains(t, string(out), "<nil>")
+			if showEvidence {
+				assert.Contains(t, string(out), "spec.template.spec.containers[0].resources.limits.memory=YOUR_VALUE")
+			}
+		})
+	}
 }
