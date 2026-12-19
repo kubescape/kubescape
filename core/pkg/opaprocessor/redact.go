@@ -412,6 +412,12 @@ type argState struct {
 	// pendingUser holds those characters when the next word is the value
 	// of a user flag.
 	pendingUser string
+	// groupDepth counts the ( groups opened by the words so far and not yet
+	// closed, so a ) ending a masked value is kept.
+	groupDepth int
+	// groupOpeners counts the ( opening shell groups at the start of the
+	// word. A quoted or escaped (, or one in an argument of no shell, is text.
+	groupOpeners int
 }
 
 // registryClients log in to a registry with -p as the password, but only in
@@ -502,6 +508,8 @@ func (s *argState) next(word string) {
 	// names no client.
 	if !assignment && !s.sshpassValue {
 		name := word[strings.LastIndex(word, "/")+1:]
+		// A command that opens a group, as (docker login ...), is still named.
+		name = trimOpeners(name, s.groupOpeners)
 		lftpCommandName := false
 		if s.lftpScript && !s.started {
 			// An lftp script groups commands in (), as in (open -u ...),
@@ -574,7 +582,8 @@ func (s *argState) next(word string) {
 	}
 	sshpassOpt, sshpassAttached, sshpassValue := sshpassOption(word)
 	s.sshpassValue = s.sshpassOptions && !wasSSHPassValue && sshpassValue && sshpassAttached == ""
-	if !assignment && word[strings.LastIndex(word, "/")+1:] == "sshpass" {
+	base := trimOpeners(word[strings.LastIndex(word, "/")+1:], s.groupOpeners)
+	if !assignment && base == "sshpass" {
 		s.sshpassOptions = true
 	}
 	// A lone ( opens a group of lftp commands, as in ( open -u ... ), so
@@ -698,7 +707,7 @@ func lftpOption(word string) (option byte, attached string, ok bool) {
 // its end has no value, so it must not mask the first word of the next one.
 // The next command of an lftp script is still an lftp command.
 func (s *argState) newCommand() {
-	*s = argState{lftpScript: s.lftpScript}
+	*s = argState{lftpScript: s.lftpScript, groupDepth: s.groupDepth}
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
@@ -883,16 +892,39 @@ func redactShellState(script string, state argState) string {
 		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
 		}
+		source := script[span[0]:span[1]]
+		// The ( and ) of a group are shell syntax, not part of the word, so
+		// they are read from the source word, where quotes still show.
+		opens, end := groupParens(source)
+		state.groupDepth += opens
+		// The ) closing a group, and a redirection after it, stay as written,
+		// whatever the rest of the word becomes.
+		closing := ""
+		if state.groupDepth > 0 && groupEndPattern.MatchString(source[end:]) {
+			state.groupDepth -= min(strings.Count(source[end:], ")"), state.groupDepth)
+			source, closing = source[:end], source[end:]
+		}
+		// A ) on its own, as in (docker login -p ), is no flag's value.
+		if source == "" {
+			state.newCommand()
+			jsonKey = jsonKeyState(closing, jsonKey)
+			b.WriteString(script[last:span[0]])
+			b.WriteString(closing)
+			last = span[1]
+			continue
+		}
 		// JSON in one word, as in '{"token":"x y"}', is masked as written,
 		// before unquoting drops the quotes that mark it. The client tracking
 		// below still sees the word as written.
-		original := shellUnquote(script[span[0]:span[1]])
-		raw := redactJSONSecrets(script[span[0]:span[1]])
+		original := shellUnquote(source)
+		raw := redactJSONSecrets(source)
 		word := shellUnquote(raw)
+		state.groupOpeners = opens
 		redacted := raw
 		var masked string
 		switch {
-		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
+		// A value such as --abc is told from a flag with the ) after it.
+		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
@@ -932,10 +964,83 @@ func redactShellState(script string, state argState) string {
 		state.next(original)
 		b.WriteString(script[last:span[0]])
 		b.WriteString(redacted)
+		b.WriteString(closing)
 		last = span[1]
+		// The group's command has ended, so nothing is pending after it.
+		if closing != "" {
+			state.newCommand()
+		}
 	}
 	b.WriteString(script[last:])
 	return b.String()
+}
+
+// groupEndPattern matches what may follow the last word of a group: its
+// closing ) and plain redirections, as in )>/dev/null or )2> of )2>&1. A
+// here-string is not one, as its text can be a secret.
+var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?$`)
+
+// groupParens reads a raw shell word for the parentheses of groups. opens
+// counts the ( opening a group at its start, and end is the index of the
+// first ) that closes a group opened before it, or len(raw). A quoted or
+// escaped one is text, and so is one in a substitution, as in $(date).
+func groupParens(raw string) (opens, end int) {
+	leading := 0
+	for leading < len(raw) {
+		if isShellContinuation(raw, leading) {
+			leading += 2
+		} else if raw[leading] == '(' {
+			leading++
+		} else {
+			break
+		}
+	}
+	var open []int
+	var quote byte
+	end = len(raw)
+scan:
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\':
+			i++
+		case isSubstitutionStart(raw, i):
+			i, _ = scanSubstitution(raw, i)
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '(':
+			open = append(open, i)
+		case c == ')':
+			if len(open) == 0 {
+				end = i
+				break scan
+			}
+			open = open[:len(open)-1]
+		}
+	}
+	for _, i := range open {
+		if i < leading {
+			opens++
+		}
+	}
+	return opens, end
+}
+
+// trimOpeners drops at most n group openers from the start of a word, so a
+// quoted ( after them stays part of the name.
+func trimOpeners(name string, n int) string {
+	for ; n > 0 && strings.HasPrefix(name, "("); n-- {
+		name = name[1:]
+	}
+	return name
 }
 
 // shellSeparators end an unquoted shell word: whitespace and the ;, & and |

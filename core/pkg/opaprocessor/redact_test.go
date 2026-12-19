@@ -929,6 +929,25 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 	assert.Equal(t, []string{"XXXXXX", "-Q", "SELECT 1"}, args)
 }
 
+func TestRedactArg_ShellGroupEnd(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{`(docker login -p "$(printf "(")")`, `(docker login -p XXXXXX)`},
+		{"(docker login -p " + fake + ")>/dev/null", "(docker login -p XXXXXX)>/dev/null"},
+		{"(docker login -p " + fake + ")2>&1", "(docker login -p XXXXXX)2>&1"},
+		{"(docker login -p " + fake + ")<<<x", "(docker login -p XXXXXX"},
+		{"(docker login -p )", "(docker login -p )"},
+		{"(docker login -p ) && echo ok", "(docker login -p ) && echo ok"},
+		{"(\\\n(docker login -p " + fake + "))", "(\\\n(docker login -p XXXXXX))"},
+		{"('('docker login -p 8080:80)", "('('docker login -p 8080:80)"},
+		{"(tool --password --" + fake + ")", "(tool --password XXXXXX)"},
+		{"(docker login -p) ; echo ok", "(docker login -p) ; echo ok"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
 func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 	for _, tc := range []struct{ in, want []string }{
 		{
@@ -996,6 +1015,78 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 		{
 			[]string{"podman", "--max-workers", "4", "login", "-u", "ci", "-p" + fake, "quay.io"},
 			[]string{"podman", "--max-workers", "4", "login", "-u", "ci", "-pXXXXXX", "quay.io"},
+		},
+		// A client named right after a ( group opener still logs in, and the
+		// ) that closes the group stays.
+		{
+			[]string{"sh", "-c", "(docker login -p " + fake + " r)"},
+			[]string{"sh", "-c", "(docker login -p XXXXXX r)"},
+		},
+		{
+			[]string{"sh", "-c", "(docker login -u ci -p " + fake + ")"},
+			[]string{"sh", "-c", "(docker login -u ci -p XXXXXX)"},
+		},
+		{
+			[]string{"sh", "-c", "true && (sudo docker login -p " + fake + " r) && echo done"},
+			[]string{"sh", "-c", "true && (sudo docker login -p XXXXXX r) && echo done"},
+		},
+		{
+			[]string{"sh", "-c", "(true && docker login -p " + fake + ")"},
+			[]string{"sh", "-c", "(true && docker login -p XXXXXX)"},
+		},
+		// The ) stays for every way the password is written.
+		{
+			[]string{"sh", "-c", `(docker login -p "` + fake + `")`},
+			[]string{"sh", "-c", "(docker login -p XXXXXX)"},
+		},
+		{
+			[]string{"sh", "-c", "(docker login -p" + fake + ")"},
+			[]string{"sh", "-c", "(docker login -pXXXXXX)"},
+		},
+		{
+			[]string{"sh", "-c", "(docker login --password=" + fake + ")"},
+			[]string{"sh", "-c", "(docker login --password=XXXXXX)"},
+		},
+		// A quoted ) does not close the group.
+		{
+			[]string{"sh", "-c", "(echo ')'; docker login -p " + fake + ")"},
+			[]string{"sh", "-c", "(echo ')'; docker login -p XXXXXX)"},
+		},
+		// sshpass is named right after a group opener too.
+		{
+			[]string{"sh", "-c", "(sshpass -p " + fake + " ssh host)"},
+			[]string{"sh", "-c", "(sshpass -p XXXXXX ssh host)"},
+		},
+		{
+			[]string{"sh", "-c", "(sshpass -p" + fake + " ssh host)"},
+			[]string{"sh", "-c", "(sshpass -pXXXXXX ssh host)"},
+		},
+		// A quoted ( is text, so it names no client.
+		{
+			[]string{"sh", "-c", `echo "(docker" login -p 8080:80`},
+			[]string{"sh", "-c", `echo "(docker" login -p 8080:80`},
+		},
+		{
+			[]string{"sh", "-c", `echo '(docker' login -p 8080:80`},
+			[]string{"sh", "-c", `echo '(docker' login -p 8080:80`},
+		},
+		{
+			[]string{"sh", "-c", `echo \(docker login -p 8080:80`},
+			[]string{"sh", "-c", `echo \(docker login -p 8080:80`},
+		},
+		// A literal (sshpass reads no sshpass options, so curl -u stays masked.
+		{
+			[]string{"curl", "(sshpass", "-P", "-u", "user:" + fake},
+			[]string{"curl", "(sshpass", "-P", "-u", "user:XXXXXX"},
+		},
+		{
+			[]string{"sh", "-c", "curl '(sshpass' -P -u user:" + fake},
+			[]string{"sh", "-c", "curl '(sshpass' -P -u user:XXXXXX"},
+		},
+		// Text that is not a group is left as written.
+		{
+			[]string{"sh", "-c", "echo (docker) login -p 8080:80"},
+			[]string{"sh", "-c", "echo (docker) login -p 8080:80"},
 		},
 		// A registry client run inside a container still logs in.
 		{
