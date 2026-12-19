@@ -95,6 +95,14 @@ func redactionWithinLimits(s string, depth int) bool {
 		f := &stack[len(stack)-1]
 		c := s[i]
 		if f.kind == '`' {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '`' {
+				stack = stack[:len(stack)-1]
+				continue
+			}
 			if f.quote == '\'' {
 				if c == '\'' {
 					f.quote = 0
@@ -103,14 +111,6 @@ func redactionWithinLimits(s string, depth int) bool {
 			}
 			if c == '\'' {
 				f.quote = c
-				continue
-			}
-			if c == '\\' {
-				i++
-				continue
-			}
-			if c == '`' {
-				stack = stack[:len(stack)-1]
 				continue
 			}
 			if c == '$' && i+1 < len(s) && s[i+1] == '(' {

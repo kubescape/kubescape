@@ -895,6 +895,11 @@ func TestRedactionLimitsFailClosed(t *testing.T) {
 		assert.Less(t, elapsed, 2*time.Second)
 	})
 
+	t.Run("substitutions after a quoted apostrophe in backticks are counted", func(t *testing.T) {
+		many := "`echo \"don't\"` " + strings.Repeat("$(echo ok) ", maxRedactionSubstitutions+1)
+		assert.Equal(t, redactedValue, redactArg(many))
+	})
+
 	t.Run("quoted substitution literal inside backticks is not over-masked", func(t *testing.T) {
 		seq := strings.Repeat("`echo '$(foo'` ", maxRedactionDepth+10)
 		assert.Equal(t, seq, redactArg(seq))
