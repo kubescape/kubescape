@@ -92,6 +92,9 @@ func ResolveConfig(flagEndpoint, version string) (Config, error) {
 // or pass an https:// URL to require TLS.
 func parseEndpoint(raw string) (string, bool, error) {
 	if !strings.Contains(raw, "://") {
+		if strings.Contains(raw, "@") {
+			return "", false, fmt.Errorf("invalid --otel-endpoint: credentials are not supported")
+		}
 		if strings.ContainsAny(raw, "/?#") {
 			return "", false, fmt.Errorf("invalid --otel-endpoint %q: expected host:port or a http(s):// URL", raw)
 		}
@@ -103,9 +106,15 @@ func parseEndpoint(raw string) (string, bool, error) {
 
 	parsed, err := url.Parse(raw)
 	if err != nil {
+		if strings.Contains(raw, "@") {
+			return "", false, fmt.Errorf("invalid --otel-endpoint: credentials in URL are not supported")
+		}
 		return "", false, fmt.Errorf("invalid --otel-endpoint %q: %w", raw, err)
 	}
-	if parsed.Host == "" {
+	if parsed.User != nil {
+		return "", false, fmt.Errorf("invalid --otel-endpoint: credentials in URL are not supported")
+	}
+	if parsed.Hostname() == "" {
 		return "", false, fmt.Errorf("invalid --otel-endpoint %q: missing host", raw)
 	}
 	// A URL may leave the port out, but one it names has to be usable. Port is

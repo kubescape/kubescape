@@ -143,6 +143,12 @@ func TestResolveConfigRejectsMalformedEndpoints(t *testing.T) {
 		{name: "empty port in https url", endpoint: "https://localhost:"},
 		{name: "empty port in url with a path", endpoint: "http://localhost:/v1"},
 		{name: "empty port in ipv6 url", endpoint: "http://[::1]:"},
+		{name: "port only in http url", endpoint: "http://:4317"},
+		{name: "port only in https url", endpoint: "https://:4318"},
+		{name: "empty ipv6 brackets in url", endpoint: "http://[]"},
+		{name: "empty ipv6 brackets with port in url", endpoint: "http://[]:4317"},
+		{name: "credentials in http url", endpoint: "http://user:s3cr3t@localhost:4317"},
+		{name: "credentials in bare host port", endpoint: "user:s3cr3t@localhost:4317"},
 	}
 
 	for _, tt := range tests {
@@ -151,6 +157,7 @@ func TestResolveConfigRejectsMalformedEndpoints(t *testing.T) {
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "--otel-endpoint")
+			assert.NotContains(t, err.Error(), "s3cr3t")
 		})
 	}
 }
