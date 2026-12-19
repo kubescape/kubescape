@@ -1306,6 +1306,10 @@ func TestDecryptReportPreservesPlainTextMarkerWithPunctuation(t *testing.T) {
 		"ENC[AES256_GCM, internationalize, v1beta1",
 		"ENC[AES256_GCM, getUserAccountId, value",
 		"ENC[AES256_GCM, getUserAccountID, value",
+		"ENC[AES256_GCM, getUserIdForName, value",
+		"ENC[AES256_GCM, internationalize, localizationteamspublishupdates",
+		// All-letter nonces with a word-like camelCase shape remain ambiguous.
+		"ENC[AES256_GCM, abcdefgHijklmnoP, Zm9v",
 		"ENC[AES256_GCM, Kubernetes API v10, docs",
 		"ENC[AES256_GCM, Kubernetes API v10: docs",
 		"ENC[AES256_GCM, q83vEj RWeJCrze8B, Zm9v",

@@ -1275,7 +1275,8 @@ var (
 	// A nonce of letters only, next to a spaced comma, is read as a word, as in
 	// "INTERNATIONALIZE, localize", unless its casing looks random. CamelCase
 	// words keep their capital letters at word boundaries, not random places,
-	// and a trailing initialism such as ID is allowed when casing changes rarely.
+	// and a trailing initialism such as ID is allowed. Up to four lower-to-upper
+	// transitions stay word-like; more look like random base64.
 	lettersOnly   = regexp.MustCompile(`^[A-Za-z]+$`)
 	camelCaseWord = regexp.MustCompile(`^[A-Z]?[a-z]+(?:[A-Z]+[a-z]+)*(?:[A-Z]+)?$`)
 	spacedComma   = regexp.MustCompile(`[ \t],|,[ \t]`)
@@ -1299,11 +1300,17 @@ func looksLikeRandomNonce(text string) bool {
 	if changes*10 < len(text) {
 		return false
 	}
-	return !camelCaseWord.MatchString(text) || changes > 3
+	return !camelCaseWord.MatchString(text) || changes > 4
 }
 
 func looksRandom(text string) bool {
 	return randomTransitions(text)*10 >= len(text)
+}
+
+func looksLikeCiphertextEnvelope(matched string) bool {
+	matched = strings.TrimSuffix(matched, "]")
+	nonce, body, _ := strings.Cut(matched, ",")
+	return !lettersOnly.MatchString(nonce) || looksLikeRandomNonce(nonce) || looksRandom(body)
 }
 
 func randomTransitions(text string) int {
@@ -1342,9 +1349,10 @@ func compactReportEnvelope(text string) string {
 // since text has spaces between its words. With a space next to the comma, the
 // nonce must either contain a character that is not a letter or use random-like
 // casing. Values with a damaged nonce or body can still look like plain text,
-// and an all-letter nonce in a single case can still read as a word. A split
-// nonce of the exact encoded length can also match when the comma directly
-// joins it to a short body.
+// and an all-letter nonce in a single case or a camelCase-shaped nonce with up
+// to four lower-to-upper transitions can still read as a word. A split nonce
+// of the exact encoded length can also match when the comma directly joins it
+// to a short body.
 func isBareMarker(tail string) bool {
 	if tail == "" {
 		return true
@@ -1353,15 +1361,11 @@ func isBareMarker(tail string) bool {
 		return false
 	}
 	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
-	if envelopeShape.MatchString(compactReportEnvelope(text)) {
+	if matched := envelopeShape.FindString(compactReportEnvelope(text)); matched != "" && looksLikeCiphertextEnvelope(matched) {
 		return false
 	}
-	if compact := strings.Join(strings.Fields(text), ""); envelopeShape.MatchString(compact) {
-		matched := strings.TrimSuffix(envelopeShape.FindString(compact), "]")
-		nonce, body, _ := strings.Cut(matched, ",")
-		if !lettersOnly.MatchString(nonce) || looksLikeRandomNonce(nonce) || looksRandom(body) {
-			return false
-		}
+	if compact := strings.Join(strings.Fields(text), ""); envelopeShape.MatchString(compact) && looksLikeCiphertextEnvelope(envelopeShape.FindString(compact)) {
+		return false
 	}
 	splitNonce := splitNonceCutOffShape.FindStringSubmatch(strings.TrimSpace(tail))
 	if splitNonce != nil && len(strings.Join(strings.Fields(splitNonce[1]), "")) == 16 {
