@@ -1143,7 +1143,16 @@ func redactDBError(err error) error {
 	// and an HTTP/2 header are found before redirectCheckTransport sees a
 	// response. The standard library has no type for them.
 	var headerErr textproto.ProtocolError
-	if errors.As(err, &headerErr) || strings.Contains(err.Error(), "malformed HTTP") || quotedResponseError.MatchString(err.Error()) {
+	if errors.As(err, &headerErr) {
+		return errMalformedDBResponse
+	}
+	// go-getter's own checksum and source errors end with a decoded URL, which
+	// can contain any text, including the words the check below looks for.
+	// Keep their reason and hide the URL before looking at the text.
+	if redacted, ok := redactGetterURLError(err.Error()); ok {
+		return errors.New(redacted)
+	}
+	if strings.Contains(err.Error(), "malformed HTTP") || quotedResponseError.MatchString(err.Error()) {
 		return errMalformedDBResponse
 	}
 	// An error with no cause inside can still name a URL, such as a checksum
@@ -1164,16 +1173,23 @@ var (
 	dbQuotedURLInText = regexp.MustCompile(`(?s)'[A-Za-z][A-Za-z0-9+.-]*://[^']*'|"[A-Za-z][A-Za-z0-9+.-]*://[^"]*"`)
 )
 
-func redactDBURLs(text string) (string, bool) {
-	// go-getter decodes checksum=file: and source URLs before formatting them
-	// at the end of these errors, so decoded spaces or ": " sequences belong
-	// to the URL itself.
+// redactGetterURLError hides the URL at the end of the checksum and source
+// errors of go-getter. It decodes checksum=file: and source URLs before
+// formatting them, so decoded spaces or ": " sequences belong to the URL itself.
+func redactGetterURLError(text string) (string, bool) {
 	for _, prefix := range []string{"no checksum found in: ", "invalid source string: "} {
 		if strings.HasPrefix(text, prefix) {
 			if loc := dbURLScheme.FindStringIndex(text[len(prefix):]); loc != nil {
 				return text[:len(prefix)+loc[0]] + "<url>", true
 			}
 		}
+	}
+	return text, false
+}
+
+func redactDBURLs(text string) (string, bool) {
+	if redacted, ok := redactGetterURLError(text); ok {
+		return redacted, true
 	}
 	if !dbURLScheme.MatchString(text) {
 		return text, false
