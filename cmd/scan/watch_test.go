@@ -1322,6 +1322,46 @@ func TestIsInputErrorRecognizesAnEmptyNamespaceScope(t *testing.T) {
 	assert.False(t, isInputError(errors.New("no resources found to scan")), "only the sentinel is recognized, not its text")
 }
 
+// A kind filter that leaves nothing to scan is an input error as well: adding a
+// manifest of that kind mends it, so the watch outlives the first scan, streamed
+// or not.
+func TestWatchOutlivesAnInitialScanWithoutTheIncludedKinds(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streaming=%t", streaming), func(t *testing.T) {
+			dir := t.TempDir()
+			manifest := filepath.Join(dir, "manifest.yaml")
+			writeFile(t, manifest, "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\nspec:\n  containers:\n  - name: c\n    image: nginx\n")
+			info := localWatchScanInfo(t, dir)
+			info.IncludeKinds = "Deployment"
+			info.EnableStreaming = streaming
+			out, stop := startSecurityWatchOutput(t, info)
+
+			out.waitFor(t, "the watch waits for a change")
+			assert.Contains(t, out.String(), "the kind filter (--include-kinds Deployment) left nothing to evaluate")
+			writeFile(t, manifest, deploymentManifest("prod", false))
+			out.waitFor(t, "Initial scan complete: 1 failing control(s) on 1 resource(s)")
+			writeFile(t, manifest, deploymentManifest("prod", true))
+			out.waitFor(t, "0 new, 1 resolved")
+			require.NoError(t, stop())
+			assert.NotContains(t, out.String(), "the initial scan failed")
+		})
+	}
+}
+
+// Without --watch, a streamed scan whose kind filter matches nothing fails.
+func TestSecurityScanFailsWhenTheIncludedKindsLeaveNothing(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "deployment.yaml"), deploymentManifest("prod", false))
+	info := localWatchScanInfo(t, dir)
+	info.IncludeKinds = "Service"
+	info.EnableStreaming = true
+
+	err := securityScan(*info, core.NewKubescape(context.Background()), readOnlyRootFilesystem)
+
+	require.ErrorIs(t, err, resourcehandler.ErrKindFilterLeftNothing)
+	assert.ErrorContains(t, err, "the kind filter (--include-kinds Service) left nothing to evaluate")
+}
+
 // startSecurityWatchOutput is startSecurityWatch with the command's error output
 // written to the same lines as its output.
 func startSecurityWatchOutput(t *testing.T, info *cautils.ScanInfo) (out *lines, stop func() error) {

@@ -24,6 +24,10 @@ import (
 // can bring a target back into scope, so a watch keeps watching.
 var ErrNamespaceFilterLeftNothing = errors.New("no resources found to scan")
 
+// ErrKindFilterLeftNothing is the same for a scan whose --include-kinds or
+// --exclude-kinds filter leaves out every scan target.
+var ErrKindFilterLeftNothing = errors.New("no resources found to scan")
+
 func CollectResources(ctx context.Context, rsrcHandler IResourceHandler, opaSessionObj *cautils.OPASessionObj, scanInfo *cautils.ScanInfo) error {
 	ctx, span := otel.Tracer("").Start(ctx, "resourcehandler.CollectResources")
 	defer span.End()
@@ -48,26 +52,27 @@ func CollectResources(ctx context.Context, rsrcHandler IResourceHandler, opaSess
 		return getErr
 	}
 
+	return checkScanTargets(scanInfo, resourcesMap, allResources, externalResources, opaSessionObj.KindFilterContext)
+}
+
+// checkScanTargets returns an error when the collected resources hold nothing to
+// scan, naming the filter that left nothing. Without it every control would pass
+// vacuously. The eager path and the streamed file scan share it, so they reject
+// the same input.
+func checkScanTargets(scanInfo *cautils.ScanInfo, k8sResources cautils.K8SResources, allResources map[string]workloadinterface.IMetadata, externalResources cautils.ExternalResources, contextOnly map[string]struct{}) error {
 	// Objects kept only as evaluation context are not scan targets: a run that
 	// collected nothing but those still has nothing to report.
-	scannedResources := len(opaSessionObj.AllResources) - len(opaSessionObj.KindFilterContext)
-	if len(opaSessionObj.K8SResources) == 0 && len(opaSessionObj.ExternalResources) == 0 || scannedResources == 0 {
+	scannedResources := len(allResources) - len(contextOnly)
+	if len(k8sResources) == 0 && len(externalResources) == 0 || scannedResources == 0 {
 		if hint := kindFilterHint(scanInfo); hint != "" {
-			return fmt.Errorf("no resources found to scan: the kind filter (%s) left nothing to evaluate", hint)
+			return fmt.Errorf("%w: the kind filter (%s) left nothing to evaluate", ErrKindFilterLeftNothing, hint)
 		}
 		return fmt.Errorf("no resources found to scan")
 	}
-	if hint := namespaceFilterLeftNothing(scanInfo, opaSessionObj.AllResources, opaSessionObj.KindFilterContext); hint != "" {
-		return namespaceFilterError(hint)
+	if hint := namespaceFilterLeftNothing(scanInfo, allResources, contextOnly); hint != "" {
+		return fmt.Errorf("%w: the namespace filter (%s) left nothing to evaluate", ErrNamespaceFilterLeftNothing, hint)
 	}
-
 	return nil
-}
-
-// namespaceFilterError is the error for a namespace filter, named by hint, that
-// leaves nothing to evaluate.
-func namespaceFilterError(hint string) error {
-	return fmt.Errorf("%w: the namespace filter (%s) left nothing to evaluate", ErrNamespaceFilterLeftNothing, hint)
 }
 
 // namespaceFilterLeftNothing returns the active namespace filter flags when they

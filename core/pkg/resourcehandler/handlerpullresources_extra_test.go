@@ -180,6 +180,11 @@ func TestCollectResources(t *testing.T) {
 				} else {
 					require.NotErrorIs(t, err, ErrNamespaceFilterLeftNothing)
 				}
+				if strings.Contains(tt.wantErr, "kind filter") {
+					require.ErrorIs(t, err, ErrKindFilterLeftNothing)
+				} else {
+					require.NotErrorIs(t, err, ErrKindFilterLeftNothing)
+				}
 			} else {
 				require.NoError(t, err)
 			}
@@ -265,6 +270,56 @@ func TestFileResourceHandlerStreamRejectsNamespaceFilterThatLeavesNothing(t *tes
 				assert.Empty(t, batches)
 				return
 			}
+			require.Empty(t, streamErrs)
+			require.Len(t, batches, 1)
+			assert.Len(t, batches[0].AllResources, 1)
+		})
+	}
+}
+
+// A streamed file scan must reject an input that leaves nothing to scan, as the
+// eager path does, instead of reporting every control as passed.
+func TestFileResourceHandlerStreamRejectsEmptyScan(t *testing.T) {
+	const pod = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: prod\nspec:\n  containers:\n  - name: web\n    image: nginx:1.27\n"
+	const configMap = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: config\n  namespace: prod\n"
+
+	for _, tc := range []struct {
+		name, manifest string
+		include        string
+		exclude        string
+		wantErr        string
+	}{
+		{name: "no included kind matches", manifest: pod, include: "Service", wantErr: "no resources found to scan: the kind filter (--include-kinds Service) left nothing to evaluate"},
+		{name: "every kind is excluded", manifest: pod, exclude: "Pod", wantErr: "no resources found to scan: the kind filter (--exclude-kinds Pod) left nothing to evaluate"},
+		{name: "no resource a control reads", manifest: configMap, wantErr: "no resources found to scan"},
+		{name: "included kind matches", manifest: pod, include: "Pod"},
+		{name: "no filter", manifest: pod},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifestPath := filepath.Join(t.TempDir(), "manifest.yaml")
+			require.NoError(t, os.WriteFile(manifestPath, []byte(tc.manifest), 0o600))
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{manifestPath}, IncludeKinds: tc.include, ExcludeKinds: tc.exclude}
+			newSession := func() *cautils.OPASessionObj {
+				framework := *mockFramework("test-framework", []reporthandling.Control{
+					mockControl("test-control", []reporthandling.PolicyRule{
+						mockRule("test-rule", []reporthandling.RuleMatchObjects{{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}}}, ""),
+					}),
+				})
+				return cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, scanInfo, nil)
+			}
+
+			eagerErr := CollectResources(context.Background(), NewFileResourceHandler(), newSession(), scanInfo)
+			batchChan, errChan, _, err := NewFileResourceHandler().StreamResourcesBatches(context.Background(), newSession(), scanInfo)
+			batches, streamErrs := drainFileResourceStream(batchChan, errChan, err)
+
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				require.EqualError(t, eagerErr, tc.wantErr, "both paths reject the same input")
+				assert.Equal(t, tc.include+tc.exclude != "", errors.Is(err, ErrKindFilterLeftNothing))
+				assert.Empty(t, batches)
+				return
+			}
+			require.NoError(t, eagerErr)
 			require.Empty(t, streamErrs)
 			require.Len(t, batches, 1)
 			assert.Len(t, batches[0].AllResources, 1)
