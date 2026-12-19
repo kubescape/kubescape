@@ -997,6 +997,20 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 			[]string{"docker", "run", "-e", "A=1", "alpine", "docker", "login", "-p", fake, "registry"},
 			[]string{"docker", "run", "-e", "A=1", "alpine", "docker", "login", "-p", "XXXXXX", "registry"},
 		},
+		// A run option can end a group of short options.
+		{
+			[]string{"docker", "run", "-ite", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "-ite", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+		},
+		// Words after the image are not run options.
+		{
+			[]string{"docker", "run", "alpine", "xargs", "-p", "docker", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "alpine", "xargs", "-p", "docker", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"sh", "-c", "docker run --rm alpine xargs -p docker login -p " + fake + " registry"},
+			[]string{"sh", "-c", "docker run --rm alpine xargs -p docker login -p XXXXXX registry"},
+		},
 		{
 			[]string{"sudo", "-u", "root", "docker", "login", "-p", fake, "registry"},
 			[]string{"sudo", "-u", "root", "docker", "login", "-p", "XXXXXX", "registry"},

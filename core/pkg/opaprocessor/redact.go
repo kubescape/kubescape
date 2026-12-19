@@ -294,10 +294,10 @@ type argState struct {
 	// comes first, as run in docker run --name login, and registryValue when
 	// the word before was a global option that takes a value, as --context.
 	registry, registryOther, registryValue bool
-	// runValue is set when the word before was an option of a container
-	// run that takes a value, as in the -e of an env option, so that word
-	// is not a registry client.
-	runValue bool
+	// runOptions is set while reading the options of a container run, before
+	// its image, and runValue when the word before was one of them that
+	// takes a value, as -e, so that word is not a registry client.
+	runOptions, runValue bool
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
@@ -363,6 +363,23 @@ var runValueOptions = map[string]struct{}{
 	"--tmpfs": {}, "--restart": {}, "--pull": {}, "--memory": {}, "-m": {}, "--cpus": {},
 }
 
+// takesRunValue reports whether word is a run option that takes the next
+// word as its value, alone or ending a group of short options, such as -ite.
+func takesRunValue(word string) bool {
+	if _, ok := runValueOptions[word]; ok {
+		return true
+	}
+	if len(word) < 3 || word[0] != '-' || word[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(word); i++ {
+		if _, ok := runValueOptions["-"+word[i:i+1]]; ok {
+			return i == len(word)-1
+		}
+	}
+	return false
+}
+
 // takesNextValue reports whether a group of short options, such as -Dc,
 // takes the next word as a value. It reads the group left to right and stops
 // at the first option that takes a value: in -cproduction the rest is -c's
@@ -403,11 +420,13 @@ func (s *argState) next(word string) {
 	_, valueOption := registryValueOptions[word]
 	valueOption = valueOption || takesNextValue(word)
 	s.registryValue = valueOption && !registryValue
-	// Only after the subcommand of a registry client can a word be the value
-	// of a run option.
 	runValue := s.runValue
-	_, runOption := runValueOptions[word]
-	s.runValue = s.registry && s.registryOther && runOption && !runValue
+	s.runValue = s.runOptions && !runValue && takesRunValue(word)
+	// The first word that is neither an option nor the value of one is the
+	// image: the words after it are its own command, as in xargs -p.
+	if s.runOptions && !runValue && !registryValue && !strings.HasPrefix(word, "-") {
+		s.runOptions = false
+	}
 	// The value of an sshpass option, as the password in sshpass -p mysql,
 	// names no client.
 	if !assignment && !s.sshpassValue {
@@ -458,7 +477,9 @@ func (s *argState) next(word string) {
 		}
 		switch _, client := registryClients[name]; {
 		case client && !registryValue && !runValue:
-			s.registry, s.registryOther = true, false
+			s.registry, s.registryOther, s.runOptions = true, false, false
+		case s.registry && !registryValue && !runValue && (name == "run" || name == "create" || name == "exec"):
+			s.registryOther, s.runOptions = true, true
 		case !s.registry || s.registryOther || registryValue || strings.HasPrefix(word, "-"):
 		case name == "login":
 			if s.passwordFlags == nil {
