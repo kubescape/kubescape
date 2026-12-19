@@ -390,10 +390,20 @@ type argState struct {
 	// groupedFlags are those password flags of the clients seen so far
 	// that their getopt also reads within a group of options.
 	groupedFlags []passwordFlag
-	// git is set once the command names git, and named when its first word
-	// is not an option, so a -c value is read as git's or as a script. Args
-	// that start with an option are run by the image's entrypoint.
+	// git is set when the command itself (directly or behind wrappers) is git,
+	// and named when a command name was seen rather than args starting with an
+	// option (an image entrypoint), so a -c value is read as git's or as a
+	// script.
 	git, named bool
+	// Command-ownership state through wrappers (env, sudo, exec, nice, etc.) so
+	// wrapper option operands such as "env -u git" do not claim command
+	// ownership while wrapped git commands such as "env -u VAR git -c ..." do.
+	commandResolved bool
+	wrapper         string
+	wrapperValue    bool
+	wrapperOptsEnd  bool
+	wrapperSkip     int
+	kubectl         bool
 	// lftpScript is set while reading the commands given to lftp -c or -e,
 	// where open -u takes user,password like lftp -u does. It lasts across
 	// the commands of the script.
@@ -484,6 +494,155 @@ var wrapperCommands = map[string]struct{}{
 	"xargs": {},
 }
 
+// wrapperSpec describes how a command wrapper parses its own options and
+// operands before executing the wrapped command.
+type wrapperSpec struct {
+	shortValueOpts     string
+	longValueOpts      map[string]struct{}
+	acceptsAssignments bool
+	noOptions          bool
+	positional         int
+}
+
+var commandWrappers = map[string]wrapperSpec{
+	"env": {
+		shortValueOpts: "uCSa",
+		longValueOpts: map[string]struct{}{
+			"--unset": {}, "--chdir": {}, "--split-string": {}, "--argv0": {},
+			"--block-signal": {}, "--default-signal": {}, "--ignore-signal": {},
+		},
+		acceptsAssignments: true,
+	},
+	"sudo": {
+		shortValueOpts: "CDRTUacghprtu",
+		longValueOpts: map[string]struct{}{
+			"--user": {}, "--group": {}, "--host": {}, "--prompt": {},
+			"--chdir": {}, "--chroot": {}, "--close-from": {}, "--command-timeout": {},
+			"--login-class": {}, "--other-user": {}, "--role": {}, "--type": {},
+		},
+		acceptsAssignments: true,
+	},
+	"exec": {
+		shortValueOpts: "a",
+	},
+	"nice": {
+		shortValueOpts: "n",
+		longValueOpts:  map[string]struct{}{"--adjustment": {}},
+	},
+	"nohup": {},
+	"xargs": {
+		shortValueOpts: "EILPRSadns",
+		longValueOpts: map[string]struct{}{
+			"--arg-file": {}, "--delimiter": {}, "--eof": {}, "--replace": {},
+			"--max-lines": {}, "--max-args": {}, "--max-procs": {}, "--max-chars": {},
+		},
+	},
+	"sshpass": {
+		shortValueOpts: "fdpP",
+	},
+	"timeout": {
+		shortValueOpts: "ks",
+		longValueOpts:  map[string]struct{}{"--kill-after": {}, "--signal": {}},
+		positional:     1,
+	},
+	"stdbuf": {
+		shortValueOpts: "ioe",
+		longValueOpts:  map[string]struct{}{"--input": {}, "--output": {}, "--error": {}},
+	},
+	"chroot": {
+		longValueOpts: map[string]struct{}{"--userspec": {}, "--groups": {}},
+		positional:    1,
+	},
+	"time":    {},
+	"command": {},
+	"builtin": {},
+	"if":      {noOptions: true},
+	"then":    {noOptions: true},
+	"elif":    {noOptions: true},
+	"else":    {noOptions: true},
+	"do":      {noOptions: true},
+	"while":   {noOptions: true},
+	"until":   {noOptions: true},
+	"!":       {noOptions: true},
+}
+
+func wrapperTakesNextValue(spec wrapperSpec, word string) bool {
+	if !strings.HasPrefix(word, "-") || word == "-" || word == "--" {
+		return false
+	}
+	if strings.HasPrefix(word, "--") {
+		if strings.Contains(word, "=") {
+			return false
+		}
+		_, ok := spec.longValueOpts[word]
+		return ok
+	}
+	for i := 1; i < len(word); i++ {
+		if strings.IndexByte(spec.shortValueOpts, word[i]) >= 0 {
+			return i == len(word)-1
+		}
+	}
+	return false
+}
+
+func (s *argState) advanceCommand(word, name string, assignment bool) {
+	if s.commandResolved {
+		if s.kubectl && word == "--" {
+			s.commandResolved = false
+			s.kubectl = false
+			s.git = false
+		}
+		return
+	}
+	if s.wrapper != "" {
+		if s.wrapperValue {
+			s.wrapperValue = false
+			return
+		}
+		spec := commandWrappers[s.wrapper]
+		if !s.wrapperOptsEnd {
+			if word == "--" {
+				s.wrapperOptsEnd = true
+				return
+			}
+			if !spec.noOptions && strings.HasPrefix(word, "-") {
+				if wrapperTakesNextValue(spec, word) {
+					s.wrapperValue = true
+				}
+				return
+			}
+		}
+		if assignment && spec.acceptsAssignments {
+			return
+		}
+		if s.wrapperSkip > 0 {
+			s.wrapperSkip--
+			s.wrapperOptsEnd = true
+			return
+		}
+		s.wrapper = ""
+		s.wrapperOptsEnd = false
+	} else {
+		if assignment {
+			return
+		}
+		if strings.HasPrefix(word, "-") {
+			s.commandResolved = true
+			return
+		}
+	}
+
+	s.named = true
+	if spec, ok := commandWrappers[name]; ok {
+		s.wrapper = name
+		s.wrapperSkip = spec.positional
+		return
+	}
+	s.commandResolved = true
+	s.git = name == "git"
+	s.kubectl = name == "kubectl"
+}
+
 func (s *argState) next(word string) {
 	assignment := isAssignment(word)
 	afterWrapper := s.afterWrapper
@@ -498,6 +657,12 @@ func (s *argState) next(word string) {
 	_, valueOption := registryValueOptions[word]
 	valueOption = valueOption || takesNextValue(word)
 	s.registryValue = valueOption && !registryValue
+	// A lone ( opens a group of lftp commands, as in ( open -u ... ), so
+	// the word after it still names the command.
+	lftpGroup := s.lftpScript && !s.started && word != "" && strings.Trim(word, "(") == ""
+	if !lftpGroup {
+		s.advanceCommand(word, word[strings.LastIndex(word, "/")+1:], assignment)
+	}
 	// The value of an sshpass option, as the password in sshpass -p mysql,
 	// names no client.
 	if !assignment && !s.sshpassValue {
@@ -509,10 +674,6 @@ func (s *argState) next(word string) {
 			// the first word of a command names it: in echo open -u a,b,
 			// open is text.
 			name, lftpCommandName = lftpCommand(strings.TrimLeft(name, "("))
-		}
-		s.git = s.git || name == "git"
-		if !s.started {
-			s.named = !strings.HasPrefix(word, "-")
 		}
 		switch name {
 		case "open", "connect":
@@ -577,9 +738,6 @@ func (s *argState) next(word string) {
 	if !assignment && word[strings.LastIndex(word, "/")+1:] == "sshpass" {
 		s.sshpassOptions = true
 	}
-	// A lone ( opens a group of lftp commands, as in ( open -u ... ), so
-	// the word after it still names the command.
-	lftpGroup := s.lftpScript && !s.started && word != "" && strings.Trim(word, "(") == ""
 	s.started = !lftpGroup && (s.started || strings.HasPrefix(word, "-") || !assignment)
 	_, clientPassword := s.passwordFlags[word]
 	for _, pf := range s.groupedFlags {

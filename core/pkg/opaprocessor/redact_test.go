@@ -218,15 +218,107 @@ func TestRedactCommandLine_GitConfigHeader(t *testing.T) {
 			[]string{"sh", "-c", "a.b=Authorization: --token " + fake},
 			[]string{"sh", "-c", "a.b=Authorization: --token XXXXXX"},
 		},
-		// A script that only looks like a key keeps its secrets masked, when
-		// git is only a wrapper's option value or the entrypoint is a shell.
+		// When git is only a wrapper option operand or non-command argument,
+		// the later shell command keeps its script evidence while still masking
+		// secrets; an args-only entrypoint without a command name still masks
+		// both forms.
 		{
 			[]string{"sudo", "-u", "git", "sh", "-c", "x. --token " + fake + " a.b=Authorization: x"},
-			[]string{"sudo", "-u", "git", "sh", "-c", "x. --token XXXXXX a.b=Authorization: XXXXXX"},
+			[]string{"sudo", "-u", "git", "sh", "-c", "x. --token XXXXXX a.b=Authorization: x"},
 		},
 		{
 			[]string{"-c", "x. --token " + fake + " a.b=Authorization: x"},
 			[]string{"-c", "x. --token XXXXXX a.b=Authorization: XXXXXX"},
+		},
+		{
+			[]string{"env", "-u", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"env", "-u", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"env", "--unset", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"env", "--unset", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"env", "-iu", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"env", "-iu", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"sudo", "-u", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"sudo", "-u", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"sudo", "-u", "root", "env", "-u", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"sudo", "-u", "root", "env", "-u", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"exec", "-a", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"exec", "-a", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"xargs", "-I", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"xargs", "-I", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"sshpass", "-p", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"sshpass", "-p", "XXXXXX", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"kubectl", "exec", "pod", "-c", "git", "--", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"kubectl", "exec", "pod", "-c", "git", "--", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"app", "--tool", "git", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"app", "--tool", "git", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"sh", "-c", "env -u git sh -c 'a.b=Authorization: --token " + fake + "'"},
+			[]string{"sh", "-c", "env -u git sh -c 'a.b=Authorization: --token XXXXXX'"},
+		},
+		// Wrapped Git invocations and args-only Git entrypoints still redact
+		// secret headers in -c config values.
+		{
+			[]string{"env", "-u", "VAR", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-u", "VAR", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-i", "-u", "VAR", "FOO=bar", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-i", "-u", "VAR", "FOO=bar", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-u", "VAR", "--", "/usr/bin/git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-u", "VAR", "--", "/usr/bin/git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"sudo", "-u", "git", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"sudo", "-u", "git", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"sudo", "-u", "root", "env", "-u", "VAR", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"sudo", "-u", "root", "env", "-u", "VAR", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"nice", "-n", "10", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"nice", "-n", "10", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"timeout", "-k", "5", "30", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"timeout", "-k", "5", "30", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"kubectl", "exec", "pod", "-c", "app", "--", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"kubectl", "exec", "pod", "-c", "app", "--", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"sh", "-c", "env -u VAR git -c 'http.extraheader=Authorization: Bearer " + fake + "' fetch"},
+			[]string{"sh", "-c", "env -u VAR git -c 'http.extraheader=Authorization: XXXXXX' fetch"},
+		},
+		{
+			[]string{"sh", "-c", "if env -u VAR git -c 'http.extraheader=Authorization: Bearer " + fake + "' fetch; then echo ok; fi"},
+			[]string{"sh", "-c", "if env -u VAR git -c 'http.extraheader=Authorization: XXXXXX' fetch; then echo ok; fi"},
+		},
+		{
+			[]string{"FOO=bar", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"FOO=bar", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
 		},
 		// An = inside a URL password does not end a key.
 		{
@@ -244,8 +336,10 @@ func TestRedactCommandLine_GitConfigHeader(t *testing.T) {
 			[]string{"mysql", "-c", "-pXXXXXX", "db"},
 		},
 	} {
-		redactCommandLine(tc.in)
-		assert.Equal(t, tc.want, tc.in)
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
 	}
 }
 
