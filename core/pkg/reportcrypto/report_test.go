@@ -311,6 +311,11 @@ func TestDecryptReportRejectsLeftoverCiphertext(t *testing.T) {
 			value: "ENC[AES256_GCM, qRxvEjRWeJCrzeKB, Zm9v",
 		},
 		{
+			name:  "truncated ciphertext with a random camel-shaped all-letter nonce",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, rQvtEsmWkJdnqbPa, Zm9v",
+		},
+		{
 			name:  "truncated ciphertext with a tab in the nonce",
 			field: "futureEncryptedField",
 			value: "ENC[AES256_GCM, q83vEj\tRWeJCrze8B,Zm9",
@@ -1248,6 +1253,7 @@ func TestHasReportCiphertextRejectsDamagedValuesAfterPlainText(t *testing.T) {
 		{"cut off with spaces around the comma", " " + nonce + " , Zm9v"},
 		{"all-letter nonce with a spaced comma", " qRxvEjRWeJCrzeKB, Zm9v"},
 		{"all-letter nonce with spaces around the comma", " qRxvEjRWeJCrzeKB , Zm9v"},
+		{"random camel-shaped all-letter nonce with a spaced comma", " rQvtEsmWkJdnqbPa, Zm9v"},
 		{"space-wrapped ciphertext", " " + nonce + ",Zm9v YmFyMTIzNDU2Nzg5MGFiY2RlZg==]"},
 		{"space-wrapped ciphertext with trailing text", " abcdefghijklmnop,Zm9v YmFyMTIzNDU2Nzg5MGFiY2RlZg==]" + strings.Repeat("x", 200)},
 		{"wrapped and cut off, lowercase nonce", "\nabcdefgh\nijklmnop,Zm9v"},
@@ -1299,6 +1305,7 @@ func TestDecryptReportPreservesPlainTextMarkerWithPunctuation(t *testing.T) {
 		"ENC[AES256_GCM, internationalize, localization teams publish updates",
 		"ENC[AES256_GCM, internationalize, v1beta1",
 		"ENC[AES256_GCM, getUserAccountId, value",
+		"ENC[AES256_GCM, getUserAccountID, value",
 		"ENC[AES256_GCM, Kubernetes API v10, docs",
 		"ENC[AES256_GCM, Kubernetes API v10: docs",
 		"ENC[AES256_GCM, q83vEj RWeJCrze8B, Zm9v",

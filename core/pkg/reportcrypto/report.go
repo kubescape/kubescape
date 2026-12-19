@@ -1274,9 +1274,10 @@ var (
 	cutOffShape = regexp.MustCompile(`^([A-Za-z0-9+/]{16})[ \t]*,[ \t]*([A-Za-z0-9+/]+={0,2})(?:\]|$)`)
 	// A nonce of letters only, next to a spaced comma, is read as a word, as in
 	// "INTERNATIONALIZE, localize", unless its casing looks random. CamelCase
-	// words keep their capital letters at word boundaries, not random places.
+	// words keep their capital letters at word boundaries, not random places,
+	// and a trailing initialism such as ID is allowed when casing changes rarely.
 	lettersOnly   = regexp.MustCompile(`^[A-Za-z]+$`)
-	camelCaseWord = regexp.MustCompile(`^[A-Z]?[a-z]+(?:[A-Z][a-z]+)+$`)
+	camelCaseWord = regexp.MustCompile(`^[A-Z]?[a-z]+(?:[A-Z]+[a-z]+)*(?:[A-Z]+)?$`)
 	spacedComma   = regexp.MustCompile(`[ \t],|,[ \t]`)
 
 	// splitNonceCutOffShape requires an internal space or tab in the nonce,
@@ -1294,10 +1295,18 @@ var (
 // words it is rare for a capital to follow a small letter, or for a letter and a
 // digit to meet. In random base64 it happens every two or three characters.
 func looksLikeRandomNonce(text string) bool {
-	return looksRandom(text) && !camelCaseWord.MatchString(text)
+	changes := randomTransitions(text)
+	if changes*10 < len(text) {
+		return false
+	}
+	return !camelCaseWord.MatchString(text) || changes > 3
 }
 
 func looksRandom(text string) bool {
+	return randomTransitions(text)*10 >= len(text)
+}
+
+func randomTransitions(text string) int {
 	isLower := func(c byte) bool { return c >= 'a' && c <= 'z' }
 	isUpper := func(c byte) bool { return c >= 'A' && c <= 'Z' }
 	isDigit := func(c byte) bool { return c >= '0' && c <= '9' }
@@ -1310,7 +1319,7 @@ func looksRandom(text string) bool {
 			changes++
 		}
 	}
-	return changes*10 >= len(text)
+	return changes
 }
 
 // compactReportEnvelope removes line breaks and whitespace around an
