@@ -44,6 +44,7 @@ const (
 var (
 	errCannotCreateExceptionsFile    = errors.New("client does not support creating exceptions file")
 	errClosedExistingRequiresVersion = errors.New("existing exceptions file requires an open document with documentChanges support")
+	errExceptionsFileAppeared        = errors.New("exceptions file was created while it was being read")
 )
 
 type excludeCapabilities struct {
@@ -292,7 +293,7 @@ func loadExceptionsSnapshot(
 			hasUTF8BOM = diskBOM || open.exceptionsUTF8BOM
 		}
 	} else {
-		data, err := getter.ReadPolicyFile(exceptionsPath)
+		data, err := readPolicyFile(exceptionsPath)
 		if err == nil {
 			isUTF16 := hasUTF16BOM(data)
 			var decoded []byte
@@ -315,9 +316,8 @@ func loadExceptionsSnapshot(
 			targetURI = uriFromPath(exceptionsPath)
 			exists = true
 		} else if errors.Is(err, os.ErrNotExist) {
-			if _, lstatErr := os.Lstat(exceptionsPath); !errors.Is(lstatErr, os.ErrNotExist) {
-				// Broken symlink: do not offer CreateFile over an existing link.
-				return exceptionsSnapshot{}, errors.New("exceptions path is an existing dangling symlink")
+			if err := checkExceptionsPathMissing(exceptionsPath); err != nil {
+				return exceptionsSnapshot{}, err
 			}
 			if !useDocChanges || !supportsCreate {
 				return exceptionsSnapshot{}, errCannotCreateExceptionsFile
@@ -340,6 +340,28 @@ func loadExceptionsSnapshot(
 		version:   version,
 		exists:    exists,
 	}, nil
+}
+
+// readPolicyFile is a variable so that tests can create the exceptions file
+// right after it was found missing.
+var readPolicyFile = getter.ReadPolicyFile
+
+// checkExceptionsPathMissing confirms that nothing exists at a path that the
+// exceptions file could not be read from, so that CreateFile can be offered.
+func checkExceptionsPathMissing(exceptionsPath string) error {
+	info, err := os.Lstat(exceptionsPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case info.Mode()&os.ModeSymlink != 0:
+		// Broken symlink: do not offer CreateFile over an existing link.
+		return errors.New("exceptions path is an existing dangling symlink")
+	default:
+		// Another writer created the file after the read found it missing.
+		return errExceptionsFileAppeared
+	}
 }
 
 func computeFreshExcludeEdit(
@@ -418,9 +440,10 @@ func (s *server) CodeActionResolve(_ context.Context, params *protocol.CodeActio
 	if !added {
 		return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, "finding is already excluded")
 	}
+	// Resolution only fills in the edit; the client's other properties, data
+	// included, stay as they were.
 	resolved := *params
 	resolved.Edit = edit
-	resolved.Data = nil
 	return &resolved, nil
 }
 
