@@ -147,6 +147,11 @@ func resourceNames(obj map[string]any, gv schema.GroupVersion, kind string) []st
 	if plural, ok := annotatedPlural(obj); ok {
 		return []string{plural}
 	}
+	return guessedResourceNames(gv, kind)
+}
+
+// guessedResourceNames is resourceNames without the annotation.
+func guessedResourceNames(gv schema.GroupVersion, kind string) []string {
 	guessed, singular := meta.UnsafeGuessKindToResource(gv.WithKind(kind))
 	if guessed.Resource == singular.Resource {
 		return []string{guessed.Resource} // kind is already plural (Endpoints)
