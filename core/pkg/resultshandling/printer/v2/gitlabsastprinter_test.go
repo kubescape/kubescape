@@ -956,6 +956,16 @@ func TestToGitLabImageVulnerability_NormalizedSeverityInDescription(t *testing.T
 				Version:  "3.0.0",
 				Severity: tt.rawSeverity,
 			})
+			b, err := json.MarshalIndent(struct {
+				Severity    string `json:"severity"`
+				Description string `json:"description"`
+			}{
+				Severity:    vuln.Severity,
+				Description: vuln.Description,
+			}, "", "  ")
+			require.NoError(t, err)
+			t.Logf("generated JSON fields:\n%s", b)
+
 			assert.Equal(t, tt.wantSeverity, vuln.Severity)
 			assert.Equal(t,
 				fmt.Sprintf("Package openssl version 3.0.0 is affected by CVE-2026-1001 (severity: %s). Scanned platform: linux/amd64. No fix is currently available.", tt.wantSeverity),
