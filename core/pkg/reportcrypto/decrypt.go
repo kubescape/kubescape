@@ -749,7 +749,8 @@ func decryptIfEncrypted(value string, dek *ReportKey) (string, error) {
 	return dek.DecryptString(trimmed)
 }
 
-// DecryptResourceLabels restores encrypted resource label values.
+// DecryptResourceLabels restores encrypted resource label values, in metadata
+// and in the pod template of a workload.
 //
 // Every label value is passed through decryptIfEncrypted, which leaves
 // plaintext values unchanged while restoring encrypted values.
@@ -764,12 +765,7 @@ func DecryptResourceLabels(resource workloadinterface.IMetadata, dek *ReportKey)
 		return nil
 	}
 
-	labels := bw.GetLabels()
-	if len(labels) == 0 {
-		return nil
-	}
-
-	for key, value := range labels {
+	for key, value := range bw.GetLabels() {
 		if value == "" {
 			continue
 		}
@@ -790,6 +786,24 @@ func DecryptResourceLabels(resource workloadinterface.IMetadata, dek *ReportKey)
 			key,
 			decryptedValue,
 		)
+	}
+
+	// --encrypt also encrypts the copied labels in a pod template. A Pod keeps
+	// its labels in metadata only.
+	object := bw.GetObject()
+	if object == nil || len(workloadinterface.PodMetadata(bw.GetKind())) <= 1 {
+		return nil
+	}
+	template := workloadinterface.NewWorkloadObj(object)
+	for key, value := range template.GetPodLabels() {
+		if value == "" {
+			continue
+		}
+		decryptedValue, err := decryptIfEncrypted(value, dek)
+		if err != nil {
+			return fmt.Errorf("failed to decrypt pod template label %q: %w", key, err)
+		}
+		template.SetPodLabel(key, decryptedValue)
 	}
 
 	return nil

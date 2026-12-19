@@ -1214,7 +1214,18 @@ func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy 
 	}
 
 	labels := bw.GetLabels()
-	if len(labels) == 0 {
+
+	// A pod template usually repeats the same labels, and the report includes
+	// the resource object, so transform the selected keys there too. A Pod
+	// keeps its labels in metadata only, which is already covered.
+	var template *workloadinterface.Workload
+	var podLabels map[string]string
+	if object := bw.GetObject(); object != nil && len(workloadinterface.PodMetadata(bw.GetKind())) > 1 {
+		template = workloadinterface.NewWorkloadObj(object)
+		podLabels = template.GetPodLabels()
+	}
+
+	if len(labels) == 0 && len(podLabels) == 0 {
 		return nil
 	}
 
@@ -1234,6 +1245,13 @@ func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy 
 				key,
 				transformedValue,
 			)
+		}
+		if val, exists := podLabels[key]; exists && val != "" {
+			transformedValue, err := transformValue(transformer, "lbl", val)
+			if err != nil {
+				return err
+			}
+			template.SetPodLabel(key, transformedValue)
 		}
 	}
 

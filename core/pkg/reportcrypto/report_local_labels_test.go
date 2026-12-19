@@ -31,6 +31,11 @@ func localLabelsSession(t *testing.T) (*resultshandling.ResultsHandler, string) 
 			"namespace": "default",
 			"labels":    map[string]any{"team": "payments", "tier": "web"},
 		},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{"labels": map[string]any{"team": "payments"}},
+			},
+		},
 	})
 	require.NotNil(t, local)
 	id := local.GetID()
@@ -60,7 +65,8 @@ func copiedLabels(t *testing.T, reportJSON []byte) map[string]any {
 }
 
 // --hide must not leave a copied label value of a resource scanned from a file
-// in plain text, neither in resourceLabels nor in the resource object.
+// in plain text, neither in resourceLabels nor in the resource object and its
+// pod template.
 func TestHiddenReportProtectsCopiedLabelsOfLocalWorkloads(t *testing.T) {
 	handler, _ := localLabelsSession(t)
 	require.NoError(t, anonymizer.Apply(handler))
@@ -106,4 +112,6 @@ func TestEncryptedReportRoundTripsCopiedLabelsOfLocalWorkloads(t *testing.T) {
 	require.NoError(t, json.Unmarshal(decryptedJSON, &report))
 	object := report["resources"].([]any)[0].(map[string]any)["object"].(map[string]any)
 	assert.Equal(t, "payments", object["metadata"].(map[string]any)["labels"].(map[string]any)["team"], "decryption restores the label in the resource object")
+	templateLabels := object["spec"].(map[string]any)["template"].(map[string]any)["metadata"].(map[string]any)["labels"].(map[string]any)
+	assert.Equal(t, "payments", templateLabels["team"], "decryption restores the label in the pod template")
 }
