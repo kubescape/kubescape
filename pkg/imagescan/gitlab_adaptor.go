@@ -225,6 +225,8 @@ func normalizeGitLabSeverity(severity string) string {
 }
 
 type gitlabVulnerabilityNode struct {
+	ID          string `json:"id"`
+	State       string `json:"state"`
 	Title       string `json:"title"`
 	Severity    string `json:"severity"`
 	Description string `json:"description"`
@@ -428,6 +430,7 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 	hasNextPage := true
 	var fetchErr error
 	seenCursors := make(map[string]struct{})
+	seenIDs := make(map[string]struct{})
 	pagesFetched := 0
 
 	for hasNextPage {
@@ -483,6 +486,26 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 		}
 
 		nodes = append(nodes, resp.Data.Project.Vulnerabilities.Nodes...)
+		// A vulnerability must appear at most once in a single connection.
+		// Seeing one twice across pages means pagination shifted under us, so
+		// stop and report an unstable listing instead of trusting the result.
+		pageStart := len(nodes) - len(resp.Data.Project.Vulnerabilities.Nodes)
+		for i := pageStart; i < len(nodes); i++ {
+			id := strings.TrimSpace(nodes[i].ID)
+			if id == "" {
+				continue
+			}
+			if _, exists := seenIDs[id]; exists {
+				fetchErr = fmt.Errorf("gitlab vulnerability pagination returned duplicate vulnerability id %q, result may be unstable", id)
+				logger.L().Warning("stopping unstable gitlab vulnerability pagination", helpers.Error(fetchErr))
+				nodes = nodes[:i]
+				break
+			}
+			seenIDs[id] = struct{}{}
+		}
+		if fetchErr != nil {
+			break
+		}
 		pagesFetched++
 
 		afterCursor, hasNextPage, fetchErr = nextGitLabVulnerabilityCursor(
@@ -503,12 +526,13 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 const gitLabActiveVulnerabilityQuery = `
 	query($fullPath: ID!, $after: String, $states: [VulnerabilityState!]) {
 		project(fullPath: $fullPath) {
-			vulnerabilities(reportType: [CONTAINER_SCANNING], state: $states, after: $after) {
+			vulnerabilities(reportType: [CONTAINER_SCANNING], state: $states, sort: detected_desc, after: $after) {
 				pageInfo {
 					hasNextPage
 					endCursor
 				}
 				nodes {
+					id
 					title
 					severity
 					description
@@ -525,6 +549,69 @@ const gitLabActiveVulnerabilityQuery = `
 		}
 	}
 `
+
+// gitLabFallbackVulnerabilityQuery fetches every relevant vulnerability state
+// in one paginated connection. GitLab's GraphQL API exposes no snapshot or
+// consistency token, so filtering selected and inactive states separately
+// leaves a window where a state change can hide a finding from both lookups.
+// One connection keeps the membership stable across those transitions.
+const gitLabFallbackVulnerabilityQuery = `
+	query($fullPath: ID!, $after: String, $states: [VulnerabilityState!]) {
+		project(fullPath: $fullPath) {
+			vulnerabilities(reportType: [CONTAINER_SCANNING], state: $states, sort: detected_desc, after: $after) {
+				pageInfo {
+					hasNextPage
+					endCursor
+				}
+				nodes {
+					id
+					state
+					title
+					severity
+					description
+					location {
+						... on VulnerabilityLocationContainerScanning {
+							image
+						}
+					}
+					links {
+						url
+					}
+				}
+			}
+		}
+	}
+`
+
+func gitLabUnionFallbackResults(nodes []gitlabVulnerabilityNode, selectedStates []string, imageID ContainerImageIdentifier) ([]Vulnerability, bool) {
+	selected := make(map[string]struct{}, len(selectedStates))
+	for _, state := range selectedStates {
+		selected[strings.ToUpper(strings.TrimSpace(state))] = struct{}{}
+	}
+
+	var findingNodes []gitlabVulnerabilityNode
+	scanned := false
+	for _, node := range nodes {
+		if !imageMatches(node.Location.Image, imageID) {
+			continue
+		}
+		scanned = true
+		state := strings.ToUpper(strings.TrimSpace(node.State))
+		if state == "" {
+			// A selected state is expected in responses; keep a titled node as a
+			// finding rather than silently dropping it if state is absent.
+			if strings.TrimSpace(node.Title) != "" {
+				findingNodes = append(findingNodes, node)
+			}
+			continue
+		}
+		if _, ok := selected[state]; ok && strings.TrimSpace(node.Title) != "" {
+			findingNodes = append(findingNodes, node)
+		}
+	}
+
+	return gitLabVulnerabilitiesForImage(findingNodes, imageID), scanned
+}
 
 func gitLabVulnerabilitiesForImage(nodes []gitlabVulnerabilityNode, imageID ContainerImageIdentifier) []Vulnerability {
 	vulnerabilities := []Vulnerability{}
@@ -569,11 +656,13 @@ func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 	var reports []ContainerImageVulnerabilityReport
 	var aggErr error
 	cache := make(map[string]vulnCacheEntry)
-	inactiveCache := make(map[string]vulnCacheEntry)
-	recheckCache := make(map[string]vulnCacheEntry)
+	fallbackCache := make(map[string]vulnCacheEntry)
 	projectCache := make(map[string]gitLabProjectResolution)
 	states := a.vulnerabilityStates()
 	inactiveStates := inactiveGitLabVulnerabilityStates(states)
+	fallbackStates := make([]string, 0, len(states)+len(inactiveStates))
+	fallbackStates = append(fallbackStates, states...)
+	fallbackStates = append(fallbackStates, inactiveStates...)
 
 	for _, imageID := range imageIDs {
 		report := ContainerImageVulnerabilityReport{
@@ -612,57 +701,22 @@ func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 		if len(report.Vulnerabilities) > 0 {
 			report.Status = ScanStatusScanned
 		} else if projectFetchErr == nil && len(inactiveStates) > 0 {
-			inactiveEntry, ok := inactiveCache[fullPath]
+			entry, ok := fallbackCache[fullPath]
 			if !ok {
-				inactiveQuery := `
-					query($fullPath: ID!, $after: String, $states: [VulnerabilityState!]) {
-						project(fullPath: $fullPath) {
-							vulnerabilities(reportType: [CONTAINER_SCANNING], state: $states, after: $after) {
-								pageInfo {
-									hasNextPage
-									endCursor
-								}
-								nodes {
-									location {
-										... on VulnerabilityLocationContainerScanning {
-											image
-										}
-									}
-								}
-							}
-						}
-					}
-				`
-				inactiveNodes, inactiveErr := a.fetchGitLabVulnerabilityPages(ctx, client, fullPath, inactiveQuery, inactiveStates, false)
-				inactiveEntry = vulnCacheEntry{nodes: inactiveNodes, err: inactiveErr}
-				inactiveCache[fullPath] = inactiveEntry
+				nodes, err := a.fetchGitLabVulnerabilityPages(ctx, client, fullPath, gitLabFallbackVulnerabilityQuery, fallbackStates, false)
+				entry = vulnCacheEntry{nodes: nodes, err: err}
+				fallbackCache[fullPath] = entry
 			}
-			if inactiveEntry.err != nil {
-				aggErr = errors.Join(aggErr, inactiveEntry.err)
+			if entry.err != nil {
+				aggErr = errors.Join(aggErr, entry.err)
 			}
-			for _, node := range inactiveEntry.nodes {
-				if imageMatches(node.Location.Image, imageID) {
-					report.Status = ScanStatusScanned
-					break
-				}
+			findings, scanned := gitLabUnionFallbackResults(entry.nodes, states, imageID)
+			if scanned {
+				report.Status = ScanStatusScanned
 			}
-			if report.Status != ScanStatusScanned && inactiveEntry.err == nil {
-				// A finding reopened between the first two lookups could
-				// have missed both filters. Try the active filter once more
-				// per project. This is reconciliation, not a snapshot.
-				entry, ok := recheckCache[fullPath]
-				if !ok {
-					nodes, err := a.fetchGitLabVulnerabilityPages(ctx, client, fullPath, gitLabActiveVulnerabilityQuery, states, true)
-					entry = vulnCacheEntry{nodes: nodes, err: err}
-					recheckCache[fullPath] = entry
-				}
-				if entry.err != nil {
-					aggErr = errors.Join(aggErr, entry.err)
-				}
-				report.Vulnerabilities = gitLabVulnerabilitiesForImage(entry.nodes, imageID)
-				if len(report.Vulnerabilities) > 0 {
-					report.Status = ScanStatusScanned
-				}
+			if len(findings) > 0 {
+				report.Vulnerabilities = findings
+				report.Status = ScanStatusScanned
 			}
 		}
 
