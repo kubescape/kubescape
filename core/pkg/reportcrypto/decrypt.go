@@ -805,8 +805,8 @@ func DecryptResourceLabels(resource workloadinterface.IMetadata, dek *ReportKey)
 		}
 		template.SetPodLabel(key, decryptedValue)
 	}
-	selector := selectorMatchLabels(object, bw.GetKind())
-	for key, raw := range selector {
+	matchLabels, matchExpressions := workloadSelector(object, bw.GetKind())
+	for key, raw := range matchLabels {
 		value, ok := raw.(string)
 		if !ok || value == "" {
 			continue
@@ -815,28 +815,48 @@ func DecryptResourceLabels(resource workloadinterface.IMetadata, dek *ReportKey)
 		if err != nil {
 			return fmt.Errorf("failed to decrypt selector label %q: %w", key, err)
 		}
-		selector[key] = decryptedValue
+		matchLabels[key] = decryptedValue
+	}
+	for _, raw := range matchExpressions {
+		expression, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		values, _ := expression["values"].([]any)
+		for i, rawValue := range values {
+			value, ok := rawValue.(string)
+			if !ok || value == "" {
+				continue
+			}
+			decryptedValue, err := decryptIfEncrypted(value, dek)
+			if err != nil {
+				return fmt.Errorf("failed to decrypt selector expression value for %v: %w", expression["key"], err)
+			}
+			values[i] = decryptedValue
+		}
 	}
 
 	return nil
 }
 
-// selectorMatchLabels returns the matchLabels of the selector of a workload
-// with a pod template: spec.selector.matchLabels, or
-// spec.jobTemplate.spec.selector.matchLabels for a CronJob. Changes to the
-// returned map change the object.
-func selectorMatchLabels(object map[string]any, kind string) map[string]any {
+// workloadSelector returns the matchLabels and matchExpressions of the selector
+// of a workload with a pod template: spec.selector, or
+// spec.jobTemplate.spec.selector for a CronJob. Changes to them change the
+// object.
+func workloadSelector(object map[string]any, kind string) (matchLabels map[string]any, matchExpressions []any) {
 	podMetadata := workloadinterface.PodMetadata(kind)
 	if len(podMetadata) < 3 {
-		return nil
+		return nil, nil
 	}
-	path := append(append([]string{}, podMetadata[:len(podMetadata)-2]...), "selector", "matchLabels")
+	path := append(append([]string{}, podMetadata[:len(podMetadata)-2]...), "selector")
 	value, ok := workloadinterface.InspectWorkload(object, path...)
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	matchLabels, _ := value.(map[string]any)
-	return matchLabels
+	selector, _ := value.(map[string]any)
+	matchLabels, _ = selector["matchLabels"].(map[string]any)
+	matchExpressions, _ = selector["matchExpressions"].([]any)
+	return matchLabels, matchExpressions
 }
 
 // DecryptResourceAnnotations restores encrypted annotation values

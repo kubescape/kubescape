@@ -19,8 +19,8 @@ import (
 )
 
 // localLabelsSession is a scan of one Deployment loaded from a file, which
-// holds the resource as a LocalWorkload, with --labels-to-copy team.
-func localLabelsSession(t *testing.T) (*resultshandling.ResultsHandler, string) {
+// holds the resource as a LocalWorkload, with the given --labels-to-copy.
+func localLabelsSession(t *testing.T, labelsToCopy ...string) (*resultshandling.ResultsHandler, string) {
 	t.Helper()
 	local := localworkload.NewLocalWorkload(map[string]any{
 		"apiVersion": "apps/v1",
@@ -32,7 +32,13 @@ func localLabelsSession(t *testing.T) (*resultshandling.ResultsHandler, string) 
 			"labels":    map[string]any{"team": "payments", "tier": "web"},
 		},
 		"spec": map[string]any{
-			"selector": map[string]any{"matchLabels": map[string]any{"team": "payments"}},
+			"selector": map[string]any{
+				"matchLabels": map[string]any{"team": "payments"},
+				"matchExpressions": []any{
+					map[string]any{"key": "team", "operator": "In", "values": []any{"payments"}},
+					map[string]any{"key": "team", "operator": "NotIn", "values": []any{"payments-legacy"}},
+				},
+			},
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": map[string]any{"team": "payments"}},
 			},
@@ -51,7 +57,7 @@ func localLabelsSession(t *testing.T) (*resultshandling.ResultsHandler, string) 
 		ResourceSource:       map[string]reporthandling.Source{id: {Path: "/workspace/manifests/shop.yaml", RelativePath: "manifests/shop.yaml"}},
 		Metadata:             &reporthandlingv2.Metadata{},
 		Report:               &reporthandlingv2.PostureReport{},
-		LabelsToCopy:         []string{"team"},
+		LabelsToCopy:         labelsToCopy,
 	}
 	return &resultshandling.ResultsHandler{ScanData: session}, id
 }
@@ -69,7 +75,7 @@ func copiedLabels(t *testing.T, reportJSON []byte) map[string]any {
 // in plain text, neither in resourceLabels nor in the resource object, its
 // selector and its pod template.
 func TestHiddenReportProtectsCopiedLabelsOfLocalWorkloads(t *testing.T) {
-	handler, _ := localLabelsSession(t)
+	handler, _ := localLabelsSession(t, "team")
 	require.NoError(t, anonymizer.Apply(handler))
 
 	hiddenJSON, err := handler.ToJson()
@@ -88,8 +94,14 @@ func TestHiddenReportProtectsCopiedLabelsOfLocalWorkloads(t *testing.T) {
 // --encrypt must encrypt a copied label value of a resource scanned from a
 // file, and decryption must restore it under the original resource ID.
 func TestEncryptedReportRoundTripsCopiedLabelsOfLocalWorkloads(t *testing.T) {
+	for name, labelsToCopy := range map[string][]string{"once": {"team"}, "given twice": {"team", "team"}} {
+		t.Run(name, func(t *testing.T) { testEncryptedReportRoundTrip(t, labelsToCopy) })
+	}
+}
+
+func testEncryptedReportRoundTrip(t *testing.T, labelsToCopy []string) {
 	const masterKey = "01234567890123456789012345678901"
-	handler, originalID := localLabelsSession(t)
+	handler, originalID := localLabelsSession(t, labelsToCopy...)
 	dek, err := reportcrypto.GenerateDEK()
 	require.NoError(t, err)
 	require.NoError(t, anonymizer.ApplyEncrypted(handler, dek, []byte(masterKey)))
@@ -115,6 +127,9 @@ func TestEncryptedReportRoundTripsCopiedLabelsOfLocalWorkloads(t *testing.T) {
 	assert.Equal(t, "payments", object["metadata"].(map[string]any)["labels"].(map[string]any)["team"], "decryption restores the label in the resource object")
 	templateLabels := object["spec"].(map[string]any)["template"].(map[string]any)["metadata"].(map[string]any)["labels"].(map[string]any)
 	assert.Equal(t, "payments", templateLabels["team"], "decryption restores the label in the pod template")
-	selector := object["spec"].(map[string]any)["selector"].(map[string]any)["matchLabels"].(map[string]any)
-	assert.Equal(t, "payments", selector["team"], "decryption restores the label in the selector")
+	selector := object["spec"].(map[string]any)["selector"].(map[string]any)
+	assert.Equal(t, "payments", selector["matchLabels"].(map[string]any)["team"], "decryption restores the label in matchLabels")
+	expressions := selector["matchExpressions"].([]any)
+	assert.Equal(t, []any{"payments"}, expressions[0].(map[string]any)["values"], "decryption restores the In values")
+	assert.Equal(t, []any{"payments-legacy"}, expressions[1].(map[string]any)["values"], "decryption restores the NotIn values")
 }

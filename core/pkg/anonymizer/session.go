@@ -1222,18 +1222,27 @@ func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy 
 	// same transformer keeps it matching the pod template.
 	var template *workloadinterface.Workload
 	var podLabels map[string]string
-	var selector map[string]any
+	var matchLabels map[string]any
+	var matchExpressions []any
 	if object := bw.GetObject(); object != nil && len(workloadinterface.PodMetadata(bw.GetKind())) > 1 {
 		template = workloadinterface.NewWorkloadObj(object)
 		podLabels = template.GetPodLabels()
-		selector = selectorMatchLabels(object, bw.GetKind())
+		matchLabels, matchExpressions = workloadSelector(object, bw.GetKind())
 	}
 
-	if len(labels) == 0 && len(podLabels) == 0 && len(selector) == 0 {
+	if len(labels) == 0 && len(podLabels) == 0 && len(matchLabels) == 0 && len(matchExpressions) == 0 {
 		return nil
 	}
 
+	// The selector is changed in place, so a key given twice would be
+	// transformed twice there.
+	seen := make(map[string]struct{}, len(labelsToCopy))
 	for _, key := range labelsToCopy {
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
 		if val, exists := labels[key]; exists && val != "" {
 
 			transformedValue, err := transformValue(
@@ -1257,34 +1266,67 @@ func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy 
 			}
 			template.SetPodLabel(key, transformedValue)
 		}
-		if val, ok := selector[key].(string); ok && val != "" {
+		if val, ok := matchLabels[key].(string); ok && val != "" {
 			transformedValue, err := transformValue(transformer, "lbl", val)
 			if err != nil {
 				return err
 			}
-			selector[key] = transformedValue
+			matchLabels[key] = transformedValue
+		}
+		if err := transformSelectorExpressionValues(matchExpressions, key, transformer); err != nil {
+			return err
 		}
 	}
 
 	return nil
 }
 
-// selectorMatchLabels returns the matchLabels of the selector of a workload
-// with a pod template: spec.selector.matchLabels, or
-// spec.jobTemplate.spec.selector.matchLabels for a CronJob. Changes to the
-// returned map change the object.
-func selectorMatchLabels(object map[string]any, kind string) map[string]any {
+// transformSelectorExpressionValues transforms the values of the In and NotIn
+// expressions on key, so that they still select the transformed labels.
+// Exists and DoesNotExist have no values.
+func transformSelectorExpressionValues(matchExpressions []any, key string, transformer Transformer) error {
+	for _, raw := range matchExpressions {
+		expression, ok := raw.(map[string]any)
+		if !ok || expression["key"] != key {
+			continue
+		}
+		if operator := expression["operator"]; operator != "In" && operator != "NotIn" {
+			continue
+		}
+		values, _ := expression["values"].([]any)
+		for i, rawValue := range values {
+			value, ok := rawValue.(string)
+			if !ok || value == "" {
+				continue
+			}
+			transformedValue, err := transformValue(transformer, "lbl", value)
+			if err != nil {
+				return err
+			}
+			values[i] = transformedValue
+		}
+	}
+	return nil
+}
+
+// workloadSelector returns the matchLabels and matchExpressions of the selector
+// of a workload with a pod template: spec.selector, or
+// spec.jobTemplate.spec.selector for a CronJob. Changes to them change the
+// object.
+func workloadSelector(object map[string]any, kind string) (matchLabels map[string]any, matchExpressions []any) {
 	podMetadata := workloadinterface.PodMetadata(kind)
 	if len(podMetadata) < 3 {
-		return nil
+		return nil, nil
 	}
-	path := append(append([]string{}, podMetadata[:len(podMetadata)-2]...), "selector", "matchLabels")
+	path := append(append([]string{}, podMetadata[:len(podMetadata)-2]...), "selector")
 	value, ok := workloadinterface.InspectWorkload(object, path...)
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	matchLabels, _ := value.(map[string]any)
-	return matchLabels
+	selector, _ := value.(map[string]any)
+	matchLabels, _ = selector["matchLabels"].(map[string]any)
+	matchExpressions, _ = selector["matchExpressions"].([]any)
+	return matchLabels, matchExpressions
 }
 
 // transformResourceAnnotations applies the supplied Transformer to
