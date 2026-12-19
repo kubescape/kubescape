@@ -151,6 +151,37 @@ func TestAttestScanReportRefusesASidecarThatIsTheSigningKey(t *testing.T) {
 	assert.Equal(t, keyBefore, keyAfter, "the signing key must be unchanged")
 }
 
+func TestAttestScanReportReplacesLinkedSidecarWithoutFollowingIt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		link func(string, string) error
+	}{
+		{"symbolic link", func(target, link string) error { return os.Symlink(target, link) }},
+		{"hard link", os.Link},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			privPath, _ := writeAttestTestKeys(t, dir)
+			reportPath := filepath.Join(dir, "report.json")
+			require.NoError(t, os.WriteFile(reportPath, []byte(attestTestReport), 0o600))
+			target := filepath.Join(dir, "other.txt")
+			require.NoError(t, os.WriteFile(target, []byte("keep me"), 0o600))
+			sidecar := attest.AttestationSidecarPath(reportPath)
+			require.NoError(t, tc.link(target, sidecar))
+
+			info := scanInfoForAttest(reportPath, "json")
+			require.NoError(t, attestScanReport(scanAttestOptions{enabled: true, keyPath: privPath}, info))
+
+			kept, err := os.ReadFile(target)
+			require.NoError(t, err)
+			assert.Equal(t, "keep me", string(kept))
+			fi, err := os.Lstat(sidecar)
+			require.NoError(t, err)
+			assert.True(t, fi.Mode().IsRegular(), "the replacement sidecar must be a regular file, not a link")
+		})
+	}
+}
+
 func TestAttestScanReportDisabledIsNoop(t *testing.T) {
 	dir := t.TempDir()
 	reportPath := filepath.Join(dir, "report.json")

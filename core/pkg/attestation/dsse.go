@@ -18,6 +18,10 @@ import (
 // PayloadType is the DSSE payload type of an in-toto statement.
 const PayloadType = "application/vnd.in-toto+json"
 
+// maxSignatureAttempts bounds cryptographic work on an untrusted envelope.
+// The valid signature may occupy the final of these attempts.
+const maxSignatureAttempts = 8
+
 // Envelope is a DSSE envelope: the signed payload plus one or more signatures
 // over it. It is the artifact written next to a scan report.
 type Envelope struct {
@@ -144,6 +148,7 @@ func (v *Verifier) Verify(env *Envelope) ([]byte, error) {
 	hash := digest(encoded)
 
 	var attempted, signed bool
+	cryptographicAttempts := 0
 	for _, sig := range env.Signatures {
 		// keyid is an unauthenticated hint: an entry without one may still be
 		// this key's, so it is tried rather than skipped.
@@ -159,6 +164,10 @@ func (v *Verifier) Verify(env *Envelope) ([]byte, error) {
 			// this key can check.
 			continue
 		}
+		if cryptographicAttempts >= maxSignatureAttempts {
+			continue
+		}
+		cryptographicAttempts++
 		attempted = true
 		if err := verifyHashed(v.key, encoded, hash, raw); err != nil {
 			// DSSE accepts the envelope when one trusted signature verifies, so
