@@ -174,3 +174,12 @@ func TestPerContextOutputPathsBoundsWrittenFilename(t *testing.T) {
 		})
 	}
 }
+
+// Hashing drops the ".csv" a context gave the name, so the printer adds it back
+// and writes a longer companion than the one first measured. A basename with no
+// room for that is refused before the scan rather than at write time.
+func TestPerContextOutputPathsMeasuresHashedName(t *testing.T) {
+	context := strings.Repeat("a", 66) + ".csv"
+	_, err := perContextOutputPaths(filepath.Join("reports", strings.Repeat("r", 169)), []string{context}, []string{"csv"}, true)
+	require.ErrorContains(t, err, "use a shorter output basename")
+}

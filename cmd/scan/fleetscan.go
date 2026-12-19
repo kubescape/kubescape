@@ -888,8 +888,12 @@ func perContextOutputPaths(output string, kubeContexts, formats []string, scanIm
 		}
 		// The printers add a format extension or a CSV companion suffix to
 		// this name, so the bound has to cover what they write.
-		if suffix := printerSuffixBytes(path, formats, scanImages); suffix > 0 {
-			path, err = perContextOutputPathWithSuffix(output, kubeContext, suffix)
+		// Hashing an overlong name can drop an extension it had, which makes
+		// the printers append more, so measure again until the bound holds.
+		reserved := 0
+		for suffix := printerSuffixBytes(path, formats, scanImages); suffix > reserved; suffix = printerSuffixBytes(path, formats, scanImages) {
+			reserved = suffix
+			path, err = perContextOutputPathWithSuffix(output, kubeContext, reserved)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", kubeContext, err)
 			}
