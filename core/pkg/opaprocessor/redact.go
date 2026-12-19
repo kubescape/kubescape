@@ -294,10 +294,13 @@ type argState struct {
 	// comes first, as run in docker run --name login, and registryValue when
 	// the word before was a global option that takes a value, as --context.
 	registry, registryOther, registryValue bool
-	// runOptions is set while reading the options of a container run, before
-	// its image, and runValue when the word before was one of them that
-	// takes a value, as -e, so that word is not a registry client.
-	runOptions, runValue bool
+	// runValue is set when the word before was an option of a container
+	// run that takes a value, as -e, and valueClient when the registry
+	// client was named by such a value.
+	runValue, valueClient bool
+	// entrypointValue is set before the value of --entrypoint, and
+	// entrypoint when that value names a registry client.
+	entrypointValue, entrypoint bool
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
@@ -350,10 +353,9 @@ var registryValueOptions = map[string]struct{}{
 	"--name": {}, "--label": {},
 }
 
-// runValueOptions are options of a container run, after another subcommand
-// such as run, that take the next word as their value. They are kept apart
-// from registryValueOptions because the same letters are boolean flags of
-// wrappers, as in xargs -p.
+// runValueOptions are options of a container run that take the next word as
+// their value. They are kept apart from registryValueOptions because the same
+// letters are boolean flags of other programs, as in xargs -p.
 var runValueOptions = map[string]struct{}{
 	"-e": {}, "--env": {}, "-v": {}, "--volume": {}, "-p": {}, "--publish": {},
 	"-u": {}, "--user": {}, "-w": {}, "--workdir": {}, "-h": {}, "--hostname": {},
@@ -369,7 +371,7 @@ func takesRunValue(word string) bool {
 	if _, ok := runValueOptions[word]; ok {
 		return true
 	}
-	if len(word) < 3 || word[0] != '-' || word[1] == '-' {
+	if len(word) < 3 || word[0] != '-' || word[1] == '-' || strings.Contains(word, "=") {
 		return false
 	}
 	for i := 1; i < len(word); i++ {
@@ -421,12 +423,9 @@ func (s *argState) next(word string) {
 	valueOption = valueOption || takesNextValue(word)
 	s.registryValue = valueOption && !registryValue
 	runValue := s.runValue
-	s.runValue = s.runOptions && !runValue && takesRunValue(word)
-	// The first word that is neither an option nor the value of one is the
-	// image: the words after it are its own command, as in xargs -p.
-	if s.runOptions && !runValue && !registryValue && !strings.HasPrefix(word, "-") {
-		s.runOptions = false
-	}
+	s.runValue = s.registry && !runValue && takesRunValue(word)
+	entrypointValue := s.entrypointValue
+	s.entrypointValue = s.runValue && word == "--entrypoint"
 	// The value of an sshpass option, as the password in sshpass -p mysql,
 	// names no client.
 	if !assignment && !s.sshpassValue {
@@ -476,11 +475,13 @@ func (s *argState) next(word string) {
 			}
 		}
 		switch _, client := registryClients[name]; {
-		case client && !registryValue && !runValue:
-			s.registry, s.registryOther, s.runOptions = true, false, false
-		case s.registry && !registryValue && !runValue && (name == "run" || name == "create" || name == "exec"):
-			s.registryOther, s.runOptions = true, true
+		case client && !registryValue:
+			s.registry, s.registryOther = true, false
+			// A client chosen as the entrypoint takes the words after the
+			// image, so it stays armed past them.
+			s.valueClient, s.entrypoint = runValue, entrypointValue
 		case !s.registry || s.registryOther || registryValue || strings.HasPrefix(word, "-"):
+		case name == "login" && runValue && s.valueClient:
 		case name == "login":
 			if s.passwordFlags == nil {
 				s.passwordFlags = map[string]bool{}
@@ -489,11 +490,17 @@ func (s *argState) next(word string) {
 		case name == "registry" || name == "auth":
 			// The group of helm registry login and crane auth login.
 		default:
-			s.registryOther = true
+			s.registryOther = !s.entrypoint
 		}
 		// Only a wrapper at the command position runs the next word.
 		_, wrapper := wrapperCommands[name]
 		s.afterWrapper = wrapper && (!s.started || afterWrapper)
+	}
+	// --entrypoint=docker is an assignment, so it is read apart from names.
+	if value, ok := strings.CutPrefix(word, "--entrypoint="); ok && s.registry {
+		if _, client := registryClients[value[strings.LastIndex(value, "/")+1:]]; client {
+			s.registryOther, s.valueClient, s.entrypoint = false, false, true
+		}
 	}
 	// A word that is the value of an sshpass option, as the prompt in
 	// sshpass -P -vf, is only that value: it is not read as options too.
