@@ -750,7 +750,7 @@ func decryptIfEncrypted(value string, dek *ReportKey) (string, error) {
 }
 
 // DecryptResourceLabels restores encrypted resource label values, in metadata
-// and in the pod template of a workload.
+// and in the pod template and selector of a workload.
 //
 // Every label value is passed through decryptIfEncrypted, which leaves
 // plaintext values unchanged while restoring encrypted values.
@@ -788,8 +788,8 @@ func DecryptResourceLabels(resource workloadinterface.IMetadata, dek *ReportKey)
 		)
 	}
 
-	// --encrypt also encrypts the copied labels in a pod template. A Pod keeps
-	// its labels in metadata only.
+	// --encrypt also encrypts the copied labels in a pod template and the
+	// workload selector. A Pod keeps its labels in metadata only.
 	object := bw.GetObject()
 	if object == nil || len(workloadinterface.PodMetadata(bw.GetKind())) <= 1 {
 		return nil
@@ -805,8 +805,38 @@ func DecryptResourceLabels(resource workloadinterface.IMetadata, dek *ReportKey)
 		}
 		template.SetPodLabel(key, decryptedValue)
 	}
+	selector := selectorMatchLabels(object, bw.GetKind())
+	for key, raw := range selector {
+		value, ok := raw.(string)
+		if !ok || value == "" {
+			continue
+		}
+		decryptedValue, err := decryptIfEncrypted(value, dek)
+		if err != nil {
+			return fmt.Errorf("failed to decrypt selector label %q: %w", key, err)
+		}
+		selector[key] = decryptedValue
+	}
 
 	return nil
+}
+
+// selectorMatchLabels returns the matchLabels of the selector of a workload
+// with a pod template: spec.selector.matchLabels, or
+// spec.jobTemplate.spec.selector.matchLabels for a CronJob. Changes to the
+// returned map change the object.
+func selectorMatchLabels(object map[string]any, kind string) map[string]any {
+	podMetadata := workloadinterface.PodMetadata(kind)
+	if len(podMetadata) < 3 {
+		return nil
+	}
+	path := append(append([]string{}, podMetadata[:len(podMetadata)-2]...), "selector", "matchLabels")
+	value, ok := workloadinterface.InspectWorkload(object, path...)
+	if !ok {
+		return nil
+	}
+	matchLabels, _ := value.(map[string]any)
+	return matchLabels
 }
 
 // DecryptResourceAnnotations restores encrypted annotation values

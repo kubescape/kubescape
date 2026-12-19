@@ -1218,14 +1218,18 @@ func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy 
 	// A pod template usually repeats the same labels, and the report includes
 	// the resource object, so transform the selected keys there too. A Pod
 	// keeps its labels in metadata only, which is already covered.
+	// The workload selector repeats them as well, and transforming it with the
+	// same transformer keeps it matching the pod template.
 	var template *workloadinterface.Workload
 	var podLabels map[string]string
+	var selector map[string]any
 	if object := bw.GetObject(); object != nil && len(workloadinterface.PodMetadata(bw.GetKind())) > 1 {
 		template = workloadinterface.NewWorkloadObj(object)
 		podLabels = template.GetPodLabels()
+		selector = selectorMatchLabels(object, bw.GetKind())
 	}
 
-	if len(labels) == 0 && len(podLabels) == 0 {
+	if len(labels) == 0 && len(podLabels) == 0 && len(selector) == 0 {
 		return nil
 	}
 
@@ -1253,9 +1257,34 @@ func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy 
 			}
 			template.SetPodLabel(key, transformedValue)
 		}
+		if val, ok := selector[key].(string); ok && val != "" {
+			transformedValue, err := transformValue(transformer, "lbl", val)
+			if err != nil {
+				return err
+			}
+			selector[key] = transformedValue
+		}
 	}
 
 	return nil
+}
+
+// selectorMatchLabels returns the matchLabels of the selector of a workload
+// with a pod template: spec.selector.matchLabels, or
+// spec.jobTemplate.spec.selector.matchLabels for a CronJob. Changes to the
+// returned map change the object.
+func selectorMatchLabels(object map[string]any, kind string) map[string]any {
+	podMetadata := workloadinterface.PodMetadata(kind)
+	if len(podMetadata) < 3 {
+		return nil
+	}
+	path := append(append([]string{}, podMetadata[:len(podMetadata)-2]...), "selector", "matchLabels")
+	value, ok := workloadinterface.InspectWorkload(object, path...)
+	if !ok {
+		return nil
+	}
+	matchLabels, _ := value.(map[string]any)
+	return matchLabels
 }
 
 // transformResourceAnnotations applies the supplied Transformer to

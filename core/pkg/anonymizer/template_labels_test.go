@@ -8,15 +8,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A copied label is usually repeated in the pod template of a workload, and
-// the report includes the resource object, so both copies must be transformed,
-// to the same pseudonym. A Pod has its labels only in metadata, which must be
-// transformed once.
+// A copied label is usually repeated in the pod template and the selector of a
+// workload, and the report includes the resource object, so every copy must be
+// transformed, to the same pseudonym, which keeps the selector matching the
+// template. A Pod has its labels only in metadata, which must be transformed
+// once.
 func TestTransformResourceLabels_PodTemplates(t *testing.T) {
 	cases := []struct {
 		name         string
 		object       map[string]any
 		templatePath []string
+		selectorPath []string
 	}{
 		{
 			name: "Deployment",
@@ -24,11 +26,15 @@ func TestTransformResourceLabels_PodTemplates(t *testing.T) {
 				"apiVersion": "apps/v1",
 				"kind":       "Deployment",
 				"metadata":   map[string]any{"name": "shop", "labels": map[string]any{"team": "payments", "tier": "web"}},
-				"spec": map[string]any{"template": map[string]any{
-					"metadata": map[string]any{"labels": map[string]any{"team": "payments", "tier": "web"}},
-				}},
+				"spec": map[string]any{
+					"selector": map[string]any{"matchLabels": map[string]any{"team": "payments", "tier": "web"}},
+					"template": map[string]any{
+						"metadata": map[string]any{"labels": map[string]any{"team": "payments", "tier": "web"}},
+					},
+				},
 			},
 			templatePath: []string{"spec", "template", "metadata", "labels"},
+			selectorPath: []string{"spec", "selector", "matchLabels"},
 		},
 		{
 			name: "CronJob",
@@ -36,11 +42,15 @@ func TestTransformResourceLabels_PodTemplates(t *testing.T) {
 				"apiVersion": "batch/v1",
 				"kind":       "CronJob",
 				"metadata":   map[string]any{"name": "report", "labels": map[string]any{"team": "payments"}},
-				"spec": map[string]any{"jobTemplate": map[string]any{"spec": map[string]any{"template": map[string]any{
-					"metadata": map[string]any{"labels": map[string]any{"team": "payments", "tier": "web"}},
-				}}}},
+				"spec": map[string]any{"jobTemplate": map[string]any{"spec": map[string]any{
+					"selector": map[string]any{"matchLabels": map[string]any{"team": "payments", "tier": "web"}},
+					"template": map[string]any{
+						"metadata": map[string]any{"labels": map[string]any{"team": "payments", "tier": "web"}},
+					},
+				}}},
 			},
 			templatePath: []string{"spec", "jobTemplate", "spec", "template", "metadata", "labels"},
+			selectorPath: []string{"spec", "jobTemplate", "spec", "selector", "matchLabels"},
 		},
 	}
 	for _, c := range cases {
@@ -55,9 +65,16 @@ func TestTransformResourceLabels_PodTemplates(t *testing.T) {
 			templateLabels := v.(map[string]any)
 			t.Logf("%s: metadata team=%s, pod template team=%v tier=%v", c.name, team, templateLabels["team"], templateLabels["tier"])
 
+			v, ok = workloadinterface.InspectWorkload(c.object, c.selectorPath...)
+			require.True(t, ok)
+			selector := v.(map[string]any)
+			t.Logf("%s: selector team=%v tier=%v", c.name, selector["team"], selector["tier"])
+
 			assert.Contains(t, team, "lbl-")
-			assert.Equal(t, team, templateLabels["team"], "both copies get the same pseudonym")
+			assert.Equal(t, team, templateLabels["team"], "the pod template gets the same pseudonym")
+			assert.Equal(t, team, selector["team"], "the selector gets the same pseudonym, so it still matches the template")
 			assert.Equal(t, "web", templateLabels["tier"], "labels that are not copied are left alone")
+			assert.Equal(t, "web", selector["tier"], "selector labels that are not copied are left alone")
 		})
 	}
 
