@@ -253,6 +253,8 @@ func buildExcludeCodeActions(
 	return actions
 }
 
+var readExceptionsFileForSnapshot = getter.ReadPolicyFile
+
 func loadExceptionsSnapshot(
 	exceptionsPath string,
 	openDoc func(string) (document, bool),
@@ -292,7 +294,7 @@ func loadExceptionsSnapshot(
 			hasUTF8BOM = diskBOM || open.exceptionsUTF8BOM
 		}
 	} else {
-		data, err := getter.ReadPolicyFile(exceptionsPath)
+		data, err := readExceptionsFileForSnapshot(exceptionsPath)
 		if err == nil {
 			isUTF16 := hasUTF16BOM(data)
 			var decoded []byte
@@ -315,9 +317,41 @@ func loadExceptionsSnapshot(
 			targetURI = uriFromPath(exceptionsPath)
 			exists = true
 		} else if errors.Is(err, os.ErrNotExist) {
-			if _, lstatErr := os.Lstat(exceptionsPath); !errors.Is(lstatErr, os.ErrNotExist) {
-				// Broken symlink: do not offer CreateFile over an existing link.
-				return exceptionsSnapshot{}, errors.New("exceptions path is an existing dangling symlink")
+			if info, lstatErr := os.Lstat(exceptionsPath); lstatErr == nil {
+				// A regular file may have been created between ReadPolicyFile and
+				// Lstat. Retry the read once before treating a symlink as dangling.
+				if info.Mode()&os.ModeSymlink == 0 {
+					data, readErr := readExceptionsFileForSnapshot(exceptionsPath)
+					if readErr == nil {
+						isUTF16 := hasUTF16BOM(data)
+						var decoded []byte
+						var decErr error
+						if isUTF16 {
+							encoding = encodingUTF16
+							decoded, decErr = textencoding.DecodeUTF16(data)
+						} else {
+							encoding = encodingUTF8
+							hasUTF8BOM = hasUTF8BOMPrefix(data)
+							decoded, decErr = textencoding.DecodeBOM(data)
+						}
+						if decErr != nil {
+							return exceptionsSnapshot{}, decErr
+						}
+						origText = string(decoded)
+						targetURI = uriFromPath(exceptionsPath)
+						exists = true
+						goto parsed
+					}
+					if !errors.Is(readErr, os.ErrNotExist) {
+						return exceptionsSnapshot{}, readErr
+					}
+					// Removed again before retry; fall through to create-if-supported.
+				} else {
+					// Broken symlink: do not offer CreateFile over an existing link.
+					return exceptionsSnapshot{}, errors.New("exceptions path is an existing dangling symlink")
+				}
+			} else if !errors.Is(lstatErr, os.ErrNotExist) {
+				return exceptionsSnapshot{}, lstatErr
 			}
 			if !useDocChanges || !supportsCreate {
 				return exceptionsSnapshot{}, errCannotCreateExceptionsFile
@@ -330,6 +364,7 @@ func loadExceptionsSnapshot(
 		}
 	}
 
+parsed:
 	doc, err := prepareExceptionsDocument(origText, encoding, hasUTF8BOM)
 	if err != nil {
 		return exceptionsSnapshot{}, err
@@ -420,7 +455,6 @@ func (s *server) CodeActionResolve(_ context.Context, params *protocol.CodeActio
 	}
 	resolved := *params
 	resolved.Edit = edit
-	resolved.Data = nil
 	return &resolved, nil
 }
 
