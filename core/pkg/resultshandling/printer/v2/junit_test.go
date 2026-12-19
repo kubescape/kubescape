@@ -1762,6 +1762,45 @@ func TestTestsCases_ResourceDeduplication_PreservesDistinctWithControls(t *testi
 	assert.Contains(t, cases[0].Failure.Message, "failed on 2 resource(s)")
 }
 
+// TestTestsCases_CountsResourcesWithSameIdentity verifies that failed resources
+// sharing a kind, namespace, name and file are each counted and listed, so the
+// report agrees with the failed resource count in the JSON output.
+func TestTestsCases_CountsResourcesWithSameIdentity(t *testing.T) {
+	session := &cautils.OPASessionObj{
+		Report: &reporthandlingv2.PostureReport{
+			SummaryDetails: reportsummary.SummaryDetails{Controls: reportsummary.ControlSummaries{}},
+		},
+		AllResources:   map[string]workloadinterface.IMetadata{},
+		ResourceSource: map[string]reporthandling.Source{},
+	}
+
+	// Two documents of one file have distinct resource IDs but the same identity.
+	resourceIDs := helpersv1.AllLists{}
+	for _, id := range []string{"path=1/api=/v1/shop/Pod/web", "path=2/api=/v1/shop/Pod/web"} {
+		session.AllResources[id] = workloadinterface.NewWorkloadObj(map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata":   map[string]any{"name": "web", "namespace": "shop"},
+		})
+		session.ResourceSource[id] = reporthandling.Source{RelativePath: "pods.yaml"}
+		resourceIDs.Append(apis.StatusFailed, id)
+	}
+
+	controls := reportsummary.ControlSummaries{"C-0270": {
+		ControlID:   "C-0270",
+		Name:        "Ensure CPU limits are set",
+		Status:      apis.StatusFailed,
+		StatusInfo:  apis.StatusInfo{InnerStatus: apis.StatusFailed},
+		ResourceIDs: resourceIDs,
+	}}
+
+	cases := testsCases(session, &controls, "TestSuite")
+	require.Len(t, cases, 1)
+	require.NotNil(t, cases[0].Failure)
+	assert.Equal(t, "Ensure CPU limits are set failed on 2 resource(s)", cases[0].Failure.Message)
+	assert.Equal(t, 2, strings.Count(cases[0].Failure.Contents, "apiVersion: v1; kind: Pod; namespace: shop; name: web; sourcePath: pods.yaml"))
+}
+
 // TestJunitActionPrint_SanitizesControlCharacters verifies that findings and image scans
 // containing non-printable ASCII control characters produce valid XML 1.0 that unmarshals cleanly
 // and preserves sanitized findings.
