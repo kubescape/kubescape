@@ -17,6 +17,9 @@ func (ks *Kubescape) SetCachedConfig(setConfig *metav1.SetConfig) error {
 		return errors.New("uninitialized set parameters")
 	}
 	tenant := cautils.NewLocalConfigFromCache()
+	if err := tenant.LoadError(); err != nil {
+		return err
+	}
 
 	if setConfig.Account != "" {
 		configObj := tenant.GetConfigObj()
@@ -160,6 +163,9 @@ func (ks *Kubescape) DeleteCachedConfig(deleteConfig *metav1.DeleteConfig) error
 	}
 
 	tenant := cautils.NewLocalConfigFromCache()
+	if err := tenant.LoadError(); err != nil {
+		return err
+	}
 	return deleteCachedConfigKeys(tenant.GetConfigObj(), deleteConfig.Keys, tenant.UpdateCachedConfig)
 }
 
