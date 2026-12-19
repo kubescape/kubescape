@@ -1304,6 +1304,12 @@ func isBareMarker(tail string) bool {
 		return false
 	}
 	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
+	if fields := strings.Fields(text); len(fields) > 0 {
+		fragment := fields[0]
+		if matched, _ := regexp.MatchString(`^[A-Za-z0-9+/]+={1,2}(?:,[A-Za-z0-9+/]+={0,2}\]?)?$`, fragment); matched {
+			return false
+		}
+	}
 	if envelopeShape.MatchString(strings.Join(strings.Fields(text), "")) {
 		return false
 	}
@@ -1544,7 +1550,7 @@ func findEncryptedValue(value any, path []any) (string, bool) {
 			childPath := append(append([]any(nil), path...), key)
 			// A map keyed by encrypted values (namespace counts, for one)
 			// keeps its ciphertext in the key.
-			if strings.Contains(key, prefix) {
+			if hasReportCiphertext(key) {
 				return formatReportPath(childPath), true
 			}
 			if encryptedPath, found := findEncryptedValue(child, childPath); found {
