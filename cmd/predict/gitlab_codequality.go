@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -61,9 +62,25 @@ func encodeGitLabCodeQualityIssues(w io.Writer, issues []pssCodeQualityIssue) er
 	return enc.Encode(issues)
 }
 
+type violationKey struct {
+	targetLevel string
+	check       string
+	identity    string
+	container   string
+	filePath    string
+	level       pss.Level
+	shape       string
+}
+
+// buildGitLabCodeQualityIssues emits one issue per violation. The fingerprint
+// stays stable when a violation's value changes (for example hostPort 80 -> 8080)
+// by normalizing numeric values in the description and distinguishing repeated
+// same-shaped violations by occurrence order. Different violations keep distinct
+// fingerprints so GitLab can report additions and removals.
 func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityIssue, error) {
 	issues := make([]pssCodeQualityIssue, 0)
 	targetLevel := result.TargetLevel.String()
+	seen := make(map[violationKey]int)
 	var reportRoot string
 
 	for _, r := range result.FailingResults() {
@@ -87,6 +104,19 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 		}
 
 		for _, v := range r.Violations {
+			shape := normalizeDescriptionShape(v.Description)
+			k := violationKey{
+				targetLevel: targetLevel,
+				check:       v.Check,
+				identity:    identity,
+				container:   v.Container,
+				filePath:    filePath,
+				level:       v.Level,
+				shape:       shape,
+			}
+			occurrence := seen[k]
+			seen[k] = occurrence + 1
+
 			issues = append(issues, pssCodeQualityIssue{
 				Type:        gitLabCodeQualityType,
 				CheckName:   fmt.Sprintf("pss/%s/%s", targetLevel, v.Check),
@@ -94,7 +124,7 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 				Content:     pssCodeQualityContent{Body: buildCodeQualityBody(targetLevel, identity, v)},
 				Categories:  []string{gitLabCodeQualityCategory},
 				Severity:    pssCodeQualitySeverity(v.Level),
-				Fingerprint: pssCodeQualityFingerprint(targetLevel, v.Check, identity, v.Container, filePath, v.Description),
+				Fingerprint: pssCodeQualityFingerprint(targetLevel, v.Check, identity, v.Container, filePath, v.Level.String(), shape, strconv.Itoa(occurrence)),
 				EngineName:  gitLabCodeQualityEngine,
 				Location: pssCodeQualityLocation{
 					Path:  filePath,
@@ -179,8 +209,26 @@ func resolveRealPath(p string) string {
 	}
 }
 
-func pssCodeQualityFingerprint(targetLevel, check, identity, container, filePath, description string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s",
-		targetLevel, check, identity, container, filePath, description)))
+func normalizeDescriptionShape(description string) string {
+	var b strings.Builder
+	b.Grow(len(description))
+	inDigits := false
+	for _, r := range description {
+		if r >= '0' && r <= '9' {
+			if !inDigits {
+				b.WriteByte('#')
+				inDigits = true
+			}
+			continue
+		}
+		inDigits = false
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func pssCodeQualityFingerprint(targetLevel, check, identity, container, filePath, violationLevel, shape, occurrence string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
+		targetLevel, check, identity, container, filePath, violationLevel, shape, occurrence)))
 	return hex.EncodeToString(sum[:])
 }
