@@ -578,6 +578,7 @@ func (handler *HTTPHandler) recover(ctx context.Context, w http.ResponseWriter, 
 	if err := recover(); err != nil {
 		handler.state.setNotBusy(scanID)
 		logger.L().Ctx(ctx).Error("recover", helpers.Error(fmt.Errorf("%v", err)))
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		response.Response = fmt.Sprintf("%v", err)
 		response.Type = utilsapisv1.ErrorScanResponseType
@@ -591,6 +592,7 @@ func (handler *HTTPHandler) writeError(w http.ResponseWriter, err error, scanID 
 
 func (handler *HTTPHandler) writeErrorWithStatus(w http.ResponseWriter, err error, scanID string, status int) {
 	response := utilsmetav1.Response{}
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	response.Response = err.Error()
 	response.Type = utilsapisv1.ErrorScanResponseType

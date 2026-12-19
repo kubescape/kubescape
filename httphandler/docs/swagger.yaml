@@ -288,10 +288,22 @@ paths:
             $ref: '#/definitions/ErrorResponse'
         "429":
           description: A metrics scan is already in progress
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: integer
           schema:
             $ref: '#/definitions/ErrorResponse'
         "500":
           description: Metrics scan failed or returned an invalid result
+          schema:
+            $ref: '#/definitions/ErrorResponse'
+        "503":
+          description: The server is shutting down
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: integer
           schema:
             $ref: '#/definitions/ErrorResponse'
       summary: Returns current scan metrics in Prometheus format
