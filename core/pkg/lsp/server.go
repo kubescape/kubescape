@@ -8,6 +8,7 @@ package lsp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"go.lsp.dev/jsonrpc2"
 	"go.lsp.dev/protocol"
+	"go.lsp.dev/uri"
 )
 
 type state int
@@ -121,6 +123,9 @@ func (s *server) handler() jsonrpc2.Handler {
 				return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, "the server is shut down: only exit is accepted")
 			}
 		}
+		if method == protocol.MethodTextDocumentDidOpen {
+			ctx = withClientDocumentURI(ctx, req.Params())
+		}
 		result, err := dispatch(ctx, req)
 		if err != nil && !req.IsCall() {
 			// A notification has no response to carry an error, and one returned
@@ -135,6 +140,40 @@ func (s *server) handler() jsonrpc2.Handler {
 		}
 		return result, err
 	}
+}
+
+// clientDocumentURIKey carries textDocument.uri of a didOpen exactly as the
+// client sent it.
+type clientDocumentURIKey struct{}
+
+// withClientDocumentURI keeps the document URI of a didOpen as the client wrote
+// it. go.lsp.dev/uri rewrites every URI it decodes into VS Code's form ("@"
+// becomes "%40", "file:///C:/" becomes "file:///c%3A/"), and a client that uses
+// another form would not recognize the diagnostics and edits sent back for it.
+// The LSP specification asks each side to answer in the form the other uses.
+func withClientDocumentURI(ctx context.Context, params []byte) context.Context {
+	var p struct {
+		TextDocument struct {
+			URI string `json:"uri"`
+		} `json:"textDocument"`
+	}
+	if json.Unmarshal(params, &p) != nil || p.TextDocument.URI == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, clientDocumentURIKey{}, p.TextDocument.URI)
+}
+
+// clientDocumentURI is the URI to publish for a document the client opened as
+// decoded: the client's own spelling of it when that names the same document.
+func clientDocumentURI(ctx context.Context, decoded uri.URI) string {
+	raw, _ := ctx.Value(clientDocumentURIKey{}).(string)
+	if raw == "" {
+		return string(decoded)
+	}
+	if parsed, err := uri.Parse(raw); err != nil || parsed != decoded {
+		return string(decoded)
+	}
+	return raw
 }
 
 func notInitialized() error {
@@ -347,7 +386,7 @@ func (s *server) Exit(context.Context) error {
 
 var didOpenBeforeReverifyHook func(path string)
 
-func (s *server) DidOpen(_ context.Context, params *protocol.DidOpenTextDocumentParams) error {
+func (s *server) DidOpen(ctx context.Context, params *protocol.DidOpenTextDocumentParams) error {
 	if s.ready() == nil {
 		return nil
 	}
@@ -361,7 +400,7 @@ func (s *server) DidOpen(_ context.Context, params *protocol.DidOpenTextDocument
 	// restores one after a restart. Its lines aren't the file's, so it is left
 	// as it is until it is saved, like a document changed since its last save.
 	dirty := !matchesDisk(path, item.Text)
-	s.docs.openWithText(string(item.URI), path, item.Text, item.Version, dirty)
+	s.docs.openWithText(clientDocumentURI(ctx, item.URI), path, item.Text, item.Version, dirty)
 	if didOpenBeforeReverifyHook != nil {
 		didOpenBeforeReverifyHook(path)
 	}
