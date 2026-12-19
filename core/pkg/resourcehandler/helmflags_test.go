@@ -26,19 +26,27 @@ func TestGetResourcesWarnsHelmFlagsWithoutChart(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "values.yaml"), []byte("name: default\nenabled: true\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "configmap.yaml"), []byte("{{- if .Values.enabled }}\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Values.name }}\n{{- end }}\n"), 0o600))
 
+	// The chart renders, but the invalid root Terraform file fails the input.
+	brokenDir := filepath.Join(t.TempDir(), "broken")
+	require.NoError(t, os.CopyFS(filepath.Join(brokenDir, "chart"), os.DirFS(chartDir)))
+	require.NoError(t, os.WriteFile(filepath.Join(brokenDir, "main.tf"), []byte("resource \"kubernetes_config_map\" {\n"), 0o600))
+
 	const warning = "Helm flags have no effect, as no Helm chart was rendered from the scan input: "
 	for _, tc := range []struct {
 		name        string
-		input       string
+		inputs      []string
+		wantSkipped string
 		scanInfo    cautils.ScanInfo
 		wantWarning string
 		wantName    string
 	}{
-		{name: "--set on a plain manifest", input: manifest, scanInfo: cautils.ScanInfo{HelmSetValues: []string{"name=override"}}, wantWarning: warning + "--set\n", wantName: "settings"},
-		{name: "several flags on a plain manifest", input: manifest, scanInfo: cautils.ScanInfo{HelmSetValues: []string{"name=override"}, HelmReleaseName: "r", HelmKubeVersion: "1.31"}, wantWarning: warning + "--set, --release-name, --kube-version\n", wantName: "settings"},
-		{name: "--set on a chart", input: chartDir, scanInfo: cautils.ScanInfo{HelmSetValues: []string{"name=override"}}, wantName: "override"},
-		{name: "--set leaves a chart next to a manifest no resources", input: root, scanInfo: cautils.ScanInfo{HelmSetValues: []string{"enabled=false"}}, wantName: "settings"},
-		{name: "no Helm flags", input: manifest, wantName: "settings"},
+		{name: "--set on a plain manifest", inputs: []string{manifest}, scanInfo: cautils.ScanInfo{HelmSetValues: []string{"name=override"}}, wantWarning: warning + "--set\n", wantName: "settings"},
+		{name: "several flags on a plain manifest", inputs: []string{manifest}, scanInfo: cautils.ScanInfo{HelmSetValues: []string{"name=override"}, HelmReleaseName: "r", HelmKubeVersion: "1.31"}, wantWarning: warning + "--set, --release-name, --kube-version\n", wantName: "settings"},
+		{name: "--set on a chart", inputs: []string{chartDir}, scanInfo: cautils.ScanInfo{HelmSetValues: []string{"name=override"}}, wantName: "override"},
+		{name: "--set leaves a chart next to a manifest no resources", inputs: []string{root}, scanInfo: cautils.ScanInfo{HelmSetValues: []string{"enabled=false"}}, wantName: "settings"},
+		{name: "--set on a skipped input with a chart and a plain manifest", inputs: []string{brokenDir, manifest}, scanInfo: cautils.ScanInfo{HelmSetValues: []string{"name=override"}}, wantWarning: warning + "--set\n", wantName: "settings", wantSkipped: brokenDir},
+		{name: "--set leaves a chart input no resources beside a manifest input", inputs: []string{chartDir, manifest}, scanInfo: cautils.ScanInfo{HelmSetValues: []string{"enabled=false"}}, wantName: "settings"},
+		{name: "no Helm flags", inputs: []string{manifest}, wantName: "settings"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logFile, err := os.Create(filepath.Join(t.TempDir(), "log"))
@@ -53,7 +61,7 @@ func TestGetResourcesWarnsHelmFlagsWithoutChart(t *testing.T) {
 				}),
 			})
 			scanInfo := tc.scanInfo
-			scanInfo.InputPatterns = []string{tc.input}
+			scanInfo.InputPatterns = tc.inputs
 			session := cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, &scanInfo, nil)
 
 			_, allResources, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, &scanInfo)
@@ -63,6 +71,13 @@ func TestGetResourcesWarnsHelmFlagsWithoutChart(t *testing.T) {
 				names = append(names, r.GetName())
 			}
 			assert.Equal(t, []string{tc.wantName}, names)
+			if tc.wantSkipped != "" {
+				var skipped []string
+				for _, s := range session.SkippedManifests {
+					skipped = append(skipped, s.Path)
+				}
+				assert.Contains(t, skipped, tc.wantSkipped)
+			}
 
 			require.NoError(t, logFile.Sync())
 			out, err := os.ReadFile(logFile.Name())

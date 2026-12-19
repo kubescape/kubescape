@@ -57,6 +57,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		var input loadedInput
 		var skipped []cautils.SkippedManifest
 		var ignoreFile string
+		var inputRenderedHelm bool
 		var err error
 
 		cloneDepth := scanInfo.EffectiveGitCloneDepth()
@@ -64,7 +65,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		if scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
 			// A chart-and-file input names one workload, leaving nothing to narrow.
 			input.sources, input.workloads, err = getWorkloadFromHelmChart(ctx, scanInfo.InputPatterns[path], scanInfo.ChartPath, scanInfo.FilePath, helmValueOpts, cloneDepth, scanInfo.WorkspaceDir)
-			helmRendered = helmRendered || err == nil
+			inputRenderedHelm = err == nil
 		} else {
 			pathFilter, filterErr := pathFilterFromScanInfo(ctx, scanInfo.InputPatterns[path], scanInfo)
 			if filterErr != nil {
@@ -78,11 +79,16 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				}
 			} else {
 				input.terraformLocations = map[string]cautils.SourceLocation{}
-				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &helmRendered, scanInfo.WorkspaceDir)
+				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, scanInfo.WorkspaceDir)
 				input.remote = remoteName(scanInfo.InputPatterns[path], cloneDepth)
 			}
 		}
 		sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, skipped...)
+		// An input that fails to load is discarded with any chart it rendered. A
+		// chart whose values leave the input no resources still counts.
+		if err == nil || errors.Is(err, ErrNoScannableResources) {
+			helmRendered = helmRendered || inputRenderedHelm
+		}
 		if err != nil {
 			if len(scanInfo.InputPatterns) > 1 {
 				logger.L().Ctx(ctx).Warning("failed to load input path, skipping",
