@@ -993,11 +993,19 @@ func redactShellState(script string, state argState) string {
 	last := 0
 	jsonKey := 0
 	redirOperand := false
+	inCaseHeader := false
+	inCaseBody := false
+	inCasePattern := false
 	for _, span := range shellWords(script) {
-		// A new command in a list or pipeline runs another client.
-		if shellCommandBoundary(script[last:span[0]]) {
+		gap := script[last:span[0]]
+		// A new command in a list or pipeline runs another client. Keep a
+		// pending redirection operand across the '&' in '2>&1'.
+		if !redirOperand && shellCommandBoundary(gap) {
 			state.newCommand()
 			redirOperand = false
+			if inCaseBody && strings.Contains(gap, ";;") {
+				inCasePattern = true
+			}
 		}
 		// JSON in one word, as in '{"token":"x y"}', is masked as written,
 		// before unquoting drops the quotes that mark it. The client tracking
@@ -1005,29 +1013,51 @@ func redactShellState(script string, state argState) string {
 		original := shellUnquote(script[span[0]:span[1]])
 		raw := redactJSONSecrets(script[span[0]:span[1]])
 		word := shellUnquote(raw)
+		if inCasePattern && strings.Contains(gap, ")") {
+			state.newCommand()
+			inCasePattern = false
+		}
+		if inCaseBody && inCasePattern && !isQuoted(raw) && original == "esac" {
+			inCaseBody = false
+			inCasePattern = false
+		}
 		if !state.started {
 			if redirOperand {
 				redirOperand = false
-				b.WriteString(script[last:span[0]])
-				b.WriteString(raw)
+				b.WriteString(gap)
+				b.WriteString(redactSubstitutions(raw))
 				last = span[1]
 				continue
 			}
 			if !isQuoted(raw) {
+				if original == "case" {
+					inCaseHeader = true
+				}
 				if isShellControlWord(original) {
-					b.WriteString(script[last:span[0]])
+					b.WriteString(gap)
 					b.WriteString(raw)
 					last = span[1]
 					continue
 				}
 				if isRedir, needsOperand := shellRedirState(raw); isRedir {
 					redirOperand = needsOperand
-					b.WriteString(script[last:span[0]])
-					b.WriteString(raw)
+					b.WriteString(gap)
+					b.WriteString(redactSubstitutions(raw))
 					last = span[1]
 					continue
 				}
 			}
+		} else if inCaseHeader && !isQuoted(raw) && original == "in" {
+			inCaseHeader = false
+			inCaseBody = true
+			inCasePattern = true
+		} else if inCasePattern && !isQuoted(raw) && strings.HasSuffix(raw, ")") {
+			b.WriteString(gap)
+			b.WriteString(redactSubstitutions(raw))
+			last = span[1]
+			state.newCommand()
+			inCasePattern = false
+			continue
 		}
 		redacted := raw
 		var masked string
