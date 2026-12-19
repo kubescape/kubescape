@@ -41,6 +41,20 @@ kubescape lsp --help
 
 > **Protocol note:** Standard output (`stdout`) carries only LSP JSON-RPC frames. All Kubescape logs are redirected to standard error (`stderr`).
 
+### When the Exclude quick fix is offered
+
+Whether the `Kubescape: Exclude ...` quick fix is offered depends on the exceptions file and on what the editor supports:
+
+| Exceptions file | Offered when the editor supports |
+|---|---|
+| Open in the editor, saved or not, even if it isn't on disk | `workspace.workspaceEdit.documentChanges`. The edit carries the open document's version, so the editor rejects it if the document has changed since. |
+| Not open and not on disk | `workspace.workspaceEdit.documentChanges`, and `create` in `workspace.workspaceEdit.resourceOperations`. The edit creates the file with `CreateFile`, which fails rather than overwrite a file that was created in the meantime. The entry is then inserted without a version check, so a change made to the new file between those two steps isn't detected. |
+| Not open but on disk | Not offered. Open the exceptions file in the editor, then ask for quick fixes again. |
+
+When the editor also supports `textDocument.codeAction.dataSupport` and resolving the `edit` property (`textDocument.codeAction.resolveSupport`), the edit that creates a missing file is computed through `codeAction/resolve` when you pick the action.
+
+The quick fix is also withheld when the exceptions file can't be read, when the new entry would make the file larger than 32 MiB, and, if the file isn't open, when its path is a dangling symlink.
+
 ---
 
 ## Editor Setup
