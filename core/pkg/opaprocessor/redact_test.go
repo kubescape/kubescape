@@ -1055,6 +1055,15 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 			[]string{"sh", "-c", `echo \(docker login -p 8080:80`},
 			[]string{"sh", "-c", `echo \(docker login -p 8080:80`},
 		},
+		// A literal (sshpass reads no sshpass options, so curl -u stays masked.
+		{
+			[]string{"curl", "(sshpass", "-P", "-u", "user:" + fake},
+			[]string{"curl", "(sshpass", "-P", "-u", "user:XXXXXX"},
+		},
+		{
+			[]string{"sh", "-c", "curl '(sshpass' -P -u user:" + fake},
+			[]string{"sh", "-c", "curl '(sshpass' -P -u user:XXXXXX"},
+		},
 		// Text that is not a group is left as written.
 		{
 			[]string{"sh", "-c", "echo (docker) login -p 8080:80"},

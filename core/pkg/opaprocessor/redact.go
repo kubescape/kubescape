@@ -415,9 +415,9 @@ type argState struct {
 	// groupDepth counts the ( groups opened by the words so far and not yet
 	// closed, so a ) ending a masked value is kept.
 	groupDepth int
-	// textParen is set when the word starts with a quoted or escaped (,
-	// which is text and opens no group.
-	textParen bool
+	// groupOpener is set when the word starts with a shell group's (. A
+	// quoted or escaped (, or one in an argument of no shell, is text.
+	groupOpener bool
 }
 
 // registryClients log in to a registry with -p as the password, but only in
@@ -509,7 +509,7 @@ func (s *argState) next(word string) {
 	if !assignment && !s.sshpassValue {
 		name := word[strings.LastIndex(word, "/")+1:]
 		// A command that opens a group, as (docker login ...), is still named.
-		if !s.textParen {
+		if s.groupOpener {
 			name = strings.TrimLeft(name, "(")
 		}
 		lftpCommandName := false
@@ -584,7 +584,11 @@ func (s *argState) next(word string) {
 	}
 	sshpassOpt, sshpassAttached, sshpassValue := sshpassOption(word)
 	s.sshpassValue = s.sshpassOptions && !wasSSHPassValue && sshpassValue && sshpassAttached == ""
-	if !assignment && strings.TrimLeft(word[strings.LastIndex(word, "/")+1:], "(") == "sshpass" {
+	base := word[strings.LastIndex(word, "/")+1:]
+	if s.groupOpener {
+		base = strings.TrimLeft(base, "(")
+	}
+	if !assignment && base == "sshpass" {
 		s.sshpassOptions = true
 	}
 	// A lone ( opens a group of lftp commands, as in ( open -u ... ), so
@@ -912,7 +916,7 @@ func redactShellState(script string, state argState) string {
 		original := shellUnquote(source)
 		raw := redactJSONSecrets(source)
 		word := shellUnquote(raw)
-		state.textParen = strings.HasPrefix(original, "(") && !strings.HasPrefix(source, "(")
+		state.groupOpener = strings.HasPrefix(source, "(")
 		redacted := raw
 		var masked string
 		switch {
