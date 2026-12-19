@@ -1809,19 +1809,7 @@ func (h *FixHandler) ApplyChanges(ctx context.Context, resourcesToFix []Resource
 
 		var destOverlayDir string
 		if output != nil {
-			if destKustPath, ok := outputPaths[plan.kustFile]; ok {
-				destOverlayDir = filepath.Dir(destKustPath)
-			} else {
-				sharedRoot, sErr := h.sharedScanRoot()
-				if sErr == nil {
-					if rel, rErr := filepath.Rel(sharedRoot, dir); rErr == nil {
-						destOverlayDir = filepath.Join(output.dir, rel)
-					}
-				}
-				if destOverlayDir == "" {
-					destOverlayDir = filepath.Join(output.dir, filepath.Base(dir))
-				}
-			}
+			destOverlayDir = h.overlayDestination(output.dir, outputPaths, plan)
 		}
 
 		overlayExecutions = append(overlayExecutions, overlayExecution{
@@ -1891,6 +1879,64 @@ func (h *FixHandler) ApplyChanges(ctx context.Context, resourcesToFix []Resource
 	}
 
 	return len(updatedFiles), errors
+}
+
+// overlayDestination is the directory an overlay's files are written to under
+// outputDir: next to the overlay's own fixed copy when the kustomization file
+// is one of them, otherwise beside the overlay's path under outputDir.
+func (h *FixHandler) overlayDestination(outputDir string, outputPaths map[string]string, plan *overlayFixPlan) string {
+	if destKustPath, ok := outputPaths[plan.kustFile]; ok {
+		return filepath.Dir(destKustPath)
+	}
+	if sharedRoot, sErr := h.sharedScanRoot(); sErr == nil {
+		if rel, rErr := filepath.Rel(sharedRoot, plan.overlayDir); rErr == nil {
+			return filepath.Join(outputDir, rel)
+		}
+	}
+	return filepath.Join(outputDir, filepath.Base(plan.overlayDir))
+}
+
+// PlannedOverlayPatchFiles returns the files ApplyChanges writes for Kustomize
+// overlay fixes under --output-dir: every patch file, and the updated
+// kustomization file when it changes. It plans without writing, so a caller can
+// refuse a destination that another output of the same run already uses before
+// any file is written.
+func (h *FixHandler) PlannedOverlayPatchFiles(resourcesToFix []ResourceFixInfo) ([]string, error) {
+	if h.fixInfo == nil || h.fixInfo.OutputDir == "" {
+		return nil, nil
+	}
+	outputPaths, err := h.OutputPaths(resourcesToFix)
+	if err != nil {
+		return nil, err
+	}
+	overlayFixesByDir := make(map[string][]ResourceFixInfo)
+	for _, fix := range resourcesToFix {
+		if fix.isKustomizeOverlay {
+			overlayFixesByDir[fix.kustomizeOverlayDir] = append(overlayFixesByDir[fix.kustomizeOverlayDir], fix)
+		}
+	}
+	dirs := make([]string, 0, len(overlayFixesByDir))
+	for dir := range overlayFixesByDir {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+
+	outputDir := filepath.Clean(h.fixInfo.OutputDir)
+	planned := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		plan, err := planOverlayChanges(dir, overlayFixesByDir[dir], h.sourceRoot)
+		if err != nil {
+			return nil, fmt.Errorf("failed to plan kustomize overlay fixes in %s: %w", dir, err)
+		}
+		destOverlayDir := h.overlayDestination(outputDir, outputPaths, plan)
+		for _, patch := range plan.patches {
+			planned = append(planned, filepath.Join(destOverlayDir, "patches", patch.fileName))
+		}
+		if plan.updatedKust != plan.originalKust || len(plan.patches) > 0 {
+			planned = append(planned, filepath.Join(destOverlayDir, plan.kustFileName))
+		}
+	}
+	return planned, nil
 }
 
 func applyFileChanges(ctx context.Context, path string, fixes []ResourceFixInfo, output *outputTree, destination string, sourceRoot *os.Root) (err error) {

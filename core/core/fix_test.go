@@ -2054,7 +2054,7 @@ func TestCheckCompanionCollisionsRefusesTwoOutputsOfOneRun(t *testing.T) {
 		HelmValuesFile:  filepath.Join(dir, "renderer.sh"),
 	}
 
-	err := checkCompanionCollisions(fixInfo, nil, nil)
+	err := checkCompanionCollisions(fixInfo, nil, nil, nil)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "renderer.sh")
@@ -2067,10 +2067,34 @@ func TestCheckCompanionCollisionsRefusesAValuesFileOnAFixedCopy(t *testing.T) {
 	fixInfo := &metav1.FixInfo{HelmValuesFile: filepath.Join(dir, "deploy.yaml")}
 	fixedCopies := map[string]string{"deploy.yaml": filepath.Join(dir, "deploy.yaml")}
 
-	err := checkCompanionCollisions(fixInfo, nil, fixedCopies)
+	err := checkCompanionCollisions(fixInfo, nil, fixedCopies, nil)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "fixed copy")
+}
+
+func TestCheckCompanionCollisionsRefusesAnOverlayPatchOnTheValuesFile(t *testing.T) {
+	dir := t.TempDir()
+	valuesFile := filepath.Join(dir, "patches", "deploy-patch.yaml")
+	fixInfo := &metav1.FixInfo{HelmValuesFile: valuesFile}
+
+	err := checkCompanionCollisions(fixInfo, nil, nil, []string{valuesFile})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--output-helm-values")
+}
+
+func TestCheckCompanionCollisionsAllowsAnOverlayPatchBesideAFixedCopy(t *testing.T) {
+	dir := t.TempDir()
+	fixInfo := &metav1.FixInfo{HelmValuesFile: filepath.Join(dir, "values.yaml")}
+	// The overlay patch is written under --output-dir, beside the fixed copies
+	// of the same tree; that is its normal destination, not a collision.
+	fixedCopies := map[string]string{
+		"deploy.yaml": filepath.Join(dir, "deploy.yaml"),
+	}
+	overlayOutputs := []string{filepath.Join(dir, "patches", "deploy-patch.yaml")}
+
+	assert.NoError(t, checkCompanionCollisions(fixInfo, nil, fixedCopies, overlayOutputs))
 }
 
 // TestCheckCompanionCollisionsAllowsDistinctOutputs keeps the valid case
@@ -2083,7 +2107,7 @@ func TestCheckCompanionCollisionsAllowsDistinctOutputs(t *testing.T) {
 	}
 	fixedCopies := map[string]string{"deploy.yaml": filepath.Join(dir, "deploy.yaml")}
 
-	assert.NoError(t, checkCompanionCollisions(fixInfo, nil, fixedCopies))
+	assert.NoError(t, checkCompanionCollisions(fixInfo, nil, fixedCopies, nil))
 }
 
 // End-to-end: a chart scanned with non-default Helm values (--set mode=production)

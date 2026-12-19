@@ -150,7 +150,18 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 				return err
 			}
 		}
-		if err := checkCompanionCollisions(fixInfo, helmSuggestions, outputPaths); err != nil {
+		// --output-dir also writes the Kustomize overlay patches and the updated
+		// kustomization file. They are planned here, not only in ApplyChanges,
+		// because the values file and the patch below are written first and an
+		// overlay patch must not be able to replace them.
+		var overlayOutputs []string
+		if outputPaths != nil {
+			overlayOutputs, err = handler.PlannedOverlayPatchFiles(resourcesToFix)
+			if err != nil {
+				return err
+			}
+		}
+		if err := checkCompanionCollisions(fixInfo, helmSuggestions, outputPaths, overlayOutputs); err != nil {
 			return err
 		}
 		// A values file or a Kustomize document can land inside --output-dir,
@@ -459,9 +470,19 @@ func plannedCompanionOutputs(fixInfo *metav1.FixInfo, helmSuggestions []fixhandl
 }
 
 // checkCompanionCollisions refuses two outputs of one run that name the same
-// file. fixedCopies are the destinations --output-dir writes.
-func checkCompanionCollisions(fixInfo *metav1.FixInfo, helmSuggestions []fixhandler.HelmFixSuggestion, fixedCopies map[string]string) error {
+// file. fixedCopies are the destinations --output-dir writes, and
+// overlayOutputs are the overlay patches and kustomization files it writes
+// there; an overlay output may sit beside a fixed copy of the same tree, so it
+// is compared with the named outputs only.
+func checkCompanionCollisions(fixInfo *metav1.FixInfo, helmSuggestions []fixhandler.HelmFixSuggestion, fixedCopies map[string]string, overlayOutputs []string) error {
 	companions := plannedCompanionOutputs(fixInfo, helmSuggestions)
+	for _, overlayPath := range overlayOutputs {
+		for _, companion := range companions {
+			if fixhandler.OutputPathsCollide(overlayPath, companion.path) {
+				return fmt.Errorf("--output-dir writes the Kustomize overlay file %q, which %s already uses (%q): give it a different path", overlayPath, companion.what, companion.path)
+			}
+		}
+	}
 	for i := range companions {
 		for j := i + 1; j < len(companions); j++ {
 			if fixhandler.OutputPathsCollide(companions[i].path, companions[j].path) {
