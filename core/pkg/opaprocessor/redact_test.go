@@ -985,6 +985,11 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 			[]string{"sh", "-c", "(sshpass -p" + fake + " ssh host)"},
 			[]string{"sh", "-c", "(sshpass -pXXXXXX ssh host)"},
 		},
+		// A quoted ( is text, so it names no client.
+		{
+			[]string{"sh", "-c", `echo "(docker" login -p 8080:80`},
+			[]string{"sh", "-c", `echo "(docker" login -p 8080:80`},
+		},
 		// Text that is not a group is left as written.
 		{
 			[]string{"sh", "-c", "echo (docker) login -p 8080:80"},

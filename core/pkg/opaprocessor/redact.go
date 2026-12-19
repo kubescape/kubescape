@@ -303,6 +303,9 @@ type argState struct {
 	// groupDepth counts the ( groups opened by the words so far and not yet
 	// closed, so a ) ending a masked value is kept.
 	groupDepth int
+	// textParen is set when the word starts with a quoted or escaped (,
+	// which is text and opens no group.
+	textParen bool
 }
 
 // registryClients log in to a registry with -p as the password, but only in
@@ -394,7 +397,9 @@ func (s *argState) next(word string) {
 	if !assignment && !s.sshpassValue {
 		name := word[strings.LastIndex(word, "/")+1:]
 		// A command that opens a group, as (docker login ...), is still named.
-		name = strings.TrimLeft(name, "(")
+		if !s.textParen {
+			name = strings.TrimLeft(name, "(")
+		}
 		lftpCommandName := false
 		if s.lftpScript && !s.started {
 			// An lftp script groups commands in (), as in (open -u ...),
@@ -785,6 +790,7 @@ func redactShellState(script string, state argState) string {
 		closing := raw[len(raw)-closers:]
 		raw = raw[:len(raw)-closers]
 		word := shellUnquote(raw)
+		state.textParen = strings.HasPrefix(word, "(") && !strings.HasPrefix(raw, "(")
 		redacted := raw
 		var masked string
 		switch {
