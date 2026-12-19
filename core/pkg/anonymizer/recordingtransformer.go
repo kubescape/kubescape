@@ -10,8 +10,9 @@ import (
 )
 
 type recordingTransformer struct {
-	delegate Transformer
-	byPrefix map[string]map[string]string
+	delegate        Transformer
+	byPrefix        map[string]map[string]string
+	labelPseudonyms map[string]struct{}
 }
 
 func newRecordingTransformer(delegate Transformer) *recordingTransformer {
@@ -22,6 +23,7 @@ func newRecordingTransformer(delegate Transformer) *recordingTransformer {
 			"ns":  {},
 			"lbl": {},
 		},
+		labelPseudonyms: map[string]struct{}{},
 	}
 }
 
@@ -48,6 +50,12 @@ func (t *recordingTransformer) Transform(prefix, value string) (string, error) {
 		if _, exists := replacements[value]; !exists {
 			replacements[value] = transformed
 		}
+	}
+	if prefix == "lbl" && value != "" {
+		if t.labelPseudonyms == nil {
+			t.labelPseudonyms = make(map[string]struct{})
+		}
+		t.labelPseudonyms[transformed] = struct{}{}
 	}
 
 	return transformed, nil
@@ -105,6 +113,11 @@ func (t *recordingTransformer) replaceKnownIdentitiesInPlaintext(value string) s
 	replacements := make(map[string]string)
 	for _, prefix := range []string{"res", "ns"} {
 		for original, transformed := range t.byPrefix[prefix] {
+			// A generated label pseudonym keeps label semantics even when a
+			// resource elsewhere in the report has the same spelling.
+			if _, generatedLabel := t.labelPseudonyms[original]; generatedLabel {
+				continue
+			}
 			if _, exists := replacements[original]; !exists {
 				replacements[original] = transformed
 			}
