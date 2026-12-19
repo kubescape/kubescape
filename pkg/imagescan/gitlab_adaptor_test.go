@@ -1464,6 +1464,8 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 
 		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images[:1])
 		require.ErrorContains(t, err, "partial fallback error")
+		require.ErrorContains(t, err, `duplicate vulnerability id "vuln-1"`)
+		require.ErrorContains(t, err, "unstable")
 		assert.Equal(t, []string{"active", "fallback:", "fallback:page-2"}, calls)
 		require.Len(t, reports, 1)
 		require.Len(t, reports[0].Vulnerabilities, 2)

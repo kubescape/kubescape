@@ -377,7 +377,16 @@ type vulnCacheEntry struct {
 
 const maxGitLabVulnerabilityPages = 1000
 
+// A union fallback combines selected and inactive states that previously
+// paginated separately, so it may need up to twice as many pages while
+// remaining bounded.
+const maxGitLabFallbackVulnerabilityPages = 2 * maxGitLabVulnerabilityPages
+
 func nextGitLabVulnerabilityCursor(hasNextPage bool, endCursor string, seen map[string]struct{}, pagesFetched int) (string, bool, error) {
+	return nextGitLabVulnerabilityCursorLimit(hasNextPage, endCursor, seen, pagesFetched, maxGitLabVulnerabilityPages)
+}
+
+func nextGitLabVulnerabilityCursorLimit(hasNextPage bool, endCursor string, seen map[string]struct{}, pagesFetched int, maxPages int) (string, bool, error) {
 	if !hasNextPage {
 		return "", false, nil
 	}
@@ -387,8 +396,8 @@ func nextGitLabVulnerabilityCursor(hasNextPage bool, endCursor string, seen map[
 	if _, exists := seen[endCursor]; exists {
 		return "", false, fmt.Errorf("gitlab vulnerability pagination repeated cursor %q", endCursor)
 	}
-	if pagesFetched >= maxGitLabVulnerabilityPages {
-		return "", false, fmt.Errorf("gitlab vulnerability pagination exceeded the %d-page safety limit", maxGitLabVulnerabilityPages)
+	if pagesFetched >= maxPages {
+		return "", false, fmt.Errorf("gitlab vulnerability pagination exceeded the %d-page safety limit", maxPages)
 	}
 
 	seen[endCursor] = struct{}{}
@@ -417,6 +426,10 @@ func inactiveGitLabVulnerabilityStates(active []string) []string {
 	return missing
 }
 
+func gitLabDuplicateVulnerabilityIDError(id string) error {
+	return fmt.Errorf("gitlab vulnerability pagination returned duplicate vulnerability id %q, result may be unstable", id)
+}
+
 func appendUniqueGitLabNodes(nodes []gitlabVulnerabilityNode, seen map[string]struct{}, page []gitlabVulnerabilityNode) ([]gitlabVulnerabilityNode, string) {
 	var duplicateID string
 	for _, node := range page {
@@ -442,6 +455,7 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 	query string,
 	states []string,
 	requireTitleForPartial bool,
+	maxPages int,
 ) ([]gitlabVulnerabilityNode, error) {
 	var nodes []gitlabVulnerabilityNode
 	var afterCursor string
@@ -478,6 +492,7 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 			// Execution errors may accompany usable partial data. Keep
 			// this page's unique findings, but stop and return the error so
 			// the result cannot be mistaken for a complete scan.
+			graphqlErr := fmt.Errorf("graphql error: %s", resp.Errors[0].Message)
 			if resp.Data.Project != nil && resp.Data.Project.Vulnerabilities != nil {
 				var usable []gitlabVulnerabilityNode
 				for _, node := range resp.Data.Project.Vulnerabilities.Nodes {
@@ -485,9 +500,16 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 						usable = append(usable, node)
 					}
 				}
-				nodes, _ = appendUniqueGitLabNodes(nodes, seenIDs, usable)
+				var duplicateID string
+				nodes, duplicateID = appendUniqueGitLabNodes(nodes, seenIDs, usable)
+				if duplicateID != "" {
+					fetchErr = errors.Join(graphqlErr, gitLabDuplicateVulnerabilityIDError(duplicateID))
+				} else {
+					fetchErr = graphqlErr
+				}
+			} else {
+				fetchErr = graphqlErr
 			}
-			fetchErr = fmt.Errorf("graphql error: %s", resp.Errors[0].Message)
 			logger.L().Warning("failed to fetch vulnerabilities due to graphql error, result may be incomplete", helpers.Error(fetchErr))
 			break
 		}
@@ -511,17 +533,18 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 		var duplicateID string
 		nodes, duplicateID = appendUniqueGitLabNodes(nodes, seenIDs, resp.Data.Project.Vulnerabilities.Nodes)
 		if duplicateID != "" {
-			fetchErr = fmt.Errorf("gitlab vulnerability pagination returned duplicate vulnerability id %q, result may be unstable", duplicateID)
+			fetchErr = gitLabDuplicateVulnerabilityIDError(duplicateID)
 			logger.L().Warning("stopping unstable gitlab vulnerability pagination", helpers.Error(fetchErr))
 			break
 		}
 		pagesFetched++
 
-		afterCursor, hasNextPage, fetchErr = nextGitLabVulnerabilityCursor(
+		afterCursor, hasNextPage, fetchErr = nextGitLabVulnerabilityCursorLimit(
 			resp.Data.Project.Vulnerabilities.PageInfo.HasNextPage,
 			resp.Data.Project.Vulnerabilities.PageInfo.EndCursor,
 			seenCursors,
 			pagesFetched,
+			maxPages,
 		)
 		if fetchErr != nil {
 			logger.L().Warning("stopping invalid gitlab vulnerability pagination, result may be incomplete", helpers.Error(fetchErr))
@@ -691,7 +714,7 @@ func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 				aggErr = errors.Join(aggErr, entry.err)
 			}
 		} else {
-			projectNodes, projectFetchErr = a.fetchGitLabVulnerabilityPages(ctx, client, fullPath, gitLabActiveVulnerabilityQuery, states, true)
+			projectNodes, projectFetchErr = a.fetchGitLabVulnerabilityPages(ctx, client, fullPath, gitLabActiveVulnerabilityQuery, states, true, maxGitLabVulnerabilityPages)
 			cache[fullPath] = vulnCacheEntry{nodes: projectNodes, err: projectFetchErr}
 			if projectFetchErr != nil {
 				aggErr = errors.Join(aggErr, projectFetchErr)
@@ -705,7 +728,7 @@ func (a *GitlabAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 		} else if projectFetchErr == nil && len(inactiveStates) > 0 {
 			entry, ok := fallbackCache[fullPath]
 			if !ok {
-				nodes, err := a.fetchGitLabVulnerabilityPages(ctx, client, fullPath, gitLabFallbackVulnerabilityQuery, fallbackStates, false)
+				nodes, err := a.fetchGitLabVulnerabilityPages(ctx, client, fullPath, gitLabFallbackVulnerabilityQuery, fallbackStates, false, maxGitLabFallbackVulnerabilityPages)
 				entry = vulnCacheEntry{nodes: nodes, err: err}
 				fallbackCache[fullPath] = entry
 			}
