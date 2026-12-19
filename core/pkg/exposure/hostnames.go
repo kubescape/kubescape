@@ -16,12 +16,18 @@ import "strings"
 // does not expose every host in example.com through that listener.
 func listenerRouteHostnames(listenerHost string, routeHosts []string) []string {
 	listenerHost = strings.ToLower(listenerHost)
+	if listenerHost != "" && !isValidGatewayHostname(listenerHost) {
+		return nil
+	}
 	if len(routeHosts) == 0 {
 		return []string{listenerHost}
 	}
 	var hosts []string
 	for _, routeHost := range routeHosts {
 		routeHost = strings.ToLower(routeHost)
+		if !isValidGatewayHostname(routeHost) {
+			continue
+		}
 		switch {
 		case listenerHost == "", listenerHost == routeHost:
 			hosts = append(hosts, routeHost)
@@ -34,8 +40,24 @@ func listenerRouteHostnames(listenerHost string, routeHosts []string) []string {
 	return hosts
 }
 
+func isValidGatewayHostname(host string) bool {
+	if host == "" || strings.ContainsAny(host, " \t\r\n") {
+		return false
+	}
+	if strings.HasPrefix(host, "*.") {
+		host = host[2:]
+		if host == "" {
+			return false
+		}
+	}
+	if strings.Contains(host, "*") || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	return true
+}
+
 func wildcardHostnameMatches(pattern, hostname string) bool {
-	if !strings.HasPrefix(pattern, "*.") || len(pattern) <= 2 {
+	if !strings.HasPrefix(pattern, "*.") || !isValidGatewayHostname(pattern) || !isValidGatewayHostname(hostname) {
 		return false
 	}
 	suffix := pattern[1:]

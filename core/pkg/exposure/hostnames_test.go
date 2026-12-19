@@ -42,6 +42,15 @@ func TestListenerRouteHostnameIntersection(t *testing.T) {
 		{"route wildcard rejects empty prefix", ".example.com", []string{"*.example.com"}, nil},
 		{"degenerate wildcard pattern rejected", "*.", []string{"."}, nil},
 		{"degenerate wildcard does not match trailing dot", "*.", []string{"app.example.com."}, nil},
+		{"degenerate wildcard exact match rejected", "*.", []string{"*."}, nil},
+		{"degenerate wildcard listener with unrestricted route rejected", "*.", nil, nil},
+		{"empty leading label exact match rejected", ".example.com", []string{".example.com"}, nil},
+		{"unrestricted listener rejects malformed route hosts", "", []string{".example.com", "*.", "a.*.example.com", "a..example.com"}, nil},
+		{"wildcard rejects double leading dot", "*.example.com", []string{"..example.com"}, nil},
+		{"wildcard rejects empty leading label before subdomain", "*.example.com", []string{".a.example.com"}, nil},
+		{"wildcard rejects non-leftmost wildcard", "*.example.com", []string{"a.*.example.com"}, nil},
+		{"wildcard rejects double wildcard", "*.example.com", []string{"*.*.example.com"}, nil},
+		{"wildcard rejects empty label in pattern", "*..example.com", []string{"a..example.com"}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := listenerRouteHostnames(tt.listener, tt.route); !reflect.DeepEqual(got, tt.want) {
