@@ -816,6 +816,15 @@ func TestRedactArg_ClientPasswordFlags(t *testing.T) {
 		{"mongodump --host db -u admin -p " + fake + " --authenticationDatabase admin --out /backup", "mongodump --host db -u admin -p XXXXXX --authenticationDatabase admin --out /backup"},
 		{"mongosh --host db --port 27017 -u admin -p " + fake + " --eval 'db.stats()'", "mongosh --host db --port 27017 -u admin -p XXXXXX --eval 'db.stats()'"},
 		{"/usr/bin/mongorestore -u admin -p " + fake + " /backup", "/usr/bin/mongorestore -u admin -p XXXXXX /backup"},
+		// MongoDB tools match only at command position and treat -p as optional.
+		{"kubectl exec mongosh -- docker run -p 8080:80 nginx", "kubectl exec mongosh -- docker run -p 8080:80 nginx"},
+		{"kubectl exec pod -- mongosh -p " + fake + " --eval 'db.stats()'", "kubectl exec pod -- mongosh -p XXXXXX --eval 'db.stats()'"},
+		{"kubectl exec pod -- env FOO=1 mongosh -p " + fake, "kubectl exec pod -- env FOO=1 mongosh -p XXXXXX"},
+		{"sudo mongosh -p " + fake, "sudo mongosh -p XXXXXX"},
+		{"mongosh -p --eval 'db.stats()'", "mongosh -p --eval 'db.stats()'"},
+		{"mongosh -p -" + fake + " --eval 'db.stats()'", "mongosh -p XXXXXX --eval 'db.stats()'"},
+		{"mongosh -p true --eval 'db.stats()'", "mongosh -p XXXXXX --eval 'db.stats()'"},
+		{"mongosh -p false --eval 'db.stats()'", "mongosh -p XXXXXX --eval 'db.stats()'"},
 		// Attached and grouped forms, as the clients' option parsers read them.
 		{"sshpass -vp " + fake + " ssh host", "sshpass -vp XXXXXX ssh host"},
 		{"sshpass -vp" + fake + " ssh host", "sshpass -vpXXXXXX ssh host"},
@@ -911,6 +920,13 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 		{[]string{"ldapsearch", "-x", "-w", fake, "-b", "dc=example,dc=org"}, []string{"ldapsearch", "-x", "-w", "XXXXXX", "-b", "dc=example,dc=org"}},
 		{[]string{"sqlcmd", "-S", "db", "-U", "sa", "-P", "-" + fake}, []string{"sqlcmd", "-S", "db", "-U", "sa", "-P", "XXXXXX"}},
 		{[]string{"mongosh", "--host", "db", "-u", "admin", "-p", fake}, []string{"mongosh", "--host", "db", "-u", "admin", "-p", "XXXXXX"}},
+		// MongoDB tools match only at command position and treat -p as optional.
+		{[]string{"kubectl", "exec", "mongosh", "--", "docker", "run", "-p", "8080:80", "nginx"}, []string{"kubectl", "exec", "mongosh", "--", "docker", "run", "-p", "8080:80", "nginx"}},
+		{[]string{"kubectl", "exec", "pod", "--", "mongosh", "-p", fake, "--eval", "db.stats()"}, []string{"kubectl", "exec", "pod", "--", "mongosh", "-p", "XXXXXX", "--eval", "db.stats()"}},
+		{[]string{"kubectl", "exec", "pod", "--", "env", "FOO=1", "mongosh", "-p", fake}, []string{"kubectl", "exec", "pod", "--", "env", "FOO=1", "mongosh", "-p", "XXXXXX"}},
+		{[]string{"mongosh", "-p", "--eval", "db.stats()"}, []string{"mongosh", "-p", "--eval", "db.stats()"}},
+		{[]string{"mongosh", "-p", "-" + fake, "--eval", "db.stats()"}, []string{"mongosh", "-p", "XXXXXX", "--eval", "db.stats()"}},
+		{[]string{"mongosh", "-p", "true", "--eval", "db.stats()"}, []string{"mongosh", "-p", "XXXXXX", "--eval", "db.stats()"}},
 		// A -p after another command is not mongo's: docker run -p is a port.
 		{[]string{"sh", "-c", "mongosh --eval 'db.stats()' && docker run -p 8080:80 nginx"}, []string{"sh", "-c", "mongosh --eval 'db.stats()' && docker run -p 8080:80 nginx"}},
 		// A -P with nothing after it has no value to mask.

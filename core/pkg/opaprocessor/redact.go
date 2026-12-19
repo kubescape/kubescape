@@ -264,9 +264,11 @@ var attachedPasswordTools = map[string]struct{}{
 // client's getopt option string when it reads short options in groups, as
 // in ldapsearch -xw SECRET or -xwSECRET.
 type passwordFlag struct {
-	flag     string
-	attached bool
-	options  string
+	flag       string
+	attached   bool
+	options    string
+	optional   bool
+	commandPos bool
 }
 
 // ldapOptions are the getopt options every OpenLDAP client tool reads, after
@@ -276,29 +278,30 @@ const ldapOptions = "Cd:D:e:f:h:H:IMnNO:o:p:P:QR:U:vVw:WxX:y:Y:Z"
 // Clients whose password flag does not look like a password, so isSecretFlag
 // can't find it. redis-cli reads -a only as a separate word.
 var clientPasswordFlags = map[string]passwordFlag{
-	"redis-cli":   {"-a", false, ""},
-	"ldapsearch":  {"-w", true, "a:Ab:cE:F:l:Ls:S:tT:uz:" + ldapOptions},
-	"ldapmodify":  {"-w", true, "aE:rS:" + ldapOptions},
-	"ldapadd":     {"-w", true, "aE:rS:" + ldapOptions},
-	"ldapdelete":  {"-w", true, "r" + ldapOptions},
-	"ldapmodrdn":  {"-w", true, "rs:" + ldapOptions},
-	"ldappasswd":  {"-w", true, "Ea:As:St:T:" + ldapOptions},
-	"ldapwhoami":  {"-w", true, ldapOptions},
-	"ldapcompare": {"-w", true, "z" + ldapOptions},
-	"ldapexop":    {"-w", true, ldapOptions},
-	"sqlcmd":      {"-P", true, ""},
-	"bcp":         {"-P", true, ""},
-	// The MongoDB shells and tools take -p as the password, -p=SECRET too;
-	// their port is --port.
-	"mongosh":      {"-p", true, ""},
-	"mongo":        {"-p", true, ""},
-	"mongodump":    {"-p", true, ""},
-	"mongorestore": {"-p", true, ""},
-	"mongoexport":  {"-p", true, ""},
-	"mongoimport":  {"-p", true, ""},
-	"mongostat":    {"-p", true, ""},
-	"mongotop":     {"-p", true, ""},
-	"mongofiles":   {"-p", true, ""},
+	"redis-cli":   {flag: "-a"},
+	"ldapsearch":  {flag: "-w", attached: true, options: "a:Ab:cE:F:l:Ls:S:tT:uz:" + ldapOptions},
+	"ldapmodify":  {flag: "-w", attached: true, options: "aE:rS:" + ldapOptions},
+	"ldapadd":     {flag: "-w", attached: true, options: "aE:rS:" + ldapOptions},
+	"ldapdelete":  {flag: "-w", attached: true, options: "r" + ldapOptions},
+	"ldapmodrdn":  {flag: "-w", attached: true, options: "rs:" + ldapOptions},
+	"ldappasswd":  {flag: "-w", attached: true, options: "Ea:As:St:T:" + ldapOptions},
+	"ldapwhoami":  {flag: "-w", attached: true, options: ldapOptions},
+	"ldapcompare": {flag: "-w", attached: true, options: "z" + ldapOptions},
+	"ldapexop":    {flag: "-w", attached: true, options: ldapOptions},
+	"sqlcmd":      {flag: "-P", attached: true},
+	"bcp":         {flag: "-P", attached: true},
+	// The MongoDB shells and tools take -p as an optional password, -p=SECRET too;
+	// their port is --port. Match only at command position so a pod or argument
+	// named like a MongoDB tool does not mask another command's -p flag.
+	"mongosh":      {flag: "-p", attached: true, optional: true, commandPos: true},
+	"mongo":        {flag: "-p", attached: true, optional: true, commandPos: true},
+	"mongodump":    {flag: "-p", attached: true, optional: true, commandPos: true},
+	"mongorestore": {flag: "-p", attached: true, optional: true, commandPos: true},
+	"mongoexport":  {flag: "-p", attached: true, optional: true, commandPos: true},
+	"mongoimport":  {flag: "-p", attached: true, optional: true, commandPos: true},
+	"mongostat":    {flag: "-p", attached: true, optional: true, commandPos: true},
+	"mongotop":     {flag: "-p", attached: true, optional: true, commandPos: true},
+	"mongofiles":   {flag: "-p", attached: true, optional: true, commandPos: true},
 }
 
 // getoptValue reads word as a group of short options of a getopt option
@@ -380,13 +383,16 @@ var userPasswordClients = map[string]userPasswordFlags{
 type argState struct {
 	mysql, curl, lftp                   bool
 	sshpassOptions, sshpassValue        bool
-	started, mysqlFirst, afterWrapper   bool
-	pendingSecret, pendingScript        bool
-	pendingClientValue, pendingPassword bool
-	pendingCookie                       bool
+	started, mysqlFirst, afterWrapper, afterDoubleDash bool
+	pendingSecret, pendingScript                       bool
+	pendingClientValue, pendingPassword                bool
+	pendingCookie                                      bool
 	// passwordFlags maps the password flags of the clients seen so far to
 	// whether a password attached to the flag is read too.
 	passwordFlags map[string]bool
+	// optionalPasswordFlags records password flags that may omit their value
+	// (such as mongosh -p, which prompts interactively when followed by a flag).
+	optionalPasswordFlags map[string]bool
 	// groupedFlags are those password flags of the clients seen so far
 	// that their getopt also reads within a group of options.
 	groupedFlags []passwordFlag
@@ -487,7 +493,10 @@ var wrapperCommands = map[string]struct{}{
 func (s *argState) next(word string) {
 	assignment := isAssignment(word)
 	afterWrapper := s.afterWrapper
-	s.afterWrapper = false
+	afterDoubleDash := s.afterDoubleDash
+	s.afterWrapper = assignment && afterWrapper
+	s.afterDoubleDash = word == "--"
+	commandPos := !s.started || afterWrapper || afterDoubleDash
 	// This word is the user of lftp's user command, so the next is its password.
 	userOfLftpLogin := s.lftpUser
 	s.lftpUser = false
@@ -532,11 +541,20 @@ func (s *argState) next(word string) {
 			if client, ok := userPasswordClients[name]; ok {
 				s.addUserFlags(client)
 			}
-			if pf, ok := clientPasswordFlags[name]; ok {
+			if pf, ok := clientPasswordFlags[name]; ok && (!pf.commandPos || commandPos) {
 				if s.passwordFlags == nil {
 					s.passwordFlags = map[string]bool{}
 				}
+				_, alreadySeen := s.passwordFlags[pf.flag]
 				s.passwordFlags[pf.flag] = s.passwordFlags[pf.flag] || pf.attached
+				if pf.optional && !alreadySeen {
+					if s.optionalPasswordFlags == nil {
+						s.optionalPasswordFlags = map[string]bool{}
+					}
+					s.optionalPasswordFlags[pf.flag] = true
+				} else if !pf.optional {
+					delete(s.optionalPasswordFlags, pf.flag)
+				}
 				if pf.options != "" {
 					s.groupedFlags = append(s.groupedFlags, pf)
 				}
@@ -555,6 +573,7 @@ func (s *argState) next(word string) {
 				s.passwordFlags = map[string]bool{}
 			}
 			s.passwordFlags["-p"] = true
+			delete(s.optionalPasswordFlags, "-p")
 		case name == "registry" || name == "auth":
 			// The group of helm registry login and crane auth login.
 		default:
@@ -562,7 +581,7 @@ func (s *argState) next(word string) {
 		}
 		// Only a wrapper at the command position runs the next word.
 		_, wrapper := wrapperCommands[name]
-		s.afterWrapper = wrapper && (!s.started || afterWrapper)
+		s.afterWrapper = wrapper && commandPos
 	}
 	// A word that is the value of an sshpass option, as the prompt in
 	// sshpass -P -vf, is only that value: it is not read as options too.
@@ -582,12 +601,18 @@ func (s *argState) next(word string) {
 	lftpGroup := s.lftpScript && !s.started && word != "" && strings.Trim(word, "(") == ""
 	s.started = !lftpGroup && (s.started || strings.HasPrefix(word, "-") || !assignment)
 	_, clientPassword := s.passwordFlags[word]
+	clientPasswordOptional := clientPassword && s.optionalPasswordFlags[word]
+	clientPasswordRequired := clientPassword && !clientPasswordOptional
 	for _, pf := range s.groupedFlags {
 		if attached, ok := getoptValue(word, pf.options, pf.flag[1]); ok && attached == "" {
 			clientPassword = true
+			clientPasswordRequired = true
 		}
 	}
-	clientPassword = clientPassword || s.sshpassValue && sshpassOpt == 'p'
+	if s.sshpassValue && sshpassOpt == 'p' {
+		clientPassword = true
+		clientPasswordRequired = true
+	}
 	valueRequired := isValueRequiredFlag(word)
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
@@ -605,10 +630,10 @@ func (s *argState) next(word string) {
 		s.pendingUser = userPasswordClients["lftp"].sep
 	}
 	s.pendingCookie = s.curl && (word == "-b" || word == "--cookie")
-	s.pendingClientValue = clientPassword || s.pendingUser != "" || valueRequired
-	// After --password, true or false is the password. A word starting with
-	// '-' may still be the next flag, as in --password --port 80.
-	s.pendingPassword = s.pendingSecret && isPasswordName(word)
+	s.pendingClientValue = clientPasswordRequired || s.pendingUser != "" || valueRequired
+	// After --password (or optional MongoDB -p), true or false is the password.
+	// A word starting with '-' may still be the next flag, as in --password --port 80.
+	s.pendingPassword = s.pendingSecret && (isPasswordName(word) || clientPasswordOptional)
 	if userOfLftpLogin {
 		s.pendingSecret = true
 		s.pendingClientValue = true
