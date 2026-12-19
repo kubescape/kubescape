@@ -15,6 +15,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/attacktrack/v1alpha1"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/prioritization"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
+	corev1 "k8s.io/api/core/v1"
 )
 
 type ResourcesPrioritizationHandler struct {
@@ -263,7 +264,7 @@ func hasPodTemplateSpec(object map[string]any) bool {
 	if !ok {
 		return false
 	}
-	if containers, ok := spec["containers"].([]any); ok && len(containers) > 0 {
+	if hasContainerEntries(spec["containers"]) {
 		return true
 	}
 	template, ok := spec["template"].(map[string]any)
@@ -274,8 +275,23 @@ func hasPodTemplateSpec(object map[string]any) bool {
 	if !ok {
 		return false
 	}
-	containers, ok := templateSpec["containers"].([]any)
-	return ok && len(containers) > 0
+	return hasContainerEntries(templateSpec["containers"])
+}
+
+// hasContainerEntries reports whether raw is a non-empty container slice,
+// handling both generic JSON slices and typed []corev1.Container written by
+// opaprocessor.removePodData.
+func hasContainerEntries(raw any) bool {
+	switch containers := raw.(type) {
+	case []any:
+		return len(containers) > 0
+	case []map[string]any:
+		return len(containers) > 0
+	case []corev1.Container:
+		return len(containers) > 0
+	default:
+		return false
+	}
 }
 
 func (handler *ResourcesPrioritizationHandler) copyAttackTrack(attackTrack v1alpha1.IAttackTrack, lookup v1alpha1.IAttackTrackControlsLookup) v1alpha1.IAttackTrack {
