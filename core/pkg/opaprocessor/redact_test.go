@@ -894,6 +894,35 @@ func TestRedactionLimitsFailClosed(t *testing.T) {
 		assert.Equal(t, redactedValue, got)
 		assert.Less(t, elapsed, 2*time.Second)
 	})
+
+	t.Run("quoted substitution literal inside backticks is not over-masked", func(t *testing.T) {
+		seq := strings.Repeat("`echo '$(foo'` ", maxRedactionDepth+10)
+		assert.Equal(t, seq, redactArg(seq))
+	})
+
+	t.Run("long assignment chain is bounded", func(t *testing.T) {
+		chain := strings.Repeat("a=", 16000) + "password=" + fake
+		start := time.Now()
+		got := redactArg(chain)
+		elapsed := time.Since(start)
+		assert.Equal(t, strings.Repeat("a=", maxRedactionDepth+1)+redactedValue, got)
+		assert.NotContains(t, got, fake)
+		assert.Less(t, elapsed, 2*time.Second)
+	})
+
+	t.Run("oversized secret flag keeps next value masked", func(t *testing.T) {
+		oversized := "--token" + strings.Repeat("x", maxRedactionInputBytes)
+		argv := []string{"app", oversized, fake}
+		redactCommandLine(argv)
+		assert.Equal(t, redactedValue, argv[1])
+		assert.Equal(t, redactedValue, argv[2])
+
+		command := []string{"app", oversized}
+		args := []string{fake}
+		redactCommandLine(command, args)
+		assert.Equal(t, redactedValue, command[1])
+		assert.Equal(t, redactedValue, args[0])
+	})
 }
 
 func TestIsSecretName_AnnotationNames(t *testing.T) {

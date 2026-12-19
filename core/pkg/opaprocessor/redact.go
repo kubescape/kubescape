@@ -95,6 +95,16 @@ func redactionWithinLimits(s string, depth int) bool {
 		f := &stack[len(stack)-1]
 		c := s[i]
 		if f.kind == '`' {
+			if f.quote == '\'' {
+				if c == '\'' {
+					f.quote = 0
+				}
+				continue
+			}
+			if c == '\'' {
+				f.quote = c
+				continue
+			}
 			if c == '\\' {
 				i++
 				continue
@@ -229,7 +239,7 @@ func redactWordAt(word string, depth int) string {
 			return name + "=" + redactedValue
 		}
 		if value != "" {
-			return name + "=" + redactArgAt(value, depth)
+			return name + "=" + redactArgAt(value, depth+1)
 		}
 	}
 	return redactSubstitutionsAt(redactURLPasswords(word), depth)
@@ -1410,7 +1420,7 @@ func redactCommandLine(parts ...[]string) {
 			totalBytes += len(arg)
 			if !redactionWithinLimits(arg, state.depth) {
 				argv[i] = redactedValue
-				state.next(redactedValue)
+				state.next(arg)
 				continue
 			}
 			switch {
