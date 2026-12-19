@@ -1,10 +1,13 @@
 package imagescan
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,8 +19,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -39,16 +44,21 @@ import (
 	"github.com/anchore/grype/grype/matcher/stock"
 	"github.com/anchore/grype/grype/pkg"
 	"github.com/anchore/grype/grype/vulnerability"
+	"github.com/anchore/stereoscope"
 	stereoscopeFile "github.com/anchore/stereoscope/pkg/file"
 	"github.com/anchore/stereoscope/pkg/image"
+	stereoscopeDocker "github.com/anchore/stereoscope/pkg/image/docker"
 	"github.com/anchore/syft/syft"
 	"github.com/anchore/syft/syft/artifact"
 	syftPkg "github.com/anchore/syft/syft/pkg"
 	"github.com/anchore/syft/syft/sbom"
+	"github.com/anchore/syft/syft/source"
+	"github.com/anchore/syft/syft/source/sourceproviders"
 	"github.com/anchore/syft/syft/source/stereoscopesource"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	containerregistryV1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/hashicorp/go-getter"
 	"github.com/kubescape/go-logger"
@@ -423,6 +433,160 @@ func hasCredentialQueryParam(raw string) bool {
 	return false
 }
 
+// NormalizeRegistryAuthority trims whitespace, strips a case-insensitive
+// "https://" scheme, trailing slashes, and a trailing /v1 or /v2 API version
+// path, and lowercases the result for registry authority matching. Plain
+// "http://" authorities and empty/scheme-only values (such as "https://" or
+// "https:///") are never stripped into an empty wildcard authority.
+func NormalizeRegistryAuthority(authority string) string {
+	trimmed := strings.TrimSpace(authority)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) >= len("http://") && strings.EqualFold(trimmed[:len("http://")], "http://") {
+		return strings.ToLower(trimmed)
+	}
+	candidate := trimmed
+	const httpsPrefix = "https://"
+	if len(candidate) >= len(httpsPrefix) && strings.EqualFold(candidate[:len(httpsPrefix)], httpsPrefix) {
+		candidate = candidate[len(httpsPrefix):]
+	}
+	candidate = strings.TrimRight(candidate, "/")
+	if slashIdx := strings.IndexByte(candidate, '/'); slashIdx >= 0 {
+		hostPart := candidate[:slashIdx]
+		pathPart := strings.ToLower(candidate[slashIdx:])
+		if hostPart != "" && (pathPart == "/v1" || pathPart == "/v2") {
+			candidate = hostPart
+		}
+	}
+	if candidate == "" || strings.HasPrefix(candidate, "/") {
+		// Preserve non-empty malformed inputs (e.g. "https://", "https:///",
+		// "https:///v1/", "/") so they cannot escalate into wildcard credentials.
+		return strings.ToLower(trimmed)
+	}
+	return strings.ToLower(candidate)
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isExplicitLocalInputPath(s string) bool {
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") ||
+		strings.HasPrefix(s, `\`) || strings.HasPrefix(s, `.\`) || strings.HasPrefix(s, `..\`) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		if vol := filepath.VolumeName(s); vol != "" {
+			// Distinguish Windows drive paths (e.g. C:\..., C:/..., C:foo)
+			// from one-letter registry hosts with a port+path (e.g. a:5000/app).
+			rest := s[len(vol):]
+			if len(vol) == 2 && isASCIIAlpha(vol[0]) && vol[1] == ':' {
+				return rest == "" || rest[0] == '\\' || rest[0] == '/' || !strings.Contains(rest, "/")
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func selectorTargetsRemoteOrDaemonSource(prefix string) bool {
+	if prefix == "" {
+		return false
+	}
+	trimmed := strings.TrimSuffix(prefix, ":")
+	lastColon := strings.LastIndexByte(trimmed, ':')
+	inner := strings.ToLower(trimmed[lastColon+1:])
+	switch inner {
+	case "registry", "oci-registry", "oci-model", "pull", "docker", "podman", "containerd":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeRegistryHostOnly(ref string) string {
+	slashIdx := strings.IndexByte(ref, '/')
+	if slashIdx <= 0 {
+		return ref
+	}
+	hostSeg := ref[:slashIdx]
+	if !looksLikeRegistryHost(hostSeg) {
+		return ref
+	}
+	return strings.ToLower(hostSeg) + ref[slashIdx:]
+}
+
+func normalizeRegistryReferenceForRemote(userInput string) string {
+	trimmed := strings.TrimSpace(userInput)
+	if trimmed == "" {
+		return userInput
+	}
+	return normalizeRegistryHostOnly(trimmed)
+}
+
+func peelOptionalRegistrySelector(s string) (prefix, rest string, isLocalScheme bool) {
+	pos := 0
+	for {
+		rem := s[pos:]
+		colonOffset := strings.IndexByte(rem, ':')
+		if colonOffset <= 0 {
+			return s[:pos], rem, false
+		}
+		if slashOffset := strings.IndexByte(rem[:colonOffset], '/'); slashOffset >= 0 {
+			return s[:pos], rem, false
+		}
+		scheme := strings.ToLower(rem[:colonOffset])
+		switch scheme {
+		case "docker-archive", "oci-archive", "oci-dir", "dir", "file", "sbom", "purl",
+			"local-file", "local-directory", "singularity", "snap":
+			return "", s, true
+		case "image":
+			pos += colonOffset + 1
+		case "docker", "podman", "containerd", "oci-registry", "oci-model", "registry", "daemon", "pull":
+			prefixEnd := pos + colonOffset + 1
+			return s[:prefixEnd], s[prefixEnd:], false
+		default:
+			return s[:pos], rem, false
+		}
+	}
+}
+
+func looksLikeRegistryHost(segment string) bool {
+	return strings.EqualFold(segment, "localhost") || strings.ContainsAny(segment, ".:")
+}
+
+// normalizeImageRefRegistryHost lowercases only an explicit registry host
+// segment in userInput so go-containerregistry and stereoscope's case-sensitive
+// credential lookups match normalized authorities, while leaving repository
+// paths, tags, digests, and local filesystem/archive inputs untouched.
+func normalizeImageRefRegistryHost(userInput string) string {
+	trimmed := strings.TrimSpace(userInput)
+	if trimmed == "" {
+		return userInput
+	}
+
+	prefix, rest, isLocal := peelOptionalRegistrySelector(trimmed)
+	if isLocal || rest == "" || isExplicitLocalInputPath(rest) {
+		return userInput
+	}
+	if !selectorTargetsRemoteOrDaemonSource(prefix) {
+		if isExplicitLocalInputPath(trimmed) {
+			return userInput
+		}
+		if _, err := os.Stat(trimmed); err == nil {
+			return userInput
+		}
+		if prefix != "" {
+			if _, err := os.Stat(rest); err == nil {
+				return userInput
+			}
+		}
+	}
+
+	return prefix + normalizeRegistryHostOnly(rest)
+}
+
 func normalizeDockerHubRegistry(registry string) string {
 	lower := strings.ToLower(strings.TrimSpace(registry))
 	switch lower {
@@ -442,13 +606,18 @@ func sanitizeCredentialsForTransport(userInput string, creds RegistryCredentials
 		logger.L().Warning("refusing to send registry credentials over plain http", helpers.String("authority", trimmed.Authority))
 		return RegistryCredentials{}
 	}
-	ref, err := name.ParseReference(strings.TrimSpace(userInput))
+	normalizedInput := normalizeImageRefRegistryHost(userInput)
+	_, parseTarget, isLocal := peelOptionalRegistrySelector(strings.TrimSpace(normalizedInput))
+	if isLocal {
+		return creds
+	}
+	ref, err := name.ParseReference(strings.TrimSpace(parseTarget))
 	if err != nil {
 		return creds
 	}
 	targetRegistry := ref.Context().RegistryStr()
 	if trimmed.Authority != "" {
-		authHost := strings.TrimPrefix(strings.TrimPrefix(trimmed.Authority, "https://"), "HTTPS://")
+		authHost := NormalizeRegistryAuthority(trimmed.Authority)
 		if normalizeDockerHubRegistry(authHost) != normalizeDockerHubRegistry(targetRegistry) {
 			// Credentials are scoped to a different registry than the target image.
 			return RegistryCredentials{}
@@ -457,12 +626,50 @@ func sanitizeCredentialsForTransport(userInput string, creds RegistryCredentials
 	return creds
 }
 
+var providerRegistryOptionsHook func(*image.RegistryOptions)
+
+func extractRegistryHostFromInput(userInput string) (string, bool) {
+	trimmed := strings.TrimSpace(userInput)
+	if trimmed == "" || isExplicitLocalInputPath(trimmed) {
+		return "", false
+	}
+	_, rest, isLocal := peelOptionalRegistrySelector(trimmed)
+	if isLocal || rest == "" || isExplicitLocalInputPath(rest) {
+		return "", false
+	}
+	ref, err := name.ParseReference(strings.TrimSpace(rest))
+	if err != nil {
+		return "", false
+	}
+	return ref.Context().RegistryStr(), true
+}
+
 func getRegistryOptions(creds RegistryCredentials, keychain authn.Keychain) *image.RegistryOptions {
+	return getRegistryOptionsForTarget("", creds, keychain)
+}
+
+func getRegistryOptionsForTarget(userInput string, creds RegistryCredentials, keychain authn.Keychain) *image.RegistryOptions {
 	var syftCreds []image.RegistryCredentials
 	if creds.hasAuthenticator() {
 		trimmed := creds.Trimmed()
+		normAuth := NormalizeRegistryAuthority(trimmed.Authority)
+		if targetHost, ok := extractRegistryHostFromInput(userInput); ok && normAuth != "" &&
+			targetHost != normAuth &&
+			normalizeDockerHubRegistry(NormalizeRegistryAuthority(targetHost)) == normalizeDockerHubRegistry(normAuth) {
+			// Preserve the exact input registry host casing so stereoscope's case-sensitive
+			// authority lookup matches without modifying userInput passed to pkg.Provide.
+			syftCreds = append(syftCreds, image.RegistryCredentials{
+				Authority: targetHost,
+				Username:  trimmed.Username,
+				Password:  trimmed.Password,
+				Token:     trimmed.Token,
+			})
+		}
 		syftCreds = append(syftCreds, image.RegistryCredentials{
-			Authority: trimmed.Authority,
+			// stereoscope matches non-Docker-Hub authorities by exact equality
+			// and Docker Hub aliases by lowercase host strings, so normalize
+			// casing, https:// scheme, and registry API path suffixes here.
+			Authority: normAuth,
 			Username:  trimmed.Username,
 			Password:  trimmed.Password,
 			Token:     trimmed.Token,
@@ -479,7 +686,14 @@ func getRegistryOptions(creds RegistryCredentials, keychain authn.Keychain) *ima
 }
 
 func getProviderConfig(creds RegistryCredentials, sources []string, options ScanOptions, keychain authn.Keychain) pkg.ProviderConfig {
-	regOpts := getRegistryOptions(creds, keychain)
+	return getProviderConfigForTarget("", creds, sources, options, keychain)
+}
+
+func getProviderConfigForTarget(userInput string, creds RegistryCredentials, sources []string, options ScanOptions, keychain authn.Keychain) pkg.ProviderConfig {
+	regOpts := getRegistryOptionsForTarget(userInput, creds, keychain)
+	if providerRegistryOptionsHook != nil {
+		providerRegistryOptionsHook(regOpts)
+	}
 	pc := pkg.ProviderConfig{
 		SyftProviderConfig: pkg.SyftProviderConfig{
 			RegistryOptions: regOpts,
@@ -630,37 +844,52 @@ var registryBaseTransport = func() *http.Transport {
 	return http.DefaultTransport.(*http.Transport).Clone()
 }
 
-// provideFromRegistryWithGuard pulls a remote registry image using a
-// scanner-owned httpsOnlyAuthTransport (without mutating http.DefaultTransport)
-// and catalogs packages via Syft with full context cancellation support.
-func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
-	ref, err := name.ParseReference(strings.TrimSpace(userInput))
-	if err != nil {
-		return nil, pkg.Context{}, nil, fmt.Errorf("invalid registry reference %q: %w", userInput, err)
+func applyRegistryTLSConfig(base *http.Transport, tlsCfg *tls.Config) {
+	if base == nil || tlsCfg == nil {
+		return
 	}
-
-	var platform *image.Platform
-	if options.Platform != "" {
-		platform, err = image.NewPlatform(options.Platform)
-		if err != nil {
-			return nil, pkg.Context{}, nil, err
-		}
+	if base.TLSClientConfig == nil {
+		base.TLSClientConfig = tlsCfg
+		return
 	}
+	if base.TLSClientConfig.RootCAs == nil && tlsCfg.RootCAs != nil {
+		base.TLSClientConfig.RootCAs = tlsCfg.RootCAs
+	}
+	if tlsCfg.InsecureSkipVerify {
+		// Propagate caller's explicitly configured RegistryOptions.InsecureSkipTLSVerify.
+		base.TLSClientConfig.InsecureSkipVerify = tlsCfg.InsecureSkipVerify //nolint:gosec
+	}
+	if len(base.TLSClientConfig.Certificates) == 0 && len(tlsCfg.Certificates) > 0 {
+		base.TLSClientConfig.Certificates = tlsCfg.Certificates
+	}
+	if tlsCfg.MinVersion > base.TLSClientConfig.MinVersion {
+		base.TLSClientConfig.MinVersion = tlsCfg.MinVersion
+	}
+}
 
+func prepareGuardedRemoteClient(ctx context.Context, ref name.Reference, creds RegistryCredentials, keychain authn.Keychain, fetchPlatform *image.Platform) (*image.RegistryOptions, []remote.Option, error) {
 	regOpts := getRegistryOptions(creds, keychain)
+	if providerRegistryOptionsHook != nil {
+		providerRegistryOptionsHook(regOpts)
+	}
 	tlsCfg, err := regOpts.TLSConfig(ref.Context().RegistryStr())
 	if err != nil {
-		return nil, pkg.Context{}, nil, fmt.Errorf("unable to configure TLS transport: %w", err)
+		return nil, nil, fmt.Errorf("unable to configure TLS transport: %w", err)
 	}
 	baseTransport := registryBaseTransport()
-	if baseTransport.TLSClientConfig == nil && tlsCfg != nil {
-		baseTransport.TLSClientConfig = tlsCfg
-	}
+	applyRegistryTLSConfig(baseTransport, tlsCfg)
 	guardedTransport := &httpsOnlyAuthTransport{base: baseTransport}
 
 	remoteOpts := []remote.Option{
 		remote.WithContext(ctx),
 		remote.WithTransport(guardedTransport),
+	}
+	if fetchPlatform != nil {
+		remoteOpts = append(remoteOpts, remote.WithPlatform(containerregistryV1.Platform{
+			OS:           fetchPlatform.OS,
+			Architecture: fetchPlatform.Architecture,
+			Variant:      fetchPlatform.Variant,
+		}))
 	}
 	if auth := regOpts.Authenticator(ref.Context().RegistryStr()); auth != nil && auth != authn.Anonymous {
 		remoteOpts = append(remoteOpts, remote.WithAuth(auth))
@@ -669,28 +898,101 @@ func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds R
 	} else {
 		remoteOpts = append(remoteOpts, remote.WithAuthFromKeychain(authn.DefaultKeychain))
 	}
-	if platform != nil {
-		remoteOpts = append(remoteOpts, remote.WithPlatform(containerregistryV1.Platform{
-			OS:           platform.OS,
-			Architecture: platform.Architecture,
-			Variant:      platform.Variant,
-		}))
+	return regOpts, remoteOpts, nil
+}
+
+func packagesFromSyftSBOM(srcDesc source.Description, s *sbom.SBOM) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
+	d := distro.FromRelease(s.Artifacts.LinuxDistribution, nil)
+	pkgCatalog := removePackagesByOverlap(s.Artifacts.Packages, s.Relationships, d)
+	packages := pkg.FromCollection(pkgCatalog, pkg.SynthesisConfig{
+		GenerateMissingCPEs: true,
+	})
+	if d != nil {
+		for i := range packages {
+			if packages[i].Distro == nil {
+				packages[i].Distro = d
+			}
+		}
+	}
+	return packages, pkg.Context{
+		Source: &srcDesc,
+		Distro: d,
+	}, s, nil
+}
+
+// provideFromRegistryWithGuard pulls a remote registry image using a
+// scanner-owned httpsOnlyAuthTransport (without mutating http.DefaultTransport)
+// and catalogs packages via Syft with full context cancellation support.
+func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
+	return provideRegistryImageWithGuard(ctx, userInput, creds, options, keychain, false, false)
+}
+
+func provideRegistryImageWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain, useHostDefaultPlatform, allowModelFallback bool) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
+	normalizedInput := normalizeRegistryReferenceForRemote(userInput)
+	ref, err := name.ParseReference(strings.TrimSpace(normalizedInput))
+	if err != nil {
+		return nil, pkg.Context{}, nil, fmt.Errorf("invalid registry reference %q: %w", userInput, err)
+	}
+
+	var requiredPlatform *image.Platform
+	if options.Platform != "" {
+		requiredPlatform, err = image.NewPlatform(options.Platform)
+		if err != nil {
+			return nil, pkg.Context{}, nil, err
+		}
+	}
+	indexSelectPlatform := requiredPlatform
+	if indexSelectPlatform == nil && useHostDefaultPlatform {
+		indexSelectPlatform = &image.Platform{
+			Architecture: runtime.GOARCH,
+			OS:           "linux",
+		}
+	}
+
+	regOpts, remoteOpts, err := prepareGuardedRemoteClient(ctx, ref, creds, keychain, indexSelectPlatform)
+	if err != nil {
+		return nil, pkg.Context{}, nil, err
 	}
 
 	descriptor, err := remote.Get(ref, remoteOpts...)
 	if err != nil {
 		return nil, pkg.Context{}, nil, err
 	}
+	if allowModelFallback && isOCIModelManifest(descriptor.Manifest) {
+		return provideOCIModelFromDescriptorWithGuard(ctx, normalizedInput, ref, descriptor, remoteOpts)
+	}
+
+	effectivePlatform := requiredPlatform
+	if effectivePlatform == nil {
+		if indexSelectPlatform != nil && descriptor.MediaType.IsIndex() {
+			effectivePlatform = indexSelectPlatform
+		} else {
+			descriptor.Platform = nil
+		}
+	}
+
+	isSchema1 := false
 	v1Img, err := descriptor.Image()
+	if errors.Is(err, remote.ErrSchema1) {
+		isSchema1 = true
+		descriptor.Platform = nil
+		v1Img, err = descriptor.Schema1()
+	}
 	if err != nil {
 		return nil, pkg.Context{}, nil, err
 	}
-	if platform != nil {
-		cfgFile, cfgErr := v1Img.ConfigFile()
-		if cfgErr != nil {
-			return nil, pkg.Context{}, nil, fmt.Errorf("failed to get image config from registry: %w", cfgErr)
+	if requiredPlatform != nil {
+		var givenOS, givenArch, givenVariant string
+		if isSchema1 {
+			givenOS, givenArch, givenVariant = schema1IndependentPlatform(descriptor.Manifest)
+		} else {
+			cfgFile, cfgErr := v1Img.ConfigFile()
+			if cfgErr != nil {
+				return nil, pkg.Context{}, nil, fmt.Errorf("failed to get image config from registry: %w", cfgErr)
+			}
+			givenOS, givenArch, givenVariant = cfgFile.OS, cfgFile.Architecture, cfgFile.Variant
 		}
-		if err := validateRequestedPlatform(platform, cfgFile.OS, cfgFile.Architecture, cfgFile.Variant); err != nil {
+		if err := validateRequestedPlatform(requiredPlatform, givenOS, givenArch, givenVariant); err != nil {
 			return nil, pkg.Context{}, nil, err
 		}
 	}
@@ -711,10 +1013,10 @@ func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds R
 	if manifestBytes, mErr := v1Img.RawManifest(); mErr == nil {
 		metadata = append(metadata, image.WithManifest(manifestBytes))
 	}
-	if platform != nil {
+	if effectivePlatform != nil {
 		metadata = append(metadata,
-			image.WithArchitecture(platform.Architecture, platform.Variant),
-			image.WithOS(platform.OS),
+			image.WithArchitecture(effectivePlatform.Architecture, effectivePlatform.Variant),
+			image.WithOS(effectivePlatform.OS),
 		)
 	}
 
@@ -724,8 +1026,8 @@ func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds R
 	}
 
 	src := stereoscopesource.New(img, stereoscopesource.ImageConfig{
-		Reference:       userInput,
-		Platform:        platform,
+		Reference:       normalizedInput,
+		Platform:        effectivePlatform,
 		RegistryOptions: regOpts,
 	})
 	defer func() {
@@ -740,23 +1042,44 @@ func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds R
 		return nil, pkg.Context{}, nil, errors.New("no SBOM provided")
 	}
 
-	srcDesc := src.Describe()
-	d := distro.FromRelease(s.Artifacts.LinuxDistribution, nil)
-	pkgCatalog := removePackagesByOverlap(s.Artifacts.Packages, s.Relationships, d)
-	packages := pkg.FromCollection(pkgCatalog, pkg.SynthesisConfig{
-		GenerateMissingCPEs: true,
-	})
-	if d != nil {
-		for i := range packages {
-			if packages[i].Distro == nil {
-				packages[i].Distro = d
-			}
-		}
+	return packagesFromSyftSBOM(src.Describe(), s)
+}
+
+func schema1IndependentPlatform(rawManifest []byte) (string, string, string) {
+	if len(rawManifest) == 0 {
+		return "", "", ""
 	}
-	return packages, pkg.Context{
-		Source: &srcDesc,
-		Distro: d,
-	}, s, nil
+	var manifest struct {
+		Architecture string `json:"architecture"`
+		History      []struct {
+			V1Compatibility string `json:"v1Compatibility"`
+		} `json:"history"`
+	}
+	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+		return "", "", ""
+	}
+	var osName, arch, variant string
+	if len(manifest.History) > 0 && strings.TrimSpace(manifest.History[0].V1Compatibility) != "" {
+		var compat struct {
+			OS           string `json:"os"`
+			Architecture string `json:"architecture"`
+			Variant      string `json:"variant"`
+		}
+		if err := json.Unmarshal([]byte(manifest.History[0].V1Compatibility), &compat); err != nil {
+			return "", "", ""
+		}
+		osName = strings.TrimSpace(compat.OS)
+		arch = strings.TrimSpace(compat.Architecture)
+		variant = strings.TrimSpace(compat.Variant)
+	}
+	topArch := strings.TrimSpace(manifest.Architecture)
+	if arch != "" && topArch != "" && !strings.EqualFold(arch, topArch) {
+		return "", "", ""
+	}
+	if arch == "" {
+		arch = topArch
+	}
+	return osName, arch, variant
 }
 
 func validateRequestedPlatform(platform *image.Platform, givenOS, givenArch, givenVariant string) error {
@@ -858,6 +1181,212 @@ func isOSPackage(p syftPkg.Package) bool {
 	}
 }
 
+var (
+	cachedSyftSourceInfoOnce        sync.Once
+	cachedAllSyftSourceTags         []string
+	cachedNonRegSyftSources         []string
+	cachedNonRegSyftSourcesWithSnap []string
+	cachedNonRegPullSources         []string
+	cachedNonRegImageSources        []string
+)
+
+func syftSourceInfo() (allTags, nonReg, nonRegWithSnap, nonRegPull, nonRegImage []string) {
+	cachedSyftSourceInfoOnce.Do(func() {
+		tagSeen := make(map[string]struct{})
+		nonRegSeen := make(map[string]struct{})
+		nonRegWithSnapSeen := make(map[string]struct{})
+		pullSeen := make(map[string]struct{})
+		imageSeen := make(map[string]struct{})
+		for _, p := range sourceproviders.All("", nil) {
+			name := p.Value.Name()
+			isRegistry := name == image.OciRegistrySource || name == "oci-model"
+			hasPullTag := false
+			hasImageTag := false
+			for _, tag := range p.Tags {
+				if _, ok := tagSeen[tag]; !ok {
+					tagSeen[tag] = struct{}{}
+					cachedAllSyftSourceTags = append(cachedAllSyftSourceTags, tag)
+				}
+				switch tag {
+				case stereoscope.RegistryTag:
+					isRegistry = true
+				case stereoscope.PullTag:
+					hasPullTag = true
+				case stereoscopesource.ImageTag:
+					hasImageTag = true
+				}
+			}
+			if isRegistry || name == image.ContainersStorageSource {
+				continue
+			}
+			if _, ok := nonRegWithSnapSeen[name]; !ok {
+				nonRegWithSnapSeen[name] = struct{}{}
+				cachedNonRegSyftSourcesWithSnap = append(cachedNonRegSyftSourcesWithSnap, name)
+			}
+			// Exclude snap during un-targeted registry fallback so remote snapcraft.io lookups
+			// don't precede registry pulls, while retaining local snap when a file exists on disk.
+			if name != "snap" {
+				if _, ok := nonRegSeen[name]; !ok {
+					nonRegSeen[name] = struct{}{}
+					cachedNonRegSyftSources = append(cachedNonRegSyftSources, name)
+				}
+			}
+			if hasPullTag {
+				if _, ok := pullSeen[name]; !ok {
+					pullSeen[name] = struct{}{}
+					cachedNonRegPullSources = append(cachedNonRegPullSources, name)
+				}
+			}
+			if hasImageTag {
+				if _, ok := imageSeen[name]; !ok {
+					imageSeen[name] = struct{}{}
+					cachedNonRegImageSources = append(cachedNonRegImageSources, name)
+				}
+			}
+		}
+	})
+	return cachedAllSyftSourceTags, cachedNonRegSyftSources, cachedNonRegSyftSourcesWithSnap, cachedNonRegPullSources, cachedNonRegImageSources
+}
+
+func expandHomePath(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, p[1:])
+		}
+	}
+	return p
+}
+
+func hasExistingLocalRegularFile(userInput string) bool {
+	expanded := expandHomePath(userInput)
+	info, err := os.Stat(expanded)
+	return err == nil && !info.IsDir()
+}
+
+func isExplicitGrypeLiteralInput(userInput string) bool {
+	return strings.TrimSpace(userInput) == "" ||
+		strings.HasPrefix(userInput, "pkg:") ||
+		strings.HasPrefix(userInput, "purl:") ||
+		strings.HasPrefix(userInput, "cpe:") ||
+		strings.HasPrefix(userInput, "sbom:")
+}
+
+func isRecognizedImageArchiveFile(path string) bool {
+	lower := strings.ToLower(path)
+	if strings.HasSuffix(lower, ".tar") || strings.HasSuffix(lower, ".tar.gz") ||
+		strings.HasSuffix(lower, ".tgz") || strings.HasSuffix(lower, ".sif") {
+		return true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	header := make([]byte, 512)
+	n, _ := io.ReadFull(f, header)
+	if n > 0 && (bytes.Contains(header[:n], []byte("SIF_MAGIC")) || bytes.HasPrefix(header[:n], []byte("#!/usr/bin/env run-singularity"))) {
+		return true
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	if n >= 2 && header[0] == 0x1f && header[1] == 0x8b {
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return false
+		}
+		defer func() {
+			_ = gz.Close()
+		}()
+		_, err = tar.NewReader(gz).Next()
+		return err == nil
+	}
+	_, err = tar.NewReader(f).Next()
+	return err == nil
+}
+
+func shouldStopOnLocalImageProbeError(userInput string, probeErr error) bool {
+	if isExplicitLocalInputPath(userInput) {
+		return true
+	}
+	var platformErr *image.ErrPlatformMismatch
+	if errors.As(probeErr, &platformErr) || errors.Is(probeErr, stereoscopeDocker.ErrMultipleManifests) {
+		return true
+	}
+	expanded := expandHomePath(userInput)
+	info, statErr := os.Stat(expanded)
+	if statErr != nil {
+		return false
+	}
+	if info.IsDir() {
+		_, err := layout.FromPath(expanded)
+		return err == nil
+	}
+	return isRecognizedImageArchiveFile(expanded)
+}
+
+// provideWithGuard resolves PURL, CPE, SBOM, local file/archive/directory, and
+// local daemon sources with unmodified userInput via pkg.Provide, while routing
+// all OCI registry and OCI model pulls through transport-guarded providers so
+// every HTTP request (including redirects and token exchanges) enforces
+// httpsOnlyAuthTransport.
+func provideWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
+	allTags, nonRegistrySources, nonRegistryWithSnap, nonRegistryPullSources, nonRegistryImageSources := syftSourceInfo()
+	if isExplicitGrypeLiteralInput(userInput) {
+		return pkg.Provide(userInput, getProviderConfigForTarget(userInput, RegistryCredentials{}, nonRegistrySources, options, nil))
+	}
+
+	schemeSource, strippedInput := stereoscope.ExtractSchemeSource(userInput, allTags...)
+	switch schemeSource {
+	case image.OciRegistrySource:
+		return provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
+	case stereoscope.RegistryTag:
+		return provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, true)
+	case stereoscope.PullTag:
+		if packages, pkgContext, syftSBOM, err := pkg.Provide(strippedInput, getProviderConfigForTarget(strippedInput, RegistryCredentials{}, nonRegistryPullSources, options, nil)); err == nil {
+			return packages, pkgContext, syftSBOM, nil
+		}
+		return provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
+	case stereoscopesource.ImageTag:
+		packages, pkgContext, syftSBOM, err := pkg.Provide(strippedInput, getProviderConfigForTarget(strippedInput, RegistryCredentials{}, nonRegistryImageSources, options, nil))
+		if err == nil {
+			return packages, pkgContext, syftSBOM, nil
+		}
+		if shouldStopOnLocalImageProbeError(strippedInput, err) {
+			return nil, pkg.Context{}, nil, err
+		}
+		return provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
+	case "oci-model":
+		return provideOCIModelFromRegistryWithGuard(ctx, strippedInput, creds, options, keychain)
+	case "":
+		sources := nonRegistrySources
+		if hasExistingLocalRegularFile(userInput) {
+			sources = nonRegistryWithSnap
+		}
+		// Auto-detect non-registry sources first without passing registry credentials
+		// so unguarded local probes (e.g. containerd daemon) cannot transmit them
+		// over plaintext HTTP, and preserve userInput verbatim for filesystem matching.
+		packages, pkgContext, syftSBOM, err := pkg.Provide(userInput, getProviderConfigForTarget(userInput, RegistryCredentials{}, sources, options, nil))
+		if err == nil {
+			return packages, pkgContext, syftSBOM, nil
+		}
+		if isExplicitLocalInputPath(userInput) {
+			return nil, pkg.Context{}, nil, err
+		}
+		if _, statErr := os.Stat(userInput); statErr == nil {
+			return nil, pkg.Context{}, nil, err
+		}
+		return provideRegistryImageWithGuard(ctx, userInput, creds, options, keychain, true, true)
+	default:
+		// Explicit non-registry scheme (e.g., dir:, file:, docker:, podman:,
+		// docker-archive:, oci-archive:, oci-dir:, snap:, containers-storage:).
+		return pkg.Provide(strippedInput, getProviderConfigForTarget(strippedInput, creds, []string{schemeSource}, options, keychain))
+	}
+}
+
 // ScanWithOptions scans an image using explicit source-selection options. In
 // particular, Platform prevents a multi-architecture image index from silently
 // resolving to the architecture of the machine running Kubescape.
@@ -877,7 +1406,7 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 	if len(s.sources) > 0 {
 		packages, pkgContext, syftSBOM, err = provideFromRegistryWithGuard(ctx, userInput, creds, options, s.keychain)
 	} else {
-		packages, pkgContext, syftSBOM, err = pkg.Provide(userInput, getProviderConfig(creds, s.sources, options, s.keychain))
+		packages, pkgContext, syftSBOM, err = provideWithGuard(ctx, userInput, creds, options, s.keychain)
 	}
 	if err != nil {
 		return nil, err
