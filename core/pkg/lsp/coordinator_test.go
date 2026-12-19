@@ -436,7 +436,9 @@ func TestSymlinkAndRealFileOpenConcurrentlyTrackVersionsIndependently(t *testing
 	h := newHarness(t, scan, true)
 	realFile = h.file("real.yaml")
 	symFile := filepath.Join(h.dir, "symlink.yaml")
-	require.NoError(t, os.Symlink(realFile, symFile))
+	if err := os.Symlink(realFile, symFile); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
 
 	// Open both real and symlink documents with different versions.
 	h.docs.open(uriFromPath(realFile), realFile, 1, false)
