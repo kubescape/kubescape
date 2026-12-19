@@ -427,3 +427,51 @@ func rowToStrings(row []interface{}) []string {
 	}
 	return out
 }
+
+func TestGenerateRow_FixedStateCaseAndWhitespace(t *testing.T) {
+	tests := []struct {
+		name       string
+		fixedState string
+		want       string
+	}{
+		{
+			name:       "canonical fixed",
+			fixedState: string(v5.FixedState),
+			want:       "1.2.3,1.2.4",
+		},
+		{
+			name:       "mixed case and whitespace fixed",
+			fixedState: " Fixed ",
+			want:       "1.2.3,1.2.4",
+		},
+		{
+			name:       "canonical wont-fix",
+			fixedState: string(v5.WontFixState),
+			want:       "wont-fix",
+		},
+		{
+			name:       "mixed case and whitespace wont-fix",
+			fixedState: " Wont-Fix ",
+			want:       "Wont-Fix",
+		},
+		{
+			name:       "not-fixed",
+			fixedState: string(v5.NotFixedState),
+			want:       "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			row := generateRow(CVE{
+				ID:          "CVE-2024-0001",
+				Severity:    "High",
+				Package:     "openssl",
+				Version:     "1.0.0",
+				FixedState:  tc.fixedState,
+				FixVersions: []string{"1.2.3", "1.2.4"},
+			})
+			assert.Equal(t, tc.want, row[imageColumnFixedIn])
+		})
+	}
+}
