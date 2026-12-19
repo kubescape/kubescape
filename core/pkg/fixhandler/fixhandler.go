@@ -37,6 +37,7 @@ import (
 	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/mattn/go-isatty"
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
+	"golang.org/x/mod/semver"
 	"gopkg.in/yaml.v3"
 )
 
@@ -752,6 +753,31 @@ type resourceSource struct {
 	skipReason string
 }
 
+// lastUnmarkedEnvFromVersion is the last release whose scan removed envFrom
+// from a cluster workload without leaving a placeholder.
+const lastUnmarkedEnvFromVersion = "v4.0.23"
+
+const envFromUnknown = "skipped: this report may have dropped envFrom without a marker; rescan with a Kubescape release newer than " + lastUnmarkedEnvFromVersion
+
+// envFromMayBeMissing reports whether a container of obj could have had an
+// envFrom that the report does not show. A report that names no release newer
+// than lastUnmarkedEnvFromVersion, or no release at all, cannot prove otherwise.
+func envFromMayBeMissing(obj map[string]any, version string) bool {
+	if semver.IsValid(version) && semver.Compare(version, lastUnmarkedEnvFromVersion) > 0 {
+		return false
+	}
+	workload := workloadinterface.NewWorkloadObj(obj)
+	if workload == nil {
+		return false
+	}
+	// envFrom is only ever set on a container, so a resource without one, such
+	// as a Role, has nothing to lose.
+	containers, _ := workload.GetContainers()
+	initContainers, _ := workload.GetInitContainers()
+	ephemeral, _ := workload.GetEphemeralContainers()
+	return len(containers)+len(initContainers)+len(ephemeral) > 0
+}
+
 // redactedContentReason reports why a resource's recorded copy is not a
 // faithful one, or "" when it is.
 //
@@ -783,7 +809,7 @@ type resourceSource struct {
 // (opaprocessor redactEnvFrom), so a container that used only envFrom is
 // declined by the envFrom check below. Reports written by earlier versions
 // dropped envFrom without a marker and cannot be told apart from a workload
-// that never had one; rescan to get a fix for those.
+// that never had one; envFromMayBeMissing declines those.
 func redactedContentReason(obj map[string]any) string {
 	switch kind, _ := obj["kind"].(string); kind {
 	case "Secret", "ConfigMap":
@@ -920,6 +946,10 @@ func (h *FixHandler) resolveClusterResourceSource(resourceObj *reporthandling.Re
 	// Last, because it is the most expensive check and the least likely to fire.
 	if reason := redactedContentReason(obj); reason != "" {
 		src.skipReason = reason
+		return src
+	}
+	if envFromMayBeMissing(obj, h.RecordedKubescapeVersion()) {
+		src.skipReason = envFromUnknown
 		return src
 	}
 

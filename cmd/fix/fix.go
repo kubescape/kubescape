@@ -104,6 +104,8 @@ var fixCmdExamples = fmt.Sprintf(`
   Resources whose scan record is redacted are declined rather than emitted,
   since a manifest built from one would overwrite your real configuration:
   workloads with container environment variables, plus Secrets and ConfigMaps.
+  So is every workload with containers in a cluster report from v4.0.23 or
+  earlier, which may have dropped envFrom without a marker; rescan it.
   For Helm-rendered resources (--output-kustomize), container workloads are
   declined because ordinary scan reports redact container environment configuration
   and programmatic scan-time provenance (UnredactedBase or FidelityProvenance)
