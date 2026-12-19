@@ -1348,12 +1348,12 @@ List Kubescape's built-in multi-step Kubernetes attack scenarios from the embedd
   "returned": 2,
   "scenarios": [
     {
-      "description": "An identity can impersonate another user or service account...",
-      "impact": "cluster-control",
-      "name": "rbac-impersonate-escalation",
+      "description": "A subject can directly bind a Role or ClusterRole that grants Secret read permission it does not already hold.",
+      "impact": "restricted-read-modify",
+      "name": "high-privilege-binding-to-secret-read",
       "reviewed": true,
       "source": "embedded",
-      "steps": ["can-impersonate"]
+      "steps": ["role-binding-grants-secret-read"]
     }
   ],
   "total": 29
@@ -1380,14 +1380,14 @@ Evaluate live cluster Kubernetes resources against Kubescape's built-in multi-st
   "complete": true,
   "coverage_gaps": [],
   "execution_verified": false,
-  "format": "kubescape.attackscenario/v1",
+  "format": "kubescape.attackscenario-report.v1alpha1",
   "provider_readiness": [],
   "results": [
     {
-      "bindings": { "subject": "ServiceAccount:prod/escalator" },
-      "impact": "cluster-control",
+      "bindings": { "actor": "ServiceAccount prod/binder", "scope": "prod" },
+      "impact": "restricted-read-modify",
       "reason": "...",
-      "scenario": "rbac-impersonate-escalation",
+      "scenario": "high-privilege-binding-to-secret-read",
       "status": "vulnerable",
       "verdict": "TRUE"
     }

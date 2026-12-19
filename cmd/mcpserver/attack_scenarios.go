@@ -12,11 +12,13 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
+	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/mark3labs/mcp-go/mcp"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 )
 
@@ -65,9 +67,10 @@ var (
 		{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"},
 		{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "grpcroutes"},
 		{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "referencegrants"},
-		{Group: "admissionregistration.k8s.io", Version: "v1alpha1", Resource: "mutatingadmissionpolicies"},
-		{Group: "admissionregistration.k8s.io", Version: "v1alpha1", Resource: "mutatingadmissionpolicybindings"},
 	}
+
+	mutatingAdmissionPolicyVersions  = []string{"v1", "v1beta1", "v1alpha1"}
+	mutatingAdmissionPolicyResources = []string{"mutatingadmissionpolicies", "mutatingadmissionpolicybindings"}
 )
 
 // createAttackScenarioTools registers list_attack_scenarios and analyze_attack_scenarios,
@@ -229,8 +232,12 @@ func createAttackScenarioTools(ksServer *KubescapeMcpserver) {
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}
+			var discClient discovery.DiscoveryInterface
+			if ksServer.k8sClient != nil && ksServer.k8sClient.DiscoveryClient != nil {
+				discClient = ksServer.k8sClient.DiscoveryClient
+			}
 
-			session, err := collectAttackScenarioSession(ctx, dynClient)
+			session, err := collectAttackScenarioSession(ctx, dynClient, discClient)
 			if err != nil {
 				code := classifyScanError(err)
 				return mcpToolError(code, classifyScanErrorMessage(code, "attack scenario analysis", err), nil)
@@ -242,6 +249,35 @@ func createAttackScenarioTools(ksServer *KubescapeMcpserver) {
 				PodInventoryComplete: true,
 			})
 			report := attackscenario.Evaluate(selectedDefs, runtime, runtime, attackscenario.Options{}, "", "")
+
+			complete := report.Complete
+			coverageGaps := append([]attackscenario.CoverageGap(nil), report.CoverageGaps...)
+			if report.Summary.Unknown > 0 {
+				complete = false
+			}
+			if !complete && len(coverageGaps) == 0 {
+				seenScenario := map[string]bool{}
+				for _, res := range report.Results {
+					if (res.Verdict == attackscenario.Unknown.String() || len(res.Missing) > 0) && !seenScenario[res.Scenario] {
+						seenScenario[res.Scenario] = true
+						coverageGaps = append(coverageGaps, attackscenario.CoverageGap{
+							Scenario: res.Scenario,
+							Reason:   res.Reason,
+							Missing:  append([]string(nil), res.Missing...),
+						})
+					}
+				}
+				if len(coverageGaps) == 0 {
+					for key, status := range session.InfoMap {
+						if status.InnerStatus == apis.StatusSkipped {
+							coverageGaps = append(coverageGaps, attackscenario.CoverageGap{
+								Reason:  status.InnerInfo,
+								Missing: []string{key},
+							})
+						}
+					}
+				}
+			}
 
 			filtered := make([]attackscenario.Result, 0, len(report.Results))
 			for _, res := range report.Results {
@@ -259,14 +295,14 @@ func createAttackScenarioTools(ksServer *KubescapeMcpserver) {
 
 			out := map[string]any{
 				"format":             report.Format,
-				"complete":           report.Complete,
+				"complete":           complete,
 				"execution_verified": report.ExecutionVerified,
 				"summary":            report.Summary,
 				"total_matching":     totalMatching,
 				"returned":           len(filtered),
 				"truncated":          truncated,
 				"results":            filtered,
-				"coverage_gaps":      report.CoverageGaps,
+				"coverage_gaps":      coverageGaps,
 				"provider_readiness": runtime.Readiness(),
 			}
 
@@ -300,7 +336,7 @@ func selectAttackScenarioDefinitions(defs []attackscenario.Definition, scenarioN
 	return selected, nil
 }
 
-func collectAttackScenarioSession(ctx context.Context, dynClient dynamic.Interface) (*cautils.OPASessionObj, error) {
+func collectAttackScenarioSession(ctx context.Context, dynClient dynamic.Interface, discClient discovery.DiscoveryInterface) (*cautils.OPASessionObj, error) {
 	resources := map[string]workloadinterface.IMetadata{}
 	listedGVRs := map[string]bool{}
 	infoMap := map[string]apis.StatusInfo{}
@@ -318,31 +354,135 @@ func collectAttackScenarioSession(ctx context.Context, dynClient dynamic.Interfa
 	}
 
 	for _, gvr := range attackScenarioOptionalGVRs {
-		key := gvrKey(gvr)
-		list, err := dynClient.Resource(gvr).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				listedGVRs[key] = true
-				continue
-			}
-			infoMap[key] = apis.StatusInfo{
-				InnerStatus: apis.StatusSkipped,
-				InnerInfo:   err.Error(),
-			}
-			continue
-		}
-		listedGVRs[key] = true
-		for i := range list.Items {
-			w := workloadinterface.NewWorkloadObj(list.Items[i].Object)
-			resources[w.GetID()] = w
-		}
+		collectOptionalGVR(ctx, dynClient, gvr, resources, listedGVRs, infoMap)
 	}
 
+	collectMutatingAdmissionPolicies(ctx, dynClient, discClient, resources, listedGVRs, infoMap)
+
+	var discLists []*metav1.APIResourceList
+	var discErr error
+	if discClient == nil {
+		discErr = fmt.Errorf("kubernetes discovery client unavailable")
+	} else {
+		_, discLists, discErr = discovery.ToDiscoveryInterfaceWithContext(discClient).ServerGroupsAndResourcesWithContext(ctx)
+	}
+	unsupportedPolicies := networkpolicy.CollectUnsupportedPolicies(ctx, dynClient, discLists, discErr, "")
+
 	return &cautils.OPASessionObj{
-		AllResources: resources,
-		ListedGVRs:   listedGVRs,
-		InfoMap:      infoMap,
+		AllResources:        resources,
+		ListedGVRs:          listedGVRs,
+		InfoMap:             infoMap,
+		UnsupportedPolicies: unsupportedPolicies,
 	}, nil
+}
+
+func collectOptionalGVR(ctx context.Context, dynClient dynamic.Interface, gvr schema.GroupVersionResource, resources map[string]workloadinterface.IMetadata, listedGVRs map[string]bool, infoMap map[string]apis.StatusInfo) {
+	key := gvrKey(gvr)
+	list, err := dynClient.Resource(gvr).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			listedGVRs[key] = true
+			return
+		}
+		infoMap[key] = apis.StatusInfo{
+			InnerStatus: apis.StatusSkipped,
+			InnerInfo:   err.Error(),
+		}
+		return
+	}
+	listedGVRs[key] = true
+	for i := range list.Items {
+		w := workloadinterface.NewWorkloadObj(list.Items[i].Object)
+		resources[w.GetID()] = w
+	}
+}
+
+func collectMutatingAdmissionPolicies(ctx context.Context, dynClient dynamic.Interface, discClient discovery.DiscoveryInterface, resources map[string]workloadinterface.IMetadata, listedGVRs map[string]bool, infoMap map[string]apis.StatusInfo) {
+	const group = "admissionregistration.k8s.io"
+
+	if discClient != nil {
+		var probeErr error
+		var servedVersion string
+		servedResources := map[string]bool{}
+		for _, ver := range mutatingAdmissionPolicyVersions {
+			gv := schema.GroupVersion{Group: group, Version: ver}.String()
+			resList, err := discClient.ServerResourcesForGroupVersion(gv)
+			if err != nil {
+				if !apierrors.IsNotFound(err) && probeErr == nil {
+					probeErr = err
+				}
+				continue
+			}
+			for _, r := range resList.APIResources {
+				if slices.Contains(mutatingAdmissionPolicyResources, r.Name) {
+					servedResources[r.Name] = true
+				}
+			}
+			if len(servedResources) > 0 {
+				servedVersion = ver
+				break
+			}
+		}
+
+		if servedVersion != "" {
+			for _, resName := range mutatingAdmissionPolicyResources {
+				gvr := schema.GroupVersionResource{Group: group, Version: servedVersion, Resource: resName}
+				if !servedResources[resName] {
+					listedGVRs[gvrKey(gvr)] = true
+					continue
+				}
+				collectOptionalGVR(ctx, dynClient, gvr, resources, listedGVRs, infoMap)
+			}
+			return
+		}
+
+		for _, resName := range mutatingAdmissionPolicyResources {
+			gvr := schema.GroupVersionResource{Group: group, Version: "v1alpha1", Resource: resName}
+			key := gvrKey(gvr)
+			if probeErr != nil {
+				infoMap[key] = apis.StatusInfo{
+					InnerStatus: apis.StatusSkipped,
+					InnerInfo:   probeErr.Error(),
+				}
+			} else {
+				listedGVRs[key] = true
+			}
+		}
+		return
+	}
+
+	// Without a discovery client, probe v1 -> v1beta1 -> v1alpha1 directly so a
+	// cluster serving v1 or v1beta1 is not falsely treated as empty on v1alpha1 NotFound.
+	for _, resName := range mutatingAdmissionPolicyResources {
+		listed := false
+		for _, ver := range mutatingAdmissionPolicyVersions {
+			gvr := schema.GroupVersionResource{Group: group, Version: ver, Resource: resName}
+			key := gvrKey(gvr)
+			list, err := dynClient.Resource(gvr).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				infoMap[key] = apis.StatusInfo{
+					InnerStatus: apis.StatusSkipped,
+					InnerInfo:   err.Error(),
+				}
+				listed = true
+				break
+			}
+			listedGVRs[key] = true
+			for i := range list.Items {
+				w := workloadinterface.NewWorkloadObj(list.Items[i].Object)
+				resources[w.GetID()] = w
+			}
+			listed = true
+			break
+		}
+		if !listed {
+			key := gvrKey(schema.GroupVersionResource{Group: group, Version: "v1alpha1", Resource: resName})
+			listedGVRs[key] = true
+		}
+	}
 }
 
 func gvrKey(gvr schema.GroupVersionResource) string {

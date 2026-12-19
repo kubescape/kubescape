@@ -56,6 +56,12 @@ func attackScenarioTestListKinds() map[schema.GroupVersionResource]string {
 			listKinds[gvr] = gvr.Resource + "List"
 		}
 	}
+	for _, ver := range mutatingAdmissionPolicyVersions {
+		for _, resName := range mutatingAdmissionPolicyResources {
+			gvr := schema.GroupVersionResource{Group: "admissionregistration.k8s.io", Version: ver, Resource: resName}
+			listKinds[gvr] = kindNames[resName]
+		}
+	}
 	return listKinds
 }
 
@@ -249,7 +255,7 @@ func TestAnalyzeAttackScenarios_OptionalGVRNotFoundVsForbidden(t *testing.T) {
 	dynNotFound.PrependReactor("list", "gateways", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "gateways"}, "")
 	})
-	sessionNotFound, err := collectAttackScenarioSession(t.Context(), dynNotFound)
+	sessionNotFound, err := collectAttackScenarioSession(t.Context(), dynNotFound, nil)
 	require.NoError(t, err)
 	require.True(t, sessionNotFound.ListedGVRs[gvrKey(gwGVR)])
 	_, skippedNotFound := sessionNotFound.InfoMap[gvrKey(gwGVR)]
@@ -261,7 +267,7 @@ func TestAnalyzeAttackScenarios_OptionalGVRNotFoundVsForbidden(t *testing.T) {
 	dynForbidden.PrependReactor("list", "gateways", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "gateways"}, "", errors.New("forbidden"))
 	})
-	sessionForbidden, err := collectAttackScenarioSession(t.Context(), dynForbidden)
+	sessionForbidden, err := collectAttackScenarioSession(t.Context(), dynForbidden, nil)
 	require.NoError(t, err)
 	require.False(t, sessionForbidden.ListedGVRs[gvrKey(gwGVR)])
 	infoForbidden, skippedForbidden := sessionForbidden.InfoMap[gvrKey(gwGVR)]
@@ -280,4 +286,34 @@ func TestAnalyzeAttackScenarios_CoreGVRListErrorFails(t *testing.T) {
 
 	res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_attack_scenarios", map[string]any{}))
 	require.True(t, res.IsError)
+}
+
+func TestAnalyzeAttackScenarios_ForbiddenMutatingPolicySingleScenario(t *testing.T) {
+	ksServer, dyn := newAttackScenarioTestServerWithFakeClient(t)
+	dyn.PrependReactor("list", "mutatingadmissionpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "mutatingadmissionpolicies"}, "", errors.New("forbidden"))
+	})
+
+	out, isErr := decodeToolJSON(t, ksServer, "analyze_attack_scenarios", map[string]any{
+		"scenario": "native-mutation-policy-to-workload-change",
+	})
+	require.False(t, isErr)
+	require.Equal(t, false, out["complete"])
+	summary := out["summary"].(map[string]any)
+	require.Greater(t, int(summary["unknown"].(float64)), 0)
+	require.NotEmpty(t, out["coverage_gaps"])
+}
+
+func TestAnalyzeAttackScenarios_DiscoversV1MutatingAdmissionPolicy(t *testing.T) {
+	_, dyn := newAttackScenarioTestServerWithFakeClient(t)
+	dyn.PrependReactor("list", "mutatingadmissionpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetResource().Version == "v1alpha1" {
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "mutatingadmissionpolicies"}, "")
+		}
+		return false, nil, nil
+	})
+
+	session, err := collectAttackScenarioSession(t.Context(), dyn, nil)
+	require.NoError(t, err)
+	require.True(t, session.ListedGVRs["admissionregistration.k8s.io/v1/mutatingadmissionpolicies"])
 }
