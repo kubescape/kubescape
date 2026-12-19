@@ -958,6 +958,33 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 			[]string{"sh", "-c", "(true && docker login -p " + fake + ")"},
 			[]string{"sh", "-c", "(true && docker login -p XXXXXX)"},
 		},
+		// The ) stays for every way the password is written.
+		{
+			[]string{"sh", "-c", `(docker login -p "` + fake + `")`},
+			[]string{"sh", "-c", "(docker login -p XXXXXX)"},
+		},
+		{
+			[]string{"sh", "-c", "(docker login -p" + fake + ")"},
+			[]string{"sh", "-c", "(docker login -pXXXXXX)"},
+		},
+		{
+			[]string{"sh", "-c", "(docker login --password=" + fake + ")"},
+			[]string{"sh", "-c", "(docker login --password=XXXXXX)"},
+		},
+		// A quoted ) does not close the group.
+		{
+			[]string{"sh", "-c", "(echo ')'; docker login -p " + fake + ")"},
+			[]string{"sh", "-c", "(echo ')'; docker login -p XXXXXX)"},
+		},
+		// sshpass is named right after a group opener too.
+		{
+			[]string{"sh", "-c", "(sshpass -p " + fake + " ssh host)"},
+			[]string{"sh", "-c", "(sshpass -p XXXXXX ssh host)"},
+		},
+		{
+			[]string{"sh", "-c", "(sshpass -p" + fake + " ssh host)"},
+			[]string{"sh", "-c", "(sshpass -pXXXXXX ssh host)"},
+		},
 		// Text that is not a group is left as written.
 		{
 			[]string{"sh", "-c", "echo (docker) login -p 8080:80"},

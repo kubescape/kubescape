@@ -376,8 +376,6 @@ var wrapperCommands = map[string]struct{}{
 }
 
 func (s *argState) next(word string) {
-	s.groupDepth += len(word) - len(strings.TrimLeft(word, "("))
-	s.groupDepth -= min(s.groupDepth, len(word)-len(strings.TrimRight(word, ")")))
 	assignment := isAssignment(word)
 	afterWrapper := s.afterWrapper
 	s.afterWrapper = false
@@ -469,7 +467,7 @@ func (s *argState) next(word string) {
 	}
 	sshpassOpt, sshpassAttached, sshpassValue := sshpassOption(word)
 	s.sshpassValue = s.sshpassOptions && !wasSSHPassValue && sshpassValue && sshpassAttached == ""
-	if !assignment && word[strings.LastIndex(word, "/")+1:] == "sshpass" {
+	if !assignment && strings.TrimLeft(word[strings.LastIndex(word, "/")+1:], "(") == "sshpass" {
 		s.sshpassOptions = true
 	}
 	// A lone ( opens a group of lftp commands, as in ( open -u ... ), so
@@ -774,6 +772,18 @@ func redactShellState(script string, state argState) string {
 			state.newCommand()
 		}
 		raw := script[span[0]:span[1]]
+		// The ( and ) of a group are shell syntax, not part of the word, so
+		// they are read from the raw word, where quotes still show.
+		opens, closers := groupParens(raw)
+		state.groupDepth += opens
+		closers = min(closers, state.groupDepth)
+		state.groupDepth -= closers
+		// A closing ) stays as written, whatever the rest of the word becomes.
+		if closers == len(raw) {
+			closers = 0
+		}
+		closing := raw[len(raw)-closers:]
+		raw = raw[:len(raw)-closers]
 		word := shellUnquote(raw)
 		redacted := raw
 		var masked string
@@ -789,10 +799,6 @@ func redactShellState(script string, state argState) string {
 		default:
 			masked = state.redactToolArg(word)
 		}
-		if masked == redactedValue && !isQuoted(raw) {
-			// A group closed right after the value keeps its ).
-			masked += strings.Repeat(")", min(state.groupDepth, len(word)-len(strings.TrimRight(word, ")"))))
-		}
 		if masked != word {
 			redacted = masked
 			if masked != redactedValue && isQuoted(raw) {
@@ -802,10 +808,48 @@ func redactShellState(script string, state argState) string {
 		state.next(word)
 		b.WriteString(script[last:span[0]])
 		b.WriteString(redacted)
+		b.WriteString(closing)
 		last = span[1]
 	}
 	b.WriteString(script[last:])
 	return b.String()
+}
+
+// groupParens counts the ( opening groups at the start of a raw shell word,
+// and the ) closing them at its end. A quoted or escaped one is text, and so
+// is a pair within the word, as in $(date).
+func groupParens(raw string) (opens, closers int) {
+	var open []int
+	var quote byte
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == '\\' && quote != '\'':
+			i++
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '(':
+			open = append(open, i)
+		case c == ')':
+			if len(open) == 0 {
+				closers++
+				continue
+			}
+			open = open[:len(open)-1]
+		}
+		closers = 0
+	}
+	leading := len(raw) - len(strings.TrimLeft(raw, "("))
+	for _, i := range open {
+		if i < leading {
+			opens++
+		}
+	}
+	return opens, closers
 }
 
 // shellSeparators end an unquoted shell word: whitespace and the ;, & and |
