@@ -1296,6 +1296,7 @@ func TestDecryptReportPreservesPlainTextMarkerWithPunctuation(t *testing.T) {
 		"ENC[AES256_GCM, use Kubernetes API",
 		"ENC[AES256_GCM, internationalize, localize",
 		"ENC[AES256_GCM, internationalize, localization teams publish updates",
+		"ENC[AES256_GCM, internationalize, v1beta1",
 		"ENC[AES256_GCM, Kubernetes API v10, docs",
 		"ENC[AES256_GCM, Kubernetes API v10: docs",
 		"ENC[AES256_GCM, q83vEj RWeJCrze8B, Zm9v",
@@ -1399,6 +1400,10 @@ func TestHasReportCiphertextAcceptsPlaintextAndSOPSValues(t *testing.T) {
 		{
 			name:  "marker followed by a 16 letter word and prose after a comma",
 			value: "ENC[AES256_GCM, internationalize, localization teams publish updates",
+		},
+		{
+			name:  "marker followed by a 16 letter word and version-like prose",
+			value: "ENC[AES256_GCM, internationalize, v1beta1",
 		},
 		{
 			name:  "marker followed by an API version and kind",

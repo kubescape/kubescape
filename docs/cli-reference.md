@@ -1860,10 +1860,9 @@ with a recognizable nonce, comma, and encrypted body, even if the value has
 line breaks or spaces around the comma or is missing its closing bracket. It
 also fails for a value that was cut off early, including when the short body
 ends with a closing bracket. With spaces next to the comma, an intact nonce
-must contain a digit, `+` or `/` or use the mixed casing of random base64, and
-a short cut-off body must not look random either; this preserves prose
-containing a long word before a comma without accepting a truncated ciphertext
-whose nonce happens to contain only letters. A nonce split by spaces or tabs
+must contain a digit, `+` or `/` or use the mixed casing of random base64;
+this preserves prose containing a long word before a comma without accepting a
+truncated ciphertext whose nonce happens to contain only letters. A nonce split by spaces or tabs
 can also match when it still has 16 base64 characters and the comma directly
 joins it to a short base64 body. Spaces between words after the comma are not
 removed, so prose such as `internationalize, localization teams publish

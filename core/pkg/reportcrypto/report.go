@@ -1326,10 +1326,10 @@ func compactReportEnvelope(text string) string {
 // recognized when line breaks, or spaces around the comma, were added to it,
 // since text has spaces between its words. With a space next to the comma, the
 // nonce must either contain a character that is not a letter or use random-like
-// casing, and the short body must not look random either. Values with a damaged
-// nonce or body can still look like plain text, and an all-letter nonce in a
-// single case can still read as a word. A split nonce of the exact encoded
-// length can also match when the comma directly joins it to a short body.
+// casing. Values with a damaged nonce or body can still look like plain text,
+// and an all-letter nonce in a single case can still read as a word. A split
+// nonce of the exact encoded length can also match when the comma directly
+// joins it to a short body.
 func isBareMarker(tail string) bool {
 	if tail == "" {
 		return true
@@ -1359,8 +1359,7 @@ func isBareMarker(tail string) bool {
 	beforeClose, _, _ := strings.Cut(text, "]")
 	return lettersOnly.MatchString(cutOff[1]) &&
 		spacedComma.MatchString(beforeClose) &&
-		!looksRandom(cutOff[1]) &&
-		!looksRandom(cutOff[2])
+		!looksRandom(cutOff[1])
 }
 
 // validateNoEncryptedValues fails closed if any ciphertext remains outside the
