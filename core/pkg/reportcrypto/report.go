@@ -1271,9 +1271,9 @@ var (
 	envelopeShape = regexp.MustCompile(`^[A-Za-z0-9+/]{16},[A-Za-z0-9+/]{22,}={0,2}(?:\]|$)`)
 	// cutOffShape matches a nonce, a comma and base64 ending at a closing
 	// bracket or at the end of the value.
-	cutOffShape = regexp.MustCompile(`^([A-Za-z0-9+/]{16})[ \t]*,[ \t]*[A-Za-z0-9+/]+={0,2}(?:\]|$)`)
+	cutOffShape = regexp.MustCompile(`^([A-Za-z0-9+/]{16})[ \t]*,[ \t]*([A-Za-z0-9+/]+={0,2})(?:\]|$)`)
 	// A nonce of letters only, next to a spaced comma, is read as a word, as in
-	// "INTERNATIONALIZE, localize".
+	// "INTERNATIONALIZE, localize", unless its casing looks random.
 	lettersOnly = regexp.MustCompile(`^[A-Za-z]+$`)
 	spacedComma = regexp.MustCompile(`[ \t],|,[ \t]`)
 
@@ -1282,20 +1282,54 @@ var (
 	splitNonceCutOffShape = regexp.MustCompile(`^([A-Za-z0-9+/]+(?:[ \t]+[A-Za-z0-9+/]+)+),[A-Za-z0-9+/]{1,21}={0,2}(?:\]|$)`)
 	// lineBreaks matches a line break and the indentation around it.
 	lineBreaks = regexp.MustCompile(`\s*[\r\n]\s*`)
+	// commaSpaces and bracketSpaces match whitespace added around an envelope's
+	// separators without touching spaces between ordinary words.
+	commaSpaces   = regexp.MustCompile(`[ \t]*,[ \t]*`)
+	bracketSpaces = regexp.MustCompile(`[ \t]+\]`)
 )
+
+// looksRandom tells base64 of random bytes from words that are as long. Inside
+// words it is rare for a capital to follow a small letter, or for a letter and a
+// digit to meet. In random base64 it happens every two or three characters.
+func looksRandom(text string) bool {
+	isLower := func(c byte) bool { return c >= 'a' && c <= 'z' }
+	isUpper := func(c byte) bool { return c >= 'A' && c <= 'Z' }
+	isDigit := func(c byte) bool { return c >= '0' && c <= '9' }
+	changes := 0
+	for i := 1; i < len(text); i++ {
+		previous, current := text[i-1], text[i]
+		if isLower(previous) && isUpper(current) ||
+			isDigit(previous) && (isLower(current) || isUpper(current)) ||
+			isDigit(current) && (isLower(previous) || isUpper(previous)) {
+			changes++
+		}
+	}
+	return changes*10 >= len(text)
+}
+
+// compactReportEnvelope removes line breaks and whitespace around an
+// envelope's separators, keeping spaces between words in prose intact.
+func compactReportEnvelope(text string) string {
+	compact := lineBreaks.ReplaceAllString(text, "")
+	compact = commaSpaces.ReplaceAllString(compact, ",")
+	return bracketSpaces.ReplaceAllString(compact, "]")
+}
 
 // isBareMarker reports whether the prefix is followed by nothing or by plain
 // text, which may have commas and brackets of its own.
 //
 // Reports do not write whitespace or quotes after the prefix. When the text
-// starts like a mention, remove spaces and line breaks to check for a
-// recognizable envelope, even if the closing bracket is missing. A value cut
-// off early is recognized when line breaks, or spaces around the comma, were
-// added to it, since text has spaces between its words. With a space next to
-// the comma, the nonce also needs a character that is not a letter. Values with
-// a damaged nonce or body can still look like plain text. A split nonce
-// of the exact encoded length can also match when the comma directly joins
-// it to a short body.
+// starts like a mention, remove line breaks and spaces around the comma to
+// check for a recognizable envelope, even if the closing bracket is missing. A
+// value wrapped with spaces between body chunks is still recognized when its
+// nonce looks random rather than like a word. A value cut off early is
+// recognized when line breaks, or spaces around the comma, were added to it,
+// since text has spaces between its words. With a space next to the comma, the
+// nonce must either contain a character that is not a letter or use random-like
+// casing, and the short body must not look random either. Values with a damaged
+// nonce or body can still look like plain text, and an all-letter nonce in a
+// single case can still read as a word. A split nonce of the exact encoded
+// length can also match when the comma directly joins it to a short body.
 func isBareMarker(tail string) bool {
 	if tail == "" {
 		return true
@@ -1304,8 +1338,14 @@ func isBareMarker(tail string) bool {
 		return false
 	}
 	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
-	if envelopeShape.MatchString(strings.Join(strings.Fields(text), "")) {
+	if envelopeShape.MatchString(compactReportEnvelope(text)) {
 		return false
+	}
+	if compact := strings.Join(strings.Fields(text), ""); envelopeShape.MatchString(compact) {
+		nonce, body, _ := strings.Cut(compact, ",")
+		if !lettersOnly.MatchString(nonce) || looksRandom(nonce) || looksRandom(body) {
+			return false
+		}
 	}
 	splitNonce := splitNonceCutOffShape.FindStringSubmatch(strings.TrimSpace(tail))
 	if splitNonce != nil && len(strings.Join(strings.Fields(splitNonce[1]), "")) == 16 {
@@ -1313,8 +1353,14 @@ func isBareMarker(tail string) bool {
 	}
 
 	cutOff := cutOffShape.FindStringSubmatch(strings.TrimRight(lineBreaks.ReplaceAllString(text, ""), " \t\"'`"))
+	if cutOff == nil {
+		return true
+	}
 	beforeClose, _, _ := strings.Cut(text, "]")
-	return cutOff == nil || lettersOnly.MatchString(cutOff[1]) && spacedComma.MatchString(beforeClose)
+	return lettersOnly.MatchString(cutOff[1]) &&
+		spacedComma.MatchString(beforeClose) &&
+		!looksRandom(cutOff[1]) &&
+		!looksRandom(cutOff[2])
 }
 
 // validateNoEncryptedValues fails closed if any ciphertext remains outside the
