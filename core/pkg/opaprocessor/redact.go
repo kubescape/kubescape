@@ -474,8 +474,11 @@ func (s *argState) next(word string) {
 				s.mysqlFirst = s.mysqlFirst || !s.started || afterWrapper
 			}
 		}
+		// Another run option value, as in -e podman, does not replace a
+		// client chosen as the entrypoint.
+		otherValue := runValue && s.entrypoint && !entrypointValue
 		switch _, client := registryClients[name]; {
-		case client && !registryValue:
+		case client && !registryValue && !otherValue:
 			s.registry, s.registryOther = true, false
 			// A client chosen as the entrypoint takes the words after the
 			// image, so it stays armed past them.
@@ -499,7 +502,7 @@ func (s *argState) next(word string) {
 	// --entrypoint=docker is an assignment, so it is read apart from names.
 	if value, ok := strings.CutPrefix(word, "--entrypoint="); ok && s.registry {
 		if _, client := registryClients[value[strings.LastIndex(value, "/")+1:]]; client {
-			s.registryOther, s.valueClient, s.entrypoint = false, false, true
+			s.registryOther, s.valueClient, s.entrypoint = false, true, true
 		}
 	}
 	// A word that is the value of an sshpass option, as the prompt in
