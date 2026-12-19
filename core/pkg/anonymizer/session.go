@@ -1200,15 +1200,49 @@ func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy 
 
 	bw, ok := resource.(workloadinterface.IWorkload)
 	if !ok {
-		return nil
+		// Resources loaded from files, Helm charts and Kustomize directories are
+		// LocalWorkloads, which --labels-to-copy also reads. A Workload over the
+		// same object map transforms their labels in place.
+		if resource == nil {
+			return nil
+		}
+		object := resource.GetObject()
+		if object == nil {
+			return nil
+		}
+		bw = workloadinterface.NewWorkloadObj(object)
 	}
 
 	labels := bw.GetLabels()
-	if len(labels) == 0 {
+
+	// A pod template usually repeats the same labels, and the report includes
+	// the resource object, so transform the selected keys there too. A Pod
+	// keeps its labels in metadata only, which is already covered.
+	// The workload selector repeats them as well, and transforming it with the
+	// same transformer keeps it matching the pod template.
+	var template *workloadinterface.Workload
+	var podLabels map[string]string
+	var matchLabels map[string]any
+	var matchExpressions []any
+	if object := bw.GetObject(); object != nil && len(workloadinterface.PodMetadata(bw.GetKind())) > 1 {
+		template = workloadinterface.NewWorkloadObj(object)
+		podLabels = template.GetPodLabels()
+		matchLabels, matchExpressions = workloadSelector(object, bw.GetKind())
+	}
+
+	if len(labels) == 0 && len(podLabels) == 0 && len(matchLabels) == 0 && len(matchExpressions) == 0 {
 		return nil
 	}
 
+	// The selector is changed in place, so a key given twice would be
+	// transformed twice there.
+	seen := make(map[string]struct{}, len(labelsToCopy))
 	for _, key := range labelsToCopy {
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
 		if val, exists := labels[key]; exists && val != "" {
 
 			transformedValue, err := transformValue(
@@ -1225,9 +1259,74 @@ func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy 
 				transformedValue,
 			)
 		}
+		if val, exists := podLabels[key]; exists && val != "" {
+			transformedValue, err := transformValue(transformer, "lbl", val)
+			if err != nil {
+				return err
+			}
+			template.SetPodLabel(key, transformedValue)
+		}
+		if val, ok := matchLabels[key].(string); ok && val != "" {
+			transformedValue, err := transformValue(transformer, "lbl", val)
+			if err != nil {
+				return err
+			}
+			matchLabels[key] = transformedValue
+		}
+		if err := transformSelectorExpressionValues(matchExpressions, key, transformer); err != nil {
+			return err
+		}
 	}
 
 	return nil
+}
+
+// transformSelectorExpressionValues transforms the values of the In and NotIn
+// expressions on key, so that they still select the transformed labels.
+// Exists and DoesNotExist have no values.
+func transformSelectorExpressionValues(matchExpressions []any, key string, transformer Transformer) error {
+	for _, raw := range matchExpressions {
+		expression, ok := raw.(map[string]any)
+		if !ok || expression["key"] != key {
+			continue
+		}
+		if operator := expression["operator"]; operator != "In" && operator != "NotIn" {
+			continue
+		}
+		values, _ := expression["values"].([]any)
+		for i, rawValue := range values {
+			value, ok := rawValue.(string)
+			if !ok || value == "" {
+				continue
+			}
+			transformedValue, err := transformValue(transformer, "lbl", value)
+			if err != nil {
+				return err
+			}
+			values[i] = transformedValue
+		}
+	}
+	return nil
+}
+
+// workloadSelector returns the matchLabels and matchExpressions of the selector
+// of a workload with a pod template: spec.selector, or
+// spec.jobTemplate.spec.selector for a CronJob. Changes to them change the
+// object.
+func workloadSelector(object map[string]any, kind string) (matchLabels map[string]any, matchExpressions []any) {
+	podMetadata := workloadinterface.PodMetadata(kind)
+	if len(podMetadata) < 3 {
+		return nil, nil
+	}
+	path := append(append([]string{}, podMetadata[:len(podMetadata)-2]...), "selector")
+	value, ok := workloadinterface.InspectWorkload(object, path...)
+	if !ok {
+		return nil, nil
+	}
+	selector, _ := value.(map[string]any)
+	matchLabels, _ = selector["matchLabels"].(map[string]any)
+	matchExpressions, _ = selector["matchExpressions"].([]any)
+	return matchLabels, matchExpressions
 }
 
 // transformResourceAnnotations applies the supplied Transformer to
