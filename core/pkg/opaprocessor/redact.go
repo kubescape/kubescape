@@ -103,13 +103,17 @@ func redactionWithinLimits(s string, depth int) bool {
 				stack = stack[:len(stack)-1]
 				continue
 			}
+			if c == '"' && f.quote != '\'' {
+				f.quote ^= '"'
+				continue
+			}
 			if f.quote == '\'' {
 				if c == '\'' {
 					f.quote = 0
 				}
 				continue
 			}
-			if c == '\'' {
+			if c == '\'' && f.quote == 0 {
 				f.quote = c
 				continue
 			}

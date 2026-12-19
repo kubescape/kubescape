@@ -905,6 +905,14 @@ func TestRedactionLimitsFailClosed(t *testing.T) {
 		assert.Equal(t, seq, redactArg(seq))
 	})
 
+	t.Run("double-quoted substitutions inside backticks are counted", func(t *testing.T) {
+		accepted := strings.TrimSpace(strings.Repeat("`echo \"don't $(echo ok)\"` ", maxRedactionSubstitutions/2))
+		assert.Equal(t, accepted, redactArg(accepted))
+
+		overLimit := strings.TrimSpace(strings.Repeat("`echo \"don't $(echo ok)\"` ", maxRedactionSubstitutions/2+1))
+		assert.Equal(t, redactedValue, redactArg(overLimit))
+	})
+
 	t.Run("long assignment chain is bounded", func(t *testing.T) {
 		chain := strings.Repeat("a=", 16000) + "password=" + fake
 		start := time.Now()
