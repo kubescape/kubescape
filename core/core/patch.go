@@ -42,7 +42,8 @@ import (
 )
 
 const (
-	copaProduct = "copa"
+	copaProduct           = "copa"
+	copaPatchTimeoutGrace = 1 * time.Second
 )
 
 // onBeforePatchScanInit is an internal test hook invoked right before patch
@@ -298,25 +299,56 @@ func runWithCopaLoggerMuted(debug bool, fn func() error) error {
 // copaPatch is a slightly modified copy of the Patch function from the original "project-copacetic/copacetic" repo
 // https://github.com/project-copacetic/copacetic/blob/main/pkg/patch/patch.go
 func copaPatch(ctx context.Context, timeout time.Duration, buildkitAddr, image, reportFile, patchedImageName, workingFolder string, outputMode, outputPath string, bkOpts buildkit.Opts) error {
+	return runWithTimeoutGrace(ctx, timeout, copaPatchTimeoutGrace, func(timeoutCtx context.Context) error {
+		return patchWithContext(timeoutCtx, buildkitAddr, image, reportFile, patchedImageName, workingFolder, outputMode, outputPath, bkOpts)
+	})
+}
+
+func runWithTimeoutGrace(ctx context.Context, timeout, gracePeriod time.Duration, fn func(context.Context) error) error {
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	ch := make(chan error, 1)
 	go func() {
-		ch <- patchWithContext(timeoutCtx, buildkitAddr, image, reportFile, patchedImageName, workingFolder, outputMode, outputPath, bkOpts)
+		ch <- fn(timeoutCtx)
 	}()
 
 	select {
 	case err := <-ch:
+		// If the worker completed successfully, return nil even if the context
+		// reached its deadline/cancellation concurrently. If it failed after
+		// timeout/cancellation, return the wrapped context cause so callers can
+		// reliably inspect context.DeadlineExceeded / context.Canceled.
+		if err != nil && timeoutCtx.Err() != nil {
+			return formatTimeoutOrCancelError(timeout, timeoutCtx.Err())
+		}
 		return err
 	case <-timeoutCtx.Done():
-		// add a grace period for long running deferred cleanup functions to complete
-		<-time.After(1 * time.Second)
+		// Give deferred cleanup up to gracePeriod to finish, but return immediately if it completes earlier.
+		graceTimer := time.NewTimer(gracePeriod)
+		defer graceTimer.Stop()
 
-		err := fmt.Errorf("patch exceeded timeout %v", timeout)
-		log.Error(err)
-		return err
+		select {
+		case err := <-ch:
+			if err == nil {
+				return nil
+			}
+		case <-graceTimer.C:
+		}
+
+		return formatTimeoutOrCancelError(timeout, timeoutCtx.Err())
 	}
+}
+
+func formatTimeoutOrCancelError(timeout time.Duration, ctxErr error) error {
+	var err error
+	if errors.Is(ctxErr, context.Canceled) {
+		err = fmt.Errorf("patch canceled: %w", ctxErr)
+	} else {
+		err = fmt.Errorf("patch exceeded timeout %v: %w", timeout, ctxErr)
+	}
+	log.Error(err)
+	return err
 }
 
 // resolveBuildkitOpts fills Addr from the --address flag unless a caller
