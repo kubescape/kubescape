@@ -941,6 +941,13 @@ func TestRedactArg_ShellGroupEnd(t *testing.T) {
 		{"('('docker login -p 8080:80)", "('('docker login -p 8080:80)"},
 		{"(tool --password --" + fake + ")", "(tool --password XXXXXX)"},
 		{"(docker login -p) ; echo ok", "(docker login -p) ; echo ok"},
+		// In a heredoc body a ) is text, so it stays part of the password.
+		{"(cat <<EOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF\n--password XXXXXX\nEOF\n)"},
+		{"(cat <<-EOF\n--password )" + fake + "\nEOF\n)", "(cat <<-EOF\n--password XXXXXX\nEOF\n)"},
+		{"(docker login -p " + fake + "); cat <<EOF\nx\nEOF", "(docker login -p XXXXXX); cat <<EOF\nx\nEOF"},
+		// A quoted ( after a path is part of the name, so this is not docker.
+		{"(./'('docker login -p 8080:80)", "(./'('docker login -p 8080:80)"},
+		{"(/usr/bin/docker login -p " + fake + ")", "(/usr/bin/docker login -p XXXXXX)"},
 	} {
 		t.Run(tc.in, func(t *testing.T) {
 			assert.Equal(t, tc.want, redactArg(tc.in))

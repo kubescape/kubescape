@@ -507,9 +507,10 @@ func (s *argState) next(word string) {
 	// The value of an sshpass option, as the password in sshpass -p mysql,
 	// names no client.
 	if !assignment && !s.sshpassValue {
-		name := word[strings.LastIndex(word, "/")+1:]
 		// A command that opens a group, as (docker login ...), is still named.
-		name = trimOpeners(name, s.groupOpeners)
+		// The openers go first, so a quoted ( after a path stays in the name.
+		name := trimOpeners(word, s.groupOpeners)
+		name = name[strings.LastIndex(name, "/")+1:]
 		lftpCommandName := false
 		if s.lftpScript && !s.started {
 			// An lftp script groups commands in (), as in (open -u ...),
@@ -582,7 +583,8 @@ func (s *argState) next(word string) {
 	}
 	sshpassOpt, sshpassAttached, sshpassValue := sshpassOption(word)
 	s.sshpassValue = s.sshpassOptions && !wasSSHPassValue && sshpassValue && sshpassAttached == ""
-	base := trimOpeners(word[strings.LastIndex(word, "/")+1:], s.groupOpeners)
+	base := trimOpeners(word, s.groupOpeners)
+	base = base[strings.LastIndex(base, "/")+1:]
 	if !assignment && base == "sshpass" {
 		s.sshpassOptions = true
 	}
@@ -887,6 +889,11 @@ func redactShellState(script string, state argState) string {
 	var b strings.Builder
 	last := 0
 	jsonKey := 0
+	// From a heredoc on, a ) may be text of its body, so none is split off.
+	heredocAt := len(script)
+	if loc := heredocPattern.FindStringIndex(script); loc != nil {
+		heredocAt = loc[0]
+	}
 	for _, span := range shellWords(script) {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
@@ -900,7 +907,7 @@ func redactShellState(script string, state argState) string {
 		// The ) closing a group, and a redirection after it, stay as written,
 		// whatever the rest of the word becomes.
 		closing := ""
-		if state.groupDepth > 0 && groupEndPattern.MatchString(source[end:]) {
+		if state.groupDepth > 0 && span[0] < heredocAt && groupEndPattern.MatchString(source[end:]) {
 			state.groupDepth -= min(strings.Count(source[end:], ")"), state.groupDepth)
 			source, closing = source[:end], source[end:]
 		}
@@ -979,6 +986,9 @@ func redactShellState(script string, state argState) string {
 // closing ) and plain redirections, as in )>/dev/null or )2> of )2>&1. A
 // here-string is not one, as its text can be a secret.
 var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?$`)
+
+// heredocPattern matches the << of a heredoc, not the <<< of a here-string.
+var heredocPattern = regexp.MustCompile(`(?:^|[^<])<(?:\\\n)*<(?:$|[^<])`)
 
 // groupParens reads a raw shell word for the parentheses of groups. opens
 // counts the ( opening a group at its start, and end is the index of the
