@@ -484,12 +484,13 @@ func takesNextValue(word string) bool {
 
 // Commands that run the command given after them.
 var wrapperCommands = map[string]struct{}{
-	"sudo":  {},
-	"env":   {},
-	"exec":  {},
-	"nice":  {},
-	"nohup": {},
-	"xargs": {},
+	"sudo":    {},
+	"env":     {},
+	"exec":    {},
+	"nice":    {},
+	"nohup":   {},
+	"xargs":   {},
+	"command": {},
 }
 
 // wrapperValueOptions lists options of wrapperCommands that consume the next
@@ -513,8 +514,8 @@ var wrapperValueOptions = map[string]map[string]struct{}{
 		"-a": {},
 	},
 	"xargs": {
-		"-a": {}, "--arg-file": {}, "-d": {}, "--delimiter": {}, "-E": {}, "--eof": {},
-		"-I": {}, "--replace": {}, "-L": {}, "--max-lines": {}, "-n": {}, "--max-args": {},
+		"-a": {}, "--arg-file": {}, "-d": {}, "--delimiter": {}, "-E": {},
+		"-I": {}, "-L": {}, "--max-lines": {}, "-n": {}, "--max-args": {},
 		"-P": {}, "--max-procs": {}, "-s": {}, "--max-chars": {}, "--process-slot-var": {},
 	},
 }
@@ -536,11 +537,24 @@ func wrapperTakesNextValue(wrapper, word string) bool {
 
 func isShellControlWord(word string) bool {
 	switch word {
-	case "if", "then", "elif", "else", "while", "until", "do", "!", "{":
+	case "if", "then", "elif", "else", "while", "until", "do", "!", "{", "(":
 		return true
 	default:
 		return false
 	}
+}
+
+var shellRedirPattern = regexp.MustCompile(`^(?:\d*|&)(?:>>|<<-|<<|<<<|<>|>&|<&|>\||>|<)(.*)$`)
+
+// shellRedirState reports whether raw (unquoted, before command start) is a
+// shell redirection operator or attached redirection, and whether the next word
+// is its target operand.
+func shellRedirState(raw string) (isRedir, needsOperand bool) {
+	m := shellRedirPattern.FindStringSubmatch(raw)
+	if m == nil {
+		return false, false
+	}
+	return true, m[1] == ""
 }
 
 func (s *argState) next(word string) {
@@ -978,10 +992,12 @@ func redactShellState(script string, state argState) string {
 	var b strings.Builder
 	last := 0
 	jsonKey := 0
+	redirOperand := false
 	for _, span := range shellWords(script) {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
+			redirOperand = false
 		}
 		// JSON in one word, as in '{"token":"x y"}', is masked as written,
 		// before unquoting drops the quotes that mark it. The client tracking
@@ -989,11 +1005,29 @@ func redactShellState(script string, state argState) string {
 		original := shellUnquote(script[span[0]:span[1]])
 		raw := redactJSONSecrets(script[span[0]:span[1]])
 		word := shellUnquote(raw)
-		if !state.started && !isQuoted(raw) && isShellControlWord(original) {
-			b.WriteString(script[last:span[0]])
-			b.WriteString(raw)
-			last = span[1]
-			continue
+		if !state.started {
+			if redirOperand {
+				redirOperand = false
+				b.WriteString(script[last:span[0]])
+				b.WriteString(raw)
+				last = span[1]
+				continue
+			}
+			if !isQuoted(raw) {
+				if isShellControlWord(original) {
+					b.WriteString(script[last:span[0]])
+					b.WriteString(raw)
+					last = span[1]
+					continue
+				}
+				if isRedir, needsOperand := shellRedirState(raw); isRedir {
+					redirOperand = needsOperand
+					b.WriteString(script[last:span[0]])
+					b.WriteString(raw)
+					last = span[1]
+					continue
+				}
+			}
 		}
 		redacted := raw
 		var masked string
