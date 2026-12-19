@@ -68,11 +68,18 @@ func TestSendPostsJSON(t *testing.T) {
 
 func TestSendRejectsUnsafeEndpointsWithoutSecrets(t *testing.T) {
 	for _, endpoint := range []string{
-		"ftp://example.com/hook", "https:///hook", "https://user:secret@example.com/hook", "https://example.com/hook#fragment",
+		"ftp://example.com/hook",
+		"https:///hook",
+		"https://user:secret@example.com/hook",
+		"https://example.com/hook#fragment",
+		"https://example.com:/hook?token=secret",
+		"https://[::1]:/hook?token=secret",
+		"https://example.com:0/hook?token=secret",
+		"https://example.com:70000/hook?token=secret",
 	} {
 		t.Run(endpoint, func(t *testing.T) {
-			err := Send(context.Background(), NewClient(time.Second), endpoint, []byte(`{}`))
-			require.Error(t, err)
+			err := Send(context.Background(), staticDoer{}, endpoint, []byte(`{}`))
+			require.EqualError(t, err, "invalid notification endpoint")
 			assert.NotContains(t, err.Error(), "secret")
 			assert.NotContains(t, err.Error(), "/hook")
 		})
@@ -129,6 +136,10 @@ func TestSendAcceptsEvery2xxAndClosesBoundedResponse(t *testing.T) {
 
 func TestSafeTarget(t *testing.T) {
 	assert.Equal(t, "https://example.com:8443", SafeTarget("https://example.com:8443/path?token=secret"))
+	assert.Equal(t, "https://[2001:db8::1]:8443", SafeTarget("https://[2001:db8::1]:8443/path?token=secret"))
+	assert.Equal(t, "https://[::1]", SafeTarget("https://[::1]/path?token=secret"))
+	assert.Equal(t, "invalid endpoint", SafeTarget("https://example.com:/path?token=secret"))
+	assert.Equal(t, "invalid endpoint", SafeTarget("https://example.com:70000/path?token=secret"))
 	assert.Equal(t, "invalid endpoint", SafeTarget("%%%"))
 	assert.False(t, strings.Contains(SafeTarget("https://example.com/a?b=c"), "?"))
 }
