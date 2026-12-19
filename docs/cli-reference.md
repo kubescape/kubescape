@@ -1054,6 +1054,7 @@ kubescape scan image --registry <provider> (--org <organization> | --user <user>
 | `--registry <provider>` | Container registry provider to enumerate images from: `ghcr`, `quay` or `harbor` (Harbor also needs `--registry-url`). The enumerated images are added to the image arguments, and duplicates are scanned once, so `nginx:1.27 --registry ghcr --org acme` scans both |
 | `--org <organization>` | Organization, namespace or Harbor project to enumerate when `--registry` is set. Exactly one of `--org` or `--user` is required |
 | `--user <user>` | User account to enumerate when `--registry` is set (GHCR only). Cannot be combined with `--org` and is rejected by `--registry quay` and `--registry harbor` |
+| `--list-only` | Discover registry images without vulnerability scanning. Supports default text output and JSON. Requires `--registry` |
 | `--package-filter <pattern>` | Glob pattern for package or repository names. Requires `--registry` |
 | `--tag-filter <pattern>` | Glob pattern for image tags. Requires `--registry` |
 
@@ -1062,6 +1063,20 @@ kubescape scan image --registry <provider> (--org <organization> | --user <user>
 Use `--registry` with `--org` or `--user` to enumerate tagged images from a registry. GHCR supports organizations and user accounts; Quay supports organizations or namespaces; Harbor supports projects (with `--registry-url`).
 
 Use `--package-filter` to restrict package or repository names and `--tag-filter` to restrict image tags. Both filters are optional and can be used independently or together.
+
+### Discover registry images without scanning
+
+Use `--list-only` to enumerate tagged images without vulnerability scanning or loading the vulnerability database.
+
+    kubescape scan image --registry ghcr --org acme --list-only
+    kubescape scan image --registry ghcr --org acme --list-only --format json
+    kubescape scan image --registry quay --org acme --list-only --tag-filter "v2.*"
+
+The output contains sorted and unique image references. JSON output is an array of strings. Existing registry authentication and filters remain supported.
+
+Empty results and enumeration failures return an error without producing a partial list. Positional images, scan-specific options and --output are not supported in discovery-only mode.
+
+Harbor results preserve the registry source selector for subsequent scanning.
 
 ```bash
 # Scan matching GHCR packages and release tags

@@ -74,6 +74,14 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			// First: a command that speaks a protocol on standard output must not
 			// have anything else written there, and the logger is made below.
+			// Registry discovery writes only image references to stdout.
+			// Preserve the output writer before routing diagnostics to stderr.
+			if cmd.Name() == "image" && cmd.Parent() != nil && cmd.Parent().Name() == "scan" {
+				if listOnly, err := cmd.Flags().GetBool("list-only"); err == nil && listOnly {
+					cmd.SetOut(cmd.OutOrStdout())
+					os.Stdout = os.Stderr
+				}
+			}
 			lsp.ClaimStdout(cmd)
 			k8sinterface.SetClusterContextName(rootInfo.KubeContext)
 			initLogger()
