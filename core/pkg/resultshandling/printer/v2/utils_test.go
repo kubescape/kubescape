@@ -1,8 +1,10 @@
 package printer
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sort"
 	"testing"
 	"time"
@@ -1884,4 +1886,36 @@ func TestSetPkgNameToScoreMap_CanonicalizesSeverityKeys(t *testing.T) {
 		"Unknown": 1,
 	}, got.MapSeverityToCVEsNumber)
 	assert.Equal(t, 2*utils.ImageSeverityToInt("High")+utils.ImageSeverityToInt("Unknown"), got.Score)
+
+	t.Run("JsonPrinter emits canonicalized packageScores in JSON report", func(t *testing.T) {
+		tmp, err := os.CreateTemp(t.TempDir(), "report-*.json")
+		require.NoError(t, err)
+		defer tmp.Close()
+
+		jp := NewJsonPrinter()
+		jp.writer = tmp
+		require.NoError(t, jp.ActionPrint(context.Background(), cautils.NewOPASessionObjMock(), []cautils.ImageScanData{{
+			Image:    "nginx:1.25",
+			Platform: "linux/amd64",
+			Matches:  matches,
+		}}))
+
+		raw, err := os.ReadFile(tmp.Name())
+		require.NoError(t, err)
+
+		var doc PostureReportWithSeverity
+		require.NoError(t, json.Unmarshal(raw, &doc))
+
+		pretty, err := json.MarshalIndent(doc.SummaryDetails.Vulnerabilities.PackageScores, "", "  ")
+		require.NoError(t, err)
+		t.Logf("generated JSON report packageScores:\n%s", pretty)
+
+		pkgSummary := doc.SummaryDetails.Vulnerabilities.PackageScores["openssl@3.0.0"]
+		require.NotNil(t, pkgSummary)
+		assert.Equal(t, map[string]int{
+			"High":    2,
+			"Unknown": 1,
+		}, pkgSummary.MapSeverityToCVEsNumber)
+		assert.Equal(t, 2*utils.ImageSeverityToInt("High")+utils.ImageSeverityToInt("Unknown"), pkgSummary.Score)
+	})
 }
