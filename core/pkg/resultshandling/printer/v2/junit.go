@@ -19,7 +19,6 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/imageprinter"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
-	"github.com/kubescape/opa-utils/shared"
 )
 
 const (
@@ -509,7 +508,10 @@ func testsCases(results *cautils.OPASessionObj, controls reportsummary.IControls
 
 		status := control.GetStatus()
 		if status != nil && status.IsFailed() {
-			resources := map[string]any{}
+			// One entry per failed resource: distinct resources can share the
+			// same text, such as two documents of a file with the same kind,
+			// namespace and name.
+			var resources []string
 			if resList := control.ListResourcesIDs(nil); resList != nil {
 				for rId, s := range resList.All() {
 					if s != apis.StatusFailed {
@@ -523,7 +525,7 @@ func testsCases(results *cautils.OPASessionObj, controls reportsummary.IControls
 					if resource == nil {
 						logger.L().Debug("resource missing from AllResources, reporting by ID",
 							helpers.String("resourceID", rId))
-						resources[fmt.Sprintf("resourceID: %s", rId)] = nil
+						resources = append(resources, fmt.Sprintf("resourceID: %s", rId))
 						continue
 					}
 					sourcePath := ""
@@ -531,15 +533,14 @@ func testsCases(results *cautils.OPASessionObj, controls reportsummary.IControls
 						ResourceSourcePath := reportedSource(results, rId)
 						sourcePath = BestSourcePath(ResourceSourcePath)
 					}
-					resources[resourceToString(resource, sourcePath)] = nil
+					resources = append(resources, resourceToString(resource, sourcePath))
 				}
 			}
-			resourcesStr := shared.MapStringToSlice(resources)
-			sort.Strings(resourcesStr)
+			sort.Strings(resources)
 			testCaseFailure := JUnitFailure{}
 			testCaseFailure.Type = "Control"
-			testCaseFailure.Message = xmlSanitize(fmt.Sprintf("%s failed on %d resource(s)", control.GetName(), len(resourcesStr)))
-			testCaseFailure.Contents = xmlSanitize(fmt.Sprintf("Remediation: %s\nMore details: %s\n\n%s", control.GetRemediation(), cautils.GetControlLink(control.GetID()), strings.Join(resourcesStr, "\n")))
+			testCaseFailure.Message = xmlSanitize(fmt.Sprintf("%s failed on %d resource(s)", control.GetName(), len(resources)))
+			testCaseFailure.Contents = xmlSanitize(fmt.Sprintf("Remediation: %s\nMore details: %s\n\n%s", control.GetRemediation(), cautils.GetControlLink(control.GetID()), strings.Join(resources, "\n")))
 
 			testCase.Failure = &testCaseFailure
 		} else if status != nil && status.IsSkipped() {
