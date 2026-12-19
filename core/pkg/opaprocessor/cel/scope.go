@@ -207,6 +207,13 @@ type scopedObject struct {
 	namespaced bool
 }
 
+// IsKnownNamespaced reports whether the scan can establish that the object
+// is namespaced, even when its manifest omits metadata.namespace.
+func IsKnownNamespaced(obj map[string]any) bool {
+	target, ok := newScopedObject(obj)
+	return ok && resolveObjectScope(obj, target) == scopeNamespaced
+}
+
 // newScopedObject reads the fields resource rules match on off obj. ok is false
 // when the object's apiVersion or kind is missing or unparsable.
 func newScopedObject(obj map[string]any) (target scopedObject, ok bool) {
