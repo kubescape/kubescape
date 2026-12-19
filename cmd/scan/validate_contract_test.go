@@ -1002,3 +1002,116 @@ func TestValidateContractCommand_NewlyAppearingReadOnlyReportIsNotOverwritten(t 
 		})
 	}
 }
+
+func TestValidateContractCommandOutputValidation(t *testing.T) {
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	validContract := filepath.Join(t.TempDir(), "kubescape.yaml")
+	require.NoError(t, os.WriteFile(validContract, []byte(commandContract), 0o600))
+
+	invalidContract := filepath.Join(t.TempDir(), "invalid.yaml")
+	invalid := bytes.Replace([]byte(commandContract), []byte("frameworks"), []byte("frameworkz"), 1)
+	require.NoError(t, os.WriteFile(invalidContract, invalid, 0o600))
+
+	t.Run("rejects empty and whitespace output paths without writing stdout or creating files", func(t *testing.T) {
+		for _, flagName := range []string{"--output", "-o"} {
+			for _, flagVal := range []string{"", "   ", "\t"} {
+				workspace := t.TempDir()
+				t.Chdir(workspace)
+
+				stdout := &bytes.Buffer{}
+				cmd := GetScanCommand(core.NewKubescape(context.Background()))
+				cmd.SilenceUsage = true
+				cmd.SetOut(stdout)
+				cmd.SetErr(io.Discard)
+				cmd.SetArgs([]string{"validate-contract", validContract, flagName, flagVal})
+
+				err := cmd.Execute()
+				require.Error(t, err)
+				assert.EqualError(t, err, "output file path cannot be empty")
+				assert.Empty(t, stdout.String())
+
+				entries, readErr := os.ReadDir(workspace)
+				require.NoError(t, readErr)
+				assert.Empty(t, entries, "must not create literal whitespace files")
+			}
+		}
+	})
+
+	t.Run("trims leading and trailing whitespace from output path", func(t *testing.T) {
+		dir := t.TempDir()
+		targetPath := filepath.Join(dir, "reports", "contract.json")
+
+		stdout := &bytes.Buffer{}
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(stdout)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", validContract, "--format", "json", "--output", "  " + targetPath + "\t "})
+
+		require.NoError(t, cmd.Execute())
+		assert.Empty(t, stdout.String())
+
+		contents, err := os.ReadFile(targetPath)
+		require.NoError(t, err)
+		assert.Contains(t, string(contents), `"contractName": "developer"`)
+	})
+
+	t.Run("trims outer whitespace while preserving directory spaces", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces from directory names")
+		}
+		dir := t.TempDir()
+		spaceDir := filepath.Join(dir, "reports ")
+		siblingDir := filepath.Join(dir, "reports")
+		require.NoError(t, os.Mkdir(spaceDir, 0o750))
+		require.NoError(t, os.Mkdir(siblingDir, 0o750))
+
+		targetFile := filepath.Join(spaceDir, "out.json")
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", validContract, "--format", "json", "--output", "  " + targetFile + "  "})
+
+		require.NoError(t, cmd.Execute())
+		contents, readErr := os.ReadFile(targetFile)
+		require.NoError(t, readErr)
+		assert.Contains(t, string(contents), `"contractName": "developer"`)
+		assert.NoFileExists(t, filepath.Join(siblingDir, "out.json"))
+	})
+
+	t.Run("rejects empty and whitespace output upfront with SARIF on invalid contract", func(t *testing.T) {
+		for _, flagVal := range []string{"", "   ", "\t"} {
+			workspace := t.TempDir()
+			t.Chdir(workspace)
+
+			stdout := &bytes.Buffer{}
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SilenceUsage = true
+			cmd.SetOut(stdout)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", invalidContract, "--format", "sarif", "--output", flagVal})
+
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.EqualError(t, err, "output file path cannot be empty")
+			assert.Empty(t, stdout.String())
+
+			entries, readErr := os.ReadDir(workspace)
+			require.NoError(t, readErr)
+			assert.Empty(t, entries)
+		}
+	})
+
+	t.Run("omitted output flag writes to stdout", func(t *testing.T) {
+		stdout := &bytes.Buffer{}
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(stdout)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", validContract, "--format", "json"})
+
+		require.NoError(t, cmd.Execute())
+		assert.Contains(t, stdout.String(), `"contractName": "developer"`)
+	})
+}

@@ -55,6 +55,10 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			outputPath, err := normalizeValidateContractOutput(cmd, scanInfo.Output)
+			if err != nil {
+				return err
+			}
 
 			var validationErr error
 			var selected *contractv1alpha1.SelectedContract
@@ -90,8 +94,8 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 				}
 			}
 
-			if scanInfo.Output != "" {
-				if err := writeValidatedContractOutput(args[0], inputInfo, scanInfo.Output, output); err != nil {
+			if outputPath != "" {
+				if err := writeValidatedContractOutput(args[0], inputInfo, outputPath, output); err != nil {
 					return err
 				}
 				if normalizedFormat == validateContractFormatSARIF && validationErr != nil {
@@ -121,6 +125,20 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 		"  kubescape scan validate-contract kubescape.yaml --format sarif",
 	}, "\n")
 	return cmd
+}
+
+// normalizeValidateContractOutput trims outer whitespace from --output once and
+// rejects explicit empty or whitespace-only values without altering internal path
+// components.
+func normalizeValidateContractOutput(cmd *cobra.Command, rawOutput string) (string, error) {
+	if !commandFlagChanged(cmd, "output") && rawOutput == "" {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(rawOutput)
+	if trimmed == "" {
+		return "", errors.New("output file path cannot be empty")
+	}
+	return trimmed, nil
 }
 
 // Test-only hooks invoked before anchored output validation and between
