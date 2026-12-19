@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -344,6 +345,14 @@ func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[stri
 	return nil
 }
 
+var (
+	lstatPath       = os.Lstat
+	readlinkPath    = os.Readlink
+	driveWorkingDir = func(volume string) (string, error) {
+		return filepath.Abs(volume + ".")
+	}
+)
+
 // resolvePath returns the file a create at path would actually land on,
 // whether or not anything exists there yet.
 //
@@ -365,19 +374,13 @@ func resolvePath(path string) (string, error) {
 	anchor := path
 	remaining := splitPath(path)
 	if !filepath.IsAbs(path) {
-		cwd, err := os.Getwd()
+		var prefix []string
+		var err error
+		anchor, prefix, err = relativeBaseAndComponents(path)
 		if err != nil {
 			return "", err
 		}
-		anchor = cwd
-		// On Windows, \reports\fleet.json starts at the root of the current
-		// drive: only the volume comes from the working directory. Otherwise the
-		// components are concatenated rather than the paths, because
-		// filepath.Join would clean the result and undo the very distinction
-		// this function exists to preserve.
-		if !rootedOnCurrentVolume(path) {
-			remaining = append(splitPath(cwd), remaining...)
-		}
+		remaining = append(prefix, remaining...)
 	}
 
 	resolved := rootOf(anchor)
@@ -391,12 +394,15 @@ func resolvePath(path string) (string, error) {
 		case ".", "":
 			continue
 		case "..":
+			if info, err := lstatPath(resolved); err == nil && info.Mode().IsRegular() {
+				return "", fmt.Errorf("%q is not a directory", resolved)
+			}
 			resolved = filepath.Dir(resolved)
 			continue
 		}
 
 		next := filepath.Join(resolved, component)
-		info, err := os.Lstat(next)
+		info, err := lstatPath(next)
 		if err != nil || info.Mode()&os.ModeSymlink == 0 {
 			resolved = next
 			continue
@@ -406,12 +412,17 @@ func resolvePath(path string) (string, error) {
 		if hops > maxHops {
 			return "", fmt.Errorf("too many levels of symbolic links resolving %q", path)
 		}
-		target, err := os.Readlink(next)
+		target, err := readlinkPath(next)
 		if err != nil {
 			return "", err
 		}
-		if filepath.IsAbs(target) {
+		switch {
+		case filepath.IsAbs(target):
 			resolved = rootOf(target)
+		case rootedOnCurrentVolume(target):
+			// On Windows, a rooted symlink target (\dir\file) starts at the
+			// root of the link's own volume rather than its parent directory.
+			resolved = rootOf(next)
 		}
 		// Splice the link's own components in front of what is left, so a ".."
 		// that followed the link is applied to where the link actually led.
@@ -419,6 +430,33 @@ func resolvePath(path string) (string, error) {
 	}
 
 	return resolved, nil
+}
+
+// relativeBaseAndComponents resolves the base anchor and leading path
+// components for a non-absolute path. On Windows, a path carrying a drive
+// volume (e.g. D:report.json) anchors at that drive's current working
+// directory rather than the process working directory's drive.
+func relativeBaseAndComponents(path string) (anchor string, prefix []string, err error) {
+	if volume := filepath.VolumeName(path); volume != "" {
+		driveCwd, err := driveWorkingDir(volume)
+		if err != nil {
+			return "", nil, err
+		}
+		return driveCwd, splitPath(driveCwd), nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", nil, err
+	}
+	// On Windows, \reports\fleet.json starts at the root of the current
+	// drive: only the volume comes from the working directory. Otherwise the
+	// components are concatenated rather than the paths, because
+	// filepath.Join would clean the result and undo the very distinction
+	// this function exists to preserve.
+	if rootedOnCurrentVolume(path) {
+		return cwd, nil, nil
+	}
+	return cwd, splitPath(cwd), nil
 }
 
 // rootedOnCurrentVolume reports whether path names the root of the current
@@ -451,7 +489,17 @@ func rootOf(path string) string {
 // dangling link, a parent that is not a directory, means the same thing to the
 // identity check: there is no existing file here to compare against.
 func existingFileTarget(path string) (os.FileInfo, bool) {
-	resolved, err := filepath.EvalSymlinks(path)
+	var (
+		resolved string
+		err      error
+	)
+	if runtime.GOOS == "windows" {
+		resolved, err = resolvePath(path)
+	} else {
+		// Keep filepath.EvalSymlinks on POSIX so relative lookups continue to
+		// work if an ancestor directory loses search (+x) permission.
+		resolved, err = filepath.EvalSymlinks(path)
+	}
 	if err != nil {
 		return nil, false
 	}
