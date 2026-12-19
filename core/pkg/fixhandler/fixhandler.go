@@ -1407,6 +1407,7 @@ func (h *FixHandler) PrepareHelmSuggestions(ctx context.Context) []HelmFixSugges
 			ChartName:        resourceObj.Source.HelmChartName,
 			TemplateFile:     resourceObj.Source.HelmTemplateFile,
 			ValuesPaths:      resourceObj.Source.HelmValuesPaths,
+			ValuesScope:      helmValuesScope(resourceObj.Source.HelmPath, resourceObj.Source.RelativePath),
 			FixPaths:         fixPaths,
 			AllowedBasePath:  allowedBasePath,
 			HelmValueOptions: helmOpts,
