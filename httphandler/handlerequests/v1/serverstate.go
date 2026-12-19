@@ -53,9 +53,11 @@ type serverState struct {
 	runningUserScanID string
 	// outcomes holds the outcome of the most recent finished scans, oldest
 	// first in outcomeOrder.
-	outcomes     map[string]scanOutcome
-	outcomeOrder []string
-	mtx          sync.RWMutex
+	// Keep failed cancellation cleanups independent of bounded status history.
+	blockedResults map[string]struct{}
+	outcomes       map[string]scanOutcome
+	outcomeOrder   []string
+	mtx            sync.RWMutex
 }
 
 // isBusy is server busy with ID, if id is empty will check for latest ID
@@ -138,12 +140,12 @@ func (s *serverState) setNotBusyLocked(id string) {
 // before this point, the scan is recorded as cancelled whatever outcome the
 // caller computed: the caller has already been told it was cancelled. When
 // the recorded outcome is cancelled, removeResults runs before the scan stops
-// being busy, so /v1/results never serves the results of a cancelled scan.
+// being busy. If removal fails, suppress the artifact for this process.
 // finish returns the recorded outcome, which the caller must use for its
 // response and callback so all of them agree. A /v1/metrics scan's outcome is
 // returned but not kept: no caller can poll its ID, and keeping it would push
 // out the outcomes of the scans callers do poll, such as the operator's.
-func (s *serverState) finish(id, outcome, errMsg string, removeResults func()) scanOutcome {
+func (s *serverState) finish(id, outcome, errMsg string, removeResults func() error) scanOutcome {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	metricsScan := false
@@ -155,8 +157,11 @@ func (s *serverState) finish(id, outcome, errMsg string, removeResults func()) s
 		entry.cancel()
 		metricsScan = entry.metricsScan
 	}
-	if outcome == scanOutcomeCancelled && removeResults != nil {
-		removeResults()
+	if outcome == scanOutcomeCancelled && removeResults != nil && removeResults() != nil {
+		if s.blockedResults == nil {
+			s.blockedResults = make(map[string]struct{})
+		}
+		s.blockedResults[id] = struct{}{}
 	}
 	recorded := scanOutcome{outcome: outcome, err: errMsg}
 	if !metricsScan {
@@ -180,6 +185,13 @@ func (s *serverState) keepOutcomeLocked(id string, recorded scanOutcome) {
 		delete(s.outcomes, s.outcomeOrder[0])
 		s.outcomeOrder = s.outcomeOrder[1:]
 	}
+}
+
+func (s *serverState) blocksResults(id string) bool {
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+	_, blocked := s.blockedResults[id]
+	return blocked
 }
 
 // outcome returns the recorded outcome of a finished scan.
