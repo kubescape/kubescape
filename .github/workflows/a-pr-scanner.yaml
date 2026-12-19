@@ -124,7 +124,7 @@ jobs:
         run: go test -v -count=1 ./core/core
 
       - name: Test Windows fleet report paths
-        run: go test -v -count=1 -timeout 4m ./cmd/scan -run '^(TestWindowsReportSpellings|TestExistingFileTarget_RejectsDotDotAfterRegularFile|TestResolvePath_Windows(RootedAndDriveRelativePaths|DifferentDriveRelativePaths|RootedSymlinkTargets)|TestFleetScan_(RejectsWindows(Rooted|DifferentDriveAndRootedSymlink)FleetReport(BeforeScanning)?|WindowsRootedFleetReportWithFailedContextWritesNothing))$'
+        run: go test -v -count=1 -timeout 4m ./cmd/scan -run '^(TestWindowsReportSpellings|TestExistingFileTarget_DotDotAfterRegularFile|TestResolvePath_Windows(RootedAndDriveRelativePaths|DifferentDriveRelativePaths|RootedSymlinkTargets)|TestFleetScan_(RejectsWindows(Rooted|DifferentDriveAndRootedSymlink)FleetReport(BeforeScanning)?|WindowsRootedFleetReportWithFailedContextWritesNothing))$'
         timeout-minutes: 5
 
       - name: Test Windows policy getter

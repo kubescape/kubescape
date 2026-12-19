@@ -393,8 +393,13 @@ func resolvePath(path string) (string, error) {
 		case ".", "":
 			continue
 		case "..":
-			if info, err := lstatPath(resolved); err == nil && info.Mode().IsRegular() {
-				return "", fmt.Errorf("%q is not a directory", resolved)
+			// On POSIX, traversing ".." through a regular file fails with ENOTDIR.
+			// On Windows, Win32 normalizes "a\.." lexically before opening so the
+			// writer (os.OpenRoot) succeeds even when "a" is a regular file.
+			if runtime.GOOS != "windows" {
+				if info, err := lstatPath(resolved); err == nil && info.Mode().IsRegular() {
+					return "", fmt.Errorf("%q is not a directory", resolved)
+				}
 			}
 			resolved = filepath.Dir(resolved)
 			continue

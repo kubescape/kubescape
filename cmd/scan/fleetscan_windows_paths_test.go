@@ -348,7 +348,7 @@ func TestFleetScan_RejectsWindowsDifferentDriveAndRootedSymlinkFleetReport(t *te
 	})
 }
 
-func TestExistingFileTarget_RejectsDotDotAfterRegularFile(t *testing.T) {
+func TestExistingFileTarget_DotDotAfterRegularFile(t *testing.T) {
 	dir := t.TempDir()
 	notADir := filepath.Join(dir, "notadir")
 	target := filepath.Join(dir, windowsFleetReportName)
@@ -356,6 +356,29 @@ func TestExistingFileTarget_RejectsDotDotAfterRegularFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(target, []byte("{}"), 0o600))
 
 	viaFile := notADir + string(filepath.Separator) + ".." + string(filepath.Separator) + windowsFleetReportName
+	if runtime.GOOS == "windows" {
+		// Windows removes "notadir\.." lexically before opening, so validation
+		// must match cautils.WriteFileAtomically / os.OpenRoot.
+		got, err := resolvePath(viaFile)
+		require.NoError(t, err)
+		assert.Equal(t, target, got)
+
+		viaInfo, ok := existingFileTarget(viaFile)
+		assert.True(t, ok)
+		targetInfo, targetOK := existingFileTarget(target)
+		assert.True(t, targetOK)
+		assert.True(t, os.SameFile(viaInfo, targetInfo))
+
+		err = validateFleetReportPath(viaFile, map[string]string{"prod": target}, []string{"json"}, false)
+		require.ErrorContains(t, err, "resolves to the per-context report")
+
+		require.NoError(t, cautils.WriteFileAtomically(viaFile, []byte(`{"via":"notadir"}`), 0o600))
+		written, err := os.ReadFile(target)
+		require.NoError(t, err)
+		assert.Equal(t, `{"via":"notadir"}`, string(written))
+		return
+	}
+
 	_, err := resolvePath(viaFile)
 	require.ErrorContains(t, err, "not a directory")
 
