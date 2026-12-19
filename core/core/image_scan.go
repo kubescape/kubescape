@@ -2372,10 +2372,10 @@ func credentialsMatchRegistry(creds imagescan.RegistryCredentials, host string) 
 	if authority == "" {
 		return true
 	}
-	if canonicalDockerAuthority(authority) == "docker.io" && canonicalDockerAuthority(host) == "docker.io" {
-		return true
+	if strings.HasPrefix(strings.ToLower(authority), "http://") {
+		return false
 	}
-	return authority == host
+	return canonicalDockerAuthority(imagescan.NormalizeRegistryAuthority(authority)) == canonicalDockerAuthority(host)
 }
 
 // credentialsForImage returns the deduplicated subset of credsList that applies
