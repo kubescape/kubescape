@@ -235,12 +235,30 @@ func mustDecode(t *testing.T, value string) []byte {
 func TestVerifierFindsAValidSignatureAfterManyCandidates(t *testing.T) {
 	_, verifier, env := signForTest(t)
 	valid := env.Signatures[0]
-	candidates := make([]Signature, 0, 9)
-	for i := 0; i < 8; i++ {
-		candidates = append(candidates, Signature{KeyID: verifier.KeyID(), Sig: "!"})
-	}
-	env.Signatures = append(candidates, valid)
+	for _, tc := range []struct {
+		name      string
+		invalid   int
+		wantError bool
+	}{
+		{name: "valid at attempt eight", invalid: 7},
+		{name: "valid after attempt limit", invalid: 8, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidates := make([]Signature, 0, tc.invalid+1)
+			for i := 0; i < tc.invalid; i++ {
+				candidates = append(candidates, Signature{
+					KeyID: verifier.KeyID(),
+					Sig:   base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize)),
+				})
+			}
+			env.Signatures = append(candidates, valid)
 
-	_, err := verifier.Verify(env)
-	require.NoError(t, err, "a valid signature must be found however many entries precede it")
+			_, err := verifier.Verify(env)
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }

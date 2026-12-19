@@ -76,6 +76,21 @@ func TestAttestThenVerifySucceeds(t *testing.T) {
 	assert.Contains(t, out, "kind posture")
 }
 
+func TestAttestKeyFallsBackToEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	privPath, pubPath := writeKeyPair(t, dir)
+	reportPath := writeReport(t, dir, signedReport)
+	t.Setenv("KUBESCAPE_ATTEST_KEY", privPath)
+
+	out, err := runCommand(t, GetAttestCommand(""), reportPath)
+	require.NoError(t, err)
+	assert.Contains(t, out, "Wrote attestation")
+
+	out, err = runCommand(t, GetVerifyCommand(), reportPath, "--key", pubPath)
+	require.NoError(t, err)
+	assert.Contains(t, out, "OK: ")
+}
+
 func TestAttestWritesAnExplicitOutPath(t *testing.T) {
 	dir := t.TempDir()
 	privPath, _ := writeKeyPair(t, dir)

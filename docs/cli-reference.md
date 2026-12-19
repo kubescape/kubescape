@@ -84,7 +84,7 @@ kubescape scan [target] [flags]
 | `--fleet-config <path>` | Read `--kube-contexts`, `--output`, `--fleet-report`, `--reference-cluster` and `--retries` from a `FleetConfig` file. A flag on the command line overrides the file. See [fleet config file](fleet-scanning.md#fleet-config-file). | - |
 | `-o, --output <path>` | Output file path. An existing file is only replaced once the scan has a report to write, so a scan that fails before the report is written leaves the file's contents intact (its mode may be tightened to 0600) and never leaves an empty file at a new path. For `scan validate-contract`, the destination must not refer to the input contract, including through symbolic or hard links | stdout |
 | `--attest` | Sign the JSON report written to `--output` and write the attestation next to it as `<output>.att.json`. Requires `--output`, `--format json` and `--attest-key`. The statement records the cluster name (`--cluster-name`) and the pinned policy release (`--controls-version`) when set. Verify it later with `kubescape verify`. | `false` |
-| `--attest-key <path>` | Path to a PEM private key (Ed25519, ECDSA or RSA) used with `--attest` | - |
+| `--attest-key <path>` | Path to a PEM private key (Ed25519, ECDSA or RSA) used with `--attest`; falls back to `KUBESCAPE_ATTEST_KEY` | - |
 | `--release-name <name>` | Helm release name made available as `.Release.Name` when rendering a chart | `release-name` |
 | `--release-namespace <ns>` | Helm release namespace made available as `.Release.Namespace` when rendering a chart | `default` |
 | `--kube-version <version>` | Kubernetes version made available as `.Capabilities.KubeVersion` when rendering a chart, as in `helm template`. A chart whose `kubeVersion` constraint rejects it is not rendered | the newest version the chart's `kubeVersion` allows, up to the Kubernetes version Kubescape is built with; `v1.20` (Helm's library default) when the chart declares none or no such version satisfies it |
@@ -1936,7 +1936,7 @@ rejected: signing a file that carries no scan result proves nothing.
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--key` | Path to a PEM private key (Ed25519, ECDSA or RSA) | - |
+| `--key` | Path to a PEM private key (Ed25519, ECDSA or RSA); falls back to `KUBESCAPE_ATTEST_KEY` | - |
 | `-o, --out` | Write the attestation here instead of `<report>.att.json` | - |
 | `--cluster` | Cluster name the report describes | - |
 | `--policy-version` | Policy release the report was evaluated against | - |

@@ -420,7 +420,7 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.Local, "keep-local", "", false, "If you do not want your Kubescape results reported to configured backend.")
 	scanCmd.PersistentFlags().StringVarP(&scanInfo.Output, "output", "o", "", "Output file. Print output to file and not stdout")
 	scanCmd.PersistentFlags().BoolVar(&scanAttest.enabled, "attest", false, "Sign the JSON report written to --output with an in-toto DSSE attestation at <output>.att.json. Requires --output, --format json and --attest-key")
-	scanCmd.PersistentFlags().StringVar(&scanAttest.keyPath, "attest-key", "", "Path to a PEM private key (Ed25519, ECDSA or RSA) used with --attest")
+	scanCmd.PersistentFlags().StringVar(&scanAttest.keyPath, "attest-key", os.Getenv("KUBESCAPE_ATTEST_KEY"), "Path to a PEM private key (Ed25519, ECDSA or RSA) used with --attest; falls back to KUBESCAPE_ATTEST_KEY")
 	scanCmd.PersistentFlags().StringArrayVar(&scanInfo.NotifyURLs, "notify", nil, "POST the scan summary to this webhook URL; Slack incoming webhooks use Block Kit and Microsoft Teams webhooks an Adaptive Card; repeat for multiple destinations")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.VerboseMode, "verbose", "v", false, "Display detailed results (all input resources in posture views; scenario bindings and steps in attack-scenario view)")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.ShowEvidence, "show-evidence", "E", false, "Show evidence paths with current field values for each failed control (pretty-printer only)")

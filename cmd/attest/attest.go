@@ -115,7 +115,7 @@ Use "kubescape verify" to check an attestation against the public key.`,
 		},
 	}
 
-	cmd.Flags().StringVar(&keyPath, "key", "", "Path to a PEM private key (Ed25519, ECDSA or RSA)")
+	cmd.Flags().StringVar(&keyPath, "key", os.Getenv("KUBESCAPE_ATTEST_KEY"), "Path to a PEM private key (Ed25519, ECDSA or RSA); falls back to KUBESCAPE_ATTEST_KEY")
 	cmd.Flags().StringVarP(&outPath, "out", "o", "", "Write the attestation here instead of <report>.att.json")
 	cmd.Flags().StringVar(&cluster, "cluster", "", "Cluster name the report describes (optional)")
 	cmd.Flags().StringVar(&policyVersion, "policy-version", "", "Policy release the report was evaluated against (optional)")
