@@ -2624,8 +2624,8 @@ func (opap *OPAProcessor) runCELOnK8s(ctx context.Context, rule *reporthandling.
 		}
 		if len(eval.Results) == 0 {
 			namespaceObject := opap.celNamespaceObjectFor(obj)
-			if missingNamespaceObject(readsNamespaceObject, celResourceNamespace(obj), namespaceObject) {
-				outcome.skipped = append(outcome.skipped, skippedCELResource{obj: obj, err: fmt.Errorf("namespace %q was not collected; cannot evaluate namespaceObject", celResourceNamespace(obj))})
+			if err := namespaceObjectError(readsNamespaceObject, obj, namespaceObject); err != nil {
+				outcome.skipped = append(outcome.skipped, skippedCELResource{obj: obj, err: err})
 				continue
 			}
 			eval, err = evaluator.EvaluateVAPValidations(ctx, vap, obj, namespaceObject, params)
@@ -2685,10 +2685,19 @@ func (opap *OPAProcessor) runCELOnK8s(ctx context.Context, rule *reporthandling.
 	return responses, outcome, nil
 }
 
-// missingNamespaceObject distinguishes incomplete offline collection from the
+// namespaceObjectError distinguishes missing Namespace context from the
 // legitimate null binding for a cluster-scoped object.
-func missingNamespaceObject(policyReadsNamespace bool, resourceNamespace string, namespaceObject map[string]any) bool {
-	return policyReadsNamespace && resourceNamespace != "" && namespaceObject == nil
+func namespaceObjectError(policyReadsNamespace bool, obj, namespaceObject map[string]any) error {
+	if !policyReadsNamespace || namespaceObject != nil {
+		return nil
+	}
+	if ns := celResourceNamespace(obj); ns != "" {
+		return fmt.Errorf("namespace %q was not collected; cannot evaluate namespaceObject", ns)
+	}
+	if cel.IsKnownNamespaced(obj) {
+		return errors.New("destination namespace is unknown; cannot evaluate namespaceObject")
+	}
+	return nil
 }
 
 // seedCELSkips records the CEL rule's unknown-verdict resources as StatusSkipped
@@ -2735,13 +2744,8 @@ func (opap *OPAProcessor) getCELEvaluator() (*cel.Evaluator, error) {
 	return opap.celEvaluator, opap.celEvaluatorErr
 }
 
-// celNamespaceObjectFor resolves the Namespace object a scanned resource lives
-// in, for the evaluator's namespaceObject binding. It returns nil for a
-// cluster-scoped resource (no namespace to resolve) and for a namespace the
-// scan did not collect; the evaluator binds null in both cases, exactly as the
-// apiserver binds null for cluster-scoped resources. The namespaced test is
-// the same one stub.go's isNamespaced applies to the same object a moment
-// later: a non-empty metadata.namespace.
+// celNamespaceObjectFor returns the collected Namespace, if any.
+// namespaceObjectError decides whether a validation can proceed without it.
 func (opap *OPAProcessor) celNamespaceObjectFor(obj map[string]any) map[string]any {
 	meta := objectsenvelopes.NewObject(obj)
 	if meta == nil || meta.GetNamespace() == "" {
