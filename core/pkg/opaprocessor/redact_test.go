@@ -913,6 +913,18 @@ func TestRedactionLimitsFailClosed(t *testing.T) {
 		assert.Equal(t, redactedValue, redactArg(overLimit))
 	})
 
+	t.Run("cross-frame backtick closures are masked", func(t *testing.T) {
+		prefix := "`$( '`" + strings.Repeat("$(", maxRedactionDepth+1) + "echo ok" + strings.Repeat(")", maxRedactionDepth+1)
+		for _, tail := range []string{"[REDACTED]=SECRET", " [REDACTED]=SECRET"} {
+			assert.Equal(t, redactedValue, redactArg(prefix+tail))
+		}
+	})
+
+	t.Run("ordinary nested substitutions inside backticks are preserved", func(t *testing.T) {
+		script := "`echo $(echo $(echo ok))`"
+		assert.Equal(t, script, redactArg(script))
+	})
+
 	t.Run("long assignment chain is bounded", func(t *testing.T) {
 		chain := strings.Repeat("a=", 16000) + "password=" + fake
 		start := time.Now()

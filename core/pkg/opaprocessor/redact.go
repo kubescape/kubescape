@@ -125,6 +125,13 @@ func redactionWithinLimits(s string, depth int) bool {
 			}
 			continue
 		}
+		if c == '`' {
+			for _, ancestor := range stack {
+				if ancestor.kind == '`' {
+					return false
+				}
+			}
+		}
 		if f.quote == '\'' {
 			if c == '\'' {
 				f.quote = 0
