@@ -378,6 +378,11 @@ func takesRunValue(word string) bool {
 		if _, ok := runValueOptions["-"+word[i:i+1]]; ok {
 			return i == len(word)-1
 		}
+		// Only a boolean run option can come before it: in -cstage the rest
+		// is the value of -c.
+		if !strings.Contains("ditPq", word[i:i+1]) {
+			break
+		}
 	}
 	return false
 }
