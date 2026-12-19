@@ -923,6 +923,9 @@ func TestRedactionLimitsFailClosed(t *testing.T) {
 	t.Run("ordinary nested substitutions inside backticks are preserved", func(t *testing.T) {
 		script := "`echo $(echo $(echo ok))`"
 		assert.Equal(t, script, redactArg(script))
+
+		escaped := "`echo $(printf '%s' '\\`')`"
+		assert.Equal(t, escaped, redactArg(escaped))
 	})
 
 	t.Run("long assignment chain is bounded", func(t *testing.T) {

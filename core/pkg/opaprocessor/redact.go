@@ -71,6 +71,14 @@ func isBool(value string) bool {
 	return value == "true" || value == "false"
 }
 
+func escapedAt(s string, i int) bool {
+	escaped := false
+	for j := i - 1; j >= 0 && s[j] == '\\'; j-- {
+		escaped = !escaped
+	}
+	return escaped
+}
+
 // redactionWithinLimits reports whether s can be redacted within the depth,
 // size, and substitution bounds, starting at nesting depth. It scans with an
 // explicit stack so a deep input cannot exhaust the call stack before the
@@ -125,7 +133,7 @@ func redactionWithinLimits(s string, depth int) bool {
 			}
 			continue
 		}
-		if c == '`' {
+		if c == '`' && !escapedAt(s, i) {
 			for _, ancestor := range stack {
 				if ancestor.kind == '`' {
 					return false
