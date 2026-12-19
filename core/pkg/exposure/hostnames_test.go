@@ -2,6 +2,7 @@ package exposure
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -51,6 +52,12 @@ func TestListenerRouteHostnameIntersection(t *testing.T) {
 		{"wildcard rejects non-leftmost wildcard", "*.example.com", []string{"a.*.example.com"}, nil},
 		{"wildcard rejects double wildcard", "*.example.com", []string{"*.*.example.com"}, nil},
 		{"wildcard rejects empty label in pattern", "*..example.com", []string{"a..example.com"}, nil},
+		{"route rejects characters outside a hostname", "*.example.com", []string{"a/b.example.com", "a_b.example.com", "a:80.example.com", "é.example.com"}, nil},
+		{"route rejects hyphen at a label edge", "*.example.com", []string{"-a.example.com", "a-.example.com"}, nil},
+		{"listener rejects characters outside a hostname", "a/b.example.com", nil, nil},
+		{"hyphens and digits inside labels accepted", "*.example.com", []string{"a-1.2b.example.com"}, []string{"a-1.2b.example.com"}},
+		{"longest hostname accepted", "", []string{strings.Repeat("a.", 126) + "a"}, []string{strings.Repeat("a.", 126) + "a"}},
+		{"overlong hostname rejected", "", []string{strings.Repeat("a.", 126) + "aa"}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := listenerRouteHostnames(tt.listener, tt.route); !reflect.DeepEqual(got, tt.want) {

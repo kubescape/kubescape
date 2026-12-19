@@ -1,6 +1,9 @@
 package exposure
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // listenerRouteHostnames implements Gateway API hostname intersection.
 // Upstream Gateway API CRDs enforce lowercase RFC 1123 hostnames on live
@@ -40,20 +43,12 @@ func listenerRouteHostnames(listenerHost string, routeHosts []string) []string {
 	return hosts
 }
 
+// gatewayHostname is the pattern the Gateway API CRDs put on a Hostname.
+var gatewayHostname = regexp.MustCompile(`^(\*\.)?[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+
+// isValidGatewayHostname expects a lowercased host. 253 is the CRD's MaxLength.
 func isValidGatewayHostname(host string) bool {
-	if host == "" || strings.ContainsAny(host, " \t\r\n") {
-		return false
-	}
-	if strings.HasPrefix(host, "*.") {
-		host = host[2:]
-		if host == "" {
-			return false
-		}
-	}
-	if strings.Contains(host, "*") || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
-		return false
-	}
-	return true
+	return len(host) <= 253 && gatewayHostname.MatchString(host)
 }
 
 func wildcardHostnameMatches(pattern, hostname string) bool {
