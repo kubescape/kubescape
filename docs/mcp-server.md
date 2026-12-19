@@ -1346,6 +1346,75 @@ Fetch one page of workloads of one kind, simplified to `apiVersion`, `kind`, `me
 }
 ```
 
+#### `list_attack_scenarios`
+
+List Kubescape's built-in multi-step Kubernetes attack scenarios from the embedded catalog. Read-only and requires no cluster access.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `impact` | string | No | Filter scenarios by impact category: `cluster-control`, `node-control`, `code-execution`, `service-availability`, `restricted-read-modify`, `audit-tampering`, or `recon` |
+| `search` | string | No | Case-insensitive substring matched against scenario name and description |
+
+**Example Response:**
+
+```json
+{
+  "returned": 2,
+  "scenarios": [
+    {
+      "description": "A subject can directly bind a Role or ClusterRole that grants Secret read permission it does not already hold.",
+      "impact": "restricted-read-modify",
+      "name": "high-privilege-binding-to-secret-read",
+      "reviewed": true,
+      "source": "embedded",
+      "steps": ["role-binding-grants-secret-read"]
+    }
+  ],
+  "total": 29
+}
+```
+
+#### `analyze_attack_scenarios`
+
+Evaluate live cluster Kubernetes resources against Kubescape's built-in multi-step attack scenario catalog (RBAC escalation, admission/webhook abuse, workload and node breakouts, service exposure, and identity pivots) using Strong Kleene truth semantics (`TRUE`, `FALSE`, `UNKNOWN`). Optional CRDs (Gateway API, `MutatingAdmissionPolicy`) that are not installed are treated as empty, while `Forbidden` responses on optional resources are surfaced as `coverage_gaps` (`"complete": false`) rather than false negatives.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `scenario` | string | No | Evaluate only a single scenario by exact name (use `list_attack_scenarios` to discover valid names) |
+| `impact` | string | No | Filter evaluated scenarios by impact category: `cluster-control`, `node-control`, `code-execution`, `service-availability`, `restricted-read-modify`, `audit-tampering`, or `recon` |
+| `include_negative` | boolean | No | When `true`, include `FALSE` and `UNKNOWN` results in addition to confirmed `TRUE` findings (default: `false`) |
+| `limit` | number | No | Maximum number of result items to return, `1` to `500` (default: `50`). `summary` counts always cover all evaluated bindings |
+
+**Example Response:**
+
+```json
+{
+  "complete": true,
+  "coverage_gaps": [],
+  "execution_verified": false,
+  "format": "kubescape.attackscenario-report.v1alpha1",
+  "provider_readiness": [],
+  "results": [
+    {
+      "bindings": { "actor": "ServiceAccount prod/binder", "scope": "prod" },
+      "impact": "restricted-read-modify",
+      "reason": "...",
+      "scenario": "high-privilege-binding-to-secret-read",
+      "status": "vulnerable",
+      "verdict": "TRUE"
+    }
+  ],
+  "returned": 1,
+  "summary": { "false": 0, "true": 1, "unknown": 0 },
+  "total_matching": 1,
+  "truncated": false
+}
+```
+
 #### `analyze_rbac_escalation_paths`
 
 Find privilege-escalation paths that start from a ServiceAccount, User or Group, by following the cluster's Roles, ClusterRoles and their bindings. It detects impersonation, the `escalate` and `bind` verbs, gaining a ServiceAccount's token by running a workload as it (creating a Pod or a controller such as a Deployment, or updating one), and requesting a ServiceAccount token directly, chained across several steps. It reports the identities it reached and how, and whether cluster-admin-equivalent power is reachable.
