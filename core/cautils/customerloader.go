@@ -157,16 +157,29 @@ type LocalConfig struct {
 }
 
 // NewLocalConfigFromCache loads only the saved local configuration.
+// A config file that cannot be read is reported and ignored.
 func NewLocalConfigFromCache() *LocalConfig {
+	lc, err := LoadLocalConfigFromCache()
+	if err != nil {
+		logger.L().Warning("failed to load cached config file", helpers.Error(err))
+	}
+	return lc
+}
+
+// LoadLocalConfigFromCache loads only the saved local configuration and
+// returns an error when the config file exists but cannot be read. Callers
+// that write the config back must stop on that error, otherwise the saved
+// values in the file are lost.
+func LoadLocalConfigFromCache() (*LocalConfig, error) {
 	lc := &LocalConfig{
 		configObj: &ConfigObj{},
 	}
 	if existsConfigFile() {
 		if err := loadConfigFromFile(lc.configObj); err != nil {
-			logger.L().Debug("failed to load cached config file", helpers.Error(err))
+			return lc, fmt.Errorf("cannot read %s: %w", ConfigFileFullPath(), err)
 		}
 	}
-	return lc
+	return lc, nil
 }
 
 func NewLocalConfig(accountID, accessKey, clusterName, customClusterName string) *LocalConfig {
@@ -285,7 +298,7 @@ func NewClusterConfig(ctx context.Context, k8s *k8sinterface.KubernetesApi, acco
 	// first, load from file
 	if existsConfigFile() { // get from file
 		if err := loadConfigFromFile(c.configObj); err != nil {
-			logger.L().Debug("failed to load cached config file", helpers.Error(err))
+			logger.L().Warning("failed to load cached config file", helpers.String("path", ConfigFileFullPath()), helpers.Error(err))
 		}
 	}
 

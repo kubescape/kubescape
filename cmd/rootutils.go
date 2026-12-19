@@ -129,16 +129,23 @@ func initEnvironment(ctx context.Context) error {
 
 	logger.L().Debug("configuring service discovery URLs", helpers.String("cloudAPIURL", services.GetApiServerUrl()), helpers.String("cloudReportURL", services.GetReportReceiverHttpUrl()))
 
-	tenant := cautils.GetTenantConfig(ctx, "", "", "", "", nil)
-	if services.GetApiServerUrl() != "" {
-		tenant.GetConfigObj().CloudAPIURL = services.GetApiServerUrl()
-	}
-	if services.GetReportReceiverHttpUrl() != "" {
-		tenant.GetConfigObj().CloudReportURL = services.GetReportReceiverHttpUrl()
-	}
+	// Saving the discovered URLs rewrites config.json. If the existing file
+	// cannot be read, rewriting it would drop the values saved in it, so leave
+	// it untouched; the discovered URLs are still used for this run below.
+	if _, err := cautils.LoadLocalConfigFromCache(); err != nil {
+		logger.L().Warning("not saving the discovered URLs to the config file", helpers.Error(err))
+	} else {
+		tenant := cautils.GetTenantConfig(ctx, "", "", "", "", nil)
+		if services.GetApiServerUrl() != "" {
+			tenant.GetConfigObj().CloudAPIURL = services.GetApiServerUrl()
+		}
+		if services.GetReportReceiverHttpUrl() != "" {
+			tenant.GetConfigObj().CloudReportURL = services.GetReportReceiverHttpUrl()
+		}
 
-	if err = tenant.UpdateCachedConfig(); err != nil {
-		logger.L().Error("failed to update cached config", helpers.Error(err))
+		if err = tenant.UpdateCachedConfig(); err != nil {
+			logger.L().Error("failed to update cached config", helpers.Error(err))
+		}
 	}
 
 	ksCloud, err := v1.NewKSCloudAPI(
