@@ -14,16 +14,58 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
+// templateOwners lists, for each kind that is left to its owner, the
+// controllers that stamp that kind out of a template the scan evaluates in
+// their place.
+var templateOwners = map[string][]schema.GroupKind{
+	"Pod": {
+		{Group: "apps", Kind: "ReplicaSet"},
+		{Group: "apps", Kind: "StatefulSet"},
+		{Group: "apps", Kind: "DaemonSet"},
+		{Group: "batch", Kind: "Job"},
+	},
+	"ReplicaSet": {{Group: "apps", Kind: "Deployment"}},
+	"Job":        {{Group: "batch", Kind: "CronJob"}},
+}
+
 // workloadHasParent reports whether a workload is left to its owner rather
-// than scanned on its own. k8sinterface.WorkloadHasParent also treats a Pod as
-// owned when it only carries a pod-template-hash label, and
-// workloadinterface.GetOwnerReferences invents a ReplicaSet owner from that
-// label. But the label is not ownership: it survives
-// `kubectl delete rs --cascade=orphan` and anyone can set it, so such a Pod
-// would never be scanned. Only a recorded ownerReference counts.
+// than scanned on its own: only when its controller reference names a
+// controller that creates it from a template, since that template is what the
+// scan evaluates instead.
+//
+// Anything weaker would let the object go unscanned while nothing checks its
+// spec. A pod-template-hash label is not ownership: it survives
+// `kubectl delete rs --cascade=orphan` and anyone can set it (and
+// workloadinterface.GetOwnerReferences invents a ReplicaSet owner from it).
+// Neither is any apps/v1 or batch/v1 ownerReference: one without
+// controller: true, or one naming a Deployment, ControllerRevision or other
+// object that never creates the child, is metadata the object's creator wrote,
+// and the garbage collector keeps the object for as long as that owner exists.
 func workloadHasParent(obj map[string]any) bool {
-	owners, _, _ := unstructured.NestedSlice(obj, "metadata", "ownerReferences")
-	return len(owners) > 0 && k8sinterface.WorkloadHasParent(workloadinterface.NewWorkloadObj(obj))
+	kind, _, _ := unstructured.NestedString(obj, "kind")
+	owners, ok := templateOwners[kind]
+	if !ok {
+		return false
+	}
+	refs, _, _ := unstructured.NestedSlice(obj, "metadata", "ownerReferences")
+	for _, ref := range refs {
+		owner, ok := ref.(map[string]any)
+		if !ok {
+			continue
+		}
+		if controller, _ := owner["controller"].(bool); !controller {
+			continue
+		}
+		// Kubernetes allows at most one controller reference.
+		apiVersion, _ := owner["apiVersion"].(string)
+		ownerKind, _ := owner["kind"].(string)
+		gv, err := schema.ParseGroupVersion(apiVersion)
+		if err != nil {
+			return false
+		}
+		return slices.Contains(owners, schema.GroupKind{Group: gv.Group, Kind: ownerKind})
+	}
+	return false
 }
 
 // utils which are common to all resource handlers
