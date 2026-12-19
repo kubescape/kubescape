@@ -1123,3 +1123,80 @@ type mappingRecordingImageScanService struct {
 func (s *mappingRecordingImageScanService) Scan(ctx context.Context, image string, credentials imagescan.RegistryCredentials, _, _ []string) (*cautils.ImageScanData, error) {
 	return s.scanFn(ctx, image, credentials)
 }
+
+func TestCredentialsMatchRegistry_CaseAndSchemeNormalization(t *testing.T) {
+	const (
+		origHost   = "internal.registry.svc:5000"
+		mirrorHost = "mirror.example.com"
+		origImage  = origHost + "/team/app:v1"
+	)
+
+	t.Run("matches mixed-case and https-prefixed non-Docker-Hub authorities", func(t *testing.T) {
+		for _, authority := range []string{
+			"Mirror.Example.Com",
+			"MIRROR.EXAMPLE.COM",
+			"https://Mirror.Example.Com",
+			"HTTPS://mirror.example.com",
+			"https://Mirror.Example.Com/",
+			"https://mirror.example.com/v2/",
+			"mirror.example.com/v1/",
+		} {
+			creds := imagescan.RegistryCredentials{
+				Authority: authority,
+				Username:  "mirror-user",
+				Password:  containerTypesPlaceholderPassword,
+			}
+			assert.True(t, credentialsMatchRegistry(creds, mirrorHost), "authority=%q must match %q", authority, mirrorHost)
+
+			selected := credentialsForImage(mirrorHost+"/team/app:v1", []imagescan.RegistryCredentials{creds})
+			assert.Equal(t, []imagescan.RegistryCredentials{creds}, selected, "credentialsForImage must keep authority=%q", authority)
+		}
+	})
+
+	t.Run("retains mixed-case CLI authority credentials alongside original pull secret", func(t *testing.T) {
+		mapping := map[string]string{origHost: mirrorHost}
+		origCred := imagescan.RegistryCredentials{
+			Authority: origHost,
+			Username:  "orig-user",
+			Password:  containerTypesPlaceholderPassword,
+		}
+		cliMirrorMixed := imagescan.RegistryCredentials{
+			Authority: "Mirror.Example.Com",
+			Username:  "cli-mirror-user",
+			Password:  containerTypesPlaceholderPassword,
+		}
+
+		assert.True(t, shouldAppendDefaultCreds([]imagescan.RegistryCredentials{origCred}, cliMirrorMixed, origImage, mapping))
+	})
+
+	t.Run("matches https-prefixed and /v1/ Docker Hub authority aliases without matching unsafe or sub-path values", func(t *testing.T) {
+		for _, authority := range []string{
+			"https://INDEX.DOCKER.IO",
+			"https://index.docker.io/v1/",
+			"https://index.docker.io/v1",
+			"index.docker.io/v1/",
+			"https://registry-1.docker.io/",
+		} {
+			assert.True(t, credentialsMatchRegistry(imagescan.RegistryCredentials{
+				Authority: authority,
+				Username:  "hub-user",
+				Password:  containerTypesPlaceholderPassword,
+			}, "docker.io"), "authority=%q must match docker.io", authority)
+		}
+		for _, rejected := range []string{
+			"http://mirror.example.com",
+			"https://",
+			"https:///",
+			"https:///v1/",
+			"/",
+			"/v1/",
+			"https://mirror.example.com/team/v1",
+		} {
+			assert.False(t, credentialsMatchRegistry(imagescan.RegistryCredentials{
+				Authority: rejected,
+				Username:  "mirror-user",
+				Password:  containerTypesPlaceholderPassword,
+			}, mirrorHost), "authority=%q must not match %q", rejected, mirrorHost)
+		}
+	})
+}
