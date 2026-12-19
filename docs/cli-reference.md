@@ -83,6 +83,8 @@ kubescape scan [target] [flags]
 | `--retries <n>` | With `--kube-contexts`, how many more times to try a cluster whose API server never answered, waiting 2s, then 4s, doubling up to 30s. `0` disables retries. | `2` |
 | `--fleet-config <path>` | Read `--kube-contexts`, `--output`, `--fleet-report`, `--reference-cluster` and `--retries` from a `FleetConfig` file. A flag on the command line overrides the file. See [fleet config file](fleet-scanning.md#fleet-config-file). | - |
 | `-o, --output <path>` | Output file path. An existing file is only replaced once the scan has a report to write, so a scan that fails before the report is written leaves the file's contents intact (its mode may be tightened to 0600) and never leaves an empty file at a new path. For `scan validate-contract`, the destination must not refer to the input contract, including through symbolic or hard links | stdout |
+| `--attest` | Sign the JSON report written to `--output` and write the attestation next to it as `<output>.att.json`. Requires `--output`, `--format json` and `--attest-key`. The statement records the cluster name (`--cluster-name`) and the pinned policy release (`--controls-version`) when set. Verify it later with `kubescape verify`. | `false` |
+| `--attest-key <path>` | Path to a PEM private key (Ed25519, ECDSA or RSA) used with `--attest` | - |
 | `--release-name <name>` | Helm release name made available as `.Release.Name` when rendering a chart | `release-name` |
 | `--release-namespace <ns>` | Helm release namespace made available as `.Release.Namespace` when rendering a chart | `default` |
 | `--kube-version <version>` | Kubernetes version made available as `.Capabilities.KubeVersion` when rendering a chart, as in `helm template`. A chart whose `kubeVersion` constraint rejects it is not rendered | the newest version the chart's `kubeVersion` allows, up to the Kubernetes version Kubescape is built with; `v1.20` (Helm's library default) when the chart declares none or no such version satisfies it |
@@ -1902,6 +1904,95 @@ kubescape decrypt encrypted-report.json > decrypted-report.json
 > `kubescape decrypt` restores report fields encrypted by
 > `kubescape scan --encrypt`. It does not reverse
 > deterministic pseudonymization produced by `--hide`.
+
+---
+## kubescape attest
+
+Sign a scan report and write a verifiable attestation next to it.
+
+### Synopsis
+
+```bash
+kubescape attest <report.json> --key <private-key.pem> [--out <path>] [--cluster <name>] [--policy-version <release>]
+```
+
+### Description
+
+Signs an existing Kubescape posture or vulnerability report and writes an
+in-toto statement in a DSSE envelope. The default output is the report path
+with `.att.json` added, so `report.json` gets `report.json.att.json`. The report
+file itself is not changed.
+
+The statement records the report digest, the report kind, and the Kubescape
+version that produced the attestation. `--cluster` and `--policy-version`
+record what the report describes. Signing keys are Ed25519, ECDSA (P-256,
+P-384, P-521) or RSA private keys in PEM form. The signature covers both the
+statement and the payload type, so neither can be swapped without detection.
+
+Reports that are neither a posture report nor a vulnerability report are
+rejected: signing a file that carries no scan result proves nothing.
+
+### Flags
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--key` | Path to a PEM private key (Ed25519, ECDSA or RSA) | - |
+| `-o, --out` | Write the attestation here instead of `<report>.att.json` | - |
+| `--cluster` | Cluster name the report describes | - |
+| `--policy-version` | Policy release the report was evaluated against | - |
+| `--max-report-size` | Maximum report size to read, in bytes | 104857600 |
+| `-h, --help` | Help for attest | - |
+
+### Examples
+
+```bash
+# Write report.json.att.json
+kubescape attest report.json --key signing-key.pem
+
+# Record the cluster and policy release, and keep the attestation elsewhere
+kubescape attest report.json --key signing-key.pem \
+  --cluster prod --policy-version v2.0.301 --out evidence/report.att.json
+```
+
+---
+## kubescape verify
+
+Verify a report against its signed attestation.
+
+### Synopsis
+
+```bash
+kubescape verify <report.json> --key <public-key.pem> [--attestation <path>]
+```
+
+### Description
+
+Checks the DSSE signature of an attestation with the given public key, then
+compares the report digest in the statement with the file on disk. The command
+exits non-zero when the attestation was not signed by that key, when the
+payload is not a Kubescape posture statement, or when the report changed after
+it was signed. Public keys may be PKIX or PKCS#1 PEM, or a certificate.
+
+The default attestation path is `<report>.att.json`.
+
+### Flags
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--key` | Path to a PEM public key or certificate | - |
+| `--attestation` | Path to the attestation | `<report>.att.json` |
+| `--max-report-size` | Maximum report size to read, in bytes | 104857600 |
+| `-h, --help` | Help for verify | - |
+
+### Examples
+
+```bash
+# Verify the sidecar that attest wrote
+kubescape verify report.json --key signing-key.pub
+
+# Verify a report with an attestation stored elsewhere
+kubescape verify report.json --attestation evidence/report.att.json --key signing-key.pub
+```
 
 ---
 ## kubescape list
