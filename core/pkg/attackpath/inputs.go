@@ -360,7 +360,7 @@ func supportedInputResources(resources map[string]workloadinterface.IMetadata) m
 			allowed = gv.Group == "networking.k8s.io" || gv.Group == "extensions"
 		case "Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding":
 			allowed = gv.Group == "rbac.authorization.k8s.io"
-		case "Gateway", "HTTPRoute", "GRPCRoute":
+		case "Gateway", "HTTPRoute", "GRPCRoute", "TCPRoute", "UDPRoute":
 			allowed = gv.Group == "gateway.networking.k8s.io"
 		}
 		if allowed {
