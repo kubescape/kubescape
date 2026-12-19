@@ -504,7 +504,7 @@ var wrapperValueOptions = map[string]map[string]struct{}{
 		"-r": {}, "--role": {}, "-t": {}, "--type": {}, "-a": {}, "--auth-type": {},
 	},
 	"env": {
-		"-u": {}, "--unset": {}, "-C": {}, "--chdir": {}, "-S": {}, "--split-string": {},
+		"-u": {}, "--unset": {}, "-C": {}, "--chdir": {},
 		"-a": {}, "--argv0": {},
 	},
 	"nice": {
@@ -530,6 +530,55 @@ func wrapperTakesNextValue(wrapper, word string) bool {
 			if _, ok := opts["-"+word[i:i+1]]; ok {
 				return i == len(word)-1
 			}
+		}
+	}
+	return false
+}
+
+type caseState int
+
+const (
+	caseHeader caseState = iota
+	caseBody
+	casePattern
+)
+
+// hasUnquotedSuffixParen reports whether raw ends with an unquoted, unescaped
+// ')' (such as `a)` or `"a")`, unlike `"a)"`).
+func hasUnquotedSuffixParen(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	var quote byte
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if quote == '"' {
+			if c == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if i == len(raw)-1 && c == ')' {
+			return true
 		}
 	}
 	return false
@@ -993,9 +1042,7 @@ func redactShellState(script string, state argState) string {
 	last := 0
 	jsonKey := 0
 	redirOperand := false
-	inCaseHeader := false
-	inCaseBody := false
-	inCasePattern := false
+	var caseStack []caseState
 	for _, span := range shellWords(script) {
 		gap := script[last:span[0]]
 		// A new command in a list or pipeline runs another client. Keep a
@@ -1003,8 +1050,8 @@ func redactShellState(script string, state argState) string {
 		if !redirOperand && shellCommandBoundary(gap) {
 			state.newCommand()
 			redirOperand = false
-			if inCaseBody && strings.Contains(gap, ";;") {
-				inCasePattern = true
+			if len(caseStack) > 0 && caseStack[len(caseStack)-1] == caseBody && strings.Contains(gap, ";;") {
+				caseStack[len(caseStack)-1] = casePattern
 			}
 		}
 		// JSON in one word, as in '{"token":"x y"}', is masked as written,
@@ -1013,13 +1060,22 @@ func redactShellState(script string, state argState) string {
 		original := shellUnquote(script[span[0]:span[1]])
 		raw := redactJSONSecrets(script[span[0]:span[1]])
 		word := shellUnquote(raw)
-		if inCasePattern && strings.Contains(gap, ")") {
-			state.newCommand()
-			inCasePattern = false
-		}
-		if inCaseBody && inCasePattern && !isQuoted(raw) && original == "esac" {
-			inCaseBody = false
-			inCasePattern = false
+		if len(caseStack) > 0 && caseStack[len(caseStack)-1] == casePattern {
+			if strings.Contains(gap, ")") {
+				state.newCommand()
+				caseStack[len(caseStack)-1] = caseBody
+			} else if !isQuoted(raw) && original == "esac" {
+				caseStack = caseStack[:len(caseStack)-1]
+			} else if hasUnquotedSuffixParen(raw) {
+				b.WriteString(gap)
+				b.WriteString(redactSubstitutions(raw))
+				last = span[1]
+				state.newCommand()
+				caseStack[len(caseStack)-1] = caseBody
+				continue
+			}
+		} else if len(caseStack) > 0 && caseStack[len(caseStack)-1] == caseBody && !state.started && !isQuoted(raw) && original == "esac" {
+			caseStack = caseStack[:len(caseStack)-1]
 		}
 		if !state.started {
 			if redirOperand {
@@ -1031,7 +1087,7 @@ func redactShellState(script string, state argState) string {
 			}
 			if !isQuoted(raw) {
 				if original == "case" {
-					inCaseHeader = true
+					caseStack = append(caseStack, caseHeader)
 				}
 				if isShellControlWord(original) {
 					b.WriteString(gap)
@@ -1047,17 +1103,8 @@ func redactShellState(script string, state argState) string {
 					continue
 				}
 			}
-		} else if inCaseHeader && !isQuoted(raw) && original == "in" {
-			inCaseHeader = false
-			inCaseBody = true
-			inCasePattern = true
-		} else if inCasePattern && !isQuoted(raw) && strings.HasSuffix(raw, ")") {
-			b.WriteString(gap)
-			b.WriteString(redactSubstitutions(raw))
-			last = span[1]
-			state.newCommand()
-			inCasePattern = false
-			continue
+		} else if len(caseStack) > 0 && caseStack[len(caseStack)-1] == caseHeader && !isQuoted(raw) && original == "in" {
+			caseStack[len(caseStack)-1] = casePattern
 		}
 		redacted := raw
 		var masked string
