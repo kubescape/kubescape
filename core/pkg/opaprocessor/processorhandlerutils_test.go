@@ -278,7 +278,7 @@ func TestCleanProcessedResource_ShowSecrets(t *testing.T) {
 		require.Len(t, containers, 1)
 		require.Len(t, containers[0].Env, 1)
 		assert.Equal(t, "XXXXXX", containers[0].Env[0].Value)
-		assert.Nil(t, containers[0].EnvFrom)
+		assert.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, containers[0].EnvFrom)
 		assert.Equal(t, []string{"--api-key=XXXXXX"}, containers[0].Args)
 
 		assert.Equal(t, "runtime-value", session.PreservedValuesForResource(resID)["spec.containers[0].env[0].value"])
@@ -654,7 +654,7 @@ func TestRemoveContainersData_ClearsEnvFrom(t *testing.T) {
 	removeContainersData(containers)
 
 	for _, c := range containers {
-		assert.Nil(t, c.EnvFrom, "EnvFrom must be cleared to prevent secret name leakage")
+		assert.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, c.EnvFrom, "EnvFrom must keep only a placeholder, no Secret or ConfigMap name")
 	}
 }
 
@@ -681,7 +681,7 @@ func TestRemoveEphemeralContainersData_ClearsEnvFrom(t *testing.T) {
 	removeEphemeralContainersData(containers)
 
 	for _, c := range containers {
-		assert.Nil(t, c.EnvFrom, "EnvFrom must be cleared to prevent secret name leakage")
+		assert.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, c.EnvFrom, "EnvFrom must keep only a placeholder, no Secret or ConfigMap name")
 	}
 }
 
@@ -2233,4 +2233,10 @@ func TestControlHasMatcherEvidence(t *testing.T) {
 		},
 	}
 	assert.False(t, controlHasMatcherEvidence(controlMixedRules), "control where any rule lacks matchers fails matcher evidence")
+}
+
+func TestRemoveContainersData_NoEnvFromStaysEmpty(t *testing.T) {
+	containers := []corev1.Container{{Name: "app"}}
+	removeContainersData(containers)
+	assert.Nil(t, containers[0].EnvFrom, "a container without envFrom must not gain a placeholder")
 }

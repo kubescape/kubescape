@@ -779,11 +779,11 @@ type resourceSource struct {
 // What removeData strips besides these — the last-applied annotation,
 // managedFields and status — this package removes deliberately anyway.
 //
-// Known gap: a container using only envFrom is undetectable here, because
-// envFrom is deleted outright rather than replaced with a marker. Such a
-// manifest is incomplete rather than wrong, and `kubectl apply` on a resource
-// with no last-applied annotation does not delete fields the config omits, so
-// the live envFrom survives.
+// envFrom is replaced with one reference-free entry carrying the placeholder
+// (opaprocessor redactEnvFrom), so a container that used only envFrom is
+// declined by the envFrom check below. Reports written by earlier versions
+// dropped envFrom without a marker and cannot be told apart from a workload
+// that never had one; rescan to get a fix for those.
 func redactedContentReason(obj map[string]any) string {
 	switch kind, _ := obj["kind"].(string); kind {
 	case "Secret", "ConfigMap":
