@@ -1,0 +1,350 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
+	"github.com/kubescape/opa-utils/reporthandling/apis"
+	"github.com/mark3labs/mcp-go/mcp"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+)
+
+const (
+	attackScenarioDefaultLimit = 50
+	attackScenarioMaxLimit     = 500
+)
+
+var validAttackScenarioImpacts = []string{
+	"audit-tampering",
+	"cluster-control",
+	"code-execution",
+	"node-control",
+	"recon",
+	"restricted-read-modify",
+	"service-availability",
+}
+
+var (
+	attackScenarioCoreGVRs = []schema.GroupVersionResource{
+		roleGVR,
+		clusterRoleGVR,
+		roleBindingGVR,
+		clusterRoleBindingGVR,
+		serviceAccountGVR,
+		{Group: "", Version: "v1", Resource: "services"},
+		podGVR,
+		namespaceGVR,
+		{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"},
+		networkPolicyGVR,
+		{Group: "apps", Version: "v1", Resource: "deployments"},
+		{Group: "apps", Version: "v1", Resource: "statefulsets"},
+		{Group: "apps", Version: "v1", Resource: "daemonsets"},
+		{Group: "apps", Version: "v1", Resource: "replicasets"},
+		{Group: "batch", Version: "v1", Resource: "cronjobs"},
+		{Group: "batch", Version: "v1", Resource: "jobs"},
+		{Group: "", Version: "v1", Resource: "secrets"},
+		{Group: "", Version: "v1", Resource: "configmaps"},
+		{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"},
+		{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "mutatingwebhookconfigurations"},
+		{Group: "apiregistration.k8s.io", Version: "v1", Resource: "apiservices"},
+	}
+
+	attackScenarioOptionalGVRs = []schema.GroupVersionResource{
+		{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways"},
+		{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"},
+		{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "grpcroutes"},
+		{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "referencegrants"},
+		{Group: "admissionregistration.k8s.io", Version: "v1alpha1", Resource: "mutatingadmissionpolicies"},
+		{Group: "admissionregistration.k8s.io", Version: "v1alpha1", Resource: "mutatingadmissionpolicybindings"},
+	}
+)
+
+// createAttackScenarioTools registers list_attack_scenarios and analyze_attack_scenarios,
+// exposing Kubescape's declarative multi-step Kubernetes attack scenario engine over MCP.
+func createAttackScenarioTools(ksServer *KubescapeMcpserver) {
+	listTool := mcp.NewTool(
+		"list_attack_scenarios",
+		mcp.WithDescription("List Kubescape's built-in multi-step Kubernetes attack scenarios from the embedded catalog. Read-only: requires no cluster access. Supports optional filtering by impact category or keyword search."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithString("impact", mcp.Description("Filter scenarios by impact category: cluster-control, node-control, code-execution, service-availability, restricted-read-modify, audit-tampering, or recon")),
+		mcp.WithString("search", mcp.Description("Case-insensitive substring filter matched against scenario name and description")),
+	)
+
+	ksServer.s.AddTool(listTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]any)
+		if !ok && request.Params.Arguments != nil {
+			return mcpToolError(ErrCodeInvalidArgument, "arguments must be a JSON object", nil), nil
+		}
+		if args == nil {
+			args = map[string]any{}
+		}
+
+		impactFilter, toolErr := mcpStringArg(args, "impact")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		impactFilter = strings.ToLower(strings.TrimSpace(impactFilter))
+		if impactFilter != "" && !slices.Contains(validAttackScenarioImpacts, impactFilter) {
+			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("invalid impact %q", impactFilter), map[string]any{
+				"argument":         "impact",
+				"supported_values": validAttackScenarioImpacts,
+			}), nil
+		}
+
+		search, toolErr := mcpStringArg(args, "search")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		searchLower := strings.ToLower(strings.TrimSpace(search))
+
+		defs, err := attackscenario.Load()
+		if err != nil {
+			return mcpToolError(ErrCodeAnalysisUnavailable, fmt.Sprintf("failed to load attack scenarios: %v", err), nil), nil
+		}
+
+		type scenarioSummary struct {
+			Name        string   `json:"name"`
+			Impact      string   `json:"impact"`
+			Description string   `json:"description"`
+			Steps       []string `json:"steps"`
+			Reviewed    bool     `json:"reviewed"`
+			Source      string   `json:"source"`
+		}
+
+		matched := make([]scenarioSummary, 0, len(defs))
+		for _, def := range defs {
+			if impactFilter != "" && def.Impact != impactFilter {
+				continue
+			}
+			if searchLower != "" &&
+				!strings.Contains(strings.ToLower(def.Name), searchLower) &&
+				!strings.Contains(strings.ToLower(def.Description), searchLower) {
+				continue
+			}
+			stepIDs := make([]string, len(def.Steps))
+			for i, step := range def.Steps {
+				stepIDs[i] = step.ID
+			}
+			matched = append(matched, scenarioSummary{
+				Name:        def.Name,
+				Impact:      def.Impact,
+				Description: def.Description,
+				Steps:       stepIDs,
+				Reviewed:    def.Reviewed,
+				Source:      def.Source,
+			})
+		}
+
+		out := map[string]any{
+			"total":     len(defs),
+			"returned":  len(matched),
+			"scenarios": matched,
+		}
+		resBytes, err := json.Marshal(out)
+		if err != nil {
+			return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to marshal result: %v", err), nil), nil
+		}
+		return mcp.NewToolResultText(string(resBytes)), nil
+	})
+
+	analyzeTool := mcp.NewTool(
+		"analyze_attack_scenarios",
+		mcp.WithDescription("Evaluate live cluster Kubernetes resources against Kubescape's built-in multi-step attack scenario catalog (RBAC escalation, admission/webhook abuse, workload/node breakouts, service exposure, and identity pivots) using Strong Kleene truth semantics (TRUE, FALSE, UNKNOWN). Read-only."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithString("scenario", mcp.Description("Evaluate only a single scenario by exact name (use list_attack_scenarios to discover valid names)")),
+		mcp.WithString("impact", mcp.Description("Filter evaluated scenarios by impact category: cluster-control, node-control, code-execution, service-availability, restricted-read-modify, audit-tampering, or recon")),
+		mcp.WithBoolean("include_negative", mcp.Description("When true, include FALSE and UNKNOWN results in addition to confirmed TRUE findings (default false)")),
+		mcp.WithNumber("limit", mcp.Description(fmt.Sprintf("Maximum number of result items to return, 1 to %d (default %d). Summary counts always cover all evaluated bindings.", attackScenarioMaxLimit, attackScenarioDefaultLimit))),
+	)
+
+	ksServer.s.AddTool(analyzeTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]any)
+		if !ok && request.Params.Arguments != nil {
+			return mcpToolError(ErrCodeInvalidArgument, "arguments must be a JSON object", nil), nil
+		}
+		if args == nil {
+			args = map[string]any{}
+		}
+
+		scenarioName, toolErr := mcpStringArg(args, "scenario")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		scenarioName = strings.TrimSpace(scenarioName)
+
+		impactFilter, toolErr := mcpStringArg(args, "impact")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		impactFilter = strings.ToLower(strings.TrimSpace(impactFilter))
+		if impactFilter != "" && !slices.Contains(validAttackScenarioImpacts, impactFilter) {
+			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("invalid impact %q", impactFilter), map[string]any{
+				"argument":         "impact",
+				"supported_values": validAttackScenarioImpacts,
+			}), nil
+		}
+
+		includeNegative, toolErr := mcpBoolArg(args, "include_negative")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+
+		limit, toolErr := boundedIntArg(args, "limit", attackScenarioDefaultLimit, 1, attackScenarioMaxLimit)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+
+		allDefs, err := attackscenario.Load()
+		if err != nil {
+			return mcpToolError(ErrCodeAnalysisUnavailable, fmt.Sprintf("failed to load attack scenarios: %v", err), nil), nil
+		}
+
+		selectedDefs, err := selectAttackScenarioDefinitions(allDefs, scenarioName, impactFilter)
+		if err != nil {
+			return mcpToolError(ErrCodeInvalidArgument, err.Error(), map[string]any{"argument": "scenario"}), nil
+		}
+
+		params := url.Values{
+			"scenario":         {scenarioName},
+			"impact":           {impactFilter},
+			"include_negative": {strconv.FormatBool(includeNegative)},
+			"limit":            {strconv.Itoa(limit)},
+		}
+
+		return ksServer.doAnalysis(ctx, "analyze_attack_scenarios", params, func(ctx context.Context) *mcp.CallToolResult {
+			dynClient, err := ksServer.getDynamicClient()
+			if err != nil {
+				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
+			}
+
+			session, err := collectAttackScenarioSession(ctx, dynClient)
+			if err != nil {
+				code := classifyScanError(err)
+				return mcpToolError(code, classifyScanErrorMessage(code, "attack scenario analysis", err), nil)
+			}
+
+			scanInfo := &cautils.ScanInfo{}
+			runtime := attackscenario.NewKubescapeRuntimeWithInputs(session, attackscenario.RuntimeInputs{
+				ScanInfo:             scanInfo,
+				PodInventoryComplete: true,
+			})
+			report := attackscenario.Evaluate(selectedDefs, runtime, runtime, attackscenario.Options{}, "", "")
+
+			filtered := make([]attackscenario.Result, 0, len(report.Results))
+			for _, res := range report.Results {
+				if !includeNegative && res.Verdict != attackscenario.True.String() {
+					continue
+				}
+				filtered = append(filtered, res)
+			}
+
+			totalMatching := len(filtered)
+			truncated := totalMatching > limit
+			if truncated {
+				filtered = filtered[:limit]
+			}
+
+			out := map[string]any{
+				"format":             report.Format,
+				"complete":           report.Complete,
+				"execution_verified": report.ExecutionVerified,
+				"summary":            report.Summary,
+				"total_matching":     totalMatching,
+				"returned":           len(filtered),
+				"truncated":          truncated,
+				"results":            filtered,
+				"coverage_gaps":      report.CoverageGaps,
+				"provider_readiness": runtime.Readiness(),
+			}
+
+			resBytes, err := json.Marshal(out)
+			if err != nil {
+				return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to marshal result: %v", err), nil)
+			}
+			return mcp.NewToolResultText(string(resBytes))
+		}), nil
+	})
+}
+
+func selectAttackScenarioDefinitions(defs []attackscenario.Definition, scenarioName, impactFilter string) ([]attackscenario.Definition, error) {
+	selected := make([]attackscenario.Definition, 0, len(defs))
+	foundNamed := scenarioName == ""
+	for _, def := range defs {
+		if scenarioName != "" {
+			if def.Name != scenarioName {
+				continue
+			}
+			foundNamed = true
+		}
+		if impactFilter != "" && def.Impact != impactFilter {
+			continue
+		}
+		selected = append(selected, def)
+	}
+	if !foundNamed {
+		return nil, fmt.Errorf("unknown attack scenario %q", scenarioName)
+	}
+	return selected, nil
+}
+
+func collectAttackScenarioSession(ctx context.Context, dynClient dynamic.Interface) (*cautils.OPASessionObj, error) {
+	resources := map[string]workloadinterface.IMetadata{}
+	listedGVRs := map[string]bool{}
+	infoMap := map[string]apis.StatusInfo{}
+
+	for _, gvr := range attackScenarioCoreGVRs {
+		list, err := dynClient.Resource(gvr).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("failed to list %s objects: %w", gvr.Resource, err)
+		}
+		listedGVRs[gvrKey(gvr)] = true
+		for i := range list.Items {
+			w := workloadinterface.NewWorkloadObj(list.Items[i].Object)
+			resources[w.GetID()] = w
+		}
+	}
+
+	for _, gvr := range attackScenarioOptionalGVRs {
+		key := gvrKey(gvr)
+		list, err := dynClient.Resource(gvr).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				listedGVRs[key] = true
+				continue
+			}
+			infoMap[key] = apis.StatusInfo{
+				InnerStatus: apis.StatusSkipped,
+				InnerInfo:   err.Error(),
+			}
+			continue
+		}
+		listedGVRs[key] = true
+		for i := range list.Items {
+			w := workloadinterface.NewWorkloadObj(list.Items[i].Object)
+			resources[w.GetID()] = w
+		}
+	}
+
+	return &cautils.OPASessionObj{
+		AllResources: resources,
+		ListedGVRs:   listedGVRs,
+		InfoMap:      infoMap,
+	}, nil
+}
+
+func gvrKey(gvr schema.GroupVersionResource) string {
+	return gvr.Group + "/" + gvr.Version + "/" + gvr.Resource
+}
