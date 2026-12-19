@@ -12,7 +12,8 @@ deny contains msga if {
 	rolebinding := subjectVector.relatedObjects[j]
 	binds_privileged_namespace(role, rolebinding)
 
-	can_issue_token_secret(role)
+	reported := reported_rules(subjectVector, role)
+	count(reported) > 0
 
 	subject := rolebinding.subjects[k]
 	is_same_subjects(subjectVector, subject)
@@ -22,25 +23,22 @@ deny contains msga if {
 	# entry and 'get' in another is the same effective permission as both in one.
 	# The reported paths therefore span all contributing entries.
 	verb_path := sort([sprintf("relatedObjects[%d].rules[%d].verbs[%d]", [i, p, l]) |
-		some p
+		some p in reported
 		rule := role.rules[p]
-		targets_secrets(rule)
 		verb := rule.verbs[l]
 		verb in {"create", "get", "list", "watch", "update", "patch", "*"}
 	])
 
 	resources_path := sort([sprintf("relatedObjects[%d].rules[%d].resources[%d]", [i, p, l]) |
-		some p
+		some p in reported
 		rule := role.rules[p]
-		targets_secrets(rule)
 		resource := rule.resources[l]
 		resource in {"secrets", "*"}
 	])
 
 	api_groups_path := sort([sprintf("relatedObjects[%d].rules[%d].apiGroups[%d]", [i, p, a]) |
-		some p
+		some p in reported
 		rule := role.rules[p]
-		targets_secrets(rule)
 		apiGroup := rule.apiGroups[a]
 		apiGroup in {"", "*"}
 	])
@@ -66,6 +64,98 @@ deny contains msga if {
 	}
 }
 
+# reported_rules is the set of indexes of the role's entries that let the subject
+# issue a token secret. When the role is enough on its own, that is every entry
+# over secrets. Otherwise it is the entries that form a bundle together with
+# another role the subject holds there: RBAC is additive, so create through one
+# binding and get through another is the same grant as both in one role. When some
+# other role is enough on its own, the finding for that role covers the subject
+# and this one is not reported beside it.
+reported_rules(_, role) := {p |
+	some p, rule in role.rules
+	targets_secrets(rule)
+} if {
+	can_issue_token_secret(role)
+}
+
+reported_rules(subjectVector, role) := {p |
+	some p, rule in role.rules
+	targets_secrets(rule)
+	completes_bundle(rule, held)
+} if {
+	not can_issue_token_secret(role)
+
+	# Most roles say nothing about secrets. Leave those out before searching the
+	# input for the subject's other roles.
+	some own_rule in role.rules
+	targets_secrets(own_rule)
+	roles := privileged_roles_held(subjectVector)
+	every other in roles {
+		not can_issue_token_secret(other)
+	}
+	held := {"rules": [rule | some other in roles; some rule in other.rules]}
+}
+
+# The aggregator emits one input element per (binding, role, subject) triple, so
+# the subject's other roles are in the other elements that describe it. A
+# ClusterRoleBinding and a RoleBinding in the privileged namespace both reach the
+# secrets there, so their roles add up.
+privileged_roles_held(subjectVector) := {role |
+	some other in input
+	is_same_subject_vector(subjectVector, other)
+	some role in other.relatedObjects
+	some rolebinding in other.relatedObjects
+	binds_privileged_namespace(role, rolebinding)
+}
+
+# An entry is part of a bundle when the entries the subject holds include the
+# other half of it. These mirror the two-verb bundles below; a blanket update or
+# patch needs no second half.
+completes_bundle(rule, held) if {
+	grants_unnamed({"rules": [rule]}, "create")
+	some verb in {"get", "list", "watch"}
+	grants_readable(held, verb)
+}
+
+completes_bundle(rule, held) if {
+	grants_unnamed(held, "create")
+	some verb in {"get", "list", "watch"}
+	grants_readable({"rules": [rule]}, verb)
+}
+
+completes_bundle(rule, held) if {
+	some other in held.rules
+	creates_through_apply(rule, other)
+}
+
+completes_bundle(rule, held) if {
+	some other in held.rules
+	creates_through_apply(other, rule)
+}
+
+# Comparing two elements needs the namespace as well: is_same_subjects also
+# accepts a shared apiGroup, which is empty for every ServiceAccount, so it would
+# join accounts of the same name from different namespaces. A subject's kind
+# already decides its apiGroup.
+is_same_subject_vector(subjectVector, other) if {
+	subjectVector.kind == other.kind
+	subjectVector.name == other.name
+	subject_namespace(subjectVector) == subject_namespace(other)
+}
+
+# A ServiceAccount subject of a RoleBinding may leave out its namespace, which is
+# then the binding's own.
+subject_namespace(vector) := ns if {
+	ns := vector.namespace
+	is_string(ns)
+	ns != ""
+} else := ns if {
+	vector.kind == "ServiceAccount"
+	some binding in vector.relatedObjects
+	binding.kind == "RoleBinding"
+	ns := binding.metadata.namespace
+} else := ""
+
 # Only the verb bundles that actually yield a usable token are reported, so that
 # a lone 'create' or a read-only grant does not raise an alert.
 
@@ -89,10 +179,14 @@ can_issue_token_secret(role) if {
 # create reachable at all. The create and the patch have to reach one common
 # secret name: create on "a" and patch on "b" cannot create either secret.
 can_issue_token_secret(role) if {
-	create_rule := role.rules[_]
+	some create_rule in role.rules
+	some patch_rule in role.rules
+	creates_through_apply(create_rule, patch_rule)
+}
+
+creates_through_apply(create_rule, patch_rule) if {
 	targets_secrets(create_rule)
 	create_rule.verbs[_] in {"create", "*"}
-	patch_rule := role.rules[_]
 	targets_secrets(patch_rule)
 	patch_rule.verbs[_] in {"patch", "*"}
 	names_overlap(create_rule, patch_rule)
