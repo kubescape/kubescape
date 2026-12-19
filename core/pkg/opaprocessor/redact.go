@@ -415,9 +415,9 @@ type argState struct {
 	// groupDepth counts the ( groups opened by the words so far and not yet
 	// closed, so a ) ending a masked value is kept.
 	groupDepth int
-	// groupOpener is set when the word starts with a shell group's (. A
-	// quoted or escaped (, or one in an argument of no shell, is text.
-	groupOpener bool
+	// groupOpeners counts the ( opening shell groups at the start of the
+	// word. A quoted or escaped (, or one in an argument of no shell, is text.
+	groupOpeners int
 }
 
 // registryClients log in to a registry with -p as the password, but only in
@@ -509,9 +509,7 @@ func (s *argState) next(word string) {
 	if !assignment && !s.sshpassValue {
 		name := word[strings.LastIndex(word, "/")+1:]
 		// A command that opens a group, as (docker login ...), is still named.
-		if s.groupOpener {
-			name = strings.TrimLeft(name, "(")
-		}
+		name = trimOpeners(name, s.groupOpeners)
 		lftpCommandName := false
 		if s.lftpScript && !s.started {
 			// An lftp script groups commands in (), as in (open -u ...),
@@ -584,10 +582,7 @@ func (s *argState) next(word string) {
 	}
 	sshpassOpt, sshpassAttached, sshpassValue := sshpassOption(word)
 	s.sshpassValue = s.sshpassOptions && !wasSSHPassValue && sshpassValue && sshpassAttached == ""
-	base := word[strings.LastIndex(word, "/")+1:]
-	if s.groupOpener {
-		base = strings.TrimLeft(base, "(")
-	}
+	base := trimOpeners(word[strings.LastIndex(word, "/")+1:], s.groupOpeners)
 	if !assignment && base == "sshpass" {
 		s.sshpassOptions = true
 	}
@@ -900,27 +895,36 @@ func redactShellState(script string, state argState) string {
 		source := script[span[0]:span[1]]
 		// The ( and ) of a group are shell syntax, not part of the word, so
 		// they are read from the source word, where quotes still show.
-		opens, closers := groupParens(source)
+		opens, end := groupParens(source)
 		state.groupDepth += opens
-		closers = min(closers, state.groupDepth)
-		state.groupDepth -= closers
-		// A closing ) stays as written, whatever the rest of the word becomes.
-		if closers == len(source) {
-			closers = 0
+		// The ) closing a group, and a redirection after it, stay as written,
+		// whatever the rest of the word becomes.
+		closing := ""
+		if state.groupDepth > 0 && groupEndPattern.MatchString(source[end:]) {
+			state.groupDepth -= min(strings.Count(source[end:], ")"), state.groupDepth)
+			source, closing = source[:end], source[end:]
 		}
-		closing := source[len(source)-closers:]
-		source = source[:len(source)-closers]
+		// A ) on its own, as in (docker login -p ), is no flag's value.
+		if source == "" {
+			state.newCommand()
+			jsonKey = jsonKeyState(closing, jsonKey)
+			b.WriteString(script[last:span[0]])
+			b.WriteString(closing)
+			last = span[1]
+			continue
+		}
 		// JSON in one word, as in '{"token":"x y"}', is masked as written,
 		// before unquoting drops the quotes that mark it. The client tracking
 		// below still sees the word as written.
 		original := shellUnquote(source)
 		raw := redactJSONSecrets(source)
 		word := shellUnquote(raw)
-		state.groupOpener = strings.HasPrefix(source, "(")
+		state.groupOpeners = opens
 		redacted := raw
 		var masked string
 		switch {
-		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
+		// A value such as --abc is told from a flag with the ) after it.
+		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
@@ -962,24 +966,52 @@ func redactShellState(script string, state argState) string {
 		b.WriteString(redacted)
 		b.WriteString(closing)
 		last = span[1]
+		// The group's command has ended, so nothing is pending after it.
+		if closing != "" {
+			state.newCommand()
+		}
 	}
 	b.WriteString(script[last:])
 	return b.String()
 }
 
-// groupParens counts the ( opening groups at the start of a raw shell word,
-// and the ) closing them at its end. A quoted or escaped one is text, and so
-// is a pair within the word, as in $(date).
-func groupParens(raw string) (opens, closers int) {
+// groupEndPattern matches what may follow the last word of a group: its
+// closing ) and plain redirections, as in )>/dev/null or )2> of )2>&1. A
+// here-string is not one, as its text can be a secret.
+var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?$`)
+
+// groupParens reads a raw shell word for the parentheses of groups. opens
+// counts the ( opening a group at its start, and end is the index of the
+// first ) that closes a group opened before it, or len(raw). A quoted or
+// escaped one is text, and so is one in a substitution, as in $(date).
+func groupParens(raw string) (opens, end int) {
+	leading := 0
+	for leading < len(raw) {
+		if isShellContinuation(raw, leading) {
+			leading += 2
+		} else if raw[leading] == '(' {
+			leading++
+		} else {
+			break
+		}
+	}
 	var open []int
 	var quote byte
+	end = len(raw)
+scan:
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
 		switch {
-		case c == '\\' && quote != '\'':
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\':
 			i++
-		case quote != 0:
-			if c == quote {
+		case isSubstitutionStart(raw, i):
+			i, _ = scanSubstitution(raw, i)
+		case quote == '"':
+			if c == '"' {
 				quote = 0
 			}
 		case c == '"' || c == '\'':
@@ -988,20 +1020,27 @@ func groupParens(raw string) (opens, closers int) {
 			open = append(open, i)
 		case c == ')':
 			if len(open) == 0 {
-				closers++
-				continue
+				end = i
+				break scan
 			}
 			open = open[:len(open)-1]
 		}
-		closers = 0
 	}
-	leading := len(raw) - len(strings.TrimLeft(raw, "("))
 	for _, i := range open {
 		if i < leading {
 			opens++
 		}
 	}
-	return opens, closers
+	return opens, end
+}
+
+// trimOpeners drops at most n group openers from the start of a word, so a
+// quoted ( after them stays part of the name.
+func trimOpeners(name string, n int) string {
+	for ; n > 0 && strings.HasPrefix(name, "("); n-- {
+		name = name[1:]
+	}
+	return name
 }
 
 // shellSeparators end an unquoted shell word: whitespace and the ;, & and |

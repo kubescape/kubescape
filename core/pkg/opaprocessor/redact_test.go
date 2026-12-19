@@ -929,6 +929,25 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 	assert.Equal(t, []string{"XXXXXX", "-Q", "SELECT 1"}, args)
 }
 
+func TestRedactArg_ShellGroupEnd(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{`(docker login -p "$(printf "(")")`, `(docker login -p XXXXXX)`},
+		{"(docker login -p " + fake + ")>/dev/null", "(docker login -p XXXXXX)>/dev/null"},
+		{"(docker login -p " + fake + ")2>&1", "(docker login -p XXXXXX)2>&1"},
+		{"(docker login -p " + fake + ")<<<x", "(docker login -p XXXXXX"},
+		{"(docker login -p )", "(docker login -p )"},
+		{"(docker login -p ) && echo ok", "(docker login -p ) && echo ok"},
+		{"(\\\n(docker login -p " + fake + "))", "(\\\n(docker login -p XXXXXX))"},
+		{"('('docker login -p 8080:80)", "('('docker login -p 8080:80)"},
+		{"(tool --password --" + fake + ")", "(tool --password XXXXXX)"},
+		{"(docker login -p) ; echo ok", "(docker login -p) ; echo ok"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
 func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 	for _, tc := range []struct{ in, want []string }{
 		{
