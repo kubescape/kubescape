@@ -525,15 +525,18 @@ func wrapperTakesNextValue(wrapper, word string) bool {
 		return true
 	}
 	if len(word) >= 3 && word[0] == '-' && word[1] != '-' {
-		_, ok := opts["-"+word[len(word)-1:]]
-		return ok
+		for i := 1; i < len(word); i++ {
+			if _, ok := opts["-"+word[i:i+1]]; ok {
+				return i == len(word)-1
+			}
+		}
 	}
 	return false
 }
 
 func isShellControlWord(word string) bool {
 	switch word {
-	case "if", "then", "elif", "else", "while", "until", "do", "!":
+	case "if", "then", "elif", "else", "while", "until", "do", "!", "{":
 		return true
 	default:
 		return false
@@ -550,7 +553,7 @@ func (s *argState) next(word string) {
 	s.wrapperValue = false
 	s.afterWrapper = false
 	s.wrapper = ""
-	s.afterDoubleDash = word == "--"
+	s.afterDoubleDash = word == "--" || (assignment && afterDoubleDash)
 	commandPos := false
 	switch {
 	case afterWrapper && wasWrapperValue:
