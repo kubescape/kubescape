@@ -489,3 +489,46 @@ func TestFilterFrameworkControls_AmbiguousPaddedControlIDAlias(t *testing.T) {
 		assert.Equal(t, "C-0211", filtered[0].Controls[1].ControlID)
 	})
 }
+
+func TestFilterFrameworkControls_LegacyControlIDPaddedAliases(t *testing.T) {
+	t.Run("include and skip resolve unpadded alias for legacy Control_ID", func(t *testing.T) {
+		frameworks := []reporthandling.Framework{{
+			PortalBase: armotypes.PortalBase{Name: "legacy"},
+			Controls: []reporthandling.Control{
+				{Control_ID: "C-0013", PortalBase: armotypes.PortalBase{Name: "Legacy control"}},
+				{ControlID: "C-0211", PortalBase: armotypes.PortalBase{Name: "Apply Security Context"}},
+			},
+		}}
+
+		included, err := FilterFrameworkControls(frameworks, nil, []string{"C-13"})
+		require.NoError(t, err)
+		require.Len(t, included[0].Controls, 1)
+		assert.Equal(t, "C-0013", included[0].Controls[0].Control_ID)
+
+		skipped, err := FilterFrameworkControls(frameworks, []string{"C-13"}, nil)
+		require.NoError(t, err)
+		require.Len(t, skipped[0].Controls, 1)
+		assert.Equal(t, "C-0211", skipped[0].Controls[0].ControlID)
+	})
+
+	t.Run("ambiguity is detected across ControlID and legacy Control_ID", func(t *testing.T) {
+		frameworks := []reporthandling.Framework{{
+			PortalBase: armotypes.PortalBase{Name: "mixed"},
+			Controls: []reporthandling.Control{
+				{ControlID: "C-0013", PortalBase: armotypes.PortalBase{Name: "Primary"}},
+				{Control_ID: "C-00013", PortalBase: armotypes.PortalBase{Name: "Legacy"}},
+				{ControlID: "C-0211", PortalBase: armotypes.PortalBase{Name: "Other"}},
+			},
+		}}
+
+		_, err := FilterFrameworkControls(frameworks, nil, []string{"C-13"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ambiguous")
+		assert.Contains(t, err.Error(), "c-0013")
+		assert.Contains(t, err.Error(), "c-00013")
+
+		_, err = FilterFrameworkControls(frameworks, []string{"C-13"}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ambiguous")
+	})
+}
