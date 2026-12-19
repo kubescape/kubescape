@@ -1273,9 +1273,11 @@ var (
 	// bracket or at the end of the value.
 	cutOffShape = regexp.MustCompile(`^([A-Za-z0-9+/]{16})[ \t]*,[ \t]*([A-Za-z0-9+/]+={0,2})(?:\]|$)`)
 	// A nonce of letters only, next to a spaced comma, is read as a word, as in
-	// "INTERNATIONALIZE, localize", unless its casing looks random.
-	lettersOnly = regexp.MustCompile(`^[A-Za-z]+$`)
-	spacedComma = regexp.MustCompile(`[ \t],|,[ \t]`)
+	// "INTERNATIONALIZE, localize", unless its casing looks random. CamelCase
+	// words keep their capital letters at word boundaries, not random places.
+	lettersOnly   = regexp.MustCompile(`^[A-Za-z]+$`)
+	camelCaseWord = regexp.MustCompile(`^[A-Z]?[a-z]+(?:[A-Z][a-z]+)+$`)
+	spacedComma   = regexp.MustCompile(`[ \t],|,[ \t]`)
 
 	// splitNonceCutOffShape requires an internal space or tab in the nonce,
 	// an adjacent comma, and a short base64 body with the same terminators.
@@ -1291,6 +1293,10 @@ var (
 // looksRandom tells base64 of random bytes from words that are as long. Inside
 // words it is rare for a capital to follow a small letter, or for a letter and a
 // digit to meet. In random base64 it happens every two or three characters.
+func looksLikeRandomNonce(text string) bool {
+	return looksRandom(text) && !camelCaseWord.MatchString(text)
+}
+
 func looksRandom(text string) bool {
 	isLower := func(c byte) bool { return c >= 'a' && c <= 'z' }
 	isUpper := func(c byte) bool { return c >= 'A' && c <= 'Z' }
@@ -1342,8 +1348,9 @@ func isBareMarker(tail string) bool {
 		return false
 	}
 	if compact := strings.Join(strings.Fields(text), ""); envelopeShape.MatchString(compact) {
-		nonce, body, _ := strings.Cut(compact, ",")
-		if !lettersOnly.MatchString(nonce) || looksRandom(nonce) || looksRandom(body) {
+		matched := strings.TrimSuffix(envelopeShape.FindString(compact), "]")
+		nonce, body, _ := strings.Cut(matched, ",")
+		if !lettersOnly.MatchString(nonce) || looksLikeRandomNonce(nonce) || looksRandom(body) {
 			return false
 		}
 	}
@@ -1359,7 +1366,7 @@ func isBareMarker(tail string) bool {
 	beforeClose, _, _ := strings.Cut(text, "]")
 	return lettersOnly.MatchString(cutOff[1]) &&
 		spacedComma.MatchString(beforeClose) &&
-		!looksRandom(cutOff[1])
+		!looksLikeRandomNonce(cutOff[1])
 }
 
 // validateNoEncryptedValues fails closed if any ciphertext remains outside the
