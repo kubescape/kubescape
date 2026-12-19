@@ -1138,6 +1138,18 @@ func removePodData(workload workloadinterface.IWorkload) map[string]map[string]s
 	return refsByContainer
 }
 
+// redactEnvFrom drops the Secret and ConfigMap references of an envFrom list and
+// leaves one reference-free entry marked with the redaction placeholder, so a
+// container that had envFrom is still recognisable as redacted in the report.
+// Without it a container using only envFrom ends up with no envFrom and no env,
+// and kubescape fix cannot tell its manifest is incomplete.
+func redactEnvFrom(envFrom []corev1.EnvFromSource) []corev1.EnvFromSource {
+	if len(envFrom) == 0 {
+		return nil
+	}
+	return []corev1.EnvFromSource{{Prefix: redactedValue}}
+}
+
 // removeContainersData clears each env var's value and reference, returning, per
 // container name, the names of that container's env vars that had a reference
 // before it was cleared.
@@ -1156,7 +1168,7 @@ func removeContainersData(containers []corev1.Container) map[string]map[string]s
 			container.Env[j].Value = "XXXXXX"
 			container.Env[j].ValueFrom = nil
 		}
-		container.EnvFrom = nil
+		container.EnvFrom = redactEnvFrom(container.EnvFrom)
 		redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
 			container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
 		if len(refs) > 0 {
@@ -1185,7 +1197,7 @@ func removeEphemeralContainersData(containers []corev1.EphemeralContainer) map[s
 			container.Env[j].Value = "XXXXXX"
 			container.Env[j].ValueFrom = nil
 		}
-		container.EnvFrom = nil
+		container.EnvFrom = redactEnvFrom(container.EnvFrom)
 		redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
 			container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
 		if len(refs) > 0 {
