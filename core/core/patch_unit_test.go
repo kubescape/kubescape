@@ -268,15 +268,36 @@ func TestRunWithTimeoutGrace(t *testing.T) {
 	})
 
 	t.Run("timeout with early cleanup returns promptly and preserves DeadlineExceeded", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
 		cleanupDone := make(chan struct{})
-		// Use a large gracePeriod so returning promptly on cleanup is clearly
-		// distinguished from waiting for grace expiry without a tight wall-clock bound.
-		err := runWithTimeoutGrace(context.Background(), 10*time.Millisecond, 5*time.Second, func(ctx context.Context) error {
-			<-ctx.Done()
-			close(cleanupDone)
-			return errors.New("transport closed without wrapping context error")
+		done := make(chan error, 1)
+		received := false
+		t.Cleanup(func() {
+			cancel()
+			<-cleanupDone
+			if !received {
+				<-done
+			}
 		})
+
+		// Use a 5s gracePeriod so returning within 2s proves early return after
+		// cleanup without relying on a tight wall-clock bound.
+		go func() {
+			done <- runWithTimeoutGrace(ctx, 10*time.Millisecond, 5*time.Second, func(timeoutCtx context.Context) error {
+				<-timeoutCtx.Done()
+				close(cleanupDone)
+				return errors.New("transport closed without wrapping context error")
+			})
+		}()
+
 		<-cleanupDone
+		var err error
+		select {
+		case err = <-done:
+			received = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("runWithTimeoutGrace did not return promptly after cleanup completed (waited toward 5s grace period)")
+		}
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "patch exceeded timeout")
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
@@ -286,8 +307,16 @@ func TestRunWithTimeoutGrace(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		started := make(chan struct{})
 		cleanupDone := make(chan struct{})
-
 		done := make(chan error, 1)
+		received := false
+		t.Cleanup(func() {
+			cancel()
+			<-cleanupDone
+			if !received {
+				<-done
+			}
+		})
+
 		go func() {
 			done <- runWithTimeoutGrace(ctx, 5*time.Second, 5*time.Second, func(timeoutCtx context.Context) error {
 				close(started)
@@ -299,8 +328,14 @@ func TestRunWithTimeoutGrace(t *testing.T) {
 
 		<-started
 		cancel()
-		err := <-done
 		<-cleanupDone
+		var err error
+		select {
+		case err = <-done:
+			received = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("runWithTimeoutGrace did not return promptly after cleanup completed (waited toward 5s grace period)")
+		}
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "patch canceled")
 		assert.ErrorIs(t, err, context.Canceled)
