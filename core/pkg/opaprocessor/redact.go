@@ -384,6 +384,8 @@ type argState struct {
 	mysql, curl, lftp                   bool
 	sshpassOptions, sshpassValue        bool
 	started, mysqlFirst, afterWrapper, afterDoubleDash bool
+	wrapper                                            string
+	wrapperValue                                       bool
 	pendingSecret, pendingScript                       bool
 	pendingClientValue, pendingPassword                bool
 	pendingCookie                                      bool
@@ -490,13 +492,80 @@ var wrapperCommands = map[string]struct{}{
 	"xargs": {},
 }
 
+// wrapperValueOptions lists options of wrapperCommands that consume the next
+// word as their value, so the value is not mistaken for the wrapped command
+// and wrapper options do not clear command position.
+var wrapperValueOptions = map[string]map[string]struct{}{
+	"sudo": {
+		"-u": {}, "--user": {}, "-g": {}, "--group": {}, "-h": {}, "--host": {},
+		"-p": {}, "--prompt": {}, "-C": {}, "--close-from": {}, "-D": {}, "--chdir": {},
+		"-R": {}, "--chroot": {}, "-T": {}, "--command-timeout": {}, "-U": {}, "--other-user": {},
+		"-r": {}, "--role": {}, "-t": {}, "--type": {}, "-a": {}, "--auth-type": {},
+	},
+	"env": {
+		"-u": {}, "--unset": {}, "-C": {}, "--chdir": {}, "-S": {}, "--split-string": {},
+		"-a": {}, "--argv0": {},
+	},
+	"nice": {
+		"-n": {}, "--adjustment": {},
+	},
+	"exec": {
+		"-a": {},
+	},
+	"xargs": {
+		"-a": {}, "--arg-file": {}, "-d": {}, "--delimiter": {}, "-E": {}, "--eof": {},
+		"-I": {}, "--replace": {}, "-L": {}, "--max-lines": {}, "-n": {}, "--max-args": {},
+		"-P": {}, "--max-procs": {}, "-s": {}, "--max-chars": {}, "--process-slot-var": {},
+	},
+}
+
+func wrapperTakesNextValue(wrapper, word string) bool {
+	opts := wrapperValueOptions[wrapper]
+	if _, ok := opts[word]; ok {
+		return true
+	}
+	if len(word) >= 3 && word[0] == '-' && word[1] != '-' {
+		_, ok := opts["-"+word[len(word)-1:]]
+		return ok
+	}
+	return false
+}
+
+func isShellControlWord(word string) bool {
+	switch word {
+	case "if", "then", "elif", "else", "while", "until", "do", "!":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *argState) next(word string) {
 	assignment := isAssignment(word)
 	afterWrapper := s.afterWrapper
 	afterDoubleDash := s.afterDoubleDash
-	s.afterWrapper = assignment && afterWrapper
+	wasWrapperValue := s.wrapperValue
+	curWrapper := s.wrapper
+	sshpassCommand := s.sshpassOptions && !s.sshpassValue && !strings.HasPrefix(word, "-") && word != "--"
+	s.wrapperValue = false
+	s.afterWrapper = false
+	s.wrapper = ""
 	s.afterDoubleDash = word == "--"
-	commandPos := !s.started || afterWrapper || afterDoubleDash
+	commandPos := false
+	switch {
+	case afterWrapper && wasWrapperValue:
+		s.afterWrapper = true
+		s.wrapper = curWrapper
+	case afterWrapper && assignment:
+		s.afterWrapper = true
+		s.wrapper = curWrapper
+	case afterWrapper && strings.HasPrefix(word, "-") && word != "--":
+		s.afterWrapper = true
+		s.wrapper = curWrapper
+		s.wrapperValue = wrapperTakesNextValue(curWrapper, word)
+	default:
+		commandPos = !s.started || afterWrapper || afterDoubleDash || sshpassCommand
+	}
 	// This word is the user of lftp's user command, so the next is its password.
 	userOfLftpLogin := s.lftpUser
 	s.lftpUser = false
@@ -541,7 +610,7 @@ func (s *argState) next(word string) {
 			if client, ok := userPasswordClients[name]; ok {
 				s.addUserFlags(client)
 			}
-			if pf, ok := clientPasswordFlags[name]; ok && (!pf.commandPos || commandPos) {
+			if pf, ok := clientPasswordFlags[name]; ok && (!pf.commandPos || (!wasWrapperValue && commandPos)) {
 				if s.passwordFlags == nil {
 					s.passwordFlags = map[string]bool{}
 				}
@@ -561,7 +630,7 @@ func (s *argState) next(word string) {
 			}
 			if _, ok := attachedPasswordTools[name]; ok {
 				s.mysql = true
-				s.mysqlFirst = s.mysqlFirst || !s.started || afterWrapper
+				s.mysqlFirst = s.mysqlFirst || !s.started || (afterWrapper && !wasWrapperValue)
 			}
 		}
 		switch _, client := registryClients[name]; {
@@ -581,7 +650,10 @@ func (s *argState) next(word string) {
 		}
 		// Only a wrapper at the command position runs the next word.
 		_, wrapper := wrapperCommands[name]
-		s.afterWrapper = wrapper && commandPos
+		if wrapper && commandPos {
+			s.afterWrapper = true
+			s.wrapper = name
+		}
 	}
 	// A word that is the value of an sshpass option, as the prompt in
 	// sshpass -P -vf, is only that value: it is not read as options too.
@@ -914,6 +986,12 @@ func redactShellState(script string, state argState) string {
 		original := shellUnquote(script[span[0]:span[1]])
 		raw := redactJSONSecrets(script[span[0]:span[1]])
 		word := shellUnquote(raw)
+		if !state.started && !isQuoted(raw) && isShellControlWord(original) {
+			b.WriteString(script[last:span[0]])
+			b.WriteString(raw)
+			last = span[1]
+			continue
+		}
 		redacted := raw
 		var masked string
 		switch {
