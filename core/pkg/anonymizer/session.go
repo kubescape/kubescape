@@ -1200,7 +1200,17 @@ func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy 
 
 	bw, ok := resource.(workloadinterface.IWorkload)
 	if !ok {
-		return nil
+		// Resources loaded from files, Helm charts and Kustomize directories are
+		// LocalWorkloads, which --labels-to-copy also reads. A Workload over the
+		// same object map transforms their labels in place.
+		if resource == nil {
+			return nil
+		}
+		object := resource.GetObject()
+		if object == nil {
+			return nil
+		}
+		bw = workloadinterface.NewWorkloadObj(object)
 	}
 
 	labels := bw.GetLabels()
