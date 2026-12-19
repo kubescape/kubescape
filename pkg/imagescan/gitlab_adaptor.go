@@ -417,6 +417,24 @@ func inactiveGitLabVulnerabilityStates(active []string) []string {
 	return missing
 }
 
+func appendUniqueGitLabNodes(nodes []gitlabVulnerabilityNode, seen map[string]struct{}, page []gitlabVulnerabilityNode) ([]gitlabVulnerabilityNode, string) {
+	var duplicateID string
+	for _, node := range page {
+		id := strings.TrimSpace(node.ID)
+		if id != "" {
+			if _, exists := seen[id]; exists {
+				if duplicateID == "" {
+					duplicateID = id
+				}
+				continue
+			}
+			seen[id] = struct{}{}
+		}
+		nodes = append(nodes, node)
+	}
+	return nodes, duplicateID
+}
+
 func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 	ctx context.Context,
 	client GitlabAPI,
@@ -458,14 +476,16 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 
 		if len(resp.Errors) > 0 {
 			// Execution errors may accompany usable partial data. Keep
-			// this page's findings, but stop and return the error so the
-			// result cannot be mistaken for a complete scan.
+			// this page's unique findings, but stop and return the error so
+			// the result cannot be mistaken for a complete scan.
 			if resp.Data.Project != nil && resp.Data.Project.Vulnerabilities != nil {
+				var usable []gitlabVulnerabilityNode
 				for _, node := range resp.Data.Project.Vulnerabilities.Nodes {
 					if strings.TrimSpace(node.Location.Image) != "" && (!requireTitleForPartial || strings.TrimSpace(node.Title) != "") {
-						nodes = append(nodes, node)
+						usable = append(usable, node)
 					}
 				}
+				nodes, _ = appendUniqueGitLabNodes(nodes, seenIDs, usable)
 			}
 			fetchErr = fmt.Errorf("graphql error: %s", resp.Errors[0].Message)
 			logger.L().Warning("failed to fetch vulnerabilities due to graphql error, result may be incomplete", helpers.Error(fetchErr))
@@ -485,25 +505,14 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 			break
 		}
 
-		nodes = append(nodes, resp.Data.Project.Vulnerabilities.Nodes...)
 		// A vulnerability must appear at most once in a single connection.
 		// Seeing one twice across pages means pagination shifted under us, so
-		// stop and report an unstable listing instead of trusting the result.
-		pageStart := len(nodes) - len(resp.Data.Project.Vulnerabilities.Nodes)
-		for i := pageStart; i < len(nodes); i++ {
-			id := strings.TrimSpace(nodes[i].ID)
-			if id == "" {
-				continue
-			}
-			if _, exists := seenIDs[id]; exists {
-				fetchErr = fmt.Errorf("gitlab vulnerability pagination returned duplicate vulnerability id %q, result may be unstable", id)
-				logger.L().Warning("stopping unstable gitlab vulnerability pagination", helpers.Error(fetchErr))
-				nodes = nodes[:i]
-				break
-			}
-			seenIDs[id] = struct{}{}
-		}
-		if fetchErr != nil {
+		// keep each unique node, stop, and report an unstable listing.
+		var duplicateID string
+		nodes, duplicateID = appendUniqueGitLabNodes(nodes, seenIDs, resp.Data.Project.Vulnerabilities.Nodes)
+		if duplicateID != "" {
+			fetchErr = fmt.Errorf("gitlab vulnerability pagination returned duplicate vulnerability id %q, result may be unstable", duplicateID)
+			logger.L().Warning("stopping unstable gitlab vulnerability pagination", helpers.Error(fetchErr))
 			break
 		}
 		pagesFetched++
@@ -597,15 +606,8 @@ func gitLabUnionFallbackResults(nodes []gitlabVulnerabilityNode, selectedStates 
 		}
 		scanned = true
 		state := strings.ToUpper(strings.TrimSpace(node.State))
-		if state == "" {
-			// A selected state is expected in responses; keep a titled node as a
-			// finding rather than silently dropping it if state is absent.
-			if strings.TrimSpace(node.Title) != "" {
-				findingNodes = append(findingNodes, node)
-			}
-			continue
-		}
-		if _, ok := selected[state]; ok && strings.TrimSpace(node.Title) != "" {
+		_, selectedState := selected[state]
+		if state != "" && selectedState && strings.TrimSpace(node.Title) != "" {
 			findingNodes = append(findingNodes, node)
 		}
 	}
