@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/google/uuid"
@@ -212,6 +213,7 @@ func NewLocalConfig(accountID, accessKey, clusterName, customClusterName string)
 	if err := loadUrlsFromFile(lc.configObj); err != nil {
 		logger.L().Debug("failed to load urls from config file", helpers.Error(err))
 	}
+	applyDiscoveredCloudURLs(lc.configObj)
 
 	updateCredentials(lc.configObj, accountID, accessKey)
 	updateCloudURLs(lc.configObj)
@@ -333,6 +335,7 @@ func NewClusterConfig(ctx context.Context, k8s *k8sinterface.KubernetesApi, acco
 	if err := loadUrlsFromFile(c.configObj); err != nil {
 		logger.L().Debug("failed to load urls from config file", helpers.Error(err))
 	}
+	applyDiscoveredCloudURLs(c.configObj)
 
 	// second, load urls from config map
 	if err := c.updateConfigEmptyFieldsFromKubescapeConfigMap(ctx); err != nil {
@@ -687,6 +690,34 @@ func SetServicesConfigPath(path string) func() {
 	servicesConfigPath = path
 	return func() {
 		servicesConfigPath = original
+	}
+}
+
+var (
+	discoveredURLsMu sync.RWMutex
+	discoveredURLs   CloudURLs
+)
+
+// SetDiscoveredCloudURLs remembers the URLs a --server service discovery
+// returned, for this process only. Normally discovery saves them to the cached
+// config, which is what later loads read. When the cached config cannot be
+// written (it is unreadable and is kept as it is), this keeps the selected
+// backend in effect instead of letting the cluster ConfigMap fill the gap.
+// Empty values leave the corresponding URL alone.
+func SetDiscoveredCloudURLs(apiURL, reportURL string) {
+	discoveredURLsMu.Lock()
+	defer discoveredURLsMu.Unlock()
+	discoveredURLs = CloudURLs{CloudAPIURL: apiURL, CloudReportURL: reportURL}
+}
+
+func applyDiscoveredCloudURLs(obj *ConfigObj) {
+	discoveredURLsMu.RLock()
+	defer discoveredURLsMu.RUnlock()
+	if discoveredURLs.CloudAPIURL != "" {
+		obj.CloudAPIURL = discoveredURLs.CloudAPIURL
+	}
+	if discoveredURLs.CloudReportURL != "" {
+		obj.CloudReportURL = discoveredURLs.CloudReportURL
 	}
 }
 
