@@ -1,6 +1,7 @@
 package printer
 
 import (
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -501,6 +502,7 @@ func finalizeResourcesFromCatalog(results []resourcesresults.Result, catalog cau
 		if obj, ok := catalog.Get(results[i].ResourceID); ok && obj != nil {
 			resource := *reporthandling.NewResourceIMetadata(obj)
 			if r, ok := resourcesSource[results[i].ResourceID]; ok {
+				r = reportSource(r)
 				resource.SetSource(&r)
 			}
 			resources = append(resources, resource)
@@ -678,12 +680,35 @@ func buildImageScanSummaryWithTarget(imageScanData []cautils.ImageScanData, incl
 	return imageScanSummary
 }
 
-// BestSourcePath returns the best available source path from a Source entry.
-// RelativePath is preferred because it is repo-relative and more portable;
-// Path is used as a fallback when RelativePath is empty.
+// BestSourcePath returns the best available source path from a Source entry,
+// as a report shows it. RelativePath is preferred because it is repo-relative
+// and more portable, and it is written with "/" separators (see
+// reportRelativePath); Path is used as a fallback when RelativePath is empty.
 func BestSourcePath(src reporthandling.Source) string {
 	if src.RelativePath != "" {
-		return src.RelativePath
+		return reportRelativePath(src.RelativePath)
 	}
 	return src.Path
+}
+
+// reportRelativePath returns a scan-root-relative path the way every report
+// format writes it: with "/" separators on every OS, as the SARIF, GitHub
+// Actions and GitLab printers already do. The scan records the path with the
+// OS separator (filepath.Rel), so on Windows "k8s/prod/deploy.yaml" would
+// otherwise reach the report as "k8s\prod\deploy.yaml", and the same
+// repository would produce different reports on Windows and Linux. Absolute
+// paths name a file on the machine that ran the scan and are left as they
+// are. This is for output only: manifests are still read from the native path.
+func reportRelativePath(p string) string {
+	if p == "" || filepath.IsAbs(p) || filepath.VolumeName(p) != "" {
+		return p
+	}
+	return filepath.ToSlash(p)
+}
+
+// reportSource returns a copy of src with its relative path in report form
+// (see reportRelativePath), for the source a report writes next to a resource.
+func reportSource(src reporthandling.Source) reporthandling.Source {
+	src.RelativePath = reportRelativePath(src.RelativePath)
+	return src
 }
