@@ -1,0 +1,1543 @@
+{
+  "generationTime": "2000-01-01T00:00:00Z",
+  "clusterAPIServerInfo": null,
+  "clusterCloudProvider": "",
+  "customerGUID": "",
+  "clusterName": "",
+  "reportGUID": "00000000-0000-4000-8000-000000000001",
+  "summaryDetails": {
+    "controls": {
+      "C-0002": {
+        "statusInfo": {
+          "status": "passed",
+          "subStatus": "irrelevant"
+        },
+        "controlID": "C-0002",
+        "name": "Exec into container",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 5,
+        "severity": "Medium"
+      },
+      "C-0005": {
+        "statusInfo": {
+          "status": "passed",
+          "subStatus": "irrelevant"
+        },
+        "controlID": "C-0005",
+        "name": "API server insecure port is enabled",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 9,
+        "severity": "Critical"
+      },
+      "C-0009": {
+        "statusInfo": {
+          "status": "failed"
+        },
+        "controlID": "C-0009",
+        "name": "Resource limits",
+        "status": "failed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 1,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 100,
+        "complianceScore": 0,
+        "scoreFactor": 7,
+        "severity": "High"
+      },
+      "C-0012": {
+        "statusInfo": {
+          "status": "passed"
+        },
+        "controlID": "C-0012",
+        "name": "Applications credentials in configuration files",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 1,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 8,
+        "severity": "High"
+      },
+      "C-0013": {
+        "statusInfo": {
+          "status": "failed"
+        },
+        "controlID": "C-0013",
+        "name": "Non-root containers",
+        "status": "failed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 1,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 100,
+        "complianceScore": 0,
+        "scoreFactor": 6,
+        "severity": "Medium"
+      },
+      "C-0016": {
+        "statusInfo": {
+          "status": "failed"
+        },
+        "controlID": "C-0016",
+        "name": "Allow privilege escalation",
+        "status": "failed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 1,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 100,
+        "complianceScore": 0,
+        "scoreFactor": 6,
+        "severity": "Medium"
+      },
+      "C-0017": {
+        "statusInfo": {
+          "status": "failed"
+        },
+        "controlID": "C-0017",
+        "name": "Immutable container filesystem",
+        "status": "failed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 1,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 100,
+        "complianceScore": 0,
+        "scoreFactor": 3,
+        "severity": "Low"
+      },
+      "C-0030": {
+        "statusInfo": {
+          "status": "failed"
+        },
+        "controlID": "C-0030",
+        "name": "Ingress and Egress blocked",
+        "status": "failed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 1,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 100,
+        "complianceScore": 0,
+        "scoreFactor": 6,
+        "severity": "Medium"
+      },
+      "C-0034": {
+        "statusInfo": {
+          "status": "passed"
+        },
+        "controlID": "C-0034",
+        "name": "Automatic mapping of service account",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 1,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 6,
+        "severity": "Medium"
+      },
+      "C-0035": {
+        "statusInfo": {
+          "status": "passed",
+          "subStatus": "irrelevant"
+        },
+        "controlID": "C-0035",
+        "name": "Cluster-admin binding",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 6,
+        "severity": "Medium"
+      },
+      "C-0038": {
+        "statusInfo": {
+          "status": "passed"
+        },
+        "controlID": "C-0038",
+        "name": "Host PID/IPC privileges",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 1,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 7,
+        "severity": "High"
+      },
+      "C-0041": {
+        "statusInfo": {
+          "status": "passed"
+        },
+        "controlID": "C-0041",
+        "name": "HostNetwork access",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 1,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 7,
+        "severity": "High"
+      },
+      "C-0044": {
+        "statusInfo": {
+          "status": "passed"
+        },
+        "controlID": "C-0044",
+        "name": "Container hostPort",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 1,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 4,
+        "severity": "Medium"
+      },
+      "C-0046": {
+        "statusInfo": {
+          "status": "passed"
+        },
+        "controlID": "C-0046",
+        "name": "Insecure capabilities",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 1,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 7,
+        "severity": "High"
+      },
+      "C-0054": {
+        "statusInfo": {
+          "status": "passed",
+          "subStatus": "irrelevant"
+        },
+        "controlID": "C-0054",
+        "name": "Cluster internal networking",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 4,
+        "severity": "Medium"
+      },
+      "C-0055": {
+        "statusInfo": {
+          "status": "failed"
+        },
+        "controlID": "C-0055",
+        "name": "Linux hardening",
+        "status": "failed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 1,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 100,
+        "complianceScore": 0,
+        "scoreFactor": 4,
+        "severity": "Medium"
+      },
+      "C-0057": {
+        "statusInfo": {
+          "status": "passed"
+        },
+        "controlID": "C-0057",
+        "name": "Privileged container",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 1,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 8,
+        "severity": "High"
+      },
+      "C-0058": {
+        "statusInfo": {
+          "status": "passed",
+          "subStatus": "irrelevant"
+        },
+        "controlID": "C-0058",
+        "name": "CVE-2021-25741 - Using symlink for arbitrary host file system access.",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 6,
+        "severity": "Medium"
+      },
+      "C-0059": {
+        "statusInfo": {
+          "status": "passed",
+          "subStatus": "irrelevant"
+        },
+        "controlID": "C-0059",
+        "name": "CVE-2021-25742-nginx-ingress-snippet-annotation-vulnerability",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 8,
+        "severity": "High"
+      },
+      "C-0066": {
+        "statusInfo": {
+          "status": "passed",
+          "subStatus": "irrelevant"
+        },
+        "controlID": "C-0066",
+        "name": "Secret/ETCD encryption enabled",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 6,
+        "severity": "Medium"
+      },
+      "C-0067": {
+        "statusInfo": {
+          "status": "passed",
+          "subStatus": "irrelevant"
+        },
+        "controlID": "C-0067",
+        "name": "Audit logs enabled",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 5,
+        "severity": "Medium"
+      },
+      "C-0068": {
+        "statusInfo": {
+          "status": "passed",
+          "subStatus": "irrelevant"
+        },
+        "controlID": "C-0068",
+        "name": "PSP enabled",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 1,
+        "severity": "Low"
+      },
+      "C-0069": {
+        "statusInfo": {
+          "status": "passed",
+          "subStatus": "irrelevant"
+        },
+        "controlID": "C-0069",
+        "name": "Disable anonymous access to Kubelet service",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 10,
+        "severity": "Critical"
+      },
+      "C-0070": {
+        "statusInfo": {
+          "status": "passed",
+          "subStatus": "irrelevant"
+        },
+        "controlID": "C-0070",
+        "name": "Enforce Kubelet client TLS authentication",
+        "status": "passed",
+        "resourceIDs": {},
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 0,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "subStatusCounters": {
+          "ignoredResources": 0,
+          "acknowledgedResources": 0
+        },
+        "score": 0,
+        "complianceScore": 100,
+        "scoreFactor": 9,
+        "severity": "Critical"
+      }
+    },
+    "status": "failed",
+    "frameworks": [
+      {
+        "controls": {
+          "C-0002": {
+            "statusInfo": {
+              "status": "passed",
+              "subStatus": "irrelevant"
+            },
+            "controlID": "C-0002",
+            "name": "Exec into container",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 5
+          },
+          "C-0005": {
+            "statusInfo": {
+              "status": "passed",
+              "subStatus": "irrelevant"
+            },
+            "controlID": "C-0005",
+            "name": "API server insecure port is enabled",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 9
+          },
+          "C-0009": {
+            "statusInfo": {
+              "status": "failed"
+            },
+            "controlID": "C-0009",
+            "name": "Resource limits",
+            "status": "failed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 1,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 100,
+            "complianceScore": 0,
+            "scoreFactor": 7
+          },
+          "C-0012": {
+            "statusInfo": {
+              "status": "passed"
+            },
+            "controlID": "C-0012",
+            "name": "Applications credentials in configuration files",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 1,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 8
+          },
+          "C-0013": {
+            "statusInfo": {
+              "status": "failed"
+            },
+            "controlID": "C-0013",
+            "name": "Non-root containers",
+            "status": "failed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 1,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 100,
+            "complianceScore": 0,
+            "scoreFactor": 6
+          },
+          "C-0016": {
+            "statusInfo": {
+              "status": "failed"
+            },
+            "controlID": "C-0016",
+            "name": "Allow privilege escalation",
+            "status": "failed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 1,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 100,
+            "complianceScore": 0,
+            "scoreFactor": 6
+          },
+          "C-0017": {
+            "statusInfo": {
+              "status": "failed"
+            },
+            "controlID": "C-0017",
+            "name": "Immutable container filesystem",
+            "status": "failed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 1,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 100,
+            "complianceScore": 0,
+            "scoreFactor": 3
+          },
+          "C-0030": {
+            "statusInfo": {
+              "status": "failed"
+            },
+            "controlID": "C-0030",
+            "name": "Ingress and Egress blocked",
+            "status": "failed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 1,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 100,
+            "complianceScore": 0,
+            "scoreFactor": 6
+          },
+          "C-0034": {
+            "statusInfo": {
+              "status": "passed"
+            },
+            "controlID": "C-0034",
+            "name": "Automatic mapping of service account",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 1,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 6
+          },
+          "C-0035": {
+            "statusInfo": {
+              "status": "passed",
+              "subStatus": "irrelevant"
+            },
+            "controlID": "C-0035",
+            "name": "Cluster-admin binding",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 6
+          },
+          "C-0038": {
+            "statusInfo": {
+              "status": "passed"
+            },
+            "controlID": "C-0038",
+            "name": "Host PID/IPC privileges",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 1,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 7
+          },
+          "C-0041": {
+            "statusInfo": {
+              "status": "passed"
+            },
+            "controlID": "C-0041",
+            "name": "HostNetwork access",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 1,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 7
+          },
+          "C-0044": {
+            "statusInfo": {
+              "status": "passed"
+            },
+            "controlID": "C-0044",
+            "name": "Container hostPort",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 1,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 4
+          },
+          "C-0046": {
+            "statusInfo": {
+              "status": "passed"
+            },
+            "controlID": "C-0046",
+            "name": "Insecure capabilities",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 1,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 7
+          },
+          "C-0054": {
+            "statusInfo": {
+              "status": "passed",
+              "subStatus": "irrelevant"
+            },
+            "controlID": "C-0054",
+            "name": "Cluster internal networking",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 4
+          },
+          "C-0055": {
+            "statusInfo": {
+              "status": "failed"
+            },
+            "controlID": "C-0055",
+            "name": "Linux hardening",
+            "status": "failed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 1,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 100,
+            "complianceScore": 0,
+            "scoreFactor": 4
+          },
+          "C-0057": {
+            "statusInfo": {
+              "status": "passed"
+            },
+            "controlID": "C-0057",
+            "name": "Privileged container",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 1,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 8
+          },
+          "C-0058": {
+            "statusInfo": {
+              "status": "passed",
+              "subStatus": "irrelevant"
+            },
+            "controlID": "C-0058",
+            "name": "CVE-2021-25741 - Using symlink for arbitrary host file system access.",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 6
+          },
+          "C-0059": {
+            "statusInfo": {
+              "status": "passed",
+              "subStatus": "irrelevant"
+            },
+            "controlID": "C-0059",
+            "name": "CVE-2021-25742-nginx-ingress-snippet-annotation-vulnerability",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 8
+          },
+          "C-0066": {
+            "statusInfo": {
+              "status": "passed",
+              "subStatus": "irrelevant"
+            },
+            "controlID": "C-0066",
+            "name": "Secret/ETCD encryption enabled",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 6
+          },
+          "C-0067": {
+            "statusInfo": {
+              "status": "passed",
+              "subStatus": "irrelevant"
+            },
+            "controlID": "C-0067",
+            "name": "Audit logs enabled",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 5
+          },
+          "C-0068": {
+            "statusInfo": {
+              "status": "passed",
+              "subStatus": "irrelevant"
+            },
+            "controlID": "C-0068",
+            "name": "PSP enabled",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 1
+          },
+          "C-0069": {
+            "statusInfo": {
+              "status": "passed",
+              "subStatus": "irrelevant"
+            },
+            "controlID": "C-0069",
+            "name": "Disable anonymous access to Kubelet service",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 10
+          },
+          "C-0070": {
+            "statusInfo": {
+              "status": "passed",
+              "subStatus": "irrelevant"
+            },
+            "controlID": "C-0070",
+            "name": "Enforce Kubelet client TLS authentication",
+            "status": "passed",
+            "resourceIDs": {},
+            "ResourceCounters": {
+              "passedResources": 0,
+              "failedResources": 0,
+              "skippedResources": 0,
+              "excludedResources": 0
+            },
+            "subStatusCounters": {
+              "ignoredResources": 0,
+              "acknowledgedResources": 0
+            },
+            "score": 0,
+            "complianceScore": 100,
+            "scoreFactor": 9
+          }
+        },
+        "name": "NSA",
+        "status": "failed",
+        "version": "",
+        "ResourceCounters": {
+          "passedResources": 0,
+          "failedResources": 1,
+          "skippedResources": 0,
+          "excludedResources": 0
+        },
+        "score": 40.50633,
+        "complianceScore": 75
+      }
+    ],
+    "resourcesSeverityCounters": {
+      "criticalSeverity": 0,
+      "highSeverity": 1,
+      "mediumSeverity": 4,
+      "lowSeverity": 1
+    },
+    "controlsSeverityCounters": {
+      "criticalSeverity": 0,
+      "highSeverity": 1,
+      "mediumSeverity": 4,
+      "lowSeverity": 1
+    },
+    "ResourceCounters": {
+      "passedResources": 0,
+      "failedResources": 1,
+      "skippedResources": 0,
+      "excludedResources": 0
+    },
+    "vulnerabilities": {
+      "mapsSeverityToSummary": {},
+      "CVEs": [],
+      "packageScores": {},
+      "images": null
+    },
+    "score": 40.50633,
+    "complianceScore": 75
+  },
+  "attributes": null,
+  "metadata": {
+    "targetMetadata": {
+      "gitRepoContextMetadata": {
+        "provider": "none",
+        "repo": "file@/fixtures/pod.yaml",
+        "owner": "Linux",
+        "branch": "none",
+        "defaultBranch": "none",
+        "lastCommit": {
+          "date": "0001-01-01T00:00:00Z"
+        },
+        "localRootPath": "/fixtures/pod.yaml"
+      },
+      "fileContextMetadata": {
+        "filePath": "/fixtures/pod.yaml",
+        "hostName": "Linux"
+      }
+    },
+    "clusterMetadata": {},
+    "scanMetadata": {
+      "targetType": "Framework",
+      "kubescapeVersion": "dev",
+      "formatVersion": "v2",
+      "controlsInputs": "/repo/core/cautils/getter/testdata/controls-inputs.json",
+      "formats": [
+        "json"
+      ],
+      "targetNames": [
+        "NSA"
+      ],
+      "scanningTarget": 1
+    }
+  },
+  "namespaceSummaries": [
+    {
+      "namespace": "fixtures",
+      "complianceScore": 75,
+      "nonCompliantControls": 6,
+      "totalControls": 24,
+      "resourceCount": 1
+    }
+  ],
+  "results": [
+    {
+      "resourceID": "path=2282957127/api=/v1/fixtures/Pod/attest-fixture",
+      "controls": [
+        {
+          "controlID": "C-0009",
+          "name": "Resource limits",
+          "status": {
+            "status": "failed"
+          },
+          "rules": [
+            {
+              "name": "resource-policies",
+              "status": "failed",
+              "subStatus": "",
+              "paths": [
+                {
+                  "resourceID": "path=2282957127/api=/v1/fixtures/Pod/attest-fixture",
+                  "fixPath": {
+                    "path": "spec.containers[0].resources.limits.cpu",
+                    "value": "YOUR_VALUE"
+                  }
+                },
+                {
+                  "resourceID": "path=2282957127/api=/v1/fixtures/Pod/attest-fixture",
+                  "fixPath": {
+                    "path": "spec.containers[0].resources.limits.memory",
+                    "value": "YOUR_VALUE"
+                  }
+                }
+              ]
+            }
+          ],
+          "severity": "High"
+        },
+        {
+          "controlID": "C-0012",
+          "name": "Applications credentials in configuration files",
+          "status": {
+            "status": "passed"
+          },
+          "rules": [
+            {
+              "controlConfigurations": {
+                "sensitiveKeyNames": [
+                  "aws_access_key_id",
+                  "aws_secret_access_key",
+                  "azure_batchai_storage_account",
+                  "azure_batchai_storage_key",
+                  "azure_batch_account",
+                  "azure_batch_key",
+                  "secret",
+                  "key",
+                  "password",
+                  "pwd",
+                  "token",
+                  "jwt",
+                  "bearer",
+                  "credential"
+                ],
+                "sensitiveValuesAllowed": []
+              },
+              "name": "rule-credentials-in-env-var",
+              "status": "passed",
+              "subStatus": ""
+            }
+          ],
+          "severity": "High"
+        },
+        {
+          "controlID": "C-0013",
+          "name": "Non-root containers",
+          "status": {
+            "status": "failed"
+          },
+          "rules": [
+            {
+              "name": "non-root-containers",
+              "status": "failed",
+              "subStatus": "",
+              "paths": [
+                {
+                  "resourceID": "path=2282957127/api=/v1/fixtures/Pod/attest-fixture",
+                  "fixPath": {
+                    "path": "spec.containers[0].securityContext.runAsNonRoot",
+                    "value": "true"
+                  }
+                },
+                {
+                  "resourceID": "path=2282957127/api=/v1/fixtures/Pod/attest-fixture",
+                  "fixPath": {
+                    "path": "spec.containers[0].securityContext.allowPrivilegeEscalation",
+                    "value": "false"
+                  }
+                }
+              ]
+            }
+          ],
+          "severity": "Medium"
+        },
+        {
+          "controlID": "C-0016",
+          "name": "Allow privilege escalation",
+          "status": {
+            "status": "failed"
+          },
+          "rules": [
+            {
+              "name": "rule-allow-privilege-escalation",
+              "status": "failed",
+              "subStatus": "",
+              "paths": [
+                {
+                  "resourceID": "path=2282957127/api=/v1/fixtures/Pod/attest-fixture",
+                  "fixPath": {
+                    "path": "spec.containers[0].securityContext.allowPrivilegeEscalation",
+                    "value": "false"
+                  }
+                }
+              ]
+            }
+          ],
+          "severity": "Medium"
+        },
+        {
+          "controlID": "C-0017",
+          "name": "Immutable container filesystem",
+          "status": {
+            "status": "failed"
+          },
+          "rules": [
+            {
+              "name": "immutable-container-filesystem",
+              "status": "failed",
+              "subStatus": "",
+              "paths": [
+                {
+                  "resourceID": "path=2282957127/api=/v1/fixtures/Pod/attest-fixture",
+                  "fixPath": {
+                    "path": "spec.containers[0].securityContext.readOnlyRootFilesystem",
+                    "value": "true"
+                  }
+                }
+              ]
+            }
+          ],
+          "severity": "Low"
+        },
+        {
+          "controlID": "C-0030",
+          "name": "Ingress and Egress blocked",
+          "status": {
+            "status": "failed"
+          },
+          "rules": [
+            {
+              "name": "ingress-and-egress-blocked",
+              "status": "failed",
+              "subStatus": ""
+            }
+          ],
+          "severity": "Medium"
+        },
+        {
+          "controlID": "C-0034",
+          "name": "Automatic mapping of service account",
+          "status": {
+            "status": "passed"
+          },
+          "rules": [
+            {
+              "name": "automount-service-account",
+              "status": "passed",
+              "subStatus": ""
+            }
+          ],
+          "severity": "Medium"
+        },
+        {
+          "controlID": "C-0038",
+          "name": "Host PID/IPC privileges",
+          "status": {
+            "status": "passed"
+          },
+          "rules": [
+            {
+              "name": "host-pid-ipc-privileges",
+              "status": "passed",
+              "subStatus": ""
+            }
+          ],
+          "severity": "High"
+        },
+        {
+          "controlID": "C-0041",
+          "name": "HostNetwork access",
+          "status": {
+            "status": "passed"
+          },
+          "rules": [
+            {
+              "name": "host-network-access",
+              "status": "passed",
+              "subStatus": ""
+            }
+          ],
+          "severity": "High"
+        },
+        {
+          "controlID": "C-0044",
+          "name": "Container hostPort",
+          "status": {
+            "status": "passed"
+          },
+          "rules": [
+            {
+              "name": "container-hostPort",
+              "status": "passed",
+              "subStatus": ""
+            }
+          ],
+          "severity": "Medium"
+        },
+        {
+          "controlID": "C-0046",
+          "name": "Insecure capabilities",
+          "status": {
+            "status": "passed"
+          },
+          "rules": [
+            {
+              "controlConfigurations": {
+                "insecureCapabilities": [
+                  "SETPCAP",
+                  "NET_ADMIN",
+                  "NET_RAW",
+                  "SYS_MODULE",
+                  "SYS_RAWIO",
+                  "SYS_PTRACE",
+                  "SYS_ADMIN",
+                  "SYS_BOOT",
+                  "MAC_OVERRIDE",
+                  "MAC_ADMIN",
+                  "PERFMON",
+                  "ALL",
+                  "BPF"
+                ]
+              },
+              "name": "insecure-capabilities",
+              "status": "passed",
+              "subStatus": ""
+            }
+          ],
+          "severity": "High"
+        },
+        {
+          "controlID": "C-0055",
+          "name": "Linux hardening",
+          "status": {
+            "status": "failed"
+          },
+          "rules": [
+            {
+              "name": "linux-hardening",
+              "status": "failed",
+              "subStatus": "",
+              "paths": [
+                {
+                  "resourceID": "path=2282957127/api=/v1/fixtures/Pod/attest-fixture",
+                  "fixPath": {
+                    "path": "spec.containers[0].securityContext.seccompProfile",
+                    "value": "YOUR_VALUE"
+                  }
+                },
+                {
+                  "resourceID": "path=2282957127/api=/v1/fixtures/Pod/attest-fixture",
+                  "fixPath": {
+                    "path": "spec.containers[0].securityContext.seLinuxOptions",
+                    "value": "YOUR_VALUE"
+                  }
+                },
+                {
+                  "resourceID": "path=2282957127/api=/v1/fixtures/Pod/attest-fixture",
+                  "fixPath": {
+                    "path": "spec.containers[0].securityContext.capabilities.drop[0]",
+                    "value": "YOUR_VALUE"
+                  }
+                }
+              ]
+            }
+          ],
+          "severity": "Medium"
+        },
+        {
+          "controlID": "C-0057",
+          "name": "Privileged container",
+          "status": {
+            "status": "passed"
+          },
+          "rules": [
+            {
+              "name": "rule-privilege-escalation",
+              "status": "passed",
+              "subStatus": ""
+            }
+          ],
+          "severity": "High"
+        }
+      ]
+    }
+  ],
+  "resources": [
+    {
+      "resourceID": "path=2282957127/api=/v1/fixtures/Pod/attest-fixture",
+      "object": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "attest-fixture",
+          "namespace": "fixtures"
+        },
+        "sourcePath": "pod.yaml:0",
+        "spec": {
+          "containers": [
+            {
+              "name": "fixture",
+              "image": "example.invalid/fixture:1",
+              "resources": {}
+            }
+          ]
+        }
+      },
+      "source": {
+        "path": "/fixtures",
+        "relativePath": "pod.yaml",
+        "fileType": "YAML",
+        "lastCommit": {
+          "date": "0001-01-01T00:00:00Z"
+        }
+      }
+    }
+  ]
+}

@@ -238,3 +238,30 @@ func TestVerifyRejectsOversizedAttestation(t *testing.T) {
 	assert.Contains(t, err.Error(), "attestation")
 	assert.Contains(t, err.Error(), "above the 100 byte limit")
 }
+
+func TestAttestCapturedReports(t *testing.T) {
+	for _, tc := range []struct {
+		file string
+		kind string
+	}{
+		{"posture-v1.json", "posture"},
+		{"posture-v2.json", "posture"},
+		{"empty-image.json", "vulnerability"},
+		{"multi-image.json", "vulnerability"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			dir := t.TempDir()
+			privPath, pubPath := writeKeyPair(t, dir)
+			source, err := os.ReadFile(filepath.Join("testdata", "reports", tc.file))
+			require.NoError(t, err)
+			reportPath := writeReport(t, dir, string(source))
+			out, err := runCommand(t, GetAttestCommand(""), reportPath, "--key", privPath)
+			require.NoError(t, err)
+			require.Contains(t, out, "Wrote attestation")
+			out, err = runCommand(t, GetVerifyCommand(), reportPath, "--key", pubPath)
+			require.NoError(t, err)
+			require.Contains(t, out, "kind "+tc.kind)
+			t.Logf("%s verified as %s", tc.file, tc.kind)
+		})
+	}
+}
