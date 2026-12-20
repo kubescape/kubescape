@@ -847,7 +847,11 @@ Its control is reported as not evaluated, with the error as the reason, and
 the coverage score drops. To fail the run whenever any control could not be
 evaluated, pass `--fail-coverage-below 100`: the report is still written. This
 is stricter than failing on rule errors alone, since every penalty above and
-every timed-out control also take the score below 100.
+every timed-out control also take the score below 100. An applicable CEL
+validation that cannot run without Namespace data also keeps that control
+from counting as fully evaluated. Independent findings are still reported,
+and the JSON report lists the affected IDs in
+`scanCoverage.missingNamespaceControls`.
 
 ### Scan coverage reporting across output formats
 
