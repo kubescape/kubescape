@@ -824,16 +824,6 @@ func assistedRemediationPaths(control *resourcesresults.ResourceAssociatedContro
 	return deduplicatePaths(paths)
 }
 
-// deletePathsWithCurrentValues is deletePathsToString with " (current: <value>)"
-// appended to each delete path that resolves against the resource's object.
-//
-// Redaction follows the rest of the evidence output. A path that is sensitive
-// by name shows redactedValue, but only when it resolves: an absent field has
-// no value to hide, and "[redacted]" on it would claim one. Any other path is
-// read with extractRedactedValueAtPath, so a delete path that selects an
-// object or list (a whole securityContext, say) has its credential-shaped
-// descendants masked rather than printed. A path that does not resolve is
-// marked unresolvedValue (see evidenceSuffix).
 // evidencePathsForField extracts the path selected by getPath for each rule in
 // control and appends evidenceSuffix, lazily normalizing resource.GetObject()
 // at most once when a non-empty path is encountered.
@@ -854,11 +844,6 @@ func evidencePathsForField(control *resourcesresults.ResourceAssociatedControl, 
 		}
 	}
 	return paths, obj, normalized
-}
-
-func deletePathsWithCurrentValues(control *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, showSecrets bool, preserved map[string]string) []string {
-	paths, _, _ := evidencePathsForField(control, resource, func(p armotypes.PosturePaths) string { return p.DeletePath }, showSecrets, preserved, nil, false)
-	return paths
 }
 
 // currentValueSuffix returns " (current: <value>)" for path, or "" when the
