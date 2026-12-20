@@ -1308,7 +1308,9 @@ func looksRandom(text string) bool {
 }
 
 func looksLikeCiphertextEnvelope(matched string) bool {
-	matched = strings.TrimSuffix(matched, "]")
+	if strings.HasSuffix(matched, "]") {
+		return true
+	}
 	nonce, body, _ := strings.Cut(matched, ",")
 	return !lettersOnly.MatchString(nonce) || looksLikeRandomNonce(nonce) || looksRandom(body)
 }
@@ -1348,11 +1350,13 @@ func compactReportEnvelope(text string) string {
 // recognized when line breaks, or spaces around the comma, were added to it,
 // since text has spaces between its words. With a space next to the comma, the
 // nonce must either contain a character that is not a letter or use random-like
-// casing. Values with a damaged nonce or body can still look like plain text,
-// and an all-letter nonce in a single case or a camelCase-shaped nonce with up
-// to four lower-to-upper transitions can still read as a word. A split nonce
-// of the exact encoded length can also match when the comma directly joins it
-// to a short body.
+// casing. A complete wrapped envelope ending in a closing bracket is always
+// rejected, even when its nonce and body look like words after whitespace
+// normalization. Values with a damaged nonce or body can still look like plain
+// text, and an all-letter nonce in a single case or a camelCase-shaped nonce
+// with up to four lower-to-upper transitions can still read as a word. A split
+// nonce of the exact encoded length can also match when the comma directly
+// joins it to a short body.
 func isBareMarker(tail string) bool {
 	if tail == "" {
 		return true

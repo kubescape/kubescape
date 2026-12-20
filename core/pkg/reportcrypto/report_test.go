@@ -316,6 +316,11 @@ func TestDecryptReportRejectsLeftoverCiphertext(t *testing.T) {
 			value: "ENC[AES256_GCM, rQvtEsmWkJdnqbPa, Zm9v",
 		},
 		{
+			name:  "wrapped complete envelope with word-like nonce and body",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, abcdefghijklmnop,abcdefghijkl mnopqrstuvwxyz==]",
+		},
+		{
 			name:  "truncated ciphertext with a tab in the nonce",
 			field: "futureEncryptedField",
 			value: "ENC[AES256_GCM, q83vEj\tRWeJCrze8B,Zm9",
@@ -1255,6 +1260,8 @@ func TestHasReportCiphertextRejectsDamagedValuesAfterPlainText(t *testing.T) {
 		{"all-letter nonce with spaces around the comma", " qRxvEjRWeJCrzeKB , Zm9v"},
 		{"random camel-shaped all-letter nonce with a spaced comma", " rQvtEsmWkJdnqbPa, Zm9v"},
 		{"space-wrapped ciphertext", " " + nonce + ",Zm9v YmFyMTIzNDU2Nzg5MGFiY2RlZg==]"},
+		{"wrapped envelope with word-like nonce and body", " abcdefghijklmnop,abcdefghijkl mnopqrstuvwxyz==]"},
+		{"spaced wrapped envelope with word-like nonce and body", " abcdefghijklmnop, abcdefghijkl mnopqrstuvwxyz==]"},
 		{"space-wrapped ciphertext with trailing text", " abcdefghijklmnop,Zm9v YmFyMTIzNDU2Nzg5MGFiY2RlZg==]" + strings.Repeat("x", 200)},
 		{"wrapped and cut off, lowercase nonce", "\nabcdefgh\nijklmnop,Zm9v"},
 		{"wrapped and cut off in the ciphertext", wrapped(nonce+",Zm9v", 4)},

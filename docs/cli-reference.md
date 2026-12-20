@@ -1869,9 +1869,12 @@ removed, so prose such as `internationalize, localization teams publish
 updates` stays text, while ciphertext wrapped at spaces is still detected from
 its random-looking nonce. Without a complete authentication tag, plaintext
 with the same shape can be rejected and more heavily damaged values can be kept
-as text. In particular, an all-letter nonce in a single case, or a
+as text. A complete wrapped envelope ending in a closing bracket is always
+rejected, even when its nonce and body look like words after whitespace
+normalization. In particular, an all-letter nonce in a single case, or a
 camelCase-shaped nonce with up to four lower-to-upper case changes, can still
-read as a word. Ciphertext directly after the marker still fails decryption.
+read as a word when the value is truncated or unclosed. Ciphertext directly
+after the marker still fails decryption.
 These rules apply to fields the command does not restore. In a field it does
 restore, such as an error or reason in `scanCoverage`, text with the marker can
 still make decryption fail.
