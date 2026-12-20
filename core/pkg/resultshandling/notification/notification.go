@@ -35,9 +35,6 @@ func NewClient(timeout time.Duration) *http.Client {
 }
 
 func validEndpointPort(u *url.URL) bool {
-	if strings.HasSuffix(u.Host, ":") {
-		return false
-	}
 	port := u.Port()
 	if port == "" {
 		return true
