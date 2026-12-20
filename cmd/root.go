@@ -75,10 +75,11 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 			// First: a command that speaks a protocol on standard output must not
 			// have anything else written there, and the logger is made below.
 			// Registry discovery writes only image references to stdout.
-			// Preserve the output writer before routing diagnostics to stderr.
+			// Scope initialization diagnostics to stderr and restore stdout on return.
 			if cmd.Name() == "image" && cmd.Parent() != nil && cmd.Parent().Name() == "scan" {
 				if listOnly, err := cmd.Flags().GetBool("list-only"); err == nil && listOnly {
-					cmd.SetOut(cmd.OutOrStdout())
+					originalStdout := os.Stdout
+					defer func() { os.Stdout = originalStdout }()
 					os.Stdout = os.Stderr
 				}
 			}

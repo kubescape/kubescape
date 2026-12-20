@@ -70,6 +70,22 @@ func TestRegistryListOnly(t *testing.T) {
 			wantOutput: `["ghcr.io/acme/backend:latest","ghcr.io/acme/backend:v1.0","ghcr.io/acme/backend:v2.0"]`,
 		},
 		{
+			name: "uppercase_json_format",
+			args: []string{
+				"--registry", "ghcr", "--org", "acme",
+				"--list-only", "--format", "JSON",
+			},
+			wantOutput: `["ghcr.io/acme/backend:latest","ghcr.io/acme/backend:v1.0","ghcr.io/acme/backend:v2.0"]`,
+		},
+		{
+			name: "spaced_json_format",
+			args: []string{
+				"--registry", "ghcr", "--org", "acme",
+				"--list-only", "--format", " JSON ",
+			},
+			wantOutput: `["ghcr.io/acme/backend:latest","ghcr.io/acme/backend:v1.0","ghcr.io/acme/backend:v2.0"]`,
+		},
+		{
 			name:       "tag_filter",
 			args:       []string{"--registry", "ghcr", "--org", "acme", "--list-only", "--tag-filter", "v2.*"},
 			wantOutput: "ghcr.io/acme/backend:v2.0\n",

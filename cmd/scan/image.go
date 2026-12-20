@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"slices"
@@ -69,6 +70,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 		Example: imageExample,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if listOnly {
+				scanInfo.Format = strings.ToLower(strings.TrimSpace(scanInfo.Format))
 				if err := validateRegistryListOnly(cmd, args, registryProvider, scanInfo.Format); err != nil {
 					return err
 				}
@@ -79,6 +81,14 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			return validateImageCmdInputs(args, registryProvider, registryOrg, registryUser, registryURL, allowHTTPRegistry)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			listOutput := cmd.OutOrStdout()
+
+			if listOnly {
+				originalStdout := os.Stdout
+				defer func() { os.Stdout = originalStdout }()
+				os.Stdout = os.Stderr
+			}
+
 			if ks == nil {
 				return errors.New("uninitialized kubescape interface")
 			}
@@ -272,7 +282,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			}
 
 			if listOnly {
-				return writeRegistryImageList(cmd, scanInfo.Format, images)
+				return writeRegistryImageList(listOutput, scanInfo.Format, images)
 			}
 
 			imgScanInfo := &metav1.ImageScanInfo{
@@ -368,16 +378,16 @@ func validateRegistryListOnly(cmd *cobra.Command, args []string, provider, forma
 	return nil
 }
 
-func writeRegistryImageList(cmd *cobra.Command, format string, images []string) error {
+func writeRegistryImageList(out io.Writer, format string, images []string) error {
 	slices.Sort(images)
 	images = slices.Compact(images)
 
 	if format == "json" {
-		return json.NewEncoder(cmd.OutOrStdout()).Encode(images)
+		return json.NewEncoder(out).Encode(images)
 	}
 
 	for _, image := range images {
-		if _, err := fmt.Fprintln(cmd.OutOrStdout(), image); err != nil {
+		if _, err := fmt.Fprintln(out, image); err != nil {
 			return err
 		}
 	}
