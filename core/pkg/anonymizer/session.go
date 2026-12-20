@@ -1215,19 +1215,15 @@ func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy 
 
 	labels := bw.GetLabels()
 
-	// A pod template usually repeats the same labels, and the report includes
-	// the resource object, so transform the selected keys there too. A Pod
-	// keeps its labels in metadata only, which is already covered.
-	// The workload selector repeats them as well, and transforming it with the
-	// same transformer keeps it matching the pod template.
-	var template *workloadinterface.Workload
-	var podLabels map[string]string
-	var matchLabels map[string]any
+	// A pod template and the workload selector usually repeat the same labels,
+	// and the report includes the resource object, so transform the selected
+	// keys there too. Transforming the selector with the same transformer
+	// keeps it matching the template.
+	var podLabels, matchLabels map[string]any
 	var matchExpressions []any
-	if object := bw.GetObject(); object != nil && len(workloadinterface.PodMetadata(bw.GetKind())) > 1 {
-		template = workloadinterface.NewWorkloadObj(object)
-		podLabels = template.GetPodLabels()
-		matchLabels, matchExpressions = workloadSelector(object, bw.GetKind())
+	if object := bw.GetObject(); object != nil {
+		podLabels = reportcrypto.PodTemplateLabels(object, bw.GetKind())
+		matchLabels, matchExpressions = reportcrypto.WorkloadSelector(object, bw.GetKind())
 	}
 
 	if len(labels) == 0 && len(podLabels) == 0 && len(matchLabels) == 0 && len(matchExpressions) == 0 {
@@ -1259,19 +1255,14 @@ func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy 
 				transformedValue,
 			)
 		}
-		if val, exists := podLabels[key]; exists && val != "" {
-			transformedValue, err := transformValue(transformer, "lbl", val)
-			if err != nil {
-				return err
+		for _, copies := range []map[string]any{podLabels, matchLabels} {
+			if val, ok := copies[key].(string); ok && val != "" {
+				transformedValue, err := transformValue(transformer, "lbl", val)
+				if err != nil {
+					return err
+				}
+				copies[key] = transformedValue
 			}
-			template.SetPodLabel(key, transformedValue)
-		}
-		if val, ok := matchLabels[key].(string); ok && val != "" {
-			transformedValue, err := transformValue(transformer, "lbl", val)
-			if err != nil {
-				return err
-			}
-			matchLabels[key] = transformedValue
 		}
 		if err := transformSelectorExpressionValues(matchExpressions, key, transformer); err != nil {
 			return err
@@ -1307,26 +1298,6 @@ func transformSelectorExpressionValues(matchExpressions []any, key string, trans
 		}
 	}
 	return nil
-}
-
-// workloadSelector returns the matchLabels and matchExpressions of the selector
-// of a workload with a pod template: spec.selector, or
-// spec.jobTemplate.spec.selector for a CronJob. Changes to them change the
-// object.
-func workloadSelector(object map[string]any, kind string) (matchLabels map[string]any, matchExpressions []any) {
-	podMetadata := workloadinterface.PodMetadata(kind)
-	if len(podMetadata) < 3 {
-		return nil, nil
-	}
-	path := append(append([]string{}, podMetadata[:len(podMetadata)-2]...), "selector")
-	value, ok := workloadinterface.InspectWorkload(object, path...)
-	if !ok {
-		return nil, nil
-	}
-	selector, _ := value.(map[string]any)
-	matchLabels, _ = selector["matchLabels"].(map[string]any)
-	matchExpressions, _ = selector["matchExpressions"].([]any)
-	return matchLabels, matchExpressions
 }
 
 // transformResourceAnnotations applies the supplied Transformer to

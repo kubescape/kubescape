@@ -82,7 +82,7 @@ func TestTransformResourceLabels_DuplicateKeys(t *testing.T) {
 
 		v, _ := workloadinterface.InspectWorkload(object, "spec", "selector", "matchLabels", "team")
 		for name, value := range map[string]string{"matchLabels": v.(string), "matchExpressions": expressionValues(t, object, 0)[0].(string)} {
-			plain, err := reportcrypto.DecryptString(value, dek)
+			plain, err := reportcrypto.UnboundReportKey(dek).DecryptString(value)
 			require.NoError(t, err, name)
 			assert.Equal(t, "payments", plain, "%s is encrypted once", name)
 		}

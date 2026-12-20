@@ -22,7 +22,7 @@ import (
 // holds the resource as a LocalWorkload, with the given --labels-to-copy.
 func localLabelsSession(t *testing.T, labelsToCopy ...string) (*resultshandling.ResultsHandler, string) {
 	t.Helper()
-	local := localworkload.NewLocalWorkload(map[string]any{
+	return localSession(t, map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
 		"sourcePath": "/workspace/manifests/shop.yaml",
@@ -43,7 +43,14 @@ func localLabelsSession(t *testing.T, labelsToCopy ...string) (*resultshandling.
 				"metadata": map[string]any{"labels": map[string]any{"team": "payments"}},
 			},
 		},
-	})
+	}, labelsToCopy...)
+}
+
+// localSession is a scan of one resource loaded from a file, with the given
+// --labels-to-copy.
+func localSession(t *testing.T, object map[string]any, labelsToCopy ...string) (*resultshandling.ResultsHandler, string) {
+	t.Helper()
+	local := localworkload.NewLocalWorkload(object)
 	require.NotNil(t, local)
 	id := local.GetID()
 	result := resourcesresults.Result{
@@ -132,4 +139,60 @@ func testEncryptedReportRoundTrip(t *testing.T, labelsToCopy []string) {
 	expressions := selector["matchExpressions"].([]any)
 	assert.Equal(t, []any{"payments"}, expressions[0].(map[string]any)["values"], "decryption restores the In values")
 	assert.Equal(t, []any{"payments-legacy"}, expressions[1].(map[string]any)["values"], "decryption restores the NotIn values")
+}
+
+// The selector of a ReplicationController is a plain label map. --hide and
+// --encrypt must protect the copied label there too, and decryption must
+// restore it.
+func TestReportsProtectCopiedLabelsOfReplicationControllerSelectors(t *testing.T) {
+	const masterKey = "01234567890123456789012345678901"
+	replicationController := func() map[string]any {
+		return map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ReplicationController",
+			"metadata":   map[string]any{"name": "shop", "namespace": "default", "labels": map[string]any{"team": "payments"}},
+			"spec": map[string]any{
+				"selector": map[string]any{"team": "payments"},
+				"template": map[string]any{
+					"metadata": map[string]any{"labels": map[string]any{"team": "payments"}},
+				},
+			},
+		}
+	}
+	specOf := func(t *testing.T, reportJSON []byte) map[string]any {
+		t.Helper()
+		var report map[string]any
+		require.NoError(t, json.Unmarshal(reportJSON, &report))
+		object := report["resources"].([]any)[0].(map[string]any)["object"].(map[string]any)
+		return object["spec"].(map[string]any)
+	}
+
+	t.Run("hide", func(t *testing.T) {
+		handler, _ := localSession(t, replicationController(), "team")
+		require.NoError(t, anonymizer.Apply(handler))
+		hiddenJSON, err := handler.ToJson()
+		require.NoError(t, err)
+		assert.NotContains(t, string(hiddenJSON), "payments")
+		spec := specOf(t, hiddenJSON)
+		selectorTeam := spec["selector"].(map[string]any)["team"]
+		templateTeam := spec["template"].(map[string]any)["metadata"].(map[string]any)["labels"].(map[string]any)["team"]
+		t.Logf("hidden selector team=%v, template team=%v", selectorTeam, templateTeam)
+		assert.Equal(t, templateTeam, selectorTeam, "the hidden selector still matches the hidden template")
+	})
+
+	t.Run("encrypt", func(t *testing.T) {
+		handler, _ := localSession(t, replicationController(), "team")
+		dek, err := reportcrypto.GenerateDEK()
+		require.NoError(t, err)
+		require.NoError(t, anonymizer.ApplyEncrypted(handler, dek, []byte(masterKey)))
+		encryptedJSON, err := handler.ToJson()
+		require.NoError(t, err)
+		assert.NotContains(t, string(encryptedJSON), "payments")
+
+		decryptedJSON, err := reportcrypto.DecryptReport(encryptedJSON, []byte(masterKey))
+		require.NoError(t, err)
+		spec := specOf(t, decryptedJSON)
+		assert.Equal(t, "payments", spec["selector"].(map[string]any)["team"], "decryption restores the selector")
+		assert.Equal(t, "payments", spec["template"].(map[string]any)["metadata"].(map[string]any)["labels"].(map[string]any)["team"])
+	})
 }

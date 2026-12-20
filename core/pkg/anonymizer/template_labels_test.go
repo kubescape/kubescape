@@ -52,6 +52,36 @@ func TestTransformResourceLabels_PodTemplates(t *testing.T) {
 			templatePath: []string{"spec", "jobTemplate", "spec", "template", "metadata", "labels"},
 			selectorPath: []string{"spec", "jobTemplate", "spec", "selector", "matchLabels"},
 		},
+		{
+			// The selector of a ReplicationController is a plain label map.
+			name: "ReplicationController",
+			object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ReplicationController",
+				"metadata":   map[string]any{"name": "shop", "labels": map[string]any{"team": "payments"}},
+				"spec": map[string]any{
+					"selector": map[string]any{"team": "payments", "tier": "web"},
+					"template": map[string]any{
+						"metadata": map[string]any{"labels": map[string]any{"team": "payments", "tier": "web"}},
+					},
+				},
+			},
+			templatePath: []string{"spec", "template", "metadata", "labels"},
+			selectorPath: []string{"spec", "selector"},
+		},
+		{
+			// A PodTemplate has its template at the top level and no selector.
+			name: "PodTemplate",
+			object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "PodTemplate",
+				"metadata":   map[string]any{"name": "shop", "labels": map[string]any{"team": "payments"}},
+				"template": map[string]any{
+					"metadata": map[string]any{"labels": map[string]any{"team": "payments", "tier": "web"}},
+				},
+			},
+			templatePath: []string{"template", "metadata", "labels"},
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -65,15 +95,18 @@ func TestTransformResourceLabels_PodTemplates(t *testing.T) {
 			templateLabels := v.(map[string]any)
 			t.Logf("%s: metadata team=%s, pod template team=%v tier=%v", c.name, team, templateLabels["team"], templateLabels["tier"])
 
+			assert.Contains(t, team, "lbl-")
+			assert.Equal(t, team, templateLabels["team"], "the pod template gets the same pseudonym")
+			assert.Equal(t, "web", templateLabels["tier"], "labels that are not copied are left alone")
+
+			if c.selectorPath == nil {
+				return
+			}
 			v, ok = workloadinterface.InspectWorkload(c.object, c.selectorPath...)
 			require.True(t, ok)
 			selector := v.(map[string]any)
 			t.Logf("%s: selector team=%v tier=%v", c.name, selector["team"], selector["tier"])
-
-			assert.Contains(t, team, "lbl-")
-			assert.Equal(t, team, templateLabels["team"], "the pod template gets the same pseudonym")
 			assert.Equal(t, team, selector["team"], "the selector gets the same pseudonym, so it still matches the template")
-			assert.Equal(t, "web", templateLabels["tier"], "labels that are not copied are left alone")
 			assert.Equal(t, "web", selector["tier"], "selector labels that are not copied are left alone")
 		})
 	}
