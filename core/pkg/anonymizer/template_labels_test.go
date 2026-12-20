@@ -90,7 +90,7 @@ func TestTransformResourceLabels_PodTemplates(t *testing.T) {
 			require.NoError(t, transformResourceLabels(workload, []string{"team"}, transformer))
 
 			team := workload.GetLabels()["team"]
-			v, ok := workloadinterface.InspectWorkload(c.object, c.templatePath...)
+			v, ok := workloadinterface.InspectMap(c.object, c.templatePath...)
 			require.True(t, ok)
 			templateLabels := v.(map[string]any)
 			t.Logf("%s: metadata team=%s, pod template team=%v tier=%v", c.name, team, templateLabels["team"], templateLabels["tier"])
@@ -102,7 +102,7 @@ func TestTransformResourceLabels_PodTemplates(t *testing.T) {
 			if c.selectorPath == nil {
 				return
 			}
-			v, ok = workloadinterface.InspectWorkload(c.object, c.selectorPath...)
+			v, ok = workloadinterface.InspectMap(c.object, c.selectorPath...)
 			require.True(t, ok)
 			selector := v.(map[string]any)
 			t.Logf("%s: selector team=%v tier=%v", c.name, selector["team"], selector["tier"])

@@ -150,6 +150,7 @@ func TestReportsProtectCopiedLabelsOfReplicationControllerSelectors(t *testing.T
 		return map[string]any{
 			"apiVersion": "v1",
 			"kind":       "ReplicationController",
+			"sourcePath": "/workspace/manifests/shop.yaml",
 			"metadata":   map[string]any{"name": "shop", "namespace": "default", "labels": map[string]any{"team": "payments"}},
 			"spec": map[string]any{
 				"selector": map[string]any{"team": "payments"},
@@ -195,4 +196,112 @@ func TestReportsProtectCopiedLabelsOfReplicationControllerSelectors(t *testing.T
 		assert.Equal(t, "payments", spec["selector"].(map[string]any)["team"], "decryption restores the selector")
 		assert.Equal(t, "payments", spec["template"].(map[string]any)["metadata"].(map[string]any)["labels"].(map[string]any)["team"])
 	})
+}
+
+// labelledObjects are resources scanned from a file whose copied team label is
+// repeated in pod templates and label selectors, next to the tier label, which
+// is not copied.
+func labelledObjects() map[string]map[string]any {
+	selector := func() map[string]any {
+		return map[string]any{
+			"matchLabels":      map[string]any{"team": "payments", "tier": "web"},
+			"matchExpressions": []any{map[string]any{"key": "team", "operator": "In", "values": []any{"payments"}}},
+		}
+	}
+	labels := func() map[string]any { return map[string]any{"team": "payments", "tier": "web"} }
+	metadata := func() map[string]any {
+		return map[string]any{"name": "shop", "namespace": "default", "labels": labels()}
+	}
+	podSpec := func() map[string]any {
+		return map[string]any{
+			"containers": []any{map[string]any{"name": "app", "image": "nginx:1.27"}},
+			"affinity": map[string]any{"podAntiAffinity": map[string]any{
+				"requiredDuringSchedulingIgnoredDuringExecution": []any{
+					map[string]any{"labelSelector": selector(), "topologyKey": "kubernetes.io/hostname"},
+				},
+				"preferredDuringSchedulingIgnoredDuringExecution": []any{
+					map[string]any{"weight": 100, "podAffinityTerm": map[string]any{
+						"labelSelector": selector(), "topologyKey": "topology.kubernetes.io/zone",
+					}},
+				},
+			}},
+			"topologySpreadConstraints": []any{
+				map[string]any{"maxSkew": 1, "topologyKey": "topology.kubernetes.io/zone", "whenUnsatisfiable": "DoNotSchedule", "labelSelector": selector()},
+			},
+		}
+	}
+	template := func() map[string]any {
+		return map[string]any{"metadata": map[string]any{"labels": labels()}, "spec": podSpec()}
+	}
+	const sourcePath = "/workspace/manifests/shop.yaml"
+	return map[string]map[string]any{
+		"Deployment": {
+			"apiVersion": "apps/v1", "kind": "Deployment", "sourcePath": sourcePath, "metadata": metadata(),
+			"spec": map[string]any{"selector": selector(), "template": template()},
+		},
+		"CronJob": {
+			"apiVersion": "batch/v1", "kind": "CronJob", "sourcePath": sourcePath, "metadata": metadata(),
+			"spec": map[string]any{"schedule": "0 * * * *", "jobTemplate": map[string]any{
+				"metadata": map[string]any{"labels": labels()},
+				"spec":     map[string]any{"selector": selector(), "template": template()},
+			}},
+		},
+		"PodTemplate": {
+			"apiVersion": "v1", "kind": "PodTemplate", "sourcePath": sourcePath, "metadata": metadata(),
+			"template": template(),
+		},
+		"ReplicationController": {
+			"apiVersion": "v1", "kind": "ReplicationController", "sourcePath": sourcePath, "metadata": metadata(),
+			"spec": map[string]any{"selector": labels(), "template": template()},
+		},
+		"Service": {
+			"apiVersion": "v1", "kind": "Service", "sourcePath": sourcePath, "metadata": metadata(),
+			"spec": map[string]any{"selector": labels(), "ports": []any{map[string]any{"port": 80}}},
+		},
+		"NetworkPolicy": {
+			"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "sourcePath": sourcePath, "metadata": metadata(),
+			"spec": map[string]any{
+				"podSelector": selector(),
+				"ingress":     []any{map[string]any{"from": []any{map[string]any{"podSelector": selector()}}}},
+			},
+		},
+	}
+}
+
+// --hide and --encrypt must leave no copied label value in plain text anywhere
+// in the resource object, and decryption must restore the object exactly.
+func TestReportsProtectCopiedLabelsInPodTemplatesAndSelectors(t *testing.T) {
+	const masterKey = "01234567890123456789012345678901"
+	for kind := range labelledObjects() {
+		t.Run(kind+" hide", func(t *testing.T) {
+			handler, _ := localSession(t, labelledObjects()[kind], "team")
+			require.NoError(t, anonymizer.Apply(handler))
+			hiddenJSON, err := handler.ToJson()
+			require.NoError(t, err)
+			assert.NotContains(t, string(hiddenJSON), "payments")
+			assert.Contains(t, string(hiddenJSON), `"tier":"web"`, "labels that are not copied are left alone")
+		})
+
+		t.Run(kind+" encrypt", func(t *testing.T) {
+			handler, originalID := localSession(t, labelledObjects()[kind], "team", "team")
+			dek, err := reportcrypto.GenerateDEK()
+			require.NoError(t, err)
+			require.NoError(t, anonymizer.ApplyEncrypted(handler, dek, []byte(masterKey)))
+			encryptedJSON, err := handler.ToJson()
+			require.NoError(t, err)
+			assert.NotContains(t, string(encryptedJSON), "payments")
+
+			decryptedJSON, err := reportcrypto.DecryptReport(encryptedJSON, []byte(masterKey))
+			require.NoError(t, err)
+			var report map[string]any
+			require.NoError(t, json.Unmarshal(decryptedJSON, &report))
+			resource := report["resources"].([]any)[0].(map[string]any)
+			assert.Equal(t, originalID, resource["resourceID"])
+			want, err := json.Marshal(labelledObjects()[kind])
+			require.NoError(t, err)
+			got, err := json.Marshal(resource["object"])
+			require.NoError(t, err)
+			assert.JSONEq(t, string(want), string(got), "decryption restores the resource object")
+		})
+	}
 }

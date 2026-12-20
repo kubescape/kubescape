@@ -749,85 +749,20 @@ func decryptIfEncrypted(value string, dek *ReportKey) (string, error) {
 	return dek.DecryptString(trimmed)
 }
 
-// DecryptResourceLabels restores encrypted resource label values, in metadata
-// and in the pod template and selector of a workload.
+// DecryptResourceLabels restores encrypted label values wherever
+// RewriteLabelValues finds them: in metadata, pod templates and label
+// selectors.
 //
 // Every label value is passed through decryptIfEncrypted, which leaves
 // plaintext values unchanged while restoring encrypted values.
 func DecryptResourceLabels(resource workloadinterface.IMetadata, dek *ReportKey) error {
-
-	if resource == nil {
-		return nil
-	}
-
-	bw, ok := resource.(workloadinterface.IWorkload)
-	if !ok {
-		return nil
-	}
-
-	for key, value := range bw.GetLabels() {
-		if value == "" {
-			continue
-		}
-
-		decryptedValue, err := decryptIfEncrypted(
-			value,
-			dek,
-		)
+	return RewriteLabelValues(resource, func(key, value string) (string, error) {
+		decryptedValue, err := decryptIfEncrypted(value, dek)
 		if err != nil {
-			return fmt.Errorf(
-				"failed to decrypt label %q: %w",
-				key,
-				err,
-			)
+			return "", fmt.Errorf("failed to decrypt label %q: %w", key, err)
 		}
-
-		bw.SetLabel(
-			key,
-			decryptedValue,
-		)
-	}
-
-	// --encrypt also encrypts the copied labels in a pod template and the
-	// workload selector.
-	object := bw.GetObject()
-	if object == nil {
-		return nil
-	}
-	matchLabels, matchExpressions := WorkloadSelector(object, bw.GetKind())
-	for _, copies := range []map[string]any{PodTemplateLabels(object, bw.GetKind()), matchLabels} {
-		for key, raw := range copies {
-			value, ok := raw.(string)
-			if !ok || value == "" {
-				continue
-			}
-			decryptedValue, err := decryptIfEncrypted(value, dek)
-			if err != nil {
-				return fmt.Errorf("failed to decrypt label %q: %w", key, err)
-			}
-			copies[key] = decryptedValue
-		}
-	}
-	for _, raw := range matchExpressions {
-		expression, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		values, _ := expression["values"].([]any)
-		for i, rawValue := range values {
-			value, ok := rawValue.(string)
-			if !ok || value == "" {
-				continue
-			}
-			decryptedValue, err := decryptIfEncrypted(value, dek)
-			if err != nil {
-				return fmt.Errorf("failed to decrypt selector expression value for %v: %w", expression["key"], err)
-			}
-			values[i] = decryptedValue
-		}
-	}
-
-	return nil
+		return decryptedValue, nil
+	})
 }
 
 // DecryptResourceAnnotations restores encrypted annotation values

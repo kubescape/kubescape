@@ -1193,111 +1193,26 @@ func resolveMappedID(transformer Transformer, idMapping map[string]string, origi
 	return mappedID, nil
 }
 
-// transformResourceLabels applies the supplied Transformer to labels
-// explicitly configured for copying into reports while preserving the
-// existing label selection behavior.
+// transformResourceLabels applies the supplied Transformer to the values of
+// the labels explicitly configured for copying into reports, wherever the
+// resource object repeats them (see reportcrypto.RewriteLabelValues): in
+// metadata, pod templates and label selectors. Other labels are left alone.
+// Each value gets the same transformation everywhere, so under --hide a
+// selector still matches the pod template it selects.
 func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy []string, transformer Transformer) error {
-
-	bw, ok := resource.(workloadinterface.IWorkload)
-	if !ok {
-		// Resources loaded from files, Helm charts and Kustomize directories are
-		// LocalWorkloads, which --labels-to-copy also reads. A Workload over the
-		// same object map transforms their labels in place.
-		if resource == nil {
-			return nil
-		}
-		object := resource.GetObject()
-		if object == nil {
-			return nil
-		}
-		bw = workloadinterface.NewWorkloadObj(object)
-	}
-
-	labels := bw.GetLabels()
-
-	// A pod template and the workload selector usually repeat the same labels,
-	// and the report includes the resource object, so transform the selected
-	// keys there too. Transforming the selector with the same transformer
-	// keeps it matching the template.
-	var podLabels, matchLabels map[string]any
-	var matchExpressions []any
-	if object := bw.GetObject(); object != nil {
-		podLabels = reportcrypto.PodTemplateLabels(object, bw.GetKind())
-		matchLabels, matchExpressions = reportcrypto.WorkloadSelector(object, bw.GetKind())
-	}
-
-	if len(labels) == 0 && len(podLabels) == 0 && len(matchLabels) == 0 && len(matchExpressions) == 0 {
-		return nil
-	}
-
-	// The selector is changed in place, so a key given twice would be
-	// transformed twice there.
-	seen := make(map[string]struct{}, len(labelsToCopy))
+	// A set, so that a key given twice is still transformed once: values are
+	// changed in place, and a second pass would hide a pseudonym again or
+	// encrypt the ciphertext.
+	copied := make(map[string]struct{}, len(labelsToCopy))
 	for _, key := range labelsToCopy {
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-
-		if val, exists := labels[key]; exists && val != "" {
-
-			transformedValue, err := transformValue(
-				transformer,
-				"lbl",
-				val,
-			)
-			if err != nil {
-				return err
-			}
-
-			bw.SetLabel(
-				key,
-				transformedValue,
-			)
-		}
-		for _, copies := range []map[string]any{podLabels, matchLabels} {
-			if val, ok := copies[key].(string); ok && val != "" {
-				transformedValue, err := transformValue(transformer, "lbl", val)
-				if err != nil {
-					return err
-				}
-				copies[key] = transformedValue
-			}
-		}
-		if err := transformSelectorExpressionValues(matchExpressions, key, transformer); err != nil {
-			return err
-		}
+		copied[key] = struct{}{}
 	}
-
-	return nil
-}
-
-// transformSelectorExpressionValues transforms the values of the In and NotIn
-// expressions on key, so that they still select the transformed labels.
-// Exists and DoesNotExist have no values.
-func transformSelectorExpressionValues(matchExpressions []any, key string, transformer Transformer) error {
-	for _, raw := range matchExpressions {
-		expression, ok := raw.(map[string]any)
-		if !ok || expression["key"] != key {
-			continue
+	return reportcrypto.RewriteLabelValues(resource, func(key, value string) (string, error) {
+		if _, ok := copied[key]; !ok {
+			return value, nil
 		}
-		if operator := expression["operator"]; operator != "In" && operator != "NotIn" {
-			continue
-		}
-		values, _ := expression["values"].([]any)
-		for i, rawValue := range values {
-			value, ok := rawValue.(string)
-			if !ok || value == "" {
-				continue
-			}
-			transformedValue, err := transformValue(transformer, "lbl", value)
-			if err != nil {
-				return err
-			}
-			values[i] = transformedValue
-		}
-	}
-	return nil
+		return transformValue(transformer, "lbl", value)
+	})
 }
 
 // transformResourceAnnotations applies the supplied Transformer to
