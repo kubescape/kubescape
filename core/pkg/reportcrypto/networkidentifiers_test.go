@@ -166,6 +166,41 @@ func TestRewriteNetworkIdentifiers_PodSpecs(t *testing.T) {
 		assert.Equal(t, "res:worker-02", nestedPodSpec["nodeName"])
 		assert.Equal(t, "host:batch-runner", nestedPodSpec["hostname"])
 	})
+
+	t.Run("Deployment pod template", func(t *testing.T) {
+		deployPodSpec := map[string]any{
+			"nodeName":   "worker-03",
+			"hostname":   "api-server",
+			"containers": []any{map[string]any{"name": "api"}},
+			"hostAliases": []any{
+				map[string]any{
+					"ip":        "10.0.0.12",
+					"hostnames": []any{"cache.internal"},
+				},
+			},
+			"dnsConfig": map[string]any{
+				"nameservers": []any{"10.96.0.11"},
+			},
+		}
+		deploy := workloadinterface.NewWorkloadObj(map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"spec": map[string]any{
+				"template": map[string]any{
+					"spec": deployPodSpec,
+				},
+			},
+		})
+
+		require.NoError(t, RewriteNetworkIdentifiers(deploy, tagRewrite))
+		assert.Equal(t, "res:worker-03", deployPodSpec["nodeName"])
+		assert.Equal(t, "host:api-server", deployPodSpec["hostname"])
+		alias := deployPodSpec["hostAliases"].([]any)[0].(map[string]any)
+		assert.Equal(t, "ip:10.0.0.12", alias["ip"])
+		assert.Equal(t, []any{"host:cache.internal"}, alias["hostnames"])
+		dns := deployPodSpec["dnsConfig"].(map[string]any)
+		assert.Equal(t, []any{"ip:10.96.0.11"}, dns["nameservers"])
+	})
 }
 
 func TestRewriteNetworkIdentifiers_Service(t *testing.T) {
@@ -446,6 +481,18 @@ func TestDecryptNetworkIdentifiers(t *testing.T) {
 		})
 
 		err = DecryptNetworkIdentifiers(svc, wrongKey)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to rewrite clusterIP")
+	})
+
+	t.Run("malformed ENC[...] value returns error", func(t *testing.T) {
+		svc := workloadinterface.NewWorkloadObj(map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Service",
+			"spec":       map[string]any{"clusterIP": "ENC[not-valid-base64!]"},
+		})
+
+		err := DecryptNetworkIdentifiers(svc, reportKey)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to rewrite clusterIP")
 	})
