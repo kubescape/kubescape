@@ -1037,10 +1037,11 @@ func isBlockedCallbackIP(ip net.IP) bool {
 }
 
 // callbackAllowlist parses callbackAllowlistEnv into networks; bare IPs are
-// treated as single-host CIDRs. It returns nil when the env var is unset.
+// treated as single-host CIDRs. It returns nil when the env var is unset or empty,
+// and fails closed when configured with only whitespace or separators.
 func callbackAllowlist() ([]*net.IPNet, error) {
-	raw := envToString(callbackAllowlistEnv, "")
-	if raw == "" {
+	raw, ok := os.LookupEnv(callbackAllowlistEnv)
+	if !ok || raw == "" {
 		return nil, nil
 	}
 	var nets []*net.IPNet

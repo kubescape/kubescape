@@ -132,12 +132,26 @@ func TestValidateCallbackURL_DisabledByDefault(t *testing.T) {
 }
 
 func TestCallbackAllowlist_EmptyAndCommaOnlyFailClosed(t *testing.T) {
-	t.Run("whitespace-only allowlist keeps callbacks disabled", func(t *testing.T) {
+	t.Run("whitespace-only allowlist keeps callbacks disabled when callbacks are off", func(t *testing.T) {
 		t.Setenv(callbackAllowlistEnv, "   ")
 		t.Setenv(callbackEnabledEnv, "")
 		_, err := validateCallbackURL("http://example.com/hook")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "disabled")
+	})
+
+	t.Run("whitespace-only allowlist fails closed when callbacks are enabled", func(t *testing.T) {
+		t.Setenv(callbackAllowlistEnv, "   ")
+		t.Setenv(callbackEnabledEnv, "true")
+		defer func(o ipResolver) { callbackResolver = o }(callbackResolver)
+		callbackResolver = stubResolver{ips: []net.IPAddr{{IP: net.ParseIP("203.0.113.7")}}}
+
+		_, err := validateCallbackURL("http://public.example.com/hook")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), callbackAllowlistEnv)
+		_, err = screenCallbackHost(context.Background(), "public.example.com")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), callbackAllowlistEnv)
 	})
 
 	t.Run("comma-only allowlist fails closed instead of allowing public hosts", func(t *testing.T) {
@@ -148,8 +162,10 @@ func TestCallbackAllowlist_EmptyAndCommaOnlyFailClosed(t *testing.T) {
 
 		_, err := validateCallbackURL("http://public.example.com/hook")
 		require.Error(t, err)
+		assert.Contains(t, err.Error(), callbackAllowlistEnv)
 		_, err = screenCallbackHost(context.Background(), "public.example.com")
 		require.Error(t, err)
+		assert.Contains(t, err.Error(), callbackAllowlistEnv)
 	})
 }
 
