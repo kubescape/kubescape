@@ -11,9 +11,11 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	fakediscovery "k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -316,4 +318,71 @@ func TestAnalyzeAttackScenarios_DiscoversV1MutatingAdmissionPolicy(t *testing.T)
 	session, err := collectAttackScenarioSession(t.Context(), dyn, nil)
 	require.NoError(t, err)
 	require.True(t, session.ListedGVRs["admissionregistration.k8s.io/v1/mutatingadmissionpolicies"])
+}
+
+func TestAnalyzeAttackScenarios_SimultaneousSkippedGVRs(t *testing.T) {
+	ksServer, dyn := newAttackScenarioTestServerWithFakeClient(t)
+	dyn.PrependReactor("list", "mutatingadmissionpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "mutatingadmissionpolicies"}, "", errors.New("map forbidden"))
+	})
+	dyn.PrependReactor("list", "gateways", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "gateways"}, "", errors.New("gateway forbidden"))
+	})
+
+	out, isErr := decodeToolJSON(t, ksServer, "analyze_attack_scenarios", map[string]any{
+		"scenario": "native-mutation-policy-to-workload-change",
+	})
+	require.False(t, isErr)
+	require.Equal(t, false, out["complete"])
+
+	rawGaps := out["coverage_gaps"].([]any)
+	var hasScenarioGap, hasPolicyGap, hasGatewayGap bool
+	for _, item := range rawGaps {
+		gap := item.(map[string]any)
+		if gap["scenario"] == "native-mutation-policy-to-workload-change" {
+			hasScenarioGap = true
+		}
+		if missing, ok := gap["missing"].([]any); ok {
+			for _, m := range missing {
+				switch m.(string) {
+				case "admissionregistration.k8s.io/v1/mutatingadmissionpolicies":
+					hasPolicyGap = true
+				case "gateway.networking.k8s.io/v1/gateways":
+					hasGatewayGap = true
+				}
+			}
+		}
+	}
+	require.True(t, hasScenarioGap, "expected scenario coverage gap in %v", rawGaps)
+	require.True(t, hasPolicyGap, "expected skipped mutatingadmissionpolicies gap in %v", rawGaps)
+	require.True(t, hasGatewayGap, "expected skipped gateways gap in %v", rawGaps)
+}
+
+func TestAnalyzeAttackScenarios_DiscoversV1ViaDiscoveryClient(t *testing.T) {
+	_, dyn := newAttackScenarioTestServerWithFakeClient(t)
+	disc := &fakediscovery.FakeDiscovery{
+		Fake: &k8stesting.Fake{
+			Resources: []*metav1.APIResourceList{
+				{
+					GroupVersion: "admissionregistration.k8s.io/v1",
+					APIResources: []metav1.APIResource{
+						{Name: "mutatingadmissionpolicies"},
+						{Name: "mutatingadmissionpolicybindings"},
+					},
+				},
+			},
+		},
+	}
+
+	var listedVersions []string
+	dyn.PrependReactor("list", "mutatingadmissionpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listedVersions = append(listedVersions, action.GetResource().Version)
+		return false, nil, nil
+	})
+
+	session, err := collectAttackScenarioSession(t.Context(), dyn, disc)
+	require.NoError(t, err)
+	require.Equal(t, []string{"v1"}, listedVersions)
+	require.True(t, session.ListedGVRs["admissionregistration.k8s.io/v1/mutatingadmissionpolicies"])
+	require.True(t, session.ListedGVRs["admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings"])
 }

@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -252,31 +253,39 @@ func createAttackScenarioTools(ksServer *KubescapeMcpserver) {
 
 			complete := report.Complete
 			coverageGaps := append([]attackscenario.CoverageGap(nil), report.CoverageGaps...)
+			existingScenarios := map[string]bool{}
+			for _, g := range coverageGaps {
+				if g.Scenario != "" {
+					existingScenarios[g.Scenario] = true
+				}
+			}
 			if report.Summary.Unknown > 0 {
 				complete = false
 			}
-			if !complete && len(coverageGaps) == 0 {
-				seenScenario := map[string]bool{}
-				for _, res := range report.Results {
-					if (res.Verdict == attackscenario.Unknown.String() || len(res.Missing) > 0) && !seenScenario[res.Scenario] {
-						seenScenario[res.Scenario] = true
-						coverageGaps = append(coverageGaps, attackscenario.CoverageGap{
-							Scenario: res.Scenario,
-							Reason:   res.Reason,
-							Missing:  append([]string(nil), res.Missing...),
-						})
-					}
+			for _, res := range report.Results {
+				if (res.Verdict == attackscenario.Unknown.String() || len(res.Missing) > 0) && !existingScenarios[res.Scenario] {
+					existingScenarios[res.Scenario] = true
+					coverageGaps = append(coverageGaps, attackscenario.CoverageGap{
+						Scenario: res.Scenario,
+						Reason:   res.Reason,
+						Missing:  append([]string(nil), res.Missing...),
+					})
 				}
-				if len(coverageGaps) == 0 {
-					for key, status := range session.InfoMap {
-						if status.InnerStatus == apis.StatusSkipped {
-							coverageGaps = append(coverageGaps, attackscenario.CoverageGap{
-								Reason:  status.InnerInfo,
-								Missing: []string{key},
-							})
-						}
-					}
+			}
+			skippedKeys := make([]string, 0, len(session.InfoMap))
+			for key, status := range session.InfoMap {
+				if status.InnerStatus == apis.StatusSkipped {
+					skippedKeys = append(skippedKeys, key)
 				}
+			}
+			slices.Sort(skippedKeys)
+			for _, key := range skippedKeys {
+				status := session.InfoMap[key]
+				complete = false
+				coverageGaps = append(coverageGaps, attackscenario.CoverageGap{
+					Reason:  status.InnerInfo,
+					Missing: []string{key},
+				})
 			}
 
 			filtered := make([]attackscenario.Result, 0, len(report.Results))
@@ -357,8 +366,6 @@ func collectAttackScenarioSession(ctx context.Context, dynClient dynamic.Interfa
 		collectOptionalGVR(ctx, dynClient, gvr, resources, listedGVRs, infoMap)
 	}
 
-	collectMutatingAdmissionPolicies(ctx, dynClient, discClient, resources, listedGVRs, infoMap)
-
 	var discLists []*metav1.APIResourceList
 	var discErr error
 	if discClient == nil {
@@ -366,6 +373,9 @@ func collectAttackScenarioSession(ctx context.Context, dynClient dynamic.Interfa
 	} else {
 		_, discLists, discErr = discovery.ToDiscoveryInterfaceWithContext(discClient).ServerGroupsAndResourcesWithContext(ctx)
 	}
+
+	collectMutatingAdmissionPolicies(ctx, dynClient, discClient != nil, discLists, discErr, resources, listedGVRs, infoMap)
+
 	unsupportedPolicies := networkpolicy.CollectUnsupportedPolicies(ctx, dynClient, discLists, discErr, "")
 
 	return &cautils.OPASessionObj{
@@ -397,20 +407,23 @@ func collectOptionalGVR(ctx context.Context, dynClient dynamic.Interface, gvr sc
 	}
 }
 
-func collectMutatingAdmissionPolicies(ctx context.Context, dynClient dynamic.Interface, discClient discovery.DiscoveryInterface, resources map[string]workloadinterface.IMetadata, listedGVRs map[string]bool, infoMap map[string]apis.StatusInfo) {
+func collectMutatingAdmissionPolicies(ctx context.Context, dynClient dynamic.Interface, hasDiscClient bool, discLists []*metav1.APIResourceList, discErr error, resources map[string]workloadinterface.IMetadata, listedGVRs map[string]bool, infoMap map[string]apis.StatusInfo) {
 	const group = "admissionregistration.k8s.io"
 
-	if discClient != nil {
-		var probeErr error
+	if hasDiscClient {
+		resourcesByGV := make(map[string]*metav1.APIResourceList, len(discLists))
+		for _, rl := range discLists {
+			if rl != nil {
+				resourcesByGV[rl.GroupVersion] = rl
+			}
+		}
+
 		var servedVersion string
 		servedResources := map[string]bool{}
 		for _, ver := range mutatingAdmissionPolicyVersions {
 			gv := schema.GroupVersion{Group: group, Version: ver}.String()
-			resList, err := discClient.ServerResourcesForGroupVersion(gv)
-			if err != nil {
-				if !apierrors.IsNotFound(err) && probeErr == nil {
-					probeErr = err
-				}
+			resList, ok := resourcesByGV[gv]
+			if !ok {
 				continue
 			}
 			for _, r := range resList.APIResources {
@@ -436,13 +449,29 @@ func collectMutatingAdmissionPolicies(ctx context.Context, dynClient dynamic.Int
 			return
 		}
 
+		// Check if discovery failed for admissionregistration.k8s.io (or globally).
+		var groupDiscErr error
+		if discErr != nil {
+			var failedGroups *discovery.ErrGroupDiscoveryFailed
+			if errors.As(discErr, &failedGroups) {
+				for gv, gErr := range failedGroups.Groups {
+					if gv.Group == group {
+						groupDiscErr = gErr
+						break
+					}
+				}
+			} else {
+				groupDiscErr = discErr
+			}
+		}
+
 		for _, resName := range mutatingAdmissionPolicyResources {
 			gvr := schema.GroupVersionResource{Group: group, Version: "v1alpha1", Resource: resName}
 			key := gvrKey(gvr)
-			if probeErr != nil {
+			if groupDiscErr != nil {
 				infoMap[key] = apis.StatusInfo{
 					InnerStatus: apis.StatusSkipped,
-					InnerInfo:   probeErr.Error(),
+					InnerInfo:   groupDiscErr.Error(),
 				}
 			} else {
 				listedGVRs[key] = true
