@@ -27,7 +27,7 @@ func labelValueObjects(label func(key, value string) string) map[string]map[stri
 	}
 	podSpec := func() map[string]any {
 		return map[string]any{
-			"nodeSelector": map[string]any{"team": "payments"},
+			"nodeSelector": map[string]any{"team": label("team", "payments")},
 			"affinity": map[string]any{
 				// Node affinity terms select nodes by their labels, and their In
 				// values are rewritten like any other. matchFields select by
@@ -103,6 +103,42 @@ func labelValueObjects(label func(key, value string) string) map[string]map[stri
 				"podSelector": selector(),
 				"ingress":     []any{map[string]any{"from": []any{map[string]any{"podSelector": selector(), "namespaceSelector": selector()}}}},
 			},
+		},
+		"StorageClass": {
+			"kind":     "StorageClass",
+			"metadata": metadata(),
+			"allowedTopologies": []any{map[string]any{"matchLabelExpressions": []any{
+				map[string]any{"key": "team", "values": []any{label("team", "payments"), label("team", "checkout")}},
+				map[string]any{"key": "topology.kubernetes.io/zone", "values": []any{label("topology.kubernetes.io/zone", "zone-a")}},
+			}}},
+		},
+		// A schema describes fields: its matchLabels property is not a label map.
+		"CustomResourceDefinition": {
+			"kind":     "CustomResourceDefinition",
+			"metadata": metadata(),
+			"spec": map[string]any{"versions": []any{map[string]any{
+				"name": "v1",
+				"schema": map[string]any{"openAPIV3Schema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{"spec": map[string]any{
+						"type": "object",
+						"properties": map[string]any{"selector": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"matchLabels": map[string]any{
+									"type":                 "object",
+									"description":          "payments",
+									"additionalProperties": map[string]any{"type": "string"},
+								},
+								"matchExpressions": map[string]any{
+									"type":  "array",
+									"items": map[string]any{"type": "object", "properties": map[string]any{"key": map[string]any{"type": "string"}}},
+								},
+							},
+						}},
+					}},
+				}},
+			}}},
 		},
 		// Only the selector of a ReplicationController or a Service is a plain
 		// label map.

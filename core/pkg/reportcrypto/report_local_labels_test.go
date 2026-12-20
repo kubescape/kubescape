@@ -198,9 +198,10 @@ func TestReportsProtectCopiedLabelsOfReplicationControllerSelectors(t *testing.T
 	})
 }
 
-// labelledObjects are resources scanned from a file whose copied team label is
-// repeated in pod templates and label selectors, next to the tier label, which
-// is not copied.
+// labelledObjects are resources held as a scan of files holds them, whose
+// copied team label is repeated in pod templates, label selectors, node
+// selectors and the allowed topologies of a StorageClass, next to the tier
+// label, which is not copied.
 func labelledObjects() map[string]map[string]any {
 	selector := func() map[string]any {
 		return map[string]any{
@@ -214,7 +215,8 @@ func labelledObjects() map[string]map[string]any {
 	}
 	podSpec := func() map[string]any {
 		return map[string]any{
-			"containers": []any{map[string]any{"name": "app", "image": "nginx:1.27"}},
+			"containers":   []any{map[string]any{"name": "app", "image": "nginx:1.27"}},
+			"nodeSelector": labels(),
 			"affinity": map[string]any{"podAntiAffinity": map[string]any{
 				"requiredDuringSchedulingIgnoredDuringExecution": []any{
 					map[string]any{"labelSelector": selector(), "topologyKey": "kubernetes.io/hostname"},
@@ -264,6 +266,15 @@ func labelledObjects() map[string]map[string]any {
 				"podSelector": selector(),
 				"ingress":     []any{map[string]any{"from": []any{map[string]any{"podSelector": selector()}}}},
 			},
+		},
+		"StorageClass": {
+			"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "sourcePath": sourcePath,
+			"metadata":    map[string]any{"name": "disk", "labels": labels()},
+			"provisioner": "example.com/disk",
+			"allowedTopologies": []any{map[string]any{"matchLabelExpressions": []any{
+				map[string]any{"key": "team", "values": []any{"payments"}},
+				map[string]any{"key": "tier", "values": []any{"web"}},
+			}}},
 		},
 	}
 }

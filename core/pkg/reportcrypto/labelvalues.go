@@ -16,11 +16,16 @@ type LabelFunc func(key, value string) (string, error)
 //   - the values of every matchExpressions entry whose operator is In or NotIn,
 //     node affinity terms included, with the entry's key as the label key
 //     (Exists and DoesNotExist have no values);
+//   - every nodeSelector map, which holds node labels;
+//   - the values of every matchLabelExpressions entry, such as the allowed
+//     topologies of a StorageClass, with the entry's key as the label key;
 //   - spec.selector of a ReplicationController or a Service, which is a plain
 //     label map.
 //
 // Empty values and values that are not strings are left alone. Each value is
-// visited once.
+// visited once. An openAPIV3Schema, the schema of a CustomResourceDefinition,
+// is not walked: it describes fields and holds no labels, so a property named
+// matchLabels there is not a label map.
 //
 // Pseudonymization, encryption and decryption all go through this function, so
 // the label values they change cannot differ between them. Like the annotation
@@ -47,7 +52,11 @@ func rewriteLabelNodes(node any, rewrite LabelFunc) error {
 		if err := rewriteLabelFields(v, rewrite); err != nil {
 			return err
 		}
-		for _, child := range v {
+		for key, child := range v {
+			if key == "openAPIV3Schema" {
+				// A schema holds no labels; see RewriteLabelValues.
+				continue
+			}
 			if err := rewriteLabelNodes(child, rewrite); err != nil {
 				return err
 			}
@@ -76,6 +85,20 @@ func rewriteLabelFields(obj map[string]any, rewrite LabelFunc) error {
 	if expressions, ok := obj["matchExpressions"].([]any); ok {
 		if err := rewriteExpressionValues(expressions, rewrite); err != nil {
 			return err
+		}
+	}
+	if err := rewriteLabelMap(obj["nodeSelector"], rewrite); err != nil {
+		return err
+	}
+	// The entries of matchLabelExpressions have no operator: their values are
+	// the values the label may have.
+	if expressions, ok := obj["matchLabelExpressions"].([]any); ok {
+		for _, raw := range expressions {
+			if expression, ok := raw.(map[string]any); ok {
+				if err := rewriteRequirementValues(expression, rewrite); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	switch obj["kind"] {
@@ -112,25 +135,34 @@ func rewriteExpressionValues(expressions []any, rewrite LabelFunc) error {
 		if !ok {
 			continue
 		}
-		key, ok := expression["key"].(string)
-		if !ok {
-			continue
-		}
 		if operator := expression["operator"]; operator != "In" && operator != "NotIn" {
 			continue
 		}
-		values, _ := expression["values"].([]any)
-		for i, rawValue := range values {
-			value, ok := rawValue.(string)
-			if !ok || value == "" {
-				continue
-			}
-			rewritten, err := rewrite(key, value)
-			if err != nil {
-				return err
-			}
-			values[i] = rewritten
+		if err := rewriteRequirementValues(expression, rewrite); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+// rewriteRequirementValues rewrites the values of a requirement on a label,
+// with the requirement's key as the label key.
+func rewriteRequirementValues(requirement map[string]any, rewrite LabelFunc) error {
+	key, ok := requirement["key"].(string)
+	if !ok {
+		return nil
+	}
+	values, _ := requirement["values"].([]any)
+	for i, rawValue := range values {
+		value, ok := rawValue.(string)
+		if !ok || value == "" {
+			continue
+		}
+		rewritten, err := rewrite(key, value)
+		if err != nil {
+			return err
+		}
+		values[i] = rewritten
 	}
 	return nil
 }
