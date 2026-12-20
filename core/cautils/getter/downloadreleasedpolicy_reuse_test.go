@@ -239,14 +239,12 @@ func TestConcurrentFirstLoadsDownloadTheReleaseOnce(t *testing.T) {
 	defer open()
 
 	const scans = 16
-	var started, finished sync.WaitGroup
+	var finished sync.WaitGroup
 	errs := make([]error, scans)
 	for i := 0; i < scans; i++ {
-		started.Add(1)
 		finished.Add(1)
 		go func() {
 			defer finished.Done()
-			started.Done()
 			fallback, err := p.SetRegoObjectsWithFallbackContext(t.Context())
 			if err == nil && fallback {
 				err = errors.New("asked to fall back to the cache")
@@ -257,9 +255,12 @@ func TestConcurrentFirstLoadsDownloadTheReleaseOnce(t *testing.T) {
 			errs[i] = err
 		}()
 	}
-	started.Wait()
-	require.Eventually(t, func() bool { return r.count("controls") >= 1 }, 10*time.Second, 5*time.Millisecond)
-	time.Sleep(50 * time.Millisecond) // let the scans that are going to join the download do so
+	select {
+	case <-r.arrived("controls"):
+	case <-time.After(10 * time.Second):
+		t.Fatal("controls request did not arrive")
+	}
+	waitersOf(t, p, scans)
 	open()
 	finished.Wait()
 
@@ -480,7 +481,11 @@ func TestCancelledScanStopsWaitingAndTheDownloadIsKept(t *testing.T) {
 		fallback.Store(fb)
 		cancelled <- err
 	}()
-	require.Eventually(t, func() bool { return r.count("controls") >= 1 }, 10*time.Second, 5*time.Millisecond)
+	select {
+	case <-r.arrived("controls"):
+	case <-time.After(10 * time.Second):
+		t.Fatal("controls request did not arrive")
+	}
 
 	cancel()
 	select {
@@ -500,7 +505,7 @@ func TestCancelledScanStopsWaitingAndTheDownloadIsKept(t *testing.T) {
 		}
 		joined <- err
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitersOf(t, p, 1)
 	open()
 	require.NoError(t, <-joined)
 
