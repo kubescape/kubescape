@@ -349,9 +349,11 @@ type userPasswordFlags struct {
 
 // Clients that take the password together with the user, as in
 // curl -u user:SECRET, smbclient -U user%SECRET or lftp -u user,SECRET.
+// curl takes a client certificate and its passphrase the same way, as in
+// -E cert.pem:SECRET.
 // sep lists the characters that may end the user.
 var userPasswordClients = map[string]userPasswordFlags{
-	"curl": {[]string{"-u", "--user"}, ":"},
+	"curl": {[]string{"-u", "--user", "-U", "--proxy-user", "-E", "--cert", "--proxy-cert"}, ":"},
 	// The Samba clients take [DOMAIN\]user[%password].
 	"smbclient":  {[]string{"-U", "--user"}, "%"},
 	"smbget":     {[]string{"-U", "--user"}, "%"},
@@ -604,7 +606,15 @@ func (s *argState) next(word string) {
 	if lftpOpt == 'u' {
 		s.pendingUser = userPasswordClients["lftp"].sep
 	}
-	s.pendingCookie = s.curl && (word == "-b" || word == "--cookie")
+	s.pendingCookie = s.curl && word == "--cookie"
+	// A curl option group ending in b, E, u or U, such as -su, takes the
+	// next word as its value.
+	if option, attached, ok := curlOption(word); s.curl && ok && attached == "" {
+		s.pendingCookie = option == 'b'
+		if seps := s.userSeps["-"+string(option)]; seps != "" {
+			s.pendingUser = seps
+		}
+	}
 	s.pendingClientValue = clientPassword || s.pendingUser != "" || valueRequired
 	// After --password, true or false is the password. A word starting with
 	// '-' may still be the next flag, as in --password --port 80.
@@ -679,13 +689,33 @@ const (
 // such as -du or -eCMDS. It returns the option that takes a value and the
 // value attached to it, if any.
 func lftpOption(word string) (option byte, attached string, ok bool) {
+	return groupedOption(word, lftpFlags, lftpOptions)
+}
+
+// curlOptions are the short options of curl that take a value; curlFlags are
+// those that take none.
+const (
+	curlOptions = "AbcCdDeEFhHKmoPQrtTuUwxXyYz"
+	curlFlags   = "012346#:aBfgGiIjJklLMnNOpqRsSvVZ"
+)
+
+// curlOption reads word as a group of curl short options, such as -su or
+// -sbNAME=SECRET, the way lftpOption does for lftp.
+func curlOption(word string) (option byte, attached string, ok bool) {
+	return groupedOption(word, curlFlags, curlOptions)
+}
+
+// groupedOption reads word as a group of short options, left to right, and
+// stops at the first one in options, whose value is the rest of the word. A
+// word with a letter in neither flags nor options is not such a group.
+func groupedOption(word, flags, options string) (option byte, attached string, ok bool) {
 	if len(word) < 2 || word[0] != '-' || word[1] == '-' {
 		return 0, "", false
 	}
 	for i := 1; i < len(word); i++ {
 		switch c := word[i]; {
-		case strings.IndexByte(lftpFlags, c) >= 0:
-		case strings.IndexByte(lftpOptions, c) >= 0:
+		case strings.IndexByte(flags, c) >= 0:
+		case strings.IndexByte(options, c) >= 0:
 			return c, word[i+1:], true
 		default:
 			return 0, "", false
@@ -785,6 +815,17 @@ func (s *argState) redactClientFlag(word string) (string, bool) {
 			}
 		}
 	}
+	if s.curl {
+		if option, value, ok := curlOption(word); ok && value != "" {
+			prefix := word[:len(word)-len(value)]
+			if option == 'b' {
+				return prefix + redactCookieValue(value), true
+			}
+			if seps := s.userSeps["-"+string(option)]; seps != "" {
+				return prefix + redactUserPassword(value, seps), true
+			}
+		}
+	}
 	for flag, seps := range s.userSeps {
 		if strings.HasPrefix(flag, "--") {
 			if value, ok := strings.CutPrefix(word, flag+"="); ok {
@@ -797,9 +838,6 @@ func (s *argState) redactClientFlag(word string) (string, bool) {
 	if s.curl {
 		if value, ok := strings.CutPrefix(word, "--cookie="); ok {
 			return "--cookie=" + redactCookieValue(value), true
-		}
-		if len(word) > 2 && strings.HasPrefix(word, "-b") {
-			return "-b" + redactCookieValue(word[2:]), true
 		}
 	}
 	return "", false
@@ -822,6 +860,18 @@ func redactCookieValue(value string) string {
 		return redactedValue
 	}
 	return redactArg(value)
+}
+
+// redactUserValue masks the word after a user flag. That flag can be another
+// program's, as mysql -E in a command that also names curl, so a client
+// password flag such as -pSECRET after it is still masked as one.
+func (s *argState) redactUserValue(value string) string {
+	if strings.HasPrefix(value, "-") {
+		if masked, ok := s.redactClientFlag(value); ok && masked != value {
+			return masked
+		}
+	}
+	return redactUserPassword(value, s.pendingUser)
 }
 
 // redactUserPassword masks the password of a user and password pair, such as
@@ -897,7 +947,7 @@ func redactShellState(script string, state argState) string {
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
 		case state.pendingUser != "":
-			masked = redactUserPassword(word, state.pendingUser)
+			masked = state.redactUserValue(word)
 		case state.pendingCookie:
 			masked = state.redactCookie(word)
 		default:
@@ -1185,7 +1235,7 @@ func redactCommandLine(parts ...[]string) {
 			case state.pendingScript:
 				argv[i] = state.redactScriptArg(arg)
 			case state.pendingUser != "":
-				argv[i] = redactUserPassword(arg, state.pendingUser)
+				argv[i] = state.redactUserValue(arg)
 			case state.pendingCookie:
 				argv[i] = state.redactCookie(arg)
 			default:
