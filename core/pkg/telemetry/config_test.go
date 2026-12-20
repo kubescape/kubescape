@@ -149,6 +149,12 @@ func TestResolveConfigRejectsMalformedEndpoints(t *testing.T) {
 		{name: "empty ipv6 brackets with port in url", endpoint: "http://[]:4317"},
 		{name: "credentials in http url", endpoint: "http://user:s3cr3t@localhost:4317"},
 		{name: "credentials in bare host port", endpoint: "user:s3cr3t@localhost:4317"},
+		{name: "hostless url with query secret", endpoint: "http://:4318/?api_key=s3cr3t"},
+		{name: "hostless url with credential-like path", endpoint: "http:///user:s3cr3t@localhost:4317"},
+		{name: "unparseable url with query secret", endpoint: "https://collector:4318/%zz?token=s3cr3t"},
+		{name: "bare endpoint with query secret", endpoint: "localhost:4317/v1/traces?token=s3cr3t"},
+		{name: "bare endpoint with secret in port", endpoint: "localhost:s3cr3t"},
+		{name: "unsupported scheme with query secret", endpoint: "grpc://collector:4317/?token=s3cr3t"},
 	}
 
 	for _, tt := range tests {
