@@ -867,8 +867,8 @@ func redactCookieValue(value string) string {
 // password flag such as -pSECRET after it is still masked as one.
 func (s *argState) redactUserValue(value string) string {
 	if strings.HasPrefix(value, "-") {
-		if masked, ok := s.redactClientFlag(value); ok && masked != value {
-			return masked
+		if masked, ok := s.redactClientFlag(value); ok {
+			value = masked
 		}
 	}
 	return redactUserPassword(value, s.pendingUser)
