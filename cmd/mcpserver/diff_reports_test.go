@@ -499,3 +499,165 @@ func TestDiffReports_PagingOffsetMustNotBeNegative(t *testing.T) {
 	}))
 	assert.True(t, result.IsError)
 }
+
+func TestDiffReports_PaginationCompletenessAcrossBucketsAndKinds(t *testing.T) {
+	t.Run("posture with different-sized buckets and include_unchanged", func(t *testing.T) {
+		var baseResults, headResults []string
+		var wantNew, wantResolved, wantUnchanged, wantIncomp []string
+
+		for i := 0; i < 3; i++ {
+			id := fmt.Sprintf("res-resolved-%d", i)
+			baseResults = append(baseResults, fmt.Sprintf(`{"resourceID":%q,"controls":[{"controlID":"C-HIGH","name":"High","status":{"status":"failed"}}]}`, id))
+			headResults = append(headResults, fmt.Sprintf(`{"resourceID":%q,"controls":[{"controlID":"C-HIGH","name":"High","status":{"status":"passed"}}]}`, id))
+			wantResolved = append(wantResolved, "C-HIGH:"+id)
+		}
+		for i := 0; i < 5; i++ {
+			id := fmt.Sprintf("res-new-%d", i)
+			baseResults = append(baseResults, fmt.Sprintf(`{"resourceID":%q,"controls":[{"controlID":"C-HIGH","name":"High","status":{"status":"passed"}}]}`, id))
+			headResults = append(headResults, fmt.Sprintf(`{"resourceID":%q,"controls":[{"controlID":"C-HIGH","name":"High","status":{"status":"failed"}}]}`, id))
+			wantNew = append(wantNew, "C-HIGH:"+id)
+		}
+		for i := 0; i < 2; i++ {
+			id := fmt.Sprintf("res-unchanged-%d", i)
+			entry := fmt.Sprintf(`{"resourceID":%q,"controls":[{"controlID":"C-HIGH","name":"High","status":{"status":"failed"}}]}`, id)
+			baseResults = append(baseResults, entry)
+			headResults = append(headResults, entry)
+			wantUnchanged = append(wantUnchanged, "C-HIGH:"+id)
+		}
+		incompID := "res-incomp-0"
+		headResults = append(headResults, fmt.Sprintf(`{"resourceID":%q,"controls":[{"controlID":"C-INCOMP-HIGH","name":"IncompHigh","status":{"status":"failed"}}]}`, incompID))
+		wantIncomp = append(wantIncomp, "C-INCOMP-HIGH:"+incompID)
+
+		base := writeDiffReportFixture(t, fmt.Sprintf(`{"results":[%s],"summaryDetails":{"controls":{"C-HIGH":{"scoreFactor":7.0}}}}`, strings.Join(baseResults, ",")))
+		head := writeDiffReportFixture(t, fmt.Sprintf(`{"results":[%s],"summaryDetails":{"controls":{"C-HIGH":{"scoreFactor":7.0},"C-INCOMP-HIGH":{"scoreFactor":7.0}}}}`, strings.Join(headResults, ",")))
+
+		ksServer := newDiffReportsTestServer(t)
+		var gotNew, gotResolved, gotUnchanged, gotIncomp []string
+		offset := 0
+		pages := 0
+		for {
+			res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "diff_reports", map[string]any{
+				"base_report":       base,
+				"head_report":       head,
+				"include_unchanged": true,
+				"limit":             2,
+				"offset":            offset,
+			}))
+			require.False(t, res.IsError, "unexpected tool error: %s", toolResultText(t, res))
+
+			var page diffReportsResult
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &page))
+			require.NotNil(t, page.Posture)
+			assert.Equal(t, diffReportsCounts{New: 5, Resolved: 3, Unchanged: 2, Incomparable: 1}, page.Counts)
+			assert.Equal(t, 2, page.Paging.Limit)
+			assert.Equal(t, offset, page.Paging.Offset)
+
+			for _, item := range page.Posture.New {
+				gotNew = append(gotNew, item.ControlID+":"+item.ResourceID)
+			}
+			for _, item := range page.Posture.Resolved {
+				gotResolved = append(gotResolved, item.ControlID+":"+item.ResourceID)
+			}
+			if page.Posture.Unchanged != nil {
+				for _, item := range *page.Posture.Unchanged {
+					gotUnchanged = append(gotUnchanged, item.ControlID+":"+item.ResourceID)
+				}
+			}
+			for _, item := range page.Posture.Incomparable {
+				gotIncomp = append(gotIncomp, item.ControlID+":"+item.ResourceID)
+			}
+
+			pages++
+			if !page.Paging.Truncated {
+				assert.Nil(t, page.Paging.NextOffset)
+				break
+			}
+			require.NotNil(t, page.Paging.NextOffset)
+			assert.Equal(t, offset+2, *page.Paging.NextOffset)
+			offset = *page.Paging.NextOffset
+		}
+
+		assert.Equal(t, 3, pages)
+		assert.ElementsMatch(t, wantNew, gotNew)
+		assert.ElementsMatch(t, wantResolved, gotResolved)
+		assert.ElementsMatch(t, wantUnchanged, gotUnchanged)
+		assert.ElementsMatch(t, wantIncomp, gotIncomp)
+	})
+
+	t.Run("vulnerability with different-sized buckets and include_unchanged", func(t *testing.T) {
+		var baseMatches, headMatches []string
+		var wantNew, wantResolved, wantUnchanged []string
+
+		for i := 0; i < 3; i++ {
+			id := fmt.Sprintf("CVE-RES-%d", i)
+			pkg := fmt.Sprintf("pkg-res-%d", i)
+			baseMatches = append(baseMatches, fmt.Sprintf(`{"vulnerability":{"id":%q,"severity":"High","fix":{"versions":[]}},"artifact":{"name":%q,"version":"1.0","type":"apk"}}`, id, pkg))
+			wantResolved = append(wantResolved, id+":"+pkg)
+		}
+		for i := 0; i < 5; i++ {
+			id := fmt.Sprintf("CVE-NEW-%d", i)
+			pkg := fmt.Sprintf("pkg-new-%d", i)
+			headMatches = append(headMatches, fmt.Sprintf(`{"vulnerability":{"id":%q,"severity":"Critical","fix":{"versions":[]}},"artifact":{"name":%q,"version":"1.0","type":"apk"}}`, id, pkg))
+			wantNew = append(wantNew, id+":"+pkg)
+		}
+		for i := 0; i < 2; i++ {
+			id := fmt.Sprintf("CVE-SAME-%d", i)
+			pkg := fmt.Sprintf("pkg-same-%d", i)
+			entry := fmt.Sprintf(`{"vulnerability":{"id":%q,"severity":"Medium","fix":{"versions":[]}},"artifact":{"name":%q,"version":"1.0","type":"apk"}}`, id, pkg)
+			baseMatches = append(baseMatches, entry)
+			headMatches = append(headMatches, entry)
+			wantUnchanged = append(wantUnchanged, id+":"+pkg)
+		}
+
+		base := writeDiffReportFixture(t, fmt.Sprintf(`{"matches":[%s],"source":{"target":{"userInput":"app:1.0"}}}`, strings.Join(baseMatches, ",")))
+		head := writeDiffReportFixture(t, fmt.Sprintf(`{"matches":[%s],"source":{"target":{"userInput":"app:1.1"}}}`, strings.Join(headMatches, ",")))
+
+		ksServer := newDiffReportsTestServer(t)
+		var gotNew, gotResolved, gotUnchanged []string
+		offset := 0
+		pages := 0
+		for {
+			res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "diff_reports", map[string]any{
+				"base_report":       base,
+				"head_report":       head,
+				"include_unchanged": true,
+				"limit":             2,
+				"offset":            offset,
+			}))
+			require.False(t, res.IsError, "unexpected tool error: %s", toolResultText(t, res))
+
+			var page diffReportsResult
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &page))
+			require.NotNil(t, page.Vulnerability)
+			assert.Equal(t, diffReportsCounts{New: 5, Resolved: 3, Unchanged: 2}, page.Counts)
+			assert.Equal(t, 2, page.Paging.Limit)
+			assert.Equal(t, offset, page.Paging.Offset)
+
+			for _, item := range page.Vulnerability.New {
+				gotNew = append(gotNew, item.ID+":"+item.Package)
+			}
+			for _, item := range page.Vulnerability.Resolved {
+				gotResolved = append(gotResolved, item.ID+":"+item.Package)
+			}
+			if page.Vulnerability.Unchanged != nil {
+				for _, item := range *page.Vulnerability.Unchanged {
+					gotUnchanged = append(gotUnchanged, item.ID+":"+item.Package)
+				}
+			}
+
+			pages++
+			if !page.Paging.Truncated {
+				assert.Nil(t, page.Paging.NextOffset)
+				break
+			}
+			require.NotNil(t, page.Paging.NextOffset)
+			assert.Equal(t, offset+2, *page.Paging.NextOffset)
+			offset = *page.Paging.NextOffset
+		}
+
+		assert.Equal(t, 3, pages)
+		assert.ElementsMatch(t, wantNew, gotNew)
+		assert.ElementsMatch(t, wantResolved, gotResolved)
+		assert.ElementsMatch(t, wantUnchanged, gotUnchanged)
+	})
+}
