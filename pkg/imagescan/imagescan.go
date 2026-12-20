@@ -60,6 +60,7 @@ import (
 	containerregistryV1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	containerregistryV1Types "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/hashicorp/go-getter"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -598,6 +599,10 @@ func normalizeDockerHubRegistry(registry string) string {
 }
 
 func sanitizeCredentialsForTransport(userInput string, creds RegistryCredentials) RegistryCredentials {
+	return sanitizeCredentialsForTransportWithMode(userInput, creds, false)
+}
+
+func sanitizeCredentialsForTransportWithMode(userInput string, creds RegistryCredentials, literalImageRef bool) RegistryCredentials {
 	if !creds.hasAuthenticator() {
 		return creds
 	}
@@ -606,10 +611,16 @@ func sanitizeCredentialsForTransport(userInput string, creds RegistryCredentials
 		logger.L().Warning("refusing to send registry credentials over plain http", helpers.String("authority", trimmed.Authority))
 		return RegistryCredentials{}
 	}
-	normalizedInput := normalizeImageRefRegistryHost(userInput)
-	_, parseTarget, isLocal := peelOptionalRegistrySelector(strings.TrimSpace(normalizedInput))
-	if isLocal {
-		return creds
+	var parseTarget string
+	if literalImageRef {
+		parseTarget = normalizeRegistryReferenceForRemote(userInput)
+	} else {
+		normalizedInput := normalizeImageRefRegistryHost(userInput)
+		var isLocal bool
+		_, parseTarget, isLocal = peelOptionalRegistrySelector(strings.TrimSpace(normalizedInput))
+		if isLocal {
+			return creds
+		}
 	}
 	ref, err := name.ParseReference(strings.TrimSpace(parseTarget))
 	if err != nil {
@@ -920,6 +931,10 @@ func packagesFromSyftSBOM(srcDesc source.Description, s *sbom.SBOM) ([]pkg.Packa
 	}, s, nil
 }
 
+var hostArch = func() string {
+	return runtime.GOARCH
+}
+
 // provideFromRegistryWithGuard pulls a remote registry image using a
 // scanner-owned httpsOnlyAuthTransport (without mutating http.DefaultTransport)
 // and catalogs packages via Syft with full context cancellation support.
@@ -944,7 +959,7 @@ func provideRegistryImageWithGuard(ctx context.Context, userInput string, creds 
 	indexSelectPlatform := requiredPlatform
 	if indexSelectPlatform == nil && useHostDefaultPlatform {
 		indexSelectPlatform = &image.Platform{
-			Architecture: runtime.GOARCH,
+			Architecture: hostArch(),
 			OS:           "linux",
 		}
 	}
@@ -973,7 +988,8 @@ func provideRegistryImageWithGuard(ctx context.Context, userInput string, creds 
 
 	isSchema1 := false
 	v1Img, err := descriptor.Image()
-	if errors.Is(err, remote.ErrSchema1) {
+	if errors.Is(err, remote.ErrSchema1) &&
+		(descriptor.MediaType == containerregistryV1Types.DockerManifestSchema1 || descriptor.MediaType == containerregistryV1Types.DockerManifestSchema1Signed) {
 		isSchema1 = true
 		descriptor.Platform = nil
 		v1Img, err = descriptor.Schema1()
@@ -1396,7 +1412,7 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 		return nil, err
 	}
 	options.Platform = platform
-	creds = sanitizeCredentialsForTransport(userInput, creds)
+	creds = sanitizeCredentialsForTransportWithMode(userInput, creds, options.LiteralImageRef)
 
 	var (
 		packages   []pkg.Package
@@ -1405,6 +1421,8 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 	)
 	if len(s.sources) > 0 {
 		packages, pkgContext, syftSBOM, err = provideFromRegistryWithGuard(ctx, userInput, creds, options, s.keychain)
+	} else if options.LiteralImageRef {
+		packages, pkgContext, syftSBOM, err = provideRegistryImageWithGuard(ctx, userInput, creds, options, s.keychain, true, true)
 	} else {
 		packages, pkgContext, syftSBOM, err = provideWithGuard(ctx, userInput, creds, options, s.keychain)
 	}
@@ -1910,6 +1928,17 @@ func NewScanServiceWithMatchersAndSources(distCfg distribution.Config, installCf
 		sources:            sources,
 		keychain:           newRegistryKeychain(),
 	}, nil
+}
+
+// NewScanServiceWithVulnerabilityProvider creates a Service backed by a caller-supplied
+// vulnerability provider while wiring the standard VEX client and registry keychain.
+func NewScanServiceWithVulnerabilityProvider(vp vulnerability.Provider, useDefaultMatchers bool) *Service {
+	return &Service{
+		vp:                 vp,
+		useDefaultMatchers: useDefaultMatchers,
+		vexClient:          NewVexClient(),
+		keychain:           newRegistryKeychain(),
+	}
 }
 
 // wrapDBLoadError adds a hint when the database update was skipped and the

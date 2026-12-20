@@ -498,18 +498,21 @@ func splitHarborRegistryURL(raw string) (scheme, host string) {
 
 // validateHarborRegistryMapping rejects a mapping that would send Harbor images to a localhost, loopback, private or numeric IP address, where image pulls may use plain http.
 func validateHarborRegistryMapping(registryURL string, mapping map[string]string, allowHTTP bool) error {
-	if allowHTTP {
+	if allowHTTP || len(mapping) == 0 {
 		return nil
 	}
 	_, host := splitHarborRegistryURL(registryURL)
-	for from, to := range mapping {
-		if !strings.EqualFold(strings.TrimSpace(from), host) {
-			continue
-		}
-		toHost, _, _ := strings.Cut(strings.TrimSpace(to), "/")
-		if fallbackCapableHost(toHost) {
-			return fmt.Errorf("--registry-mapping %s=%s maps the Harbor registry to a localhost, loopback, private or numeric IP address, where image pulls may use plain http; map it to a DNS name, or add --allow-http-registry for a local or test Harbor", from, to)
-		}
+	lookupHost := host
+	if ref, err := reference.ParseNormalizedNamed(host + "/project/image"); err == nil {
+		lookupHost = reference.Domain(ref)
+	}
+	from, to, matched := imagescan.LookupRegistryMapping(mapping, lookupHost)
+	if !matched {
+		return nil
+	}
+	toHost, _, _ := strings.Cut(strings.TrimSpace(to), "/")
+	if fallbackCapableHost(toHost) {
+		return fmt.Errorf("--registry-mapping %s=%s maps the Harbor registry to a localhost, loopback, private or numeric IP address, where image pulls may use plain http; map it to a DNS name, or add --allow-http-registry for a local or test Harbor", from, to)
 	}
 	return nil
 }
