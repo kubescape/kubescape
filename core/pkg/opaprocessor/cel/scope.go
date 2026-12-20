@@ -48,12 +48,40 @@ func (v *VAP) AppliesTo(obj map[string]any) bool {
 	if !included {
 		return false
 	}
-	for i := range v.matchConstraints.ExcludeResourceRules {
-		if resourceRuleMatches(&v.matchConstraints.ExcludeResourceRules[i], target, matchPolicy) {
-			return false
+	if len(v.matchConstraints.ExcludeResourceRules) > 0 {
+		scope := resolveObjectScope(obj, target)
+		for i := range v.matchConstraints.ExcludeResourceRules {
+			if exclusionRuleMatches(&v.matchConstraints.ExcludeResourceRules[i], target, scope, matchPolicy) {
+				return false
+			}
 		}
 	}
 	return objectSelectorMatches(v.matchConstraints.ObjectSelector, obj)
+}
+
+// exclusionRuleMatches is resourceRuleMatches for an excludeResourceRules
+// entry. An inclusion may be widened when the object's scope is unknown, since
+// evaluating an extra object only adds a result. An exclusion may not: it drops
+// the object from the policy, so the scan reports nothing where the cluster
+// would deny. A scoped exclusion therefore matches only when the object's
+// scope is proven, the way resolveObjectScope proves it for a binding. An
+// offline manifest commonly omits metadata.namespace, and a Cluster exclusion
+// must not exempt a Deployment for that, nor a Namespaced one a ClusterRole.
+func exclusionRuleMatches(rule *admissionregistrationv1.NamedRuleWithOperations, target scopedObject, scope objectScope, matchPolicy admissionregistrationv1.MatchPolicyType) bool {
+	if rule.Scope != nil && *rule.Scope != admissionregistrationv1.AllScopes {
+		want := scopeNamespaced
+		if *rule.Scope == admissionregistrationv1.ClusterScope {
+			want = scopeCluster
+		}
+		if scope != want {
+			return false
+		}
+	}
+	return matchesOperation(rule.Operations) &&
+		matchesValue(rule.APIGroups, target.gvr.Group) &&
+		matchesAPIVersion(rule.APIVersions, target.gvr.Version, matchPolicy) &&
+		matchesResource(rule.Resources, target.resources) &&
+		matchesName(rule.ResourceNames, target.name)
 }
 
 // objectSelectorMatches evaluates matchConstraints.objectSelector against the
@@ -235,8 +263,8 @@ func matchesAPIVersion(allowed []string, version string, matchPolicy admissionre
 // reverse is not provable — the apiserver defaults metadata.namespace before
 // admission, so an absent one does not make the object cluster-scoped — which
 // is why a Namespaced rule matches regardless, the same widening appliesTo
-// applies to an undeterminable kind. Exclude rules get this symmetrically: a
-// Cluster-scoped exclusion does not exempt an object we know is namespaced.
+// applies to an undeterminable kind. Exclude rules do not use it: see
+// exclusionRuleMatches.
 func matchesScope(scope *admissionregistrationv1.ScopeType, namespaced bool) bool {
 	if scope == nil || *scope != admissionregistrationv1.ClusterScope {
 		return true

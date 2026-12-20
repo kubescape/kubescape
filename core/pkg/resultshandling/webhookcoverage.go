@@ -1,11 +1,23 @@
 package resultshandling
 
 import (
+	"slices"
+
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/vapreconcile"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
 )
+
+// PrepareWebhookReport matches the original labels and namespaces once, before
+// the anonymizer maps them. Later printers must reuse these match decisions.
+func (rh *ResultsHandler) PrepareWebhookReport(scanInfo *cautils.ScanInfo) {
+	if rh == nil || rh.ScanData == nil || rh.webhookPrepared {
+		return
+	}
+	rh.webhookPrepared = true
+	rh.ScanData.WebhookCoverage = buildWebhookCoverage(rh.ScanData, scanInfo)
+}
 
 // BuildWebhookCoverage runs the resources collected in scanData through the
 // admission webhook matcher, exactly as HandleResults does, so a caller that
@@ -25,24 +37,13 @@ func buildWebhookCoverage(scanData *cautils.OPASessionObj, scanInfo *cautils.Sca
 	}
 	catalog := scanData.GetCatalog()
 
-	var subjects []webhookcoverage.Subject
+	subjects := slices.Clone(scanData.WebhookDeduplicatedSubjects)
 	if catalog != nil {
 		catalog.ForEach(func(_ string, res workloadinterface.IMetadata) bool {
 			if res == nil {
 				return true
 			}
-			s := webhookcoverage.Subject{
-				APIVersion: res.GetApiVersion(),
-				Kind:       res.GetKind(),
-				Namespace:  res.GetNamespace(),
-				Name:       res.GetName(),
-			}
-			// A collected object's labels are known even when there are none.
-			if basic, ok := res.(workloadinterface.IBasicWorkload); ok {
-				s.Labels = basic.GetLabels()
-				s.LabelsKnown = true
-			}
-			subjects = append(subjects, s)
+			subjects = append(subjects, webhookcoverage.SubjectFromResource(res))
 			return true
 		})
 	}

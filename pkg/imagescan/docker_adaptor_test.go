@@ -336,3 +336,131 @@ func TestDockerAdaptor_ShortNonFinalPageWithNextContinues(t *testing.T) {
 		"docker.io/short-ns/repo-2:latest",
 	}, images)
 }
+
+func TestDockerAdaptor_HugeRetryAfterIsCappedNotIgnored(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		// 1e10 seconds overflows time.Duration when multiplied by time.Second.
+		w.Header().Set("Retry-After", "10000000000")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	adaptor := NewDockerAdaptor(
+		WithDockerAPIBaseURL(srv.URL),
+		WithDockerInsecureHTTPCredentials(),
+		WithDockerMaxRetries(2),
+		WithDockerRetryBackoff(time.Millisecond),
+	)
+	require.NoError(t, adaptor.Login(context.Background(), "docker.io", RegistryCredentials{Token: "dckr_pat_" + t.Name()}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := adaptor.ListRepositories(ctx, "ns")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, int32(1), attempts.Load(), "the server asked the client to back off, so no retry should have been sent yet")
+}
+
+func TestDockerAdaptor_RetryAfterDoesNotDoubleSleep(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(dockerRepoListResponse{
+			Results: []DockerRepository{{Name: "nginx"}},
+		})
+	}))
+	defer srv.Close()
+
+	adaptor := NewDockerAdaptor(
+		WithDockerAPIBaseURL(srv.URL),
+		WithDockerInsecureHTTPCredentials(),
+		WithDockerMaxRetries(1),
+		WithDockerRetryBackoff(3*time.Second),
+	)
+	require.NoError(t, adaptor.Login(context.Background(), "docker.io", RegistryCredentials{Token: "dckr_pat_" + t.Name()}))
+
+	start := time.Now()
+	repos, err := adaptor.ListRepositories(context.Background(), "ns")
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	require.Len(t, repos, 1)
+	assert.Equal(t, int32(2), attempts.Load())
+	assert.GreaterOrEqual(t, elapsed, 900*time.Millisecond)
+	assert.Less(t, elapsed, 2500*time.Millisecond, "Retry-After sleep must not be followed by exponential RetryBackoff sleep")
+}
+
+func TestDockerAdaptor_PaginationGuards(t *testing.T) {
+	t.Run("rejects repeated next page in repository listing", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(dockerRepoListResponse{
+				Results: []DockerRepository{{Name: "repo-1"}},
+				Next:    "https://hub.docker.com/v2/namespaces/ns/repositories?page=2",
+			})
+		}))
+		defer srv.Close()
+
+		adaptor := NewDockerAdaptor(WithDockerAPIBaseURL(srv.URL))
+		require.NoError(t, adaptor.Login(context.Background(), "docker.io", RegistryCredentials{}))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err := adaptor.ListRepositories(ctx, "ns")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "repeated next page")
+		assert.Equal(t, int32(2), requests.Load())
+	})
+
+	t.Run("rejects repeated next page in tag listing", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(dockerTagListResponse{
+				Results: []DockerTag{{Name: "latest"}},
+				Next:    "https://hub.docker.com/v2/namespaces/ns/repositories/repo/tags?page=2",
+			})
+		}))
+		defer srv.Close()
+
+		adaptor := NewDockerAdaptor(WithDockerAPIBaseURL(srv.URL))
+		require.NoError(t, adaptor.Login(context.Background(), "docker.io", RegistryCredentials{}))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err := adaptor.ListTags(ctx, "ns", "repo")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "repeated next page")
+		assert.Equal(t, int32(2), requests.Load())
+	})
+
+	t.Run("caps runaway distinct next pages", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			page := r.URL.Query().Get("page")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(dockerRepoListResponse{
+				Results: []DockerRepository{{Name: "repo-" + page}},
+				Next:    "https://hub.docker.com/v2/namespaces/ns/repositories?next=" + page,
+			})
+		}))
+		defer srv.Close()
+
+		adaptor := NewDockerAdaptor(WithDockerAPIBaseURL(srv.URL))
+		require.NoError(t, adaptor.Login(context.Background(), "docker.io", RegistryCredentials{}))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := adaptor.ListRepositories(ctx, "ns")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeded")
+	})
+}

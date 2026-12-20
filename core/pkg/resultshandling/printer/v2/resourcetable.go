@@ -465,6 +465,9 @@ func generateResourceRowsWithPreserved(controls []resourcesresults.ResourceAssoc
 		}
 
 		row[resourceColumnURL] = cautils.GetControlLink(controls[i].GetID())
+		// Only --show-evidence fills the assisted remediation column. Without
+		// it the cell is empty: a nil cell is rendered as "<nil>".
+		row[resourceColumnPath] = ""
 		if showEvidence {
 			displayed := cautils.EvidenceControl(summaryDetails, controls[i])
 			paths := evidencePathsWithCurrentValues(&displayed, resource, showSecrets, preserved)

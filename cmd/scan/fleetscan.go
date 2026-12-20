@@ -2,6 +2,7 @@ package scan
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -320,6 +321,7 @@ func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[stri
 	if err != nil {
 		return fmt.Errorf("--fleet-report %q: %w", fleetReport, err)
 	}
+	targetKey := outputCollisionKey(target)
 	fleetInfo, fleetExists := existingFileTarget(fleetReport)
 
 	for kubeContext, path := range outputPaths {
@@ -328,7 +330,7 @@ func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[stri
 			if err != nil {
 				return fmt.Errorf("--output for %q: %w", kubeContext, err)
 			}
-			if resolved == target {
+			if outputCollisionKey(resolved) == targetKey {
 				return fmt.Errorf("--fleet-report %q resolves to the per-context report for %q; the fleet report would overwrite it", fleetReport, kubeContext)
 			}
 			if !fleetExists {
@@ -367,11 +369,15 @@ func resolvePath(path string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		// The components are concatenated rather than the paths, because
+		anchor = cwd
+		// On Windows, \reports\fleet.json starts at the root of the current
+		// drive: only the volume comes from the working directory. Otherwise the
+		// components are concatenated rather than the paths, because
 		// filepath.Join would clean the result and undo the very distinction
 		// this function exists to preserve.
-		anchor = cwd
-		remaining = append(splitPath(cwd), remaining...)
+		if !rootedOnCurrentVolume(path) {
+			remaining = append(splitPath(cwd), remaining...)
+		}
 	}
 
 	resolved := rootOf(anchor)
@@ -413,6 +419,13 @@ func resolvePath(path string) (string, error) {
 	}
 
 	return resolved, nil
+}
+
+// rootedOnCurrentVolume reports whether path names the root of the current
+// volume without saying which volume, as \reports\fleet.json does on Windows.
+// Elsewhere such a path is absolute and never reaches here.
+func rootedOnCurrentVolume(path string) bool {
+	return filepath.VolumeName(path) == "" && path != "" && os.IsPathSeparator(path[0])
 }
 
 // splitPath breaks path into its components, dropping the leading root and any
@@ -867,12 +880,23 @@ func perContextOutputPaths(output string, kubeContexts, formats []string, scanIm
 	paths := make(map[string]string, len(kubeContexts))
 	collisions := make(map[string][]string)   // comparison key -> contexts that derived it
 	collisionPaths := make(map[string]string) // comparison key -> first original spelling
-	caseFolder := cases.Fold()
 
 	for _, kubeContext := range kubeContexts {
 		path, err := perContextOutputPath(output, kubeContext)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", kubeContext, err)
+		}
+		// The printers add a format extension or a CSV companion suffix to
+		// this name, so the bound has to cover what they write.
+		// Hashing an overlong name can drop an extension it had, which makes
+		// the printers append more, so measure again until the bound holds.
+		reserved := 0
+		for suffix := printerSuffixBytes(path, formats, scanImages); suffix > reserved; suffix = printerSuffixBytes(path, formats, scanImages) {
+			reserved = suffix
+			path, err = perContextOutputPathWithSuffix(output, kubeContext, reserved)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", kubeContext, err)
+			}
 		}
 		paths[kubeContext] = path
 		if path == os.DevNull {
@@ -885,10 +909,7 @@ func perContextOutputPaths(output string, kubeContexts, formats []string, scanIm
 		// such as "report.prod" and "report.prod.json" under --format json,
 		// are still caught.
 		for _, destination := range printerDestinations(path, formats, scanImages) {
-			// Normalize around case folding so names that differ in case or
-			// Unicode composition share a key.
-			folded := caseFolder.String(norm.NFD.String(destination))
-			key := norm.NFD.String(folded)
+			key := outputCollisionKey(destination)
 			collisions[key] = append(collisions[key], kubeContext)
 			if _, ok := collisionPaths[key]; !ok {
 				collisionPaths[key] = destination // keep the first spelling for the error message
@@ -910,6 +931,27 @@ func perContextOutputPaths(output string, kubeContexts, formats []string, scanIm
 	}
 
 	return paths, nil
+}
+
+// printerSuffixBytes returns how many bytes the longest file name the printers
+// write for path has beyond path's own name.
+func printerSuffixBytes(path string, formats []string, scanImages bool) int {
+	own := len(filepath.Base(path))
+	suffix := 0
+	for _, destination := range printerDestinations(path, formats, scanImages) {
+		if extra := len(filepath.Base(destination)) - own; extra > suffix {
+			suffix = extra
+		}
+	}
+	return suffix
+}
+
+// outputCollisionKey is the form two report paths are compared in. Case and
+// Unicode composition are folded, because the default filesystems on Windows
+// and macOS open the same file for names that differ only in those, so
+// "REPORT.prod.json" there replaces "report.prod.json".
+func outputCollisionKey(path string) string {
+	return norm.NFD.String(cases.Fold().String(norm.NFD.String(path)))
 }
 
 // fleetOutputFile gives an --output that names a directory (a trailing
@@ -940,16 +982,21 @@ func fleetOutputFile(output string, formats []string) string {
 // perContextOutputPath derives context's own report path from the
 // --output the user gave for the fleet as a whole, by inserting a
 // filesystem-safe form of context before the final extension: report.json +
-// "kind-fleet-test-a" -> report.kind-fleet-test-a.json. Path separators in
-// context (which kube context names can technically contain, e.g. some
-// cloud-provider-generated names) are replaced so the result can't escape
-// the output directory or be misread as one. Callers scanning a batch of
+// "kind-fleet-test-a" -> report.kind-fleet-test-a.json. Path separators
+// retain their existing underscore mapping. Windows-invalid characters,
+// control characters, percent signs, and trailing dots and spaces are
+// escaped to preserve distinguishable report names. Callers scanning a batch of
 // contexts should use perContextOutputPaths instead, which also rejects
 // collisions between two different contexts' derived paths.
 func perContextOutputPath(output, kubeContext string) (string, error) {
-	sanitized := strings.NewReplacer("/", "_", "\\", "_", string(filepath.Separator), "_").Replace(kubeContext)
-	sanitized = strings.TrimSpace(sanitized)
-	if sanitized == "" {
+	return perContextOutputPathWithSuffix(output, kubeContext, 0)
+}
+
+// perContextOutputPathWithSuffix is perContextOutputPath for a report whose
+// printer appends suffix more bytes to the file name, as a format extension
+// or the CSV image companion does. They count toward the filename limit.
+func perContextOutputPathWithSuffix(output, kubeContext string, suffix int) (string, error) {
+	if strings.TrimSpace(kubeContext) == "" {
 		return "", fmt.Errorf("empty kube context name")
 	}
 
@@ -962,8 +1009,47 @@ func perContextOutputPath(output, kubeContext string) (string, error) {
 		return os.DevNull, nil
 	}
 
+	// Preserve the existing path-separator mapping, but escape newly
+	// sanitized characters instead of collapsing them into underscores.
+	// Escape the percent marker itself so literal escape sequences cannot
+	// collide with encoded characters in a separate fleet invocation.
+	trailingStart := len(strings.TrimRight(kubeContext, ". "))
+	var encoded strings.Builder
+	for i, r := range kubeContext {
+		switch {
+		case r == '/' || r == '\\':
+			encoded.WriteByte('_')
+		case r < 32 || strings.ContainsRune(`<>:"|?*%`, r):
+			fmt.Fprintf(&encoded, "%%%02x", r)
+		case i >= trailingStart && (r == '.' || r == ' '):
+			fmt.Fprintf(&encoded, "%%%02x", r)
+		default:
+			encoded.WriteRune(r)
+		}
+	}
+	sanitized := encoded.String()
+
 	dir, base := filepath.Split(output)
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
+	// Bound the complete filename component, not just the encoded context.
+	// A 255-byte budget also conservatively bounds Windows UTF-16 components.
+	const maxFilenameBytes = 255
+
+	if len(stem)+1+len(sanitized)+len(ext)+suffix > maxFilenameBytes {
+		// Use the original context for a stable, collision-resistant identity.
+		// "%h" cannot occur in a normally encoded context because literal
+		// percent characters are escaped and encoded bytes use hexadecimal.
+		digest := sha256.Sum256([]byte(kubeContext))
+		sanitized = fmt.Sprintf("%%h%x", digest)
+
+		if len(stem)+1+len(sanitized)+len(ext)+suffix > maxFilenameBytes {
+			return "", fmt.Errorf(
+				"output filename %q leaves insufficient space for a bounded per-context report filename (maximum %d bytes); use a shorter output basename",
+				base, maxFilenameBytes,
+			)
+		}
+	}
+
 	return filepath.Join(dir, stem+"."+sanitized+ext), nil
 }

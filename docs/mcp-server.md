@@ -60,6 +60,22 @@ kubescape mcpserver --workspace /path/to/project
 
 When workspace containment is enabled, local scanning tools (`scan_local_iac`, `scan_local_iac_controls`, and `scan_workload` with `path`) validate that all scanned files and targets remain within the workspace boundary. Any attempt to traverse out of the workspace via parent directory references (`../`) or escaping symlinks is immediately rejected with an `INVALID_ARGUMENT` error. If omitted, the server operates in unconstrained mode and logs a warning on startup.
 
+### Windows workspace paths when upgrading
+
+A workspace path that starts with a single slash or backslash and has no drive
+letter is relative to the root of the process's current drive, not its current
+directory. An older version could select a different directory for this
+spelling. The MCP server warns at startup if it sees this setting.
+
+Before upgrading, check which directory you intend to allow. Update
+`--workspace` or `KUBESCAPE_WORKSPACE_DIR` to that directory's
+drive-qualified absolute path, then restart the server. For example, in
+PowerShell:
+
+```powershell
+kubescape mcpserver --workspace 'C:\Projects\my-app'
+```
+
 To serve clients over HTTP instead, use the SSE transport. It listens on `127.0.0.1` only, on port 8080 unless `--port` says otherwise, and answers `403` to a request whose `Origin` header names another site. Clients that send no `Origin`, such as CLIs, are unaffected:
 
 ```bash
@@ -344,7 +360,7 @@ Each item gives:
 - `packages`: up to 3 of the packages that carry it (name, version, type and `purl`), and `packages_total`. The package object omits `purl` when unavailable. Two packages that differ only in their PURL (two Maven artifacts in different groups, say) are two packages.
 - `fixable`, and `fixed_in` with every fixed version the reports name.
 
-`counts` cover every CVE that matched, not only the items returned: by severity, by `loaded`, how many are fixable, and how many workloads have at least one of them. `loaded_only` (which keeps `unknown`), `fixable_only`, `namespace` and `min_severity` work as in `what_to_fix_first`, and are applied to findings before they are grouped, so the counts describe the filtered result. `truncated` is `true` when entries remain after the current page, and `next_offset` gives the offset of the next item. The final page has `truncated: false` and omits `next_offset`, even if `total` exceeds `limit`. When `truncated` is `true` and `namespace` is unset, `narrow_with` gives the number of CVEs per namespace when they are in more than one namespace (as in `what_to_fix_first`, it is left out when one namespace has them all, since narrowing to it would not cut the answer). An agent should narrow the question rather than read the next page; `offset` is for programs that read every item. Each call reads the reports again, so if a report changes between two calls, a CVE can be listed twice or not at all, and `total` is the count at the latest call.
+`counts` cover every CVE that matched, not only the items returned: by severity, by `loaded`, how many are fixable, and how many workloads have at least one of them. `loaded_only` (which keeps `unknown`), `fixable_only`, `namespace` and `min_severity` work as in `what_to_fix_first`, and are applied to findings before they are grouped, so the counts describe the filtered result. `truncated` is `true` when entries remain after the current page, and `next_offset` gives the offset of the next item. The final page has `truncated: false` and omits `next_offset`, even if `total` exceeds `limit`. When `truncated` is `true` and `namespace` is unset, `narrow_with` gives the number of CVEs per namespace when they are in more than one namespace (as in `what_to_fix_first`, it is left out when all matching findings are confined to a single namespace). An agent should narrow the question rather than read the next page; `offset` is for programs that read every item. Each call reads the reports again, so if a report changes between two calls, a CVE can be listed twice or not at all, and `total` is the count at the latest call.
 
 **Parameters:**
 | Parameter | Type | Required | Description |
@@ -557,7 +573,9 @@ A package also matches under a source (upstream) package name: kubevuln records 
 
 The tool reads vulnerability reports, which list packages with a recorded vulnerability, not every installed package. A package version with no recorded vulnerability has no row, including one whose advisory is not in the scanner database yet, and an empty answer does not prove that no workload runs the package. Every response, including an empty one, carries this in its `note` and lists only what the reports contain.
 
-`loaded` collapses the loaded signal of those vulnerabilities the same way [`what_to_fix_first`](#what_to_fix_first) pairs the workload's filtered report with its image's full report: `yes` when at least one is in the filtered (relevancy) report, `no` when none is and that report was made from the container's completed runtime profile, and `unknown` when relevancy is off, the container has only its image's report through a `VulnerabilityManifestSummary`, or the filtered report was written before runtime profiling completed. A vulnerability that only the filtered report names, because that report is newer than the image's full report, counts as `yes`. A package that is loaded somewhere scores the advisory's impact far higher, so filter on it before raising the priority of a workload.
+`loaded` collapses the loaded signal of those vulnerabilities the same way [`what_to_fix_first`](#what_to_fix_first) pairs the workload's filtered report with its image's full report: `yes` when at least one is in the filtered (relevancy) report, `no` when none is and that report was made from the container's completed runtime profile, and `unknown` when relevancy is off, the container has only its image's report through a `VulnerabilityManifestSummary`, the filtered report was written before runtime profiling completed, or the only evidence that the package may be loaded comes from a finding excluded as ambiguous (see below). A vulnerability that only the filtered report names, because that report is newer than the image's full report, counts as `yes`. A package that is loaded somewhere scores the advisory's impact far higher, so filter on it before raising the priority of a workload.
+
+A finding whose PURL has no namespace (`pkg:maven/common@1`) cannot always be tied to one package. It is left out of `vulnerabilities` only when all of these hold: the query does not match it by its own installed name or by one of its own source (upstream) names, so it reaches the row only through that shared copy; the container holds a selected package with the same name, version and ecosystem; and that copy is recorded under more than one PURL namespace (`group-a` and `group-b`, say), so the finding could belong to any of them. A namespace-less finding that the query matches by its own name or upstream is counted as usual, and its loaded state applies to the row. When a finding is excluded, the response carries a warning, and each row that may be missing it has `ambiguous_findings_excluded: true`, whatever the excluded finding's loaded state; the flag does not say the finding belongs to the row's package, only that it might. An excluded finding never makes a row `loaded: yes`: if it may be loaded and the row has no evidence of its own, the row is `unknown`, and a row with confirmed evidence of its own stays `yes`.
 
 **Parameters:**
 | Parameter | Type | Required | Description |

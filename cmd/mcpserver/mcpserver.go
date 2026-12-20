@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 
+	"github.com/kubescape/kubescape/v4/cmd/lsp"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
@@ -1447,7 +1449,22 @@ func validateMCPOptions(transport string, port int) (string, error) {
 	}
 }
 
+// workspaceMigrationWarning describes ambiguous Windows workspace settings
+// without changing which directory is selected.
+func workspaceMigrationWarning(goos, workspace string) string {
+	isSeparator := func(b byte) bool { return b == '\\' || b == '/' }
+	if goos != "windows" || workspace == "" || !isSeparator(workspace[0]) ||
+		(len(workspace) > 1 && isSeparator(workspace[1])) {
+		return ""
+	}
+	return "Windows MCP workspace is root-relative without a drive; use a drive-qualified absolute path in --workspace or KUBESCAPE_WORKSPACE_DIR to pin the intended directory"
+}
+
 func mcpServerEntrypoint(ctx context.Context, transport string, port int, workspaceOpt ...string) error {
+	return mcpServerEntrypointForOS(ctx, logger.L(), runtime.GOOS, transport, port, workspaceOpt...)
+}
+
+func mcpServerEntrypointForOS(ctx context.Context, startupLogger helpers.ILogger, goos, transport string, port int, workspaceOpt ...string) error {
 	normTransport, err := validateMCPOptions(transport, port)
 	if err != nil {
 		return err
@@ -1462,6 +1479,9 @@ func mcpServerEntrypoint(ctx context.Context, transport string, port int, worksp
 		workspace = envWorkspace
 	}
 	if workspace != "" {
+		if warning := workspaceMigrationWarning(goos, workspace); warning != "" {
+			startupLogger.Warning(warning)
+		}
 		canonWorkspace, err := pathcontainment.ResolveBaseDir(workspace)
 		if err != nil {
 			return fmt.Errorf("failed to resolve workspace directory %q: %w", workspace, err)
@@ -1530,7 +1550,7 @@ func mcpServerEntrypoint(ctx context.Context, transport string, port int, worksp
 		}
 		return nil
 	case "stdio":
-		if err := server.ServeStdio(s); err != nil {
+		if err := server.NewStdioServer(s).Listen(ctx, os.Stdin, lsp.ProtocolOut()); err != nil {
 			return fmt.Errorf("server error: %w", err)
 		}
 		return nil
@@ -1742,10 +1762,11 @@ func GetMCPServerCmd() *cobra.Command {
 	var port int
 	var workspace string
 	cmd := &cobra.Command{
-		Use:   "mcpserver",
-		Short: "Start the Kubescape MCP server",
-		Long:  `Start the Kubescape MCP server`,
-		Args:  cobra.NoArgs,
+		Use:         "mcpserver",
+		Short:       "Start the Kubescape MCP server",
+		Long:        `Start the Kubescape MCP server`,
+		Annotations: map[string]string{lsp.StdoutAnnotation: "true"},
+		Args:        cobra.NoArgs,
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			norm, err := validateMCPOptions(transport, port)
 			if err != nil {
@@ -1766,6 +1787,6 @@ func GetMCPServerCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&transport, "transport", "t", "stdio", "Transport protocol to use (stdio or sse)")
 	cmd.Flags().IntVarP(&port, "port", "p", 8080, "Port to use for SSE transport")
-	cmd.Flags().StringVar(&workspace, "workspace", "", "Path to the allowed workspace root directory for local IaC scans [$KUBESCAPE_WORKSPACE_DIR]")
+	cmd.Flags().StringVar(&workspace, "workspace", "", "Path to the allowed workspace root directory for local IaC scans [$KUBESCAPE_WORKSPACE_DIR]; use a drive-qualified absolute path on Windows")
 	return cmd
 }

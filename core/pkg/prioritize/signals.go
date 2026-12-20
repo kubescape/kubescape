@@ -3,6 +3,7 @@ package prioritize
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/attackpath"
 	"github.com/kubescape/kubescape/v4/core/pkg/exposure"
@@ -122,13 +123,28 @@ var sensitive = []struct {
 	{"rbac.authorization.k8s.io", "clusterrolebindings", []string{"create", "update", "patch"}},
 }
 
+// clusterScoped lists the sensitive resources that have no namespace. A
+// RoleBinding grants only inside its namespace, so a namespaced rule cannot
+// grant them: "*/proxy" in a Role does not grant nodes/proxy. clusterroles is
+// left out because binding a ClusterRole with a RoleBinding is authorized in
+// the RoleBinding's namespace.
+var clusterScoped = map[string]bool{
+	"nodes/proxy":         true,
+	"users":               true,
+	"groups":              true,
+	"clusterrolebindings": true,
+}
+
 // sensitiveRules returns, as short sentences, the sensitive permissions in
 // rules, split into cluster-wide (Namespace "") and namespaced ones.
 func sensitiveRules(rules []rbacgraph.ScopedRule) (clusterWide, namespaced []string) {
 	seen := map[string]bool{}
 	for _, r := range rules {
 		for _, s := range sensitive {
-			if !matches(r.Rule.APIGroups, s.group) || !matches(r.Rule.Resources, s.resource) {
+			if !matches(r.Rule.APIGroups, s.group) || !matchesResource(r.Rule.Resources, s.resource) {
+				continue
+			}
+			if r.Namespace != "" && clusterScoped[s.resource] {
 				continue
 			}
 			if len(r.Rule.ResourceNames) > 0 && s.resource != "secrets" {
@@ -166,6 +182,25 @@ func sensitiveRules(rules []rbacgraph.ScopedRule) (clusterWide, namespaced []str
 func matches(values []string, want string) bool {
 	for _, v := range values {
 		if v == "*" || v == want {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesResource is matches for RBAC resources. A rule can also grant a
+// subresource on every resource with "*/<subresource>", e.g. "*/exec" grants
+// pods/exec.
+func matchesResource(values []string, want string) bool {
+	if matches(values, want) {
+		return true
+	}
+	_, subresource, ok := strings.Cut(want, "/")
+	if !ok || subresource == "" {
+		return false
+	}
+	for _, v := range values {
+		if v == "*/"+subresource {
 			return true
 		}
 	}

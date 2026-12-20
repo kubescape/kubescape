@@ -1344,3 +1344,49 @@ func TestMarkdownPrinter_ImageNilSeverityAndPackageEntries(t *testing.T) {
 	})
 	assert.Contains(t, pkgBuf.String(), "| openssl | 3.0.0 | 10 |")
 }
+
+func TestMarkdownPrinter_CaseInsensitiveFixedStateAndPackageSeverity(t *testing.T) {
+	assert.Equal(t, "1.2.3", mdFixedIn(imageprinter.CVE{FixedState: "Fixed", FixVersions: []string{"1.2.3"}}))
+	assert.Equal(t, "fixed", mdFixedIn(imageprinter.CVE{FixedState: " fixed "}))
+	assert.Equal(t, "Wont-Fix", mdFixedIn(imageprinter.CVE{FixedState: "Wont-Fix"}))
+
+	packages := map[string]*imageprinter.PackageScore{
+		"curl@8.0.0": {
+			Name:    "curl",
+			Version: "8.0.0",
+			Score:   10,
+			MapSeverityToCVEsNumber: map[string]int{
+				" critical ": 2,
+				"high":       1,
+				"MEDIUM":     3,
+				" low ":      4,
+				"Negligible": 1,
+				"unknown":    2,
+			},
+		},
+	}
+
+	var buf strings.Builder
+	require.NoError(t, mdWriteImagePackageSummary(&buf, packages))
+	assert.Contains(t, buf.String(), "| curl | 8.0.0 | 10 | 2 | 1 | 3 | 4 | 3 |")
+
+	imageScanData := []cautils.ImageScanData{
+		{
+			Image: "registry.example.com/app:v1",
+			Matches: match.NewMatches(
+				mdImageMatch("CVE-2026-0001", " critical ", "curl", "8.0.0", vulnerability.FixState("Fixed"), "8.0.1"),
+				mdImageMatch("CVE-2026-0002", "high", "curl", "8.0.0", vulnerability.FixState(" Wont-Fix ")),
+				mdImageMatch("CVE-2026-0003", "MEDIUM", "curl", "8.0.0", vulnerability.FixState(" fixed "), "8.0.2"),
+				mdImageMatch("CVE-2026-0004", " low ", "curl", "8.0.0", vulnerability.FixStateNotFixed),
+				mdImageMatch("CVE-2026-0005", "unknown", "curl", "8.0.0", vulnerability.FixStateUnknown),
+			),
+		},
+	}
+
+	report := mdRunImageActionPrint(t, imageScanData)
+	t.Logf("generated markdown report:\n%s", report)
+	assert.Contains(t, report, "| curl | 8.0.0 | 14 | 1 | 1 | 1 | 1 | 1 |")
+	assert.Contains(t, report, "| critical | CVE-2026-0001 |  | N/A | curl | 8.0.0 | 8.0.1 | `registry.example.com/app:v1` |")
+	assert.Contains(t, report, "| high | CVE-2026-0002 |  | N/A | curl | 8.0.0 | Wont-Fix | `registry.example.com/app:v1` |")
+	assert.Contains(t, report, "| MEDIUM | CVE-2026-0003 |  | N/A | curl | 8.0.0 | 8.0.2 | `registry.example.com/app:v1` |")
+}

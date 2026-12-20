@@ -1269,13 +1269,22 @@ var (
 	// least 22 base64 characters, the minimum for a 16 byte tag. The body can
 	// end with a closing bracket or at the end of a truncated value.
 	envelopeShape = regexp.MustCompile(`^[A-Za-z0-9+/]{16},[A-Za-z0-9+/]{22,}={0,2}(?:\]|$)`)
-	// cutOffShape matches a nonce, a comma and base64 that runs to the end of
-	// the value, so a body cut off before 22 characters.
-	cutOffShape = regexp.MustCompile(`^([A-Za-z0-9+/]{16})[ \t]*,[ \t]*[A-Za-z0-9+/]+={0,2}$`)
+	// cutOffShape matches a nonce, a comma and base64 ending at a closing
+	// bracket or at the end of the value.
+	cutOffShape = regexp.MustCompile(`^([A-Za-z0-9+/]{16})[ \t]*,[ \t]*[A-Za-z0-9+/]+={0,2}(?:\]|$)`)
 	// A nonce of letters only, next to a spaced comma, is read as a word, as in
 	// "INTERNATIONALIZE, localize".
 	lettersOnly = regexp.MustCompile(`^[A-Za-z]+$`)
 	spacedComma = regexp.MustCompile(`[ \t],|,[ \t]`)
+
+	// paddedFragmentShape matches a damaged padded nonce, optionally followed
+	// by a body. Padding alone is insufficient to distinguish a plaintext
+	// assignment from ciphertext.
+	paddedFragmentShape = regexp.MustCompile(`^([A-Za-z0-9+/]+)={1,2}(?:,[A-Za-z0-9+/]+={0,2}\]?)?$`)
+
+	// splitNonceCutOffShape requires an internal space or tab in the nonce,
+	// an adjacent comma, and a short base64 body with the same terminators.
+	splitNonceCutOffShape = regexp.MustCompile(`^([A-Za-z0-9+/]+(?:[ \t]+[A-Za-z0-9+/]+)+),[A-Za-z0-9+/]{1,21}={0,2}(?:\]|$)`)
 	// lineBreaks matches a line break and the indentation around it.
 	lineBreaks = regexp.MustCompile(`\s*[\r\n]\s*`)
 )
@@ -1289,7 +1298,9 @@ var (
 // off early is recognized when line breaks, or spaces around the comma, were
 // added to it, since text has spaces between its words. With a space next to
 // the comma, the nonce also needs a character that is not a letter. Values with
-// a damaged nonce or body can still look like plain text.
+// a damaged nonce or body can still look like plain text. A split nonce
+// of the exact encoded length can also match when the comma directly joins
+// it to a short body.
 func isBareMarker(tail string) bool {
 	if tail == "" {
 		return true
@@ -1300,15 +1311,21 @@ func isBareMarker(tail string) bool {
 	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
 	if fields := strings.Fields(text); len(fields) > 0 {
 		fragment := fields[0]
-		if matched, _ := regexp.MatchString(`^[A-Za-z0-9+/]+={1,2}(?:,[A-Za-z0-9+/]+={0,2}\]?)?$`, fragment); matched {
+		if match := paddedFragmentShape.FindStringSubmatch(fragment); match != nil && (!lettersOnly.MatchString(match[1]) || strings.Contains(fragment, ",")) {
 			return false
 		}
 	}
 	if envelopeShape.MatchString(strings.Join(strings.Fields(text), "")) {
 		return false
 	}
+	splitNonce := splitNonceCutOffShape.FindStringSubmatch(strings.TrimSpace(tail))
+	if splitNonce != nil && len(strings.Join(strings.Fields(splitNonce[1]), "")) == 16 {
+		return false
+	}
+
 	cutOff := cutOffShape.FindStringSubmatch(strings.TrimRight(lineBreaks.ReplaceAllString(text, ""), " \t\"'`"))
-	return cutOff == nil || lettersOnly.MatchString(cutOff[1]) && spacedComma.MatchString(text)
+	beforeClose, _, _ := strings.Cut(text, "]")
+	return cutOff == nil || lettersOnly.MatchString(cutOff[1]) && spacedComma.MatchString(beforeClose)
 }
 
 // validateNoEncryptedValues fails closed if any ciphertext remains outside the

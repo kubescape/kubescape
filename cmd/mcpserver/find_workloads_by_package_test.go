@@ -668,3 +668,232 @@ func TestFindWorkloadsByPackageCompleteReportsNeedACompletedProfile(t *testing.T
 	item := findWorkloadByName(t, out, "learning")
 	require.Equal(t, "unknown", item.Loaded)
 }
+
+func TestFindWorkloadsByPackageAmbiguousNamespaceOmittedCopy(t *testing.T) {
+	selected := wtffMatch("CVE-a", "High", "common", "")
+	selected.Artifact.Version = "1"
+	selected.Artifact.Type = "maven"
+	selected.Artifact.PURL = "pkg:maven/group-a/common@1"
+	selected.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-a"}}
+
+	foreign := wtffMatch("CVE-b", "High", "common", "")
+	foreign.Artifact.Version = "1"
+	foreign.Artifact.Type = "maven"
+	foreign.Artifact.PURL = "pkg:maven/group-b/common@1"
+	foreign.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-b"}}
+
+	ambiguous := wtffMatch("CVE-b", "High", "common", "")
+	ambiguous.Artifact.Version = "1"
+	ambiguous.Artifact.Type = "maven"
+	ambiguous.Artifact.PURL = "pkg:maven/common@1"
+
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", ambiguous),
+		imageReport("sha-web", selected, foreign),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "source-a"})
+	require.Equal(t, 1, out.Total)
+
+	require.Contains(t, out.Warnings, "Some namespace-less package findings could not be attributed unambiguously and were excluded from vulnerability counts; ambiguous runtime evidence does not establish that a selected package is loaded.")
+	item := findWorkloadByName(t, out, "web")
+
+	t.Logf("Loaded: %s", item.Loaded)
+	t.Logf("Vulnerabilities: %d", item.Vulnerabilities)
+
+	require.Equal(t, 1, item.Vulnerabilities,
+		"ambiguous finding must not increase the selected package's vulnerability count")
+	require.Equal(t, "unknown", item.Loaded,
+		"ambiguous finding must not establish that the selected package is loaded")
+}
+
+func TestFindWorkloadsByPackageAmbiguousGloballyMatchedCopy(t *testing.T) {
+	selected := wtffMatch("CVE-a", "High", "common", "")
+	selected.Artifact.Version = "1"
+	selected.Artifact.Type = "maven"
+	selected.Artifact.PURL = "pkg:maven/group-a/common@1"
+	selected.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-a"}}
+
+	foreign := wtffMatch("CVE-b", "High", "common", "")
+	foreign.Artifact.Version = "1"
+	foreign.Artifact.Type = "maven"
+	foreign.Artifact.PURL = "pkg:maven/group-b/common@1"
+
+	ambiguous := wtffMatch("CVE-b", "High", "common", "")
+	ambiguous.Artifact.Version = "1"
+	ambiguous.Artifact.Type = "maven"
+	ambiguous.Artifact.PURL = "pkg:maven/common@1"
+
+	other := wtffMatch("CVE-c", "High", "common", "")
+	other.Artifact.Version = "1"
+	other.Artifact.Type = "maven"
+	other.Artifact.PURL = "pkg:maven/common@1"
+	other.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-a"}}
+
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", ambiguous),
+		imageReport("sha-web", selected, foreign),
+		workloadReport("prod", "other", "sha-other", false, "", other),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "source-a"})
+	require.Equal(t, 2, out.Total)
+
+	require.Contains(t, out.Warnings, "Some namespace-less package findings could not be attributed unambiguously and were excluded from vulnerability counts; ambiguous runtime evidence does not establish that a selected package is loaded.")
+	item := findWorkloadByName(t, out, "web")
+	t.Logf("Loaded: %s, Vulnerabilities: %d", item.Loaded, item.Vulnerabilities)
+	require.Equal(t, 1, item.Vulnerabilities)
+	require.Equal(t, "unknown", item.Loaded)
+
+	otherItem := findWorkloadByName(t, out, "other")
+	require.Equal(t, 1, otherItem.Vulnerabilities)
+}
+
+func TestFindWorkloadsByPackageAmbiguousMixedCaseCopy(t *testing.T) {
+	selected := wtffMatch("CVE-a", "High", "common", "")
+	selected.Artifact.Version = "1"
+	selected.Artifact.Type = "maven"
+	selected.Artifact.PURL = "pkg:maven/group-a/common@1"
+	selected.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-a"}}
+
+	foreign := wtffMatch("CVE-b", "High", "common", "")
+	foreign.Artifact.Version = "1"
+	foreign.Artifact.Type = "maven"
+	foreign.Artifact.PURL = "pkg:maven/group-b/common@1"
+	foreign.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-b"}}
+
+	ambiguous := wtffMatch("CVE-b", "High", "COMMON", "")
+	ambiguous.Artifact.Version = "1"
+	ambiguous.Artifact.Type = "maven"
+	ambiguous.Artifact.PURL = "pkg:maven/common@1"
+
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", ambiguous),
+		imageReport("sha-web", selected, foreign),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "source-a"})
+	require.Equal(t, 1, out.Total)
+
+	require.Contains(t, out.Warnings, "Some namespace-less package findings could not be attributed unambiguously and were excluded from vulnerability counts; ambiguous runtime evidence does not establish that a selected package is loaded.")
+	item := findWorkloadByName(t, out, "web")
+
+	t.Logf("Loaded: %s", item.Loaded)
+	t.Logf("Vulnerabilities: %d", item.Vulnerabilities)
+
+	require.Equal(t, 1, item.Vulnerabilities,
+		"ambiguous finding must not increase the selected package's vulnerability count")
+	require.Equal(t, "unknown", item.Loaded,
+		"ambiguous finding must not establish that the selected package is loaded")
+}
+
+func TestFindWorkloadsByPackageAmbiguousConfirmedLoaded(t *testing.T) {
+	selected := wtffMatch("CVE-a", "High", "common", "")
+	selected.Artifact.Version = "1"
+	selected.Artifact.Type = "maven"
+	selected.Artifact.PURL = "pkg:maven/group-a/common@1"
+	selected.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-a"}}
+
+	foreign := wtffMatch("CVE-b", "High", "common", "")
+	foreign.Artifact.Version = "1"
+	foreign.Artifact.Type = "maven"
+	foreign.Artifact.PURL = "pkg:maven/group-b/common@1"
+	foreign.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-b"}}
+
+	ambiguous := wtffMatch("CVE-b", "High", "COMMON", "")
+	ambiguous.Artifact.Version = "1"
+	ambiguous.Artifact.Type = "maven"
+	ambiguous.Artifact.PURL = "pkg:maven/common@1"
+
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", ambiguous, selected),
+		imageReport("sha-web", selected, foreign),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "source-a"})
+	require.Equal(t, 1, out.Total)
+
+	require.Contains(t, out.Warnings, "Some namespace-less package findings could not be attributed unambiguously and were excluded from vulnerability counts; ambiguous runtime evidence does not establish that a selected package is loaded.")
+	item := findWorkloadByName(t, out, "web")
+
+	t.Logf("Loaded: %s", item.Loaded)
+	t.Logf("Vulnerabilities: %d", item.Vulnerabilities)
+
+	require.Equal(t, 1, item.Vulnerabilities,
+		"ambiguous finding must not increase the selected package's vulnerability count")
+	require.Equal(t, "yes", item.Loaded,
+		"confirmed loaded evidence must take precedence over ambiguity")
+}
+
+func TestFindWorkloadsByPackageAmbiguousFindingLocalUpstream(t *testing.T) {
+	first := wtffMatch("CVE-a", "High", "common", "")
+	first.Artifact.Version = "1"
+	first.Artifact.Type = "maven"
+	first.Artifact.PURL = "pkg:maven/group-a/common@1"
+
+	second := wtffMatch("CVE-b", "High", "common", "")
+	second.Artifact.Version = "1"
+	second.Artifact.Type = "maven"
+	second.Artifact.PURL = "pkg:maven/group-b/common@1"
+
+	selected := wtffMatch("CVE-c", "High", "common", "")
+	selected.Artifact.Version = "1"
+	selected.Artifact.Type = "maven"
+	selected.Artifact.PURL = "pkg:maven/common@1"
+	selected.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-a"}}
+
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", selected),
+		imageReport("sha-web", first, second),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "source-a"})
+
+	t.Logf("Total rows: %d", out.Total)
+	require.Equal(t, 1, out.Total,
+		"explicit finding-local upstream evidence must preserve the selected package")
+
+	item := findWorkloadByName(t, out, "web")
+	t.Logf("Loaded: %s, Vulnerabilities: %d", item.Loaded, item.Vulnerabilities)
+
+	require.Equal(t, 1, item.Vulnerabilities)
+	require.Equal(t, "yes", item.Loaded)
+}
+
+func TestFindWorkloadsByPackageAmbiguousPairedLocalUpstream(t *testing.T) {
+	first := wtffMatch("CVE-a", "High", "common", "")
+	first.Artifact.Version = "1"
+	first.Artifact.Type = "maven"
+	first.Artifact.PURL = "pkg:maven/group-a/common@1"
+
+	second := wtffMatch("CVE-b", "High", "common", "")
+	second.Artifact.Version = "1"
+	second.Artifact.Type = "maven"
+	second.Artifact.PURL = "pkg:maven/group-b/common@1"
+
+	selected := wtffMatch("CVE-c", "High", "common", "")
+	selected.Artifact.Version = "1"
+	selected.Artifact.Type = "maven"
+	selected.Artifact.PURL = "pkg:maven/common@1"
+	selected.Artifact.Upstreams = []storagev1.UpstreamPackage{{Name: "source-a"}}
+
+	fullCopy := selected
+	fullCopy.Artifact.Upstreams = nil
+
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-web", true, "complete", selected),
+		imageReport("sha-web", first, second, fullCopy),
+	}
+
+	out := callFindWorkloads(t, reports, map[string]any{"package": "source-a"})
+
+	t.Logf("Total rows: %d", out.Total)
+	require.Equal(t, 1, out.Total,
+		"explicit finding-local upstream evidence must preserve the selected package")
+
+	item := findWorkloadByName(t, out, "web")
+	t.Logf("Loaded: %s, Vulnerabilities: %d", item.Loaded, item.Vulnerabilities)
+
+	require.Equal(t, 1, item.Vulnerabilities)
+	require.Equal(t, "yes", item.Loaded)
+}

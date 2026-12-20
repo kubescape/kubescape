@@ -23,10 +23,11 @@ const findWorkloadsByPackageNote = "One row per workload container, installed pa
 	"A package matches by its installed name or by a source (upstream) package name, so openssl also finds libssl3 on Debian/Ubuntu. " +
 	"The tool reads the vulnerability reports Kubescape stored, which list packages with a recorded vulnerability, not every installed package: " +
 	"a package with no recorded vulnerability has no row, and an empty answer does not prove that no workload runs the package. " +
-	"vulnerabilities counts each vulnerability Kubescape stored for the package once, whatever its severity. " +
+	"vulnerabilities counts each vulnerability Kubescape stored and could attribute to the package once, whatever its severity; " +
+	"namespace-less findings are omitted when several package namespaces make attribution ambiguous, in which case warnings notes the exclusion and ambiguous_findings_excluded is set to true on any row to which an omitted finding might belong (meaning its count may be incomplete, not that the finding necessarily belongs to that row). " +
 	"loaded is yes when at least one of them is in the container's filtered (relevancy) report, " +
 	"no when none is and that report was made from the container's completed runtime profile, " +
-	"and unknown when relevancy is off, the container has only its image's report, or the filtered report was written before runtime profiling completed."
+	"and unknown when relevancy is off, the container has only its image's report, the filtered report was written before runtime profiling completed, or package attribution is ambiguous."
 
 func createFindWorkloadsByPackageTool(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool("find_workloads_by_package",
@@ -96,7 +97,12 @@ type packageRowKey struct {
 // name the same vulnerability for one container, and the count must match
 // the distinct vulnerabilities, as prioritize's dedupe does.
 type packageRow struct {
-	loadedByID map[string]prioritize.Loaded
+	loadedByID      map[string]prioritize.Loaded
+	ambiguousLoaded bool
+	// ambiguousExcluded marks a row whose package copy has a namespace-less
+	// finding that could not be attributed to one package and was left out of
+	// its count, whatever that finding's loaded state.
+	ambiguousExcluded bool
 }
 
 func (r packageRow) add(id string, state prioritize.Loaded) {
@@ -110,6 +116,9 @@ func (r packageRow) add(id string, state prioritize.Loaded) {
 // "unknown" rather than claiming the package is unused.
 func (r packageRow) loadedState() prioritize.Loaded {
 	state := prioritize.LoadedNo
+	if r.ambiguousLoaded {
+		state = prioritize.LoadedUnknown
+	}
 	for _, l := range r.loadedByID {
 		if loadedStrength(l) > loadedStrength(state) {
 			state = l
@@ -182,22 +191,17 @@ func purlNamespace(purl string) string {
 	return strings.Join(parts[1:len(parts)-1], "/")
 }
 
-// copyNamespaces tracks the purl namespaces of the selected artifacts that a
-// finding with the same package copy key may correspond to. A finding whose
-// PURL names no namespace is admitted when any selected copy exists, so a
-// report that only names the package can still attach its loaded state; one
-// that names a different namespace is a different package, not a copy.
-// Known limitation: when a container has selected copies in more than one
-// namespace, such a namespace-less finding cannot be attributed to one of
-// them, so it is attached to whichever was selected.
-func copyNamespacesAdmit(selected map[string]bool, purl string) bool {
+// copyNamespacesAdmit reports whether a finding can be associated with a
+// selected package copy. A namespace-less finding is ambiguous when the
+// same container contains packages in multiple known PURL namespaces.
+func copyNamespacesAdmit(selected, known map[string]bool, purl string) bool {
 	if len(selected) == 0 {
 		return false
 	}
 	if ns := purlNamespace(purl); ns != "" {
 		return selected[ns]
 	}
-	return true
+	return len(known) <= 1
 }
 
 // installedPackagesMatching returns the artifacts that the stored reports
@@ -302,7 +306,12 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 
 	matchedArtifacts := installedPackagesMatching(manifests.Items, packageName)
 	rows := map[packageRowKey]*packageRow{}
+
+	ambiguityDetected := false
 	for w, findings := range findingsByWorkload {
+		rowCopies := map[packageRowKey]map[packageCopyKey]bool{}
+		ambiguousCopies := map[packageCopyKey]bool{}
+		excludedCopies := map[packageCopyKey]bool{}
 		// Only a finding of a selected artifact creates a row at first, so an
 		// unrelated package that shares a name and ecosystem cannot slip in.
 		// A copy of a selected artifact in the same container (the same
@@ -310,6 +319,18 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 		// report and the filtered report may record it) is then admitted to
 		// attach its loaded state to that row.
 		matchedCopies := map[packageCopyKey]map[string]bool{}
+		knownNamespaces := map[packageCopyKey]map[string]bool{}
+		for _, f := range findings {
+			ns := purlNamespace(f.PURL)
+			if ns == "" {
+				continue
+			}
+			key := packageCopyOf(f)
+			if knownNamespaces[key] == nil {
+				knownNamespaces[key] = map[string]bool{}
+			}
+			knownNamespaces[key][ns] = true
+		}
 		for _, f := range findings {
 			if matchedArtifacts[packageArtifactOf(f.Package, f.Type, f.PURL)] {
 				key := packageCopyOf(f)
@@ -320,10 +341,28 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 			}
 		}
 		for _, f := range findings {
-			if !matchedArtifacts[packageArtifactOf(f.Package, f.Type, f.PURL)] && !copyNamespacesAdmit(matchedCopies[packageCopyOf(f)], f.PURL) {
+			copyKey := packageCopyOf(f)
+			directMatch := matchedArtifacts[packageArtifactOf(f.Package, f.Type, f.PURL)]
+			if versionPrefix != "" && !versionMatchesPrefix(f.Version, versionPrefix) {
 				continue
 			}
-			if versionPrefix != "" && !versionMatchesPrefix(f.Version, versionPrefix) {
+			localUpstreamMatch := false
+			for _, upstream := range f.Upstreams {
+				if strings.EqualFold(upstream, packageName) {
+					localUpstreamMatch = true
+					break
+				}
+			}
+			if !localUpstreamMatch && !strings.EqualFold(f.Package, packageName) && purlNamespace(f.PURL) == "" &&
+				len(matchedCopies[copyKey]) > 0 && len(knownNamespaces[copyKey]) > 1 {
+				ambiguityDetected = true
+				excludedCopies[copyKey] = true
+				if f.Loaded != prioritize.LoadedNo {
+					ambiguousCopies[copyKey] = true
+				}
+				continue
+			}
+			if !directMatch && !copyNamespacesAdmit(matchedCopies[copyKey], knownNamespaces[copyKey], f.PURL) {
 				continue
 			}
 			key := packageRowKey{namespace: w.Namespace, kind: w.Kind, name: w.Name, container: f.Container, pkg: f.Package, version: f.Version}
@@ -332,8 +371,25 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 				row = &packageRow{loadedByID: map[string]prioritize.Loaded{}}
 				rows[key] = row
 			}
+			if rowCopies[key] == nil {
+				rowCopies[key] = map[packageCopyKey]bool{}
+			}
+			rowCopies[key][copyKey] = true
 			row.add(f.ID, f.Loaded)
 		}
+		for key, copies := range rowCopies {
+			for copyKey := range copies {
+				if ambiguousCopies[copyKey] {
+					rows[key].ambiguousLoaded = true
+				}
+				if excludedCopies[copyKey] {
+					rows[key].ambiguousExcluded = true
+				}
+			}
+		}
+	}
+	if ambiguityDetected {
+		notes = append(notes, "Some namespace-less package findings could not be attributed unambiguously and were excluded from vulnerability counts; ambiguous runtime evidence does not establish that a selected package is loaded.")
 	}
 
 	result := map[string]any{
@@ -392,7 +448,7 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 	items := make([]map[string]any, 0, len(shown))
 	for _, key := range shown {
 		row := rows[key]
-		items = append(items, map[string]any{
+		item := map[string]any{
 			"namespace":       key.namespace,
 			"kind":            key.kind,
 			"name":            key.name,
@@ -401,7 +457,13 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 			"version":         key.version,
 			"loaded":          row.loadedState(),
 			"vulnerabilities": len(row.loadedByID),
-		})
+		}
+		if row.ambiguousExcluded {
+			// The count may be missing a finding that could belong to this
+			// package or to another copy of it; which one is not known.
+			item["ambiguous_findings_excluded"] = true
+		}
+		items = append(items, item)
 	}
 	result["counts"] = map[string]any{"workloads": len(workloads), "rows": len(keys), "by_loaded": byLoaded}
 	result["total"] = len(keys)

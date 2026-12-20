@@ -296,3 +296,57 @@ func TestRootCmd_PersistentPreRunE_ServerDiscoveryUsesCacheDir(t *testing.T) {
 		runDiscovery(t, customStore, []string{"--server", srv.URL, "version", "--format", "json"})
 	})
 }
+
+// TestRootCmd_ServerDiscoveryDoesNotOverwriteAnUnreadableConfig verifies that a discovery response does not replace a
+// saved config.json that cannot be parsed, and that config set and config delete <key> then stop with an error.
+func TestRootCmd_ServerDiscoveryDoesNotOverwriteAnUnreadableConfig(t *testing.T) {
+	const unreadable = `{"accountID":"11111111-2222-3333-4444-555555555555","accessKey":"keep-me",}`
+
+	sdServer := sdClientV2.NewServiceDiscoveryServerV2(sdClientV2.ServicesV2{
+		ApiServerUrl:         "https://api.discovered.example.com",
+		EventReceiverHttpUrl: "https://report.discovered.example.com",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != sdClientV2.ServiceDiscoveryPathV2 {
+			http.NotFound(w, r)
+			return
+		}
+		servicediscovery.WriteServiceDiscoveryResponse(w, sdServer)
+	}))
+	defer srv.Close()
+
+	for name, command := range map[string][]string{
+		"config set":    {"config", "set", "clusterName", "other"},
+		"config delete": {"config", "delete", "clusterName"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prevRootInfo := rootInfo
+			prevStore := getter.DefaultLocalStore
+			prevConnector := getter.GetKSCloudAPIConnector()
+			t.Cleanup(func() {
+				rootInfo = prevRootInfo
+				getter.DefaultLocalStore = prevStore
+				getter.SetKSCloudAPIConnector(prevConnector)
+			})
+			t.Setenv("KS_SKIP_UPDATE_CHECK", "true")
+			t.Cleanup(cautils.SetServicesConfigPath(filepath.Join(t.TempDir(), "services.json")))
+
+			store := t.TempDir()
+			configPath := filepath.Join(store, "config.json")
+			require.NoError(t, os.WriteFile(configPath, []byte(unreadable), 0o600))
+
+			cmd := NewDefaultKubescapeCommand(context.Background(), "v3.0.0", "abc1234", "2026-01-01")
+			cmd.SilenceUsage = true
+			cmd.SilenceErrors = true
+			cmd.SetArgs(append([]string{"--server", srv.URL, "--cache-dir", store}, command...))
+
+			err := cmd.Execute()
+
+			require.ErrorIs(t, err, cautils.ErrCachedConfigUnreadable)
+			assert.Contains(t, err.Error(), configPath)
+			got, readErr := os.ReadFile(configPath)
+			require.NoError(t, readErr)
+			assert.Equal(t, unreadable, string(got), "the file must be left as it was")
+		})
+	}
+}

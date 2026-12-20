@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -118,9 +119,11 @@ func getThroughDBTransport(t *testing.T, transport *http.Transport, target strin
 
 func TestRedirectCheckTransport_MalformedHTTP2HeaderIsNotShown(t *testing.T) {
 	for name, headerName := range map[string]string{
-		"nul in the name":   "query-token\x00",
-		"space in the name": "query token",
-		"upper case name":   "Query-Token",
+		"nul in the name":         "query-token\x00",
+		"space in the name":       "query token",
+		"upper case name":         "Query-Token",
+		"unknown pseudo-header":   ":query-token",
+		"duplicate pseudo-header": ":status",
 	} {
 		t.Run(name, func(t *testing.T) {
 			addr, pool := serveRawHTTP2(t, headerName)
@@ -131,7 +134,22 @@ func TestRedirectCheckTransport_MalformedHTTP2HeaderIsNotShown(t *testing.T) {
 
 			require.Error(t, err)
 			assert.NotContains(t, err.Error(), "oken")
+			assert.NotContains(t, err.Error(), "pseudo-header")
 			assert.ErrorContains(t, err, "malformed HTTP response")
+		})
+	}
+}
+
+func TestRedactDBError_HTTP2PseudoHeaders(t *testing.T) {
+	for name, msg := range map[string]string{
+		"invalid pseudo-header":   `stream error: stream ID 1; PROTOCOL_ERROR; invalid pseudo-header ":query-token"`,
+		"duplicate pseudo-header": `stream error: stream ID 1; PROTOCOL_ERROR; duplicate pseudo-header ":query-token"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := redactDBError(errors.New(msg))
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "query-token")
+			assert.Equal(t, errMalformedDBResponse, err)
 		})
 	}
 }
@@ -161,6 +179,22 @@ func TestRedirectCheckTransport_MalformedProxyAnswerIsNotShown(t *testing.T) {
 			require.Error(t, err)
 			assert.NotContains(t, err.Error(), "-token")
 			assert.ErrorContains(t, err, tt.reason)
+		})
+	}
+}
+
+func TestRedactDBError_DecodedURLTextIsNotAMalformedResponse(t *testing.T) {
+	for name, tt := range map[string]struct{ in, want string }{
+		"invalid pseudo-header":   {"no checksum found in: http://host/sums?key=invalid pseudo-header", "no checksum found in: <url>"},
+		"duplicate pseudo-header": {"no checksum found in: http://host/sums?key=duplicate pseudo-header", "no checksum found in: <url>"},
+		"invalid header field":    {"invalid source string: http://host/db?key=invalid header field", "invalid source string: <url>"},
+		"malformed HTTP":          {"invalid source string: http://host/db?key=malformed HTTP", "invalid source string: <url>"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := redactDBError(errors.New(tt.in))
+			require.EqualError(t, err, tt.want)
+			assert.NotEqual(t, errMalformedDBResponse, err)
+			assert.NotContains(t, err.Error(), "host")
 		})
 	}
 }

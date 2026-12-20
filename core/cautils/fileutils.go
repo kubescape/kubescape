@@ -1743,10 +1743,7 @@ func listFilesOrDirectories(pattern string, kind globPathKind, filter *PathFilte
 	var paths []string
 	errs := []error{}
 
-	if !filepath.IsAbs(pattern) {
-		o, _ := os.Getwd()
-		pattern = filepath.Join(o, pattern)
-	}
+	pattern = getAbsPath(pattern)
 
 	if kind != globDirectories && isFile(pattern) {
 		if !filter.Excluded(pattern, false) {

@@ -20,6 +20,7 @@ func newRecordingTransformer(delegate Transformer) *recordingTransformer {
 		byPrefix: map[string]map[string]string{
 			"res": {},
 			"ns":  {},
+			"lbl": {},
 		},
 	}
 }
@@ -176,6 +177,46 @@ func (t *recordingTransformer) replaceKnownIdentitiesInPlaintext(value string) s
 	return result.String()
 }
 
+// In a valid Kubernetes label selector, < and > only occur as comparison
+// operators. Capture just the operand to preserve key spelling and whitespace.
+var numericLabelOperand = regexp.MustCompile(`[<>]\s*([0-9]+)`)
+
+func (t *recordingTransformer) replacePullDiagnostic(diagnostic string) (string, error) {
+	diagnostic, err := t.replaceDiagnosticIdentities(diagnostic)
+	if err != nil {
+		return "", err
+	}
+
+	const labelMarker = "labelSelector: "
+	const fieldMarker = ", fieldSelector: "
+	before, rest, ok := strings.Cut(diagnostic, labelMarker)
+	if !ok {
+		return diagnostic, nil
+	}
+	selector, after, ok := strings.Cut(rest, fieldMarker)
+	if !ok {
+		return diagnostic, nil
+	}
+
+	var out strings.Builder
+	last := 0
+	for _, match := range numericLabelOperand.FindAllStringSubmatchIndex(selector, -1) {
+		start, end := match[2], match[3]
+		value, err := t.Transform("lbl", selector[start:end])
+		if err != nil {
+			return "", fmt.Errorf("failed to transform numeric label operand: %w", err)
+		}
+		out.WriteString(selector[last:start])
+		out.WriteString(value)
+		last = end
+	}
+	if last == 0 {
+		return diagnostic, nil
+	}
+	out.WriteString(selector[last:])
+	return before + labelMarker + out.String() + fieldMarker + after, nil
+}
+
 // replaceSelectorIdentities uses the selector field to select the appropriate
 // mapping instead of guessing whether a value is a resource name or namespace.
 func (t *recordingTransformer) replaceSelectorIdentities(
@@ -218,6 +259,11 @@ func (t *recordingTransformer) replaceSelectorIdentities(
 		case "metadata.namespace":
 			prefix = "ns"
 		default:
+			// Operators with no value (in/notin sets, bare existence keys)
+			// carry no identity this function owns. A label selector's
+			// value is a label value, not a resource identity, so it is
+			// left as written: it names the scan's own --label-selector
+			// filter, which the shared report already records elsewhere.
 			continue
 		}
 
@@ -257,28 +303,68 @@ func (t *recordingTransformer) replaceSelectorIdentities(
 	return strings.Join(parts, ","), nil
 }
 
-// replaceDiagnosticIdentities transforms resource and namespace identities
-// embedded in the fieldSelector portion of a resource-pull diagnostic.
+// diagnosticSegment locates one `"<marker><value><endMarker>"` span inside a
+// resource-pull diagnostic built as
+// "failed to get resource: %v, labelSelector: %v, fieldSelector: %v, reason: %w".
+type diagnosticSegment struct {
+	valueStart int
+	valueEnd   int
+}
+
+// findDiagnosticSegment returns the span of the value introduced by startMarker
+// and ended by endMarker. It reports false when either marker is absent, so a
+// diagnostic in any other shape is left untouched instead of guessed at.
+func findDiagnosticSegment(diagnostic, startMarker, endMarker string) (diagnosticSegment, bool) {
+	markerIndex := strings.Index(diagnostic, startMarker)
+	if markerIndex < 0 {
+		return diagnosticSegment{}, false
+	}
+
+	valueStart := markerIndex + len(startMarker)
+	endOffset := strings.Index(diagnostic[valueStart:], endMarker)
+	if endOffset < 0 {
+		return diagnosticSegment{}, false
+	}
+
+	return diagnosticSegment{valueStart: valueStart, valueEnd: valueStart + endOffset}, true
+}
+
+// spliceDiagnosticSegment replaces the given span with its transformed form,
+// rebuilding the diagnostic from the untouched prefix and suffix.
+func spliceDiagnosticSegment(diagnostic string, seg diagnosticSegment, transformed string) string {
+	return diagnostic[:seg.valueStart] + transformed + diagnostic[seg.valueEnd:]
+}
+
+// replaceDiagnosticIdentities transforms both selector spans of a resource-pull
+// diagnostic: the fieldSelector's resource and namespace identities, and the
+// labelSelector's label values. The label values use the same label namespace
+// as labels in the rest of the report, so an arbitrary filter such as
+// `app=private-name` is masked even when private-name is not a registered
+// resource or namespace. Selector keys are left as written: they name the
+// selector's fields, not identities.
 func (t *recordingTransformer) replaceDiagnosticIdentities(
 	diagnostic string,
 ) (string, error) {
-	const fieldSelectorMarker = "fieldSelector: "
-	const reasonMarker = ", reason: "
+	if seg, ok := findDiagnosticSegment(diagnostic, "labelSelector: ", ", fieldSelector: "); ok {
+		selector := diagnostic[seg.valueStart:seg.valueEnd]
+		if strings.TrimSpace(selector) != "" {
+			transformed, err := t.replaceLabelSelectorValues(selector)
+			if err != nil {
+				return "", fmt.Errorf(
+					"failed to transform diagnostic labelSelector: %w",
+					err,
+				)
+			}
+			diagnostic = spliceDiagnosticSegment(diagnostic, seg, transformed)
+		}
+	}
 
-	markerIndex := strings.Index(diagnostic, fieldSelectorMarker)
-	if markerIndex < 0 {
+	seg, ok := findDiagnosticSegment(diagnostic, "fieldSelector: ", ", reason: ")
+	if !ok {
 		return diagnostic, nil
 	}
 
-	valueStart := markerIndex + len(fieldSelectorMarker)
-	reasonIndex := strings.Index(diagnostic[valueStart:], reasonMarker)
-	if reasonIndex < 0 {
-		return diagnostic, nil
-	}
-
-	valueEnd := valueStart + reasonIndex
-	selector := diagnostic[valueStart:valueEnd]
-
+	selector := diagnostic[seg.valueStart:seg.valueEnd]
 	if strings.TrimSpace(selector) == "" {
 		return diagnostic, nil
 	}
@@ -286,12 +372,121 @@ func (t *recordingTransformer) replaceDiagnosticIdentities(
 	transformed, err := t.replaceSelectorIdentities(selector)
 	if err != nil {
 		return "", fmt.Errorf(
-			"failed to transform diagnostic field selector: %w",
+			"failed to transform diagnostic fieldSelector: %w",
 			err,
 		)
 	}
 
-	return diagnostic[:valueStart] + transformed + diagnostic[valueEnd:], nil
+	return spliceDiagnosticSegment(diagnostic, seg, transformed), nil
+}
+
+// replaceLabelSelectorValues transforms the values in a label selector with
+// the label namespace. It understands equality requirements (key=value,
+// key==value, key!=value) and set requirements (key in (...), key notin (...));
+// existence requirements carry no value and are left as written. The selector
+// is rebuilt from the original text so spacing and key spelling stay intact.
+func (t *recordingTransformer) replaceLabelSelectorValues(selector string) (string, error) {
+	parts := splitLabelSelectorRequirements(selector)
+	for i, part := range parts {
+		transformed, err := t.replaceLabelSelectorRequirement(part)
+		if err != nil {
+			return "", err
+		}
+		parts[i] = transformed
+	}
+	return strings.Join(parts, ","), nil
+}
+
+// splitLabelSelectorRequirements splits on commas that are not inside a set
+// value's parentheses, so `env in (prod,staging)` stays one requirement.
+func splitLabelSelectorRequirements(selector string) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(selector); i++ {
+		switch selector[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, selector[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(parts, selector[start:])
+}
+
+func (t *recordingTransformer) replaceLabelSelectorRequirement(requirement string) (string, error) {
+	if open := strings.IndexByte(requirement, '('); open >= 0 {
+		closeIdx := strings.LastIndexByte(requirement, ')')
+		if closeIdx > open {
+			values := strings.Split(requirement[open+1:closeIdx], ",")
+			for i, value := range values {
+				trimmed := strings.TrimSpace(value)
+				if trimmed == "" {
+					continue
+				}
+				transformed, err := t.transformLabelValue(trimmed)
+				if err != nil {
+					return "", err
+				}
+				leading := value[:len(value)-len(strings.TrimLeft(value, " \t"))]
+				trailing := value[len(strings.TrimRight(value, " \t")):]
+				values[i] = leading + transformed + trailing
+			}
+			return requirement[:open+1] + strings.Join(values, ",") + requirement[closeIdx:], nil
+		}
+	}
+
+	operatorIndex := -1
+	operator := ""
+	for j := 0; j < len(requirement); j++ {
+		switch {
+		case requirement[j] == '!' && j+1 < len(requirement) && requirement[j+1] == '=':
+			operatorIndex, operator = j, "!="
+		case requirement[j] == '=':
+			operatorIndex = j
+			operator = "="
+			if j+1 < len(requirement) && requirement[j+1] == '=' {
+				operator = "=="
+			}
+		}
+		if operatorIndex >= 0 {
+			break
+		}
+	}
+	if operatorIndex < 0 {
+		return requirement, nil
+	}
+
+	rawValue := requirement[operatorIndex+len(operator):]
+	trimmed := strings.TrimSpace(rawValue)
+	if trimmed == "" {
+		return requirement, nil
+	}
+	transformed, err := t.transformLabelValue(trimmed)
+	if err != nil {
+		return "", err
+	}
+	leading := rawValue[:len(rawValue)-len(strings.TrimLeft(rawValue, " \t"))]
+	trailing := rawValue[len(strings.TrimRight(rawValue, " \t")):]
+	return requirement[:operatorIndex] + operator + leading + transformed + trailing, nil
+}
+
+func (t *recordingTransformer) transformLabelValue(value string) (string, error) {
+	if transformed, exists := t.byPrefix["lbl"][value]; exists {
+		return transformed, nil
+	}
+	transformed, err := t.Transform("lbl", value)
+	if err != nil {
+		return "", fmt.Errorf("failed to transform label selector value %q: %w", value, err)
+	}
+	return transformed, nil
 }
 
 func transformScanCoverage(
@@ -317,9 +512,9 @@ func transformScanCoverage(
 		coverage.PartialGVRPulls[i].Selector = selector
 	}
 
-	// Then register identities embedded in every diagnostic field selector.
+	// Transform pull diagnostics before the general identity replacement pass.
 	for i := range coverage.FailedGVRPulls {
-		diagnostic, err := transformer.replaceDiagnosticIdentities(
+		diagnostic, err := transformer.replacePullDiagnostic(
 			coverage.FailedGVRPulls[i].Error,
 		)
 		if err != nil {
@@ -333,7 +528,7 @@ func transformScanCoverage(
 	}
 
 	for i := range coverage.PartialGVRPulls {
-		diagnostic, err := transformer.replaceDiagnosticIdentities(
+		diagnostic, err := transformer.replacePullDiagnostic(
 			coverage.PartialGVRPulls[i].Error,
 		)
 		if err != nil {

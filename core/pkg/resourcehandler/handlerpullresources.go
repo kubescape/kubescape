@@ -2,18 +2,27 @@ package resourcehandler
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	cloudsupportv1 "github.com/kubescape/k8s-interface/cloudsupport/v1"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	helpersv1 "github.com/kubescape/opa-utils/reporthandling/helpers/v1"
 	reportv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"go.opentelemetry.io/otel"
 )
+
+// ErrNamespaceFilterLeftNothing is wrapped by the error for a scan whose
+// --include-namespaces or --exclude-namespaces filter leaves out every scan
+// target. The scan fails, but the input is what is wrong: an edit to a manifest
+// can bring a target back into scope, so a watch keeps watching.
+var ErrNamespaceFilterLeftNothing = errors.New("no resources found to scan")
 
 func CollectResources(ctx context.Context, rsrcHandler IResourceHandler, opaSessionObj *cautils.OPASessionObj, scanInfo *cautils.ScanInfo) error {
 	ctx, span := otel.Tracer("").Start(ctx, "resourcehandler.CollectResources")
@@ -48,8 +57,50 @@ func CollectResources(ctx context.Context, rsrcHandler IResourceHandler, opaSess
 		}
 		return fmt.Errorf("no resources found to scan")
 	}
+	if hint := namespaceFilterLeftNothing(scanInfo, opaSessionObj.AllResources, opaSessionObj.KindFilterContext); hint != "" {
+		return namespaceFilterError(hint)
+	}
 
 	return nil
+}
+
+// namespaceFilterError is the error for a namespace filter, named by hint, that
+// leaves nothing to evaluate.
+func namespaceFilterError(hint string) error {
+	return fmt.Errorf("%w: the namespace filter (%s) left nothing to evaluate", ErrNamespaceFilterLeftNothing, hint)
+}
+
+// namespaceFilterLeftNothing returns the active namespace filter flags when they
+// leave out every scan target in resources, and "" otherwise. A cluster scan
+// applies the filters while collecting, so the check above already sees an
+// empty scan. A file scan collects every manifest and applies the filters only
+// while evaluating, so without this check every control would pass vacuously.
+func namespaceFilterLeftNothing(scanInfo *cautils.ScanInfo, resources map[string]workloadinterface.IMetadata, contextOnly map[string]struct{}) string {
+	if scanInfo == nil {
+		return ""
+	}
+	include := splitNamespaces(scanInfo.IncludeNamespaces)
+	exclude := splitNamespaces(scanInfo.ExcludedNamespaces)
+	if len(include) == 0 && len(exclude) == 0 {
+		return ""
+	}
+	targets := 0
+	for id, obj := range resources {
+		if _, ok := contextOnly[id]; ok || obj == nil {
+			continue
+		}
+		if !cautils.NamespaceFilterSkips(obj, include, exclude) {
+			return ""
+		}
+		targets++
+	}
+	if targets == 0 {
+		return ""
+	}
+	if len(include) > 0 {
+		return "--include-namespaces " + strings.TrimSpace(scanInfo.IncludeNamespaces)
+	}
+	return "--exclude-namespaces " + strings.TrimSpace(scanInfo.ExcludedNamespaces)
 }
 
 // CollectClusterMetadata initializes the report metadata that is also used as

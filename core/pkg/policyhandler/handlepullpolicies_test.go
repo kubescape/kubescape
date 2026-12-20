@@ -3,6 +3,7 @@ package policyhandler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -291,6 +292,46 @@ type recordingExceptionsGetter struct {
 func (g *recordingExceptionsGetter) GetExceptions(_ context.Context, clusterName string) ([]armotypes.PostureExceptionPolicy, error) {
 	g.clusterNames = append(g.clusterNames, clusterName)
 	return g.exceptions, nil
+}
+
+type retryingExceptionsGetter struct {
+	exception armotypes.PostureExceptionPolicy
+	reads     int
+}
+
+func (g *retryingExceptionsGetter) GetExceptions(context.Context, string) ([]armotypes.PostureExceptionPolicy, error) {
+	g.reads++
+	if g.reads == 1 {
+		return nil, errors.New("synthetic secondary source unavailable")
+	}
+	return []armotypes.PostureExceptionPolicy{g.exception}, nil
+}
+
+func TestGetExceptions_RetriesIncompleteMergedLoad(t *testing.T) {
+	t.Setenv(PoliciesCacheTtlEnvVar, "5m")
+
+	handler := NewRequestScopedPolicyHandler("test-cluster-exception-retry")
+	defer handler.Close()
+	primary := &recordingExceptionsGetter{
+		exceptions: []armotypes.PostureExceptionPolicy{{PortalBase: armotypes.PortalBase{Name: "primary-fixture"}}},
+	}
+	secondary := &retryingExceptionsGetter{
+		exception: armotypes.PostureExceptionPolicy{PortalBase: armotypes.PortalBase{Name: "secondary-fixture"}},
+	}
+	getters := &cautils.Getters{ExceptionsGetter: getter.NewMergedExceptionsGetter(primary, secondary)}
+	ctx := context.Background()
+
+	for i, want := range []int{1, 2, 2} {
+		got, err := handler.getExceptions(ctx, nil, getters)
+		require.NoError(t, err)
+		t.Logf("load %d: policies=%d secondary_reads=%d", i+1, len(got), secondary.reads)
+		assert.Len(t, got, want)
+		if len(got) == 2 {
+			assert.Equal(t, "secondary-fixture", got[1].Name)
+		}
+	}
+	assert.Equal(t, 2, secondary.reads)
+	assert.Len(t, primary.clusterNames, 2)
 }
 
 // TestGetExceptions_CacheKeepsClusterExceptionsApart pins that exceptions cached

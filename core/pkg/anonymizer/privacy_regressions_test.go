@@ -238,3 +238,61 @@ func TestPrivacyModesPreserveVAPEnrichment(t *testing.T) {
 		})
 	}
 }
+
+func TestNumericLabelDiagnostics(t *testing.T) {
+	const diagnostic = "failed to get resource: pods, labelSelector: ready,size > 2,size<8, fieldSelector: , reason: retry > 3"
+	for _, mode := range []string{"hide", "encrypt"} {
+		t.Run(mode, func(t *testing.T) {
+			session, _ := customControlSession(t)
+			session.ScanCoverage.FailedGVRPulls = []cautils.FailedGVRPull{{Error: diagnostic}}
+			session.ScanCoverage.PartialGVRPulls = []cautils.PartialGVRPull{{Error: diagnostic}}
+			handler := &resultshandling.ResultsHandler{ScanData: session}
+			applyPrivacyMode(t, handler, mode == "encrypt")
+
+			data, err := handler.ToJson()
+			require.NoError(t, err)
+			var report struct {
+				ScanCoverage cautils.ScanCoverage `json:"scanCoverage"`
+			}
+			require.NoError(t, json.Unmarshal(data, &report))
+			coverage := report.ScanCoverage
+			require.Len(t, coverage.FailedGVRPulls, 1)
+			require.Len(t, coverage.PartialGVRPulls, 1)
+			for _, got := range []string{coverage.FailedGVRPulls[0].Error, coverage.PartialGVRPulls[0].Error} {
+				if mode == "hide" {
+					mapping := NewMapping()
+					want := "failed to get resource: pods, labelSelector: ready,size > " +
+						mapping.GetOrCreate("lbl", "2") + ",size<" + mapping.GetOrCreate("lbl", "8") +
+						", fieldSelector: , reason: retry > 3"
+					require.Equal(t, want, got)
+				} else {
+					require.Contains(t, got, "ready,size > ENC[AES256_GCM,")
+					require.Contains(t, got, ",size<ENC[AES256_GCM,")
+				}
+			}
+			if mode == "encrypt" {
+				restored, err := reportcrypto.DecryptReport(data, []byte(testMasterKey))
+				require.NoError(t, err)
+				require.NoError(t, json.Unmarshal(restored, &report))
+				require.Equal(t, diagnostic, report.ScanCoverage.FailedGVRPulls[0].Error)
+				require.Equal(t, diagnostic, report.ScanCoverage.PartialGVRPulls[0].Error)
+			}
+		})
+	}
+}
+
+// A label operand can have the same spelling as a known resource. It should
+// still use the label mapping rather than the generic identity fallback.
+func TestNumericLabelMappingPrecedence(t *testing.T) {
+	transformer := newRecordingTransformer(&recordingTransformerTestDelegate{})
+	_, err := transformer.Transform("res", "2")
+	require.NoError(t, err)
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls: []cautils.FailedGVRPull{{
+			Error: "labelSelector: size > 2, fieldSelector: , reason: retry",
+		}},
+	}
+	require.NoError(t, transformScanCoverage(coverage, transformer))
+	require.Equal(t, "labelSelector: size > masked-lbl, fieldSelector: , reason: retry",
+		coverage.FailedGVRPulls[0].Error)
+}

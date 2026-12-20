@@ -107,6 +107,22 @@ func TestObjectsCountsColumnsInCharacters(t *testing.T) {
 	require.Equal(t, [][2]int{{1, 2}, {2, 1}}, positionsOf(objects))
 }
 
+func TestObjectsTracksAdjacentObjectsAcrossDecoderReads(t *testing.T) {
+	// The first object spans multiple decoder buffers. The next object
+	// starts on the same line, after multibyte characters and a literal brace.
+	first := `{"message":"` + strings.Repeat("é", 4096) + `}{🙂"}`
+	second := `{"kind":"Pod"}`
+	input := first + second + "\r\n  {}"
+
+	objects, err := Objects([]byte(input))
+	require.NoError(t, err)
+	require.Equal(t, []Object{
+		{Data: []byte(first), Line: 1, Column: 1},
+		{Data: []byte(second), Line: 1, Column: len([]rune(first)) + 1},
+		{Data: []byte("{}"), Line: 2, Column: 3},
+	}, objects)
+}
+
 func TestObjectsLetsYAMLReadOneObjectThenOtherText(t *testing.T) {
 	// Only once more than one object has been read is the input taken to be a
 	// JSON stream; before that, text after an object means YAML.

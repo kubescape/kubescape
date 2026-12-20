@@ -17,6 +17,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	"github.com/kubescape/kubescape/v4/core/pkg/vapreconcile"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/objectsenvelopes/hostsensor"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
@@ -84,6 +85,20 @@ func cloneSessionForTransform(session *cautils.OPASessionObj) (*sessionTransform
 		return nil, fmt.Errorf("clone resource results: %w", err)
 	}
 	working.ResourcesResult = resourcesResult
+	working.VAPCoverage, err = cloneJSON(session.VAPCoverage)
+	if err != nil {
+		return nil, fmt.Errorf("clone VAP coverage: %w", err)
+	}
+	if session.WebhookCoverage != nil {
+		analysis := *session.WebhookCoverage
+		analysis.Workloads = slices.Clone(analysis.Workloads)
+		working.WebhookCoverage = &analysis
+	}
+	working.WebhookDeduplicatedSubjects = slices.Clone(session.WebhookDeduplicatedSubjects)
+	for i := range working.WebhookDeduplicatedSubjects {
+		subject := &working.WebhookDeduplicatedSubjects[i]
+		subject.Labels = maps.Clone(subject.Labels)
+	}
 
 	resourceSource, err := cloneJSON(session.ResourceSource)
 	if err != nil {
@@ -434,6 +449,10 @@ func commitTransformedSession(session *cautils.OPASessionObj, transaction *sessi
 	}
 	session.SetCatalog(cautils.NewMapResourceCatalog(committedResources))
 	session.ResourcesResult = working.ResourcesResult
+	session.WebhookCoverage = working.WebhookCoverage
+	session.VAPCoverage = working.VAPCoverage
+	session.WebhookDeduplicatedSubjects = working.WebhookDeduplicatedSubjects
+	session.ClearDeduplicatedVAPResources()
 	session.ResourceSource = working.ResourceSource
 	session.SourcePathsAnonymized = working.SourcePathsAnonymized
 	session.PreservedEvidenceValues = working.PreservedEvidenceValues
@@ -532,7 +551,30 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 	}
 	session.SetCatalog(newCatalog)
 
+	for i := range session.WebhookDeduplicatedSubjects {
+		subject := &session.WebhookDeduplicatedSubjects[i]
+		var err error
+		subject.Name, err = transformValue(transformer, "res", subject.Name)
+		if err != nil {
+			return err
+		}
+		subject.Namespace, err = transformValue(transformer, "ns", strings.TrimSpace(subject.Namespace))
+		if err != nil {
+			return err
+		}
+		for _, key := range slices.Sorted(maps.Keys(subject.Labels)) {
+			value, err := transformValue(transformer, "lbl", subject.Labels[key])
+			if err != nil {
+				return err
+			}
+			subject.Labels[key] = value
+		}
+	}
+
 	controlTransformer := newControlIdentityTransformer(transformer)
+	if err := transformAdmissionCoverage(session, idMapping, controlTransformer, transformer); err != nil {
+		return err
+	}
 	exceptionAnonymizer := newExceptionTransformerWithControls(transformer, controlTransformer)
 	newResourcesResult := make(map[string]resourcesresults.Result, len(session.ResourcesResult))
 	for oldID, result := range session.ResourcesResult {
@@ -1414,6 +1456,48 @@ func transformPreservedEvidenceValue(path, val string, transformer Transformer) 
 	default:
 		return val, true, nil
 	}
+}
+
+func transformAdmissionCoverage(session *cautils.OPASessionObj, ids map[string]string, controls *controlIdentityTransformer, transformer Transformer) error {
+	if session.VAPCoverage != nil {
+		mapped := make(map[string]*vapreconcile.ControlCoverage, len(session.VAPCoverage))
+		for _, oldKey := range slices.Sorted(maps.Keys(session.VAPCoverage)) {
+			entry := session.VAPCoverage[oldKey]
+			key, err := controls.controlID(oldKey)
+			if err != nil {
+				return err
+			}
+			if entry != nil {
+				if entry.ControlID, err = controls.controlID(entry.ControlID); err != nil {
+					return err
+				}
+				if entry.PolicyName, err = controls.vapPolicyName(entry.PolicyName); err != nil {
+					return err
+				}
+				for i := range entry.Resources {
+					item := &entry.Resources[i]
+					if item.ResourceID, err = resolveMappedID(transformer, ids, item.ResourceID, "ref"); err != nil {
+						return err
+					}
+				}
+			}
+			mapped[key] = entry
+		}
+		session.VAPCoverage = mapped
+	}
+	if session.WebhookCoverage != nil {
+		for i := range session.WebhookCoverage.Workloads {
+			workload := &session.WebhookCoverage.Workloads[i]
+			var err error
+			if workload.Name, err = transformValue(transformer, "res", workload.Name); err != nil {
+				return err
+			}
+			if workload.Namespace, err = transformValue(transformer, "ns", strings.TrimSpace(workload.Namespace)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func transformResourceMetadata(

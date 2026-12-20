@@ -206,7 +206,7 @@ func TestInsertControls(t *testing.T) {
 
 	t.Run("first insert creates entry", func(t *testing.T) {
 		m := map[string][]string{}
-		insertControls("KubeletConfiguration", m, makeControl("C-0001"))
+		insertControls("KubeletConfiguration", "hostdata.kubescape.cloud", m, makeControl("C-0001"))
 		assert.NotEmpty(t, m, "insertControls must write at least one resource key")
 		for _, ids := range m {
 			assert.Contains(t, ids, "C-0001")
@@ -215,8 +215,8 @@ func TestInsertControls(t *testing.T) {
 
 	t.Run("duplicate insert is deduped", func(t *testing.T) {
 		m := map[string][]string{}
-		insertControls("KubeletConfiguration", m, makeControl("C-0001"))
-		insertControls("KubeletConfiguration", m, makeControl("C-0001"))
+		insertControls("KubeletConfiguration", "hostdata.kubescape.cloud", m, makeControl("C-0001"))
+		insertControls("KubeletConfiguration", "hostdata.kubescape.cloud", m, makeControl("C-0001"))
 		assert.NotEmpty(t, m, "insertControls must write at least one resource key")
 		for _, ids := range m {
 			count := 0
@@ -231,8 +231,8 @@ func TestInsertControls(t *testing.T) {
 
 	t.Run("distinct controls both appear", func(t *testing.T) {
 		m := map[string][]string{}
-		insertControls("KubeletConfiguration", m, makeControl("C-0001"))
-		insertControls("KubeletConfiguration", m, makeControl("C-0002"))
+		insertControls("KubeletConfiguration", "hostdata.kubescape.cloud", m, makeControl("C-0001"))
+		insertControls("KubeletConfiguration", "hostdata.kubescape.cloud", m, makeControl("C-0002"))
 		assert.NotEmpty(t, m, "insertControls must write at least one resource key")
 		for _, ids := range m {
 			assert.Contains(t, ids, "C-0001")

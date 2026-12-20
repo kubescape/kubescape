@@ -274,6 +274,7 @@ func TestInitializeAdvertisesOnlyWhatIsImplemented(t *testing.T) {
 	assert.Equal(t, true, caps["hoverProvider"])
 	ca := caps["codeActionProvider"].(map[string]any)
 	assert.Equal(t, []any{"quickfix.kubescape", "source.fixAll.kubescape"}, ca["codeActionKinds"])
+	assert.Equal(t, true, ca["resolveProvider"])
 	ws := caps["workspace"].(map[string]any)["workspaceFolders"].(map[string]any)
 	assert.Equal(t, true, ws["supported"])
 	assert.Equal(t, true, ws["changeNotifications"])

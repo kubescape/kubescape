@@ -24,7 +24,8 @@ const (
 	topVulnerabilitiesListed = 3
 )
 
-const topVulnerabilitiesNote = "One item per CVE, over every workload Kubescape has a stored report for. " +
+const topVulnerabilitiesNote = "One item per CVE, across workloads Kubescape can associate with stored reports. " +
+	"Check warnings for incomplete coverage. " +
 	"Items are ordered by severity, then by how many workloads load the vulnerable package at runtime, then by how many workloads have it, fixable first, then by ID. " +
 	"A workload's loaded value for a CVE is the most certain one among its packages with that CVE: yes, then unknown, then no. " +
 	"counts cover every CVE that matched, not only the items returned."

@@ -118,7 +118,8 @@ func (rp *RepoPrinter) generateCountingCategoryRow(controlSummary reportsummary.
 }
 
 func (rp *RepoPrinter) generateTableNextSteps(controlSummary reportsummary.IControlSummary, inputPatterns []string) string {
-	if controlSummary == nil {
+	// Custom controls cannot be looked up by the standalone scan control command.
+	if controlSummary == nil || isCustomControlID(controlSummary.GetID()) {
 		return ""
 	}
 	return fmt.Sprintf("$ kubescape scan control %s %s -v", controlSummary.GetID(), strings.Join(inputPatterns, ","))

@@ -177,6 +177,10 @@ func newFileWatcher(root string, opts FileWatcherOptions) (*FileWatcher, error) 
 }
 
 func newFileWatcherContext(ctx context.Context, root string, opts FileWatcherOptions) (*FileWatcher, error) {
+	return newFileWatcherWithAccess(ctx, root, opts, (*FileWatcher).refreshDirectFileAccess)
+}
+
+func newFileWatcherWithAccess(ctx context.Context, root string, opts FileWatcherOptions, initializeAccess func(*FileWatcher) bool) (*FileWatcher, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -224,12 +228,13 @@ func newFileWatcherContext(ctx context.Context, root string, opts FileWatcherOpt
 	if err == nil {
 		err = ctx.Err()
 	}
+	if err == nil && w.file != "" {
+		initializeAccess(w)
+		err = ctx.Err()
+	}
 	if err != nil {
 		_ = w.fs.Close()
 		return nil, err
-	}
-	if w.file != "" {
-		w.refreshDirectFileAccess()
 	}
 	return w, nil
 }

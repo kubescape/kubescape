@@ -666,10 +666,26 @@ Use `--audit-exceptions` with `--format json` or `--format yaml` to include an `
 | Field | Description |
 |-------|-------------|
 | `summary` | Counts for total, active, expired, matched, unused, and invalid-control exceptions |
-| `items` | One entry per loaded exception, including name, status, match count, control IDs, invalid controls, and matched resources when present |
+| `items` | One entry per loaded exception, including name, status, match count, control IDs, unmatched control selectors (`invalidControls`), and matched resources when present |
 | `generated` | Indicates that the audit was requested and generated |
 
 Item `status` values are `matched`, `unused`, `expired`, and `invalid-control`.
+
+`invalidControls` is **relative to this scan**, not a full-catalog validation:
+it lists the exception's control selectors that matched no selected control ID.
+It cannot distinguish an unknown ID from a valid control that the scan did not
+select. This also applies to custom controls and offline scans. Do not use this
+field alone to decide whether to remove an exception from a shared file.
+
+For example, if this scan selects only `C-0016`:
+
+| Exception selects | Finding matched? | `status` | `invalidControls` |
+|---|---|---|---|
+| `C-0016` and `C-0018` | Yes, for `C-0016` | `matched` | `["C-0018"]` |
+| `C-0018` only | No | `invalid-control` | `["C-0018"]` |
+
+Expired exceptions retain `expired` status. If there are no selected controls
+to compare against, the audit does not populate `invalidControls`.
 
 ### Examples
 
@@ -1842,11 +1858,14 @@ a line break or a quotation mark follows the marker, because `kubescape scan
 --encrypt` never writes one there. Decryption still fails if the text starts
 with a recognizable nonce, comma, and encrypted body, even if the value has
 spaces or line breaks or is missing its closing bracket. It also fails for a
-value that was cut off early, as long as only line breaks, or spaces around the
-comma, were added inside it. With spaces next to the comma, the nonce also has to
-contain a digit, `+` or `/`, so that a long word before a comma is kept. More
-heavily damaged values can look like ordinary text and be kept. Ciphertext
-directly after the marker still fails decryption.
+value that was cut off early, including when the short body ends with a closing
+bracket. With spaces next to the comma, an intact nonce must contain a digit,
+`+` or `/`, which preserves prose containing a long word before a comma. A
+nonce split by spaces or tabs can also match when it still has 16 base64
+characters and the comma directly joins it to a short base64 body. Without a
+complete authentication tag, plaintext with the same shape can be rejected
+and more heavily damaged values can be kept as text. Ciphertext directly
+after the marker still fails decryption.
 These rules apply to fields the command does not restore. In a field it does
 restore, such as an error or reason in `scanCoverage`, text with the marker can
 still make decryption fail.
@@ -1883,6 +1902,95 @@ kubescape decrypt encrypted-report.json > decrypted-report.json
 > `kubescape decrypt` restores report fields encrypted by
 > `kubescape scan --encrypt`. It does not reverse
 > deterministic pseudonymization produced by `--hide`.
+
+---
+## kubescape attest
+
+Sign a scan report and write a verifiable attestation next to it.
+
+### Synopsis
+
+```bash
+kubescape attest <report.json> --key <private-key.pem> [--out <path>] [--cluster <name>] [--policy-version <release>]
+```
+
+### Description
+
+Signs an existing Kubescape posture or vulnerability report and writes an
+in-toto statement in a DSSE envelope. The default output is the report path
+with `.att.json` added, so `report.json` gets `report.json.att.json`. The report
+file itself is not changed.
+
+The statement records the report digest, the report kind, and the Kubescape
+version that produced the attestation. `--cluster` and `--policy-version`
+record what the report describes. Signing keys are Ed25519, ECDSA (P-256,
+P-384, P-521) or RSA private keys in PEM form. The signature covers both the
+statement and the payload type, so neither can be swapped without detection.
+
+Reports that are neither a posture report nor a vulnerability report are
+rejected: signing a file that carries no scan result proves nothing.
+
+### Flags
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--key` | Path to a PEM private key (Ed25519, ECDSA or RSA) | - |
+| `-o, --out` | Write the attestation here instead of `<report>.att.json` | - |
+| `--cluster` | Cluster name the report describes | - |
+| `--policy-version` | Policy release the report was evaluated against | - |
+| `--max-report-size` | Maximum report size to read, in bytes | 104857600 |
+| `-h, --help` | Help for attest | - |
+
+### Examples
+
+```bash
+# Write report.json.att.json
+kubescape attest report.json --key signing-key.pem
+
+# Record the cluster and policy release, and keep the attestation elsewhere
+kubescape attest report.json --key signing-key.pem \
+  --cluster prod --policy-version v2.0.301 --out evidence/report.att.json
+```
+
+---
+## kubescape verify
+
+Verify a report against its signed attestation.
+
+### Synopsis
+
+```bash
+kubescape verify <report.json> --key <public-key.pem> [--attestation <path>]
+```
+
+### Description
+
+Checks the DSSE signature of an attestation with the given public key, then
+compares the report digest in the statement with the file on disk. The command
+exits non-zero when the attestation was not signed by that key, when the
+payload is not a Kubescape posture statement, or when the report changed after
+it was signed. Public keys may be PKIX or PKCS#1 PEM, or a certificate.
+
+The default attestation path is `<report>.att.json`.
+
+### Flags
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--key` | Path to a PEM public key or certificate | - |
+| `--attestation` | Path to the attestation | `<report>.att.json` |
+| `--max-report-size` | Maximum report size to read, in bytes | 104857600 |
+| `-h, --help` | Help for verify | - |
+
+### Examples
+
+```bash
+# Verify the sidecar that attest wrote
+kubescape verify report.json --key signing-key.pub
+
+# Verify a report with an attestation stored elsewhere
+kubescape verify report.json --attestation evidence/report.att.json --key signing-key.pub
+```
 
 ---
 ## kubescape list

@@ -130,6 +130,9 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 	}
 	var selectedVal cty.Value
 	var selectedIdx = -1
+	// Like Terraform, the result type unifies every argument's type, including
+	// the typed nulls and empty strings skipped before and after the selected value.
+	var types []cty.Type
 	for i, arg := range args {
 		closure := customdecode.ExpressionClosureFromVal(arg)
 		v, moreDiags := closure.Value()
@@ -138,6 +141,9 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 		}
 		if !v.IsKnown() {
 			return v, nil
+		}
+		if ty := terraformCoalesceArgumentType(v); ty != cty.NilType {
+			types = append(types, ty)
 		}
 		if v.IsNull() || (v.Type() == cty.String && v.AsString() == "") {
 			continue
@@ -150,7 +156,6 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 		return cty.NilVal, fmt.Errorf("no non-null, non-empty-string arguments")
 	}
 
-	types := []cty.Type{selectedVal.Type()}
 	for _, arg := range args[selectedIdx+1:] {
 		closure := customdecode.ExpressionClosureFromVal(arg)
 		v, moreDiags := closure.Value()
@@ -189,32 +194,57 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 	return selectedVal, nil
 }
 
+// terraformCoalesceArgumentType returns the type an argument contributes to
+// coalesce's result type, or cty.NilType if it contributes none. A typed null
+// or an empty string still contributes its type, as in Terraform: in
+// coalesce("", 123) the result is the string "123". An untyped null and an
+// unknown value contribute none.
 func terraformCoalesceArgumentType(value cty.Value) cty.Type {
-	if !value.IsKnown() || value.IsNull() || (value.Type() == cty.String && value.AsString() == "") {
+	if !value.IsKnown() || value.Type() == cty.DynamicPseudoType {
 		return cty.NilType
 	}
 	return value.Type()
 }
 
+// lookupFunc follows Terraform's lookup (internal/lang/funcs.LookupFunc)
+// rather than go-cty's stdlib.LookupFunc, which accepts neither a null nor an
+// untyped default. The default must allow both: lookup(m, "key", null) is a
+// common idiom, and an untyped null has type cty.DynamicPseudoType, for which
+// go-cty would otherwise return an unknown result without calling Impl.
 var lookupFunc = function.New(&function.Spec{
 	Params: []function.Parameter{
 		{Name: "inputMap", Type: cty.DynamicPseudoType},
 		{Name: "key", Type: cty.String},
 	},
-	VarParam: &function.Parameter{Name: "default", Type: cty.DynamicPseudoType, AllowNull: true},
+	VarParam: &function.Parameter{Name: "default", Type: cty.DynamicPseudoType, AllowNull: true, AllowDynamicType: true},
 	Type: func(args []cty.Value) (cty.Type, error) {
 		if len(args) > 3 {
 			return cty.NilType, fmt.Errorf("lookup() takes at most three arguments")
 		}
-		if len(args) == 3 {
-			return stdlib.LookupFunc.ReturnTypeForValues(args)
+		if len(args) < 3 {
+			return cty.DynamicPseudoType, nil
 		}
-		return cty.DynamicPseudoType, nil
+		ty := args[0].Type()
+		switch {
+		case ty.IsObjectType():
+			// Type receives unknown arguments; until the key is known the
+			// attribute, and so the result type, can't be chosen.
+			if !args[1].IsKnown() {
+				return cty.DynamicPseudoType, nil
+			}
+			if key := args[1].AsString(); ty.HasAttribute(key) {
+				return ty.AttributeType(key), nil
+			}
+			return args[2].Type(), nil
+		case ty.IsMapType():
+			if _, err := convert.Convert(args[2], ty.ElementType()); err != nil {
+				return cty.NilType, function.NewArgErrorf(2, "the default value must have the same type as the map elements")
+			}
+			return ty.ElementType(), nil
+		}
+		return cty.NilType, function.NewArgErrorf(0, "lookup() requires a map as the first argument")
 	},
-	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
-		if len(args) == 3 {
-			return stdlib.LookupFunc.Call(args)
-		}
+	Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
 		ty := args[0].Type()
 		key := args[1].AsString()
 		switch {
@@ -222,6 +252,8 @@ var lookupFunc = function.New(&function.Spec{
 			return args[0].GetAttr(key), nil
 		case ty.IsMapType() && args[0].HasIndex(args[1]).True():
 			return args[0].Index(args[1]), nil
+		case len(args) == 3:
+			return convert.Convert(args[2], retType)
 		case ty.IsObjectType() || ty.IsMapType():
 			return cty.NilVal, fmt.Errorf("lookup failed to find key %q", key)
 		}

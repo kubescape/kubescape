@@ -2,6 +2,7 @@ package policyhandler
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -50,26 +51,29 @@ func TestTimedCache(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cache := NewTimedCache[int](tt.ttl)
-			cache.Set(tt.value)
+			synctest.Test(t, func(t *testing.T) {
+				cache := NewTimedCache[int](tt.ttl)
+				defer cache.Stop()
+				cache.Set(tt.value)
 
-			for i := 0; i < tt.checks; i++ {
-				// Wait for the specified duration
-				time.Sleep(tt.wait)
+				for i := 0; i < tt.checks; i++ {
+					// Wait for the specified duration
+					time.Sleep(tt.wait)
 
-				// Get the value from the cache
-				value, exists := cache.Get()
+					// Get the value from the cache
+					value, exists := cache.Get()
 
-				// Check if value exists
-				if exists != tt.exists {
-					t.Errorf("Expected exists to be %v, got %v", tt.exists, exists)
+					// Check if value exists
+					if exists != tt.exists {
+						t.Errorf("Expected exists to be %v, got %v", tt.exists, exists)
+					}
+
+					// Check value
+					if exists && value != tt.wantVal {
+						t.Errorf("Expected value to be %d, got %d", tt.wantVal, value)
+					}
 				}
-
-				// Check value
-				if exists && value != tt.wantVal {
-					t.Errorf("Expected value to be %d, got %d", tt.wantVal, value)
-				}
-			}
+			})
 		})
 	}
 }
@@ -86,16 +90,19 @@ func TestCache_SetAndGet(t *testing.T) {
 }
 
 func TestCache_Expiration(t *testing.T) {
-	cache := NewTimedCache[int](time.Millisecond * 500)
+	synctest.Test(t, func(t *testing.T) {
+		cache := NewTimedCache[int](time.Millisecond * 500)
 
-	cache.Set(42)
+		defer cache.Stop()
+		cache.Set(42)
 
-	time.Sleep(time.Millisecond * 1000) // Wait for expiration
+		time.Sleep(time.Millisecond * 1000) // Wait for expiration
 
-	value, exists := cache.Get()
-	if exists {
-		t.Errorf("Expected cache to be expired, but got value: %v", value)
-	}
+		value, exists := cache.Get()
+		if exists {
+			t.Errorf("Expected cache to be expired, but got value: %v", value)
+		}
+	})
 }
 
 func TestCache_WithZeroTTL(t *testing.T) {
@@ -125,11 +132,13 @@ func TestCache_Invalidate(t *testing.T) {
 func TestCache_ConcurrentAccess(t *testing.T) {
 	cache := NewTimedCache[int](time.Second * 5)
 
+	defer cache.Stop()
+	written := make(chan struct{})
 	go func() {
 		cache.Set(42)
+		close(written)
 	}()
-
-	time.Sleep(time.Second * 1)
+	<-written
 	value, exists := cache.Get()
 	if !exists || value != 42 {
 		t.Errorf("Expected value: %v, Got: %v, Exists: %v", 42, value, exists)

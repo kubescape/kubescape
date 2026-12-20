@@ -155,3 +155,78 @@ func TestDecryptReportPreservesMarkerKeyWithSOPSValue(t *testing.T) {
 	object := requireTestObject(t, result, "futureObject")
 	assert.Equal(t, value, object[key])
 }
+
+func TestDecryptReportMarkerClassification(t *testing.T) {
+	fixture := newEncryptedReportFixture(t, true, true)
+
+	tests := []struct {
+		name      string
+		value     string
+		wantError bool
+	}{
+		{
+			name:  "plaintext assignment",
+			value: "ENC[AES256_GCM, foo= bar",
+		},
+		{
+			name:  "embedded plaintext assignment",
+			value: "before ENC[AES256_GCM, foo= bar",
+		},
+		{
+			name:      "damaged padded fragment",
+			value:     "ENC[AES256_GCM, bm9uY2U=",
+			wantError: true,
+		},
+		{
+			name:      "embedded damaged fragment",
+			value:     "before ENC[AES256_GCM, bm9uY2U= after",
+			wantError: true,
+		},
+		{
+			name:      "damaged fragment with tab",
+			value:     "ENC[AES256_GCM,\tbm9uY2U=",
+			wantError: true,
+		},
+		{
+			name:      "damaged fragment with newline",
+			value:     "ENC[AES256_GCM,\nbm9uY2U=",
+			wantError: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, placement := range []string{"value", "key"} {
+				t.Run(placement, func(t *testing.T) {
+					report := decodeTestObject(t, fixture.data)
+
+					key, value := "plaintext", tt.value
+					if placement == "key" {
+						key, value = tt.value, "preserved value"
+					}
+
+					report["futureObject"] = map[string]any{
+						key: value,
+					}
+
+					decrypted, err := DecryptReport(
+						mustMarshalTestJSON(t, report),
+						[]byte(testMasterKey),
+					)
+
+					if tt.wantError {
+						require.Error(t, err)
+						assert.Contains(t, err.Error(), "encrypted value remains")
+						assert.Contains(t, err.Error(), "futureObject")
+						return
+					}
+
+					require.NoError(t, err)
+					result := decodeTestObject(t, decrypted)
+					object := requireTestObject(t, result, "futureObject")
+					assert.Equal(t, map[string]any{key: value}, object)
+				})
+			}
+		})
+	}
+}

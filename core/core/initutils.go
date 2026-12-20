@@ -192,6 +192,11 @@ func getResourceHandler(ctx context.Context, scanInfo *cautils.ScanInfo, tenantC
 
 	if len(scanInfo.InputPatterns) > 0 || k8s == nil {
 		// scanInfo.HostSensor.SetBool(false)
+		if scanInfo.LabelSelector != "" {
+			// The selector filters resources while they are collected from a
+			// cluster; the file resource handler never reads it.
+			logger.L().Ctx(ctx).Warning("--label-selector has no effect on a file, directory or repository scan; it applies to cluster scans")
+		}
 		return resourcehandler.NewFileResourceHandler()
 	}
 

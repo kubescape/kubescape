@@ -14,6 +14,7 @@ import (
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/imageprinter"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
@@ -710,4 +711,46 @@ func TestHtmlPrinter_Render_NilResourceRow(t *testing.T) {
 	rendered := buf.String()
 	assert.Contains(t, rendered, "Run as non-root user")
 	assert.Contains(t, rendered, "C-0013")
+}
+
+func TestHtmlPrinter_ValidStructureAndFixedInFormatting(t *testing.T) {
+	tpl := newHTMLReportTemplate()
+
+	t.Run("posture report keeps style inside head and avoids closing br tags", func(t *testing.T) {
+		var buf strings.Builder
+		require.NoError(t, tpl.Execute(&buf, HTMLReportingCtx{
+			OPASessionObj: cautils.NewOPASessionObjMock(),
+		}))
+		rendered := buf.String()
+		styleIdx := strings.Index(rendered, "<style>")
+		headEndIdx := strings.Index(rendered, "</head>")
+		bodyIdx := strings.Index(rendered, "<body>")
+		require.NotEqual(t, -1, styleIdx)
+		require.NotEqual(t, -1, headEndIdx)
+		require.NotEqual(t, -1, bodyIdx)
+		assert.Less(t, styleIdx, headEndIdx, "<style> must appear before </head>")
+		assert.Less(t, headEndIdx, bodyIdx, "</head> must precede <body>")
+		assert.NotContains(t, rendered, "</br>")
+	})
+
+	t.Run("image report renders fix versions and FixedState consistently", func(t *testing.T) {
+		var buf strings.Builder
+		require.NoError(t, tpl.Execute(&buf, HTMLReportingCtx{
+			ImageScanSummary: &imageprinter.ImageScanSummary{
+				Images: []string{"nginx:1.25"},
+				CVEs: []imageprinter.CVE{
+					{ID: "CVE-2026-0001", Severity: "High", Package: "openssl", Version: "3.0.0", FixedState: "fixed", FixVersions: []string{"3.0.1", "3.1.0"}},
+					{ID: "CVE-2026-0002", Severity: "Medium", Package: "curl", Version: "8.0.0", FixedState: "Fixed"},
+					{ID: "CVE-2026-0003", Severity: "Low", Package: "zlib", Version: "1.2.1", FixedState: "wont-fix"},
+					{ID: "CVE-2026-0004", Severity: "Low", Package: "musl", Version: "1.2.4", FixedState: "not-fixed"},
+				},
+			},
+		}))
+		rendered := buf.String()
+		assert.NotContains(t, rendered, "</br>")
+		assert.Contains(t, rendered, `<td class="imageFixedInCell">3.0.1, 3.1.0</td>`)
+		assert.Contains(t, rendered, `<td class="imageFixedInCell">fixed</td>`)
+		assert.Contains(t, rendered, `<td class="imageFixedInCell">wont-fix</td>`)
+		assert.Contains(t, rendered, `<td class="imageFixedInCell"></td>`)
+	})
 }

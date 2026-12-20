@@ -87,11 +87,16 @@ func (a *AWSECRAdaptor) Login(ctx context.Context, registry string, credentials 
 		return fmt.Errorf("explicit credentials are intentionally unsupported for AWS ECR; use AWS IRSA or default credential chain")
 	}
 
-	if _, err := ecrRegistryAccount(registry); err != nil {
+	// The scheme is ignored: ECR requests go to the AWS API, never to the registry.
+	_, host, err := parseRegistryHostAndScheme(registry)
+	if err != nil {
+		return fmt.Errorf("invalid ecr registry: %w", err)
+	}
+	if _, err := ecrRegistryAccount(host); err != nil {
 		return err
 	}
 
-	cfg, err := a.configProvider(ctx, config.WithRegion(ecrRegistryRegion(registry)))
+	cfg, err := a.configProvider(ctx, config.WithRegion(ecrRegistryRegion(host)))
 	if err != nil {
 		return fmt.Errorf("unable to load AWS SDK config: %w", err)
 	}
