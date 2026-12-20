@@ -316,6 +316,7 @@ func TestFileResourceHandlerStreamRejectsEmptyScan(t *testing.T) {
 				require.EqualError(t, err, tc.wantErr)
 				require.EqualError(t, eagerErr, tc.wantErr, "both paths reject the same input")
 				assert.Equal(t, tc.include+tc.exclude != "", errors.Is(err, ErrKindFilterLeftNothing))
+				assert.Equal(t, tc.include+tc.exclude == "", errors.Is(err, ErrNoScanTargets))
 				assert.Empty(t, batches)
 				return
 			}

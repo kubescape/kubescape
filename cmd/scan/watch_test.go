@@ -1272,6 +1272,9 @@ resources:
 	require.NoError(t, stop())
 }
 
+// configMapManifest is a ConfigMap, which C-0017 does not read.
+const configMapManifest = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: settings\n  namespace: prod\ndata:\n  mode: fast\n"
+
 // deploymentManifest is a Deployment named web in namespace. Its container
 // does not set readOnlyRootFilesystem unless readOnly is true.
 func deploymentManifest(namespace string, readOnly bool) string {
@@ -1360,6 +1363,43 @@ func TestSecurityScanFailsWhenTheIncludedKindsLeaveNothing(t *testing.T) {
 
 	require.ErrorIs(t, err, resourcehandler.ErrKindFilterLeftNothing)
 	assert.ErrorContains(t, err, "the kind filter (--include-kinds Service) left nothing to evaluate")
+}
+
+// An input with no resource that the selected controls read is an input error
+// too, with no filter set: adding a workload mends it, so the watch outlives the
+// first scan, streamed or not, and scans the workload.
+func TestWatchOutlivesAnInitialScanWithoutAResourceTheControlsRead(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streaming=%t", streaming), func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "config.yaml"), configMapManifest)
+			info := localWatchScanInfo(t, dir)
+			info.EnableStreaming = streaming
+			out, stop := startSecurityWatchOutput(t, info)
+
+			out.waitFor(t, "the watch waits for a change")
+			assert.Contains(t, out.String(), "no resources found to scan")
+			workload := filepath.Join(dir, "deployment.yaml")
+			writeFile(t, workload, deploymentManifest("prod", false))
+			out.waitFor(t, "Initial scan complete: 1 failing control(s) on 1 resource(s)")
+			writeFile(t, workload, deploymentManifest("prod", true))
+			out.waitFor(t, "0 new, 1 resolved")
+			require.NoError(t, stop())
+			assert.NotContains(t, out.String(), "the initial scan failed")
+		})
+	}
+}
+
+// Without --watch, the same streamed scan fails.
+func TestSecurityScanFailsWithoutAResourceTheControlsRead(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "config.yaml"), configMapManifest)
+	info := localWatchScanInfo(t, dir)
+	info.EnableStreaming = true
+
+	err := securityScan(*info, core.NewKubescape(context.Background()), readOnlyRootFilesystem)
+
+	require.ErrorIs(t, err, resourcehandler.ErrNoScanTargets)
 }
 
 // startSecurityWatchOutput is startSecurityWatch with the command's error output

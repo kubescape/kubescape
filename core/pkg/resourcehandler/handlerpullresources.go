@@ -28,6 +28,10 @@ var ErrNamespaceFilterLeftNothing = errors.New("no resources found to scan")
 // --exclude-kinds filter leaves out every scan target.
 var ErrKindFilterLeftNothing = errors.New("no resources found to scan")
 
+// ErrNoScanTargets is the same for a scan that no filter narrowed: the input
+// holds no resource that the selected controls read.
+var ErrNoScanTargets = errors.New("no resources found to scan")
+
 func CollectResources(ctx context.Context, rsrcHandler IResourceHandler, opaSessionObj *cautils.OPASessionObj, scanInfo *cautils.ScanInfo) error {
 	ctx, span := otel.Tracer("").Start(ctx, "resourcehandler.CollectResources")
 	defer span.End()
@@ -67,7 +71,7 @@ func checkScanTargets(scanInfo *cautils.ScanInfo, k8sResources cautils.K8SResour
 		if hint := kindFilterHint(scanInfo); hint != "" {
 			return fmt.Errorf("%w: the kind filter (%s) left nothing to evaluate", ErrKindFilterLeftNothing, hint)
 		}
-		return fmt.Errorf("no resources found to scan")
+		return ErrNoScanTargets
 	}
 	if hint := namespaceFilterLeftNothing(scanInfo, allResources, contextOnly); hint != "" {
 		return fmt.Errorf("%w: the namespace filter (%s) left nothing to evaluate", ErrNamespaceFilterLeftNothing, hint)
