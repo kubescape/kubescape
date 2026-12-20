@@ -505,7 +505,7 @@ func TestCancelledScanStopsWaitingAndTheDownloadIsKept(t *testing.T) {
 		}
 		joined <- err
 	}()
-	waitersOf(t, p, 1)
+	waitersOf(t, p, 2)
 	open()
 	require.NoError(t, <-joined)
 
