@@ -531,4 +531,30 @@ func TestFilterFrameworkControls_LegacyControlIDPaddedAliases(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "ambiguous")
 	})
+
+	t.Run("same control with both ControlID and legacy Control_ID sharing canonical token is not ambiguous", func(t *testing.T) {
+		frameworks := []reporthandling.Framework{{
+			PortalBase: armotypes.PortalBase{Name: "dual-alias"},
+			Controls: []reporthandling.Control{
+				{ControlID: "C-0013", Control_ID: "C-00013", PortalBase: armotypes.PortalBase{Name: "Non-root containers"}},
+				{ControlID: "C-0211", PortalBase: armotypes.PortalBase{Name: "Apply Security Context"}},
+			},
+		}}
+
+		included, err := FilterFrameworkControls(frameworks, nil, []string{"C-13"})
+		require.NoError(t, err)
+		require.Len(t, included[0].Controls, 1)
+		assert.Equal(t, "C-0013", included[0].Controls[0].ControlID)
+
+		skipped, err := FilterFrameworkControls(frameworks, []string{"C-13"}, nil)
+		require.NoError(t, err)
+		require.Len(t, skipped[0].Controls, 1)
+		assert.Equal(t, "C-0211", skipped[0].Controls[0].ControlID)
+
+		// Exact identifiers remain selectable for both spellings.
+		includedExact, err := FilterFrameworkControls(frameworks, nil, []string{"C-00013"})
+		require.NoError(t, err)
+		require.Len(t, includedExact[0].Controls, 1)
+		assert.Equal(t, "C-0013", includedExact[0].Controls[0].ControlID)
+	})
 }
