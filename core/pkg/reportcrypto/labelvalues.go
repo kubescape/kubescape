@@ -5,8 +5,9 @@ import "github.com/kubescape/k8s-interface/workloadinterface"
 // LabelFunc rewrites value, the value of the label key.
 type LabelFunc func(key, value string) (string, error)
 
-// RewriteLabelValues applies rewrite to every label value written in a
-// Kubernetes object, at any depth, and stores what it returns:
+// RewriteLabelValues applies rewrite to the label values of a Kubernetes object
+// at the places where the built-in kinds write them, at any depth, and stores
+// what it returns:
 //   - the labels of every metadata map: the object's own and those of any pod
 //     template, including the job template of a CronJob and the template of a
 //     PodTemplate;
@@ -21,6 +22,10 @@ type LabelFunc func(key, value string) (string, error)
 //     topologies of a StorageClass, with the entry's key as the label key;
 //   - spec.selector of a ReplicationController or a Service, which is a plain
 //     label map.
+//
+// Label maps that only custom resources define, such as Istio's subsets[].labels
+// or the plain spec.selector of an OpenShift DeploymentConfig, and selectors
+// written as strings, such as status.selector, are not visited.
 //
 // Empty values and values that are not strings are left alone. Each value is
 // visited once. An openAPIV3Schema, the schema of a CustomResourceDefinition,
