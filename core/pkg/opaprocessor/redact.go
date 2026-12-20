@@ -386,6 +386,9 @@ type argState struct {
 	pendingSecret, pendingScript        bool
 	pendingClientValue, pendingPassword bool
 	pendingCookie                       bool
+	// pendingProxy is set when the next word is the value of a curl proxy
+	// flag.
+	pendingProxy bool
 	// passwordFlags maps the password flags of the clients seen so far to
 	// whether a password attached to the flag is read too.
 	passwordFlags map[string]bool
@@ -607,10 +610,13 @@ func (s *argState) next(word string) {
 		s.pendingUser = userPasswordClients["lftp"].sep
 	}
 	s.pendingCookie = s.curl && word == "--cookie"
-	// A curl option group ending in b, E, u or U, such as -su, takes the
+	_, proxyFlag := curlProxyFlags[word]
+	s.pendingProxy = s.curl && proxyFlag
+	// A curl option group ending in b, E, u, U or x, such as -su, takes the
 	// next word as its value.
 	if option, attached, ok := curlOption(word); s.curl && ok && attached == "" {
 		s.pendingCookie = option == 'b'
+		s.pendingProxy = option == 'x'
 		if seps := s.userSeps["-"+string(option)]; seps != "" {
 			s.pendingUser = seps
 		}
@@ -626,9 +632,16 @@ func (s *argState) next(word string) {
 	// The value of an sshpass option is not a flag of its own, so it gives the
 	// next word no meaning: in sshpass -P -c -pSECRET, -c is the prompt.
 	if wasSSHPassValue {
-		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie = false, false, false, false, false, false
+		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy = false, false, false, false, false, false, false
 		s.pendingUser = ""
 	}
+}
+
+// curlProxyFlags are the long options of curl that name a proxy as
+// [protocol://][user:password@]host[:port]. The short one is -x.
+var curlProxyFlags = map[string]struct{}{
+	"--proxy": {}, "--proxy1.0": {}, "--preproxy": {},
+	"--socks4": {}, "--socks4a": {}, "--socks5": {}, "--socks5-hostname": {},
 }
 
 // lftpCommands are the commands of lftp 4.8, in the order of its command table.
@@ -818,8 +831,13 @@ func (s *argState) redactClientFlag(word string) (string, bool) {
 	if s.curl {
 		if option, value, ok := curlOption(word); ok && value != "" {
 			prefix := word[:len(word)-len(value)]
-			if option == 'b' {
+			switch option {
+			case 'b':
 				return prefix + redactCookieValue(value), true
+			case 'H':
+				return prefix + redactArg(value), true
+			case 'x':
+				return prefix + redactProxy(redactArg(value)), true
 			}
 			if seps := s.userSeps["-"+string(option)]; seps != "" {
 				return prefix + redactUserPassword(value, seps), true
@@ -838,6 +856,11 @@ func (s *argState) redactClientFlag(word string) (string, bool) {
 	if s.curl {
 		if value, ok := strings.CutPrefix(word, "--cookie="); ok {
 			return "--cookie=" + redactCookieValue(value), true
+		}
+		if flag, value, ok := strings.Cut(word, "="); ok {
+			if _, proxy := curlProxyFlags[flag]; proxy {
+				return flag + "=" + redactProxy(redactArg(value)), true
+			}
 		}
 	}
 	return "", false
@@ -860,6 +883,20 @@ func redactCookieValue(value string) string {
 		return redactedValue
 	}
 	return redactArg(value)
+}
+
+// redactProxy masks the password of a proxy given without a scheme, as in
+// user:password@host, which has no "://" for redactURLPasswords to find.
+func redactProxy(value string) string {
+	at := strings.LastIndexByte(value, '@')
+	if at < 0 || strings.Contains(value, "://") {
+		return value
+	}
+	user, password, ok := strings.Cut(value[:at], ":")
+	if !ok || password == "" {
+		return value
+	}
+	return user + ":" + redactedValue + value[at:]
 }
 
 // redactUserValue masks the word after a user flag. That flag can be another
@@ -950,6 +987,8 @@ func redactShellState(script string, state argState) string {
 			masked = state.redactUserValue(word)
 		case state.pendingCookie:
 			masked = state.redactCookie(word)
+		case state.pendingProxy:
+			masked = redactProxy(state.redactToolArg(word))
 		default:
 			masked = state.redactToolArg(word)
 		}
@@ -1238,6 +1277,8 @@ func redactCommandLine(parts ...[]string) {
 				argv[i] = state.redactUserValue(arg)
 			case state.pendingCookie:
 				argv[i] = state.redactCookie(arg)
+			case state.pendingProxy:
+				argv[i] = redactProxy(state.redactToolArg(arg))
 			default:
 				argv[i] = state.redactToolArg(arg)
 			}
