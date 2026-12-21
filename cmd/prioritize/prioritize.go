@@ -75,6 +75,8 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			// The flags parsed; an error from here on is not a usage mistake.
+			cmd.SilenceUsage = true
 			ctx := cmd.Context()
 			if ctx == nil {
 				ctx = context.Background()

@@ -108,3 +108,15 @@ func TestRankingErrorIsReturned(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, strings.Contains(err.Error(), "min_severity"))
 }
+
+func TestRankingErrorDoesNotPrintUsage(t *testing.T) {
+	stdout, _, _, err := runCommand(t, "", errors.New("K8S_CLIENT_ERROR: failed to connect to Kubescape storage"))
+	require.Error(t, err)
+	require.NotContains(t, stdout, "Usage:")
+}
+
+func TestUnknownFlagPrintsUsage(t *testing.T) {
+	stdout, _, _, err := runCommand(t, sampleAnswer, nil, "--no-such-flag")
+	require.Error(t, err)
+	require.Contains(t, stdout, "Usage:")
+}
