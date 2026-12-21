@@ -187,7 +187,8 @@ func sensitiveRules(rules []rbacgraph.ScopedRule) (clusterWide, namespaced []str
 //
 // A grant limited to real names (e.g. one Deployment) is narrower than this
 // signal means, so it does not count, except for Secrets: reading one named
-// Secret, directly or by a list filtered to its name, still counts.
+// Secret, directly or by a list filtered to its name, still counts. "*" is not
+// a wildcard in resourceNames and no Secret can be named "*", so it names none.
 func namesGrantSignal(names []string, resource, verb string) bool {
 	if len(names) == 0 {
 		return true
@@ -199,7 +200,7 @@ func namesGrantSignal(names []string, resource, verb string) bool {
 	if resource != "secrets" {
 		return false
 	}
-	return slices.ContainsFunc(names, func(name string) bool { return name != "" })
+	return slices.ContainsFunc(names, func(name string) bool { return name != "" && name != "*" })
 }
 
 func matches(values []string, want string) bool {

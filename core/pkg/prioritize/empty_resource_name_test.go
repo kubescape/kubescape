@@ -70,6 +70,8 @@ func TestNamesGrantSignal(t *testing.T) {
 		{[]string{"db-password"}, "secrets", "list", true, "a list filtered to a named Secret reads it"},
 		{[]string{""}, "secrets", "get", false, "no Secret is named \"\""},
 		{[]string{"db-password"}, "secrets", "get", true, "one named Secret still counts"},
+		{[]string{"*"}, "secrets", "get", false, "\"*\" is compared literally and no Secret is named \"*\""},
+		{[]string{"*"}, "secrets", "list", false, "a list filtered to \"*\" reads no Secret"},
 		{[]string{""}, "deployments", "patch", false, "no Deployment is named \"\""},
 		{[]string{"web"}, "deployments", "patch", false, "one named Deployment is narrower than the signal"},
 		{[]string{""}, "pods/exec", "create", false, "a subresource create names its pod"},
