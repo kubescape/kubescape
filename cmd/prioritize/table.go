@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 	"text/tabwriter"
+	"unicode"
 )
 
 // ranking is the part of the what_to_fix_first answer the table shows. The
@@ -67,13 +68,42 @@ type rankFinding struct {
 // writeTable prints one row per workload, then its top findings, to out.
 // Warnings go to errOut so that a script reading the table does not see them.
 func (r ranking) writeTable(out, errOut io.Writer) error {
+	ew := &errWriter{w: out}
+	if err := r.render(ew, errOut); err != nil {
+		return err
+	}
+	return ew.err
+}
+
+// errWriter remembers the first write error, so that a full or closed pipe is
+// reported even for writes whose results are not checked one by one.
+type errWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (e *errWriter) Write(p []byte) (int, error) {
+	if e.err != nil {
+		return 0, e.err
+	}
+	n, err := e.w.Write(p)
+	e.err = err
+	return n, err
+}
+
+func (r ranking) render(out, errOut io.Writer) error {
 	if len(r.Items) == 0 {
 		var err error
-		if r.filtered() {
+		switch {
+		case len(r.Warnings) > 0:
+			// The ranking could not cover every workload, so an empty result
+			// is not proof that nothing is vulnerable.
+			_, err = fmt.Fprintf(out, "No workloads were ranked in %s, but the answer may be incomplete. See the warnings below, or use --format json.\n", scopeText(r.Scope.Namespace))
+		case r.filtered():
 			// A filter can empty the ranking while vulnerabilities remain.
 			_, err = fmt.Fprintf(out, "No workloads in %s match the ranking filters.\n", scopeText(r.Scope.Namespace))
-		} else {
-			_, err = fmt.Fprintf(out, "No vulnerabilities at %s or above were found in %s.\n", r.Scope.MinSeverity, scopeText(r.Scope.Namespace))
+		default:
+			_, err = fmt.Fprintf(out, "No vulnerabilities at %s or above were found in %s.\n", plain(r.Scope.MinSeverity), scopeText(r.Scope.Namespace))
 		}
 		writeWarnings(errOut, r.Warnings)
 		return err
@@ -83,7 +113,7 @@ func (r ranking) writeTable(out, errOut io.Writer) error {
 	fmt.Fprintln(tw, "RANK\tSCORE\tWORKLOAD\tEXPOSURE\tBLAST RADIUS\tFINDINGS\tCRITICAL/HIGH\tLOADED\tLOADED+FIXABLE")
 	for _, it := range r.Items {
 		fmt.Fprintf(tw, "%d\t%d\t%s\t%s\t%s\t%d\t%d\t%d\t%d\n",
-			it.Rank, it.Score, workloadName(it), it.Exposure.Value, it.BlastRadius.Value,
+			it.Rank, it.Score, workloadName(it), plain(it.Exposure.Value), plain(it.BlastRadius.Value),
 			it.Findings.Total, it.Findings.CriticalHigh, it.Findings.Loaded, it.Findings.LoadedFixable)
 	}
 	if err := tw.Flush(); err != nil {
@@ -99,13 +129,13 @@ func (r ranking) writeTable(out, errOut io.Writer) error {
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 			fmt.Fprintln(tw, "  SCORE\tFINDING\tSEVERITY\tPACKAGE\tLOADED\tFIX")
 			for _, f := range it.TopFindings {
-				fmt.Fprintf(tw, "  %d\t%s\t%s\t%s\t%s\t%s\n", f.Score, f.ID, f.Severity, packageText(f), f.Loaded, fixText(f))
+				fmt.Fprintf(tw, "  %d\t%s\t%s\t%s\t%s\t%s\n", f.Score, plain(f.ID), plain(f.Severity), packageText(f), plain(f.Loaded), fixText(f))
 			}
 			if err := tw.Flush(); err != nil {
 				return err
 			}
 			for _, reason := range loadedReasons(it.TopFindings) {
-				fmt.Fprintf(out, "  loaded is unknown: %s\n", reason)
+				fmt.Fprintf(out, "  loaded is unknown: %s\n", plain(reason))
 			}
 		}
 		for _, s := range []struct {
@@ -113,7 +143,7 @@ func (r ranking) writeTable(out, errOut io.Writer) error {
 			sig  rankSignal
 		}{{"exposure", it.Exposure}, {"blast radius", it.BlastRadius}} {
 			if s.sig.Value == "unknown" && s.sig.Reason != "" {
-				fmt.Fprintf(out, "  %s is unknown: %s\n", s.name, s.sig.Reason)
+				fmt.Fprintf(out, "  %s is unknown: %s\n", s.name, plain(s.sig.Reason))
 			}
 		}
 	}
@@ -156,14 +186,14 @@ func loadedReasons(findings []rankFinding) []string {
 }
 
 func workloadName(it rankItem) string {
-	return fmt.Sprintf("%s/%s/%s", it.Workload.Namespace, it.Workload.Kind, it.Workload.Name)
+	return plain(fmt.Sprintf("%s/%s/%s", it.Workload.Namespace, it.Workload.Kind, it.Workload.Name))
 }
 
 func packageText(f rankFinding) string {
 	if f.Version == "" {
-		return f.Package
+		return plain(f.Package)
 	}
-	return f.Package + " " + f.Version
+	return plain(f.Package + " " + f.Version)
 }
 
 func fixText(f rankFinding) string {
@@ -171,7 +201,7 @@ func fixText(f rankFinding) string {
 	case !f.Fixable:
 		return "none"
 	case f.FixedIn != "":
-		return f.FixedIn
+		return plain(f.FixedIn)
 	}
 	return "yes"
 }
@@ -180,7 +210,7 @@ func scopeText(namespace string) string {
 	if namespace == "" || namespace == "all namespaces" {
 		return "any namespace"
 	}
-	return "namespace " + namespace
+	return "namespace " + plain(namespace)
 }
 
 func writeWarnings(w io.Writer, warnings []string) {
@@ -189,6 +219,27 @@ func writeWarnings(w io.Writer, warnings []string) {
 	}
 	fmt.Fprintln(w, "Warnings:")
 	for _, msg := range warnings {
-		fmt.Fprintf(w, "  - %s\n", strings.TrimSpace(msg))
+		fmt.Fprintf(w, "  - %s\n", plain(strings.TrimSpace(msg)))
 	}
+}
+
+// plain makes report text safe to print on a terminal: a control character,
+// such as an escape sequence or a line break, is shown as an escape instead of
+// being acted on, so stored text cannot change how a row looks.
+func plain(s string) string {
+	if !strings.ContainsFunc(s, unicode.IsControl) {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case !unicode.IsControl(r):
+			b.WriteRune(r)
+		case r < 0x100:
+			fmt.Fprintf(&b, "\\x%02x", r)
+		default:
+			fmt.Fprintf(&b, "\\u%04x", r)
+		}
+	}
+	return b.String()
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kubescape/kubescape/v4/cmd/lsp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -157,4 +158,53 @@ func TestWorkloadExplanationsSurviveZeroTopFindings(t *testing.T) {
 	stdout, _, _, err := runCommand(t, answer, nil, "--top-findings", "0")
 	require.NoError(t, err)
 	require.Contains(t, stdout, "blast radius is unknown: the RBAC analysis did not cover this workload")
+}
+
+func TestControlCharactersInReportTextAreNotPrinted(t *testing.T) {
+	answer := `{"scope":{"namespace":"all namespaces","min_severity":"High"},"total":1,"returned":1,"warnings":["bad\u001b[2Jwarning"],"items":[{
+	  "rank":1,"score":90,"workload":{"namespace":"demo","kind":"Deployment","name":"web"},
+	  "exposure":{"value":"open"},"blast_radius":{"value":"none"},
+	  "findings":{"total":1,"critical_high":1,"loaded":0,"loaded_fixable":0},
+	  "top_findings":[{"id":"CVE-1","package":"evil\u001b[2Jpkg\nFAKE ROW","version":"1\t2","severity":"Critical","loaded":"yes","score":90}]}]}`
+	stdout, stderr, _, err := runCommand(t, answer, nil)
+	require.NoError(t, err)
+	require.NotContains(t, stdout, "\x1b")
+	require.NotContains(t, stderr, "\x1b")
+	require.Contains(t, stdout, `evil\x1b[2Jpkg\x0aFAKE ROW 1\x092`)
+	require.Contains(t, stderr, `bad\x1b[2Jwarning`)
+}
+
+func TestEmptyRankingWithWarningsIsNotACleanBill(t *testing.T) {
+	stdout, stderr, _, err := runCommand(t, `{"scope":{"namespace":"all namespaces","min_severity":"High"},"total":0,"returned":0,"items":[],"warnings":["summaries could not be listed"]}`, nil)
+	require.NoError(t, err)
+	require.NotContains(t, stdout, "No vulnerabilities at")
+	require.Contains(t, stdout, "may be incomplete")
+	require.Contains(t, stderr, "summaries could not be listed")
+}
+
+type failingWriter struct{ after int }
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	if w.after <= 0 {
+		return 0, errors.New("broken pipe")
+	}
+	w.after--
+	return len(p), nil
+}
+
+func TestTableReportsAWriteError(t *testing.T) {
+	var r ranking
+	require.NoError(t, json.Unmarshal([]byte(sampleAnswer), &r))
+	// Every write after the first fails, including the explanation lines.
+	require.ErrorContains(t, r.writeTable(&failingWriter{after: 1}, &bytes.Buffer{}), "broken pipe")
+}
+
+func TestCommandKeepsStartupLogsOffStdout(t *testing.T) {
+	require.Equal(t, "true", GetPrioritizeCmd().Annotations[lsp.StdoutAnnotation])
+}
+
+func TestUnexpectedArgumentPrintsUsage(t *testing.T) {
+	stdout, _, _, err := runCommand(t, sampleAnswer, nil, "extra")
+	require.Error(t, err)
+	require.Contains(t, stdout, "Usage:")
 }

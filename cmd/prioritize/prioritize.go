@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
+	"github.com/kubescape/kubescape/v4/cmd/lsp"
 	"github.com/kubescape/kubescape/v4/cmd/mcpserver"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/spf13/cobra"
@@ -64,7 +66,13 @@ Each finding is scored on severity, whether its package is loaded at runtime, ho
 
 It gives the same answer as the what_to_fix_first tool of the Kubescape MCP server.`,
 		Example: prioritizeExample,
-		Args:    cobra.NoArgs,
+		Args:    usageOnError(cobra.NoArgs),
+		// Usage is for a mistake in the command line. Anything that fails
+		// later, including the root command's own setup, is not one.
+		SilenceUsage: true,
+		// Standard output carries the answer, so the root command keeps its
+		// startup logging off it, as it does for the MCP server.
+		Annotations: map[string]string{lsp.StdoutAnnotation: "true"},
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			opts.format = strings.ToLower(strings.TrimSpace(opts.format))
 			if opts.format != formatTable && opts.format != formatJSON {
@@ -75,15 +83,23 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			// The flags parsed; an error from here on is not a usage mistake.
-			cmd.SilenceUsage = true
 			ctx := cmd.Context()
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			return run(ctx, cmd.OutOrStdout(), cmd.ErrOrStderr(), opts)
+			out := cmd.OutOrStdout()
+			if out == os.Stdout {
+				// The root command pointed os.Stdout at standard error; the
+				// answer goes to the real standard output.
+				out = lsp.ProtocolOut()
+			}
+			return run(ctx, out, cmd.ErrOrStderr(), opts)
 		},
 	}
+	cmd.SetFlagErrorFunc(func(c *cobra.Command, err error) error {
+		c.Println(c.UsageString())
+		return err
+	})
 	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "", "Only rank workloads in this namespace (default: the whole cluster)")
 	cmd.Flags().StringVar(&opts.minSeverity, "min-severity", "", "Lowest vulnerability severity to consider: Critical, High, Medium, Low, Negligible (default High)")
 	cmd.Flags().StringSliceVar(&opts.exposure, "exposure", nil, "Only rank workloads with these exposure values: external, open, unknown, isolated (comma-separated)")
@@ -153,4 +169,16 @@ func run(ctx context.Context, out, errOut io.Writer, opts options) error {
 		return fmt.Errorf("could not read the ranking: %w", err)
 	}
 	return result.writeTable(out, errOut)
+}
+
+// usageOnError prints the usage when the arguments are refused, which
+// SilenceUsage would otherwise hide.
+func usageOnError(validate cobra.PositionalArgs) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		err := validate(cmd, args)
+		if err != nil {
+			cmd.Println(cmd.UsageString())
+		}
+		return err
+	}
 }
