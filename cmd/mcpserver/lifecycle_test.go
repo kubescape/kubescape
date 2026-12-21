@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -622,6 +623,11 @@ func TestWorkLifecycle_GenerationHasOneTrackedExecution(t *testing.T) {
 // execution for the key. Shutdown must wait for it even after its only caller
 // has cancelled, and must not be satisfied by the earlier, finished execution.
 func TestWorkLifecycle_ShutdownWaitsForExecutionStartedAfterEarlierOneFinished(t *testing.T) {
+	synctest.Test(t, checkShutdownWaitsForLaterExecution)
+}
+
+func checkShutdownWaitsForLaterExecution(t *testing.T) {
+	t.Helper()
 	ksServer := &KubescapeMcpserver{}
 	work := &ksServer.work
 
