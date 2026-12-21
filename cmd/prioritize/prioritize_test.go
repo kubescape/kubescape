@@ -120,3 +120,41 @@ func TestUnknownFlagPrintsUsage(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, stdout, "Usage:")
 }
+
+func TestJSONFormatWritesWarningsToStderr(t *testing.T) {
+	stdout, stderr, _, err := runCommand(t, sampleAnswer, nil, "--format", "json")
+	require.NoError(t, err)
+	require.Contains(t, stderr, "Services could not all be listed")
+	require.Contains(t, stdout, "Services could not all be listed", "the JSON keeps the warnings")
+}
+
+func TestUnknownLoadedStateShowsItsReason(t *testing.T) {
+	answer := `{"scope":{"namespace":"all namespaces","min_severity":"High"},"total":1,"returned":1,"items":[{
+	  "rank":1,"score":90,"workload":{"namespace":"demo","kind":"Deployment","name":"web"},
+	  "exposure":{"value":"open"},"blast_radius":{"value":"none"},
+	  "findings":{"total":2,"critical_high":2,"loaded":0,"loaded_fixable":0},
+	  "top_findings":[
+	    {"id":"CVE-1","package":"a","severity":"Critical","loaded":"unknown","loaded_reason":"relevancy is off","score":90},
+	    {"id":"CVE-2","package":"b","severity":"High","loaded":"unknown","loaded_reason":"relevancy is off","score":80}]}]}`
+	stdout, _, _, err := runCommand(t, answer, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, strings.Count(stdout, "loaded is unknown: relevancy is off"), "one line per distinct reason")
+}
+
+func TestFilteredEmptyRankingDoesNotClaimNoVulnerabilities(t *testing.T) {
+	stdout, _, _, err := runCommand(t, `{"scope":{"namespace":"shop","min_severity":"High","fixable_only":true},"total":0,"returned":0,"items":[]}`, nil, "--fixable-only")
+	require.NoError(t, err)
+	require.Equal(t, "No workloads in namespace shop match the ranking filters.\n", stdout)
+}
+
+func TestWorkloadExplanationsSurviveZeroTopFindings(t *testing.T) {
+	answer := `{"scope":{"namespace":"all namespaces","min_severity":"High"},"total":1,"returned":1,"items":[{
+	  "rank":1,"score":90,"workload":{"namespace":"demo","kind":"Deployment","name":"web"},
+	  "exposure":{"value":"open"},
+	  "blast_radius":{"value":"unknown","reason":"the RBAC analysis did not cover this workload"},
+	  "findings":{"total":2,"critical_high":2,"loaded":0,"loaded_fixable":0},
+	  "top_findings":[]}]}`
+	stdout, _, _, err := runCommand(t, answer, nil, "--top-findings", "0")
+	require.NoError(t, err)
+	require.Contains(t, stdout, "blast radius is unknown: the RBAC analysis did not cover this workload")
+}

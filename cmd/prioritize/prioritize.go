@@ -137,6 +137,14 @@ func run(ctx context.Context, out, errOut io.Writer, opts options) error {
 		if err != nil {
 			return err
 		}
+		// The warnings stay in the JSON, which matches the tool's answer, and
+		// are also written to errOut as the table format does.
+		var warned struct {
+			Warnings []string `json:"warnings"`
+		}
+		if err := json.Unmarshal(answer, &warned); err == nil {
+			writeWarnings(errOut, warned.Warnings)
+		}
 		_, err = fmt.Fprintln(out, string(pretty))
 		return err
 	}

@@ -11,8 +11,11 @@ import (
 // JSON format prints the whole answer.
 type ranking struct {
 	Scope struct {
-		Namespace   string `json:"namespace"`
-		MinSeverity string `json:"min_severity"`
+		Namespace   string   `json:"namespace"`
+		MinSeverity string   `json:"min_severity"`
+		Exposure    []string `json:"exposure"`
+		LoadedOnly  bool     `json:"loaded_only"`
+		FixableOnly bool     `json:"fixable_only"`
 	} `json:"scope"`
 	Total      int        `json:"total"`
 	Returned   int        `json:"returned"`
@@ -56,14 +59,22 @@ type rankFinding struct {
 	Fixable  bool   `json:"fixable"`
 	FixedIn  string `json:"fixed_in"`
 	Loaded   string `json:"loaded"`
-	Score    int    `json:"score"`
+	// LoadedReason says why Loaded is unknown; it is empty otherwise.
+	LoadedReason string `json:"loaded_reason"`
+	Score        int    `json:"score"`
 }
 
 // writeTable prints one row per workload, then its top findings, to out.
 // Warnings go to errOut so that a script reading the table does not see them.
 func (r ranking) writeTable(out, errOut io.Writer) error {
 	if len(r.Items) == 0 {
-		_, err := fmt.Fprintf(out, "No vulnerabilities at %s or above were found in %s.\n", r.Scope.MinSeverity, scopeText(r.Scope.Namespace))
+		var err error
+		if r.filtered() {
+			// A filter can empty the ranking while vulnerabilities remain.
+			_, err = fmt.Fprintf(out, "No workloads in %s match the ranking filters.\n", scopeText(r.Scope.Namespace))
+		} else {
+			_, err = fmt.Fprintf(out, "No vulnerabilities at %s or above were found in %s.\n", r.Scope.MinSeverity, scopeText(r.Scope.Namespace))
+		}
 		writeWarnings(errOut, r.Warnings)
 		return err
 	}
@@ -80,17 +91,22 @@ func (r ranking) writeTable(out, errOut io.Writer) error {
 	}
 
 	for _, it := range r.Items {
-		if len(it.TopFindings) == 0 {
+		if len(it.TopFindings) == 0 && !hasUnknownSignal(it) {
 			continue
 		}
 		fmt.Fprintf(out, "\n#%d %s\n", it.Rank, workloadName(it))
-		tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "  SCORE\tFINDING\tSEVERITY\tPACKAGE\tLOADED\tFIX")
-		for _, f := range it.TopFindings {
-			fmt.Fprintf(tw, "  %d\t%s\t%s\t%s\t%s\t%s\n", f.Score, f.ID, f.Severity, packageText(f), f.Loaded, fixText(f))
-		}
-		if err := tw.Flush(); err != nil {
-			return err
+		if len(it.TopFindings) > 0 {
+			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, "  SCORE\tFINDING\tSEVERITY\tPACKAGE\tLOADED\tFIX")
+			for _, f := range it.TopFindings {
+				fmt.Fprintf(tw, "  %d\t%s\t%s\t%s\t%s\t%s\n", f.Score, f.ID, f.Severity, packageText(f), f.Loaded, fixText(f))
+			}
+			if err := tw.Flush(); err != nil {
+				return err
+			}
+			for _, reason := range loadedReasons(it.TopFindings) {
+				fmt.Fprintf(out, "  loaded is unknown: %s\n", reason)
+			}
 		}
 		for _, s := range []struct {
 			name string
@@ -107,6 +123,36 @@ func (r ranking) writeTable(out, errOut io.Writer) error {
 	}
 	writeWarnings(errOut, r.Warnings)
 	return nil
+}
+
+// filtered reports whether the ranking was narrowed by an exposure,
+// loaded_only or fixable_only filter.
+func (r ranking) filtered() bool {
+	return len(r.Scope.Exposure) > 0 || r.Scope.LoadedOnly || r.Scope.FixableOnly
+}
+
+func hasUnknownSignal(it rankItem) bool {
+	for _, sig := range []rankSignal{it.Exposure, it.BlastRadius} {
+		if sig.Value == "unknown" && sig.Reason != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// loadedReasons returns each distinct reason a finding's loaded state is
+// unknown, in the order the findings are listed.
+func loadedReasons(findings []rankFinding) []string {
+	var reasons []string
+	seen := map[string]bool{}
+	for _, f := range findings {
+		if f.LoadedReason == "" || seen[f.LoadedReason] {
+			continue
+		}
+		seen[f.LoadedReason] = true
+		reasons = append(reasons, f.LoadedReason)
+	}
+	return reasons
 }
 
 func workloadName(it rankItem) string {
