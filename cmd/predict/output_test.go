@@ -744,211 +744,252 @@ func TestWritePretty_Empty(t *testing.T) {
 	assert.Contains(t, buf.String(), "No workloads found.")
 }
 
-func TestPSSCodeQualityFingerprint_StableAcrossDescriptionChanges(t *testing.T) {
-	t.Chdir(t.TempDir())
-
-	build := func(description string) []pssCodeQualityIssue {
-		t.Helper()
-		res := pss.NamespaceResult{
-			TargetLevel:      pss.Restricted,
-			TotalWorkloads:   1,
-			FailingWorkloads: 1,
-			Results: []pss.WorkloadResult{
-				{
-					Kind:     "Pod",
-					Name:     "app",
-					PassesAt: pss.Privileged,
-					Source:   &pss.Source{File: "manifests/pod.yaml", Line: 10},
-					Violations: []pss.Violation{
-						{
-							Check:       "HostPorts",
-							Container:   "web",
-							Level:       pss.Baseline,
-							Description: description,
-						},
-					},
-				},
-			},
-		}
-		issues, err := buildGitLabCodeQualityIssues(res)
-		require.NoError(t, err)
-		require.Len(t, issues, 1)
-		return issues
-	}
-
-	port80 := build(`pod "app" binds hostPort 80`)
-	port8080 := build(`pod "app" binds hostPort 8080`)
-	assert.Equal(t, port80[0].Fingerprint, port8080[0].Fingerprint)
-
-	otherWorkload := pss.NamespaceResult{
-		TargetLevel:      pss.Restricted,
-		TotalWorkloads:   1,
-		FailingWorkloads: 1,
-		Results: []pss.WorkloadResult{
-			{
-				Kind:     "Pod",
-				Name:     "other",
-				PassesAt: pss.Privileged,
-				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 10},
-				Violations: []pss.Violation{
-					{
-						Check:       "HostPorts",
-						Container:   "web",
-						Level:       pss.Baseline,
-						Description: `pod "other" binds hostPort 80`,
-					},
-				},
-			},
-		},
-	}
-	otherIssues, err := buildGitLabCodeQualityIssues(otherWorkload)
-	require.NoError(t, err)
-	require.Len(t, otherIssues, 1)
-	assert.NotEqual(t, port80[0].Fingerprint, otherIssues[0].Fingerprint)
+type fingerprintViolation struct {
+	check         string
+	level         pss.Level
+	container     string
+	containerType string
+	subject       string
+	description   string
 }
 
-func TestPSSCodeQualityFingerprint_DetectsAddedAndRemovedViolations(t *testing.T) {
+func fingerprintResult(violations ...fingerprintViolation) pss.NamespaceResult {
+	pssViolations := make([]pss.Violation, 0, len(violations))
+	for _, v := range violations {
+		containerType := v.containerType
+		if containerType == "" {
+			containerType = "container"
+		}
+		pssViolations = append(pssViolations, pss.Violation{
+			Check:         v.check,
+			Level:         v.level,
+			Container:     v.container,
+			ContainerType: containerType,
+			Subject:       v.subject,
+			Description:   v.description,
+		})
+	}
+	return pss.NamespaceResult{
+		TargetLevel:      pss.Restricted,
+		TotalWorkloads:   1,
+		FailingWorkloads: 1,
+		Results: []pss.WorkloadResult{
+			{
+				Kind:       "Pod",
+				Name:       "app",
+				PassesAt:   pss.Privileged,
+				Source:     &pss.Source{File: "manifests/pod.yaml", Line: 10},
+				Violations: pssViolations,
+			},
+		},
+	}
+}
+
+func codeQualityFingerprints(t *testing.T, result pss.NamespaceResult) []string {
+	t.Helper()
+	issues, err := buildGitLabCodeQualityIssues(result)
+	require.NoError(t, err)
+	fingerprints := make([]string, 0, len(issues))
+	for _, issue := range issues {
+		fingerprints = append(fingerprints, issue.Fingerprint)
+	}
+	return fingerprints
+}
+
+func TestPSSCodeQualityFingerprint_StableAcrossValueChanges(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	baseline := pss.NamespaceResult{
-		TargetLevel:      pss.Restricted,
-		TotalWorkloads:   1,
-		FailingWorkloads: 1,
-		Results: []pss.WorkloadResult{
-			{
-				Kind:     "Pod",
-				Name:     "app",
-				PassesAt: pss.Privileged,
-				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 10},
-				Violations: []pss.Violation{
-					{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 80`},
-				},
-			},
-		},
+	port80 := codeQualityFingerprints(t, fingerprintResult(fingerprintViolation{
+		check:       "HostPorts",
+		level:       pss.Baseline,
+		container:   "web",
+		subject:     "portName:http",
+		description: `pod "app" binds hostPort 80`,
+	}))
+	port8080 := codeQualityFingerprints(t, fingerprintResult(fingerprintViolation{
+		check:       "HostPorts",
+		level:       pss.Baseline,
+		container:   "web",
+		subject:     "portName:http",
+		description: `pod "app" binds hostPort 8080`,
+	}))
+	require.Len(t, port80, 1)
+	require.Len(t, port8080, 1)
+	assert.Equal(t, port80[0], port8080[0])
+
+	otherWorkload := fingerprintResult(fingerprintViolation{
+		check:       "HostPorts",
+		level:       pss.Baseline,
+		container:   "web",
+		subject:     "portName:http",
+		description: `pod "app" binds hostPort 80`,
+	})
+	otherWorkload.Results[0].Name = "other"
+	other := codeQualityFingerprints(t, otherWorkload)
+	require.Len(t, other, 1)
+	assert.NotEqual(t, port80[0], other[0])
+}
+
+func TestPSSCodeQualityFingerprint_SurvivesRemovalAndReordering(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	http := fingerprintViolation{
+		check:       "HostPorts",
+		level:       pss.Baseline,
+		container:   "web",
+		subject:     "portName:http",
+		description: `pod "app" binds hostPort 80`,
 	}
-	head := pss.NamespaceResult{
-		TargetLevel:      pss.Restricted,
-		TotalWorkloads:   1,
-		FailingWorkloads: 1,
-		Results: []pss.WorkloadResult{
-			{
-				Kind:     "Pod",
-				Name:     "app",
-				PassesAt: pss.Privileged,
-				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 10},
-				Violations: []pss.Violation{
-					{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 80`},
-					{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 443`},
-				},
-			},
-		},
+	https := fingerprintViolation{
+		check:       "HostPorts",
+		level:       pss.Baseline,
+		container:   "web",
+		subject:     "portName:https",
+		description: `pod "app" binds hostPort 443`,
+	}
+	metrics := fingerprintViolation{
+		check:       "HostPorts",
+		level:       pss.Baseline,
+		container:   "web",
+		subject:     "portName:metrics",
+		description: `pod "app" binds hostPort 9090`,
 	}
 
-	baselineIssues, err := buildGitLabCodeQualityIssues(baseline)
-	require.NoError(t, err)
-	require.Len(t, baselineIssues, 1)
+	baseline := codeQualityFingerprints(t, fingerprintResult(http, https))
+	require.Len(t, baseline, 2)
+	require.NotEqual(t, baseline[0], baseline[1])
 
-	headIssues, err := buildGitLabCodeQualityIssues(head)
-	require.NoError(t, err)
-	require.Len(t, headIssues, 2)
-	assert.NotEqual(t, headIssues[0].Fingerprint, headIssues[1].Fingerprint)
+	removed := codeQualityFingerprints(t, fingerprintResult(https))
+	require.Len(t, removed, 1)
+	assert.Equal(t, baseline[1], removed[0], "the remaining https port must keep its own fingerprint")
+	assert.NotEqual(t, baseline[0], removed[0], "the removed http port fingerprint must be gone")
 
-	headFingerprints := map[string]struct{}{
-		headIssues[0].Fingerprint: {},
-		headIssues[1].Fingerprint: {},
-	}
-	_, ok := headFingerprints[baselineIssues[0].Fingerprint]
-	assert.True(t, ok, "existing violation fingerprint should remain present when another violation is added")
+	reordered := codeQualityFingerprints(t, fingerprintResult(https, http))
+	require.Len(t, reordered, 2)
+	assert.Equal(t, baseline[1], reordered[0])
+	assert.Equal(t, baseline[0], reordered[1])
 
-	changedValue := pss.NamespaceResult{
-		TargetLevel:      pss.Restricted,
-		TotalWorkloads:   1,
-		FailingWorkloads: 1,
-		Results: []pss.WorkloadResult{
-			{
-				Kind:     "Pod",
-				Name:     "app",
-				PassesAt: pss.Privileged,
-				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 10},
-				Violations: []pss.Violation{
-					{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 8080`},
-					{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 443`},
-				},
-			},
-		},
-	}
-	changedValueIssues, err := buildGitLabCodeQualityIssues(changedValue)
-	require.NoError(t, err)
-	require.Len(t, changedValueIssues, 2)
-	changedValueFingerprints := map[string]struct{}{
-		changedValueIssues[0].Fingerprint: {},
-		changedValueIssues[1].Fingerprint: {},
-	}
-	assert.Equal(t, headFingerprints, changedValueFingerprints)
+	simultaneous := codeQualityFingerprints(t, fingerprintResult(https, metrics))
+	require.Len(t, simultaneous, 2)
+	assert.Equal(t, baseline[1], simultaneous[0], "https must keep its fingerprint when http is removed")
+	assert.NotEqual(t, baseline[0], simultaneous[0], "https must not reuse the removed http fingerprint")
+	assert.NotEqual(t, baseline[0], simultaneous[1], "the added metrics port must not reuse the removed http fingerprint")
+	assert.NotEqual(t, baseline[1], simultaneous[1], "the added metrics port must have its own fingerprint")
+
+	changedValue := https
+	changedValue.description = `pod "app" binds hostPort 8443`
+	retainedValue := codeQualityFingerprints(t, fingerprintResult(metrics, changedValue))
+	require.Len(t, retainedValue, 2)
+	assert.Equal(t, simultaneous[1], retainedValue[0])
+	assert.Equal(t, baseline[1], retainedValue[1])
+}
+
+func TestPSSCodeQualityFingerprint_DistinguishesNamedVolumesWithNumericSuffix(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	volume1 := codeQualityFingerprints(t, fingerprintResult(fingerprintViolation{
+		check:       "HostPath",
+		level:       pss.Baseline,
+		subject:     "volume:data1",
+		description: `pod uses hostPath volume "data1"`,
+	}))
+	volume2 := codeQualityFingerprints(t, fingerprintResult(fingerprintViolation{
+		check:       "HostPath",
+		level:       pss.Baseline,
+		subject:     "volume:data2",
+		description: `pod uses hostPath volume "data2"`,
+	}))
+	require.Len(t, volume1, 1)
+	require.Len(t, volume2, 1)
+	assert.NotEqual(t, volume1[0], volume2[0])
+
+	sameVolumeNewPath := codeQualityFingerprints(t, fingerprintResult(fingerprintViolation{
+		check:       "HostPath",
+		level:       pss.Baseline,
+		subject:     "volume:data1",
+		description: `pod uses hostPath volume "data1" with path /new`,
+	}))
+	require.Len(t, sameVolumeNewPath, 1)
+	assert.Equal(t, volume1[0], sameVolumeNewPath[0])
 }
 
 func TestPSSCodeQualityFingerprint_RepeatedWorkloadRecords(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	res := pss.NamespaceResult{
-		TargetLevel:      pss.Restricted,
-		TotalWorkloads:   2,
-		FailingWorkloads: 2,
-		Results: []pss.WorkloadResult{
-			{
-				Kind:     "Pod",
-				Name:     "app",
-				PassesAt: pss.Privileged,
-				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 1},
-				Violations: []pss.Violation{
-					{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 80`},
-				},
-			},
-			{
-				Kind:     "Pod",
-				Name:     "app",
-				PassesAt: pss.Privileged,
-				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 9},
-				Violations: []pss.Violation{
-					{Check: "HostPorts", Container: "web", Level: pss.Baseline, Description: `pod "app" binds hostPort 443`},
-				},
-			},
+	res := fingerprintResult(
+		fingerprintViolation{
+			check:       "HostPorts",
+			level:       pss.Baseline,
+			container:   "web",
+			subject:     "portName:http",
+			description: `pod "app" binds hostPort 80`,
+		},
+		fingerprintViolation{
+			check:       "HostPorts",
+			level:       pss.Baseline,
+			container:   "web",
+			subject:     "portName:https",
+			description: `pod "app" binds hostPort 443`,
+		},
+	)
+	res.Results = []pss.WorkloadResult{
+		{
+			Kind:     "Pod",
+			Name:     "app",
+			PassesAt: pss.Privileged,
+			Source:   &pss.Source{File: "manifests/pod.yaml", Line: 1},
+			Violations: []pss.Violation{{
+				Check:         "HostPorts",
+				Level:         pss.Baseline,
+				Container:     "web",
+				ContainerType: "container",
+				Subject:       "portName:http",
+				Description:   `pod "app" binds hostPort 80`,
+			}},
+		},
+		{
+			Kind:     "Pod",
+			Name:     "app",
+			PassesAt: pss.Privileged,
+			Source:   &pss.Source{File: "manifests/pod.yaml", Line: 9},
+			Violations: []pss.Violation{{
+				Check:         "HostPorts",
+				Level:         pss.Baseline,
+				Container:     "web",
+				ContainerType: "container",
+				Subject:       "portName:https",
+				Description:   `pod "app" binds hostPort 443`,
+			}},
 		},
 	}
+	fingerprints := codeQualityFingerprints(t, res)
+	require.Len(t, fingerprints, 2)
+	assert.NotEqual(t, fingerprints[0], fingerprints[1])
 
-	issues, err := buildGitLabCodeQualityIssues(res)
-	require.NoError(t, err)
-	require.Len(t, issues, 2)
-	assert.NotEqual(t, issues[0].Fingerprint, issues[1].Fingerprint)
-	assert.Contains(t, issues[0].Description, "hostPort 80")
-	assert.Contains(t, issues[1].Description, "hostPort 443")
+	swapped := res
+	swapped.Results = []pss.WorkloadResult{res.Results[1], res.Results[0]}
+	swappedFingerprints := codeQualityFingerprints(t, swapped)
+	require.Len(t, swappedFingerprints, 2)
+	assert.Equal(t, fingerprints[1], swappedFingerprints[0])
+	assert.Equal(t, fingerprints[0], swappedFingerprints[1])
 }
 
-func TestPSSCodeQualityFingerprint_DistinguishesViolationLevel(t *testing.T) {
+func TestPSSCodeQualityFingerprint_DistinguishesViolationLevelAndContainerType(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	res := pss.NamespaceResult{
-		TargetLevel:      pss.Restricted,
-		TotalWorkloads:   1,
-		FailingWorkloads: 1,
-		Results: []pss.WorkloadResult{
-			{
-				Kind:     "Pod",
-				Name:     "app",
-				PassesAt: pss.Privileged,
-				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 10},
-				Violations: []pss.Violation{
-					{Check: "SomeCheck", Container: "web", Level: pss.Baseline, Description: "baseline detail"},
-					{Check: "SomeCheck", Container: "web", Level: pss.Restricted, Description: "restricted detail"},
-				},
-			},
-		},
-	}
+	levels := codeQualityFingerprints(t, fingerprintResult(
+		fingerprintViolation{check: "SomeCheck", level: pss.Baseline, container: "web", subject: "field"},
+		fingerprintViolation{check: "SomeCheck", level: pss.Restricted, container: "web", subject: "field"},
+	))
+	require.Len(t, levels, 2)
+	assert.NotEqual(t, levels[0], levels[1])
 
-	issues, err := buildGitLabCodeQualityIssues(res)
-	require.NoError(t, err)
-	require.Len(t, issues, 2)
-	assert.NotEqual(t, issues[0].Fingerprint, issues[1].Fingerprint)
+	containerTypes := codeQualityFingerprints(t, fingerprintResult(
+		fingerprintViolation{check: "SomeCheck", level: pss.Baseline, container: "web", containerType: "container", subject: "field"},
+		fingerprintViolation{check: "SomeCheck", level: pss.Baseline, container: "web", containerType: "initContainer", subject: "field"},
+	))
+	require.Len(t, containerTypes, 2)
+	assert.NotEqual(t, containerTypes[0], containerTypes[1])
 }
 
 // TestWriteSARIF verifies SARIF report generation for sample prediction results.
