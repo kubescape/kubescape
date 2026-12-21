@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -263,6 +264,11 @@ func TestRunFleetContext_MeasuresRunnerDuration(t *testing.T) {
 	if runtime.GOOS == "js" {
 		t.Skip("timers are not precise enough under wasm")
 	}
+	synctest.Test(t, checkFleetRunnerDuration)
+}
+
+func checkFleetRunnerDuration(t *testing.T) {
+	t.Helper()
 	installLifecycleKubeconfig(t, "ambient", "target")
 
 	const work = 20 * time.Millisecond
@@ -277,6 +283,11 @@ func TestRunFleetContext_MeasuresRunnerDuration(t *testing.T) {
 }
 
 func TestRunFleetContext_HonorsPerClusterTimeoutAndRestoresContext(t *testing.T) {
+	synctest.Test(t, checkFleetTimeoutRestoresContext)
+}
+
+func checkFleetTimeoutRestoresContext(t *testing.T) {
+	t.Helper()
 	installLifecycleKubeconfig(t, "ambient", "slow")
 
 	info := lifecycleScanInfo(t, "slow")
@@ -349,19 +360,21 @@ func TestRunFleetContext_MarksOnlyInterruptedRuns(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			info := lifecycleScanInfo(t, "target")
-			info.ScanTimeout = tt.timeout
-			ks := &lifecycleContextKubescape{ctx: tt.parent}
+			synctest.Test(t, func(t *testing.T) {
+				info := lifecycleScanInfo(t, "target")
+				info.ScanTimeout = tt.timeout
+				ks := &lifecycleContextKubescape{ctx: tt.parent}
 
-			results, elapsed, err := runFleetContext("target", info, ks, nil,
-				func(ctx context.Context, _ *cautils.ScanInfo, _ meta.IKubescape, _ []cautils.PolicyIdentifier) (*resultshandling.ResultsHandler, error) {
-					return nil, tt.runErr(ctx)
-				})
+				results, elapsed, err := runFleetContext("target", info, ks, nil,
+					func(ctx context.Context, _ *cautils.ScanInfo, _ meta.IKubescape, _ []cautils.PolicyIdentifier) (*resultshandling.ResultsHandler, error) {
+						return nil, tt.runErr(ctx)
+					})
 
-			require.Error(t, err)
-			got := newClusterResult("target", results, err, elapsed)
-			assert.Equal(t, tt.wantStatus, got.Status)
-			assert.Equal(t, err.Error(), got.Error, "marking the run as interrupted must not change its message")
+				require.Error(t, err)
+				got := newClusterResult("target", results, err, elapsed)
+				assert.Equal(t, tt.wantStatus, got.Status)
+				assert.Equal(t, err.Error(), got.Error, "marking the run as interrupted must not change its message")
+			})
 		})
 	}
 }
