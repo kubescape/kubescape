@@ -1076,18 +1076,28 @@ func TestQuayAdaptor_RateLimitingAndRetries(t *testing.T) {
 	}))
 	defer server.Close()
 
-	wrapper := &quayAPIWrapper{
-		baseURL:         server.URL,
-		httpClient:      server.Client(),
-		maxResponseSize: maxRegistryAPIResponseBytes,
-		maxRetries:      3,
-		retryBackoff:    10 * time.Millisecond,
-	}
+	// The server stays outside the bubble. Close each client connection so
+	// an idle socket cannot keep the bubble's retry timer on real time.
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
+	defer transport.CloseIdleConnections()
 
-	data, err := wrapper.DoRequest(context.Background(), http.MethodGet, "/test-retry")
-	require.NoError(t, err)
-	assert.Contains(t, string(data), "scanned")
-	assert.Equal(t, int32(3), attempts.Load())
+	synctest.Test(t, func(t *testing.T) {
+		wrapper := &quayAPIWrapper{
+			baseURL:         server.URL,
+			httpClient:      &http.Client{Transport: transport},
+			maxResponseSize: maxRegistryAPIResponseBytes,
+			maxRetries:      3,
+			retryBackoff:    10 * time.Millisecond,
+		}
+
+		start := time.Now()
+		data, err := wrapper.DoRequest(context.Background(), http.MethodGet, "/test-retry")
+		require.NoError(t, err)
+		assert.Contains(t, string(data), "scanned")
+		assert.Equal(t, int32(3), attempts.Load())
+		assert.Equal(t, 2*time.Second, time.Since(start), "both Retry-After delays were honored")
+	})
 }
 
 func TestQuayAdaptor_RateLimiting_ExponentialBackoffWithoutRetryAfter(t *testing.T) {
