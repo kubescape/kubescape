@@ -1,0 +1,110 @@
+package prioritize
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+const sampleAnswer = `{
+  "scope": {"namespace": "all namespaces", "min_severity": "High"},
+  "total": 2, "returned": 1, "truncated": true,
+  "items": [{
+    "rank": 1, "score": 105,
+    "workload": {"namespace": "shop", "kind": "Deployment", "name": "web"},
+    "exposure": {"value": "external", "via": ["Service shop/web (NodePort)"]},
+    "blast_radius": {"value": "unknown", "reason": "the RBAC analysis did not cover this workload"},
+    "findings": {"total": 7, "critical_high": 3, "loaded": 2, "loaded_fixable": 1},
+    "top_findings": [{"id": "CVE-2024-1", "package": "openssl", "version": "3.0.1", "severity": "Critical", "fixable": true, "fixed_in": "3.0.2", "loaded": "yes", "score": 105}]
+  }],
+  "warnings": ["Services could not all be listed"]
+}`
+
+func runCommand(t *testing.T, answer string, rankErr error, args ...string) (stdout, stderr string, got map[string]any, err error) {
+	t.Helper()
+	original := ranker
+	t.Cleanup(func() { ranker = original })
+	ranker = func(_ context.Context, a map[string]any) ([]byte, error) {
+		got = a
+		if rankErr != nil {
+			return nil, rankErr
+		}
+		return []byte(answer), nil
+	}
+	cmd := GetPrioritizeCmd()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	cmd.SetArgs(args)
+	err = cmd.Execute()
+	return out.String(), errOut.String(), got, err
+}
+
+func TestFlagsBecomeToolArguments(t *testing.T) {
+	_, _, got, err := runCommand(t, sampleAnswer, nil,
+		"--namespace", "shop", "--min-severity", "Critical", "--exposure", "external,open",
+		"--loaded-only", "--fixable-only", "--limit", "5", "--top-findings", "0")
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{
+		"namespace":    "shop",
+		"min_severity": "Critical",
+		"exposure":     "external,open",
+		"loaded_only":  true,
+		"fixable_only": true,
+		"limit":        5,
+		"top_findings": 0,
+	}, got)
+}
+
+func TestUnsetFlagsLeaveTheToolDefaults(t *testing.T) {
+	_, _, got, err := runCommand(t, sampleAnswer, nil)
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
+func TestTableShowsRankWorkloadAndFindings(t *testing.T) {
+	stdout, stderr, _, err := runCommand(t, sampleAnswer, nil)
+	require.NoError(t, err)
+	for _, want := range []string{
+		"RANK", "shop/Deployment/web", "external", "105",
+		"CVE-2024-1", "openssl 3.0.1", "3.0.2",
+		"blast radius is unknown: the RBAC analysis did not cover this workload",
+		"Showing 1 of 2 workloads",
+	} {
+		require.Contains(t, stdout, want)
+	}
+	require.NotContains(t, stdout, "Services could not all be listed", "warnings belong on stderr")
+	require.Contains(t, stderr, "Services could not all be listed")
+}
+
+func TestEmptyRankingSaysSo(t *testing.T) {
+	stdout, _, _, err := runCommand(t, `{"scope":{"namespace":"shop","min_severity":"High"},"total":0,"returned":0,"truncated":false,"items":[]}`, nil)
+	require.NoError(t, err)
+	require.Equal(t, "No vulnerabilities at High or above were found in namespace shop.\n", stdout)
+}
+
+func TestJSONFormatPrintsTheWholeAnswer(t *testing.T) {
+	stdout, _, _, err := runCommand(t, sampleAnswer, nil, "--format", "json")
+	require.NoError(t, err)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal([]byte(stdout), &decoded))
+	require.Equal(t, float64(2), decoded["total"])
+	require.Contains(t, decoded, "warnings")
+}
+
+func TestUnsupportedFormatIsRefused(t *testing.T) {
+	_, _, got, err := runCommand(t, sampleAnswer, nil, "--format", "yaml")
+	require.ErrorContains(t, err, `unsupported format "yaml"`)
+	require.Nil(t, got, "the cluster is not read for a bad flag")
+}
+
+func TestRankingErrorIsReturned(t *testing.T) {
+	_, _, _, err := runCommand(t, "", errors.New("INVALID_ARGUMENT: min_severity must be one of Critical, High, Medium, Low, Negligible (got \"x\")"), "--min-severity", "x")
+	require.Error(t, err)
+	require.True(t, strings.Contains(err.Error(), "min_severity"))
+}

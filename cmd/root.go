@@ -25,6 +25,7 @@ import (
 	"github.com/kubescape/kubescape/v4/cmd/policy"
 	"github.com/kubescape/kubescape/v4/cmd/predict"
 	"github.com/kubescape/kubescape/v4/cmd/prerequisites"
+	"github.com/kubescape/kubescape/v4/cmd/prioritize"
 	"github.com/kubescape/kubescape/v4/cmd/scan"
 	"github.com/kubescape/kubescape/v4/cmd/update"
 	"github.com/kubescape/kubescape/v4/cmd/vap"
@@ -179,6 +180,7 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 	rootCmd.AddCommand(operator.GetOperatorCmd(ks))
 	rootCmd.AddCommand(prerequisites.GetPreReqCmd(ks))
 	rootCmd.AddCommand(mcpserver.GetMCPServerCmd())
+	rootCmd.AddCommand(prioritize.GetPrioritizeCmd())
 	rootCmd.AddCommand(lsp.GetLSPCmd(ks))
 	rootCmd.AddCommand(predict.GetPredictCmd())
 	rootCmd.AddCommand(webhook.GetWebhookCmd())
