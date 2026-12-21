@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -233,9 +234,21 @@ func TestResolvePath_WindowsRootedSymlinkTargets(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, `D:\real\sub\`+windowsFleetReportName, got)
 
-		gotParent, err := resolvePath(`D:\links\myLink\..\` + windowsFleetReportName)
+		gotNested, err := resolvePath(`D:\links\myLink\nested\..\` + windowsFleetReportName)
 		require.NoError(t, err)
-		assert.Equal(t, `D:\real\`+windowsFleetReportName, gotParent)
+		assert.Equal(t, `D:\real\sub\`+windowsFleetReportName, gotNested)
+
+		// Win32 normalizes "." and ".." lexically before opening ordinary paths,
+		// so myLink\.. collapses to the link's parent (matching os.OpenRoot).
+		for _, dotDotPath := range []string{
+			`D:\links\myLink\..\` + windowsFleetReportName,
+			`D:\links\myLink\.\..\` + windowsFleetReportName,
+			`D:\links\myLink\sub\..\..\` + windowsFleetReportName,
+		} {
+			gotParent, err := resolvePath(dotDotPath)
+			require.NoError(t, err)
+			assert.Equal(t, `D:\links\`+windowsFleetReportName, gotParent, dotDotPath)
+		}
 	})
 
 	t.Run("rooted target on a UNC link resolves on that share", func(t *testing.T) {
@@ -254,9 +267,13 @@ func TestResolvePath_WindowsRootedSymlinkTargets(t *testing.T) {
 			`D:\links\myLink`: `\real\sub`,
 		})
 
-		got, err := resolvePath(`C:\entry\hop\..\` + windowsFleetReportName)
+		got, err := resolvePath(`C:\entry\hop\` + windowsFleetReportName)
 		require.NoError(t, err)
-		assert.Equal(t, `D:\real\`+windowsFleetReportName, got)
+		assert.Equal(t, `D:\real\sub\`+windowsFleetReportName, got)
+
+		gotParent, err := resolvePath(`C:\entry\hop\..\` + windowsFleetReportName)
+		require.NoError(t, err)
+		assert.Equal(t, `C:\entry\`+windowsFleetReportName, gotParent)
 	})
 
 	t.Run("real rooted symlink when host permits symlink creation", func(t *testing.T) {
@@ -272,9 +289,13 @@ func TestResolvePath_WindowsRootedSymlinkTargets(t *testing.T) {
 			t.Skipf("symlink creation not permitted in this environment: %v", err)
 		}
 
+		gotThrough, err := resolvePath(link + `\` + windowsFleetReportName)
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(dir, "target", "sub", windowsFleetReportName), gotThrough)
+
 		got, err := resolvePath(link + `\..\` + windowsFleetReportName)
 		require.NoError(t, err)
-		assert.Equal(t, filepath.Join(dir, "target", windowsFleetReportName), got)
+		assert.Equal(t, filepath.Join(dir, windowsFleetReportName), got)
 	})
 }
 
@@ -331,20 +352,113 @@ func TestFleetScan_RejectsWindowsDifferentDriveAndRootedSymlinkFleetReport(t *te
 		assert.Empty(t, ks.callsOutputs)
 	})
 
-	t.Run("rejects rooted symlink fleet report before scanning", func(t *testing.T) {
+	t.Run("rejects single-component rooted symlink dot-dot colliding with link parent", func(t *testing.T) {
+		stubSymlinks(t, map[string]string{
+			`C:\work\link`: `\real`,
+		})
+		viaLink := `C:\work\link\..\` + windowsFleetReportName
+
+		// Matches os.OpenRoot: C:\work\link\.. resolves to C:\work, not C:\.
+		err := validateFleetReportPath(viaLink, map[string]string{"prod": `C:\` + windowsFleetReportName}, []string{"json"}, false)
+		require.NoError(t, err)
+
+		ks := &fleetFileWritingKubescape{}
+		scanInfo := cautils.ScanInfo{
+			KubeContexts: []string{"prod", "dev"},
+			Output:       `C:\work\report.json`,
+			FleetReport:  viaLink,
+			ScanType:     cautils.ScanTypeCluster,
+		}
+		err = fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
+		require.ErrorContains(t, err, "resolves to the per-context report")
+		assert.Empty(t, ks.callsOutputs)
+	})
+
+	t.Run("rejects rooted symlink without dot-dot before scanning", func(t *testing.T) {
 		stubSymlinks(t, map[string]string{
 			`D:\links\myLink`: `\real\sub`,
 		})
 		ks := &fleetFileWritingKubescape{}
 		scanInfo := cautils.ScanInfo{
 			KubeContexts: []string{"prod", "dev"},
-			Output:       `D:\real\report.json`,
-			FleetReport:  `D:\links\myLink\..\` + windowsFleetReportName,
+			Output:       `D:\real\sub\report.json`,
+			FleetReport:  `D:\links\myLink\` + windowsFleetReportName,
 			ScanType:     cautils.ScanTypeCluster,
 		}
 		err := fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
 		require.ErrorContains(t, err, "resolves to the per-context report")
 		assert.Empty(t, ks.callsOutputs)
+	})
+
+	assertDotDotLinkPreservesProdReport := func(t *testing.T, workDir, realDir, link string) {
+		t.Helper()
+		prodReport := filepath.Join(workDir, windowsFleetReportName)
+		sentinel := []byte(`{"context":"prod"}`)
+		require.NoError(t, os.WriteFile(prodReport, sentinel, 0o600))
+
+		viaLink := link + `\..\` + windowsFleetReportName
+		viaInfo, ok := existingFileTarget(viaLink)
+		require.True(t, ok)
+		prodInfo, prodOK := existingFileTarget(prodReport)
+		require.True(t, prodOK)
+		assert.True(t, os.SameFile(viaInfo, prodInfo))
+
+		ks := &fleetFileWritingKubescape{}
+		scanInfo := cautils.ScanInfo{
+			KubeContexts: []string{"prod"},
+			Output:       filepath.Join(workDir, "report.json"),
+			FleetReport:  viaLink,
+			ScanType:     cautils.ScanTypeCluster,
+		}
+		err := fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
+		require.ErrorContains(t, err, "resolves to the per-context report")
+		assert.Empty(t, ks.callsOutputs)
+
+		gotProd, err := os.ReadFile(prodReport)
+		require.NoError(t, err)
+		assert.Equal(t, string(sentinel), string(gotProd))
+
+		// Verify cautils.WriteFileAtomically actually writes into the link's parent
+		// directory rather than the link target's parent.
+		probeViaLink := link + `\..\probe.json`
+		probeData := []byte(`{"writer":"openroot"}`)
+		require.NoError(t, cautils.WriteFileAtomically(probeViaLink, probeData, 0o600))
+		gotProbe, err := os.ReadFile(filepath.Join(workDir, "probe.json"))
+		require.NoError(t, err)
+		assert.Equal(t, string(probeData), string(gotProbe))
+		assert.NoFileExists(t, filepath.Join(filepath.Dir(realDir), "probe.json"))
+	}
+
+	t.Run("end-to-end junction dot-dot preserves existing per-context report", func(t *testing.T) {
+		root := t.TempDir()
+		workDir := filepath.Join(root, "work")
+		realDir := filepath.Join(root, "target", "sub")
+		require.NoError(t, os.MkdirAll(workDir, 0o750))
+		require.NoError(t, os.MkdirAll(realDir, 0o750))
+		link := filepath.Join(workDir, "link")
+		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, realDir).CombinedOutput()
+		require.NoError(t, err, "mklink /J failed: %s", out)
+
+		assertDotDotLinkPreservesProdReport(t, workDir, realDir, link)
+	})
+
+	t.Run("end-to-end real rooted symlink dot-dot preserves existing per-context report", func(t *testing.T) {
+		root := t.TempDir()
+		vol := filepath.VolumeName(root)
+		if len(vol) != 2 || vol[1] != ':' {
+			t.Skip("rooted drive-volume symlink test requires a drive-letter temp directory")
+		}
+		workDir := filepath.Join(root, "work")
+		realDir := filepath.Join(root, "real")
+		require.NoError(t, os.MkdirAll(workDir, 0o750))
+		require.NoError(t, os.MkdirAll(realDir, 0o750))
+		link := filepath.Join(workDir, "link")
+		rootedTarget := `\` + strings.TrimPrefix(strings.TrimPrefix(realDir, vol), `\`)
+		if err := os.Symlink(rootedTarget, link); err != nil {
+			t.Skipf("symlink creation not permitted in this environment: %v", err)
+		}
+
+		assertDotDotLinkPreservesProdReport(t, workDir, realDir, link)
 	})
 }
 

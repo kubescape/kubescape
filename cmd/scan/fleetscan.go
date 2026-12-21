@@ -357,11 +357,12 @@ var (
 //
 // It walks the components left to right and resolves each one as the kernel
 // does when it opens the path, because the order matters and no amount of
-// string tidying reproduces it. filepath.Abs and filepath.Clean collapse
-// "link/.." lexically, dropping the link before it is ever followed, while an
-// open resolves "link" to its target first and only then applies "..". For a
-// link pointing at target/sub the two disagree completely: cleaning says the
-// directory holding the link, the kernel says target.
+// string tidying reproduces it. On POSIX, filepath.Abs and filepath.Clean
+// collapse "link/.." lexically, dropping the link before it is ever followed,
+// while an open resolves "link" to its target first and only then applies "..".
+// On Windows, Win32 normalizes ordinary (non-\\?\) paths lexically before
+// opening them, so resolvePath collapses "." and ".." before walking symlinks
+// to match os.OpenRoot in WriteFileAtomically.
 //
 // A component that does not exist is taken as itself. The fleet report's
 // directory is created before the write, so a missing directory here is one
@@ -383,6 +384,12 @@ func resolvePath(path string) (string, error) {
 	}
 
 	resolved := rootOf(anchor)
+	if runtime.GOOS == "windows" && !strings.HasPrefix(path, `\\?\`) && !strings.HasPrefix(path, `\\.\`) {
+		// Win32 lexically normalizes "." and ".." in ordinary paths before opening
+		// (matching os.OpenRoot in WriteFileAtomically), so a parent link followed
+		// by ".." is collapsed before the link is followed.
+		remaining = collapseDotDot(remaining)
+	}
 	hops := 0
 
 	for len(remaining) > 0 {
@@ -477,6 +484,25 @@ func splitPath(path string) []string {
 	return strings.FieldsFunc(trimmed, func(r rune) bool {
 		return r == '/' || r == filepath.Separator
 	})
+}
+
+// collapseDotDot lexically resolves "." and ".." segments, discarding leading
+// ".." segments so paths stay anchored at the volume root.
+func collapseDotDot(components []string) []string {
+	collapsed := make([]string, 0, len(components))
+	for _, component := range components {
+		switch component {
+		case ".", "":
+			continue
+		case "..":
+			if len(collapsed) > 0 {
+				collapsed = collapsed[:len(collapsed)-1]
+			}
+		default:
+			collapsed = append(collapsed, component)
+		}
+	}
+	return collapsed
 }
 
 // rootOf returns the anchor a walk over path starts from: the volume name plus
