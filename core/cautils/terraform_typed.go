@@ -26,6 +26,8 @@ var typedResourceGVK = map[string]struct{ apiVersion, kind string }{
 	"kubernetes_daemonset":                  {"apps/v1", "DaemonSet"},
 	"kubernetes_daemon_set":                 {"apps/v1", "DaemonSet"},
 	"kubernetes_daemon_set_v1":              {"apps/v1", "DaemonSet"},
+	"kubernetes_replication_controller":     {"v1", "ReplicationController"},
+	"kubernetes_replication_controller_v1":  {"v1", "ReplicationController"},
 	"kubernetes_pod":                        {"v1", "Pod"},
 	"kubernetes_pod_v1":                     {"v1", "Pod"},
 	"kubernetes_service":                    {"v1", "Service"},
@@ -1039,7 +1041,7 @@ func podSpecBlockPath(kind string) string {
 	switch kind {
 	case "Pod":
 		return "spec"
-	case "Deployment", "StatefulSet", "DaemonSet", "Job":
+	case "Deployment", "StatefulSet", "DaemonSet", "ReplicationController", "Job":
 		return "spec.template.spec"
 	case "CronJob":
 		return "spec.job_template.spec.template.spec"
