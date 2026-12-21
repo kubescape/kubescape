@@ -394,7 +394,7 @@ func fetchClusterWorkloadsWithClient(
 			)
 		}
 
-		if err != nil {
+		if err != nil && !apierrors.IsForbidden(err) {
 			return nil, fmt.Errorf(
 				"cannot verify namespace %q: %w", namespace, err,
 			)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	"errors"
+
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -11,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 func TestFetchClusterWorkloads_NamespaceValidation(t *testing.T) {
@@ -105,5 +108,28 @@ func TestFetchClusterWorkloads_NamespaceValidation(t *testing.T) {
 		for _, action := range client.Actions() {
 			require.NotEqual(t, namespaceGVR, action.GetResource())
 		}
+	})
+
+	t.Run("forbidden namespace GET preserves success", func(t *testing.T) {
+		client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+			runtime.NewScheme(), listKinds, namespace.DeepCopy(),
+		)
+
+		client.PrependReactor("get", "namespaces",
+			func(action ktesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewForbidden(
+					schema.GroupResource{Resource: "namespaces"},
+					"production",
+					errors.New("permission denied"),
+				)
+			},
+		)
+
+		workloads, err := fetchClusterWorkloadsWithClient(
+			context.Background(), client, "production", "",
+		)
+
+		require.NoError(t, err)
+		require.Empty(t, workloads)
 	})
 }
