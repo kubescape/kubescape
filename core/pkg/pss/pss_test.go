@@ -1187,7 +1187,7 @@ func TestEvaluate_ViolationSubjectsIdentifySourceElements(t *testing.T) {
 		pod.Volumes = []corev1.Volume{data2}
 		assert.Equal(t, []string{"volume:data2"}, subjectsForCheck(Evaluate(pod, Baseline), "HostPath"))
 
-		data1.VolumeSource.HostPath.Path = "/var/renamed"
+		data1.HostPath.Path = "/var/renamed"
 		pod.Volumes = []corev1.Volume{data1}
 		assert.Equal(t, []string{"volume:data1"}, subjectsForCheck(Evaluate(pod, Baseline), "HostPath"))
 	})
