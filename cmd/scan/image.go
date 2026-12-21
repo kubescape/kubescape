@@ -14,6 +14,7 @@ import (
 
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/meta"
@@ -273,12 +274,21 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			cmd.SilenceUsage = true
 
 			images := normalizeImageArgs(args)
+			var listingErr error
 			if strings.TrimSpace(registryProvider) != "" {
 				enumerated, err := enumerateRegistryImages(ctx, registryProvider, registryOrg, registryUser, registryURL, allowHTTPRegistry, credentials, registryFilters)
 				if err != nil {
-					return err
+					var incomplete *imagescan.GHCRIncompleteListingError
+					if !errors.As(err, &incomplete) {
+						return err
+					}
+					listingErr = err
+					logger.L().Warning(incomplete.Error())
 				}
 				images = mergeEnumeratedImages(images, enumerated)
+				if len(images) == 0 && listingErr != nil {
+					return listingErr
+				}
 			}
 
 			if listOnly {
@@ -303,6 +313,9 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			scanInfo.InputPatterns = images
 
 			exceedsSeverityThreshold, err := ks.ScanImageContext(ctx, imgScanInfo, scanInfo)
+			if listingErr != nil {
+				err = errors.Join(err, listingErr)
+			}
 			if !exceedsSeverityThreshold {
 				return err
 			}
@@ -665,7 +678,7 @@ func enumerateRegistryImages(ctx context.Context, provider, org, user, registryU
 		}
 		images, err := adaptor.ListImagesWithFilters(ctx, owner, isOrg, filters)
 		if err != nil {
-			return nil, err
+			return images, err
 		}
 		if len(images) == 0 {
 			if filters.Package != "" || filters.Tag != "" {
