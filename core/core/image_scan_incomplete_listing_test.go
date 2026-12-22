@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/stretchr/testify/assert"
@@ -58,4 +60,31 @@ func TestPublishImageScanResults_IncompleteListing(t *testing.T) {
 			assert.Zero(t, notified.Load(), "no notification may be sent")
 		})
 	}
+}
+
+// --output /dev/null throws the report away. A partial scan must not print it
+// to stdout instead, where CI would keep it.
+func TestPublishImageScanResults_IncompleteListingKeepsDiscardedOutput(t *testing.T) {
+	level := logger.L().GetLevel()
+	require.NoError(t, logger.L().SetLevel(helpers.WarningLevel.String()))
+	t.Cleanup(func() { _ = logger.L().SetLevel(level) })
+
+	stdout, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = stdout.Close() })
+	prev := os.Stdout
+	os.Stdout = stdout
+	t.Cleanup(func() { os.Stdout = prev })
+
+	incomplete := errors.New("GHCR image listing incomplete")
+	scanInfo := &cautils.ScanInfo{Format: printer.JsonFormat, Output: os.DevNull}
+
+	published, err := publishImageScanResults(context.Background(), imageScanResults("nginx:1.27"), scanInfo, true, incomplete)
+	os.Stdout = prev
+
+	require.True(t, published)
+	assert.ErrorIs(t, err, incomplete)
+	out, err := os.ReadFile(stdout.Name())
+	require.NoError(t, err)
+	assert.Empty(t, string(out))
 }

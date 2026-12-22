@@ -2899,10 +2899,12 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 // only and nothing is compared against a baseline.
 func publishImageScanResults(ctx context.Context, resultsHandler *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, allImagesScanned bool, incompleteListing error) (published bool, err error) {
 	if incompleteListing != nil {
-		format, output := scanInfo.Format, scanInfo.Output
-		scanInfo.Format, scanInfo.Output = printer.PrettyFormat, ""
-		defer func() { scanInfo.Format, scanInfo.Output = format, output }()
-		logger.L().Warning("the image list is incomplete: showing results here only, no report file or notification is written")
+		// A report asked to be discarded stays discarded, not moved to the terminal.
+		if format, output := scanInfo.Format, scanInfo.Output; output != os.DevNull {
+			scanInfo.Format, scanInfo.Output = printer.PrettyFormat, ""
+			defer func() { scanInfo.Format, scanInfo.Output = format, output }()
+		}
+		logger.L().Warning("the image list is incomplete: no report file or notification is written")
 		// This is also what holds the notification back.
 		resultsHandler.SetScanError(incompleteListing)
 	}
