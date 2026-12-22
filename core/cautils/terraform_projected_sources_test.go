@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
+	"github.com/kubescape/go-logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -237,4 +238,48 @@ func TestTerraformDirectory_ProjectedSourceLocations(t *testing.T) {
 	}
 	_, ok = location.Field("spec.volumes[0].projected.sources[3]")
 	assert.False(t, ok)
+}
+
+// The provider has no attributes in a sources block. One written there is
+// reported, and the sources beside it are still scanned.
+func TestExtractTypedResourcesProjectedSourcesAttribute(t *testing.T) {
+	originalWriter := logger.L().GetWriter()
+	out, err := os.CreateTemp(t.TempDir(), "log")
+	require.NoError(t, err)
+	logger.L().SetWriter(out)
+	defer func() {
+		logger.L().SetWriter(originalWriter)
+		_ = out.Close()
+	}()
+
+	manifests, errs := extractTypedResources(parseTypedHCL(t, `
+resource "kubernetes_pod_v1" "web" {
+  spec {
+    volume {
+      name = "all"
+      projected {
+        sources {
+          optional    = true
+          secret_name = "db"
+          config_map {
+            name = "app-config"
+          }
+        }
+      }
+    }
+  }
+}
+`), &hcl.EvalContext{})
+	require.Empty(t, errs)
+	require.Len(t, manifests, 1)
+
+	data, err := json.Marshal(manifests[0])
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"sources":[{"configMap":{"name":"app-config"}}]`)
+
+	logged, err := os.ReadFile(out.Name())
+	require.NoError(t, err)
+	for _, name := range []string{"optional", "secret_name"} {
+		assert.Contains(t, string(logged), fmt.Sprintf("kubernetes_pod_v1.web.spec.volume.projected.sources: attribute %q is not supported", name))
+	}
 }
