@@ -679,3 +679,43 @@ func TestRoutesByBackendDeduplicatesAndOrdersCandidates(t *testing.T) {
 		t.Fatalf("indexed candidates = %v, want %v", got, want)
 	}
 }
+
+func TestServiceExposureWithCause(t *testing.T) {
+	target := "ns"
+	services := []corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}
+	backend := []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app", Namespace: &target}}}}
+	route := func(namespace, hostname string) gatewayRoute {
+		return gatewayRoute{
+			Kind: "HTTPRoute", Namespace: namespace, Name: "route",
+			ParentRefs: []parentRef{{Name: "gw"}},
+			Hostnames:  []string{hostname}, Rules: backend,
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		route gatewayRoute
+		want  Uncertainty
+	}{
+		{name: "same namespace, rejected hostname", route: route("ns", "app.${DOMAIN}"), want: Uncertainty{Hostname: true}},
+		{name: "other namespace, no grant data", route: route("edge", "app.example.com"), want: Uncertainty{ReferenceGrant: true}},
+		{name: "other namespace, rejected hostname", route: route("edge", "app.${DOMAIN}"), want: Uncertainty{Hostname: true, ReferenceGrant: true}},
+		{name: "same namespace, valid hostname", route: route("ns", "app.example.com"), want: Uncertainty{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := NewIndex(services, nil, []gatewayRoute{tc.route}, nil, nil)
+			paths, why := idx.ServiceExposureWithCause(ref("ns", "app"))
+			if why != tc.want {
+				t.Fatalf("why = %+v, want %+v (paths %+v)", why, tc.want, paths)
+			}
+			if _, unclear := idx.ServiceExposure(ref("ns", "app")); unclear != tc.want.Any() {
+				t.Fatalf("unclear = %v, want %v", unclear, tc.want.Any())
+			}
+		})
+	}
+
+	var none *Index
+	if _, why := none.ServiceExposureWithCause(ref("ns", "app")); why != (Uncertainty{Unavailable: true}) {
+		t.Fatalf("nil index: why = %+v", why)
+	}
+}
