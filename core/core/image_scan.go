@@ -39,6 +39,7 @@ import (
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 )
@@ -2863,18 +2864,9 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	scanErr = unwrapSingleImageError(scanErr)
 	if len(resultsHandler.ImageScanData) == 0 {
 		logger.L().StopError(imageScanFailureMessage(images))
-		return false, scanErr
+		return false, errors.Join(scanErr, imgScanInfo.IncompleteListing)
 	}
 	logger.L().StopSuccess(imageScanSuccessMessage(images, resultsHandler.ImageScanData))
-
-	// Printers open their output files on construction, so they are built only
-	// once at least one image has produced results.
-	outputPrinters, err := GetOutputPrinters(scanInfo, ctx, "")
-	if err != nil {
-		return false, errors.Join(scanErr, err)
-	}
-	resultsHandler.PrinterObjs = outputPrinters
-	resultsHandler.UiPrinter = GetUIPrinter(ctx, scanInfo, "")
 
 	threshold := imagescan.ParseSeverity(scanInfo.FailThresholdSeverity)
 	exceedsSeverityThreshold := false
@@ -2890,10 +2882,44 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	riskGates := imagescan.RiskGates{FailOnKEV: scanInfo.FailOnKEV, EPSSThreshold: scanInfo.EPSSThreshold}
 	riskErr := imagescan.CheckRiskGates(riskGates, resultsHandler.ImageScanData, scanInfo.OnlyFixable)
 
-	handleErr := resultsHandler.HandleResults(ctx, scanInfo)
-	baselineErr := enforceImageBaseline(resultsHandler, scanInfo, scanErr == nil, os.Stderr)
+	published, publishErr := publishImageScanResults(ctx, resultsHandler, scanInfo, scanErr == nil, imgScanInfo.IncompleteListing)
+	if !published {
+		return false, errors.Join(scanErr, publishErr)
+	}
 
-	return exceedsSeverityThreshold, errors.Join(scanErr, staleDBErr, riskErr, handleErr, baselineErr)
+	return exceedsSeverityThreshold, errors.Join(scanErr, staleDBErr, riskErr, publishErr)
+}
+
+// publishImageScanResults prints and saves the results, sends notifications and
+// runs the baseline comparison. published is false when the output could not be
+// set up, so nothing was shown.
+//
+// A report and a notification carry no marker for images that were never
+// listed, so with incompleteListing the findings are shown on the terminal
+// only and nothing is compared against a baseline.
+func publishImageScanResults(ctx context.Context, resultsHandler *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, allImagesScanned bool, incompleteListing error) (published bool, err error) {
+	if incompleteListing != nil {
+		format, output := scanInfo.Format, scanInfo.Output
+		scanInfo.Format, scanInfo.Output = printer.PrettyFormat, ""
+		defer func() { scanInfo.Format, scanInfo.Output = format, output }()
+		logger.L().Warning("the image list is incomplete: showing results here only, no report file or notification is written")
+		// This is also what holds the notification back.
+		resultsHandler.SetScanError(incompleteListing)
+	}
+
+	// Printers open their output files on construction, so they are built only
+	// once at least one image has produced results.
+	outputPrinters, err := GetOutputPrinters(scanInfo, ctx, "")
+	if err != nil {
+		return false, errors.Join(err, incompleteListing)
+	}
+	resultsHandler.PrinterObjs = outputPrinters
+	resultsHandler.UiPrinter = GetUIPrinter(ctx, scanInfo, "")
+
+	handleErr := resultsHandler.HandleResults(ctx, scanInfo)
+	baselineErr := enforceImageBaseline(resultsHandler, scanInfo, allImagesScanned && incompleteListing == nil, os.Stderr)
+
+	return true, errors.Join(handleErr, baselineErr)
 }
 
 // buildImageScanJobs converts imgScanInfo.Images into per-image scan jobs.

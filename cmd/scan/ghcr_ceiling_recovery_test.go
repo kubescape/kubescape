@@ -12,6 +12,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestScanImageCmd_GHCRVersionCeilingRecovery(t *testing.T) {
@@ -74,6 +75,8 @@ func TestScanImageCmd_GHCRVersionCeilingRecovery(t *testing.T) {
 	assert.Equal(t, int32(1), beforeRequests.Load())
 	assert.Equal(t, int32(1), afterRequests.Load())
 	assert.ErrorContains(t, err, "oversized")
+	require.NotNil(t, mockKS.gotInfo)
+	assert.ErrorContains(t, mockKS.gotInfo.IncompleteListing, "oversized", "the scanner must be told the list is incomplete")
 	assert.Equal(t, []string{
 		"nginx:1.27",
 		"ghcr.io/acme/after:v1",

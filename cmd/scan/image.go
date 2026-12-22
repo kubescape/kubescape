@@ -304,6 +304,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 				Token:              credentials.Token,
 				Exceptions:         scanInfo.UseExceptions,
 				UseDefaultMatchers: scanInfo.UseDefaultMatchers,
+				IncompleteListing:  listingErr,
 			}
 			if isGHCRProvider(registryProvider) && imgScanInfo.Token != "" && imgScanInfo.Username == "" && imgScanInfo.Password == "" {
 				imgScanInfo.Username = "oauth2"
@@ -313,7 +314,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			scanInfo.InputPatterns = images
 
 			exceedsSeverityThreshold, err := ks.ScanImageContext(ctx, imgScanInfo, scanInfo)
-			if listingErr != nil {
+			if listingErr != nil && !errors.Is(err, listingErr) {
 				err = errors.Join(err, listingErr)
 			}
 			if !exceedsSeverityThreshold {
