@@ -48,6 +48,33 @@ func TestScanRequestTargetNamesWithoutTargetType(t *testing.T) {
 			wantScanAll: true,
 		},
 		{
+			name:        "all keyword with spaces",
+			body:        `{"targetNames":[" all "]}`,
+			wantScanAll: true,
+		},
+		{
+			name:        "all keyword with spaces and targetType framework",
+			body:        `{"targetType":"framework","targetNames":[" all "]}`,
+			wantScanAll: true,
+		},
+		{
+			name:        "all keyword and other names",
+			body:        `{"targetNames":["all","not-a-framework"]}`,
+			wantScanAll: true,
+		},
+		{
+			name:        "empty name and other names",
+			body:        `{"targetNames":["","not-a-framework"]}`,
+			wantScanAll: true,
+		},
+		{
+			name: "blank name and a framework name",
+			body: `{"targetNames":[" ","nsa"]}`,
+			wantIdentifiers: []cautils.PolicyIdentifier{
+				{Identifier: "nsa", Kind: apisv1.KindFramework},
+			},
+		},
+		{
 			name:        "only blank names",
 			body:        `{"targetNames":[" "]}`,
 			wantScanAll: true,
