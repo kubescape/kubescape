@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
 	"github.com/stretchr/testify/assert"
@@ -174,6 +175,18 @@ func TestWriteAttackScenarioPrettyBoundsVerbosePresentation(t *testing.T) {
 	assert.Contains(t, output.String(), "first 100 of 101 result(s)")
 	assert.NotContains(t, output.String(), "Scenario: scenario-100")
 	assert.Contains(t, output.String(), "…")
+}
+
+func TestTruncateUTF8RespectsByteBudget(t *testing.T) {
+	value := "日本語αβγ"
+	for _, maxBytes := range []int{0, 1, 2, 3, 4, 5, 6, 7, 10, 20} {
+		got := truncateUTF8(value, maxBytes)
+		assert.LessOrEqual(t, len(got), maxBytes, "maxBytes=%d got=%q", maxBytes, got)
+		assert.True(t, utf8.ValidString(got), "maxBytes=%d got=%q", maxBytes, got)
+		if len(value) <= maxBytes {
+			assert.Equal(t, value, got, "maxBytes=%d", maxBytes)
+		}
+	}
 }
 
 func TestWriteAttackScenarioJSONPreservesReportContract(t *testing.T) {
