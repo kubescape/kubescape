@@ -50,7 +50,9 @@ func remediationClusterResult(res *reporthandling.Resource, controls ...resource
 func remediationClusterReport(results []resourcesresults.Result, resources ...*reporthandling.Resource) *reporthandlingv2.PostureReport {
 	report := &reporthandlingv2.PostureReport{
 		Metadata: reporthandlingv2.Metadata{
-			ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.Cluster},
+			// Older releases dropped envFrom without a marker, so the fixer
+			// declines their workloads.
+			ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.Cluster, KubescapeVersion: "v4.0.24"},
 			ContextMetadata: reporthandlingv2.ContextMetadata{
 				ClusterContextMetadata: &reporthandlingv2.ClusterMetadata{ContextName: "kind-test"},
 			},
@@ -214,6 +216,26 @@ func TestApplyRemediation_ClusterReportSkipsAreManualWithFixerReason(t *testing.
 	assert.Contains(t, resp.Warnings[0], "no scanCoverage", "a report without coverage must say completeness is unknown")
 	require.NotNil(t, resp.Report)
 	assert.False(t, resp.Report.CoverageAvailable)
+}
+
+// A report from a release that dropped envFrom without a marker gets no
+// manifest for a workload, only the reason.
+func TestApplyRemediation_ClusterReportFromLegacyReleaseSkipsWorkloads(t *testing.T) {
+	forbidScan(t)
+	res := remediationClusterResource("Deployment", "nginx", "default")
+	report := remediationClusterReport([]resourcesresults.Result{
+		remediationClusterResult(res,
+			remediationFailedControl("C-0057", "Privileged container", remediationFailedRuleWithFix(privilegedFixPath, "false"))),
+	}, res)
+	report.Metadata.ScanMetadata.KubescapeVersion = "v4.0.23"
+	path := writeRemediationReport(t, t.TempDir(), report, nil)
+
+	resp := callReport(t, map[string]any{"report_path": path, "control_ids": "C-0057"})
+
+	assert.Empty(t, resp.RenderedManifests)
+	item := itemFor(t, resp, res.GetID(), "C-0057")
+	assert.Equal(t, classManual, item.Classification)
+	assert.Contains(t, item.Reason, "may have dropped envFrom")
 }
 
 // A resource that is only partly fixable, and whose planned fix cannot be

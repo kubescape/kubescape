@@ -2272,3 +2272,66 @@ func TestFix_OutputPatchRefusesALegacyClusterReport(t *testing.T) {
 	assert.Contains(t, err.Error(), "--output-patch")
 	assert.NoFileExists(t, patchPath)
 }
+
+// A reused output directory can hold the manifest of a workload that this run
+// skips. The user must not be told to apply the whole directory then.
+func TestFix_ClusterOutputDirWithEarlierManifestsNamesOnlyThisRun(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildClusterReportFrom(t, dir, "v4.0.23")
+
+	// A Role has no containers, so a legacy report can still fix it.
+	raw, err := os.ReadFile(reportPath)
+	require.NoError(t, err)
+	var report reporthandlingv2.PostureReport
+	require.NoError(t, json.Unmarshal(raw, &report))
+	role := reporthandling.Resource{
+		ResourceID: "rbac.authorization.k8s.io/v1/default/Role/reader",
+		Object: map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "Role",
+			"metadata":   map[string]any{"name": "reader", "namespace": "default"},
+			"rules":      []any{map[string]any{"verbs": []any{"*"}}},
+		},
+	}
+	report.Results = append(report.Results, resourcesresults.Result{
+		ResourceID:  role.GetID(),
+		RawResource: &role,
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+			ControlID: "C-0187",
+			Name:      "Wildcard use in Roles",
+			Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name:   "rule-wildcard",
+				Status: apis.StatusFailed,
+				Paths:  []armotypes.PosturePaths{{FixPath: armotypes.FixPath{Path: "rules[0].verbs[0]", Value: "get"}}},
+			}},
+		}},
+	})
+	report.Resources = append(report.Resources, role)
+	reportPath = writeReportFile(t, dir, &report)
+
+	outputDir := filepath.Join(dir, "fixes")
+	require.NoError(t, os.MkdirAll(outputDir, 0700))
+	stale := filepath.Join(outputDir, "earlier-deployment.yaml")
+	require.NoError(t, os.WriteFile(stale, []byte("kind: Deployment\n"), 0600))
+
+	logs := captureLoggerOutput(t)
+	ks := NewKubescape(context.Background())
+	require.NoError(t, ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputDir: outputDir, NoConfirm: true}))
+
+	entries, err := os.ReadDir(outputDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 2, "only the Role is written beside the earlier file")
+	var written string
+	for _, entry := range entries {
+		if entry.Name() != filepath.Base(stale) {
+			written = filepath.Join(outputDir, entry.Name())
+		}
+	}
+
+	out := logs()
+	assert.Contains(t, out, "not from this run")
+	assert.Contains(t, out, filepath.Base(stale))
+	assert.Contains(t, out, applyCommand([]string{written}))
+	assert.NotContains(t, out, "kubectl apply -f "+outputDir+"\n")
+}

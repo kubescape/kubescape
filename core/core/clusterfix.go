@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/go-logger"
@@ -163,6 +164,54 @@ func writeClusterFixes(dir string, rendered []fixhandler.RenderedFix, noConfirm 
 	return written, nil
 }
 
+// foreignManifests returns the files of dir that kubectl apply -f dir would
+// read and that are not among written, such as those of an earlier run.
+func foreignManifests(dir string, written []string) ([]string, error) {
+	ours := make([]os.FileInfo, 0, len(written))
+	for _, path := range written {
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, err
+		}
+		ours = append(ours, info)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var foreign []string
+	for _, entry := range entries {
+		switch filepath.Ext(entry.Name()) {
+		case ".yaml", ".yml", ".json":
+		default:
+			continue
+		}
+		if entry.IsDir() {
+			continue
+		}
+		// Compared as files, not names, for case-insensitive file systems.
+		info, err := os.Stat(filepath.Join(dir, entry.Name()))
+		if err != nil || !slices.ContainsFunc(ours, func(own os.FileInfo) bool { return os.SameFile(own, info) }) {
+			foreign = append(foreign, entry.Name())
+		}
+	}
+	return foreign, nil
+}
+
+// applyCommand returns the kubectl command that applies the files of paths.
+func applyCommand(paths []string) string {
+	var b strings.Builder
+	b.WriteString("kubectl apply")
+	for _, path := range paths {
+		if strings.ContainsRune(path, ' ') {
+			path = `"` + path + `"`
+		}
+		b.WriteString(" -f " + path)
+	}
+	return b.String()
+}
+
 // prepareOutputDir creates the --output-dir directory and, unless noConfirm is
 // set, refuses one that already has entries. Both users of the flag share it:
 // the manifests rendered for a cluster report and the fixed copies written for
@@ -223,8 +272,21 @@ func (ks *Kubescape) emitClusterFixes(handler *fixhandler.FixHandler, resourcesT
 		if err != nil {
 			return err
 		}
-		logger.L().Info(fmt.Sprintf("Wrote %d patched manifest(s) to %s. Review them, then apply with: kubectl apply -f %s",
-			len(written), fixInfo.OutputDir, fixInfo.OutputDir))
+		foreign, err := foreignManifests(fixInfo.OutputDir, written)
+		if err != nil {
+			return fmt.Errorf("failed to read output directory %q: %w", fixInfo.OutputDir, err)
+		}
+		if len(foreign) == 0 {
+			logger.L().Info(fmt.Sprintf("Wrote %d patched manifest(s) to %s. Review them, then apply with: kubectl apply -f %s",
+				len(written), fixInfo.OutputDir, fixInfo.OutputDir))
+		} else {
+			// Applying the directory would apply these too, and one of them
+			// can be the earlier manifest of a resource skipped this time.
+			logger.L().Warning(fmt.Sprintf("%s holds files that are not from this run, do not apply the whole directory: %s",
+				fixInfo.OutputDir, strings.Join(foreign, ", ")))
+			logger.L().Info(fmt.Sprintf("Wrote %d patched manifest(s) to %s. Review them, then apply only those with: %s",
+				len(written), fixInfo.OutputDir, applyCommand(written)))
+		}
 	}
 
 	// PhasePlanned, not PhaseApplied: the manifests are proposals. Nothing has
