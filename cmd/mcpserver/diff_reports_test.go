@@ -536,6 +536,7 @@ func TestDiffReports_PaginationCompletenessAcrossBucketsAndKinds(t *testing.T) {
 		offset := 0
 		pages := 0
 		for {
+			require.Less(t, pages, 10, "pagination loop exceeded expected page bound")
 			res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "diff_reports", map[string]any{
 				"base_report":       base,
 				"head_report":       head,
@@ -545,8 +546,9 @@ func TestDiffReports_PaginationCompletenessAcrossBucketsAndKinds(t *testing.T) {
 			}))
 			require.False(t, res.IsError, "unexpected tool error: %s", toolResultText(t, res))
 
+			rawText := toolResultText(t, res)
 			var page diffReportsResult
-			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &page))
+			require.NoError(t, json.Unmarshal([]byte(rawText), &page))
 			require.NotNil(t, page.Posture)
 			assert.Equal(t, diffReportsCounts{New: 5, Resolved: 3, Unchanged: 2, Incomparable: 1}, page.Counts)
 			assert.Equal(t, 2, page.Paging.Limit)
@@ -569,11 +571,18 @@ func TestDiffReports_PaginationCompletenessAcrossBucketsAndKinds(t *testing.T) {
 
 			pages++
 			if !page.Paging.Truncated {
-				assert.Nil(t, page.Paging.NextOffset)
+				require.Nil(t, page.Paging.NextOffset)
+				var raw map[string]any
+				require.NoError(t, json.Unmarshal([]byte(rawText), &raw))
+				rawPaging := raw["paging"].(map[string]any)
+				truncatedVal, hasTruncated := rawPaging["truncated"]
+				require.True(t, hasTruncated, "final page paging must explicitly include truncated")
+				require.Equal(t, false, truncatedVal)
+				require.NotContains(t, rawPaging, "next_offset")
 				break
 			}
 			require.NotNil(t, page.Paging.NextOffset)
-			assert.Equal(t, offset+2, *page.Paging.NextOffset)
+			require.Equal(t, offset+2, *page.Paging.NextOffset)
 			offset = *page.Paging.NextOffset
 		}
 
@@ -617,6 +626,7 @@ func TestDiffReports_PaginationCompletenessAcrossBucketsAndKinds(t *testing.T) {
 		offset := 0
 		pages := 0
 		for {
+			require.Less(t, pages, 10, "pagination loop exceeded expected page bound")
 			res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "diff_reports", map[string]any{
 				"base_report":       base,
 				"head_report":       head,
@@ -626,8 +636,9 @@ func TestDiffReports_PaginationCompletenessAcrossBucketsAndKinds(t *testing.T) {
 			}))
 			require.False(t, res.IsError, "unexpected tool error: %s", toolResultText(t, res))
 
+			rawText := toolResultText(t, res)
 			var page diffReportsResult
-			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &page))
+			require.NoError(t, json.Unmarshal([]byte(rawText), &page))
 			require.NotNil(t, page.Vulnerability)
 			assert.Equal(t, diffReportsCounts{New: 5, Resolved: 3, Unchanged: 2}, page.Counts)
 			assert.Equal(t, 2, page.Paging.Limit)
@@ -647,11 +658,18 @@ func TestDiffReports_PaginationCompletenessAcrossBucketsAndKinds(t *testing.T) {
 
 			pages++
 			if !page.Paging.Truncated {
-				assert.Nil(t, page.Paging.NextOffset)
+				require.Nil(t, page.Paging.NextOffset)
+				var raw map[string]any
+				require.NoError(t, json.Unmarshal([]byte(rawText), &raw))
+				rawPaging := raw["paging"].(map[string]any)
+				truncatedVal, hasTruncated := rawPaging["truncated"]
+				require.True(t, hasTruncated, "final page paging must explicitly include truncated")
+				require.Equal(t, false, truncatedVal)
+				require.NotContains(t, rawPaging, "next_offset")
 				break
 			}
 			require.NotNil(t, page.Paging.NextOffset)
-			assert.Equal(t, offset+2, *page.Paging.NextOffset)
+			require.Equal(t, offset+2, *page.Paging.NextOffset)
 			offset = *page.Paging.NextOffset
 		}
 
