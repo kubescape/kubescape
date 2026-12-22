@@ -351,6 +351,31 @@ func TestDecryptReportRejectsLeftoverCiphertext(t *testing.T) {
 			value: "ENC[AES256_GCM,\nq83vEj\nRWeJCr\nze8B,Zm9v\nYmFyMTIz\nNDU2Nzg5\nMGFiY2Rl\nZg==]",
 		},
 		{
+			name:  "truncated ciphertext with leading space",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, bm9uY2U=",
+		},
+		{
+			name:  "truncated ciphertext with leading tab",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM,\tbm9uY2U=",
+		},
+		{
+			name:  "truncated ciphertext with leading newline",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM,\nbm9uY2U=",
+		},
+		{
+			name:  "embedded truncated ciphertext with whitespace",
+			field: "futureEncryptedField",
+			value: "before ENC[AES256_GCM, bm9uY2U= after",
+		},
+		{
+			name:  "SOPS mixed with whitespace-prefixed truncated ciphertext",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str] ENC[AES256_GCM, bm9uY2U=",
+		},
+		{
 			name:  "truncated ciphertext",
 			field: "futureEncryptedField",
 			value: "ENC[AES256_GCM,truncated",
@@ -1429,5 +1454,23 @@ func TestHasReportCiphertextAcceptsPlaintextAndSOPSValues(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.False(t, hasReportCiphertext(tt.value))
 		})
+	}
+}
+
+func TestHasReportCiphertextTruncatedFragments(t *testing.T) {
+	for _, value := range []string{
+		"ENC[AES256_GCM, bm9uY2U=",
+	} {
+		assert.True(t, hasReportCiphertext(value), "%q", value)
+	}
+
+	for _, value := range []string{
+		"ENC[AES256_GCM, marker",
+		"ENC[AES256_GCM, input/output example",
+		"ENC[AES256_GCM, C++ example",
+		"ENC[AES256_GCM, plain text",
+		"ENC[AES256_GCM, ",
+	} {
+		assert.False(t, hasReportCiphertext(value), "%q", value)
 	}
 }

@@ -1277,6 +1277,11 @@ var (
 	lettersOnly = regexp.MustCompile(`^[A-Za-z]+$`)
 	spacedComma = regexp.MustCompile(`[ \t],|,[ \t]`)
 
+	// paddedFragmentShape matches a damaged padded nonce, optionally followed
+	// by a body. Padding alone is insufficient to distinguish a plaintext
+	// assignment from ciphertext.
+	paddedFragmentShape = regexp.MustCompile(`^([A-Za-z0-9+/]+)={1,2}(?:,[A-Za-z0-9+/]+={0,2}\]?)?$`)
+
 	// splitNonceCutOffShape requires an internal space or tab in the nonce,
 	// an adjacent comma, and a short base64 body with the same terminators.
 	splitNonceCutOffShape = regexp.MustCompile(`^([A-Za-z0-9+/]+(?:[ \t]+[A-Za-z0-9+/]+)+),[A-Za-z0-9+/]{1,21}={0,2}(?:\]|$)`)
@@ -1304,6 +1309,12 @@ func isBareMarker(tail string) bool {
 		return false
 	}
 	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
+	if fields := strings.Fields(text); len(fields) > 0 {
+		fragment := fields[0]
+		if match := paddedFragmentShape.FindStringSubmatch(fragment); match != nil && (!lettersOnly.MatchString(match[1]) || strings.Contains(fragment, ",")) {
+			return false
+		}
+	}
 	if envelopeShape.MatchString(strings.Join(strings.Fields(text), "")) {
 		return false
 	}
@@ -1544,7 +1555,7 @@ func findEncryptedValue(value any, path []any) (string, bool) {
 			childPath := append(append([]any(nil), path...), key)
 			// A map keyed by encrypted values (namespace counts, for one)
 			// keeps its ciphertext in the key.
-			if strings.Contains(key, prefix) {
+			if hasReportCiphertext(key) {
 				return formatReportPath(childPath), true
 			}
 			if encryptedPath, found := findEncryptedValue(child, childPath); found {
