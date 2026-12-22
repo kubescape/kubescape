@@ -1172,6 +1172,42 @@ func TestEvaluate_ViolationSubjectsIdentifySourceElements(t *testing.T) {
 		assert.Equal(t, []string{"port:9000/TCP"}, subjectsForCheck(Evaluate(podWithPorts(unnamed), Baseline), "HostPorts"))
 	})
 
+	t.Run("ambiguous unnamed host ports", func(t *testing.T) {
+		first := corev1.ContainerPort{ContainerPort: 8080, HostPort: 80, Protocol: corev1.ProtocolTCP}
+		second := corev1.ContainerPort{ContainerPort: 8080, HostPort: 443, Protocol: corev1.ProtocolTCP}
+		want := []string{"port:8080/TCP@hostPort:80", "port:8080/TCP@hostPort:443"}
+
+		regular := corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Ports: []corev1.ContainerPort{first, second}}}}
+		assert.Equal(t, want, subjectsForCheck(Evaluate(regular, Baseline), "HostPorts"))
+
+		initPod := corev1.PodSpec{InitContainers: []corev1.Container{{Name: "setup", Ports: []corev1.ContainerPort{first, second}}}}
+		assert.Equal(t, want, subjectsForCheck(Evaluate(initPod, Baseline), "HostPorts"))
+
+		ephemeralPod := corev1.PodSpec{EphemeralContainers: []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debugger", Ports: []corev1.ContainerPort{first, second}},
+		}}}
+		assert.Equal(t, want, subjectsForCheck(Evaluate(ephemeralPod, Baseline), "HostPorts"))
+
+		reordered := corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Ports: []corev1.ContainerPort{second, first}}}}
+		assert.Equal(t, []string{want[1], want[0]}, subjectsForCheck(Evaluate(reordered, Baseline), "HostPorts"))
+
+		// A uniquely identified unnamed port stays stable when its hostPort changes.
+		unique := corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Ports: []corev1.ContainerPort{
+			{ContainerPort: 9000, HostPort: 9000, Protocol: corev1.ProtocolTCP},
+		}}}}
+		baseline := subjectsForCheck(Evaluate(unique, Baseline), "HostPorts")
+		assert.Equal(t, []string{"port:9000/TCP"}, baseline)
+		unique.Containers[0].Ports[0].HostPort = 9001
+		assert.Equal(t, baseline, subjectsForCheck(Evaluate(unique, Baseline), "HostPorts"))
+
+		// Named ports remain value-independent even when sharing containerPort.
+		named := corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Ports: []corev1.ContainerPort{
+			{Name: "http", ContainerPort: 8080, HostPort: 80},
+			{Name: "https", ContainerPort: 8080, HostPort: 443},
+		}}}}
+		assert.Equal(t, []string{"portName:http", "portName:https"}, subjectsForCheck(Evaluate(named, Baseline), "HostPorts"))
+	})
+
 	t.Run("volumes", func(t *testing.T) {
 		volume := func(name, path string) corev1.Volume {
 			return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{

@@ -144,37 +144,49 @@ func checkHostPorts(podSpec corev1.PodSpec) []Violation {
 	var violations []Violation
 	checkPorts := func(containers []corev1.Container, kind string) {
 		for _, c := range containers {
-			for _, p := range c.Ports {
-				if p.HostPort > 0 {
-					violations = append(violations, Violation{
-						Check:         "HostPorts",
-						Level:         Baseline,
-						Container:     c.Name,
-						ContainerType: kind,
-						Subject:       containerPortSubject(p),
-						Description:   fmt.Sprintf("%s %q binds hostPort %d", kind, c.Name, p.HostPort),
-					})
-				}
-			}
+			violations = append(violations, checkContainerHostPorts(c, kind)...)
 		}
 	}
 
 	checkPorts(podSpec.Containers, "container")
 	checkPorts(podSpec.InitContainers, "initContainer")
+	ephemeral := make([]corev1.Container, 0, len(podSpec.EphemeralContainers))
 	for _, ec := range podSpec.EphemeralContainers {
-		c := ephemeralToContainer(ec)
-		for _, p := range c.Ports {
-			if p.HostPort > 0 {
-				violations = append(violations, Violation{
-					Check:         "HostPorts",
-					Level:         Baseline,
-					Container:     c.Name,
-					ContainerType: "ephemeralContainer",
-					Subject:       containerPortSubject(p),
-					Description:   fmt.Sprintf("ephemeralContainer %q binds hostPort %d", c.Name, p.HostPort),
-				})
-			}
+		ephemeral = append(ephemeral, ephemeralToContainer(ec))
+	}
+	checkPorts(ephemeral, "ephemeralContainer")
+	return violations
+}
+
+func checkContainerHostPorts(c corev1.Container, containerType string) []Violation {
+	// Only unnamed ports sharing containerPort and protocol within the same
+	// container can produce duplicate subjects. Include the offending hostPort
+	// for those ambiguous ports alone, keeping uniquely identified ports
+	// stable when their value changes.
+	counts := make(map[string]int)
+	for _, p := range c.Ports {
+		if p.HostPort > 0 {
+			counts[containerPortSubject(p)]++
 		}
+	}
+
+	var violations []Violation
+	for _, p := range c.Ports {
+		if p.HostPort <= 0 {
+			continue
+		}
+		subject := containerPortSubject(p)
+		if p.Name == "" && counts[subject] > 1 {
+			subject = fmt.Sprintf("%s@hostPort:%d", subject, p.HostPort)
+		}
+		violations = append(violations, Violation{
+			Check:         "HostPorts",
+			Level:         Baseline,
+			Container:     c.Name,
+			ContainerType: containerType,
+			Subject:       subject,
+			Description:   fmt.Sprintf("%s %q binds hostPort %d", containerType, c.Name, p.HostPort),
+		})
 	}
 	return violations
 }
