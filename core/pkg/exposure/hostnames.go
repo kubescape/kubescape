@@ -2,6 +2,7 @@ package exposure
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -41,6 +42,13 @@ func listenerRouteHostnames(listenerHost string, routeHosts []string) []string {
 		}
 	}
 	return hosts
+}
+
+// hasInvalidHostname reports whether listenerRouteHostnames dropped an input
+// for failing validation, as opposed to the two simply not intersecting.
+func hasInvalidHostname(listenerHost string, routeHosts []string) bool {
+	invalid := func(host string) bool { return !isValidGatewayHostname(strings.ToLower(host)) }
+	return (listenerHost != "" && invalid(listenerHost)) || slices.ContainsFunc(routeHosts, invalid)
 }
 
 // gatewayHostname is the pattern the Gateway API CRDs put on a Hostname.
