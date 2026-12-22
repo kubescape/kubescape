@@ -476,8 +476,11 @@ const (
 )
 
 func probeExceptionsEncoding(exceptionsPath string) (encoding exceptionsEncoding, hasUTF8BOM bool, err error) {
-	prefix, err := getter.ReadPolicyFilePrefix(exceptionsPath, 3)
+	prefix, err := getter.ReadPolicyFilePrefix(exceptionsPath, 4)
 	if err == nil {
+		if hasUTF32LEBOM(prefix) {
+			return encodingUnknown, false, nil
+		}
 		if hasUTF16BOM(prefix) {
 			return encodingUTF16, false, nil
 		}
@@ -1356,8 +1359,12 @@ func watchExceptionsFileWithHooks(
 	}
 }
 
+func hasUTF32LEBOM(data []byte) bool {
+	return len(data) >= 4 && data[0] == 0xff && data[1] == 0xfe && data[2] == 0x00 && data[3] == 0x00
+}
+
 func hasUTF16BOM(data []byte) bool {
-	if len(data) < 2 {
+	if len(data) < 2 || hasUTF32LEBOM(data) {
 		return false
 	}
 	return (data[0] == 0xff && data[1] == 0xfe) || (data[0] == 0xfe && data[1] == 0xff)
