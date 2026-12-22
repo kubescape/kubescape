@@ -7,7 +7,7 @@ on:
     - cron: "0 6 * * 1"
   pull_request:
     paths:
-      - "core/pkg/k8scveindex/**"
+      - "core/pkg/k8scveindex/data/official-cve-feed.json"
       - ".github/workflows/k8scveindex-feed.yaml"
 
 concurrency:
@@ -34,3 +34,86 @@ jobs:
         env:
           K8SCVEINDEX_CHECK_FEED_FRESHNESS: "true"
         run: go test ./core/pkg/k8scveindex -run '^TestEmbeddedFeedFreshness' -count=1
+
+  refresh-embedded-feed:
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.repository == 'kubescape/kubescape'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Refresh embedded Kubernetes CVE feed
+        id: refresh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          feed="core/pkg/k8scveindex/data/official-cve-feed.json"
+          old_updated=$(jq -er '._kubernetes_io.updated_at' "$feed")
+          old_items_hash=$(jq -cS '.items' "$feed" | sha256sum | awk '{print $1}')
+
+          go generate ./core/pkg/k8scveindex
+
+          if git diff --quiet -- "$feed"; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          new_updated=$(jq -er '._kubernetes_io.updated_at' "$feed")
+          new_items_hash=$(jq -cS '.items' "$feed" | sha256sum | awk '{print $1}')
+          old_epoch=$(date -u -d "$old_updated" +%s)
+          now_epoch=$(date -u +%s)
+          age_days=$(( (now_epoch - old_epoch) / 86400 ))
+
+          if [ "$EVENT_NAME" != "workflow_dispatch" ] && [ "$old_items_hash" = "$new_items_hash" ] && [ "$age_days" -lt 14 ]; then
+            echo "Feed items unchanged and embedded feed is only ${age_days}d old; skipping PR."
+            git checkout -- "$feed"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "old_updated=${old_updated}" >> "$GITHUB_OUTPUT"
+          echo "new_updated=${new_updated}" >> "$GITHUB_OUTPUT"
+      - name: Verify refreshed feed
+        if: steps.refresh.outputs.changed == 'true'
+        env:
+          K8SCVEINDEX_CHECK_FEED_FRESHNESS: "true"
+        run: go test -race ./core/pkg/k8scveindex -count=1
+      - name: Create or update pull request
+        if: steps.refresh.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OLD_UPDATED: ${{ steps.refresh.outputs.old_updated }}
+          NEW_UPDATED: ${{ steps.refresh.outputs.new_updated }}
+        run: |
+          set -euo pipefail
+          branch="chore/refresh-k8scveindex-feed"
+          feed="core/pkg/k8scveindex/data/official-cve-feed.json"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add "$feed"
+          git commit -s \
+            -m "chore(k8scveindex): refresh embedded Kubernetes CVE feed" \
+            -m "Regenerated ${feed} from the upstream official Kubernetes CVE feed (${OLD_UPDATED} -> ${NEW_UPDATED}) via go generate ./core/pkg/k8scveindex."
+
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" push --force origin "HEAD:refs/heads/${branch}"
+
+          title="chore(k8scveindex): refresh embedded Kubernetes CVE feed"
+          body=$(printf 'Refreshes `%s` from the upstream official Kubernetes CVE feed using `go generate ./core/pkg/k8scveindex`.\n\n- Previous `updated_at`: `%s`\n- Updated `updated_at`: `%s`\n\nVerified with `K8SCVEINDEX_CHECK_FEED_FRESHNESS=true go test -race ./core/pkg/k8scveindex -count=1`.\n' "$feed" "$OLD_UPDATED" "$NEW_UPDATED")
+
+          existing_pr=$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "$branch" --base master --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing_pr" ]; then
+            gh pr edit "$existing_pr" --repo "${GITHUB_REPOSITORY}" --title "$title" --body "$body"
+          else
+            gh pr create --repo "${GITHUB_REPOSITORY}" --base master --head "$branch" --title "$title" --body "$body"
+          fi
