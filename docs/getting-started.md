@@ -622,7 +622,7 @@ kubescape vap create-policy-binding \
 | Flag | Description | Required |
 |------|-------------|----------|
 | `-n, --name` | Name of the policy binding | Yes |
-| `-c, --control` | Kubescape control ID to bind, e.g. `C-0057`; finds the policy the library installed for it | One of `--control` or `--policy` |
+| `-c, --control` | Kubescape control ID to bind, e.g. `C-0057`; binds that control's policy by its name in the library embedded in kubescape, which `vap deploy-library` installs by default. After `deploy-library --from-release`, check that the installed policy has the same name | One of `--control` or `--policy` |
 | `-p, --policy` | Exact name of an installed ValidatingAdmissionPolicy, e.g. `kubescape-c-0057-privileged-container-denied`. Not a control ID: a binding to a name no policy has enforces nothing | One of `--control` or `--policy` |
 | `--namespace` | Namespace selector (can be repeated) | No |
 | `--label` | Label selector in `key=value` format | No |
