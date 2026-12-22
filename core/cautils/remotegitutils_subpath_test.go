@@ -16,8 +16,8 @@ import (
 )
 
 // subPathOrigin creates a repository whose main branch has deploy/pod.yaml,
-// other/pod.yaml and top.yaml, plus the symlinks given as name: target. It
-// returns its directory and commit.
+// deploy/inner/pod.yaml, other/pod.yaml and top.yaml, plus the symlinks given
+// as name: target. It returns its directory and commit.
 func subPathOrigin(t *testing.T, symlinks map[string]string) (string, plumbing.Hash) {
 	t.Helper()
 	dir := t.TempDir()
@@ -25,7 +25,7 @@ func subPathOrigin(t *testing.T, symlinks map[string]string) (string, plumbing.H
 	require.NoError(t, err)
 	worktree, err := origin.Worktree()
 	require.NoError(t, err)
-	for _, name := range []string{"deploy/pod.yaml", "other/pod.yaml", "top.yaml"} {
+	for _, name := range []string{"deploy/pod.yaml", "deploy/inner/pod.yaml", "other/pod.yaml", "top.yaml"} {
 		path := filepath.Join(dir, filepath.FromSlash(name))
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
 		require.NoError(t, os.WriteFile(path, []byte("kind: Pod\n"), 0o600))
@@ -118,6 +118,34 @@ func TestClonedInputPathFollowsTheURLPath(t *testing.T) {
 
 		_, err = ClonedInputPath(url, 1)
 		require.Error(t, err)
+		assert.Contains(t, err.Error(), "escapes")
+	})
+
+	t.Run("symlink followed by .. out of the clone", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("creating symlinks needs extra rights on Windows")
+		}
+		// Through the symlink, link/../.. is the clone itself, but read as
+		// written it is the clone's parent, where this folder exists.
+		outside, err := os.MkdirTemp("", "kubescape-outside-*")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, os.RemoveAll(outside)) })
+		linkOrigin, _ := subPathOrigin(t, map[string]string{"link": "deploy/inner"})
+		resetRepoWorkspaceState(t)
+		useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+			local := *options
+			local.URL, local.Auth = linkOrigin, nil
+			return git.PlainClone(path, isBare, &local)
+		})
+
+		url := "https://github.com/kubescape/kubescape/tree/main/link/../../" + filepath.Base(outside)
+		clonedDir, err := cloneRepo(context.Background(), authenticatedGitURL(t, url), 1)
+		require.NoError(t, err)
+		require.Equal(t, filepath.Dir(clonedDir), filepath.Dir(outside), "the clone and the folder must share a parent")
+		t.Cleanup(func() { require.NoError(t, ReleaseClonedRepo(url, 1)) })
+
+		got, err := ClonedInputPath(url, 1)
+		require.Error(t, err, "returned %q", got)
 		assert.Contains(t, err.Error(), "escapes")
 	})
 

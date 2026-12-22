@@ -581,12 +581,19 @@ func ClonedInputPath(input string, depthOpt ...int) (string, error) {
 	if subPath == "" {
 		return clonedRepo, nil
 	}
-	if _, err := pathcontainment.ResolveContainedPath(clonedRepo, filepath.FromSlash(subPath)); err != nil {
+	// Clean the path first, so that the containment check and the loader see
+	// the same path. Checked as written, link/../.. follows the symlink before
+	// going up, while filepath.Join drops link/.. without looking at it.
+	rel := filepath.Clean(filepath.FromSlash(subPath))
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q in %s: %w", subPath, input, pathcontainment.ErrPathEscapesWorkspace)
+	}
+	if _, err := pathcontainment.ResolveContainedPath(clonedRepo, rel); err != nil {
 		return "", fmt.Errorf("path %q in %s: %w", subPath, input, err)
 	}
 	// The clone's own spelling of its path is kept, since the loader computes
 	// relative paths against it.
-	target := filepath.Join(clonedRepo, filepath.FromSlash(subPath))
+	target := filepath.Join(clonedRepo, rel)
 	if _, err := os.Stat(target); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("path %q in %s is not in the repository", subPath, input)
