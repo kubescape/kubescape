@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -291,6 +292,39 @@ func TestResourcesPrioritizationHandler_PrioritizeResources(t *testing.T) {
 				assert.ElementsMatchf(t, expectedControlIDs, resource.ListControlsIDs(), "expected controls of resourceID '%s' to be '%v', got '%v'", rId, expectedControlIDs, resource.ListControlsIDs())
 			}
 		})
+	}
+}
+
+// TestResourcesPrioritizationHandler_PriorityVectorOrderIsStable pins the order
+// of a resource's priority vectors. Several failed controls sharing one attack
+// track step each become a vector, listed in the order the failed control IDs
+// reach the attack track lookup. Those IDs come from a map, so without sorting
+// them the vectors came out in a different order from one identical scan to
+// the next, and so did the priorityVector of the JSON and SARIF reports.
+func TestResourcesPrioritizationHandler_PriorityVectorOrderIsStable(t *testing.T) {
+	ids := []string{"C-007", "C-002", "C-005", "C-001", "C-006", "C-003", "C-004"}
+	policies := make(map[string]reporthandling.Control, len(ids))
+	summaries := make(map[string]reportsummary.ControlSummary, len(ids))
+	associated := make([]resourcesresults.ResourceAssociatedControl, 0, len(ids))
+	for _, id := range ids {
+		policies[id] = ControlMock(id, 5, []string{"security"}, []string{"E"})
+		summaries[id] = reportsummary.ControlSummary{ControlID: id, ScoreFactor: 5}
+		associated = append(associated, ResourceAssociatedControlMock(id, apis.StatusFailed))
+	}
+	want := []string{"C-001", "C-002", "C-003", "C-004", "C-005", "C-006", "C-007"}
+
+	for run := range 20 {
+		handler, err := NewResourcesPrioritizationHandler(context.Background(), &AttackTracksGetterMock{}, false)
+		require.NoError(t, err)
+		sessionObj := OPASessionObjMock(policies,
+			map[string]resourcesresults.Result{"resource": {AssociatedControls: slices.Clone(associated)}},
+			summaries,
+			map[string]workloadinterface.IMetadata{"resource": DeploymentWorkloadMock(1)})
+		require.NoError(t, handler.PrioritizeResources(sessionObj))
+
+		prioritized, ok := sessionObj.ResourcesPrioritized["resource"]
+		require.True(t, ok)
+		require.Equalf(t, want, prioritized.ListControlsIDs(), "run %d: priority vectors are not in control ID order", run)
 	}
 }
 
