@@ -94,6 +94,11 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 	if fixInfo.Verify && handler.IsClusterReport() {
 		return errors.New("--verify rescans manifest files, and a cluster scan has none; fix the manifests that created the resources and scan them again")
 	}
+	// Checked before the fixes are planned: a report whose resources are all
+	// skipped must not return success without the patch that was asked for.
+	if fixInfo.OutputPatch != "" && handler.IsClusterReport() {
+		return errors.New("--output-patch exports changes to manifest files, and a cluster scan has none; use --output-dir to write one patched manifest per resource")
+	}
 
 	resourcesToFix := handler.PrepareResourcesToFix(ks.Context())
 	helmSuggestions := handler.PrepareHelmSuggestions(ks.Context())
@@ -103,6 +108,16 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 		// rather than leaving the user to discover the missing file.
 		if fixInfo.HelmValuesFile != "" {
 			return fmt.Errorf("no correlated Helm values to write to %q: the report holds no fixes to export", fixInfo.HelmValuesFile)
+		}
+		// The directory is what gets applied next, so a run that writes nothing
+		// into it must not let an earlier run's manifests pass for its own.
+		if fixInfo.OutputDir != "" && handler.IsClusterReport() && !fixInfo.DryRun {
+			if err := prepareOutputDir(fixInfo.OutputDir, fixInfo.NoConfirm); err != nil {
+				return err
+			}
+			if entries, err := os.ReadDir(fixInfo.OutputDir); err == nil && len(entries) > 0 {
+				logger.L().Warning(fmt.Sprintf("nothing was written to %s; the files already there are not from this run", fixInfo.OutputDir))
+			}
 		}
 		logger.L().Info(noResourcesToFix)
 		// Without this a report whose resources were all skipped reads as a
@@ -325,9 +340,6 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 	// confirmation prompt, which exists to guard in-place edits that this path
 	// never makes.
 	if handler.IsClusterReport() {
-		if fixInfo.OutputPatch != "" {
-			return errors.New("--output-patch exports changes to manifest files, and a cluster scan has none; use --output-dir to write one patched manifest per resource")
-		}
 		if fixInfo.Interactive {
 			handler.PrintExpectedChanges(resourcesToFix)
 		}

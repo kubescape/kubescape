@@ -1841,6 +1841,13 @@ func TestFix_OutputKustomizeRefusesNonEmptyDirWithArbitraryFileWithoutNoConfirm(
 
 func buildClusterReport(t *testing.T, dir string) string {
 	t.Helper()
+	return buildClusterReportFrom(t, dir, "v4.0.24")
+}
+
+// buildClusterReportFrom writes a cluster report that names version as the
+// release which made it.
+func buildClusterReportFrom(t *testing.T, dir, version string) string {
+	t.Helper()
 
 	obj := map[string]any{
 		"apiVersion": "apps/v1",
@@ -1891,7 +1898,7 @@ func buildClusterReport(t *testing.T, dir string) string {
 
 	report := &reporthandlingv2.PostureReport{
 		Metadata: reporthandlingv2.Metadata{
-			ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.Cluster},
+			ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.Cluster, KubescapeVersion: version},
 			ContextMetadata: reporthandlingv2.ContextMetadata{
 				ClusterContextMetadata: &reporthandlingv2.ClusterMetadata{ContextName: "kind-kind"},
 			},
@@ -2219,4 +2226,49 @@ spec:
 	content, readErr := os.ReadFile(out)
 	require.NoError(t, readErr)
 	assert.Contains(t, string(content), "privileged: false")
+}
+
+func TestFix_LegacyClusterReportRefusesAUsedOutputDir(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildClusterReportFrom(t, dir, "v4.0.23")
+	outputDir := t.TempDir()
+	stale := filepath.Join(outputDir, "default_Deployment_nginx.yaml")
+	require.NoError(t, os.WriteFile(stale, []byte("stale"), 0600))
+
+	ks := NewKubescape(context.Background())
+	err := ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputDir: outputDir})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not empty")
+	assert.FileExists(t, stale)
+}
+
+func TestFix_LegacyClusterReportWritesNothing(t *testing.T) {
+	for _, noConfirm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noConfirm=%v", noConfirm), func(t *testing.T) {
+			dir := t.TempDir()
+			reportPath := buildClusterReportFrom(t, dir, "v4.0.23")
+			outputDir := filepath.Join(dir, "fixes")
+
+			ks := NewKubescape(context.Background())
+			require.NoError(t, ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputDir: outputDir, NoConfirm: noConfirm}))
+
+			entries, err := os.ReadDir(outputDir)
+			require.NoError(t, err)
+			assert.Empty(t, entries)
+		})
+	}
+}
+
+func TestFix_OutputPatchRefusesALegacyClusterReport(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildClusterReportFrom(t, dir, "v4.0.23")
+	patchPath := filepath.Join(t.TempDir(), "remediation.patch")
+
+	ks := NewKubescape(context.Background())
+	err := ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputPatch: patchPath, NoConfirm: true})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--output-patch")
+	assert.NoFileExists(t, patchPath)
 }

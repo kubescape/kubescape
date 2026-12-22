@@ -521,3 +521,21 @@ func TestEnvFromMayBeMissing_NoContainers(t *testing.T) {
 		"metadata":   map[string]any{"name": "r"},
 	}, ""))
 }
+
+// A PodTemplate keeps its containers at template.spec, not spec.template.spec.
+func TestPodTemplateContainersAreRead(t *testing.T) {
+	template := func(container map[string]any) map[string]any {
+		return map[string]any{
+			"apiVersion": "v1",
+			"kind":       "PodTemplate",
+			"metadata":   map[string]any{"name": "t", "namespace": "default"},
+			"template":   map[string]any{"spec": map[string]any{"containers": []any{container}}},
+		}
+	}
+
+	assert.True(t, envFromMayBeMissing(template(map[string]any{"name": "c"}), "v4.0.23"))
+	assert.NotEmpty(t, redactedContentReason(template(map[string]any{
+		"name": "c",
+		"env":  []any{map[string]any{"name": "A", "value": "b"}},
+	})))
+}

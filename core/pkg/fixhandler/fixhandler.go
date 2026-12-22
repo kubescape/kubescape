@@ -766,7 +766,7 @@ func envFromMayBeMissing(obj map[string]any, version string) bool {
 	if semver.IsValid(version) && semver.Compare(version, lastUnmarkedEnvFromVersion) > 0 {
 		return false
 	}
-	workload := workloadinterface.NewWorkloadObj(obj)
+	workload := podWorkload(obj)
 	if workload == nil {
 		return false
 	}
@@ -776,6 +776,18 @@ func envFromMayBeMissing(obj map[string]any, version string) bool {
 	initContainers, _ := workload.GetInitContainers()
 	ephemeral, _ := workload.GetEphemeralContainers()
 	return len(containers)+len(initContainers)+len(ephemeral) > 0
+}
+
+// podWorkload wraps obj so its containers can be read. A PodTemplate keeps its
+// pod spec at template.spec, where workloadinterface does not look, so it is
+// returned as the Pod it describes.
+func podWorkload(obj map[string]any) *workloadinterface.Workload {
+	if kind, _ := obj["kind"].(string); kind == "PodTemplate" {
+		if spec, ok := workloadinterface.InspectMap(obj, "template", "spec"); ok {
+			obj = map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": obj["metadata"], "spec": spec}
+		}
+	}
+	return workloadinterface.NewWorkloadObj(obj)
 }
 
 // redactedContentReason reports why a resource's recorded copy is not a
@@ -816,7 +828,7 @@ func redactedContentReason(obj map[string]any) string {
 		return "skipped: scan reports redact this resource's data, so a rendered manifest would not be faithful"
 	}
 
-	workload := workloadinterface.NewWorkloadObj(obj)
+	workload := podWorkload(obj)
 	if workload == nil {
 		return ""
 	}
