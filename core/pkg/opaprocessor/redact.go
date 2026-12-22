@@ -525,6 +525,19 @@ type argState struct {
 	// pendingProxy is set when the next word is the value of a curl proxy
 	// flag.
 	pendingProxy bool
+	// curlFirst is set when curl is the command itself, not a word that only
+	// names it, so its flags are read as curl reads them.
+	curlFirst bool
+	// atFlag is set when the next word can be a flag of curl: it is not the
+	// value of the flag before it.
+	atFlag bool
+	// pendingFile is set when the next word names the file curl writes its
+	// output to, and pendingCurlUser when it is curl's user.
+	pendingFile, pendingCurlUser bool
+	// kubectl is how much of kubectl exec POD -- has been read, and
+	// kubectlValue is set when the next word is the value of an option there.
+	kubectl      kubectlStage
+	kubectlValue bool
 	// passwordFlags maps the password flags of the clients seen so far to
 	// whether a password attached to the flag is read too.
 	passwordFlags map[string]bool
@@ -1081,6 +1094,13 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		}
 	}
 
+	// What follows the -- of kubectl exec is a command of its own, so nothing
+	// named before it, as the container in kubectl exec -c curl, applies there.
+	if s.kubectl == kubectlCommand && !strings.HasPrefix(word, "-") {
+		s.newCommand()
+	} else if s.kubectl != kubectlNone {
+		s.nextKubectl(word)
+	}
 	assignment := isAssignment(word)
 	afterWrapper := s.afterWrapper
 	s.afterWrapper = false
@@ -1105,8 +1125,10 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		s.advanceCommand(word, word[strings.LastIndex(word, "/")+1:], assignment)
 	}
 	// The value of an sshpass option, as the password in sshpass -p mysql,
-	// names no client.
-	if !assignment && !s.sshpassValue {
+	// names no client, and neither does the name of curl's output file.
+	fileName := s.pendingFile
+	atFlag := s.atFlag
+	if !assignment && !s.sshpassValue && !fileName {
 		// A command that opens a group, as (docker login ...), is still named.
 		// The openers go first, so a quoted ( after a path stays in the name.
 		name := trimOpeners(word, s.groupOpeners)
@@ -1133,6 +1155,10 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 			s.lftpUser = lftpCommandName
 		default:
 			s.curl = s.curl || name == "curl"
+			s.curlFirst = s.curlFirst || name == "curl" && (!s.started || afterWrapper)
+			if name == "kubectl" && (!s.started || afterWrapper) {
+				s.kubectl = kubectlSubcommand
+			}
 			s.lftp = s.lftp || name == "lftp"
 			if client, ok := userPasswordClients[name]; ok {
 				s.addUserFlags(client)
@@ -1247,6 +1273,95 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy = false, false, false, false, false, false, false
 		s.pendingUser = ""
 	}
+	// A file name is not read as flags, as -sEreport:v2 in curl -o
+	// -sEreport:v2, so it gives the next word no meaning either.
+	if fileName {
+		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy = false, false, false, false, false, false, false
+		s.pendingUser = ""
+	}
+	// In curl () { ... }, or a case pattern curl ), curl is not run and the
+	// words after it are another command's. After > the word is a file. Quoted
+	// text looks the same here, which only masks more.
+	if strings.ContainsAny(word, "()<>") {
+		s.curlFirst = false
+	}
+	s.pendingFile = s.curlFirst && atFlag && isCurlFileFlag(word)
+	s.pendingCurlUser = s.curlFirst && atFlag && s.pendingUser != ""
+	// Only a word that is no flag, a group of flags without a value or an
+	// output file name is surely not followed by its own value. An expansion
+	// such as $OPTS can end in any flag.
+	s.atFlag = fileName || !strings.HasPrefix(word, "-") && !strings.ContainsAny(word, "$`") || isCurlFlagGroup(word)
+}
+
+// kubectlStage is the part of kubectl exec POD -- COMMAND that comes next.
+type kubectlStage int
+
+const (
+	// kubectlNone means the command is not kubectl exec, or that its words
+	// don't show for sure where the command run in the container starts.
+	kubectlNone kubectlStage = iota
+	kubectlSubcommand
+	kubectlPod
+	kubectlSeparator
+	kubectlCommand
+)
+
+// kubectlValueOptions are options of kubectl exec that take the next word as
+// their value, and kubectlFlags are those that take none.
+var (
+	kubectlValueOptions = map[string]struct{}{
+		"-n": {}, "--namespace": {}, "-c": {}, "--container": {},
+		"--context": {}, "--cluster": {}, "--user": {}, "--kubeconfig": {},
+		"-s": {}, "--server": {}, "--token": {}, "--as": {}, "--as-group": {},
+		"--request-timeout": {}, "--pod-running-timeout": {},
+	}
+	kubectlFlags = map[string]struct{}{
+		"-i": {}, "-t": {}, "-it": {}, "-ti": {}, "--stdin": {}, "--tty": {},
+		"-q": {}, "--quiet": {},
+	}
+)
+
+// nextKubectl reads word as the next one of kubectl exec POD --. Any word that
+// does not fit, such as an option it does not know, ends the reading, and then
+// every client named in the command still counts.
+func (s *argState) nextKubectl(word string) {
+	if s.kubectlValue {
+		s.kubectlValue = false
+		return
+	}
+	if s.kubectl != kubectlCommand && strings.HasPrefix(word, "-") && word != "--" {
+		name, _, attached := strings.Cut(word, "=")
+		_, takesValue := kubectlValueOptions[name]
+		if _, flag := kubectlFlags[word]; !flag && !takesValue {
+			s.kubectl = kubectlNone
+			return
+		}
+		s.kubectlValue = takesValue && !attached
+		return
+	}
+	switch {
+	case s.kubectl == kubectlSubcommand && word == "exec":
+		s.kubectl = kubectlPod
+	case s.kubectl == kubectlPod && word != "--":
+		s.kubectl = kubectlSeparator
+	case s.kubectl == kubectlSeparator && word == "--":
+		s.kubectl = kubectlCommand
+	default:
+		s.kubectl = kubectlNone
+	}
+}
+
+// isCurlFlagGroup reports whether word is a group of curl short options that
+// take no value, such as -s or -sSL.
+func isCurlFlagGroup(word string) bool {
+	return len(word) > 1 && word[0] == '-' && strings.Trim(word[1:], curlFlags) == ""
+}
+
+// isCurlFileFlag reports whether the word after word is the name of the file
+// that curl writes its output to, as after -o, -so or --output.
+func isCurlFileFlag(word string) bool {
+	option, attached, ok := curlOption(word)
+	return word == "--output" || ok && attached == "" && option == 'o'
 }
 
 // curlProxyFlags are the long options of curl that name a proxy as
@@ -1521,7 +1636,9 @@ func (s *argState) redactUserValue(value string) string {
 	if !redactionWithinLimits(value, s.depth) {
 		return redactedValue
 	}
-	if strings.HasPrefix(value, "-") {
+	// curl's user is the user even if it looks like another flag, as in
+	// curl -u -busername=team.
+	if strings.HasPrefix(value, "-") && !s.pendingCurlUser {
 		if masked, ok := s.redactClientFlag(value); ok {
 			value = masked
 		}
@@ -1637,6 +1754,8 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		// A value such as --abc is told from a flag with the ) after it.
 		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
+		case state.pendingFile:
+			masked = redactArgAt(word, state.depth)
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
 		case state.pendingUser != "":
@@ -2192,6 +2311,8 @@ func redactCommandLine(parts ...[]string) {
 			switch {
 			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg) || state.pendingPassword && isBool(arg)):
 				argv[i] = redactedValue
+			case state.pendingFile:
+				argv[i] = redactArgAt(arg, state.depth)
 			case state.pendingScript:
 				argv[i] = state.redactScriptArg(arg)
 			case state.pendingUser != "":

@@ -693,6 +693,73 @@ func TestRedactCommandLine_GitConfigHeader(t *testing.T) {
 	}
 }
 
+// Words that only look like curl's flags, or only name curl, stay as written,
+// while a real curl command in the same place is still masked.
+func TestRedactCommandLine_CurlLookalikes(t *testing.T) {
+	for _, tc := range []struct{ in, want []string }{
+		{[]string{"kubectl", "exec", "-c", "curl", "pod", "--", "rsync", "-sU", "a:b", "host"}, []string{"kubectl", "exec", "-c", "curl", "pod", "--", "rsync", "-sU", "a:b", "host"}},
+		{[]string{"kubectl", "-n", "curl", "exec", "pod", "--", "rsync", "-sU", "a:b"}, []string{"kubectl", "-n", "curl", "exec", "pod", "--", "rsync", "-sU", "a:b"}},
+		{[]string{"kubectl", "exec", "curl", "--", "rsync", "-sU", "a:b"}, []string{"kubectl", "exec", "curl", "--", "rsync", "-sU", "a:b"}},
+		{[]string{"curl", "-o", "-sEreport:v2", "http://x"}, []string{"curl", "-o", "-sEreport:v2", "http://x"}},
+		{[]string{"curl", "-so", "-uout:v2", "http://x"}, []string{"curl", "-so", "-uout:v2", "http://x"}},
+		{[]string{"kubectl", "exec", "pod", "--", "curl", "-o", "-sEreport:v2", "http://x"}, []string{"kubectl", "exec", "pod", "--", "curl", "-o", "-sEreport:v2", "http://x"}},
+		{[]string{"curl", "-u", "-busername=team", "http://x"}, []string{"curl", "-u", "-busername=team", "http://x"}},
+		{[]string{"kubectl", "exec", "-c", "curl", "pod", "--", "curl", "-u", "a:" + fake}, []string{"kubectl", "exec", "-c", "curl", "pod", "--", "curl", "-u", "a:XXXXXX"}},
+		{[]string{"kubectl", "exec", "-c", "curl", "pod", "curl", "-u", "a:" + fake}, []string{"kubectl", "exec", "-c", "curl", "pod", "curl", "-u", "a:XXXXXX"}},
+		{[]string{"kubectl", "exec", "pod", "sudo", "-n", "curl", "-u", "a:" + fake}, []string{"kubectl", "exec", "pod", "sudo", "-n", "curl", "-u", "a:XXXXXX"}},
+		{[]string{"curl", "-o", "out", "-u", "a:" + fake}, []string{"curl", "-o", "out", "-u", "a:XXXXXX"}},
+		{[]string{"curl", "--output", "-o", "-u", "a:" + fake}, []string{"curl", "--output", "-o", "-u", "a:XXXXXX"}},
+		// Here -o or -u is the value of the flag before it.
+		{[]string{"curl", "-d", "-o", "-u", "a:" + fake}, []string{"curl", "-d", "-o", "-u", "a:XXXXXX"}},
+		{[]string{"curl", "-H", "-o", "-ua:" + fake}, []string{"curl", "-H", "-o", "-ua:XXXXXX"}},
+		{[]string{"curl", "-d", "-u", "-bsid=" + fake}, []string{"curl", "-d", "-u", "-bXXXXXX"}},
+		// Behind a wrapper option the -o may belong to another program.
+		{[]string{"sudo", "-u", "curl", "tool", "-o", "-ua:" + fake}, []string{"sudo", "-u", "curl", "tool", "-o", "-ua:XXXXXX"}},
+		{[]string{"kubectl", "--context=x", "exec", "-it", "curl", "-c", "curl", "--", "rsync", "-sU", "a:b"}, []string{"kubectl", "--context=x", "exec", "-it", "curl", "-c", "curl", "--", "rsync", "-sU", "a:b"}},
+		// Here the first -- is the value of --context, and curl is the pod.
+		{[]string{"kubectl", "--context", "--", "exec", "curl", "--", "mysql", "-E", "-p" + fake}, []string{"kubectl", "--context", "--", "exec", "curl", "--", "mysql", "-E", "-pXXXXXX"}},
+		{[]string{"kubectl", "exec", "--context", "--", "curl", "--", "mysql", "-E", "-p" + fake}, []string{"kubectl", "exec", "--context", "--", "curl", "--", "mysql", "-E", "-pXXXXXX"}},
+		// The command run in the container is not certain, so mysql counts.
+		{[]string{"kubectl", "--unknown", "--", "exec", "curl", "--", "mysql", "-E", "-p" + fake}, []string{"kubectl", "--unknown", "--", "exec", "curl", "--", "mysql", "-E", "-pXXXXXX"}},
+		{[]string{"kubectl", "exec", "pod", "mysql", "--", "-p" + fake}, []string{"kubectl", "exec", "pod", "mysql", "--", "-pXXXXXX"}},
+		{[]string{"kubectl", "run", "mysql", "--image=mysql", "--", "-p" + fake}, []string{"kubectl", "run", "mysql", "--image=mysql", "--", "-pXXXXXX"}},
+		{[]string{"kubectl", "exec", "mysql", "--", "-p" + fake}, []string{"kubectl", "exec", "mysql", "--", "-pXXXXXX"}},
+	} {
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			script := strings.Join(tc.in, " ")
+			assert.Equal(t, strings.Join(tc.want, " "), redactShellAt(script, 0), "as a shell script")
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
+}
+
+// Shell syntax can make curl a name that is not run, or a word that looks like
+// its flag something else. The masking for curl's own values must not relax then.
+func TestRedactShell_CurlNotTheCommand(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"curl () { mysql -E -p" + fake + "; }; curl", "curl () { mysql -E -pXXXXXX; }; curl"},
+		{"curl ( ) { mysql -E -p" + fake + "; }", "curl ( ) { mysql -E -pXXXXXX; }"},
+		{"curl () ( mysql -E -p" + fake + " )", "curl () ( mysql -E -pXXXXXX )"},
+		{"curl() { mysql -E -p" + fake + "; }", "curl() { mysql -E -pXXXXXX; }"},
+		{"curl () if mysql -E -p" + fake + "; then :; fi", "curl () if mysql -E -pXXXXXX; then :; fi"},
+		{"function curl { mysql -E -p" + fake + "; }", "function curl { mysql -E -pXXXXXX; }"},
+		{"kubectl () { exec curl -- mysql -E -p" + fake + "; }", "kubectl () { exec curl -- mysql -E -pXXXXXX; }"},
+		{"case $1 in\ncurl ) mysql -E -p" + fake + " ;;\nesac", "case $1 in\ncurl ) mysql -E -pXXXXXX ;;\nesac"},
+		{"curl > -o -ua:" + fake + " http://x", "curl > -o -ua:XXXXXX http://x"},
+		{"curl $OPTS -o -ua:" + fake + " http://x", "curl $OPTS -o -ua:XXXXXX http://x"},
+		// A real curl command after the declaration still reads its own flags.
+		{"curl () { :; }; curl -o -sEreport:v2 -u -busername=team http://x", "curl () { :; }; curl -o -sEreport:v2 -u -busername=team http://x"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactShellAt(tc.in, 0))
+			argv := []string{"sh", "-c", tc.in}
+			redactCommandLine(argv)
+			assert.Equal(t, []string{"sh", "-c", tc.want}, argv)
+		})
+	}
+}
+
 func TestRedactCommandLine_CurlHeader(t *testing.T) {
 	argv := []string{"curl", "-H", "Authorization: Bearer " + fake, "-H", "X_API_KEY: " + fake, "--header", "Accept: text/plain", "https://api"}
 	redactCommandLine(argv)
