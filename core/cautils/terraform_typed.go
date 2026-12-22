@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -492,15 +493,21 @@ func isProjectedSourcesBlock(path, blockType string) bool {
 // projectedSources converts the sources blocks of a projected volume. One
 // sources block can hold several secret, config_map, downward_api and
 // service_account_token blocks, but a VolumeProjection holds a single source,
-// so the provider sends each of them as its own entry of sources.
+// so the provider sends each of them as its own entry of sources. A block type
+// the provider doesn't have yet, such as cluster_trust_bundle, is kept the same
+// way after them rather than left out of the scan.
 func (c *terraformBodyConverter) projectedSources(blocks []terraformBlock, path string, node *terraformSourceNode) []interface{} {
 	sources := []interface{}{}
 	for _, b := range blocks {
 		byType := map[string][]terraformBlock{}
+		var otherTypes []string
 		for _, source := range c.blocks(b.Body, b.evalCtx, path, b.generated) {
+			if _, seen := byType[source.Type]; !seen && !slices.Contains(projectedSourceBlocks, source.Type) {
+				otherTypes = append(otherTypes, source.Type)
+			}
 			byType[source.Type] = append(byType[source.Type], source)
 		}
-		for _, blockType := range projectedSourceBlocks {
+		for _, blockType := range slices.Concat(projectedSourceBlocks, otherTypes) {
 			field := fieldNameFor(blockType)
 			for _, source := range byType[blockType] {
 				item := node.item(source.TypeRange)

@@ -131,6 +131,57 @@ func TestExtractTypedResourcesProjectedVolumeSources(t *testing.T) {
 	assert.Equal(t, "metadata.labels", projected.Sources[6].DownwardAPI.Items[0].FieldRef.FieldPath)
 }
 
+// A source type the provider doesn't have yet, here Kubernetes'
+// clusterTrustBundle, still gets its own entry, after the known ones.
+func TestExtractTypedResourcesProjectedVolumeOtherSources(t *testing.T) {
+	manifests, errs := extractTypedResources(parseTypedHCL(t, `
+resource "kubernetes_pod_v1" "web" {
+  metadata {
+    name = "web"
+  }
+  spec {
+    container {
+      name  = "web"
+      image = "nginx:1.27.2"
+    }
+    volume {
+      name = "certs"
+      projected {
+        sources {
+          cluster_trust_bundle {
+            signer_name = "example.com/internal-ca"
+            path        = "ca.pem"
+          }
+          config_map {
+            name = "app-config"
+          }
+        }
+      }
+    }
+  }
+}
+`), &hcl.EvalContext{})
+	require.Empty(t, errs)
+	require.Len(t, manifests, 1)
+
+	data, err := json.Marshal(manifests[0])
+	require.NoError(t, err)
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var pod corev1.Pod
+	require.NoError(t, dec.Decode(&pod), "the Pod does not decode into the Kubernetes type")
+
+	require.Len(t, pod.Spec.Volumes, 1)
+	sources := pod.Spec.Volumes[0].Projected.Sources
+	require.Len(t, sources, 2)
+	assert.Equal(t, "configMap app-config", describeProjection(sources[0]))
+	bundle := sources[1].ClusterTrustBundle
+	require.NotNil(t, bundle)
+	require.NotNil(t, bundle.SignerName)
+	assert.Equal(t, "example.com/internal-ca", *bundle.SignerName)
+	assert.Equal(t, "ca.pem", bundle.Path)
+}
+
 // Each projection keeps the source position of the block it came from.
 func TestTerraformDirectory_ProjectedSourceLocations(t *testing.T) {
 	dir := t.TempDir()
