@@ -311,7 +311,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/scan \
   -H "Content-Type: application/json" \
   -d '{"targetType": "framework", "targetNames": ["nsa"]}'
 
-# 2. Check status, and repeat until "type" is "notBusy"
+# 2. Repeat until "type" is "notBusy", then check that "outcome" is "succeeded"
 curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/status?id=$SCAN_ID"
 
 # 3. Get results, using the ID from step 1
