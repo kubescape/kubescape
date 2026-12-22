@@ -62,10 +62,11 @@ func encodeGitLabCodeQualityIssues(w io.Writer, issues []pssCodeQualityIssue) er
 }
 
 // buildGitLabCodeQualityIssues emits one issue per PSS violation. The
-// fingerprint is keyed by the source element that produced the violation, plus
-// the workload record's position in its manifest, so changing an offending value
-// (for example hostPort 80 -> 8080) keeps the same fingerprint while adding,
-// removing, or reordering distinct source elements is visible to GitLab.
+// fingerprint is keyed by the source element that produced the violation, so
+// changing an offending value (for example hostPort 80 -> 8080) keeps the same
+// fingerprint while adding, removing, or reordering distinct source elements is
+// visible to GitLab. Manifest line numbers are deliberately excluded so that
+// inserting, removing, or reordering documents does not rotate fingerprints.
 func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityIssue, error) {
 	issues := make([]pssCodeQualityIssue, 0)
 	targetLevel := result.TargetLevel.String()
@@ -90,11 +91,6 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 		if r.Source.Line > 0 {
 			line = r.Source.Line
 		}
-		// Repeated workload records in one file (and workloads expanded from a
-		// List) can share name, container, and subject. Their manifest position
-		// distinguishes them without hashing the offending value.
-		recordPosition := fmt.Sprintf("%d:%d", r.Source.Line, r.Source.Column)
-
 		for _, v := range r.Violations {
 			issues = append(issues, pssCodeQualityIssue{
 				Type:        gitLabCodeQualityType,
@@ -103,7 +99,7 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 				Content:     pssCodeQualityContent{Body: buildCodeQualityBody(targetLevel, identity, v)},
 				Categories:  []string{gitLabCodeQualityCategory},
 				Severity:    pssCodeQualitySeverity(v.Level),
-				Fingerprint: pssCodeQualityFingerprint(targetLevel, v.Check, identity, v.Container, v.ContainerType, filePath, v.Level.String(), v.Subject, recordPosition),
+				Fingerprint: pssCodeQualityFingerprint(targetLevel, v.Check, identity, v.Container, v.ContainerType, filePath, v.Level.String(), v.Subject),
 				EngineName:  gitLabCodeQualityEngine,
 				Location: pssCodeQualityLocation{
 					Path:  filePath,
@@ -113,14 +109,16 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 		}
 	}
 
-	// GitLab displays findings with identical fingerprints as one entry. If a
-	// record discriminator is unavailable (for example 0:0 for workloads
-	// expanded from a List), refuse to emit colliding findings instead of
-	// silently hiding a violation.
+	// GitLab displays findings with identical fingerprints as one entry.
+	// Repeated workload records (or duplicated source elements) with matching
+	// identity and subject have no value-independent discriminator: line numbers
+	// rotate when documents are added, removed, or reordered, and a report-wide
+	// occurrence index reassigns surviving findings. Refuse to emit colliding
+	// findings instead of silently hiding a violation.
 	seen := make(map[string]string, len(issues))
 	for _, issue := range issues {
 		if first, ok := seen[issue.Fingerprint]; ok {
-			return nil, fmt.Errorf("gitlab-codequality format cannot distinguish findings %q and %q at %s:%d with identical fingerprints: give repeated workload records distinct manifest positions or remove the duplicate", first, issue.Description, issue.Location.Path, issue.Location.Lines.Begin)
+			return nil, fmt.Errorf("gitlab-codequality format cannot distinguish findings %q and %q (%s at %s:%d): give repeated workload records distinct identities or subjects so GitLab can track them separately", first, issue.Description, issue.CheckName, issue.Location.Path, issue.Location.Lines.Begin)
 		}
 		seen[issue.Fingerprint] = issue.Description
 	}
@@ -200,8 +198,8 @@ func resolveRealPath(p string) string {
 	}
 }
 
-func pssCodeQualityFingerprint(targetLevel, check, identity, container, containerType, filePath, violationLevel, subject, recordPosition string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
-		targetLevel, check, identity, container, containerType, filePath, violationLevel, subject, recordPosition)))
+func pssCodeQualityFingerprint(targetLevel, check, identity, container, containerType, filePath, violationLevel, subject string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
+		targetLevel, check, identity, container, containerType, filePath, violationLevel, subject)))
 	return hex.EncodeToString(sum[:])
 }
