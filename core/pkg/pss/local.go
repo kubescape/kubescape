@@ -221,14 +221,33 @@ func readWorkloadFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-// IsJSONReportFile reports whether a file contains only a PSS JSON report.
+// GitLabReportEngine and GitLabReportCheckPrefix are the engine_name and the
+// start of the check_name of every issue in a gitlab-codequality report. They
+// tell a saved report apart from a manifest in a scanned directory.
+const (
+	GitLabReportEngine      = "kubescape"
+	GitLabReportCheckPrefix = "pss/"
+)
+
+// IsJSONReportFile reports whether a file contains only a report that predict
+// pss wrote as JSON: its json or its gitlab-codequality format.
 func IsJSONReportFile(path string) bool {
 	data, err := readWorkloadFile(path)
 	return err == nil && isJSONReport(data)
 }
 
+// isJSONReport reports whether data is a saved report of predict pss. Like a
+// manifest, the report may start with a byte order mark or be UTF-16, which is
+// how Windows PowerShell saves redirected output.
 func isJSONReport(data []byte) bool {
+	data, err := textencoding.DecodeBOM(data)
+	if err != nil {
+		return false
+	}
 	data = bytes.TrimSpace(data)
+	if bytes.HasPrefix(data, []byte("[")) {
+		return isGitLabReport(data)
+	}
 	if !bytes.HasPrefix(data, []byte("{")) || !bytes.Contains(data, []byte(`"failing_workloads"`)) {
 		return false
 	}
@@ -253,6 +272,29 @@ func isJSONReport(data []byte) bool {
 	return report.Kind == nil && report.APIVersion == nil && report.Namespace != nil &&
 		validLevel && report.Summary != nil && report.Summary.TotalWorkloads != nil &&
 		report.Summary.Passing != nil && report.Summary.Failing != nil && report.FailingWorkloads != nil
+}
+
+// isGitLabReport reports whether data is a gitlab-codequality report of predict
+// pss: a JSON array in which every entry is a PSS issue that kubescape
+// reported. A scan without violations writes an empty array. Reports of other
+// tools, and arrays holding anything that looks like a manifest, are not one.
+func isGitLabReport(data []byte) bool {
+	var issues []struct {
+		Kind       json.RawMessage `json:"kind"`
+		APIVersion json.RawMessage `json:"apiVersion"`
+		CheckName  string          `json:"check_name"`
+		EngineName string          `json:"engine_name"`
+	}
+	if err := json.Unmarshal(data, &issues); err != nil {
+		return false
+	}
+	for _, issue := range issues {
+		if issue.Kind != nil || issue.APIVersion != nil ||
+			issue.EngineName != GitLabReportEngine || !strings.HasPrefix(issue.CheckName, GitLabReportCheckPrefix) {
+			return false
+		}
+	}
+	return true
 }
 
 // parseFile reads a single file and extracts all YAML/JSON documents from it,

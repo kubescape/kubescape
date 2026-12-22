@@ -418,3 +418,37 @@ func TestPSSOutputRejectsAliasThroughMissingParent(t *testing.T) {
 		require.Equal(t, 1, readJSONReport(t, filepath.Join(dir, "report.json")).Summary.TotalWorkloads)
 	})
 }
+
+// Scanning a directory again must work when its last gitlab-codequality report
+// is still in it, with and without issues in that report.
+func TestPSSDirectoryWithPreviousGitLabReport(t *testing.T) {
+	for name, tc := range map[string]struct {
+		manifest string
+		fails    bool
+	}{
+		"with issues":    {outputSafetyManifest, true},
+		"without issues": {strings.ReplaceAll(outputSafetyManifest, "privileged: true", "privileged: false"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir) // the report holds paths relative to the working directory
+			output := filepath.Join(dir, "gl-code-quality-report.json")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte(tc.manifest), 0o600))
+			flags := &pssFlags{level: "Baseline", format: "gitlab-codequality", output: output}
+
+			var reports [][]byte
+			for range 2 {
+				err := runPSS(context.Background(), flags, []string{dir})
+				if tc.fails {
+					require.ErrorContains(t, err, "1/1 workload(s) violated target level Baseline")
+				} else {
+					require.NoError(t, err)
+				}
+				report, err := os.ReadFile(output)
+				require.NoError(t, err)
+				reports = append(reports, report)
+			}
+			require.Equal(t, string(reports[0]), string(reports[1]))
+		})
+	}
+}
