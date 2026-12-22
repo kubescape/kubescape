@@ -264,9 +264,9 @@ marked as passing. These requests narrow the assessment rather than improve
 cluster security. The scanner uses only the supplied list; installation-wide
 settings are added by a compatible operator before forwarding.
 
-> **`account` / `accessKey` are ignored.** These endpoints are unauthenticated,
-> so the server never takes its Kubescape SaaS identity from the request body —
-> otherwise any caller could redirect results to an account they control. The
+> **`account` / `accessKey` are ignored.** The server never takes its Kubescape
+> SaaS identity from the request body — otherwise any caller allowed to start a
+> scan could redirect results to an account they control. The
 > identity comes from the server's own configuration (`KS_ACCOUNT_ID` /
 > `KS_ACCESS_KEY`, or the credentials loaded at startup). The fields are still
 > accepted in the payload for backward compatibility, but have no effect.
@@ -301,25 +301,27 @@ settings are added by a compatible operator before forwarding.
 
 ## API Examples
 
+These examples send a service-account token in `$TOKEN`; see [API authentication](#api-authentication) for how to create one and which RBAC verbs it needs.
+
 ### Basic Scan (Async)
 
 ```bash
 # 1. Trigger scan
-curl -X POST http://127.0.0.1:8080/v1/scan \
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/scan \
   -H "Content-Type: application/json" \
   -d '{"targetType": "framework", "targetNames": ["nsa"]}'
 
 # 2. Check status
-curl http://127.0.0.1:8080/v1/status
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/status
 
 # 3. Get results
-curl http://127.0.0.1:8080/v1/results -o results.json
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/results -o results.json
 ```
 
 ### Synchronous Scan
 
 ```bash
-curl -X POST "http://127.0.0.1:8080/v1/scan?wait=true" \
+curl -X POST -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/scan?wait=true" \
   -H "Content-Type: application/json" \
   -d '{"targetType": "framework", "targetNames": ["nsa"]}' \
   -o results.json
@@ -328,7 +330,7 @@ curl -X POST "http://127.0.0.1:8080/v1/scan?wait=true" \
 ### Scan Specific Namespaces
 
 ```bash
-curl -X POST http://127.0.0.1:8080/v1/scan \
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/scan \
   -H "Content-Type: application/json" \
   -d '{
     "includeNamespaces": ["production"],
@@ -349,7 +351,7 @@ export KS_ACCESS_KEY="YOUR-ACCESS-KEY"
 ```
 
 ```bash
-curl -X POST http://127.0.0.1:8080/v1/scan \
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/scan \
   -H "Content-Type: application/json" \
   -d '{
     "submit": true,
@@ -361,7 +363,7 @@ curl -X POST http://127.0.0.1:8080/v1/scan \
 ### Delete All Cached Results
 
 ```bash
-curl -X DELETE "http://127.0.0.1:8080/v1/results?all=true"
+curl -X DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?all=true"
 ```
 
 ---
