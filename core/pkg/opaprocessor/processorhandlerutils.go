@@ -1027,6 +1027,19 @@ func removeData(obj workloadinterface.IMetadata) map[string]map[string]struct{} 
 	}
 }
 
+// RedactForReport cleans obj in place as a scanned resource is cleaned before
+// it is written to the report: secret values and references are masked, and
+// pod containers are rewritten through their Kubernetes types, which adds
+// fields such as an empty "resources" and canonicalizes quantities. Code that
+// compares a freshly built object with a report resource must clean it the
+// same way first, or every such difference reads as a mismatch.
+func RedactForReport(obj map[string]any) {
+	if obj == nil {
+		return
+	}
+	removeData(workloadinterface.NewWorkloadObj(obj))
+}
+
 // removeRelatedObjectsData cleans the objects a RegoResponseVectorObject
 // carries under relatedObjects, such as the Service that exposes a workload or
 // the roles and bindings of an RBAC subject. They are copies made by the rule,

@@ -2,6 +2,7 @@ package fixhandler
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -687,10 +688,53 @@ func verifyHelmRenderFidelity(s HelmFixSuggestion) error {
 	if !ok {
 		return fmt.Errorf("scan report resource is not an object; cannot verify the chart render matches the scan")
 	}
+	obj, err = asReportedResource(obj)
+	if err != nil {
+		return err
+	}
 	if err := compareReportResource(reportObj, obj, "resource"); err != nil {
 		return fmt.Errorf("the chart rendered with the Helm options supplied to fix does not match the scan report (%w); pass the scan's Helm values flags (--values, --set, --set-string, --set-file, --release-name, --release-namespace) so the override is verified against the same render", err)
 	}
 	return nil
+}
+
+// reportRedactor cleans an object in place as the scan cleaned each resource
+// before writing it to the report. It lives in opaprocessor, which cannot be
+// imported here without a cycle, so the scan side installs it with
+// SetReportRedactor.
+var reportRedactor func(map[string]interface{})
+
+// SetReportRedactor installs the function the scan uses to clean a resource
+// before reporting it (opaprocessor.RedactForReport). verifyHelmRenderFidelity
+// applies it to the chart render, so the render is compared with the report as
+// the scan wrote it. Without it the raw render is compared.
+func SetReportRedactor(redact func(map[string]interface{})) {
+	reportRedactor = redact
+}
+
+// asReportedResource returns the rendered object as the scan would have
+// written it to the report. The scan cleans every resource before reporting it:
+// it rewrites pod containers through their Kubernetes types, so a container
+// without resources gains "resources": {}, a CPU limit of 0.5 becomes "500m",
+// an env var read from a Secret becomes a masked value and several envFrom
+// entries become one masked entry. The raw render has none of these, so
+// comparing it as it is reports a mismatch for nearly every chart. The object
+// is then put through JSON, as the report was, so both sides hold the same Go
+// types.
+func asReportedResource(obj map[string]interface{}) (map[string]interface{}, error) {
+	if reportRedactor == nil {
+		return obj, nil
+	}
+	reportRedactor(obj)
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
+	}
+	var reported map[string]interface{}
+	if err := json.Unmarshal(raw, &reported); err != nil {
+		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
+	}
+	return reported, nil
 }
 
 // compareReportResource checks that every value the report recorded appears
