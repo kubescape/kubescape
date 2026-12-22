@@ -627,6 +627,24 @@ func TestCloneRepoAzureTagURL(t *testing.T) {
 	})
 }
 
+func TestRepoBaseKeyKeepsTagsApartFromBranches(t *testing.T) {
+	const repoURL = "https://dev.azure.com/kubescape/kubescape/_git/kubescape"
+	key := func(query string) string {
+		return repoBaseKey(authenticatedGitURL(t, repoURL+query))
+	}
+
+	tag := key("?version=GTv1.0.0")
+	assert.NotEqual(t, key("?version=GBrefs/tags/v1.0.0"), tag, "branch named after the tag's full ref")
+	assert.NotEqual(t, key("?version=GBv1.0.0"), tag, "branch with the tag's name")
+	assert.NotEqual(t, key(""), tag, "default branch")
+	assert.NotEqual(t, key("?version=GTv1.0.1"), tag, "another tag")
+
+	// The keys of branches and the default branch are unchanged.
+	cloneURL := authenticatedGitURL(t, repoURL).GetHttpCloneURL()
+	assert.Equal(t, hashRepoURL(cloneURL+"\x00refs/tags/v1.0.0"), key("?version=GBrefs/tags/v1.0.0"))
+	assert.Equal(t, hashRepoURL(cloneURL), key(""))
+}
+
 func TestRepoWorkspaceKeyIsolatesCommitSHAs(t *testing.T) {
 	shaA := authenticatedGitURL(t, "https://github.com/kubescape/kubescape/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	shaB := authenticatedGitURL(t, "https://github.com/kubescape/kubescape/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")

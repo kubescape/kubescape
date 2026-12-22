@@ -364,7 +364,7 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 }
 
 // remoteName names a cloned remote repository by host, owner, repository and
-// branch. It returns "" for a local input.
+// branch or tag. It returns "" for a local input.
 func remoteName(input string, depthOpt ...int) string {
 	if cautils.GetClonedPath(input, depthOpt...) == "" {
 		return ""
@@ -373,9 +373,18 @@ func remoteName(input string, depthOpt ...int) string {
 	if err != nil {
 		return ""
 	}
+	return gitRemoteName(gitURL)
+}
+
+// gitRemoteName names the repository and the branch or tag that gitURL
+// selects. Two tags of one repository get different names, so the resources
+// of the two inputs keep different IDs.
+func gitRemoteName(gitURL giturl.IGitAPI) string {
 	name := path.Join(gitURL.GetHostName(), gitURL.GetOwnerName(), gitURL.GetRepoName())
 	if branch := gitURL.GetBranchName(); branch != "" {
 		name += "@" + branch
+	} else if tag := cautils.GitURLTag(gitURL); tag != "" {
+		name += "@refs/tags/" + tag
 	}
 	return name
 }

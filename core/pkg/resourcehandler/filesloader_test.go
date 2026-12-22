@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	gitv5 "github.com/go-git/go-git/v5"
+	giturl "github.com/kubescape/go-git-url"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
@@ -1708,6 +1709,11 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 			want:   []entry{{"github.com/o/a/pod.yaml:0", "", "pod.yaml"}, {"github.com/o/b/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
+			name:   "one repository cloned at two tags",
+			inputs: []loadedInput{pods("", "dev.azure.com/o/r@refs/tags/v1", "pod.yaml:0"), pods("", "dev.azure.com/o/r@refs/tags/v2", "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o/r@refs/tags/v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@refs/tags/v2/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
 			name:   "one cloned repository read twice",
 			inputs: []loadedInput{pods("", "github.com/o/r", "dev/pod.yaml:0"), pods("", "github.com/o/r", "prod/pod.yaml:0")},
 			want:   []entry{{"dev/pod.yaml:0", "", "dev/pod.yaml"}, {"prod/pod.yaml:0", "", "prod/pod.yaml"}},
@@ -1723,6 +1729,21 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 			assert.Equal(t, tc.want, entries(tc.inputs))
 		})
 	}
+}
+
+func TestGitRemoteNameNamesTheTag(t *testing.T) {
+	const repoURL = "https://dev.azure.com/o/p/_git/r"
+	name := func(query string) string {
+		gitURL, err := giturl.NewGitAPI(repoURL + query)
+		require.NoError(t, err)
+		return gitRemoteName(gitURL)
+	}
+
+	repo := name("")
+	assert.Equal(t, "dev.azure.com/o/r", repo)
+	assert.Equal(t, repo+"@main", name("?version=GBmain"))
+	assert.Equal(t, repo+"@refs/tags/v1.0.0", name("?version=GTv1.0.0"))
+	assert.NotEqual(t, name("?version=GTv1.0.0"), name("?version=GTv1.0.1"))
 }
 
 func TestGetResources_MultiInputPartialFailureRecoversValidManifests(t *testing.T) {
