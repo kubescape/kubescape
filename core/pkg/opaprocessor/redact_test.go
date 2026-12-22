@@ -945,6 +945,16 @@ func TestRedactArg_ShellGroupEnd(t *testing.T) {
 		{"(cat <<EOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF\n--password XXXXXX\nEOF\n)"},
 		{"(cat <<-EOF\n--password )" + fake + "\nEOF\n)", "(cat <<-EOF\n--password XXXXXX\nEOF\n)"},
 		{"(docker login -p " + fake + "); cat <<EOF\nx\nEOF", "(docker login -p XXXXXX); cat <<EOF\nx\nEOF"},
+		// Only a real heredoc keeps the ) on a word, and only in its body.
+		{"echo '<<'; (docker login -p " + fake + ")", "echo '<<'; (docker login -p XXXXXX)"},
+		{"echo \"<<EOF\"; (docker login -p " + fake + ")", "echo \"<<EOF\"; (docker login -p XXXXXX)"},
+		{"echo \\<<EOF; (docker login -p " + fake + ")", "echo \\<<EOF; (docker login -p XXXXXX)"},
+		{"# <<EOF\n(docker login -p " + fake + ")", "# <<EOF\n(docker login -p XXXXXX)"},
+		{"cat <<< EOF; (docker login -p " + fake + ")", "cat <<< EOF; (docker login -p XXXXXX)"},
+		{"((x = 1<<2)); (docker login -p " + fake + ")", "((x = 1<<2)); (docker login -p XXXXXX)"},
+		{"for ((i=0; i<1<<2; i++)); do :; done\n(docker login -p " + fake + ")", "for ((i=0; i<1<<2; i++)); do :; done\n(docker login -p XXXXXX)"},
+		{"cat <<EOF\nx\nEOF\n(docker login -p " + fake + ")", "cat <<EOF\nx\nEOF\n(docker login -p XXXXXX)"},
+		{"cat <<'A' <<-B\n)\nA\n\t)\n\tB\n(docker login -p " + fake + ")", "cat <<'A' <<-B\n)\nA\n\t)\n\tB\n(docker login -p XXXXXX)"},
 		// A quoted ( after a path is part of the name, so this is not docker.
 		{"(./'('docker login -p 8080:80)", "(./'('docker login -p 8080:80)"},
 		{"(/usr/bin/docker login -p " + fake + ")", "(/usr/bin/docker login -p XXXXXX)"},

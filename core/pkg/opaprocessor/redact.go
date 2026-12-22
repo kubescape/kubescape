@@ -889,11 +889,8 @@ func redactShellState(script string, state argState) string {
 	var b strings.Builder
 	last := 0
 	jsonKey := 0
-	// From a heredoc on, a ) may be text of its body, so none is split off.
-	heredocAt := len(script)
-	if loc := heredocPattern.FindStringIndex(script); loc != nil {
-		heredocAt = loc[0]
-	}
+	// In a heredoc body a ) is text, so none is split off there.
+	bodies := heredocBodies(script)
 	for _, span := range shellWords(script) {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
@@ -907,7 +904,7 @@ func redactShellState(script string, state argState) string {
 		// The ) closing a group, and a redirection after it, stay as written,
 		// whatever the rest of the word becomes.
 		closing := ""
-		if state.groupDepth > 0 && span[0] < heredocAt && groupEndPattern.MatchString(source[end:]) {
+		if state.groupDepth > 0 && !inSpans(bodies, span[0]) && groupEndPattern.MatchString(source[end:]) {
 			state.groupDepth -= min(strings.Count(source[end:], ")"), state.groupDepth)
 			source, closing = source[:end], source[end:]
 		}
@@ -987,8 +984,177 @@ func redactShellState(script string, state argState) string {
 // here-string is not one, as its text can be a secret.
 var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?$`)
 
-// heredocPattern matches the << of a heredoc, not the <<< of a here-string.
-var heredocPattern = regexp.MustCompile(`(?:^|[^<])<(?:\\\n)*<(?:$|[^<])`)
+// heredocBodies returns the byte span of each heredoc body in script. A <<
+// that is quoted, escaped, commented out, in a substitution or in ((
+// arithmetic )) starts none, and neither does the <<< of a here-string.
+func heredocBodies(script string) [][2]int {
+	var bodies [][2]int
+	var pending []heredoc
+	var quote byte
+	wordStart := true
+	for i := 0; i < len(script); i++ {
+		c := script[i]
+		atStart := wordStart
+		wordStart = false
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case isShellContinuation(script, i):
+			i++
+			wordStart = atStart
+		case c == '\\':
+			i++
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			} else if end, ok := scanSubstitution(script, i); ok {
+				i = end
+			}
+		case isSubstitutionStart(script, i):
+			i, _ = scanSubstitution(script, i)
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '#' && atStart:
+			for i+1 < len(script) && script[i+1] != '\n' {
+				i++
+			}
+		case atStart && strings.HasPrefix(script[i:], "(("):
+			if end, ok := arithmeticEnd(script, i); ok {
+				i = end
+			} else {
+				wordStart = true
+			}
+		case strings.HasPrefix(script[i:], "<<<"):
+			i += 2
+			wordStart = true
+		case c == '<':
+			if doc, end, ok := heredocStart(script, i); ok {
+				pending = append(pending, doc)
+				i = end - 1
+			} else {
+				wordStart = true
+			}
+		case c == '\n':
+			// The bodies follow the line, in the order they were opened.
+			for _, doc := range pending {
+				end := doc.bodyEnd(script, i+1)
+				bodies = append(bodies, [2]int{i + 1, end})
+				i = end - 1
+			}
+			pending = nil
+			wordStart = true
+		default:
+			wordStart = strings.IndexByte(" \t;&|()>", c) >= 0
+		}
+	}
+	return bodies
+}
+
+type heredoc struct {
+	delimiter string
+	// stripTabs is set by <<-, which allows tabs before the delimiter line.
+	stripTabs bool
+}
+
+// heredocStart reads a << and its delimiter at i, and returns the index after
+// the delimiter.
+func heredocStart(s string, i int) (heredoc, int, bool) {
+	var doc heredoc
+	i++
+	for i < len(s) && isShellContinuation(s, i) {
+		i += 2
+	}
+	if i >= len(s) || s[i] != '<' {
+		return doc, 0, false
+	}
+	i++
+	if i < len(s) && s[i] == '-' {
+		doc.stripTabs = true
+		i++
+	}
+	for i < len(s) {
+		if isShellContinuation(s, i) {
+			i += 2
+		} else if s[i] == ' ' || s[i] == '\t' {
+			i++
+		} else {
+			break
+		}
+	}
+	start := i
+	var quote byte
+	for ; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+		} else if c == '"' || c == '\'' {
+			quote = c
+		} else if c == '\\' {
+			i++
+		} else if strings.IndexByte(shellSeparators+"()<>", c) >= 0 {
+			break
+		}
+	}
+	i = min(i, len(s))
+	doc.delimiter = shellUnquote(s[start:i])
+	return doc, i, i > start
+}
+
+// bodyEnd returns where the body starting at i ends: the start of the
+// delimiter line, or the end of s.
+func (h heredoc) bodyEnd(s string, i int) int {
+	for i < len(s) {
+		line, _, _ := strings.Cut(s[i:], "\n")
+		if h.stripTabs {
+			line = strings.TrimLeft(line, "\t")
+		}
+		if line == h.delimiter {
+			return i
+		}
+		next := strings.IndexByte(s[i:], '\n')
+		if next < 0 {
+			break
+		}
+		i += next + 1
+	}
+	return len(s)
+}
+
+// arithmeticEnd returns the index of the last ) of the (( )) starting at i. It
+// reports false for two groups, as in ((a) ).
+func arithmeticEnd(s string, i int) (int, bool) {
+	depth := 0
+	for j := i; j < len(s); j++ {
+		switch s[j] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 1 {
+				if j+1 < len(s) && s[j+1] == ')' {
+					return j + 1, true
+				}
+				return 0, false
+			}
+		case '\n', '"', '\'':
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+func inSpans(spans [][2]int, i int) bool {
+	for _, span := range spans {
+		if i >= span[0] && i < span[1] {
+			return true
+		}
+	}
+	return false
+}
 
 // groupParens reads a raw shell word for the parentheses of groups. opens
 // counts the ( opening a group at its start, and end is the index of the
