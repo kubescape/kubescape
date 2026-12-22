@@ -213,7 +213,14 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 		if flags.namespace == "" && !flags.allNamespaces {
 			return fmt.Errorf("--namespace (-n) is required when scanning a live cluster (no file paths provided); use --all-namespaces (-A) to scan every namespace")
 		}
-		workloads, err := fetchClusterWorkloadsFn(ctx, flags.namespace, flags.workload)
+		stderr := flags.stderr
+		if stderr == nil {
+			stderr = os.Stderr
+		}
+
+		workloads, err := fetchClusterWorkloadsFn(
+			ctx, flags.namespace, flags.workload, stderr,
+		)
 		if err != nil {
 			return err
 		}
@@ -338,14 +345,18 @@ func fetchNamespaceEnforceLevelsWithWarnings(ctx context.Context) (map[string]ps
 }
 
 // fetchClusterWorkloads connects to the cluster and lists workloads.
-func fetchClusterWorkloads(ctx context.Context, namespace, workloadFilter string) ([]unstructured.Unstructured, error) {
+func fetchClusterWorkloads(
+	ctx context.Context,
+	namespace, workloadFilter string,
+	stderr io.Writer,
+) ([]unstructured.Unstructured, error) {
 	if err := k8sinterface.LoadK8sConfig(); err != nil {
 		return nil, fmt.Errorf("cannot connect to cluster: ensure KUBECONFIG is set or running inside a cluster: %w", err)
 	}
 	k8sinterface.SetConnectedToCluster(true)
 	k8sClient := k8sinterface.NewKubernetesApi()
 	return fetchClusterWorkloadsWithClient(
-		ctx, k8sClient.DynamicClient, namespace, workloadFilter,
+		ctx, k8sClient.DynamicClient, namespace, workloadFilter, stderr,
 	)
 }
 
@@ -353,6 +364,7 @@ func fetchClusterWorkloadsWithClient(
 	ctx context.Context,
 	client dynamic.Interface,
 	namespace, workloadFilter string,
+	stderr io.Writer,
 ) ([]unstructured.Unstructured, error) {
 
 	targets := pss.DefaultWorkloadTargets
@@ -394,7 +406,13 @@ func fetchClusterWorkloadsWithClient(
 			)
 		}
 
-		if err != nil && !apierrors.IsForbidden(err) {
+		if apierrors.IsForbidden(err) {
+			fmt.Fprintf(
+				stderr,
+				"Warning: cannot verify namespace %q: %v\n",
+				namespace, err,
+			)
+		} else if err != nil {
 			return nil, fmt.Errorf(
 				"cannot verify namespace %q: %w", namespace, err,
 			)

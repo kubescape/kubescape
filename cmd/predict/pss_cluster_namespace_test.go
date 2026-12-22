@@ -1,10 +1,11 @@
 package predict
 
 import (
+	"bytes"
 	"context"
-	"testing"
-
 	"errors"
+	"io"
+	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/stretchr/testify/require"
@@ -47,7 +48,7 @@ func TestFetchClusterWorkloads_NamespaceValidation(t *testing.T) {
 		)
 
 		workloads, err := fetchClusterWorkloadsWithClient(
-			context.Background(), client, "prodution", "",
+			context.Background(), client, "prodution", "", io.Discard,
 		)
 
 		require.ErrorContains(t, err, `namespace "prodution" does not exist`)
@@ -61,7 +62,7 @@ func TestFetchClusterWorkloads_NamespaceValidation(t *testing.T) {
 		)
 
 		workloads, err := fetchClusterWorkloadsWithClient(
-			context.Background(), client, "production", "",
+			context.Background(), client, "production", "", io.Discard,
 		)
 
 		require.NoError(t, err)
@@ -85,7 +86,7 @@ func TestFetchClusterWorkloads_NamespaceValidation(t *testing.T) {
 		)
 
 		workloads, err := fetchClusterWorkloadsWithClient(
-			context.Background(), client, "production", "",
+			context.Background(), client, "production", "", io.Discard,
 		)
 
 		require.NoError(t, err)
@@ -99,7 +100,7 @@ func TestFetchClusterWorkloads_NamespaceValidation(t *testing.T) {
 		)
 
 		workloads, err := fetchClusterWorkloadsWithClient(
-			context.Background(), client, "", "",
+			context.Background(), client, "", "", io.Discard,
 		)
 
 		require.NoError(t, err)
@@ -125,11 +126,15 @@ func TestFetchClusterWorkloads_NamespaceValidation(t *testing.T) {
 			},
 		)
 
+		var stderr bytes.Buffer
+
 		workloads, err := fetchClusterWorkloadsWithClient(
-			context.Background(), client, "production", "",
+			context.Background(), client, "production", "", &stderr,
 		)
 
 		require.NoError(t, err)
 		require.Empty(t, workloads)
+		require.Contains(t, stderr.String(),
+			`Warning: cannot verify namespace "production"`)
 	})
 }
