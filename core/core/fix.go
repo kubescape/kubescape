@@ -111,11 +111,11 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 		}
 		// The directory is what gets applied next, so a run that writes nothing
 		// into it must not let an earlier run's manifests pass for its own.
+		var outputDirErr error
 		if fixInfo.OutputDir != "" && handler.IsClusterReport() && !fixInfo.DryRun {
-			if err := prepareOutputDir(fixInfo.OutputDir, fixInfo.NoConfirm); err != nil {
-				return err
-			}
-			if entries, err := os.ReadDir(fixInfo.OutputDir); err == nil && len(entries) > 0 {
+			// Returned after the skip reasons below, which say what to do.
+			outputDirErr = prepareOutputDir(fixInfo.OutputDir, fixInfo.NoConfirm)
+			if entries, err := os.ReadDir(fixInfo.OutputDir); outputDirErr == nil && err == nil && len(entries) > 0 {
 				logger.L().Warning(fmt.Sprintf("nothing was written to %s; the files already there are not from this run", fixInfo.OutputDir))
 			}
 		}
@@ -124,7 +124,7 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 		// clean bill of health rather than a set of findings nothing handled.
 		handler.PrintUnfixedControls(fixhandler.PhasePlanned)
 		skipVerification(fixInfo)
-		return nil
+		return outputDirErr
 	}
 
 	// A verification that could not run as the original scan did must say so
