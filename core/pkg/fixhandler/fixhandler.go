@@ -951,6 +951,14 @@ func (h *FixHandler) resolveResourceSource(ctx context.Context, resourceObj *rep
 		src.skipReason = "skipped: source is not a YAML or JSON file"
 		return src
 	}
+	// A manifest with only metadata.generateName is scanned under an empty
+	// name. The editor verifies every fix of a file by name before writing any,
+	// so letting this one in would block the fixes of the named resources
+	// beside it. It is declined here instead, on its own.
+	if resourceObj.GetName() == "" {
+		src.skipReason = noNameSkipReason
+		return src
+	}
 
 	if resourceObj.Source.FileType == reporthandling.SourceTypeKustomizeDirectory {
 		return h.resolveKustomizeOverlaySource(ctx, resourceObj, src.reportedPath)
@@ -3121,6 +3129,11 @@ const partialReasonPrefix = "partial: "
 // noAutoFixReason is the reason of a control none of whose failed paths
 // produced an expression of its own.
 const noAutoFixReason = "no auto-fix available for this control"
+
+// noNameSkipReason is the reason of a resource that has only
+// metadata.generateName: nothing in its manifest names it, so no fix can be
+// tied to it alone.
+const noNameSkipReason = "skipped: resource has no metadata.name (only generateName), so a fix cannot be tied to it"
 
 // partlyCoveredReason is the reason of a control that is not fully covered,
 // but some of whose failed paths another control's planned edit covers: that
