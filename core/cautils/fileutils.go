@@ -1785,23 +1785,40 @@ func hasGlobMeta(path string) bool {
 	return strings.ContainsAny(path, magicChars)
 }
 
+// WorkloadDocument is where a workload read from a file is: the position of
+// its document, and in a List or a YAML list the path of its item. It is the
+// type locationresolver.WorkloadDocument names, which this package can't
+// import, and is described there.
+type WorkloadDocument = struct {
+	Document int
+	Items    []int
+}
+
 // WorkloadDocuments maps the workloads read from a YAML file, by the index the
 // loader gives them ("<path>:<n>"), to the documents they come from, numbered
 // as gopkg.in/yaml.v3 decodes the file. The two differ once a document yields
 // no workload, such as an empty or comment-only one or one that isn't a
 // Kubernetes object, or yields several, as a List or a YAML list does. A
-// workload that came out of either maps to -1: it has no document of its own.
-func WorkloadDocuments(data []byte) ([]int, error) {
-	var documents []int
+// workload that came out of either also gets the path of its item there. If
+// the items can't be matched up with the workloads, the workloads of that
+// document map to document -1: they have no location.
+func WorkloadDocuments(data []byte) ([]WorkloadDocument, error) {
+	var documents []WorkloadDocument
 	add := func(i int, doc []byte) {
 		// The loader keeps the workloads of a document that also reports an
 		// error, so they are counted here too.
 		workloads, _ := readYamlFile(doc)
-		document := i
+		var items [][]int
 		if len(workloads) > 0 && isListEnvelope(doc) {
-			document = -1
+			if items = listItemPaths(doc); len(items) != len(workloads) {
+				i, items = -1, nil
+			}
 		}
-		for range workloads {
+		for k := range workloads {
+			document := WorkloadDocument{Document: i}
+			if items != nil {
+				document.Items = items[k]
+			}
 			documents = append(documents, document)
 		}
 	}
@@ -1834,6 +1851,76 @@ func WorkloadDocuments(data []byte) ([]int, error) {
 		return nil, fmt.Errorf("the loader reads %d workloads from the file and its documents hold %d", len(loaded), len(documents))
 	}
 	return documents, nil
+}
+
+// listItemPaths returns the path of each item of a document that is a List or
+// a YAML list, in the order readYamlFile reads their workloads, as
+// WorkloadDocument.Items describes it.
+func listItemPaths(doc []byte) [][]int {
+	var t any
+	if err := unmarshalWholeDocument(doc, &t); err != nil && t == nil {
+		return nil
+	}
+	j, err := convertYamlToJson(t)
+	if err != nil {
+		return nil
+	}
+	var paths [][]int
+	var walkObject func(obj map[string]any, path []int)
+	// The items readYamlFile reads of a sequence are the ones sequenceObjects
+	// returns.
+	var walkSequence func(items []any, path []int)
+	walkSequence = func(items []any, path []int) {
+		for k, item := range items {
+			switch v := item.(type) {
+			case map[string]any:
+				if _, hasAPIVersion := v["apiVersion"]; hasAPIVersion {
+					walkObject(v, append(slices.Clone(path), k))
+				}
+			case []any:
+				walkSequence(v, append(slices.Clone(path), k))
+			}
+		}
+	}
+	// The workloads of an object are the ones manifestObjectToWorkloads
+	// returns for it.
+	walkObject = func(obj map[string]any, path []int) {
+		kind, isList, err := listEnvelopeKind(obj)
+		if err != nil {
+			return
+		}
+		if !isList {
+			if workloads, _ := manifestObjectToWorkloads(obj); len(workloads) == 1 {
+				paths = append(paths, path)
+			}
+			return
+		}
+		items, _ := obj["items"].([]any)
+		for k, item := range items {
+			v, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			// As restoreTypedListItemTypeMeta does, an item of a typed list
+			// takes the kind and apiVersion it leaves out from the list.
+			if kind != string(workloadinterface.TypeListWorkloads) {
+				if _, ok := v["kind"]; !ok {
+					v["kind"] = strings.TrimSuffix(kind, string(workloadinterface.TypeListWorkloads))
+				}
+				if _, ok := v["apiVersion"]; !ok {
+					v["apiVersion"] = obj["apiVersion"]
+				}
+			}
+			walkObject(v, append(slices.Clone(path), k))
+		}
+	}
+	switch v := j.(type) {
+	case map[string]any:
+		walkObject(v, nil)
+	case []any:
+		walkSequence(v, nil)
+	}
+	return paths
 }
 
 func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err error) {

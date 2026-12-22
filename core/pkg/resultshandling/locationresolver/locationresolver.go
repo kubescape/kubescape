@@ -91,9 +91,9 @@ type PathLocationResolver struct {
 	yamlNodes      []*yqlib.CandidateNode
 	identityOnce   sync.Once
 	identities     map[[2]string][]documentIdentity
-	// workloadDocuments maps the index the scanner gives a workload to its
-	// document in yamlNodes, -1 for one in a List; see IndexedByWorkload.
-	workloadDocuments []int
+	// workloadDocuments maps the index the scanner gives a workload to where
+	// it is in yamlNodes; see IndexedByWorkload.
+	workloadDocuments []WorkloadDocument
 	// unmatched is why an indexed file's workloads couldn't be matched to its
 	// documents. Its workloads then have no location rather than another's.
 	unmatched error
@@ -102,12 +102,25 @@ type PathLocationResolver struct {
 // Option configures a PathLocationResolver.
 type Option func(l *PathLocationResolver, data []byte)
 
+// WorkloadDocument is where a workload the scanner read from a file is. It is
+// an alias of an unnamed type so that cautils, which this package's tests
+// import, can return it without importing this package.
+type WorkloadDocument = struct {
+	// Document is the position of the workload's document in the file, or -1
+	// when it isn't known.
+	Document int
+	// Items leads from the document to a workload that is an item of a List
+	// or a YAML list: at each level, its index in the List's items or in the
+	// sequence. It is empty for a workload that is a whole document.
+	Items []int
+}
+
 // IndexedByWorkload makes ResolveLocation take the index the scanner gives a
 // workload ("<path>:<n>") rather than a document's position in the file. The two
 // differ once a document yields no workload, such as an empty or comment-only
 // one, or several, as a List does. workloadDocuments maps one to the other for
 // the file's content; cautils.WorkloadDocuments is the scanner's own mapping.
-func IndexedByWorkload(workloadDocuments func(data []byte) ([]int, error)) Option {
+func IndexedByWorkload(workloadDocuments func(data []byte) ([]WorkloadDocument, error)) Option {
 	return func(l *PathLocationResolver, data []byte) {
 		l.workloadDocuments, l.unmatched = workloadDocuments(data)
 	}
@@ -305,25 +318,59 @@ func moveNode(node *yqlib.CandidateNode, lines decoderLines) {
 //
 // With IndexedByWorkload, nodeIndex is the index the scanner gives the workload
 // ("<path>:<n>"), and names its document even when an empty, comment-only or
-// non-Kubernetes document comes before it; a workload inside a List has no
-// document of its own and no location, and neither has one of a file whose
-// workloads can't be matched to its documents. Otherwise, and in a file without
-// workloads, nodeIndex is the document's position in the file.
+// non-Kubernetes document comes before it. For a workload inside a List or a
+// YAML list, path is resolved in its item. A workload that can't be placed has
+// no location, nor has one of a file whose workloads can't be matched to its
+// documents. Otherwise, and in a file without workloads, nodeIndex is the
+// document's position in the file.
 func (l *PathLocationResolver) ResolveLocation(path string, nodeIndex int) (Location, error) {
 	if l.unmatched != nil {
 		return Location{}, l.unmatched
 	}
 	if nodeIndex >= 0 && nodeIndex < len(l.workloadDocuments) {
-		document := l.workloadDocuments[nodeIndex]
-		if document < 0 {
-			return Location{}, fmt.Errorf("workload [%d] is inside a List and has no document of its own", nodeIndex)
+		workload := l.workloadDocuments[nodeIndex]
+		if workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
+			return Location{}, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
 		}
-		nodeIndex = document
+		item := listItem(l.yamlNodes[workload.Document], workload.Items)
+		if item == nil {
+			return Location{}, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
+		}
+		return l.resolveIn(path, item)
 	}
 	if nodeIndex < 0 || nodeIndex >= len(l.yamlNodes) {
 		return Location{}, fmt.Errorf("node index [%d] out of range [%d]", nodeIndex, len(l.yamlNodes))
 	}
 	return l.ResolveDocumentLocation(path, nodeIndex)
+}
+
+// listItem follows items from a document to the item of a List or YAML list
+// it names, or returns nil if the document has no such item.
+func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
+	for _, i := range items {
+		if node.Kind == yqlib.AliasNode && node.Alias != nil {
+			node = node.Alias
+		}
+		if node.Kind == yqlib.MappingNode {
+			var list *yqlib.CandidateNode
+			for k := 0; k+1 < len(node.Content); k += 2 {
+				if node.Content[k].Value == "items" {
+					list = node.Content[k+1]
+				}
+			}
+			if node = list; node == nil {
+				return nil
+			}
+			if node.Kind == yqlib.AliasNode && node.Alias != nil {
+				node = node.Alias
+			}
+		}
+		if node.Kind != yqlib.SequenceNode || i < 0 || i >= len(node.Content) {
+			return nil
+		}
+		node = node.Content[i]
+	}
+	return node
 }
 
 // ResolveDocumentLocation resolves path in the document at docIndex (its position
@@ -333,7 +380,11 @@ func (l *PathLocationResolver) ResolveDocumentLocation(path string, docIndex int
 	if docIndex < 0 || docIndex >= len(l.yamlNodes) {
 		return Location{}, fmt.Errorf("document index [%d] out of range [%d]", docIndex, len(l.yamlNodes))
 	}
+	return l.resolveIn(path, l.yamlNodes[docIndex])
+}
 
+// resolveIn resolves path in the object at root: a document, or an item of one.
+func (l *PathLocationResolver) resolveIn(path string, root *yqlib.CandidateNode) (Location, error) {
 	// A malformed path is rejected before any walking up. Walking up exists for
 	// a well-formed path whose field is absent; applied to a path that could
 	// not be read, it would hand back the line of some ancestor as though the
@@ -351,7 +402,7 @@ func (l *PathLocationResolver) ResolveDocumentLocation(path string, docIndex int
 	for len(segments) > 0 {
 		yamlExpression := segmentsToYamlExpression(segments)
 
-		candidateNodes, err := l.yqlibEvaluator.EvaluateNodes(yamlExpression, l.yamlNodes[docIndex])
+		candidateNodes, err := l.yqlibEvaluator.EvaluateNodes(yamlExpression, root)
 		if err != nil {
 			return Location{}, fmt.Errorf("failed to evaluate yaml expression %q: %w", yamlExpression, err)
 		}

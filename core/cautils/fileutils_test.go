@@ -1919,7 +1919,8 @@ spec:
 }
 
 // WorkloadDocuments numbers documents as gopkg.in/yaml.v3 does, so a workload
-// after a document that yields none still names its own document.
+// after a document that yields none still names its own document, and gives a
+// workload of a List or a YAML list the path of its item.
 func TestWorkloadDocuments(t *testing.T) {
 	pod := func(name string) string {
 		return "apiVersion: v1\nkind: Pod\nmetadata:\n  name: " + name + "\nspec:\n  containers:\n  - name: c\n    image: nginx\n"
@@ -1928,17 +1929,20 @@ func TestWorkloadDocuments(t *testing.T) {
 	tests := []struct {
 		name    string
 		content string
-		want    []int
+		want    []WorkloadDocument
 	}{
-		{name: "one workload per document", content: pod("a") + "---\n" + pod("b"), want: []int{0, 1}},
-		{name: "an empty document", content: pod("a") + "---\n---\n" + pod("b"), want: []int{0, 2}},
-		{name: "a comment-only document", content: pod("a") + "---\n# disabled\n---\n" + pod("b"), want: []int{0, 2}},
-		{name: "a document that isn't a Kubernetes object", content: "replicaCount: 1\n---\n" + pod("a"), want: []int{1}},
-		{name: "a List", content: list + "---\n" + pod("a"), want: []int{-1, -1, 1}},
-		{name: "a YAML list", content: strings.TrimPrefix(list, "apiVersion: v1\nkind: List\nitems:\n") + "---\n" + pod("a"), want: []int{-1, -1, 1}},
+		{name: "one workload per document", content: pod("a") + "---\n" + pod("b"), want: documents(0, 1)},
+		{name: "an empty document", content: pod("a") + "---\n---\n" + pod("b"), want: documents(0, 2)},
+		{name: "a comment-only document", content: pod("a") + "---\n# disabled\n---\n" + pod("b"), want: documents(0, 2)},
+		{name: "a document that isn't a Kubernetes object", content: "replicaCount: 1\n---\n" + pod("a"), want: documents(1)},
+		{name: "a List", content: list + "---\n" + pod("a"), want: []WorkloadDocument{{Document: 0, Items: []int{0}}, {Document: 0, Items: []int{1}}, {Document: 1}}},
+		{name: "a YAML list", content: strings.TrimPrefix(list, "apiVersion: v1\nkind: List\nitems:\n") + "---\n" + pod("a"), want: []WorkloadDocument{{Document: 0, Items: []int{0}}, {Document: 0, Items: []int{1}}, {Document: 1}}},
+		{name: "a YAML list with an item that isn't a Kubernetes object", content: "- replicaCount: 1\n- " + strings.ReplaceAll(strings.TrimSuffix(pod("x"), "\n"), "\n", "\n  ") + "\n", want: []WorkloadDocument{{Document: 0, Items: []int{1}}}},
+		{name: "a List in a List", content: "apiVersion: v1\nkind: List\nitems:\n- " + strings.ReplaceAll(strings.TrimSuffix(list, "\n"), "\n", "\n  ") + "\n", want: []WorkloadDocument{{Document: 0, Items: []int{0, 0}}, {Document: 0, Items: []int{0, 1}}}},
+		{name: "a typed list whose items leave out their kind", content: "apiVersion: v1\nkind: PodList\nitems:\n- metadata:\n    name: x\n- metadata:\n    name: y\n", want: []WorkloadDocument{{Document: 0, Items: []int{0}}, {Document: 0, Items: []int{1}}}},
 		{name: "no workloads", content: "a: 1\n---\nb: 2\n", want: nil},
-		{name: "JSON objects one after another", content: streamPod("a") + "\n" + streamPod("b") + "\n", want: []int{0, 1}},
-		{name: "a JSON List among JSON objects", content: streamPod("a") + "\n" + `{"apiVersion":"v1","kind":"List","items":[` + streamPod("x") + "]}\n" + streamPod("b") + "\n", want: []int{0, -1, 2}},
+		{name: "JSON objects one after another", content: streamPod("a") + "\n" + streamPod("b") + "\n", want: documents(0, 1)},
+		{name: "a JSON List among JSON objects", content: streamPod("a") + "\n" + `{"apiVersion":"v1","kind":"List","items":[` + streamPod("x") + "]}\n" + streamPod("b") + "\n", want: []WorkloadDocument{{Document: 0}, {Document: 1, Items: []int{0}}, {Document: 2}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1958,6 +1962,15 @@ func TestWorkloadDocuments(t *testing.T) {
 	loneCR := "values: true\r---\rapiVersion: v1\rkind: Pod\rmetadata:\r  name: a\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: b\n"
 	_, err := WorkloadDocuments([]byte(loneCR))
 	assert.ErrorContains(t, err, "the loader reads")
+}
+
+// documents is the mapping of workloads that are each a whole document.
+func documents(indexes ...int) []WorkloadDocument {
+	var documents []WorkloadDocument
+	for _, i := range indexes {
+		documents = append(documents, WorkloadDocument{Document: i})
+	}
+	return documents
 }
 
 func TestRelativeToRoot(t *testing.T) {

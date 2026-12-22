@@ -300,15 +300,51 @@ func TestResolveLocationWithoutWorkloadsAndInAList(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, location.Line)
 
-	list := "apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Pod\n  metadata:\n    name: x\n"
-	_, err = newWorkloadResolverFor(t, list).ResolveLocation("metadata.name", 0)
-	assert.ErrorContains(t, err, "inside a List")
+	// A workload that can't be placed in the file has no location.
+	path := filepath.Join(t.TempDir(), "d.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("apiVersion: v1\nkind: List\nitems: []\n"), 0o600))
+	resolver, err := NewPathLocationResolver(path, IndexedByWorkload(func([]byte) ([]WorkloadDocument, error) {
+		return []WorkloadDocument{{Document: -1}, {Document: 0, Items: []int{0}}}, nil
+	}))
+	require.NoError(t, err)
+	for i := range 2 {
+		_, err = resolver.ResolveLocation("metadata.name", i)
+		assert.ErrorContains(t, err, "can't be placed in the file")
+	}
 
 	// Nor has a workload of a file the loader splits differently from the
 	// decoder, here at lone CR line breaks.
 	loneCR := "values: true\r---\rapiVersion: v1\rkind: Pod\rmetadata:\r  name: a\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: b\n"
 	_, err = newWorkloadResolverFor(t, loneCR).ResolveLocation("metadata.name", 0)
 	assert.ErrorContains(t, err, "the loader reads")
+}
+
+// A workload inside a List or a YAML list is placed in its own item, and its
+// paths are resolved there rather than at the top of the file.
+func TestResolveLocationInAList(t *testing.T) {
+	pod := func(name, indent string) string {
+		return strings.ReplaceAll("apiVersion: v1\nkind: Pod\nmetadata:\n  name: "+name+"\nspec:\n  containers:\n  - name: c\n    image: nginx\n    securityContext:\n      privileged: true", "\n", "\n"+indent)
+	}
+	tests := []struct {
+		name     string
+		content  string
+		workload int
+		wantLine int
+	}{
+		{name: "the first item of a List", content: "# comment\napiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n- " + pod("y", "  ") + "\n", workload: 0, wantLine: 14},
+		{name: "the second item of a List", content: "# comment\napiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n- " + pod("y", "  ") + "\n", workload: 1, wantLine: 24},
+		{name: "a List after another document", content: pod("a", "") + "\n---\napiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n", workload: 1, wantLine: 24},
+		{name: "a List in a List", content: "apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: List\n  items:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 16},
+		{name: "a YAML list", content: "- replicaCount: 1\n- " + pod("x", "  ") + "\n", workload: 0, wantLine: 11},
+		{name: "a JSON List", content: `{"apiVersion":"v1","kind":"List","items":[` + "\n" + `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"x"},"spec":{"containers":[{"name":"c","image":"nginx"}]}},` + "\n" + `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"y"},"spec":{"containers":[{"name":"c","image":"nginx","securityContext":{"privileged":true}}]}}` + "\n]}\n", workload: 1, wantLine: 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			location, err := newWorkloadResolverFor(t, tt.content).ResolveLocation("spec.containers[0].securityContext.privileged", tt.workload)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLine, location.Line)
+		})
+	}
 }
 
 // newWorkloadResolverFor is newResolverFor indexed by workload, as the
