@@ -223,7 +223,7 @@ Delete cached scan results.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `id` | string | - | Scan ID to delete. If empty, deletes latest |
+| `id` | string | - | Scan ID to delete. Required unless `all=true` |
 | `all` | bool | `false` | Delete all cached results |
 
 ---
