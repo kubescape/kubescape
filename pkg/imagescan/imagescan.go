@@ -714,7 +714,6 @@ func getProviderConfigForTarget(userInput string, creds RegistryCredentials, sou
 type Service struct {
 	useDefaultMatchers bool
 	vp                 vulnerability.Provider
-	vexClient          VexClient
 	// sources specifies allowed provider sources (nil = all providers).
 	// Used by MCP server to restrict scans to remote registry providers.
 	sources []string
@@ -920,14 +919,21 @@ func packagesFromSyftSBOM(srcDesc source.Description, s *sbom.SBOM) ([]pkg.Packa
 	}, s, nil
 }
 
+// registryScan records the exact platform manifest and authenticated transport
+// used for this scan. Local sources never populate it.
+type registryScan struct {
+	digest string
+	opts   []remote.Option
+}
+
 // provideFromRegistryWithGuard pulls a remote registry image using a
 // scanner-owned httpsOnlyAuthTransport (without mutating http.DefaultTransport)
 // and catalogs packages via Syft with full context cancellation support.
-func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
-	return provideRegistryImageWithGuard(ctx, userInput, creds, options, keychain, false, false)
+func (target *registryScan) provideFromRegistryWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
+	return target.provideRegistryImageWithGuard(ctx, userInput, creds, options, keychain, false, false)
 }
 
-func provideRegistryImageWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain, useHostDefaultPlatform, allowModelFallback bool) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
+func (target *registryScan) provideRegistryImageWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain, useHostDefaultPlatform, allowModelFallback bool) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
 	normalizedInput := normalizeRegistryReferenceForRemote(userInput)
 	ref, err := name.ParseReference(strings.TrimSpace(normalizedInput))
 	if err != nil {
@@ -1042,6 +1048,11 @@ func provideRegistryImageWithGuard(ctx context.Context, userInput string, creds 
 		return nil, pkg.Context{}, nil, errors.New("no SBOM provided")
 	}
 
+	// Do not resolve the mutable tag again when looking up attestations.
+	if digest, digestErr := v1Img.Digest(); digestErr == nil {
+		target.digest = ref.Context().Digest(digest.String()).String()
+		target.opts = remoteOpts
+	}
 	return packagesFromSyftSBOM(src.Describe(), s)
 }
 
@@ -1333,7 +1344,7 @@ func shouldStopOnLocalImageProbeError(userInput string, probeErr error) bool {
 // all OCI registry and OCI model pulls through transport-guarded providers so
 // every HTTP request (including redirects and token exchanges) enforces
 // httpsOnlyAuthTransport.
-func provideWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
+func (target *registryScan) provideWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
 	allTags, nonRegistrySources, nonRegistryWithSnap, nonRegistryPullSources, nonRegistryImageSources := syftSourceInfo()
 	if isExplicitGrypeLiteralInput(userInput) {
 		return pkg.Provide(userInput, getProviderConfigForTarget(userInput, RegistryCredentials{}, nonRegistrySources, options, nil))
@@ -1342,14 +1353,14 @@ func provideWithGuard(ctx context.Context, userInput string, creds RegistryCrede
 	schemeSource, strippedInput := stereoscope.ExtractSchemeSource(userInput, allTags...)
 	switch schemeSource {
 	case image.OciRegistrySource:
-		return provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
+		return target.provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
 	case stereoscope.RegistryTag:
-		return provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, true)
+		return target.provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, true)
 	case stereoscope.PullTag:
 		if packages, pkgContext, syftSBOM, err := pkg.Provide(strippedInput, getProviderConfigForTarget(strippedInput, RegistryCredentials{}, nonRegistryPullSources, options, nil)); err == nil {
 			return packages, pkgContext, syftSBOM, nil
 		}
-		return provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
+		return target.provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
 	case stereoscopesource.ImageTag:
 		packages, pkgContext, syftSBOM, err := pkg.Provide(strippedInput, getProviderConfigForTarget(strippedInput, RegistryCredentials{}, nonRegistryImageSources, options, nil))
 		if err == nil {
@@ -1358,7 +1369,7 @@ func provideWithGuard(ctx context.Context, userInput string, creds RegistryCrede
 		if shouldStopOnLocalImageProbeError(strippedInput, err) {
 			return nil, pkg.Context{}, nil, err
 		}
-		return provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
+		return target.provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
 	case "oci-model":
 		return provideOCIModelFromRegistryWithGuard(ctx, strippedInput, creds, options, keychain)
 	case "":
@@ -1379,7 +1390,7 @@ func provideWithGuard(ctx context.Context, userInput string, creds RegistryCrede
 		if _, statErr := os.Stat(userInput); statErr == nil {
 			return nil, pkg.Context{}, nil, err
 		}
-		return provideRegistryImageWithGuard(ctx, userInput, creds, options, keychain, true, true)
+		return target.provideRegistryImageWithGuard(ctx, userInput, creds, options, keychain, true, true)
 	default:
 		// Explicit non-registry scheme (e.g., dir:, file:, docker:, podman:,
 		// docker-archive:, oci-archive:, oci-dir:, snap:, containers-storage:).
@@ -1403,10 +1414,11 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 		pkgContext pkg.Context
 		syftSBOM   *sbom.SBOM
 	)
+	var target registryScan
 	if len(s.sources) > 0 {
-		packages, pkgContext, syftSBOM, err = provideFromRegistryWithGuard(ctx, userInput, creds, options, s.keychain)
+		packages, pkgContext, syftSBOM, err = target.provideFromRegistryWithGuard(ctx, userInput, creds, options, s.keychain)
 	} else {
-		packages, pkgContext, syftSBOM, err = provideWithGuard(ctx, userInput, creds, options, s.keychain)
+		packages, pkgContext, syftSBOM, err = target.provideWithGuard(ctx, userInput, creds, options, s.keychain)
 	}
 	if err != nil {
 		return nil, err
@@ -1417,10 +1429,17 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 		return nil, err
 	}
 
-	vexStatuses, err := s.vexClient.GetVexStatuses(ctx, userInput)
-	if err != nil {
-		// Log error but continue scanning
-		logger.L().Warning("Failed to fetch VEX statuses", helpers.Error(err))
+	var vexStatuses map[string]cautils.VexStatus
+	if target.digest != "" {
+		vexStatuses, err = newVexClient(target.opts).GetVexStatuses(ctx, target.digest)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// An optional attestation failure must never hide scan results.
+			vexStatuses = nil
+			logger.L().Warning("Failed to fetch VEX statuses", helpers.Error(err))
+		}
 	}
 
 	pb := cautils.ImageScanData{
@@ -1891,7 +1910,6 @@ func NewRemoteOnlyScanServiceWithContext(ctx context.Context, distCfg distributi
 		vp:                 vp,
 		dbStatus:           status,
 		useDefaultMatchers: true,
-		vexClient:          NewVexClient(),
 		sources:            []string{"registry"},
 		keychain:           newRegistryKeychain(),
 	}, nil
@@ -1906,7 +1924,6 @@ func NewScanServiceWithMatchersAndSources(distCfg distribution.Config, installCf
 		vp:                 vp,
 		dbStatus:           status,
 		useDefaultMatchers: useDefaultMatchers,
-		vexClient:          NewVexClient(),
 		sources:            sources,
 		keychain:           newRegistryKeychain(),
 	}, nil
