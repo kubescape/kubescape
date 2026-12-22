@@ -2,6 +2,7 @@ package cautils
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,7 +17,7 @@ func utf16LE(s string) []byte {
 	units := utf16.Encode([]rune(s))
 	out := make([]byte, 0, 2*len(units))
 	for _, u := range units {
-		out = append(out, byte(u), byte(u>>8))
+		out = binary.LittleEndian.AppendUint16(out, u)
 	}
 	return out
 }
