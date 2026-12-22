@@ -181,6 +181,28 @@ spec:
 	assert.ElementsMatch(t, []string{"custom-linked-rego", "custom-disallow-host-network"}, ids)
 }
 
+func TestLoadCustomRules_RealCELDirectoryAndSymlinkLoadOnce(t *testing.T) {
+	dir := t.TempDir()
+	policyTarget := filepath.Join(dir, "real-policy")
+	require.NoError(t, os.MkdirAll(policyTarget, 0o750))
+	policy := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-host-network
+spec:
+  validations:
+    - expression: "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(policyTarget, ruledir.CELPolicyFileName), []byte(policy), 0o600))
+	symlinkOrSkip(t, policyTarget, filepath.Join(dir, "linked-policy"))
+
+	fw, err := LoadCustomRules(dir)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	require.Len(t, fw.Controls, 1)
+	assert.Equal(t, "custom-disallow-host-network", fw.Controls[0].ControlID)
+}
+
 func TestLoadCustomRules_MixedLayouts(t *testing.T) {
 	dir := t.TempDir()
 	writeRuleDir(t, dir, "approve-csr-v1", rbacRuleMetadata)

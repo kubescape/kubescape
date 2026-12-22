@@ -183,6 +183,20 @@ func yamlFilesIn(dir string) ([]string, error) {
 	}
 
 	var files []string
+	seen := make(map[string]struct{})
+	add := func(path string) error {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return fmt.Errorf("resolve custom rule %q: %w", path, err)
+		}
+		if _, duplicate := seen[resolved]; duplicate {
+			return nil
+		}
+		seen[resolved] = struct{}{}
+		files = append(files, path)
+		return nil
+	}
+
 	for _, entry := range entries {
 		if entryIsDir(dir, entry) {
 			ruleDir := filepath.Join(dir, entry.Name())
@@ -196,14 +210,18 @@ func yamlFilesIn(dir string) ([]string, error) {
 			} else if err != nil {
 				return nil, fmt.Errorf("inspect custom rule %q: %w", policyPath, err)
 			}
-			files = append(files, policyPath)
+			if err := add(policyPath); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(entry.Name()))
 		if ext != ".yaml" && ext != ".yml" {
 			continue
 		}
-		files = append(files, filepath.Join(dir, entry.Name()))
+		if err := add(filepath.Join(dir, entry.Name())); err != nil {
+			return nil, err
+		}
 	}
 
 	sort.Strings(files)
