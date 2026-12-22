@@ -138,7 +138,7 @@ func Discover(root string) ([]Rule, error) {
 
 	var rules []Rule
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entryIsDir(root, entry) {
 			continue
 		}
 		rule, ok, err := Load(filepath.Join(root, entry.Name()))
@@ -152,6 +152,19 @@ func Discover(root string) ([]Rule, error) {
 
 	sort.Slice(rules, func(i, j int) bool { return rules[i].Name < rules[j].Name })
 	return rules, nil
+}
+
+// entryIsDir reports whether entry is a directory or a symlink to one.
+// DirEntry.IsDir does not follow symlinks.
+func entryIsDir(root string, entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return true
+	}
+	if entry.Type()&os.ModeSymlink == 0 {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(root, entry.Name()))
+	return err == nil && info.IsDir()
 }
 
 // DiscoverPath resolves path to rule directories, accepting either a single
