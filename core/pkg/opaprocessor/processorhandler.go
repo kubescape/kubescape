@@ -2289,41 +2289,33 @@ func (opap *OPAProcessor) reweightComplianceScores() {
 	for ctrlID := range notEvaluated {
 		opap.ZeroScoredControls[ctrlID] = struct{}{}
 	}
-	var sum float32
-	var count int
-	for ctrlID := range opap.Report.SummaryDetails.Controls {
-		if _, ok := notEvaluated[ctrlID]; !ok {
-			if ctrl := opap.Report.SummaryDetails.Controls.GetControl(reportsummary.EControlCriteriaID, ctrlID); ctrl != nil {
+	// Controls that were not evaluated count as 0, and so does any control
+	// without a positive score.
+	scored := func(controls reportsummary.ControlSummaries) func(string) float32 {
+		return func(ctrlID string) float32 {
+			if _, ok := notEvaluated[ctrlID]; ok {
+				return 0
+			}
+			if ctrl := controls.GetControl(reportsummary.EControlCriteriaID, ctrlID); ctrl != nil {
 				if score := ctrl.GetComplianceScore(); score > 0 {
-					sum += score
+					return score
 				}
 			}
+			return 0
 		}
-		count++
 	}
-	if count > 0 {
-		opap.Report.SummaryDetails.ComplianceScore = sum / float32(count)
-	} else {
-		opap.Report.SummaryDetails.ComplianceScore = 0
+	controlIDs := func(controls reportsummary.ControlSummaries) []string {
+		ids := make([]string, 0, len(controls))
+		for ctrlID := range controls {
+			ids = append(ids, ctrlID)
+		}
+		return ids
 	}
+	opap.Report.SummaryDetails.ComplianceScore = cautils.MeanScore(
+		controlIDs(opap.Report.SummaryDetails.Controls), scored(opap.Report.SummaryDetails.Controls))
 	for i := range opap.Report.SummaryDetails.Frameworks {
-		var fsum float32
-		var fcount int
-		for ctrlID := range opap.Report.SummaryDetails.Frameworks[i].Controls {
-			if _, ok := notEvaluated[ctrlID]; !ok {
-				if ctrl := opap.Report.SummaryDetails.Frameworks[i].Controls.GetControl(reportsummary.EControlCriteriaID, ctrlID); ctrl != nil {
-					if score := ctrl.GetComplianceScore(); score > 0 {
-						fsum += score
-					}
-				}
-			}
-			fcount++
-		}
-		if fcount > 0 {
-			opap.Report.SummaryDetails.Frameworks[i].ComplianceScore = fsum / float32(fcount)
-		} else {
-			opap.Report.SummaryDetails.Frameworks[i].ComplianceScore = 0
-		}
+		controls := opap.Report.SummaryDetails.Frameworks[i].Controls
+		opap.Report.SummaryDetails.Frameworks[i].ComplianceScore = cautils.MeanScore(controlIDs(controls), scored(controls))
 	}
 }
 

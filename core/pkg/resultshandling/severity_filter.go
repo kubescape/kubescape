@@ -104,32 +104,27 @@ func recomputeSummaryDetails(sessionObj *cautils.OPASessionObj) {
 		return 0
 	}
 
-	var complianceSum float32
-	count := 0
-	for id, ctrl := range summary.Controls {
-		complianceSum += scored(id, &ctrl)
-		count++
+	ids := make([]string, 0, len(summary.Controls))
+	for id := range summary.Controls {
+		ids = append(ids, id)
 	}
-	if count > 0 {
-		summary.ComplianceScore = complianceSum / float32(count)
-	} else {
-		summary.ComplianceScore = 0
-	}
+	summary.ComplianceScore = cautils.MeanScore(ids, func(id string) float32 {
+		ctrl := summary.Controls[id]
+		return scored(id, &ctrl)
+	})
 
 	for i := range summary.Frameworks {
-		var fSum float32
-		fCount := 0
-		for id, ctrl := range summary.Frameworks[i].Controls {
+		controls := summary.Frameworks[i].Controls
+		fIDs := make([]string, 0, len(controls))
+		for id := range controls {
 			if _, ok := summary.Controls[id]; ok {
-				fSum += scored(id, &ctrl)
-				fCount++
+				fIDs = append(fIDs, id)
 			}
 		}
-		if fCount > 0 {
-			summary.Frameworks[i].ComplianceScore = fSum / float32(fCount)
-		} else {
-			summary.Frameworks[i].ComplianceScore = 0
-		}
+		summary.Frameworks[i].ComplianceScore = cautils.MeanScore(fIDs, func(id string) float32 {
+			ctrl := controls[id]
+			return scored(id, &ctrl)
+		})
 	}
 
 	summary.ControlsSeverityCounters = reportsummary.SeverityCounters{}
