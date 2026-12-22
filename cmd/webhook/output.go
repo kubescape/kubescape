@@ -213,10 +213,12 @@ func resolveEffectiveWebhookOutputPath(outputFile string) (string, error) {
 			continue
 		}
 		if isNotExistError(err) {
-			if hasPathSegments(segments[i+1:]) {
+			if i < len(segments)-1 || endsWithPathSeparator(rest) {
 				// A dangling symlink with more path after it: where the output
 				// lands depends on directories MkdirAll would create through it,
 				// so the destination cannot be checked before writing (#7062).
+				// A trailing "." or separator counts too: MkdirAll still walks
+				// through the link for "link/" and "link/." (#7082).
 				return "", fmt.Errorf("%w: %q goes through %q", errUnresolvedOutputSymlink, outputFile, candidate)
 			}
 			return candidate, nil
@@ -230,13 +232,8 @@ func resolveEffectiveWebhookOutputPath(outputFile string) (string, error) {
 // through a symlink whose target does not exist yet.
 var errUnresolvedOutputSymlink = errors.New("output path continues through a symlink whose target does not exist")
 
-func hasPathSegments(segments []string) bool {
-	for _, seg := range segments {
-		if seg != "" && seg != "." {
-			return true
-		}
-	}
-	return false
+func endsWithPathSeparator(path string) bool {
+	return path != "" && isPathSeparatorRune(rune(path[len(path)-1]))
 }
 
 func resolveWebhookBaseAnchor(outputFile string) (string, string, error) {
