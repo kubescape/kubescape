@@ -306,7 +306,7 @@ These examples send a service-account token in `$TOKEN`; see [API authentication
 ### Basic Scan (Async)
 
 ```bash
-# 1. Trigger scan
+# 1. Trigger scan, and save the "id" from the response as SCAN_ID
 curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/scan \
   -H "Content-Type: application/json" \
   -d '{"targetType": "framework", "targetNames": ["nsa"]}'
@@ -314,8 +314,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/scan \
 # 2. Check status
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/status
 
-# 3. Get results
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/results -o results.json
+# 3. Get results, using the ID from step 1
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID" -o results.json
 ```
 
 ### Synchronous Scan
