@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"unicode/utf16"
 
@@ -78,6 +80,12 @@ func TestDirectoryScanStillRejectsOtherArrays(t *testing.T) {
 		"manifest with report field": `[{"kind":"Pod","check_name":"pss/x","engine_name":"kubescape"}]`,
 		"report followed by a manifest": savedGitLabReport + `
 {"apiVersion":"v1","kind":"Pod","metadata":{"name":"web"}}`,
+		"report followed by an array":         savedGitLabReport + "[]",
+		"report followed by text":             savedGitLabReport + "x",
+		"empty report followed by a manifest": `[] {"apiVersion":"v1","kind":"Pod","metadata":{"name":"web"}}`,
+		"report that is not closed":           strings.TrimSuffix(savedGitLabReport, "]"),
+		"report entry followed by a manifest": strings.TrimSuffix(savedGitLabReport, "]") + `,{"apiVersion":"v1","kind":"Pod"}]`,
+		"empty report with a second bracket":  "[]]",
 	}
 	for name, array := range arrays {
 		t.Run(name, func(t *testing.T) {
@@ -88,6 +96,24 @@ func TestDirectoryScanStillRejectsOtherArrays(t *testing.T) {
 			assert.False(t, IsJSONReportFile(path))
 			_, err := ParseLocalWorkloadSources([]string{dir})
 			assert.Error(t, err)
+		})
+	}
+}
+
+// Deciding that a large array is not a report must not decode all of it: a
+// million short entries take hundreds of megabytes once decoded.
+func TestLargeArrayIsRejectedAtItsFirstEntry(t *testing.T) {
+	for name, entry := range map[string]string{"numbers": "0", "empty objects": "{}"} {
+		t.Run(name, func(t *testing.T) {
+			array := []byte("[" + strings.Repeat(entry+",", 1_000_000) + entry + "]")
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			isReport := isJSONReport(array)
+			runtime.ReadMemStats(&after)
+
+			assert.False(t, isReport)
+			assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "bytes allocated")
 		})
 	}
 }

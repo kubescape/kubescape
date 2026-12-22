@@ -278,23 +278,36 @@ func isJSONReport(data []byte) bool {
 // pss: a JSON array in which every entry is a PSS issue that kubescape
 // reported. A scan without violations writes an empty array. Reports of other
 // tools, and arrays holding anything that looks like a manifest, are not one.
+//
+// Entries are decoded one at a time up to the first that does not match: the
+// input is not known to be a report yet, and decoding all of a large array of
+// short entries takes many times its size in memory.
 func isGitLabReport(data []byte) bool {
-	var issues []struct {
-		Kind       json.RawMessage `json:"kind"`
-		APIVersion json.RawMessage `json:"apiVersion"`
-		CheckName  string          `json:"check_name"`
-		EngineName string          `json:"engine_name"`
-	}
-	if err := json.Unmarshal(data, &issues); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
 		return false
 	}
-	for _, issue := range issues {
+	for decoder.More() {
+		var issue struct {
+			Kind       json.RawMessage `json:"kind"`
+			APIVersion json.RawMessage `json:"apiVersion"`
+			CheckName  string          `json:"check_name"`
+			EngineName string          `json:"engine_name"`
+		}
+		if err := decoder.Decode(&issue); err != nil {
+			return false
+		}
 		if issue.Kind != nil || issue.APIVersion != nil ||
 			issue.EngineName != GitLabReportEngine || !strings.HasPrefix(issue.CheckName, GitLabReportCheckPrefix) {
 			return false
 		}
 	}
-	return true
+	// The array must be closed and be all the file holds.
+	if _, err := decoder.Token(); err != nil {
+		return false
+	}
+	_, err := decoder.Token()
+	return err == io.EOF
 }
 
 // parseFile reads a single file and extracts all YAML/JSON documents from it,
