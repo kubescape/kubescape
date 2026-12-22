@@ -1399,6 +1399,17 @@ func reportedSource(opaSessionObj *cautils.OPASessionObj, resourceID string) rep
 	return source
 }
 
+// RBACSubjectLocation is rbacSubjectPaths for other packages: for an RBAC
+// subject, the document index of its binding and the given paths rewritten to
+// point into that document, the subject's own entry first. ok is false for any
+// other resource. The language server uses it to place a subject's diagnostic.
+func RBACSubjectLocation(opaSessionObj *cautils.OPASessionObj, resourceID string, paths []string) (docIndex int, bindingPaths []string, ok bool) {
+	if opaSessionObj == nil {
+		return 0, nil, false
+	}
+	return rbacSubjectPaths(opaSessionObj, resourceID, paths)
+}
+
 // rbacSubjectPaths returns the binding's document and the subject's paths inside
 // it. A subject's paths are written as relatedObjects[i].<path>, and only the
 // binding's can be resolved in the binding's document. The subject's own entry
