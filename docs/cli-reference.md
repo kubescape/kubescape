@@ -2671,15 +2671,12 @@ kubescape completion fish > ~/.config/fish/completions/kubescape.fish
 
 ## Environment Variables
 
-Kubescape respects the following environment variables:
+Kubescape respects the following environment variables (the HTTP server reads [more of its own](../httphandler/README.md#environment-variables)):
 
 | Variable | Description |
 |----------|-------------|
-| `KS_ACCOUNT` | Default account ID |
+| `KS_ACCOUNT_ID` | Default account ID |
 | `KS_CACHE_DIR` | Cache directory path |
-| `KS_EXCLUDE_NAMESPACES` | Default namespaces to exclude |
-| `KS_INCLUDE_NAMESPACES` | Default namespaces to include |
-| `KS_FORMAT` | Default output format |
 | `KS_LOGGER` | Log level |
 | `KS_LOGGER_NAME` | Logger name |
 | `KS_SKIP_UPDATE_CHECK` | Set to `true` to skip the version check that `scan` and `version` send to `version-check.ks-services.co` (see [Actors and actions](architecture.md#actors-and-actions) for what it sends). `update` checks regardless, since checking for a release is what it is for. `KUBESCAPE_SKIP_UPDATE_CHECK` is the deprecated name |

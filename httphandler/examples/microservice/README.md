@@ -162,7 +162,7 @@ Configure the microservice using environment variables in your deployment:
 
 | Variable | Description |
 |----------|-------------|
-| `KS_ACCOUNT` | Default account ID |
+| `KS_ACCOUNT_ID` | Default account ID |
 | `KS_EXCLUDE_NAMESPACES` | Default namespaces to exclude |
 | `KS_INCLUDE_NAMESPACES` | Default namespaces to include |
 | `KS_FORMAT` | Default output format |
