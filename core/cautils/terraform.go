@@ -4,11 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"strings"
-	"syscall"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -16,6 +13,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/zclconf/go-cty/cty"
@@ -34,71 +32,11 @@ var (
 	ErrTerraformFileTooLarge = errors.New("terraform file exceeds maximum size limit")
 )
 
-// openTerraformFile opens path for reading and rejects anything but a regular file.
-// A pre-open stat check prevents opening device nodes (e.g. tape or character devices).
-// O_NONBLOCK keeps opening a FIFO from waiting for a writer, and descriptor-based
-// validation ensures a path swapped after stat cannot slip past.
-func openTerraformFile(path string) (*os.File, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, os.ErrNotExist
-	}
-	cleaned := filepath.Clean(path)
-	statInfo, err := os.Stat(cleaned)
-	if err != nil {
-		return nil, err
-	}
-	if statInfo.IsDir() {
-		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrTerraformFileNotRegular)
-	}
-	if !statInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %q", ErrTerraformFileNotRegular, path)
-	}
-
-	file, err := os.OpenFile(cleaned, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, err
-	}
-	if info.IsDir() {
-		file.Close()
-		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrTerraformFileNotRegular)
-	}
-	if !info.Mode().IsRegular() {
-		file.Close()
-		return nil, fmt.Errorf("%w: %q", ErrTerraformFileNotRegular, path)
-	}
-	return file, nil
-}
-
 // readTerraformFile returns the contents of the Terraform file at path, reading at most
 // getMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE, defaulting to
 // DefaultMaxFileSize) so that reading remains bounded.
 func readTerraformFile(path string) ([]byte, error) {
-	file, err := openTerraformFile(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	limit := getMaxFileSize()
-
-	info, err := file.Stat()
-	if err == nil && info.Size() > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrTerraformFileTooLarge, path, limit)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrTerraformFileTooLarge, path, limit)
-	}
-	return data, nil
+	return filesizelimit.ReadBoundedFile(path, ErrTerraformFileNotRegular, ErrTerraformFileTooLarge)
 }
 
 func isTerraformDirectory(path string) bool {
