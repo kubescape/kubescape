@@ -332,7 +332,7 @@ func truncateUTF8(value string, maxBytes int) string {
 	}
 	const suffix = "…"
 	limit := maxBytes - len(suffix)
-	if limit <= 0 {
+	if limit < 0 {
 		// A 1- or 2-byte budget cannot fit the suffix, and slicing a
 		// multi-byte rune must not leave invalid UTF-8 behind.
 		return strings.ToValidUTF8(value[:maxBytes], "")

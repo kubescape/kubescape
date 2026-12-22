@@ -187,6 +187,8 @@ func TestTruncateUTF8RespectsByteBudget(t *testing.T) {
 			assert.Equal(t, value, got, "maxBytes=%d", maxBytes)
 		}
 	}
+	assert.Equal(t, "…", truncateUTF8("日本語αβγ", 3))
+	assert.Equal(t, "日…", truncateUTF8("日本語αβγ", 6))
 }
 
 func TestWriteAttackScenarioJSONPreservesReportContract(t *testing.T) {
