@@ -253,7 +253,7 @@ Delete cached scan results.
 | `includeNamespaces` | []string | Namespaces to include in scan |
 | `useCachedArtifacts` | bool | Use cached artifacts (offline mode) |
 | `keepLocal` | bool | Don't submit results to backend |
-| `targetType` | string | `"framework"` or `"control"` |
+| `targetType` | string | `"framework"` (default) or `"control"` |
 | `targetNames` | []string | Frameworks/controls to scan |
 
 `excludeControls` uses the existing CLI `--exclude-controls` filter. An absent,

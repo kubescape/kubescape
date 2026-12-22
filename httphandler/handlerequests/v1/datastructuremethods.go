@@ -104,6 +104,13 @@ func ToScanInfo(scanRequest *utilsmetav1.PostScanRequest) (*cautils.ScanInfo, []
 }
 
 func setTargetInScanInfo(scanRequest *utilsmetav1.PostScanRequest, scanInfo *cautils.ScanInfo) []cautils.PolicyIdentifier {
+	// targetType defaults to "framework", as the API documents, so that
+	// targetNames sent without a targetType are scanned and not ignored.
+	// Blank names select nothing, so a request with only blank names still
+	// scans all frameworks.
+	if scanRequest.TargetType == "" && slices.ContainsFunc(scanRequest.TargetNames, func(e string) bool { return strings.TrimSpace(e) != "" }) {
+		scanRequest.TargetType = apisv1.KindFramework
+	}
 	if scanRequest.TargetType != "" && len(scanRequest.TargetNames) > 0 {
 		if strings.EqualFold(string(scanRequest.TargetType), string(apisv1.KindFramework)) {
 			scanRequest.TargetType = apisv1.KindFramework

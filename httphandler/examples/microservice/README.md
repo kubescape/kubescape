@@ -140,7 +140,7 @@ curl --request DELETE "http://127.0.0.1:8080/v1/results?all=true"
 |-------|------|-------------|
 | `account` | string | Kubescape SaaS account ID (optional) |
 | `accessKey` | string | Kubescape SaaS access key (optional) |
-| `targetType` | string | `"framework"` or `"control"` |
+| `targetType` | string | `"framework"` (default) or `"control"` |
 | `targetNames` | array | List of frameworks/controls to scan |
 | `excludedNamespaces` | array | Namespaces to exclude |
 | `includeNamespaces` | array | Namespaces to include |
