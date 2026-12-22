@@ -2363,7 +2363,8 @@ kubescape vap create-policy-binding [flags]
 | Flag | Description | Required |
 |------|-------------|----------|
 | `-n, --name <name>` | Binding name | Yes |
-| `-p, --policy <id>` | Policy/control ID | Yes |
+| `-c, --control <id>` | Kubescape control ID, e.g. `C-0057`; finds the policy the library installed for it | One of `--control` or `--policy` |
+| `-p, --policy <name>` | Exact name of an installed ValidatingAdmissionPolicy, e.g. `kubescape-c-0057-privileged-container-denied`. Not a control ID: a binding to a name no policy has enforces nothing | One of `--control` or `--policy` |
 | `--namespace <ns>` | Namespace selector (repeatable) | No |
 | `--resource-rule <group/version/resource>` | Restrict the binding to a group/version/resource the policy already matches, e.g. `apps/v1/deployments` or `/v1/pods` (repeatable). Omit to bind everything the policy matches | No |
 | `--label <k=v>` | Label selector (repeatable) | No |
@@ -2379,7 +2380,7 @@ kubescape vap deploy-library | kubectl apply -f -
 # Create binding
 kubescape vap create-policy-binding \
   --name deny-privileged \
-  --policy c-0057 \
+  --control C-0057 \
   --namespace production \
   --action Deny | kubectl apply -f -
 ```
