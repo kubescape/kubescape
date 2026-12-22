@@ -184,7 +184,7 @@ A workload's filtered report (`list_vulnerability_manifests` with `level: worklo
 | `include_details` | boolean | No | Add `description`, `cvss`, `urls`, `advisories` and `data_source` to each entry (default: `false`) |
 | `limit` | number | No | Entries per page, 1–500 (default: `100`) |
 | `offset` | number | No | Entries to skip; pass the previous `next_offset` (default: `0`) |
-| `object_version` | string | No | The `object_version` from a previous page. If the manifest changed since, for example after a rescan, the tool returns `OBJECT_CHANGED` instead of mixing versions; start again from `offset: 0` |
+| `object_version` | string | No | The `object_version` from a previous page. If the manifest changed since, for example after a rescan, the tool returns `OBJECT_CHANGED` instead of mixing versions; to restart, call again with `offset: 0` and omit `object_version`, then use the `object_version` returned by the new first page |
 
 **Example Response:**
 ```json
@@ -228,7 +228,7 @@ Get detailed information about a specific CVE in a manifest, including affected 
 | `cve_id` | string | Yes | CVE identifier (e.g., `"CVE-2023-12345"`) |
 | `limit` | number | No | Matches per page, 1–100 (default: `20`) |
 | `offset` | number | No | Matches to skip; pass the previous `next_offset` (default: `0`) |
-| `object_version` | string | No | The `object_version` from a previous page. If the manifest changed since, for example after a rescan, the tool returns `OBJECT_CHANGED` instead of mixing versions; start again from `offset: 0` |
+| `object_version` | string | No | The `object_version` from a previous page. If the manifest changed since, for example after a rescan, the tool returns `OBJECT_CHANGED` instead of mixing versions; to restart, call again with `offset: 0` and omit `object_version`, then use the `object_version` returned by the new first page |
 
 #### `analyze_vulnerability_exposure`
 
