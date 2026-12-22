@@ -1,0 +1,362 @@
+package fixhandler
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/opa-utils/reporthandling"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
+)
+
+// An umbrella chart renders its own templates and its dependencies'
+// templates in one release. Helm provenance records each template relative to
+// the chart that owns it, and the values for a dependency are read from the
+// parent's values under the dependency's key. These tests cover exporting
+// --output-helm-values for such a chart.
+
+// privilegedDeployment is a template whose container's privileged flag comes
+// from .Values.securityContext.privileged. extra is inserted before the
+// container list, for conditionals and helper calls.
+func privilegedDeployment(name, extra string) string {
+	return `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ` + name + `
+spec:
+  template:
+    spec:
+` + extra + `      containers:
+        - name: app
+          image: nginx
+          securityContext:
+            privileged: {{ .Values.securityContext.privileged }}
+`
+}
+
+// writeChartFiles writes files (slash-separated paths relative to dir).
+func writeChartFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		path := filepath.Join(dir, filepath.FromSlash(rel))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+	}
+}
+
+const (
+	parentChartYAML = "apiVersion: v2\nname: shop\nversion: 0.1.0\ndependencies:\n  - name: worker\n    version: 0.1.0\n"
+	workerChartYAML = "apiVersion: v2\nname: worker\nversion: 0.1.0\n"
+)
+
+func deploymentResource(name string) *reporthandling.Resource {
+	return &reporthandling.Resource{Object: map[string]interface{}{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]interface{}{"name": name},
+	}}
+}
+
+// privilegedSuggestion is the suggestion fix builds for a privileged
+// container in the Deployment name, rendered from templateFile in scope.
+func privilegedSuggestion(chart, scope, templateFile, name string) HelmFixSuggestion {
+	return HelmFixSuggestion{
+		ChartPath:    chart,
+		ChartName:    "shop",
+		Resource:     deploymentResource(name),
+		TemplateFile: templateFile,
+		ValuesScope:  scope,
+		ValuesPaths:  []string{"securityContext.privileged"},
+		FixPaths:     []armotypes.FixPath{{Path: "spec.template.spec.containers[0].securityContext.privileged", Value: "false"}},
+	}
+}
+
+func readValuesFile(t *testing.T, path string) map[string]interface{} {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var parsed map[string]interface{}
+	require.NoError(t, yaml.Unmarshal(content, &parsed), "%s", content)
+	return parsed
+}
+
+// umbrellaChart has a privileged Deployment in the parent chart and one in
+// its worker dependency, each reading .Values.securityContext.privileged in
+// its own chart.
+func umbrellaChart(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeChartFiles(t, dir, map[string]string{
+		"Chart.yaml":                           parentChartYAML,
+		"values.yaml":                          "securityContext:\n  privileged: true\nworker:\n  securityContext:\n    privileged: true\n",
+		"templates/web.yaml":                   privilegedDeployment("web", ""),
+		"charts/worker/Chart.yaml":             workerChartYAML,
+		"charts/worker/values.yaml":            "securityContext:\n  privileged: false\n",
+		"charts/worker/templates/worker.yaml":  privilegedDeployment(`{{ include "worker.fullname" . }}`, ""),
+		"charts/worker/templates/_helpers.tpl": "{{- define \"worker.fullname\" -}}\nworker\n{{- end -}}\n",
+	})
+	return dir
+}
+
+func TestWriteHelmValuesFile_ParentAndDependencyShareOneFile(t *testing.T) {
+	chart := umbrellaChart(t)
+	web := privilegedSuggestion(chart, "", "templates/web.yaml", "web")
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
+
+	// Both orders: the combined render must not depend on which suggestion
+	// comes first.
+	for name, suggestions := range map[string][]HelmFixSuggestion{
+		"parent first":     {web, worker},
+		"dependency first": {worker, web},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "values.yaml")
+			require.NoError(t, WriteHelmValuesFile(suggestions, out, false))
+			assert.Equal(t, map[string]interface{}{
+				"securityContext": map[string]interface{}{"privileged": false},
+				"worker": map[string]interface{}{
+					"securityContext": map[string]interface{}{"privileged": false},
+				},
+			}, readValuesFile(t, out))
+		})
+	}
+}
+
+// The written file must actually fix both workloads when the parent release
+// is rendered with it, which is how the user applies it (helm ... -f file).
+func TestWriteHelmValuesFile_ParentAndDependencyFileFixesTheRelease(t *testing.T) {
+	chart := umbrellaChart(t)
+	web := privilegedSuggestion(chart, "", "templates/web.yaml", "web")
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
+	out := filepath.Join(t.TempDir(), "values.yaml")
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{web, worker}, out, false))
+
+	root := web
+	root.HelmValueOptions.ValueFiles = []string{out}
+	rendered, err := renderChartWithOverrides(root, nil)
+	require.NoError(t, err)
+	for _, s := range []HelmFixSuggestion{web, worker} {
+		obj, err := findRenderedResource(rendered, s)
+		require.NoError(t, err)
+		got, ok := lookupYAMLPath(obj, "spec.template.spec.containers[0].securityContext.privileged")
+		require.True(t, ok)
+		assert.Equal(t, false, got, "%s must render unprivileged with the written file", s.Resource.GetName())
+	}
+}
+
+// A root key and a dependency key with the same local name are different
+// values: one may verify while the other does not, and only the one that
+// verifies is written.
+func TestWriteHelmValuesFile_ParentAndDependencyKeysWithTheSameLocalNameStayApart(t *testing.T) {
+	chart := umbrellaChart(t)
+	// The worker template no longer reads the key, so setting it cannot fix
+	// the worker; the parent key still fixes web.
+	writeChartFiles(t, chart, map[string]string{
+		"charts/worker/templates/worker.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: nginx
+          securityContext:
+            privileged: true
+`,
+	})
+	web := privilegedSuggestion(chart, "", "templates/web.yaml", "web")
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
+	out := filepath.Join(t.TempDir(), "values.yaml")
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{worker, web}, out, false))
+	assert.Equal(t, map[string]interface{}{
+		"securityContext": map[string]interface{}{"privileged": false},
+	}, readValuesFile(t, out))
+}
+
+// A chart with no templates of its own, only dependencies, is the common
+// umbrella layout. Provenance names the dependency's template relative to
+// the dependency ("templates/worker.yaml"), so it must be read there.
+func TestWriteHelmValuesFile_ReadsTheDependencyTemplateInItsOwnChart(t *testing.T) {
+	chart := t.TempDir()
+	writeChartFiles(t, chart, map[string]string{
+		"Chart.yaml":                          parentChartYAML,
+		"values.yaml":                         "worker:\n  securityContext:\n    privileged: true\n",
+		"charts/worker/Chart.yaml":            workerChartYAML,
+		"charts/worker/values.yaml":           "securityContext:\n  privileged: false\n",
+		"charts/worker/templates/worker.yaml": privilegedDeployment("worker", ""),
+	})
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
+	out := filepath.Join(t.TempDir(), "values.yaml")
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{worker}, out, false))
+	assert.Equal(t, map[string]interface{}{
+		"worker": map[string]interface{}{
+			"securityContext": map[string]interface{}{"privileged": false},
+		},
+	}, readValuesFile(t, out))
+}
+
+// When the parent has a template with the same file name as the dependency's
+// (templates/deployment.yaml in both is typical), the dependency's template
+// must be inspected, not the parent's.
+func TestWriteHelmValuesFile_InspectsTheDependencyTemplateNotTheParents(t *testing.T) {
+	chart := t.TempDir()
+	writeChartFiles(t, chart, map[string]string{
+		"Chart.yaml":  parentChartYAML,
+		"values.yaml": "securityContext:\n  privileged: false\nworker:\n  securityContext:\n    privileged: true\n",
+		// The parent's own template branches on a value nobody set; it has
+		// nothing to do with the worker.
+		"templates/deployment.yaml":               privilegedDeployment("web", "{{- if .Values.debug }}\n      hostPID: true\n{{- end }}\n"),
+		"charts/worker/Chart.yaml":                workerChartYAML,
+		"charts/worker/values.yaml":               "securityContext:\n  privileged: false\n",
+		"charts/worker/templates/deployment.yaml": privilegedDeployment("worker", ""),
+	})
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/deployment.yaml", "worker")
+	out := filepath.Join(t.TempDir(), "values.yaml")
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{worker}, out, false))
+	assert.Equal(t, map[string]interface{}{
+		"worker": map[string]interface{}{
+			"securityContext": map[string]interface{}{"privileged": false},
+		},
+	}, readValuesFile(t, out))
+}
+
+// The other direction: a conditional in the dependency's own template must
+// still be found and refused, even when the parent's same-named template has
+// none.
+func TestWriteHelmValuesFile_StillRefusesAnUnestablishedBranchInTheDependencyTemplate(t *testing.T) {
+	chart := t.TempDir()
+	writeChartFiles(t, chart, map[string]string{
+		"Chart.yaml":                              parentChartYAML,
+		"values.yaml":                             "securityContext:\n  privileged: false\nworker:\n  securityContext:\n    privileged: true\n",
+		"templates/deployment.yaml":               privilegedDeployment("web", ""),
+		"charts/worker/Chart.yaml":                workerChartYAML,
+		"charts/worker/values.yaml":               "securityContext:\n  privileged: false\n",
+		"charts/worker/templates/deployment.yaml": privilegedDeployment("worker", "{{- if .Values.debug }}\n      hostPID: true\n{{- end }}\n"),
+	})
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/deployment.yaml", "worker")
+	out := filepath.Join(t.TempDir(), "values.yaml")
+	err := WriteHelmValuesFile([]HelmFixSuggestion{worker}, out, false)
+	require.ErrorContains(t, err, ".Values.worker.debug")
+	require.ErrorContains(t, err, `"charts/worker/templates/deployment.yaml"`)
+	_, statErr := os.Stat(out)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+}
+
+// A dependency template that includes its own named template (the
+// "<chart>.fullname" helper every generated chart has) must be inspectable:
+// Helm shares named templates across the parent and its dependencies.
+func TestWriteHelmValuesFile_DependencyTemplateMayIncludeItsOwnHelper(t *testing.T) {
+	chart := t.TempDir()
+	writeChartFiles(t, chart, map[string]string{
+		"Chart.yaml":                           parentChartYAML,
+		"values.yaml":                          "worker:\n  securityContext:\n    privileged: true\n",
+		"charts/worker/Chart.yaml":             workerChartYAML,
+		"charts/worker/values.yaml":            "securityContext:\n  privileged: false\n",
+		"charts/worker/templates/worker.yaml":  privilegedDeployment(`{{ include "worker.fullname" . }}`, ""),
+		"charts/worker/templates/_helpers.tpl": "{{- define \"worker.fullname\" -}}\nworker\n{{- end -}}\n",
+	})
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
+	out := filepath.Join(t.TempDir(), "values.yaml")
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{worker}, out, false))
+	assert.Equal(t, map[string]interface{}{
+		"worker": map[string]interface{}{
+			"securityContext": map[string]interface{}{"privileged": false},
+		},
+	}, readValuesFile(t, out))
+}
+
+// A helper whose condition reads a value nobody set is still refused when it
+// is defined in a dependency.
+func TestWriteHelmValuesFile_StillRefusesADependencyHelperOnAnUnestablishedValue(t *testing.T) {
+	chart := t.TempDir()
+	writeChartFiles(t, chart, map[string]string{
+		"Chart.yaml":                           parentChartYAML,
+		"values.yaml":                          "worker:\n  securityContext:\n    privileged: true\n",
+		"charts/worker/Chart.yaml":             workerChartYAML,
+		"charts/worker/values.yaml":            "securityContext:\n  privileged: false\n",
+		"charts/worker/templates/worker.yaml":  privilegedDeployment("worker", "{{- if include \"worker.hostPID\" . }}\n      hostPID: true\n{{- end }}\n"),
+		"charts/worker/templates/_helpers.tpl": "{{- define \"worker.hostPID\" -}}\n{{ .Values.debug }}\n{{- end -}}\n",
+	})
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
+	out := filepath.Join(t.TempDir(), "values.yaml")
+	err := WriteHelmValuesFile([]HelmFixSuggestion{worker}, out, false)
+	require.ErrorContains(t, err, "indirect lookup or helper call")
+	_, statErr := os.Stat(out)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+}
+
+func TestWriteHelmValuesFile_StillRefusesTwoChartRoots(t *testing.T) {
+	first := umbrellaChart(t)
+	second := umbrellaChart(t)
+	out := filepath.Join(t.TempDir(), "values.yaml")
+	err := WriteHelmValuesFile([]HelmFixSuggestion{
+		privilegedSuggestion(first, "", "templates/web.yaml", "web"),
+		privilegedSuggestion(second, "charts/worker", "templates/worker.yaml", "worker"),
+	}, out, false)
+	require.ErrorContains(t, err, "more than one chart")
+	_, statErr := os.Stat(out)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+}
+
+func TestWriteHelmValuesFile_RefusesAScopeOutsideTheChartsTree(t *testing.T) {
+	chart := umbrellaChart(t)
+	for _, scope := range []string{"charts/../..", "charts/worker/..", "../worker", "charts", "charts/worker/templates", `charts/..\..`} {
+		t.Run(scope, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "values.yaml")
+			err := WriteHelmValuesFile([]HelmFixSuggestion{privilegedSuggestion(chart, scope, "templates/worker.yaml", "worker")}, out, false)
+			require.ErrorContains(t, err, "not a charts/<name> path")
+			_, statErr := os.Stat(out)
+			require.ErrorIs(t, statErr, os.ErrNotExist)
+		})
+	}
+}
+
+func TestChartTemplateHelpers_IncludesDependencyHelpers(t *testing.T) {
+	chart := t.TempDir()
+	writeChartFiles(t, chart, map[string]string{
+		"templates/_helpers.tpl":                          `{{- define "shop.name" -}}shop{{- end -}}`,
+		"charts/worker/templates/_helpers.tpl":            `{{- define "worker.name" -}}worker{{- end -}}`,
+		"charts/worker/charts/cache/templates/_cache.tpl": `{{- define "cache.name" -}}cache{{- end -}}`,
+		"charts/worker/templates/sub/_more.tpl":           `{{- define "worker.more" -}}more{{- end -}}`,
+	})
+	helpers := chartTemplateHelpers(chart)
+	assert.Equal(t, "shop", helpers["shop.name"])
+	assert.Equal(t, "worker", helpers["worker.name"])
+	assert.Equal(t, "cache", helpers["cache.name"])
+	assert.Equal(t, "more", helpers["worker.more"])
+}
+
+// Helm parses templates from the deepest path to the shallowest, and at equal
+// depth in reverse lexical order; a later definition replaces an earlier one.
+func TestChartTemplateHelpers_KeepsTheDefinitionHelmKeeps(t *testing.T) {
+	chart := t.TempDir()
+	writeChartFiles(t, chart, map[string]string{
+		"templates/_helpers.tpl":               `{{- define "common.labels" -}}parent{{- end -}}{{- define "common.tie" -}}parent-b{{- end -}}`,
+		"templates/_a.tpl":                     `{{- define "common.tie" -}}parent-a{{- end -}}`,
+		"templates/sub/_deeper.tpl":            `{{- define "common.labels" -}}parent-deeper{{- end -}}`,
+		"charts/worker/templates/_helpers.tpl": `{{- define "common.labels" -}}worker{{- end -}}{{- define "dep.tie" -}}worker{{- end -}}`,
+		"charts/api/templates/_helpers.tpl":    `{{- define "dep.tie" -}}api{{- end -}}`,
+	})
+	helpers := chartTemplateHelpers(chart)
+	assert.Equal(t, "parent", helpers["common.labels"], "the shallowest file wins")
+	assert.Equal(t, "parent-a", helpers["common.tie"], "at equal depth the lexically smallest path wins")
+	assert.Equal(t, "api", helpers["dep.tie"], "the same rule applies between dependencies")
+}
+
+func TestChartTemplateHelpers_OnlyReadsTemplateDirectories(t *testing.T) {
+	chart := t.TempDir()
+	writeChartFiles(t, chart, map[string]string{
+		"files/_x.tpl":                    `{{- define "x" -}}files{{- end -}}`,
+		"ci/_x.tpl":                       `{{- define "ci" -}}ci{{- end -}}`,
+		"charts/worker/files/_y.tpl":      `{{- define "y" -}}files{{- end -}}`,
+		"charts/worker/templates/_ok.tpl": `{{- define "ok" -}}ok{{- end -}}`,
+		"charts/worker/charts/_stray.tpl": `{{- define "stray" -}}stray{{- end -}}`,
+		"charts/_stray.tpl":               `{{- define "stray2" -}}stray{{- end -}}`,
+	})
+	assert.Equal(t, map[string]string{"ok": "ok"}, chartTemplateHelpers(chart))
+}

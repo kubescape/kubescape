@@ -89,9 +89,10 @@ type HelmFixSuggestion struct {
 	FixPaths     []armotypes.FixPath // rule-suggested rendered-YAML edits, for the user to translate into values.yaml
 	// ValuesScope is the chart-relative scope a correlated values key belongs
 	// to: "" for the chart named by ChartPath, or a dependency path such as
-	// "charts/worker" when the template came from a subchart of it. A values
-	// file is written per scope; merging scopes into one root snippet would
-	// write dependency-local keys where the parent release never reads them.
+	// "charts/worker" when the template came from a subchart of it.
+	// TemplateFile is relative to this scope. In the values file a dependency
+	// key is nested under the dependency name, where the parent release
+	// passes it to the subchart, so every scope of one chart shares a file.
 	ValuesScope string
 
 	// FidelityProvenance establishes that Resource.Object is a complete, unredacted
