@@ -752,8 +752,13 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 
 	clonedRepo := cautils.GetClonedPath(path, cloneDepth)
 	if clonedRepo != "" {
-		// if the repo was cloned, add the workload path to the cloned repo
-		path = clonedRepo
+		// A cloned repository is read at the folder or file its URL names,
+		// such as .../tree/main/deploy, and at its root when the URL names none.
+		clonedInput, err := cautils.ClonedInputPath(path, cloneDepth)
+		if err != nil {
+			return "", nil, nil, nil, err
+		}
+		path = clonedInput
 	}
 
 	// Get repo root. A glob input is not a path on disk: anchor it at the

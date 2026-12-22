@@ -1,0 +1,130 @@
+package cautils
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// subPathOrigin creates a repository whose main branch has deploy/pod.yaml,
+// other/pod.yaml and top.yaml, plus the symlinks given as name: target. It
+// returns its directory and commit.
+func subPathOrigin(t *testing.T, symlinks map[string]string) (string, plumbing.Hash) {
+	t.Helper()
+	dir := t.TempDir()
+	origin, err := git.PlainInit(dir, false)
+	require.NoError(t, err)
+	worktree, err := origin.Worktree()
+	require.NoError(t, err)
+	for _, name := range []string{"deploy/pod.yaml", "other/pod.yaml", "top.yaml"} {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+		require.NoError(t, os.WriteFile(path, []byte("kind: Pod\n"), 0o600))
+		_, err := worktree.Add(name)
+		require.NoError(t, err)
+	}
+	for name, target := range symlinks {
+		require.NoError(t, os.Symlink(target, filepath.Join(dir, name)))
+		_, err := worktree.Add(name)
+		require.NoError(t, err)
+	}
+	signature := &object.Signature{Name: "test", Email: "test@example.com", When: time.Unix(1, 0)}
+	hash, err := worktree.Commit("add manifests", &git.CommitOptions{Author: signature, Committer: signature})
+	require.NoError(t, err)
+	require.NoError(t, origin.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("main"), hash)))
+	return dir, hash
+}
+
+func TestClonedInputPathFollowsTheURLPath(t *testing.T) {
+	originDir, commit := subPathOrigin(t, nil)
+
+	tests := []struct {
+		name    string
+		url     string
+		want    string // path inside the clone, "" for the clone itself
+		wantErr string
+	}{
+		{name: "GitHub folder", url: "https://github.com/kubescape/kubescape/tree/main/deploy", want: "deploy"},
+		{name: "GitHub folder with a trailing slash", url: "https://github.com/kubescape/kubescape/tree/main/deploy/", want: "deploy"},
+		{name: "GitHub file", url: "https://github.com/kubescape/kubescape/blob/main/deploy/pod.yaml", want: "deploy/pod.yaml"},
+		{name: "GitHub branch", url: "https://github.com/kubescape/kubescape/tree/main"},
+		{name: "GitHub repository", url: "https://github.com/kubescape/kubescape"},
+		{name: "GitHub commit", url: "https://github.com/kubescape/kubescape/commit/" + commit.String()},
+		{name: "GitLab folder", url: "https://gitlab.com/kubescape/kubescape/-/tree/main/deploy", want: "deploy"},
+		{name: "Bitbucket folder", url: "https://bitbucket.org/kubescape/kubescape/src/main/deploy", want: "deploy"},
+		{name: "Azure DevOps folder", url: "https://dev.azure.com/kubescape/kubescape/_git/kubescape?path=/deploy&version=GBmain", want: "deploy"},
+		{name: "missing folder", url: "https://github.com/kubescape/kubescape/tree/main/missing", wantErr: "is not in the repository"},
+		{name: "folder outside the clone", url: "https://github.com/kubescape/kubescape/tree/main/deploy/../../outside", wantErr: "escapes"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetRepoWorkspaceState(t)
+			useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+				local := *options
+				local.URL, local.Auth = originDir, nil
+				return git.PlainClone(path, isBare, &local)
+			})
+
+			clonedDir, err := cloneRepo(context.Background(), authenticatedGitURL(t, tt.url), 1)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, ReleaseClonedRepo(tt.url, 1)) })
+
+			got, err := ClonedInputPath(tt.url, 1)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				assert.Equal(t, clonedDir, ignoreRoot(tt.url, 1), "the ignore root stays at the clone")
+				return
+			}
+			require.NoError(t, err)
+			want := filepath.Join(clonedDir, filepath.FromSlash(tt.want))
+			assert.Equal(t, want, got)
+
+			// The ignore file is read where the scan starts, as for a local input.
+			wantRoot := want
+			if filepath.Ext(want) == ".yaml" {
+				wantRoot = filepath.Dir(want)
+			}
+			assert.Equal(t, wantRoot, ignoreRoot(tt.url, 1))
+		})
+	}
+
+	t.Run("symlink out of the clone", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("creating symlinks needs extra rights on Windows")
+		}
+		// The parent of the clone exists, so only containment refuses it.
+		linkOrigin, _ := subPathOrigin(t, map[string]string{"escape": ".."})
+		resetRepoWorkspaceState(t)
+		useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+			local := *options
+			local.URL, local.Auth = linkOrigin, nil
+			return git.PlainClone(path, isBare, &local)
+		})
+
+		const url = "https://github.com/kubescape/kubescape/tree/main/escape"
+		_, err := cloneRepo(context.Background(), authenticatedGitURL(t, url), 1)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, ReleaseClonedRepo(url, 1)) })
+
+		_, err = ClonedInputPath(url, 1)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "escapes")
+	})
+
+	t.Run("URL that was not cloned", func(t *testing.T) {
+		resetRepoWorkspaceState(t)
+		got, err := ClonedInputPath("https://github.com/kubescape/kubescape/tree/main/deploy", 1)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+}

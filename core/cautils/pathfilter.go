@@ -491,6 +491,11 @@ func ignoreRoot(input string, depthOpt ...int) string {
 		return "."
 	}
 	if clonedRepo := GetClonedPath(input, depthOpt...); clonedRepo != "" {
+		// The folder or file the URL names, as the file loader reads it. The
+		// loader reports a path that is not in the clone.
+		if clonedInput, err := ClonedInputPath(input, depthOpt...); err == nil {
+			clonedRepo = clonedInput
+		}
 		input = clonedRepo
 	}
 	if isDir(input) {
