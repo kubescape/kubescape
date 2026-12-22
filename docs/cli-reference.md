@@ -1743,6 +1743,18 @@ pseudonym as the `metadata.name` of its Node. Under `--hide` an address or range
 becomes a text pseudonym such as `ip-<hash>`, which is not a valid IP address or
 CIDR, and `--encrypt` cannot keep the format either.
 
+With `--labels-to-copy`, `--hide` and `--encrypt` also cover the values of the
+copied labels wherever built-in kinds repeat them in resource objects:
+`metadata.labels` and pod template labels, `matchLabels` and the `In`/`NotIn`
+values of `matchExpressions` in any label selector (workload selectors, pod
+affinity, topology spread constraints, NetworkPolicy selectors), `nodeSelector`,
+StorageClass `allowedTopologies`, and the selector of a ReplicationController or
+a Service. Under `--hide` every copy of a value gets the same pseudonym, so
+selectors still match what they select. Label maps that only custom resources
+define, such as Istio `subsets[].labels`, and selectors written as strings are
+not covered. A report encrypted this way can only be decrypted by a
+`kubescape decrypt` that includes this coverage.
+
 > `--hide` replaces sensitive values with deterministic pseudonyms derived from an
 > unsalted hash of the original value. Values drawn from a small or guessable set —
 > such as common namespace names — can be recovered by hashing candidate values and
