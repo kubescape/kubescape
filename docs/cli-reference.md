@@ -1857,14 +1857,23 @@ Text that mentions the `ENC[AES256_GCM,` marker is kept as it is when a space,
 a line break or a quotation mark follows the marker, because `kubescape scan
 --encrypt` never writes one there. Decryption still fails if the text starts
 with a recognizable nonce, comma, and encrypted body, even if the value has
-spaces or line breaks or is missing its closing bracket. It also fails for a
-value that was cut off early, including when the short body ends with a closing
-bracket. With spaces next to the comma, an intact nonce must contain a digit,
-`+` or `/`, which preserves prose containing a long word before a comma. A
-nonce split by spaces or tabs can also match when it still has 16 base64
-characters and the comma directly joins it to a short base64 body. Without a
-complete authentication tag, plaintext with the same shape can be rejected
-and more heavily damaged values can be kept as text. Ciphertext directly
+line breaks or spaces around the comma or is missing its closing bracket. It
+also fails for a value that was cut off early, including when the short body
+ends with a closing bracket. With spaces next to the comma, an intact nonce
+must contain a digit, `+` or `/` or use the mixed casing of random base64;
+this preserves prose containing a long word before a comma without accepting a
+truncated ciphertext whose nonce happens to contain only letters. A nonce split by spaces or tabs
+can also match when it still has 16 base64 characters and the comma directly
+joins it to a short base64 body. Spaces between words after the comma are not
+removed, so prose such as `internationalize, localization teams publish
+updates` stays text, while ciphertext wrapped at spaces is still detected from
+its random-looking nonce. Without a complete authentication tag, plaintext
+with the same shape can be rejected and more heavily damaged values can be kept
+as text. A complete wrapped envelope ending in a closing bracket is always
+rejected, even when its nonce and body look like words after whitespace
+normalization. In particular, an all-letter nonce in a single case, or a
+camelCase-shaped nonce with up to four lower-to-upper case changes, can still
+read as a word when the value is truncated or unclosed. Ciphertext directly
 after the marker still fails decryption.
 These rules apply to fields the command does not restore. In a field it does
 restore, such as an error or reason in `scanCoverage`, text with the marker can
