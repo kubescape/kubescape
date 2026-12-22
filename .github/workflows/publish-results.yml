@@ -2,7 +2,7 @@
 #
 # The publisher is referenced by tag, not by commit SHA, on purpose: a
 # SHA-pinned call puts the SHA in the signing certificate instead of
-# refs/tags/v1, and the hub's identity check rejects it.
+# refs/tags/v2, and the hub's identity check rejects it.
 #
 # Never add a pull_request trigger. The job mints an OIDC token that the hub
 # trusts for this repository, and it must not run on code from a fork.
@@ -27,10 +27,7 @@ jobs:
       # Needed to authenticate to the hub with the job's OIDC token; the hub
       # must list this repository and ref as a trusted publisher.
       id-token: write
-      # Required by revanite-io/pvtr-publish-results@v1 (pinned to 0cbfef2) to
-      # upload SARIF security events until upstream releases a new tag.
-      security-events: write
-    uses: revanite-io/pvtr-publish-results/.github/workflows/publish.yml@v1
+    uses: revanite-io/pvtr-publish-results/.github/workflows/publish.yml@v2
     with:
       target: kubescape/kubescape@master
       license: CC0-1.0
