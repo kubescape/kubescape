@@ -44,17 +44,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: master
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Refresh embedded Kubernetes CVE feed
         id: refresh
+        timeout-minutes: 5
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          branch="chore/refresh-k8scveindex-feed"
           feed="core/pkg/k8scveindex/data/official-cve-feed.json"
+          expected_sha=$(git ls-remote --heads origin "refs/heads/${branch}" | awk '{print $1}')
           old_updated=$(jq -er '._kubernetes_io.updated_at' "$feed")
           old_items_hash=$(jq -cS '.items' "$feed" | sha256sum | awk '{print $1}')
 
@@ -79,6 +83,7 @@ jobs:
           fi
 
           echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "expected_sha=${expected_sha}" >> "$GITHUB_OUTPUT"
           echo "old_updated=${old_updated}" >> "$GITHUB_OUTPUT"
           echo "new_updated=${new_updated}" >> "$GITHUB_OUTPUT"
       - name: Verify refreshed feed
@@ -90,6 +95,7 @@ jobs:
         if: steps.refresh.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_SHA: ${{ steps.refresh.outputs.expected_sha }}
           OLD_UPDATED: ${{ steps.refresh.outputs.old_updated }}
           NEW_UPDATED: ${{ steps.refresh.outputs.new_updated }}
         run: |
@@ -104,12 +110,21 @@ jobs:
           git commit -s \
             -m "chore(k8scveindex): refresh embedded Kubernetes CVE feed" \
             -m "Regenerated ${feed} from the upstream official Kubernetes CVE feed (${OLD_UPDATED} -> ${NEW_UPDATED}) via go generate ./core/pkg/k8scveindex."
+          commit_sha=$(git rev-parse HEAD)
 
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" push --force origin "HEAD:refs/heads/${branch}"
+          if ! git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+            push --force-with-lease="refs/heads/${branch}:${EXPECTED_SHA}" origin "HEAD:refs/heads/${branch}"; then
+            current_sha=$(git ls-remote --heads origin "refs/heads/${branch}" | awk '{print $1}')
+            if [ "$current_sha" != "$EXPECTED_SHA" ]; then
+              echo "Remote branch ${branch} moved from '${EXPECTED_SHA}' to '${current_sha}' during this run; skipping publication."
+              exit 0
+            fi
+            exit 1
+          fi
 
           title="chore(k8scveindex): refresh embedded Kubernetes CVE feed"
-          body=$(printf 'Refreshes `%s` from the upstream official Kubernetes CVE feed using `go generate ./core/pkg/k8scveindex`.\n\n- Previous `updated_at`: `%s`\n- Updated `updated_at`: `%s`\n\nVerified with `K8SCVEINDEX_CHECK_FEED_FRESHNESS=true go test -race ./core/pkg/k8scveindex -count=1`.\n' "$feed" "$OLD_UPDATED" "$NEW_UPDATED")
+          body=$(printf 'Refreshes `%s` from the upstream official Kubernetes CVE feed using `go generate ./core/pkg/k8scveindex`.\n\n- Previous `updated_at`: `%s`\n- Updated `updated_at`: `%s`\n- Verified commit: `%s`\n\nVerified with `K8SCVEINDEX_CHECK_FEED_FRESHNESS=true go test -race ./core/pkg/k8scveindex -count=1`.\n' "$feed" "$OLD_UPDATED" "$NEW_UPDATED" "$commit_sha")
 
           existing_pr=$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "$branch" --base master --state open --json number --jq '.[0].number // empty')
           if [ -n "$existing_pr" ]; then
