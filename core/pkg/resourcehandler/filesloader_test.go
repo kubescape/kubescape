@@ -1674,6 +1674,12 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		}
 		return input
 	}
+	// remote is the name a cloned Azure DevOps link gets.
+	remote := func(link string) string {
+		gitURL, err := giturl.NewGitAPI("https://dev.azure.com/o/" + link)
+		require.NoError(t, err)
+		return gitRemoteName(gitURL)
+	}
 	type entry struct{ path, sourcePath, relativePath string }
 	entries := func(inputs []loadedInput) []entry {
 		var got []entry
@@ -1710,8 +1716,23 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		},
 		{
 			name:   "one repository cloned at two tags",
-			inputs: []loadedInput{pods("", "dev.azure.com/o/r@refs/tags/v1", "pod.yaml:0"), pods("", "dev.azure.com/o/r@refs/tags/v2", "pod.yaml:0")},
-			want:   []entry{{"dev.azure.com/o/r@refs/tags/v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@refs/tags/v2/pod.yaml:0", "", "pod.yaml"}},
+			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r?version=GTv2"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~p/r@tag~v2/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "a tag and a branch named after its full ref",
+			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r?version=GBrefs/tags/v1"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@refs/tags/v1/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "the same tag of same-named repositories in two projects",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("b/_git/r?version=GTv1"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~b/r@tag~v1/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "tags in two projects whose name and path join alike",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GTv1"), "x/pod.yaml:0"), pods("", remote("b/_git/r?version=GTv1/x"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r@tag~v1/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o~b/r@tag~v1/x/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
 			name:   "one cloned repository read twice",
@@ -1726,6 +1747,15 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			anchorInputs(context.Background(), tc.inputs)
+			ids := map[string]struct{}{}
+			workloads := 0
+			for _, input := range tc.inputs {
+				for _, w := range input.workloads {
+					ids[w.GetID()] = struct{}{}
+					workloads++
+				}
+			}
+			assert.Len(t, ids, workloads, "no two inputs share a resource ID")
 			assert.Equal(t, tc.want, entries(tc.inputs))
 		})
 	}
@@ -1742,8 +1772,9 @@ func TestGitRemoteNameNamesTheTag(t *testing.T) {
 	repo := name("")
 	assert.Equal(t, "dev.azure.com/o/r", repo)
 	assert.Equal(t, repo+"@main", name("?version=GBmain"))
-	assert.Equal(t, repo+"@refs/tags/v1.0.0", name("?version=GTv1.0.0"))
+	assert.Equal(t, "dev.azure.com/o~p/r@tag~v1.0.0", name("?version=GTv1.0.0"))
 	assert.NotEqual(t, name("?version=GTv1.0.0"), name("?version=GTv1.0.1"))
+	assert.NotEqual(t, name("?version=GTv1.0.0"), name("?version=GBrefs/tags/v1.0.0"))
 }
 
 func TestGetResources_MultiInputPartialFailureRecoversValidManifests(t *testing.T) {
