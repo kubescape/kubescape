@@ -330,6 +330,8 @@ Verify that the saved `results.json` contains a complete report for the requeste
 curl --fail -X DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID"
 ```
 
+This DELETE request can return HTTP 200 even if the server fails to remove the cached report, so `curl --fail` can still succeed. Check the server logs for `failed to remove result file` and the scan ID in the file path. If removal failed, correct the underlying problem and retry the DELETE request.
+
 ### Synchronous Scan
 
 ```bash
