@@ -76,7 +76,7 @@ func TestSetMainPrinterSelectsScanSpecificImplementation(t *testing.T) {
 }
 
 func TestRepositoryLinkIsPrintedWithoutCredentials(t *testing.T) {
-	const link = "https://dummyuser:dummypassword@github.com/kubescape/repo/tree/main/deploy?token=dummytoken"
+	const link = "https://dummyuser:dummypassword@github.com/kubescape/repo/tree/main/deploy?token=dummytoken" //nolint:gosec // G101: made-up credentials
 	file, read := newDataDrivenPrettyPrinter(t)
 	pp := NewPrettyPrinter(false, "", false, "", cautils.ScanTypeRepo, []string{link, "charts/app"}, "", false, false)
 	pp.writer = file.writer

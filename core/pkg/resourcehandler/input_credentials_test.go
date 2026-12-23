@@ -16,7 +16,7 @@ import (
 // A link on a host that Kubescape can't clone is reported without its
 // credentials, alone and next to an input that loads.
 func TestGetResourcesReportsUnsupportedLinkWithoutCredentials(t *testing.T) {
-	const link = "https://dummyuser:dummypassword@example.com/a/b?token=dummytoken"
+	const link = "https://dummyuser:dummypassword@example.com/a/b?token=dummytoken" //nolint:gosec // G101: made-up credentials
 	manifest := filepath.Join(t.TempDir(), "pod.yaml")
 	require.NoError(t, os.WriteFile(manifest, []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n"), 0o600))
 
