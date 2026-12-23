@@ -841,6 +841,118 @@ func TestRedactCommandLine_NestedScriptSubstitutionsBoundedWork(t *testing.T) {
 	})
 }
 
+func TestRedactionLimitsFailClosed(t *testing.T) {
+	wrap := func(inner string, depth int) string {
+		s := inner
+		for range depth {
+			s = "echo -c $(" + s + ")"
+		}
+		return s
+	}
+
+	t.Run("deeply nested script is masked", func(t *testing.T) {
+		script := wrap("app --password $(printf "+fake+")", maxRedactionDepth+20)
+		argv := []string{"sh", "-c", script}
+		start := time.Now()
+		redactCommandLine(argv)
+		elapsed := time.Since(start)
+		assert.Equal(t, redactedValue, argv[2])
+		assert.NotContains(t, argv[2], fake)
+		assert.Less(t, elapsed, 2*time.Second)
+
+		assert.Equal(t, redactedValue, redactArg(script))
+		assert.Equal(t, redactedValue, redactArg(wrap("echo ok", maxRedactionDepth+20)))
+	})
+
+	t.Run("oversized argument is masked", func(t *testing.T) {
+		huge := "app --password " + fake + " " + strings.Repeat("x", maxRedactionInputBytes)
+		assert.Equal(t, redactedValue, redactArg(huge))
+
+		argv := []string{"sh", "-c", huge}
+		redactCommandLine(argv)
+		assert.Equal(t, []string{"sh", "-c", redactedValue}, argv)
+	})
+
+	t.Run("command line total size is bounded", func(t *testing.T) {
+		argv := make([]string, 0, 6)
+		for i := 0; i < 5; i++ {
+			argv = append(argv, strings.Repeat("a", 60<<10))
+		}
+		argv = append(argv, "app --password "+fake)
+		redactCommandLine(argv)
+		for i := 4; i < len(argv); i++ {
+			assert.Equal(t, redactedValue, argv[i])
+		}
+		assert.NotContains(t, strings.Join(argv, " "), fake)
+	})
+
+	t.Run("too many substitutions are masked", func(t *testing.T) {
+		many := strings.Repeat("$(echo ok) ", maxRedactionSubstitutions+1)
+		start := time.Now()
+		got := redactArg(many)
+		elapsed := time.Since(start)
+		assert.Equal(t, redactedValue, got)
+		assert.Less(t, elapsed, 2*time.Second)
+	})
+
+	t.Run("substitutions after a quoted apostrophe in backticks are counted", func(t *testing.T) {
+		many := "`echo \"don't\"` " + strings.Repeat("$(echo ok) ", maxRedactionSubstitutions+1)
+		assert.Equal(t, redactedValue, redactArg(many))
+	})
+
+	t.Run("quoted substitution literal inside backticks is not over-masked", func(t *testing.T) {
+		seq := strings.Repeat("`echo '$(foo'` ", maxRedactionDepth+10)
+		assert.Equal(t, seq, redactArg(seq))
+	})
+
+	t.Run("double-quoted substitutions inside backticks are counted", func(t *testing.T) {
+		accepted := strings.TrimSpace(strings.Repeat("`echo \"don't $(echo ok)\"` ", maxRedactionSubstitutions/2))
+		assert.Equal(t, accepted, redactArg(accepted))
+
+		overLimit := strings.TrimSpace(strings.Repeat("`echo \"don't $(echo ok)\"` ", maxRedactionSubstitutions/2+1))
+		assert.Equal(t, redactedValue, redactArg(overLimit))
+	})
+
+	t.Run("cross-frame backtick closures are masked", func(t *testing.T) {
+		prefix := "`$( '`" + strings.Repeat("$(", maxRedactionDepth+1) + "echo ok" + strings.Repeat(")", maxRedactionDepth+1)
+		for _, tail := range []string{"[REDACTED]=SECRET", " [REDACTED]=SECRET"} {
+			assert.Equal(t, redactedValue, redactArg(prefix+tail))
+		}
+	})
+
+	t.Run("ordinary nested substitutions inside backticks are preserved", func(t *testing.T) {
+		script := "`echo $(echo $(echo ok))`"
+		assert.Equal(t, script, redactArg(script))
+
+		escaped := "`echo $(printf '%s' '\\`')`"
+		assert.Equal(t, escaped, redactArg(escaped))
+	})
+
+	t.Run("long assignment chain is bounded", func(t *testing.T) {
+		chain := strings.Repeat("a=", 16000) + "password=" + fake
+		start := time.Now()
+		got := redactArg(chain)
+		elapsed := time.Since(start)
+		assert.Equal(t, strings.Repeat("a=", maxRedactionDepth+1)+redactedValue, got)
+		assert.NotContains(t, got, fake)
+		assert.Less(t, elapsed, 2*time.Second)
+	})
+
+	t.Run("oversized secret flag keeps next value masked", func(t *testing.T) {
+		oversized := "--token" + strings.Repeat("x", maxRedactionInputBytes)
+		argv := []string{"app", oversized, fake}
+		redactCommandLine(argv)
+		assert.Equal(t, redactedValue, argv[1])
+		assert.Equal(t, redactedValue, argv[2])
+
+		command := []string{"app", oversized}
+		args := []string{fake}
+		redactCommandLine(command, args)
+		assert.Equal(t, redactedValue, command[1])
+		assert.Equal(t, redactedValue, args[0])
+	})
+}
+
 func TestIsSecretName_AnnotationNames(t *testing.T) {
 	for _, name := range []string{"db-pass", "pwd", "auth", "connection-string", "passphrase"} {
 		assert.True(t, isSecretName(name), name)
