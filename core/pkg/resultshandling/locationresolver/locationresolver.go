@@ -375,6 +375,17 @@ func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
 // then the mappings merged in with "<<", in their order. As in yaml.v3, only a
 // "<<" with the merge tag merges: a quoted "<<" is an ordinary key.
 func mappingValue(mapping *yqlib.CandidateNode, key string) *yqlib.CandidateNode {
+	return mappingValueSeen(mapping, key, map[*yqlib.CandidateNode]bool{})
+}
+
+// mappingValueSeen is mappingValue that skips the mappings in seen. Each
+// mapping is searched once, so a mapping that merges itself ends, and anchors
+// that merge the same mapping on many paths stay linear.
+func mappingValueSeen(mapping *yqlib.CandidateNode, key string, seen map[*yqlib.CandidateNode]bool) *yqlib.CandidateNode {
+	if seen[mapping] {
+		return nil
+	}
+	seen[mapping] = true
 	var merged []*yqlib.CandidateNode
 	for k := 0; k+1 < len(mapping.Content); k += 2 {
 		switch name, value := mapping.Content[k], mapping.Content[k+1]; {
@@ -390,7 +401,7 @@ func mappingValue(mapping *yqlib.CandidateNode, key string) *yqlib.CandidateNode
 	}
 	for _, m := range merged {
 		if m = unalias(m); m.Kind == yqlib.MappingNode {
-			if value := mappingValue(m, key); value != nil {
+			if value := mappingValueSeen(m, key, seen); value != nil {
 				return value
 			}
 		}

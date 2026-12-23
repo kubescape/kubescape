@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -1064,4 +1065,58 @@ spec:
 	asRead, err := resolver.RawDocument(0)
 	require.NoError(t, err)
 	assert.Equal(t, decodedAsYAML(t, manifest), asRead)
+}
+
+// diamondMergeManifest chains depth anchors, each merging the one below it
+// twice, and merges the top one into spec. A key none of them has makes a
+// lookup that follows every merge path take 2^depth steps.
+func diamondMergeManifest(depth int) string {
+	var b strings.Builder
+	b.WriteString("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: diamond\nanchors:\n  l0: &l0\n    base: true\n")
+	for i := 1; i <= depth; i++ {
+		fmt.Fprintf(&b, "  l%d: &l%d\n    <<: [*l%d, *l%d]\n", i, i, i-1, i-1)
+	}
+	fmt.Fprintf(&b, "spec:\n  <<: *l%d\n  own: true\n", depth)
+	return b.String()
+}
+
+// Looking up a key beside a merge visits each merged mapping once, so anchors
+// that merge the same mapping on several paths don't make it exponential.
+func TestResolveLocationBesideADiamondOfMergesIsBounded(t *testing.T) {
+	resolver := newResolverFor(t, diamondMergeManifest(30))
+
+	type result struct {
+		location Location
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		location, err := resolver.ResolveDocumentLocation("spec.missing.field", 0)
+		done <- result{location, err}
+	}()
+	select {
+	case got := <-done:
+		// The field is missing beside a merge: no certain line.
+		assert.Error(t, got.err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("resolving a missing key beside 30 levels of merges did not finish in 10s")
+	}
+
+	// A key the anchors do provide still resolves to the mapping that merges
+	// it: line 69, "<<: *l30".
+	location, err := resolver.ResolveDocumentLocation("spec.base", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 69, location.Line)
+}
+
+// A mapping that merges itself must not make the lookup recurse forever.
+func TestResolveLocationInAMappingThatMergesItself(t *testing.T) {
+	manifest := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: self\nspec: &a\n  k: v\n  <<: *a\n"
+	resolver := newResolverFor(t, manifest)
+
+	_, err := resolver.ResolveDocumentLocation("spec.missing", 0)
+	assert.Error(t, err)
+	location, err := resolver.ResolveDocumentLocation("spec.k", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 6, location.Line)
 }
