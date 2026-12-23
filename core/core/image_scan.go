@@ -40,6 +40,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
+	"github.com/kubescape/kubescape/v4/core/pkg/telemetry"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 )
@@ -2719,6 +2720,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	ctx = withImageClassifyCache(ctx)
 	images := imgScanInfo.Images
 	if len(images) == 0 {
+		recordIncompleteImageScan(ctx, scanInfo)
 		return false, fmt.Errorf("no image provided to scan")
 	}
 
@@ -2739,6 +2741,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 
 	// Validate output printer configuration and destination safety upfront before pulls and scans start.
 	if err := ValidateOutputPrinters(scanInfo); err != nil {
+		recordIncompleteImageScan(ctx, scanInfo)
 		return false, err
 	}
 
@@ -2750,6 +2753,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 		exceptionPolicies, err = GetImageExceptionsFromFile(imgScanInfo.Exceptions)
 		if err != nil {
 			logger.L().StopError(fmt.Sprintf("Failed to load exceptions from file: %s", imgScanInfo.Exceptions))
+			recordIncompleteImageScan(ctx, scanInfo)
 			return false, err
 		}
 		now := time.Now()
@@ -2801,6 +2805,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 			}
 			err := errors.Join(errs...)
 			logger.L().StopError(err.Error())
+			recordIncompleteImageScan(ctx, scanInfo)
 			return false, err
 		}
 	}
@@ -2827,6 +2832,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 			}
 			err := errors.Join(errs...)
 			logger.L().StopError(err.Error())
+			recordIncompleteImageScan(ctx, scanInfo)
 			if len(images) == 1 {
 				return false, fmt.Errorf("failed to scan image %s: %w", images[0], firstLocalErr)
 			}
@@ -2838,6 +2844,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	distCfg, installCfg, shouldUpdate, err := imagescan.NewDefaultDBConfig(scanInfo.ListingURL, scanInfo.SkipDBUpdate, failOnStale)
 	if err != nil {
 		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", imagescan.RedactDBURLCredentials(scanInfo.ListingURL), err))
+		recordIncompleteImageScan(ctx, scanInfo)
 		return false, err
 	}
 	if onBeforeImageScanServiceInit != nil {
@@ -2846,6 +2853,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, imgScanInfo.UseDefaultMatchers, nil, shouldUpdate)
 	if err != nil {
 		logger.L().StopError(fmt.Sprintf("Failed to initialize image scanner: %s", err))
+		recordIncompleteImageScan(ctx, scanInfo)
 		return false, err
 	}
 	defer svc.Close()
@@ -2864,6 +2872,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	scanErr = unwrapSingleImageError(scanErr)
 	if len(resultsHandler.ImageScanData) == 0 {
 		logger.L().StopError(imageScanFailureMessage(images))
+		recordIncompleteImageScan(ctx, scanInfo)
 		return false, errors.Join(scanErr, imgScanInfo.IncompleteListing)
 	}
 	logger.L().StopSuccess(imageScanSuccessMessage(images, resultsHandler.ImageScanData))
@@ -2882,12 +2891,26 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	riskGates := imagescan.RiskGates{FailOnKEV: scanInfo.FailOnKEV, EPSSThreshold: scanInfo.EPSSThreshold}
 	riskErr := imagescan.CheckRiskGates(riskGates, resultsHandler.ImageScanData, scanInfo.OnlyFixable)
 
-	published, publishErr := publishImageScanResults(ctx, resultsHandler, scanInfo, scanErr == nil, imgScanInfo.IncompleteListing)
+	published, publishErr := publishImageScanResults(ctx, resultsHandler, scanInfo, scanErr, imgScanInfo.IncompleteListing)
 	if !published {
 		return false, errors.Join(scanErr, publishErr)
 	}
 
-	return exceedsSeverityThreshold, errors.Join(scanErr, staleDBErr, riskErr, publishErr)
+	return exceedsSeverityThreshold, errors.Join(staleDBErr, riskErr, publishErr)
+}
+
+func recordIncompleteImageScan(ctx context.Context, scanInfo *cautils.ScanInfo) {
+	if !telemetry.Active() {
+		return
+	}
+	target := ""
+	if scanInfo != nil {
+		target = string(scanInfo.ScanType)
+	}
+	telemetry.RecordScan(ctx, telemetry.ScanOutcome{
+		Target:     target,
+		Incomplete: true,
+	})
 }
 
 // publishImageScanResults prints and saves the results, sends notifications and
@@ -2897,7 +2920,8 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 // A report and a notification carry no marker for images that were never
 // listed, so with incompleteListing the findings are shown on the terminal
 // only and nothing is compared against a baseline.
-func publishImageScanResults(ctx context.Context, resultsHandler *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, allImagesScanned bool, incompleteListing error) (published bool, err error) {
+func publishImageScanResults(ctx context.Context, resultsHandler *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, scanErr error, incompleteListing error) (published bool, err error) {
+	allImagesScanned := scanErr == nil
 	if incompleteListing != nil {
 		// A report asked to be discarded stays discarded, not moved to the terminal.
 		if format, output := scanInfo.Format, scanInfo.Output; output != os.DevNull {
@@ -2913,11 +2937,15 @@ func publishImageScanResults(ctx context.Context, resultsHandler *resultshandlin
 	// once at least one image has produced results.
 	outputPrinters, err := GetOutputPrinters(scanInfo, ctx, "")
 	if err != nil {
+		if !allImagesScanned || incompleteListing != nil {
+			recordIncompleteImageScan(ctx, scanInfo)
+		}
 		return false, errors.Join(err, incompleteListing)
 	}
 	resultsHandler.PrinterObjs = outputPrinters
 	resultsHandler.UiPrinter = GetUIPrinter(ctx, scanInfo, "")
 
+	resultsHandler.MarkIncomplete(scanErr)
 	handleErr := resultsHandler.HandleResults(ctx, scanInfo)
 	baselineErr := enforceImageBaseline(resultsHandler, scanInfo, allImagesScanned && incompleteListing == nil, os.Stderr)
 

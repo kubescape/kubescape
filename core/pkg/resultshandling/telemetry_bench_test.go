@@ -44,7 +44,7 @@ func BenchmarkBuildScanOutcome(b *testing.B) {
 
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = buildScanOutcome(session, nil, scanInfo)
+		_ = buildScanOutcome(session, nil, scanInfo, false)
 	}
 }
 
@@ -63,6 +63,6 @@ func BenchmarkRecordScanDisabled(b *testing.B) {
 		if !telemetry.Active() {
 			continue
 		}
-		telemetry.RecordScan(b.Context(), buildScanOutcome(session, nil, scanInfo))
+		telemetry.RecordScan(b.Context(), buildScanOutcome(session, nil, scanInfo, false))
 	}
 }
