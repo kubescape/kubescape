@@ -115,8 +115,8 @@ func expectedDestination(c Case) (string, error) {
 }
 
 // resolvePath walks path components in filesystem order so symlinks in
-// directories are followed before a later ".." is applied. A missing final
-// component is kept so destinations of dangling links can be compared.
+// directories are followed before a later ".." is applied. Only a missing
+// final component is kept so destinations of dangling links can be compared.
 func resolvePath(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -129,10 +129,7 @@ func resolvePath(path string) (string, error) {
 	for len(pending) > 0 {
 		component := pending[0]
 		pending = pending[1:]
-		switch component {
-		case "", ".":
-			continue
-		case "..":
+		if component == ".." {
 			resolved = filepath.Dir(resolved)
 			continue
 		}
@@ -140,13 +137,16 @@ func resolvePath(path string) (string, error) {
 		candidate := filepath.Join(resolved, component)
 		info, err := os.Lstat(candidate)
 		if err != nil {
-			if !os.IsNotExist(err) {
+			if !os.IsNotExist(err) || len(pending) > 0 {
 				return "", err
 			}
 			resolved = candidate
 			continue
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
+			if len(pending) > 0 && !info.IsDir() {
+				return "", fmt.Errorf("%s: not a directory", candidate)
+			}
 			resolved = candidate
 			continue
 		}
@@ -167,7 +167,11 @@ func resolvePath(path string) (string, error) {
 		}
 		pending = append(splitPathComponents(target), pending...)
 	}
-	return resolved, nil
+	parent, err := filepath.EvalSymlinks(filepath.Dir(resolved))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(resolved)), nil
 }
 
 func rootForVolume(volume string) string {
@@ -181,7 +185,15 @@ func splitPathComponents(path string) []string {
 	if path == "" {
 		return nil
 	}
-	return strings.Split(filepath.ToSlash(path), "/")
+	parts := strings.Split(filepath.ToSlash(path), "/")
+	components := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		components = append(components, part)
+	}
+	return components
 }
 
 // CheckUpdateDestinations rejects selected updates that would write to an

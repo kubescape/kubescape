@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"testing"
 
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -266,6 +267,64 @@ func TestCheckUpdateDestinationsResolvesDirectorySymlinkBeforeDotDot(t *testing.
 	assert.Contains(t, updateErr.Error(), "rule-a/alias")
 	assert.Contains(t, updateErr.Error(), "rule-b/flagged")
 	assert.Contains(t, updateErr.Error(), filepath.Join(ruleBCase, expectedFileName))
+}
+
+func TestCheckUpdateDestinationsIgnoresUnselectedLinkThroughMissingComponent(t *testing.T) {
+	root := t.TempDir()
+	selectedCase := filepath.Join(root, "rule-a", "test", "flagged")
+	unselectedCase := filepath.Join(root, "rule-b", "test", "flagged")
+	require.NoError(t, os.MkdirAll(selectedCase, 0o750))
+	require.NoError(t, os.MkdirAll(unselectedCase, 0o750))
+	target := selectedCase + string(filepath.Separator) + "missing" + string(filepath.Separator) + ".." + string(filepath.Separator) + expectedFileName
+	symlinkOrSkip(t, target, filepath.Join(unselectedCase, expectedFileName))
+
+	allRules := []RuleUnderTest{
+		{Name: "rule-a", Cases: []Case{{Name: "flagged", Dir: selectedCase}}},
+		{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: unselectedCase}}},
+	}
+	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/flagged$"))
+	assert.NoError(t, CheckUpdateDestinations(allRules, selected))
+}
+
+func TestCheckUpdateDestinationsIgnoresUnselectedLinkThroughRegularFile(t *testing.T) {
+	root := t.TempDir()
+	selectedCase := filepath.Join(root, "rule-a", "test", "flagged")
+	unselectedCase := filepath.Join(root, "rule-b", "test", "flagged")
+	require.NoError(t, os.MkdirAll(selectedCase, 0o750))
+	require.NoError(t, os.MkdirAll(unselectedCase, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(selectedCase, "blocker"), []byte("x"), 0o600))
+	target := selectedCase + string(filepath.Separator) + "blocker" + string(filepath.Separator) + ".." + string(filepath.Separator) + expectedFileName
+	symlinkOrSkip(t, target, filepath.Join(unselectedCase, expectedFileName))
+
+	allRules := []RuleUnderTest{
+		{Name: "rule-a", Cases: []Case{{Name: "flagged", Dir: selectedCase}}},
+		{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: unselectedCase}}},
+	}
+	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/flagged$"))
+	assert.NoError(t, CheckUpdateDestinations(allRules, selected))
+}
+
+func TestCheckUpdateDestinationsCanonicalizesWindowsParentCase(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("path case canonicalization is Windows-specific")
+	}
+	root := t.TempDir()
+	selectedCase := filepath.Join(root, "rule-a", "test", "flagged")
+	unselectedCase := filepath.Join(root, "rule-b", "test", "flagged")
+	require.NoError(t, os.MkdirAll(selectedCase, 0o750))
+	require.NoError(t, os.MkdirAll(unselectedCase, 0o750))
+	target := filepath.Join(filepath.Dir(unselectedCase), "FLAGGED", expectedFileName)
+	symlinkOrSkip(t, target, filepath.Join(selectedCase, expectedFileName))
+
+	allRules := []RuleUnderTest{
+		{Name: "rule-a", Cases: []Case{{Name: "flagged", Dir: selectedCase}}},
+		{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: unselectedCase}}},
+	}
+	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/flagged$"))
+	updateErr := CheckUpdateDestinations(allRules, selected)
+	require.Error(t, updateErr)
+	assert.Contains(t, updateErr.Error(), "rule-a/flagged")
+	assert.Contains(t, updateErr.Error(), "rule-b/flagged")
 }
 
 func TestCheckUpdateDestinationsRejectsHardLinkedBaseline(t *testing.T) {
