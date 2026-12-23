@@ -197,3 +197,64 @@ func TestClonedInputPathErrorsHaveNoCredentials(t *testing.T) {
 		})
 	}
 }
+
+// The ignore file comes from the scanned repository. A symlink must not make
+// the scan read a file outside the clone, whose lines the errors for invalid
+// patterns would show.
+func TestScanPathFilterKeepsTheIgnoreFileInTheClone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra rights on Windows")
+	}
+	outside, err := os.MkdirTemp("", "kubescape-outside-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(outside)) })
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "file"), []byte("private-line[\n"), 0o600))
+	// The clone and the folder outside have the same parent.
+	escape := filepath.Join("..", filepath.Base(outside), "file")
+
+	tests := []struct {
+		name         string
+		link         string
+		symlink      string
+		target       string
+		wantPatterns []string // nil when the ignore file must be refused
+	}{
+		{name: "in the selected folder", link: "tree/main/deploy", symlink: "deploy/.kubescapeignore", target: filepath.Join("..", escape)},
+		{name: "next to the selected file", link: "blob/main/deploy/pod.yaml", symlink: "deploy/.kubescapeignore", target: filepath.Join("..", escape)},
+		{name: "at the root", link: "tree/main", symlink: ".kubescapeignore", target: escape},
+		{name: "to a file in the clone", link: "tree/main/deploy", symlink: "deploy/.kubescapeignore", target: "../top.yaml", wantPatterns: []string{"kind: Pod"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			originDir, _ := subPathOrigin(t, map[string]string{tt.symlink: tt.target})
+			resetRepoWorkspaceState(t)
+			useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+				local := *options
+				local.URL, local.Auth = originDir, nil
+				return git.PlainClone(path, isBare, &local)
+			})
+			url := "https://github.com/kubescape/kubescape/" + tt.link
+			clonedDir, err := cloneRepo(context.Background(), authenticatedGitURL(t, url), 1)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, ReleaseClonedRepo(url, 1)) })
+			content, err := os.ReadFile(filepath.Join(clonedDir, tt.symlink))
+			require.NoError(t, err, "the symlink must work without the check")
+
+			filter, err := NewScanPathFilter(url, nil, true, 1)
+			if tt.wantPatterns != nil {
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantPatterns, filter.Patterns())
+				return
+			}
+			require.Equal(t, "private-line[\n", string(content))
+			var ignoreErr *IgnoreFileError
+			require.ErrorAs(t, err, &ignoreErr)
+			assert.Equal(t, filepath.Join(clonedDir, tt.symlink), ignoreErr.Path)
+			assert.Contains(t, err.Error(), "escapes")
+			assert.NotContains(t, err.Error(), "private-line")
+
+			_, err = NewScanPathFilter(url, nil, false, 1)
+			assert.NoError(t, err, "the file is not read when ignore files are off")
+		})
+	}
+}

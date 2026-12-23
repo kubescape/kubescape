@@ -91,15 +91,16 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		}
 		if err != nil {
 			if len(scanInfo.InputPatterns) > 1 {
+				name := cautils.DisplayInput(scanInfo.InputPatterns[path])
 				logger.L().Ctx(ctx).Warning("failed to load input path, skipping",
-					helpers.String("path", scanInfo.InputPatterns[path]),
+					helpers.String("path", name),
 					helpers.Error(err))
 				sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, cautils.SkippedManifest{
-					Path:       scanInfo.InputPatterns[path],
+					Path:       name,
 					Reason:     fmt.Sprintf("failed to load input: %v", err),
 					IgnoreFile: ignoreFile,
 				})
-				inputErrors = append(inputErrors, fmt.Errorf("input %q: %w", scanInfo.InputPatterns[path], err))
+				inputErrors = append(inputErrors, fmt.Errorf("input %q: %w", name, err))
 				continue
 			}
 			return nil, allResources, nil, nil, err

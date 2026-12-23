@@ -88,7 +88,7 @@ func NewScanPathFilter(input string, patterns []string, useIgnoreFile bool, dept
 	var combined []string
 	if useIgnoreFile {
 		ignoreFile := filepath.Join(root, IgnoreFileName)
-		filePatterns, err := LoadIgnoreFilePatterns(root)
+		filePatterns, err := loadIgnoreFilePatterns(root, GetClonedPath(input, depthOpt...))
 		if err != nil {
 			return nil, &IgnoreFileError{Path: ignoreFile, Err: err}
 		}
@@ -154,12 +154,28 @@ var (
 // A pre-open stat check prevents opening device nodes (e.g. tape or character devices).
 // O_NONBLOCK keeps opening a FIFO from waiting for a writer, and descriptor-based
 // validation ensures a path swapped after stat cannot slip past.
-func openIgnoreFile(path string) (*os.File, error) {
+//
+// clone is the directory of a cloned repository that path is in, or "" for local
+// input. A cloned repository is untrusted, so a symlink that leads out of it is
+// refused, also when it is one of the directories in path.
+func openIgnoreFile(path, clone string) (*os.File, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, os.ErrNotExist
 	}
 	cleaned := filepath.Clean(path)
-	statInfo, err := os.Stat(cleaned)
+	stat, open, name := os.Stat, os.OpenFile, cleaned
+	if clone != "" {
+		root, err := os.OpenRoot(clone)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		if name, err = filepath.Rel(clone, cleaned); err != nil {
+			return nil, err
+		}
+		stat, open = root.Stat, root.OpenFile
+	}
+	statInfo, err := stat(name)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +186,7 @@ func openIgnoreFile(path string) (*os.File, error) {
 		return nil, fmt.Errorf("%w: %q", ErrIgnoreFileNotRegular, path)
 	}
 
-	file, err := os.OpenFile(cleaned, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := open(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -192,9 +208,9 @@ func openIgnoreFile(path string) (*os.File, error) {
 
 // readIgnoreFile returns the contents of the ignore file at path, reading at most
 // getMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE, defaulting to
-// DefaultMaxFileSize) so that reading remains bounded.
-func readIgnoreFile(path string) ([]byte, error) {
-	file, err := openIgnoreFile(path)
+// DefaultMaxFileSize) so that reading remains bounded. For clone see openIgnoreFile.
+func readIgnoreFile(path, clone string) ([]byte, error) {
+	file, err := openIgnoreFile(path, clone)
 	if err != nil {
 		return nil, err
 	}
@@ -219,8 +235,12 @@ func readIgnoreFile(path string) ([]byte, error) {
 
 // LoadIgnoreFilePatterns reads the ignore file at root. A missing file is not an error.
 func LoadIgnoreFilePatterns(root string) ([]string, error) {
+	return loadIgnoreFilePatterns(root, "")
+}
+
+func loadIgnoreFilePatterns(root, clone string) ([]string, error) {
 	path := filepath.Join(root, IgnoreFileName)
-	content, err := readIgnoreFile(path)
+	content, err := readIgnoreFile(path, clone)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
