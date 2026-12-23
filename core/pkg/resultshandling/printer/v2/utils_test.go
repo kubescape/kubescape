@@ -1511,7 +1511,8 @@ func TestFinalizeResults_SortsAssociatedControlsByControlID(t *testing.T) {
 
 	// Insert controls in deliberately shuffled order, mirroring whatever order
 	// concurrent evaluation workers happened to complete in.
-	for _, controlID := range []string{"C-0009", "C-0001", "C-0005", "C-0012", "C-0002"} {
+	inputOrder := []string{"C-0009", "C-0001", "C-0005", "C-0012", "C-0002"}
+	for _, controlID := range inputOrder {
 		result.AssociatedControls = append(result.AssociatedControls,
 			resourcesresults.ResourceAssociatedControl{ControlID: controlID})
 	}
@@ -1528,6 +1529,9 @@ func TestFinalizeResults_SortsAssociatedControlsByControlID(t *testing.T) {
 			got = append(got, control.ControlID)
 		}
 		require.Equalf(t, want, got, "associated controls iteration %d", i)
+		for j, control := range session.ResourcesResult[resource.GetID()].AssociatedControls {
+			require.Equal(t, inputOrder[j], control.ControlID, "session order changed during report finalization")
+		}
 	}
 }
 
