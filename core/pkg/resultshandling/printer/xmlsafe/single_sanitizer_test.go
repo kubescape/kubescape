@@ -61,9 +61,11 @@ func TestHasFFFELiteral(t *testing.T) {
 		{`// 0xfffe`, false},
 		{`const s = "0xfffe"`, false},
 		{`const r = 0xffff`, false},
+		{`const r = '\uFFFF'`, false},
 		{`const r = 0xFF_FE`, true},
 		{`const r = 65534`, true},
 		{`const r = '\uFFFE'`, true},
+		{`const r = '\U0000fffe'`, true},
 	} {
 		file, err := parser.ParseFile(token.NewFileSet(), "fixture.go", "package fixture\n"+tc.src, parser.SkipObjectResolution)
 		require.NoError(t, err)
