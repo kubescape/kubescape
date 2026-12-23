@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/require"
@@ -23,32 +23,32 @@ import (
 func attackScenarioTestListKinds() map[schema.GroupVersionResource]string {
 	listKinds := make(map[schema.GroupVersionResource]string, len(attackScenarioCoreGVRs)+len(attackScenarioOptionalGVRs))
 	kindNames := map[string]string{
-		"roles":                        "RoleList",
-		"clusterroles":                 "ClusterRoleList",
-		"rolebindings":                 "RoleBindingList",
-		"clusterrolebindings":          "ClusterRoleBindingList",
-		"serviceaccounts":              "ServiceAccountList",
-		"services":                     "ServiceList",
-		"pods":                         "PodList",
-		"namespaces":                   "NamespaceList",
-		"ingresses":                    "IngressList",
-		"networkpolicies":              "NetworkPolicyList",
-		"deployments":                  "DeploymentList",
-		"statefulsets":                 "StatefulSetList",
-		"daemonsets":                   "DaemonSetList",
-		"replicasets":                  "ReplicaSetList",
-		"cronjobs":                     "CronJobList",
-		"jobs":                         "JobList",
-		"secrets":                      "SecretList",
-		"configmaps":                   "ConfigMapList",
-		"customresourcedefinitions":    "CustomResourceDefinitionList",
-		"mutatingwebhookconfigurations": "MutatingWebhookConfigurationList",
-		"apiservices":                  "APIServiceList",
-		"gateways":                     "GatewayList",
-		"httproutes":                   "HTTPRouteList",
-		"grpcroutes":                   "GRPCRouteList",
-		"referencegrants":              "ReferenceGrantList",
-		"mutatingadmissionpolicies":    "MutatingAdmissionPolicyList",
+		"roles":                           "RoleList",
+		"clusterroles":                    "ClusterRoleList",
+		"rolebindings":                    "RoleBindingList",
+		"clusterrolebindings":             "ClusterRoleBindingList",
+		"serviceaccounts":                 "ServiceAccountList",
+		"services":                        "ServiceList",
+		"pods":                            "PodList",
+		"namespaces":                      "NamespaceList",
+		"ingresses":                       "IngressList",
+		"networkpolicies":                 "NetworkPolicyList",
+		"deployments":                     "DeploymentList",
+		"statefulsets":                    "StatefulSetList",
+		"daemonsets":                      "DaemonSetList",
+		"replicasets":                     "ReplicaSetList",
+		"cronjobs":                        "CronJobList",
+		"jobs":                            "JobList",
+		"secrets":                         "SecretList",
+		"configmaps":                      "ConfigMapList",
+		"customresourcedefinitions":       "CustomResourceDefinitionList",
+		"mutatingwebhookconfigurations":   "MutatingWebhookConfigurationList",
+		"apiservices":                     "APIServiceList",
+		"gateways":                        "GatewayList",
+		"httproutes":                      "HTTPRouteList",
+		"grpcroutes":                      "GRPCRouteList",
+		"referencegrants":                 "ReferenceGrantList",
+		"mutatingadmissionpolicies":       "MutatingAdmissionPolicyList",
 		"mutatingadmissionpolicybindings": "MutatingAdmissionPolicyBindingList",
 	}
 	for _, gvr := range append(append([]schema.GroupVersionResource{}, attackScenarioCoreGVRs...), attackScenarioOptionalGVRs...) {
