@@ -242,6 +242,32 @@ func TestCheckUpdateDestinationsRejectsDanglingLinksToSameMissingBaseline(t *tes
 	assert.Contains(t, updateErr.Error(), missing)
 }
 
+func TestCheckUpdateDestinationsResolvesDirectorySymlinkBeforeDotDot(t *testing.T) {
+	root := t.TempDir()
+	suite := filepath.Join(root, "suite")
+	ruleACase := filepath.Join(suite, "rule-a", "test", "alias")
+	ruleBCase := filepath.Join(suite, "rule-b", "test", "flagged")
+	subdir := filepath.Join(ruleBCase, "subdir")
+	require.NoError(t, os.MkdirAll(ruleACase, 0o750))
+	require.NoError(t, os.MkdirAll(subdir, 0o750))
+	jump := filepath.Join(suite, "jump")
+	symlinkOrSkip(t, subdir, jump)
+	target := jump + string(filepath.Separator) + ".." + string(filepath.Separator) + expectedFileName
+	symlinkOrSkip(t, target, filepath.Join(ruleACase, expectedFileName))
+
+	allRules := []RuleUnderTest{
+		{Name: "rule-a", Cases: []Case{{Name: "alias", Dir: ruleACase}}},
+		{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: ruleBCase}}},
+	}
+	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/alias$"))
+
+	updateErr := CheckUpdateDestinations(allRules, selected)
+	require.Error(t, updateErr)
+	assert.Contains(t, updateErr.Error(), "rule-a/alias")
+	assert.Contains(t, updateErr.Error(), "rule-b/flagged")
+	assert.Contains(t, updateErr.Error(), filepath.Join(ruleBCase, expectedFileName))
+}
+
 func TestCheckUpdateDestinationsRejectsHardLinkedBaseline(t *testing.T) {
 	root := t.TempDir()
 	ruleACase := filepath.Join(root, "rule-a", "test", "flagged")

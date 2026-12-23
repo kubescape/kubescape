@@ -107,39 +107,81 @@ func expectedDestination(c Case) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve case directory: %w", err)
 	}
-	candidate := filepath.Join(dir, expectedFileName)
-	for range 255 {
-		resolved, err := filepath.EvalSymlinks(candidate)
-		if err == nil {
-			return resolved, nil
+	resolved, err := resolvePath(filepath.Join(dir, expectedFileName))
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
+	}
+	return resolved, nil
+}
+
+// resolvePath walks path components in filesystem order so symlinks in
+// directories are followed before a later ".." is applied. A missing final
+// component is kept so destinations of dangling links can be compared.
+func resolvePath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	volume := filepath.VolumeName(abs)
+	resolved := rootForVolume(volume)
+	pending := splitPathComponents(abs[len(volume):])
+	symlinks := 0
+	for len(pending) > 0 {
+		component := pending[0]
+		pending = pending[1:]
+		switch component {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
 		}
-		if !os.IsNotExist(err) {
-			return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
-		}
-		if parent, err := filepath.EvalSymlinks(filepath.Dir(candidate)); err == nil {
-			candidate = filepath.Join(parent, filepath.Base(candidate))
-		}
+
+		candidate := filepath.Join(resolved, component)
 		info, err := os.Lstat(candidate)
 		if err != nil {
-			if os.IsNotExist(err) {
-				return candidate, nil
+			if !os.IsNotExist(err) {
+				return "", err
 			}
-			return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
+			resolved = candidate
+			continue
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
-			return candidate, nil
+			resolved = candidate
+			continue
+		}
+
+		symlinks++
+		if symlinks > 255 {
+			return "", fmt.Errorf("too many levels of symbolic links")
 		}
 		target, err := os.Readlink(candidate)
 		if err != nil {
-			return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
+			return "", err
 		}
 		if filepath.IsAbs(target) {
-			candidate = filepath.Clean(target)
-		} else {
-			candidate = filepath.Join(filepath.Dir(candidate), target)
+			volume = filepath.VolumeName(target)
+			resolved = rootForVolume(volume)
+			pending = append(splitPathComponents(target[len(volume):]), pending...)
+			continue
 		}
+		pending = append(splitPathComponents(target), pending...)
 	}
-	return "", fmt.Errorf("resolve %s: too many levels of symbolic links", expectedFileName)
+	return resolved, nil
+}
+
+func rootForVolume(volume string) string {
+	if volume == "" {
+		return string(filepath.Separator)
+	}
+	return volume + string(filepath.Separator)
+}
+
+func splitPathComponents(path string) []string {
+	if path == "" {
+		return nil
+	}
+	return strings.Split(filepath.ToSlash(path), "/")
 }
 
 // CheckUpdateDestinations rejects selected updates that would write to an
