@@ -1497,6 +1497,14 @@ func TestRedactArg_RegistryAndEtcdUserPassword(t *testing.T) {
 		{"skopeo copy --src-no-creds docker://a/app docker://b/app", "skopeo copy --src-no-creds docker://a/app docker://b/app"},
 		{"etcdctl get / && docker run --user 1000:1000 nginx", "etcdctl get / && docker run --user 1000:1000 nginx"},
 		{"podman run --user 1000:1000 nginx", "podman run --user 1000:1000 nginx"},
+		// etcdctl names the container, so --user before the image is podman's.
+		{"podman run --name etcdctl --user 1000:1000 nginx", "podman run --name etcdctl --user 1000:1000 nginx"},
+		{"podman run --name etcdctl --user 1000:1000 etcd:v3 --user root:" + fake + " get /", "podman run --name etcdctl --user 1000:1000 etcd:v3 --user root:XXXXXX get /"},
+		{"podman run --entrypoint etcdctl etcd:v3 --user root:" + fake + " get /", "podman run --entrypoint etcdctl etcd:v3 --user root:XXXXXX get /"},
+		{"docker exec web sudo -n curl -u ci:" + fake + " https://a.example.com", "docker exec web sudo -n curl -u ci:XXXXXX https://a.example.com"},
+		{"docker run web sudo -n curl -u ci:" + fake + " https://a.example.com", "docker run web sudo -n curl -u ci:XXXXXX https://a.example.com"},
+		{"docker run --name curl a.example.com/login -u ci:" + fake, "docker run --name curl a.example.com/login -u ci:XXXXXX"},
+		{"docker run --name curl curl:8 -u ci:" + fake + " https://a.example.com", "docker run --name curl curl:8 -u ci:XXXXXX https://a.example.com"},
 	} {
 		t.Run(tc.in, func(t *testing.T) {
 			assert.Equal(t, tc.want, redactArg(tc.in))

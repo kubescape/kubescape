@@ -562,6 +562,12 @@ type argState struct {
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
+	// runOptions is set between docker run and the image. valueUserFlags are
+	// those of the clients named by an option value there, as in --name
+	// etcdctl. They wait for the image, since a -u or --user before it is
+	// the run's own.
+	runOptions     bool
+	valueUserFlags []userPasswordFlags
 	// pendingUser holds those characters when the next word is the value
 	// of a user flag.
 	pendingUser string
@@ -707,6 +713,16 @@ func (s *argState) next(word string) {
 		if !s.started {
 			s.named = !strings.HasPrefix(word, "-")
 		}
+		optionValue := registryValue || runValue
+		if s.runOptions && !optionValue && !strings.HasPrefix(word, "-") {
+			// This word is the image.
+			for _, client := range s.valueUserFlags {
+				s.addUserFlags(client)
+			}
+			s.runOptions, s.valueUserFlags = false, nil
+		} else if name == "run" && s.registry && !s.registryOther && !s.entrypoint && !optionValue {
+			s.runOptions = true
+		}
 		switch name {
 		case "open", "connect":
 			// open in an lftp script, or its alias connect, is lftp's: it
@@ -722,7 +738,9 @@ func (s *argState) next(word string) {
 		default:
 			s.curl = s.curl || name == "curl"
 			s.lftp = s.lftp || name == "lftp"
-			if client, ok := userPasswordClients[name]; ok {
+			if client, ok := userPasswordClients[name]; ok && s.runOptions && optionValue && !entrypointValue {
+				s.valueUserFlags = append(s.valueUserFlags, client)
+			} else if ok {
 				s.addUserFlags(client)
 			}
 			if pf, ok := clientPasswordFlags[name]; ok {
