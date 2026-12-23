@@ -2,6 +2,8 @@ package opaprocessor
 
 import (
 	"context"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -2239,4 +2241,14 @@ func TestRemoveContainersData_NoEnvFromStaysEmpty(t *testing.T) {
 	containers := []corev1.Container{{Name: "app"}}
 	removeContainersData(containers)
 	assert.Nil(t, containers[0].EnvFrom, "a container without envFrom must not gain a placeholder")
+}
+
+// TestContainerRedactionHasOneCopy checks that containers and ephemeral containers
+// are redacted by the same code. They used to have a copy each, and a missing
+// redaction had to be added to both (see #2132).
+func TestContainerRedactionHasOneCopy(t *testing.T) {
+	src, err := os.ReadFile("processorhandlerutils.go")
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(string(src), "redactContainerSecrets(container."),
+		"containers are redacted in more than one place, use removeContainerData")
 }
