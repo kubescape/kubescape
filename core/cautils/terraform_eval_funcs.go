@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"strings"
 
+	ctyyaml "github.com/zclconf/go-cty-yaml"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
+	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -177,3 +179,91 @@ var listIndexFunc = function.New(&function.Spec{
 		return cty.NilVal, fmt.Errorf("item not found")
 	},
 })
+
+// yamlDecodeFunc is Terraform's yamldecode, with a limit on the size of the
+// decoded value. The document has to be decoded to know the type of the result,
+// and an alias stands for a whole value, so a short document can describe a
+// value with billions of elements. The size is therefore checked before the
+// return type is computed, which is earlier than boundTerraformFunction checks
+// the other functions.
+var yamlDecodeFunc = function.New(&function.Spec{
+	Params: []function.Parameter{
+		{Name: "src", Type: cty.String},
+	},
+	Type: func(args []cty.Value) (cty.Type, error) {
+		if !args[0].IsKnown() {
+			return cty.DynamicPseudoType, nil
+		}
+		src := []byte(args[0].AsString())
+		if err := checkYAMLSize(src, maxTerraformFunctionSize); err != nil {
+			return cty.NilType, function.NewArgError(0, err)
+		}
+		return ctyyaml.Standard.ImpliedType(src)
+	},
+	Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
+		return ctyyaml.Standard.Unmarshal([]byte(args[0].AsString()), retType)
+	},
+})
+
+// checkYAMLSize reports an error if the value described by a YAML document, with
+// every alias replaced by what it stands for, is larger than limit. yaml.v3
+// keeps aliases as references in a yaml.Node and limits the nesting depth, so
+// parsing the document for this check stays proportional to its length.
+func checkYAMLSize(src []byte, limit int) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(src, &doc); err != nil {
+		return err
+	}
+	sizes := map[*yaml.Node]int{}
+	var size func(node *yaml.Node) int
+	size = func(node *yaml.Node) int {
+		if node.Kind == yaml.AliasNode {
+			// Anchors are measured when they are defined, which is always
+			// before the alias. An alias inside its own anchor has no size yet;
+			// the decoder rejects it.
+			return sizes[node.Alias]
+		}
+		total := 1 + len(node.Value)
+		for i, child := range node.Content {
+			total = saturatingAdd(total, size(child), limit)
+			if node.Kind == yaml.MappingNode && i%2 == 0 {
+				total = saturatingAdd(total, yamlNumericKeySize(child), limit)
+			}
+		}
+		if node.Anchor != "" {
+			sizes[node] = total
+		}
+		return total
+	}
+	if size(&doc) > limit {
+		return fmt.Errorf("the decoded value exceeds the size limit of %d bytes", limit)
+	}
+	return nil
+}
+
+// yamlNumericKeySize returns the size of a mapping key that the decoder reads
+// as a number, or 0 for any other key. Keys become strings with all digits
+// written out, so 1e100000000 is a key of 100 MB. Quoted keys and keys tagged
+// !!str are strings already, and are kept as written.
+func yamlNumericKeySize(key *yaml.Node) int {
+	if key.Kind != yaml.ScalarNode {
+		return 0
+	}
+	digits := key.Value
+	switch {
+	case key.Style&yaml.TaggedStyle != 0:
+		if key.ShortTag() == "!!str" {
+			return 0
+		}
+		// With a tag such as !!float the decoder drops underscores, and it reads
+		// even a quoted "_1e9" as a number.
+		digits = strings.ReplaceAll(digits, "_", "")
+	case key.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle) != 0:
+		return 0
+	}
+	num, err := cty.ParseNumberVal(digits)
+	if err != nil {
+		return 0
+	}
+	return terraformNumberSize(num)
+}
