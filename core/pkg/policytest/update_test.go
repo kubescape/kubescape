@@ -219,6 +219,29 @@ func TestCheckUpdateDestinationsRejectsDanglingSharedBaseline(t *testing.T) {
 	assert.Contains(t, updateErr.Error(), filepath.Join(ruleBCase, expectedFileName))
 }
 
+func TestCheckUpdateDestinationsRejectsDanglingLinksToSameMissingBaseline(t *testing.T) {
+	root := t.TempDir()
+	ruleACase := filepath.Join(root, "rule-a", "test", "alias")
+	ruleBCase := filepath.Join(root, "rule-b", "test", "flagged")
+	require.NoError(t, os.MkdirAll(ruleACase, 0o750))
+	require.NoError(t, os.MkdirAll(ruleBCase, 0o750))
+	missing := filepath.Join(root, "shared-expected.json")
+	symlinkOrSkip(t, missing, filepath.Join(ruleACase, expectedFileName))
+	symlinkOrSkip(t, missing, filepath.Join(ruleBCase, expectedFileName))
+
+	allRules := []RuleUnderTest{
+		{Name: "rule-a", Cases: []Case{{Name: "alias", Dir: ruleACase}}},
+		{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: ruleBCase}}},
+	}
+	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/alias$"))
+
+	updateErr := CheckUpdateDestinations(allRules, selected)
+	require.Error(t, updateErr)
+	assert.Contains(t, updateErr.Error(), "rule-a/alias")
+	assert.Contains(t, updateErr.Error(), "rule-b/flagged")
+	assert.Contains(t, updateErr.Error(), missing)
+}
+
 func TestCheckUpdateDestinationsRejectsHardLinkedBaseline(t *testing.T) {
 	root := t.TempDir()
 	ruleACase := filepath.Join(root, "rule-a", "test", "flagged")
