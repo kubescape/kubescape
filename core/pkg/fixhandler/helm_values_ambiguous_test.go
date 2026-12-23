@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	logger "github.com/kubescape/go-logger"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -127,6 +128,76 @@ func TestWriteHelmValuesFile_LeavesOutAResourceThatMatchesSeveralRenderedResourc
 			content, readErr := os.ReadFile(out)
 			require.NoError(t, readErr)
 			assert.Equal(t, "web:\n  securityContext:\n    allowPrivilegeEscalation: false\n", string(content))
+		})
+	}
+}
+
+// captureHelmValuesLog returns what is logged until the test ends.
+func captureHelmValuesLog(t *testing.T) func() string {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), "log"))
+	require.NoError(t, err)
+	prev := logger.L().GetWriter()
+	logger.L().SetWriter(f)
+	t.Cleanup(func() {
+		logger.L().SetWriter(prev)
+		_ = f.Close()
+	})
+	return func() string {
+		b, err := os.ReadFile(f.Name())
+		require.NoError(t, err)
+		return string(b)
+	}
+}
+
+// A successful export says which correlated values are missing from the file
+// and which are in it without being checked on every resource (#7296).
+func TestWriteHelmValuesFile_WarnsAboutAPartialExport(t *testing.T) {
+	const jobKey, webKey = "job.securityContext.allowPrivilegeEscalation", "web.securityContext.allowPrivilegeEscalation"
+	for _, tt := range []struct {
+		name    string
+		change  func(job, web *HelmFixSuggestion)
+		want    string
+		notWant string
+	}{
+		{
+			name:   "key of an ambiguous resource is left out",
+			change: func(_, _ *HelmFixSuggestion) {},
+			want:   "leaving .Values." + jobKey + " of Job with generateName",
+		},
+		{
+			name:    "ambiguous resource shares a key that is written",
+			change:  func(job, _ *HelmFixSuggestion) { job.ValuesPaths = []string{webKey} },
+			want:    "for another resource, but was not checked on Job with generateName",
+			notWant: "leaving .Values.",
+		},
+		{
+			name: "key that does not change the resource is left out",
+			change: func(job, web *HelmFixSuggestion) {
+				*job = *web
+				job.ValuesPaths = []string{jobKey}
+			},
+			want: "leaving .Values." + jobKey + " of Deployment/web",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			useScanReportRedactor(t)
+			chartDir := writeAmbiguousJobsChart(t)
+			out := filepath.Join(t.TempDir(), "values.yaml")
+			job, web := unnamedJobSuggestion(t, chartDir), namedWebSuggestion(t, chartDir)
+			tt.change(&job, &web)
+			logged := captureHelmValuesLog(t)
+
+			require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{job, web}, out, false))
+
+			content, err := os.ReadFile(out)
+			require.NoError(t, err)
+			assert.Equal(t, "web:\n  securityContext:\n    allowPrivilegeEscalation: false\n", string(content))
+			assert.Contains(t, logged(), tt.want)
+			assert.NotContains(t, logged(), "leaving .Values."+webKey)
+			if tt.notWant != "" {
+				assert.NotContains(t, logged(), tt.notWant)
+			}
 		})
 	}
 }

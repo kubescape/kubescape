@@ -945,6 +945,33 @@ type pendingHelmValue struct {
 	valuesPath string
 }
 
+// warnUnverifiedHelmValues names every correlated key that is not in the file,
+// and every key that is in it for another resource but could not be checked on
+// this one. The file and the exit code do not show either.
+func warnUnverifiedHelmValues(correlated []pendingHelmValue, ambiguous map[*reporthandling.Resource]error, verified map[string]string, path string) {
+	warned := make(map[string]bool)
+	for _, p := range correlated {
+		_, written := verified[p.valuesPath]
+		err := ambiguous[p.suggestion.Resource]
+		name := helmSuggestionResourceName(p.suggestion)
+		var msg string
+		switch {
+		case written && err == nil:
+			continue
+		case written:
+			msg = fmt.Sprintf(".Values.%s is in %q for another resource, but was not checked on %s: %v", p.valuesPath, path, name, err)
+		case err != nil:
+			msg = fmt.Sprintf("leaving .Values.%s of %s out of %q: %v", p.valuesPath, name, path, err)
+		default:
+			msg = fmt.Sprintf("leaving .Values.%s of %s out of %q: the chart did not render the expected fix with it", p.valuesPath, name, path)
+		}
+		if !warned[msg] {
+			warned[msg] = true
+			logger.L().Warning(msg)
+		}
+	}
+}
+
 // WriteHelmValuesFile writes the correlated .Values edits from every Helm
 // suggestion into path as one YAML snippet, so a user who opted in with
 // --output-helm-values gets a file to review instead of copying the printed
@@ -1014,13 +1041,13 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 				return err
 			}
 			ambiguous[p.suggestion.Resource] = err
-			logger.L().Warning(fmt.Sprintf("leaving the Helm values of %s out of %q: %v", helmSuggestionResourceName(p.suggestion), path, err))
 			continue
 		}
 		if p.suggestion.Resource != nil {
 			checkedFidelity[p.suggestion.Resource] = true
 		}
 	}
+	correlated := pending
 	if len(ambiguous) > 0 {
 		kept := pending[:0:0]
 		var firstErr error
@@ -1106,6 +1133,7 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 		return fmt.Errorf("no correlated Helm values to write to %q: the keys did not verify together, so nothing was written", path)
 	}
 	byPath = verified
+	warnUnverifiedHelmValues(correlated, ambiguous, verified, path)
 
 	// Deterministic order: sorting by values path keeps the file stable
 	// across runs regardless of suggestion order.
@@ -1158,6 +1186,9 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 // helmSuggestionResourceName names a suggestion's resource as Kind/name, or
 // Kind with generateName prefix when it has no name.
 func helmSuggestionResourceName(s HelmFixSuggestion) string {
+	if s.Resource == nil {
+		return s.TemplateFile
+	}
 	name := s.Resource.GetName()
 	if name == "" {
 		if metadata, ok := s.Resource.GetObject()["metadata"].(map[string]interface{}); ok {

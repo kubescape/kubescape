@@ -1197,6 +1197,33 @@ resource's fix path does not map reliably back to a template line. Resources
 from any other source are listed as unfixed with the reason. To generate machine-applicable
 Kustomize JSON 6902 patches for Helm-rendered resources, use `--output-kustomize`.
 
+### Helm values export
+
+`--output-helm-values <file>` writes the suggested `values.yaml` edits for a Helm chart
+to a file. Each value is checked by rendering the chart with it, and only the
+values that give the expected fix are written.
+
+The file can be partial even when the command succeeds. The command fails only when
+there is nothing to write or the file would be wrong. When it leaves a value out, it
+logs a warning that names the value and the resource:
+
+- `leaving .Values.<key> of <resource> out of "<file>"`: the fix is not in the file.
+  Either the rendered chart did not contain the expected fix, or the resource
+  matched more than one rendered resource, such as two Jobs that have only a
+  `generateName`.
+- `.Values.<key> is in "<file>" for another resource, but was not checked on <resource>`:
+  the value is in the file, but its effect on this resource is unknown.
+
+Fixes that don't match any `.Values` key are not in the file and have no warning.
+They are only in the printed suggestions. In a pipeline, don't rely on the exit code
+or the file alone. Read the warnings, then rescan the chart with the file. If you
+deploy with other values files, pass them first:
+
+```bash
+kubescape fix output.json --output-helm-values ./proposed-values.yaml
+kubescape scan ./my-chart --values ./proposed-values.yaml
+```
+
 ### Helm-rendered resources and Kustomize overlays
 
 When Helm charts cannot be modified in place (for example, third-party charts or GitOps pipelines),
@@ -1302,6 +1329,7 @@ a config omits, so the live `envFrom` survives.
 | `--output-patch` | Write the fixes for manifest files to this file as one unified diff instead of changing the manifests. Apply it from the scanned directory with `git apply` or `patch -p1`. The manifests are never modified, and an existing file is replaced only with `--no-confirm`. Not for cluster scans; cannot be combined with `--output-dir`, `--dry-run` or `--verify` | - |
 | `--verify` | After the fixes are applied in place, rescan the scanned directories and report, for each fixed control, whether the finding is `resolved`, `still failing` or `unverified`. Exits with an error unless every fix is resolved. Cannot be combined with `--dry-run`, `--output-dir` or `--output-patch`; not for cluster scans | `false` |
 | `--controls-config` | With `--verify`, the controls-config file the rescan uses instead of the one the report records. `--verify` refuses to run, before anything is changed or written, if the file it would use cannot be read or holds no control inputs. Only applies to `--verify` | - |
+| `--output-helm-values` | Write the suggested `values.yaml` edits for Helm-rendered resources into this file. The file can be partial even when the command succeeds, so check the warnings (see [Helm values export](#helm-values-export)). An existing file is replaced only with `--no-confirm`. Cannot be combined with `--dry-run` | - |
 | `--output-kustomize` | Write a `kustomization.yaml` and JSON 6902 patch files for Helm-rendered resources into this directory. A non-empty directory is refused unless `--no-confirm` is passed | - |
 | `--output-post-renderer <dir>` | Write an executable Helm `--post-renderer` script into this directory. Requires `--output-kustomize` to also be set. Apply with: `helm install <release> <chart> --post-renderer <dir>/renderer.sh` | - |
 | `-f`, `--values` | Specify Helm values in a YAML file (can specify multiple) | - |
