@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -208,12 +207,24 @@ func TestWriteHelmValuesFile_WarnsPerNamespace(t *testing.T) {
 	const jobKey = "job.securityContext.allowPrivilegeEscalation"
 	useScanReportRedactor(t)
 	chartDir := writeAmbiguousJobsChart(t)
-	web, err := os.ReadFile(filepath.Join(chartDir, "templates", "web.yaml"))
-	require.NoError(t, err)
 	suggestions := []HelmFixSuggestion{namedWebSuggestion(t, chartDir)}
 	for _, ns := range []string{"blue", "green"} {
-		manifest := strings.Replace(string(web), "  name: web\n", "  name: web\n  namespace: "+ns+"\n", 1)
-		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", ns+".yaml"), []byte(manifest), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", ns+".yaml"), []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: `+ns+`
+spec:
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+      - name: web
+        image: nginx
+        securityContext:
+          allowPrivilegeEscalation: {{ .Values.web.securityContext.allowPrivilegeEscalation }}
+`), 0600))
 		s := namedWebSuggestion(t, chartDir)
 		s.TemplateFile = "templates/" + ns + ".yaml"
 		s.ValuesPaths = []string{jobKey}
