@@ -324,7 +324,9 @@ By default, step 3 schedules the cached report for deletion even if the download
 curl --fail -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID&keep=true" -o results.json
 ```
 
-Verify that the saved `results.json` contains a complete report for the requested scan ID. Retry the same request if needed. Once verified, have a caller with `delete` on `scanresults` remove the cached copy to free space.
+Verify that the saved `results.json` contains a complete report for the requested scan ID. Retry the same request if needed.
+
+Before sending DELETE, make sure the server logs warnings. Use `KS_LOGGER_LEVEL=warning`, `info`, or `debug` on the server. `KS_LOGGER_LEVEL=error` hides cleanup failures. Once you have verified the report, a caller with `delete` on `scanresults` can remove the cached copy to free space.
 
 ```bash
 curl --fail -X DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID"
