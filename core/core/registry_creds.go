@@ -108,7 +108,8 @@ func resolveRegistryCredentials(ctx context.Context, secrets *pullSecretCache, w
 		namespace = "default"
 	}
 
-	if len(imagePullSecrets) == 0 {
+	fromServiceAccount := len(imagePullSecrets) == 0
+	if fromServiceAccount {
 		// Admission has already copied them to a pod, so a pod without any uses none.
 		if wl.GetKind() == "Pod" {
 			return nil
@@ -150,6 +151,7 @@ func resolveRegistryCredentials(ctx context.Context, secrets *pullSecretCache, w
 
 		for _, m := range matches {
 			m.secret = i
+			m.credentials.FromServiceAccount = fromServiceAccount
 			resolved = append(resolved, m)
 		}
 	}

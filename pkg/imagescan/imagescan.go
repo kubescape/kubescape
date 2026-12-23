@@ -128,6 +128,10 @@ type RegistryCredentials struct {
 	Username  string
 	Password  string
 	Token     string
+
+	// FromServiceAccount marks a pull secret that the workload does not name
+	// itself. Such a credential does not replace the ones the user passed.
+	FromServiceAccount bool
 }
 
 func (c RegistryCredentials) hasAuthenticator() bool {
