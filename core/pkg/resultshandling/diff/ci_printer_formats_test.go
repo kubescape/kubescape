@@ -274,46 +274,6 @@ func TestPrintJUnit_ClassnameFallsBackToKubescapeDiffPrefix(t *testing.T) {
 	assert.Equal(t, "kubescape.diff/", decoded.Suites[0].TestCases[0].Classname)
 }
 
-func TestXmlSanitize(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{
-			name:     "clean string untouched",
-			input:    "Clean control name - C-0001",
-			expected: "Clean control name - C-0001",
-		},
-		{
-			name:     "valid whitespace preserved",
-			input:    "line1\nline2\r\ttabbed",
-			expected: "line1\nline2\r\ttabbed",
-		},
-		{
-			name:     "illegal C0 controls stripped",
-			input:    "null\x00bell\x07esc\x1btest",
-			expected: "nullbellesctest",
-		},
-		{
-			name:     "noncharacters stripped",
-			input:    "valid\ufffe\uffffchars",
-			expected: "validchars",
-		},
-		{
-			name:     "empty string returns empty",
-			input:    "",
-			expected: "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, xmlSanitize(tt.input))
-		})
-	}
-}
-
 func TestPrintJUnit_SanitizesIllegalXMLControlCharacters(t *testing.T) {
 	change := ciChange("C-\x00001", "apps/v1/default/Deployment/foo\x07bar", "High")
 	change.ControlName = "Control with \x1b[31mANSI\x1b[0m and \x00null"

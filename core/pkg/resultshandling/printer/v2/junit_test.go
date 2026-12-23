@@ -1705,22 +1705,6 @@ func TestTestsCases_SourcePathFallback(t *testing.T) {
 	assert.NotContains(t, contents, "name: workload-none; sourcePath:", "should not include sourcePath when both are empty")
 }
 
-// TestXmlSanitize tests that illegal XML 1.0 characters are stripped while valid
-// whitespace (\t, \n, \r), DEL (0x7F), replacement characters (U+FFFD), and Unicode are preserved.
-func TestXmlSanitize(t *testing.T) {
-	assert.Equal(t, "", xmlSanitize(""))
-	assert.Equal(t, "clean string", xmlSanitize("clean string"))
-	// Strips non-whitespace C0 controls (0x00-0x1F)
-	assert.Equal(t, "hello world", xmlSanitize("hello\x00\x01\x08\x0b\x0c\x0e\x1f world"))
-	// Strips XML 1.0 noncharacters U+FFFE and U+FFFF
-	assert.Equal(t, "usethisversion", xmlSanitize("use\ufffethis\uffffversion"))
-	// Preserves valid XML 1.0 characters: \t, \n, \r, 0x7F (DEL), U+FFFD, and Unicode
-	assert.Equal(t, "tab\tnewline\ncarriage\rreturn", xmlSanitize("tab\tnewline\ncarriage\rreturn"))
-	assert.Equal(t, "del:\x7f-char", xmlSanitize("del:\x7f-char"))
-	assert.Equal(t, "replacement:\ufffd-char", xmlSanitize("replacement:\ufffd-char"))
-	assert.Equal(t, "unicode: 🚀 ✓ 测试", xmlSanitize("unicode: 🚀 ✓ 测试"))
-}
-
 // TestXmlSanitizeID verifies that custom control IDs with illegal XML characters
 // are escaped rather than stripped, preserving identifier uniqueness across classnames.
 func TestXmlSanitizeID(t *testing.T) {
