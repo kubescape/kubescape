@@ -581,24 +581,27 @@ func ClonedInputPath(input string, depthOpt ...int) (string, error) {
 	if subPath == "" {
 		return clonedRepo, nil
 	}
+	// The input can carry credentials, as user info or in its query. Errors name
+	// the repository by its parsed URL, which has neither.
+	repoURL := gitURL.GetURL().String()
 	// Clean the path first, so that the containment check and the loader see
 	// the same path. Checked as written, link/../.. follows the symlink before
 	// going up, while filepath.Join drops link/.. without looking at it.
 	rel := filepath.Clean(filepath.FromSlash(subPath))
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("path %q in %s: %w", subPath, input, pathcontainment.ErrPathEscapesWorkspace)
+		return "", fmt.Errorf("path %q in %s: %w", subPath, repoURL, pathcontainment.ErrPathEscapesWorkspace)
 	}
 	if _, err := pathcontainment.ResolveContainedPath(clonedRepo, rel); err != nil {
-		return "", fmt.Errorf("path %q in %s: %w", subPath, input, err)
+		return "", fmt.Errorf("path %q in %s: %w", subPath, repoURL, err)
 	}
 	// The clone's own spelling of its path is kept, since the loader computes
 	// relative paths against it.
 	target := filepath.Join(clonedRepo, rel)
 	if _, err := os.Stat(target); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return "", fmt.Errorf("path %q in %s is not in the repository", subPath, input)
+			return "", fmt.Errorf("path %q is not in the repository %s", subPath, repoURL)
 		}
-		return "", fmt.Errorf("path %q in %s: %w", subPath, input, err)
+		return "", fmt.Errorf("path %q in %s: %w", subPath, repoURL, err)
 	}
 	return target, nil
 }

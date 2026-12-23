@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -155,4 +156,44 @@ func TestClonedInputPathFollowsTheURLPath(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, got)
 	})
+}
+
+// A link can carry a token, as user info or in its query (GitHub adds one to
+// the raw links of private repositories). No error may repeat it.
+func TestClonedInputPathErrorsHaveNoCredentials(t *testing.T) {
+	symlinks := map[string]string{"escape": ".."}
+	if runtime.GOOS == "windows" {
+		symlinks = nil // creating symlinks needs extra rights
+	}
+	originDir, _ := subPathOrigin(t, symlinks)
+
+	for name, path := range map[string]string{
+		"missing path":              "missing",
+		"path below a file":         "top.yaml/pod.yaml",
+		"path outside the clone":    "deploy/../../outside",
+		"symlink out of the clone":  "escape",
+		"path below such a symlink": "escape/pod.yaml",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if symlinks == nil && strings.HasPrefix(path, "escape") {
+				t.Skip("creating symlinks needs extra rights on Windows")
+			}
+			resetRepoWorkspaceState(t)
+			useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+				local := *options
+				local.URL, local.Auth = originDir, nil
+				return git.PlainClone(path, isBare, &local)
+			})
+
+			url := "https://dummyuser:dummypassword@github.com/kubescape/kubescape/tree/main/" + path + "?token=dummytoken"
+			_, err := cloneRepo(context.Background(), authenticatedGitURL(t, url), 1)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, ReleaseClonedRepo(url, 1)) })
+
+			_, err = ClonedInputPath(url, 1)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "dummy")
+			assert.Contains(t, err.Error(), "https://github.com/kubescape/kubescape")
+		})
+	}
 }
