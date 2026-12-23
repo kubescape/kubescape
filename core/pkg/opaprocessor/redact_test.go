@@ -841,6 +841,118 @@ func TestRedactCommandLine_NestedScriptSubstitutionsBoundedWork(t *testing.T) {
 	})
 }
 
+func TestRedactionLimitsFailClosed(t *testing.T) {
+	wrap := func(inner string, depth int) string {
+		s := inner
+		for range depth {
+			s = "echo -c $(" + s + ")"
+		}
+		return s
+	}
+
+	t.Run("deeply nested script is masked", func(t *testing.T) {
+		script := wrap("app --password $(printf "+fake+")", maxRedactionDepth+20)
+		argv := []string{"sh", "-c", script}
+		start := time.Now()
+		redactCommandLine(argv)
+		elapsed := time.Since(start)
+		assert.Equal(t, redactedValue, argv[2])
+		assert.NotContains(t, argv[2], fake)
+		assert.Less(t, elapsed, 2*time.Second)
+
+		assert.Equal(t, redactedValue, redactArg(script))
+		assert.Equal(t, redactedValue, redactArg(wrap("echo ok", maxRedactionDepth+20)))
+	})
+
+	t.Run("oversized argument is masked", func(t *testing.T) {
+		huge := "app --password " + fake + " " + strings.Repeat("x", maxRedactionInputBytes)
+		assert.Equal(t, redactedValue, redactArg(huge))
+
+		argv := []string{"sh", "-c", huge}
+		redactCommandLine(argv)
+		assert.Equal(t, []string{"sh", "-c", redactedValue}, argv)
+	})
+
+	t.Run("command line total size is bounded", func(t *testing.T) {
+		argv := make([]string, 0, 6)
+		for i := 0; i < 5; i++ {
+			argv = append(argv, strings.Repeat("a", 60<<10))
+		}
+		argv = append(argv, "app --password "+fake)
+		redactCommandLine(argv)
+		for i := 4; i < len(argv); i++ {
+			assert.Equal(t, redactedValue, argv[i])
+		}
+		assert.NotContains(t, strings.Join(argv, " "), fake)
+	})
+
+	t.Run("too many substitutions are masked", func(t *testing.T) {
+		many := strings.Repeat("$(echo ok) ", maxRedactionSubstitutions+1)
+		start := time.Now()
+		got := redactArg(many)
+		elapsed := time.Since(start)
+		assert.Equal(t, redactedValue, got)
+		assert.Less(t, elapsed, 2*time.Second)
+	})
+
+	t.Run("substitutions after a quoted apostrophe in backticks are counted", func(t *testing.T) {
+		many := "`echo \"don't\"` " + strings.Repeat("$(echo ok) ", maxRedactionSubstitutions+1)
+		assert.Equal(t, redactedValue, redactArg(many))
+	})
+
+	t.Run("quoted substitution literal inside backticks is not over-masked", func(t *testing.T) {
+		seq := strings.Repeat("`echo '$(foo'` ", maxRedactionDepth+10)
+		assert.Equal(t, seq, redactArg(seq))
+	})
+
+	t.Run("double-quoted substitutions inside backticks are counted", func(t *testing.T) {
+		accepted := strings.TrimSpace(strings.Repeat("`echo \"don't $(echo ok)\"` ", maxRedactionSubstitutions/2))
+		assert.Equal(t, accepted, redactArg(accepted))
+
+		overLimit := strings.TrimSpace(strings.Repeat("`echo \"don't $(echo ok)\"` ", maxRedactionSubstitutions/2+1))
+		assert.Equal(t, redactedValue, redactArg(overLimit))
+	})
+
+	t.Run("cross-frame backtick closures are masked", func(t *testing.T) {
+		prefix := "`$( '`" + strings.Repeat("$(", maxRedactionDepth+1) + "echo ok" + strings.Repeat(")", maxRedactionDepth+1)
+		for _, tail := range []string{"[REDACTED]=SECRET", " [REDACTED]=SECRET"} {
+			assert.Equal(t, redactedValue, redactArg(prefix+tail))
+		}
+	})
+
+	t.Run("ordinary nested substitutions inside backticks are preserved", func(t *testing.T) {
+		script := "`echo $(echo $(echo ok))`"
+		assert.Equal(t, script, redactArg(script))
+
+		escaped := "`echo $(printf '%s' '\\`')`"
+		assert.Equal(t, escaped, redactArg(escaped))
+	})
+
+	t.Run("long assignment chain is bounded", func(t *testing.T) {
+		chain := strings.Repeat("a=", 16000) + "password=" + fake
+		start := time.Now()
+		got := redactArg(chain)
+		elapsed := time.Since(start)
+		assert.Equal(t, strings.Repeat("a=", maxRedactionDepth+1)+redactedValue, got)
+		assert.NotContains(t, got, fake)
+		assert.Less(t, elapsed, 2*time.Second)
+	})
+
+	t.Run("oversized secret flag keeps next value masked", func(t *testing.T) {
+		oversized := "--token" + strings.Repeat("x", maxRedactionInputBytes)
+		argv := []string{"app", oversized, fake}
+		redactCommandLine(argv)
+		assert.Equal(t, redactedValue, argv[1])
+		assert.Equal(t, redactedValue, argv[2])
+
+		command := []string{"app", oversized}
+		args := []string{fake}
+		redactCommandLine(command, args)
+		assert.Equal(t, redactedValue, command[1])
+		assert.Equal(t, redactedValue, args[0])
+	})
+}
+
 func TestIsSecretName_AnnotationNames(t *testing.T) {
 	for _, name := range []string{"db-pass", "pwd", "auth", "connection-string", "passphrase"} {
 		assert.True(t, isSecretName(name), name)
@@ -1087,6 +1199,97 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 		{
 			[]string{"docker", "--debug", "run", "-it", "--rm", "alpine", "login", "-p", "8080:80"},
 			[]string{"docker", "--debug", "run", "-it", "--rm", "alpine", "login", "-p", "8080:80"},
+		},
+		// The value of a run option can be named docker or login: it is not a
+		// registry client, so the port stays, and a real nested login is masked.
+		{
+			[]string{"docker", "run", "-e", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "-e", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+		},
+		{
+			[]string{"sh", "-c", "docker run -e docker -e login -p 8080:80 nginx"},
+			[]string{"sh", "-c", "docker run -e docker -e login -p 8080:80 nginx"},
+		},
+		{
+			[]string{"podman", "run", "--env", "docker", "-p", "8080:80", "nginx"},
+			[]string{"podman", "run", "--env", "docker", "-p", "8080:80", "nginx"},
+		},
+		{
+			[]string{"docker", "run", "-e", "A=1", "alpine", "docker", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "-e", "A=1", "alpine", "docker", "login", "-p", "XXXXXX", "registry"},
+		},
+		// A run option can end a group of short options.
+		{
+			[]string{"docker", "run", "-ite", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "-ite", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+		},
+		// A registry client chosen as the entrypoint still logs in.
+		{
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"sh", "-c", "docker run --rm --entrypoint docker docker:cli login -p " + fake + " registry"},
+			[]string{"sh", "-c", "docker run --rm --entrypoint docker docker:cli login -p XXXXXX registry"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint=/usr/bin/docker", "docker:cli", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "--entrypoint=/usr/bin/docker", "docker:cli", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "run", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "run", "-p", "8080:80", "nginx"},
+		},
+		// A registry client chosen as the entrypoint still logs in.
+		{
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"sh", "-c", "docker run --rm --entrypoint docker docker:cli login -p " + fake + " registry"},
+			[]string{"sh", "-c", "docker run --rm --entrypoint docker docker:cli login -p XXXXXX registry"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint=/usr/bin/docker", "docker:cli", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "--entrypoint=/usr/bin/docker", "docker:cli", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint=docker", "docker:cli", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "--entrypoint=docker", "docker:cli", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "run", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "run", "-p", "8080:80", "nginx"},
+		},
+		// Attached and unknown option values do not hide a nested login.
+		{
+			[]string{"docker", "run", "--entrypoint=xargs", "-i=false", "alpine", "-p", "docker", "login", "-p", fake},
+			[]string{"docker", "run", "--entrypoint=xargs", "-i=false", "alpine", "-p", "docker", "login", "-p", "XXXXXX"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint=xargs", "-v/tmp:/c", "alpine", "-p", "docker", "login", "-p", fake},
+			[]string{"docker", "run", "--entrypoint=xargs", "-v/tmp:/c", "alpine", "-p", "docker", "login", "-p", "XXXXXX"},
+		},
+		{
+			[]string{"docker", "run", "alpine", "echo", "run", "-p", "docker", "login", "-p", fake},
+			[]string{"docker", "run", "alpine", "echo", "run", "-p", "docker", "login", "-p", "XXXXXX"},
+		},
+		{
+			[]string{"docker", "run", "--log-driver", "json-file", "-e", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "--log-driver", "json-file", "-e", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+		},
+		// Words after the image are not run options.
+		{
+			[]string{"docker", "run", "alpine", "xargs", "-p", "docker", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "alpine", "xargs", "-p", "docker", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"sh", "-c", "docker run --rm alpine xargs -p docker login -p " + fake + " registry"},
+			[]string{"sh", "-c", "docker run --rm alpine xargs -p docker login -p XXXXXX registry"},
+		},
+		{
+			[]string{"sudo", "-u", "root", "docker", "login", "-p", fake, "registry"},
+			[]string{"sudo", "-u", "root", "docker", "login", "-p", "XXXXXX", "registry"},
 		},
 		{
 			[]string{"sh", "-c", "docker login -u ci -p " + fake + " r.example.com && docker run -p 8080:80 nginx"},
@@ -1410,4 +1613,34 @@ func TestRedactCommandLine_CurlCookie(t *testing.T) {
 	redactCommandLine(command, args)
 	assert.Equal(t, []string{"curl", "-b"}, command)
 	assert.Equal(t, []string{"XXXXXX", "https://x"}, args)
+}
+
+func TestRedactArg_EntrypointWithOtherRunValues(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"docker run --entrypoint docker -e podman docker:cli login -p " + fake + " r.example.com", "docker run --entrypoint docker -e podman docker:cli login -p XXXXXX r.example.com"},
+		{"docker run --entrypoint=docker -e podman docker:cli login -p " + fake + " r.example.com", "docker run --entrypoint=docker -e podman docker:cli login -p XXXXXX r.example.com"},
+		{"docker run --entrypoint=docker -e login -p 8080:80 docker:cli version", "docker run --entrypoint=docker -e login -p 8080:80 docker:cli version"},
+		{"docker run --entrypoint=xargs -i=false alpine -p docker login -p " + fake, "docker run --entrypoint=xargs -i=false alpine -p docker login -p XXXXXX"},
+		{"docker run --entrypoint=xargs -v/tmp:/c alpine -p docker login -p " + fake, "docker run --entrypoint=xargs -v/tmp:/c alpine -p docker login -p XXXXXX"},
+		{"docker run alpine xargs -p docker login -p " + fake, "docker run alpine xargs -p docker login -p XXXXXX"},
+		{"docker run alpine echo run -p docker login -p " + fake, "docker run alpine echo run -p docker login -p XXXXXX"},
+		{"docker run --log-driver json-file -e docker -e login -p 8080:80 nginx", "docker run --log-driver json-file -e docker -e login -p 8080:80 nginx"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
+func TestRedactArg_AttachedValueBeforeLogin(t *testing.T) {
+	// The rest of -cstage is the value of -c, so login is not a run value.
+	for _, client := range []string{"xargs -p docker", "--entrypoint=docker docker:cli"} {
+		in := "docker run alpine " + client + " -cstage login -p " + fake + " registry"
+		want := "docker run alpine " + client + " -cstage login -p XXXXXX registry"
+		assert.Equal(t, want, redactArg(in))
+
+		argv := strings.Fields(in)
+		redactCommandLine(argv)
+		assert.Equal(t, strings.Fields(want), argv)
+	}
 }

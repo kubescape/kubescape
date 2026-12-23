@@ -613,7 +613,7 @@ Bind policies to specific resources:
 ```bash
 kubescape vap create-policy-binding \
   --name my-policy-binding \
-  --policy c-0016 \
+  --control C-0016 \
   --namespace my-namespace | kubectl apply -f -
 ```
 
@@ -622,7 +622,8 @@ kubescape vap create-policy-binding \
 | Flag | Description | Required |
 |------|-------------|----------|
 | `-n, --name` | Name of the policy binding | Yes |
-| `-p, --policy` | Policy/control to bind | Yes |
+| `-c, --control` | Kubescape control ID to bind, e.g. `C-0057`; binds that control's policy by its name in the library embedded in kubescape, which `vap deploy-library` installs by default. After `deploy-library --from-release`, check that the installed policy has the same name | One of `--control` or `--policy` |
+| `-p, --policy` | Exact name of an installed ValidatingAdmissionPolicy, e.g. `kubescape-c-0057-privileged-container-denied`. Not a control ID: a binding to a name no policy has enforces nothing | One of `--control` or `--policy` |
 | `--namespace` | Namespace selector (can be repeated) | No |
 | `--label` | Label selector in `key=value` format | No |
 | `-a, --action` | Action on failure: `Deny`, `Audit`, `Warn` (can be repeated; `Deny` and `Warn` cannot be combined) | No (default: `Deny`) |
@@ -634,14 +635,14 @@ kubescape vap create-policy-binding \
 # Report on non-compliant resources in production first
 kubescape vap create-policy-binding \
   --name privileged-containers \
-  --policy c-0057 \
+  --control C-0057 \
   --namespace production \
   --action Audit --action Warn | kubectl apply -f -
 
 # Once the findings look right, switch the same binding to Deny
 kubescape vap create-policy-binding \
   --name privileged-containers \
-  --policy c-0057 \
+  --control C-0057 \
   --namespace production \
   --action Deny | kubectl apply -f -
 ```

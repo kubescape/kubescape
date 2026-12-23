@@ -120,14 +120,13 @@ kubescape scan [target] [flags]
 | `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence` | `false` |
 | `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. In every view, `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field (the field is left out when the rollup is empty, and from the deprecated `--format-version v1` JSON), and formats such as `junit`, `sarif` and `html` do not include it. The view can also change the frameworks a scan runs, and so its results: `security` scans files with `workloadscan` and `allcontrols`, and the other views with `allcontrols`, `nsa` and `mitre` | `security` |
 | `--dry-run` | Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only | `false` |
-| `--watch` | Scan the given local files or directories, then scan again whenever they change, saying which findings are new, resolved or unchanged, until the command is interrupted. Local manifests only: not for a cluster, an image scan, a remote repository or standard input. The command refuses flags a watch cannot honour: `--format`, `--output`, `--notify`, `--submit`, `--baseline` and the other `--baseline-*` flags, `--scan-images`, `--dry-run`, `--encrypt`, `--kube-context`, `--kube-contexts`, `--fleet-config`, `--fleet-report`, `--omit-raw-resources`, the `--min-severity`/`--max-severity` pair, `--severity-threshold`, `--compliance-threshold`, `--fail-coverage-below`, `--fail-on-degraded-config`, and any `--view` other than the default `security` | `false` |
+| `--watch` | Scan the given local files or directories, then scan again whenever they change, saying which findings are new, resolved or unchanged, until the command is interrupted — see [watch mode](#watch-mode). Local manifests only: not for a cluster, an image scan, a remote repository or standard input. The command refuses flags a watch cannot honour: `--format`, `--output`, `--notify`, `--submit`, `--baseline` and the other `--baseline-*` flags, `--scan-images`, `--dry-run`, `--encrypt`, `--kube-context`, `--kube-contexts`, `--fleet-config`, `--fleet-report`, `--omit-raw-resources`, the `--min-severity`/`--max-severity` pair, `--severity-threshold`, `--compliance-threshold`, `--fail-coverage-below`, `--fail-on-degraded-config`, and any `--view` other than the default `security` | `false` |
 | `--scan-timeout <duration>` | Maximum duration of the scan, e.g. `5m`. When the timeout is reached the scan exits with a non-zero code. `0` means no timeout | `0` |
 | `--control-timeout <duration>` | Maximum duration for evaluating a single control, e.g. `30s`. Controls that exceed it are marked as not evaluated and the scan continues. Must be lower than `--scan-timeout` when both are set. `0` means no timeout | `0` |
 | `--incremental` | Cache each resource's verdict, keyed by a hash of its spec and metadata plus the controls-config version, and skip re-evaluating unchanged resources on the next scan. Scan output is unaffected. The cache is invalidated when the controls-config version changes; clear it with `kubescape config delete cache` | `false` |
 | `--enable-streaming` | Process cluster resources in batches instead of loading them all at once, to reduce memory use on large clusters | `false` (on automatically above 2,500 resources) |
 | `--whole-cluster-policy <policy>` | How to run the whole-cluster controls (C-0261, C-0266, C-0267, C-0272): `projected` (incremental projection of matching resources), `fallback` (materialize the full cluster in memory), `skip` (skip them, for minimum memory) or `verify` (debug check that `projected` and `fallback` agree; a mismatch fails the scan). Without the flag, `KUBESCAPE_WHOLE_CLUSTER_POLICY` applies if it is set, and otherwise `KUBESCAPE_WHOLE_CLUSTER_PARITY_CHECK=true` selects `verify` | `projected` |
 | `--enable-rego-prints` | Send Rego `print` output to the logs; use with `-l debug` | `false` |
-| `--watch` | Scan local files or directories, then scan them again whenever they change, and print which findings are new, resolved or unchanged, until interrupted — see [watch mode](#watch-mode) | `false` |
 
 Helm charts are rendered as a new installation (`.Release.IsInstall` is `true`,
 `.Release.IsUpgrade` is `false`, and `.Release.Revision` is `1`), matching
@@ -1054,6 +1053,7 @@ kubescape scan image --registry <provider> (--org <organization> | --user <user>
 | `--registry <provider>` | Container registry provider to enumerate images from: `ghcr`, `quay` or `harbor` (Harbor also needs `--registry-url`). The enumerated images are added to the image arguments, and duplicates are scanned once, so `nginx:1.27 --registry ghcr --org acme` scans both |
 | `--org <organization>` | Organization, namespace or Harbor project to enumerate when `--registry` is set. Exactly one of `--org` or `--user` is required |
 | `--user <user>` | User account to enumerate when `--registry` is set (GHCR only). Cannot be combined with `--org` and is rejected by `--registry quay` and `--registry harbor` |
+| `--list-only` | Discover registry images without vulnerability scanning. Supports default text output and JSON. Requires `--registry` |
 | `--package-filter <pattern>` | Glob pattern for package or repository names. Requires `--registry` |
 | `--tag-filter <pattern>` | Glob pattern for image tags. Requires `--registry` |
 
@@ -1062,6 +1062,20 @@ kubescape scan image --registry <provider> (--org <organization> | --user <user>
 Use `--registry` with `--org` or `--user` to enumerate tagged images from a registry. GHCR supports organizations and user accounts; Quay supports organizations or namespaces; Harbor supports projects (with `--registry-url`).
 
 Use `--package-filter` to restrict package or repository names and `--tag-filter` to restrict image tags. Both filters are optional and can be used independently or together.
+
+### Discover registry images without scanning
+
+Use `--list-only` to enumerate tagged images without vulnerability scanning or loading the vulnerability database.
+
+    kubescape scan image --registry ghcr --org acme --list-only
+    kubescape scan image --registry ghcr --org acme --list-only --format json
+    kubescape scan image --registry quay --org acme --list-only --tag-filter "v2.*"
+
+The output contains sorted and unique image references. JSON output is an array of strings. Existing registry authentication and filters remain supported.
+
+Empty results and enumeration failures return an error without producing a partial list. Positional images, scan-specific options and --output are not supported in discovery-only mode.
+
+Harbor results preserve the registry source selector for subsequent scanning.
 
 ```bash
 # Scan matching GHCR packages and release tags
@@ -1284,7 +1298,6 @@ a config omits, so the live `envFrom` survives.
 | `--no-confirm` | Apply without confirmation | `false` |
 | `-i`, `--interactive` | Show each resource's changes and ask before fixing it, instead of one prompt for the whole run. Only manifest files fixed in place are asked about: with `--dry-run`, `--no-confirm`, `--output-dir`, `--output-patch` or a cluster scan, the changes are shown without asking | `false` |
 | `--skip-user-values` | Skip changes requiring user values | `true` |
-| `--base-path` | Restrict fixes to this directory: the report's own recorded scan location must resolve inside it | - |
 | `--output-dir` | Write the fixes into this directory instead of their default destination. Manifest files: fixed copies that mirror the scanned tree, originals untouched. Cluster scans: one patched manifest per resource. A non-empty directory is refused unless `--no-confirm` is passed | *(fix in place / print to stdout)* |
 | `--output-patch` | Write the fixes for manifest files to this file as one unified diff instead of changing the manifests. Apply it from the scanned directory with `git apply` or `patch -p1`. The manifests are never modified, and an existing file is replaced only with `--no-confirm`. Not for cluster scans; cannot be combined with `--output-dir`, `--dry-run` or `--verify` | - |
 | `--verify` | After the fixes are applied in place, rescan the scanned directories and report, for each fixed control, whether the finding is `resolved`, `still failing` or `unverified`. Exits with an error unless every fix is resolved. Cannot be combined with `--dry-run`, `--output-dir` or `--output-patch`; not for cluster scans | `false` |
@@ -1742,6 +1755,18 @@ as `0.0.0.0/0`, `127.0.0.1` and `None`, are kept. A pod's `nodeName` gets the sa
 pseudonym as the `metadata.name` of its Node. Under `--hide` an address or range
 becomes a text pseudonym such as `ip-<hash>`, which is not a valid IP address or
 CIDR, and `--encrypt` cannot keep the format either.
+
+With `--labels-to-copy`, `--hide` and `--encrypt` also cover the values of the
+copied labels wherever built-in kinds repeat them in resource objects:
+`metadata.labels` and pod template labels, `matchLabels` and the `In`/`NotIn`
+values of `matchExpressions` in any label selector (workload selectors, pod
+affinity, topology spread constraints, NetworkPolicy selectors), `nodeSelector`,
+StorageClass `allowedTopologies`, and the selector of a ReplicationController or
+a Service. Under `--hide` every copy of a value gets the same pseudonym, so
+selectors still match what they select. Label maps that only custom resources
+define, such as Istio `subsets[].labels`, and selectors written as strings are
+not covered. A report encrypted this way can only be decrypted by a
+`kubescape decrypt` that includes this coverage.
 
 > `--hide` replaces sensitive values with deterministic pseudonyms derived from an
 > unsalted hash of the original value. Values drawn from a small or guessable set —
@@ -2363,7 +2388,8 @@ kubescape vap create-policy-binding [flags]
 | Flag | Description | Required |
 |------|-------------|----------|
 | `-n, --name <name>` | Binding name | Yes |
-| `-p, --policy <id>` | Policy/control ID | Yes |
+| `-c, --control <id>` | Kubescape control ID, e.g. `C-0057`; binds that control's policy by its name in the library embedded in kubescape, which `vap deploy-library` installs by default. After `deploy-library --from-release`, check that the installed policy has the same name | One of `--control` or `--policy` |
+| `-p, --policy <name>` | Exact name of an installed ValidatingAdmissionPolicy, e.g. `kubescape-c-0057-privileged-container-denied`. Not a control ID: a binding to a name no policy has enforces nothing | One of `--control` or `--policy` |
 | `--namespace <ns>` | Namespace selector (repeatable) | No |
 | `--resource-rule <group/version/resource>` | Restrict the binding to a group/version/resource the policy already matches, e.g. `apps/v1/deployments` or `/v1/pods` (repeatable). Omit to bind everything the policy matches | No |
 | `--label <k=v>` | Label selector (repeatable) | No |
@@ -2379,7 +2405,7 @@ kubescape vap deploy-library | kubectl apply -f -
 # Create binding
 kubescape vap create-policy-binding \
   --name deny-privileged \
-  --policy c-0057 \
+  --control C-0057 \
   --namespace production \
   --action Deny | kubectl apply -f -
 ```
@@ -2644,15 +2670,12 @@ kubescape completion fish > ~/.config/fish/completions/kubescape.fish
 
 ## Environment Variables
 
-Kubescape respects the following environment variables:
+Kubescape respects the following environment variables (the HTTP server reads [more of its own](../httphandler/README.md#environment-variables)):
 
 | Variable | Description |
 |----------|-------------|
-| `KS_ACCOUNT` | Default account ID |
+| `KS_ACCOUNT_ID` | Default account ID |
 | `KS_CACHE_DIR` | Cache directory path |
-| `KS_EXCLUDE_NAMESPACES` | Default namespaces to exclude |
-| `KS_INCLUDE_NAMESPACES` | Default namespaces to include |
-| `KS_FORMAT` | Default output format |
 | `KS_LOGGER` | Log level |
 | `KS_LOGGER_NAME` | Logger name |
 | `KS_SKIP_UPDATE_CHECK` | Set to `true` to skip the version check that `scan` and `version` send to `version-check.ks-services.co` (see [Actors and actions](architecture.md#actors-and-actions) for what it sends). `update` checks regardless, since checking for a release is what it is for. `KUBESCAPE_SKIP_UPDATE_CHECK` is the deprecated name |

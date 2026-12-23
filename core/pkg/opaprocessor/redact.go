@@ -9,7 +9,17 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-const redactedValue = "XXXXXX"
+const (
+	redactedValue = "XXXXXX"
+
+	// Redaction is recursive over workload-controlled command lines, so cap
+	// the nesting depth, input size, and substitution count. Inputs over a
+	// limit are masked whole instead of being returned unredacted.
+	maxRedactionDepth         = 128
+	maxRedactionInputBytes    = 64 << 10
+	maxRedactionSubstitutions = 256
+	maxRedactionCommandBytes  = 256 << 10
+)
 
 var (
 	// Short names like pass, pwd, auth, bearer and dsn count only as the last
@@ -59,6 +69,125 @@ var (
 
 func isBool(value string) bool {
 	return value == "true" || value == "false"
+}
+
+func escapedAt(s string, i int) bool {
+	escaped := false
+	for j := i - 1; j >= 0 && s[j] == '\\'; j-- {
+		escaped = !escaped
+	}
+	return escaped
+}
+
+// redactionWithinLimits reports whether s can be redacted within the depth,
+// size, and substitution bounds, starting at nesting depth. It scans with an
+// explicit stack so a deep input cannot exhaust the call stack before the
+// redactor itself runs.
+func redactionWithinLimits(s string, depth int) bool {
+	if depth > maxRedactionDepth || len(s) > maxRedactionInputBytes {
+		return false
+	}
+	type frame struct {
+		kind   byte
+		quote  byte
+		parens int
+	}
+	stack := []frame{{}}
+	substitutions := 0
+	push := func(f frame) bool {
+		stack = append(stack, f)
+		substitutions++
+		return depth+len(stack)-1 <= maxRedactionDepth && substitutions <= maxRedactionSubstitutions
+	}
+	for i := 0; i < len(s); i++ {
+		f := &stack[len(stack)-1]
+		c := s[i]
+		if f.kind == '`' {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '`' {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if c == '"' && f.quote != '\'' {
+				f.quote ^= '"'
+				continue
+			}
+			if f.quote == '\'' {
+				if c == '\'' {
+					f.quote = 0
+				}
+				continue
+			}
+			if c == '\'' && f.quote == 0 {
+				f.quote = c
+				continue
+			}
+			if c == '$' && i+1 < len(s) && s[i+1] == '(' {
+				if !push(frame{kind: '(', parens: 1}) {
+					return false
+				}
+				i++
+			}
+			continue
+		}
+		if c == '`' && !escapedAt(s, i) {
+			for _, ancestor := range stack {
+				if ancestor.kind == '`' {
+					return false
+				}
+			}
+		}
+		if f.quote == '\'' {
+			if c == '\'' {
+				f.quote = 0
+			}
+			continue
+		}
+		if c == '\\' {
+			i++
+			continue
+		}
+		if f.quote == '"' {
+			switch {
+			case c == '"':
+				f.quote = 0
+			case c == '`':
+				if !push(frame{kind: '`'}) {
+					return false
+				}
+			case c == '$' && i+1 < len(s) && s[i+1] == '(':
+				if !push(frame{kind: '(', parens: 1}) {
+					return false
+				}
+				i++
+			}
+			continue
+		}
+		switch {
+		case c == '\'' || c == '"':
+			f.quote = c
+		case c == '`':
+			if !push(frame{kind: '`'}) {
+				return false
+			}
+		case c == '$' && i+1 < len(s) && s[i+1] == '(':
+			if !push(frame{kind: '(', parens: 1}) {
+				return false
+			}
+			i++
+		case f.kind == '(' && c == '(':
+			f.parens++
+		case f.kind == '(' && c == ')':
+			f.parens--
+			if f.parens == 0 {
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+	return true
 }
 
 // isPasswordName reports whether name, such as --password or DB_PASS, holds a
@@ -114,6 +243,13 @@ func isFlagValue(word string) bool {
 // secret NAME=value or --name=value, the value of an "Authorization: ..."
 // style header, and the password of a URL.
 func redactWord(word string) string {
+	return redactWordAt(word, 0)
+}
+
+func redactWordAt(word string, depth int) string {
+	if !redactionWithinLimits(word, depth) {
+		return redactedValue
+	}
 	if m := headerPattern.FindStringSubmatch(word); m != nil && isSecretHeader(m[1]) {
 		return m[1] + ": " + redactedValue
 	}
@@ -122,10 +258,10 @@ func redactWord(word string) string {
 			return name + "=" + redactedValue
 		}
 		if value != "" {
-			return name + "=" + redactArg(value)
+			return name + "=" + redactArgAt(value, depth+1)
 		}
 	}
-	return redactSubstitutions(redactURLPasswords(word))
+	return redactSubstitutionsAt(redactURLPasswords(word), depth)
 }
 
 // redactURLPasswords masks URL passwords before any shell splitting, since a
@@ -411,12 +547,21 @@ type argState struct {
 	// comes first, as run in docker run --name login, and registryValue when
 	// the word before was a global option that takes a value, as --context.
 	registry, registryOther, registryValue bool
+	// runValue is set when the word before was an option of a container
+	// run that takes a value, as -e, and valueClient when the registry
+	// client was named by such a value.
+	runValue, valueClient bool
+	// entrypointValue is set before the value of --entrypoint, and
+	// entrypoint when that value names a registry client.
+	entrypointValue, entrypoint bool
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
 	// pendingUser holds those characters when the next word is the value
 	// of a user flag.
 	pendingUser string
+	// depth is the current shell/substitution nesting depth.
+	depth int
 }
 
 // registryClients log in to a registry with -p as the password, but only in
@@ -463,6 +608,40 @@ var registryValueOptions = map[string]struct{}{
 	"--name": {}, "--label": {},
 }
 
+// runValueOptions are options of a container run that take the next word as
+// their value. They are kept apart from registryValueOptions because the same
+// letters are boolean flags of other programs, as in xargs -p.
+var runValueOptions = map[string]struct{}{
+	"-e": {}, "--env": {}, "-v": {}, "--volume": {}, "-p": {}, "--publish": {},
+	"-u": {}, "--user": {}, "-w": {}, "--workdir": {}, "-h": {}, "--hostname": {},
+	"--env-file": {}, "--entrypoint": {}, "--network": {}, "--net": {},
+	"--mount": {}, "--add-host": {}, "--dns": {}, "--device": {}, "--expose": {},
+	"--cap-add": {}, "--cap-drop": {}, "--label-file": {}, "--annotation": {},
+	"--tmpfs": {}, "--restart": {}, "--pull": {}, "--memory": {}, "-m": {}, "--cpus": {},
+}
+
+// takesRunValue reports whether word is a run option that takes the next
+// word as its value, alone or ending a group of short options, such as -ite.
+func takesRunValue(word string) bool {
+	if _, ok := runValueOptions[word]; ok {
+		return true
+	}
+	if len(word) < 3 || word[0] != '-' || word[1] == '-' || strings.Contains(word, "=") {
+		return false
+	}
+	for i := 1; i < len(word); i++ {
+		if _, ok := runValueOptions["-"+word[i:i+1]]; ok {
+			return i == len(word)-1
+		}
+		// Only a boolean run option can come before it: in -cstage the rest
+		// is the value of -c.
+		if !strings.Contains("ditPq", word[i:i+1]) {
+			break
+		}
+	}
+	return false
+}
+
 // takesNextValue reports whether a group of short options, such as -Dc,
 // takes the next word as a value. It reads the group left to right and stops
 // at the first option that takes a value: in -cproduction the rest is -c's
@@ -503,6 +682,10 @@ func (s *argState) next(word string) {
 	_, valueOption := registryValueOptions[word]
 	valueOption = valueOption || takesNextValue(word)
 	s.registryValue = valueOption && !registryValue
+	runValue := s.runValue
+	s.runValue = s.registry && !runValue && takesRunValue(word)
+	entrypointValue := s.entrypointValue
+	s.entrypointValue = s.runValue && word == "--entrypoint"
 	// The value of an sshpass option, as the password in sshpass -p mysql,
 	// names no client.
 	if !assignment && !s.sshpassValue {
@@ -551,10 +734,17 @@ func (s *argState) next(word string) {
 				s.mysqlFirst = s.mysqlFirst || !s.started || afterWrapper
 			}
 		}
+		// Another run option value, as in -e podman, does not replace a
+		// client chosen as the entrypoint.
+		otherValue := runValue && s.entrypoint && !entrypointValue
 		switch _, client := registryClients[name]; {
-		case client && !registryValue:
+		case client && !registryValue && !otherValue:
 			s.registry, s.registryOther = true, false
+			// A client chosen as the entrypoint takes the words after the
+			// image, so it stays armed past them.
+			s.valueClient, s.entrypoint = runValue, entrypointValue
 		case !s.registry || s.registryOther || registryValue || strings.HasPrefix(word, "-"):
+		case name == "login" && runValue && s.valueClient:
 		case name == "login":
 			if s.passwordFlags == nil {
 				s.passwordFlags = map[string]bool{}
@@ -563,11 +753,17 @@ func (s *argState) next(word string) {
 		case name == "registry" || name == "auth":
 			// The group of helm registry login and crane auth login.
 		default:
-			s.registryOther = true
+			s.registryOther = !s.entrypoint
 		}
 		// Only a wrapper at the command position runs the next word.
 		_, wrapper := wrapperCommands[name]
 		s.afterWrapper = wrapper && (!s.started || afterWrapper)
+	}
+	// --entrypoint=docker is an assignment, so it is read apart from names.
+	if value, ok := strings.CutPrefix(word, "--entrypoint="); ok && s.registry {
+		if _, client := registryClients[value[strings.LastIndex(value, "/")+1:]]; client {
+			s.registryOther, s.valueClient, s.entrypoint = false, true, true
+		}
 	}
 	// A word that is the value of an sshpass option, as the prompt in
 	// sshpass -P -vf, is only that value: it is not read as options too.
@@ -741,7 +937,8 @@ func groupedOption(word, flags, options string) (option byte, attached string, o
 // its end has no value, so it must not mask the first word of the next one.
 // The next command of an lftp script is still an lftp command.
 func (s *argState) newCommand() {
-	*s = argState{lftpScript: s.lftpScript}
+	depth := s.depth
+	*s = argState{lftpScript: s.lftpScript, depth: depth}
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
@@ -761,8 +958,11 @@ var gitConfigKeyPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]*\.([^\n]*\.)
 // own -c, as in ldapsearch -c or mysql -c, takes no script, so a client
 // password flag such as -wSECRET after it is masked first.
 func (s *argState) redactScriptArg(word string) string {
+	if !redactionWithinLimits(word, s.depth+1) {
+		return redactedValue
+	}
 	if s.pendingLftpScript {
-		return redactShellState(word, argState{lftpScript: true})
+		return redactShellStateAt(word, argState{lftpScript: true, depth: s.depth + 1}, s.depth+1)
 	}
 	if masked, ok := s.redactClientFlag(word); ok {
 		return masked
@@ -777,10 +977,10 @@ func (s *argState) redactScriptArg(word string) string {
 	// its secrets masked; a real key has nothing to mask.
 	if name, value, ok := strings.Cut(redactURLPasswords(word), "="); ok && (s.git || !s.named) && gitConfigKeyPattern.MatchString(name) {
 		if m := headerPattern.FindStringSubmatch(value); m != nil && isSecretHeader(m[1]) {
-			return redactShell(name) + "=" + redactWord(value)
+			return redactShellAt(name, s.depth+1) + "=" + redactWordAt(value, s.depth+1)
 		}
 	}
-	return redactShell(word)
+	return redactShellAt(word, s.depth+1)
 }
 
 // redactToolArg masks the password and cookie flags of a few common clients,
@@ -792,7 +992,7 @@ func (s *argState) redactToolArg(word string) string {
 	if masked, ok := s.redactClientFlag(word); ok {
 		return masked
 	}
-	return redactArg(word)
+	return redactArgAt(word, s.depth)
 }
 
 func (s *argState) redactClientFlag(word string) (string, bool) {
@@ -816,15 +1016,15 @@ func (s *argState) redactClientFlag(word string) (string, bool) {
 	}
 	if s.lftp {
 		if value, ok := strings.CutPrefix(word, "--execute="); ok {
-			return "--execute=" + redactShellState(value, argState{lftpScript: true}), true
+			return "--execute=" + redactShellStateAt(value, argState{lftpScript: true, depth: s.depth + 1}, s.depth+1), true
 		}
 		if option, value, ok := lftpOption(word); ok && value != "" {
 			prefix := word[:len(word)-len(value)]
 			switch option {
 			case 'u':
-				return prefix + redactUserPassword(value, userPasswordClients["lftp"].sep), true
+				return prefix + redactUserPasswordAt(value, userPasswordClients["lftp"].sep, s.depth), true
 			case 'c', 'e':
-				return prefix + redactShellState(value, argState{lftpScript: true}), true
+				return prefix + redactShellStateAt(value, argState{lftpScript: true, depth: s.depth + 1}, s.depth+1), true
 			}
 		}
 	}
@@ -833,33 +1033,33 @@ func (s *argState) redactClientFlag(word string) (string, bool) {
 			prefix := word[:len(word)-len(value)]
 			switch option {
 			case 'b':
-				return prefix + redactCookieValue(value), true
+				return prefix + redactCookieValueAt(value, s.depth), true
 			case 'H':
-				return prefix + redactArg(value), true
+				return prefix + redactArgAt(value, s.depth), true
 			case 'x':
-				return prefix + redactProxy(redactArg(value)), true
+				return prefix + redactProxy(redactArgAt(value, s.depth)), true
 			}
 			if seps := s.userSeps["-"+string(option)]; seps != "" {
-				return prefix + redactUserPassword(value, seps), true
+				return prefix + redactUserPasswordAt(value, seps, s.depth), true
 			}
 		}
 	}
 	for flag, seps := range s.userSeps {
 		if strings.HasPrefix(flag, "--") {
 			if value, ok := strings.CutPrefix(word, flag+"="); ok {
-				return flag + "=" + redactUserPassword(value, seps), true
+				return flag + "=" + redactUserPasswordAt(value, seps, s.depth), true
 			}
 		} else if len(word) > len(flag) && strings.HasPrefix(word, flag) {
-			return flag + redactUserPassword(word[len(flag):], seps), true
+			return flag + redactUserPasswordAt(word[len(flag):], seps, s.depth), true
 		}
 	}
 	if s.curl {
 		if value, ok := strings.CutPrefix(word, "--cookie="); ok {
-			return "--cookie=" + redactCookieValue(value), true
+			return "--cookie=" + redactCookieValueAt(value, s.depth), true
 		}
 		if flag, value, ok := strings.Cut(word, "="); ok {
 			if _, proxy := curlProxyFlags[flag]; proxy {
-				return flag + "=" + redactProxy(redactArg(value)), true
+				return flag + "=" + redactProxy(redactArgAt(value, s.depth)), true
 			}
 		}
 	}
@@ -873,16 +1073,16 @@ func (s *argState) redactClientFlag(word string) (string, bool) {
 // values without '=' keep the client-masked text or fall back to redactArg.
 func (s *argState) redactCookie(value string) string {
 	if masked, ok := s.redactClientFlag(value); ok && masked != value {
-		return redactCookieValue(masked)
+		return redactCookieValueAt(masked, s.depth)
 	}
-	return redactCookieValue(value)
+	return redactCookieValueAt(value, s.depth)
 }
 
-func redactCookieValue(value string) string {
+func redactCookieValueAt(value string, depth int) string {
 	if _, cookieVal, ok := strings.Cut(value, "="); ok && cookieVal != "" {
 		return redactedValue
 	}
-	return redactArg(value)
+	return redactArgAt(value, depth)
 }
 
 // redactProxy masks the password of a proxy given without a scheme, as in
@@ -903,24 +1103,30 @@ func redactProxy(value string) string {
 // program's, as mysql -E in a command that also names curl, so a client
 // password flag such as -pSECRET after it is still masked as one.
 func (s *argState) redactUserValue(value string) string {
+	if !redactionWithinLimits(value, s.depth) {
+		return redactedValue
+	}
 	if strings.HasPrefix(value, "-") {
 		if masked, ok := s.redactClientFlag(value); ok {
 			value = masked
 		}
 	}
-	return redactUserPassword(value, s.pendingUser)
+	return redactUserPasswordAt(value, s.pendingUser, s.depth)
 }
 
 // redactUserPassword masks the password of a user and password pair, such as
 // user:password, that the first of seps splits. The value of another
 // program's -u can hold other secrets, such as TOKEN=SECRET, so the rest is
 // redacted like any other argument.
-func redactUserPassword(value, seps string) string {
+func redactUserPasswordAt(value, seps string, depth int) string {
+	if !redactionWithinLimits(value, depth) {
+		return redactedValue
+	}
 	i := strings.IndexAny(value, seps)
 	if i < 0 || i == len(value)-1 {
-		return redactArg(value)
+		return redactArgAt(value, depth)
 	}
-	return redactArg(value[:i]) + value[i:i+1] + redactedValue
+	return redactArgAt(value[:i], depth) + value[i:i+1] + redactedValue
 }
 
 // isQuoted reports whether a raw shell word starts with a quote, which makes
@@ -933,18 +1139,25 @@ func isQuoted(raw string) bool {
 // NAME=value assignment is a single value even when it contains spaces;
 // any other element with whitespace is treated as a shell script.
 func redactArg(arg string) string {
+	return redactArgAt(arg, 0)
+}
+
+func redactArgAt(arg string, depth int) string {
+	if !redactionWithinLimits(arg, depth) {
+		return redactedValue
+	}
 	arg = redactURLPasswords(arg)
 	// A JSON arg, as in {"api_key": "x"}, is data, not a script, even with spaces.
 	if trimmed := strings.TrimLeft(arg, " \t\n"); strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		arg = redactJSONSecrets(arg)
 	}
 	if strings.HasPrefix(arg, "-") || headerPattern.MatchString(arg) || isAssignment(arg) || !strings.ContainsAny(arg, shellSeparators) {
-		return redactWord(redactJSONSecrets(arg))
+		return redactWordAt(redactJSONSecrets(arg), depth)
 	}
 	if spans := shellWords(arg); len(spans) == 1 && spans[0][0] == 0 && spans[0][1] == len(arg) && shellUnquote(arg) == arg {
-		return redactWord(arg)
+		return redactWordAt(arg, depth)
 	}
-	return redactShell(arg)
+	return redactShellAt(arg, depth+1)
 }
 
 func isAssignment(arg string) bool {
@@ -955,12 +1168,15 @@ func isAssignment(arg string) bool {
 // redactShell masks secrets in a shell script, word by word, so that quoted
 // values with spaces or escaped quotes are masked whole. The script passed to
 // a -c flag, as in sh -c 'TOKEN=x && ./run', is redacted as a script itself.
-func redactShell(script string) string {
-	return redactShellState(script, argState{})
+func redactShellAt(script string, depth int) string {
+	return redactShellStateAt(script, argState{depth: depth}, depth)
 }
 
-// redactShellState is redactShell starting from state.
-func redactShellState(script string, state argState) string {
+func redactShellStateAt(script string, state argState, depth int) string {
+	if !redactionWithinLimits(script, depth) {
+		return redactedValue
+	}
+	state.depth = depth
 	script = redactURLPasswords(script)
 	var b strings.Builder
 	last := 0
@@ -1171,9 +1387,12 @@ func scanBacktickSubstitution(s string, i int) int {
 
 // redactSubstitutions masks secrets inside any $(...) or `...` command
 // substitutions embedded in a single word.
-func redactSubstitutions(word string) string {
+func redactSubstitutionsAt(word string, depth int) string {
 	if !strings.Contains(word, "$(") && !strings.ContainsRune(word, '`') {
 		return word
+	}
+	if !redactionWithinLimits(word, depth) {
+		return redactedValue
 	}
 	var b strings.Builder
 	var quote byte
@@ -1192,13 +1411,13 @@ func redactSubstitutions(word string) string {
 			end, _ := scanSubstitution(word, i)
 			if word[i] == '$' {
 				b.WriteString("$(")
-				b.WriteString(redactShell(word[i+2 : end]))
+				b.WriteString(redactShellAt(word[i+2:end], depth+1))
 				if end < len(word) {
 					b.WriteByte(')')
 				}
 			} else {
 				b.WriteByte('`')
-				b.WriteString(redactShell(word[i+1 : end]))
+				b.WriteString(redactShellAt(word[i+1:end], depth+1))
 				if end < len(word) {
 					b.WriteByte('`')
 				}
@@ -1266,8 +1485,21 @@ func shellUnquote(word string) string {
 // end of command still applies to the value that starts args.
 func redactCommandLine(parts ...[]string) {
 	var state argState
+	totalBytes := 0
+	overBudget := false
 	for _, argv := range parts {
 		for i, arg := range argv {
+			if overBudget || len(arg) > maxRedactionCommandBytes-totalBytes {
+				overBudget = true
+				argv[i] = redactedValue
+				continue
+			}
+			totalBytes += len(arg)
+			if !redactionWithinLimits(arg, state.depth) {
+				argv[i] = redactedValue
+				state.next(arg)
+				continue
+			}
 			switch {
 			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg) || state.pendingPassword && isBool(arg)):
 				argv[i] = redactedValue

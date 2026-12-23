@@ -304,12 +304,17 @@ func copaPatch(ctx context.Context, timeout time.Duration, buildkitAddr, image, 
 	})
 }
 
+// runWithTimeoutGraceWorkerDone is an internal test seam called by the wrapper goroutine after its send on ch.
+var runWithTimeoutGraceWorkerDone = func() {}
+
 func runWithTimeoutGrace(ctx context.Context, timeout, gracePeriod time.Duration, fn func(context.Context) error) error {
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	ch := make(chan error, 1)
+	workerDone := runWithTimeoutGraceWorkerDone // read before go so a late goroutine never reads the global
 	go func() {
+		defer workerDone() // runs after the send below completes
 		ch <- fn(timeoutCtx)
 	}()
 

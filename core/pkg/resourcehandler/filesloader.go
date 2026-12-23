@@ -365,7 +365,7 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 }
 
 // remoteName names a cloned remote repository by host, owner, repository and
-// branch. It returns "" for a local input.
+// branch or tag. It returns "" for a local input.
 func remoteName(input string, depthOpt ...int) string {
 	if cautils.GetClonedPath(input, depthOpt...) == "" {
 		return ""
@@ -374,11 +374,30 @@ func remoteName(input string, depthOpt ...int) string {
 	if err != nil {
 		return ""
 	}
-	name := path.Join(gitURL.GetHostName(), gitURL.GetOwnerName(), gitURL.GetRepoName())
+	return gitRemoteName(gitURL)
+}
+
+// gitRemoteName names the repository and the branch or tag that gitURL
+// selects. Inputs with different names keep different resource IDs, so a tag
+// must not get the name of another tag or of a branch:
+//   - No ref name holds a "~", so "@tag~v1" is never a branch, not even one
+//     named refs/tags/v1.
+//   - Azure DevOps repository names are unique within a project only, so the
+//     project is part of the name.
+//
+// Names without a tag leave the project out, which keeps their IDs the same
+// from one release to the next.
+func gitRemoteName(gitURL giturl.IGitAPI) string {
+	owner, ref := gitURL.GetOwnerName(), ""
 	if branch := gitURL.GetBranchName(); branch != "" {
-		name += "@" + branch
+		ref = "@" + branch
+	} else if tag := cautils.GitURLTag(gitURL); tag != "" {
+		ref = "@tag~" + tag
+		if inProject, ok := gitURL.(interface{ GetProjectName() string }); ok {
+			owner += "~" + inProject.GetProjectName()
+		}
 	}
-	return name
+	return path.Join(gitURL.GetHostName(), owner, gitURL.GetRepoName()) + ref
 }
 
 // isPlainManifest reports whether source is a YAML or JSON file read as is,

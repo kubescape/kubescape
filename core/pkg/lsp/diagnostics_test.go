@@ -184,6 +184,12 @@ func podManifest(name string, readOnly bool) string {
 // repository's testdata, so that no network is needed.
 func realScanner(t *testing.T) *core.LocalScanner {
 	t.Helper()
+	return realScannerFor(t, "C-0017")
+}
+
+// realScannerFor is realScanner with the given controls.
+func realScannerFor(t *testing.T, controlIDs ...string) *core.LocalScanner {
+	t.Helper()
 	abs := func(parts ...string) string {
 		p, err := filepath.Abs(filepath.Join(parts...))
 		require.NoError(t, err)
@@ -197,7 +203,7 @@ func realScanner(t *testing.T) *core.LocalScanner {
 		NoClusterAccess: true,
 	}
 	info.SetScanType(cautils.ScanTypeControl)
-	scanner, err := (&core.Kubescape{Ctx: context.Background()}).NewLocalScanner(info, cautils.BuildPolicyIdentifiers([]string{"C-0017"}, apisv1.KindControl))
+	scanner, err := (&core.Kubescape{Ctx: context.Background()}).NewLocalScanner(info, cautils.BuildPolicyIdentifiers(controlIDs, apisv1.KindControl))
 	require.NoError(t, err)
 	return scanner
 }
@@ -207,6 +213,73 @@ func scanForTest(t *testing.T, dir string) scanFindings {
 	findings, err := scanWith(realScanner(t))(context.Background(), []string{dir})
 	require.NoError(t, err)
 	return findings
+}
+
+const rbacManifest = `apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: everything
+rules:
+- apiGroups: ["*"]
+  resources: ["*"]
+  verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: everything
+subjects:
+- kind: ServiceAccount
+  name: robot
+  namespace: prod
+- kind: User
+  name: alice
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: everything
+  apiGroup: rbac.authorization.k8s.io
+`
+
+// RBAC controls fail on the subject, which the scan builds from the binding and
+// the role, so it has no source of its own. Its finding is shown in the
+// binding's file and document, as the printers report it. The test policies'
+// C-0035 reports no paths the binding can resolve, so the diagnostic is on the
+// binding's kind (the regolibrary rules point at the subject's entry).
+func TestFindingsOfAnRBACSubjectAreInTheBindingsFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rbac.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(rbacManifest), 0o600))
+	lines := splitLines(rbacManifest)
+
+	findings, err := scanWith(realScannerFor(t, "C-0035"))(context.Background(), []string{dir})
+	require.NoError(t, err)
+	require.True(t, findings.complete)
+
+	const bindingKindLine = 10 // "kind: ClusterRoleBinding", in the second document
+	require.Equal(t, "kind: ClusterRoleBinding", lines[bindingKindLine])
+	tests := []struct {
+		subject string
+	}{
+		{subject: "(ServiceAccount/robot)"},
+		{subject: "(User/alice)"},
+	}
+	ds := findings.byFile[path]
+	require.Len(t, ds, len(tests), "one diagnostic per subject")
+	for _, tt := range tests {
+		t.Run(tt.subject, func(t *testing.T) {
+			var found *protocol.Diagnostic
+			for i := range ds {
+				if strings.Contains(messageString(ds[i]), tt.subject) {
+					found = &ds[i]
+				}
+			}
+			require.NotNil(t, found, "a diagnostic for %s", tt.subject)
+			assert.Equal(t, protocol.String("C-0035"), found.Code)
+			assert.Equal(t, uint32(bindingKindLine), found.Range.Start.Line, "in the binding's document, not the role's")
+		})
+	}
+	require.Len(t, findings.findings[path], len(tests), "each diagnostic has a finding for hover and code actions")
 }
 
 // A finding after an empty or comment-only document in the same file is put on

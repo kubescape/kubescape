@@ -380,28 +380,14 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 		return errors.Join(err, closeErr)
 	}
 
-	// Snapshot Report.SummaryDetails.Controls, every
-	// ResourcesResult[id].AssociatedControls, and the derived summary fields
-	// (compliance score, framework compliance scores, severity counters) before
-	// applying severity filters. ApplySeverityFilters mutates all of these in
-	// place; printers and submission see the recomputed set, but the caller
-	// (cmd/scan) evaluates exit thresholds and coverage counts after
-	// HandleResults returns and must see the full unfiltered report.
-	// Other consumers of rh.ScanData (httphandler /v1/results,
-	// StorePostureReportResults) also read the report after this call and
-	// must not receive an internally inconsistent PostureReport.
-	snap := snapshotReport(rh.ScanData)
-	defer restoreReport(rh.ScanData, snap)
 	if scanInfo.MinSeverity != "" || scanInfo.MaxSeverity != "" {
-		// Severity filtering is output-only (see snapshotReport/restoreReport):
-		// printers see the filtered report, but --compliance-threshold,
-		// --severity-threshold, --fail-coverage-below and --fail-on-degraded-config
-		// are evaluated after restoreReport on the full report. Warn once so a
-		// user combining e.g. --min-severity high with html+junit does not
-		// assume the filter also narrows what fails the build.
+		// Severity filters are output-only. Restore the original report for
+		// threshold checks, telemetry and storage after printing and submission.
+		snap := snapshotReport(rh.ScanData)
+		defer restoreReport(rh.ScanData, snap)
 		logger.L().Warning("Severity filtering (--min-severity/--max-severity) is output-only and does not affect exit-code thresholds")
+		ApplySeverityFilters(rh.ScanData, scanInfo.MinSeverity, scanInfo.MaxSeverity)
 	}
-	ApplySeverityFilters(rh.ScanData, scanInfo.MinSeverity, scanInfo.MaxSeverity)
 	filteredImageData := filterImageScanDataBySeverity(rh.ImageScanData, scanInfo.MinSeverity, scanInfo.MaxSeverity)
 
 	// Partial results have no agreed representation in the output formats.

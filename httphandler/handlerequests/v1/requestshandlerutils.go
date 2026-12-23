@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -861,6 +862,12 @@ func validateCallbackURL(rawURL string) (*url.URL, error) {
 	if u.Hostname() == "" {
 		return nil, fmt.Errorf("callback URL must contain a host")
 	}
+	if _, err := callbackAllowlist(); err != nil {
+		// The detail holds the rejected entry, which can name an internal
+		// destination, so it is logged rather than returned to the submitter.
+		logger.L().Error("invalid callback allowlist", helpers.Error(err))
+		return nil, fmt.Errorf("scan completion callbacks are unavailable: %s is not configured correctly", callbackAllowlistEnv)
+	}
 	return u, nil
 }
 
@@ -956,14 +963,20 @@ func screenCallbackHost(ctx context.Context, host string) (net.IP, error) {
 	}
 
 	var candidates []net.IP
-	if literal := net.ParseIP(host); literal != nil {
-		candidates = []net.IP{literal}
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if addr.Zone() != "" {
+			return nil, fmt.Errorf("callback host resolves to a disallowed (loopback, link-local or private) address")
+		}
+		candidates = []net.IP{net.IP(addr.AsSlice())}
 	} else {
 		addrs, err := callbackResolver.LookupIPAddr(ctx, host)
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve callback host: %w", err)
 		}
 		for i := range addrs {
+			if addrs[i].Zone != "" {
+				continue
+			}
 			candidates = append(candidates, addrs[i].IP)
 		}
 	}
@@ -986,11 +999,27 @@ func screenCallbackHost(ctx context.Context, host string) (net.IP, error) {
 	return nil, fmt.Errorf("callback host resolves to a disallowed (loopback, link-local or private) address")
 }
 
-// extraBlockedCallbackCIDRs are non-routable ranges with no net.IP predicate:
-// CGNAT, the "this host" block, and the IPv4 limited broadcast address.
+// extraBlockedCallbackCIDRs are non-routable or transition ranges with no
+// net.IP predicate: CGNAT, the "this host" block, IETF protocol/benchmarking/
+// reserved IPv4 blocks, limited broadcast, NAT64, IPv4-compatible IPv6, 6to4,
+// Teredo, and deprecated IPv6 site-local space.
 var extraBlockedCallbackCIDRs = func() []*net.IPNet {
-	nets := make([]*net.IPNet, 0, 3)
-	for _, c := range []string{"100.64.0.0/10", "0.0.0.0/8", "255.255.255.255/32"} {
+	cidrs := []string{
+		"100.64.0.0/10",
+		"0.0.0.0/8",
+		"192.0.0.0/24",
+		"198.18.0.0/15",
+		"240.0.0.0/4",
+		"255.255.255.255/32",
+		"64:ff9b::/96",
+		"64:ff9b:1::/48",
+		"::/96",
+		"2002::/16",
+		"2001::/32",
+		"fec0::/10",
+	}
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
 		if _, n, err := net.ParseCIDR(c); err == nil {
 			nets = append(nets, n)
 		}
@@ -1014,10 +1043,11 @@ func isBlockedCallbackIP(ip net.IP) bool {
 }
 
 // callbackAllowlist parses callbackAllowlistEnv into networks; bare IPs are
-// treated as single-host CIDRs. It returns nil when the env var is unset.
+// treated as single-host CIDRs. It returns nil when the env var is unset or empty,
+// and fails closed when configured with only whitespace or separators.
 func callbackAllowlist() ([]*net.IPNet, error) {
-	raw := envToString(callbackAllowlistEnv, "")
-	if raw == "" {
+	raw, ok := os.LookupEnv(callbackAllowlistEnv)
+	if !ok || raw == "" {
 		return nil, nil
 	}
 	var nets []*net.IPNet
@@ -1038,6 +1068,9 @@ func callbackAllowlist() ([]*net.IPNet, error) {
 			return nil, fmt.Errorf("invalid %s entry %q: %w", callbackAllowlistEnv, entry, err)
 		}
 		nets = append(nets, n)
+	}
+	if len(nets) == 0 {
+		return nil, fmt.Errorf("invalid %s: must contain at least one CIDR or IP entry", callbackAllowlistEnv)
 	}
 	return nets, nil
 }
