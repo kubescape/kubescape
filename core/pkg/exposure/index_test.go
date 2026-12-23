@@ -603,7 +603,7 @@ func TestNilIndex_SafeReceiverMethods(t *testing.T) {
 		t.Errorf("routeAttachesToAGateway on nil index = true, want false")
 	}
 
-	if hostnames := idx.attachedRouteHostnames(route); hostnames != nil {
+	if hostnames, _ := idx.attachedRouteHostnames(route); hostnames != nil {
 		t.Errorf("attachedRouteHostnames on nil index = %v, want nil", hostnames)
 	}
 
