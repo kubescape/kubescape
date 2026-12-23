@@ -2917,10 +2917,9 @@ func getFileFormat(filePath string) FileFormat {
 	}
 }
 
-// logTerraformUnresolvedResources warns that the resources of the Terraform
-// configuration in dir that use values the scan can't resolve were left out,
-// naming them and the reasons.
-func logTerraformUnresolvedResources(ctx context.Context, dir string, resources []string, errs []error) {
-	logger.L().Ctx(ctx).Warning("Scanning Terraform configuration without the resources that use values that can't be resolved",
+// logTerraformResourcesLeftOut warns that resources of the Terraform
+// configuration in dir were left out, naming them and the reasons.
+func logTerraformResourcesLeftOut(ctx context.Context, message, dir string, resources []string, errs []error) {
+	logger.L().Ctx(ctx).Warning(message,
 		helpers.String("path", dir), helpers.String("resources", strings.Join(resources, ", ")), helpers.Error(errors.Join(errs...)))
 }

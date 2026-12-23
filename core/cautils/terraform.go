@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -171,6 +172,8 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 		}
 
 		src := parsedPaths[i]
+		manifests, invalidErrs := decodeTerraformManifests(src, manifests)
+		errs = append(errs, invalidErrs...)
 		offset := td.indexOffsets[src]
 		if td.indexOffsets != nil {
 			td.indexOffsets[src] += len(manifests)
@@ -183,17 +186,7 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 				location.tree = manifest.source
 			}
 			td.sourceLocations[workloadPath] = location
-			data, err := json.Marshal(manifest.object)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("%s: manifest %d: %w", src, j, err))
-				continue
-			}
-			wls, err := ReadFile(data, JSON_FILE_FORMAT)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("%s: manifest %d not a valid k8s object: %w", src, j, err))
-				continue
-			}
-			for _, w := range wls {
+			for _, w := range manifest.workloads {
 				if td.workspaceDir != "" && !pathcontainment.IsPathContained(td.workspaceDir, src) {
 					continue
 				}
@@ -204,6 +197,41 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 		}
 	}
 	return workloads, errs
+}
+
+// decodeTerraformManifests reads the Kubernetes objects of the manifests from
+// the file src. A resource with a manifest that isn't one, such as a List whose
+// items are no array, is left out with all its instances and returned as an
+// error, like a resource that can't be resolved.
+func decodeTerraformManifests(src string, manifests []terraformManifest) ([]terraformManifest, []error) {
+	var errs []error
+	invalid := map[string]bool{}
+	for i := range manifests {
+		data, err := json.Marshal(manifests[i].object)
+		if err == nil {
+			manifests[i].workloads, err = ReadFile(data, JSON_FILE_FORMAT)
+		}
+		if err != nil {
+			resource := manifests[i].resource
+			invalid[resource] = true
+			errs = append(errs, &terraformResourceError{resource: resource, invalid: true,
+				err: fmt.Errorf("%s: %s is not a valid Kubernetes object: %w", src, resource, err)})
+		}
+	}
+	return slices.DeleteFunc(manifests, func(manifest terraformManifest) bool { return invalid[manifest.resource] }), errs
+}
+
+// terraformManifestShapeError says what the manifest attribute holds instead of
+// an object.
+func terraformManifestShapeError(attr *hcl.Attribute, val cty.Value) error {
+	switch {
+	case val.IsNull():
+		return fmt.Errorf("%s: manifest must be an object, not null", attr.Range)
+	case val.Type() == cty.String:
+		return fmt.Errorf("%s: manifest must be an object, not string; use yamldecode() or jsondecode() for a manifest written as text", attr.Range)
+	default:
+		return fmt.Errorf("%s: manifest must be an object, not %s", attr.Range, val.Type().FriendlyName())
+	}
 }
 
 // collectVariableDefaults walks top-level `variable "x" { default = ... }` blocks
@@ -312,10 +340,10 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 			continue
 		}
 		// Like a typed resource, the resource is left out when any of its
-		// instances can't be resolved, so it is never reported as skipped
-		// while part of it is scanned.
+		// instances can't be resolved or isn't an object, so it is never
+		// reported as skipped while part of it is scanned.
 		var converted []terraformManifest
-		unresolved := false
+		leftOut := false
 		for _, instanceCtx := range instances {
 			val, diags := attr.Expr.Value(instanceCtx)
 			checkReferences := len(attr.Expr.Variables()) > 0 || hasUnavailableTerraformFunctions(attr.Expr, instanceCtx)
@@ -325,20 +353,20 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 					err = fmt.Errorf("manifest contains unresolved references")
 				}
 				errs = append(errs, &terraformResourceError{resource: path, err: err})
-				unresolved = true
+				leftOut = true
 				continue
 			}
-			goVal := ctyToGo(val)
-			m, ok := goVal.(map[string]interface{})
+			m, ok := ctyToGo(val).(map[string]interface{})
 			if !ok {
-				errs = append(errs, fmt.Errorf("resource %q: manifest is not an object", block.Labels[1]))
+				errs = append(errs, &terraformResourceError{resource: path, invalid: true, err: terraformManifestShapeError(attr, val)})
+				leftOut = true
 				continue
 			}
 			source := newTerraformLocation(block.DefRange)
 			source.expression(attr.Expr, instanceCtx)
-			converted = append(converted, terraformManifest{object: m, source: source})
+			converted = append(converted, terraformManifest{resource: path, object: m, source: source})
 		}
-		if !unresolved {
+		if !leftOut {
 			manifests = append(manifests, converted...)
 		}
 	}
