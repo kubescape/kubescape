@@ -780,7 +780,7 @@ func TestSetPkgNameToScoreMap(t *testing.T) {
 				tt.originalMap = make(map[string]*imageprinter.PackageScore)
 			}
 
-			setPkgNameToScoreMap(tt.matches, tt.originalMap)
+			setPkgNameToScoreMap(extractCVEs(tt.matches, "", nil), tt.originalMap)
 			if len(tt.originalMap) == 0 {
 				assert.Equal(t, tt.want, tt.originalMap)
 				return
@@ -846,7 +846,7 @@ func TestSetPkgNameToScoreMap_NoCollisionWithoutSeparator(t *testing.T) {
 	}...)
 
 	pkgScores := make(map[string]*imageprinter.PackageScore)
-	setPkgNameToScoreMap(matches, pkgScores)
+	setPkgNameToScoreMap(extractCVEs(matches, "", nil), pkgScores)
 
 	require.Len(t, pkgScores, 2, "both packages must have their own entry, not collide into one")
 
@@ -893,7 +893,7 @@ func TestSetPkgNameToScoreMap_NoCollisionWithAtInNameOrVersion(t *testing.T) {
 	}...)
 
 	pkgScores := make(map[string]*imageprinter.PackageScore)
-	setPkgNameToScoreMap(matches, pkgScores)
+	setPkgNameToScoreMap(extractCVEs(matches, "", nil), pkgScores)
 
 	require.Len(t, pkgScores, 2, "both packages must have their own entry, not collide into one")
 
@@ -1877,7 +1877,7 @@ func TestSetPkgNameToScoreMap_CanonicalizesSeverityKeys(t *testing.T) {
 	)
 
 	pkgScores := map[string]*imageprinter.PackageScore{}
-	setPkgNameToScoreMap(matches, pkgScores)
+	setPkgNameToScoreMap(extractCVEs(matches, "", nil), pkgScores)
 
 	got := pkgScores["openssl@3.0.0"]
 	require.NotNil(t, got)
