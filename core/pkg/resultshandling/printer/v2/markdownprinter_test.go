@@ -545,6 +545,32 @@ func TestMdEscapeCell(t *testing.T) {
 	}
 }
 
+// TestMdEscapeCell_Backticks covers backticks in text cells: a pair of them
+// made a code span, which shows "&amp;" as typed instead of "&", and a single
+// one could pair with a backtick later in the row. Backticks are encoded as
+// "&#96;" rather than escaped with a backslash, which a backslash already in
+// the text would cancel.
+func TestMdEscapeCell_Backticks(t *testing.T) {
+	cases := []struct {
+		name, input, want string
+	}{
+		{"code span with ampersand", "Check `a&b`", "Check &#96;a&amp;b&#96;"},
+		{"single backtick", "a`b", "a&#96;b"},
+		{"backslash before backtick", "a\\`b", `a\\&#96;b`},
+		{"backslash before ampersand", `a\&b`, `a\\&amp;b`},
+		{"backslash before less-than", `a\<b`, `a\\&lt;b`},
+		{"backslash before pipe", `a\|b`, `a\\\|b`},
+		{"plain text", "Privileged container", "Privileged container"},
+		{"HTML", "<b>x</b>", "&lt;b&gt;x&lt;/b&gt;"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, mdEscapeCell(tc.input))
+		})
+	}
+}
+
 func TestMdSanitizeText(t *testing.T) {
 	cases := []struct {
 		name  string

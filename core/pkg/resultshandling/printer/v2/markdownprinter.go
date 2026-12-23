@@ -515,13 +515,16 @@ func sanitizeText(s string) string {
 // mdCellReplacer escapes pipes and backslashes, and encodes "&", "<" and ">",
 // so that names from scanned files are shown as text and not read as HTML. A
 // backslash is escaped too, or one in front of "&lt;" would turn it into the
-// text "&lt;".
+// text "&lt;". A backtick is encoded as well: a pair of them would make a code
+// span, which shows "&amp;" as it is written. It is an entity, not "\`",
+// because a backslash before it in the text would cancel that escape.
 var mdCellReplacer = strings.NewReplacer(
 	`\`, `\\`,
 	"|", `\|`,
 	"&", "&amp;",
 	"<", "&lt;",
 	">", "&gt;",
+	"`", "&#96;",
 )
 
 // mdEscapeCell neutralizes pipe delimiters, line breaks (\r\n, \n, \r) and
