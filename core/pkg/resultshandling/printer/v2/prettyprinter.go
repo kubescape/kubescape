@@ -46,6 +46,9 @@ type PrettyPrinter struct {
 	// kubeconfig is the file the scan was told to read with --kubeconfig, empty
 	// when it used the default.
 	kubeconfig string
+	// severityFilter names the --min-severity and --max-severity flags the
+	// report was filtered with, empty when it was not filtered.
+	severityFilter string
 }
 
 func NewPrettyPrinter(verboseMode bool, formatVersion string, attackTree bool, viewType cautils.ViewTypes, scanType cautils.ScanTypes, inputPatterns []string, clusterName string, showEvidence bool, showSecrets bool) *PrettyPrinter {
@@ -71,6 +74,23 @@ func (pp *PrettyPrinter) SetKubeconfig(path string) {
 		return
 	}
 	pp.kubeconfig = path
+}
+
+// SetSeverityFilter tells the printer which --min-severity and --max-severity
+// values the report was filtered with, so a report the filter left without
+// controls is not taken for a scan that found no resources.
+func (pp *PrettyPrinter) SetSeverityFilter(minSeverity, maxSeverity string) {
+	if pp == nil {
+		return
+	}
+	var flags []string
+	if minSeverity != "" {
+		flags = append(flags, "--min-severity "+minSeverity)
+	}
+	if maxSeverity != "" {
+		flags = append(flags, "--max-severity "+maxSeverity)
+	}
+	pp.severityFilter = strings.Join(flags, " ")
 }
 
 // SetAnonymized tells the printer that the session was anonymized by --hide or
@@ -167,7 +187,14 @@ func (pp *PrettyPrinter) ActionPrint(_ context.Context, opaSessionObj *cautils.O
 
 		pp.printOverview(opaSessionObj, pp.verboseMode)
 
-		pp.mainPrinter.PrintConfigurationsScanning(&opaSessionObj.Report.SummaryDetails, sortedControlIDs, opaSessionObj.TopWorkloadsByScore)
+		if pp.severityFilterLeftNoControls(opaSessionObj) {
+			// The summary would read "did not scan any resources" or "All
+			// controls passed" for a report that only lost its controls to
+			// the filter.
+			fmt.Fprintf(pp.writer, "\nNo control is in the severity range set by %s, so there are no results to show. Run without the filter to see every control.\n", pp.severityFilter)
+		} else {
+			pp.mainPrinter.PrintConfigurationsScanning(&opaSessionObj.Report.SummaryDetails, sortedControlIDs, opaSessionObj.TopWorkloadsByScore)
+		}
 
 		pp.printScanCoverage(opaSessionObj.ScanCoverage)
 
@@ -185,6 +212,14 @@ func (pp *PrettyPrinter) ActionPrint(_ context.Context, opaSessionObj *cautils.O
 	}
 
 	return nil
+}
+
+// severityFilterLeftNoControls reports whether the severity filter removed
+// every control from a report that still has scanned resources.
+func (pp *PrettyPrinter) severityFilterLeftNoControls(opaSessionObj *cautils.OPASessionObj) bool {
+	return pp.severityFilter != "" &&
+		len(opaSessionObj.Report.SummaryDetails.Controls) == 0 &&
+		len(opaSessionObj.ResourcesResult) > 0
 }
 
 func (pp *PrettyPrinter) printOverview(opaSessionObj *cautils.OPASessionObj, printExtraLine bool) {
