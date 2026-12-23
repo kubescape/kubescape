@@ -2,8 +2,10 @@ package resourcehandler
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -23,7 +25,8 @@ import (
 
 // serveRepository answers clones of https://github.com/kubescape/kubescape with
 // a repository that has deploy/pod.yaml on its main branch, without network.
-func serveRepository(t *testing.T) {
+// addFiles adds more files to its directory.
+func serveRepository(t *testing.T, addFiles ...func(dir string)) {
 	t.Helper()
 	dir := t.TempDir()
 	repository, err := git.PlainInit(dir, false)
@@ -32,8 +35,10 @@ func serveRepository(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "deploy"), 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "deploy", "pod.yaml"), []byte(singlePodManifest), 0o600))
-	_, err = worktree.Add("deploy/pod.yaml")
-	require.NoError(t, err)
+	for _, add := range addFiles {
+		add(dir)
+	}
+	require.NoError(t, worktree.AddWithOptions(&git.AddOptions{All: true}))
 	hash, err := worktree.Commit("add a pod", &git.CommitOptions{Author: &object.Signature{Name: "test", Email: "test@example.com", When: time.Unix(1, 0)}})
 	require.NoError(t, err)
 	require.NoError(t, repository.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("main"), hash)))
@@ -113,6 +118,59 @@ func TestMissingPathInRepositoryLinkIsReportedWithoutCredentials(t *testing.T) {
 			}
 			assert.Contains(t, logs(), name)
 			assert.NotContains(t, logs(), "dummy")
+		})
+	}
+}
+
+// A repository can hold symlinks to files of the machine that scans it.
+func TestFilesOfClonedRepositoryStayInTheClone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra rights on Windows")
+	}
+	const (
+		pod       = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: %s\n"
+		terraform = "resource \"kubernetes_manifest\" \"m\" {\n  manifest = {\n    apiVersion = \"v1\"\n    kind = \"Pod\"\n    metadata = { name = \"%s\" }\n  }\n}\n"
+	)
+	outside := t.TempDir()
+	t.Setenv("TMPDIR", outside) // the clone is made next to the files
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.yaml"), fmt.Appendf(nil, pod, "outside"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.tf"), fmt.Appendf(nil, terraform, "outside-tf"), 0o600))
+	serveRepository(t, func(dir string) {
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "shared"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "shared", "web.yaml"), fmt.Appendf(nil, pod, "shared"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "deploy", "main.tf"), fmt.Appendf(nil, terraform, "inside-tf"), 0o600))
+		require.NoError(t, os.Symlink("../shared/web.yaml", filepath.Join(dir, "deploy", "shared.yaml")))
+		require.NoError(t, os.Symlink("../../outside.yaml", filepath.Join(dir, "deploy", "outside.yaml")))
+		require.NoError(t, os.Symlink("../../outside.tf", filepath.Join(dir, "deploy", "outside.tf")))
+	})
+
+	for _, link := range []string{
+		"https://github.com/kubescape/kubescape/tree/main/deploy",
+		"https://github.com/kubescape/kubescape",
+	} {
+		t.Run(link, func(t *testing.T) {
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
+			t.Cleanup(scanInfo.Cleanup)
+			require.NoError(t, scanInfo.MaterializeRemoteInputs(context.Background()))
+			require.FileExists(t, filepath.Join(cautils.GetClonedPath(link), "deploy", "outside.yaml"), "the symlink must lead to the file")
+
+			sources, workloads, skipped, err := getResourcesFromPath(context.Background(), link, cautils.HelmValueOptions{}, nil)
+			require.NoError(t, err)
+			names := map[string]bool{}
+			for _, workload := range workloads {
+				names[workload.GetName()] = true
+			}
+			assert.True(t, names["shared"], "a symlink in the clone must still be read")
+			assert.True(t, names["inside-tf"])
+			assert.False(t, names["outside"])
+			assert.False(t, names["outside-tf"])
+			for _, source := range sources {
+				assert.False(t, filepath.IsAbs(source.RelativePath), source.RelativePath)
+			}
+
+			require.Len(t, skipped, 1)
+			assert.Equal(t, "outside.yaml", filepath.Base(skipped[0].Path))
+			assert.Contains(t, skipped[0].Reason, "escapes")
 		})
 	}
 }

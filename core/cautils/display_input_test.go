@@ -14,6 +14,7 @@ func TestDisplayInput(t *testing.T) {
 		"deploy/web.yaml":               "deploy/web.yaml",
 		"deploy/@scope/*.yaml?x#y":      "deploy/@scope/*.yaml?x#y",
 		`C:\charts\web@1.2.3`:           `C:\charts\web@1.2.3`,
+		"C://charts/web@1.2.3?":         "C://charts/web@1.2.3?",
 		"git@github.com:kubescape/repo": "git@github.com:kubescape/repo",
 
 		// A repository URL without credentials doesn't change.
@@ -21,6 +22,8 @@ func TestDisplayInput(t *testing.T) {
 		"https://github.com/kubescape/repo.git":                                       "https://github.com/kubescape/repo.git",
 		"https://github.com/kubescape/repo/tree/main/packages/@scope/a":               "https://github.com/kubescape/repo/tree/main/packages/@scope/a",
 		"https://dev.azure.com/org/project/_git/repo?path=/deploy%20a&version=GBmain": "https://dev.azure.com/org/project/_git/repo?path=/deploy%20a&version=GBmain",
+		"https://dev.azure.com/org/project/_git/repo?%70ath=/a&%76ersion=GBmain":      "https://dev.azure.com/org/project/_git/repo?%70ath=/a&%76ersion=GBmain",
+		"https://gitlab.example.com:8443/kubescape/repo/-/tree/main/deploy":           "https://gitlab.example.com:8443/kubescape/repo/-/tree/main/deploy",
 
 		// Credentials are left out.
 		"https://dummyuser:dummypassword@github.com/kubescape/repo/tree/main/@scope":  "https://github.com/kubescape/repo/tree/main/@scope",
@@ -34,9 +37,17 @@ func TestDisplayInput(t *testing.T) {
 		// Also when the URL can't be scanned.
 		"https://dummyuser:dummypassword@example.com/a/b?token=dummy":  "https://example.com/a/b",
 		"https://example.com/a/b#access_token=dummy":                   "https://example.com/a/b",
-		"https://dummyuser:dummy#password@github.com/kubescape/repo":   "https://github.com/kubescape/repo",
-		"https://dummyuser:12/dummy@github.com/kubescape/repo":         "https://github.com/kubescape/repo",
-		"https://dummyuser:12?dummy@github.com/kubescape/repo?t=dummy": "https://github.com/kubescape/repo",
+		"https://example.com/a/b?path=/dummy":                          "https://example.com/a/b",
+		"https://dummyuser:dummy#password@github.com/kubescape/repo":   "https://xxxxx@github.com/kubescape/repo",
+		"https://dummyuser:12/dummy@github.com/kubescape/repo":         "https://xxxxx@github.com/kubescape/repo",
+		"https://dummyuser:12?dummy@github.com/kubescape/repo?t=dummy": "https://xxxxx@github.com/kubescape/repo",
+		"https://example.com/a/b/@scope/c":                             "https://xxxxx@scope/c",
+
+		// The user name "gitlab-ci-token" is taken for a GitLab host.
+		"https://gitlab-ci-token:12/dummy@github.com/kubescape/repo":         "https://xxxxx@github.com/kubescape/repo",
+		"https://gitlab-ci-token:/dummy@github.com/kubescape/repo":           "https://xxxxx@github.com/kubescape/repo",
+		"https://gitlab-ci-token:12/dummy/a?dummy@github.com/kubescape/repo": "https://xxxxx@github.com/kubescape/repo",
+		"https://gitlab-ci-token:12/dummy/a#dummy@github.com/kubescape/repo": "https://xxxxx@github.com/kubescape/repo",
 	} {
 		t.Run(input, func(t *testing.T) {
 			assert.Equal(t, want, DisplayInput(input))
