@@ -1388,6 +1388,8 @@ The search has two stopping points, so the result is not always a full list:
 - It stops as soon as it confirms cluster-admin-equivalent power (`"cluster_admin_equivalent": true`); `reached` then lists only what was found up to that point.
 - It stops after 20,000 steps. The response then has a `truncated` field, and `"cluster_admin_equivalent": false` is not conclusive.
 
+A path can also depend on creating a binding under a specific name. If that name cannot be confirmed as available, because another step needs it or some bindings could not be read, the step is listed in `unbounded_findings` with `permissions_unconfirmed`. When cluster-admin could be reached if the name were available, the response has an `undecided` field, and `"cluster_admin_equivalent": false` is not conclusive.
+
 It also records one path to each identity it reaches: the first one it finds. Other routes to the same identity are not listed. For example, if Alice can impersonate Charlie both directly and through Bob, only one of these routes is shown, and removing it can leave the other one open.
 
 RBAC objects that could not be read are listed in `decode_warnings`.
