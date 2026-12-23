@@ -118,7 +118,7 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 	seen := make(map[string]string, len(issues))
 	for _, issue := range issues {
 		if first, ok := seen[issue.Fingerprint]; ok {
-			return nil, fmt.Errorf("gitlab-codequality format cannot distinguish findings %q and %q (%s at %s:%d): give repeated workload records distinct identities or subjects so GitLab can track them separately", first, issue.Description, issue.CheckName, issue.Location.Path, issue.Location.Lines.Begin)
+			return nil, fmt.Errorf("gitlab-codequality format cannot distinguish findings %q and %q (%s at %s:%d): give repeated workload records distinct identities or name ambiguous ports so each finding has a stable subject", first, issue.Description, issue.CheckName, issue.Location.Path, issue.Location.Lines.Begin)
 		}
 		seen[issue.Fingerprint] = issue.Description
 	}

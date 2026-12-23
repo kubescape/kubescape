@@ -159,32 +159,17 @@ func checkHostPorts(podSpec corev1.PodSpec) []Violation {
 }
 
 func checkContainerHostPorts(c corev1.Container, containerType string) []Violation {
-	// Only unnamed ports sharing containerPort and protocol within the same
-	// container can produce duplicate subjects. Include the offending hostPort
-	// for those ambiguous ports alone, keeping uniquely identified ports
-	// stable when their value changes.
-	counts := make(map[string]int)
-	for _, p := range c.Ports {
-		if p.HostPort > 0 {
-			counts[containerPortSubject(p)]++
-		}
-	}
-
 	var violations []Violation
 	for _, p := range c.Ports {
 		if p.HostPort <= 0 {
 			continue
-		}
-		subject := containerPortSubject(p)
-		if p.Name == "" && counts[subject] > 1 {
-			subject = fmt.Sprintf("%s@hostPort:%d", subject, p.HostPort)
 		}
 		violations = append(violations, Violation{
 			Check:         "HostPorts",
 			Level:         Baseline,
 			Container:     c.Name,
 			ContainerType: containerType,
-			Subject:       subject,
+			Subject:       containerPortSubject(p),
 			Description:   fmt.Sprintf("%s %q binds hostPort %d", containerType, c.Name, p.HostPort),
 		})
 	}

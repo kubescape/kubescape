@@ -1175,7 +1175,11 @@ func TestEvaluate_ViolationSubjectsIdentifySourceElements(t *testing.T) {
 	t.Run("ambiguous unnamed host ports", func(t *testing.T) {
 		first := corev1.ContainerPort{ContainerPort: 8080, HostPort: 80, Protocol: corev1.ProtocolTCP}
 		second := corev1.ContainerPort{ContainerPort: 8080, HostPort: 443, Protocol: corev1.ProtocolTCP}
-		want := []string{"port:8080/TCP@hostPort:80", "port:8080/TCP@hostPort:443"}
+		// Unnamed ports sharing containerPort and protocol have no
+		// value-independent discriminator. Their subjects stay independent of
+		// hostPort and sibling removal so surviving findings cannot rotate;
+		// the code quality exporter rejects colliding subjects explicitly.
+		want := []string{"port:8080/TCP", "port:8080/TCP"}
 
 		regular := corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Ports: []corev1.ContainerPort{first, second}}}}
 		assert.Equal(t, want, subjectsForCheck(Evaluate(regular, Baseline), "HostPorts"))
@@ -1189,7 +1193,15 @@ func TestEvaluate_ViolationSubjectsIdentifySourceElements(t *testing.T) {
 		assert.Equal(t, want, subjectsForCheck(Evaluate(ephemeralPod, Baseline), "HostPorts"))
 
 		reordered := corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Ports: []corev1.ContainerPort{second, first}}}}
-		assert.Equal(t, []string{want[1], want[0]}, subjectsForCheck(Evaluate(reordered, Baseline), "HostPorts"))
+		assert.Equal(t, want, subjectsForCheck(Evaluate(reordered, Baseline), "HostPorts"))
+
+		// Removing one sibling or changing its hostPort must not change the
+		// surviving violation's subject.
+		regular.Containers[0].Ports = []corev1.ContainerPort{
+			{ContainerPort: 8080, HostPort: 8080, Protocol: corev1.ProtocolTCP},
+			{ContainerPort: 8080, HostPort: 0, Protocol: corev1.ProtocolTCP},
+		}
+		assert.Equal(t, []string{"port:8080/TCP"}, subjectsForCheck(Evaluate(regular, Baseline), "HostPorts"))
 
 		// A uniquely identified unnamed port stays stable when its hostPort changes.
 		unique := corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Ports: []corev1.ContainerPort{

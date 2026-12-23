@@ -16,6 +16,8 @@ import (
 
 	gitv5 "github.com/go-git/go-git/v5"
 	"github.com/kubescape/backend/pkg/versioncheck"
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -954,8 +956,55 @@ func TestPSSCodeQualityFingerprint_RejectsAmbiguousRepeatedWorkloadRecords(t *te
 		}
 		_, err := buildGitLabCodeQualityIssues(res)
 		require.ErrorContains(t, err, "cannot distinguish findings")
-		assert.Contains(t, err.Error(), "distinct identities or subjects")
+		assert.Contains(t, err.Error(), "name ambiguous ports")
 	}
+}
+
+func TestPSSCodeQualityFingerprint_AmbiguousUnnamedPorts(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	resultFor := func(ports ...corev1.ContainerPort) pss.NamespaceResult {
+		res := fingerprintResult()
+		res.Results[0].Violations = pss.Evaluate(corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "web", Ports: ports}},
+		}, pss.Baseline)
+		return res
+	}
+	unnamed := func(hostPort int32) corev1.ContainerPort {
+		return corev1.ContainerPort{ContainerPort: 8080, HostPort: hostPort, Protocol: corev1.ProtocolTCP}
+	}
+
+	// When only one of the ambiguous unnamed ports violates, its subject must
+	// stay value-independent: changing hostPort or removing the compliant
+	// sibling cannot rotate the surviving fingerprint.
+	single := codeQualityFingerprints(t, resultFor(unnamed(80), unnamed(0)))
+	require.Len(t, single, 1)
+	assert.Equal(t, single, codeQualityFingerprints(t, resultFor(unnamed(8080), unnamed(0))))
+	assert.Equal(t, single, codeQualityFingerprints(t, resultFor(unnamed(80))))
+
+	// Two violating unnamed ports with the same containerPort and protocol
+	// have no value-independent discriminator; reject them explicitly instead
+	// of assigning identity by hostPort (which rotates on value change or
+	// sibling removal).
+	for _, ports := range [][]corev1.ContainerPort{
+		{unnamed(80), unnamed(443)},
+		{unnamed(8080), unnamed(443)},
+	} {
+		_, err := buildGitLabCodeQualityIssues(resultFor(ports...))
+		require.ErrorContains(t, err, "cannot distinguish findings")
+		assert.Contains(t, err.Error(), "name ambiguous ports")
+	}
+
+	// Naming the ports restores distinct, value-stable subjects.
+	named := func(name string, hostPort int32) corev1.ContainerPort {
+		p := unnamed(hostPort)
+		p.Name = name
+		return p
+	}
+	namedFingerprints := codeQualityFingerprints(t, resultFor(named("http", 80), named("https", 443)))
+	require.Len(t, namedFingerprints, 2)
+	assert.NotEqual(t, namedFingerprints[0], namedFingerprints[1])
+	assert.Equal(t, namedFingerprints, codeQualityFingerprints(t, resultFor(named("http", 8080), named("https", 8443))))
 }
 
 func TestPSSCodeQualityFingerprint_SurvivesManifestDocumentChanges(t *testing.T) {
