@@ -380,6 +380,33 @@ func TestResolveLocationAfterARejectedList(t *testing.T) {
 	assert.Equal(t, 16, location.Line, "real's name, not ghost's on line 7")
 }
 
+// A quoted "<<" is an ordinary key, not a merge, so the loader reads only
+// "real" here, from the second mapping merged into the List.
+func TestResolveLocationInAListWithAQuotedMergeKey(t *testing.T) {
+	content := `apiVersion: v1
+kind: List
+<<:
+- "<<":
+    items:
+    - apiVersion: v1
+      kind: Pod
+      metadata:
+        name: ghost
+- items:
+  - apiVersion: v1
+    kind: Pod
+    metadata:
+      name: real
+`
+	workloads, _ := cautils.ReadFile([]byte(content), cautils.YAML_FILE_FORMAT)
+	require.Len(t, workloads, 1)
+	require.Equal(t, "real", workloads[0].GetName())
+
+	location, err := newWorkloadResolverFor(t, content).ResolveLocation("metadata.name", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 14, location.Line, "real's name, not ghost's on line 9")
+}
+
 // newWorkloadResolverFor is newResolverFor indexed by workload, as the
 // consumers of scan results make it.
 func newWorkloadResolverFor(t *testing.T, manifest string) *PathLocationResolver {

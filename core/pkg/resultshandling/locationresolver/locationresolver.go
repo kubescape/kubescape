@@ -364,14 +364,15 @@ func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
 
 // mappingValue returns the value of key in a mapping, or nil. As in YAML 1.1
 // merges, which the loader applies, a key of the mapping itself comes first,
-// then the mappings merged in with "<<", in their order.
+// then the mappings merged in with "<<", in their order. As in yaml.v3, only a
+// "<<" with the merge tag merges: a quoted "<<" is an ordinary key.
 func mappingValue(mapping *yqlib.CandidateNode, key string) *yqlib.CandidateNode {
 	var merged []*yqlib.CandidateNode
 	for k := 0; k+1 < len(mapping.Content); k += 2 {
-		switch value := mapping.Content[k+1]; mapping.Content[k].Value {
-		case key:
+		switch name, value := mapping.Content[k], mapping.Content[k+1]; {
+		case name.Value == key:
 			return value
-		case "<<":
+		case name.Value == "<<" && name.Tag == "!!merge":
 			if value = unalias(value); value.Kind == yqlib.SequenceNode {
 				merged = append(merged, value.Content...)
 			} else {
