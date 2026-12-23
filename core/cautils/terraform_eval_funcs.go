@@ -243,27 +243,45 @@ func checkYAMLSize(src []byte, limit int) error {
 
 // yamlNumericKeySize returns the size of a mapping key that the decoder reads
 // as a number, or 0 for any other key. Keys become strings with all digits
-// written out, so 1e100000000 is a key of 100 MB. Quoted keys and keys tagged
-// !!str are strings already, and are kept as written.
+// written out, so 1e100000000 is a key of 100 MB. Keys tagged !!str or
+// !!binary, and quoted keys, are strings already, except that a quoted key
+// with an explicit non-string tag still goes through numeric parsing when its
+// first byte has no scalar-resolution hint.
 func yamlNumericKeySize(key *yaml.Node) int {
 	if key.Kind != yaml.ScalarNode {
 		return 0
 	}
-	digits := key.Value
-	switch {
-	case key.Style&yaml.TaggedStyle != 0:
-		if key.ShortTag() == "!!str" {
-			return 0
-		}
-		// With a tag such as !!float the decoder drops underscores, and it reads
-		// even a quoted "_1e9" as a number.
-		digits = strings.ReplaceAll(digits, "_", "")
-	case key.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle) != 0:
+	tagged := key.Style&yaml.TaggedStyle != 0
+	if tagged && (key.ShortTag() == "!!str" || key.ShortTag() == "!!binary") {
 		return 0
+	}
+	if key.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle) != 0 &&
+		(!tagged || yamlQuotedScalarStaysString(key.Value)) {
+		return 0
+	}
+	digits := key.Value
+	if tagged {
+		// With a tag such as !!float the decoder drops underscores.
+		digits = strings.ReplaceAll(digits, "_", "")
 	}
 	num, err := cty.ParseNumberVal(digits)
 	if err != nil {
 		return 0
 	}
 	return terraformNumberSize(num)
+}
+
+// yamlQuotedScalarStaysString mirrors go-cty-yaml's scalar resolver table: a
+// quoted scalar under a non-string tag is returned as a string when its first
+// byte has a resolution hint (the empty string has the default 'N' hint).
+// Only an unhinted value such as "_1e9" falls through to numeric parsing.
+func yamlQuotedScalarStaysString(value string) bool {
+	if value == "" {
+		return true
+	}
+	switch value[0] {
+	case '+', '-', '.', 'y', 'Y', 'n', 'N', 't', 'T', 'f', 'F', 'o', 'O', '~':
+		return true
+	}
+	return value[0] >= '0' && value[0] <= '9'
 }
