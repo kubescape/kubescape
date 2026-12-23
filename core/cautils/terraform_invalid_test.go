@@ -87,6 +87,29 @@ func TestLoadResourcesFromTerraform_InvalidManifestSkipsOnlyThatResource(t *test
 	}
 }
 
+// An empty list used to be read as null, so an empty List was no valid object.
+func TestLoadResourcesFromTerraform_EmptyListIsValid(t *testing.T) {
+	for _, items := range []string{`[]`, `var.items`, `tolist([])`, `[for item in var.items : item]`} {
+		t.Run(items, func(t *testing.T) {
+			dir := resolvedTempDir(t)
+			writeTerraformFiles(t, dir, map[string]string{
+				"plain.tf": terraformPlainManifest,
+				"list.tf": `
+variable "items" { default = [] }
+
+resource "kubernetes_manifest" "list" {
+  manifest = { apiVersion = "v1", kind = "List", items = ` + items + ` }
+}
+`,
+			})
+			workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, nil)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"plain"}, sortedNames(workloadsByName(t, workloads)))
+			assert.Empty(t, skips)
+		})
+	}
+}
+
 // The module must keep the values its call passes: rendering it on its own
 // instead would scan it with its defaults.
 func TestLoadResourcesFromTerraform_InvalidManifestInACalledModule(t *testing.T) {

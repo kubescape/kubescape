@@ -390,7 +390,8 @@ func ctyToGo(v cty.Value) interface{} {
 		}
 		return out
 	case t.IsTupleType() || t.IsListType() || t.IsSetType():
-		var out []interface{}
+		// Not a nil slice, which is null in JSON: a List without items is valid.
+		out := []interface{}{}
 		for _, val := range v.AsValueSlice() {
 			out = append(out, ctyToGo(val))
 		}
