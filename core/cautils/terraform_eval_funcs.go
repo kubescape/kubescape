@@ -246,12 +246,22 @@ func checkYAMLSize(src []byte, limit int) error {
 // written out, so 1e100000000 is a key of 100 MB. Quoted keys and keys tagged
 // !!str are strings already, and are kept as written.
 func yamlNumericKeySize(key *yaml.Node) int {
-	quoted := key.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle) != 0
-	taggedString := key.Style&yaml.TaggedStyle != 0 && key.ShortTag() == "!!str"
-	if key.Kind != yaml.ScalarNode || quoted || taggedString {
+	if key.Kind != yaml.ScalarNode {
 		return 0
 	}
-	num, err := cty.ParseNumberVal(strings.ReplaceAll(key.Value, "_", ""))
+	digits := key.Value
+	switch {
+	case key.Style&yaml.TaggedStyle != 0:
+		if key.ShortTag() == "!!str" {
+			return 0
+		}
+		// With a tag such as !!float the decoder drops underscores, and it reads
+		// even a quoted "_1e9" as a number.
+		digits = strings.ReplaceAll(digits, "_", "")
+	case key.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle) != 0:
+		return 0
+	}
+	num, err := cty.ParseNumberVal(digits)
 	if err != nil {
 		return 0
 	}
