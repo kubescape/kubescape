@@ -466,6 +466,25 @@ func yamlEncodeOutputBound(args []cty.Value, limit int) (int, error) {
 	return yamlEncodedSize(args[0], 0, limit), nil
 }
 
+// yamlEscapeOverhead returns how many bytes a string grows by when the
+// characters that YAML can't hold as they are in double quotes are escaped.
+func yamlEscapeOverhead(str string) int {
+	extra := 0
+	for _, r := range str {
+		switch {
+		case r == '"' || r == '\\':
+			extra++
+		case r < ' ', r >= 0x7f && r < 0xa0, r == 0xfeff, r == 0xfffe, r == 0xffff:
+			// At most \x01 for one byte, or \ufeff for three.
+			extra += 3
+		case r > 0xffff:
+			// \U0001f600 for four bytes.
+			extra += 6
+		}
+	}
+	return extra
+}
+
 func yamlEncodedSize(val cty.Value, depth, limit int) int {
 	// Each level is indented by at most two spaces. The rest of a line is at
 	// most the "- " or "? " of its entry, the ": " of a key, a pair of quotes
@@ -480,7 +499,7 @@ func yamlEncodedSize(val cty.Value, depth, limit int) int {
 		// A long string is wrapped at its spaces.
 		str := val.AsString()
 		lines := strings.Count(str, "\n") + strings.Count(str, " ") + 1
-		return saturatingAdd(len(str), saturatingMul(lines, line, limit), limit)
+		return saturatingAdd(len(str)+yamlEscapeOverhead(str), saturatingMul(lines, line, limit), limit)
 	case ty == cty.Number:
 		return saturatingAdd(line, terraformNumberSize(val), limit)
 	case isSequenceType(ty) || ty.IsObjectType() || ty.IsMapType():

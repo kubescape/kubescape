@@ -224,8 +224,11 @@ func checkYAMLSize(src []byte, limit int) error {
 			return sizes[node.Alias]
 		}
 		total := 1 + len(node.Value)
-		for _, child := range node.Content {
+		for i, child := range node.Content {
 			total = saturatingAdd(total, size(child), limit)
+			if node.Kind == yaml.MappingNode && i%2 == 0 {
+				total = saturatingAdd(total, yamlNumericKeySize(child), limit)
+			}
 		}
 		if node.Anchor != "" {
 			sizes[node] = total
@@ -236,4 +239,21 @@ func checkYAMLSize(src []byte, limit int) error {
 		return fmt.Errorf("the decoded value exceeds the size limit of %d bytes", limit)
 	}
 	return nil
+}
+
+// yamlNumericKeySize returns the size of a mapping key that the decoder reads
+// as a number, or 0 for any other key. Keys become strings with all digits
+// written out, so 1e100000000 is a key of 100 MB. Quoted keys and keys tagged
+// !!str are strings already, and are kept as written.
+func yamlNumericKeySize(key *yaml.Node) int {
+	quoted := key.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle) != 0
+	taggedString := key.Style&yaml.TaggedStyle != 0 && key.ShortTag() == "!!str"
+	if key.Kind != yaml.ScalarNode || quoted || taggedString {
+		return 0
+	}
+	num, err := cty.ParseNumberVal(strings.ReplaceAll(key.Value, "_", ""))
+	if err != nil {
+		return 0
+	}
+	return terraformNumberSize(num)
 }

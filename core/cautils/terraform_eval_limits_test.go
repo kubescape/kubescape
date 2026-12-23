@@ -130,13 +130,58 @@ func TestBoundedTerraformFunctions_YAMLDecodeRejectsAmplification(t *testing.T) 
 	}
 }
 
+// A numeric mapping key becomes a string with all its digits, so its size has
+// to be known before the document is decoded.
+func TestCheckYAMLSize_NumericKeys(t *testing.T) {
+	for _, src := range []string{
+		"1e100000000: x",
+		"-1.5E+100000000: x",
+		"1e-100000000: x",
+		".5e100000000: x",
+		"!!float 1_0e100000000: x",
+		"? |-\n  1e100000000\n: x",
+		"a: [{1e100000000: x}]",
+		"a: &a {1e600000: x}\nb: [*a, *a]",
+	} {
+		t.Run(src, func(t *testing.T) {
+			assert.ErrorContains(t, checkYAMLSize([]byte(src), maxTerraformFunctionSize), "exceeds the size limit")
+		})
+	}
+	for src, key := range map[string]string{
+		"8080: x":              "8080",
+		"-0.5: x":              "-0.5",
+		"1e3: x":               "1000",
+		"\"1e100000000\": x":   "1e100000000",
+		"'1e100000000': x":     "1e100000000",
+		"!!str 1e100000000: x": "1e100000000",
+		"1e100000000a: x":      "1e100000000a",
+		"2026-12-23: x":        "2026-12-23T00:00:00Z",
+		"<<: {8080: x}\n":      "8080",
+	} {
+		t.Run(src, func(t *testing.T) {
+			got, err := terraformFunctions["yamldecode"].Call([]cty.Value{cty.StringVal(src)})
+			require.NoError(t, err)
+			assert.Contains(t, got.Type().AttributeTypes(), key)
+		})
+	}
+}
+
 // The estimate for yamlencode must not be smaller than what it writes.
 func TestYAMLEncodeOutputBound(t *testing.T) {
 	text := strings.Repeat("some words to wrap ", 20)
+	quotes := strings.Repeat(`\"`, 200)
+	control := strings.Repeat("\x01\t\r\x7f\u0085\u009f\u2028\ufeff\uffff", 40)
+	astral := strings.Repeat("\U0001f600", 200)
 	for _, val := range []cty.Value{
 		cty.StringVal(""),
 		cty.StringVal(text),
 		cty.StringVal(text + "\n" + text),
+		cty.StringVal(quotes),
+		cty.StringVal(quotes + "\n" + quotes),
+		cty.StringVal(control),
+		cty.StringVal(control + "\n" + control),
+		cty.StringVal(astral),
+		cty.ObjectVal(map[string]cty.Value{quotes: cty.True, control: cty.StringVal(astral)}),
 		cty.NullVal(cty.String),
 		cty.EmptyObjectVal,
 		cty.ObjectVal(map[string]cty.Value{"key": cty.EmptyTupleVal, "n": cty.NumberIntVal(-1), text: cty.True}),
