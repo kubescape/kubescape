@@ -50,10 +50,10 @@ Missing or invalid tokens get `401`, tokens without the RBAC permission get `403
 
 The server's own service account needs permission to create `tokenreviews` and `subjectaccessreviews` (the `system:auth-delegator` ClusterRole); it checks this at startup and exits if it is missing. Set `POD_NAMESPACE` (for example from the downward API) or, to turn authentication off, `KS_API_AUTH_DISABLED=true`.
 
-To call the API by hand:
+Set `SERVICE_ACCOUNT` to the service account name. If the server uses a custom `KS_API_AUDIENCE`, set the same value in your shell before creating the token.
 
 ```bash
-TOKEN=$(kubectl create token <service-account> --audience kubescape.io)
+TOKEN=$(kubectl create token "$SERVICE_ACCOUNT" --audience "${KS_API_AUDIENCE:-kubescape.io}")
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/status
 ```
 
@@ -316,6 +316,18 @@ curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/status?id=$SCAN
 
 # 3. Get results, using the ID from step 1
 curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID" -o results.json
+```
+
+By default, step 3 schedules the cached report for deletion even if the download is interrupted. For retryable downloads, **replace step 3** with the following request. It requires only `get` on `scanresults` and leaves the report in the cache.
+
+```bash
+curl --fail -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID&keep=true" -o results.json
+```
+
+Verify that the saved `results.json` contains a complete report for the requested scan ID. Retry the same request if needed. Once verified, have a caller with `delete` on `scanresults` remove the cached copy to free space.
+
+```bash
+curl --fail -X DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID"
 ```
 
 ### Synchronous Scan
