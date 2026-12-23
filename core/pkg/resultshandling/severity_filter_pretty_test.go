@@ -53,12 +53,12 @@ func TestPrettyOutputOfASeverityFilterThatLeavesNoControl(t *testing.T) {
 		{
 			name:     "min-severity above every control",
 			scanInfo: cautils.ScanInfo{ScanType: cautils.ScanTypeFramework, MinSeverity: "critical"},
-			note:     "No control is in the severity range set by --min-severity critical, so there are no results to show.",
+			note:     "Kubescape scanned the resources, but no control is in the severity range set by --min-severity critical, so there are no results to show.",
 		},
 		{
 			name:     "max-severity below every control",
 			scanInfo: cautils.ScanInfo{ScanType: cautils.ScanTypeControl, MaxSeverity: "low"},
-			note:     "No control is in the severity range set by --max-severity low, so there are no results to show.",
+			note:     "Kubescape scanned the resources, but no control is in the severity range set by --max-severity low, so there are no results to show.",
 		},
 	}
 	for _, tt := range tests {
@@ -76,6 +76,6 @@ func TestPrettyOutputOfASeverityFilterThatKeepsAControl(t *testing.T) {
 	out := prettyAfterSeverityFilter(t, &cautils.ScanInfo{ScanType: cautils.ScanTypeFramework, MinSeverity: "high"})
 	assert.Contains(t, out, "Privileged container")
 	assert.NotContains(t, out, "Allow privilege escalation")
-	assert.NotContains(t, out, "No control is in the severity range")
+	assert.NotContains(t, out, "no control is in the severity range")
 	assert.NotContains(t, out, "did not scan any resources")
 }

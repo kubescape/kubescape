@@ -14,7 +14,7 @@ import (
 const (
 	noResourcesMessage = "Kubescape did not scan any resources"
 	allPassedMessage   = "All controls passed"
-	filterNoteStart    = "No control is in the severity range set by "
+	filterNoteStart    = "Kubescape scanned the resources, but no control is in the severity range set by "
 )
 
 // newSeverityFilterPrettyPrinter builds a printer for scanType with its real

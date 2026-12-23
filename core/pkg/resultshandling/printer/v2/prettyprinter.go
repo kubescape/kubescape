@@ -191,7 +191,7 @@ func (pp *PrettyPrinter) ActionPrint(_ context.Context, opaSessionObj *cautils.O
 			// The summary would read "did not scan any resources" or "All
 			// controls passed" for a report that only lost its controls to
 			// the filter.
-			fmt.Fprintf(pp.writer, "\nNo control is in the severity range set by %s, so there are no results to show. Run without the filter to see every control.\n", pp.severityFilter)
+			fmt.Fprintf(pp.writer, "\nKubescape scanned the resources, but no control is in the severity range set by %s, so there are no results to show. Run without the filter to see every control.\n", pp.severityFilter)
 		} else {
 			pp.mainPrinter.PrintConfigurationsScanning(&opaSessionObj.Report.SummaryDetails, sortedControlIDs, opaSessionObj.TopWorkloadsByScore)
 		}
