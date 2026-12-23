@@ -1216,12 +1216,25 @@ logs a warning that names the value and the resource:
 
 Fixes that don't match any `.Values` key are not in the file and have no warning.
 They are only in the printed suggestions. In a pipeline, don't rely on the exit code
-or the file alone. Read the warnings, then rescan the chart with the file. If you
-deploy with other values files, pass them first:
+or the file alone. Read the warnings, then rescan the chart with the file:
 
 ```bash
 kubescape fix output.json --output-helm-values ./proposed-values.yaml
 kubescape scan ./my-chart --values ./proposed-values.yaml
+```
+
+Rescan with the same values you deploy with. Pass your other values files before this
+one, and pass your `--set`, `--set-string` and `--set-file` flags too. Those flags win
+over values files, so if one of them sets a key that is in the exported file, change
+or remove it.
+
+The scan renders the chart as a new install. If its templates check
+`.Release.IsUpgrade`, an upgrade can render something else. In that case, scan the
+upgrade output, with the same values:
+
+```bash
+helm template my-release ./my-chart --is-upgrade --values ./proposed-values.yaml > rendered.yaml
+kubescape scan rendered.yaml
 ```
 
 ### Helm-rendered resources and Kustomize overlays

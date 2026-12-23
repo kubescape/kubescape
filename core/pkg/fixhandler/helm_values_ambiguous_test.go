@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -200,6 +201,44 @@ func TestWriteHelmValuesFile_WarnsAboutAPartialExport(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Resources that differ only in namespace each get their own warning.
+func TestWriteHelmValuesFile_WarnsPerNamespace(t *testing.T) {
+	const jobKey = "job.securityContext.allowPrivilegeEscalation"
+	useScanReportRedactor(t)
+	chartDir := writeAmbiguousJobsChart(t)
+	web, err := os.ReadFile(filepath.Join(chartDir, "templates", "web.yaml"))
+	require.NoError(t, err)
+	suggestions := []HelmFixSuggestion{namedWebSuggestion(t, chartDir)}
+	for _, ns := range []string{"blue", "green"} {
+		manifest := strings.Replace(string(web), "  name: web\n", "  name: web\n  namespace: "+ns+"\n", 1)
+		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", ns+".yaml"), []byte(manifest), 0600))
+		s := namedWebSuggestion(t, chartDir)
+		s.TemplateFile = "templates/" + ns + ".yaml"
+		s.ValuesPaths = []string{jobKey}
+		s.Resource.GetObject()["metadata"].(map[string]interface{})["namespace"] = ns
+		suggestions = append(suggestions, s)
+	}
+	logged := captureHelmValuesLog(t)
+
+	require.NoError(t, WriteHelmValuesFile(suggestions, filepath.Join(t.TempDir(), "values.yaml"), false))
+
+	assert.Contains(t, logged(), "leaving .Values."+jobKey+" of Deployment/web in namespace blue out of")
+	assert.Contains(t, logged(), "leaving .Values."+jobKey+" of Deployment/web in namespace green out of")
+}
+
+// Without a file there is nothing to say about its content.
+func TestWriteHelmValuesFile_NoWarningWhenTheWriteFails(t *testing.T) {
+	useScanReportRedactor(t)
+	chartDir := writeAmbiguousJobsChart(t)
+	// The parent of the destination is a file, so the write fails.
+	out := filepath.Join(chartDir, "Chart.yaml", "values.yaml")
+	logged := captureHelmValuesLog(t)
+
+	require.ErrorContains(t, WriteHelmValuesFile([]HelmFixSuggestion{unnamedJobSuggestion(t, chartDir), namedWebSuggestion(t, chartDir)}, out, false), "failed to create Helm values directory")
+
+	assert.Empty(t, logged())
 }
 
 // When every suggestion is ambiguous there is nothing to write, and the error

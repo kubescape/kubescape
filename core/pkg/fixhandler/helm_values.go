@@ -1133,7 +1133,6 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 		return fmt.Errorf("no correlated Helm values to write to %q: the keys did not verify together, so nothing was written", path)
 	}
 	byPath = verified
-	warnUnverifiedHelmValues(correlated, ambiguous, verified, path)
 
 	// Deterministic order: sorting by values path keeps the file stable
 	// across runs regardless of suggestion order.
@@ -1180,24 +1179,28 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 	if err := writeFileReplacing(path, content+"\n"); err != nil {
 		return fmt.Errorf("failed to write Helm values file %q: %w", path, err)
 	}
+	warnUnverifiedHelmValues(correlated, ambiguous, verified, path)
 	return nil
 }
 
 // helmSuggestionResourceName names a suggestion's resource as Kind/name, or
-// Kind with generateName prefix when it has no name.
+// Kind with generateName prefix when it has no name, and adds its namespace.
 func helmSuggestionResourceName(s HelmFixSuggestion) string {
 	if s.Resource == nil {
 		return s.TemplateFile
 	}
-	name := s.Resource.GetName()
-	if name == "" {
+	name := s.Resource.GetKind() + "/" + s.Resource.GetName()
+	if s.Resource.GetName() == "" {
 		if metadata, ok := s.Resource.GetObject()["metadata"].(map[string]interface{}); ok {
 			if generateName, ok := metadata["generateName"].(string); ok && generateName != "" {
-				return fmt.Sprintf("%s with generateName %q", s.Resource.GetKind(), generateName)
+				name = fmt.Sprintf("%s with generateName %q", s.Resource.GetKind(), generateName)
 			}
 		}
 	}
-	return s.Resource.GetKind() + "/" + name
+	if ns := s.Resource.GetNamespace(); ns != "" {
+		name += " in namespace " + ns
+	}
+	return name
 }
 
 // writeFileReplacing writes data to path by writing a sibling temporary file
