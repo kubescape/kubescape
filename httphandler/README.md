@@ -50,10 +50,10 @@ Missing or invalid tokens get `401`, tokens without the RBAC permission get `403
 
 The server's own service account needs permission to create `tokenreviews` and `subjectaccessreviews` (the `system:auth-delegator` ClusterRole); it checks this at startup and exits if it is missing. Set `POD_NAMESPACE` (for example from the downward API) or, to turn authentication off, `KS_API_AUTH_DISABLED=true`.
 
-To call the API by hand:
+Set `SERVICE_ACCOUNT` to the service account name. If the server uses a custom `KS_API_AUDIENCE`, set the same value in your shell before creating the token.
 
 ```bash
-TOKEN=$(kubectl create token <service-account> --audience kubescape.io)
+TOKEN=$(kubectl create token "$SERVICE_ACCOUNT" --audience "${KS_API_AUDIENCE:-kubescape.io}")
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/status
 ```
 
@@ -305,6 +305,16 @@ These examples send a service-account token in `$TOKEN`; see [API authentication
 
 ### Basic Scan (Async)
 
+Before starting scans, configure the server to log cleanup warnings. For example, use the default logger (`KS_LOGGER_NAME=zap`) with `KS_LOGGER_LEVEL=info`. Either `KS_LOGGER_NAME=none` or `KS_LOGGER_LEVEL=error` suppresses these warnings.
+
+The server reads these settings at startup. The [example deployment](examples/microservice/ks-deployment.yaml) stores reports locally in the pod. Before replacing the pod to change logging, follow these steps to preserve reports.
+
+1. Pause new scan submissions and metrics scrapes to the pod. Keep the status and results APIs available.
+2. Wait for the server to finish handling all in-flight `POST /v1/scan` requests and metrics scrapes. A request still reading its body can queue a scan later.
+3. Wait for all queued and running scans to finish.
+4. Have callers download and verify all retained reports or back up the reports outside the pod.
+5. Replace the pod. Resume submissions and scrapes only after the replacement pod is ready.
+
 ```bash
 # 1. Trigger scan, and save the "id" from the response as SCAN_ID
 curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/scan \
@@ -317,6 +327,22 @@ curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/status?id=$SCAN
 # 3. Get results, using the ID from step 1
 curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID" -o results.json
 ```
+
+By default, step 3 schedules the cached report for deletion even if the download is interrupted. For retryable downloads, **replace step 3** with the following request. It requires only `get` on `scanresults` and leaves the report in the cache.
+
+```bash
+curl --fail -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID&keep=true" -o results.json
+```
+
+Verify that the saved `results.json` contains a complete report for the requested scan ID. Retry the same request if needed.
+
+Once you have verified the report, a caller with `delete` on `scanresults` can remove the cached copy to free space.
+
+```bash
+curl --fail -X DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID"
+```
+
+This DELETE request can return HTTP 200 even if the server fails to remove the cached report, so `curl --fail` can still succeed. Check the server logs for `failed to remove result file` and the scan ID in the file path. If removal failed, correct the underlying problem and retry the DELETE request.
 
 ### Synchronous Scan
 
