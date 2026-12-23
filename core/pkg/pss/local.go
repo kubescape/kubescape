@@ -56,6 +56,46 @@ func isSupportedWorkload(u *unstructured.Unstructured) bool {
 	return err != nil || gv.Group == group
 }
 
+// embeddedPodSpecPaths are the places where an unsupported kind commonly keeps
+// a PodSpec: like a Deployment (an Argo Rollout), like a CronJob, and as a KEDA
+// ScaledJob does. "kubescape scan" looks at the same places before it reports a
+// manifest as skipped.
+var embeddedPodSpecPaths = [][]string{
+	{"spec", "template", "spec"},
+	{"spec", "jobTemplate", "spec", "template", "spec"},
+	{"spec", "jobTargetRef", "template", "spec"},
+}
+
+// embedsPodSpec reports whether u holds a PodSpec with at least one container
+// at one of embeddedPodSpecPaths.
+func embedsPodSpec(u *unstructured.Unstructured) bool {
+	for _, path := range embeddedPodSpecPaths {
+		podSpec, ok := navigatePath(u.Object, path).(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, field := range []string{"containers", "initContainers", "ephemeralContainers"} {
+			if containers, ok := podSpec[field].([]any); ok && len(containers) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// splitSkipped separates the workloads to evaluate from the objects the parser
+// kept only because they embed a PodSpec.
+func splitSkipped(objs []LocalWorkload) (workloads, skipped []LocalWorkload) {
+	for _, obj := range objs {
+		if isSupportedWorkload(&obj.Unstructured) {
+			workloads = append(workloads, obj)
+		} else {
+			skipped = append(skipped, obj)
+		}
+	}
+	return workloads, skipped
+}
+
 // ParseLocalWorkloads reads YAML/JSON files from the given paths and
 // returns unstructured objects suitable for PSS evaluation. Each path
 // may be a file or a directory (non-recursive). Multi-document YAML
@@ -67,7 +107,8 @@ func isSupportedWorkload(u *unstructured.Unstructured) bool {
 // ReplicationController, Job, CronJob) in its built-in API group are
 // returned (an object whose apiVersion is missing or does not parse is matched
 // by its kind alone); other kinds, and custom resources reusing one of those
-// kind names, are silently skipped.
+// kind names, are skipped. ParseLocalManifests also returns the skipped objects
+// that embed a PodSpec.
 func ParseLocalWorkloads(paths []string) ([]unstructured.Unstructured, error) {
 	workloads, err := ParseLocalWorkloadSources(paths)
 	if err != nil {
@@ -102,15 +143,25 @@ type Source struct {
 // ParseLocalWorkloadSources is ParseLocalWorkloads, but records the file and
 // position each workload was read from.
 func ParseLocalWorkloadSources(paths []string) ([]LocalWorkload, error) {
+	workloads, _, err := ParseLocalManifests(paths)
+	return workloads, err
+}
+
+// ParseLocalManifests is ParseLocalWorkloadSources, but also returns the
+// objects that are not evaluated although they embed a PodSpec, such as an Argo
+// Rollout. Their pods are subject to Pod Security Admission too, so a caller
+// that reports a verdict can name what the verdict does not cover.
+func ParseLocalManifests(paths []string) (workloads, skipped []LocalWorkload, err error) {
 	var results []LocalWorkload
 	for _, p := range paths {
 		objs, err := parseLocalPath(p)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		results = append(results, objs...)
 	}
-	return results, nil
+	workloads, skipped = splitSkipped(results)
+	return workloads, skipped, nil
 }
 
 func localWorkloadObjects(workloads []LocalWorkload) []unstructured.Unstructured {
@@ -271,14 +322,16 @@ func parseFile(path string, skipJSONReport bool) ([]LocalWorkload, error) {
 // parseMultiDoc splits data into YAML documents and decodes each one.
 // The source parameter is used only for error messages.
 func parseMultiDoc(data []byte, source string) ([]unstructured.Unstructured, error) {
-	workloads, err := parseDocuments(data, source, "")
+	objs, err := parseDocuments(data, source, "")
 	if err != nil {
 		return nil, err
 	}
+	workloads, _ := splitSkipped(objs)
 	return localWorkloadObjects(workloads), nil
 }
 
-// parseDocuments is parseMultiDoc, but records where each workload was found.
+// parseDocuments is parseMultiDoc, but records where each workload was found
+// and keeps unsupported objects that embed a PodSpec (see splitSkipped).
 // file is the path the data was read from, recorded as each workload's
 // Source, or empty when the data did not come from a file.
 func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
@@ -370,7 +423,7 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 				for _, w := range workloads {
 					results = append(results, LocalWorkload{Unstructured: w, Source: src})
 				}
-			} else if isSupportedWorkload(&u) {
+			} else if isSupportedWorkload(&u) || embedsPodSpec(&u) {
 				results = append(results, LocalWorkload{Unstructured: u, Source: src})
 			}
 		}
@@ -537,7 +590,7 @@ func expandListEnvelope(u *unstructured.Unstructured, listKind string) ([]unstru
 				return nil, fmt.Errorf("%s.items[%d]: %w", listKind, i, err)
 			}
 			results = append(results, nestedWorkloads...)
-		} else if isSupportedWorkload(&item) {
+		} else if isSupportedWorkload(&item) || embedsPodSpec(&item) {
 			results = append(results, item)
 		}
 	}
@@ -558,12 +611,24 @@ func ParseLocalWorkloadsFromReader(r io.Reader, source string) ([]unstructured.U
 // callers that also handle file sources. A reader is not a file, so the
 // workloads it returns have no Source.
 func ParseLocalWorkloadSourcesFromReader(r io.Reader, source string) ([]LocalWorkload, error) {
+	workloads, _, err := ParseLocalManifestsFromReader(r, source)
+	return workloads, err
+}
+
+// ParseLocalManifestsFromReader is ParseLocalManifests for a reader. The
+// objects it returns have no Source.
+func ParseLocalManifestsFromReader(r io.Reader, source string) (workloads, skipped []LocalWorkload, err error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxWorkloadBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("reading from %s: %w", source, err)
+		return nil, nil, fmt.Errorf("reading from %s: %w", source, err)
 	}
 	if int64(len(data)) > maxWorkloadBytes {
-		return nil, fmt.Errorf("%w: reading from %s exceeded the %d byte limit", ErrWorkloadTooLarge, source, int64(maxWorkloadBytes))
+		return nil, nil, fmt.Errorf("%w: reading from %s exceeded the %d byte limit", ErrWorkloadTooLarge, source, int64(maxWorkloadBytes))
 	}
-	return parseDocuments(data, source, "")
+	objs, err := parseDocuments(data, source, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	workloads, skipped = splitSkipped(objs)
+	return workloads, skipped, nil
 }
