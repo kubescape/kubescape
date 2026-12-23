@@ -863,7 +863,10 @@ func validateCallbackURL(rawURL string) (*url.URL, error) {
 		return nil, fmt.Errorf("callback URL must contain a host")
 	}
 	if _, err := callbackAllowlist(); err != nil {
-		return nil, err
+		// The detail holds the rejected entry, which can name an internal
+		// destination, so it is logged rather than returned to the submitter.
+		logger.L().Error("invalid callback allowlist", helpers.Error(err))
+		return nil, fmt.Errorf("scan completion callbacks are unavailable: %s is not configured correctly", callbackAllowlistEnv)
 	}
 	return u, nil
 }
