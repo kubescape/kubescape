@@ -891,3 +891,177 @@ func TestResolveLocationDoesNotFollowAnAliasIntoAnotherContainer(t *testing.T) {
 		})
 	}
 }
+
+// mergeBeforeKeysDeployment writes the init container's own keys before its
+// "<<" merge (name on 16, image on 17), and mergeAfterKeysDeployment after it
+// (name on 17, image on 18). The anchored container sets name on 11, image on
+// 12 and privileged on 14.
+const mergeBeforeKeysDeployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - &base
+        name: app
+        image: nginx:1
+        securityContext:
+          privileged: true
+      initContainers:
+      - name: init
+        image: busybox
+        <<: *base
+`
+
+const mergeAfterKeysDeployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - &base
+        name: app
+        image: nginx:1
+        securityContext:
+          privileged: true
+      initContainers:
+      - <<: *base
+        name: init
+        image: busybox
+`
+
+// mergeSequencePod merges two anchors into the init container (line 16).
+const mergeSequencePod = `apiVersion: v1
+kind: Pod
+metadata:
+  name: sequence
+spec:
+  containers:
+  - &a
+    name: app
+    image: nginx:1
+  - &b
+    name: sidecar
+    securityContext:
+      privileged: true
+  initContainers:
+  - name: init
+    <<: [*a, *b]
+`
+
+// nestedMergePod chains merges: mid merges base, and the first init container
+// merges mid. The second init container merges inside its securityContext,
+// whose mapping starts on line 20.
+const nestedMergePod = `apiVersion: v1
+kind: Pod
+metadata:
+  name: nested
+spec:
+  containers:
+  - &base
+    name: app
+    securityContext: &sc
+      privileged: true
+      runAsUser: 0
+  - &mid
+    name: mid
+    <<: *base
+  initContainers:
+  - name: init
+    <<: *mid
+  - name: init2
+    securityContext:
+      runAsUser: 1000
+      <<: *sc
+`
+
+// yq applies a "<<" merge after the keys written before it, so for those keys
+// it returned the anchored container's node. A key the mapping writes itself
+// now gets its own line in either order, and a key only a merge provides gets
+// the line of the mapping that merges it, never the anchor's.
+func TestResolveLocationOfExplicitKeysBesideAMerge(t *testing.T) {
+	const initContainer = "spec.template.spec.initContainers[0]."
+	tests := []struct {
+		name     string
+		manifest string
+		path     string
+		wantLine int
+	}{
+		{name: "name before the merge", manifest: mergeBeforeKeysDeployment, path: initContainer + "name", wantLine: 16},
+		{name: "image before the merge", manifest: mergeBeforeKeysDeployment, path: initContainer + "image", wantLine: 17},
+		{name: "a field only the anchor has, keys before the merge", manifest: mergeBeforeKeysDeployment, path: initContainer + "securityContext.privileged", wantLine: 16},
+		{name: "name after the merge", manifest: mergeAfterKeysDeployment, path: initContainer + "name", wantLine: 17},
+		{name: "image after the merge", manifest: mergeAfterKeysDeployment, path: initContainer + "image", wantLine: 18},
+		{name: "a field only the anchor has, keys after the merge", manifest: mergeAfterKeysDeployment, path: initContainer + "securityContext.privileged", wantLine: 16},
+		{name: "the anchored container keeps its own line", manifest: mergeBeforeKeysDeployment, path: "spec.template.spec.containers[0].name", wantLine: 11},
+		{name: "a merge sequence: an own key", manifest: mergeSequencePod, path: "spec.initContainers[0].name", wantLine: 15},
+		{name: "a merge sequence: a key from the first anchor", manifest: mergeSequencePod, path: "spec.initContainers[0].image", wantLine: 15},
+		{name: "a merge sequence: a key from the second anchor", manifest: mergeSequencePod, path: "spec.initContainers[0].securityContext.privileged", wantLine: 15},
+		{name: "a nested merge: an own key", manifest: nestedMergePod, path: "spec.initContainers[0].name", wantLine: 16},
+		{name: "a nested merge: a key two merges away", manifest: nestedMergePod, path: "spec.initContainers[0].securityContext.privileged", wantLine: 16},
+		{name: "a nested merge: the middle container's own key", manifest: nestedMergePod, path: "spec.containers[1].name", wantLine: 13},
+		{name: "a merge inside securityContext: an own key", manifest: nestedMergePod, path: "spec.initContainers[1].securityContext.runAsUser", wantLine: 20},
+		{name: "a merge inside securityContext: a merged key", manifest: nestedMergePod, path: "spec.initContainers[1].securityContext.privileged", wantLine: 20},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := newResolverFor(t, tt.manifest)
+			location, err := resolver.ResolveDocumentLocation(tt.path, 0)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLine, location.Line)
+
+			location, err = resolver.ResolveLocation(tt.path, 0)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLine, location.Line)
+		})
+	}
+}
+
+// When a field is missing from a mapping on a path that passes a "<<" merge,
+// yq may look for it in the anchor instead. That line isn't certain, so
+// resolving it is an error and callers fall back, rather than give the
+// anchored container's line.
+func TestResolveLocationOfAMissingFieldBesideAMergeIsAnError(t *testing.T) {
+	manifest := `apiVersion: v1
+kind: Pod
+metadata:
+  name: uncertain
+spec:
+  containers:
+  - &base
+    name: app
+    securityContext:
+      privileged: true
+  initContainers:
+  - name: init
+    securityContext:
+      runAsUser: 1000
+    <<: *base
+`
+	resolver := newResolverFor(t, manifest)
+	for _, path := range []string{
+		"spec.initContainers[0].securityContext.privileged",
+		"spec.initContainers[0].securityContext.runAsNonRoot",
+	} {
+		_, err := resolver.ResolveDocumentLocation(path, 0)
+		assert.Error(t, err, path)
+	}
+
+	// Paths that stay in own nodes, or pass no merge, still resolve, also
+	// after the failed lookups: they must not have added nodes to the anchor.
+	location, err := resolver.ResolveDocumentLocation("spec.initContainers[0].securityContext.runAsUser", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 14, location.Line)
+	location, err = resolver.ResolveDocumentLocation("spec.containers[0].securityContext.runAsNonRoot", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 10, location.Line, "the missing field's securityContext, as before")
+	asRead, err := resolver.RawDocument(0)
+	require.NoError(t, err)
+	assert.Equal(t, decodedAsYAML(t, manifest), asRead)
+}

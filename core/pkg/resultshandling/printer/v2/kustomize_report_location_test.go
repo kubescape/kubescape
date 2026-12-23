@@ -294,3 +294,54 @@ func TestResourceTableWithAliasesInTheOriginFile(t *testing.T) {
 		}
 	}
 }
+
+// mergeBeforeKeysOriginManifest writes the init container's name (line 16) and
+// securityContext (line 17) before its "<<" merge.
+const mergeBeforeKeysOriginManifest = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - &base
+        name: app
+        image: nginx:1
+        securityContext:
+          privileged: true
+      initContainers:
+      - name: init
+        securityContext:
+          runAsUser: 1000
+        <<: *base
+`
+
+// yq applied the merge over the init container's own name, so its finding got
+// the anchored container's name line (11). A field missing under a key written
+// before the merge has no certain line, so it falls back to the kind.
+func TestResolveFixLocationOfKeysWrittenBeforeAMerge(t *testing.T) {
+	tests := []struct {
+		name     string
+		path     string
+		wantLine int
+	}{
+		{name: "the init container's own name", path: "spec.template.spec.initContainers[0].name", wantLine: 16},
+		{name: "its own runAsUser", path: "spec.template.spec.initContainers[0].securityContext.runAsUser", wantLine: 18},
+		{name: "a field missing from its own securityContext", path: "spec.template.spec.initContainers[0].securityContext.runAsNonRoot", wantLine: 2},
+		{name: "the anchored container", path: "spec.template.spec.containers[0].securityContext.privileged", wantLine: 14},
+	}
+	for _, fileType := range []string{reporthandling.SourceTypeKustomizeDirectory, reporthandling.SourceTypeHelmChart} {
+		for _, tt := range tests {
+			t.Run(fileType+"/"+tt.name, func(t *testing.T) {
+				session, resolver, resourceID := originLocationSession(t, fileType, mergeBeforeKeysOriginManifest, renderedFrom(t, mergeBeforeKeysOriginManifest))
+				var location locationresolver.Location
+				require.NotPanics(t, func() {
+					location = resolveFixLocation(session, resolver, controlWithFixPath("C-0013", tt.path, "true"), resourceID)
+				})
+				assert.Equal(t, tt.wantLine, location.Line)
+			})
+		}
+	}
+}

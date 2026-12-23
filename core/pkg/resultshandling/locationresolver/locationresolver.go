@@ -441,11 +441,43 @@ func aliasBoundary(root *yqlib.CandidateNode, segments []pathparse.Segment) *yql
 // the ones merged into it, or nil.
 func ownMappingValue(mapping *yqlib.CandidateNode, key string) *yqlib.CandidateNode {
 	for k := 0; k+1 < len(mapping.Content); k += 2 {
-		if name := mapping.Content[k]; name.Value == key && !(name.Value == "<<" && name.Tag == "!!merge") {
+		if name := mapping.Content[k]; name.Value == key && !isMergeKey(name) {
 			return mapping.Content[k+1]
 		}
 	}
 	return nil
+}
+
+// isMergeKey reports whether name is a "<<" key with the merge tag.
+func isMergeKey(name *yqlib.CandidateNode) bool {
+	return name.Value == "<<" && name.Tag == "!!merge"
+}
+
+// ownPath follows segments through the keys root's mappings write themselves,
+// as ownMappingValue reads them, and returns the node the path ends on, or nil
+// if a segment is missing. merged reports whether a mapping on the way has a
+// "<<" merge key: yq applies a merge over the keys written before it, so there
+// it may find another object's node for the path.
+func ownPath(root *yqlib.CandidateNode, segments []pathparse.Segment) (node *yqlib.CandidateNode, merged bool) {
+	node = root
+	for _, segment := range segments {
+		if node.Kind != yqlib.MappingNode {
+			return nil, merged
+		}
+		for k := 0; k+1 < len(node.Content); k += 2 {
+			merged = merged || isMergeKey(node.Content[k])
+		}
+		if node = ownMappingValue(node, segment.Key); node == nil {
+			return nil, merged
+		}
+		if segment.Index >= 0 {
+			if node.Kind != yqlib.SequenceNode || segment.Index >= len(node.Content) {
+				return nil, merged
+			}
+			node = node.Content[segment.Index]
+		}
+	}
+	return node, merged
 }
 
 // unalias returns the node an alias stands for, or node itself.
@@ -493,6 +525,14 @@ func (l *PathLocationResolver) resolveIn(path string, root *yqlib.CandidateNode)
 	}
 	if boundary := aliasBoundary(root, segments); boundary != nil {
 		return Location{Line: boundary.Line, Column: boundary.Column}, nil
+	}
+	own, merged := ownPath(root, segments)
+	if own != nil && own.Line != 0 {
+		return Location{Line: own.Line, Column: own.Column}, nil
+	}
+	if merged {
+		// yq would look for the missing field in the anchor, too.
+		return Location{}, fmt.Errorf("path %q: a field missing beside a \"<<\" merge has no certain line", path)
 	}
 
 	// Walking up drops a parsed segment rather than trimming text off the
