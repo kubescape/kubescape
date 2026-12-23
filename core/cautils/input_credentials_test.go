@@ -3,6 +3,7 @@ package cautils
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"testing"
 
@@ -52,15 +53,29 @@ func TestContextMetadataHasNoCredentials(t *testing.T) {
 		"https://dummyuser:dummypassword@example.com/a/b?token=dummytoken",
 		"HTTPS://dummyuser:12/dummy@example.com/a/b",
 	} {
-		scanInfo := &ScanInfo{InputPatterns: []string{input, "testdata"}}
-		var metadata reporthandlingv2.ContextMetadata
-		scanInfo.setContextMetadata(context.Background(), &metadata)
+		for _, inRepository := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s in a repository: %t", DisplayInput(input), inRepository), func(t *testing.T) {
+				// The link is taken for a path in the current directory, so the
+				// report depends on whether that is in a Git repository.
+				dir := t.TempDir()
+				t.Chdir(dir)
+				if inRepository {
+					_, err := git.PlainInit(dir, false)
+					require.NoError(t, err)
+				}
+				scanInfo := &ScanInfo{InputPatterns: []string{input, "deploy"}}
+				var metadata reporthandlingv2.ContextMetadata
+				scanInfo.setContextMetadata(context.Background(), &metadata)
 
-		require.NotNil(t, metadata.DirectoryContextMetadata)
-		require.NotNil(t, metadata.RepoContextMetadata)
-		report, err := json.Marshal(metadata)
-		require.NoError(t, err)
-		assert.NotContains(t, string(report), "dummy")
-		assert.Contains(t, metadata.DirectoryContextMetadata.BasePath, "example.com")
+				require.NotNil(t, metadata.RepoContextMetadata)
+				report, err := json.Marshal(metadata)
+				require.NoError(t, err)
+				assert.NotContains(t, string(report), "dummy")
+				if !inRepository {
+					require.NotNil(t, metadata.DirectoryContextMetadata)
+					assert.Contains(t, metadata.DirectoryContextMetadata.BasePath, "example.com")
+				}
+			})
+		}
 	}
 }
