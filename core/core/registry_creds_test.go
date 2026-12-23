@@ -708,6 +708,69 @@ func TestCollectImageScanTargetsOffersEveryPullSecretCredential(t *testing.T) {
 	}
 }
 
+func deploymentPullingImage(serviceAccount, image string, pullSecrets ...string) workloadinterface.IMetadata {
+	pod := podPullingImage("app", "default", image, pullSecrets...).GetObject()
+	spec := pod["spec"].(map[string]interface{})
+	if serviceAccount != "" {
+		spec["serviceAccountName"] = serviceAccount
+	}
+	return workloadinterface.NewWorkloadObj(map[string]interface{}{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   pod["metadata"],
+		"spec":       map[string]interface{}{"template": map[string]interface{}{"spec": spec}},
+	})
+}
+
+// A Deployment's pod template does not show the pull secrets that the
+// ServiceAccount admission plugin copies to its pods.
+func TestCollectImageScanTargetsUsesServiceAccountPullSecrets(t *testing.T) {
+	serviceAccount := func(name, namespace, pullSecret string) *corev1.ServiceAccount {
+		return &corev1.ServiceAccount{
+			ObjectMeta:       metav1.ObjectMeta{Name: name, Namespace: namespace},
+			ImagePullSecrets: []corev1.LocalObjectReference{{Name: pullSecret}},
+		}
+	}
+	objects := []runtime.Object{
+		serviceAccount("default", "default", "default-pull"),
+		serviceAccount("builder", "default", "builder-pull"),
+		serviceAccount("missing", "other", "default-pull"),
+		dockerConfigSecret(t, "default-pull", registryAuth{"registry.example.com", "default-user"}),
+		dockerConfigSecret(t, "builder-pull", registryAuth{"registry.example.com", "builder-user"}),
+		dockerConfigSecret(t, "own-pull", registryAuth{"registry.example.com", "own-user"}),
+	}
+
+	tests := []struct {
+		name      string
+		workload  workloadinterface.IMetadata
+		wantUsers []string
+	}{
+		{name: "named service account", workload: deploymentPullingImage("builder", pullSecretTestImage), wantUsers: []string{"builder-user"}},
+		{name: "default service account", workload: deploymentPullingImage("", pullSecretTestImage), wantUsers: []string{"default-user"}},
+		{name: "the workload's own pull secrets win", workload: deploymentPullingImage("builder", pullSecretTestImage, "own-pull"), wantUsers: []string{"own-user"}},
+		{name: "a pod already has them from admission", workload: podPullingImage("app", "default", pullSecretTestImage), wantUsers: []string{}},
+		{name: "service account that is not in the namespace", workload: deploymentPullingImage("missing", pullSecretTestImage), wantUsers: []string{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(objects...)}
+			credentials := collectPullSecretCredentials(t, k8sAPI, tt.workload)
+			assert.Equal(t, tt.wantUsers, registryUsers(credentials[pullSecretTestImage]))
+		})
+	}
+}
+
+func TestServiceAccountIsReadOncePerScan(t *testing.T) {
+	client := fake.NewClientset()
+	cache := newPullSecretCache(&k8sinterface.KubernetesApi{KubernetesClient: client})
+	workload := workloadinterface.NewWorkloadObj(deploymentPullingImage("missing", pullSecretTestImage).GetObject())
+
+	for range 3 {
+		assert.Empty(t, resolveRegistryCredentials(context.Background(), cache, workload, pullSecretTestImage))
+	}
+	assert.Len(t, client.Actions(), 1)
+}
+
 // Workloads are visited in map order, so credentials for an image shared by
 // several workloads must be ordered after all of them have been collected.
 func TestCollectImageScanTargetsOrdersCredentialsAcrossWorkloads(t *testing.T) {
