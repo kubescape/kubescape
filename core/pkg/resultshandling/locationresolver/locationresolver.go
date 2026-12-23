@@ -97,6 +97,12 @@ type PathLocationResolver struct {
 	// unmatched is why an indexed file's workloads couldn't be matched to its
 	// documents. Its workloads then have no location rather than another's.
 	unmatched error
+	// asRead holds, by document index, a copy of a document taken before the
+	// first path was resolved in it. yq creates the missing nodes of a path it
+	// traverses, so resolving a field a document lacks adds it, empty, to
+	// yamlNodes; RawDocument reads the copy to return the document as read.
+	asReadMu sync.Mutex
+	asRead   map[int]*yqlib.CandidateNode
 }
 
 // Option configures a PathLocationResolver.
@@ -332,6 +338,7 @@ func (l *PathLocationResolver) ResolveLocation(path string, nodeIndex int) (Loca
 		if workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
 			return Location{}, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
 		}
+		l.keepAsRead(workload.Document)
 		item := listItem(l.yamlNodes[workload.Document], workload.Items)
 		if item == nil {
 			return Location{}, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
@@ -405,7 +412,22 @@ func (l *PathLocationResolver) ResolveDocumentLocation(path string, docIndex int
 	if docIndex < 0 || docIndex >= len(l.yamlNodes) {
 		return Location{}, fmt.Errorf("document index [%d] out of range [%d]", docIndex, len(l.yamlNodes))
 	}
+	l.keepAsRead(docIndex)
 	return l.resolveIn(path, l.yamlNodes[docIndex])
+}
+
+// keepAsRead copies document docIndex, the first time a path is about to be
+// resolved in it, for RawDocument.
+func (l *PathLocationResolver) keepAsRead(docIndex int) {
+	l.asReadMu.Lock()
+	defer l.asReadMu.Unlock()
+	if _, ok := l.asRead[docIndex]; ok {
+		return
+	}
+	if l.asRead == nil {
+		l.asRead = make(map[int]*yqlib.CandidateNode)
+	}
+	l.asRead[docIndex] = l.yamlNodes[docIndex].Copy()
 }
 
 // resolveIn resolves path in the object at root: a document, or an item of one.
@@ -543,13 +565,20 @@ func (l *PathLocationResolver) indexDocumentIdentities() {
 	}
 }
 
-// RawDocument decodes and returns the document at docIndex as a map.
+// RawDocument decodes and returns the document at docIndex as a map, as it
+// was read: without the empty nodes resolving paths in it may have added.
 func (l *PathLocationResolver) RawDocument(docIndex int) (map[string]any, error) {
 	if docIndex < 0 || docIndex >= len(l.yamlNodes) {
 		return nil, fmt.Errorf("document index [%d] out of range [%d]", docIndex, len(l.yamlNodes))
 	}
+	node := l.yamlNodes[docIndex]
+	l.asReadMu.Lock()
+	if asRead, ok := l.asRead[docIndex]; ok {
+		node = asRead
+	}
+	l.asReadMu.Unlock()
 	var doc map[string]any
-	if err := decodeCandidateNode(l.yamlNodes[docIndex], &doc); err != nil {
+	if err := decodeCandidateNode(node, &doc); err != nil {
 		return nil, err
 	}
 	return doc, nil

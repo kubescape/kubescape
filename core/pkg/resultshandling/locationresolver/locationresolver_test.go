@@ -418,6 +418,26 @@ func newWorkloadResolverFor(t *testing.T, manifest string) *PathLocationResolver
 	return resolver
 }
 
+// Resolving a path a document lacks makes yq add its missing nodes to the
+// document, empty. RawDocument still returns the document as it was read, so
+// a caller comparing it with the rendered object doesn't take the field for
+// one the file sets.
+func TestRawDocumentAfterResolvingAMissingPath(t *testing.T) {
+	manifest := "apiVersion: v1\nkind: Pod\nmetadata:\n  name: x\nspec:\n  containers:\n  - name: c\n"
+	resolver := newResolverFor(t, manifest)
+	asRead, err := resolver.RawDocument(0)
+	require.NoError(t, err)
+
+	_, err = resolver.ResolveDocumentLocation("spec.containers[0].securityContext.privileged", 0)
+	require.NoError(t, err)
+	_, err = resolver.ResolveLocation("spec.automountServiceAccountToken", 0)
+	require.NoError(t, err)
+
+	after, err := resolver.RawDocument(0)
+	require.NoError(t, err)
+	assert.Equal(t, asRead, after)
+}
+
 func TestFindDocumentIndexAndRawDocument(t *testing.T) {
 	manifest := `apiVersion: apps/v1
 kind: Deployment
