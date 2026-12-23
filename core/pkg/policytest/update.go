@@ -95,60 +95,117 @@ func WriteExpected(c Case, responses []reporthandling.RuleResponse) (bool, error
 }
 
 // expectedDestination resolves the expected.json path that updating c writes
-// to, following symlinked case directories and files. If expected.json does not
-// exist yet, resolving its directory is enough to compare destinations.
+// to, following symlinked case directories and files, including dangling
+// symlinks. If expected.json does not exist yet, resolving its directory is
+// enough to compare destinations.
 func expectedDestination(c Case) (string, error) {
 	path, err := filepath.Abs(filepath.Join(c.Dir, expectedFileName))
 	if err != nil {
-		return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
-	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved, nil
-	} else if !os.IsNotExist(err) {
 		return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
 	}
 	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
 	if err != nil {
 		return "", fmt.Errorf("resolve case directory: %w", err)
 	}
-	return filepath.Join(dir, expectedFileName), nil
+	candidate := filepath.Join(dir, expectedFileName)
+	for range 255 {
+		resolved, err := filepath.EvalSymlinks(candidate)
+		if err == nil {
+			return resolved, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
+		}
+		if parent, err := filepath.EvalSymlinks(filepath.Dir(candidate)); err == nil {
+			candidate = filepath.Join(parent, filepath.Base(candidate))
+		}
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return candidate, nil
+			}
+			return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return candidate, nil
+		}
+		target, err := os.Readlink(candidate)
+		if err != nil {
+			return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
+		}
+		if filepath.IsAbs(target) {
+			candidate = filepath.Clean(target)
+		} else {
+			candidate = filepath.Join(filepath.Dir(candidate), target)
+		}
+	}
+	return "", fmt.Errorf("resolve %s: too many levels of symbolic links", expectedFileName)
 }
 
 // CheckUpdateDestinations rejects selected updates that would write to an
-// expected.json resolved to by another discovered logical case. Symlinked case
-// directories are valid for read-only policy test runs, but writing through one
-// would overwrite the baseline of a case the update did not select.
+// expected.json resolved to by another discovered logical case, either through
+// a symlinked path or a hard link. Symlinked case directories are valid for
+// read-only policy test runs, but writing through one would overwrite the
+// baseline of a case the update did not select. An unrelated case whose
+// baseline cannot be resolved does not block filtered updates unless it is
+// selected.
 func CheckUpdateDestinations(allRules, selectedRules []RuleUnderTest) error {
-	owners := make(map[string][]string)
-	destinations := make(map[string]string)
+	selected := make(map[string]bool)
+	for _, rule := range selectedRules {
+		for _, c := range rule.Cases {
+			selected[rule.Name+"/"+c.Name] = true
+		}
+	}
+
+	type caseDestination struct {
+		label       string
+		destination string
+		info        os.FileInfo
+	}
+	var cases []caseDestination
 	for _, rule := range allRules {
 		for _, c := range rule.Cases {
 			label := rule.Name + "/" + c.Name
 			destination, err := expectedDestination(c)
 			if err != nil {
-				return fmt.Errorf("case %s: %w", label, err)
+				if selected[label] {
+					return fmt.Errorf("case %s: %w", label, err)
+				}
+				continue
 			}
-			owners[destination] = append(owners[destination], label)
-			destinations[label] = destination
+			info, err := os.Stat(destination)
+			if err != nil {
+				if !os.IsNotExist(err) {
+					if selected[label] {
+						return fmt.Errorf("case %s: %w", label, err)
+					}
+					continue
+				}
+				info = nil
+			}
+			cases = append(cases, caseDestination{label: label, destination: destination, info: info})
 		}
 	}
 
-	for _, rule := range selectedRules {
-		for _, c := range rule.Cases {
-			label := rule.Name + "/" + c.Name
-			destination := destinations[label]
-			if len(owners[destination]) <= 1 {
+	for _, target := range cases {
+		if !selected[target.label] {
+			continue
+		}
+		var sharedWith []string
+		for _, other := range cases {
+			if other.label == target.label {
 				continue
 			}
-			sharedWith := make([]string, 0, len(owners[destination])-1)
-			for _, owner := range owners[destination] {
-				if owner != label {
-					sharedWith = append(sharedWith, owner)
-				}
+			if other.destination == target.destination ||
+				(target.info != nil && other.info != nil && os.SameFile(target.info, other.info)) {
+				sharedWith = append(sharedWith, other.label)
 			}
-			return fmt.Errorf("cannot update case %s: %s is shared with %s; each logical case must have its own %s",
-				label, destination, strings.Join(sharedWith, ", "), expectedFileName)
 		}
+		if len(sharedWith) == 0 {
+			continue
+		}
+		return fmt.Errorf("cannot update case %s: %s is shared with %s; each logical case must have its own %s",
+			target.label, target.destination, strings.Join(sharedWith, ", "), expectedFileName)
 	}
 	return nil
 }

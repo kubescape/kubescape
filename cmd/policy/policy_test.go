@@ -200,7 +200,7 @@ func TestPolicyTestUpdate_RejectsSharedCaseBaseline(t *testing.T) {
 	require.NoError(t, err)
 	changed := strings.Replace(string(raw), "runs as privileged", "runs as privileged (rule-a)", 1)
 	require.NotEqual(t, string(raw), changed)
-	require.NoError(t, os.WriteFile(filepath.Join(ruleADir, "raw.rego"), []byte(changed), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(ruleADir, "raw.rego"), []byte(changed), 0o600)) //nolint:gosec // G703: test-only; the rule directory is created under t.TempDir()
 
 	baselinePath := filepath.Join(ruleBDir, "test", "flagged", "expected.json")
 	baseline, err := os.ReadFile(baselinePath)

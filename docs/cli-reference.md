@@ -489,8 +489,10 @@ kubescape policy test ./myrules --run '/flagged$' --update
 
 Symlinked rule and case directories are followed. If a selected case's
 `expected.json` resolves to the same file as another discovered case, for
-example through a symlinked case directory, `--update` refuses to write it
-because two logical cases cannot share one baseline.
+example through a symlinked case directory, a symlinked or dangling
+`expected.json` target, or a hard link, `--update` refuses to write it because
+two logical cases cannot share one baseline. A filtered update is not blocked by
+an unrelated unselected case whose baseline cannot be resolved.
 
 `--junit-report <file>` also writes the results to `<file>` as a JUnit XML
 report, which CI systems such as GitLab, Jenkins and Azure Pipelines can display
