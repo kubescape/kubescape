@@ -324,7 +324,9 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 				// The worker may still be writing results after the caller leaves.
 				go func() {
 					<-scanRequestParams.resp
-					removeResultsFile(scanID)
+					_ = handler.state.clearBlockedResult(scanID, func() error {
+						return removeResultsFileFn(scanID)
+					})
 				}()
 			}
 			return
@@ -347,7 +349,9 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		if !scanRequestParams.scanQueryParams.KeepResults {
 			// delete results after returning
 			logger.L().Debug("deleting results", helpers.String("ID", scanID))
-			removeResultsFile(scanID)
+			_ = handler.state.clearBlockedResult(scanID, func() error {
+				return removeResultsFileFn(scanID)
+			})
 		}
 	}
 
@@ -499,14 +503,29 @@ func (handler *HTTPHandler) GetResults(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// File lookup canonicalizes UUIDs, so use the same identity here.
-	id, parseErr := uuid.Parse(resultsQueryParams.ScanID)
-	if parseErr == nil && handler.state.blocksResults(id.String()) {
-		w.WriteHeader(http.StatusNoContent)
-		w.Write(responseToBytes(&utilsmetav1.Response{
-			ID:       resultsQueryParams.ScanID,
-			Response: "scan results not found",
-		}))
-		return
+	// Read-only requests (keep=true or latest-scan fallback) stay strictly
+	// read-only and never initiate deletion; only result-removing requests
+	// (authorized for delete by resultsDeleteGuard) retry cleanup for
+	// suppressed cancelled scans without exposing the report, retiring the
+	// suppression entry once removal is confirmed.
+	if id, parseErr := uuid.Parse(resultsQueryParams.ScanID); parseErr == nil {
+		canonicalID := id.String()
+		var suppressed bool
+		if !resultsQueryParams.KeepResults && !isLatestFallback {
+			suppressed = handler.state.cleanupBlockedResult(canonicalID, func() error {
+				return removeResultsFileFn(canonicalID)
+			})
+		} else {
+			suppressed = handler.state.blocksResults(canonicalID)
+		}
+		if suppressed {
+			w.WriteHeader(http.StatusNoContent)
+			w.Write(responseToBytes(&utilsmetav1.Response{
+				ID:       resultsQueryParams.ScanID,
+				Response: "scan results not found",
+			}))
+			return
+		}
 	}
 
 	response := utilsmetav1.Response{ID: resultsQueryParams.ScanID}
@@ -557,8 +576,12 @@ func (handler *HTTPHandler) DeleteResults(w http.ResponseWriter, r *http.Request
 
 	if resultsQueryParams.AllResults {
 		logger.L().Info("deleting all results")
-		if err := handler.state.removeAllIfIdle(removeResultDirs); err != nil {
-			handler.writeError(w, err, "")
+		if err := handler.state.removeAllIfIdle(removeResultDirsFn); err != nil {
+			if errors.Is(err, errDeleteAllBusy) {
+				handler.writeError(w, err, "")
+			} else {
+				handler.writeErrorWithStatus(w, errors.New("failed to delete all results"), "", http.StatusInternalServerError)
+			}
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -576,7 +599,13 @@ func (handler *HTTPHandler) DeleteResults(w http.ResponseWriter, r *http.Request
 		handler.writeError(w, fmt.Errorf("scan ID must be provided for deletion"), resultsQueryParams.ScanID)
 		return
 	}
-	removeResultsFile(resultsQueryParams.ScanID)
+	lookupID := resultsQueryParams.ScanID
+	if id, err := uuid.Parse(lookupID); err == nil {
+		lookupID = id.String()
+	}
+	_ = handler.state.clearBlockedResult(lookupID, func() error {
+		return removeResultsFileFn(resultsQueryParams.ScanID)
+	})
 	w.WriteHeader(http.StatusOK)
 }
 

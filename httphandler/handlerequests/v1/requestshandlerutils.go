@@ -510,12 +510,14 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 	return nil, fmt.Errorf("file %s not found", cleanID)
 }
 
-func removeResultDirs() {
+func removeResultDirs() error {
 	// Keep the exceptions staging directory: it holds the files of requests
 	// that are parsed but not yet admitted, which removeAllIfIdle cannot see.
+	var removalErr error
 	entries, err := os.ReadDir(OutputDir)
 	if err != nil && !os.IsNotExist(err) {
 		logger.L().Error("failed to read output directory", helpers.String("path", OutputDir), helpers.Error(err))
+		removalErr = errors.Join(removalErr, err)
 	}
 	for _, entry := range entries {
 		if entry.Name() == exceptionsStagingDirName {
@@ -524,12 +526,22 @@ func removeResultDirs() {
 		path := filepath.Join(OutputDir, entry.Name())
 		if err := os.RemoveAll(path); err != nil {
 			logger.L().Error("failed to remove result file", helpers.String("path", path), helpers.Error(err))
+			removalErr = errors.Join(removalErr, err)
 		}
 	}
 	if err := os.RemoveAll(FailedOutputDir); err != nil {
 		logger.L().Error("failed to remove failed output directory", helpers.String("path", FailedOutputDir), helpers.Error(err))
+		removalErr = errors.Join(removalErr, err)
 	}
+	return removalErr
 }
+
+// removeResultsFileFn and removeResultDirsFn are package-level hooks so tests
+// can deterministically simulate storage failures and concurrent cleanup races.
+var (
+	removeResultsFileFn = removeResultsFile
+	removeResultDirsFn  = removeResultDirs
+)
 
 func removeResultsFile(fileID string) error {
 	parsedUUID, err := uuid.Parse(fileID)
