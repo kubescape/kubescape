@@ -348,27 +348,51 @@ func (l *PathLocationResolver) ResolveLocation(path string, nodeIndex int) (Loca
 // it names, or returns nil if the document has no such item.
 func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
 	for _, i := range items {
-		if node.Kind == yqlib.AliasNode && node.Alias != nil {
-			node = node.Alias
-		}
+		node = unalias(node)
 		if node.Kind == yqlib.MappingNode {
-			var list *yqlib.CandidateNode
-			for k := 0; k+1 < len(node.Content); k += 2 {
-				if node.Content[k].Value == "items" {
-					list = node.Content[k+1]
-				}
-			}
-			if node = list; node == nil {
+			if node = unalias(mappingValue(node, "items")); node == nil {
 				return nil
-			}
-			if node.Kind == yqlib.AliasNode && node.Alias != nil {
-				node = node.Alias
 			}
 		}
 		if node.Kind != yqlib.SequenceNode || i < 0 || i >= len(node.Content) {
 			return nil
 		}
 		node = node.Content[i]
+	}
+	return node
+}
+
+// mappingValue returns the value of key in a mapping, or nil. As in YAML 1.1
+// merges, which the loader applies, a key of the mapping itself comes first,
+// then the mappings merged in with "<<", in their order.
+func mappingValue(mapping *yqlib.CandidateNode, key string) *yqlib.CandidateNode {
+	var merged []*yqlib.CandidateNode
+	for k := 0; k+1 < len(mapping.Content); k += 2 {
+		switch value := mapping.Content[k+1]; mapping.Content[k].Value {
+		case key:
+			return value
+		case "<<":
+			if value = unalias(value); value.Kind == yqlib.SequenceNode {
+				merged = append(merged, value.Content...)
+			} else {
+				merged = append(merged, value)
+			}
+		}
+	}
+	for _, m := range merged {
+		if m = unalias(m); m.Kind == yqlib.MappingNode {
+			if value := mappingValue(m, key); value != nil {
+				return value
+			}
+		}
+	}
+	return nil
+}
+
+// unalias returns the node an alias stands for, or node itself.
+func unalias(node *yqlib.CandidateNode) *yqlib.CandidateNode {
+	if node != nil && node.Kind == yqlib.AliasNode && node.Alias != nil {
+		return node.Alias
 	}
 	return node
 }

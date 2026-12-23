@@ -336,6 +336,8 @@ func TestResolveLocationInAList(t *testing.T) {
 		{name: "a List after another document", content: pod("a", "") + "\n---\napiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n", workload: 1, wantLine: 24},
 		{name: "a List in a List", content: "apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: List\n  items:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 16},
 		{name: "a YAML list", content: "- replicaCount: 1\n- " + pod("x", "  ") + "\n", workload: 0, wantLine: 11},
+		{name: "items merged in after a List's own", content: "apiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n<<:\n  items:\n  - " + pod("y", "    ") + "\n", workload: 0, wantLine: 13},
+		{name: "a List merged from several mappings", content: "apiVersion: v1\nkind: List\n<<:\n- {}\n- items:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 15},
 		{name: "a JSON List", content: `{"apiVersion":"v1","kind":"List","items":[` + "\n" + `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"x"},"spec":{"containers":[{"name":"c","image":"nginx"}]}},` + "\n" + `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"y"},"spec":{"containers":[{"name":"c","image":"nginx","securityContext":{"privileged":true}}]}}` + "\n]}\n", workload: 1, wantLine: 3},
 	}
 	for _, tt := range tests {
@@ -345,6 +347,37 @@ func TestResolveLocationInAList(t *testing.T) {
 			assert.Equal(t, tt.wantLine, location.Line)
 		})
 	}
+}
+
+// A List the loader rejects as a whole yields no workload, so no path of its
+// items may be given to a workload read after it. Here the loader drops the
+// first List for its item with a numeric kind, and reads only "real", whose
+// null kind it restores from its PodList.
+func TestResolveLocationAfterARejectedList(t *testing.T) {
+	content := `- apiVersion: v1
+  kind: List
+  items:
+  - apiVersion: v1
+    kind: Pod
+    metadata:
+      name: ghost
+  - apiVersion: v1
+    kind: 42
+- apiVersion: v1
+  kind: PodList
+  items:
+  - apiVersion: v1
+    kind: null
+    metadata:
+      name: real
+`
+	workloads, _ := cautils.ReadFile([]byte(content), cautils.YAML_FILE_FORMAT)
+	require.Len(t, workloads, 1)
+	require.Equal(t, "real", workloads[0].GetName())
+
+	location, err := newWorkloadResolverFor(t, content).ResolveLocation("metadata.name", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 16, location.Line, "real's name, not ghost's on line 7")
 }
 
 // newWorkloadResolverFor is newResolverFor indexed by workload, as the

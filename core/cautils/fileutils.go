@@ -1865,60 +1865,67 @@ func listItemPaths(doc []byte) [][]int {
 	if err != nil {
 		return nil
 	}
-	var paths [][]int
-	var walkObject func(obj map[string]any, path []int)
-	// The items readYamlFile reads of a sequence are the ones sequenceObjects
-	// returns.
-	var walkSequence func(items []any, path []int)
-	walkSequence = func(items []any, path []int) {
+	// objectPaths returns the item paths of the workloads that
+	// manifestObjectToWorkloads reads from obj, in its order, or false if
+	// they can't all be told apart. A List it rejects yields no workload and
+	// so no path.
+	var objectPaths func(obj map[string]any, path []int) ([][]int, bool)
+	objectPaths = func(obj map[string]any, path []int) ([][]int, bool) {
+		workloads, err := manifestObjectToWorkloads(obj)
+		if err != nil || len(workloads) == 0 {
+			return nil, true
+		}
+		kind, isList, _ := listEnvelopeKind(obj)
+		if !isList {
+			return [][]int{path}, len(workloads) == 1
+		}
+		items, err := listEnvelopeItems(obj, kind)
+		if err != nil {
+			return nil, false
+		}
+		var paths [][]int
 		for k, item := range items {
+			itemPaths, ok := objectPaths(item, append(slices.Clone(path), k))
+			if !ok {
+				return nil, false
+			}
+			paths = append(paths, itemPaths...)
+		}
+		return paths, len(paths) == len(workloads)
+	}
+	// The objects readYamlFile reads of a sequence are the ones
+	// sequenceObjects returns.
+	var sequencePaths func(items []any, path []int) ([][]int, bool)
+	sequencePaths = func(items []any, path []int) ([][]int, bool) {
+		var paths [][]int
+		for k, item := range items {
+			var itemPaths [][]int
+			ok := true
 			switch v := item.(type) {
 			case map[string]any:
 				if _, hasAPIVersion := v["apiVersion"]; hasAPIVersion {
-					walkObject(v, append(slices.Clone(path), k))
+					itemPaths, ok = objectPaths(v, append(slices.Clone(path), k))
 				}
 			case []any:
-				walkSequence(v, append(slices.Clone(path), k))
+				itemPaths, ok = sequencePaths(v, append(slices.Clone(path), k))
 			}
-		}
-	}
-	// The workloads of an object are the ones manifestObjectToWorkloads
-	// returns for it.
-	walkObject = func(obj map[string]any, path []int) {
-		kind, isList, err := listEnvelopeKind(obj)
-		if err != nil {
-			return
-		}
-		if !isList {
-			if workloads, _ := manifestObjectToWorkloads(obj); len(workloads) == 1 {
-				paths = append(paths, path)
-			}
-			return
-		}
-		items, _ := obj["items"].([]any)
-		for k, item := range items {
-			v, ok := item.(map[string]any)
 			if !ok {
-				continue
+				return nil, false
 			}
-			// As restoreTypedListItemTypeMeta does, an item of a typed list
-			// takes the kind and apiVersion it leaves out from the list.
-			if kind != string(workloadinterface.TypeListWorkloads) {
-				if _, ok := v["kind"]; !ok {
-					v["kind"] = strings.TrimSuffix(kind, string(workloadinterface.TypeListWorkloads))
-				}
-				if _, ok := v["apiVersion"]; !ok {
-					v["apiVersion"] = obj["apiVersion"]
-				}
-			}
-			walkObject(v, append(slices.Clone(path), k))
+			paths = append(paths, itemPaths...)
 		}
+		return paths, true
 	}
+	var paths [][]int
+	ok := false
 	switch v := j.(type) {
 	case map[string]any:
-		walkObject(v, nil)
+		paths, ok = objectPaths(v, nil)
 	case []any:
-		walkSequence(v, nil)
+		paths, ok = sequencePaths(v, nil)
+	}
+	if !ok {
+		return nil
 	}
 	return paths
 }
@@ -2417,6 +2424,29 @@ func manifestHasIdentity(obj map[string]any) bool {
 }
 
 func expandListEnvelope(obj map[string]any, listKind string) ([]workloadinterface.IMetadata, error) {
+	items, err := listEnvelopeItems(obj, listKind)
+	if err != nil {
+		return nil, err
+	}
+
+	workloads := make([]workloadinterface.IMetadata, 0, len(items))
+	for i, item := range items {
+		normalized, normalizeErr := manifestObjectToWorkloads(item)
+		if normalizeErr != nil {
+			return nil, fmt.Errorf("%s.items[%d]: %w", listKind, i, normalizeErr)
+		}
+		if len(normalized) == 0 {
+			return nil, fmt.Errorf("%s.items[%d] is not a Kubernetes object", listKind, i)
+		}
+		workloads = append(workloads, normalized...)
+	}
+
+	return workloads, nil
+}
+
+// listEnvelopeItems decodes the items of a List or typed list, in order, with
+// the kind and apiVersion a typed list's items inherit filled in.
+func listEnvelopeItems(obj map[string]any, listKind string) ([]map[string]any, error) {
 	if _, ok := obj["items"].([]any); !ok {
 		return nil, fmt.Errorf("%s.items must be an array", listKind)
 	}
@@ -2435,19 +2465,11 @@ func expandListEnvelope(obj map[string]any, listKind string) ([]workloadinterfac
 	}
 	restoreTypedListItemTypeMeta(list, listKind)
 
-	workloads := make([]workloadinterface.IMetadata, 0, len(list.Items))
+	items := make([]map[string]any, len(list.Items))
 	for i := range list.Items {
-		normalized, normalizeErr := manifestObjectToWorkloads(list.Items[i].Object)
-		if normalizeErr != nil {
-			return nil, fmt.Errorf("%s.items[%d]: %w", listKind, i, normalizeErr)
-		}
-		if len(normalized) == 0 {
-			return nil, fmt.Errorf("%s.items[%d] is not a Kubernetes object", listKind, i)
-		}
-		workloads = append(workloads, normalized...)
+		items[i] = list.Items[i].Object
 	}
-
-	return workloads, nil
+	return items, nil
 }
 
 // restoreTypedListItemTypeMeta fills each missing field independently. The
