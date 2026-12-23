@@ -50,6 +50,7 @@ var terraformFunctionBounds = map[string]terraformOutputBound{
 	"regexall":   regexAllOutputBound,
 	"replace":    replaceOutputBound,
 	"split":      splitOutputBound,
+	"yamlencode": yamlEncodeOutputBound,
 }
 
 // terraformFunctions are the functions available to Terraform expressions.
@@ -457,4 +458,42 @@ func replaceOutputBound(args []cty.Value, limit int) (int, error) {
 		count = strings.Count(str, substr)
 	}
 	return saturatingAdd(len(str), saturatingMul(count, len(repl), limit), limit), nil
+}
+
+// yamlEncodeOutputBound bounds the size of a value written as block-style YAML,
+// where every line is indented by the depth of the value it belongs to.
+func yamlEncodeOutputBound(args []cty.Value, limit int) (int, error) {
+	return yamlEncodedSize(args[0], 0, limit), nil
+}
+
+func yamlEncodedSize(val cty.Value, depth, limit int) int {
+	// Each level is indented by at most two spaces. The rest of a line is at
+	// most the "- " or "? " of its entry, the ": " of a key, a pair of quotes
+	// and the line break.
+	line := 2*depth + 10
+	if val.IsNull() || !val.IsKnown() {
+		return line
+	}
+	ty := val.Type()
+	switch {
+	case ty == cty.String:
+		// A long string is wrapped at its spaces.
+		str := val.AsString()
+		lines := strings.Count(str, "\n") + strings.Count(str, " ") + 1
+		return saturatingAdd(len(str), saturatingMul(lines, line, limit), limit)
+	case ty == cty.Number:
+		return saturatingAdd(line, terraformNumberSize(val), limit)
+	case isSequenceType(ty) || ty.IsObjectType() || ty.IsMapType():
+		size := line
+		for it := val.ElementIterator(); it.Next() && size <= limit; {
+			key, elem := it.Element()
+			if !isSequenceType(ty) {
+				size = saturatingAdd(size, yamlEncodedSize(key, depth+1, limit), limit)
+			}
+			size = saturatingAdd(size, yamlEncodedSize(elem, depth+1, limit), limit)
+		}
+		return size
+	default:
+		return line
+	}
 }

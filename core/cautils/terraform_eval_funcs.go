@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"strings"
 
+	ctyyaml "github.com/zclconf/go-cty-yaml"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
+	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -177,3 +179,61 @@ var listIndexFunc = function.New(&function.Spec{
 		return cty.NilVal, fmt.Errorf("item not found")
 	},
 })
+
+// yamlDecodeFunc is Terraform's yamldecode, with a limit on the size of the
+// decoded value. The document has to be decoded to know the type of the result,
+// and an alias stands for a whole value, so a short document can describe a
+// value with billions of elements. The size is therefore checked before the
+// return type is computed, which is earlier than boundTerraformFunction checks
+// the other functions.
+var yamlDecodeFunc = function.New(&function.Spec{
+	Params: []function.Parameter{
+		{Name: "src", Type: cty.String},
+	},
+	Type: func(args []cty.Value) (cty.Type, error) {
+		if !args[0].IsKnown() {
+			return cty.DynamicPseudoType, nil
+		}
+		src := []byte(args[0].AsString())
+		if err := checkYAMLSize(src, maxTerraformFunctionSize); err != nil {
+			return cty.NilType, function.NewArgError(0, err)
+		}
+		return ctyyaml.Standard.ImpliedType(src)
+	},
+	Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
+		return ctyyaml.Standard.Unmarshal([]byte(args[0].AsString()), retType)
+	},
+})
+
+// checkYAMLSize reports an error if the value described by a YAML document, with
+// every alias replaced by what it stands for, is larger than limit. yaml.v3
+// keeps aliases as references in a yaml.Node and limits the nesting depth, so
+// parsing the document for this check stays proportional to its length.
+func checkYAMLSize(src []byte, limit int) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(src, &doc); err != nil {
+		return err
+	}
+	sizes := map[*yaml.Node]int{}
+	var size func(node *yaml.Node) int
+	size = func(node *yaml.Node) int {
+		if node.Kind == yaml.AliasNode {
+			// Anchors are measured when they are defined, which is always
+			// before the alias. An alias inside its own anchor has no size yet;
+			// the decoder rejects it.
+			return sizes[node.Alias]
+		}
+		total := 1 + len(node.Value)
+		for _, child := range node.Content {
+			total = saturatingAdd(total, size(child), limit)
+		}
+		if node.Anchor != "" {
+			sizes[node] = total
+		}
+		return total
+	}
+	if size(&doc) > limit {
+		return fmt.Errorf("the decoded value exceeds the size limit of %d bytes", limit)
+	}
+	return nil
+}

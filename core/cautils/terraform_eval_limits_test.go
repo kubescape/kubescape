@@ -45,6 +45,7 @@ func TestBoundedTerraformFunctions_RejectAmplification(t *testing.T) {
 		{"replace regex expansion", "replace", []cty.Value{cty.StringVal(strings.Repeat("a", 1000)), cty.StringVal("/(a+)/"), cty.StringVal("$1$1$1$1$1")}},
 		{"split into characters", "split", []cty.Value{cty.StringVal(""), cty.StringVal(strings.Repeat("a", 1000))}},
 		{"regexall empty matches", "regexall", []cty.Value{cty.StringVal(""), cty.StringVal(strings.Repeat("a", 1000))}},
+		{"yamlencode indentation", "yamlencode", []cty.Value{nestedTuple(200, cty.StringVal(strings.Repeat("a\n", 200)))}},
 		{"oversized argument", "upper", []cty.Value{cty.StringVal(strings.Repeat("x", testTerraformFunctionLimit+1))}},
 	}
 	for _, tt := range tests {
@@ -69,6 +70,11 @@ func TestBoundedTerraformFunctions_AllowOrdinaryCalls(t *testing.T) {
 		{"format", []cty.Value{cty.StringVal("%[2]s-%[1]s 100%%"), cty.StringVal("a"), cty.StringVal("b")}, cty.StringVal("b-a 100%")},
 		{"formatlist", []cty.Value{cty.StringVal("%s=%d"), cty.ListVal([]cty.Value{cty.StringVal("a"), cty.StringVal("b")}), cty.NumberIntVal(1)},
 			cty.ListVal([]cty.Value{cty.StringVal("a=1"), cty.StringVal("b=1")})},
+		{"yamldecode", []cty.Value{cty.StringVal("a: &x [1, yes]\nb: *x")}, cty.ObjectVal(map[string]cty.Value{
+			"a": cty.TupleVal([]cty.Value{cty.NumberIntVal(1), cty.True}),
+			"b": cty.TupleVal([]cty.Value{cty.NumberIntVal(1), cty.True}),
+		})},
+		{"yamlencode", []cty.Value{cty.ObjectVal(map[string]cty.Value{"a": cty.TupleVal([]cty.Value{cty.StringVal("b")})})}, cty.StringVal("\"a\":\n- \"b\"\n")},
 		{"indent", []cty.Value{cty.NumberIntVal(2), cty.StringVal("a\nb")}, cty.StringVal("a\n  b")},
 		{"join", []cty.Value{cty.StringVal(","), cty.ListVal([]cty.Value{cty.StringVal("a"), cty.StringVal("b")})}, cty.StringVal("a,b")},
 		{"replace", []cty.Value{cty.StringVal("a-b"), cty.StringVal("-"), cty.StringVal("_")}, cty.StringVal("a_b")},
@@ -88,6 +94,62 @@ func TestBoundedTerraformFunctions_AllowOrdinaryCalls(t *testing.T) {
 func TestBoundedTerraformFunctions_IndentNegativeSpaces(t *testing.T) {
 	_, err := callBoundedTerraformFunction(t, "indent", cty.NumberIntVal(-1), cty.StringVal("a\nb"))
 	require.Error(t, err)
+}
+
+func nestedTuple(depth int, val cty.Value) cty.Value {
+	for range depth {
+		val = cty.TupleVal([]cty.Value{val})
+	}
+	return val
+}
+
+// The size of a decoded document is checked before it is decoded: with every
+// alias expanded, "aliases" has 10^12 elements.
+func TestBoundedTerraformFunctions_YAMLDecodeRejectsAmplification(t *testing.T) {
+	aliases := "l0: &l0 [x, x, x, x, x, x, x, x, x, x]\n"
+	for i := 1; i < 12; i++ {
+		aliases += fmt.Sprintf("l%d: &l%d [%s]\n", i, i, strings.TrimSuffix(strings.Repeat(fmt.Sprintf("*l%d, ", i-1), 10), ", "))
+	}
+	tests := []struct {
+		name, src, want string
+	}{
+		{"aliases", aliases, "exceeds the size limit"},
+		{"merged aliases", aliases + "m:\n  <<: {a: *l11}\n", "exceeds the size limit"},
+		{"nesting", strings.Repeat("[", 500000), "depth"},
+		{"alias inside its own anchor", "a: &a [*a]", "inside its own definition"},
+		{"two documents", "a: 1\n---\nb: 2", "unexpected extra content"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Now()
+			_, err := terraformFunctions["yamldecode"].Call([]cty.Value{cty.StringVal(tt.src)})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+			assert.Less(t, time.Since(start), 5*time.Second)
+		})
+	}
+}
+
+// The estimate for yamlencode must not be smaller than what it writes.
+func TestYAMLEncodeOutputBound(t *testing.T) {
+	text := strings.Repeat("some words to wrap ", 20)
+	for _, val := range []cty.Value{
+		cty.StringVal(""),
+		cty.StringVal(text),
+		cty.StringVal(text + "\n" + text),
+		cty.NullVal(cty.String),
+		cty.EmptyObjectVal,
+		cty.ObjectVal(map[string]cty.Value{"key": cty.EmptyTupleVal, "n": cty.NumberIntVal(-1), text: cty.True}),
+	} {
+		for _, depth := range []int{0, 1, 60} {
+			val := nestedTuple(depth, cty.TupleVal([]cty.Value{val, cty.ObjectVal(map[string]cty.Value{"k": val})}))
+			encoded, err := terraformFunctions["yamlencode"].Call([]cty.Value{val})
+			require.NoError(t, err)
+			bound, err := yamlEncodeOutputBound([]cty.Value{val}, maxTerraformFunctionSize)
+			require.NoError(t, err)
+			assert.GreaterOrEqual(t, bound, len(encoded.AsString()), "depth %d, %#v", depth, val)
+		}
+	}
 }
 
 func TestTerraformFunctions_AllBounded(t *testing.T) {

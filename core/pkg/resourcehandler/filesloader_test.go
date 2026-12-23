@@ -1269,8 +1269,8 @@ resource "kubernetes_pod_v1" "p" {
   }
 }
 `,
-		"yamldecode manifest": `resource "kubernetes_manifest" "m" {
-  manifest = yamldecode("{apiVersion: v1, kind: Pod, metadata: {name: decoded}}")
+		"manifest read from a file": `resource "kubernetes_manifest" "m" {
+  manifest = yamldecode(file("${path.module}/pod.yaml.tmpl"))
 }
 `,
 	} {
