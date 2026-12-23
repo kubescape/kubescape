@@ -305,6 +305,10 @@ These examples send a service-account token in `$TOKEN`; see [API authentication
 
 ### Basic Scan (Async)
 
+Before starting scans, configure the server to log cleanup warnings. For example, use the default logger (`KS_LOGGER_NAME=zap`) with `KS_LOGGER_LEVEL=info`. Either `KS_LOGGER_NAME=none` or `KS_LOGGER_LEVEL=error` suppresses these warnings.
+
+The server reads these settings at startup. The [example deployment](examples/microservice/ks-deployment.yaml) stores reports locally in the pod. Before replacing the pod to change logging, let active scans finish and make sure callers have downloaded and verified all retained reports, or back up the reports.
+
 ```bash
 # 1. Trigger scan, and save the "id" from the response as SCAN_ID
 curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/scan \
@@ -326,7 +330,7 @@ curl --fail -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?
 
 Verify that the saved `results.json` contains a complete report for the requested scan ID. Retry the same request if needed.
 
-Before sending DELETE, make sure the server logs warnings. Use `KS_LOGGER_LEVEL=warning`, `info`, or `debug` on the server. `KS_LOGGER_LEVEL=error` hides cleanup failures. Once you have verified the report, a caller with `delete` on `scanresults` can remove the cached copy to free space.
+Once you have verified the report, a caller with `delete` on `scanresults` can remove the cached copy to free space.
 
 ```bash
 curl --fail -X DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID"
