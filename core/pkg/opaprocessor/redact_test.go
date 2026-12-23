@@ -1314,6 +1314,14 @@ func TestRedactArg_AWSConfigureSet(t *testing.T) {
 		{"aws --region us-east-1 configure --profile ci set aws_secret_access_key " + fake, "aws --region us-east-1 configure --profile ci set aws_secret_access_key XXXXXX"},
 		{"aws --profile configure configure set aws_secret_access_key " + fake, "aws --profile configure configure set aws_secret_access_key XXXXXX"},
 		{"aws configure set --profile token aws_secret_access_key " + fake, "aws configure set --profile token aws_secret_access_key XXXXXX"},
+		// The CLI also takes a short form of an option, and quotes change nothing.
+		{"aws configure set --prof ci aws_secret_access_key " + fake, "aws configure set --prof ci aws_secret_access_key XXXXXX"},
+		{"aws configure set aws_secret_access_key --reg us-east-1 " + fake, "aws configure set aws_secret_access_key --reg us-east-1 XXXXXX"},
+		{"aws configure set aws_secret_access_key '--profile' ci " + fake, "aws configure set aws_secret_access_key '--profile' ci XXXXXX"},
+		{"aws configure set aws_secret_access_key '--profile=ci' '" + fake + "'", "aws configure set aws_secret_access_key '--profile=ci' XXXXXX"},
+		// After -- the value can look like an option.
+		{"aws configure set aws_secret_access_key -- --" + fake + " --profile ci", "aws configure set aws_secret_access_key -- XXXXXX --profile ci"},
+		{"aws configure set aws_secret_access_key --profile ci -- --profile", "aws configure set aws_secret_access_key --profile ci -- XXXXXX"},
 		// Settings that are not secrets, and other commands, stay.
 		{"aws configure set region us-east-1", "aws configure set region us-east-1"},
 		{"aws configure set region us-east-1 && echo token next", "aws configure set region us-east-1 && echo token next"},
@@ -1331,6 +1339,10 @@ func TestRedactArg_AWSConfigureSet(t *testing.T) {
 	argv := []string{"configure", "set", "aws_session_token", fake, "--profile", "ci"}
 	redactCommandLine(argv)
 	assert.Equal(t, []string{"configure", "set", "aws_session_token", "XXXXXX", "--profile", "ci"}, argv)
+
+	argv = []string{"configure", "set", "--prof", "ci", "aws_session_token", "--", "--" + fake}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"configure", "set", "--prof", "ci", "aws_session_token", "--", "XXXXXX"}, argv)
 }
 
 func TestRemoveData_RedactsVolumeSecrets(t *testing.T) {

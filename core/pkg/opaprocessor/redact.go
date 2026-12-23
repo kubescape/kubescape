@@ -679,7 +679,23 @@ const (
 	configureSetCommand
 	configureSetName
 	configureSetSecret
+	configureSetValue
 )
+
+// isAWSValueOption reports whether word is one of awsValueOptions or short for
+// one, as --prof is for --profile. The AWS CLI refuses a short form that could
+// be more than one option.
+func isAWSValueOption(word string) bool {
+	if len(word) < 3 {
+		return false
+	}
+	for option := range awsValueOptions {
+		if strings.HasPrefix(option, word) {
+			return true
+		}
+	}
+	return false
+}
 
 // nextConfigureSet reads word as part of aws configure set NAME VALUE and
 // reports whether the next word is the value of a secret NAME, such as
@@ -689,8 +705,13 @@ func (s *argState) nextConfigureSet(word string) bool {
 	switch {
 	case s.awsOptionValue:
 		s.awsOptionValue = false
+	case s.configureSet == configureSetValue:
+		s.configureSet = configureSetNone
+	case s.configureSet == configureSetSecret && word == "--":
+		// The word after -- is the value, even when it looks like an option.
+		s.configureSet = configureSetValue
 	case strings.HasPrefix(word, "-"):
-		_, s.awsOptionValue = awsValueOptions[word]
+		s.awsOptionValue = isAWSValueOption(word)
 	case word == "configure" && s.configureSet != configureSetSecret:
 		s.configureSet = configureSetCommand
 	case word == "set" && s.configureSet == configureSetCommand:
@@ -700,7 +721,7 @@ func (s *argState) nextConfigureSet(word string) bool {
 	default:
 		s.configureSet = configureSetNone
 	}
-	return s.configureSet == configureSetSecret && !s.awsOptionValue
+	return s.configureSet == configureSetValue || s.configureSet == configureSetSecret && !s.awsOptionValue
 }
 
 // Commands that run the command given after them.
@@ -863,7 +884,7 @@ func (s *argState) next(word string) {
 			s.pendingUser = seps
 		}
 	}
-	s.pendingClientValue = clientPassword || s.pendingUser != "" || valueRequired
+	s.pendingClientValue = clientPassword || s.pendingUser != "" || valueRequired || s.configureSet == configureSetValue
 	// After --password, true or false is the password. A word starting with
 	// '-' may still be the next flag, as in --password --port 80.
 	s.pendingPassword = s.pendingSecret && isPasswordName(word)
@@ -1240,8 +1261,11 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		word := shellUnquote(raw)
 		redacted := raw
 		var masked string
+		// Quotes don't make an AWS option a value, as in '--profile' ci.
+		option, _, _ := strings.Cut(word, "=")
+		awsOption := state.configureSet == configureSetSecret && isAWSValueOption(option)
 		switch {
-		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
+		case state.pendingSecret && !awsOption && (state.pendingClientValue || isFlagValue(word) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
