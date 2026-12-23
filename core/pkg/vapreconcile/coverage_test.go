@@ -867,6 +867,39 @@ func TestBuildCoverage_DeterministicMultiPolicyReason(t *testing.T) {
 	}
 }
 
+func TestBuildCoverage_DeterministicBindingReason(t *testing.T) {
+	policy := makeVAP("policy-a", "C-0001")
+	bindingA := makeVAPBScoped("binding-a", "policy-a", nil, matchLabels("tier", "critical"))
+	bindingB := makeVAPBScoped("binding-b", "policy-a", matchLabels("env", "prod"), nil)
+	failing := map[string][]ResourceInfo{
+		"C-0001": {{
+			ResourceID: "res-1",
+			Namespace:  "dev",
+			Labels:     map[string]string{"tier": "internal"},
+		}},
+	}
+	nsLabels := map[string]map[string]string{"dev": {"env": "dev"}}
+	// Bindings are sorted by name, so binding-b is evaluated last and its
+	// reason wins regardless of the order the bindings arrive in.
+	const wantReason = "namespaceSelector does not match the resource's namespace"
+
+	for _, tc := range []struct {
+		name     string
+		bindings []unstructured.Unstructured
+	}{
+		{name: "input order", bindings: []unstructured.Unstructured{bindingA, bindingB}},
+		{name: "reversed input order", bindings: []unstructured.Unstructured{bindingB, bindingA}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coverage := BuildCoverage([]unstructured.Unstructured{policy}, tc.bindings, failing, nsLabels)["C-0001"]
+			require.NotNil(t, coverage)
+			require.Len(t, coverage.Resources, 1)
+			assert.False(t, coverage.Resources[0].Covered)
+			assert.Equal(t, wantReason, coverage.Resources[0].Reason)
+		})
+	}
+}
+
 func TestCollectFailingResourcesByControl_DeterministicOrder(t *testing.T) {
 	w1 := workloadinterface.NewWorkloadObj(map[string]any{
 		"apiVersion": "apps/v1",
