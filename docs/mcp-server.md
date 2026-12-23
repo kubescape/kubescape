@@ -244,6 +244,8 @@ If no owned nonterminal Pods are present, analysis uses the pod template and gen
 
 Results come in pages and carry `total`, `returned`, `truncated`, and `findings`; when `truncated` is `true`, `next_offset` is included for the next page. With `include_details`, each finding includes the CVE `description` when it is non-empty.
 
+Each request recomputes the findings from current workloads and vulnerability reports. Pages do not share a snapshot. If the inventory changes between requests, an insertion or deletion before `next_offset` can cause a finding to appear twice or be skipped. For a complete, consistent result, restart at `offset: 0` once the inventory is stable and use the same filters throughout.
+
 **Parameters:**
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
