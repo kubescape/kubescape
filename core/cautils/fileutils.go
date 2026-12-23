@@ -2252,6 +2252,7 @@ func manifestObjectToWorkloads(obj map[string]any) ([]workloadinterface.IMetadat
 	}
 
 	trimManifestNamespace(obj)
+	setGeneratedManifestName(obj)
 	if o := objectsenvelopes.NewObject(obj); !isNilEnvelope(o) {
 		return []workloadinterface.IMetadata{o}, nil
 	}
@@ -2275,6 +2276,20 @@ func trimManifestNamespace(obj map[string]any) {
 	metadata, _ := obj["metadata"].(map[string]any)
 	if ns, ok := metadata["namespace"].(string); ok {
 		metadata["namespace"] = strings.TrimSpace(ns)
+	}
+}
+
+// setGeneratedManifestName gives an object that only has metadata.generateName an
+// empty metadata.name. The API server fills the name in on creation, so rules
+// expect one and most put it in their alert message. Rego drops a finding whose
+// message reads an undefined field, and the control would then pass.
+func setGeneratedManifestName(obj map[string]any) {
+	metadata, _ := obj["metadata"].(map[string]any)
+	if generateName, _ := metadata["generateName"].(string); generateName == "" {
+		return
+	}
+	if _, ok := metadata["name"]; !ok {
+		metadata["name"] = ""
 	}
 }
 
