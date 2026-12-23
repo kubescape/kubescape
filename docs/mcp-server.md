@@ -447,6 +447,26 @@ Exposure is `unknown`, with a `reason`, when a source of external exposure could
 
 When the ranking has more workloads than `limit`, `truncated` is `true` and `narrow_with` gives the number of workloads per namespace, so a client can ask about one namespace instead of raising `limit`.
 
+**From the command line:** `kubescape prioritize` gives the same answer as this tool, as a table or as JSON, without an MCP client. It reads the same stored reports, so it needs the same access to the cluster, and it never starts a scan.
+
+```sh
+kubescape prioritize --namespace shop --min-severity Critical --loaded-only --fixable-only
+kubescape prioritize --exposure external,open --format json
+```
+
+| Flag | Tool parameter |
+|------|----------------|
+| `--namespace`, `-n` | `namespace` |
+| `--min-severity` | `min_severity` |
+| `--exposure` | `exposure` (comma-separated) |
+| `--loaded-only` | `loaded_only` |
+| `--fixable-only` | `fixable_only` |
+| `--limit` | `limit` |
+| `--top-findings` | `top_findings` |
+| `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below |
+
+The table lists one row per workload and then its top findings, and says why a signal is `unknown`. Warnings go to standard error, so the table or JSON on standard output can be piped.
+
 **Example response (shortened):**
 ```json
 {
