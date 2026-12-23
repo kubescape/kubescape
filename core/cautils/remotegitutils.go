@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	nethttp "net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -316,6 +317,10 @@ func executeClone(ctx context.Context, gitURL giturl.IGitAPI, cloneURL, commitSH
 		}
 	}
 	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			urlErr.URL = DisplayInput(urlErr.URL)
+		}
 		return "", fmt.Errorf("failed to clone %s: %w", gitURL.GetRepoName(), err)
 	}
 	// go-git v5.19.3 applies context only to transport operations, so PlainCloneContext
@@ -539,13 +544,17 @@ func CloneGitRepoContext(ctx context.Context, path *string, depthOpt ...int) (st
 		return "", err
 	}
 
+	// GetURL has no user info, but the host and path can hold it when a password
+	// has a raw '/', see DisplayInput.
+	repoURL := DisplayInput(gitURL.GetURL().String())
+
 	// Clone git repository if needed
-	logger.L().Start("cloning", helpers.String("repository url", gitURL.GetURL().String()))
+	logger.L().Start("cloning", helpers.String("repository url", repoURL))
 
 	clonedDir, err = cloneRepo(ctx, gitURL, depth)
 	if err != nil {
-		logger.L().StopError("failed to clone git repo", helpers.String("url", gitURL.GetURL().String()), helpers.Error(err))
-		return "", fmt.Errorf("failed to clone git repo '%s',  %w", gitURL.GetURL().String(), err)
+		logger.L().StopError("failed to clone git repo", helpers.String("url", repoURL), helpers.Error(err))
+		return "", fmt.Errorf("failed to clone git repo '%s',  %w", repoURL, err)
 	}
 	*path = clonedDir
 

@@ -1017,6 +1017,11 @@ func (scanInfo *ScanInfo) MaterializeRemoteInputs(ctx context.Context) error {
 
 func (scanInfo *ScanInfo) setContextMetadata(ctx context.Context, contextMetadata *reporthandlingv2.ContextMetadata) {
 	input := scanInfo.GetInputFiles()
+	if CheckInputURL(input) != nil {
+		// Nothing is loaded from this input, so no resource is relative to it.
+		// The report must not have its credentials.
+		input = DisplayInput(input)
+	}
 	switch scanInfo.GetScanningContext() {
 	case ContextCluster:
 		contextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{

@@ -2,24 +2,36 @@ package cautils
 
 import (
 	"context"
+	"encoding/json"
+	"net/url"
 	"testing"
 
 	"github.com/go-git/go-git/v5"
+	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMaterializeRemoteInputsErrorHasNoCredentials(t *testing.T) {
-	resetRepoWorkspaceState(t)
-	useFakeClone(t, func(string, bool, *git.CloneOptions) (*git.Repository, error) {
-		return nil, assert.AnError
-	})
+	for input, want := range map[string]string{ //nolint:gosec // G101: made-up credentials
+		"https://dummyuser:dummypassword@github.com/kubescape/repo/tree/main?token=dummytoken": `"https://github.com/kubescape/repo/tree/main"`,
+		"https://gitlab-ci-token:12/dummypassword@github.com/kubescape/repo":                   `"https://xxxxx@github.com/kubescape/repo"`,
+	} {
+		t.Run(want, func(t *testing.T) {
+			resetRepoWorkspaceState(t)
+			t.Setenv("GITHUB_TOKEN", "test-token")
+			t.Setenv("GITLAB_TOKEN", "test-token")
+			useFakeClone(t, func(_ string, _ bool, options *git.CloneOptions) (*git.Repository, error) {
+				return nil, &url.Error{Op: "Get", URL: options.URL + "/info/refs?service=git-upload-pack", Err: assert.AnError}
+			})
 
-	scanInfo := &ScanInfo{InputPatterns: []string{"https://dummyuser:dummypassword@github.com/kubescape/repo/tree/main?token=dummytoken"}}
-	err := scanInfo.MaterializeRemoteInputs(context.Background())
-	require.Error(t, err)
-	assert.NotContains(t, err.Error(), "dummy")
-	assert.Contains(t, err.Error(), `"https://github.com/kubescape/repo/tree/main"`)
+			scanInfo := &ScanInfo{InputPatterns: []string{input}}
+			err := scanInfo.MaterializeRemoteInputs(context.Background())
+			require.ErrorIs(t, err, assert.AnError)
+			assert.NotContains(t, err.Error(), "dummy")
+			assert.Contains(t, err.Error(), want)
+		})
+	}
 }
 
 func TestCheckInputURL(t *testing.T) {
@@ -30,5 +42,25 @@ func TestCheckInputURL(t *testing.T) {
 		err := CheckInputURL(input)
 		require.Error(t, err, input)
 		assert.NotContains(t, err.Error(), "dummy")
+	}
+}
+
+// The first input names what was scanned in the report, also when it can't be
+// loaded and the report is about another input.
+func TestContextMetadataHasNoCredentials(t *testing.T) {
+	for _, input := range []string{
+		"https://dummyuser:dummypassword@example.com/a/b?token=dummytoken",
+		"HTTPS://dummyuser:12/dummy@example.com/a/b",
+	} {
+		scanInfo := &ScanInfo{InputPatterns: []string{input, "testdata"}}
+		var metadata reporthandlingv2.ContextMetadata
+		scanInfo.setContextMetadata(context.Background(), &metadata)
+
+		require.NotNil(t, metadata.DirectoryContextMetadata)
+		require.NotNil(t, metadata.RepoContextMetadata)
+		report, err := json.Marshal(metadata)
+		require.NoError(t, err)
+		assert.NotContains(t, string(report), "dummy")
+		assert.Contains(t, metadata.DirectoryContextMetadata.BasePath, "example.com")
 	}
 }
