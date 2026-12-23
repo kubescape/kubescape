@@ -2380,7 +2380,8 @@ func credentialsMatchRegistry(creds imagescan.RegistryCredentials, host string) 
 
 // credentialsForImage returns the deduplicated subset of credsList that applies
 // to image's registry host, ordered with host-scoped entries before wildcard
-// (empty-authority) entries, or a single empty anonymous credential if none match.
+// (empty-authority) entries. An empty credential, which leaves the login to the
+// keychain, comes last if none match or all of them are from a service account.
 func credentialsForImage(image string, credsList []imagescan.RegistryCredentials) []imagescan.RegistryCredentials {
 	return credentialsForImageWithCtx(context.Background(), image, credsList)
 }
@@ -2420,8 +2421,10 @@ func credentialsForImageWithCtx(ctx context.Context, image string, credsList []i
 	matched := make([]imagescan.RegistryCredentials, 0, len(specific)+len(wildcard))
 	matched = append(matched, specific...)
 	matched = append(matched, wildcard...)
-	if len(matched) == 0 {
-		return []imagescan.RegistryCredentials{{}}
+	// The keychain is only used without explicit credentials. Those of a service
+	// account must not keep it from being tried, as nobody chose them for the scan.
+	if !slices.ContainsFunc(matched, func(c imagescan.RegistryCredentials) bool { return !c.FromServiceAccount }) {
+		matched = append(matched, imagescan.RegistryCredentials{})
 	}
 	return matched
 }

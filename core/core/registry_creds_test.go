@@ -1058,7 +1058,8 @@ func TestImageScanTriesCLICredentialsAfterServiceAccount(t *testing.T) {
 		{name: "service account refused", workload: builder, cliAuthority: "registry.example.com", registryUser: "cli-user", wantAttempts: []string{"builder-user", "cli-user"}},
 		{name: "service account refused, CLI without a registry", workload: builder, registryUser: "cli-user", wantAttempts: []string{"builder-user", "cli-user"}},
 		{name: "service account accepted", workload: builder, cliAuthority: "registry.example.com", registryUser: "builder-user", wantAttempts: []string{"builder-user"}},
-		{name: "CLI credentials of another registry are not sent", workload: builder, cliAuthority: "other.example.com", registryUser: "cli-user", wantAttempts: []string{"builder-user"}, wantErr: true},
+		{name: "CLI credentials of another registry are not sent", workload: builder, cliAuthority: "other.example.com", registryUser: "cli-user", wantAttempts: []string{"builder-user", ""}, wantErr: true},
+		{name: "keychain after a refused service account", workload: builder, cliAuthority: "other.example.com", registryUser: "", wantAttempts: []string{"builder-user", ""}},
 		{name: "the workload's own pull secret still wins", workload: deploymentPullingImage("builder", pullSecretTestImage, "own-pull"), cliAuthority: "registry.example.com", registryUser: "cli-user", wantAttempts: []string{"own-user"}, wantErr: true},
 	}
 	for _, tt := range tests {
