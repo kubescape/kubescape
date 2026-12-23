@@ -498,6 +498,11 @@ var userPasswordClients = map[string]userPasswordFlags{
 	"smbtree":    {[]string{"-U", "--user"}, "%"},
 	"rpcclient":  {[]string{"-U", "--user"}, "%"},
 	"net":        {[]string{"-U", "--user"}, "%"},
+	"etcdctl":    {[]string{"--user"}, ":"},
+	// skopeo copy and sync also take --screds and --dcreds as short names.
+	"skopeo":  {[]string{"--creds", "--src-creds", "--screds", "--dest-creds", "--dcreds"}, ":"},
+	"podman":  {[]string{"--creds"}, ":"},
+	"buildah": {[]string{"--creds"}, ":"},
 	// lftp splits user and password at the first ',', or failing that the
 	// first space, or failing that the first ':'. Masking from the first of
 	// any of them still hides the whole password.

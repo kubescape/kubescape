@@ -1481,6 +1481,33 @@ func TestRedactArg_UserPasswordPairs(t *testing.T) {
 	}
 }
 
+func TestRedactArg_RegistryAndEtcdUserPassword(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"etcdctl --endpoints=http://etcd:2379 --user root:" + fake + " get / --prefix", "etcdctl --endpoints=http://etcd:2379 --user root:XXXXXX get / --prefix"},
+		{"ETCDCTL_API=3 /usr/local/bin/etcdctl --user=root:" + fake + " get /", "ETCDCTL_API=3 /usr/local/bin/etcdctl --user=root:XXXXXX get /"},
+		{"etcdctl --user 'root:a b:" + fake + "' get /", "etcdctl --user 'root:XXXXXX' get /"},
+		{"skopeo inspect --creds ci:" + fake + " docker://a.example.com/app", "skopeo inspect --creds ci:XXXXXX docker://a.example.com/app"},
+		{"skopeo copy --src-creds ci:" + fake + " --dest-creds=ci:" + fake + " docker://a/app docker://b/app", "skopeo copy --src-creds ci:XXXXXX --dest-creds=ci:XXXXXX docker://a/app docker://b/app"},
+		{"skopeo sync --screds=ci:" + fake + " --dcreds ci:" + fake + " a b", "skopeo sync --screds=ci:XXXXXX --dcreds ci:XXXXXX a b"},
+		{"sudo podman pull --creds ci:" + fake + " a.example.com/app", "sudo podman pull --creds ci:XXXXXX a.example.com/app"},
+		{"buildah push --creds=ci:" + fake + " app a.example.com/app", "buildah push --creds=ci:XXXXXX app a.example.com/app"},
+		// No password in the value, or another command's flag.
+		{"etcdctl --user root get /", "etcdctl --user root get /"},
+		{"skopeo inspect --creds ci docker://a.example.com/app", "skopeo inspect --creds ci docker://a.example.com/app"},
+		{"skopeo copy --src-no-creds docker://a/app docker://b/app", "skopeo copy --src-no-creds docker://a/app docker://b/app"},
+		{"etcdctl get / && docker run --user 1000:1000 nginx", "etcdctl get / && docker run --user 1000:1000 nginx"},
+		{"podman run --user 1000:1000 nginx", "podman run --user 1000:1000 nginx"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+
+	argv := []string{"skopeo", "copy", "--src-creds", "ci:" + fake, "--dest-creds=ci:" + fake, "docker://a/app", "docker://b/app"}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"skopeo", "copy", "--src-creds", "ci:XXXXXX", "--dest-creds=ci:XXXXXX", "docker://a/app", "docker://b/app"}, argv)
+}
+
 func TestRedactArg_CurlCookie(t *testing.T) {
 	tests := []struct {
 		in, want string
