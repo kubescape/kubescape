@@ -17,6 +17,7 @@ func TestMaterializeRemoteInputsErrorHasNoCredentials(t *testing.T) {
 	for input, want := range map[string]string{ //nolint:gosec // G101: made-up credentials
 		"https://dummyuser:dummypassword@github.com/kubescape/repo/tree/main?token=dummytoken": `"https://github.com/kubescape/repo/tree/main"`,
 		"https://gitlab-ci-token:12/dummypassword@github.com/kubescape/repo":                   `"https://xxxxx@github.com/kubescape/repo"`,
+		"https://dummy@gitlab.com/dummy/@github.com/a/b":                                       `"https://xxxxx@github.com/a/b"`,
 	} {
 		t.Run(want, func(t *testing.T) {
 			resetRepoWorkspaceState(t)
@@ -33,6 +34,27 @@ func TestMaterializeRemoteInputsErrorHasNoCredentials(t *testing.T) {
 			assert.Contains(t, err.Error(), want)
 		})
 	}
+}
+
+func TestDisplayCloneURL(t *testing.T) {
+	for cloneURL, want := range map[string]string{ //nolint:gosec // G101: made-up credentials
+		"https://github.com/kubescape/repo":                          "https://github.com/kubescape/repo",
+		"https://gitlab.example.com:8443/group/subgroup/repo":        "https://gitlab.example.com:8443/group/subgroup/repo",
+		"https://dev.azure.com/org/my%20project/_git/repo":           "https://dev.azure.com/org/my%20project/_git/repo",
+		"https://gitlab.com/dummy/@github.com/a/b":                   "https://xxxxx@github.com/a/b",
+		"https://gitlab.com/dummy/@scope/a/b":                        "https://xxxxx@scope/a/b",
+		"https://gitlab-ci-token:12/dummy@github.com/kubescape/repo": "https://xxxxx@github.com/kubescape/repo",
+	} {
+		t.Run(cloneURL, func(t *testing.T) {
+			assert.Equal(t, want, displayCloneURL(cloneURL))
+
+			// The probe for a public repository and the clone return such errors.
+			err := hideCredentialsInCloneError(&url.Error{Op: "Get", URL: cloneURL + "/info/refs?service=git-upload-pack", Err: context.DeadlineExceeded})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Equal(t, fmt.Sprintf("Get %q: context deadline exceeded", want+"/info/refs"), err.Error())
+		})
+	}
+	assert.Equal(t, assert.AnError, hideCredentialsInCloneError(assert.AnError))
 }
 
 func TestCheckInputURL(t *testing.T) {
@@ -81,7 +103,7 @@ func TestContextMetadataHasNoCredentials(t *testing.T) {
 }
 
 func TestIsInputHidden(t *testing.T) {
-	for input, want := range map[string]bool{ //nolint:gosec // G101: made-up credentials
+	for input, want := range map[string]bool{
 		"deploy/web.yaml": false,
 		"xxxxx":           false,
 		"https://dummyuser:dummypassword@github.com/kubescape/repo":           false,

@@ -278,7 +278,7 @@ func executeClone(ctx context.Context, gitURL giturl.IGitAPI, cloneURL, commitSH
 		// If the repository is public, no authentication is needed
 		public, err := isGitRepoPublic(ctx, cloneURL)
 		if err != nil {
-			return "", err
+			return "", hideCredentialsInCloneError(err)
 		}
 		if !public {
 			return "", getProviderError(gitURL)
@@ -317,11 +317,7 @@ func executeClone(ctx context.Context, gitURL giturl.IGitAPI, cloneURL, commitSH
 		}
 	}
 	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			urlErr.URL = DisplayInput(urlErr.URL)
-		}
-		return "", fmt.Errorf("failed to clone %s: %w", gitURL.GetRepoName(), err)
+		return "", fmt.Errorf("failed to clone %s: %w", gitURL.GetRepoName(), hideCredentialsInCloneError(err))
 	}
 	// go-git v5.19.3 applies context only to transport operations, so PlainCloneContext
 	// can return nil error even when ctx was cancelled during checkout.
@@ -538,6 +534,29 @@ func IsInputHidden(display string) bool {
 	return isURL && (rest == hiddenInput || strings.HasPrefix(rest, hiddenInput+"@"))
 }
 
+// displayCloneURL is DisplayInput for the address a repository is cloned from.
+// The address has no user info any more, which DisplayInput needs to tell a
+// password from a folder such as @scope. It has no folders either, so an '@' in
+// its path is taken for the end of a password with a raw '/'.
+func displayCloneURL(cloneURL string) string {
+	display := DisplayInput(cloneURL)
+	scheme, rest, _ := strings.Cut(display, "://")
+	if at := strings.LastIndex(rest, "@"); at > strings.Index(rest, "/") {
+		return scheme + "://" + hiddenInput + rest[at:]
+	}
+	return display
+}
+
+// hideCredentialsInCloneError changes the address in an error of net/http to
+// the form to print.
+func hideCredentialsInCloneError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		urlErr.URL = displayCloneURL(urlErr.URL)
+	}
+	return err
+}
+
 // CloneGitRepoContext clones a git repository using the provided context and optional depth.
 func CloneGitRepoContext(ctx context.Context, path *string, depthOpt ...int) (string, error) {
 	depth := DefaultGitCloneDepth
@@ -552,8 +571,8 @@ func CloneGitRepoContext(ctx context.Context, path *string, depthOpt ...int) (st
 	}
 
 	// GetURL has no user info, but the host and path can hold it when a password
-	// has a raw '/', see DisplayInput.
-	repoURL := DisplayInput(gitURL.GetURL().String())
+	// has a raw '/'.
+	repoURL := displayCloneURL(gitURL.GetURL().String())
 
 	// Clone git repository if needed
 	logger.L().Start("cloning", helpers.String("repository url", repoURL))
