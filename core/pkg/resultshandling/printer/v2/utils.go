@@ -446,10 +446,9 @@ func finalizeResults(results []resourcesresults.Result, resourcesResult map[stri
 	for index, resourceID := range resourceIDs {
 		results[index] = resourcesResult[resourceID]
 
-		// Deterministic per-resource layout: AssociatedControls arrive in
-		// whatever order concurrent evaluation appended them (or however a
-		// session built outside the processor assembled them), so sort by
-		// ControlID before the report leaves this function.
+		// Sort a copy so output is deterministic and the session keeps its
+		// original control order.
+		results[index].AssociatedControls = slices.Clone(results[index].AssociatedControls)
 		slices.SortFunc(results[index].AssociatedControls, func(a, b resourcesresults.ResourceAssociatedControl) int {
 			return strings.Compare(a.ControlID, b.ControlID)
 		})
