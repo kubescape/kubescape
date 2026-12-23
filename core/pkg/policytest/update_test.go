@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -157,6 +158,44 @@ func TestWriteExpected_OutputRoundTripsThroughLoad(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, Compare(responses, loaded))
 	assert.IsType(t, []reporthandling.RuleResponse{}, loaded)
+}
+
+func TestCheckUpdateDestinationsRejectsSharedCaseBaseline(t *testing.T) {
+	root := t.TempDir()
+	ruleACase := filepath.Join(root, "rule-a", "test", "alias")
+	ruleBCase := filepath.Join(root, "rule-b", "test", "flagged")
+	require.NoError(t, os.MkdirAll(filepath.Dir(ruleACase), 0o750))
+	require.NoError(t, os.MkdirAll(ruleBCase, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(ruleBCase, expectedFileName), []byte("[]\n"), 0o600))
+	symlinkOrSkip(t, ruleBCase, ruleACase)
+
+	allRules := []RuleUnderTest{
+		{Name: "rule-a", Cases: []Case{{Name: "alias", Dir: ruleACase}}},
+		{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: ruleBCase}}},
+	}
+	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/alias$"))
+
+	updateErr := CheckUpdateDestinations(allRules, selected)
+	require.Error(t, updateErr)
+	assert.Contains(t, updateErr.Error(), "rule-a/alias")
+	assert.Contains(t, updateErr.Error(), "rule-b/flagged")
+	assert.Contains(t, updateErr.Error(), expectedFileName)
+
+	resolved, err := filepath.EvalSymlinks(filepath.Join(ruleBCase, expectedFileName))
+	require.NoError(t, err)
+	assert.Contains(t, updateErr.Error(), resolved)
+}
+
+func TestCheckUpdateDestinationsAllowsIndependentCases(t *testing.T) {
+	root := t.TempDir()
+	ruleA := RuleUnderTest{Name: "rule-a", Cases: []Case{{Name: "flagged", Dir: filepath.Join(root, "rule-a", "test", "flagged")}}}
+	ruleB := RuleUnderTest{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: filepath.Join(root, "rule-b", "test", "flagged")}}}
+	allRules := []RuleUnderTest{ruleA, ruleB}
+	require.NoError(t, os.MkdirAll(ruleA.Cases[0].Dir, 0o750))
+	require.NoError(t, os.MkdirAll(ruleB.Cases[0].Dir, 0o750))
+
+	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/flagged$"))
+	assert.NoError(t, CheckUpdateDestinations(allRules, selected))
 }
 
 func TestWriteExpected_LeavesCosmeticallyDifferentFixtureAlone(t *testing.T) {

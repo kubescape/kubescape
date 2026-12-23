@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -91,6 +92,65 @@ func WriteExpected(c Case, responses []reporthandling.RuleResponse) (bool, error
 		return false, fmt.Errorf("write %s: %w", expectedFileName, err)
 	}
 	return true, nil
+}
+
+// expectedDestination resolves the expected.json path that updating c writes
+// to, following symlinked case directories and files. If expected.json does not
+// exist yet, resolving its directory is enough to compare destinations.
+func expectedDestination(c Case) (string, error) {
+	path, err := filepath.Abs(filepath.Join(c.Dir, expectedFileName))
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved, nil
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
+	}
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return "", fmt.Errorf("resolve case directory: %w", err)
+	}
+	return filepath.Join(dir, expectedFileName), nil
+}
+
+// CheckUpdateDestinations rejects selected updates that would write to an
+// expected.json resolved to by another discovered logical case. Symlinked case
+// directories are valid for read-only policy test runs, but writing through one
+// would overwrite the baseline of a case the update did not select.
+func CheckUpdateDestinations(allRules, selectedRules []RuleUnderTest) error {
+	owners := make(map[string][]string)
+	destinations := make(map[string]string)
+	for _, rule := range allRules {
+		for _, c := range rule.Cases {
+			label := rule.Name + "/" + c.Name
+			destination, err := expectedDestination(c)
+			if err != nil {
+				return fmt.Errorf("case %s: %w", label, err)
+			}
+			owners[destination] = append(owners[destination], label)
+			destinations[label] = destination
+		}
+	}
+
+	for _, rule := range selectedRules {
+		for _, c := range rule.Cases {
+			label := rule.Name + "/" + c.Name
+			destination := destinations[label]
+			if len(owners[destination]) <= 1 {
+				continue
+			}
+			sharedWith := make([]string, 0, len(owners[destination])-1)
+			for _, owner := range owners[destination] {
+				if owner != label {
+					sharedWith = append(sharedWith, owner)
+				}
+			}
+			return fmt.Errorf("cannot update case %s: %s is shared with %s; each logical case must have its own %s",
+				label, destination, strings.Join(sharedWith, ", "), expectedFileName)
+		}
+	}
+	return nil
 }
 
 // UpdateRule regenerates expected.json for every case under rule.

@@ -29,6 +29,16 @@ func runCmd(t *testing.T, args ...string) (string, error) {
 	return out.String(), err
 }
 
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+		require.NoError(t, err)
+	}
+}
+
 func TestPolicyInit_ScaffoldsRuleThatPassesTest(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "no-privileged-containers")
 
@@ -168,6 +178,47 @@ func TestPolicyTestUpdate_RunRewritesOnlyMatchingCases(t *testing.T) {
 
 	_, err = runCmd(t, "policy", "test", dir, "--run", "/flagged$")
 	require.NoError(t, err)
+}
+
+func TestPolicyTestUpdate_RejectsSharedCaseBaseline(t *testing.T) {
+	root := t.TempDir()
+	ruleADir := filepath.Join(root, "rule-a")
+	ruleBDir := filepath.Join(root, "rule-b")
+	_, err := runCmd(t, "policy", "init", ruleADir)
+	require.NoError(t, err)
+	_, err = runCmd(t, "policy", "init", ruleBDir)
+	require.NoError(t, err)
+
+	aliasDir := filepath.Join(ruleADir, "test", "alias")
+	symlinkOrSkip(t, filepath.Join(ruleBDir, "test", "flagged"), aliasDir)
+
+	out, err := runCmd(t, "policy", "test", root, "--run", "^rule-a/alias$")
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "PASS rule-a/alias")
+
+	raw, err := os.ReadFile(filepath.Join(ruleADir, "raw.rego"))
+	require.NoError(t, err)
+	changed := strings.Replace(string(raw), "runs as privileged", "runs as privileged (rule-a)", 1)
+	require.NotEqual(t, string(raw), changed)
+	require.NoError(t, os.WriteFile(filepath.Join(ruleADir, "raw.rego"), []byte(changed), 0o600))
+
+	baselinePath := filepath.Join(ruleBDir, "test", "flagged", "expected.json")
+	baseline, err := os.ReadFile(baselinePath)
+	require.NoError(t, err)
+
+	out, err = runCmd(t, "policy", "test", root, "--update", "--run", "^rule-a/alias$")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot update case rule-a/alias")
+	assert.Contains(t, err.Error(), "rule-b/flagged")
+	assert.NotContains(t, out, "UPDATED")
+
+	after, err := os.ReadFile(baselinePath)
+	require.NoError(t, err)
+	assert.Equal(t, string(baseline), string(after), "the unselected case baseline must not change")
+
+	out, err = runCmd(t, "policy", "test", root, "--update", "--run", "^rule-b/clean$")
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "UNCHANGED rule-b/clean")
 }
 
 func TestPolicyTest_RunWithoutMatchesReturnsError(t *testing.T) {
