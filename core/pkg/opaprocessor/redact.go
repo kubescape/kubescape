@@ -554,6 +554,11 @@ type argState struct {
 	// entrypointValue is set before the value of --entrypoint, and
 	// entrypoint when that value names a registry client.
 	entrypointValue, entrypoint bool
+	// configureSet is how much of aws configure set NAME VALUE has been read,
+	// and awsOptionValue is set when the next word is the value of an option
+	// such as --profile, which can come anywhere between those words.
+	configureSet   configureSetWord
+	awsOptionValue bool
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
@@ -656,6 +661,46 @@ func takesNextValue(word string) bool {
 		}
 	}
 	return false
+}
+
+// awsValueOptions are the options of the AWS CLI, and of its configure set
+// command, that take the next word as their value.
+var awsValueOptions = map[string]struct{}{
+	"--endpoint-url": {}, "--output": {}, "--query": {}, "--profile": {},
+	"--region": {}, "--color": {}, "--ca-bundle": {}, "--cli-read-timeout": {},
+	"--cli-connect-timeout": {}, "--cli-binary-format": {}, "--cli-error-format": {},
+	"--sso-session": {}, "--services": {},
+}
+
+type configureSetWord int
+
+const (
+	configureSetNone configureSetWord = iota
+	configureSetCommand
+	configureSetName
+	configureSetSecret
+)
+
+// nextConfigureSet reads word as part of aws configure set NAME VALUE and
+// reports whether the next word is the value of a secret NAME, such as
+// aws_secret_access_key. aws itself may be the image's entrypoint, so it need
+// not be named.
+func (s *argState) nextConfigureSet(word string) bool {
+	switch {
+	case s.awsOptionValue:
+		s.awsOptionValue = false
+	case strings.HasPrefix(word, "-"):
+		_, s.awsOptionValue = awsValueOptions[word]
+	case word == "configure" && s.configureSet != configureSetSecret:
+		s.configureSet = configureSetCommand
+	case word == "set" && s.configureSet == configureSetCommand:
+		s.configureSet = configureSetName
+	case s.configureSet == configureSetName && isSecretName(word):
+		s.configureSet = configureSetSecret
+	default:
+		s.configureSet = configureSetNone
+	}
+	return s.configureSet == configureSetSecret && !s.awsOptionValue
 }
 
 // Commands that run the command given after them.
@@ -793,6 +838,7 @@ func (s *argState) next(word string) {
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
 	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || clientPassword
+	s.pendingSecret = s.nextConfigureSet(word) || s.pendingSecret
 	// An lftp option group ending in c, e or u, such as -du, takes the next
 	// word as its value.
 	var lftpOpt byte

@@ -1301,6 +1301,38 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 	}
 }
 
+func TestRedactArg_AWSConfigureSet(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"aws configure set aws_secret_access_key " + fake + " && aws s3 ls", "aws configure set aws_secret_access_key XXXXXX && aws s3 ls"},
+		{"aws configure set aws_session_token '" + fake + "'", "aws configure set aws_session_token XXXXXX"},
+		{"aws configure set profile.ci.aws_secret_access_key " + fake, "aws configure set profile.ci.aws_secret_access_key XXXXXX"},
+		// Options can come between the words.
+		{"aws configure set aws_secret_access_key " + fake + " --profile ci", "aws configure set aws_secret_access_key XXXXXX --profile ci"},
+		{"aws configure set --profile ci aws_secret_access_key " + fake, "aws configure set --profile ci aws_secret_access_key XXXXXX"},
+		{"aws configure set aws_secret_access_key --profile ci " + fake, "aws configure set aws_secret_access_key --profile ci XXXXXX"},
+		{"aws configure set aws_secret_access_key --profile=ci --debug " + fake, "aws configure set aws_secret_access_key --profile=ci --debug XXXXXX"},
+		{"aws --region us-east-1 configure --profile ci set aws_secret_access_key " + fake, "aws --region us-east-1 configure --profile ci set aws_secret_access_key XXXXXX"},
+		{"aws --profile configure configure set aws_secret_access_key " + fake, "aws --profile configure configure set aws_secret_access_key XXXXXX"},
+		{"aws configure set --profile token aws_secret_access_key " + fake, "aws configure set --profile token aws_secret_access_key XXXXXX"},
+		// Settings that are not secrets, and other commands, stay.
+		{"aws configure set region us-east-1", "aws configure set region us-east-1"},
+		{"aws configure set region us-east-1 && echo token next", "aws configure set region us-east-1 && echo token next"},
+		{"aws configure set web_identity_token_file /var/run/token", "aws configure set web_identity_token_file /var/run/token"},
+		{"aws configure get aws_secret_access_key --profile ci", "aws configure get aws_secret_access_key --profile ci"},
+		{"aws configure set aws_secret_access_key; ./run now", "aws configure set aws_secret_access_key; ./run now"},
+		{"./configure --prefix=/usr && set token next", "./configure --prefix=/usr && set token next"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+
+	// aws is the image's entrypoint.
+	argv := []string{"configure", "set", "aws_session_token", fake, "--profile", "ci"}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"configure", "set", "aws_session_token", "XXXXXX", "--profile", "ci"}, argv)
+}
+
 func TestRemoveData_RedactsVolumeSecrets(t *testing.T) {
 	obj := map[string]any{
 		"apiVersion": "apps/v1",
