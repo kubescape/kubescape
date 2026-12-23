@@ -173,6 +173,8 @@ func markdownEscape(value string) string {
 	value = strings.ReplaceAll(value, "\\", "\\\\")
 	value = strings.ReplaceAll(value, "|", "\\|")
 	value = strings.ReplaceAll(value, "`", "'")
+	// Names and paths come from the scanned files: show them as text, not HTML.
+	value = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(value)
 	value = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(value)
 	value = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\t' {

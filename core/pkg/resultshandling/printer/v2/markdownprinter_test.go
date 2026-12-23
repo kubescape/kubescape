@@ -528,6 +528,14 @@ func TestMdEscapeCell(t *testing.T) {
 		{"with\u0085nel", "withnel"},
 		{"with\u009bcsi", "withcsi"},
 		{"with\u009fapc", "withapc"},
+		{"web<img src=x>", "web&lt;img src=x&gt;"},
+		{"team<b>a</b>", "team&lt;b&gt;a&lt;/b&gt;"},
+		{"a&b", "a&amp;b"},
+		{"already&lt;encoded", "already&amp;lt;encoded"},
+		{`back\slash`, `back\\slash`},
+		{`a\<b>`, `a\\&lt;b&gt;`},
+		{`a\|b`, `a\\\|b`},
+		{"<!--", "&lt;!--"},
 	}
 
 	for _, tc := range cases {
@@ -570,6 +578,9 @@ func TestMdEscapeCodeCell(t *testing.T) {
 		{"image|with|pipe`and`ticks\r\n", "image\\|with\\|pipe'and'ticks"},
 		{"\x1b[31mimage`tag`\x00", "[31mimage'tag'"},
 		{"image\u0085with\u009bC1`and`pipe|", "imagewithC1'and'pipe\\|"},
+		// A code span shows its text literally, so HTML and backslashes stay
+		// as they are: encoding them would show "&lt;" in the report.
+		{`registry.example.com/app<x>&y\z:v1`, `registry.example.com/app<x>&y\z:v1`},
 	}
 
 	for _, tc := range cases {
@@ -1389,4 +1400,71 @@ func TestMarkdownPrinter_CaseInsensitiveFixedStateAndPackageSeverity(t *testing.
 	assert.Contains(t, report, "| critical | CVE-2026-0001 |  | N/A | curl | 8.0.0 | 8.0.1 | `registry.example.com/app:v1` |")
 	assert.Contains(t, report, "| high | CVE-2026-0002 |  | N/A | curl | 8.0.0 | Wont-Fix | `registry.example.com/app:v1` |")
 	assert.Contains(t, report, "| MEDIUM | CVE-2026-0003 |  | N/A | curl | 8.0.0 | 8.0.2 | `registry.example.com/app:v1` |")
+}
+
+func TestMarkdownPrinter_ActionPrint_EncodesHTMLFromScannedResources(t *testing.T) {
+	podID := "/v1/team<b>a</b>/Pod/web<img src=x>"
+	roleID := "rbac.authorization.k8s.io/v1//ClusterRole/a&lt;b"
+	unnamedID := "/v1//Pod/"
+	missingID := "/v1/default/Pod/gone<script>"
+
+	session := cautils.NewOPASessionObjMock()
+	session.AllResources[podID] = localworkload.NewLocalWorkload(map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]interface{}{"name": "web<img src=x>", "namespace": "team<b>a</b>"},
+	})
+	session.AllResources[roleID] = localworkload.NewLocalWorkload(map[string]interface{}{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "ClusterRole",
+		"metadata":   map[string]interface{}{"name": "a&lt;b"},
+	})
+	// No name, and a null namespace.
+	session.AllResources[unnamedID] = localworkload.NewLocalWorkload(map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]interface{}{"namespace": nil},
+	})
+
+	ctrl := &reportsummary.ControlSummary{
+		ControlID:   "C-0057",
+		Name:        "Privileged <i>container</i>",
+		ScoreFactor: 8.0,
+		StatusInfo:  apis.StatusInfo{InnerStatus: apis.StatusFailed},
+	}
+	ctrl.Append(&apis.StatusInfo{InnerStatus: apis.StatusFailed}, podID, roleID, unnamedID, missingID)
+	session.Report = &reporthandlingv2.PostureReport{
+		SummaryDetails: reportsummary.SummaryDetails{
+			Controls: reportsummary.ControlSummaries{"C-0057": *ctrl},
+		},
+	}
+
+	out := mdRunActionPrint(t, session)
+
+	assert.Contains(t, out, "| High | Privileged &lt;i&gt;container&lt;/i&gt; | C-0057 | ❌ Failed | 4 | 0 |")
+	assert.Contains(t, out, "### Privileged &lt;i&gt;container&lt;/i&gt; — High (`C-0057`)")
+	assert.Contains(t, out, "| web&lt;img src=x&gt; | Pod | team&lt;b&gt;a&lt;/b&gt; |")
+	assert.Contains(t, out, "| a&amp;lt;b | ClusterRole | \\<cluster-scoped\\> |")
+	assert.Contains(t, out, "|  | Pod | \\<cluster-scoped\\> |")
+	assert.Contains(t, out, "| /v1/default/Pod/gone&lt;script&gt; | — | — |")
+	for _, raw := range []string{"<img", "<b>", "<i>", "<script>", "a&lt;b |"} {
+		assert.NotContains(t, out, raw)
+	}
+}
+
+func TestMarkdownPrinter_ActionPrint_ImageScanEncodesHTMLOutsideCodeSpans(t *testing.T) {
+	imageScanData := []cautils.ImageScanData{
+		{
+			Image: "registry.example.com/app<x>:v1",
+			Matches: match.NewMatches(
+				mdImageMatch("CVE-2026-HTML", "High", "<b>pkg</b>", "1&2", vulnerability.FixStateFixed, "<3"),
+			),
+		},
+	}
+
+	out := mdRunImageActionPrint(t, imageScanData)
+
+	assert.Contains(t, out, "| &lt;b&gt;pkg&lt;/b&gt; | 1&amp;2 |")
+	assert.Contains(t, out, "| High | CVE-2026-HTML |  | N/A | &lt;b&gt;pkg&lt;/b&gt; | 1&amp;2 | &lt;3 | `registry.example.com/app<x>:v1` |")
+	assert.NotContains(t, out, "<b>")
 }
