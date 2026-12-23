@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -2396,20 +2397,24 @@ func credentialsForImageWithCtx(ctx context.Context, image string, credsList []i
 	}
 
 	var specific, wildcard []imagescan.RegistryCredentials
+	explicit := false
 	seen := make(map[imagescan.RegistryCredentials]struct{}, len(credsList))
 	for _, creds := range credsList {
 		trimmed := creds.Trimmed()
 		if trimmed == (imagescan.RegistryCredentials{}) {
 			continue
 		}
+		if !credentialsMatchRegistry(trimmed, host) {
+			continue
+		}
+		// Before the duplicates are dropped: a login that is also passed explicitly
+		// is explicit, even when the copy of the service account comes first.
+		explicit = explicit || !creds.FromServiceAccount
 		if trimmed.Authority == "" {
 			if _, dup := seen[trimmed]; !dup {
 				seen[trimmed] = struct{}{}
 				wildcard = append(wildcard, creds)
 			}
-			continue
-		}
-		if !credentialsMatchRegistry(trimmed, host) {
 			continue
 		}
 		if _, dup := seen[trimmed]; !dup {
@@ -2423,7 +2428,7 @@ func credentialsForImageWithCtx(ctx context.Context, image string, credsList []i
 	matched = append(matched, wildcard...)
 	// The keychain is only used without explicit credentials. Those of a service
 	// account must not keep it from being tried, as nobody chose them for the scan.
-	if !slices.ContainsFunc(matched, func(c imagescan.RegistryCredentials) bool { return !c.FromServiceAccount }) {
+	if !explicit {
 		matched = append(matched, imagescan.RegistryCredentials{})
 	}
 	return matched
@@ -2446,7 +2451,7 @@ func scanWithRegistryMapping(
 	}
 
 	origCreds := credentialsForImageWithCtx(ctx, img, credsList)
-	var lastErr error
+	var lastErr, platformErr error
 	var scanData *cautils.ImageScanData
 
 	for _, creds := range origCreds {
@@ -2462,6 +2467,11 @@ func scanWithRegistryMapping(
 		if lastErr == nil {
 			return scanData, nil
 		}
+		// The registry let this credential read the image, so the failure of a later
+		// one must not hide that the platform is not available.
+		if platformErr == nil && isUnavailablePlatformError(lastErr) {
+			platformErr = lastErr
+		}
 
 		if len(registryMapping) > 0 && isResolutionError(lastErr) {
 			logger.L().Warning(fmt.Sprintf("Failed to scan image %s: %s. Trying registry mapping...", img, lastErr))
@@ -2471,12 +2481,12 @@ func scanWithRegistryMapping(
 				return nil, fmt.Errorf("scan failed for %s (%w) and failed to construct mapped image: %w", img, lastErr, mapErr)
 			}
 			if matched {
-				return scanMappedImage(ctx, svc, img, mappedImage, lastErr, credsList, vulnExceptions, sevExceptions, platform)
+				return scanMappedImage(ctx, svc, img, mappedImage, cmp.Or(platformErr, lastErr), credsList, vulnExceptions, sevExceptions, platform)
 			}
 		}
 	}
 
-	return nil, lastErr
+	return nil, cmp.Or(platformErr, lastErr)
 }
 
 func scanMappedImage(
