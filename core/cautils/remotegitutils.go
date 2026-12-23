@@ -66,6 +66,16 @@ func extractCommitSHA(gitURL giturl.IGitAPI) string {
 	return ""
 }
 
+// GitURLTag returns the tag named by a URL that marks its ref as a tag, such
+// as an Azure DevOps ?version=GT<tag> link, or "" for any other URL. IGitURL
+// has no tag getter, so the parsers that read tags expose it on their own.
+func GitURLTag(gitURL giturl.IGitAPI) string {
+	if tagged, ok := gitURL.(interface{ GetTag() string }); ok {
+		return tagged.GetTag()
+	}
+	return ""
+}
+
 // hashRepoURL returns a hex-encoded SHA-256 digest of the given repository URL.
 func hashRepoURL(repoURL string) string {
 	h := sha256.New()
@@ -73,13 +83,18 @@ func hashRepoURL(repoURL string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// repoBaseKey returns a hash key identifying the repository URL and branch or commit SHA.
+// repoBaseKey returns a hash key identifying the repository URL and branch, tag or commit SHA.
 func repoBaseKey(gitURL giturl.IGitAPI) string {
 	cloneURL := gitURL.GetHttpCloneURL()
 	if commitSHA := extractCommitSHA(gitURL); commitSHA != "" {
 		return hashRepoURL(cloneURL + "\x00" + commitSHA)
 	}
 	if gitURL.GetBranchName() == "" {
+		if tag := GitURLTag(gitURL); tag != "" {
+			// A branch may be named refs/tags/<tag>, and no ref name holds a
+			// NUL, so the extra field keeps tag keys apart from branch keys.
+			return hashRepoURL(cloneURL + "\x00tag\x00" + tag)
+		}
 		return hashRepoURL(cloneURL)
 	}
 	return hashRepoURL(cloneURL + "\x00" + gitURL.GetBranchName())
@@ -281,6 +296,9 @@ func executeClone(ctx context.Context, gitURL giturl.IGitAPI, cloneURL, commitSH
 		}
 		if gitURL.GetBranchName() != "" {
 			cloneOpts.ReferenceName = plumbing.NewBranchReferenceName(gitURL.GetBranchName())
+			cloneOpts.SingleBranch = true
+		} else if tag := GitURLTag(gitURL); tag != "" {
+			cloneOpts.ReferenceName = plumbing.NewTagReferenceName(tag)
 			cloneOpts.SingleBranch = true
 		}
 	}
