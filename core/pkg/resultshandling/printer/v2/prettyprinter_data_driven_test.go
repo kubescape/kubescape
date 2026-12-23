@@ -75,6 +75,18 @@ func TestSetMainPrinterSelectsScanSpecificImplementation(t *testing.T) {
 	}
 }
 
+func TestRepositoryLinkIsPrintedWithoutCredentials(t *testing.T) {
+	const link = "https://dummyuser:dummypassword@github.com/kubescape/repo/tree/main/deploy?token=dummytoken"
+	file, read := newDataDrivenPrettyPrinter(t)
+	pp := NewPrettyPrinter(false, "", false, "", cautils.ScanTypeRepo, []string{link, "charts/app"}, "", false, false)
+	pp.writer = file.writer
+	pp.printHeader(nil)
+
+	output := read()
+	assert.Contains(t, output, "'https://github.com/kubescape/repo/tree/main/deploy, charts/app'")
+	assert.NotContains(t, output, "dummy")
+}
+
 func TestPrintHeaderRendersScanContext(t *testing.T) {
 	tests := []struct {
 		name       string
