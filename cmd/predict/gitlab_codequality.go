@@ -61,15 +61,42 @@ func encodeGitLabCodeQualityIssues(w io.Writer, issues []pssCodeQualityIssue) er
 	return enc.Encode(issues)
 }
 
-// buildGitLabCodeQualityIssues emits one issue per PSS violation. The
-// fingerprint is keyed by the source element that produced the violation, so
-// changing an offending value (for example hostPort 80 -> 8080) keeps the same
-// fingerprint while adding, removing, or reordering distinct source elements is
-// visible to GitLab. Manifest line numbers are deliberately excluded so that
-// inserting, removing, or reordering documents does not rotate fingerprints.
+type violationGroupKey struct {
+	targetLevel    string
+	check          string
+	identity       string
+	container      string
+	containerType  string
+	filePath       string
+	violationLevel string
+	subject        string
+}
+
+type violationGroup struct {
+	identity    string
+	check       string
+	container   string
+	filePath    string
+	level       pss.Level
+	line        int
+	details     []string
+	seenDetails map[string]bool
+}
+
+// buildGitLabCodeQualityIssues emits one issue per distinct fingerprint identity
+// across all workload results. The fingerprint is keyed by the source element
+// that produced the violation, so changing an offending value (for example
+// hostPort 80 -> 8080) keeps the same fingerprint while adding, removing, or
+// reordering distinct source elements is visible to GitLab. Manifest line
+// numbers are deliberately excluded so that inserting, removing, or reordering
+// documents does not rotate fingerprints. GitLab deduplicates findings by
+// fingerprint alone, so repeated identical findings are coalesced and distinct
+// details sharing one fingerprint are combined into that issue rather than
+// aborting the report or hiding a violation.
 func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityIssue, error) {
-	issues := make([]pssCodeQualityIssue, 0)
 	targetLevel := result.TargetLevel.String()
+	order := make([]violationGroupKey, 0)
+	groups := make(map[violationGroupKey]*violationGroup)
 	var reportRoot string
 
 	for _, r := range result.FailingResults() {
@@ -91,59 +118,90 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 		if r.Source.Line > 0 {
 			line = r.Source.Line
 		}
+
 		for _, v := range r.Violations {
-			issues = append(issues, pssCodeQualityIssue{
-				Type:        gitLabCodeQualityType,
-				CheckName:   fmt.Sprintf("pss/%s/%s", targetLevel, v.Check),
-				Description: buildCodeQualityDescription(targetLevel, identity, v),
-				Content:     pssCodeQualityContent{Body: buildCodeQualityBody(targetLevel, identity, v)},
-				Categories:  []string{gitLabCodeQualityCategory},
-				Severity:    pssCodeQualitySeverity(v.Level),
-				Fingerprint: pssCodeQualityFingerprint(targetLevel, v.Check, identity, v.Container, v.ContainerType, filePath, v.Level.String(), v.Subject),
-				EngineName:  gitLabCodeQualityEngine,
-				Location: pssCodeQualityLocation{
-					Path:  filePath,
-					Lines: pssCodeQualityLines{Begin: line},
-				},
-			})
+			k := violationGroupKey{
+				targetLevel:    targetLevel,
+				check:          v.Check,
+				identity:       identity,
+				container:      v.Container,
+				containerType:  v.ContainerType,
+				filePath:       filePath,
+				violationLevel: v.Level.String(),
+				subject:        v.Subject,
+			}
+			g, ok := groups[k]
+			if !ok {
+				g = &violationGroup{
+					identity:    identity,
+					check:       v.Check,
+					container:   v.Container,
+					filePath:    filePath,
+					level:       v.Level,
+					line:        line,
+					seenDetails: make(map[string]bool),
+				}
+				groups[k] = g
+				order = append(order, k)
+			}
+			if line < g.line {
+				g.line = line
+			}
+			if !g.seenDetails[v.Description] {
+				g.seenDetails[v.Description] = true
+				g.details = append(g.details, v.Description)
+			}
 		}
 	}
 
-	// GitLab displays findings with identical fingerprints as one entry.
-	// Repeated workload records (or duplicated source elements) with matching
-	// identity and subject have no value-independent discriminator: line numbers
-	// rotate when documents are added, removed, or reordered, and a report-wide
-	// occurrence index reassigns surviving findings. Refuse to emit colliding
-	// findings instead of silently hiding a violation.
-	seen := make(map[string]string, len(issues))
-	for _, issue := range issues {
-		if first, ok := seen[issue.Fingerprint]; ok {
-			return nil, fmt.Errorf("gitlab-codequality format cannot distinguish findings %q and %q (%s at %s:%d): give repeated workload records distinct identities or name ambiguous ports so each finding has a stable subject", first, issue.Description, issue.CheckName, issue.Location.Path, issue.Location.Lines.Begin)
-		}
-		seen[issue.Fingerprint] = issue.Description
+	issues := make([]pssCodeQualityIssue, 0, len(order))
+	for _, k := range order {
+		g := groups[k]
+		issues = append(issues, pssCodeQualityIssue{
+			Type:        gitLabCodeQualityType,
+			CheckName:   fmt.Sprintf("pss/%s/%s", k.targetLevel, g.check),
+			Description: buildCodeQualityDescription(k.targetLevel, g.identity, g.check, g.container, g.details),
+			Content:     pssCodeQualityContent{Body: buildCodeQualityBody(k.targetLevel, g.identity, g.check, g.container, g.level, g.details)},
+			Categories:  []string{gitLabCodeQualityCategory},
+			Severity:    pssCodeQualitySeverity(g.level),
+			Fingerprint: pssCodeQualityFingerprint(k.targetLevel, k.check, k.identity, k.container, k.containerType, k.filePath, k.violationLevel, k.subject),
+			EngineName:  gitLabCodeQualityEngine,
+			Location: pssCodeQualityLocation{
+				Path:  g.filePath,
+				Lines: pssCodeQualityLines{Begin: g.line},
+			},
+		})
 	}
 
 	return issues, nil
 }
 
-func buildCodeQualityDescription(targetLevel, identity string, v pss.Violation) string {
-	if v.Container != "" {
-		return fmt.Sprintf("PSS %s (%s): %s (container %s) - %s", targetLevel, v.Check, identity, v.Container, v.Description)
+func buildCodeQualityDescription(targetLevel, identity, check, container string, details []string) string {
+	detail := strings.Join(details, "; ")
+	if container != "" {
+		return fmt.Sprintf("PSS %s (%s): %s (container %s) - %s", targetLevel, check, identity, container, detail)
 	}
-	return fmt.Sprintf("PSS %s (%s): %s - %s", targetLevel, v.Check, identity, v.Description)
+	return fmt.Sprintf("PSS %s (%s): %s - %s", targetLevel, check, identity, detail)
 }
 
-func buildCodeQualityBody(targetLevel, identity string, v pss.Violation) string {
+func buildCodeQualityBody(targetLevel, identity, check, container string, level pss.Level, details []string) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "**Workload:** `%s`\n\n", identity)
 	fmt.Fprintf(&sb, "**Target Level:** %s\n\n", targetLevel)
-	fmt.Fprintf(&sb, "**Violation Level:** %s\n\n", v.Level.String())
-	if v.Container != "" {
-		fmt.Fprintf(&sb, "**Container:** `%s`\n\n", v.Container)
+	fmt.Fprintf(&sb, "**Violation Level:** %s\n\n", level.String())
+	if container != "" {
+		fmt.Fprintf(&sb, "**Container:** `%s`\n\n", container)
 	}
-	fmt.Fprintf(&sb, "**Check:** %s\n\n", v.Check)
-	fmt.Fprintf(&sb, "**Details:** %s", v.Description)
-	return sb.String()
+	fmt.Fprintf(&sb, "**Check:** %s\n\n", check)
+	if len(details) == 1 {
+		fmt.Fprintf(&sb, "**Details:** %s", details[0])
+		return sb.String()
+	}
+	fmt.Fprintf(&sb, "**Details:**\n")
+	for _, d := range details {
+		fmt.Fprintf(&sb, "- %s\n", d)
+	}
+	return strings.TrimRight(sb.String(), "\n")
 }
 
 func pssCodeQualitySeverity(level pss.Level) string {
