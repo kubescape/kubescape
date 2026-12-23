@@ -79,3 +79,18 @@ func TestContextMetadataHasNoCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestIsInputHidden(t *testing.T) {
+	for input, want := range map[string]bool{ //nolint:gosec // G101: made-up credentials
+		"deploy/web.yaml": false,
+		"xxxxx":           false,
+		"https://dummyuser:dummypassword@github.com/kubescape/repo":           false,
+		"https://github.com/kubescape/repo/tree/main/@scope":                  false,
+		"https://dummyuser:12/dummy@github.com/kubescape/repo":                true,
+		"https://gitlab.example.com:8443/kubescape/repo?user=a@b&token=dummy": true,
+	} {
+		t.Run(input, func(t *testing.T) {
+			assert.Equal(t, want, IsInputHidden(DisplayInput(input)))
+		})
+	}
+}

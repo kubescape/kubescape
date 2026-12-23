@@ -7,6 +7,9 @@ import (
 	giturl "github.com/kubescape/go-git-url"
 )
 
+// hiddenInput takes the place of what DisplayInput can't tell from credentials.
+const hiddenInput = "xxxxx"
+
 // DisplayInput returns a scan input in the form to print, log or put in a
 // report. A repository URL can carry credentials, as user info or in its query
 // (GitHub adds ?token= to the raw links of private repositories). Neither is
@@ -21,8 +24,8 @@ func DisplayInput(input string) string {
 	}
 	rest := input[len(scheme):]
 	u, err := url.Parse(input)
-	_, gitErr := giturl.NewGitURL(input)
-	if err != nil || (hasHiddenHelmUserinfo(input, u) && (gitErr != nil || mayEndUserinfo(rest, u))) {
+	isRepo := isRepositoryURL(input)
+	if err != nil || (hasHiddenHelmUserinfo(input, u) && (!isRepo || mayEndUserinfo(rest, u))) {
 		at := strings.LastIndex(rest, "@")
 		if at < 0 {
 			return scheme + cutQuery(rest)
@@ -31,10 +34,10 @@ func DisplayInput(input string) string {
 		// '#' can be in the value of a parameter too: what follows is only
 		// printed if it is a repository.
 		before, after := rest[:at], cutQuery(rest[at+1:])
-		if _, err := giturl.NewGitURL(scheme + after); err != nil && strings.ContainsAny(before, "?#") {
-			return scheme + "xxxxx"
+		if strings.ContainsAny(before, "?#") && !isRepositoryURL(scheme+after) {
+			return scheme + hiddenInput
 		}
-		return scheme + "xxxxx@" + after
+		return scheme + hiddenInput + "@" + after
 	}
 
 	if u.User != nil && strings.EqualFold(u.Scheme, "ssh") {
@@ -47,13 +50,25 @@ func DisplayInput(input string) string {
 		// go-git-url reads the file or folder and the branch or tag of an Azure
 		// DevOps link from these.
 		name, _, _ := strings.Cut(param, "=")
-		if name, err := url.QueryUnescape(name); err == nil && gitErr == nil && (name == "path" || name == "version") {
+		if name, err := url.QueryUnescape(name); err == nil && isRepo && (name == "path" || name == "version") {
 			query = append(query, param)
 		}
 	}
 	u.RawQuery, u.ForceQuery = strings.Join(query, "&"), false
 	u.Fragment, u.RawFragment = "", ""
 	return u.String()
+}
+
+// isRepositoryURL reports whether go-git-url accepts a URL. Its GitLab parser
+// panics on a path that ends in "/-", after it accepted the host.
+func isRepositoryURL(input string) (accepted bool) {
+	defer func() {
+		if recover() != nil {
+			accepted = true
+		}
+	}()
+	_, err := giturl.NewGitURL(input)
+	return err == nil
 }
 
 // mayEndUserinfo reports whether an '@' after the host of a repository URL may
@@ -69,19 +84,22 @@ func mayEndUserinfo(rest string, u *url.URL) bool {
 		if rest[i] != '@' {
 			continue
 		}
-		after := rest[i+1:]
-		host, _, _ := strings.Cut(cutQuery(after), "/")
+		after := cutQuery(rest[i+1:])
+		host, _, _ := strings.Cut(after, "/")
+		// A folder can start with an '@', such as @scope. With user info before
+		// the host, that host may be the one of an email address, and the path a
+		// part of the password.
+		isFolder := rest[i-1] == '/' && u.User == nil && !strings.ContainsAny(rest[:i], "?#")
 		if hasPort {
-			// The port may be the start of a password. A folder such as @scope
-			// can't be a host.
-			if rest[i-1] != '/' || strings.Contains(host, ".") {
+			// The port may be the start of a password.
+			if !isFolder || strings.Contains(host, ".") {
 				return true
 			}
 			continue
 		}
 		// Without a port, only a second repository is a sign of user info:
 		// web@1.2.3 is a folder or a tag.
-		if _, err := giturl.NewGitURL("https://" + after); err == nil && strings.Contains(host, ".") {
+		if !isFolder && strings.Contains(host, ".") && isRepositoryURL("https://"+after) {
 			return true
 		}
 	}

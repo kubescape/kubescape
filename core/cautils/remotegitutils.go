@@ -531,6 +531,13 @@ func DisplayInputs(inputs []string) []string {
 	return display
 }
 
+// IsInputHidden reports whether DisplayInput left out more of an input than its
+// credentials. Such an input can be printed, but not scanned.
+func IsInputHidden(display string) bool {
+	_, rest, isURL := strings.Cut(display, "://")
+	return isURL && (rest == hiddenInput || strings.HasPrefix(rest, hiddenInput+"@"))
+}
+
 // CloneGitRepoContext clones a git repository using the provided context and optional depth.
 func CloneGitRepoContext(ctx context.Context, path *string, depthOpt ...int) (string, error) {
 	depth := DefaultGitCloneDepth

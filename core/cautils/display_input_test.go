@@ -27,6 +27,7 @@ func TestDisplayInput(t *testing.T) {
 		"https://gitlab.example.com:8443/kubescape/repo/-/tree/main/packages/@scope/a": "https://gitlab.example.com:8443/kubescape/repo/-/tree/main/packages/@scope/a",
 		"https://gitlab.com/kubescape/repo/-/tree/main/packages/@gitlab/ui":            "https://gitlab.com/kubescape/repo/-/tree/main/packages/@gitlab/ui",
 		"https://github.com/kubescape/repo/tree/@scope/web@1.2.3/charts":               "https://github.com/kubescape/repo/tree/@scope/web@1.2.3/charts",
+		"https://github.com/kubescape/repo/tree/main/@github.com/a/b":                  "https://github.com/kubescape/repo/tree/main/@github.com/a/b",
 
 		// Credentials are left out.
 		"https://dummyuser:dummypassword@github.com/kubescape/repo/tree/main/@scope":  "https://github.com/kubescape/repo/tree/main/@scope",
@@ -62,6 +63,8 @@ func TestDisplayInput(t *testing.T) {
 		"https://dummy@gitlab.com:12/dummy@gitlab/a/b":                          "https://xxxxx@gitlab/a/b",
 		"https://dummy@gitlab.com:12/dummy/@example.com/a/b":                    "https://xxxxx@example.com/a/b",
 		"https://dummy@gitlab.com:12/dummy@gitlab.com/a/b/-/tree/main/@scope/c": "https://xxxxx@scope/c",
+		"https://dummy@gitlab.com:12/dummy/@gitlab/a/b":                         "https://xxxxx@gitlab/a/b",
+		"https://dummy@gitlab.com/dummy/@github.com/a/b":                        "https://xxxxx@github.com/a/b",
 
 		// An '@' in the query can also be in a password.
 		"https://github.com/kubescape/repo?user=a@b&token=dummy":              "https://github.com/kubescape/repo",
@@ -70,7 +73,14 @@ func TestDisplayInput(t *testing.T) {
 		"https://gitlab.example.com:8443/kubescape/repo#token=dummy@dummy":    "https://xxxxx",
 		"https://example.com/a/b?user=a@b&token=dummy":                        "https://xxxxx",
 		"https://example.com/a/b?user=a@github.com/a/b&token=dummy":           "https://xxxxx@github.com/a/b",
+		"https://gitlab.example.com:8443/kubescape/repo?user=/@b&token=dummy": "https://xxxxx",
 		"https://dummyuser:12?dummy@example.com/a/b":                          "https://xxxxx",
+
+		// go-git-url panics on a GitLab link that ends in "/-".
+		"https://gitlab.com/kubescape/repo/-":                            "https://gitlab.com/kubescape/repo/-",
+		"https://github.com/kubescape/repo/tree/main/@gitlab.com/a/-":    "https://github.com/kubescape/repo/tree/main/@gitlab.com/a/-",
+		"https://github.com/kubescape/repo/tree/main/web@gitlab.com/a/-": "https://xxxxx@gitlab.com/a/-",
+		"https://example.com/a/b?user=a@gitlab.com/a/-":                  "https://xxxxx@gitlab.com/a/-",
 	} {
 		t.Run(input, func(t *testing.T) {
 			assert.Equal(t, want, DisplayInput(input))
