@@ -854,7 +854,7 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		}
 	}
 	terraformSourceToWorkloads, terraformSkips, terraformPathLocations, err := cautils.LoadResourcesFromTerraformWithLocations(ctx, path, pathFilter, filesDir)
-	allSkips = append(allSkips, terraformSkips...)
+	allSkips = cautils.DeduplicateSkippedManifests(append(allSkips, terraformSkips...))
 	if err != nil {
 		return "", nil, nil, allSkips, err
 	}

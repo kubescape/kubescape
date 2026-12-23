@@ -128,6 +128,7 @@ func TestFilesOfClonedRepositoryStayInTheClone(t *testing.T) {
 		t.Skip("creating symlinks needs extra rights on Windows")
 	}
 	const (
+		module    = "module \"%s\" {\n  source = \"../module\"\n}\n"
 		pod       = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: %s\n"
 		terraform = "resource \"kubernetes_manifest\" \"m\" {\n  manifest = {\n    apiVersion = \"v1\"\n    kind = \"Pod\"\n    metadata = { name = \"%s\" }\n  }\n}\n"
 	)
@@ -142,6 +143,13 @@ func TestFilesOfClonedRepositoryStayInTheClone(t *testing.T) {
 		require.NoError(t, os.Symlink("../shared/web.yaml", filepath.Join(dir, "deploy", "shared.yaml")))
 		require.NoError(t, os.Symlink("../../outside.yaml", filepath.Join(dir, "deploy", "outside.yaml")))
 		require.NoError(t, os.Symlink("../../outside.tf", filepath.Join(dir, "deploy", "outside.tf")))
+		require.NoError(t, os.Symlink("../../outside.tf", filepath.Join(dir, "deploy", "terraform.tfvars")))
+		// Two calls render the module, its file is reported once.
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "deploy", "envs"), 0o750))
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "deploy", "module"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "deploy", "envs", "main.tf"), []byte(fmt.Sprintf(module, "a")+fmt.Sprintf(module, "b")), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "deploy", "module", "main.tf"), fmt.Appendf(nil, terraform, "module-tf"), 0o600))
+		require.NoError(t, os.Symlink("../../../outside.tf", filepath.Join(dir, "deploy", "module", "outside.tf")))
 	})
 
 	for _, link := range []string{
@@ -162,15 +170,21 @@ func TestFilesOfClonedRepositoryStayInTheClone(t *testing.T) {
 			}
 			assert.True(t, names["shared"], "a symlink in the clone must still be read")
 			assert.True(t, names["inside-tf"])
+			assert.True(t, names["module-tf"])
 			assert.False(t, names["outside"])
 			assert.False(t, names["outside-tf"])
 			for _, source := range sources {
 				assert.False(t, filepath.IsAbs(source.RelativePath), source.RelativePath)
 			}
 
-			require.Len(t, skipped, 1)
-			assert.Equal(t, "outside.yaml", filepath.Base(skipped[0].Path))
-			assert.Contains(t, skipped[0].Reason, "escapes")
+			var files []string
+			for _, skip := range skipped {
+				file, err := filepath.Rel(cautils.GetClonedPath(link), skip.Path)
+				require.NoError(t, err)
+				files = append(files, filepath.ToSlash(file))
+				assert.Contains(t, skip.Reason, "escapes")
+			}
+			assert.ElementsMatch(t, []string{"deploy/outside.yaml", "deploy/outside.tf", "deploy/terraform.tfvars", "deploy/module/outside.tf"}, files)
 		})
 	}
 }

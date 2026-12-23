@@ -19,21 +19,22 @@ func DisplayInput(input string) string {
 	if scheme == "" || isWindowsDriveScheme(strings.TrimSuffix(scheme, "://")) {
 		return input
 	}
+	rest := input[len(scheme):]
 	u, err := url.Parse(input)
 	_, gitErr := giturl.NewGitURL(input)
-	// A raw '#', '?' or '/' in a password ends the host early. The user name is
-	// then taken for the host, and the password for its port and path. A
-	// repository URL without a port can't be such a case: its '@' is in the path,
-	// as in /tree/main/packages/@scope.
-	if err != nil || (hasHiddenHelmUserinfo(input, u) && (gitErr != nil || strings.Contains(u.Host, ":"))) {
-		rest := input[len(scheme):]
-		if at := strings.LastIndex(rest, "@"); at >= 0 {
-			// The part that is left out may also be a host and a path.
-			rest = "xxxxx" + rest[at:]
+	if err != nil || (hasHiddenHelmUserinfo(input, u) && (gitErr != nil || mayEndUserinfo(rest, u))) {
+		at := strings.LastIndex(rest, "@")
+		if at < 0 {
+			return scheme + cutQuery(rest)
 		}
-		rest, _, _ = strings.Cut(rest, "?")
-		rest, _, _ = strings.Cut(rest, "#")
-		return scheme + rest
+		// What is left out may also be a host and a path. An '@' after a '?' or
+		// '#' can be in the value of a parameter too: what follows is only
+		// printed if it is a repository.
+		before, after := rest[:at], cutQuery(rest[at+1:])
+		if _, err := giturl.NewGitURL(scheme + after); err != nil && strings.ContainsAny(before, "?#") {
+			return scheme + "xxxxx"
+		}
+		return scheme + "xxxxx@" + after
 	}
 
 	if u.User != nil && strings.EqualFold(u.Scheme, "ssh") {
@@ -53,4 +54,45 @@ func DisplayInput(input string) string {
 	u.RawQuery, u.ForceQuery = strings.Join(query, "&"), false
 	u.Fragment, u.RawFragment = "", ""
 	return u.String()
+}
+
+// mayEndUserinfo reports whether an '@' after the host of a repository URL may
+// be the end of the user info. A raw '/', '?' or '#' in a password ends the host
+// early: the user name is then taken for the host, and the password for its port
+// and path. rest is the URL without its scheme.
+func mayEndUserinfo(rest string, u *url.URL) bool {
+	if !strings.Contains(u.Hostname(), ".") || strings.HasSuffix(u.Host, ":") {
+		return true // a user name, such as gitlab-ci-token
+	}
+	hasPort := strings.Contains(u.Host, ":")
+	for i := strings.IndexAny(rest, "/?#"); i >= 0 && i < len(rest); i++ {
+		if rest[i] != '@' {
+			continue
+		}
+		after := rest[i+1:]
+		host, _, _ := strings.Cut(cutQuery(after), "/")
+		if hasPort {
+			// The port may be the start of a password. A folder such as @scope
+			// can't be a host.
+			if rest[i-1] != '/' || strings.Contains(host, ".") {
+				return true
+			}
+			continue
+		}
+		// Without a port, only a second repository is a sign of user info:
+		// web@1.2.3 is a folder or a tag.
+		if _, err := giturl.NewGitURL("https://" + after); err == nil && strings.Contains(host, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+// cutQuery returns the part of a URL before its query and fragment. A '&'
+// ends it as well, for a URL that starts in the middle of a query.
+func cutQuery(rest string) string {
+	if end := strings.IndexAny(rest, "?#&"); end >= 0 {
+		return rest[:end]
+	}
+	return rest
 }
