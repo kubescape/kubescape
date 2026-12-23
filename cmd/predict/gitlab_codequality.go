@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	gitLabCodeQualityEngine   = "kubescape"
+	gitLabCodeQualityEngine   = pss.GitLabReportEngine
 	gitLabCodeQualityCategory = "Security"
 	gitLabCodeQualityType     = "issue"
 )
@@ -89,7 +89,7 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 		for _, v := range r.Violations {
 			issues = append(issues, pssCodeQualityIssue{
 				Type:        gitLabCodeQualityType,
-				CheckName:   fmt.Sprintf("pss/%s/%s", targetLevel, v.Check),
+				CheckName:   fmt.Sprintf("%s%s/%s", pss.GitLabReportCheckPrefix, targetLevel, v.Check),
 				Description: buildCodeQualityDescription(targetLevel, identity, v),
 				Content:     pssCodeQualityContent{Body: buildCodeQualityBody(targetLevel, identity, v)},
 				Categories:  []string{gitLabCodeQualityCategory},
