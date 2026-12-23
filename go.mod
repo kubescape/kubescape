@@ -95,6 +95,7 @@ require (
 	github.com/sylabs/sif/v2 v2.24.2
 	github.com/valyala/fastjson v1.6.10
 	github.com/wagoodman/go-progress v0.0.0-20260303201901-10176f79b2c0
+	github.com/yuin/goldmark v1.4.13
 	github.com/zclconf/go-cty v1.20.0
 	github.com/zclconf/go-cty-yaml v1.2.0
 	go.lsp.dev/jsonrpc2 v1.0.1
