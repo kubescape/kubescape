@@ -2,6 +2,7 @@ package fixhandler
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,46 +39,60 @@ spec:
 	named := strings.Replace(job, "%s", "name: backup", 1)
 	const privileged = "spec.template.spec.containers[0].securityContext.privileged"
 
-	ctx := context.Background()
-	dir := t.TempDir()
-	path := writeManifest(t, dir, "jobs.yaml", generated+"---\n"+named)
-	loaded, _, err := cautils.LoadResourcesFromFiles(ctx, path, dir, nil)
-	require.NoError(t, err)
-	require.Len(t, loaded[path], 2)
+	// The unnamed Job comes first, then second, so that the document index it
+	// is reported at is checked at a value other than 0.
+	for _, unnamedIndex := range []int{0, 1} {
+		t.Run(fmt.Sprintf("unnamed Job at document %d", unnamedIndex), func(t *testing.T) {
+			documents := []string{generated, named}
+			if unnamedIndex == 1 {
+				documents = []string{named, generated}
+			}
+			namedIndex := 1 - unnamedIndex
 
-	var resources []reporthandling.Resource
-	var results []resourcesresults.Result
-	for _, workload := range loaded[path] {
-		resource := reporthandling.NewResource(workload.GetObject())
-		resource.Source = &reporthandling.Source{Path: dir, RelativePath: "jobs.yaml", FileType: reporthandling.SourceTypeYaml}
-		resources = append(resources, *resource)
-		results = append(results, resourcesresults.Result{
-			ResourceID:         resource.GetID(),
-			AssociatedControls: []resourcesresults.ResourceAssociatedControl{failedControl("C-0016", "privileged", failedRuleWithFix(privileged, "false"))},
+			ctx := context.Background()
+			dir := t.TempDir()
+			path := writeManifest(t, dir, "jobs.yaml", strings.Join(documents, "---\n"))
+			loaded, _, err := cautils.LoadResourcesFromFiles(ctx, path, dir, nil)
+			require.NoError(t, err)
+			require.Len(t, loaded[path], 2)
+
+			var resources []reporthandling.Resource
+			var results []resourcesresults.Result
+			for _, workload := range loaded[path] {
+				resource := reporthandling.NewResource(workload.GetObject())
+				resource.Source = &reporthandling.Source{Path: dir, RelativePath: "jobs.yaml", FileType: reporthandling.SourceTypeYaml}
+				resources = append(resources, *resource)
+				results = append(results, resourcesresults.Result{
+					ResourceID:         resource.GetID(),
+					AssociatedControls: []resourcesresults.ResourceAssociatedControl{failedControl("C-0016", "privileged", failedRuleWithFix(privileged, "false"))},
+				})
+			}
+			require.Equal(t, "", resources[unnamedIndex].GetName(), "the loader scans a generateName-only manifest under an empty name")
+			require.Equal(t, "backup", resources[namedIndex].GetName())
+
+			h := newHandlerForResources(dir, results, resources, true)
+			fixes := h.PrepareResourcesToFix(ctx)
+			require.Len(t, fixes, 1, "only the named Job can be fixed")
+			assert.Equal(t, "backup", fixes[0].Resource.GetName())
+			assert.Equal(t, namedIndex, fixes[0].DocumentIndex)
+
+			unfixed := h.UnfixedControls()
+			require.Len(t, unfixed, 1)
+			assert.Equal(t, "C-0016", unfixed[0].ControlID)
+			assert.Equal(t, "Job", unfixed[0].ResourceKind)
+			assert.Equal(t, unnamedIndex, unfixed[0].DocumentIndex, "the unnamed Job is reported at its own document")
+			assert.Equal(t, noNameSkipReason, unfixed[0].Reason)
+
+			count, errs := h.ApplyChanges(ctx, fixes)
+			require.Empty(t, errs)
+			require.Equal(t, 1, count)
+
+			written := strings.Split(fileContentOf(t, path), "---\n")
+			require.Len(t, written, 2)
+			assert.Equal(t, generated, written[unnamedIndex], "the generateName-only Job is left as it was")
+			assert.Contains(t, written[namedIndex], "privileged: false", "the named Job is fixed")
 		})
 	}
-	require.Equal(t, "", resources[0].GetName(), "the loader scans a generateName-only manifest under an empty name")
-	require.Equal(t, "backup", resources[1].GetName())
-
-	h := newHandlerForResources(dir, results, resources, true)
-	fixes := h.PrepareResourcesToFix(ctx)
-	require.Len(t, fixes, 1, "only the named Job can be fixed")
-	assert.Equal(t, "backup", fixes[0].Resource.GetName())
-
-	unfixed := h.UnfixedControls()
-	require.Len(t, unfixed, 1)
-	assert.Equal(t, "C-0016", unfixed[0].ControlID)
-	assert.Equal(t, "Job", unfixed[0].ResourceKind)
-	assert.Equal(t, noNameSkipReason, unfixed[0].Reason)
-
-	count, errs := h.ApplyChanges(ctx, fixes)
-	require.Empty(t, errs)
-	require.Equal(t, 1, count)
-
-	documents := strings.Split(fileContentOf(t, path), "---\n")
-	require.Len(t, documents, 2)
-	assert.Equal(t, generated, documents[0], "the generateName-only Job is left as it was")
-	assert.Contains(t, documents[1], "privileged: false", "the named Job is fixed")
 }
 
 // A Kustomize patch target without a name matches every object of its kind in

@@ -954,8 +954,12 @@ func (h *FixHandler) resolveResourceSource(ctx context.Context, resourceObj *rep
 	// A manifest with only metadata.generateName is scanned under an empty
 	// name. The editor verifies every fix of a file by name before writing any,
 	// so letting this one in would block the fixes of the named resources
-	// beside it. It is declined here instead, on its own.
+	// beside it. It is declined here instead, on its own, at the document it
+	// was scanned from.
 	if resourceObj.GetName() == "" {
+		if _, idx, err := h.getFilePathAndIndex(src.reportedPath); err == nil {
+			src.documentIndex = idx
+		}
 		src.skipReason = noNameSkipReason
 		return src
 	}
