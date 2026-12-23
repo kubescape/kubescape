@@ -122,6 +122,50 @@ resource "kubernetes_manifest" "settings" {
 	assert.Equal(t, []string{"kubernetes_manifest.settings"}, skips[0].Resources)
 }
 
+// A module is rendered once for each call. The report must not list it once for
+// each call as well, since every entry lowers the coverage score.
+func TestLoadResourcesFromTerraform_ModuleCalledTwiceIsReportedOnce(t *testing.T) {
+	dir := resolvedTempDir(t)
+	for _, folder := range []string{"app", "one", "two", "three"} {
+		require.NoError(t, os.Mkdir(filepath.Join(dir, folder), 0o750))
+	}
+	writeTerraformFiles(t, dir, map[string]string{
+		"one/main.tf":   "module \"first\" {\n  source = \"../app\"\n  name = \"one\"\n  a = 1\n}\n",
+		"two/main.tf":   "module \"second\" {\n  source = \"../app\"\n  name = \"two\"\n  a = 1\n  b = 1\n}\n",
+		"three/main.tf": "module \"third\" {\n  source = \"../app\"\n  name = \"three\"\n}\n",
+		"app/main.tf": `
+variable "name" {}
+variable "a" { default = 0 }
+variable "b" { default = 0 }
+
+resource "kubernetes_manifest" "plain" {
+  manifest = { apiVersion = "v1", kind = "ConfigMap", metadata = { name = var.name } }
+}
+
+resource "kubernetes_manifest" "a" {
+  manifest = [{ apiVersion = "v1", kind = "ConfigMap", metadata = { name = "${var.name}-a" } }, "text"][var.a]
+}
+
+resource "kubernetes_manifest" "b" {
+  manifest = [{ apiVersion = "v1", kind = "ConfigMap", metadata = { name = "${var.name}-b" } }, "text"][var.b]
+}
+`,
+	})
+
+	logs := captureFilterWarnings(t)
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"one", "one-b", "three", "three-a", "three-b", "two"}, sortedNames(workloadsByName(t, workloads)))
+	require.Len(t, skips, 1)
+	assert.Equal(t, filepath.Join(dir, "app"), skips[0].Path)
+	assert.ElementsMatch(t, []string{"kubernetes_manifest.a", "kubernetes_manifest.b"}, skips[0].Resources)
+	assert.Contains(t, skips[0].Reason, "2 Terraform resource(s) not scanned because their manifest is not a valid Kubernetes object")
+	// Only the logs tell the calls apart.
+	assert.Contains(t, logs(), "first")
+	assert.Contains(t, logs(), "second")
+	assert.NotContains(t, logs(), "third")
+}
+
 func TestLoadResourcesFromTerraform_InvalidAndUnresolvedResourcesAreReportedApart(t *testing.T) {
 	dir := resolvedTempDir(t)
 	writeTerraformFiles(t, dir, map[string]string{"main.tf": terraformPlainManifest + `
