@@ -531,10 +531,21 @@ type argState struct {
 	// groupedFlags are those password flags of the clients seen so far
 	// that their getopt also reads within a group of options.
 	groupedFlags []passwordFlag
-	// git is set once the command names git, and named when its first word
-	// is not an option, so a -c value is read as git's or as a script. Args
-	// that start with an option are run by the image's entrypoint.
+	// git is set when the command names git outside a known wrapper's opaque
+	// option or positional operand, and stays set conservatively through
+	// ambiguous/unknown wrappers and shell-named Git aliases so Git -c headers
+	// are never left unmasked. named is set when a command name was seen rather
+	// than args starting with an option (an image entrypoint).
 	git, named bool
+	// Wrapper option/positional-operand tracking so required operands of known
+	// wrappers (e.g. "env -u git", "sudo -u git", "timeout 30 ...",
+	// "chroot /git ...") stay opaque and preserve wrapper provenance into the
+	// wrapped command, while env -S / --split-string expands its command string.
+	activeWrapper  string
+	wrapperValue   bool
+	wrapperOptsEnd bool
+	wrapperPosArgs int
+	envSplitNext   bool
 	// lftpScript is set while reading the commands given to lftp -c or -e,
 	// where open -u takes user,password like lftp -u does. It lasts across
 	// the commands of the script.
@@ -674,7 +685,402 @@ var wrapperCommands = map[string]struct{}{
 	"xargs": {},
 }
 
+// wrapperOptionSpec describes the short/long options and required positional
+// operands of a known command wrapper. shortValueOpts and longValueOpts list
+// options that always consume the next separate word as an opaque operand.
+// shortOptValueOpts lists short options whose optional operand is attached to
+// the same flag token (such as xargs -e[eof], -i[replace], -l[lines]), so
+// scanning must stop once one is seen rather than misreading the attached
+// operand characters as further flags. positionalArgs is the number of
+// required positional operands consumed before the wrapped command (such as
+// timeout's DURATION or chroot's NEWROOT). Optional attached-only long flags
+// (env --ignore-signal, xargs --replace) and env -S/--split-string are omitted
+// from longValueOpts/shortValueOpts.
+type wrapperOptionSpec struct {
+	shortValueOpts     string
+	shortOptValueOpts  string
+	longValueOpts      map[string]struct{}
+	acceptsAssignments bool
+	positionalArgs     int
+}
+
+var knownWrapperValueOpts = map[string]wrapperOptionSpec{
+	"env": {
+		shortValueOpts: "uCa",
+		longValueOpts: map[string]struct{}{
+			"--unset": {}, "--chdir": {}, "--argv0": {},
+		},
+		acceptsAssignments: true,
+	},
+	"sudo": {
+		shortValueOpts: "CDRTUacghprtu",
+		longValueOpts: map[string]struct{}{
+			"--user": {}, "--group": {}, "--host": {}, "--prompt": {},
+			"--chdir": {}, "--chroot": {}, "--close-from": {}, "--command-timeout": {},
+			"--login-class": {}, "--other-user": {}, "--role": {}, "--type": {},
+		},
+		acceptsAssignments: true,
+	},
+	"exec": {
+		shortValueOpts: "a",
+	},
+	"nice": {
+		shortValueOpts: "n",
+		longValueOpts:  map[string]struct{}{"--adjustment": {}},
+	},
+	"nohup": {},
+	"xargs": {
+		shortValueOpts:    "EILPRSadns",
+		shortOptValueOpts: "eil",
+		longValueOpts: map[string]struct{}{
+			"--arg-file": {}, "--delimiter": {}, "--max-args": {},
+			"--max-procs": {}, "--max-chars": {}, "--process-slot-var": {},
+		},
+	},
+	"sshpass": {
+		shortValueOpts: "fdpP",
+	},
+	"timeout": {
+		shortValueOpts: "ks",
+		longValueOpts:  map[string]struct{}{"--kill-after": {}, "--signal": {}},
+		positionalArgs: 1,
+	},
+	"time": {
+		shortValueOpts: "of",
+		longValueOpts:  map[string]struct{}{"--output": {}, "--format": {}},
+	},
+	"stdbuf": {
+		shortValueOpts: "ioe",
+		longValueOpts:  map[string]struct{}{"--input": {}, "--output": {}, "--error": {}},
+	},
+	"chroot": {
+		longValueOpts:  map[string]struct{}{"--userspec": {}, "--groups": {}},
+		positionalArgs: 1,
+	},
+}
+
+func wrapperTakesNextValue(spec wrapperOptionSpec, word string) bool {
+	if !strings.HasPrefix(word, "-") || word == "-" || word == "--" {
+		return false
+	}
+	if strings.HasPrefix(word, "--") {
+		if strings.Contains(word, "=") {
+			return false
+		}
+		_, ok := spec.longValueOpts[word]
+		return ok
+	}
+	for i := 1; i < len(word); i++ {
+		if strings.IndexByte(spec.shortOptValueOpts, word[i]) >= 0 {
+			return false
+		}
+		if strings.IndexByte(spec.shortValueOpts, word[i]) >= 0 {
+			return i == len(word)-1
+		}
+	}
+	return false
+}
+
+// envSplitWords splits an env -S / --split-string payload on unquoted
+// whitespace and unquoted GNU env \_ argument separators (GNU env -S does not
+// treat ;, & or | as command separators). It also honors GNU env's unquoted \c
+// terminator and unquoted word-start # comments, treats \' and \\ as escape
+// pairs inside single quotes, and keeps double-quoted \_ within the same word.
+func envSplitWords(payload string) [][2]int {
+	var spans [][2]int
+	start := -1
+	var quote byte
+	for i := 0; i < len(payload); i++ {
+		c := payload[i]
+		switch {
+		case quote == '\'':
+			if c == '\\' && i+1 < len(payload) && (payload[i+1] == '\'' || payload[i+1] == '\\') {
+				i++
+				continue
+			}
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\':
+			if quote == 0 && i+1 < len(payload) {
+				switch payload[i+1] {
+				case '_':
+					if start >= 0 {
+						spans = append(spans, [2]int{start, i})
+						start = -1
+					}
+					i++
+					continue
+				case 'c':
+					if start >= 0 {
+						spans = append(spans, [2]int{start, i})
+					}
+					return spans
+				}
+			}
+			if start < 0 {
+				start = i
+			}
+			i++
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			}
+		case c == '#' && start < 0:
+			return spans
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			if start >= 0 {
+				spans = append(spans, [2]int{start, i})
+				start = -1
+			}
+		default:
+			if start < 0 {
+				start = i
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+			}
+		}
+	}
+	if start >= 0 {
+		spans = append(spans, [2]int{start, len(payload)})
+	}
+	return spans
+}
+
+// envSplitUnquote unquotes a single word from an env -S / --split-string
+// payload, matching GNU env's single-quoted \' / \\ escapes, double-quoted \_
+// space escape, and control-character escapes (\f, \n, \r, \t, \v) outside
+// single quotes.
+func envSplitUnquote(word string) string {
+	var b strings.Builder
+	var quote byte
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		switch {
+		case quote == '\'':
+			if c == '\\' && i+1 < len(word) && (word[i+1] == '\'' || word[i+1] == '\\') {
+				i++
+				b.WriteByte(word[i])
+				continue
+			}
+			if c == '\'' {
+				quote = 0
+				continue
+			}
+		case c == '\\' && i+1 < len(word):
+			i++
+			c = word[i]
+			switch c {
+			case '_':
+				if quote == '"' {
+					c = ' '
+				}
+			case 'f':
+				c = '\f'
+			case 'n':
+				c = '\n'
+			case 'r':
+				c = '\r'
+			case 't':
+				c = '\t'
+			case 'v':
+				c = '\v'
+			}
+		case c == '"' || c == '\'':
+			switch quote {
+			case c:
+				quote = 0
+				continue
+			case 0:
+				quote = c
+				continue
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// redactEnvSplitPayload redacts the words of an env -S / --split-string payload
+// using env's whitespace-only splitting rules so characters such as ';' inside
+// an escaped header value stay part of one argument and are masked completely.
+func redactEnvSplitPayload(payload string, depth int) string {
+	if !redactionWithinLimits(payload, depth) {
+		return redactedValue
+	}
+	payload = redactURLPasswords(payload)
+	var b strings.Builder
+	last := 0
+	// The outer env word already named the command, so the payload starts
+	// inside env's wrapper state.
+	state := argState{activeWrapper: "env", named: true, started: true, depth: depth}
+	for _, span := range envSplitWords(payload) {
+		original := envSplitUnquote(payload[span[0]:span[1]])
+		raw := redactJSONSecrets(payload[span[0]:span[1]])
+		word := envSplitUnquote(raw)
+		redacted := raw
+		var masked string
+		switch {
+		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
+			masked = redactedValue
+		case state.pendingScript:
+			masked = state.redactScriptArg(word)
+		case state.pendingUser != "":
+			masked = state.redactUserValue(word)
+		case state.pendingCookie:
+			masked = state.redactCookie(word)
+		case state.pendingProxy:
+			masked = redactProxy(state.redactToolArg(word))
+		default:
+			if split, ok := state.redactEnvSplitArg(word); ok {
+				masked = split
+			} else {
+				masked = state.redactToolArg(word)
+			}
+		}
+		if masked != word {
+			redacted = masked
+			if masked != redactedValue && isQuoted(raw) {
+				redacted = raw[:1] + masked + raw[:1]
+			}
+		}
+		state.next(original)
+		b.WriteString(payload[last:span[0]])
+		b.WriteString(redacted)
+		last = span[1]
+	}
+	b.WriteString(payload[last:])
+	return b.String()
+}
+
+// redactEnvSplitArg redacts word when it carries an env -S / --split-string
+// payload (either as the separate next word or attached to -S / --split-string=).
+func (s *argState) redactEnvSplitArg(word string) (string, bool) {
+	if s.envSplitNext {
+		return redactEnvSplitPayload(word, s.depth+1), true
+	}
+	if s.activeWrapper == "env" && !s.wrapperValue && !s.wrapperOptsEnd {
+		if attached, nextWord, ok := envSplitArg(word); ok && !nextWord {
+			prefix := word[:len(word)-len(attached)]
+			return prefix + redactEnvSplitPayload(attached, s.depth+1), true
+		}
+	}
+	return "", false
+}
+
+// envSplitArg reports whether word is env's -S / --split-string option,
+// returning any attached payload or nextWord=true when the payload is in the
+// next argv element.
+func envSplitArg(word string) (attached string, nextWord bool, ok bool) {
+	switch {
+	case word == "-S" || word == "--split-string":
+		return "", true, true
+	case strings.HasPrefix(word, "--split-string="):
+		return word[len("--split-string="):], false, true
+	case len(word) >= 2 && word[0] == '-' && word[1] != '-':
+		for i := 1; i < len(word); i++ {
+			c := word[i]
+			if c == 'S' {
+				if i == len(word)-1 {
+					return "", true, true
+				}
+				return word[i+1:], false, true
+			}
+			if strings.IndexByte(knownWrapperValueOpts["env"].shortValueOpts, c) >= 0 {
+				return "", false, false
+			}
+		}
+	}
+	return "", false, false
+}
+
+func (s *argState) advanceCommand(word, name string, assignment bool) {
+	if s.wrapperValue {
+		s.wrapperValue = false
+		return
+	}
+	fromWrapper := false
+	if s.activeWrapper != "" {
+		spec := knownWrapperValueOpts[s.activeWrapper]
+		if !s.wrapperOptsEnd {
+			if word == "--" {
+				s.wrapperOptsEnd = true
+				return
+			}
+			if strings.HasPrefix(word, "-") {
+				if wrapperTakesNextValue(spec, word) {
+					s.wrapperValue = true
+				}
+				return
+			}
+		}
+		if assignment && spec.acceptsAssignments {
+			s.wrapperOptsEnd = true
+			return
+		}
+		if s.wrapperPosArgs > 0 {
+			s.wrapperPosArgs--
+			s.wrapperOptsEnd = true
+			return
+		}
+		fromWrapper = true
+		s.activeWrapper = ""
+		s.wrapperOptsEnd = false
+	}
+
+	if assignment {
+		return
+	}
+	if !s.started {
+		s.named = !strings.HasPrefix(word, "-")
+	}
+	if strings.HasPrefix(word, "-") {
+		return
+	}
+
+	cmdName := name
+	if !s.started {
+		cmdName = strings.TrimLeft(name, "({")
+	}
+	switch {
+	case cmdName == "git":
+		s.git = true
+	case !s.git && (!s.started || fromWrapper):
+		if spec, ok := knownWrapperValueOpts[cmdName]; ok {
+			s.activeWrapper = cmdName
+			s.wrapperPosArgs = spec.positionalArgs
+		}
+	}
+}
+
 func (s *argState) next(word string) {
+	s.nextWithSplit(word, s.depth)
+}
+
+func (s *argState) nextWithSplit(word string, splitDepth int) {
+	if s.envSplitNext {
+		s.envSplitNext = false
+		if splitDepth < maxRedactionDepth {
+			for _, span := range envSplitWords(word) {
+				s.nextWithSplit(envSplitUnquote(word[span[0]:span[1]]), splitDepth+1)
+			}
+			return
+		}
+	}
+	if splitDepth < maxRedactionDepth && s.activeWrapper == "env" && !s.wrapperValue && !s.wrapperOptsEnd {
+		if attached, nextWord, ok := envSplitArg(word); ok {
+			if nextWord {
+				s.envSplitNext = true
+				return
+			}
+			for _, span := range envSplitWords(attached) {
+				s.nextWithSplit(envSplitUnquote(attached[span[0]:span[1]]), splitDepth+1)
+			}
+			return
+		}
+	}
+
 	assignment := isAssignment(word)
 	afterWrapper := s.afterWrapper
 	s.afterWrapper = false
@@ -692,6 +1098,12 @@ func (s *argState) next(word string) {
 	s.runValue = s.registry && !runValue && takesRunValue(word)
 	entrypointValue := s.entrypointValue
 	s.entrypointValue = s.runValue && word == "--entrypoint"
+	// A lone ( or { opens a shell or lftp command group, as in ( git -c ... )
+	// or { git -c ...; }, so the word after it still names the command.
+	shellGroup := !s.started && (word == "(" || word == "{" || (s.lftpScript && word != "" && strings.Trim(word, "(") == ""))
+	if !shellGroup {
+		s.advanceCommand(word, word[strings.LastIndex(word, "/")+1:], assignment)
+	}
 	// The value of an sshpass option, as the password in sshpass -p mysql,
 	// names no client.
 	if !assignment && !s.sshpassValue {
@@ -706,10 +1118,6 @@ func (s *argState) next(word string) {
 			// the first word of a command names it: in echo open -u a,b,
 			// open is text.
 			name, lftpCommandName = lftpCommand(strings.TrimLeft(name, "("))
-		}
-		s.git = s.git || name == "git"
-		if !s.started {
-			s.named = !strings.HasPrefix(word, "-")
 		}
 		switch name {
 		case "open", "connect":
@@ -789,10 +1197,7 @@ func (s *argState) next(word string) {
 	if !assignment && base == "sshpass" {
 		s.sshpassOptions = true
 	}
-	// A lone ( opens a group of lftp commands, as in ( open -u ... ), so
-	// the word after it still names the command.
-	lftpGroup := s.lftpScript && !s.started && word != "" && strings.Trim(word, "(") == ""
-	s.started = !lftpGroup && (s.started || strings.HasPrefix(word, "-") || !assignment)
+	s.started = !shellGroup && (s.started || strings.HasPrefix(word, "-") || !assignment)
 	_, clientPassword := s.passwordFlags[word]
 	for _, pf := range s.groupedFlags {
 		if attached, ok := getoptValue(word, pf.options, pf.flag[1]); ok && attached == "" {
@@ -1241,7 +1646,11 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		case state.pendingProxy:
 			masked = redactProxy(state.redactToolArg(word))
 		default:
-			masked = state.redactToolArg(word)
+			if split, ok := state.redactEnvSplitArg(word); ok {
+				masked = split
+			} else {
+				masked = state.redactToolArg(word)
+			}
 		}
 		if masked != word {
 			redacted = masked
@@ -1792,7 +2201,11 @@ func redactCommandLine(parts ...[]string) {
 			case state.pendingProxy:
 				argv[i] = redactProxy(state.redactToolArg(arg))
 			default:
-				argv[i] = state.redactToolArg(arg)
+				if split, ok := state.redactEnvSplitArg(arg); ok {
+					argv[i] = split
+				} else {
+					argv[i] = state.redactToolArg(arg)
+				}
 			}
 			state.next(arg)
 		}
