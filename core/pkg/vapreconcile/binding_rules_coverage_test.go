@@ -202,10 +202,13 @@ func TestCoverageBindingRulesScope(t *testing.T) {
 		{name: "namespaced scope does not cover a cluster role", rule: resourceRule("rbac.authorization.k8s.io", "v1", "clusterroles", namespaced),
 			resource: rulesClusterRol, reason: "binding resourceRules/excludeResourceRules do not match the resource"},
 		{name: "cluster scope covers a namespace", rule: resourceRule("", "v1", "namespaces", cluster), resource: rulesNamespace, covered: true},
-		{name: "an unknown kind's scope leaves a scoped rule uncertain", rule: resourceRule("example.com", "v1", "widgets", namespaced),
+		// "*" names every resource, so only the unknown scope is in doubt here.
+		{name: "an unknown kind's scope leaves a scoped rule uncertain", rule: resourceRule("example.com", "v1", "*", namespaced),
 			resource: crd, reason: "binding resource rules could not be evaluated: "},
-		{name: "an unscoped rule needs no scope for an unknown kind", rule: resourceRule("example.com", "v1", "widgets", nil),
+		{name: "an unscoped rule needs no scope for an unknown kind", rule: resourceRule("example.com", "v1", "*", nil),
 			resource: crd, covered: true},
+		{name: "an unknown kind's name leaves a named rule uncertain", rule: resourceRule("example.com", "v1", "widgets", nil),
+			resource: crd, reason: "binding resource rules could not be evaluated: "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			binding := bindingWithMatchResources("b", map[string]any{"matchPolicy": "Exact", "resourceRules": []any{tc.rule}})
@@ -358,7 +361,8 @@ func TestCoverageAgreesWithCELBindingScopeOnGeneratedBindings(t *testing.T) {
 
 // Coverage matches rules against the collected object itself, so a CRD's
 // declared plural reaches the rule even though the kind cannot be guessed to
-// it.
+// it. The annotation is the object's own claim, so a rule that names it leaves
+// the resource uncertain rather than covered.
 func TestCollectedCoverageResourcesCarryTheObjectForRules(t *testing.T) {
 	wl := workloadinterface.NewWorkloadObj(map[string]any{
 		"apiVersion": "example.com/v1",
@@ -384,7 +388,8 @@ func TestCollectedCoverageResourcesCarryTheObjectForRules(t *testing.T) {
 
 	octopi := bindingWithMatchResources("b", map[string]any{"matchPolicy": "Exact", "resourceRules": []any{resourceRule("example.com", "v1", "octopi", nil)}})
 	got := rulesCoverage(t, []unstructured.Unstructured{octopi}, collected, nil)
-	assert.True(t, got.Covered, "the annotated plural must reach the rule: %s", got.Reason)
+	assert.False(t, got.Covered)
+	assert.Contains(t, got.Reason, "could not be evaluated", "the annotated plural must reach the rule")
 
 	// Without the object the plural can only be guessed, and the guess misses.
 	identityOnly := collected
