@@ -6,9 +6,10 @@ import "strings"
 var NativeFrameworks = []string{"allcontrols", "nsa", "mitre"}
 
 // IsAllFrameworks reports whether name is the "all" keyword that selects every
-// framework. Case is ignored, as it is when framework names are matched.
+// framework. Case and surrounding spaces are ignored, as they are when framework
+// names are turned into policy identifiers.
 func IsAllFrameworks(name string) bool {
-	return strings.EqualFold(name, "all")
+	return strings.EqualFold(strings.TrimSpace(name), "all")
 }
 
 // SecurityViewFrameworks identifies the frameworks the default security view of
