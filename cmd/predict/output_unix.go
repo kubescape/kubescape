@@ -12,6 +12,10 @@ type predictOutputTarget struct {
 	info os.FileInfo
 }
 
+func samePredictOutputTarget(a, b predictOutputTarget) bool {
+	return a.info != nil && b.info != nil && os.SameFile(a.info, b.info)
+}
+
 func capturePredictOutputTarget(path string) (predictOutputTarget, bool, error) {
 	info, err := os.Lstat(path)
 	if err != nil {

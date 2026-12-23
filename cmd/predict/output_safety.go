@@ -12,21 +12,32 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 )
 
+type predictOutputPreflight struct {
+	hasSnapshot bool
+	existed     bool
+	target      predictOutputTarget
+}
+
 // validatePSSOutput protects every local manifest, not just workloads retained
 // after namespace/kind filtering. The parser has finished reading by the time
 // writeOutput truncates its destination, so an alias otherwise destroys input
 // without making the prediction fail.
 func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
+	_, err := validatePSSOutputWithPreflight(output, paths, stdin)
+	return err
+}
+
+func validatePSSOutputWithPreflight(output string, paths []string, stdin io.Reader) (predictOutputPreflight, error) {
 	output = strings.TrimSpace(output)
 	if output == "" {
-		return nil
+		return predictOutputPreflight{}, nil
 	}
-	destination, err := statPSSOutputDestination(output)
+	effectiveOutput, destination, err := resolvePSSOutputTarget(output)
 	if isNotExistError(err) {
-		return nil
+		return predictOutputPreflight{hasSnapshot: true, existed: false}, nil
 	}
 	if err != nil {
-		return fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
+		return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
 	}
 	check := func(source string, info os.FileInfo) error {
 		if os.SameFile(destination, info) {
@@ -43,27 +54,27 @@ func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
 			if file, ok := input.(*os.File); ok {
 				info, err := file.Stat()
 				if err != nil {
-					return fmt.Errorf("cannot inspect PSS stdin: %w", err)
+					return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS stdin: %w", err)
 				}
 				if err := check("stdin", info); err != nil {
-					return err
+					return predictOutputPreflight{}, err
 				}
 			}
 			continue
 		}
 		info, err := os.Stat(path)
 		if err != nil {
-			return fmt.Errorf("cannot inspect PSS input %q: %w", path, err)
+			return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS input %q: %w", path, err)
 		}
 		if !info.IsDir() {
 			if err := check(path, info); err != nil {
-				return err
+				return predictOutputPreflight{}, err
 			}
 			continue
 		}
 		entries, err := os.ReadDir(path)
 		if err != nil {
-			return fmt.Errorf("cannot inspect PSS input directory %q: %w", path, err)
+			return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS input directory %q: %w", path, err)
 		}
 		for _, entry := range entries {
 			if entry.IsDir() {
@@ -77,12 +88,32 @@ func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
 			source := filepath.Join(path, entry.Name())
 			info, err := os.Stat(source)
 			if err != nil {
-				return fmt.Errorf("cannot inspect PSS input %q: %w", source, err)
+				return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS input %q: %w", source, err)
 			}
 			if err := check(source, info); err != nil && !pss.IsJSONReportFile(source) {
-				return err
+				return predictOutputPreflight{}, err
 			}
 		}
+	}
+	target, existed, err := capturePredictOutputTarget(effectiveOutput)
+	if err != nil {
+		return predictOutputPreflight{}, err
+	}
+	return predictOutputPreflight{hasSnapshot: true, existed: existed, target: target}, nil
+}
+
+func verifyPredictOutputPreflight(outputFile string, preflight predictOutputPreflight, target predictOutputTarget, existed bool) error {
+	if !preflight.hasSnapshot {
+		return nil
+	}
+	if !preflight.existed {
+		if existed {
+			return fmt.Errorf("refusing to overwrite output path %q created after preflight", outputFile)
+		}
+		return nil
+	}
+	if !existed || !samePredictOutputTarget(preflight.target, target) {
+		return fmt.Errorf("refusing to write output to changed path %q", outputFile)
 	}
 	return nil
 }
@@ -93,15 +124,21 @@ func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
 // direct os.Stat fails with ENOENT even though MkdirAll + open will resolve the
 // traversal onto an existing file (such as an input manifest).
 func statPSSOutputDestination(output string) (os.FileInfo, error) {
+	_, info, err := resolvePSSOutputTarget(output)
+	return info, err
+}
+
+func resolvePSSOutputTarget(output string) (string, os.FileInfo, error) {
 	info, err := os.Stat(output)
 	if !isNotExistError(err) {
-		return info, err
+		return output, info, err
 	}
 	resolved, err := resolveEffectivePSSOutputPath(output)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	return os.Stat(resolved)
+	info, err = os.Stat(resolved)
+	return resolved, info, err
 }
 
 func resolveEffectivePSSOutputPath(output string) (string, error) {

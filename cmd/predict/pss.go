@@ -205,6 +205,7 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 	}
 
 	var result pss.NamespaceResult
+	var preflight predictOutputPreflight
 
 	if isClusterMode {
 		if flags.namespace == "" && !flags.allNamespaces {
@@ -242,7 +243,9 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 			}
 		}
 	} else {
-		if err := validatePSSOutput(flags.output, args, flags.stdin); err != nil {
+		var err error
+		preflight, err = validatePSSOutputWithPreflight(flags.output, args, flags.stdin)
+		if err != nil {
 			return err
 		}
 		workloads, skipped, err := parseLocalInputs(flags.stdin, args)
@@ -286,7 +289,7 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 	}
 
 	// Write output
-	if err := writeOutput(result, formatLower, flags.output, flags.verbose, flags.stdout); err != nil {
+	if err := writeOutputWithPreflight(result, formatLower, flags.output, preflight, flags.verbose, flags.stdout); err != nil {
 		return err
 	}
 

@@ -19,6 +19,10 @@ type predictOutputTarget struct {
 	fileID       [16]byte
 }
 
+func samePredictOutputTarget(a, b predictOutputTarget) bool {
+	return a == b
+}
+
 type winPredictFileIDInfo struct {
 	VolumeSerialNumber uint64
 	FileID             [16]byte
