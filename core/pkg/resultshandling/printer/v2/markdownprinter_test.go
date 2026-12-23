@@ -515,8 +515,8 @@ func TestMdEscapeCell(t *testing.T) {
 		want  string
 	}{
 		{"normal", "normal"},
-		{"with|pipe", "with\\|pipe"},
-		{"multi|pipe|in|cell", "multi\\|pipe\\|in\\|cell"},
+		{"with|pipe", "with&#124;pipe"},
+		{"multi|pipe|in|cell", "multi&#124;pipe&#124;in&#124;cell"},
 		{"", ""},
 		{"no special chars", "no special chars"},
 		{"with\x00null", "withnull"},
@@ -532,10 +532,10 @@ func TestMdEscapeCell(t *testing.T) {
 		{"team<b>a</b>", "team&lt;b&gt;a&lt;/b&gt;"},
 		{"a&b", "a&amp;b"},
 		{"already&lt;encoded", "already&amp;lt;encoded"},
-		{`back\slash`, `back\\slash`},
-		{`a\<b>`, `a\\&lt;b&gt;`},
-		{`a\|b`, `a\\\|b`},
-		{"<!--", "&lt;!--"},
+		{`back\slash`, `back&#92;slash`},
+		{`a\<b>`, `a&#92;&lt;b&gt;`},
+		{`a\|b`, `a&#92;&#124;b`},
+		{"<!--", "&lt;&#33;--"},
 	}
 
 	for _, tc := range cases {
@@ -556,10 +556,10 @@ func TestMdEscapeCell_Backticks(t *testing.T) {
 	}{
 		{"code span with ampersand", "Check `a&b`", "Check &#96;a&amp;b&#96;"},
 		{"single backtick", "a`b", "a&#96;b"},
-		{"backslash before backtick", "a\\`b", `a\\&#96;b`},
-		{"backslash before ampersand", `a\&b`, `a\\&amp;b`},
-		{"backslash before less-than", `a\<b`, `a\\&lt;b`},
-		{"backslash before pipe", `a\|b`, `a\\\|b`},
+		{"backslash before backtick", "a\\`b", `a&#92;&#96;b`},
+		{"backslash before ampersand", `a\&b`, `a&#92;&amp;b`},
+		{"backslash before less-than", `a\<b`, `a&#92;&lt;b`},
+		{"backslash before pipe", `a\|b`, `a&#92;&#124;b`},
 		{"plain text", "Privileged container", "Privileged container"},
 		{"HTML", "<b>x</b>", "&lt;b&gt;x&lt;/b&gt;"},
 	}
@@ -665,7 +665,7 @@ func TestMarkdownPrinter_ActionPrint_ResourceNameWithPipe(t *testing.T) {
 
 	out := mdRunActionPrint(t, session)
 
-	assert.Contains(t, out, "my\\|deployment", "pipe in resource name must be escaped")
+	assert.Contains(t, out, "my&#124;deployment", "pipe in resource name must be escaped")
 }
 
 func TestMarkdownPrinter_ActionPrint_ImageScanReport(t *testing.T) {
@@ -765,7 +765,7 @@ func TestMarkdownPrinter_ActionPrint_ImageScanEscapesTableCells(t *testing.T) {
 	out := mdRunImageActionPrint(t, imageScanData)
 
 	assert.Contains(t, out, "`registry.example.com/app\\|with-pipe:v1 [linux/amd64]`")
-	assert.Contains(t, out, "| High | CVE-2026-PIPE |  | N/A | pkg\\|name | 1\\|2 | 3\\|4 | `registry.example.com/app\\|with-pipe:v1 [linux/amd64]` |")
+	assert.Contains(t, out, "| High | CVE-2026-PIPE |  | N/A | pkg&#124;name | 1&#124;2 | 3&#124;4 | `registry.example.com/app\\|with-pipe:v1 [linux/amd64]` |")
 }
 
 func TestMdWriteImageSeveritySummarySortsBySeverity(t *testing.T) {
@@ -1014,7 +1014,7 @@ func TestMdEscapeCell_NeutralizesLineBreaks(t *testing.T) {
 		{
 			name:  "escapes pipe character",
 			input: "foo|bar",
-			want:  "foo\\|bar",
+			want:  "foo&#124;bar",
 		},
 		{
 			name:  "neutralizes CRLF into space",
@@ -1034,7 +1034,7 @@ func TestMdEscapeCell_NeutralizesLineBreaks(t *testing.T) {
 		{
 			name:  "neutralizes combination of pipes and newlines with surrounding whitespace",
 			input: "  prefix|middle\r\n## Heading\n[link](https://evil.com)  ",
-			want:  "prefix\\|middle ## Heading [link](https://evil.com)",
+			want:  "prefix&#124;middle ## Heading &#91;link&#93;(https://evil.com)",
 		},
 	}
 
@@ -1077,8 +1077,8 @@ func TestMarkdownPrinter_ActionPrint_NeutralizesNewlinesInTableCells(t *testing.
 
 	// Verify that table cells do not break out into newlines
 	assert.NotContains(t, out, "\n## Injected Heading\n", "newline injection must not produce a freestanding heading")
-	assert.Contains(t, out, "nginx  ## Injected Heading [Malicious](https://example.com)", "newlines within resource name must be collapsed into spaces")
-	assert.Contains(t, out, "Deployment \\| evil \\| evil \\|", "pipe characters and newlines within kind must be safely escaped")
+	assert.Contains(t, out, "nginx  ## Injected Heading &#91;Malicious&#93;(https://example.com)", "newlines within resource name must be collapsed into spaces")
+	assert.Contains(t, out, "Deployment &#124; evil &#124; evil &#124;", "pipe characters and newlines within kind must be safely escaped")
 	assert.Contains(t, out, "default injected-ns", "CRLF in namespace must be collapsed into space")
 }
 
@@ -1110,8 +1110,8 @@ func TestMarkdownPrinter_ActionPrint_NeutralizesNewlinesInControlIDs(t *testing.
 
 	assert.NotContains(t, out, "C-0099\r\n")
 	assert.NotContains(t, out, "C-0088\r\n")
-	assert.Contains(t, out, "C-0099 \\| evil \\|")
-	assert.Contains(t, out, "C-0088 \\| leaked")
+	assert.Contains(t, out, "C-0099 &#124; evil &#124;")
+	assert.Contains(t, out, "C-0088 &#124; leaked")
 }
 
 func TestMarkdownPrinter_ActionPrint_ImageScanBacktickAndControlSanitization(t *testing.T) {
@@ -1182,7 +1182,7 @@ func TestMarkdownPrinter_ActionPrint_FailedControlHeadingPreservesPipeInControlI
 	assert.NotContains(t, out, "### Custom Control — Critical (`C-0099\\|local`)")
 
 	// Summary table cell must still escape pipe to preserve table structure
-	assert.Contains(t, out, "| Critical | Custom Control | C-0099\\|local |")
+	assert.Contains(t, out, "| Critical | Custom Control | C-0099&#124;local |")
 }
 
 func TestMarkdownActionPrint_NilWriterReturnsError(t *testing.T) {

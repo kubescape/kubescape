@@ -512,19 +512,26 @@ func sanitizeText(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// mdCellReplacer escapes pipes and backslashes, and encodes "&", "<" and ">",
-// so that names from scanned files are shown as text and not read as HTML. A
-// backslash is escaped too, or one in front of "&lt;" would turn it into the
-// text "&lt;". A backtick is encoded as well: a pair of them would make a code
-// span, which shows "&amp;" as it is written. It is an entity, not "\`",
-// because a backslash before it in the text would cancel that escape.
+// mdCellReplacer encodes every character that can start inline Markdown or
+// HTML as a character reference, so that names from scanned files are shown
+// as text: no code span, emphasis, strikethrough, link, image, autolink or
+// HTML tag can form, and a pipe cannot end a table cell. A character
+// reference is always shown as the character it stands for, so a backslash
+// in the text cannot cancel it the way it would cancel a "\" escape. The
+// replacer makes a single pass, so the "&" it writes is not encoded again.
 var mdCellReplacer = strings.NewReplacer(
-	`\`, `\\`,
-	"|", `\|`,
-	"&", "&amp;",
+	`\`, "&#92;",
+	"`", "&#96;",
+	"*", "&#42;",
+	"_", "&#95;",
+	"[", "&#91;",
+	"]", "&#93;",
+	"!", "&#33;",
+	"~", "&#126;",
 	"<", "&lt;",
 	">", "&gt;",
-	"`", "&#96;",
+	"&", "&amp;",
+	"|", "&#124;",
 )
 
 // mdEscapeCell neutralizes pipe delimiters, line breaks (\r\n, \n, \r) and
