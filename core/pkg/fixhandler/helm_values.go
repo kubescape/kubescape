@@ -606,7 +606,13 @@ func verifyTemplateInputsEstablished(s HelmFixSuggestion, overridden map[string]
 	if s.TemplateFile == "" || s.ChartPath == "" {
 		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(s.ChartPath, filepath.FromSlash(s.TemplateFile)))
+	root, err := os.OpenRoot(s.ChartPath)
+	if err != nil {
+		return fmt.Errorf("failed to open Helm chart %q to establish the scan-time inputs: %w", s.ChartPath, err)
+	}
+	defer root.Close()
+	relTemplate := filepath.FromSlash(s.TemplateFile)
+	raw, err := readRegularFileFromRoot(root, relTemplate, filepath.Join(s.ChartPath, relTemplate))
 	if err != nil {
 		return fmt.Errorf("failed to read Helm template %q to establish the scan-time inputs: %w", s.TemplateFile, err)
 	}
