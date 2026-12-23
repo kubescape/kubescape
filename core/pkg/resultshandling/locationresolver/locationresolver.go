@@ -21,6 +21,7 @@ import (
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
+	"go.yaml.in/yaml/v4"
 )
 
 const (
@@ -397,6 +398,56 @@ func mappingValue(mapping *yqlib.CandidateNode, key string) *yqlib.CandidateNode
 	return nil
 }
 
+// aliasBoundary follows segments from root and returns the node where the path
+// leaves the nodes written for root: an alias, or a mapping whose key only
+// comes from a "<<" merge. The rest of the path is written under the anchor,
+// for another object, so its line would be that object's; and yq, following
+// the path there, would add the missing nodes to the anchor. It returns nil if
+// the path stays in root's own nodes or a segment is missing.
+func aliasBoundary(root *yqlib.CandidateNode, segments []pathparse.Segment) *yqlib.CandidateNode {
+	node := root
+	for _, segment := range segments {
+		if node.Kind == yqlib.AliasNode {
+			return node
+		}
+		if node.Kind != yqlib.MappingNode {
+			return nil
+		}
+		value := ownMappingValue(node, segment.Key)
+		if value == nil {
+			if mappingValue(node, segment.Key) != nil {
+				return node
+			}
+			return nil
+		}
+		node = value
+		if segment.Index >= 0 {
+			if node.Kind == yqlib.AliasNode {
+				return node
+			}
+			if node.Kind != yqlib.SequenceNode || segment.Index >= len(node.Content) {
+				return nil
+			}
+			node = node.Content[segment.Index]
+		}
+	}
+	if node.Kind == yqlib.AliasNode {
+		return node
+	}
+	return nil
+}
+
+// ownMappingValue returns the value of key among the mapping's own keys, not
+// the ones merged into it, or nil.
+func ownMappingValue(mapping *yqlib.CandidateNode, key string) *yqlib.CandidateNode {
+	for k := 0; k+1 < len(mapping.Content); k += 2 {
+		if name := mapping.Content[k]; name.Value == key && !(name.Value == "<<" && name.Tag == "!!merge") {
+			return mapping.Content[k+1]
+		}
+	}
+	return nil
+}
+
 // unalias returns the node an alias stands for, or node itself.
 func unalias(node *yqlib.CandidateNode) *yqlib.CandidateNode {
 	if node != nil && node.Kind == yqlib.AliasNode && node.Alias != nil {
@@ -439,6 +490,9 @@ func (l *PathLocationResolver) resolveIn(path string, root *yqlib.CandidateNode)
 	segments, err := pathparse.ParsePath(path)
 	if err != nil {
 		return Location{}, err
+	}
+	if boundary := aliasBoundary(root, segments); boundary != nil {
+		return Location{Line: boundary.Line, Column: boundary.Column}, nil
 	}
 
 	// Walking up drops a parsed segment rather than trimming text off the
@@ -584,10 +638,42 @@ func (l *PathLocationResolver) RawDocument(docIndex int) (map[string]any, error)
 	return doc, nil
 }
 
+// decodeCandidateNode decodes node into out, with its aliases and merges
+// resolved as the loader resolves them.
 func decodeCandidateNode(node *yqlib.CandidateNode, out any) error {
 	yamlNode, err := node.MarshalYAML()
 	if err != nil {
 		return err
 	}
+	// MarshalYAML converts an alias without the node it stands for, and
+	// decoding such an alias dereferences nil.
+	if err := linkAliases(yamlNode, map[string]*yaml.Node{}); err != nil {
+		return err
+	}
 	return yamlNode.Decode(out)
+}
+
+// linkAliases points each alias under node at the node of the latest anchor of
+// its name before it, as YAML resolves an alias. The anchor is looked up by
+// name in node itself, not through the yqlib alias: in a copy of a document,
+// that alias still points into the original, which resolving paths may have
+// changed.
+func linkAliases(node *yaml.Node, anchors map[string]*yaml.Node) error {
+	if node.Kind == yaml.AliasNode {
+		target, ok := anchors[node.Value]
+		if !ok {
+			return fmt.Errorf("line %d: alias %q has no anchor before it", node.Line, node.Value)
+		}
+		node.Alias = target
+		return nil
+	}
+	if node.Anchor != "" {
+		anchors[node.Anchor] = node
+	}
+	for _, child := range node.Content {
+		if err := linkAliases(child, anchors); err != nil {
+			return err
+		}
+	}
+	return nil
 }

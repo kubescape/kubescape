@@ -16,6 +16,7 @@ import (
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func onlineBoutiquePath() string {
@@ -724,4 +725,169 @@ func encodeUTF16(text string, order binary.AppendByteOrder, bom string) string {
 		out = order.AppendUint16(out, unit)
 	}
 	return string(out)
+}
+
+// aliasedDeployment anchors its container as &base and reuses it as the init
+// container: privileged is on line 14, and the init container is the alias on
+// line 16.
+const aliasedDeployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - &base
+        name: app
+        image: nginx:1
+        securityContext:
+          privileged: true
+      initContainers:
+      - *base
+`
+
+// mergedDeployment merges the anchored container into the init container,
+// which sets its own name on line 17.
+const mergedDeployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - &base
+        name: app
+        image: nginx:1
+        securityContext:
+          privileged: true
+      initContainers:
+      - <<: *base
+        name: init
+`
+
+// metadataAliasDeployment uses an alias inside metadata, which the identity
+// index decodes.
+const metadataAliasDeployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: &name demo
+  namespace: default
+  labels:
+    app: *name
+spec:
+  template:
+    spec:
+      containers:
+      - name: app
+        image: nginx:1
+`
+
+const plainConfigMap = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: settings
+  namespace: default
+data:
+  key: value
+`
+
+// decodedAsYAML decodes one document with yaml.v3, which resolves aliases and
+// merges as the loader does.
+func decodedAsYAML(t *testing.T, document string) map[string]any {
+	t.Helper()
+	var doc map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(document), &doc))
+	return doc
+}
+
+// yqlib converts an alias to a yaml node without its anchor, and decoding that
+// node panicked: RawDocument and the identity index decode every document. The
+// aliases are now resolved, so a document with anchors decodes as it reads.
+func TestRawDocumentAndFindDocumentIndexWithAliases(t *testing.T) {
+	tests := []struct {
+		name      string
+		documents []string
+	}{
+		{name: "a container reused with an alias", documents: []string{aliasedDeployment}},
+		{name: "a container merged with <<", documents: []string{mergedDeployment}},
+		{name: "an alias inside metadata", documents: []string{metadataAliasDeployment}},
+		{name: "aliases only in the second document", documents: []string{plainConfigMap, aliasedDeployment}},
+		{name: "aliases only in the first document", documents: []string{mergedDeployment, plainConfigMap}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := newResolverFor(t, strings.Join(tt.documents, "---\n"))
+			for i, document := range tt.documents {
+				want := decodedAsYAML(t, document)
+				metadata := want["metadata"].(map[string]any)
+
+				var index int
+				var found bool
+				require.NotPanics(t, func() {
+					index, found = resolver.FindDocumentIndex(want["kind"].(string), metadata["name"].(string), metadata["namespace"].(string))
+				})
+				require.True(t, found)
+				assert.Equal(t, i, index)
+
+				var got map[string]any
+				var err error
+				require.NotPanics(t, func() { got, err = resolver.RawDocument(i) })
+				require.NoError(t, err)
+				assert.Equal(t, want, got)
+			}
+		})
+	}
+}
+
+// RawDocument reads a copy of the document once a path was resolved in it.
+// The copy's aliases still point into the document yq walked, so they must
+// resolve within the copy.
+func TestRawDocumentWithAliasesAfterResolvingAMissingPath(t *testing.T) {
+	resolver := newResolverFor(t, mergedDeployment)
+
+	_, err := resolver.ResolveDocumentLocation("spec.template.spec.containers[0].securityContext.runAsNonRoot", 0)
+	require.NoError(t, err)
+
+	var got map[string]any
+	require.NotPanics(t, func() { got, err = resolver.RawDocument(0) })
+	require.NoError(t, err)
+	assert.Equal(t, decodedAsYAML(t, mergedDeployment), got)
+}
+
+// A field the init container takes from an anchor, through an alias or a
+// merge, is written under the other container. It resolves to the init
+// container's own node, never to the other container's line.
+func TestResolveLocationDoesNotFollowAnAliasIntoAnotherContainer(t *testing.T) {
+	tests := []struct {
+		name     string
+		manifest string
+		doc      int
+		path     string
+		wantLine int
+	}{
+		{name: "the anchored container's own field", manifest: aliasedDeployment, path: "spec.template.spec.containers[0].securityContext.privileged", wantLine: 14},
+		{name: "a field through the alias", manifest: aliasedDeployment, path: "spec.template.spec.initContainers[0].securityContext.privileged", wantLine: 16},
+		{name: "the alias itself", manifest: aliasedDeployment, path: "spec.template.spec.initContainers[0]", wantLine: 16},
+		{name: "a field missing behind the alias", manifest: aliasedDeployment, path: "spec.template.spec.initContainers[0].securityContext.runAsNonRoot", wantLine: 16},
+		{name: "a field through the merge", manifest: mergedDeployment, path: "spec.template.spec.initContainers[0].securityContext.privileged", wantLine: 16},
+		{name: "a field the merging container sets", manifest: mergedDeployment, path: "spec.template.spec.initContainers[0].name", wantLine: 17},
+		{name: "the anchored container in the merge file", manifest: mergedDeployment, path: "spec.template.spec.containers[0].securityContext.privileged", wantLine: 14},
+		{name: "a field in the second document after aliases in the first", manifest: aliasedDeployment + "---\n" + plainConfigMap, doc: 1, path: "data.key", wantLine: 24},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := newResolverFor(t, tt.manifest)
+			location, err := resolver.ResolveDocumentLocation(tt.path, tt.doc)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLine, location.Line)
+
+			location, err = resolver.ResolveLocation(tt.path, tt.doc)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLine, location.Line)
+		})
+	}
 }

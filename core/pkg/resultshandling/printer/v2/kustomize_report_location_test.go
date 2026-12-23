@@ -13,6 +13,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 // kustomizeBaseManifest is the base file of a Kustomize resource. The overlay
@@ -121,4 +122,175 @@ func TestResolveFixLocationOfAResourceWithoutASourceDocument(t *testing.T) {
 
 	location := resolveFixLocation(session, resolver, controlWithFixPath("C-0034", "spec.template.spec.automountServiceAccountToken", "false"), resourceID)
 	assert.Equal(t, 1, location.Line)
+}
+
+// aliasedOriginManifest anchors its container as &base and reuses it as the
+// init container: privileged is on line 14, and the init container is the
+// alias on line 16.
+const aliasedOriginManifest = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - &base
+        name: app
+        image: nginx:1
+        securityContext:
+          privileged: true
+      initContainers:
+      - *base
+`
+
+// mergedOriginManifest merges the anchored container into the init container,
+// which sets its own name on line 17.
+const mergedOriginManifest = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - &base
+        name: app
+        image: nginx:1
+        securityContext:
+          privileged: true
+      initContainers:
+      - <<: *base
+        name: init
+`
+
+// originConfigMap is a document without aliases, 7 lines long.
+const originConfigMap = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: settings
+  namespace: default
+data:
+  key: value
+`
+
+// renderedFrom decodes the Deployment document as Kustomize and Helm render it:
+// with its aliases and merges resolved.
+func renderedFrom(t *testing.T, document string) map[string]any {
+	t.Helper()
+	var rendered map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(document), &rendered))
+	return rendered
+}
+
+// originLocationSession is kustomizeLocationSession for any origin file,
+// file type and rendered Deployment.
+func originLocationSession(t *testing.T, fileType, fileContent string, rendered map[string]any) (*cautils.OPASessionObj, *locationresolver.PathLocationResolver, string) {
+	t.Helper()
+	root := t.TempDir()
+	path := filepath.Join(root, "base", "deploy.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte(fileContent), 0o600))
+
+	object := objectsenvelopes.NewObject(rendered)
+	resourceID := object.GetID()
+
+	session := cautils.NewOPASessionObjMock()
+	session.ResourceSource = map[string]reporthandling.Source{resourceID: {
+		Path:                   root,
+		RelativePath:           "base/deploy.yaml",
+		FileType:               fileType,
+		KustomizeDirectoryName: filepath.Join(root, "overlay"),
+	}}
+	session.AllResources[resourceID] = object
+
+	resolver, err := locationresolver.NewPathLocationResolver(path)
+	require.NoError(t, err)
+	return session, resolver, resourceID
+}
+
+// An origin file that reuses a container with a YAML alias made resolving a
+// finding's line panic, which aborted the SARIF, GitLab and GitHub Actions
+// reports. A field the init container takes from the anchor gets the line of
+// the init container itself, not the other container's line.
+func TestResolveFixLocationWithAliasesInTheOriginFile(t *testing.T) {
+	const (
+		containerPath = "spec.template.spec.containers[0].securityContext.privileged"
+		initPath      = "spec.template.spec.initContainers[0].securityContext.privileged"
+	)
+	tests := []struct {
+		name      string
+		file      string
+		document  string
+		path      string
+		wantLine  int
+		emptyPath bool
+	}{
+		{name: "the anchored container", file: aliasedOriginManifest, document: aliasedOriginManifest, path: containerPath, wantLine: 14},
+		{name: "the container reused with an alias", file: aliasedOriginManifest, document: aliasedOriginManifest, path: initPath, wantLine: 16},
+		{name: "a control without a path", file: aliasedOriginManifest, document: aliasedOriginManifest, emptyPath: true, wantLine: 2},
+		{name: "the container merged with <<", file: mergedOriginManifest, document: mergedOriginManifest, path: initPath, wantLine: 16},
+		{name: "a field the merging container sets", file: mergedOriginManifest, document: mergedOriginManifest, path: "spec.template.spec.initContainers[0].name", wantLine: 17},
+		{name: "aliases in the second document only", file: originConfigMap + "---\n" + aliasedOriginManifest, document: aliasedOriginManifest, path: initPath, wantLine: 24},
+		{name: "the anchored container in the second document", file: originConfigMap + "---\n" + aliasedOriginManifest, document: aliasedOriginManifest, path: containerPath, wantLine: 22},
+		{name: "aliases in the first document of two", file: mergedOriginManifest + "---\n" + originConfigMap, document: mergedOriginManifest, path: initPath, wantLine: 16},
+	}
+	for _, fileType := range []string{reporthandling.SourceTypeKustomizeDirectory, reporthandling.SourceTypeHelmChart} {
+		for _, tt := range tests {
+			t.Run(fileType+"/"+tt.name, func(t *testing.T) {
+				session, resolver, resourceID := originLocationSession(t, fileType, tt.file, renderedFrom(t, tt.document))
+				control := &resourcesresults.ResourceAssociatedControl{ControlID: "C-0057"}
+				if !tt.emptyPath {
+					control = controlWithFixPath("C-0057", tt.path, "false")
+				}
+
+				var location locationresolver.Location
+				require.NotPanics(t, func() { location = resolveFixLocation(session, resolver, control, resourceID) })
+				assert.Equal(t, tt.wantLine, location.Line)
+			})
+		}
+	}
+}
+
+// The pretty printer resolves evidence lines in the origin file the same way,
+// and already panicked on an alias there.
+func TestResourceTableWithAliasesInTheOriginFile(t *testing.T) {
+	paths := []armotypes.PosturePaths{
+		{DeletePath: "spec.template.spec.containers[0].securityContext.privileged"},
+		{DeletePath: "spec.template.spec.initContainers[0].securityContext.privileged"},
+	}
+	tests := []struct {
+		name     string
+		manifest string
+		want     []string
+	}{
+		{name: "alias", manifest: aliasedOriginManifest, want: []string{
+			"spec.template.spec.containers[0].securityContext.privileged (current: true) (app) (line 14)",
+			"spec.template.spec.initContainers[0].securityContext.privileged (current: true) (app) (line 16)",
+		}},
+		{name: "merge", manifest: mergedOriginManifest, want: []string{
+			"spec.template.spec.containers[0].securityContext.privileged (current: true) (app) (line 14)",
+			"spec.template.spec.initContainers[0].securityContext.privileged (current: true) (init) (line 16)",
+		}},
+	}
+	for _, fileType := range []string{reporthandling.SourceTypeKustomizeDirectory, reporthandling.SourceTypeHelmChart} {
+		for _, tt := range tests {
+			t.Run(fileType+"/"+tt.name, func(t *testing.T) {
+				session := kustomizeTestSession(t, tt.manifest, renderedFrom(t, tt.manifest), paths)
+				resourceID := "apps/v1/default/Deployment/demo"
+				source := session.ResourceSource[resourceID]
+				source.FileType = fileType
+				session.ResourceSource[resourceID] = source
+
+				var out string
+				require.NotPanics(t, func() { out = renderResourceTable(t, session, true) })
+				for _, want := range tt.want {
+					assert.Contains(t, out, want)
+				}
+				assert.NotContains(t, out, "initContainers[0].securityContext.privileged (current: true) (app) (line 14)")
+			})
+		}
+	}
 }
