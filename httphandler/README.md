@@ -307,7 +307,7 @@ These examples send a service-account token in `$TOKEN`; see [API authentication
 
 Before starting scans, configure the server to log cleanup warnings. For example, use the default logger (`KS_LOGGER_NAME=zap`) with `KS_LOGGER_LEVEL=info`. Either `KS_LOGGER_NAME=none` or `KS_LOGGER_LEVEL=error` suppresses these warnings.
 
-The server reads these settings at startup. The [example deployment](examples/microservice/ks-deployment.yaml) stores reports locally in the pod. Before replacing the pod to change logging, let active scans finish and make sure callers have downloaded and verified all retained reports, or back up the reports.
+The server reads these settings at startup. The [example deployment](examples/microservice/ks-deployment.yaml) stores reports locally in the pod. Before replacing the pod to change logging, pause new scan submissions and metrics scrapes to that pod. Keep the results API available while queued and running scans finish. Then have callers download and verify all retained reports or back up the reports outside the pod. Resume submissions and scrapes only after the replacement pod is ready.
 
 ```bash
 # 1. Trigger scan, and save the "id" from the response as SCAN_ID
