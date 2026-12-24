@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -471,7 +471,7 @@ func (lp *LoadPolicy) GetExceptions(_ context.Context, _ /* clusterName */ strin
 // and one with no "posturePolicies" covers every control, so a misspelled key
 // would otherwise hide findings.
 func dropMatchAllExceptions(buf []byte, exceptions []armotypes.PostureExceptionPolicy) ([]armotypes.PostureExceptionPolicy, error) {
-	var entries []json.RawMessage
+	var entries []stdjson.RawMessage
 	if err := unmarshalPolicy(buf, &entries); err != nil {
 		return nil, err
 	}
@@ -480,7 +480,7 @@ func dropMatchAllExceptions(buf []byte, exceptions []armotypes.PostureExceptionP
 	for i, exception := range exceptions {
 		noResources, noPolicies := len(exception.Resources) == 0, len(exception.PosturePolicies) == 0
 		if noResources || noPolicies {
-			decoder := json.NewDecoder(bytes.NewReader(entries[i]))
+			decoder := stdjson.NewDecoder(bytes.NewReader(entries[i]))
 			decoder.DisallowUnknownFields()
 			err := decoder.Decode(&armotypes.PostureExceptionPolicy{})
 			if err == nil && noResources && noPolicies {
