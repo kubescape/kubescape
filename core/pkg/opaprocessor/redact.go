@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -46,21 +47,11 @@ var (
 	// almost always a token.
 	urlTokenPattern = regexp.MustCompile(`(?i)(https?://)[^/?#\s:@"]+@`)
 
-	// A key=value parameter in a URL's query, or in the ;-separated
-	// properties of a JDBC URL such as jdbc:mysql://db/app;password=X. It is
-	// matched within one argument or shell word, where quotes are part of the
-	// value, so the value runs to the next parameter or the fragment. The name
-	// runs to the =, so names like token[] are checked too.
-	urlParamPattern = regexp.MustCompile("([?&;])([^=&;#?/\x00]+)=([^&;#\x00]*)")
-
-	// The ;-separated properties of a SQL Server JDBC URL. Only there can a
-	// value hold ; or a newline by putting it in braces, with }} for a
-	// literal }, as in jdbc:sqlserver://db;password={a;b}. A brace that is
-	// never closed runs to the end of the word. & and # are not separators.
-	// The scheme pattern is matched against the text before the word's first
-	// ://, so jdbc:sqlserver: in the query of another URL doesn't count.
+	// The scheme of a SQL Server JDBC URL, at the end of the text before ://.
 	sqlServerSchemePattern = regexp.MustCompile(`(?i)(^|[^a-z0-9+.:-])jdbc:sqlserver$`)
-	sqlServerParamPattern  = regexp.MustCompile("(;)([^=;\x00]+)=(\\{(?:[^}]|\\}\\})*(?:\\}[^;\x00]*|$)|[^;\x00]*)")
+
+	// A SQL Server JDBC URL anywhere, as in the query of another URL.
+	sqlServerURLPattern = regexp.MustCompile(`(?i)jdbc:sqlserver://`)
 
 	// Names that hold a password itself. Their value is the password even when
 	// it reads true or false, unlike a switch such as --enable-token-auth.
@@ -267,6 +258,9 @@ func redactWordAt(word string, depth int) string {
 	if !redactionWithinLimits(word, depth) {
 		return redactedValue
 	}
+	if isJSONContainer(word) {
+		return redactJSONStringsAt(word, depth)
+	}
 	if m := headerPattern.FindStringSubmatch(word); m != nil && isSecretHeader(m[1]) {
 		return m[1] + ": " + redactedValue
 	}
@@ -278,7 +272,7 @@ func redactWordAt(word string, depth int) string {
 			return name + "=" + redactArgAt(value, depth+1)
 		}
 	}
-	return redactURLParams(redactSubstitutionsAt(redactURLPasswords(word), depth))
+	return redactSubstitutionsAt(redactURLParams(redactURLPasswords(word)), depth)
 }
 
 // redactURLPasswords masks URL passwords before any shell splitting, since a
@@ -293,92 +287,212 @@ func redactURLPasswords(s string) string {
 
 // redactURLParams masks the secret parameters of a URL, as in
 // jdbc:mysql://db/app?user=u&password=X or https://api/x?access_token=X.
-// It runs on a single argument or shell word, after a script has been split,
-// so a value can't swallow a pipeline or the command after it.
+// word is a single argument or shell word, so quotes are part of a value.
 //
-// Command substitutions in the word were masked on their own already, so
-// they are set aside for this pass: a value then ends where a $(...) or
-// `...` starts, and the substitution keeps its closing delimiter.
-func redactURLParams(s string) string {
-	if !strings.Contains(s, "://") {
-		return s
+// A command substitution counts as one unit when looking for where a value
+// ends. A secret value is masked whole, with any substitution in it, and the
+// other substitutions are left for redactSubstitutionsAt.
+func redactURLParams(word string) string {
+	if !strings.Contains(word, "://") {
+		return word
 	}
-	hidden, subs := hideSubstitutions(s)
-	scheme := strings.Index(hidden, "://")
-	if scheme < 0 {
-		return s
+	units, ok := substitutionEnds(word)
+	if !ok {
+		return redactedValue
 	}
-	if sqlServerSchemePattern.MatchString(hidden[:scheme]) {
-		hidden = hidden[:scheme] + maskURLParams(sqlServerParamPattern, hidden[scheme:])
-	} else {
-		hidden = maskURLParams(urlParamPattern, hidden)
+	// next returns the index after the byte or the substitution at i.
+	next := func(i int) int {
+		if end, ok := units[i]; ok {
+			return end
+		}
+		return i + 1
 	}
-	for _, sub := range subs {
-		hidden = strings.Replace(hidden, substitutionMark, sub, 1)
+	// until returns the index of the first of chars at or after i.
+	until := func(i int, chars string) int {
+		for i < len(word) {
+			if _, ok := units[i]; !ok && strings.IndexByte(chars, word[i]) >= 0 {
+				break
+			}
+			i = next(i)
+		}
+		return min(i, len(word))
 	}
-	return hidden
-}
 
-// substitutionMark stands in for a command substitution while URL
-// parameters are masked. A NUL can't occur in a process argument.
-const substitutionMark = "\x00"
-
-// hideSubstitutions replaces each $(...) or `...` in word, outside single
-// quotes, with substitutionMark and returns them in order.
-func hideSubstitutions(word string) (string, []string) {
-	if strings.Contains(word, substitutionMark) || !strings.Contains(word, "$(") && !strings.ContainsRune(word, '`') {
-		return word, nil
+	start := 0
+	for start < len(word) && !strings.HasPrefix(word[start:], "://") {
+		start = next(start)
 	}
+	if start >= len(word) {
+		return word
+	}
+	// Only the URL's own scheme selects the SQL Server rules, where ; is the
+	// only separator, not a jdbc:sqlserver: in the query of another URL.
+	sqlServer := sqlServerSchemePattern.MatchString(word[:start])
+	starts, ends := "?&;#", "&;#"
+	// Braced values may appear from here on. Once one is found that never
+	// closes, no later one closes either.
+	bracesFrom, unclosed := len(word), false
+	if m := sqlServerURLPattern.FindStringIndex(word); m != nil {
+		bracesFrom = m[0]
+	}
+	if sqlServer {
+		starts, ends = ";", ";"
+	}
+
 	var b strings.Builder
-	var subs []string
-	var quote byte
-	for i := 0; i < len(word); i++ {
-		c := word[i]
-		switch {
-		case quote == '\'':
-			if c == '\'' {
-				quote = 0
+	last := 0
+	for i := until(start, starts); i < len(word); i = until(i, starts) {
+		name := i + 1
+		eq := until(name, "="+ends)
+		if eq == len(word) || word[eq] != '=' {
+			i = eq
+			continue
+		}
+		value := eq + 1
+		end := until(value, ends)
+		braced := false
+		// A SQL Server value in braces may hold a ;, with }} for a literal }.
+		if i > bracesFrom && strings.HasPrefix(strings.TrimLeft(word[value:end], " "), "{") {
+			closed := -1
+			if !unclosed {
+				closed = bracedValueEnd(word, value, until)
+				unclosed = closed < 0
 			}
-			b.WriteByte(c)
-		case c == '\\' && i+1 < len(word):
-			b.WriteString(word[i : i+2])
-			i++
-		case isSubstitutionStart(word, i):
-			end, _ := scanSubstitution(word, i)
-			if end < len(word) {
-				end++
+			if closed >= 0 {
+				braced = true
+				end = until(closed, ends)
+			} else if sqlServer && isSecretParam(word[name:eq]) {
+				end = len(word)
 			}
-			subs = append(subs, word[i:end])
-			b.WriteString(substitutionMark)
-			i = end - 1
-		case c == '"' || c == '\'':
-			switch quote {
-			case c:
-				quote = 0
-			case 0:
-				quote = c
-			}
-			b.WriteByte(c)
-		default:
-			b.WriteByte(c)
+		}
+		if v := word[value:end]; v != "" && isSecretParam(word[name:eq]) && (!isBool(v) || isPasswordParam(word[name:eq])) {
+			b.WriteString(word[last:value])
+			b.WriteString(redactedValue)
+			last = end
+			i = end
+			continue
+		}
+		// A value that is kept may be a URL with parameters of its own, but
+		// the text in the braces of a SQL Server value is only text.
+		i = value
+		if sqlServer && braced {
+			i = end
 		}
 	}
-	return b.String(), subs
+	b.WriteString(word[last:])
+	return b.String()
 }
 
-func maskURLParams(pattern *regexp.Regexp, s string) string {
-	return pattern.ReplaceAllStringFunc(s, func(param string) string {
-		m := pattern.FindStringSubmatch(param)
-		// Check the name as the server reads it, so %74oken is token.
-		name := m[2]
-		if decoded, err := url.QueryUnescape(name); err == nil {
-			name = decoded
+// substitutionEnds maps the start of each closed $(...) or `...` in word to
+// the index after it. One that is never closed is plain text. It reports
+// false when there are too many to scan.
+func substitutionEnds(word string) (map[int]int, bool) {
+	var ends map[int]int
+	scans := 0
+	for i := 0; i < len(word); i++ {
+		if word[i] == '\\' {
+			i++
+			continue
 		}
-		if m[3] == "" || isBool(m[3]) && !isPasswordName(name) || !isSecretName(name) {
-			return param
+		if !isSubstitutionStart(word, i) {
+			continue
 		}
-		return m[1] + m[2] + "=" + redactedValue
-	})
+		if scans++; scans > maxRedactionSubstitutions {
+			return nil, false
+		}
+		if end, _ := scanSubstitution(word, i); end < len(word) {
+			if ends == nil {
+				ends = map[int]int{}
+			}
+			ends[i] = end + 1
+			i = end
+		}
+	}
+	return ends, true
+}
+
+// bracedValueEnd returns the index after the } that closes the braced value
+// at i, or -1 when there is no braced value or it is never closed.
+func bracedValueEnd(word string, i int, until func(int, string) int) int {
+	for i < len(word) && word[i] == ' ' {
+		i++
+	}
+	if i == len(word) || word[i] != '{' {
+		return -1
+	}
+	for i = until(i+1, "}"); i < len(word); i = until(i+2, "}") {
+		if i+1 == len(word) || word[i+1] != '}' {
+			return i + 1
+		}
+	}
+	return -1
+}
+
+// urlParamNames returns the names a URL parameter can be read as. The name is
+// decoded as the server does, so %74oken is token. A ? in it may be part of
+// the name or start the query, as in /a;b?token=X.
+func urlParamNames(name string) []string {
+	if decoded, err := url.QueryUnescape(name); err == nil {
+		name = decoded
+	}
+	name = strings.TrimSpace(name)
+	if i := strings.LastIndexByte(name, '?'); i >= 0 {
+		return []string{name, name[i+1:]}
+	}
+	return []string{name}
+}
+
+func isSecretParam(name string) bool {
+	return slices.ContainsFunc(urlParamNames(name), isSecretName)
+}
+
+func isPasswordParam(name string) bool {
+	return slices.ContainsFunc(urlParamNames(name), isPasswordName)
+}
+
+// isJSONContainer reports whether s is a JSON object or array.
+func isJSONContainer(s string) bool {
+	trimmed := strings.TrimLeft(s, " \t\r\n")
+	return (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) && json.Valid([]byte(s))
+}
+
+// redactJSONStringsAt masks each string of a JSON object or array as an
+// argument of its own, so a value can't run past the quote that ends it.
+func redactJSONStringsAt(s string, depth int) string {
+	s = redactJSONSecrets(s)
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] != '"' {
+			continue
+		}
+		end := jsonStringEnd(s, i)
+		if end < 0 {
+			break
+		}
+		var text string
+		if json.Unmarshal([]byte(s[i:end+1]), &text) == nil {
+			if masked := redactArgAt(text, depth+1); masked != text {
+				b.WriteString(s[last:i])
+				b.WriteString(jsonQuote(masked))
+				last = end + 1
+			}
+		}
+		i = end
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// jsonQuote returns s as a JSON string, keeping & < and > as they are.
+func jsonQuote(s string) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		return `"` + redactedValue + `"`
+	}
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 // redactJSONSecrets masks the string value of each inline JSON pair whose key
@@ -1266,6 +1380,9 @@ func redactArgAt(arg string, depth int) string {
 	arg = redactURLPasswords(arg)
 	// A JSON arg, as in {"api_key": "x"}, is data, not a script, even with spaces.
 	if trimmed := strings.TrimLeft(arg, " \t\n"); strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		if json.Valid([]byte(arg)) {
+			return redactWordAt(arg, depth)
+		}
 		arg = redactJSONSecrets(arg)
 	}
 	if strings.HasPrefix(arg, "-") || headerPattern.MatchString(arg) || isAssignment(arg) || !strings.ContainsAny(arg, shellSeparators) {
@@ -1347,6 +1464,9 @@ func redactShellStateAt(script string, state argState, depth int) string {
 			masked = state.redactCookie(word)
 		case state.pendingProxy:
 			masked = redactProxy(state.redactToolArg(word))
+		case isJSONContainer(raw):
+			// Unquoted JSON, as in a heredoc body, keeps its own quotes.
+			redacted, masked = redactWordAt(raw, depth), word
 		default:
 			masked = state.redactToolArg(word)
 		}
