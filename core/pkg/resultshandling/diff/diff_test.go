@@ -161,12 +161,6 @@ func TestCompute_ManifestDocumentShiftRejectsAmbiguousMatches(t *testing.T) {
 		{"different files", []resourceEntry{baseResource}, []resourceEntry{
 			{ResourceID: headID, Source: &resourceSourceInfo{RelativePath: "other.yaml"}},
 		}},
-		{"two copies in base", []resourceEntry{baseResource,
-			{ResourceID: "path=3/api=/v1/staging/Pod/demo", Source: baseResource.Source},
-		}, []resourceEntry{headResource}},
-		{"two copies in head", []resourceEntry{baseResource}, []resourceEntry{headResource,
-			{ResourceID: "path=3/api=/v1/staging/Pod/demo", Source: headResource.Source},
-		}},
 		{"head ID used for another file", []resourceEntry{baseResource}, []resourceEntry{headResource,
 			{ResourceID: headID, Source: &resourceSourceInfo{RelativePath: "other.yaml"}},
 		}},
@@ -187,6 +181,58 @@ func TestCompute_ManifestDocumentShiftRejectsAmbiguousMatches(t *testing.T) {
 			assert.Empty(t, changes.Unchanged)
 		})
 	}
+}
+
+func TestCompute_ManifestIdentitySplit(t *testing.T) {
+	const old = "path=1/api=/v1/staging/Pod/demo"
+	const a = "path=2/api=/v1/staging/Pod/demo"
+	const b = "path=3/api=/v1/staging/Pod/demo"
+	report := func(ids ...string) scanReport {
+		r := makeReport()
+		for _, id := range ids {
+			r.Resources = append(r.Resources, resourceEntry{ResourceID: id, Source: &resourceSourceInfo{RelativePath: "pod.yaml"}})
+			r.Results = append(r.Results, makeResult(id, makeControl("C-0017", "Immutable container filesystem", "failed")))
+		}
+		return r
+	}
+	subject := func(id string) resourceEntry {
+		return resourceEntry{ResourceID: id, Source: &resourceSourceInfo{RelativePath: "rbac.yaml"}, Object: subjectObject("everything-to-alice")}
+	}
+	for _, tc := range []struct {
+		name       string
+		base, head scanReport
+	}{
+		{"upgrade", report(old), report(a, b)},
+		{"rollback", report(a, b), report(old)},
+		{"subject split", subjectScan(subject(subjectBaseID)), subjectScan(
+			subject(subjectHeadID), subject(strings.Replace(subjectHeadID, "3330142926", "3346920545", 1)),
+		)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, head := writeTempReport(t, tc.base), writeTempReport(t, tc.head)
+			for _, granularity := range []Granularity{GranularityControl, GranularityEvidence} {
+				cs, err := ComputeWithOptions(base, head, Options{Granularity: granularity})
+				require.NoError(t, err)
+				assert.Empty(t, cs.New)
+				assert.Empty(t, cs.Resolved)
+				assert.Empty(t, cs.Unchanged)
+				seen := make(map[string]bool)
+				for _, change := range cs.Incomparable {
+					seen[change.ResourceID] = true
+					assert.Contains(t, change.Reason, "multiple resources")
+				}
+				require.Len(t, seen, 3, "both sides of the identity transition must be reported")
+			}
+		})
+	}
+
+	// An exact match leaves no ambiguity about the additional Pod.
+	cs, err := Compute(writeTempReport(t, report(a)), writeTempReport(t, report(a, b)))
+	require.NoError(t, err)
+	require.Len(t, cs.New, 1)
+	assert.Equal(t, b, cs.New[0].ResourceID)
+	assert.Len(t, cs.Unchanged, 1)
+	assert.Empty(t, cs.Incomparable)
 }
 
 func TestCompute_NewResourceInHead(t *testing.T) {
@@ -855,11 +901,6 @@ func TestCompute_SubjectManifestDocumentShiftNeedsTheSameObjects(t *testing.T) {
 			[]resourceEntry{{ResourceID: subjectHeadID, Source: &resourceSourceInfo{RelativePath: "manifests/other.yaml"}, Object: subjectObject("everything-to-alice")}}},
 		{"no object", []resourceEntry{{ResourceID: subjectBaseID, Source: source}},
 			[]resourceEntry{{ResourceID: subjectHeadID, Source: source}}},
-		{"two copies in head", []resourceEntry{{ResourceID: subjectBaseID, Source: source, Object: subjectObject("everything-to-alice")}},
-			[]resourceEntry{
-				{ResourceID: subjectHeadID, Source: source, Object: subjectObject("everything-to-alice")},
-				{ResourceID: strings.Replace(subjectHeadID, "3330142926", "3346920545", 1), Source: source, Object: subjectObject("everything-to-alice")},
-			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			changes, err := ComputeWithOptions(writeTempReport(t, subjectScan(tc.base...)), writeTempReport(t, subjectScan(tc.head...)), Options{Granularity: GranularityControl})

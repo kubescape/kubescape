@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -243,7 +244,7 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 		return cs
 	}
 
-	baseToHead := matchLocalManifestIDs(base, head)
+	baseToHead, ambiguous := matchLocalManifestIDs(base, head)
 	headToBase := make(map[string]string, len(baseToHead))
 	for baseID, headID := range baseToHead {
 		headToBase[headID] = baseID
@@ -266,6 +267,19 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 		baseStatus := statusOf(baseControl, inBase)
 		headStatus := statusOf(headControl, inHead)
 
+		// A path hash can change when a formerly merged resource splits
+		// into project-specific IDs. Missing IDs alone cannot prove a change.
+		if ambiguous[controlKey.resourceID] {
+			const reason = "multiple resources share the same manifest path and workload identity"
+			if baseStatus == string(apis.StatusFailed) {
+				appendFindings(&cs.Incomparable, findingsForControl(baseKey, baseControl, baseSeverity[controlKey.controlID], granularity), baseStatus, headStatus, reason)
+			}
+			if headStatus == string(apis.StatusFailed) {
+				appendFindings(&cs.Incomparable, findingsForControl(controlKey, headControl, headSeverity[controlKey.controlID], granularity), baseStatus, headStatus, reason)
+			}
+			continue
+		}
+
 		switch {
 		case baseStatus == string(apis.StatusFailed) && headStatus == string(apis.StatusFailed):
 			compareFailedPair(cs, base, head, baseKey, controlKey, baseControl, headControl, baseSeverity, headSeverity, granularity, baseToHead)
@@ -283,49 +297,64 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 
 // matchLocalManifestIDs pairs shifted IDs only when both reports identify one
 // resource in the same file. Exact IDs take precedence over these matches.
-func matchLocalManifestIDs(base, head *scanReport) map[string]string {
+func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[string]bool) {
 	if len(base.Resources) == 0 || len(head.Resources) == 0 {
-		return nil
+		return nil, nil
 	}
 	headManifestIDs := localManifestIDs(head)
 	if len(headManifestIDs) == 0 {
-		return nil
+		return nil, nil
 	}
 	matches := make(map[string]string)
-	for identity, baseID := range localManifestIDs(base) {
-		headID := headManifestIDs[identity]
-		if baseID != "" && headID != "" && baseID != headID {
-			matches[baseID] = headID
+	ambiguous := make(map[string]bool)
+	var baseIDs, headIDs map[string]int
+	for identity, left := range localManifestIDs(base) {
+		right := headManifestIDs[identity]
+		if len(right) == 0 || (len(left) == 1 && len(right) == 1 && left[0] == right[0]) {
+			continue
 		}
-	}
-	if len(matches) == 0 {
-		return nil
-	}
+		if baseIDs == nil {
+			baseIDs, headIDs = originalManifestIDCounts(base), originalManifestIDCounts(head)
+		}
+		if len(left) == 1 && len(right) == 1 {
+			b, h := left[0], right[0]
+			if baseIDs[b] == 1 && headIDs[h] == 1 && headIDs[b] == 0 && baseIDs[h] == 0 {
+				matches[b] = h
+			}
+			continue
+		}
 
-	originalIDs := func(report *scanReport) map[string]int {
-		ids := make(map[string]int, len(report.Resources))
-		for _, resource := range report.Resources {
-			ids[resource.ResourceID]++
-		}
-		for _, result := range report.Results {
-			if ids[result.ResourceID] == 0 {
-				ids[result.ResourceID] = 1
+		// If all old IDs survive, extra copies are genuine additions (and
+		// vice versa). Only unmatched IDs on both sides are ambiguous.
+		left = slices.DeleteFunc(left, func(id string) bool { return headIDs[id] != 0 })
+		right = slices.DeleteFunc(right, func(id string) bool { return baseIDs[id] != 0 })
+		if len(left) > 0 && len(right) > 0 {
+			for _, id := range left {
+				ambiguous[id] = true
+			}
+			for _, id := range right {
+				ambiguous[id] = true
 			}
 		}
-		return ids
 	}
-
-	baseIDs, headIDs := originalIDs(base), originalIDs(head)
-	for baseID, headID := range matches {
-		if baseIDs[baseID] > 1 || headIDs[headID] > 1 || baseIDs[headID] != 0 || headIDs[baseID] != 0 {
-			delete(matches, baseID)
-		}
-	}
-	return matches
+	return matches, ambiguous
 }
 
-func localManifestIDs(report *scanReport) map[[2]string]string {
-	ids := make(map[[2]string]string)
+func originalManifestIDCounts(report *scanReport) map[string]int {
+	ids := make(map[string]int, len(report.Resources))
+	for _, resource := range report.Resources {
+		ids[resource.ResourceID]++
+	}
+	for _, result := range report.Results {
+		if ids[result.ResourceID] == 0 {
+			ids[result.ResourceID] = 1
+		}
+	}
+	return ids
+}
+
+func localManifestIDs(report *scanReport) map[[2]string][]string {
+	ids := make(map[[2]string][]string)
 	for _, resource := range report.Resources {
 		if resource.Source == nil {
 			continue
@@ -339,11 +368,7 @@ func localManifestIDs(report *scanReport) map[[2]string]string {
 			continue
 		}
 		key := [2]string{file, identity}
-		if _, duplicate := ids[key]; duplicate {
-			ids[key] = ""
-		} else {
-			ids[key] = resource.ResourceID
-		}
+		ids[key] = append(ids[key], resource.ResourceID)
 	}
 	return ids
 }
