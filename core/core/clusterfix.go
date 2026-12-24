@@ -224,6 +224,9 @@ func applyCommand(goos string, paths ...string) (string, bool) {
 			if strings.ContainsAny(path, "$`%!\u201c\u201d\u201e") {
 				return "", false
 			}
+			if strings.HasSuffix(path, `\`) {
+				path += "." // in "C:\" the backslash would escape the quote
+			}
 			b.WriteString(` -f "` + path + `"`)
 			continue
 		}

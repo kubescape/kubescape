@@ -319,6 +319,7 @@ func TestApplyCommand(t *testing.T) {
 		{"windows single quote", "windows", []string{"it's"}, `kubectl apply -f "it's"`},
 		{"windows separators", "windows", []string{"a;b&c"}, `kubectl apply -f "a;b&c"`},
 		{"windows tilde", "windows", []string{"~"}, `kubectl apply -f "~"`},
+		{"windows drive root", "windows", []string{`C:\`}, `kubectl apply -f "C:\."`},
 		{"windows PowerShell variable", "windows", []string{"$HOME"}, ""},
 		{"windows cmd variable", "windows", []string{"%TEMP%"}, ""},
 		{"windows backtick", "windows", []string{"a`b"}, ""},
