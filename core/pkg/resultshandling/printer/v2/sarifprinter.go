@@ -802,6 +802,14 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 		uri = sarifFileURI(resource.relPath)
 	}
 	r := sp.createResult(ctl, resource.relPath, uri, location, &ac, resource.resourceID, rsrc, reviewPathLocations, prioritized, opaSessionObj.PreservedValuesForResource(resource.resourceID))
+	if !resource.isVirtual && opaSessionObj.ManifestDigests.Has(resource.absPath) {
+		// Preserve the existing location-based fingerprint for precise results.
+		// A fallback line is for display only. The logical key survives both.
+		r.PartialFingerprints["kubescapeLogicalFindingFingerprint"] = sarifFindingFingerprint(ctl.GetID(), resource.resourceID, resource.relPath, locationresolver.Location{}, &ac)
+		if locationResolver == nil {
+			delete(r.PartialFingerprints, "kubescapeFindingFingerprint")
+		}
+	}
 	addRBACSubjectRelatedLocations(r, opaSessionObj, cache, &ac, resource.resourceID)
 	r.WithRuleIndex(ruleIndexes[ctl.GetID()])
 	// kind stays "" when rsrc is nil (the resource lookup missed) --
@@ -890,7 +898,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 		failed = append(failed, scannedResource{
 			resourceID: resourceID,
 			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(effectiveBasePath(resourceSource, basePath), relPath),
+			absPath:    filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
 			isVirtual:  isVirtual,
 		})
 	}
@@ -1558,6 +1566,23 @@ func getBasePathFromMetadata(opaSessionObj *cautils.OPASessionObj) string {
 	default:
 		return ""
 	}
+}
+
+// manifestRoot resolves private checkout paths only for disk reads. Reported
+// sources and artifact URIs must never contain a temporary checkout path.
+func manifestRoot(session *cautils.OPASessionObj, id string, source reporthandling.Source, base string) string {
+	if source.Path == "" && !session.SourcePathsAnonymized && len(session.CloneRoots) != 0 {
+		if session.ResourceSource[id].RelativePath == "" {
+			resource, _ := session.GetResource(id)
+			if binding, _, ok := cautils.RBACSubjectBinding(resource); ok {
+				id = binding.GetID()
+			}
+		}
+		if root := session.CloneRoots[id]; root != "" {
+			return root
+		}
+	}
+	return effectiveBasePath(source, base)
 }
 
 // effectiveBasePath returns the root a resource's RelativePath resolves against. The

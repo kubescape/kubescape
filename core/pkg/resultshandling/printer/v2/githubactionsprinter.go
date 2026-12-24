@@ -539,7 +539,7 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 		failed = append(failed, scannedResource{
 			resourceID: resourceID,
 			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(effectiveBasePath(resourceSource, basePath), relPath),
+			absPath:    filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
 		})
 	}
 

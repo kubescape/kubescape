@@ -19,12 +19,28 @@ func manifestKey(path string) string {
 
 func (m ManifestDigests) record(path string, data []byte) {
 	key := manifestKey(path)
-	sum := sha256.Sum256(data)
+	m.merge(key, sha256.Sum256(data))
+}
+
+// Merge commits evidence only after the loader accepts the input.
+func (m ManifestDigests) Merge(input ManifestDigests) {
+	for key, sum := range input {
+		m.merge(key, sum)
+	}
+}
+
+func (m ManifestDigests) merge(key string, sum [sha256.Size]byte) {
 	if previous, ok := m[key]; ok && previous != sum {
 		// Overlapping inputs saw different revisions. Neither is safe for all indices.
 		sum = [sha256.Size]byte{}
 	}
 	m[key] = sum
+}
+
+// Has reports whether a file was scanned as a plain manifest.
+func (m ManifestDigests) Has(path string) bool {
+	_, ok := m[manifestKey(path)]
+	return ok
 }
 
 // Check rejects stale source locations. Rendered resources and older sessions

@@ -1512,7 +1512,7 @@ func (digests ManifestDigests) loadFiles(rootPath string, filePaths []string) (m
 	errs := []error{}
 	skips := []SkippedManifest{}
 	for i := range filePaths {
-		f, mapped, err := loadFile(filePaths[i])
+		f, mapped, err := loadManifestFile(filePaths[i], digests != nil)
 		if err != nil {
 			// Oversized files are recorded as skipped manifests rather than aborting the
 			// entire scan - a single attacker-supplied huge file in a repo must not
@@ -1608,6 +1608,12 @@ func getMaxFileSize() int64 {
 // loadFile returns the contents of filePath. mapped reports whether data is a
 // memory mapping, which the caller must release with mmap.MMap(data).Unmap().
 func loadFile(filePath string) (data []byte, mapped bool, err error) {
+	return loadManifestFile(filePath, false)
+}
+
+// A shared mapping may change between hashing and parsing. For a scan that
+// records digests, read one bounded, private snapshot for both operations.
+func loadManifestFile(filePath string, snapshot bool) (data []byte, mapped bool, err error) {
 	cleaned := filepath.Clean(filePath)
 	// O_NONBLOCK so opening a FIFO does not wait for a writer to appear; it
 	// has no effect on reading a regular file, and Windows ignores it.
@@ -1640,7 +1646,7 @@ func loadFile(filePath string) (data []byte, mapped bool, err error) {
 	// known size is read rather than mapped, through a LimitReader at limit+1
 	// that still detects an oversized file; getMaxFileSize never returns
 	// math.MaxInt64.
-	if fi.Size() == 0 {
+	if snapshot || fi.Size() == 0 {
 		data, err = io.ReadAll(io.LimitReader(f, limit+1))
 		if err != nil {
 			return nil, false, err

@@ -76,7 +76,7 @@ func failedResourcesInPrintOrder(opaSessionObj *cautils.OPASessionObj) []scanned
 
 		var absPath string
 		if relPath != "" {
-			absPath = filepath.Join(effectiveBasePath(resourceSource, basePath), relPath)
+			absPath = filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath)
 		}
 
 		failed = append(failed, scannedResource{

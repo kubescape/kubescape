@@ -1,0 +1,63 @@
+package lsp
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/kubescape/kubescape/v4/core/core"
+	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
+	"github.com/stretchr/testify/require"
+)
+
+func TestChangedCloneSARIF(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pod.yaml")
+	pod := podManifest("web", false)
+	require.NoError(t, os.WriteFile(path, []byte(pod), 0600))
+	scan, err := realScanner(t).Scan(ctx, core.LocalInput{Paths: []string{dir}})
+	require.NoError(t, err)
+	// Model a clone with no public root and a different working-directory file.
+	for id, source := range scan.Session.ResourceSource {
+		scan.Session.CloneRoots[id] = dir
+		source.Path = ""
+		scan.Session.ResourceSource[id] = source
+	}
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("pod.yaml", []byte("\n\n"+pod), 0600))
+	type finding struct {
+		PartialFingerprints map[string]string
+		Locations           []struct {
+			PhysicalLocation struct{ Region struct{ StartLine int } }
+		}
+	}
+	read := func() finding {
+		t.Helper()
+		output := filepath.Join(t.TempDir(), "scan.sarif")
+		p := printerv2.NewSARIFPrinter(false)
+		require.NoError(t, p.SetWriter(ctx, output))
+		require.NoError(t, p.ActionPrint(ctx, scan.Session, nil))
+		require.NoError(t, p.CloseWriter())
+		raw, err := os.ReadFile(output)
+		require.NoError(t, err)
+		var report struct{ Runs []struct{ Results []finding } }
+		require.NoError(t, json.Unmarshal(raw, &report))
+		require.Len(t, report.Runs, 1)
+		require.Len(t, report.Runs[0].Results, 1)
+		return report.Runs[0].Results[0]
+	}
+	before := read()
+	require.Greater(t, before.Locations[0].PhysicalLocation.Region.StartLine, 1)
+	const logical = "kubescapeLogicalFindingFingerprint"
+	const precise = "kubescapeFindingFingerprint"
+	require.NotEmpty(t, before.PartialFingerprints[logical])
+	require.NotEmpty(t, before.PartialFingerprints[precise])
+	require.NoError(t, os.WriteFile(path, []byte(pod+"\n# changed\n"), 0600))
+	after := read()
+	require.Equal(t, 1, after.Locations[0].PhysicalLocation.Region.StartLine)
+	require.Equal(t, before.PartialFingerprints[logical], after.PartialFingerprints[logical])
+	require.NotContains(t, after.PartialFingerprints, precise)
+}

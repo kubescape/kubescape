@@ -51,12 +51,14 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 
 	// load resources from all input paths
 	mappedResources := map[string][]workloadinterface.IMetadata{}
+	sessionObj.CloneRoots = make(map[string]string)
 	sessionObj.ManifestDigests = make(cautils.ManifestDigests)
 	var inputs []loadedInput
 	var inputErrors []error
 	helmRendered := false
 	for path := range scanInfo.InputPatterns {
 		var input loadedInput
+		digests := make(cautils.ManifestDigests)
 		var skipped []cautils.SkippedManifest
 		var ignoreFile string
 		var inputRenderedHelm bool
@@ -81,7 +83,8 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				}
 			} else {
 				input.terraformLocations = map[string]cautils.SourceLocation{}
-				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, sessionObj.ManifestDigests, scanInfo.WorkspaceDir)
+				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, digests, scanInfo.WorkspaceDir)
+				input.cloneRoot = cautils.GetClonedPath(scanInfo.InputPatterns[path], cloneDepth)
 				input.remote = remoteName(scanInfo.InputPatterns[path], cloneDepth)
 			}
 		}
@@ -110,6 +113,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		if len(input.workloads) == 0 {
 			continue
 		}
+		sessionObj.ManifestDigests.Merge(digests)
 		inputs = append(inputs, input)
 	}
 
@@ -120,6 +124,14 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	anchorInputs(ctx, inputs)
 	for _, input := range inputs {
 		maps.Copy(sessionObj.ResourceSource, input.sources)
+		// Anchor first so two checkouts containing the same path stay distinct.
+		if input.cloneRoot != "" {
+			for id, source := range input.sources {
+				if isPlainManifest(source) {
+					sessionObj.CloneRoots[id] = input.cloneRoot
+				}
+			}
+		}
 		if len(input.terraformLocations) > 0 {
 			if sessionObj.TerraformSourceLocations == nil {
 				sessionObj.TerraformSourceLocations = map[string]cautils.SourceLocation{}
@@ -279,6 +291,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 // loadedInput is one scan input's resources before they are merged with those
 // of the other inputs.
 type loadedInput struct {
+	cloneRoot string
 	root      string // local root its paths are reported against; "" when it has none
 	remote    string // stable name of a cloned remote repository; "" for a local input
 	sources   map[string]reporthandling.Source
