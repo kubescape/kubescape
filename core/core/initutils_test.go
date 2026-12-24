@@ -478,6 +478,73 @@ func TestGetUIPrinterAttackScenarioFormattedStdoutIsSilent(t *testing.T) {
 	assert.Equal(t, "*printer.AttackScenarioPrinter", reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String())
 }
 
+func TestGetUIPrinterFormattedStdoutIsSilentAcrossViewsAndScanTypes(t *testing.T) {
+	previousLevel := logger.L().GetLevel()
+	t.Cleanup(func() { logger.L().SetLevel(previousLevel) })
+	logger.L().SetLevel(helpers.InfoLevel.String())
+
+	stdoutOutputs := []string{"", os.Stdout.Name(), "  " + os.Stdout.Name() + "  "}
+	formats := []string{"json", "sarif", "pretty-printer", "yaml"}
+	scanTypes := []cautils.ScanTypes{
+		cautils.ScanTypeCluster,
+		cautils.ScanTypeRepo,
+		cautils.ScanTypeImage,
+	}
+	views := []string{
+		"",
+		string(cautils.ResourceViewType),
+		string(cautils.ControlViewType),
+		string(cautils.AttackScenarioViewType),
+	}
+
+	for _, scanType := range scanTypes {
+		for _, view := range views {
+			for _, format := range formats {
+				for _, output := range stdoutOutputs {
+					scanInfo := &cautils.ScanInfo{
+						View:   view,
+						Format: format,
+						Output: output,
+					}
+					scanInfo.SetScanType(scanType)
+					assert.Equal(
+						t,
+						"*printer.SilentPrinter",
+						reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String(),
+						"expected SilentPrinter for scanType=%q view=%q format=%q output=%q",
+						scanType, view, format, output,
+					)
+				}
+			}
+		}
+	}
+
+	fileOutput := filepath.Join(t.TempDir(), "report.json")
+	for _, nonFileSink := range []string{fileOutput, "   "} {
+		for _, view := range []string{"", string(cautils.ResourceViewType), string(cautils.ControlViewType)} {
+			scanInfo := &cautils.ScanInfo{
+				View:   view,
+				Format: "json",
+				Output: nonFileSink,
+			}
+			assert.Equal(
+				t,
+				"*printer.PrettyPrinter",
+				reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String(),
+				"expected PrettyPrinter for file output %q and view %q",
+				nonFileSink, view,
+			)
+		}
+	}
+
+	unformattedStdout := &cautils.ScanInfo{
+		View:   string(cautils.ResourceViewType),
+		Format: "",
+		Output: os.Stdout.Name(),
+	}
+	assert.Equal(t, "*printer.PrettyPrinter", reflect.TypeOf(GetUIPrinter(context.Background(), unformattedStdout, "test-cluster")).String())
+}
+
 func TestGetSensorHandler(t *testing.T) {
 	t.Parallel()
 

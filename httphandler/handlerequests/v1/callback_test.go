@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -167,6 +168,23 @@ func TestCallbackAllowlist_EmptyAndCommaOnlyFailClosed(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), callbackAllowlistEnv)
 	})
+}
+
+func TestScan_MalformedCallbackAllowlistEntryIsNotReturned(t *testing.T) {
+	const entry = "billing.internal.example"
+	t.Setenv(callbackAllowlistEnv, "203.0.113.0/24,"+entry)
+	req := httptest.NewRequest(http.MethodPost, "/v1/scan?callback=http://203.0.113.7/hook", strings.NewReader("{}"))
+	rec := httptest.NewRecorder()
+
+	(&HTTPHandler{maxRequestBodyBytes: 1024}).Scan(rec, req)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), callbackAllowlistEnv)
+	assert.NotContains(t, rec.Body.String(), entry)
+
+	// The operator still gets the entry, from the error that is logged.
+	_, err := callbackAllowlist()
+	require.ErrorContains(t, err, entry)
 }
 
 func TestValidateCallbackURL_Rejections(t *testing.T) {

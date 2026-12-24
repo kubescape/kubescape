@@ -446,10 +446,9 @@ func finalizeResults(results []resourcesresults.Result, resourcesResult map[stri
 	for index, resourceID := range resourceIDs {
 		results[index] = resourcesResult[resourceID]
 
-		// Deterministic per-resource layout: AssociatedControls arrive in
-		// whatever order concurrent evaluation appended them (or however a
-		// session built outside the processor assembled them), so sort by
-		// ControlID before the report leaves this function.
+		// Sort a copy so output is deterministic and the session keeps its
+		// original control order.
+		results[index].AssociatedControls = slices.Clone(results[index].AssociatedControls)
 		slices.SortFunc(results[index].AssociatedControls, func(a, b resourcesresults.ResourceAssociatedControl) int {
 			return strings.Compare(a.ControlID, b.ControlID)
 		})
@@ -561,22 +560,19 @@ func pkgScoreKey(name, version string) string {
 	return escape(name) + "@" + escape(version)
 }
 
-func setPkgNameToScoreMap(matches match.Matches, pkgScores map[string]*imageprinter.PackageScore) {
-	for _, m := range matches.Sorted() {
-		key := pkgScoreKey(m.Package.Name, m.Package.Version)
+func setPkgNameToScoreMap(cves []imageprinter.CVE, pkgScores map[string]*imageprinter.PackageScore) {
+	for _, cve := range cves {
+		key := pkgScoreKey(cve.Package, cve.Version)
 
 		if _, ok := pkgScores[key]; !ok {
 			pkgScores[key] = &imageprinter.PackageScore{
-				Version:                 m.Package.Version,
-				Name:                    m.Package.Name,
+				Version:                 cve.Version,
+				Name:                    cve.Package,
 				MapSeverityToCVEsNumber: make(map[string]int, 0),
 			}
 		}
 
-		severity := ""
-		if m.Vulnerability.Metadata != nil {
-			severity = strings.TrimSpace(m.Vulnerability.Metadata.Severity)
-		}
+		severity := strings.TrimSpace(cve.Severity)
 		if severity != "" {
 			severity = canonicalSeverity(severity)
 		}
@@ -589,6 +585,9 @@ func setPkgNameToScoreMap(matches match.Matches, pkgScores map[string]*imageprin
 
 func extractCVEs(matches match.Matches, image string, vexStatuses map[string]cautils.VexStatus) []imageprinter.CVE {
 	var CVEs []imageprinter.CVE
+	if n := matches.Count(); n > 0 {
+		CVEs = make([]imageprinter.CVE, 0, n)
+	}
 	for _, m := range matches.Sorted() {
 		cve := imageprinter.CVE{
 			ID:          m.Vulnerability.ID,
@@ -652,8 +651,12 @@ func buildMachineImageScanSummary(imageScanData []cautils.ImageScanData) *imagep
 }
 
 func buildImageScanSummaryWithTarget(imageScanData []cautils.ImageScanData, includePlatform bool) *imageprinter.ImageScanSummary {
+	totalMatches := 0
+	for i := range imageScanData {
+		totalMatches += imageScanData[i].Matches.Count()
+	}
 	imageScanSummary := &imageprinter.ImageScanSummary{
-		CVEs:                  []imageprinter.CVE{},
+		CVEs:                  make([]imageprinter.CVE, 0, totalMatches),
 		PackageScores:         map[string]*imageprinter.PackageScore{},
 		MapsSeverityToSummary: map[string]*imageprinter.SeveritySummary{},
 	}
@@ -676,8 +679,8 @@ func buildImageScanSummaryWithTarget(imageScanData []cautils.ImageScanData, incl
 		cves := extractCVEs(imageScanData[i].Matches, image, imageScanData[i].VexStatuses)
 		imageScanSummary.CVEs = append(imageScanSummary.CVEs, cves...)
 
-		setPkgNameToScoreMap(imageScanData[i].Matches, imageScanSummary.PackageScores)
-
+		// Both summaries can use the extracted rows without sorting Grype matches again.
+		setPkgNameToScoreMap(cves, imageScanSummary.PackageScores)
 		setSeverityToSummaryMap(cves, imageScanSummary.MapsSeverityToSummary)
 	}
 

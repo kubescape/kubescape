@@ -147,6 +147,9 @@ func (b *builder) initEngines() {
 			b.inp.RoleBindings, b.inp.ClusterRoleBindings,
 			b.inp.ServiceAccounts,
 		)
+		if !b.inp.BindingInventoryComplete {
+			b.rbacIdx.MarkBindingInventoryPartial()
+		}
 	}
 }
 
@@ -588,6 +591,11 @@ func (b *builder) addEscalationEdge(sa, clusterAdmin Node) {
 		b.g.addEdge(Edge{
 			From: sa.ID, To: clusterAdmin.ID, Kind: EdgeEscalates, Certain: false,
 			Evidence: "RBAC escalation search truncated; cluster-admin not ruled out",
+		})
+	case res.Undecided:
+		b.g.addEdge(Edge{
+			From: sa.ID, To: clusterAdmin.ID, Kind: EdgeEscalates, Certain: false,
+			Evidence: "RBAC escalation needs a binding name that could not be confirmed as available; cluster-admin not ruled out",
 		})
 	}
 }

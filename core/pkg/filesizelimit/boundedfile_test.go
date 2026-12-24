@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -55,4 +56,60 @@ func TestOpenBoundedFile_ReturnsLimit(t *testing.T) {
 	require.NoError(t, err)
 	defer file.Close()
 	assert.Equal(t, int64(8), limit)
+}
+
+func TestReadBoundedFileIn(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "clone")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "deploy"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(parent, "outside"), []byte("outside"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "deploy", "file"), []byte("inside"), 0o600))
+
+	content, err := ReadBoundedFileIn(dir, filepath.Join(dir, "deploy", "file"), errTestNotRegular, errTestTooLarge)
+	require.NoError(t, err)
+	assert.Equal(t, "inside", string(content))
+
+	_, err = ReadBoundedFileIn(dir, filepath.Join(dir, "missing"), errTestNotRegular, errTestTooLarge)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	_, err = ReadBoundedFileIn(dir, filepath.Join(dir, "deploy"), errTestNotRegular, errTestTooLarge)
+	assert.ErrorIs(t, err, errTestNotRegular)
+	_, err = ReadBoundedFileIn(dir, filepath.Join(parent, "outside"), errTestNotRegular, errTestTooLarge)
+	assert.ErrorContains(t, err, "escapes")
+
+	t.Setenv(MaxFileSizeEnvVar, "3")
+	_, err = ReadBoundedFileIn(dir, filepath.Join(dir, "deploy", "file"), errTestNotRegular, errTestTooLarge)
+	assert.ErrorIs(t, err, errTestTooLarge)
+}
+
+func TestReadBoundedFileIn_Symlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra rights on Windows")
+	}
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "clone")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "deploy"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(parent, "file"), []byte("outside"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), []byte("inside"), 0o600))
+
+	for name, tt := range map[string]struct {
+		link, target, read string
+		wantErr            bool
+	}{
+		"file outside":      {link: "link", target: "../file", read: "link", wantErr: true},
+		"file inside":       {link: "deploy/link", target: "../file", read: "deploy/link"},
+		"directory outside": {link: "up", target: "..", read: "up/file", wantErr: true},
+		"directory inside":  {link: "deploy/up", target: "..", read: "deploy/up/file"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, os.Symlink(tt.target, filepath.Join(dir, tt.link)))
+			content, err := ReadBoundedFileIn(dir, filepath.Join(dir, tt.read), errTestNotRegular, errTestTooLarge)
+			if tt.wantErr {
+				assert.ErrorContains(t, err, "escapes")
+				assert.Empty(t, content)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "inside", string(content))
+		})
+	}
 }

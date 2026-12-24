@@ -772,8 +772,20 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 
 	clonedRepo := cautils.GetClonedPath(path, cloneDepth)
 	if clonedRepo != "" {
-		// if the repo was cloned, add the workload path to the cloned repo
-		path = clonedRepo
+		// A cloned repository is read at the folder or file its URL names,
+		// such as .../tree/main/deploy, and at its root when the URL names none.
+		clonedInput, err := cautils.ClonedInputPath(path, cloneDepth)
+		if err != nil {
+			return "", nil, nil, nil, err
+		}
+		path = clonedInput
+	}
+
+	// The files of a cloned repository are untrusted. A manifest or Terraform
+	// file that is a symlink out of the clone is skipped.
+	filesDir := workspaceDir
+	if filesDir == "" {
+		filesDir = clonedRepo
 	}
 
 	// Get repo root. A glob input is not a path on disk: anchor it at the
@@ -824,9 +836,9 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// generic Helm renderer left them alone. CRDs are filtered separately according
 	// to includeCRDs, so an omitted CRD remains available to the raw-file pass.
 	coveredChartDirectories := append(append([]string{}, renderedCharts...), ownedHelmCharts...)
-	sourceToWorkloads, fileSkips, filesErr := cautils.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, workspaceDir)
+	sourceToWorkloads, fileSkips, filesErr := cautils.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, filesDir)
 	allSkips = append(allSkips, fileSkips...)
-	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, workspaceDir)...)
+	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, filesDir)...)
 	allSkips = cautils.DeduplicateSkippedManifests(allSkips)
 	if filesErr != nil && !errors.Is(filesErr, cautils.ErrNoManifestFiles) {
 		if !errors.Is(filesErr, cautils.ErrManifestsNotLoaded) {
@@ -841,8 +853,8 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 			}
 		}
 	}
-	terraformSourceToWorkloads, terraformSkips, terraformPathLocations, err := cautils.LoadResourcesFromTerraformWithLocations(ctx, path, pathFilter, workspaceDir)
-	allSkips = append(allSkips, terraformSkips...)
+	terraformSourceToWorkloads, terraformSkips, terraformPathLocations, err := cautils.LoadResourcesFromTerraformWithLocations(ctx, path, pathFilter, filesDir)
+	allSkips = cautils.DeduplicateSkippedManifests(append(allSkips, terraformSkips...))
 	if err != nil {
 		return "", nil, nil, allSkips, err
 	}
