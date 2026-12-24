@@ -25,6 +25,7 @@ type MetricsQueryParams struct {
 	// Frameworks is a comma-separated list of frameworks to scan
 	// Example: "nsa,mitre,cis-v1.10.0"
 	// If not provided, or if one of the names is "all" (any case), all available frameworks will be scanned
+	// The other names are still looked up, so an unknown name fails the scrape even when "all" is present
 	Frameworks string `schema:"frameworks" json:"frameworks"`
 
 	// SkipPersistence is deprecated and ignored: a metrics scrape is always
@@ -177,8 +178,9 @@ func getPrometheusDefaultScanCommand(scanID, resultsFile, frameworksParam string
 	// Scan the frameworks requested via the query parameter (comma-separated
 	// list). Without any, scan all available frameworks (including CIS); the
 	// scan process sets their identifiers when ScanAll is true. As for
-	// POST /v1/scan, the "all" keyword also selects all frameworks and is not
-	// looked up as a framework name, and the other names are still scanned.
+	// POST /v1/scan with targetType "framework", the "all" keyword also selects
+	// all frameworks and is not looked up as a framework name, and the other
+	// names are still scanned.
 	frameworks := splitAndTrim(frameworksParam, ",")
 	scanInfo.ScanAll = len(frameworks) == 0 || slices.ContainsFunc(frameworks, getter.IsAllFrameworks)
 	policyIdentifiers := cautils.BuildPolicyIdentifiers(slices.DeleteFunc(frameworks, getter.IsAllFrameworks), utilsapisv1.KindFramework)

@@ -264,6 +264,7 @@ paths:
       parameters:
       - description: Comma-separated list of frameworks to scan (e.g. "nsa,mitre,cis-v1.10.0").
           If omitted, or if one of the names is "all" (any case), all available frameworks are scanned.
+          The other names are still looked up, so an unknown name fails the scrape even when "all" is present.
         in: query
         name: frameworks
         type: string
