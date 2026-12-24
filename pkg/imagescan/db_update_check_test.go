@@ -87,7 +87,7 @@ func TestNewVulnerabilityDBWithContext_FailedUpdateCheckWarnsAndUsesTheCache(t *
 	}
 }
 
-func TestRemoteOnlyScanService_OversizedListingFallsBackUntilRetry(t *testing.T) {
+func TestNewVulnerabilityDBWithContext_OversizedListingDoesNotRecordSuccessfulCheck(t *testing.T) {
 	installCfg, description := cachedVulnerabilityDB(t)
 	var calls atomic.Int32
 	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -99,13 +99,15 @@ func TestRemoteOnlyScanService_OversizedListingFallsBackUntilRetry(t *testing.T)
 	}))
 	defer mirror.Close()
 
-	for _, failed := range []bool{true, false} {
-		svc, err := NewRemoteOnlyScanServiceWithContext(t.Context(), distribution.Config{LatestURL: mirror.URL + "/latest.json"}, installCfg)
+	distCfg := distribution.Config{LatestURL: mirror.URL + "/latest.json"}
+	// The first response exceeds the limit only after the valid JSON.
+	// A fresh load must check again even with the one-hour check interval.
+	for _, wantRecorded := range []bool{false, true} {
+		provider, status, err := NewVulnerabilityDBWithContext(t.Context(), distCfg, installCfg, true)
 		require.NoError(t, err)
-		assert.NoError(t, svc.VulnDBStatus().Error)
-		assert.Equal(t, failed, svc.DBUpdateFailed())
-		assert.Equal(t, !failed, checkRecorded(t, installCfg))
-		svc.Close()
+		require.NoError(t, provider.Close())
+		assert.NoError(t, status.Error)
+		assert.Equal(t, wantRecorded, checkRecorded(t, installCfg))
 	}
 	assert.EqualValues(t, 2, calls.Load())
 }

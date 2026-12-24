@@ -33,16 +33,12 @@ var errTooManyRunningImageScans = errors.New("too many concurrent image scans in
 type imageScanner interface {
 	ScanWithOptions(ctx context.Context, userInput string, creds imagescan.RegistryCredentials, vulnerabilityExceptions, severityExceptions []string, options imagescan.ScanOptions) (*cautils.ImageScanData, error)
 	VulnDBStatus() *vulnerability.ProviderStatus
-	DBUpdateFailed() bool
-	Close()
 }
 
 type imageScanInitState struct {
-	done    chan struct{}
-	svc     imageScanner
-	err     error
-	users   sync.WaitGroup
-	retired chan struct{}
+	done chan struct{}
+	svc  imageScanner
+	err  error
 }
 
 type scanImageArgs struct {
@@ -822,28 +818,15 @@ func resolveEnvRegistryCredentials() imagescan.RegistryCredentials {
 	return creds
 }
 
-// acquireImageScanner lazily initializes the remote-only image scanner using a
+// getImageScanner lazily initializes the remote-only image scanner using a
 // single server-owned goroutine so caller cancellation never abandons or
-// duplicates an in-flight vulnerability database load. Release the scanner
-// after reading the results, which can still consult the database.
-func (ksServer *KubescapeMcpserver) acquireImageScanner(ctx context.Context) (imageScanner, func(), error) {
+// duplicates an in-flight vulnerability database load.
+func (ksServer *KubescapeMcpserver) getImageScanner(ctx context.Context) (imageScanner, error) {
 	ksServer.imageScanMu.Lock()
-	// A retry may replace the database on disk. Wait for the previous
-	// batch to finish using its fallback reader before starting that retry.
-	for ksServer.imageScanInitState != nil && ksServer.imageScanInitState.retired != nil {
-		retired := ksServer.imageScanInitState.retired
-		ksServer.imageScanMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, nil, ctx.Err()
-		case <-retired:
-		}
-		ksServer.imageScanMu.Lock()
-	}
 	if ksServer.imageScanSvc != nil {
 		svc := ksServer.imageScanSvc
 		ksServer.imageScanMu.Unlock()
-		return svc, func() {}, nil
+		return svc, nil
 	}
 	state := ksServer.imageScanInitState
 	if state == nil {
@@ -866,40 +849,23 @@ func (ksServer *KubescapeMcpserver) acquireImageScanner(ctx context.Context) (im
 			ksServer.imageScanMu.Lock()
 			st.svc = svc
 			st.err = err
-			if err == nil && svc != nil && svc.DBUpdateFailed() {
-				st.retired = make(chan struct{})
-			} else {
-				if err == nil {
-					ksServer.imageScanSvc = svc
-				}
+			if err == nil && svc != nil {
+				ksServer.imageScanSvc = svc
+			}
+			if ksServer.imageScanInitState == st {
 				ksServer.imageScanInitState = nil
 			}
 			close(st.done)
 			ksServer.imageScanMu.Unlock()
-
-			if st.retired != nil {
-				st.users.Wait()
-				svc.Close()
-				ksServer.imageScanMu.Lock()
-				ksServer.imageScanInitState = nil
-				close(st.retired)
-				ksServer.imageScanMu.Unlock()
-			}
 		}(state)
 	}
-	state.users.Add(1)
 	ksServer.imageScanMu.Unlock()
 
 	select {
 	case <-ctx.Done():
-		state.users.Done()
-		return nil, nil, ctx.Err()
+		return nil, ctx.Err()
 	case <-state.done:
-		if state.err != nil {
-			state.users.Done()
-			return nil, nil, state.err
-		}
-		return state.svc, state.users.Done, nil
+		return state.svc, state.err
 	}
 }
 
@@ -928,11 +894,10 @@ func initRemoteImageScannerWithDBDir(ctx context.Context, dbRootDir string) (ima
 // first initialization can wait on a slow vulnerability database mirror, and
 // scans that do not need the database must not queue behind it.
 func (ksServer *KubescapeMcpserver) runImageScan(ctx context.Context, args scanImageArgs) (*imageScanResponse, error) {
-	scanner, release, err := ksServer.acquireImageScanner(ctx)
+	scanner, err := ksServer.getImageScanner(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
 
 	sem := ksServer.getScanSem()
 	if err := sem.Acquire(ctx, 1); err != nil {
@@ -948,12 +913,7 @@ func (ksServer *KubescapeMcpserver) runImageScan(ctx context.Context, args scanI
 		return nil, err
 	}
 
-	resp := buildImageScanResponse(data, scanner.VulnDBStatus(), args)
-	if scanner.DBUpdateFailed() {
-		resp.Degraded = true
-		resp.Warning = strings.TrimSpace(resp.Warning + " Database update failed. Using the cached vulnerability database.")
-	}
-	return resp, nil
+	return buildImageScanResponse(data, scanner.VulnDBStatus(), args), nil
 }
 
 func buildImageScanResponse(data *cautils.ImageScanData, dbStatus *vulnerability.ProviderStatus, args scanImageArgs) *imageScanResponse {

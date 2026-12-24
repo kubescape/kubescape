@@ -727,8 +727,6 @@ type Service struct {
 	// dbStatus carries the loaded vulnerability DB status so scan results can
 	// surface DB freshness (ProviderStatus.Built). Nil when the DB failed to load.
 	dbStatus *vulnerability.ProviderStatus
-	// A usable local database can outlive a failed mirror update.
-	dbUpdateFailed bool
 	// keychain is the composed, build-once fallback used when no explicit
 	// RegistryCredentials/imagePullSecret matches a registry. See
 	// newRegistryKeychain for what it's composed of and in what order. It's
@@ -1570,12 +1568,6 @@ func (s *Service) VulnDBStatus() *vulnerability.ProviderStatus {
 	return s.dbStatus
 }
 
-// DBUpdateFailed reports whether the remote scanner fell back to a cached
-// database after an update failure. Its build age alone cannot tell us this.
-func (s *Service) DBUpdateFailed() bool {
-	return s != nil && s.dbUpdateFailed
-}
-
 type ctxDistributionClient struct {
 	ctx          context.Context
 	cfg          distribution.Config
@@ -1929,41 +1921,34 @@ func NewVulnerabilityDB(distCfg distribution.Config, installCfg installation.Con
 // NewVulnerabilityDBWithContext loads the Grype vulnerability DB while binding
 // listing and archive fetches to ctx so stalled mirrors abort promptly.
 func NewVulnerabilityDBWithContext(ctx context.Context, distCfg distribution.Config, installCfg installation.Config, update bool) (vulnerability.Provider, *vulnerability.ProviderStatus, error) {
-	vp, status, _, err := loadVulnerabilityDBWithContext(ctx, distCfg, installCfg, update)
-	return vp, status, err
-}
-
-func loadVulnerabilityDBWithContext(ctx context.Context, distCfg distribution.Config, installCfg installation.Config, update bool) (vulnerability.Provider, *vulnerability.ProviderStatus, bool, error) {
 	client, err := newCtxDistributionClient(ctx, distCfg)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("unable to create distribution client: %w", err)
+		return nil, nil, fmt.Errorf("unable to create distribution client: %w", err)
 	}
 	c, err := installation.NewCurator(installCfg, client)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("unable to create curator: %w", err)
+		return nil, nil, fmt.Errorf("unable to create curator: %w", err)
 	}
-	var updateFailed bool
 	if update {
 		if _, err := c.Update(); err != nil {
 			if ctx != nil && ctx.Err() != nil {
-				return nil, nil, false, ctx.Err()
+				return nil, nil, ctx.Err()
 			}
 			if distCfg.RequireUpdateCheck {
-				return nil, nil, false, fmt.Errorf("unable to update db: %w", err)
+				return nil, nil, fmt.Errorf("unable to update db: %w", err)
 			}
-			updateFailed = true
 			logger.L().Warning("error updating vulnerability db", helpers.Error(err))
 		}
 	}
 	s := c.Status()
 	if s.Error != nil {
-		return nil, nil, false, s.Error
+		return nil, nil, s.Error
 	}
 	rdr, err := c.Reader()
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("unable to create db reader: %w", err)
+		return nil, nil, fmt.Errorf("unable to create db reader: %w", err)
 	}
-	return v6.NewVulnerabilityProvider(rdr), &s, updateFailed, nil
+	return v6.NewVulnerabilityProvider(rdr), &s, nil
 }
 
 func NewScanService(distCfg distribution.Config, installCfg installation.Config) (*Service, error) {
@@ -1983,14 +1968,13 @@ func NewRemoteOnlyScanService(distCfg distribution.Config, installCfg installati
 // NewRemoteOnlyScanServiceWithContext creates a remote-only Service while binding
 // vulnerability DB fetches to ctx.
 func NewRemoteOnlyScanServiceWithContext(ctx context.Context, distCfg distribution.Config, installCfg installation.Config) (*Service, error) {
-	vp, status, updateFailed, err := loadVulnerabilityDBWithContext(ctx, distCfg, installCfg, true)
+	vp, status, err := NewVulnerabilityDBWithContext(ctx, distCfg, installCfg, true)
 	if err = validateDBLoad(err, status); err != nil {
 		return nil, wrapDBLoadError(err, true)
 	}
 	return &Service{
 		vp:                 vp,
 		dbStatus:           status,
-		dbUpdateFailed:     updateFailed,
 		useDefaultMatchers: true,
 		vexClient:          NewVexClient(),
 		sources:            []string{"registry"},
