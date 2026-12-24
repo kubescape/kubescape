@@ -431,20 +431,28 @@ func gitLabDuplicateVulnerabilityIDError(id string) error {
 	return fmt.Errorf("gitlab vulnerability pagination returned duplicate vulnerability id %q, result may be unstable", id)
 }
 
-func appendUniqueGitLabNodes(nodes []gitlabVulnerabilityNode, seen map[string]struct{}, page []gitlabVulnerabilityNode) ([]gitlabVulnerabilityNode, string) {
+// Remember every ID, even when a partial node lacks an image. The map value
+// records whether we kept a usable node, so a later copy can still supply the
+// missing evidence while also flagging the unstable pagination.
+func appendUniqueGitLabNodes(nodes []gitlabVulnerabilityNode, seen map[string]bool, page []gitlabVulnerabilityNode, requireTitle bool) ([]gitlabVulnerabilityNode, string) {
 	var duplicateID string
 	for _, node := range page {
+		usable := strings.TrimSpace(node.Location.Image) != "" && (!requireTitle || strings.TrimSpace(node.Title) != "")
 		id := strings.TrimSpace(node.ID)
 		if id != "" {
-			if _, exists := seen[id]; exists {
+			if kept, exists := seen[id]; exists {
 				if duplicateID == "" {
 					duplicateID = id
 				}
-				continue
+				if kept {
+					continue
+				}
 			}
-			seen[id] = struct{}{}
+			seen[id] = usable
 		}
-		nodes = append(nodes, node)
+		if usable {
+			nodes = append(nodes, node)
+		}
 	}
 	return nodes, duplicateID
 }
@@ -488,7 +496,7 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 	fallback := query == gitLabFallbackVulnerabilityQuery
 	var fetchErr, metadataErr error
 	seenCursors := make(map[string]struct{})
-	seenIDs := make(map[string]struct{})
+	seenIDs := make(map[string]bool)
 	pagesFetched := 0
 
 	for hasNextPage {
@@ -522,11 +530,6 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 				break
 			}
 
-			// A fallback node needs only an image to establish scan evidence.
-			page := resp.Data.Project.Vulnerabilities
-			page.Nodes = slices.DeleteFunc(page.Nodes, func(node gitlabVulnerabilityNode) bool {
-				return strings.TrimSpace(node.Location.Image) == "" || (!fallback && strings.TrimSpace(node.Title) == "")
-			})
 			if !fallback || !resp.onlyFindingMetadataErrors() {
 				fetchErr = graphqlErr
 			} else if metadataErr == nil {
@@ -552,7 +555,9 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 		// Seeing one twice across pages means pagination shifted under us, so
 		// keep each unique node, stop, and report an unstable listing.
 		var duplicateID string
-		nodes, duplicateID = appendUniqueGitLabNodes(nodes, seenIDs, resp.Data.Project.Vulnerabilities.Nodes)
+		// Partial active findings need a title. Fallback evidence only needs an image.
+		requireTitle := len(resp.Errors) > 0 && !fallback
+		nodes, duplicateID = appendUniqueGitLabNodes(nodes, seenIDs, resp.Data.Project.Vulnerabilities.Nodes, requireTitle)
 		if duplicateID != "" {
 			fetchErr = errors.Join(fetchErr, gitLabDuplicateVulnerabilityIDError(duplicateID))
 			logger.L().Warning("stopping unstable gitlab vulnerability pagination", helpers.Error(fetchErr))
