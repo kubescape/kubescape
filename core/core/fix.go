@@ -78,6 +78,12 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 
 	fixInfo.ReportFile = strings.TrimSpace(fixInfo.ReportFile)
 	fixInfo.OutputDir = strings.TrimSpace(fixInfo.OutputDir)
+	if fixInfo.OutputDir != "" {
+		// Cleaned once, here: the system reads link/.. through the symlink, while
+		// a joined path drops both parts. Checking, writing, listing and the apply
+		// hint must all mean the same directory.
+		fixInfo.OutputDir = filepath.Clean(fixInfo.OutputDir)
+	}
 	fixInfo.OutputPatch = strings.TrimSpace(fixInfo.OutputPatch)
 	fixInfo.KustomizeDir = strings.TrimSpace(fixInfo.KustomizeDir)
 	fixInfo.PostRendererDir = strings.TrimSpace(fixInfo.PostRendererDir)

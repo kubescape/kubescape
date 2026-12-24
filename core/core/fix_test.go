@@ -2340,6 +2340,39 @@ func TestFix_ClusterOutputDirWithEarlierManifestsNamesOnlyThisRun(t *testing.T) 
 	assert.NotContains(t, out, "kubectl apply -f "+quote+outputDir+quote)
 }
 
+// local/link/.. is local once cleaned, but the system reads it as the parent of
+// the link's target. A stale manifest in the directory that is written to must
+// be seen either way.
+func TestFix_ClusterOutputDirThroughSymlinkParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves .. before it follows links")
+	}
+	dir := t.TempDir()
+	reportPath := buildClusterReportFrom(t, dir, "v4.0.24")
+	local, actual := filepath.Join(dir, "local"), filepath.Join(dir, "actual")
+	require.NoError(t, os.MkdirAll(local, 0700))
+	require.NoError(t, os.MkdirAll(filepath.Join(actual, "sub"), 0700))
+	require.NoError(t, os.Symlink(filepath.Join(actual, "sub"), filepath.Join(local, "link")))
+	require.NoError(t, os.WriteFile(filepath.Join(local, "stale.yaml"), []byte("kind: Deployment\n"), 0600))
+	outputDir := local + "/link/.."
+
+	logs := captureLoggerOutput(t)
+	ks := NewKubescape(context.Background())
+	require.NoError(t, ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputDir: outputDir, NoConfirm: true}))
+
+	entries, err := os.ReadDir(actual)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "nothing is written beside the link's target")
+	manifests, err := filepath.Glob(filepath.Join(local, "*.yaml"))
+	require.NoError(t, err)
+	require.Len(t, manifests, 2, "the patched manifest is written beside the stale one")
+
+	out := logs()
+	assert.Contains(t, out, "do not apply the whole directory: stale.yaml")
+	assert.Contains(t, out, "apply only those with: kubectl apply -f '"+local+"/")
+	assert.NotContains(t, out, "kubectl apply -f '"+local+"'")
+}
+
 // The printed command is meant to be copied, so the shell must read the
 // directory as one word.
 func TestFix_ClusterOutputDirApplyHintIsQuoted(t *testing.T) {
