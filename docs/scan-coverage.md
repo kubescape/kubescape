@@ -366,6 +366,11 @@ Coverage is an aggregate measure of scan completeness, not the
 percentage of Terraform resources successfully scanned. A lower
 threshold may therefore allow scans with skipped resources.
 
+This migration applies to both Terraform file and directory scans.
+The coverage gate evaluates recorded coverage limitations; it does
+not guarantee that every Terraform resource was discovered or
+successfully rendered.
+
 Inspect the skipped-manifest entries in the scan coverage report
 for diagnostic reasons. The coverage gate complements, rather than
 replaces, compliance and severity thresholds.
