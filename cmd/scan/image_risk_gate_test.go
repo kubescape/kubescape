@@ -13,13 +13,14 @@ import (
 
 type riskGateKubescape struct {
 	usageThresholdKubescape
-	exceeds  bool
-	err      error
-	scanInfo *cautils.ScanInfo
+	exceeds     bool
+	err         error
+	scanInfo    *cautils.ScanInfo
+	imgScanInfo *metav1.ImageScanInfo
 }
 
-func (m *riskGateKubescape) ScanImageContext(_ context.Context, _ *metav1.ImageScanInfo, scanInfo *cautils.ScanInfo) (bool, error) {
-	m.scanInfo = scanInfo
+func (m *riskGateKubescape) ScanImageContext(_ context.Context, imgScanInfo *metav1.ImageScanInfo, scanInfo *cautils.ScanInfo) (bool, error) {
+	m.scanInfo, m.imgScanInfo = scanInfo, imgScanInfo
 	return m.exceeds, m.err
 }
 

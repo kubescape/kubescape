@@ -1,6 +1,7 @@
 package exposure
 
 import (
+	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
@@ -55,7 +56,13 @@ func hasInvalidHostname(listenerHost string, routeHosts []string) bool {
 var gatewayHostname = regexp.MustCompile(`^(\*\.)?[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
 
 // isValidGatewayHostname expects a lowercased host. 253 is the CRD's MaxLength.
+// The Gateway API does not allow IP addresses, but the CRD pattern lets a dotted
+// IPv4 address through, so it is rejected here. The pattern has no colon and
+// already rejects IPv6.
 func isValidGatewayHostname(host string) bool {
+	if _, err := netip.ParseAddr(strings.TrimPrefix(host, "*.")); err == nil {
+		return false
+	}
 	return len(host) <= 253 && gatewayHostname.MatchString(host)
 }
 

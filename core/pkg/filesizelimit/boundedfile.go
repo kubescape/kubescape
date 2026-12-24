@@ -19,8 +19,27 @@ func OpenBoundedFile(path string, notRegularErr, tooLargeErr error) (*os.File, i
 	if strings.TrimSpace(path) == "" {
 		return nil, 0, os.ErrNotExist
 	}
-	cleaned := filepath.Clean(path)
-	info, err := os.Stat(cleaned)
+	return openBoundedFile(osFiles{}, filepath.Clean(path), path, notRegularErr, tooLargeErr)
+}
+
+// files opens files by name: anywhere with osFiles, or below one directory with
+// an *os.Root.
+type files interface {
+	Stat(name string) (os.FileInfo, error)
+	OpenFile(name string, flag int, perm os.FileMode) (*os.File, error)
+}
+
+type osFiles struct{}
+
+func (osFiles) Stat(name string) (os.FileInfo, error) { return os.Stat(name) }
+
+func (osFiles) OpenFile(name string, flag int, perm os.FileMode) (*os.File, error) {
+	return os.OpenFile(name, flag, perm)
+}
+
+// openBoundedFile opens name in from. The errors name the file by path.
+func openBoundedFile(from files, name, path string, notRegularErr, tooLargeErr error) (*os.File, int64, error) {
+	info, err := from.Stat(name)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -28,7 +47,7 @@ func OpenBoundedFile(path string, notRegularErr, tooLargeErr error) (*os.File, i
 		return nil, 0, err
 	}
 
-	file, err := os.OpenFile(cleaned, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := from.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -58,6 +77,31 @@ func ReadBoundedFile(path string, notRegularErr, tooLargeErr error) ([]byte, err
 	if err != nil {
 		return nil, err
 	}
+	return readBounded(file, limit, path, tooLargeErr)
+}
+
+// ReadBoundedFileIn is ReadBoundedFile for a path in dir, such as a file of a
+// cloned repository. A symlink that leads out of dir is refused, whether it is
+// the file or one of the directories in path.
+func ReadBoundedFileIn(dir, path string, notRegularErr, tooLargeErr error) ([]byte, error) {
+	name, err := filepath.Rel(dir, path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	file, limit, err := openBoundedFile(root, name, path, notRegularErr, tooLargeErr)
+	if err != nil {
+		return nil, err
+	}
+	return readBounded(file, limit, path, tooLargeErr)
+}
+
+// readBounded reads file up to limit and closes it.
+func readBounded(file *os.File, limit int64, path string, tooLargeErr error) ([]byte, error) {
 	defer file.Close()
 
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))

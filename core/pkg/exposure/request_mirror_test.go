@@ -149,6 +149,30 @@ func TestBackendMirrorKeepsUnverifiedParentPossible(t *testing.T) {
 	require.False(t, paths[0].Possible, "independent direct backend must preserve confirmed exposure")
 }
 
+func TestBackendMirrorNamesBothCauses(t *testing.T) {
+	for _, tc := range []struct {
+		name, parentNamespace string
+		want                  Uncertainty
+	}{
+		{"parent in another namespace", "other", Uncertainty{Hostname: true, ReferenceGrant: true}},
+		{"parent in the same namespace", "edge", Uncertainty{Hostname: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := crossNSRoute(t, "HTTPRoute", func(backend, _ map[string]any) {
+				backend["name"], backend["namespace"], backend["port"] = "primary", tc.parentNamespace, 80
+				backend["filters"] = []any{mirrorFilter(map[string]any{"name": "shadow", "port": 80}, nil)}
+			})
+			route.Hostnames = []string{"app.${DOMAIN}"}
+			shadow := svc("edge", "shadow", corev1.ServiceTypeClusterIP)
+			idx := NewIndex([]corev1.Service{shadow}, nil, []gatewayRoute{route}, []gateway{edgeGateway}, nil)
+
+			paths, why := idx.ServiceExposureWithCause(ref("edge", "shadow"))
+			require.Empty(t, paths)
+			require.Equal(t, tc.want, why)
+		})
+	}
+}
+
 func TestMirrorDecoderPreservesOrdinaryBackends(t *testing.T) {
 	r := mirrorRoute(t, "HTTPRoute", mirrorFilter(map[string]any{"name": "shadow", "port": 80}, nil), false, 1)
 	idx := NewIndex([]corev1.Service{svc("app", "primary", corev1.ServiceTypeClusterIP), svc("app", "shadow", corev1.ServiceTypeClusterIP)}, nil, []gatewayRoute{r}, nil, nil)
