@@ -687,6 +687,43 @@ func TestLoadResourcesFromHelmChartsInClone(t *testing.T) {
 		}
 	})
 
+	t.Run("Chart.yaml that leads to no file", func(t *testing.T) {
+		// A file that is not there cannot be read, but where the link leads
+		// still decides: out of the clone, the chart is rejected like one
+		// whose Chart.yaml leads to a file there. In the clone, the directory
+		// has no Chart.yaml, and is not a chart.
+		for name, tt := range map[string]struct {
+			target  string
+			escapes bool
+		}{
+			"outside": {target: filepath.Join(workspace, "missing", "Chart.yaml"), escapes: true},
+			"inside":  {target: filepath.Join(clone, "missing", "Chart.yaml")},
+		} {
+			chartDir := newChart(t, filepath.Join("dangling", name))
+			chartFile := filepath.Join(chartDir, "Chart.yaml")
+			require.NoError(t, os.Remove(chartFile))
+			if err := os.Symlink(tt.target, chartFile); err != nil {
+				t.Skipf("skipping symlink test: %v", err)
+			}
+			assert.False(t, pathcontainment.IsPathContained(clone, chartFile), "%s: a link to no file resolves to no path", name)
+
+			_, _, rendered, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, HelmValueOptions{}, nil, nil)
+			if tt.escapes {
+				assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace, name)
+			} else {
+				assert.NoError(t, err, name)
+			}
+			assert.Empty(t, rendered, name)
+			assert.Equal(t, tt.escapes, isUnrenderedHelmTemplate(filepath.Join(chartDir, "templates", "configmap.yaml"), clone), name)
+		}
+
+		// Found in a broader scan, neither is rendered.
+		workloads, _, rendered, err := LoadResourcesFromHelmChartsInClone(context.TODO(), filepath.Join(clone, "dangling"), clone, HelmValueOptions{}, nil, nil)
+		require.NoError(t, err)
+		assert.Empty(t, workloads)
+		assert.Empty(t, rendered)
+	})
+
 	t.Run("packaged dependency is rendered", func(t *testing.T) {
 		chartDir := newChart(t, "parent")
 		require.NoError(t, os.Mkdir(filepath.Join(chartDir, "charts"), 0o750))

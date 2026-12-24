@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -36,12 +37,25 @@ func TestChartFileOutsideClonedRepositoryIsNotOpened(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "chart", "templates", "pod.yaml"), []byte(singlePodManifest), 0o600))
 	})
 
+	const (
+		repository = "https://github.com/kubescape/kubescape"
+		chart      = "https://github.com/kubescape/kubescape/tree/main/chart"
+	)
+	type scan struct {
+		skipped []cautils.SkippedManifest
+		err     error
+	}
+	// The workspace holds the clone and the FIFO: only the clone keeps the
+	// Chart.yaml from the FIFO.
 	for name, tt := range map[string]struct {
-		link    string
-		wantErr error
+		link      string
+		workspace []string
+		wantErr   error
 	}{
-		"repository": {link: "https://github.com/kubescape/kubescape"},
-		"chart":      {link: "https://github.com/kubescape/kubescape/tree/main/chart", wantErr: pathcontainment.ErrPathEscapesWorkspace},
+		"repository":                {link: repository},
+		"chart":                     {link: chart, wantErr: pathcontainment.ErrPathEscapesWorkspace},
+		"repository in a workspace": {link: repository, workspace: []string{outside}},
+		"chart in a workspace":      {link: chart, workspace: []string{outside}, wantErr: pathcontainment.ErrPathEscapesWorkspace},
 	} {
 		t.Run(name, func(t *testing.T) {
 			scanInfo := &cautils.ScanInfo{InputPatterns: []string{tt.link}}
@@ -51,19 +65,22 @@ func TestChartFileOutsideClonedRepositoryIsNotOpened(t *testing.T) {
 			require.NoError(t, err, "the symlink must lead to the FIFO")
 			require.NotZero(t, info.Mode()&os.ModeNamedPipe, "the symlink must lead to the FIFO")
 
-			done := make(chan error, 1)
+			done := make(chan scan, 1)
 			go func() {
-				_, _, _, err := getResourcesFromPath(context.Background(), tt.link, cautils.HelmValueOptions{}, nil)
-				done <- err
+				_, _, skipped, err := getResourcesFromPath(context.Background(), tt.link, cautils.HelmValueOptions{}, nil, tt.workspace...)
+				done <- scan{skipped: skipped, err: err}
 			}()
 
 			select {
-			case err := <-done:
-				if tt.wantErr == nil {
-					require.NoError(t, err)
-				} else {
-					require.ErrorIs(t, err, tt.wantErr)
+			case got := <-done:
+				if tt.wantErr != nil {
+					require.ErrorIs(t, got.err, tt.wantErr)
+					return
 				}
+				require.NoError(t, got.err)
+				require.Len(t, got.skipped, 1)
+				assert.Equal(t, filepath.Join(cautils.GetClonedPath(tt.link), "chart", "templates", "pod.yaml"), got.skipped[0].Path)
+				assert.Contains(t, got.skipped[0].Reason, "its chart was not rendered")
 			case <-time.After(5 * time.Second):
 				t.Fatal("the scan opened the Chart.yaml that leads out of the clone")
 			}

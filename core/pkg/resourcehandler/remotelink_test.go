@@ -305,6 +305,16 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 			require.NoError(t, os.Symlink("../../../"+target, filepath.Join(chartDir, "Chart.yaml")))
 			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "pod.yaml"), fmt.Appendf(nil, pod, name), 0o600))
 		}
+
+		// A Chart.yaml that leads to no file leads out of the clone too when
+		// the file would be outside. With the file in the clone, the directory
+		// has no Chart.yaml, and is not a chart.
+		for name, target := range map[string]string{"dangling": "../../../missing.chart", "danglinginside": "../missing.chart"} {
+			chartDir := newChart(dir, name)
+			require.NoError(t, os.Remove(filepath.Join(chartDir, "Chart.yaml")))
+			require.NoError(t, os.Symlink(target, filepath.Join(chartDir, "Chart.yaml")))
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "pod.yaml"), fmt.Appendf(nil, pod, name), 0o600))
+		}
 	})
 	helmValueOpts := cautils.HelmValueOptions{ValueFiles: []string{values}}
 
@@ -336,6 +346,8 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 			assert.False(t, names["shown"], "the .helmignore outside the clone must not be applied")
 			assert.False(t, names["chartfile"])
 			assert.False(t, names["notchartfile"], "a template is not a manifest, whatever the Chart.yaml leads to")
+			assert.False(t, names["dangling"], "nor when the Chart.yaml leads to no file outside the clone")
+			assert.True(t, names["danglinginside"], "a directory with no Chart.yaml is not a chart")
 
 			reasons := map[string]string{}
 			for _, skip := range skipped {
@@ -343,11 +355,11 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 				require.NoError(t, err)
 				reasons[filepath.ToSlash(file)] = skip.Reason
 			}
-			require.Len(t, reasons, 6)
+			require.Len(t, reasons, 7)
 			assert.Contains(t, reasons["charts/template/templates/outside.yaml"], "escapes")
 			for _, file := range []string{
 				"charts/files/templates/configmap.yaml", "charts/ignore/templates/hidden.yaml", "charts/ignore/templates/shown.yaml",
-				"charts/chartfile/templates/pod.yaml", "charts/notchartfile/templates/pod.yaml",
+				"charts/chartfile/templates/pod.yaml", "charts/notchartfile/templates/pod.yaml", "charts/dangling/templates/pod.yaml",
 			} {
 				assert.Contains(t, reasons[file], "its chart was not rendered", file)
 			}
@@ -356,7 +368,7 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 
 	// A link to such a chart itself fails the scan, as a chart that fails to
 	// render does.
-	for _, name := range []string{"template", "files", "ignore", "chartfile", "notchartfile"} {
+	for _, name := range []string{"template", "files", "ignore", "chartfile", "notchartfile", "dangling"} {
 		t.Run(name, func(t *testing.T) {
 			link := "https://github.com/kubescape/kubescape/tree/main/charts/" + name
 			scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
@@ -366,6 +378,35 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 			_, workloads, _, err := getResourcesFromPath(context.Background(), link, helmValueOpts, nil)
 			require.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
 			assert.Empty(t, workloads)
+		})
+	}
+}
+
+// A chart above the clone is not one of the repository. That the clone is
+// below its templates directory does not make the manifests of the repository
+// templates of that chart, whether its Chart.yaml is one of a chart or not.
+func TestChartAboveClonedRepositoryDoesNotClaimItsManifests(t *testing.T) {
+	const link = "https://github.com/kubescape/kubescape"
+	for name, chartFile := range map[string]string{
+		"chart":       "apiVersion: v2\nname: above\nversion: 0.1.0\n",
+		"not a chart": "kind: Pod\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			above := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(above, "Chart.yaml"), []byte(chartFile), 0o600))
+			require.NoError(t, os.Mkdir(filepath.Join(above, "templates"), 0o750))
+			t.Setenv("TMPDIR", filepath.Join(above, "templates")) // the clone is made in it
+			serveRepository(t)
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
+			t.Cleanup(scanInfo.Cleanup)
+			require.NoError(t, scanInfo.MaterializeRemoteInputs(context.Background()))
+			require.Equal(t, filepath.Join(above, "templates"), filepath.Dir(cautils.GetClonedPath(link)))
+
+			_, workloads, skipped, err := getResourcesFromPath(context.Background(), link, cautils.HelmValueOptions{}, nil)
+			require.NoError(t, err)
+			require.Len(t, workloads, 1)
+			assert.Equal(t, "test-pod", workloads[0].GetName())
+			assert.Empty(t, skipped)
 		})
 	}
 }
