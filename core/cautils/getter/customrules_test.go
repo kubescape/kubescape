@@ -3,6 +3,7 @@ package getter
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
@@ -13,6 +14,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/text/encoding/unicode"
 )
+
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+		require.NoError(t, err)
+	}
+}
 
 func TestLoadCustomRules_EmptyPath(t *testing.T) {
 	fw, err := LoadCustomRules("")
@@ -138,6 +149,70 @@ func TestLoadCustomRules_SingleRuleDirectoryPath(t *testing.T) {
 
 	require.Len(t, fw.Controls, 1)
 	assert.Equal(t, "custom-approve-csr-v1", fw.Controls[0].ControlID)
+}
+
+func TestLoadCustomRules_FromSymlinkedRuleDirectories(t *testing.T) {
+	dir := t.TempDir()
+
+	regoTarget := writeRuleDir(t, t.TempDir(), "linked-rego", rbacRuleMetadata)
+	symlinkOrSkip(t, regoTarget, filepath.Join(dir, "linked-rego"))
+
+	policyTarget := filepath.Join(t.TempDir(), "linked-policy")
+	require.NoError(t, os.MkdirAll(policyTarget, 0o750))
+	policy := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-host-network
+spec:
+  validations:
+    - expression: "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(policyTarget, ruledir.CELPolicyFileName), []byte(policy), 0o600))
+	symlinkOrSkip(t, policyTarget, filepath.Join(dir, "linked-policy"))
+
+	fw, err := LoadCustomRules(dir)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+
+	ids := make([]string, 0, len(fw.Controls))
+	for _, control := range fw.Controls {
+		ids = append(ids, control.ControlID)
+	}
+	assert.ElementsMatch(t, []string{"custom-linked-rego", "custom-disallow-host-network"}, ids)
+}
+
+func TestLoadCustomRules_RealCELDirectoryAndSymlinkLoadOnce(t *testing.T) {
+	dir := t.TempDir()
+	policyTarget := filepath.Join(dir, "real-policy")
+	require.NoError(t, os.MkdirAll(policyTarget, 0o750))
+	policy := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-host-network
+spec:
+  validations:
+    - expression: "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(policyTarget, ruledir.CELPolicyFileName), []byte(policy), 0o600))
+	symlinkOrSkip(t, policyTarget, filepath.Join(dir, "linked-policy"))
+
+	fw, err := LoadCustomRules(dir)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	require.Len(t, fw.Controls, 1)
+	assert.Equal(t, "custom-disallow-host-network", fw.Controls[0].ControlID)
+}
+
+func TestLoadCustomRules_RealRegoDirectoryAndSymlinkLoadOnce(t *testing.T) {
+	dir := t.TempDir()
+	target := writeRuleDir(t, dir, "no-latest", rbacRuleMetadata)
+	symlinkOrSkip(t, target, filepath.Join(dir, "current"))
+
+	fw, err := LoadCustomRules(dir)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	require.Len(t, fw.Controls, 1)
+	assert.Equal(t, "custom-no-latest", fw.Controls[0].ControlID)
 }
 
 func TestLoadCustomRules_MixedLayouts(t *testing.T) {
