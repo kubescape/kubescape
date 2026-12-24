@@ -123,12 +123,6 @@ curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/status?id=scan-
 curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=scan-12345" -o results.json
 ```
 
-### Get Latest Results
-
-```bash
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/results -o results.json
-```
-
 ### Delete Cached Results
 
 ```bash
@@ -266,15 +260,15 @@ kubectl get networkpolicies -n kubescape
 For large clusters, use asynchronous scanning:
 
 ```bash
-# Trigger scan (returns immediately)
-curl -X POST http://127.0.0.1:8080/v1/scan \
+# Trigger scan (returns immediately) and keep its ID
+SCAN_ID=$(curl -s -X POST http://127.0.0.1:8080/v1/scan \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"targetType": "framework", "targetNames": ["nsa"]}'
+  -d '{"targetType": "framework", "targetNames": ["nsa"]}' | jq -r '.id')
 
 # Poll for status
 while true; do
-  STATUS=$(curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/status | jq -r '.type')
+  STATUS=$(curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/status?id=$SCAN_ID" | jq -r '.type')
   if [ "$STATUS" != "busy" ]; then
     break
   fi
@@ -282,7 +276,7 @@ while true; do
 done
 
 # Get results
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/results -o results.json
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID" -o results.json
 ```
 
 ### Permission Errors
