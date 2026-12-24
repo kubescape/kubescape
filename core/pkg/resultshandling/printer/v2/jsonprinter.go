@@ -37,10 +37,10 @@ type JsonPrinter struct {
 	writer *os.File
 }
 
-// reportLegacyAzureIDs includes the pre-qualification IDs of RBAC vectors,
+// reportAzureIDs includes the corresponding IDs of RBAC vectors,
 // whose IDs are the sorted IDs of their related manifests plus the subject.
-func reportLegacyAzureIDs(session *cautils.OPASessionObj) map[string]string {
-	aliases := maps.Clone(session.LegacyAzureResourceIDs)
+func reportAzureIDs(session *cautils.OPASessionObj, ids map[string]string) map[string]string {
+	aliases := maps.Clone(ids)
 	for _, result := range session.ResourcesResult {
 		id := result.ResourceID
 		resource, _ := session.GetResource(id)
@@ -55,7 +55,7 @@ func reportLegacyAzureIDs(session *cautils.OPASessionObj) map[string]string {
 				continue
 			}
 			id := related.GetID()
-			if legacy, ok := session.LegacyAzureResourceIDs[id]; ok {
+			if legacy, ok := ids[id]; ok {
 				id, changed = legacy, true
 			}
 			parts = append(parts, id)
@@ -260,7 +260,10 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 		s.field(&first, "exceptionAudit", opaSessionObj.ExceptionAudit)
 	}
 	if len(opaSessionObj.LegacyAzureResourceIDs) != 0 && !opaSessionObj.SourcePathsAnonymized {
-		s.field(&first, "legacyAzureResourceIDs", reportLegacyAzureIDs(opaSessionObj))
+		s.field(&first, "legacyAzureResourceIDs", reportAzureIDs(opaSessionObj, opaSessionObj.LegacyAzureResourceIDs))
+	}
+	if len(opaSessionObj.AzureManifestIDs) != 0 && !opaSessionObj.SourcePathsAnonymized {
+		s.field(&first, "azureManifestIDs", reportAzureIDs(opaSessionObj, opaSessionObj.AzureManifestIDs))
 	}
 	if len(opaSessionObj.NamespaceSummaries) > 0 {
 		s.field(&first, "namespaceSummaries", opaSessionObj.NamespaceSummaries)

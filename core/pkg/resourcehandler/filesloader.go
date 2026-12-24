@@ -60,6 +60,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	sessionObj.CloneIdentities = make(map[string]string)
 	sessionObj.ManifestDigests = make(cautils.ManifestDigests)
 	sessionObj.LegacyAzureResourceIDs = nil
+	sessionObj.AzureManifestIDs = nil
 	var inputs []loadedInput
 	var inputErrors []error
 	helmRendered := false
@@ -144,6 +145,12 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 					sessionObj.CloneRoots[id] = input.cloneRoot
 				}
 			}
+		}
+		if len(input.azureManifestIDs) != 0 {
+			if sessionObj.AzureManifestIDs == nil {
+				sessionObj.AzureManifestIDs = make(map[string]string)
+			}
+			maps.Copy(sessionObj.AzureManifestIDs, input.azureManifestIDs)
 		}
 		if len(input.legacyAzureIDs) != 0 {
 			if sessionObj.LegacyAzureResourceIDs == nil {
@@ -315,11 +322,12 @@ const terraformFileType = "Terraform"
 // of the other inputs.
 type loadedInput struct {
 	cloneRoot string
-	root           string       // local root its paths are reported against; "" when it has none
-	remote         remoteAnchor // zero for a local input
-	legacyAzureIDs map[string]string
-	sources        map[string]reporthandling.Source
-	workloads      []workloadinterface.IMetadata
+	root             string       // local root its paths are reported against; "" when it has none
+	remote           remoteAnchor // zero for a local input
+	legacyAzureIDs   map[string]string
+	azureManifestIDs map[string]string
+	sources          map[string]reporthandling.Source
+	workloads        []workloadinterface.IMetadata
 	// terraformLocations is the Terraform resource block of each resource
 	// converted from a .tf file, by resource ID.
 	terraformLocations map[string]cautils.SourceLocation
@@ -352,6 +360,11 @@ func anchorInputs(ctx context.Context, inputs []loadedInput) {
 		}
 	}
 	if len(anchors) < 2 {
+		for i := range inputs {
+			if inputs[i].remote.azure {
+				rekeyPlainManifests(&inputs[i], "", nil, unchangedSource)
+			}
+		}
 		return
 	}
 
@@ -493,7 +506,23 @@ func rekeyPlainManifests(input *loadedInput, prefix string, prefixes map[remoteM
 			}
 			input.legacyAzureIDs[lw.GetID()] = legacyID
 		}
-		rebased[lw.GetID()] = rebase(source)
+		id := lw.GetID()
+		if input.remote.azure {
+			// Keep project identity even when this scan needs no qualification.
+			// Use the normal workload ID format without the document index.
+			file := source.RelativePath
+			if file == "" {
+				file = originalPath
+			}
+			final := lw.GetPath()
+			lw.SetPath(filepath.ToSlash(filepath.Join(input.remote.qualified, file)))
+			if input.azureManifestIDs == nil {
+				input.azureManifestIDs = make(map[string]string)
+			}
+			input.azureManifestIDs[id] = lw.GetID()
+			lw.SetPath(final)
+		}
+		rebased[id] = rebase(source)
 	}
 	input.sources = rebased
 }

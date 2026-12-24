@@ -136,6 +136,8 @@ type OPASessionObj struct {
 	ManifestDigests      ManifestDigests                    `json:"-"`
 	// LegacyAzureResourceIDs records the pre-qualification ID of rekeyed manifests.
 	LegacyAzureResourceIDs map[string]string `json:"-"`
+	// AzureManifestIDs identifies a workload by project and file across document index changes.
+	AzureManifestIDs map[string]string `json:"-"`
 	// TerraformSourceLocations maps each resource ID to its Terraform block
 	// and the source positions of fields written in that file. It is
 	// per scan, so scans in one process don't share or overwrite locations.

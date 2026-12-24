@@ -14,10 +14,12 @@ import (
 func azureReport(t *testing.T, inputs []loadedInput, resultsOnly bool) []byte {
 	t.Helper()
 	aliases := map[string]string{}
+	stable := map[string]string{}
 	var resources []*reporthandling.Resource
 	var results []map[string]any
 	for _, input := range inputs {
 		maps.Copy(aliases, input.legacyAzureIDs)
+		maps.Copy(stable, input.azureManifestIDs)
 		pod := input.workloads[0]
 		if !resultsOnly {
 			resource := reporthandling.NewResourceIMetadata(pod)
@@ -31,7 +33,7 @@ func azureReport(t *testing.T, inputs []loadedInput, resultsOnly bool) []byte {
 		})
 	}
 	data, err := json.Marshal(map[string]any{
-		"legacyAzureResourceIDs": aliases, "resources": resources, "results": results,
+		"azureManifestIDs": stable, "legacyAzureResourceIDs": aliases, "resources": resources, "results": results,
 		"summaryDetails": map[string]any{"controls": map[string]any{}},
 	})
 	require.NoError(t, err)
@@ -92,5 +94,21 @@ func TestAzureDocumentIndexShift(t *testing.T) {
 			require.Len(t, changes.New, 1)
 			require.Len(t, changes.Resolved, 1)
 		}
+	}
+}
+
+func TestAzureSingleProjectGainsPeer(t *testing.T) {
+	base := []loadedInput{azurePod(t, "a", "pod.yaml:0")}
+	anchorInputs(context.Background(), base)
+	require.Empty(t, base[0].legacyAzureIDs)
+	head := []loadedInput{azurePod(t, "a", "pod.yaml:1"), azurePod(t, "b", "pod.yaml:1")}
+	anchorInputs(context.Background(), head)
+	for _, only := range []bool{false, true} {
+		cs, err := diff.ComputeFromJSON(azureReport(t, base, only), azureReport(t, head, only), diff.Options{})
+		require.NoError(t, err)
+		require.Len(t, cs.Unchanged, 1)
+		require.Len(t, cs.New, 1)
+		require.Equal(t, head[1].workloads[0].GetID(), cs.New[0].ResourceID)
+		require.Empty(t, cs.Resolved)
 	}
 }

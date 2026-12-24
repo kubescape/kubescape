@@ -614,17 +614,20 @@ func TestEnrichResultsWithSeverity_NoResourceMatchLeavesEvidenceNil(t *testing.T
 func TestConfigurationJSONAzureAliasesWithResultsOnly(t *testing.T) {
 	session := configurationOutputFixture(t, 1)
 	session.OmitRawResources = true
+	session.AzureManifestIDs = map[string]string{"resource-000000": "stable-resource"}
 	session.LegacyAzureResourceIDs = map[string]string{"resource-000000": "legacy-resource"}
 	var output bytes.Buffer
 	require.NoError(t, writeConfigurationJSON(&output, session, nil))
 	var body map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(output.Bytes(), &body))
 	assert.NotContains(t, body, "resources")
+	assert.JSONEq(t, `{"resource-000000":"stable-resource"}`, string(body["azureManifestIDs"]))
 	assert.JSONEq(t, `{"resource-000000":"legacy-resource"}`, string(body["legacyAzureResourceIDs"]))
 
 	session.SourcePathsAnonymized = true
 	output.Reset()
 	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	assert.NotContains(t, output.String(), "stable-resource")
 	assert.NotContains(t, output.String(), "legacy-resource")
 }
 

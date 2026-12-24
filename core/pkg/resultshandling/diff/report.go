@@ -115,6 +115,7 @@ func containsCiphertext(data []byte) bool {
 // identity, severity, scope, and evaluation completeness. Unknown fields from
 // newer Kubescape versions remain forward compatible.
 type scanReport struct {
+	AzureManifestIDs       map[string]string `json:"azureManifestIDs,omitempty"`
 	LegacyAzureResourceIDs map[string]string `json:"legacyAzureResourceIDs,omitempty"`
 	Resources              []resourceEntry   `json:"resources,omitempty"`
 	Results                []resultEntry     `json:"results"`
@@ -191,6 +192,7 @@ func (r *relatedObjectsRef) UnmarshalJSON(data []byte) error {
 		Namespace string `json:"namespace"`
 	}
 	type object struct {
+		SourcePath string   `json:"sourcePath"`
 		APIVersion string   `json:"apiVersion"`
 		APIGroup   string   `json:"apiGroup"`
 		Kind       string   `json:"kind"`
@@ -200,7 +202,6 @@ func (r *relatedObjectsRef) UnmarshalJSON(data []byte) error {
 	}
 	var raw struct {
 		object
-		SourcePath     string   `json:"sourcePath"`
 		RelatedObjects []object `json:"relatedObjects"`
 	}
 	*r = relatedObjectsRef{}
@@ -218,6 +219,10 @@ func (r *relatedObjectsRef) UnmarshalJSON(data []byte) error {
 	}
 	r.Ref = objectRef{APIVersion: apiVersion, Namespace: raw.Namespace, Kind: raw.Kind, Name: raw.Name}
 	for _, related := range raw.RelatedObjects {
+		// RBAC subjects inherit the binding's manifest source.
+		if r.SourcePath == "" && strings.HasSuffix(related.Kind, "Binding") {
+			r.SourcePath = related.SourcePath
+		}
 		r.RelatedObjects = append(r.RelatedObjects, objectRef{
 			APIVersion: related.APIVersion, Namespace: related.Metadata.Namespace,
 			Kind: related.Kind, Name: related.Metadata.Name,
@@ -454,6 +459,11 @@ func parseReport(data []byte) (*scanReport, error) {
 	if metadataJSON, exists := topLevel["metadata"]; exists && !isJSONNull(metadataJSON) {
 		if err := json.Unmarshal(metadataJSON, &report.Metadata); err != nil {
 			return nil, fmt.Errorf("invalid report metadata: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureManifestIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureManifestIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureManifestIDs: %w", err)
 		}
 	}
 	if aliasesJSON, ok := topLevel["legacyAzureResourceIDs"]; ok {

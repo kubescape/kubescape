@@ -248,11 +248,24 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 	for baseID, headID := range baseToHead {
 		headToBase[headID] = baseID
 	}
-	for baseKey, control := range baseMap {
-		if headID, ok := baseToHead[baseKey.resourceID]; ok {
-			delete(baseMap, baseKey)
-			baseMap[key{resourceID: headID, controlID: baseKey.controlID}] = control
+	// A new local file can take an Azure workload's old ID. Rebuild
+	// the index so neither that file nor a moved workload overwrites a
+	// control, including when comparing the same scans in reverse.
+	if len(baseToHead) > 0 || len(base.AzureManifestIDs) > 0 && len(head.AzureManifestIDs) > 0 {
+		aligned := make(map[key]controlEntry, len(baseMap))
+		for k, control := range baseMap {
+			id := k.resourceID
+			if target := baseToHead[id]; target != "" {
+				k.resourceID = target
+			} else if headToBase[id] != "" || differentAzureManifests(base, head, id, id) {
+				if control.Status.InnerStatus == string(apis.StatusFailed) {
+					classifyBaseFailure(cs, head, k, control, controlEntry{}, false, statusAbsent, baseSeverity, granularity)
+				}
+				continue
+			}
+			aligned[k] = control
 		}
+		baseMap = aligned
 	}
 
 	keys := unionKeys(baseMap, headMap)
@@ -295,10 +308,19 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 }
 
 // matchLocalManifestIDs reconciles recorded Azure ID transitions and unique
-// local manifest document shifts. Exact IDs take precedence.
+// local manifest document shifts. A unique project match takes precedence
+// when the same ID has been reassigned to another file.
 func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[string]bool) {
 	matches := make(map[string]string)
 	ambiguous := make(map[string]bool)
+	if len(base.AzureManifestIDs) > 0 && len(head.AzureManifestIDs) > 0 {
+		left, right := uniqueAzureIDs(base), uniqueAzureIDs(head)
+		for stable, b := range left {
+			if h := right[stable]; b != "" && h != "" && b != h {
+				matches[b] = h
+			}
+		}
+	}
 	if len(base.LegacyAzureResourceIDs) > 0 || len(head.LegacyAzureResourceIDs) > 0 {
 		matchAzureAnchorChanges(base, head, matches, ambiguous)
 	}
@@ -315,17 +337,44 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 			continue
 		}
 		b, h := left[0], right[0]
-		if ambiguous[b] || ambiguous[h] || matches[b] != "" || claimedHeads[h] {
+		if differentAzureManifests(base, head, b, h) || ambiguous[b] || ambiguous[h] || matches[b] != "" || claimedHeads[h] {
 			continue
 		}
 		if baseIDs == nil {
 			baseIDs, headIDs = originalManifestIDCounts(base), originalManifestIDCounts(head)
 		}
-		if baseIDs[b] == 1 && headIDs[h] == 1 && headIDs[b] == 0 && baseIDs[h] == 0 {
+		// Older reports lack stable IDs. An aliased file can still be
+		// identified after a local file takes its old qualified path.
+		displaced := identity[2] != "" && base.LegacyAzureResourceIDs[b] != "" && head.LegacyAzureResourceIDs[h] != "" &&
+			head.LegacyAzureResourceIDs[b] == "" && base.LegacyAzureResourceIDs[h] == ""
+		if baseIDs[b] == 1 && headIDs[h] == 1 && (headIDs[b] == 0 && baseIDs[h] == 0 || displaced) {
 			matches[b] = h
 		}
 	}
 	return matches, ambiguous
+}
+
+func differentAzureManifests(base, head *scanReport, b, h string) bool {
+	left, right := base.AzureManifestIDs[b], head.AzureManifestIDs[h]
+	return left != "" && right != "" && left != right
+}
+
+// Multiple documents with the same identity in a file cannot be paired
+// by their index-independent ID. Leave them to exact matching.
+func uniqueAzureIDs(report *scanReport) map[string]string {
+	byManifest := make(map[string]string)
+	for id, count := range manifestIDsWithEvidence(report) {
+		stable := report.AzureManifestIDs[id]
+		if stable == "" {
+			continue
+		}
+		if _, exists := byManifest[stable]; exists || count != 1 {
+			byManifest[stable] = ""
+		} else {
+			byManifest[stable] = id
+		}
+	}
+	return byManifest
 }
 
 // Match only explicitly recorded Azure anchor changes. Identical relative paths
@@ -335,6 +384,12 @@ func matchAzureAnchorChanges(base, head *scanReport, matches map[string]string, 
 	add := func(previous, current map[string]int, aliases map[string]string, reverse bool) {
 		groups := make(map[string][]string)
 		for id, legacy := range aliases {
+			// When both scans identify the project, the legacy path can
+			// describe multiple unrelated projects and must not override it.
+			if !reverse && base.AzureManifestIDs[legacy] != "" && head.AzureManifestIDs[id] != "" ||
+				reverse && head.AzureManifestIDs[legacy] != "" && base.AzureManifestIDs[id] != "" {
+				continue
+			}
 			if previous[id] == 0 && current[id] == 1 && previous[legacy] == 1 && current[legacy] == 0 {
 				groups[legacy] = append(groups[legacy], id)
 			}
@@ -422,7 +477,19 @@ func localManifestIDs(report *scanReport) map[[3]string][]string {
 			if _, err := strconv.ParseUint(path[i+1:], 10, 64); err != nil {
 				continue
 			}
-			anchored = path[:i]
+			anchored, ok = normalizeRepoRelativePath(path[:i])
+			if !ok {
+				continue
+			}
+			// The loader adds this prefix only to avoid a reserved local ID.
+			if prefix, rest, found := strings.Cut(anchored, "/"); found && strings.HasPrefix(prefix, "~azure-") {
+				if _, err := strconv.ParseUint(strings.TrimPrefix(prefix, "~azure-"), 10, 64); err == nil {
+					anchored = rest
+				}
+			}
+			if anchored == file {
+				anchored = ""
+			}
 		}
 		key := [3]string{file, identity, anchored}
 		ids[key] = append(ids[key], resource.ResourceID)
