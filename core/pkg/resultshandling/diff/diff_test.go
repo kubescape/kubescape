@@ -233,6 +233,18 @@ func TestCompute_ManifestIdentitySplit(t *testing.T) {
 	assert.Equal(t, b, cs.New[0].ResourceID)
 	assert.Len(t, cs.Unchanged, 1)
 	assert.Empty(t, cs.Incomparable)
+	t.Run("removed failure with surviving exact ID", func(t *testing.T) {
+		base := report(old, a)
+		head := report(a, b)
+		head.Results[1] = makeResult(b, makeControl("C-0017", "Immutable container filesystem", "passed"))
+		cs, err := Compute(writeTempReport(t, base), writeTempReport(t, head))
+		require.NoError(t, err)
+		require.Len(t, cs.Resolved, 1)
+		assert.Equal(t, old, cs.Resolved[0].ResourceID)
+		assert.Len(t, cs.Unchanged, 1)
+		assert.Empty(t, cs.New)
+		assert.Empty(t, cs.Incomparable)
+	})
 }
 
 func TestCompute_NewResourceInHead(t *testing.T) {

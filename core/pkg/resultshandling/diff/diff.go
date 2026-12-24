@@ -324,17 +324,20 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 			continue
 		}
 
-		// If all old IDs survive, extra copies are genuine additions (and
-		// vice versa). Only unmatched IDs on both sides are ambiguous.
-		left = slices.DeleteFunc(left, func(id string) bool { return headIDs[id] != 0 })
-		right = slices.DeleteFunc(right, func(id string) bool { return baseIDs[id] != 0 })
-		if len(left) > 0 && len(right) > 0 {
-			for _, id := range left {
-				ambiguous[id] = true
-			}
-			for _, id := range right {
-				ambiguous[id] = true
-			}
+		// Splits and merges change every ID in the group. A surviving exact
+		// ID indicates ordinary additions or removals in an existing group.
+		if len(left) != 1 && len(right) != 1 {
+			continue
+		}
+		if slices.ContainsFunc(left, func(id string) bool { return headIDs[id] != 0 }) ||
+			slices.ContainsFunc(right, func(id string) bool { return baseIDs[id] != 0 }) {
+			continue
+		}
+		for _, id := range left {
+			ambiguous[id] = true
+		}
+		for _, id := range right {
+			ambiguous[id] = true
 		}
 	}
 	return matches, ambiguous

@@ -344,7 +344,8 @@ func anchorInputs(ctx context.Context, inputs []loadedInput) {
 		return
 	}
 
-	// Keep established IDs unless two project-qualified names share a legacy name.
+	// Compare the encoded prefixes so a ref cannot absorb a manifest path
+	// segment. Keep established IDs where project qualification is unnecessary.
 	legacyOwners := make(map[string]string)
 	collisions := make(map[string]bool)
 	for _, input := range inputs {
@@ -575,6 +576,11 @@ func logicalRemoteName(gitURL giturl.IGitAPI) string {
 	return name
 }
 
+// Keep the separators outside the encoded Azure name components. Escape
+// percent first so a literal escape sequence stays distinct from its decoding.
+var azureAnchorComponent = strings.NewReplacer("%", "%25", "/", "%2F", "\\", "%5C", "@", "%40")
+var azureAnchorOwner = strings.NewReplacer("%", "%25", "/", "%2F", "\\", "%5C", "~", "%7E")
+
 // gitRemoteName names the repository and the branch or tag that gitURL
 // selects. Inputs with different names keep different resource IDs, so a tag
 // must not get the name of another tag or of a branch:
@@ -585,16 +591,24 @@ func logicalRemoteName(gitURL giturl.IGitAPI) string {
 //
 // Only multi-root scans use this prefix. Single-root IDs remain relative.
 func gitRemoteName(gitURL giturl.IGitAPI) string {
-	owner, ref := gitURL.GetOwnerName(), ""
-	if branch := gitURL.GetBranchName(); branch != "" {
+	owner, repo := gitURL.GetOwnerName(), gitURL.GetRepoName()
+	branch, tag := gitURL.GetBranchName(), cautils.GitURLTag(gitURL)
+	if azureURL, ok := gitURL.(*azure.AzureURL); ok {
+		owner = azureAnchorOwner.Replace(owner)
+		if project := azureURL.GetProjectName(); project != "" {
+			owner += "~" + azureAnchorOwner.Replace(project)
+		}
+		repo = azureAnchorComponent.Replace(repo)
+		branch = azureAnchorComponent.Replace(branch)
+		tag = azureAnchorComponent.Replace(tag)
+	}
+	ref := ""
+	if branch != "" {
 		ref = "@" + branch
-	} else if tag := cautils.GitURLTag(gitURL); tag != "" {
+	} else if tag != "" {
 		ref = "@tag~" + tag
 	}
-	if repo, ok := gitURL.(*azure.AzureURL); ok && repo.GetProjectName() != "" {
-		owner += "~" + repo.GetProjectName()
-	}
-	return path.Join(gitURL.GetHostName(), owner, gitURL.GetRepoName()) + ref
+	return path.Join(gitURL.GetHostName(), owner, repo) + ref
 }
 
 // legacyRemoteName removes the Azure project for branch and default-branch names.

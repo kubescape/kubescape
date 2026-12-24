@@ -1722,7 +1722,7 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		{
 			name:   "a tag and a branch named after its full ref",
 			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r?version=GBrefs/tags/v1"), "pod.yaml:0")},
-			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@refs/tags/v1/pod.yaml:0", "", "pod.yaml"}},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@refs%2Ftags%2Fv1/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
 			name:   "Azure branch with unrelated root retains legacy ID",
@@ -1735,6 +1735,16 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 			want:   []entry{{"dev.azure.com/o~a/r@main/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~b/r@main/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
+			name:   "Azure branch path cannot join with a manifest path",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "x/pod.yaml:0"), pods("", remote("b/_git/r?version=GBmain/x"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o/r@main/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o/r@main%2Fx/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "Azure branch paths within one project",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "x/pod.yaml:0"), pods("", remote("a/_git/r?version=GBmain/x"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o/r@main/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o/r@main%2Fx/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
 			name:   "Azure default branches in different projects",
 			inputs: []loadedInput{pods("", remote("a/_git/r"), "pod.yaml:0"), pods("", remote("b/_git/r"), "pod.yaml:0")},
 			want:   []entry{{"dev.azure.com/o~a/r/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~b/r/pod.yaml:0", "", "pod.yaml"}},
@@ -1745,9 +1755,14 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 			want:   []entry{{"dev.azure.com/o~a/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~b/r@tag~v1/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
+			name:   "repository name cannot join with a tag name",
+			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r@tag~v1"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r%40tag~v1/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
 			name:   "tags in two projects whose name and path join alike",
 			inputs: []loadedInput{pods("", remote("a/_git/r?version=GTv1"), "x/pod.yaml:0"), pods("", remote("b/_git/r?version=GTv1/x"), "pod.yaml:0")},
-			want:   []entry{{"dev.azure.com/o~a/r@tag~v1/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o~b/r@tag~v1/x/pod.yaml:0", "", "pod.yaml"}},
+			want:   []entry{{"dev.azure.com/o~a/r@tag~v1/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o~b/r@tag~v1%2Fx/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
 			name:   "one cloned repository read twice",
