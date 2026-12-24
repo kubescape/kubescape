@@ -665,6 +665,16 @@ CRD remains effective for resources outside the primary match. For example, a
 core-only primary with `AlertOnly` keeps a core Pod finding failed while an
 unscoped CRD with `Disable` can still suppress findings in named API groups.
 
+### Label selectors in SecurityExceptions
+
+`spec.match.objectSelector`, and `spec.match.namespaceSelector` in a
+`ClusterSecurityException`, are Kubernetes label selectors: they accept
+`matchLabels` and `matchExpressions` and nothing else. An exception whose
+selector carries any other key, such as a misspelled `matchLabel`, is skipped
+with a warning that names the key. It is not applied with the selector treated
+as empty, because an empty selector selects every namespace or every workload
+in scope.
+
 ### Exception Audit
 
 Use `--audit-exceptions` with `--format json` or `--format yaml` to include an `exceptionAudit` object in scan output. The audit contains:
