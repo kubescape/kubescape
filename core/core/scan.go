@@ -335,6 +335,21 @@ func validateAndResolvePrinters(scanInfo *cautils.ScanInfo, traverseDirs bool) (
 	return formats, nil
 }
 
+// carriesLabels reports whether the printer NewPrinter picks writes the
+// --labels-to-copy values.
+func carriesLabels(scanInfo *cautils.ScanInfo, format string) bool {
+	if scanInfo.View == string(cautils.AttackScenarioViewType) {
+		return false
+	}
+	switch format {
+	case printer.JsonFormat:
+		return scanInfo.FormatVersion != "v1"
+	case printer.YamlFormat, printer.CsvFormat:
+		return true
+	}
+	return false
+}
+
 // GetOutputPrinters constructs and validates result printers for each requested format.
 // It verifies printer compatibility, checks for output path collisions across formats,
 // and performs a fresh destination path safety check against all scan input sources before opening any writers.
@@ -346,8 +361,8 @@ func GetOutputPrinters(scanInfo *cautils.ScanInfo, ctx context.Context, clusterN
 
 	outputPrinters := make([]printer.IPrinter, 0, len(formats))
 	for _, format := range formats {
-		if len(scanInfo.LabelsToCopy) > 0 && format != printer.JsonFormat && format != printer.YamlFormat && format != printer.CsvFormat {
-			logger.L().Warning("--labels-to-copy has no effect on this format; use json, yaml or csv", helpers.String("format", format))
+		if len(scanInfo.LabelsToCopy) > 0 && !carriesLabels(scanInfo, format) {
+			logger.L().Warning("--labels-to-copy has no effect on this output; use json (format version v2), yaml or csv, without --view attack-scenario", helpers.String("format", format))
 		}
 		printerHandler := resultshandling.NewPrinter(ctx, format, scanInfo, clusterName)
 		if err := printerHandler.SetWriter(ctx, scanInfo.Output); err != nil {
