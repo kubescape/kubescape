@@ -2917,10 +2917,14 @@ func getFileFormat(filePath string) FileFormat {
 	}
 }
 
-// logTerraformUnresolvedResources warns that the resources of the Terraform
-// configuration in dir that use values the scan can't resolve were left out,
-// naming them and the reasons.
-func logTerraformUnresolvedResources(ctx context.Context, dir string, resources []string, errs []error) {
-	logger.L().Ctx(ctx).Warning("Scanning Terraform configuration without the resources that use values that can't be resolved",
-		helpers.String("path", dir), helpers.String("resources", strings.Join(resources, ", ")), helpers.Error(errors.Join(errs...)))
+// logTerraformResourcesLeftOut warns that resources of the Terraform
+// configuration in dir were left out, naming them and the reasons. module is
+// the name of the module call that rendered dir, empty for a root module.
+func logTerraformResourcesLeftOut(ctx context.Context, message, dir, module string, resources []string, errs []error) {
+	details := []helpers.IDetails{helpers.String("path", dir)}
+	if module != "" {
+		details = append(details, helpers.String("module", module))
+	}
+	details = append(details, helpers.String("resources", strings.Join(resources, ", ")), helpers.Error(errors.Join(errs...)))
+	logger.L().Ctx(ctx).Warning(message, details...)
 }

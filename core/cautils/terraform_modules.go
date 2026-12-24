@@ -447,12 +447,49 @@ func (l *terraformModuleLoad) addWorkloads(wls map[string][]workloadinterface.IM
 
 // reportOutsideFiles reports files that were left out because they lead out of
 // the workspace root. A module can be rendered more than once; each file is
-// reported once.
+// reported once. The other entries are left alone, since the coverage score
+// counts them.
 func (l *terraformModuleLoad) reportOutsideFiles(files []string) {
 	for _, file := range files {
+		if slices.ContainsFunc(l.skips, func(skip SkippedManifest) bool {
+			return skip.Path == file && skip.Reason == workspaceEscapeReason
+		}) {
+			continue
+		}
 		l.skips = append(l.skips, SkippedManifest{Path: file, Reason: workspaceEscapeReason})
 	}
-	l.skips = DeduplicateSkippedManifests(l.skips)
+}
+
+// reportResourcesLeftOut logs and records the resources of the configuration in
+// dir that errs left out, once for the ones that can't be resolved and once for
+// the ones that are no Kubernetes object. module is the name of the call that
+// rendered dir, empty for a root module: another call to the same module can
+// pass values that leave out nothing. Every call that leaves out resources has
+// its own entry, because each entry lowers the coverage score.
+func (l *terraformModuleLoad) reportResourcesLeftOut(dir, module string, errs []error) {
+	var unresolvedErrs, invalidErrs []error
+	for _, err := range errs {
+		var resourceErr *terraformResourceError
+		if errors.As(err, &resourceErr) && resourceErr.invalid {
+			invalidErrs = append(invalidErrs, err)
+		} else {
+			unresolvedErrs = append(unresolvedErrs, err)
+		}
+	}
+	unresolved, _, _ := splitTerraformResourceErrors(unresolvedErrs)
+	if len(unresolved) > 0 {
+		logTerraformResourcesLeftOut(l.ctx, "Scanning Terraform configuration without the resources that use values that can't be resolved", dir, module, unresolved, unresolvedErrs)
+		l.skips = append(l.skips, terraformUnresolvedResourcesSkip(dir, unresolved))
+	}
+	invalid, _, _ := splitTerraformResourceErrors(invalidErrs)
+	if len(invalid) > 0 {
+		logTerraformResourcesLeftOut(l.ctx, "Scanning Terraform configuration without the resources whose manifest is not a valid Kubernetes object", dir, module, invalid, invalidErrs)
+		// A resource whose instances have both problems is recorded once.
+		invalid = slices.DeleteFunc(invalid, func(resource string) bool { return slices.Contains(unresolved, resource) })
+		if len(invalid) > 0 {
+			l.skips = append(l.skips, terraformInvalidResourcesSkip(dir, invalid))
+		}
+	}
 }
 
 // renderRoot renders dir as a root module, then the local modules it calls.
@@ -472,11 +509,11 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 	wls, dirErrs := td.GetWorkloads(dir)
 	l.reportOutsideFiles(td.outsideFiles)
 	maps.Copy(l.locations, td.SourceLocations())
-	if resources, ok := onlyTerraformResourceErrors(dirErrs); ok {
-		// Only the resources that use values the scan can't resolve were
-		// left out; the rest of the configuration is scanned.
-		logTerraformUnresolvedResources(l.ctx, dir, resources, dirErrs)
-		l.skips = append(l.skips, terraformUnresolvedResourcesSkip(dir, resources))
+	if _, ok := onlyTerraformResourceErrors(dirErrs); ok {
+		// Only the resources that use values the scan can't resolve, or that
+		// are no Kubernetes object, were left out; the rest of the
+		// configuration is scanned.
+		l.reportResourcesLeftOut(dir, "", dirErrs)
 		dirErrs = nil
 	}
 	if len(dirErrs) > 0 {
@@ -485,7 +522,7 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 		// defines are kept. The configuration error is still reported.
 		// Resources left out for unresolved values may come with them; they
 		// are reported as well instead of dropping the whole configuration.
-		resources, resourceErrs, others := splitTerraformResourceErrors(dirErrs)
+		_, resourceErrs, others := splitTerraformResourceErrors(dirErrs)
 		overridesOnly := onlyTerraformMissingOverrideTargets(others)
 		if explicit {
 			if overridesOnly {
@@ -503,10 +540,7 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 		logger.L().Ctx(l.ctx).Warning("Nested Terraform configuration has override blocks that could not be applied; scanning the resources it defines without them",
 			helpers.String("path", dir), helpers.Error(errors.Join(others...)))
 		l.skips = append(l.skips, SkippedManifest{Path: dir, Reason: terraformOverridesNotAppliedReason})
-		if len(resources) > 0 {
-			logTerraformUnresolvedResources(l.ctx, dir, resources, resourceErrs)
-			l.skips = append(l.skips, terraformUnresolvedResourcesSkip(dir, resources))
-		}
+		l.reportResourcesLeftOut(dir, "", resourceErrs)
 	}
 	l.scannedAlone[filepath.Clean(dir)] = true
 	l.addWorkloads(wls)
@@ -605,14 +639,13 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 		td.indexOffsets = l.indexOffsets
 		wls, errs := td.GetWorkloads(call.dir)
 		l.reportOutsideFiles(td.outsideFiles)
-		if resources, ok := onlyTerraformResourceErrors(errs); ok {
+		if _, ok := onlyTerraformResourceErrors(errs); ok {
 			// As for a root module: only the resources that use a value the
 			// call can't resolve are left out, not replaced by the defaults.
-			logTerraformUnresolvedResources(l.ctx, call.dir, resources, errs)
-			l.skips = append(l.skips, terraformUnresolvedResourcesSkip(call.dir, resources))
+			l.reportResourcesLeftOut(call.dir, call.name, errs)
 			errs = nil
 		}
-		resources, resourceErrs, others := splitTerraformResourceErrors(errs)
+		_, resourceErrs, others := splitTerraformResourceErrors(errs)
 		if len(errs) > 0 && !onlyTerraformMissingOverrideTargets(others) {
 			// The module is scanned on its own instead once its callers are
 			// done, unless another call to it renders.
@@ -625,10 +658,7 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 			logger.L().Ctx(l.ctx).Warning("Terraform module has override blocks that could not be applied; scanning the resources it defines without them",
 				helpers.String("module", call.name), helpers.String("path", call.dir), helpers.Error(errors.Join(others...)))
 			l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: terraformOverridesNotAppliedReason})
-			if len(resources) > 0 {
-				logTerraformUnresolvedResources(l.ctx, call.dir, resources, resourceErrs)
-				l.skips = append(l.skips, terraformUnresolvedResourcesSkip(call.dir, resources))
-			}
+			l.reportResourcesLeftOut(call.dir, call.name, resourceErrs)
 		}
 		l.rendered[call.dir] = true
 		l.done[call.dir] = true

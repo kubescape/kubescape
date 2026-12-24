@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -854,7 +855,14 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		}
 	}
 	terraformSourceToWorkloads, terraformSkips, terraformPathLocations, err := cautils.LoadResourcesFromTerraformWithLocations(ctx, path, pathFilter, filesDir)
-	allSkips = cautils.DeduplicateSkippedManifests(append(allSkips, terraformSkips...))
+	// Both loaders report a file that leads out of the workspace root. The other
+	// Terraform entries are all kept, also when two calls to a module leave out
+	// the same: each of them lowers the coverage score.
+	allSkips = append(allSkips, slices.DeleteFunc(terraformSkips, func(skip cautils.SkippedManifest) bool {
+		return slices.ContainsFunc(allSkips, func(other cautils.SkippedManifest) bool {
+			return other.Path == skip.Path && other.Reason == skip.Reason
+		})
+	})...)
 	if err != nil {
 		return "", nil, nil, allSkips, err
 	}
