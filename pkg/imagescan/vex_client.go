@@ -89,6 +89,15 @@ func (c *cosignVexClient) GetVexStatuses(ctx context.Context, imageRef string) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// An absent format or a set with no matching signatures contributes no
+	// trusted statements. A failed registry read can hide a conflicting one.
+	var noMatch *cosign.ErrNoMatchingAttestations
+	if bundleErr != nil && !errors.As(bundleErr, &noMatch) {
+		return nil, fmt.Errorf("looking up VEX bundles: %w", bundleErr)
+	}
+	if legacyErr != nil && !errors.As(legacyErr, &noMatch) {
+		return nil, fmt.Errorf("looking up legacy VEX attestations: %w", legacyErr)
+	}
 	if len(atts)+len(legacy) == 0 {
 		return nil, fmt.Errorf("no verified image attestations: %w", errors.Join(bundleErr, legacyErr))
 	}
@@ -153,6 +162,16 @@ func readOpenVEX(raw []byte, ref name.Digest, statuses map[string]cautils.VexSta
 			if err := addVEXStatus(statuses, id, s.Status, justification); err != nil {
 				return err
 			}
+			if other := s.Vulnerability.ID; other != "" && other != id {
+				if err := addVEXStatus(statuses, other, s.Status, justification); err != nil {
+					return err
+				}
+			}
+			for _, alias := range s.Vulnerability.Aliases {
+				if err := addVEXStatus(statuses, string(alias), s.Status, justification); err != nil {
+					return err
+				}
+			}
 			break
 		}
 	}
@@ -191,14 +210,35 @@ func addVEXStatus(statuses map[string]cautils.VexStatus, id string, status vex.S
 	return nil
 }
 
+// Decode only the identification fields used for image matching. The CSAF
+// helper also allows array values such as sbom_urls alongside the PURL.
+type csafProduct struct {
+	ID     string `json:"product_id"`
+	Helper struct {
+		PURL string `json:"purl"`
+	} `json:"product_identification_helper"`
+}
+
+type csafBranch struct {
+	Product  csafProduct  `json:"product"`
+	Branches []csafBranch `json:"branches"`
+}
+
 func readCSAF(raw []byte, ref name.Digest, statuses map[string]cautils.VexStatus) error {
 	var doc struct {
 		Document struct {
 			Category string `json:"category"`
 		} `json:"document"`
 		Products struct {
-			Branches []csaf.ProductBranch `json:"branches"`
-			Names    []csaf.Product       `json:"full_product_names"`
+			Branches      []csafBranch  `json:"branches"`
+			Names         []csafProduct `json:"full_product_names"`
+			Relationships []struct {
+				Product csafProduct `json:"full_product_name"`
+			} `json:"relationships"`
+			Groups []struct {
+				ID       string   `json:"group_id"`
+				Products []string `json:"product_ids"`
+			} `json:"product_groups"`
 		} `json:"product_tree"`
 		Vulnerabilities []csaf.Vulnerability `json:"vulnerabilities"`
 	}
@@ -208,28 +248,46 @@ func readCSAF(raw []byte, ref name.Digest, statuses map[string]cautils.VexStatus
 	if doc.Document.Category != "csaf_vex" || len(doc.Vulnerabilities) == 0 {
 		return errors.New("invalid CSAF VEX document")
 	}
-	for _, b := range doc.Products.Branches {
-		doc.Products.Names = append(doc.Products.Names, b.ListProducts()...)
+	branches := doc.Products.Branches
+	for len(branches) > 0 {
+		b := branches[0]
+		branches = append(branches[1:], b.Branches...)
+		doc.Products.Names = append(doc.Products.Names, b.Product)
+	}
+	for _, rel := range doc.Products.Relationships {
+		doc.Products.Names = append(doc.Products.Names, rel.Product)
+	}
+	groups := make(map[string][]string)
+	for _, group := range doc.Products.Groups {
+		groups[group.ID] = group.Products
 	}
 	products := map[string]bool{}
 	for _, p := range doc.Products.Names {
-		if p.ID != "" && (matchesVEXImage(p.ID, ref) || matchesVEXImage(p.IdentificationHelper["purl"], ref)) {
+		if p.ID != "" && (matchesVEXImage(p.ID, ref) || matchesVEXImage(p.Helper.PURL, ref)) {
 			products[p.ID] = true
 		}
 	}
 	for _, v := range doc.Vulnerabilities {
 		for status, ids := range v.ProductStatus {
 			mapped := vex.StatusFromCSAF(status)
-			if !mapped.Valid() {
-				continue
+			switch status {
+			case "first_affected", "last_affected":
+				mapped = vex.StatusAffected
+			case "first_fixed":
+				mapped = vex.StatusFixed
 			}
 			for _, id := range ids {
 				if !products[id] {
 					continue
 				}
+				if !mapped.Valid() {
+					return fmt.Errorf("unsupported CSAF product status %q for %s", status, v.CVE)
+				}
 				var justification string
 				for _, flag := range v.Flags {
-					if slices.Contains(flag.ProductIDs, id) {
+					if slices.Contains(flag.ProductIDs, id) || slices.ContainsFunc(flag.GroupIDs, func(group string) bool {
+						return slices.Contains(groups[group], id)
+					}) {
 						justification = flag.Label
 						break
 					}

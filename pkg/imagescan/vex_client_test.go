@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -32,7 +33,15 @@ func TestScanVerifiedVEX(t *testing.T) {
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	creds := RegistryCredentials{Username: "alice", Password: "test-only"}
 	handler, _, _ := newBasicAuthOCIRegistryHandler(t, creds.Username, creds.Password)
-	srv := httptest.NewTLSServer(handler)
+	var rejectLegacy, rejectBundles atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if (rejectLegacy.Load() && strings.HasSuffix(r.URL.Path, ".att")) ||
+			(rejectBundles.Load() && strings.Contains(r.URL.Path, "/referrers/")) {
+			http.Error(w, "attestations unavailable", http.StatusForbidden)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
 	t.Cleanup(srv.Close)
 	prev := registryBaseTransport
 	registryBaseTransport = func() *http.Transport { return srv.Client().Transport.(*http.Transport).Clone() }
@@ -112,11 +121,25 @@ func TestScanVerifiedVEX(t *testing.T) {
 	want := map[string]cautils.VexStatus{"CVE-2026-0001": {Status: "not_affected", Justification: "component_not_present"}}
 	require.Equal(t, want, got)
 
+	t.Run("bundle lookup fails with a valid legacy attestation", func(t *testing.T) {
+		rejectBundles.Store(true)
+		defer rejectBundles.Store(false)
+		got, err := client.GetVexStatuses(t.Context(), ref)
+		require.ErrorContains(t, err, "bundles")
+		require.Empty(t, got)
+	})
+
 	// Replace the valid legacy attestation so only the bundle can pass.
 	publish(strings.Repeat("a", 64), signer, false)
 	publish(digest.Hex, signer, true)
 	require.Equal(t, want, scan(key))
 	require.Empty(t, scan(""))
+	t.Run("legacy lookup fails with a valid bundle", func(t *testing.T) {
+		rejectLegacy.Store(true)
+		got, err := client.GetVexStatuses(t.Context(), ref)
+		require.ErrorContains(t, err, "legacy")
+		require.Empty(t, got)
+	})
 }
 
 func TestReadVEX(t *testing.T) {
@@ -154,6 +177,36 @@ func TestReadVEX(t *testing.T) {
 	require.Equal(t, map[string]cautils.VexStatus{"CVE-1": {Status: "affected"}, "CVE-2": {Status: "under_investigation"}}, got)
 	_, err = parse("https://docs.oasis-open.org/csaf/csaf/v2.0", strings.ReplaceAll(csaf, "other", "app"))
 	require.ErrorContains(t, err, "conflicting")
+}
+
+func TestVEXConflictCoverage(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("b", 64)
+	ref, err := name.NewDigest("example.com/team/app@" + digest)
+	require.NoError(t, err)
+	t.Run("OpenVEX alias", func(t *testing.T) {
+		doc := fmt.Sprintf(`{"@context":"https://openvex.dev/ns","statements":[
+			{"vulnerability":{"name":"CVE-1"},"products":[{"@id":%[1]q}],"status":"fixed"},
+			{"vulnerability":{"name":"GHSA-1","aliases":["CVE-1"]},"products":[{"@id":%[1]q}],"status":"affected","action_statement":"upgrade"}
+		]}`, digest)
+		require.ErrorContains(t, readOpenVEX([]byte(doc), ref, map[string]cautils.VexStatus{}), "conflicting")
+	})
+	t.Run("CSAF first affected", func(t *testing.T) {
+		doc := fmt.Sprintf(`{"document":{"category":"csaf_vex"},
+			"product_tree":{"full_product_names":[{"product_id":%[1]q}]},
+			"vulnerabilities":[{"cve":"CVE-1","product_status":{"known_not_affected":[%[1]q],"first_affected":[%[1]q]}}]}`, digest)
+		require.ErrorContains(t, readCSAF([]byte(doc), ref, map[string]cautils.VexStatus{}), "conflicting")
+	})
+	t.Run("CSAF relationship and group flag", func(t *testing.T) {
+		doc := fmt.Sprintf(`{"document":{"category":"csaf_vex"},"product_tree":{
+			"relationships":[{"full_product_name":{"product_id":"app","product_identification_helper":{
+				"purl":"pkg:oci/app@%s","sbom_urls":["https://example.com/sbom"]}}}],
+			"product_groups":[{"group_id":"group","product_ids":["app","other"]}]},
+			"vulnerabilities":[{"cve":"CVE-1","product_status":{"known_not_affected":["app"]},
+				"flags":[{"label":"unrelated","group_ids":["elsewhere"]},{"label":"component_not_present","group_ids":["group"]}]}]}`, digest)
+		got := map[string]cautils.VexStatus{}
+		require.NoError(t, readCSAF([]byte(doc), ref, got))
+		require.Equal(t, cautils.VexStatus{Status: "not_affected", Justification: "component_not_present"}, got["CVE-1"])
+	})
 }
 
 func TestVEXClientErrors(t *testing.T) {
