@@ -200,3 +200,31 @@ func TestAsReportedResourceLeavesTheReportUntouched(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, string(before), string(after))
 }
+
+// A report from an older kubescape can hold a value of aws configure set that is
+// masked today. It still matches its chart, and an error never prints the value.
+func TestWriteHelmValuesFile_OldReportWithAnAWSSecret(t *testing.T) {
+	const secret = "fake"
+	for _, tt := range []struct {
+		name, reported, rendered string
+		wantErr                  bool
+	}{
+		{"same script", "aws configure set aws_secret_access_key " + secret + " && aws s3 ls", "aws configure set aws_secret_access_key " + secret + " && aws s3 ls", false},
+		{"another command", "aws configure set aws_secret_access_key " + secret + " && aws s3 ls", "aws configure set aws_secret_access_key " + secret + " && aws s3 rm", true},
+		{"report masks more than today", "mytool XXXXXX --region a", "mytool " + secret + " --region b", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			useScanReportRedactor(t)
+			chartDir := writeFidelityChart(t, "      - name: app\n        image: nginx:1.25\n        command: [\"sh\", \"-c\", \""+tt.rendered+"\"]\n")
+			resource := reportResource(t, `[{"name": "app", "image": "nginx:1.25", "command": ["sh", "-c", "`+tt.reported+`"], "resources": {}, "securityContext": {"privileged": true}}]`)
+
+			err := WriteHelmValuesFile([]HelmFixSuggestion{privilegedFixSuggestion(chartDir, resource)}, filepath.Join(t.TempDir(), "values.yaml"), false)
+			if !tt.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "does not match the scan report")
+			assert.NotContains(t, err.Error(), secret)
+		})
+	}
+}
