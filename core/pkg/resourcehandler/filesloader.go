@@ -91,15 +91,16 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		}
 		if err != nil {
 			if len(scanInfo.InputPatterns) > 1 {
+				name := cautils.DisplayInput(scanInfo.InputPatterns[path])
 				logger.L().Ctx(ctx).Warning("failed to load input path, skipping",
-					helpers.String("path", scanInfo.InputPatterns[path]),
+					helpers.String("path", name),
 					helpers.Error(err))
 				sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, cautils.SkippedManifest{
-					Path:       scanInfo.InputPatterns[path],
+					Path:       name,
 					Reason:     fmt.Sprintf("failed to load input: %v", err),
 					IgnoreFile: ignoreFile,
 				})
-				inputErrors = append(inputErrors, fmt.Errorf("input %q: %w", scanInfo.InputPatterns[path], err))
+				inputErrors = append(inputErrors, fmt.Errorf("input %q: %w", name, err))
 				continue
 			}
 			return nil, allResources, nil, nil, err
@@ -364,7 +365,7 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 }
 
 // remoteName names a cloned remote repository by host, owner, repository and
-// branch. It returns "" for a local input.
+// branch or tag. It returns "" for a local input.
 func remoteName(input string, depthOpt ...int) string {
 	if cautils.GetClonedPath(input, depthOpt...) == "" {
 		return ""
@@ -373,11 +374,30 @@ func remoteName(input string, depthOpt ...int) string {
 	if err != nil {
 		return ""
 	}
-	name := path.Join(gitURL.GetHostName(), gitURL.GetOwnerName(), gitURL.GetRepoName())
+	return gitRemoteName(gitURL)
+}
+
+// gitRemoteName names the repository and the branch or tag that gitURL
+// selects. Inputs with different names keep different resource IDs, so a tag
+// must not get the name of another tag or of a branch:
+//   - No ref name holds a "~", so "@tag~v1" is never a branch, not even one
+//     named refs/tags/v1.
+//   - Azure DevOps repository names are unique within a project only, so the
+//     project is part of the name.
+//
+// Names without a tag leave the project out, which keeps their IDs the same
+// from one release to the next.
+func gitRemoteName(gitURL giturl.IGitAPI) string {
+	owner, ref := gitURL.GetOwnerName(), ""
 	if branch := gitURL.GetBranchName(); branch != "" {
-		name += "@" + branch
+		ref = "@" + branch
+	} else if tag := cautils.GitURLTag(gitURL); tag != "" {
+		ref = "@tag~" + tag
+		if inProject, ok := gitURL.(interface{ GetProjectName() string }); ok {
+			owner += "~" + inProject.GetProjectName()
+		}
 	}
-	return name
+	return path.Join(gitURL.GetHostName(), owner, gitURL.GetRepoName()) + ref
 }
 
 // isPlainManifest reports whether source is a YAML or JSON file read as is,
@@ -462,8 +482,8 @@ func (fileHandler *FileResourceHandler) StreamResourcesBatches(ctx context.Conte
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if hint := namespaceFilterLeftNothing(scanInfo, allResources, sessionObj.KindFilterContext); hint != "" {
-		return nil, nil, 0, namespaceFilterError(hint)
+	if err := checkScanTargets(scanInfo, k8sResources, allResources, externalResources, sessionObj.KindFilterContext); err != nil {
+		return nil, nil, 0, err
 	}
 	sessionObj.ExcludedRules = excludedRulesMap
 
@@ -752,8 +772,20 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 
 	clonedRepo := cautils.GetClonedPath(path, cloneDepth)
 	if clonedRepo != "" {
-		// if the repo was cloned, add the workload path to the cloned repo
-		path = clonedRepo
+		// A cloned repository is read at the folder or file its URL names,
+		// such as .../tree/main/deploy, and at its root when the URL names none.
+		clonedInput, err := cautils.ClonedInputPath(path, cloneDepth)
+		if err != nil {
+			return "", nil, nil, nil, err
+		}
+		path = clonedInput
+	}
+
+	// The files of a cloned repository are untrusted. A manifest or Terraform
+	// file that is a symlink out of the clone is skipped.
+	filesDir := workspaceDir
+	if filesDir == "" {
+		filesDir = clonedRepo
 	}
 
 	// Get repo root. A glob input is not a path on disk: anchor it at the
@@ -804,9 +836,9 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// generic Helm renderer left them alone. CRDs are filtered separately according
 	// to includeCRDs, so an omitted CRD remains available to the raw-file pass.
 	coveredChartDirectories := append(append([]string{}, renderedCharts...), ownedHelmCharts...)
-	sourceToWorkloads, fileSkips, filesErr := cautils.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, workspaceDir)
+	sourceToWorkloads, fileSkips, filesErr := cautils.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, filesDir)
 	allSkips = append(allSkips, fileSkips...)
-	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, workspaceDir)...)
+	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, filesDir)...)
 	allSkips = cautils.DeduplicateSkippedManifests(allSkips)
 	if filesErr != nil && !errors.Is(filesErr, cautils.ErrNoManifestFiles) {
 		if !errors.Is(filesErr, cautils.ErrManifestsNotLoaded) {
@@ -821,8 +853,8 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 			}
 		}
 	}
-	terraformSourceToWorkloads, terraformSkips, terraformPathLocations, err := cautils.LoadResourcesFromTerraformWithLocations(ctx, path, pathFilter, workspaceDir)
-	allSkips = append(allSkips, terraformSkips...)
+	terraformSourceToWorkloads, terraformSkips, terraformPathLocations, err := cautils.LoadResourcesFromTerraformWithLocations(ctx, path, pathFilter, filesDir)
+	allSkips = cautils.DeduplicateSkippedManifests(append(allSkips, terraformSkips...))
 	if err != nil {
 		return "", nil, nil, allSkips, err
 	}

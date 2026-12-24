@@ -2,6 +2,7 @@ package fixhandler
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -15,6 +16,7 @@ import (
 	"github.com/armosec/armoapi-go/armotypes"
 	"gopkg.in/yaml.v3"
 
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -604,7 +606,13 @@ func verifyTemplateInputsEstablished(s HelmFixSuggestion, overridden map[string]
 	if s.TemplateFile == "" || s.ChartPath == "" {
 		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(s.ChartPath, filepath.FromSlash(s.TemplateFile)))
+	root, err := os.OpenRoot(s.ChartPath)
+	if err != nil {
+		return fmt.Errorf("failed to open Helm chart %q to establish the scan-time inputs: %w", s.ChartPath, err)
+	}
+	defer root.Close()
+	relTemplate := filepath.FromSlash(s.TemplateFile)
+	raw, err := readRegularFileFromRoot(root, relTemplate, filepath.Join(s.ChartPath, relTemplate))
 	if err != nil {
 		return fmt.Errorf("failed to read Helm template %q to establish the scan-time inputs: %w", s.TemplateFile, err)
 	}
@@ -687,10 +695,53 @@ func verifyHelmRenderFidelity(s HelmFixSuggestion) error {
 	if !ok {
 		return fmt.Errorf("scan report resource is not an object; cannot verify the chart render matches the scan")
 	}
+	obj, err = asReportedResource(obj)
+	if err != nil {
+		return err
+	}
 	if err := compareReportResource(reportObj, obj, "resource"); err != nil {
 		return fmt.Errorf("the chart rendered with the Helm options supplied to fix does not match the scan report (%w); pass the scan's Helm values flags (--values, --set, --set-string, --set-file, --release-name, --release-namespace) so the override is verified against the same render", err)
 	}
 	return nil
+}
+
+// reportRedactor cleans an object in place as the scan cleaned each resource
+// before writing it to the report. It lives in opaprocessor, which cannot be
+// imported here without a cycle, so the scan side installs it with
+// SetReportRedactor.
+var reportRedactor func(map[string]interface{})
+
+// SetReportRedactor installs the function the scan uses to clean a resource
+// before reporting it (opaprocessor.RedactForReport). verifyHelmRenderFidelity
+// applies it to the chart render, so the render is compared with the report as
+// the scan wrote it. Without it the raw render is compared.
+func SetReportRedactor(redact func(map[string]interface{})) {
+	reportRedactor = redact
+}
+
+// asReportedResource returns the rendered object as the scan would have
+// written it to the report. The scan cleans every resource before reporting it:
+// it rewrites pod containers through their Kubernetes types, so a container
+// without resources gains "resources": {}, a CPU limit of 0.5 becomes "500m",
+// an env var read from a Secret becomes a masked value and several envFrom
+// entries become one masked entry. The raw render has none of these, so
+// comparing it as it is reports a mismatch for nearly every chart. The object
+// is then put through JSON, as the report was, so both sides hold the same Go
+// types.
+func asReportedResource(obj map[string]interface{}) (map[string]interface{}, error) {
+	if reportRedactor == nil {
+		return obj, nil
+	}
+	reportRedactor(obj)
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
+	}
+	var reported map[string]interface{}
+	if err := json.Unmarshal(raw, &reported); err != nil {
+		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
+	}
+	return reported, nil
 }
 
 // compareReportResource checks that every value the report recorded appears
@@ -757,6 +808,11 @@ func compareReportResource(reportVal, renderedVal interface{}, path string) erro
 	}
 }
 
+// errAmbiguousRenderedResource is returned by findRenderedResource when more
+// than one rendered resource has the suggestion's identity, for example two
+// resources with generateName and no name in the same namespace.
+var errAmbiguousRenderedResource = errors.New("ambiguous match")
+
 // findRenderedResource locates the rendered resource a suggestion describes by
 // group, version, kind, name and namespace.
 func findRenderedResource(sourceToWorkloads map[string][]workloadinterface.IMetadata, s HelmFixSuggestion) (map[string]interface{}, error) {
@@ -792,7 +848,7 @@ func findRenderedResource(sourceToWorkloads map[string][]workloadinterface.IMeta
 		return nil, fmt.Errorf("resource %s/%s %s/%s not found in rendered chart", targetGroup, targetVersion, targetKind, targetName)
 	}
 	if len(matches) > 1 {
-		return nil, fmt.Errorf("ambiguous match: found %d resources matching %s/%s %s/%s in rendered chart", len(matches), targetGroup, targetVersion, targetKind, targetName)
+		return nil, fmt.Errorf("%w: found %d resources matching %s/%s %s/%s in rendered chart", errAmbiguousRenderedResource, len(matches), targetGroup, targetVersion, targetKind, targetName)
 	}
 	return matches[0], nil
 }
@@ -895,6 +951,33 @@ type pendingHelmValue struct {
 	valuesPath string
 }
 
+// warnUnverifiedHelmValues names every correlated key that is not in the file,
+// and every key that is in it for another resource but could not be checked on
+// this one. The file and the exit code do not show either.
+func warnUnverifiedHelmValues(correlated []pendingHelmValue, ambiguous map[*reporthandling.Resource]error, verified map[string]string, path string) {
+	warned := make(map[string]bool)
+	for _, p := range correlated {
+		_, written := verified[p.valuesPath]
+		err := ambiguous[p.suggestion.Resource]
+		name := helmSuggestionResourceName(p.suggestion)
+		var msg string
+		switch {
+		case written && err == nil:
+			continue
+		case written:
+			msg = fmt.Sprintf(".Values.%s is in %q for another resource, but was not checked on %s: %v", p.valuesPath, path, name, err)
+		case err != nil:
+			msg = fmt.Sprintf("leaving .Values.%s of %s out of %q: %v", p.valuesPath, name, path, err)
+		default:
+			msg = fmt.Sprintf("leaving .Values.%s of %s out of %q: the chart did not render the expected fix with it", p.valuesPath, name, path)
+		}
+		if !warned[msg] {
+			warned[msg] = true
+			logger.L().Warning(msg)
+		}
+	}
+}
+
 // WriteHelmValuesFile writes the correlated .Values edits from every Helm
 // suggestion into path as one YAML snippet, so a user who opted in with
 // --output-helm-values gets a file to review instead of copying the printed
@@ -905,7 +988,10 @@ type pendingHelmValue struct {
 // included, so a suffix-match heuristic cannot set an unrelated component.
 // Dependency values are nested under the dependency key. A conflict inside one
 // suggestion or between suggestions refuses the whole file rather than picking
-// a winner silently. An existing destination is replaced only when overwrite
+// a winner silently. A resource that matches more than one rendered resource
+// (two with generateName and no name, for example) is left out with a warning,
+// and the file is refused only when no other resource is left. An existing
+// destination is replaced only when overwrite
 // (--no-confirm) is set.
 func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite bool) error {
 	if strings.TrimSpace(path) == "" {
@@ -947,18 +1033,43 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 	}
 
 	// Establish that the options supplied to fix reproduce the scan's render
-	// before verifying any override against it.
+	// before verifying any override against it. A resource that matches more
+	// than one rendered resource cannot be verified, so its keys are left out
+	// and the other resources are still checked and written.
 	checkedFidelity := make(map[*reporthandling.Resource]bool)
+	ambiguous := make(map[*reporthandling.Resource]error)
 	for _, p := range pending {
-		if p.suggestion.Resource != nil && checkedFidelity[p.suggestion.Resource] {
+		if p.suggestion.Resource != nil && (checkedFidelity[p.suggestion.Resource] || ambiguous[p.suggestion.Resource] != nil) {
 			continue
 		}
 		if err := verifyHelmRenderFidelity(p.suggestion); err != nil {
-			return err
+			if p.suggestion.Resource == nil || !errors.Is(err, errAmbiguousRenderedResource) {
+				return err
+			}
+			ambiguous[p.suggestion.Resource] = err
+			continue
 		}
 		if p.suggestion.Resource != nil {
 			checkedFidelity[p.suggestion.Resource] = true
 		}
+	}
+	correlated := pending
+	if len(ambiguous) > 0 {
+		kept := pending[:0:0]
+		var firstErr error
+		for _, p := range pending {
+			if err := ambiguous[p.suggestion.Resource]; err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			kept = append(kept, p)
+		}
+		if len(kept) == 0 {
+			return fmt.Errorf("no correlated Helm values to write to %q: %w", path, firstErr)
+		}
+		pending = kept
 	}
 
 	// Refuse when a template branch reads values not set by the override or
@@ -1074,7 +1185,28 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 	if err := writeFileReplacing(path, content+"\n"); err != nil {
 		return fmt.Errorf("failed to write Helm values file %q: %w", path, err)
 	}
+	warnUnverifiedHelmValues(correlated, ambiguous, verified, path)
 	return nil
+}
+
+// helmSuggestionResourceName names a suggestion's resource as Kind/name, or
+// Kind with generateName prefix when it has no name, and adds its namespace.
+func helmSuggestionResourceName(s HelmFixSuggestion) string {
+	if s.Resource == nil {
+		return s.TemplateFile
+	}
+	name := s.Resource.GetKind() + "/" + s.Resource.GetName()
+	if s.Resource.GetName() == "" {
+		if metadata, ok := s.Resource.GetObject()["metadata"].(map[string]interface{}); ok {
+			if generateName, ok := metadata["generateName"].(string); ok && generateName != "" {
+				name = fmt.Sprintf("%s with generateName %q", s.Resource.GetKind(), generateName)
+			}
+		}
+	}
+	if ns := s.Resource.GetNamespace(); ns != "" {
+		name += " in namespace " + ns
+	}
+	return name
 }
 
 // writeFileReplacing writes data to path by writing a sibling temporary file

@@ -153,8 +153,11 @@ func (idx *Index) ServiceExposure(ref ServiceRef) (paths []ExposurePath, unclear
 		if !confirmedReference && !possibleReference && !unresolvedAuthorization {
 			continue
 		}
-		hosts := idx.attachedRouteHostnames(route)
+		hosts, rejected := idx.attachedRouteHostnames(route)
 		if len(hosts) == 0 {
+			// A hostname that is not valid yet, such as an unrendered
+			// app.${DOMAIN}, can still expose the Service once it is filled in.
+			unclear = unclear || rejected
 			continue
 		}
 		if !confirmedReference && !possibleReference {
@@ -359,18 +362,20 @@ func (idx *Index) routeAttachesToAGateway(route *gatewayRoute) bool {
 	if idx == nil {
 		return false
 	}
-	return len(idx.attachedRouteHostnames(route)) > 0
+	hosts, _ := idx.attachedRouteHostnames(route)
+	return len(hosts) > 0
 }
 
 // attachedRouteHostnames returns only the intersections admitted by a
 // listener. An empty hostname denotes unrestricted host matching; a nil
 // slice means no collected listener can accept the route. Missing Gateway
 // data retains the existing conservative possible-exposure behavior.
-func (idx *Index) attachedRouteHostnames(route *gatewayRoute) []string {
+// rejected reports that an admitting listener had a listener or route
+// hostname that failed validation, so an empty result is not a clear no.
+func (idx *Index) attachedRouteHostnames(route *gatewayRoute) (hosts []string, rejected bool) {
 	if idx == nil {
-		return nil
+		return nil, false
 	}
-	var hosts []string
 	add := func(candidates []string) {
 		for _, host := range candidates {
 			if host == "" {
@@ -395,6 +400,7 @@ func (idx *Index) attachedRouteHostnames(route *gatewayRoute) []string {
 		}
 		gw, ok := idx.gateways[ServiceRef{Namespace: ns, Name: ref.Name}]
 		if !ok {
+			rejected = rejected || hasInvalidHostname("", route.Hostnames)
 			add(listenerRouteHostnames("", route.Hostnames))
 			continue
 		}
@@ -410,11 +416,12 @@ func (idx *Index) attachedRouteHostnames(route *gatewayRoute) []string {
 			}
 			admits, determinable := idx.gatewayAdmitsRouteNamespace(l, route.Namespace, gw.Namespace)
 			if admits || !determinable {
+				rejected = rejected || hasInvalidHostname(l.Hostname, route.Hostnames)
 				add(listenerRouteHostnames(l.Hostname, route.Hostnames))
 			}
 		}
 	}
-	return hosts
+	return hosts, rejected
 }
 
 // confirmedRouteHostnames is the strict counterpart to

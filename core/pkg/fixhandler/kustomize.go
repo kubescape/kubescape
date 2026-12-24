@@ -2048,6 +2048,16 @@ func planKustomizePatches(suggestions []HelmFixSuggestion, dir string, sharedCac
 
 		resKeyStr := fmt.Sprintf("%s/%s", s.Resource.GetKind(), s.Resource.GetName())
 
+		// A patch target without a name selects every object of its kind in
+		// the namespace, not just the one that was scanned.
+		if s.Resource.GetName() == "" {
+			result.SkippedResources = append(result.SkippedResources, KustomizeSkippedResource{
+				ResourceKey: resKeyStr,
+				Reason:      noNameSkipReason,
+			})
+			continue
+		}
+
 		baseObj, reason := resolveBaseObject(s, chartCache)
 		if reason != "" {
 			result.SkippedResources = append(result.SkippedResources, KustomizeSkippedResource{

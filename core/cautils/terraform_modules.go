@@ -445,6 +445,16 @@ func (l *terraformModuleLoad) addWorkloads(wls map[string][]workloadinterface.IM
 	}
 }
 
+// reportOutsideFiles reports files that were left out because they lead out of
+// the workspace root. A module can be rendered more than once; each file is
+// reported once.
+func (l *terraformModuleLoad) reportOutsideFiles(files []string) {
+	for _, file := range files {
+		l.skips = append(l.skips, SkippedManifest{Path: file, Reason: workspaceEscapeReason})
+	}
+	l.skips = DeduplicateSkippedManifests(l.skips)
+}
+
 // renderRoot renders dir as a root module, then the local modules it calls.
 // explicit is true when dir is the directory the scan was started on, where a
 // render error fails the scan instead of being skipped.
@@ -460,6 +470,7 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 	td := NewTerraformDirectory(dir, l.workspaceDir)
 	td.indexOffsets = l.indexOffsets
 	wls, dirErrs := td.GetWorkloads(dir)
+	l.reportOutsideFiles(td.outsideFiles)
 	maps.Copy(l.locations, td.SourceLocations())
 	if resources, ok := onlyTerraformResourceErrors(dirErrs); ok {
 		// Only the resources that use values the scan can't resolve were
@@ -593,6 +604,7 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 		td.moduleInputs = &inputs
 		td.indexOffsets = l.indexOffsets
 		wls, errs := td.GetWorkloads(call.dir)
+		l.reportOutsideFiles(td.outsideFiles)
 		if resources, ok := onlyTerraformResourceErrors(errs); ok {
 			// As for a root module: only the resources that use a value the
 			// call can't resolve are left out, not replaced by the defaults.

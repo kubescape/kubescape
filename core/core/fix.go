@@ -12,8 +12,16 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
+	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor"
 	"github.com/mattn/go-isatty"
 )
+
+// The Helm values export compares the chart render with the scan report, which
+// holds each resource as the scan cleaned it, so the render is cleaned the
+// same way first.
+func init() {
+	fixhandler.SetReportRedactor(opaprocessor.RedactForReport)
+}
 
 const (
 	noChangesApplied     = "No changes were applied."

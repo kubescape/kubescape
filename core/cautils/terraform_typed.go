@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,6 +28,8 @@ var typedResourceGVK = map[string]struct{ apiVersion, kind string }{
 	"kubernetes_daemonset":                  {"apps/v1", "DaemonSet"},
 	"kubernetes_daemon_set":                 {"apps/v1", "DaemonSet"},
 	"kubernetes_daemon_set_v1":              {"apps/v1", "DaemonSet"},
+	"kubernetes_replication_controller":     {"v1", "ReplicationController"},
+	"kubernetes_replication_controller_v1":  {"v1", "ReplicationController"},
 	"kubernetes_pod":                        {"v1", "Pod"},
 	"kubernetes_pod_v1":                     {"v1", "Pod"},
 	"kubernetes_service":                    {"v1", "Service"},
@@ -479,6 +483,45 @@ func isPodAffinityRequiredBlock(path, blockType string) bool {
 	return strings.HasSuffix(path, ".pod_affinity") || strings.HasSuffix(path, ".pod_anti_affinity")
 }
 
+// projectedSourceBlocks are the blocks a projected volume's sources block can
+// hold, in the order the provider expands them.
+var projectedSourceBlocks = []string{"secret", "config_map", "downward_api", "service_account_token"}
+
+// isProjectedSourcesBlock reports whether blockType is the sources block of a
+// projected volume.
+func isProjectedSourcesBlock(path, blockType string) bool {
+	return blockType == "sources" && strings.HasSuffix(path, ".projected")
+}
+
+// projectedSources converts the sources blocks of a projected volume. One
+// sources block can hold several secret, config_map, downward_api and
+// service_account_token blocks, but a VolumeProjection holds a single source,
+// so the provider sends each of them as its own entry of sources. A block type
+// the provider doesn't have yet, such as cluster_trust_bundle, is kept the same
+// way after them rather than left out of the scan.
+func (c *terraformBodyConverter) projectedSources(blocks []terraformBlock, path string, node *terraformSourceNode) []interface{} {
+	sources := []interface{}{}
+	for _, b := range blocks {
+		byType := map[string][]terraformBlock{}
+		var otherTypes []string
+		for _, source := range c.blocks(b.Body, b.evalCtx, path, b.generated) {
+			if _, seen := byType[source.Type]; !seen && !slices.Contains(projectedSourceBlocks, source.Type) {
+				otherTypes = append(otherTypes, source.Type)
+			}
+			byType[source.Type] = append(byType[source.Type], source)
+		}
+		for _, blockType := range slices.Concat(projectedSourceBlocks, otherTypes) {
+			field := fieldNameFor(blockType)
+			for _, source := range byType[blockType] {
+				item := node.item(source.TypeRange)
+				value := c.bodyToMap(source.Body, source.evalCtx, path+"."+blockType, false, source.generated, item.field(field, source.TypeRange))
+				sources = append(sources, map[string]interface{}{field: value})
+			}
+		}
+	}
+	return sources
+}
+
 func isNestedHPAMetricBlock(path, blockType string) bool {
 	if blockType != "metric" {
 		return false
@@ -557,6 +600,52 @@ func isReplicasField(path, name string) bool {
 		return false
 	}
 	return strings.HasPrefix(path, "kubernetes_deployment") || strings.HasPrefix(path, "kubernetes_stateful_set")
+}
+
+// ReplicationController uses a provider integer, so an empty string does
+// not have the unset semantics of Deployment and StatefulSet replicas.
+func isReplicationControllerReplicas(path, name string) bool {
+	if name != "replicas" || !strings.HasSuffix(path, ".spec") || strings.Count(path, ".") != 2 {
+		return false
+	}
+	resourceType, _, _ := strings.Cut(path, ".")
+	return resourceType == "kubernetes_replication_controller" || resourceType == "kubernetes_replication_controller_v1"
+}
+
+var replicaDecimal = regexp.MustCompile(`^([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?$`)
+
+// replicationControllerReplicaCount checks the decimal digits directly. A
+// fixed-precision conversion can round a long fraction to a whole number.
+func replicationControllerReplicaCount(s string) any {
+	parts := replicaDecimal.FindStringSubmatch(s)
+	if parts == nil || (parts[2] == "" && parts[3] == "") {
+		return s
+	}
+	var exponent int64
+	if parts[4] != "" {
+		var err error
+		exponent, err = strconv.ParseInt(parts[4], 10, 32)
+		if err != nil {
+			return s
+		}
+	}
+
+	digits := strings.TrimLeft(parts[2]+parts[3], "0")
+	if digits == "" {
+		return json.Number("0")
+	}
+	// Shift the decimal point by the exponent, accounting for any trailing
+	// zeros. An int32 needs at most ten digits, even for a huge exponent.
+	significant := strings.TrimRight(digits, "0")
+	zeros := exponent - int64(len(parts[3])) + int64(len(digits)-len(significant))
+	if zeros < 0 || int64(len(significant))+zeros > 10 {
+		return s
+	}
+	n, err := strconv.ParseInt(parts[1]+significant+strings.Repeat("0", int(zeros)), 10, 32)
+	if err != nil {
+		return s
+	}
+	return json.Number(strconv.FormatInt(n, 10))
 }
 
 // isRollingUpdateIntOrStringField reports whether name is max_surge or
@@ -700,6 +789,9 @@ func attributeValueFor(path, name string, val interface{}) interface{} {
 		}
 	}
 	if s, ok := val.(string); ok {
+		if isReplicationControllerReplicas(path, name) {
+			return replicationControllerReplicaCount(s)
+		}
 		if bits, ok := providerIntBits(path, name); ok {
 			if n, err := strconv.ParseInt(s, 10, bits); err == nil {
 				return json.Number(strconv.FormatInt(n, 10))
@@ -833,6 +925,10 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 			field, isRepeatable = "port", false
 		}
 		child := parent.field(field, blocks[0].TypeRange)
+		if isProjectedSourcesBlock(path, blockType) {
+			out[field] = c.projectedSources(blocks, path+"."+blockType, child)
+			continue
+		}
 		if isRepeatable {
 			var arr []interface{}
 			for _, b := range blocks {
@@ -1039,7 +1135,7 @@ func podSpecBlockPath(kind string) string {
 	switch kind {
 	case "Pod":
 		return "spec"
-	case "Deployment", "StatefulSet", "DaemonSet", "Job":
+	case "Deployment", "StatefulSet", "DaemonSet", "ReplicationController", "Job":
 		return "spec.template.spec"
 	case "CronJob":
 		return "spec.job_template.spec.template.spec"

@@ -1334,7 +1334,8 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		})
 
 		// Delete the UTF-16 file on disk while the editor keeps the buffer open.
-		require.NoError(t, os.Remove(exceptionsPath))
+		// Windows refuses while the server is still reading it, so retry.
+		require.Eventually(t, func() bool { return os.Remove(exceptionsPath) == nil }, 5*time.Second, 10*time.Millisecond)
 
 		// Limit allows UTF-8 size but is 1 byte below the UTF-16 size: must withhold.
 		maxExceptionsFileBytes = exactUTF16Size - 1

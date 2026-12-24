@@ -108,12 +108,18 @@ func (handler *HTTPHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 		go func() {
 			defer releaseSlot()
 			<-scanParams.resp
-			removeResultsFile(scanID)
+			_ = handler.state.clearBlockedResult(scanID, func() error {
+				return removeResultsFileFn(scanID)
+			})
 			os.Remove(resultsFile)
 		}()
 		return
 	}
-	defer removeResultsFile(scanID) // remove json format results file
+	defer func() {
+		_ = handler.state.clearBlockedResult(scanID, func() error {
+			return removeResultsFileFn(scanID)
+		})
+	}() // remove json format results file
 	defer os.Remove(resultsFile)    // remove prometheus format results file
 
 	// handle response

@@ -104,7 +104,10 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		if !cautils.ResourceStatus(&session.Report.SummaryDetails, &result).IsFailed() {
 			continue
 		}
-		source := session.ResourceSource[resourceID]
+		resource, _ := session.GetResource(resourceID)
+		// An RBAC subject is built from its binding and has no source of its
+		// own: it is reported in the binding's file, as the printers do.
+		source, _ := cautils.ResolveResourceSource(resource, resourceID, session.ResourceSource)
 		if source.RelativePath == "" {
 			continue // not from a file: nothing to put a diagnostic on
 		}
@@ -122,7 +125,6 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 			out.unreliable[pathKey(path)] = struct{}{}
 			continue
 		}
-		resource, _ := session.GetResource(resourceID)
 		docIndex, hasDoc := documentIndex(resource)
 		for _, toPin := range result.AssociatedControls {
 			ac := toPin
@@ -134,10 +136,18 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 				continue
 			}
 			evidence := cautils.EvidenceControl(&session.Report.SummaryDetails, ac)
-			pos := file.position(&evidence, docIndex, hasDoc)
+			findingDoc, findingHasDoc := docIndex, hasDoc
+			paths := printerv2.AssistedRemediationPathsToString(&evidence)
+			if !hasDoc {
+				// A subject's paths point into its binding's document.
+				if subjectDoc, subjectPaths, ok := printerv2.RBACSubjectLocation(session, resourceID, paths); ok {
+					findingDoc, findingHasDoc, paths = subjectDoc, true, subjectPaths
+				}
+			}
+			pos := file.position(paths, findingDoc, findingHasDoc)
 			diag := diagnosticFor(ctl, resource, pos)
 			out.byFile[path] = append(out.byFile[path], diag)
-			out.findings[path] = append(out.findings[path], buildFileFinding(diag, ctl, resource, &evidence, docIndex, hasDoc))
+			out.findings[path] = append(out.findings[path], buildFileFinding(diag, ctl, resource, &evidence, findingDoc, findingHasDoc))
 		}
 	}
 	for path := range out.byFile {
@@ -339,11 +349,11 @@ func splitLines(s string) []string {
 // if the resolver can place it, else the resource's kind, else the start of the
 // file. The fallbacks are real places in the right resource; the last is the
 // documented position for a finding that cannot be placed at all.
-func (m *manifest) position(evidence *resourcesresults.ResourceAssociatedControl, docIndex int, hasDoc bool) protocol.Position {
+func (m *manifest) position(paths []string, docIndex int, hasDoc bool) protocol.Position {
 	if m.resolver == nil || !hasDoc {
 		return protocol.Position{}
 	}
-	if paths := printerv2.AssistedRemediationPathsToString(evidence); len(paths) > 0 && paths[0] != "" {
+	if len(paths) > 0 && paths[0] != "" {
 		if loc, _ := m.resolver.ResolveLocation(paths[0], docIndex); loc.Line > 0 {
 			return m.toPosition(loc)
 		}

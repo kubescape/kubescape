@@ -434,18 +434,33 @@ func (ksServer *KubescapeMcpserver) getDynamicClient() (dynamic.Interface, error
 	return k8sClient.DynamicClient, nil
 }
 
+// mcpObjectArgs validates that raw tool arguments are either omitted/nil or a
+// JSON object. A non-null value of any other JSON shape is a client error:
+// silently treating it as an empty object could discard scope filters and
+// unintentionally widen a query.
+func mcpObjectArgs(raw any) (map[string]any, *mcp.CallToolResult) {
+	if raw == nil {
+		return map[string]any{}, nil
+	}
+	args, ok := raw.(map[string]any)
+	if !ok {
+		return nil, mcpToolError(ErrCodeInvalidArgument, "arguments must be a JSON object", nil)
+	}
+	if args == nil {
+		return map[string]any{}, nil
+	}
+	return args, nil
+}
+
 // toolHandler binds a registered tool to its declared name and normalizes an
 // omitted arguments object. A non-null value of any other JSON shape is a
 // client error: silently treating it as an empty object could discard scope
 // filters and unintentionally widen a query.
 func (ksServer *KubescapeMcpserver) toolHandler(name string) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok && request.Params.Arguments != nil {
-			return mcpToolError(ErrCodeInvalidArgument, "arguments must be a JSON object", nil), nil
-		}
-		if args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 		res, err := ksServer.CallTool(ctx, name, args)
 		if err != nil {

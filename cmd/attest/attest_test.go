@@ -6,12 +6,14 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/attestation"
 	"github.com/spf13/cobra"
@@ -264,4 +266,27 @@ func TestAttestCapturedReports(t *testing.T) {
 			t.Logf("%s verified as %s", tc.file, tc.kind)
 		})
 	}
+}
+
+// Windows PowerShell writes "kubescape scan --format json > report.json" as
+// UTF-16 with a byte order mark. attest signs that file as written, and verify
+// checks the same bytes.
+func TestAttestThenVerifyAReportSavedAsUTF16(t *testing.T) {
+	dir := t.TempDir()
+	privPath, pubPath := writeKeyPair(t, dir)
+	units := utf16.Encode([]rune("\ufeff" + signedReport))
+	report := make([]byte, 2*len(units))
+	for i, u := range units {
+		binary.LittleEndian.PutUint16(report[2*i:], u)
+	}
+	reportPath := filepath.Join(dir, "report.json")
+	require.NoError(t, os.WriteFile(reportPath, report, 0o600))
+
+	out, err := runCommand(t, GetAttestCommand(""), reportPath, "--key", privPath)
+	require.NoError(t, err)
+	assert.Contains(t, out, "Wrote attestation")
+
+	out, err = runCommand(t, GetVerifyCommand(), reportPath, "--key", pubPath)
+	require.NoError(t, err)
+	assert.Contains(t, out, "kind posture")
 }

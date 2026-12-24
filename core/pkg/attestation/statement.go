@@ -10,6 +10,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 )
 
 const (
@@ -82,8 +84,18 @@ func HashReport(report []byte) string {
 // ReportKindOf names the kind of a Kubescape report by the fields it carries.
 // It reports "unknown" rather than guessing when no shape matches, so a file
 // that is not a scan report cannot be signed as one.
+//
+// The report is read as the other report commands read it: a UTF-8 byte order
+// mark is skipped and UTF-16 with a mark is decoded. Windows PowerShell writes
+// "kubescape scan --format json > report.json" as UTF-16 and Out-File
+// -Encoding utf8 with a UTF-8 mark. The digest is still taken over the file's
+// bytes as written, so the attestation binds the file itself.
 func ReportKindOf(report []byte) string {
-	trimmed := bytes.TrimSpace(report)
+	text, err := textencoding.DecodeBOM(report)
+	if err != nil {
+		return "unknown"
+	}
+	trimmed := bytes.TrimSpace(text)
 	if len(trimmed) == 0 {
 		return "unknown"
 	}

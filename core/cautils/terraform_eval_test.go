@@ -822,3 +822,91 @@ func TestTerraformBuiltinFunctions_EdgeCases(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestTerraformDirectory_GetWorkloads_YAMLFunctions(t *testing.T) {
+	dir := t.TempDir()
+	writeTerraformFiles(t, dir, map[string]string{
+		"main.tf": `
+variable "image" {
+  default = "nginx:1.27"
+}
+
+locals {
+  documents = <<-YAML
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: builder
+    ---
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: deployer
+    YAML
+}
+
+resource "kubernetes_manifest" "web" {
+  manifest = yamldecode(<<-YAML
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: web
+      labels: &labels
+        app: web
+      annotations:
+        <<: *labels
+        port: "8080"
+    spec:
+      hostNetwork: true
+      containers:
+      - name: web
+        image: ${var.image}
+        ports:
+        - containerPort: 8080
+    YAML
+  )
+}
+
+resource "kubernetes_manifest" "account" {
+  for_each = { for doc in split("---\n", local.documents) : yamldecode(doc).metadata.name => yamldecode(doc) }
+  manifest = each.value
+}
+
+resource "kubernetes_config_map_v1" "config" {
+  metadata {
+    name = "config"
+  }
+  data = {
+    "config.yaml" = yamlencode({ server = { port = 8080, hosts = ["a", "b"] } })
+  }
+}
+`,
+	})
+
+	workloads, errs := NewTerraformDirectory(dir).GetWorkloads(dir)
+	require.Empty(t, errs)
+	objects := map[string]map[string]interface{}{}
+	for _, wl := range workloads[filepath.Join(dir, "main.tf")] {
+		objects[wl.GetKind()+"/"+wl.GetName()] = wl.GetObject()
+	}
+	require.Len(t, objects, 4)
+	assert.Contains(t, objects, "ServiceAccount/builder")
+	assert.Contains(t, objects, "ServiceAccount/deployer")
+
+	pod := objects["Pod/web"]
+	require.NotNil(t, pod)
+	assert.Equal(t, map[string]interface{}{"app": "web", "port": "8080"}, pod["metadata"].(map[string]interface{})["annotations"])
+	assert.Equal(t, true, pod["spec"].(map[string]interface{})["hostNetwork"])
+	container := terraformFirstContainer(t, pod)
+	assert.Equal(t, "nginx:1.27", container["image"])
+	assert.Equal(t, []interface{}{map[string]interface{}{"containerPort": json.Number("8080")}}, container["ports"])
+
+	config := objects["ConfigMap/config"]
+	require.NotNil(t, config)
+	assert.Equal(t, map[string]interface{}{"config.yaml": `"server":
+  "hosts":
+  - "a"
+  - "b"
+  "port": 8080
+`}, config["data"])
+}

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	"k8s.io/apiserver/pkg/authentication/serviceaccount"
 	"k8s.io/apiserver/pkg/authentication/user"
 )
@@ -85,7 +86,7 @@ func (idx *Index) directEscalationEdgesForPrimitiveInScope(subject Subject, rule
 		for _, edge := range idx.escalateVerbEdgesInScope(rules, scope) {
 			rewrites = append(rewrites, roleRewrite{subject: subject, edge: edge})
 		}
-		candidates = idx.rewriteEdgesInScope(subject, rules, rewrites, additionalNamespaces, scope)
+		candidates = idx.rewriteEdgesInScope(subject, rules, rewrites, additionalNamespaces, scope, nil)
 	case PrimitiveBindVerb:
 		appendEdges(idx.bindVerbEdgesInScope(subject, rules, additionalNamespaces, scope))
 	case PrimitiveAssignServiceAccount:
@@ -101,7 +102,7 @@ func (idx *Index) directEscalationEdgesForPrimitiveInScope(subject Subject, rule
 		if candidate.edge.ToSubject != nil && *candidate.edge.ToSubject == subject {
 			continue
 		}
-		out = append(out, candidate.edge)
+		out = append(out, idx.oneHopEdge(candidate.edge))
 	}
 	return out
 }
@@ -238,20 +239,24 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 		}
 		return true
 	}
+	// Checking named creates costs a pass over their names, repeated for every
+	// namespace asked about, so it is charged before it is run.
+	clusterBindingScans := newNamedCreateScanCost(rules, "clusterrolebindings")
+	roleBindingScans := newNamedCreateScanCost(rules, "rolebindings")
 	consumeClusterBindingPath := func(clusterRole string) bool {
-		if !consume(ruleScanCost) {
+		if !consume(ruleScanCost) || !consume(clusterBindingScans.in("")) {
 			return false
 		}
-		if idx.hasClusterWideCreate(rules, "clusterrolebindings") {
+		if create, names := idx.bindingCreation(rules, "clusterrolebindings", ""); create && names == nil {
 			return true
 		}
 		return consumeProduct(len(idx.clusterRoleBindingsByRole[clusterRole]), ruleScanCost)
 	}
 	consumeRoleBindingPath := func(namespace string, target RoleTarget) bool {
-		if !consumeProduct(2, ruleScanCost) {
+		if !consumeProduct(2, ruleScanCost) || !consume(roleBindingScans.in(namespace)) {
 			return false
 		}
-		if idx.canCreateRoleBindingsIn(rules, namespace) {
+		if create, names := idx.bindingCreation(rules, "rolebindings", namespace); create && names == nil {
 			return true
 		}
 		return consumeProduct(len(idx.roleBindingsByRole[target]), ruleScanCost)
@@ -524,8 +529,13 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 			return false
 		}
 		namespaces := len(boundedNamespaces)
-		if !consume(namespaces) {
+		if !consume(namespaces) || !consume(clusterBindingScans.in("")) {
 			return false
+		}
+		for _, namespace := range boundedNamespaces {
+			if !consume(roleBindingScans.in(namespace)) {
+				return false
+			}
 		}
 		// Only rules that participate in an escalate + update/patch pair can
 		// produce rewrite edges. Do not charge unrelated direct rules against
@@ -582,12 +592,18 @@ func (idx *Index) directEscalationEdges(subject Subject, rules []ScopedRule, rew
 	candidates := idx.directEscalationCandidates(subject, rules, rewrites, additionalNamespaces)
 	edges := make([]EscalationEdge, 0, len(candidates))
 	for _, c := range candidates {
-		edges = append(edges, c.edge)
+		edges = append(edges, idx.oneHopEdge(c.edge))
 	}
 	return edges
 }
 
 func (idx *Index) directEscalationCandidates(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string) []escalationCandidate {
+	return idx.directEscalationCandidatesAcquired(subject, rules, rewrites, additionalNamespaces, nil)
+}
+
+// directEscalationCandidatesAcquired is directEscalationCandidates for a subject
+// that already holds the given bindings, which the rewrite paths may rely on.
+func (idx *Index) directEscalationCandidatesAcquired(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string, acquired []acquiredBinding) []escalationCandidate {
 	var candidates []escalationCandidate
 	appendEdges := func(edges []EscalationEdge) {
 		for _, e := range edges {
@@ -595,7 +611,7 @@ func (idx *Index) directEscalationCandidates(subject Subject, rules []ScopedRule
 		}
 	}
 	appendEdges(idx.impersonateEdges(rules))
-	candidates = append(candidates, idx.rewriteEdges(subject, rules, rewrites, additionalNamespaces)...)
+	candidates = append(candidates, idx.rewriteEdges(subject, rules, rewrites, additionalNamespaces, acquired)...)
 	appendEdges(idx.bindVerbEdges(subject, rules, additionalNamespaces))
 	appendEdges(idx.assignServiceAccountEdges(rules))
 	appendEdges(idx.mintServiceAccountTokenEdges(rules))
@@ -1025,7 +1041,7 @@ func (idx *Index) bindVerbEdgesInScope(subject Subject, rules []ScopedRule, addi
 		// neither a ClusterRoleBinding nor a RoleBinding anywhere else.
 		if sr.Namespace == "" {
 			for _, cr := range targets {
-				via := idx.clusterRoleBindingPath(rules, cr.Name)
+				via, claim := idx.clusterRoleBindingPath(rules, cr.Name)
 				if via == "" {
 					continue
 				}
@@ -1034,6 +1050,7 @@ func (idx *Index) bindVerbEdgesInScope(subject Subject, rules []ScopedRule, addi
 					Detail:       fmt.Sprintf("can bind ClusterRole %q cluster-wide via %s", cr.Name, via),
 					GrantedRules: scopeRules(cr.Rules, ""),
 					Target:       &RoleTarget{Kind: "ClusterRole", Name: cr.Name},
+					claim:        claim,
 				})
 			}
 		}
@@ -1042,7 +1059,7 @@ func (idx *Index) bindVerbEdgesInScope(subject Subject, rules []ScopedRule, addi
 				continue
 			}
 			for _, cr := range targets {
-				via := idx.roleBindingPath(rules, ns, RoleTarget{Kind: "ClusterRole", Name: cr.Name})
+				via, claim := idx.roleBindingPath(rules, ns, RoleTarget{Kind: "ClusterRole", Name: cr.Name})
 				if via == "" {
 					continue
 				}
@@ -1052,6 +1069,7 @@ func (idx *Index) bindVerbEdgesInScope(subject Subject, rules []ScopedRule, addi
 					GrantedRules: scopeRules(cr.Rules, ns),
 					Scope:        ns,
 					Target:       &RoleTarget{Kind: "ClusterRole", Name: cr.Name},
+					claim:        claim,
 				})
 			}
 		}
@@ -1080,7 +1098,7 @@ func (idx *Index) bindVerbEdgesInScope(subject Subject, rules []ScopedRule, addi
 			if !scope.allows(r.Namespace) {
 				continue
 			}
-			via := idx.roleBindingPath(rules, r.Namespace, RoleTarget{Kind: "Role", Namespace: r.Namespace, Name: r.Name})
+			via, claim := idx.roleBindingPath(rules, r.Namespace, RoleTarget{Kind: "Role", Namespace: r.Namespace, Name: r.Name})
 			if via == "" {
 				continue
 			}
@@ -1090,6 +1108,7 @@ func (idx *Index) bindVerbEdgesInScope(subject Subject, rules []ScopedRule, addi
 				GrantedRules: scopeRules(r.Rules, r.Namespace),
 				Scope:        r.Namespace,
 				Target:       &RoleTarget{Kind: "Role", Namespace: r.Namespace, Name: r.Name},
+				claim:        claim,
 			})
 		}
 	}
@@ -1619,29 +1638,133 @@ func (idx *Index) matchingRolesAnyNamespace(names []string, restricted bool) []*
 	return out
 }
 
-func (idx *Index) hasClusterWideCreate(rules []ScopedRule, resource string) bool {
+// bindingCreation reports whether the rules in effect in ns let the subject
+// create a binding of resource there. ns is "" for a ClusterRoleBinding.
+//
+// A plain create is authorized with an empty name, so it needs a create rule
+// that is unrestricted or lists "". Server-side apply is the other way in: an
+// apply to a binding that does not exist yet is a patch the API server turns
+// into a create, authorized as create with the binding's name (and as patch
+// with the same name), so a create narrowed to a real name works too once a
+// patch rule reaches that name. The bind check the API server makes on the
+// result is the same either way, and the callers make it separately.
+//
+// When the subject has no plain create, it also returns the names it can create
+// a binding under, sorted. Otherwise names is nil.
+//
+// A name that is already taken does not count, whichever role the binding
+// refers to. Applying over it updates that binding, and its roleRef is
+// immutable, so no new binding comes out of it. When it already refers to the
+// role the subject is after, adding a subject to it is an edit, which the
+// callers find with canEditBinding.
+func (idx *Index) bindingCreation(rules []ScopedRule, resource, ns string) (bool, []string) {
+	// An unrestricted create settles it wherever it is in the list, so look for
+	// one before walking any names. namedCreateScanCost relies on this.
 	for _, sr := range rules {
-		if sr.Namespace == "" && ruleGrantsUnnamedCreate(sr.Rule, "rbac.authorization.k8s.io", resource) {
-			return true
+		if len(sr.Rule.ResourceNames) == 0 && bindingRuleApplies(sr, ns) && ruleGrants(sr.Rule, rbacv1.GroupName, resource, "create") {
+			return true, nil
 		}
 	}
-	return false
-}
-
-func (idx *Index) hasCreateInNamespace(rules []ScopedRule, resource, namespace string) bool {
+	var free map[string]struct{}
 	for _, sr := range rules {
-		if sr.Namespace == namespace && ruleGrantsUnnamedCreate(sr.Rule, "rbac.authorization.k8s.io", resource) {
-			return true
+		if !bindingRuleApplies(sr, ns) || !ruleGrants(sr.Rule, rbacv1.GroupName, resource, "create") {
+			continue
+		}
+		if ruleGrantsUnnamedCreate(sr.Rule, rbacv1.GroupName, resource) {
+			return true, nil
+		}
+		for _, name := range sr.Rule.ResourceNames {
+			if !isBindingName(name) || idx.bindingExists(resource, ns, name) {
+				continue
+			}
+			if free == nil {
+				free = make(map[string]struct{})
+			}
+			free[name] = struct{}{}
 		}
 	}
-	return false
+	if len(free) == 0 {
+		return false, nil
+	}
+	usable := map[string]struct{}{}
+	for _, sr := range rules {
+		if !bindingRuleApplies(sr, ns) || !ruleGrants(sr.Rule, rbacv1.GroupName, resource, "patch") {
+			continue
+		}
+		if len(sr.Rule.ResourceNames) == 0 {
+			return true, slices.Sorted(maps.Keys(free))
+		}
+		for _, name := range sr.Rule.ResourceNames {
+			if _, ok := free[name]; ok {
+				usable[name] = struct{}{}
+			}
+		}
+	}
+	return len(usable) > 0, slices.Sorted(maps.Keys(usable))
 }
 
-// canCreateRoleBindingsIn reports whether rules lets the subject create a
-// RoleBinding in namespace ns -- either via a grant scoped to exactly that
-// namespace, or a cluster-wide grant (covers every namespace).
-func (idx *Index) canCreateRoleBindingsIn(rules []ScopedRule, ns string) bool {
-	return idx.hasCreateInNamespace(rules, "rolebindings", ns) || idx.hasClusterWideCreate(rules, "rolebindings")
+// namedCreateScanCost is the work bindingCreation does on resourceNames for one
+// resource, by namespace.
+type namedCreateScanCost struct {
+	unrestricted, named map[string]bool
+	names               map[string]int
+}
+
+func newNamedCreateScanCost(rules []ScopedRule, resource string) namedCreateScanCost {
+	cost := namedCreateScanCost{unrestricted: map[string]bool{}, named: map[string]bool{}, names: map[string]int{}}
+	for _, sr := range rules {
+		create := ruleGrants(sr.Rule, rbacv1.GroupName, resource, "create")
+		if !create && !ruleGrants(sr.Rule, rbacv1.GroupName, resource, "patch") {
+			continue
+		}
+		cost.names[sr.Namespace] += len(sr.Rule.ResourceNames)
+		if create {
+			if len(sr.Rule.ResourceNames) == 0 {
+				cost.unrestricted[sr.Namespace] = true
+			} else {
+				cost.named[sr.Namespace] = true
+			}
+		}
+	}
+	return cost
+}
+
+// in is zero when an unrestricted create settles the question, or there is no
+// create rule at all. A create that lists "" is only found by walking names, so
+// it is charged.
+func (c namedCreateScanCost) in(ns string) int {
+	if c.unrestricted[""] || c.unrestricted[ns] || (!c.named[""] && !c.named[ns]) {
+		return 0
+	}
+	if ns == "" {
+		return c.names[""]
+	}
+	return c.names[""] + c.names[ns]
+}
+
+// bindingExists reports whether a binding of resource called name was
+// collected. ns is the RoleBinding's namespace, and "" for a ClusterRoleBinding.
+func (idx *Index) bindingExists(resource, ns, name string) bool {
+	names := idx.roleBindingNames
+	if resource == "clusterrolebindings" {
+		names = idx.clusterRoleBindingNames
+	}
+	_, exists := names[roleKey(ns, name)]
+	return exists
+}
+
+// bindingRuleApplies reports whether sr is in effect for a binding in ns. A
+// cluster-wide rule is in effect everywhere; a namespaced one only in its own
+// namespace, and never for a ClusterRoleBinding (ns "").
+func bindingRuleApplies(sr ScopedRule, ns string) bool {
+	return sr.Namespace == "" || sr.Namespace == ns
+}
+
+// isBindingName reports whether a binding could be called name. The API server
+// validates RBAC object names only as path segments, so "*" is a valid name and
+// matched literally, while "" and names such as "." or "a/b" are not.
+func isBindingName(name string) bool {
+	return name != "" && len(content.IsPathSegmentName(name)) == 0
 }
 
 // clusterRoleBindingPath describes how rules let the subject attach a
@@ -1650,9 +1773,10 @@ func (idx *Index) canCreateRoleBindingsIn(rules []ScopedRule, ns string) bool {
 // Kubernetes' pkg/registry/rbac/clusterrolebinding/policybased), and although a
 // binding's roleRef is immutable its subjects are not, so update or patch of an
 // existing binding of this role serves as well as creating one.
-func (idx *Index) clusterRoleBindingPath(rules []ScopedRule, clusterRole string) string {
-	if idx.hasClusterWideCreate(rules, "clusterrolebindings") {
-		return "a new ClusterRoleBinding"
+func (idx *Index) clusterRoleBindingPath(rules []ScopedRule, clusterRole string) (string, *bindingClaim) {
+	create, names := idx.bindingCreation(rules, "clusterrolebindings", "")
+	if create && names == nil {
+		return "a new ClusterRoleBinding", nil
 	}
 	var editable []string
 	for _, binding := range idx.clusterRoleBindingsByRole[clusterRole] {
@@ -1660,13 +1784,18 @@ func (idx *Index) clusterRoleBindingPath(rules []ScopedRule, clusterRole string)
 			editable = append(editable, binding.Name)
 		}
 	}
-	return bindingEditPath("ClusterRoleBinding", editable)
+	// An edit uses up no name, so it is preferred over a named create.
+	if len(editable) == 0 && create {
+		return "a new ClusterRoleBinding", &bindingClaim{resource: "clusterrolebindings", names: names}
+	}
+	return bindingEditPath("ClusterRoleBinding", editable), nil
 }
 
 // roleBindingPath is clusterRoleBindingPath for a RoleBinding in namespace.
-func (idx *Index) roleBindingPath(rules []ScopedRule, namespace string, target RoleTarget) string {
-	if idx.canCreateRoleBindingsIn(rules, namespace) {
-		return "a new RoleBinding"
+func (idx *Index) roleBindingPath(rules []ScopedRule, namespace string, target RoleTarget) (string, *bindingClaim) {
+	create, names := idx.bindingCreation(rules, "rolebindings", namespace)
+	if create && names == nil {
+		return "a new RoleBinding", nil
 	}
 	var editable []string
 	for _, binding := range idx.roleBindingsByRole[target] {
@@ -1674,7 +1803,10 @@ func (idx *Index) roleBindingPath(rules []ScopedRule, namespace string, target R
 			editable = append(editable, binding.Name)
 		}
 	}
-	return bindingEditPath("RoleBinding", editable)
+	if len(editable) == 0 && create {
+		return "a new RoleBinding", &bindingClaim{resource: "rolebindings", namespace: namespace, names: names}
+	}
+	return bindingEditPath("RoleBinding", editable), nil
 }
 
 // bindingEditPath names the first editable binding, so the explanation does
