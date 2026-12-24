@@ -871,7 +871,7 @@ func (s *yamlSource) blockScalarEnd(offset int, value string) int {
 			// With an indentation indicator the first line may be indented
 			// further than the content; the value has kept the difference.
 			indent = spaces
-			for _, l := range strings.Split(value, "\n") {
+			for _, l := range strings.FieldsFunc(value, func(ch rune) bool { return strings.ContainsRune(yamlLineBreaks, ch) }) {
 				if strings.TrimSpace(l) != "" {
 					indent -= leadingSpaces(l)
 					break
@@ -1021,7 +1021,7 @@ func (s *yamlSource) insertAtEnd(n *yaml.Node, text, nl string) []yamlSourceEdit
 		return edits
 	}
 	lastLine := s.lines[len(s.lines)-1]
-	if strings.TrimSpace(s.text[lastLine:]) == "" && strings.TrimRight(n.Value, "\n") != n.Value {
+	if strings.TrimSpace(s.text[lastLine:]) == "" && endsInLineBreak(n.Value) {
 		// The last line holds only indentation, which the value leaves out.
 		return []yamlSourceEdit{{lastLine, at, text}}
 	}

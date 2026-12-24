@@ -420,6 +420,8 @@ func TestYAMLTreeEditor_EditAroundLineBreaks(t *testing.T) {
 		{"break in a comment before", "# a\u2028# b\nc:\n  s: b\nafter: x\n", insert, "# a\u2028# b\nc:\n  s: b\n  z: true\nafter: x\n"},
 		{"break ends the comment after a tag", "c:\n  s: !!str # why\u0085    b\nafter: x\n", insert, "c:\n  s: !!str # why\u0085    b\n  z: true\nafter: x\n"},
 		{"break ends the file", "c:\n  s: b\u0085", insert, "c:\n  s: b\u0085  z: true\n"},
+		{"block scalar indented after a kept break", "c:\n  s: |2\n    \u2028      a\n    b\nafter: x\n", insert, "c:\n  s: |2\n    \u2028      a\n    b\n  z: true\nafter: x\n"},
+		{"block scalar ends in a kept break", "c:\n  s: |+\n    a\u2028    ", insert, "c:\n  s: |+\n    a\u2028  z: true"},
 		{"remove after a block scalar", "c:\n  s: |\n    a\n  k: v", remove, "c:\n  s: |\n    a\n"},
 		{"remove after a nested block scalar", "c:\n  s:\n  - |\n    a\n  k: v", remove, "c:\n  s:\n  - |\n    a\n"},
 		{"remove between breaks", "c:\u0085  s: b\u0085  k: v\u0085after: x\n", remove, "c:\u0085  s: b\u0085after: x\n"},
