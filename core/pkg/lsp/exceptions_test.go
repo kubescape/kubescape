@@ -1333,29 +1333,43 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 			},
 		})
 
+		params := map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		}
+		requireOpenBufferEdit := func() {
+			t.Helper()
+			resp := s.call("textDocument/codeAction", params)
+			require.Nil(t, resp["error"])
+			require.Len(t, resp["result"], 1)
+			action := resp["result"].([]any)[0].(map[string]any)
+			changes := action["edit"].(map[string]any)["documentChanges"].([]any)
+			require.Len(t, changes, 1)
+			change := changes[0].(map[string]any)
+			doc := change["textDocument"].(map[string]any)
+			require.Equal(t, exceptionsURI, doc["uri"])
+			require.Equal(t, float64(3), doc["version"])
+			require.Equal(t, expectedUpdated, applyTestEdits(unsavedBuffer, change["edits"].([]any)))
+		}
+
+		// The server handles messages in order. Wait for a versioned edit to
+		// confirm didOpen registered the unsaved buffer before removing the file.
+		requireOpenBufferEdit()
+
 		// Delete the UTF-16 file on disk while the editor keeps the buffer open.
 		// Windows refuses while the server is still reading it, so retry.
 		require.Eventually(t, func() bool { return os.Remove(exceptionsPath) == nil }, 5*time.Second, 10*time.Millisecond)
 
 		// Limit allows UTF-8 size but is 1 byte below the UTF-16 size: must withhold.
 		maxExceptionsFileBytes = exactUTF16Size - 1
-		overResp := s.call("textDocument/codeAction", map[string]any{
-			"textDocument": map[string]any{"uri": manifestURI},
-			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
-			"context":      map[string]any{"diagnostics": []any{diag}},
-		})
+		overResp := s.call("textDocument/codeAction", params)
 		require.Nil(t, overResp["error"])
 		assert.Empty(t, overResp["result"], "deleted open buffer exceeding UTF-16 limit must withhold Exclude action")
 
 		// At exact UTF-16 size: action is offered with versioned open buffer edit.
 		maxExceptionsFileBytes = exactUTF16Size
-		fitResp := s.call("textDocument/codeAction", map[string]any{
-			"textDocument": map[string]any{"uri": manifestURI},
-			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
-			"context":      map[string]any{"diagnostics": []any{diag}},
-		})
-		require.Nil(t, fitResp["error"])
-		require.Len(t, fitResp["result"].([]any), 1)
+		requireOpenBufferEdit()
 	})
 
 	t.Run("preserves literal U+FEFF coordinates and size in closed UTF-16LE file", func(t *testing.T) {
