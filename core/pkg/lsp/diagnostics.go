@@ -86,6 +86,8 @@ type scanFindings struct {
 	// complete is false when the scan could not evaluate everything it was asked
 	// to, so the absence of a finding proves nothing.
 	complete bool
+	// These controls have some unknown results. Other results are still usable.
+	missingNamespaceControls []string
 	// reportBytes holds the serialized PostureReport for on-demand quick-fix
 	// planning without touching disk.
 	reportBytes []byte
@@ -97,11 +99,12 @@ type scanFindings struct {
 // findingsOf converts a scan's result into diagnostics by file.
 func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) scanFindings {
 	out := scanFindings{
-		byFile:     make(map[string][]protocol.Diagnostic),
-		findings:   make(map[string][]fileFinding),
-		unreliable: make(map[string]struct{}),
-		refused:    make(map[string]struct{}),
-		complete:   !degradedBeyondSkippedManifests(coverage),
+		byFile:                   make(map[string][]protocol.Diagnostic),
+		findings:                 make(map[string][]fileFinding),
+		unreliable:               make(map[string]struct{}),
+		complete:                 !hasGlobalCoverageGap(coverage),
+		missingNamespaceControls: coverage.MissingNamespaceControls,
+		refused:                  make(map[string]struct{}),
 	}
 	for _, skipped := range coverage.SkippedManifests {
 		out.unreliable[pathKey(skipped.Path)] = struct{}{}
@@ -195,11 +198,10 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 	return out
 }
 
-// degradedBeyondSkippedManifests is coverage.Degraded without the manifests the
-// scan skipped. Each of those is unreliable on its own, and what is known of it
-// is kept, so one file that doesn't parse leaves the rest of the scan complete
-// rather than holding back the diagnostics of every other file.
-func degradedBeyondSkippedManifests(coverage cautils.ScanCoverage) bool {
+// Skipped files and controls with unknown namespaces are handled individually
+// when publishing. Other gaps still make the entire scan unreliable.
+func hasGlobalCoverageGap(coverage cautils.ScanCoverage) bool {
+	coverage.MissingNamespaceControls = nil
 	coverage.SkippedManifests = nil
 	coverage.ComputeCoverageScore(coverage.TotalControls)
 	return coverage.Degraded

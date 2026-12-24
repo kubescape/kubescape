@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -757,6 +758,46 @@ func TestCanonicalKeyFollowsSymlinks(t *testing.T) {
 		t.Skip("symlinks are not available:", err)
 	}
 	assert.Equal(t, canonicalKey(filepath.Join(target, "p.yaml")), canonicalKey(filepath.Join(link, "p.yaml")))
+}
+
+func TestMissingNamespacePublishesConfirmedFindings(t *testing.T) {
+	var path string
+	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
+		coverage := cautils.ScanCoverage{TotalControls: 3}
+		if n == 2 || n == 3 {
+			coverage.MissingNamespaceControls = []string{"C-1"}
+		}
+		f := findingsOf(nil, coverage)
+		add := func(control string) {
+			d := diag(control)
+			f.byFile[path] = append(f.byFile[path], d)
+			f.findings[path] = append(f.findings[path], fileFinding{ControlID: control, ResourceID: "pod", Diagnostic: d})
+		}
+		switch n {
+		case 1:
+			add("C-1")
+			add("C-2")
+		case 2, 3:
+			add("C-3")
+		}
+		return f, nil
+	})
+	h := newHarness(t, scan, true)
+	path = h.file("pod.yaml")
+	h.save(path)
+	require.Len(t, h.nextPublish().Diagnostics, 2)
+	for range 2 {
+		h.save(path)
+		assert.ElementsMatch(t, []protocol.Diagnostic{diag("C-1"), diag("C-3")}, h.nextPublish().Diagnostics)
+		d, ok := h.docs.get(path)
+		require.True(t, ok)
+		current, ok := h.c.findingsFor(path, d.openID, d.version)
+		require.True(t, ok)
+		require.Len(t, current, 1)
+		assert.Equal(t, "C-3", current[0].ControlID)
+	}
+	h.save(path)
+	assert.Empty(t, h.nextPublish().Diagnostics)
 }
 
 func TestCaseDistinctFindingsAreSelectedForDocument(t *testing.T) {

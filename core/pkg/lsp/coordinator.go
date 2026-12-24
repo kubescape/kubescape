@@ -82,8 +82,11 @@ type coordinator struct {
 }
 
 type cachedFileFindings struct {
-	target      docTarget
-	findings    []fileFinding
+	target   docTarget
+	findings []fileFinding
+	// Retain unresolved diagnostics for display only. They do not belong to
+	// the current report and must not be used for hover or automatic fixes.
+	unresolved  []fileFinding
 	reportBytes []byte
 }
 
@@ -475,6 +478,28 @@ func (c *coordinator) scanOnce(ctx context.Context) {
 	}
 }
 
+// A missing namespace leaves prior findings for that control unresolved.
+// A fresh result for the same resource and control always takes precedence.
+func (previous cachedFileFindings) unresolvedFor(target docTarget, missing []string, current []fileFinding) []fileFinding {
+	if len(missing) == 0 || previous.target != target {
+		return nil
+	}
+	type key struct{ resource, control string }
+	confirmed := make(map[key]bool, len(current))
+	for _, f := range current {
+		confirmed[key{f.ResourceID, f.ControlID}] = true
+	}
+	var keep []fileFinding
+	for _, list := range [][]fileFinding{previous.findings, previous.unresolved} {
+		for _, f := range list {
+			if slices.Contains(missing, f.ControlID) && !confirmed[key{f.ResourceID, f.ControlID}] {
+				keep = append(keep, f)
+			}
+		}
+	}
+	return keep
+}
+
 // sameManifestFile avoids applying a case-folded refusal to a distinct file.
 func sameManifestFile(a, b string) bool {
 	if canonical(a) == canonical(b) {
@@ -560,6 +585,18 @@ func (c *coordinator) apply(ctx context.Context, generation uint64, findings sca
 			}
 		}
 
+		var unresolved []fileFinding
+		// A refused snapshot invalidates the old locations, even if a
+		// control also lacks namespace context.
+		if !snapshotRefused {
+			unresolved = c.cachedFindings[pathKey(d.path)].unresolvedFor(exp, findings.missingNamespaceControls, richFindings)
+		}
+		if len(unresolved) > 0 {
+			for _, f := range unresolved {
+				diagnostics = append(diagnostics, f.Diagnostic)
+			}
+			sortDiagnostics(diagnostics)
+		}
 		_, had := c.published[pathKey(d.path)]
 		if len(diagnostics) == 0 && !had {
 			continue
@@ -575,6 +612,7 @@ func (c *coordinator) apply(ctx context.Context, generation uint64, findings sca
 			c.cachedFindings[pathKey(d.path)] = cachedFileFindings{
 				target:      exp,
 				findings:    richFindings,
+				unresolved:  unresolved,
 				reportBytes: findings.reportBytes,
 			}
 		}
