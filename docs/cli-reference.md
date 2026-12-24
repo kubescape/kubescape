@@ -1234,6 +1234,10 @@ kubescape scan control C-0016 ./my-chart --release-name my-release --release-nam
   --values base.yaml --values prod.yaml --values proposed-values.yaml --view control --verbose
 ```
 
+If an affected template branches on `.Capabilities`, `fix` cannot verify the
+scan-time capabilities and refuses to write the values file. In that case,
+review the printed suggestions and prepare `proposed-values.yaml` manually.
+
 A chart scan renders a new install. For an upgrade or a chart that depends on
 cluster capabilities, render with the deployment inputs before scanning. This
 example simulates an upgrade.
@@ -1253,9 +1257,16 @@ your deployment workflow with the proposed values.
 
 In either case, repeat the original controls or frameworks, policy version,
 control configuration and exceptions (for example, `--use-from`, `--controls-config`
-and `--exceptions`). In the verbose control view, look for each affected workload
-under **Passed** for the original control. A missing workload or skipped control
-can make a finding disappear even when the problem remains.
+and `--exceptions`). Check that the original control ran on each affected
+workload. A missing workload or skipped control can hide a finding.
+
+The verbose view lists a workload under **Passed** even when a `disable`
+exception suppresses the finding. To verify the fix, repeat the same scan with
+`--format json --output verification.json`. Find the workload by `resourceID` in
+`results[]` and the original `controlID` in its `controls[]`. If the control's
+`status` contains `"subStatus": "w/exceptions"`, the pass does not prove the
+finding was fixed. Check the affected field in the rendered manifest or rescan
+without the matching exception.
 
 ### Helm-rendered resources and Kustomize overlays
 
