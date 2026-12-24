@@ -21,6 +21,7 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/opa-utils/reporthandling"
 )
 
@@ -217,6 +218,112 @@ func TestFilesOfClonedRepositoryStayInTheClone(t *testing.T) {
 				assert.Contains(t, skip.Reason, "escapes")
 			}
 			assert.ElementsMatch(t, []string{"deploy/outside.yaml", "deploy/outside.tf", "deploy/terraform.tfvars", "deploy/module/outside.tf"}, files)
+		})
+	}
+}
+
+// A chart of a repository can hold symlinks to files of the machine that
+// scans it. Helm follows them: it would render such a template, give such a
+// file to the templates and apply such a .helmignore. The values files the
+// user names are not the repository's, and are still read.
+func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra rights on Windows")
+	}
+	const (
+		chart     = "apiVersion: v2\nname: %s\nversion: 0.1.0\n"
+		pod       = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: %s\n"
+		configMap = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: files\ndata:\n  leak: {{ .Files.Get \"leak.txt\" | quote }}\n"
+	)
+	outside := t.TempDir()
+	t.Setenv("TMPDIR", outside) // the clone is made next to the files
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.yaml"), fmt.Appendf(nil, pod, "outside"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.txt"), []byte("outside-content"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.helmignore"), []byte("templates/hidden.yaml\n"), 0o600))
+	values := filepath.Join(outside, "values.yaml")
+	require.NoError(t, os.WriteFile(values, []byte("name: from-values\n"), 0o600))
+	newChart := func(dir, name string) string {
+		chartDir := filepath.Join(dir, "charts", name)
+		require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), fmt.Appendf(nil, chart, name), 0o600))
+		return chartDir
+	}
+	serveRepository(t, func(dir string) {
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "shared"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "shared", "web.txt"), fmt.Appendf(nil, pod, "shared"), 0o600))
+
+		safe := newChart(dir, "safe")
+		require.NoError(t, os.WriteFile(filepath.Join(safe, "values.yaml"), []byte("name: default\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(safe, "templates", "pod.yaml"), fmt.Appendf(nil, pod, "{{ .Values.name }}"), 0o600))
+		require.NoError(t, os.Symlink("../../../shared/web.txt", filepath.Join(safe, "templates", "shared.yaml")))
+
+		template := newChart(dir, "template")
+		require.NoError(t, os.Symlink("../../../../outside.yaml", filepath.Join(template, "templates", "outside.yaml")))
+
+		files := newChart(dir, "files")
+		require.NoError(t, os.WriteFile(filepath.Join(files, "templates", "configmap.yaml"), []byte(configMap), 0o600))
+		require.NoError(t, os.Symlink("../../../outside.txt", filepath.Join(files, "leak.txt")))
+
+		// The .helmignore outside the clone hides a template.
+		ignore := newChart(dir, "ignore")
+		require.NoError(t, os.WriteFile(filepath.Join(ignore, "templates", "hidden.yaml"), fmt.Appendf(nil, pod, "hidden"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(ignore, "templates", "shown.yaml"), fmt.Appendf(nil, pod, "shown"), 0o600))
+		require.NoError(t, os.Symlink("../../../outside.helmignore", filepath.Join(ignore, ".helmignore")))
+	})
+	helmValueOpts := cautils.HelmValueOptions{ValueFiles: []string{values}}
+
+	for _, link := range []string{
+		"https://github.com/kubescape/kubescape/tree/main/charts",
+		"https://github.com/kubescape/kubescape",
+	} {
+		t.Run(link, func(t *testing.T) {
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
+			t.Cleanup(scanInfo.Cleanup)
+			require.NoError(t, scanInfo.MaterializeRemoteInputs(context.Background()))
+			clone := cautils.GetClonedPath(link)
+			for _, symlink := range []string{"template/templates/outside.yaml", "files/leak.txt", "ignore/.helmignore"} {
+				require.FileExists(t, filepath.Join(clone, "charts", filepath.FromSlash(symlink)), "the symlink must lead to the file")
+			}
+
+			_, workloads, skipped, err := getResourcesFromPath(context.Background(), link, helmValueOpts, nil)
+			require.NoError(t, err)
+			names := map[string]bool{}
+			for _, workload := range workloads {
+				names[workload.GetName()] = true
+				assert.NotContains(t, fmt.Sprint(workload.GetObject()), "outside-content")
+			}
+			assert.True(t, names["from-values"], "a values file of the user must still be read")
+			assert.True(t, names["shared"], "a symlink in the clone must still be read")
+			assert.False(t, names["outside"])
+			assert.False(t, names["files"])
+			assert.False(t, names["shown"], "the .helmignore outside the clone must not be applied")
+
+			reasons := map[string]string{}
+			for _, skip := range skipped {
+				file, err := filepath.Rel(clone, skip.Path)
+				require.NoError(t, err)
+				reasons[filepath.ToSlash(file)] = skip.Reason
+			}
+			require.Len(t, reasons, 4)
+			assert.Contains(t, reasons["charts/template/templates/outside.yaml"], "escapes")
+			for _, file := range []string{"charts/files/templates/configmap.yaml", "charts/ignore/templates/hidden.yaml", "charts/ignore/templates/shown.yaml"} {
+				assert.Contains(t, reasons[file], "its chart was not rendered", file)
+			}
+		})
+	}
+
+	// A link to such a chart itself fails the scan, as a chart that fails to
+	// render does.
+	for _, name := range []string{"template", "files", "ignore"} {
+		t.Run(name, func(t *testing.T) {
+			link := "https://github.com/kubescape/kubescape/tree/main/charts/" + name
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
+			t.Cleanup(scanInfo.Cleanup)
+			require.NoError(t, scanInfo.MaterializeRemoteInputs(context.Background()))
+
+			_, workloads, _, err := getResourcesFromPath(context.Background(), link, helmValueOpts, nil)
+			require.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
+			assert.Empty(t, workloads)
 		})
 	}
 }

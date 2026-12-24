@@ -572,6 +572,90 @@ func TestLoadResourcesFromHelmCharts_WorkspaceContainment(t *testing.T) {
 	})
 }
 
+// The charts of a cloned repository are held to the clone and the user's
+// values files are not, with or without a workspace.
+func TestLoadResourcesFromHelmChartsInClone(t *testing.T) {
+	workspace := t.TempDir()
+	clone := filepath.Join(workspace, "clone")
+	newChart := func(t *testing.T, name string) string {
+		t.Helper()
+		chartDir := filepath.Join(clone, name)
+		require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: "+name+"\nversion: 0.1.0\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "configmap.yaml"), []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Values.name }}\n"), 0o600))
+		return chartDir
+	}
+	insideValues := filepath.Join(workspace, "values.yaml")
+	require.NoError(t, os.WriteFile(insideValues, []byte("name: inside\n"), 0o600))
+	outsideValues := filepath.Join(t.TempDir(), "values.yaml")
+	require.NoError(t, os.WriteFile(outsideValues, []byte("name: outside\n"), 0o600))
+	configMapName := func(t *testing.T, workloads map[string][]workloadinterface.IMetadata) string {
+		t.Helper()
+		require.Len(t, workloads, 1)
+		for _, rendered := range workloads {
+			require.Len(t, rendered, 1)
+			return rendered[0].GetName()
+		}
+		return ""
+	}
+
+	t.Run("values file outside the clone is read", func(t *testing.T) {
+		chartDir := newChart(t, "values")
+		valOpts := HelmValueOptions{ValueFiles: []string{outsideValues}}
+		workloads, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "outside", configMapName(t, workloads))
+	})
+
+	t.Run("values file outside the workspace is rejected", func(t *testing.T) {
+		chartDir := newChart(t, "workspace-values")
+		valOpts := HelmValueOptions{ValueFiles: []string{outsideValues}}
+		_, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil, workspace)
+		assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
+
+		valOpts = HelmValueOptions{ValueFiles: []string{insideValues}}
+		workloads, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil, workspace)
+		require.NoError(t, err)
+		assert.Equal(t, "inside", configMapName(t, workloads))
+	})
+
+	t.Run("chart with a symlink out of the clone is rejected", func(t *testing.T) {
+		valOpts := HelmValueOptions{ValueFiles: []string{insideValues}}
+		for name, link := range map[string]string{
+			"template":   filepath.Join("templates", "leak.yaml"),
+			"file":       "leak.txt",
+			"helmignore": ".helmignore",
+		} {
+			chartDir := newChart(t, name)
+			// The target is in the workspace, but not in the clone.
+			if err := os.Symlink(insideValues, filepath.Join(chartDir, link)); err != nil {
+				t.Skipf("skipping symlink test: %v", err)
+			}
+			for _, workspaceOpt := range [][]string{nil, {workspace}} {
+				_, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil, workspaceOpt...)
+				assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace, "%s, workspace %v", name, workspaceOpt)
+			}
+			// Without a clone, the workspace alone decides, as before.
+			_, _, _, err := LoadResourcesFromHelmChartsFiltered(context.TODO(), chartDir, valOpts, nil, nil, workspace)
+			assert.NoError(t, err, name)
+		}
+	})
+
+	t.Run("chart with a symlink in the clone is rendered", func(t *testing.T) {
+		chartDir := newChart(t, "shared")
+		shared := filepath.Join(clone, "shared.yaml")
+		require.NoError(t, os.WriteFile(shared, []byte("apiVersion: v1\nkind: Secret\nmetadata:\n  name: shared\n"), 0o600))
+		if err := os.Symlink(shared, filepath.Join(chartDir, "templates", "shared.yaml")); err != nil {
+			t.Skipf("skipping symlink test: %v", err)
+		}
+		valOpts := HelmValueOptions{ValueFiles: []string{outsideValues}}
+		workloads, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil)
+		require.NoError(t, err)
+		assert.Len(t, workloads, 2)
+		assert.Contains(t, workloads, filepath.Join(chartDir, "templates", "shared.yaml"))
+	})
+}
+
 func TestReadHelmTemplateFile_OversizedFileRejected(t *testing.T) {
 	t.Setenv(MaxFileSizeEnvVar, "") // empty falls back to DefaultMaxFileSize
 

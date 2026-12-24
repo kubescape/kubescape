@@ -613,7 +613,7 @@ func getWorkloadFromHelmChart(ctx context.Context, path, helmPath, workloadPath 
 		workloadPath = filepath.Join(clonedRepo, workloadPath)
 	}
 
-	helmSourceToWorkloads, helmSourceToChart, _, err := cautils.LoadResourcesFromHelmChartsFiltered(ctx, helmPath, helmValueOpts, nil, nil, workspaceOpt...)
+	helmSourceToWorkloads, helmSourceToChart, _, err := cautils.LoadResourcesFromHelmChartsInClone(ctx, helmPath, clonedRepo, helmValueOpts, nil, nil, workspaceOpt...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -837,7 +837,10 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	} else {
 		ownedHelmCharts = kustomizeResult.OwnedHelmChartDirectories
 	}
-	helmSourceToWorkloads, helmSourceToChart, renderedCharts, err := cautils.LoadResourcesFromHelmChartsFiltered(ctx, path, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir)
+	// A chart of a cloned repository must stay in the clone, like its other
+	// files. The values files are the user's, so the clone is not passed as
+	// the workspace, which would hold them to it too.
+	helmSourceToWorkloads, helmSourceToChart, renderedCharts, err := cautils.LoadResourcesFromHelmChartsInClone(ctx, path, clonedRepo, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}

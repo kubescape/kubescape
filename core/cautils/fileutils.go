@@ -122,7 +122,7 @@ type Chart struct {
 // --set-file path, etc.) the error is returned to the caller. We deliberately do not silently
 // fall back to chart defaults — scanning the wrong manifests is worse than failing fast.
 func LoadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts HelmValueOptions) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error) {
-	return loadResourcesFromHelmCharts(ctx, basePath, valueOpts, nil, nil)
+	return loadResourcesFromHelmCharts(ctx, basePath, valueOpts, nil, nil, "")
 }
 
 // LoadResourcesFromHelmChartsExcludingDirectories behaves like LoadResourcesFromHelmCharts,
@@ -130,14 +130,23 @@ func LoadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 // The caller is responsible for including those directories in its plain-file exclusions once
 // that renderer succeeds.
 func LoadResourcesFromHelmChartsExcludingDirectories(ctx context.Context, basePath string, valueOpts HelmValueOptions, excludedChartDirectories []string) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error) {
-	return loadResourcesFromHelmCharts(ctx, basePath, valueOpts, excludedChartDirectories, nil)
+	return loadResourcesFromHelmCharts(ctx, basePath, valueOpts, excludedChartDirectories, nil, "")
 }
 
 // LoadResourcesFromHelmChartsFiltered behaves like LoadResourcesFromHelmChartsExcludingDirectories,
 // and never renders a chart filter excludes. When workspace containment is configured via workspaceOpt,
 // chart directories, values files, and chart contents are verified to remain within the workspace.
 func LoadResourcesFromHelmChartsFiltered(ctx context.Context, basePath string, valueOpts HelmValueOptions, excludedChartDirectories []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error) {
-	return loadResourcesFromHelmCharts(ctx, basePath, valueOpts, excludedChartDirectories, filter, workspaceOpt...)
+	return loadResourcesFromHelmCharts(ctx, basePath, valueOpts, excludedChartDirectories, filter, "", workspaceOpt...)
+}
+
+// LoadResourcesFromHelmChartsInClone behaves like LoadResourcesFromHelmChartsFiltered
+// for the charts of a repository cloned to cloneDir. A chart of the repository is
+// untrusted, so its directory and everything it links to must also stay in the clone.
+// The values files are the user's and are held to the workspace only: they are not
+// in the clone. With an empty cloneDir it is LoadResourcesFromHelmChartsFiltered.
+func LoadResourcesFromHelmChartsInClone(ctx context.Context, basePath, cloneDir string, valueOpts HelmValueOptions, excludedChartDirectories []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error) {
+	return loadResourcesFromHelmCharts(ctx, basePath, valueOpts, excludedChartDirectories, filter, cloneDir, workspaceOpt...)
 }
 
 // ProtectHelmPathSeparators escapes backslashes in the value portions of Helm key=value expressions
@@ -262,10 +271,18 @@ func ParseHelmFileValuePaths(fv string, fn func(filePath string) error) error {
 	return nil
 }
 
-func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts HelmValueOptions, excludedChartDirectories []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error) {
+func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts HelmValueOptions, excludedChartDirectories []string, filter *PathFilter, cloneDir string, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
 		workspaceDir = workspaceOpt[0]
+	}
+	// chartRoots are the directories a chart and what it links to must stay
+	// in: the workspace, and the clone of the repository the chart is from.
+	var chartRoots []string
+	for _, root := range []string{workspaceDir, cloneDir} {
+		if root != "" {
+			chartRoots = append(chartRoots, root)
+		}
 	}
 
 	if workspaceDir != "" {
@@ -292,7 +309,7 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 		logger.L().Ctx(ctx).Warning("Skipping path while discovering Helm charts", helpers.Error(err))
 	}
 	explicitHelmInput, _ := IsHelmDirectory(basePath)
-	if workspaceDir != "" && explicitHelmInput && !pathcontainment.IsPathContained(workspaceDir, basePath) {
+	if explicitHelmInput && !isPathContainedInAll(chartRoots, basePath) {
 		return nil, nil, nil, fmt.Errorf("%w: Helm chart directory %q outside workspace root", pathcontainment.ErrPathEscapesWorkspace, basePath)
 	}
 	if len(excludedChartDirectories) > 0 {
@@ -306,13 +323,13 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 		helmDirectories = remaining
 	}
 
-	if workspaceDir != "" {
+	if len(chartRoots) > 0 {
 		containedDirs := make([]string, 0, len(helmDirectories))
 		for _, directory := range helmDirectories {
-			if pathcontainment.IsPathContained(workspaceDir, directory) {
+			if isPathContainedInAll(chartRoots, directory) {
 				containedDirs = append(containedDirs, directory)
 			} else {
-				logger.L().Ctx(ctx).Warning("Skipping Helm chart directory outside workspace root", helpers.String("path", directory), helpers.String("workspace", workspaceDir))
+				logger.L().Ctx(ctx).Warning("Skipping Helm chart directory outside workspace root", helpers.String("path", directory), helpers.String("workspace", strings.Join(chartRoots, ", ")))
 			}
 		}
 		helmDirectories = containedDirs
@@ -368,14 +385,18 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 			continue
 		}
 
-		if workspaceDir != "" {
-			if err := walkTreeContained(workspaceDir, helmDir, "Helm chart", helmDir); err != nil {
-				if isExplicitChart {
-					return nil, nil, nil, err
-				}
-				logger.L().Ctx(ctx).Warning("Skipping Helm chart with references outside workspace root", helpers.String("path", helmDir), helpers.String("workspace", workspaceDir), helpers.Error(err))
-				continue
+		var escapeErr error
+		for _, root := range chartRoots {
+			if escapeErr = walkTreeContained(root, helmDir, "Helm chart", helmDir); escapeErr != nil {
+				break
 			}
+		}
+		if escapeErr != nil {
+			if isExplicitChart {
+				return nil, nil, nil, escapeErr
+			}
+			logger.L().Ctx(ctx).Warning("Skipping Helm chart with references outside workspace root", helpers.String("path", helmDir), helpers.String("workspace", strings.Join(chartRoots, ", ")), helpers.Error(escapeErr))
+			continue
 		}
 
 		chart, err := NewHelmChart(helmDir)
@@ -413,7 +434,7 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 		chartName := chart.GetName()
 		prov := chart.Provenance()
 		for k, v := range wls {
-			if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, k) {
+			if !isPathContainedInAll(chartRoots, k) {
 				continue
 			}
 			sourceToWorkloads[k] = v
@@ -425,6 +446,17 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 		}
 	}
 	return sourceToWorkloads, sourceToChart, renderedCharts, nil
+}
+
+// isPathContainedInAll reports whether target resolves to a path inside each
+// of roots. It is true when there are no roots.
+func isPathContainedInAll(roots []string, target string) bool {
+	for _, root := range roots {
+		if !pathcontainment.IsPathContained(root, target) {
+			return false
+		}
+	}
+	return true
 }
 
 // logHelmKubeVersion says which Kubernetes version chart is rendered for when --kube-version is
