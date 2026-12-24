@@ -119,7 +119,7 @@ func getFrameworkCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Comm
 				}
 				defer cleanup()
 				if len(scanInfo.InputPatterns) > 0 {
-					logger.L().Debug("List of input files", helpers.Interface("patterns", scanInfo.InputPatterns))
+					logger.L().Debug("List of input files", helpers.Interface("patterns", cautils.DisplayInputs(scanInfo.InputPatterns)))
 				}
 			}
 			scanInfo.SetScanType(cautils.ScanTypeFramework)

@@ -58,15 +58,15 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		var skipped []cautils.SkippedManifest
 		var ignoreFile string
 		var inputRenderedHelm bool
-		var err error
 
 		cloneDepth := scanInfo.EffectiveGitCloneDepth()
 		helmValueOpts := helmValueOptionsFromScanInfo(scanInfo)
-		if scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
+		err := cautils.CheckInputURL(scanInfo.InputPatterns[path])
+		if err == nil && scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
 			// A chart-and-file input names one workload, leaving nothing to narrow.
 			input.sources, input.workloads, err = getWorkloadFromHelmChart(ctx, scanInfo.InputPatterns[path], scanInfo.ChartPath, scanInfo.FilePath, helmValueOpts, cloneDepth, scanInfo.WorkspaceDir)
 			inputRenderedHelm = err == nil
-		} else {
+		} else if err == nil {
 			pathFilter, filterErr := pathFilterFromScanInfo(ctx, scanInfo.InputPatterns[path], scanInfo)
 			if filterErr != nil {
 				err = filterErr
