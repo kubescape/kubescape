@@ -325,6 +325,42 @@ func TestYAMLTreeEditor_InsertAfterMultilineScalar(t *testing.T) {
 	}
 }
 
+// An empty scalar with a tag or an anchor ends with them, not at the key after it.
+func TestYAMLTreeEditor_InsertAfterEmptyScalarWithProperties(t *testing.T) {
+	tests := map[string]string{
+		"c:\n  s: !!str\nafter: x\n":       "c:\n  s: !!str\n  z: true\nafter: x\n",
+		"c:\n  s: !!str # why\nafter: x\n": "c:\n  s: !!str # why\n  z: true\nafter: x\n",
+		"c:\n  s: !!str &a\nafter: x\n":    "c:\n  s: !!str &a\n  z: true\nafter: x\n",
+		"c:\n  s: &a !!str\n&b after: x\n": "c:\n  s: &a !!str\n  z: true\n&b after: x\n",
+		"c:\n  s: !!str\n!!str after: x\n": "c:\n  s: !!str\n  z: true\n!!str after: x\n",
+		"c:\n  s: !!str\n":                 "c:\n  s: !!str\n  z: true\n",
+		"c:\n  s: !!str":                   "c:\n  s: !!str\n  z: true",
+		"c:\n  s: &a\nafter: x\n":          "c:\n  s: &a\n  z: true\nafter: x\n",
+		"c: {s: !!str , b: 1}\nafter: x\n": "c: {s: !!str , b: 1, z: true}\nafter: x\n",
+		"c: {b: 1, s: !!str }\nafter: x\n": "c: {b: 1, s: !!str , z: true}\nafter: x\n",
+	}
+	for input, want := range tests {
+		t.Run(input, func(t *testing.T) {
+			got, err := ApplyFixToContent(context.Background(), input, `select(di==0).c.z |= true`)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+// YAML also breaks lines at a carriage return on its own.
+func TestYAMLTreeEditor_InsertAfterScalarBrokenAtCR(t *testing.T) {
+	for _, scalar := range []string{"a\r    b", "a\r\r    b", "a\n\r    b", "|\r    a", "\"b\r    c\"\n  t: |+\n    a\n\n", ">-\r    a\r    b"} {
+		t.Run(scalar, func(t *testing.T) {
+			input := "c:\n  s: " + scalar + "\n"
+			got, err := ApplyFixToContent(context.Background(), input, `select(di==0).c.z |= true`)
+			require.NoError(t, err)
+			require.Equal(t, input+"  z: true\n", got)
+			requireSameScalar(t, input, got)
+		})
+	}
+}
+
 // Without a final line break the scalar's value has none either, and the break
 // written before the new key must not give it one.
 func TestYAMLTreeEditor_InsertAfterUnterminatedBlockScalar(t *testing.T) {
@@ -344,6 +380,14 @@ func TestYAMLTreeEditor_InsertAfterUnterminatedBlockScalar(t *testing.T) {
 			requireSameScalar(t, input, got)
 		})
 	}
+}
+
+func TestYAMLTreeEditor_InsertAfterBlockScalarEndingInCR(t *testing.T) {
+	input := "c:\n  s: |\n    a\r"
+	got, err := ApplyFixToContent(context.Background(), input, `select(di==0).c.z |= true`)
+	require.NoError(t, err)
+	require.Equal(t, "c:\n  s: |\n    a\r\n  z: true", got)
+	requireSameScalar(t, input, got)
 }
 
 func TestYAMLTreeEditor_InsertAfterUnterminatedBlankLine(t *testing.T) {

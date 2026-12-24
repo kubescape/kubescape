@@ -332,10 +332,8 @@ func stringifyKeys(m map[any]any) map[string]any {
 
 func newYAMLSource(text string, docs []yaml.Node) *yamlSource {
 	s := &yamlSource{text: text, lines: []int{0}, parents: make(map[*yaml.Node]*yaml.Node)}
-	for i := range text {
-		if text[i] == '\n' {
-			s.lines = append(s.lines, i+1)
-		}
+	for at := s.lineEnd(0); at > s.lines[len(s.lines)-1] && isLineBreak(text[at-1]); at = s.lineEnd(at) {
+		s.lines = append(s.lines, at)
 	}
 	var visit func(*yaml.Node)
 	visit = func(n *yaml.Node) {
@@ -362,15 +360,24 @@ func (s *yamlSource) offset(n *yaml.Node) int {
 	return i
 }
 
+// lineEnd returns the offset after the line break that ends the line at offset.
+// A line also ends at a carriage return on its own, as it does for the parser
+// that numbers the lines.
 func (s *yamlSource) lineEnd(offset int) int {
-	if i := strings.IndexByte(s.text[offset:], '\n'); i >= 0 {
-		return offset + i + 1
+	width := strings.IndexAny(s.text[offset:], "\r\n")
+	if width < 0 {
+		return len(s.text)
 	}
-	return len(s.text)
+	if strings.HasPrefix(s.text[offset+width:], "\r\n") {
+		width++
+	}
+	return offset + width + 1
 }
 
+func isLineBreak(ch byte) bool { return ch == '\n' || ch == '\r' }
+
 func (s *yamlSource) afterLine(end int) int {
-	if end > 0 && s.text[end-1] == '\n' {
+	if end > 0 && isLineBreak(s.text[end-1]) {
 		return end
 	}
 	return s.lineEnd(end)
@@ -636,6 +643,25 @@ func (s *yamlSource) tokenStart(at int) int {
 	return at
 }
 
+// propertiesEnd returns where the tag and anchor of the empty plain scalar at
+// offset end. It has no token after them: what follows is the next node, which
+// may have properties of its own. A scalar that is empty but not null has a tag.
+func (s *yamlSource) propertiesEnd(offset int, n *yaml.Node) int {
+	properties := 1
+	if n.Anchor != "" {
+		properties++
+	}
+	end := offset
+	for at := offset; properties > 0 && at < len(s.text) && (s.text[at] == '&' || s.text[at] == '!'); properties-- {
+		end = len(s.text)
+		if width := strings.IndexAny(s.text[at:], " \t\r\n"); width >= 0 {
+			end = at + width
+		}
+		at = end + len(s.text[end:]) - len(strings.TrimLeft(s.text[end:], " \t\r\n"))
+	}
+	return end
+}
+
 // span finds source-token boundaries, not the length of decoded Node.Value.
 func (s *yamlSource) span(n *yaml.Node) (int, int, error) {
 	start := s.offset(n)
@@ -647,6 +673,9 @@ func (s *yamlSource) span(n *yaml.Node) (int, int, error) {
 	}
 	// Positions include node properties. Untouched anchored/tagged siblings
 	// still need accurate spans when inserting after their containing node.
+	if n.Kind == yaml.ScalarNode && n.Value == "" && n.Style&^yaml.TaggedStyle == 0 {
+		return start, s.propertiesEnd(start, n), nil
+	}
 	tokenStart := s.tokenStart(start)
 	if n.Kind == yaml.MappingNode || n.Kind == yaml.SequenceNode {
 		end := tokenStart + 1
@@ -748,7 +777,9 @@ func (s *yamlSource) plainScalarEnd(offset int, n *yaml.Node) (int, bool) {
 		breaks := 0
 		next := end
 		for next < len(s.text) && strings.IndexByte(" \t\r\n", s.text[next]) >= 0 {
-			if s.text[next] == '\n' {
+			// A carriage return breaks the line too, once together with the
+			// line feed after it.
+			if s.text[next] == '\n' || (s.text[next] == '\r' && !strings.HasPrefix(s.text[next+1:], "\n")) {
 				breaks++
 			}
 			next++
@@ -934,6 +965,10 @@ func (s *yamlSource) insert(n *yaml.Node, values []*yaml.Node) ([]yamlSourceEdit
 // last line either, and the break added before text would become part of it.
 func (s *yamlSource) insertAtEnd(n *yaml.Node, text, nl string) []yamlSourceEdit {
 	at := len(s.text)
+	if strings.HasSuffix(s.text, "\r") {
+		// The carriage return is a line break already; complete it to CRLF.
+		return []yamlSourceEdit{{at, at, "\n" + text}}
+	}
 	edits := []yamlSourceEdit{{at, at, nl + text}}
 	for len(n.Content) > 0 && n.Style&yaml.FlowStyle == 0 {
 		n = n.Content[len(n.Content)-1]
