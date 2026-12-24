@@ -17,7 +17,7 @@ This guide covers how to build Kubescape from source.
 
 ### Required
 
-- **Go 1.23+** - [Installation Guide](https://golang.org/doc/install)
+- **Go** - the version required by the `go` directive in [go.mod](../go.mod) (currently **1.27.5+**) - [Installation Guide](https://golang.org/doc/install)
 - **Git** - For cloning the repository
 - **Make** - For running build commands
 
@@ -30,7 +30,7 @@ This guide covers how to build Kubescape from source.
 ### Verify Prerequisites
 
 ```bash
-go version    # Should be 1.23 or higher
+go version    # Should satisfy the go directive in go.mod (currently 1.27.5 or higher)
 git --version
 make --version
 docker --version      # Optional
@@ -121,7 +121,6 @@ Please read the [GoReleaser documentation](https://goreleaser.com/customization/
 | `make build` | Build the Kubescape binary |
 | `make test` | Run unit tests |
 | `make all` | Build everything |
-| `make clean` | Remove build artifacts |
 
 ### Build Tags
 
@@ -141,7 +140,7 @@ VERSION=$(git describe --tags --always)
 BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 COMMIT=$(git rev-parse HEAD)
 
-go build -ldflags "-X main.version=$VERSION -X main.buildDate=$BUILD_DATE -X main.commit=$COMMIT" -o kubescape .
+go build -ldflags "-X main.version=$VERSION -X main.date=$BUILD_DATE -X main.commit=$COMMIT" -o kubescape .
 ```
 
 ---
