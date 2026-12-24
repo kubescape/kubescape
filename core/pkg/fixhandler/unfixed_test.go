@@ -1393,6 +1393,8 @@ func TestPrepareResourcesToFix_ListWithSingleItem(t *testing.T) {
 		{"yaml sequence", "list.yaml", "- " + pod + "\n", true},
 		{"json List", "list.json", `{"apiVersion":"v1","kind":"List","items":[` + pod + `]}`, true},
 		{"json typed list", "list.json", `{"apiVersion":"v1","kind":"PodList","metadata":{},"items":[` + pod + `]}`, true},
+		{"json typed list with a null name", "list.json", `{"apiVersion":"v1","kind":"PodList","metadata":{"name":null},"items":[` + pod + `]}`, true},
+		{"yaml typed list with a null name", "list.yaml", "apiVersion: v1\nkind: PodList\nmetadata:\n  name: null\nitems:\n- " + pod + "\n", true},
 		{"json array", "list.json", "[" + pod + "]", true},
 		{"yaml plain manifest", "pod.yaml", pod + "\n", false},
 		{"json plain manifest", "pod.json", pod, false},

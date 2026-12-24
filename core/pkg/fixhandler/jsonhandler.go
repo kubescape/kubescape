@@ -246,7 +246,7 @@ func isWrappedDocumentNode(node *yqlib.CandidateNode) bool {
 	}
 	metadata := mappingValue(node, "metadata")
 	for _, key := range []string{"name", "generateName"} {
-		if name := mappingValue(metadata, key); name != nil && name.Value != "" {
+		if name := mappingValue(metadata, key); name != nil && name.Tag == "!!str" && name.Value != "" {
 			return false
 		}
 	}
