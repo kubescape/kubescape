@@ -39,6 +39,7 @@ func validatePSSOutputWithPreflight(output string, paths []string, stdin io.Read
 	if err != nil {
 		return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
 	}
+	target, existed, targetErr := capturePredictOutputTarget(effectiveOutput)
 	check := func(source string, info os.FileInfo) error {
 		if os.SameFile(destination, info) {
 			return fmt.Errorf("PSS output %q would overwrite input manifest %q; choose a different output file", output, source)
@@ -95,9 +96,8 @@ func validatePSSOutputWithPreflight(output string, paths []string, stdin io.Read
 			}
 		}
 	}
-	target, existed, err := capturePredictOutputTarget(effectiveOutput)
-	if err != nil {
-		return predictOutputPreflight{}, err
+	if targetErr != nil {
+		return predictOutputPreflight{}, targetErr
 	}
 	return predictOutputPreflight{hasSnapshot: true, existed: existed, target: target}, nil
 }

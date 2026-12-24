@@ -26,7 +26,16 @@ const (
 	outputFilePerm = 0o600
 )
 
-var beforeExistingPredictOutputOpen func(string)
+var (
+	beforeExistingPredictOutputOpen func(string)
+	writeAndClosePredictTempFile    = func(f *os.File, data []byte) error {
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return err
+		}
+		return f.Close()
+	}
+)
 
 func openExistingPredictOutputForWrite(outputFile string, target predictOutputTarget) (*os.File, error) {
 	if beforeExistingPredictOutputOpen != nil {
@@ -156,6 +165,30 @@ func publishPredictOutputFile(outputFile string, data []byte, preflight predictO
 		return err
 	}
 
+	tmpDir := dir
+	if tmpDir == "" {
+		tmpDir = "."
+	}
+	tmpFile, err := os.CreateTemp(tmpDir, ".kubescape-predict-*")
+	if err != nil {
+		return fmt.Errorf("cannot create temporary output file for %q: %w", outputFile, err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := restrictPredictOutputFile(tmpFile); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("cannot set permissions on output file %q: %w", outputFile, err)
+	}
+	if err := writeAndClosePredictTempFile(tmpFile, data); err != nil {
+		return fmt.Errorf("cannot write output file %q: %w", outputFile, err)
+	}
+
 	if existed {
 		if beforeExistingPredictOutputOpen != nil {
 			beforeExistingPredictOutputOpen(outputFile)
@@ -164,52 +197,38 @@ func publishPredictOutputFile(outputFile string, data []byte, preflight predictO
 		if openErr != nil {
 			return fmt.Errorf("cannot open output file %q: %w", outputFile, openErr)
 		}
-		if verifyErr := verifyOpenedPredictOutputTarget(existingFile, outputFile, target); verifyErr != nil {
-			_ = existingFile.Close()
+		verifyErr := verifyOpenedPredictOutputTarget(existingFile, outputFile, target)
+		_ = existingFile.Close()
+		if verifyErr != nil {
 			return verifyErr
 		}
-		if err := restrictPredictOutputFile(existingFile); err != nil {
-			_ = existingFile.Close()
-			return fmt.Errorf("cannot set permissions on output file %q: %w", outputFile, err)
+		if err := os.Rename(tmpPath, outputFile); err != nil {
+			return fmt.Errorf("cannot publish output file %q: %w", outputFile, err)
 		}
-		if err := existingFile.Truncate(0); err != nil {
-			_ = existingFile.Close()
-			return fmt.Errorf("cannot truncate output file %q: %w", outputFile, err)
-		}
-		if _, err := existingFile.Seek(0, io.SeekStart); err != nil {
-			_ = existingFile.Close()
-			return fmt.Errorf("cannot seek output file %q: %w", outputFile, err)
-		}
-		if _, err := existingFile.Write(data); err != nil {
-			_ = existingFile.Close()
-			return fmt.Errorf("cannot write output file %q: %w", outputFile, err)
-		}
-		if err := existingFile.Close(); err != nil {
-			return fmt.Errorf("cannot close output file %q: %w", outputFile, err)
-		}
+		cleanupTmp = false
 		return nil
 	}
 
-	newFile, err := openNewPredictOutputFile(outputFile)
+	if err := os.Link(tmpPath, outputFile); err == nil {
+		return nil
+	} else if os.IsExist(err) {
+		return fmt.Errorf("refusing to overwrite output path %q created concurrently: %w", outputFile, err)
+	}
+
+	latestTarget, latestExisted, err := capturePredictOutputTarget(outputFile)
 	if err != nil {
-		if os.IsExist(err) {
-			return fmt.Errorf("refusing to overwrite output path %q created concurrently: %w", outputFile, err)
-		}
-		return fmt.Errorf("cannot create output file %q: %w", outputFile, err)
+		return err
 	}
-	if err := restrictPredictOutputFile(newFile); err != nil {
-		_ = newFile.Close()
-		_ = os.Remove(outputFile)
-		return fmt.Errorf("cannot set permissions on output file %q: %w", outputFile, err)
+	if err := verifyPredictOutputPreflight(outputFile, preflight, latestTarget, latestExisted); err != nil {
+		return err
 	}
-	if _, err := newFile.Write(data); err != nil {
-		_ = newFile.Close()
-		_ = os.Remove(outputFile)
-		return fmt.Errorf("cannot write output file %q: %w", outputFile, err)
+	if latestExisted {
+		return fmt.Errorf("refusing to overwrite output path %q created concurrently", outputFile)
 	}
-	if err := newFile.Close(); err != nil {
-		return fmt.Errorf("cannot close output file %q: %w", outputFile, err)
+	if err := os.Rename(tmpPath, outputFile); err != nil {
+		return fmt.Errorf("cannot publish output file %q: %w", outputFile, err)
 	}
+	cleanupTmp = false
 	return nil
 }
 
