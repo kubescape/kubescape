@@ -353,6 +353,8 @@ func TestRootCmd_ServerDiscoveryDoesNotOverwriteAnUnreadableConfig(t *testing.T)
 }
 
 func TestServiceDiscoveryWarnsWhenSettingsCannotBeSaved(t *testing.T) {
+	t.Setenv("KS_CLOUD_API_URL", "")
+	t.Setenv("KS_CLOUD_REPORT_URL", "")
 	const (
 		apiURL    = "https://api.discovered.example.com"
 		reportURL = "https://report.discovered.example.com"
@@ -398,7 +400,7 @@ func TestServiceDiscoveryWarnsWhenSettingsCannotBeSaved(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = output.Close() })
 	loggerInstance.SetWriter(output)
-	require.NoError(t, loggerInstance.SetLevel(helpers.WarningLevel.String()))
+	require.NoError(t, loggerInstance.SetLevel(helpers.ErrorLevel.String()))
 
 	require.NoError(t, initEnvironment(context.Background()))
 	saved, err := os.ReadFile(path)
@@ -410,6 +412,6 @@ func TestServiceDiscoveryWarnsWhenSettingsCannotBeSaved(t *testing.T) {
 	settingsLog, err := os.ReadFile(output.Name())
 	require.NoError(t, err)
 	require.Contains(t, string(settingsLog), "backend settings apply to this run only")
-	require.Contains(t, string(settingsLog), "pass --server again on later runs")
-	t.Log("warning distinguishes current-run settings from persistent settings; original cache preserved")
+	require.Contains(t, string(settingsLog), "Pass --server again on later runs")
+	require.Contains(t, string(settingsLog), "failed to update cached config")
 }
