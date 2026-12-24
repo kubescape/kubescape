@@ -8,6 +8,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -116,6 +119,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	}
 
 	anchorInputs(ctx, inputs)
+	separateTerraformRenders(inputs)
 	for _, input := range inputs {
 		maps.Copy(sessionObj.ResourceSource, input.sources)
 		if len(input.terraformLocations) > 0 {
@@ -274,6 +278,10 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	return k8sResources, allResources, externalResources, excludedRulesMap, nil
 }
 
+// terraformFileType is the FileType of the sources of resources converted from
+// .tf files.
+const terraformFileType = "Terraform"
+
 // loadedInput is one scan input's resources before they are merged with those
 // of the other inputs.
 type loadedInput struct {
@@ -362,6 +370,111 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 		rebased[lw.GetID()] = rebase(source)
 	}
 	input.sources = rebased
+}
+
+// separateTerraformRenders keeps the resources apart that several inputs render
+// from the same Terraform file with different values.
+//
+// The ID of such a resource is derived from its file and its number among the
+// resources rendered from that file. A scan of one directory goes on counting
+// when a module is called again, but every input starts at 0. A configuration
+// and the local module it calls, both named as inputs, gave the Pod with the
+// values of the call and the Pod with the module's defaults the same ID, and
+// the later input silently replaced the other.
+//
+// A resource whose ID an earlier input uses for something else gets the next
+// free number. One that an earlier input has with the same values gets the ID
+// it has there, so it is still reported once.
+func separateTerraformRenders(inputs []loadedInput) {
+	if len(inputs) < 2 {
+		return
+	}
+	earlier := map[string]*localworkload.LocalWorkload{} // by ID
+	sameName := map[string][]string{}                    // IDs by file and object
+	for i := range inputs {
+		input := &inputs[i]
+		newIDs := map[string]string{} // by the ID the input was loaded with
+		used := map[string]*localworkload.LocalWorkload{}
+		var usedIDs []string // in the order of the workloads
+		sources := map[string]reporthandling.Source{}
+		locations := map[string]cautils.SourceLocation{}
+		for _, w := range input.workloads {
+			lw, ok := w.(*localworkload.LocalWorkload)
+			if !ok {
+				continue
+			}
+			oldID := lw.GetID()
+			source, ok := input.sources[oldID]
+			if !ok || source.FileType != terraformFileType {
+				continue
+			}
+			file, number, ok := splitTerraformWorkloadPath(lw.GetPath())
+			if !ok {
+				continue
+			}
+			name := file + "\n" + lw.BaseObject.GetID()
+			isFree := func(id string) bool { return used[id] == nil && earlier[id] == nil }
+			if newID, ok := newIDs[oldID]; ok {
+				// Objects of one input that share an ID go on sharing it.
+				lw.SetPath(used[newID].GetPath())
+			} else if same := slices.IndexFunc(sameName[name], func(id string) bool {
+				return used[id] == nil && equalExceptPath(earlier[id], lw)
+			}); same >= 0 {
+				lw.SetPath(earlier[sameName[name][same]].GetPath())
+			} else {
+				for !isFree(lw.GetID()) {
+					number++
+					lw.SetPath(fmt.Sprintf("%s:%d", file, number))
+				}
+			}
+			id := lw.GetID()
+			if used[id] == nil {
+				usedIDs = append(usedIDs, id)
+			}
+			newIDs[oldID] = id
+			used[id] = lw
+			sources[id] = source
+			if location, ok := input.terraformLocations[oldID]; ok {
+				locations[id] = location
+			}
+		}
+		for oldID := range newIDs {
+			delete(input.sources, oldID)
+			delete(input.terraformLocations, oldID)
+		}
+		maps.Copy(input.sources, sources)
+		maps.Copy(input.terraformLocations, locations)
+		for _, id := range usedIDs {
+			if earlier[id] == nil {
+				file, _, _ := splitTerraformWorkloadPath(used[id].GetPath())
+				name := file + "\n" + used[id].BaseObject.GetID()
+				sameName[name] = append(sameName[name], id)
+			}
+			earlier[id] = used[id]
+		}
+	}
+}
+
+// equalExceptPath reports whether two resources differ in nothing but the path
+// that their IDs are derived from.
+func equalExceptPath(a, b *localworkload.LocalWorkload) bool {
+	withoutPath := func(lw *localworkload.LocalWorkload) map[string]interface{} {
+		object := maps.Clone(lw.GetObject())
+		delete(object, localworkload.PathKey)
+		return object
+	}
+	return reflect.DeepEqual(withoutPath(a), withoutPath(b))
+}
+
+// splitTerraformWorkloadPath splits the path of a resource from a Terraform
+// file, "<file>:<number>".
+func splitTerraformWorkloadPath(workloadPath string) (string, int, bool) {
+	colon := strings.LastIndex(workloadPath, ":")
+	if colon < 0 {
+		return "", 0, false
+	}
+	number, err := strconv.Atoi(workloadPath[colon+1:])
+	return workloadPath[:colon], number, err == nil
 }
 
 // remoteName names a cloned remote repository by host, owner, repository and
@@ -884,14 +997,14 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 			workloadSource = reporthandling.Source{
 				Path:         "",
 				RelativePath: source,
-				FileType:     "Terraform",
+				FileType:     terraformFileType,
 				LastCommit:   lastCommit,
 			}
 		} else {
 			workloadSource = reporthandling.Source{
 				Path:         repoRoot,
 				RelativePath: source,
-				FileType:     "Terraform",
+				FileType:     terraformFileType,
 				LastCommit:   lastCommit,
 			}
 		}
