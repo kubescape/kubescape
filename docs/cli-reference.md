@@ -898,6 +898,11 @@ nested beneath it:
 | `prioritization` | Attack-path prioritization |
 | `reporting` | Printing results and submission |
 
+A failed command records its error on the root span, and on the `reporting` span
+if it reached that phase. When `scan image --registry` can't list a registry, or
+not completely, the spans say so without the owner and package names. The error
+on the command line still names them.
+
 **Metrics.** Recorded once per scan, alongside the existing `--format prometheus`
 output:
 

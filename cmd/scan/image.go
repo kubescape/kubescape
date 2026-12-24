@@ -278,6 +278,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			if strings.TrimSpace(registryProvider) != "" {
 				enumerated, err := enumerateRegistryImages(ctx, registryProvider, registryOrg, registryUser, registryURL, allowHTTPRegistry, credentials, registryFilters)
 				if err != nil {
+					err = &registryListingError{err: err}
 					var incomplete *imagescan.GHCRIncompleteListingError
 					if !errors.As(err, &incomplete) {
 						return err
