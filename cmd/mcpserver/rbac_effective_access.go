@@ -119,8 +119,12 @@ func effectiveAccessGrantSummary(g rbacgraph.EffectiveAccessGrant, sb *summaryBu
 		sb.mark(rbacgraph.TruncationReasonRulesExamined)
 	}
 	rules := make([]map[string]any, 0, rulesLimit)
-	for _, r := range g.Rules[:rulesLimit] {
-		ruleMap, hitTotal := policyRuleSummary(r, g.TruncatedRuleFields, sb)
+	for i, r := range g.Rules[:rulesLimit] {
+		var fieldTotals map[string]int
+		if i < len(g.RuleFieldTotals) {
+			fieldTotals = g.RuleFieldTotals[i]
+		}
+		ruleMap, hitTotal := policyRuleSummary(r, fieldTotals, sb)
 		if hitTotal {
 			rulesTrunc = true
 			break
@@ -163,9 +167,6 @@ func effectiveAccessGrantSummary(g rbacgraph.EffectiveAccessGrant, sb *summaryBu
 	if rulesTrunc {
 		out["rules_truncated"] = true
 	}
-	if len(g.TruncatedRuleFields) > 0 {
-		out["truncated_rule_fields"] = g.TruncatedRuleFields
-	}
 	return out
 }
 
@@ -184,7 +185,7 @@ func effectivePermissionSummary(p rbacgraph.EffectivePermission, sb *summaryBudg
 		})
 	}
 
-	ruleMap, _ := policyRuleSummary(p.Rule, p.TruncatedFields, sb)
+	ruleMap, _ := policyRuleSummary(p.Rule, p.TruncatedFieldTotals, sb)
 	out := map[string]any{
 		"scope_kind":          string(p.ScopeKind),
 		"scope":               formatScope(p.ScopeKind, p.Scope),
@@ -198,6 +199,9 @@ func effectivePermissionSummary(p rbacgraph.EffectivePermission, sb *summaryBudg
 	}
 	if len(p.TruncatedFields) > 0 {
 		out["truncated_fields"] = p.TruncatedFields
+	}
+	if len(p.TruncatedFieldTotals) > 0 {
+		out["truncated_field_totals"] = p.TruncatedFieldTotals
 	}
 	if evTrunc {
 		out["evidence_truncated"] = true
@@ -230,16 +234,17 @@ func formatScope(kind rbacgraph.ScopeKind, scope string) string {
 	}
 }
 
-func policyRuleSummary(r rbacv1.PolicyRule, upstreamTruncFields []string, sb *summaryBudget) (map[string]any, bool) {
+func policyRuleSummary(r rbacv1.PolicyRule, upstreamFieldTotals map[string]int, sb *summaryBudget) (map[string]any, bool) {
 	m := map[string]any{}
 	var truncFields []string
+	var fieldTotals map[string]int
 	hitTotal := false
 
 	appendField := func(name string, vals []string) {
 		if len(vals) == 0 {
 			return
 		}
-		wasUpstreamTrunc := slices.Contains(upstreamTruncFields, name)
+		upstreamTotal, wasUpstreamTrunc := upstreamFieldTotals[name]
 		limit := min(len(vals), maxEffectiveAccessValuesPerField)
 		fieldTrunc := wasUpstreamTrunc || len(vals) > limit
 		if len(vals) > limit {
@@ -257,6 +262,14 @@ func policyRuleSummary(r rbacv1.PolicyRule, upstreamTruncFields []string, sb *su
 		}
 		if fieldTrunc {
 			truncFields = append(truncFields, name)
+			total := len(vals)
+			if wasUpstreamTrunc && upstreamTotal > total {
+				total = upstreamTotal
+			}
+			if fieldTotals == nil {
+				fieldTotals = make(map[string]int)
+			}
+			fieldTotals[name] = total
 		}
 	}
 
@@ -269,6 +282,7 @@ func policyRuleSummary(r rbacv1.PolicyRule, upstreamTruncFields []string, sb *su
 	if len(truncFields) > 0 {
 		slices.Sort(truncFields)
 		m["truncated_fields"] = truncFields
+		m["field_totals"] = fieldTotals
 		m["values_truncated"] = true
 	}
 	return m, hitTotal

@@ -220,6 +220,47 @@ func TestEffectiveAccess_ApplicabilityMatrix(t *testing.T) {
 			wantUnknown:   []rbacv1.PolicyRule{{APIGroups: []string{"example.com"}, Resources: []string{"widgets"}, Verbs: []string{"get"}}},
 			wantScopeKind: ScopeNamespace, wantScope: "prod",
 		},
+		{
+			name:          "RoleBinding get on own namespace object is applicable",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"namespaces"}, []string{"get"}, nil))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityApplicable,
+			wantApp:       []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"get"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name:          "RoleBinding get on own namespace via resourceNames is applicable",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"namespaces"}, []string{"get"}, []string{"prod"}))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityApplicable,
+			wantApp:       []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"namespaces"}, ResourceNames: []string{"prod"}, Verbs: []string{"get"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name:          "RoleBinding get on different namespace via resourceNames is inapplicable",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"namespaces"}, []string{"get"}, []string{"other"}))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityInapplicable,
+			wantInapp:     []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"namespaces"}, ResourceNames: []string{"other"}, Verbs: []string{"get"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name:          "RoleBinding namespace collection verbs are inapplicable and object verbs applicable",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"namespaces"}, []string{"get", "list"}, nil))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityMixed,
+			wantApp:       []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"get"}}},
+			wantInapp:     []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"list"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name:          "RoleBinding wildcard verb on namespaces is unknown",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"namespaces"}, []string{"*"}, nil))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityUnknown,
+			wantUnknown:   []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"*"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
 	}
 
 	for _, tc := range tests {
@@ -583,8 +624,59 @@ func TestEffectiveAccess_WideRoleAndRepeatedBindingsAreBounded(t *testing.T) {
 	if !slices.Contains(p.TruncatedFields, "resource_names") {
 		t.Errorf("TruncatedFields = %v, want resource_names", p.TruncatedFields)
 	}
+	if p.TruncatedFieldTotals["resource_names"] != 10000 {
+		t.Errorf("TruncatedFieldTotals = %v, want resource_names=10000", p.TruncatedFieldTotals)
+	}
+	if len(res.Grants[0].RuleFieldTotals) != 1 || res.Grants[0].RuleFieldTotals[0]["resource_names"] != 10000 {
+		t.Errorf("Grants[0].RuleFieldTotals = %v, want [{resource_names:10000}]", res.Grants[0].RuleFieldTotals)
+	}
 	if len(p.Evidence) != budget.MaxEvidence || !p.EvidenceTruncated {
 		t.Errorf("Evidence len=%d truncated=%v, want %d/true", len(p.Evidence), p.EvidenceTruncated, budget.MaxEvidence)
+	}
+}
+
+func TestEffectiveAccess_PerRuleTruncationDoesNotLeakToSiblingRules(t *testing.T) {
+	names := make([]string, 100)
+	for i := range names {
+		names[i] = fmt.Sprintf("secret-%03d", i)
+	}
+	idx := NewIndex(
+		[]rbacv1.Role{role("prod", "mixed",
+			rule([]string{""}, []string{"configmaps"}, []string{"get"}, []string{"public"}),
+			rule([]string{""}, []string{"secrets"}, []string{"get"}, names),
+		)},
+		nil,
+		[]rbacv1.RoleBinding{roleBinding("prod", "rb", "Role", "mixed", userSubject("alice"))},
+		nil,
+		nil,
+	)
+
+	res := idx.EffectiveAccess(Subject{Kind: KindUser, Name: "alice"})
+	if len(res.Grants) != 1 || len(res.Grants[0].Rules) != 2 {
+		t.Fatalf("unexpected grants: %+v", res.Grants)
+	}
+	if len(res.Grants[0].RuleFieldTotals) != 2 {
+		t.Fatalf("RuleFieldTotals len = %d, want 2", len(res.Grants[0].RuleFieldTotals))
+	}
+	for i, r := range res.Grants[0].Rules {
+		if slices.Equal(r.Resources, []string{"configmaps"}) && res.Grants[0].RuleFieldTotals[i] != nil {
+			t.Errorf("complete configmaps rule must not carry truncation metadata: %v", res.Grants[0].RuleFieldTotals[i])
+		}
+		if slices.Equal(r.Resources, []string{"secrets"}) && res.Grants[0].RuleFieldTotals[i]["resource_names"] != 100 {
+			t.Errorf("secrets rule totals = %v, want resource_names=100", res.Grants[0].RuleFieldTotals[i])
+		}
+	}
+}
+
+func TestDefaultResourceScopeResolver_NonBuiltinGroupIsAlwaysUnknown(t *testing.T) {
+	if got := DefaultResourceScopeResolver("example.com", "widgets"); got != ResourceScopeUnknown {
+		t.Errorf("got %v, want ResourceScopeUnknown", got)
+	}
+	if got := DefaultResourceScopeResolver("", "pods"); got != ResourceScopeNamespaced {
+		t.Errorf("got %v, want ResourceScopeNamespaced", got)
+	}
+	if got := DefaultResourceScopeResolver("", "nodes"); got != ResourceScopeCluster {
+		t.Errorf("got %v, want ResourceScopeCluster", got)
 	}
 }
 

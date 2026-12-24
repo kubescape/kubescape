@@ -55,13 +55,44 @@ const (
 // Subresources (e.g. pods/log) inherit the scope of their parent resource.
 type ResourceScopeResolver func(apiGroup, resource string) ResourceScope
 
+// builtinAPIGroups lists immutable built-in Kubernetes API groups whose
+// resource scopes cannot be changed at runtime by recreating a CRD.
+// Non-built-in groups return ResourceScopeUnknown from
+// DefaultResourceScopeResolver so a process-global discovery cache in
+// k8s-interface cannot misclassify a recreated custom resource.
+var builtinAPIGroups = map[string]bool{
+	"":                             true,
+	"admissionregistration.k8s.io": true,
+	"apiextensions.k8s.io":         true,
+	"apiregistration.k8s.io":       true,
+	"apps":                         true,
+	"authentication.k8s.io":        true,
+	"authorization.k8s.io":         true,
+	"autoscaling":                  true,
+	"batch":                        true,
+	"certificates.k8s.io":          true,
+	"coordination.k8s.io":          true,
+	"discovery.k8s.io":             true,
+	"events.k8s.io":                true,
+	"flowcontrol.apiserver.k8s.io": true,
+	"networking.k8s.io":            true,
+	"node.k8s.io":                  true,
+	"policy":                       true,
+	"rbac.authorization.k8s.io":    true,
+	"resource.k8s.io":              true,
+	"scheduling.k8s.io":            true,
+	"storage.k8s.io":               true,
+}
+
 // DefaultResourceScopeResolver resolves built-in Kubernetes resource scopes
-// using k8s-interface's discovery table (populated from the live cluster when
-// initialized, or its built-in table otherwise). Wildcards, unknown CRDs, and
-// unrecognized (group, resource) pairs return ResourceScopeUnknown.
+// using k8s-interface's discovery table. Wildcards, non-built-in groups (CRDs,
+// which could be recreated with a different scope independently of a cached
+// discovery table), and unrecognized (group, resource) pairs return
+// ResourceScopeUnknown. Callers with a fresh cluster discovery snapshot can
+// supply a custom EffectiveAccessOptions.ResourceScope instead.
 func DefaultResourceScopeResolver(apiGroup, resource string) ResourceScope {
 	base, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(resource)), "/")
-	if base == "" || base == "*" || apiGroup == "*" {
+	if base == "" || base == "*" || apiGroup == "*" || !builtinAPIGroups[apiGroup] {
 		return ResourceScopeUnknown
 	}
 	gvs, ok := k8sinterface.GetResourceFromGroupMapping(base)
@@ -227,18 +258,22 @@ type MatchedSubject struct {
 // InapplicablePermissions vs UnknownPermissions) to determine which rules can
 // actually be exercised at the binding's scope.
 type EffectiveAccessGrant struct {
-	Binding             ObjectRef           `json:"binding"`
-	RoleRef             RoleTarget          `json:"role_ref"`
-	ScopeKind           ScopeKind           `json:"scope_kind"`
-	Scope               string              `json:"scope,omitempty"`
-	GrantSource         GrantSource         `json:"grant_source"`
-	MatchedSubjects     []MatchedSubject    `json:"matched_subjects"`
-	Resolved            bool                `json:"resolved"`
-	ResolutionStatus    ResolutionStatus    `json:"resolution_status"`
-	Applicability       Applicability       `json:"applicability,omitempty"`
-	Rules               []rbacv1.PolicyRule `json:"rules,omitempty"`
-	RulesTruncated      bool                `json:"rules_truncated,omitempty"`
-	TruncatedRuleFields []string            `json:"truncated_rule_fields,omitempty"`
+	Binding          ObjectRef           `json:"binding"`
+	RoleRef          RoleTarget          `json:"role_ref"`
+	ScopeKind        ScopeKind           `json:"scope_kind"`
+	Scope            string              `json:"scope,omitempty"`
+	GrantSource      GrantSource         `json:"grant_source"`
+	MatchedSubjects  []MatchedSubject    `json:"matched_subjects"`
+	Resolved         bool                `json:"resolved"`
+	ResolutionStatus ResolutionStatus    `json:"resolution_status"`
+	Applicability    Applicability       `json:"applicability,omitempty"`
+	Rules            []rbacv1.PolicyRule `json:"rules,omitempty"`
+	RulesTruncated   bool                `json:"rules_truncated,omitempty"`
+	// RuleFieldTotals is parallel to Rules when at least one rule in Rules had
+	// a field capped at MaxValuesPerField. Each entry is nil for an untruncated
+	// rule and maps truncated field names to their raw pre-deduplication input
+	// lengths (captured in O(1) without scanning omitted values).
+	RuleFieldTotals []map[string]int `json:"rule_field_totals,omitempty"`
 }
 
 // PermissionEvidence identifies a binding and referenced role supporting an
@@ -259,17 +294,18 @@ type PermissionEvidence struct {
 // When TruncatedFields is non-empty, wildcard flags reflect only the retained
 // rule values.
 type EffectivePermission struct {
-	ScopeKind         ScopeKind            `json:"scope_kind"`
-	Scope             string               `json:"scope,omitempty"`
-	Applicability     Applicability        `json:"applicability"`
-	Rule              rbacv1.PolicyRule    `json:"rule"`
-	TruncatedFields   []string             `json:"truncated_fields,omitempty"`
-	WildcardAPIGroups bool                 `json:"wildcard_api_groups,omitempty"`
-	WildcardResources bool                 `json:"wildcard_resources,omitempty"`
-	WildcardVerbs     bool                 `json:"wildcard_verbs,omitempty"`
-	GrantSource       GrantSource          `json:"grant_source"`
-	Evidence          []PermissionEvidence `json:"evidence"`
-	EvidenceTruncated bool                 `json:"evidence_truncated,omitempty"`
+	ScopeKind            ScopeKind            `json:"scope_kind"`
+	Scope                string               `json:"scope,omitempty"`
+	Applicability        Applicability        `json:"applicability"`
+	Rule                 rbacv1.PolicyRule    `json:"rule"`
+	TruncatedFields      []string             `json:"truncated_fields,omitempty"`
+	TruncatedFieldTotals map[string]int       `json:"truncated_field_totals,omitempty"`
+	WildcardAPIGroups    bool                 `json:"wildcard_api_groups,omitempty"`
+	WildcardResources    bool                 `json:"wildcard_resources,omitempty"`
+	WildcardVerbs        bool                 `json:"wildcard_verbs,omitempty"`
+	GrantSource          GrantSource          `json:"grant_source"`
+	Evidence             []PermissionEvidence `json:"evidence"`
+	EvidenceTruncated    bool                 `json:"evidence_truncated,omitempty"`
 }
 
 // EffectiveAccessResult reports the direct, evidence-backed RBAC access of a
@@ -370,6 +406,7 @@ func isValidSubject(s Subject) bool {
 type boundedRule struct {
 	rule            rbacv1.PolicyRule
 	truncatedFields []string
+	fieldTotals     map[string]int
 	valueCount      int
 }
 
@@ -377,6 +414,7 @@ type scopedRuleChunk struct {
 	applicability   Applicability
 	rule            rbacv1.PolicyRule
 	truncatedFields []string
+	fieldTotals     map[string]int
 	valueCount      int
 }
 
@@ -502,9 +540,6 @@ func (idx *Index) EffectiveAccessWithOptions(ctx context.Context, subject Subjec
 			cr := canonicalRulesFor(roleTarget, resolvedRules)
 			pg.rules = cr.rules
 			pg.grant.RulesTruncated = cr.truncated
-			if len(cr.truncatedFields) > 0 {
-				pg.grant.TruncatedRuleFields = cr.truncatedFields
-			}
 		}
 		if !pg.grant.Resolved {
 			res.UnresolvedCount++
@@ -699,6 +734,7 @@ func (idx *Index) EffectiveAccessWithOptions(ctx context.Context, subject Subjec
 
 		// Populate raw grant rules within the shared TotalValues budget.
 		if g.Resolved && len(pg.rules) > 0 {
+			var hasPerRuleTrunc bool
 			for _, br := range pg.rules {
 				if res.TotalValues+br.valueCount > budget.MaxTotalValues {
 					g.RulesTruncated = true
@@ -707,6 +743,15 @@ func (idx *Index) EffectiveAccessWithOptions(ctx context.Context, subject Subjec
 				}
 				res.TotalValues += br.valueCount
 				g.Rules = append(g.Rules, br.rule)
+				if len(br.fieldTotals) > 0 {
+					hasPerRuleTrunc = true
+				}
+			}
+			if hasPerRuleTrunc {
+				g.RuleFieldTotals = make([]map[string]int, len(g.Rules))
+				for idxRule := range g.Rules {
+					g.RuleFieldTotals[idxRule] = pg.rules[idxRule].fieldTotals
+				}
 			}
 		}
 
@@ -743,7 +788,7 @@ func (idx *Index) EffectiveAccessWithOptions(ctx context.Context, subject Subjec
 						cacheComplete = false
 						break
 					}
-					chunks, pairsUsed, pairTruncated := classifyRuleChunks(g.ScopeKind, br, resolveScope, pairBudgetLeft)
+					chunks, pairsUsed, pairTruncated := classifyRuleChunks(g.ScopeKind, g.Scope, br, resolveScope, pairBudgetLeft)
 					res.RulesExamined += pairsUsed
 					pairBudgetLeft -= pairsUsed
 					if pairTruncated {
@@ -762,6 +807,11 @@ func (idx *Index) EffectiveAccessWithOptions(ctx context.Context, subject Subjec
 						k := scopedApplicabilityRuleKeyWithBuf(&keyBuf, g.ScopeKind, g.Scope, chunk.applicability, chunk.rule)
 						if pos, exists := permIndex[k]; exists {
 							ref := expandedRuleRef{applicability: chunk.applicability, pos: pos}
+							if len(chunk.fieldTotals) > 0 {
+								slice := bucketSlice(chunk.applicability)
+								(*slice)[pos].perm.TruncatedFieldTotals = mergeFieldTotals((*slice)[pos].perm.TruncatedFieldTotals, chunk.fieldTotals)
+								(*slice)[pos].perm.TruncatedFields = unionSortedStrings((*slice)[pos].perm.TruncatedFields, chunk.truncatedFields)
+							}
 							if !seenRuleIdx[ref] {
 								seenRuleIdx[ref] = true
 								refs = append(refs, ref)
@@ -786,16 +836,17 @@ func (idx *Index) EffectiveAccessWithOptions(ctx context.Context, subject Subjec
 						*slice = append(*slice, permEntry{
 							key: k,
 							perm: EffectivePermission{
-								ScopeKind:         g.ScopeKind,
-								Scope:             g.Scope,
-								Applicability:     chunk.applicability,
-								Rule:              chunk.rule,
-								TruncatedFields:   chunk.truncatedFields,
-								WildcardAPIGroups: slices.Contains(chunk.rule.APIGroups, "*"),
-								WildcardResources: hasWildcardResource(chunk.rule.Resources),
-								WildcardVerbs:     slices.Contains(chunk.rule.Verbs, "*"),
-								GrantSource:       g.GrantSource,
-								Evidence:          []PermissionEvidence{ev},
+								ScopeKind:            g.ScopeKind,
+								Scope:                g.Scope,
+								Applicability:        chunk.applicability,
+								Rule:                 chunk.rule,
+								TruncatedFields:      chunk.truncatedFields,
+								TruncatedFieldTotals: cloneFieldTotals(chunk.fieldTotals),
+								WildcardAPIGroups:    slices.Contains(chunk.rule.APIGroups, "*"),
+								WildcardResources:    hasWildcardResource(chunk.rule.Resources),
+								WildcardVerbs:        slices.Contains(chunk.rule.Verbs, "*"),
+								GrantSource:          g.GrantSource,
+								Evidence:             []PermissionEvidence{ev},
 							},
 						})
 						ref := expandedRuleRef{applicability: chunk.applicability, pos: pos}
@@ -873,13 +924,14 @@ func finalizePermEntries(entries []permEntry) []EffectivePermission {
 // resolveScope. Pairs whose scope cannot be established (wildcards, CRDs,
 // truncated group/resource lists, or missing discovery data) are classified as
 // ApplicabilityUnknown and are never promoted to effective Permissions.
-func classifyRuleChunks(scopeKind ScopeKind, br boundedRule, resolveScope ResourceScopeResolver, pairBudget int) ([]scopedRuleChunk, int, bool) {
+func classifyRuleChunks(scopeKind ScopeKind, bindingScope string, br boundedRule, resolveScope ResourceScopeResolver, pairBudget int) ([]scopedRuleChunk, int, bool) {
 	r := br.rule
 	if scopeKind == ScopeCluster {
 		return []scopedRuleChunk{{
 			applicability:   ApplicabilityApplicable,
 			rule:            r,
 			truncatedFields: br.truncatedFields,
+			fieldTotals:     cloneFieldTotals(br.fieldTotals),
 			valueCount:      br.valueCount,
 		}}, 0, false
 	}
@@ -894,6 +946,7 @@ func classifyRuleChunks(scopeKind ScopeKind, br boundedRule, resolveScope Resour
 			applicability:   ApplicabilityInapplicable,
 			rule:            nrRule,
 			truncatedFields: filterFields(br.truncatedFields, "verbs", "non_resource_urls"),
+			fieldTotals:     filterFieldTotals(br.fieldTotals, "verbs", "non_resource_urls"),
 			valueCount:      policyRuleValueCount(nrRule),
 		})
 	}
@@ -904,6 +957,7 @@ func classifyRuleChunks(scopeKind ScopeKind, br boundedRule, resolveScope Resour
 	}
 
 	resTruncatedFields := filterFields(br.truncatedFields, "api_groups", "resources", "resource_names", "verbs")
+	resFieldTotals := filterFieldTotals(br.fieldTotals, "api_groups", "resources", "resource_names", "verbs")
 	resRule := rbacv1.PolicyRule{
 		Verbs:         r.Verbs,
 		APIGroups:     r.APIGroups,
@@ -919,6 +973,7 @@ func classifyRuleChunks(scopeKind ScopeKind, br boundedRule, resolveScope Resour
 			applicability:   ApplicabilityUnknown,
 			rule:            resRule,
 			truncatedFields: resTruncatedFields,
+			fieldTotals:     resFieldTotals,
 			valueCount:      policyRuleValueCount(resRule),
 		})
 		return chunks, 0, false
@@ -931,6 +986,7 @@ func classifyRuleChunks(scopeKind ScopeKind, br boundedRule, resolveScope Resour
 			applicability:   ApplicabilityUnknown,
 			rule:            resRule,
 			truncatedFields: resTruncatedFields,
+			fieldTotals:     resFieldTotals,
 			valueCount:      policyRuleValueCount(resRule),
 		})
 		return chunks, 0, true
@@ -957,6 +1013,10 @@ func classifyRuleChunks(scopeKind ScopeKind, br boundedRule, resolveScope Resour
 	for _, group := range r.APIGroups {
 		var appRes, inappRes, unkRes []string
 		for _, resource := range r.Resources {
+			if isNamespaceObjectResource(group, resource) {
+				chunks = append(chunks, classifyNamespaceObjectRule(bindingScope, resource, r, br.truncatedFields, br.fieldTotals)...)
+				continue
+			}
 			switch resolveScope(group, resource) {
 			case ResourceScopeNamespaced:
 				appRes = append(appRes, resource)
@@ -999,10 +1059,123 @@ func classifyRuleChunks(scopeKind ScopeKind, br boundedRule, resolveScope Resour
 			applicability:   mk.applicability,
 			rule:            cr,
 			truncatedFields: resTruncatedFields,
+			fieldTotals:     cloneFieldTotals(resFieldTotals),
 			valueCount:      policyRuleValueCount(cr),
 		})
 	}
 	return chunks, pairsNeeded, false
+}
+
+// isNamespaceObjectResource reports whether (apiGroup, resource) targets the
+// core Namespace resource or one of its subresources (e.g. namespaces/status).
+func isNamespaceObjectResource(apiGroup, resource string) bool {
+	if apiGroup != "" {
+		return false
+	}
+	base, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(resource)), "/")
+	return base == "namespaces"
+}
+
+// classifyNamespaceObjectRule handles Kubernetes' special authorization rule
+// for Namespace objects: requests such as GET /api/v1/namespaces/<ns> carry
+// authorization namespace <ns>, so a RoleBinding in <ns> can authorize
+// object-scoped verbs (get, update, patch, delete) on <ns> itself even though
+// discovery reports namespaces as cluster-scoped. Collection verbs (list,
+// watch, create, deletecollection) carry no namespace and stay cluster-only.
+func classifyNamespaceObjectRule(bindingScope, resource string, r rbacv1.PolicyRule, truncFields []string, fieldTotals map[string]int) []scopedRuleChunk {
+	resTrunc := filterFields(truncFields, "api_groups", "resources", "resource_names", "verbs")
+	resTotals := filterFieldTotals(fieldTotals, "api_groups", "resources", "resource_names", "verbs")
+	single := func(app Applicability, verbs []string) scopedRuleChunk {
+		cr := rbacv1.PolicyRule{
+			Verbs:         verbs,
+			APIGroups:     []string{""},
+			Resources:     []string{resource},
+			ResourceNames: r.ResourceNames,
+		}
+		return scopedRuleChunk{
+			applicability:   app,
+			rule:            cr,
+			truncatedFields: resTrunc,
+			fieldTotals:     cloneFieldTotals(resTotals),
+			valueCount:      policyRuleValueCount(cr),
+		}
+	}
+
+	if len(r.ResourceNames) > 0 && !slices.Contains(r.ResourceNames, bindingScope) {
+		if slices.Contains(truncFields, "resource_names") {
+			return []scopedRuleChunk{single(ApplicabilityUnknown, r.Verbs)}
+		}
+		return []scopedRuleChunk{single(ApplicabilityInapplicable, r.Verbs)}
+	}
+	if len(r.Verbs) == 0 || slices.Contains(truncFields, "verbs") {
+		return []scopedRuleChunk{single(ApplicabilityUnknown, r.Verbs)}
+	}
+
+	var objVerbs, collVerbs, unkVerbs []string
+	for _, v := range r.Verbs {
+		switch v {
+		case "get", "update", "patch", "delete":
+			objVerbs = append(objVerbs, v)
+		case "list", "watch", "create", "deletecollection":
+			collVerbs = append(collVerbs, v)
+		default:
+			// Includes "*" (spans object and collection ops) and unknown verbs.
+			unkVerbs = append(unkVerbs, v)
+		}
+	}
+	var out []scopedRuleChunk
+	if len(objVerbs) > 0 {
+		out = append(out, single(ApplicabilityApplicable, objVerbs))
+	}
+	if len(collVerbs) > 0 {
+		out = append(out, single(ApplicabilityInapplicable, collVerbs))
+	}
+	if len(unkVerbs) > 0 {
+		out = append(out, single(ApplicabilityUnknown, unkVerbs))
+	}
+	return out
+}
+
+func filterFieldTotals(totals map[string]int, keep ...string) map[string]int {
+	if len(totals) == 0 {
+		return nil
+	}
+	var out map[string]int
+	for _, f := range keep {
+		if n, ok := totals[f]; ok {
+			if out == nil {
+				out = make(map[string]int)
+			}
+			out[f] = n
+		}
+	}
+	return out
+}
+
+func cloneFieldTotals(in map[string]int) map[string]int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func mergeFieldTotals(dst, src map[string]int) map[string]int {
+	if len(src) == 0 {
+		return dst
+	}
+	if dst == nil {
+		return cloneFieldTotals(src)
+	}
+	for k, v := range src {
+		if v > dst[k] {
+			dst[k] = v
+		}
+	}
+	return dst
 }
 
 func filterFields(fields []string, keep ...string) []string {
@@ -1093,43 +1266,45 @@ type canonicalRole struct {
 	truncatedFields []string
 }
 
-func boundedCanonicalSlice(in []string, maxValues int) (out []string, truncated bool) {
+func boundedCanonicalSlice(in []string, maxValues int) (out []string, rawTotal int, truncated bool) {
 	if len(in) == 0 {
-		return nil, false
+		return nil, 0, false
 	}
+	rawTotal = len(in)
 	if len(in) > maxValues {
 		// Cap before cloning/sorting so a single oversized rule slice cannot
-		// consume unbounded CPU or memory.
+		// consume unbounded CPU or memory; rawTotal is captured in O(1).
 		truncated = true
 		in = in[:maxValues]
 	}
 	out = slices.Clone(in)
 	slices.Sort(out)
-	return slices.Compact(out), truncated
+	return slices.Compact(out), rawTotal, truncated
 }
 
 func canonicalizeRuleBounded(r rbacv1.PolicyRule, maxValues int) boundedRule {
 	var truncFields []string
-	verbs, vt := boundedCanonicalSlice(r.Verbs, maxValues)
-	if vt {
-		truncFields = append(truncFields, "verbs")
+	var fieldTotals map[string]int
+	record := func(name string, rawTotal int, trunc bool) {
+		if !trunc {
+			return
+		}
+		truncFields = append(truncFields, name)
+		if fieldTotals == nil {
+			fieldTotals = make(map[string]int)
+		}
+		fieldTotals[name] = rawTotal
 	}
-	apiGroups, at := boundedCanonicalSlice(r.APIGroups, maxValues)
-	if at {
-		truncFields = append(truncFields, "api_groups")
-	}
-	resources, rt := boundedCanonicalSlice(r.Resources, maxValues)
-	if rt {
-		truncFields = append(truncFields, "resources")
-	}
-	resourceNames, nt := boundedCanonicalSlice(r.ResourceNames, maxValues)
-	if nt {
-		truncFields = append(truncFields, "resource_names")
-	}
-	nonResourceURLs, ut := boundedCanonicalSlice(r.NonResourceURLs, maxValues)
-	if ut {
-		truncFields = append(truncFields, "non_resource_urls")
-	}
+	verbs, vr, vt := boundedCanonicalSlice(r.Verbs, maxValues)
+	record("verbs", vr, vt)
+	apiGroups, ar, at := boundedCanonicalSlice(r.APIGroups, maxValues)
+	record("api_groups", ar, at)
+	resources, rr, rt := boundedCanonicalSlice(r.Resources, maxValues)
+	record("resources", rr, rt)
+	resourceNames, nr, nt := boundedCanonicalSlice(r.ResourceNames, maxValues)
+	record("resource_names", nr, nt)
+	nonResourceURLs, ur, ut := boundedCanonicalSlice(r.NonResourceURLs, maxValues)
+	record("non_resource_urls", ur, ut)
 	canon := rbacv1.PolicyRule{
 		Verbs:           verbs,
 		APIGroups:       apiGroups,
@@ -1141,6 +1316,7 @@ func canonicalizeRuleBounded(r rbacv1.PolicyRule, maxValues int) boundedRule {
 	return boundedRule{
 		rule:            canon,
 		truncatedFields: truncFields,
+		fieldTotals:     fieldTotals,
 		valueCount:      policyRuleValueCount(canon),
 	}
 }
@@ -1189,6 +1365,7 @@ func canonicalizeRulesBounded(rules []rbacv1.PolicyRule, maxRules int, maxValues
 		if existing, exists := seen[k]; exists {
 			if len(br.truncatedFields) > 0 {
 				existing.br.truncatedFields = unionSortedStrings(existing.br.truncatedFields, br.truncatedFields)
+				existing.br.fieldTotals = mergeFieldTotals(existing.br.fieldTotals, br.fieldTotals)
 				seen[k] = existing
 			}
 			continue

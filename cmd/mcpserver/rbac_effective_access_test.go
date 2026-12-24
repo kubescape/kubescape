@@ -221,10 +221,46 @@ func TestBuildEffectiveAccessSummary_TruncatesOutputAndNestedValues(t *testing.T
 	firstRule := firstGrant["rules"].([]map[string]any)[0]
 	require.Equal(t, true, firstRule["values_truncated"])
 	require.Len(t, firstRule["resource_names"].([]string), maxEffectiveAccessValuesPerField)
+	require.Equal(t, map[string]int{"resource_names": maxEffectiveAccessValuesPerField + 100}, firstRule["field_totals"])
 
 	firstPerm := summary["permissions"].([]map[string]any)[0]
 	require.Equal(t, true, firstPerm["evidence_truncated"])
 	require.Len(t, firstPerm["evidence"].([]map[string]any), maxEffectiveAccessEvidence)
+}
+
+func TestBuildEffectiveAccessSummary_PerRuleTruncationIsolationAndTotals(t *testing.T) {
+	names := make([]string, 100)
+	for i := range names {
+		names[i] = fmt.Sprintf("secret-%03d", i)
+	}
+
+	var res rbacgraph.EffectiveAccessResult
+	res.Subject = rbacgraph.Subject{Kind: rbacgraph.KindUser, Name: "alice"}
+	res.Grants = []rbacgraph.EffectiveAccessGrant{{
+		Binding:          rbacgraph.ObjectRef{Kind: "RoleBinding", Namespace: "prod", Name: "rb"},
+		RoleRef:          rbacgraph.RoleTarget{Kind: "Role", Namespace: "prod", Name: "mixed"},
+		ScopeKind:        rbacgraph.ScopeNamespace,
+		Scope:            "prod",
+		GrantSource:      rbacgraph.GrantSourceDirect,
+		Resolved:         true,
+		ResolutionStatus: rbacgraph.ResolutionResolved,
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get"}, ResourceNames: []string{"public"}},
+			{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}, ResourceNames: names[:maxEffectiveAccessValuesPerField]},
+		},
+		RuleFieldTotals: []map[string]int{
+			nil,
+			{"resource_names": 10000},
+		},
+	}}
+
+	summary := buildEffectiveAccessSummary(res)
+	rules := summary["grants"].([]map[string]any)[0]["rules"].([]map[string]any)
+	require.Len(t, rules, 2)
+	require.NotContains(t, rules[0], "values_truncated", "complete sibling rule must not be marked truncated")
+	require.NotContains(t, rules[0], "field_totals")
+	require.Equal(t, true, rules[1]["values_truncated"])
+	require.Equal(t, map[string]int{"resource_names": 10000}, rules[1]["field_totals"])
 }
 
 func TestAnalyzeRBACEscalationPaths_InvalidAndForbiddenRequestsDoNotLeakData(t *testing.T) {
