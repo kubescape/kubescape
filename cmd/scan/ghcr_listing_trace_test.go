@@ -48,8 +48,8 @@ func (k *tracedKubescape) Context() context.Context       { return k.ctx }
 func (k *tracedKubescape) SetContext(ctx context.Context) { k.ctx = ctx }
 
 // tracedImageScan runs `scan image` with a trace collector and returns the
-// error of the command and the error text the collector received.
-func tracedImageScan(t *testing.T, ks *tracedKubescape, args ...string) (error, string) {
+// error text the collector received and the error of the command.
+func tracedImageScan(t *testing.T, ks *tracedKubescape, args ...string) (string, error) {
 	t.Helper()
 	clearTelemetryEnvironment(t)
 	collector, err := telemetrytest.Start()
@@ -67,7 +67,14 @@ func tracedImageScan(t *testing.T, ks *tracedKubescape, args ...string) (error, 
 
 	traced := strings.Join(collector.SpanErrors(), "\n")
 	require.NotEmpty(t, traced, "the failure must reach the collector")
-	return runErr, traced
+	return traced, runErr
+}
+
+// The owner and the package of the fixtures are "acme" and "payroll".
+func assertNoPackageNames(t *testing.T, traced string) {
+	t.Helper()
+	assert.NotContains(t, traced, "acme")
+	assert.NotContains(t, traced, "payroll")
 }
 
 // The packages of an incomplete listing are named on the command line only.
@@ -77,39 +84,39 @@ func TestScanImageTrace_IncompleteListingHasNoPackageNames(t *testing.T) {
 
 	t.Run("list only", func(t *testing.T) {
 		cappedGHCRPackage(t)
-		err, traced := tracedImageScan(t, &tracedKubescape{}, append(registry, "--list-only")...)
-		assert.ErrorContains(t, err, "acme/app")
+		traced, err := tracedImageScan(t, &tracedKubescape{}, append(registry, "--list-only")...)
+		assert.ErrorContains(t, err, "acme/payroll")
 		assert.Contains(t, traced, listing)
-		assert.NotContains(t, traced, "acme")
+		assertNoPackageNames(t, traced)
 	})
 
 	t.Run("no image to scan", func(t *testing.T) {
 		cappedGHCRPackage(t)
-		err, traced := tracedImageScan(t, &tracedKubescape{}, append(registry, "--tag-filter", "v*")...)
-		assert.ErrorContains(t, err, "acme/app")
+		traced, err := tracedImageScan(t, &tracedKubescape{}, append(registry, "--tag-filter", "v*")...)
+		assert.ErrorContains(t, err, "acme/payroll")
 		assert.Contains(t, traced, listing)
-		assert.NotContains(t, traced, "acme")
+		assertNoPackageNames(t, traced)
 	})
 
 	// The reporting span records the error of the scan as well.
 	t.Run("with scanned images", func(t *testing.T) {
 		cappedGHCRPackage(t)
-		err, traced := tracedImageScan(t, &tracedKubescape{report: true}, registry...)
-		assert.ErrorContains(t, err, "acme/app")
+		traced, err := tracedImageScan(t, &tracedKubescape{report: true}, registry...)
+		assert.ErrorContains(t, err, "acme/payroll")
 		assert.Equal(t, 3, strings.Count(traced, listing), "the event and status of the root span, and the event of the reporting span")
-		assert.NotContains(t, traced, "acme")
+		assertNoPackageNames(t, traced)
 	})
 
 	// The other errors of the run stay in the trace as they are.
 	t.Run("with a scan error", func(t *testing.T) {
 		cappedGHCRPackage(t)
 		ks := &tracedKubescape{riskGateKubescape: riskGateKubescape{err: errors.New("vulnerability database is stale")}}
-		err, traced := tracedImageScan(t, ks, registry...)
-		assert.ErrorContains(t, err, "acme/app")
+		traced, err := tracedImageScan(t, ks, registry...)
+		assert.ErrorContains(t, err, "acme/payroll")
 		assert.ErrorIs(t, err, ks.err)
 		assert.Contains(t, traced, listing)
 		assert.Contains(t, traced, "vulnerability database is stale")
-		assert.NotContains(t, traced, "acme")
+		assertNoPackageNames(t, traced)
 	})
 }
 
@@ -118,10 +125,10 @@ func TestScanImageTrace_FailedListingHasNoPackageNames(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/orgs/acme/packages" {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `[{"name":"app"}]`)
+			fmt.Fprint(w, `[{"name":"payroll"}]`)
 			return
 		}
-		http.Error(w, "acme/app is unavailable", http.StatusBadRequest)
+		http.Error(w, "acme/payroll is unavailable", http.StatusBadRequest)
 	}))
 	t.Cleanup(srv.Close)
 	originalFactory := ghcrAdaptorFactory
@@ -133,8 +140,8 @@ func TestScanImageTrace_FailedListingHasNoPackageNames(t *testing.T) {
 	}
 	t.Cleanup(func() { ghcrAdaptorFactory = originalFactory })
 
-	err, traced := tracedImageScan(t, &tracedKubescape{}, "--registry", "ghcr", "--org", "acme")
+	traced, err := tracedImageScan(t, &tracedKubescape{}, "--registry", "ghcr", "--org", "acme")
 	assert.ErrorContains(t, err, "acme")
 	assert.Contains(t, traced, "registry image listing failed")
-	assert.NotContains(t, traced, "acme")
+	assertNoPackageNames(t, traced)
 }
