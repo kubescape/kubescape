@@ -1206,9 +1206,19 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		// The ) closing a group, and a redirection after it, stay as written,
 		// whatever the rest of the word becomes.
 		closing := ""
-		if state.groupDepth > 0 && !inSpans(bodies, span[0]) && groupEndPattern.MatchString(source[end:]) {
-			state.groupDepth -= min(strings.Count(source[end:], ")"), state.groupDepth)
-			source, closing = source[:end], source[end:]
+		hereString := ""
+		if state.groupDepth > 0 && !inSpans(bodies, span[0]) {
+			if tail, content, ok := splitGroupHereString(source[end:]); ok {
+				state.groupDepth -= min(strings.Count(tail, ")"), state.groupDepth)
+				source, closing, hereString = source[:end], tail, content
+			} else if groupEndPattern.MatchString(source[end:]) {
+				state.groupDepth -= min(strings.Count(source[end:], ")"), state.groupDepth)
+				source, closing = source[:end], source[end:]
+			}
+		}
+		redactedHereString := ""
+		if hereString != "" {
+			redactedHereString = redactShellAt(hereString, depth+1)
 		}
 		// A ) on its own, as in (docker login -p ), is no flag's value.
 		if source == "" {
@@ -1216,6 +1226,7 @@ func redactShellStateAt(script string, state argState, depth int) string {
 			jsonKey = jsonKeyState(closing, jsonKey)
 			b.WriteString(script[last:span[0]])
 			b.WriteString(closing)
+			b.WriteString(redactedHereString)
 			last = span[1]
 			continue
 		}
@@ -1273,6 +1284,7 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		b.WriteString(script[last:span[0]])
 		b.WriteString(redacted)
 		b.WriteString(closing)
+		b.WriteString(redactedHereString)
 		last = span[1]
 		// The group's command has ended, so nothing is pending after it.
 		if closing != "" {
@@ -1285,8 +1297,23 @@ func redactShellStateAt(script string, state argState, depth int) string {
 
 // groupEndPattern matches what may follow the last word of a group: its
 // closing ) and plain redirections, as in )>/dev/null or )2> of )2>&1. A
-// here-string is not one, as its text can be a secret.
+// here-string is split from its content instead, so the content is redacted.
 var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?$`)
+
+// groupHereStringPattern matches a group's closing ), any plain redirections
+// before it, and the <<< operator. The here-string word that follows is then
+// redacted independently.
+var groupHereStringPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?<<<`)
+
+// splitGroupHereString splits the closing syntax of a group followed by a
+// here-string from the here-string content.
+func splitGroupHereString(raw string) (tail, content string, ok bool) {
+	tail = groupHereStringPattern.FindString(raw)
+	if tail == "" {
+		return "", "", false
+	}
+	return tail, raw[len(tail):], true
+}
 
 // heredocBodies returns the byte span of each heredoc body in script. A <<
 // that is quoted, escaped, commented out, in a substitution or in ((
@@ -1342,10 +1369,21 @@ func heredocBodies(script string) [][2]int {
 			}
 		case c == '\n':
 			// The bodies follow the line, in the order they were opened.
+			bodyStart := i + 1
 			for _, doc := range pending {
-				end := doc.bodyEnd(script, i+1)
-				bodies = append(bodies, [2]int{i + 1, end})
-				i = end - 1
+				end := doc.bodyEnd(script, bodyStart)
+				bodies = append(bodies, [2]int{bodyStart, end})
+				if end >= len(script) {
+					i = len(script) - 1
+					break
+				}
+				next := strings.IndexByte(script[end:], '\n')
+				if next < 0 {
+					i = len(script) - 1
+					break
+				}
+				i = end + next
+				bodyStart = i + 1
 			}
 			pending = nil
 			wordStart = true
