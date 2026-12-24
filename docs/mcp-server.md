@@ -633,9 +633,6 @@ When more rows match than `limit`, `truncated` is `true` and `narrow_with` gives
   ]
 }
 ```
-  ]
-}
-```
 
 ### Configuration Tools
 
