@@ -81,6 +81,13 @@ func TestBuildGraph_ExposureEvidenceNamesTheCause(t *testing.T) {
 			if !strings.Contains(got, tt.want) || strings.Contains(got, tt.not) {
 				t.Errorf("exposure evidence = %q, want it to contain %q and not %q", got, tt.want, tt.not)
 			}
+			for _, edges := range g.Edges {
+				for _, e := range edges {
+					if e.Kind == EdgeExposes && strings.Contains(e.Evidence, tt.want) && e.Certain {
+						t.Errorf("edge %q must not be certain", e.Evidence)
+					}
+				}
+			}
 		})
 	}
 }

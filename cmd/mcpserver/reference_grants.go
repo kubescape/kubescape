@@ -65,7 +65,7 @@ func exposureUnclearNote(why exposure.Uncertainty, grantsUnavailable string) str
 		causes = append(causes, "a cross-namespace Gateway API HTTPRoute/GRPCRoute backendRef (or request mirror) references this Service, and whether a ReferenceGrant authorizes it is unknown: "+grantsUnavailable)
 	}
 	if why.MirrorBackendGrant {
-		causes = append(causes, "a Gateway API HTTPRoute/GRPCRoute mirrors requests to this Service from a backend in another namespace, and whether a ReferenceGrant authorizes the route to use that backend is unknown (this Service itself needs no grant): "+grantsUnavailable)
+		causes = append(causes, "a Gateway API HTTPRoute/GRPCRoute mirrors requests to this Service from a backend in another namespace, and whether a ReferenceGrant authorizes the route to use that backend is unknown (the mirror to this Service needs no grant of its own): "+grantsUnavailable)
 	}
 	if why.Hostname {
 		causes = append(causes, "a Gateway API HTTPRoute/GRPCRoute references this Service, but its hostname or its listener's is not valid as written (for example an unrendered placeholder), so it may expose the Service once filled in")

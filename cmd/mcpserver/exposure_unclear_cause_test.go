@@ -82,6 +82,7 @@ func TestExposureToolsNameTheMirroringBackend(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &parsed))
 		note := parsed.Services["web-svc"].Unclear
 		assertNamesBackend(t, note)
+		assert.Contains(t, note, "the mirror to this Service needs no grant of its own")
 		assert.Contains(t, note, "hostname")
 	})
 

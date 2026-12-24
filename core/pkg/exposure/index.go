@@ -121,8 +121,8 @@ type Uncertainty struct {
 	ReferenceGrant bool
 	// MirrorBackendGrant: a route mirrors requests to the Service from a
 	// backend in another namespace, and the grants that would decide whether
-	// the route may use that backend were not collected. The Service itself
-	// is in the route's namespace and needs no grant.
+	// the route may use that backend were not collected. The mirror
+	// reference itself is in the route's namespace and needs no grant.
 	MirrorBackendGrant bool
 	// Hostname: a route referencing the Service was left out because its own
 	// hostname, or its listener's, is not valid as written.
