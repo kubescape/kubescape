@@ -682,7 +682,7 @@ Get detailed configuration scan results for a specific workload, including faile
 | `summary` | boolean | No | Return only each control's ID, name, severity and status, a page at a time (default: `false`). Works with `status` and `min_severity` |
 | `limit` | number | No | With `summary`: controls per page; with `control_id`: paths per page (default: `100`, maximum: `500`) |
 | `offset` | number | No | With `summary` or `control_id`: entries to skip; pass the previous `next_offset` (default: `0`) |
-| `object_version` | string | No | The `object_version` from a previous page. If the scan changed since, the call fails with `OBJECT_CHANGED`; start again from `offset: 0` |
+| `object_version` | string | No | The `object_version` from a previous page. If the scan changed since, the call fails with `OBJECT_CHANGED`; start again from `offset: 0` without `object_version` |
 
 #### `list_configuration_security_scan_summaries`
 
@@ -802,7 +802,7 @@ Get one container profile. By default the whole profile is returned. A busy cont
 | `limit` | number | No | With `section`: maximum number of entries to return (default: 100, maximum: 500) |
 | `offset` | number | No | With `section`: number of entries to skip; pass the previous response's `next_offset` to get the next page (default: 0) |
 | `container` | string | No | With `section`, for a profile of several containers: the container to read, by name or as `group/name` |
-| `object_version` | string | No | The `object_version` from a previous page. If the profile changed since, the call fails with `OBJECT_CHANGED`; start again from `offset: 0` |
+| `object_version` | string | No | The `object_version` from a previous page. If the profile changed since, the call fails with `OBJECT_CHANGED`; start again from `offset: 0` without `object_version` |
 
 **Example Response** (`"section": "execs", "limit": 1`):
 
@@ -2116,7 +2116,7 @@ List the packages in an SBOM, sorted by name. File locations, CPEs and cataloger
 | `package_type` | string | No | Only packages of this type, e.g. `deb`, `rpm`, `apk`, `npm`, `python`, `go-module`, `java-archive` |
 | `limit` | number | No | Maximum number of packages to return (default 100, max 500) |
 | `offset` | number | No | Number of packages to skip; use `next_offset` from the previous response |
-| `object_version` | string | No | The `object_version` from a previous page. If the SBOM changed since, the call fails with `OBJECT_CHANGED`; start again from `offset: 0` |
+| `object_version` | string | No | The `object_version` from a previous page. If the SBOM changed since, the call fails with `OBJECT_CHANGED`; start again from `offset: 0` without `object_version` |
 
 **Example Response** (`name: "ssl"`):
 ```json
