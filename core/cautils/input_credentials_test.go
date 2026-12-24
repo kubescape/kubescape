@@ -183,7 +183,7 @@ func TestCheckInputURL(t *testing.T) {
 // The first input names what was scanned in the report, also when it can't be
 // loaded and the report is about another input.
 func TestContextMetadataHasNoCredentials(t *testing.T) {
-	for input, basePath := range map[string]string{ //nolint:gosec // G101: made-up credentials
+	for input, basePath := range map[string]string{
 		"https://dummyuser:dummypassword@example.com/a/b?token=dummytoken": "example.com",
 		"HTTPS://dummyuser:12/dummy@example.com/a/b":                       "example.com",
 		"https://example.com/a/b?token=dummy1@github.com/dummy2/dummy3":    "xxxxx",
