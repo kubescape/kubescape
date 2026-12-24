@@ -1224,22 +1224,25 @@ will deploy it. Later files override earlier ones. Repeat any `--set`, `--set-st
 and `--set-file` overrides too. They take precedence over files, so update or remove
 any conflicting override in both the verification and the deployment.
 
-For example, if the original scan checked control `C-0057` with two values files:
+Pass the original release name and namespace to both `fix` and the chart scan.
+This example verifies a suggested values change for control `C-0016`.
 
 ```bash
-kubescape fix output.json --values base.yaml --values prod.yaml --output-helm-values proposed-values.yaml
-kubescape scan control C-0057 ./my-chart --values base.yaml --values prod.yaml --values proposed-values.yaml
+kubescape fix output.json --release-name my-release --release-namespace production \
+  --values base.yaml --values prod.yaml --output-helm-values proposed-values.yaml
+kubescape scan control C-0016 ./my-chart --release-name my-release --release-namespace production \
+  --values base.yaml --values prod.yaml --values proposed-values.yaml --view control --verbose
 ```
 
-A chart scan renders a new install. If the chart depends on the release name,
-namespace, install or upgrade mode, or cluster capabilities, render with the
-deployment inputs first. For example, for an upgrade:
+A chart scan renders a new install. For an upgrade or a chart that depends on
+cluster capabilities, render with the deployment inputs before scanning. This
+example simulates an upgrade.
 
 ```bash
 helm template my-release ./my-chart --namespace production --is-upgrade \
   --kube-version 1.32.0 --api-versions monitoring.coreos.com/v1 \
   --values base.yaml --values prod.yaml --values proposed-values.yaml > rendered.yaml
-kubescape scan control C-0057 rendered.yaml
+kubescape scan control C-0016 rendered.yaml --view control --verbose
 ```
 
 Use your target cluster's Kubernetes version and available APIs. `--is-upgrade`
@@ -1250,8 +1253,8 @@ your deployment workflow with the proposed values.
 
 In either case, repeat the original controls or frameworks, policy version,
 control configuration and exceptions (for example, `--use-from`, `--controls-config`
-and `--exceptions`). Check that each affected workload is still present and that
-the original control ran and passed for it. A missing workload or skipped control
+and `--exceptions`). In the verbose control view, look for each affected workload
+under **Passed** for the original control. A missing workload or skipped control
 can make a finding disappear even when the problem remains.
 
 ### Helm-rendered resources and Kustomize overlays
