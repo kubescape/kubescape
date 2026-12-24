@@ -340,7 +340,9 @@ func TestApplyCommandInAShell(t *testing.T) {
 	for _, path := range []string{"~/a.yaml", "my fixes/a.yaml", "$HOME/`id`/$(id)/a.yaml", "it's;a&b|c*/a.yaml", `back\slash/a.yaml`} {
 		command, ok := applyCommand(runtime.GOOS, path)
 		require.True(t, ok)
-		out, err := exec.Command("sh", "-c", `kubectl() { printf '%s\n' "$@"; }; `+command).Output()
+		sh := exec.Command("sh")
+		sh.Stdin = strings.NewReader(`kubectl() { printf '%s\n' "$@"; }; ` + command)
+		out, err := sh.Output()
 		require.NoError(t, err)
 		assert.Equal(t, "apply\n-f\n"+path+"\n", string(out))
 	}
