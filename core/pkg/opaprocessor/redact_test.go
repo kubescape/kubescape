@@ -1611,6 +1611,8 @@ func TestRedactArg_RegistryAndEtcdUserPassword(t *testing.T) {
 		{"podman run --entrypoint etcdctl etcd:v3 --user root:" + fake + " get /", "podman run --entrypoint etcdctl etcd:v3 --user root:XXXXXX get /"},
 		{"docker run --name etcdctl --log-driver json-file --user 1000:1000 nginx", "docker run --name etcdctl --log-driver json-file --user 1000:1000 nginx"},
 		{"docker run --name etcdctl --log-driver json-file etcd:v3 --user root:" + fake + " get /", "docker run --name etcdctl --log-driver json-file etcd:v3 --user root:XXXXXX get /"},
+		{"podman run --name etcdctl --uidmap 0:100000:65536 --retry 3 --user 1000:1000 etcd:v3 --user root:" + fake, "podman run --name etcdctl --uidmap 0:100000:65536 --retry 3 --user 1000:1000 etcd:v3 --user root:XXXXXX"},
+		{"podman run --name etcdctl --passwd-entry a:b --group-entry a:b --user 1000:1000 etcd:v3", "podman run --name etcdctl --passwd-entry XXXXXX --group-entry a:b --user 1000:1000 etcd:v3"},
 		{"docker container create --name etcdctl --user 1000:1000 etcd:v3 --user root:" + fake, "docker container create --name etcdctl --user 1000:1000 etcd:v3 --user root:XXXXXX"},
 		{"podman run --entrypoint etcdctl --user 1000:1000 etcd:v3 --user root:" + fake, "podman run --entrypoint etcdctl --user 1000:1000 etcd:v3 --user root:XXXXXX"},
 		{"podman run --entrypoint=etcdctl --user 1000:1000 etcd:v3 --user root:" + fake, "podman run --entrypoint=etcdctl --user 1000:1000 etcd:v3 --user root:XXXXXX"},
