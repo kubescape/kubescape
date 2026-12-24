@@ -1487,7 +1487,8 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 					"pageInfo":{"hasNextPage":true,"endCursor":"page-3"},
 					"nodes":[
 						{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}},
-						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","location":{"image":"registry.gitlab.com/example/app:v1"}}
+						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v2"}}
 					]
 				}}}}`), nil
 			default:
@@ -1495,18 +1496,21 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 			}
 		}}
 
-		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images[:1])
+		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images)
 		require.ErrorContains(t, err, `duplicate vulnerability id "vuln-1"`)
 		require.ErrorContains(t, err, "unstable")
 		assert.Equal(t, []string{"active", "fallback:", "fallback:page-2"}, calls)
-		require.Len(t, reports, 1)
+		require.Len(t, reports, 2)
+		assert.Equal(t, ScanStatusScanned, reports[1].Status)
+		require.Len(t, reports[1].Vulnerabilities, 1)
+		assert.Equal(t, "TEST-1", reports[1].Vulnerabilities[0].ID)
 		assert.Equal(t, ScanStatusScanned, reports[0].Status)
 		require.Len(t, reports[0].Vulnerabilities, 2)
 		assert.Equal(t, "TEST-1", reports[0].Vulnerabilities[0].ID)
 		assert.Equal(t, "TEST-2", reports[0].Vulnerabilities[1].ID)
 	})
 
-	t.Run("duplicate active IDs recover titles without moving scan evidence", func(t *testing.T) {
+	t.Run("duplicate active IDs retain one titled finding per matching image", func(t *testing.T) {
 		var calls []string
 		adaptor := NewGitlabAdaptor()
 		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
@@ -1531,7 +1535,8 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 					"nodes":[
 						{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}},
 						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","location":{"image":"registry.gitlab.com/example/app:v1"}},
-						{"id":"vuln-3","title":"TEST-3","location":{"image":"registry.gitlab.com/example/app:v2"}}
+						{"id":"vuln-3","title":"TEST-3","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-3","title":"TEST-3","location":{"image":"example/app:v2"}}
 					]
 				}}}}`), nil
 			default:
@@ -1546,9 +1551,10 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 		assert.Equal(t, ScanStatusScanned, reports[1].Status)
 		require.Len(t, reports[1].Vulnerabilities, 1)
 		assert.Equal(t, "TEST-3", reports[1].Vulnerabilities[0].ID)
-		require.Len(t, reports[0].Vulnerabilities, 2)
+		require.Len(t, reports[0].Vulnerabilities, 3)
 		assert.Equal(t, "TEST-1", reports[0].Vulnerabilities[0].ID)
 		assert.Equal(t, "TEST-2", reports[0].Vulnerabilities[1].ID)
+		assert.Equal(t, "TEST-3", reports[0].Vulnerabilities[2].ID)
 	})
 
 	t.Run("duplicate vulnerability id on partial error page keeps unique findings", func(t *testing.T) {

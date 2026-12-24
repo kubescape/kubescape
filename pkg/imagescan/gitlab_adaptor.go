@@ -431,45 +431,24 @@ func gitLabDuplicateVulnerabilityIDError(id string) error {
 	return fmt.Errorf("gitlab vulnerability pagination returned duplicate vulnerability id %q, result may be unstable", id)
 }
 
-// Track the position of the first usable finding for each ID, or -1 when
-// the ID has only been seen on an incomplete node.
-func (r *gitlabGraphQLResponse) appendUniqueGitLabNodes(nodes []gitlabVulnerabilityNode, seen map[string]int, fallback bool) ([]gitlabVulnerabilityNode, string) {
+// Check IDs across the entire connection, including incomplete nodes.
+// Keep matching evidence for every image. A repeated ID can refer to two
+// different tags, so findings are deduplicated when building each report.
+func (r *gitlabGraphQLResponse) appendGitLabNodes(nodes []gitlabVulnerabilityNode, seen map[string]struct{}, fallback bool) ([]gitlabVulnerabilityNode, string) {
 	var duplicateID string
-	requireTitle := fallback || len(r.Errors) > 0
 	for _, node := range r.Data.Project.Vulnerabilities.Nodes {
-		id := strings.TrimSpace(node.ID)
-		hasImage := strings.TrimSpace(node.Location.Image) != ""
-		hasTitle := strings.TrimSpace(node.Title) != ""
-		usable := hasImage && (!requireTitle || hasTitle)
-		if id != "" {
-			pos, repeated := seen[id]
-			if repeated && duplicateID == "" {
+		if id := strings.TrimSpace(node.ID); id != "" {
+			if _, repeated := seen[id]; repeated && duplicateID == "" {
 				duplicateID = id
 			}
-			if !repeated {
-				seen[id] = -1
-			} else if pos >= 0 {
-				// An error-free active page can contain an untitled node.
-				// Upgrade it only for the same image. A different image
-				// needs its own record to preserve the earlier evidence.
-				usable = hasImage && hasTitle && strings.TrimSpace(nodes[pos].Title) == ""
-				if usable && nodes[pos].Location.Image == node.Location.Image {
-					nodes[pos] = node
-					continue
-				}
-			}
-			if usable {
-				seen[id] = len(nodes)
-			}
+			seen[id] = struct{}{}
 		}
 
-		if usable {
-			nodes = append(nodes, node)
-		} else if fallback && hasImage {
-			// A missing title or repeated ID must not erase evidence for
-			// this image or count a second finding for the same ID.
-			nodes = append(nodes, gitlabVulnerabilityNode{Location: node.Location})
+		// Partial active findings need a title. Fallback evidence only needs an image.
+		if strings.TrimSpace(node.Location.Image) == "" || (!fallback && len(r.Errors) > 0 && strings.TrimSpace(node.Title) == "") {
+			continue
 		}
+		nodes = append(nodes, node)
 	}
 	return nodes, duplicateID
 }
@@ -513,7 +492,7 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 	fallback := query == gitLabFallbackVulnerabilityQuery
 	var fetchErr, metadataErr error
 	seenCursors := make(map[string]struct{})
-	seenIDs := make(map[string]int)
+	seenIDs := make(map[string]struct{})
 	pagesFetched := 0
 
 	for hasNextPage {
@@ -570,9 +549,9 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 
 		// A vulnerability must appear at most once in a single connection.
 		// Seeing one twice across pages means pagination shifted under us, so
-		// keep each unique node, stop, and report an unstable listing.
+		// keep the current page, stop, and report an unstable listing.
 		var duplicateID string
-		nodes, duplicateID = resp.appendUniqueGitLabNodes(nodes, seenIDs, fallback)
+		nodes, duplicateID = resp.appendGitLabNodes(nodes, seenIDs, fallback)
 		if duplicateID != "" {
 			fetchErr = errors.Join(fetchErr, gitLabDuplicateVulnerabilityIDError(duplicateID))
 			logger.L().Warning("stopping unstable gitlab vulnerability pagination", helpers.Error(fetchErr))
@@ -683,6 +662,7 @@ func gitLabUnionFallbackResults(nodes []gitlabVulnerabilityNode, selectedStates 
 
 func gitLabVulnerabilitiesForImage(nodes []gitlabVulnerabilityNode, imageID ContainerImageIdentifier) []Vulnerability {
 	vulnerabilities := []Vulnerability{}
+	positions := make(map[string]int)
 	for _, node := range nodes {
 		if !imageMatches(node.Location.Image, imageID) {
 			if imageID.Tag == "" && imageID.Hash != "" && strings.Contains(node.Location.Image, imageID.Repository) {
@@ -704,6 +684,17 @@ func gitLabVulnerabilitiesForImage(nodes []gitlabVulnerabilityNode, imageID Cont
 			Severity:    normalizeGitLabSeverity(node.Severity),
 			Description: node.Description,
 			Links:       links,
+		}
+		// Match first: two different image references may identify the same
+		// requested image. Keep one finding per GitLab ID in this report.
+		if id := strings.TrimSpace(node.ID); id != "" {
+			if pos, exists := positions[id]; exists {
+				if vulnerabilities[pos].ID == "" && vuln.ID != "" {
+					vulnerabilities[pos] = vuln
+				}
+				continue
+			}
+			positions[id] = len(vulnerabilities)
 		}
 		vulnerabilities = append(vulnerabilities, vuln)
 	}
