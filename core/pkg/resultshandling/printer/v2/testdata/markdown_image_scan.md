@@ -22,11 +22,11 @@
 
 ## Affected Packages
 
-| Package | Version | Score | Critical | High | Medium | Low | Unknown |
-|---|---|---:|---:|---:|---:|---:|---:|
-| openssl | 1.0.0 | 5 | 1 | 0 | 0 | 0 | 0 |
-| glibc | 2.39 | 4 | 0 | 1 | 0 | 0 | 0 |
-| busybox | 1.36.0 | 3 | 0 | 0 | 1 | 0 | 0 |
+| Package | Version | Score | Critical | High | Medium | Low | Negligible | Unknown |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| openssl | 1.0.0 | 5 | 1 | 0 | 0 | 0 | 0 | 0 |
+| glibc | 2.39 | 4 | 0 | 1 | 0 | 0 | 0 | 0 |
+| busybox | 1.36.0 | 3 | 0 | 0 | 1 | 0 | 0 | 0 |
 
 ## Vulnerabilities
 
