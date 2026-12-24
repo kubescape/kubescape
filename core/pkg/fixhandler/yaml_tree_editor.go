@@ -332,7 +332,7 @@ func stringifyKeys(m map[any]any) map[string]any {
 
 func newYAMLSource(text string, docs []yaml.Node) *yamlSource {
 	s := &yamlSource{text: text, lines: []int{0}, parents: make(map[*yaml.Node]*yaml.Node)}
-	for at := s.lineEnd(0); at > s.lines[len(s.lines)-1] && isLineBreak(text[at-1]); at = s.lineEnd(at) {
+	for at := s.lineEnd(0); at > s.lines[len(s.lines)-1] && endsInLineBreak(text[:at]); at = s.lineEnd(at) {
 		s.lines = append(s.lines, at)
 	}
 	var visit func(*yaml.Node)
@@ -360,24 +360,49 @@ func (s *yamlSource) offset(n *yaml.Node) int {
 	return i
 }
 
+// yamlLineBreaks are the characters the parser ends a line at: a line feed, a
+// carriage return, and the next line, line separator and paragraph separator
+// characters. It numbers the lines by them, in comments and scalars too.
+const yamlLineBreaks = "\n\r\u0085\u2028\u2029"
+
+const yamlBlanks = " \t" + yamlLineBreaks
+
+// lineBreakWidth returns the length of the line break text starts with, or 0.
+func lineBreakWidth(text string) int {
+	if strings.HasPrefix(text, "\r\n") {
+		return 2
+	}
+	if ch, width := utf8.DecodeRuneInString(text); width > 0 && strings.ContainsRune(yamlLineBreaks, ch) {
+		return width
+	}
+	return 0
+}
+
+// trimLineBreak returns text without the line break it ends in.
+func trimLineBreak(text string) string {
+	if before, ok := strings.CutSuffix(text, "\r\n"); ok {
+		return before
+	}
+	_, width := utf8.DecodeLastRuneInString(text)
+	return text[:len(text)-width]
+}
+
+func endsInLineBreak(text string) bool {
+	ch, width := utf8.DecodeLastRuneInString(text)
+	return width > 0 && strings.ContainsRune(yamlLineBreaks, ch)
+}
+
 // lineEnd returns the offset after the line break that ends the line at offset.
-// A line also ends at a carriage return on its own, as it does for the parser
-// that numbers the lines.
 func (s *yamlSource) lineEnd(offset int) int {
-	width := strings.IndexAny(s.text[offset:], "\r\n")
+	width := strings.IndexAny(s.text[offset:], yamlLineBreaks)
 	if width < 0 {
 		return len(s.text)
 	}
-	if strings.HasPrefix(s.text[offset+width:], "\r\n") {
-		width++
-	}
-	return offset + width + 1
+	return offset + width + lineBreakWidth(s.text[offset+width:])
 }
 
-func isLineBreak(ch byte) bool { return ch == '\n' || ch == '\r' }
-
 func (s *yamlSource) afterLine(end int) int {
-	if end > 0 && isLineBreak(s.text[end-1]) {
+	if endsInLineBreak(s.text[:end]) {
 		return end
 	}
 	return s.lineEnd(end)
@@ -633,28 +658,30 @@ func safeYAMLSubtree(n *yaml.Node) error {
 // tokenStart skips the anchor and tag in front of the token at offset.
 func (s *yamlSource) tokenStart(at int) int {
 	for at < len(s.text) && (s.text[at] == '&' || s.text[at] == '!') {
-		for at < len(s.text) && !strings.ContainsRune(" \t\r\n", rune(s.text[at])) {
-			at++
-		}
-		at = s.skipBlank(at)
+		at = s.skipBlank(s.propertyEnd(at))
 	}
 	return at
+}
+
+// propertyEnd returns where the tag or anchor at offset ends.
+func (s *yamlSource) propertyEnd(offset int) int {
+	if width := strings.IndexAny(s.text[offset:], yamlBlanks); width >= 0 {
+		return offset + width
+	}
+	return len(s.text)
 }
 
 // skipBlank returns the offset of the first text at or after offset that is
 // neither blank nor a comment.
 func (s *yamlSource) skipBlank(offset int) int {
-	for offset < len(s.text) {
-		switch s.text[offset] {
-		case ' ', '\t', '\r', '\n':
-			offset++
-		case '#':
-			offset = s.lineEnd(offset)
-		default:
+	for {
+		text := strings.TrimLeft(s.text[offset:], yamlBlanks)
+		offset = len(s.text) - len(text)
+		if !strings.HasPrefix(text, "#") {
 			return offset
 		}
+		offset = s.lineEnd(offset)
 	}
-	return offset
 }
 
 // propertiesEnd returns where the tag and anchor of the empty plain scalar at
@@ -667,10 +694,7 @@ func (s *yamlSource) propertiesEnd(offset int, n *yaml.Node) int {
 	}
 	end := offset
 	for at := offset; properties > 0 && at < len(s.text) && (s.text[at] == '&' || s.text[at] == '!'); properties-- {
-		end = len(s.text)
-		if width := strings.IndexAny(s.text[at:], " \t\r\n"); width >= 0 {
-			end = at + width
-		}
+		end = s.propertyEnd(at)
 		at = s.skipBlank(end)
 	}
 	return end
@@ -709,16 +733,11 @@ func (s *yamlSource) span(n *yaml.Node) (int, int, error) {
 		if n.Kind == yaml.SequenceNode {
 			close = ']'
 		}
-		for end < len(s.text) {
-			switch s.text[end] {
-			case ' ', '\t', '\r', '\n', ',':
-				end++
-			case '#':
-				end = s.lineEnd(end)
-			default:
-				if s.text[end] == close {
-					return start, end + 1, nil
-				}
+		for end = s.skipBlank(end); end < len(s.text); end = s.skipBlank(end + 1) {
+			if s.text[end] == close {
+				return start, end + 1, nil
+			}
+			if s.text[end] != ',' {
 				return 0, 0, fmt.Errorf("unsupported flow collection boundary")
 			}
 		}
@@ -764,20 +783,13 @@ func (s *yamlSource) plainLineEnd(offset int, inFlow bool) int {
 	end := offset
 	for end < len(s.text) {
 		ch := s.text[end]
-		if ch == '\r' || ch == '\n' || (ch == '#' && (end == offset || s.text[end-1] == ' ' || s.text[end-1] == '\t')) || (inFlow && strings.IndexByte(",]}", ch) >= 0) {
+		if lineBreakWidth(s.text[end:]) > 0 || (ch == '#' && (end == offset || s.text[end-1] == ' ' || s.text[end-1] == '\t')) || (inFlow && strings.IndexByte(",]}", ch) >= 0) {
 			break
 		}
 		end++
 	}
-	if width := strings.IndexAny(s.text[offset:end], unicodeLineBreaks); width >= 0 {
-		end = offset + width
-	}
 	return offset + len(strings.TrimRight(s.text[offset:end], " \t"))
 }
-
-// unicodeLineBreaks are the characters besides CR and LF that the parser breaks
-// a line at: next line, line separator and paragraph separator.
-const unicodeLineBreaks = "\u0085\u2028\u2029"
 
 // plainScalarEnd returns the end of the plain scalar at offset. A plain scalar
 // may continue on the following lines, so its lines are folded the way the
@@ -850,7 +862,7 @@ func (s *yamlSource) blockScalarEnd(offset int, value string) int {
 	indent := -1
 	for at := end; at < len(s.text); {
 		next := s.lineEnd(at)
-		line := strings.TrimRight(s.text[at:next], "\r\n")
+		line := strings.TrimRight(s.text[at:next], yamlLineBreaks)
 		spaces := leadingSpaces(line)
 		switch {
 		case indent < 0 && strings.TrimSpace(line) == "":
@@ -983,7 +995,7 @@ func (s *yamlSource) insert(n *yaml.Node, values []*yaml.Node) ([]yamlSourceEdit
 	text = withNewline(text, nl)
 	text = strings.Repeat(" ", column) + strings.ReplaceAll(text, nl, nl+strings.Repeat(" ", column))
 	at := s.afterLine(end)
-	if at == len(s.text) && !strings.HasSuffix(s.text, "\n") {
+	if at == len(s.text) && (!endsInLineBreak(s.text) || strings.HasSuffix(s.text, "\r")) {
 		return s.insertAtEnd(n, text, nl), nil
 	}
 	return []yamlSourceEdit{{at, at, text + nl}}, nil
@@ -999,9 +1011,7 @@ func (s *yamlSource) insertAtEnd(n *yaml.Node, text, nl string) []yamlSourceEdit
 		return []yamlSourceEdit{{at, at, "\n" + text}}
 	}
 	edits := []yamlSourceEdit{{at, at, nl + text}}
-	for len(n.Content) > 0 && n.Style&yaml.FlowStyle == 0 {
-		n = n.Content[len(n.Content)-1]
-	}
+	n = lastBlockNode(n)
 	if n.Style&(yaml.LiteralStyle|yaml.FoldedStyle) == 0 {
 		return edits
 	}
@@ -1016,6 +1026,19 @@ func (s *yamlSource) insertAtEnd(n *yaml.Node, text, nl string) []yamlSourceEdit
 		return []yamlSourceEdit{{lastLine, at, text}}
 	}
 	return append(edits, yamlSourceEdit{start, start + len(header), strings.Replace(header, "+", "", 1) + "-"})
+}
+
+// lastBlockNode returns the node whose text ends the block collection n, or n
+// itself when it is a scalar or a flow collection.
+func lastBlockNode(n *yaml.Node) *yaml.Node {
+	for len(n.Content) > 0 && n.Style&yaml.FlowStyle == 0 {
+		n = n.Content[len(n.Content)-1]
+	}
+	return n
+}
+
+func endsInBlockScalar(n *yaml.Node) bool {
+	return lastBlockNode(n).Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0
 }
 
 func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, error) {
@@ -1086,11 +1109,9 @@ func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, err
 		start = s.lines[n.Line-1]
 		end = s.afterLine(end)
 		// Keep the file's final-newline convention when removing its last item.
-		if end == len(s.text) && !isLineBreak(s.text[end-1]) && start > 0 {
-			start--
-			if start > 0 && s.text[start] == '\n' && s.text[start-1] == '\r' {
-				start--
-			}
+		// The line break of a block scalar before it is part of that value.
+		if end == len(s.text) && !endsInLineBreak(s.text[:end]) && start > 0 && !(index > 0 && endsInBlockScalar(parent.Content[index-1])) {
+			start = len(trimLineBreak(s.text[:start]))
 		}
 	}
 	return []yamlSourceEdit{{start, end, ""}}, nil

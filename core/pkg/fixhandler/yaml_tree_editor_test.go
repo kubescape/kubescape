@@ -411,6 +411,27 @@ func TestYAMLTreeEditor_InsertAfterScalarBrokenAtUnicodeBreak(t *testing.T) {
 	}
 }
 
+// The parser numbers the lines by the Unicode breaks too, wherever they are, so
+// an edit after one must still land in the right place.
+func TestYAMLTreeEditor_EditAroundLineBreaks(t *testing.T) {
+	const insert, remove = `select(di==0).c.z |= true`, `del(select(di==0).c.k)`
+	for _, tc := range []struct{ name, input, expression, want string }{
+		{"next key after the break", "c:\n  s: a\u0085    b\u0085other:\n  foo: x\n", insert, "c:\n  s: a\u0085    b\u0085  z: true\nother:\n  foo: x\n"},
+		{"break in a comment before", "# a\u2028# b\nc:\n  s: b\nafter: x\n", insert, "# a\u2028# b\nc:\n  s: b\n  z: true\nafter: x\n"},
+		{"break ends the comment after a tag", "c:\n  s: !!str # why\u0085    b\nafter: x\n", insert, "c:\n  s: !!str # why\u0085    b\n  z: true\nafter: x\n"},
+		{"break ends the file", "c:\n  s: b\u0085", insert, "c:\n  s: b\u0085  z: true\n"},
+		{"remove after a block scalar", "c:\n  s: |\n    a\n  k: v", remove, "c:\n  s: |\n    a\n"},
+		{"remove after a nested block scalar", "c:\n  s:\n  - |\n    a\n  k: v", remove, "c:\n  s:\n  - |\n    a\n"},
+		{"remove between breaks", "c:\u0085  s: b\u0085  k: v\u0085after: x\n", remove, "c:\u0085  s: b\u0085after: x\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ApplyFixToContent(context.Background(), tc.input, tc.expression)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // Removing the last key keeps the line break before it when the file ends in a
 // carriage return, so the value before the key stays the same.
 func TestYAMLTreeEditor_RemoveLastKeyBeforeFinalCR(t *testing.T) {
