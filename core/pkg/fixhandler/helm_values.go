@@ -693,6 +693,12 @@ func verifyHelmRenderFidelity(s HelmFixSuggestion) error {
 	if err != nil {
 		return err
 	}
+	// An older kubescape may have left a secret in the report that is masked
+	// today. Clean the report too, so it still matches and no error prints it.
+	reportObj, err = asReportedResource(deepCopyMap(reportObj))
+	if err != nil {
+		return err
+	}
 	if err := compareReportResource(reportObj, obj, "resource"); err != nil {
 		return fmt.Errorf("the chart rendered with the Helm options supplied to fix does not match the scan report (%w); pass the scan's Helm values flags (--values, --set, --set-string, --set-file, --release-name, --release-namespace) so the override is verified against the same render", err)
 	}

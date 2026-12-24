@@ -562,7 +562,7 @@ type argState struct {
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
-	// runOptions is set between docker run and the image. valueUserFlags are
+	// runOptions is set between docker run or create and the image. valueUserFlags are
 	// those of the clients named by an option value there, as in --name
 	// etcdctl. They wait for the image, since a -u or --user before it is
 	// the run's own.
@@ -629,6 +629,36 @@ var runValueOptions = map[string]struct{}{
 	"--mount": {}, "--add-host": {}, "--dns": {}, "--device": {}, "--expose": {},
 	"--cap-add": {}, "--cap-drop": {}, "--label-file": {}, "--annotation": {},
 	"--tmpfs": {}, "--restart": {}, "--pull": {}, "--memory": {}, "-m": {}, "--cpus": {},
+	// The other value options of docker run and podman run.
+	"-a": {}, "--arch": {}, "--attach": {}, "--authfile": {}, "--blkio-weight": {},
+	"--blkio-weight-device": {}, "--cert-dir": {}, "--cgroup-conf": {}, "--cgroup-parent": {},
+	"--cgroupns": {}, "--cgroups": {}, "--chrootdirs": {}, "--cidfile": {},
+	"--conmon-pidfile": {}, "--cpu-count": {}, "--cpu-percent": {}, "--cpu-period": {},
+	"--cpu-quota": {}, "--cpu-rt-period": {}, "--cpu-rt-runtime": {}, "--cpu-shares": {},
+	"--cpuset-cpus": {}, "--cpuset-mems": {}, "--creds": {}, "--decryption-key": {},
+	"--detach-keys": {}, "--device-cgroup-rule": {}, "--device-read-bps": {},
+	"--device-read-iops": {}, "--device-write-bps": {}, "--device-write-iops": {},
+	"--dns-opt": {}, "--dns-option": {}, "--dns-search": {}, "--domainname": {},
+	"--env-merge": {}, "--gidmap": {}, "--gpus": {}, "--group-add": {}, "--health-cmd": {},
+	"--health-interval": {}, "--health-log-destination": {}, "--health-max-log-count": {},
+	"--health-max-log-size": {}, "--health-on-failure": {}, "--health-retries": {},
+	"--health-start-interval": {}, "--health-start-period": {}, "--health-startup-cmd": {},
+	"--health-startup-interval": {}, "--health-startup-retries": {},
+	"--health-startup-success": {}, "--health-startup-timeout": {}, "--health-timeout": {},
+	"--hosts-file": {}, "--hostuser": {}, "--image-volume": {}, "--init-ctr": {},
+	"--init-path": {}, "--io-maxbandwidth": {}, "--io-maxiops": {}, "--ip": {}, "--ip6": {},
+	"--ipc": {}, "--isolation": {}, "--kernel-memory": {}, "--link": {}, "--link-local-ip": {},
+	"--log-driver": {}, "--log-opt": {}, "--mac-address": {}, "--memory-reservation": {},
+	"--memory-swap": {}, "--memory-swappiness": {}, "--net-alias": {}, "--network-alias": {},
+	"--oom-score-adj": {}, "--os": {}, "--personality": {}, "--pid": {}, "--pidfile": {},
+	"--pids-limit": {}, "--pod": {}, "--pod-id-file": {}, "--preserve-fd": {},
+	"--preserve-fds": {}, "--rdt-class": {}, "--requires": {}, "--retry-delay": {},
+	"--sched-policy": {}, "--sdnotify": {}, "--seccomp-policy": {}, "--secret": {},
+	"--security-opt": {}, "--shm-size": {}, "--shm-size-systemd": {}, "--stop-signal": {},
+	"--stop-timeout": {}, "--subgidname": {}, "--subuidname": {}, "--sysctl": {},
+	"--systemd": {}, "--timeout": {}, "--tz": {}, "--ulimit": {}, "--umask": {},
+	"--unsetenv": {}, "--userns": {}, "--uts": {}, "--variant": {}, "--volume-driver": {},
+	"--volumes-from": {},
 }
 
 // takesRunValue reports whether word is a run option that takes the next
@@ -720,7 +750,7 @@ func (s *argState) next(word string) {
 				s.addUserFlags(client)
 			}
 			s.runOptions, s.valueUserFlags = false, nil
-		} else if name == "run" && s.registry && !s.registryOther && !s.entrypoint && !optionValue {
+		} else if (name == "run" || name == "create") && s.registry && !s.registryOther && !s.entrypoint && !optionValue {
 			s.runOptions = true
 		}
 		switch name {
@@ -738,7 +768,7 @@ func (s *argState) next(word string) {
 		default:
 			s.curl = s.curl || name == "curl"
 			s.lftp = s.lftp || name == "lftp"
-			if client, ok := userPasswordClients[name]; ok && s.runOptions && optionValue && !entrypointValue {
+			if client, ok := userPasswordClients[name]; ok && s.runOptions && optionValue {
 				s.valueUserFlags = append(s.valueUserFlags, client)
 			} else if ok {
 				s.addUserFlags(client)
@@ -773,8 +803,9 @@ func (s *argState) next(word string) {
 				s.passwordFlags = map[string]bool{}
 			}
 			s.passwordFlags["-p"] = true
-		case name == "registry" || name == "auth":
-			// The group of helm registry login and crane auth login.
+		case name == "registry" || name == "auth" || name == "container":
+			// The group of helm registry login, crane auth login and docker
+			// container run.
 		default:
 			s.registryOther = !s.entrypoint
 		}
@@ -784,7 +815,13 @@ func (s *argState) next(word string) {
 	}
 	// --entrypoint=docker is an assignment, so it is read apart from names.
 	if value, ok := strings.CutPrefix(word, "--entrypoint="); ok && s.registry {
-		if _, client := registryClients[value[strings.LastIndex(value, "/")+1:]]; client {
+		name := value[strings.LastIndex(value, "/")+1:]
+		if client, ok := userPasswordClients[name]; ok && s.runOptions {
+			s.valueUserFlags = append(s.valueUserFlags, client)
+		} else if ok {
+			s.addUserFlags(client)
+		}
+		if _, client := registryClients[name]; client {
 			s.registryOther, s.valueClient, s.entrypoint = false, true, true
 		}
 	}

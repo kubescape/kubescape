@@ -181,7 +181,37 @@ func TestWriteHelmValuesFile_StillRefusesAReportFromAnotherRender(t *testing.T) 
 	}
 }
 
-// The cleaning is applied to a copy of the render, never to the report.
+// A report from an older kubescape can hold a password that is masked today. It
+// still matches its chart, and an error never prints the password.
+func TestWriteHelmValuesFile_ReportWithASecretMaskedSince(t *testing.T) {
+	const secret = "fake"
+	for _, tt := range []struct {
+		name, image string
+		wantErr     bool
+	}{
+		{"same chart", "nginx:1.25", false},
+		{"another chart", "nginx:1.24", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			useScanReportRedactor(t)
+			command := `["etcdctl", "--user", "root:` + secret + `", "get", "/"]`
+			chartDir := writeFidelityChart(t, "      - name: app\n        image: nginx:1.25\n        command: "+command+"\n")
+			resource := reportResource(t, `[{"name": "app", "image": "`+tt.image+`", "command": `+command+`, "resources": {}, "securityContext": {"privileged": true}}]`)
+			out := filepath.Join(t.TempDir(), "values.yaml")
+
+			err := WriteHelmValuesFile([]HelmFixSuggestion{privilegedFixSuggestion(chartDir, resource)}, out, false)
+			if !tt.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "does not match the scan report")
+			assert.NotContains(t, err.Error(), secret)
+		})
+	}
+}
+
+// The cleaning is applied to a copy of the render and of the report, never to
+// the report itself.
 func TestAsReportedResourceLeavesTheReportUntouched(t *testing.T) {
 	useScanReportRedactor(t)
 	resource := reportResource(t, `[{"name": "app", "image": "nginx:1.25", "env": [{"name": "MODE", "value": "XXXXXX"}], "resources": {}}]`)
