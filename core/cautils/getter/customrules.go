@@ -326,6 +326,9 @@ func controlsFromYAMLFile(file string) ([]reporthandling.Control, error) {
 		if err := yaml.Unmarshal(document.Raw, &metadata); err != nil {
 			return nil, fmt.Errorf("custom rule %q, document %d: %w", file, i+1, err)
 		}
+		if err := cel.CheckSyntax(document.VAP); err != nil {
+			return nil, fmt.Errorf("custom rule %q: %w", file, err)
+		}
 		controls = append(controls, controlFromVAP(file, document, baseScore, metadata.Annotations))
 	}
 	return controls, nil
