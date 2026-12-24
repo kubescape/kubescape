@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -457,12 +458,43 @@ func (lp *LoadPolicy) GetExceptions(_ context.Context, _ /* clusterName */ strin
 	}
 
 	exception := make([]armotypes.PostureExceptionPolicy, 0, 300)
-	err = unmarshalPolicy(buf, &exception)
-	if err == nil {
-		lp.recordConsumedFile(filePath, buf)
+	if err = unmarshalPolicy(buf, &exception); err != nil {
+		return exception, err
+	}
+	lp.recordConsumedFile(filePath, buf)
+
+	return dropMatchAllExceptions(buf, exception)
+}
+
+// dropMatchAllExceptions leaves out, with a warning, the entries that match
+// everything by mistake: an exception with no "resources" covers every resource
+// and one with no "posturePolicies" covers every control, so a misspelled key
+// would otherwise hide findings.
+func dropMatchAllExceptions(buf []byte, exceptions []armotypes.PostureExceptionPolicy) ([]armotypes.PostureExceptionPolicy, error) {
+	var entries []json.RawMessage
+	if err := unmarshalPolicy(buf, &entries); err != nil {
+		return nil, err
 	}
 
-	return exception, err
+	kept := exceptions[:0]
+	for i, exception := range exceptions {
+		noResources, noPolicies := len(exception.Resources) == 0, len(exception.PosturePolicies) == 0
+		if noResources || noPolicies {
+			decoder := json.NewDecoder(bytes.NewReader(entries[i]))
+			decoder.DisallowUnknownFields()
+			err := decoder.Decode(&armotypes.PostureExceptionPolicy{})
+			if err == nil && noResources && noPolicies {
+				err = errors.New(`it has neither "resources" nor "posturePolicies"`)
+			}
+			if err != nil {
+				logger.L().Warning("ignoring exception that would apply too widely",
+					helpers.Int("index", i), helpers.String("name", exception.Name), helpers.Error(err))
+				continue
+			}
+		}
+		kept = append(kept, exception)
+	}
+	return kept, nil
 }
 
 // GetControlsInputs retrieves the map of control configs.
