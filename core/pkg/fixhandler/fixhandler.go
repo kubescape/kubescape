@@ -1223,7 +1223,8 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 		}
 
 		dropShadowedPlaceholders(rfi.YamlExpressions)
-		dropWeakerPodSecurityLevels(rfi.YamlExpressions)
+		planned := dropWeakerPodSecurityLevels(slices.Collect(maps.Values(rfi.YamlExpressions)))
+		maps.DeleteFunc(rfi.YamlExpressions, func(_ string, fp armotypes.FixPath) bool { return !slices.Contains(planned, fp) })
 
 		// Reconcile tentative-unfixed entries against the final set of planned
 		// YamlExpressions for this resource: a control's failed paths may be
@@ -2453,27 +2454,30 @@ func mergeDropElementWrites(exprs map[string]armotypes.FixPath, profileFix FixSu
 	return merged
 }
 
-// podSecurityEnforceKey is the namespace label that sets the level Pod Security
+// podSecurityEnforcePath is the namespace label that sets the level Pod Security
 // Admission enforces, as normalizeFixPath writes it.
-const podSecurityEnforceKey = `"pod-security.kubernetes.io/enforce"`
+const podSecurityEnforcePath = `metadata.labels."pod-security.kubernetes.io/enforce"`
 
-// dropWeakerPodSecurityLevels keeps only the strictest level planned for a
-// namespace's Pod Security label. Some controls ask for "baseline" and others
+// dropWeakerPodSecurityLevels returns fixPaths with only the strictest level for
+// a namespace's Pod Security label. Some controls ask for "baseline" and others
 // for "restricted" on the same label. The restricted level includes every check
 // of the baseline one, so it passes both, while baseline fails the others.
-func dropWeakerPodSecurityLevels(exprs map[string]armotypes.FixPath) {
-	setsLevel := func(fp armotypes.FixPath, level string) bool {
-		path, ok := normalizeFixPath(fp.Path)
-		return ok && strings.HasSuffix(path, "."+podSecurityEnforceKey) && fp.Value == level
+func dropWeakerPodSecurityLevels(fixPaths []armotypes.FixPath) []armotypes.FixPath {
+	if !slices.ContainsFunc(fixPaths, func(fp armotypes.FixPath) bool { return setsPodSecurityLevel(fp, "restricted") }) {
+		return fixPaths
 	}
-	restricted := false
-	for _, fp := range exprs {
-		restricted = restricted || setsLevel(fp, "restricted")
+	kept := make([]armotypes.FixPath, 0, len(fixPaths))
+	for _, fp := range fixPaths {
+		if !setsPodSecurityLevel(fp, "baseline") {
+			kept = append(kept, fp)
+		}
 	}
-	if !restricted {
-		return
-	}
-	maps.DeleteFunc(exprs, func(_ string, fp armotypes.FixPath) bool { return setsLevel(fp, "baseline") })
+	return kept
+}
+
+func setsPodSecurityLevel(fp armotypes.FixPath, level string) bool {
+	path, ok := normalizeFixPath(fp.Path)
+	return ok && path == podSecurityEnforcePath && fp.Value == level
 }
 
 // dropShadowedPlaceholders removes user-value placeholder fixes (YOUR_...)
@@ -2494,8 +2498,9 @@ func dropShadowedPlaceholders(exprs map[string]armotypes.FixPath) {
 			continue
 		}
 		for _, other := range exprs {
-			under := other.Path != fp.Path && yamlPathCovers(fp.Path, other.Path)
-			concreteSamePath := other.Path == fp.Path && !strings.HasPrefix(other.Value, UserValuePrefix)
+			path, otherPath := comparableFixPath(fp.Path), comparableFixPath(other.Path)
+			under := otherPath != path && yamlPathCovers(path, otherPath)
+			concreteSamePath := otherPath == path && !strings.HasPrefix(other.Value, UserValuePrefix)
 			if under || concreteSamePath {
 				delete(exprs, expr)
 				break
@@ -2749,6 +2754,20 @@ func normalizeFixPath(fixPath string) (string, bool) {
 		fixPath = bracketedMetadataKey.ReplaceAllString(fixPath, `${1}${2}."${3}${4}${5}"`)
 	}
 	return fixPath, safeFixPath.MatchString(fixPath)
+}
+
+// needlesslyQuotedKey matches a quoted key that the path grammar also takes
+// without quotes.
+var needlesslyQuotedKey = regexp.MustCompile(`(^|\.)"([A-Za-z0-9_/-]+)"`)
+
+// comparableFixPath returns fixPath with its keys spelled one way, so that
+// labels[team], labels."team" and labels.team compare equal.
+func comparableFixPath(fixPath string) string {
+	normalized, ok := normalizeFixPath(fixPath)
+	if !ok {
+		return fixPath
+	}
+	return needlesslyQuotedKey.ReplaceAllString(normalized, "${1}${2}")
 }
 
 // safeSequenceValue matches a flow sequence of plain scalars, which is the

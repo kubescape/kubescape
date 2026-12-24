@@ -242,6 +242,28 @@ func TestEmitKustomizePatch_CombinesMultipleSuggestionsForSameResource(t *testin
 	assert.Contains(t, patchStr, "/spec/template/spec/containers/0/securityContext/privileged")
 }
 
+func TestEmitKustomizePatch_KeepsStrictestPodSecurityLevel(t *testing.T) {
+	const path = "metadata.labels[pod-security.kubernetes.io/enforce]"
+	dir := t.TempDir()
+	res := makeResource("Namespace", "prod")
+	res.GetObject()["apiVersion"] = "v1"
+	_, err := EmitKustomizePatch([]HelmFixSuggestion{{
+		Resource:           res,
+		ChartName:          "my-chart",
+		FidelityProvenance: true,
+		FixPaths:           []armotypes.FixPath{{Path: path, Value: "restricted"}, {Path: path, Value: "baseline"}},
+	}}, dir)
+	require.NoError(t, err)
+
+	files, err := filepath.Glob(filepath.Join(dir, "*Namespace*.yaml"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	patch, err := os.ReadFile(files[0])
+	require.NoError(t, err)
+	assert.Contains(t, string(patch), "restricted")
+	assert.NotContains(t, string(patch), "baseline")
+}
+
 // TestEmitKustomizePatch_EmptyValueIsAssignment verifies that an empty Value
 // produces an explicit empty string assignment with op: "add".
 func TestEmitKustomizePatch_EmptyValueIsAssignment(t *testing.T) {

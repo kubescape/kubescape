@@ -675,11 +675,43 @@ func TestPrepareResourcesToFix_PodSecurityLabel(t *testing.T) {
 			require.Len(t, toFix, 1)
 			assert.Len(t, toFix[0].YamlExpressions, 1)
 			assert.Empty(t, h.UnfixedControls())
+			assert.Equal(t, len(tt.levels), h.FixedControlsCount())
 
 			got, _, err := ApplyFixesInPlace(context.Background(), manifest, tt.content, toFix)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
+	}
+}
+
+func TestDropWeakerPodSecurityLevels(t *testing.T) {
+	fix := func(path, value string) armotypes.FixPath { return armotypes.FixPath{Path: path, Value: value} }
+	const key = "[pod-security.kubernetes.io/enforce]"
+	label, annotation, podLabel := "metadata.labels"+key, "metadata.annotations"+key, "spec.template.metadata.labels"+key
+
+	assert.Equal(t, []armotypes.FixPath{fix(label, "restricted")},
+		dropWeakerPodSecurityLevels([]armotypes.FixPath{fix(label, "baseline"), fix(label, "restricted")}))
+	for _, other := range []string{annotation, podLabel} {
+		for _, levels := range [][2]string{{"baseline", "restricted"}, {"restricted", "baseline"}} {
+			fixes := []armotypes.FixPath{fix(label, levels[0]), fix(other, levels[1])}
+			assert.Equal(t, fixes, dropWeakerPodSecurityLevels(fixes), "only the namespace label sets the level")
+		}
+	}
+}
+
+func TestDropShadowedPlaceholders_SameKeySpelledDifferently(t *testing.T) {
+	spellings := []string{"metadata.labels.team", `metadata.labels."team"`, "metadata.labels[team]", "metadata.labels['team']"}
+	for _, placeholder := range spellings {
+		for _, concrete := range spellings {
+			exprs := map[string]armotypes.FixPath{
+				"a": {Path: placeholder, Value: "YOUR_TEAM"},
+				"b": {Path: concrete, Value: "a-team"},
+				"c": {Path: "metadata.labels[teams]", Value: "YOUR_TEAMS"},
+			}
+			dropShadowedPlaceholders(exprs)
+			assert.NotContains(t, exprs, "a", "%s next to %s", placeholder, concrete)
+			assert.Len(t, exprs, 2)
+		}
 	}
 }
 
