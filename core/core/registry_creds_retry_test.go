@@ -80,3 +80,49 @@ func TestImageScanKeepsPlatformMismatchAcrossCredentials(t *testing.T) {
 		})
 	}
 }
+
+type cancellingImageScanService struct {
+	refusingImageScanService
+	cancelOn string
+	cancel   context.CancelFunc
+}
+
+func (s cancellingImageScanService) Scan(ctx context.Context, image string, credentials imagescan.RegistryCredentials, vulnExceptions, sevExceptions []string) (*cautils.ImageScanData, error) {
+	if image+" "+credentials.Username == s.cancelOn {
+		s.cancel()
+		return nil, ctx.Err()
+	}
+	return s.refusingImageScanService.Scan(ctx, image, credentials, vulnExceptions, sevExceptions)
+}
+
+// A scan that is cancelled in its last attempt must not be reported as an image
+// without the platform, because such an image is skipped.
+func TestImageScanReportsCancellationAfterPlatformMismatch(t *testing.T) {
+	const mirrorImage = "mirror.example.com/team-a/app:1.0"
+	creds := []imagescan.RegistryCredentials{{Authority: "registry.example.com", Username: "builder-user", Password: containerTypesPlaceholderPassword, FromServiceAccount: true}}
+	refusals := refusingImageScanService{
+		pullSecretTestImage + " builder-user": &stereoscopeimage.ErrPlatformMismatch{ExpectedPlatform: "linux/arm64", Err: errors.New("mismatch")},
+		pullSecretTestImage + " ":             &net.DNSError{Err: "no such host", Name: "registry.example.com", IsNotFound: true},
+	}
+
+	tests := []struct {
+		name     string
+		cancelOn string
+		mapping  map[string]string
+	}{
+		{name: "original image", cancelOn: pullSecretTestImage + " "},
+		{name: "mirror", cancelOn: mirrorImage + " ", mapping: map[string]string{"registry.example.com": "mirror.example.com"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			svc := cancellingImageScanService{refusingImageScanService: refusals, cancelOn: tt.cancelOn, cancel: cancel}
+
+			_, err := scanWithRegistryMapping(ctx, svc, pullSecretTestImage, creds, tt.mapping, nil, nil, "")
+
+			assert.ErrorIs(t, err, context.Canceled)
+			assert.False(t, isUnavailablePlatformError(err))
+		})
+	}
+}

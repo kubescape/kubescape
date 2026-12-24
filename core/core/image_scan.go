@@ -2467,6 +2467,10 @@ func scanWithRegistryMapping(
 		if lastErr == nil {
 			return scanData, nil
 		}
+		// A cancelled scan must not look like an unavailable platform.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// The registry let this credential read the image, so the failure of a later
 		// one must not hide that the platform is not available.
 		if platformErr == nil && isUnavailablePlatformError(lastErr) {
@@ -2512,6 +2516,10 @@ func scanMappedImage(
 		scanData, fallbackErr := scanImageForPlatform(ctx, svc, mappedImage, creds, vulnExceptions, sevExceptions, platform)
 		if fallbackErr == nil {
 			return scanData, nil
+		}
+		// origErr can be a platform mismatch, which must not hide the cancellation.
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		fallbackErrs = append(fallbackErrs, fallbackErr)
 	}
