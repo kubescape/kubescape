@@ -51,6 +51,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 
 	// load resources from all input paths
 	mappedResources := map[string][]workloadinterface.IMetadata{}
+	sessionObj.ManifestDigests = make(cautils.ManifestDigests)
 	var inputs []loadedInput
 	var inputErrors []error
 	helmRendered := false
@@ -80,7 +81,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				}
 			} else {
 				input.terraformLocations = map[string]cautils.SourceLocation{}
-				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, scanInfo.WorkspaceDir)
+				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, sessionObj.ManifestDigests, scanInfo.WorkspaceDir)
 				input.remote = remoteName(scanInfo.InputPatterns[path], cloneDepth)
 			}
 		}
@@ -751,7 +752,7 @@ func excludeFilesUnderDirectories(sourceToWorkloads map[string][]workloadinterfa
 // source file it came from. When workspace containment is configured via workspaceOpt,
 // external references and symlinks outside the workspace are contained or skipped.
 func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, workspaceOpt ...string) (map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
-	_, workloadIDToSource, workloads, skips, err := getResourcesFromInput(ctx, path, helmValueOpts, pathFilter, cautils.DefaultGitCloneDepth, nil, nil, workspaceOpt...)
+	_, workloadIDToSource, workloads, skips, err := getResourcesFromInput(ctx, path, helmValueOpts, pathFilter, cautils.DefaultGitCloneDepth, nil, nil, nil, workspaceOpt...)
 	return workloadIDToSource, workloads, skips, err
 }
 
@@ -761,7 +762,7 @@ func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautil
 // is not nil, it is filled with the Terraform resource block of each resource
 // converted from a .tf file, by resource ID. When helmRendered is not nil, it
 // is set to true if a Helm chart was rendered.
-func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
+func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
 		workspaceDir = workspaceOpt[0]
@@ -837,7 +838,7 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// generic Helm renderer left them alone. CRDs are filtered separately according
 	// to includeCRDs, so an omitted CRD remains available to the raw-file pass.
 	coveredChartDirectories := append(append([]string{}, renderedCharts...), ownedHelmCharts...)
-	sourceToWorkloads, fileSkips, filesErr := cautils.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, filesDir)
+	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, filesDir)
 	allSkips = append(allSkips, fileSkips...)
 	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, filesDir)...)
 	allSkips = cautils.DeduplicateSkippedManifests(allSkips)

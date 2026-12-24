@@ -561,7 +561,7 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 		render                func() ghAnnotation
 	}
 	shortlist := make([]candidate, 0, githubActionsMaxAnnotations)
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range groupByManifest(failed) {
 		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitHub Actions")
 

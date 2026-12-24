@@ -144,7 +144,7 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 		})
 	}
 
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range groupByManifest(failed) {
 		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitLab Code Quality")
 		res, _ := opaSessionObj.GetResource(resource.resourceID)

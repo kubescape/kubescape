@@ -98,7 +98,7 @@ func (prettyPrinter *PrettyPrinter) resourceTable(opaSessionObj *cautils.OPASess
 		summary = &opaSessionObj.Report.SummaryDetails
 	}
 
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, scanned := range failedResourcesInPrintOrder(opaSessionObj) {
 		resourceID := scanned.resourceID
 		result := opaSessionObj.ResourcesResult[resourceID]

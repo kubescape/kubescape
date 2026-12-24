@@ -954,7 +954,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 	stream.raw(",\n      \"results\": [")
 	stream.encoder.SetIndent("        ", "  ")
 	firstResult := true
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range ordered {
 		if stream.err != nil {
 			return fmt.Errorf("failed to write SARIF report: %w", stream.err)

@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
+	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -570,5 +572,66 @@ func TestCoordinator_SerializationWarningDeduplicatedAndResetsAfterSuccess(t *te
 		require.Len(t, shown, before+1, "scan %d: one warning should be shown", i)
 		assert.Equal(t, protocol.MessageTypeWarning, shown[before].Type, "scan %d", i)
 		assert.Contains(t, shown[before].Message, w.message, "scan %d", i)
+	}
+}
+
+func TestChangedManifestLocations(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		list, duplicate bool
+	}{
+		{name: "documents"},
+		{name: "list", list: true},
+		{name: "duplicate identity", duplicate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "pods.yaml")
+			bad, good := podManifest("web", false), podManifest("other", true)
+			if tc.duplicate {
+				good = podManifest("web", true)
+			}
+			write := func(first, second string) {
+				t.Helper()
+				data := first + "---\n" + second
+				if tc.list {
+					item := func(s string) string {
+						return "- " + strings.ReplaceAll(strings.TrimSuffix(s, "\n"), "\n", "\n  ") + "\n"
+					}
+					data = "apiVersion: v1\nkind: List\nitems:\n" + item(first) + item(second)
+				}
+				require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+			}
+			write(bad, good)
+			ctx := context.Background()
+			result, err := realScanner(t).Scan(ctx, core.LocalInput{Paths: []string{dir}})
+			require.NoError(t, err)
+			reportLine := func() int {
+				t.Helper()
+				output := filepath.Join(t.TempDir(), "issues.json")
+				p := printerv2.NewGitLabCodeQualityPrinter(false)
+				require.NoError(t, p.SetWriter(ctx, output))
+				require.NoError(t, p.ActionPrint(ctx, result.Session, nil))
+				require.NoError(t, p.CloseWriter())
+				raw, err := os.ReadFile(output)
+				require.NoError(t, err)
+				var issues []struct {
+					Location struct{ Lines struct{ Begin int } }
+				}
+				require.NoError(t, json.Unmarshal(raw, &issues))
+				require.Len(t, issues, 1)
+				return issues[0].Location.Lines.Begin
+			}
+			before := findingsOf(result.Session, result.Coverage)
+			require.Len(t, before.byFile[path], 1)
+			require.Positive(t, before.byFile[path][0].Range.Start.Line)
+			require.Greater(t, reportLine(), 1)
+
+			write(good, bad)
+			after := findingsOf(result.Session, result.Coverage)
+			assert.Len(t, after.byFile[path], 0, "do not publish a diagnostic on the other Pod")
+			assert.Contains(t, after.unreliable, pathKey(path))
+			assert.Equal(t, 1, reportLine(), "use the report's file-level fallback")
+		})
 	}
 }

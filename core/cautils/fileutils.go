@@ -1402,6 +1402,12 @@ func LoadResourcesFromFiles(ctx context.Context, input, rootPath string, rendere
 // files whose symlink targets resolve outside the workspace are skipped while preserving
 // processing for contained files.
 func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
+	return ManifestDigests(nil).LoadResourcesFromFilesFiltered(ctx, input, rootPath, renderedCharts, filter, workspaceOpt...)
+}
+
+// LoadResourcesFromFilesFiltered records the bytes used to assign workload indices
+// as digests before releasing the file mappings.
+func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
 	// Kustomize renders these manifests. Walk the directory to report discovery errors.
 	if isKustomizeDirectory(input) {
 		files, errs := listFiles(input, filter)
@@ -1479,7 +1485,7 @@ func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string,
 		files = manifestFiles
 	}
 
-	workloads, loadSkips, loadErrs := loadFiles(rootPath, files)
+	workloads, loadSkips, loadErrs := digests.loadFiles(rootPath, files)
 	skips = append(skips, loadSkips...)
 	if len(loadErrs) > 0 {
 		loadErr := fmt.Errorf("%w from %q: %w", ErrManifestsNotLoaded, input, errors.Join(loadErrs...))
@@ -1498,6 +1504,10 @@ func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string,
 }
 
 func loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, []error) {
+	return ManifestDigests(nil).loadFiles(rootPath, filePaths)
+}
+
+func (digests ManifestDigests) loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, []error) {
 	workloads := make(map[string][]workloadinterface.IMetadata, 0)
 	errs := []error{}
 	skips := []SkippedManifest{}
@@ -1523,7 +1533,17 @@ func loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterf
 			continue // empty file
 		}
 
-		w, e := ReadFile(f, getFileFormat(filePaths[i]))
+		path := filePaths[i]
+		relPath, relErr := RelativeToRoot(rootPath, path)
+		if relErr != nil {
+			relPath = path
+		}
+		if digests != nil {
+			// Match the path reconstructed from the report source, including
+			// when the repository root was reached through a symlink.
+			digests.record(filepath.Join(rootPath, relPath), f)
+		}
+		w, e := ReadFile(f, getFileFormat(path))
 		if mapped {
 			m := mmap.MMap(f)
 			if errUnmap := m.Unmap(); errUnmap != nil {
@@ -1536,18 +1556,13 @@ func loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterf
 			skips = append(skips, SkippedManifest{Path: filePaths[i], Reason: "parse error: " + e.Error()})
 		}
 		if len(w) != 0 {
-			path := filePaths[i]
 			if _, ok := workloads[path]; !ok {
 				workloads[path] = []workloadinterface.IMetadata{}
 			}
 			wSlice := workloads[path]
 			for j := range w {
 				lw := localworkload.NewLocalWorkload(w[j].GetObject())
-				if relPath, err := RelativeToRoot(rootPath, path); err == nil {
-					lw.SetPath(fmt.Sprintf("%s:%d", relPath, j))
-				} else {
-					lw.SetPath(fmt.Sprintf("%s:%d", path, j))
-				}
+				lw.SetPath(fmt.Sprintf("%s:%d", relPath, j))
 				wSlice = append(wSlice, lw)
 			}
 			workloads[path] = wSlice

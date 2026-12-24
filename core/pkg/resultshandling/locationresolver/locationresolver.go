@@ -152,6 +152,15 @@ type Location struct {
 }
 
 func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationResolver, error) {
+	data, err := ReadManifest(yamlPath)
+	if err != nil {
+		return nil, err
+	}
+	return NewPathLocationResolverFromBytes(yamlPath, data, opts...)
+}
+
+// ReadManifest reads a bounded regular file for location resolution.
+func ReadManifest(yamlPath string) ([]byte, error) {
 	file, err := openManifestFile(yamlPath)
 	if err != nil {
 		return nil, err
@@ -176,6 +185,13 @@ func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationReso
 	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrManifestTooLarge, yamlPath, limit)
 	}
+	return data, nil
+}
+
+// NewPathLocationResolverFromBytes resolves against the exact bytes the caller
+// validated, without reopening a path that may have changed.
+func NewPathLocationResolverFromBytes(yamlPath string, data []byte, opts ...Option) (*PathLocationResolver, error) {
+	var err error
 	// The scanner reads a UTF-16 file as text, so the same is done here: the
 	// JSON stream check below looks for "{" in the raw bytes.
 	if data, err = textencoding.DecodeUTF16(data); err != nil {

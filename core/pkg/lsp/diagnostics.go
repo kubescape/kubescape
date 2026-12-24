@@ -118,7 +118,7 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		path := filepath.Join(root, source.RelativePath)
 		file, ok := files[path]
 		if !ok {
-			file = loadManifest(path)
+			file = loadManifest(path, session.ManifestDigests)
 			files[path] = file
 		}
 		if file.err != nil {
@@ -300,11 +300,15 @@ type manifest struct {
 
 // loadManifest reads path, which must be a regular file within the size limit
 // the scanner uses for manifests.
-func loadManifest(path string) *manifest {
+func loadManifest(path string, digests cautils.ManifestDigests) *manifest {
 	data, err := readBounded(path)
 	if err != nil {
 		return &manifest{err: err}
 	}
+	if err := digests.Check(path, data); err != nil {
+		return &manifest{err: err}
+	}
+	raw := data
 	// The resolver reads a UTF-16 file as UTF-8, so the lines and the columns
 	// must be taken from the same text.
 	if data, err = textencoding.DecodeUTF16(data); err != nil {
@@ -313,7 +317,7 @@ func loadManifest(path string) *manifest {
 	m := &manifest{lines: splitLines(string(data))}
 	// A resolver that cannot be made leaves the diagnostics at the fallback
 	// position: the findings are still real.
-	m.resolver, _ = locationresolver.NewPathLocationResolver(path, locationresolver.IndexedByWorkload(cautils.WorkloadDocuments))
+	m.resolver, _ = locationresolver.NewPathLocationResolverFromBytes(path, raw, locationresolver.IndexedByWorkload(cautils.WorkloadDocuments))
 	return m
 }
 

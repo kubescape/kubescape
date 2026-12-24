@@ -45,6 +45,7 @@ type readResult struct {
 // times controls times file size. Report generation only reads, so a repeat
 // lookup has the same answer. One cache per report.
 type fixReportCache struct {
+	digests   cautils.ManifestDigests
 	reads     map[string]readResult
 	resolvers map[string]*locationresolver.PathLocationResolver
 	regions   map[fixCacheKey][]fixRegion
@@ -85,6 +86,7 @@ func groupByManifest(resources []scannedResource) []scannedResource {
 // the walk reaches the next file, so only one manifest's decoded documents are
 // held at a time. Callers must visit a manifest's resources consecutively.
 type manifestCache struct {
+	digests cautils.ManifestDigests
 	path    string
 	current *fixReportCache
 }
@@ -93,6 +95,7 @@ func (m *manifestCache) get(path string) *fixReportCache {
 	if m.current == nil || m.path != path {
 		m.path = path
 		m.current = newFixReportCache()
+		m.current.digests = m.digests
 	}
 	return m.current
 }
@@ -113,6 +116,11 @@ func (c *fixReportCache) fileString(path string) (string, error) {
 	}
 
 	content, err := fixhandler.GetFileString(path)
+	if err == nil {
+		if err = c.digests.Check(path, []byte(content)); err != nil {
+			content = ""
+		}
+	}
 	if err != nil {
 		logger.L().Debug("failed to access "+path, helpers.Error(err))
 	}
@@ -133,7 +141,14 @@ func (c *fixReportCache) locationResolver(path, format string) *locationresolver
 		return resolver
 	}
 
-	resolver, err := locationresolver.NewPathLocationResolver(path, locationresolver.IndexedByWorkload(cautils.WorkloadDocuments))
+	var resolver *locationresolver.PathLocationResolver
+	data, err := locationresolver.ReadManifest(path)
+	if err == nil {
+		err = c.digests.Check(path, data)
+	}
+	if err == nil {
+		resolver, err = locationresolver.NewPathLocationResolverFromBytes(path, data, locationresolver.IndexedByWorkload(cautils.WorkloadDocuments))
+	}
 	if err != nil {
 		logger.L().Warning("failed to create location resolver, "+format+" locations will default to line 1", helpers.Error(err))
 		resolver = nil

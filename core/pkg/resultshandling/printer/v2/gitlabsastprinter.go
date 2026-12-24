@@ -401,7 +401,7 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 		})
 	}
 
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range groupByManifest(failed) {
 		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitLab SAST")
 
