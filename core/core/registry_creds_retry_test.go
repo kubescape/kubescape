@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // A login that is also passed explicitly stays explicit when it is merged with
@@ -46,6 +47,10 @@ func (s refusingImageScanService) Scan(_ context.Context, image string, credenti
 	return &cautils.ImageScanData{Image: image}, nil
 }
 
+func (s refusingImageScanService) ScanWithOptions(ctx context.Context, image string, credentials imagescan.RegistryCredentials, vulnExceptions, sevExceptions []string, _ imagescan.ScanOptions) (*cautils.ImageScanData, error) {
+	return s.Scan(ctx, image, credentials, vulnExceptions, sevExceptions)
+}
+
 // The image has no manifest for the platform. That a later credential is refused
 // must not turn the skipped platform into a failed scan.
 func TestImageScanKeepsPlatformMismatchAcrossCredentials(t *testing.T) {
@@ -69,7 +74,7 @@ func TestImageScanKeepsPlatformMismatchAcrossCredentials(t *testing.T) {
 			pullSecretTestImage + " builder-user": mismatch,
 			pullSecretTestImage + " ":             &net.DNSError{Err: "no such host", Name: "registry.example.com", IsNotFound: true},
 			mirrorImage + " ":                     refused,
-		}, wantErr: true, wantUnavailable: true},
+		}, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -123,6 +128,59 @@ func TestImageScanReportsCancellationAfterPlatformMismatch(t *testing.T) {
 
 			assert.ErrorIs(t, err, context.Canceled)
 			assert.False(t, isUnavailablePlatformError(err))
+		})
+	}
+}
+
+// The service account reads the original image, which lacks the platform. Then the
+// registry is not reachable and the mirror is tried. Only the mirror can tell now whether
+// the platform is skipped, a mirror that nobody could read is a failed scan.
+func TestImageScanOrchestratorReportsFailedMirrorAfterPlatformMismatch(t *testing.T) {
+	const mirrorImage = "mirror.example.com/team-a/app:1.0"
+	typedMismatch := &stereoscopeimage.ErrPlatformMismatch{ExpectedPlatform: "linux/arm64", Err: errors.New("mismatch")}
+	textMismatch := errors.New("no child with platform linux/arm64 in index " + pullSecretTestImage)
+	unreachable := func(host string) error { return &net.DNSError{Err: "no such host", Name: host, IsNotFound: true} }
+	refused := errors.New("UNAUTHORIZED: authentication required")
+
+	tests := []struct {
+		name      string
+		original  error
+		mirror    error
+		noMapping bool
+		wantSkip  bool
+		wantData  bool
+	}{
+		{name: "mirror refused", original: typedMismatch, mirror: refused},
+		{name: "mirror refused, mismatch without a type", original: textMismatch, mirror: refused},
+		{name: "mirror not reachable", original: typedMismatch, mirror: unreachable("mirror.example.com")},
+		{name: "mirror lacks the platform", original: typedMismatch, mirror: typedMismatch, wantSkip: true},
+		{name: "mirror has the platform", original: typedMismatch, wantData: true},
+		{name: "no mirror", original: typedMismatch, noMapping: true, wantSkip: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := refusingImageScanService{
+				pullSecretTestImage + " builder-user": tt.original,
+				pullSecretTestImage + " ":             unreachable("registry.example.com"),
+				mirrorImage + " ":                     tt.mirror,
+			}
+			job := ImageScanJob{
+				Image: pullSecretTestImage, Platform: "linux/arm64", SkipUnavailablePlatform: true,
+				RegistryCredentials: []imagescan.RegistryCredentials{{Authority: "registry.example.com", Username: "builder-user", Password: containerTypesPlaceholderPassword, FromServiceAccount: true}},
+			}
+			if !tt.noMapping {
+				job.RegistryMapping = map[string]string{"registry.example.com": "mirror.example.com"}
+			}
+			orchestrator := NewImageScanOrchestrator(svc, 1)
+
+			results := orchestrator.ScanImages(context.Background(), []ImageScanJob{job})
+
+			require.Len(t, results, 1)
+			wantError := !tt.wantSkip && !tt.wantData
+			assert.Equal(t, tt.wantSkip, results[0].SkipReason != nil, "skipped")
+			assert.Equal(t, tt.wantData, results[0].ScanData != nil, "scanned")
+			assert.Equal(t, wantError, results[0].Error != nil, "failed")
+			assert.Equal(t, wantError, orchestrator.GetErrorAggregator().HasErrors(), "reported")
 		})
 	}
 }

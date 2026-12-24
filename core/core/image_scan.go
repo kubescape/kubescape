@@ -2485,7 +2485,12 @@ func scanWithRegistryMapping(
 				return nil, fmt.Errorf("scan failed for %s (%w) and failed to construct mapped image: %w", img, lastErr, mapErr)
 			}
 			if matched {
-				return scanMappedImage(ctx, svc, img, mappedImage, cmp.Or(platformErr, lastErr), credsList, vulnExceptions, sevExceptions, platform)
+				// Only logged: in the returned error, in any form, it would turn a failed
+				// mirror pull into a skipped platform. Nobody has read the mirror yet.
+				if platformErr != nil {
+					logger.L().Warning(fmt.Sprintf("An earlier credential could read image %s: %s", img, platformErr))
+				}
+				return scanMappedImage(ctx, svc, img, mappedImage, lastErr, credsList, vulnExceptions, sevExceptions, platform)
 			}
 		}
 	}
@@ -2517,7 +2522,7 @@ func scanMappedImage(
 		if fallbackErr == nil {
 			return scanData, nil
 		}
-		// origErr can be a platform mismatch, which must not hide the cancellation.
+		// The mismatch of an earlier attempt must not hide the cancellation.
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
