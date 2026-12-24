@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -58,15 +59,15 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		var skipped []cautils.SkippedManifest
 		var ignoreFile string
 		var inputRenderedHelm bool
-		var err error
 
 		cloneDepth := scanInfo.EffectiveGitCloneDepth()
 		helmValueOpts := helmValueOptionsFromScanInfo(scanInfo)
-		if scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
+		err := cautils.CheckInputURL(scanInfo.InputPatterns[path])
+		if err == nil && scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
 			// A chart-and-file input names one workload, leaving nothing to narrow.
 			input.sources, input.workloads, err = getWorkloadFromHelmChart(ctx, scanInfo.InputPatterns[path], scanInfo.ChartPath, scanInfo.FilePath, helmValueOpts, cloneDepth, scanInfo.WorkspaceDir)
 			inputRenderedHelm = err == nil
-		} else {
+		} else if err == nil {
 			pathFilter, filterErr := pathFilterFromScanInfo(ctx, scanInfo.InputPatterns[path], scanInfo)
 			if filterErr != nil {
 				err = filterErr
@@ -854,7 +855,14 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		}
 	}
 	terraformSourceToWorkloads, terraformSkips, terraformPathLocations, err := cautils.LoadResourcesFromTerraformWithLocations(ctx, path, pathFilter, filesDir)
-	allSkips = cautils.DeduplicateSkippedManifests(append(allSkips, terraformSkips...))
+	// Both loaders report a file that leads out of the workspace root. The other
+	// Terraform entries are all kept, also when two calls to a module leave out
+	// the same: each of them lowers the coverage score.
+	allSkips = append(allSkips, slices.DeleteFunc(terraformSkips, func(skip cautils.SkippedManifest) bool {
+		return slices.ContainsFunc(allSkips, func(other cautils.SkippedManifest) bool {
+			return other.Path == skip.Path && other.Reason == skip.Reason
+		})
+	})...)
 	if err != nil {
 		return "", nil, nil, allSkips, err
 	}

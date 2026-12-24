@@ -1019,8 +1019,9 @@ func extractTypedResourceManifests(body hcl.Body, evalCtx *hcl.EvalContext, refe
 		for _, instanceCtx := range instances {
 			source := newTerraformLocation(block.DefRange())
 			converted = append(converted, terraformManifest{
-				object: typedResourceManifest(&converter, block, gvk.apiVersion, gvk.kind, instanceCtx, path, source),
-				source: source,
+				resource: path,
+				object:   typedResourceManifest(&converter, block, gvk.apiVersion, gvk.kind, instanceCtx, path, source),
+				source:   source,
 			})
 		}
 		for _, err := range resourceErrs {
@@ -1036,11 +1037,15 @@ func extractTypedResourceManifests(body hcl.Body, evalCtx *hcl.EvalContext, refe
 
 // terraformResourceError is an error converting one resource, such as an
 // attribute that depends on another resource, a data source or a variable
-// without a value. Only that resource is left out of the scan.
+// without a value, or a manifest that is no Kubernetes object. Only that
+// resource is left out of the scan.
 type terraformResourceError struct {
 	// resource is the resource's address, such as kubernetes_pod_v1.web.
 	resource string
-	err      error
+	// invalid is set when the resource could be resolved, but isn't a
+	// Kubernetes object.
+	invalid bool
+	err     error
 }
 
 func (e *terraformResourceError) Error() string {
@@ -1092,6 +1097,16 @@ func terraformUnresolvedResourcesSkip(dir string, resources []string) SkippedMan
 	return SkippedManifest{
 		Path:      dir,
 		Reason:    fmt.Sprintf("%d%s", len(resources), terraformUnresolvedResourcesReasonSuffix),
+		Resources: resources,
+	}
+}
+
+// terraformInvalidResourcesSkip is terraformUnresolvedResourcesSkip for
+// resources whose manifest is no Kubernetes object.
+func terraformInvalidResourcesSkip(dir string, resources []string) SkippedManifest {
+	return SkippedManifest{
+		Path:      dir,
+		Reason:    fmt.Sprintf("%d%s", len(resources), terraformInvalidResourcesReasonSuffix),
 		Resources: resources,
 	}
 }

@@ -436,7 +436,7 @@ A workload's score is the score of its most urgent finding. Ties are broken by s
 
 Three filters narrow the answer to findings the caller can act on now. `loaded_only` keeps findings whose package is loaded (`yes`) and `unknown`, and drops `no`: a running profile is not proof the package is unused. `fixable_only` keeps findings with a fixed version. `exposure` keeps only workloads whose exposure is one of the given values. Findings are filtered before ranking and workloads after, so `counts`, `total` and `top_findings` all describe the filtered result, and a workload left without findings drops out. A filter that matches nothing is an empty, successful answer. `scope` lists the filters that were used.
 
-Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked. A workload with a confirmed external path is `external` in both cases.
+Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked, or when a Gateway API route to one of them has a route or listener hostname that is not valid as written. A workload with a confirmed external path is `external` in both cases.
 
 **Parameters:**
 | Parameter | Type | Required | Description |

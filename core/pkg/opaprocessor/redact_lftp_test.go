@@ -123,6 +123,7 @@ func TestLftpStdinHeredocSource(t *testing.T) {
 	const login = "user demo " + fake
 	const continued = "us\\\\\ner demo " + fake
 	for _, tc := range []struct{ in, want string }{
+		{"(docker login -p " + fake + ")>/dev/null; lftp <<EOF\n" + login + "\nEOF\n", "(docker login -p XXXXXX)>/dev/null; lftp <<EOF\nuser demo XXXXXX\nEOF\n"},
 		{"lftp <<EO\\\nF\n" + continued + "\nEOF\n", "lftp <<EO\\\nF\nus\\\\\ner demo XXXXXX\nEOF\n"},
 		{"cat <<EO\\\nF | lftp\n" + continued + "\nEOF\n", "cat <<EO\\\nF | lftp\nus\\\\\ner demo XXXXXX\nEOF\n"},
 		{"lftp <<E'O'\\\nF\n" + continued + "\nEOF\n", ""},

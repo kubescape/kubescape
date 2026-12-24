@@ -560,6 +560,12 @@ type argState struct {
 	// pendingUser holds those characters when the next word is the value
 	// of a user flag.
 	pendingUser string
+	// groupDepth counts the ( groups opened by the words so far and not yet
+	// closed, so a ) ending a masked value is kept.
+	groupDepth int
+	// groupOpeners counts the ( opening shell groups at the start of the
+	// word. A quoted or escaped (, or one in an argument of no shell, is text.
+	groupOpeners int
 	// depth is the current shell/substitution nesting depth.
 	depth int
 }
@@ -689,7 +695,10 @@ func (s *argState) next(word string) {
 	// The value of an sshpass option, as the password in sshpass -p mysql,
 	// names no client.
 	if !assignment && !s.sshpassValue {
-		name := word[strings.LastIndex(word, "/")+1:]
+		// A command that opens a group, as (docker login ...), is still named.
+		// The openers go first, so a quoted ( after a path stays in the name.
+		name := trimOpeners(word, s.groupOpeners)
+		name = name[strings.LastIndex(name, "/")+1:]
 		lftpCommandName := false
 		if s.lftpScript && !s.started {
 			// An lftp script groups commands in (), as in (open -u ...),
@@ -775,7 +784,9 @@ func (s *argState) next(word string) {
 	}
 	sshpassOpt, sshpassAttached, sshpassValue := sshpassOption(word)
 	s.sshpassValue = s.sshpassOptions && !wasSSHPassValue && sshpassValue && sshpassAttached == ""
-	if !assignment && word[strings.LastIndex(word, "/")+1:] == "sshpass" {
+	base := trimOpeners(word, s.groupOpeners)
+	base = base[strings.LastIndex(base, "/")+1:]
+	if !assignment && base == "sshpass" {
 		s.sshpassOptions = true
 	}
 	// A lone ( opens a group of lftp commands, as in ( open -u ... ), so
@@ -937,8 +948,7 @@ func groupedOption(word, flags, options string) (option byte, attached string, o
 // its end has no value, so it must not mask the first word of the next one.
 // The next command of an lftp script is still an lftp command.
 func (s *argState) newCommand() {
-	depth := s.depth
-	*s = argState{lftpScript: s.lftpScript, depth: depth}
+	*s = argState{lftpScript: s.lftpScript, groupDepth: s.groupDepth, depth: s.depth}
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
@@ -1191,21 +1201,44 @@ func redactShellWords(script string, state argState) []lftpEdit {
 	var edits []lftpEdit
 	last := 0
 	jsonKey := 0
+	// In a heredoc body a ) is text, so none is split off there.
+	bodies := heredocBodies(script)
 	for _, span := range shellWords(script) {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
 		}
+		source := script[span[0]:span[1]]
+		// The ( and ) of a group are shell syntax, not part of the word, so
+		// they are read from the source word, where quotes still show.
+		opens, end := groupParens(source)
+		state.groupDepth += opens
+		// The ) closing a group, and a redirection after it, stay as written,
+		// whatever the rest of the word becomes.
+		closing := ""
+		if state.groupDepth > 0 && !inSpans(bodies, span[0]) && groupEndPattern.MatchString(source[end:]) {
+			state.groupDepth -= min(strings.Count(source[end:], ")"), state.groupDepth)
+			source, closing = source[:end], source[end:]
+		}
+		// A ) on its own, as in (docker login -p ), is no flag's value.
+		if source == "" {
+			state.newCommand()
+			jsonKey = jsonKeyState(closing, jsonKey)
+			last = span[1]
+			continue
+		}
 		// JSON in one word, as in '{"token":"x y"}', is masked as written,
 		// before unquoting drops the quotes that mark it. The client tracking
 		// below still sees the word as written.
-		original := shellUnquote(script[span[0]:span[1]])
-		raw := redactJSONSecrets(script[span[0]:span[1]])
+		original := shellUnquote(source)
+		raw := redactJSONSecrets(source)
 		word := shellUnquote(raw)
+		state.groupOpeners = opens
 		redacted := raw
 		var masked string
 		switch {
-		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
+		// A value such as --abc is told from a flag with the ) after it.
+		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
@@ -1245,12 +1278,257 @@ func redactShellWords(script string, state argState) []lftpEdit {
 		}
 		jsonKey = jsonKeyState(written, jsonKey)
 		state.next(original)
-		if written != redacted {
-			edits = append(edits, lftpEdit{span[0], span[1], redacted})
+		// Leave the group terminator and any redirection outside the edit.
+		if source != redacted {
+			edits = append(edits, lftpEdit{span[0], span[1] - len(closing), redacted})
 		}
 		last = span[1]
+		// The group's command has ended, so nothing is pending after it.
+		if closing != "" {
+			state.newCommand()
+		}
 	}
 	return edits
+}
+
+// groupEndPattern matches what may follow the last word of a group: its
+// closing ) and plain redirections, as in )>/dev/null or )2> of )2>&1. A
+// here-string is not one, as its text can be a secret.
+var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?$`)
+
+// heredocBodies returns the byte span of each heredoc body in script. A <<
+// that is quoted, escaped, commented out, in a substitution or in ((
+// arithmetic )) starts none, and neither does the <<< of a here-string.
+func heredocBodies(script string) [][2]int {
+	var bodies [][2]int
+	var pending []heredoc
+	var quote byte
+	wordStart := true
+	for i := 0; i < len(script); i++ {
+		c := script[i]
+		atStart := wordStart
+		wordStart = false
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case isShellContinuation(script, i):
+			i++
+			wordStart = atStart
+		case c == '\\':
+			i++
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			} else if end, ok := scanSubstitution(script, i); ok {
+				i = end
+			}
+		case isSubstitutionStart(script, i):
+			i, _ = scanSubstitution(script, i)
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '#' && atStart:
+			for i+1 < len(script) && script[i+1] != '\n' {
+				i++
+			}
+		case atStart && strings.HasPrefix(script[i:], "(("):
+			if end, ok := arithmeticEnd(script, i); ok {
+				i = end
+			} else {
+				wordStart = true
+			}
+		case strings.HasPrefix(script[i:], "<<<"):
+			i += 2
+			wordStart = true
+		case c == '<':
+			if doc, end, ok := heredocStart(script, i); ok {
+				pending = append(pending, doc)
+				i = end - 1
+			} else {
+				wordStart = true
+			}
+		case c == '\n':
+			// The bodies follow the line, in the order they were opened.
+			for _, doc := range pending {
+				end := doc.bodyEnd(script, i+1)
+				bodies = append(bodies, [2]int{i + 1, end})
+				i = end - 1
+			}
+			pending = nil
+			wordStart = true
+		default:
+			wordStart = strings.IndexByte(" \t;&|()>", c) >= 0
+		}
+	}
+	return bodies
+}
+
+type heredoc struct {
+	delimiter string
+	// stripTabs is set by <<-, which allows tabs before the delimiter line.
+	stripTabs bool
+}
+
+// heredocStart reads a << and its delimiter at i, and returns the index after
+// the delimiter.
+func heredocStart(s string, i int) (heredoc, int, bool) {
+	var doc heredoc
+	i++
+	for i < len(s) && isShellContinuation(s, i) {
+		i += 2
+	}
+	if i >= len(s) || s[i] != '<' {
+		return doc, 0, false
+	}
+	i++
+	if i < len(s) && s[i] == '-' {
+		doc.stripTabs = true
+		i++
+	}
+	for i < len(s) {
+		if isShellContinuation(s, i) {
+			i += 2
+		} else if s[i] == ' ' || s[i] == '\t' {
+			i++
+		} else {
+			break
+		}
+	}
+	start := i
+	var quote byte
+	for ; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+		} else if c == '"' || c == '\'' {
+			quote = c
+		} else if c == '\\' {
+			i++
+		} else if strings.IndexByte(shellSeparators+"()<>", c) >= 0 {
+			break
+		}
+	}
+	i = min(i, len(s))
+	doc.delimiter = shellUnquote(s[start:i])
+	return doc, i, i > start
+}
+
+// bodyEnd returns where the body starting at i ends: the start of the
+// delimiter line, or the end of s.
+func (h heredoc) bodyEnd(s string, i int) int {
+	for i < len(s) {
+		line, _, _ := strings.Cut(s[i:], "\n")
+		if h.stripTabs {
+			line = strings.TrimLeft(line, "\t")
+		}
+		if line == h.delimiter {
+			return i
+		}
+		next := strings.IndexByte(s[i:], '\n')
+		if next < 0 {
+			break
+		}
+		i += next + 1
+	}
+	return len(s)
+}
+
+// arithmeticEnd returns the index of the last ) of the (( )) starting at i. It
+// reports false for two groups, as in ((a) ).
+func arithmeticEnd(s string, i int) (int, bool) {
+	depth := 0
+	for j := i; j < len(s); j++ {
+		switch s[j] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 1 {
+				if j+1 < len(s) && s[j+1] == ')' {
+					return j + 1, true
+				}
+				return 0, false
+			}
+		case '\n', '"', '\'':
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+func inSpans(spans [][2]int, i int) bool {
+	for _, span := range spans {
+		if i >= span[0] && i < span[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// groupParens reads a raw shell word for the parentheses of groups. opens
+// counts the ( opening a group at its start, and end is the index of the
+// first ) that closes a group opened before it, or len(raw). A quoted or
+// escaped one is text, and so is one in a substitution, as in $(date).
+func groupParens(raw string) (opens, end int) {
+	leading := 0
+	for leading < len(raw) {
+		if isShellContinuation(raw, leading) {
+			leading += 2
+		} else if raw[leading] == '(' {
+			leading++
+		} else {
+			break
+		}
+	}
+	var open []int
+	var quote byte
+	end = len(raw)
+scan:
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\':
+			i++
+		case isSubstitutionStart(raw, i):
+			i, _ = scanSubstitution(raw, i)
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '(':
+			open = append(open, i)
+		case c == ')':
+			if len(open) == 0 {
+				end = i
+				break scan
+			}
+			open = open[:len(open)-1]
+		}
+	}
+	for _, i := range open {
+		if i < leading {
+			opens++
+		}
+	}
+	return opens, end
+}
+
+// trimOpeners drops at most n group openers from the start of a word, so a
+// quoted ( after them stays part of the name.
+func trimOpeners(name string, n int) string {
+	for ; n > 0 && strings.HasPrefix(name, "("); n-- {
+		name = name[1:]
+	}
+	return name
 }
 
 // shellSeparators end an unquoted shell word: whitespace and the ;, & and |

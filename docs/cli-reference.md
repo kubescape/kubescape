@@ -486,6 +486,13 @@ kubescape policy test ./myrules --run '^no-privileged-containers/flagged$'
 kubescape policy test ./myrules --run '/flagged$' --update
 ```
 
+Symlinked rule and case directories are followed. If a selected case's
+`expected.json` resolves to the same file as another discovered case, for
+example through a symlinked case directory, a symlinked or dangling
+`expected.json` target, or a hard link, `--update` refuses to write it because
+two logical cases cannot share one baseline. A filtered update is not blocked by
+an unrelated unselected case whose baseline cannot be resolved.
+
 `--junit-report <file>` also writes the results to `<file>` as a JUnit XML
 report, which CI systems such as GitLab, Jenkins and Azure Pipelines can display
 as test results. Each rule that has test cases is a test suite and each of its
@@ -657,6 +664,16 @@ when API groups overlap through an omitted group or regular expression. The
 CRD remains effective for resources outside the primary match. For example, a
 core-only primary with `AlertOnly` keeps a core Pod finding failed while an
 unscoped CRD with `Disable` can still suppress findings in named API groups.
+
+### Label selectors in SecurityExceptions
+
+`spec.match.objectSelector`, and `spec.match.namespaceSelector` in a
+`ClusterSecurityException`, are Kubernetes label selectors: they accept
+`matchLabels` and `matchExpressions` and nothing else. An exception whose
+selector carries any other key, such as a misspelled `matchLabel`, is skipped
+with a warning that names the key. It is not applied with the selector treated
+as empty, because an empty selector selects every namespace or every workload
+in scope.
 
 ### Exception Audit
 

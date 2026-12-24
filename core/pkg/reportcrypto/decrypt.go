@@ -619,6 +619,7 @@ func DecryptResourceSource(
 // Current coverage:
 //
 //   - Name
+//   - GenerateName
 //   - Namespace
 func DecryptResourceMetadata(
 	resource workloadinterface.IMetadata,
@@ -643,6 +644,22 @@ func DecryptResourceMetadata(
 		}
 
 		resource.SetName(name)
+	}
+
+	if obj := resource.GetObject(); obj != nil {
+		if metadata, ok := obj["metadata"].(map[string]any); ok {
+			if generateName, ok := metadata["generateName"].(string); ok && generateName != "" {
+				generateName, err = decryptIfEncrypted(generateName, dek)
+				if err != nil {
+					return fmt.Errorf(
+						"failed to decrypt resource generateName: %w",
+						err,
+					)
+				}
+				metadata["generateName"] = generateName
+				resource.SetObject(obj)
+			}
+		}
 	}
 
 	if namespace := resource.GetNamespace(); namespace != "" {
