@@ -525,6 +525,22 @@ func TestGitLabImageScan_MergesPackageFoundAtSeveralLocations(t *testing.T) {
 		})
 	}
 
+	t.Run("all fix versions first", func(t *testing.T) {
+		matches := match.NewMatches(at(app, "go1.22.0", "High", "1.22.4", "1.22.5"), at(helper, "go1.22.0", "High", "1.22.5"))
+		report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: matches}})
+		require.Len(t, report.Vulnerabilities, 1)
+		assert.Contains(t, report.Vulnerabilities[0].Description, "Fix available in version(s): 1.22.4, 1.22.5.")
+	})
+
+	for _, severities := range [][2]string{{"Unknown", "Negligible"}, {"Negligible", "Unknown"}} {
+		t.Run(severities[0]+" then "+severities[1], func(t *testing.T) {
+			matches := match.NewMatches(at(app, "go1.22.0", severities[0], "1.22.4"), at(helper, "go1.22.0", severities[1], "1.22.5"))
+			report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: matches}})
+			require.Len(t, report.Vulnerabilities, 1)
+			assert.Equal(t, "Info", report.Vulnerabilities[0].Severity)
+		})
+	}
+
 	t.Run("different versions stay apart", func(t *testing.T) {
 		matches := match.NewMatches(at(app, "go1.22.0", "High"), at(helper, "go1.21.0", "High"))
 		report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: matches}})
